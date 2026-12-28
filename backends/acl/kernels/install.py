@@ -97,6 +97,7 @@ KERNELS = (
     ("nn.group_norm", normalization._group_norm_cuda_acl),
     ("nn.rms_norm.inference", normalization._rms_norm_cuda_acl),
     ("nn.rms_norm.training", normalization._rms_norm_training_cuda_acl),
+    ("nn.add_rms_norm.training", normalization._add_rms_norm_training_acl),
     ("nn.grouped_add_rms_norm", normalization._grouped_add_rms_norm_acl),
     ("nn.grouped_bfloat16_rms_norm", normalization._grouped_bfloat16_rms_norm_acl),
     ("nn.grouped_dual_bfloat16_rms_norm", normalization._grouped_dual_bfloat16_rms_norm_acl),

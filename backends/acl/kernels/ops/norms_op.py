@@ -392,3 +392,161 @@ def gemma_rms_norm_acl(x, weight, eps=1e-6, residual=None):
         backend="acl",
     )
     return out0, out1
+
+
+_ADD_RMS_FWD_SRCS = {}
+_ADD_RMS_BWD_SRC = (
+    "\n// aclop\n"
+    "RmsNormGradOpRunner op;\n"
+    "op.add(in0, true);\nop.add(in1, true);\nop.add(in2, true);\nop.add(in3, true);\n"
+    "op.add(out0, false);\nop.add(out1, false);\n"
+    'op.jt_name = "acl_add_rms_norm_grad";\nop.run();\n'
+)
+_ADD_RMS_BWD_DSUM_SRC = (
+    "\n// aclop\n"
+    "RmsNormGradOpRunner op;\n"
+    "op.add(in0, true);\nop.add(in1, true);\nop.add(in2, true);\nop.add(in3, true);\nop.add(in4, true);\n"
+    "op.add(out0, false);\nop.add(out1, false);\n"
+    'op.jt_name = "acl_add_rms_norm_grad_dsum";\nop.run();\n'
+)
+
+
+class AddRmsNormTrainingACL(jt.Function):
+    """Differentiable native CANN aclnnAddRmsNorm + aclnnRmsNormGrad."""
+
+    def execute(self, x, residual, weight, eps):
+        eps_f = float(eps)
+        reduced_shape = list(x.shape[:-1]) + [1]
+        src = _ADD_RMS_FWD_SRCS.get(eps_f)
+        if src is None:
+            src = (
+                "\n// aclop\n"
+                "RmsNormOpRunner op;\n"
+                "auto *attr = new RmsNormAttr();\n"
+                f"attr->eps = static_cast<float>({eps_f!r});\n"
+                "op.op_attr.reset(attr);\n"
+                "op.add(in0, true);\nop.add(in1, true);\nop.add(in2, true);\n"
+                "op.add(out0, false);\nop.add(out1, false);\nop.add(out2, false);\n"
+                'op.jt_name = "acl_add_rms_norm_train";\nop.run();\n'
+            )
+            _ADD_RMS_FWD_SRCS[eps_f] = src
+        y, x_out, rstd = jt.code(
+            [x.shape, x.shape, reduced_shape],
+            [x.dtype, x.dtype, "float32"],
+            [x, residual, weight],
+            cuda_header='#include "aclops/aclops.h"\n',
+            cuda_src=src,
+            backend="acl",
+        )
+        self.x_out = x_out
+        self.rstd = rstd
+        self.weight = weight
+        return y, x_out
+
+    def grad(self, grad_y, grad_x_out):
+        if grad_y is None:
+            return grad_x_out, grad_x_out, None
+        if grad_x_out is None:
+            dx, dweight = jt.code(
+                [self.x_out.shape, self.weight.shape],
+                [self.x_out.dtype, self.weight.dtype],
+                [grad_y, self.x_out, self.rstd, self.weight],
+                cuda_header='#include "aclops/aclops.h"\n',
+                cuda_src=_ADD_RMS_BWD_SRC,
+                backend="acl",
+            )
+        else:
+            dx, dweight = jt.code(
+                [self.x_out.shape, self.weight.shape],
+                [self.x_out.dtype, self.weight.dtype],
+                [grad_y, self.x_out, self.rstd, self.weight, grad_x_out],
+                cuda_header='#include "aclops/aclops.h"\n',
+                cuda_src=_ADD_RMS_BWD_DSUM_SRC,
+                backend="acl",
+            )
+        return dx, dx, dweight
+
+
+_ADD_LN_FWD_SRCS = {}
+_ADD_LN_BWD_NO_DSUM_SRC = (
+    "\n// aclop\n"
+    "AddLayerNormGradOpRunner op;\n"
+    "op.add(in0, true);\nop.add(in1, true);\nop.add(in2, true);\n"
+    "op.add(in3, true);\nop.add(in4, true);\nop.add(in5, true);\n"
+    "op.add(out0, false);\nop.add(out1, false);\nop.add(out2, false);\n"
+    'op.jt_name = "acl_add_layer_norm_grad";\nop.run();\n'
+)
+_ADD_LN_BWD_DSUM_SRC = (
+    "\n// aclop\n"
+    "AddLayerNormGradOpRunner op;\n"
+    "op.add(in0, true);\nop.add(in1, true);\nop.add(in2, true);\n"
+    "op.add(in3, true);\nop.add(in4, true);\nop.add(in5, true);\nop.add(in6, true);\n"
+    "op.add(out0, false);\nop.add(out1, false);\nop.add(out2, false);\n"
+    'op.jt_name = "acl_add_layer_norm_grad_dsum";\nop.run();\n'
+)
+
+
+def _add_layer_norm_fwd_code(x1, x2, weight, bias, eps_f):
+    reduced_shape = list(x1.shape[:-1]) + [1]
+    src = _ADD_LN_FWD_SRCS.get(eps_f)
+    if src is None:
+        src = (
+            "\n// aclop\n"
+            "AddLayerNormOpRunner op;\n"
+            f"op.eps = {eps_f!r};\n"
+            "op.additional_output = true;\n"
+            "op.add(in0, true);\nop.add(in1, true);\nop.add(in2, true);\nop.add(in3, true);\n"
+            "op.add(out0, false);\nop.add(out1, false);\nop.add(out2, false);\nop.add(out3, false);\n"
+            'op.jt_name = "acl_add_layer_norm";\nop.run();\n'
+        )
+        _ADD_LN_FWD_SRCS[eps_f] = src
+    return jt.code(
+        [x1.shape, x1.shape, reduced_shape, reduced_shape],
+        [x1.dtype, x1.dtype, "float32", "float32"],
+        [x1, x2, weight, bias],
+        cuda_header='#include "aclops/aclops.h"\n',
+        cuda_src=src,
+        backend="acl",
+    )
+
+
+class AddLayerNormACL(jt.Function):
+    """Differentiable native CANN aclnnAddLayerNorm + aclnnAddLayerNormGrad."""
+
+    @staticmethod
+    def _fast_inference(x1, x2, weight, bias, eps):
+        y, x_out, _, _ = _add_layer_norm_fwd_code(x1, x2, weight, bias, float(eps))
+        return y, x_out
+
+    def execute(self, x1, x2, weight, bias, eps):
+        y, x_out, mean, rstd = _add_layer_norm_fwd_code(x1, x2, weight, bias, float(eps))
+        self.x1 = x1
+        self.x2 = x2
+        self.rstd = rstd
+        self.mean = mean
+        self.weight = weight
+        self.bias = bias
+        return y, x_out
+
+    def grad(self, grad_y, grad_x_out):
+        if grad_y is None:
+            return grad_x_out, grad_x_out, None, None
+        if grad_x_out is None:
+            dx, dw, db = jt.code(
+                [self.x1.shape, self.weight.shape, self.bias.shape],
+                [self.x1.dtype, self.weight.dtype, self.bias.dtype],
+                [grad_y, self.x1, self.x2, self.rstd, self.mean, self.weight],
+                cuda_header='#include "aclops/aclops.h"\n',
+                cuda_src=_ADD_LN_BWD_NO_DSUM_SRC,
+                backend="acl",
+            )
+        else:
+            dx, dw, db = jt.code(
+                [self.x1.shape, self.weight.shape, self.bias.shape],
+                [self.x1.dtype, self.weight.dtype, self.bias.dtype],
+                [grad_y, self.x1, self.x2, self.rstd, self.mean, self.weight, grad_x_out],
+                cuda_header='#include "aclops/aclops.h"\n',
+                cuda_src=_ADD_LN_BWD_DSUM_SRC,
+                backend="acl",
+            )
+        return dx, dx, dw, db

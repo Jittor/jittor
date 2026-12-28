@@ -89,4 +89,26 @@ namespace jittor
         GemmaRmsNormOpRunner();
     };
 
+
+    // Native CANN aclnnAddLayerNorm: (x1, x2, gamma, beta) -> (y, x_out, mean, rstd).
+    class AddLayerNormOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        double eps = 1e-5;
+        bool additional_output = true;
+        AddLayerNormOpRunner();
+    };
+
+    // Native CANN aclnnAddLayerNormGrad: (dy, x1, x2, rstd, mean, gamma [, dsum]) -> (dx, dgamma, dbeta).
+    class AddLayerNormGradOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        double eps = 1e-5;
+        AddLayerNormGradOpRunner();
+    };
+
 }

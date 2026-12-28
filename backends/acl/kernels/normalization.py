@@ -12,6 +12,8 @@ from .ops.norms_op import (
     GroupedAddRmsNormACL,
     GroupedBFloat16RmsNormACL,
     GroupedDualBFloat16RmsNormACL,
+    AddRmsNormTrainingACL,
+    AddLayerNormACL,
 )
 from .ops.rope_op import ExpandRotaryCacheACL, GroupedQKRmsNormRotaryACL
 from .tensor import embedding_acl
@@ -128,6 +130,10 @@ def layer_norm_acl(x, normalized_shape, weight, bias, eps, *, allow_bfloat16=Fal
             weight = weight.float32()
         if _jittor_dtype_name(bias.dtype) in ("float16", "bfloat16"):
             bias = bias.float32()
+    if LayerNormACL is _ORIG_LAYER_NORM_ACL:
+        fused = _try_fused_add_layer_norm_acl(x, normalized_shape, weight, bias, eps)
+        if fused is not None:
+            return fused
     if LayerNormACL is _ORIG_LAYER_NORM_ACL and _LAYER_NORM_FAST is not None:
         return _LAYER_NORM_FAST(x, normalized_shape, weight, bias, eps)
     return LayerNormACL(normalized_shape, eps, True)(x, weight, bias)
@@ -595,3 +601,95 @@ def _grouped_qk_rms_norm_rotary_acl(
         epsilon,
     )
     return (query_out.reshape(query_shape), key_out.reshape(key_shape))
+
+
+def _try_fused_add_layer_norm_acl(x, normalized_shape, weight, bias, eps):
+    # Keep training on C++ MappedLayerNormOp (zero Python Function overhead);
+    # auto-fuse Add+LayerNorm under no_grad where aclnnAddLayerNorm beats unfused.
+    if not getattr(jt.flags, "no_grad", 0) or _is_310p() or getattr(jt.flags, "amp_reg", 0):
+        return None
+    prod_fn = getattr(x, "_producer_op", None)
+    if prod_fn is None or prod_fn() != "binary.add":
+        return None
+    if getattr(x, "_backward_hooks", None):
+        return None
+    can_rep = getattr(jt.core, "_can_replace_pending_var_training", None)
+    rep_fn = getattr(jt.core, "_replace_pending_var_training", None)
+    if can_rep is None or rep_fn is None or not can_rep(x):
+        return None
+    norm_shape = (normalized_shape,) if type(normalized_shape) is int else tuple(int(d) for d in normalized_shape)
+    if len(norm_shape) != 1 or x.ndim < 2 or int(x.shape[-1]) != norm_shape[0]:
+        return None
+    ins = x._inputs()
+    if len(ins) != 2:
+        return None
+    a, b = ins
+    shape = tuple(int(d) for d in x.shape)
+    if (
+        tuple(int(d) for d in a.shape) != shape
+        or tuple(int(d) for d in b.shape) != shape
+        or not a._storage_is_contiguous()
+        or not b._storage_is_contiguous()
+        or not weight._storage_is_contiguous()
+        or not bias._storage_is_contiguous()
+    ):
+        return None
+    dt = _jittor_dtype_name(x.dtype)
+    if dt not in ("float16", "bfloat16", "float32"):
+        return None
+    if dt == "bfloat16" and not supports_bfloat16():
+        return None
+    if (
+        _jittor_dtype_name(a.dtype) != dt
+        or _jittor_dtype_name(b.dtype) != dt
+        or _jittor_dtype_name(weight.dtype) != dt
+        or _jittor_dtype_name(bias.dtype) != dt
+    ):
+        return None
+    eps_f = float(eps)
+    if not (math.isfinite(eps_f) and eps_f > 0.0):
+        return None
+    if getattr(jt.flags, "no_grad", 0):
+        y, s_new = AddLayerNormACL._fast_inference(a, b, weight, bias, eps_f)
+    else:
+        y, s_new = AddLayerNormACL()(a, b, weight, bias, eps_f)
+    if rep_fn(x, s_new):
+        return y
+    return None
+
+
+def fused_add_layer_norm_acl(x1, x2, weight, bias, eps=1e-5):
+    """Explicit fused residual-add + LayerNorm returning ``(y, x1 + x2)``."""
+    eps_f = float(eps)
+    if getattr(jt.flags, "no_grad", 0):
+        return AddLayerNormACL._fast_inference(x1, x2, weight, bias, eps_f)
+    return AddLayerNormACL()(x1, x2, weight, bias, eps_f)
+
+
+def _add_rms_norm_training_acl(x, residual, weight, eps=1e-6):
+    if (
+        getattr(jt.flags, "no_grad", 0)
+        or _is_310p()
+        or not isinstance(x, jt.Var)
+        or not isinstance(residual, jt.Var)
+        or not isinstance(weight, jt.Var)
+        or not isinstance(eps, Real)
+    ):
+        return None
+    shape = tuple(int(size) for size in x.shape)
+    epsilon = float(eps)
+    dt = _jittor_dtype_name(x.dtype)
+    if (
+        not shape
+        or any(size <= 0 for size in shape)
+        or tuple(int(size) for size in residual.shape) != shape
+        or tuple(int(size) for size in weight.shape) != (shape[-1],)
+        or dt not in ("float16", "bfloat16", "float32")
+        or (dt == "bfloat16" and not supports_bfloat16())
+        or _jittor_dtype_name(residual.dtype) != dt
+        or _jittor_dtype_name(weight.dtype) != dt
+        or not math.isfinite(epsilon)
+        or epsilon <= 0.0
+    ):
+        return None
+    return AddRmsNormTrainingACL()(x, residual, weight, epsilon)

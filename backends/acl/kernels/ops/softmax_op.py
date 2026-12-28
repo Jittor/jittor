@@ -119,3 +119,55 @@ class LogSoftmaxACL:
         return acl_emit(
             _log_softmax_program(dim, with_grad), [x], [x.dtype], [x.shape]
         )[0]
+
+
+_SCALED_MASKED_SM_SRCS = {}
+
+
+class ScaledMaskedSoftmaxACL(jt.Function):
+    """Native CANN aclnnScaledMaskedSoftmax with exact masked/scaled backward."""
+
+    @staticmethod
+    def _fwd(x, mask, scale, fixed_triu_mask=False):
+        scale_f = float(scale)
+        triu_b = bool(fixed_triu_mask)
+        has_mask = mask is not None
+        key = (scale_f, triu_b, has_mask)
+        src = _SCALED_MASKED_SM_SRCS.get(key)
+        if src is None:
+            in_lines = "op.add(in0, true);\nop.add(in1, true);\n" if has_mask else "op.add(in0, true);\n"
+            src = (
+                "\n// aclop\n"
+                "ScaledMaskedSoftmaxOpRunner op;\n"
+                f"op.scale = {scale_f!r};\n"
+                f"op.fixed_triu_mask = {'true' if triu_b else 'false'};\n"
+                + in_lines
+                + "op.add(out0, false);\n"
+                'op.jt_name = "acl_scaled_masked_softmax";\nop.run();\n'
+            )
+            _SCALED_MASKED_SM_SRCS[key] = src
+        inputs = [x, mask] if has_mask else [x]
+        return jt.code(
+            [x.shape], [x.dtype], inputs,
+            cuda_header='#include "aclops/aclops.h"\n',
+            cuda_src=src,
+            backend="acl",
+        )[0]
+
+    def execute(self, x, mask=None, scale=1.0, fixed_triu_mask=False):
+        self.scale = float(scale)
+        self.has_mask = mask is not None
+        self.output = self._fwd(x, mask, self.scale, fixed_triu_mask)
+        return self.output
+
+    def grad(self, grad_output):
+        dx = acl_code(
+            "SoftmaxBackward", [grad_output, self.output],
+            outputs=[jt.empty(grad_output.shape, grad_output.dtype)],
+            attributes={"dim": -1},
+        )[0]
+        if self.scale != 1.0:
+            dx = dx * self.scale
+        if self.has_mask:
+            return dx, None
+        return dx
