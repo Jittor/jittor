@@ -29,7 +29,8 @@ from .ops.truth_reduce_op import truth_reduce
 from .ops.cumsum_op import CumsumACL
 from .ops.index_op import IndexACL
 from .ops.arg_reduce_op import ArgReduceACL
-from .ops.where_op import WhereACL, NonzeroACL
+from .ops.where_op import WhereACL, where_acl_emit
+from .ops._nonzero import nonzero_coordinates
 from .ops.floor_op import FloorIntACL
 from .ops.getitem_op import ConstantPadNdACL, GetItemACL, basic_slice_acl, high_rank_slice_acl, single_axis_gather_acl
 from .ops.setitem_op import SetItemACL
@@ -603,17 +604,18 @@ def arg_reduce_acl(input, op, dim, keepdims=False):
 
 
 def where_acl(condition, x=None, y=None):
-    fast = getattr(WhereACL, "_acl_fast_emit", None)
-    if y is not None and fast is not None:
-        x_stop = (not isinstance(x, jt.Var)) or x.is_stop_grad()
-        y_stop = (not isinstance(y, jt.Var)) or y.is_stop_grad()
-        if getattr(jt.flags, "no_grad", 0) or (x_stop and y_stop):
-            return fast(condition, x, y)
+    if y is None:
+        result = nonzero_acl(condition)
+        return [result[:, dim] for dim in range(condition.ndim)]
+    x_stop = not isinstance(x, jt.Var) or x.is_stop_grad()
+    y_stop = not isinstance(y, jt.Var) or y.is_stop_grad()
+    if jt.flags.no_grad or (x_stop and y_stop):
+        return where_acl_emit(condition, x, y)
     return WhereACL()(condition, x, y)
 
 
 def nonzero_acl(x):
-    return NonzeroACL()(x)
+    return nonzero_coordinates(x)
 
 
 def floor_int_acl(x):
