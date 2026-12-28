@@ -3,6 +3,7 @@ import json
 import os
 import struct
 import threading
+from math import prod
 from types import MappingProxyType
 
 import numpy as np
@@ -89,38 +90,46 @@ def _contiguous_span(shape, idx):
     ``None`` means the selection cannot be served by one contiguous byte
     range, so the caller must decode the whole tensor and let NumPy index it.
     """
-    shape = tuple(int(value) for value in shape)
+    shape = tuple(shape)
     if not shape:
         return None
-    if idx is Ellipsis:
-        return 0, int(np.prod(shape)), shape
     if not isinstance(idx, tuple):
         idx = (idx,)
-    if Ellipsis in idx:
-        position = idx.index(Ellipsis)
-        fill = len(shape) - (len(idx) - 1)
-        idx = idx[:position] + (slice(None),) * fill + idx[position + 1:]
-    idx = idx + (slice(None),) * (len(shape) - len(idx))
-    if any(item != slice(None) for item in idx[1:]):
+    # Identity checks avoid evaluating an element-wise comparison on an
+    # advanced index. Leave invalid ranks and mixed selectors to NumPy.
+    ellipses = [axis for axis, item in enumerate(idx) if item is Ellipsis]
+    missing = len(shape) - len(idx) + len(ellipses)
+    if missing < 0 or len(ellipses) > 1:
         return None
-    rows = shape[0]
-    row = int(np.prod(shape[1:])) if len(shape) > 1 else 1
-    first = idx[0]
-    if isinstance(first, slice):
-        if first.step not in (None, 1):
+    if ellipses:
+        pos = ellipses[0]
+        idx = idx[:pos] + (slice(None),) * missing + idx[pos + 1:]
+
+    # Integer prefixes remove dimensions. The first remaining slice can
+    # cover a single span only when all following axes are taken in full.
+    prefix = 0
+    for axis, item in enumerate(idx):
+        size = shape[axis]
+        if isinstance(item, (int, np.integer)) and not isinstance(item, bool):
+            value = int(item)
+            if not -size <= value < size:
+                return None
+            prefix = prefix * size + (value if value >= 0 else value + size)
+            continue
+        if not isinstance(item, slice) or any(
+            not isinstance(tail, slice) or tail != slice(None) for tail in idx[axis + 1:]
+        ):
             return None
-        start, stop, _ = first.indices(rows)
-        if stop < start:
+        start, stop, step = item.indices(size)
+        if step != 1:
             return None
-        return start * row, (stop - start) * row, (stop - start,) + shape[1:]
-    if isinstance(first, (int, np.integer)) and not isinstance(first, bool):
-        index = int(first)
-        if index < 0:
-            index += rows
-        if not 0 <= index < rows:
-            return None
-        return index * row, row, shape[1:]
-    return None
+        count = max(0, stop - start)
+        tail = shape[axis + 1:]
+        stride = prod(tail)
+        return (prefix * size + start) * stride, count * stride, (count,) + tail
+    tail = shape[len(idx):]
+    stride = prod(tail)
+    return prefix * stride, stride, tail
 
 
 def _raw_to_tensor(raw, st_dtype, shape, device, *, owned=False):
