@@ -23,6 +23,23 @@ _SINGLE_AXIS_NORM_CACHE = OrderedDict()
 _SINGLE_AXIS_NORM_CACHE_MAX = 16
 
 
+def _normalize_write_index(index, dim_size):
+    """Reject invalid device coordinates before IndexPut or IndexCopy can write."""
+    if not index.numel():
+        return index
+    with device_scope_like(index), jt.no_grad():
+        # Some ACL runtimes silently wrap out-of-range indices, even in
+        # checked mode. Compare at the original coordinate width and read
+        # just the reduced status. A bool reduction is unreliable on ACL.
+        size = jt.array(dim_size, dtype=index.dtype)
+        lower = jt.array(-dim_size, dtype=index.dtype)
+        invalid = (index < lower) | (index >= size)
+        if invalid.int32().max().item():
+            raise IndexError(f"Index out of range for axis of size {dim_size}")
+        zero = jt.array(0, dtype=index.dtype)
+        return jt.ternary(index < zero, index + size, index).stop_grad()
+
+
 def normalize_acl_single_axis_index(index, dim_size):
     """Normalize negative 1-D indices for ACL single-axis index_copy/storage writes.
 
@@ -32,19 +49,25 @@ def normalize_acl_single_axis_index(index, dim_size):
     from aliasing a live cache entry.
     """
     dim_size = int(dim_size)
-    ver = tuple(index._saved_storage_version())
+    # A host-visible alias can change without bumping the storage version.
+    ver = tuple(index._host_cache_version())
+    if not ver:
+        return _normalize_write_index(index, dim_size)
     dt = _jittor_dtype_name(index.dtype)
     dev_id = int(getattr(index, "device_id", -1))
     key = (id(index), ver, dt, dev_id, dim_size)
     cached = _SINGLE_AXIS_NORM_CACHE.get(key)
-    if cached is not None and cached[0] is index:
+    if (cached is not None and cached[0] is index
+            and cached[2] == tuple(cached[1]._host_cache_version())):
         _SINGLE_AXIS_NORM_CACHE.move_to_end(key)
         return cached[1]
-    with device_scope_like(index), jt.no_grad():
-        norm = (index + (index < 0).cast(index.dtype) * dim_size).stop_grad()
+    norm = _normalize_write_index(index, dim_size)
+    norm_ver = tuple(norm._host_cache_version())
+    if not norm_ver or ver != tuple(index._host_cache_version()):
+        return norm
     if len(_SINGLE_AXIS_NORM_CACHE) >= _SINGLE_AXIS_NORM_CACHE_MAX:
         _SINGLE_AXIS_NORM_CACHE.popitem(last=False)
-    _SINGLE_AXIS_NORM_CACHE[key] = (index, norm)
+    _SINGLE_AXIS_NORM_CACHE[key] = (index, norm, norm_ver)
     return norm
 
 
@@ -54,7 +77,7 @@ def _single_axis_index_copy(x, slices, value):
     One 1-D index and full slices on the remaining axes describe index_copy.
     Building a coordinate tensor for every axis makes IndexPut materialize a
     grid as large as the source. IndexCopy consumes the one index directly,
-    with the same independent output and without reading indices on the host.
+    with the same independent output and a scalar bounds check on cache miss.
     """
     if not (
         getattr(jt.flags, "no_grad", 0)
@@ -400,15 +423,8 @@ class SetItemACL(jt.Function):
                     idx = jt.array([s], dtype=index_dtype).reshape(target).contiguous()
                 else:
                     idx = s.cast(index_dtype)
-                    dim_size = int(x.shape[dim])
-                    # Normalize only valid negative indices [-dim_size, -1] to [0, dim_size - 1];
-                    # map invalid indices < -dim_size to dim_size so CANN IndexCheckKernel
-                    # rejects them deterministically instead of double-wrapping them.
-                    dim_size_var = jt.array(dim_size, dtype=index_dtype)
-                    neg_bound_var = jt.array(-dim_size, dtype=index_dtype)
-                    zero_var = jt.array(0, dtype=index_dtype)
-                    idx = jt.ternary(idx < neg_bound_var, dim_size_var, idx)
-                    idx = jt.ternary(idx < zero_var, idx + dim_size_var, idx)
+                    if 0 not in logical_shape:
+                        idx = _normalize_write_index(idx, int(x.shape[dim]))
                     s_shape = tuple(int(d) for d in idx.shape)
                     if total_ndim == 0:
                         target = (1,)
