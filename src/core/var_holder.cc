@@ -3659,10 +3659,13 @@ VarHolder* VarHolder::storage_data_alias() {
 }
 
 VarHolder* VarHolder::strided_view(
-        NanoVector shape, NanoVector strides, int64 storage_offset) {
+        NanoVector shape, NanoVector strides, int64 storage_offset, bool follow_source_dtype) {
     auto* out = new VarHolder(make_strided_view(
         grad_input(), NanoVector(shape), NanoVector(strides), storage_offset, -1));
-    out->attach_view(this, VarViewStep(move(shape), move(strides), storage_offset, var->dtype()));
+    // A logical index keeps its element coordinates if assign() changes
+    // the source dtype. Explicit storage views retain their original dtype.
+    auto view_dtype = follow_source_dtype ? ns_void : var->dtype();
+    out->attach_view(this, VarViewStep(move(shape), move(strides), storage_offset, view_dtype));
     return out;
 }
 

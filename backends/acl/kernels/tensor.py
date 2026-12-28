@@ -665,12 +665,23 @@ def _static_basic_view_index(index):
 def getitem_acl(x, slices, return_x=None):
     if return_x is not None:
         return None
-    if (jt.flags.no_grad or x.is_stop_grad()) and _static_basic_view_index(slices):
-        # GetitemOp already carries positive strides and the storage offset.
-        # The public indexing owner records writeback to the base afterwards.
-        # Inference needs neither a SliceV2 copy nor a generated gradient;
-        # training keeps the existing Concat gradient for last-axis slices.
-        return jt.core.ops.getitem(x, slices)
+    inserts_axis = slices is None or (
+        type(slices) is tuple and any(item is None for item in slices))
+    if (jt.flags.no_grad or x.is_stop_grad() or inserts_axis) and _static_basic_view_index(slices):
+        # Keep GetitemOp's offset and positive slice strides. Only native
+        # Var indexing follows NumPy's zero stride for inserted axes. Tensor
+        # frontends retain the core unsqueeze layout.
+        result = jt.core.ops.getitem(x, slices)
+        if type(x) is jt.Var and inserts_axis:
+            items = (None,) if slices is None else slices
+            strides = list(result._storage_strides())
+            for axis in _get_insert_positions(x, items):
+                strides[axis] = 0
+            # Record the selection first. The strided view then flattens to
+            # the same root and replays both steps on a base reassignment.
+            result._set_view_of(x, slices)
+            return result._strided_view(result.shape, strides, 0, follow_source_dtype=True)
+        return result
     selected = single_axis_gather_acl(x, slices)
     if selected is not None:
         return selected

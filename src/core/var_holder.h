@@ -696,7 +696,8 @@ public:
     // @pyjt(_storage_data_alias)
     VarHolder* storage_data_alias();
     // @pyjt(_strided_view)
-    VarHolder* strided_view(NanoVector shape, NanoVector strides, int64 storage_offset);
+    VarHolder* strided_view(NanoVector shape, NanoVector strides, int64 storage_offset,
+                            bool follow_source_dtype=false);
     // @pyjt(_strided_view_from)
     VarHolder* strided_view_from(
         VarHolder* grad_src, NanoVector shape, NanoVector strides, int64 storage_offset,
