@@ -357,37 +357,47 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
 
 
 def _portable_total_norm(grads, p, _across, acc_dtype):
-    if p == 0.0:
-        # torch first computes each tensor's zero-norm, then the zero-norm of
-        # those scalars: this counts tensors containing at least one nonzero.
-        nonempty = []
-        for g in grads:
-            x = g.abs() if "complex" in _jittor_dtype_name(g.dtype) else g
-            nonempty.append((_across((x != 0).sum(), "max") != 0).reshape((1,)))
-        total = jt.concat(nonempty).sum().cast(acc_dtype)
-    else:
-        parts = []
-        for g in grads:
-            x = g.abs() if "complex" in _jittor_dtype_name(g.dtype) else g
-            parts.append(x.cast(acc_dtype).reshape((-1,)))
-        flat = jt.concat(parts)
-        ax = flat.abs()
-        if p == float("inf"):
-            local = ax.max() if int(flat.numel()) else jt.array(0.0).cast(acc_dtype)
-            total = _across(local, "max")
-        elif p == float("-inf"):
-            local = ax.min() if int(flat.numel()) else jt.array(float("inf")).cast(acc_dtype)
-            total = _across(local, "min")
+    # Reduce each tensor first. This avoids materializing a flat copy of the
+    # entire model in the accumulation dtype when a fused kernel declines.
+    parts = []
+    for grad in grads:
+        x = grad.abs() if "complex" in _jittor_dtype_name(grad.dtype) else grad
+        if p == 0.0:
+            # Count tensors with any nonzero shard, once per logical tensor.
+            present = _across((x != 0).sum(), "max") != 0
+            parts.append(present.cast(acc_dtype))
+            continue
+        x = x.cast(acc_dtype)
+        if p == 2.0:
+            parts.append((x * x).sum())
         elif p == 1.0:
-            total = _across(ax.sum(), "sum")
-        elif p == 2.0:
-            # The cross-rank sum has to happen on the sum of squares, before
-            # the square root -- combining per-rank norms afterwards would be
-            # a different (and wrong) quantity.
-            total = jt.sqrt(_across((flat * flat).sum(), "sum"))
+            parts.append(x.abs().sum())
+        elif p == float("inf"):
+            parts.append(x.abs().max() if x.numel() else x.sum())
+        elif p == float("-inf"):
+            # Negative orders reject empty tensors at the public boundary.
+            parts.append(x.abs().min())
         else:
-            total = _across((ax ** p).sum(), "sum") ** (1.0 / p)
+            parts.append((x.abs() ** p).sum())
 
+    # Pairwise reduction bounds graph depth. A shard collective must see
+    # the sum of powers before applying the final root.
+    if p == float("inf"):
+        how, combine = "max", jt.maximum
+    elif p == float("-inf"):
+        how, combine = "min", jt.minimum
+    else:
+        how, combine = "sum", jt.add
+    while len(parts) > 1:
+        partial = [combine(parts[i], parts[i + 1]) for i in range(0, len(parts) - 1, 2)]
+        if len(parts) % 2:
+            partial.append(parts[-1])
+        parts = partial
+    total = parts[0] if p == 0.0 else _across(parts[0], how)
+    if p == 2.0:
+        total = jt.sqrt(total)
+    elif p not in (0.0, 1.0, float("inf"), float("-inf")):
+        total = total ** (1.0 / p)
     return total
 
 
