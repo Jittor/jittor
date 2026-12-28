@@ -2166,8 +2166,6 @@ from .shape_api import (
     _shape_log1p,
     _shape_square,
     _shape_square_,
-    _shape_clamp_min,
-    _shape_clamp_max,
     _shape_bmm,
     _shape_mm,
     _shape_mv,
@@ -2326,8 +2324,6 @@ def install_methods(ctx):
     Var.log1p = _shape_log1p
     if not hasattr(Var, "square"):      Var.square = _shape_square
     if not hasattr(Var, "square_"):     Var.square_ = _shape_square_
-    if not hasattr(Var, "clamp_min"):   Var.clamp_min = _shape_clamp_min
-    if not hasattr(Var, "clamp_max"):   Var.clamp_max = _shape_clamp_max
     _orig_index_add_inplace = getattr(Var, "index_add_", None)
     if _orig_index_add_inplace is not None and not getattr(_orig_index_add_inplace, "_torch_returns_self", False):
         _index_add_inplace._torch_returns_self = True

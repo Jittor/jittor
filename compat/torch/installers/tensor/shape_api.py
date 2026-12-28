@@ -1044,14 +1044,6 @@ def _shape_square_(self):
     return _ip(self, src * src, preserve_storage=True)
 
 
-def _shape_clamp_min(self, v):
-    return jt.maximum(self, v)
-
-
-def _shape_clamp_max(self, v):
-    return jt.minimum(self, v)
-
-
 def _shape_bmm(self, other):
     return jt.matmul(self, other)
 

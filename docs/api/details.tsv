@@ -107,12 +107,12 @@ jittor.Var.chunk torch.Tensor.chunk	@return	按顺序返回切片序列。每块
 jittor.Var.chunk torch.Tensor.chunk	chunks	期望的分块数，取正整数。	Requested number of chunks, a positive integer.
 jittor.Var.chunk torch.Tensor.chunk	dim	切分轴，负数从最后一轴开始计数。	Axis to split. Negative indices count from the end.
 jittor.Var.chunk torch.Tensor.chunk	x	沿指定轴切分的张量，其余轴保持不变。	Tensor to split along one axis, leaving the other axes intact.
-jittor.Var.clamp jittor.Var.clamp_ jittor.clamp jittor.clamp_ torch.Tensor.clamp torch.Tensor.clamp_ torch.Tensor.clip torch.Tensor.clip_ torch.clamp torch.clamp_ torch.clip	@note	下界超过上界时，对应的有限值取上界。	Where the lower bound exceeds the upper bound, finite values become the upper bound.
+jittor.Var.clamp jittor.Var.clamp_ jittor.clamp jittor.clamp_ torch.Tensor.clamp torch.Tensor.clamp_ torch.Tensor.clip torch.Tensor.clip_ torch.clamp torch.clamp_ torch.clip torch.clip_	@note	下界超过上界时，对应的有限值取上界。	Where the lower bound exceeds the upper bound, finite values become the upper bound.
 jittor.Var.clamp jittor.clamp torch.Tensor.clamp torch.Tensor.clip torch.clamp torch.clip	@return	返回逐元素限制范围的张量。仅给出一个界限时，另一侧不受限制。	Returns a tensor clipped elementwise. Supplying only one bound leaves the other side unrestricted.
 jittor.Var.clamp jittor.Var.clamp_ jittor.clamp jittor.clamp_	max_v	上界，可为标量或可广播的张量。	Upper bound, either a scalar or a broadcastable tensor.
 jittor.Var.clamp jittor.Var.clamp_ jittor.clamp jittor.clamp_	min_v	下界，可为标量或可广播的张量。	Lower bound, either a scalar or a broadcastable tensor.
 jittor.Var.clamp jittor.Var.clamp_ jittor.clamp jittor.clamp_	x	待限制取值范围的张量。	Tensor whose values are to be bounded.
-jittor.Var.clamp_ jittor.clamp_ torch.Tensor.clamp_ torch.Tensor.clip_ torch.clamp_	@return	先应用下界再应用上界，将结果写回并返回原张量。	Applies the lower bound followed by the upper bound, writes the result back and returns the original tensor.
+jittor.Var.clamp_ jittor.clamp_ torch.Tensor.clamp_ torch.Tensor.clip_ torch.clamp_ torch.clip_	@return	先应用下界再应用上界，将结果写回并返回原张量。	Applies the lower bound followed by the upper bound, writes the result back and returns the original tensor.
 jittor.Var.clone jittor.Var.copy jittor.clone jittor.copy jittor.misc.clone jittor.ops.copy torch.Tensor.copy torch.clone	@return	返回独立存储的同形状、同类型副本。反向传播时梯度原样传给输入。	Returns a copy with independent storage, preserving shape and dtype. Gradients pass through to the input unchanged.
 jittor.Var.clone jittor.clone jittor.copy jittor.misc.clone jittor.ops.copy	x	需要独立副本的源张量。	Source tensor to copy into independent storage.
 jittor.Var.conj jittor.conj jittor.ops.conj torch.Tensor.conj torch.conj	@return	返回同形状、同类型的张量。复数元素仅虚部变号，实数输入保持不变。	Returns a tensor of the same shape and dtype. Only the imaginary part changes sign, leaving real inputs unchanged.
@@ -1732,16 +1732,17 @@ torch.Tensor.cholesky_inverse torch.Tensor.cholesky_solve torch.cholesky_inverse
 torch.Tensor.cholesky_solve torch.cholesky_solve	@return	通过两次三角求解返回 A X = B 的解 X，末两轴为 (n, k)。	Returns the solution X of A X = B via two triangular solves. The final two dimensions are (n, k).
 torch.Tensor.cholesky_solve torch.cholesky_solve	B	形状为 (..., n, k) 的右端项，每列对应一个待求解的向量。	Right-hand sides of shape (..., n, k), one vector per column.
 torch.Tensor.cholesky_solve torch.cholesky_solve	L	形状为 (..., n, n) 的 Cholesky 三角因子，前导轴为批次。	Triangular Cholesky factor of shape (..., n, n), with optional leading batch axes.
-torch.Tensor.clamp torch.Tensor.clamp_ torch.Tensor.clamp_max_ torch.Tensor.clip torch.Tensor.clip_ torch.clamp torch.clamp_ torch.clip	max	上界，可为标量或可广播的张量。	Upper bound, either a scalar or a broadcastable tensor.
-torch.Tensor.clamp torch.Tensor.clamp_ torch.Tensor.clip torch.Tensor.clip_ torch.clamp torch.clamp_ torch.clip	max_v	max 为空时使用的上界，支持标量或张量。	Alternative scalar or tensor upper bound used when max is None.
-torch.Tensor.clamp torch.Tensor.clamp_ torch.Tensor.clamp_min_ torch.Tensor.clip torch.Tensor.clip_ torch.clamp torch.clamp_ torch.clip	min	下界，可为标量或可广播的张量。	Lower bound, either a scalar or a broadcastable tensor.
-torch.Tensor.clamp torch.Tensor.clamp_ torch.Tensor.clip torch.Tensor.clip_ torch.clamp torch.clamp_ torch.clip	min_v	min 为空时使用的下界，支持标量或张量。	Alternative scalar or tensor lower bound used when min is None.
+torch.Tensor.clamp torch.Tensor.clamp_ torch.Tensor.clamp_max_ torch.Tensor.clip torch.Tensor.clip_ torch.clamp torch.clamp_ torch.clip torch.clamp_max_ torch.clip_	max	上界，可为标量或可广播的张量。	Upper bound, either a scalar or a broadcastable tensor.
+torch.Tensor.clamp torch.Tensor.clamp_ torch.Tensor.clip torch.Tensor.clip_ torch.clamp torch.clamp_ torch.clip torch.clip_	max_v	max 为空时使用的上界，支持标量或张量。	Alternative scalar or tensor upper bound used when max is None.
+torch.Tensor.clamp torch.Tensor.clamp_ torch.Tensor.clamp_min_ torch.Tensor.clip torch.Tensor.clip_ torch.clamp torch.clamp_ torch.clip torch.clamp_min_ torch.clip_	min	下界，可为标量或可广播的张量。	Lower bound, either a scalar or a broadcastable tensor.
+torch.Tensor.clamp torch.Tensor.clamp_ torch.Tensor.clip torch.Tensor.clip_ torch.clamp torch.clamp_ torch.clip torch.clip_	min_v	min 为空时使用的下界，支持标量或张量。	Alternative scalar or tensor lower bound used when min is None.
 torch.Tensor.clamp_max torch.clamp_max	@return	返回输入与上界逐元素取较小值的结果。	Returns the elementwise minimum of the input and the upper bound.
-torch.Tensor.clamp_max torch.clamp_max	v	上界，可为标量或可广播的张量。	Upper bound, either a scalar or a broadcastable tensor.
-torch.Tensor.clamp_max_	@return	用上界替换高于上界的值，并返回原张量。	Replaces values above the upper bound in place and returns the original tensor.
+torch.Tensor.clamp_max torch.clamp_max	max	上界，可为标量或可广播的张量。	Upper bound, either a scalar or a broadcastable tensor.
+torch.Tensor.clamp_max_ torch.clamp_max_	@return	用上界替换高于上界的值，并返回原张量。	Replaces values above the upper bound in place and returns the original tensor.
 torch.Tensor.clamp_min torch.clamp_min	@return	返回输入与下界逐元素取较大值的结果。	Returns the elementwise maximum of the input and the lower bound.
-torch.Tensor.clamp_min torch.clamp_min	v	下界，可为标量或可广播的张量。	Lower bound, either a scalar or a broadcastable tensor.
-torch.Tensor.clamp_min_	@return	用下界替换低于下界的值，并返回原张量。	Replaces values below the lower bound in place and returns the original tensor.
+torch.Tensor.clamp torch.Tensor.clamp_ torch.Tensor.clamp_max torch.Tensor.clamp_max_ torch.Tensor.clamp_min torch.Tensor.clamp_min_ torch.Tensor.clip torch.Tensor.clip_	input	调用此方法的张量。使用 x.clamp(...) 等实例方法时，x 已提供此参数。	Tensor on which the method is called. In an instance call such as x.clamp(...), x supplies this argument.
+torch.Tensor.clamp_min torch.clamp_min	min	下界，可为标量或可广播的张量。	Lower bound, either a scalar or a broadcastable tensor.
+torch.Tensor.clamp_min_ torch.clamp_min_	@return	用下界替换低于下界的值，并返回原张量。	Replaces values below the lower bound in place and returns the original tensor.
 torch.Tensor.conj_physical torch.conj_physical	@return	返回逐元素取共轭的同形状张量。省略 out 时即使是实数输入也会生成独立副本。	Returns the elementwise conjugate with unchanged shape. Without out, even a real input produces an independent copy.
 torch.Tensor.conj_physical torch.conj torch.conj_physical	input	取共轭的实数或复数张量。	Real or complex tensor to conjugate.
 torch.Tensor.copy_	@return	把源数据转换到目标张量的类型和设备，写入目标并返回目标张量。	Converts the source to the destination dtype and device, writes it into the destination and returns that tensor.
@@ -1851,7 +1852,7 @@ torch.cdist	compute_mode	兼容参数，当前实现不据此切换距离计算�
 torch.cdist	p	非负距离阶数。默认 2 为欧氏距离，0 统计不同坐标数，正无穷取最大绝对差。	Nonnegative order. The default 2 gives Euclidean distance, zero counts differing coordinates and positive infinity takes the largest absolute difference.
 torch.cdist	x1	第一组点，形状为 (..., P, M)，每点有 M 个坐标。	First point set of shape (..., P, M), with M coordinates per point.
 torch.cdist	x2	第二组点，形状为 (..., R, M)，特征维度必须与 x1 相同。	Second point set of shape (..., R, M), with the same feature width as x1.
-torch.clamp torch.clamp_max torch.clamp_min torch.clip	input	待限制取值范围的张量。	Tensor whose values are to be bounded.
+torch.clamp torch.clamp_max torch.clamp_min torch.clip torch.clamp_ torch.clamp_max_ torch.clamp_min_ torch.clip_	input	待限制取值范围的张量。	Tensor whose values are to be bounded.
 torch.clear_autocast_cache	@return	返回 None。Jittor 按算子转换精度，未缓存低精度权重副本，因此此调用不会改变自动混合精度设置。	Returns None. Jittor casts operands per operator and keeps no cached low-precision weight copies, so this call leaves autocast settings unchanged.
 torch.clone	input	需要独立副本的源张量。	Source tensor to copy into independent storage.
 torch.clone	memory_format	可选的布局要求，支持 preserve_format、contiguous_format 和 channels_last_3d。	Optional layout request. Supported formats include preserve_format, contiguous_format and channels_last_3d.

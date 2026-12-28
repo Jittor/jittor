@@ -4636,12 +4636,18 @@ def _api_cumsum_(self, dim, *, dtype=None):
     return _ip(self, res, preserve_storage=True)
 
 
-def _api_clamp_min(input, v):
-    return _clamp(input, min=v)
+def _required_clamp_bound(value):
+    if value is None:
+        raise TypeError("expected a number or Tensor as the clamp bound")
+    return value
 
 
-def _api_clamp_max(input, v):
-    return _clamp(input, max=v)
+def _api_clamp_min(input, min):
+    return _clamp(input, min=_required_clamp_bound(min))
+
+
+def _api_clamp_max(input, max):
+    return _clamp(input, max=_required_clamp_bound(max))
 
 
 def _inplace_saved_cuda_self(self):
@@ -4656,21 +4662,19 @@ def _inplace_saved_cuda_self(self):
     return self
 
 
-def _api_clamp_min_(self, min):
-    return _ip(self, _clamp(_inplace_saved_cuda_self(self), min=min), preserve_storage=True)
+def _api_clamp_min_(input, min):
+    return _api_clamp_alias(input, min=_required_clamp_bound(min))
 
 
-def _api_clamp_max_(self, max):
-    return _ip(self, _clamp(_inplace_saved_cuda_self(self), max=max), preserve_storage=True)
+def _api_clamp_max_(input, max):
+    return _api_clamp_alias(input, max=_required_clamp_bound(max))
 
 
-def _api_clamp(self, min=None, max=None, min_v=None, max_v=None):
-    return _clamp(self, min, max, min_v, max_v)
-
-
-def _api_clamp_alias(self, min=None, max=None, min_v=None, max_v=None):
-    return _ip(self, _clamp(_inplace_saved_cuda_self(self), min, max, min_v, max_v),
-               preserve_storage=True)
+def _api_clamp_alias(input, min=None, max=None, min_v=None, max_v=None):
+    if min is max is min_v is max_v is None:
+        raise RuntimeError("At least one of 'min' or 'max' must not be None")
+    value = _clamp(_inplace_saved_cuda_self(input), min, max, min_v, max_v)
+    return _write_inplace_arithmetic_result(input, value)
 
 
 def _api_ne(self, other):
