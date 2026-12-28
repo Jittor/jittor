@@ -101,6 +101,7 @@ print(f"NATIVE_GLOO_RANK_{rank}_OK", flush=True)
 _TORCH_GLOO_DDP_WORKER = r"""
 import os
 import numpy as np
+import jittor as jt  # Install the requested shim in a fresh rank process.
 import torch
 import torch.nn as nn
 import torch.distributed as dist
@@ -116,6 +117,7 @@ assert dist.get_backend() == "gloo"
 
 # Tensor & object collectives
 t = torch.tensor([float(rank + 1), float(rank + 3)], dtype=torch.float32)
+assert isinstance(t, jt.Var)
 dist.all_reduce(t, op=dist.ReduceOp.SUM)
 np.testing.assert_allclose(t.numpy(), [3.0, 7.0], rtol=1e-5)
 
@@ -185,6 +187,18 @@ class TestNativeGlooCpuBackend(unittest.TestCase):
         # on a brand-new JITTOR_HOME.
         import jittor  # noqa: F401
 
+    def _assert_workers(self, done, logdir, world_size, prefix):
+        # The launcher can stop rank zero after a different rank failed.
+        logs = {}
+        for rank in range(world_size):
+            path = Path(logdir) / f"rank{rank}.log"
+            logs[rank] = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+        diagnostic = [done.stdout[-2000:]]
+        diagnostic.extend(f"RANK{rank}:\n{log[-2000:]}" for rank, log in logs.items())
+        self.assertEqual(done.returncode, 0, "\n".join(diagnostic))
+        for rank, log in logs.items():
+            self.assertIn(f"{prefix}_GLOO_RANK_{rank}_OK", log)
+
     def test_jtrun_gloo_three_rank_collectives_and_autograd_without_mpi(self):
         with tempfile.TemporaryDirectory() as tmp:
             done = run_python_child(
@@ -201,14 +215,7 @@ class TestNativeGlooCpuBackend(unittest.TestCase):
                 merge_stderr=True,
                 timeout=180,
             )
-            logs = {
-                r: (Path(tmp) / f"rank{r}.log").read_text(encoding="utf-8", errors="replace")
-                if (Path(tmp) / f"rank{r}.log").is_file() else ""
-                for r in range(3)
-            }
-            self.assertEqual(done.returncode, 0, f"{done.stdout[-2000:]}\nRANK0:\n{logs[0][-2000:]}")
-            for r in range(3):
-                self.assertIn(f"NATIVE_GLOO_RANK_{r}_OK", logs[r])
+            self._assert_workers(done, tmp, 3, "NATIVE")
 
     def test_torch_distributed_gloo_two_rank_cpu_training_without_mpi(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -219,6 +226,7 @@ class TestNativeGlooCpuBackend(unittest.TestCase):
                 env={
                     "CUDA_VISIBLE_DEVICES": "",
                     "JITTOR_TORCH_SHIM": "1",
+                    "REAL_TORCH_SITE": "",
                     "JT_BUILD_USE_MPI": "0",
                     "JT_BUILD_USE_NCCL": "0",
                     "JT_BUILD_USE_MKL": "0",
@@ -226,14 +234,7 @@ class TestNativeGlooCpuBackend(unittest.TestCase):
                 merge_stderr=True,
                 timeout=180,
             )
-            logs = {
-                r: (Path(tmp) / f"rank{r}.log").read_text(encoding="utf-8", errors="replace")
-                if (Path(tmp) / f"rank{r}.log").is_file() else ""
-                for r in range(2)
-            }
-            self.assertEqual(done.returncode, 0, f"{done.stdout[-2000:]}\nRANK0:\n{logs[0][-2000:]}")
-            for r in range(2):
-                self.assertIn(f"TORCH_GLOO_RANK_{r}_OK", logs[r])
+            self._assert_workers(done, tmp, 2, "TORCH")
 
 
 if __name__ == "__main__":
