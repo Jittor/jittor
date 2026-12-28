@@ -370,54 +370,8 @@ void SetitemOp::jit_prepare(JK& jk) {
         << "«Td:" << (has_const_val ? const_dtype : input(1)->dtype())
         << "«BMASK=" << JK::hex((uint)bmask);
     if (has_const_val) jk << "«CONST_VAL=1";
-    // TODO: merge code
-    auto in = inputs().front();
-    int idim = i_to_vs.size();
-    jk << "«Ti:" << in->dtype();
-    jk << "«IDIM=" << JK::hex(i_to_vs.size());
-    jk << "«ODIM=" << JK::hex(o_shape.size());
-    if (first_oid_of_var>=0) {
-        jk << "«FOV=" << JK::hex(first_oid_of_var);
-        jk << "«VD=" << JK::hex(var_dim);
-    }
-    for (int i=0; i<idim; i++) {
-        auto iv = i_to_vs[i];
-        auto io = i_to_o[i];
-        jk << "«IV" << JK::dec(i) << ':' << JK::sdec(iv);
-        jk << "«IO" << JK::dec(i) << ':' << JK::sdec(io);
-        if (iv < 0) continue;
-        auto& v = vs.slices[iv];
-        if (io==-1) {
-            if (v.is_int()) {
-                jk << "«VS" << JK::dec(i) << ":-1";
-            } else
-            if (v.is_str()) {
-                jk << "«VS" << JK::dec(i) << ":-5";
-                jk << "«VSS" << JK::dec(i) << ":" << v.get_str();
-            } else {
-                ASSERT(v.is_var());
-                auto var = v.var;
-                auto vshape = var->shape;
-                auto vdim = vshape.size();
-                int vsmask = 0;
-                for (int j=0; j<vdim; j++) {
-                    int k = first_oid_of_var+j+var_dim-vdim;
-                    if (vshape[j] == o_shape[k])
-                        vsmask |= (int)(1u<<(j+var_dim-vdim));
-                }
-                jk << "«VS" << JK::dec(i) << '=' << JK::hex((uint)vsmask);
-                jk << "«VST" << JK::dec(i) << ':' << var->dtype();
-            }
-        } else
-        if (io>=0) {
-            ASSERT(v.is_slice());
-            jk << "«VS" << JK::dec(i) << ':';
-            if (std::abs(v.slice.step) <= 1)
-                jk << JK::sdec(v.slice.step);
-            else
-                jk << '0';
-        }
-    }
+    append_index_slice_key(jk, inputs().front()->dtype(), vs, first_oid_of_var, var_dim,
+                           i_to_vs, i_to_o, o_shape);
 }
 
 #else // JIT
