@@ -746,11 +746,15 @@ class Identity(nn.Module):
     def execute(self, x): return x
 
 
-class ModuleDict(nn.Module):
+class _ModuleDictMixin:
+    """Register borrowed children on the active frontend's Module."""
+
+    __slots__ = ()
+
     def __init__(self, modules=None):
         super().__init__()
         self._keys = []
-        if modules:
+        if modules is not None:
             self.update(modules)
     def update(self, modules):
         items = modules.items() if hasattr(modules, "items") else modules

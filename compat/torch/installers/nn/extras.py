@@ -665,10 +665,13 @@ def _install_nn_extras(nn, registry=None):
     # ModuleList/Sequential/ModuleDict usually exist; alias ParameterList if not
     if not hasattr(nn, "ParameterList"):
         nn.ParameterList = nn.ModuleList if hasattr(nn, "ModuleList") else list
-    # ModuleDict (peft LoRA layers need it); jittor lacks it.
     if not hasattr(nn, "ModuleDict"):
-        ModuleDict = _adapt_extra(_extra_api.ModuleDict, active_registry)
-        nn.ModuleDict = ModuleDict
+        # ModuleDict borrows its values. Native layer adoption cannot discover
+        # children inside a one-shot iterable before its constructor runs.
+        nn.ModuleDict = type(
+            "ModuleDict", (_extra_api._ModuleDictMixin, nn.Module),
+            {"__module__": "torch.nn", "__slots__": ()},
+        )
 
     # Layer classes torch has that jittor.nn may lack -- needed at least for
     # isinstance() checks in model init. Provide a distinct empty subclass so
