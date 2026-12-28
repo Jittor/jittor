@@ -2426,8 +2426,13 @@ def _install_distributed(g, registry=None):
     register_api_bindings(join_mod, "torch.distributed.algorithms.join",
         ("Join", "Joinable", "JoinHook"), Fidelity.UNIMPLEMENTED,
         "Import-compatible context and hooks do not implement uneven-input communication")
+    for namespace in (checkpoint, checkpoint_fs):
+        register_api_bindings(namespace, namespace.__name__,
+            ("FileSystemReader", "FileSystemWriter"), Fidelity.APPROXIMATE,
+            "Path holders only. Use checkpoint_id= for built-in filesystem I/O. "
+            "External storage_reader= and storage_writer= are unsupported.")
     register_api_bindings(checkpoint, "torch.distributed.checkpoint",
-        ("load_state_dict", "save_state_dict", "load", "save", "FileSystemReader", "FileSystemWriter"),
+        ("load_state_dict", "save_state_dict", "load", "save"),
         Fidelity.APPROXIMATE,
         "Default filesystem plan only: each rank writes its own shards with "
         "torch.save under <checkpoint_id>/<rank>/, rank 0 writes .metadata, "

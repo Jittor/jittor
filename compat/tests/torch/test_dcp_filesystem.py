@@ -171,6 +171,48 @@ class TestUnsupportedOptions(unittest.TestCase):
                 dcp.save({"w": torch.ones(2)}, checkpoint_id=directory,
                          unexpected_option=True)
 
+    def test_filesystem_types_are_path_holders_only(self):
+        from jittor.compat.torch.fidelity import Fidelity, fidelity_of
+
+        filesystem = sys.modules["torch.distributed.checkpoint.filesystem"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "pending")
+            for name in ("FileSystemReader", "FileSystemWriter"):
+                owner = getattr(dcp, name)
+                self.assertIs(getattr(filesystem, name), owner)
+                self.assertEqual(owner(path).path, path)
+                for module in (dcp, filesystem):
+                    record = fidelity_of(module.__name__ + "." + name)
+                    self.assertIs(record.implementation, owner)
+                    self.assertIs(record.level, Fidelity.APPROXIMATE)
+                    self.assertIn("Path holders only", record.detail)
+                    self.assertIn("checkpoint_id=", record.detail)
+            self.assertFalse(os.path.exists(path))
+
+    def test_unsupported_options_fail_before_io_or_state_access(self):
+        class Untouched(Stateful):
+            def state_dict(self):
+                raise AssertionError("save accessed application state")
+
+            def load_state_dict(self, state_dict):
+                raise AssertionError("load mutated application state")
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = os.path.join(directory, "uncreated")
+            state = {"app": Untouched()}
+            save_options = dict(storage_writer=dcp.FileSystemWriter(target),
+                                planner=object(), async_staging=True, dedup_save=True)
+            load_options = dict(storage_reader=dcp.FileSystemReader(target),
+                                planner=object(), dedup_load=True)
+            for call, options in ((dcp.save, save_options), (dcp.save_state_dict, save_options),
+                                  (dcp.load, load_options), (dcp.load_state_dict, load_options)):
+                for key, value in options.items():
+                    with self.subTest(entry=call.__name__, option=key):
+                        message = "storage" if key.startswith("storage_") else key
+                        with self.assertRaisesRegex(NotImplementedError, message):
+                            call(state, checkpoint_id=target, **{key: value})
+                        self.assertFalse(os.path.exists(target))
+
     def test_default_planner_still_refuses_construction(self):
         planner = sys.modules["torch.distributed.checkpoint.default_planner"]
         with self.assertRaisesRegex(NotImplementedError, "planning"):
