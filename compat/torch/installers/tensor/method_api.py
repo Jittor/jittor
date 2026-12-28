@@ -496,7 +496,9 @@ def _torch_setitem(self, slices, value):
                         rhs = _owner._move_to_cuda_index(rhs, self.device)
                 rhs = rhs.cast(self.dtype).broadcast(self.shape)
             else:
-                rhs = _owner.jt.full(self.shape, value, dtype=self.dtype)
+                # Native full creates a trainable leaf. A Python literal
+                # contributes no autograd edge to the in-place blend.
+                rhs = _owner.jt.full_like(self, value).stop_grad()
             _ip(self, _owner.jt.ternary(mask, rhs, self), preserve_storage=True)
         return self
     # A lower-rank boolean mask with a per-selected-row source (for example
