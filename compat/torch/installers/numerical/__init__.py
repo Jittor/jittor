@@ -1736,7 +1736,7 @@ def install_parity(ctx):
         cholesky, cholesky_ex, cholesky_inverse, cholesky_solve, cov, det, dsmm, ger,
         lstsq, pinv, pinverse, slogdet, spmm, vecdot,
         eigh, eigvalsh, qr, cross,
-        dot, inner, neg, bitwise_left_shift, bitwise_right_shift,
+        dot, inner, neg,
         _convert_weight_to_int4pack_for_cpu, _weight_int4pack_mm_for_cpu, _grouped_mm,
         _weight_int8pack_mm, lu_factor, lu_factor_ex, lu_solve,
     )
@@ -1780,8 +1780,6 @@ def install_parity(ctx):
         ("dot", dot),
         ("inner", inner),
         ("neg", neg),
-        ("bitwise_left_shift", bitwise_left_shift),
-        ("bitwise_right_shift", bitwise_right_shift),
         ("cholesky_solve", cholesky_solve),
         ("cholesky_inverse", cholesky_inverse),
         ("pinverse", pinverse),

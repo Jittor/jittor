@@ -5961,6 +5961,9 @@ torch.Tensor.binary	@note	广播从最右侧维度开始对齐。对齐的维度
 torch.Tensor.bitwise_and torch.Tensor.bitwise_or torch.Tensor.bitwise_xor	y	右操作数张量，数据类型为整数或布尔类型。	Right-hand tensor operand with an integer or Boolean dtype.
 torch.Tensor.bitwise_and	@return	返回当前张量与 y 逐元素按位与的结果张量。	Returns a tensor containing the elementwise bitwise AND of the receiver and y.
 torch.Tensor.bitwise_and	@note	当前张量也必须为整数或布尔类型。也可写作 self & y。	The receiver must also have an integer or Boolean dtype. This operation is also available as self & y.
+torch.Tensor.bitwise_left_shift torch.Tensor.bitwise_right_shift	other	每个元素的移位位数，可传入整数或可广播的整数张量。	Shift counts as an integer or a broadcastable integer tensor.
+torch.Tensor.bitwise_left_shift	@return	返回逐元素按位左移后的整数张量。	Returns the integer tensor obtained by shifting each element left.
+torch.Tensor.bitwise_right_shift	@return	返回逐元素按位右移后的整数张量。	Returns the integer tensor obtained by shifting each element right.
 torch.Tensor.bitwise_not	@return	返回对当前张量逐元素按位取反的结果张量。	Returns a tensor containing the elementwise bitwise complement of the receiver.
 torch.Tensor.bitwise_not	@note	当前张量的数据类型须为整数或布尔类型。	The receiving tensor must have an integer or Boolean dtype.
 torch.Tensor.bitwise_or	@return	返回当前张量与 y 逐元素按位或的结果张量。	Returns a tensor containing the elementwise bitwise OR of the receiver and y.

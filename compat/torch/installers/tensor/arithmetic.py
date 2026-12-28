@@ -7,6 +7,8 @@ import numpy as np
 
 from jittor._core.dtypes import var_dtype_name
 from ...context import get_install_context
+from ...frontend import tensor_frontend
+from ...tensor_state import compatibility_owner
 from ...types import _device_type_name, _dtype_to_str
 
 
@@ -51,6 +53,69 @@ def _half_scalar_product(x, scale):
     local._set_grad_hook(_round_half_gradient)
     expanded._set_grad_hook(_round_half_gradient)
     return (x.float32() * expanded).float16()
+
+
+_EAGER_SHIFT = getattr(jt.core, "_cuda_eager_bitwise", None)
+
+
+def _bitwise_binary(fn, left, right, *, shift_out=None):
+    # Promotion must happen before broadcasting. Once a scalar has
+    # expanded, the kernel cannot distinguish its rank from the vector's.
+    if (shift_out is None and isinstance(left, jt.Var) and isinstance(right, jt.Var)
+            and left.dtype == right.dtype):
+        return fn(left, right)
+    from ..core import _result_type_many
+    dtype = _result_type_many(left, right)
+    if not dtype.startswith(("int", "uint", "bool")):
+        return fn(left, right)
+
+    def operand(value):
+        if isinstance(value, jt.Var):
+            return value if var_dtype_name(value) == dtype else jt.unary(value, dtype)
+        if isinstance(value, int):
+            return jt.array(value, dtype=dtype)
+        return value
+
+    left, right = operand(left), operand(right)
+    # CUDA left shift keeps high bits when writing a wider integer output.
+    # Wrap scalar operands to their common dtype first. Other backends
+    # truncate the shift result before the destination cast.
+    if (isinstance(shift_out, jt.Var) and shift_out.placement_backend == 1
+            and dtype != "bool" and isinstance(left, jt.Var) and isinstance(right, jt.Var)):
+        target = var_dtype_name(shift_out)
+        if target.startswith(("int", "uint")) and np.dtype(target).itemsize > np.dtype(dtype).itemsize:
+            left, right = jt.unary(left, target), jt.unary(right, target)
+    return fn(left, right)
+
+
+def _bitwise_shift(input, other, out, fn, opcode, name):
+    if out is None and _EAGER_SHIFT is not None:
+        result = _EAGER_SHIFT(input, other, opcode)
+        if result is not None:
+            return result
+    like = input if isinstance(input, jt.Var) else other
+    with tensor_frontend(compatibility_owner(jt).Var, like=like, default_placement=False):
+        result = _bitwise_binary(fn, input, other, shift_out=out if fn is jt.left_shift else None)
+    if out is None:
+        return result
+    from ..core import _write_tensor_out
+    return _write_tensor_out(out, result, name, (input, other))
+
+
+def bitwise_left_shift(input, other, *, out=None):
+    return _bitwise_shift(input, other, out, jt.left_shift, 3, "bitwise_left_shift")
+
+
+def bitwise_right_shift(input, other, *, out=None):
+    return _bitwise_shift(input, other, out, jt.right_shift, 4, "bitwise_right_shift")
+
+
+def tensor_bitwise_left_shift(self, other):
+    return bitwise_left_shift(self, other)
+
+
+def tensor_bitwise_right_shift(self, other):
+    return bitwise_right_shift(self, other)
 
 
 def foreach_zero_(tensors):

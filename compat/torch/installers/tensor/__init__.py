@@ -180,15 +180,16 @@ _LOGADDEXP_FIDELITY_DETAIL = (
     "layout, dtype, and out keyword semantics are not implemented"
 )
 
-from .arithmetic import foreach_zero_, nan_to_num
+from .arithmetic import (
+    bitwise_left_shift, bitwise_right_shift, foreach_zero_, logaddexp, nan_to_num,
+    tensor_bitwise_left_shift, tensor_bitwise_right_shift,
+)
 
 register_fidelity(
     "torch._foreach_zero_", foreach_zero_, Fidelity.APPROXIMATE,
     "Existing Tensor.zero_ clears contiguous detached or no-grad lists in place, including physical storage views. "
     "Differentiable non-leaf, materialized logical views and non-contiguous lists are explicitly unsupported; fused batching is not provided.",
 )
-
-from .arithmetic import logaddexp
 
 register_fidelity(
     "torch.nan_to_num", nan_to_num, Fidelity.APPROXIMATE,
@@ -472,6 +473,14 @@ def _install_reductions(g):
     # Functional callers use the same arithmetic owner as Tensor methods.
     g.addcmul = Var.addcmul = addcmul
     g.addcdiv = Var.addcdiv = addcdiv
+    g.bitwise_left_shift = bitwise_left_shift
+    g.bitwise_right_shift = bitwise_right_shift
+    Var.bitwise_left_shift = tensor_bitwise_left_shift
+    Var.bitwise_right_shift = tensor_bitwise_right_shift
+    for namespace, prefix in ((g, "torch"), (Var, "torch.Tensor")):
+        register_api_bindings(namespace, prefix, ("bitwise_left_shift", "bitwise_right_shift"),
+            Fidelity.APPROXIMATE, "Integer shifts with native dtype and device coverage. "
+            "Only the functional forms accept keyword-only out buffers.")
     g.broadcast_to = Var.broadcast_to = broadcast_to
 
     # --- elementwise / reduction ops missing as torch methods (all additive) ---
