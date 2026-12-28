@@ -201,6 +201,50 @@ def test_acl_reindex_index_select_and_backward_with_oob(dtype_str, dim):
         np.testing.assert_allclose(dx.float32().numpy(), ref_dx, rtol=atol, atol=atol)
 
 
+@pytest.mark.parametrize("shape,coords", [
+    ((3, 5), ([2, 0, 2, 1, 1, 0, -1, 3], [1, 4, 1, -1, 5, 0, 1, 0])),
+    ((2, 3, 4), ([[1, 0, 1], [1, 1, 0]], [[2, 1, 2], [-1, 3, 0]],
+                 [[0, 2, 0], [1, 1, 1 << 34]])),
+])
+def test_acl_reindex_var_coordinate_order_and_gradient(shape, coords):
+    _require_acl()
+    values = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+    indices = [np.array(c, dtype=np.int32 if i % 2 else np.int64)
+               for i, c in enumerate(coords)]
+    valid = np.logical_and.reduce([(c >= 0) & (c < length)
+                                   for c, length in zip(indices, shape)])
+    locations = tuple(c[valid] for c in indices)
+    expected = np.full(valid.shape, -3.5, dtype=np.float32)
+    expected[valid] = values[locations]
+    # Repeated locations accumulate different weights. Invalid coordinates
+    # can alias valid flat offsets, but must never contribute a gradient.
+    weights = np.arange(1, valid.size + 1, dtype=np.float32).reshape(valid.shape)
+    grad = np.zeros_like(values)
+    np.add.at(grad, locations, weights[valid])
+    with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks():
+        x = jt.array(values)
+        # Transpose back on device to exercise non-contiguous coordinates.
+        ids = [jt.array(c.T.copy(), dtype=str(c.dtype)).transpose(1, 0)
+               if c.ndim == 2 else jt.array(c, dtype=str(c.dtype)) for c in indices]
+        y = x.reindex_var(ids, overflow_value=-3.5)
+        dx = jt.grad((y * jt.array(weights)).sum(), x)
+        jt.sync_all(True)
+        np.testing.assert_array_equal(y.numpy(), expected)
+        np.testing.assert_array_equal(dx.numpy(), grad)
+
+
+def test_acl_reindex_var_empty_coordinates_zero_gradient():
+    _require_acl()
+    with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks():
+        x = jt.array(np.arange(12, dtype=np.float32).reshape(3, 4))
+        ids = [jt.empty((0,), dtype="int64") for _ in range(2)]
+        y = x.reindex_var(ids)
+        dx = jt.grad(y.sum(), x)
+        jt.sync_all(True)
+        assert tuple(y.shape) == (0,)
+        np.testing.assert_array_equal(dx.numpy(), np.zeros((3, 4), dtype=np.float32))
+
+
 def test_acl_reindex_nd_index_select_and_const_coord_extra():
     """Tests ND embedding-style gather and sparse/coo-style @e0(1, i0)."""
     _require_acl()
