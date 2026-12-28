@@ -18,6 +18,25 @@ def _get_cuda_eager_bool_reduce():
     return _CUDA_EAGER_BOOL_REDUCE
 
 
+def _reduction_dims(ndim, d):
+    requested = d if isinstance(d, (tuple, list)) else (d,)
+    rank = max(ndim, 1)
+    dims = []
+    for value in requested:
+        if isinstance(value, bool):
+            raise TypeError("expected an integer dimension, got bool")
+        value = operator.index(value)
+        if not -rank <= value < rank:
+            raise IndexError(
+                "Dimension out of range (expected to be in range of "
+                "[%d, %d], but got %d)" % (-rank, rank - 1, value))
+        value %= rank
+        if value in dims:
+            raise RuntimeError("dim %d appears multiple times in the list of dims" % value)
+        dims.append(value)
+    return tuple(dims)
+
+
 def _reduce_alias(native, input, dim=None, keepdim=False, *, axis=None,
                   keepdims=None, out=None, _is_all=None):
     d = axis if axis is not None else dim
@@ -36,23 +55,7 @@ def _reduce_alias(native, input, dim=None, keepdim=False, *, axis=None,
                 "[%d, %d], but got %d)" % (-rank, rank - 1, d))
         result = native(input, d if d >= 0 else d + rank, keepdims=kd)
     else:
-        if d is None:
-            dims = tuple(range(input.ndim))
-        else:
-            requested = d if isinstance(d, (tuple, list)) else (d,)
-            rank = max(input.ndim, 1)
-            dims = []
-            for value in requested:
-                value = operator.index(value)
-                if not -rank <= value < rank:
-                    raise IndexError(
-                        "Dimension out of range (expected to be in range of "
-                        "[%d, %d], but got %d)" % (-rank, rank - 1, value))
-                value %= rank
-                if value in dims:
-                    raise RuntimeError("dim %d appears multiple times in the list of dims" % value)
-                dims.append(value)
-            dims = tuple(dims)
+        dims = tuple(range(input.ndim)) if d is None else _reduction_dims(input.ndim, d)
         # An empty explicit axis tuple performs no reduction in Torch. Native
         # Jittor uses () for all axes, so handle this and scalar inputs separately.
         if input.ndim == 0 or (d is not None and not dims):
@@ -250,21 +253,15 @@ def _var_mean_impl(input, dim=None, unbiased=None, keepdim=False,
         keepdim = bool(keepdims)
     else:
         keepdim = bool(keepdim)
-    if correction is not None and unbiased is not None:
-        raise RuntimeError("var_mean(): cannot specify both 'unbiased' and 'correction'")
-    if correction is None:
-        eff_correction = 1.0 if (unbiased is None or bool(unbiased)) else 0.0
-    else:
-        eff_correction = float(correction)
+    variance = _tensor_var(
+        input, dim=dim, keepdim=keepdim, unbiased=unbiased, correction=correction,
+    )
     if dim is None:
         mean = input.mean()
         if keepdim and input.ndim > 0:
             mean = mean.reshape((1,) * input.ndim)
     else:
         mean = input.mean(dim=dim, keepdim=keepdim)
-    variance = _tensor_var(
-        input, dim=dim, keepdim=keepdim, correction=eff_correction,
-    )
     if dim is None and keepdim and input.ndim > 0 and tuple(variance.shape) != (1,) * input.ndim:
         variance = variance.reshape((1,) * input.ndim)
     if out is not None:
