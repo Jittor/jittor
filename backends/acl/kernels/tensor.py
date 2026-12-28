@@ -646,6 +646,28 @@ _NUMPY_INTS = tuple(
     if hasattr(np, name))
 
 
+def _host_index(x, index):
+    """Keep host coordinates wide until the tensor path validates the axis."""
+    if isinstance(index, _NUMPY_INTS):
+        return int(index)
+    if isinstance(index, (list, tuple, range)):
+        index = np.asarray(index)
+        if not index.size and index.dtype.kind == "f":
+            # NumPy infers float64 for a plain empty collection of indices.
+            index = index.astype(np.int32)
+    if not isinstance(index, np.ndarray):
+        return index
+    if index.dtype.kind == "b":
+        dtype = "bool"
+    elif index.dtype.kind in "iu" and np.can_cast(index.dtype, np.int64, casting="safe"):
+        dtype = "int32" if np.can_cast(index.dtype, np.int32, casting="safe") else "int64"
+    else:
+        raise TypeError("ACL array indices must be boolean or representable as int64")
+    from jittor._core.var import device_scope_like
+    with device_scope_like(x, prefer_reference=True):
+        return jt.array(index, dtype=dtype)
+
+
 def _static_basic_view_index(index):
     """Indices the native storage view can resolve without tensor values."""
     items = index if isinstance(index, tuple) else (index,)
@@ -707,8 +729,16 @@ def getitem_acl(x, slices, return_x=None):
     inserts_axis = slices is None or (
         type(slices) is tuple and any(item is None for item in slices))
     if _static_basic_view_index(slices):
+        training = not jt.flags.no_grad and not x.is_stop_grad()
+        if training and x.ndim >= 8:
+            # The staged adjoint handles >8-D inputs and stepped/integer
+            # 8-D tails. It declines ordinary slices that can remain views.
+            items = slices if isinstance(slices, tuple) else (slices,)
+            staged = high_rank_slice_acl(x, tuple(i for i in items if i is not None))
+            if staged is not None:
+                return _insert_axes(x, items, staged)
         # Preserve a writable view even when the input requires gradients.
-        if not inserts_axis and not jt.flags.no_grad and not x.is_stop_grad():
+        if not inserts_axis and training:
             # Preserve the unit-slice adjoint. Batching all-integer scalar
             # reads would require an advanced scatter in Core's backward.
             if _integer_prefix(slices) or type(slices) is int:
@@ -731,23 +761,14 @@ def getitem_acl(x, slices, return_x=None):
             result._set_view_of(x, slices)
             return result._strided_view(result.shape, strides, 0, follow_source_dtype=True)
         return result
-    # ACL SliceV2 does not accept a negative stride.
-    reverse = _reverse_basic_slice(x, slices)
-    if reverse is not None:
-        return reverse
+    # A reflected view can insert axes in the same operation. Leave other
+    # negative strides to the staged planner, including high-rank flips.
+    if inserts_axis and x.ndim < 8:
+        reverse = _reverse_basic_slice(x, slices)
+        if reverse is not None:
+            return reverse
     if isinstance(slices, np.ndarray):
-        from jittor._core.var import device_scope_like
-
-        if slices.dtype.kind == "b":
-            dtype = "bool"
-        elif slices.dtype.kind in "iu" and np.can_cast(slices.dtype, np.int64, casting="safe"):
-            dtype = "int64" if not np.can_cast(slices.dtype, np.int32, casting="safe") else "int32"
-        else:
-            raise TypeError("ACL array indices must be boolean or representable as int64")
-        # Explicit dtype prevents the array constructor from narrowing np.intp.
-        # Reuse the tensor index path including negative indices and its adjoint.
-        with device_scope_like(x, prefer_reference=True):
-            slices = jt.array(slices, dtype=dtype)
+        slices = _host_index(x, slices)
     selected = single_axis_gather_acl(x, slices)
     if selected is not None:
         return selected
@@ -778,10 +799,12 @@ def getitem_acl(x, slices, return_x=None):
             for s in slices
         )
 
-    insert_positions = _get_insert_positions(x, slices)
-    slices_without_none = tuple((s for s in slices if s is not None))
-    result = _getitem_without_none(x, slices_without_none)
-    for i in insert_positions:
+    slices_without_none = tuple(s for s in slices if s is not None)
+    return _insert_axes(x, slices, _getitem_without_none(x, slices_without_none))
+
+
+def _insert_axes(x, slices, result):
+    for i in _get_insert_positions(x, slices):
         result = result.unsqueeze(i)
     return result
 
@@ -829,6 +852,11 @@ def _get_insert_positions(x, slices):
 def setitem_acl(x, slices, value, reduce=None):
     if reduce not in (None, "void"):
         return None
+    if isinstance(slices, tuple):
+        if any(isinstance(i, (list, tuple, range, np.ndarray, np.integer)) for i in slices):
+            slices = tuple(_host_index(x, i) for i in slices)
+    elif isinstance(slices, (list, range, np.ndarray, np.integer)):
+        slices = _host_index(x, slices)
     # A single-axis boolean selection has a one-dimensional result. Allow
     # a length-one RHS to broadcast along that axis. Keep the reshape in the
     # graph so its gradient returns to the original vector. Full masks on
