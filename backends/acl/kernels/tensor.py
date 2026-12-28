@@ -716,10 +716,22 @@ def _getitem_without_none(x, items):
     result = high_rank_slice_acl(x, items)
     if result is not None:
         return result
+    # Static integer prefixes remove axes. Keep them as unit slices until
+    # after SliceV2 so backward uses the ordinary slice adjoint. ACL's
+    # advanced scatter does not accept rank-zero coordinate tensors.
+    if type(items) is int:
+        items = (items,)
+    removed = 0
+    if (type(items) is tuple and items and type(items[0]) is int
+            and all(type(i) is int for i in items)):
+        from .ops._slices import normalize_indices
+
+        removed = len(items)
+        items = tuple(slice(i, i + 1) for i in normalize_indices(items, x.shape))
     result = basic_slice_acl(x, items)
-    if result is not None:
-        return result
-    return GetItemACL()(x, items)
+    if result is None:
+        result = GetItemACL()(x, items)
+    return result.reshape(tuple(x.shape[removed:])) if removed else result
 
 
 def _get_insert_positions(x, slices):
