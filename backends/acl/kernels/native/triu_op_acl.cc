@@ -28,6 +28,7 @@
 #include "utils/str_utils.h"
 #include "aclnn/aclnn.h"
 #include "triu_op_acl.h"
+#include "aclops/scan_op_acl.h"
 
 namespace jittor
 {
@@ -67,11 +68,32 @@ namespace jittor
 
     void CumminOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        (void)it;
         auto attr = dynamic_cast<GatherAttr *>(op_attr.get());
+        if (in_.size() == 1 && out_.size() == 2
+                && acl_ascendc_cumminmax_run(in_[0], static_cast<int>(attr->dim), true, out_[0], out_[1])) {
+            return;
+        }
         ret = aclnnCumminGetWorkspaceSize(
             inputTensors[0], attr->dim, outputTensors[0], outputTensors[1],
             &workspaceSize, &executor);
         launch(ret, aclnnCummin, true);
+    }
+
+    CummaxOpRunner::CummaxOpRunner() : BaseOpRunner("Cummax") {}
+
+    void CummaxOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        (void)it;
+        auto attr = dynamic_cast<GatherAttr *>(op_attr.get());
+        if (in_.size() == 1 && out_.size() == 2
+                && acl_ascendc_cumminmax_run(in_[0], static_cast<int>(attr->dim), false, out_[0], out_[1])) {
+            return;
+        }
+        ret = aclnnCummaxGetWorkspaceSize(
+            inputTensors[0], attr->dim, outputTensors[0], outputTensors[1],
+            &workspaceSize, &executor);
+        launch(ret, aclnnCummax, true);
     }
 
     HistcOpRunner::HistcOpRunner() : BaseOpRunner("Histc") {}

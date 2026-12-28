@@ -37,6 +37,14 @@ namespace jittor
         CumminOpRunner();
     };
 
+    class CummaxOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        CummaxOpRunner();
+    };
+
     class HistcOpRunner : public BaseOpRunner
     {
     protected:

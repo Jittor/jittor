@@ -69,7 +69,7 @@ inline acl_data::AclAttrSchema acl_code_attribute_schema(const string& name) {
     if (name == "SwiGlu" || name == "SwiGluBackward") return {{"dim", required(Type::int64)}};
     if (name == "SoftmaxBackward") return {{"dim", required(Type::int64)}};
     if (name == "Triu" || name == "Tril" || name == "Diag") return {{"diagonal", required(Type::int64)}};
-    if (name == "Cummin") return {{"dim", required(Type::int64)}};
+    if (name == "Cummin" || name == "Cummax") return {{"dim", required(Type::int64)}};
     if (name == "Histc") return {{"bins", required(Type::int64)}, {"minVal", required(Type::float64)}, {"maxVal", required(Type::float64)}};
     if (name == "Atan2" || name == "Median" || name == "LogAddExp") return {};
     if (name == "ClampScalar") return {{"minVal", required(Type::float64)}, {"maxVal", required(Type::float64)}, {"hasMin", required(Type::boolean)}, {"hasMax", required(Type::boolean)}};
@@ -215,11 +215,11 @@ void assign_acl_code_attributes(Runner& op, const acl_data::AclDecodedData& deco
         op.jt_name = name == "Triu" ? "triu" : (name == "Tril" ? "tril" : "diag");
         return;
     }
-    if (name == "Cummin") {
+    if (name == "Cummin" || name == "Cummax") {
         auto attr=std::unique_ptr<GatherAttr>(new GatherAttr());
         attr->dim = fields.at("dim").int_value;
         op.op_attr=std::move(attr);
-        op.jt_name="cummin";
+        op.jt_name = name == "Cummin" ? "cummin" : "cummax";
         return;
     }
     if (name == "Histc") {

@@ -400,7 +400,11 @@ def _cummax_min(x, dim, is_max):
         res = _BACKEND_CUMMINMAX(x, int(d), not is_max)
         if res is not None:
             return res[0], res[1]
-        if not is_max and not tried_custom_cummin:
+        if is_max:
+            fast = try_dispatch("tensor.cummax", x, int(d))
+            if fast is not None:
+                return fast[0], fast[1]
+        elif not tried_custom_cummin:
             fast = try_dispatch("tensor.cummin", x, int(d))
             if fast is not None:
                 return fast[0], fast[1]

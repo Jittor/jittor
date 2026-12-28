@@ -13,6 +13,7 @@ from .ops.triu_op import (
     TrilACL,
     DiagACL,
     CumminACL,
+    CummaxACL,
     histc_acl_call,
     Atan2ACL,
 )
@@ -110,6 +111,18 @@ def diag_acl(x, diagonal=0):
 def cummin_acl(x, dim):
     if x.ndim >= 1 and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
         return CumminACL.apply(x, dim)
+    return None
+
+
+def cummax_acl(x, dim):
+    if x.ndim >= 1 and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
+        return CummaxACL.apply(x, dim)
+    return None
+
+
+def cumprod_acl(x, dim=-1):
+    if 1 <= x.ndim <= 8 and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
+        return jt.ops.scan(x, int(dim), 1, False, False)
     return None
 
 
@@ -328,6 +341,8 @@ def multinomial_single_draw_acl(weights, num_samples=1, replacement=False):
 
 
 def cumsum_acl(input, dim=-1):
+    if 1 <= input.ndim <= 8 and input.numel() > 0 and _dt_in(input, _ACL_FLOAT_AND_INT_DTYPES):
+        return jt.ops.scan(input, int(dim), 0, False, False)
     return CumsumACL()(input, dim)
 
 

@@ -212,6 +212,7 @@ const AclOpRegistry& acl_op_registry() {
         {"Tril", AclOpFunctions::direct(aclnnTril)},
         {"Diag", AclOpFunctions::direct(aclnnDiag)},
         {"Cummin", AclOpFunctions::direct(aclnnCummin)},
+        {"Cummax", AclOpFunctions::direct(aclnnCummax)},
         {"SearchSorted", AclOpFunctions::direct(aclnnSearchSorted)},
         {"Unique2", AclOpFunctions::direct(aclnnUnique2)},
         {"Histc", AclOpFunctions::direct(aclnnHistc)},

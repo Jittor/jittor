@@ -59,6 +59,7 @@
 #include "aclnnop/aclnn_tril.h"
 #include "aclnnop/aclnn_diag.h"
 #include "aclnnop/aclnn_cummin.h"
+#include "aclnnop/aclnn_cummax.h"
 #include "aclnnop/aclnn_searchsorted.h"
 #include "aclnnop/aclnn_unique2.h"
 #include "aclnnop/aclnn_histc.h"
