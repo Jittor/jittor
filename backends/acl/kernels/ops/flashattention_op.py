@@ -385,6 +385,136 @@ class FusedInferAttentionACL:
         return acl_emit(program, inputs, [query.dtype], [query.shape])[0]
 
 
+def _normalize_varlen_cu_seqlens(cu_seqlens, total_tokens, name):
+    from numbers import Integral
+    if isinstance(cu_seqlens, jt.Var):
+        if cu_seqlens.ndim != 1:
+            raise ValueError(f"{name} must be 1D, got shape {tuple(cu_seqlens.shape)}")
+        raw_dt = _jittor_dtype_name(cu_seqlens.dtype)
+        if raw_dt not in ("int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"):
+            raise ValueError(f"{name} must have integer dtype, got {cu_seqlens.dtype}")
+        raw_vals = cu_seqlens.numpy().tolist()
+    elif hasattr(cu_seqlens, "ndim") and hasattr(cu_seqlens, "tolist"):
+        if int(cu_seqlens.ndim) != 1:
+            raise ValueError(f"{name} must be 1D, got shape {tuple(cu_seqlens.shape)}")
+        dt_kind = getattr(getattr(cu_seqlens, "dtype", None), "kind", None)
+        if dt_kind is not None and dt_kind not in ("i", "u"):
+            raise ValueError(f"{name} must have integer dtype, got {cu_seqlens.dtype}")
+        raw_vals = cu_seqlens.tolist()
+    elif hasattr(cu_seqlens, "tolist"):
+        raw_vals = cu_seqlens.tolist()
+    else:
+        raw_vals = list(cu_seqlens)
+    seq = []
+    for v in raw_vals:
+        if isinstance(v, bool) or not isinstance(v, Integral):
+            raise ValueError(f"{name} elements must be integers, got {v!r} ({type(v).__name__})")
+        seq.append(int(v))
+    if len(seq) < 2 or seq[0] != 0 or seq[-1] != int(total_tokens):
+        raise ValueError(
+            f"{name} must start at 0, have length >= 2, and end at {total_tokens}; got {seq}"
+        )
+    for i in range(len(seq) - 1):
+        if seq[i] >= seq[i + 1]:
+            raise ValueError(f"{name} must be strictly increasing; got {seq}")
+    return seq
+
+
+def acl_varlen_attention(query, key, value, cu_seqlens_q, cu_seqlens_k, *, scale=None):
+    """Non-causal packed variable-length attention via Ascend 910B FusedInferAttention.
+
+    Supports packed ``[T, H, D]`` BF16/FP16 inference inputs for ViT and encoder
+    models. Native TND head dimensions ``{64, 128, 192}`` run directly; non-aligned
+    encoder head dimensions with ``64 < D < 128`` (such as Qwen3/3.8/4 ViT ``D=72``)
+    are zero-padded to ``128`` while preserving the exact unpadded ``scale`` and
+    sliced back to ``D`` with zero JIT recompilation across image counts/resolutions.
+    """
+    import math
+    from jittor._core.var import device_scope_like
+    from jittor._runtime.dispatch import dispatch_context
+    from jittor.backends.acl.kernels._soc import kernel_available, soc_name
+
+    if not (getattr(jt.flags, "use_cuda", 0) or getattr(jt.flags, "use_acl", 0)):
+        raise RuntimeError("acl_varlen_attention requires active ACL backend")
+    if not getattr(jt.flags, "no_grad", 0):
+        raise RuntimeError("acl_varlen_attention supports inference (no_grad) only")
+    if not soc_name().startswith("Ascend910B") or not kernel_available("FusedInferAttention"):
+        raise RuntimeError("acl_varlen_attention requires Ascend 910B FusedInferAttention")
+    if not (isinstance(query, jt.Var) and isinstance(key, jt.Var) and isinstance(value, jt.Var)):
+        raise TypeError("query, key, and value must be Jittor Vars")
+    for _name, _t in (("query", query), ("key", key), ("value", value)):
+        if dispatch_context(_t).backend != "acl":
+            raise ValueError(f"acl_varlen_attention requires ACL device tensors, got {dispatch_context(_t).backend} for {_name}")
+    if query.ndim != 3 or key.ndim != 3 or value.ndim != 3:
+        raise ValueError(
+            f"acl_varlen_attention expects 3D [T, H, D] tensors, got {query.shape}, {key.shape}, {value.shape}"
+        )
+    q_dt = _jittor_dtype_name(query.dtype)
+    k_dt = _jittor_dtype_name(key.dtype)
+    v_dt = _jittor_dtype_name(value.dtype)
+    if q_dt not in ("bfloat16", "float16") or k_dt != q_dt or v_dt != q_dt:
+        raise ValueError(f"acl_varlen_attention requires matching bfloat16/float16 inputs, got {query.dtype}, {key.dtype}, {value.dtype}")
+    devs = {
+        int(getattr(t, "device_id", -1))
+        for t in (query, key, value)
+        if getattr(t, "device_id", None) is not None and int(getattr(t, "device_id", -1)) >= 0
+    }
+    if len(devs) > 1:
+        raise ValueError("acl_varlen_attention inputs must reside on the same ACL device")
+
+    tq, hq, d = int(query.shape[0]), int(query.shape[1]), int(query.shape[2])
+    tk, hk, dk = int(key.shape[0]), int(key.shape[1]), int(key.shape[2])
+    if tuple(int(x) for x in value.shape) != (tk, hk, dk) or dk != d:
+        raise ValueError(f"Mismatched K/V shapes {key.shape} / {value.shape} for Q shape {query.shape}")
+    if hq <= 0 or hk <= 0 or (hq % hk) != 0:
+        raise ValueError(f"Invalid GQA head counts: hq={hq}, hk={hk}")
+    if d in (64, 128, 192):
+        pad_to = d
+    elif 64 < d < 128:
+        pad_to = 128
+    else:
+        raise ValueError(f"acl_varlen_attention supports head_dim in {{64, 128, 192}} or (64, 128), got {d}")
+
+    starts_q = _normalize_varlen_cu_seqlens(cu_seqlens_q, tq, "cu_seqlens_q")
+    starts_k = _normalize_varlen_cu_seqlens(cu_seqlens_k, tk, "cu_seqlens_k")
+    if len(starts_q) != len(starts_k):
+        raise ValueError(f"cu_seqlens_q ({len(starts_q)}) and cu_seqlens_k ({len(starts_k)}) length mismatch")
+
+    eff_scale = float(d ** -0.5) if scale is None else float(scale)
+    if not math.isfinite(eff_scale) or eff_scale <= 0.0:
+        raise ValueError(f"acl_varlen_attention requires positive finite scale, got {scale!r}")
+
+    with device_scope_like(query, prefer_reference=True):
+        q_c = query if query._storage_is_contiguous() else query.contiguous()
+        k_c = key if key._storage_is_contiguous() else key.contiguous()
+        v_c = value if value._storage_is_contiguous() else value.contiguous()
+
+        if pad_to > d:
+            pad_w = pad_to - d
+            q_pad = jt.zeros((tq, hq, pad_w), dtype=q_dt)
+            q_in = jt.concat([q_c, q_pad], dim=-1)
+            if tk == tq and hk == hq:
+                kv_pad = q_pad
+            else:
+                kv_pad = jt.zeros((tk, hk, pad_w), dtype=q_dt)
+            k_in = jt.concat([k_c, kv_pad], dim=-1)
+            v_in = jt.concat([v_c, kv_pad], dim=-1)
+        else:
+            q_in, k_in, v_in = q_c, k_c, v_c
+
+        if len(starts_q) == 2:
+            out = FusedInferAttentionACL(
+                hq, hk, eff_scale, layout="BSND", sparse_mode=0, inner_precise=0,
+            )(q_in.unsqueeze(0), k_in.unsqueeze(0), v_in.unsqueeze(0)).squeeze(0)
+        else:
+            out = FusedInferAttentionACL(
+                hq, hk, eff_scale, layout="TND", sparse_mode=0, inner_precise=0,
+                actual_seq_lengths=starts_q[1:],
+                actual_seq_lengths_kv=starts_k[1:],
+            )(q_in, k_in, v_in)
+        return out[:, :, :d] if pad_to > d else out
+
+
 class LightningIndexerACL:
     """CANN 8.5+ aclnnLightningIndexer for sparse top-k block selection (decode & prefill)."""
 

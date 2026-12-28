@@ -16,6 +16,8 @@ __all__ = [
     "acl_copy_h2d_async", "acl_copy_d2h_async",
     "acl_fp8_e4m3_to_bf16", "acl_fp8_e4m3_to_w8a16_asym",
     "has_acl_fused_infer_attention", "acl_fused_infer_attention",
+    "has_acl_varlen_attention", "acl_varlen_attention",
+    "has_acl_apply_rotary_emb", "acl_apply_rotary_emb",
     "acl_flash_attention",
     "has_acl_lightning_indexer", "acl_lightning_indexer",
     "has_acl_sparse_flash_attention", "acl_sparse_flash_attention",
@@ -370,6 +372,31 @@ def acl_fused_infer_attention(*args, **kwargs):
     """Construct an ACL FusedInferAttention operator instance."""
     from jittor.backends.acl.kernels.ops.flashattention_op import FusedInferAttentionACL
     return FusedInferAttentionACL(*args, **kwargs)
+
+
+def has_acl_varlen_attention():
+    """Return whether Ascend 910B non-causal packed varlen attention is available."""
+    return has_acl_fused_infer_attention()
+
+
+def acl_varlen_attention(query, key, value, cu_seqlens_q, cu_seqlens_k, *, scale=None):
+    """Non-causal packed variable-length attention on Ascend 910B (supports D=72..128)."""
+    from jittor.backends.acl.kernels.ops.flashattention_op import acl_varlen_attention as _impl
+    return _impl(query, key, value, cu_seqlens_q, cu_seqlens_k, scale=scale)
+
+
+def has_acl_apply_rotary_emb():
+    """Return whether Ascend 910B fused ViT rotary embedding is available."""
+    if not getattr(jt.compiler, "has_acl", False):
+        return False
+    from jittor.backends.acl.kernels.ops.vit_rope_op import has_acl_apply_rotary_emb as _impl
+    return _impl()
+
+
+def acl_apply_rotary_emb(x, cos, sin, *, interleaved=False, pad_to=0):
+    """Fused non-interleaved rotary embedding for arbitrary even dim (incl. D=72)."""
+    from jittor.backends.acl.kernels.ops.vit_rope_op import acl_apply_rotary_emb as _impl
+    return _impl(x, cos, sin, interleaved=interleaved, pad_to=pad_to)
 
 
 def acl_flash_attention(*args, **kwargs):

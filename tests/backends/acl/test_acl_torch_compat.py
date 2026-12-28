@@ -1347,3 +1347,49 @@ class TestACLTorchCompat(unittest.TestCase):
                 torch.use_deterministic_algorithms(previous)
             self.assertEqual(torch.are_deterministic_algorithms_enabled(), previous)
             self.assertEqual(jt.core.backend_fallback_count() - before, 0)
+
+    @jt.flag_scope(use_acl=1, use_cuda=1)
+    def test_vlm_torchvision_and_varlen_attention_under_active_acl(self):
+        from PIL import Image
+        import torchvision.transforms as tvT
+        import torchvision.transforms.v2.functional as tvF
+        from jittor._runtime.dispatch import dispatch_context
+        from jittor.backends.acl.kernels._soc import soc_name
+        from jittor.kernels import acl_varlen_attention, has_acl_varlen_attention
+
+        if soc_name().startswith("Ascend910B") and has_acl_varlen_attention():
+            with jt.no_grad():
+                qt = torch.randn((32, 4, 72), dtype=torch.bfloat16, device="cuda")
+                at = acl_varlen_attention(qt, qt, qt, [0, 16, 32], [0, 16, 32])
+                self.assertEqual(dispatch_context(at).backend, "acl")
+                self.assertEqual(tuple(at.shape), (32, 4, 72))
+
+        img = Image.fromarray(np.random.default_rng(7).integers(0, 255, (64, 96, 3), dtype=np.uint8))
+        t = tvF.pil_to_tensor(img)
+        self.assertIsInstance(t, torch.Tensor)
+        self.assertEqual(str(t.device), "cpu")
+        self.assertEqual(tuple(t.shape), (3, 64, 96))
+
+        batch = torch.stack([t, t], dim=0)
+        self.assertEqual(str(batch.device), "cpu")
+        same = tvF.resize(batch, [64, 96], interpolation=Image.Resampling.BICUBIC, antialias=True)
+        self.assertEqual(str(same.device), "cpu")
+        self.assertEqual(tuple(same.shape), (2, 3, 64, 96))
+        resized = tvF.resize(batch, [48, 64], interpolation=Image.Resampling.BICUBIC, antialias=True)
+        self.assertEqual(str(resized.device), "cpu")
+        self.assertEqual(tuple(resized.shape), (2, 3, 48, 64))
+
+        acl_f32 = torch.randn((3, 12, 16), dtype=torch.float32, device="cuda")
+        r_acl = tvF.resize(acl_f32, [8, 8], interpolation="bilinear", antialias=True)
+        self.assertEqual(dispatch_context(r_acl).backend, "acl")
+        self.assertEqual(tuple(r_acl.shape), (3, 8, 8))
+
+        f16 = torch.full((2, 3, 8, 8), 2.0, dtype=torch.float16, device="cpu")
+        n_out = tvT.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5], inplace=True)(f16)
+        self.assertIs(n_out, f16)
+        self.assertEqual(str(n_out.device), "cpu")
+        self.assertEqual(n_out.dtype, torch.float16)
+        np.testing.assert_allclose(f16.numpy(), 3.0, atol=1e-3)
+        with self.assertRaises(ValueError):
+            tvF.normalize(f16, [1e5, 0.5, 0.5], [0.5, 0.5, 0.5], inplace=True)
+        np.testing.assert_allclose(f16.numpy(), 3.0, atol=1e-3)

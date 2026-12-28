@@ -42,26 +42,51 @@ def _rotate(img, angle, *a, **k):                    # 90-multiple fast path; el
 # Implement the handful of ops the VL image pipeline uses, on jittor Vars / PIL.
 def _frontend_tensor(value):
     # Return the torch-facing Tensor type when jittor-torch-shim is deployed.
-    # A bare native Var shares the storage but is not an instance of
-    # torch.Tensor, and datasets' torch formatting (and callers like
-    # Dataset.set_transform) expect the facade type.
+    # Use as_tensor so an existing Var preserves its device and autograd graph.
     try:
         import torch as _torch
         if hasattr(_torch, "_torch_compat_install_context"):
+            if isinstance(value, _jt.Var):
+                return _torch.as_tensor(value)
             return _torch.tensor(value)
     except Exception:
         pass
     return value
 
 
+def _cpu_var(arr):
+    """Create an explicitly CPU-placed Var/Tensor (placement_backend=0) even under use_cuda=1."""
+    try:
+        import torch as _torch
+        if hasattr(_torch, "_torch_compat_install_context"):
+            return _torch.tensor(arr, device="cpu")
+    except Exception:
+        pass
+    try:
+        from jittor._core.var import _get_scope_core_funcs
+        _, set_p, reset_p, set_c, restore_c, _, _ = _get_scope_core_funcs()
+        tok = set_p(0, 0)
+        prev_c = set_c(0, 0)
+        try:
+            return _jt.array(arr)
+        finally:
+            try:
+                restore_c(prev_c)
+            finally:
+                reset_p(tok)
+    except Exception:
+        with _jt.flag_scope(use_cuda=0):
+            return _jt.array(arr)
+
+
 def _pil_to_tensor(pic):
-    # PIL image -> uint8 CHW Var (torchvision.pil_to_tensor semantics)
+    # PIL image -> explicitly CPU-placed uint8 CHW Tensor (torchvision.pil_to_tensor semantics)
     import numpy as _np
     arr = _np.asarray(pic)
     if arr.ndim == 2:
         arr = arr[:, :, None]
-    t = _jt.array(arr.copy())           # HWC
-    return _frontend_tensor(t.permute(2, 0, 1))   # CHW
+    arr = _np.ascontiguousarray(arr.transpose(2, 0, 1))
+    return _frontend_tensor(_cpu_var(arr))
 
 
 def _convert_pil_mode(img, mode):
@@ -104,16 +129,14 @@ def _decode_image(input, mode=ImageReadMode.UNCHANGED, apply_exif_orientation=Fa
 
 def _to_tensor(pic):
     # torchvision.transforms.functional.to_tensor semantics:
-    # PIL/uint8 ndarray -> float CHW in [0,1].
+    # PIL/uint8 ndarray -> CPU float CHW in [0,1].
     import numpy as _np
-    from PIL import Image as _Im
     if isinstance(pic, _jt.Var):
-        t = pic.float32() / 255.0 if "uint8" in _jittor_dtype_name(pic.dtype) else pic.float32()
+        from jittor._core.var import device_scope_like as _dsl
+        with _dsl(pic, prefer_reference=True):
+            t = pic.float32() / 255.0 if "uint8" in _jittor_dtype_name(pic.dtype) else pic.float32()
         return _frontend_tensor(t)
-    if isinstance(pic, _Im.Image):
-        arr = _np.asarray(pic)
-    else:
-        arr = _np.asarray(pic)
+    arr = _np.asarray(pic)
     if arr.ndim == 2:
         arr = arr[:, :, None]
     if arr.dtype == _np.uint8:
@@ -122,45 +145,199 @@ def _to_tensor(pic):
         arr = arr.astype(_np.float32)
     if arr.ndim == 3:
         arr = arr.transpose(2, 0, 1)
-    return _frontend_tensor(_jt.array(arr.copy()))
+    return _frontend_tensor(_cpu_var(arr.copy()))
 
-def _resize(img, size, interpolation="bilinear", antialias=True, **k):
-    # img: CHW (or NCHW) Var. size: int or (h,w). Route through jittor interpolate.
-    interp = getattr(interpolation, "value", interpolation)
-    interp = str(interp).lower()
-    mode = {"bilinear": "bilinear", "bicubic": "bicubic", "nearest": "nearest",
-            "nearest_exact": "nearest", "box": "area"}.get(interp, "bilinear")
-    if isinstance(size, int):
-        # torchvision: scale shorter side to `size`, keep aspect
-        c, h, w = img.shape[-3], img.shape[-2], img.shape[-1]
-        if h <= w: nh, nw = size, int(round(size * w / h))
-        else:      nh, nw = int(round(size * h / w)), size
+
+def _resolve_resize_hw(size, h, w, max_size=None):
+    if isinstance(size, (list, tuple)):
+        if len(size) == 1:
+            size = int(size[0])
+        else:
+            return int(size[0]), int(size[1])
+    size = int(size)
+    if h <= w:
+        nh, nw = size, int(size * w / h)
     else:
-        nh, nw = int(size[0]), int(size[1])
-    original_shape = tuple(img.shape)
-    if img.ndim == 3:
-        x = img.unsqueeze(0)
-    else:
-        x = img.reshape((-1, original_shape[-3], original_shape[-2], original_shape[-1]))
-    was_uint8 = "uint8" in _jittor_dtype_name(x.dtype)
-    xf = x.float32()
-    align = False if mode in ("bilinear", "bicubic") else None
+        nh, nw = int(size * h / w), size
+    if max_size is not None and max(nh, nw) > max_size:
+        ms = int(max_size)
+        if nh >= nw:
+            nh, nw = ms, int(ms * nw / nh)
+        else:
+            nh, nw = int(ms * nh / nw), ms
+    return nh, nw
+
+
+def _is_cpu_var(t):
     try:
-        y = _nn.interpolate(xf, size=(nh, nw), mode=mode,
-                            align_corners=align) if align is not None \
-            else _nn.interpolate(xf, size=(nh, nw), mode=mode)
+        from jittor._runtime.dispatch import dispatch_context as _dc
+        return _dc(t).backend == "cpu"
     except Exception:
-        y = _nn.interpolate(xf, size=(nh, nw), mode="bilinear", align_corners=False)
-    if was_uint8:
-        y = y.round().clamp(0, 255).uint8()
-    if img.ndim == 3:
-        return y.squeeze(0)
-    return y.reshape(original_shape[:-2] + (nh, nw))
+        return not bool(getattr(t, "is_cuda", False))
+
+
+def _resize(img, size, interpolation="bilinear", max_size=None, antialias=True, **k):
+    from PIL import Image as _Im
+    if isinstance(img, _Im.Image):
+        nh, nw = _resolve_resize_hw(size, img.height, img.width, max_size=max_size)
+        return img.resize((nw, nh), _pil_resample(interpolation))
+
+    import numpy as _np
+    from jittor._core.var import device_scope_like as _dsl
+
+    t = img if isinstance(img, _jt.Var) else _cpu_var(_np.asarray(img))
+    if t.ndim < 3:
+        raise ValueError(f"Expected image tensor with ndim >= 3, got shape {tuple(t.shape)}")
+    orig_shape = tuple(int(d) for d in t.shape)
+    c, h, w = orig_shape[-3], orig_shape[-2], orig_shape[-1]
+    nh, nw = _resolve_resize_hw(size, h, w, max_size=max_size)
+    if nh <= 0 or nw <= 0:
+        raise ValueError(f"Target resize dimensions must be positive, got {(nh, nw)}")
+    orig_dtype = _jittor_dtype_name(t.dtype)
+
+    interp_raw = getattr(interpolation, "value", interpolation)
+    if isinstance(interp_raw, int) and not isinstance(interp_raw, bool):
+        int_map = {0: "nearest", 1: "lanczos", 2: "bilinear", 3: "bicubic", 4: "box"}
+        if interp_raw not in int_map:
+            raise ValueError(f"Unsupported interpolation mode: {interpolation!r}")
+        interp = int_map[interp_raw]
+    else:
+        interp = str(interp_raw).lower()
+    mode_map = {
+        "bilinear": "bilinear",
+        "bicubic": "bicubic",
+        "nearest": "nearest",
+        "nearest_exact": "nearest-exact",
+        "nearest-exact": "nearest-exact",
+        "box": "area",
+        "lanczos": "lanczos",
+    }
+    if interp not in mode_map:
+        raise ValueError(f"Unsupported interpolation mode: {interpolation!r}")
+    mode = mode_map[interp]
+    aa = True if antialias is None else bool(antialias)
+    if (nh, nw) == (h, w):
+        return _frontend_tensor(t)
+
+    # Fast C Pillow path for CPU uint8 inference images/videos (L/RGB) for
+    # antialiased bilinear/bicubic/lanczos and box/area (nearest & nearest-exact
+    # stay on Jittor's exact integer-index implementation).
+    tracks_grad = (not _jt.flags.no_grad) and bool(getattr(t, "requires_grad", False))
+    if (
+        _is_cpu_var(t)
+        and not tracks_grad
+        and orig_dtype == "uint8"
+        and c in (1, 3)
+        and (aa or mode == "area")
+        and mode in ("bilinear", "bicubic", "area", "lanczos")
+    ):
+        arr = _np.ascontiguousarray(t.numpy())
+        flat = arr.reshape((-1, c, h, w))
+        resample = _pil_resample(interpolation)
+        out_frames = _np.empty((flat.shape[0], c, nh, nw), dtype=_np.uint8)
+        for i in range(flat.shape[0]):
+            if c == 1:
+                pil_im = _Im.fromarray(flat[i, 0], mode="L")
+                res = pil_im.resize((nw, nh), resample)
+                out_frames[i, 0] = _np.asarray(res, dtype=_np.uint8)
+            else:
+                pil_im = _Im.fromarray(_np.ascontiguousarray(flat[i].transpose(1, 2, 0)), mode="RGB")
+                res = pil_im.resize((nw, nh), resample)
+                out_frames[i] = _np.asarray(res, dtype=_np.uint8).transpose(2, 0, 1)
+        out_arr = out_frames.reshape(orig_shape[:-2] + (nh, nw))
+        return _frontend_tensor(_cpu_var(out_arr))
+
+    from jittor._runtime.dispatch import dispatch_context as _dc
+    t_backend = _dc(t).backend
+    with _dsl(t, prefer_reference=True):
+        if t.ndim == 3:
+            x = t.unsqueeze(0)
+        elif t.ndim == 4:
+            x = t
+        else:
+            x = t.reshape((-1, c, h, w))
+
+        if orig_dtype == "uint8" and not aa:
+            xf = x.float32()
+        elif orig_dtype == "uint8" and aa and mode in ("bilinear", "bicubic", "lanczos") and t_backend == "cpu":
+            xf = x
+        elif orig_dtype in ("float16", "bfloat16") and aa and mode in ("bilinear", "bicubic", "lanczos") and t_backend == "cpu":
+            xf = x.float32()
+        elif orig_dtype not in ("float16", "bfloat16", "float32", "float64"):
+            xf = x.float32()
+        else:
+            xf = x
+
+        if aa and mode in ("bilinear", "bicubic", "lanczos"):
+            if t_backend in ("cpu", "cuda", "rocm"):
+                from jittor.nn.functional.interpolation import _interpolate_antialiased
+                y = _interpolate_antialiased(xf, (nh, nw), None, mode, False, None)
+            elif mode in ("bilinear", "bicubic"):
+                # ACL has no native antialiased kernel yet; keep device/autograd compatibility.
+                y = _nn.interpolate(xf, size=(nh, nw), mode=mode, align_corners=False)
+            else:
+                raise NotImplementedError(f"antialias=True with mode={mode!r} is not implemented for {t_backend}")
+        elif mode in ("bilinear", "bicubic"):
+            y = _nn.interpolate(xf, size=(nh, nw), mode=mode, align_corners=False)
+        else:
+            y = _nn.interpolate(xf, size=(nh, nw), mode=mode)
+
+        if orig_dtype == "uint8" and _jittor_dtype_name(y.dtype) != "uint8":
+            y = y.round().clamp(0, 255).uint8()
+        elif orig_dtype != _jittor_dtype_name(y.dtype):
+            y = y.cast(orig_dtype)
+
+        if t.ndim == 3:
+            out = y.squeeze(0)
+        elif t.ndim == 4:
+            out = y
+        else:
+            out = y.reshape(orig_shape[:-2] + (nh, nw))
+    return _frontend_tensor(out)
+
 
 def _normalize(img, mean, std, inplace=False, **k):
-    m = _jt.array(mean).reshape((-1, 1, 1)).float32()
-    s = _jt.array(std).reshape((-1, 1, 1)).float32()
-    return (img.float32() - m) / s
+    import numpy as _np
+    from jittor._core.var import device_scope_like as _dsl
+
+    t = img if isinstance(img, _jt.Var) else _cpu_var(_np.asarray(img))
+    if t.ndim < 3:
+        raise ValueError(f"Expected tensor to be a tensor image of size (..., C, H, W). Got {tuple(t.shape)}")
+    c = int(t.shape[-3])
+    orig_dtype = _jittor_dtype_name(t.dtype)
+    work_dtype = orig_dtype if orig_dtype in ("float16", "bfloat16", "float32", "float64") else "float32"
+    mean_arr = _np.asarray(mean, dtype=_np.float64).reshape(-1)
+    std_arr = _np.asarray(std, dtype=_np.float64).reshape(-1)
+    if mean_arr.size == 1:
+        mean_arr = _np.repeat(mean_arr, c)
+    if std_arr.size == 1:
+        std_arr = _np.repeat(std_arr, c)
+    if mean_arr.size != c or std_arr.size != c:
+        raise ValueError(f"Normalize channel count mismatch: tensor has {c}, mean={mean_arr.size}, std={std_arr.size}")
+    if _np.any(std_arr == 0) or not _np.all(_np.isfinite(std_arr)) or not _np.all(_np.isfinite(mean_arr)):
+        raise ValueError("mean and std must be finite and std must be non-zero.")
+    with _dsl(t, prefer_reference=True):
+        np_dt = _np.float64 if work_dtype == "float64" else (_np.float16 if work_dtype == "float16" else _np.float32)
+        m = _jt.array(mean_arr.astype(np_dt), dtype=work_dtype).reshape((c, 1, 1)).stop_grad()
+        s = _jt.array(std_arr.astype(np_dt), dtype=work_dtype).reshape((c, 1, 1)).stop_grad()
+        m_check = _np.asarray(m.float64().numpy() if work_dtype == "float64" else m.float32().numpy())
+        s_check = _np.asarray(s.float64().numpy() if work_dtype == "float64" else s.float32().numpy())
+        if not _np.all(_np.isfinite(m_check)):
+            raise ValueError(f"mean evaluated to non-finite after conversion to {work_dtype}.")
+        if _np.any(s_check == 0) or not _np.all(_np.isfinite(s_check)):
+            raise ValueError(f"std evaluated to zero or non-finite after conversion to {work_dtype}.")
+        if inplace and isinstance(img, _jt.Var) and orig_dtype == work_dtype:
+            fe_img = _frontend_tensor(img)
+            if hasattr(fe_img, "sub_") and hasattr(fe_img, "div_"):
+                fe_img.sub_(m).div_(s)
+                return fe_img
+            if not _jt.flags.no_grad and getattr(img, "requires_grad", False):
+                raise RuntimeError("a leaf Variable that requires grad is being used in an in-place operation.")
+            img.update((t - m) / s)
+            return fe_img
+        tf = t if orig_dtype == work_dtype else t.cast(work_dtype)
+        out = (tf - m) / s
+    return _frontend_tensor(out)
 
 def _pad(img, padding, fill=0, padding_mode="constant", **k):
     # padding: int or [l,t,r,b] (torchvision) ; jittor F.pad wants (l,r,t,b)
@@ -225,13 +402,34 @@ import jittor.nn as _nn
 # Resize/ToTensor/Normalize/ToPILImage. Implement them on jittor Vars / PIL so
 # the default image pipeline runs under `import jittor as torch` (no adapter).
 def _pil_resample(interp):
-    # map torchvision InterpolationMode / string -> PIL.Image.Resampling
+    # map torchvision InterpolationMode / PIL Resampling int / string -> PIL.Image.Resampling
     from PIL import Image as _Im
-    s = str(getattr(interp, "value", interp)).lower() if interp is not None else "bilinear"
-    return {"bilinear": _Im.Resampling.BILINEAR, "bicubic": _Im.Resampling.BICUBIC,
-            "nearest": _Im.Resampling.NEAREST, "nearest_exact": _Im.Resampling.NEAREST,
-            "lanczos": _Im.Resampling.LANCZOS, "box": _Im.Resampling.BOX,
-            "hamming": _Im.Resampling.HAMMING}.get(s, _Im.Resampling.BILINEAR)
+    raw = getattr(interp, "value", interp)
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        int_map = {
+            0: _Im.Resampling.NEAREST,
+            1: _Im.Resampling.LANCZOS,
+            2: _Im.Resampling.BILINEAR,
+            3: _Im.Resampling.BICUBIC,
+            4: _Im.Resampling.BOX,
+            5: _Im.Resampling.HAMMING,
+        }
+        if raw in int_map:
+            return int_map[raw]
+    s = str(raw).lower() if raw is not None else "bilinear"
+    pil_map = {
+        "bilinear": _Im.Resampling.BILINEAR,
+        "bicubic": _Im.Resampling.BICUBIC,
+        "nearest": _Im.Resampling.NEAREST,
+        "nearest_exact": _Im.Resampling.NEAREST,
+        "nearest-exact": _Im.Resampling.NEAREST,
+        "lanczos": _Im.Resampling.LANCZOS,
+        "box": _Im.Resampling.BOX,
+        "hamming": _Im.Resampling.HAMMING,
+    }
+    if s not in pil_map:
+        raise ValueError(f"Unsupported interpolation mode: {interp!r}")
+    return pil_map[s]
 
 
 class Compose:
@@ -255,20 +453,7 @@ class Normalize(_nn.Module):
         self.inplace = inplace
 
     def execute(self, tensor):
-        # tensor: (C,H,W) or (B,C,H,W) jittor Var / array.
-        import numpy as _np
-        t = tensor if isinstance(tensor, _jt.Var) else _jt.array(tensor)
-        t = t.float32()
-        c = t.shape[-3]
-        mean_arr = _np.asarray(self.mean, dtype=_np.float32).reshape(-1)
-        std_arr = _np.asarray(self.std, dtype=_np.float32).reshape(-1)
-        if mean_arr.size == 1:
-            mean_arr = _np.repeat(mean_arr, c)
-        if std_arr.size == 1:
-            std_arr = _np.repeat(std_arr, c)
-        m = _jt.array(mean_arr).reshape((c, 1, 1))
-        s = _jt.array(std_arr).reshape((c, 1, 1))
-        return _frontend_tensor((t - m) / s)
+        return _normalize(tensor, self.mean, self.std, inplace=self.inplace)
 
     forward = execute
 
@@ -354,45 +539,14 @@ class Resize(_nn.Module):
         self.max_size = max_size
         self.antialias = antialias
 
-    def _hw(self, h, w):
-        size = self.size
-        if isinstance(size, (list, tuple)) and len(size) == 1:
-            size = int(size[0])
-        if isinstance(size, int):
-            # torchvision: scale shorter side to `size`, keep aspect ratio.
-            if h <= w:
-                nh, nw = size, int(round(size * w / h))
-            else:
-                nh, nw = int(round(size * h / w)), size
-            if self.max_size is not None and max(nh, nw) > self.max_size:
-                scale = self.max_size / max(nh, nw)
-                nh, nw = int(round(nh * scale)), int(round(nw * scale))
-            return nh, nw
-        return int(size[0]), int(size[1])
-
     def execute(self, pic):
-        from PIL import Image as _Im
-        if isinstance(pic, _Im.Image):
-            nh, nw = self._hw(pic.height, pic.width)
-            return pic.resize((nw, nh), _pil_resample(self.interpolation))
-        # tensor (C,H,W) or (B,C,H,W): bilinear/bicubic/nearest via jittor.
-        t = pic if isinstance(pic, _jt.Var) else _jt.array(pic)
-        orig_dtype = _jittor_dtype_name(t.dtype)
-        nh, nw = self._hw(t.shape[-2], t.shape[-1])
-        s = str(getattr(self.interpolation, "value", self.interpolation)).lower()
-        mode = {"bilinear": "bilinear", "bicubic": "bicubic", "nearest": "nearest",
-                "nearest_exact": "nearest"}.get(s, "bilinear")
-        x = t.float32() if t.ndim == 4 else t.float32().unsqueeze(0)
-        if mode in ("bilinear", "bicubic"):
-            y = _nn.interpolate(x, size=(nh, nw), mode=mode, align_corners=False)
-        else:
-            y = _nn.interpolate(x, size=(nh, nw), mode=mode)
-        out = y if t.ndim == 4 else y.squeeze(0)
-        if orig_dtype == "uint8":
-            out = _jt.clamp(out.round(), 0, 255).uint8()
-        elif orig_dtype != "float32":
-            out = out.cast(orig_dtype)
-        return _frontend_tensor(out)
+        return _resize(
+            pic,
+            self.size,
+            interpolation=self.interpolation,
+            max_size=self.max_size,
+            antialias=self.antialias,
+        )
 
     forward = execute
 
