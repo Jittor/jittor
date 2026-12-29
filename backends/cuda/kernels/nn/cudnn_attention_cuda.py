@@ -2341,7 +2341,7 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
             else:
                 return None
         if training:
-            if not reduced_precision and not q_own_contig and query_shape == key_shape:
+            if library is not None and not reduced_precision and not q_own_contig and query_shape == key_shape:
                 packed_train = _packed_qkv_root_for_training(orig_query, orig_key, orig_value)
                 if packed_train is not None and _supported(
                         query, key, scale, is_causal, True, layout=_Q | _K | _V):

@@ -488,3 +488,29 @@ def test_native_bf16_d64_stopped_kv_inplace_mutation_rejected(monkeypatch):
             jt.grad(out3.sum(), [q3])
         del q3, k3_phys, v3_phys, out3
         jt.gc()
+
+
+def test_packed_qkv_root_traversal_skipped_without_cudnn(monkeypatch):
+    """When cuDNN is absent, native BF16 D=64 SDPA must not waste host time
+    traversing the graph for a cuDNN-only packed-QKV root."""
+    _require_sm80()
+    from jittor.backends.cuda.kernels.nn import cudnn_attention_cuda as ca
+
+    with jt.flag_scope(use_cuda=1):
+        qkv = jt.randn((2, 256, 3, 4, 64), dtype="float32").bfloat16().start_grad()
+        q = qkv[:, :, 0].transpose(0, 2, 1, 3)
+        k = qkv[:, :, 1].transpose(0, 2, 1, 3)
+        v = qkv[:, :, 2].transpose(0, 2, 1, 3)
+        calls = [0]
+
+        def fail_if_called(*args, **kwargs):
+            calls[0] += 1
+            raise AssertionError("_packed_qkv_root_for_training should not run without cuDNN")
+
+        monkeypatch.setattr(ca, "_library", lambda: None)
+        monkeypatch.setattr(ca, "_packed_qkv_root_for_training", fail_if_called)
+        out = ca._cudnn_fused_attention(q, k, v, is_causal=True)
+        assert out is not None
+        (dqkv,) = jt.grad(out.float32().sum(), [qkv])
+        dqkv.sync(True)
+        assert calls[0] == 0

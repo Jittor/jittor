@@ -2175,18 +2175,33 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
     """
 
 
+_STEP_CAPTURE = None
+
+
+def _capture_active():
+    global _STEP_CAPTURE
+    sc = _STEP_CAPTURE
+    if sc is None:
+        from jittor._runtime import step_capture as sc
+        _STEP_CAPTURE = sc
+    return sc.active()
+
+
 def _rows_of(t):
+    shape = t.shape
+    ndim = len(shape)
+    if ndim == 2:
+        return int(shape[0])
+    if ndim == 3:
+        return int(shape[0]) * int(shape[1])
     rows = 1
-    for d in t.shape[:-1]:
+    for d in shape[:-1]:
         rows *= int(d)
     return rows
 
 
 def _capture_tuning(dtype):
-    if dtype not in ("float32", "bfloat16", "float16"):
-        return False
-    from jittor._runtime import step_capture
-    return step_capture.active()
+    return dtype in ("float32", "bfloat16", "float16") and _capture_active()
 
 
 def lt_linear_gemm_cuda(kind, a, b, rows, cin, cout, *, transposed_weight=False, bias=None):
@@ -2196,9 +2211,15 @@ def lt_linear_gemm_cuda(kind, a, b, rows, cin, cout, *, transposed_weight=False,
     # Ensure the cuBLAS library exporting `jittor::cublas_bind_stream` is loaded.
     get_library_ops("cublas")
     dtype = _jittor_dtype_name(a.dtype)
-    shape = {"fwd": list(a.shape[:-1]) + [cout], "dx": list(a.shape[:-1]) + [cin],
-             "dw": [cin, cout] if transposed_weight else [cout, cin]}[kind]
-    inputs = [a, b] + ([bias] if bias is not None else [])
+    if kind == "fwd":
+        shape = [*a.shape[:-1], cout]
+    elif kind == "dx":
+        shape = [*a.shape[:-1], cin]
+    elif kind == "dw":
+        shape = [cin, cout] if transposed_weight else [cout, cin]
+    else:
+        raise KeyError(kind)
+    inputs = [a, b] if bias is None else [a, b, bias]
     return jt.code(shape, dtype, inputs, cuda_header=_WGRAD_HEADER,
                    cuda_src=_gemm_source(kind, rows, cin, cout, dtype,
                                          capture_tuning=_capture_tuning(dtype),
@@ -2240,41 +2261,49 @@ class _LtLinearProduct(jt.Function):
     """
 
     def __init__(self, *, transposed_weight=False, fuse_bias=False):
-        super().__init__()
         self.transposed_weight = transposed_weight
         self.fuse_bias = fuse_bias
 
     def execute(self, x, weight, *bias):
         self.x, self.weight, self.has_bias = x, weight, bool(bias)
-        self.wants_dx = not x.is_stop_grad()
+        self.wants_dx = bool(x.requires_grad)
+        self.wants_dw = bool(weight.requires_grad)
+        self.wants_db = bool(bias) and bool(bias[0].requires_grad)
         self.rows = _rows_of(x)
-        self.cin, self.cout = ((int(weight.shape[0]), int(weight.shape[1])) if self.transposed_weight
-                              else (int(weight.shape[1]), int(weight.shape[0])))
+        w_shape = weight.shape
+        self.cin, self.cout = ((int(w_shape[0]), int(w_shape[1])) if self.transposed_weight
+                              else (int(w_shape[1]), int(w_shape[0])))
         return lt_linear_gemm_cuda("fwd", x, weight, self.rows, self.cin, self.cout,
                                    transposed_weight=self.transposed_weight,
                                    bias=bias[0] if self.fuse_bias and bias else None)
 
     def grad(self, grad):
-        if grad is None:
+        if grad is None or not (self.wants_dx or self.wants_dw or self.wants_db):
             return (None, None) + (None,) * self.has_bias
         x, rows, cin, cout = self.x, self.rows, self.cin, self.cout
-        dense = (_jittor_dtype_name(grad.dtype) == _jittor_dtype_name(x.dtype)
-                 and grad._storage_is_contiguous() and x._storage_is_contiguous())
+        dense = ((grad.dtype is x.dtype or _jittor_dtype_name(grad.dtype) == _jittor_dtype_name(x.dtype))
+                 and grad._storage_is_contiguous()
+                 and (not self.wants_dw or x._storage_is_contiguous()))
+        dw = None
         db = None
         if not dense:
-            rows_x = x.reshape((-1, cin))
-            rows_g = grad.reshape((-1, cout))
-            dw = (jt.nn.matmul(rows_x.transpose(), rows_g) if self.transposed_weight else
-                  jt.nn.matmul(rows_g.transpose(), rows_x))
-            if self.has_bias:
+            rows_g = None
+            if self.wants_dw:
+                rows_x = x.reshape((-1, cin))
+                rows_g = grad.reshape((-1, cout))
+                dw = (jt.nn.matmul(rows_x.transpose(), rows_g) if self.transposed_weight else
+                      jt.nn.matmul(rows_g.transpose(), rows_x))
+            if self.wants_db:
+                if rows_g is None:
+                    rows_g = grad.reshape((-1, cout))
                 db = rows_g.sum(0)
             dx = ((jt.nn.matmul_transpose(grad, self.weight) if self.transposed_weight else
                    jt.nn.matmul(grad, self.weight)) if self.wants_dx else None)
         else:
-            if self.has_bias and grad.nbytes <= _l2_bytes() * _FOLD_L2_FRACTION:
+            if self.wants_dw and self.wants_db and grad.nbytes <= _l2_bytes() * _FOLD_L2_FRACTION:
                 dw, db = lt_linear_wgrad_cuda(x, grad, transposed_weight=self.transposed_weight)
             else:
-                if self.has_bias:
+                if self.wants_db:
                     from jittor.backends.cuda.kernels.nn.gelu_training_cuda import _gelu_backward_bias_cuda
 
                     folded = _gelu_backward_bias_cuda(grad)
@@ -2282,11 +2311,12 @@ class _LtLinearProduct(jt.Function):
                         grad, db = folded
                     else:
                         db = grad.sum(tuple(range(grad.ndim - 1)))
-                dw = lt_linear_gemm_cuda("dw", x, grad, rows, cin, cout,
-                                         transposed_weight=self.transposed_weight)
-            dx = lt_linear_gemm_cuda("dx", grad, self.weight, rows, cin, cout,
-                                     transposed_weight=self.transposed_weight) \
-                if self.wants_dx else None
+                if self.wants_dw:
+                    dw = lt_linear_gemm_cuda("dw", x, grad, rows, cin, cout,
+                                             transposed_weight=self.transposed_weight)
+            dx = (lt_linear_gemm_cuda("dx", grad, self.weight, rows, cin, cout,
+                                      transposed_weight=self.transposed_weight)
+                  if self.wants_dx else None)
         return (dx, dw) + ((db,) if self.has_bias else ())
 
 
@@ -2298,6 +2328,12 @@ def _supports_training(x, weight, bias, *, transposed_weight=False):
     if not (isinstance(x, jt.Var) and isinstance(weight, jt.Var)):
         return False
     if bias is not None and not isinstance(bias, jt.Var):
+        return False
+    # A frozen weight (whether via stop_grad() or Torch requires_grad_(False))
+    # leaves only the input/bias gradient, which the portable path serves as
+    # well without per-layer Function/tape overhead; an autocast register casts
+    # inside the portable path, which this does not reproduce.
+    if not weight.requires_grad or jt.flags.amp_reg:
         return False
     w_shape = weight.shape
     x_shape = x.shape
@@ -2316,21 +2352,16 @@ def _supports_training(x, weight, bias, *, transposed_weight=False):
     if rows < _MIN_ROWS or product < _MIN_PRODUCT:
         if rows < 64 or product < (1 << 23) or min(cin, cout) < 8:
             return False
-        from jittor._runtime import step_capture
-        if not step_capture.active():
+        if not _capture_active():
             return False
     if not _on_the_device(*(x, weight) if bias is None else (x, weight, bias)):
         return False
-    # A frozen weight leaves only the input gradient, which the portable path
-    # serves as well; an autocast register casts inside the portable path,
-    # which this does not reproduce.
-    if weight.is_stop_grad() or jt.flags.amp_reg:
+    x_dt = x.dtype
+    dtype = _jittor_dtype_name(x_dt)
+    if dtype not in _LT_TYPES or (weight.dtype is not x_dt and _jittor_dtype_name(weight.dtype) != dtype):
         return False
-    dtype = _jittor_dtype_name(x.dtype)
-    if dtype not in _LT_TYPES or _jittor_dtype_name(weight.dtype) != dtype:
-        return False
-    if bias is not None and (_jittor_dtype_name(bias.dtype) != dtype or len(bias.shape) != 1
-                             or int(bias.shape[0]) != cout):
+    if bias is not None and ((bias.dtype is not x_dt and _jittor_dtype_name(bias.dtype) != dtype)
+                             or len(bias.shape) != 1 or int(bias.shape[0]) != cout):
         return False
     if not x._storage_is_contiguous() or not weight._storage_is_contiguous():
         return False
@@ -2344,15 +2375,13 @@ def _supports_training(x, weight, bias, *, transposed_weight=False):
     if rows >= _MIN_ROWS and product >= minimum_product:
         return True
     if dtype == "float32" and rows >= 64 and product >= (1 << 26):
-        from jittor._runtime import step_capture
-        return step_capture.active()
+        return _capture_active()
     if dtype in ("bfloat16", "float16") and rows >= 64 and min(cin, cout) >= 8 and product >= (1 << 23):
         # A whole-step capture pays Function/tape construction only once.
         # Short sequence batches and low-rank adapters (e.g. LoRA r=16:
         # 2048 x 1024 x 16 = 2^25) gain 1.3-1.9x on dx/dw from cuBLASLt
         # split-K tuning once replay amortizes the host cost.
-        from jittor._runtime import step_capture
-        return step_capture.active()
+        return _capture_active()
     return False
 
 
@@ -2380,8 +2409,7 @@ def lt_linear_train_cuda(x, weight, bias=None):
         return None
     if bias is None:
         out = _LtLinearProduct.apply(x, weight)
-        dtype = _jittor_dtype_name(x.dtype)
-        if dtype in ("bfloat16", "float16"):
+        if _capture_active() and _jittor_dtype_name(x.dtype) in ("bfloat16", "float16"):
             out._jt_lt_linear_origin = (
                 x, weight, out.var_ptr, tuple(out._saved_storage_version()),
                 tuple(x._saved_storage_version()), tuple(weight._saved_storage_version()),
@@ -2547,8 +2575,7 @@ def _lt_gate_up_dx_interleaved_cuda(dgu, w_gate, w_up, out_shape, rows, hidden, 
 
 
 def _supports_addmm_training(x, weight, bias):
-    from jittor._runtime import step_capture
-    return (step_capture.active() and isinstance(x, jt.Var) and isinstance(weight, jt.Var)
+    return (_capture_active() and isinstance(x, jt.Var) and isinstance(weight, jt.Var)
             and isinstance(bias, jt.Var)
             and len(x.shape) == 2
             and compute_dtype_name(x, weight) in ("float32", "bfloat16", "float16")
