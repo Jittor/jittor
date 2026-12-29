@@ -432,9 +432,9 @@ class _FusedSwiGLUGateUp(jt.Function):
         self.inter = int(w_gate.shape[0])
         self.hidden = int(w_gate.shape[1])
         self.dtype = _jittor_dtype_name(x.dtype)
-        self.wants_dx = not x.is_stop_grad()
-        self.wants_dwg = not w_gate.is_stop_grad()
-        self.wants_dwu = not w_up.is_stop_grad()
+        self.wants_dx = bool(x.requires_grad)
+        self.wants_dwg = bool(w_gate.requires_grad)
+        self.wants_dwu = bool(w_up.requires_grad)
         gu = _lt_gate_up_fwd_batched_cuda(x, w_gate, w_up, self.rows, self.hidden, self.inter, self.dtype)
         self.gu = gu
         out_shape = list(x.shape[:-1]) + [self.inter]

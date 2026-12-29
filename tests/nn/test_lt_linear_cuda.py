@@ -550,6 +550,193 @@ class TestLtLinearTraining(unittest.TestCase):
                 self.assertIsNotNone(out16)
                 self.assertEqual(gs.call_count, 1)
 
+    def test_requires_grad_disabled_skips_unused_backward_products(self):
+        from unittest.mock import patch
+        from jittor.nn.functional.activation import lt_swiglu_gate_up_train_cuda
+
+        with jt.flag_scope(use_cuda=1):
+            x_np, w_np, b_np = self._arrays((64,), 96, 80)
+            g_np = self.rs.randn(64, 80).astype("float32")
+
+            # 1. Frozen weight via requires_grad_(False) declines lt_linear_train_cuda.
+            x = jt.array(x_np)
+            w_frozen = jt.array(w_np)
+            w_frozen.requires_grad = False
+            self.assertFalse(w_frozen.requires_grad)
+            self.assertFalse(w_frozen.is_stop_grad())
+            b = jt.array(b_np)
+            self.assertIsNone(_lt.lt_linear_train_cuda(x, w_frozen, b))
+            self.assertIsNone(_lt.lt_linear_train_cuda(x, w_frozen, None))
+
+            # 2. Frozen input skips dx GEMM while producing exact dw and db.
+            x_frozen = jt.array(x_np)
+            x_frozen.requires_grad = False
+            w = jt.array(w_np)
+            b = jt.array(b_np)
+            g = jt.array(g_np)
+            calls = []
+            orig_gemm = _lt.lt_linear_gemm_cuda
+
+            def tracked_gemm(kind, *args, **kw):
+                calls.append(kind)
+                return orig_gemm(kind, *args, **kw)
+
+            with patch.object(_lt, "lt_linear_gemm_cuda", side_effect=tracked_gemm):
+                out = _lt.lt_linear_train_cuda(x_frozen, w, b)
+                self.assertIsNotNone(out)
+                dw, db = jt.grad((out * g).sum(), [w, b])
+                jt.sync([dw, db], True)
+            self.assertNotIn("dx", calls)
+            np.testing.assert_allclose(dw.numpy(), g_np.T @ x_np, rtol=1e-4, atol=1e-4)
+            np.testing.assert_allclose(db.numpy(), g_np.sum(axis=0), rtol=1e-4, atol=1e-4)
+
+            # 3. Frozen bias skips folded wgrad and bias reduction while keeping dx & dw.
+            x = jt.array(x_np)
+            w = jt.array(w_np)
+            b_frozen = jt.array(b_np)
+            b_frozen.requires_grad = False
+            with patch.object(_lt, "lt_linear_wgrad_cuda", wraps=_lt.lt_linear_wgrad_cuda) as wg_spy:
+                out = _lt.lt_linear_train_cuda(x, w, b_frozen)
+                self.assertIsNotNone(out)
+                dx, dw = jt.grad((out * g).sum(), [x, w])
+                jt.sync([dx, dw], True)
+                self.assertEqual(wg_spy.call_count, 0)
+            np.testing.assert_allclose(dx.numpy(), g_np @ w_np, rtol=1e-4, atol=1e-4)
+            np.testing.assert_allclose(dw.numpy(), g_np.T @ x_np, rtol=1e-4, atol=1e-4)
+
+            # 4. Direct _LtLinearProduct call with frozen weight skips dw cleanly.
+            for trainable_bias in (False, True):
+                calls.clear()
+                x = jt.array(x_np)
+                wf = jt.array(w_np)
+                wf.requires_grad = False
+                bf = jt.array(b_np)
+                if not trainable_bias:
+                    bf.requires_grad = False
+                with patch.object(_lt, "lt_linear_gemm_cuda", side_effect=tracked_gemm), \
+                        patch.object(_lt, "lt_linear_wgrad_cuda", wraps=_lt.lt_linear_wgrad_cuda) as wg_spy:
+                    out = _lt._LtLinearProduct.apply(x, wf, bf)
+                    targets = [x, bf] if trainable_bias else [x]
+                    grads = jt.grad((out * g).sum(), targets)
+                    jt.sync(grads, True)
+                    self.assertNotIn("dw", calls)
+                    self.assertEqual(wg_spy.call_count, 0)
+                np.testing.assert_allclose(grads[0].numpy(), g_np @ w_np, rtol=1e-4, atol=1e-4)
+                if trainable_bias:
+                    np.testing.assert_allclose(grads[1].numpy(), g_np.sum(axis=0), rtol=1e-4, atol=1e-4)
+
+            # 5. lt_swiglu_gate_up_train_cuda respects requires_grad_(False) on x, w_gate, w_up.
+            xs = jt.array(self.rs.randn(64, 64).astype("float32") * 0.2).bfloat16()
+            wg = jt.array(self.rs.randn(64, 64).astype("float32") * 0.2).bfloat16()
+            wu = jt.array(self.rs.randn(64, 64).astype("float32") * 0.2).bfloat16()
+            gs = jt.array(self.rs.randn(64, 64).astype("float32") * 0.2).bfloat16().stop_grad()
+
+            # Reference gradients via portable ops.
+            ref_x, ref_wg, ref_wu = xs.clone(), wg.clone(), wu.clone()
+            ref_out = jt.nn.silu(jt.nn.matmul_transpose(ref_x, ref_wg)) * jt.nn.matmul_transpose(ref_x, ref_wu)
+            ref_dx, ref_dwg, ref_dwu = jt.grad((ref_out * gs).sum(), [ref_x, ref_wg, ref_wu])
+            jt.sync([ref_dx, ref_dwg, ref_dwu], True)
+
+            # Freeze both weights -> 0 dw GEMMs, exact dx.
+            calls.clear()
+            x1, wg1, wu1 = xs.clone(), wg.clone(), wu.clone()
+            wg1.requires_grad = False
+            wu1.requires_grad = False
+            with patch.object(_lt, "lt_linear_gemm_cuda", side_effect=tracked_gemm):
+                out1 = lt_swiglu_gate_up_train_cuda(x1, wg1, wu1)
+                (dx1,) = jt.grad((out1 * gs).sum(), [x1])
+                dx1.sync(True)
+            self.assertEqual(calls, [])
+            np.testing.assert_allclose(dx1.float32().numpy(), ref_dx.float32().numpy(), rtol=3e-2, atol=3e-2)
+
+            # Freeze x -> 0 dx GEMM, exact dwg & dwu.
+            x2, wg2, wu2 = xs.clone(), wg.clone(), wu.clone()
+            x2.requires_grad = False
+            with patch.object(_lt, "_lt_gate_up_dx_interleaved_cuda",
+                              wraps=_lt._lt_gate_up_dx_interleaved_cuda) as dx_spy:
+                out2 = lt_swiglu_gate_up_train_cuda(x2, wg2, wu2)
+                dwg2, dwu2 = jt.grad((out2 * gs).sum(), [wg2, wu2])
+                jt.sync([dwg2, dwu2], True)
+                self.assertEqual(dx_spy.call_count, 0)
+            np.testing.assert_allclose(dwg2.float32().numpy(), ref_dwg.float32().numpy(), rtol=3e-2, atol=3e-2)
+            np.testing.assert_allclose(dwu2.float32().numpy(), ref_dwu.float32().numpy(), rtol=3e-2, atol=3e-2)
+
+    def test_torch_lora_frozen_base_skips_lt_training_eager_and_captured(self):
+        from _helpers.child_process import run_child_script
+
+        script = """
+import numpy as np
+import jittor as jt
+jt.flags.use_cuda = 1
+import torch
+from jittor._runtime.step_capture import capture_step
+from jittor.backends.cuda.kernels.cublas import lt_linear_cuda as ltl
+
+torch.manual_seed(0)
+base = torch.nn.Linear(1024, 1024, bias=False).to(device="cuda", dtype=torch.bfloat16)
+for p in base.parameters():
+    p.requires_grad_(False)
+# Regression precondition: Torch requires_grad_(False) keeps is_stop_grad() False.
+assert not base.weight.requires_grad
+assert not base.weight.is_stop_grad()
+lora_a = torch.nn.Linear(1024, 16, bias=False).to(device="cuda", dtype=torch.bfloat16)
+lora_b = torch.nn.Linear(16, 1024, bias=False).to(device="cuda", dtype=torch.bfloat16)
+x_pool = [torch.randn(2048, 1024, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+jt.sync_all(True)
+
+lt_calls = 0
+orig_exec = ltl._LtLinearProduct.execute
+def spy_exec(self, x, weight, *bias):
+    global lt_calls
+    if not weight.requires_grad:
+        lt_calls += 1
+    return orig_exec(self, x, weight, *bias)
+ltl._LtLinearProduct.execute = spy_exec
+
+def step_fn(x):
+    y = base(x) + lora_b(lora_a(x))
+    loss = y.float().pow(2).mean()
+    dx, da, db = torch.autograd.grad(loss, (x, lora_a.weight, lora_b.weight))
+    return loss, dx, da, db
+
+# Eager backward check (verifies base.weight.grad remains None under loss.backward()).
+x_bwd = x_pool[0].clone().requires_grad_(True)
+(base(x_bwd) + lora_b(lora_a(x_bwd))).float().pow(2).mean().backward()
+jt.sync_all(True)
+assert lt_calls == 0, f"expected 0 frozen-weight LT calls in eager backward, got {lt_calls}"
+assert base.weight.grad is None
+assert x_bwd.grad is not None and lora_a.weight.grad is not None and lora_b.weight.grad is not None
+lora_a.weight.grad = None
+lora_b.weight.grad = None
+
+# Eager reference on final varying input x_pool[-1].
+x_ref = x_pool[-1].clone().requires_grad_(True)
+loss_e, dx_e, da_e, db_e = step_fn(x_ref)
+jt.sync_all(True)
+assert lt_calls == 0, f"expected 0 frozen-weight LT calls in eager, got {lt_calls}"
+ref_dx = dx_e.float().numpy().copy()
+ref_da = da_e.float().numpy().copy()
+ref_db = db_e.float().numpy().copy()
+
+# Captured check across distinct inputs, asserting actual CUDA graph replay.
+cap = capture_step(step_fn, record_delay=0)
+for x_raw in x_pool:
+    x_c = x_raw.clone().requires_grad_(True)
+    loss_c, dx_c, da_c, db_c = cap(x_c)
+    jt.sync_all(True)
+assert lt_calls == 0, f"expected 0 frozen-weight LT calls in capture, got {lt_calls}"
+assert cap.refused is None, cap.refused
+assert cap.stats["replayed"] > 0, cap.stats
+assert cap.stats["graph"] > 0, cap.graph_refused
+np.testing.assert_allclose(dx_c.float().numpy(), ref_dx, rtol=3e-2, atol=3e-2)
+np.testing.assert_allclose(da_c.float().numpy(), ref_da, rtol=3e-2, atol=3e-2)
+np.testing.assert_allclose(db_c.float().numpy(), ref_db, rtol=3e-2, atol=3e-2)
+"""
+        result = run_child_script(
+            script, env={"JITTOR_TORCH_SHIM": "1", "REAL_TORCH_SITE": ""},
+            text=True, merge_stderr=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
