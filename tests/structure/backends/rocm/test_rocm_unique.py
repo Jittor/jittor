@@ -1,4 +1,5 @@
 """Contract and cross-backend algorithmic tests for native ROCm unique (#18272)."""
+import ast
 from pathlib import Path
 from unittest.mock import patch
 
@@ -29,10 +30,36 @@ def test_rocm_unique_registration_and_zero_cub_headers():
     assert expected_dtypes.issubset(set(dtypes))
 
     src = (ROOT / "backends" / "rocm" / "kernels" / "unique.py").read_text(encoding="utf-8")
-    assert "cub/cub.cuh" not in src
-    assert "thrust/" not in src
-    assert "cuda_runtime.h" not in src
-    assert "jt.code(" not in src
+    for forbidden in ("cub/cub.cuh", "thrust/", "cuda_runtime.h", "cub::", "thrust::"):
+        assert forbidden not in src
+
+    tree = ast.parse(src)
+    code_callers = set()
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef):
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "code"
+                    and isinstance(sub.func.value, ast.Name)
+                    and sub.func.value.id == "jt"
+                ):
+                    raise AssertionError("Unexpected top-level jt.code() call in ROCm unique.py")
+            continue
+        for sub in ast.walk(node):
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr == "code"
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id == "jt"
+            ):
+                code_callers.add(node.name)
+                kw = {k.arg: k.value for k in sub.keywords if k.arg is not None}
+                assert isinstance(kw.get("cpu_header"), ast.Name) and kw["cpu_header"].id == "_F64_BITS_NEQ_HEADER"
+                assert isinstance(kw.get("cuda_header"), ast.Name) and kw["cuda_header"].id == "_F64_BITS_NEQ_CUDA_HEADER"
+    assert code_callers == {"_f64_keep_1d", "_f64_keep_rows"}
 
 
 def test_rocm_dispatch_bypasses_cuda_cub_sorting_path():
