@@ -25,7 +25,7 @@ def test_acl_exponential_accepts_cuda_generator_alias():
         repeated = tensor.exponential_(generator=generator).cpu().numpy().copy()
         np.testing.assert_array_equal(first, repeated)
         assert np.all(np.isfinite(first)) and np.all(first > 0)
-        with pytest.raises(RuntimeError, match="Generator device"):
+        with pytest.raises(RuntimeError, match="device type"):
             tensor.exponential_(generator=torch.Generator(device="cpu"))
 
 
