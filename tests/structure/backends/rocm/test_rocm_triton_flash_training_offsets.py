@@ -4,8 +4,10 @@ Issue #19043: 4D pointer offsets in ``triton_flash_training_kernel.py`` previous
 default ``int32`` arithmetic, wrapping to negative offsets once element counts reach ``2**31``.
 """
 import importlib.util
+import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import types
 
@@ -18,6 +20,13 @@ KERNEL_PATH = (
     / "rocm"
     / "kernels"
     / "triton_flash_training_kernel.py"
+)
+PROVIDER_PATH = (
+    Path(__file__).resolve().parents[4]
+    / "backends"
+    / "rocm"
+    / "kernels"
+    / "triton_flash_training.py"
 )
 
 
@@ -350,6 +359,54 @@ def test_pointer_offsets_do_not_overflow_int32_in_interpreter():
     assert kv_loads["DELTA"][0] == np.int64 and int(kv_loads["DELTA"][1][0]) == 33 * 16
 
 
+def _has_rocm_bitcode():
+    candidates = []
+    if devlib := os.environ.get("HIP_DEVICE_LIB_PATH"):
+        candidates.append(Path(devlib))
+    if rocm := os.environ.get("ROCM_PATH"):
+        candidates.append(Path(rocm) / "amdgcn" / "bitcode")
+    return any(p.is_dir() for p in candidates)
+
+
+def _has_executable_ptxas(triton_backends):
+    nv = triton_backends.get("nvidia")
+    if nv is None:
+        return False
+    ptxas_env = os.environ.get("TRITON_PTXAS_PATH")
+    if ptxas_env:
+        return os.access(ptxas_env, os.X_OK)
+    if shutil.which("ptxas"):
+        return True
+    nv_mod = sys.modules.get("triton.backends.nvidia.compiler")
+    if nv_mod is None:
+        import triton.backends.nvidia.compiler as nv_mod
+    bundled = Path(nv_mod.__file__).parent / "bin" / "ptxas"
+    return bundled.is_file() and os.access(bundled, os.X_OK)
+
+
+def _select_ttir_target(triton, GPUTarget):
+    """Select an actually usable Triton backend target without hardcoding CUDA."""
+    import triton.backends as triton_backends_mod
+
+    registered = triton_backends_mod.backends
+    if ("hcu" in registered or "amd" in registered) and _has_rocm_bitcode():
+        return GPUTarget("hip", "gfx928", 64)
+    if _has_executable_ptxas(registered):
+        return GPUTarget("cuda", 89, 32)
+    pytest.skip("no usable Triton HIP (with ROCM_PATH/HIP_DEVICE_LIB_PATH bitcode) or CUDA (executable ptxas) backend")
+
+
+def test_pointer_range_32_byte_bound_contract():
+    """While `tt.pointer_range=32` is attached, provider guards must stay within 4 GiB - 8 B."""
+    src = PROVIDER_PATH.read_text()
+    if "tt.pointer_range" not in src:
+        return
+    assert "_MAX_BUFFER_BYTES = (1 << 32) - 8" in src
+    assert "b*h*(m+127)*4>_MAX_BUFFER_BYTES" in src
+    assert "max(b*h*(m+127)*d, b*hk*(n+127)*d)>2147483647//2" in src
+    assert "sum((n-1)*s for n,s in zip(extents,strides)) <= 2147483647 // 2" in src
+
+
 def test_ttir_pointer_offsets_are_i64_and_masks_stay_i32():
     """Compile all 4 training kernels with i32 ABI and assert every tt.addptr uses i64."""
     triton = pytest.importorskip("triton")
@@ -362,7 +419,7 @@ def test_ttir_pointer_offsets_are_i64_and_masks_stay_i32():
     kernels = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(kernels)
 
-    target = GPUTarget("cuda", 89, 32)
+    target = _select_ttir_target(triton, GPUTarget)
     for causal in (False, True):
         for fn, bm, bn in (
             (kernels.flash_attn_fwd_train, 64, 32),
