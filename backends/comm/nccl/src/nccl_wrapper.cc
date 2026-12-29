@@ -1664,6 +1664,7 @@ bool nccl_direct_mutable_ok(VarHolder* h, bool no_grad, int& dev_out) {
 
     const uintptr_t dst_lo = reinterpret_cast<uintptr_t>(dst->mem_ptr);
     const uintptr_t dst_hi = dst_lo + static_cast<size_t>(dst->size);
+    bool saw_saved_ver = false;
     {
         std::lock_guard<std::mutex> guard(share_ring_mutex());
         auto check_member = [&](Var* m) -> bool {
@@ -1678,8 +1679,15 @@ bool nccl_direct_mutable_ok(VarHolder* h, bool no_grad, int& dev_out) {
             }
             if (!overlaps) return true;
             if (m->capture_owners) return false;
-            if (m->input() && !m->input()->saved_storage_versions.empty()) return false;
-            if (!m->_outputs.empty()) return false;
+            if (m->input() && !m->input()->saved_storage_versions.empty()) {
+                if (!(m->is_finished() && m->mem_ptr && m->input()->is_finished()))
+                    return false;
+                saw_saved_ver = true;
+            }
+            for (Op* out_op : m->_outputs) {
+                if (finished_view_op_blocks_inplace_write(out_op, saw_saved_ver))
+                    return false;
+            }
             return true;
         };
         if (!check_member(dst)) return false;
@@ -1688,29 +1696,38 @@ bool nccl_direct_mutable_ok(VarHolder* h, bool no_grad, int& dev_out) {
                 if (!check_member(m)) return false;
         }
     }
+    if (saw_saved_ver && !saved_storage_readers({dst}).empty())
+        return false;
     dev_out = dev_id;
     return true;
 }
 
-// Packed outputs can share both a storage token and a logical view version.
-// Record each counter once across the entire collective.
+// Outputs and persistent views can share both a storage token and a logical
+// view version. Record each counter once across the entire collective.
 void nccl_direct_note_written(VarHolder* h, vector<const void*>* written = nullptr) {
+    vector<const void*> local_written;
+    if (!written) {
+        local_written.reserve(16);
+        written = &local_written;
+    }
     auto first_write = [&](const void* token) {
-        if (!written) return true;
         if (std::find(written->begin(), written->end(), token) != written->end())
             return false;
         written->push_back(token);
         return true;
     };
     Var* dst = h->var;
+    auto version = dst->storage_version_token();
+    if (first_write(version.get()))
+        version->value.fetch_add(1, std::memory_order_relaxed);
     const uintptr_t dst_lo = reinterpret_cast<uintptr_t>(dst->mem_ptr);
     const uintptr_t dst_hi = dst_lo + static_cast<size_t>(dst->size);
     {
         std::lock_guard<std::mutex> guard(share_ring_mutex());
-        auto bump_member = [&](Var* m) {
-            if (!m) return;
-            bool overlaps = (m == dst);
-            if (!overlaps && m->mem_ptr && m->allocator == dst->allocator
+        auto invalidate_peer = [&](Var* m) {
+            if (!m || m == dst) return;
+            bool overlaps = false;
+            if (m->mem_ptr && m->allocator == dst->allocator
                     && m->allocation == dst->allocation) {
                 uintptr_t m_lo = reinterpret_cast<uintptr_t>(m->mem_ptr);
                 size_t m_span = static_cast<size_t>(m->storage_span_bytes());
@@ -1718,13 +1735,13 @@ void nccl_direct_note_written(VarHolder* h, vector<const void*>* written = nullp
                 overlaps = (m_span == 0) || !(m_hi <= dst_lo || dst_hi <= m_lo);
             }
             if (!overlaps) return;
-            auto token = m->peek_storage_version();
-            if (token && first_write(token.get())) m->note_storage_mutation();
+            auto peer = m->peek_storage_version();
+            if (peer && peer != version)
+                peer->externally_visible.store(true, std::memory_order_relaxed);
         };
-        bump_member(dst);
         if (dst->share_next) {
             for (Var* m = dst->share_next; m != dst; m = m->share_next)
-                bump_member(m);
+                invalidate_peer(m);
         }
     }
     auto ver = h->ensure_autograd_alias()->version;

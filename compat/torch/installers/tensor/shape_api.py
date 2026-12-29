@@ -607,7 +607,8 @@ def _anyall_reduce(name, self, dim=None, keepdim=False, *, axis=None,
     orig = get_install_context(jt).state["tensor_shape_api"]["reductions"][name]
     if dims is not None:
         dim = dims
-    return _reduce_alias(orig, self, dim, keepdim, axis=axis, keepdims=keepdims)
+    return _reduce_alias(orig, self, dim, keepdim, axis=axis, keepdims=keepdims,
+                         _is_all=(name == "all"))
 
 
 def _axis_reduce(name, self, *a, **k):

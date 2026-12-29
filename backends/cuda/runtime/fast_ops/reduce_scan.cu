@@ -4407,4 +4407,126 @@ void cuda_associative_scan(const void* x, const void* b, void* y, void* scratch,
     checkCudaErrors(cudaGetLastError());
 }
 
+template <int MODE, int DT>
+__device__ __forceinline__ int eval_bool_reduce_elem(const void* x, int64_t i) {
+    if constexpr (MODE == 0) {
+        return static_cast<const uint8_t*>(x)[i] != 0 ? 1 : 0;
+    } else if constexpr (DT == 0) {
+        uint32_t abs_u = static_cast<const uint32_t*>(x)[i] & 0x7fffffffu;
+        if constexpr (MODE == 1) return abs_u > 0x7f800000u ? 1 : 0;
+        else if constexpr (MODE == 2) return abs_u == 0x7f800000u ? 1 : 0;
+        else return abs_u < 0x7f800000u ? 1 : 0;
+    } else if constexpr (DT == 1) {
+        uint16_t abs_u = static_cast<const uint16_t*>(x)[i] & 0x7fffu;
+        if constexpr (MODE == 1) return abs_u > 0x7c00u ? 1 : 0;
+        else if constexpr (MODE == 2) return abs_u == 0x7c00u ? 1 : 0;
+        else return abs_u < 0x7c00u ? 1 : 0;
+    } else {
+        uint16_t abs_u = static_cast<const uint16_t*>(x)[i] & 0x7fffu;
+        if constexpr (MODE == 1) return abs_u > 0x7f80u ? 1 : 0;
+        else if constexpr (MODE == 2) return abs_u == 0x7f80u ? 1 : 0;
+        else return abs_u < 0x7f80u ? 1 : 0;
+    }
+}
+
+template <int MODE, int DT, bool IS_ALL, bool SINGLE_BLOCK>
+__global__ __launch_bounds__(256) void k_bool_reduce_all_any(
+    const void* __restrict__ x, uint8_t* __restrict__ out_bool,
+    int32_t* __restrict__ scratch, int64_t n
+) {
+    __shared__ int warp_res[8];
+    int acc = IS_ALL ? 1 : 0;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t step = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = idx; i < n; i += step) {
+        int v = eval_bool_reduce_elem<MODE, DT>(x, i);
+        if constexpr (IS_ALL) {
+            acc &= v;
+            if (!acc) break;
+        } else {
+            acc |= v;
+            if (acc) break;
+        }
+    }
+    unsigned mask = 0xffffffffu;
+    if constexpr (IS_ALL) {
+        acc = __all_sync(mask, acc) ? 1 : 0;
+    } else {
+        acc = __any_sync(mask, acc) ? 1 : 0;
+    }
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    if (lane == 0) warp_res[warp] = acc;
+    __syncthreads();
+    if (warp == 0) {
+        int b = (lane < 8) ? warp_res[lane] : (IS_ALL ? 1 : 0);
+        if constexpr (IS_ALL) b = __all_sync(mask, b) ? 1 : 0;
+        else b = __any_sync(mask, b) ? 1 : 0;
+        if (lane == 0) {
+            if constexpr (SINGLE_BLOCK) {
+                out_bool[0] = static_cast<uint8_t>(b);
+            } else {
+                if constexpr (IS_ALL) {
+                    if (!b) atomicAnd(scratch, 0);
+                } else {
+                    if (b) atomicOr(scratch, 1);
+                }
+            }
+        }
+    }
+}
+
+__global__ void k_bool_reduce_init(int32_t* scratch, int32_t init_val) {
+    scratch[0] = init_val;
+}
+
+__global__ void k_bool_reduce_finish(const int32_t* scratch, uint8_t* out_bool) {
+    out_bool[0] = (scratch[0] != 0) ? 1 : 0;
+}
+
+template <int MODE, int DT>
+static void dispatch_bool_reduce_all_any(
+    const void* x, uint8_t* out_bool, int32_t* scratch, int64_t n, int is_all
+) {
+    auto stream = fast_ops_stream();
+    if (n <= 4096 || !scratch) {
+        if (is_all) k_bool_reduce_all_any<MODE, DT, true, true><<<1, 256, 0, stream>>>(x, out_bool, nullptr, n);
+        else        k_bool_reduce_all_any<MODE, DT, false, true><<<1, 256, 0, stream>>>(x, out_bool, nullptr, n);
+        return;
+    }
+    int blocks = static_cast<int>(std::min<int64_t>((n + 255) / 256, 256));
+    if (blocks < 1) blocks = 1;
+    k_bool_reduce_init<<<1, 1, 0, stream>>>(scratch, is_all ? 1 : 0);
+    if (is_all) k_bool_reduce_all_any<MODE, DT, true, false><<<blocks, 256, 0, stream>>>(x, out_bool, scratch, n);
+    else        k_bool_reduce_all_any<MODE, DT, false, false><<<blocks, 256, 0, stream>>>(x, out_bool, scratch, n);
+    k_bool_reduce_finish<<<1, 1, 0, stream>>>(scratch, out_bool);
+}
+
+void cuda_fast_bool_reduce_all_any(
+    const void* x, uint8_t* out_bool, int32_t* scratch, int64_t n,
+    int mode, int dtype_id, int is_all
+) {
+    if (n < 0) return;
+    if (n == 0) {
+        checkCudaErrors(cudaMemsetAsync(out_bool, is_all ? 1 : 0, 1, fast_ops_stream()));
+        return;
+    }
+    if (mode == 0) {
+        dispatch_bool_reduce_all_any<0, 0>(x, out_bool, scratch, n, is_all);
+    } else if (mode == 1) {
+        if (dtype_id == 0)      dispatch_bool_reduce_all_any<1, 0>(x, out_bool, scratch, n, is_all);
+        else if (dtype_id == 1) dispatch_bool_reduce_all_any<1, 1>(x, out_bool, scratch, n, is_all);
+        else if (dtype_id == 2) dispatch_bool_reduce_all_any<1, 2>(x, out_bool, scratch, n, is_all);
+    } else if (mode == 2) {
+        if (dtype_id == 0)      dispatch_bool_reduce_all_any<2, 0>(x, out_bool, scratch, n, is_all);
+        else if (dtype_id == 1) dispatch_bool_reduce_all_any<2, 1>(x, out_bool, scratch, n, is_all);
+        else if (dtype_id == 2) dispatch_bool_reduce_all_any<2, 2>(x, out_bool, scratch, n, is_all);
+    } else if (mode == 3) {
+        if (dtype_id == 0)      dispatch_bool_reduce_all_any<3, 0>(x, out_bool, scratch, n, is_all);
+        else if (dtype_id == 1) dispatch_bool_reduce_all_any<3, 1>(x, out_bool, scratch, n, is_all);
+        else if (dtype_id == 2) dispatch_bool_reduce_all_any<3, 2>(x, out_bool, scratch, n, is_all);
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
 } // namespace jittor
