@@ -536,8 +536,9 @@ def _stock_fused_policy(q_shape, k_shape, v_shape, q_dtype, training, archs, *,
         and not deterministic
         and (not training or d >= 32)
         and (getattr(cudnn_mod, "_state", {}).get("library", True) is not None
-             or (training and q_dtype == "bfloat16" and d == 128
-                 and cudnn_mod._fa2_ampere_ada_available(dev_id)))
+             or (training and q_dtype == "bfloat16"
+                 and ((d == 64 and cudnn_mod._fa2_sm80_available(dev_id))
+                      or (d == 128 and cudnn_mod._fa2_ampere_ada_available(dev_id)))))
     )
 
     if grouped:
