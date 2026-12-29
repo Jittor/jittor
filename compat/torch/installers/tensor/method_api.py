@@ -4714,6 +4714,11 @@ def _bernoulli_values(tensor, p=0.5, generator=None):
         compute_dtype = "float64" if dtype == "float64" else "float32"
     target = get_install_context(_owner.jt).target_namespace
     with device_scope_like(tensor), _owner.jt.no_grad():
+        if generator is not None:
+            from ..factories import _native_generator
+            native = _native_generator(generator)
+            if native is not None and str(native.device).split(":", 1)[0] == "acl":
+                raise NotImplementedError("ACL private Generator supports float32 uniform draws only")
         probabilities = p.broadcast(tensor.shape) if probability_tensor else p
         if probability_tensor and bool(((probabilities < 0) | (probabilities > 1)
                                        | _owner.jt.isnan(probabilities)).any().item()):

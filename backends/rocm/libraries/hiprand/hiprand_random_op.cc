@@ -40,8 +40,11 @@ RandomGeneratorState& default_generator_locked(int device) {
     auto& states = device_generators();
     auto found = states.find(device);
     if (found == states.end())
-        found = states.emplace(device, RandomGeneratorState(
-            int64(runtime_rng_state().global_seed), device)).first;
+        found = states.emplace(
+            std::piecewise_construct,
+            std::forward_as_tuple(device),
+            std::forward_as_tuple(
+                int64(runtime_rng_state().global_seed), device, BackendId::Rocm)).first;
     return found->second;
 }
 
@@ -131,15 +134,17 @@ HiprandRandomOp::HiprandRandomOp(NanoVector shape, NanoString dtype, NanoString 
         auto& state = *generator->state;
         USER_CHECK(state.device_id == output->device_id)
             << "HIP random generator must belong to the output device";
-        seed = uint64(state.seed_);
-        offset = uint64(state.reserve_cuda(raw));
+        const auto span = state.reserve_cuda(raw);
+        seed = span.seed;
+        offset = uint64(span.offset);
     } else {
         std::lock_guard<std::mutex> lock(generator_mutex());
         auto& state = default_generator_locked(output->device_id);
         USER_CHECK(state.device_id == output->device_id)
             << "HIP random generator must belong to the output device";
-        seed = uint64(state.seed_);
-        offset = uint64(state.reserve_cuda(raw));
+        const auto span = state.reserve_cuda(raw);
+        seed = span.seed;
+        offset = uint64(span.offset);
     }
 }
 
@@ -157,8 +162,9 @@ void HiprandRandomOp::run() {
     if (has_run && !from_generator && !preserve_rng) {
         std::lock_guard<std::mutex> lock(generator_mutex());
         auto& state = default_generator_locked(output->device_id);
-        seed = uint64(state.seed_);
-        offset = uint64(state.reserve_cuda(raw_count));
+        const auto span = state.reserve_cuda(raw_count);
+        seed = span.seed;
+        offset = uint64(span.offset);
     }
     has_run = true;
     const auto status = hiprand_generate(output->mem_ptr, output->num,
