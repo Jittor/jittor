@@ -55,6 +55,109 @@ def _sort_permutation_1d(vec):
     raise RuntimeError(f"ROCm unique does not support dtype {dt}")
 
 
+_F64_BITS_NEQ_HEADER = r'''#include <cstdint>
+static inline bool _jt_f64_bits_neq(uint64_t a, uint64_t b) {
+    const uint64_t exp_mask = 0x7ff0000000000000ULL;
+    const uint64_t man_mask = 0x000fffffffffffffULL;
+    const uint64_t mag_mask = 0x7fffffffffffffffULL;
+    bool a_nan = ((a & exp_mask) == exp_mask) && ((a & man_mask) != 0);
+    bool b_nan = ((b & exp_mask) == exp_mask) && ((b & man_mask) != 0);
+    if (a_nan || b_nan) return true;
+    if (((a | b) & mag_mask) == 0) return false;
+    return a != b;
+}
+'''
+
+_F64_BITS_NEQ_CUDA_HEADER = r'''#include <cstdint>
+__device__ static inline bool _jt_f64_bits_neq(uint64_t a, uint64_t b) {
+    const uint64_t exp_mask = 0x7ff0000000000000ULL;
+    const uint64_t man_mask = 0x000fffffffffffffULL;
+    const uint64_t mag_mask = 0x7fffffffffffffffULL;
+    bool a_nan = ((a & exp_mask) == exp_mask) && ((a & man_mask) != 0);
+    bool b_nan = ((b & exp_mask) == exp_mask) && ((b & man_mask) != 0);
+    if (a_nan || b_nan) return true;
+    if (((a | b) & mag_mask) == 0) return false;
+    return a != b;
+}
+__global__ static void _jt_f64_keep_1d_kernel(const uint64_t* __restrict__ p, bool* __restrict__ out, int64_t n) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = (i == 0) || _jt_f64_bits_neq(p[i], p[i - 1]);
+}
+__global__ static void _jt_f64_keep_rows_kernel(const uint64_t* __restrict__ p, bool* __restrict__ out, int64_t n, int64_t k) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    if (i == 0) { out[0] = true; return; }
+    const uint64_t* cur = p + i * k;
+    const uint64_t* prev = cur - k;
+    bool diff = false;
+    for (int64_t j = 0; j < k; ++j) {
+        if (_jt_f64_bits_neq(cur[j], prev[j])) { diff = true; break; }
+    }
+    out[i] = diff;
+}
+'''
+
+
+def _f64_keep_1d(ordered):
+    """Compare adjacent float64 values by IEEE-754 bits (DTK gfx928 narrows double ops to float)."""
+    n = int(ordered.shape[0])
+    src = ordered.contiguous()
+    return jt.code(
+        (n,), "bool", [src],
+        cpu_header=_F64_BITS_NEQ_HEADER,
+        cpu_src=r'''
+        const uint64_t* p = reinterpret_cast<const uint64_t*>(in0_p);
+        int64 n = in0->shape[0];
+        for (int64 i = 0; i < n; ++i)
+            out0_p[i] = (i == 0) || _jt_f64_bits_neq(p[i], p[i - 1]);
+        ''',
+        cuda_header=_F64_BITS_NEQ_CUDA_HEADER,
+        cuda_src=r'''
+        int64_t n = in0->shape[0];
+        if (n > 0) {
+            int64_t blocks = (n + 255) / 256;
+            _jt_f64_keep_1d_kernel<<<blocks, 256>>>(
+                reinterpret_cast<const uint64_t*>(in0_p),
+                reinterpret_cast<bool*>(out0_p), n);
+        }
+        ''',
+    )
+
+
+def _f64_keep_rows(ordered):
+    """Compare adjacent float64 rows by IEEE-754 bits (DTK gfx928 narrows double ops to float)."""
+    n, k = int(ordered.shape[0]), int(ordered.shape[1])
+    src = ordered.contiguous()
+    return jt.code(
+        (n,), "bool", [src],
+        cpu_header=_F64_BITS_NEQ_HEADER,
+        cpu_src=r'''
+        const uint64_t* p = reinterpret_cast<const uint64_t*>(in0_p);
+        int64 n = in0->shape[0], k = in0->shape[1];
+        for (int64 i = 0; i < n; ++i) {
+            if (i == 0) { out0_p[0] = true; continue; }
+            const uint64_t* cur = p + i * k;
+            const uint64_t* prev = cur - k;
+            bool diff = false;
+            for (int64 j = 0; j < k; ++j) {
+                if (_jt_f64_bits_neq(cur[j], prev[j])) { diff = true; break; }
+            }
+            out0_p[i] = diff;
+        }
+        ''',
+        cuda_header=_F64_BITS_NEQ_CUDA_HEADER,
+        cuda_src=r'''
+        int64_t n = in0->shape[0], k = in0->shape[1];
+        if (n > 0) {
+            int64_t blocks = (n + 255) / 256;
+            _jt_f64_keep_rows_kernel<<<blocks, 256>>>(
+                reinterpret_cast<const uint64_t*>(in0_p),
+                reinterpret_cast<bool*>(out0_p), n, k);
+        }
+        ''',
+    )
+
+
 def _run_lengths(positions, n):
     """Compute run lengths from sorted run-start positions without scatter-add."""
     terminal = jt.array([n], dtype="int32")
@@ -92,9 +195,12 @@ def _unique_flat(x, return_inverse, return_counts):
         flat = x.reshape((n,))
         perm = _sort_permutation_1d(flat)
         ordered = flat[perm]
-        first = jt.index((n,), 0) == 0
-        prev = ordered.reindex((n,), ["i0-1"])
-        keep = first | (ordered != prev)
+        if dtype_name(flat.dtype) == "float64":
+            keep = _f64_keep_1d(ordered)
+        else:
+            first = jt.index((n,), 0) == 0
+            prev = ordered.reindex((n,), ["i0-1"])
+            keep = first | (ordered != prev)
         positions = jt.where(keep, dtype="int32")[0]
         keep_shape_dependency(positions)
         values = ordered[positions]
@@ -173,14 +279,17 @@ def _unique_dim(x, dim, return_inverse, return_counts):
                 perm = step if perm is None else perm[step]
 
         ordered = rows[perm]
-        first = jt.index((n,), 0) == 0
-        if k == 1:
-            flat_ord = ordered.reshape((n,))
-            prev = flat_ord.reindex((n,), ["i0-1"])
-            keep = first | (flat_ord != prev)
+        if dtype_name(rows.dtype) == "float64":
+            keep = _f64_keep_1d(ordered.reshape((n,))) if k == 1 else _f64_keep_rows(ordered)
         else:
-            prev = ordered.reindex((n, k), ["i0-1", "i1"])
-            keep = first | jt.logical_not(jt.all(ordered == prev, 1))
+            first = jt.index((n,), 0) == 0
+            if k == 1:
+                flat_ord = ordered.reshape((n,))
+                prev = flat_ord.reindex((n,), ["i0-1"])
+                keep = first | (flat_ord != prev)
+            else:
+                prev = ordered.reindex((n, k), ["i0-1", "i1"])
+                keep = first | jt.logical_not(jt.all(ordered == prev, 1))
 
         positions = jt.where(keep, dtype="int32")[0]
         keep_shape_dependency(positions)

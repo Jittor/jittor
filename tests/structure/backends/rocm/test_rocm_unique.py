@@ -251,6 +251,30 @@ def test_rocm_unique_algorithm_cuda():
         assert sorted([int(invn[0]), int(invn[2])]) == [3, 4]
 
 
+def test_rocm_unique_float64_high_precision():
+    """Distinct float64 values separated by 1e-12 must not collapse on gfx928 (where double ops narrow to float)."""
+    arr_1d = np.array([1.0 + 1e-12, 1.0, 1.0 + 1e-12, -2.5, 1.0, 0.0, -0.0, np.nan, np.nan], dtype=np.float64)
+    arr_2d = np.array([[1.0, 1.0], [1.0, 1.0 + 1e-12], [1.0, 1.0], [1.0, 1.0 + 1e-12]], dtype=np.float64)
+    for use_cuda in ([0, 1] if jt.has_cuda else [0]):
+        with jt.flag_scope(use_cuda=use_cuda, backend_fallback="error", auto_convert_64_to_32=0):
+            x = jt.array(arr_1d, dtype="float64")
+            v, inv, cnt = rocm_unique.unique(x, True, True, True)
+            vn, invn, cntn = v.numpy(), inv.numpy(), cnt.numpy()
+            assert vn.dtype == np.float64
+            finite = vn[~np.isnan(vn)]
+            np.testing.assert_array_equal(finite, [-2.5, 0.0, 1.0, 1.0 + 1e-12])
+            assert int(np.isnan(vn).sum()) == 2
+            assert int(cntn.sum()) == len(arr_1d)
+            assert int(cntn[2]) == 2 and int(cntn[3]) == 2
+            assert int(invn[5]) == int(invn[6]) == 1
+
+            x2 = jt.array(arr_2d, dtype="float64")
+            v2, inv2, cnt2 = rocm_unique.unique(x2, True, True, True, dim=0)
+            np.testing.assert_array_equal(v2.numpy(), [[1.0, 1.0], [1.0, 1.0 + 1e-12]])
+            np.testing.assert_array_equal(inv2.numpy(), [0, 1, 0, 1])
+            np.testing.assert_array_equal(cnt2.numpy(), [2, 2])
+
+
 def test_rocm_unique_oversized_and_invalid_dim_guards():
     """INT_MAX and INT_MAX+1 reach ROCm's explicit guard (never CUB), and non-int dim is rejected."""
     import jittor.ops.sorting as sorting_mod
