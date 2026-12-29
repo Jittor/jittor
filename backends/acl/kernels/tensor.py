@@ -31,7 +31,7 @@ from .ops.index_op import IndexACL
 from .ops.arg_reduce_op import ArgReduceACL
 from .ops.where_op import WhereACL, NonzeroACL
 from .ops.floor_op import FloorIntACL
-from .ops.getitem_op import ConstantPadNdACL, GetItemACL, basic_slice_acl, single_axis_gather_acl
+from .ops.getitem_op import ConstantPadNdACL, GetItemACL, basic_slice_acl, high_rank_slice_acl, single_axis_gather_acl
 from .ops.setitem_op import SetItemACL
 from .ops.roll_op import RollACL
 from .ops.topk_op import TopkACL
@@ -684,7 +684,7 @@ def getitem_acl(x, slices, return_x=None):
         return GetItemACL()(x, slices, return_x)
     if isinstance(slices, list):
         return GetItemACL()(x, jt.array(slices), return_x)
-    if isinstance(slices, _NUMPY_INTS):
+    if isinstance(slices, np.integer) and not isinstance(slices, np.bool_):
         slices = int(slices)
 
     if slices is not None and (not isinstance(slices, Iterable) or isinstance(slices, str)):
@@ -696,6 +696,12 @@ def getitem_acl(x, slices, return_x=None):
     if not isinstance(slices, tuple):
         raise TypeError("ACL getitem slices must be a tuple, integer, slice, or tensor")
 
+    if any(isinstance(s, np.integer) and not isinstance(s, np.bool_) for s in slices):
+        slices = tuple(
+            int(s) if isinstance(s, np.integer) and not isinstance(s, np.bool_) else s
+            for s in slices
+        )
+
     insert_positions = _get_insert_positions(x, slices)
     slices_without_none = tuple((s for s in slices if s is not None))
     result = _getitem_without_none(x, slices_without_none)
@@ -705,6 +711,9 @@ def getitem_acl(x, slices, return_x=None):
 
 
 def _getitem_without_none(x, items):
+    result = high_rank_slice_acl(x, items)
+    if result is not None:
+        return result
     result = basic_slice_acl(x, items)
     if result is not None:
         return result

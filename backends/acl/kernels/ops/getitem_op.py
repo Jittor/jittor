@@ -244,6 +244,310 @@ _SLICE_PROGRAMS = {}
 _SLICE_PROGRAM_LIMIT = 4096
 
 
+
+_ACL_MAX_SLICE_RANK = 8
+
+
+def _is_int_index(item):
+    return isinstance(item, (int, np.integer)) and not isinstance(item, (bool, np.bool_))
+
+
+class EmptyBasicSliceACL(jt.Function):
+    """Differentiable zero-sized basic slice on ACL without emitting >8-D ops."""
+
+    def execute(self, x, output_shape):
+        from jittor._core.var import device_scope_like
+
+        self.input_shape = tuple(int(s) for s in x.shape)
+        with device_scope_like(x, prefer_reference=True):
+            return jt.empty(output_shape, dtype=x.dtype)
+
+    def grad(self, dout):
+        from jittor._core.var import device_scope_like
+
+        total = 1
+        for size in self.input_shape:
+            total *= size
+        with device_scope_like(dout, prefer_reference=True):
+            if total == 0:
+                return jt.empty(self.input_shape, dtype=dout.dtype), None
+            # Allocate 1-D zeros and reshape so high-rank zero creation stays <=8-D on CANN.
+            return jt.zeros((total,), dtype=dout.dtype).reshape(self.input_shape), None
+
+
+def _normalize_basic_slice(shape, slices):
+    """Normalize a pure basic slice tuple (slice / int / Ellipsis) against ``shape``.
+
+    Returns ``None`` if ``slices`` contains advanced indices (Var/list/bool/tuple),
+    otherwise returns ``(begins, ends, steps, out_sizes, squeeze_dims, flips, has_int_last, has_neg_step)``.
+    """
+    items = list(slices) if isinstance(slices, tuple) else [slices]
+    for item in items:
+        if item is Ellipsis or _is_int_index(item):
+            continue
+        if isinstance(item, slice):
+            if any(
+                part is not None and not _is_int_index(part)
+                for part in (item.start, item.stop, item.step)
+            ):
+                return None
+            continue
+        return None
+
+    ellipsis_positions = [i for i, item in enumerate(items) if item is Ellipsis]
+    if len(ellipsis_positions) > 1:
+        raise IndexError("an index can only have a single ellipsis ('...')")
+
+    ndim = len(shape)
+    if ellipsis_positions:
+        pos = ellipsis_positions[0]
+        fill = ndim - (len(items) - 1)
+        if fill < 0:
+            raise IndexError(
+                f"too many indices for tensor of dimension {ndim}"
+            )
+        items[pos:pos + 1] = [slice(None)] * fill
+
+    if len(items) > ndim:
+        raise IndexError(f"too many indices for tensor of dimension {ndim}")
+    if len(items) < ndim:
+        items.extend([slice(None)] * (ndim - len(items)))
+
+    begins = []
+    ends = []
+    steps = []
+    out_sizes = []
+    squeeze_dims = []
+    flips = []
+    has_int_last = False
+    has_neg_step = False
+
+    for dim, item in enumerate(items):
+        dim_size = int(shape[dim])
+        if _is_int_index(item):
+            idx = int(item)
+            if idx < 0:
+                idx += dim_size
+            if idx < 0 or idx >= dim_size:
+                raise IndexError(
+                    f"index {int(item)} is out of bounds for dimension {dim} with size {dim_size}"
+                )
+            begins.append(idx)
+            ends.append(idx + 1)
+            steps.append(1)
+            out_sizes.append(1)
+            squeeze_dims.append(dim)
+            flips.append(False)
+            if dim == ndim - 1:
+                has_int_last = True
+        else:
+            raw_start = None if item.start is None else int(item.start)
+            raw_stop = None if item.stop is None else int(item.stop)
+            raw_step = None if item.step is None else int(item.step)
+            if raw_step == 0:
+                raise ValueError("slice step cannot be zero")
+            start, stop, step = slice(raw_start, raw_stop, raw_step).indices(dim_size)
+            count = len(range(start, stop, step))
+            if step > 0:
+                begins.append(start)
+                ends.append(stop)
+                steps.append(step)
+                out_sizes.append(count)
+                flips.append(False)
+            else:
+                has_neg_step = True
+                if count == 0:
+                    begins.append(0)
+                    ends.append(0)
+                    steps.append(1)
+                    out_sizes.append(0)
+                    flips.append(False)
+                else:
+                    lo = start + (count - 1) * step
+                    hi = start + 1
+                    begins.append(lo)
+                    ends.append(hi)
+                    steps.append(-step)
+                    out_sizes.append(count)
+                    flips.append(True)
+
+    return begins, ends, steps, out_sizes, squeeze_dims, flips, has_int_last, has_neg_step
+
+
+def _coalesce_inactive_groups(groups):
+    """Merge maximal contiguous runs of untouched logical axes."""
+    merged = []
+    for g in groups:
+        if not g["active"] and merged and not merged[-1]["active"]:
+            prev = merged[-1]
+            size = prev["size"] * g["size"]
+            prev["size"] = size
+            prev["begin"] = 0
+            prev["end"] = size
+            prev["step"] = 1
+            prev["out_size"] = size
+            prev["flip"] = False
+        else:
+            merged.append(dict(g))
+    return merged
+
+
+def _plan_slice_stages(shape, begins, ends, steps, out_sizes, flips):
+    """Plan <=8-D ACL SliceV2/Flip stages (<=7-D whenever last physical step != 1).
+
+    Each returned stage is a tuple:
+      ``(stage_shape, stage_slices, flip_axes, all_unit_step, is_pure_flip)``
+    """
+    groups = []
+    for size, b, e, st, out_sz, fl in zip(shape, begins, ends, steps, out_sizes, flips):
+        size = int(size)
+        untouched = (b == 0 and e == size and st == 1 and not fl) or (
+            size == 1 and out_sz == 1 and not fl
+        )
+        groups.append({
+            "size": size,
+            "active": not untouched,
+            "begin": 0 if untouched else int(b),
+            "end": size if untouched else int(e),
+            "step": 1 if untouched else int(st),
+            "out_size": size if untouched else int(out_sz),
+            "flip": False if untouched else bool(fl),
+        })
+
+    stages = []
+    groups = _coalesce_inactive_groups(groups)
+    while any(g["active"] for g in groups):
+        n_groups = len(groups)
+        left = next(i for i, g in enumerate(groups) if g["active"])
+        best_right = left
+        for right in range(left, n_groups):
+            has_prefix = left > 0
+            has_suffix = right < n_groups - 1
+            stage_rank = (1 if has_prefix else 0) + (right - left + 1) + (1 if has_suffix else 0)
+            last_step = 1 if has_suffix else groups[right]["step"]
+            # GetItemACL.grad appends a trailing unit axis when the last physical axis has step != 1.
+            max_rank = _ACL_MAX_SLICE_RANK - 1 if last_step != 1 else _ACL_MAX_SLICE_RANK
+            if stage_rank <= max_rank:
+                best_right = right
+            else:
+                break
+
+        right = best_right
+        has_prefix = left > 0
+        has_suffix = right < n_groups - 1
+        stage_shape = []
+        stage_slices = []
+        flip_axes = []
+        all_unit_step = True
+        is_pure_flip = True
+
+        if has_prefix:
+            prefix = 1
+            for g in groups[:left]:
+                prefix *= g["size"]
+            stage_shape.append(prefix)
+            stage_slices.append(slice(0, prefix, 1))
+
+        for g in groups[left:right + 1]:
+            axis = len(stage_shape)
+            stage_shape.append(g["size"])
+            stage_slices.append(slice(g["begin"], g["end"], g["step"]))
+            if g["step"] != 1:
+                all_unit_step = False
+                is_pure_flip = False
+            elif g["begin"] != 0 or g["end"] != g["size"]:
+                is_pure_flip = False
+            if g["flip"]:
+                flip_axes.append(axis)
+
+        if has_suffix:
+            suffix = 1
+            for g in groups[right + 1:]:
+                suffix *= g["size"]
+            stage_shape.append(suffix)
+            stage_slices.append(slice(0, suffix, 1))
+
+        stages.append((
+            tuple(stage_shape),
+            tuple(stage_slices),
+            tuple(flip_axes),
+            all_unit_step,
+            is_pure_flip,
+        ))
+
+        for i in range(left, right + 1):
+            out_sz = groups[i]["out_size"]
+            groups[i] = {
+                "size": out_sz,
+                "active": False,
+                "begin": 0,
+                "end": out_sz,
+                "step": 1,
+                "out_size": out_sz,
+                "flip": False,
+            }
+        groups = _coalesce_inactive_groups(groups)
+
+    return stages
+
+
+def high_rank_slice_acl(x, slices):
+    """Differentiable staged ACL basic slicing for >8-D, 8-D stepped-tail grad, and negative steps."""
+    ndim = len(x.shape)
+    if ndim < 8:
+        # Fast check: only intercept <8-D if a negative step is present.
+        items = slices if isinstance(slices, tuple) else (slices,)
+        if not any(isinstance(it, slice) and _is_int_index(it.step) and int(it.step) < 0 for it in items):
+            return None
+
+    shape = tuple(int(s) for s in x.shape)
+    normalized = _normalize_basic_slice(shape, slices)
+    if normalized is None:
+        return None
+    begins, ends, steps, out_sizes, squeeze_dims, flips, has_int_last, has_neg_step = normalized
+
+    grad_active = not (getattr(jt.flags, "no_grad", 0) or x.is_stop_grad())
+    needs_8d_grad_guard = (
+        ndim == _ACL_MAX_SLICE_RANK
+        and grad_active
+        and (steps[-1] != 1 or has_int_last)
+    )
+    if ndim <= _ACL_MAX_SLICE_RANK and not needs_8d_grad_guard and not has_neg_step:
+        return None
+
+    from jittor._core.var import device_scope_like
+
+    squeeze_set = set(squeeze_dims)
+    final_shape = tuple(sz for d, sz in enumerate(out_sizes) if d not in squeeze_set)
+    with device_scope_like(x, prefer_reference=True):
+        if any(sz == 0 for sz in out_sizes) or any(sz == 0 for sz in shape):
+            return EmptyBasicSliceACL()(x, final_shape)
+
+        stages = _plan_slice_stages(shape, begins, ends, steps, out_sizes, flips)
+        if not stages:
+            result = jt.core.ops.clone(x)
+            if tuple(int(s) for s in result.shape) != final_shape:
+                result = result.reshape(final_shape)
+            return result
+
+        cur = x
+        for stage_shape, stage_slices, flip_axes, all_unit_step, is_pure_flip in stages:
+            if tuple(int(s) for s in cur.shape) != stage_shape:
+                cur = cur.reshape(stage_shape)
+            if not is_pure_flip:
+                if all_unit_step:
+                    sliced = basic_slice_acl(cur, stage_slices)
+                    cur = sliced if sliced is not None else GetItemACL()(cur, stage_slices)
+                else:
+                    cur = GetItemACL()(cur, stage_slices)
+            if flip_axes:
+                from .flip_op import FlipACL
+                cur = FlipACL()(cur, list(flip_axes))
+
+        if tuple(int(s) for s in cur.shape) != final_shape:
+            cur = cur.reshape(final_shape)
+        return cur
+
 def basic_slice_acl(x, slices):
     """Use a native CodeOp gradient for basic, unit-stride slices."""
     if not isinstance(slices, tuple):
@@ -797,85 +1101,88 @@ class GetItemACL(jt.Function):
             )[0]
             return result, None
         elif self.type_ == "slicev2":
-            begins = self.begins
-            ends = self.ends
-            steps = self.steps
-            dims = self.dims
-            slices = self.slices
-            # 注意前向的维数可能会被压缩，所以这里要还原
-            for dim in self.squeeze_dims:
-                grad_output = jt.unsqueeze(grad_output, dim)
-            if not kernel_available("StridedSliceAssignV2"):
-                # 310P 缺 StridedSliceAssignV2：零基座 + IndexPutImpl 组合散射
-                from .setitem_op import SetItemACL
+            from jittor._core.var import device_scope_like
 
-                base = jt.zeros(self.x_shape, dtype=grad_output.dtype)
-                return SetItemACL()(base, slices, grad_output), None
-            # 适配华为奇怪的要求，最后一个维度的step必须是1
-            expand_dim = False
-            if isinstance(slices[-1], slice):
-                if slices[-1].step is not None and slices[-1].step != 1:
+            with device_scope_like(grad_output, prefer_reference=True):
+                begins = self.begins
+                ends = self.ends
+                steps = self.steps
+                dims = self.dims
+                slices = self.slices
+                # 注意前向的维数可能会被压缩，所以这里要还原
+                for dim in self.squeeze_dims:
+                    grad_output = jt.unsqueeze(grad_output, dim)
+                if not kernel_available("StridedSliceAssignV2"):
+                    # 310P 缺 StridedSliceAssignV2：零基座 + IndexPutImpl 组合散射
+                    from .setitem_op import SetItemACL
+
+                    base = jt.zeros(self.x_shape, dtype=grad_output.dtype)
+                    return SetItemACL()(base, slices, grad_output), None
+                # 适配华为奇怪的要求，最后一个维度的step必须是1
+                expand_dim = False
+                if isinstance(slices[-1], slice):
+                    if slices[-1].step is not None and slices[-1].step != 1:
+                        slices = slices + (slice(None, None, None),)
+                        expand_dim = True
+                elif isinstance(slices[-1], int):
+                    # 注意最后一个维度是数字
+                    slices = list(slices)
+                    slices[-1] = slice(slices[-1], slices[-1] + 1, 1)
+                    slices = tuple(slices)
                     slices = slices + (slice(None, None, None),)
                     expand_dim = True
-            elif isinstance(slices[-1], int):
-                # 注意最后一个维度是数字
-                slices = list(slices)
-                slices[-1] = slice(slices[-1], slices[-1] + 1, 1)
-                slices = tuple(slices)
-                slices = slices + (slice(None, None, None),)
-                expand_dim = True
-            else:
-                raise NotImplementedError("ACL getitem slice form is not supported")
-                # x = x.unsqueeze(-1)
-            if expand_dim:
-                grad_output = grad_output.unsqueeze(-1)
-                self.x_shape = self.x_shape + (1,)
-                sizes = []
-                begins = []
-                ends = []
-                steps = []
-                dims = []
-                for dim, s in enumerate(slices):
-                    if isinstance(s, int):
-                        s = slice(s, s + 1, 1)
-                        # squeeze_dims.append(dim)
-                    if isinstance(s, jt.Var):
-                        raise NotImplementedError("ACL getitem backward does not support Var slices")
-                    start, stop, step = s.indices(self.x_shape[dim])
-                    size = (stop - start - 1) // step + 1
-                    # stride = self.stride(x, dim) * step
-                    sizes.append(size)
-                    steps.append(step)
-                    begins.append(start)
-                    ends.append(stop)
-                    dims.append(dim)
-                if not sizes:
-                    sizes = [1]
-                    steps = [1]
-            attr_code = code_program(
-                [
-                    '\n            op.jt_name = "stridedsliceassignv2_grad";\n            ',
-                    attribute_program(
-                        "StridedSliceAssignV2",
-                        {
-                            "begins": list(begins),
-                            "ends": list(ends),
-                            "steps": list(steps),
-                            "axes": list(dims),
-                        },
-                        variable="op",
-                    ),
-                    "\n            ",
-                ]
-            )
-            inputs = [grad_output]
-            outputs = [jt.empty(self.x_shape, dtype=grad_output.dtype)]
-            result = getitem_cmd(
-                "StridedSliceAssignV2", inputs=inputs, outputs=outputs, attr_code=attr_code
-            )[0]
-            if expand_dim:
-                result = result.squeeze(-1)
-            return result, None
+                else:
+                    raise NotImplementedError("ACL getitem slice form is not supported")
+                    # x = x.unsqueeze(-1)
+                if expand_dim:
+                    grad_output = grad_output.unsqueeze(-1)
+                    self.x_shape = self.x_shape + (1,)
+                    sizes = []
+                    begins = []
+                    ends = []
+                    steps = []
+                    dims = []
+                    for dim, s in enumerate(slices):
+                        if isinstance(s, int):
+                            s = slice(s, s + 1, 1)
+                            # squeeze_dims.append(dim)
+                        if isinstance(s, jt.Var):
+                            raise NotImplementedError("ACL getitem backward does not support Var slices")
+                        start, stop, step = s.indices(self.x_shape[dim])
+                        size = (stop - start - 1) // step + 1
+                        # stride = self.stride(x, dim) * step
+                        sizes.append(size)
+                        steps.append(step)
+                        begins.append(start)
+                        ends.append(stop)
+                        dims.append(dim)
+                    if not sizes:
+                        sizes = [1]
+                        steps = [1]
+                attr_code = code_program(
+                    [
+                        '\n            op.jt_name = "stridedsliceassignv2_grad";\n            ',
+                        attribute_program(
+                            "StridedSliceAssignV2",
+                            {
+                                "begins": list(begins),
+                                "ends": list(ends),
+                                "steps": list(steps),
+                                "axes": list(dims),
+                            },
+                            variable="op",
+                        ),
+                        "\n            ",
+                    ]
+                )
+                inputs = [grad_output]
+                outputs = [jt.empty(self.x_shape, dtype=grad_output.dtype)]
+                result = getitem_cmd(
+                    "StridedSliceAssignV2", inputs=inputs, outputs=outputs, attr_code=attr_code
+                )[0]
+                if expand_dim:
+                    result = result.squeeze(-1)
+                return result, None
         elif self.type_ == "mask":
             return self.mask.float()
         else:
