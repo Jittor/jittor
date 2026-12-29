@@ -195,7 +195,9 @@ def test_group_norm_silu_offer_and_fresh_affine_values():
 
 
 def test_wide_group_norm_uses_parallel_reduction():
-    from jittor.backends.rocm.kernels.normalization import supports_group_norm
+    from jittor.backends.rocm.kernels.normalization import (
+        _wide_group_norm_eligible, supports_group_norm,
+    )
     rng = np.random.RandomState(133)
     raw = rng.normal(size=(1, 128, 256, 256)).astype("float32")
     weights = np.linspace(.5, 1.5, 128, dtype="float32")
@@ -204,13 +206,30 @@ def test_wide_group_norm_uses_parallel_reduction():
     expected = expected * weights.reshape(1, -1, 1, 1) + biases.reshape(1, -1, 1, 1)
     with jt.no_grad():
         x, w, b = map(jt.array, (raw, weights, biases))
-        assert not supports_group_norm(x, 32, w, b)
-        assert select_kernel("nn.group_norm", x, 32, w, b, 1e-5) is None
+        assert _wide_group_norm_eligible(x, 32, w, b, 1e-5)
+        assert supports_group_norm(x, 32, w, b)
+        assert select_kernel("nn.group_norm", x, 32, w, b, 1e-5) is not None
         out = jt.nn.group_norm(x, 32, w, b)
+        out_silu = jt.nn.silu(jt.nn.group_norm(x, 32, w, b))
         out.sync()
+        out_silu.sync()
         assert out.location() == "device" and not out.requires_grad
+        assert out_silu.location() == "device" and not out_silu.requires_grad
         np.testing.assert_allclose(out.numpy(), expected, rtol=2e-5, atol=3e-6)
+        np.testing.assert_allclose(
+            out_silu.numpy(), expected / (1.0 + np.exp(-expected)), rtol=2e-5, atol=3e-6
+        )
+        # Verify shifted FP32 offset (1e6) and finite extreme (1e30) accuracy
+        for raw_edge in (
+            (np.float32(1e6) + rng.normal(size=(1, 32, 256, 256)).astype("float32")),
+            (np.float32(1e30) * rng.normal(size=(1, 32, 256, 256)).astype("float32")),
+        ):
+            exp_e, _ = normalized(raw_edge, "group", 8)
+            out_e = jt.nn.group_norm(jt.array(raw_edge), 8)
+            out_e.sync()
+            np.testing.assert_allclose(out_e.numpy(), exp_e, rtol=3e-5, atol=3e-6)
         batched = jt.zeros((2, 128, 256, 256))
+        assert not _wide_group_norm_eligible(batched, 32, w, b, 1e-5)
         assert supports_group_norm(batched, 32, w, b)
         assert select_kernel("nn.group_norm", batched, 32, w, b, 1e-5) is not None
 
