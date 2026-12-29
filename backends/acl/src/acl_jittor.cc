@@ -267,6 +267,9 @@ const AclOpRegistry& acl_op_registry() {
         {"InplaceCopy", AclOpFunctions::direct(aclnnInplaceCopy)},
         {"InplaceZero", AclOpFunctions::direct(aclnnInplaceZero)},
         {"Imag", AclOpFunctions::direct(aclnnInplaceCopy)},
+        {"Conj", AclOpFunctions::direct(aclnnInplaceCopy)},
+        {"Qr", AclOpFunctions::direct(aclnnQr)},
+        {"Svd", AclOpFunctions::direct(aclnnSvd)},
     };
     return entries;
 }

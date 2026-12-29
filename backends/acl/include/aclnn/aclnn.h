@@ -62,6 +62,8 @@
 #include "aclnnop/aclnn_searchsorted.h"
 #include "aclnnop/aclnn_unique2.h"
 #include "aclnnop/aclnn_histc.h"
+#include "aclnnop/aclnn_qr.h"
+#include "aclnnop/aclnn_svd.h"
 // binary
 #include "aclnnop/aclnn_maximum.h"
 #include "aclnnop/aclnn_minimum.h"

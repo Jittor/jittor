@@ -11,7 +11,10 @@ class CumsumACL(jt.Function):
         )[0]
 
     def grad(self, grad_output):
-        kwargs = dict(output_dtypes=[grad_output.dtype], output_shapes=[grad_output.shape])
-        flipped = acl_code("Flip", [grad_output], attributes={"axes": [self.dim]}, **kwargs)[0]
-        cumulative = acl_code("Cumsum", [flipped], attributes={"dim": self.dim}, **kwargs)[0]
-        return acl_code("Flip", [cumulative], attributes={"axes": [self.dim]}, **kwargs)[0]
+        if grad_output is None:
+            return None
+        from .flip_op import FlipACL
+
+        flipped = FlipACL()(grad_output, [self.dim])
+        cumulative = CumsumACL()(flipped, self.dim)
+        return FlipACL()(cumulative, [self.dim])

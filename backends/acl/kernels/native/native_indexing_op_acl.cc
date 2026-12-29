@@ -1,6 +1,9 @@
 #include "native_indexing_op_acl.h"
 #include <limits>
+#include <memory>
 #include "acl_jittor.h"
+#include "aclnn/aclnn.h"
+#include "aclops/base_op.h"
 #include "ops/composite/getitem_op.h"
 #include "ops/composite/setitem_op.h"
 #include "runtime/async_exec.h"
@@ -19,6 +22,89 @@ struct PreparedIndex {
     CopyPlan copies;
     bool skip_selection = false;
     bool skip_base = false;
+    bool is_1d_index = false;
+};
+
+using ScopedAclTensor = std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)>;
+
+bool acl_1d_index_dtype_ok(NanoString dt, bool accumulate) {
+    if (dt == ns_float32 || dt == ns_float16 || dt == ns_bfloat16
+            || dt == ns_int32 || dt == ns_int64 || dt == ns_complex64)
+        return true;
+    if (!accumulate && (dt == ns_int16 || dt == ns_int8 || dt == ns_uint8 || dt == ns_bool))
+        return true;
+    return false;
+}
+
+ScopedAclTensor make_contiguous_acl_tensor(Var* v, bool as_complex_pair) {
+    std::vector<int64_t> dims;
+    dims.reserve(v->shape.size() + (as_complex_pair ? 1 : 0));
+    for (int i = 0; i < v->shape.size(); ++i) dims.push_back(v->shape[i]);
+    if (as_complex_pair) dims.push_back(2);
+    std::vector<int64_t> strides(dims.size(), 1);
+    for (int i = static_cast<int>(dims.size()) - 2; i >= 0; --i)
+        strides[i] = strides[i + 1] * dims[i + 1];
+    int64_t storage = std::max<int64_t>(1, as_complex_pair ? v->num * 2 : v->num);
+    aclDataType dt = as_complex_pair ? ACL_FLOAT : get_dtype(v->dtype());
+    ScopedAclTensor t(
+        aclCreateTensor(dims.data(), dims.size(), dt, strides.data(), 0,
+                        ACL_FORMAT_ND, &storage, 1, v->mem_ptr),
+        aclDestroyTensor);
+    USER_CHECK(t != nullptr) << "ACL native 1D indexing tensor descriptor creation failed";
+    return t;
+}
+
+class NativeIndexGetRunner : public BaseOpRunner {
+protected:
+    void setupInputDesc() override { inputTensors.assign(in_.size(), nullptr); }
+    void setupOutputDesc() override { outputTensors.assign(out_.size(), nullptr); }
+
+    void executeOp(AclOpRegistry::const_iterator& it) override {
+        const bool c64 = (in_[0]->dtype() == ns_complex64);
+        auto x_t = make_contiguous_acl_tensor(in_[0], c64);
+        auto idx_t = make_contiguous_acl_tensor(in_[1], false);
+        auto out_t = make_contiguous_acl_tensor(out_[0], c64);
+        aclTensor* idx_ptr = idx_t.get();
+        std::unique_ptr<aclTensorList, decltype(&aclDestroyTensorList)> idx_list(
+            aclCreateTensorList(&idx_ptr, 1), aclDestroyTensorList);
+        USER_CHECK(idx_list != nullptr) << "ACL native 1D getitem index list creation failed";
+        idx_t.release(); // Owned and destroyed by aclDestroyTensorList.
+        ret = aclnnIndexGetWorkspaceSize(
+            x_t.get(), idx_list.get(), out_t.get(), &workspaceSize, &executor);
+        launch(ret, aclnnIndex, true);
+    }
+
+public:
+    NativeIndexGetRunner() : BaseOpRunner("Index") {}
+};
+
+class NativeIndexPutRunner : public BaseOpRunner {
+    bool accumulate_ = false;
+
+protected:
+    void setupInputDesc() override { inputTensors.assign(in_.size(), nullptr); }
+    void setupOutputDesc() override { outputTensors.assign(out_.size(), nullptr); }
+
+    void executeOp(AclOpRegistry::const_iterator& it) override {
+        // in_: [0]=val, [1]=idx; out_: [0]=out (already initialized from base x).
+        const bool c64 = (out_[0]->dtype() == ns_complex64);
+        auto out_t = make_contiguous_acl_tensor(out_[0], c64);
+        auto val_t = make_contiguous_acl_tensor(in_[0], c64);
+        auto idx_t = make_contiguous_acl_tensor(in_[1], false);
+        aclTensor* idx_ptr = idx_t.get();
+        std::unique_ptr<aclTensorList, decltype(&aclDestroyTensorList)> idx_list(
+            aclCreateTensorList(&idx_ptr, 1), aclDestroyTensorList);
+        USER_CHECK(idx_list != nullptr) << "ACL native 1D setitem index list creation failed";
+        idx_t.release(); // Owned and destroyed by aclDestroyTensorList.
+        ret = aclnnIndexPutImplGetWorkspaceSize(
+            out_t.get(), idx_list.get(), val_t.get(), accumulate_, true,
+            &workspaceSize, &executor);
+        launch(ret, aclnnIndexPutImpl, true);
+    }
+
+public:
+    explicit NativeIndexPutRunner(bool accumulate)
+        : BaseOpRunner("IndexPutImpl"), accumulate_(accumulate) {}
 };
 
 string shape_of(const Var* value, std::vector<size_t>& shape) {
@@ -144,7 +230,62 @@ bool planned_full_share(const Var* input, const Var* output) {
         && same_planned_allocation(ri, ro) && oi == oo;
 }
 
+string prepare_1d_index_getitem(GetitemOp* op, PreparedIndex& prepared, bool check_storage) {
+    auto* input = op->input(0);
+    auto* index = op->input(1);
+    auto* output = op->output(0);
+    if (op->outputs().size() != 1 || op->vs.n != 1 || !op->vs.slices
+            || !op->vs.slices[0].is_var() || op->vs.slices[0].var != index)
+        return "advanced or invalid getitem arity";
+    if (input->dtype() != output->dtype()) return "getitem dtype mismatch";
+    if (!acl_1d_index_dtype_ok(input->dtype(), false))
+        return "native ACL 1D getitem does not support dtype";
+    if (index->shape.size() != 1 || (index->dtype() != ns_int32 && index->dtype() != ns_int64))
+        return "advanced or invalid getitem arity";
+    const int max_rank = (input->dtype() == ns_complex64) ? 7 : 8;
+    if (input->shape.size() < 1 || input->shape.size() > max_rank)
+        return "native ACL 1D getitem rank out of range";
+    if (output->shape.size() != input->shape.size() || output->shape[0] != index->shape[0])
+        return "native ACL 1D getitem output shape mismatch";
+    for (int d = 1; d < input->shape.size(); ++d)
+        if (output->shape[d] != input->shape[d])
+            return "native ACL 1D getitem output shape mismatch";
+    std::vector<size_t> tmp_shape;
+    for (auto* v : {input, index, output}) {
+        auto reason = shape_of(v, tmp_shape);
+        if (!reason.empty()) return reason;
+    }
+    int device = -1;
+    if (!check_storage) {
+        for (auto* v : {input, index, output}) {
+            if (v->mem_ptr && v->allocator) {
+                auto reason = acl_storage(v, device);
+                if (!reason.empty()) return reason;
+            }
+        }
+        if (output->num && (output->share_src || output->share_next
+                || may_alias_pending(input, output) || may_alias_pending(index, output)))
+            return "pending aliased 1D getitem storage requires runtime address check";
+        prepared.is_1d_index = true;
+        return {};
+    }
+    for (auto* v : {input, index, output}) {
+        auto reason = acl_storage(v, device);
+        if (!reason.empty()) return reason;
+    }
+    if (output->size && input->size && acl_indexing::overlaps(
+            address(input), 0, input->size, address(output), 0, output->size))
+        return "overlapping 1D getitem storage";
+    if (output->size && index->size && acl_indexing::overlaps(
+            address(index), 0, index->size, address(output), 0, output->size))
+        return "overlapping 1D getitem index storage";
+    prepared.is_1d_index = true;
+    return {};
+}
+
 string prepare_getitem(GetitemOp* op, PreparedIndex& prepared, bool check_storage = true) {
+    if (op->inputs().size() == 2)
+        return prepare_1d_index_getitem(op, prepared, check_storage);
     if (op->inputs().size() != 1 || op->outputs().size() == 0 || op->outputs().size() > 2)
         return "advanced or invalid getitem arity";
     auto* input = op->input(0);
@@ -229,7 +370,76 @@ string prepare_getitem(GetitemOp* op, PreparedIndex& prepared, bool check_storag
     return {};
 }
 
+string prepare_1d_index_setitem(SetitemOp* op, PreparedIndex& prepared, bool check_storage) {
+    if (op->has_const_val || op->outputs().size() != 1)
+        return "advanced or invalid setitem arity";
+    if (op->op != ns_void && op->op != ns_add)
+        return "native ACL setitem reduction is not implemented";
+    auto* input = op->input(0);
+    auto* value = op->input(1);
+    auto* index = op->input(2);
+    auto* output = op->output(0);
+    if (op->vs.n != 1 || !op->vs.slices || !op->vs.slices[0].is_var() || op->vs.slices[0].var != index)
+        return "advanced or invalid setitem arity";
+    if (input->dtype() != output->dtype() || input->shape != output->shape)
+        return "setitem output metadata differs from its input";
+    if (value->dtype() != input->dtype())
+        return "native ACL setitem requires an explicit value cast";
+    if (!acl_1d_index_dtype_ok(input->dtype(), op->op == ns_add))
+        return "native ACL 1D setitem does not support dtype";
+    if (index->shape.size() != 1 || (index->dtype() != ns_int32 && index->dtype() != ns_int64))
+        return "advanced or invalid setitem arity";
+    const int max_rank = (input->dtype() == ns_complex64) ? 7 : 8;
+    if (input->shape.size() < 1 || input->shape.size() > max_rank)
+        return "native ACL 1D setitem rank out of range";
+    if (value->shape.size() != input->shape.size() || value->shape[0] != index->shape[0])
+        return "native ACL 1D setitem value shape mismatch";
+    for (int d = 1; d < input->shape.size(); ++d)
+        if (value->shape[d] != input->shape[d])
+            return "native ACL 1D setitem value shape mismatch";
+    std::vector<size_t> tmp_shape;
+    for (auto* v : {input, value, index, output}) {
+        auto reason = shape_of(v, tmp_shape);
+        if (!reason.empty()) return reason;
+    }
+    int device = -1;
+    if (!check_storage) {
+        for (auto* v : {input, value, index, output}) {
+            if (v->mem_ptr && v->allocator) {
+                auto reason = acl_storage(v, device);
+                if (!reason.empty()) return reason;
+            }
+        }
+        const bool full_share = planned_full_share(input, output);
+        if (!full_share && (output->share_src || output->share_next || may_alias_pending(input, output)))
+            return "pending aliased setitem output storage requires runtime address check";
+        if (value->num && (may_alias_pending(value, input) || may_alias_pending(value, output)
+                || may_alias_pending(index, output)))
+            return "pending aliased setitem value storage requires runtime address check";
+        prepared.is_1d_index = true;
+        return {};
+    }
+    for (auto* v : {input, value, index, output}) {
+        auto reason = acl_storage(v, device);
+        if (!reason.empty()) return reason;
+    }
+    prepared.skip_base = shared_full_storage(input, output);
+    if (!prepared.skip_base && input->size && acl_indexing::overlaps(
+            address(input), 0, input->size, address(output), 0, output->size))
+        return "setitem base copy has overlapping storage";
+    if (value->size && output->size && acl_indexing::overlaps(
+            address(value), 0, value->size, address(output), 0, output->size))
+        return "setitem output would overwrite unread assignment values";
+    if (index->size && output->size && acl_indexing::overlaps(
+            address(index), 0, index->size, address(output), 0, output->size))
+        return "setitem output overlaps index storage";
+    prepared.is_1d_index = true;
+    return {};
+}
+
 string prepare_setitem(SetitemOp* op, PreparedIndex& prepared, bool check_storage = true) {
+    if (op->inputs().size() == 3)
+        return prepare_1d_index_setitem(op, prepared, check_storage);
     if (op->inputs().size() != 2 || op->outputs().size() != 1)
         return "advanced or invalid setitem arity";
     if (op->op != ns_void) return "native ACL setitem reduction is not implemented";
@@ -330,6 +540,16 @@ void exec_native_acl_getitem(Op* base) {
     PreparedIndex prepared;
     auto reason = prepare_getitem(op, prepared);
     USER_CHECK(reason.empty()) << "Unsupported native ACL getitem:" << reason;
+    if (prepared.is_1d_index) {
+        if (!op->output(0)->num) return;
+        NativeIndexGetRunner runner;
+        runner.jt_name = "getitem";
+        runner.add(op->input(0), true);
+        runner.add(op->input(1), true);
+        runner.add(op->output(0), false);
+        runner.run();
+        return;
+    }
     bool copied = false;
     if (!prepared.skip_selection)
         acl_indexing::for_each_copy(prepared.copies, [&](size_t source, size_t target, size_t bytes) {
@@ -348,6 +568,24 @@ void exec_native_acl_setitem(Op* base) {
     PreparedIndex prepared;
     auto reason = prepare_setitem(op, prepared);
     USER_CHECK(reason.empty()) << "Unsupported native ACL setitem:" << reason;
+    if (prepared.is_1d_index) {
+        bool copied = false;
+        if (!prepared.skip_base && op->input(0)->size) {
+            copy_region(op->input(0), op->output(0), 0, 0, op->input(0)->size);
+            copied = true;
+        }
+        if (!op->input(1)->num) {
+            finish_copies(op->output(0), copied);
+            return;
+        }
+        NativeIndexPutRunner runner(op->op == ns_add);
+        runner.jt_name = "setitem";
+        runner.add(op->input(1), true);
+        runner.add(op->input(2), true);
+        runner.add(op->output(0), false);
+        runner.run();
+        return;
+    }
     bool copied = false;
     if (!prepared.skip_base && op->input(0)->size) {
         copy_region(op->input(0), op->output(0), 0, 0, op->input(0)->size);

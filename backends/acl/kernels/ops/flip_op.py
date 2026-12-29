@@ -15,7 +15,6 @@ class FlipACL(jt.Function):
         )[0]
 
     def grad(self, grad_output):
-        return acl_code(
-            "Flip", [grad_output], output_dtypes=[grad_output.dtype],
-            output_shapes=[grad_output.shape], attributes={"axes": self.axes},
-        )[0]
+        if grad_output is None:
+            return None
+        return FlipACL()(grad_output, self.axes)

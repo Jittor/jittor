@@ -7,6 +7,8 @@ from .ops.flashattention_op import fused_attention_gqa_acl, scaled_dot_product_a
 
 KERNELS = (
     ("linalg.vector_norm", normalization.vector_norm_acl),
+    ("linalg_qr", tensor.qr_acl),
+    ("linalg.svd_reduced", tensor.svd_reduced_acl),
     ("clamp", tensor.clamp_acl),
     ("clamp.scalar", tensor._clamp_acl),
     ("math.rsqrt", tensor.rsqrt_acl),
@@ -130,5 +132,9 @@ def install():
                       neural.addmm_supported
                       if implementation is neural.addmm_acl else
                       tensor.topk_supported
-                      if implementation is tensor.topk_acl else None),
+                      if implementation is tensor.topk_acl else
+                      tensor.qr_acl_supported
+                      if implementation is tensor.qr_acl else
+                      tensor.svd_reduced_acl_supported
+                      if implementation is tensor.svd_reduced_acl else None),
         )

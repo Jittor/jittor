@@ -60,7 +60,10 @@ aclnnStatus execute(void* workspace, uint64_t size, aclOpExecutor* exec, aclrtSt
 int main() {
     static_assert(sizeof(AclOpFunctions) <= 64, "registry entries must not regain per-op callable slots");
     assert(from_a() == from_b() && from_a() == &acl_op_registry());
-    assert(acl_op_registry().size() == 241); // +33 Batch 1 + CrossEntropyNLL/Backward + WeightQuantMatMulNz + GemmaRmsNorm.
+    assert(acl_op_registry().size() == 244); // +33 Batch 1 + CrossEntropyNLL/Backward + WeightQuantMatMulNz + GemmaRmsNorm + Conj + Qr + Svd.
+    assert(acl_op_registry().at("Conj").launcher() == &aclnnInplaceCopy);
+    assert(acl_op_registry().at("Qr").launcher() == &aclnnQr);
+    assert(acl_op_registry().at("Svd").launcher() == &aclnnSvd);
     assert(acl_op_registry().at("WeightQuantMatMulNz").launcher() == &aclnnWeightQuantBatchMatmulV2);
     assert(acl_op_registry().at("GemmaRmsNorm").launcher() == &aclnnGemmaRmsNorm);
     assert(acl_op_registry().at("Addmm").launcher() == &aclnnAddmm);

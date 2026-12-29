@@ -34,6 +34,7 @@ from .ops.getitem_op import ConstantPadNdACL, GetItemACL, basic_slice_acl, singl
 from .ops.setitem_op import SetItemACL
 from .ops.roll_op import RollACL
 from .ops.topk_op import TopkACL
+from .ops.linalg_op import qr_acl_forward, svd_reduced_acl_forward
 from ._soc import acl_float_ok, kernel_available, soc_name, supports_bfloat16
 
 
@@ -203,7 +204,12 @@ def unique_acl(x, sorted=True, return_inverse=False, return_counts=False, dim=No
     return None
 
 
+_ACL_CUMSUM_FLIP_DTYPES = _ACL_FLOAT_AND_INT_DTYPES + ("bool", "complex64")
+
+
 def flip_acl(x, dim):
+    if x.ndim > 8 or not _dt_in(x, _ACL_CUMSUM_FLIP_DTYPES):
+        return None
     return FlipACL()(x, dim)
 
 
@@ -345,7 +351,43 @@ def multinomial_single_draw_acl(weights, num_samples=1, replacement=False):
 
 
 def cumsum_acl(input, dim=-1):
+    if input.ndim == 0 or input.ndim > 8 or not _dt_in(input, _ACL_CUMSUM_FLIP_DTYPES):
+        return None
     return CumsumACL()(input, dim)
+
+
+_ACL_LINALG_DTYPES = ("float32", "complex64")
+
+
+def _linalg_matrix_supported(x):
+    return (
+        isinstance(x, jt.Var)
+        and 2 <= x.ndim <= 8
+        and x.numel() > 0
+        and int(x.shape[-2]) > 0
+        and int(x.shape[-1]) > 0
+        and _dt_in(x, _ACL_LINALG_DTYPES)
+    )
+
+
+def qr_acl_supported(x):
+    return _linalg_matrix_supported(x)
+
+
+def qr_acl(x):
+    if not _linalg_matrix_supported(x):
+        return None
+    return qr_acl_forward(x)
+
+
+def svd_reduced_acl_supported(x):
+    return _linalg_matrix_supported(x)
+
+
+def svd_reduced_acl(x):
+    if not _linalg_matrix_supported(x):
+        return None
+    return svd_reduced_acl_forward(x)
 
 
 def index_acl(inshape: Union[jt.Var, list], dim=None, dtype="int32"):

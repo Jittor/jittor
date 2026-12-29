@@ -30,6 +30,7 @@
 #include "ops/composite/transpose_op.h"
 #include "ops/composite/array_op.h"
 #include "ops/composite/code_op.h"
+#include "ops/composite/stack_scalars_op.h"
 #include "ops/composite/fused_adamw_op.h"
 #include "ops/composite/fused_sgd_op.h"
 #include "ops/composite/mapped_matmul_op.h"
@@ -232,6 +233,7 @@ namespace jittor
         {ns_logical_not, "LogicalNot"},
         {ns_bitwise_not, "BitwiseNot"},
         {ns_imag, "Imag"},
+        {ns_conj, "Conj"},
         // binary op
         {ns_pow, "Pow"},
         {ns_maximum, "Maximum"},
@@ -510,6 +512,11 @@ namespace jittor
                 if (op->input(0)->dtype() != ns_complex64 || op->output(0)->dtype() != ns_float32)
                     return string("Imag only supports complex64 -> float32 on ACL");
             }
+            else if (std::strcmp(cname, "Conj") == 0)
+            {
+                if (op->input(0)->dtype() != op->output(0)->dtype())
+                    return string("Conj requires matching input and output dtypes on ACL");
+            }
             else
             {
                 INTERNAL_ASSERT(found->second.supports(std::strcmp(cname, "Cast") == 0
@@ -528,11 +535,6 @@ namespace jittor
         for (auto *output : op->outputs())
             if (!acl_has_dtype(output->dtype()))
                 return string(cname) + " does not support output dtype " + string(output->dtype().to_cstring());
-        if ((std::strcmp(cname, "Add") == 0 || std::strcmp(cname, "Sub") == 0)
-            && (op->input(0)->dtype() == ns_complex64
-                || op->input(1)->dtype() == ns_complex64
-                || op->output(0)->dtype() == ns_complex64))
-            return string(cname) + " has no complex alpha-scalar implementation";
         if (out_entry) *out_entry = found;
         if (out_name) *out_name = cname;
         return {};
@@ -1332,6 +1334,34 @@ namespace jittor
              runner.add(_op->values, true);
              runner.add(_op->out, false);
              runner.run();
+         }},
+        {"stack_scalars", [](Op *op)
+         {
+             auto *_op = static_cast<StackScalarsOp *>(op);
+             const int64 dsize = _op->y->dsize();
+             if (!dsize || _op->xs.empty()) return;
+             char *dst = static_cast<char *>(_op->y->mem_ptr);
+             for (size_t i = 0; i < _op->xs.size(); ++i)
+             {
+                 Var *src = _op->xs[i];
+                 const aclrtMemcpyKind kind = (src->allocator && src->allocator->is_cuda())
+                     ? ACL_MEMCPY_DEVICE_TO_DEVICE : ACL_MEMCPY_HOST_TO_DEVICE;
+                 auto ret = aclrtMemcpyAsync(
+                     dst + static_cast<int64>(i) * dsize, dsize,
+                     src->mem_ptr, dsize, kind, aclstream);
+                 if (ret != ACL_SUCCESS)
+                     throw std::runtime_error(
+                         "aclrtMemcpyAsync failed in stack_scalars: " +
+                         acl_error_to_string(ret));
+             }
+             if (runtime_device_state().sync_run)
+             {
+                 auto sret = aclrtSynchronizeStream(aclstream);
+                 if (sret != ACL_SUCCESS)
+                     throw std::runtime_error(
+                         "aclrtSynchronizeStream failed in stack_scalars: " +
+                         acl_error_to_string(sret));
+             }
          }},
     };
 

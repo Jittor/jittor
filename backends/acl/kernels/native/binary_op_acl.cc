@@ -87,47 +87,51 @@ namespace jittor
 
         if (name == string("Add") || name == string("Sub"))
         {
-            if (get_dtype(in_[0]->dtype()) == ACL_FLOAT)
+            const aclDataType alpha_dt =
+                (out_[0]->dtype() == ns_complex64 || in_[0]->dtype() == ns_complex64)
+                    ? ACL_FLOAT
+                    : get_dtype(in_[0]->dtype());
+            if (alpha_dt == ACL_FLOAT)
             {
                 alpha = getUnitScalar<float, ACL_FLOAT>();
             }
-            else if (get_dtype(in_[0]->dtype()) == ACL_FLOAT16)
+            else if (alpha_dt == ACL_FLOAT16)
             {
                 alpha = getUnitScalar<Float16Unit, ACL_FLOAT16>();
             }
-            else if (get_dtype(in_[0]->dtype()) == ACL_BF16)
+            else if (alpha_dt == ACL_BF16)
             {
                 alpha = getUnitScalar<float, ACL_FLOAT>();
             }
-            else if (get_dtype(in_[0]->dtype()) == ACL_INT64)
+            else if (alpha_dt == ACL_INT64)
             {
                 alpha = getUnitScalar<int64_t, ACL_INT64>();
             }
-            else if (get_dtype(in_[0]->dtype()) == ACL_INT32)
+            else if (alpha_dt == ACL_INT32)
             {
                 alpha = getUnitScalar<int, ACL_INT32>();
             }
-            else if (get_dtype(in_[0]->dtype()) == ACL_INT8)
+            else if (alpha_dt == ACL_INT8)
             {
                 alpha = getUnitScalar<int8_t, ACL_INT8>();
             }
-            else if (get_dtype(in_[0]->dtype()) == ACL_INT16)
+            else if (alpha_dt == ACL_INT16)
             {
                 alpha = getUnitScalar<int16_t, ACL_INT16>();
             }
-            else if (get_dtype(in_[0]->dtype()) == ACL_UINT8)
+            else if (alpha_dt == ACL_UINT8)
             {
                 alpha = getUnitScalar<uint8_t, ACL_UINT8>();
             }
-            else if (get_dtype(in_[0]->dtype()) == ACL_UINT16)
+            else if (alpha_dt == ACL_UINT16)
             {
                 alpha = getUnitScalar<uint16_t, ACL_UINT16>();
             }
-            else if (get_dtype(in_[0]->dtype()) == ACL_UINT32)
+            else if (alpha_dt == ACL_UINT32)
             {
                 alpha = getUnitScalar<uint32_t, ACL_UINT32>();
             }
-            else if (get_dtype(in_[0]->dtype()) == ACL_BOOL)
+            else if (alpha_dt == ACL_BOOL)
             {
                 alpha = getUnitScalar<bool, ACL_BOOL>();
             }

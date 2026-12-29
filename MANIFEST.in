@@ -37,11 +37,13 @@ include backends/acl/include/aclops/gelu_op_acl.h
 include backends/acl/include/aclops/getitem_op_acl.h
 include backends/acl/include/aclops/grid_sample_op_acl.h
 include backends/acl/include/aclops/index_op_acl.h
+include backends/acl/include/aclops/linalg_op_acl.h
 include backends/acl/include/aclops/matmul_op_acl.h
 include backends/acl/include/aclops/multinomial_op_acl.h
 include backends/acl/include/aclops/nantonum_op_acl.h
 include backends/acl/include/aclops/native_indexing_op_acl.h
 include backends/acl/include/aclops/norms_op_acl.h
+include backends/acl/include/aclops/pauli_op_acl.h
 include backends/acl/include/aclops/pool_op_acl.h
 include backends/acl/include/aclops/random_op_acl.h
 include backends/acl/include/aclops/reduce_op_acl.h
@@ -88,11 +90,13 @@ include backends/acl/kernels/native/gelu_op_acl.cc
 include backends/acl/kernels/native/getitem_op_acl.cc
 include backends/acl/kernels/native/grid_sample_op_acl.cc
 include backends/acl/kernels/native/index_op_acl.cc
+include backends/acl/kernels/native/linalg_op_acl.cc
 include backends/acl/kernels/native/matmul_op_acl.cc
 include backends/acl/kernels/native/multinomial_op_acl.cc
 include backends/acl/kernels/native/nantonum_op_acl.cc
 include backends/acl/kernels/native/native_indexing_op_acl.cc
 include backends/acl/kernels/native/norms_op_acl.cc
+include backends/acl/kernels/native/pauli_op_acl.cc
 include backends/acl/kernels/native/pool_op_acl.cc
 include backends/acl/kernels/native/random_op_acl.cc
 include backends/acl/kernels/native/reduce_op_acl.cc

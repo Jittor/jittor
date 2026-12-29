@@ -19,6 +19,11 @@ __all__ = [
     "acl_pack_linear_weight", "acl_packed_linear",
     "acl_pack_int8_weight_nz", "acl_weight_quant_matmul_nz",
     "acl_gemma_rms_norm",
+    "acl_pauli_product",
+    "acl_pauli_fixed_expectation",
+    "acl_pauli_overlaps",
+    "acl_pauli_dm_expectation",
+    "acl_pauli_dm_scatter",
     "fused_linear_cross_entropy",
 ]
 
@@ -374,6 +379,38 @@ def acl_gemma_rms_norm(x, weight, eps=1e-6, residual=None):
     """Run native ACL GemmaRmsNorm (optionally fused with residual add)."""
     from jittor.backends.acl.kernels.ops.norms_op import gemma_rms_norm_acl
     return gemma_rms_norm_acl(x, weight, eps=eps, residual=residual)
+
+
+def acl_pauli_product(state, masks, coeff):
+    """Run native AscendC complex64 PauliSum state-vector product H|psi>."""
+    from jittor.backends.acl.kernels.ops.pauli_op import pauli_product_acl
+    return pauli_product_acl(state, masks, coeff)
+
+
+def acl_pauli_fixed_expectation(state, masks, coeff):
+    """Run native AscendC complex64 PauliSum expectation <psi|H|psi>."""
+    from jittor.backends.acl.kernels.ops.pauli_op import pauli_fixed_expectation_acl
+    return pauli_fixed_expectation_acl(state, masks, coeff)
+
+
+def acl_pauli_overlaps(left, right, masks, phases, *, real_only=False):
+    """Run native AscendC complex64 PauliSum overlaps <left|P_t|right>."""
+    from jittor.backends.acl.kernels.ops.pauli_op import pauli_overlaps_acl
+    return pauli_overlaps_acl(left, right, masks, phases, real_only=real_only)
+
+
+def acl_pauli_dm_expectation(rho, masks, coeff, weights=None, *, moments=False, real_only=False):
+    """Run native AscendC complex64 density-matrix Pauli expectation."""
+    from jittor.backends.acl.kernels.ops.pauli_op import pauli_dm_expectation_acl
+    return pauli_dm_expectation_acl(
+        rho, masks, coeff, weights=weights, moments=moments, real_only=real_only,
+    )
+
+
+def acl_pauli_dm_scatter(g, masks, coeff, size):
+    """Run native AscendC complex64 density-matrix Pauli adjoint scatter."""
+    from jittor.backends.acl.kernels.ops.pauli_op import pauli_dm_scatter_acl
+    return pauli_dm_scatter_acl(g, masks, coeff, size)
 
 
 def fused_linear_cross_entropy(hidden, weight, target, *, bias=None,

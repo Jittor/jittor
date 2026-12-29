@@ -729,6 +729,7 @@ class TestACL(unittest.TestCase):
 import os
 import numpy as np
 import jittor as jt
+import jittor.kernels
 from jittor._runtime.fallback import forbid_backend_fallbacks
 
 assert jt.compiler.has_acl
@@ -792,6 +793,7 @@ with forbid_backend_fallbacks():
 import os
 import numpy as np
 import jittor as jt
+import jittor.kernels
 from jittor._runtime.fallback import forbid_backend_fallbacks
 from jittor.backends.acl.kernels.ops.where_op import WhereACL
 
@@ -856,6 +858,255 @@ with jt.enable_grad(), forbid_backend_fallbacks():
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("ACL-WHERE-HIGHER-ORDER-GRAD-OK", result.stdout)
+
+    @jt.flag_scope(use_acl=1, use_cuda=1)
+    def test_complex64_conj_add_cumsum_linalg_and_pauli_use_acl(self):
+        result = run_child_script(
+            """
+import os
+import numpy as np
+import jittor as jt
+import jittor.kernels
+from jittor._runtime.fallback import forbid_backend_fallbacks
+
+assert jt.compiler.has_acl
+jt.flags.use_acl = 1
+jt.flags.use_cuda = 1
+
+rng = np.random.default_rng(42)
+a_np = (rng.normal(size=(3, 4)) + 1j * rng.normal(size=(3, 4))).astype(np.complex64)
+b_np = (rng.normal(size=(3, 4)) + 1j * rng.normal(size=(3, 4))).astype(np.complex64)
+r_np = rng.normal(size=(3, 4)).astype(np.float32)
+
+with jt.enable_grad(), forbid_backend_fallbacks():
+    # 1. unary/conj (contiguous, strided, real) + complex64 Add/Sub (same & mixed)
+    a = jt.array(a_np, dtype="complex64").start_grad()
+    b = jt.array(b_np, dtype="complex64").start_grad()
+    r = jt.array(r_np, dtype="float32")
+    c_out = a.conj()
+    c_strided = a.transpose(1, 0).conj()
+    c_real = r.conj()
+    s_cc = a + b
+    d_cc = a - b
+    s_cf = a + r
+    s_fc = r + a
+    # Nonlinear complex trig grad (previously triggered unary/conj + complex Add fallbacks)
+    t = jt.array([0.3, -0.5], dtype="float32").start_grad()
+    z = jt.cos(t.cast("complex64")) + jt.sin(t.cast("complex64"))
+    g_t = jt.grad(z.real.sum(), t, retain_graph=True)
+    g2_t = jt.grad(g_t.sum(), t)
+    jt.sync_all(True)
+
+    for v in (c_out, c_strided, c_real, s_cc, d_cc, s_cf, s_fc, g_t, g2_t):
+        assert v.location() == "device"
+    np.testing.assert_allclose(c_out.numpy(), np.conj(a_np), atol=1e-6)
+    np.testing.assert_allclose(c_strided.numpy(), np.conj(a_np.T), atol=1e-6)
+    np.testing.assert_allclose(c_real.numpy(), r_np, atol=1e-6)
+    np.testing.assert_allclose(s_cc.numpy(), a_np + b_np, atol=1e-6)
+    np.testing.assert_allclose(d_cc.numpy(), a_np - b_np, atol=1e-6)
+    np.testing.assert_allclose(s_cf.numpy(), a_np + r_np, atol=1e-6)
+    np.testing.assert_allclose(s_fc.numpy(), r_np + a_np, atol=1e-6)
+    t_np = np.array([0.3, -0.5], dtype=np.float32)
+    np.testing.assert_allclose(g_t.numpy(), -np.sin(t_np) + np.cos(t_np), atol=1e-5)
+    np.testing.assert_allclose(g2_t.numpy(), -np.cos(t_np) - np.sin(t_np), atol=1e-5)
+
+    # 2. complex64 cumsum & flip + 2nd-order AD
+    cs = jt.cumsum(a, dim=1)
+    fl = jt.flip(a, dim=1)
+    x_f = jt.array([0.2, 0.5, -0.3, 0.7], dtype="float32").start_grad()
+    cs_f = jt.cumsum(x_f, dim=0)
+    g1_cs = jt.grad((cs_f * cs_f).sum(), x_f, retain_graph=True)
+    g2_cs = jt.grad(g1_cs.sum(), x_f)
+    jt.sync_all(True)
+    np.testing.assert_allclose(cs.numpy(), np.cumsum(a_np, axis=1), atol=1e-5)
+    np.testing.assert_allclose(fl.numpy(), np.flip(a_np, axis=1), atol=1e-6)
+    # d/dx_j sum_i g1_i = 2 * sum_{k=j}^{n-1} (k + 1) -> [20, 18, 14, 8] for n=4
+    n = 4
+    w = np.arange(1, n + 1, dtype=np.float32)
+    expected_g2 = 2.0 * np.cumsum(w[::-1])[::-1]
+    np.testing.assert_allclose(g2_cs.numpy(), expected_g2, atol=1e-5)
+
+    # 3. NPU native QR and SVD (float32 & complex64, tall, wide, batched)
+    for dt, arr in [
+        ("float32", rng.normal(size=(4, 3)).astype(np.float32)),
+        ("float32", rng.normal(size=(3, 4)).astype(np.float32)),
+        ("float32", rng.normal(size=(2, 3, 2)).astype(np.float32)),
+        ("complex64", (rng.normal(size=(4, 3)) + 1j * rng.normal(size=(4, 3))).astype(np.complex64)),
+        ("complex64", (rng.normal(size=(3, 4)) + 1j * rng.normal(size=(3, 4))).astype(np.complex64)),
+        ("complex64", (rng.normal(size=(2, 3, 2)) + 1j * rng.normal(size=(2, 3, 2))).astype(np.complex64)),
+    ]:
+        m_var = jt.array(arr, dtype=dt)
+        q, r_mat = jt.linalg.qr(m_var)
+        u, s, vh = jt.linalg.svd(m_var)
+        jt.sync_all(True)
+        for out_v in (q, r_mat, u, s, vh):
+            assert out_v.location() == "device"
+        q_np, r_np2 = q.numpy(), r_mat.numpy()
+        np.testing.assert_allclose(q_np @ r_np2, arr, atol=2e-5, rtol=2e-5)
+        u_np, s_np, vh_np = u.numpy(), s.numpy(), vh.numpy()
+        rebuilt = np.einsum("...ik,...k,...kj->...ij", u_np, s_np, vh_np)
+        np.testing.assert_allclose(rebuilt, arr, atol=2e-5, rtol=2e-5)
+
+    # 4. NPU native AscendC PauliSum kernels
+    psi_np = (rng.normal(size=(2, 8)) + 1j * rng.normal(size=(2, 8))).astype(np.complex64)
+    rhs_np = (rng.normal(size=(2, 8)) + 1j * rng.normal(size=(2, 8))).astype(np.complex64)
+    masks_np = np.array([[0, 7], [3, 2], [5, 1]], dtype=np.int32)
+    coeff_np = np.array([1.0 + 0j, -0.5 + 0j, 0.25 + 0j], dtype=np.complex64)
+    w2d_np = (rng.normal(size=(2, 3)) + 1j * rng.normal(size=(2, 3))).astype(np.complex64)
+    phases_np = np.array([1.0 + 0j, 1.0j, -1.0 + 0j], dtype=np.complex64)
+
+    psi = jt.array(psi_np, dtype="complex64")
+    rhs = jt.array(rhs_np, dtype="complex64")
+    masks = jt.array(masks_np, dtype="int32")
+    coeff = jt.array(coeff_np, dtype="complex64")
+    w2d = jt.array(w2d_np, dtype="complex64")
+    phases = jt.array(phases_np, dtype="complex64")
+
+    prod1 = jt.kernels.acl_pauli_product(psi, masks, coeff)
+    prod2 = jt.kernels.acl_pauli_product(psi, masks, w2d)
+    exp_f = jt.kernels.acl_pauli_fixed_expectation(psi, masks, coeff)
+    ov_r = jt.kernels.acl_pauli_overlaps(psi, psi, masks, phases, real_only=True)
+    ov_c = jt.kernels.acl_pauli_overlaps(psi, rhs, masks, phases, real_only=False)
+
+    # Wide-ratio 2**25 cancellation test on NPU
+    psi_w = jt.array(np.ones((1, 2), dtype=np.complex64), dtype="complex64")
+    mk_w = jt.array(np.array([[0, 1], [1, 0]], dtype=np.int32), dtype="int32")
+    cf_w = jt.array(np.array([float(2**25), 1.0], dtype=np.complex64), dtype="complex64")
+    exp_w = jt.kernels.acl_pauli_fixed_expectation(psi_w, mk_w, cf_w)
+
+    # Density-matrix expectation & scatter
+    rho_np = (rng.normal(size=(2, 4, 4)) + 1j * rng.normal(size=(2, 4, 4))).astype(np.complex64)
+    dm_mk_np = np.array([[0, 3], [1, 2]], dtype=np.int32)
+    dm_cf_np = np.array([0.8 + 0j, 0.3j], dtype=np.complex64)
+    dm_g_np = np.array([[1.2], [-0.7]], dtype=np.float32)
+    rho = jt.array(rho_np, dtype="complex64")
+    dm_mk = jt.array(dm_mk_np, dtype="int32")
+    dm_cf = jt.array(dm_cf_np, dtype="complex64")
+    dm_g = jt.array(dm_g_np, dtype="float32")
+    dm_exp = jt.kernels.acl_pauli_dm_expectation(rho, dm_mk, dm_cf, moments=False, real_only=True)
+    dm_mom = jt.kernels.acl_pauli_dm_expectation(rho, dm_mk, dm_cf, moments=True, real_only=False)
+    dm_sc = jt.kernels.acl_pauli_dm_scatter(dm_g, dm_mk, dm_cf, 4)
+    jt.sync_all(True)
+
+    for v in (prod1, prod2, exp_f, ov_r, ov_c, exp_w, dm_exp, dm_mom, dm_sc):
+        assert v.location() == "device"
+    np.testing.assert_allclose(exp_w.numpy(), np.array([2.0], dtype=np.float32), atol=1e-5)
+
+    # Reference checks
+    idx8 = np.arange(8, dtype=np.int32)
+    def parity_sign(idx, s):
+        return np.where(np.array([bin(int(x)).count("1") & 1 for x in (idx & s)]) == 1, -1.0, 1.0)
+    ref_p1 = sum((parity_sign(idx8, masks_np[t, 1]) * coeff_np[t])[None, :] * psi_np[:, idx8 ^ masks_np[t, 0]] for t in range(3))
+    ref_p2 = sum((parity_sign(idx8, masks_np[t, 1])[None, :] * w2d_np[:, t:t+1]) * psi_np[:, idx8 ^ masks_np[t, 0]] for t in range(3))
+    ref_ef = np.sum(np.conj(psi_np) * ref_p1, axis=-1).real
+    ref_ov_c = np.stack([
+        np.sum(np.conj(psi_np) * (parity_sign(idx8, masks_np[t, 1]) * phases_np[t])[None, :] * rhs_np[:, idx8 ^ masks_np[t, 0]], axis=-1)
+        for t in range(3)
+    ], axis=-1)
+    ref_ov_r = np.stack([
+        np.sum(np.conj(psi_np) * (parity_sign(idx8, masks_np[t, 1]) * phases_np[t])[None, :] * psi_np[:, idx8 ^ masks_np[t, 0]], axis=-1).real
+        for t in range(3)
+    ], axis=-1)
+    np.testing.assert_allclose(prod1.numpy(), ref_p1, atol=2e-5, rtol=2e-5)
+    np.testing.assert_allclose(prod2.numpy(), ref_p2, atol=2e-5, rtol=2e-5)
+    np.testing.assert_allclose(exp_f.numpy(), ref_ef, atol=2e-5, rtol=2e-5)
+    np.testing.assert_allclose(ov_r.numpy(), ref_ov_r, atol=2e-5, rtol=2e-5)
+    np.testing.assert_allclose(ov_c.numpy(), ref_ov_c, atol=2e-5, rtol=2e-5)
+
+    idx4 = np.arange(4, dtype=np.int32)
+    ref_dm_mom = np.stack([
+        sum(parity_sign(idx4, dm_mk_np[t, 1])[i] * dm_cf_np[t] * rho_np[:, i ^ dm_mk_np[t, 0], i] for i in range(4))
+        for t in range(2)
+    ], axis=-1)
+    np.testing.assert_allclose(dm_mom.numpy(), ref_dm_mom, atol=2e-5, rtol=2e-5)
+    np.testing.assert_allclose(dm_exp.numpy(), ref_dm_mom.sum(axis=-1, keepdims=True).real, atol=2e-5, rtol=2e-5)
+    # Adjoint check: <dm_g, dm_exp(rho)> == Re(<dm_sc(dm_g), rho>)
+    lhs = float(np.sum(dm_g_np * dm_exp.numpy()))
+    rhs_v = float(np.sum(np.conj(dm_sc.numpy()) * rho_np).real)
+    np.testing.assert_allclose(lhs, rhs_v, atol=2e-5, rtol=2e-5)
+
+    print("ACL-COMPLEX64-OPS-AND-PAULI-OK", flush=True)
+    os._exit(0)
+""",
+            text=True, timeout=240, crash_isolated=True,
+            without_torch_mode=True, name="acl_complex64_ops_and_pauli",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ACL-COMPLEX64-OPS-AND-PAULI-OK", result.stdout)
+
+    @jt.flag_scope(use_acl=1, use_cuda=1)
+    def test_stack_scalars_and_1d_index_getitem_setitem_use_acl(self):
+        result = run_child_script(
+            """
+import os
+import numpy as np
+import jittor as jt
+from jittor._runtime.fallback import forbid_backend_fallbacks
+
+assert jt.compiler.has_acl
+jt.flags.use_acl = 1
+jt.flags.use_cuda = 1
+
+with jt.enable_grad(), forbid_backend_fallbacks():
+    # 1. Batched scalar-slice grad coalescing (grad.cc -> stack_scalars + 1D setitem(add))
+    #    and 2nd-order HVP (setitem(add) backward -> 1D getitem), including duplicate indices!
+    t_np = np.linspace(0.1, 0.8, 8, dtype=np.float32)
+    t = jt.array(t_np, dtype="float32").start_grad()
+    # Use t[0] twice (duplicate index accumulation) plus t[1..7]
+    loss = jt.sin(t[0]) + jt.cos(t[0])
+    for i in range(1, 8):
+        loss = loss + jt.sin(t[i] * (i + 1))
+    g1 = jt.grad(loss, t, retain_graph=True)
+    g2 = jt.grad(g1.sum(), t)
+    jt.sync_all(True)
+
+    assert g1.location() == "device" and g2.location() == "device"
+    exp_g1 = np.array(
+        [np.cos(t_np[0]) - np.sin(t_np[0])]
+        + [(i + 1) * np.cos(t_np[i] * (i + 1)) for i in range(1, 8)],
+        dtype=np.float32,
+    )
+    exp_g2 = np.array(
+        [-np.sin(t_np[0]) - np.cos(t_np[0])]
+        + [-((i + 1) ** 2) * np.sin(t_np[i] * (i + 1)) for i in range(1, 8)],
+        dtype=np.float32,
+    )
+    np.testing.assert_allclose(g1.numpy(), exp_g1, atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(g2.numpy(), exp_g2, atol=1e-5, rtol=1e-5)
+
+    # 2. Direct native jt.ops.getitem / jt.ops.setitem on float32 and complex64 (with duplicates)
+    for dt, base_np, val_np in [
+        ("float32", np.arange(10, dtype=np.float32).reshape(5, 2), np.array([[10, 20], [30, 40], [50, 60]], dtype=np.float32)),
+        ("complex64", (np.arange(10, dtype=np.float32) + 1j * np.arange(10, 20, dtype=np.float32)).reshape(5, 2).astype(np.complex64),
+         np.array([[1+2j, 3-1j], [-2+0.5j, 4j], [0.5-1j, 2+2j]], dtype=np.complex64)),
+    ]:
+        base = jt.array(base_np, dtype=dt)
+        val = jt.array(val_np, dtype=dt)
+        idx = jt.array(np.array([3, 1, 3], dtype=np.int32), dtype="int32")
+        got = jt.ops.getitem(base, (idx,))
+        added = jt.ops.setitem(base, (idx,), val, "add")
+        idx_uniq = jt.array(np.array([4, 0, 2], dtype=np.int64), dtype="int64")
+        written = jt.ops.setitem(base, (idx_uniq,), val, "void")
+        jt.sync_all(True)
+
+        for out_v in (got, added, written):
+            assert out_v.location() == "device"
+        np.testing.assert_allclose(got.numpy(), base_np[[3, 1, 3]], atol=1e-6)
+        exp_add = base_np.copy()
+        np.add.at(exp_add, [3, 1, 3], val_np)
+        np.testing.assert_allclose(added.numpy(), exp_add, atol=1e-6)
+        exp_wr = base_np.copy()
+        exp_wr[[4, 0, 2]] = val_np
+        np.testing.assert_allclose(written.numpy(), exp_wr, atol=1e-6)
+
+    print("ACL-STACK-SCALARS-AND-1D-INDEX-OK", flush=True)
+    os._exit(0)
+""",
+            text=True, timeout=180, crash_isolated=True,
+            without_torch_mode=True, name="acl_stack_scalars_and_1d_index",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ACL-STACK-SCALARS-AND-1D-INDEX-OK", result.stdout)
 
     @jt.flag_scope(use_acl=1)
     def test_array(self):
