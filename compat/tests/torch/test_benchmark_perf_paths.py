@@ -774,8 +774,8 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                     bi = torch.tensor(bi_np, device="cuda", dtype=dt, requires_grad=True)
                     s = a + b
                     y = F.layer_norm(s, (hidden,), w, bi, 1e-5)
-                    self.assertEqual(y._producer_name(), "tape")
-                    self.assertEqual(s._producer_name(), "tape")
+                    self.assertEqual(y._producer_name(), "code")
+                    self.assertEqual(s._producer_name(), "code")
                     loss = (y * torch.tensor(gy_np, device="cuda", dtype=dt)).sum() + (
                         s * torch.tensor(gs_np, device="cuda", dtype=dt)
                     ).sum()
@@ -797,7 +797,7 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                     w2 = torch.tensor(w_np, device="cuda", dtype=dt, requires_grad=True)
                     bi2 = torch.tensor(bi_np, device="cuda", dtype=dt, requires_grad=True)
                     y2 = F.layer_norm(a2 + b2, (hidden,), w2, bi2, 1e-5)
-                    self.assertEqual(y2._producer_name(), "tape")
+                    self.assertEqual(y2._producer_name(), "code")
                     (y2 * torch.tensor(gy_np, device="cuda", dtype=dt)).sum().backward()
                     for got, exp in zip(
                         (y2.float().detach().cpu().numpy(),
@@ -828,8 +828,8 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 y_amp = F.layer_norm(s_amp, (hidden,), w_amp, bi_amp, 1e-5)
             self.assertEqual(y_amp.dtype, torch.float32)
             self.assertEqual(s_amp.dtype, torch.bfloat16)
-            self.assertEqual(y_amp._producer_name(), "tape")
-            self.assertEqual(s_amp._producer_name(), "tape")
+            self.assertEqual(y_amp._producer_name(), "code")
+            self.assertEqual(s_amp._producer_name(), "code")
             loss_amp = (y_amp * torch.tensor(gy_np, device="cuda")).sum() + (
                 s_amp.float() * torch.tensor(gs_np, device="cuda")
             ).sum()
@@ -863,8 +863,8 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             y_mix = F.layer_norm(s_mix, (hidden,), w_mix, bi_mix, 1e-5)
             self.assertEqual(y_mix.dtype, torch.float32)
             self.assertEqual(s_mix.dtype, torch.float32)
-            self.assertEqual(y_mix._producer_name(), "tape")
-            self.assertEqual(s_mix._producer_name(), "tape")
+            self.assertEqual(y_mix._producer_name(), "code")
+            self.assertEqual(s_mix._producer_name(), "code")
             ((y_mix * torch.tensor(gy_np, device="cuda")).sum()
              + (s_mix * torch.tensor(gs_np, device="cuda")).sum()).backward()
             self.assertEqual(a_mix.grad.dtype, torch.float32)

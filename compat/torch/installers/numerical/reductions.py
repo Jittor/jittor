@@ -5,11 +5,29 @@ from functools import lru_cache
 
 from jittor._core.dtypes import dtype_name
 
+_CUDA_EAGER_BOOL_REDUCE = None
+_CUDA_EAGER_BOOL_REDUCE_INIT = False
+
+
+def _get_cuda_eager_bool_reduce():
+    global _CUDA_EAGER_BOOL_REDUCE, _CUDA_EAGER_BOOL_REDUCE_INIT
+    if not _CUDA_EAGER_BOOL_REDUCE_INIT:
+        from jittor import core as _jt_core
+        _CUDA_EAGER_BOOL_REDUCE = getattr(_jt_core, "_cuda_eager_bool_reduce", None)
+        _CUDA_EAGER_BOOL_REDUCE_INIT = True
+    return _CUDA_EAGER_BOOL_REDUCE
+
 
 def _reduce_alias(native, input, dim=None, keepdim=False, *, axis=None,
-                  keepdims=None, out=None):
+                  keepdims=None, out=None, _is_all=None):
     d = axis if axis is not None else dim
     kd = keepdims if keepdims is not None else keepdim
+    if d is None and not kd and out is None and _is_all is not None:
+        eager_fn = _CUDA_EAGER_BOOL_REDUCE if _CUDA_EAGER_BOOL_REDUCE_INIT else _get_cuda_eager_bool_reduce()
+        if eager_fn is not None:
+            fast = eager_fn(input, _is_all)
+            if fast is not None:
+                return fast
     if type(d) is int and input.ndim > 0:
         rank = input.ndim
         if not -rank <= d < rank:
@@ -61,7 +79,7 @@ def all(input, dim=None, keepdim=False, *, axis=None, keepdims=None, out=None):
         _reduce_alias,
     )
     return _reduce_alias(_native_all, input, dim, keepdim,
-                         axis=axis, keepdims=keepdims, out=out)
+                         axis=axis, keepdims=keepdims, out=out, _is_all=True)
 
 
 def any(input, dim=None, keepdim=False, *, axis=None, keepdims=None, out=None):
@@ -70,7 +88,7 @@ def any(input, dim=None, keepdim=False, *, axis=None, keepdims=None, out=None):
         _reduce_alias,
     )
     return _reduce_alias(_native_any, input, dim, keepdim,
-                         axis=axis, keepdims=keepdims, out=out)
+                         axis=axis, keepdims=keepdims, out=out, _is_all=False)
 
 
 def _nansum_impl(input, dim=None, keepdim=False, **kwargs):

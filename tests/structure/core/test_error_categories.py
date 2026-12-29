@@ -528,7 +528,11 @@ def test_public_shape_cardinality_migration_is_explicit_and_bounded():
                 "USER_CHECK(backend.empty()", "USER_CHECK(execution_backend() == expected)",
                 "USER_CHECK(!data.count(code_backward_key))",
                 "USER_CHECK(std::isfinite(it_in->second)",
-                "USER_CHECK(std::isfinite(it_out->second)"),
+                "USER_CHECK(std::isfinite(it_out->second)",
+                "USER_CHECK(std::isfinite(it_aux->second)",
+                "USER_CHECK(std::isfinite(it_pt->second)",
+                "USER_CHECK(input_count >= 2",
+                "USER_CHECK(!has_aux)"),
             "src/ops/composite/numpy_code_op.cc": (
                 "USER_CHECK(!_results.ints.count(dout_input_index_key))",),
         }

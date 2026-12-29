@@ -487,4 +487,179 @@ class TestFastInplaceViewsAndStreams:
         assert d["attributed"] >= 0.99 * total_dev, d
 
 
+    def test_cuda_fast_inplace_add_bool_and_eager_bool_reduce(self, device):
+        if device != "cuda":
+            pytest.skip("CUDA-only fast bool reduce and f32 += bool check")
+        import jittor as jt
+
+        # 1. float32 += bool shapes ([1]+=[], []+=[], [N]+=[N], fused logical_not, []+=[1] rejected, alpha!=1 fallback)
+        acc = torch.zeros(1, dtype=torch.float32, device="cuda")
+        acc.sync()
+        ptr_acc = acc.data_ptr()
+        v_true = torch.tensor(True, dtype=torch.bool, device="cuda")
+        v_false = torch.tensor(False, dtype=torch.bool, device="cuda")
+        v_true.sync()
+        v_false.sync()
+        assert jt.core._cuda_fast_inplace_add(acc, v_true, 1.0)
+        assert acc.data_ptr() == ptr_acc and float(acc.item()) == 1.0
+        assert jt.core._cuda_fast_inplace_add(acc, v_false, 1.0)
+        assert float(acc.item()) == 1.0
+        # Pending logical_not(finished bool) fused directly into f32 += bool without extra sync
+        neg_f = v_false.logical_not()
+        neg_t = v_true.logical_not()
+        assert jt.core._cuda_fast_inplace_add(acc, neg_f, 1.0)
+        assert float(acc.item()) == 2.0
+        assert jt.core._cuda_fast_inplace_add(acc, neg_t, 1.0)
+        assert float(acc.item()) == 2.0
+        # Original pending logical_not Vars remain valid if materialized later.
+        assert bool(neg_f.item()) is True and bool(neg_t.item()) is False
+
+        # 0-D += 0-D and [N] += [N]
+        s0 = torch.tensor(2.0, dtype=torch.float32, device="cuda")
+        s0.sync()
+        assert jt.core._cuda_fast_inplace_add(s0, v_true, 1.0)
+        assert float(s0.item()) == 3.0
+        vec_dst = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32, device="cuda")
+        vec_src = torch.tensor([True, False, True, True], dtype=torch.bool, device="cuda")
+        vec_dst.sync()
+        vec_src.sync()
+        assert jt.core._cuda_fast_inplace_add(vec_dst, vec_src, 1.0)
+        np.testing.assert_allclose(vec_dst.cpu().numpy(), [2.0, 2.0, 4.0, 5.0])
+
+        # [] += [1] must be rejected by fast path and preserve broadcast expansion error.
+        b1 = torch.tensor([True], dtype=torch.bool, device="cuda")
+        b1.sync()
+        assert not jt.core._cuda_fast_inplace_add(s0, b1, 1.0)
+        with pytest.raises(RuntimeError):
+            s0 += b1
+        # alpha != 1.0 falls back cleanly without losing correctness.
+        assert not jt.core._cuda_fast_inplace_add(acc, v_true, 2.0)
+        acc.add_(v_true, alpha=2.0)
+        assert float(acc.item()) == 4.0
+
+        # 2. Eager CUDA all()/any() on finished bool (offset=0 and nonzero offset) and empty tensors
+        buf = torch.tensor([True, True, False, True, True, True], dtype=torch.bool, device="cuda")
+        buf.sync()
+        assert bool(buf.all().item()) is False and bool(buf.any().item()) is True
+        tail = buf.narrow(0, 3, 3)
+        tail.sync()
+        r_tail_all = tail.all()
+        assert r_tail_all.is_finished and bool(r_tail_all.item()) is True
+        assert bool(torch.any(tail).item()) is True
+        empty_b = torch.empty((0,), dtype=torch.bool, device="cuda")
+        empty_b.sync()
+        r_ea = empty_b.all()
+        r_ey = empty_b.any()
+        assert r_ea.is_finished and bool(r_ea.item()) is True
+        assert r_ey.is_finished and bool(r_ey.item()) is False
+
+        # P1.3: empty meta, unfinished CUDA, and explicit CPU tensors must not bypass placement/graph.
+        empty_meta = torch.empty((0,), dtype=torch.bool, device="meta")
+        assert jt.core._cuda_eager_bool_reduce(empty_meta, True) is None
+        assert empty_meta.all().device.type == "meta"
+        assert empty_meta.any().device.type == "meta"
+        empty_cpu = torch.empty((0,), dtype=torch.bool, device="cpu")
+        empty_cpu.sync()
+        assert jt.core._cuda_eager_bool_reduce(empty_cpu, True) is None
+        assert empty_cpu.all().device.type == "cpu" and bool(empty_cpu.all().item()) is True
+        assert empty_cpu.any().device.type == "cpu" and bool(empty_cpu.any().item()) is False
+        empty_pending = torch.empty((0,), dtype=torch.bool, device="cuda")
+        if not empty_pending.is_finished:
+            assert jt.core._cuda_eager_bool_reduce(empty_pending, True) is None
+        assert bool(empty_pending.all().item()) is True
+        assert bool(empty_pending.any().item()) is False
+
+        # uint8 retains uint8 dtype; explicit dim=() performs no reduction.
+        u8 = torch.tensor([1, 2, 0], dtype=torch.uint8, device="cuda")
+        u8.sync()
+        assert u8.all().dtype == torch.uint8 and int(u8.all().item()) == 0
+        assert u8.any().dtype == torch.uint8 and int(u8.any().item()) == 1
+        dim_empty = buf.all(dim=())
+        assert tuple(dim_empty.shape) == tuple(buf.shape)
+
+        # 3. Fused pending isfinite/isnan/isinf + all()/any() across FP32/FP16/BF16, small & >4096 multi-block,
+        #    including +/-0, subnormal, +/-Inf, NaN, and nonzero storage_offset_bytes views.
+        for dt, subnormal in (
+            (torch.float32, 1e-40),
+            (torch.float16, 1e-6),
+            (torch.bfloat16, 1e-40),
+        ):
+            for size in (64, 8192):
+                base = torch.zeros(size + 16, dtype=dt, device="cuda")
+                base[8:8 + size] = torch.tensor(
+                    [0.0, -0.0, subnormal, 1.5] * (size // 4), dtype=dt, device="cuda"
+                )
+                base.sync()
+                view = base.narrow(0, 8, size)
+                view.sync()
+                pred_fin = torch.isfinite(view)
+                res_fin_all = pred_fin.all()
+                assert res_fin_all.is_finished and bool(res_fin_all.item()) is True
+                # Pending predicate itself must still materialize independently if read.
+                assert bool(pred_fin.cpu().numpy().all()) is True
+                assert bool(torch.isnan(view).any().item()) is False
+                assert bool(torch.isinf(view).any().item()) is False
+
+                # Inject +Inf at end of multi-block tensor
+                base[8 + size - 1] = float("inf")
+                base.sync()
+                assert bool(torch.isfinite(view).all().item()) is False
+                assert bool(torch.isinf(view).any().item()) is True
+                assert bool(torch.isnan(view).any().item()) is False
+
+                # Inject -Inf
+                base[8 + size - 1] = float("-inf")
+                base.sync()
+                assert bool(torch.isfinite(view).all().item()) is False
+                assert bool(torch.isinf(view).any().item()) is True
+
+                # Inject NaN
+                base[8 + size - 1] = float("nan")
+                base.sync()
+                assert bool(torch.isfinite(view).all().item()) is False
+                assert bool(torch.isnan(view).any().item()) is True
+                assert bool(torch.isinf(view).any().item()) is False
+
+        # End-to-end DeepSpeed overflow idiom: overflow_gpu += torch.isfinite(g.detach()).all().logical_not()
+        overflow = torch.zeros(1, dtype=torch.float32, device="cuda")
+        overflow.sync()
+        g_ok = torch.ones(8192, dtype=torch.bfloat16, device="cuda")
+        g_bad = torch.ones(8192, dtype=torch.bfloat16, device="cuda")
+        g_bad[7777] = float("nan")
+        g_ok.sync()
+        g_bad.sync()
+        overflow += torch.isfinite(g_ok.detach()).all().logical_not()
+        assert float(overflow.item()) == 0.0
+        overflow += torch.isfinite(g_bad.detach()).all().logical_not()
+        assert float(overflow.item()) == 1.0
+
+        # keep_graph=1 must bypass eager path cleanly and still match results.
+        with jt.flag_scope(keep_graph=1):
+            r_kg = torch.isfinite(g_bad).all()
+            assert bool(r_kg.item()) is False
+
+        # Finished non-view requires_grad producer (e.g. cat flat buffer with persistent views):
+        # direct cast-copy into a .data view must succeed while inplace mutation on exp(x) still
+        # trips backward saved-version checks.
+        p_a = torch.nn.Parameter(torch.ones(64, dtype=torch.bfloat16, device="cuda"))
+        p_b = torch.nn.Parameter(torch.ones(64, dtype=torch.bfloat16, device="cuda") * 2.0)
+        flat = torch.cat([p_a, p_b], dim=0)
+        v_a = flat.narrow(0, 0, 64)
+        v_b = flat.narrow(0, 64, 64)
+        fp32_part = torch.full((64,), 3.5, dtype=torch.float32, device="cuda")
+        jt.sync_all(True)
+        with torch.no_grad():
+            assert jt.core._cuda_fast_copy(v_a.data, fp32_part.data, False)
+            np.testing.assert_allclose(v_a.detach().float().cpu().numpy(), 3.5, atol=1e-2)
+            np.testing.assert_allclose(v_b.detach().float().cpu().numpy(), 2.0, atol=1e-2)
+
+        x_exp = torch.randn(32, dtype=torch.float32, device="cuda", requires_grad=True)
+        y_exp = torch.exp(x_exp)
+        y_exp.sync()
+        with torch.no_grad():
+            y_exp.add_(torch.ones_like(y_exp))
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            y_exp.sum().backward()
+
+
 instantiate_device_type_tests(TestFastInplaceViewsAndStreams, globals())

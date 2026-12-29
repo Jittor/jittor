@@ -1147,6 +1147,33 @@ vector<Var*> saved_storage_readers(const vector<Var*>& written, Op* writer) {
     return saved;
 }
 
+bool is_pure_view_op(Op* op) {
+    if (!op) return false;
+    static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
+    static OpId clone_id = has_op("clone") ? get_op_id("clone") : OpId{};
+    return op->is_op(op_ids::getitem())
+        || (has_op("reshape") && op->is_op(reshape_id))
+        || (has_op("clone") && op->is_op(clone_id));
+}
+
+bool finished_view_op_blocks_inplace_write(Op* op, bool& saw_saved_ver, int depth) {
+    if (depth > 8 || !op || !op->is_finished() || !is_pure_view_op(op))
+        return true;
+    if (!op->saved_storage_versions.empty()) saw_saved_ver = true;
+    for (Var* ov : op->outputs()) {
+        if (!ov) continue;
+        if (!ov->is_finished() || ov->capture_owners || ov->flag(VarFlags::_kept))
+            return true;
+        if (!ov->mem_ptr && (ov->holder || ov->flag(VarFlags::_needed_by_backward)))
+            return true;
+        for (Op* next_op : ov->_outputs) {
+            if (finished_view_op_blocks_inplace_write(next_op, saw_saved_ver, depth + 1))
+                return true;
+        }
+    }
+    return false;
+}
+
 void order_after_readers(Op* op, const vector<Var*>& written) {
     // A view of a written var reads it wherever its own readers do, so their
     // readers count too: an output still asking to share its storage

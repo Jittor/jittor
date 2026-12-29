@@ -295,7 +295,9 @@ std::ostream& operator<<(std::ostream& os, const Op* var);
 // new values.
 // The nearest unmaterialized saved values downstream of a storage write.
 // Independent allocations stop traversal; kept graphs retain their own owner.
-vector<Var*> saved_storage_readers(const vector<Var*>& written, Op* writer=nullptr);
+EXTERN_LIB vector<Var*> saved_storage_readers(const vector<Var*>& written, Op* writer=nullptr);
+EXTERN_LIB bool is_pure_view_op(Op* op);
+EXTERN_LIB bool finished_view_op_blocks_inplace_write(Op* op, bool& saw_saved_ver, int depth = 0);
 void order_after_readers(Op* op, const vector<Var*>& written);
 
 // The two process-wide kernel caches for non-fused ops: the compiled entry

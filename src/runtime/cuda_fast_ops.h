@@ -492,6 +492,12 @@ EXTERN_LIB void cuda_fast_prelu(
 EXTERN_LIB void cuda_fast_reduce_lastdim(
     const void* x, void* out, int64_t rows, int64_t width, int op, int dtype_id, int out_i64);
 
+// Full-tensor boolean all/any reduction (optionally fusing isnan/isinf/isfinite).
+// mode: 0=bool(uint8), 1=isnan, 2=isinf, 3=isfinite; dtype_id: 0=f32, 1=f16, 2=bf16 (when mode>0).
+EXTERN_LIB void cuda_fast_bool_reduce_all_any(
+    const void* x, uint8_t* out_bool, int32_t* scratch, int64_t n,
+    int mode, int dtype_id, int is_all);
+
 // Non-last-dim contiguous block reduction: op 0=sum, 1=mean, 2=amax, 3=amin; dtype_id 0=f32,1=f16,2=bf16
 EXTERN_LIB void cuda_fast_reduce_strided(
     const void* x, void* out, int64_t outer, int64_t dim_size, int64_t inner,

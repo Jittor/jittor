@@ -1924,6 +1924,20 @@ __global__ __launch_bounds__(256) void k_fast_inplace_add_f32_scalar(
     }
 }
 
+template <bool UNIT_ALPHA, bool INVERT>
+__global__ __launch_bounds__(256) void k_fast_inplace_add_f32_bool(
+    float* dst, const uint8_t* src, float alpha, int64_t n
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t step = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = idx; i < n; i += step) {
+        bool bit = (src[i] != 0);
+        if constexpr (INVERT) bit = !bit;
+        float s = bit ? 1.0f : 0.0f;
+        dst[i] = UNIT_ALPHA ? (dst[i] + s) : (dst[i] + s * alpha);
+    }
+}
+
 template <int DT>
 __global__ __launch_bounds__(256) void k_fast_inplace_mul_scalar(
     void* __restrict__ dst, float scale, int64_t n
@@ -1957,6 +1971,19 @@ void cuda_fast_inplace_add_f32(
 ) {
     if (n <= 0) return;
     const bool unit = (alpha == 1.0f);
+    if (src_dtype_id == 3 || src_dtype_id == 4) {
+        int blocks = grid_blocks(n, 256);
+        const auto* sb = static_cast<const uint8_t*>(src);
+        if (src_dtype_id == 4) {
+            if (unit) k_fast_inplace_add_f32_bool<true, true><<<blocks, 256, 0, fast_ops_stream()>>>(dst, sb, alpha, n);
+            else      k_fast_inplace_add_f32_bool<false, true><<<blocks, 256, 0, fast_ops_stream()>>>(dst, sb, alpha, n);
+        } else {
+            if (unit) k_fast_inplace_add_f32_bool<true, false><<<blocks, 256, 0, fast_ops_stream()>>>(dst, sb, alpha, n);
+            else      k_fast_inplace_add_f32_bool<false, false><<<blocks, 256, 0, fast_ops_stream()>>>(dst, sb, alpha, n);
+        }
+        checkCudaErrors(cudaGetLastError());
+        return;
+    }
     const bool src_aligned = (src_dtype_id == 0)
         ? is_aligned16(src)
         : ((reinterpret_cast<uintptr_t>(src) & 7u) == 0);

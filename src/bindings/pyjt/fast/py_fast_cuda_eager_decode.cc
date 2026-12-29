@@ -325,6 +325,143 @@ PyObject* cuda_eager_predicate(PyObject* x, int op_id) {
 #endif
 }
 
+#if defined(IS_CUDA) && !defined(IS_COREX)
+static bool can_eager_cuda_readonly_contiguous_var(
+    Var* v, VarHolder* vh, int& dev_id, bool allow_empty
+) {
+    if (!v || v->is_meta || v->flag(VarFlags::_execution_failed) || v->flag(VarFlags::_kept)
+            || v->capture_owners)
+        return false;
+    if (!allow_empty && v->num <= 0) return false;
+    if (v->num < 0) return false;
+    if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Cuda)
+        return false;
+    if (vh && vh->view) {
+        v->refresh_alias_requires_grad();
+        if (!runtime_flag_no_grad() && v->autograd_alias && !v->autograd_alias->created_without_grad
+                && v->autograd_alias->source
+                && v->autograd_alias->creation_version != *v->autograd_alias->version)
+            return false;
+    }
+    if (v->num == 0) {
+        if (!v->is_finished() || !v->allocator || !v->allocator->is_cuda())
+            return false;
+        dev_id = v->device_id < 0 ? allocation_device(v->allocator).index : v->device_id;
+        return dev_id >= 0 && dev_id == current_device();
+    }
+    if (!v->is_finished() || !v->mem_ptr || !v->allocator || !v->allocator->is_cuda()
+            || !v->is_contiguous())
+        return false;
+    dev_id = v->device_id < 0 ? allocation_device(v->allocator).index : v->device_id;
+    return dev_id >= 0 && dev_id == current_device();
+}
+#endif
+
+PyObject* cuda_eager_bool_reduce(PyObject* x, bool is_all) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (keep_graph || save_mem || profiler_enable
+            || graph_capture_active() || state_capture_active()
+            || step_trace_active()
+            || accelerator_backend_id() != BackendId::Cuda
+            || async_exec_inflight.load(std::memory_order_acquire) != 0)
+        return none();
+    if (!is_plain_frontend_var(x) || has_blocking_torch_wrapper_state(x))
+        return none();
+    auto* xh = GET_RAW_PTR(VarHolder, x);
+    Var* xv = xh->var;
+    if (!xv || xv->is_meta || xv->flag(VarFlags::_execution_failed) || xv->capture_owners)
+        return none();
+    if (xv->dtype() != ns_bool) return none();
+    if (xv->placement.explicit_backend && xv->placement.device.backend != BackendId::Cuda)
+        return none();
+
+    int mode = -1;
+    int dt_id = 0;
+    const void* src_ptr = nullptr;
+    int64 n = xv->num;
+    int dev_id = -1;
+
+    if (n == 0) {
+        if (!xv->is_finished()
+                || !can_eager_cuda_readonly_contiguous_var(xv, xh, dev_id, /*allow_empty=*/true))
+            return none();
+        bool queried = false;
+        if (!classify_cuda_override_clear(queried)) return none();
+        if (queried) {
+            xv = xh->var;
+            if (!xv || !xv->is_finished() || xv->dtype() != ns_bool || xv->num != 0) return none();
+            if (!can_eager_cuda_readonly_contiguous_var(xv, xh, dev_id, /*allow_empty=*/true))
+                return none();
+        }
+        EagerCudaLaunchScope launch(dev_id);
+        VarPtr out = alloc_cuda_var(NanoVector(), ns_bool, dev_id, /*is_scalar=*/true);
+        cuda_fast_bool_reduce_all_any(
+            nullptr, static_cast<uint8_t*>(out->mem_ptr), nullptr, 0, 0, 0, is_all ? 1 : 0);
+        return wrap_like(x, new VarHolder(std::move(out)));
+    }
+
+    if (xv->is_finished()) {
+        if (!can_eager_cuda_readonly_contiguous_var(xv, xh, dev_id, /*allow_empty=*/false))
+            return none();
+        bool queried = false;
+        if (!classify_cuda_override_clear(queried)) return none();
+        if (queried) {
+            xv = xh->var;
+            if (!xv || !xv->is_finished() || xv->dtype() != ns_bool || xv->num != n)
+                return none();
+            if (!can_eager_cuda_readonly_contiguous_var(xv, xh, dev_id, /*allow_empty=*/false))
+                return none();
+        }
+        mode = 0;
+        src_ptr = xv->mem_ptr;
+    } else {
+        Op* prod = xv->input();
+        auto* uop = dynamic_cast<UnaryOp*>(prod);
+        if (!uop || uop->layout_value || op_has_control_deps(uop)
+                || uop->_inputs.size() != 1 || !uop->x)
+            return none();
+        if (uop->ns == ns_isnan) mode = 1;
+        else if (uop->ns == ns_isinf) mode = 2;
+        else if (uop->ns == ns_isfinite) mode = 3;
+        else return none();
+        Var* sv = uop->x;
+        if (sv->shape != xv->shape || sv->num != xv->num) return none();
+        const int sdt = eager_common_dtype_id(sv->dtype());
+        if (sdt < 0 || sdt > 2) return none();
+        if (!can_eager_cuda_readonly_contiguous_var(sv, sv->holder, dev_id, /*allow_empty=*/false))
+            return none();
+        bool queried = false;
+        if (!classify_cuda_override_clear(queried)) return none();
+        if (queried) {
+            xv = xh->var;
+            if (!xv || xv->is_finished() || xv->input() != prod) return none();
+            if (!can_eager_cuda_readonly_contiguous_var(sv, sv->holder, dev_id, /*allow_empty=*/false))
+                return none();
+        }
+        dt_id = sdt;
+        src_ptr = sv->mem_ptr;
+    }
+
+    EagerCudaLaunchScope launch(dev_id);
+    Device dev{BackendId::Cuda, dev_id};
+    VarPtr out = alloc_cuda_var(NanoVector(), ns_bool, dev_id, /*is_scalar=*/true);
+    int32_t* scratch_ptr = nullptr;
+    std::unique_ptr<Allocation> scratch_alloc;
+    if (n > 4096) {
+        scratch_alloc = std::make_unique<Allocation>(get_allocator(dev, true), sizeof(int32_t));
+        if (!scratch_alloc->ptr) return none();
+        scratch_ptr = static_cast<int32_t*>(scratch_alloc->ptr);
+    }
+    cuda_fast_bool_reduce_all_any(
+        src_ptr, static_cast<uint8_t*>(out->mem_ptr), scratch_ptr,
+        n, mode, dt_id, is_all ? 1 : 0);
+    return wrap_like(x, new VarHolder(std::move(out)));
+#else
+    (void)x; (void)is_all;
+    return none();
+#endif
+}
+
 PyObject* cuda_eager_compare(PyObject* x, PyObject* y, int op_id) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     if (op_id < 0 || op_id > 5) return none();
@@ -459,7 +596,10 @@ bool replace_pending_var_training(PyObject* target, PyObject* replacement) {
             || rep->placement != residual->placement)
         return false;
     auto version = residual->peek_storage_version();
-    if (version) rep->set_storage_version(move(version));
+    if (version) {
+        rep->set_storage_version(move(version));
+        rebase_saved_storage_versions(rep);
+    }
     holder->swap(rep_holder);
     return true;
 }
@@ -1350,34 +1490,7 @@ struct MutableCudaDst {
     int dev_id = -1;
 };
 
-static bool is_pure_view_op(Op* op) {
-    if (!op) return false;
-    static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
-    static OpId clone_id = has_op("clone") ? get_op_id("clone") : OpId{};
-    return op->is_op(op_ids::getitem())
-        || (has_op("reshape") && op->is_op(reshape_id))
-        || (has_op("clone") && op->is_op(clone_id));
-}
-
-static bool finished_view_op_blocks_inplace_write(
-    Op* op, bool& saw_saved_ver, int depth = 0
-) {
-    if (depth > 8 || !op || !op->is_finished() || !is_pure_view_op(op))
-        return true;
-    if (!op->saved_storage_versions.empty()) saw_saved_ver = true;
-    for (Var* ov : op->outputs()) {
-        if (!ov) continue;
-        if (!ov->is_finished() || ov->capture_owners || ov->flag(VarFlags::_kept))
-            return true;
-        if (!ov->mem_ptr && (ov->holder || ov->flag(VarFlags::_needed_by_backward)))
-            return true;
-        for (Op* next_op : ov->_outputs) {
-            if (finished_view_op_blocks_inplace_write(next_op, saw_saved_ver, depth + 1))
-                return true;
-        }
-    }
-    return false;
-}
+// Uses shared jittor::is_pure_view_op / jittor::finished_view_op_blocks_inplace_write from core/op.h.
 
 static bool resolve_cuda_mutable_dst(
     PyObject* dst_obj, MutableCudaDst& out,
@@ -1493,8 +1606,7 @@ static bool resolve_cuda_mutable_dst(
             if (!overlaps) return true;
             if (m->capture_owners) return false;
             if (m->input() && !m->input()->saved_storage_versions.empty()) {
-                if (!(m->is_finished() && m->mem_ptr
-                        && m->input()->is_finished() && is_pure_view_op(m->input())))
+                if (!(m->is_finished() && m->mem_ptr && m->input()->is_finished()))
                     return false;
                 saw_saved_ver = true;
             }
@@ -3922,28 +4034,63 @@ bool cuda_fast_inplace_add(PyObject* dst_obj, PyObject* src_obj, double alpha) {
     const int dst_dt_id = compat_fast_detail::float_dtype_id(dst.var->dtype());
     if (dst_dt_id < 0) return false;
     Var* src = src_holder->var;
-    if (src->shape != dst.var->shape || compat_fast_detail::float_dtype_id(src->dtype()) < 0)
-        return false;
-    if (dst_dt_id != 0 && src->dtype() != dst.var->dtype())
-        return false;
+    if (!src) return false;
+    const bool bool_src = (dst_dt_id == 0 && src->dtype() == ns_bool && alpha == 1.0
+        && (src->shape == dst.var->shape
+            || (dst.var->num == 1 && src->shape.size() == 0 && src->num == 1)));
+    if (!bool_src) {
+        if (src->shape != dst.var->shape || compat_fast_detail::float_dtype_id(src->dtype()) < 0)
+            return false;
+        if (dst_dt_id != 0 && src->dtype() != dst.var->dtype())
+            return false;
+    }
+    const NanoVector expected_src_shape = bool_src ? src->shape : dst.var->shape;
+    const bool allow_float_cast = (dst_dt_id == 0 && !bool_src);
 
     compat_fast_detail::ReadyCudaSrc rsrc;
+    bool bool_invert = false;
+    bool resolved_src = false;
+    if (bool_src && !src->is_finished()) {
+        if (auto* uop = dynamic_cast<UnaryOp*>(src->input())) {
+            if (uop->ns == ns_logical_not && !uop->layout_value
+                    && !op_has_control_deps(uop) && uop->_inputs.size() == 1
+                    && uop->x && uop->x->dtype() == ns_bool
+                    && uop->x->shape == expected_src_shape
+                    && uop->x->is_finished()) {
+                if (compat_fast_detail::resolve_cuda_readable_src(
+                        uop->x, expected_src_shape, dst.dev_id, false, rsrc, nullptr)) {
+                    bool_invert = true;
+                    resolved_src = true;
+                }
+            }
+        }
+    }
     Var* pending_root = nullptr;
-    if (!compat_fast_detail::resolve_cuda_readable_src(
-            src, dst.var->shape, dst.dev_id, dst_dt_id == 0, rsrc, &pending_root)) {
+    if (!resolved_src && !compat_fast_detail::resolve_cuda_readable_src(
+            src, expected_src_shape, dst.dev_id, allow_float_cast, rsrc, &pending_root)) {
         if (!pending_root) return false;
         // Materialize only the unwrapped source tensor (skipping redundant
         // cast/detach/view/add ops and temporary buffers) and re-validate dst.
         VarHolder root_holder(pending_root);
         root_holder.sync(false, false);
         if (!compat_fast_detail::resolve_cuda_mutable_dst(dst_obj, dst)) return false;
+        src = src_holder->var;
+        if (!src) return false;
+        if (bool_src && (src->dtype() != ns_bool || src->shape != expected_src_shape))
+            return false;
         if (!compat_fast_detail::resolve_cuda_readable_src(
-                src, dst.var->shape, dst.dev_id, dst_dt_id == 0, rsrc, nullptr))
+                src, expected_src_shape, dst.dev_id, allow_float_cast, rsrc, nullptr))
             return false;
     }
-    const int src_dt_id = compat_fast_detail::float_dtype_id(rsrc.dtype);
-    if (src_dt_id < 0) return false;
-    if (dst_dt_id != 0 && src_dt_id != dst_dt_id) return false;
+    int src_dt_id = -1;
+    if (bool_src) {
+        if (rsrc.dtype != ns_bool) return false;
+        src_dt_id = bool_invert ? 4 : 3;
+    } else {
+        src_dt_id = compat_fast_detail::float_dtype_id(rsrc.dtype);
+        if (src_dt_id < 0) return false;
+        if (dst_dt_id != 0 && src_dt_id != dst_dt_id) return false;
+    }
 
     const size_t src_bytes = static_cast<size_t>(dst.var->num) * rsrc.dtype.dsize();
     if (dst.alloc == rsrc.alloc && dst.allocation == rsrc.allocation) {
