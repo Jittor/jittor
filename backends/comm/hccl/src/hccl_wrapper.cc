@@ -511,7 +511,14 @@ void scale_flat_inplace(HcclDdpDeviceState& st, HcclDdpSlot& slot,
 
 } // namespace
 
+static std::atomic<bool> g_hccl_ddp_last_call_overlapped{false};
+
+bool hccl_ddp_last_call_overlapped() {
+    return g_hccl_ddp_last_call_overlapped.load(std::memory_order_acquire);
+}
+
 bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> bucket_sizes, double inv_world, int group_id) {
+    g_hccl_ddp_last_call_overlapped.store(false, std::memory_order_release);
     if (!hccl_inited)
         return false;
     if (keep_graph || graph_capture_active() || state_capture_active() || acl_live_graphs() > 0)
@@ -555,6 +562,10 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
     finished_ptrs.reserve(flat_grads.size() * 2u);
     std::unordered_set<const Var*> finished_vars;
     finished_vars.reserve(flat_grads.size() * 2u);
+    vector<Var*> finished_var_list;
+    finished_var_list.reserve(flat_grads.size());
+    vector<Var*> all_written_and_chain;
+    all_written_and_chain.reserve(flat_grads.size() * 2u);
 
     const bool full_sync = hccl_collective_full_sync();
     // Per-bucket incremental sync overlaps bucket i's HcclAllReduce + scale +
@@ -599,6 +610,7 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
                 if (!finished_ptrs.insert(v->mem_ptr).second)
                     return false;
                 finished_vars.insert(v);
+                finished_var_list.push_back(v);
             } else {
                 // Ambient CPU scope with implicit placement will materialize on CPU,
                 // not ACL; fall back cleanly before launching any collective.
@@ -640,6 +652,7 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
                         }
                         if (src->is_finished() || src->holder != nullptr
                                 || src->_outputs.size() != 1u
+                                || src->_outputs.front().node != prod
                                 || src->storage_offset_bytes != 0
                                 || !src->is_contiguous()
                                 || src->share_next != nullptr
@@ -647,6 +660,7 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
                             can_overlap = false;
                             break;
                         }
+                        all_written_and_chain.push_back(src);
                         cur = src;
                         ++depth;
                         continue;
@@ -662,6 +676,7 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
             }
             pb.vars.push_back(v);
             all_vars.push_back(v);
+            all_written_and_chain.push_back(v);
             est_bytes += static_cast<size_t>(v->size);
         }
         if (!pb.vars.empty()) {
@@ -673,10 +688,19 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
     if (parsed.empty()) return true;
     if (parsed.size() <= 1u || all_unfinished.empty())
         can_overlap = false;
-    // Check saved storage readers across ALL vars (both finished and pending)
-    // up front before bucket 0 launches so a later bucket cannot reject mid-overlap.
-    if (!saved_storage_readers(all_vars).empty())
-        return false;
+    // Check saved storage readers up front before bucket 0 launches so a later
+    // bucket cannot reject mid-overlap.
+    // Note: pending `gr.detach()` vars hold a zero-copy CloneOp share_src link
+    // to their single-consumer backward producer; pass `all_written_and_chain`
+    // when overlapping so saved_storage_readers does not false-positive on the
+    // gradient's own detach chain while still catching any external reader.
+    if (can_overlap) {
+        if (!saved_storage_readers(all_written_and_chain).empty())
+            return false;
+    } else if (!finished_var_list.empty()) {
+        if (!saved_storage_readers(finished_var_list).empty())
+            return false;
+    }
 
     auto validate_bucket = [&](ParsedBucket& pb, std::unordered_set<void*>& seen_ptrs) -> bool {
         pb.total_elems = 0;
@@ -901,6 +925,7 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
             }
         } drain_guard{mgr, dev_id, all_vars, comm_needs_drain, comm_drained};
 
+        g_hccl_ddp_last_call_overlapped.store(can_overlap, std::memory_order_release);
         const size_t nb = parsed.size();
         for (size_t i = 0; i < nb; ++i) {
             auto& pb = parsed[i];
