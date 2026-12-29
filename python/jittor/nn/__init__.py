@@ -48,6 +48,11 @@ from .serving_ops import (
     silu_and_mul_with_clamp,
     swiglu_oai,
 )
+from .serving_norm_rope import (
+    qk_rms_norm_rotary_separate,
+    rms_norm_exact,
+    rotary_inv_freq,
+)
 from .dual_grid import finalize_dual_grid_mesh_cuda
 from .functional import *
 from .legacy_complex import ComplexNumber
