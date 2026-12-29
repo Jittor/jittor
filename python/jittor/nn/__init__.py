@@ -48,6 +48,13 @@ from .serving_ops import (
     silu_and_mul_with_clamp,
     swiglu_oai,
 )
+from .serving_selection import (
+    apply_repetition_penalty,
+    gelu_and_mul,
+    per_token_group_quant_int8,
+    ragged_topk_indices,
+    vocab_parallel_embedding,
+)
 from .dual_grid import finalize_dual_grid_mesh_cuda
 from .functional import *
 from .legacy_complex import ComplexNumber
