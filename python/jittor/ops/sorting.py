@@ -149,7 +149,7 @@ def unique(
         res = _BACKEND_UNIQUE(input)
         if res is not None:
             return res
-    if dim is None and isinstance(input, Var) and 0 < input.numel() <= 2147483647:
+    if isinstance(input, Var) and input.numel() >= 0:
         fast_u = try_dispatch("tensor.unique", input, bool(sorted), bool(return_inverse), bool(return_counts), dim)
         if fast_u is not None:
             return fast_u

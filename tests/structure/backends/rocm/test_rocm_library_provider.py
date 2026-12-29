@@ -370,7 +370,7 @@ def test_inference_kernels_register_without_importing_tensor_implementations(mon
         'nn.full_reduce', 'nn.full_reduce', 'nn.axis_reduce', 'nn.spatial_mean',
         'nn.fused_attention', 'nn.fused_attention_gqa', 'nn.memory_efficient_attention',
         'nn.fused_attention', 'nn.fused_attention_gqa',
-        'tensor.concat', 'tensor.concat.strided_inference',
+        'tensor.concat', 'tensor.unique', 'tensor.concat.strided_inference',
         'nn.hardswish', 'nn.hardsigmoid', 'nn.silu.inference',
         'nn.silu', 'nn.softplus', 'nn.silu_and_mul', 'nn.silu_and_mul.split',
         'nn.rotary_embedding.inference', 'nn.neox_rope.inference',
@@ -413,6 +413,8 @@ def test_inference_kernels_register_without_importing_tensor_implementations(mon
                 'linalg.svd_reduced': {'float32'}, 'linalg_solve': {'float32'}, 'linalg_inv': {'float32'},
                 'tensor.gather': {'float32', 'float16', 'bfloat16', 'int32', 'int64'},
                 'tensor.concat': {'bool', 'int8', 'uint8', 'int16', 'uint16', 'int32', 'uint32',
+                                  'int64', 'uint64', 'float16', 'bfloat16', 'float32', 'float64'},
+                'tensor.unique': {'bool', 'int8', 'uint8', 'int16', 'uint16', 'int32', 'uint32',
                                   'int64', 'uint64', 'float16', 'bfloat16', 'float32', 'float64'},
                 'nn.batch_norm.training.statistics': {'float32', 'float16'}}
     for args, kwargs in calls:
