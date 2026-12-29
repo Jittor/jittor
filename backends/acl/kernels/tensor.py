@@ -210,7 +210,7 @@ def searchsorted_acl(sorted_seq, values, right, out_int32):
 
 
 def unique_acl(x, sorted=True, return_inverse=False, return_counts=False, dim=None):
-    if (dim is None and x.numel() > 0
+    if (dim is None and 0 < x.numel() <= 2147483647
             and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES + ("bool",))):
         return _lazy_op('sort_op', 'unique2_acl_call')(x, sorted=sorted, return_inverse=return_inverse, return_counts=return_counts)
     return None
