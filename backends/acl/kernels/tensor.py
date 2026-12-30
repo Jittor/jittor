@@ -31,7 +31,7 @@ from .ops.index_op import IndexACL
 from .ops.arg_reduce_op import ArgReduceACL
 from .ops.where_op import WhereACL, NonzeroACL
 from .ops.floor_op import FloorIntACL
-from .ops.getitem_op import ConstantPadNdACL, GetItemACL, basic_slice_acl, single_axis_gather_acl
+from .ops.getitem_op import ConstantPadNdACL, GetItemACL, basic_slice_acl, high_rank_slice_acl, single_axis_gather_acl
 from .ops.setitem_op import SetItemACL
 from .ops.roll_op import RollACL
 from .ops.topk_op import TopkACL
@@ -127,9 +127,16 @@ def cumprod_acl(x, dim=-1):
 
 
 def histc_acl(x, bins, min_val, max_val):
-    if x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
-        return histc_acl_call(x, bins, min_val, max_val)
-    return None
+    if not _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
+        return None
+    if x.numel() == 0:
+        # The ACL histogram kernel rejects empty tensors. Match its output
+        # dtype and placement without constructing a reindex reduction.
+        from jittor._core.var import device_scope_like
+
+        with device_scope_like(x, prefer_reference=True):
+            return jt.zeros((bins,), dtype=x.dtype)
+    return histc_acl_call(x, bins, min_val, max_val)
 
 
 def atan2_acl(y, x):
@@ -210,7 +217,7 @@ def searchsorted_acl(sorted_seq, values, right, out_int32):
 
 
 def unique_acl(x, sorted=True, return_inverse=False, return_counts=False, dim=None):
-    if (dim is None and x.numel() > 0
+    if (dim is None and 0 < x.numel() <= 2147483647
             and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES + ("bool",))):
         return _lazy_op('sort_op', 'unique2_acl_call')(x, sorted=sorted, return_inverse=return_inverse, return_counts=return_counts)
     return None
@@ -341,7 +348,11 @@ def multinomial_single_draw_acl(weights, num_samples=1, replacement=False):
 
 
 def cumsum_acl(input, dim=-1):
-    if 1 <= input.ndim <= 8 and input.numel() > 0 and _dt_in(input, _ACL_FLOAT_AND_INT_DTYPES):
+    if input.ndim == 0 or input.numel() == 0:
+        return input.clone()
+    if _dt_in(input, ("bool",)):
+        raise NotImplementedError("cumsum is not implemented for Bool on ACL")
+    if 1 <= input.ndim <= 8 and _dt_in(input, _ACL_FLOAT_AND_INT_DTYPES):
         return jt.ops.scan(input, int(dim), 0, False, False)
     return CumsumACL()(input, dim)
 
@@ -684,7 +695,7 @@ def getitem_acl(x, slices, return_x=None):
         return GetItemACL()(x, slices, return_x)
     if isinstance(slices, list):
         return GetItemACL()(x, jt.array(slices), return_x)
-    if isinstance(slices, _NUMPY_INTS):
+    if isinstance(slices, np.integer) and not isinstance(slices, np.bool_):
         slices = int(slices)
 
     if slices is not None and (not isinstance(slices, Iterable) or isinstance(slices, str)):
@@ -696,6 +707,12 @@ def getitem_acl(x, slices, return_x=None):
     if not isinstance(slices, tuple):
         raise TypeError("ACL getitem slices must be a tuple, integer, slice, or tensor")
 
+    if any(isinstance(s, np.integer) and not isinstance(s, np.bool_) for s in slices):
+        slices = tuple(
+            int(s) if isinstance(s, np.integer) and not isinstance(s, np.bool_) else s
+            for s in slices
+        )
+
     insert_positions = _get_insert_positions(x, slices)
     slices_without_none = tuple((s for s in slices if s is not None))
     result = _getitem_without_none(x, slices_without_none)
@@ -705,6 +722,9 @@ def getitem_acl(x, slices, return_x=None):
 
 
 def _getitem_without_none(x, items):
+    result = high_rank_slice_acl(x, items)
+    if result is not None:
+        return result
     result = basic_slice_acl(x, items)
     if result is not None:
         return result

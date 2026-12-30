@@ -107,6 +107,68 @@ class TestParseVarMembers(unittest.TestCase):
                 self.parse(src, "a_op.h")
             assert "a_op.h" in str(cm.exception), cm.exception
 
+    def test_only_direct_fields_of_the_requested_operator_are_registered(self):
+        source = r'''
+            Var* global;
+            struct OtherOp : Op { Var* other; };
+            struct ExampleOp final : public Op {
+                JT_DECLARE_NODE_POOL()
+                Var* x;
+                struct Aux { Var* internal; };
+                Var* create(
+                    Var* input) {
+                    const char* text = R"src(" } Var* fake; /*)src";
+                    Var* local;
+                    Var* tmp = input;
+                    return tmp;
+                }
+                // } Var* commented;
+                /* Var* also_hidden; { */
+                Var* a, * b;
+            };
+            void unrelated() {
+                Var* tmp = nullptr;
+            }
+        '''
+        self.assertEqual(self.parse(source, owner="ExampleOp"), ["x", "a", "b"])
+        self.assertEqual(self.parse(source), ["other", "x", "a", "b"])
+
+    def test_anonymous_unions_and_inline_access_specifiers_after_macros(self):
+        source = r'''
+            struct LayoutOp : Op {
+                JT_DECLARE_NODE_POOL()
+            public: Var* a;
+                #ifdef EXTRA
+                protected: Var* b;
+                #endif
+                JT_DECLARE_NODE_POOL()
+                union {
+                    Var* u;
+                    struct {
+                        Var* nested_anon;
+                    };
+                };
+                struct {
+                    Var* named_field_inner;
+                } helper;
+                struct NamedNested {
+                    Var* hidden;
+                };
+            };
+        '''
+        self.assertEqual(
+            self.parse(source, owner="LayoutOp"),
+            ["a", "b", "u", "nested_anon"],
+        )
+
+    def test_missing_or_incomplete_owner_cannot_silently_drop_fields(self):
+        with self.assertRaisesRegex(ValueError, "MissingOp"):
+            self.parse("struct OtherOp : Op {};", owner="MissingOp")
+        with self.assertRaisesRegex(ValueError, "unterminated"):
+            self.parse("struct BrokenOp : Op { Var* x;")
+        with self.assertRaisesRegex(AssertionError, "BrokenOp"):
+            self.parse("struct BrokenOp : Op { Var* y = f(); };")
+
     def test_every_op_header_is_readable(self):
         import glob
         from jittor import compiler

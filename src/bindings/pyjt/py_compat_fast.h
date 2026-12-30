@@ -351,6 +351,8 @@ PyObject* cuda_eager_binary(PyObject* x, PyObject* y, int op_id);
 PyObject* cuda_eager_bitwise(PyObject* x, PyObject* y, int op_id);
 // @pyjt(_cuda_eager_predicate)
 PyObject* cuda_eager_predicate(PyObject* x, int op_id);
+// @pyjt(_cuda_eager_bool_reduce)
+PyObject* cuda_eager_bool_reduce(PyObject* x, bool is_all);
 // @pyjt(_cuda_eager_compare)
 PyObject* cuda_eager_compare(PyObject* x, PyObject* y, int op_id);
 // @pyjt(_cuda_eager_var_std_fast)

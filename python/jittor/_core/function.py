@@ -9,44 +9,6 @@ _CONTAINER_TYPES = (tuple, list, dict)
 _SCALAR_TYPES = (int, float, bool, str)
 
 
-def _saved_vars(attrs, skip):
-    """Walk flat saves directly. Only nested containers need a worklist."""
-    pending = None
-    for key, value in attrs.items():
-        if key in skip or value is None:
-            continue
-        kind = type(value)
-        if kind is tuple or kind is list:
-            for item in value:
-                if isinstance(item, Var):
-                    yield item
-                elif type(item) in _CONTAINER_TYPES:
-                    if pending is None:
-                        pending = []
-                    pending.append(item)
-        elif kind is dict:
-            if pending is None:
-                pending = []
-            pending.append(value)
-        elif kind not in _SCALAR_TYPES and isinstance(value, Var):
-            yield value
-
-    if not pending:
-        return
-    # A saved container can be shared or contain itself. Keep the walk
-    # iterative so even a very deep save needs no Python recursion.
-    seen = set()
-    while pending:
-        value = pending.pop()
-        kind = type(value)
-        if kind is tuple or kind is list or kind is dict:
-            if value and id(value) not in seen:
-                seen.add(id(value))
-                pending.extend(value.values() if kind is dict else value)
-        elif isinstance(value, Var):
-            yield value
-
-
 class Function(Module):
     ''' Function Module for customized backward operations
 
@@ -97,6 +59,15 @@ can also be None)::
     assert db.data == 0
 
     '''
+    def __init__(self, *args, **kw):
+        # A Function holds no submodules, parameters, or buffers (`dfs` is a
+        # no-op and `__setattr__` bypasses Module classification), so skip
+        # `Module.__init__`'s eager registration view creation on the zero-arg
+        # hot path. Direct attribute access still lazily creates them via
+        # Module's descriptors, and cooperative mixin args still forward.
+        if args or kw:
+            super().__init__(*args, **kw)
+
     def _new_call_context(self):
         """A one-shot object to run this call's ``execute``/``grad`` against.
 
@@ -183,23 +154,65 @@ can also be None)::
             if post_execute is not None:
                 post_execute(self, ori_res)
             return ori_res
-        if len(args) == 1:
+        nargs = len(args)
+        _Var = Var
+        if nargs == 1:
             value = args[0]
-            if isinstance(value, Var) and value.requires_grad:
+            if isinstance(value, _Var) and value.requires_grad:
                 taped_inputs = [value.tape()]
                 input_sources = args
                 input_mask = (0,)
                 value = taped_inputs[0]
             else:
                 taped_inputs = []
-                input_mask = (-2,) if isinstance(value, Var) else (-1,)
+                input_mask = (-2,) if isinstance(value, _Var) else (-1,)
             ori_res = self.execute(value, **kw) if kw else self.execute(value)
+        elif nargs == 2:
+            a0, a1 = args
+            v0 = type(a0) is _Var or isinstance(a0, _Var)
+            v1 = type(a1) is _Var or isinstance(a1, _Var)
+            r0 = v0 and a0.requires_grad
+            r1 = v1 and a1.requires_grad
+            if r0 and r1:
+                t0 = a0.tape()
+                t1 = a1.tape()
+                taped_inputs = [t0, t1]
+                input_sources = args
+                input_mask = (0, 1)
+                ori_res = self.execute(t0, t1, **kw) if kw else self.execute(t0, t1)
+            elif r0:
+                t0 = a0.tape()
+                taped_inputs = [t0]
+                input_sources = (a0,)
+                input_mask = (0, -2 if v1 else -1)
+                ori_res = self.execute(t0, a1, **kw) if kw else self.execute(t0, a1)
+            elif r1:
+                t1 = a1.tape()
+                taped_inputs = [t1]
+                input_sources = (a1,)
+                input_mask = (-2 if v0 else -1, 0)
+                ori_res = self.execute(a0, t1, **kw) if kw else self.execute(a0, t1)
+            else:
+                taped_inputs = []
+                input_mask = (-2 if v0 else -1, -2 if v1 else -1)
+                ori_res = self.execute(a0, a1, **kw) if kw else self.execute(a0, a1)
+        elif (nargs == 3
+              and (type(args[0]) is _Var or isinstance(args[0], _Var)) and args[0].requires_grad
+              and (type(args[1]) is _Var or isinstance(args[1], _Var)) and args[1].requires_grad
+              and (type(args[2]) is _Var or isinstance(args[2], _Var)) and args[2].requires_grad):
+            t0 = args[0].tape()
+            t1 = args[1].tape()
+            t2 = args[2].tape()
+            taped_inputs = [t0, t1, t2]
+            input_sources = args
+            input_mask = (0, 1, 2)
+            ori_res = self.execute(t0, t1, t2, **kw) if kw else self.execute(t0, t1, t2)
         else:
             taped_inputs = []
             input_mask = []
             call_args = args
             for value in args:
-                if not isinstance(value, Var):
+                if not isinstance(value, _Var):
                     input_mask.append(-1)
                 elif not value.requires_grad:
                     input_mask.append(-2)
@@ -279,49 +292,170 @@ can also be None)::
         swapped onto ``input_sources``, the caller's Vars in tape order,
         instead, which is the same Var the tape would have named.
         """
-        sources = None
-        single_id = None
-        rebinds = None
-        for value in _saved_vars(self.__dict__, self._SKIP_REBIND_KEYS):
-            old = value.id
-            # Snapshot ids before the first swap: the saved holder may be
-            # the tape itself, and other holders can still have its old id.
-            if len(taped_inputs) == 1:
-                if single_id is None:
-                    single_id = taped_inputs[0].id
-                if old != single_id:
-                    continue
-                source = input_sources[0] if input_sources is not None else None
+        n_taped = len(taped_inputs)
+        if n_taped == 0:
+            return
+        # Snapshot ids before the first swap: the saved holder may be
+        # the tape itself, and other holders can still have its old id.
+        if n_taped == 1:
+            id0 = taped_inputs[0].id
+            src0 = input_sources[0] if input_sources is not None else None
+            id1 = src1 = sources = None
+        elif n_taped == 2:
+            id0 = taped_inputs[0].id
+            id1 = taped_inputs[1].id
+            if input_sources is not None:
+                src0, src1 = input_sources[0], input_sources[1]
             else:
-                if sources is None:
-                    if input_sources is None:
-                        sources = {t.id: None for t in taped_inputs}
-                    else:
-                        sources = {t.id: s for t, s in zip(taped_inputs, input_sources)}
-                if old not in sources:
-                    continue
-                source = sources[old]
+                src0 = src1 = None
+            sources = None
+        else:
+            id0 = id1 = src0 = src1 = None
+            if input_sources is None:
+                sources = {t.id: None for t in taped_inputs}
+            else:
+                sources = {t.id: s for t, s in zip(taped_inputs, input_sources)}
 
-            if not value.is_finished:
-                value.swap(value._input(0))
-            elif source is not None:
-                value.swap(source._alias())
-            else:
+        skip = self._SKIP_REBIND_KEYS
+        rebinds = None
+        pending = None
+        _Var = Var
+        _scalars = _SCALAR_TYPES
+        _containers = _CONTAINER_TYPES
+
+        for key, value in self.__dict__.items():
+            if key in skip or value is None:
                 continue
-            if rebinds is None:
-                rebinds = {}
-            rebinds[old] = value.id
+            kind = type(value)
+            if kind is _Var:
+                old = value.id
+                if n_taped == 1:
+                    if old != id0:
+                        continue
+                    source = src0
+                elif n_taped == 2:
+                    if old == id0:
+                        source = src0
+                    elif old == id1:
+                        source = src1
+                    else:
+                        continue
+                else:
+                    if old not in sources:
+                        continue
+                    source = sources[old]
+                if not value.is_finished:
+                    value.swap(value._input(0))
+                elif source is not None:
+                    value.swap(source._alias())
+                else:
+                    continue
+                if rebinds is None:
+                    rebinds = {}
+                rebinds[old] = value.id
+            elif kind in _scalars:
+                continue
+            elif kind is tuple or kind is list:
+                for item in value:
+                    item_kind = type(item)
+                    if item_kind is _Var or (item_kind not in _scalars and isinstance(item, _Var)):
+                        old = item.id
+                        if n_taped == 1:
+                            if old != id0:
+                                continue
+                            source = src0
+                        elif n_taped == 2:
+                            if old == id0:
+                                source = src0
+                            elif old == id1:
+                                source = src1
+                            else:
+                                continue
+                        else:
+                            if old not in sources:
+                                continue
+                            source = sources[old]
+                        if not item.is_finished:
+                            item.swap(item._input(0))
+                        elif source is not None:
+                            item.swap(source._alias())
+                        else:
+                            continue
+                        if rebinds is None:
+                            rebinds = {}
+                        rebinds[old] = item.id
+                    elif item_kind in _containers:
+                        if pending is None:
+                            pending = [item]
+                        else:
+                            pending.append(item)
+            elif kind is dict or isinstance(value, _Var):
+                if pending is None:
+                    pending = [value]
+                else:
+                    pending.append(value)
+
+        if pending is not None:
+            seen = set()
+            while pending:
+                value = pending.pop()
+                kind = type(value)
+                if kind is tuple or kind is list or kind is dict:
+                    if value and id(value) not in seen:
+                        seen.add(id(value))
+                        pending.extend(value.values() if kind is dict else value)
+                elif kind is _Var or isinstance(value, _Var):
+                    old = value.id
+                    if n_taped == 1:
+                        if old != id0:
+                            continue
+                        source = src0
+                    elif n_taped == 2:
+                        if old == id0:
+                            source = src0
+                        elif old == id1:
+                            source = src1
+                        else:
+                            continue
+                    else:
+                        if old not in sources:
+                            continue
+                        source = sources[old]
+                    if not value.is_finished:
+                        value.swap(value._input(0))
+                    elif source is not None:
+                        value.swap(source._alias())
+                    else:
+                        continue
+                    if rebinds is None:
+                        rebinds = {}
+                    rebinds[old] = value.id
+
         if rebinds:
             self._taped_input_rebinds = rebinds
 
     def _grad(self, *args):
-        new_args = ( (args[i] if i>=0 else None) for i in self.output_mask )
-        ret = self.grad(*new_args)
-        if not isinstance(ret, Sequence):
+        omask = self.output_mask
+        if omask == (0,):
+            ret = self.grad(args[0])
+        else:
+            ret = self.grad(*(args[i] if i >= 0 else None for i in omask))
+        ret_t = type(ret)
+        exact_seq = ret_t is tuple or ret_t is list
+        if not exact_seq and not isinstance(ret, Sequence):
             ret = (ret,)
+            exact_seq = True
+        imask = self.input_mask
+        if exact_seq:
+            if imask == (0, 1) and len(ret) == 2:
+                return [ret[0], ret[1]]
+            if imask == (0,) and len(ret) == 1:
+                return [ret[0]]
+            if imask == (0, 1, 2) and len(ret) == 3:
+                return [ret[0], ret[1], ret[2]]
         new_ret = []
         for i, r in enumerate(ret):
-            j = self.input_mask[i]
+            j = imask[i]
             if j<0:
                 # -2 in input_mask represents it is stop_grad
                 assert r is None or j==-2, f"{type(self)}'s {i}-th returned grad should be None, "\
@@ -353,13 +487,17 @@ can also be None)::
         # `_new_call_context()` copy that `__call__` performs for shared instances
         # when the subclass inherits `Function.__call__` and `_new_call_context`
         # unmodified (preserving overrides such as `torch.autograd.Function.__call__`).
-        func = cls()
         if (
             cls.__call__ is Function.__call__
             and cls._new_call_context is Function._new_call_context
         ):
+            func = (object.__new__(cls)
+                    if (type(cls) is type
+                        and cls.__init__ is Function.__init__
+                        and cls.__new__ is object.__new__)
+                    else cls())
             return func._run_call(*args, **kw)
-        return func(*args, **kw)
+        return cls()(*args, **kw)
 
 
 class GradHooker(Function):

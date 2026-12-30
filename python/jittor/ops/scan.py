@@ -219,6 +219,7 @@ def _ensure_scan_bindings():
     global _JT_SCAN, _BACKEND_SCAN, _BACKEND_CUMMINMAX, _SCAN_BOUND
     if not _SCAN_BOUND:
         import jittor as jt
+        from .._core.dtypes import dtype_name
         from .._runtime.dispatch import dispatch_context
         _JT_SCAN = jt
         backend_scan = backend_op("scan")
@@ -229,7 +230,8 @@ def _ensure_scan_bindings():
             # Register the optional reverse scan before FastScanOp::grad
             # looks it up. Keep the shape guard in sync with fast_scan_op.cc.
             if (not cub_loaded and not is_prod and not jt.flags.no_grad
-                    and x.requires_grad and dim == x.ndim - 1 and x.dtype == jt.float32):
+                    and x.requires_grad and dim == x.ndim - 1
+                    and dtype_name(x.dtype) == "float32"):
                 width = x.shape[-1]
                 if (0 < width <= 128 and 8 <= x.numel() // width <= 2**31 - 8
                         and dispatch_context(x).backend == "cuda"):
@@ -382,15 +384,39 @@ _CumMax = _collections.namedtuple("cummax", ["values", "indices"])
 
 _CumMin = _collections.namedtuple("cummin", ["values", "indices"])
 
+_LINEAR_CUMMINMAX_DTYPES = (
+    "float16", "bfloat16", "float32", "float64",
+    "int32", "int64", "bool", "int8", "uint8", "int16", "uint16", "uint32",
+)
+
+
 def _cummax_min(x, dim, is_max):
-    ''' prefix max/min + argmax/argmin along dim. Uses O(L) precompiled CUDA
-    warp/fiber scan on materialized CUDA float32 inputs, falling back to O(L^2)
-    masked reduction for training/CPU/other dtypes. '''
+    '''Prefix max/min + argmax/argmin along dim matching PyTorch semantics:
+    latest-winner tie-breaking, latest-NaN propagation, winning operand signed
+    zero, and exact scatter-add backward. Dispatches to precompiled CUDA/ACL
+    O(L) kernels when available, then O(L) associative_scan + gather on CPU/
+    CUDA/ACL fallback dtypes, with a generic latest-winner fallback for other
+    backends/dtypes.'''
     jt = _JT_SCAN
+    ndim = x.ndim
+    eff_ndim = max(ndim, 1)
     if dim is None:
-        dim = x.ndim - 1
-    d = dim if dim >= 0 else dim + x.ndim
-    if isinstance(x, jt.Var) and x.ndim > 0 and x.numel() > 0:
+        dim = eff_ndim - 1
+    else:
+        import operator as _operator
+        if isinstance(dim, bool):
+            raise TypeError(f"dim must be an integer, got bool ({dim!r})")
+        dim = _operator.index(dim)
+    if not -eff_ndim <= dim < eff_ndim:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-eff_ndim}, {eff_ndim - 1}], but got {dim})"
+        )
+    d = dim % eff_ndim
+    if ndim == 0 or x.numel() == 0:
+        from jittor._core.var import device_scope_like
+        with device_scope_like(x, prefer_reference=True):
+            return x.clone(), jt.zeros(x.shape, dtype="int64").stop_grad()
+    if isinstance(x, jt.Var):
         tried_custom_cummin = False
         if not is_max and registered_kernel("tensor.cummin", "cuda") is not None:
             tried_custom_cummin = True
@@ -413,59 +439,96 @@ def _cummax_min(x, dim, is_max):
     import math as _math
     import numpy as _np
     dt_name = _dtype_name(x.dtype)
-    perm = [k for k in range(x.ndim) if k != d] + [d]      # move dim d to last
-    xt = x.permute(perm)
-    L = xt.shape[-1]
-    tgt = list(xt.shape[:-1]) + [L, L]
-    xe = xt.unsqueeze(-2).broadcast(tgt)                   # [...,i,j] = xt[...,j]
-    if dt_name in ("float16", "bfloat16", "float32", "float64"):
-        sentinel = -_math.inf if is_max else _math.inf
-    elif dt_name == "bool":
-        sentinel = False if is_max else True
-    else:
-        info = _np.iinfo(getattr(_np, dt_name))
-        sentinel = int(info.min if is_max else info.max)
-    backend = getattr(xt, "placement_backend", -1)
-    placement_token = None
-    if backend >= 0:
-        placement_token = jt.core._set_tensor_placement(
-            int(backend), max(int(getattr(xt, "device_id", 0)), 0))
-    try:
-        with device_scope_like(xt):
-            ii = jt.index((L, L), dim=0)
-            jj = jt.index((L, L), dim=1)
-            mask = (jj <= ii).broadcast(tgt)                   # valid where j<=i
+    is_float = dt_name in ("float16", "bfloat16", "float32", "float64")
+    from jittor._runtime.dispatch import dispatch_context as _dispatch_context
+    backend_name = _dispatch_context(x).backend
+    with device_scope_like(x, prefer_reference=True):
+        use_linear_scan = (
+            dt_name in _LINEAR_CUMMINMAX_DTYPES
+            and (
+                backend_name in ("cpu", "cuda")
+                or (backend_name == "acl" and 1 <= ndim <= 8 and dt_name != "float64")
+            )
+        )
+        if use_linear_scan:
+            # O(L) latest-winner index derivation via ScanOp (which uses
+            # right >= left / right <= left and right-wins NaN semantics),
+            # followed by differentiable gather so signed zeros and scatter-add
+            # gradients match PyTorch exactly.
+            with jt.no_grad():
+                work = x
+                if dt_name in ("bool", "int8", "uint8", "int16", "uint16"):
+                    work = x.int32()
+                elif dt_name == "uint32":
+                    work = x.int64()
+                prefix = jt.associative_scan(
+                    work, dim=d, op="max" if is_max else "min"
+                )
+                wins = (work == prefix)
+                if is_float:
+                    wins = wins | jt.isnan(work)
+                L = int(x.shape[d])
+                bshape = [1] * ndim
+                bshape[d] = L
+                pos = jt.arange(0, L, 1, dtype="int64").reshape(bshape).broadcast(x.shape)
+                candidates = jt.ternary(wins, pos, jt.zeros_like(pos))
+                idxs = jt.associative_scan(candidates, dim=d, op="max").stop_grad()
+            if dt_name == "bool":
+                vals = (jt.gather(work, d, idxs) != 0).stop_grad()
+            elif (backend_name == "cpu"
+                  and dt_name in ("float16", "bfloat16")
+                  and not jt.flags.no_grad
+                  and not x.is_stop_grad()):
+                # CPU GetitemOp backward accumulates scatter-adds in the input dtype;
+                # widen to FP32 so long winning runs do not saturate or overflow FP16/BF16.
+                vals = jt.gather(x.float32(), d, idxs).cast(x.dtype)
+            else:
+                vals = jt.gather(x, d, idxs)
+            return vals, idxs
+
+        # Generic fallback for backends without native ScanOp (e.g. ROCm) or uint64.
+        perm = [k for k in range(ndim) if k != d] + [d]
+        xt = x.permute(perm)
+        L = int(xt.shape[-1])
+        tgt = list(xt.shape[:-1]) + [L, L]
+        def _vals(mm):
+            return mm.values if hasattr(mm, "values") else (
+                mm[0] if isinstance(mm, (tuple, list)) else mm)
+        with jt.no_grad():
+            xe = xt.unsqueeze(-2).broadcast(tgt)
+            if is_float:
+                sentinel = -_math.inf if is_max else _math.inf
+            elif dt_name == "bool":
+                sentinel = False if is_max else True
+            else:
+                info = _np.iinfo(getattr(_np, dt_name))
+                sentinel = int(info.min if is_max else info.max)
+            ii = jt.arange(0, L, 1, dtype="int64").reshape([L, 1]).broadcast((L, L))
+            jj = jt.arange(0, L, 1, dtype="int64").reshape([1, L]).broadcast((L, L))
+            mask = (jj <= ii).broadcast(tgt)
             sval = jt.array(sentinel, dtype=dt_name).broadcast(tgt)
             masked = jt.ternary(mask, xe, sval)
-            # NB: native jt.argmax returns (indices, values); the torch_compat layer overrides
-            # it to indices-only, and overrides Var.max/min to return a (values, indices)
-            # namedtuple. Handle both so cummax works regardless of install state.
-            def _argidx(am):
-                return am[0] if isinstance(am, (tuple, list)) else am
-            def _vals(mm):
-                return mm.values if hasattr(mm, "values") else (
-                    mm[0] if isinstance(mm, (tuple, list)) else mm)
-            if is_max:
-                vals = _vals(masked.max(dim=-1)); idxs = _argidx(jt.argmax(masked, -1))
-            else:
-                vals = _vals(masked.min(dim=-1)); idxs = _argidx(jt.argmin(masked, -1))
-            # For floating-point inputs, propagate NaNs (matching PyTorch cummax/cummin).
-            if dt_name in ("float16", "bfloat16", "float32", "float64"):
+            best_v = _vals(masked.max(dim=-1)) if is_max else _vals(masked.min(dim=-1))
+            tie_mask = (xe == best_v.unsqueeze(-1)) & mask
+            jj_b = jj.broadcast(tgt)
+            neg_one = jt.full(tgt, -1, dtype="int64")
+            idxs = _vals(jt.ternary(tie_mask, jj_b, neg_one).max(dim=-1))
+            if is_float:
                 nan_mask = jt.isnan(xe) & mask
                 has_nan = nan_mask.any(dim=-1)
-                nan_val = jt.full_like(vals, float("nan"))
-                vals = jt.ternary(has_nan, nan_val, vals)
-                # First NaN index along j <= i
-                nan_pos = jt.ternary(nan_mask, jj.broadcast(tgt), jt.full(tgt, L, dtype="int32"))
-                first_nan = _vals(nan_pos.min(dim=-1))
-                idxs = jt.ternary(has_nan, first_nan.cast(idxs.dtype), idxs)
-            inv = [0] * x.ndim
-            for newpos, oldpos in enumerate(perm):
-                inv[oldpos] = newpos
-            return vals.permute(inv), idxs.int64().permute(inv)
-    finally:
-        if placement_token is not None:
-            jt.core._reset_tensor_placement(placement_token)
+                last_nan = _vals(jt.ternary(nan_mask, jj_b, neg_one).max(dim=-1))
+                idxs = jt.ternary(has_nan, last_nan, idxs)
+            idxs = idxs.int64().stop_grad()
+        if (dt_name in ("float16", "bfloat16")
+                and not jt.flags.no_grad
+                and not x.is_stop_grad()):
+            vals = jt.gather(xt.float32(), -1, idxs).cast(xt.dtype)
+        else:
+            vals = jt.gather(xt, -1, idxs)
+        inv = [0] * ndim
+        for newpos, oldpos in enumerate(perm):
+            inv[oldpos] = newpos
+        return vals.permute(inv), idxs.permute(inv)
 
 
 @_preserve_scan_grad

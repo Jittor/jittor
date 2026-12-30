@@ -134,6 +134,18 @@ def _supported(x, weight, bias, eps):
             and type(eps) in (int, float) and math.isfinite(eps) and eps > 0)
 
 
+def _wide_group_norm_eligible(x, num_groups, weight, bias, eps):
+    if not _supported(x, weight, bias, eps) or x.ndim < 2:
+        return False
+    if type(num_groups) is not int or num_groups <= 0 or x.shape[1] % num_groups:
+        return False
+    width = math.prod(x.shape[1:]) // num_groups
+    rows = x.shape[0] * num_groups
+    return (0 < rows <= 32 and width >= 262144 and width <= 2147483647
+            and all(not isinstance(v, jt.Var) or tuple(v.shape) == (x.shape[1],)
+                    for v in (weight, bias)))
+
+
 def supports_group_norm(x, num_groups, weight=1, bias=0, eps=1e-5):
     if not _supported(x, weight, bias, eps) or x.ndim < 2:
         return False
@@ -141,10 +153,9 @@ def supports_group_norm(x, num_groups, weight=1, bias=0, eps=1e-5):
         return False
     width = math.prod(x.shape[1:]) // num_groups
     rows = x.shape[0] * num_groups
-    # One HIP block per group underutilizes the device for very wide, few-row
-    # inputs. The shared parallel reduction is faster for these shapes.
     if 0 < rows <= 32 and width >= 262144:
-        return False
+        return all(not isinstance(v, jt.Var) or tuple(v.shape) == (x.shape[1],)
+                   for v in (weight, bias))
     return (0 < width <= 1048576 and rows <= 2147483647
             and all(not isinstance(v, jt.Var) or tuple(v.shape) == (x.shape[1],)
                     for v in (weight, bias)))
@@ -428,8 +439,288 @@ def _operand_stamps(*values):
                  for v in values)
 
 
+_WIDE_GN_SPLITS = 16
+
+_WIDE_GN_HEADER = r'''#include <hip/hip_runtime.h>
+    struct __align__(16) WelfordState {
+        float cnt;
+        float mean;
+        float m2;
+        float scale;
+    };
+    __device__ static inline WelfordState welford_merge(WelfordState a, WelfordState b, float anchor) {
+        if (a.cnt == 0.f) return b;
+        if (b.cnt == 0.f) return a;
+        // Rescale to the larger finite scale factor before merging so finite
+        // FP32 extremes never overflow m2 even without hardware FP64.
+        // Splits with scale==1 accumulated (x - anchor); restore anchor only
+        // when merging with a scaled (scale > 1) split.
+        float S = fmaxf(a.scale, b.scale);
+        if (!isfinite(S) || S == 0.f) S = 1.f;
+        float ra = a.scale / S, rb = b.scale / S;
+        float ma = (S > 1.f && a.scale == 1.f ? a.mean + anchor : a.mean) * ra;
+        float mb = (S > 1.f && b.scale == 1.f ? b.mean + anchor : b.mean) * rb;
+        float qa = a.m2 * (ra * ra), qb = b.m2 * (rb * rb);
+        float n = a.cnt + b.cnt;
+        float d = mb - ma;
+        float m = ma + d * (b.cnt / n);
+        float q = qa + qb + (d * d) * (a.cnt * (b.cnt / n));
+        return WelfordState{n, m, q, S};
+    }
+    __device__ static inline void welford_add(WelfordState& s, float v) {
+        float n = s.cnt + 1.f;
+        float d = v - s.mean;
+        s.mean += d / n;
+        s.m2 += d * (v - s.mean);
+        s.cnt = n;
+    }
+    __device__ static inline void welford_add4(WelfordState& s, float x0, float x1, float x2, float x3) {
+        float mb = ((x0 + x1) + (x2 + x3)) * 0.25f;
+        float d0 = x0 - mb, d1 = x1 - mb, d2 = x2 - mb, d3 = x3 - mb;
+        float qb = (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
+        float n = s.cnt + 4.f;
+        float d = mb - s.mean;
+        float frac = 4.f / n;
+        s.mean += d * frac;
+        s.m2 += qb + (d * d) * (s.cnt * frac);
+        s.cnt = n;
+    }
+    __device__ static inline WelfordState welford_block_reduce(WelfordState s, WelfordState* scratch, float anchor) {
+        const int tid = threadIdx.x;
+        const int wave = warpSize;
+        for (int off = wave / 2; off > 0; off >>= 1) {
+            WelfordState o;
+            o.cnt = __shfl_down(s.cnt, off, wave);
+            o.mean = __shfl_down(s.mean, off, wave);
+            o.m2 = __shfl_down(s.m2, off, wave);
+            o.scale = __shfl_down(s.scale, off, wave);
+            s = welford_merge(s, o, anchor);
+        }
+        if (tid % wave == 0) scratch[tid / wave] = s;
+        __syncthreads();
+        if (tid == 0) {
+            WelfordState acc = scratch[0];
+            int nw = blockDim.x / wave;
+            for (int w = 1; w < nw; ++w) acc = welford_merge(acc, scratch[w], anchor);
+            scratch[0] = acc;
+        }
+        __syncthreads();
+        return scratch[0];
+    }
+    template<class T> __global__ __launch_bounds__(256)
+    static void hip_wide_gn_stats(const T* __restrict__ x, WelfordState* __restrict__ stats,
+            long long width, int splits) {
+        const long long row = blockIdx.x;
+        const int split = blockIdx.y;
+        const long long base = row * width;
+        const long long chunk = (((width + splits - 1) / splits) + 3) & ~3LL;
+        const long long lo = (long long)split * chunk;
+        const long long hi = lo + chunk < width ? lo + chunk : width;
+        if (lo >= hi) {
+            if (threadIdx.x == 0) stats[row * splits + split] = WelfordState{0.f, 0.f, 0.f, 1.f};
+            return;
+        }
+        const int tid = threadIdx.x;
+        __shared__ WelfordState scratch[8];
+
+        // Subtract a shared finite anchor so large common offsets keep FP32 precision.
+        const float raw0 = float(x[base]);
+        const float anchor = (isfinite(raw0) && fabsf(raw0) <= 1e17f) ? raw0 : 0.f;
+        WelfordState s{0.f, 0.f, 0.f, 1.f};
+        float max_abs = 0.f;
+        const bool vec4 = (sizeof(T) == 4) && ((reinterpret_cast<uintptr_t>(x + base) & 15) == 0)
+                          && ((lo & 3) == 0) && ((hi & 3) == 0);
+        if (vec4) {
+            const long long p_lo = lo >> 2, p_hi = hi >> 2;
+            const float4* __restrict__ xp4 = reinterpret_cast<const float4*>(x + base);
+            for (long long p = p_lo + tid; p < p_hi; p += 256) {
+                float4 v = xp4[p];
+                max_abs = fmaxf(max_abs, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+                welford_add4(s, v.x - anchor, v.y - anchor, v.z - anchor, v.w - anchor);
+            }
+        } else {
+            for (long long j = lo + tid; j < hi; j += 256) {
+                float v = float(x[base + j]);
+                max_abs = fmaxf(max_abs, fabsf(v));
+                welford_add(s, v - anchor);
+            }
+        }
+        // Reduce max_abs too so extreme finite FP32 values trigger a scaled reread.
+        for (int off = warpSize / 2; off > 0; off >>= 1)
+            max_abs = fmaxf(max_abs, __shfl_down(max_abs, off, warpSize));
+        __shared__ float max_s[8];
+        if (tid % warpSize == 0) max_s[tid / warpSize] = max_abs;
+        __syncthreads();
+        if (tid == 0) {
+            float m = max_s[0];
+            for (int w = 1; w < blockDim.x / warpSize; ++w) m = fmaxf(m, max_s[w]);
+            max_s[0] = m;
+        }
+        __syncthreads();
+        const float bmax = max_s[0];
+        if (bmax > 1e17f && isfinite(bmax)) {
+            WelfordState sc{0.f, 0.f, 0.f, bmax};
+            float inv = 1.f / bmax;
+            for (long long j = lo + tid; j < hi; j += 256)
+                welford_add(sc, float(x[base + j]) * inv);
+            s = sc;
+        }
+        WelfordState res = welford_block_reduce(s, scratch, anchor);
+        if (tid == 0) stats[row * splits + split] = res;
+    }
+'''
+
+
+@lru_cache(maxsize=64)
+def _wide_gn_apply_src(num_groups, eps, scale, shift, act, splits):
+    args = ''
+    pointers = 'in0_p,out0_p,reinterpret_cast<const WelfordState*>(in1_p)'
+    affine = ''
+    for name, value in [('scale', scale), ('shift', shift)]:
+        if value == 'tensor':
+            idx = 2 + (name == 'shift' and scale == 'tensor')
+            args += f',const in{idx}_type* {name}'
+            pointers += f',in{idx}_p'
+            affine += f'float {name}_value=float({name}[c]);'
+        else:
+            affine += f'float {name}_value={float(value):.9e}f;'
+    apply_op = 'value = value * scale_value + shift_value;'
+    if act == 'silu':
+        apply_op += 'value = float(out0_type(value)); value = value / (1.f + expf(-value));'
+    apply_scalar = f'float value=((raw-eff_anchor)*inv_scale-mean)*inverse; {affine} {apply_op}'
+    vec_body = '\n'.join([
+        f'{{ float value=((v.{c}-eff_anchor)*inv_scale-mean)*inverse; float scale_value=ws; float shift_value=bs; {apply_op} out.{c}=value; }}'
+        for c in ('x', 'y', 'z', 'w')
+    ])
+    w_load = 'float ws = float(scale[c]);' if scale == 'tensor' else f'float ws = {float(scale):.9e}f;'
+    b_load = 'float bs = float(shift[c]);' if shift == 'tensor' else f'float bs = {float(shift):.9e}f;'
+    kernel = f'''
+    __global__ __launch_bounds__(256)
+    static void hip_wide_gn_apply(const in0_type* __restrict__ x, out0_type* __restrict__ y,
+            const WelfordState* __restrict__ stats{args},
+            long long width, long long spatial, long long channels, int splits) {{
+        const long long row = blockIdx.x;
+        const int split = blockIdx.y;
+        const long long base = row * width;
+        const long long chunk = (((width + splits - 1) / splits) + 3) & ~3LL;
+        const long long lo = (long long)split * chunk;
+        const long long hi = lo + chunk < width ? lo + chunk : width;
+        if (lo >= hi) return;
+        const int tid = threadIdx.x;
+        __shared__ float sh_mean, sh_inv, sh_inv_scale, sh_eff_anchor;
+        if (tid < warpSize) {{
+            const float raw0 = float(x[base]);
+            const float anchor = (isfinite(raw0) && fabsf(raw0) <= 1e17f) ? raw0 : 0.f;
+            WelfordState s{{0.f, 0.f, 0.f, 1.f}};
+            for (int k = tid; k < splits; k += warpSize)
+                s = welford_merge(s, stats[row * splits + k], anchor);
+            for (int off = warpSize / 2; off > 0; off >>= 1) {{
+                WelfordState o;
+                o.cnt = __shfl_down(s.cnt, off, warpSize);
+                o.mean = __shfl_down(s.mean, off, warpSize);
+                o.m2 = __shfl_down(s.m2, off, warpSize);
+                o.scale = __shfl_down(s.scale, off, warpSize);
+                s = welford_merge(s, o, anchor);
+            }}
+            if (tid == 0) {{
+                float S = s.scale;
+                float var = s.m2 / s.cnt;
+                sh_mean = s.mean;
+                sh_inv_scale = (S == 1.f) ? 1.f : (1.f / S);
+                sh_eff_anchor = (S == 1.f) ? anchor : 0.f;
+                sh_inv = rsqrtf(var + (S == 1.f ? {eps:.9e}f : ({eps:.9e}f / S) / S));
+            }}
+        }}
+        __syncthreads();
+        const float mean = sh_mean, inverse = sh_inv, inv_scale = sh_inv_scale, eff_anchor = sh_eff_anchor;
+        const bool vec4 = (sizeof(in0_type) == 4 && sizeof(out0_type) == 4)
+                          && ((reinterpret_cast<uintptr_t>(x + base) | reinterpret_cast<uintptr_t>(y + base)) & 15) == 0
+                          && ((lo & 3) == 0) && ((hi & 3) == 0) && ((spatial & 3) == 0);
+        if (vec4) {{
+            const float4* __restrict__ xp4 = reinterpret_cast<const float4*>(x + base);
+            float4* __restrict__ yp4 = reinterpret_cast<float4*>(y + base);
+            const unsigned p_lo = (unsigned)(lo >> 2), p_hi = (unsigned)(hi >> 2);
+            const unsigned sp4 = (unsigned)(spatial >> 2), ch_u = (unsigned)channels;
+            const unsigned base_sp = (unsigned)((base >> 2) / sp4);
+            for (unsigned p = p_lo + tid; p < p_hi; p += 256) {{
+                unsigned c = (base_sp + (p / sp4)) % ch_u;
+                {w_load}
+                {b_load}
+                float4 v = xp4[p];
+                float4 out;
+                {vec_body}
+                yp4[p] = out;
+            }}
+        }} else {{
+            for (long long j = lo + tid; j < hi; j += 256) {{
+                long long c = (base + j) / spatial % channels;
+                float raw = float(x[base + j]);
+                {apply_scalar}
+                y[base + j] = out0_type(value);
+            }}
+        }}
+    }}
+    '''
+    body = f'''
+        long long spatial = 1;
+        for (int d = 2; d < in0->shape.size(); d++) spatial *= in0->shape[d];
+        long long channels = in0->shape[1], width = channels / {num_groups} * spatial;
+        long long rows = in0->shape[0] * {num_groups};
+        if (rows) {{
+            dim3 grid((unsigned)rows, {splits});
+            hip_wide_gn_apply<<<grid, 256>>>({pointers}, width, spatial, channels, {splits});
+            CHECK(hipGetLastError() == hipSuccess);
+        }}
+    '''
+    return kernel + body
+
+
+def _wide_group_norm_stats(x, num_groups):
+    rows = x.shape[0] * num_groups
+    src = f'''
+        long long spatial = 1;
+        for (int d = 2; d < in0->shape.size(); d++) spatial *= in0->shape[d];
+        long long channels = in0->shape[1], width = channels / {num_groups} * spatial;
+        long long rows = in0->shape[0] * {num_groups};
+        if (rows) {{
+            dim3 grid((unsigned)rows, {_WIDE_GN_SPLITS});
+            hip_wide_gn_stats<<<grid, 256>>>(in0_p, reinterpret_cast<WelfordState*>(out0_p), width, {_WIDE_GN_SPLITS});
+            CHECK(hipGetLastError() == hipSuccess);
+        }}
+    '''
+    return _stop_grad_outputs(jt.code((rows, _WIDE_GN_SPLITS, 4), 'float32', [x],
+        cuda_header=_WIDE_GN_HEADER, cuda_src=src))
+
+
+def _wide_group_norm(x, num_groups, weight, bias, eps, act, stats):
+    inputs = [x, stats]
+    spec = []
+    for value in (weight, bias):
+        if isinstance(value, jt.Var):
+            spec.append('tensor'); inputs.append(value)
+        else:
+            spec.append(float(value))
+    return _stop_grad_outputs(jt.code(x.shape, x.dtype, inputs,
+        cuda_header=_WIDE_GN_HEADER,
+        cuda_src=_wide_gn_apply_src(num_groups, float(eps), *spec, act, _WIDE_GN_SPLITS)))
+
+
 def group_norm(x,num_groups,weight=1,bias=0,eps=1e-5):
     if not supports_group_norm(x,num_groups,weight,bias,eps):return None
+    if _wide_group_norm_eligible(x,num_groups,weight,bias,eps):
+        stats=_wide_group_norm_stats(x,num_groups)
+        def build_wide(act):
+            if act not in ('','silu'):return None
+            return _wide_group_norm(x,num_groups,weight,bias,eps,act,stats)
+        y=build_wide('')
+        stamps=_operand_stamps(x,weight,bias)
+        def activate_wide(act):
+            if (not jt.flags.amp_reg and not _output_requires_grad(x,weight,bias)
+                    and _operand_stamps(x,weight,bias)==stamps):
+                return build_wide(act)
+            return None
+        offer_activation(y,activate_wide)
+        return y
     def build(act):
         if act not in ('','silu'):return None
         return _normalize(x,weight,bias,eps,'group',num_groups,act)

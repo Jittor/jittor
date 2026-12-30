@@ -959,7 +959,7 @@ __device__ __forceinline__ void jt_fa2_store_warp_out(
     }
 }
 
-template <typename T, int D, bool CAUSAL>
+template <typename T, int D, bool CAUSAL, bool SPLIT_LSE = false>
 __global__ __launch_bounds__(128, 3) static void jt_fa2_bwd_dq_kernel(
         const T* __restrict__ Q, const T* __restrict__ K, const T* __restrict__ V,
         const T* __restrict__ dO, const float* __restrict__ LSE, const float* __restrict__ Delta,
@@ -993,7 +993,7 @@ __global__ __launch_bounds__(128, 3) static void jt_fa2_bwd_dq_kernel(
     const T* v_ptr = V + b * v_sb + hkv * v_sh;
     const T* do_ptr = dO + b * do_sb + hq * do_sh;
     T* dq_ptr = dQ + b * dq_sb + hq * dq_sh;
-    const float* lse_ptr = LSE + (int64_t)bh * Sq;
+    const float* lse_ptr = LSE + (int64_t)bh * Sq * (SPLIT_LSE ? 2 : 1);
     const float* delta_ptr = Delta + (int64_t)bh * Sq;
 
     extern __shared__ __align__(16) char smem_raw[];
@@ -1015,8 +1015,18 @@ __global__ __launch_bounds__(128, 3) static void jt_fa2_bwd_dq_kernel(
 
     int gr0 = m_start + warp_row + g;
     int gr1 = gr0 + 8;
-    float lse0_log2 = ((gr0 < Sq) ? lse_ptr[gr0] : 0.0f) * LOG2E;
-    float lse1_log2 = ((gr1 < Sq) ? lse_ptr[gr1] : 0.0f) * LOG2E;
+    float lse0_log2, lse1_log2, corr0_log2 = 0.0f, corr1_log2 = 0.0f;
+    if (SPLIT_LSE) {
+        lse0_log2 = (gr0 < Sq) ? lse_ptr[(int64_t)gr0 * 2] : 0.0f;
+        corr0_log2 = (gr0 < Sq) ? lse_ptr[(int64_t)gr0 * 2 + 1] : 0.0f;
+        lse1_log2 = (gr1 < Sq) ? lse_ptr[(int64_t)gr1 * 2] : 0.0f;
+        corr1_log2 = (gr1 < Sq) ? lse_ptr[(int64_t)gr1 * 2 + 1] : 0.0f;
+        if (!(lse0_log2 > -INFINITY)) { lse0_log2 = 0.0f; corr0_log2 = INFINITY; }
+        if (!(lse1_log2 > -INFINITY)) { lse1_log2 = 0.0f; corr1_log2 = INFINITY; }
+    } else {
+        lse0_log2 = ((gr0 < Sq) ? lse_ptr[gr0] : 0.0f) * LOG2E;
+        lse1_log2 = ((gr1 < Sq) ? lse_ptr[gr1] : 0.0f) * LOG2E;
+    }
     float delta0 = (gr0 < Sq) ? delta_ptr[gr0] : 0.0f;
     float delta1 = (gr1 < Sq) ? delta_ptr[gr1] : 0.0f;
     float scale_log2 = scale * LOG2E;
@@ -1087,18 +1097,18 @@ __global__ __launch_bounds__(128, 3) static void jt_fa2_bwd_dq_kernel(
                 bool m01 = (c1 < Skv) && (!CAUSAL || c1 <= gr0 + causal_shift);
                 bool m10 = (c0 < Skv) && (!CAUSAL || c0 <= gr1 + causal_shift);
                 bool m11 = (c1 < Skv) && (!CAUSAL || c1 <= gr1 + causal_shift);
-                p_val[n][0] = m00 ? jt_fa2_ex2_fast(fmaf(s_acc[n][0], scale_log2, -lse0_log2)) : 0.0f;
-                p_val[n][1] = m01 ? jt_fa2_ex2_fast(fmaf(s_acc[n][1], scale_log2, -lse0_log2)) : 0.0f;
-                p_val[n][2] = m10 ? jt_fa2_ex2_fast(fmaf(s_acc[n][2], scale_log2, -lse1_log2)) : 0.0f;
-                p_val[n][3] = m11 ? jt_fa2_ex2_fast(fmaf(s_acc[n][3], scale_log2, -lse1_log2)) : 0.0f;
+                p_val[n][0] = m00 ? jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(s_acc[n][0], scale), lse0_log2), LOG2E), corr0_log2) : fmaf(s_acc[n][0], scale_log2, -lse0_log2)) : 0.0f;
+                p_val[n][1] = m01 ? jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(s_acc[n][1], scale), lse0_log2), LOG2E), corr0_log2) : fmaf(s_acc[n][1], scale_log2, -lse0_log2)) : 0.0f;
+                p_val[n][2] = m10 ? jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(s_acc[n][2], scale), lse1_log2), LOG2E), corr1_log2) : fmaf(s_acc[n][2], scale_log2, -lse1_log2)) : 0.0f;
+                p_val[n][3] = m11 ? jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(s_acc[n][3], scale), lse1_log2), LOG2E), corr1_log2) : fmaf(s_acc[n][3], scale_log2, -lse1_log2)) : 0.0f;
             }
         } else {
             #pragma unroll
             for (int n = 0; n < BN / 8; ++n) {
-                p_val[n][0] = jt_fa2_ex2_fast(fmaf(s_acc[n][0], scale_log2, -lse0_log2));
-                p_val[n][1] = jt_fa2_ex2_fast(fmaf(s_acc[n][1], scale_log2, -lse0_log2));
-                p_val[n][2] = jt_fa2_ex2_fast(fmaf(s_acc[n][2], scale_log2, -lse1_log2));
-                p_val[n][3] = jt_fa2_ex2_fast(fmaf(s_acc[n][3], scale_log2, -lse1_log2));
+                p_val[n][0] = jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(s_acc[n][0], scale), lse0_log2), LOG2E), corr0_log2) : fmaf(s_acc[n][0], scale_log2, -lse0_log2));
+                p_val[n][1] = jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(s_acc[n][1], scale), lse0_log2), LOG2E), corr0_log2) : fmaf(s_acc[n][1], scale_log2, -lse0_log2));
+                p_val[n][2] = jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(s_acc[n][2], scale), lse1_log2), LOG2E), corr1_log2) : fmaf(s_acc[n][2], scale_log2, -lse1_log2));
+                p_val[n][3] = jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(s_acc[n][3], scale), lse1_log2), LOG2E), corr1_log2) : fmaf(s_acc[n][3], scale_log2, -lse1_log2));
             }
         }
 
@@ -1150,7 +1160,7 @@ __global__ __launch_bounds__(128, 3) static void jt_fa2_bwd_dq_kernel(
     jt_fa2_store_warp_out<T, D>(sK0, dq_ptr, dq_ss, dq_acc, scale, warp_row, m_start, Sq, lane);
 }
 
-template <typename T, int D, bool CAUSAL>
+template <typename T, int D, bool CAUSAL, bool SPLIT_LSE = false>
 __global__ __launch_bounds__(128, 3) static void jt_fa2_bwd_dkv_kernel(
         const T* __restrict__ Q, const T* __restrict__ K, const T* __restrict__ V,
         const T* __restrict__ dO, const float* __restrict__ LSE, const float* __restrict__ Delta,
@@ -1191,6 +1201,7 @@ __global__ __launch_bounds__(128, 3) static void jt_fa2_bwd_dkv_kernel(
     T* sO1 = sQ1 + BM * D;
     float* sLse = reinterpret_cast<float*>(sO1 + BM * D);
     float* sDelta = sLse + BM;
+    float* sLseCorr = sDelta + BM;
 
     jt_fa2_load_tile_async<T, BN, D>(sQ0, k_ptr, k_ss, n_start, Skv);
     jt_fa2_load_tile_async<T, BN, D>(sO0, v_ptr, v_ss, n_start, Skv);
@@ -1229,7 +1240,7 @@ __global__ __launch_bounds__(128, 3) static void jt_fa2_bwd_dkv_kernel(
         int bhq = b * Hq + hq;
         const T* q_ptr = Q + b * q_sb + hq * q_sh;
         const T* do_ptr = dO + b * do_sb + hq * do_sh;
-        const float* lse_ptr = LSE + (int64_t)bhq * Sq;
+        const float* lse_ptr = LSE + (int64_t)bhq * Sq * (SPLIT_LSE ? 2 : 1);
         const float* delta_ptr = Delta + (int64_t)bhq * Sq;
 
         if (start_m_tile < num_m_tiles) {
@@ -1256,7 +1267,15 @@ __global__ __launch_bounds__(128, 3) static void jt_fa2_bwd_dkv_kernel(
             }
             if (threadIdx.x < BM) {
                 int gm = m_start + threadIdx.x;
-                sLse[threadIdx.x] = (gm < Sq) ? (lse_ptr[gm] * LOG2E) : 0.0f;
+                if (SPLIT_LSE) {
+                    float mv = (gm < Sq) ? lse_ptr[(int64_t)gm * 2] : 0.0f;
+                    float cv = (gm < Sq) ? lse_ptr[(int64_t)gm * 2 + 1] : 0.0f;
+                    if (!(mv > -INFINITY)) { mv = 0.0f; cv = INFINITY; }
+                    sLse[threadIdx.x] = mv;
+                    sLseCorr[threadIdx.x] = cv;
+                } else {
+                    sLse[threadIdx.x] = (gm < Sq) ? (lse_ptr[gm] * LOG2E) : 0.0f;
+                }
                 sDelta[threadIdx.x] = (gm < Sq) ? delta_ptr[gm] : 0.0f;
             }
             __syncthreads();
@@ -1289,16 +1308,18 @@ __global__ __launch_bounds__(128, 3) static void jt_fa2_bwd_dkv_kernel(
                     int lm10 = i1 * 8 + t * 2, lm11 = lm10 + 1;
                     float l00 = sLse[lm00], l01 = sLse[lm01];
                     float l10 = sLse[lm10], l11 = sLse[lm11];
+                    float c00 = SPLIT_LSE ? sLseCorr[lm00] : 0.0f, c01 = SPLIT_LSE ? sLseCorr[lm01] : 0.0f;
+                    float c10 = SPLIT_LSE ? sLseCorr[lm10] : 0.0f, c11 = SPLIT_LSE ? sLseCorr[lm11] : 0.0f;
                     int gm00 = m_start + lm00, gm01 = m_start + lm01;
                     int gm10 = m_start + lm10, gm11 = m_start + lm11;
-                    float p00 = ((gm00 < Sq) && (gn0 < Skv) && (!CAUSAL || gn0 <= gm00 + causal_shift)) ? jt_fa2_ex2_fast(fmaf(st_acc[i0][0], scale_log2, -l00)) : 0.0f;
-                    float p01 = ((gm01 < Sq) && (gn0 < Skv) && (!CAUSAL || gn0 <= gm01 + causal_shift)) ? jt_fa2_ex2_fast(fmaf(st_acc[i0][1], scale_log2, -l01)) : 0.0f;
-                    float p02 = ((gm00 < Sq) && (gn1 < Skv) && (!CAUSAL || gn1 <= gm00 + causal_shift)) ? jt_fa2_ex2_fast(fmaf(st_acc[i0][2], scale_log2, -l00)) : 0.0f;
-                    float p03 = ((gm01 < Sq) && (gn1 < Skv) && (!CAUSAL || gn1 <= gm01 + causal_shift)) ? jt_fa2_ex2_fast(fmaf(st_acc[i0][3], scale_log2, -l01)) : 0.0f;
-                    float p10 = ((gm10 < Sq) && (gn0 < Skv) && (!CAUSAL || gn0 <= gm10 + causal_shift)) ? jt_fa2_ex2_fast(fmaf(st_acc[i1][0], scale_log2, -l10)) : 0.0f;
-                    float p11 = ((gm11 < Sq) && (gn0 < Skv) && (!CAUSAL || gn0 <= gm11 + causal_shift)) ? jt_fa2_ex2_fast(fmaf(st_acc[i1][1], scale_log2, -l11)) : 0.0f;
-                    float p12 = ((gm10 < Sq) && (gn1 < Skv) && (!CAUSAL || gn1 <= gm10 + causal_shift)) ? jt_fa2_ex2_fast(fmaf(st_acc[i1][2], scale_log2, -l10)) : 0.0f;
-                    float p13 = ((gm11 < Sq) && (gn1 < Skv) && (!CAUSAL || gn1 <= gm11 + causal_shift)) ? jt_fa2_ex2_fast(fmaf(st_acc[i1][3], scale_log2, -l11)) : 0.0f;
+                    float p00 = ((gm00 < Sq) && (gn0 < Skv) && (!CAUSAL || gn0 <= gm00 + causal_shift)) ? jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(st_acc[i0][0], scale), l00), LOG2E), c00) : fmaf(st_acc[i0][0], scale_log2, -l00)) : 0.0f;
+                    float p01 = ((gm01 < Sq) && (gn0 < Skv) && (!CAUSAL || gn0 <= gm01 + causal_shift)) ? jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(st_acc[i0][1], scale), l01), LOG2E), c01) : fmaf(st_acc[i0][1], scale_log2, -l01)) : 0.0f;
+                    float p02 = ((gm00 < Sq) && (gn1 < Skv) && (!CAUSAL || gn1 <= gm00 + causal_shift)) ? jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(st_acc[i0][2], scale), l00), LOG2E), c00) : fmaf(st_acc[i0][2], scale_log2, -l00)) : 0.0f;
+                    float p03 = ((gm01 < Sq) && (gn1 < Skv) && (!CAUSAL || gn1 <= gm01 + causal_shift)) ? jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(st_acc[i0][3], scale), l01), LOG2E), c01) : fmaf(st_acc[i0][3], scale_log2, -l01)) : 0.0f;
+                    float p10 = ((gm10 < Sq) && (gn0 < Skv) && (!CAUSAL || gn0 <= gm10 + causal_shift)) ? jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(st_acc[i1][0], scale), l10), LOG2E), c10) : fmaf(st_acc[i1][0], scale_log2, -l10)) : 0.0f;
+                    float p11 = ((gm11 < Sq) && (gn0 < Skv) && (!CAUSAL || gn0 <= gm11 + causal_shift)) ? jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(st_acc[i1][1], scale), l11), LOG2E), c11) : fmaf(st_acc[i1][1], scale_log2, -l11)) : 0.0f;
+                    float p12 = ((gm10 < Sq) && (gn1 < Skv) && (!CAUSAL || gn1 <= gm10 + causal_shift)) ? jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(st_acc[i1][2], scale), l10), LOG2E), c10) : fmaf(st_acc[i1][2], scale_log2, -l10)) : 0.0f;
+                    float p13 = ((gm11 < Sq) && (gn1 < Skv) && (!CAUSAL || gn1 <= gm11 + causal_shift)) ? jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(st_acc[i1][3], scale), l11), LOG2E), c11) : fmaf(st_acc[i1][3], scale_log2, -l11)) : 0.0f;
                     pt_reg[m2][0] = jt_fa2_pack2<T>(p00, p01);
                     pt_reg[m2][1] = jt_fa2_pack2<T>(p02, p03);
                     pt_reg[m2][2] = jt_fa2_pack2<T>(p10, p11);
@@ -1314,14 +1335,16 @@ __global__ __launch_bounds__(128, 3) static void jt_fa2_bwd_dkv_kernel(
                     int lm10 = i1 * 8 + t * 2, lm11 = lm10 + 1;
                     float l00 = sLse[lm00], l01 = sLse[lm01];
                     float l10 = sLse[lm10], l11 = sLse[lm11];
-                    float p00 = jt_fa2_ex2_fast(fmaf(st_acc[i0][0], scale_log2, -l00));
-                    float p01 = jt_fa2_ex2_fast(fmaf(st_acc[i0][1], scale_log2, -l01));
-                    float p02 = jt_fa2_ex2_fast(fmaf(st_acc[i0][2], scale_log2, -l00));
-                    float p03 = jt_fa2_ex2_fast(fmaf(st_acc[i0][3], scale_log2, -l01));
-                    float p10 = jt_fa2_ex2_fast(fmaf(st_acc[i1][0], scale_log2, -l10));
-                    float p11 = jt_fa2_ex2_fast(fmaf(st_acc[i1][1], scale_log2, -l11));
-                    float p12 = jt_fa2_ex2_fast(fmaf(st_acc[i1][2], scale_log2, -l10));
-                    float p13 = jt_fa2_ex2_fast(fmaf(st_acc[i1][3], scale_log2, -l11));
+                    float c00 = SPLIT_LSE ? sLseCorr[lm00] : 0.0f, c01 = SPLIT_LSE ? sLseCorr[lm01] : 0.0f;
+                    float c10 = SPLIT_LSE ? sLseCorr[lm10] : 0.0f, c11 = SPLIT_LSE ? sLseCorr[lm11] : 0.0f;
+                    float p00 = jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(st_acc[i0][0], scale), l00), LOG2E), c00) : fmaf(st_acc[i0][0], scale_log2, -l00));
+                    float p01 = jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(st_acc[i0][1], scale), l01), LOG2E), c01) : fmaf(st_acc[i0][1], scale_log2, -l01));
+                    float p02 = jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(st_acc[i0][2], scale), l00), LOG2E), c00) : fmaf(st_acc[i0][2], scale_log2, -l00));
+                    float p03 = jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(st_acc[i0][3], scale), l01), LOG2E), c01) : fmaf(st_acc[i0][3], scale_log2, -l01));
+                    float p10 = jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(st_acc[i1][0], scale), l10), LOG2E), c10) : fmaf(st_acc[i1][0], scale_log2, -l10));
+                    float p11 = jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(st_acc[i1][1], scale), l11), LOG2E), c11) : fmaf(st_acc[i1][1], scale_log2, -l11));
+                    float p12 = jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(st_acc[i1][2], scale), l10), LOG2E), c10) : fmaf(st_acc[i1][2], scale_log2, -l10));
+                    float p13 = jt_fa2_ex2_fast(SPLIT_LSE ? __fsub_rn(__fmul_rn(__fsub_rn(__fmul_rn(st_acc[i1][3], scale), l11), LOG2E), c11) : fmaf(st_acc[i1][3], scale_log2, -l11));
                     pt_reg[m2][0] = jt_fa2_pack2<T>(p00, p01);
                     pt_reg[m2][1] = jt_fa2_pack2<T>(p02, p03);
                     pt_reg[m2][2] = jt_fa2_pack2<T>(p10, p11);
@@ -1434,7 +1457,40 @@ def _fa2_ampere_ada_available(dev_id=None):
     return 80 <= arch < 90
 
 
+def _guard_training_determinism():
+    if _STATE_CAP_ACTIVE():
+        sc = _STEP_CAPTURE_MOD[0]
+        if sc is None:
+            from jittor._runtime import step_capture as sc
+            _STEP_CAPTURE_MOD[0] = sc
+        if sc.tracing():
+            sc.guard(jt.core.backend_deterministic_algorithms_enabled)
+
+
+def _native_fa2_bf16_d64_train_supported(
+        d, is_bf16, dev, b, h, sq, hk, skv, scale_f, *,
+        bias=None, layout=0, has_cudnn=True):
+    """Return True when native SM80+ BF16 D=64 FA2 handles both forward and backward."""
+    if (d != 64 or bias is not None or not is_bf16
+            or (layout & (_PACKED_QKV | _PACKED_KV | _DENSE_OUTPUT))):
+        return False
+    if not math.isfinite(scale_f) or abs(scale_f) * 1.4426950408889634 > 3.4028234663852886e38:
+        return False
+    if b <= 0 or h <= 0 or hk <= 0 or (h % hk) != 0 or sq <= 0 or skv <= 1:
+        return False
+    arch_ok = _fa2_ampere_ada_available(dev) if has_cudnn else _fa2_sm80_available(dev)
+    if not arch_ok:
+        return False
+    q_blocks = (sq + 63) // 64
+    return (q_blocks <= 65535 and (skv + 63) // 64 <= 65535
+            and b * h * q_blocks <= 0x7fffffff
+            and b * h * sq <= 0x7fffffff
+            and b * h * sq * 64 < (1 << 30)
+            and b * hk * skv * 64 < (1 << 30))
+
+
 _FA2_WIDE_FWD_STATS = [None]
+_FA2_D64_FWD_STATS = [None]
 _FA2_EAGER_FWD = [None]
 _FA2_PLAIN_TYPE = [None]
 _FA2_D128_BWD = [None]
@@ -1602,7 +1658,7 @@ def _fa2_d128_bwd_supported(query, key, value, bias, layout):
 
 
 @functools.lru_cache(maxsize=64)
-def _fa2_unpacked_bwd_source(scale, causal, layout, head_dim, do_seq=None):
+def _fa2_unpacked_bwd_source(scale, causal, layout, head_dim, do_seq=None, split_lse=False):
     q_seq = bool(layout & _Q)
     k_seq = bool(layout & _K)
     v_seq = bool(layout & _V)
@@ -1644,9 +1700,10 @@ if (pre_blocks > 0) {{
         q_sb, q_sh, q_ss, do_sb, do_sh, do_ss);
     int m_tiles = (Sq + 63) / 64;
     int n_tiles = (Skv + 63) / 64;
+    constexpr bool SPLIT_LSE_VAL = {'true' if split_lse else 'false'};
     size_t smem_dq = (size_t)(4 * 64 * D_VAL * sizeof(in0_type));
-    size_t smem_dkv = smem_dq + 128 * sizeof(float);
-    jt_fa2_bwd_dkv_kernel<in0_type, D_VAL, CAUSAL_VAL><<<dim3(B * Hkv, n_tiles), 128, smem_dkv>>>(
+    size_t smem_dkv = smem_dq + (SPLIT_LSE_VAL ? 192 : 128) * sizeof(float);
+    jt_fa2_bwd_dkv_kernel<in0_type, D_VAL, CAUSAL_VAL, SPLIT_LSE_VAL><<<dim3(B * Hkv, n_tiles), 128, smem_dkv>>>(
         in0_p, in1_p, in2_p, in4_p, in5_p, out3_p, out1_p, out2_p,
         B, Hq, Hkv, Sq, Skv,
         q_sb, q_sh, q_ss,
@@ -1656,7 +1713,7 @@ if (pre_blocks > 0) {{
         k_sb, k_sh, k_ss,
         v_sb, v_sh, v_ss,
         scale_val);
-    jt_fa2_bwd_dq_kernel<in0_type, D_VAL, CAUSAL_VAL><<<dim3(B * Hq, m_tiles), 128, smem_dq>>>(
+    jt_fa2_bwd_dq_kernel<in0_type, D_VAL, CAUSAL_VAL, SPLIT_LSE_VAL><<<dim3(B * Hq, m_tiles), 128, smem_dq>>>(
         in0_p, in1_p, in2_p, in4_p, in5_p, out3_p, out0_p,
         B, Hq, Hkv, Sq, Skv,
         q_sb, q_sh, q_ss,
@@ -1683,7 +1740,7 @@ def _fa2_unpacked_backward(query, key, value, out, grad_out, stats, scale, causa
         [query.dtype, key.dtype, value.dtype, "float32"],
         [query, key, value, out, grad_out, stats],
         cuda_header=_FA2_BWD_HEADER,
-        cuda_src=_fa2_unpacked_bwd_source(scale, bool(causal), int(layout), d, do_seq=do_seq),
+        cuda_src=_fa2_unpacked_bwd_source(scale, bool(causal), int(layout), d, do_seq=do_seq, split_lse=(len(stats.shape) == 4 and int(stats.shape[3]) == 2)),
     )
     return dq, dk, dv
 
@@ -1724,19 +1781,24 @@ def _input_guards(query, key, value):
 
 
 def _saved_physical_input(saved, guard):
+    var_id, storage, version = saved._saved_storage_version()
+    if version == guard[1]:
+        return saved
     holder = guard[0]()
     if holder is not None and holder.var_ptr != saved.var_ptr:
         # assign() increments the old version even when it just replaces the
         # holder. Only that single increment on disjoint storage is benign.
-        _, storage, version = saved._saved_storage_version()
         if (version == guard[1] + 1 and storage != holder._saved_storage_version()[1]
                 and saved.is_finished):
             return saved._storage_data_alias()
-    return saved
+    raise RuntimeError(
+        f"one of the variables needed for gradient computation has been modified by an inplace operation; "
+        f"saved Var {var_id} read by _CudnnAttention"
+    )
 
 
 class _CudnnAttention(jt.Function):
-    """Fused attention that saves one float per query row for its backward."""
+    """Fused attention saving per-row softmax stats (natural LSE or D=64 split (m_natural, log2_lsum)) for backward."""
 
     # One-shot Function context: skip Module.__init__ dict allocations.
     def __init__(self):
@@ -1755,14 +1817,27 @@ class _CudnnAttention(jt.Function):
             q_seq = bool(layout & _Q)
             k_seq = bool(layout & _K)
             v_seq = bool(layout & _V)
+            dev = getattr(q_phys, "device_id", -1)
+            has_cudnn = _library() is not None
             bwd_d128_ok = (
-                d == 128 and _fa2_ampere_ada_available(getattr(q_phys, "device_id", -1))
+                d == 128 and _fa2_ampere_ada_available(dev)
                 and sq > 0 and skv > 0
                 and (skv + 63) // 64 <= 65535
                 and b * h <= 0x7fffffff
                 and (max(sq, skv) + 15) // 16 <= 0x7fffffff
             )
-            if (is_bf16 and bwd_d128_ok
+            self._bwd_fast_d64 = None
+            if (d == 64 and _native_fa2_bf16_d64_train_supported(
+                    d, is_bf16, dev, b, h, sq, hk, skv, scale,
+                    layout=layout, has_cudnn=has_cudnn)):
+                fn = _FA2_D64_FWD_STATS[0]
+                if fn is None:
+                    from .flash_attention_cuda import _bf16_mma_fa2_d64_forward_with_stats as fn
+                    _FA2_D64_FWD_STATS[0] = fn
+                out, stats = fn(q_phys, k_phys, v_phys, scale, causal, q_seq, k_seq, v_seq)
+                self._bwd_fast_d128 = None
+                self._bwd_fast_d64 = (b, h, sq, hk, skv, q_seq, k_seq, v_seq)
+            elif (is_bf16 and bwd_d128_ok
                     and sq >= 128 and skv >= 128 and b * h * ((sq + 31) // 32) >= 96
                     and b * h * ((sq + 31) // 32) <= 0x7fffffff
                     and b * h * sq * 128 < (1 << 30) and b * hk * skv * 128 < (1 << 30)):
@@ -1802,7 +1877,9 @@ class _CudnnAttention(jt.Function):
             return out._storage_permute(_TRANSPOSE_0213) if q_seq else out
 
         self._fast_3arg = False
+        self._saved_phys_guards = False
         self._bwd_fast_d128 = None
+        self._bwd_fast_d64 = None
         self.scale, self.causal, self.layout = scale, causal, layout
         if layout & _PACKED_QKV:
             query = _align16_contiguous(query)
@@ -1830,43 +1907,61 @@ class _CudnnAttention(jt.Function):
         value = _align16_contiguous(_to_physical_view(value, v_seq))
         out = None
         if (bias is None and not (layout & (_PACKED_QKV | _PACKED_KV | _DENSE_OUTPUT))
-                and _fast_dtype_name(query.dtype) == "bfloat16" and query.shape[3] == 128
-                and _fa2_ampere_ada_available(getattr(query, "device_id", -1))):
-            b, h, sq, d = _logical(query, q_seq)
-            _, hk, skv, _ = _logical(key, k_seq)
-            if (sq >= 128 and skv >= 128 and hk > 0 and (h % hk) == 0
-                    and (skv + 63) // 64 <= 65535
-                    and b * h * ((sq + 31) // 32) >= 96
-                    and b * h * ((sq + 31) // 32) <= 0x7fffffff
-                    and query.numel() < (1 << 30)
-                    and key.numel() < (1 << 30)
-                    and value.numel() < (1 << 30)):
-                efn = _FA2_EAGER_FWD[0]
-                if efn is None:
-                    from .fa2_bwd_cuda import (
-                        fa2_d128_eager_fwd_bf16 as efn,
-                        _plain_tensor_type as ptfn,
+                and _fast_dtype_name(query.dtype) == "bfloat16"):
+            d_q = query.shape[3]
+            if d_q == 64:
+                b, h, sq, d = _logical(query, q_seq)
+                _, hk, skv, _ = _logical(key, k_seq)
+                if _native_fa2_bf16_d64_train_supported(
+                        d, True, getattr(query, "device_id", -1), b, h, sq, hk, skv, float(scale),
+                        bias=bias, layout=layout, has_cudnn=(_library() is not None)):
+                    fn = _FA2_D64_FWD_STATS[0]
+                    if fn is None:
+                        from .flash_attention_cuda import _bf16_mma_fa2_d64_forward_with_stats as fn
+                        _FA2_D64_FWD_STATS[0] = fn
+                    out, stats = fn(query, key, value, scale, causal, q_seq, k_seq, v_seq)
+            elif d_q == 128 and _fa2_ampere_ada_available(getattr(query, "device_id", -1)):
+                b, h, sq, d = _logical(query, q_seq)
+                _, hk, skv, _ = _logical(key, k_seq)
+                if (sq >= 128 and skv >= 128 and hk > 0 and (h % hk) == 0
+                        and (skv + 63) // 64 <= 65535
+                        and b * h * ((sq + 31) // 32) >= 96
+                        and b * h * ((sq + 31) // 32) <= 0x7fffffff
+                        and query.numel() < (1 << 30)
+                        and key.numel() < (1 << 30)
+                        and value.numel() < (1 << 30)):
+                    efn = _FA2_EAGER_FWD[0]
+                    if efn is None:
+                        from .fa2_bwd_cuda import (
+                            fa2_d128_eager_fwd_bf16 as efn,
+                            _plain_tensor_type as ptfn,
+                        )
+                        _FA2_EAGER_FWD[0] = efn
+                        _FA2_PLAIN_TYPE[0] = ptfn
+                    eager_res = efn(
+                        query, key, value, scale, causal,
+                        q_seq, k_seq, v_seq, q_seq, True,
+                        _FA2_PLAIN_TYPE[0](query), (b, h, sq, hk, skv),
                     )
-                    _FA2_EAGER_FWD[0] = efn
-                    _FA2_PLAIN_TYPE[0] = ptfn
-                eager_res = efn(
-                    query, key, value, scale, causal,
-                    q_seq, k_seq, v_seq, q_seq, True,
-                    _FA2_PLAIN_TYPE[0](query), (b, h, sq, hk, skv),
-                )
-                if eager_res is not None:
-                    out, stats = eager_res
-                    out.start_grad()
-                    self.saved = (query, key, value, out, stats, bias, None, None, False)
-                    return out._storage_permute(_TRANSPOSE_0213) if q_seq else out
-                fn = _FA2_WIDE_FWD_STATS[0]
-                if fn is None:
-                    from .flash_attention_cuda import _bf16_mma_fa2_wide_forward_with_stats as fn
-                    _FA2_WIDE_FWD_STATS[0] = fn
-                out, stats = fn(query, key, value, scale, causal, q_seq, k_seq, v_seq)
+                    if eager_res is not None:
+                        out, stats = eager_res
+                        out.start_grad()
+                        self._physical_versions = _input_guards(query, key, value)
+                        self._saved_phys_guards = True
+                        self.saved = (query._alias(), key._alias(), value._alias(), out, stats, bias, None, None, False)
+                        return out._storage_permute(_TRANSPOSE_0213) if q_seq else out
+                    fn = _FA2_WIDE_FWD_STATS[0]
+                    if fn is None:
+                        from .flash_attention_cuda import _bf16_mma_fa2_wide_forward_with_stats as fn
+                        _FA2_WIDE_FWD_STATS[0] = fn
+                    out, stats = fn(query, key, value, scale, causal, q_seq, k_seq, v_seq)
         if out is None:
             out, stats = _forward(query, key, value, scale, causal, True, bias, layout, aligned=True)
-        self.saved = (query, key, value, out, stats, bias, None, None, False)
+        # Store physical-input guards in a dedicated slot so subclasses such as
+        # _CudnnRoundedAttention keep their logical-input _saved_versions intact.
+        self._physical_versions = _input_guards(query, key, value)
+        self._saved_phys_guards = True
+        self.saved = (query._alias(), key._alias(), value._alias(), out, stats, bias, None, None, False)
         return jt.ops.transpose(out, _TRANSPOSE_0213) if q_seq else out
 
     def grad(self, grad_out):
@@ -1875,6 +1970,11 @@ class _CudnnAttention(jt.Function):
             grad_out = grad_out.cast(query.dtype)
         if self._fast_3arg:
             guards = self._saved_versions
+            query = _saved_physical_input(query, guards[0])
+            key = _saved_physical_input(key, guards[1])
+            value = _saved_physical_input(value, guards[2])
+        elif getattr(self, '_saved_phys_guards', False):
+            guards = self._physical_versions
             query = _saved_physical_input(query, guards[0])
             key = _saved_physical_input(key, guards[1])
             value = _saved_physical_input(value, guards[2])
@@ -1894,6 +1994,29 @@ class _CudnnAttention(jt.Function):
             grad_query, grad_key, grad_value = fn(
                 query, key, value, out, go_phys, stats, self.scale, self.causal,
                 q_seq, k_seq, v_seq, do_seq, dims=(b, h, sq, hk, skv))
+            if q_seq:
+                grad_query = grad_query._storage_permute(_TRANSPOSE_0213)
+            if k_seq:
+                grad_key = grad_key._storage_permute(_TRANSPOSE_0213)
+            if v_seq:
+                grad_value = grad_value._storage_permute(_TRANSPOSE_0213)
+            return grad_query, grad_key, grad_value
+        fast_d64 = getattr(self, "_bwd_fast_d64", None)
+        if fast_d64 is not None:
+            b, h, sq, hk, skv, q_seq, k_seq, v_seq = fast_d64
+            if grad_out._storage_is_contiguous() and not grad_out._storage_offset():
+                go_phys, do_seq = grad_out, False
+            else:
+                go_phys, do_seq = _fast_training_phys_resolve(grad_out, (b, h, sq, 64), query.dtype)
+                if go_phys is None:
+                    go_phys, do_seq = _resolve_logical_grad_out(grad_out, b, h, sq, 64)
+            grad_query, grad_key, grad_value, _ = jt.code(
+                [query.shape, key.shape, value.shape, (b, h, sq)],
+                [query.dtype, key.dtype, value.dtype, "float32"],
+                [query, key, value, out, go_phys, stats],
+                cuda_header=_FA2_BWD_HEADER,
+                cuda_src=_fa2_unpacked_bwd_source(self.scale, bool(self.causal), int(self.layout), 64, do_seq=do_seq, split_lse=(len(stats.shape) == 4 and int(stats.shape[3]) == 2)),
+            )
             if q_seq:
                 grad_query = grad_query._storage_permute(_TRANSPOSE_0213)
             if k_seq:
@@ -2100,8 +2223,10 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
         if not reduced_precision:
             return None
     training = _output_requires_grad(query, key, value)
-    if training and jt.core.backend_deterministic_algorithms_enabled():
-        return None
+    if training:
+        _guard_training_determinism()
+        if jt.core.backend_deterministic_algorithms_enabled():
+            return None
     if attn_mask is not None:
         if _output_requires_grad(attn_mask):
             return None
@@ -2119,14 +2244,21 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
         out = split_kv_attention(query, key, value, attn_mask, split_scale)
         if out is not None:
             return out
+    scale = float(scale) if scale is not None else float(query_shape[3]) ** -0.5
     library = _library()
-    if library is None:
+    native_fa2_train = (
+        training and attn_mask is None and not reduced_precision
+        and _native_fa2_bf16_d64_train_supported(
+            int(query_shape[3]), dtype == "bfloat16", getattr(query, "device_id", -1),
+            int(query_shape[0]), heads, int(query_shape[2]), key_heads, int(key_shape[2]),
+            scale, has_cudnn=(library is not None))
+    )
+    if library is None and not native_fa2_train:
         return None
-    io_bias = attn_mask is not None and _bias_uses_io_dtype(library)
+    io_bias = (library is not None) and attn_mask is not None and _bias_uses_io_dtype(library)
     if io_bias and _jittor_dtype_name(attn_mask.dtype) not in ("bool", dtype):
         # The public mask may carry more precision than Q/K/V.
         return None
-    scale = float(scale) if scale is not None else float(query_shape[3]) ** -0.5
     if (optimize_inference and not training and attn_mask is None and not is_causal
             and dtype == "bfloat16" and min(query_shape[2], key_shape[2]) >= 256
             and jt.flags.keep_graph == 2):
@@ -2198,7 +2330,7 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
             if tracing() and _supported(query, key, scale, is_causal, False, layout=tuned_layout):
                 return logical(_forward(query, key, value, scale, bool(is_causal), False,
                                         layout=tuned_layout)[0])
-        if not _supported(query, key, scale, is_causal, training, layout=layout):
+        if not native_fa2_train and not _supported(query, key, scale, is_causal, training, layout=layout):
             if layout & _PACKED_KV or used_pending:
                 query, q_seq = _physical(orig_query)
                 key, k_seq = _physical(orig_key)
@@ -2209,7 +2341,7 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
             else:
                 return None
         if training:
-            if not reduced_precision and not q_own_contig and query_shape == key_shape:
+            if library is not None and not reduced_precision and not q_own_contig and query_shape == key_shape:
                 packed_train = _packed_qkv_root_for_training(orig_query, orig_key, orig_value)
                 if packed_train is not None and _supported(
                         query, key, scale, is_causal, True, layout=_Q | _K | _V):
@@ -2413,6 +2545,7 @@ def _cudnn_fused_attention_verified(query, key, value, is_causal=False, scale=No
         return _cudnn_fused_attention(
             query, key, value, is_causal=is_causal, scale=scale,
             grouped=enable_gqa, enable_gqa=enable_gqa, optimize_inference=True)
+    _guard_training_determinism()
     if jt.core.backend_deterministic_algorithms_enabled():
         return None
     if q_shape is None:
@@ -2444,12 +2577,18 @@ def _cudnn_fused_attention_verified(query, key, value, is_causal=False, scale=No
             grouped=enable_gqa, enable_gqa=enable_gqa, optimize_inference=True)
     layout = (_Q if q_seq else 0) | (_K if k_seq else 0) | (_V if v_seq else 0)
     scale_f = float(scale) if scale is not None else float(d) ** -0.5
-    # Native SM80/SM89 BF16 D=128 path runs both forward and backward without cuDNN.
-    if not (d == 128 and is_bf16 and _fa2_ampere_ada_available(dev)
-            and sq >= 128 and skv >= 128 and (skv + 63) // 64 <= 65535
-            and b * h * ((sq + 31) // 32) >= 96
-            and b * h * ((sq + 31) // 32) <= 0x7fffffff
-            and b * h * sq * 128 < (1 << 30) and b * hk * skv * 128 < (1 << 30)):
+    # Native SM80+ BF16 D=64 and Ampere/Ada D=128 paths run forward and backward without cuDNN.
+    d64_native = _native_fa2_bf16_d64_train_supported(
+        d, is_bf16, dev, b, h, sq, hk, skv, scale_f,
+        layout=layout, has_cudnn=(_library() is not None))
+    d128_native = (
+        d == 128 and is_bf16 and _fa2_ampere_ada_available(dev)
+        and sq >= 128 and skv >= 128 and (skv + 63) // 64 <= 65535
+        and b * h * ((sq + 31) // 32) >= 96
+        and b * h * ((sq + 31) // 32) <= 0x7fffffff
+        and b * h * sq * 128 < (1 << 30) and b * hk * skv * 128 < (1 << 30)
+    )
+    if not (d64_native or d128_native):
         if not _supported(q_phys, k_phys, scale_f, is_causal, True, layout=layout):
             return None
     ctx = _CudnnAttention()

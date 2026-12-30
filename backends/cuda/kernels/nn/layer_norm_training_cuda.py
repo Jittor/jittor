@@ -1085,30 +1085,57 @@ def _add_layer_norm_fwd_sources(hidden, warp, fwd_wpb=8):
 
 
 @lru_cache(maxsize=256)
-def _add_layer_norm_bwd_sources(hidden, warp, blocks, bwd_wpb, has_grad_s, split_ab=False):
-    if has_grad_s:
-        s_t, m_t, r_t, w_t = "in2_type", "in3_type", "in4_type", "in5_type"
-        s_p, m_p, r_p, w_p = "in2_p", "in3_p", "in4_p", "in5_p"
-        gs_param = "const in1_type* __restrict__ grad_s, "
-        gs_arg = "in1_p, "
-        gs_align = " | (size_t)in1_p"
-        gs_t_check = " && sizeof(in1_type) == 4"
-        gs_t2_check = " && sizeof(in1_type) == 2"
+def _add_layer_norm_bwd_sources(
+        hidden, warp, blocks, bwd_wpb, has_grad_s, split_ab=False, native_abi=False):
+    if native_abi:
+        gy_t, gy_p, gy_v = "in1_type", "in1_p", "in1"
+        if has_grad_s:
+            gs_t, gs_p = "in2_type", "in2_p"
+            s_t, m_t, r_t, w_t = "in3_type", "in4_type", "in5_type", "in0_type"
+            s_p, m_p, r_p, w_p = "in3_p", "in4_p", "in5_p", "in0_p"
+        else:
+            gs_t, gs_p = "", ""
+            s_t, m_t, r_t, w_t = "in2_type", "in3_type", "in4_type", "in0_type"
+            s_p, m_p, r_p, w_p = "in2_p", "in3_p", "in4_p", "in0_p"
     else:
-        s_t, m_t, r_t, w_t = "in1_type", "in2_type", "in3_type", "in4_type"
-        s_p, m_p, r_p, w_p = "in1_p", "in2_p", "in3_p", "in4_p"
+        gy_t, gy_p, gy_v = "in0_type", "in0_p", "in0"
+        if has_grad_s:
+            gs_t, gs_p = "in1_type", "in1_p"
+            s_t, m_t, r_t, w_t = "in2_type", "in3_type", "in4_type", "in5_type"
+            s_p, m_p, r_p, w_p = "in2_p", "in3_p", "in4_p", "in5_p"
+        else:
+            gs_t, gs_p = "", ""
+            s_t, m_t, r_t, w_t = "in1_type", "in2_type", "in3_type", "in4_type"
+            s_p, m_p, r_p, w_p = "in1_p", "in2_p", "in3_p", "in4_p"
+
+    if has_grad_s:
+        gs_param = f"const {gs_t}* __restrict__ grad_s, "
+        gs_arg = f"{gs_p}, "
+        gs_align = f" | (size_t){gs_p}"
+        gs_t_check = f" && sizeof({gs_t}) == 4"
+        gs_t2_check = f" && sizeof({gs_t}) == 2"
+    else:
         gs_param = ""
         gs_arg = ""
         gs_align = ""
         gs_t_check = ""
         gs_t2_check = ""
 
+    if split_ab and native_abi:
+        gb_t, gb_p = "out1_type", "out1_p"
+        gw_t, gw_p = "out2_type", "out2_p"
+        gbias_t, gbias_p = "out3_type", "out3_p"
+    else:
+        gb_t, gb_p = "out3_type", "out3_p"
+        gw_t, gw_p = "out1_type", "out1_p"
+        gbias_t, gbias_p = "out2_type", "out2_p"
+
     if split_ab:
-        gb_param = "out3_type* __restrict__ grad_b, "
-        gb_arg = "out3_p, "
-        gb_ptr = f"out3_type* drb = grad_b + row * {hidden}LL;"
-        gb_write = "drb[j] = out3_type(dxv);"
-        gb_block_write = "grad_b[base + j] = out3_type(dxv);"
+        gb_param = f"{gb_t}* __restrict__ grad_b, "
+        gb_arg = f"{gb_p}, "
+        gb_ptr = f"{gb_t}* drb = grad_b + row * {hidden}LL;"
+        gb_write = f"drb[j] = {gb_t}(dxv);"
+        gb_block_write = f"grad_b[base + j] = {gb_t}(dxv);"
     else:
         gb_param = ""
         gb_arg = ""
@@ -1129,9 +1156,9 @@ def _add_layer_norm_bwd_sources(hidden, warp, blocks, bwd_wpb, has_grad_s, split
                     outv.x += gsv.x; outv.y += gsv.y; outv.z += gsv.z; outv.w += gsv.w;
         """ if has_grad_s else ""
         gs_vec8_ptr = f"const uint4* gsr8 = reinterpret_cast<const uint4*>(grad_s + row * {hidden}LL);" if has_grad_s else ""
-        gs_vec8_load = "uint4 rgs = gsr8[v]; const in1_type* gsp = reinterpret_cast<const in1_type*>(&rgs);" if has_grad_s else ""
+        gs_vec8_load = f"uint4 rgs = gsr8[v]; const {gs_t}* gsp = reinterpret_cast<const {gs_t}*>(&rgs);" if has_grad_s else ""
         gs_vec8_add = " + static_cast<float>(gsp[k])" if has_grad_s else ""
-        gs_scalar_ptr = f"const in1_type* gsr = grad_s + row * {hidden}LL;" if has_grad_s else ""
+        gs_scalar_ptr = f"const {gs_t}* gsr = grad_s + row * {hidden}LL;" if has_grad_s else ""
         gs_scalar_add = " + static_cast<float>(gsr[j])" if has_grad_s else ""
         header = '#include "core/executor.h"'
         src = f"""
@@ -1140,7 +1167,7 @@ def _add_layer_norm_bwd_sources(hidden, warp, blocks, bwd_wpb, has_grad_s, split
             return v;
         }}
         __global__ static void add_ln_backward_fused_vec4(
-                const in0_type* __restrict__ grad_y, {gs_param}
+                const {gy_t}* __restrict__ grad_y, {gs_param}
                 const {s_t}* __restrict__ x, const {m_t}* __restrict__ mean,
                 const {r_t}* __restrict__ rstd, const {w_t}* __restrict__ weight,
                 out0_type* __restrict__ grad_x, float* __restrict__ partial, long long rows) {{
@@ -1226,7 +1253,7 @@ def _add_layer_norm_bwd_sources(hidden, warp, blocks, bwd_wpb, has_grad_s, split
             }}
         }}
         __global__ static void add_ln_backward_fused_vec8(
-                const in0_type* __restrict__ grad_y, {gs_param}
+                const {gy_t}* __restrict__ grad_y, {gs_param}
                 const {s_t}* __restrict__ x, const {m_t}* __restrict__ mean,
                 const {r_t}* __restrict__ rstd, const {w_t}* __restrict__ weight,
                 out0_type* __restrict__ grad_x, float* __restrict__ partial, long long rows) {{
@@ -1256,7 +1283,7 @@ def _add_layer_norm_bwd_sources(hidden, warp, blocks, bwd_wpb, has_grad_s, split
                     int v = lane + i * 32;
                     if (v < {vec8_n}) {{
                         uint4 rdy = gr8[v], rx = xr8[v];
-                        const in0_type* dyp = reinterpret_cast<const in0_type*>(&rdy);
+                        const {gy_t}* dyp = reinterpret_cast<const {gy_t}*>(&rdy);
                         const {s_t}* xp = reinterpret_cast<const {s_t}*>(&rx);
                         int base_d = v * 8;
                         #pragma unroll
@@ -1311,7 +1338,7 @@ def _add_layer_norm_bwd_sources(hidden, warp, blocks, bwd_wpb, has_grad_s, split
             }}
         }}
         __global__ static void add_ln_backward_fused(
-                const in0_type* __restrict__ grad_y, {gs_param}
+                const {gy_t}* __restrict__ grad_y, {gs_param}
                 const {s_t}* __restrict__ x, const {m_t}* __restrict__ mean,
                 const {r_t}* __restrict__ rstd, const {w_t}* __restrict__ weight,
                 out0_type* __restrict__ grad_x, {gb_param}float* __restrict__ partial, long long rows) {{
@@ -1326,7 +1353,7 @@ def _add_layer_norm_bwd_sources(hidden, warp, blocks, bwd_wpb, has_grad_s, split
             for (int i = 0; i < {per}; i++) acc_w[i] = acc_b[i] = 0.0f;
             for (long long row = (long long)blockIdx.x * {bwd_wpb} + warp; row < rows;
                  row += (long long)gridDim.x * {bwd_wpb}) {{
-                const in0_type* gr = grad_y + row * {hidden}LL;
+                const {gy_t}* gr = grad_y + row * {hidden}LL;
                 const {s_t}* xr = x + row * {hidden}LL;
                 {gs_scalar_ptr}
                 float m = static_cast<float>(mean[row]), r = static_cast<float>(rstd[row]);
@@ -1378,8 +1405,8 @@ def _add_layer_norm_bwd_sources(hidden, warp, blocks, bwd_wpb, has_grad_s, split
             }}
         }}
         __global__ static void add_ln_backward_finish(
-                const float* __restrict__ partial, out1_type* __restrict__ grad_weight,
-                out2_type* __restrict__ grad_bias, int parts) {{
+                const float* __restrict__ partial, {gw_t}* __restrict__ grad_weight,
+                {gbias_t}* __restrict__ grad_bias, int parts) {{
             __shared__ float fold[2][8][33];
             int channel = blockIdx.x * 32 + threadIdx.x;
             float tw = 0.0f, tb = 0.0f;
@@ -1399,28 +1426,28 @@ def _add_layer_norm_bwd_sources(hidden, warp, blocks, bwd_wpb, has_grad_s, split
                 tw += fold[0][k][threadIdx.x];
                 tb += fold[1][k][threadIdx.x];
             }}
-            grad_weight[channel] = out1_type(tw);
-            grad_bias[channel] = out2_type(tb);
+            grad_weight[channel] = {gw_t}(tw);
+            grad_bias[channel] = {gbias_t}(tb);
         }}
         auto scratch = runtime_executor().alloc_temp(sizeof(float) * {2 * blocks * hidden});
         float* partial = static_cast<float*>(scratch.ptr);
-        long long rows = in0->num / {hidden};
-        if ({0 if split_ab else 1} && sizeof(in0_type) == 4 && sizeof({s_t}) == 4 && sizeof(out0_type) == 4{gs_t_check}
+        long long rows = {gy_v}->num / {hidden};
+        if ({0 if split_ab else 1} && sizeof({gy_t}) == 4 && sizeof({s_t}) == 4 && sizeof(out0_type) == 4{gs_t_check}
                 && ({hidden} % 4 == 0)
-                && ((((size_t)in0_p | (size_t){s_p} | (size_t)out0_p{gs_align}) & 15u) == 0)) {{
+                && ((((size_t){gy_p} | (size_t){s_p} | (size_t)out0_p{gs_align}) & 15u) == 0)) {{
             add_ln_backward_fused_vec4<<<{blocks}, {threads}>>>(
-                in0_p, {gs_arg}{s_p}, {m_p}, {r_p}, {w_p}, out0_p, partial, rows);
-        }} else if ({0 if split_ab else 1} && sizeof(in0_type) == 2 && sizeof({s_t}) == 2 && sizeof(out0_type) == 2{gs_t2_check}
+                {gy_p}, {gs_arg}{s_p}, {m_p}, {r_p}, {w_p}, out0_p, partial, rows);
+        }} else if ({0 if split_ab else 1} && sizeof({gy_t}) == 2 && sizeof({s_t}) == 2 && sizeof(out0_type) == 2{gs_t2_check}
                 && ({hidden} % 8 == 0)
-                && ((((size_t)in0_p | (size_t){s_p} | (size_t)out0_p{gs_align}) & 15u) == 0)) {{
+                && ((((size_t){gy_p} | (size_t){s_p} | (size_t)out0_p{gs_align}) & 15u) == 0)) {{
             add_ln_backward_fused_vec8<<<{blocks}, {threads}>>>(
-                in0_p, {gs_arg}{s_p}, {m_p}, {r_p}, {w_p}, out0_p, partial, rows);
+                {gy_p}, {gs_arg}{s_p}, {m_p}, {r_p}, {w_p}, out0_p, partial, rows);
         }} else {{
             add_ln_backward_fused<<<{blocks}, {threads}>>>(
-                in0_p, {gs_arg}{s_p}, {m_p}, {r_p}, {w_p}, out0_p, {gb_arg}partial, rows);
+                {gy_p}, {gs_arg}{s_p}, {m_p}, {r_p}, {w_p}, out0_p, {gb_arg}partial, rows);
         }}
         add_ln_backward_finish<<<{-(-hidden // 32)}, dim3(32, 8)>>>(
-            partial, out1_p, out2_p, {blocks});
+            partial, {gw_p}, {gbias_p}, {blocks});
         CHECK(0 == cudaGetLastError());
         """
         return header, src
@@ -1434,7 +1461,7 @@ def _add_layer_norm_bwd_sources(hidden, warp, blocks, bwd_wpb, has_grad_s, split
     header = f"#include <{library_resource('cub', 'home')}cub/cub.cuh>"
     src = f"""
     __global__ static void add_ln_block_bwd_x(
-            const in0_type* __restrict__ grad_y, {gs_param}
+            const {gy_t}* __restrict__ grad_y, {gs_param}
             const {s_t}* __restrict__ x, const {m_t}* __restrict__ mean,
             const {r_t}* __restrict__ rstd, const {w_t}* __restrict__ weight,
             out0_type* __restrict__ grad_x, {gb_param}int rows) {{
@@ -1495,9 +1522,9 @@ def _add_layer_norm_bwd_sources(hidden, warp, blocks, bwd_wpb, has_grad_s, split
         }}
     }}
     __global__ static void add_ln_block_bwd_affine(
-            const in0_type* __restrict__ grad_y, const {s_t}* __restrict__ x,
+            const {gy_t}* __restrict__ grad_y, const {s_t}* __restrict__ x,
             const {m_t}* __restrict__ mean, const {r_t}* __restrict__ rstd,
-            out1_type* __restrict__ grad_weight, out2_type* __restrict__ grad_bias,
+            {gw_t}* __restrict__ grad_weight, {gbias_t}* __restrict__ grad_bias,
             int rows) {{
         __shared__ float shared_weight[{tile_y}][{tile_x}];
         __shared__ float shared_bias[{tile_y}][{tile_x}];
@@ -1525,18 +1552,28 @@ def _add_layer_norm_bwd_sources(hidden, warp, blocks, bwd_wpb, has_grad_s, split
             __syncthreads();
         }}
         if (threadIdx.y == 0 && channel < {hidden}) {{
-            grad_weight[channel] = out1_type(shared_weight[0][threadIdx.x]);
-            grad_bias[channel] = out2_type(shared_bias[0][threadIdx.x]);
+            grad_weight[channel] = {gw_t}(shared_weight[0][threadIdx.x]);
+            grad_bias[channel] = {gbias_t}(shared_bias[0][threadIdx.x]);
         }}
     }}
-    int rows = in0->num / {hidden};
+    int rows = {gy_v}->num / {hidden};
     add_ln_block_bwd_x<<<rows, {threads}>>>(
-        in0_p, {gs_arg}{s_p}, {m_p}, {r_p}, {w_p}, out0_p, {gb_arg}rows);
+        {gy_p}, {gs_arg}{s_p}, {m_p}, {r_p}, {w_p}, out0_p, {gb_arg}rows);
     add_ln_block_bwd_affine<<<({hidden} + {tile_x} - 1) / {tile_x}, dim3({tile_x}, {tile_y})>>>(
-        in0_p, {s_p}, {m_p}, {r_p}, out1_p, out2_p, rows);
+        {gy_p}, {s_p}, {m_p}, {r_p}, {gw_p}, {gbias_p}, rows);
     CHECK(0 == cudaGetLastError());
     """
     return header, src
+
+
+@lru_cache(maxsize=256)
+def _add_layer_norm_native_code_sources(hidden, warp, blocks, fwd_wpb, bwd_wpb, split_ab):
+    header, fwd_src = _add_layer_norm_fwd_sources(hidden, warp, fwd_wpb)
+    _, bwd_no_gs = _add_layer_norm_bwd_sources(
+        hidden, warp, blocks, bwd_wpb, False, split_ab, native_abi=True)
+    _, bwd_with_gs = _add_layer_norm_bwd_sources(
+        hidden, warp, blocks, bwd_wpb, True, split_ab, native_abi=True)
+    return header, fwd_src, bwd_no_gs, bwd_with_gs
 
 
 @lru_cache(maxsize=64)
@@ -2189,8 +2226,6 @@ def _try_fused_add_layer_norm_cuda(x, weight, bias, eps, *, out_dtype=None):
     hidden = shape[-1]
     rows = numel // hidden
     eff_out = out_dtype or s_dtype
-    cls = _add_layer_norm_training_cls(
-        hidden, a_dtype, b_dtype, s_dtype, eff_out, param_dtype, float(eps))
     # Fuse upstream F.dropout (src * (mask.cast(f32) * inv_keep)) into Add+LayerNorm.
     if (a_dtype == "float32" and b_dtype == "float32" and s_dtype == "float32"
             and eff_out == "float32" and param_dtype == "float32"
@@ -2200,11 +2235,41 @@ def _try_fused_add_layer_norm_cuda(x, weight, bias, eps, *, out_dtype=None):
             dm = _match_dropout_mul_f32(branch, shape, dev_id)
             if dm is not None:
                 src, mask, inv_keep = dm
+                cls = _add_layer_norm_training_cls(
+                    hidden, a_dtype, b_dtype, s_dtype, eff_out, param_dtype, float(eps))
                 fn = cls(inv_keep, int(branch.var_ptr), checked_rows=rows)
                 y, s_new = fn._run_call(src, residual, weight, bias, mask, branch)
                 return y if jt.core._replace_pending_var_training(x, s_new) else None
-    # As in Function.apply, a fresh instance is already a one-shot context.
-    y, s_new = cls(checked_rows=rows)._run_call(a, b, weight, bias)
+    # Native C++ CodeOp multi-output backward avoids Python Function/tape overhead.
+    warp = hidden <= _WARP_ROW_LIMIT and rows >= _WARP_ROWS_MIN
+    fwd_wpb = _warp_warps_per_block(rows, hidden, False) if warp else 8
+    bwd_wpb = _warp_warps_per_block(rows, hidden, True) if warp else 8
+    blocks = min(_FUSED_BLOCKS, -(-rows // bwd_wpb)) if warp else 0
+    split_ab = a_dtype != b_dtype
+    header, fwd_src, bwd_no_gs, bwd_with_gs = _add_layer_norm_native_code_sources(
+        hidden, warp, blocks, fwd_wpb, bwd_wpb, split_ab)
+    code_data = {
+        "eps": float(eps),
+        "multi_grad": 1,
+        "multi_grad_output": 0,
+        "multi_grad_aux_output": 1,
+        "multi_grad_aux_only_passthrough_mask": 0b0011,
+        "multi_grad_input_count": 4,
+        "multi_grad_read_inputs_mask": 0b0100,
+        "multi_grad_read_outputs_mask": 0b1110,
+        "multi_grad_normalize_douts": 1,
+    }
+    if not split_ab:
+        code_data["multi_grad_share_out0_to_in1"] = 1
+    y, s_new, _, _ = jt.code(
+        [shape, shape, (rows,), (rows,)],
+        [eff_out, s_dtype, "float32", "float32"],
+        [a, b, weight, bias],
+        cuda_header=header,
+        cuda_src=fwd_src,
+        cuda_grad_src=[bwd_no_gs, bwd_with_gs],
+        data=code_data,
+    )
     if jt.core._replace_pending_var_training(x, s_new):
         return y
     return None

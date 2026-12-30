@@ -24,6 +24,15 @@ from . import triton_causal as compiler
 
 
 _ABI = 'hcu-flash-training-v3-split-buffer'
+# On gfx928 Triton lowers `tt.pointer_range=32` pointers to buffer_load/store
+# with a 32-bit SRD range (`num_records = 0xFFFFFFF8`, 4 GiB - 8 B), which
+# silently drops writes at >= 2**31 bf16/fp16 elements (or >= 2**30 fp32
+# elements) even when the kernel computes int64 offsets. Keep this attribute
+# only while `_geometry()` / `_layout()` (and hipblas_triton_causal_op.cc)
+# enforce spans strictly within `_MAX_BUFFER_BYTES` (removing it unconditionally
+# regresses D=128 causal fwd/dq/dkdv by ~3-6% on gfx928). Any future widening
+# beyond `_MAX_BUFFER_BYTES` must omit `tt.pointer_range=32`.
+_MAX_BUFFER_BYTES = (1 << 32) - 8
 
 
 def _layout(t):
@@ -48,6 +57,7 @@ def _geometry(q,k,v,attn_mask,dropout_p,is_causal,scale,allow_reduced_precision,
             or min(b,h,hk,m,n) <= 0 or max(m,n)>4096 or h%hk
             or (not enable_gqa and h != hk) or b*h>65535
             or max(b*h*(m+127)*d, b*hk*(n+127)*d)>2147483647//2
+            or b*h*(m+127)*4>_MAX_BUFFER_BYTES
             or not all(_layout(t) for t in (q,k,v))):
         return None
     sf = 1/math.sqrt(d) if scale is None else scale
@@ -118,6 +128,8 @@ def _variant(dim,dtype,causal,root,aligned):
             else:
                 signature[name]='i32'
         attrs = {}
+        # Safe only while `_geometry()` / `_layout()` keep every byte offset
+        # strictly within `_MAX_BUFFER_BYTES` (4 GiB - 8 B).
         for i, name in enumerate(fn.arg_names):
             if signature[name] == narrow:
                 attrs[i,] = [['tt.pointer_range', 32]]

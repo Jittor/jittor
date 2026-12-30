@@ -27,6 +27,7 @@
 #include <mutex>
 #ifndef IS_ROCM
 #include "stream_compat.h"
+#include "ops/indexing/fast_scatter_op.h"
 #endif
 #include "core/var.h"
 #include "core/var_holder.h"
@@ -904,19 +905,9 @@ static Var* unwrap_passthrough(Var* v) {
     return cur;
 }
 
-static bool match_row_scatter_setitem(Var* v, Var*& out_base, Var*& out_idx, Var*& out_val) {
-    v = unwrap_passthrough(v);
-    if (!v || v->is_finished()) return false;
-    auto* si = dynamic_cast<SetitemOp*>(v->input());
-    if (!si || si->op != ns_add || si->has_const_val) return false;
-    if (si->vs.n != 1 || !si->vs.slices[0].is_var()) return false;
-    if (si->inputs().size() < 3) return false;
-    Var* base = si->input(0);
-    Var* val = si->input(1);
-    Var* idx = si->vs.slices[0].var;
-    if (!base || !val || !idx) return false;
+static bool match_row_scatter_shape(Var* v, Var* idx, Var* val) {
+    if (!idx || !val) return false;
     if (v->shape.size() < 2) return false;
-    if (base->shape != v->shape || base->dtype() != v->dtype()) return false;
     if (val->dtype() != v->dtype()) return false;
     if (idx->dtype() != ns_int32 && idx->dtype() != ns_int64) return false;
     if (idx->shape.size() < 1 || idx->num <= 0 || val->num <= 0) return false;
@@ -925,10 +916,51 @@ static bool match_row_scatter_setitem(Var* v, Var*& out_base, Var*& out_idx, Var
         if (val->shape[i] != idx->shape[i]) return false;
     for (size_t j = 1; j < v->shape.size(); ++j)
         if (val->shape[idx->shape.size() + j - 1] != v->shape[j]) return false;
-    out_base = base;
-    out_idx = idx;
-    out_val = val;
     return true;
+}
+
+static bool match_row_scatter_setitem(
+    Var* v, Var*& out_base, Var*& out_idx, Var*& out_val, bool& out_zero_base
+) {
+    v = unwrap_passthrough(v);
+    if (!v || v->is_finished()) return false;
+    if (auto* si = dynamic_cast<SetitemOp*>(v->input())) {
+        if (si->op != ns_add || si->has_const_val) return false;
+        if (si->vs.n != 1 || !si->vs.slices[0].is_var()) return false;
+        if (si->inputs().size() < 3) return false;
+        Var* base = si->input(0);
+        Var* val = si->input(1);
+        Var* idx = si->vs.slices[0].var;
+        if (!base || !match_row_scatter_shape(v, idx, val)) return false;
+        if (base->shape != v->shape || base->dtype() != v->dtype()) return false;
+        out_base = base;
+        out_idx = idx;
+        out_val = val;
+        out_zero_base = is_pending_zero_broadcast(base);
+        return true;
+    }
+#ifndef IS_ROCM
+    if (auto* fs = dynamic_cast<FastScatterOp*>(v->input())) {
+        if (fs->mode != 2 || fs->dim != 0 || fs->alpha != 1.0 || fs->in_place)
+            return false;
+        Var* idx = fs->idx;
+        Var* val = fs->src;
+        Var* base = fs->x;
+        if (!match_row_scatter_shape(v, idx, val)) return false;
+        if (fs->zero_base || !base) {
+            out_base = nullptr;
+            out_zero_base = true;
+        } else {
+            if (base->shape != v->shape || base->dtype() != v->dtype()) return false;
+            out_base = base;
+            out_zero_base = is_pending_zero_broadcast(base);
+        }
+        out_idx = idx;
+        out_val = val;
+        return true;
+    }
+#endif
+    return false;
 }
 
 vector<VarHolder*> nccl_decompose_sparse_scatter(VarHolder* gradient, int world_size) {
@@ -944,17 +976,18 @@ vector<VarHolder*> nccl_decompose_sparse_scatter(VarHolder* gradient, int world_
     Var* idx = nullptr;
     Var* val = nullptr;
     bool zero_base = false;
-    if (match_row_scatter_setitem(g, base, idx, val)) {
-        zero_base = is_pending_zero_broadcast(base);
+    if (match_row_scatter_setitem(g, base, idx, val, zero_base)) {
+        // matched directly
     } else if (auto* bin = dynamic_cast<BinaryOp*>(g->input())) {
         if (bin->ns != ns_add || bin->inputs().size() < 2) return {};
         Var* bx = bin->input(0);
         Var* by = bin->input(1);
         Var* sb = nullptr;
-        if (match_row_scatter_setitem(by, sb, idx, val) && is_pending_zero_broadcast(sb)) {
+        bool sb_zero = false;
+        if (match_row_scatter_setitem(by, sb, idx, val, sb_zero) && sb_zero) {
             base = unwrap_passthrough(bx);
             zero_base = is_pending_zero_broadcast(base);
-        } else if (match_row_scatter_setitem(bx, sb, idx, val) && is_pending_zero_broadcast(sb)) {
+        } else if (match_row_scatter_setitem(bx, sb, idx, val, sb_zero) && sb_zero) {
             base = unwrap_passthrough(by);
             zero_base = is_pending_zero_broadcast(base);
         } else {
@@ -1664,6 +1697,7 @@ bool nccl_direct_mutable_ok(VarHolder* h, bool no_grad, int& dev_out) {
 
     const uintptr_t dst_lo = reinterpret_cast<uintptr_t>(dst->mem_ptr);
     const uintptr_t dst_hi = dst_lo + static_cast<size_t>(dst->size);
+    bool saw_saved_ver = false;
     {
         std::lock_guard<std::mutex> guard(share_ring_mutex());
         auto check_member = [&](Var* m) -> bool {
@@ -1678,8 +1712,15 @@ bool nccl_direct_mutable_ok(VarHolder* h, bool no_grad, int& dev_out) {
             }
             if (!overlaps) return true;
             if (m->capture_owners) return false;
-            if (m->input() && !m->input()->saved_storage_versions.empty()) return false;
-            if (!m->_outputs.empty()) return false;
+            if (m->input() && !m->input()->saved_storage_versions.empty()) {
+                if (!(m->is_finished() && m->mem_ptr && m->input()->is_finished()))
+                    return false;
+                saw_saved_ver = true;
+            }
+            for (Op* out_op : m->_outputs) {
+                if (finished_view_op_blocks_inplace_write(out_op, saw_saved_ver))
+                    return false;
+            }
             return true;
         };
         if (!check_member(dst)) return false;
@@ -1688,29 +1729,38 @@ bool nccl_direct_mutable_ok(VarHolder* h, bool no_grad, int& dev_out) {
                 if (!check_member(m)) return false;
         }
     }
+    if (saw_saved_ver && !saved_storage_readers({dst}).empty())
+        return false;
     dev_out = dev_id;
     return true;
 }
 
-// Packed outputs can share both a storage token and a logical view version.
-// Record each counter once across the entire collective.
+// Outputs and persistent views can share both a storage token and a logical
+// view version. Record each counter once across the entire collective.
 void nccl_direct_note_written(VarHolder* h, vector<const void*>* written = nullptr) {
+    vector<const void*> local_written;
+    if (!written) {
+        local_written.reserve(16);
+        written = &local_written;
+    }
     auto first_write = [&](const void* token) {
-        if (!written) return true;
         if (std::find(written->begin(), written->end(), token) != written->end())
             return false;
         written->push_back(token);
         return true;
     };
     Var* dst = h->var;
+    auto version = dst->storage_version_token();
+    if (first_write(version.get()))
+        version->value.fetch_add(1, std::memory_order_relaxed);
     const uintptr_t dst_lo = reinterpret_cast<uintptr_t>(dst->mem_ptr);
     const uintptr_t dst_hi = dst_lo + static_cast<size_t>(dst->size);
     {
         std::lock_guard<std::mutex> guard(share_ring_mutex());
-        auto bump_member = [&](Var* m) {
-            if (!m) return;
-            bool overlaps = (m == dst);
-            if (!overlaps && m->mem_ptr && m->allocator == dst->allocator
+        auto invalidate_peer = [&](Var* m) {
+            if (!m || m == dst) return;
+            bool overlaps = false;
+            if (m->mem_ptr && m->allocator == dst->allocator
                     && m->allocation == dst->allocation) {
                 uintptr_t m_lo = reinterpret_cast<uintptr_t>(m->mem_ptr);
                 size_t m_span = static_cast<size_t>(m->storage_span_bytes());
@@ -1718,13 +1768,13 @@ void nccl_direct_note_written(VarHolder* h, vector<const void*>* written = nullp
                 overlaps = (m_span == 0) || !(m_hi <= dst_lo || dst_hi <= m_lo);
             }
             if (!overlaps) return;
-            auto token = m->peek_storage_version();
-            if (token && first_write(token.get())) m->note_storage_mutation();
+            auto peer = m->peek_storage_version();
+            if (peer && peer != version)
+                peer->externally_visible.store(true, std::memory_order_relaxed);
         };
-        bump_member(dst);
         if (dst->share_next) {
             for (Var* m = dst->share_next; m != dst; m = m->share_next)
-                bump_member(m);
+                invalidate_peer(m);
         }
     }
     auto ver = h->ensure_autograd_alias()->version;

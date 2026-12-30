@@ -199,6 +199,95 @@ assert torch.autograd.grad(main.sum(), x)[0].item() == 5
 """
 
 
+def test_two_and_three_arg_fastpath_masks_second_derivative_and_lazy_views(device):
+    class PairMix(jt.Function):
+        def execute(self, a, b):
+            self.saved = (a, b)
+            return a * b + a * a
+
+        def grad(self, g):
+            a, b = self.saved
+            da = g * (b + 2 * a) if isinstance(a, jt.Var) and a.requires_grad else None
+            db = g * a if isinstance(b, jt.Var) and b.requires_grad else None
+            return da, db
+
+    class TripleAddMul(jt.Function):
+        def execute(self, a, b, c):
+            self.a = a
+            self.b = b
+            self.c = c
+            return a * b + c * c
+
+        def grad(self, g):
+            return g * self.b, g * self.a, 2 * g * self.c
+
+    # Zero-arg Function skips eager Module registration views, while descriptors remain accessible.
+    fn = PairMix()
+    assert "_modules" not in fn.__dict__
+    assert "_parameters" not in fn.__dict__
+    assert "_buffers" not in fn.__dict__
+    assert len(fn._modules) == 0 and len(fn._parameters) == 0 and len(fn._buffers) == 0
+
+    # 2-arg: both differentiable, including repeated input f(x, x) + 2nd derivative.
+    x = jt.array([3.0])
+    y = jt.array([4.0])
+    dx, dy = jt.grad(PairMix.apply(x, y).sum(), [x, y])
+    assert dx.item() == 10 and dy.item() == 3
+    first = jt.grad(PairMix.apply(x, x).sum(), x)
+    second = jt.grad(first.sum(), x)
+    assert first.item() == 12 and second.item() == 4
+
+    # 2-arg mixed masks: (diff, stopped), (stopped, diff), (diff, scalar), (stopped, scalar).
+    s = jt.array([5.0]).stop_grad()
+    assert jt.grad(PairMix.apply(x, s).sum(), x).item() == 11
+    assert jt.grad(PairMix.apply(s, y).sum(), y).item() == 5
+    assert jt.grad(PairMix.apply(x, 2.0).sum(), x).item() == 8
+    out_none = PairMix.apply(s, 2.0)
+    assert out_none.item() == 35
+
+    # 3-arg: all differentiable + 2nd derivative.
+    z = jt.array([2.0])
+    g3 = jt.grad(TripleAddMul.apply(x, y, z).sum(), [x, y, z])
+    assert [g.item() for g in g3] == [4.0, 3.0, 4.0]
+    first_z = jt.grad(TripleAddMul.apply(x, y, z).sum(), z)
+    second_z = jt.grad(first_z.sum(), z)
+    assert first_z.item() == 4.0 and second_z.item() == 2.0
+
+    # Custom metaclass __call__ must not be bypassed by Function.apply().
+    class Configure(type):
+        def __call__(cls, *args, **kwargs):
+            obj = super().__call__(*args, **kwargs)
+            obj.scale = 3.0
+            return obj
+
+    class MetaScale(jt.Function, metaclass=Configure):
+        scale = 1.0
+
+        def execute(self, a):
+            return self.scale * a
+
+        def grad(self, g):
+            return self.scale * g
+
+    assert MetaScale.apply(x).item() == 9.0
+    assert jt.grad(MetaScale.apply(x).sum(), x).item() == 3.0
+
+    # Custom Sequence subclass overriding __iter__ must preserve iteration order in _grad().
+    class ReversedGrads(list):
+        def __iter__(self):
+            return list.__reversed__(self)
+
+    class SwapIterGrad(jt.Function):
+        def execute(self, a, b):
+            return a + b
+
+        def grad(self, g):
+            return ReversedGrads([2.0 * g, 5.0 * g])
+
+    ga, gb = jt.grad(SwapIterGrad.apply(x, y).sum(), [x, y])
+    assert ga.item() == 5.0 and gb.item() == 2.0
+
+
 def test_torch_saved_version_and_detached_output(device):
     result = run_child_script(
         _TORCH, env={"JITTOR_TORCH_SHIM": "1", "REAL_TORCH_SITE": "",

@@ -7,6 +7,8 @@ import unittest
 import numpy as np
 import pytest
 import jittor as jt
+
+from _helpers import capability as _test_capability
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -774,8 +776,8 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                     bi = torch.tensor(bi_np, device="cuda", dtype=dt, requires_grad=True)
                     s = a + b
                     y = F.layer_norm(s, (hidden,), w, bi, 1e-5)
-                    self.assertEqual(y._producer_name(), "tape")
-                    self.assertEqual(s._producer_name(), "tape")
+                    self.assertEqual(y._producer_name(), "code")
+                    self.assertEqual(s._producer_name(), "code")
                     loss = (y * torch.tensor(gy_np, device="cuda", dtype=dt)).sum() + (
                         s * torch.tensor(gs_np, device="cuda", dtype=dt)
                     ).sum()
@@ -797,7 +799,7 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                     w2 = torch.tensor(w_np, device="cuda", dtype=dt, requires_grad=True)
                     bi2 = torch.tensor(bi_np, device="cuda", dtype=dt, requires_grad=True)
                     y2 = F.layer_norm(a2 + b2, (hidden,), w2, bi2, 1e-5)
-                    self.assertEqual(y2._producer_name(), "tape")
+                    self.assertEqual(y2._producer_name(), "code")
                     (y2 * torch.tensor(gy_np, device="cuda", dtype=dt)).sum().backward()
                     for got, exp in zip(
                         (y2.float().detach().cpu().numpy(),
@@ -828,8 +830,8 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 y_amp = F.layer_norm(s_amp, (hidden,), w_amp, bi_amp, 1e-5)
             self.assertEqual(y_amp.dtype, torch.float32)
             self.assertEqual(s_amp.dtype, torch.bfloat16)
-            self.assertEqual(y_amp._producer_name(), "tape")
-            self.assertEqual(s_amp._producer_name(), "tape")
+            self.assertEqual(y_amp._producer_name(), "code")
+            self.assertEqual(s_amp._producer_name(), "code")
             loss_amp = (y_amp * torch.tensor(gy_np, device="cuda")).sum() + (
                 s_amp.float() * torch.tensor(gs_np, device="cuda")
             ).sum()
@@ -863,8 +865,8 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             y_mix = F.layer_norm(s_mix, (hidden,), w_mix, bi_mix, 1e-5)
             self.assertEqual(y_mix.dtype, torch.float32)
             self.assertEqual(s_mix.dtype, torch.float32)
-            self.assertEqual(y_mix._producer_name(), "tape")
-            self.assertEqual(s_mix._producer_name(), "tape")
+            self.assertEqual(y_mix._producer_name(), "code")
+            self.assertEqual(s_mix._producer_name(), "code")
             ((y_mix * torch.tensor(gy_np, device="cuda")).sum()
              + (s_mix * torch.tensor(gs_np, device="cuda")).sum()).backward()
             self.assertEqual(a_mix.grad.dtype, torch.float32)
@@ -906,6 +908,7 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
 
     @pytest.mark.cuda
+    @_test_capability.accelerator_required("cuda", backend=jt)
     def test_wave28_fusable_gather_and_softmax_scale(self):
         rng = np.random.RandomState(20261130)
         # 1. Fused pending scalar multiply / divide in strided softmax (no_grad)
@@ -2169,18 +2172,19 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 self.assertAlmostEqual(float(got_s[0, 0]), -1e9, delta=1.0)
 
             # 3. OpInfo CUDA eager fast kernels (without no_grad, matching bench_opinfo)
-            # cummax / cummin (first-index tie breaking + NaN propagation)
+            # cummax / cummin (PyTorch latest-index tie breaking + latest-NaN propagation)
             x_cm = torch.tensor([[1.0, 3.0, 3.0, 2.0, 5.0],
-                                 [4.0, 2.0, float("nan"), 9.0, 1.0]], device="cuda")
+                                 [4.0, 2.0, float("nan"), 9.0, float("nan")]], device="cuda")
             jt.sync_all(True)
             cm_v, cm_i = torch.cummax(x_cm, dim=-1)
-            np.testing.assert_array_equal(cm_i[0].cpu().numpy(), [0, 1, 1, 1, 4])
+            np.testing.assert_array_equal(cm_i[0].cpu().numpy(), [0, 1, 2, 2, 4])
             np.testing.assert_array_equal(cm_v[0].cpu().numpy(), [1.0, 3.0, 3.0, 3.0, 5.0])
             self.assertTrue(np.isnan(cm_v[1, 2:].cpu().numpy()).all())
-            np.testing.assert_array_equal(cm_i[1, :3].cpu().numpy(), [0, 0, 2])
+            np.testing.assert_array_equal(cm_i[1].cpu().numpy(), [0, 0, 2, 2, 4])
             cmin_v, cmin_i = torch.cummin(x_cm, dim=-1)
             np.testing.assert_array_equal(cmin_v[0].cpu().numpy(), [1.0, 1.0, 1.0, 1.0, 1.0])
             np.testing.assert_array_equal(cmin_i[0].cpu().numpy(), [0, 0, 0, 0, 0])
+            np.testing.assert_array_equal(cmin_i[1].cpu().numpy(), [0, 1, 2, 2, 4])
 
             # Non-last dim cummax
             x_cm3 = torch.randn(3, 12, 5, device="cuda")

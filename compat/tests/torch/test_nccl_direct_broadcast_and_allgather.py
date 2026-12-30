@@ -35,6 +35,7 @@ def collective(monkeypatch):
         monkeypatch.setattr(jt.compile_extern.nccl, name, record)
 
     observe("nccl_direct_broadcast")
+    observe("nccl_direct_all_gather")
     observe("nccl_direct_all_gather_packed")
     with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks():
         yield dist.get_rank(), calls
@@ -200,3 +201,81 @@ def test_no_extra_allocation(collective, gather):
         assert out[0][0].item() == 1 and out[1][-1].item() == 2
     else:
         assert x[0].item() == 2 and x[-1].item() == 2
+
+
+def test_direct_allgather_with_persistent_parameter_views(collective):
+    rank, calls = collective
+    # Mirror DeepSpeed ZeRO-1/2 flat buffer with persistent narrow/reshape views.
+    flat = torch.full((16,), float(rank + 10), dtype=torch.float32, device="cuda")
+    flat.requires_grad_(True)
+    with torch.no_grad():
+        p0 = flat.narrow(0, 0, 8).view(2, 4)
+        p1 = flat.narrow(0, 8, 8).view(2, 4)
+        flat.sync()
+        p0.sync()
+        p1.sync()
+        part = flat.narrow(0, rank * 8, 8)
+        part.sync()
+        ptr = flat.data_ptr()
+        v_flat, v_p0, v_p1 = flat._version, p0._version, p1._version
+        dist.all_gather_into_tensor(flat, part)
+        assert calls == [True]
+        assert flat.data_ptr() == ptr
+        assert flat._version == v_flat + 1
+        assert p0._version == v_p0 + 1 and p1._version == v_p1 + 1
+        np.testing.assert_array_equal(_values(p0.detach()).reshape(-1), [10.0] * 8)
+        np.testing.assert_array_equal(_values(p1.detach()).reshape(-1), [11.0] * 8)
+
+        # Pending arithmetic consumer on a persistent view must fall back conservatively.
+        calls.clear()
+        shard = torch.full((8,), float(rank + 20), dtype=torch.float32, device="cuda")
+        shard.sync()
+        snap = p0 * 2.0
+        dist.all_gather_into_tensor(flat, shard)
+        assert calls == [False]
+        np.testing.assert_array_equal(_values(snap.detach()).reshape(-1), [20.0] * 8)
+        np.testing.assert_array_equal(_values(p0.detach()).reshape(-1), [20.0] * 8)
+        np.testing.assert_array_equal(_values(p1.detach()).reshape(-1), [21.0] * 8)
+
+    # Independent .data alias updates shared bytes via direct path without bumping flat._version.
+    calls.clear()
+    flat_d = torch.full((8,), float(rank + 1), dtype=torch.float32, device="cuda")
+    flat_d.requires_grad_(True)
+    alias = flat_d.data
+    flat_d.sync()
+    alias.sync()
+    ver_before = flat_d._version
+    flat_sv_before = flat_d._saved_storage_version()
+    alias_sv_before = alias._saved_storage_version()
+    dist.broadcast(alias, src=1)
+    assert calls == [True]
+    assert flat_d._version == ver_before
+    assert flat_d._saved_storage_version() == flat_sv_before
+    assert alias._saved_storage_version()[2] == alias_sv_before[2] + 1
+    np.testing.assert_array_equal(_values(flat_d.detach()), [2.0] * 8)
+
+    # Saved backward activation on a view must block direct inplace overwrite and trip backward.
+    calls.clear()
+    base_b = torch.full((16,), float(rank + 3), dtype=torch.float32, device="cuda", requires_grad=True)
+    v_b = base_b.narrow(0, 0, 8)
+    loss_b = (v_b * v_b).sum()
+    loss_b.sync()
+    with torch.no_grad():
+        shard_b = torch.full((8,), float(rank + 7), dtype=torch.float32, device="cuda")
+        dist.all_gather_into_tensor(base_b, shard_b)
+    assert calls == [False]
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        loss_b.backward()
+
+    # Finished non-view requires_grad producer (torch.cat flat buffer, ZeRO-1 pattern) with views
+    # must also hit nccl_direct_all_gather cleanly.
+    calls.clear()
+    pa = torch.nn.Parameter(torch.full((8,), float(rank + 30), dtype=torch.bfloat16, device="cuda"))
+    pb = torch.nn.Parameter(torch.full((8,), float(rank + 40), dtype=torch.bfloat16, device="cuda"))
+    flat_cat = torch.cat([pa, pb], dim=0)
+    part_cat = flat_cat.narrow(0, rank * 8, 8)
+    jt.sync_all(True)
+    with torch.no_grad():
+        dist.all_gather_into_tensor(flat_cat, part_cat)
+    assert calls == [True]
+    np.testing.assert_allclose(_values(flat_cat.detach()), [30.0] * 8 + [41.0] * 8, atol=1e-2)

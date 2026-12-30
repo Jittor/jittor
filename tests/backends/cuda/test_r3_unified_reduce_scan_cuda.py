@@ -217,13 +217,40 @@ def test_cumminmax_and_arg_reduce_parity_and_misaligned(dtype):
         xr = np.asarray(x.float32().numpy())
         rtol, atol = (1e-4, 1e-4) if dtype == "float32" else (2e-2, 2e-2)
 
+        def _ref_idx(a, is_min):
+            out = np.empty(a.shape, dtype=np.int64)
+            for r in range(a.shape[0]):
+                bv, bi = a[r, 0], 0
+                out[r, 0] = 0
+                for c in range(1, a.shape[1]):
+                    v = a[r, c]
+                    if np.isnan(v) or (not np.isnan(bv) and (v <= bv if is_min else v >= bv)):
+                        bv, bi = v, c
+                    out[r, c] = bi
+            return out
+
         cm_vals, cm_idx = jt.cummax(x, dim=-1)
         cn_vals, cn_idx = jt.cummin(x, dim=-1)
         ref_max = np.maximum.accumulate(xr, axis=-1)
         ref_min = np.minimum.accumulate(xr, axis=-1)
         np.testing.assert_allclose(np.asarray(cm_vals.float32().numpy()), ref_max, rtol=rtol, atol=atol)
         np.testing.assert_allclose(np.asarray(cn_vals.float32().numpy()), ref_min, rtol=rtol, atol=atol)
-        assert cm_idx.shape == x.shape and cn_idx.shape == x.shape
+        np.testing.assert_array_equal(np.asarray(cm_idx.numpy()), _ref_idx(xr, False))
+        np.testing.assert_array_equal(np.asarray(cn_idx.numpy()), _ref_idx(xr, True))
+
+        # Vector-width (256) misaligned view (offset 1): alignment alone gates vec4/vec8 eligibility
+        arr256 = rng.uniform(-5.0, 5.0, size=(4, 256)).astype(np.float32)
+        arr256[0, 10] = arr256[0, 200] = 6.0
+        arr256[1, 10] = arr256[1, 200] = -6.0
+        arr256[2, 5] = arr256[2, 130] = np.nan
+        xs256 = jt.array(arr256).cast(dtype).detach().sync()
+        b256 = jt.concat([jt.zeros((1,), dtype=xs256.dtype), xs256.reshape((-1,))], dim=0).sync()
+        x256 = b256._strided_view((4, 256), (256, 1), 1).sync()
+        assert x256._storage_address % 16 != 0
+        xr256 = np.asarray(x256.float32().numpy())
+        for fn, is_min in ((jt.cummax, False), (jt.cummin, True)):
+            vv, ii = fn(x256, dim=-1)
+            np.testing.assert_array_equal(np.asarray(ii.numpy()), _ref_idx(xr256, is_min))
 
         idx_max, val_max = jt.argmax(x, dim=-1)
         idx_min, val_min = jt.argmin(x, dim=-1)

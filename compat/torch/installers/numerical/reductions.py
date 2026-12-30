@@ -5,11 +5,48 @@ from functools import lru_cache
 
 from jittor._core.dtypes import dtype_name
 
+_CUDA_EAGER_BOOL_REDUCE = None
+_CUDA_EAGER_BOOL_REDUCE_INIT = False
+
+
+def _get_cuda_eager_bool_reduce():
+    global _CUDA_EAGER_BOOL_REDUCE, _CUDA_EAGER_BOOL_REDUCE_INIT
+    if not _CUDA_EAGER_BOOL_REDUCE_INIT:
+        from jittor import core as _jt_core
+        _CUDA_EAGER_BOOL_REDUCE = getattr(_jt_core, "_cuda_eager_bool_reduce", None)
+        _CUDA_EAGER_BOOL_REDUCE_INIT = True
+    return _CUDA_EAGER_BOOL_REDUCE
+
+
+def _reduction_dims(ndim, d):
+    requested = d if isinstance(d, (tuple, list)) else (d,)
+    rank = max(ndim, 1)
+    dims = []
+    for value in requested:
+        if isinstance(value, bool):
+            raise TypeError("expected an integer dimension, got bool")
+        value = operator.index(value)
+        if not -rank <= value < rank:
+            raise IndexError(
+                "Dimension out of range (expected to be in range of "
+                "[%d, %d], but got %d)" % (-rank, rank - 1, value))
+        value %= rank
+        if value in dims:
+            raise RuntimeError("dim %d appears multiple times in the list of dims" % value)
+        dims.append(value)
+    return tuple(dims)
+
 
 def _reduce_alias(native, input, dim=None, keepdim=False, *, axis=None,
-                  keepdims=None, out=None):
+                  keepdims=None, out=None, _is_all=None):
     d = axis if axis is not None else dim
     kd = keepdims if keepdims is not None else keepdim
+    if d is None and not kd and out is None and _is_all is not None:
+        eager_fn = _CUDA_EAGER_BOOL_REDUCE if _CUDA_EAGER_BOOL_REDUCE_INIT else _get_cuda_eager_bool_reduce()
+        if eager_fn is not None:
+            fast = eager_fn(input, _is_all)
+            if fast is not None:
+                return fast
     if type(d) is int and input.ndim > 0:
         rank = input.ndim
         if not -rank <= d < rank:
@@ -18,23 +55,7 @@ def _reduce_alias(native, input, dim=None, keepdim=False, *, axis=None,
                 "[%d, %d], but got %d)" % (-rank, rank - 1, d))
         result = native(input, d if d >= 0 else d + rank, keepdims=kd)
     else:
-        if d is None:
-            dims = tuple(range(input.ndim))
-        else:
-            requested = d if isinstance(d, (tuple, list)) else (d,)
-            rank = max(input.ndim, 1)
-            dims = []
-            for value in requested:
-                value = operator.index(value)
-                if not -rank <= value < rank:
-                    raise IndexError(
-                        "Dimension out of range (expected to be in range of "
-                        "[%d, %d], but got %d)" % (-rank, rank - 1, value))
-                value %= rank
-                if value in dims:
-                    raise RuntimeError("dim %d appears multiple times in the list of dims" % value)
-                dims.append(value)
-            dims = tuple(dims)
+        dims = tuple(range(input.ndim)) if d is None else _reduction_dims(input.ndim, d)
         # An empty explicit axis tuple performs no reduction in Torch. Native
         # Jittor uses () for all axes, so handle this and scalar inputs separately.
         if input.ndim == 0 or (d is not None and not dims):
@@ -61,7 +82,7 @@ def all(input, dim=None, keepdim=False, *, axis=None, keepdims=None, out=None):
         _reduce_alias,
     )
     return _reduce_alias(_native_all, input, dim, keepdim,
-                         axis=axis, keepdims=keepdims, out=out)
+                         axis=axis, keepdims=keepdims, out=out, _is_all=True)
 
 
 def any(input, dim=None, keepdim=False, *, axis=None, keepdims=None, out=None):
@@ -70,7 +91,7 @@ def any(input, dim=None, keepdim=False, *, axis=None, keepdims=None, out=None):
         _reduce_alias,
     )
     return _reduce_alias(_native_any, input, dim, keepdim,
-                         axis=axis, keepdims=keepdims, out=out)
+                         axis=axis, keepdims=keepdims, out=out, _is_all=False)
 
 
 def _nansum_impl(input, dim=None, keepdim=False, **kwargs):
@@ -146,7 +167,10 @@ def _quantile_impl(input, q, dim=None, keepdim=False,
         result = np.quantile(
             values, quantile, axis=axis, keepdims=keepdim, interpolation=interpolation)
     np_dt = np.float64 if dt == "float64" else np.float32
-    with device_scope_like(input):
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+    target = compatibility_owner(jt)
+    with device_scope_like(input), tensor_frontend(target.Var, like=input):
         res = jt.array(np.asarray(result, dtype=np_dt), dtype=dt)
         if dtype_name(res.dtype) != dt:
             res = res.cast(dt)
@@ -192,7 +216,10 @@ def _nanquantile_impl(input, q, dim=None, keepdim=False,
         result = np.nanquantile(
             values, quantile, axis=axis, keepdims=keepdim, interpolation=interpolation)
     np_dt = np.float64 if dt == "float64" else np.float32
-    with device_scope_like(input):
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+    target = compatibility_owner(jt)
+    with device_scope_like(input), tensor_frontend(target.Var, like=input):
         res = jt.array(np.asarray(result, dtype=np_dt), dtype=dt)
         if dtype_name(res.dtype) != dt:
             res = res.cast(dt)
@@ -226,21 +253,15 @@ def _var_mean_impl(input, dim=None, unbiased=None, keepdim=False,
         keepdim = bool(keepdims)
     else:
         keepdim = bool(keepdim)
-    if correction is not None and unbiased is not None:
-        raise RuntimeError("var_mean(): cannot specify both 'unbiased' and 'correction'")
-    if correction is None:
-        eff_correction = 1.0 if (unbiased is None or bool(unbiased)) else 0.0
-    else:
-        eff_correction = float(correction)
+    variance = _tensor_var(
+        input, dim=dim, keepdim=keepdim, unbiased=unbiased, correction=correction,
+    )
     if dim is None:
         mean = input.mean()
         if keepdim and input.ndim > 0:
             mean = mean.reshape((1,) * input.ndim)
     else:
         mean = input.mean(dim=dim, keepdim=keepdim)
-    variance = _tensor_var(
-        input, dim=dim, keepdim=keepdim, correction=eff_correction,
-    )
     if dim is None and keepdim and input.ndim > 0 and tuple(variance.shape) != (1,) * input.ndim:
         variance = variance.reshape((1,) * input.ndim)
     if out is not None:

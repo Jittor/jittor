@@ -295,5 +295,32 @@ class TestTorchLinspaceRounding(unittest.TestCase):
         self.assertIs(ret, buf)
         self.assertEqual(buf.numpy().view(np.uint32).tolist(), expected_desc)
 
+    def test_single_step_integer_bounds_default_float32_cpu_and_cuda(self):
+        devices = ["cpu"]
+        if torch.cuda.is_available():
+            devices.append("cuda")
+        for dev in devices:
+            with self.subTest(device=dev):
+                t1 = torch.linspace(0, 1, 1, device=dev)
+                self.assertEqual(t1.dtype, torch.float32)
+                self.assertEqual(t1.device.type, dev)
+                self.assertEqual(t1.cpu().tolist(), [0.0])
+
+                t5 = torch.linspace(0, 1, 5, device=dev)
+                self.assertEqual(t5.dtype, torch.float32)
+                self.assertEqual(t5.device.type, dev)
+
+                t0 = torch.linspace(0, 1, 0, device=dev)
+                self.assertEqual(t0.dtype, torch.float32)
+                self.assertEqual(tuple(t0.shape), (0,))
+
+                ti = torch.linspace(0, 1, 1, dtype=torch.int64, device=dev)
+                self.assertEqual(ti.dtype, torch.int64)
+                self.assertEqual(ti.cpu().tolist(), [0])
+
+                td = torch.linspace(0, 1, 1, dtype=torch.float64, device=dev)
+                self.assertEqual(td.dtype, torch.float64)
+                self.assertEqual(td.cpu().tolist(), [0.0])
+
 if __name__ == "__main__":
     unittest.main()

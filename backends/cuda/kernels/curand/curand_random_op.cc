@@ -51,8 +51,9 @@ CurandRandomOp::CurandRandomOp(NanoVector shape, NanoString dtype, NanoString ty
         // Unreachable for any allocatable output (more than 2^62 values).
         ASSERT(!__builtin_mul_overflow(values, per_value, &raw));
         from_generator = true;
-        philox_seed = (uint64)generator->state->seed_;
-        philox_offset = (uint64)generator->state->reserve_cuda(raw);
+        const auto span = generator->state->reserve_cuda(raw);
+        philox_seed = span.seed;
+        philox_offset = (uint64)span.offset;
     } else rematerialization_preserve_rng = rematerialization_preserves_rng();
 }
 

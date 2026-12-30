@@ -185,8 +185,11 @@ MIGRATED_PY_ARRAY_USER_BOUNDARIES = {
 }
 
 MIGRATED_RANDOM_TYPE_USER_BOUNDARIES = {
-    # Distribution name and the device/dtype contract for Torch CPU normals.
-    "src/ops/composite/random_op.cc": 2,
+    # Original distribution-name and Torch CPU-normal dtype/device checks (2),
+    # plus private ACL caller boundaries (6): backend match, float32-uniform
+    # contract, native launcher availability (both compile-time branches count),
+    # output ordinal match, and refusal to execute an ACL owner via CPU fallback.
+    "src/ops/composite/random_op.cc": 8,
 }
 
 MIGRATED_PY_CALLER_USER_BOUNDARIES = {
@@ -525,7 +528,11 @@ def test_public_shape_cardinality_migration_is_explicit_and_bounded():
                 "USER_CHECK(backend.empty()", "USER_CHECK(execution_backend() == expected)",
                 "USER_CHECK(!data.count(code_backward_key))",
                 "USER_CHECK(std::isfinite(it_in->second)",
-                "USER_CHECK(std::isfinite(it_out->second)"),
+                "USER_CHECK(std::isfinite(it_out->second)",
+                "USER_CHECK(std::isfinite(it_aux->second)",
+                "USER_CHECK(std::isfinite(it_pt->second)",
+                "USER_CHECK(input_count >= 2",
+                "USER_CHECK(!has_aux)"),
             "src/ops/composite/numpy_code_op.cc": (
                 "USER_CHECK(!_results.ints.count(dout_input_index_key))",),
         }

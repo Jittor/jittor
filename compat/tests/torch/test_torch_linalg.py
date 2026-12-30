@@ -71,3 +71,17 @@ class TestTorchLinalg(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_eigh_eigvalsh_eig_reject_nonsquare_and_low_dim():
+    import pytest
+    import torch
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev in devices:
+        for fn in (torch.linalg.eigh, torch.linalg.eigvalsh, torch.linalg.eig):
+            with pytest.raises(RuntimeError, match="square matrices"):
+                fn(torch.ones((2, 3), dtype=torch.float32, device=dev))
+            with pytest.raises(RuntimeError, match="square matrices"):
+                fn(torch.ones((4, 3, 2), dtype=torch.float32, device=dev))
+            with pytest.raises(RuntimeError, match="at least 2 dimensions"):
+                fn(torch.ones((3,), dtype=torch.float32, device=dev))

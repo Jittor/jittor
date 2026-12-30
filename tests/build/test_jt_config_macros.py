@@ -46,6 +46,19 @@ BUILD_PROVIDED = frozenset((
 ))
 
 
+# A local or generated compiler definition must not also become an environment
+# switch. Keep the owner with each exception so stale entries are detectable.
+SOURCE_PROVIDED = {
+    "JT_CPLX_HD": "src/type/complex_compute.h",
+    "JT_CONTRACTION_LT": "backends/cuda/runtime/fast_ops/gemm_sdpa.cu",
+    "JT_HAVE_CPYTHON_311_FRAME": "src/bindings/pybind/py_var_tracer.cc",
+    "JT_NVRTC_INDEX_I32": "src/codegen/nvrtc_compiler.cc",
+    "JT_ADAMW_LOWP": "backends/acl/kernels/native/adamw_op_acl.cc",
+    "JT_MIOPEN_HAS_FIND2": "backends/rocm/libraries/miopen/miopen_conv.cc",
+    "JT_ROCM_WHERE_SELECT": "backends/rocm/kernels/core/where_op.cc",
+}
+
+
 def _macros_used_in_sources():
     found = set()
     for directory in _source_roots():
@@ -61,8 +74,18 @@ def _macros_used_in_sources():
 
 
 class TestJtConfigMacros(unittest.TestCase):
+    def test_internal_switches_have_a_definition_and_no_environment_override(self):
+        root = os.path.dirname(_source_roots()[0])
+        for macro, owner in SOURCE_PROVIDED.items():
+            with self.subTest(macro=macro):
+                with open(os.path.join(root, owner), encoding="utf-8") as handle:
+                    self.assertRegex(handle.read(), r"(?:#\s*define\s+|-D)" + macro + r"\b")
+                self.assertEqual(compiler.jt_config_macro_flags({macro: "1"}), "")
+
     def test_the_declared_list_matches_the_sources(self):
         used = _macros_used_in_sources() - BUILD_PROVIDED
+        self.assertFalse(SOURCE_PROVIDED.keys() - used)
+        used -= SOURCE_PROVIDED.keys()
         declared = set(compiler.JT_CONFIG_MACROS)
         self.assertEqual(
             used - declared, set(),
