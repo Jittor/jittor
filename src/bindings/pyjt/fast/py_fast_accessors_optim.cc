@@ -1772,6 +1772,10 @@ PyObject* region_tensor_specs(PyObject* tensors) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
 namespace {
 
+inline bool holder_views_are_physical(VarHolder* holder) noexcept {
+    return holder->storage_views_are_physical();
+}
+
 inline bool is_pure_view_op_optim(Op* op) {
     if (!op) return false;
     static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
@@ -2028,7 +2032,7 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
     vector<StorageVersionPtr> peer_versions_to_invalidate;
     auto writable = [&](VarHolder* holder) {
         auto* v = holder->var;
-        if (!holder->storage_views_are_physical() || !check_var_self_writable_fast(v))
+        if (!holder_views_are_physical(holder) || !check_var_self_writable_fast(v))
             return false;
         if (PREDICT_BRANCH_NOT_TAKEN(v->share_next != nullptr)) {
             if (!v->mem_ptr || !v->allocator) return false;
@@ -2268,7 +2272,7 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
         PyObject* g_obj = PyTuple_GET_ITEM(grads_tuple.obj, i);
         auto* gh = GET_RAW_PTR(VarHolder, g_obj);
         Var* gv = gh->var;
-        if (!gv || !gh->storage_views_are_physical()) Py_RETURN_NONE;
+        if (!gv || !holder_views_are_physical(gh)) Py_RETURN_NONE;
         if (!gv->is_finished() || gv->flag(VarFlags::_kept)
                 || gv->flag(VarFlags::_execution_failed)
                 || !gv->is_contiguous())
