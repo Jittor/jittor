@@ -1562,13 +1562,14 @@ static void populate_cached_release_and_wires(
             int op_id = plan.fuse_ops[ll + (int)fid1];
             int iid = 0;
             for (int ie = in_begin[op_id]; ie < in_begin[op_id + 1]; ++ie) {
+                if (plan.op_inputs[ie].second < 0) continue;
                 Var* v = plan.op_inputs[ie].first;
                 auto inserted = wire_var_index.try_emplace(v, (int32)wire.vars_plan.size());
                 if (inserted.second) {
                     wire.vars_plan.push_back({(uint32_t)ie, 1, 0});
                     wire.input_edge_indices.push_back((uint32_t)ie);
                 }
-                if (plan.op_inputs[ie].second >= 0) {
+                {
                     int iop_id;
                     int iv_id;
                     int producer_id = -1;

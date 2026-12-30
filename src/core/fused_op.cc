@@ -200,13 +200,17 @@ static void update_ops_impl(FusedOp& fop, bool build_edges) {
         Op* opi = fop.ops[fid1];
         int iid = 0;
         for (auto& in : fop.snapshot_inputs(opi)) {
+            // Control-only edges (reverse().index < 0) order scheduling only
+            // and carry no data; their source var may be fused away without
+            // backing storage. Do not register them as fused data inputs.
+            if (in.second < 0) continue;
             Var* i = in.first;
             auto inserted = fop.var_index.try_emplace(i, (int32)fop.vars.size());
             if (inserted.second) {
                 fop.vars.push_back({i, 0});
                 fop._inputs.emplace_back((Node*)i);
             }
-            if (build_edges && in.second >= 0) {
+            if (build_edges) {
                 int iop_id;
                 int iv_id;
                 int producer_id = -1;
