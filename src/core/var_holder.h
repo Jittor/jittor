@@ -90,7 +90,7 @@ VarPtr device_copy(Var* x, int device);
  * this record would outlive.
  */
 struct VarViewStep {
-    enum Kind { Slice, Transpose, Expand, Reshape, Reinterpret, Strided, InsertedAxes } kind;
+    enum Kind { Slice, Transpose, Expand, Reshape, Reinterpret, Strided, Detach, InsertedAxes } kind;
     VarSlices slices;
     NanoVector axes;
     NanoVector strides;

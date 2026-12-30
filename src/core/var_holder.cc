@@ -2943,8 +2943,6 @@ VarHolder* VarHolder::transpose_view_source() {
 // size [x_items(0) == y_items(1152)]"). Slices are left alone: they were
 // already only ever recorded against a compatible shape.
 static bool view_step_fits(Var* value, const VarViewStep& step) {
-    if (step.kind == VarViewStep::InsertedAxes)
-        return inserted_axes_fit(value, step.axes);
     if (step.kind == VarViewStep::Strided) {
         if (step.axes.size() != step.strides.size() || step.storage_offset < 0)
             return false;
@@ -2969,6 +2967,8 @@ static bool view_step_fits(Var* value, const VarViewStep& step) {
         for (int i=0; i<(int)step.axes.size(); ++i) target *= step.axes[i];
         return target * step.dtype.dsize() == value->num * value->dsize();
     }
+    if (step.kind == VarViewStep::InsertedAxes)
+        return inserted_axes_fit(value, step.axes);
     if (step.kind == VarViewStep::Slice) return true;
     // A transpose step stores the axes permutation, not a shape: it applies to
     // any value of the same rank.
@@ -3686,18 +3686,18 @@ VarHolder* VarHolder::storage_data_alias() {
     return alias;
 }
 
+VarHolder* VarHolder::inserted_axis_layout(NanoVector axes) {
+    VarViewStep step(VarViewStep::InsertedAxes, move(axes));
+    auto* out = new VarHolder(apply_view_step(grad_input(), step));
+    out->attach_view(this, move(step));
+    return out;
+}
+
 VarHolder* VarHolder::strided_view(
         NanoVector shape, NanoVector strides, int64 storage_offset) {
     auto* out = new VarHolder(make_strided_view(
         grad_input(), NanoVector(shape), NanoVector(strides), storage_offset, -1));
     out->attach_view(this, VarViewStep(move(shape), move(strides), storage_offset, var->dtype()));
-    return out;
-}
-
-VarHolder* VarHolder::inserted_axis_layout(NanoVector axes) {
-    VarViewStep step(VarViewStep::InsertedAxes, move(axes));
-    auto* out = new VarHolder(apply_view_step(grad_input(), step));
-    out->attach_view(this, move(step));
     return out;
 }
 
