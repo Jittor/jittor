@@ -1877,12 +1877,26 @@ def vander(x, N=None, increasing=False):
     return jt.stack(columns, dim=1)
 
 
+def _check_square_matrices(input, op_name):
+    shape = tuple(int(d) for d in input.shape)
+    if len(shape) < 2:
+        raise RuntimeError(
+            f"{op_name}: The input tensor A must have at least 2 dimensions."
+        )
+    if shape[-2] != shape[-1]:
+        raise RuntimeError(
+            f"{op_name}: A must be batches of square matrices, "
+            f"but they are {shape[-2]} by {shape[-1]} matrices"
+        )
+
+
 def eig(input, *, out=None):
     """torch.linalg.eig: native complex eigenvalues/vectors in the input's precision."""
     import jittor as jt
     import jittor.linalg as native_linalg
     if out is not None:
         raise NotImplementedError("torch.linalg.eig(out=...) is not supported")
+    _check_square_matrices(input, "linalg.eig")
     name = jt.core._checked_dtype_name(input.dtype)
     if not name.startswith("complex"):
         input = input.cast("complex128" if name == "float64" else "complex64")
@@ -1930,6 +1944,7 @@ def eigvalsh(input, UPLO="L", *, out=None):
     uplo = str(UPLO).upper()
     if uplo not in ("L", "U"):
         raise ValueError(f"torch.linalg.eigvalsh: expected UPLO to be 'L' or 'U', got {UPLO!r}")
+    _check_square_matrices(input, "linalg.eigvalsh")
     mat = _prepare_torch_eigh_input(input, uplo)
     w, _ = native_linalg.eigh(mat)
     return _real_eigenvalues(w)
@@ -1941,6 +1956,7 @@ def eigh(input, UPLO="L", *, out=None):
     uplo = str(UPLO).upper()
     if uplo not in ("L", "U"):
         raise ValueError(f"torch.linalg.eigh: expected UPLO to be 'L' or 'U', got {UPLO!r}")
+    _check_square_matrices(input, "linalg.eigh")
     mat = _prepare_torch_eigh_input(input, uplo)
     w, v = native_linalg.eigh(mat)
     w = _real_eigenvalues(w)
