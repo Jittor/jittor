@@ -23,8 +23,10 @@ def test_gamma_legacy_accelerators_keep_typed_kernel_registration(monkeypatch):
     # overload, so a float64 Var calls the device's own double-precision
     # routine instead of the ~1e-7 Lanczos series -- while `polygamma`'s CUDA
     # kernel is still hard-coded to `float`, which is what leaves one
-    # composite in the float64 row. A half Var has no device kernel on any
-    # width's registration, so all three composite.
+    # composite in the float64 row. On CUDA, `backends.cuda.kernels.math.gamma`
+    # registers `_fast_lgamma_cuda`/`_fast_digamma_cuda` for float32 and
+    # float16 (while `polygamma` composites for float16); legacy accelerators
+    # have no half device kernels so all three composite there.
     cuda_gamma = importlib.import_module("jittor.backends.cuda.kernels.math.gamma")
     legacy_rows = {
         "float32": (gamma._gamma_cuda, gamma._digamma_cuda, gamma._polygamma_cuda),

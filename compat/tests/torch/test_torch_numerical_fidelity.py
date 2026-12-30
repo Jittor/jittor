@@ -1992,18 +1992,19 @@ class TestTorchNumericalFidelity(unittest.TestCase):
         self.assertIn("device", record.detail)
 
     def test_native_owner_family_is_re_exported_not_wrapped(self):
-        """These three keep the *native* object as the stable one.
+        """These native-owned APIs keep the *native* object as the stable one.
 
         Wrapping them produced a second function object for the same API, so
         ``torch.repeat_interleave is jittor.repeat_interleave`` stopped holding
         and the object no longer pickled back to its ``jittor.misc`` owner --
-        two structure gates were red on exactly that.
+        two structure gates were red on exactly that. (``torch.tensordot`` now
+        uses its own Torch frontend owner tested in
+        ``test_tensordot_frontend_owner_and_result_type``.)
         """
         numerical = importlib.import_module(
             "jittor.compat.torch.installers.numerical")
         owners = {
             "outer": "jittor._core.var",
-            "tensordot": "jittor.nn.functional.tensor",
             "repeat_interleave": "jittor.ops.shape_ops",
         }
         for name, owner_module in owners.items():
