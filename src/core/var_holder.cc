@@ -372,6 +372,7 @@ VarHolder* meta_strided_view(VarHolder* base, vector<int64> shape,
     VarPtr output(move(op->outputs_holder[0]));
     op->set_inputs({source});
     op->init();
+    output->set_flag(VarFlags::_inference_tensor, source->flag(VarFlags::_inference_tensor));
     if (!source->autograd_alias) {
         source->autograd_alias = std::make_shared<AutogradAliasState>();
         source->autograd_alias->own_requires_grad = !source->is_stop_grad()
@@ -2730,6 +2731,7 @@ void VarHolder::attach_view(VarHolder* base, VarViewStep final_step,
                        phys_step_off, phys_root_bytes, nullptr,
                        nullptr, nullptr};
     view->base_weakref = base_wr.release();
+    var->set_flag(VarFlags::_inference_tensor, base->var->flag(VarFlags::_inference_tensor));
     if (root->views) root->views->prev = view;
     root->views = view;
     retain_python_view_base();
@@ -3510,6 +3512,11 @@ void VarHolder::rebind_view_result(VarPtr&& v, bool preserve_grad_policy,
 
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 void VarHolder::set_requires_grad(bool flag) {
+    if (PREDICT_BRANCH_NOT_TAKEN(
+            flag && var->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled())) {
+        USER_CHECK(false)
+            << "Setting requires_grad=True on inference tensor outside InferenceMode is not allowed.";
+    }
     if (autograd_policy.stop_outputs_when_inputs_stopped
             && !flag && get_requires_grad()) {
         var->check_alias_history();
@@ -3572,6 +3579,12 @@ void VarHolder::mark_custom_backward_view(VarHolder* base) {
 }
 
 VarHolder* VarHolder::check_inplace_autograd() {
+    if (PREDICT_BRANCH_NOT_TAKEN(
+            var->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled())) {
+        USER_CHECK(false)
+            << "Inplace update to inference tensor outside InferenceMode is not allowed. "
+               "You can make a clone to get a normal tensor before doing inplace update.";
+    }
     if (runtime_flag_no_grad() || !autograd_policy.stop_outputs_when_inputs_stopped) return this;
     if (get_requires_grad() && var->autograd_alias
             && var->autograd_alias->created_without_grad
@@ -3597,6 +3610,12 @@ void VarHolder::record_inplace_write() {
 
 void VarHolder::record_inplace_write_impl(
         std::unordered_set<std::shared_ptr<uint64>>* logical_versions) {
+    if (PREDICT_BRANCH_NOT_TAKEN(
+            var->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled())) {
+        USER_CHECK(false)
+            << "Inplace update to inference tensor outside InferenceMode is not allowed. "
+               "You can make a clone to get a normal tensor before doing inplace update.";
+    }
     var->note_storage_mutation();
     if (!var->autograd_alias) {
         // Explicit Tensor policy counts the first real write even if nobody
@@ -4078,6 +4097,12 @@ VarHolder* VarHolder::rebind_detached(VarHolder* v) {
 
 VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy, bool detached) {
     // Detached rebinding replaces the holder without reading either storage.
+    if (!detached && PREDICT_BRANCH_NOT_TAKEN(
+            var->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled())) {
+        USER_CHECK(false)
+            << "Inplace update to inference tensor outside InferenceMode is not allowed. "
+               "You can make a clone to get a normal tensor before doing inplace update.";
+    }
     if (!detached && var->is_meta != v->var->is_meta && metadata_write(this, v)) return this;
     if (!detached && preserve_grad_policy && autograd_policy.preserve_requires_grad_on_assignment) {
         v->set_requires_grad_impl(get_requires_grad());
@@ -4123,6 +4148,7 @@ VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy, bool 
         if (var->grad_hook) replacement->grad_hook = var->grad_hook;
         if (var->name.ptr && !replacement->name.ptr) replacement->name = var->name;
     } else {
+        replacement->set_flag(VarFlags::_inference_tensor, var->flag(VarFlags::_inference_tensor));
         assign_var(replacement.ptr, var, preserve_grad_policy);
     }
     const bool owned = var_holder_prev != nullptr;
