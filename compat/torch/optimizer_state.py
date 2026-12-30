@@ -14,6 +14,7 @@ from .optimizer_adam import _AdamStep
 from .. import optimizer_kinds as _optimizer_kinds
 from jittor.optim.algorithms import adam as _adam
 from jittor.optim.algorithms.sgd import (
+    MOMENTUM_INITIALIZED as _MOMENTUM_INITIALIZED,
     momentum_initialized_flags as _momentum_initialized_flags,
 )
 
@@ -126,6 +127,63 @@ def _adagrad_step_tensor(value):
     """Create Torch's host step scalar through its placement-aware factory."""
     torch_owner = get_install_context(jt).target_namespace
     return torch_owner.tensor(float(value), dtype=torch_owner.float32, device="cpu").stop_grad()
+
+
+# Parameter identities, live gradients and native slot arrays belong to the
+# optimizer. They are never hyperparameters in a Torch state dict.
+_RUNTIME_GROUP_FIELDS = frozenset({
+    "params", "grads", "_torch_steps", "_adagrad_steps", "_torch_adam_params",
+    _MOMENTUM_INITIALIZED,
+}).union(*_NATIVE_TO_TORCH_STATE.values())
+
+
+def _prepare_loaded_steps(group, slots, kind, g):
+    # Never reset counters in a shallow copy. The live Adam counters and SGD
+    # flags can still be referenced by callers of state or state_dict.
+    group.pop("_torch_steps", None)
+    if kind == "sgd":
+        group[_MOMENTUM_INITIALIZED] = [False] * len(slots)
+    if kind == "adagrad":
+        group["_adagrad_steps"] = [_adagrad_step_tensor(step) for _, step in slots]
+        return
+    steps = _param_steps(group)
+    for i, (state, step) in enumerate(slots):
+        if kind in ("adam", "adamw") and isinstance(state.get("step"), jt.Var):
+            steps[i] = state["step"]
+        elif (kind in ("adam", "adamw") and step == 0
+              and "exp_avg" in state and "exp_avg_sq" in state):
+            fused = group.get("fused") or group.get("capturable")
+            device = group["params"][i].device if fused else "cpu"
+            dtype = g.float64 if not fused and g.get_default_dtype() == g.float64 else g.float32
+            steps[i] = g.tensor(0., dtype=dtype, device=device)
+        else:
+            steps[i] = step
+
+
+def _prepare_loaded_group(current, saved, slots, kind):
+    """Build replacement state off to the side, including all fallible casts."""
+    g = get_install_context(jt).target_namespace
+    group = dict(current)
+    group.update((key, val) for key, val in saved.items() if key not in _RUNTIME_GROUP_FIELDS)
+    _prepare_loaded_steps(group, slots, kind, g)
+
+    for native, field in _NATIVE_TO_TORCH_STATE.get(kind, {}).items():
+        buffers = group.get(native)
+        if not isinstance(buffers, list):
+            continue
+        prepared = list(buffers)
+        for i, (old, (state, _)) in enumerate(zip(buffers, slots)):
+            if field in state and not (field == "momentum_buffer" and state[field] is None):
+                prepared[i] = _restore_state_buffer(state[field], group["params"][i], old, kind)
+                if kind == "sgd":
+                    group[_MOMENTUM_INITIALIZED][i] = True
+            elif isinstance(old, jt.Var):
+                # Absent parameters lose their state. Keep frontend tensors
+                # for SGD and native Vars for the native Adam kernels.
+                zeros_like = jt.zeros_like if type(old) is jt.Var else g.zeros_like
+                prepared[i] = zeros_like(old).stop_grad()
+        group[native] = prepared
+    return group
 
 
 def _step_count(value):

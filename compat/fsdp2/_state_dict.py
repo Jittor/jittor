@@ -26,13 +26,25 @@ def _checkpoint_entries(module):
             yield name, state, entry
 
 
-def _optimizer_checkpoint_parameter_names(module):
-    names = {}
+def _optimizer_checkpoint_parameter_names(module, optimizers=()):
+    names, owners = {}, {}
     for name, state, entry in _checkpoint_entries(module):
+        owners[id(state), id(entry)] = name
         if entry.full_param is not None:
             names[id(entry.full_param)] = name
         if entry.shard is not None:
             names[id(entry.shard)] = name
+    # A flat shard can have been replaced since optimizer construction.
+    # Resolve stale views by the owning state AND entry without rebinding
+    # a live optimizer until all checkpoint validation has succeeded.
+    for optimizer in optimizers:
+        for group in optimizer.param_groups:
+            for parameter in group["params"]:
+                if id(parameter) not in names:
+                    state, entry = shard._fsdp_param_entry(parameter)
+                    name = owners.get((id(state), id(entry)))
+                    if name is not None:
+                        names[id(parameter)] = name
     return names
 
 

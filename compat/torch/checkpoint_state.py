@@ -77,14 +77,14 @@ def _unwrapped_model(model):
     return model
 
 
-def _parameter_names(model):
+def _parameter_names(model, optimizers=()):
     model = _unwrapped_model(model)
     names = {}
     for name, parameter in model.named_parameters():
         names.setdefault(id(parameter), name)
     provider = _fsdp(model)
     if provider is not None:
-        names.update(provider._optimizer_checkpoint_parameter_names(model))
+        names.update(provider._optimizer_checkpoint_parameter_names(model, optimizers))
     return names
 
 
@@ -207,7 +207,6 @@ def _validate_optimizer_groups(names, optimizers, saved=()):
         for group in optimizer.param_groups:
             matches = set()
             for parameter in group["params"]:
-                # A stale FSDP view is rebound by the provider at load time.
                 name = names.get(id(parameter), id(parameter))
                 if name in claimed:
                     raise ValueError("duplicate optimizer checkpoint parameter owner: " + str(name))
@@ -430,45 +429,30 @@ def set_optimizer_state_dict(model, optimizers, optim_state_dict, *, options=Non
     if not optimizers:
         raise RuntimeError("Optimizers are not passed in but optim_only is set to True.")
     prepared = _prepare_optimizer_state(model, optimizers, optim_state_dict, options)
-    _load_optimizer_state(model, optimizers, prepared, options)
+    _load_optimizer_state(optimizers, prepared)
 
 
 def _prepare_optimizer_state(model, optimizers, optim_state_dict, options):
     state = _broadcast_state(optim_state_dict, options)
     if not state:
         raise RuntimeError("optimizer state_dict is empty but an optimizer was supplied")
-    names = _parameter_names(model)
+    from .optimizer_api import _prepare_checkpoint_load
+
+    provider = _fsdp(model)
+    names = _parameter_names(model, optimizers)
+    # Flattened dictionaries also resolve a parameter ID for every group.
+    # Validate ownership first so a foreign shard never leaks a raw KeyError.
+    for optimizer in optimizers:
+        for group in optimizer.param_groups:
+            if any(id(p) not in names for p in group["params"]):
+                raise ValueError("optimizer parameter does not belong to the model")
     state = _normalize_optimizer_aliases(state, _parameter_aliases(model, names))
     if "state" not in state:
         state = _unflatten(state, names, optimizers)
     if len(optimizers) > 1 or len(state["param_groups"]) > 1:
         _validate_optimizer_groups(names, optimizers, state["param_groups"])
-    # Validate load targets before a joint restore writes model weights.
-    # Only FSDP can still bind a stale shard view after loading the model.
-    provider = _fsdp(model)
-    for optimizer in optimizers:
-        for group in optimizer.param_groups:
-            for parameter in group["params"]:
-                name = names.get(id(parameter))
-                if name is None:
-                    if provider is not None:
-                        continue
-                    raise ValueError("optimizer parameter does not belong to the model")
-                if options.strict and state["state"]:
-                    _require_optimizer_state(parameter, name, state["state"])
-    return state, names, provider
-
-
-def _load_optimizer_state(model, optimizers, prepared, options):
-    state, names, provider = prepared
     if provider is not None and options.full_state_dict:
         state = provider._shard_optimizer_state_dict(model, state)
-    if provider is not None:
-        # FULL model loading can replace flat-entry shard views. Rebind the
-        # live optimizer through its existing owner before resolving FQNs.
-        for optimizer in optimizers:
-            provider.refresh_optimizer_fsdp_params(optimizer)
-        names = _parameter_names(model)
     plans = []
     for optimizer in optimizers:
         current = optimizer.state_dict()
@@ -481,17 +465,26 @@ def _load_optimizer_state(model, optimizers, prepared, options):
                     loaded_group.update((key, value) for key, value in saved.items() if key != "params")
             groups.append(loaded_group)
             for parameter, pid, name in zip(group["params"], current_group["params"], fqns):
-                # A stale FSDP view may only now have a canonical FQN.
-                if provider is not None and options.strict and state["state"]:
+                if options.strict and state["state"]:
                     _require_optimizer_state(parameter, name, state["state"])
                 if name in state["state"]:
                     # A host-offloaded checkpoint must resume with its moments
                     # on the parameter's actual device, never a CPU fallback.
                     values[pid] = _map_tree(state["state"][name],
                         lambda value, p=parameter: _torch().clone(value.to(device=p.device).detach()))
-        plans.append((optimizer, {"state": values, "param_groups": groups}))
-    for optimizer, state in plans:
-        optimizer.load_state_dict(state)
+        plans.append(_prepare_checkpoint_load(optimizer, {"state": values, "param_groups": groups}))
+    return provider, plans
+
+
+def _load_optimizer_state(optimizers, prepared):
+    provider, plans = prepared
+    if provider is not None:
+        # Loading FULL model weights can replace flat shard views. Plans
+        # address native moments by group and slot, not stale view identity.
+        for optimizer in optimizers:
+            provider.refresh_optimizer_fsdp_params(optimizer)
+    for apply in plans:
+        apply()
 
 
 def get_state_dict(model, optimizers=None, *, submodules=None, options=None):
@@ -512,5 +505,5 @@ def set_state_dict(model, optimizers=None, *, model_state_dict, optim_state_dict
     else:
         incompatible = _torch().nn.modules.module._IncompatibleKeys([], [])
     if optimizers:
-        _load_optimizer_state(model, optimizers, prepared, options)
+        _load_optimizer_state(optimizers, prepared)
     return incompatible
