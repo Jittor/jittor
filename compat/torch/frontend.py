@@ -10,6 +10,7 @@ import weakref
 from typing import Any, Callable, Optional
 
 from .nested import _TensorIdentityMeta
+from .tensor_state import _backend_accel_info
 
 
 def _is_size_argument(value):
@@ -86,39 +87,6 @@ def set_default_device_spelling(device):
 
 
 _BACKEND_IDS = {"cuda": 1, "acl": 2, "acl_legacy": 2, "rocm": 3, "corex": 4}
-_PLACEMENT_CACHE = {}
-
-
-def _backend_accel_info(core):
-    key = (id(core), core.registered_backends)
-    cached = _PLACEMENT_CACHE.get(key)
-    if cached is not None:
-        info, lifecycle = cached
-        # The native owner and the Python queue must both be ready in this PID.
-        if lifecycle is None or lifecycle.is_initialized():
-            return info
-        _PLACEMENT_CACHE.pop(key, None)
-        registered = info[0]
-    else:
-        registered = frozenset(core.registered_backends()) - {"cpu"}
-        lifecycle = None
-        if "acl" in registered:
-            from .installers import npu_lifecycle
-            if npu_lifecycle._acl_build():
-                lifecycle = npu_lifecycle
-    if lifecycle is not None:
-        lifecycle._lazy_init()
-    default_accel = next(iter(registered), "cuda")
-    counts = {name: core.backend_device_count(name) for name in registered}
-    info = (registered, default_accel, counts)
-    # A reentrant factory inside a deferred callback may use placement now,
-    # but a later callback can still fail and require the whole queue to retry.
-    if lifecycle is not None and not lifecycle.is_initialized():
-        return info
-    if len(_PLACEMENT_CACHE) > 8:
-        _PLACEMENT_CACHE.clear()
-    _PLACEMENT_CACHE[key] = (info, lifecycle)
-    return info
 
 
 def _placement_request(backend, device, like=None, default_placement=True):

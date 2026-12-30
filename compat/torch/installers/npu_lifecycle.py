@@ -127,6 +127,17 @@ def _lazy_init():
     jt.core._backend_frontend_init(_lazy_init_locked)
 
 
+def _prepare_placement():
+    """Initialize ACL and return the readiness check for cached placement."""
+    if not _acl_build():
+        return None
+    _lazy_init()
+    # A factory inside a deferred callback can use the device immediately.
+    # Do not publish its cache entry until the whole queue has succeeded.
+    # A later lookup must also reject an inherited or shut down runtime.
+    return is_initialized
+
+
 def init():
     _lazy_init()
 

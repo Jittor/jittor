@@ -136,7 +136,7 @@ def _placement_lookup(scope, monkeypatch):
     """Use the real placement cache with the passive host lifecycle above."""
     import sys
 
-    path = Path(__file__).resolve().parents[2] / "compat/torch/frontend.py"
+    path = Path(__file__).resolve().parents[2] / "compat/torch/tensor_state.py"
     tree = ast.parse(path.read_text())
     tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef)
                  and n.name == "_backend_accel_info"]

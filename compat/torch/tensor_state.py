@@ -42,6 +42,35 @@ _CONTEXT_CACHE: dict = {}
 _STATE_CACHE: WeakKeyDictionary[Any, Any] = WeakKeyDictionary()
 
 
+_PLACEMENT_CACHE = {}
+
+
+def _backend_accel_info(core):
+    """Cache device counts only while the backend's placement owner is ready."""
+    key = (id(core), core.registered_backends)
+    cached = _PLACEMENT_CACHE.get(key)
+    if cached is not None:
+        info, ready = cached
+        if ready is None or ready():
+            return info
+        _PLACEMENT_CACHE.pop(key, None)
+        registered = info[0]
+    else:
+        registered = frozenset(core.registered_backends()) - {"cpu"}
+    ready = None
+    if "acl" in registered:
+        from .installers import npu_lifecycle
+        ready = npu_lifecycle._prepare_placement()
+    default_accel = next(iter(registered), "cuda")
+    counts = {name: core.backend_device_count(name) for name in registered}
+    info = (registered, default_accel, counts)
+    if ready is None or ready():
+        if len(_PLACEMENT_CACHE) > 8:
+            _PLACEMENT_CACHE.clear()
+        _PLACEMENT_CACHE[key] = (info, ready)
+    return info
+
+
 _EXTRA_CACHE_CLEARERS = []
 
 

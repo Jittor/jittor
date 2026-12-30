@@ -572,6 +572,7 @@ class TestTorchCompatStructure(unittest.TestCase):
             "nn_init.py", "cuda", "npu.py", "distributed.py", "data.py",
             "distributions.py", "numerical", "compiler.py", "package.py",
             "export.py", "pipelining.py", "utilities.py",
+            "npu_lifecycle.py", "npu_streams.py", "npu_types.py",
         }
         self.assertEqual(
             {path.name for path in installers.iterdir()
