@@ -869,7 +869,32 @@ def _register_fx_fidelity(graph_module_cls):
         "Reports membership in the side-effectful callable registry.")
 
 
-_COMPILER_PLACEHOLDERS = frozenset((OptimizedModule,))
+class _FXGraphPickler:
+    "Allow importing optional AOT tools while rejecting graph artifacts."
+
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError("Serializing compiled FX graphs requires a graph compiler")
+
+    @staticmethod
+    def dumps(obj, options=None):
+        raise NotImplementedError("Serializing compiled FX graphs requires a graph compiler")
+
+    @staticmethod
+    def loads(data, fake_mode):
+        raise NotImplementedError("Loading compiled FX graphs requires a graph compiler")
+
+    def reducer_override(self, obj):
+        raise NotImplementedError("FX graph reducers require a graph compiler")
+
+
+class _FXPicklerOptions:
+    def __init__(self, ops_filter=None, node_metadata_key_filter=None, ignore_raw_node=False):
+        self.ops_filter = ops_filter
+        self.node_metadata_key_filter = node_metadata_key_filter
+        self.ignore_raw_node = ignore_raw_node
+
+
+_COMPILER_PLACEHOLDERS = frozenset((OptimizedModule, _FXGraphPickler, _FXPicklerOptions))
 
 
 def _register_compiler_fidelity(ctx):
@@ -1594,6 +1619,11 @@ def install(ctx):
     _fx.interpreter = _fx_interpreter
     _fx._symbolic_trace = _fx_symbolic
     _fx._compatibility = _fx_compat
+    _fx_pickler = _types2.ModuleType("torch.fx._graph_pickler")
+    _fx_pickler.GraphPickler = _FXGraphPickler
+    _fx_pickler.Options = _FXPicklerOptions
+    _fx._graph_pickler = _fx_pickler
+    _modules["torch.fx._graph_pickler"] = _fx_pickler
     _modules["torch.fx"] = _fx
     _modules["torch.fx.node"] = _fx_node
     _modules["torch.fx.graph"] = _fx_graph
