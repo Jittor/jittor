@@ -100,9 +100,11 @@ struct PublicDispatch {
             PyModuleDef_HEAD_INIT, "jittor_core._dispatch", nullptr, sizeof(PublicDispatch),
             nullptr, nullptr, traverse, clear, release
         };
-        PyObjHolder module(PyModule_Create(&definition));
+        PyObjHolder module;
+        module.obj = PyModule_Create(&definition);
         if (!module.obj) return nullptr;
-        PyObjHolder name(PyUnicode_FromString(path));
+        PyObjHolder name;
+        name.obj = PyUnicode_FromString(path);
         if (!name.obj) return nullptr;
         Py_INCREF(state);
         get(module.obj)->state = state;

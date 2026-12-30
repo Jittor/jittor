@@ -3498,78 +3498,18 @@ PyObject* lt_linear_act_build(PyObject* x, PyObject* weight, PyObject* bias,
     return build_lt_linear_inference(x, weight, bias, rows, cin, cout, dtype, capture, act);
 }
 
-PyObject* module_call_native(PyObject* module, PyObject* args, PyObject* kwargs) {
-    if (!slow) throw std::runtime_error("the native module call is not bound");
-    if (kwargs == Py_None || (kwargs && !PyDict_GET_SIZE(kwargs))) kwargs = nullptr;
-    TypeInfo& info = info_of(Py_TYPE(module));
-    // Placement follows the first tensor argument. Without one that has an
-    // explicit placement, an active `with torch.device(...)` is resolved in
-    // Python; otherwise the module's own placed parameters decide -- see
-    // `first_placed_module_var`.
-    PyObject* like = first_var(args, kwargs);
-    Var* like_var = like ? GET_RAW_PTR(VarHolder, like)->var : nullptr;
-    if (!like_var || !like_var->placement.explicit_backend) {
-        PyObjHolder active(PyObject_CallObject(device_context, nullptr));
-        if (active.obj != Py_None) return call_with(slow, module, args, kwargs);
-        // No input placement to follow: the module's own explicitly placed
-        // parameters decide, so the forward runs where its operands live.
-        // Leaving it to the runtime put a default-CPU module's intermediates
-        // on the accelerator, and the first two-operand op refused the mix
-        // (the portable convolution under autocast).
-        if (Var* placed = first_placed_module_var(module)) like_var = placed;
+// The C++ test probe arms only the calling thread and never enters the Python API.
+static thread_local bool fail_next_module_flush = false;
+EXTERN_LIB void test_arm_module_flush_failure(bool armed) {
+    fail_next_module_flush = armed;
+}
+
+static inline void flush_module_boundary() {
+    if (PREDICT_BRANCH_NOT_TAKEN(fail_next_module_flush)) {
+        fail_next_module_flush = false;
+        throw std::runtime_error("injected module boundary flush failure");
     }
-    PyObject* type_token = enter_module_tensor_type(info.tensor_type);
-    PyObject* placement_token = nullptr;
-    auto previous_precision = current_float32_precision_policy();
-    bool precision_changed = false;
-    int previous_policy = -1;
-    PyObject* result = nullptr;
-    try {
-        int matmul, cudnn;
-        if (!frontend_precision_tiers(info.tensor_type, matmul, cudnn)) {
-            PyObjHolder tiers(PyObject_CallMethod(info.tensor_type, "_frontend_precision_policy", nullptr));
-            matmul = int(PyLong_AsLong(PyTuple_GET_ITEM(tiers.obj, 0)));
-            cudnn = int(PyLong_AsLong(PyTuple_GET_ITEM(tiers.obj, 1)));
-        }
-        if (previous_precision.matmul != matmul || previous_precision.cudnn != cudnn) {
-            set_float32_precision_policy({matmul, cudnn});
-            precision_changed = true;
-        }
-        if (like_var && like_var->placement.explicit_backend)
-            placement_token = enter_module_tensor_placement(
-                int(like_var->placement.device.backend), std::max(like_var->device_id, 0));
-        int cur_policy = get_autograd_policy();
-        if (cur_policy != 3) {
-            previous_policy = cur_policy;
-            set_autograd_policy(true, true);
-        }
-        if (!shortcut(module, info)) {
-            result = call_with(info.native_call, module, args, kwargs);
-            if (result && parallel_linear_scope && !kwargs && PyTuple_GET_SIZE(args) == 1)
-                maybe_record_gated_mlp_discovery(module, PyTuple_GET_ITEM(args, 0));
-        } else if (prefer_forward_fn && standard_rms_norm)
-            result = dispatch_native(module, info, ModuleArguments(args, kwargs));
-        else
-            result = call_with(dispatch_module_call, module, args, kwargs);
-    } catch (...) {
-        if (previous_policy >= 0) set_autograd_policy(previous_policy & 1, previous_policy & 2);
-        if (precision_changed) set_float32_precision_policy(previous_precision);
-        if (placement_token) { leave_module_tensor_placement(placement_token); Py_DECREF(placement_token); }
-        leave_module_tensor_type(type_token);
-        Py_DECREF(type_token);
-        throw;
-    }
-    PyObject *error_type, *error_value, *error_tb;
-    PyErr_Fetch(&error_type, &error_value, &error_tb);
-    if (previous_policy >= 0) set_autograd_policy(previous_policy & 1, previous_policy & 2);
-    // A module boundary: where a batch is cut for the worker thread.
-    if (result && !error_type) runtime_executor().flush_at_module_boundary();
-    if (precision_changed) set_float32_precision_policy(previous_precision);
-    if (placement_token) { leave_module_tensor_placement(placement_token); Py_DECREF(placement_token); }
-    leave_module_tensor_type(type_token);
-    Py_DECREF(type_token);
-    PyErr_Restore(error_type, error_value, error_tb);
-    return result;
+    runtime_executor().flush_at_module_boundary();
 }
 
 namespace {
@@ -3595,14 +3535,64 @@ struct FastModuleCallScopeGuard {
     bool depth_bumped = false;
     PyObject* depth_holder = nullptr;
 
-    ~FastModuleCallScopeGuard() {
-        PyObject *et = nullptr, *ev = nullptr, *etb = nullptr;
-        PyErr_Fetch(&et, &ev, &etb);
+    PyObjHolder result;
+
+    bool enter(TypeInfo& info, Var* like_var) {
+        previous_precision = current_float32_precision_policy();
+        type_token = enter_module_tensor_type(info.tensor_type);
+        if (!type_token) return false;
+
+        int matmul, cudnn;
+        if (!frontend_precision_tiers(info.tensor_type, matmul, cudnn)) {
+            PyObject* raw_tiers = PyObject_CallMethod(info.tensor_type, "_frontend_precision_policy", nullptr);
+            if (!raw_tiers) return false;
+            PyObjHolder tiers(raw_tiers);
+            matmul = int(PyLong_AsLong(PyTuple_GET_ITEM(tiers.obj, 0)));
+            cudnn = int(PyLong_AsLong(PyTuple_GET_ITEM(tiers.obj, 1)));
+            if (PyErr_Occurred()) return false;
+        }
+        if (previous_precision.matmul != matmul || previous_precision.cudnn != cudnn) {
+            set_float32_precision_policy({matmul, cudnn});
+            precision_changed = true;
+        }
+        if (like_var && like_var->placement.explicit_backend) {
+            placement_token = enter_module_tensor_placement(
+                int(like_var->placement.device.backend), std::max(like_var->device_id, 0));
+            if (!placement_token) return false;
+        }
+        int cur_policy = get_autograd_policy();
+        if (cur_policy != 3) {
+            previous_policy = cur_policy;
+            set_autograd_policy(true, true);
+        }
+        return true;
+    }
+
+    void restore_call_state() {
         if (depth_bumped && depth_holder && py_int_zero) {
             if (PyObject_SetAttr(depth_holder, interned(call_depth_slot_key, "depth"), py_int_zero) < 0)
                 PyErr_Clear();
+            depth_bumped = false;
         }
-        if (previous_policy >= 0) set_autograd_policy(previous_policy & 1, previous_policy & 2);
+        if (previous_policy >= 0) {
+            set_autograd_policy(previous_policy & 1, previous_policy & 2);
+            previous_policy = -1;
+        }
+    }
+
+    PyObject* finish() {
+        if (!result.obj || PyErr_Occurred()) return nullptr;
+        // End call depth and autograd before the executor cuts a batch.
+        // Keep placement, precision, type and the result alive through flush.
+        restore_call_state();
+        flush_module_boundary();
+        return result.release();
+    }
+
+    ~FastModuleCallScopeGuard() {
+        PyObject *et = nullptr, *ev = nullptr, *etb = nullptr;
+        PyErr_Fetch(&et, &ev, &etb);
+        restore_call_state();
         if (precision_changed) set_float32_precision_policy(previous_precision);
         if (placement_token) {
             leave_module_tensor_placement(placement_token);
@@ -3615,6 +3605,43 @@ struct FastModuleCallScopeGuard {
         PyErr_Restore(et, ev, etb);
     }
 };
+
+} // namespace
+
+PyObject* module_call_native(PyObject* module, PyObject* args, PyObject* kwargs) {
+    if (!slow) throw std::runtime_error("the native module call is not bound");
+    if (kwargs == Py_None || (kwargs && !PyDict_GET_SIZE(kwargs))) kwargs = nullptr;
+    TypeInfo& info = info_of(Py_TYPE(module));
+    // Placement follows the first tensor argument. Without one that has an
+    // explicit placement, an active `with torch.device(...)` is resolved in
+    // Python; otherwise the module's own placed parameters decide -- see
+    // `first_placed_module_var`.
+    PyObject* like = first_var(args, kwargs);
+    Var* like_var = like ? GET_RAW_PTR(VarHolder, like)->var : nullptr;
+    if (!like_var || !like_var->placement.explicit_backend) {
+        PyObjHolder active(PyObject_CallObject(device_context, nullptr));
+        if (active.obj != Py_None) return call_with(slow, module, args, kwargs);
+        // No input placement to follow: the module's own explicitly placed
+        // parameters decide, so the forward runs where its operands live.
+        // Leaving it to the runtime put a default-CPU module's intermediates
+        // on the accelerator, and the first two-operand op refused the mix
+        // (the portable convolution under autocast).
+        if (Var* placed = first_placed_module_var(module)) like_var = placed;
+    }
+    FastModuleCallScopeGuard scope;
+    if (!scope.enter(info, like_var)) return nullptr;
+    if (!shortcut(module, info)) {
+        scope.result.obj = call_with(info.native_call, module, args, kwargs);
+        if (scope.result.obj && parallel_linear_scope && !kwargs && PyTuple_GET_SIZE(args) == 1)
+            maybe_record_gated_mlp_discovery(module, PyTuple_GET_ITEM(args, 0));
+    } else if (prefer_forward_fn && standard_rms_norm)
+        scope.result.obj = dispatch_native(module, info, ModuleArguments(args, kwargs));
+    else
+        scope.result.obj = call_with(dispatch_module_call, module, args, kwargs);
+    return scope.finish();
+}
+
+namespace {
 
 PyObject* fast_module_call_method(PyObject* module, PyObject* const* args,
                                   Py_ssize_t n, PyObject* kwnames) {
@@ -3668,34 +3695,8 @@ PyObject* fast_module_call_method(PyObject* module, PyObject* const* args,
         }
 
         FastModuleCallScopeGuard scope;
-        scope.previous_precision = current_float32_precision_policy();
-        scope.type_token = enter_module_tensor_type(info.tensor_type);
-        if (!scope.type_token) return nullptr;
-
-        int matmul, cudnn;
-        if (!frontend_precision_tiers(info.tensor_type, matmul, cudnn)) {
-            PyObject* raw_tiers = PyObject_CallMethod(info.tensor_type, "_frontend_precision_policy", nullptr);
-            if (!raw_tiers) return nullptr;
-            PyObjHolder tiers(raw_tiers);
-            matmul = int(PyLong_AsLong(PyTuple_GET_ITEM(tiers.obj, 0)));
-            cudnn = int(PyLong_AsLong(PyTuple_GET_ITEM(tiers.obj, 1)));
-            if (PyErr_Occurred()) return nullptr;
-        }
-        if (scope.previous_precision.matmul != matmul || scope.previous_precision.cudnn != cudnn) {
-            set_float32_precision_policy({matmul, cudnn});
-            scope.precision_changed = true;
-        }
-        if (like_var && like_var->placement.explicit_backend) {
-            scope.placement_token = enter_module_tensor_placement(
-                int(like_var->placement.device.backend), std::max(like_var->device_id, 0));
-            if (!scope.placement_token) return nullptr;
-        }
-        int cur_policy = get_autograd_policy();
-        if (cur_policy != 3) {
-            scope.previous_policy = cur_policy;
-            set_autograd_policy(true, true);
-        }
-        PyObject* result = nullptr;
+        if (!scope.enter(info, like_var)) return nullptr;
+        auto& result = scope.result.obj;
         if (!shortcut(module, info, &scope.depth_holder)) {
             result = call_with_vec(info.native_call, module, args, n);
             if (result && parallel_linear_scope && n == 1)
@@ -3714,26 +3715,7 @@ PyObject* fast_module_call_method(PyObject* module, PyObject* const* args,
             else
                 result = call_with_vec(dispatch_module_call, module, args, n);
         }
-        if (result && !PyErr_Occurred()) {
-            // Restore depth & autograd policy before flushing at module boundary,
-            // matching module_call_native ordering while keeping precision/placement/type active.
-            if (scope.depth_bumped && scope.depth_holder && py_int_zero) {
-                if (PyObject_SetAttr(scope.depth_holder, interned(call_depth_slot_key, "depth"), py_int_zero) < 0)
-                    PyErr_Clear();
-                scope.depth_bumped = false;
-            }
-            if (scope.previous_policy >= 0) {
-                set_autograd_policy(scope.previous_policy & 1, scope.previous_policy & 2);
-                scope.previous_policy = -1;
-            }
-            try {
-                runtime_executor().flush_at_module_boundary();
-            } catch (...) {
-                Py_CLEAR(result);
-                throw;
-            }
-        }
-        return result;
+        return scope.finish();
     } catch (const std::exception& error) {
         if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
         return nullptr;

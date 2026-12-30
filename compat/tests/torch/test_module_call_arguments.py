@@ -1,4 +1,7 @@
 """Module calls preserve argument identity, Python errors and context scope."""
+import gc
+import weakref
+
 import jittor as jt
 import pytest
 import torch
@@ -124,3 +127,56 @@ def test_nested_hook_failure_restores_outer_call_depth(device, failure):
             assert result.device.type == device and result.item() == value + 3
             assert Module._call_depth == 0
     assert seen and all(depth == 2 for _, depth in seen)
+
+
+@pytest.fixture(scope="module")
+def flush_probe():
+    import jittor_utils
+    return jittor_utils.compile_module(r'''
+#include "core/common.h"
+namespace jittor {
+EXTERN_LIB void test_arm_module_flush_failure(bool armed);
+// @pyjt(arm)
+void arm(bool armed) { test_arm_module_flush_failure(armed); }
+}
+''', jt.compiler.cc_flags + " " + jt.compiler.opt_flags)
+
+
+@pytest.mark.parametrize("keyword", [False, True])
+def test_failed_boundary_flush_releases_result_and_restores_scope(flush_probe, keyword):
+    from jittor._core.module import Module
+
+    refs = []
+
+    class Result:
+        pass
+
+    class Layer(torch.nn.Module):
+        def forward(self, value):
+            result = Result()
+            refs.append(weakref.ref(result))
+            return result
+
+    def state():
+        return (type(jt.zeros(1)), jt.core._current_tensor_placement(),
+                jt.core._get_autograd_policy(), jt.core.float32_precision_state(),
+                Module._call_depth)
+
+    layer = Layer()
+    x = torch.ones(1, device="cpu")
+    with jt.flag_scope(auto_graph_replay=0):
+        before = state()
+        flush_probe.arm(True)
+        try:
+            with pytest.raises(RuntimeError, match="injected module boundary flush"):
+                if keyword:
+                    layer(value=x)
+                else:
+                    layer(x)
+        finally:
+            flush_probe.arm(False)
+        gc.collect()
+        assert refs[0]() is None
+        assert state() == before
+        assert isinstance(layer(x), Result)
+        assert state() == before
