@@ -8,7 +8,6 @@ from .._runtime.dispatch import backend_op
 _BACKEND_REPEAT = backend_op("repeat")
 
 
-
 def repeat(x, *shape):
     '''
     Repeats this var along the specified dimensions.
@@ -34,6 +33,25 @@ def repeat(x, *shape):
     '''
     if len(shape) == 1 and isinstance(shape[0], Sequence):
         shape = shape[0]
+    counts = []
+    for size in shape:
+        if (isinstance(size, int) or isinstance(size, np.integer)) and not isinstance(size, bool):
+            count = int(size)
+        elif isinstance(size, np.ndarray) and size.ndim == 0 and np.issubdtype(size.dtype, np.integer):
+            count = int(size.item())
+        else:
+            from jittor_core import Var
+            if not (isinstance(size, Var) and size.ndim == 0 and size.dtype.is_int() and not size.dtype.is_bool()):
+                raise TypeError("repeat expects integer counts or scalar integer tensors")
+            from .._runtime import step_capture
+            # Replaying a different count would change the output shape.
+            # Let the host read refuse capture if no scalar guard is available.
+            value = step_capture.guarded_scalar(size) if step_capture.tracing() else None
+            count = int(size.item() if value is None else value)
+        if count < 0:
+            raise ValueError("repeat counts must be non-negative")
+        counts.append(count)
+    shape = tuple(counts)
     if all(size == 1 for size in shape):
         result = x.clone()
         if len(shape) > x.ndim:
@@ -41,21 +59,11 @@ def repeat(x, *shape):
         return result
     len_x_shape = len(x.shape)
     len_shape = len(shape)
-    if (
-        hasattr(np, "integer")
-        and len_x_shape >= 1
-        and 1 <= max(len_x_shape, len_shape) <= 6
-        and all(isinstance(s, (int, np.integer)) and not isinstance(s, bool) and int(s) >= 0 for s in shape)
-    ):
+    if hasattr(np, "integer") and len_x_shape >= 1 and max(len_x_shape, len_shape) <= 6:
+        x_in = x
         if len_x_shape < len_shape:
             x_in = x.reshape((1,) * (len_shape - len_x_shape) + tuple(x.shape))
-            reps = [int(s) for s in shape]
-        elif len_x_shape > len_shape:
-            x_in = x
-            reps = [1] * (len_x_shape - len_shape) + [int(s) for s in shape]
-        else:
-            x_in = x
-            reps = [int(s) for s in shape]
+        reps = [1] * (len_x_shape - len_shape) + counts
         res = _BACKEND_REPEAT(x_in, reps)
         if res is not None:
             return res

@@ -36,7 +36,7 @@ TryExecutorEntryScope::~TryExecutorEntryScope() {
     entry_mutex.unlock();
 }
 
-ExecutorEntryScope::ExecutorEntryScope() : owns(entry_depth == 0) {
+ExecutorEntryScope::ExecutorEntryScope() : owns(entry_depth == 0), entered(true) {
     if (owns) {
         if (!entry_mutex.try_lock()) {
             // Let go of the graph lock as well while blocking: the thread inside
@@ -57,7 +57,26 @@ ExecutorEntryScope::ExecutorEntryScope() : owns(entry_depth == 0) {
     entry_depth++;
 }
 
+ExecutorEntryScope::ExecutorEntryScope(NonBlocking) : owns(false), entered(false) {
+    if (entry_depth > 0) {
+        entered = true;
+        entry_depth++;
+        return;
+    }
+    if (!entry_mutex.try_lock())
+        return;
+    owns = true;
+    entered = true;
+    if (accelerator_backend_id() != BackendId::Cpu) {
+        const auto& ops = backend_ops(accelerator_backend_id());
+        if (ops.caller_device && ops.restore_caller_device)
+            caller_device = ops.caller_device();
+    }
+    entry_depth++;
+}
+
 ExecutorEntryScope::~ExecutorEntryScope() {
+    if (!entered) return;
     entry_depth--;
     if (owns && caller_device >= 0) {
         const auto& ops = backend_ops(accelerator_backend_id());

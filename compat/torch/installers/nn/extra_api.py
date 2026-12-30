@@ -2654,9 +2654,8 @@ def _api_prune_is_pruned(module):
 
 
 def _api_F_relu_(input):
-    from ..tensor.method_api import _ip
-    nn = get_install_context(jt).target_namespace.nn
-    return _ip(input, nn.relu(input), preserve_storage=True)
+    from .functional import _api_F_relu
+    return _api_F_relu(input, inplace=True)
 
 
 class _WeightNorm(nn.Module):

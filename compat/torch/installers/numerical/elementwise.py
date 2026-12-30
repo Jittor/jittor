@@ -332,24 +332,22 @@ def log_softmax(input, dim=None, dtype=None, **kwargs):
 
 def relu(input, **kwargs):
     """Compute elementwise rectified linear activation."""
-    if not kwargs:
+    from . import jt
+    if not kwargs and (jt.flags.no_grad or not getattr(input, "requires_grad", False)):
         if not _CE_PROBED:
             _probe_cuda_eager()
         if _CE_UNARY is not None:
             res = _CE_UNARY(input, 16)
             if res is not None:
                 return res
-    from . import (
-        jt,
-    )
-    return jt.nn.relu(input)
+    from ..nn.functional import _api_F_relu
+    return _api_F_relu(input, inplace=False)
 
 
 def relu_(input):
     """In-place elementwise rectified linear activation matching ``torch.relu_``."""
-    from . import jt
-    from ..tensor.method_api import _ip
-    return _ip(input, jt.nn.relu(input))
+    from ..nn.functional import _api_F_relu
+    return _api_F_relu(input, inplace=True)
 
 
 def selu_(input):
@@ -713,19 +711,45 @@ def diff(x, n=1, dim=-1, prepend=None, append=None):
     return _diff_impl(x, n=n, dim=dim, prepend=prepend, append=append)
 
 
-def square(x):
-    """Return the elementwise square of a tensor."""
-    if not _CE_PROBED:
-        _probe_cuda_eager()
-    if _CE_UNARY is not None:
-        res = _CE_UNARY(x, 51)
-        if res is not None:
-            return res
-    from jittor._runtime.dispatch import backend_op
-    res = backend_op("unary_ext")(x, 51, 0.0, 0.0, 0)
-    if res is not None:
-        return res
-    return x * x
+_SQUARE_UNSET = object()
+
+
+def square(input=_SQUARE_UNSET, *, out=None, **kwargs):
+    """Return the elementwise square of a tensor, with optional ``out=``."""
+    if "x" in kwargs:
+        if input is not _SQUARE_UNSET:
+            raise TypeError("square() got multiple values for argument 'input'")
+        input = kwargs.pop("x")
+    if kwargs:
+        unexpected = next(iter(kwargs))
+        raise TypeError(f"square() got an unexpected keyword argument {unexpected!r}")
+    if input is _SQUARE_UNSET:
+        raise TypeError("square() missing 1 required positional argument: 'input'")
+    if not isinstance(input, jt.Var):
+        raise TypeError(f"square(): argument 'input' must be Tensor, not {type(input).__name__}")
+    if out is not None:
+        from ..core import _check_elementwise_overlap
+        if not isinstance(out, jt.Var):
+            raise TypeError(f"square(): argument 'out' must be Tensor, not {type(out).__name__}")
+        _check_elementwise_overlap(out, input, "square")
+    res = None
+    if var_dtype_name(input) == "bool":
+        x = input.cast("int64")
+        res = x * x
+    else:
+        if not _CE_PROBED:
+            _probe_cuda_eager()
+        if _CE_UNARY is not None:
+            res = _CE_UNARY(input, 51)
+        if res is None:
+            from jittor._runtime.dispatch import backend_op
+            res = backend_op("unary_ext")(input, 51, 0.0, 0.0, 0)
+        if res is None:
+            res = input * input
+    if out is not None:
+        from ..core import _write_tensor_out
+        return _write_tensor_out(out, res, "square", inputs=(input,))
+    return res
 
 
 def _integer_result(dtype):

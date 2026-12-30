@@ -1268,8 +1268,8 @@ VarPtr UnaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     // input is not held for this (see `no_need_back_in`).
     if (ns == ns_relu) {
         auto zero = make_number(0, y);
-        auto positive = make_binary(y, zero, ns_greater);
-        return make_ternary(positive, dout, make_number(0, dout));
+        auto le_zero = make_binary(y, zero, ns_less_equal);
+        return make_ternary(le_zero, make_number(0, dout), dout);
     }
     // dsigmoid(x) = sigmoid(x) - sigmoid(x)^2
     if (ns == ns_sigmoid) {
