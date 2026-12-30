@@ -87,6 +87,11 @@ PyObject* lt_linear_act_build(PyObject* x, PyObject* weight, PyObject* bias,
                               int64 rows, int64 cin, int64 cout,
                               bool half, bool capture, const string& act);
 
+// Planning-time FusionRole::kEpilogueFusible consumer for CUDA cuBLASLt linear +
+// activation ("relu" or "gelu_tanh"). Returns None on decline (never raises).
+// @pyjt(_try_cuda_linear_epilogue_consumer)
+PyObject* try_cuda_linear_epilogue_consumer_py(PyObject* x, const string& act);
+
 // The ROCm provider's inference source, with its optional SiLU, using the
 // same source builder and dense-input adaptation as its Python CodeOp.
 // @pyjt(_group_norm_rocm_build)

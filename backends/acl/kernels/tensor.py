@@ -120,10 +120,37 @@ def cummax_acl(x, dim):
     return None
 
 
-def cumprod_acl(x, dim=-1):
+_SCAN_OP_SUM = 0
+_SCAN_OP_PROD = 1
+
+
+def _normalize_acl_dim(dim, ndim):
+    d = int(dim)
+    if d < 0:
+        d += ndim
+    return d if 0 <= d < ndim else None
+
+
+def _scan_acl(x, dim, op_code):
+    d = _normalize_acl_dim(dim, x.ndim)
+    if d is None:
+        return None
     if 1 <= x.ndim <= 8 and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
-        return jt.ops.scan(x, int(dim), 1, False, False)
+        return jt.core.ops.scan(x, d, op_code, False, False)
     return None
+
+
+def cumprod_acl(x, dim=-1):
+    return _scan_acl(x, dim, _SCAN_OP_PROD)
+
+
+def trace_acl(x):
+    """ACL 2-D matrix trace without CPU fallback on forward or backward."""
+    if not (x.ndim == 2 and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES)):
+        return None
+    if getattr(jt.flags, "no_grad", 0) or x.is_stop_grad():
+        return jt.diagonal(x, 0, 0, 1).sum()
+    return jt.diag(x).sum()
 
 
 def histc_acl(x, bins, min_val, max_val):
@@ -348,13 +375,19 @@ def multinomial_single_draw_acl(weights, num_samples=1, replacement=False):
 
 
 def cumsum_acl(input, dim=-1):
-    if input.ndim == 0 or input.numel() == 0:
+    if input.ndim == 0:
+        return input.clone() if int(dim) in (0, -1) else None
+    d = _normalize_acl_dim(dim, input.ndim)
+    if d is None:
+        return None
+    if input.numel() == 0:
         return input.clone()
     if _dt_in(input, ("bool",)):
         raise NotImplementedError("cumsum is not implemented for Bool on ACL")
-    if 1 <= input.ndim <= 8 and _dt_in(input, _ACL_FLOAT_AND_INT_DTYPES):
-        return jt.ops.scan(input, int(dim), 0, False, False)
-    return CumsumACL()(input, dim)
+    out = _scan_acl(input, d, _SCAN_OP_SUM)
+    if out is not None:
+        return out
+    return CumsumACL()(input, d)
 
 
 def index_acl(inshape: Union[jt.Var, list], dim=None, dtype="int32"):
@@ -732,20 +765,40 @@ def _getitem_without_none(x, items):
 
 
 def _get_insert_positions(x, slices):
-    result = []
-    pos = 0
-    not_none_cnt = sum(1 for item in slices if item is not None)
-    for item in slices:
+    """Count the broadcast axes of advanced indices exactly once."""
+    if not any(item is None for item in slices):
+        return []
+    from .ops._slices import expand_slices
+
+    items = expand_slices(slices, x.ndim, pad=False)
+    if items is None:
+        raise IndexError("too many indices or multiple ellipses")
+    advanced = []
+    rank = 0
+    for axis, item in enumerate(items):
         if isinstance(item, jt.Var):
-            pos += 1
-        elif isinstance(item, int):
-            continue
-        elif item is None:
-            result.append(pos)
-            pos += 1
-        elif item is Ellipsis:
-            pos += 1 + x.ndim - not_none_cnt
+            width = 1 if _jittor_dtype_name(item.dtype) == "bool" else item.ndim
+        elif isinstance(item, list):
+            width = 1
         else:
+            continue
+        if width:
+            advanced.append(axis)
+            rank = max(rank, width)
+    # A separating slice or new axis moves the shared broadcast block to
+    # the front. Integer scalars consume an input axis but emit no axis.
+    first = advanced[0] if advanced else 0
+    if advanced and any(item is None or isinstance(item, slice)
+                        for item in items[first:advanced[-1]]):
+        first = 0
+    pos = 0
+    result = []
+    for i, item in enumerate(items):
+        if i == first:
+            pos += rank
+        if item is None:
+            result.append(pos)
+        if item is None or isinstance(item, slice):
             pos += 1
     return result
 

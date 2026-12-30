@@ -131,6 +131,16 @@ def torch_namespace_owned(root_module):
             continue
         parent_name, attr = name.rsplit(".", 1)
         parent = owned.get(parent_name)
+        if name == "torch.multiprocessing.spawn":
+            # The parent intentionally exports the child module's function.
+            # Check both against its owner so replacing both cannot pass.
+            installer = sys.modules.get("jittor.compat.torch.installers.multiprocessing")
+            spawn = vars(installer).get("spawn") if installer is not None else None
+            if (parent is None or not callable(spawn)
+                    or vars(parent).get("spawn") is not spawn
+                    or vars(module).get("spawn") is not spawn):
+                return False
+            continue
         if parent is not None and getattr(parent, attr, None) is not module:
             return False
     return True

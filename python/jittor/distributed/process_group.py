@@ -471,21 +471,24 @@ class ProcessGroup:
             _notify_comm_observer(self, tensor=tensor)
         backend = self._collective_backend()
         handle = self._collective_handle()
+        raw_dtype = getattr(tensor, "dtype", None)
+        if raw_dtype is None:
+            dtype_str = ""
+        elif isinstance(raw_dtype, str):
+            dtype_str = raw_dtype
+        else:
+            from jittor._core.dtypes import dtype_name as _dtype_name
+            dtype_str = _dtype_name(raw_dtype)
         if backend == "gloo":
             from .gloo import gloo_all_reduce
+            if operation == "mean" and dtype_str == "uint8":
+                reduced = gloo_all_reduce(tensor.cast("int32"), self._gloo_comm, "sum")
+                return (reduced // self.size()).cast("uint8")
             return gloo_all_reduce(tensor, self._gloo_comm, operation)
         if backend == "nccl":
             ops = getattr(jt.compile_extern, "nccl_ops", None)
             if ops is None:
                 raise _jittor_error()("NCCL process-group backend is unavailable")
-            raw_dtype = getattr(tensor, "dtype", None)
-            if raw_dtype is None:
-                dtype_str = ""
-            elif isinstance(raw_dtype, str):
-                dtype_str = raw_dtype
-            else:
-                from jittor._core.dtypes import dtype_name as _dtype_name
-                dtype_str = _dtype_name(raw_dtype)
             if dtype_str == "bool":
                 if operation == "mean":
                     raise RuntimeError("Cannot use ReduceOp.AVG with boolean inputs")
@@ -531,6 +534,9 @@ class ProcessGroup:
             ops = getattr(jt.compile_extern, "hccl_ops", None)
             if ops is None:
                 raise _jittor_error()("HCCL process-group backend is unavailable")
+            if operation == "mean" and dtype_str == "uint8":
+                reduced = ops.hccl_all_reduce(tensor.cast("int32"), "sum", handle or 0)
+                return (reduced // self.size()).cast("uint8")
             reduce_op = {"mean": "sum", "product": "prod"}.get(
                 operation, operation)
             result = ops.hccl_all_reduce(tensor, reduce_op, handle or 0)

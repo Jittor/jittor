@@ -53,8 +53,8 @@ int64 do_graph_check();
 inline void graph_check() { if (check_graph) do_graph_check(); };
 // Native C++ callback states that hold VarPtr roots outside Python holders
 // register/unregister their pins here so do_graph_check() sees exact claims.
-void register_native_var_root(Var* v);
-void unregister_native_var_root(Var* v);
+EXTERN_LIB void register_native_var_root(Var* v);
+EXTERN_LIB void unregister_native_var_root(Var* v);
 // @pyjt(dump_all_graphs)
 DumpGraphs dump_all_graphs();
 /**
