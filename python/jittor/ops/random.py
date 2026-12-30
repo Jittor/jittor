@@ -102,7 +102,10 @@ def linspace(start, end, steps):
         # Pin the endpoint in the same elementwise graph.
         res = jt.ternary(indices == steps - 1, jt.array(end, dtype=res.dtype), res)
     else:
-        res = jt.array([start])
+        if isinstance(start, complex) or isinstance(end, complex):
+            res = jt.array([start], dtype="complex64")
+        else:
+            res = jt.array([float(start)], dtype="float32")
     return res
 
 

@@ -13,7 +13,7 @@ def _median_reference(x, dim, keepdim):
     if dim is None:
         flat = x.reshape(-1)
         k = (flat.size - 1) // 2
-        values = np.sort(flat)[k:k + 1]
+        values = np.sort(flat)[k].reshape((1,) * x.ndim if keepdim else ())
         grad_indices = np.array([np.argsort(flat)[k]], dtype=np.int64)
         return values, grad_indices
 
@@ -75,6 +75,18 @@ class _MedianMixin:
                             expected_grad, expanded_indices, expanded_weights, axis=axis
                         )
                     np.testing.assert_array_equal(grad, expected_grad)
+
+    def test_full_median_shape_and_tied_gradient(self):
+        source = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+        source[1, 0, 0] = 11.  # The middle two values now tie across two planes.
+        for keepdim, shape in ((False, ()), (True, (1, 1, 1))):
+            with self.subTest(keepdim=keepdim):
+                x = jt.array(source)
+                result = jt.median(x, dim=None, keepdim=keepdim)
+                self.assertEqual(tuple(result.shape), shape)
+                np.testing.assert_array_equal(result.numpy(), np.full(shape, 11., dtype=np.float32))
+                gradient = jt.grad(result.sum(), x)
+                np.testing.assert_array_equal(gradient.numpy(), (source == 11.).astype(np.float32) / 2)
 
     def test_invalid_dimension_raises(self):
         x = jt.array(np.ones((2, 3), dtype=np.float32))

@@ -1,13 +1,16 @@
 """Standard-library probes: no Jittor import, compilation, or accelerator."""
 import importlib
+import importlib.util
 import ast
 import pathlib
 import sys
+import sysconfig
 import tempfile
 import threading
 import types
 import unittest
 import uuid
+from contextlib import contextmanager
 from unittest import mock
 
 
@@ -338,27 +341,45 @@ class RuntimeHookOwnership(unittest.TestCase):
             finally:
                 sys.modules.pop(name, None)
 
-    def test_extension_publication_rolls_back_failed_loader(self):
+    @contextmanager
+    def _failing_extension(self):
         name = self.name()
         with tempfile.TemporaryDirectory() as root:
             builder = types.ModuleType("jittor.compat.shim.cpp_extension")
             builder.cfg = lambda: {"ext_suffix": ".py"}
-            builder.build = lambda **kwargs: pathlib.Path(kwargs["output_path"]).write_text("raise ValueError('loader failure')\n")
+
+            def build(**kwargs):
+                pathlib.Path(kwargs["output_path"]).write_text("raise ValueError('loader failure')\n")
+
+            builder.build = mock.Mock(side_effect=build)
             shim = types.ModuleType("jittor.compat.shim")
             shim.cpp_extension = builder
             old = types.ModuleType(name)
             old.__file__ = str(pathlib.Path(root) / (name + ".py"))
-            namespace = dict(importlib=importlib, os=__import__("os"), sys=sys,
-                             runtime_hook=tx.runtime_hook, TransactionConflict=tx.TransactionConflict,
-                             _extension_import_name=lambda value, identity: value)
-            load = self.source_function("shim/cpp_extension/torch_utils.py", "load", namespace)
+            # Keep the loader and its helpers together without importing Jittor.
+            path = pathlib.Path(package.__path__[0]) / "shim/cpp_extension/torch_utils.py"
+            spec = importlib.util.spec_from_file_location(
+                _PACKAGE + ".shim.cpp_extension.torch_utils", path)
+            loader = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(loader)
             with mock.patch.dict(sys.modules, {"jittor.compat.shim": shim, name: old}):
-                with self.assertRaisesRegex(ValueError, "loader failure"):
-                    load(name, [], build_directory=root, force=True)
-                self.assertIs(sys.modules[name], old)
-            self.assert_lock_available(tx.InstallTransaction._lock)
+                yield loader.load, name, root, old, builder
 
+    def test_extension_publication_rolls_back_failed_loader(self):
+        with self._failing_extension() as (load, name, root, old, _):
+            with self.assertRaisesRegex(ValueError, "loader failure"):
+                load(name, [], build_directory=root, force=True)
+            self.assertIs(sys.modules[name], old)
+        self.assert_lock_available(tx.InstallTransaction._lock)
 
+    def test_extension_release_flags_precede_caller_flags(self):
+        with self._failing_extension() as (load, name, root, old, builder), \
+                mock.patch.object(sysconfig, "get_config_var", return_value="-O2 -DNDEBUG"):
+            with self.assertRaisesRegex(ValueError, "loader failure"):
+                load(name, [], build_directory=root, force=True, extra_cflags=["-UNDEBUG"])
+            self.assertEqual(builder.build.call_args.kwargs["extra_cflags"], ["-DNDEBUG", "-UNDEBUG"])
+            self.assertIs(sys.modules[name], old)
+        self.assert_lock_available(tx.InstallTransaction._lock)
 
 
 if __name__ == "__main__":
