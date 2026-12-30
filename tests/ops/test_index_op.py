@@ -6,6 +6,7 @@
 # ***************************************************************
 import unittest
 import jittor as jt
+from jittor._runtime.fallback import forbid_backend_fallbacks
 import numpy as np
 
 class TestIndexOp(unittest.TestCase):
@@ -17,6 +18,7 @@ class TestIndexOp(unittest.TestCase):
         c = a+b
         assert (c.data==[[0,1],[1,2]]).all(), c.data
 
+    @forbid_backend_fallbacks()
     def test_native_integer_range_and_fused_offsets(self):
         # Exercise the underlying C++ entry used by stride and sort graphs.
         # The Python index wrapper has a separate accelerator implementation.

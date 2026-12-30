@@ -18,6 +18,7 @@ import numpy as np
 
 from _helpers import capability as _test_capability
 import jittor as jt
+from jittor._runtime.fallback import forbid_backend_fallbacks
 
 
 def _has_cuda():
@@ -28,7 +29,7 @@ class _StridedViewGradNonContigContract:
     use_cuda = 0
 
     def test_offset_grid_with_singleton_zero_and_overlapping_strides(self):
-        with jt.flag_scope(use_cuda=self.use_cuda):
+        with jt.flag_scope(use_cuda=self.use_cuda), forbid_backend_fallbacks():
             for shape, strides in (((3, 4), (2, 6)), ((2, 1, 3), (1, 99, 4)),
                                    ((2, 3, 4), (3, 0, 1)), ((1, 1, 1), (0, 0, 0))):
                 with self.subTest(shape=shape, strides=strides):
@@ -49,7 +50,7 @@ class _StridedViewGradNonContigContract:
                     np.testing.assert_array_equal(grad.numpy(), expected)
 
     def test_transposed_input_grad_fp32_fp64_complex64(self):
-        with jt.flag_scope(use_cuda=self.use_cuda):
+        with jt.flag_scope(use_cuda=self.use_cuda), forbid_backend_fallbacks():
             for dtype in ("float32", "float64"):
                 b_np = np.arange(6, dtype=dtype).reshape((2, 3))
                 w_np = np.arange(1, 7, dtype=dtype).reshape((2, 3))
@@ -80,7 +81,7 @@ class _StridedViewGradNonContigContract:
             np.testing.assert_allclose(gxc.numpy(), wc_np.T, rtol=1e-5)
 
     def test_gapped_slice_input_no_oob_and_exact_grad(self):
-        with jt.flag_scope(use_cuda=self.use_cuda):
+        with jt.flag_scope(use_cuda=self.use_cuda), forbid_backend_fallbacks():
             b_np = np.arange(6, dtype="float32").reshape((2, 3))
             w_np = np.array([[2.0, 3.0], [5.0, 7.0]], dtype="float32")
             b = jt.array(b_np, dtype="float32")
@@ -96,7 +97,7 @@ class _StridedViewGradNonContigContract:
             np.testing.assert_allclose(gb.numpy(), expected_b)
 
     def test_nonzero_input_and_output_storage_offsets_and_overlapping_output(self):
-        with jt.flag_scope(use_cuda=self.use_cuda):
+        with jt.flag_scope(use_cuda=self.use_cuda), forbid_backend_fallbacks():
             # Non-contiguous input starting at nonzero physical offset 1: b[:, 1::2]
             b_np = np.arange(15, dtype="float32").reshape((3, 5))
             b = jt.array(b_np, dtype="float32")
@@ -134,7 +135,7 @@ class _StridedViewGradNonContigContract:
             np.testing.assert_allclose(gx2, expected_gx2)
 
     def test_stride0_expanded_input_deduplicates_multiplicity(self):
-        with jt.flag_scope(use_cuda=self.use_cuda):
+        with jt.flag_scope(use_cuda=self.use_cuda), forbid_backend_fallbacks():
             b1_np = np.array([[1.0, 2.0, 3.0]], dtype="float32")
             w_np = np.array([2.0, 5.0, 9.0], dtype="float32")
             b1 = jt.array(b1_np, dtype="float32")
@@ -163,7 +164,7 @@ class _StridedViewGradNonContigContract:
         # 2^24 + 2^22 = 20,971,520 identical physical elements exceeds FP32's
         # exact integer ceiling (2^24); FP32 counts saturate at 2^24 (giving
         # gb = 1.25), whereas FP64 counts recover gb = 1.0 exactly.
-        with jt.flag_scope(use_cuda=self.use_cuda):
+        with jt.flag_scope(use_cuda=self.use_cuda), forbid_backend_fallbacks():
             n = (1 << 24) + (1 << 22)
             b = jt.array([2.5], dtype="float32")
             x = b.expand((n,))
@@ -172,7 +173,7 @@ class _StridedViewGradNonContigContract:
             np.testing.assert_allclose(gb, [1.0], rtol=1e-5, atol=1e-6)
 
     def test_empty_scalar_and_contiguous_inputs(self):
-        with jt.flag_scope(use_cuda=self.use_cuda):
+        with jt.flag_scope(use_cuda=self.use_cuda), forbid_backend_fallbacks():
             b = jt.zeros((0, 3), dtype="float32")
             x = b.transpose(0, 1)
             y = x._strided_view((0, 3), (3, 1), 0)
