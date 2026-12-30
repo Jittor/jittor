@@ -44,7 +44,18 @@ import make_cann_stub
 DIAGNOSTIC = re.compile(r"^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): "
                         r"(?P<kind>error|warning|fatal error):")
 
-LAUNCH_SITE = re.compile(r"\blaunch\(\s*\w+\s*,\s*(aclnn[A-Za-z0-9_]*)\s*,")
+# Match the launcher argument independently of the workspace expression.
+# Also audit explicit calls in helpers, outside executeOp, where a launcher
+# can otherwise be missed merely by renaming the workspace or executor.
+LAUNCH_SITE = re.compile(r"\blaunch\s*\([^;]*?,\s*&?(aclnn\w+)\s*[,)]")
+DIRECT_SITE = re.compile(r"\b(aclnn(?!Status\b)\w+)\s*\(")
+
+
+def launcher_symbols(text):
+    text = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', ' ', text, flags=re.S)
+    direct = {name for name in DIRECT_SITE.findall(text) if not name.endswith("GetWorkspaceSize")}
+    return direct | set(LAUNCH_SITE.findall(text))
+
 
 LAUNCHER_TU = """#include "acl/acl.h"
 #include "acl/aclnn_entry_points.h"
@@ -127,10 +138,10 @@ def main():
         asserts = []
         for source in args.sources:
             text = (repo / source).read_text(encoding="utf-8")
-            for symbol in sorted(set(LAUNCH_SITE.findall(text))):
+            for symbol in sorted(launcher_symbols(text)):
                 asserts.append(
                     'static_assert(std::is_same<decltype(&{0}), AclExecuteAbi>::value,\n'
-                    '    "{0} is passed to BaseOpRunner::launch but does not have the '
+                    '    "{0} is used as an ACL launcher but does not have the '
                     'aclnn execute ABI");'.format(symbol))
         if asserts:
             tu = stub / "launcher_abi_check.cc"

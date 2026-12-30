@@ -203,6 +203,15 @@ namespace jittor
         }
     }
 
+    aclTensorList *AclIndexList::take(std::vector<aclTensor *>& inputs, size_t first)
+    {
+        USER_CHECK(first < inputs.size()) << "ACL indexing requires coordinates";
+        list.reset(aclCreateTensorList(inputs.data() + first, inputs.size() - first));
+        USER_CHECK(list) << "ACL index tensor list creation failed";
+        std::fill(inputs.begin() + first, inputs.end(), nullptr);
+        return list.get();
+    }
+
     void BaseOpRunner::cleanupDesc()
     {
         auto input_num = in_.size();

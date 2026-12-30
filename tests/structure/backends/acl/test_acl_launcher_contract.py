@@ -1003,3 +1003,26 @@ int main() {
     assert result.returncode == 0, result.stderr
     result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
+
+
+
+def test_index_addition_and_tensor_lists_use_shared_failure_cleanup(monkeypatch):
+    import runpy
+
+    monkeypatch.syspath_prepend(str(ROOT / "tools/build/acl"))
+    scan = runpy.run_path(str(ROOT / "tools/build/acl/syntax_check.py"))["launcher_symbols"]
+    assert scan("""
+        launch(check(status, work), &aclnnIndex, false);
+        auto result = aclnnInplaceAdd(ptr, bytes, exec, queue);
+        // aclnnIgnore(ptr, bytes, exec, queue)
+        query = aclnnAddGetWorkspaceSize(first, second, &size, &exec);
+    """) == {"aclnnIndex", "aclnnInplaceAdd"}
+    native = (ROOT / "backends/acl/kernels/native/native_indexing_op_acl.cc").read_text()
+    assert "AclExecutionRunner<AddSelectionRunner, false>" in native
+    assert "aclnnInplaceAdd" in scan(native)
+    assert "aclnnInplaceAdd(" not in native and "mallocWorkSpace(" not in native
+    get = (ROOT / "backends/acl/kernels/native/getitem_op_acl.cc").read_text()
+    put = (ROOT / "backends/acl/kernels/native/setitem_op_acl.cc").read_text()
+    assert get.count("indices.take(inputTensors, 1)") == 2
+    assert "indices.take(inputTensors, 2)" in put
+    assert put.count("USER_CHECK(copied == ACL_SUCCESS)") == 2

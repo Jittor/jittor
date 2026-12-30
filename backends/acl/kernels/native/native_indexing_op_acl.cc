@@ -382,41 +382,6 @@ string prepare_setitem(SetitemOp* op, PreparedIndex& prepared, bool check_storag
     return {};
 }
 
-// Split backward adds to an existing accumulator. Its validated basic
-// slice is injective, so a single strided update also covers pitched rows.
-void add_selection(Var* output, Var* value, const Selection& selection) {
-    const auto dtype = get_dtype(output->dtype());
-    std::vector<int64_t> shape(selection.shape.begin(), selection.shape.end());
-    std::vector<int64_t> strides;
-    for (size_t i = 0; i < shape.size(); ++i) {
-        // Singleton axes do not advance the address, even for a huge step.
-        strides.push_back(shape[i] == 1 ? 1 : selection.strides[i] / selection.element_bytes);
-    }
-    const int64_t storage = output->num;
-    using Tensor = std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)>;
-    Tensor target(aclCreateTensor(shape.data(), shape.size(), dtype, strides.data(),
-        selection.offset / selection.element_bytes, ACL_FORMAT_ND, &storage, 1,
-        output->mem_ptr), aclDestroyTensor);
-    std::vector<int64_t> dims;
-    for (int i = 0; i < value->shape.size(); ++i) dims.push_back(value->shape[i]);
-    aclTensor* source = nullptr;
-    const auto created = CreateAclTensor(dims, value->mem_ptr, value->size, dtype, &source);
-    Tensor rhs(source, aclDestroyTensor);
-    float one = 1.0f;
-    std::unique_ptr<aclScalar, decltype(&aclDestroyScalar)> alpha(
-        aclCreateScalar(&one, ACL_FLOAT), aclDestroyScalar);
-    USER_CHECK(created == ACL_SUCCESS && target && rhs && alpha)
-        << "Cannot describe ACL slice addition";
-    uint64_t bytes = 0;
-    aclOpExecutor* executor = nullptr;
-    auto status = aclnnInplaceAddGetWorkspaceSize(target.get(), rhs.get(), alpha.get(),
-                                                 &bytes, &executor);
-    USER_CHECK(status == ACL_SUCCESS) << "ACL slice addition workspace:" << status;
-    void* workspace = bytes ? mallocWorkSpace(bytes) : nullptr;
-    status = aclnnInplaceAdd(workspace, bytes, executor, aclstream);
-    USER_CHECK(status == ACL_SUCCESS) << "ACL slice addition launch:" << status;
-}
-
 void copy_region(Var* source, Var* target, size_t source_offset, size_t target_offset, size_t bytes) {
     if (!bytes) return;
     const auto device = allocation_device(target->allocator);
@@ -426,6 +391,52 @@ void copy_region(Var* source, Var* target, size_t source_offset, size_t target_o
                        device, static_cast<const char*>(source->mem_ptr) + source_offset,
                        allocation_device(source->allocator), bytes,
                        BackendStream{device, reinterpret_cast<void*>(aclstream)});
+}
+
+// Split backward adds to an injective, possibly pitched selection. Keep
+// descriptors alive until the shared runner has drained a failed stream.
+class AddSelectionRunner : public BaseOpRunner {
+    Var *base, *output, *value;
+    const Selection& selection;
+    std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)> target{nullptr, aclDestroyTensor};
+    std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)> rhs{nullptr, aclDestroyTensor};
+    std::unique_ptr<aclScalar, decltype(&aclDestroyScalar)> alpha{nullptr, aclDestroyScalar};
+
+public:
+    AddSelectionRunner(SetitemOp* op, const PreparedIndex& plan)
+        : BaseOpRunner("InplaceAdd"), base(plan.skip_base ? nullptr : op->input(0)),
+          output(op->output(0)), value(op->input(1)), selection(plan.accumulation) {}
+
+    void setupInputDesc() override {}
+    void setupOutputDesc() override {}
+    void executeOp(AclOpRegistry::const_iterator& it) override;
+};
+
+void AddSelectionRunner::executeOp(AclOpRegistry::const_iterator& /*it*/) {
+    const auto dtype = get_dtype(output->dtype());
+    std::vector<int64_t> shape(selection.shape.begin(), selection.shape.end());
+    std::vector<int64_t> strides;
+    for (size_t i = 0; i < shape.size(); ++i) {
+        // Singleton axes do not advance the address, even for a huge step.
+        strides.push_back(shape[i] == 1 ? 1 : selection.strides[i] / selection.element_bytes);
+    }
+    const int64_t storage = output->num;
+    target.reset(aclCreateTensor(shape.data(), shape.size(), dtype, strides.data(),
+        selection.offset / selection.element_bytes, ACL_FORMAT_ND, &storage, 1,
+        output->mem_ptr));
+    std::vector<int64_t> dims;
+    for (int i = 0; i < value->shape.size(); ++i) dims.push_back(value->shape[i]);
+    aclTensor* source = nullptr;
+    const auto created = CreateAclTensor(dims, value->mem_ptr, value->size, dtype, &source);
+    rhs.reset(source);
+    float one = 1.0f;
+    alpha.reset(aclCreateScalar(&one, ACL_FLOAT));
+    USER_CHECK(created == ACL_SUCCESS && target && rhs && alpha)
+        << "Cannot describe ACL slice addition";
+    if (base) copy_region(base, output, 0, 0, base->size);
+    auto status = aclnnInplaceAddGetWorkspaceSize(target.get(), rhs.get(), alpha.get(),
+                                                 &workspaceSize, &executor);
+    launch(status, aclnnInplaceAdd, true);
 }
 
 void finish_copies(Var* output, bool copied) {
@@ -472,15 +483,17 @@ void exec_native_acl_setitem(Op* base) {
     USER_CHECK(reason.empty()) << "Unsupported native ACL setitem:" << reason;
     if (prepared.offsets)
         return execute_offsets<IndexSelectBackwardOpRunner>(op, prepared.offsets, op->input(1));
+    if (prepared.accumulation.elements) {
+        AclExecutionRunner<AddSelectionRunner, false> runner(op, prepared);
+        runner.run();
+        return;
+    }
     bool copied = false;
     if (!prepared.skip_base && op->input(0)->size) {
         copy_region(op->input(0), op->output(0), 0, 0, op->input(0)->size);
         copied = true;
     }
-    if (prepared.accumulation.elements) {
-        add_selection(op->output(0), op->input(1), prepared.accumulation);
-        copied = true;
-    } else if (!prepared.skip_selection)
+    if (!prepared.skip_selection)
         acl_indexing::for_each_copy(prepared.copies, [&](size_t source, size_t target, size_t bytes) {
             copy_region(op->input(1), op->output(0), source, target, bytes);
             copied = true;
