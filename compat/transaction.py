@@ -2,7 +2,7 @@
 from __future__ import absolute_import
 
 import threading
-from contextlib import _GeneratorContextManager, contextmanager
+from contextlib import contextmanager
 from functools import wraps
 from collections.abc import MutableMapping
 
@@ -27,6 +27,14 @@ def _clear_resolution_caches():
     except ImportError:
         return
     clear()
+
+
+class _ReleasedInterrupt(BaseException):
+    """Sentinel separating already-unlocked BaseExceptions from pre-setup interrupts."""
+    __slots__ = ("exc",)
+
+    def __init__(self, exc):
+        self.exc = exc
 
 
 def _call_locked(lock, fn, *args, **kwargs):
@@ -193,14 +201,23 @@ class InstallTransaction:
             if not unlocked:
                 unlocked.append(self._lock.release())
 
-    def release(self, _unlocked=None):
-        unlocked = [] if _unlocked is None else _unlocked
+    def _release_guarded(self, unlocked):
         try:
             self._release_once(unlocked)
-        except BaseException:
+        except BaseException as exc:
             self._pop_from_stack()
             if not unlocked:
                 unlocked.append(self._lock.release())
+            raise _ReleasedInterrupt(exc) from None
+
+    def release(self):
+        try:
+            self._release_guarded([])
+        except _ReleasedInterrupt as wrapped:
+            raise wrapped.exc from None
+        except BaseException:
+            self._pop_from_stack()
+            self._lock.release()
             raise
 
     def _active_body(self):
@@ -218,7 +235,7 @@ class InstallTransaction:
             self._pop_from_stack(depth)
             raise
 
-    def _active_gen(self, prev_gen=None, restore_gen=False):
+    def _active_gen(self):
         locked = []
         unlocked = []
         try:
@@ -226,31 +243,12 @@ class InstallTransaction:
                 locked.append(self._lock.acquire())
                 yield from self._active_body()
             finally:
-                if restore_gen:
-                    self.gen = prev_gen
                 if locked and locked[0] and not unlocked:
                     unlocked.append(self._lock.release())
         except BaseException:
-            if restore_gen:
-                self.gen = prev_gen
             if locked and locked[0] and not unlocked:
                 unlocked.append(self._lock.release())
             raise
-
-    def __enter__(self):
-        prev = getattr(self, "gen", None)
-        gen = self._active_gen(prev, True)
-        self.gen = gen
-        try:
-            return next(gen)
-        except BaseException:
-            self.gen = prev
-            raise
-
-    # Share stdlib's generator-resuming __exit__ directly so direct `with tx:`
-    # resumes the already-protected _active_gen frame with zero unprotected
-    # transaction.py initialization lines while the registry lock is held.
-    __exit__ = _GeneratorContextManager.__exit__
 
     @contextmanager
     def active(self):

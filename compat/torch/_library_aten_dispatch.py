@@ -156,75 +156,104 @@ def _lookup_aten_registered(ns, name, overload):
     return None
 
 
-# Operator-specific eager overload allowlist shared by invocation, selection,
-# dispatch-key introspection, and overloads(). Unlisted operators expose only
-# their "default" eager overload so rolled-back custom overloads (such as
-# aten::add.msg) never silently fall back to the base eager kernel.
-_ATEN_BINARY_OVERLOADS = ("default", "Tensor", "Scalar", "out", "Tensor_out", "Scalar_out")
-_ATEN_UNARY_OUT_OVERLOADS = ("default", "out")
-_ATEN_REDUCE_DIM_OVERLOADS = ("default", "dim_IntList", "dim", "dim_int", "out", "IntList_out", "dim_out")
+# Exact per-operator PyTorch ATen tensor overload allowlist shared by
+# invocation, selection, dispatch-key introspection, and overloads(). Unlisted
+# operators expose only "default" so rolled-back custom overloads (such as
+# aten::add.msg or aten::add.Tensor_out) never silently fall back to eager ops.
+_ATEN_DEFAULT_OUT = ("default", "out")
+_ATEN_ARITH_OUT = ("Tensor", "Scalar", "out", "Scalar_out")
+_ATEN_CMP_OUT = ("Tensor", "Scalar", "Tensor_out", "Scalar_out")
+_ATEN_BITWISE_OUT = ("Tensor", "Scalar", "Scalar_Tensor", "Tensor_out", "Scalar_out", "Scalar_Tensor_out")
+_ATEN_MM_DTYPE_OUT = ("default", "out", "dtype", "dtype_out")
+_ATEN_VAR_STD = (
+    "default", "dim", "correction", "out", "correction_out",
+    "names_dim", "names_out", "correction_names", "correction_names_out",
+)
+_ATEN_ANY_ALL = ("default", "dim", "dims", "dimname", "out", "all_out", "dims_out", "dimname_out")
 _ATEN_EAGER_OVERLOADS = {
     "_assert_async": ("default", "msg"),
-    "slice": ("Tensor", "default"),
-    "select": ("int", "Dimname", "default"),
-    "transpose": ("int", "Dimname", "default"),
-    "index": ("Tensor", "default"),
-    "to": ("dtype_layout", "dtype", "device", "other", "default"),
+    "slice": ("Tensor",),
+    "select": ("int", "Dimname"),
+    "transpose": ("int", "Dimname"),
+    "index": ("Tensor", "Tensor_out"),
+    "to": ("dtype_layout", "dtype", "device", "other"),
     "view": ("default", "dtype"),
-    "div": _ATEN_BINARY_OVERLOADS + ("Tensor_mode", "Scalar_mode", "Tensor_mode_out", "Scalar_mode_out"),
+    "copy_": ("default", "Tensor"),
+    "conv1d": ("default", "padding"),
+    "conv2d": ("default", "padding"),
+    "conv3d": ("default", "padding"),
+    "conv_transpose2d": ("input",),
+    "conv_transpose3d": ("input",),
+    "div": ("Tensor", "Scalar", "Tensor_mode", "Scalar_mode", "out", "Scalar_out", "out_mode", "Scalar_mode_out"),
+    "pow": ("Tensor_Scalar", "Tensor_Tensor", "Scalar", "Tensor_Scalar_out", "Tensor_Tensor_out", "Scalar_out"),
+    "remainder": _ATEN_BITWISE_OUT,
+    "fmod": _ATEN_CMP_OUT,
+    "floor_divide": ("default", "Scalar", "out", "Scalar_out"),
+    "true_divide": ("Tensor", "Scalar", "out"),
     "clamp": ("default", "Tensor", "out", "Tensor_out"),
-    "where": ("self", "default", "ScalarSelf", "ScalarOther", "Scalar"),
-    "squeeze": ("default", "dim", "dims"),
+    "where": ("self", "default", "ScalarSelf", "ScalarOther", "Scalar", "self_out"),
+    "squeeze": ("default", "dim", "dims", "dimname"),
     "split": ("Tensor", "sizes", "default"),
-    "fill": ("Scalar", "Tensor", "default"),
-    "masked_fill": ("Scalar", "Tensor", "default"),
-    "scatter": ("src", "value", "reduce", "value_reduce", "default"),
+    "fill": ("Scalar", "Tensor", "Scalar_out", "Tensor_out"),
+    "masked_fill": ("Scalar", "Tensor", "Scalar_out", "Tensor_out"),
+    "scatter": (
+        "src", "value", "reduce", "value_reduce",
+        "src_out", "value_out", "reduce_out", "value_reduce_out",
+        "dimname_src", "dimname_value",
+    ),
     "arange": ("default", "start", "start_step", "out", "start_out"),
-    "zeros": ("default", "names", "out"),
-    "ones": ("default", "names", "out"),
-    "empty": ("default", "names", "memory_format", "out"),
-    "full": ("default", "names", "out"),
-    "norm": ("ScalarOpt_dim", "ScalarOpt_dtype", "ScalarOpt_dim_dtype", "Scalar", "default", "out"),
-    "var": ("default", "dim", "correction", "out", "correction_out"),
-    "std": ("default", "dim", "correction", "out", "correction_out"),
-    "max": ("default", "dim", "dim_max", "other", "out"),
-    "min": ("default", "dim", "dim_min", "other", "out"),
-    "softmax": ("int", "Dimname", "default"),
-    "log_softmax": ("int", "Dimname", "default"),
-    "cat": _ATEN_UNARY_OUT_OVERLOADS,
-    "stack": _ATEN_UNARY_OUT_OVERLOADS,
-    "mm": _ATEN_UNARY_OUT_OVERLOADS,
-    "bmm": _ATEN_UNARY_OUT_OVERLOADS,
-    "matmul": _ATEN_UNARY_OUT_OVERLOADS,
-    "addmm": _ATEN_UNARY_OUT_OVERLOADS,
-    "baddbmm": _ATEN_UNARY_OUT_OVERLOADS,
-    "mv": _ATEN_UNARY_OUT_OVERLOADS,
-    "dot": _ATEN_UNARY_OUT_OVERLOADS,
-    "lerp": ("Scalar", "Tensor", "Scalar_out", "Tensor_out", "default", "out"),
-    "addcmul": _ATEN_UNARY_OUT_OVERLOADS,
-    "addcdiv": _ATEN_UNARY_OUT_OVERLOADS,
-    "sort": ("default", "stable", "values", "values_stable"),
+    "zeros": ("default", "names", "out", "names_out"),
+    "ones": ("default", "names", "out", "names_out"),
+    "empty": ("memory_format", "names", "out", "names_out"),
+    "full": ("default", "names", "out", "names_out"),
+    "norm": (
+        "ScalarOpt_dim", "ScalarOpt_dtype", "ScalarOpt_dim_dtype", "Scalar",
+        "out", "Scalar_out", "ScalarOpt_dtype_out", "dtype_out",
+    ),
+    "var": _ATEN_VAR_STD,
+    "std": _ATEN_VAR_STD,
+    "max": ("default", "dim", "dim_max", "other", "out", "unary_out", "names_dim", "names_dim_max"),
+    "min": ("default", "dim", "dim_min", "other", "out", "unary_out", "names_dim", "names_dim_min"),
+    "sum": ("default", "dim_IntList", "dim_DimnameList", "out", "IntList_out", "DimnameList_out"),
+    "mean": ("default", "dim", "names_dim", "out", "dtype_out", "names_out"),
+    "prod": ("default", "dim_int", "dim_Dimname", "out", "int_out", "Dimname_out"),
+    "any": _ATEN_ANY_ALL,
+    "all": _ATEN_ANY_ALL,
+    "cumsum": ("default", "dimname", "out", "dimname_out"),
+    "cumprod": ("default", "dimname", "out", "dimname_out"),
+    "logsumexp": ("default", "names", "out", "names_out"),
+    "softmax": ("int", "Dimname", "int_out"),
+    "log_softmax": ("int", "Dimname", "int_out"),
+    "cat": ("default", "out", "names", "names_out"),
+    "lerp": ("Scalar", "Tensor", "Scalar_out", "Tensor_out"),
+    "sort": (
+        "default", "stable", "values", "values_stable",
+        "dimname", "dimname_stable", "dimname_values", "dimname_values_stable",
+    ),
     "topk": ("default", "values"),
+    "round": ("default", "decimals", "out", "decimals_out"),
+    "isfinite": ("default",),
 }
+for _op in ("add", "sub", "mul"):
+    _ATEN_EAGER_OVERLOADS[_op] = _ATEN_ARITH_OUT
+for _op in ("eq", "ne", "lt", "le", "gt", "ge"):
+    _ATEN_EAGER_OVERLOADS[_op] = _ATEN_CMP_OUT
+for _op in ("bitwise_and", "bitwise_or", "bitwise_xor"):
+    _ATEN_EAGER_OVERLOADS[_op] = _ATEN_BITWISE_OUT
+for _op in ("mm", "bmm", "addmm", "baddbmm"):
+    _ATEN_EAGER_OVERLOADS[_op] = _ATEN_MM_DTYPE_OUT
 for _op in (
-    "add", "sub", "mul", "pow", "remainder", "fmod", "atan2", "maximum", "minimum",
-    "eq", "ne", "lt", "le", "gt", "ge", "bitwise_and", "bitwise_or", "bitwise_xor",
-    "logical_and", "logical_or", "logical_xor", "floor_divide", "true_divide",
-):
-    _ATEN_EAGER_OVERLOADS[_op] = _ATEN_BINARY_OVERLOADS
-for _op in (
-    "sum", "mean", "prod", "amax", "amin", "argmax", "argmin", "any", "all",
-    "cumsum", "cumprod", "logsumexp", "nansum", "nanmean",
-):
-    _ATEN_EAGER_OVERLOADS[_op] = _ATEN_REDUCE_DIM_OVERLOADS
-for _op in (
+    "atan2", "maximum", "minimum", "logical_and", "logical_or", "logical_xor",
+    "amax", "amin", "argmax", "argmin", "nansum", "nanmean",
+    "stack", "matmul", "mv", "dot", "addcmul", "addcdiv",
+    "linear", "convolution", "embedding", "_to_copy", "clone", "_unsafe_view", "_pin_memory",
     "abs", "neg", "exp", "exp2", "expm1", "log", "log2", "log10", "log1p",
     "sqrt", "rsqrt", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh",
-    "tanh", "sigmoid", "relu", "gelu", "silu", "floor", "ceil", "round", "trunc",
-    "sign", "reciprocal", "square", "isnan", "isinf", "isfinite", "logical_not",
+    "tanh", "sigmoid", "relu", "gelu", "silu", "floor", "ceil", "trunc",
+    "sign", "reciprocal", "square", "isnan", "isinf", "logical_not",
     "bitwise_not", "erf", "erfc",
 ):
-    _ATEN_EAGER_OVERLOADS[_op] = _ATEN_UNARY_OUT_OVERLOADS
+    _ATEN_EAGER_OVERLOADS[_op] = _ATEN_DEFAULT_OUT
 
 
 def _aten_eager_overloads_locked(name):
@@ -450,7 +479,30 @@ class _AtenOpProxy:
         object.__setattr__(self, "__module__", "torch.ops.aten")
 
     def __call__(self, *args, **kwargs):
-        return self.__getattr__("default")(*args, **kwargs)
+        base = object.__getattribute__(self, "_name")
+        ns = object.__getattribute__(self, "_namespace_obj")
+        lock = object.__getattribute__(self, "_lock")
+        use_default = _is_aten_eager_overload(base, "default")
+        if not use_default and ns is not None and lock is not None:
+            from ..transaction import _call_locked
+            use_default = _call_locked(lock, lambda: base in object.__getattribute__(ns, "_ops"))
+        if use_default:
+            return self.__getattr__("default")(*args, **kwargs)
+        ovs = _ATEN_EAGER_OVERLOADS.get(base)
+        if not ovs:
+            return self.__getattr__("default")(*args, **kwargs)
+        if "Tensor_Tensor" in ovs and "Tensor_Scalar" in ovs:
+            if len(args) >= 2 and isinstance(args[1], jt.Var):
+                ov = "Tensor_Tensor"
+            elif args and isinstance(args[0], jt.Var):
+                ov = "Tensor_Scalar"
+            else:
+                ov = "Scalar"
+        elif "Tensor" in ovs and "Scalar" in ovs:
+            ov = "Tensor" if (len(args) >= 2 and isinstance(args[1], jt.Var)) else "Scalar"
+        else:
+            ov = ovs[0]
+        return self.__getattr__(ov)(*args, **kwargs)
 
     def overloads(self):
         """Return eager and registered overload names without executing the operator.

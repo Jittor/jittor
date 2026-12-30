@@ -786,7 +786,7 @@ def test_schema_quoted_default_omitted_args_and_transaction_acquire_interrupt():
         t.join(2.0)
         return acquired[0]
 
-    for target_fn in (tx_mod.InstallTransaction.__enter__, tx_mod.InstallTransaction._active_gen, tx_mod.InstallTransaction._active_body):
+    for target_fn in (tx_mod.InstallTransaction._active_gen, tx_mod.InstallTransaction._active_body):
         line_events = []
         def _record(frame, event, arg, _fn=target_fn):
             if frame.f_code is _fn.__code__ and event == "line":
@@ -796,7 +796,7 @@ def test_schema_quoted_default_omitted_args_and_transaction_acquire_interrupt():
         tx0 = tx_mod.InstallTransaction("probe-record")
         sys.settrace(_record)
         try:
-            with tx0:
+            with tx0.active():
                 pass
         finally:
             sys.settrace(None)
@@ -816,7 +816,7 @@ def test_schema_quoted_default_omitted_args_and_transaction_acquire_interrupt():
             interrupted = False
             sys.settrace(_inject)
             try:
-                with tx:
+                with tx.active():
                     pass
             except KeyboardInterrupt:
                 interrupted = True
@@ -860,6 +860,33 @@ def test_aten_rolled_back_generic_allowlist_overload_name_does_not_fallback():
     assert float(torch.ops.aten.sub.out(a, b, out=out_buf).item()) == 5.0
     mat = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device="cpu")
     assert torch.ops.aten.sum.dim_IntList(mat, [1]).tolist() == [3.0, 7.0]
+    # Exact PyTorch ATen overloads: pow.Tensor_Scalar, pow.Tensor_Tensor, any.dims work
+    assert "Tensor_Scalar" in torch.ops.aten.pow.overloads()
+    assert "Tensor_Tensor" in torch.ops.aten.pow.overloads()
+    assert "dims" in torch.ops.aten.any.overloads()
+    assert torch.ops.aten.pow.Tensor_Scalar.has_kernel_for_dispatch_key("CPU")
+    assert torch.ops.aten.pow.Tensor_Tensor.has_kernel_for_dispatch_key("CPU")
+    assert torch.ops.aten.any.dims.has_kernel_for_dispatch_key("CPU")
+    assert float(torch.ops.aten.pow.Tensor_Scalar(a, 2.0).item()) == 49.0
+    assert float(torch.ops.aten.pow.Tensor_Tensor(a, b).item()) == 49.0
+    assert float(torch.ops.aten.pow(a, 2.0).item()) == 49.0
+    assert float(torch.ops.aten.pow(a, b).item()) == 49.0
+    assert float(torch.ops.aten.add(a, b).item()) == 9.0
+    bmat = torch.tensor([[False, True], [False, False]], device="cpu")
+    assert torch.ops.aten.any.dims(bmat, [1]).tolist() == [True, False]
+    # Nonexistent PyTorch overload add.Tensor_out must not fall back after rollback
+    with runtime_hook("aten_add_tensor_out_rollback"):
+        lib2 = torch.library.Library("aten", "FRAGMENT")
+        lib2.define("add.Tensor_out(Tensor a, Tensor b) -> Tensor")
+        lib2.impl("add.Tensor_out", lambda x, y: x - y, "CPU")
+        assert float(torch.ops.aten.add.Tensor_out(a, b).item()) == 5.0
+    release_runtime_hooks("aten_add_tensor_out_rollback")
+    assert "Tensor_out" not in torch.ops.aten.add.overloads()
+    assert not torch.ops.aten.add.Tensor_out.has_kernel_for_dispatch_key("CPU")
+    with pytest.raises(NotImplementedError):
+        torch.ops.aten.add.Tensor_out(a, b)
+    with pytest.raises(NotImplementedError):
+        torch.ops.aten.add.Tensor_out.select_impl((a, b), {})
 
 
 def test_nested_transaction_release_and_active_interrupt_safety():
@@ -890,12 +917,13 @@ def test_nested_transaction_release_and_active_interrupt_safety():
     from jittor.compat import transaction as tx_mod
     tx_file = tx_mod.__file__
 
-    def run_line_injections(fn, targets=None):
+    def run_line_injections(fn, targets=None, skip_lines=()):
         fn()
         events = []
         def counter(frame, event, arg):
             if (event == "line" and frame.f_code.co_filename == tx_file
-                    and (targets is None or frame.f_code.co_name in targets)):
+                    and (targets is None or frame.f_code.co_name in targets)
+                    and (frame.f_code.co_name, frame.f_lineno) not in skip_lines):
                 events.append((frame.f_code.co_name, frame.f_lineno))
             return counter
         sys.settrace(counter)
@@ -908,7 +936,8 @@ def test_nested_transaction_release_and_active_interrupt_safety():
             seen = [0]
             def tracer(frame, event, arg):
                 if (event == "line" and frame.f_code.co_filename == tx_file
-                        and (targets is None or frame.f_code.co_name in targets)):
+                        and (targets is None or frame.f_code.co_name in targets)
+                        and (frame.f_code.co_name, frame.f_lineno) not in skip_lines):
                     if seen[0] == idx:
                         seen[0] += 1
                         sys.settrace(None)
@@ -935,22 +964,11 @@ def test_nested_transaction_release_and_active_interrupt_safety():
                 assert current_transaction() is outer
                 assert not other_thread_can_acquire()
 
-    def nested_ctx():
-        outer = make_tx("outer")
-        inner = make_tx("inner")
-        with outer:
-            try:
-                with inner:
-                    assert current_transaction() is inner
-            finally:
-                assert current_transaction() is outer
-                assert not other_thread_can_acquire()
-
-    def reentrant_ctx():
+    def reentrant_active():
         tx = make_tx("reentrant")
-        with tx:
+        with tx.active():
             try:
-                with tx:
+                with tx.active():
                     assert current_transaction() is tx
             finally:
                 assert current_transaction() is tx
@@ -971,8 +989,50 @@ def test_nested_transaction_release_and_active_interrupt_safety():
         finally:
             outer.release()
 
-    # Inject at EVERY single transaction.py line event across active(), direct with, and reentrant with!
+    # Inject at EVERY single transaction.py line event across active(), reentrant active(),
+    # and every protected line of manual acquire()/release() (excluding only CPython 3.11's
+    # intrinsic pre-ExceptionTable NOP on release()'s function-entry `try:` line).
+    release_try_lineno = InstallTransaction.release.__code__.co_firstlineno + 1
     run_line_injections(nested_active, None)
-    run_line_injections(nested_ctx, None)
-    run_line_injections(reentrant_ctx, None)
-    run_line_injections(nested_manual, {"acquire", "_release_once", "_pop_from_stack"})
+    run_line_injections(reentrant_active, None)
+    run_line_injections(nested_manual, None, skip_lines={("release", release_try_lineno)})
+
+    # Concurrent threads sharing the same InstallTransaction instance serialize cleanly via active()
+    shared = make_tx("shared")
+    entered = threading.Event()
+    proceed = threading.Event()
+    errors = []
+    order = []
+
+    def t1():
+        try:
+            with shared.active():
+                order.append("t1-enter")
+                entered.set()
+                assert proceed.wait(2.0)
+                order.append("t1-exit")
+        except BaseException as exc:
+            errors.append(exc)
+
+    def t2():
+        try:
+            assert entered.wait(2.0)
+            with shared.active():
+                order.append("t2-enter")
+                order.append("t2-exit")
+        except BaseException as exc:
+            errors.append(exc)
+
+    th1 = threading.Thread(target=t1)
+    th2 = threading.Thread(target=t2)
+    th1.start()
+    th2.start()
+    assert entered.wait(2.0)
+    proceed.set()
+    th1.join(3.0)
+    th2.join(3.0)
+    assert not th1.is_alive() and not th2.is_alive()
+    assert not errors, f"concurrent shared active() errors: {errors}"
+    assert order == ["t1-enter", "t1-exit", "t2-enter", "t2-exit"]
+    assert current_transaction() is None
+    assert other_thread_can_acquire()
