@@ -52,13 +52,20 @@ def test_captured_fill_is_issued_once(device, monkeypatch, replay):
     assert writes == [(id(tensor), 0)]
 
 
-@pytest.mark.parametrize("source", ["owner", "independent", "temporary", "exported"])
+@pytest.mark.parametrize("source", ["owner", "independent", "temporary", "exported", "data"])
 def test_zero_preserves_external_readers_outside_optimizer(device, source):
     param = torch.nn.Parameter(torch.ones(8, device=device))
     optimizer = torch.optim.SGD([param], lr=.01)
     owner = torch.ones(12, device=device)
-    param.grad = owner[:8] if source == "exported" else torch.from_dlpack(owner[:8])
-    alias = owner[4:] if source == "owner" else torch.from_dlpack(owner[4:])
+    if source == "data":
+        # Independent version counters, but no DLPack import. Native aliases
+        # still share the storage ring used to find pending readers.
+        owner.sync()
+        param.grad = owner.data[:8]
+        alias = owner[4:]
+    else:
+        param.grad = owner[:8] if source == "exported" else torch.from_dlpack(owner[:8])
+        alias = owner[4:] if source == "owner" else torch.from_dlpack(owner[4:])
     seed = torch.ones(41, device=device)
     seed.sync()
     with jt.flag_scope(lazy_execution=1):

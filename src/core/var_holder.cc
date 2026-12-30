@@ -7,7 +7,6 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <list>
-#include <map>
 #include <algorithm>
 #include <sstream>
 #include <cstdio>
@@ -981,82 +980,6 @@ static void validate_logical_copy_alias(VarHolder* target, VarHolder* source) {
 
 void materialize_step_values(const vector<Var*>& roots, bool device_sync);
 
-// Independent DLPack imports can overlap without sharing graph edges or
-// version tokens. Walk back from pending readouts only for exposed storage.
-// A temporary import may have lost its Python holder but still be an input.
-static void include_external_step_aliases(vector<Var*>& written) {
-    auto& state = runtime_holder_state();
-    if (!state.pending_size()) return;
-    vector<Var*> exposed;
-    for (Var* target : written) {
-        auto token = target->peek_storage_version();
-        if (target->mem_ptr && target->allocator && target->size
-                && (dynamic_cast<ForeignAllocator*>(target->allocator)
-                    || (token && token->externally_visible.load(std::memory_order_relaxed))))
-            exposed.push_back(target);
-    }
-    if (exposed.empty()) return;
-    if (async_exec_inflight.load(std::memory_order_acquire)) async_exec_wait();
-
-    vector<Var*> pending;
-    state.for_each_pending([&](VarHolder* holder) {
-        Var* value = holder->var;
-        if (value->is_meta || value->is_finished()) return false;
-        if (!value->flag(VarFlags::_kept) && !value->flag(VarFlags::_execution_failed))
-            pending.push_back(value);
-        return true;
-    });
-    if (pending.empty()) return;
-
-    // Index the furthest write end up to each start on a device. Nested
-    // ranges must not hide a wider write from a later reader. Each lookup
-    // stays logarithmic even for large batches of imported gradients.
-    auto device_key = [](Var* value) {
-        auto device = allocation_device(value->allocator);
-        return std::make_pair(device.backend, device.index);
-    };
-    auto end_of = [](Var* value) {
-        auto start = reinterpret_cast<uintptr_t>(value->mem_ptr);
-        auto span = static_cast<uintptr_t>(value->storage_span_bytes());
-        return start + std::min(span, std::numeric_limits<uintptr_t>::max() - start);
-    };
-    using WriteRanges = std::map<uintptr_t, uintptr_t>;
-    std::map<std::pair<BackendId, int>, WriteRanges> ranges;
-    for (Var* target : exposed) {
-        auto start = reinterpret_cast<uintptr_t>(target->mem_ptr);
-        auto& end = ranges[device_key(target)][start];
-        end = std::max(end, end_of(target));
-    }
-    for (auto& device : ranges) {
-        uintptr_t end = 0;
-        for (auto& interval : device.second) {
-            end = std::max(end, interval.second);
-            interval.second = end;
-        }
-    }
-
-    unordered_set<Var*> seen(exposed.begin(), exposed.end());
-    while (!pending.empty()) {
-        Var* value = pending.back();
-        pending.pop_back();
-        if (!seen.insert(value).second) continue;
-        if (!value->is_finished()) {
-            auto* op = value->input();
-            if (op && !op->flag(OpFlags::_no_input_storage))
-                for (Var* input : op->inputs()) pending.push_back(input);
-            continue;
-        }
-        if (!value->mem_ptr || !value->allocator || !value->size) continue;
-        auto found = ranges.find(device_key(value));
-        if (found == ranges.end()) continue;
-        const auto& writes = found->second;
-        auto next = writes.lower_bound(end_of(value));
-        if (next != writes.begin()
-                && std::prev(next)->second > reinterpret_cast<uintptr_t>(value->mem_ptr))
-            written.push_back(value);
-    }
-}
-
 int preserve_step_readers(const vector<VarHolder*>& storages) {
     if (storages.empty()) return 0;
     // Acquire ExecutorEntryScope BEFORE reading raw Var* pointers or collecting
@@ -1067,7 +990,6 @@ int preserve_step_readers(const vector<VarHolder*>& storages) {
     for (VarHolder* holder : storages)
         if (holder && holder->var) written.push_back(holder->var);
     if (written.empty()) return 0;
-    include_external_step_aliases(written);
     auto readers = saved_storage_readers(written);
     if (readers.empty()) return 0;
     vector<VarPtr> held_readers;
