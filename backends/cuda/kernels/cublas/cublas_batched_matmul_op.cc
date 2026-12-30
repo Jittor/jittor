@@ -18,6 +18,7 @@
 #include "cublas_batched_matmul_op.h"
 #include "cublas_wrapper.h"
 #include "cublas_compute_type.h"
+#include "ops/backend_dispatch.h"
 #include "runtime/cuda_fast_ops.h"
 #if defined(JIT_cuda) && !defined(IS_ROCM) && !defined(IS_COREX)
 #include "cublas_row_product.h"
@@ -339,6 +340,69 @@ void CublasBatchedMatmulOp::infer_shape(){
 #endif
 }
 
+#if defined(IS_CUDA) && !defined(IS_ROCM) && !defined(IS_COREX)
+static bool launch_cublas_packed_rank3_bmm(
+    const void* a_ptr, const void* b_ptr, void* c_ptr,
+    int64_t batches, int64_t m, int64_t k, int64_t n,
+    NanoString dtype
+) {
+    if (!a_ptr || !b_ptr || !c_ptr) return false;
+    if (dtype != ns_float32 && dtype != ns_float16 && dtype != ns_bfloat16) return false;
+    if (batches <= 0 || m <= 0 || k <= 0 || n <= 0) return false;
+    if (batches > INT_MAX || m > INT_MAX || k > INT_MAX || n > INT_MAX) return false;
+    int64 stride_a = 0, stride_b = 0, stride_c = 0;
+    if (!matmul_layout_detail::checked_mul_i64(m, k, stride_a)
+            || !matmul_layout_detail::checked_mul_i64(k, n, stride_b)
+            || !matmul_layout_detail::checked_mul_i64(m, n, stride_c)) {
+        return false;
+    }
+    const bool has_fp16 = (dtype == ns_float16);
+    const bool has_bf16 = (dtype == ns_bfloat16);
+    const auto mode = cublas_gemm_mode(has_fp16, has_bf16, false, false);
+    auto compute_type = mode.compute;
+    auto algo = mode.algo;
+#if CUDART_VERSION >= 11000
+    if (dtype == ns_float32 && mode.tier != F32_HIGHEST) {
+        const uint64_t elem = sizeof(float);
+        const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(a_ptr)
+            | reinterpret_cast<uintptr_t>(b_ptr)
+            | reinterpret_cast<uintptr_t>(c_ptr);
+        const uint64_t stride_bytes = (static_cast<uint64_t>(k) * elem)
+            | (static_cast<uint64_t>(n) * elem)
+            | (static_cast<uint64_t>(stride_a) * elem)
+            | (static_cast<uint64_t>(stride_b) * elem)
+            | (static_cast<uint64_t>(stride_c) * elem);
+        if ((ptr_bits & 15u) != 0 || (stride_bytes & 15u) != 0) {
+            compute_type = CUBLAS_COMPUTE_32F;
+            algo = CUBLAS_GEMM_DEFAULT;
+        }
+    }
+#endif
+    const float alpha_val = 1.0f;
+    const float beta_val = 0.0f;
+    auto handle = cublas_bind_stream();
+    const cudaDataType_t dt = get_dtype(dtype);
+    checkCudaErrors(cublasGemmStridedBatchedEx(
+        handle,
+        CUBLAS_OP_N, CUBLAS_OP_N,
+        static_cast<int>(n), static_cast<int>(m), static_cast<int>(k),
+        &alpha_val,
+        b_ptr, dt, static_cast<int>(n), stride_b,
+        a_ptr, dt, static_cast<int>(k), stride_a,
+        &beta_val,
+        c_ptr, dt, static_cast<int>(n), stride_c,
+        static_cast<int>(batches), compute_type, algo));
+    return true;
+}
+
+struct RegisterCublasPackedBmmLauncher {
+    RegisterCublasPackedBmmLauncher() {
+        register_cuda_packed_bmm_launcher(&launch_cublas_packed_rank3_bmm);
+    }
+};
+static RegisterCublasPackedBmmLauncher g_reg_cublas_packed_bmm_launcher;
+#endif
+
 void CublasBatchedMatmulOp::run() {
 #if defined(IS_CUDA) && !defined(IS_ROCM) && !defined(IS_COREX)
     if (!c->num) return;
@@ -377,6 +441,16 @@ void CublasBatchedMatmulOp::run() {
     const auto mode = cublas_gemm_mode(has_fp16, has_bf16, false, false);
     const bool packed_batch = la.matrix_tight && lb.matrix_tight
         && la.batch_packed && lb.batch_packed && c->is_contiguous();
+    if (packed_batch && !la.effective_transpose && !lb.effective_transpose
+            && alpha == 1.0f && a->shape.size() == 3 && b->shape.size() == 3
+            && !operand_triggers_batched_pointer_array(lb)
+            && la.batch_layout != MatmulBatchLayout::Single
+            && lb.batch_layout != MatmulBatchLayout::Single
+            && (dtype == ns_float32 || dtype == ns_float16 || dtype == ns_bfloat16)
+            && launch_cublas_packed_rank3_bmm(
+                a->mem_ptr, b->mem_ptr, c->mem_ptr,
+                prob.batches, prob.rows, prob.inner, prob.columns, dtype))
+        return;
     if (dtype == ns_float32 && !la.effective_transpose && lb.effective_transpose
             && prob.rows == 1 && alpha == 1.0f && c->is_stop_grad()
             && packed_batch && mode.tier == F32_HIGHEST
