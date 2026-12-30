@@ -984,15 +984,61 @@ Var* matching_rotate_half_source(Var* negative, Var* positive, int64 dim) {
     Var* lower = without_clones(positive);
     Op* upper_slice = pending_producer(upper);
     Op* lower_slice = pending_producer(lower);
-    if (!upper_slice || !lower_slice || upper_slice->_inputs.empty() || lower_slice->_inputs.empty())
-        return nullptr;
     auto grad_chain_broken = [&](Var* src) -> bool {
         if (runtime_flag_no_grad() || src->is_stop_grad())
             return false;
         return negative->is_stop_grad() || positive->is_stop_grad()
             || negation->is_stop_grad() || upper->is_stop_grad() || lower->is_stop_grad()
-            || upper_slice->is_stop_grad() || lower_slice->is_stop_grad();
+            || (upper_slice && upper_slice->is_stop_grad())
+            || (lower_slice && lower_slice->is_stop_grad());
     };
+    if (!upper_slice && !lower_slice
+            && upper->is_finished() && lower->is_finished()
+            && upper->mem_ptr && lower->mem_ptr
+            && upper->allocator && upper->allocator == lower->allocator
+            && upper->allocation == lower->allocation
+            && lower->share_next && upper->dtype() == lower->dtype()) {
+        const int64 elem_bytes = lower->dsize();
+        const int64 half_bytes = half * elem_bytes;
+        if (elem_bytes > 0
+                && upper->storage_offset_bytes == lower->storage_offset_bytes + half_bytes
+                && static_cast<const char*>(upper->mem_ptr)
+                    == static_cast<const char*>(lower->mem_ptr) + half_bytes) {
+            int hops = 0;
+            for (Var* cand = lower->share_next; cand && cand != lower && hops < 32;
+                    cand = cand->share_next, ++hops) {
+                if (!cand->is_finished() || !cand->mem_ptr
+                        || cand->flag(VarFlags::_execution_failed)
+                        || cand->dtype() != lower->dtype()
+                        || cand->shape.size() != rank
+                        || cand->shape[dim] != 2 * half
+                        || cand->storage_stride(dim) != 1
+                        || cand->storage_offset_bytes != lower->storage_offset_bytes
+                        || cand->mem_ptr != lower->mem_ptr)
+                    continue;
+                if (grad_chain_broken(cand))
+                    continue;
+                bool match = true;
+                for (int axis = 0; axis < rank; ++axis) {
+                    if (axis != dim && cand->shape[axis] != negative->shape[axis]) {
+                        match = false;
+                        break;
+                    }
+                    const auto stride = cand->storage_stride(axis);
+                    if (lower->storage_stride(axis) != stride
+                            || upper->storage_stride(axis) != stride) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match)
+                    return cand;
+            }
+        }
+        return nullptr;
+    }
+    if (!upper_slice || !lower_slice || upper_slice->_inputs.empty() || lower_slice->_inputs.empty())
+        return nullptr;
     if (upper_slice->is_op(op_ids::getitem()) && lower_slice->is_op(op_ids::getitem())) {
         Var* source = lower_slice->input(0);
         if (source != upper_slice->input(0) || source->shape.size() != rank

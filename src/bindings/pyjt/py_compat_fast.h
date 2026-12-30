@@ -482,6 +482,14 @@ PyObject* acl_eager_arg_reduce_py(PyObject* x_obj, int64 dim, bool keepdim, bool
 // @pyjt(_acl_eager_sdpa)
 PyObject* acl_eager_sdpa_py(PyObject* q_obj, PyObject* k_obj, PyObject* v_obj,
                             double scale, bool is_causal);
+// @pyjt(_acl_eager_conv_transpose2d)
+PyObject* acl_eager_conv_transpose2d_py(
+    PyObject* x_obj, PyObject* w_obj, PyObject* bias_obj,
+    int64 sh, int64 sw, int64 ph, int64 pw, int64 oph, int64 opw,
+    int64 dh, int64 dw, int64 groups, bool allow_hf32);
+PyObject* acl_eager_linear_dispatch(PyObject* x_obj, PyObject* w_obj,
+                                    PyObject* bias_obj, bool allow_hf32);
+bool acl_eager_autocast_clear();
 // Direct eager precompiled CUDA multi-tensor in-place AdamW step.
 // Returns true if the entire active batch was executed in-place on CUDA.
 // @pyjt(_try_cuda_eager_fused_adamw)

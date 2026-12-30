@@ -331,6 +331,7 @@ inline VarPtr alloc_cuda_var(const NanoVector& shape, NanoString dtype, int dev_
 constexpr int64 kMaxEagerElementwiseNumel = 2LL << 20;
 
 #ifdef IS_ACL
+
 inline bool acl_eager_var_placement_ok(const Var* v) {
     if (!v || !v->allocator) return false;
     const Device alloc_dev = allocation_device(v->allocator);

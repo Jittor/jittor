@@ -160,7 +160,31 @@ def _tuple(value, ndim):
     return (value,) * ndim if isinstance(value, int) else tuple(value)
 
 
+_ORIG_JT_CONV_TRANSPOSE2D = None
+
+
 def _transpose_forward(self, input, output_size=None):
+    if (output_size is None
+            and self._torch_conv_name == 'conv_transpose2d'
+            and _with_batch is _original_with_batch
+            and getattr(self._torch_conv_namespace, 'conv_transpose2d', None) is conv_transpose2d
+            and jt.nn.conv_transpose2d is _ORIG_JT_CONV_TRANSPOSE2D):
+        from jittor.nn.functional.convolution_transpose import _try_acl_eager_conv_transpose2d
+        s = self.stride
+        p = self.padding
+        op = self.output_padding
+        d = self.dilation
+        groups = self.groups if hasattr(self, 'groups') else self.group
+        fast = _try_acl_eager_conv_transpose2d(
+            input, self.weight, self.bias,
+            (s, s) if isinstance(s, int) else s,
+            (p, p) if isinstance(p, int) else p,
+            (op, op) if isinstance(op, int) else op,
+            (d, d) if isinstance(d, int) else d,
+            groups,
+        )
+        if fast is not None:
+            return fast
     ndim = self.weight.ndim - 2
     padding = self.output_padding
     if output_size is not None:
@@ -212,7 +236,8 @@ def _publish(target, name, fn, *, replacing=None):
 
 
 def install(ctx):
-    global _tensor_type, _parameter_type
+    global _tensor_type, _parameter_type, _ORIG_JT_CONV_TRANSPOSE2D
+    _ORIG_JT_CONV_TRANSPOSE2D = jt.nn.conv_transpose2d
     nn = ctx.target_namespace.nn
     _tensor_type, _parameter_type = nn.Module._frontend_tensor_type, nn.Parameter
     for name, fn, transposed in (

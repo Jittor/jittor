@@ -3,6 +3,39 @@
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._runtime.dispatch import dispatch_context, select_kernel
+from jittor._runtime import dispatch as _jt_dispatch
+
+_ORIG_SELECT_KERNEL = select_kernel
+_ORIG_DISPATCH_CONTEXT = dispatch_context
+_ORIG_BACKEND_OF = dispatch_context._backend_of
+_ACL_EAGER_CONV_TRANSPOSE2D = getattr(jt.core, "_acl_eager_conv_transpose2d", None)
+
+
+def _try_acl_eager_conv_transpose2d(x, weight, bias, stride, padding, output_padding, dilation, groups):
+    if (
+        _ACL_EAGER_CONV_TRANSPOSE2D is None
+        or select_kernel is not _ORIG_SELECT_KERNEL
+        or _jt_dispatch.select_kernel is not _ORIG_SELECT_KERNEL
+        or dispatch_context is not _ORIG_DISPATCH_CONTEXT
+        or _jt_dispatch.dispatch_context is not _ORIG_DISPATCH_CONTEXT
+        or _jt_dispatch.dispatch_context._backend_of is not _ORIG_BACKEND_OF
+        or not isinstance(x, jt.Var)
+        or not isinstance(weight, jt.Var)
+        or (bias is not None and not isinstance(bias, jt.Var))
+        or getattr(x, "_jt_op_dispatch", None) is not None
+        or getattr(weight, "_jt_op_dispatch", None) is not None
+        or (bias is not None and getattr(bias, "_jt_op_dispatch", None) is not None)
+    ):
+        return None
+    allow_hf32 = bool(getattr(jt.flags, "acl_allow_hf32", 0) or getattr(jt, "acl_allow_hf32", False))
+    return _ACL_EAGER_CONV_TRANSPOSE2D(
+        x, weight, bias,
+        int(stride[0]), int(stride[1]),
+        int(padding[0]), int(padding[1]),
+        int(output_padding[0]), int(output_padding[1]),
+        int(dilation[0]), int(dilation[1]),
+        int(groups), allow_hf32,
+    )
 
 from ._amp import align_mixed_float_operands, bias_for_compute_dtype
 from . import _convolution_reference
@@ -155,6 +188,10 @@ def conv_transpose(input, weight, bias=None, stride=1, padding=0, output_padding
                 return y
         if x.dtype != weight.dtype:
             x, weight, _ = align_mixed_float_operands(x, weight)
+        fast = _try_acl_eager_conv_transpose2d(
+            x, weight, bias, stride, padding, output_padding, dilation, 1)
+        if fast is not None:
+            return fast
         kernel = select_kernel("conv_transpose2d", x, weight, bias, stride,
                                padding, output_padding, dilation, 1)
         if kernel is not None:
@@ -219,6 +256,10 @@ def conv_transpose(input, weight, bias=None, stride=1, padding=0, output_padding
         # torch's. That single call is why.
         if input.dtype != weight.dtype:
             input, weight, _ = align_mixed_float_operands(input, weight)
+        fast = _try_acl_eager_conv_transpose2d(
+            input, weight, bias, stride, padding, output_padding, dilation, groups)
+        if fast is not None:
+            return fast
         kernel = select_kernel("conv_transpose2d", input, weight, bias, stride,
                                padding, output_padding, dilation, groups)
         if kernel is not None:

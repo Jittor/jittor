@@ -53,6 +53,15 @@ EXTERN_LIB bool acl_eager_arg_reduce(
     Var* x, int dim, bool keepdim, bool is_min, Var* out);
 EXTERN_LIB bool acl_eager_sdpa(
     Var* q, Var* k, Var* v, double scale, bool is_causal, Var* out);
+EXTERN_LIB bool acl_eager_linear(
+    Var* x, Var* w, Var* bias, Var* out, bool allow_hf32);
+EXTERN_LIB bool acl_eager_rope(
+    Var* x, Var* cos, Var* sin, Var* out);
+EXTERN_LIB bool acl_eager_contiguous(Var* src, Var* out);
+EXTERN_LIB bool acl_eager_conv_transpose2d(
+    Var* x, Var* w, Var* bias, Var* out,
+    int sh, int sw, int ph, int pw, int oph, int opw, int dh, int dw,
+    int groups, bool allow_hf32);
 EXTERN_LIB bool acl_soc_supports_bfloat16();
 
 } // namespace jittor

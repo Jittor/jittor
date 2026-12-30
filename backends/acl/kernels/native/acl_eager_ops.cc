@@ -1180,4 +1180,305 @@ bool acl_eager_sdpa(
     return launch_acl_checked(ws_ret, ws_size, executor, aclnnFlashAttentionScore);
 }
 
+static bool extract_acl_rope_table_shape(const Var* v, std::vector<int64_t>& out_sh,
+                                         int64_t& out_bytes) {
+    if (!v || !v->mem_ptr || v->num <= 0 || v->storage_offset_bytes != 0)
+        return false;
+    const size_t nd = v->shape.size();
+    if (nd < 1 || nd > 4) return false;
+    out_sh.assign(4, 1);
+    if (v->is_contiguous()) {
+        for (size_t i = 0; i < nd; ++i) {
+            if (v->shape[i] <= 0) return false;
+            out_sh[4 - nd + i] = v->shape[i];
+        }
+        out_bytes = v->size;
+        return out_bytes > 0;
+    }
+    if (nd != 4 || v->storage_strides.size() != 4) return false;
+    const int64_t dsize = v->dsize();
+    if (dsize <= 0) return false;
+    int64_t expected_stride = 1;
+    for (int i = 3; i >= 0; --i) {
+        const int64_t dim = v->shape[i];
+        const int64_t st = v->storage_strides[i];
+        if (dim <= 0 || st < 0) return false;
+        if (st == 0) {
+            out_sh[i] = 1;
+        } else if (dim == 1) {
+            out_sh[i] = 1;
+        } else {
+            if (st != expected_stride) return false;
+            out_sh[i] = dim;
+            expected_stride *= dim;
+        }
+    }
+    const int64_t backing_bytes = expected_stride * dsize;
+    if (backing_bytes <= 0 || v->storage_span_bytes() != backing_bytes)
+        return false;
+    out_bytes = backing_bytes;
+    return true;
+}
+
+bool acl_eager_rope(Var* x, Var* cos, Var* sin, Var* out) {
+    if (!x || !cos || !sin || !out) return false;
+    if (!x->mem_ptr || !cos->mem_ptr || !sin->mem_ptr || !out->mem_ptr) return false;
+    if (x->num <= 0 || cos->num <= 0 || sin->num <= 0 || out->num != x->num) return false;
+    if (!x->is_contiguous() || !out->is_contiguous())
+        return false;
+    const NanoString dt = x->dtype();
+    if (cos->dtype() != dt || sin->dtype() != dt || out->dtype() != dt
+            || !is_acl_eager_float(dt))
+        return false;
+    if (x->shape.size() != 4 || out->shape != x->shape) return false;
+
+    std::vector<int64_t> x_sh(4);
+    for (int i = 0; i < 4; ++i) {
+        x_sh[i] = x->shape[i];
+        if (x_sh[i] <= 0) return false;
+    }
+    std::vector<int64_t> cos_sh, sin_sh;
+    int64_t cos_bytes = 0, sin_bytes = 0;
+    if (!extract_acl_rope_table_shape(cos, cos_sh, cos_bytes)
+            || !extract_acl_rope_table_shape(sin, sin_sh, sin_bytes))
+        return false;
+    if (cos_sh != sin_sh) return false;
+    const auto& cs_sh = cos_sh;
+
+    const char* soc = acl_soc_name();
+    const bool is_310p = soc && std::strncmp(soc, "Ascend310P", 10) == 0;
+    const int64_t D = x_sh[3];
+    const int64_t align = is_310p ? 64 : (dt == ns_float32 ? 16 : 32);
+    if (D > 1024 || (D % align) != 0 || cs_sh[3] != D) return false;
+
+    const bool batch_ok = (cs_sh[0] == x_sh[0]) || (cs_sh[0] == 1 && !is_310p);
+    const bool is_bnsd = batch_ok && cs_sh[1] == 1 && cs_sh[2] == x_sh[2];
+    const bool is_bsnd = batch_ok && cs_sh[1] == x_sh[1] && cs_sh[2] == 1;
+    const bool is_full = (cs_sh == x_sh);
+    if (!(is_bnsd || is_bsnd || is_full)) return false;
+
+    AclScratchGuard guard{acl_scratch_acquire()};
+    auto& pool = guard.s->descriptors;
+    const aclDataType acl_dt = get_dtype(dt);
+
+    ScopedRecycledTensor x_t{&pool, nullptr};
+    ScopedRecycledTensor cos_t{&pool, nullptr};
+    ScopedRecycledTensor sin_t{&pool, nullptr};
+    ScopedRecycledTensor out_t{&pool, nullptr};
+    if (AcquireAclTensor(pool, x_sh, x->mem_ptr, x->size, acl_dt, &x_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, cos_sh, cos->mem_ptr, cos_bytes, acl_dt, &cos_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, sin_sh, sin->mem_ptr, sin_bytes, acl_dt, &sin_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, x_sh, out->mem_ptr, out->size, acl_dt, &out_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+
+    uint64_t ws_size = 0;
+    aclOpExecutor* executor = nullptr;
+    aclnnStatus ws_ret = aclnnRotaryPositionEmbeddingGetWorkspaceSize(
+        x_t.tensor, cos_t.tensor, sin_t.tensor, 0, out_t.tensor, &ws_size, &executor);
+    return launch_acl_checked(ws_ret, ws_size, executor, aclnnRotaryPositionEmbedding);
+}
+
+bool acl_eager_contiguous(Var* src, Var* out) {
+    if (!src || !out || !src->mem_ptr || !out->mem_ptr) return false;
+    if (src->mem_ptr == out->mem_ptr) return false;
+    if (src->num <= 0 || out->num != src->num) return false;
+    if (src->shape != out->shape || src->dtype() != out->dtype()) return false;
+    if (!out->is_contiguous() || src->is_contiguous()) return false;
+    const int nd = static_cast<int>(src->shape.size());
+    if (nd < 1 || nd > 8) return false;
+    if (static_cast<int>(src->storage_strides.size()) != nd) return false;
+    for (int i = 0; i < nd; ++i) {
+        if (src->shape[i] <= 0 || src->storage_strides[i] < 0) return false;
+    }
+    const int64_t dsize = src->dsize();
+    if (dsize <= 0 || src->storage_span_bytes() < dsize) return false;
+    const NanoString dt = src->dtype();
+    const bool dt_ok = (dt == ns_float32 || dt == ns_float16
+        || (dt == ns_bfloat16 && acl_soc_supports_bfloat16())
+        || dt == ns_int64 || dt == ns_int32 || dt == ns_int8
+        || dt == ns_uint8 || dt == ns_bool);
+    if (!dt_ok) return false;
+
+    // Detect pure dense permutation of a contiguous base tensor (zero offset,
+    // all non-singleton dimensions form an exact permutation of contiguous
+    // strides). Dispatching aclnnPermute uses CANN's specialized high-bandwidth
+    // AICore transpose kernel rather than generic ViewCopy.
+    bool is_pure_permute = (src->storage_offset_bytes == 0
+                            && src->storage_span_bytes() == src->num * dsize);
+    std::vector<int64_t> base_sh;
+    std::vector<int64_t> perm_dims;
+    if (is_pure_permute) {
+        std::vector<int> non_unit;
+        non_unit.reserve(nd);
+        for (int i = 0; i < nd; ++i) {
+            if (src->shape[i] > 1) {
+                if (src->storage_strides[i] <= 0) {
+                    is_pure_permute = false;
+                    break;
+                }
+                non_unit.push_back(i);
+            }
+        }
+        if (is_pure_permute && !non_unit.empty()) {
+            std::sort(non_unit.begin(), non_unit.end(), [&](int a, int b) {
+                return src->storage_strides[a] > src->storage_strides[b];
+            });
+            int64_t expected_stride = 1;
+            for (int k = static_cast<int>(non_unit.size()) - 1; k >= 0; --k) {
+                const int ax = non_unit[k];
+                if (src->storage_strides[ax] != expected_stride) {
+                    is_pure_permute = false;
+                    break;
+                }
+                expected_stride *= src->shape[ax];
+            }
+            if (is_pure_permute && expected_stride == src->num) {
+                std::vector<int> order = non_unit;
+                for (int i = 0; i < nd; ++i) {
+                    if (src->shape[i] == 1) order.push_back(i);
+                }
+                base_sh.resize(nd);
+                perm_dims.resize(nd);
+                for (int b_ax = 0; b_ax < nd; ++b_ax) {
+                    base_sh[b_ax] = src->shape[order[b_ax]];
+                    perm_dims[order[b_ax]] = b_ax;
+                }
+            } else {
+                is_pure_permute = false;
+            }
+        } else {
+            is_pure_permute = false;
+        }
+    }
+
+    AclScratchGuard guard{acl_scratch_acquire()};
+    auto& pool = guard.s->descriptors;
+    const aclDataType acl_dt = get_dtype(dt);
+
+    std::vector<int64_t> out_sh(nd);
+    for (int i = 0; i < nd; ++i) out_sh[i] = out->shape[i];
+
+    ScopedRecycledTensor out_t{&pool, nullptr};
+    if (AcquireAclTensor(pool, out_sh, out->mem_ptr, out->size, acl_dt, &out_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+
+    uint64_t ws_size = 0;
+    aclOpExecutor* executor = nullptr;
+
+    if (is_pure_permute) {
+        ScopedRecycledTensor base_t{&pool, nullptr};
+        if (AcquireAclTensor(pool, base_sh, src->mem_ptr, src->size, acl_dt, &base_t.tensor, false, nullptr) != ACL_SUCCESS)
+            return false;
+        aclIntArray* dims_arr = aclCreateIntArray(perm_dims.data(), perm_dims.size());
+        if (!dims_arr) return false;
+        struct ArrGuard {
+            aclIntArray* arr;
+            ~ArrGuard() { if (arr) aclDestroyIntArray(arr); }
+        } arr_guard{dims_arr};
+        aclnnStatus ws_ret = aclnnPermuteGetWorkspaceSize(
+            base_t.tensor, dims_arr, out_t.tensor, &ws_size, &executor);
+        if (ws_ret == ACL_SUCCESS)
+            return launch_acl_checked(ws_ret, ws_size, executor, aclnnPermute);
+        ws_size = 0;
+        executor = nullptr;
+    }
+
+    ScopedRecycledTensor src_t{&pool, nullptr};
+    if (AcquireAclTensor(pool, out_sh, src->mem_ptr, src->size, acl_dt, &src_t.tensor, false, src) != ACL_SUCCESS)
+        return false;
+    aclnnStatus ws_ret = aclnnInplaceCopyGetWorkspaceSize(
+        out_t.tensor, src_t.tensor, &ws_size, &executor);
+    return launch_acl_checked(ws_ret, ws_size, executor, aclnnInplaceCopy);
+}
+
+bool acl_eager_conv_transpose2d(
+    Var* x, Var* w, Var* bias, Var* out,
+    int sh, int sw, int ph, int pw, int oph, int opw, int dh, int dw,
+    int groups, bool allow_hf32) {
+    if (!x || !w || !out || !x->mem_ptr || !w->mem_ptr || !out->mem_ptr) return false;
+    if (bias && !bias->mem_ptr) return false;
+    const NanoString dt = x->dtype();
+    if (!is_acl_eager_float(dt) || w->dtype() != dt || out->dtype() != dt) return false;
+    if (bias && bias->dtype() != dt) return false;
+    const int8_t cube_math_type = (dt == ns_float32 && allow_hf32) ? 1 : 0;
+    if (dt == ns_float32 && cube_math_type == 0 && !acl_soc_supports_fp32_cube())
+        return false;
+    const char* soc = acl_soc_name();
+    const bool is_supported_soc = soc
+        && (std::strncmp(soc, "Ascend910B", 10) == 0 || std::strncmp(soc, "Ascend310P", 10) == 0);
+    if (!is_supported_soc) return false;
+    if (x->shape.size() != 4 || w->shape.size() != 4 || out->shape.size() != 4) return false;
+    if (!x->is_contiguous() || !w->is_contiguous() || !out->is_contiguous()) return false;
+    if (bias && (bias->shape.size() != 1 || !bias->is_contiguous())) return false;
+    if (groups <= 0 || sh <= 0 || sw <= 0 || dh <= 0 || dw <= 0
+            || ph < 0 || pw < 0 || oph < 0 || opw < 0)
+        return false;
+    if (oph >= std::max(sh, dh) || opw >= std::max(sw, dw)) return false;
+
+    const int64_t N = x->shape[0], C = x->shape[1], H = x->shape[2], W = x->shape[3];
+    const int64_t wi = w->shape[0], wo = w->shape[1], kh = w->shape[2], kw = w->shape[3];
+    if (N <= 0 || C <= 0 || H <= 0 || W <= 0 || wi <= 0 || wo <= 0 || kh <= 0 || kw <= 0)
+        return false;
+    if (C != wi || (C % groups) != 0) return false;
+    const int64_t oc = wo * groups;
+    const int64_t oh = (H - 1) * sh - 2 * ph + dh * (kh - 1) + oph + 1;
+    const int64_t ow = (W - 1) * sw - 2 * pw + dw * (kw - 1) + opw + 1;
+    if (oh <= 0 || ow <= 0) return false;
+    if (out->shape[0] != N || out->shape[1] != oc || out->shape[2] != oh || out->shape[3] != ow)
+        return false;
+    if (bias && bias->shape[0] != oc) return false;
+
+    AclScratchGuard guard{acl_scratch_acquire()};
+    auto& pool = guard.s->descriptors;
+    const aclDataType acl_dt = get_dtype(dt);
+
+    const std::vector<int64_t> x_sh{N, C, H, W};
+    const std::vector<int64_t> w_sh{wi, wo, kh, kw};
+    const std::vector<int64_t> out_sh{N, oc, oh, ow};
+
+    ScopedRecycledTensor x_t{&pool, nullptr};
+    ScopedRecycledTensor w_t{&pool, nullptr};
+    ScopedRecycledTensor out_t{&pool, nullptr};
+    ScopedRecycledTensor b_t{&pool, nullptr};
+
+    if (AcquireAclTensor(pool, x_sh, x->mem_ptr, x->size, acl_dt, &x_t.tensor, true, nullptr) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, w_sh, w->mem_ptr, w->size, acl_dt, &w_t.tensor, true, nullptr) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, out_sh, out->mem_ptr, out->size, acl_dt, &out_t.tensor, true, nullptr) != ACL_SUCCESS)
+        return false;
+    if (bias) {
+        const std::vector<int64_t> b_sh{oc};
+        if (AcquireAclTensor(pool, b_sh, bias->mem_ptr, bias->size, acl_dt, &b_t.tensor, false, nullptr) != ACL_SUCCESS)
+            return false;
+    }
+
+    int64_t stride_v[2] = {sh, sw};
+    int64_t pad_v[2] = {ph, pw};
+    int64_t dil_v[2] = {dh, dw};
+    int64_t outpad_v[2] = {oph, opw};
+    struct IntArrGuard {
+        aclIntArray* a = nullptr;
+        ~IntArrGuard() { if (a) aclDestroyIntArray(a); }
+    };
+    IntArrGuard strides{aclCreateIntArray(stride_v, 2)};
+    IntArrGuard pads{aclCreateIntArray(pad_v, 2)};
+    IntArrGuard dils{aclCreateIntArray(dil_v, 2)};
+    IntArrGuard outpads{aclCreateIntArray(outpad_v, 2)};
+    if (!strides.a || !pads.a || !dils.a || !outpads.a) return false;
+
+    acl_check_fp32_cube(cube_math_type, dt, "Conv2d");
+    uint64_t ws_size = 0;
+    aclOpExecutor* executor = nullptr;
+    aclnnStatus ws_ret = aclnnConvolutionGetWorkspaceSize(
+        x_t.tensor, w_t.tensor, bias ? b_t.tensor : nullptr,
+        strides.a, pads.a, dils.a, /*transposed=*/true, outpads.a,
+        static_cast<int64_t>(groups), out_t.tensor, cube_math_type,
+        &ws_size, &executor);
+    return launch_acl_checked(ws_ret, ws_size, executor, aclnnConvolution);
+}
+
 } // namespace jittor

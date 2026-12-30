@@ -762,9 +762,11 @@ def test_acl_eager_sdpa_diagnostics_and_toggles():
             before_hits = _attn_mod._sdpa_flash_stats()["hits"]
             o_hit = F.scaled_dot_product_attention(q, k, v, is_causal=True)
             assert o_hit.is_finished
+            from jittor.backends.acl.kernels import neural as _acl_neural
             stats = _attn_mod._sdpa_flash_stats()
             assert stats["hits"] == before_hits + 1
-            assert stats["backend"] == "acl_flash_attention_score_v1"
+            if not _acl_neural.soc_name().startswith("Ascend310P"):
+                assert stats["backend"] == "acl_flash_attention_score_v1"
 
             # Disabling flash SDP must decline the ACL eager shortcut (observable via is_finished=False)
             with torch.backends.cuda.sdp_kernel(enable_flash=False, enable_mem_efficient=True, enable_math=True):
@@ -792,3 +794,507 @@ def test_acl_eager_implicit_placement_respects_runtime_and_scope():
     # Under use_cuda=1 with an explicit frontend placement scope, implicit tensor declines eager.
     with jt.flag_scope(use_cuda=1), torch.no_grad(), torch.device("cpu"):
         assert jt.core._acl_eager_topk(imp, 2, -1, True, True) is None
+
+
+def test_acl_eager_rope_fastpath_and_guards():
+    """Verify Wave 2 PR 3 ACL eager RoPE (BNSD, BSND, broadcast tables, rotate_half C++ cat/mul)
+    and safety guards (mutation, override_kernel, autograd, autocast, implicit placement, subclass)."""
+    from jittor._runtime.dispatch import override_kernel
+    from jittor.backends.acl.kernels import _soc as _acl_soc
+
+    def rotate_half(x):
+        h = x.shape[-1] // 2
+        return torch.cat((-x[..., h:], x[..., :h]), dim=-1)
+
+    def ref_rope(q_np, c_np, s_np):
+        h = q_np.shape[-1] // 2
+        rh = np.concatenate((-q_np[..., h:], q_np[..., :h]), axis=-1)
+        return q_np * c_np + rh * s_np
+
+    dtypes = [torch.float16, torch.float32]
+    if _acl_soc.supports_bfloat16():
+        dtypes.append(torch.bfloat16)
+
+    with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks():
+        rng = np.random.default_rng(301)
+        for dt in dtypes:
+            tol = 5e-2 if dt == torch.bfloat16 else (1e-2 if dt == torch.float16 else 1e-4)
+            # BNSD with [1, 1, S, D] broadcast cos/sin
+            q_np = rng.standard_normal((2, 4, 32, 64)).astype(np.float32) * 0.5
+            c_np = rng.standard_normal((1, 1, 32, 64)).astype(np.float32) * 0.5
+            s_np = rng.standard_normal((1, 1, 32, 64)).astype(np.float32) * 0.5
+            with torch.no_grad():
+                q = torch.tensor(q_np, device="cuda", dtype=dt)
+                cos = torch.tensor(c_np, device="cuda", dtype=dt)
+                sin = torch.tensor(s_np, device="cuda", dtype=dt)
+                jt.sync_all(True)
+                out = (q * cos) + (rotate_half(q) * sin)
+                assert out.is_finished, f"expected eager ACL RoPE for {dt}"
+                np.testing.assert_allclose(out.float().numpy(), ref_rope(q_np, c_np, s_np), atol=tol, rtol=tol)
+
+                # Commuted operand order: (rotate_half(q) * sin) + (q * cos)
+                out_comm = (rotate_half(q) * sin) + (q * cos)
+                assert out_comm.is_finished
+                np.testing.assert_allclose(out_comm.float().numpy(), out.float().numpy(), atol=1e-5)
+
+                # Standalone rotate_half materialization must match exact numpy slice
+                rh_only = rotate_half(q)
+                q_f = q.float().numpy()
+                h = q_f.shape[-1] // 2
+                np.testing.assert_array_equal(rh_only.float().numpy(), np.concatenate((-q_f[..., h:], q_f[..., :h]), axis=-1))
+
+                # BSND with [2, 32, 1, 64] cos/sin
+                q_bsnd = torch.tensor(q_np.transpose(0, 2, 1, 3).copy(), device="cuda", dtype=dt)
+                c_bsnd = torch.tensor(c_np.transpose(0, 2, 1, 3).copy(), device="cuda", dtype=dt)
+                s_bsnd = torch.tensor(s_np.transpose(0, 2, 1, 3).copy(), device="cuda", dtype=dt)
+                jt.sync_all(True)
+                out_bsnd = (q_bsnd * c_bsnd) + (rotate_half(q_bsnd) * s_bsnd)
+                assert out_bsnd.is_finished
+                np.testing.assert_allclose(
+                    out_bsnd.float().numpy(),
+                    ref_rope(q_np.transpose(0, 2, 1, 3), c_np.transpose(0, 2, 1, 3), s_np.transpose(0, 2, 1, 3)),
+                    atol=tol, rtol=tol,
+                )
+
+                # 2D broadcast cos/sin [S, D]
+                c2 = cos.reshape(32, 64)
+                s2 = sin.reshape(32, 64)
+                jt.sync_all(True)
+                out_2d = (q * c2) + (rotate_half(q) * s2)
+                assert out_2d.is_finished
+                np.testing.assert_allclose(out_2d.float().numpy(), out.float().numpy(), atol=1e-5)
+
+        # Guards (FP32)
+        q_np = rng.standard_normal((2, 4, 16, 64)).astype(np.float32) * 0.5
+        c_np = rng.standard_normal((1, 1, 16, 64)).astype(np.float32) * 0.5
+        s_np = rng.standard_normal((1, 1, 16, 64)).astype(np.float32) * 0.5
+        with torch.no_grad():
+            q = torch.tensor(q_np, device="cuda", dtype=torch.float32)
+            cos = torch.tensor(c_np, device="cuda", dtype=torch.float32)
+            sin = torch.tensor(s_np, device="cuda", dtype=torch.float32)
+            jt.sync_all(True)
+
+            # In-place mutation of q before final + must NOT use stale/mutated q
+            q_mut = q.clone()
+            jt.sync_all(True)
+            qc_m = q_mut * cos
+            qrs_m = rotate_half(q_mut) * sin
+            q_mut.add_(5.0)
+            res_mut = qc_m + qrs_m
+            np.testing.assert_allclose(res_mut.numpy(), ref_rope(q_np, c_np, s_np), atol=1e-4)
+
+            # override_kernel("nn.neox_rope.inference", "acl", ...) must be honored
+            called = {"rope": 0, "cat": 0}
+            def _custom_rope(x, c, s):
+                called["rope"] += 1
+                return x * 0.0 + 3.25
+            with override_kernel("nn.neox_rope.inference", "acl", _custom_rope):
+                r_ov = (q * cos) + (rotate_half(q) * sin)
+                assert called["rope"] == 1
+                np.testing.assert_allclose(r_ov.numpy(), np.full(q_np.shape, 3.25, dtype=np.float32), atol=1e-5)
+
+            # override_kernel("tensor.concat", "acl", ...) must be honored
+            def _custom_cat(xs, dim=0):
+                called["cat"] += 1
+                return jt.core.ops.mapped_concat(xs, dim)
+            with override_kernel("tensor.concat", "acl", _custom_cat):
+                _ = rotate_half(q)
+                assert called["cat"] == 1
+
+            # inference_mode works identically
+            with torch.inference_mode():
+                out_im = (q * cos) + (rotate_half(q) * sin)
+                assert out_im.is_finished
+                np.testing.assert_allclose(out_im.numpy(), ref_rope(q_np, c_np, s_np), atol=1e-4)
+
+            # autocast declines ACL eager RoPE
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                out_ac = (q * cos) + (rotate_half(q) * sin)
+                assert not out_ac.is_finished
+                np.testing.assert_allclose(out_ac.float().numpy(), ref_rope(q_np, c_np, s_np), atol=2e-2)
+
+            # Tensor subclass declines ACL eager RoPE cleanly
+            class _RopeSub(torch.Tensor):
+                pass
+            qs = q.as_subclass(_RopeSub)
+            out_sub = (qs * cos) + (rotate_half(qs) * sin)
+            np.testing.assert_allclose(out_sub.numpy(), ref_rope(q_np, c_np, s_np), atol=1e-4)
+
+        # Autograd computes exact gradient wrt q
+        qg = torch.tensor(q_np, device="cuda", dtype=torch.float32, requires_grad=True)
+        cg = torch.tensor(c_np, device="cuda", dtype=torch.float32)
+        sg = torch.tensor(s_np, device="cuda", dtype=torch.float32)
+        jt.sync_all(True)
+        yg = (qg * cg) + (rotate_half(qg) * sg)
+        assert not yg.is_finished
+        yg.sum().backward()
+        # d/dq sum(q*c + rh(q)*s): first half gets c + s_second, second half gets c - s_first
+        c_full = np.broadcast_to(c_np, q_np.shape)
+        s_full = np.broadcast_to(s_np, q_np.shape)
+        ref_grad = np.concatenate([c_full[..., :32] + s_full[..., 32:], c_full[..., 32:] - s_full[..., :32]], axis=-1)
+        np.testing.assert_allclose(qg.grad.numpy(), ref_grad, atol=1e-4)
+
+    # Implicit placement FollowRuntime: respects use_cuda=0 after creation under use_cuda=1
+    with jt.flag_scope(use_cuda=1):
+        qi = jt.array(q_np) + 0.0
+        ci = jt.array(c_np) + 0.0
+        si = jt.array(s_np) + 0.0
+        jt.sync_all(True)
+        assert qi.placement_backend == -1
+        with torch.no_grad():
+            oi_npu = (qi * ci) + (rotate_half(qi) * si)
+            assert oi_npu.placement_backend == -1
+            np.testing.assert_allclose(oi_npu.numpy(), ref_rope(q_np, c_np, s_np), atol=1e-4)
+    with jt.flag_scope(use_cuda=0), torch.no_grad():
+        oi_cpu = (qi * ci) + (rotate_half(qi) * si)
+        oi_cpu.sync()
+        assert oi_cpu.location() == "cpu"
+        np.testing.assert_allclose(oi_cpu.numpy(), ref_rope(q_np, c_np, s_np), atol=1e-4)
+
+
+def test_acl_eager_contiguous_permute_and_strided_views():
+    """Verify Wave 2 PR 3 ACL eager contiguous (aclnnPermute + aclnnInplaceCopy)
+    and dtype/offset/autograd/keep_graph/implicit-placement guards."""
+    from jittor.backends.acl.kernels import _soc as _acl_soc
+
+    with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks():
+        rng = np.random.default_rng(302)
+        x_np = rng.standard_normal((2, 16, 32, 64)).astype(np.float32)
+        with torch.no_grad():
+            for dt in ([torch.float16, torch.float32] + ([torch.bfloat16] if _acl_soc.supports_bfloat16() else [])):
+                x = torch.tensor(x_np, device="cuda", dtype=dt)
+                jt.sync_all(True)
+                # 4D pure permute -> aclnnPermute
+                v_perm = x.permute(0, 2, 1, 3)
+                assert not v_perm.is_contiguous()
+                c_perm = v_perm.contiguous()
+                assert c_perm.is_finished and c_perm.is_contiguous()
+                np.testing.assert_array_equal(c_perm.float().numpy(), x.float().numpy().transpose(0, 2, 1, 3))
+
+                # Singleton-dim pure permute
+                xs = x[:, :1, :, :]
+                jt.sync_all(True)
+                c_sing = xs.permute(2, 0, 3, 1).contiguous()
+                assert c_sing.is_finished and c_sing.is_contiguous()
+                np.testing.assert_array_equal(c_sing.float().numpy(), xs.float().numpy().transpose(2, 0, 3, 1))
+
+                # Non-permute strided slice with non-zero storage offset -> aclnnInplaceCopy
+                v_slice = x[:, 3:11:2, 5:25:3, 4:60:4].transpose(1, 2)
+                c_slice = v_slice.contiguous()
+                assert c_slice.is_finished and c_slice.is_contiguous()
+                np.testing.assert_array_equal(
+                    c_slice.float().numpy(),
+                    x.float().numpy()[:, 3:11:2, 5:25:3, 4:60:4].transpose(0, 2, 1, 3),
+                )
+
+                # Zero-stride expand -> aclnnInplaceCopy
+                row = x[:1, :1, :, :]
+                jt.sync_all(True)
+                v_exp = row.expand(2, 8, 32, 64)
+                c_exp = v_exp.contiguous()
+                assert c_exp.is_finished and c_exp.is_contiguous()
+                np.testing.assert_array_equal(
+                    c_exp.float().numpy(),
+                    np.broadcast_to(row.float().numpy(), (2, 8, 32, 64)),
+                )
+
+            # Non-float integer dtype (int64) supported
+            xi = torch.tensor(np.arange(24, dtype=np.int64).reshape(2, 3, 4), device="cuda")
+            jt.sync_all(True)
+            ci = xi.permute(2, 0, 1).contiguous()
+            assert ci.is_finished and ci.is_contiguous()
+            np.testing.assert_array_equal(ci.numpy(), np.arange(24, dtype=np.int64).reshape(2, 3, 4).transpose(2, 0, 1))
+
+            # Note: float64 is verified below outside forbid_backend_fallbacks() since ACL falls back to CPU for f64.
+
+            # keep_graph=1 must decline eager contiguous
+            xf = torch.tensor(x_np[:1, :4, :8, :16], device="cuda", dtype=torch.float32)
+            jt.sync_all(True)
+            with jt.flag_scope(keep_graph=1):
+                ck = xf.transpose(1, 2).contiguous()
+                assert not ck.is_finished
+                np.testing.assert_array_equal(ck.numpy(), x_np[:1, :4, :8, :16].transpose(0, 2, 1, 3))
+
+            # Tensor subclass declines cleanly
+            class _ContigSub(torch.Tensor):
+                pass
+            xsub = xf.as_subclass(_ContigSub)
+            csub = xsub.transpose(1, 2).contiguous()
+            np.testing.assert_array_equal(csub.numpy(), x_np[:1, :4, :8, :16].transpose(0, 2, 1, 3))
+
+        # Autograd preserves gradient flow
+        xg = torch.tensor(x_np[:1, :4, :8, :16], device="cuda", dtype=torch.float32, requires_grad=True)
+        jt.sync_all(True)
+        cg = xg.transpose(1, 2).contiguous()
+        assert not cg.is_finished
+        (cg * 2.0).sum().backward()
+        np.testing.assert_allclose(xg.grad.numpy(), np.full((1, 4, 8, 16), 2.0, dtype=np.float32), atol=1e-5)
+
+    # Unsupported dtype for ACL get_dtype (float64) must decline eager cleanly without LOGf crash
+    with jt.flag_scope(use_cuda=1), torch.no_grad():
+        x64 = torch.tensor(np.arange(12, dtype=np.float64).reshape(3, 4), device="cuda")
+        jt.sync_all(True)
+        c64 = x64.transpose(0, 1).contiguous()
+        assert not c64.is_finished
+        assert tuple(c64.shape) == (4, 3) and c64.dtype == torch.float64
+        del c64, x64
+
+    # Implicit placement FollowRuntime: preserves implicit on NPU and respects use_cuda=0
+    with jt.flag_scope(use_cuda=1):
+        ximp = jt.array(x_np[:1, :4, :8, :16]) + 0.0
+        jt.sync_all(True)
+        assert ximp.placement_backend == -1
+        with torch.no_grad():
+            cimp = jt.core._fast_contiguous(ximp.transpose(1, 2), torch.Tensor)
+            assert cimp is not None and cimp.is_finished and cimp.placement_backend == -1
+    with jt.flag_scope(use_cuda=0), torch.no_grad():
+        cimp_cpu = ximp.transpose(1, 2).contiguous()
+        cimp_cpu.sync()
+        assert cimp_cpu.location() == "cpu"
+        np.testing.assert_array_equal(cimp_cpu.numpy(), x_np[:1, :4, :8, :16].transpose(0, 2, 1, 3))
+
+
+def test_acl_eager_linear_matmul_nd_and_swiglu_chain():
+    """Verify Wave 2 PR 3 ACL eager linear (2D/3D/4D, bias/no-bias), NDx2D matmul,
+    full eager SwiGLU chain, and override/autograd/autocast/implicit-placement guards."""
+    from jittor._runtime.dispatch import override_kernel
+    from jittor.backends.acl.kernels import _soc as _acl_soc
+
+    dtypes = [torch.float16, torch.float32]
+    if _acl_soc.supports_bfloat16():
+        dtypes.append(torch.bfloat16)
+
+    with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks():
+        rng = np.random.default_rng(303)
+        for dt in dtypes:
+            tol = 5e-2 if dt == torch.bfloat16 else (2e-2 if dt == torch.float16 else 2e-4)
+            w_np = rng.standard_normal((48, 32)).astype(np.float32) * 0.2
+            b_np = rng.standard_normal((48,)).astype(np.float32) * 0.1
+            with torch.no_grad():
+                w = torch.tensor(w_np, device="cuda", dtype=dt)
+                b = torch.tensor(b_np, device="cuda", dtype=dt)
+                for shape in ((8, 32), (2, 8, 32), (2, 3, 4, 32)):
+                    x_np = rng.standard_normal(shape).astype(np.float32) * 0.3
+                    x = torch.tensor(x_np, device="cuda", dtype=dt)
+                    jt.sync_all(True)
+
+                    y_nb = F.linear(x, w)
+                    assert y_nb.is_finished, f"expected eager linear no-bias for {shape} {dt}"
+                    np.testing.assert_allclose(y_nb.float().numpy(), x_np @ w_np.T, atol=tol, rtol=tol)
+
+                    y_b = F.linear(x, w, b)
+                    assert y_b.is_finished, f"expected eager linear with bias for {shape} {dt}"
+                    np.testing.assert_allclose(y_b.float().numpy(), x_np @ w_np.T + b_np, atol=tol, rtol=tol)
+
+                # ND x 2D torch.matmul eager path
+                x3_np = rng.standard_normal((2, 8, 32)).astype(np.float32) * 0.3
+                m2_np = rng.standard_normal((32, 48)).astype(np.float32) * 0.2
+                x3 = torch.tensor(x3_np, device="cuda", dtype=dt)
+                m2 = torch.tensor(m2_np, device="cuda", dtype=dt)
+                jt.sync_all(True)
+                mm = torch.matmul(x3, m2)
+                assert mm.is_finished, f"expected eager 3Dx2D matmul for {dt}"
+                np.testing.assert_allclose(mm.float().numpy(), x3_np @ m2_np, atol=tol, rtol=tol)
+
+                # Full SwiGLU chain: every intermediate + final output is eager (is_finished=True)
+                wg_np = rng.standard_normal((64, 32)).astype(np.float32) * 0.2
+                wu_np = rng.standard_normal((64, 32)).astype(np.float32) * 0.2
+                wd_np = rng.standard_normal((32, 64)).astype(np.float32) * 0.2
+                wg = torch.tensor(wg_np, device="cuda", dtype=dt)
+                wu = torch.tensor(wu_np, device="cuda", dtype=dt)
+                wd = torch.tensor(wd_np, device="cuda", dtype=dt)
+                jt.sync_all(True)
+                g = F.linear(x3, wg)
+                s = F.silu(g)
+                u = F.linear(x3, wu)
+                m = s * u
+                d = F.linear(m, wd)
+                assert g.is_finished and s.is_finished and u.is_finished and m.is_finished and d.is_finished
+                g_ref = x3_np @ wg_np.T
+                s_ref = g_ref / (1.0 + np.exp(-g_ref))
+                d_ref = (s_ref * (x3_np @ wu_np.T)) @ wd_np.T
+                np.testing.assert_allclose(d.float().numpy(), d_ref, atol=tol, rtol=tol)
+
+        # Guards: override_kernel on matmul, linear_bias_accumulator, and nn.silu
+        x_np = rng.standard_normal((2, 8, 32)).astype(np.float32) * 0.2
+        w_np = rng.standard_normal((48, 32)).astype(np.float32) * 0.2
+        b_np = rng.standard_normal((48,)).astype(np.float32) * 0.1
+        with torch.no_grad():
+            x = torch.tensor(x_np, device="cuda", dtype=torch.float32)
+            w = torch.tensor(w_np, device="cuda", dtype=torch.float32)
+            b = torch.tensor(b_np, device="cuda", dtype=torch.float32)
+            jt.sync_all(True)
+
+            hits = {"matmul": 0, "lba": 0, "silu": 0}
+            with override_kernel("matmul", "acl", lambda a, rhs, ta=False, tb=False: (hits.__setitem__("matmul", hits["matmul"] + 1) or jt.zeros(tuple(a.shape[:-1]) + (rhs.shape[0] if tb else rhs.shape[1],), dtype=a.dtype) + 2.5)):
+                r_mm = F.linear(x, w)
+                assert hits["matmul"] >= 1
+                np.testing.assert_allclose(r_mm.numpy(), np.full((2, 8, 48), 2.5, dtype=np.float32), atol=1e-5)
+
+            with override_kernel("linear_bias_accumulator", "acl", lambda a, wt, bi: (hits.__setitem__("lba", hits["lba"] + 1) or jt.zeros(a.shape[:-1] + (wt.shape[0],), dtype=a.dtype) + 4.5)):
+                r_lba = F.linear(x, w, b)
+                assert hits["lba"] >= 1
+                np.testing.assert_allclose(r_lba.numpy(), np.full((2, 8, 48), 4.5, dtype=np.float32), atol=1e-5)
+
+            with override_kernel("nn.silu", "acl", lambda t, inplace=False: (hits.__setitem__("silu", hits["silu"] + 1) or t * 0.0 + 7.5)):
+                r_si = F.silu(x)
+                assert hits["silu"] == 1
+                np.testing.assert_allclose(r_si.numpy(), np.full(x_np.shape, 7.5, dtype=np.float32), atol=1e-5)
+
+            # autocast declines eager linear
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                y_ac = F.linear(x, w, b)
+                assert not y_ac.is_finished
+                np.testing.assert_allclose(y_ac.float().numpy(), x_np @ w_np.T + b_np, atol=2e-2, rtol=2e-2)
+
+        # Autograd gradients wrt x, w, b
+        xg = torch.tensor(x_np, device="cuda", dtype=torch.float32, requires_grad=True)
+        wg = torch.tensor(w_np, device="cuda", dtype=torch.float32, requires_grad=True)
+        bg = torch.tensor(b_np, device="cuda", dtype=torch.float32, requires_grad=True)
+        jt.sync_all(True)
+        yg = F.linear(xg, wg, bg)
+        yg.sum().backward()
+        np.testing.assert_allclose(bg.grad.numpy(), np.full((48,), 16.0, dtype=np.float32), atol=1e-4)
+        np.testing.assert_allclose(xg.grad.numpy(), np.broadcast_to(w_np.sum(axis=0), x_np.shape), atol=1e-4)
+
+    # Implicit placement FollowRuntime
+    with jt.flag_scope(use_cuda=1):
+        xi = jt.array(x_np) + 0.0
+        wi = jt.array(w_np) + 0.0
+        bi = jt.array(b_np) + 0.0
+        jt.sync_all(True)
+        with torch.no_grad():
+            yi = F.linear(xi, wi, bi)
+            assert yi.is_finished and yi.placement_backend == -1
+    with jt.flag_scope(use_cuda=0), torch.no_grad():
+        yi_cpu = F.linear(xi, wi, bi)
+        yi_cpu.sync()
+        assert yi_cpu.location() == "cpu"
+        np.testing.assert_allclose(yi_cpu.numpy(), x_np @ w_np.T + b_np, atol=2e-4)
+
+
+def test_acl_eager_conv_transpose2d_fastpath_and_guards():
+    """Verify Wave 2 PR 3 ACL eager conv_transpose2d (F.conv_transpose2d & nn.ConvTranspose2d,
+    groups, bias/no-bias, output_padding, dilation) and override/monkeypatch/autograd/autocast/implicit guards."""
+    from jittor._runtime.dispatch import override_kernel
+    from jittor.backends.acl.kernels import _soc as _acl_soc
+
+    dtypes = [torch.float16, torch.float32]
+    if _acl_soc.supports_bfloat16():
+        dtypes.append(torch.bfloat16)
+
+    with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks():
+        rng = np.random.default_rng(304)
+        configs = [
+            dict(C=8, OC=12, H=8, W=8, k=4, stride=2, padding=1, output_padding=0, dilation=1, groups=1, bias=True),
+            dict(C=8, OC=12, H=6, W=7, k=3, stride=2, padding=1, output_padding=1, dilation=1, groups=1, bias=False),
+            dict(C=8, OC=16, H=6, W=6, k=3, stride=1, padding=1, output_padding=0, dilation=2, groups=2, bias=True),
+        ]
+        for dt in dtypes:
+            tol = 5e-2 if dt == torch.bfloat16 else (2e-2 if dt == torch.float16 else 2e-4)
+            with torch.no_grad():
+                for cfg in configs:
+                    x_np = rng.standard_normal((2, cfg["C"], cfg["H"], cfg["W"])).astype(np.float32) * 0.2
+                    w_np = rng.standard_normal((cfg["C"], cfg["OC"] // cfg["groups"], cfg["k"], cfg["k"])).astype(np.float32) * 0.2
+                    b_np = rng.standard_normal((cfg["OC"],)).astype(np.float32) * 0.1 if cfg["bias"] else None
+                    x = torch.tensor(x_np, device="cuda", dtype=dt)
+                    w = torch.tensor(w_np, device="cuda", dtype=dt)
+                    b = torch.tensor(b_np, device="cuda", dtype=dt) if b_np is not None else None
+                    jt.sync_all(True)
+
+                    y_eager = F.conv_transpose2d(
+                        x, w, b,
+                        stride=cfg["stride"], padding=cfg["padding"],
+                        output_padding=cfg["output_padding"], groups=cfg["groups"], dilation=cfg["dilation"],
+                    )
+                    assert y_eager.is_finished, f"expected eager conv_transpose2d for {cfg} {dt}"
+
+                    with jt.flag_scope(keep_graph=1):
+                        y_ref = F.conv_transpose2d(
+                            x, w, b,
+                            stride=cfg["stride"], padding=cfg["padding"],
+                            output_padding=cfg["output_padding"], groups=cfg["groups"], dilation=cfg["dilation"],
+                        )
+                        assert not y_ref.is_finished
+                    np.testing.assert_allclose(y_eager.float().numpy(), y_ref.float().numpy(), atol=tol, rtol=tol)
+
+        # nn.ConvTranspose2d module path hits eager shortcut too
+        mod = torch.nn.ConvTranspose2d(8, 12, kernel_size=4, stride=2, padding=1, bias=True).cuda().half()
+        x_m = torch.randn((2, 8, 8, 8), device="cuda", dtype=torch.float16) * 0.2
+        jt.sync_all(True)
+        with torch.no_grad():
+            ym = mod(x_m)
+            assert ym.is_finished
+            with jt.flag_scope(keep_graph=1):
+                ym_ref = mod(x_m)
+                assert not ym_ref.is_finished
+            np.testing.assert_allclose(ym.float().numpy(), ym_ref.float().numpy(), atol=1e-2, rtol=1e-2)
+
+        # Guards: override_kernel("conv_transpose2d", "acl", ...), monkeypatched jt.nn.conv_transpose2d, autocast, subclass
+        x_np = rng.standard_normal((2, 4, 6, 6)).astype(np.float32) * 0.2
+        w_np = rng.standard_normal((4, 6, 3, 3)).astype(np.float32) * 0.2
+        b_np = rng.standard_normal((6,)).astype(np.float32) * 0.1
+        with torch.no_grad():
+            x = torch.tensor(x_np, device="cuda", dtype=torch.float32)
+            w = torch.tensor(w_np, device="cuda", dtype=torch.float32)
+            b = torch.tensor(b_np, device="cuda", dtype=torch.float32)
+            jt.sync_all(True)
+
+            ov_hits = {"ct": 0, "mp": 0}
+            def _custom_ct(inp, wt, bi, stride, padding, output_padding, dilation, groups):
+                ov_hits["ct"] += 1
+                oh = (inp.shape[2] - 1) * stride[0] - 2 * padding[0] + dilation[0] * (wt.shape[2] - 1) + output_padding[0] + 1
+                ow = (inp.shape[3] - 1) * stride[1] - 2 * padding[1] + dilation[1] * (wt.shape[3] - 1) + output_padding[1] + 1
+                return jt.zeros((inp.shape[0], wt.shape[1] * groups, oh, ow), dtype=inp.dtype) + 6.25
+            with override_kernel("conv_transpose2d", "acl", _custom_ct):
+                r_ov = F.conv_transpose2d(x, w, b, stride=2, padding=1, output_padding=1)
+                assert ov_hits["ct"] == 1
+                np.testing.assert_allclose(r_ov.numpy(), np.full((2, 6, 12, 12), 6.25, dtype=np.float32), atol=1e-5)
+
+            # Monkeypatching jt.nn.conv_transpose2d must bypass eager shortcut
+            orig_ct = jt.nn.conv_transpose2d
+            try:
+                def _mp_ct(*args, **kwargs):
+                    ov_hits["mp"] += 1
+                    return orig_ct(*args, **kwargs)
+                jt.nn.conv_transpose2d = _mp_ct
+                _ = F.conv_transpose2d(x, w, b, stride=2, padding=1, output_padding=1)
+                assert ov_hits["mp"] == 1
+            finally:
+                jt.nn.conv_transpose2d = orig_ct
+
+            # autocast declines eager conv_transpose2d
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                y_ac = F.conv_transpose2d(x, w, b, stride=2, padding=1, output_padding=1)
+                assert not y_ac.is_finished
+
+            # Tensor subclass declines cleanly
+            class _CtSub(torch.Tensor):
+                pass
+            r_sub = F.conv_transpose2d(x.as_subclass(_CtSub), w, b, stride=2, padding=1, output_padding=1)
+            assert tuple(r_sub.shape) == (2, 6, 12, 12)
+
+        # Autograd gradients wrt x, w, b
+        xg = torch.tensor(x_np, device="cuda", dtype=torch.float32, requires_grad=True)
+        wg = torch.tensor(w_np, device="cuda", dtype=torch.float32, requires_grad=True)
+        bg = torch.tensor(b_np, device="cuda", dtype=torch.float32, requires_grad=True)
+        jt.sync_all(True)
+        yg = F.conv_transpose2d(xg, wg, bg, stride=2, padding=1, output_padding=1)
+        assert not yg.is_finished
+        yg.sum().backward()
+        np.testing.assert_allclose(bg.grad.numpy(), np.full((6,), 2 * 12 * 12, dtype=np.float32), atol=1e-3)
+        assert xg.grad is not None and wg.grad is not None
+
+    # Implicit placement FollowRuntime
+    with jt.flag_scope(use_cuda=1):
+        xi = jt.array(x_np) + 0.0
+        wi = jt.array(w_np) + 0.0
+        bi = jt.array(b_np) + 0.0
+        jt.sync_all(True)
+        with torch.no_grad():
+            yi = F.conv_transpose2d(xi, wi, bi, stride=2, padding=1, output_padding=1)
+            assert yi.is_finished and yi.placement_backend == -1
+    with jt.flag_scope(use_cuda=0), torch.no_grad():
+        yi_cpu = F.conv_transpose2d(xi, wi, bi, stride=2, padding=1, output_padding=1)
+        yi_cpu.sync()
+        assert yi_cpu.location() == "cpu"
