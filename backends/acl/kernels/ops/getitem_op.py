@@ -847,7 +847,8 @@ class GetItemACL(jt.Function):
         with device_scope_like(x, prefer_reference=True):
             for i, item in enumerate(active):
                 if type(item) is int:
-                    indices.append(jt.full(shape, item, dtype="int32"))
+                    dtype = "int64" if item > (1 << 31) - 1 else "int32"
+                    indices.append(jt.full(shape, item, dtype=dtype))
                     continue
                 coord = index if i == axis else jt.arange(int(x.shape[i]))
                 view = [1] * len(shape)

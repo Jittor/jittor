@@ -5,6 +5,7 @@
 #include "acl_workspace.h"
 #include "aclops/utils.h"
 #include "acl_jittor.h"
+#include <aclnnop/aclnn_fill_scalar.h>
 #include "aclops/acl_execution_runner.h"
 #include "aclops/gather_scatter_op_acl.h"
 #include "ops/composite/getitem_op.h"

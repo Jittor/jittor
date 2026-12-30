@@ -27,6 +27,20 @@ def test_scalar_and_vector_coordinates(index):
     np.testing.assert_array_equal(actual, _DATA[-1][:, index])
 
 
+def test_wide_scalar_survives_coordinate_expansion():
+    # Only the scalar and the short vector are materialized, never a 16 GiB tensor.
+    class ShapeOnly:
+        placement_backend = -1
+        shape = ((1 << 31) + 4, 2)
+
+    x = ShapeOnly()
+    items = normalize_indices((-1, jt.array([1, 0])), x.shape)
+    scalar, vector = GetItemACL().expand_single_tensor_index(x, items)
+    assert scalar.numpy().dtype == np.int64
+    np.testing.assert_array_equal(scalar.numpy(), [x.shape[0] - 1] * 2)
+    np.testing.assert_array_equal(vector.numpy(), [1, 0])
+
+
 def test_scalar_after_ellipsis_uses_its_expanded_axis():
     x = jt.array(_DATA)
     rows = np.array([0, 2, 0], dtype=np.int32)
