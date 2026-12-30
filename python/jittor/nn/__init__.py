@@ -33,6 +33,14 @@ from .fused_moe import (
     moe_sum,
     moe_unpermute,
 )
+from .mla_cache import (
+    mla_concat,
+    mla_concat_and_cache,
+    paged_cache_gather,
+    paged_indexer_gather,
+    quantize_and_cache_indexer,
+    quantize_and_cache_mla,
+)
 from .gated_ops import GatedRMSNorm, ReLU2, gated_rms_norm, relu2
 from .hadamard import hadamard_transform
 from .paged_attention import paged_attention, reshape_and_cache
