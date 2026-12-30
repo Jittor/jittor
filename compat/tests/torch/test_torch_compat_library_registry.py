@@ -1077,16 +1077,57 @@ def test_aten_packet_dispatch_selects_exact_registered_overload_with_kwargs_out_
         assert float(torch.ops.aten.pow(a, 2.0).item()) == 333.0
         assert float(torch.ops.aten.pow(a, exponent=2.0).item()) == 333.0
 
+        def _div_out_mode(x, other, rounding_mode=None, out=None):
+            out.copy_(torch.tensor([404.0], device="cpu"))
+            return out
+        lib.impl("div.out_mode", _div_out_mode, "CPU")
+        lib.impl("sum.default", lambda x: torch.tensor([501.0], device="cpu"), "CPU")
+        lib.impl("sum.dim_IntList", lambda x, dim, keepdim=False: torch.tensor([502.0], device="cpu"), "CPU")
+        def _sum_intlist_out(x, dim, keepdim=False, out=None):
+            out.copy_(torch.tensor([503.0], device="cpu"))
+            return out
+        lib.impl("sum.IntList_out", _sum_intlist_out, "CPU")
+        lib.impl("any.default", lambda x: torch.tensor([True], device="cpu"), "CPU")
+        lib.impl("any.dims", lambda x, dim, keepdim=False: torch.tensor([False], device="cpu"), "CPU")
+        lib.impl("where.default", lambda cond: (torch.tensor([601.0], device="cpu"),), "CPU")
+        lib.impl("where.self", lambda cond, x, y: torch.tensor([602.0], device="cpu"), "CPU")
+        lib.impl("clamp.default", lambda x, min=None, max=None: torch.tensor([701.0], device="cpu"), "CPU")
+        lib.impl("clamp.Tensor", lambda x, min=None, max=None: torch.tensor([702.0], device="cpu"), "CPU")
+
         assert float(torch.ops.aten.div(a, b).item()) == 401.0
+        assert float(torch.ops.aten.div(a, b, rounding_mode=None).item()) == 402.0
         assert float(torch.ops.aten.div(a, b, rounding_mode="floor").item()) == 402.0
+        assert float(torch.ops.aten.div(a, 2.0, rounding_mode=None).item()) == 403.0
         assert float(torch.ops.aten.div(a, 2.0, rounding_mode="trunc").item()) == 403.0
+        res_dm = torch.ops.aten.div(a, b, rounding_mode=None, out=buf)
+        assert res_dm is buf and float(buf.item()) == 404.0
+
+        assert float(torch.ops.aten.sum(a).item()) == 501.0
+        assert float(torch.ops.aten.sum(a, [0]).item()) == 502.0
+        res_so = torch.ops.aten.sum(a, [0], out=buf)
+        assert res_so is buf and float(buf.item()) == 503.0
+
+        cond = torch.tensor([True], device="cpu")
+        assert bool(torch.ops.aten.any(cond).item()) is True
+        assert bool(torch.ops.aten.any(cond, [0]).item()) is False
+        assert float(torch.ops.aten.where(cond)[0].item()) == 601.0
+        assert float(torch.ops.aten.where(cond, a, b).item()) == 602.0
+        assert float(torch.ops.aten.clamp(a, 0.0, 1.0).item()) == 701.0
+        assert float(torch.ops.aten.clamp(a, b).item()) == 702.0
+        assert float(torch.ops.aten.clamp(a, max=b).item()) == 702.0
     release_runtime_hooks("aten_packet_overload_routing")
 
-    # P2: Special eager `.out` adapters (e.g. linear.out) write back into destination buffer
+    # P2-1: Positional-only proxy receiver allows keyword `self=` without collision
+    assert float(torch.ops.aten.add(self=a, other=b).item()) == 9.0
+    assert float(torch.ops.aten.add.Tensor(self=a, other=b).item()) == 9.0
+
+    # P2-2: Special eager `.out` adapters validate and resize destination buffers like PyTorch
     x = torch.tensor([[1.0, 2.0]], device="cpu")
     w = torch.tensor([[3.0, 4.0]], device="cpu")
     bias = torch.tensor([3.0], device="cpu")
-    dest = torch.tensor([[-1.0]], device="cpu")
-    ret = torch.ops.aten.linear.out(x, w, bias, out=dest)
-    assert ret is dest
-    assert float(dest.item()) == 14.0
+    for shape in ((1, 1), (0,), (3, 1)):
+        dest = torch.full(shape, -1.0, device="cpu")
+        ret = torch.ops.aten.linear.out(x, w, bias, out=dest)
+        assert ret is dest
+        assert tuple(dest.shape) == (1, 1)
+        assert float(dest.item()) == 14.0

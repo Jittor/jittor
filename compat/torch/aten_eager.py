@@ -118,8 +118,8 @@ def aten_eager_call(torch_mod, name, function, args, kwargs):
         out_dest = kwargs["out"]
         inner_kw = {k: v for k, v in kwargs.items() if k != "out"}
         res = aten_eager_call(torch_mod, name, function, args, inner_kw)
-        out_dest.copy_(res)
-        return out_dest
+        from .installers.core import _write_tensor_out
+        return _write_tensor_out(out_dest, res, name, inputs=args)
     if name == "linear":
         inp = args[0] if len(args) > 0 else kwargs["input"]
         weight = args[1] if len(args) > 1 else kwargs["weight"]
@@ -233,6 +233,9 @@ def aten_eager_call(torch_mod, name, function, args, kwargs):
         return _weight_int4pack_mm_with_scales_and_zeros(
             torch_mod, args[0], args[1], args[2], args[3], args[4], matmul_fn=function,
         )
+    if kwargs and "self" in kwargs:
+        args = (kwargs["self"],) + tuple(args)
+        kwargs = {k: v for k, v in kwargs.items() if k != "self"}
     if isinstance(function, tuple) and len(function) == 3:
         tensor_cls, meth_cap, var_meth_cap = function
         if not args:

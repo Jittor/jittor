@@ -273,6 +273,12 @@ def _extract_arg(args, kwargs, pos, names):
     return False, None
 
 
+def _is_dimname_arg(val):
+    if isinstance(val, str):
+        return True
+    return isinstance(val, (list, tuple)) and bool(val) and all(isinstance(v, str) for v in val)
+
+
 def _select_aten_packet_overload(base, ns, lock, args, kwargs):
     has_out = kwargs.get("out") is not None
     ovs = _ATEN_EAGER_OVERLOADS.get(base)
@@ -297,8 +303,7 @@ def _select_aten_packet_overload(base, ns, lock, args, kwargs):
         return "Tensor_Scalar_out" if has_out else "Tensor_Scalar"
     if "Tensor_mode" in ovs:
         _, second = _extract_arg(args, kwargs, 1, ("other",))
-        has_mode_arg, mode_val = _extract_arg(args, kwargs, 2, ("rounding_mode",))
-        has_mode = has_mode_arg and mode_val is not None
+        has_mode, _ = _extract_arg(args, kwargs, 2, ("rounding_mode",))
         sec_t = _is_tensor_arg(second)
         if has_mode and has_out:
             return "out_mode" if sec_t else "Scalar_mode_out"
@@ -315,19 +320,140 @@ def _select_aten_packet_overload(base, ns, lock, args, kwargs):
         if _is_tensor_arg(second):
             return "Tensor_out" if has_out else "Tensor"
         return "Scalar_out" if has_out else "Scalar"
+    if base == "sum":
+        has_dim, dim_val = _extract_arg(args, kwargs, 1, ("dim",))
+        if has_dim:
+            if _is_dimname_arg(dim_val):
+                return "DimnameList_out" if has_out else "dim_DimnameList"
+            return "IntList_out" if has_out else "dim_IntList"
+        return "out" if has_out else "default"
+    if base == "mean":
+        has_dim, dim_val = _extract_arg(args, kwargs, 1, ("dim",))
+        if has_dim:
+            if _is_dimname_arg(dim_val):
+                return "names_out" if has_out else "names_dim"
+            return "out" if has_out else "dim"
+        return "dtype_out" if has_out else "default"
+    if base == "prod":
+        has_dim, dim_val = _extract_arg(args, kwargs, 1, ("dim",))
+        if has_dim:
+            if isinstance(dim_val, str):
+                return "Dimname_out" if has_out else "dim_Dimname"
+            return "int_out" if has_out else "dim_int"
+        return "out" if has_out else "default"
+    if base in ("any", "all"):
+        has_dim, dim_val = _extract_arg(args, kwargs, 1, ("dim",))
+        if not has_dim:
+            return "all_out" if has_out else "default"
+        if isinstance(dim_val, (list, tuple)) or dim_val is None:
+            return "dims_out" if has_out else "dims"
+        if isinstance(dim_val, str):
+            return "dimname_out" if has_out else "dimname"
+        return "out" if has_out else "dim"
+    if base == "where":
+        has_x, x_val = _extract_arg(args, kwargs, 1, ("self",))
+        has_y, y_val = _extract_arg(args, kwargs, 2, ("other",))
+        if not has_x and not has_y:
+            return "default"
+        xt, yt = _is_tensor_arg(x_val), _is_tensor_arg(y_val)
+        if xt and yt:
+            return "self_out" if has_out else "self"
+        if not xt and yt:
+            return "ScalarSelf"
+        if xt and not yt:
+            return "ScalarOther"
+        return "Scalar"
+    if base == "clamp":
+        _, lo = _extract_arg(args, kwargs, 1, ("min",))
+        _, hi = _extract_arg(args, kwargs, 2, ("max",))
+        if _is_tensor_arg(lo) or _is_tensor_arg(hi):
+            return "Tensor_out" if has_out else "Tensor"
+        return "out" if has_out else "default"
+    if base in ("max", "min"):
+        has_sec, sec = _extract_arg(args, kwargs, 1, ("dim", "other"))
+        if not has_sec:
+            return "unary_out" if has_out else "default"
+        if "other" in kwargs or _is_tensor_arg(sec):
+            return "out" if has_out else "other"
+        if isinstance(sec, str):
+            return ("names_dim_" + base) if has_out else "names_dim"
+        return ("dim_" + base) if has_out else "dim"
+    if base in ("var", "std"):
+        has_dim, dim_val = _extract_arg(args, kwargs, 1, ("dim",))
+        if "correction" in kwargs:
+            if has_dim and _is_dimname_arg(dim_val):
+                return "correction_names_out" if has_out else "correction_names"
+            return "correction_out" if has_out else "correction"
+        if has_dim:
+            if _is_dimname_arg(dim_val):
+                return "names_out" if has_out else "names_dim"
+            return "out" if has_out else "dim"
+        return "out" if has_out else "default"
+    if base == "norm":
+        has_dim, _ = _extract_arg(args, kwargs, 2, ("dim",))
+        has_dtype = "dtype" in kwargs and kwargs["dtype"] is not None
+        if has_dim and has_dtype:
+            return "dtype_out" if has_out else "ScalarOpt_dim_dtype"
+        if has_dim:
+            return "out" if has_out else "ScalarOpt_dim"
+        if has_dtype:
+            return "ScalarOpt_dtype_out" if has_out else "ScalarOpt_dtype"
+        return "Scalar_out" if has_out else "Scalar"
+    if base == "squeeze":
+        has_dim, dim_val = _extract_arg(args, kwargs, 1, ("dim",))
+        if not has_dim:
+            return "default"
+        if isinstance(dim_val, (list, tuple)):
+            return "dims"
+        return "dimname" if isinstance(dim_val, str) else "dim"
+    if base == "split":
+        _, sz = _extract_arg(args, kwargs, 1, ("split_size", "split_size_or_sections"))
+        return "sizes" if isinstance(sz, (list, tuple)) else "Tensor"
+    if base == "round":
+        has_dec = len(args) >= 2 or "decimals" in kwargs
+        if has_dec:
+            return "decimals_out" if has_out else "decimals"
+        return "out" if has_out else "default"
+    if base == "sort":
+        if "stable" in kwargs:
+            return "values_stable" if has_out else "stable"
+        return "values" if has_out else "default"
+    if base == "topk":
+        return "values" if has_out else "default"
+    if base == "view":
+        _, arg1 = _extract_arg(args, kwargs, 1, ("size", "dtype"))
+        return "dtype" if (arg1 is not None and not isinstance(arg1, (list, tuple, int))) else "default"
     if base == "lerp":
-        _, weight = _extract_arg(args, kwargs, 2, ("weight",))
-        w_t = _is_tensor_arg(weight)
-        if has_out:
-            return "Tensor_out" if w_t else "Scalar_out"
-        return "Tensor" if w_t else "Scalar"
+        _, w = _extract_arg(args, kwargs, 2, ("weight",))
+        wt = _is_tensor_arg(w)
+        return ("Tensor_out" if wt else "Scalar_out") if has_out else ("Tensor" if wt else "Scalar")
     if base in ("fill", "masked_fill"):
-        pos = 1 if base == "fill" else 2
-        _, val = _extract_arg(args, kwargs, pos, ("value",))
-        v_t = _is_tensor_arg(val)
-        if has_out:
-            return "Tensor_out" if v_t else "Scalar_out"
-        return "Tensor" if v_t else "Scalar"
+        _, val = _extract_arg(args, kwargs, 1 if base == "fill" else 2, ("value",))
+        vt = _is_tensor_arg(val)
+        return ("Tensor_out" if vt else "Scalar_out") if has_out else ("Tensor" if vt else "Scalar")
+    if base == "scatter":
+        _, sv = _extract_arg(args, kwargs, 3, ("src", "value"))
+        has_red = "reduce" in kwargs or len(args) >= 5
+        is_src = "src" in kwargs or _is_tensor_arg(sv)
+        if is_src:
+            return ("reduce_out" if has_out else "reduce") if has_red else ("src_out" if has_out else "src")
+        return ("value_reduce_out" if has_out else "value_reduce") if has_red else ("value_out" if has_out else "value")
+    if base == "arange":
+        if len(args) >= 3 or "step" in kwargs:
+            return "start_step"
+        if len(args) >= 2 or "start" in kwargs:
+            return "start_out" if has_out else "start"
+        return "out" if has_out else "default"
+    if base in ("cumsum", "cumprod"):
+        _, dim_val = _extract_arg(args, kwargs, 1, ("dim",))
+        if isinstance(dim_val, str):
+            return "dimname_out" if has_out else "dimname"
+        return "out" if has_out else "default"
+    if base in ("select", "transpose", "softmax", "log_softmax"):
+        _, dim_val = _extract_arg(args, kwargs, 1, ("dim",))
+        if isinstance(dim_val, str):
+            return "Dimname"
+        return "int_out" if (has_out and "int_out" in ovs) else "int"
     if "Tensor" in ovs and "Scalar" in ovs:
         _, second = _extract_arg(args, kwargs, 1, ("other",))
         sec_t = _is_tensor_arg(second)
@@ -336,21 +462,18 @@ def _select_aten_packet_overload(base, ns, lock, args, kwargs):
                 return "Tensor_out" if "Tensor_out" in ovs else "out"
             return "Scalar_out" if "Scalar_out" in ovs else "out"
         return "Tensor" if sec_t else "Scalar"
-    if "default" in ovs and "Scalar" in ovs and base == "floor_divide":
+    if base == "floor_divide":
         _, second = _extract_arg(args, kwargs, 1, ("other",))
         sec_t = _is_tensor_arg(second)
-        if has_out:
-            return "out" if sec_t else "Scalar_out"
-        return "default" if sec_t else "Scalar"
+        return ("out" if sec_t else "Scalar_out") if has_out else ("default" if sec_t else "Scalar")
+    if "names" in kwargs and "names" in ovs:
+        return "names_out" if (has_out and "names_out" in ovs) else "names"
     if has_out:
         if "out" in ovs:
             return "out"
         if "Tensor_out" in ovs:
             return "Tensor_out"
-    if "default" in ovs:
-        return "default"
-    return ovs[0]
-
+    return "default" if "default" in ovs else ovs[0]
 
 def _aten_eager_overloads_locked(name):
     torch_module = _library_state()["torch_module"]
@@ -467,7 +590,7 @@ class _AtenOpOverloadProxy:
                 return getattr(ns, object.__getattribute__(self, "_name"))
         return packet
 
-    def __call__(self, *args, **kwargs):
+    def __call__(self, /, *args, **kwargs):
         from .wrapper_subclass import dispatch_torch_dispatch
         from .aten_eager import aten_eager_call
         handled, result = dispatch_torch_dispatch(self, args, kwargs)
@@ -574,7 +697,7 @@ class _AtenOpProxy:
         object.__setattr__(self, "__qualname__", "aten.%s" % name)
         object.__setattr__(self, "__module__", "torch.ops.aten")
 
-    def __call__(self, *args, **kwargs):
+    def __call__(self, /, *args, **kwargs):
         base = object.__getattribute__(self, "_name")
         ns = object.__getattribute__(self, "_namespace_obj")
         lock = object.__getattribute__(self, "_lock")
