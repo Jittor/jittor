@@ -970,7 +970,14 @@ def _record_stream(self, stream):
         from ..cuda.api import _Stream as stream_type
         _STREAM_TYPE = stream_type
     if not isinstance(stream, stream_type):
-        raise TypeError("record_stream expects a torch.cuda.Stream")
+        from ..npu_streams import Stream as NPUStream
+        if isinstance(stream, NPUStream):
+            stream._check_process()
+            if self.device.type != "npu" or self.device.index != stream.device.index:
+                raise RuntimeError("record_stream stream and tensor NPU devices differ")
+            _owner.jt.core._public_stream_record_tensor(self, stream._token)
+            return None
+        raise TypeError("record_stream expects a torch.cuda.Stream or torch.npu.Stream")
     if getattr(self, "_is_meta", False):
         return None
     d = getattr(self, "__dict__", None)
@@ -4388,7 +4395,10 @@ def _api_fill(self, val):
             and _is_positive_zero_scalar(val) and self._try_fill_zero_cuda()):
         return self
     with _new_scope(self, None):
-        if direct_bool:
+        # ACL has no double multiplication here. Fill the scalar directly so
+        # signed zero and the low bits of a double survive the in-place copy.
+        if direct_bool or (own_dtype == "float64" and type(val) in (int, float, bool)
+                           and self.device.type == "npu"):
             value = jt.full(self.shape, val, self.dtype)
         else:
             value = jt.ones(self.shape, self.dtype).stop_grad() * val

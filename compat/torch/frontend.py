@@ -96,6 +96,12 @@ def _backend_accel_info(core):
         return cached
     registered = frozenset(core.registered_backends()) - {"cpu"}
     default_accel = next(iter(registered), "cuda")
+    if "acl" in registered:
+        # Initialize the frontend once on the cold placement path, before a
+        # factory can submit work. Hot cache hits never enter the Python queue.
+        from .installers import npu_lifecycle
+        if npu_lifecycle._acl_build():
+            npu_lifecycle._lazy_init()
     counts = {name: core.backend_device_count(name) for name in registered}
     info = (registered, default_accel, counts)
     if len(_PLACEMENT_CACHE) > 8:

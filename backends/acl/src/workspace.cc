@@ -209,6 +209,14 @@ void* acl_workspace_address() {
         : eager_workspace_for(device).address;
 }
 
+void acl_rebind_eager_workspace(int device, void* stream) {
+    std::lock_guard<std::recursive_mutex> ws_lock(workspace_mutex());
+    auto* slots = eager_workspace_state();
+    if (!slots) return;
+    auto found = slots->find(device);
+    if (found != slots->end()) found->second.stream = static_cast<aclrtStream>(stream);
+}
+
 void releaseWorkSpace() {
     std::lock_guard<std::recursive_mutex> ws_lock(workspace_mutex());
     const int device = acl_runtime_current_device();
