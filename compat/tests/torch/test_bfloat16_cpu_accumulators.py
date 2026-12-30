@@ -86,6 +86,26 @@ class TestBFloat16CpuAccumulators:
                         _observe(value, reference)
             assert jt.core.backend_fallback_count() == initial
 
+    def test_cblas_linear_keeps_the_bfloat16_adjoint(self, device):
+        ops = get_library_ops("blas", load=True)
+        if ops is None:
+            self.skipTest("requires CBLAS")
+        with patch.dict(os.environ, {"JT_BUILD_USE_MKL": "0"}), forbid_backend_fallbacks():
+            x = torch.tensor([[1.0078125, .25, -.5], [.75, -1.125, .375]],
+                             dtype=torch.bfloat16, requires_grad=True)
+            weight = torch.tensor([[1.0078125, .5, -.25], [-.375, .75, 1.25]],
+                                  dtype=torch.bfloat16, requires_grad=True)
+            bias = torch.tensor([.00390625, -.125], dtype=torch.bfloat16, requires_grad=True)
+            with patch.object(ops, "blas_matmul", wraps=ops.blas_matmul) as gemm:
+                out = torch.nn.functional.linear(x, weight, bias)
+                assert gemm.call_count == 1
+            gradients = torch.autograd.grad(out.float().square().sum(), (x, weight, bias), create_graph=True)
+            hessian = torch.autograd.grad(sum(g.float().sum() for g in gradients), (x, weight, bias))
+            _observe(out, _ORDINARY[0])
+            for values, references in ((gradients, _ORDINARY[1]), (hessian, _ORDINARY[2])):
+                for value, reference in zip(values, references):
+                    _observe(value, reference)
+
     def test_inplace_writes_still_invalidate_saved_accumulator_inputs(self, device):
         owner = importlib.import_module('jittor.nn.functional.matrix')
         with patch.dict(os.environ, {'JT_BUILD_USE_MKL': '0'}), forbid_backend_fallbacks():

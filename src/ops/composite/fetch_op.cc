@@ -6,21 +6,50 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
-#ifdef HAS_ACCELERATOR
 #include <exception>
 #include <mutex>
+#include <unordered_map>
+#ifdef HAS_ACCELERATOR
 #include "runtime/device.h"
 #include "runtime/backend_streams.h"
 #include "mem/allocator/sfrl_allocator.h"
 #include "mem/allocator/cuda_dual_allocator.h"
 #include "core/event_queue.h"
 #endif
+#include <unordered_set>
 #include "ops/composite/fetch_op.h"
 #include "mem/allocator.h"
 #include "core/executor.h"
+#include "runtime/async_exec.h"
 #include "runtime/backend.h"
+#include "runtime/executor_entry.h"
 
 namespace jittor {
+
+namespace {
+std::mutex failed_fetch_errors_mutex;
+std::unordered_map<uint64, std::string> failed_fetch_errors;
+constexpr size_t kMaxFailedFetchErrors = 4096;
+
+void record_fetch_error(uint64 id, const std::string& msg) {
+    if (!id) return;
+    std::lock_guard<std::mutex> guard(failed_fetch_errors_mutex);
+    if (failed_fetch_errors.size() >= kMaxFailedFetchErrors) {
+        failed_fetch_errors.erase(failed_fetch_errors.begin());
+    }
+    failed_fetch_errors[id] = msg;
+}
+
+bool consume_fetch_error(uint64 id, std::string& out_msg) {
+    if (!id) return false;
+    std::lock_guard<std::mutex> guard(failed_fetch_errors_mutex);
+    auto it = failed_fetch_errors.find(id);
+    if (it == failed_fetch_errors.end()) return false;
+    out_msg = std::move(it->second);
+    failed_fetch_errors.erase(it);
+    return true;
+}
+} // namespace
 
 #ifdef HAS_ACCELERATOR
 
@@ -32,22 +61,54 @@ constexpr int fetch_copy_device = 0;
 volatile int64 n_to_fetch;
 std::mutex m;
 list<FetchResult> fetch_tasks;
+// Completed fetch tasks whose Python callback already returned while another
+// thread briefly held executor/graph locks during non-blocking teardown;
+// drained on the next executor-protected fetch entry.
+list<FetchResult> retired_fetch_tasks;
 // Staging tasks whose async copy could not be confirmed complete after a
 // failure: keep their staging allocations and source pins quarantined until
 // process teardown rather than releasing memory while DMA may still be active.
 list<FetchResult> aborted_fetch_tasks;
 
+static void drain_retired_fetch_tasks() {
+    list<FetchResult> garbage;
+    {
+        std::lock_guard<std::mutex> guard(m);
+        if (retired_fetch_tasks.empty()) return;
+        garbage.splice(garbage.end(), retired_fetch_tasks);
+    }
+    garbage.clear();
+}
+
 static void fetch_caller() {
+    drain_retired_fetch_tasks();
     list<FetchResult> task;
     {
         std::lock_guard<std::mutex> guard(m);
-        if (fetch_tasks.empty()) return;
-        task.splice(task.end(), fetch_tasks, fetch_tasks.begin());
+        for (auto it = fetch_tasks.begin(); it != fetch_tasks.end(); ++it) {
+            if (it->dma_done.load(std::memory_order_acquire)) {
+                task.splice(task.end(), fetch_tasks, it);
+                break;
+            }
+        }
     }
-    task.front().call();
+    if (!task.empty()) {
+        uint64 fid = task.front().fetch_id;
+        try {
+            task.front().call();
+        } catch (const std::exception& err) {
+            record_fetch_error(fid, err.what());
+            throw;
+        } catch (...) {
+            record_fetch_error(fid, "unknown error during async fetch completion");
+            throw;
+        }
+    }
 }
 
 static void to_fetch(void* user_data) {
+    auto* done = static_cast<std::atomic<bool>*>(user_data);
+    if (done) done->store(true, std::memory_order_release);
     event_queue.push(fetch_caller);
 }
 
@@ -60,9 +121,10 @@ Init() {
     if (!get_device_count()) return;
     // Do not invoke deleters on exit, and destroy std::function targets outside `m`.
     vector<std::function<void()>> dropped_deleters;
+    list<FetchResult> dropped_retired;
     {
         std::lock_guard<std::mutex> guard(m);
-        dropped_deleters.reserve(fetch_tasks.size() + aborted_fetch_tasks.size());
+        dropped_deleters.reserve(fetch_tasks.size() + retired_fetch_tasks.size() + aborted_fetch_tasks.size());
         auto detach_deleters = [&](list<FetchResult>& tasks) {
             for (auto& f : tasks) {
                 if (f.func.deleter) {
@@ -73,9 +135,12 @@ Init() {
             }
         };
         detach_deleters(fetch_tasks);
+        detach_deleters(retired_fetch_tasks);
         detach_deleters(aborted_fetch_tasks);
+        dropped_retired.splice(dropped_retired.end(), retired_fetch_tasks);
     }
     dropped_deleters.clear();
+    dropped_retired.clear();
     try {
         backend_synchronize({accelerator_backend_id(), fetch_copy_device});
     } catch (const std::exception& error) {
@@ -105,9 +170,204 @@ list<VarPtr> fetcher;
 // this list will be free at each execution
 list<VarPtr> fetcher_to_free;
 
+static std::atomic<uint64> next_fetch_id{1};
+static thread_local uint64 last_created_fetch_id = 0;
+
+uint64 latest_fetch_id() {
+    return last_created_fetch_id;
+}
+
+bool submit_fetch_by_id(uint64 id) {
+    if (!id) return false;
+    vector<VarPtr> ready;
+    bool found = false;
+    bool all_ready = true;
+    for (const auto& v : fetcher) {
+        auto* op = v.ptr->input();
+        if (!op || !op->flags.get(NodeFlags::_fetch)) continue;
+        auto* fop = static_cast<FetchOp*>(op);
+        if (fop->fetch_id != id) continue;
+        found = true;
+        for (auto* in : op->inputs()) {
+            if (!in->is_finished()) {
+                all_ready = false;
+                break;
+            }
+        }
+        if (all_ready) ready.emplace_back(v.ptr);
+        break;
+    }
+    if (!found) return true;
+    if (!all_ready) return false;
+    runtime_executor().run_sync({ready.front().ptr}, false, false);
+    return true;
+}
+
+bool fetch_depends_on_failed(Var* fetch_root) {
+    if (!fetch_root) return false;
+    if (fetch_root->flag(VarFlags::_execution_failed)) return true;
+    vector<Node*> stack;
+    unordered_set<Node*> seen;
+    stack.push_back(fetch_root);
+    seen.insert(fetch_root);
+    while (!stack.empty()) {
+        Node* cur = stack.back();
+        stack.pop_back();
+        if (cur->is_var()) {
+            Var* v = static_cast<Var*>(cur);
+            if (v->flag(VarFlags::_execution_failed)) return true;
+            if (!v->is_finished()) {
+                if (Op* prod = v->input()) {
+                    if (seen.insert(prod).second) stack.push_back(prod);
+                }
+            }
+        } else {
+            Op* op = static_cast<Op*>(cur);
+            for (Var* out : op->outputs()) {
+                if (out->flag(VarFlags::_execution_failed)) return true;
+            }
+            for (const auto& edge : op->_inputs) {
+                if (edge.node && seen.insert(edge.node).second)
+                    stack.push_back(edge.node);
+            }
+        }
+    }
+    return false;
+}
+
+bool retire_fetch_by_id(uint64 id) {
+    if (!id) return false;
+    FetchFunc dropped_func;
+    bool retired = false;
+    for (auto it = fetcher.begin(); it != fetcher.end(); ++it) {
+        auto* op = it->ptr ? it->ptr->input() : nullptr;
+        if (!op || !op->flags.get(NodeFlags::_fetch)) continue;
+        auto* fop = static_cast<FetchOp*>(op);
+        if (fop->fetch_id != id) continue;
+        dropped_func = std::move(fop->func);
+        fop->fetcher_iter = fetcher.end();
+        fetcher_to_free.splice(fetcher_to_free.begin(), fetcher, it);
+        retired = true;
+        break;
+    }
+    return retired;
+}
+
+list<FetchResult> claim_completed_fetch_by_id(uint64 id) {
+    list<FetchResult> task;
+    if (!id) return task;
+    std::string recorded_err;
+    if (consume_fetch_error(id, recorded_err)) {
+        throw std::runtime_error(recorded_err);
+    }
+#ifdef HAS_ACCELERATOR
+    fetcher_local::drain_retired_fetch_tasks();
+    bool pending_found = false;
+    {
+        std::lock_guard<std::mutex> guard(fetcher_local::m);
+        for (auto it = fetcher_local::fetch_tasks.begin();
+             it != fetcher_local::fetch_tasks.end(); ++it) {
+            if (it->fetch_id == id) {
+                if (!it->dma_done.load(std::memory_order_acquire)) {
+                    pending_found = true;
+                    break;
+                }
+                task.splice(task.end(), fetcher_local::fetch_tasks, it);
+                break;
+            }
+        }
+    }
+    if (pending_found && get_device_count()) {
+        // Surface sticky asynchronous backend errors (CUDA stream_query or ACL
+        // check_error) instead of spinning forever on a host callback that can
+        // never fire after a stream/reporter failure.
+        auto& ops = backend_ops(accelerator_backend_id());
+        if (ops.stream_query || ops.check_error) {
+            try {
+                if (ops.stream_query) {
+                    BackendStream copy_stream = backend_stream(
+                        {accelerator_backend_id(), fetch_copy_device}, BackendStreamKind::Copy);
+                    (void)ops.stream_query(copy_stream);
+                } else if (ops.check_error) {
+                    ops.check_error();
+                }
+            } catch (const std::exception& err) {
+                record_fetch_error(id, err.what());
+                std::lock_guard<std::mutex> guard(fetcher_local::m);
+                for (auto it = fetcher_local::fetch_tasks.begin();
+                     it != fetcher_local::fetch_tasks.end(); ++it) {
+                    if (it->fetch_id == id) {
+                        fetcher_local::aborted_fetch_tasks.splice(
+                            fetcher_local::aborted_fetch_tasks.end(),
+                            fetcher_local::fetch_tasks, it);
+                        break;
+                    }
+                }
+                throw;
+            } catch (...) {
+                record_fetch_error(id, "asynchronous backend error during fetch");
+                std::lock_guard<std::mutex> guard(fetcher_local::m);
+                for (auto it = fetcher_local::fetch_tasks.begin();
+                     it != fetcher_local::fetch_tasks.end(); ++it) {
+                    if (it->fetch_id == id) {
+                        fetcher_local::aborted_fetch_tasks.splice(
+                            fetcher_local::aborted_fetch_tasks.end(),
+                            fetcher_local::fetch_tasks, it);
+                        break;
+                    }
+                }
+                throw;
+            }
+        }
+    }
+#else
+    (void)id;
+#endif
+    return task;
+}
+
+void release_completed_fetch(list<FetchResult>&& task) {
+    if (task.empty()) return;
+    // Drop Python callback reference outside any C++ executor/graph locks.
+    {
+        FetchFunc dropped = std::move(task.front().func);
+    }
+    task.front().fetch_id = 0;
+#ifdef HAS_ACCELERATOR
+    {
+        ExecutorEntryScope entry(ExecutorEntryScope::NonBlocking{});
+        if (entry.entered) {
+            GraphEntryScope graph_entry(GraphEntryScope::NonBlocking{});
+            if (graph_entry.entered) {
+                task.clear();
+                return;
+            }
+        }
+    }
+    std::lock_guard<std::mutex> guard(fetcher_local::m);
+    fetcher_local::retired_fetch_tasks.splice(
+        fetcher_local::retired_fetch_tasks.end(), task);
+#else
+    task.clear();
+#endif
+}
+
+bool complete_fetch_by_id(uint64 id) {
+    list<FetchResult> task = claim_completed_fetch_by_id(id);
+    if (task.empty()) return false;
+    struct TaskReleaseGuard {
+        list<FetchResult>& task;
+        ~TaskReleaseGuard() { release_completed_fetch(std::move(task)); }
+    } release_guard{task};
+    task.front().call();
+    return true;
+}
+
 FetchOp::FetchOp(vector<Var*>&& inputs, FetchFunc&& func) 
 : fetch_vars(inputs), func(move(func)) {
     for (auto* value : fetch_vars) value->require_storage("fetch callback");
+    fetch_id = next_fetch_id.fetch_add(1, std::memory_order_relaxed);
+    last_created_fetch_id = fetch_id;
     #ifdef HAS_ACCELERATOR
     // Side streams are lazy so CUDA is initialized before they are created.
     static Init init_fetch;
@@ -129,9 +389,42 @@ FetchOp::FetchOp(vector<Var*>&& inputs, FetchFunc&& func)
     fetcher_iter->ptr->flags.set(NodeFlags::_fetch);
 }
 
+void flush_overflow_fetches() {
+    if (fetcher.size() <= 20) return;
+    ExecutorEntryScope entry;
+    // Preserve the enclosing fetch's ID across any re-entrant callbacks
+    // triggered while flushing overflowed queue entries.
+    const uint64 saved_created_id = last_created_fetch_id;
+    struct RestoreCreatedId {
+        uint64 saved;
+        ~RestoreCreatedId() { last_created_fetch_id = saved; }
+    } restore{saved_created_id};
+    while (fetcher.size() > 20) {
+        Var* oldest = nullptr;
+        for (auto it = fetcher.rbegin(); it != fetcher.rend(); ++it) {
+            if (it->ptr && !fetch_depends_on_failed(it->ptr)) {
+                oldest = it->ptr;
+                break;
+            }
+        }
+        if (!oldest) break;
+        VarPtr oldest_pin(oldest);
+        LOGvvvv << "too many fetchers(">>fetcher.size() >>
+            ") are bufferd, force flush";
+        runtime_executor().run_sync({oldest_pin.ptr}, false, false);
+    }
+}
+
 // Called only after the Python fetch constructor has returned and the graph
 // edges are installed. Callback execution never observes a half-built Op.
 void submit_pending_fetches() {
+    // Preserve the enclosing fetch's ID across any re-entrant callbacks
+    // triggered while flushing ready or overflowed queue entries.
+    const uint64 saved_created_id = last_created_fetch_id;
+    struct RestoreCreatedId {
+        uint64 saved;
+        ~RestoreCreatedId() { last_created_fetch_id = saved; }
+    } restore{saved_created_id};
     if (!fetcher.empty()) {
         auto target = fetcher.front();
         auto* op = target->input();
@@ -140,11 +433,7 @@ void submit_pending_fetches() {
             for (auto* v : op->inputs()) ready &= v->is_finished();
         if (ready) runtime_executor().run_sync({target.ptr}, false, false);
     }
-    while (fetcher.size() > 20) {
-        LOGvvvv << "too many fetchers(">>fetcher.size() >> 
-            ") are bufferd, force flush";
-        runtime_executor().run_sync({fetcher.back().ptr}, false, false);
-    }
+    flush_overflow_fetches();
 }
 
 void FetchOp::run() {
@@ -267,9 +556,11 @@ void FetchOp::run() {
         }
     } detach_guard{this, detached_fetcher, retire_on_exit};
     #ifdef HAS_ACCELERATOR
+    drain_retired_fetch_tasks();
     event_queue.flush();
     #endif
     retire_on_exit = true;
+    try {
     CHECK(func.callback) << "FetchOp callback was already consumed";
     LOGvvvv << "fetch" << fetch_vars.size() << "vars" << fetch_vars;
     int i = 0;
@@ -291,8 +582,15 @@ void FetchOp::run() {
             // All source tensors were produced before this fetch runs. Once
             // the copy stream waits for a device, the same wait orders that
             // device's remaining copies in this fetch.
-            if (!src_bit || !(src_devices & src_bit))
-                backend_side_stream_wait_default(BackendStreamKind::Copy, copy_device, src);
+            if (!src_bit || !(src_devices & src_bit)) {
+                if (source.backend == BackendId::Acl && src != copy_device) {
+                    // ACL rejects cross-device event waits; synchronize the source
+                    // NPU before issuing the cross-device copy onto copy_stream.
+                    backend_synchronize(source);
+                } else {
+                    backend_side_stream_wait_default(BackendStreamKind::Copy, copy_device, src);
+                }
+            }
             src_devices |= src_bit;
             new (&allocation) Allocation(&cuda_dual_allocator, v->size);
             // Pin source storage BEFORE enqueueing the async copy so neither
@@ -334,8 +632,13 @@ void FetchOp::run() {
             // from, not only whichever one happens to be current.
             for (int d = 0; d < 64; d++) {
                 if (!((src_devices >> d) & 1)) continue;
-                backend_default_stream_wait_side(
-                    BackendStreamKind::Copy, copy_device, d);
+                if (accelerator_backend_id() == BackendId::Acl && d != copy_device) {
+                    if (current_device() != copy_device) set_current_device(copy_device);
+                    backend_ops(copy_stream.device.backend).stream_synchronize(copy_stream);
+                } else {
+                    backend_default_stream_wait_side(
+                        BackendStreamKind::Copy, copy_device, d);
+                }
             }
         }
         for (uint j=0; j<allocations.size(); j++) {
@@ -359,6 +662,8 @@ void FetchOp::run() {
         slot.allocations = std::move(allocations);
         slot.arrays = std::move(arrays);
         slot.pinned_storages = std::move(pinned_storages);
+        slot.fetch_id = fetch_id;
+        slot.dma_done.store(false, std::memory_order_relaxed);
         auto task_it = pending_task.begin();
         {
             std::lock_guard<std::mutex> guard(m);
@@ -366,7 +671,8 @@ void FetchOp::run() {
         }
         try {
             if (current_device() != copy_device) set_current_device(copy_device);
-            backend_ops(copy_stream.device.backend).host_callback(copy_stream, &to_fetch, nullptr);
+            backend_ops(copy_stream.device.backend).host_callback(
+                copy_stream, &to_fetch, &slot.dma_done);
         } catch (...) {
             bool copy_synced = false;
             try {
@@ -403,8 +709,20 @@ void FetchOp::run() {
     } else
     #endif
     {
-        FetchResult fr{move(func), move(allocations), move(arrays), {}};
+        FetchResult fr;
+        fr.func = move(func);
+        fr.allocations = move(allocations);
+        fr.arrays = move(arrays);
+        fr.fetch_id = fetch_id;
+        fr.dma_done.store(true, std::memory_order_relaxed);
         fr.call();
+    }
+    } catch (const std::exception& err) {
+        record_fetch_error(fetch_id, err.what());
+        throw;
+    } catch (...) {
+        record_fetch_error(fetch_id, "error during fetch execution");
+        throw;
     }
 }
 
