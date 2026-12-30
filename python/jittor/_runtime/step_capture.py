@@ -2383,6 +2383,11 @@ class StepCapture:
                     try:
                         with parallel_linear_scope(discovery):
                             result = self._eager(args, kwargs)
+                    except BaseException:
+                        # A failed warmup cannot establish capture eligibility.
+                        self._seen = None
+                        self._internal_no_grad = False
+                        raise
                     finally:
                         _GATED_DISCOVERY.reset(gated_token)
                     if self._refused is not None:
@@ -2402,7 +2407,13 @@ class StepCapture:
                     if self._specialize_inputs and self._guard_external_backward and self._refused is None:
                         self._input_versions = tuple(map(_input_storage_version, inputs))
                     return result
-                return self._eager(args, kwargs)
+                try:
+                    return self._eager(args, kwargs)
+                except BaseException:
+                    # A failed warmup cannot establish capture eligibility.
+                    self._seen = None
+                    self._internal_no_grad = False
+                    raise
             cap, result = self._capture_now(args, kwargs)
             self.stats["captured"] += 1
             if cap is None:
