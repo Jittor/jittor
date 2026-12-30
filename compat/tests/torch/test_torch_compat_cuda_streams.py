@@ -304,3 +304,32 @@ class TestCudaStreams(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_stream_context_restores_native_stream_after_inner_set_stream():
+    """Entering StreamContext on the already-current stream must still restore the native stream if the body switches streams."""
+    from unittest import mock
+    from compat.torch.installers.cuda import api as cuda_api
+
+    prev = torch.cuda.current_stream()
+    other = torch.cuda.Stream()
+    recorded = []
+
+    def _fake_set(dev_idx, handle):
+        recorded.append((int(dev_idx), int(handle)))
+
+    with mock.patch.object(cuda_api, "_has_native_cuda_device", return_value=True), \
+            mock.patch.object(cuda_api, "_CUDA_USER_STREAM_SET_CURRENT", side_effect=_fake_set), \
+            mock.patch.object(cuda_api, "_flush_lazy_ops_async", return_value=None):
+        with torch.cuda.StreamContext(prev):
+            torch.cuda.set_stream(other)
+        assert torch.cuda.current_stream() is prev
+        assert recorded[-1][1] == int(prev.cuda_stream)
+
+        recorded.clear()
+        with pytest.raises(RuntimeError, match="boom"):
+            with torch.cuda.StreamContext(prev):
+                torch.cuda.set_stream(other)
+                raise RuntimeError("boom")
+        assert torch.cuda.current_stream() is prev
+        assert recorded[-1][1] == int(prev.cuda_stream)

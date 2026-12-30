@@ -1128,6 +1128,8 @@ class _StreamContext:
             self.target_index = tgt_idx
             if tgt_idx == prev_idx:
                 self.dst_prev_stream = None
+                native_ok = _has_native_cuda_device(tgt_idx)
+                self._native_target = native_ok
                 if stream is src_prev:
                     self._noop = True
                     return self
@@ -1136,8 +1138,6 @@ class _StreamContext:
                 if new_h == int(src_prev.cuda_stream):
                     by_dev[tgt_idx] = stream
                     return self
-                native_ok = _has_native_cuda_device(tgt_idx)
-                self._native_target = native_ok
                 if native_ok:
                     if _HAS_PENDING_GRAPH is None or _HAS_PENDING_GRAPH():
                         _flush_lazy_ops_async()
