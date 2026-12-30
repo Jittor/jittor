@@ -106,8 +106,20 @@ def _invoke_captured_method(first, meth_name, captured, *call_args, **call_kwarg
     return getattr(first, meth_name)(*call_args, **call_kwargs)
 
 
+_SPECIAL_OUT_WRITEBACK_OPS = frozenset((
+    "linear", "convolution", "embedding", "index",
+    "_to_copy", "clone", "_unsafe_view", "_pin_memory",
+))
+
+
 def aten_eager_call(torch_mod, name, function, args, kwargs):
     """Execute a standard unregistered ``torch.ops.aten.<name>`` on plain tensors."""
+    if kwargs and kwargs.get("out") is not None and name in _SPECIAL_OUT_WRITEBACK_OPS:
+        out_dest = kwargs["out"]
+        inner_kw = {k: v for k, v in kwargs.items() if k != "out"}
+        res = aten_eager_call(torch_mod, name, function, args, inner_kw)
+        out_dest.copy_(res)
+        return out_dest
     if name == "linear":
         inp = args[0] if len(args) > 0 else kwargs["input"]
         weight = args[1] if len(args) > 1 else kwargs["weight"]

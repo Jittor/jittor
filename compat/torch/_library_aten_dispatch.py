@@ -256,6 +256,102 @@ for _op in (
     _ATEN_EAGER_OVERLOADS[_op] = _ATEN_DEFAULT_OUT
 
 
+def _is_tensor_arg(value):
+    if isinstance(value, jt.Var):
+        return True
+    if getattr(value, "__torch_dispatch__", None) is not None:
+        return True
+    return hasattr(value, "device") and hasattr(value, "dtype") and hasattr(value, "shape")
+
+
+def _extract_arg(args, kwargs, pos, names):
+    if len(args) > pos:
+        return True, args[pos]
+    for key in names:
+        if key in kwargs:
+            return True, kwargs[key]
+    return False, None
+
+
+def _select_aten_packet_overload(base, ns, lock, args, kwargs):
+    has_out = kwargs.get("out") is not None
+    ovs = _ATEN_EAGER_OVERLOADS.get(base)
+    if ovs is None:
+        if has_out and ns is not None and lock is not None:
+            from ..transaction import _call_locked
+            out_key = base + ".out"
+            if _call_locked(lock, lambda: out_key in object.__getattribute__(ns, "_ops")):
+                return "out"
+        return "default"
+    if not has_out and "default" not in ovs and ns is not None and lock is not None:
+        from ..transaction import _call_locked
+        if _call_locked(lock, lambda: base in object.__getattribute__(ns, "_ops")):
+            return "default"
+    if "Tensor_Tensor" in ovs and "Tensor_Scalar" in ovs:
+        _, first = _extract_arg(args, kwargs, 0, ("self", "input"))
+        _, second = _extract_arg(args, kwargs, 1, ("exponent", "other"))
+        if not _is_tensor_arg(first):
+            return "Scalar_out" if has_out else "Scalar"
+        if _is_tensor_arg(second):
+            return "Tensor_Tensor_out" if has_out else "Tensor_Tensor"
+        return "Tensor_Scalar_out" if has_out else "Tensor_Scalar"
+    if "Tensor_mode" in ovs:
+        _, second = _extract_arg(args, kwargs, 1, ("other",))
+        has_mode_arg, mode_val = _extract_arg(args, kwargs, 2, ("rounding_mode",))
+        has_mode = has_mode_arg and mode_val is not None
+        sec_t = _is_tensor_arg(second)
+        if has_mode and has_out:
+            return "out_mode" if sec_t else "Scalar_mode_out"
+        if has_mode:
+            return "Tensor_mode" if sec_t else "Scalar_mode"
+        if has_out:
+            return "out" if sec_t else "Scalar_out"
+        return "Tensor" if sec_t else "Scalar"
+    if "Scalar_Tensor" in ovs:
+        _, first = _extract_arg(args, kwargs, 0, ("self", "input"))
+        _, second = _extract_arg(args, kwargs, 1, ("other",))
+        if not _is_tensor_arg(first):
+            return "Scalar_Tensor_out" if has_out else "Scalar_Tensor"
+        if _is_tensor_arg(second):
+            return "Tensor_out" if has_out else "Tensor"
+        return "Scalar_out" if has_out else "Scalar"
+    if base == "lerp":
+        _, weight = _extract_arg(args, kwargs, 2, ("weight",))
+        w_t = _is_tensor_arg(weight)
+        if has_out:
+            return "Tensor_out" if w_t else "Scalar_out"
+        return "Tensor" if w_t else "Scalar"
+    if base in ("fill", "masked_fill"):
+        pos = 1 if base == "fill" else 2
+        _, val = _extract_arg(args, kwargs, pos, ("value",))
+        v_t = _is_tensor_arg(val)
+        if has_out:
+            return "Tensor_out" if v_t else "Scalar_out"
+        return "Tensor" if v_t else "Scalar"
+    if "Tensor" in ovs and "Scalar" in ovs:
+        _, second = _extract_arg(args, kwargs, 1, ("other",))
+        sec_t = _is_tensor_arg(second)
+        if has_out:
+            if sec_t:
+                return "Tensor_out" if "Tensor_out" in ovs else "out"
+            return "Scalar_out" if "Scalar_out" in ovs else "out"
+        return "Tensor" if sec_t else "Scalar"
+    if "default" in ovs and "Scalar" in ovs and base == "floor_divide":
+        _, second = _extract_arg(args, kwargs, 1, ("other",))
+        sec_t = _is_tensor_arg(second)
+        if has_out:
+            return "out" if sec_t else "Scalar_out"
+        return "default" if sec_t else "Scalar"
+    if has_out:
+        if "out" in ovs:
+            return "out"
+        if "Tensor_out" in ovs:
+            return "Tensor_out"
+    if "default" in ovs:
+        return "default"
+    return ovs[0]
+
+
 def _aten_eager_overloads_locked(name):
     torch_module = _library_state()["torch_module"]
     if _resolve_aten_eager_locked(torch_module, name) is None:
@@ -482,26 +578,7 @@ class _AtenOpProxy:
         base = object.__getattribute__(self, "_name")
         ns = object.__getattribute__(self, "_namespace_obj")
         lock = object.__getattribute__(self, "_lock")
-        use_default = _is_aten_eager_overload(base, "default")
-        if not use_default and ns is not None and lock is not None:
-            from ..transaction import _call_locked
-            use_default = _call_locked(lock, lambda: base in object.__getattribute__(ns, "_ops"))
-        if use_default:
-            return self.__getattr__("default")(*args, **kwargs)
-        ovs = _ATEN_EAGER_OVERLOADS.get(base)
-        if not ovs:
-            return self.__getattr__("default")(*args, **kwargs)
-        if "Tensor_Tensor" in ovs and "Tensor_Scalar" in ovs:
-            if len(args) >= 2 and isinstance(args[1], jt.Var):
-                ov = "Tensor_Tensor"
-            elif args and isinstance(args[0], jt.Var):
-                ov = "Tensor_Scalar"
-            else:
-                ov = "Scalar"
-        elif "Tensor" in ovs and "Scalar" in ovs:
-            ov = "Tensor" if (len(args) >= 2 and isinstance(args[1], jt.Var)) else "Scalar"
-        else:
-            ov = ovs[0]
+        ov = _select_aten_packet_overload(base, ns, lock, args, kwargs)
         return self.__getattr__(ov)(*args, **kwargs)
 
     def overloads(self):

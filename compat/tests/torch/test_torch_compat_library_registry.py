@@ -1036,3 +1036,57 @@ def test_nested_transaction_release_and_active_interrupt_safety():
     assert order == ["t1-enter", "t1-exit", "t2-enter", "t2-exit"]
     assert current_transaction() is None
     assert other_thread_can_acquire()
+
+
+def test_aten_packet_dispatch_selects_exact_registered_overload_with_kwargs_out_and_mode():
+    """P1: Packet calls must route kwargs, scalar-first pow, out=, and rounding_mode to exact overloads."""
+    a = torch.tensor([7.0], device="cpu")
+    b = torch.tensor([2.0], device="cpu")
+    buf = torch.tensor([-1.0], device="cpu")
+    with runtime_hook("aten_packet_overload_routing"):
+        lib = torch.library.Library("aten", "IMPL")
+        lib.impl("add.Tensor", lambda x, other, alpha=1: torch.tensor([14.0], device="cpu"), "CPU")
+        lib.impl("add.Scalar", lambda x, other, alpha=1: torch.tensor([15.0], device="cpu"), "CPU")
+        def _add_out(x, other, alpha=1, out=None):
+            out.copy_(torch.tensor([16.0], device="cpu"))
+            return out
+        def _add_scalar_out(x, other, alpha=1, out=None):
+            out.copy_(torch.tensor([17.0], device="cpu"))
+            return out
+        lib.impl("add.out", _add_out, "CPU")
+        lib.impl("add.Scalar_out", _add_scalar_out, "CPU")
+        lib.impl("pow.Scalar", lambda s, exponent: torch.tensor([111.0], device="cpu"), "CPU")
+        lib.impl("pow.Tensor_Tensor", lambda x, exponent: torch.tensor([222.0], device="cpu"), "CPU")
+        lib.impl("pow.Tensor_Scalar", lambda x, exponent: torch.tensor([333.0], device="cpu"), "CPU")
+        lib.impl("div.Tensor", lambda x, other: torch.tensor([401.0], device="cpu"), "CPU")
+        lib.impl("div.Tensor_mode", lambda x, other, rounding_mode=None: torch.tensor([402.0], device="cpu"), "CPU")
+        lib.impl("div.Scalar_mode", lambda x, other, rounding_mode=None: torch.tensor([403.0], device="cpu"), "CPU")
+
+        assert float(torch.ops.aten.add(a, b).item()) == 14.0
+        assert float(torch.ops.aten.add(a, other=b).item()) == 14.0
+        assert float(torch.ops.aten.add(a, 2.0).item()) == 15.0
+        assert float(torch.ops.aten.add(a, other=2.0).item()) == 15.0
+        res_out = torch.ops.aten.add(a, b, out=buf)
+        assert res_out is buf and float(buf.item()) == 16.0
+        res_sout = torch.ops.aten.add(a, 2.0, out=buf)
+        assert res_sout is buf and float(buf.item()) == 17.0
+
+        assert float(torch.ops.aten.pow(2.0, b).item()) == 111.0
+        assert float(torch.ops.aten.pow(a, b).item()) == 222.0
+        assert float(torch.ops.aten.pow(a, exponent=b).item()) == 222.0
+        assert float(torch.ops.aten.pow(a, 2.0).item()) == 333.0
+        assert float(torch.ops.aten.pow(a, exponent=2.0).item()) == 333.0
+
+        assert float(torch.ops.aten.div(a, b).item()) == 401.0
+        assert float(torch.ops.aten.div(a, b, rounding_mode="floor").item()) == 402.0
+        assert float(torch.ops.aten.div(a, 2.0, rounding_mode="trunc").item()) == 403.0
+    release_runtime_hooks("aten_packet_overload_routing")
+
+    # P2: Special eager `.out` adapters (e.g. linear.out) write back into destination buffer
+    x = torch.tensor([[1.0, 2.0]], device="cpu")
+    w = torch.tensor([[3.0, 4.0]], device="cpu")
+    bias = torch.tensor([3.0], device="cpu")
+    dest = torch.tensor([[-1.0]], device="cpu")
+    ret = torch.ops.aten.linear.out(x, w, bias, out=dest)
+    assert ret is dest
+    assert float(dest.item()) == 14.0
