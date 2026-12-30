@@ -99,7 +99,7 @@ def test_additive_neg_inf_mask_extreme_finite_logits_never_let_masked_key_win(mo
     v_big = jt.zeros((1, 1, 2, 64), dtype="bfloat16")
     v_big[0, 0, 0, :] = 1.0
     v_big[0, 0, 1, :] = 100.0
-    add_mask = jt.array(np.array([[[[0.0, -np.inf]]]], dtype=np.float32))
+    add_mask = jt.array(np.array([[[[0.0, -np.inf]]]], dtype=np.float32)).stop_grad()
     assert sdpa._cudnn_fused_attention(q_big, k_big, v_big, attn_mask=add_mask) is None
 
     # End-to-end scaled_dot_product_attention (forward + backward) strictly excludes masked key

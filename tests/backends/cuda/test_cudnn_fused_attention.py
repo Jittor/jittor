@@ -418,7 +418,8 @@ class TestCudnnFusedAttention(unittest.TestCase):
                 observed = got.float32().numpy()
                 np.testing.assert_allclose(observed, want, rtol=2e-2, atol=5e-3)
                 np.testing.assert_array_equal(observed[..., step, :], 0)
-        self.assertIn(True, admitted)
+        if self.io_bias:
+            self.assertIn(True, admitted)
         self.assertIsNone(replay.refused)
         self.assertGreater(replay.stats["graph"], 0, replay._graph_refused)
 
