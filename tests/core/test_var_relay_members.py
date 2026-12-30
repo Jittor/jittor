@@ -133,6 +133,34 @@ class TestParseVarMembers(unittest.TestCase):
         self.assertEqual(self.parse(source, owner="ExampleOp"), ["x", "a", "b"])
         self.assertEqual(self.parse(source), ["other", "x", "a", "b"])
 
+    def test_anonymous_unions_and_inline_access_specifiers_after_macros(self):
+        source = r'''
+            struct LayoutOp : Op {
+                JT_DECLARE_NODE_POOL()
+            public: Var* a;
+                #ifdef EXTRA
+                protected: Var* b;
+                #endif
+                JT_DECLARE_NODE_POOL()
+                union {
+                    Var* u;
+                    struct {
+                        Var* nested_anon;
+                    };
+                };
+                struct {
+                    Var* named_field_inner;
+                } helper;
+                struct NamedNested {
+                    Var* hidden;
+                };
+            };
+        '''
+        self.assertEqual(
+            self.parse(source, owner="LayoutOp"),
+            ["a", "b", "u", "nested_anon"],
+        )
+
     def test_missing_or_incomplete_owner_cannot_silently_drop_fields(self):
         with self.assertRaisesRegex(ValueError, "MissingOp"):
             self.parse("struct OtherOp : Op {};", owner="MissingOp")

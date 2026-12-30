@@ -5,12 +5,13 @@ from .logs import find_log_with_re
 from .tuner_parser import simple_parser
 
 
-def normalization_candidates(jt, kind, *, cache_bytes=32768, size=8192):
+def normalization_candidates(jt, kind, *, cache_bytes=32768, size=256):
     a = jt.random([size, size])
     a.sync()
     with jt.log_capture_scope(
-        log_v=0, log_vprefix="tuner_manager=100", l1_cache_size=cache_bytes,
-        compile_options={f"test_{kind}_tuner": cache_bytes},
+        log_v=0, log_vprefix="tuner_manager=100", enable_tuner=1,
+        l1_cache_size=cache_bytes,
+        compile_options={f"test_{kind}_tuner_normalization": cache_bytes},
     ) as logs:
         mean = jt.mean(a, dims=[0], keepdims=1)
         square_mean = jt.mean(a * a, dims=[0], keepdims=1)

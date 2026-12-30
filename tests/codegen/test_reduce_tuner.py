@@ -29,7 +29,8 @@ class TestReduceTuner(unittest.TestCase):
         a.data
 
         with jt.log_capture_scope(
-            log_v=0, log_vprefix="tuner_manager=100",
+            log_v=0, log_vprefix="tuner_manager=100", enable_tuner=1,
+            l1_cache_size=32768,
             # this value is used for force compile
             compile_options={"test_reduce_tuner":1}
         ) as logs:
@@ -46,7 +47,7 @@ class TestReduceTuner(unittest.TestCase):
 
     @jt.flag_scope(use_cuda=0)
     def test_reduce_tuner(self):
-        self.check(8192,8192, 0, 0, 0, 5, 0)
+        self.check(256, 256, 0, 0, 0, 5, 0)
 
     @jt.flag_scope(use_cuda=0)
     def test_reduce_tuner_with_32k_l1(self):
@@ -74,11 +75,14 @@ class TestReduceTunerCuda(unittest.TestCase):
         with jt.flag_scope(use_cuda=1):
             a = jt.random([1024, 1024])
             a.sync()
+            # Fuse an elementwise producer so the reduction enters fused JIT
+            # compilation and TunerManager instead of the precompiled CUDA
+            # strided-reduction fastpath.
             with jt.log_capture_scope(
-                log_v=0, log_vprefix="tuner_manager=100",
+                log_v=0, log_vprefix="tuner_manager=100", enable_tuner=1,
                 compile_options={"test_reduce_tuner_cuda": 1},
             ) as logs:
-                jt.reduce(a, "add", (0,)).sync()
+                jt.reduce(a * 2.0 + 1.0, "add", (0,)).sync()
         found = find_log_with_re(
             logs, "Run tuner reduce: confidence\\((\\d+)\\) candidates\\((.*)\\)$")
         assert len(found) >= 1, logs

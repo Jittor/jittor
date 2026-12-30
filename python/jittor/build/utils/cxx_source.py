@@ -30,18 +30,39 @@ _VAR_MEMBER_DECL = re.compile(
 _VAR_MEMBER_LOOSE = re.compile(r"^[ \t]*(?:const\s+)?(?:\w+::)*Var\s*\*", re.M)
 
 
-def _member_sections(source, start, header):
-    """Text at class scope, excluding inline function and nested type bodies."""
+_ANON_RECORD_HEAD = re.compile(r"\b(?:union|struct)\s*$")
+
+
+def _matching_brace(source, open_pos, header):
     depth = 0
-    for brace in _BRACE.finditer(source, start):
-        if not depth:
-            yield source[start:brace.start()]
-            if brace.group() == "}":
-                return
+    for brace in _BRACE.finditer(source, open_pos):
         depth += 1 if brace.group() == "{" else -1
-        if not depth:
-            start = brace.end()
+        if depth == 0:
+            return brace.start()
     raise ValueError(f"{header}: unterminated operator definition")
+
+
+def _member_sections(source, start, header):
+    """Text at class scope, excluding inline function and nested type bodies.
+
+    Anonymous ``union { ... };`` and ``struct { ... };`` blocks promote their
+    members directly onto the enclosing operator, so recurse into them while
+    still skipping named nested types and anonymous typed fields.
+    """
+    pos = start
+    while True:
+        brace = _BRACE.search(source, pos)
+        if brace is None:
+            raise ValueError(f"{header}: unterminated operator definition")
+        prefix = source[pos:brace.start()]
+        yield prefix
+        if brace.group() == "}":
+            return
+        close_pos = _matching_brace(source, brace.start(), header)
+        if (_ANON_RECORD_HEAD.search(prefix)
+                and re.match(r"\s*;", source[close_pos + 1:])):
+            yield from _member_sections(source, brace.start() + 1, header)
+        pos = close_pos + 1
 
 
 def parse_var_members(src, header="<src>", *, owner=None):
@@ -63,8 +84,10 @@ def parse_var_members(src, header="<src>", *, owner=None):
         found = True
         for section in _member_sections(source, match.end(), header):
             for raw in re.findall(r"[^;]+(?:;|$)", section):
-                statement = re.sub(r"^\s*(?:public|private|protected)\s*:", "", raw)
-                statement = re.sub(r"^[ \t]*#.*$", "", statement, flags=re.M).strip()
+                statement = re.sub(r"^[ \t]*#.*$", "", raw, flags=re.M)
+                statement = re.sub(
+                    r"\b(?:public|private|protected)\s*:", "\n", statement
+                ).strip()
                 # A declaration macro above a field need not end in ';'.
                 pointer = _VAR_MEMBER_LOOSE.search(statement)
                 if not pointer:
