@@ -500,21 +500,43 @@ def kthvalue(input, k, dim=None, keepdim=False, keepdims=False):
     keepdim = keepdim or keepdims
     if dim is None:
         dim = -1
+    if input.ndim == 0:
+        import operator as _operator
+        if isinstance(k, bool):
+            raise TypeError("kthvalue(): k must be an int, not bool")
+        k_i = _operator.index(k)
+        dim_i = _operator.index(dim)
+        if dim_i not in (-1, 0):
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [-1, 0], but got {dim_i})"
+            )
+        if k_i != 1:
+            raise RuntimeError("kthvalue(): selected number k out of range for dimension 0")
+        import jittor as jt
+        from jittor._core.var import device_scope_like
+        with device_scope_like(input, prefer_reference=True):
+            return _KthValueResult(input.clone(), jt.array(0, dtype="int64").reshape(()))
     if dim < 0:
         dim += input.ndim
     if 1 <= k <= int(input.shape[dim]):
         res = _try_backend_order(input, dim, k, False, 1, keepdim)
+        def _contig_kth(v, idx):
+            if hasattr(v, "_storage_is_contiguous") and not v._storage_is_contiguous():
+                v = v.contiguous()
+            if hasattr(idx, "_storage_is_contiguous") and not idx._storage_is_contiguous():
+                idx = idx.contiguous()
+            return _KthValueResult(v, idx)
         if res is not None:
             v, idx = res
             if input.ndim == 1 and not keepdim:
-                return _KthValueResult(v.reshape(()), idx.reshape(()))
-            return _KthValueResult(v, idx)
+                return _contig_kth(v.reshape(()), idx.reshape(()))
+            return _contig_kth(v, idx)
         fast_k = try_dispatch("tensor.kthvalue", input, int(k), int(dim), bool(keepdim))
         if fast_k is not None:
             v, idx = fast_k
             if input.ndim == 1 and not keepdim:
-                return _KthValueResult(v.reshape(()), idx.reshape(()))
-            return _KthValueResult(v, idx)
+                return _contig_kth(v.reshape(()), idx.reshape(()))
+            return _contig_kth(v, idx)
     import jittor as jt
     # native jt.argsort returns (index, values); the torch_compat layer overrides
     # the module-level argsort to torch's indices-only. Handle both.
@@ -535,4 +557,8 @@ def kthvalue(input, k, dim=None, keepdim=False, keepdims=False):
         else:
             indices = indices.squeeze(dim)
             values = values.squeeze(dim)
+    if hasattr(values, "_storage_is_contiguous") and not values._storage_is_contiguous():
+        values = values.contiguous()
+    if hasattr(indices, "_storage_is_contiguous") and not indices._storage_is_contiguous():
+        indices = indices.contiguous()
     return _KthValueResult(values, indices)

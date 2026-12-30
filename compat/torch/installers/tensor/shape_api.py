@@ -1049,10 +1049,14 @@ def _shape_clamp_max(self, v):
 
 
 def _shape_bmm(self, other):
+    from .method_api import _prepare_matmul_operands
+    self, other = _prepare_matmul_operands(self, other)
     return jt.matmul(self, other)
 
 
 def _shape_mm(self, other):
+    from .method_api import _prepare_matmul_operands
+    self, other = _prepare_matmul_operands(self, other)
     return jt.matmul(self, other)
 
 
