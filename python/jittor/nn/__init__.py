@@ -33,6 +33,23 @@ from .fused_moe import (
     moe_sum,
     moe_unpermute,
 )
+from .moe_routing import (
+    moe_batched_align_block_size,
+    moe_grouped_align_block_size,
+    moe_grouped_topk,
+    moe_hash_route,
+    moe_permute,
+    moe_topk,
+)
+from .mla_cache import (
+    mla_concat,
+    mla_concat_and_cache,
+    paged_cache_gather,
+    paged_indexer_gather,
+    quantize_and_cache_indexer,
+    quantize_and_cache_mla,
+)
+from .gated_ops import GatedRMSNorm, ReLU2, gated_rms_norm, relu2
 from .hadamard import hadamard_transform
 from .paged_attention import paged_attention, reshape_and_cache
 from .sequence_metadata import (
@@ -42,6 +59,7 @@ from .sequence_metadata import (
     ragged_positions,
     ragged_scatter_suffix,
 )
+from .paged_attention_lse import paged_attention_lse, reshape_and_cache_separate
 from .serving_ops import (
     dual_rms_norm,
     fused_add_rms_norm,
