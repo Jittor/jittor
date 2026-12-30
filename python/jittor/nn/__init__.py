@@ -52,6 +52,13 @@ from .mla_cache import (
 from .gated_ops import GatedRMSNorm, ReLU2, gated_rms_norm, relu2
 from .hadamard import hadamard_transform
 from .paged_attention import paged_attention, reshape_and_cache
+from .sequence_metadata import (
+    paged_block_metadata,
+    paged_slot_mapping,
+    ragged_gather_rows,
+    ragged_positions,
+    ragged_scatter_suffix,
+)
 from .paged_attention_lse import paged_attention_lse, reshape_and_cache_separate
 from .serving_ops import (
     dual_rms_norm,
