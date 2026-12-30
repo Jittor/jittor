@@ -439,6 +439,8 @@ vector<uint64> reserve_live_rng_token(const string& backend, int device) {
         return {seed, step};
     }
     auto& stream = acl_stream(device);
+    if (stream.offset < 0 || stream.offset >= std::numeric_limits<int64>::max())
+        throw std::overflow_error("ACL RNG offset exhausted");
     const uint64 seed = stream.seed;
     const uint64 step = static_cast<uint64>(stream.offset);
     stream.offset += 1;

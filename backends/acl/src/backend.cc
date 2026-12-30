@@ -2,6 +2,7 @@
 #include "acl_runtime.h"
 #include "acl_jittor.h"
 #include "acl_workspace.h"
+#include "core/graph.h"
 #include "core/var.h"
 #include "runtime/graph_capture.h"
 #include "runtime/backend.h"
@@ -379,15 +380,47 @@ struct StagedH2D {
     void* pinned = nullptr;
     VarPtr source_var;
     size_t size = 0;
+
+    StagedH2D() = default;
+    StagedH2D(void* p, Var* sv, size_t sz) : pinned(p), source_var(sv), size(sz) {
+        if (source_var.ptr) register_native_var_root(source_var.ptr);
+    }
+    ~StagedH2D() { reset(); }
+    StagedH2D(const StagedH2D&) = delete;
+    StagedH2D& operator=(const StagedH2D&) = delete;
+    StagedH2D(StagedH2D&& other) noexcept
+        : pinned(other.pinned), source_var(std::move(other.source_var)), size(other.size) {
+        other.pinned = nullptr;
+        other.size = 0;
+    }
+    StagedH2D& operator=(StagedH2D&& other) noexcept {
+        if (this != &other) {
+            reset();
+            pinned = other.pinned;
+            source_var = std::move(other.source_var);
+            size = other.size;
+            other.pinned = nullptr;
+            other.size = 0;
+        }
+        return *this;
+    }
+    void reset() noexcept {
+        if (source_var.ptr) {
+            unregister_native_var_root(source_var.ptr);
+            source_var.free_liveness();
+        }
+        if (pinned) {
+            report_acl(aclrtFreeHost(pinned), "aclrtFreeHost");
+            pinned = nullptr;
+        }
+        size = 0;
+    }
 };
 std::mutex g_graph_host_staging_mu;
 std::vector<StagedH2D> g_capturing_host_staging[kMaxCaptureDevices];
 std::unordered_map<void*, std::vector<StagedH2D>> g_graph_host_staging;
 
 void free_graph_host_staging(std::vector<StagedH2D>& entries) {
-    for (auto& entry : entries) {
-        if (entry.pinned) report_acl(aclrtFreeHost(entry.pinned), "aclrtFreeHost");
-    }
     entries.clear();
 }
 
@@ -493,8 +526,12 @@ void graph_launch(void* graph, int device) {
             bool synced = false;
             for (const auto& item : to_check) {
                 Var* sv = item.source_var;
-                if (!sv || !sv->mem_ptr || !sv->allocator || sv->allocator->is_cuda()) continue;
-                if (static_cast<size_t>(sv->size) < item.size) continue;
+                if (!sv || !sv->mem_ptr || !sv->allocator || sv->allocator->is_cuda()
+                        || static_cast<size_t>(sv->size) < item.size) {
+                    throw std::runtime_error(
+                        "Captured ACL H2D staging source is no longer a valid host buffer; "
+                        "the recording must be released");
+                }
                 if (std::memcmp(item.pinned, sv->mem_ptr, item.size) != 0) {
                     if (!synced) {
                         check_acl(aclrtSynchronizeStream(stream), "aclrtSynchronizeStream");
@@ -762,19 +799,19 @@ void copy(void* destination, Device destination_device, const void* source,
         // satisfies CANN's pinned-host requirement for aclmdlRI capture.
         void* pinned = nullptr;
         check_acl(aclrtMallocHost(&pinned, size), "aclrtMallocHost");
-        std::memcpy(pinned, source, size);
-        StagedH2D entry;
-        entry.pinned = pinned;
-        entry.size = size;
         Var* src_var = current_capture_h2d_source_var();
-        if (src_var && src_var->mem_ptr == source && static_cast<size_t>(src_var->size) >= size) {
-            entry.source_var = VarPtr(src_var);
-        }
+        Var* tracked_src = (src_var && src_var->mem_ptr == source
+                            && static_cast<size_t>(src_var->size) >= size)
+            ? src_var : nullptr;
+        // StagedH2D owns pinned host memory and native root registration via RAII.
+        StagedH2D entry(pinned, tracked_src, size);
+        std::memcpy(entry.pinned, source, size);
+        void* staged_ptr = entry.pinned;
         {
             std::lock_guard<std::mutex> guard(g_graph_host_staging_mu);
             g_capturing_host_staging[device].push_back(std::move(entry));
         }
-        copy_async(destination, destination_device, pinned, source_device, size, stream);
+        copy_async(destination, destination_device, staged_ptr, source_device, size, stream);
         return;
     }
     copy_async(destination, destination_device, source, source_device, size, stream);

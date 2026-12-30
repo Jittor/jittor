@@ -756,22 +756,32 @@ def test_acl_captured_mutable_cpu_h2d_refreshes_on_replay():
         with jt.flag_scope(use_cuda=0):
             cpu_bias = jt.full((8, 8), 1.0, dtype="float32").sync()
 
-        # 1) Low-level graph capture + in-place CPU Var mutation across replays.
-        assert jt.core.graph_capture_begin()
-        try:
-            y = x_dev + cpu_bias.to_device(x_dev.device_id)
-            y.sync(False, False)
-        finally:
-            handle = jt.core.graph_capture_end()
-        assert handle
-        try:
-            for val in (2.0, 5.5, -3.25):
-                cpu_bias._write_inplace(np.full((8, 8), val, dtype=np.float32))
-                jt.core.graph_launch(handle)
+        # 1) Low-level graph capture + in-place CPU Var mutation + check_graph=1 native-root accounting.
+        with jt.flag_scope(check_graph=1):
+            assert jt.core.graph_capture_begin()
+            try:
+                y = x_dev + cpu_bias.to_device(x_dev.device_id)
+                y.sync(False, False)
+            finally:
+                handle = jt.core.graph_capture_end()
+            assert handle
+            try:
+                jt.core.graph_check()
+                for val in (2.0, 5.5, -3.25):
+                    cpu_bias._write_inplace(np.full((8, 8), val, dtype=np.float32))
+                    jt.core.graph_launch(handle)
+                    jt.sync_all(True)
+                    np.testing.assert_allclose(y.numpy(), np.full((8, 8), 1.0 + val, dtype=np.float32))
+                jt.core.graph_check()
+                # P1-2: Migrating the tracked host source to ACL in-place must reject replay instead of reading stale bytes.
+                _migrated = (cpu_bias + x_dev).sync()
                 jt.sync_all(True)
-                np.testing.assert_allclose(y.numpy(), np.full((8, 8), 1.0 + val, dtype=np.float32))
-        finally:
-            jt.core.graph_release(handle)
+                assert cpu_bias.location() == "device"
+                with pytest.raises(RuntimeError, match="no longer a valid host buffer"):
+                    jt.core.graph_launch(handle)
+            finally:
+                jt.core.graph_release(handle)
+            jt.core.graph_check()
 
         # 2) StepCapture with a CPU tensor input passed with changing values each call.
         def step(inp, bias):
@@ -779,13 +789,35 @@ def test_acl_captured_mutable_cpu_h2d_refreshes_on_replay():
 
         cap = jt.capture_step(step)
         try:
-            for val in (1.0, 2.0, 3.0, 7.5, -4.0):
-                with jt.flag_scope(use_cuda=0):
-                    b = jt.full((8, 8), val, dtype="float32").sync()
-                out = cap(x_dev, b)
-                jt.sync_all(True)
-                np.testing.assert_allclose(out.numpy(), np.full((8, 8), 1.0 + val, dtype=np.float32))
+            with jt.flag_scope(check_graph=1):
+                for val in (1.0, 2.0, 3.0, 7.5, -4.0, 9.25):
+                    with jt.flag_scope(use_cuda=0):
+                        b = jt.full((8, 8), val, dtype="float32").sync()
+                    out = cap(x_dev, b)
+                    jt.sync_all(True)
+                    np.testing.assert_allclose(out.numpy(), np.full((8, 8), 1.0 + val, dtype=np.float32))
+                assert cap.graph_refused is None, cap.graph_refused
+                assert cap.stats["graph"] >= 2, cap.stats
+                jt.core.graph_check()
         finally:
             cap.invalidate()
+        with jt.flag_scope(check_graph=1):
+            jt.core.graph_check()
+
+        # 3) P1-3: ACL RNG offset exhaustion guard at INT64_MAX leaves generator state unchanged.
+        saved_state = jt.core.rng_state("acl", x_dev.device_id)
+        try:
+            max_i64 = (1 << 63) - 1
+            jt.core.set_rng_state(
+                "acl",
+                f"JITTOR_RNG_1 acl {x_dev.device_id} 12345 {max_i64} ACL_COUNTER",
+                x_dev.device_id,
+            )
+            before_state = jt.core.rng_state("acl", x_dev.device_id)
+            with pytest.raises((OverflowError, RuntimeError)):
+                jt.core._reserve_live_rng_token("acl", x_dev.device_id)
+            assert jt.core.rng_state("acl", x_dev.device_id) == before_state
+        finally:
+            jt.core.set_rng_state("acl", saved_state, x_dev.device_id)
     gc.collect()
     jt.gc()
