@@ -83,7 +83,7 @@ def test_uint8_collectives():
     flags = dict(use_cuda=0)
     if backend == "hccl":
         assert jt.compiler.has_acl
-        flags = dict(async_execution=0, use_sfrl_allocator=1, use_nfef_allocator=0, use_acl=1, use_cuda=1)
+        flags = dict(async_execution=0, use_sfrl_allocator=1, use_nfef_allocator=0, use_cuda=1)
     with jt.runtime.scope(**flags), forbid_backend_fallbacks():
         dist.init_process_group(backend=backend)
         try:

@@ -192,7 +192,7 @@ vector<int> check_driver_reserve() {
 }
 } // namespace jittor
 '''
-    with jt.flag_scope(use_acl=1, use_cuda=1, sfrl_trim_before_grow=1):
+    with jt.flag_scope(use_cuda=1, sfrl_trim_before_grow=1):
         jt.sync_all(True)
         probe = jittor_utils.compile_module(source, jt.compiler.cc_flags)
         assert list(probe.check_driver_reserve()) == [1, 1, 1, 1]
