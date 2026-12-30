@@ -139,8 +139,8 @@ extern "C" __global__ __aicore__ void jt_dropout_fwd_kernel(
         for (uint32_t k = 0u; k < 3u; ++k) {
             uint32_t sk;
             if (live_rng) {
-                // Full 64-bit SplitMix64 per state vector preserves all counter bits
-                // across k=0,1,2 so distinct (eff_seed, eff_offset) never collide.
+                // Full 64-bit SplitMix64 per state vector mixes all seed/counter bits
+                // across k=0,1,2 to eliminate linear-XOR cancellation collisions.
                 uint64_t z = eff_seed
                     ^ ((eff_offset + static_cast<uint64_t>(k) * 0x9e3779b97f4a7c15ull) * 0xbf58476d1ce4e5b9ull)
                     ^ ((static_cast<uint64_t>(bid) + 1ull) * 0x94d049bb133111ebull);

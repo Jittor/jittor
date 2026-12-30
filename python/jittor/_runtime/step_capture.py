@@ -819,27 +819,22 @@ def random_keep(shape, p):
         """).stop_grad()
 
 
-_RNG_CAPTURE_SEQ_BY_KEY = {}
+def _reserve_live_rng_token():
+    """Reserve ``(full_64bit_seed, step_token)`` directly from backend RNG state.
 
-
-def _active_rng_seed_key():
-    """Return ``(backend_key, device_index, full_64bit_seed)`` for live device RNG."""
-    try:
-        if jt.flags.use_cuda:
-            if getattr(jt.compiler, "has_acl", False):
-                backend = "acl"
-            elif getattr(jt.compiler, "has_rocm", False):
-                backend = "rocm"
-            else:
-                backend = "cuda"
-            dev = int(_core.current_device()) if hasattr(_core, "current_device") else 0
-            if hasattr(_core, "rng_initial_seed"):
-                return backend, dev, int(_core.rng_initial_seed(backend, dev))
-        if hasattr(_core, "rng_initial_seed"):
-            return "cpu", 0, int(_core.rng_initial_seed("cpu", 0))
-    except Exception:
-        pass
-    return "host", 0, int(jt.get_seed()) & 0xffffffffffffffff
+    Advances the backend stream counter/engine so sequential captures get
+    distinct seeds while any explicit reseed (including same-value A -> A)
+    resets the sequence deterministically without swallowing backend errors.
+    """
+    if jt.flags.use_cuda and getattr(jt.compiler, "has_acl", False):
+        dev = int(_core.current_device())
+        seed, step = _core._reserve_live_rng_token("acl", dev)
+        return int(seed), int(step)
+    seed, step = _core._reserve_live_rng_token("cpu", 0)
+    if jt.flags.use_cuda:
+        dev = int(_core.current_device())
+        step = int(step) ^ ((dev + 1) * 0x9e3779b97f4a7c15)
+    return int(seed), int(step)
 
 
 def can_use_live_rng():
@@ -860,14 +855,10 @@ def live_rng_slot():
     if cap is None or _exact_refuses(cap):
         return None
     if cap.random is None:
-        backend, dev, base_seed = _active_rng_seed_key()
-        seq_key = (backend, dev)
-        prev_seed, seq = _RNG_CAPTURE_SEQ_BY_KEY.get(seq_key, (None, 0))
-        seq = (seq + 1) if prev_seed == base_seed else 1
-        _RNG_CAPTURE_SEQ_BY_KEY[seq_key] = (base_seed, seq)
-        # SplitMix64 mixing preserves all 64 bits of base_seed (including upper 32 bits)
-        # and resets sequence when the device RNG is reseeded.
-        z = (base_seed ^ (seq * 0x9e3779b97f4a7c15)) & 0xffffffffffffffff
+        base_seed, step_tok = _reserve_live_rng_token()
+        # SplitMix64 mixing preserves all 64 bits of base_seed and step_tok
+        # into a non-negative int64 capture seed.
+        z = (base_seed ^ (((step_tok + 1) & 0xffffffffffffffff) * 0x9e3779b97f4a7c15)) & 0xffffffffffffffff
         z = ((z ^ (z >> 30)) * 0xbf58476d1ce4e5b9) & 0xffffffffffffffff
         z = ((z ^ (z >> 27)) * 0x94d049bb133111eb) & 0xffffffffffffffff
         z = (z ^ (z >> 31)) & 0x7fffffffffffffff

@@ -1066,9 +1066,9 @@ class TestStepCapture(unittest.TestCase):
                 cap.invalidate()
         self.assertNotEqual(seen_seeds[0], seen_seeds[1])
 
-        # Verify large 64-bit seeds do not overflow signed int64 when creating _StepRandom.
-        from unittest import mock
-        with mock.patch.object(jt, "get_seed", return_value=(1 << 62) + 12345):
+        # Verify large 64-bit seeds and immediate same-value (A -> A) explicit reseeds.
+        def capture_cpu_seed(seed_val):
+            jt.core.rng_manual_seed("cpu", seed_val)
             big_slots = []
 
             def big_step(x):
@@ -1087,8 +1087,15 @@ class TestStepCapture(unittest.TestCase):
                 _ = cap_big(x_big)
                 self.assertEqual(len(big_slots), 1)
                 self.assertEqual(int(big_slots[0].numpy()[1]), 1)
+                return int(big_slots[0].numpy()[0])
             finally:
                 cap_big.invalidate()
+
+        s_a1 = capture_cpu_seed((1 << 62) + 12345)
+        s_a2 = capture_cpu_seed((1 << 62) + 12345)  # immediate A -> A reseed must reset
+        s_b = capture_cpu_seed((1 << 63) + 12345)   # high bit above signed int64 max
+        self.assertEqual(s_a1, s_a2)
+        self.assertNotEqual(s_a1, s_b)
 
         exact_seen = []
 

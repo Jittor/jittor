@@ -410,9 +410,13 @@ def test_acl_dropout_step_capture_live_rng_independent_masks_and_async(dtype_nam
     """ACL AscendC dropout wired to StepCapture's live RNG state captures into
     aclmdlRI with zero fallbacks and advances masks independently across layers
     and replays."""
+    from jittor.backends.acl.kernels.ops import dropout_op
     torch = _require_torch()
     dtype = getattr(torch, dtype_name)
     with _acl_strict_scope(async_execution=async_exec):
+        probe = jt.ones((4,), dtype=dtype_name).sync()
+        if not dropout_op.ascendc_live_rng_supported(probe, 0.3, True):
+            pytest.skip("AscendC live-RNG dropout unavailable on this device/build")
         torch.manual_seed(123)
         lin1 = torch.nn.Linear(256, 256).cuda().to(dtype)
         lin2 = torch.nn.Linear(256, 256).cuda().to(dtype)
@@ -463,7 +467,11 @@ def test_acl_dropout_step_capture_live_rng_independent_masks_and_async(dtype_nam
 
 def test_acl_dropout_step_capture_native_jittor_dtypes():
     """Native Jittor nn.dropout (without Torch shim dtypes) captures with live RNG."""
+    from jittor.backends.acl.kernels.ops import dropout_op
     with _acl_strict_scope():
+        probe = jt.ones((4,), dtype="float32").sync()
+        if not dropout_op.ascendc_live_rng_supported(probe, 0.3, True):
+            pytest.skip("AscendC live-RNG dropout unavailable on this device/build")
         for dtype in ("float32", "bfloat16", "float16"):
             x = jt.ones((64, 256), dtype=dtype).sync()
             cap = jt.capture_step(lambda inp: jt.nn.dropout(inp, p=0.3, is_train=True))
@@ -730,9 +738,54 @@ def test_acl_dropout_direct_wrapper_and_collision_pair_and_64bit_seed(monkeypatc
                 cap.invalidate()
 
         s_lo = capture_seed_for(12345)
+        s_lo_immediate = capture_seed_for(12345)  # immediate A -> A reseed must reset
+        assert s_lo_immediate == s_lo, f"A -> A reseed did not reset capture seed: {s_lo_immediate} != {s_lo}"
         s_hi = capture_seed_for((1 << 40) + 12345)
         assert s_lo != s_hi, f"upper 32-bit seed difference ignored: {s_lo} == {s_hi}"
         s_lo_again = capture_seed_for(12345)
         assert s_lo_again == s_lo, f"reseed did not reproduce capture seed: {s_lo_again} != {s_lo}"
+    gc.collect()
+    jt.gc()
+
+
+def test_acl_captured_mutable_cpu_h2d_refreshes_on_replay():
+    """Verify DeviceCopyOp H2D during ACL graph capture refreshes its pinned
+    staging buffer whenever the live CPU source Var is updated between replays."""
+    with _acl_strict_scope():
+        x_dev = jt.ones((8, 8), dtype="float32").sync()
+        with jt.flag_scope(use_cuda=0):
+            cpu_bias = jt.full((8, 8), 1.0, dtype="float32").sync()
+
+        # 1) Low-level graph capture + in-place CPU Var mutation across replays.
+        assert jt.core.graph_capture_begin()
+        try:
+            y = x_dev + cpu_bias.to_device(x_dev.device_id)
+            y.sync(False, False)
+        finally:
+            handle = jt.core.graph_capture_end()
+        assert handle
+        try:
+            for val in (2.0, 5.5, -3.25):
+                cpu_bias._write_inplace(np.full((8, 8), val, dtype=np.float32))
+                jt.core.graph_launch(handle)
+                jt.sync_all(True)
+                np.testing.assert_allclose(y.numpy(), np.full((8, 8), 1.0 + val, dtype=np.float32))
+        finally:
+            jt.core.graph_release(handle)
+
+        # 2) StepCapture with a CPU tensor input passed with changing values each call.
+        def step(inp, bias):
+            return inp + bias.to_device(inp.device_id)
+
+        cap = jt.capture_step(step)
+        try:
+            for val in (1.0, 2.0, 3.0, 7.5, -4.0):
+                with jt.flag_scope(use_cuda=0):
+                    b = jt.full((8, 8), val, dtype="float32").sync()
+                out = cap(x_dev, b)
+                jt.sync_all(True)
+                np.testing.assert_allclose(out.numpy(), np.full((8, 8), 1.0 + val, dtype=np.float32))
+        finally:
+            cap.invalidate()
     gc.collect()
     jt.gc()

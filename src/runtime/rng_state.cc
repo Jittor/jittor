@@ -426,4 +426,23 @@ void rng_manual_seed_all(const string& backend, uint64 seed) {
     for (int device = 0; device < count; ++device) seed_stream(backend, device, seed);
 }
 
+vector<uint64> reserve_live_rng_token(const string& backend, int device) {
+    async_exec_wait();
+    ExecutorEntryScope lock;
+    device = stream_device(backend, device);
+    if (backend == "cpu") {
+        auto& owner = runtime_rng_state();
+        const uint64 seed = owner.host_seed;
+        const uint64 lo = static_cast<uint64>(owner.host_engine());
+        const uint64 hi = static_cast<uint64>(owner.host_engine());
+        const uint64 step = (hi << 32) ^ lo;
+        return {seed, step};
+    }
+    auto& stream = acl_stream(device);
+    const uint64 seed = stream.seed;
+    const uint64 step = static_cast<uint64>(stream.offset);
+    stream.offset += 1;
+    return {seed, step};
+}
+
 } // namespace jittor

@@ -3,6 +3,7 @@
 #include "acl_jittor.h"
 #include "acl_workspace.h"
 #include "core/var.h"
+#include "runtime/graph_capture.h"
 #include "runtime/backend.h"
 #include "runtime/backend_streams.h"
 #include "runtime/device_state.h"
@@ -374,15 +375,20 @@ std::atomic<int> live_graphs{0};
 std::atomic<int> capturing_graphs{0};
 constexpr int kMaxCaptureDevices = 64;
 std::atomic<void*> capturing_stream_by_device[kMaxCaptureDevices];
+struct StagedH2D {
+    void* pinned = nullptr;
+    VarPtr source_var;
+    size_t size = 0;
+};
 std::mutex g_graph_host_staging_mu;
-std::vector<void*> g_capturing_host_staging[kMaxCaptureDevices];
-std::unordered_map<void*, std::vector<void*>> g_graph_host_staging;
+std::vector<StagedH2D> g_capturing_host_staging[kMaxCaptureDevices];
+std::unordered_map<void*, std::vector<StagedH2D>> g_graph_host_staging;
 
-void free_graph_host_staging(std::vector<void*>& bufs) {
-    for (void* ptr : bufs) {
-        if (ptr) report_acl(aclrtFreeHost(ptr), "aclrtFreeHost");
+void free_graph_host_staging(std::vector<StagedH2D>& entries) {
+    for (auto& entry : entries) {
+        if (entry.pinned) report_acl(aclrtFreeHost(entry.pinned), "aclrtFreeHost");
     }
-    bufs.clear();
+    entries.clear();
 }
 
 bool is_stream_capturing(int device, void* stream_handle) {
@@ -416,7 +422,7 @@ bool graph_capture_begin(int device) {
     // to be kept from then on.
     if (started) {
         if (device >= 0 && device < kMaxCaptureDevices) {
-            std::vector<void*> stale;
+            std::vector<StagedH2D> stale;
             {
                 std::lock_guard<std::mutex> guard(g_graph_host_staging_mu);
                 stale.swap(g_capturing_host_staging[device]);
@@ -441,7 +447,7 @@ void* graph_capture_end(int device) {
             model = nullptr;
         }
     });
-    std::vector<void*> staged_host;
+    std::vector<StagedH2D> staged_host;
     if (device >= 0 && device < kMaxCaptureDevices) {
         capturing_stream_by_device[device].store(nullptr, std::memory_order_release);
         std::lock_guard<std::mutex> guard(g_graph_host_staging_mu);
@@ -463,8 +469,41 @@ void* graph_capture_end(int device) {
 }
 
 void graph_launch(void* graph, int device) {
+    struct RefreshItem {
+        void* pinned;
+        Var* source_var;
+        size_t size;
+    };
+    std::vector<RefreshItem> to_check;
+    {
+        std::lock_guard<std::mutex> guard(g_graph_host_staging_mu);
+        auto it = g_graph_host_staging.find(graph);
+        if (it != g_graph_host_staging.end()) {
+            for (const auto& entry : it->second) {
+                if (entry.source_var.ptr) {
+                    to_check.push_back({entry.pinned, entry.source_var.ptr, entry.size});
+                }
+            }
+        }
+    }
     on_device(device, [&] {
-        auto stream = static_cast<aclrtStream>(compute_stream(device));
+        void* stream_handle = compute_stream(device);
+        auto stream = static_cast<aclrtStream>(stream_handle);
+        if (!to_check.empty()) {
+            bool synced = false;
+            for (const auto& item : to_check) {
+                Var* sv = item.source_var;
+                if (!sv || !sv->mem_ptr || !sv->allocator || sv->allocator->is_cuda()) continue;
+                if (static_cast<size_t>(sv->size) < item.size) continue;
+                if (std::memcmp(item.pinned, sv->mem_ptr, item.size) != 0) {
+                    if (!synced) {
+                        check_acl(aclrtSynchronizeStream(stream), "aclrtSynchronizeStream");
+                        synced = true;
+                    }
+                    std::memcpy(item.pinned, sv->mem_ptr, item.size);
+                }
+            }
+        }
         check_acl(aclmdlRIExecuteAsync(reinterpret_cast<aclmdlRI>(graph), stream),
                   "aclmdlRIExecuteAsync");
     });
@@ -474,7 +513,7 @@ void graph_release(void* graph, int device) {
     on_device(device, [&] {
         report_acl(aclmdlRIDestroy(reinterpret_cast<aclmdlRI>(graph)), "aclmdlRIDestroy");
     });
-    std::vector<void*> staged_host;
+    std::vector<StagedH2D> staged_host;
     {
         std::lock_guard<std::mutex> guard(g_graph_host_staging_mu);
         auto it = g_graph_host_staging.find(graph);
@@ -724,9 +763,16 @@ void copy(void* destination, Device destination_device, const void* source,
         void* pinned = nullptr;
         check_acl(aclrtMallocHost(&pinned, size), "aclrtMallocHost");
         std::memcpy(pinned, source, size);
+        StagedH2D entry;
+        entry.pinned = pinned;
+        entry.size = size;
+        Var* src_var = current_capture_h2d_source_var();
+        if (src_var && src_var->mem_ptr == source && static_cast<size_t>(src_var->size) >= size) {
+            entry.source_var = VarPtr(src_var);
+        }
         {
             std::lock_guard<std::mutex> guard(g_graph_host_staging_mu);
-            g_capturing_host_staging[device].push_back(pinned);
+            g_capturing_host_staging[device].push_back(std::move(entry));
         }
         copy_async(destination, destination_device, pinned, source_device, size, stream);
         return;
