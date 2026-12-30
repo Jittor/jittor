@@ -10,20 +10,22 @@ import re
 from typing import Any, cast
 import jittor as jt
 from ..diagnostics import EXPECTED, swallowed
-from ..transaction import InstallTransaction, current_transaction, _MISSING
-from ._library_dispatch import (
-    _AutogradContext, _FAKE_ONLY_KEYS, _LibraryAutograd, _argument_residency,
-    _call_with_registered_autograd, _device_type_to_dispatch_key, _dispatch_order,
+from ..transaction import (
+    InstallTransaction, TransactionConflict, _call_locked,
+    current_transaction, _MISSING,
 )
-from .library_metadata import Tag, _infer_schema, _install_dispatch_key_surface
-
-
-def _set_item(mapping, key, value):
-    """Publish one registry slot into the enclosing installation/runtime hook."""
-    transaction = current_transaction()
-    if transaction is not None:
-        transaction.record(mapping, key, mapping.get(key, _MISSING), value)
-    mapping[key] = value
+from ._library_dispatch import (
+    _AtenOpOverloadProxy, _AtenOpProxy, _AutogradContext, _FAKE_ONLY_KEYS,
+    _LibraryAutograd, _argument_residency, _call_with_registered_autograd,
+    _device_type_to_dispatch_key, _dispatch_order, _library_state,
+)
+from .library_metadata import (
+    Tag, _OpOverloadPacketProxy, _RESERVED_NAMESPACES, _RESERVED_OPS,
+    _RESERVED_OVERLOADS, _infer_schema, _install_dispatch_key_surface,
+    _record_impl, _record_namespace, _record_op_schema, _record_op_slot,
+    _retain_op_schema, _set_op_autograd, _set_op_fake_impl,
+    _validate_fragment_entries, _validate_library_ident,
+)
 
 
 def _set_attr(target, key, value):
@@ -44,10 +46,14 @@ class _RegisteredOp:
         self.default = self
         self._schema = None
         self._tags = ()
+        self._schema_layers = []
         self._implementations = {}
+        self._impl_layers = {}
         self._fake_impl = None
+        self._fake_layers = []
         self._backward = None
         self._setup_context = None
+        self._autograd_layers = []
         self._overridden_by_integration = None
 
     @property
@@ -56,42 +62,48 @@ class _RegisteredOp:
 
     @property
     def tags(self):
-        return self._tags
+        return _call_locked(InstallTransaction._lock, lambda: self._tags)
 
     def has_kernel_for_dispatch_key(self, k):
-        key = str(k.name if hasattr(k, "name") else k)
-        key = _device_type_to_dispatch_key(key)
-        return key in self._implementations
+        key = _device_type_to_dispatch_key(str(k.name if hasattr(k, "name") else k))
+        return _call_locked(InstallTransaction._lock, lambda: key in self._implementations)
+
+    def _register_impl_locked(self, dispatch_key, function, allow_override):
+        key = _device_type_to_dispatch_key(str(dispatch_key or "CompositeExplicitAutograd"))
+        if key in self._implementations and not allow_override:
+            raise RuntimeError(
+                "operator %s::%s already has an implementation for %s"
+                % (self.namespace, self.name, key)
+            )
+        _record_impl(self, key, function)
 
     def register_impl(self, dispatch_key, function, allow_override=False):
-        with InstallTransaction._lock:
-            key = str(dispatch_key or "CompositeExplicitAutograd")
-            key = _device_type_to_dispatch_key(key)
-            if key in self._implementations and not allow_override:
-                raise RuntimeError(
-                    "operator %s::%s already has an implementation for %s"
-                    % (self.namespace, self.name, key)
-                )
-            _set_item(self._implementations, key, function)
+        _call_locked(
+            InstallTransaction._lock,
+            self._register_impl_locked,
+            dispatch_key, function, allow_override,
+        )
 
-    def select_impl(self, args=(), kwargs=None):
-        """Pick the kernel torch's dispatcher would pick for these arguments.
+    def _select_impl_optional_locked(self, args, kwargs):
+        impls = self._implementations
+        if not impls:
+            return None
+        residency = _argument_residency(args, kwargs)
+        for key in _dispatch_order(residency):
+            if key in impls:
+                return impls[key]
+        return None
 
-        This used to be ``next(reversed(list(self._implementations.values())))``
-        -- the LAST registration, whatever key it carried.  So registering
-        "CPU" and then "CUDA" ran the CUDA kernel on CPU tensors, and the very
-        common ``impl(..., ("CPU", "CUDA", "Meta"))`` put the *meta* kernel
-        last, which meant every real call returned an empty fake tensor.
-        """
+    def _select_impl_locked(self, args, kwargs):
         impls = self._implementations
         if not impls:
             raise NotImplementedError(
                 "operator %s::%s has no Jittor implementation"
                 % (self.namespace, self.name))
+        selected = self._select_impl_optional_locked(args, kwargs)
+        if selected is not None:
+            return selected
         residency = _argument_residency(args, kwargs)
-        for key in _dispatch_order(residency):
-            if key in impls:
-                return impls[key]
         registered = sorted(k or "<default>" for k in impls)
         if all(k in _FAKE_ONLY_KEYS for k in impls):
             raise NotImplementedError(
@@ -105,184 +117,157 @@ class _RegisteredOp:
             "operator %s::%s has no kernel for %s tensors; registered keys are "
             "%s" % (self.namespace, self.name, residency, ", ".join(registered)))
 
+    def select_impl(self, args=(), kwargs=None):
+        """Pick the kernel torch's dispatcher would pick for these arguments."""
+        return _call_locked(InstallTransaction._lock, self._select_impl_locked, args, kwargs)
+
+    def _snapshot_call_locked(self, args, kwargs):
+        return (
+            self._select_impl_locked(args, kwargs),
+            self._backward,
+            self._setup_context,
+            self._schema,
+        )
+
     def __call__(self, *args, **kwargs):
-        function = self.select_impl(args, kwargs)
-        if self._backward is None:
+        function, backward, setup_context, schema = _call_locked(
+            InstallTransaction._lock, self._snapshot_call_locked, args, kwargs
+        )
+        if backward is None:
             return function(*args, **kwargs)
-        return _call_with_registered_autograd(self, function, args, kwargs)
+        return _call_with_registered_autograd(
+            self, function, args, kwargs,
+            backward=backward, setup_context=setup_context, schema=schema,
+        )
 
     def __getattr__(self, name):
         # `torch.ops.ns.op.overload`: the overload is registered as its own
         # operator under the full name, so resolve it through the namespace.
         namespace = object.__getattribute__(self, "_namespace_obj")
+        ns_name = object.__getattribute__(self, "_namespace")
+        base = object.__getattribute__(self, "name")
         if namespace is not None:
-            ops = object.__getattribute__(namespace, "_ops")
-            full = "%s.%s" % (object.__getattribute__(self, "name"), name)
-            if full in ops:
-                return ops[full]
-        raise AttributeError(
-            "torch.ops.%s.%s has no overload '%s'"
-            % (object.__getattribute__(self, "_namespace"),
-               object.__getattribute__(self, "name"), name))
+            full = "%s.%s" % (base, name)
+            found = _call_locked(
+                InstallTransaction._lock,
+                lambda: object.__getattribute__(namespace, "_ops").get(full),
+            )
+            if found is not None:
+                return found
+            if name == "default" and "." not in base:
+                return self
+            if ns_name == "aten" and "." not in base and not (name.startswith("__") and name.endswith("__")):
+                proxy = _call_locked(InstallTransaction._lock, namespace._get_aten_proxy_locked, base)
+                return getattr(proxy, name)
+        raise AttributeError("torch.ops.%s.%s has no overload '%s'" % (ns_name, base, name))
 
     def overloads(self):
         names = ["default"]
         namespace = self._namespace_obj
         if namespace is not None:
-            ops = object.__getattribute__(namespace, "_ops")
             prefix = self.name + "."
-            names += sorted(key[len(prefix):] for key in ops
-                            if key.startswith(prefix))
+            reg = _call_locked(
+                InstallTransaction._lock,
+                lambda: sorted(
+                    key[len(prefix):]
+                    for key in object.__getattribute__(namespace, "_ops")
+                    if key.startswith(prefix)
+                ),
+            )
+            for item in reg:
+                if item not in names:
+                    names.append(item)
         return names
+
+    def _overloadpacket_locked(self, ns, full, base):
+        if object.__getattribute__(self, "_namespace") == "aten":
+            return ns._get_aten_proxy_locked(base)
+        ops = object.__getattribute__(ns, "_ops")
+        if base in ops:
+            return ops[base]
+        if base != full:
+            return ns._get_packet_locked(base)
+        return self
 
     @property
     def overloadpacket(self):
         ns = object.__getattribute__(self, "_namespace_obj")
-        base = object.__getattribute__(self, "name").split(".", 1)[0]
-        return object.__getattribute__(ns, "_ops").get(base, self) if ns is not None else self
+        full = object.__getattribute__(self, "name")
+        base = full.split(".", 1)[0]
+        if ns is None:
+            return self
+        return _call_locked(
+            InstallTransaction._lock, self._overloadpacket_locked, ns, full, base
+        )
 
     def __repr__(self):
         return "%s.%s" % (self.namespace, self.name)
 
 
-class _AtenOpOverloadProxy:
-    """Cached overload identity for ``torch.ops.aten.<name>.<overload>``."""
-
-    def __init__(self, name, overload, function, packet=None):
-        object.__setattr__(self, "_name", name)
-        object.__setattr__(self, "_overload", overload)
-        object.__setattr__(self, "_function", function)
-        object.__setattr__(self, "overloadpacket", packet)
-        object.__setattr__(self, "__name__", "%s.%s" % (name, overload))
-        object.__setattr__(self, "__qualname__", "aten.%s.%s" % (name, overload))
-        object.__setattr__(self, "__module__", "torch.ops.aten")
-
-    def __call__(_proxy, *args, **kwargs):
-        from .wrapper_subclass import dispatch_torch_dispatch
-        from .aten_eager import aten_eager_call
-        handled, result = dispatch_torch_dispatch(_proxy, args, kwargs)
-        if handled:
-            return result
-        return aten_eager_call(
-            _library_state()["torch_module"],
-            object.__getattribute__(_proxy, "_name"),
-            object.__getattribute__(_proxy, "_function"),
-            args,
-            kwargs,
-            overload=object.__getattribute__(_proxy, "_overload"),
-        )
-
-    @property
-    def namespace(self):
-        return "aten"
-
-    @property
-    def tags(self):
-        return ()
-
-    def has_kernel_for_dispatch_key(self, k):
-        key = str(k.name if hasattr(k, "name") else k)
-        return _device_type_to_dispatch_key(key) in ("CPU", "CUDA", "PrivateUse1", "AutogradPrivateUse1", "CompositeExplicitAutograd", "CompositeImplicitAutograd", "Autograd")
-
-    def __repr__(self):
-        return "torch.ops.aten.%s.%s" % (
-            object.__getattribute__(self, "_name"),
-            object.__getattribute__(self, "_overload"),
-        )
-
-
-class _AtenOpProxy:
-    """A cached unregistered ``torch.ops.aten.<name>`` packet with overload proxies.
-
-    Libraries reference aten overloads (``aten.linear.default``,
-    ``aten.slice.Tensor``) as dictionary keys in subclass ``__torch_dispatch__``
-    tables and invoke them directly on inner tensors. Caching both packets and
-    per-overload proxies guarantees stable object identity and distinct hashes.
-    """
-
-    def __init__(self, name, function):
-        object.__setattr__(self, "_name", name)
-        object.__setattr__(self, "_function", function)
-        object.__setattr__(self, "_overloads", {})
-        object.__setattr__(self, "__name__", str(name))
-        object.__setattr__(self, "__qualname__", "aten.%s" % name)
-        object.__setattr__(self, "__module__", "torch.ops.aten")
-
-    def __call__(_proxy, *args, **kwargs):
-        if object.__getattribute__(_proxy, "_name") == "view":
-            from .types import dtype as _TorchDtype
-            if "dtype" in kwargs or (
-                len(args) == 2
-                and "size" not in kwargs
-                and isinstance(args[1], (_TorchDtype, jt.NanoString))
-            ):
-                return _proxy.__getattr__("dtype")(*args, **kwargs)
-        return _proxy.__getattr__("default")(*args, **kwargs)
-
-    def overloads(self):
-        """Return eager overload names without executing the operator.
-
-        The proxy cache also contains names probed by dispatch tables. Such
-        lookups do not register kernels or extend the operator schema.
-        """
-        if self._name == "view":
-            return ["default", "dtype"]
-        if self._name == "_unsafe_view":
-            return ["default"]
-        if self._function is None:
-            return []
-        if self._name == "mm":
-            return ["default", "out"]
-        if self._name == "_assert_async":
-            return ["default", "msg"]
-        return ["default"]
-
-    def __getattr__(self, overload):
-        if overload.startswith("__") and overload.endswith("__"):
-            raise AttributeError(overload)
-        overloads = object.__getattribute__(self, "_overloads")
-        proxy = overloads.get(overload)
-        if proxy is None:
-            proxy = _AtenOpOverloadProxy(
-                object.__getattribute__(self, "_name"), overload,
-                object.__getattribute__(self, "_function"), self)
-            overloads[overload] = proxy
-        return proxy
-
-    def __repr__(self):
-        return "torch.ops.aten.%s" % object.__getattribute__(self, "_name")
-
-
 class _OpNamespace:
-    def __init__(self, namespace):
+    def __init__(self, namespace, namespaces_dict=None):
         object.__setattr__(self, "_namespace", namespace)
+        object.__setattr__(self, "_namespaces_dict", namespaces_dict)
         object.__setattr__(self, "_ops", {})
         object.__setattr__(self, "_aten_proxies", {})
+        object.__setattr__(self, "_packets", {})
+        object.__setattr__(self, "_tx_created", False)
+
+    def _get_or_create_locked(self, name):
+        ops = object.__getattribute__(self, "_ops")
+        if name not in ops:
+            _record_op_slot(ops, name, _RegisteredOp(
+                object.__getattribute__(self, "_namespace"), name, self))
+        return ops[name]
 
     def get_or_create(self, name):
-        with InstallTransaction._lock:
-            ops = object.__getattribute__(self, "_ops")
-            if name not in ops:
-                _set_item(ops, name, _RegisteredOp(
-                    object.__getattribute__(self, "_namespace"), name, self))
-            return ops[name]
+        return _call_locked(InstallTransaction._lock, self._get_or_create_locked, name)
 
-    def __getattr__(self, name):
+    def _get_aten_proxy_locked(self, name):
+        proxies = object.__getattribute__(self, "_aten_proxies")
+        proxy = proxies.get(name)
+        if proxy is None:
+            proxy = _AtenOpProxy(name, None, self, InstallTransaction._lock)
+            proxies[name] = proxy
+        return proxy
+
+    def _get_packet_locked(self, name):
+        packets = object.__getattribute__(self, "_packets")
+        packet = packets.get(name)
+        if packet is None:
+            packet = _OpOverloadPacketProxy(
+                object.__getattribute__(self, "_namespace"), name, self,
+                InstallTransaction._lock,
+            )
+            packets[name] = packet
+        return packet
+
+    def _getattr_locked(self, name):
+        if object.__getattribute__(self, "_namespace") == "aten":
+            return self._get_aten_proxy_locked(name)
         ops = object.__getattribute__(self, "_ops")
         if name in ops:
             return ops[name]
-        if object.__getattribute__(self, "_namespace") == "aten":
-            proxies = object.__getattribute__(self, "_aten_proxies")
-            proxy = proxies.get(name)
-            if proxy is None:
-                torch_module = _library_state()["torch_module"]
-                function = getattr(torch_module, name, None)
-                proxy = _AtenOpProxy(name, function if callable(function) else None)
-                proxies[name] = proxy
-            return proxy
+        prefix = name + "."
+        if any(key.startswith(prefix) for key in ops):
+            return self._get_packet_locked(name)
+        return _MISSING
+
+    def __getattr__(self, name):
+        found = _call_locked(InstallTransaction._lock, self._getattr_locked, name)
+        if found is not _MISSING:
+            return found
         raise AttributeError(
             "torch.ops.%s has no op '%s'" % (object.__getattribute__(self, "_namespace"), name)
         )
+
+
+def _try_base_getattr(base, name):
+    try:
+        return True, getattr(base, name)
+    except AttributeError as exc:
+        swallowed("torch/library.py __getattr__: return getattr(base, name)", exc)
+        return False, None
 
 
 class _OpsDispatcher:
@@ -290,25 +275,17 @@ class _OpsDispatcher:
         object.__setattr__(self, "_base", base)
         object.__setattr__(self, "_namespaces", {})
 
+    def _get_or_create_locked(self, namespace, name):
+        namespaces = object.__getattribute__(self, "_namespaces")
+        if namespace not in namespaces:
+            _record_namespace(namespaces, namespace, _OpNamespace(namespace, namespaces))
+        return namespaces[namespace]._get_or_create_locked(name)
+
     def get_or_create(self, namespace, name):
-        with InstallTransaction._lock:
-            namespaces = object.__getattribute__(self, "_namespaces")
-            if namespace not in namespaces:
-                _set_item(namespaces, namespace, _OpNamespace(namespace))
-            return namespaces[namespace].get_or_create(name)
+        return _call_locked(InstallTransaction._lock, self._get_or_create_locked, namespace, name)
 
     def load_library(self, path, *args, **kwargs):
-        """Report a missing compiled extension the way torch does: ImportError.
-
-        `torch.ops.load_library` loads a libtorch C++ extension, an ABI this
-        compat layer does not implement. It used to fall through `__getattr__`
-        to an empty `_OpNamespace`, so calling it raised `TypeError: object is
-        not callable`; libraries that treat a compiled extension as optional
-        only recover from ImportError/OSError. torchvision's `extension.py`
-        is the case that matters: its `try` block catches those two and falls
-        back to the pure-Python implementation instead of failing the whole
-        import.
-        """
+        """Report a missing compiled extension the way torch does: ImportError."""
         base = object.__getattribute__(self, "_base")
         if base is not None:
             loader = getattr(base, "load_library", None)
@@ -321,54 +298,39 @@ class _OpsDispatcher:
             "optional extension and continue without their compiled ops."
             % (path,))
 
-    def __getattr__(self, name):
+    def _getattr_locked(self, name):
         namespaces = object.__getattribute__(self, "_namespaces")
         if name in namespaces:
             return namespaces[name]
         base = object.__getattribute__(self, "_base")
         if base is not None:
-            try:
-                return getattr(base, name)
-            except AttributeError as exc:
-                swallowed("torch/library.py __getattr__: return getattr(base, name)", exc)
-        with InstallTransaction._lock:
-            if name not in namespaces:
-                _set_item(namespaces, name, _OpNamespace(name))
-            return namespaces[name]
+            found, value = _try_base_getattr(base, name)
+            if found:
+                return value
+        if name not in namespaces:
+            _record_namespace(namespaces, name, _OpNamespace(name, namespaces))
+        return namespaces[name]
+
+    def __getattr__(self, name):
+        return _call_locked(InstallTransaction._lock, self._getattr_locked, name)
 
 
 def _operator_name(schema_or_name):
     name = str(schema_or_name).split("(", 1)[0]
     if "::" in name:
         _, name = name.split("::", 1)
-    # Keep the overload suffix. In torch `ns.op` and `ns.op.overload` are
-    # *distinct* operators, each with its own schema and kernels; dropping the
-    # suffix collapsed them onto one operator, so a library that registers an
-    # inplace overload (vLLM's `fused_add_rms_norm.maybe_inplace`, on
-    # `CompositeExplicitAutograd`, exactly like the base op) hit "already has an
-    # implementation". `_RegisteredOp.__getattr__` resolves `ns.op.overload`.
+    # Keep the overload suffix so `ns.op` and `ns.op.overload` stay distinct.
     return name.strip()
 
 
 def _integration_custom_op_overrides():
-    """Integration-supplied replacements for ops downstream libraries register.
-
-    Kept out of this module on purpose: a generic registration API must not
-    know any model's operator names.
-    """
+    """Integration-supplied replacements for ops downstream libraries register."""
     try:
         from ..integrations import custom_op_overrides
-
         return custom_op_overrides()
     except EXPECTED as exc:
         swallowed("torch/library.py _integration_custom_op_overrides: from ..integrations import custom_op_overrides", exc)
         return {}
-
-
-def _library_state():
-    import jittor as jt
-    from .context import get_install_context
-    return get_install_context(jt).state["library_api"]
 
 
 class Library:
@@ -380,32 +342,156 @@ class Library:
         self.kind = str(kind)
         self.dispatch_key = str(dispatch_key)
 
+    @property
+    def is_transactional(self):
+        """Whether registrations through this Library participate in InstallTransaction."""
+        return bool(self._transactional_registry)
+
     def _op(self, op_name):
         return self._dispatcher.get_or_create(self.ns, _operator_name(op_name))
+
+    def _define_locked(self, schema, tags):
+        op = self._op(schema)
+        _record_op_schema(op, "%s::%s" % (self.ns, schema), tuple(tags))
+        return op.name
 
     def define(self, schema, alias_analysis="", *, tags=()):
         if "(" not in str(schema):
             raise ValueError("operator schema must contain an argument list")
-        op = self._op(schema)
-        _set_attr(op, "_schema", "%s::%s" % (self.ns, schema))
-        _set_attr(op, "_tags", tuple(tags))
-        return op.name
+        return _call_locked(InstallTransaction._lock, self._define_locked, schema, tags)
 
     def impl(self, op_name, fn, dispatch_key="", *, with_keyset=False, allow_override=False):
         if not callable(fn):
             raise TypeError("Library.impl expects a callable implementation")
         key = dispatch_key or self.dispatch_key
-        self._op(op_name).register_impl(key, fn, allow_override)
+        _call_locked(
+            InstallTransaction._lock,
+            lambda: self._op(op_name)._register_impl_locked(key, fn, allow_override),
+        )
         return None
 
-    def _register_fake(self, op_name, fn, _stacklevel=1, *, allow_override=False):
+    def _register_fake_locked(self, op_name, fn, allow_override):
         op = self._op(op_name)
         if op._fake_impl is not None and not allow_override:
             raise RuntimeError(
                 "operator %s::%s already has a fake implementation" % (self.ns, op.name)
             )
-        _set_attr(op, "_fake_impl", fn)
+        _set_op_fake_impl(op, fn)
+
+    def _register_fake(self, op_name, fn, _stacklevel=1, *, allow_override=False):
+        _call_locked(
+            InstallTransaction._lock, self._register_fake_locked, op_name, fn, allow_override
+        )
         return None
+
+
+def _namespace_ops(namespace):
+    ns_obj = object.__getattribute__(_library_state()["dispatcher"], "_namespaces").get(namespace)
+    return None if ns_obj is None else object.__getattribute__(ns_obj, "_ops")
+
+
+def has_registered_op(namespace, name=None):
+    """Return True if an operator is explicitly registered without lazily creating namespaces."""
+    if name is None:
+        if not isinstance(namespace, str):
+            raise TypeError("operator name must be a string")
+        if namespace.count("::") != 1:
+            raise ValueError("operator name must have the form namespace::name")
+        ns_part, op_part = namespace.split("::", 1)
+    else:
+        ns_part, op_part = namespace, name
+    ns_name = _validate_library_ident(ns_part, "namespace", reserved=_RESERVED_NAMESPACES)
+    op_name = _validate_library_ident(
+        op_part, "operator name", allow_overload=True,
+        reserved=_RESERVED_OPS, reserved_overloads=_RESERVED_OVERLOADS,
+    )
+    return _call_locked(
+        InstallTransaction._lock,
+        lambda: (lambda ops: ops is not None and op_name in ops)(_namespace_ops(ns_name)),
+    )
+
+
+def registered_ops(namespace):
+    """Return a sorted tuple of operator names explicitly registered in ``namespace``."""
+    _validate_library_ident(namespace, "namespace", reserved=_RESERVED_NAMESPACES)
+    return _call_locked(
+        InstallTransaction._lock,
+        lambda: (lambda ops: () if ops is None else tuple(sorted(ops)))(_namespace_ops(namespace)),
+    )
+
+
+def _apply_fragment_locked(namespace, validated, ops, dispatch_key, parent, child):
+    adopted_len = adopted_slots = None
+    try:
+        fragment = Library(namespace, "FRAGMENT", dispatch_key=dispatch_key)
+        for name, schema_norm, implementation in validated:
+            existing = ops.get(name) if ops is not None else None
+            if existing is None or existing._schema is None:
+                fragment.define(schema_norm)
+            else:
+                _retain_op_schema(existing)
+            fragment.impl(name, implementation)
+        if parent is not None:
+            adopted_slots = child._covered_slots - parent._covered_slots
+            adopted_len = len(parent._entries)
+            parent.adopt(child)
+        child.commit()
+    except BaseException:
+        if adopted_len is not None and len(parent._entries) > adopted_len:
+            child._entries.extend(parent._entries[adopted_len:])
+            del parent._entries[adopted_len:]
+            parent._covered_slots.difference_update(adopted_slots)
+        if child.state == "open":
+            child.rollback()
+        raise
+
+
+def register_fragment(namespace, operators, *, allow_existing=False, dispatch_key="",
+                      conflict_message=None):
+    """Atomically register ``(name, schema, impl)`` entries into a transactional FRAGMENT."""
+    validated = _validate_fragment_entries(
+        namespace, operators, allow_existing, dispatch_key, conflict_message)
+    if not validated:
+        return ()
+    norm_key = _device_type_to_dispatch_key(str(dispatch_key or "CompositeExplicitAutograd"))
+    with InstallTransaction._lock:
+        ops = _namespace_ops(namespace)
+        if ops is not None:
+            for name, schema_norm, _ in validated:
+                existing = ops.get(name)
+                if existing is None:
+                    continue
+                if not allow_existing:
+                    raise TransactionConflict(
+                        conflict_message if conflict_message is not None
+                        else "operator %s::%s is already registered" % (namespace, name))
+                expected_schema = "%s::%s" % (namespace, schema_norm)
+                if existing._schema is not None and existing._schema != expected_schema:
+                    raise RuntimeError(
+                        "operator %s::%s schema %r does not match existing schema %r"
+                        % (namespace, name, expected_schema, existing._schema))
+                if norm_key in existing._implementations:
+                    raise RuntimeError(
+                        "operator %s::%s already has an implementation for %s"
+                        % (namespace, name, norm_key))
+        parent = current_transaction()
+        child = InstallTransaction("torch.library.register_fragment")
+        with child.active():
+            try:
+                _apply_fragment_locked(namespace, validated, ops, dispatch_key, parent, child)
+            except BaseException:
+                if child.state == "open":
+                    child.rollback()
+                raise
+    return tuple(name for name, _, _ in validated)
+
+
+def _define_qualname_locked(target, name, schema, tags):
+    existing = target._op(name)._schema
+    if existing is not None:
+        raise RuntimeError(f"operator {target.ns}::{name} already has a schema "
+                           f"(already defined as {existing})")
+    target._define_locked(name + schema, tags)
 
 
 def define(qualname, schema, *, lib=None, tags=()):
@@ -418,26 +504,11 @@ def define(qualname, schema, *, lib=None, tags=()):
         raise ValueError("expected a qualified operator name and a nameless schema")
     target = lib if lib is not None else Library(namespace, "FRAGMENT")
     tags = (tags,) if isinstance(tags, Tag) else tuple(tags)
-    with InstallTransaction._lock:
-        existing = target._op(name)._schema
-        if existing is not None:
-            raise RuntimeError(f"operator {target.ns}::{name} already has a schema "
-                               f"(already defined as {existing})")
-        target.define(name + schema, tags=tags)
+    _call_locked(InstallTransaction._lock, _define_qualname_locked, target, name, schema, tags)
 
 
 def custom_op(name=None, fn=None, *args, **kwargs):
-    """torch.library.custom_op -- a generic registration API.
-
-    It used to carry a hard-coded branch comparing ``name`` against one
-    specific downstream library's operator, throwing the caller's
-    implementation away and substituting the shim's own.  A model-specific
-    special case inside a general-purpose registration API silently
-    overrides any library that registers that exact name.
-    Integration-supplied replacements now come from
-    jittor.compat.integrations, keyed by name, and the substitution is
-    recorded on the operator as ``_overridden_by_integration``.
-    """
+    """Generic torch.library.custom_op registration API."""
     def decorator(implementation):
         namespace = op_name = op = None
         if isinstance(name, str) and "::" in name:
@@ -514,14 +585,34 @@ class _CustomOpDef:
         return fn
 
 
+def _resolve_op_qualname(op):
+    if isinstance(op, _RegisteredOp):
+        return f"{op.namespace}::{op.name}"
+    if isinstance(op, _AtenOpOverloadProxy):
+        name = object.__getattribute__(op, "_name")
+        ov = object.__getattribute__(op, "_overload")
+        return f"aten::{name}" if ov == "default" else f"aten::{name}.{ov}"
+    if isinstance(op, _AtenOpProxy):
+        return f"aten::{object.__getattribute__(op, '_name')}"
+    if isinstance(op, _OpOverloadPacketProxy):
+        return f"{object.__getattribute__(op, '_namespace')}::{object.__getattribute__(op, 'name')}"
+    if isinstance(op, _CustomOpDef):
+        return op._qualname()
+    return None
+
+
 def register_fake(op, func=None, *, lib=None, **kwargs):
     def decorator(function):
         if isinstance(op, _RegisteredOp):
-            _set_attr(op, "_fake_impl", function)
-        elif isinstance(op, str) and "::" in op:
-            namespace, name = op.split("::", 1)
-            target = lib or Library(namespace, "FRAGMENT")
-            target._register_fake(name, function, **kwargs)
+            _call_locked(
+                InstallTransaction._lock, _set_op_fake_impl, op, function
+            )
+        else:
+            qualname = op if isinstance(op, str) else _resolve_op_qualname(op)
+            if isinstance(qualname, str) and "::" in qualname:
+                namespace, name = qualname.split("::", 1)
+                target = lib or Library(namespace, "FRAGMENT")
+                target._register_fake(name, function, **kwargs)
         return function
 
     return decorator(func) if func is not None else decorator
@@ -554,18 +645,27 @@ def impl(qualname, dispatch_types, func=None, *, lib=None):
     return decorator(func) if func is not None else decorator
 
 
+def _register_autograd_locked(op, backward, setup_context):
+    if isinstance(op, _RegisteredOp):
+        target = op
+    else:
+        qualname = op if isinstance(op, str) else _resolve_op_qualname(op)
+        if isinstance(qualname, str) and "::" in qualname:
+            namespace, name = qualname.split("::", 1)
+            target = _library_state()["dispatcher"]._get_or_create_locked(
+                namespace, _operator_name(name)
+            )
+        else:
+            raise TypeError("register_autograd expects an operator or namespace::name")
+    _set_op_autograd(target, backward, setup_context)
+
+
 def register_autograd(op, backward, *, setup_context=None, lib=None):
     if not callable(backward):
         raise TypeError("register_autograd expects a callable backward")
-    if isinstance(op, _RegisteredOp):
-        target = op
-    elif isinstance(op, str) and "::" in op:
-        namespace, name = op.split("::", 1)
-        target = _library_state()["dispatcher"].get_or_create(namespace, _operator_name(name))
-    else:
-        raise TypeError("register_autograd expects an operator or namespace::name")
-    _set_attr(target, "_backward", backward)
-    _set_attr(target, "_setup_context", setup_context)
+    _call_locked(
+        InstallTransaction._lock, _register_autograd_locked, op, backward, setup_context
+    )
     return None
 
 class HigherOrderOperator:
@@ -605,8 +705,9 @@ def infer_schema(prototype_function, *, mutates_args, op_name=None):
 
 
 def register_kernel(op, device_types, func=None, *, lib=None):
-    if isinstance(op, _RegisteredOp):
-        op = f"{op.namespace}::{op.name}"
+    qualname = _resolve_op_qualname(op)
+    if qualname is not None:
+        op = qualname
     dispatch_types = "CompositeExplicitAutograd" if device_types is None else device_types
     return impl(op, dispatch_types, func, lib=lib)
 
@@ -639,7 +740,7 @@ def install_torch_library(torch_module, modules):
     for name in ("Library", "Tag", "define", "custom_op", "infer_schema", "register_fake",
                  "register_kernel", "impl", "register_autograd",
                  "register_torch_dispatch", "register_vmap", "opcheck", "get_ctx",
-                 "wrap_triton"):
+                 "wrap_triton", "has_registered_op", "registered_ops", "register_fragment"):
         setattr(library_module, name, globals()[name])
     ops_module = ctx.registry.ensure("torch._ops")
     ops_module.OpOverload = _RegisteredOp
@@ -668,7 +769,8 @@ def install_torch_library(torch_module, modules):
     modules["torch._custom_ops"] = custom_ops_module
     register_api_bindings(library_module, "torch.library",
                           ("Library", "Tag", "define", "custom_op", "infer_schema", "register_fake",
-                           "register_kernel", "impl", "register_autograd"),
+                           "register_kernel", "impl", "register_autograd",
+                           "has_registered_op", "registered_ops", "register_fragment"),
                           Fidelity.APPROXIMATE,
                           "Context-owned dispatcher uses actual tensor CPU/CUDA/NPU backend and "
                           "native Function/Var gradient graph; fake kernels are metadata only. "
@@ -694,4 +796,5 @@ def make_infer_schema(torch_module):
 
 __all__ = ["Tag", "Library", "custom_op", "infer_schema", "register_fake",
            "register_kernel", "impl", "register_autograd", "register_torch_dispatch",
-           "register_vmap", "opcheck", "get_ctx", "install_torch_library", "make_infer_schema"]
+           "register_vmap", "opcheck", "get_ctx", "has_registered_op", "registered_ops",
+           "register_fragment", "install_torch_library", "make_infer_schema"]
