@@ -130,3 +130,84 @@ def test_installer_publishes_canonical_names_and_never_refuses_is_initialized():
     text = path.read_text()
     assert "npu_lifecycle._bind_namespace(npu)" in text
     assert "setattr(npu, name, getattr(npu_types, name))" in text
+
+
+def _placement_lookup(scope, monkeypatch):
+    """Use the real placement cache with the passive host lifecycle above."""
+    import sys
+
+    path = Path(__file__).resolve().parents[2] / "compat/torch/frontend.py"
+    tree = ast.parse(path.read_text())
+    tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef)
+                 and n.name == "_backend_accel_info"]
+    package = "_test_placement"
+    installers = types.ModuleType(package + ".installers")
+    installers.npu_lifecycle = types.SimpleNamespace(**scope)
+    monkeypatch.setitem(sys.modules, installers.__name__, installers)
+    namespace = {"__package__": package, "_PLACEMENT_CACHE": {}}
+    exec(compile(tree, str(path), "exec"), namespace)
+    core = scope["jt"].core
+    core.registered_backends = lambda: ["cpu", "acl"]
+    core.backend_device_count = lambda name: 2
+    return lambda: namespace["_backend_accel_info"](core)
+
+
+def test_warm_placement_rejects_an_inherited_runtime(monkeypatch):
+    scope, native = owner()
+    lookup = _placement_lookup(scope, monkeypatch)
+    assert lookup()[2] == {"acl": 2}
+    assert lookup()[2] == {"acl": 2}
+    child = native.pid + 1
+    scope["os"] = types.SimpleNamespace(getpid=lambda: child)
+    with pytest.raises(RuntimeError, match="forked subprocess"):
+        lookup()
+    assert native.calls.count("native_init") == 1
+
+
+def test_reentrant_placement_is_not_published_before_callback_success(monkeypatch):
+    scope, native = owner()
+    lookup = _placement_lookup(scope, monkeypatch)
+    seen = []
+
+    def first():
+        seen.append(lookup()[2])
+
+    def second():
+        if len(seen) == 1:
+            raise ValueError("retry placement")
+
+    scope["_lazy_call"](first)
+    scope["_lazy_call"](second)
+    with pytest.raises(scope["DeferredNpuCallError"], match="retry placement"):
+        lookup()
+    assert not scope["is_initialized"]()
+    assert lookup()[2] == {"acl": 2}
+    assert scope["is_initialized"]()
+    assert seen == [{"acl": 2}, {"acl": 2}]
+    assert native.calls.count("publish_generators") == 2
+
+
+def test_registration_crossing_completion_calls_exactly_once():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    scope, _ = owner()
+    entered, resume = Event(), Event()
+    seen = []
+
+    def capture_trace():
+        entered.set()
+        assert resume.wait(timeout=5)
+        return ["trace"]
+
+    scope["traceback"] = types.SimpleNamespace(format_stack=capture_trace)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(scope["_lazy_call"], lambda: seen.append(scope["is_initialized"]()))
+        try:
+            assert entered.wait(timeout=5)
+            scope["_lazy_init"]()
+        finally:
+            resume.set()
+        future.result(timeout=5)
+    assert seen == [True]
+    assert not scope["_queued_calls"]

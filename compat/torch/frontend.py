@@ -93,20 +93,31 @@ def _backend_accel_info(core):
     key = (id(core), core.registered_backends)
     cached = _PLACEMENT_CACHE.get(key)
     if cached is not None:
-        return cached
-    registered = frozenset(core.registered_backends()) - {"cpu"}
+        info, lifecycle = cached
+        # The native owner and the Python queue must both be ready in this PID.
+        if lifecycle is None or lifecycle.is_initialized():
+            return info
+        _PLACEMENT_CACHE.pop(key, None)
+        registered = info[0]
+    else:
+        registered = frozenset(core.registered_backends()) - {"cpu"}
+        lifecycle = None
+        if "acl" in registered:
+            from .installers import npu_lifecycle
+            if npu_lifecycle._acl_build():
+                lifecycle = npu_lifecycle
+    if lifecycle is not None:
+        lifecycle._lazy_init()
     default_accel = next(iter(registered), "cuda")
-    if "acl" in registered:
-        # Initialize the frontend once on the cold placement path, before a
-        # factory can submit work. Hot cache hits never enter the Python queue.
-        from .installers import npu_lifecycle
-        if npu_lifecycle._acl_build():
-            npu_lifecycle._lazy_init()
     counts = {name: core.backend_device_count(name) for name in registered}
     info = (registered, default_accel, counts)
+    # A reentrant factory inside a deferred callback may use placement now,
+    # but a later callback can still fail and require the whole queue to retry.
+    if lifecycle is not None and not lifecycle.is_initialized():
+        return info
     if len(_PLACEMENT_CACHE) > 8:
         _PLACEMENT_CACHE.clear()
-    _PLACEMENT_CACHE[key] = info
+    _PLACEMENT_CACHE[key] = (info, lifecycle)
     return info
 
 

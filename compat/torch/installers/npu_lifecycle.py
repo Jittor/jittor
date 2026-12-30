@@ -14,6 +14,7 @@ _initialized = False
 _original_pid = None
 _tls = threading.local()
 _initialization_lock = threading.Lock()
+_queue_lock = threading.Lock()
 _queued_calls = []
 default_generators = ()
 _namespaces = weakref.WeakSet()
@@ -51,9 +52,15 @@ def is_initialized():
 def _lazy_call(callback):
     if _initialized and is_initialized():
         callback()
-    else:
-        # Retain strings rather than traceback frames, just as the native API.
-        _queued_calls.append((callback, traceback.format_stack()))
+        return
+    # Capturing a traceback can switch threads. Recheck under the same lock
+    # that publishes completion; invoke user code outside both critical paths.
+    original_traceback = traceback.format_stack()
+    with _queue_lock:
+        if not (_initialized and is_initialized()):
+            _queued_calls.append((callback, original_traceback))
+            return
+    callback()
 
 
 def _publish_generators():
@@ -80,6 +87,7 @@ def _lazy_init_locked():
             return
         if _is_in_bad_fork():
             raise RuntimeError("Cannot re-initialize NPU in forked subprocess; use spawn")
+        _initialized = False
         jt.core._backend_initialize("acl")
         _original_pid = os.getpid()
         _publish_generators()
@@ -87,7 +95,14 @@ def _lazy_init_locked():
         try:
             # Do not copy, pop, clear, or retain a success cursor. Appended calls
             # and failed-attempt retries follow the native list iteration order.
-            for callback, original_traceback in _queued_calls:
+            calls = iter(_queued_calls)
+            while True:
+                with _queue_lock:
+                    item = next(calls, None)
+                    if item is None:
+                        _initialized = True
+                        return
+                callback, original_traceback = item
                 try:
                     callback()
                 except Exception as error:
@@ -97,7 +112,6 @@ def _lazy_init_locked():
                         + "".join(original_traceback)) from error
         finally:
             del _tls.is_initializing
-        _initialized = True
 
 
 def _lazy_init():
