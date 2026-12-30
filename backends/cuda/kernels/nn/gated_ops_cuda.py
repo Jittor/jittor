@@ -80,6 +80,31 @@ __device__ __forceinline__ int block_reduce_or_256(int val, int* smem_warps) {
     return result;
 }
 
+__device__ __forceinline__ double block_reduce_max_256(double val, double* smem_warps) {
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val = fmax(val, __shfl_down_sync(0xffffffffu, val, offset));
+    }
+    if (lane == 0) {
+        smem_warps[warp] = val;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        double v = (lane < 8) ? smem_warps[lane] : 0.0;
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            v = fmax(v, __shfl_down_sync(0xffffffffu, v, offset));
+        }
+        if (lane == 0) {
+            smem_warps[0] = v;
+        }
+    }
+    __syncthreads();
+    const double result = smem_warps[0];
+    __syncthreads();
+    return result;
+}
+
 template <int ACT_KIND>
 __device__ __forceinline__ float apply_gate_act_f(float g) {
     if (ACT_KIND == 0) {
@@ -202,19 +227,57 @@ __global__ void gated_rms_norm_kernel(
         );
 
         double inv_rms_d = 0.0;
+        double scale_d = 1.0;
+        double rms_scaled_d = 1.0;
+        bool use_scaled_d = false;
         float inv_rms_f = 0.0f;
         if (use_double) {
-            double local_sq_d = 0.0;
+            double local_max_d = 0.0;
+            int local_nan_d = 0;
             for (int64_t d = static_cast<int64_t>(threadIdx.x);
                  d < hidden; d += static_cast<int64_t>(blockDim.x)) {
                 double vd = static_cast<double>(static_cast<float>(x_row[d]));
                 if (!NORM_BEFORE_GATE) {
                     vd *= apply_gate_act_d<ACT_KIND>(static_cast<double>(static_cast<float>(g_row[d])));
                 }
-                local_sq_d = fma(vd, vd, local_sq_d);
+                if (isnan(vd)) {
+                    local_nan_d = 1;
+                } else {
+                    local_max_d = fmax(local_max_d, fabs(vd));
+                }
             }
-            const double total_sq_d = block_reduce_sum_256(local_sq_d, smem_d);
-            inv_rms_d = 1.0 / sqrt(total_sq_d / static_cast<double>(hidden) + eps_d);
+            const int row_nan_d = block_reduce_or_256(local_nan_d, smem_i);
+            const double row_max_d = block_reduce_max_256(local_max_d, smem_d);
+            const double sqrt_eps_d = (eps_d > 0.0) ? sqrt(eps_d) : 0.0;
+            scale_d = (sqrt_eps_d > 0.0) ? fmax(row_max_d, sqrt_eps_d) : row_max_d;
+            use_scaled_d = (row_nan_d == 0) && isfinite(row_max_d) && (scale_d > 0.0);
+            if (use_scaled_d) {
+                double local_sq_d = 0.0;
+                for (int64_t d = static_cast<int64_t>(threadIdx.x);
+                     d < hidden; d += static_cast<int64_t>(blockDim.x)) {
+                    double vd = static_cast<double>(static_cast<float>(x_row[d]));
+                    if (!NORM_BEFORE_GATE) {
+                        vd *= apply_gate_act_d<ACT_KIND>(static_cast<double>(static_cast<float>(g_row[d])));
+                    }
+                    const double sd = vd / scale_d;
+                    local_sq_d = fma(sd, sd, local_sq_d);
+                }
+                const double total_sq_d = block_reduce_sum_256(local_sq_d, smem_d);
+                const double eps_ratio_d = (sqrt_eps_d > 0.0) ? (sqrt_eps_d / scale_d) : 0.0;
+                rms_scaled_d = sqrt(total_sq_d / static_cast<double>(hidden) + eps_ratio_d * eps_ratio_d);
+            } else {
+                double local_sq_d = 0.0;
+                for (int64_t d = static_cast<int64_t>(threadIdx.x);
+                     d < hidden; d += static_cast<int64_t>(blockDim.x)) {
+                    double vd = static_cast<double>(static_cast<float>(x_row[d]));
+                    if (!NORM_BEFORE_GATE) {
+                        vd *= apply_gate_act_d<ACT_KIND>(static_cast<double>(static_cast<float>(g_row[d])));
+                    }
+                    local_sq_d = fma(vd, vd, local_sq_d);
+                }
+                const double total_sq_d = block_reduce_sum_256(local_sq_d, smem_d);
+                inv_rms_d = 1.0 / sqrt(total_sq_d / static_cast<double>(hidden) + eps_d);
+            }
         } else {
             inv_rms_f = rsqrtf(total_sq / static_cast<float>(hidden) + eps_f);
         }
@@ -227,7 +290,9 @@ __global__ void gated_rms_norm_kernel(
             if (use_double) {
                 const double xd = static_cast<double>(xv);
                 const double gd = apply_gate_act_d<ACT_KIND>(static_cast<double>(gv_raw));
-                double yd = NORM_BEFORE_GATE ? (xd * inv_rms_d) : ((xd * gd) * inv_rms_d);
+                double yd = use_scaled_d
+                    ? (NORM_BEFORE_GATE ? ((xd / scale_d) / rms_scaled_d) : (((xd * gd) / scale_d) / rms_scaled_d))
+                    : (NORM_BEFORE_GATE ? (xd * inv_rms_d) : ((xd * gd) * inv_rms_d));
                 if (HAS_WEIGHT) {
                     yd *= (static_cast<double>(static_cast<float>(weight[d])) + offset_d);
                 }

@@ -63,11 +63,11 @@ def _scaled_rms_norm_fp64(val, eps_f, jt):
     is_finite = jt.isfinite(row_max)
     use_scaled = is_finite & (scale_raw > 0.0)
     safe_m = jt.where(use_scaled, scale_raw, jt.ones_like(scale_raw)).stop_grad()
-    inv_m = (1.0 / safe_m).stop_grad()
-    scaled_val = val * inv_m
-    eps_scaled = (sqrt_eps * inv_m) * (sqrt_eps * inv_m) if sqrt_eps > 0.0 else 0.0
-    rms_scaled = safe_m * jt.sqrt((scaled_val * scaled_val).mean(dim=-1, keepdims=True) + eps_scaled)
-    norm_scaled = val / rms_scaled
+    scaled_val = val / safe_m
+    eps_ratio = (sqrt_eps / safe_m) if sqrt_eps > 0.0 else 0.0
+    eps_scaled = (eps_ratio * eps_ratio) if sqrt_eps > 0.0 else 0.0
+    rms_scaled = jt.sqrt((scaled_val * scaled_val).mean(dim=-1, keepdims=True) + eps_scaled)
+    norm_scaled = scaled_val / rms_scaled
     # Unscaled fallback only executes for zero-with-eps=0 or non-finite rows.
     safe_unscaled_val = jt.where(use_scaled, jt.zeros_like(val), val)
     norm_unscaled = safe_unscaled_val * jt.rsqrt((safe_unscaled_val * safe_unscaled_val).mean(dim=-1, keepdims=True) + eps_f)
@@ -120,12 +120,13 @@ def _apply_gate_activation(g, activation, jt):
         g_neg_safe = jt.where(pos | neg_zero, zero, g)
         return jt.where(pos, g_pos * inv, jt.where(neg_zero, zero, (g_neg_safe * e_branch) * inv))
     # gelu: exact erf on g >= -6.5 (FP64 keeps 1e-6+ accuracy down to -6.5);
-    # asymptotic expansion on deep negative tail (-37 <= g < -6.5) avoids
-    # 1 + erf cancellation and preserves smooth derivatives.
+    # asymptotic expansion on deep negative tail (-39 < g < -6.5) covers the
+    # full representable FP64 range (down to subnormal ~5e-324 near -38.6)
+    # without 1 + erf cancellation or g*g overflow, preserving smooth derivatives.
     main_mask = g >= -6.5
     g_main = jt.where(main_mask, g, zero)
     val_main = 0.5 * g_main * (1.0 + jt.erf(g_main * _INV_SQRT2))
-    tail_mask = jt.logical_not(main_mask) & (g > -37.0)
+    tail_mask = jt.logical_not(main_mask) & (g > -39.0)
     g_tail = jt.where(tail_mask, g, jt.ones_like(g) * (-6.5))
     inv_g2 = 1.0 / (g_tail * g_tail)
     asym = 1.0 + inv_g2 * (-1.0 + inv_g2 * (3.0 + inv_g2 * (-15.0 + inv_g2 * 105.0)))

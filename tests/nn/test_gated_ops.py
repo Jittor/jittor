@@ -387,7 +387,42 @@ def test_relu2_and_gated_rms_norm_cuda_native_inference_dispatch_and_precision(m
         np.testing.assert_allclose(y_u.float64().numpy(), y_u_ref, rtol=1e-4, atol=1e-3)
         assert abs(float(y_u.numpy()[0, 0])) > 1e6
 
-        # Explicitly stopped inputs outside jt.no_grad() also hit native CUDA kernels
+        # P1-1 regressions: deep-tail FP64 fallback must use scaled sum-of-squares
+        # so tiny activated values (down to ~1e-196) with eps=0 stay finite (-1 / +1).
+        for act, gate_val, expected in (("gelu", -30.0, -1.0), ("sigmoid", -400.0, 1.0), ("silu", -400.0, -1.0)):
+            x_t = jt.array(np.array([[1.0]], dtype=np.float32))
+            g_t = jt.array(np.array([[gate_val]], dtype=np.float32))
+            y_t = jt.nn.gated_rms_norm(x_t, None, g_t, eps=0.0, activation=act, norm_before_gate=False)
+            assert np.all(np.isfinite(y_t.numpy())), f"Non-finite CUDA output for {act} gate={gate_val}: {y_t.numpy()}"
+            np.testing.assert_allclose(y_t.float64().numpy(), np.array([[expected]]), rtol=1e-5, atol=1e-6)
+        assert calls["gated_rms_norm"] == 4
+
+        # Spy-verified FP16, BF16, and genuinely non-contiguous inputs hit native CUDA kernels.
+        for dt_name, rtol, atol in (("float16", 2e-2, 2e-2), ("bfloat16", 4e-2, 4e-2)):
+            xd = jt.array(rng.randn(4, 32).astype(np.float32)).cast(dt_name)
+            gd = jt.array(rng.randn(4, 32).astype(np.float32)).cast(dt_name)
+            wd = jt.array(rng.randn(32).astype(np.float32)).cast(dt_name)
+            yr = jt.nn.relu2(xd)
+            yg = jt.nn.gated_rms_norm(xd, wd, gd, eps=1e-6, activation="silu", norm_before_gate=False)
+            xref_d = xd.float64().numpy()
+            np.testing.assert_allclose(yr.float64().numpy(), np.where(xref_d <= 0.0, 0.0, xref_d) ** 2, rtol=rtol, atol=atol)
+            yref_d = _ref_gated_rms_norm(xref_d, wd.float64().numpy(), gd.float64().numpy(), 1e-6, "silu", False, 0.0)
+            np.testing.assert_allclose(yg.float64().numpy(), yref_d, rtol=rtol, atol=atol)
+        assert calls["relu2"] == 3
+        assert calls["gated_rms_norm"] == 6
+
+        # Non-contiguous (transposed) inputs must also dispatch cleanly to native CUDA kernels.
+        x_nc = jt.array(rng.randn(32, 4).astype(np.float32)).transpose(0, 1)
+        g_nc = jt.array(rng.randn(32, 4).astype(np.float32)).transpose(0, 1)
+        w_nc = jt.array(rng.randn(32).astype(np.float32))
+        y_nc = jt.nn.gated_rms_norm(x_nc, w_nc, g_nc, eps=1e-6, activation="gelu", norm_before_gate=True)
+        y_nc_ref = _ref_gated_rms_norm(x_nc.float64().numpy(), w_nc.float64().numpy(), g_nc.float64().numpy(), 1e-6, "gelu", True, 0.0)
+        np.testing.assert_allclose(y_nc.float64().numpy(), y_nc_ref, rtol=1e-4, atol=1e-5)
+        assert calls["gated_rms_norm"] == 7
+
+    # Explicitly stopped inputs outside jt.no_grad() also hit native CUDA kernels
+    with jt.flag_scope(use_cuda=1, backend_fallback="error"):
+        assert not jt.flags.no_grad
         for act in ("silu", "gelu", "relu", "sigmoid", "none"):
             for nb in (True, False):
                 xs = jt.array(rng.randn(3, 65).astype(np.float32)).stop_grad()
@@ -399,4 +434,17 @@ def test_relu2_and_gated_rms_norm_cuda_native_inference_dispatch_and_precision(m
                     1e-6, act, nb, 0.25,
                 )
                 np.testing.assert_allclose(ys.float64().numpy(), yref, rtol=1e-4, atol=1e-5)
-        assert calls["gated_rms_norm"] == 11
+        assert calls["gated_rms_norm"] == 17
+
+    # P1-2 regressions: portable FP64 subnormal scaling (1e-310, eps=0) and GELU at -37
+    with jt.flag_scope(use_cuda=0):
+        x_sub = jt.array(np.array([[1e-310]], dtype=np.float64), dtype="float64")
+        g_one = jt.array(np.array([[1.0]], dtype=np.float64), dtype="float64")
+        y_sub = jt.nn.gated_rms_norm(x_sub, None, g_one, eps=0.0, activation="none", norm_before_gate=False)
+        np.testing.assert_allclose(y_sub.numpy(), np.array([[1.0]]), rtol=1e-12, atol=1e-12)
+
+        x_big = jt.array(np.array([[1e300]], dtype=np.float64), dtype="float64")
+        g_g37 = jt.array(np.array([[-37.0]], dtype=np.float64), dtype="float64")
+        y_g37 = jt.nn.gated_rms_norm(x_big, None, g_g37, eps=1e-6, activation="gelu", norm_before_gate=False)
+        assert np.all(np.isfinite(y_g37.numpy()))
+        np.testing.assert_allclose(y_g37.numpy(), np.array([[-1.0]]), rtol=1e-7, atol=1e-7)
