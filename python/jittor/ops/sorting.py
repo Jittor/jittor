@@ -20,8 +20,11 @@ def _try_backend_order(x, dim, k, largest, mode, keepdim):
 def sort(input, dim=-1, descending=False, stable=False):
     ''' Sort along ``dim``, returning ``(values, indices)`` like ``torch.sort``.
 
-    ``stable=True`` preserves the input order of equal keys on CPU and CUDA.
-    The default keeps the existing, potentially unstable ordering.
+    ``stable=True`` preserves the input order of equal keys on CPU and CUDA
+    (and routes through ``jt.argsort`` with ``int32`` indices).
+    The default routes CUDA last-dim float tensors with ``width <= 8192`` through
+    single-block ``fast_order`` (returning ``int64`` indices) and wider tensors
+    through ``jt.argsort``.
     '''
     if not stable and isinstance(input, Var) and input.ndim > 0:
         d = dim if dim >= 0 else dim + input.ndim
