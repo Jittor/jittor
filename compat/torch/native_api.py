@@ -776,6 +776,8 @@ def _install_cpp_fast_dispatch(context, target):
                             and hasattr(core, "_bind_rocm_torch_conv2d_state")):
                         from .installers.nn import convolution as _torch_conv
                         core._bind_rocm_torch_conv2d_state(_torch_conv._native_conv2d_state(nn_mod))
+    from .installers.tensor.subclass_support import enable_unbound_tensor_tf
+    enable_unbound_tensor_tf(tensor_type)
 
 
 __all__ = [*_NATIVE_NAMES, "NativeOperation", "operation", "install"]

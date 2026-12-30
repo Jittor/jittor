@@ -838,6 +838,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     Var.backward = _backward
 
     Var.grad = property(_grad_get, _grad_set)
+    Var._grad = Var.grad
 
     # The core query is the source of truth for torch's backward-graph view.
     # Keep the compatibility spelling on Var so it follows the graph instead
