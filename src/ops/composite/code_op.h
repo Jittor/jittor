@@ -114,6 +114,31 @@ struct NativeCudaCode {
     double scalar = 0;
 };
 
+struct LinearEpilogueOffer {
+    int64 rows = 0;
+    int64 cin = 0;
+    int64 cout = 0;
+    NanoString dtype{};
+    StorageVersionPtr x_ver_token;
+    StorageVersionPtr w_ver_token;
+    StorageVersionPtr b_ver_token;
+    uint64 x_ver = 0;
+    uint64 w_ver = 0;
+    uint64 b_ver = 0;
+    bool capture = false;
+    bool active = false;
+};
+
+struct LinearEpilogueConsumer {
+    const string* fused_cuda_source = nullptr;
+    int64 rows = 0;
+    int64 cin = 0;
+    int64 cout = 0;
+    NanoString dtype{};
+    bool capture = false;
+    bool active = false;
+};
+
 struct CodeOp : Op {
     JT_DECLARE_NODE_POOL()
     vector<Var*> _inputs;
@@ -141,6 +166,8 @@ struct CodeOp : Op {
     std::shared_ptr<CodeEntrySlot> entry_cache_slot;
     std::shared_ptr<CodeGradCache> grad_cache;
     NativeCudaCode native_cuda_code{};
+    LinearEpilogueOffer linear_epilogue_offer{};
+    LinearEpilogueConsumer linear_epilogue_consumer{};
     bool has_custom_loop_options() const;
     bool cached_entry_matches(BackendId actual_backend);
     /**
@@ -474,6 +501,7 @@ struct CodeOp : Op {
     void init_multi_outputs(const vector<NanoVector>& shapes, const vector<NanoString>& dtypes);
     // @pybind(None)
     CodeOp(NanoVector shape, NanoString dtype, vector<Var*>&& inputs, NativeCudaCode native);
+    void graph_optimize() override;
     void run() override;
     DECLARE_jit_run;
 };

@@ -6607,6 +6607,11 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                         if (xv->placement.device.backend == BackendId::Cuda
                                 && (xv->dtype() == ns_float32 || xv->dtype() == ns_float16
                                     || xv->dtype() == ns_bfloat16)) {
+                            if (runtime_flag_no_grad() && !xv->is_finished()) {
+                                PyObject* epilogue = compat_fast_detail::try_build_lt_linear_epilogue_consumer(
+                                    args[0], "relu", static_cast<int>(FastUnaryOp::Relu), ttype);
+                                if (epilogue || PyErr_Occurred()) return epilogue;
+                            }
                             PyObject* eager = cuda_eager_unary(args[0], static_cast<int>(FastUnaryOp::Relu));
                             if (!eager) return nullptr;
                             if (eager != Py_None) return eager;
@@ -6760,6 +6765,11 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                             || (def_gelu_inf && def_gelu_inf != Py_None
                                 && kernel_cuda_sole_candidate("nn.gelu.inference", def_gelu_inf));
                         if (train_ok && inf_override_ok) {
+                            if (is_tanh && runtime_flag_no_grad() && !xv->is_finished()) {
+                                PyObject* epilogue = compat_fast_detail::try_build_lt_linear_epilogue_consumer(
+                                    args[0], "gelu_tanh", static_cast<int>(FastUnaryOp::GeluTanh), ttype);
+                                if (epilogue || PyErr_Occurred()) return epilogue;
+                            }
                             const int op_id = is_tanh ? static_cast<int>(FastUnaryOp::GeluTanh)
                                                       : static_cast<int>(FastUnaryOp::Gelu);
                             // Precompiled zero-JIT CUDA FastUnaryExtOp (exact FP32-opmath fwd & bwd!)
