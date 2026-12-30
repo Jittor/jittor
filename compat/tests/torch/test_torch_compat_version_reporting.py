@@ -366,3 +366,35 @@ def test_dual_bound_foreign_version_module_rejected_and_tx_rollback(monkeypatch)
 
 if __name__ == "__main__":
     unittest.main()
+
+def test_install_version_full_transaction_rollback_has_no_double_record_conflict():
+    """R2-P1-1: Full installation rollback with record_object_diffs(root) must not raise TransactionConflict."""
+    import types
+    from jittor.compat.torch.installers.cuda.bindings import _install_version
+    from jittor.compat.torch.context import ModuleRegistry
+    from jittor.compat.transaction import InstallTransaction
+
+    root = types.ModuleType("torch")
+    registry = ModuleRegistry(root, modules={})
+    # Pre-seed an existing root attribute and a reused child module owned by registry
+    root.existing_marker = "keep"
+    orig_ver = registry.ensure("torch.version")
+    orig_ver.__version__ = "0.0.0"
+
+    before_root = dict(vars(root))
+    tx = InstallTransaction("full-install-sim")
+    tx.acquire()
+    try:
+        _install_version(root, registry=registry)
+        tx.record_object_diffs(root, before_root)
+        # Simulate a downstream installer failing after _install_version
+        tx.rollback()
+    finally:
+        tx.release()
+
+    assert root.existing_marker == "keep"
+    assert not hasattr(root, "__jittor_version__")
+    assert not hasattr(root, "__torch_version__")
+    assert not hasattr(root, "version")
+    assert not hasattr(root, "__config__")
+    assert orig_ver.__version__ == "0.0.0"

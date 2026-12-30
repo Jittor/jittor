@@ -575,11 +575,17 @@ def _install_version(g, registry=None):
     tx = current_transaction()
 
     def _set_attr(obj, name, value):
-        d = vars(obj)
-        old = d.get(name, _MISSING)
-        setattr(obj, name, value)
-        if tx is not None:
+        # Assign a single ledger owner per mutation: the outer installation
+        # transaction snapshots and records root namespace (`g`) attributes via
+        # `record_object_diffs(g, ...)`, while reused child modules record
+        # directly on `vars(obj)` so rollback never double-undoes root attrs.
+        if tx is not None and obj is not g:
+            d = vars(obj)
+            old = d.get(name, _MISSING)
+            setattr(obj, name, value)
             tx.record(d, name, old, value)
+        else:
+            setattr(obj, name, value)
 
     _set_attr(g, "__jittor_version__", jittor_version)
     _set_attr(g, "__torch_version__", torch_api_version)
@@ -707,6 +713,7 @@ class Event:
 
 
 _current_cpu_stream = ContextVar("torch.cpu.current_stream", default=Stream())
+_cpu_stream_entries = ContextVar("torch.cpu.stream_entries", default=())
 
 
 class StreamContext(AbstractContextManager):
@@ -714,20 +721,23 @@ class StreamContext(AbstractContextManager):
 
     def __init__(self, stream):
         self.stream = stream
-        self._tokens = ContextVar(f"torch.cpu.stream_tokens.{id(self)}", default=())
 
     def __enter__(self):
         if self.stream is not None:
             token = _current_cpu_stream.set(self.stream)
-            self._tokens.set(self._tokens.get() + (token,))
+            _cpu_stream_entries.set(_cpu_stream_entries.get() + ((id(self), token),))
 
     def __exit__(self, exc_type, exc_value, traceback):
         if self.stream is not None:
-            tokens = self._tokens.get()
-            if not tokens:
-                raise RuntimeError("CPU StreamContext exited without entering in this context")
-            _current_cpu_stream.reset(tokens[-1])
-            self._tokens.set(tokens[:-1])
+            entries = _cpu_stream_entries.get()
+            self_id = id(self)
+            for idx in range(len(entries) - 1, -1, -1):
+                if entries[idx][0] == self_id:
+                    token = entries[idx][1]
+                    _current_cpu_stream.reset(token)
+                    _cpu_stream_entries.set(entries[:idx] + entries[idx + 1:])
+                    return
+            raise RuntimeError("CPU StreamContext exited without entering in this context")
 
 
 def _cpu_is_available():

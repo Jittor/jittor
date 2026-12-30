@@ -46,9 +46,9 @@ def test_mod_and_floordiv_torch_symbolic_contracts():
     assert Mod(0, 5) == 0
     assert Mod(17, 1) == 0
     assert FloorDiv(0, 5) == 0
-    with pytest.raises(ValueError, match="non-negative"):
+    with pytest.raises(AssertionError):
         Mod(-7, 3)
-    with pytest.raises(ValueError, match="positive"):
+    with pytest.raises(AssertionError):
         Mod(7, -3)
     with pytest.raises(ZeroDivisionError):
         FloorDiv(1, 0.0)
@@ -62,6 +62,11 @@ def test_mod_and_floordiv_torch_symbolic_contracts():
     assert FloorDiv(pos, 4).is_nonnegative is True
     assert ModularIndexing(pos, 2, 1) == 0
     assert ModularIndexing(pos, 2, 4).is_nonnegative is True
+    assert Mod(4 * pos, 4) == 0
+    assert Mod(pos, pos) == 0
+    assert FloorDiv(4 * pos, 4) == pos
+    assert FloorDiv(pos, pos) == 1
+    assert ModularIndexing(8 * pos + 1, 2, 4) == 0
     with pytest.raises(ZeroDivisionError):
         FloorDiv(pos, sympy.Float(0))
     with pytest.raises(ZeroDivisionError):

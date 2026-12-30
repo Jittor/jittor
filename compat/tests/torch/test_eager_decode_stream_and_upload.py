@@ -206,3 +206,20 @@ class TestEagerDecodeStreamAndUpload(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+def test_repeated_cpu_stream_context_does_not_leak_contextvars():
+    """R2-P1-2: Constructing StreamContext repeatedly must keep ContextVar keys O(1) bounded."""
+    import contextvars
+    import gc
+    from jittor.compat.torch.installers.cuda.bindings import Stream, StreamContext
+
+    with StreamContext(Stream()):
+        pass
+    gc.collect()
+    base_keys = len(contextvars.copy_context())
+    for _ in range(2000):
+        with StreamContext(Stream()):
+            pass
+    gc.collect()
+    after_keys = len(contextvars.copy_context())
+    assert after_keys <= base_keys + 2, f"ContextVar keys leaked: before={base_keys}, after={after_keys}"
