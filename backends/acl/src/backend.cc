@@ -2,7 +2,9 @@
 #include "acl_runtime.h"
 #include "acl_jittor.h"
 #include "acl_workspace.h"
+#include "core/graph.h"
 #include "core/var.h"
+#include "runtime/graph_capture.h"
 #include "runtime/backend.h"
 #include "runtime/backend_lifecycle.h"
 #include "runtime/backend_streams.h"
@@ -11,6 +13,7 @@
 #include "mem/allocator.h"
 #include "mem/mem_info.h"
 #include <atomic>
+#include <cstring>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -404,6 +407,60 @@ void switch_public_stream(BackendStream previous, BackendStream next, bool owned
 // launching operator by operator, as it did before.
 std::atomic<int> live_graphs{0};
 std::atomic<int> capturing_graphs{0};
+constexpr int kMaxCaptureDevices = 64;
+std::atomic<void*> capturing_stream_by_device[kMaxCaptureDevices];
+struct StagedH2D {
+    void* pinned = nullptr;
+    VarPtr source_var;
+    size_t size = 0;
+
+    StagedH2D() = default;
+    StagedH2D(void* p, Var* sv, size_t sz) : pinned(p), source_var(sv), size(sz) {
+        if (source_var.ptr) register_native_var_root(source_var.ptr);
+    }
+    ~StagedH2D() { reset(); }
+    StagedH2D(const StagedH2D&) = delete;
+    StagedH2D& operator=(const StagedH2D&) = delete;
+    StagedH2D(StagedH2D&& other) noexcept
+        : pinned(other.pinned), source_var(std::move(other.source_var)), size(other.size) {
+        other.pinned = nullptr;
+        other.size = 0;
+    }
+    StagedH2D& operator=(StagedH2D&& other) noexcept {
+        if (this != &other) {
+            reset();
+            pinned = other.pinned;
+            source_var = std::move(other.source_var);
+            size = other.size;
+            other.pinned = nullptr;
+            other.size = 0;
+        }
+        return *this;
+    }
+    void reset() noexcept {
+        if (source_var.ptr) {
+            unregister_native_var_root(source_var.ptr);
+            source_var.free_liveness();
+        }
+        if (pinned) {
+            report_acl(aclrtFreeHost(pinned), "aclrtFreeHost");
+            pinned = nullptr;
+        }
+        size = 0;
+    }
+};
+std::mutex g_graph_host_staging_mu;
+std::vector<StagedH2D> g_capturing_host_staging[kMaxCaptureDevices];
+std::unordered_map<void*, std::vector<StagedH2D>> g_graph_host_staging;
+
+void free_graph_host_staging(std::vector<StagedH2D>& entries) {
+    entries.clear();
+}
+
+bool is_stream_capturing(int device, void* stream_handle) {
+    if (device < 0 || device >= kMaxCaptureDevices || !stream_handle) return false;
+    return capturing_stream_by_device[device].load(std::memory_order_acquire) == stream_handle;
+}
 
 // The last graph gone: what was kept for the recordings can go too.
 void graph_gone() {
@@ -420,8 +477,10 @@ bool graph_capture_begin(int device) {
         if (size_t(device) < state().selected.size() && state().selected[device]) return false;
     }
     bool started = false;
+    void* cap_stream = nullptr;
     on_device(device, [&] {
-        auto stream = static_cast<aclrtStream>(compute_stream(device));
+        cap_stream = compute_stream(device);
+        auto stream = static_cast<aclrtStream>(cap_stream);
         const aclError status = aclmdlRICaptureBegin(stream, ACL_MODEL_RI_CAPTURE_MODE_RELAXED);
         if (status != ACL_SUCCESS) {
             LOGvv << "ACL graph capture could not start:" << acl_error_to_string(status);
@@ -432,6 +491,15 @@ bool graph_capture_begin(int device) {
     // Counted from the start of the recording: what the recording reads has
     // to be kept from then on.
     if (started) {
+        if (device >= 0 && device < kMaxCaptureDevices) {
+            std::vector<StagedH2D> stale;
+            {
+                std::lock_guard<std::mutex> guard(g_graph_host_staging_mu);
+                stale.swap(g_capturing_host_staging[device]);
+            }
+            free_graph_host_staging(stale);
+            capturing_stream_by_device[device].store(cap_stream, std::memory_order_release);
+        }
         live_graphs.fetch_add(1, std::memory_order_acq_rel);
         capturing_graphs.fetch_add(1, std::memory_order_acq_rel);
     }
@@ -449,16 +517,67 @@ void* graph_capture_end(int device) {
             model = nullptr;
         }
     });
+    std::vector<StagedH2D> staged_host;
+    if (device >= 0 && device < kMaxCaptureDevices) {
+        capturing_stream_by_device[device].store(nullptr, std::memory_order_release);
+        std::lock_guard<std::mutex> guard(g_graph_host_staging_mu);
+        staged_host.swap(g_capturing_host_staging[device]);
+    }
     int cur_cap = capturing_graphs.load(std::memory_order_acquire);
     while (cur_cap > 0 && !capturing_graphs.compare_exchange_weak(
             cur_cap, cur_cap - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {}
-    if (!model) graph_gone();
+    if (model) {
+        if (!staged_host.empty()) {
+            std::lock_guard<std::mutex> guard(g_graph_host_staging_mu);
+            g_graph_host_staging[reinterpret_cast<void*>(model)] = std::move(staged_host);
+        }
+    } else {
+        free_graph_host_staging(staged_host);
+        graph_gone();
+    }
     return reinterpret_cast<void*>(model);
 }
 
 void graph_launch(void* graph, int device) {
+    struct RefreshItem {
+        void* pinned;
+        Var* source_var;
+        size_t size;
+    };
+    std::vector<RefreshItem> to_check;
+    {
+        std::lock_guard<std::mutex> guard(g_graph_host_staging_mu);
+        auto it = g_graph_host_staging.find(graph);
+        if (it != g_graph_host_staging.end()) {
+            for (const auto& entry : it->second) {
+                if (entry.source_var.ptr) {
+                    to_check.push_back({entry.pinned, entry.source_var.ptr, entry.size});
+                }
+            }
+        }
+    }
     on_device(device, [&] {
-        auto stream = static_cast<aclrtStream>(compute_stream(device));
+        void* stream_handle = compute_stream(device);
+        auto stream = static_cast<aclrtStream>(stream_handle);
+        if (!to_check.empty()) {
+            bool synced = false;
+            for (const auto& item : to_check) {
+                Var* sv = item.source_var;
+                if (!sv || !sv->mem_ptr || !sv->allocator || sv->allocator->is_cuda()
+                        || static_cast<size_t>(sv->size) < item.size) {
+                    throw std::runtime_error(
+                        "Captured ACL H2D staging source is no longer a valid host buffer; "
+                        "the recording must be released");
+                }
+                if (std::memcmp(item.pinned, sv->mem_ptr, item.size) != 0) {
+                    if (!synced) {
+                        check_acl(aclrtSynchronizeStream(stream), "aclrtSynchronizeStream");
+                        synced = true;
+                    }
+                    std::memcpy(item.pinned, sv->mem_ptr, item.size);
+                }
+            }
+        }
         check_acl(aclmdlRIExecuteAsync(reinterpret_cast<aclmdlRI>(graph), stream),
                   "aclmdlRIExecuteAsync");
     });
@@ -468,6 +587,16 @@ void graph_release(void* graph, int device) {
     on_device(device, [&] {
         report_acl(aclmdlRIDestroy(reinterpret_cast<aclmdlRI>(graph)), "aclmdlRIDestroy");
     });
+    std::vector<StagedH2D> staged_host;
+    {
+        std::lock_guard<std::mutex> guard(g_graph_host_staging_mu);
+        auto it = g_graph_host_staging.find(graph);
+        if (it != g_graph_host_staging.end()) {
+            staged_host = std::move(it->second);
+            g_graph_host_staging.erase(it);
+        }
+    }
+    free_graph_host_staging(staged_host);
     graph_gone();
 }
 
@@ -727,6 +856,31 @@ void copy(void* destination, Device destination_device, const void* source,
     const int device = destination_device.backend == BackendId::Acl
         ? destination_device.index : source_device.index;
     BackendStream stream{{BackendId::Acl, device}, compute_stream(device)};
+    const bool capturing_h2d = ordered
+        && source_device.backend == BackendId::Cpu
+        && destination_device.backend == BackendId::Acl
+        && is_stream_capturing(device, stream.handle);
+    if (capturing_h2d) {
+        // Stage host bytes into graph-owned page-locked memory so captured
+        // aclrtMemcpyAsync never reads freed temporary host buffers and
+        // satisfies CANN's pinned-host requirement for aclmdlRI capture.
+        void* pinned = nullptr;
+        check_acl(aclrtMallocHost(&pinned, size), "aclrtMallocHost");
+        Var* src_var = current_capture_h2d_source_var();
+        Var* tracked_src = (src_var && src_var->mem_ptr == source
+                            && static_cast<size_t>(src_var->size) >= size)
+            ? src_var : nullptr;
+        // StagedH2D owns pinned host memory and native root registration via RAII.
+        StagedH2D entry(pinned, tracked_src, size);
+        std::memcpy(entry.pinned, source, size);
+        void* staged_ptr = entry.pinned;
+        {
+            std::lock_guard<std::mutex> guard(g_graph_host_staging_mu);
+            g_capturing_host_staging[device].push_back(std::move(entry));
+        }
+        copy_async(destination, destination_device, staged_ptr, source_device, size, stream);
+        return;
+    }
     copy_async(destination, destination_device, source, source_device, size, stream);
     if (!ordered || destination_device.backend == BackendId::Cpu
                  || source_device.backend == BackendId::Cpu)
