@@ -222,8 +222,10 @@ def reshape_and_cache(key, value, kv_cache, slot_mapping, slots=None, layout="au
     as 4D interleaved ``"bhsd"`` (``[num_blocks, num_kv_heads, block_size,
     2 * head_dim]``) and ``"bshd"`` (``[num_blocks, block_size, num_kv_heads,
     2 * head_dim]``) layouts. Negative or out-of-range slots in
-    ``slot_mapping`` are ignored. ``slots`` may carry the same mapping already
-    on the host, sparing a device-to-host sync on fallback paths.
+    ``slot_mapping`` are ignored. ``slots`` may carry a matching host sequence;
+    in eager mode tensor-vs-host agreement is validated via host readback, while
+    under ``keep_graph=2`` a ``jt.Var`` ``slot_mapping`` is authoritative across
+    all backends (CUDA, ACL, and portable) and host hints are discarded.
     """
     from jittor.backends.cuda.kernels.nn.kv_cache_cuda import _reshape_and_cache_cuda
     from jittor.backends.acl.kernels.kv_cache import _reshape_and_cache_acl
@@ -274,8 +276,9 @@ def reshape_and_cache(key, value, kv_cache, slot_mapping, slots=None, layout="au
                 if cache_trainable and kv_cache.is_stop_grad():
                     kv_cache.start_grad()
                 return kv_cache
+            acl_slots = None if keep_graph_mode == 2 else slots
             if _reshape_and_cache_acl(
-                    key, value, kv_cache, slot_mapping, slots=slots) is not None:
+                    key, value, kv_cache, slot_mapping, slots=acl_slots) is not None:
                 if cache_trainable and kv_cache.is_stop_grad():
                     kv_cache.start_grad()
                 return kv_cache
@@ -488,8 +491,9 @@ def paged_attention(query, kv_cache, cu_seqlens_q, seq_lens, block_table,
                 return decoded
             if resolved == "5d":
                 from jittor.backends.acl.kernels.kv_cache import _paged_attention_decode_acl
+                acl_key_lengths = None if (keep_graph_mode == 2 and isinstance(seq_lens, jt.Var)) else host_key_lengths
                 decoded = _paged_attention_decode_acl(
-                    query, kv_cache, block_table, scale, key_lengths=host_key_lengths
+                    query, kv_cache, block_table, scale, key_lengths=acl_key_lengths
                 )
                 if decoded is not None:
                     return decoded
@@ -513,8 +517,16 @@ def paged_attention(query, kv_cache, cu_seqlens_q, seq_lens, block_table,
             if prefilled is not None:
                 return prefilled
 
-    lengths = host_key_lengths if host_key_lengths is not None else _host_lengths(seq_lens)
-    starts = host_starts if host_starts is not None else _host_lengths(cu_seqlens_q)
+    lengths = (
+        _host_lengths(seq_lens, "seq_lens")
+        if (keep_graph_mode == 2 and isinstance(seq_lens, jt.Var))
+        else (host_key_lengths if host_key_lengths is not None else _host_lengths(seq_lens, "seq_lens"))
+    )
+    starts = (
+        _host_lengths(cu_seqlens_q, "cu_seqlens_q")
+        if (keep_graph_mode == 2 and isinstance(cu_seqlens_q, jt.Var))
+        else (host_starts if host_starts is not None else _host_lengths(cu_seqlens_q, "cu_seqlens_q"))
+    )
     requests = _validate_cu_seqlens_host(starts, total_tokens, len(lengths), table_rows)
     max_cap = max_blocks * block_size
     allow_acl = (resolved == "5d")

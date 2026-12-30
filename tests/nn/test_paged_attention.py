@@ -991,8 +991,8 @@ def test_paged_attention_r3_regressions_graph_hint_scale_order_and_slot_conflict
 
         def spy_pre(*a, **kw):
             r = orig_pre(*a, **kw)
-            assert r is not None
-            hits["prefill"] += 1
+            if r is not None:
+                hits["prefill"] += 1
             return r
 
         monkeypatch.setattr(kv_mod, "_reshape_and_cache_cuda", spy_sc)
@@ -1048,18 +1048,54 @@ def test_paged_attention_r3_regressions_graph_hint_scale_order_and_slot_conflict
             # For cu_seqlens_q=[0, 0, 2], req 1 owns both tokens: tok 0 sees pos 0 (20.0), tok 1 sees pos 0..1 (mean 30.0)
             np.testing.assert_allclose(out_kg_np[0], np.full((1, 4), 20.0, dtype=np.float32), rtol=1e-5)
             np.testing.assert_allclose(out_kg_np[1], np.full((1, 4), 30.0, dtype=np.float32), rtol=1e-5)
-            # Mutate cu_dev in-place to [0, 1, 2] with identical tensor shapes and verify replay updates outputs
-            cu_dev.assign(jt.array(np.array([0, 1, 2], dtype=np.int32)))
-            with jt.flag_scope(keep_graph=2):
-                out_kg2 = jt.nn.paged_attention(
-                    q_rag, c_rag, cu_dev, sl_rag, bt_rag, scale=1.0, causal=True,
+            # P2-1: Single-capture jt.capture_step graph replay with in-place cu_seqlens_q mutation
+            # Start with [0, 1, 2] matching query_lengths on eager warmup, capture the device-indexed
+            # prefill CUDA graph ONCE, then mutate bound cu_cap in-place to [0, 0, 2] and replay.
+            cu_cap = jt.array(np.array([0, 1, 2], dtype=np.int32))
+            def cap_step(q_in, c_in, cu_in, sl_in, bt_in):
+                return jt.nn.paged_attention(
+                    q_in, c_in, cu_in, sl_in, bt_in, scale=1.0, causal=True,
                     layout="bhsd", query_lengths=[0, 1, 2],
                 )
-            out_kg2_np = out_kg2.numpy()
-            assert hits["prefill"] == pre_before + 2
-            # For cu_seqlens_q=[0, 1, 2]: tok 0 -> req 0 (10.0), tok 1 -> req 1 pos 0..1 (mean 30.0)
-            np.testing.assert_allclose(out_kg2_np[0], np.full((1, 4), 10.0, dtype=np.float32), rtol=1e-5)
-            np.testing.assert_allclose(out_kg2_np[1], np.full((1, 4), 30.0, dtype=np.float32), rtol=1e-5)
+            captured = jt.capture_step(cap_step)
+            try:
+                for _ in range(5):
+                    r_cap = captured(q_rag, c_rag, cu_cap, sl_rag, bt_rag)
+                    r_cap.sync()
+                g_before = captured.stats.get("graph", 0)
+                assert g_before > 0, f"Expected CUDA graph replay, got {captured.stats} refused={captured.graph_refused!r}"
+                r_cap_np = r_cap.numpy()
+                np.testing.assert_allclose(r_cap_np[0], np.full((1, 4), 10.0, dtype=np.float32), rtol=1e-5)
+                np.testing.assert_allclose(r_cap_np[1], np.full((1, 4), 30.0, dtype=np.float32), rtol=1e-5)
+                # Mutate bound cu_cap in-place to [0, 0, 2] without reconstructing the graph
+                cu_cap.assign(jt.array(np.array([0, 0, 2], dtype=np.int32)))
+                r_cap2 = captured(q_rag, c_rag, cu_cap, sl_rag, bt_rag)
+                r_cap2.sync()
+                assert captured.stats.get("graph", 0) > g_before
+                r_cap2_np = r_cap2.numpy()
+                np.testing.assert_allclose(r_cap2_np[0], np.full((1, 4), 20.0, dtype=np.float32), rtol=1e-5)
+                np.testing.assert_allclose(r_cap2_np[1], np.full((1, 4), 30.0, dtype=np.float32), rtol=1e-5)
+            finally:
+                captured.invalidate()
+
+            # P1-1: Forced portable fallbacks (head_dim=320 > 256 AND causal=False) under keep_graph=2
+            # must ignore stale host query_lengths/key_lengths hints and honor device cu_seqlens_q/seq_lens.
+            cu_fb = jt.array(np.array([0, 0, 2], dtype=np.int32))
+            for hd_fb, is_causal_fb in ((320, True), (4, False)):
+                q_fb = jt.zeros((2, 1, hd_fb), dtype="float32")
+                c_fb = jt.zeros((2, 1, 4, 2 * hd_fb), dtype="float32")
+                c_fb[0, 0, 0, hd_fb:] = 10.0
+                c_fb[1, 0, 0, hd_fb:] = 20.0
+                c_fb[1, 0, 1, hd_fb:] = 40.0
+                with jt.flag_scope(keep_graph=2):
+                    out_fb = jt.nn.paged_attention(
+                        q_fb, c_fb, cu_fb, sl_rag, bt_rag, scale=1.0, causal=is_causal_fb,
+                        layout="bhsd", query_lengths=[0, 1, 2], key_lengths=[1, 1],
+                    )
+                out_fb_np = out_fb.numpy()
+                exp0 = 20.0 if is_causal_fb else 30.0
+                np.testing.assert_allclose(out_fb_np[0], np.full((1, hd_fb), exp0, dtype=np.float32), rtol=1e-5)
+                np.testing.assert_allclose(out_fb_np[1], np.full((1, hd_fb), 30.0, dtype=np.float32), rtol=1e-5)
 
             # P2-2: 4D duplicate scatter + overlapping-storage swap both hit CUDA scatter spy
             for layout in ("bhsd", "bshd"):

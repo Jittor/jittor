@@ -1206,7 +1206,7 @@ def _prefill_source(layout, query_heads, kv_heads, head_dim, block_size, dtype, 
     }
     int64_t total_tokens = (int64_t)in0_shape0;
     int64_t num_requests = (int64_t)in2_shape0 - 1;
-    CHECK(cudaMemsetAsync(out1_p, 0, sizeof(int32_t)) == cudaSuccess);
+    CHECK(cudaMemsetAsync(out1_p, 0, sizeof(int32_t), cudaStreamPerThread) == cudaSuccess);
     if (num_requests >= 0) {
         jt_kv_cache::check_cu_seqlens_q_kernel<<<1, 256>>>(
             in2_p, out1_p, num_requests, total_tokens);
