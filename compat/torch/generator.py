@@ -45,6 +45,14 @@ class Generator:
         result._native = None
         return result
 
+    @classmethod
+    def _from_global_acl(cls, index):
+        # Like _from_global_cpu, this is a view of the actual runtime owner.
+        result = cls.__new__(cls)
+        result.device = _device("npu", index)
+        result._native = None
+        return result
+
     def _flush_cpu_draws(self):
         # RandomOp advances the shared CPU engine at execution. CurandRandomOp
         # captures both seed and Philox range at construction, even if lazy.
@@ -55,6 +63,9 @@ class Generator:
         from .installers.core import _normalize_seed
         seed = _normalize_seed(seed, integer=True)
         if self._native is None:
+            if self.device.type == "npu":
+                jt.core.rng_manual_seed("acl", seed, self.device.index)
+                return self
             from .installers.core import _manual_seed_cpu
             _manual_seed_cpu(seed)
             return self
@@ -67,6 +78,9 @@ class Generator:
     def get_state(self):
         from .context import get_install_context
         if self._native is None:
+            if self.device.type == "npu":
+                from .installers.npu import get_rng_state
+                return get_rng_state(self.device.index)
             from .installers.core import _get_rng_state
             return _get_rng_state()
         self._flush_cpu_draws()
@@ -78,6 +92,10 @@ class Generator:
 
     def set_state(self, state):
         if self._native is None:
+            if self.device.type == "npu":
+                from .installers.npu import set_rng_state
+                set_rng_state(state, self.device.index)
+                return self
             from .installers.core import _set_rng_state
             _set_rng_state(state)
             return self
@@ -104,6 +122,8 @@ class Generator:
 
     def initial_seed(self):
         if self._native is None:
+            if self.device.type == "npu":
+                return int(jt.core.rng_initial_seed("acl", self.device.index))
             return int(jt.core.rng_initial_seed("cpu"))
         return int(self._native.initial_seed()) & ((1 << 64) - 1)
 

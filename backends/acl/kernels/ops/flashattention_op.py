@@ -83,6 +83,8 @@ class FlashAttentionACL:
         innerprecise=0,
         sparsemode=0,
         psetype=1,
+        actual_seq_qlen=None,
+        actual_seq_kvlen=None,
     ):
         self.headnum = headnum
         self.layout = layout
@@ -96,6 +98,8 @@ class FlashAttentionACL:
         self.prefix = prefix
         self.qstart = qstart
         self.kvstart = kvstart
+        self.actual_seq_qlen = actual_seq_qlen
+        self.actual_seq_kvlen = actual_seq_kvlen
 
     def __call__(
         self,
@@ -106,8 +110,14 @@ class FlashAttentionACL:
         dropMask=None,
         paddingMask=None,
         attenMask=None,
+        *,
+        return_statistics=False,
     ):
-        if self.layout == "BSH":
+        if self.layout == "TND":
+            tokens, heads, _ = q.shape
+            output_shape = (tokens, heads, 8)
+            B = 0
+        elif self.layout == "BSH":
             B, SQ, H = q.shape
             SK = k.shape[1]
             N = self.headnum
@@ -126,7 +136,8 @@ class FlashAttentionACL:
         else:
             raise ValueError(f"got invalid input layout {self.layout}")
 
-        output_shape = (B, N, SQ, 8)
+        if self.layout != "TND":
+            output_shape = (B, N, SQ, 8)
 
         prefix = tuple(self.prefix) if self.prefix is not None else (0,) * int(B)
         qstart = tuple(self.qstart) if self.qstart is not None else (0,) * int(B)
@@ -136,6 +147,16 @@ class FlashAttentionACL:
         has_paddingmask = paddingMask is not None
         has_attenmask = attenMask is not None
         gen_dropmask = (not has_dropmask) and (0.0 < float(self.prob) < 1.0)
+
+        query_ends = key_ends = ()
+        if self.layout == "TND":
+            if self.actual_seq_qlen is None or self.actual_seq_kvlen is None:
+                raise ValueError("TND attention requires sequence endpoints")
+            query_ends, key_ends = tuple(self.actual_seq_qlen), tuple(self.actual_seq_kvlen)
+            if not query_ends or len(query_ends) != len(key_ends):
+                raise ValueError("TND attention requires matching sequences")
+            if gen_dropmask:
+                raise NotImplementedError("TND dropout requires an explicit mask")
 
         if not (has_realshift and has_dropmask and has_paddingmask and has_attenmask):
             dummy = _dummy_var(q)
@@ -166,6 +187,9 @@ class FlashAttentionACL:
             has_paddingmask,
             has_attenmask,
             gen_dropmask,
+            return_statistics,
+            query_ends,
+            key_ends,
         )
         program = _flash_attention_programs.get(cache_key)
         if program is None:
@@ -187,12 +211,18 @@ class FlashAttentionACL:
                 "hasPaddingmask": bool(has_paddingmask),
                 "hasAttentmask": bool(has_attenmask),
             }
+            if self.layout == "TND":
+                attributes["actualSeqQLen"] = list(query_ends)
+                attributes["actualSeqKvLen"] = list(key_ends)
+            extra = {"uses_rng": 1} if gen_dropmask else {}
+            if return_statistics:
+                extra["multi_grad_normalize_douts"] = 1
             program = acl_program(
                 "FlashAttention",
                 7,
                 4 if gen_dropmask else 3,
                 attributes=attributes,
-                extra_data={"uses_rng": 1} if gen_dropmask else None,
+                extra_data=extra or None,
                 multi_grad_output=2,
                 multi_grad_input_count=3,
                 multi_grad_src=_FLASH_BACKWARD_GEN_DROPOUT_SRC if gen_dropmask else _FLASH_BACKWARD_SRC,
@@ -203,20 +233,16 @@ class FlashAttentionACL:
             _flash_attention_programs[cache_key] = program
 
         inputs = [q, k, v, realshift, dropMask, paddingMask, attenMask]
+        dtypes = ["float", "float", q.dtype]
+        shapes = [output_shape, output_shape, q.shape]
         if gen_dropmask:
             drop_mask_bytes = ((int(B) * int(N) * int(SQ) * int(SK) + 127) // 128) * 16
-            return acl_emit(
-                program,
-                inputs,
-                ["float", "float", q.dtype, "uint8"],
-                [output_shape, output_shape, q.shape, (drop_mask_bytes,)],
-            )[2]
-        return acl_emit(
-            program,
-            inputs,
-            ["float", "float", q.dtype],
-            [output_shape, output_shape, q.shape],
-        )[2]
+            dtypes.append("uint8")
+            shapes.append((drop_mask_bytes,))
+        result = acl_emit(program, inputs, dtypes, shapes)
+        if return_statistics:
+            return result[2], result[0], result[1]
+        return result[2]
 
 
 class PromptFlashAttentionACL:

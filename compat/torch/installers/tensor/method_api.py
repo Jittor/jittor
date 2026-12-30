@@ -970,7 +970,14 @@ def _record_stream(self, stream):
         from ..cuda.api import _Stream as stream_type
         _STREAM_TYPE = stream_type
     if not isinstance(stream, stream_type):
-        raise TypeError("record_stream expects a torch.cuda.Stream")
+        from ..npu_streams import Stream as NPUStream
+        if isinstance(stream, NPUStream):
+            stream._check_process()
+            if self.device.type != "npu" or self.device.index != stream.device.index:
+                raise RuntimeError("record_stream stream and tensor NPU devices differ")
+            _owner.jt.core._public_stream_record_tensor(self, stream._token)
+            return None
+        raise TypeError("record_stream expects a torch.cuda.Stream or torch.npu.Stream")
     if getattr(self, "_is_meta", False):
         return None
     d = getattr(self, "__dict__", None)
@@ -4390,6 +4397,11 @@ def _api_fill(self, val):
     with _new_scope(self, None):
         if direct_bool:
             value = jt.full(self.shape, val, self.dtype)
+        elif own_dtype == "float64" and type(val) in (int, float, bool) and self.device.type == "npu":
+            # A Python float passed through full() can first become float32.
+            # Preserve all 64 bits and the original destination storage.
+            from ..npu_types import _double_constant
+            value = _double_constant(self.shape, val)
         else:
             value = jt.ones(self.shape, self.dtype).stop_grad() * val
             if _jittor_dtype_name(value.dtype) != own_dtype:

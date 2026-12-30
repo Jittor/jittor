@@ -617,6 +617,32 @@ def test_flash_attention_backward_attributes_precede_single_launch(pipeline):
     assert all(call["data"][key] == value for key, value in expected.items())
 
 
+def test_packed_attention_keeps_query_and_kv_boundaries_in_both_programs(pipeline):
+    load, Tensor, calls = pipeline
+    kernel = load("flashattention_op").FlashAttentionACL
+    q, kv = Tensor((7, 2, 64), "float16"), Tensor((9, 2, 64), "float16")
+    encode = load("_attributes").attribute_data
+    for q_ends, kv_ends in [((3, 7), (4, 9)), ((2, 7), (4, 9)), ((2, 7), (5, 9))]:
+        attention = kernel(2, "TND", scale=0.25, actual_seq_qlen=q_ends, actual_seq_kvlen=kv_ends)
+        result, maximum, denominator = attention(q, kv, kv, return_statistics=True)
+        assert result.shape == q.shape
+        assert maximum.shape == denominator.shape == (7, 2, 8)
+        data = calls[-1]["data"]
+        assert data["multi_grad_normalize_douts"] == 1
+        attrs = {
+            "scale": 0.25, "keepProb": 1.0, "preToken": 2147483647,
+            "nextToken": 2147483647, "headNum": 2, "inputLayout": "TND",
+            "innerPrecise": 0, "sparseMode": 0, "psetype": 1,
+            "prefix": [], "qStartIdx": [], "kvStartIdx": [],
+            "actualSeqQLen": q_ends, "actualSeqKvLen": kv_ends,
+            "hasRealshift": False, "hasDropmask": False,
+            "hasPaddingmask": False, "hasAttentmask": False,
+        }
+        for op, prefix in [("FlashAttention", "acl_attr."), ("FlashAttentionBackward", "acl_grad_attr.")]:
+            expected = encode(op, attrs, prefix=prefix)
+            assert all(data[key] == value for key, value in expected.items())
+
+
 def test_incremental_attention_programs_keep_optional_mask_input_separate(pipeline, monkeypatch):
     load, Tensor, calls = pipeline
     jt = sys.modules["jittor"]
