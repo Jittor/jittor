@@ -320,6 +320,7 @@ struct HcclDdpSlot {
 struct HcclDdpDeviceState {
     static constexpr int kNumSlots = 3;
     bool poisoned = false;
+    bool in_flight = false;
     aclrtStream comm_stream = nullptr;
     HcclDdpSlot slots[kNumSlots];
 };
@@ -511,7 +512,14 @@ void scale_flat_inplace(HcclDdpDeviceState& st, HcclDdpSlot& slot,
 
 } // namespace
 
+static thread_local bool g_hccl_ddp_last_call_overlapped = false;
+
+bool hccl_ddp_last_call_overlapped() {
+    return g_hccl_ddp_last_call_overlapped;
+}
+
 bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> bucket_sizes, double inv_world, int group_id) {
+    g_hccl_ddp_last_call_overlapped = false;
     if (!hccl_inited)
         return false;
     if (keep_graph || graph_capture_active() || state_capture_active() || acl_live_graphs() > 0)
@@ -527,6 +535,7 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
 
     struct ParsedBucket {
         vector<Var*> vars;
+        vector<VarHolder*> holders;
         vector<VarHolder*> unfinished_holders;
         NanoString dt = ns_float32;
         int64_t total_elems = 0;
@@ -541,20 +550,42 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
     seen_vars.reserve(flat_grads.size() * 2u);
     std::unordered_set<Var*> seen_chain_vars;
     seen_chain_vars.reserve(flat_grads.size() * 4u);
+    // Acquire exclusive per-device ownership before any eligibility check or
+    // early `false` return so a concurrent caller cannot fall through to the
+    // Python collective fallback while an overlapped sequence is in flight.
+    auto& mgr = hccl_ddp_manager();
     {
-        auto& mgr_check = hccl_ddp_manager();
-        std::lock_guard<std::mutex> lk(mgr_check.mu);
-        auto it = mgr_check.by_device.find(dev_id);
-        if (it != mgr_check.by_device.end() && it->second.poisoned) {
+        std::lock_guard<std::mutex> lk(mgr.mu);
+        auto& st = mgr.by_device[dev_id];
+        if (st.poisoned) {
             LOGf << "HCCL DDP communication state on device " << dev_id
                  << " is poisoned after a prior stream synchronization failure; refusing reuse";
         }
+        if (st.in_flight) {
+            LOGf << "Concurrent hccl_ddp_all_reduce_buckets invocation on device " << dev_id
+                 << " while a prior DDP collective sequence is still in flight";
+        }
+        st.in_flight = true;
     }
+    struct InFlightGuard {
+        HcclDdpManager& mgr;
+        int dev_id;
+        ~InFlightGuard() noexcept {
+            std::lock_guard<std::mutex> lk(mgr.mu);
+            auto it = mgr.by_device.find(dev_id);
+            if (it != mgr.by_device.end())
+                it->second.in_flight = false;
+        }
+    } in_flight_guard{mgr, dev_id};
 
     std::unordered_set<void*> finished_ptrs;
     finished_ptrs.reserve(flat_grads.size() * 2u);
     std::unordered_set<const Var*> finished_vars;
     finished_vars.reserve(flat_grads.size() * 2u);
+    vector<Var*> finished_var_list;
+    finished_var_list.reserve(flat_grads.size());
+    vector<Var*> all_written_and_chain;
+    all_written_and_chain.reserve(flat_grads.size() * 2u);
 
     const bool full_sync = hccl_collective_full_sync();
     // Per-bucket incremental sync overlaps bucket i's HcclAllReduce + scale +
@@ -571,11 +602,17 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
         if (bsz == 0) continue;
         ParsedBucket pb;
         pb.vars.reserve(static_cast<size_t>(bsz));
+        pb.holders.reserve(static_cast<size_t>(bsz));
         size_t est_bytes = 0;
         for (int i = 0; i < bsz; ++i) {
             VarHolder* vh = flat_grads[cursor++];
-            if (!vh || !vh->var || vh->view) return false;
+            if (!vh || !vh->var || vh->view || vh->views != nullptr) return false;
             Var* v = vh->var;
+            // Reject exact-Var aliases (e.g., `g._alias()`): the Python fallback
+            // rebinds `g` via `g.assign(piece)` without mutating external holders,
+            // so in-place collective overwrite requires sole holder ownership.
+            if (v->holder != vh || vh->var_holder_next != vh || vh->var_holder_prev != vh)
+                return false;
             if (!seen_vars.insert(v).second) return false;
             if (!seen_chain_vars.insert(v).second) can_overlap = false;
             if (v->flag(VarFlags::_execution_failed) || v->flag(VarFlags::_kept)) return false;
@@ -599,6 +636,7 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
                 if (!finished_ptrs.insert(v->mem_ptr).second)
                     return false;
                 finished_vars.insert(v);
+                finished_var_list.push_back(v);
             } else {
                 // Ambient CPU scope with implicit placement will materialize on CPU,
                 // not ACL; fall back cleanly before launching any collective.
@@ -640,6 +678,7 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
                         }
                         if (src->is_finished() || src->holder != nullptr
                                 || src->_outputs.size() != 1u
+                                || src->_outputs.front().node != prod
                                 || src->storage_offset_bytes != 0
                                 || !src->is_contiguous()
                                 || src->share_next != nullptr
@@ -647,6 +686,7 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
                             can_overlap = false;
                             break;
                         }
+                        all_written_and_chain.push_back(src);
                         cur = src;
                         ++depth;
                         continue;
@@ -661,7 +701,9 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
                 all_unfinished.push_back(vh);
             }
             pb.vars.push_back(v);
+            pb.holders.push_back(vh);
             all_vars.push_back(v);
+            all_written_and_chain.push_back(v);
             est_bytes += static_cast<size_t>(v->size);
         }
         if (!pb.vars.empty()) {
@@ -673,15 +715,29 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
     if (parsed.empty()) return true;
     if (parsed.size() <= 1u || all_unfinished.empty())
         can_overlap = false;
-    // Check saved storage readers across ALL vars (both finished and pending)
-    // up front before bucket 0 launches so a later bucket cannot reject mid-overlap.
-    if (!saved_storage_readers(all_vars).empty())
-        return false;
+    // Check saved storage readers up front before bucket 0 launches so a later
+    // bucket cannot reject mid-overlap.
+    // Note: pending `gr.detach()` vars hold a zero-copy CloneOp share_src link
+    // to their single-consumer backward producer; pass `all_written_and_chain`
+    // when overlapping so saved_storage_readers does not false-positive on the
+    // gradient's own detach chain while still catching any external reader.
+    if (can_overlap) {
+        if (!saved_storage_readers(all_written_and_chain).empty())
+            return false;
+    } else if (!finished_var_list.empty()) {
+        if (!saved_storage_readers(finished_var_list).empty())
+            return false;
+    }
 
     auto validate_bucket = [&](ParsedBucket& pb, std::unordered_set<void*>& seen_ptrs) -> bool {
         pb.total_elems = 0;
         pb.total_bytes = 0;
-        for (Var* v : pb.vars) {
+        for (size_t k = 0; k < pb.vars.size(); ++k) {
+            Var* v = pb.vars[k];
+            VarHolder* vh = pb.holders[k];
+            if (!vh || vh->var != v || vh->view || vh->views != nullptr
+                    || v->holder != vh || vh->var_holder_next != vh || vh->var_holder_prev != vh)
+                return false;
             if (!v->is_finished() || v->flag(VarFlags::_execution_failed) || v->flag(VarFlags::_kept))
                 return false;
             if (v->share_src || v->share_next || !v->_outputs.empty() || v->storage_offset_bytes != 0)
@@ -766,7 +822,6 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
         }
     };
 
-    auto& mgr = hccl_ddp_manager();
     if (full_sync) {
         std::lock_guard<std::mutex> lk(mgr.mu);
         auto& st = mgr.by_device[dev_id];
@@ -914,8 +969,12 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
                     pb.total_elems = 0;
                     pb.total_bytes = 0;
                     bool ok = true;
-                    for (Var* v : pb.vars) {
-                        if (!v->is_finished() || v->flag(VarFlags::_execution_failed) || v->flag(VarFlags::_kept)
+                    for (size_t k = 0; k < pb.vars.size(); ++k) {
+                        Var* v = pb.vars[k];
+                        VarHolder* vh = pb.holders[k];
+                        if (!vh || vh->var != v || vh->view || vh->views != nullptr
+                                || v->holder != vh || vh->var_holder_next != vh || vh->var_holder_prev != vh
+                                || !v->is_finished() || v->flag(VarFlags::_execution_failed) || v->flag(VarFlags::_kept)
                                 || v->share_src || v->share_next || !v->_outputs.empty()
                                 || v->storage_offset_bytes != 0
                                 || !v->mem_ptr || !v->allocator || !v->allocator->is_cuda()
@@ -1019,6 +1078,7 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
     if (runtime_device_state().sync_run) {
         ACLCHECK(aclrtSynchronizeStream(aclstream));
     }
+    g_hccl_ddp_last_call_overlapped = can_overlap;
     return true;
 }
 

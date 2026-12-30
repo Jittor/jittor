@@ -1,6 +1,7 @@
 """Load the shared monorepo dev policy; compat wheels do not ship tests."""
 
 import importlib
+import importlib.machinery
 from pathlib import Path
 import sys
 
@@ -15,6 +16,27 @@ def pytest_addoption(parser, pluginmanager):
     name = "_helpers.pytest_policy"
     if not pluginmanager.hasplugin(name):
         pluginmanager.register(importlib.import_module(name), name)
+
+
+class _SourceStubs:
+    """Use in-tree sources for the packages deployed by default.
+
+    Adding the entire resource directory to sys.path would also expose
+    optional accelerators to importlib.util.find_spec at collection time.
+    """
+
+    def __init__(self, root, optional):
+        self.root = str(root)
+        self.packages = {
+            p.name
+            for p in root.iterdir()
+            if p.name not in optional and (p / "__init__.py").is_file()
+        }
+
+    def find_spec(self, fullname, path=None, target=None):
+        if path is None and fullname in self.packages:
+            return importlib.machinery.PathFinder.find_spec(fullname, [self.root], target)
+        return None
 
 
 def _torch_mode_is_active():
@@ -41,7 +63,7 @@ def pytest_configure(config):
 
     if not _torch_mode_is_active():
         return
-    from jittor.compat.shim.deploy import deploy
+    from jittor.compat.shim.deploy import OPTIONAL_STUBS, deploy
     from jittor.compat.shim.preflight import resources_root
     import jittor_utils
 
@@ -68,9 +90,9 @@ def pytest_configure(config):
     # from the copy: they are what is under test, and a test that asks where
     # `flash_attn` came from should be shown the source it is maintained in.
     # The copy is for children, which reach it through PYTHONPATH below.
-    stubs = os.fspath(resources_root() / "stubs")
-    if stubs not in _sys.path:
-        _sys.path.insert(0, stubs)
+    finder = _SourceStubs(resources_root() / "stubs", OPTIONAL_STUBS)
+    _sys.meta_path.insert(0, finder)
+    config.add_cleanup(lambda: _sys.meta_path.remove(finder))
     existing = os.environ.get("PYTHONPATH", "")
     parts = [part for part in existing.split(os.pathsep) if part]
     if target not in parts:

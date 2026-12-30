@@ -217,8 +217,11 @@ void LoopVarAnalyzePass::run() {
             if (!pm->oc->op_exist(o))
                 continue;
             int i_id = 0;
-            for (auto i : o->inputs()) {
+            for (auto& edge : o->_inputs) {
                 i_id ++;
+                if (edge.is_control())
+                    continue;
+                Var* i = edge.node->var();
                 auto fi_id = op->get_node_id(i);
                 if (op->vars.at(fi_id).type != 0)
                     continue;

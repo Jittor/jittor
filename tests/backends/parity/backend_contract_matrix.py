@@ -53,6 +53,8 @@ import platform
 
 import jittor as jt
 
+from backends.parity.cuda_contract_probes import CUDA_PROBES
+
 from jittor._runtime.backend_libraries import LIBRARY_NAMES, get_library
 
 
@@ -208,6 +210,12 @@ def _probe_array(jt_):
 
 def _probe_getitem(jt_):
     return jt_.array(_fixed((6, 5)))[1:5, 2:4].numpy()
+
+
+def _probe_strided_view(jt_):
+    # A transposed view of the odd columns exercises both offset and stride.
+    source = jt_.array(_fixed((4, 6)))
+    return source._strided_view([3, 4], [2, 6], 1).numpy()
 
 
 def _probe_setitem(jt_):
@@ -487,6 +495,26 @@ def _probe_cumsum(jt_):
     return jt_.cumsum(jt_.array(_fixed((4, 9))), dim=1).numpy()
 
 
+def _probe_scan(jt_):
+    # Exercise reverse and exclusive flags on a non-final axis.
+    x = jt_.array(_fixed((3, 7, 2)))
+    return jt_.associative_scan(x, dim=1, reverse=True, exclusive=True).numpy()
+
+
+def _probe_segmented(jt_):
+    # Empty and unequal-length segments share a packed leading dimension.
+    x = jt_.array(_fixed((7, 3)))
+    offsets = jt_.array([0, 2, 2, 6, 7], dtype="int32")
+    return jt_.segmented_sum(x, offsets).numpy()
+
+
+def _probe_tile_contraction(jt_):
+    x = jt_.array(_fixed((3, 5)))
+    weight = jt_.array(_fixed((4, 5), 1.))
+    bias = jt_.array(_fixed((4,), 2.))
+    return jt_.tiled_matmul(x, weight, bias=bias, trans_b=True).numpy()
+
+
 #: ``registry op name -> probe``.
 #:
 #: The keys are what ``backend_supported_ops`` returns. Where two backends give
@@ -494,6 +522,7 @@ def _probe_cumsum(jt_):
 #: that is how the ``argsort``/``cub_argsort`` pair becomes one comparable cell
 #: instead of two half-covered ones.
 PROBES = {
+    **CUDA_PROBES,
     "array": _probe_array,
     "arg_reduce": _probe_arg_reduce,
     "cub_arg_reduce": _probe_arg_reduce,
@@ -539,8 +568,12 @@ PROBES = {
     "reinterpret_view": _probe_reinterpret_view,
     "reshape": _probe_reshape,
     "safe_clip": _probe_safe_clip,
+    "scan": _probe_scan,
+    "segmented": _probe_segmented,
     "setitem": _probe_setitem,
+    "strided_view": _probe_strided_view,
     "tape": _probe_tape,
+    "tile_contraction": _probe_tile_contraction,
     "transpose": _probe_transpose,
     "cutt_transpose": _probe_transpose,
     "ternary": _probe_ternary,

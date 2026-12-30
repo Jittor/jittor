@@ -128,3 +128,38 @@ token.name = []
 assert dtypes.dtype_name(token) == "int16"
 """], env={"JITTOR_TORCH_SHIM": "1", "REAL_TORCH_SITE": ""}, merge_stderr=True)
     assert result.returncode == 0, result.stdout
+
+
+@pytest.mark.parametrize("owner", ["runtime", "acl"])
+def test_dispatch_observes_each_dtype_once(owner):
+    if owner == "runtime":
+        from jittor._runtime.dispatch import canonical_dtype_name
+    else:
+        from jittor.backends.acl.kernels.ops._code import canonical_dtype_name
+
+    class ChangingName:
+        def __init__(self):
+            self.names = iter(("dispatch_private_name", "torch.half"))
+
+        @property
+        def name(self):
+            return next(self.names)
+
+    # Fetching the key and the result separately can poison the next lookup
+    # for an unrelated object whose name happens to match the first read.
+    value = ChangingName()
+    assert canonical_dtype_name(value) == "dispatch_private_name"
+    assert canonical_dtype_name(value) == "float16"
+    assert canonical_dtype_name("dispatch_private_name") == "dispatch_private_name"
+    assert canonical_dtype_name("None") == "None"
+    assert canonical_dtype_name(None) is None
+
+
+def test_dispatch_reads_native_dtypes_without_materializing_tensors():
+    from jittor._runtime.dispatch import dispatch_context
+
+    with jt.flag_scope(use_cuda=0, lazy_execution=1, auto_flush_ops=0):
+        values = [jt.ones((3,), name) for name in ("float32", "int32", "bool")]
+        before = [v.location() for v in values]
+        assert dispatch_context(*values).dtypes == ("float32", "int32", "bool")
+        assert [v.location() for v in values] == before
