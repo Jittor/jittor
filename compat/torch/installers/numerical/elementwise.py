@@ -332,24 +332,22 @@ def log_softmax(input, dim=None, dtype=None, **kwargs):
 
 def relu(input, **kwargs):
     """Compute elementwise rectified linear activation."""
-    if not kwargs:
+    from . import jt
+    if not kwargs and (jt.flags.no_grad or not getattr(input, "requires_grad", False)):
         if not _CE_PROBED:
             _probe_cuda_eager()
         if _CE_UNARY is not None:
             res = _CE_UNARY(input, 16)
             if res is not None:
                 return res
-    from . import (
-        jt,
-    )
-    return jt.nn.relu(input)
+    from ..nn.functional import _api_F_relu
+    return _api_F_relu(input, inplace=False)
 
 
 def relu_(input):
     """In-place elementwise rectified linear activation matching ``torch.relu_``."""
-    from . import jt
-    from ..tensor.method_api import _ip
-    return _ip(input, jt.nn.relu(input))
+    from ..nn.functional import _api_F_relu
+    return _api_F_relu(input, inplace=True)
 
 
 def selu_(input):

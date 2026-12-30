@@ -7,7 +7,9 @@ import jittor as jt
 from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 from jittor._runtime.dispatch import optional_kernel
 
-from .fused_attention_f32_cuda import _view_root
+from jittor_core import NanoString
+
+_VIEW_PRODUCERS = frozenset(("getitem", "reshape", "transpose", "fuse_transpose"))
 
 
 _MERGE_ATTN_STATES_HEADER = r"""
@@ -126,18 +128,71 @@ def _contiguous_strides(shape):
     return tuple(strides)
 
 
+def _dtype_itemsize(dtype):
+    dsize = getattr(dtype, "dsize", None)
+    if callable(dsize):
+        return int(dsize())
+    itemsize = getattr(dtype, "itemsize", None)
+    if itemsize is not None:
+        return int(itemsize)
+    return int(NanoString(_jittor_dtype_name(dtype)).dsize())
+
+
+def _storage_view_root(tensor):
+    """Resolve the true inference storage carrier (immune to .data rebinding)."""
+    root = tensor
+    depth = 0
+    seen = None
+    while not root._storage_is_contiguous():
+        if depth >= 4:
+            if seen is None:
+                seen = set()
+            ptr = root.var_ptr
+            if ptr in seen:
+                return None
+            seen.add(ptr)
+        depth += 1
+        parent = root._storage_view_base_object()
+        if not isinstance(parent, jt.Var):
+            if root.is_finished or root._producer_name() not in _VIEW_PRODUCERS:
+                return None
+            inputs = root._inputs()
+            if not inputs or not isinstance(inputs[0], jt.Var):
+                return None
+            parent = inputs[0]
+        root = parent
+    a, b = root.dtype, tensor.dtype
+    if a != b and _jittor_dtype_name(a) != _jittor_dtype_name(b):
+        return None
+    if root.placement_backend != tensor.placement_backend:
+        return None
+    if root.device_id >= 0 and tensor.device_id >= 0 and root.device_id != tensor.device_id:
+        return None
+    return root
+
+
 def _strided_storage_layout(tensor):
     """Return ``(backing_var, strides, offset)`` for any non-negative strided view."""
     strides = tuple(int(s) for s in tensor._storage_strides())
     shape = tuple(int(s) for s in tensor.shape)
     if 0 in shape or len(strides) != len(shape) or min(strides) < 0:
         return None
-    root = _view_root(tensor, training=False)
+    root = _storage_view_root(tensor)
     if root is None:
         return None
     offset = int(tensor._storage_offset()) - int(root._storage_offset())
     end = offset + sum((n - 1) * s for n, s in zip(shape, strides))
     if offset < 0 or end >= int(root.numel()):
+        return None
+    if tensor.is_finished:
+        if not root.is_finished:
+            return None
+        root_addr = int(root._mem_ptr_now)
+        t_addr = int(tensor._mem_ptr_now)
+        elem_bytes = _dtype_itemsize(root.dtype)
+        if not root_addr or not t_addr or t_addr != root_addr + offset * elem_bytes:
+            return None
+    elif root.is_finished and tensor._storage_view_base_object() is None and tensor is not root:
         return None
     return root.detach(), strides, offset
 

@@ -6722,7 +6722,8 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                         && !kernel_op_registered("nn.relu")) {
                     auto* xh = GET_RAW_PTR(VarHolder, args[0]);
                     Var* xv = xh->var;
-                    if (xv->placement.explicit_backend
+                    if ((runtime_flag_no_grad() || xv->is_stop_grad())
+                            && xv->placement.explicit_backend
                             && (xv->placement.device.backend == BackendId::Cuda
                                 || xv->placement.device.backend == BackendId::Cpu)) {
                         if (xv->placement.device.backend == BackendId::Cuda

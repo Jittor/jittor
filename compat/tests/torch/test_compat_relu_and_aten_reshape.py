@@ -477,3 +477,169 @@ def test_aten_view_dtype_overload_and_overloads_list(device):
         torch.ops.aten.view.dtype(x, [2])
     with pytest.raises(RuntimeError):
         torch.ops.aten.view.default(x, torch.int32)
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("materialize", [False, True])
+@pytest.mark.parametrize("via_alias", [False, True])
+def test_f_relu_inplace_saved_output_mutation_guard(device, materialize, via_alias):
+    """P1-2: Mutating committed ReLU output (directly or via detached alias) must raise in backward."""
+    x = torch.tensor([-2.0, 3.0], requires_grad=True, device=device)
+    y = x * 1.0
+    if materialize:
+        y.sync()
+    alias = y.detach() if via_alias else y
+    ret = F.relu(y, inplace=True)
+    assert ret is y
+    alias.add_(1.0)
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        torch.autograd.grad(y.sum(), x)
+
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("materialize", [False, True])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_f_relu_double_backward_without_materialize_grads(device, materialize, inplace):
+    """P1-3: ReLU preserves a differentiable zero edge for default create_graph=True double backward."""
+    x = torch.tensor([-1.0, 0.0, 2.0], requires_grad=True, device=device)
+    z = x * 1.0
+    if materialize:
+        z.sync()
+    y = F.relu(z, inplace=inplace)
+    (g1,) = torch.autograd.grad(y.sum(), x, create_graph=True)
+    np.testing.assert_allclose(g1.detach().cpu().numpy(), [0.0, 0.0, 1.0], atol=0)
+    (g2,) = torch.autograd.grad(g1.sum(), x)
+    np.testing.assert_allclose(g2.cpu().numpy(), [0.0, 0.0, 0.0], atol=0)
+
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_f_relu_preserves_nan_signed_zero_and_infinities(device, dtype, inplace):
+    """P1-4: ReLU preserves NaN and -0.0 in forward and passes incoming grad at NaN in backward."""
+    vals = [float("nan"), float("-inf"), -2.0, -0.0, 0.0, 2.0, float("inf")]
+    go = torch.tensor([2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], dtype=dtype, device=device)
+
+    # Inference (no_grad) forward check
+    with torch.no_grad():
+        x_inf = torch.tensor(vals, dtype=dtype, device=device)
+        y_inf = F.relu(x_inf.clone(), inplace=inplace)
+        y_np = y_inf.float().cpu().numpy()
+        assert np.isnan(y_np[0])
+        np.testing.assert_allclose(y_np[1:], [0.0, 0.0, 0.0, 0.0, 2.0, float("inf")], atol=0)
+        assert bool(np.signbit(y_np[3])) is True
+
+    # Trainable forward + backward check
+    x = torch.tensor(vals, dtype=dtype, device=device, requires_grad=True)
+    z = x * 1.0
+    y = F.relu(z, inplace=inplace)
+    y_np = y.detach().float().cpu().numpy()
+    assert np.isnan(y_np[0])
+    np.testing.assert_allclose(y_np[1:], [0.0, 0.0, 0.0, 0.0, 2.0, float("inf")], atol=0)
+    (g,) = torch.autograd.grad(y, x, grad_outputs=go)
+    np.testing.assert_allclose(g.float().cpu().numpy(), [2.0, 0.0, 0.0, 0.0, 0.0, 7.0, 8.0], atol=0)
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_aten_view_packet_selects_dtype_overload_and_default_stays_strict(device):
+    """P2-1: torch.ops.aten.view(x, dtype) routes to .dtype while .default stays strict."""
+    x = torch.tensor([1.0, -2.5, 3.25, 0.0], dtype=torch.float32, device=device)
+    expected = x.view(torch.int32).cpu().numpy()
+    np.testing.assert_array_equal(torch.ops.aten.view(x, torch.int32).cpu().numpy(), expected)
+    np.testing.assert_array_equal(torch.ops.aten.view(self=x, dtype=torch.int32).cpu().numpy(), expected)
+    with pytest.raises(RuntimeError):
+        torch.ops.aten.view.default(x, torch.int32)
+
+
+def test_merge_attn_states_cuda_dot_data_replacement_reads_original_storage():
+    """P1-1: Replacing base.data on CUDA must not redirect merge_attn_states views to replacement storage."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    import jittor as jt
+
+    p_base = torch.arange(2 * 2 * 8, dtype=torch.float32, device="cuda").reshape(2, 2, 8) + 1.0
+    s_base = torch.arange(2 * 2 * 8, dtype=torch.float32, device="cuda").reshape(2, 2, 8) * 0.5 + 10.0
+    pl_base = torch.full((4, 4), 1.5, dtype=torch.float32, device="cuda")
+    sl_base = torch.full((4, 4), 2.5, dtype=torch.float32, device="cuda")
+
+    p_view = p_base[:, :, 1:5]
+    s_view = s_base[:, :, 2:6]
+    pl_view = pl_base[1:3, 1:3]
+    sl_view = sl_base[1:3, 1:3]
+
+    with torch.no_grad():
+        ref_out, ref_lse = jt.nn.merge_attn_states(
+            p_view.contiguous(), pl_view.contiguous(), s_view.contiguous(), sl_view.contiguous(),
+            return_lse=True,
+        )
+        ref_out_np = ref_out.float().cpu().numpy()
+        ref_lse_np = ref_lse.float().cpu().numpy()
+
+    # Replace .data on ALL FOUR base tensors with sentinel values (999.0 / -999.0)
+    p_base.data = torch.full_like(p_base, 999.0)
+    s_base.data = torch.full_like(s_base, -999.0)
+    pl_base.data = torch.full_like(pl_base, 50.0)
+    sl_base.data = torch.full_like(sl_base, -50.0)
+
+    with torch.no_grad():
+        got_out, got_lse = jt.nn.merge_attn_states(p_view, pl_view, s_view, sl_view, return_lse=True)
+    np.testing.assert_allclose(got_out.float().cpu().numpy(), ref_out_np, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(got_lse.float().cpu().numpy(), ref_lse_np, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("inplace", [False, True])
+def test_f_relu_discarded_trainable_forwards_have_no_ownership_cycle(device, inplace):
+    """R2-P1-1: Repeatedly discarding trainable F.relu outputs must not retain Vars, Ops, or _TorchReLU contexts."""
+    import gc
+    import weakref
+    import jittor as jt
+    from jittor.compat.torch.installers.nn.functional import _TorchReLU
+
+    # Warm up once and establish steady-state baseline
+    def _one_step():
+        x = torch.tensor([-2.0, 3.0], requires_grad=True, device=device)
+        y = x * 1.0
+        y.sync()
+        out = F.relu(y, inplace=inplace)
+        return out
+
+    _one_step()
+    gc.collect()
+    base_hold = jt.core.number_of_hold_vars()
+    base_lived_vars = jt.core.number_of_lived_vars()
+    base_lived_ops = jt.core.number_of_lived_ops()
+
+    ctx_refs = []
+    orig_init = _TorchReLU.__init__
+    def _track_init(self, *a, **kw):
+        orig_init(self, *a, **kw)
+        ctx_refs.append(weakref.ref(self))
+
+    _TorchReLU.__init__ = _track_init
+    try:
+        for _ in range(32):
+            _one_step()
+    finally:
+        _TorchReLU.__init__ = orig_init
+
+    gc.collect()
+    assert len(ctx_refs) >= 32
+    alive = sum(1 for r in ctx_refs if r() is not None)
+    assert alive == 0, f"{alive} _TorchReLU contexts leaked after gc.collect()"
+    assert jt.core.number_of_hold_vars() == base_hold
+    assert jt.core.number_of_lived_vars() == base_lived_vars
+    assert jt.core.number_of_lived_ops() == base_lived_ops
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_f_relu_deleted_output_holder_still_detects_alias_mutation(device):
+    """Cycle-free storage handle detects alias mutation even after the output VarHolder is dropped."""
+    x = torch.tensor([-2.0, 3.0], requires_grad=True, device=device)
+    y = x * 1.0
+    y.sync()
+    alias = y.detach()
+    loss = F.relu(y, inplace=True).sum()
+    del y
+    alias.add_(1.0)
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        torch.autograd.grad(loss, x)

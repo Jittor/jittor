@@ -209,6 +209,14 @@ class _AtenOpProxy:
         object.__setattr__(self, "__module__", "torch.ops.aten")
 
     def __call__(_proxy, *args, **kwargs):
+        if object.__getattribute__(_proxy, "_name") == "view":
+            from .types import dtype as _TorchDtype
+            if "dtype" in kwargs or (
+                len(args) == 2
+                and "size" not in kwargs
+                and isinstance(args[1], (_TorchDtype, jt.NanoString))
+            ):
+                return _proxy.__getattr__("dtype")(*args, **kwargs)
         return _proxy.__getattr__("default")(*args, **kwargs)
 
     def overloads(self):

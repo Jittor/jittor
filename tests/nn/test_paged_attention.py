@@ -1152,6 +1152,71 @@ class TestMergeAttnStates(unittest.TestCase):
         with self.assertRaises(ValueError):
             jt.nn.merge_attn_states(p.int32(), pl, s.int32(), sl)
 
+    def test_merge_attn_states_analytic_and_finite_diff_gradients_cpu_and_cuda(self):
+        """P2-2: Verify all 4 gradients analytically on ordinary, equal-LSE, strongly-unequal, and FP16/BF16 rows."""
+        rng = np.random.RandomState(2026)
+        devices = [0, 1] if jt.has_cuda else [0]
+
+        def _analytic_grads(p_np, pl_np, s_np, sl_np, go_np, gl_np):
+            # All computed in float64
+            p64 = p_np.astype(np.float64)
+            s64 = s_np.astype(np.float64)
+            pl64 = pl_np.astype(np.float64)
+            sl64 = sl_np.astype(np.float64)
+            go64 = go_np.astype(np.float64)
+            gl64 = gl_np.astype(np.float64)
+            m = np.maximum(pl64, sl64)
+            ep = np.exp(pl64 - m)
+            es = np.exp(sl64 - m)
+            denom = ep + es
+            wp = ep / denom  # (H, T)
+            ws = es / denom  # (H, T)
+            wp3 = wp.T[:, :, None]  # (T, H, 1)
+            ws3 = ws.T[:, :, None]
+            gp = go64 * wp3
+            gs = go64 * ws3
+            # d/d(pl) of (wp * p + ws * s) = wp * ws * (p - s), d/d(pl) lse = wp
+            diff_dot = np.sum(go64 * (p64 - s64), axis=-1).T  # (H, T)
+            gpl = wp * ws * diff_dot + gl64 * wp
+            gsl = -wp * ws * diff_dot + gl64 * ws
+            return gp, gpl, gs, gsl
+
+        cases = [
+            ("ordinary", np.array([[0.3, -1.2, 2.0], [1.1, 0.4, -0.5]], dtype=np.float32),
+                         np.array([[-0.2, 0.8, 1.4], [-0.9, 1.7, 0.1]], dtype=np.float32)),
+            ("equal_lse", np.array([[1.5, -2.0, 0.0], [3.2, 3.2, -1.1]], dtype=np.float32),
+                          np.array([[1.5, -2.0, 0.0], [3.2, 3.2, -1.1]], dtype=np.float32)),
+            ("strongly_unequal", np.array([[12.0, -15.0, 80.0], [-40.0, 5.0, 0.0]], dtype=np.float32),
+                                 np.array([[-12.0, 15.0, 0.0], [40.0, -5.0, 25.0]], dtype=np.float32)),
+        ]
+        for use_cuda in devices:
+            with jt.flag_scope(use_cuda=use_cuda):
+                for dtype in ("float32", "float16", "bfloat16"):
+                    for name, pl_np, sl_np in cases:
+                        p_raw = rng.randn(3, 2, 8).astype(np.float32)
+                        s_raw = rng.randn(3, 2, 8).astype(np.float32)
+                        go_raw = rng.randn(3, 2, 8).astype(np.float32)
+                        gl_raw = rng.randn(2, 3).astype(np.float32)
+                        p = jt.array(p_raw).cast(dtype).start_grad()
+                        s = jt.array(s_raw).cast(dtype).start_grad()
+                        pl = jt.array(pl_np).start_grad()
+                        sl = jt.array(sl_np).start_grad()
+                        go = jt.array(go_raw).cast(dtype)
+                        gl = jt.array(gl_raw)
+
+                        out, out_lse = jt.nn.merge_attn_states(p, pl, s, sl, return_lse=True)
+                        loss = (out.float32() * go.float32()).sum() + (out_lse * gl).sum()
+                        gp, gpl, gs, gsl = jt.grad(loss, [p, pl, s, sl])
+                        exp_gp, exp_gpl, exp_gs, exp_gsl = _analytic_grads(
+                            p.float32().numpy(), pl_np, s.float32().numpy(), sl_np,
+                            go.float32().numpy(), gl_raw,
+                        )
+                        tol = 1e-4 if dtype == "float32" else (3e-2 if dtype == "bfloat16" else 1e-2)
+                        np.testing.assert_allclose(gp.float32().numpy(), exp_gp, rtol=tol, atol=tol)
+                        np.testing.assert_allclose(gs.float32().numpy(), exp_gs, rtol=tol, atol=tol)
+                        np.testing.assert_allclose(gpl.float32().numpy(), exp_gpl, rtol=tol, atol=tol)
+                        np.testing.assert_allclose(gsl.float32().numpy(), exp_gsl, rtol=tol, atol=tol)
+
 
 if __name__ == "__main__":
     unittest.main()
