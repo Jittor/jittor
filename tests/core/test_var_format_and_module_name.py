@@ -39,5 +39,19 @@ class TestModuleName(unittest.TestCase):
         self.assertEqual(wrapper.__name__, "wrapper")
 
 
+    def test_native_named_children_deduplicates_shared_submodules(self):
+        lin = jt.nn.Linear(2, 2)
+        seq = jt.nn.Sequential(lin, lin)
+        self.assertEqual([n for n, _ in seq.named_children()], ["0"])
+
+        class Pair(jt.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = lin
+                self.b = lin
+
+        self.assertEqual([n for n, _ in Pair().named_children()], ["a"])
+
+
 if __name__ == "__main__":
     unittest.main()
