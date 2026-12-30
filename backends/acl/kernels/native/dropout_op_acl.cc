@@ -40,7 +40,7 @@ namespace jittor
     namespace
     {
         using LaunchDropoutFwdFn = void (*)(
-            void *, void *, void *,
+            void *, void *, void *, void *,
             uint64_t, uint64_t, uint64_t,
             float, float, uint32_t, uint32_t, void *);
         using LaunchDropoutBwdFn = void (*)(
@@ -57,7 +57,7 @@ namespace jittor
 using namespace AscendC;
 
 extern "C" __global__ __aicore__ void jt_dropout_fwd_kernel(
-    GM_ADDR x_ptr, GM_ADDR y_ptr, GM_ADDR mask_ptr,
+    GM_ADDR x_ptr, GM_ADDR y_ptr, GM_ADDR mask_ptr, GM_ADDR rng_state_ptr,
     uint64_t numel, uint64_t seed, uint64_t offset,
     float thresh, float scale, uint32_t dtype_code)
 {
@@ -76,7 +76,7 @@ extern "C" __global__ __aicore__ void jt_dropout_fwd_kernel(
     TQue<QuePosition::VECOUT, 2> q_out;
     TQue<QuePosition::VECOUT, 2> q_mask;
     TBuf<QuePosition::VECCALC> b_xf, b_yf, b_rf, b_s0, b_s1, b_s2, b_t, b_7fff;
-    TBuf<QuePosition::VECCALC> b_idx, b_h, b_tmp;
+    TBuf<QuePosition::VECCALC> b_idx, b_h, b_tmp, b_rng;
 
     const uint32_t elem_bytes = (dtype_code == 0u) ? 4u : 2u;
     pipe.InitBuffer(q_in, 2, TILE * elem_bytes);
@@ -95,6 +95,7 @@ extern "C" __global__ __aicore__ void jt_dropout_fwd_kernel(
     pipe.InitBuffer(b_idx, 256u * 4u);
     pipe.InitBuffer(b_h, 256u * 4u);
     pipe.InitBuffer(b_tmp, 256u * 4u);
+    pipe.InitBuffer(b_rng, 32u);
 
     LocalTensor<uint16_t> s[3] = {b_s0.Get<uint16_t>(), b_s1.Get<uint16_t>(), b_s2.Get<uint16_t>()};
     LocalTensor<int16_t> si[3] = {b_s0.Get<int16_t>(), b_s1.Get<int16_t>(), b_s2.Get<int16_t>()};
@@ -116,8 +117,26 @@ extern "C" __global__ __aicore__ void jt_dropout_fwd_kernel(
         LocalTensor<uint16_t> tu16 = b_tmp.Get<uint16_t>();
         CreateVecIndex(idx, static_cast<int32_t>(0), 256u);
         Duplicate(t, static_cast<uint16_t>(0u), 512u);
+        uint64_t eff_seed = seed;
+        uint64_t eff_offset = offset;
+        uint64_t omix = offset;
+        if (rng_state_ptr != nullptr) {
+            LocalTensor<int64_t> rs = b_rng.Get<int64_t>();
+            GlobalTensor<int64_t> grs;
+            grs.SetGlobalBuffer((__gm__ int64_t*)rng_state_ptr, 2u);
+            DataCopyExtParams sep{1, 16u, 0, 0, 0};
+            DataCopyPadExtParams<int64_t> spp{false, 0, 0, 0};
+            DataCopyPad(rs, grs, sep, spp);
+            event_t ev = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_S));
+            SetFlag<HardEvent::MTE2_S>(ev);
+            WaitFlag<HardEvent::MTE2_S>(ev);
+            eff_seed = static_cast<uint64_t>(rs.GetValue(0));
+            eff_offset = static_cast<uint64_t>(rs.GetValue(1)) + offset;
+            GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_S>(ev);
+            omix = eff_offset * 0x9e3779b97f4a7c15ull;
+        }
         const uint32_t sa = static_cast<uint32_t>(
-            seed ^ (seed >> 32) ^ offset ^ (offset >> 32)
+            eff_seed ^ (eff_seed >> 32) ^ omix ^ (omix >> 32)
             ^ (static_cast<uint64_t>(bid) * 0x9e3779b1ull) ^ 0x243f6a88u);
         for (uint32_t k = 0u; k < 3u; ++k) {
             const uint32_t sk = sa ^ (k * 0x85ebca6bu);
@@ -289,12 +308,12 @@ extern "C" __global__ __aicore__ void jt_dropout_fwd_kernel(
 }
 
 extern "C" void jt_dropout_fwd_launch(
-    void* x, void* y, void* mask,
+    void* x, void* y, void* mask, void* rng_state,
     uint64_t numel, uint64_t seed, uint64_t offset,
     float thresh, float scale, uint32_t dtype_code, uint32_t blocks, void* stream)
 {
     jt_dropout_fwd_kernel<<<blocks, nullptr, (aclrtStream)stream>>>(
-        (GM_ADDR)x, (GM_ADDR)y, (GM_ADDR)mask,
+        (GM_ADDR)x, (GM_ADDR)y, (GM_ADDR)mask, (GM_ADDR)rng_state,
         numel, seed, offset, thresh, scale, dtype_code);
 }
 )ASCENDC";
@@ -494,7 +513,7 @@ extern "C" void jt_dropout_bwd_launch(
                 if (std::strncmp(acl_soc_name(), "Ascend310P", 10) == 0)
                     return out;
                 void *f = acl_compile_ascendc_kernel(
-                    "jt_dropout_fwd_v8", ascendc_dropout_fwd_source(), "jt_dropout_fwd_launch");
+                    "jt_dropout_fwd_v10", ascendc_dropout_fwd_source(), "jt_dropout_fwd_launch");
                 void *b = acl_compile_ascendc_kernel(
                     "jt_dropout_bwd_v8", ascendc_dropout_bwd_source(), "jt_dropout_bwd_launch");
                 if (f && b)
@@ -524,10 +543,27 @@ extern "C" void jt_dropout_bwd_launch(
     void DropoutOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto attr = dynamic_cast<DropoutAttr *>(op_attr.get());
-        const auto rng = reserve_acl_random(
-            in_[0]->device_id, attr->train ? in_[0]->numel() : 0);
-        const int64 seed = rng.seed;
-        const int64 offset = rng.offset;
+        const bool has_live_rng = (in_.size() >= 2);
+        int64 seed = 0;
+        int64 offset = attr->offset;
+        if (has_live_rng)
+        {
+            USER_CHECK(in_[1] && in_[1]->mem_ptr != nullptr
+                       && in_[0]->allocator && in_[1]->allocator
+                       && in_[1]->dtype() == ns_int64 && in_[1]->numel() >= 2)
+                << "Dropout live-RNG state must be a materialized int64[>=2] tensor on the same ACL device";
+            const Device d0 = allocation_device(in_[0]->allocator);
+            const Device d1 = allocation_device(in_[1]->allocator);
+            USER_CHECK(d1.backend == BackendId::Acl && d0.backend == d1.backend && d0.index == d1.index)
+                << "Dropout live-RNG state must reside on the same ACL device as the input tensor";
+        }
+        else
+        {
+            const auto rng = reserve_acl_random(
+                in_[0]->device_id, attr->train ? in_[0]->numel() : 0);
+            seed = rng.seed;
+            offset = rng.offset;
+        }
         const bool is_310p = std::strncmp(acl_soc_name(), "Ascend310P", 10) == 0;
         const auto in_dtype = get_dtype(in_[0]->dtype());
         const int dtype_code = dropout_dtype_code(in_dtype);
@@ -545,12 +581,17 @@ extern "C" void jt_dropout_bwd_launch(
                 const uint32_t blocks = static_cast<uint32_t>(std::min<uint64_t>(total_tiles, max_blocks));
                 const float thresh = static_cast<float>(attr->p * 32768.0);
                 const float scale = static_cast<float>(1.0 / (1.0 - attr->p));
+                void *rng_ptr = has_live_rng ? in_[1]->mem_ptr : nullptr;
                 ak.fwd(
-                    in_[0]->mem_ptr, out_[0]->mem_ptr, out_[1]->mem_ptr,
+                    in_[0]->mem_ptr, out_[0]->mem_ptr, out_[1]->mem_ptr, rng_ptr,
                     numel, static_cast<uint64_t>(seed), static_cast<uint64_t>(offset),
                     thresh, scale, static_cast<uint32_t>(dtype_code), blocks, aclstream);
                 acl_ascendc_maybe_sync();
                 return;
+            }
+            if (has_live_rng)
+            {
+                LOGf << "Dropout live-RNG graph mode requires AscendC dropout kernel";
             }
             aclIntArray *shape_arr = aclCreateIntArray(
                 inputShapes[0].data(), inputShapes[0].size());

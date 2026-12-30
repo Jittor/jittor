@@ -371,6 +371,13 @@ void* compute_stream(int device) {
 // launching operator by operator, as it did before.
 std::atomic<int> live_graphs{0};
 std::atomic<int> capturing_graphs{0};
+constexpr int kMaxCaptureDevices = 64;
+std::atomic<void*> capturing_stream_by_device[kMaxCaptureDevices];
+
+bool is_stream_capturing(int device, void* stream_handle) {
+    if (device < 0 || device >= kMaxCaptureDevices || !stream_handle) return false;
+    return capturing_stream_by_device[device].load(std::memory_order_acquire) == stream_handle;
+}
 
 // The last graph gone: what was kept for the recordings can go too.
 void graph_gone() {
@@ -383,8 +390,10 @@ void graph_gone() {
 
 bool graph_capture_begin(int device) {
     bool started = false;
+    void* cap_stream = nullptr;
     on_device(device, [&] {
-        auto stream = static_cast<aclrtStream>(compute_stream(device));
+        cap_stream = compute_stream(device);
+        auto stream = static_cast<aclrtStream>(cap_stream);
         const aclError status = aclmdlRICaptureBegin(stream, ACL_MODEL_RI_CAPTURE_MODE_RELAXED);
         if (status != ACL_SUCCESS) {
             LOGvv << "ACL graph capture could not start:" << acl_error_to_string(status);
@@ -395,6 +404,8 @@ bool graph_capture_begin(int device) {
     // Counted from the start of the recording: what the recording reads has
     // to be kept from then on.
     if (started) {
+        if (device >= 0 && device < kMaxCaptureDevices)
+            capturing_stream_by_device[device].store(cap_stream, std::memory_order_release);
         live_graphs.fetch_add(1, std::memory_order_acq_rel);
         capturing_graphs.fetch_add(1, std::memory_order_acq_rel);
     }
@@ -412,6 +423,8 @@ void* graph_capture_end(int device) {
             model = nullptr;
         }
     });
+    if (device >= 0 && device < kMaxCaptureDevices)
+        capturing_stream_by_device[device].store(nullptr, std::memory_order_release);
     int cur_cap = capturing_graphs.load(std::memory_order_acquire);
     while (cur_cap > 0 && !capturing_graphs.compare_exchange_weak(
             cur_cap, cur_cap - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {}
@@ -661,8 +674,12 @@ void copy(void* destination, Device destination_device, const void* source,
         ? destination_device.index : source_device.index;
     BackendStream stream{{BackendId::Acl, device}, compute_stream(device)};
     copy_async(destination, destination_device, source, source_device, size, stream);
+    const bool capturing_h2d = ordered
+        && source_device.backend == BackendId::Cpu
+        && destination_device.backend == BackendId::Acl
+        && is_stream_capturing(device, stream.handle);
     if (!ordered || destination_device.backend == BackendId::Cpu
-                 || source_device.backend == BackendId::Cpu)
+                 || (source_device.backend == BackendId::Cpu && !capturing_h2d))
         synchronize_stream(stream);
 }
 

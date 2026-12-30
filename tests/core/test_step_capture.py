@@ -1020,6 +1020,91 @@ class TestStepCapture(unittest.TestCase):
         self.assertEqual(captured.stats["captured"], 1)
         self.assertEqual(captured.stats["replayed"], 2)
 
+    def test_live_rng_slot_and_exact_refusal(self):
+        # Backend-agnostic CPU test for step_capture.can_use_live_rng / live_rng_slot:
+        # outside capture returns False/None; inside capture returns stop_grad int64[2]
+        # with incrementing draw slots and unique seeds across sequential captures;
+        # exact_random=True refuses live RNG.
+        self.assertFalse(step_capture.can_use_live_rng())
+        self.assertIsNone(step_capture.live_rng_slot())
+
+        seen_seeds = []
+        for _ in range(2):
+            captured_calls = [0]
+            slot_states = []
+
+            def step(x):
+                if step_capture.active():
+                    captured_calls[0] += 1
+                    self.assertTrue(step_capture.can_use_live_rng())
+                    s0 = step_capture.live_rng_slot()
+                    s1 = step_capture.live_rng_slot()
+                    self.assertIsNotNone(s0)
+                    self.assertIsNotNone(s1)
+                    self.assertIs(s0[0], s1[0])
+                    self.assertTrue(s0[0].is_stop_grad())
+                    self.assertEqual((s0[1], s1[1]), (0, 1))
+                    slot_states.append(s0[0])
+                    return x + s0[0].float32().sum() * 0.0
+                self.assertFalse(step_capture.can_use_live_rng())
+                self.assertIsNone(step_capture.live_rng_slot())
+                return x * 1.0
+
+            x = jt.ones((4,), dtype="float32").sync()
+            cap = step_capture.StepCapture(step, record=False)
+            try:
+                _ = cap(x)  # eager
+                _ = cap(x)  # capture
+                _ = cap(x)  # replay 1
+                self.assertEqual(captured_calls[0], 1)
+                self.assertEqual(cap.stats["captured"], 1)
+                self.assertEqual(cap.stats["replayed"], 1)
+                st = slot_states[0].numpy()
+                seen_seeds.append(int(st[0]))
+                self.assertEqual(int(st[1]), 2)
+            finally:
+                cap.invalidate()
+        self.assertNotEqual(seen_seeds[0], seen_seeds[1])
+
+        # Verify large 64-bit seeds do not overflow signed int64 when creating _StepRandom.
+        from unittest import mock
+        with mock.patch.object(jt, "get_seed", return_value=(1 << 62) + 12345):
+            big_slots = []
+
+            def big_step(x):
+                if step_capture.active():
+                    s = step_capture.live_rng_slot()
+                    self.assertIsNotNone(s)
+                    big_slots.append(s[0])
+                    return x + s[0].float32().sum() * 0.0
+                return x * 1.0
+
+            x_big = jt.ones((4,), dtype="float32").sync()
+            cap_big = step_capture.StepCapture(big_step, record=False)
+            try:
+                _ = cap_big(x_big)
+                _ = cap_big(x_big)
+                _ = cap_big(x_big)
+                self.assertEqual(len(big_slots), 1)
+                self.assertEqual(int(big_slots[0].numpy()[1]), 1)
+            finally:
+                cap_big.invalidate()
+
+        exact_seen = []
+
+        def exact_step(x):
+            exact_seen.append((step_capture.can_use_live_rng(), step_capture.live_rng_slot()))
+            return x * 2.0
+
+        cap_ex = step_capture.StepCapture(exact_step, record=False, exact_random=True)
+        try:
+            x = jt.ones((4,), dtype="float32").sync()
+            _ = cap_ex(x)
+            _ = cap_ex(x)
+            self.assertEqual(exact_seen[-1], (False, None))
+        finally:
+            cap_ex.invalidate()
+
 @unittest.skipIf(not _test_capability.check_accelerator("cuda", backend=jt).enabled,
                  "no usable CUDA in this build")
 @_test_preserve_policy(jt, "keep_graph", "auto_graph_replay", "auto_flush_ops",

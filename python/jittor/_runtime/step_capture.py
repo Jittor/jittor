@@ -741,7 +741,7 @@ class _StepRandom:
 
     def slot(self):
         if self.state is None:
-            self.state = live_array([self._seed, 0], self._advance, "int64")
+            self.state = live_array([self._seed, 0], self._advance, "int64").stop_grad()
         draw = self.draws
         self.draws += 1
         return draw
@@ -817,6 +817,35 @@ def random_keep(shape, p):
         if (n) jt_step_capture_keep<<<((n + 3) / 4 + 255) / 256, 256>>>(
             out0_p, n, (const long long*)in0_p, (long long)data["draw"], (float)data["p"]);
         """).stop_grad()
+
+
+_RNG_CAPTURE_SEQ = 0
+
+
+def can_use_live_rng():
+    """Whether an active step capture permits live device RNG draws."""
+    cap = _ACTIVE
+    return cap is not None and not _exact_refuses(cap)
+
+
+def live_rng_slot():
+    """Return ``(state_var, draw_slot)`` for an active step capture, or None.
+
+    Accelerator backends with their own device RNG kernel (such as Ascend ACL
+    dropout) can read ``[seed, base]`` from the same live ``int64[2]`` array
+    that ``_StepRandom`` advances before every replay, so recorded device graphs
+    produce independent draws on each step without depending on the host RNG.
+    """
+    global _RNG_CAPTURE_SEQ
+    cap = _ACTIVE
+    if cap is None or _exact_refuses(cap):
+        return None
+    if cap.random is None:
+        _RNG_CAPTURE_SEQ += 1
+        seed = ((int(jt.get_seed()) * 1000003 + _RNG_CAPTURE_SEQ) & 0x7fffffffffffffff)
+        cap.random = _StepRandom(seed)
+    draw = cap.random.slot()
+    return cap.random.state, draw
 
 
 def _exact_refuses(cap):
