@@ -14,6 +14,7 @@ falling back to batched or per-request portable implementations otherwise.
 """
 
 import math
+import numpy as np
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._core.var import device_scope_like as _device_scope_like
@@ -78,12 +79,46 @@ def _masked_weighted_v(weights, values, allow):
     return parts[0] if len(parts) == 1 else jt.concat(parts, dim=-2)
 
 
-def _host_lengths(value):
-    """A tensor of lengths as python ints, or the list it already is."""
-    try:
+def _masked_qk_scores(queries, keys, allow, scale):
+    """Compute ``(queries @ keys^T) * scale`` masking disallowed ``(q, k)`` keys before multiply.
+
+    Prevents ``0 * NaN`` / ``0 * Inf`` from causal-masked future or invalid-block
+    keys from poisoning ``dQ`` during portable autograd while chunking over the
+    query axis to keep temporary memory bounded.
+    """
+    span_q = int(queries.shape[-2])
+    zero = jt.zeros((1,) * (keys.ndim + 1), dtype="float32").stop_grad()
+    k_exp = keys.unsqueeze(-3)  # [..., 1, span_k, head_dim]
+    q_chunk = 32
+    parts = []
+    for qb0 in range(0, span_q, q_chunk):
+        qb1 = min(span_q, qb0 + q_chunk)
+        q_sub = queries[..., qb0:qb1, :].unsqueeze(-2)
+        a_sub = allow[..., qb0:qb1, :].unsqueeze(-1)
+        k_safe = jt.where(a_sub, k_exp, zero)
+        parts.append((q_sub * k_safe).sum(dim=-1) * scale)
+    return parts[0] if len(parts) == 1 else jt.concat(parts, dim=-2)
+
+
+def _strict_int(v, name="metadata"):
+    """Convert an exact integer scalar to Python int; reject bool and non-integral floats."""
+    if isinstance(v, (bool, np.bool_)):
+        raise TypeError("%s entries must be integers, not bool" % name)
+    if isinstance(v, (int, np.integer)):
+        return int(v)
+    raise TypeError("%s entries must be integers, got %s (%r)" % (name, type(v).__name__, v))
+
+
+def _host_lengths(value, name="lengths"):
+    """Materialize a 1D integer tensor or host iterable into a validated list[int]."""
+    if isinstance(value, jt.Var):
+        _validate_int_1d(value, name)
         return [int(v) for v in value.numpy().tolist()]
-    except AttributeError:
-        return [int(v) for v in value]
+    if isinstance(value, np.ndarray):
+        if value.ndim != 1 or not np.issubdtype(value.dtype, np.integer):
+            raise ValueError("%s must be a 1D integer array" % name)
+        return [int(v) for v in value.tolist()]
+    return [_strict_int(v, name) for v in value]
 
 
 def _resolve_kv_layout(kv_cache, layout, *, num_kv_heads=None,
@@ -212,7 +247,7 @@ def reshape_and_cache(key, value, kv_cache, slot_mapping, slots=None, layout="au
         if isinstance(slot_mapping, jt.Var):
             _validate_int_1d(slot_mapping, "slot_mapping", expected_len=num_tokens)
         else:
-            sm_list = _host_lengths(slot_mapping)
+            sm_list = _host_lengths(slot_mapping, "slot_mapping")
             if len(sm_list) != num_tokens:
                 raise ValueError("slot_mapping length (%d) must match num_tokens (%d)" % (len(sm_list), num_tokens))
             if slots is None:
@@ -220,28 +255,34 @@ def reshape_and_cache(key, value, kv_cache, slot_mapping, slots=None, layout="au
     elif slots is None:
         raise ValueError("either slot_mapping or slots must be provided")
     if slots is not None:
-        slots = [int(v) for v in slots]
+        slots = _host_lengths(slots, "slots")
         if len(slots) != num_tokens:
             raise ValueError("slots length (%d) must match num_tokens (%d)" % (len(slots), num_tokens))
     if num_tokens == 0 or num_blocks == 0:
         return kv_cache
 
+    cache_trainable = bool(kv_cache.requires_grad)
     if isinstance(slot_mapping, jt.Var):
         if resolved == "5d":
             if _reshape_and_cache_cuda(key, value, kv_cache, slot_mapping) is not None:
+                if cache_trainable and kv_cache.is_stop_grad():
+                    kv_cache.start_grad()
                 return kv_cache
             if _reshape_and_cache_acl(
                     key, value, kv_cache, slot_mapping, slots=slots) is not None:
+                if cache_trainable and kv_cache.is_stop_grad():
+                    kv_cache.start_grad()
                 return kv_cache
         else:
             if _reshape_and_cache_cuda(
                     key, value, kv_cache, slot_mapping, resolved) is not None:
+                if cache_trainable and kv_cache.is_stop_grad():
+                    kv_cache.start_grad()
                 return kv_cache
 
     slot_capacity = num_blocks * block_size
     if slots is None:
-        slots = _host_lengths(slot_mapping)
-    cache_trainable = bool(kv_cache.requires_grad)
+        slots = _host_lengths(slot_mapping, "slot_mapping")
     with _device_scope_like(kv_cache, prefer_reference=True), jt.flag_scope(amp_reg=0), jt.no_grad():
         # Snapshot inputs before mutating kv_cache so slot swaps within the
         # same cache storage cannot overwrite unread source slots.
@@ -366,20 +407,29 @@ def paged_attention(query, kv_cache, cu_seqlens_q, seq_lens, block_table,
         raise ValueError("block_table must be a 2D int32/int64 tensor")
     table_rows, max_blocks = int(block_table.shape[0]), int(block_table.shape[1])
 
+    keep_graph_mode = int(getattr(jt.flags, "keep_graph", 0))
     if key_lengths is not None:
-        host_key_lengths = [int(v) for v in key_lengths]
+        host_key_lengths = _host_lengths(key_lengths, "key_lengths")
         seq_len_count = len(host_key_lengths)
+        if isinstance(seq_lens, jt.Var):
+            _validate_int_1d(seq_lens, "seq_lens", expected_len=seq_len_count)
+            if keep_graph_mode != 2 and _host_lengths(seq_lens, "seq_lens") != host_key_lengths:
+                raise ValueError("seq_lens tensor and key_lengths disagree")
     else:
         host_key_lengths = None
         if isinstance(seq_lens, jt.Var):
             seq_len_count = _validate_int_1d(seq_lens, "seq_lens")
         else:
-            host_key_lengths = _host_lengths(seq_lens)
+            host_key_lengths = _host_lengths(seq_lens, "seq_lens")
             seq_len_count = len(host_key_lengths)
 
     if query_lengths is not None:
-        host_starts = [int(v) for v in query_lengths]
+        host_starts = _host_lengths(query_lengths, "query_lengths")
         _validate_cu_seqlens_host(host_starts, total_tokens, seq_len_count, table_rows)
+        if isinstance(cu_seqlens_q, jt.Var):
+            _validate_int_1d(cu_seqlens_q, "cu_seqlens_q", expected_len=len(host_starts))
+            if keep_graph_mode != 2 and _host_lengths(cu_seqlens_q, "cu_seqlens_q") != host_starts:
+                raise ValueError("cu_seqlens_q tensor and query_lengths disagree")
     elif cu_seqlens_q is None:
         host_starts = list(range(total_tokens + 1))
         if seq_len_count < total_tokens or table_rows < total_tokens:
@@ -394,8 +444,11 @@ def paged_attention(query, kv_cache, cu_seqlens_q, seq_lens, block_table,
                 raise ValueError(
                     "seq_lens and block_table must have >= %d rows for cu_seqlens_q" % (cu_n - 1)
                 )
+            if total_tokens == 0 and keep_graph_mode != 2:
+                host_starts = _host_lengths(cu_seqlens_q, "cu_seqlens_q")
+                _validate_cu_seqlens_host(host_starts, total_tokens, seq_len_count, table_rows)
         else:
-            host_starts = _host_lengths(cu_seqlens_q)
+            host_starts = _host_lengths(cu_seqlens_q, "cu_seqlens_q")
             _validate_cu_seqlens_host(host_starts, total_tokens, seq_len_count, table_rows)
 
     if total_tokens == 0:
@@ -426,16 +479,18 @@ def paged_attention(query, kv_cache, cu_seqlens_q, seq_lens, block_table,
             if resolved == "5d":
                 from jittor.backends.acl.kernels.kv_cache import _paged_attention_decode_acl
                 decoded = _paged_attention_decode_acl(
-                    query, kv_cache, block_table, scale, key_lengths=key_lengths
+                    query, kv_cache, block_table, scale, key_lengths=host_key_lengths
                 )
                 if decoded is not None:
                     return decoded
         elif (resolved == "5d" and query_lengths is None
               and total_tokens == requests_hint
               and isinstance(cu_seqlens_q, jt.Var)):
-            # Preserve _paged_attention_decode_cuda entry point & zero host sync
-            # for 5D callers passing cu_seqlens_q=[0, 1, ..., R], while forwarding
-            # cu_seqlens_q to the GPU kernel so ragged [0, 0, 2] stays exact.
+            # Preserve _paged_attention_decode_cuda entry point for 5D callers
+            # passing cu_seqlens_q, forwarding cu_seqlens_q to the GPU prefill
+            # kernel so ragged offsets stay exact. Eager calls validate
+            # cu_seqlens_q via err_flag (host sync); keep_graph=2 skips host
+            # sync and guards against OOB reads directly inside the kernel.
             decoded = _paged_attention_decode_cuda(
                 query, kv_cache, seq_lens, block_table, scale, resolved, cu_seqlens_q
             )
@@ -501,11 +556,9 @@ def paged_attention(query, kv_cache, cu_seqlens_q, seq_lens, block_table,
             )
             keys, values = keys.float32(), values.float32()
             if valid_pos is not None:
-                values = jt.where(
-                    valid_pos.reshape((requests, span_k, 1, 1)),
-                    values,
-                    jt.zeros_like(values),
-                )
+                vp_mask = valid_pos.reshape((requests, span_k, 1, 1))
+                keys = jt.where(vp_mask, keys, jt.zeros_like(keys))
+                values = jt.where(vp_mask, values, jt.zeros_like(values))
             if repeats > 1:
                 keys = _repeat_interleave_dim(keys, 2, repeats, allow_acl=allow_acl)
                 values = _repeat_interleave_dim(values, 2, repeats, allow_acl=allow_acl)
@@ -514,10 +567,22 @@ def paged_attention(query, kv_cache, cu_seqlens_q, seq_lens, block_table,
             ).transpose(1, 2)
             keys = keys.transpose(1, 2)
             values = values.transpose(1, 2)
-            scores = jt.matmul(queries, keys.transpose(2, 3)) * scale
+            allow = None
             if valid_pos is None:
                 if causal:
                     allow = (_causal_mask(span_q, span_k) == 0).reshape((1, 1, span_q, span_k))
+            else:
+                allow = valid_pos.reshape((requests, 1, 1, span_k))
+                if causal:
+                    allow = jt.logical_and(allow, _causal_mask(span_q, span_k) == 0)
+                else:
+                    allow = allow.broadcast((requests, 1, span_q, span_k))
+            if allow is not None and not jt.flags.no_grad:
+                scores = _masked_qk_scores(queries, keys, allow, scale)
+            else:
+                scores = jt.matmul(queries, keys.transpose(2, 3)) * scale
+            if valid_pos is None:
+                if causal:
                     scores = jt.where(allow, scores, jt.full_like(scores, -float("inf")))
                     weights = jt.nn.softmax(scores, dim=-1)
                     packed = _masked_weighted_v(weights, values, allow)
@@ -525,11 +590,6 @@ def paged_attention(query, kv_cache, cu_seqlens_q, seq_lens, block_table,
                     weights = jt.nn.softmax(scores, dim=-1)
                     packed = jt.matmul(weights, values)
             else:
-                allow = valid_pos.reshape((requests, 1, 1, span_k))
-                if causal:
-                    allow = jt.logical_and(allow, _causal_mask(span_q, span_k) == 0)
-                else:
-                    allow = allow.broadcast((requests, 1, span_q, span_k))
                 has_any = allow.cast("float32").sum(dim=-1, keepdims=True) > 0
                 masked_scores = jt.where(allow, scores, jt.full_like(scores, -float("inf")))
                 safe_scores = jt.where(has_any, masked_scores, jt.zeros_like(scores))
@@ -575,20 +635,16 @@ def paged_attention(query, kv_cache, cu_seqlens_q, seq_lens, block_table,
                     continue
             keys, values = keys.float32(), values.float32()
             if valid_pos is not None:
-                # Zero invalid block values before matmul so NaN in substituted block 0
-                # can never leak through 0 * NaN.
-                values = jt.where(
-                    valid_pos.reshape((span_k, 1, 1)),
-                    values,
-                    jt.zeros_like(values),
-                )
+                # Zero invalid block keys and values before matmul so NaN in substituted
+                # block 0 can never leak through 0 * NaN in forward or backward.
+                vp_mask = valid_pos.reshape((span_k, 1, 1))
+                keys = jt.where(vp_mask, keys, jt.zeros_like(keys))
+                values = jt.where(vp_mask, values, jt.zeros_like(values))
             if repeats > 1:
                 keys = _repeat_interleave_dim(keys, 1, repeats, allow_acl=allow_acl)
                 values = _repeat_interleave_dim(values, 1, repeats, allow_acl=allow_acl)
             queries = query_tokens.transpose(0, 1)
-            scores = jt.matmul(
-                queries, keys.transpose(0, 1).transpose(1, 2)
-            ) * scale
+            keys_h = keys.transpose(0, 1)
             allow = None
             if valid_pos is None:
                 if causal:
@@ -596,13 +652,6 @@ def paged_attention(query, kv_cache, cu_seqlens_q, seq_lens, block_table,
                     rows_idx = jt.arange(span_q).reshape((1, span_q, 1))
                     cols_idx = jt.arange(span_k).reshape((1, 1, span_k))
                     allow = cols_idx <= (rows_idx + offset)
-                    has_any = allow.cast("float32").sum(dim=-1, keepdims=True) > 0
-                    masked_scores = jt.where(allow, scores, jt.full_like(scores, -float("inf")))
-                    safe_scores = jt.where(has_any, masked_scores, jt.zeros_like(scores))
-                    weights = jt.nn.softmax(safe_scores, dim=-1)
-                    weights = jt.where(allow, weights, jt.zeros_like(weights))
-                else:
-                    weights = jt.nn.softmax(scores, dim=-1)
             else:
                 valid_col = valid_pos.reshape((1, 1, span_k))
                 if causal:
@@ -612,11 +661,18 @@ def paged_attention(query, kv_cache, cu_seqlens_q, seq_lens, block_table,
                     allow = jt.logical_and(valid_col, cols_idx <= (rows_idx + offset))
                 else:
                     allow = valid_col.broadcast((1, span_q, span_k))
+            if allow is not None and not jt.flags.no_grad:
+                scores = _masked_qk_scores(queries, keys_h, allow, scale)
+            else:
+                scores = jt.matmul(queries, keys_h.transpose(1, 2)) * scale
+            if allow is not None:
                 has_any = allow.cast("float32").sum(dim=-1, keepdims=True) > 0
                 masked_scores = jt.where(allow, scores, jt.full_like(scores, -float("inf")))
                 safe_scores = jt.where(has_any, masked_scores, jt.zeros_like(scores))
                 weights = jt.nn.softmax(safe_scores, dim=-1)
                 weights = jt.where(allow, weights, jt.zeros_like(weights))
+            else:
+                weights = jt.nn.softmax(scores, dim=-1)
             values_h = values.transpose(0, 1)
             if allow is not None:
                 packed = _masked_weighted_v(weights, values_h, allow)
@@ -678,12 +734,14 @@ def paged_attention_with_kv_update(query, key, value, kv_cache, block_table,
     if isinstance(seq_lens, jt.Var):
         _validate_int_1d(seq_lens, "seq_lens", min_len=requests)
     else:
-        if len(_host_lengths(seq_lens)) < requests:
+        seq_lens = _host_lengths(seq_lens, "seq_lens")
+        if len(seq_lens) < requests:
             raise ValueError("seq_lens length must be >= requests (%d)" % requests)
     if isinstance(slot_mapping, jt.Var):
         _validate_int_1d(slot_mapping, "slot_mapping", expected_len=requests)
     else:
-        if len(_host_lengths(slot_mapping)) != requests:
+        slot_mapping = _host_lengths(slot_mapping, "slot_mapping")
+        if len(slot_mapping) != requests:
             raise ValueError("slot_mapping length must match requests (%d)" % requests)
 
     if requests == 0:

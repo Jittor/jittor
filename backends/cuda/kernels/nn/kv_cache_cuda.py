@@ -67,25 +67,20 @@ __device__ __forceinline__ bool block_is_slot_winner(
         const unsigned long long* __restrict__ bucket_max_tok_p1,
         int64_t tok,
         int64_t slot,
-        int64_t bucket_len,
-        int* s_superseded) {
+        int64_t bucket_len) {
     const unsigned long long hi_p1 = bucket_max_tok_p1[slot % bucket_len];
     if (hi_p1 == static_cast<unsigned long long>(tok + 1)) return true;
     if (hi_p1 < static_cast<unsigned long long>(tok + 1)) return false;
     const int64_t hi_tok = static_cast<int64_t>(hi_p1 - 1ULL);
-    if (threadIdx.x == 0) *s_superseded = 0;
-    __syncthreads();
+    int found = 0;
     for (int64_t j = tok + 1 + static_cast<int64_t>(threadIdx.x);
          j <= hi_tok; j += static_cast<int64_t>(blockDim.x)) {
         if (static_cast<int64_t>(slots[j]) == slot) {
-            *s_superseded = 1;
+            found = 1;
             break;
         }
     }
-    __syncthreads();
-    const bool ok = (*s_superseded == 0);
-    __syncthreads();
-    return ok;
+    return __syncthreads_or(found) == 0;
 }
 
 template <typename CuT>
@@ -492,7 +487,6 @@ def _scatter_4d_source(layout, kv_heads, head_dim, block_size, dtype):
                 int64_t num_tokens,
                 int64_t slot_capacity,
                 int64_t bucket_len) {
-            __shared__ int s_superseded;
             constexpr int64_t KV_HEADS = %(kv_heads)d;
             constexpr int64_t HEAD_DIM = %(head_dim)d;
             constexpr int64_t BLOCK_SIZE = %(block_size)d;
@@ -504,7 +498,7 @@ def _scatter_4d_source(layout, kv_heads, head_dim, block_size, dtype):
                 const int64_t slot = static_cast<int64_t>(slots[token]);
                 if (slot < 0 || slot >= slot_capacity) continue;
                 if (!jt_kv_cache::block_is_slot_winner(
-                        slots, bucket_max_tok_p1, token, slot, bucket_len, &s_superseded)) {
+                        slots, bucket_max_tok_p1, token, slot, bucket_len)) {
                     continue;
                 }
                 const int64_t block = slot / BLOCK_SIZE;
@@ -791,129 +785,153 @@ def _decode_source(layout, query_heads, kv_heads, head_dim, block_size, dtype, s
     __global__ static void paged_attention_decode_%(layout)s(
             const in0_type* __restrict__ query, const in1_type* __restrict__ cache,
             const in2_type* __restrict__ seq_lens, const in3_type* __restrict__ block_table,
-            out0_type* __restrict__ output, int requests, int max_blocks, int64_t num_blocks) {
+            out0_type* __restrict__ output, int64_t requests, int64_t max_blocks, int64_t num_blocks) {
         constexpr int HEAD_DIM = %(head_dim)d;
         constexpr int ELEMS = (HEAD_DIM + 31) / 32;
         constexpr int NUM_WARPS = 8;
         constexpr int64_t BLOCK_SIZE = %(block_size)d;
         constexpr int64_t KV_HEADS = %(kv_heads)d;
-        int request = blockIdx.x / %(query_heads)d;
-        if (request >= requests) return;
-        int kv_head = (blockIdx.x %% %(query_heads)d) / %(head_repeat)d;
-        int tid = threadIdx.x;
-        int lane = tid & 31;
-        int warp = tid >> 5;
-        int64_t raw_len = static_cast<int64_t>(seq_lens[request]);
-        int64_t max_cap = static_cast<int64_t>(max_blocks) * BLOCK_SIZE;
-        int64_t seq_len = raw_len < max_cap ? raw_len : max_cap;
-        int64_t query_base = (int64_t)blockIdx.x * HEAD_DIM;
-        const in3_type* row = block_table + (int64_t)request * max_blocks;
-        if (seq_len <= 0) {
-            if (tid < HEAD_DIM) output[query_base + tid] = out0_type(0.0f);
-            return;
-        }
-        if (seq_len == 1) {
-            if (tid < HEAD_DIM) {
-                int64_t block = static_cast<int64_t>(row[0]);
-                if (block >= 0 && block < num_blocks) {
-                    int64_t offset = 0;
-                    const in1_type* key = %(key_expr)s;
-                    const in1_type* val = %(val_expr)s;
-                    output[query_base + tid] = out0_type(val[tid]);
-                } else {
-                    output[query_base + tid] = out0_type(0.0f);
-                }
-            }
-            return;
-        }
-
-        float w_max = 0.0f, w_den = 0.0f;
-        bool w_valid = false;
-        float w_acc[ELEMS] = {};
-        float q_reg[ELEMS];
-        decode_load(query + query_base, q_reg, lane);
-        #pragma unroll
-        for (int i = 0; i < ELEMS; ++i) q_reg[i] *= %(scale).9ef;
-
-        for (int64_t pos = warp; pos < seq_len; pos += NUM_WARPS) {
-            int64_t block = static_cast<int64_t>(row[pos / BLOCK_SIZE]);
-            if (block < 0 || block >= num_blocks) continue;
-            int64_t offset = pos %% BLOCK_SIZE;
-            const in1_type* key = %(key_expr)s;
-            const in1_type* val = %(val_expr)s;
-            float k[ELEMS], v[ELEMS];
-            decode_load(key, k, lane);
-            decode_load(val, v, lane);
-            float score = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < ELEMS; ++i) score += q_reg[i] * k[i];
-            #pragma unroll
-            for (int shift = 16; shift > 0; shift >>= 1)
-                score += __shfl_down_sync(0xffffffffu, score, shift);
-            score = __shfl_sync(0xffffffffu, score, 0);
-
-            if (!w_valid) {
-                w_max = score;
-                w_den = 1.0f;
-                w_valid = true;
-                #pragma unroll
-                for (int i = 0; i < ELEMS; ++i) w_acc[i] = v[i];
-            } else {
-                float next_max = fmaxf(w_max, score);
-                float alpha = expf(w_max - next_max);
-                float beta = expf(score - next_max);
-                w_den = w_den * alpha + beta;
-                w_max = next_max;
-                #pragma unroll
-                for (int i = 0; i < ELEMS; ++i)
-                    w_acc[i] = w_acc[i] * alpha + beta * v[i];
-            }
-        }
-
-        __shared__ float maxima[NUM_WARPS], den[NUM_WARPS];
+        constexpr int64_t QUERY_HEADS = %(query_heads)d;
+        __shared__ float maxima[NUM_WARPS];
+        __shared__ double den[NUM_WARPS];
         __shared__ int valid[NUM_WARPS];
         __shared__ float acc[NUM_WARPS][HEAD_DIM];
-        if (lane == 0) {
-            maxima[warp] = w_max;
-            den[warp] = w_den;
-            valid[warp] = w_valid ? 1 : 0;
-        }
-        #pragma unroll
-        for (int i = 0; i < ELEMS; ++i) {
-            int d = decode_dim(lane, i);
-            if (d < HEAD_DIM) acc[warp][d] = w_acc[i];
-        }
-        __syncthreads();
-        if (tid < HEAD_DIM) {
-            bool any_valid = false;
-            float global_max = 0.0f;
+        const int tid = threadIdx.x;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const int64_t total_tasks = requests * QUERY_HEADS;
+        for (int64_t task = static_cast<int64_t>(blockIdx.x);
+             task < total_tasks; task += static_cast<int64_t>(gridDim.x)) {
+            const int64_t request = task / QUERY_HEADS;
+            const int64_t kv_head = (task %% QUERY_HEADS) / %(head_repeat)d;
+            const int64_t raw_len = static_cast<int64_t>(seq_lens[request]);
+            const int64_t max_cap = max_blocks * BLOCK_SIZE;
+            const int64_t seq_len = raw_len < max_cap ? raw_len : max_cap;
+            const int64_t query_base = task * HEAD_DIM;
+            const in3_type* row = block_table + request * max_blocks;
+            if (seq_len <= 0) {
+                if (tid < HEAD_DIM) output[query_base + tid] = out0_type(0.0f);
+                continue;
+            }
+            if (seq_len == 1) {
+                if (tid < HEAD_DIM) {
+                    int64_t block = static_cast<int64_t>(row[0]);
+                    if (block >= 0 && block < num_blocks) {
+                        int64_t offset = 0;
+                        const in1_type* key = %(key_expr)s;
+                        const in1_type* val = %(val_expr)s;
+                        (void)key;
+                        output[query_base + tid] = out0_type(val[tid]);
+                    } else {
+                        output[query_base + tid] = out0_type(0.0f);
+                    }
+                }
+                continue;
+            }
+
+            float w_max = 0.0f;
+            double w_den = 0.0;
+            bool w_valid = false;
+            double w_acc[ELEMS] = {};
+            float q_reg[ELEMS];
+            decode_load(query + query_base, q_reg, lane);
             #pragma unroll
-            for (int w = 0; w < NUM_WARPS; ++w) {
-                if (valid[w]) {
-                    global_max = any_valid ? fmaxf(global_max, maxima[w]) : maxima[w];
-                    any_valid = true;
+            for (int i = 0; i < ELEMS; ++i) q_reg[i] *= %(scale).9ef;
+
+            for (int64_t pos = warp; pos < seq_len; pos += NUM_WARPS) {
+                int64_t block = static_cast<int64_t>(row[pos / BLOCK_SIZE]);
+                if (block < 0 || block >= num_blocks) continue;
+                int64_t offset = pos %% BLOCK_SIZE;
+                const in1_type* key = %(key_expr)s;
+                const in1_type* val = %(val_expr)s;
+                float k[ELEMS], v[ELEMS];
+                decode_load(key, k, lane);
+                decode_load(val, v, lane);
+                float score = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < ELEMS; ++i) score += q_reg[i] * k[i];
+                #pragma unroll
+                for (int shift = 16; shift > 0; shift >>= 1)
+                    score += __shfl_down_sync(0xffffffffu, score, shift);
+                score = __shfl_sync(0xffffffffu, score, 0);
+
+                if (!w_valid) {
+                    w_max = score;
+                    w_den = 1.0;
+                    w_valid = true;
+                    #pragma unroll
+                    for (int i = 0; i < ELEMS; ++i) w_acc[i] = static_cast<double>(v[i]);
+                } else {
+                    const float next_max = fmaxf(w_max, score);
+                    const double alpha = exp(static_cast<double>(w_max - next_max));
+                    const double beta = exp(static_cast<double>(score - next_max));
+                    const double next_den = w_den * alpha + beta;
+                    const double scale_old = (w_den * alpha) / next_den;
+                    const double scale_new = beta / next_den;
+                    w_den = next_den;
+                    w_max = next_max;
+                    #pragma unroll
+                    for (int i = 0; i < ELEMS; ++i)
+                        w_acc[i] = fma(scale_new, static_cast<double>(v[i]), scale_old * w_acc[i]);
                 }
             }
-            if (!any_valid) {
-                output[query_base + tid] = out0_type(0.0f);
-                return;
+
+            if (lane == 0) {
+                maxima[warp] = w_max;
+                den[warp] = w_den;
+                valid[warp] = w_valid ? 1 : 0;
             }
-            float total = 0.0f, weighted = 0.0f;
             #pragma unroll
-            for (int w = 0; w < NUM_WARPS; ++w) {
-                if (valid[w]) {
-                    float weight = expf(maxima[w] - global_max);
-                    total += den[w] * weight;
-                    weighted += acc[w][tid] * weight;
+            for (int i = 0; i < ELEMS; ++i) {
+                int d = decode_dim(lane, i);
+                if (d < HEAD_DIM) acc[warp][d] = static_cast<float>(w_acc[i]);
+            }
+            __syncthreads();
+            if (tid < HEAD_DIM) {
+                bool any_valid = false;
+                float global_max = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < NUM_WARPS; ++w) {
+                    if (valid[w]) {
+                        global_max = any_valid ? fmaxf(global_max, maxima[w]) : maxima[w];
+                        any_valid = true;
+                    }
+                }
+                if (!any_valid) {
+                    output[query_base + tid] = out0_type(0.0f);
+                } else {
+                    double total = 0.0;
+                    #pragma unroll
+                    for (int w = 0; w < NUM_WARPS; ++w) {
+                        if (valid[w]) {
+                            total += den[w] * exp(static_cast<double>(maxima[w] - global_max));
+                        }
+                    }
+                    if (total > 0.0) {
+                        double weighted = 0.0;
+                        #pragma unroll
+                        for (int w = 0; w < NUM_WARPS; ++w) {
+                            if (valid[w]) {
+                                const double w_rel = (den[w] * exp(static_cast<double>(maxima[w] - global_max))) / total;
+                                weighted = fma(w_rel, static_cast<double>(acc[w][tid]), weighted);
+                            }
+                        }
+                        output[query_base + tid] = out0_type(static_cast<float>(weighted));
+                    } else {
+                        output[query_base + tid] = out0_type(0.0f);
+                    }
                 }
             }
-            output[query_base + tid] = total > 0.0f ? out0_type(weighted / total) : out0_type(0.0f);
+            __syncthreads();
         }
     }
-    int requests = in0_shape0;
-    int blocks = requests * %(query_heads)d;
-    paged_attention_decode_%(layout)s<<<blocks, 256>>>(
-        in0_p, in1_p, in2_p, in3_p, out0_p, requests, in3_shape1, (int64_t)in1_shape0);
+    int64_t requests = (int64_t)in0_shape0;
+    int64_t total_tasks = requests * (int64_t)%(query_heads)d;
+    if (total_tasks > 0) {
+        int blocks = (int)(total_tasks < 65535LL ? total_tasks : 65535LL);
+        paged_attention_decode_%(layout)s<<<blocks, 256>>>(
+            in0_p, in1_p, in2_p, in3_p, out0_p, requests, (int64_t)in3_shape1, (int64_t)in1_shape0);
+    }
     CHECK(0 == cudaGetLastError());
     """ % {
         "layout": layout,
@@ -1013,162 +1031,192 @@ def _prefill_source(layout, query_heads, kv_heads, head_dim, block_size, dtype, 
             const in2_type* __restrict__ cu_seqlens_q,
             const in3_type* __restrict__ seq_lens,
             const in4_type* __restrict__ block_table,
+            const int32_t* __restrict__ err_flag,
             out0_type* __restrict__ output,
-            int total_tokens,
-            int num_requests,
-            int max_blocks,
+            int64_t total_tokens,
+            int64_t num_requests,
+            int64_t max_blocks,
             int64_t num_blocks) {
         constexpr int HEAD_DIM = %(head_dim)d;
         constexpr int ELEMS = (HEAD_DIM + 31) / 32;
         constexpr int NUM_WARPS = 8;
         constexpr int64_t BLOCK_SIZE = %(block_size)d;
         constexpr int64_t KV_HEADS = %(kv_heads)d;
-        int tok = blockIdx.x / %(query_heads)d;
-        if (tok >= total_tokens) return;
-        int kv_head = (blockIdx.x %% %(query_heads)d) / %(head_repeat)d;
-        int tid = threadIdx.x;
-        int lane = tid & 31;
-        int warp = tid >> 5;
-        int64_t query_base = (int64_t)blockIdx.x * HEAD_DIM;
-
-        // Binary search the unique request r with cu[r] <= tok < cu[r + 1].
-        int lo = 0, hi = num_requests - 1;
-        while (lo < hi) {
-            int mid = lo + ((hi - lo) >> 1);
-            if (static_cast<int64_t>(tok) < static_cast<int64_t>(cu_seqlens_q[mid + 1])) {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        int req = lo;
-        int64_t q_start = static_cast<int64_t>(cu_seqlens_q[req]);
-        int64_t q_end = static_cast<int64_t>(cu_seqlens_q[req + 1]);
-        if (tok < q_start || tok >= q_end) {
-            if (tid < HEAD_DIM) output[query_base + tid] = out0_type(0.0f);
-            return;
-        }
-        int64_t qlen = q_end - q_start;
-        int64_t raw_len = static_cast<int64_t>(seq_lens[req]);
-        int64_t max_cap = static_cast<int64_t>(max_blocks) * BLOCK_SIZE;
-        int64_t seq_len = raw_len < max_cap ? raw_len : max_cap;
-        int64_t qpos = raw_len - qlen + (static_cast<int64_t>(tok) - q_start);
-        int64_t key_end = (qpos + 1) < seq_len ? (qpos + 1) : seq_len;
-        if (seq_len <= 0 || key_end <= 0) {
-            if (tid < HEAD_DIM) output[query_base + tid] = out0_type(0.0f);
-            return;
-        }
-        const in4_type* row = block_table + (int64_t)req * max_blocks;
-        if (key_end == 1) {
-            if (tid < HEAD_DIM) {
-                int64_t block = static_cast<int64_t>(row[0]);
-                if (block >= 0 && block < num_blocks) {
-                    int64_t offset = 0;
-                    const in1_type* key = %(key_expr)s;
-                    const in1_type* val = %(val_expr)s;
-                    output[query_base + tid] = out0_type(val[tid]);
-                } else {
-                    output[query_base + tid] = out0_type(0.0f);
-                }
-            }
-            return;
-        }
-
-        float w_max = 0.0f, w_den = 0.0f;
-        bool w_valid = false;
-        float w_acc[ELEMS] = {};
-        float q_reg[ELEMS];
-        decode_load(query + query_base, q_reg, lane);
-        #pragma unroll
-        for (int i = 0; i < ELEMS; ++i) q_reg[i] *= %(scale).9ef;
-
-        for (int64_t pos = warp; pos < key_end; pos += NUM_WARPS) {
-            int64_t block = static_cast<int64_t>(row[pos / BLOCK_SIZE]);
-            if (block < 0 || block >= num_blocks) continue;
-            int64_t offset = pos %% BLOCK_SIZE;
-            const in1_type* key = %(key_expr)s;
-            const in1_type* val = %(val_expr)s;
-            float k[ELEMS], v[ELEMS];
-            decode_load(key, k, lane);
-            decode_load(val, v, lane);
-            float score = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < ELEMS; ++i) score += q_reg[i] * k[i];
-            #pragma unroll
-            for (int shift = 16; shift > 0; shift >>= 1)
-                score += __shfl_down_sync(0xffffffffu, score, shift);
-            score = __shfl_sync(0xffffffffu, score, 0);
-
-            if (!w_valid) {
-                w_max = score;
-                w_den = 1.0f;
-                w_valid = true;
-                #pragma unroll
-                for (int i = 0; i < ELEMS; ++i) w_acc[i] = v[i];
-            } else {
-                float next_max = fmaxf(w_max, score);
-                float alpha = expf(w_max - next_max);
-                float beta = expf(score - next_max);
-                w_den = w_den * alpha + beta;
-                w_max = next_max;
-                #pragma unroll
-                for (int i = 0; i < ELEMS; ++i)
-                    w_acc[i] = w_acc[i] * alpha + beta * v[i];
-            }
-        }
-
-        __shared__ float maxima[NUM_WARPS], den[NUM_WARPS];
+        constexpr int64_t QUERY_HEADS = %(query_heads)d;
+        __shared__ float maxima[NUM_WARPS];
+        __shared__ double den[NUM_WARPS];
         __shared__ int valid[NUM_WARPS];
         __shared__ float acc[NUM_WARPS][HEAD_DIM];
-        if (lane == 0) {
-            maxima[warp] = w_max;
-            den[warp] = w_den;
-            valid[warp] = w_valid ? 1 : 0;
-        }
-        #pragma unroll
-        for (int i = 0; i < ELEMS; ++i) {
-            int d = decode_dim(lane, i);
-            if (d < HEAD_DIM) acc[warp][d] = w_acc[i];
-        }
-        __syncthreads();
-        if (tid < HEAD_DIM) {
-            bool any_valid = false;
-            float global_max = 0.0f;
-            #pragma unroll
-            for (int w = 0; w < NUM_WARPS; ++w) {
-                if (valid[w]) {
-                    global_max = any_valid ? fmaxf(global_max, maxima[w]) : maxima[w];
-                    any_valid = true;
+        const int tid = threadIdx.x;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const bool bad_offsets = (err_flag[0] != 0);
+        const int64_t total_tasks = total_tokens * QUERY_HEADS;
+        for (int64_t task = static_cast<int64_t>(blockIdx.x);
+             task < total_tasks; task += static_cast<int64_t>(gridDim.x)) {
+            const int64_t tok = task / QUERY_HEADS;
+            const int64_t kv_head = (task %% QUERY_HEADS) / %(head_repeat)d;
+            const int64_t query_base = task * HEAD_DIM;
+            if (bad_offsets) {
+                if (tid < HEAD_DIM) output[query_base + tid] = out0_type(0.0f);
+                continue;
+            }
+
+            // Binary search the unique request r with cu[r] <= tok < cu[r + 1].
+            int64_t lo = 0, hi = num_requests - 1;
+            while (lo < hi) {
+                int64_t mid = lo + ((hi - lo) >> 1);
+                if (tok < static_cast<int64_t>(cu_seqlens_q[mid + 1])) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
                 }
             }
-            if (!any_valid) {
-                output[query_base + tid] = out0_type(0.0f);
-                return;
+            const int64_t req = lo;
+            const int64_t q_start = static_cast<int64_t>(cu_seqlens_q[req]);
+            const int64_t q_end = static_cast<int64_t>(cu_seqlens_q[req + 1]);
+            if (tok < q_start || tok >= q_end) {
+                if (tid < HEAD_DIM) output[query_base + tid] = out0_type(0.0f);
+                continue;
             }
-            float total = 0.0f, weighted = 0.0f;
+            const int64_t qlen = q_end - q_start;
+            const int64_t raw_len = static_cast<int64_t>(seq_lens[req]);
+            const int64_t max_cap = max_blocks * BLOCK_SIZE;
+            const int64_t seq_len = raw_len < max_cap ? raw_len : max_cap;
+            const int64_t qpos = raw_len - qlen + (tok - q_start);
+            const int64_t key_end = (qpos + 1) < seq_len ? (qpos + 1) : seq_len;
+            if (seq_len <= 0 || key_end <= 0) {
+                if (tid < HEAD_DIM) output[query_base + tid] = out0_type(0.0f);
+                continue;
+            }
+            const in4_type* row = block_table + req * max_blocks;
+            if (key_end == 1) {
+                if (tid < HEAD_DIM) {
+                    int64_t block = static_cast<int64_t>(row[0]);
+                    if (block >= 0 && block < num_blocks) {
+                        int64_t offset = 0;
+                        const in1_type* key = %(key_expr)s;
+                        const in1_type* val = %(val_expr)s;
+                        (void)key;
+                        output[query_base + tid] = out0_type(val[tid]);
+                    } else {
+                        output[query_base + tid] = out0_type(0.0f);
+                    }
+                }
+                continue;
+            }
+
+            float w_max = 0.0f;
+            double w_den = 0.0;
+            bool w_valid = false;
+            double w_acc[ELEMS] = {};
+            float q_reg[ELEMS];
+            decode_load(query + query_base, q_reg, lane);
             #pragma unroll
-            for (int w = 0; w < NUM_WARPS; ++w) {
-                if (valid[w]) {
-                    float weight = expf(maxima[w] - global_max);
-                    total += den[w] * weight;
-                    weighted += acc[w][tid] * weight;
+            for (int i = 0; i < ELEMS; ++i) q_reg[i] *= %(scale).9ef;
+
+            for (int64_t pos = warp; pos < key_end; pos += NUM_WARPS) {
+                int64_t block = static_cast<int64_t>(row[pos / BLOCK_SIZE]);
+                if (block < 0 || block >= num_blocks) continue;
+                int64_t offset = pos %% BLOCK_SIZE;
+                const in1_type* key = %(key_expr)s;
+                const in1_type* val = %(val_expr)s;
+                float k[ELEMS], v[ELEMS];
+                decode_load(key, k, lane);
+                decode_load(val, v, lane);
+                float score = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < ELEMS; ++i) score += q_reg[i] * k[i];
+                #pragma unroll
+                for (int shift = 16; shift > 0; shift >>= 1)
+                    score += __shfl_down_sync(0xffffffffu, score, shift);
+                score = __shfl_sync(0xffffffffu, score, 0);
+
+                if (!w_valid) {
+                    w_max = score;
+                    w_den = 1.0;
+                    w_valid = true;
+                    #pragma unroll
+                    for (int i = 0; i < ELEMS; ++i) w_acc[i] = static_cast<double>(v[i]);
+                } else {
+                    const float next_max = fmaxf(w_max, score);
+                    const double alpha = exp(static_cast<double>(w_max - next_max));
+                    const double beta = exp(static_cast<double>(score - next_max));
+                    const double next_den = w_den * alpha + beta;
+                    const double scale_old = (w_den * alpha) / next_den;
+                    const double scale_new = beta / next_den;
+                    w_den = next_den;
+                    w_max = next_max;
+                    #pragma unroll
+                    for (int i = 0; i < ELEMS; ++i)
+                        w_acc[i] = fma(scale_new, static_cast<double>(v[i]), scale_old * w_acc[i]);
                 }
             }
-            output[query_base + tid] = total > 0.0f ? out0_type(weighted / total) : out0_type(0.0f);
+
+            if (lane == 0) {
+                maxima[warp] = w_max;
+                den[warp] = w_den;
+                valid[warp] = w_valid ? 1 : 0;
+            }
+            #pragma unroll
+            for (int i = 0; i < ELEMS; ++i) {
+                int d = decode_dim(lane, i);
+                if (d < HEAD_DIM) acc[warp][d] = static_cast<float>(w_acc[i]);
+            }
+            __syncthreads();
+            if (tid < HEAD_DIM) {
+                bool any_valid = false;
+                float global_max = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < NUM_WARPS; ++w) {
+                    if (valid[w]) {
+                        global_max = any_valid ? fmaxf(global_max, maxima[w]) : maxima[w];
+                        any_valid = true;
+                    }
+                }
+                if (!any_valid) {
+                    output[query_base + tid] = out0_type(0.0f);
+                } else {
+                    double total = 0.0;
+                    #pragma unroll
+                    for (int w = 0; w < NUM_WARPS; ++w) {
+                        if (valid[w]) {
+                            total += den[w] * exp(static_cast<double>(maxima[w] - global_max));
+                        }
+                    }
+                    if (total > 0.0) {
+                        double weighted = 0.0;
+                        #pragma unroll
+                        for (int w = 0; w < NUM_WARPS; ++w) {
+                            if (valid[w]) {
+                                const double w_rel = (den[w] * exp(static_cast<double>(maxima[w] - global_max))) / total;
+                                weighted = fma(w_rel, static_cast<double>(acc[w][tid]), weighted);
+                            }
+                        }
+                        output[query_base + tid] = out0_type(static_cast<float>(weighted));
+                    } else {
+                        output[query_base + tid] = out0_type(0.0f);
+                    }
+                }
+            }
+            __syncthreads();
         }
     }
-    int total_tokens = in0_shape0;
-    int num_requests = in2_shape0 - 1;
+    int64_t total_tokens = (int64_t)in0_shape0;
+    int64_t num_requests = (int64_t)in2_shape0 - 1;
     CHECK(cudaMemsetAsync(out1_p, 0, sizeof(int32_t)) == cudaSuccess);
     if (num_requests >= 0) {
         jt_kv_cache::check_cu_seqlens_q_kernel<<<1, 256>>>(
-            in2_p, out1_p, (int64_t)num_requests, (int64_t)total_tokens);
+            in2_p, out1_p, num_requests, total_tokens);
         CHECK(0 == cudaGetLastError());
     }
-    int blocks = total_tokens * %(query_heads)d;
-    if (blocks > 0 && num_requests > 0) paged_attention_prefill_%(layout)s<<<blocks, 256>>>(
-        in0_p, in1_p, in2_p, in3_p, in4_p, out0_p,
-        total_tokens, num_requests, in4_shape1, (int64_t)in1_shape0);
+    int64_t total_tasks = total_tokens * (int64_t)%(query_heads)d;
+    if (total_tasks > 0 && num_requests > 0) {
+        int blocks = (int)(total_tasks < 65535LL ? total_tasks : 65535LL);
+        paged_attention_prefill_%(layout)s<<<blocks, 256>>>(
+            in0_p, in1_p, in2_p, in3_p, in4_p, out1_p, out0_p,
+            total_tokens, num_requests, (int64_t)in4_shape1, (int64_t)in1_shape0);
+    }
     CHECK(0 == cudaGetLastError());
     """ % {
         "layout": layout,
@@ -1297,141 +1345,159 @@ def _gqa_decode_splitk_source(layout, kv_heads, group, block_size, segs, scale):
         constexpr int64_t KV_HEADS = %(kv_heads)d;
         constexpr int64_t BLOCK_SIZE = %(block_size)d;
         constexpr int SEGMENTS = %(segs)d;
-        const int request = blockIdx.x;
-        const int kv_head = blockIdx.y;
-        const int segment = blockIdx.z;
-        if (request >= requests) return;
         const int tid = threadIdx.x;
         const int hw = tid >> 4;
         const int lane16 = tid & 15;
-        const int64_t raw_len = static_cast<int64_t>(seq_lens[request]);
-        const int64_t max_cap = static_cast<int64_t>(max_blocks) * BLOCK_SIZE;
-        const int64_t length = raw_len < max_cap ? raw_len : max_cap;
-        const int active_segs = (length <= 128) ? 1 : ((length <= 512) ? (SEGMENTS < 4 ? SEGMENTS : 4) : SEGMENTS);
         const int64_t heads = KV_HEADS * G;
-        if (length <= 0 || segment >= active_segs) {
+        const int64_t total_tasks = static_cast<int64_t>(requests) * KV_HEADS * SEGMENTS;
+        __shared__ float sh_m[8];
+        __shared__ double sh_l[8];
+        __shared__ int sh_v[8];
+        __shared__ float sh_acc[8][D];
+
+        for (int64_t task = static_cast<int64_t>(blockIdx.x);
+             task < total_tasks; task += static_cast<int64_t>(gridDim.x)) {
+            const int64_t segment = task %% SEGMENTS;
+            const int64_t tmp = task / SEGMENTS;
+            const int64_t kv_head = tmp %% KV_HEADS;
+            const int64_t request = tmp / KV_HEADS;
+            const int64_t raw_len = static_cast<int64_t>(seq_lens[request]);
+            const int64_t max_cap = static_cast<int64_t>(max_blocks) * BLOCK_SIZE;
+            const int64_t length = raw_len < max_cap ? raw_len : max_cap;
+            const int active_segs = (length <= 128) ? 1 : ((length <= 512) ? (SEGMENTS < 4 ? SEGMENTS : 4) : SEGMENTS);
+            if (length <= 0 || segment >= active_segs) {
+                #pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    const int64_t head = kv_head * G + g;
+                    const int64_t p_base = ((request * heads + head) * SEGMENTS + segment) * (D + 2);
+                    partial[p_base + tid] = 0.0f;
+                    if (tid == 0) {
+                        partial[p_base + D] = 0.0f;
+                        partial[p_base + D + 1] = 0.0f;
+                    }
+                }
+                continue;
+            }
+
+            const int64_t chunk = (length + active_segs - 1) / active_segs;
+            const int64_t begin = segment * chunk;
+            const int64_t end = (begin + chunk) < length ? (begin + chunk) : length;
+            const in2_type* row = block_table + request * max_blocks;
+
+            float qv[G][8];
+            double acc[G][8];
+            float m[G];
+            double l[G];
+            bool has_v[G];
             #pragma unroll
             for (int g = 0; g < G; ++g) {
                 const int64_t head = kv_head * G + g;
-                const int64_t p_base = (((int64_t)request * heads + head) * SEGMENTS + segment) * (D + 2);
-                partial[p_base + tid] = 0.0f;
-                if (tid == 0) {
-                    partial[p_base + D] = 0.0f;
-                    partial[p_base + D + 1] = 0.0f;
-                }
-            }
-            return;
-        }
-
-        const int64_t chunk = (length + active_segs - 1) / active_segs;
-        const int64_t begin = static_cast<int64_t>(segment) * chunk;
-        const int64_t end = (begin + chunk) < length ? (begin + chunk) : length;
-        const in2_type* row = block_table + (int64_t)request * max_blocks;
-
-        float qv[G][8];
-        float acc[G][8];
-        float m[G];
-        float l[G];
-        bool has_v[G];
-        #pragma unroll
-        for (int g = 0; g < G; ++g) {
-            const int64_t head = kv_head * G + g;
-            const in0_type* q_ptr = query + ((int64_t)request * heads + head) * D;
-            load8_fp16_bf16(q_ptr, lane16, qv[g]);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                qv[g][j] *= %(scale).9ef;
-                acc[g][j] = 0.0f;
-            }
-            m[g] = 0.0f;
-            l[g] = 0.0f;
-            has_v[g] = false;
-        }
-
-        for (int64_t pos = begin + hw; pos < end; pos += 8) {
-            const int64_t block = static_cast<int64_t>(row[pos / BLOCK_SIZE]);
-            if (block < 0 || block >= num_blocks) continue;
-            const int64_t offset = pos %% BLOCK_SIZE;
-            const in1_type* kv_ptr = cache + %(kv_offset_expr)s;
-            float kf[8], vf[8];
-            load8_fp16_bf16(kv_ptr, lane16, kf);
-            load8_fp16_bf16(kv_ptr + D, lane16, vf);
-            const unsigned mask16 = (hw & 1) ? 0xffff0000u : 0x0000ffffu;
-            #pragma unroll
-            for (int g = 0; g < G; ++g) {
-                float dot = qv[g][0] * kf[0];
+                const in0_type* q_ptr = query + (request * heads + head) * D;
+                load8_fp16_bf16(q_ptr, lane16, qv[g]);
                 #pragma unroll
-                for (int j = 1; j < 8; ++j) dot = fmaf(qv[g][j], kf[j], dot);
-                dot += __shfl_xor_sync(mask16, dot, 8, 16);
-                dot += __shfl_xor_sync(mask16, dot, 4, 16);
-                dot += __shfl_xor_sync(mask16, dot, 2, 16);
-                dot += __shfl_xor_sync(mask16, dot, 1, 16);
-                if (!has_v[g]) {
-                    m[g] = dot;
-                    l[g] = 1.0f;
-                    has_v[g] = true;
-                    #pragma unroll
-                    for (int k = 0; k < 8; ++k) acc[g][k] = vf[k];
-                } else {
-                    const float nm = fmaxf(m[g], dot);
-                    const float alpha = expf(m[g] - nm);
-                    const float weight = expf(dot - nm);
-                    l[g] = l[g] * alpha + weight;
-                    m[g] = nm;
-                    #pragma unroll
-                    for (int k = 0; k < 8; ++k) acc[g][k] = fmaf(weight, vf[k], acc[g][k] * alpha);
+                for (int j = 0; j < 8; ++j) {
+                    qv[g][j] *= %(scale).9ef;
+                    acc[g][j] = 0.0;
                 }
+                m[g] = 0.0f;
+                l[g] = 0.0;
+                has_v[g] = false;
             }
-        }
 
-        __shared__ float sh_m[8];
-        __shared__ float sh_l[8];
-        __shared__ int sh_v[8];
-        __shared__ float sh_acc[8][D];
-        #pragma unroll
-        for (int g = 0; g < G; ++g) {
-            if (lane16 == 0) {
-                sh_m[hw] = m[g];
-                sh_l[hw] = l[g];
-                sh_v[hw] = has_v[g] ? 1 : 0;
-            }
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) sh_acc[hw][lane16 * 8 + k] = acc[g][k];
-            __syncthreads();
-            bool any_v = false;
-            float mx = 0.0f;
-            #pragma unroll
-            for (int w = 0; w < 8; ++w) {
-                if (sh_v[w]) {
-                    mx = any_v ? fmaxf(mx, sh_m[w]) : sh_m[w];
-                    any_v = true;
-                }
-            }
-            float den = 0.0f, num = 0.0f;
-            if (any_v) {
+            for (int64_t pos = begin + hw; pos < end; pos += 8) {
+                const int64_t block = static_cast<int64_t>(row[pos / BLOCK_SIZE]);
+                if (block < 0 || block >= num_blocks) continue;
+                const int64_t offset = pos %% BLOCK_SIZE;
+                const in1_type* kv_ptr = cache + %(kv_offset_expr)s;
+                float kf[8], vf[8];
+                load8_fp16_bf16(kv_ptr, lane16, kf);
+                load8_fp16_bf16(kv_ptr + D, lane16, vf);
+                const unsigned mask16 = (hw & 1) ? 0xffff0000u : 0x0000ffffu;
                 #pragma unroll
-                for (int w = 0; w < 8; ++w) {
-                    if (sh_v[w]) {
-                        const float sc = expf(sh_m[w] - mx);
-                        den += sh_l[w] * sc;
-                        num = fmaf(sc, sh_acc[w][tid], num);
+                for (int g = 0; g < G; ++g) {
+                    float dot = qv[g][0] * kf[0];
+                    #pragma unroll
+                    for (int j = 1; j < 8; ++j) dot = fmaf(qv[g][j], kf[j], dot);
+                    dot += __shfl_xor_sync(mask16, dot, 8, 16);
+                    dot += __shfl_xor_sync(mask16, dot, 4, 16);
+                    dot += __shfl_xor_sync(mask16, dot, 2, 16);
+                    dot += __shfl_xor_sync(mask16, dot, 1, 16);
+                    if (!has_v[g]) {
+                        m[g] = dot;
+                        l[g] = 1.0;
+                        has_v[g] = true;
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) acc[g][k] = static_cast<double>(vf[k]);
+                    } else {
+                        const float nm = fmaxf(m[g], dot);
+                        const double alpha = exp(static_cast<double>(m[g] - nm));
+                        const double weight = exp(static_cast<double>(dot - nm));
+                        const double next_l = l[g] * alpha + weight;
+                        const double s_old = (l[g] * alpha) / next_l;
+                        const double s_new = weight / next_l;
+                        l[g] = next_l;
+                        m[g] = nm;
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k)
+                            acc[g][k] = fma(s_new, static_cast<double>(vf[k]), s_old * acc[g][k]);
                     }
                 }
             }
-            const int64_t head = kv_head * G + g;
-            const int64_t p_base = (((int64_t)request * heads + head) * SEGMENTS + segment) * (D + 2);
-            partial[p_base + tid] = num;
-            if (tid == 0) {
-                partial[p_base + D] = mx;
-                partial[p_base + D + 1] = any_v ? den : 0.0f;
+
+            #pragma unroll
+            for (int g = 0; g < G; ++g) {
+                if (lane16 == 0) {
+                    sh_m[hw] = m[g];
+                    sh_l[hw] = l[g];
+                    sh_v[hw] = has_v[g] ? 1 : 0;
+                }
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) sh_acc[hw][lane16 * 8 + k] = static_cast<float>(acc[g][k]);
+                __syncthreads();
+                bool any_v = false;
+                float mx = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    if (sh_v[w]) {
+                        mx = any_v ? fmaxf(mx, sh_m[w]) : sh_m[w];
+                        any_v = true;
+                    }
+                }
+                double den = 0.0, num = 0.0;
+                if (any_v) {
+                    #pragma unroll
+                    for (int w = 0; w < 8; ++w) {
+                        if (sh_v[w]) {
+                            den += sh_l[w] * exp(static_cast<double>(sh_m[w] - mx));
+                        }
+                    }
+                    if (den > 0.0) {
+                        #pragma unroll
+                        for (int w = 0; w < 8; ++w) {
+                            if (sh_v[w]) {
+                                const double w_rel = (sh_l[w] * exp(static_cast<double>(sh_m[w] - mx))) / den;
+                                num = fma(w_rel, static_cast<double>(sh_acc[w][tid]), num);
+                            }
+                        }
+                    }
+                }
+                const int64_t head = kv_head * G + g;
+                const int64_t p_base = ((request * heads + head) * SEGMENTS + segment) * (D + 2);
+                partial[p_base + tid] = static_cast<float>(num);
+                if (tid == 0) {
+                    partial[p_base + D] = mx;
+                    partial[p_base + D + 1] = any_v ? static_cast<float>(den) : 0.0f;
+                }
+                __syncthreads();
             }
-            __syncthreads();
         }
     }
-    int requests = in0_shape0;
-    if (requests > 0) {
-        paged_decode_gqa_splitk_%(layout)s<<<dim3(requests, %(kv_heads)d, %(segs)d), 128>>>(
-            in0_p, in1_p, in2_p, in3_p, out0_p, requests, in2_shape1, (int64_t)in1_shape0);
+    int64_t requests = (int64_t)in0_shape0;
+    int64_t total_tasks = requests * (int64_t)%(kv_heads)d * (int64_t)%(segs)d;
+    if (total_tasks > 0) {
+        int blocks = (int)(total_tasks < 65535LL ? total_tasks : 65535LL);
+        paged_decode_gqa_splitk_%(layout)s<<<blocks, 128>>>(
+            in0_p, in1_p, in2_p, in3_p, out0_p, (int)requests, in2_shape1, (int64_t)in1_shape0);
         CHECK(0 == cudaGetLastError());
     }
     """ % {
@@ -1452,69 +1518,80 @@ def _merge_segments_source(head_dim):
             const in0_type* __restrict__ partial,
             const in1_type* __restrict__ seq_lens,
             out0_type* __restrict__ output,
-            int requests,
-            int heads,
+            int64_t requests,
+            int64_t heads,
             int max_segs) {
         constexpr int D = %(head_dim)d;
-        const int r = blockIdx.x / heads;
-        const int h = blockIdx.x %% heads;
         const int d = threadIdx.x;
-        if (r >= requests || d >= D) return;
-        const int64_t length = static_cast<int64_t>(seq_lens[r]);
-        const int active_segs = (length <= 128) ? 1 : ((length <= 512) ? (max_segs < 4 ? max_segs : 4) : max_segs);
-        const int64_t p_head_base = ((int64_t)r * heads + h) * max_segs * (D + 2);
-        const int64_t out_base = ((int64_t)r * heads + h) * D;
-        if (length <= 0) {
-            output[out_base + d] = out0_type(0.0f);
-            return;
-        }
-        if (active_segs == 1) {
-            const float den = partial[p_head_base + D + 1];
-            output[out_base + d] = den > 0.0f ? out0_type(partial[p_head_base + d] / den) : out0_type(0.0f);
-            return;
-        }
-        __shared__ float scales[16];
-        __shared__ float denominator;
-        if (d == 0) {
-            bool any_v = false;
-            float mx = 0.0f;
-            for (int s = 0; s < active_segs; ++s) {
-                const float l_s = partial[p_head_base + (int64_t)s * (D + 2) + D + 1];
-                if (l_s > 0.0f) {
-                    const float m_s = partial[p_head_base + (int64_t)s * (D + 2) + D];
-                    mx = any_v ? fmaxf(mx, m_s) : m_s;
-                    any_v = true;
-                }
+        if (d >= D) return;
+        __shared__ double norm_w[16];
+        __shared__ double denominator;
+        const int64_t total_tasks = requests * heads;
+        for (int64_t task = static_cast<int64_t>(blockIdx.x);
+             task < total_tasks; task += static_cast<int64_t>(gridDim.x)) {
+            const int64_t r = task / heads;
+            const int64_t h = task %% heads;
+            const int64_t length = static_cast<int64_t>(seq_lens[r]);
+            const int active_segs = (length <= 128) ? 1 : ((length <= 512) ? (max_segs < 4 ? max_segs : 4) : max_segs);
+            const int64_t p_head_base = (r * heads + h) * max_segs * (D + 2);
+            const int64_t out_base = (r * heads + h) * D;
+            if (length <= 0) {
+                output[out_base + d] = out0_type(0.0f);
+                continue;
             }
-            float den = 0.0f;
-            for (int s = 0; s < active_segs; ++s) {
-                const float l_s = partial[p_head_base + (int64_t)s * (D + 2) + D + 1];
-                if (l_s > 0.0f) {
-                    const float sc = expf(partial[p_head_base + (int64_t)s * (D + 2) + D] - mx);
-                    scales[s] = sc;
-                    den += sc * l_s;
-                } else {
-                    scales[s] = 0.0f;
-                }
+            if (active_segs == 1) {
+                const float den = partial[p_head_base + D + 1];
+                output[out_base + d] = den > 0.0f ? out0_type(partial[p_head_base + d]) : out0_type(0.0f);
+                continue;
             }
-            denominator = den;
+            if (d == 0) {
+                bool any_v = false;
+                float mx = 0.0f;
+                for (int s = 0; s < active_segs; ++s) {
+                    const float l_s = partial[p_head_base + (int64_t)s * (D + 2) + D + 1];
+                    if (l_s > 0.0f) {
+                        const float m_s = partial[p_head_base + (int64_t)s * (D + 2) + D];
+                        mx = any_v ? fmaxf(mx, m_s) : m_s;
+                        any_v = true;
+                    }
+                }
+                double den = 0.0;
+                for (int s = 0; s < active_segs; ++s) {
+                    const float l_s = partial[p_head_base + (int64_t)s * (D + 2) + D + 1];
+                    if (l_s > 0.0f) {
+                        const double w_s = static_cast<double>(l_s)
+                            * exp(static_cast<double>(partial[p_head_base + (int64_t)s * (D + 2) + D] - mx));
+                        norm_w[s] = w_s;
+                        den += w_s;
+                    } else {
+                        norm_w[s] = 0.0;
+                    }
+                }
+                if (den > 0.0) {
+                    for (int s = 0; s < active_segs; ++s) norm_w[s] /= den;
+                }
+                denominator = den;
+            }
+            __syncthreads();
+            if (denominator <= 0.0) {
+                output[out_base + d] = out0_type(0.0f);
+            } else {
+                double num = 0.0;
+                for (int s = 0; s < active_segs; ++s) {
+                    num = fma(norm_w[s], static_cast<double>(partial[p_head_base + (int64_t)s * (D + 2) + d]), num);
+                }
+                output[out_base + d] = out0_type(static_cast<float>(num));
+            }
+            __syncthreads();
         }
-        __syncthreads();
-        if (denominator <= 0.0f) {
-            output[out_base + d] = out0_type(0.0f);
-            return;
-        }
-        float num = 0.0f;
-        for (int s = 0; s < active_segs; ++s) {
-            num = fmaf(scales[s], partial[p_head_base + (int64_t)s * (D + 2) + d], num);
-        }
-        output[out_base + d] = out0_type(num / denominator);
     }
-    int requests = in0_shape0;
-    int heads = in0_shape1;
+    int64_t requests = (int64_t)in0_shape0;
+    int64_t heads = (int64_t)in0_shape1;
     int max_segs = in0_shape2;
-    if (requests > 0 && heads > 0) {
-        merge_paged_decode_segments<<<requests * heads, %(head_dim)d>>>(
+    int64_t total_tasks = requests * heads;
+    if (total_tasks > 0) {
+        int blocks = (int)(total_tasks < 65535LL ? total_tasks : 65535LL);
+        merge_paged_decode_segments<<<blocks, %(head_dim)d>>>(
             in0_p, in1_p, out0_p, requests, heads, max_segs);
         CHECK(0 == cudaGetLastError());
     }

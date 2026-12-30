@@ -803,3 +803,153 @@ class TestPagedAttention(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_paged_attention_p1_regressions_metadata_masked_nan_and_cuda_overflow(monkeypatch):
+    """Regressions for strict integer metadata, single-use iterables, empty-query
+    cu_seqlens_q validation, causal masked NaN/Inf keys dQ finiteness, spy-verified
+    CUDA bucket-collision duplicate scatter, and extreme-finite (2e38 / FLT_MAX)
+    accumulation across all three layouts (5d, bhsd, bshd) including GQA split-K."""
+    import importlib
+    import pytest
+    pa_mod = importlib.import_module("jittor.nn.paged_attention")
+
+    # P1-2: reject non-integral floats (-0.5, 0.9) and booleans; leave cache untouched
+    k = jt.ones((2, 1, 4), dtype="float32").stop_grad()
+    v = jt.ones((2, 1, 4), dtype="float32").stop_grad()
+    cache = jt.full((2, 2, 4, 1, 4), -7.0, dtype="float32").stop_grad()
+    before = cache.numpy().copy()
+    for bad_slots in ([-0.5, 0.9], [True, False]):
+        with pytest.raises(TypeError):
+            jt.nn.reshape_and_cache(k, v, cache, bad_slots, layout="5d")
+        np.testing.assert_array_equal(cache.numpy(), before)
+
+    # P1-2: single-use iterator seq_lens must work cleanly and never leave partial write on error
+    q1 = jt.ones((1, 1, 4), dtype="float32").stop_grad()
+    k1 = jt.full((1, 1, 4), 2.0, dtype="float32").stop_grad()
+    v1 = jt.full((1, 1, 4), 3.0, dtype="float32").stop_grad()
+    bt1 = jt.array(np.array([[0]], dtype=np.int32)).stop_grad()
+    cache_it = jt.zeros((2, 2, 4, 1, 4), dtype="float32").stop_grad()
+    out_it = jt.nn.paged_attention_with_kv_update(
+        q1, k1, v1, cache_it, bt1, iter([1]), iter([0]), scale=1.0, layout="5d",
+    )
+    np.testing.assert_allclose(out_it.numpy(), np.full((1, 1, 4), 3.0, dtype=np.float32))
+
+    # Bad single-use iterator leaves cache completely untouched
+    cache_bad = jt.full((2, 2, 4, 1, 4), -5.0, dtype="float32").stop_grad()
+    with pytest.raises(TypeError):
+        jt.nn.paged_attention_with_kv_update(
+            q1, k1, v1, cache_bad, bt1, iter([1.5]), iter([0]), scale=1.0, layout="5d",
+        )
+    np.testing.assert_array_equal(cache_bad.numpy(), np.full((2, 2, 4, 1, 4), -5.0, dtype=np.float32))
+
+    # P1-3: empty-query malformed cu_seqlens_q=[0, 1] must raise ValueError
+    q_empty = jt.zeros((0, 1, 4), dtype="float32").stop_grad()
+    with pytest.raises(ValueError):
+        jt.nn.paged_attention(
+            q_empty, cache, jt.array(np.array([0, 1], dtype=np.int32)),
+            jt.array(np.array([1], dtype=np.int32)), bt1, scale=1.0, layout="5d",
+        )
+
+    # P1-3: conflicting seq_lens tensor vs key_lengths must raise ValueError
+    with pytest.raises(ValueError):
+        jt.nn.paged_attention(
+            q1, cache_it, None, jt.array(np.array([2], dtype=np.int32)), bt1,
+            scale=1.0, layout="5d", key_lengths=[1],
+        )
+
+    # P1-6: causal masked future NaN/Inf keys must NOT poison dQ in portable backward
+    for bad_k in (float("nan"), float("inf"), float("-inf")):
+        q_g = jt.array(np.array([[[1.0, 0.5]], [[0.2, 0.3]]], dtype=np.float32)).start_grad()
+        kv_g = np.zeros((1, 2, 4, 1, 2), dtype=np.float32)
+        kv_g[0, 0, 0, 0] = [1.0, 1.0]
+        kv_g[0, 0, 1, 0] = [bad_k, bad_k]
+        kv_g[0, 1, 0, 0] = [2.0, 4.0]
+        kv_g[0, 1, 1, 0] = [5.0, 6.0]
+        cache_g = jt.array(kv_g).stop_grad()
+        cu_g = jt.array(np.array([0, 2], dtype=np.int32)).stop_grad()
+        sl_g = jt.array(np.array([2], dtype=np.int32)).stop_grad()
+        out_g = jt.nn.paged_attention(q_g, cache_g, cu_g, sl_g, bt1, scale=1.0, causal=True, layout="5d")
+        dq_g = jt.grad(out_g[0].sum(), q_g).numpy()
+        assert np.all(np.isfinite(dq_g[0])), f"Causal masked {bad_k} key poisoned dQ[0]: {dq_g[0]}"
+
+    # CUDA spy-verified P1-1 (duplicate + bucket collision) and P1-4 (2e38 / FLT_MAX across 5d, bhsd, bshd)
+    if jt.has_cuda:
+        kv_mod = importlib.import_module("jittor.backends.cuda.kernels.nn.kv_cache_cuda")
+        hits = {"scatter": 0, "decode": 0, "prefill": 0}
+        orig_sc = kv_mod._reshape_and_cache_cuda
+        orig_dec = kv_mod._paged_attention_decode_cuda
+        orig_pre = kv_mod._paged_attention_prefill_cuda
+
+        def spy_sc(*a, **kw):
+            r = orig_sc(*a, **kw)
+            assert r is not None
+            hits["scatter"] += 1
+            return r
+
+        def spy_dec(*a, **kw):
+            r = orig_dec(*a, **kw)
+            assert r is not None
+            hits["decode"] += 1
+            return r
+
+        def spy_pre(*a, **kw):
+            r = orig_pre(*a, **kw)
+            assert r is not None
+            hits["prefill"] += 1
+            return r
+
+        monkeypatch.setattr(kv_mod, "_reshape_and_cache_cuda", spy_sc)
+        monkeypatch.setattr(kv_mod, "_paged_attention_decode_cuda", spy_dec)
+        monkeypatch.setattr(kv_mod, "_paged_attention_prefill_cuda", spy_pre)
+
+        with jt.flag_scope(use_cuda=1), jt.no_grad():
+            # P1-1 + P2-2: bucket collision (slot 0 and slot 65536 collide mod 65536) + duplicate slot 0
+            c_col = jt.zeros((16385, 2, 4, 1, 4), dtype="float32")
+            k_col = jt.array(np.arange(3 * 4, dtype=np.float32).reshape(3, 1, 4) + 1.0)
+            v_col = jt.array(np.arange(3 * 4, dtype=np.float32).reshape(3, 1, 4) + 101.0)
+            s_col = jt.array(np.array([0, 65536, 0], dtype=np.int32))
+            jt.nn.reshape_and_cache(k_col, v_col, c_col, s_col, layout="5d")
+            np.testing.assert_allclose(c_col[0, 0, 0, 0].numpy(), k_col[2, 0].numpy())
+            np.testing.assert_allclose(c_col[0, 1, 0, 0].numpy(), v_col[2, 0].numpy())
+            np.testing.assert_allclose(c_col[16384, 0, 0, 0].numpy(), k_col[1, 0].numpy())
+            np.testing.assert_allclose(c_col[16384, 1, 0, 0].numpy(), v_col[1, 0].numpy())
+            assert hits["scatter"] == 1
+
+            # P1-4: 6 equal-logit keys with FLT_MAX across all 3 layouts (5d, bhsd, bshd)
+            fmax = np.float32(np.finfo(np.float32).max)
+            for layout in ("5d", "bhsd", "bshd"):
+                hd = 8
+                bs = 8
+                q_f = jt.zeros((1, 1, hd), dtype="float32")
+                if layout == "5d":
+                    c_f = jt.zeros((1, 2, bs, 1, hd), dtype="float32")
+                    c_f[:, 1, :, :, :] = float(fmax)
+                elif layout == "bhsd":
+                    c_f = jt.zeros((1, 1, bs, 2 * hd), dtype="float32")
+                    c_f[:, :, :, hd:] = float(fmax)
+                else:
+                    c_f = jt.zeros((1, bs, 1, 2 * hd), dtype="float32")
+                    c_f[:, :, :, hd:] = float(fmax)
+                bt_f = jt.array(np.array([[0]], dtype=np.int32))
+                sl_f = jt.array(np.array([6], dtype=np.int32))
+                o_dec = jt.nn.paged_attention(q_f, c_f, None, sl_f, bt_f, scale=1.0, causal=True, layout=layout)
+                o_pre = jt.nn.paged_attention(
+                    jt.zeros((2, 1, hd), dtype="float32"), c_f,
+                    jt.array(np.array([0, 2], dtype=np.int32)), sl_f, bt_f, scale=1.0, causal=True, layout=layout,
+                )
+                for arr in (o_dec.numpy(), o_pre.numpy()):
+                    assert np.all(np.isfinite(arr)), f"Overflow in {layout}: {arr}"
+                    np.testing.assert_allclose(arr, np.full_like(arr, fmax), rtol=1e-5)
+
+            # P1-4 GQA split-K path (bhsd, head_dim=128, fp16, seq_len=160 -> active_segs=4)
+            q_sk = jt.zeros((1, 4, 128), dtype="float16")
+            c_sk = jt.zeros((20, 2, 8, 256), dtype="float16")
+            c_sk[:, :, :, 128:] = 60000.0
+            bt_sk = jt.array(np.arange(20, dtype=np.int32).reshape(1, 20))
+            sl_sk = jt.array(np.array([160], dtype=np.int32))
+            o_sk = jt.nn.paged_attention(q_sk, c_sk, None, sl_sk, bt_sk, scale=1.0, causal=True, layout="bhsd")
+            o_sk_np = o_sk.float32().numpy()
+            assert np.all(np.isfinite(o_sk_np)), f"Split-K overflow: {o_sk_np.min()}..{o_sk_np.max()}"
+            np.testing.assert_allclose(o_sk_np, np.full_like(o_sk_np, 60000.0), rtol=1e-2)
+            assert hits["decode"] >= 4 and hits["prefill"] >= 3
