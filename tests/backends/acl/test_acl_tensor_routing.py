@@ -371,6 +371,7 @@ class DomainRouting(unittest.TestCase):
 
         class Var:
             requires_grad = True
+            is_finished = False
             ndim = 2
             shape = [2, 2]
             dtype = SimpleNamespace(is_float=lambda: False, is_complex=lambda: False)
@@ -382,9 +383,11 @@ class DomainRouting(unittest.TestCase):
             Var=Var, misc=SimpleNamespace(_cumsum_dim=lambda dim, ndim: dim % ndim),
             flags=SimpleNamespace(no_grad=False), no_grad=mock.MagicMock(),
         )
+        use_unified_scan = mock.Mock(return_value=True)
         scan = mock.Mock(return_value=None)
+        reduce_ext = mock.Mock(return_value=None)
         owners = {
-            "numerical": {"all", "any"},
+            "numerical": {"all", "any", "_try_lastdim_bool_reduce"},
             "shape_ops": {"flip", "split", "roll", "triu"},
             "scan": {"cumsum", "cub_cumsum", "_cumsum_dim", "_preserve_scan_grad"},
             "advanced_indexing": {"nonzero", "gather", "_scatter_into",
@@ -393,9 +396,14 @@ class DomainRouting(unittest.TestCase):
         owner = SimpleNamespace()
         for module, names in owners.items():
             bindings = {}
-            if module == "scan":
+            if module == "numerical":
+                bindings.update(_jt_flags=SimpleNamespace(profiler_enable=False),
+                                registered_kernel=lambda key, backend: None,
+                                _BACKEND_REDUCE_EXT=reduce_ext)
+            elif module == "scan":
                 # A declined native scan should still reach the provider.
-                bindings.update(_SCAN_BOUND=True, _JT_SCAN=jt, _BACKEND_SCAN=scan, _wraps=wraps)
+                bindings.update(_SCAN_BOUND=True, _JT_SCAN=jt, _BACKEND_SCAN=scan, _wraps=wraps,
+                                _scan_cuda_uses_unified=use_unified_scan)
             elif module == "advanced_indexing":
                 bindings.update(_CUDA_INDEXING_LOADED=True, _core=SimpleNamespace())
                 names = names | {"_ensure_cuda_indexing"}
@@ -413,6 +421,14 @@ class DomainRouting(unittest.TestCase):
         for name, args, key in cases:
             self.assertIs(getattr(owner, name)(*args), result)
             self.assertEqual(calls[-1][0], "tensor." + key)
+        # Default reductions bypass the fast path. A declined last-axis
+        # reduction must still delegate with the original axis and keepdims.
+        reduce_ext.assert_not_called()
+        for name in ("all", "any"):
+            self.assertIs(getattr(owner, name)(x, -1, keepdim=True), result)
+            self.assertEqual(calls[-1], ("tensor." + name, (x, -1, True)))
+        self.assertEqual(reduce_ext.call_count, 2)
+        use_unified_scan.assert_called_once_with("tensor.cumsum", "_cumsum_cuda_fast", x, 1)
         scan.assert_called_once_with(x, 1, False)
         jt.no_grad.assert_not_called()
 
