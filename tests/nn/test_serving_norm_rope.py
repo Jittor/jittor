@@ -536,3 +536,53 @@ def test_serving_norm_rope_p1_underflow_eps_overflow_and_rotary0_cuda_spy(monkey
                     ybp = jt.nn.rms_norm_exact(jt.array(xb), jt.array(wb), eps=1e-5)
                 np.testing.assert_allclose(ybc.numpy(), ybp.numpy(), rtol=1e-4, atol=1e-5)
                 assert hits["rms"] >= 4 and hits["qk"] >= 3
+
+
+def test_rms_norm_mid_small_backward_and_subnormal_eps_parity():
+    """P1-1: CUDA rsqrt backward around 1e-12/1e-14/1e-15 must match analytical gradients without overflow.
+    P1-2: Subnormal FP32 eps values (e.g. 8e-46, FLT_TRUE_MIN, midpoints) must match CPU and CUDA."""
+    devs = [0, 1] if jt.has_cuda else [0]
+    for dev_cuda in devs:
+        with jt.flag_scope(use_cuda=dev_cuda):
+            for mag in (1e-12, 1e-14, 1e-15):
+                x = jt.array(np.array([[mag, mag]], dtype=np.float32), dtype="float32").start_grad()
+                y = jt.nn.rms_norm_exact(x, eps=0.0)
+                np.testing.assert_allclose(y.numpy(), np.array([[1.0, 1.0]], dtype=np.float32), rtol=1e-5)
+                gx = jt.grad(y[0, 0], x).numpy()
+                expected = np.array([[0.5 / mag, -0.5 / mag]], dtype=np.float32)
+                assert np.all(np.isfinite(gx)), f"Non-finite rms_norm_exact grad dev={dev_cuda} mag={mag}: {gx}"
+                np.testing.assert_allclose(gx, expected, rtol=1e-4)
+
+                # Also verify qk_rms_norm_rotary_separate (rotary_dim=0) on the same magnitude
+                q = jt.array(np.array([[[mag, mag]]], dtype=np.float32), dtype="float32").start_grad()
+                k = jt.array(np.array([[[mag, mag]]], dtype=np.float32), dtype="float32").start_grad()
+                w = jt.ones((2,), dtype="float32").stop_grad()
+                cs_dummy = jt.zeros((2, 2), dtype="float32").stop_grad()
+                pos_dummy = jt.zeros((1,), dtype="int64").stop_grad()
+                q_out, k_out = jt.nn.qk_rms_norm_rotary_separate(
+                    q, k, w, w, cs_dummy, pos_dummy, rotary_dim=0, eps=0.0,
+                )
+                gq, gk = jt.grad(q_out[0, 0, 0] + k_out[0, 0, 0], [q, k])
+                for g_arr in (gq.numpy(), gk.numpy()):
+                    assert np.all(np.isfinite(g_arr)), f"Non-finite qk grad dev={dev_cuda} mag={mag}: {g_arr}"
+                    np.testing.assert_allclose(g_arr.reshape(1, 2), expected, rtol=1e-4)
+
+    # P1-2: CPU/CUDA & grad/no-grad parity for accepted subnormal FP32 eps values
+    f32_min_sub = float(np.nextafter(np.float32(0.0), np.float32(1.0)))  # ~1.401298e-45
+    sub_eps_cases = (8e-46, f32_min_sub, 1.5 * f32_min_sub, 2.5 * f32_min_sub)
+    x_sub_np = np.array([[3e-23, 3e-23]], dtype=np.float32)
+    for eps_val in sub_eps_cases:
+        with jt.flag_scope(use_cuda=0), jt.no_grad():
+            y_cpu = jt.nn.rms_norm_exact(jt.array(x_sub_np), eps=eps_val).numpy()
+        with jt.flag_scope(use_cuda=0):
+            xg = jt.array(x_sub_np).start_grad()
+            y_cpu_g = jt.nn.rms_norm_exact(xg, eps=eps_val).numpy()
+        np.testing.assert_allclose(y_cpu, y_cpu_g, rtol=1e-5, atol=1e-6)
+        if jt.has_cuda:
+            with jt.flag_scope(use_cuda=1), jt.no_grad():
+                y_cuda = jt.nn.rms_norm_exact(jt.array(x_sub_np), eps=eps_val).numpy()
+            with jt.flag_scope(use_cuda=1):
+                xg_c = jt.array(x_sub_np).start_grad()
+                y_cuda_g = jt.nn.rms_norm_exact(xg_c, eps=eps_val).numpy()
+            np.testing.assert_allclose(y_cuda, y_cpu, rtol=1e-5, atol=1e-6)
+            np.testing.assert_allclose(y_cuda_g, y_cpu, rtol=1e-5, atol=1e-6)

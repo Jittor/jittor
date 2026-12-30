@@ -102,7 +102,7 @@ def rotary_inv_freq(rotary_dim, base=10000.0):
 
 
 def _validate_acc_scalars(eps_f, offset_f, dtype):
-    """Validate eps and weight_offset against the actual accumulation dtype."""
+    """Validate and canonicalize eps and weight_offset to the accumulation dtype."""
     if dtype != "float64":
         with np.errstate(over="ignore", under="ignore"):
             eps_f32 = float(np.float32(eps_f))
@@ -111,6 +111,8 @@ def _validate_acc_scalars(eps_f, offset_f, dtype):
             raise ValueError("eps must be representable without underflow/overflow in float32, got %r" % (eps_f,))
         if not math.isfinite(off_f32):
             raise ValueError("weight_offset must be finite in float32, got %r" % (offset_f,))
+        return eps_f32, off_f32
+    return float(eps_f), float(offset_f)
 
 
 def _fixed_tree_sum_last(v, jt):
@@ -128,14 +130,19 @@ def _fixed_tree_sum_last(v, jt):
 
 def _rms_normalize_portable(norm_in, eps_f, acc_dtype, batch_invariant, jt):
     """Overflow- and underflow-safe differentiable RMS normalization along the last dimension."""
-    lo = 1e-100 if acc_dtype == "float64" else 1e-15
-    hi = 1e100 if acc_dtype == "float64" else 1e15
     amax = jt.abs(norm_in).max(dim=-1, keepdims=True).stop_grad()
-    sqrt_eps = math.sqrt(float(eps_f)) if float(eps_f) > 0.0 else 0.0
+    if float(eps_f) > 0.0:
+        sqrt_eps = (
+            float(np.sqrt(np.float32(eps_f)))
+            if acc_dtype != "float64"
+            else math.sqrt(float(eps_f))
+        )
+    else:
+        sqrt_eps = 0.0
     scale_raw = (jt.maximum(amax, sqrt_eps) if sqrt_eps > 0.0 else amax).stop_grad()
-    need_scale = (
-        jt.isfinite(amax) & (scale_raw > 0.0) & ((scale_raw > hi) | (scale_raw < lo))
-    ).stop_grad()
+    # Always rescale finite positive rows by max(amax, sqrt_eps) so var + eps_scaled
+    # stays in [1/D, 2] and rsqrt^3 in CUDA backward can never overflow FP32.
+    need_scale = (jt.isfinite(amax) & (scale_raw > 0.0)).stop_grad()
     ones = jt.ones_like(amax).stop_grad()
     scale = jt.where(need_scale, scale_raw, ones).stop_grad()
     scaled_in = norm_in / scale
@@ -277,7 +284,7 @@ def qk_rms_norm_rotary_separate(
     dtype = _dtype_name(query.dtype)
     if dtype not in _FLOAT_DTYPES:
         raise ValueError("query dtype must be one of %r, got %s" % (_FLOAT_DTYPES, dtype))
-    _validate_acc_scalars(eps_f, offset_f, dtype)
+    eps_f, offset_f = _validate_acc_scalars(eps_f, offset_f, dtype)
     if _dtype_name(key.dtype) != dtype:
         raise ValueError("query and key must have matching dtypes")
     if _dtype_name(q_weight.dtype) not in _FLOAT_DTYPES or _dtype_name(k_weight.dtype) not in _FLOAT_DTYPES:
@@ -445,7 +452,7 @@ def rms_norm_exact(
     dtype = _dtype_name(x.dtype)
     if dtype not in _FLOAT_DTYPES:
         raise ValueError("x dtype must be one of %r, got %s" % (_FLOAT_DTYPES, dtype))
-    _validate_acc_scalars(eps_f, offset_f, dtype)
+    eps_f, offset_f = _validate_acc_scalars(eps_f, offset_f, dtype)
     x_shape = tuple(int(s) for s in x.shape)
     if len(x_shape) < 1 or x_shape[-1] <= 0:
         raise ValueError("x must have at least 1 dimension and positive trailing width")
