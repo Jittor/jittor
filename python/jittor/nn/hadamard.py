@@ -2,13 +2,8 @@
 import math
 import numpy as np
 
-import jittor as jt
-from jittor._core.dtypes import dtype_name as _jittor_dtype_name
-from jittor._core.flags import _output_requires_grad
-from jittor._core.var import device_scope_like
-from jittor._runtime.dispatch import try_dispatch
-
 _SUPPORTED_DTYPES = ("float16", "bfloat16", "float32", "float64")
+_HADAMARD_FUNCTION_CLS = None
 
 
 def _validate_scale(scale):
@@ -21,6 +16,9 @@ def _validate_scale(scale):
 
 
 def _hadamard_portable(x, scale_f, out_dtype, orig_shape, numel, width):
+    import jittor as jt
+    from jittor._core.var import device_scope_like
+
     amp_off = getattr(getattr(jt, "amp_flags", None), "disabled", 0)
     if numel == 0:
         with jt.flag_scope(auto_convert_64_to_32=0, amp_reg=amp_off), \
@@ -71,44 +69,56 @@ def _hadamard_portable(x, scale_f, out_dtype, orig_shape, numel, width):
         return h.reshape(orig_shape).cast(out_dtype)
 
 
-class _HadamardTransformFunction(jt.Function):
-    """Differentiable Sylvester FWHT with self-adjoint overflow-safe backward.
+def _get_hadamard_function_cls():
+    global _HADAMARD_FUNCTION_CLS
+    if _HADAMARD_FUNCTION_CLS is not None:
+        return _HADAMARD_FUNCTION_CLS
 
-    Because the Sylvester Hadamard matrix ``H_n`` is symmetric, the adjoint of
-    ``y = scale * (x @ H_n)`` is ``dx = scale * (dy @ H_n)`` -- the identical
-    transform applied independently to ``grad_output`` with its own per-row
-    overflow guard, avoiding premature ``grad_output * (scale * width)``
-    overflow when differentiating through a prescaled forward row.
-    """
+    import jittor as jt
+    from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+    from jittor._core.var import device_scope_like
 
-    def __init__(self, scale_f, out_dtype, orig_shape, numel, width):
-        self.scale_f = scale_f
-        self.out_dtype = out_dtype
-        self.orig_shape = orig_shape
-        self.numel = numel
-        self.width = width
+    class _HadamardTransformFunction(jt.Function):
+        """Differentiable Sylvester FWHT with self-adjoint overflow-safe backward.
 
-    def execute(self, x):
-        return _hadamard_portable(
-            x, self.scale_f, self.out_dtype, self.orig_shape, self.numel, self.width
-        )
+        Because the Sylvester Hadamard matrix ``H_n`` is symmetric, the adjoint of
+        ``y = scale * (x @ H_n)`` is ``dx = scale * (dy @ H_n)`` -- the identical
+        transform applied independently to ``grad_output`` with its own per-row
+        overflow guard, avoiding premature ``grad_output * (scale * width)``
+        overflow when differentiating through a prescaled forward row.
+        """
 
-    def grad(self, grad_output):
-        if grad_output is None:
-            return None
-        amp_off = getattr(getattr(jt, "amp_flags", None), "disabled", 0)
-        g_dtype = _jittor_dtype_name(grad_output.dtype)
-        if g_dtype != self.out_dtype:
-            with jt.flag_scope(auto_convert_64_to_32=0, amp_reg=amp_off), \
-                 device_scope_like(grad_output, prefer_reference=True):
-                grad_output = grad_output.cast("float64")
-            gx = hadamard_transform(grad_output, scale=self.scale_f)
-            if self.out_dtype != "float64":
+        def __init__(self, scale_f, out_dtype, orig_shape, numel, width):
+            self.scale_f = scale_f
+            self.out_dtype = out_dtype
+            self.orig_shape = orig_shape
+            self.numel = numel
+            self.width = width
+
+        def execute(self, x):
+            return _hadamard_portable(
+                x, self.scale_f, self.out_dtype, self.orig_shape, self.numel, self.width
+            )
+
+        def grad(self, grad_output):
+            if grad_output is None:
+                return None
+            amp_off = getattr(getattr(jt, "amp_flags", None), "disabled", 0)
+            g_dtype = _jittor_dtype_name(grad_output.dtype)
+            if g_dtype != self.out_dtype:
                 with jt.flag_scope(auto_convert_64_to_32=0, amp_reg=amp_off), \
                      device_scope_like(grad_output, prefer_reference=True):
-                    gx = gx.cast(self.out_dtype)
-            return gx
-        return hadamard_transform(grad_output, scale=self.scale_f)
+                    grad_output = grad_output.cast("float64")
+                gx = hadamard_transform(grad_output, scale=self.scale_f)
+                if self.out_dtype != "float64":
+                    with jt.flag_scope(auto_convert_64_to_32=0, amp_reg=amp_off), \
+                         device_scope_like(grad_output, prefer_reference=True):
+                        gx = gx.cast(self.out_dtype)
+                return gx
+            return hadamard_transform(grad_output, scale=self.scale_f)
+
+    _HADAMARD_FUNCTION_CLS = _HadamardTransformFunction
+    return _HADAMARD_FUNCTION_CLS
 
 
 def hadamard_transform(x, *, scale=1.0):
@@ -127,7 +137,16 @@ def hadamard_transform(x, *, scale=1.0):
     ``O(N log N)`` butterfly implementation in float64 with overflow-safe
     per-row power-of-two prescaling for extreme float64 magnitudes, a
     self-adjoint custom backward pass, and casts back to ``x.dtype``.
+    Note: when a float64 row triggers per-row overflow prescaling
+    (``max(|row|) > 2^(1022 - log2(n))``), every entry in that row is
+    prescaled by ``1 / n`` before the butterfly, so deep subnormal entries in
+    the same extreme-magnitude row may underflow prior to cancellation.
     """
+    import jittor as jt
+    from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+    from jittor._core.flags import _output_requires_grad
+    from jittor._runtime.dispatch import try_dispatch
+
     if not isinstance(x, jt.Var):
         raise TypeError("hadamard_transform expects a jittor.Var input")
     if x.ndim < 1:
@@ -159,7 +178,7 @@ def hadamard_transform(x, *, scale=1.0):
             return fast
 
     if _output_requires_grad(x):
-        return _HadamardTransformFunction(
+        return _get_hadamard_function_cls()(
             scale_f, out_dtype, orig_shape, numel, width
         )(x)
 

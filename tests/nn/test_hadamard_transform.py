@@ -471,6 +471,50 @@ class TestHadamardTransform(unittest.TestCase):
                     expected = signs * mag if mag != 0.0 else np.zeros((1, w), dtype=np.float64)
                     np.testing.assert_array_equal(gxb, expected)
 
+    def test_cuda_direct_fp64_rounding_boundaries(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA not available")
+        # Direct FP64 -> FP16/BF16 rounding must avoid FP64 -> FP32 -> FP16/BF16 double rounding.
+        # FP16: 65504 + 16 - 2**-10 = 65519.9990234375 < 65520 (halfway to inf), so direct
+        # rounding yields 65504.0 while double rounding via FP32 overflows to +inf.
+        # BF16: (1 + 2**-7) + 2**-8 - 2**-25 < 1 + 2**-7 + 2**-8 (tie with odd LSB), so direct
+        # rounding yields 1 + 2**-7 while double rounding via FP32 rounds up to 1 + 2**-6.
+        with jt.flag_scope(use_cuda=1, auto_convert_64_to_32=0), jt.no_grad():
+            for width in (4, 64, 4096):
+                fp16_row = np.zeros((1, width), dtype=np.float16)
+                fp16_row[0, 0] = np.float16(65504.0)
+                fp16_row[0, 1] = np.float16(16.0)
+                fp16_row[0, 2] = np.float16(-(2.0 ** -10))
+                y16 = jt.nn.hadamard_transform(jt.array(fp16_row), scale=1.0).float64().numpy()
+                self.assertEqual(y16[0, 0], 65504.0, f"FP16 double-rounding overflow at width={width}")
+
+                # Subnormal & negative-zero preservation for FP16
+                sub16 = np.zeros((1, width), dtype=np.float16)
+                sub16[0, 0] = np.float16(2.0 ** -24)
+                sub16[0, 1] = np.float16(2.0 ** -24)
+                y16_sub = jt.nn.hadamard_transform(jt.array(sub16), scale=0.5).float64().numpy()
+                self.assertEqual(y16_sub[0, 0], 2.0 ** -24)
+
+                # BF16 double-rounding boundary
+                bf16_vals = np.zeros((1, width), dtype=np.float32)
+                bf16_vals[0, 0] = np.float32(1.0 + 2.0 ** -7)
+                bf16_vals[0, 1] = np.float32(2.0 ** -8)
+                bf16_vals[0, 2] = np.float32(-(2.0 ** -25))
+                x_bf16 = jt.array(bf16_vals).cast("bfloat16")
+                y_bf16 = jt.nn.hadamard_transform(x_bf16, scale=1.0).float64().numpy()
+                self.assertEqual(
+                    y_bf16[0, 0],
+                    1.0 + 2.0 ** -7,
+                    f"BF16 double-rounding mismatch at width={width}: got {y_bf16[0, 0]!r}",
+                )
+
+                # BF16 subnormal rounding boundary
+                sub_bf = np.zeros((1, width), dtype=np.float32)
+                sub_bf[0, 0] = np.float32(2.0 ** -133)
+                sub_bf[0, 1] = np.float32(2.0 ** -133)
+                y_bf_sub = jt.nn.hadamard_transform(jt.array(sub_bf).cast("bfloat16"), scale=0.5).float64().numpy()
+                self.assertEqual(y_bf_sub[0, 0], 2.0 ** -133)
+
 
 if __name__ == "__main__":
     unittest.main()

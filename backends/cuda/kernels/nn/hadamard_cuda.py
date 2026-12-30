@@ -25,6 +25,8 @@ _HADAMARD_CUDA_HEADER = r"""
 #include <stdint.h>
 #include <stdexcept>
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
 
 namespace jittor_hadamard_cuda {
 
@@ -56,10 +58,116 @@ struct NeedsFp64Guard<double> {
     static constexpr bool value = true;
 };
 
+__device__ __forceinline__ uint16_t double_to_fp16_bits(double v) {
+    const uint64_t bits = static_cast<uint64_t>(__double_as_longlong(v));
+    const uint16_t sign = static_cast<uint16_t>((bits >> 48) & 0x8000ULL);
+    const int exp = static_cast<int>((bits >> 52) & 0x7FFULL);
+    const uint64_t mant = bits & 0x000FFFFFFFFFFFFFULL;
+    if (exp == 0x7FF) {
+        if (mant == 0ULL) {
+            return static_cast<uint16_t>(sign | 0x7C00u);
+        }
+        return static_cast<uint16_t>(sign | 0x7E00u | static_cast<uint16_t>(mant >> 42));
+    }
+    if (exp == 0) {
+        return sign;
+    }
+    const int e = exp - 1023;
+    const int h_exp = e + 15;
+    if (h_exp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7C00u);
+    }
+    if (h_exp >= 1) {
+        uint16_t res = static_cast<uint16_t>((static_cast<uint16_t>(h_exp) << 10) | static_cast<uint16_t>(mant >> 42));
+        const uint64_t rem = mant & ((1ULL << 42) - 1ULL);
+        const uint64_t half = 1ULL << 41;
+        if (rem > half || (rem == half && (res & 1u))) {
+            res = static_cast<uint16_t>(res + 1u);
+        }
+        return static_cast<uint16_t>(sign | res);
+    }
+    if (e < -25) {
+        return sign;
+    }
+    if (e == -25) {
+        return (mant != 0ULL) ? static_cast<uint16_t>(sign | 1u) : sign;
+    }
+    const int shift = 1 - h_exp;
+    const int total_shift = 42 + shift;
+    const uint64_t sig = (1ULL << 52) | mant;
+    uint64_t kept = sig >> total_shift;
+    const uint64_t rem = sig & ((1ULL << total_shift) - 1ULL);
+    const uint64_t half = 1ULL << (total_shift - 1);
+    if (rem > half || (rem == half && (kept & 1ULL))) {
+        kept += 1ULL;
+    }
+    return static_cast<uint16_t>(sign | static_cast<uint16_t>(kept));
+}
+
+__device__ __forceinline__ uint16_t double_to_bf16_bits(double v) {
+    const uint64_t bits = static_cast<uint64_t>(__double_as_longlong(v));
+    const uint16_t sign = static_cast<uint16_t>((bits >> 48) & 0x8000ULL);
+    const int exp = static_cast<int>((bits >> 52) & 0x7FFULL);
+    const uint64_t mant = bits & 0x000FFFFFFFFFFFFFULL;
+    if (exp == 0x7FF) {
+        if (mant == 0ULL) {
+            return static_cast<uint16_t>(sign | 0x7F80u);
+        }
+        return static_cast<uint16_t>(sign | 0x7FC0u | static_cast<uint16_t>(mant >> 45));
+    }
+    if (exp == 0) {
+        return sign;
+    }
+    const int e = exp - 1023;
+    const int bf_exp = e + 127;
+    if (bf_exp >= 255) {
+        return static_cast<uint16_t>(sign | 0x7F80u);
+    }
+    if (bf_exp >= 1) {
+        uint16_t res = static_cast<uint16_t>((static_cast<uint16_t>(bf_exp) << 7) | static_cast<uint16_t>(mant >> 45));
+        const uint64_t rem = mant & ((1ULL << 45) - 1ULL);
+        const uint64_t half = 1ULL << 44;
+        if (rem > half || (rem == half && (res & 1u))) {
+            res = static_cast<uint16_t>(res + 1u);
+        }
+        return static_cast<uint16_t>(sign | res);
+    }
+    if (e < -134) {
+        return sign;
+    }
+    if (e == -134) {
+        return (mant != 0ULL) ? static_cast<uint16_t>(sign | 1u) : sign;
+    }
+    const int shift = 1 - bf_exp;
+    const int total_shift = 45 + shift;
+    const uint64_t sig = (1ULL << 52) | mant;
+    uint64_t kept = sig >> total_shift;
+    const uint64_t rem = sig & ((1ULL << total_shift) - 1ULL);
+    const uint64_t half = 1ULL << (total_shift - 1);
+    if (rem > half || (rem == half && (kept & 1ULL))) {
+        kept += 1ULL;
+    }
+    return static_cast<uint16_t>(sign | static_cast<uint16_t>(kept));
+}
+
 template <typename OutT>
 struct StoreOut {
     __device__ __forceinline__ static OutT store(double v) {
         return static_cast<OutT>(static_cast<float>(v));
+    }
+};
+
+template <>
+struct StoreOut<__half> {
+    __device__ __forceinline__ static __half store(double v) {
+        return __ushort_as_half(double_to_fp16_bits(v));
+    }
+};
+
+template <>
+struct StoreOut<__nv_bfloat16> {
+    __device__ __forceinline__ static __nv_bfloat16 store(double v) {
+        return __ushort_as_bfloat16(double_to_bf16_bits(v));
     }
 };
 
