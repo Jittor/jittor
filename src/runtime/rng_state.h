@@ -72,4 +72,9 @@ void rng_manual_seed(const string& backend, uint64 seed, int device=-1);
 // @pyjt(rng_manual_seed_all)
 void rng_manual_seed_all(const string& backend, uint64 seed);
 
+// Reserve a reproducible (seed, step) token from live backend RNG state so
+// sequential captures diverge and any explicit reseed (including A -> A) resets.
+// @pyjt(_reserve_live_rng_token)
+vector<uint64> reserve_live_rng_token(const string& backend, int device=-1);
+
 } // namespace jittor
