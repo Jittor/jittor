@@ -4,6 +4,7 @@ from jittor._core.dtypes import dtype_name
 
 
 _gelu_training_cuda = None
+_gelu_inference_cuda = None
 
 _GELU_FWD = r"""
 __global__ static void __launch_bounds__(GELU_VECTOR_THREADS) gelu_forward_vec16(
@@ -461,6 +462,7 @@ def _install_gelu_training_cuda(jt, output_requires_grad, optional_kernel):
             source = _GELU_EXACT_FWD
         return jt.code(x.shape, x.dtype, [x], cuda_src=source).stop_grad()
 
-    global _gelu_training_cuda
+    global _gelu_training_cuda, _gelu_inference_cuda
     _gelu_training_cuda = gelu_training_cuda
+    _gelu_inference_cuda = gelu_inference_cuda
     return gelu_training_cuda
