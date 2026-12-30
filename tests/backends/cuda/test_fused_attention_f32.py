@@ -226,6 +226,37 @@ class TestFusedAttentionF32(unittest.TestCase):
             for got, want in zip(jt.fetch_sync(result), expected):
                 np.testing.assert_allclose(got, want, atol=2e-5, rtol=1e-4)
 
+    def test_captured_width_outside_tile_matches_forward_and_gradients(self):
+        from jittor.nn.functional import attention
+
+        # Width 80 exceeds the 64-wide specialization but fits the score budget.
+        rng = np.random.default_rng(43)
+        query_shape = (2, 8, 147, 80)
+        key_shape = (2, 8, 157, 80)
+        arrays = [rng.standard_normal(shape, dtype=np.float32)
+                  for shape in (query_shape, key_shape, key_shape, query_shape)]
+        q, k, v, cotangent = arrays
+        expected = _reference(q, k, v, False, cotangent)
+
+        def step(query, key, value, cot):
+            output = scaled_dot_product_attention(query, key, value)
+            gradients = jt.grad((output * cot).sum(), [query, key, value])
+            return [output, *gradients]
+
+        with jt.flag_scope(backend_fallback="error"), \
+                patch.object(attention, "_composite", wraps=attention._composite) as observed:
+            captured = jt.capture_step(step)
+            inputs = [jt.array(array) for array in arrays]
+            for _ in range(5):
+                results = captured(*inputs)
+                jt.sync(results, device_sync=True)
+            observed.assert_called()
+            self.assertGreater(captured.stats["graph"], 0)
+            self.assertEqual(len(results), len(expected))
+            self.assertTrue(all(t.location() == "device" for t in results))
+            for actual, reference in zip(jt.fetch_sync(results), expected):
+                np.testing.assert_allclose(actual, reference, atol=2e-5, rtol=1e-4)
+
     def test_constant_values_have_zero_query_and_key_gradients(self):
         rng = np.random.RandomState(913)
         shape = (1, 1, 7, 6)

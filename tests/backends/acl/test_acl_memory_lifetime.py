@@ -156,6 +156,48 @@ def main():
                                          "caller_device": caller, "result": list(result)}), flush=True)
 
 
+def test_driver_reserve_only_reclaims_idle_segments():
+    from _helpers import capability
+    if not capability.check_accelerator("acl", backend=jt).enabled:
+        pytest.skip("real ACL device required for allocator reclamation")
+    # Exercise actual cached ACL allocations with a supplied free-memory
+    # reading. Do not fill a shared card just to cross the reserve threshold.
+    source = r'''
+#include "runtime/backend.h"
+#include "mem/allocator/sfrl_allocator.h"
+
+namespace jittor {
+// @pyjt(check_driver_reserve)
+vector<int> check_driver_reserve() {
+    const int index = backend_ops(BackendId::Acl).current_device();
+    const Device device{BackendId::Acl, index};
+    auto* pool = get_regular_allocator(device, false);
+    const size_t mib = size_t(1) << 20;
+    pool->gc();
+    Allocation live(pool, 32 * mib);
+    const auto floor = sfrl_device_reserved_bytes(index);
+    {
+        Allocation first(pool, 32 * mib);
+        Allocation second(pool, 32 * mib);
+    }
+    const auto peak = sfrl_device_reserved_bytes(index);
+    // On an 8 GiB device the reserve is 256 MiB.
+    sfrl_reserve_for_driver(device, 256 * mib, 8192 * mib);
+    const auto exact = sfrl_device_reserved_bytes(index);
+    sfrl_reserve_for_driver(device, 255 * mib, 8192 * mib);
+    const auto one = sfrl_device_reserved_bytes(index);
+    sfrl_reserve_for_driver(device, 0, 8192 * mib);
+    const auto all = sfrl_device_reserved_bytes(index);
+    return {int(peak > floor), int(exact == peak), int(floor < one && one < peak), int(all == floor)};
+}
+} // namespace jittor
+'''
+    with jt.flag_scope(use_acl=1, use_cuda=1, sfrl_trim_before_grow=1):
+        jt.sync_all(True)
+        probe = jittor_utils.compile_module(source, jt.compiler.cc_flags)
+        assert list(probe.check_driver_reserve()) == [1, 1, 1, 1]
+
+
 @pytest.mark.parametrize("kind", ["device", "pinned"])
 def test_raw_free_waits_for_queued_use_and_preserves_data(kind):
     from _helpers import capability
