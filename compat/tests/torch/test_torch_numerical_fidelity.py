@@ -1992,18 +1992,19 @@ class TestTorchNumericalFidelity(unittest.TestCase):
         self.assertIn("device", record.detail)
 
     def test_native_owner_family_is_re_exported_not_wrapped(self):
-        """These three keep the *native* object as the stable one.
+        """These native-owned APIs keep the *native* object as the stable one.
 
         Wrapping them produced a second function object for the same API, so
         ``torch.repeat_interleave is jittor.repeat_interleave`` stopped holding
         and the object no longer pickled back to its ``jittor.misc`` owner --
-        two structure gates were red on exactly that.
+        two structure gates were red on exactly that. (``torch.tensordot`` now
+        uses its own Torch frontend owner tested in
+        ``test_tensordot_frontend_owner_and_result_type``.)
         """
         numerical = importlib.import_module(
             "jittor.compat.torch.installers.numerical")
         owners = {
             "outer": "jittor._core.var",
-            "tensordot": "jittor.nn.functional.tensor",
             "repeat_interleave": "jittor.ops.shape_ops",
         }
         for name, owner_module in owners.items():
@@ -2073,6 +2074,25 @@ class TestTorchNumericalFidelity(unittest.TestCase):
         self.assertIs(record.level, fidelity.Fidelity.APPROXIMATE)
         self.assertIn("native", record.detail)
         self.assertIn("device", record.detail)
+
+    def test_tensordot_frontend_owner_and_result_type(self):
+        import pickle
+        from jittor.compat.torch.fidelity import fidelity_of
+
+        numerical = importlib.import_module("jittor.compat.torch.installers.numerical")
+        for implementation, owner in (
+            (_native_jittor.tensordot, "jittor.nn.functional.tensor"),
+            (numerical.tensordot, "jittor.compat.torch.installers.numerical.linalg"),
+        ):
+            with self.subTest(owner=owner):
+                self.assertEqual(implementation.__module__, owner)
+                self.assertIs(importlib.import_module(owner).tensordot, implementation)
+                self.assertIs(pickle.loads(pickle.dumps(implementation)), implementation)
+
+        raw = _native_jittor.ones((2, 2), dtype="float32")
+        self.assertIs(type(_native_jittor.tensordot(raw, raw, dims=1)), type(raw))
+        self.assertIs(type(torch.tensordot(raw, raw, dims=1)), torch.Tensor)
+        self.assertIn("supports out=", fidelity_of("torch.tensordot").detail)
 
     def test_repeat_interleave_is_a_stable_module_level_object(self):
         numerical = importlib.import_module(
