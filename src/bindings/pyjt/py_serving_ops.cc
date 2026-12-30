@@ -977,8 +977,20 @@ struct FastCudaStepReplay {
 
     vector<FastArgSlot> pos_slots;
     vector<FastKwargSlot> kw_slots;
+    struct FastDirectInputSpec {
+        uintptr_t mem_ptr = 0;
+        NanoVector shape;
+        NanoString dtype;
+        int device_index = 0;
+    };
+    bool direct_inputs = false;
+    std::atomic<bool> retired{false};
+    vector<FastDirectInputSpec> direct_input_specs;
     vector<PyObject*> target_objs;
     vector<VarHolder*> targets;
+    size_t input_count() const {
+        return direct_inputs ? direct_input_specs.size() : targets.size();
+    }
     vector<PyObject*> pending_root_objs;
     vector<VarHolder*> pending_roots;
     vector<FastFoldedLeaf> folded_leaves;
@@ -1436,7 +1448,7 @@ PyObject* build_fast_cuda_step_replay(
     PyObject* guards, PyObject* prologue_hooks, PyObject* out_requires_grad,
     PyObject* diff_leaves, PyObject* graph_outs, int output_kind,
     PyObject* object_arguments, PyObject* scalar_guards, PyObject* leaf_ptr_guards,
-    PyObject* direct_out_state, PyObject* fast_module_modes) {
+    PyObject* direct_out_state, PyObject* fast_module_modes, bool direct_inputs) {
     if (!graph_handle || output_kind < 0 || output_kind > 3) Py_RETURN_NONE;
     if (!PyTuple_Check(pos_args)) Py_RETURN_NONE;
     if (kwargs != Py_None && !PyDict_Check(kwargs)) Py_RETURN_NONE;
@@ -1491,8 +1503,34 @@ PyObject* build_fast_cuda_step_replay(
         return true;
     };
 
-    if (!collect_var_holders(targets, state->target_objs, state->targets)) Py_RETURN_NONE;
-    if ((int)state->targets.size() != next_input_idx) Py_RETURN_NONE;
+    state->direct_inputs = direct_inputs;
+    if (direct_inputs) {
+        const Device expected_dev{state->backend, current_device()};
+        PyObjHolder seq(PySequence_Fast(targets, "direct_inputs"));
+        if (!seq.obj) { PyErr_Clear(); Py_RETURN_NONE; }
+        Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
+        if ((int)n != next_input_idx) Py_RETURN_NONE;
+        PyObject** items = PySequence_Fast_ITEMS(seq.obj);
+        state->direct_input_specs.reserve(n);
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            if (!PyObject_TypeCheck(items[i], &PyjtVarHolder.ht_type)) Py_RETURN_NONE;
+            VarHolder* vh = GET_RAW_PTR(VarHolder, items[i]);
+            if (!expect_no_grad && vh->get_requires_grad()) Py_RETURN_NONE;
+            Var* v = vh->var;
+            if (!v || !v->is_finished() || !v->is_contiguous() || !v->size
+                    || !v->mem_ptr || !v->allocator
+                    || v->flag(VarFlags::_execution_failed))
+                Py_RETURN_NONE;
+            const Device owner = allocation_device(v->allocator);
+            if (owner.backend != expected_dev.backend || owner.index != expected_dev.index)
+                Py_RETURN_NONE;
+            state->direct_input_specs.push_back(
+                {reinterpret_cast<uintptr_t>(v->mem_ptr), v->shape, v->dtype(), expected_dev.index});
+        }
+    } else {
+        if (!collect_var_holders(targets, state->target_objs, state->targets)) Py_RETURN_NONE;
+        if ((int)state->targets.size() != next_input_idx) Py_RETURN_NONE;
+    }
     if (!collect_var_holders(pending_roots, state->pending_root_objs, state->pending_roots))
         Py_RETURN_NONE;
     if (!collect_var_holders(graph_outs, state->graph_out_objs, state->graph_outs))
@@ -1774,7 +1812,8 @@ bool match_fast_cuda_step_replay_args(PyObject* capsule, PyObject* args, PyObjec
         PyCapsule_GetPointer(capsule, kFastCudaStepReplayCapsule));
     if (!state) { PyErr_Clear(); return false; }
     if (bool(runtime_flag_no_grad()) != state->expect_no_grad) return false;
-    vector<VarHolder*> given(state->targets.size(), nullptr);
+    const size_t n_inputs = state->input_count();
+    vector<VarHolder*> given(n_inputs, nullptr);
     return match_call_args(*state, args, kwargs, &given);
 }
 
@@ -1787,12 +1826,49 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
     auto* state = static_cast<FastCudaStepReplay*>(
         PyCapsule_GetPointer(capsule, kFastCudaStepReplayCapsule));
     if (!state) { PyErr_Clear(); Py_RETURN_NONE; }
-    if (state->backend != backend || bool(runtime_flag_no_grad()) != state->expect_no_grad)
+    if (state->retired.load(std::memory_order_acquire)
+            || state->backend != backend
+            || bool(runtime_flag_no_grad()) != state->expect_no_grad)
         Py_RETURN_NONE;
 
-    const size_t n_inputs = state->targets.size();
+    const size_t n_inputs = state->input_count();
     vector<VarHolder*> given(n_inputs, nullptr);
     if (!match_call_args(*state, args, kwargs, &given))
+        Py_RETURN_NONE;
+
+    const Device device{backend, current_device()};
+    auto ready_on_device = [device](Var* value) {
+        if (!value->is_finished() || !value->is_contiguous() || !value->size
+                || !value->mem_ptr || !value->allocator
+                || value->flag(VarFlags::_execution_failed))
+            return false;
+        const Device owner = allocation_device(value->allocator);
+        return owner.backend == device.backend && owner.index == device.index;
+    };
+    auto overlaps = [](const Var* a, const Var* b) {
+        auto x = reinterpret_cast<uintptr_t>(a->mem_ptr);
+        auto y = reinterpret_cast<uintptr_t>(b->mem_ptr);
+        return x <= y ? y - x < a->size : x - y < b->size;
+    };
+    auto direct_inputs_match = [&]() {
+        for (size_t i = 0; i < n_inputs; ++i) {
+            if (!state->expect_no_grad && given[i]->get_requires_grad())
+                return false;
+            Var* source = given[i]->var;
+            const auto& spec = state->direct_input_specs[i];
+            if (spec.device_index != device.index
+                    || !ready_on_device(source)
+                    || reinterpret_cast<uintptr_t>(source->mem_ptr) != spec.mem_ptr
+                    || source->shape != spec.shape || source->dtype() != spec.dtype)
+                return false;
+        }
+        return true;
+    };
+    // For direct-input variants, validate caller input pointers/device/shape/dtype
+    // BEFORE running arbitrary Python guards or entering PoolScopeGuard/async_exec_wait.
+    // This prevents mismatched slots in a multi-variant pool from firing Python
+    // guards or stalling async execution on every call.
+    if (state->direct_inputs && !direct_inputs_match())
         Py_RETURN_NONE;
 
     for (size_t i = 0; i < state->obj_arg_roots.size(); ++i) {
@@ -1861,21 +1937,12 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
         if (eq < 0) { PyErr_Clear(); Py_RETURN_NONE; }
         if (eq != 1) Py_RETURN_NONE;
     }
-
-    const Device device{backend, current_device()};
-    auto ready_on_device = [device](Var* value) {
-        if (!value->is_finished() || !value->is_contiguous() || !value->size
-                || !value->mem_ptr || !value->allocator
-                || value->flag(VarFlags::_execution_failed))
-            return false;
-        const Device owner = allocation_device(value->allocator);
-        return owner.backend == device.backend && owner.index == device.index;
-    };
-    auto overlaps = [](const Var* a, const Var* b) {
-        auto x = reinterpret_cast<uintptr_t>(a->mem_ptr);
-        auto y = reinterpret_cast<uintptr_t>(b->mem_ptr);
-        return x <= y ? y - x < a->size : x - y < b->size;
-    };
+    // Re-check retired and active device right after arbitrary Python guard
+    // callbacks (which may reentrantly invalidate the StepCapture or switch
+    // devices) before entering PoolScopeGuard.
+    if (state->retired.load(std::memory_order_acquire)
+            || current_device() != device.index)
+        Py_RETURN_NONE;
 
     uint64 synced_cross_thread_devices = 0;
     vector<Var*> destinations;
@@ -1906,57 +1973,69 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
                 && !saved_storage_readers(state->state_old_vars).empty())
             Py_RETURN_NONE;
 
-        vector<Var*> pending;
-        for (size_t i = 0; i < n_inputs; ++i) {
-            VarHolder* target_h = state->targets[i];
-            Var* target = target_h->var;
-            Var* source = given[i]->var;
-            if (target_h->is_view() || !ready_on_device(target)
-                    || target->shape != source->shape || target->dtype() != source->dtype())
+        if (state->direct_inputs) {
+            if (state->retired.load(std::memory_order_acquire)
+                    || !direct_inputs_match())
                 Py_RETURN_NONE;
-            destinations.push_back(target);
-            if (ready_on_device(source)) continue;
-            if (source->is_finished() || source->flag(VarFlags::_kept)
-                    || source->flag(VarFlags::_execution_failed) || !source->is_contiguous()
-                    || (source->device_id != device.index && source->device_id != -1)
-                    || (source->placement.explicit_backend
-                        && source->placement.device.backend != device.backend))
-                Py_RETURN_NONE;
-            pending.push_back(source);
-        }
-
-        if (!pending.empty()) {
-            if (!saved_storage_readers(destinations).empty()) Py_RETURN_NONE;
-            for (Var* source : pending) {
-                auto owner = source->peek_storage_version();
-                if (owner)
-                    for (Var* target : destinations)
-                        if (target->peek_storage_version() == owner) Py_RETURN_NONE;
+            for (size_t i = 0; i < n_inputs; ++i) {
+                Var* source = given[i]->var;
+                for (VarHolder* out_h : state->graph_outs) {
+                    if (overlaps(source, out_h->var)) Py_RETURN_NONE;
+                }
             }
-            struct KeepZeroScope {
-                int previous = keep_graph;
-                KeepZeroScope() { keep_graph = 0; }
-                ~KeepZeroScope() { keep_graph = previous; }
-            } keep_zero;
-            synced_cross_thread_devices = sync_cuda_step_cross_thread_devices(
-                state->direct_out_state.get(), state->graph_outs,
-                synced_cross_thread_devices, &device);
-            materialize_step_values(pending, false);
-            if (!std::all_of(pending.begin(), pending.end(), ready_on_device))
-                Py_RETURN_NONE;
-            for (VarHolder* root : state->pending_roots) {
-                if (root->var->is_finished()) Py_RETURN_NONE;
-            }
-            if (graph_leaves_moved(state->graph_handle)) Py_RETURN_NONE;
-        }
-
-        for (size_t i = 0; i < n_inputs; ++i)
-            for (size_t j = 0; j < n_inputs; ++j)
-                if (overlaps(destinations[i], given[j]->var)
-                        || (i < j && overlaps(destinations[i], destinations[j])))
+        } else {
+            vector<Var*> pending;
+            for (size_t i = 0; i < n_inputs; ++i) {
+                VarHolder* target_h = state->targets[i];
+                Var* target = target_h->var;
+                Var* source = given[i]->var;
+                if (target_h->is_view() || !ready_on_device(target)
+                        || target->shape != source->shape || target->dtype() != source->dtype())
                     Py_RETURN_NONE;
-        if (!destinations.empty() && !saved_storage_readers(destinations).empty())
-            Py_RETURN_NONE;
+                destinations.push_back(target);
+                if (ready_on_device(source)) continue;
+                if (source->is_finished() || source->flag(VarFlags::_kept)
+                        || source->flag(VarFlags::_execution_failed) || !source->is_contiguous()
+                        || (source->device_id != device.index && source->device_id != -1)
+                        || (source->placement.explicit_backend
+                            && source->placement.device.backend != device.backend))
+                    Py_RETURN_NONE;
+                pending.push_back(source);
+            }
+
+            if (!pending.empty()) {
+                if (!saved_storage_readers(destinations).empty()) Py_RETURN_NONE;
+                for (Var* source : pending) {
+                    auto owner = source->peek_storage_version();
+                    if (owner)
+                        for (Var* target : destinations)
+                            if (target->peek_storage_version() == owner) Py_RETURN_NONE;
+                }
+                struct KeepZeroScope {
+                    int previous = keep_graph;
+                    KeepZeroScope() { keep_graph = 0; }
+                    ~KeepZeroScope() { keep_graph = previous; }
+                } keep_zero;
+                synced_cross_thread_devices = sync_cuda_step_cross_thread_devices(
+                    state->direct_out_state.get(), state->graph_outs,
+                    synced_cross_thread_devices, &device);
+                materialize_step_values(pending, false);
+                if (!std::all_of(pending.begin(), pending.end(), ready_on_device))
+                    Py_RETURN_NONE;
+                for (VarHolder* root : state->pending_roots) {
+                    if (root->var->is_finished()) Py_RETURN_NONE;
+                }
+                if (graph_leaves_moved(state->graph_handle)) Py_RETURN_NONE;
+            }
+
+            for (size_t i = 0; i < n_inputs; ++i)
+                for (size_t j = 0; j < n_inputs; ++j)
+                    if (overlaps(destinations[i], given[j]->var)
+                            || (i < j && overlaps(destinations[i], destinations[j])))
+                        Py_RETURN_NONE;
+            if (!destinations.empty() && !saved_storage_readers(destinations).empty())
+                Py_RETURN_NONE;
+        }
     }
 
     // Materialize any pending lazy consumers reading previous direct graph
@@ -1999,10 +2078,12 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
         vector<VarPtr> held_sources;
         vector<VarPtr> held_targets;
         held_sources.reserve(n_inputs);
-        held_targets.reserve(n_inputs);
+        if (!state->direct_inputs) held_targets.reserve(n_inputs);
         for (size_t i = 0; i < n_inputs; ++i) {
-            state->targets[i]->check_inplace_autograd();
-            held_targets.emplace_back(destinations[i]);
+            if (!state->direct_inputs) {
+                state->targets[i]->check_inplace_autograd();
+                held_targets.emplace_back(destinations[i]);
+            }
             held_sources.emplace_back(given[i]->var);
         }
 
@@ -2117,11 +2198,13 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
                 LaunchEventRecorder& operator=(const LaunchEventRecorder&) = delete;
             } launch_event_recorder{state->direct_out_state.get(), device, true};
 
-            for (size_t i = 0; i < n_inputs; ++i) {
-                state->targets[i]->record_inplace_write();
-                if (held_targets[i]->mem_ptr != held_sources[i]->mem_ptr) {
-                    backend_copy(held_targets[i]->mem_ptr, device, held_sources[i]->mem_ptr,
-                                 device, held_targets[i]->size, true);
+            if (!state->direct_inputs) {
+                for (size_t i = 0; i < n_inputs; ++i) {
+                    state->targets[i]->record_inplace_write();
+                    if (held_targets[i]->mem_ptr != held_sources[i]->mem_ptr) {
+                        backend_copy(held_targets[i]->mem_ptr, device, held_sources[i]->mem_ptr,
+                                     device, held_targets[i]->size, true);
+                    }
                 }
             }
 
@@ -2198,6 +2281,33 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
         PyList_SET_ITEM(lst, i, item);
     }
     return lst;
+}
+
+PyObject* try_fast_cuda_step_replay_any(PyObject* capsules, PyObject* args, PyObject* kwargs) {
+    const bool is_list = PyList_Check(capsules);
+    const bool is_tuple = !is_list && PyTuple_Check(capsules);
+    if (!is_list && !is_tuple) Py_RETURN_NONE;
+    for (Py_ssize_t i = 0; i < (is_list ? PyList_GET_SIZE(capsules) : PyTuple_GET_SIZE(capsules)); ++i) {
+        PyObject* item = is_list ? PyList_GET_ITEM(capsules, i) : PyTuple_GET_ITEM(capsules, i);
+        Py_INCREF(item);
+        PyObjHolder cap_ref(item);
+        PyObject* out = try_fast_cuda_step_replay(cap_ref.obj, args, kwargs);
+        if (!out) return nullptr;
+        if (out != Py_None) return out;
+        Py_DECREF(out);
+    }
+    Py_RETURN_NONE;
+}
+
+void retire_fast_cuda_step_replay(PyObject* capsule) {
+    if (!capsule || capsule == Py_None) return;
+    auto* state = static_cast<FastCudaStepReplay*>(
+        PyCapsule_GetPointer(capsule, kFastCudaStepReplayCapsule));
+    if (!state) {
+        PyErr_Clear();
+        return;
+    }
+    state->retired.store(true, std::memory_order_release);
 }
 
 PyObject* effective_device_fast(PyObject* var_obj) {
