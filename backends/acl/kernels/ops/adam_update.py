@@ -36,7 +36,11 @@ def _can_tile(tensors, tile_elements):
         if not address or any(abs(address - other) < count * 2 for other in addresses):
             return False
         addresses.append(address)
-    return True
+
+    # The private aliases used by the tiles update physical storage only.
+    # The ordinary writer also refreshes independently materialized views.
+    param, _, value, momentum = tensors
+    return all(t._storage_views_are_physical() for t in (param, value, momentum))
 
 
 def try_tiled_adam_update(param, grad, value, momentum, *, lr, eps, weight_decay, betas,

@@ -242,22 +242,14 @@ bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1
         } dev_restore{prev_dev, switched_dev};
         if (!saved_storage_readers(batch.written_vars).empty())
             return false;
-        bool any_mutated = false;
-        for (const auto& b : batch.buckets) {
-            // CANN aclnnApplyAdamWV2 treats step as 0-based (increments step -> step + 1 internally).
-            if (!acl_fast_fused_adamw(
-                    b.p.data(), b.m.data(), b.v.data(), b.g.data(),
-                    b.numels.data(), static_cast<int>(b.p.size()),
-                    b.dtype_id, static_cast<float>(b.step),
-                    lr, beta1, beta2, weight_decay, eps)) {
-                if (any_mutated) {
-                    throw std::runtime_error(
-                        "acl_fast_fused_adamw failed after mutating earlier parameter buckets");
-                }
-                return false;
-            }
-            any_mutated = true;
-        }
+        return batch.submit([&](EagerAdamwBatch::Bucket& b) {
+            // CANN aclnnApplyAdamWV2 uses a zero-based step.
+            return acl_fast_fused_adamw(
+                b.p.data(), b.m.data(), b.v.data(), b.g.data(),
+                b.numels.data(), static_cast<int>(b.p.size()),
+                b.dtype_id, static_cast<float>(b.step),
+                lr, beta1, beta2, weight_decay, eps, b.attempted);
+        }, [] {});
     }
     batch.record_writes();
     return true;

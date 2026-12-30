@@ -155,3 +155,80 @@ def test_cuda_clip_keeps_the_duplicate_storage_guard():
             assert clip([grad, grad], 1., 1e-6, jt.Var) is None
             assert tuple(grad._saved_storage_version()) == before
         np.testing.assert_array_equal(owner.numpy(), np.ones(32, dtype=np.float32))
+
+
+def test_eager_adamw_publishes_submitted_buckets_on_failure():
+    """Inject launch outcomes into the production batch with real host tensors."""
+    import jittor_utils
+
+    probe = jittor_utils.compile_module(r"""
+#pragma once
+#include "bindings/pyjt/fast/py_fast_adamw.h"
+
+namespace jittor {
+// @pyjt(submit_test_batch)
+int submit_test_batch(PyObject* items, int fault) {
+    using Batch = compat_fast_detail::EagerAdamwBatch;
+    Batch batch;
+    if (!batch.read(items, BackendId::Cuda) || batch.entries.size() != 4
+            || batch.counters.size() != 3)
+        throw std::runtime_error("invalid test batch");
+    // Stand in for accelerator pointer preparation. Bucket 0 has rows
+    // 0 and 2, bucket 1 has row 1, and the final row has no elements.
+    batch.buckets.resize(2);
+    for (size_t i = 0; i < 3; ++i) {
+        batch.entries[i].bucket_index = i % 2;
+        batch.entries[i].slot = i / 2;
+    }
+    for (auto& c : batch.counters) {
+        c.holder = GET_RAW_PTR(VarHolder, c.obj);
+        c.ptr = c.holder->var->mem_ptr;
+    }
+    int invalidations = 0;
+    auto launch = [&](Batch::Bucket& bucket) {
+        if (&bucket == &batch.buckets[0]) {
+            if (fault == 0) return false;
+            if (fault == 1) {
+                bucket.attempted = {1, 0};
+                throw std::runtime_error("first bucket partially submitted");
+            }
+        } else {
+            if (fault == 2) return false;
+            if (fault == 3) {
+                bucket.all_attempted = true;
+                throw std::runtime_error("second bucket launch failed");
+            }
+        }
+        return true;
+    };
+    try {
+        bool accepted = batch.submit(launch, [&] { ++invalidations; });
+        return (accepted ? 20 : 0) + invalidations;
+    } catch (const std::runtime_error&) {
+        return 10 + invalidations;
+    }
+}
+}
+""", jt.compiler.cc_flags)
+    with jt.runtime.scope(use_cuda=0), jt.no_grad():
+        for fault, status, changed, advanced in [
+                (0, 0, (), ()), (1, 11, (0,), ()),
+                (2, 11, (0, 2), (0,)), (3, 11, (0, 1, 2), (0,)),
+                (4, 21, (0, 1, 2, 3), (0, 1, 3))]:
+            counters = {i: jt.array(float(i), dtype="float32").stop_grad().sync()
+                        for i in (0, 1, 3)}
+            rows = []
+            for i in range(4):
+                step = (i, counters[i]) if i in counters else 0
+                tensors = [jt.array(np.ones(0 if i == 3 else 8, dtype=np.float32)).stop_grad().sync()
+                           for _ in range(4)]
+                rows.append((*tensors, step))
+            values = [t for row in rows for t in row[:4]]
+            before = [t._saved_storage_version()[2] for t in values]
+            previous = {i: c._saved_storage_version()[2] for i, c in counters.items()}
+            assert probe.submit_test_batch(rows, fault) == status
+            for j, (t, version) in enumerate(zip(values, before)):
+                assert t._saved_storage_version()[2] == version + (j // 4 in changed and j % 4 != 3)
+            for i, counter in counters.items():
+                assert counter._saved_storage_version()[2] == previous[i] + (i in advanced)
+                assert counter.item() == i + (i in advanced)

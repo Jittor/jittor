@@ -1772,16 +1772,6 @@ PyObject* region_tensor_specs(PyObject* tensors) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
 namespace {
 
-inline bool holder_views_are_physical(VarHolder* h) noexcept {
-    if (!PREDICT_BRANCH_NOT_TAKEN(h->view || h->views)) return true;
-    if (h->view && !h->storage_view_is_physical()) return false;
-    VarHolder* base = (h->view && h->view->base) ? h->view->base : h;
-    for (auto* record = base->views; record; record = record->next) {
-        if (!record->owner->storage_view_is_physical()) return false;
-    }
-    return true;
-}
-
 inline bool is_pure_view_op_optim(Op* op) {
     if (!op) return false;
     static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
@@ -2038,7 +2028,7 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
     vector<StorageVersionPtr> peer_versions_to_invalidate;
     auto writable = [&](VarHolder* holder) {
         auto* v = holder->var;
-        if (!holder_views_are_physical(holder) || !check_var_self_writable_fast(v))
+        if (!holder->storage_views_are_physical() || !check_var_self_writable_fast(v))
             return false;
         if (PREDICT_BRANCH_NOT_TAKEN(v->share_next != nullptr)) {
             if (!v->mem_ptr || !v->allocator) return false;
@@ -2060,13 +2050,15 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
     } else {
         FastEagerCudaScope scope(batch.device, true);
         if (!saved_storage_readers(batch.written_vars).empty()) return false;
-        for (const auto& b : batch.buckets) {
+        return batch.submit([&](EagerAdamwBatch::Bucket& b) {
+            b.all_attempted = true;
             cuda_fast_fused_adamw(
                 b.p.data(), b.m.data(), b.v.data(), b.g.data(),
                 b.numels.data(), static_cast<int>(b.p.size()),
                 b.dtype_id, static_cast<double>(b.step + 1),
                 lr, beta1, beta2, weight_decay, eps, torch_foreach, scalar_recip);
-        }
+            return true;
+        }, [&] { invalidate_collected_peer_versions(peer_versions_to_invalidate); });
     }
     batch.record_writes();
     invalidate_collected_peer_versions(peer_versions_to_invalidate);
@@ -2276,7 +2268,7 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
         PyObject* g_obj = PyTuple_GET_ITEM(grads_tuple.obj, i);
         auto* gh = GET_RAW_PTR(VarHolder, g_obj);
         Var* gv = gh->var;
-        if (!gv || !holder_views_are_physical(gh)) Py_RETURN_NONE;
+        if (!gv || !gh->storage_views_are_physical()) Py_RETURN_NONE;
         if (!gv->is_finished() || gv->flag(VarFlags::_kept)
                 || gv->flag(VarFlags::_execution_failed)
                 || !gv->is_contiguous())

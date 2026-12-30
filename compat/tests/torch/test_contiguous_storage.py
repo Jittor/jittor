@@ -599,6 +599,8 @@ def _check_materialized_view_byte_units(device):
     # an independently materialized result. Its storage is still its own.
     owned._set_view_of(source, Ellipsis)
     assert not owned._storage_view_is_physical()
+    assert not source._storage_views_are_physical()
+    assert not owned._storage_views_are_physical()
     assert owned._physical_storage_nbytes() == 96
     assert owned._physical_storage_numel() == 24
     assert owned.untyped_storage().nbytes() == 96

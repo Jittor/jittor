@@ -178,16 +178,18 @@ __aicore__ inline bool jt_adamw_resolve_step(
 {
     if (step_ptr == nullptr || step_num == 0u) return false;
     const __gm__ float* hp = reinterpret_cast<const __gm__ float*>(step_ptr);
+    // Ordered bounds reject NaN and infinities without a host readback.
+    // The largest float below 2^31 also leaves room for scalar step + 1.
+    float s_val = hp[0];
+    if (!(s_val >= -2147483648.0f && s_val < 2147483648.0f)) return true;
     int32_t step_n = 1;
     if (step_num == 1u) {
         // Legacy scalar step from aclnnApplyAdamWV2 convention: 0-based (step_1 = step + 1).
-        float s_val = hp[0];
         if (s_val < 0.0f) s_val = 0.0f;
         step_n = static_cast<int32_t>(s_val + 0.5f) + 1;
     } else {
         // Live capture header: [step_1based, lr, (found_inf, beta1, beta2, wd, eps)].
         if (step_num >= 3u && hp[2] != 0.0f) return true;
-        float s_val = hp[0];
         step_n = static_cast<int32_t>(s_val + 0.5f);
         if (step_n < 1) step_n = 1;
         lr_f = hp[1];
@@ -251,7 +253,7 @@ extern "C" __global__ __aicore__ void JT_ADAMW_KERNEL_NAME(
         step_ptr, step_num, lr_f, wd_f, wd_scale,
         b1, one_m_b1, b2, one_m_b2, eps_f, eps_scaled, neg_step_size);
     if (skip_step) {
-        // GradScaler overflow flag set: preserve p/m/v untouched (in-place is a no-op).
+        // Overflow or invalid step metadata preserves p/m/v (in-place is a no-op).
         const __gm__ JtAdamWDesc* sdescs = reinterpret_cast<const __gm__ JtAdamWDesc*>(descs_ptr);
         uint32_t slo = 0u, shi = num_tensors;
         while (slo + 1u < shi) {
@@ -858,9 +860,13 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
 
     bool acl_try_fused_adamw_op(Op* op)
     {
+        auto* _op = static_cast<FusedAdamwOp*>(op);
+        // Validate every allocated row before either implementation writes.
+        // Only cross-row conflicts can use the ordered ACLNN list runner.
+        if (_op->requires_ordered_updates())
+            return false;
         if (!ascendc_adamw_enabled() || !acl_backend_is_alive())
             return false;
-        auto* _op = static_cast<FusedAdamwOp*>(op);
         const int64_t count = static_cast<int64_t>(_op->parameters.size());
         if (count <= 0)
             return false;
@@ -923,10 +929,6 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
             descs.push_back(d);
             total_tiles += ntiles;
         }
-        // The ACLNN list runner submits each row on the same stream in
-        // input order. Keep the parallel AscendC launch for disjoint writes.
-        if (_op->requires_ordered_updates())
-            return false;
         const int dev = acl_runtime_current_device();
         aclrtStream stream = acl_current_stream();
         if (!stream) return false;
@@ -997,7 +999,9 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
                 throw std::runtime_error(
                     "fused AdamW live-header D2H read failed: " +
                     acl_error_to_string(ret));
-            if (step->num >= 3 && hdr[2] != 0.0f)
+            // Match the device-side no-write path for an invalid live step.
+            if ((step->num >= 3 && hdr[2] != 0.0f) || !std::isfinite(hdr[0])
+                    || hdr[0] < -2147483648.0f || hdr[0] >= 2147483648.0f)
             {
                 skip_step = true;
             }
@@ -1109,7 +1113,8 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
         double beta1,
         double beta2,
         double weight_decay,
-        double eps)
+        double eps,
+        std::vector<uint8_t>& attempted)
     {
         if (count <= 0 || !acl_backend_is_alive())
             return false;
@@ -1232,8 +1237,9 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
             if (ws_size <= st->workspace_cap) return true;
             if (st->workspace)
             {
-                aclrtSynchronizeStream(stream);
-                aclrtFree(st->workspace);
+                if (aclrtSynchronizeStream(stream) != ACL_SUCCESS
+                        || aclrtFree(st->workspace) != ACL_SUCCESS)
+                    throw std::runtime_error("acl_fast_fused_adamw workspace retirement failed");
                 st->workspace = nullptr;
                 st->workspace_cap = 0;
             }
@@ -1243,6 +1249,16 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
             st->workspace = ws;
             st->workspace_cap = ws_size;
             return true;
+        };
+
+        // AscendC submits once. The ACLNN fallback can submit many rows
+        // before a later descriptor or workspace request fails. Record each
+        // attempted launch so the caller can invalidate just those versions.
+        attempted.assign(count, 0);
+        auto decline = [&]() -> bool {
+            if (std::find(attempted.begin(), attempted.end(), uint8_t{1}) != attempted.end())
+                throw std::runtime_error("acl_fast_fused_adamw failed after submitting writes");
+            return false;
         };
 
         if (!small_f32.empty())
@@ -1341,15 +1357,20 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
                 return lst;
             };
 
-            auto run_mul_s = [&](const std::vector<void *> &x, const aclTensor *sc,
+            auto run_mul_s = [&](size_t off, const std::vector<void *> &x, const aclTensor *sc,
                                  const std::vector<void *> &out, const std::vector<int64_t> &ns) -> bool {
                 auto *xl = make_list(x, ns);
                 auto *ol = make_list(out, ns);
                 if (!xl || !ol) { if (xl) aclDestroyTensorList(xl); if (ol) aclDestroyTensorList(ol); return false; }
                 uint64_t ws = 0; aclOpExecutor *ex = nullptr;
                 auto r = aclnnForeachMulScalarGetWorkspaceSize(xl, sc, ol, &ws, &ex);
-                if (r == ACL_SUCCESS && ensure_adamw_ws(ws))
+                if (r == ACL_SUCCESS && ensure_adamw_ws(ws)) {
+                    // The first write of each chunk is always a multiply.
+                    if (!attempted[small_f32[off]])
+                        for (size_t j = 0; j < ns.size(); ++j)
+                            attempted[small_f32[off + j]] = 1;
                     r = aclnnForeachMulScalar(ws ? st->workspace : nullptr, ws, ex, stream);
+                }
                 else r = ACL_ERROR_INTERNAL_ERROR;
                 aclDestroyTensorList(xl); aclDestroyTensorList(ol);
                 return r == ACL_SUCCESS;
@@ -1430,12 +1451,6 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
             };
 
             const bool has_wd = (weight_decay != 0.0);
-            bool any_foreach_mutated = false;
-            auto fail_foreach = [&]() -> bool {
-                if (any_foreach_mutated)
-                    throw std::runtime_error("acl_fast_fused_adamw foreach failed after mutating earlier tensors");
-                return false;
-            };
             for (size_t off = 0; off < small_f32.size(); off += kForeachChunkLimit)
             {
                 const size_t chunk = std::min(kForeachChunkLimit, small_f32.size() - off);
@@ -1453,22 +1468,17 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
                     vt[j] = tcur;
                     tcur += ((static_cast<size_t>(vn[j]) * sizeof(float) + 63u) & ~size_t(63u));
                 }
-                if (has_wd) {
-                    if (!run_mul_s(vp, c_wd.get(), vp, vn)) return fail_foreach();
-                    any_foreach_mutated = true;
-                }
-                if (!run_mul_s(vm, c_b1.get(), vm, vn)) return fail_foreach();
-                any_foreach_mutated = true;
-                if (!run_add_l(vm, vg, c_1mb1.get(), vm, vn)) return fail_foreach();
-                if (!run_mul_s(vv, c_b2.get(), vv, vn)) return fail_foreach();
-                if (!run_addcmul_s(vv, vg, vg, c_1mb2.get(), vv, vn)) return fail_foreach();
-                if (!run_sqrt(vv, vt, vn)) return fail_foreach();
-                if (!run_add_s(vt, c_eps.get(), vt, vn)) return fail_foreach();
-                if (!run_addcdiv_s(vp, vm, vt, c_neg_step.get(), vp, vn)) return fail_foreach();
+                if (has_wd && !run_mul_s(off, vp, c_wd.get(), vp, vn)) return decline();
+                if (!run_mul_s(off, vm, c_b1.get(), vm, vn)) return decline();
+                if (!run_add_l(vm, vg, c_1mb1.get(), vm, vn)) return decline();
+                if (!run_mul_s(off, vv, c_b2.get(), vv, vn)) return decline();
+                if (!run_addcmul_s(vv, vg, vg, c_1mb2.get(), vv, vn)) return decline();
+                if (!run_sqrt(vv, vt, vn)) return decline();
+                if (!run_add_s(vt, c_eps.get(), vt, vn)) return decline();
+                if (!run_addcdiv_s(vp, vm, vt, c_neg_step.get(), vp, vn)) return decline();
             }
         }
 
-        bool any_single_mutated = !small_f32.empty();
         for (int i : single_idx)
         {
             int64_t n = numels[i];
@@ -1486,38 +1496,20 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
                 aclCreateTensor(&n, 1, acl_dt, &stride, 0, ACL_FORMAT_ND, &n, 1, const_cast<void *>(g_ptrs[i])),
                 aclDestroyTensor);
             if (!pT || !mT || !vT || !gT)
-                return false;
+                return decline();
 
             uint64_t ws_size = 0;
             aclOpExecutor *executor = nullptr;
             auto ret = aclnnApplyAdamWV2GetWorkspaceSize(
                 pT.get(), mT.get(), vT.get(), nullptr, gT.get(), stepTensor.get(),
                 lr_f, b1_f, b2_f, wd_f, eps_f, false, false, &ws_size, &executor);
-            if (ret != ACL_SUCCESS)
-                return false;
+            if (ret != ACL_SUCCESS || !ensure_adamw_ws(ws_size))
+                return decline();
 
-            if (ws_size > st->workspace_cap)
-            {
-                if (st->workspace)
-                {
-                    aclrtSynchronizeStream(stream);
-                    aclrtFree(st->workspace);
-                    st->workspace = nullptr;
-                    st->workspace_cap = 0;
-                }
-                void *ws = nullptr;
-                if (aclrtMalloc(&ws, ws_size, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS || !ws)
-                    return false;
-                st->workspace = ws;
-                st->workspace_cap = ws_size;
-            }
+            attempted[i] = 1;
             ret = aclnnApplyAdamWV2(ws_size ? st->workspace : nullptr, ws_size, executor, stream);
-            if (ret != ACL_SUCCESS) {
-                if (any_single_mutated)
-                    throw std::runtime_error("acl_fast_fused_adamw failed after mutating earlier tensors");
-                return false;
-            }
-            any_single_mutated = true;
+            if (ret != ACL_SUCCESS)
+                return decline();
         }
         return true;
     }

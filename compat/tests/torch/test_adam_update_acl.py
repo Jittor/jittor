@@ -174,3 +174,22 @@ def test_tile_count_does_not_multiply_public_storage_versions():
     for tensor, alias, (version, storage), delta in zip(state, aliases, previous, (1, 0, 1, 1)):
         assert tensor._autograd_version() == alias._autograd_version() == version + delta
         assert tensor._saved_storage_version()[-1] == storage + delta
+
+
+@pytest.mark.parametrize("slot", [0, 2, 3], ids=["param", "variance", "momentum"])
+@pytest.mark.parametrize("target_is_view", [False, True], ids=["sibling", "view"])
+def test_materialized_logical_view_declines_before_first_tile(slot, target_is_view):
+    state = _state(128, False)
+    target = state[slot]
+    sibling = target.detach().clone()
+    sibling.sync()
+    assert sibling._storage_address != target._storage_address
+    view, base = (target, sibling) if target_is_view else (sibling, target)
+    view._set_view_of(base, Ellipsis)
+    assert not view._storage_view_is_physical()
+    before = [(_host(t), t._autograd_version()) for t in [*state, sibling]]
+    with _optimizer_write_scope():
+        assert not acl_adam.try_tiled_adam_update(*state, **_options(1, True), tile_elements=16)
+    for t, (data, version) in zip([*state, sibling], before):
+        assert t._autograd_version() == version
+        np.testing.assert_array_equal(_host(t), data)

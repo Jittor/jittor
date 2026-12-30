@@ -50,3 +50,44 @@ def test_captured_fill_is_issued_once(device, monkeypatch, replay):
     monkeypatch.setattr(method_api, "_in_replay_or_capture", lambda: replay)
     method_api._api_zero_batch([tensor])
     assert writes == [(id(tensor), 0)]
+
+
+@pytest.mark.parametrize("source", ["owner", "independent", "temporary", "exported"])
+def test_zero_preserves_external_readers_outside_optimizer(device, source):
+    param = torch.nn.Parameter(torch.ones(8, device=device))
+    optimizer = torch.optim.SGD([param], lr=.01)
+    owner = torch.ones(12, device=device)
+    param.grad = owner[:8] if source == "exported" else torch.from_dlpack(owner[:8])
+    alias = owner[4:] if source == "owner" else torch.from_dlpack(owner[4:])
+    seed = torch.ones(41, device=device)
+    seed.sync()
+    with jt.flag_scope(lazy_execution=1):
+        saved = alias + 5
+        if source == "temporary":
+            del alias
+        unrelated = seed * 7
+        assert not unrelated._mem_ptr_now
+        optimizer.zero_grad(set_to_none=False)
+        assert not unrelated._mem_ptr_now
+    np.testing.assert_array_equal(saved.cpu().numpy(), np.full(8, 6.))
+    np.testing.assert_array_equal(owner.cpu().numpy(), [0.] * 8 + [1.] * 4)
+    np.testing.assert_array_equal(unrelated.cpu().numpy(), np.full(41, 7.))
+
+
+def test_zero_distinguishes_nested_and_adjacent_external_ranges(device):
+    owner = torch.ones(24, device=device)
+    params = [torch.nn.Parameter(torch.ones(n, device=device)) for n in (16, 2)]
+    optimizer = torch.optim.SGD(params, lr=.01)
+    params[0].grad = torch.from_dlpack(owner[:16])
+    params[1].grad = torch.from_dlpack(owner[4:6])
+    inside = torch.from_dlpack(owner[8:12])
+    adjacent = torch.from_dlpack(owner[16:])
+    with jt.flag_scope(lazy_execution=1):
+        saved = inside + 5
+        unrelated = adjacent * 7
+        assert not unrelated._mem_ptr_now
+        optimizer.zero_grad(set_to_none=False)
+        assert not unrelated._mem_ptr_now
+    np.testing.assert_array_equal(saved.cpu().numpy(), np.full(4, 6.))
+    np.testing.assert_array_equal(owner.cpu().numpy(), [0.] * 16 + [1.] * 8)
+    np.testing.assert_array_equal(unrelated.cpu().numpy(), np.full(8, 7.))

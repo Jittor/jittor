@@ -3,7 +3,6 @@
 #include "runtime/tensor_access.h"
 #include <limits>
 
-#if defined(IS_ACL) || (defined(IS_CUDA) && !defined(IS_COREX))
 namespace jittor {
 namespace compat_fast_detail {
 
@@ -17,6 +16,8 @@ struct EagerAdamwBatch {
     struct Entry {
         VarHolder *param, *moment, *variance, *grad;
         int64_t step;
+        size_t bucket_index = std::numeric_limits<size_t>::max();
+        size_t slot = 0;
     };
     struct Bucket {
         int64_t step;
@@ -24,6 +25,10 @@ struct EagerAdamwBatch {
         vector<void*> p, m, v;
         vector<const void*> g;
         vector<int64_t> numels;
+        // Only ACLNN needs a per-row mask. CUDA can have multiple pending
+        // launches when its final error check throws.
+        vector<uint8_t> attempted;
+        bool all_attempted = false;
     };
     struct HostCounter {
         PyObject* obj;
@@ -31,6 +36,7 @@ struct EagerAdamwBatch {
         VarHolder* holder;
         void* ptr;
         bool is_f64;
+        size_t row;
     };
 
     PyObjHolder snapshot;
@@ -79,7 +85,7 @@ struct EagerAdamwBatch {
                 PyErr_Clear();
                 return false;
             }
-            if (counter) counters.push_back({counter, step + 1, nullptr, nullptr, false});
+            if (counter) counters.push_back({counter, step + 1, nullptr, nullptr, false, entries.size()});
             entries.push_back({holders[0], holders[1], holders[2], holders[3], step});
             Var* grad = holders[3]->var;
             if (backend == BackendId::Cuda && !grad->is_finished()) {
@@ -117,7 +123,7 @@ struct EagerAdamwBatch {
             accesses.emplace_back(v->mem_ptr, v->size, 1, true);
         }
         for (size_t i = 0; i < entries.size(); ++i) {
-            const auto& row = entries[i];
+            auto& row = entries[i];
             auto* p = row.param->var;
             auto* m = row.moment->var;
             auto* v = row.variance->var;
@@ -142,6 +148,8 @@ struct EagerAdamwBatch {
             if (!p->num) continue;
             accesses.emplace_back(g->mem_ptr, g->size, 1, false);
             auto& b = bucket(row.step, type);
+            row.bucket_index = static_cast<size_t>(&b - buckets.data());
+            row.slot = b.p.size();
             b.p.push_back(p->mem_ptr);
             b.m.push_back(m->mem_ptr);
             b.v.push_back(v->mem_ptr);
@@ -151,14 +159,49 @@ struct EagerAdamwBatch {
         return !has_overlapping_writes(accesses.data(), accesses.size());
     }
 
-    void record_writes() const {
-        // Empty parameters still participate in an optimizer step.
+    // A decline is retryable only if no launch has touched the batch.
+    // Publish completed buckets even if a later launch throws. In a failed
+    // bucket mark possibly written rows dirty, but do not advance counters.
+    template<class Launch, class Invalidate>
+    bool submit(Launch launch, Invalidate invalidate) {
+        size_t completed = 0;
+        try {
+            for (auto& b : buckets) {
+                if (!launch(b)) {
+                    if (!completed && !b.all_attempted
+                            && std::find(b.attempted.begin(), b.attempted.end(), uint8_t{1})
+                                == b.attempted.end())
+                        return false;
+                    throw std::runtime_error("eager AdamW declined after submitting writes");
+                }
+                ++completed;
+            }
+        } catch (...) {
+            record_writes(completed);
+            invalidate();
+            throw;
+        }
+        record_writes();
+        invalidate();
+        return true;
+    }
+
+    void record_writes(size_t completed = std::numeric_limits<size_t>::max()) const {
+        // Empty parameters participate only in a successful step.
+        const bool failed = completed < buckets.size();
         for (const auto& row : entries) {
+            if (failed && row.bucket_index >= completed) {
+                if (row.bucket_index != completed) continue;
+                const auto& b = buckets[completed];
+                if (!b.all_attempted && (b.attempted.empty() || !b.attempted[row.slot]))
+                    continue;
+            }
             row.param->record_inplace_write();
             row.moment->record_inplace_write();
             row.variance->record_inplace_write();
         }
         for (const auto& c : counters) {
+            if (failed && entries[c.row].bucket_index >= completed) continue;
             if (c.is_f64) *static_cast<double*>(c.ptr) = static_cast<double>(c.next);
             else *static_cast<float*>(c.ptr) = static_cast<float>(static_cast<double>(c.next));
             c.holder->record_inplace_write();
@@ -194,11 +237,10 @@ private:
         // Usually there is only one bucket. Preserve first-use launch order.
         for (auto& b : buckets)
             if (b.step == step && b.dtype_id == dtype_id) return b;
-        buckets.push_back({step, dtype_id, {}, {}, {}, {}, {}});
+        buckets.push_back({step, dtype_id, {}, {}, {}, {}, {}, {}});
         return buckets.back();
     }
 };
 
 } // namespace compat_fast_detail
 } // namespace jittor
-#endif

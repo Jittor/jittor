@@ -1318,6 +1318,10 @@ public:
     // @pyjt(_storage_view_is_physical)
     bool storage_view_is_physical();
 
+    // Direct storage writes cannot refresh separately materialized views.
+    // @pyjt(_storage_views_are_physical)
+    bool storage_views_are_physical();
+
     // A readonly query of existing view provenance and backward identities.
     // @pyjt(_view_base_is_trainable_leaf)
     bool view_base_is_trainable_leaf();
