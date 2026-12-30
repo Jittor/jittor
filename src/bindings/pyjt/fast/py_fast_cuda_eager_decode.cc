@@ -7141,7 +7141,13 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                                     if ((dt == ns_bfloat16 || dt == ns_float16)
                                             && (nd <= 3 || width > 256)
                                             && sr_ok) {
-                                        if ((!xv->is_contiguous() || !wv->is_contiguous())
+                                        // Leave short, unit-stride rows to nn.rms_norm.view.inference.
+                                        // Its single-round kernel also handles packed projection offsets.
+                                        const bool short_view = width <= 256 && width % 8 == 0
+                                            && !xv->is_contiguous() && wv->is_contiguous()
+                                            && xv->storage_strides.size() == xv->shape.size()
+                                            && xv->storage_strides[nd - 1] == 1;
+                                        if (!short_view && (!xv->is_contiguous() || !wv->is_contiguous())
                                                 && has_op("fast_rms_norm")) {
                                             GraphEntryScope entry{true};
                                             static auto make_frms_sr = op_constructor<VarPtr, Var*, Var*, float64, bool>("fast_rms_norm");
