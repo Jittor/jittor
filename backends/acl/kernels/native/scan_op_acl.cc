@@ -1350,9 +1350,9 @@ int choose_unary_regime(int64_t inner) {
 // =========================================================================
 // Native Ascend C AIV CumMax / CumMin (Values + int64 Indices) Engine:
 //   Exact PyTorch / CUDA FastCumminmaxOp semantics:
-//     - Earliest-tie index retention
-//     - Earliest-NaN propagation
-//     - Exact -0.0 signbit preservation
+//     - Latest-tie index retention (<= / >=)
+//     - Latest-NaN propagation
+//     - Winning-operand signed-zero preservation
 //   3 regimes: Batched-Time (8 <= D <= 512, D%8==0), Wide-D (D >= 8),
 //   Narrow-D Batched-Row (1 <= D < 8, incl. D == 1!).
 // =========================================================================
@@ -1364,20 +1364,23 @@ using CumminmaxLaunchFn = void (*)(
 static void emit_simd_cumminmax_step(std::string &s, const char *indent,
                                      const char *x_expr, const char *t_expr,
                                      const char *d_al_expr, bool is_min) {
-    const char *cmp_mode = is_min ? "CMPMODE::LT" : "CMPMODE::GT";
+    const char *cmp_mode = is_min ? "CMPMODE::LE" : "CMPMODE::GE";
     s += std::string(indent) + "Duplicate(cur_t_f, (float)(int32_t)(" + t_expr + "), " + d_al_expr + ");\n";
     s += std::string(indent) + "Compare(m_h, bv_f, bv_f, CMPMODE::EQ, " + d_al_expr + ");\n";
     s += std::string(indent) + "Compare(m_x, " + x_expr + ", " + x_expr + ", CMPMODE::EQ, " + d_al_expr + ");\n";
     s += std::string(indent) + "Compare(m_w, " + x_expr + ", bv_f, " + cmp_mode + ", " + d_al_expr + ");\n";
     s += std::string(indent) + "PipeBarrier<PIPE_V>();\n";
+    // Step 1: numeric comparison (<= / >= so latest tie & winning signed-zero win).
     s += std::string(indent) + "Select(tmp_v, m_w, " + x_expr + ", bv_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, " + d_al_expr + ");\n";
     s += std::string(indent) + "Select(tmp_i, m_w, cur_t_f, bi_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, " + d_al_expr + ");\n";
     s += std::string(indent) + "PipeBarrier<PIPE_V>();\n";
-    s += std::string(indent) + "Select(cand_v, m_x, tmp_v, " + x_expr + ", SELMODE::VSEL_TENSOR_TENSOR_MODE, " + d_al_expr + ");\n";
-    s += std::string(indent) + "Select(cand_i, m_x, tmp_i, cur_t_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, " + d_al_expr + ");\n";
+    // Step 2: preserve previous NaN over non-NaN incoming candidate.
+    s += std::string(indent) + "Select(cand_v, m_h, tmp_v, bv_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, " + d_al_expr + ");\n";
+    s += std::string(indent) + "Select(cand_i, m_h, tmp_i, bi_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, " + d_al_expr + ");\n";
     s += std::string(indent) + "PipeBarrier<PIPE_V>();\n";
-    s += std::string(indent) + "Select(tmp_v, m_h, cand_v, bv_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, " + d_al_expr + ");\n";
-    s += std::string(indent) + "Select(tmp_i, m_h, cand_i, bi_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, " + d_al_expr + ");\n";
+    // Step 3: incoming NaN takes final priority so repeated NaNs advance to latest index.
+    s += std::string(indent) + "Select(tmp_v, m_x, cand_v, " + x_expr + ", SELMODE::VSEL_TENSOR_TENSOR_MODE, " + d_al_expr + ");\n";
+    s += std::string(indent) + "Select(tmp_i, m_x, cand_i, cur_t_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, " + d_al_expr + ");\n";
     s += std::string(indent) + "PipeBarrier<PIPE_V>();\n";
     s += std::string(indent) + "DataCopy(bv_f, tmp_v, " + d_al_expr + ");\n";
     s += std::string(indent) + "DataCopy(bi_f, tmp_i, " + d_al_expr + ");\n";
@@ -1640,7 +1643,7 @@ std::string build_cumminmax_narrow_src(int dt_code, bool is_min) {
     s += std::string("    gm_y.SetGlobalBuffer((__gm__ ") + CT + "*)gy);\n";
     s += "    gm_i.SetGlobalBuffer((__gm__ int64_t*)gi);\n\n";
 
-    const char *cmp_op = is_min ? "xv < bv[d]" : "xv > bv[d]";
+    const char *cmp_op = is_min ? "xv <= bv[d]" : "xv >= bv[d]";
     s += "    uint64_t row_elems = (uint64_t)L * (uint64_t)D;\n";
     s += "    if (row_elems <= (uint64_t)MAX_ELEMS) {\n";
     s += "        uint32_t re = (uint32_t)row_elems;\n";
@@ -1676,7 +1679,7 @@ std::string build_cumminmax_narrow_src(int dt_code, bool is_min) {
     s += "                    uint32_t off = rbase + t * D;\n";
     s += "                    for (uint32_t d = 0; d < D; ++d) {\n";
     s += "                        float xv = x_f.GetValue(off + d);\n";
-    s += std::string("                        if (!jt_is_nan_f32(bv[d]) && (jt_is_nan_f32(xv) || ") + cmp_op + ")) {\n";
+    s += std::string("                        if (jt_is_nan_f32(xv) || (!jt_is_nan_f32(bv[d]) && ") + cmp_op + ")) {\n";
     s += "                            bv[d] = xv;\n";
     s += "                            bi[d] = (int64_t)t;\n";
     s += "                        }\n";
@@ -1727,7 +1730,7 @@ std::string build_cumminmax_narrow_src(int dt_code, bool is_min) {
     s += "                        float xv = x_f.GetValue(off + d);\n";
     s += "                        if (t == 0u) {\n";
     s += "                            bv[d] = xv; bi[d] = 0;\n";
-    s += std::string("                        } else if (!jt_is_nan_f32(bv[d]) && (jt_is_nan_f32(xv) || ") + cmp_op + ")) {\n";
+    s += std::string("                        } else if (jt_is_nan_f32(xv) || (!jt_is_nan_f32(bv[d]) && ") + cmp_op + ")) {\n";
     s += "                            bv[d] = xv; bi[d] = (int64_t)t;\n";
     s += "                        }\n";
     s += "                        y_f.SetValue(off + d, bv[d]);\n";
@@ -1763,7 +1766,7 @@ CumminmaxLaunchFn get_cumminmax_kernel(int regime, int dt_code, bool is_min) {
         static const char *dnames[3] = {"f32", "f16", "bf16"};
         static const char *lnames[3] = {
             "jt_cmm_batched_launch", "jt_cmm_wide_launch", "jt_cmm_narrow_launch"};
-        std::string tag = std::string("acl_cmm_") + rnames[regime] + "_"
+        std::string tag = std::string("acl_cmm_v2_") + rnames[regime] + "_"
             + dnames[dt_code] + (is_min ? "_min" : "_max");
         std::string code = (regime == 0) ? build_cumminmax_batched_src(dt_code, is_min)
             : (regime == 1) ? build_cumminmax_wide_src(dt_code, is_min)

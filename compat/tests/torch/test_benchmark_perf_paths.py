@@ -2169,18 +2169,19 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 self.assertAlmostEqual(float(got_s[0, 0]), -1e9, delta=1.0)
 
             # 3. OpInfo CUDA eager fast kernels (without no_grad, matching bench_opinfo)
-            # cummax / cummin (first-index tie breaking + NaN propagation)
+            # cummax / cummin (PyTorch latest-index tie breaking + latest-NaN propagation)
             x_cm = torch.tensor([[1.0, 3.0, 3.0, 2.0, 5.0],
-                                 [4.0, 2.0, float("nan"), 9.0, 1.0]], device="cuda")
+                                 [4.0, 2.0, float("nan"), 9.0, float("nan")]], device="cuda")
             jt.sync_all(True)
             cm_v, cm_i = torch.cummax(x_cm, dim=-1)
-            np.testing.assert_array_equal(cm_i[0].cpu().numpy(), [0, 1, 1, 1, 4])
+            np.testing.assert_array_equal(cm_i[0].cpu().numpy(), [0, 1, 2, 2, 4])
             np.testing.assert_array_equal(cm_v[0].cpu().numpy(), [1.0, 3.0, 3.0, 3.0, 5.0])
             self.assertTrue(np.isnan(cm_v[1, 2:].cpu().numpy()).all())
-            np.testing.assert_array_equal(cm_i[1, :3].cpu().numpy(), [0, 0, 2])
+            np.testing.assert_array_equal(cm_i[1].cpu().numpy(), [0, 0, 2, 2, 4])
             cmin_v, cmin_i = torch.cummin(x_cm, dim=-1)
             np.testing.assert_array_equal(cmin_v[0].cpu().numpy(), [1.0, 1.0, 1.0, 1.0, 1.0])
             np.testing.assert_array_equal(cmin_i[0].cpu().numpy(), [0, 0, 0, 0, 0])
+            np.testing.assert_array_equal(cmin_i[1].cpu().numpy(), [0, 1, 2, 2, 4])
 
             # Non-last dim cummax
             x_cm3 = torch.randn(3, 12, 5, device="cuda")

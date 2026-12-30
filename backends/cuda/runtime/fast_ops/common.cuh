@@ -182,20 +182,20 @@ __device__ __forceinline__ float warp_allmin_nan_f32(float v) {
     return v;
 }
 
-template <int IS_MIN>
+// Associative, order-sensitive PyTorch cummax/cummin combine (a precedes b):
+// takes b iff b is NaN, or a is non-NaN and (bv <= av for cummin, bv >= av for cummax).
+// Latest tie, latest NaN, and the winning operand's signed-zero signbit match PyTorch.
+// Ordering invariant: non-commutative (earlier segment must stay on the left, later on
+// the right). Inactive suffix lanes in warp/subwarp scans use extremal sentinels that
+// are safe only because inactive lanes form a strict suffix and never feed active lanes
+// or subsequent tiles. Operands are passed by value so callers may alias inputs/outputs.
+template <int IS_MIN, typename IdxT>
 __device__ __forceinline__ void cumminmax_combine(
-    float av, int64_t ai, float bv, int64_t bi, float& ov, int64_t& oi
+    float av, IdxT ai, float bv, IdxT bi, float& ov, IdxT& oi
 ) {
-    if (isnan(av)) {
-        ov = av; oi = ai;
-        return;
-    }
-    bool b_wins = isnan(bv) || (IS_MIN ? (bv < av) : (bv > av));
-    if (b_wins) {
-        ov = bv; oi = bi;
-    } else {
-        ov = av; oi = ai;
-    }
+    const bool take_b = isnan(bv) || (!isnan(av) && (IS_MIN ? (bv <= av) : (bv >= av)));
+    ov = take_b ? bv : av;
+    oi = take_b ? bi : ai;
 }
 
 struct FastDivmod {

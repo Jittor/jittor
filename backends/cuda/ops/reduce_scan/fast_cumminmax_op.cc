@@ -88,10 +88,15 @@ VarPtr FastCumminmaxOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
     static auto make_reindex_reduce = op_constructor<VarPtr, Var*, NanoString, NanoVector, vector<string>&&, vector<string>&&, vector<Var*>&&>("reindex_reduce");
 
+    // Accumulate FP16/BF16 scatter-add gradients in FP32 to prevent narrow
+    // atomic saturation (e.g. BF16 at 256 / FP16 at 2048) and intermediate
+    // cancellation overflow on long winning runs.
+    const bool widen_acc = (x->dtype() == ns_float16 || x->dtype() == ns_bfloat16);
+    const NanoString acc_dt = widen_acc ? ns_float32 : x->dtype();
     VarPtr df_h;
     Var* df = dout;
-    if (dout->dtype() != x->dtype()) {
-        df_h = make_unary(dout, x->dtype());
+    if (dout->dtype() != acc_dt) {
+        df_h = make_unary(dout, acc_dt);
         df = df_h.ptr;
     }
     int ndim = static_cast<int>(x->shape.size());
@@ -107,7 +112,11 @@ VarPtr FastCumminmaxOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
         if (i == dim) coords.push_back("@e0" + args);
         else coords.push_back("i" + S(i));
     }
-    return make_reindex_reduce(df, ns_add, x->shape, std::move(coords), {}, vector<Var*>{idxs});
+    VarPtr dx = make_reindex_reduce(df, ns_add, x->shape, std::move(coords), {}, vector<Var*>{idxs});
+    if (widen_acc) {
+        return make_unary(dx.ptr, x->dtype());
+    }
+    return dx;
 }
 
 } // namespace jittor

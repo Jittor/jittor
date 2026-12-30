@@ -366,55 +366,176 @@ def test_p1_2_fp16_cumsum_exact_cancellation():
         np.testing.assert_allclose(got[:, 2], 2.0 ** -10, rtol=0, atol=0)
 
 
+def _seq_cumminmax_ref(x_ref, is_min):
+    """Independent sequential PyTorch-exact reference (latest tie, latest NaN, winning signed zero)."""
+    rows, width = x_ref.shape
+    ref_v = np.empty_like(x_ref)
+    ref_i = np.empty((rows, width), dtype=np.int64)
+    for r in range(rows):
+        bv = x_ref[r, 0]
+        bi = 0
+        ref_v[r, 0] = bv
+        ref_i[r, 0] = 0
+        for c in range(1, width):
+            v = x_ref[r, c]
+            if np.isnan(v) or (not np.isnan(bv) and (v <= bv if is_min else v >= bv)):
+                bv = v
+                bi = c
+            ref_v[r, c] = bv
+            ref_i[r, c] = bi
+    return ref_v, ref_i
+
+
 @pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
-@pytest.mark.parametrize("width", [16, 64, 256, 512])
+@pytest.mark.parametrize(
+    "width",
+    [4, 7, 12, 31, 32, 33, 60, 64, 65, 68, 72, 124, 128, 129, 132, 248, 256, 257, 260, 264, 520],
+)
 @pytest.mark.parametrize("op_name", ["cummax", "cummin"])
-def test_p2_1_cumminmax_earliest_tie_nan_signed_zero(dtype, width, op_name):
-    """P2-1: cummax/cummin retain earliest index + exact -0.0 signbit on repeated extrema, NaNs, and +/-0.0 ties."""
+def test_p2_1_cumminmax_latest_tie_nan_signed_zero_all_kernels(dtype, width, op_name):
+    """PyTorch-exact latest-tie, latest-NaN, winning signed-zero, and all-inf across all CUDA kernel paths."""
     _skip_if_no_cuda()
+    is_min = (op_name == "cummin")
     with jt.flag_scope(use_cuda=1, backend_fallback="error"):
         rng = np.random.default_rng(303 + width)
-        x_np = rng.uniform(-2.0, 2.0, size=(5, width)).astype(np.float32)
-        ext = -5.0 if op_name == "cummin" else 5.0
-        x_np[0, 3] = ext
-        x_np[0, width // 2] = ext
-        x_np[1, 4] = np.nan
-        x_np[1, 10] = np.nan
-        x_np[2, :] = 1.0 if op_name == "cummin" else -1.0
-        x_np[2, 0] = -0.0
-        x_np[2, 1] = +0.0
+        rows = 7  # odd row count exercises half-warp participation in subwarp vec4
+        x_np = rng.uniform(-2.0, 2.0, size=(rows, width)).astype(np.float32)
+        ext = -5.0 if is_min else 5.0
+        # Row 0: repeated extrema across tile/subwarp/vec boundaries
+        for pos in (0, 3, 4, 7, 8, 31, 32, 63, 64, 127, 128, 255, 256, width // 2, width - 1):
+            if pos < width:
+                x_np[0, pos] = ext
+        # Row 1: repeated NaNs across boundaries
+        for pos in (1, 4, 7, 8, 31, 32, 127, 128, 255, 256, width - 1):
+            if pos < width:
+                x_np[1, pos] = np.nan
+        # Row 2: leading NaN + later NaN
+        x_np[2, 0] = np.nan
+        if width > 2:
+            x_np[2, width - 1] = np.nan
+        # Row 3: alternating -0.0 / +0.0 winning ties
+        x_np[3, :] = 1.0 if is_min else -1.0
+        x_np[3, 0] = -0.0
+        if width > 1:
+            x_np[3, 1] = +0.0
+        if width > 2:
+            x_np[3, 2] = -0.0
+        # Row 4: all extremal infinities (-inf for cummax, +inf for cummin) -> checks inactive suffix sentinel safety
+        x_np[4, :] = np.inf if is_min else -np.inf
+        # Row 5: all equal finite ties
+        x_np[5, :] = -3.0
 
-        x = jt.array(x_np).cast(dtype).sync()
-        x_ref = np.asarray(x.float32().numpy())
-        vals, idxs = getattr(jt, op_name)(x, dim=-1)
-        assert vals.sync().location() == "device"
-        assert idxs.sync().location() == "device"
+        # Check both direct materialized stop_grad execution and differentiable graph execution
+        for stop_in in (True, False):
+            x = jt.array(x_np).cast(dtype)
+            if stop_in:
+                x = x.stop_grad().sync()
+            else:
+                x = x.sync().start_grad()
+            x_ref = np.asarray(x.float32().numpy())
+            vals, idxs = getattr(jt, op_name)(x, dim=-1)
+            assert vals.sync().location() == "device"
+            assert idxs.sync().location() == "device"
+            assert idxs.is_stop_grad()
+            got_v = np.asarray(vals.float32().numpy())
+            got_i = np.asarray(idxs.numpy())
+
+            ref_v, ref_i = _seq_cumminmax_ref(x_ref, is_min)
+            np.testing.assert_array_equal(got_i, ref_i)
+            finite_mask = ~np.isnan(ref_v)
+            np.testing.assert_allclose(got_v[finite_mask], ref_v[finite_mask], rtol=0, atol=0)
+            assert np.all(np.isnan(got_v[~finite_mask]))
+            zero_mask = finite_mask & (ref_v == 0.0)
+            if np.any(zero_mask):
+                np.testing.assert_array_equal(np.signbit(got_v[zero_mask]), np.signbit(ref_v[zero_mask]))
+
+            if not stop_in and width in (7, 64, 129, 256):
+                w_np = rng.uniform(0.5, 2.0, size=(rows, width)).astype(np.float32)
+                w = jt.array(w_np).cast(dtype).stop_grad()
+                w_q = np.asarray(w.float32().numpy())
+                dx = jt.grad((vals * w).sum(), x)
+                assert dx.sync().location() == "device"
+                ref_dx = np.zeros_like(w_q)
+                for r in range(rows):
+                    np.add.at(ref_dx[r], ref_i[r], w_q[r])
+                tol = 1e-4 if dtype == "float32" else (3e-2 if dtype == "bfloat16" else 2e-2)
+                np.testing.assert_allclose(np.asarray(dx.float32().numpy()), ref_dx, rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+@pytest.mark.parametrize("op_name", ["cummax", "cummin"])
+def test_cumminmax_strided_noncontig_discarded_idx_and_fp32_grad_acc(dtype, op_name):
+    """Strided fibers, non-contiguous transpose/slice views, discarded indices backward, and FP16/BF16 FP32 grad acc."""
+    _skip_if_no_cuda()
+    is_min = (op_name == "cummin")
+    with jt.flag_scope(use_cuda=1, backend_fallback="error"):
+        rng = np.random.default_rng(707)
+        # 1. Strided fibers along middle dim (3, 129, 7), dim=1
+        arr = rng.uniform(-2.0, 2.0, size=(3, 129, 7)).astype(np.float32)
+        ext = -5.0 if is_min else 5.0
+        arr[0, 5, :] = ext
+        arr[0, 99, :] = ext
+        arr[1, 10, :] = np.nan
+        arr[1, 100, :] = np.nan
+        x = jt.array(arr).cast(dtype).start_grad()
+        x_q = np.asarray(x.float32().numpy())
+        vals, idxs = getattr(jt, op_name)(x, dim=1)
+        assert idxs.is_stop_grad()
         got_v = np.asarray(vals.float32().numpy())
         got_i = np.asarray(idxs.numpy())
+        x_flat = np.moveaxis(x_q, 1, -1).reshape(-1, 129)
+        rv, ri = _seq_cumminmax_ref(x_flat, is_min)
+        rv = np.moveaxis(rv.reshape(3, 7, 129), -1, 1)
+        ri = np.moveaxis(ri.reshape(3, 7, 129), -1, 1)
+        np.testing.assert_array_equal(got_i, ri)
+        fin = ~np.isnan(rv)
+        np.testing.assert_allclose(got_v[fin], rv[fin], rtol=0, atol=0)
+        assert np.all(np.isnan(got_v[~fin]))
 
-        ref_v = np.empty_like(x_ref)
-        ref_i = np.empty((5, width), dtype=np.int64)
-        for r in range(5):
-            bv = x_ref[r, 0]
-            bi = 0
-            ref_v[r, 0] = bv
-            ref_i[r, 0] = bi
-            for c in range(1, width):
-                v = x_ref[r, c]
-                if np.isnan(bv):
-                    pass
-                elif np.isnan(v) or (v < bv if op_name == "cummin" else v > bv):
-                    bv = v
-                    bi = c
-                ref_v[r, c] = bv
-                ref_i[r, c] = bi
-        np.testing.assert_array_equal(got_i, ref_i)
-        finite_mask = ~np.isnan(ref_v)
-        np.testing.assert_allclose(got_v[finite_mask], ref_v[finite_mask], rtol=0, atol=0)
-        assert np.all(np.isnan(got_v[~finite_mask]))
-        zero_mask = finite_mask & (ref_v == 0.0)
-        if np.any(zero_mask):
-            np.testing.assert_array_equal(np.signbit(got_v[zero_mask]), np.signbit(ref_v[zero_mask]))
+        # 2. Non-contiguous transposed view + immediately discarded indices still differentiates accurately
+        x_base = jt.array(arr).cast(dtype).start_grad()
+        x_t = x_base.transpose(0, 2, 1)  # (3, 7, 129), non-contiguous
+        w_t = jt.array(rng.uniform(0.5, 1.5, size=(3, 7, 129)).astype(np.float32)).cast(dtype).stop_grad()
+        w_q = np.asarray(w_t.float32().numpy())
+        y_only = getattr(jt, op_name)(x_t, dim=-1).values
+        y_only.sync()
+        dx_base = jt.grad((y_only * w_t).sum(), x_base)
+        dx_t_got = np.transpose(np.asarray(dx_base.float32().numpy()), (0, 2, 1))
+        ref_dx = np.zeros_like(w_q)
+        ri_t = np.transpose(ri, (0, 2, 1))
+        for b in range(3):
+            for c in range(7):
+                np.add.at(ref_dx[b, c], ri_t[b, c], w_q[b, c])
+        tol = 1e-4 if dtype == "float32" else (3e-2 if dtype == "bfloat16" else 2e-2)
+        np.testing.assert_allclose(dx_t_got, ref_dx, rtol=tol, atol=tol)
+
+        # 3. Long-run FP16/BF16 backward accumulation (L=4096, avoids BF16@256 / FP16@2048 saturation)
+        #    and cancellation ([40000, 40000, -40000] -> 40000) and repeated-NaN long gap
+        if dtype in ("float16", "bfloat16"):
+            a_np = np.zeros((4096,), dtype=np.float32)
+            a_np[0] = -10.0 if is_min else 10.0
+            xa = jt.array(a_np).cast(dtype).start_grad()
+            va = getattr(jt, op_name)(xa, dim=0).values
+            dxa = jt.grad(va.float32().sum(), xa)
+            assert float(dxa[0].float32().item()) == 4096.0
+            assert float(dxa[1:].float32().abs().max().item()) == 0.0
+
+            b_np = np.array([-10.0 if is_min else 10.0, 0.0, 0.0], dtype=np.float32)
+            xb = jt.array(b_np).cast(dtype).start_grad()
+            vb = getattr(jt, op_name)(xb, dim=0).values
+            wb = jt.array(np.array([40000.0, 40000.0, -40000.0], dtype=np.float32)).cast(dtype).stop_grad()
+            dxb = jt.grad((vb * wb).sum(), xb)
+            expected_b = float(jt.array([40000.0]).cast(dtype).float32().item())
+            assert float(dxb[0].float32().item()) == expected_b
+
+            c_np = np.zeros((4096,), dtype=np.float32)
+            c_np[0] = np.nan
+            c_np[2048] = np.nan
+            xc = jt.array(c_np).cast(dtype).start_grad()
+            vc = getattr(jt, op_name)(xc, dim=0).values
+            dxc = jt.grad(vc.float32().sum(), xc)
+            assert float(dxc[0].float32().item()) == 2048.0
+            assert float(dxc[2048].float32().item()) == 2048.0
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
@@ -547,3 +668,23 @@ def test_p1_6_p2_2_empty_dimensions_and_identities():
         with pytest.raises(RuntimeError, match="non-empty reduction dim"):
             v, i = jt.ops.fast_arg_reduce(zw, False, False)
             v.sync()
+
+
+def test_cumminmax_explicit_cpu_tensor_under_cuda():
+    """Explicit CPU tensor must keep CPU placement inside cummax/cummin when use_cuda=1."""
+    _skip_if_no_cuda()
+    with jt.flag_scope(use_cuda=1):
+        arr = np.array([1.0, 3.0, 3.0, np.nan, 5.0, np.nan], dtype=np.float32)
+        x_cpu = jt.array(arr).cpu().start_grad()
+        v, i = jt.cummax(x_cpu, dim=0)
+        assert v.placement_backend == 0 and i.placement_backend == 0
+        np.testing.assert_array_equal(np.asarray(i.numpy()), np.array([0, 1, 2, 3, 3, 5], dtype=np.int64))
+        w = jt.array(np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=np.float32)).cpu().stop_grad()
+        dx = jt.grad((v * w).sum(), x_cpu)
+        assert dx.placement_backend == 0
+        np.testing.assert_allclose(np.asarray(dx.numpy()), np.array([1.0, 2.0, 3.0, 9.0, 0.0, 6.0], dtype=np.float32))
+
+        x_empty = jt.zeros((2, 0), dtype="float32").cpu()
+        ve, ie = jt.cummin(x_empty, dim=1)
+        assert ve.placement_backend == 0 and ie.placement_backend == 0
+        assert tuple(ve.shape) == (2, 0) and tuple(ie.shape) == (2, 0)
