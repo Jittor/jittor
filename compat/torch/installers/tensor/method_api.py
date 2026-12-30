@@ -297,6 +297,8 @@ def _try_captured_indexed_store(self, slices, value):
         with _owner.jt.no_grad():
             if not value._storage_is_contiguous():
                 value = value.contiguous()
+            # This storage fast path runs before generic setitem aligns indices.
+            idx0 = _align_advanced_index(self, idx0)
             if not idx0._storage_is_contiguous():
                 idx0 = idx0.contiguous()
             norm_idx = _ACL_NORM_IDX_FN(idx0, dim_size)
@@ -1585,11 +1587,13 @@ def _drop_trailing_full_slices(data, index):
 def _align_advanced_index(data, index):
     """Move tensor indices beside the indexed tensor before native dispatch."""
     if isinstance(index, _NativeVar):
-        data_cuda = bool(getattr(data, "is_cuda", False))
-        index_cuda = bool(getattr(index, "is_cuda", False))
-        if data_cuda != index_cuda:
-            return index.cuda() if data_cuda else index.cpu()
-        return index
+        target = data.device
+        source = index.device
+        # Native Vars spell their logical device as a string. Compare the
+        # ordinal as well as the backend, without converting the index dtype.
+        if source == target or (isinstance(source, str) and source == str(target)):
+            return index
+        return index.to(device=target)
     if isinstance(index, tuple):
         return tuple(_align_advanced_index(data, item) for item in index)
     if isinstance(index, list):
