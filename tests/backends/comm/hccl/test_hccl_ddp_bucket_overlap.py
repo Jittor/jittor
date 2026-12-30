@@ -41,6 +41,11 @@ def test_hccl_ddp_overlap_static_invariants():
     assert "quarantined_vars" in src
     assert "finished_ptrs.insert(v->mem_ptr)" in src
     assert "saved_storage_readers(all_vars)" in src
+    assert "saved_storage_readers(all_written_and_chain)" in src
+    assert "hccl_ddp_last_call_overlapped" in src
+    assert "vh->var_holder_next != vh" in src
+    assert "st.in_flight" in src
+    assert src.index("if (st.in_flight)") < src.index("vh->var_holder_next != vh")
     assert "v->share_src || v->share_next || !v->_outputs.empty()" in src
     assert "v->placement.device.backend != BackendId::Acl" in src
     # P1 regression guards: preserve #18671 is_hccl=True & isolate NCCL from HCCL overlap flag.
@@ -156,6 +161,24 @@ assert world_size == 2
 
 with jt.flag_scope(use_cuda=1, backend_fallback="error"):
     model = build_model()
+    hccl_lib = jt.compile_extern.get_library("hccl")
+    orig_ddp_buckets = hccl_lib.hccl_ddp_all_reduce_buckets
+    bucket_calls = []
+
+    def _traced_ddp_buckets(flat_grads, bucket_sizes, inv_world, group_id=0):
+        unfin = sum(1 for g in flat_grads if not g.is_finished)
+        ok = orig_ddp_buckets(flat_grads, bucket_sizes, inv_world, group_id)
+        overlapped = bool(hccl_lib.hccl_ddp_last_call_overlapped())
+        bucket_calls.append({
+            "n_grads": len(flat_grads),
+            "n_buckets": len(bucket_sizes),
+            "unfinished": unfin,
+            "ok": bool(ok),
+            "overlapped": overlapped,
+        })
+        return ok
+
+    hccl_lib.hccl_ddp_all_reduce_buckets = _traced_ddp_buckets
     ddp = nn.parallel.DistributedDataParallel(model, device_ids=[0], bucket_cap_mb=8)
     opt = torch.optim.SGD(ddp.parameters(), lr=0.05)
 
@@ -181,6 +204,7 @@ with jt.flag_scope(use_cuda=1, backend_fallback="error"):
                 "losses": ddp_losses,
                 "cached_order": cached_order,
                 "num_params": len(ddp_params),
+                "bucket_calls": bucket_calls,
             }, f)
 
 dist.barrier()
@@ -270,6 +294,19 @@ def test_hccl_ddp_bucket_overlap_matches_exact_oracle(sync_mode, dtype_name):
         # Verify backward-order discovery placed the output layer's grads first,
         # not registration order 0.
         assert cached_order[0] >= meta["num_params"] - 2, f"unexpected order: {cached_order}"
+        bucket_calls = meta["bucket_calls"]
+        assert len(bucket_calls) == 4, f"expected 4 bucketed DDP calls, got {bucket_calls}"
+        steady_calls = bucket_calls[1:]
+        assert all(c["ok"] for c in steady_calls), (
+            f"steady-state hccl_ddp_all_reduce_buckets rejected pending grads: {steady_calls}"
+        )
+        assert all(c["unfinished"] == meta["num_params"] for c in steady_calls), (
+            f"expected pending backward grads in steady state: {steady_calls}"
+        )
+        expected_overlap = (sync_mode == "stream-order")
+        assert all(c["overlapped"] is expected_overlap for c in steady_calls), (
+            f"sync_mode={sync_mode} expected overlapped={expected_overlap}, got {steady_calls}"
+        )
 
         max_loss_diff = max(abs(a - b) for a, b in zip(meta["losses"], ref_losses))
         max_param_diff = max(float(np.max(np.abs(a - b))) for a, b in zip(ddp_params, ref_params))
@@ -311,6 +348,24 @@ ok_cpu = fast_ddp([p_cpu0, p_cpu1], [1, 1], 0.5, 0)
 assert ok_cpu is False, f"expected False for explicit CPU pending grad, got {ok_cpu}"
 jt.sync_all(True)
 np.testing.assert_allclose(p_cpu0.numpy(), np.full((32,), 2.0, dtype=np.float32))
+
+# 3) Pending detached grad with an extra exact-Var alias (`g._alias()`) must return
+#    False cleanly (never mutate the external alias in place) and keep overlapped=False.
+#    Use rank-dependent values so an accidental all-reduce/average would change the value.
+rank = dist.get_rank()
+local_val = float((rank + 1) * 5.0)
+x_alias = jt.array(np.full((64,), local_val, dtype=np.float32))
+y_alias = jt.array(np.full((64,), local_val + 2.0, dtype=np.float32))
+jt.sync_all(True)
+p_a0 = (x_alias * 2.0).detach()
+p_a1 = (y_alias * 2.0).detach()
+assert not p_a0.is_finished and not p_a1.is_finished, "expected unfinished detached gradients"
+extra_alias = p_a0._alias()
+ok_alias = fast_ddp([p_a0, p_a1], [1, 1], 0.5, 0)
+assert ok_alias is False, f"expected False for exact-Var alias, got {ok_alias}"
+assert hccl_lib.hccl_ddp_last_call_overlapped() is False
+jt.sync_all(True)
+np.testing.assert_allclose(extra_alias.numpy(), np.full((64,), local_val * 2.0, dtype=np.float32))
 
 dist.barrier()
 dist.destroy_process_group()
