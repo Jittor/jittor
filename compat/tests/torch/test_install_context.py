@@ -40,6 +40,25 @@ class TestInstallContext(unittest.TestCase):
         modules = {root.__name__: root}
         return InstallContext(root, ModuleRegistry(root, modules))
 
+    def test_multiprocessing_exports_are_local_to_the_target_registry(self):
+        import importlib
+        import multiprocessing
+        from jittor.compat.torch.installers import multiprocessing as installer
+
+        stdlib_spawn = importlib.import_module("multiprocessing.spawn")
+        first, second = self.context(), self.context()
+        installer.install(first)
+        installer.install(second)
+        for context in (first, second):
+            modules = context.registry.module_map
+            parent = context.target_namespace.multiprocessing
+            self.assertIs(parent, modules["torch.multiprocessing"])
+            self.assertIs(parent.spawn, modules["torch.multiprocessing.spawn"].spawn)
+            self.assertIs(parent.reductions, modules["torch.multiprocessing.reductions"])
+            self.assertIsNot(parent, multiprocessing)
+        self.assertIsNot(first.target_namespace.multiprocessing, second.target_namespace.multiprocessing)
+        self.assertIs(multiprocessing.spawn, stdlib_spawn)
+
     def test_detached_namespace_owns_context_markers_and_completion(self):
         native = types.ModuleType("_native_context_owner")
         native_context = InstallContext.for_module(native)

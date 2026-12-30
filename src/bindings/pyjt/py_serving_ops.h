@@ -85,7 +85,7 @@ PyObject* build_fast_cuda_step_replay(
     PyObject* diff_leaves, PyObject* graph_outs, int output_kind,
     PyObject* object_arguments=nullptr, PyObject* scalar_guards=nullptr,
     PyObject* leaf_ptr_guards=nullptr, PyObject* direct_out_state=nullptr,
-    PyObject* fast_module_modes=nullptr);
+    PyObject* fast_module_modes=nullptr, bool direct_inputs=false);
 
 // Check whether `(args, kwargs)` matches the captured signature of a
 // FastCudaStepReplay capsule without executing the replay.
@@ -98,6 +98,16 @@ bool match_fast_cuda_step_replay_args(PyObject* capsule, PyObject* args, PyObjec
 // Returns None on any miss so the Python fallback handles it.
 // @pyjt(_try_fast_cuda_step_replay)
 PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject* kwargs);
+
+// Try a list or tuple of direct-input fast replay capsules in C++, returning
+// the first matching replay result or None if none match the caller's inputs.
+// @pyjt(_try_fast_cuda_step_replay_any)
+PyObject* try_fast_cuda_step_replay_any(PyObject* capsules, PyObject* args, PyObject* kwargs);
+
+// Mark a fast replay capsule as retired so no in-flight or subsequent lookup
+// launches its graph (even if a Python guard triggers reentrant invalidation).
+// @pyjt(_retire_fast_cuda_step_replay)
+void retire_fast_cuda_step_replay(PyObject* capsule);
 
 // Build an opaque fast-replay descriptor for an inference GraphReplay
 // recording (supports both CUDA and ACL device graphs). Returns None when
