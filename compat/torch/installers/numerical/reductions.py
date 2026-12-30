@@ -164,7 +164,10 @@ def _quantile_impl(input, q, dim=None, keepdim=False,
         result = np.quantile(
             values, quantile, axis=axis, keepdims=keepdim, interpolation=interpolation)
     np_dt = np.float64 if dt == "float64" else np.float32
-    with device_scope_like(input):
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+    target = compatibility_owner(jt)
+    with device_scope_like(input), tensor_frontend(target.Var, like=input):
         res = jt.array(np.asarray(result, dtype=np_dt), dtype=dt)
         if dtype_name(res.dtype) != dt:
             res = res.cast(dt)
@@ -210,7 +213,10 @@ def _nanquantile_impl(input, q, dim=None, keepdim=False,
         result = np.nanquantile(
             values, quantile, axis=axis, keepdims=keepdim, interpolation=interpolation)
     np_dt = np.float64 if dt == "float64" else np.float32
-    with device_scope_like(input):
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+    target = compatibility_owner(jt)
+    with device_scope_like(input), tensor_frontend(target.Var, like=input):
         res = jt.array(np.asarray(result, dtype=np_dt), dtype=dt)
         if dtype_name(res.dtype) != dt:
             res = res.cast(dt)
