@@ -700,11 +700,19 @@ if __name__ == "__main__":
 
 
 def test_paged_attention_lse_softcap_inf_key_backward_and_fltmax_cuda(monkeypatch):
-    # P1-2: softcap with infinite visible keys must preserve saturated forward score
-    # and keep dQ finite (no 0 * inf -> NaN).
-    for inf_val in (float("-inf"), float("inf")):
+    import importlib
+    pal_mod = importlib.import_module("jittor.nn.paged_attention_lse")
+
+    # P2-1: exact strided overlap validator accepts valid interleaved non-overlapping layout
+    # and rejects overlapping layouts (plus fail-closed on uninspectable strides).
+    assert pal_mod._strides_are_non_overlapping((1, 3, 1, 2), (8, 2, 2, 3)) is True
+    assert pal_mod._strides_are_non_overlapping((1, 4, 1, 3), (12, 2, 2, 3)) is False
+    assert pal_mod._strides_are_non_overlapping((2, 3), (0, 1)) is False
+
+    # P1-2 / P2-2: softcap with infinite visible keys must match exact analytical forward, LSE, and dQ.
+    for inf_val, s1_sat in ((float("-inf"), -1.0), (float("inf"), 1.0)):
         q = jt.array(np.array([[[1.0]]], dtype=np.float32)).start_grad()
-        kc = jt.array(np.array([[[[0.0]], [[inf_val]]]], dtype=np.float32)).stop_grad()
+        kc = jt.array(np.array([[[[0.5]], [[inf_val]]]], dtype=np.float32)).stop_grad()
         vc = jt.array(np.array([[[[3.0]], [[7.0]]]], dtype=np.float32)).stop_grad()
         bt = jt.array(np.array([[0]], dtype=np.int32)).stop_grad()
         sl = jt.array(np.array([2], dtype=np.int32)).stop_grad()
@@ -713,9 +721,17 @@ def test_paged_attention_lse_softcap_inf_key_backward_and_fltmax_cuda(monkeypatc
             q, kc, vc, cu, sl, bt, scale=1.0,
             causal=False, softcap=1.0, return_lse=True,
         )
-        assert np.all(np.isfinite(out.numpy()))
+        s0 = float(np.tanh(0.5))
+        lse_ref = float(np.log(np.exp(s0) + np.exp(s1_sat)))
+        p0 = float(np.exp(s0 - lse_ref))
+        p1 = 1.0 - p0
+        out_ref = p0 * 3.0 + p1 * 7.0
+        dq_ref = p0 * p1 * (3.0 - 7.0) * (1.0 - s0 * s0) * 0.5
+        np.testing.assert_allclose(out.numpy(), np.array([[[out_ref]]], dtype=np.float32), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(lse.numpy(), np.array([[lse_ref]], dtype=np.float32), rtol=1e-5, atol=1e-5)
         dq = jt.grad(out.sum(), q).numpy()
         assert np.all(np.isfinite(dq)), f"Non-finite dQ with softcap and {inf_val} key: {dq}"
+        np.testing.assert_allclose(dq, np.array([[[dq_ref]]], dtype=np.float32), rtol=1e-5, atol=1e-5)
 
     if jt.has_cuda:
         import importlib
@@ -767,4 +783,59 @@ def test_paged_attention_lse_softcap_inf_key_backward_and_fltmax_cuda(monkeypatc
             jt.nn.reshape_and_cache_separate(key_in, val_in, kc_hnd, vc_hnd, slots, layout="hnd")
             np.testing.assert_allclose(kc_hnd.numpy()[0, 0, 1], key_in.numpy()[3, 0])
             np.testing.assert_allclose(vc_hnd.numpy()[0, 0, 1], val_in.numpy()[3, 0])
-            assert hits["attn"] >= 2 and hits["scatter"] >= 1
+            # R3 P1-1: unequal-logit [0, -17] / [-17, 0] with FLT_MAX values on head_dim <= 256 and > 256
+            for hd in (8, 320):
+                for scores_pair in ((0.0, -17.0), (-17.0, 0.0)):
+                    q_u = np.zeros((1, 1, hd), dtype=np.float32)
+                    q_u[0, 0, 0] = 1.0
+                    k_u = np.zeros((1, 2, 1, hd), dtype=np.float32)
+                    k_u[0, 0, 0, 0] = scores_pair[0]
+                    k_u[0, 1, 0, 0] = scores_pair[1]
+                    v_u = np.full((1, 2, 1, hd), fmax, dtype=np.float32)
+                    out_u, _ = jt.nn.paged_attention_lse(
+                        jt.array(q_u), jt.array(k_u), jt.array(v_u),
+                        jt.array(np.array([0, 1], dtype=np.int32)),
+                        jt.array(np.array([2], dtype=np.int32)),
+                        jt.array(np.array([[0]], dtype=np.int32)),
+                        scale=1.0, causal=False, return_lse=True,
+                    )
+                    ou_np = out_u.numpy()
+                    assert np.all(np.isfinite(ou_np)), f"Unequal FLT_MAX overflowed hd={hd} scores={scores_pair}"
+                    np.testing.assert_allclose(ou_np, np.full_like(ou_np, fmax), rtol=1e-5)
+
+            # R3 P1-2: strongly unequal logits [0, 40] & [40, 0] with high-dynamic-range V=[1e20, 0] / [0, 1e20]
+            ref_40 = float(np.exp(-40.0) / (1.0 + np.exp(-40.0)) * 1e20)
+            for hd in (8, 320):
+                for s_pair, v_pair in (((0.0, 40.0), (1e20, 0.0)), ((40.0, 0.0), (0.0, 1e20))):
+                    q_h = np.zeros((1, 1, hd), dtype=np.float32)
+                    q_h[0, 0, 0] = 1.0
+                    k_h = np.zeros((1, 2, 1, hd), dtype=np.float32)
+                    k_h[0, 0, 0, 0] = s_pair[0]
+                    k_h[0, 1, 0, 0] = s_pair[1]
+                    v_h = np.zeros((1, 2, 1, hd), dtype=np.float32)
+                    v_h[0, 0, 0, :] = v_pair[0]
+                    v_h[0, 1, 0, :] = v_pair[1]
+                    out_h, _ = jt.nn.paged_attention_lse(
+                        jt.array(q_h), jt.array(k_h), jt.array(v_h),
+                        jt.array(np.array([0, 1], dtype=np.int32)),
+                        jt.array(np.array([2], dtype=np.int32)),
+                        jt.array(np.array([[0]], dtype=np.int32)),
+                        scale=1.0, causal=False, return_lse=True,
+                    )
+                    np.testing.assert_allclose(
+                        out_h.numpy(), np.full((1, 1, hd), ref_40, dtype=np.float32), rtol=1e-4, atol=1e-2,
+                    )
+
+            # R3 P2-2: explicit CUDA cross-cache input-aliasing (key aliases value_cache, value aliases key_cache)
+            kc_x = jt.array(np.arange(1 * 4 * 1 * 4, dtype=np.float32).reshape(1, 4, 1, 4) + 1.0)
+            vc_x = jt.array(np.arange(1 * 4 * 1 * 4, dtype=np.float32).reshape(1, 4, 1, 4) + 101.0)
+            kc_before = kc_x.numpy().copy()
+            vc_before = vc_x.numpy().copy()
+            jt.nn.reshape_and_cache_separate(
+                vc_x[0, :2], kc_x[0, :2], kc_x, vc_x, jt.array([1, 0], dtype="int32"), layout="nhd",
+            )
+            np.testing.assert_allclose(kc_x.numpy()[0, 1], vc_before[0, 0])
+            np.testing.assert_allclose(kc_x.numpy()[0, 0], vc_before[0, 1])
+            np.testing.assert_allclose(vc_x.numpy()[0, 1], kc_before[0, 0])
+            np.testing.assert_allclose(vc_x.numpy()[0, 0], kc_before[0, 1])
+            assert hits["attn"] >= 10 and hits["scatter"] >= 2

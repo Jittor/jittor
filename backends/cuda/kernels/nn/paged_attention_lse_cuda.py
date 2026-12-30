@@ -286,16 +286,16 @@ __global__ void paged_attention_lse_kernel(
 
         if (head_dim <= 256) {
             float q_reg[8];
-            float acc_reg[8];
+            double acc_reg[8];
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int64_t d = static_cast<int64_t>(lane) + static_cast<int64_t>(i) * 32;
                 q_reg[i] = (d < head_dim) ? static_cast<float>(q_ptr[d]) : 0.0f;
-                acc_reg[i] = 0.0f;
+                acc_reg[i] = 0.0;
             }
 
             float m = -INFINITY;
-            float l = 0.0f;
+            double l = 0.0;
             bool saw_valid = false;
             bool has_nan = false;
             bool has_posinf = false;
@@ -332,28 +332,27 @@ __global__ void paged_attention_lse_kernel(
                 } else if (isinf(s) && s > 0.0f) {
                     has_posinf = true;
                 } else if (isfinite(s)) {
-                    float alpha, p;
+                    double alpha_d, p_d;
                     if (s > m) {
-                        alpha = (l > 0.0f) ? expf(m - s) : 0.0f;
-                        p = 1.0f;
+                        alpha_d = (l > 0.0) ? exp(static_cast<double>(m) - static_cast<double>(s)) : 0.0;
+                        p_d = 1.0;
                         m = s;
                     } else {
-                        alpha = 1.0f;
-                        p = expf(s - m);
+                        alpha_d = 1.0;
+                        p_d = exp(static_cast<double>(s) - static_cast<double>(m));
                     }
-                    const double l_old_d = static_cast<double>(l) * static_cast<double>(alpha);
-                    const double p_d = static_cast<double>(p);
+                    const double l_old_d = l * alpha_d;
                     const double l_new_d = l_old_d + p_d;
+                    const double w_old = l_old_d / l_new_d;
                     const double w_new = p_d / l_new_d;
-                    const double w_old = 1.0 - w_new;
-                    l = static_cast<float>(l_new_d);
+                    l = l_new_d;
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         const int64_t d = static_cast<int64_t>(lane) + static_cast<int64_t>(i) * 32;
                         if (d < head_dim) {
-                            acc_reg[i] = static_cast<float>(
-                                static_cast<double>(acc_reg[i]) * w_old
-                                + static_cast<double>(static_cast<float>(v_ptr[d])) * w_new);
+                            acc_reg[i] = fma(
+                                w_new, static_cast<double>(static_cast<float>(v_ptr[d])),
+                                w_old * acc_reg[i]);
                         }
                     }
                 }
@@ -366,7 +365,7 @@ __global__ void paged_attention_lse_kernel(
                 if (RETURN_LSE && lane == 0) {
                     lse[head * total_tokens + tok] = INFINITY;
                 }
-            } else if (has_nan || has_posinf || !(l > 0.0f)) {
+            } else if (has_nan || has_posinf || !(l > 0.0)) {
                 for (int64_t d = lane; d < head_dim; d += 32) {
                     o_ptr[d] = static_cast<ValT>(NAN);
                 }
@@ -378,17 +377,17 @@ __global__ void paged_attention_lse_kernel(
                 for (int i = 0; i < 8; ++i) {
                     const int64_t d = static_cast<int64_t>(lane) + static_cast<int64_t>(i) * 32;
                     if (d < head_dim) {
-                        o_ptr[d] = static_cast<ValT>(acc_reg[i]);
+                        o_ptr[d] = static_cast<ValT>(static_cast<float>(acc_reg[i]));
                     }
                 }
                 if (RETURN_LSE && lane == 0) {
-                    lse[head * total_tokens + tok] = m + logf(l);
+                    lse[head * total_tokens + tok] = static_cast<float>(static_cast<double>(m) + log(l));
                 }
             }
         } else {
-            // General head_dim > 256 two-pass exact FP32 online softmax (zero register spill)
+            // General head_dim > 256 two-pass FP64-accumulated online softmax (zero register spill)
             float m = -INFINITY;
-            float l = 0.0f;
+            double l = 0.0;
             bool saw_valid = false;
             bool has_nan = false;
             bool has_posinf = false;
@@ -417,11 +416,11 @@ __global__ void paged_attention_lse_kernel(
                     has_posinf = true;
                 } else if (isfinite(s)) {
                     if (s > m) {
-                        const float alpha = (l > 0.0f) ? expf(m - s) : 0.0f;
+                        const double alpha = (l > 0.0) ? exp(static_cast<double>(m) - static_cast<double>(s)) : 0.0;
                         m = s;
-                        l = l * alpha + 1.0f;
+                        l = l * alpha + 1.0;
                     } else {
-                        l += expf(s - m);
+                        l += exp(static_cast<double>(s) - static_cast<double>(m));
                     }
                 }
             }
@@ -434,7 +433,7 @@ __global__ void paged_attention_lse_kernel(
                 }
                 continue;
             }
-            if (has_nan || has_posinf || !(l > 0.0f)) {
+            if (has_nan || has_posinf || !(l > 0.0)) {
                 for (int64_t d = lane; d < head_dim; d += 32) {
                     o_ptr[d] = static_cast<ValT>(NAN);
                 }
@@ -443,10 +442,10 @@ __global__ void paged_attention_lse_kernel(
                 }
                 continue;
             }
-            const double inv_l_d = 1.0 / static_cast<double>(l);
             for (int64_t d_base = 0; d_base < head_dim; d_base += 32) {
                 const int64_t d = d_base + lane;
                 double acc = 0.0;
+                double w_sum = 0.0;
                 for (int64_t kp = k_lo; kp < k_hi; ++kp) {
                     const int64_t blk_idx = kp / block_size;
                     const int64_t blk_off = kp % block_size;
@@ -467,8 +466,14 @@ __global__ void paged_attention_lse_kernel(
                         s = softcap * tanhf(s / softcap);
                     }
                     if (isfinite(s) && d < head_dim) {
-                        const double prob_d = static_cast<double>(expf(s - m)) * inv_l_d;
-                        acc += prob_d * static_cast<double>(static_cast<float>(v_ptr[d]));
+                        const double p = exp(static_cast<double>(s) - static_cast<double>(m));
+                        if (p > 0.0) {
+                            const double next_sum = w_sum + p;
+                            const double w_old = w_sum / next_sum;
+                            const double w_new = p / next_sum;
+                            w_sum = next_sum;
+                            acc = fma(w_new, static_cast<double>(static_cast<float>(v_ptr[d])), w_old * acc);
+                        }
                     }
                 }
                 if (d < head_dim) {
@@ -476,7 +481,7 @@ __global__ void paged_attention_lse_kernel(
                 }
             }
             if (RETURN_LSE && lane == 0) {
-                lse[head * total_tokens + tok] = m + logf(l);
+                lse[head * total_tokens + tok] = static_cast<float>(static_cast<double>(m) + log(l));
             }
         }
     }

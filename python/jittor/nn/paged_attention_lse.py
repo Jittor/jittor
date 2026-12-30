@@ -354,6 +354,91 @@ def _tensors_may_overlap(a, b, jt=None):
     return True
 
 
+def _strides_are_non_overlapping(shape, strides):
+    """Exact overlap check matching ``src/ops/composite/strided_view_op.cc``."""
+    dims = []
+    for d, s in zip(shape, strides):
+        if d == 0:
+            return True
+        if d > 1:
+            if s == 0:
+                return False
+            dims.append((abs(s), d))
+    dims.sort()
+    span = 1
+    non_overlapping = True
+    for st, sz in dims:
+        if st < span:
+            non_overlapping = False
+        span += (sz - 1) * st
+    if non_overlapping:
+        return True
+    # Exact modular-residue peeling for 3-D+ layouts
+    while len(dims) >= 3:
+        st_last = dims[-1][0]
+        inner_span = 1
+        small_numel = 1
+        small_fits = True
+        for st, sz in dims[:-1]:
+            inner_span += (sz - 1) * st
+            if small_numel > 65536 // sz:
+                small_fits = False
+            else:
+                small_numel *= sz
+        if st_last >= inner_span:
+            dims.pop()
+            continue
+        if not small_fits:
+            break
+        exact_offs = set()
+        residues = set()
+        residues_distinct = True
+        for i in range(small_numel):
+            rem = i
+            off = 0
+            for st, sz in dims[:-1]:
+                off += (rem % sz) * st
+                rem //= sz
+            if off in exact_offs:
+                return False
+            exact_offs.add(off)
+            res = off % st_last
+            if res in residues:
+                residues_distinct = False
+            else:
+                residues.add(res)
+        if residues_distinct:
+            return True
+        break
+    if len(dims) == 2:
+        (st0, sz0), (st1, sz1) = dims
+        g = math.gcd(st0, st1)
+        return not (st1 // g < sz0 and st0 // g < sz1)
+    if len(dims) <= 1:
+        return True
+    active_span = 1
+    active_numel = 1
+    for st, sz in dims:
+        active_span += (sz - 1) * st
+        active_numel *= sz
+    if active_numel > active_span:
+        return False
+    # Exact uniqueness check for remaining small 3-D+ layouts; fail-closed if too large.
+    if active_numel > (1 << 20):
+        return False
+    seen = set()
+    for i in range(active_numel):
+        rem = i
+        off = 0
+        for st, sz in dims:
+            off += (rem % sz) * st
+            rem //= sz
+        if off in seen:
+            return False
+        seen.add(off)
+    return True
+
+
 def _validate_writable_destination(target, name):
     """Validate upfront that ``target`` is a non-overlapping writable view or root."""
     try:
@@ -365,27 +450,19 @@ def _validate_writable_destination(target, name):
                 raise ValueError("%s has internal storage overlap (expanded view)" % name)
     except ValueError:
         raise
-    except (AttributeError, RuntimeError, TypeError):
-        pass
+    except (AttributeError, RuntimeError, TypeError) as exc:
+        raise ValueError("%s storage view metadata could not be verified: %s" % (name, exc)) from exc
     try:
         shape = tuple(int(s) for s in target.shape)
         strides = tuple(int(s) for s in target._storage_strides())
-    except (AttributeError, RuntimeError, TypeError, ValueError):
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        raise ValueError("%s storage strides could not be inspected: %s" % (name, exc)) from exc
+    if 0 in shape:
         return
-    if 0 in shape or len(shape) != len(strides):
-        return
-    active = []
-    for d, s in zip(shape, strides):
-        if d > 1:
-            if s == 0:
-                raise ValueError("%s has internal storage overlap (zero stride)" % name)
-            active.append((abs(s), d))
-    active.sort()
-    max_off = 0
-    for s, d in active:
-        if s <= max_off:
-            raise ValueError("%s has overlapping storage strides" % name)
-        max_off += (d - 1) * s
+    if len(shape) != len(strides):
+        raise ValueError("%s storage stride rank mismatch" % name)
+    if not _strides_are_non_overlapping(shape, strides):
+        raise ValueError("%s has overlapping storage strides" % name)
 
 
 def _write_storage_preserving(target, source, jt):
