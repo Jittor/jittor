@@ -3,7 +3,9 @@ from collections import OrderedDict
 import collections
 import inspect
 from jittor.nn.modules.container import (
+    _RESERVED_SEQUENTIAL_ATTRS,
     _clear_shadowed_attr,
+    _is_data_descriptor,
     _is_mutable_mapping,
     _sequential_layers_map,
 )
@@ -288,6 +290,15 @@ def sequential_module_setattr_step(module, owner, attributes, name, value, tv):
         if not is_child_value:
             raise TypeError(f"cannot assign '{tv.__name__}' as child module '{name}'")
         # Sequential's registry, traversal and forward all read this mapping.
+        layers[name] = value
+        _clear_shadowed_attr(module, name, layers)
+        return True, False
+    if (
+        is_child_value
+        and value is not None
+        and name not in _RESERVED_SEQUENTIAL_ATTRS
+        and not _is_data_descriptor(mod_cls, name)
+    ):
         layers[name] = value
         _clear_shadowed_attr(module, name, layers)
         return True, False
