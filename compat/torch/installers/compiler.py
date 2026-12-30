@@ -4,6 +4,7 @@ import collections as _collections
 import contextlib as _contextlib
 import sys as _sys
 import threading as _threading
+import time as _time
 import types as _types2
 import warnings as _warnings
 import weakref as _weakref
@@ -1058,15 +1059,25 @@ class _JitEnabledProxy:
 
 
 class _DynamoTimed(_contextlib.ContextDecorator):
-    """Accept Dynamo timing arguments without enabling a compiler profiler."""
+    """Track elapsed seconds in this installation's eager timing table."""
 
-    def __init__(self, *args, **kwargs):
-        pass
+    def __init__(self, key=None, *args, **kwargs):
+        self.key = key
+        self._entries = []
+
+    def _recreate_cm(self):
+        return type(self)(self.key)
 
     def __enter__(self):
+        utils = _compiler_context().registry.module_map["torch._dynamo.utils"]
+        samples = utils.compilation_time_metrics[self.key]
+        self._entries.append((samples, _time.perf_counter()))
         return self
 
     def __exit__(self, *exc):
+        if self._entries:
+            samples, start = self._entries.pop()
+            samples.append(_time.perf_counter() - start)
         return False
 
 
@@ -1676,6 +1687,7 @@ def install(ctx):
     _dynamo_utils.call_size = _dynamo_call_size
     _dynamo_utils.object_setattr_ignore_descriptor = _dynamo_object_setattr_ignore_descriptor
     _dynamo_utils.dict_keys_getitem = _dynamo_dict_keys_getitem
+    _dynamo_utils.compilation_time_metrics = _collections.defaultdict(list)
     _dynamo_utils.dynamo_timed = _DynamoTimed
     _dynamo.utils = _dynamo_utils
     _modules["torch._dynamo.utils"] = _dynamo_utils
