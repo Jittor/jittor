@@ -43,17 +43,16 @@ def _public(fn):
                 tensor, parameter = _tensor_type, _parameter_type
                 x, w = type(args[0]), type(args[1])
                 b = type(b_arg) if b_arg is not None else w
-                disabled = _cuda_api._api_c_mod__disabled_torch_function_impl
                 if x is tensor and w is tensor and b is tensor:
                     if (getattr(tensor, '__torch_dispatch__', None) is None
-                            and getattr(tensor, '__torch_function__', None) is disabled):
+                            and override(tensor) is None):
                         return fn(*args, **kwargs) if kwargs else fn(*args)
                 elif ((x is tensor or x is parameter) and (w is tensor or w is parameter)
                         and (b is tensor or b is parameter)
                         and getattr(tensor, '__torch_dispatch__', None) is None
                         and getattr(parameter, '__torch_dispatch__', None) is None
-                        and getattr(tensor, '__torch_function__', None) is disabled
-                        and getattr(parameter, '__torch_function__', None) is disabled):
+                        and override(tensor) is None
+                        and override(parameter) is None):
                     return fn(*args, **kwargs) if kwargs else fn(*args)
         operands = args[:3]
         if kwargs:
