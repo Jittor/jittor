@@ -869,6 +869,16 @@ def _register_fx_fidelity(graph_module_cls):
         "Reports membership in the side-effectful callable registry.")
 
 
+class _TritonHelpers(_types2.ModuleType):
+    """Keep Triton optional when only importing compiler utilities."""
+
+    def __getattr__(self, name):
+        if name != "libdevice":
+            raise AttributeError(name)
+        from triton.language.extra import libdevice
+        return libdevice
+
+
 class _FXGraphPickler:
     "Allow importing optional AOT tools while rejecting graph artifacts."
 
@@ -1704,9 +1714,7 @@ def install(ctx):
     _dynamo.utils = _dynamo_utils
     _modules["torch._dynamo.utils"] = _dynamo_utils
     _ind_rt = _types2.ModuleType("torch._inductor.runtime")
-    _ind_th = _types2.ModuleType("torch._inductor.runtime.triton_helpers")
-    _ind_lib = _types2.ModuleType("torch._inductor.runtime.triton_helpers.libdevice")
-    _ind_th.libdevice = _ind_lib
+    _ind_th = _TritonHelpers("torch._inductor.runtime.triton_helpers")
     _ind_rt.triton_helpers = _ind_th
     _modules.setdefault("torch._inductor", _types2.ModuleType("torch._inductor"))
     _modules["torch._inductor"].runtime = _ind_rt
