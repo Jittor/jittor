@@ -352,8 +352,13 @@ class Sequential(jt.Module):
         return len(self.layers)
 
     def named_children(self):
-        return [(name, child) for name, child in self.layers.items()
-                if child is not None]
+        memo = set()
+        childs = []
+        for name, child in self.layers.items():
+            if child is not None and id(child) not in memo:
+                memo.add(id(child))
+                childs.append((name, child))
+        return childs
 
     @property
     def _modules(self):
