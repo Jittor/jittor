@@ -14,6 +14,7 @@ from typing import Any, cast
 
 _PARENT_BINDING_EXCEPTIONS = frozenset((
     "torch.distributed._composable.fsdp.fully_shard",
+    "torch.multiprocessing.spawn",
 ))
 
 
