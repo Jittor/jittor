@@ -149,12 +149,6 @@ _EXTERNAL_BACKEND = register_external_backend(
     )
 )
 _SRC_ENVS = _BACKEND_SPEC.source_envs
-_MANIFEST_NAMES = _BACKEND_SPEC.manifest_names
-_DEFAULT_MODULE_NAMES = _BACKEND_SPEC.module_names
-_PUBLIC_FUNCS = _BACKEND_SPEC.public_functions
-_HOOK_NAMES = _BACKEND_SPEC.hook_names
-_SUBMODULE_ATTRS = _BACKEND_SPEC.submodule_attrs
-_RELATIVE_SOURCE_DIRS = _BACKEND_SPEC.relative_source_dirs
 _SOURCE_ROOT_NAMES = set(_BACKEND_SPEC.source_root_names + _BACKEND_SPEC.module_names)
 
 _UNSET = object()
@@ -295,14 +289,6 @@ def _split_env_list(value: Optional[str]) -> List[str]:
     return out
 
 
-def _module_names() -> List[str]:
-    return _EXTERNAL_BACKEND.module_names()
-
-
-def _project_roots() -> List[pathlib.Path]:
-    return _EXTERNAL_BACKEND.project_roots()
-
-
 def candidate_source_roots() -> List[str]:
     return _EXTERNAL_BACKEND.source_roots()
 
@@ -311,28 +297,8 @@ def explicit_source_roots() -> List[str]:
     return _EXTERNAL_BACKEND.source_roots(explicit_only=True)
 
 
-def _looks_like_source_root(root: pathlib.Path, explicit: bool = False) -> bool:
-    return _EXTERNAL_BACKEND.looks_like_source_root(root, explicit=explicit)
-
-
-def _has_public_api(mod: object) -> bool:
-    return _EXTERNAL_BACKEND.has_public_api(mod)
-
-
-def _select_backend(mod: ModuleType, allow_hooks: bool = True) -> Optional[ModuleType]:
-    return _EXTERNAL_BACKEND.select_backend(mod, allow_hooks=allow_hooks)
-
-
 def _import_from_known_modules() -> Optional[ModuleType]:
     return _EXTERNAL_BACKEND.import_installed()
-
-
-def _import_local_modules(root: pathlib.Path) -> Optional[ModuleType]:
-    return _EXTERNAL_BACKEND.import_local(root)
-
-
-def _manifest_paths(root: pathlib.Path) -> List[pathlib.Path]:
-    return _EXTERNAL_BACKEND.manifest_paths(root)
 
 
 def _default_build_root(*parts: str) -> str:
@@ -386,14 +352,6 @@ def _torch_ext_borrow_inputs_enabled() -> bool:
     return enabled
 
 
-def _load_manifest(root: pathlib.Path, manifest: pathlib.Path) -> Optional[ModuleType]:
-    return _EXTERNAL_BACKEND.load_manifest(root, manifest)
-
-
-def _load_build_jittor(root: pathlib.Path) -> Optional[ModuleType]:
-    return _EXTERNAL_BACKEND.load_build_script(root)
-
-
 def _setup_child_env(root: pathlib.Path) -> dict:
     env = os.environ.copy()
     paths: List[str] = []
@@ -434,10 +392,6 @@ def _build_setup_backend(root: pathlib.Path) -> bool:
         swallowed("shim/backends/flash_attention.py _build_setup_backend: from jittor.compat.shim import bootstrap", exc)
         _remember_error("build setup.py %s failed: %s" % (root, exc))
         return False
-
-
-def _build_setup_py(root: pathlib.Path) -> bool:
-    return _EXTERNAL_BACKEND.build_setup(root)
 
 
 def _load_from_source_root(raw_root: str) -> Optional[ModuleType]:

@@ -764,11 +764,13 @@ _SHAPE_REDUCTION_APIS = {
 
 
 def _shape_relu(self):
-    return nn.relu(self)
+    from ..nn.functional import _api_F_relu
+    return _api_F_relu(self, inplace=False)
 
 
 def _shape_relu_(self):
-    return _ip(self, nn.relu(self))
+    from ..nn.functional import _api_F_relu
+    return _api_F_relu(self, inplace=True)
 
 
 def _shape_absolute(self):

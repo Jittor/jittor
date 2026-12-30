@@ -1,5 +1,244 @@
 """Eager execution helpers for unregistered ``torch.ops.aten.<name>`` proxies."""
+import operator
+
 import jittor as jt
+
+
+_INTEGRAL_TENSOR_DTYPES = frozenset((
+    "int8", "int16", "int32", "int64",
+    "uint8", "uint16", "uint32", "uint64",
+))
+
+
+def _resolve_aten_shape(dims, numel):
+    """Validate and resolve target shape dims matching PyTorch aten::reshape/view."""
+    infer = -1
+    known = 1
+    for idx, d in enumerate(dims):
+        if d < -1:
+            raise RuntimeError(
+                "invalid shape dimension %d at index %d of shape %r"
+                % (d, idx, dims)
+            )
+        if d == -1:
+            if infer >= 0:
+                raise RuntimeError("only one dimension can be inferred")
+            infer = idx
+        else:
+            known *= d
+    if numel < 0:
+        return tuple(dims)
+    if infer >= 0:
+        if known == 0:
+            raise RuntimeError(
+                "cannot reshape tensor of %d elements into shape %r "
+                "because the unspecified dimension size -1 can be any value and is ambiguous"
+                % (numel, dims)
+            )
+        if numel % known != 0:
+            raise RuntimeError(
+                "shape %r is invalid for input of size %d" % (dims, numel)
+            )
+        resolved = list(dims)
+        resolved[infer] = numel // known
+        return tuple(resolved)
+    if known != numel:
+        raise RuntimeError(
+            "shape %r is invalid for input of size %d" % (dims, numel)
+        )
+    return tuple(dims)
+
+
+def _capture_active():
+    return (
+        bool(getattr(jt.flags, "keep_graph", 0))
+        or jt.core.graph_capture_active()
+        or jt.core._state_capture_active()
+    )
+
+
+class _UnsafeViewAlias(jt.Function):
+    """Share reshaped storage with an independent version token and ReshapeOp backward."""
+
+    def execute(self, x, target_shape):
+        self._in_shape = tuple(int(s) for s in x.shape)
+        reshaped = jt.ops.reshape(x, target_shape)
+        if not getattr(x, "_is_meta", False) and not _capture_active():
+            x.sync(False, False)
+            reshaped.sync(False, False)
+        out = reshaped._storage_data_alias()
+        if not jt.flags.no_grad and x.requires_grad:
+            out.start_grad()
+        return out
+
+    def grad(self, grad_output):
+        if grad_output is None:
+            return None
+        return jt.ops.reshape(jt.contiguous(grad_output), self._in_shape)
+
+
+def _aten_view_or_reshape(name, args, kwargs):
+    """Execute ``aten.view``, ``aten._unsafe_view``, or ``aten.reshape`` eagerly."""
+    from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+    from .frontend import tensor_frontend
+    from .tensor_state import compatibility_owner
+
+    shape_kw = "shape" if name == "reshape" else "size"
+    if len(args) + len(kwargs) > 2:
+        raise RuntimeError(
+            "aten::%s() expected at most 2 argument(s) but received %d argument(s)."
+            % (name, len(args) + len(kwargs))
+        )
+    allowed = ("self", shape_kw)
+    for key in kwargs:
+        if key not in allowed:
+            raise RuntimeError(
+                "aten::%s() got an unexpected keyword argument %r" % (name, key)
+            )
+    if len(args) >= 1:
+        if "self" in kwargs:
+            raise RuntimeError(
+                "aten::%s() got multiple values for argument 'self'" % name
+            )
+        tensor = args[0]
+    elif "self" in kwargs:
+        tensor = kwargs["self"]
+    else:
+        raise RuntimeError(
+            "aten::%s() is missing value for argument 'self'." % name
+        )
+    if not isinstance(tensor, jt.Var):
+        raise RuntimeError(
+            "aten::%s() Expected a value of type 'Tensor' for argument 'self' "
+            "but instead found type %r." % (name, type(tensor).__name__)
+        )
+    if len(args) == 2:
+        if shape_kw in kwargs:
+            raise RuntimeError(
+                "aten::%s() got multiple values for argument %r" % (name, shape_kw)
+            )
+        raw_shape = args[1]
+    elif shape_kw in kwargs:
+        raw_shape = kwargs[shape_kw]
+    else:
+        raise RuntimeError(
+            "aten::%s() is missing value for argument %r." % (name, shape_kw)
+        )
+    if isinstance(raw_shape, str):
+        raise RuntimeError(
+            "aten::%s() Expected a value of type 'List[int]' for argument %r "
+            "but instead found type %r." % (name, shape_kw, type(raw_shape).__name__)
+        )
+    if isinstance(raw_shape, jt.Var) and (raw_shape.ndim == 0 or getattr(raw_shape, "_torch_0d", False)):
+        raise RuntimeError(
+            "aten::%s() Expected a value of type 'List[int]' for argument %r."
+            % (name, shape_kw)
+        )
+    try:
+        raw_items = list(raw_shape)
+    except TypeError:
+        raise RuntimeError(
+            "aten::%s() Expected a value of type 'List[int]' for argument %r "
+            "but instead found type %r." % (name, shape_kw, type(raw_shape).__name__)
+        )
+    dims = []
+    for dim in raw_items:
+        if isinstance(dim, jt.Var):
+            dt_name = _jittor_dtype_name(dim.dtype)
+            if int(dim.numel()) != 1 or dt_name not in _INTEGRAL_TENSOR_DTYPES:
+                raise RuntimeError(
+                    "aten::%s() Expected a single-element integral tensor or int for argument %r, "
+                    "got tensor with shape %r and dtype %r."
+                    % (name, shape_kw, tuple(int(s) for s in dim.shape), dt_name)
+                )
+            dims.append(int(dim.item()))
+        else:
+            try:
+                dims.append(operator.index(dim))
+            except TypeError:
+                raise RuntimeError(
+                    "aten::%s() Expected a value of type 'List[int]' for argument %r "
+                    "but found element of type %r."
+                    % (name, shape_kw, type(dim).__name__)
+                )
+    target_shape = _resolve_aten_shape(dims, int(tensor.numel()))
+    if name == "reshape":
+        return tensor.reshape(target_shape)
+    if name == "_unsafe_view":
+        if _capture_active():
+            raise RuntimeError(
+                "aten::_unsafe_view is unsupported during graph/step capture"
+            )
+        from jittor._core.var import device_scope_like
+        owner = compatibility_owner(jt)
+        with device_scope_like(tensor, prefer_reference=True), tensor_frontend(
+            owner.Var, device=getattr(tensor, "device", None)
+        ):
+            if not jt.flags.no_grad and tensor.requires_grad:
+                out = _UnsafeViewAlias()(tensor, target_shape)
+            else:
+                reshaped = jt.ops.reshape(tensor, target_shape)
+                if not getattr(tensor, "_is_meta", False):
+                    tensor.sync(False, False)
+                    reshaped.sync(False, False)
+                out = reshaped._storage_data_alias()
+        root = getattr(tensor, "_torch_unsafe_view_owner", None)
+        if root is None:
+            root = getattr(tensor, "_torch_data_owner", None)
+        if root is None:
+            root = getattr(tensor, "_base", None)
+        if root is None:
+            root = tensor
+        out._torch_unsafe_view_owner = root
+        return out
+    if hasattr(tensor, "view"):
+        return tensor.view(target_shape)
+    return tensor.reshape(target_shape)
+
+
+def _aten_view_dtype(args, kwargs):
+    """Execute ``aten.view.dtype`` eagerly."""
+    if len(args) + len(kwargs) > 2:
+        raise RuntimeError(
+            "aten::view.dtype() expected at most 2 argument(s) but received %d argument(s)."
+            % (len(args) + len(kwargs))
+        )
+    for key in kwargs:
+        if key not in ("self", "dtype"):
+            raise RuntimeError(
+                "aten::view.dtype() got an unexpected keyword argument %r" % (key,)
+            )
+    if len(args) >= 1:
+        if "self" in kwargs:
+            raise RuntimeError(
+                "aten::view.dtype() got multiple values for argument 'self'"
+            )
+        tensor = args[0]
+    elif "self" in kwargs:
+        tensor = kwargs["self"]
+    else:
+        raise RuntimeError("aten::view.dtype() is missing value for argument 'self'.")
+    if not isinstance(tensor, jt.Var):
+        raise RuntimeError(
+            "aten::view.dtype() Expected a value of type 'Tensor' for argument 'self' "
+            "but instead found type %r." % (type(tensor).__name__,)
+        )
+    if len(args) == 2:
+        if "dtype" in kwargs:
+            raise RuntimeError(
+                "aten::view.dtype() got multiple values for argument 'dtype'"
+            )
+        dtype = args[1]
+    elif "dtype" in kwargs:
+        dtype = kwargs["dtype"]
+    else:
+        raise RuntimeError("aten::view.dtype() is missing value for argument 'dtype'.")
+    if isinstance(dtype, (list, tuple, int, bool, float, str, jt.Var)):
+        raise RuntimeError(
+            "aten::view.dtype() Expected a dtype for argument 'dtype', got %r."
+            % (type(dtype).__name__,)
+        )
+    return tensor.view(dtype)
 
 
 def _convert_weight_to_int4pack(w_u8, inner_k_tiles):
@@ -95,7 +334,7 @@ def _weight_int4pack_mm_with_scales_and_zeros(torch_mod, act, qdata, groupsize, 
     return _dequant_int4_mm(torch_mod, act, w_int, groupsize, scales, zeros)
 
 
-def aten_eager_call(torch_mod, name, function, args, kwargs):
+def aten_eager_call(torch_mod, name, function, args, kwargs, overload="default"):
     """Execute a standard unregistered ``torch.ops.aten.<name>`` on plain tensors."""
     if name == "linear":
         bias = args[2] if len(args) > 2 else kwargs.get("bias")
@@ -166,8 +405,10 @@ def aten_eager_call(torch_mod, name, function, args, kwargs):
         return args[0].contiguous()
     if name == "copy_":
         return args[0].copy_(*args[1:], **kwargs)
+    if name == "view" and overload == "dtype":
+        return _aten_view_dtype(args, kwargs)
     if name in ("view", "_unsafe_view", "reshape"):
-        return args[0].reshape(tuple(args[1]))
+        return _aten_view_or_reshape(name, args, kwargs)
     if name == "t":
         return args[0].t()
     if name == "transpose":
