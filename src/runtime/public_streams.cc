@@ -226,8 +226,9 @@ void public_stream_select(uint64 token) {
             selected = next;
             previous->retained.clear();
         }
-        // A public stream selection is also an explicit device selection.
-        if (entry.owns) entry.caller_device = device;
+        // Only an entry that captured a device may restore one. ACL leaves
+        // the caller-device hooks empty, so preserve its negative sentinel.
+        if (entry.caller_device >= 0) entry.caller_device = device;
     } catch (...) {
         ops.set_device(previous_device);
         throw;
