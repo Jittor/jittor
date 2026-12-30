@@ -474,6 +474,20 @@ PyObject* acl_eager_matmul_py(PyObject* a_obj, PyObject* b_obj,
 // Internal C++ entry point called from py_matmul.cc fast_matmul_dispatch on ACL.
 PyObject* acl_eager_matmul_fast(PyObject* a_obj, PyObject* b_obj,
     bool is_bmm, PyObject* tensor_type);
+// Internal C++ entry point called from gather_dispatch on ACL.
+PyObject* acl_eager_gather_py(PyObject* x_obj, int64 dim, PyObject* idx_obj);
+// @pyjt(_acl_eager_topk)
+PyObject* acl_eager_topk_py(PyObject* x_obj, int64 k, int64 dim, bool largest, bool sorted);
+// @pyjt(_acl_eager_sort)
+PyObject* acl_eager_sort_py(PyObject* x_obj, int64 dim, bool descending, bool stable);
+// @pyjt(_acl_eager_group_norm)
+PyObject* acl_eager_group_norm_py(PyObject* x_obj, int64 num_groups,
+                                  PyObject* weight_obj, PyObject* bias_obj, double eps);
+// @pyjt(_acl_eager_arg_reduce)
+PyObject* acl_eager_arg_reduce_py(PyObject* x_obj, int64 dim, bool keepdim, bool is_min);
+// @pyjt(_acl_eager_sdpa)
+PyObject* acl_eager_sdpa_py(PyObject* q_obj, PyObject* k_obj, PyObject* v_obj,
+                            double scale, bool is_causal);
 // Direct eager precompiled CUDA multi-tensor in-place AdamW step.
 // Returns true if the entire active batch was executed in-place on CUDA.
 // @pyjt(_try_cuda_eager_fused_adamw)
