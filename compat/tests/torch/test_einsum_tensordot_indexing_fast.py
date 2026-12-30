@@ -89,6 +89,10 @@ def test_einsum_tensordot_and_scatter_respect_monkeypatch_and_restore():
     src = torch.ones((4, 1), dtype=torch.float32)
     with mock.patch.object(jt.core, "_rocm_eager_scatter_inplace", lambda *a: "mocked_rocm", create=True):
         assert dst.scatter_(1, idx, src) == "mocked_rocm"
+        assert dst.scatter_add_(1, idx, src) == "mocked_rocm"
+    with mock.patch.object(jt.core, "_cuda_eager_scatter_inplace", lambda *a: "mocked_cuda", create=True):
+        assert dst.scatter_(1, idx, src) == "mocked_cuda"
+        assert dst.scatter_add_(1, idx, src) == "mocked_cuda"
     out_sc = dst.scatter_(1, idx, src)
     assert float(out_sc[:, 0].sum().item()) == 4.0
 

@@ -47,6 +47,7 @@ import math
 import operator as _operator
 import os
 import struct as _struct
+import sys
 import threading
 import weakref
 import time
@@ -1372,6 +1373,11 @@ def _is_tensor(v):
     """
     if _is_var(v):
         return True
+    triton_pkg = sys.modules.get(__package__) or sys.modules.get("jittor.compat.triton")
+    if triton_pkg is not None:
+        checker = getattr(triton_pkg, "is_compile_only_descriptor", None)
+        if checker is not None and checker(v):
+            return False
     return hasattr(v, "data_ptr") and hasattr(v, "dtype") and hasattr(v, "shape")
 
 

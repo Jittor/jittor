@@ -2191,7 +2191,7 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
         # fresh factory, or for an operation whose tensor inputs are stopped.
         out = out.detach()
     out._jittor_torch_ext_mutable = True
-    if _requires_grad and name in ("empty", "ones", "zeros"):
+    if _requires_grad:
         _validate_size_grad(out)
     if fresh_leaf or (_requires_grad and not out.requires_grad):
         out.requires_grad_(_requires_grad)

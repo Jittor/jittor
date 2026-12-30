@@ -95,6 +95,17 @@ def _argument_residency(args, kwargs):
             found = _walk_residency(value, var_type, accelerator_type, var_is_cpu_resident)
             if found is not None:
                 return found
+        dev = kwargs.get("device")
+        if dev is not None:
+            kind = getattr(dev, "type", None)
+            if kind is None and isinstance(dev, str):
+                kind = dev.split(":", 1)[0].strip().lower()
+            if kind == "cpu":
+                return "cpu"
+            if kind in ("npu", "privateuseone"):
+                return "npu"
+            if kind == "cuda":
+                return "cuda"
     return accelerator_type() if getattr(jt.flags, "use_cuda", 0) else "cpu"
 
 
@@ -136,7 +147,127 @@ class _AutogradContext:
         return self._saved_tensors
 
 
-def _call_with_registered_autograd(op, function, args, kwargs):
+_UNSET = object()
+
+
+_NATIVE_BINARY_OPS = frozenset((
+    "mul", "multiply", "sub", "subtract", "pow", "maximum", "minimum",
+    "atan2", "arctan2", "hypot", "floor_divide", "fmod", "logaddexp",
+    "bitwise_and", "bitwise_or", "bitwise_xor", "logical_and", "logical_or",
+    "logical_xor", "greater", "greater_equal", "less", "less_equal", "matmul",
+))
+_NATIVE_BINARY_SIG = inspect.Signature((
+    inspect.Parameter("input", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+    inspect.Parameter("other", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+    inspect.Parameter("kwargs", inspect.Parameter.VAR_KEYWORD),
+))
+_NATIVE_BMM_SIG = inspect.Signature((
+    inspect.Parameter("input", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+    inspect.Parameter("mat2", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+    inspect.Parameter("kwargs", inspect.Parameter.VAR_KEYWORD),
+))
+
+
+def _parse_schema_default(rhs):
+    import ast as _ast
+    val = rhs.strip()
+    if val == "None":
+        return None
+    if val in ("True", "true"):
+        return True
+    if val in ("False", "false"):
+        return False
+    try:
+        return _ast.literal_eval(val)
+    except (SyntaxError, ValueError):
+        return None
+
+
+def _signature_from_schema(schema):
+    from .library_metadata import _find_matching_paren, _split_top_level_commas
+    if not isinstance(schema, str) or "(" not in schema:
+        return None
+    open_idx = schema.find("(")
+    end = _find_matching_paren(schema, open_idx)
+    if end < 0:
+        return None
+    body = schema[open_idx + 1:end].strip()
+    if not body:
+        return inspect.Signature(())
+    parts = _split_top_level_commas(body)
+    if parts is None:
+        return None
+    params, kwonly = [], False
+    for raw in parts:
+        if not raw:
+            continue
+        if raw == "*":
+            kwonly = True
+            continue
+        has_default = "=" in raw
+        if has_default:
+            left, rhs = raw.split("=", 1)
+            left = left.strip()
+            default = _parse_schema_default(rhs)
+        else:
+            left = raw
+            default = inspect.Parameter.empty
+        tokens = left.split()
+        if not tokens:
+            return None
+        pname = tokens[-1]
+        if not pname.isidentifier():
+            return None
+        kind = (inspect.Parameter.KEYWORD_ONLY if kwonly
+                else inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        params.append(inspect.Parameter(pname, kind, default=default))
+    try:
+        return inspect.Signature(params)
+    except ValueError:
+        return None
+
+
+def _resolve_sig_info(op, function, schema=_UNSET):
+    sig_info = getattr(function, "_jittor_cached_sig_info", None)
+    if sig_info is None:
+        try:
+            sig = inspect.signature(function)
+            params = tuple(sig.parameters.values())
+            has_var = any(p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in params)
+            has_kwonly = any(p.kind == inspect.Parameter.KEYWORD_ONLY for p in params)
+            n_pos_params = sum(1 for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD))
+            if n_pos_params == 0 and not has_kwonly and has_var:
+                op_key = getattr(function, "_operation_key", None)
+                if op_key in _NATIVE_BINARY_OPS:
+                    sig, n_pos_params, has_var, has_kwonly = _NATIVE_BINARY_SIG, 2, True, False
+                elif op_key == "bmm":
+                    sig, n_pos_params, has_var, has_kwonly = _NATIVE_BMM_SIG, 2, True, False
+            sig_info = (sig, n_pos_params, has_var, has_kwonly)
+        except (TypeError, ValueError):
+            sig_info = (None, -1, True, True)
+        try:
+            function._jittor_cached_sig_info = sig_info
+        except (AttributeError, TypeError) as exc:
+            swallowed("torch/_library_dispatch.py _call_with_registered_autograd: cache signature", exc)
+    sig, n_pos_params, has_var, has_kwonly = sig_info
+    if (sig is None or (n_pos_params == 0 and not has_kwonly and has_var)):
+        eff_schema = (getattr(op, "_schema", None) if op is not None else None) if schema is _UNSET else schema
+        schema_sig = _signature_from_schema(eff_schema) if eff_schema else None
+        if schema_sig is not None:
+            params = tuple(schema_sig.parameters.values())
+            return (
+                schema_sig,
+                sum(1 for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)),
+                False,
+                any(p.kind == inspect.Parameter.KEYWORD_ONLY for p in params),
+                True,
+            )
+    return sig, n_pos_params, has_var, has_kwonly, False
+
+
+def _call_with_registered_autograd(
+    op, function, args, kwargs, *, backward=_UNSET, setup_context=_UNSET, schema=_UNSET
+):
     """Run the forward inside a jt.Function so the registered backward runs.
 
     ``register_autograd`` used to write ``op._backward`` and ``op._setup_context``
@@ -147,35 +278,29 @@ def _call_with_registered_autograd(op, function, args, kwargs):
     """
     if getattr(jt.flags, "no_grad", 0):
         return function(*args, **kwargs)
-    sig_info = getattr(function, "_jittor_cached_sig_info", None)
-    if sig_info is None:
-        try:
-            sig = inspect.signature(function)
-            params = tuple(sig.parameters.values())
-            has_var = any(p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in params)
-            has_kwonly = any(p.kind == inspect.Parameter.KEYWORD_ONLY for p in params)
-            n_pos_params = sum(1 for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD))
-            sig_info = (sig, n_pos_params, has_var, has_kwonly)
-        except (TypeError, ValueError):
-            sig_info = (None, -1, True, True)
-        try:
-            function._jittor_cached_sig_info = sig_info
-        except (AttributeError, TypeError) as exc:
-            swallowed("torch/_library_dispatch.py _call_with_registered_autograd: cache signature", exc)
-    sig, n_pos_params, has_var, has_kwonly = sig_info
+    sig, n_pos_params, has_var, has_kwonly, from_schema = _resolve_sig_info(
+        op, function, schema=schema
+    )
     if not kwargs and not has_var and not has_kwonly and len(args) == n_pos_params:
         slots = [i for i, value in enumerate(args)
                  if isinstance(value, jt.Var) and value.requires_grad]
         if not slots:
             return function(*args, **kwargs)
-        return _LibraryAutograd(op, function, args, kwargs, slots)(
-            *[args[slot] for slot in slots])
+        return _LibraryAutograd(
+            op, function, args, kwargs, slots,
+            backward=backward, setup_context=setup_context,
+        )(*[args[slot] for slot in slots])
 
+    bound_ok = False
+    setup_template = None
+    setup_taped_positions = None
     if sig is not None:
         try:
             bound = sig.bind(*args, **kwargs)
-            bound.apply_defaults()
+            if not from_schema:
+                bound.apply_defaults()
             bound_args, bound_kwargs = bound.args, bound.kwargs
+            bound_ok = True
         except (TypeError, ValueError) as exc:
             swallowed("torch/_library_dispatch.py _call_with_registered_autograd: bind signature", exc)
             bound_args, bound_kwargs = args, kwargs
@@ -184,26 +309,61 @@ def _call_with_registered_autograd(op, function, args, kwargs):
     slots = [i for i, value in enumerate(bound_args)
              if isinstance(value, jt.Var) and value.requires_grad]
     n_pos = len(bound_args)
+    if bound_ok and sig is not None:
+        param_index = {
+            p.name: idx for idx, p in enumerate(sig.parameters.values())
+            if p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        }
+        bound_full = sig.bind(*args, **kwargs)
+        bound_full.apply_defaults()
+        setup_list = []
+        setup_name_pos = {}
+        for p in sig.parameters.values():
+            if p.kind == inspect.Parameter.VAR_POSITIONAL:
+                setup_list.extend(bound_full.arguments.get(p.name, ()))
+            elif p.kind == inspect.Parameter.VAR_KEYWORD:
+                setup_list.extend(bound_full.arguments.get(p.name, {}).values())
+            else:
+                setup_name_pos[p.name] = len(setup_list)
+                setup_list.append(bound_full.arguments.get(p.name, None))
+        setup_template = tuple(setup_list)
+    else:
+        param_index = {}
+        setup_name_pos = {}
     kw_slots = [
-        (key, n_pos + j)
+        (key, param_index.get(key, n_pos + j))
         for j, (key, value) in enumerate(bound_kwargs.items())
         if isinstance(value, jt.Var) and value.requires_grad
     ]
     if not slots and not kw_slots:
         return function(*args, **kwargs)
+    if setup_template is not None:
+        setup_taped_positions = (
+            list(slots) + [setup_name_pos.get(key) for key, _ in kw_slots]
+        )
     taped = ([bound_args[slot] for slot in slots]
              + [bound_kwargs[key] for key, _ in kw_slots])
     return _LibraryAutograd(
-        op, function, bound_args, bound_kwargs, slots, kw_slots)(*taped)
+        op, function, bound_args, bound_kwargs, slots, kw_slots,
+        backward=backward, setup_context=setup_context,
+        setup_template=setup_template,
+        setup_taped_positions=setup_taped_positions,
+    )(*taped)
 
 
 class _LibraryAutograd(jt.Function):
     """One native taped call; configuration is copied into its call context."""
 
-    def __init__(self, op, function, args, kwargs, slots, kw_slots=()):
+    def __init__(self, op, function, args, kwargs, slots, kw_slots=(),
+                 backward=_UNSET, setup_context=_UNSET,
+                 setup_template=None, setup_taped_positions=None):
         self.op, self.function = op, function
         self.args, self.kwargs = args, kwargs
         self.slots, self.kw_slots = slots, kw_slots
+        self._backward = op._backward if backward is _UNSET else backward
+        self._setup_context = op._setup_context if setup_context is _UNSET else setup_context
+        self._setup_template = setup_template
+        self._setup_taped_positions = setup_taped_positions
 
     def execute(self, *taped):
         full = list(self.args)
@@ -233,14 +393,21 @@ class _LibraryAutograd(jt.Function):
             if isinstance(value, jt.Var) and dtype_name(value.dtype).startswith(
                     ("float", "bfloat", "complex")):
                 value.start_grad()
-        if self.op._setup_context is not None:
-            setup_inputs = (tuple(full) + tuple(full_kwargs.values())
-                            if full_kwargs else tuple(full))
-            self.op._setup_context(self._ctx, setup_inputs, output)
+        if self._setup_context is not None:
+            if self._setup_template is not None and self._setup_taped_positions is not None:
+                s_vals = list(self._setup_template)
+                for pos, value in zip(self._setup_taped_positions, taped):
+                    if pos is not None and pos < len(s_vals):
+                        s_vals[pos] = value
+                setup_inputs = tuple(s_vals)
+            else:
+                setup_inputs = (tuple(full) + tuple(full_kwargs.values())
+                                if full_kwargs else tuple(full))
+            self._setup_context(self._ctx, setup_inputs, output)
         return output
 
     def grad(self, *grads):
-        produced = self.op._backward(self._ctx, *grads)
+        produced = self._backward(self._ctx, *grads)
         if not isinstance(produced, (tuple, list)):
             produced = (produced,)
         if not self.kw_slots:
@@ -250,3 +417,31 @@ class _LibraryAutograd(jt.Function):
             produced[idx] if idx < len(produced) else None
             for idx in (*self.slots, *(idx for _, idx in self.kw_slots))
         )
+
+
+def _library_state():
+    from .context import get_install_context
+    return get_install_context(jt).state["library_api"]
+
+
+from ._library_aten_dispatch import (  # noqa: E402,F401
+    _ATEN_CONV_NAMES,
+    _ATEN_EAGER_DISPATCH_KEYS,
+    _ATEN_EAGER_OVERLOADS,
+    _ATEN_FUNCTIONAL_OPS,
+    _ATEN_INT4_MM_OPS,
+    _ATEN_SPECIAL_METHOD_MAP,
+    _ATEN_SPECIAL_OPS,
+    _AtenOpOverloadProxy,
+    _AtenOpProxy,
+    _aten_autograd_forward,
+    _aten_eager_overloads_locked,
+    _aten_has_kernel_locked,
+    _is_aten_eager_overload,
+    _lookup_aten_registered,
+    _resolve_aten_eager_locked,
+    _resolve_aten_eager_overload_locked,
+    _resolve_aten_function,
+    _select_aten_impl,
+    _snapshot_aten_call,
+)

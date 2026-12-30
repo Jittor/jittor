@@ -5568,7 +5568,7 @@ def _api_to_dense(self, dtype=None, *, masked_grad=None):
 
 
 def _api_is_inference(self):
-    return bool(getattr(self, "_jittor_is_inference", False))
+    return bool(self._is_inference() or getattr(self, "_jittor_is_inference", False))
 
 
 def _api_array_wrap(self, array, context=None):
