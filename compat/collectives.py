@@ -458,6 +458,29 @@ def _hccl_broadcast_many_fn(hccl_ops):
     return _run
 
 
+def _broadcast_eager_chunks(variables, grouped, is_hccl, *, max_bytes=256 << 20):
+    # The packer caps individual buckets, but retaining all their outputs
+    # until publication can still duplicate the model. Drop packed buffers
+    # and unpacked views before constructing the next group.
+    def publish(chunk):
+        reduced = _coalesced_broadcast(chunk, grouped, is_hccl=is_hccl)
+        jt.sync(reduced, False, False)
+        for target, source in zip(chunk, reduced):
+            target._copy_into(source, False)
+
+    start = size = 0
+    for i, value in enumerate(variables):
+        nbytes = int(value.numel()) * value.element_size()
+        # Each rank follows parameter order. A single oversized parameter
+        # travels on its own without splitting its storage.
+        if i > start and size + nbytes > max_bytes:
+            publish(variables[start:i])
+            start, size = i, 0
+        size += nbytes
+    if start < len(variables):
+        publish(variables[start:] if start else variables)
+
+
 def _broadcast_from_rank0_many(variables):
     """Broadcast accelerator storages together, preserving holders and aliases."""
     variables = list(variables)
@@ -499,10 +522,7 @@ def _broadcast_from_rank0_many(variables):
                 target.assign(source)
             return variables
         jt.core._preserve_step_readers(variables)
-        reduced = _coalesced_broadcast(variables, grouped, is_hccl=is_hccl)
-        jt.sync(reduced, False, False)
-        for target, source in zip(variables, reduced):
-            target._copy_into(source, False)
+        _broadcast_eager_chunks(variables, grouped, is_hccl)
     return variables
 
 
