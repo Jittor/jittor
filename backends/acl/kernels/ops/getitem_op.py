@@ -827,7 +827,24 @@ class GetItemACL(jt.Function):
         axes = [i for i, item in enumerate(active) if isinstance(item, jt.Var)]
         if len(axes) != 1:
             if axes and len(active) < len(slices) and all(isinstance(i, jt.Var) for i in active):
-                return active
+                if any(_jittor_dtype_name(i.dtype) not in ("int32", "int64", "bool") for i in active):
+                    return None
+                from jittor._core.shapes import broadcast_shape
+                normalized = []
+                for dim, item in enumerate(active):
+                    if _jittor_dtype_name(item.dtype) == "bool":
+                        if item.ndim != 1:
+                            return None
+                        if item.shape[0] != x.shape[dim]:
+                            raise IndexError("boolean index length does not match indexed dimension")
+                        pos = item.nonzero()
+                        item = pos.reshape((pos.shape[0],))
+                    normalized.append(item)
+                bshape = broadcast_shape(*(tuple(int(s) for s in item.shape) for item in normalized))
+                if 0 in bshape or 0 in x.shape[end:]:
+                    self.empty_index_shape = tuple(bshape) + tuple(x.shape[end:])
+                    return ()
+                return tuple(normalized)
             return None
         axis = axes[0]
         index = active[axis]
@@ -854,14 +871,15 @@ class GetItemACL(jt.Function):
         if end == 1:
             return (index,)
 
+        idx_dtype = "int64" if _jittor_dtype_name(index.dtype) in ("int64", "uint64") else "int32"
         indices = []
         out_axis = 0
         with device_scope_like(x, prefer_reference=True):
             for i, item in enumerate(active):
                 if type(item) is int:
-                    indices.append(jt.full(shape, item, dtype="int32"))
+                    indices.append(jt.full(shape, item, dtype=idx_dtype))
                     continue
-                coord = index if i == axis else jt.arange(int(x.shape[i]))
+                coord = index.cast(idx_dtype) if i == axis else jt.arange(int(x.shape[i])).cast(idx_dtype)
                 view = [1] * len(shape)
                 view[out_axis] = shape[out_axis]
                 indices.append(coord.reshape(view).broadcast(shape))
@@ -943,10 +961,23 @@ class GetItemACL(jt.Function):
             output_shape += x.shape[slices_len:]
             if output_shape == []:
                 output_shape = [1]
+            idx_dtype = (
+                "int64"
+                if any(
+                    isinstance(ii, jt.Var) and _jittor_dtype_name(ii.dtype) in ("int64", "uint64")
+                    for ii in slices
+                )
+                else "int32"
+            )
             for dim, ii in enumerate(slices):
-                index = ii if isinstance(ii, jt.Var) else jt.Var(ii)
-                index = jt.ternary(index < 0, index + x.shape[dim], index)
-                indices.append(index.int32())
+                index = ii.cast(idx_dtype) if isinstance(ii, jt.Var) else jt.array(ii, dtype=idx_dtype)
+                dim_size = int(x.shape[dim])
+                dim_size_var = jt.array(dim_size, dtype=idx_dtype)
+                neg_bound_var = jt.array(-dim_size, dtype=idx_dtype)
+                zero_var = jt.array(0, dtype=idx_dtype)
+                index = jt.ternary(index < neg_bound_var, dim_size_var, index)
+                index = jt.ternary(index < zero_var, index + dim_size_var, index)
+                indices.append(index)
             if (
                 isinstance(slices[0], jt.Var)
                 or isinstance(slices[0], int)
@@ -1155,11 +1186,14 @@ class GetItemACL(jt.Function):
         for size in x_shape[:k]:
             row_span *= size
         rows = grad_output.reshape(-1, tail)
+        from jittor._core.shapes import broadcast_shape
+        bshape = broadcast_shape(*(tuple(int(s) for s in idx.shape) for idx in self.indices))
         flat = None
         stride = row_span
         for dim, idx in enumerate(self.indices):
             stride //= x_shape[dim]
-            term = idx.reshape(-1) * stride
+            bidx = idx.broadcast(bshape) if tuple(int(s) for s in idx.shape) != bshape else idx
+            term = bidx.reshape(-1) * stride
             flat = term if flat is None else flat + term
         col_idx = flat.reshape(-1, 1).broadcast(rows.shape).contiguous()
         base = jt.zeros((row_span, tail), dtype=grad_output.dtype)
