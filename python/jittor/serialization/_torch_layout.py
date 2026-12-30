@@ -1,5 +1,25 @@
 """Element offsets and strides shared by the Torch checkpoint readers."""
 from math import prod
+from operator import index
+
+import numpy as np
+
+
+def checked_integer(value, name):
+    """Checkpoint metadata must be integral, including for empty tensors."""
+    if not isinstance(value, (bool, np.bool_)):
+        try:
+            return index(value)
+        except TypeError:
+            pass
+    raise ValueError(f"checkpoint {name} must be an integer, got {value!r}")
+
+
+def checked_storage_size(value):
+    size = checked_integer(value, "storage size")
+    if size < 0:
+        raise ValueError(f"checkpoint describes a negative storage size {size}")
+    return size
 
 
 def expected_stride(size):
@@ -12,9 +32,11 @@ def expected_stride(size):
 
 def checked_layout(storage_size, offset, size, stride):
     """Normalize one stored view and validate its entire reachable range."""
-    size = tuple(int(s) for s in size)
-    offset = int(offset)
-    stride = expected_stride(size) if stride is None else tuple(int(s) for s in stride)
+    storage_size = checked_storage_size(storage_size)
+    offset = checked_integer(offset, "storage offset")
+    size = tuple(checked_integer(s, "dimension") for s in size)
+    stride = (expected_stride(size) if stride is None
+              else tuple(checked_integer(s, "stride") for s in stride))
     if len(stride) != len(size):
         raise ValueError(
             f"checkpoint describes shape {size} with {len(stride)} strides; the two must agree")

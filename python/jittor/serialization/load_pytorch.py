@@ -1,6 +1,9 @@
 """PyTorch checkpoint reader owned by the tensor runtime."""
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
-from jittor.serialization._torch_layout import checked_layout as _checked_layout, expected_stride
+from jittor.serialization._torch_layout import (
+    checked_integer as _checked_integer, checked_layout as _checked_layout,
+    checked_storage_size as _checked_storage_size, expected_stride,
+)
 
 import pickle
 import os
@@ -10,7 +13,7 @@ from functools import partial as _partial
 from zipfile import ZipFile
 import jittor as jt
 import numpy as np
-from typing import Union
+from typing import NamedTuple as _NamedTuple, Union
 
 # Compatibility state for callers of the original low-level callbacks.
 # File loads always bind a private storage table to each unpickler.
@@ -26,10 +29,13 @@ def _maybe_decode_ascii(bytes_str: Union[bytes, str]) -> str:
     return bytes_str
 
 
+def _logical_dtype(dtype):
+    # Torch BFloat16Storage uses uint16 only as a carrier for the raw bits.
+    return "bfloat16" if dtype == np.uint16 else dtype
+
+
 def _read_tensor(archive, folder, dtype, key):
-    if dtype == np.uint16:
-        dtype = "bfloat16"
-    return archive.read_var(f"{folder}data/{key}", dtype)
+    return archive.read_var(f"{folder}data/{key}", _logical_dtype(dtype))
 
 
 def load_tensor(contents, dtype, numel, key, location):
@@ -46,7 +52,8 @@ def _zip_storage(archive, folder, storages, saved_id):
     typename = _maybe_decode_ascii(saved_id[0])
     if typename != "storage":
         raise ValueError(f"Expected storage for persistent_load, got {typename!r}")
-    storage_type, key, _location, _numel = saved_id[1:]
+    storage_type, key, _location, numel = saved_id[1:]
+    _checked_storage_size(numel)
     if key not in storages:
         storages[key] = _read_tensor(archive, folder, storage_type.dtype, key)
     return storages[key]
@@ -161,6 +168,12 @@ class ArrayWrapper:
         self.stride = stride
         self.storage_offset = storage_offset
 
+    @property
+    def logical_dtype(self):
+        if isinstance(self.storage, np.ndarray):
+            return _logical_dtype(self.storage.dtype)
+        return None
+
     def __str__(self):
         return self.storage.__str__()
 
@@ -205,6 +218,13 @@ def extract_zip(input_zip):
         return {name: archive.read(name) for name in archive.namelist()}
 
 
+class _LegacyStorage(_NamedTuple):
+    data: np.ndarray
+    root_key: object
+    location: object
+    offset: int
+
+
 def _direct_storage(storages, saved_id):
     if not isinstance(saved_id, tuple):
         raise TypeError("persistent_load_direct: saved id must be a tuple")
@@ -213,16 +233,32 @@ def _direct_storage(storages, saved_id):
         return saved_id[1]
     if typename != "storage":
         raise RuntimeError(f"Unknown saved id type: {saved_id[0]}")
-    dtype, root_key, _location, size, view = saved_id[1:]
-    if root_key not in storages:
-        storages[root_key] = np.zeros(size, dtype=dtype)
-    storage = storages[root_key]
+    storage_type, root_key, location, size, view = saved_id[1:]
+    dtype = np.dtype(storage_type.dtype if isinstance(storage_type, StorageType) else storage_type)
+    size = _checked_storage_size(size)
+    root = storages.get(root_key)
+    if root is None:
+        root = _LegacyStorage(np.zeros(size, dtype=dtype), root_key, location, 0)
+        storages[root_key] = root
+    elif (root.root_key != root_key or root.location != location
+          or root.data.dtype != dtype or root.data.size != size):
+        raise ValueError(f"Conflicting checkpoint storage declaration for {root_key!r}")
     if view is None:
-        return storage
-    view_key, offset, view_size = view
-    if view_key not in storages:
-        storages[view_key] = storage[offset:offset + view_size]
-    return storages[view_key]
+        return root.data
+
+    view_key, offset, length = view
+    offset = _checked_integer(offset, "view offset")
+    length = _checked_integer(length, "view size")
+    if offset < 0 or length < 0 or offset + length > size:
+        raise ValueError(f"Checkpoint view {view_key!r} exceeds storage {root_key!r}")
+    saved = storages.get(view_key)
+    if saved is None:
+        saved = _LegacyStorage(root.data[offset:offset + length], root_key, location, offset)
+        storages[view_key] = saved
+    elif (view_key == root_key or saved.root_key != root_key
+          or saved.offset != offset or saved.data.size != length):
+        raise ValueError(f"Conflicting checkpoint view declaration for {view_key!r}")
+    return saved.data
 
 
 def persistent_load_direct(saved_id):
@@ -242,23 +278,20 @@ def materialize_wrappers(result):
     Runs after the legacy format's storage bytes have been read, which is the
     earliest moment a tensor can be built.
     """
-    if not isinstance(result, dict):
-        return result
-    for key, params in result.items():
-        if isinstance(params, dict): # recursive
-            result[key] = materialize_wrappers(params)
-        elif isinstance(params, ArrayWrapper): # process data
-            requires_grad = params.requires_grad
-            if params.size is None:
-                result[key] = jt.array(params.storage)
-            else:
-                # Same reconstruction as the zip path: honour offset and
-                # stride, or say why the description cannot be honoured.
-                result[key] = rebuild_strided(
-                    params.storage, params.storage_offset,
-                    params.size, params.stride)
-            if requires_grad is not None:
-                result[key].requires_grad = requires_grad
+    if isinstance(result, dict):
+        for key, value in result.items():
+            result[key] = materialize_wrappers(value)
+    elif isinstance(result, ArrayWrapper):
+        if result.size is None:
+            value = jt.array(result.storage)
+        else:
+            value = rebuild_strided(result.storage, result.storage_offset,
+                                    result.size, result.stride)
+        if result.logical_dtype == "bfloat16":
+            value = jt.reinterpret_view(value, tuple(value.shape), "bfloat16")
+        if result.requires_grad is not None:
+            value.requires_grad = result.requires_grad
+        return value
     return result
 
 
@@ -287,8 +320,13 @@ def _load_direct(f):
     storages = {}
     unpickler.persistent_load = _partial(_direct_storage, storages)
     result = unpickler.load()
-    for key in pickle.load(f, encoding="utf-8"):
-        storage = storages[key]
+    # A view references its root's bytes. Only roots have records on disk.
+    roots = {entry.root_key for entry in storages.values()}
+    keys = pickle.load(f, encoding="utf-8")
+    if not isinstance(keys, (tuple, list)) or len(keys) != len(roots) or set(keys) != roots:
+        raise RuntimeError("Invalid checkpoint storage keys: expected every root exactly once")
+    for key in keys:
+        storage = storages[key].data
         count = f.read(8)
         if len(count) != 8 or int.from_bytes(count, "little") != storage.size:
             raise RuntimeError(f"Invalid checkpoint storage length for {key!r}")

@@ -19,6 +19,8 @@ Both readers in this file used to lose that:
 The reference here is numpy performing the same strided read, which is what
 torch itself does.
 """
+import base64
+import io
 import unittest
 
 import numpy as np
@@ -109,6 +111,29 @@ class TestLegacyFormatRebuildHonoursStride(unittest.TestCase):
         wrapper = load_pytorch.jittor_rebuild_direct(
             self.base, offset, size, stride, False, None)
         return load_pytorch.materialize_wrappers({"w": wrapper})["w"]
+
+    def test_legacy_bfloat16_storage_retains_shared_strided_words(self):
+        # PyTorch 2.6, x = torch.tensor([1., 2., -0., -3.5], dtype=torch.bfloat16)
+        # torch.save({"a": x, "b": x[1::2]}, f, _use_new_zipfile_serialization=False)
+        from jittor.serialization.load_pytorch import _load_direct
+
+        checkpoint = base64.b64decode(
+            b"gAKKCmz8nEb5IGqoUBkugAJN6QMugAJ9cQAoWBAAAABwcm90b2NvbF92ZXJzaW9ucQFN6QNYDQAAAG"
+            b"xpdHRsZV9lbmRpYW5xAohYCgAAAHR5cGVfc2l6ZXNxA31xBChYBQAAAHNob3J0cQVLAlgDAAAAaW50"
+            b"cQZLBFgEAAAAbG9uZ3EHSwR1dS6AAn1xAChYAQAAAGFxAWN0b3JjaC5fdXRpbHMKX3JlYnVpbGRfdG"
+            b"Vuc29yX3YyCnECKChYBwAAAHN0b3JhZ2VxA2N0b3JjaApCRmxvYXQxNlN0b3JhZ2UKcQRYCgAAADEw"
+            b"MTM3MjgzODRxBVgDAAAAY3B1cQZLBE50cQdRSwBLBIVxCEsBhXEJiWNjb2xsZWN0aW9ucwpPcmRlcm"
+            b"VkRGljdApxCilScQt0cQxScQ1YAQAAAGJxDmgCKChoA2gEWAoAAAAxMDEzNzI4Mzg0cQ9oBksETnRx"
+            b"EFFLAUsChXERSwKFcRKJaAopUnETdHEUUnEVdS6AAl1xAFgKAAAAMTAxMzcyODM4NHEBYS4EAAAAAA"
+            b"AAAIA/AEAAgGDA"
+        )
+        state = _load_direct(io.BytesIO(checkpoint))
+        words = np.array([0x3f80, 0x4000, 0x8000, 0xc060], dtype=np.uint16)
+        for key, expected in (("a", words), ("b", words[1::2])):
+            value = state[key]
+            self.assertEqual(str(value.dtype), "bfloat16")
+            bits = jt.reinterpret_view(value, tuple(value.shape), "uint16")
+            np.testing.assert_array_equal(bits.numpy(), expected)
 
     def test_the_wrapper_carries_the_offset(self):
         wrapper = load_pytorch.jittor_rebuild_direct(

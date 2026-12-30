@@ -21,7 +21,7 @@ def _devices():
     return ("cpu", "cuda") if jt.has_cuda else ("cpu",)
 
 
-def _build_synthetic_torch_zip_shared_views():
+def _build_synthetic_torch_zip_shared_views(numel=6):
     """Create a minimal PyTorch ZIP checkpoint containing (base, base[:, 1]) sharing storage."""
     arr = np.arange(6, dtype=np.float32)
 
@@ -83,7 +83,7 @@ def _build_synthetic_torch_zip_shared_views():
     p += b"ctorch\nFloatStorage\n"
     p += b"X\x01\x00\x00\x000"
     p += b"X\x03\x00\x00\x00cpu"
-    p += b"K\x06tQ"  # TUPLE, BINPERSID -> storage object
+    p += pickle.dumps(numel, protocol=2)[2:-1] + b"tQ"  # TUPLE, BINPERSID -> storage object
     p += b"q\x01"    # BINPUT 1 (shared storage)
     # offset=0, size=(2,3), stride=(3,1), requires_grad=False, hooks=None
     p += b"K\x00(K\x02K\x03t(K\x03K\x01t\x89NtR"
@@ -195,6 +195,11 @@ class TestModelLayersFactoriesArchiveRegressions(unittest.TestCase):
                 count_1 = int(np.sum(second == 1))
                 self.assertGreater(count_2, count_1)
                 self.assertGreater(count_2, 320)
+
+    def test_pytorch_zip_checkpoint_rejects_fractional_storage_size(self):
+        buf = _build_synthetic_torch_zip_shared_views(numel=6.5)
+        with self.assertRaisesRegex(pickle.UnpicklingError, "storage size"):
+            torch.load(buf, map_location="cpu", weights_only=True)
 
     def test_pytorch_zip_checkpoint_preserves_shared_storage(self):
         for map_loc in ("cpu", "cuda") if jt.has_cuda else ("cpu",):

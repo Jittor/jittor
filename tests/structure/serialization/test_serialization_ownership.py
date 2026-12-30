@@ -109,16 +109,16 @@ class TestSerializationOwnership(unittest.TestCase):
         np.testing.assert_array_equal(a, [0, 5, 6, 0])
         np.testing.assert_array_equal(b, np.zeros(4))
 
-        def stream(count, data):
+        def stream(count, data, keys=('a',), declaration=token):
             file = io.BytesIO()
             for item in (0x1950a86a20f9469cfc6c, 1001, {}):
                 pickle.dump(item, file)
             writer = pickle.Pickler(file)
             marker = object()
-            writer.persistent_id = lambda obj: token if obj is marker else None
+            writer.persistent_id = lambda obj: declaration if obj is marker else None
             writer.dump({"a": marker})
-            pickle.dump(["a"], file)
-            file.write(count.to_bytes(8, "little") + data)
+            pickle.dump(list(keys), file)
+            file.write((count.to_bytes(8, "little") + data) * len(keys))
             file.seek(0)
             return file
 
@@ -126,9 +126,50 @@ class TestSerializationOwnership(unittest.TestCase):
             owner._load_direct(stream(4, bytes(12)))
         with self.assertRaisesRegex(RuntimeError, "Invalid checkpoint storage length"):
             owner._load_direct(stream(3, bytes(16)))
+        for keys in ([], ["a", "a"], ["z"], ["v"], ["a", "v"]):
+            with self.subTest(keys=keys), self.assertRaisesRegex(RuntimeError, "storage keys"):
+                owner._load_direct(stream(4, a.tobytes(), keys, (*token[:-1], ("v", 1, 2))))
+        only_view = owner._load_direct(stream(4, a.tobytes(), declaration=(*token[:-1], ("v", 1, 2))))
+        np.testing.assert_array_equal(only_view["a"], [5, 6])
         result = owner._load_direct(stream(4, a.tobytes()))
         np.testing.assert_array_equal(result["a"], a)
         self.assertEqual(owner.deserialized_objects, {})
+
+    def test_legacy_storage_declarations_are_consistent_and_in_bounds(self):
+        self.bootstrap_fake_runtime()
+        owner = importlib.import_module("jittor.serialization.load_pytorch")
+        table = {}
+
+        def load(view=None, *, key="a", dtype=np.int32, size=4, location="cpu"):
+            return owner._direct_storage(table, ("storage", dtype, key, location, size, view))
+
+        view = load(("v", 1, 2))
+        self.assertIs(view, load(("v", np.int64(1), 2)))
+        self.assertEqual(load(("end", 4, 0)).size, 0)
+        for conflict in (dict(size=5), dict(dtype=np.float32), dict(location="cuda:0"),
+                         dict(key="v"), dict(view=("a", 0, 4)), dict(view=("v", 0, 2)),
+                         dict(view=("v", 1, 3)), dict(view=("v", 1, 2), key="b")):
+            with self.subTest(conflict=conflict), self.assertRaises(ValueError):
+                load(**conflict)
+        for offset, length in ((-1, 1), (3, 2), (5, 0), (0, -1), (0.1, 2),
+                               (1, True), (False, 1), (1, 2.0)):
+            with self.subTest(offset=offset, length=length), self.assertRaises(ValueError):
+                load(("bad", offset, length))
+        for size in (-1, 1.0, True):
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                load(key="bad", size=size)
+
+    def test_checkpoint_layout_metadata_must_be_integers(self):
+        self.bootstrap_fake_runtime()
+        check = importlib.import_module("jittor.serialization._torch_layout").checked_layout
+        self.assertEqual(check(np.int64(4), np.int32(1), (2,), (1,)), (1, (2,), (1,), 2))
+        for bad in (0.5, -0.5, 1.0, False, np.bool_(True), "1"):
+            for args in ((bad, 0, (0,), None), (4, bad, (2,), None),
+                         (4, 0, (bad,), None), (4, 0, (2,), (bad,))):
+                with self.subTest(args=args), self.assertRaises(ValueError):
+                    check(*args)
+        with self.assertRaises(ValueError):
+            check(-1, 0, (0,), None)
 
     def test_historical_rebuild_pickle_executes_canonical_algorithm(self):
         self.bootstrap_fake_runtime()

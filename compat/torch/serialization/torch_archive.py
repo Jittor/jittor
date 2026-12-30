@@ -4,7 +4,9 @@ import pickle as _pickle
 import zipfile as _zipfile
 import numpy as _np_pt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
-from jittor.serialization._torch_layout import checked_layout as _checked_layout
+from jittor.serialization._torch_layout import (
+    checked_layout as _checked_layout, checked_storage_size as _checked_storage_size,
+)
 import jittor as jt
 from ..context import get_install_context
 from .security import _resolve_global
@@ -66,7 +68,11 @@ class _ArchiveUnpickler(_pickle.Unpickler):
 
     def persistent_load(self, pid):
         assert pid[0] == "storage", pid
-        marker, key, numel = pid[1], str(pid[2]), int(pid[4])
+        marker, key = pid[1], str(pid[2])
+        try:
+            numel = _checked_storage_size(pid[4])
+        except ValueError as exc:
+            raise _pickle.UnpicklingError(f"invalid storage {key}: {exc}") from exc
         if key not in self.storage_cache:
             source = str(pid[3])
             target = self.map_location
