@@ -1029,9 +1029,12 @@ def compile_src(src, h, basename):
                            else "JT_GBP_SCOPE(gbp_pyjt_entry);")
         # Every binding holds the graph lock while a batch runs on the worker
         # thread (runtime/async_exec.h); a deallocator too, since releasing a
-        # Var releases liveness.
-        gbp_entry_scope = ("GraphEntryScope _jt_graph_entry{%s};\n            "
-                           % ("false" if name == "__dealloc__" else "true")) + gbp_entry_scope
+        # Var releases liveness. Non-blocking pollers marked `no_graph_entry`
+        # acquire GraphEntryScope::NonBlocking themselves.
+        skip_graph_entry = all("no_graph_entry" in df["attrs"] for df in dfs)
+        if not skip_graph_entry:
+            gbp_entry_scope = ("GraphEntryScope _jt_graph_entry{%s};\n            "
+                               % ("false" if name == "__dealloc__" else "true")) + gbp_entry_scope
         # A frontend subtype keeps the native VarHolder payload and graph.
         # Carry its Python allocation type across the complete conversion and
         # call, including tuple/vector results. Never enter a scope in dealloc.

@@ -141,17 +141,13 @@ void CudnnConv3dBackwardXOp::jit_run() {
     int convstrideA[] = {strided, strideh, stridew};
     int dilationA[] = {dilationd, dilationh, dilationw};
 
-    bool has_fp16_or_bf16 = x->dtype() == ns_float16
-        || y->dtype() == ns_float16 || w->dtype() == ns_float16
-        || x->dtype() == ns_bfloat16
-        || y->dtype() == ns_bfloat16 || w->dtype() == ns_bfloat16;
+    const bool has_fp16_or_bf16 = cudnn_conv_has_fp16_or_bf16(x, y, w);
     cudnnDataType_t conv_compute_type =
         cudnn_conv_compute_type(has_fp16_or_bf16, getDataType<Ty>());
 
     int conv_math_key = 0;
 #ifndef IS_ROCM
-    bool fp32_conv = x->dtype() == ns_float32
-        && y->dtype() == ns_float32 && w->dtype() == ns_float32;
+    const bool fp32_conv = cudnn_conv_all_fp32(x, y, w);
     cudnnMathType_t conv_math_type =
         cudnn_conv_math_type(has_fp16_or_bf16, fp32_conv);
     conv_math_key = static_cast<int>(conv_math_type);

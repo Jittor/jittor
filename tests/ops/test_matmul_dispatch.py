@@ -190,6 +190,76 @@ class TestCapabilityPredicate(unittest.TestCase):
                                  matrix._blas_matmul)
 
 
+class TestHalfCBLAS(unittest.TestCase):
+    def test_cpu_blas_widens_inputs_before_matmul_and_linear(self):
+        library = matrix.get_library_ops("blas", load=True)
+        if library is None:
+            self.skipTest("requires CBLAS")
+        a = np.array([[1, 2, -1], [.25, -2, .5]], dtype=np.float32)
+        w = np.array([[2, -1, 1], [-1, .5, 1]], dtype=np.float32)
+        bias = np.array([.5, -.5], dtype=np.float32)
+        for dtype in ("float16", "bfloat16"):
+            x = jt.array(a).cast(dtype).start_grad()
+            weight = jt.array(w).cast(dtype).start_grad()
+            offset = jt.array(bias).cast(dtype).start_grad()
+            # Exercise the CBLAS path even on a CPU with native BF16 support.
+            with mock.patch.object(matrix, "_cpu_has_onednn_bf16", return_value=False), \
+                    mock.patch.object(library, "blas_matmul", wraps=library.blas_matmul) as gemm:
+                out = jt.nn.linear(x, weight, offset)
+                self.assertEqual(str(out.dtype), dtype)
+                self.assertEqual(gemm.call_count, 1)
+                lhs, rhs, ta, tb = gemm.call_args.args
+                self.assertEqual((str(lhs.dtype), str(rhs.dtype), ta, tb), ("float32", "float32", False, True))
+            np.testing.assert_array_equal(out.float32().numpy(), a @ w.T + bias)
+            dx, dw, db = jt.grad(out.float32().sum(), [x, weight, offset])
+            seed = np.ones((2, 2), dtype=np.float32)
+            for actual, expected in ((dx, seed @ w), (dw, seed.T @ a), (db, seed.sum(0))):
+                np.testing.assert_array_equal(actual.float32().numpy(), expected)
+
+    def test_batched_broadcast_and_transpose_preserve_gradients(self):
+        library = matrix.get_library_ops("blas", load=True)
+        if library is None:
+            self.skipTest("requires CBLAS")
+        a = np.arange(12, dtype=np.float32).reshape(2, 2, 3) / 8
+        w = np.arange(6, dtype=np.float32).reshape(1, 2, 3) / 4
+        for dtype in ("float16", "bfloat16"):
+            x = jt.array(a).cast(dtype).start_grad()
+            weight = jt.array(w).cast(dtype).start_grad()
+            with mock.patch.object(library, "blas_batched_matmul", wraps=library.blas_batched_matmul) as bmm:
+                out = jt.matmul(x, weight.transpose(0, 2, 1))
+                self.assertEqual(str(out.dtype), dtype)
+                self.assertEqual(bmm.call_count, 1)
+                self.assertEqual([str(v.dtype) for v in bmm.call_args.args[:2]], ["float32", "float32"])
+            expected = a @ w.swapaxes(-1, -2)
+            np.testing.assert_array_equal(out.float32().numpy(), expected)
+            dx, dw = jt.grad(out.float32().sum(), [x, weight])
+            seed = np.ones_like(expected)
+            np.testing.assert_array_equal(dx.float32().numpy(), seed @ w)
+            np.testing.assert_array_equal(dw.float32().numpy(), (seed @ a).sum(axis=0, keepdims=True))
+
+    def test_prefer32_keeps_the_float32_result_for_half_operands(self):
+        for dtype in ("float16", "bfloat16"):
+            # The low bits of the product are lost if it is rounded to half.
+            x = jt.array([[1.0078125, 1.]]).cast(dtype)
+            with jt.flag_scope(amp_reg=jt.amp_flags.prefer32):
+                products = (x @ x.transpose(), jt.nn.linear(x, x),
+                            x.unsqueeze(0) @ x.transpose().unsqueeze(0))
+                self.assertEqual(jt.flags.amp_reg, jt.amp_flags.prefer32)
+            for result in products:
+                self.assertEqual(str(result.dtype), "float32")
+                self.assertEqual(result.item(), 1.0078125**2 + 1)
+
+    def test_without_libraries_half_product_uses_portable_contraction(self):
+        with mock.patch.object(matrix, "get_library_ops", return_value=None):
+            for dtype in ("float16", "bfloat16"):
+                x = jt.ones((2, 3), dtype=dtype)
+                y = jt.ones((3, 4), dtype=dtype)
+                self.assertIsNone(matrix.select_kernel("matmul", x, y, False, False))
+                result = jt.matmul(x, y)
+                self.assertEqual(str(result.dtype), dtype)
+                np.testing.assert_array_equal(result.float32().numpy(), np.full((2, 4), 3.))
+
+
 class TestMixedFloatPair(unittest.TestCase):
     """A float32 activation against a float16 weight is a real product.
 

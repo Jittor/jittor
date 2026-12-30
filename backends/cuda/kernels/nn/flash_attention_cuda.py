@@ -38,6 +38,8 @@ import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.flags import _output_requires_grad
 from jittor._runtime.dispatch import backend_op, register_kernel
+from jittor.nn.functional._layout import resolve_dense_view_layout
+from jittor.nn.functional._parallel_linear import parallel_linear_active
 
 _BACKEND_SDPA = backend_op("sdpa")
 _FAST_ENCODER_MOD = [None, None]
@@ -226,95 +228,13 @@ def _dense_storage_layout_4d_bf16(tensor):
         if (isinstance(src, jt.Var) and src.ndim == 4
                 and tuple(int(n) for n in src.shape) == tuple(int(n) for n in tensor.shape)
                 and _jittor_dtype_name(src.dtype) == _jittor_dtype_name(tensor.dtype)
-                and int(src.placement_backend) == int(tensor.placement_backend)):
+                and int(src.placement_backend) == int(tensor.placement_backend)
+                and (src.device_id < 0 or tensor.device_id < 0 or src.device_id == tensor.device_id)):
             tensor = src
         else:
             break
-    shape = tuple(int(n) for n in tensor.shape)
-    strides = tuple(int(s) for s in tensor._storage_strides())
-    if any(n <= 0 for n in shape) or strides[-1] != 1 or any(s < 0 for s in strides):
-        return None
-    root = tensor
-    seen = set()
-    while not root._storage_is_contiguous():
-        rvp = int(root.var_ptr)
-        if rvp in seen:
-            return None
-        seen.add(rvp)
-        parent = root._view_base_object()
-        if not isinstance(parent, jt.Var):
-            if root.is_finished or not root._producer_is_view():
-                return None
-            ins = root._inputs()
-            if not ins:
-                return None
-            parent = ins[0]
-        if not isinstance(parent, jt.Var) or parent.var_ptr == root.var_ptr:
-            return None
-        root = parent
-    if (_jittor_dtype_name(root.dtype) != _jittor_dtype_name(tensor.dtype)
-            or int(root.placement_backend) != int(tensor.placement_backend)):
-        return None
-    if root.device_id >= 0 and tensor.device_id >= 0 and root.device_id != tensor.device_id:
-        return None
-    offset = int(tensor._storage_offset()) - int(root._storage_offset())
-    end = offset + sum((n - 1) * s for n, s in zip(shape, strides))
-    if offset < 0 or end >= int(root.numel()):
-        return None
-    from jittor.nn.functional._parallel_linear import lookup_packed_slice
-    packed_root = root
-    packed_info = lookup_packed_slice(packed_root)
-    pseen = set()
-    while packed_info is None and int(packed_root.var_ptr) not in pseen:
-        pseen.add(int(packed_root.var_ptr))
-        parent = packed_root._view_base_object()
-        if not isinstance(parent, jt.Var):
-            if packed_root.is_finished or not packed_root._producer_is_view():
-                break
-            ins = packed_root._inputs()
-            if not ins:
-                break
-            parent = ins[0]
-        if (not isinstance(parent, jt.Var) or parent.var_ptr == packed_root.var_ptr
-                or not parent._storage_is_contiguous()
-                or int(parent._storage_offset()) != int(packed_root._storage_offset())):
-            break
-        packed_root = parent
-        packed_info = lookup_packed_slice(packed_root)
-    if packed_info is not None:
-        packed, start, stop = packed_info
-        slice_cout = int(stop) - int(start)
-        if (isinstance(packed, jt.Var) and packed._storage_is_contiguous()
-                and _jittor_dtype_name(packed.dtype) == _jittor_dtype_name(packed_root.dtype)
-                and int(packed.placement_backend) == int(packed_root.placement_backend)
-                and (packed.device_id < 0 or packed_root.device_id < 0
-                     or packed.device_id == packed_root.device_id)
-                and packed.ndim == packed_root.ndim and packed.ndim >= 2
-                and tuple(int(d) for d in packed_root.shape[:-1])
-                    == tuple(int(d) for d in packed.shape[:-1])
-                and int(packed_root.shape[-1]) == slice_cout and slice_cout > 0
-                and int(start) >= 0 and int(stop) <= int(packed.shape[-1])):
-            total_cout = int(packed.shape[-1])
-            in_row_span = offset % slice_cout
-            ok = True
-            new_strides = []
-            for n, s in zip(shape, strides):
-                if n <= 1:
-                    new_strides.append(s)
-                elif s < slice_cout:
-                    in_row_span += (n - 1) * s
-                    new_strides.append(s)
-                elif s % slice_cout == 0:
-                    new_strides.append((s // slice_cout) * total_cout)
-                else:
-                    ok = False
-                    break
-            if ok and in_row_span < slice_cout:
-                new_offset = (offset // slice_cout) * total_cout + (offset % slice_cout) + int(start)
-                new_end = new_offset + sum((n - 1) * s for n, s in zip(shape, new_strides))
-                if new_offset >= 0 and new_end < int(packed.numel()):
-                    return (packed.detach() if packed.requires_grad else packed), tuple(new_strides), new_offset
-    return (root.detach() if root.requires_grad else root), strides, offset
+    layout = resolve_dense_view_layout(tensor)
+    return None if layout is None else layout[:3]
 
 
 def _peel_concat_dim2_bf16(tensor):
@@ -2120,17 +2040,11 @@ def _bf16_mma_fa2_cuda(
         q_blocks_128 = (lq + 31) // 32
         bh_128 = b * h
         sk_wide_128 = 2 if (bh_128 * q_blocks_128 < 96 and lk >= 256) else 1
-        if sk_wide_128 == 1:
-            if query.is_finished and key.is_finished and value.is_finished:
-                out = _BACKEND_SDPA(query, key, value, bool(is_causal), seq_major_out, scale)
-                if out is not None:
-                    return out
-            else:
-                from jittor.nn.functional._parallel_linear import _PLANNER as _pl_planner
-                if _pl_planner.get() is None:
-                    out = _BACKEND_SDPA(query, key, value, bool(is_causal), seq_major_out, scale)
-                    if out is not None:
-                        return out
+        if sk_wide_128 == 1 and ((query.is_finished and key.is_finished and value.is_finished)
+                                 or not parallel_linear_active()):
+            out = _BACKEND_SDPA(query, key, value, bool(is_causal), seq_major_out, scale)
+            if out is not None:
+                return out
 
     if d in (128, 256, 512):
         layouts = []
@@ -2280,12 +2194,10 @@ def _bf16_mma_fa2_cuda(
                 ).stop_grad()
                 return out.transpose((0, 2, 1, 3)) if seq_major_out else out
 
-    if not sdpa_attempted and window_size == 0 and sk == 1:
-        from jittor.nn.functional._parallel_linear import _PLANNER as _pl_planner
-        if _pl_planner.get() is None:
-            out = _BACKEND_SDPA(query, key, value, bool(is_causal), seq_major_out, scale)
-            if out is not None:
-                return out
+    if not sdpa_attempted and window_size == 0 and sk == 1 and not parallel_linear_active():
+        out = _BACKEND_SDPA(query, key, value, bool(is_causal), seq_major_out, scale)
+        if out is not None:
+            return out
 
     layouts = []
     for t in (query, key, value):

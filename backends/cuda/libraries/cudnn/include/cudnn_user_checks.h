@@ -17,6 +17,10 @@ inline void cudnn_check_conv_layout(const string& layout, const char* axes, cons
     for (char axis : layout)
         USER_CHECK(expected.find(axis) != string::npos && layout.find(axis) == layout.rfind(axis))
             << "Not a valid format for" << operand << layout;
+    if (expected == "oihw")
+        USER_CHECK(layout == "oihw" || layout == "ohwi")
+            << "Not a valid format for" << operand << layout
+            << "(cuDNN supports only oihw and ohwi filter layouts)";
 }
 
 inline void cudnn_check_conv_inputs(Var* first, Var* second, int groups) {

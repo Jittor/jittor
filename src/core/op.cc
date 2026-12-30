@@ -19,6 +19,7 @@
 #include "ops/composite/code_op.h"
 #include "runtime/profiler/profiler.h"
 #include "mem/allocator.h"
+#include "mem/allocator/foreign_allocator.h"
 #include "runtime/device.h"
 #include "runtime/async_exec.h"
 #include "runtime/jit_policy.h"
@@ -42,6 +43,7 @@
 namespace jittor {
 
 DECLARE_RUNTIME_FLAG(bool, no_grad);
+EXTERN_LIB list<VarPtr> fetcher;
 
 DECLARE_FLAG(string, cache_path);
 
@@ -194,21 +196,33 @@ void check_backward_storage_read_slow(Var* value) {
     auto* reads = op_tls.backward_storage_reads;
     if (!reads || !value) return;
     auto token = value->peek_storage_version();
+    const bool is_inf = PREDICT_BRANCH_NOT_TAKEN(value->flag(VarFlags::_inference_tensor));
     for (auto* scope = reads; scope; scope = scope->previous) {
-        if (!scope->read_saved_var && scope->op) {
+        if (scope->op && (!scope->read_saved_var || is_inf)) {
             const Op* op = scope->op;
+            bool belongs = false;
             for (const auto& e : op->_inputs) {
                 if (!e.is_control() && e.node == value) {
-                    scope->read_saved_var = true;
+                    belongs = true;
                     break;
                 }
             }
-            if (!scope->read_saved_var) {
+            if (!belongs) {
                 for (const auto& e : op->_outputs) {
                     if (e.node == value) {
-                        scope->read_saved_var = true;
+                        belongs = true;
                         break;
                     }
+                }
+            }
+            if (belongs) {
+                scope->read_saved_var = true;
+                if (PREDICT_BRANCH_NOT_TAKEN(is_inf)) {
+                    USER_CHECK(false)
+                        << "Inference tensors cannot be saved for backward. Please do not use "
+                           "Tensors created in inference mode in computation tracked by autograd. "
+                           "To work around this, you can make a clone to get a normal tensor and "
+                           "use it in autograd.";
                 }
             }
         }
@@ -994,14 +1008,26 @@ void Op::init() {
     if (record_saved_versions)
         saved_storage_versions.reserve(post_n_inputs + _outputs.size());
     if (!manual_set_vnbb || record_saved_versions) {
+        const bool check_eager_inf = record_saved_versions && !is_storage_view();
+        int inp_idx = 0;
         for (Var* v : inputs()) {
             if (!manual_set_vnbb)
                 v->set_flag(VarFlags::_needed_by_backward);
+            if (PREDICT_BRANCH_NOT_TAKEN(
+                    check_eager_inf && v->flag(VarFlags::_inference_tensor)
+                    && saves_input_for_backward(inp_idx))) {
+                USER_CHECK(false)
+                    << "Inference tensors cannot be saved for backward. Please do not use "
+                       "Tensors created in inference mode in computation tracked by autograd. "
+                       "To work around this, you can make a clone to get a normal tensor and "
+                       "use it in autograd.";
+            }
             if (record_saved_versions) {
                 auto token = v->peek_storage_version();
                 uint64 ver = token ? token->value.load(std::memory_order_relaxed) : 0;
                 saved_storage_versions.push_back({move(token), ver, v->id});
             }
+            ++inp_idx;
         }
     }
     // A negative extent is an allocation upper bound until execution resolves
@@ -1034,6 +1060,12 @@ void Op::init() {
         }
     }
     cached_meta_state = output_meta ? 1 : 0;
+    if (first_init && is_storage_view() && !_inputs.empty() && !_inputs[0].is_control()
+            && _inputs[0].node->is_var()) {
+        const int inf = _inputs[0].node->var()->flag(VarFlags::_inference_tensor);
+        for (Var* v : outputs())
+            v->set_flag(VarFlags::_inference_tensor, inf);
+    }
     if (first_init && !metadata_only && is_storage_view()) {
         if (_inputs.size() == 1 && !_inputs[0].is_control()
                 && !all_inputs_stopped && !runtime_flag_no_grad())
@@ -1047,11 +1079,225 @@ void Op::init() {
     }
 }
 
+namespace {
+
+bool node_depends_on_failed(Node* root, unordered_map<Node*, uint8_t>& failed_dep) {
+    if (!root) return false;
+    auto it = failed_dep.find(root);
+    if (it != failed_dep.end()) return it->second == 2;
+    struct Frame { Node* node; bool expanded; };
+    vector<Frame> st;
+    unordered_set<Node*> in_stack;
+    st.push_back(Frame{root, false});
+    while (!st.empty()) {
+        Frame fr = st.back();
+        st.pop_back();
+        Node* cur = fr.node;
+        if (failed_dep.count(cur)) continue;
+        if (!fr.expanded) {
+            if (cur->is_var()) {
+                Var* var = static_cast<Var*>(cur);
+                if (var->flag(VarFlags::_execution_failed)) {
+                    failed_dep[cur] = 2;
+                    continue;
+                }
+                if (var->is_finished() || !var->input()) {
+                    failed_dep[cur] = 1;
+                    continue;
+                }
+                if (!in_stack.insert(cur).second) continue;
+                st.push_back(Frame{cur, true});
+                Node* prod = var->input();
+                if (!failed_dep.count(prod))
+                    st.push_back(Frame{prod, false});
+            } else {
+                Op* cur_op = static_cast<Op*>(cur);
+                bool out_failed = false;
+                for (Var* out : cur_op->outputs()) {
+                    if (out->flag(VarFlags::_execution_failed)) {
+                        out_failed = true;
+                        break;
+                    }
+                }
+                if (out_failed) {
+                    failed_dep[cur] = 2;
+                    continue;
+                }
+                if (!in_stack.insert(cur).second) continue;
+                st.push_back(Frame{cur, true});
+                for (auto& edge : cur_op->_inputs) {
+                    if (edge.node && !failed_dep.count(edge.node))
+                        st.push_back(Frame{edge.node, false});
+                }
+            }
+        } else {
+            in_stack.erase(cur);
+            bool any_fail = false;
+            if (cur->is_var()) {
+                Op* prod = static_cast<Var*>(cur)->input();
+                auto pit = prod ? failed_dep.find(prod) : failed_dep.end();
+                any_fail = (pit != failed_dep.end() && pit->second == 2);
+            } else {
+                for (auto& edge : static_cast<Op*>(cur)->_inputs) {
+                    auto pit = edge.node ? failed_dep.find(edge.node) : failed_dep.end();
+                    if (pit != failed_dep.end() && pit->second == 2) {
+                        any_fail = true;
+                        break;
+                    }
+                }
+            }
+            failed_dep[cur] = any_fail ? 2 : 1;
+        }
+    }
+    auto rit = failed_dep.find(root);
+    return rit != failed_dep.end() && rit->second == 2;
+}
+
+bool compute_var_phys_span(const Var* v, uintptr_t& lo_out, uintptr_t& hi_out) {
+    if (!v || !v->is_finished() || !v->mem_ptr || !v->allocator || v->num <= 0 || v->size <= 0)
+        return false;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(v->mem_ptr);
+    const size_t itemsize = static_cast<size_t>(v->dsize());
+    if (itemsize == 0)
+        return false;
+    if (!v->storage_strides.size()) {
+        const size_t sz = static_cast<size_t>(v->size);
+        if (base > std::numeric_limits<uintptr_t>::max() - sz)
+            return false;
+        lo_out = base;
+        hi_out = base + sz;
+        return true;
+    }
+    const int64 span = v->storage_span_bytes();
+    if (span > 0) {
+        const size_t sz = static_cast<size_t>(span);
+        if (base > std::numeric_limits<uintptr_t>::max() - sz)
+            return false;
+        lo_out = base;
+        hi_out = base + sz;
+        return true;
+    }
+    if (v->storage_strides.size() != v->shape.size())
+        return false;
+    uint64 neg_elems = 0;
+    uint64 pos_elems = 0;
+    for (uint i = 0; i < v->shape.size(); ++i) {
+        int64 dim = v->shape[i];
+        if (dim <= 1) continue;
+        int64 st = v->storage_strides[i];
+        if (st == std::numeric_limits<int64>::min()) return false;
+        uint64 ext = static_cast<uint64>(dim - 1);
+        uint64 abs_st = static_cast<uint64>(st < 0 ? -st : st);
+        if (abs_st > 0 && ext > std::numeric_limits<uint64>::max() / abs_st)
+            return false;
+        uint64 delta = ext * abs_st;
+        if (st < 0) {
+            if (neg_elems > std::numeric_limits<uint64>::max() - delta) return false;
+            neg_elems += delta;
+        } else {
+            if (pos_elems > std::numeric_limits<uint64>::max() - delta) return false;
+            pos_elems += delta;
+        }
+    }
+    if (neg_elems > std::numeric_limits<uint64>::max() / itemsize
+            || pos_elems > (std::numeric_limits<uint64>::max() / itemsize) - 1)
+        return false;
+    const uint64 neg_bytes = neg_elems * itemsize;
+    const uint64 pos_bytes = (pos_elems + 1) * itemsize;
+    if (neg_bytes > base || base > std::numeric_limits<uintptr_t>::max() - pos_bytes)
+        return false;
+    lo_out = base - static_cast<uintptr_t>(neg_bytes);
+    hi_out = base + static_cast<uintptr_t>(pos_bytes);
+    return lo_out < hi_out;
+}
+
+template <class OnAlias>
+void discover_foreign_storage_aliases(
+    const vector<Var*>& seeds,
+    Op* skip_op,
+    unordered_map<Node*, uint8_t>& failed_dep,
+    OnAlias&& on_alias
+) {
+    if (live_foreign_allocations.load(std::memory_order_acquire) <= 0)
+        return;
+    struct PhysSpan {
+        int dev;
+        uintptr_t lo;
+        uintptr_t hi;
+        bool is_foreign;
+    };
+    vector<PhysSpan> written_spans;
+    written_spans.reserve(seeds.size());
+    bool any_foreign_overlap = false;
+    for (Var* v : seeds) {
+        uintptr_t lo = 0, hi = 0;
+        if (!compute_var_phys_span(v, lo, hi))
+            continue;
+        const int dev = v->allocator->is_cuda() ? v->allocator->device() : -1;
+        const bool is_f = dynamic_cast<const ForeignAllocator*>(v->allocator) != nullptr;
+        if (is_f || foreign_allocation_overlaps(dev, lo, hi))
+            any_foreign_overlap = true;
+        written_spans.push_back(PhysSpan{dev, lo, hi, is_f});
+    }
+    if (written_spans.empty() || !any_foreign_overlap)
+        return;
+    vector<Node*> walk_stack;
+    unordered_set<Node*> walk_seen;
+    auto push_walk = [&](Node* node) {
+        if (node && walk_seen.insert(node).second)
+            walk_stack.push_back(node);
+    };
+    runtime_holder_state().for_each_pending([&](VarHolder* vh) -> bool {
+        Var* v = vh->var;
+        if (!v || v->is_meta || v->is_finished()) return false;
+        if (!v->flag(VarFlags::_kept) && !node_depends_on_failed(v, failed_dep))
+            push_walk(v);
+        return true;
+    });
+    for (const auto& f : fetcher) {
+        if (f.ptr && !f.ptr->is_finished() && !node_depends_on_failed(f.ptr, failed_dep))
+            push_walk(f.ptr);
+    }
+    while (!walk_stack.empty()) {
+        Node* cur = walk_stack.back();
+        walk_stack.pop_back();
+        if (cur->is_var()) {
+            Var* iv = static_cast<Var*>(cur);
+            if (iv->is_finished()) {
+                uintptr_t lo = 0, hi = 0;
+                if (compute_var_phys_span(iv, lo, hi)) {
+                    const int dev = iv->allocator->is_cuda() ? iv->allocator->device() : -1;
+                    const bool iv_f = dynamic_cast<const ForeignAllocator*>(iv->allocator) != nullptr;
+                    for (const auto& ws : written_spans) {
+                        if ((iv_f || ws.is_foreign) && dev == ws.dev
+                                && lo < ws.hi && ws.lo < hi) {
+                            on_alias(iv);
+                            break;
+                        }
+                    }
+                }
+            } else if (!node_depends_on_failed(iv, failed_dep)) {
+                if (Op* prod = iv->input()) {
+                    if (prod != skip_op) push_walk(prod);
+                }
+            }
+        } else {
+            Op* cur_op = static_cast<Op*>(cur);
+            for (auto& edge : cur_op->_inputs) {
+                if (edge.node) push_walk(edge.node);
+            }
+        }
+    }
+}
+
+} // namespace
+
 vector<Var*> saved_storage_readers(const vector<Var*>& written, Op* writer) {
     std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
     if (async_exec_inflight.load(std::memory_order_acquire) != 0)
         ring_lock.lock();
     vector<Var*> pending(written), saved;
+    unordered_map<Node*, uint8_t> failed_dep;
     auto preserve = [&](Var* value) {
         if (std::find(saved.begin(), saved.end(), value) == saved.end())
             saved.push_back(value);
@@ -1080,6 +1326,7 @@ vector<Var*> saved_storage_readers(const vector<Var*>& written, Op* writer) {
         }
         if (marks && ring_expanded) marks->mark_expanded(value);
     };
+    bool foreign_scanned = false;
     for (size_t i=0; i<pending.size(); ++i) {
         Var* value = pending[i];
         index_pending();
@@ -1101,6 +1348,7 @@ vector<Var*> saved_storage_readers(const vector<Var*>& written, Op* writer) {
         }
         for (Op* reader : value->outputs()) {
             if (reader == writer || reader->flag(OpFlags::_no_input_storage)) continue;
+            if (node_depends_on_failed(reader, failed_dep)) continue;
             bool memoize = !writer && written.size() > 1 && reader->_outputs.size() > 1;
             if (memoize && settled_readers.count(reader)) continue;
             bool settled = true;
@@ -1108,12 +1356,16 @@ vector<Var*> saved_storage_readers(const vector<Var*>& written, Op* writer) {
                 // Kept graphs run only through their replay owner, including
                 // when an imperative write commits an already executed step.
                 if (out->flag(VarFlags::_kept)) continue;
+                const bool active_reader = !out->is_finished()
+                    && (out->liveness.backward.active()
+                        || (!writer && out->liveness.pending.active()));
                 // A sharing source may match a different written input on a
                 // later visit. Such a reader cannot be memoized here.
-                if (out->share_src || (!out->mem_ptr && out->liveness.backward.active()))
+                if (out->share_src || (!out->mem_ptr && active_reader))
                     settled = false;
                 if (out->share_src == value) {
-                    if (!writer && out->holder && !out->mem_ptr && !out->is_finished()) {
+                    if (!writer && (out->holder || out->flags.get(NodeFlags::_fetch))
+                            && !out->mem_ptr && !out->is_finished()) {
                         // A pending snapshot may be held only through views
                         // of its copy (for example a detached Parameter).
                         // Preserve the copy, while direct aliases of the
@@ -1125,14 +1377,16 @@ vector<Var*> saved_storage_readers(const vector<Var*>& written, Op* writer) {
                             preserve(source);
                     }
                     visit(out);
-                } else if (!out->mem_ptr && out->liveness.backward.active()) {
+                } else if (!out->mem_ptr && active_reader) {
                     if (out->flag(VarFlags::_needed_by_backward)
-                            || (!writer && out->holder && !out->is_finished())) {
-                        // Before a physical write, held readouts also save
-                        // forward-time bytes. Do not turn their copy nodes
-                        // into control inputs of a pending update: unlike a
-                        // backward-saved activation, a copied gradient can be
-                        // rematerialized after that update during capture.
+                            || (!writer && !out->is_finished()
+                                && (out->holder || out->flags.get(NodeFlags::_fetch)))) {
+                        // Before a physical write, held readouts and pending
+                        // fetch inputs/outputs also save forward-time bytes.
+                        // Do not turn their copy nodes into control inputs of
+                        // a pending update: unlike a backward-saved activation,
+                        // a copied gradient can be rematerialized after that
+                        // update during capture.
                         preserve(out);
                     } else {
                         // A nonsaved intermediate such as x+1 still connects
@@ -1142,6 +1396,16 @@ vector<Var*> saved_storage_readers(const vector<Var*>& written, Op* writer) {
                 }
             }
             if (memoize && settled) settled_readers.insert(reader);
+        }
+        if (i + 1 == pending.size() && !foreign_scanned) {
+            foreign_scanned = true;
+            if (live_foreign_allocations.load(std::memory_order_acquire) > 0) {
+                vector<Var*> seeds(pending.begin(), pending.end());
+                discover_foreign_storage_aliases(
+                    seeds, writer, failed_dep,
+                    [&](Var* iv) { visit(iv); }
+                );
+            }
         }
     }
     return saved;
@@ -1189,6 +1453,7 @@ void order_after_readers(Op* op, const vector<Var*>& written) {
         if (async_exec_inflight.load(std::memory_order_acquire) != 0)
             ring_lock.lock();
         vector<Var*> aliases;
+        unordered_map<Node*, uint8_t> failed_dep;
         TraversalQueueMarks marks("order_after_readers");
         auto alias = [&](Var* value) {
             if (marks.contains(value)) return;
@@ -1209,8 +1474,36 @@ void order_after_readers(Op* op, const vector<Var*>& written) {
                 }
                 marks.mark_expanded(v);
             }
+        }
+        // Independent zero-copy external allocations (e.g. from_dlpack(copy=False))
+        // share raw addresses without joining Jittor's share_ring. When any live
+        // ForeignAllocator exists, discover overlapping finished inputs of pending
+        // graphs so control edges order their readers before `op` even inside
+        // step/graph capture.
+        if (live_foreign_allocations.load(std::memory_order_acquire) > 0) {
+            vector<Var*> seeds(aliases.begin(), aliases.end());
+            discover_foreign_storage_aliases(
+                seeds, op, failed_dep,
+                [&](Var* iv) { if (!marks.contains(iv)) alias(iv); }
+            );
+            // Expand share_src / share_next on any newly discovered aliases.
+            for (size_t k = 0; k < aliases.size(); ++k) {
+                Var* v = aliases[k];
+                if (v->share_src) alias(v->share_src);
+                if (v->share_next && !marks.expanded(v)) {
+                    for (Var* member = v->share_next; member != v; member = member->share_next) {
+                        alias(member);
+                        marks.mark_expanded(member);
+                    }
+                    marks.mark_expanded(v);
+                }
+            }
+        }
+        for (size_t k = 0; k < aliases.size(); ++k) {
+            Var* v = aliases[k];
             for (Op* reader : v->outputs()) {
                 if (reader == op) continue;
+                const bool reader_failed = node_depends_on_failed(reader, failed_dep);
                 bool stands_for_reader = false;
                 for (Var* out : reader->outputs()) {
                     if (out->share_src == v) {
@@ -1230,7 +1523,7 @@ void order_after_readers(Op* op, const vector<Var*>& written) {
                     // which also retains its inputs via `propagate_needed_flags`).
                     // Ordering after it would resurrect the fused-away op after its
                     // other inputs have already released their storage.
-                    if (stands_for_reader || out->is_finished()
+                    if (reader_failed || stands_for_reader || out->is_finished()
                             || !out->liveness.pending.active()
                             || out->flag(VarFlags::_kept)) continue;
                     stands_for_reader = true;

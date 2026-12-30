@@ -391,6 +391,7 @@ def _torch_setitem(self, slices, value):
     # leading singleton removal or advanced index migration. Leave detached
     # storage writes and first-time gradient acquisition to the paths below.
     if (type(slices) is tuple and isinstance(value, _NativeVar)
+            and getattr(self, "_torch_unsafe_view_owner", None) is None
             and not _owner.jt.flags.no_grad and self.requires_grad
             and self.placement_backend >= 0
             and self.placement_backend == value.placement_backend
@@ -594,6 +595,8 @@ def _torch_setitem(self, slices, value):
                      fresh_basic_result=private_result)
         interleaved_rope.remember_pair_assignment(self, pair_tag)
         return result
+    if getattr(self, "_torch_unsafe_view_owner", None) is not None:
+        return _ip(self, self.setitem(slices, value), preserve_storage=True)
     result = _orig_setitem(self, slices, value)
     return result
 
@@ -719,24 +722,51 @@ def _ip(self, value, preserve_storage=False, *, fresh_result=False, fresh_basic_
     _sd_ip = getattr(self, "__dict__", None)
     if _sd_ip and "_jt_widen_f64_src" in _sd_ip:
         _sd_ip.pop("_jt_widen_f64_src", None)
+    unsafe_owner = _sd_ip.get("_torch_unsafe_view_owner") if _sd_ip else None
+    if (unsafe_owner is not None
+            and not _owner.jt.flags.no_grad and isinstance(value, _NativeVar)
+            and (self.requires_grad or value.requires_grad)):
+        if (_owner.jt.core._state_capture_active()
+                or _owner.jt.core.graph_capture_active()
+                or bool(getattr(_owner.jt.flags, "keep_graph", 0))):
+            raise RuntimeError(
+                "differentiable unsafe-view in-place write during graph/step capture is unsupported"
+            )
     if getattr(self, "_is_meta", False):
         # The native write primitive validates metadata and increments the
         # version without allocating data. It never turns a real CPU Var into
         # a purported meta tensor or reads an initializer's values.
         if not isinstance(value, _NativeVar):
             raise TypeError("meta in-place writes require a tensor expression")
-        self._copy_into(value)
-        return self
+        if (not _owner.jt.flags.no_grad
+                and (self.requires_grad or value.requires_grad)
+                and getattr(value, "_is_meta", False)):
+            if tuple(self.shape) != tuple(value.shape):
+                raise RuntimeError("Meta assignment requires matching shapes")
+            if _jittor_dtype_name(self.dtype) != _jittor_dtype_name(value.dtype):
+                raise RuntimeError("Meta assignment requires matching dtypes")
+            self._check_inplace_autograd()
+            if self.requires_grad:
+                if self.is_leaf:
+                    raise RuntimeError("a leaf Variable that requires grad is being used in an in-place operation.")
+                if self._view_base_is_trainable_leaf():
+                    raise RuntimeError("a view of a leaf Variable that requires grad is being used in an in-place operation.")
+        else:
+            self._copy_into(value)
+            return self
     self._check_inplace_autograd()
     data_owner = getattr(self, "_torch_data_owner", None)
-    if (data_owner is not None and not _owner.jt.flags.no_grad and isinstance(value, _NativeVar)
+    if ((data_owner is not None or unsafe_owner is not None)
+            and not getattr(self, "_is_meta", False)
+            and not _owner.jt.flags.no_grad and isinstance(value, _NativeVar)
             and (self.requires_grad or value.requires_grad)):
-        # Store into the shared allocation and give the history to the data alias.
-        # Rebinding its owner would attach this history to the parameter.
-        data_owner.sync(False, False)
-        _owner.jt.core._preserve_step_readers([data_owner])
+        # Store into the shared allocation and give the history to the alias.
+        # Rebinding its owner would attach this history to the parameter/base.
+        if data_owner is not None:
+            data_owner.sync(False, False)
+            _owner.jt.core._preserve_step_readers([data_owner])
         return _copy_(self, value)
-    if preserve_storage or data_owner is not None:
+    if preserve_storage or data_owner is not None or unsafe_owner is not None:
         if self.requires_grad and not _owner.jt.flags.no_grad:
             if self.is_leaf:
                 raise RuntimeError("a leaf Variable that requires grad is being used in an in-place operation.")
@@ -744,6 +774,21 @@ def _ip(self, value, preserve_storage=False, *, fresh_result=False, fresh_basic_
                 raise RuntimeError("a view of a leaf Variable that requires grad is being used in an in-place operation.")
         if _copy_detached_storage(self, value, fresh_result=fresh_result,
                                   fresh_basic_result=fresh_basic_result):
+            return self
+        if (preserve_storage and not getattr(self, "_is_meta", False)
+                and not self._is_view()
+                and not _owner.jt.flags.no_grad and isinstance(value, _NativeVar)
+                and (self.requires_grad or value.requires_grad)
+                and self._mem_ptr_now
+                and tuple(self.shape) == tuple(value.shape)
+                and _jittor_dtype_name(self.dtype) == _jittor_dtype_name(value.dtype)
+                and not (_owner.jt.core._state_capture_active()
+                         or _owner.jt.core.graph_capture_active()
+                         or bool(getattr(_owner.jt.flags, "keep_graph", 0)))):
+            src = value.clone() if (value is self or (value._mem_ptr_now and value._mem_ptr_now == self._mem_ptr_now)) else value
+            self._validate_copy_from(src)
+            result = _DataAliasCopy()(self, src)
+            self._update_copy_result(result)
             return self
     # Keep the RHS graph through an in-place operation. start_grad() on an
     # already connected result would replace its graph with a fresh leaf.
@@ -758,7 +803,12 @@ def _ip(self, value, preserve_storage=False, *, fresh_result=False, fresh_basic_
     # assignment, which hands the target's flags over to the value's Var.
     gains_grad = (not was_trainable and isinstance(value, _NativeVar)
                   and not value.is_stop_grad() and bool(value.requires_grad))
-    if gains_grad and (target.is_stop_grad() or target._is_view()):
+    if getattr(target, "_is_meta", False) and not target._is_view():
+        staged_meta = value.clone()
+        if was_trainable and not staged_meta.requires_grad:
+            staged_meta = _CopyGradAnchor()(target, staged_meta)
+        target._update_copy_result(staged_meta)
+    elif gains_grad and (target.is_stop_grad() or target._is_view()):
         # A detached/clone reset has a permanent stop-grad bit. Native assign
         # copies that old bit into the replacement and irreversibly releases
         # the RHS graph before the descriptor below can clear disabled-grad.
@@ -814,6 +864,8 @@ class _CopyGradAnchor(_owner.jt.Function):
         return out
 
     def grad(self, gradient):
+        if getattr(gradient, "_is_meta", False):
+            return gradient * 0.0, gradient
         return _owner.jt.zeros_like(gradient), gradient
 
 
@@ -826,7 +878,8 @@ class _DataAliasCopy(_owner.jt.Function):
         # the Parameter owner keeps its storage, leaf and independent counter.
         output = destination._storage_data_alias()
         with _owner.jt.no_grad():
-            output._copy_into(source)
+            if not output._copy_view_into(source):
+                output._copy_into(source)
         # A detached storage output is intentionally stopped. Activate this
         # output before the native Function tapes it, as the existing Torch
         # custom-Function bridge does for detached forward returns. The tape
@@ -835,6 +888,8 @@ class _DataAliasCopy(_owner.jt.Function):
         return output
 
     def grad(self, gradient):
+        if getattr(gradient, "_is_meta", False):
+            return gradient * 0.0, gradient
         return _owner.jt.zeros_like(gradient), gradient
 
 
@@ -951,6 +1006,22 @@ def _copy_(self, other, non_blocking=False):
     # allocation. The overwritten destination receives a zero derivative;
     # the source receives the real incoming gradient, including broadcasting.
     if not _owner.jt.flags.no_grad and (self.requires_grad or src.requires_grad):
+        unsafe_owner = getattr(self, "_torch_unsafe_view_owner", None)
+        if unsafe_owner is not None:
+            if (_owner.jt.core._state_capture_active()
+                    or _owner.jt.core.graph_capture_active()
+                    or bool(getattr(_owner.jt.flags, "keep_graph", 0))):
+                raise RuntimeError(
+                    "differentiable unsafe-view in-place write during graph/step capture is unsupported"
+                )
+        if getattr(self, "_is_meta", False):
+            src_meta = src if getattr(src, "_is_meta", False) else src.to("meta")
+            staged = _CopyGradAnchor()(self, src_meta.clone()) if self.requires_grad else src_meta.clone()
+            return _ip(self, staged, preserve_storage=True)
+        if unsafe_owner is not None:
+            unsafe_owner.sync(False, False)
+            self.sync(False, False)
+            _owner.jt.core._preserve_step_readers([unsafe_owner, self])
         self._validate_copy_from(src)
         if self._is_view():
             staged = _CopyGradAnchor()(self, src.clone()) if (self.requires_grad and not src.requires_grad) else src.clone()
@@ -4375,8 +4446,7 @@ def _true_division(self, other, opname):
             get_install_context(_owner.jt).target_namespace.result_type(self, other))
         tgt = _truediv_target(rt, rt)
         src_dt = _jittor_dtype_name(self.dtype)
-        acl_active = bool(getattr(_owner.jt.compiler, "has_acl", 0)) and (
-            bool(getattr(_owner.jt.flags, "use_acl", 0)) and bool(_owner.jt.flags.use_cuda))
+        acl_active = bool(getattr(_owner.jt.compiler, "has_acl", 0)) and bool(_owner.jt.flags.use_cuda)
         if (acl_active and opname == '__truediv__' and type(other) is float
                 and other == 1.0 and src_dt in ("float16", "float32")
                 and self.is_contiguous()
@@ -5500,7 +5570,7 @@ def _api_to_dense(self, dtype=None, *, masked_grad=None):
 
 
 def _api_is_inference(self):
-    return bool(getattr(self, "_jittor_is_inference", False))
+    return bool(self._is_inference() or getattr(self, "_jittor_is_inference", False))
 
 
 def _api_array_wrap(self, array, context=None):
