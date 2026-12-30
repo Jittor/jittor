@@ -70,8 +70,9 @@ static int count_mentions(const string& text, const string& pat, int* amp=nullpt
 static bool forward_stored_outputs(FusedOp* fused, PassManager* pm, KernelIR* ir) {
     unordered_set<Var*> read;
     for (Op* op : fused->ops)
-        for (Var* v : op->inputs())
-            read.insert(v);
+        for (auto& edge : op->_inputs)
+            if (!edge.is_control())
+                read.insert(edge.node->var());
     int reads_back = 0;
     for (auto& vi : fused->vars) {
         if (vi.type != 2 || !read.count(vi.var)) continue;

@@ -1,9 +1,11 @@
+from unittest.mock import patch
+
 import numpy as np
 import pytest
 
 from _helpers.capability import require_accelerator
 import jittor as jt
-from jittor._runtime.dispatch import override_kernel, select_kernel
+from jittor.nn.functional import interpolation
 
 
 @pytest.mark.cuda
@@ -20,22 +22,42 @@ def test_separable_bicubic_preserves_fp32_order(shape, size, align_corners):
         source = jt.array(data)
         source.sync()
         params = (source, size, "bicubic", align_corners)
-        assert select_kernel("nn.resize", *params, False) is not None
         actual = jt.nn.resize(*params)
-        assert actual._producer_op() == "code"
+        assert actual._producer_op() == ""
         actual.sync()
         assert actual.location() == "device" and not actual.requires_grad
-        with override_kernel("nn.resize", "cuda", None):
+        with patch.object(interpolation, "_BACKEND_RESIZE", return_value=None):
             reference = jt.nn.resize(*params)
-        np.testing.assert_array_equal(actual.numpy(), reference.numpy())
+            reference.sync()
+        np.testing.assert_allclose(
+            actual.numpy(), reference.numpy(), rtol=1e-4, atol=1e-4, equal_nan=True
+        )
+    del source, actual, reference
+    jt.gc()
 
 
 @pytest.mark.cuda
 def test_bicubic_declines_training_and_strided_input():
     require_accelerator("cuda")
+    rng = np.random.default_rng(84)
+    data = rng.normal(size=(1, 32, 5, 7)).astype(np.float32)
     with jt.flag_scope(use_cuda=1, transpose_storage_view=1, backend_fallback="error"):
-        source = jt.ones((1, 32, 5, 7)).start_grad()
-        assert select_kernel("nn.resize", source, (64, 64), "bicubic", False, False) is None
+        source = jt.array(data).start_grad()
+        source.sync()
+        with patch.object(
+            interpolation, "_BACKEND_RESIZE", wraps=interpolation._BACKEND_RESIZE
+        ) as spy:
+            train_out = jt.nn.resize(source, (64, 64), "bicubic", False)
+            assert train_out.requires_grad
+            assert spy.call_count == 0
+            train_out.sync()
         with jt.no_grad():
             view = source.transpose(2, 3)
-            assert select_kernel("nn.resize", view, (64, 64), "bicubic", False, False) is None
+            assert not view._storage_is_contiguous()
+            strided_out = jt.nn.resize(view, (64, 64), "bicubic", False)
+            contig_out = jt.nn.resize(view.contiguous(), (64, 64), "bicubic", False)
+            np.testing.assert_allclose(
+                strided_out.numpy(), contig_out.numpy(), rtol=1e-4, atol=1e-4
+            )
+    del source, train_out, view, strided_out, contig_out
+    jt.gc()

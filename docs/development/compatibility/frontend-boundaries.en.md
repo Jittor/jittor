@@ -102,7 +102,7 @@ implementation is authoritative.
   captured native implementation is first placed in context-owned state and then published in
   the wrapper, so later lookups do not recursively hit the wrapper itself. The CUDA facade's
   mutable state (`CudaRuntimeState` in `installers/cuda/api.py`: logical streams, NVTX,
-  memory-query cache and precision tier) also belongs to `InstallContext.state`; API identity is
+  sampled memory peaks and precision tier) also belongs to `InstallContext.state`; API identity is
   stable and the mutable state belongs to the current frontend.
 - **Register fidelity truthfully.** The object finally published is registered with
   `register_fidelity`: `approximate` means limits remain, and `unimplemented` also covers

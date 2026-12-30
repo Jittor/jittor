@@ -1058,8 +1058,8 @@ def _interpolate_2d_scale_factor(input, scale_factor, mode, align_corners,
     in_dtype = _jittor_dtype_name(input.dtype)
     if in_dtype == "float64":
         hid, wid = hid.float64(), wid.float64()
-    scale_h = 1.0 / sf_h
-    scale_w = 1.0 / sf_w
+    scale_h = 1.0 if (mode in ("nearest", "bilinear") and out_h == h) else (1.0 / sf_h)
+    scale_w = 1.0 if (mode in ("nearest", "bilinear") and out_w == w) else (1.0 / sf_w)
     if mode == "nearest":
         x = jt.floor(hid * scale_h).clamp(0, h - 1)
         y = jt.floor(wid * scale_w).clamp(0, w - 1)
@@ -1098,10 +1098,10 @@ def _nearest_volume(input, size, scale_factor, recompute):
             target = math.floor(length * factor)
         if min(length, target) <= 0:
             raise RuntimeError("Input and output spatial sizes must be positive")
-        if length == target:
-            continue
         # An explicit fractional scale need not equal the rounded size ratio.
         scale = length / target if size is not None or recompute else 1.0 / factor
+        if length == target and scale == 1.0:
+            continue
         positions = (jt.arange(target, dtype="float32") * scale).int64()
         result = jt.index_select(result, axis, positions.minimum(length - 1))
     return result.clone() if result is input else result
@@ -1149,6 +1149,23 @@ def _interpolate(input=None, size=None, scale_factor=None,
             return _interpolate_2d_scale_factor(
                 input, scale_factor, mode, ac, recompute_scale_factor, _jt_interpolate,
             )
+        if mode == "area" and input.ndim in (3, 4, 5):
+            spatial = input.ndim - 2
+            if size is None and scale_factor is not None:
+                sfs = (tuple(scale_factor) if isinstance(scale_factor, (tuple, list))
+                       else (scale_factor,) * spatial)
+                if len(sfs) != spatial:
+                    raise ValueError(f"area scale_factor must have {spatial} spatial factor(s)")
+                size = tuple(math.floor(int(d) * float(sf)) for d, sf in zip(input.shape[2:], sfs))
+                scale_factor = None
+            elif isinstance(size, int):
+                size = (size,) * spatial
+            if input.ndim == 3:
+                out_w = operator.index(size[0] if isinstance(size, (tuple, list)) else size)
+                from jittor.nn.functional.pooling.pooling_1d import _adaptive_avg_pool1d
+                return _adaptive_avg_pool1d(input, output_size=out_w)
+            if input.ndim == 5:
+                return _adaptive_avg_pool3d(input, size)
         if input.ndim == 3 and mode == "nearest":
             from jittor.nn.functional.interpolation import _nearest_interpolate_1d
             return _nearest_interpolate_1d(input, size, scale_factor, recompute_scale_factor=recompute_scale_factor)

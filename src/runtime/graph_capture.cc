@@ -24,7 +24,6 @@
 #include "ops/composite/where_op.h"
 #include "ops/composite/indexed_storage_write_op.h"
 #include "core/executor.h"
-#include <cstring>
 #include <limits>
 
 namespace jittor {
@@ -88,7 +87,7 @@ bool host_prefix_builtin(Op* op) {
     static const std::unordered_set<string> names{
         "array", "unary", "binary", "ternary", "broadcast_to", "reduce",
         "reindex", "reindex_reduce", "reshape", "transpose", "getitem",
-        "setitem", "index", "concat", "contiguous", "clone", "copy", "fuse_transpose"};
+        "setitem", "index", "concat", "contiguous", "clone", "copy", "fuse_transpose", "fast_gather"};
     return names.count(op->name());
 }
 
@@ -205,8 +204,12 @@ bool collect_dynamic_prefix(Var* root, HostPrefix& prefix,
             stack.push_back(condition);
             continue;
         }
+        static OpId fast_gather_id = 0;
+        if (!fast_gather_id && has_op("fast_gather"))
+            fast_gather_id = get_op_id("fast_gather");
         const bool read_only_optimizer = op->is_storage_view()
-            || (op->is_op(op_ids::getitem()) && !op->flag(OpFlags::_grads));
+            || ((op->is_op(op_ids::getitem()) || op->is_op(fast_gather_id))
+                && !op->flag(OpFlags::_grads));
         if (!op->executes_on_accelerator() || op->flag(OpFlags::_manual_device)
                 || (op->flag(OpFlags::_has_gopt) && !read_only_optimizer) || !host_prefix_builtin(op)
                 || op->is_op(op_ids::setitem())) {

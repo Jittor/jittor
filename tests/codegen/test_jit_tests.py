@@ -119,6 +119,20 @@ class TestJitTests(unittest.TestCase):
 
     installed_test_names = ()
 
+    def _run_fallback_policy_probe(self, name):
+        policy = jt.introspection.policy.runtime.backend_fallback
+        self.assertIn(policy, ("error", "warn", "allow"))
+        before = jt.core.backend_fallback_count()
+        if policy == "error":
+            with self.assertRaisesRegex(
+                    RuntimeError, "Backend fallback: op=fallback_policy_probe backend=.* "
+                    "target=cpu reason=test kernel is unavailable"):
+                _run_test(name)
+        else:
+            _run_test(name)
+        self.assertEqual(jt.core.backend_fallback_count(), before + 1)
+        self.assertEqual(jt.introspection.policy.runtime.backend_fallback, policy)
+
     def test_the_bridge_found_the_cpp_unit_tests(self):
         self.assertGreater(
             len(self.installed_test_names), 0,
@@ -142,7 +156,9 @@ class TestJitTests(unittest.TestCase):
 
 def _make_test(name):
     def generated_test(self):
-        if name in CRASHING_TESTS:
+        if name == "backend_fallback_checks_current_policy":
+            self._run_fallback_policy_probe(name)
+        elif name in CRASHING_TESTS:
             _run_crashing_test(self, name, CRASHING_TESTS[name])
         else:
             _run_test(name)

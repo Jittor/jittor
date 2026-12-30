@@ -45,6 +45,7 @@ typedef enum { ACL_OPT_DETERMINISTIC = 0 } aclrtSysParamOpt;
 #define ACL_EVENT_SYNC 0x04
 #define ACL_EVENT_TIME_LINE 0x08
 #define ACL_DDR_MEM 0
+#define ACL_HBM_MEM 1
 
 typedef enum {
     ACL_FLOAT = 0, ACL_FLOAT16 = 1, ACL_INT8 = 2, ACL_INT32 = 3,
@@ -77,6 +78,7 @@ aclError aclInitTensor(aclTensor *tensor, const int64_t *viewDims, uint64_t view
                        aclFormat format, const int64_t *storageDims, uint64_t storageDimsNum,
                        void *addr);
 int aclDestroyTensor(const aclTensor *tensor);
+aclnnStatus aclGetViewShape(const aclTensor *tensor, int64_t **viewDims, uint64_t *viewDimsNum);
 aclScalar *aclCreateScalar(void *value, aclDataType dataType);
 int aclDestroyScalar(const aclScalar *scalar);
 aclIntArray *aclCreateIntArray(const int64_t *value, uint64_t size);

@@ -80,7 +80,7 @@ vLLM 实现和专属测试位于独立的 [jittor-vllm](https://github.com/Jitto
   owner：它是只读操作，**不激活 Torch，也不创建安装**；owner 缺失或不一致时拒绝。正在
   安装的代码直接用自己手里的 `InstallContext`。被捕获的原生实现先放进 context 拥有的状态
   再发布包装器，后来的查找因此不会递归调到包装器自己。CUDA facade 的可变状态
-  （`installers/cuda/api.py` 的 `CudaRuntimeState`：逻辑流、NVTX、显存查询缓存与精度档位）
+  （`installers/cuda/api.py` 的 `CudaRuntimeState`：逻辑流、NVTX、显存峰值采样与精度档位）
   也属于 `InstallContext.state`；API 标识稳定，可变状态归当前前端。
 - **保真度如实登记。** 最终发布的对象用 `register_fidelity` 登记：`approximate` 表示仍有
   限制，`unimplemented` 也覆盖已有的注解或 no-op 占位，不只是会抛异常的函数。登记按 API
