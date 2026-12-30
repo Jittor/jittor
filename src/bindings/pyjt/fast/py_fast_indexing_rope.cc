@@ -3087,30 +3087,37 @@ PyObject* cuda_eager_sum_lastdim(PyObject* x, int64 dim, bool keepdim) {
 #if PY_VERSION_HEX >= 0x03090000
     maybe_install_eager_mean();
 #endif
-    if (runtime_flag_cuda_kernel_math() != "strict") return none();
+    if (runtime_flag_cuda_kernel_math() != "strict" || dim < -1) return none();
+    const auto& entry = lookup_backend_op(BackendId::Cuda, BackendOpSlot::ReduceExt);
+    if (!entry.py_fn) return none();
+    GraphEntryScope graph_entry{true};
     Var* xv = nullptr;
     int dev_id = -1;
-    if (!can_eager_cuda_readable_var(x, xv, dev_id) || xv->dtype() != ns_float32)
+    if (!can_eager_cuda_readable_var(x, xv, dev_id))
+        return none();
+    const NanoString dt = xv->dtype();
+    if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16)
         return none();
     const int nd = static_cast<int>(xv->shape.size());
     if (nd < 1 || xv->num <= 0) return none();
-    int64 d = dim < 0 ? dim + nd : dim;
-    if (d != nd - 1) return none();
+    PyObjHolder dim_mode_hold;
+    PyObject* mode_arg = Py_False;
+    if (dim >= 0) {
+        if (dim != nd - 1) return none();
+        dim_mode_hold.assign(PyLong_FromLongLong(dim));
+        if (!dim_mode_hold.obj) return nullptr;
+        mode_arg = dim_mode_hold.obj;
+    }
     int64 width = xv->shape[nd - 1];
     if (width <= 0) return none();
-    int64 rows = xv->num / width;
-    if (rows <= 0 || width > 65536) return none();
-    NanoVector out_shape;
-    for (int i = 0; i < nd - 1; ++i) out_shape.push_back(xv->shape[i]);
-    if (keepdim) out_shape.push_back(1);
-    FastEagerCudaScope scope(dev_id, true);
-    VarPtr out = alloc_cuda_var(out_shape, ns_float32, dev_id, out_shape.size() == 0);
-    StepTraceDirectOpScope trace("cuda_eager_sum_lastdim", dev_id, out->size);
-    cuda_fast_sum_lastdim_f32(
-        static_cast<const float*>(xv->mem_ptr),
-        static_cast<float*>(out->mem_ptr),
-        rows, width);
-    return wrap_like(x, new VarHolder(std::move(out)));
+    static PyObject* k_sum = PyLong_FromLong(6);
+    static PyObject* k_zero = PyFloat_FromDouble(0.0);
+    PyObject* rargs[5] = {x, k_sum, k_zero, keepdim ? Py_True : Py_False, mode_arg};
+    PyTensorFrontendScope frontend(x, nullptr, 0, false);
+    PyObject* res = entry.py_fn(rargs, 5);
+    if (res) return res;
+    if (PyErr_Occurred()) return nullptr;
+    return none();
 #else
     (void)x; (void)dim; (void)keepdim;
     return none();

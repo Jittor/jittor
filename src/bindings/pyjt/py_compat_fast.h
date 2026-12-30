@@ -580,7 +580,8 @@ bool set_inference_mode_enabled(bool enabled);
 void install_fast_native_ops(PyObject* native_op_cls, PyObject* tensor_type,
                              PyObject* param_type, PyObject* autocast_order,
                              PyObject* cublas_matmul_provider,
-                             PyObject* cublas_bmm_provider);
+                             PyObject* cublas_bmm_provider,
+                             PyObject* native_torch_ops = Py_None);
 
 // Direct METH_FASTCALL wrappers for Tensor.__matmul__, F.linear, and hot
 // torch.nn.functional operators.

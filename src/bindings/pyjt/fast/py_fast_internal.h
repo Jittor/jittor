@@ -146,6 +146,8 @@ PyObject* fast_matmul_dispatch(PyObject* a, PyObject* b, bool is_bmm,
                                PyObject* cublas_bmm_provider);
 PyObject* build_lt_linear_inference_shared(PyObject* x, PyObject* weight, PyObject* bias,
                                            PyObject* header, PyObject* source_fn);
+PyObject* try_build_lt_linear_epilogue_consumer(PyObject* x, const char* act,
+                                                int unary_op_id, PyObject* frontend_type);
 bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj, bool non_blocking = false);
 bool cuda_fast_setitem_basic_impl(PyObject* self_obj, PyObject* slices_obj, PyObject* value_obj);
 PyObject* cuda_eager_stack_views(PyObject* tensors, int dim);
