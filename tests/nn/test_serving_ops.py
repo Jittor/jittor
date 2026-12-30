@@ -568,19 +568,17 @@ class TestClampedSwigluPrimitives(unittest.TestCase):
         d = raw_q.shape[-1] // 2
         g = raw_q[..., :d].astype(np.float32)
         u = raw_q[..., d:].astype(np.float32)
-        g = np.where(np.isnan(g), np.float32(limit), np.minimum(g, np.float32(limit)))
+        g = np.where(np.isnan(g), np.float32(np.nan), np.minimum(g, np.float32(limit)))
         g = self._round_np(g, dtype)
-        u = np.where(np.isnan(u), np.float32(limit), np.minimum(u, np.float32(limit)))
-        u = np.maximum(u, np.float32(-limit))
+        u = np.where(np.isnan(u), np.float32(np.nan), np.clip(u, np.float32(-limit), np.float32(limit)))
         act = self._round_np(g / (np.float32(1.0) + np.exp(-g * np.float32(alpha))), dtype)
         return self._round_np(act * (u + np.float32(beta)), dtype)
 
     def _ref_oai(self, raw_q, alpha, limit, dtype):
         g = raw_q[..., 0::2].astype(np.float32)
         u = raw_q[..., 1::2].astype(np.float32)
-        g = np.where(np.isnan(g), np.float32(limit), np.minimum(g, np.float32(limit)))
-        u = np.where(np.isnan(u), np.float32(limit), np.minimum(u, np.float32(limit)))
-        u = np.maximum(u, np.float32(-limit))
+        g = np.where(np.isnan(g), np.float32(np.nan), np.minimum(g, np.float32(limit)))
+        u = np.where(np.isnan(u), np.float32(np.nan), np.clip(u, np.float32(-limit), np.float32(limit)))
         return self._round_np(((u + np.float32(1.0)) * g) / (np.float32(1.0) + np.exp(-g * np.float32(alpha))), dtype)
 
     def test_silu_and_mul_with_clamp_and_swiglu_oai_parity_nan_and_grad(self):
@@ -640,8 +638,13 @@ class TestClampedSwigluPrimitives(unittest.TestCase):
                             ref_c = self._ref_clamp(x_q, 7.0, 1.25, 0.5, dtype)
                             ref_o = self._ref_oai(x_q, 1.702, 7.0, dtype)
                             tol = 1e-5 if dtype == "float32" else (2e-3 if dtype == "float16" else 1e-2)
-                            np.testing.assert_allclose(out_c.float32().numpy(), ref_c, rtol=tol, atol=tol)
-                            np.testing.assert_allclose(out_o.float32().numpy(), ref_o, rtol=tol, atol=tol)
+                            got_c = out_c.float32().numpy()
+                            got_o = out_o.float32().numpy()
+                            self.assertTrue(np.isnan(ref_c).any() and np.isnan(ref_o).any())
+                            np.testing.assert_array_equal(np.isnan(got_c), np.isnan(ref_c))
+                            np.testing.assert_array_equal(np.isnan(got_o), np.isnan(ref_o))
+                            np.testing.assert_allclose(got_c, ref_c, rtol=tol, atol=tol, equal_nan=True)
+                            np.testing.assert_allclose(got_o, ref_o, rtol=tol, atol=tol, equal_nan=True)
 
         # Autograd falls back cleanly and matches central finite differences.
         raw = rng.uniform(-2.0, 2.0, size=(2, 8)).astype("float32")
@@ -814,6 +817,85 @@ class TestQkvSplitQkRmsNormRotary(unittest.TestCase):
         for g in grads:
             arr = g.numpy()
             self.assertTrue(np.isfinite(arr).all() and np.abs(arr).sum() > 0)
+
+    def test_amp_fallback_precision_and_single_dispatch_and_qkv_contracts(self):
+        from jittor._runtime.dispatch import dispatch_context, override_kernel
+
+        # 1. AMP precision preservation for weight_offset rms_norm & fused_add_rms_norm
+        # Row of constant 256.0 in FP16 has 256^2 = 65536 (overflows FP16 if AMP downcasts).
+        amp_modes = [jt.amp_flags.prefer16]
+        if hasattr(jt.amp_flags, "prefer_bfloat16"):
+            amp_modes.append(jt.amp_flags.prefer_bfloat16)
+        modes = (0, 1) if jt.has_cuda else (0,)
+        for use_cuda in modes:
+            for amp_mode in amp_modes:
+                with jt.flag_scope(use_cuda=use_cuda, amp_reg=amp_mode), jt.no_grad():
+                    x = jt.full((2, 16), 256.0, dtype="float16")
+                    r = jt.zeros((2, 16), dtype="float16")
+                    w = jt.ones((16,), dtype="float16")
+                    y_rn = jt.nn.rms_norm(x, w, 1e-6, round_before_weight=False, weight_offset=1.0)
+                    np.testing.assert_allclose(y_rn.float32().numpy(), 2.0, rtol=2e-2, atol=2e-2)
+                    for rbw in (True, False):
+                        y_f, t_f = jt.nn.fused_add_rms_norm(
+                            x, r, w, 1e-6, round_before_weight=rbw, weight_offset=1.0
+                        )
+                        np.testing.assert_allclose(y_f.float32().numpy(), 2.0, rtol=2e-2, atol=2e-2)
+                        np.testing.assert_allclose(t_f.float32().numpy(), 256.0, rtol=0, atol=0)
+                    y_fp32, t_fp32 = jt.nn.fused_add_rms_norm(
+                        x, r, w, 1e-6, fp32_residual=True, weight_offset=1.0
+                    )
+                    np.testing.assert_allclose(y_fp32.float32().numpy(), 2.0, rtol=2e-2, atol=2e-2)
+                    np.testing.assert_allclose(t_fp32.float32().numpy(), 256.0, rtol=0, atol=0)
+
+        # 2. Declined fused_add_rms_norm provider is invoked at most once
+        for use_cuda in modes:
+            with jt.flag_scope(use_cuda=use_cuda, amp_reg=0), jt.no_grad():
+                x = jt.ones((2, 16), dtype="float32")
+                r = jt.ones((2, 16), dtype="float32")
+                w = jt.ones((16,), dtype="float32")
+                backend = dispatch_context(x, r, w).backend
+                for rbw, op_name in (
+                    (True, "nn.add_rms_norm.inference"),
+                    (False, "nn.add_rms_norm.single_round.inference"),
+                ):
+                    calls = [0]
+
+                    def _declining(*args, **kwargs):
+                        calls[0] += 1
+                        return None
+
+                    with override_kernel(op_name, backend, _declining):
+                        jt.nn.fused_add_rms_norm(x, r, w, 1e-6, round_before_weight=rbw, weight_offset=1.0)
+                    self.assertEqual(calls[0], 1, f"{op_name} invoked {calls[0]} times on backend={backend}")
+
+        # 3. Empty packed QKV autograd keeps query_weight, key_weight, and cos_sin_cache connected
+        with jt.flag_scope(missing_grad_error=1):
+            qkv = jt.empty((0, 4 * 16), dtype="float32").start_grad()
+            qw = jt.ones((16,), dtype="float32").start_grad()
+            kw = jt.ones((16,), dtype="float32").start_grad()
+            pos = jt.empty((0,), dtype="int64")
+            cache = jt.array(_rope_cache(8, 16)).start_grad()
+            q, k, v = jt.nn.qkv_split_qk_rms_norm_rotary(qkv, qw, kw, pos, cache, 16, 2, 1)
+            grads = jt.grad(q.sum() + k.sum() + v.sum(), [qkv, qw, kw, cache])
+            for g, ref in zip(grads, (qkv, qw, kw, cache)):
+                self.assertEqual(tuple(g.shape), tuple(ref.shape))
+                np.testing.assert_array_equal(g.numpy(), np.zeros(tuple(ref.shape), dtype=np.float32))
+
+        # 4. Portable and CUDA v outputs do not alias qkv
+        for use_cuda in modes:
+            with jt.flag_scope(use_cuda=use_cuda, amp_reg=0), jt.no_grad():
+                qkv_in = jt.ones((2, 4 * 16), dtype="float32")
+                qw_in = jt.ones((16,), dtype="float32")
+                kw_in = jt.ones((16,), dtype="float32")
+                pos_in = jt.array([0, 1], dtype="int64")
+                cache_in = jt.array(_rope_cache(8, 16))
+                _, _, v_out = jt.nn.qkv_split_qk_rms_norm_rotary(
+                    qkv_in, qw_in, kw_in, pos_in, cache_in, 16, 2, 1
+                )
+                v_out.assign(v_out * 5.0)
+                jt.sync([qkv_in, v_out], True, False)
+                np.testing.assert_allclose(qkv_in.numpy(), 1.0, rtol=0, atol=0)
+                np.testing.assert_allclose(v_out.numpy(), 5.0, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

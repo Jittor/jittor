@@ -106,13 +106,6 @@ def silu_and_mul(x):
     return jt.nn.silu(x[..., :d]) * x[..., d:]
 
 
-def _shape_numel(shape):
-    total = 1
-    for dim in shape:
-        total *= dim
-    return total
-
-
 def _require_finite_scalar(value, name, *, non_negative=False):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{name} must be a real number, got {type(value).__name__}")
@@ -141,17 +134,18 @@ def silu_and_mul_with_clamp(x, limit, alpha=1.0, beta=0.0):
     dtype = x.dtype
     d = int(x.shape[-1]) // 2
     accum = "float64" if _jittor_dtype_name(dtype) == "float64" else "float32"
-    g = x[..., :d].cast(accum)
-    u = x[..., d:].cast(accum)
-    lim = jt.array(limit_f, dtype=accum)
-    neg_lim = jt.array(-limit_f, dtype=accum)
-    # Match C fminf/fmaxf: select the numeric bound when the input is NaN.
-    g = jt.ternary(g != g, lim, jt.minimum(g, lim))
-    g = g.cast(dtype).cast(accum)
-    u = jt.ternary(u != u, lim, jt.minimum(u, lim))
-    u = jt.maximum(u, neg_lim)
-    activated = (g / (1.0 + jt.exp(-g * alpha_f))).cast(dtype).cast(accum)
-    return (activated * (u + beta_f)).cast(dtype)
+    amp_off = getattr(getattr(jt, "amp_flags", None), "disabled", 0)
+    with jt.flag_scope(amp_reg=amp_off):
+        g = x[..., :d].cast(accum)
+        u = x[..., d:].cast(accum)
+        lim = jt.array(limit_f, dtype=accum)
+        neg_lim = jt.array(-limit_f, dtype=accum)
+        # Preserve NaNs explicitly across both gate and up branches.
+        g = jt.ternary(g != g, g, jt.minimum(g, lim))
+        g = g.cast(dtype).cast(accum)
+        u = jt.ternary(u != u, u, jt.maximum(jt.minimum(u, lim), neg_lim))
+        activated = (g / (1.0 + jt.exp(-g * alpha_f))).cast(dtype).cast(accum)
+        return (activated * (u + beta_f)).cast(dtype)
 
 
 def swiglu_oai(x, alpha=1.702, limit=7.0):
@@ -171,15 +165,16 @@ def swiglu_oai(x, alpha=1.702, limit=7.0):
     shape = tuple(int(s) for s in x.shape)
     d = shape[-1] // 2
     accum = "float64" if _jittor_dtype_name(dtype) == "float64" else "float32"
-    pairs = x.reshape(shape[:-1] + (d, 2))
-    g = pairs[..., 0].cast(accum)
-    u = pairs[..., 1].cast(accum)
-    lim = jt.array(limit_f, dtype=accum)
-    neg_lim = jt.array(-limit_f, dtype=accum)
-    g = jt.ternary(g != g, lim, jt.minimum(g, lim))
-    u = jt.ternary(u != u, lim, jt.minimum(u, lim))
-    u = jt.maximum(u, neg_lim)
-    return (((u + 1.0) * g) / (1.0 + jt.exp(-g * alpha_f))).cast(dtype)
+    amp_off = getattr(getattr(jt, "amp_flags", None), "disabled", 0)
+    with jt.flag_scope(amp_reg=amp_off):
+        pairs = x.reshape(shape[:-1] + (d, 2))
+        g = pairs[..., 0].cast(accum)
+        u = pairs[..., 1].cast(accum)
+        lim = jt.array(limit_f, dtype=accum)
+        neg_lim = jt.array(-limit_f, dtype=accum)
+        g = jt.ternary(g != g, g, jt.minimum(g, lim))
+        u = jt.ternary(u != u, u, jt.maximum(jt.minimum(u, lim), neg_lim))
+        return (((u + 1.0) * g) / (1.0 + jt.exp(-g * alpha_f))).cast(dtype)
 
 
 def rms_norm(x, weight, eps=1e-6, *, round_before_weight=True, weight_offset=0.0):
@@ -230,15 +225,17 @@ def rms_norm(x, weight, eps=1e-6, *, round_before_weight=True, weight_offset=0.0
     # resolution, so a 1e-6 finite difference measures rounding, and the
     # numerical Jacobian disagreed with the analytical one by 1.8x on an op
     # whose backward is correct.
-    value = x if _jittor_dtype_name(dtype) in ("float32", "float64") else x.float32()
-    scale = jt.rsqrt((value * value).mean(-1, keepdims=True) + eps)
-    normalized = value * scale
-    if round_before_weight:
-        return normalized.cast(dtype) * weight
-    scale_weight = weight.cast(value.dtype)
-    if offset:
-        scale_weight = offset + scale_weight
-    return (normalized * scale_weight).cast(dtype)
+    amp_off = getattr(getattr(jt, "amp_flags", None), "disabled", 0)
+    with jt.flag_scope(amp_reg=amp_off):
+        value = x if _jittor_dtype_name(dtype) in ("float32", "float64") else x.float32()
+        scale = jt.rsqrt((value * value).mean(-1, keepdims=True) + eps)
+        normalized = value * scale
+        if round_before_weight:
+            return normalized.cast(dtype) * weight
+        scale_weight = weight.cast(value.dtype)
+        if offset:
+            scale_weight = offset + scale_weight
+        return (normalized * scale_weight).cast(dtype)
 
 
 def rms_norm_gated(x, weight, gate, eps=1e-6, *, round_before_weight=True):
@@ -293,6 +290,7 @@ def fused_add_rms_norm(x, residual, weight, eps=1e-6, *, round_before_weight=Tru
     weight in the accumulation dtype before casting to that output dtype.
     """
     offset = float(weight_offset)
+    amp_off = getattr(getattr(jt, "amp_flags", None), "disabled", 0)
     if fp32_residual:
         fused = try_dispatch("nn.add_rms_norm.fp32_residual.inference",
                              x, residual, weight, eps, offset)
@@ -300,49 +298,44 @@ def fused_add_rms_norm(x, residual, weight, eps=1e-6, *, round_before_weight=Tru
             return fused
         dtype = x.dtype
         accumulation = "float64" if _jittor_dtype_name(dtype) == "float64" else "float32"
-        total = x.cast(accumulation) + residual.cast(accumulation)
-        scale = jt.rsqrt((total * total).mean(-1, keepdims=True) + eps)
-        weight = weight.cast(accumulation)
-        if offset:
-            weight = weight + offset
-        return (total * scale * weight).cast(dtype), total.cast(dtype)
-    if not _output_requires_grad(x, residual, weight) and _query_backend(dispatch_context, x, residual, weight) in ("cuda", "rocm"):
+        with jt.flag_scope(amp_reg=amp_off):
+            total = x.cast(accumulation) + residual.cast(accumulation)
+            scale = jt.rsqrt((total * total).mean(-1, keepdims=True) + eps)
+            weight_acc = weight.cast(accumulation)
+            if offset:
+                weight_acc = weight_acc + offset
+            return (total * scale * weight_acc).cast(dtype), total.cast(dtype)
+    needs_grad = _output_requires_grad(x, residual, weight)
+    if not offset and round_before_weight and needs_grad:
+        fused = try_dispatch("nn.add_rms_norm.training", x, residual, weight, eps)
+        if fused is not None:
+            return fused
+    if not needs_grad:
+        if not offset and round_before_weight:
+            acl_backend = _backend_hooks.acl_grouped_add_rms_norm
+            if acl_backend is not None:
+                fused = acl_backend(x, residual, weight, eps)
+                if fused is not None:
+                    return fused
         operation = ("nn.add_rms_norm.inference" if round_before_weight
                      else "nn.add_rms_norm.single_round.inference")
         fused = (try_dispatch(operation, x, residual, weight, eps, offset)
                  if offset else try_dispatch(operation, x, residual, weight, eps))
         if fused is not None:
             return fused
-    if not offset:
-        if round_before_weight and _output_requires_grad(x, residual, weight):
-            fused = try_dispatch("nn.add_rms_norm.training", x, residual, weight, eps)
-            if fused is not None:
-                return fused
-        acl_backend = _backend_hooks.acl_grouped_add_rms_norm
-        if round_before_weight and acl_backend is not None:
-            fused = acl_backend(x, residual, weight, eps)
-            if fused is not None:
-                return fused
-    kernel = (_fused_add_rms_norm_cuda if round_before_weight
-              else _fused_add_rms_norm_single_round_cuda)
-    if offset:
-        fused = kernel(x, residual, weight, eps, offset)
-    else:
-        fused = kernel(x, residual, weight, eps)
-    if fused is not None:
-        return fused
-    total = x + residual
-    if offset and round_before_weight:
-        dtype = total.dtype
-        value = total if _jittor_dtype_name(dtype) in ("float32", "float64") else total.float32()
-        scale = jt.rsqrt((value * value).mean(-1, keepdims=True) + eps)
-        normalized = (value * scale).cast(dtype).cast(value.dtype)
-        scale_weight = weight.cast(value.dtype) + offset
-        return (normalized * scale_weight).cast(dtype), total
-    return rms_norm(
-        total, weight, eps, round_before_weight=round_before_weight,
-        weight_offset=offset,
-    ).cast(total.dtype), total
+    with jt.flag_scope(amp_reg=amp_off):
+        total = x + residual
+        if offset and round_before_weight:
+            dtype = total.dtype
+            value = total if _jittor_dtype_name(dtype) in ("float32", "float64") else total.float32()
+            scale = jt.rsqrt((value * value).mean(-1, keepdims=True) + eps)
+            normalized = (value * scale).cast(dtype).cast(value.dtype)
+            scale_weight = weight.cast(value.dtype) + offset
+            return (normalized * scale_weight).cast(dtype), total
+        return rms_norm(
+            total, weight, eps, round_before_weight=round_before_weight,
+            weight_offset=offset,
+        ).cast(total.dtype), total
 
 
 def has_qk_rms_norm_rotary():
@@ -375,6 +368,25 @@ def qk_rms_norm_rotary(positions, query, key, query_weight, key_weight,
         return None
     return acl_backend(positions, query, key, query_weight, key_weight,
                        cos_sin_cache, head_size, rotary_dim, is_neox, eps)
+
+
+class _EmptyQkvSplitOutput(jt.Function):
+    """Return empty (q, k, v) tensors while preserving connected zero gradients."""
+
+    def __init__(self, q_shape, k_shape, v_shape, dtype):
+        super().__init__()
+        self._shapes = (tuple(q_shape), tuple(k_shape), tuple(v_shape))
+        self._dtype = dtype
+
+    def execute(self, *inputs):
+        self._inputs = inputs
+        return tuple(jt.zeros(s, dtype=self._dtype) for s in self._shapes)
+
+    def grad(self, *grad_outputs):
+        return tuple(
+            jt.zeros_like(v) if (isinstance(v, jt.Var) and not v.is_stop_grad()) else None
+            for v in self._inputs
+        )
 
 
 def qkv_split_qk_rms_norm_rotary(
@@ -423,7 +435,7 @@ def qkv_split_qk_rms_norm_rotary(
             f"(num_q_heads + 2 * num_kv_heads) * head_size = {q_size + 2 * kv_size}"
         )
     leading = tuple(int(s) for s in qkv.shape[:-1])
-    num_tokens = _shape_numel(leading)
+    num_tokens = math.prod(leading)
     if not isinstance(query_weight, jt.Var) or tuple(int(s) for s in query_weight.shape) != (head_size,):
         raise ValueError(f"query_weight must have shape ({head_size},)")
     if not isinstance(key_weight, jt.Var) or tuple(int(s) for s in key_weight.shape) != (head_size,):
@@ -447,10 +459,20 @@ def qkv_split_qk_rms_norm_rotary(
     )
     if fused is not None:
         return fused
-    q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
-    q_shape, k_shape = tuple(int(s) for s in q.shape), tuple(int(s) for s in k.shape)
+    q_shape = leading + (q_size,)
+    k_shape = leading + (kv_size,)
+    v_shape = leading + (kv_size,)
     if num_tokens == 0:
-        return q, k, v
+        if _output_requires_grad(qkv, query_weight, key_weight, cos_sin_cache):
+            return _EmptyQkvSplitOutput(q_shape, k_shape, v_shape, qkv.dtype)(
+                qkv, query_weight, key_weight, cos_sin_cache
+            )
+        return (
+            jt.zeros(q_shape, dtype=qkv.dtype),
+            jt.zeros(k_shape, dtype=qkv.dtype),
+            jt.zeros(v_shape, dtype=qkv.dtype),
+        )
+    q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
     q_heads_view = q.reshape(leading + (num_q_heads, head_size))
     k_heads_view = k.reshape(leading + (num_kv_heads, head_size))
     q = rms_norm(q_heads_view, query_weight, eps_f, round_before_weight=bool(round_before_weight)).cast(qkv.dtype).reshape(q_shape)
@@ -459,7 +481,7 @@ def qkv_split_qk_rms_norm_rotary(
         positions, q, k, cos_sin_cache,
         head_size=head_size, is_neox=bool(is_neox), rotary_dim=rotary_dim,
     )
-    return q.cast(qkv.dtype), k.cast(qkv.dtype), v
+    return q.cast(qkv.dtype), k.cast(qkv.dtype), v.clone()
 
 
 def rotary_embedding(positions, query, key, cos_sin_cache, head_size=None,

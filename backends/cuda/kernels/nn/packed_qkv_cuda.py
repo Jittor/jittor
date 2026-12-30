@@ -202,13 +202,6 @@ def _autocast_active(*tensors):
     )
 
 
-def _shape_numel(shape):
-    total = 1
-    for dim in shape:
-        total *= dim
-    return total
-
-
 def _valid_int_dim(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -519,7 +512,7 @@ def _qkv_split_qk_rms_norm_rotary_contract(
     if len(qkv_shape) < 2 or len(c_shape) != 2:
         return None
     leading = qkv_shape[:-1]
-    if _shape_numel(leading) != toks:
+    if math.prod(leading) != toks:
         return None
     expected_width = (num_q_heads + 2 * num_kv_heads) * head_size
     if qkv_shape[-1] != expected_width:

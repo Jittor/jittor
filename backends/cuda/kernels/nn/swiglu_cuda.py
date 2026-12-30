@@ -236,6 +236,12 @@ def _silu_and_mul_with_clamp_supported(x, limit, alpha=1.0, beta=0.0):
 
 
 _SILU_AND_MUL_WITH_CLAMP_SRC = r"""
+__device__ __forceinline__ float _clamp_upper_nan(float v, float hi) {
+    return isnan(v) ? v : (v > hi ? hi : v);
+}
+__device__ __forceinline__ float _clamp_sym_nan(float v, float hi) {
+    return isnan(v) ? v : (v > hi ? hi : (v < -hi ? -hi : v));
+}
 __global__ static void silu_and_mul_with_clamp_vec16(
         const in0_type* __restrict__ x,
         out0_type* __restrict__ y,
@@ -262,9 +268,9 @@ __global__ static void silu_and_mul_with_clamp_vec16(
         out0_type* oe = reinterpret_cast<out0_type*>(&out_raw);
         #pragma unroll
         for (int k = 0; k < VEC; ++k) {
-            float g = fminf(static_cast<float>(ge[k]), limit);
+            float g = _clamp_upper_nan(static_cast<float>(ge[k]), limit);
             g = static_cast<float>(in0_type(g));
-            float u = fmaxf(fminf(static_cast<float>(ue[k]), limit), -limit);
+            float u = _clamp_sym_nan(static_cast<float>(ue[k]), limit);
             float act = static_cast<float>(in0_type(g / (1.0f + expf(-g * alpha))));
             oe[k] = out0_type(act * (u + beta));
         }
@@ -286,9 +292,9 @@ __global__ static void silu_and_mul_with_clamp_scalar(
         const int64_t row = index / gated_size;
         const int64_t col = index - row * gated_size;
         const int64_t base = row * input_size + col;
-        float g = fminf(static_cast<float>(x[base]), limit);
+        float g = _clamp_upper_nan(static_cast<float>(x[base]), limit);
         g = static_cast<float>(in0_type(g));
-        float u = fmaxf(fminf(static_cast<float>(x[base + gated_size]), limit), -limit);
+        float u = _clamp_sym_nan(static_cast<float>(x[base + gated_size]), limit);
         float act = static_cast<float>(in0_type(g / (1.0f + expf(-g * alpha))));
         y[index] = out0_type(act * (u + beta));
     }
@@ -347,6 +353,12 @@ def _swiglu_oai_supported(x, alpha=1.702, limit=7.0):
 
 
 _SWIGLU_OAI_SRC = r"""
+__device__ __forceinline__ float _clamp_upper_nan(float v, float hi) {
+    return isnan(v) ? v : (v > hi ? hi : v);
+}
+__device__ __forceinline__ float _clamp_sym_nan(float v, float hi) {
+    return isnan(v) ? v : (v > hi ? hi : (v < -hi ? -hi : v));
+}
 __global__ static void swiglu_oai_vec16(
         const in0_type* __restrict__ x,
         out0_type* __restrict__ y,
@@ -368,14 +380,14 @@ __global__ static void swiglu_oai_vec16(
         out0_type* oe = reinterpret_cast<out0_type*>(&out_raw);
         #pragma unroll
         for (int k = 0; k < HALF_VEC; ++k) {
-            float g = fminf(static_cast<float>(lo[2 * k]), limit);
-            float u = fmaxf(fminf(static_cast<float>(lo[2 * k + 1]), limit), -limit);
+            float g = _clamp_upper_nan(static_cast<float>(lo[2 * k]), limit);
+            float u = _clamp_sym_nan(static_cast<float>(lo[2 * k + 1]), limit);
             oe[k] = out0_type(((u + 1.0f) * g) / (1.0f + expf(-g * alpha)));
         }
         #pragma unroll
         for (int k = 0; k < HALF_VEC; ++k) {
-            float g = fminf(static_cast<float>(hi[2 * k]), limit);
-            float u = fmaxf(fminf(static_cast<float>(hi[2 * k + 1]), limit), -limit);
+            float g = _clamp_upper_nan(static_cast<float>(hi[2 * k]), limit);
+            float u = _clamp_sym_nan(static_cast<float>(hi[2 * k + 1]), limit);
             oe[HALF_VEC + k] = out0_type(((u + 1.0f) * g) / (1.0f + expf(-g * alpha)));
         }
         yv[index] = out_raw;
@@ -390,8 +402,8 @@ __global__ static void swiglu_oai_scalar(
     int64_t index = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t stride = (int64_t)blockDim.x * gridDim.x;
     for (; index < total; index += stride) {
-        float g = fminf(static_cast<float>(x[2 * index]), limit);
-        float u = fmaxf(fminf(static_cast<float>(x[2 * index + 1]), limit), -limit);
+        float g = _clamp_upper_nan(static_cast<float>(x[2 * index]), limit);
+        float u = _clamp_sym_nan(static_cast<float>(x[2 * index + 1]), limit);
         y[index] = out0_type(((u + 1.0f) * g) / (1.0f + expf(-g * alpha)));
     }
 }
