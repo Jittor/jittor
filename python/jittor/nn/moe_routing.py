@@ -226,8 +226,9 @@ def _route_weights_differentiable(
             else None
         )
         is_fin = jt.isfinite(x64)
-        is_neg_inf = (~is_fin) & (x64 < 0.0)
-        is_pos_inf = (~is_fin) & (x64 > 0.0)
+        not_fin = jt.logical_not(is_fin)
+        is_neg_inf = not_fin & (x64 < 0.0)
+        is_pos_inf = not_fin & (x64 > 0.0)
         zeros = jt.zeros_like(x64)
         safe_x = jt.where(is_fin, x64, zeros)
         active = (
