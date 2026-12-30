@@ -1,22 +1,22 @@
 """Adam counters remain mutable tensors across updates and checkpoint views.
 
 The same cases are runnable in an independent genuine Torch interpreter by
-calling the methods with ``cpu`` or ``cuda``. Recorded second-step values
+calling the methods with CPU, CUDA or NPU devices. Recorded second-step values
 come from Torch 2.8 after externally changing the counter from one to seven.
 """
 import copy
 import weakref
 
 import numpy as np
+import pytest
 import torch
 
-import pytest
+from _device_assertions import DEVICES, require_physical_device, require_residency
 
-@pytest.fixture(params=["cpu", "cuda"])
+
+@pytest.fixture(params=DEVICES)
 def device(request):
-    if request.param == "cuda" and not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
-    return request.param
+    return require_physical_device(request.param)
 
 
 def _cases():
@@ -43,6 +43,7 @@ class TestAdamLiveState:
             assert torch.is_tensor(counter)
             assert counter.dtype == torch.float32 and counter.ndim == 0
             assert counter.device.type == (device if options.get("fused") else "cpu")
+            require_residency(counter, device if options.get("fused") else "cpu")
             assert opt.state[p]["step"] is counter
             assert opt.state_dict()["state"][0]["step"] is counter
             # .data has an independent autograd version. A host mirror based
@@ -111,6 +112,7 @@ class TestAdamLiveState:
             assert first not in optimizer.state
             counter = optimizer.state[late]["step"]
             assert counter.device.type == (device if options.get("fused") else "cpu")
+            require_residency(counter, device if options.get("fused") else "cpu")
             assert counter.item() == 1
 
     def test_retaining_counter_does_not_retain_optimizer_parameters(self, device):
@@ -142,6 +144,7 @@ class TestAdamLiveState:
             optimizer.step()
             counter = optimizer.state[parameter]["step"]
             assert counter.device.type == (device if fused else "cpu")
+            require_residency(counter, device if fused else "cpu")
             assert counter.item() == 1
             counters.append(counter)
         for parameter, counter in zip(parameters, counters):

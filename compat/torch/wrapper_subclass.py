@@ -589,10 +589,11 @@ _WRAPPER_METHODS = (
 
 
 def _has_user_override(cls, name, base_tensor_type, var_type):
+    from .installers.tensor.subclass_support import _SubclassTFMethod, _SubclassTFProperty
     for base in cls.__mro__:
         if base is base_tensor_type or base is var_type or base is object:
             break
-        if name in base.__dict__:
+        if name in base.__dict__ and not isinstance(base.__dict__[name], (_SubclassTFMethod, _SubclassTFProperty)):
             return True
     return False
 
@@ -637,9 +638,10 @@ def tensor_make_wrapper_subclass(
     with tensor_frontend(cls, device=resolved_device):
         value = backend.empty((0,), dtype="float32")
     if not requires_grad:
-        value.stop_grad()
+        backend.Var.stop_grad(value)
     else:
-        value.requires_grad = True
+        from .tensor_state import set_requires_grad_raw
+        set_requires_grad_raw(backend, value, True)
     object.__setattr__(
         value, "_torch_wrapper_meta",
         _WrapperMeta(

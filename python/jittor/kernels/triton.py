@@ -285,6 +285,11 @@ def _split_options(param_names, options):
             raise TypeError("tensor arguments must be positional")
         if k in param_names:
             values[k] = v
+        elif k == "launch_pdl":
+            if not isinstance(v, bool):
+                raise TypeError("triton_call launch_pdl option must be a bool")
+            if v:
+                raise NotImplementedError("triton_call does not support launch_pdl yet")
         else:
             if compiler is None:
                 compiler = {}

@@ -695,6 +695,217 @@ bool current_grad_retain_graph() {
     return g_current_grad_retain_graph;
 }
 
+namespace {
+struct ReleasedProvenanceNode {
+    int64 var_id = 0;
+    bool upstream_populated = false;
+    vector<std::shared_ptr<ReleasedProvenanceNode>> parents;
+    ReleasedProvenanceNode* next_reclaim = nullptr;
+
+    explicit ReleasedProvenanceNode(int64 id) : var_id(id) {}
+    ReleasedProvenanceNode(int64 id, vector<std::shared_ptr<ReleasedProvenanceNode>> p)
+        : var_id(id), upstream_populated(!p.empty()), parents(move(p)) {}
+};
+
+struct ReleasedProvenanceDeleter {
+    void operator()(ReleasedProvenanceNode* raw) const noexcept {
+        if (!raw) return;
+        // Invoked strictly after the strong refcount transitions 1 -> 0, when
+        // weak_ptr::lock() is guaranteed to fail forever. A thread-local
+        // intrusive list reclaims arbitrarily deep chains in O(1) stack with
+        // zero heap allocations and zero race against weak-anchor acquisition.
+        thread_local ReleasedProvenanceNode* pending_head = nullptr;
+        thread_local bool draining = false;
+        raw->next_reclaim = pending_head;
+        pending_head = raw;
+        if (draining) return;
+        draining = true;
+        while (pending_head) {
+            ReleasedProvenanceNode* cur = pending_head;
+            pending_head = cur->next_reclaim;
+            cur->next_reclaim = nullptr;
+            delete cur;
+        }
+        draining = false;
+    }
+};
+
+using ProvenancePtr = std::shared_ptr<ReleasedProvenanceNode>;
+
+template <typename... Args>
+ProvenancePtr make_provenance_node(Args&&... args) {
+    return ProvenancePtr(
+        new ReleasedProvenanceNode(std::forward<Args>(args)...),
+        ReleasedProvenanceDeleter{});
+}
+
+struct ReleasedProvenanceRegistry {
+    std::mutex mtx;
+    unordered_map<int64, ProvenancePtr> released;
+    // Weak lifetime-independent anchors keyed by var_id so a later backward
+    // through a partial-gradient boundary (or upstream traversal at boundary
+    // creation) attaches parents onto the exact anchor referenced by downstream
+    // released outputs, remaining reachable even if the boundary Var is freed.
+    unordered_map<int64, std::weak_ptr<ReleasedProvenanceNode>> anchors;
+    size_t anchor_sweep_limit = 1024;
+
+    ProvenancePtr find_live_anchor_locked(int64 var_id) {
+        auto it = anchors.find(var_id);
+        if (it == anchors.end()) return nullptr;
+        return it->second.lock();
+    }
+
+    ProvenancePtr get_or_create_anchor_locked(int64 var_id) {
+        auto it = anchors.find(var_id);
+        if (it != anchors.end()) {
+            if (auto existing = it->second.lock())
+                return existing;
+        }
+        auto node = make_provenance_node(var_id);
+        anchors[var_id] = node;
+        if (anchors.size() >= anchor_sweep_limit) {
+            for (auto ait = anchors.begin(); ait != anchors.end(); ) {
+                if (ait->second.expired())
+                    ait = anchors.erase(ait);
+                else
+                    ++ait;
+            }
+            anchor_sweep_limit = std::max<size_t>(1024, anchors.size() * 2);
+        }
+        return node;
+    }
+
+    static void append_parents_locked(
+            const ProvenancePtr& dst,
+            const ProvenancePtr& single_parent,
+            vector<ProvenancePtr>& extra_parents) {
+        if (!dst || !single_parent || dst->upstream_populated) return;
+        dst->upstream_populated = true;
+        if (extra_parents.empty()) {
+            if (single_parent.get() != dst.get())
+                dst->parents.push_back(single_parent);
+            return;
+        }
+        dst->parents.reserve(dst->parents.size() + 1 + extra_parents.size());
+        if (single_parent.get() != dst.get())
+            dst->parents.push_back(single_parent);
+        for (auto& p : extra_parents) {
+            if (p && p.get() != dst.get())
+                dst->parents.push_back(move(p));
+        }
+    }
+
+    // Wire live differentiable ancestors of a partial-grad boundary or sibling
+    // input onto shared anchors before teardown finishes, so even if the
+    // boundary Var is freed without its own backward, downstream released
+    // outputs remain connected to its upstream leaves. Each anchor is populated
+    // at most once (amortized O(V+E)).
+    template <typename EdgeDisabledFn>
+    ProvenancePtr get_or_populate_boundary_anchor_locked(
+            Var* root, EdgeDisabledFn&& is_edge_disabled) {
+        auto root_anchor = get_or_create_anchor_locked(root->id);
+        if (root_anchor->upstream_populated || !root->input())
+            return root_anchor;
+        vector<std::pair<Var*, ProvenancePtr>> worklist;
+        worklist.emplace_back(root, root_anchor);
+        while (!worklist.empty()) {
+            Var* cur = worklist.back().first;
+            ProvenancePtr cur_anchor = move(worklist.back().second);
+            worklist.pop_back();
+            if (cur_anchor->upstream_populated) continue;
+            cur_anchor->upstream_populated = true;
+            if (cur->is_stop_grad() || cur->flag(VarFlags::_requires_grad_disabled))
+                continue;
+            Op* op = cur->input();
+            if (!op || op->is_stop_grad()) continue;
+            unordered_set<const ReleasedProvenanceNode*> high_fanin_seen;
+            bool use_hash = false;
+            for (auto& e : op->_inputs) {
+                if (e.is_control() || !e.node->is_var()) continue;
+                Var* inp = e.node->var();
+                if (inp->is_stop_grad()
+                        || inp->flag(VarFlags::_requires_grad_disabled)
+                        || is_edge_disabled(inp, op))
+                    continue;
+                auto inp_anchor = get_or_create_anchor_locked(inp->id);
+                if (inp_anchor.get() == cur_anchor.get()) continue;
+                bool dup = false;
+                if (use_hash) {
+                    dup = !high_fanin_seen.insert(inp_anchor.get()).second;
+                } else {
+                    for (const auto& ex : cur_anchor->parents) {
+                        if (ex.get() == inp_anchor.get()) { dup = true; break; }
+                    }
+                    if (!dup && cur_anchor->parents.size() >= 8) {
+                        use_hash = true;
+                        high_fanin_seen.reserve(cur_anchor->parents.size() * 2 + 4);
+                        for (const auto& ex : cur_anchor->parents)
+                            high_fanin_seen.insert(ex.get());
+                        high_fanin_seen.insert(inp_anchor.get());
+                    }
+                }
+                if (!dup) {
+                    cur_anchor->parents.push_back(inp_anchor);
+                    if (!inp_anchor->upstream_populated && inp->input())
+                        worklist.emplace_back(inp, move(inp_anchor));
+                }
+            }
+        }
+        return root_anchor;
+    }
+};
+
+ReleasedProvenanceRegistry& released_provenance_registry() {
+    static auto* reg = new ReleasedProvenanceRegistry();
+    return *reg;
+}
+
+bool released_var_intersects_reachable(
+        Var* v, const unordered_set<int64>& reachable_var_ids) {
+    auto& reg = released_provenance_registry();
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    auto it = reg.released.find(v->id);
+    if (it == reg.released.end() || !it->second) {
+        // Fallback when provenance was not recorded (e.g. direct flag set in C++ tests).
+        return true;
+    }
+    unordered_set<const ReleasedProvenanceNode*> seen_nodes;
+    vector<const ReleasedProvenanceNode*> stack;
+    stack.push_back(it->second.get());
+    seen_nodes.insert(it->second.get());
+    while (!stack.empty()) {
+        const ReleasedProvenanceNode* cur = stack.back();
+        stack.pop_back();
+        if (cur->var_id != 0 && cur->var_id != v->id) {
+            if (reachable_var_ids.count(cur->var_id))
+                return true;
+        }
+        for (const auto& p : cur->parents) {
+            if (p && seen_nodes.insert(p.get()).second)
+                stack.push_back(p.get());
+        }
+    }
+    return false;
+}
+} // namespace
+
+void erase_released_var_targets(int64 var_id) {
+    ProvenancePtr dropped;
+    {
+        auto& reg = released_provenance_registry();
+        std::lock_guard<std::mutex> lock(reg.mtx);
+        auto it = reg.released.find(var_id);
+        if (it != reg.released.end()) {
+            dropped = move(it->second);
+            reg.released.erase(it);
+        }
+        // A freed Var can never enter a future backward, so drop its weak slot now.
+        // Any downstream released outputs still hold strong shared_ptrs to the anchor.
+        reg.anchors.erase(var_id);
+    }
+    // Destroy dropped node outside the mutex.
+}
+
 struct GradRetainScope {
     bool prev;
     explicit GradRetainScope(bool retain) : prev(g_current_grad_retain_graph) {
@@ -761,7 +972,13 @@ vector<VarPtr> grad(
     // non-retained backward gave up (see the retain_graph branch at the end of
     // this function). Reaching one means the caller is backwarding through a
     // graph that was already released.
-    Node* released = loss->flag(VarFlags::_graph_freed) ? static_cast<Node*>(loss) : nullptr;
+    auto is_released_var = [](Var* v) -> bool {
+        return v->flag(VarFlags::_graph_freed)
+            || (v->flag(VarFlags::_had_backward_producer)
+                && !v->input()
+                && !v->is_stop_grad()
+                && !v->flag(VarFlags::_requires_grad_disabled));
+    };
     GradScratchLease scratch_lease;
     auto& scratch = *scratch_lease;
     auto& saved_state_ops = scratch.saved_state_ops;
@@ -785,12 +1002,27 @@ vector<VarPtr> grad(
     auto& ts = scratch.ts;
     auto& gnodes = scratch.gnodes;
     auto& sorted = scratch.sorted;
+    Node* released = nullptr;
 
     auto collect_grad_subgraph = [&]() {
-        released = loss->flag(VarFlags::_graph_freed) ? static_cast<Node*>(loss) : nullptr;
+        released = nullptr;
         ts.assign(targets.begin(), targets.end());
         LOGvv << "Size of successors:" << ts.size();
         gnodes.clear();
+        vector<Node*> boundary_seeds;
+        unordered_set<int64> reachable_var_ids;
+        bool reachable_ids_built = false;
+        auto is_released_for_targets = [&](Var* v) -> bool {
+            if (!is_released_var(v)) return false;
+            if (!reachable_ids_built) {
+                reachable_var_ids.reserve(ts.size() * 2 + 1);
+                for (Node* n : ts) {
+                    if (n && n->is_var()) reachable_var_ids.insert(n->var()->id);
+                }
+                reachable_ids_built = true;
+            }
+            return released_var_intersects_reachable(v, reachable_var_ids);
+        };
         {
             // Single TraversalQueueMarks replaces both TraversalEpochs and
             // `NodeIndex successors`: queued stamp = forward-reachable from
@@ -813,6 +1045,8 @@ vector<VarPtr> grad(
                     }
                 }
             }
+            if (is_released_for_targets(loss))
+                released = loss;
             gnodes.reserve(ts.size());
             if (marks.contains(loss)) {
                 marks.mark_expanded(loss);
@@ -826,10 +1060,31 @@ vector<VarPtr> grad(
                         continue;
                     Node* next = in.node;
                     if (is_requires_grad_disabled_edge(next, node)
-                            || !marks.contains(next)
                             || marks.expanded(next))
                         continue;
-                    if (next->is_var() && next->var()->flag(VarFlags::_graph_freed))
+                    if (!marks.contains(next)) {
+                        // A differentiable predecessor outside `marks` can still
+                        // belong to a released branch (e.g. `z = y + x.sum()`
+                        // after `y.backward()`). Check it against target
+                        // provenance without breaking unrelated target pruning.
+                        if (next->is_var()) {
+                            Var* nv = next->var();
+                            if (is_released_for_targets(nv)) {
+                                released = next;
+                            } else if (!nv->is_stop_grad()
+                                    && !nv->flag(VarFlags::_requires_grad_disabled)
+                                    && nv->input() && !nv->input()->is_stop_grad()) {
+                                boundary_seeds.push_back(next);
+                            }
+                        } else if (!next->op()->is_stop_grad()) {
+                            if (next->op()->saved_state_released)
+                                released = next;
+                            else
+                                boundary_seeds.push_back(next);
+                        }
+                        continue;
+                    }
+                    if (next->is_var() && is_released_for_targets(next->var()))
                         released = next;
                     else if (!next->is_var() && next->op()->saved_state_released)
                         released = next;
@@ -839,6 +1094,56 @@ vector<VarPtr> grad(
                         continue;
                     marks.mark_expanded(next);
                     gnodes.push_back(next);
+                }
+            }
+        }
+        if (!released && (gnodes.empty() || !boundary_seeds.empty())) {
+            // Walk backward from `loss` (when unreachable from targets) or
+            // unmarked differentiable boundary inputs (e.g. `z = y*3 + x.sum()`
+            // after `y.backward()`) and reject only branches whose consumed
+            // target provenance intersects the current `targets`.
+            TraversalQueueMarks bmarks("grad_released_check");
+            vector<Node*> bq;
+            if (gnodes.empty()) {
+                bq.push_back(loss);
+                bmarks.mark_queued(loss);
+            } else {
+                for (Node* seed : boundary_seeds) {
+                    if (!bmarks.contains(seed)) {
+                        bmarks.mark_queued(seed);
+                        bq.push_back(seed);
+                    }
+                }
+            }
+            for (size_t qi = 0; qi < bq.size() && !released; ++qi) {
+                Node* cur = bq[qi];
+                for (auto& in : cur->_inputs) {
+                    if (in.is_control())
+                        continue;
+                    Node* next = in.node;
+                    if (is_requires_grad_disabled_edge(next, cur)
+                            || bmarks.contains(next))
+                        continue;
+                    if (next->is_var()) {
+                        Var* nv = next->var();
+                        if (is_released_for_targets(nv)) {
+                            released = next;
+                            break;
+                        }
+                        if (nv->is_stop_grad()
+                                || nv->flag(VarFlags::_requires_grad_disabled))
+                            continue;
+                    } else {
+                        Op* nop = next->op();
+                        if (nop->saved_state_released && gnodes.empty()) {
+                            released = next;
+                            break;
+                        }
+                        if (nop->is_stop_grad())
+                            continue;
+                    }
+                    bmarks.mark_queued(next);
+                    bq.push_back(next);
                 }
             }
         }
@@ -1753,10 +2058,115 @@ vector<VarPtr> grad(
             // A held output whose producer this backward consumed keeps its
             // grad_fn in torch (`running_loss += loss` afterwards is legal); the
             // producer is about to be released, so record it now.
-            for (size_t i = 0; i < gvars.size(); ++i) {
-                Var* v = gvars[i];
-                if (gvar_held[i] && v->input() && backward_grad_fn(v))
-                    v->set_flag(VarFlags::_had_backward_producer);
+            // Compute exact forward-reachable target IDs per gvar so a later
+            // backward can reject mixed live+released graphs (`z = y + x.sum()`)
+            // without false-positiving on unrelated `autograd.grad(y1+y2, x2)`
+            // or `allow_unused=True`.
+            // `gvars` is ordered backward-topologically (outputs before inputs,
+            // loss at index 0, targets at higher indices). Build a shared O(V+E)
+            // provenance DAG in reverse order (inputs -> outputs): single-parent
+            // unheld vars forward their parent pointer with zero heap allocation,
+            // and kept/boundary vars reuse lifetime-independent shared anchors.
+            vector<ProvenancePtr> prov(gvars.size());
+            {
+                auto& reg = released_provenance_registry();
+                std::lock_guard<std::mutex> prov_lock(reg.mtx);
+                for (int i = int(gvars.size()) - 1; i >= 0; --i) {
+                    Var* v = gvars[i];
+                    Op* prod = v->input();
+                    ProvenancePtr single_parent;
+                    vector<ProvenancePtr> extra_parents;
+                    unordered_set<const ReleasedProvenanceNode*> high_fanin_seen;
+                    bool use_hash_dedup = false;
+                    auto add_parent = [&](const ProvenancePtr& p) {
+                        if (!p) return;
+                        if (!single_parent) {
+                            single_parent = p;
+                            return;
+                        }
+                        if (single_parent.get() == p.get()) return;
+                        if (use_hash_dedup) {
+                            if (high_fanin_seen.insert(p.get()).second)
+                                extra_parents.push_back(p);
+                            return;
+                        }
+                        for (const auto& existing : extra_parents) {
+                            if (existing.get() == p.get()) return;
+                        }
+                        extra_parents.push_back(p);
+                        if (extra_parents.size() >= 8) {
+                            use_hash_dedup = true;
+                            high_fanin_seen.reserve(extra_parents.size() * 2 + 4);
+                            high_fanin_seen.insert(single_parent.get());
+                            for (const auto& existing : extra_parents)
+                                high_fanin_seen.insert(existing.get());
+                        }
+                    };
+                    if (prod && grad_nodes.has(prod)) {
+                        for (auto& e : prod->_inputs) {
+                            if (e.is_control() || !e.node->is_var()) continue;
+                            Var* inp = e.node->var();
+                            int pi = gvar_index.get(inp);
+                            if (pi > i && prov[pi]) {
+                                add_parent(prov[pi]);
+                            } else if (pi < 0
+                                    && !inp->is_stop_grad()
+                                    && !inp->flag(VarFlags::_requires_grad_disabled)
+                                    && !is_requires_grad_disabled_edge(inp, prod)) {
+                                // Differentiable sibling input outside the first
+                                // target-reachable subgraph (e.g. `y = a * b;
+                                // grad(y, a)`): attach its shared anchor (with
+                                // live upstream ancestors) so a later backward
+                                // targeting `b` or its leaves sees the release.
+                                add_parent(reg.get_or_populate_boundary_anchor_locked(
+                                    inp, is_requires_grad_disabled_edge));
+                            }
+                        }
+                    }
+                    Op* grad_prod = backward_grad_fn(v);
+                    bool consumed_held = gvar_held[i] && prod && grad_prod && grad_nodes.has(grad_prod);
+                    if (consumed_held) {
+                        v->set_flag(VarFlags::_had_backward_producer);
+                        auto node = reg.get_or_create_anchor_locked(v->id);
+                        ReleasedProvenanceRegistry::append_parents_locked(node, single_parent, extra_parents);
+                        reg.released[v->id] = node;
+                        prov[i] = move(node);
+                    } else if (is_target[i] || gvar_held[i]) {
+                        auto node = (prod && !grad_nodes.has(prod))
+                            ? reg.get_or_populate_boundary_anchor_locked(
+                                v, is_requires_grad_disabled_edge)
+                            : reg.get_or_create_anchor_locked(v->id);
+                        ReleasedProvenanceRegistry::append_parents_locked(node, single_parent, extra_parents);
+                        prov[i] = move(node);
+                    } else if (auto existing = reg.find_live_anchor_locked(v->id)) {
+                        // Unheld intermediate already referenced as a boundary anchor:
+                        // populate its parents before pointer forwarding.
+                        ReleasedProvenanceRegistry::append_parents_locked(existing, single_parent, extra_parents);
+                        prov[i] = move(existing);
+                    } else if (single_parent && extra_parents.empty()) {
+                        prov[i] = move(single_parent);
+                    } else if (single_parent) {
+                        vector<ProvenancePtr> merged;
+                        merged.reserve(1 + extra_parents.size());
+                        merged.push_back(move(single_parent));
+                        for (auto& p : extra_parents) merged.push_back(move(p));
+                        prov[i] = make_provenance_node(0, move(merged));
+                    }
+                }
+                // Record provenance under `reg.mtx`, then unlock BEFORE calling
+                // `set_stop_grad()`, which may synchronously trigger `free_var()`
+                // and `erase_released_var_targets()` on the same thread.
+                for (int i=int(gvars.size())-1; i>=0; i--) {
+                    Var* v = gvars[i];
+                    if (gvar_held[i] || !v->liveness.backward.active())
+                        continue;
+                    Op* prod = v->input();
+                    if (prod && prod->is_storage_view())
+                        continue;
+                    if (prov[i])
+                        reg.released[v->id] = prov[i];
+                    v->set_flag(VarFlags::_graph_freed);
+                }
             }
             for (int i=int(gvars.size())-1; i>=0; i--) {
                 Var* v = gvars[i];
@@ -1773,7 +2183,6 @@ vector<VarPtr> grad(
                 Op* prod = v->input();
                 if (prod && prod->is_storage_view())
                     continue;
-                v->set_flag(VarFlags::_graph_freed);
                 v->set_stop_grad();
             }
             for (size_t i = 0; i < grads.size(); ++i) {

@@ -1019,6 +1019,25 @@ VarPtr dirty_clone_broadcast(Var* v) {
     return v;
 }
 
+bool BinaryOp::saves_input_for_backward(int input_idx) const {
+    if (input_idx < 0 || input_idx > 1) return false;
+    auto needs_grad = [](const Var* v) {
+        return v && !v->is_stop_grad() && !v->flag(VarFlags::_requires_grad_disabled);
+    };
+    const bool x_rg = needs_grad(x);
+    const bool y_rg = needs_grad(y);
+    if (!x_rg && !y_rg) return false;
+    if (ns == ns_multiply)
+        return input_idx == 0 ? y_rg : x_rg;
+    if (ns == ns_divide)
+        return input_idx == 0 ? y_rg : (x_rg || y_rg);
+    if (ns == ns_mod || ns == ns_fmod)
+        return y_rg;
+    if (ns == ns_pow || ns == ns_maximum || ns == ns_minimum)
+        return true;
+    return false;
+}
+
 VarPtr BinaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     if (layout_value && v_index >= 2) return nullptr;
     if (ns == ns_add) return dout;
