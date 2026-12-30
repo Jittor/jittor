@@ -38,6 +38,10 @@ from jittor._core.flags import _output_requires_grad
 from jittor._runtime import step_capture
 from jittor._runtime.dispatch import register_kernel
 
+from ._attention_views import (
+    _has_gradient_observer, _view_root, packed_view, unpack_gradients,
+)
+
 _MAX_HEAD_DIM = 128
 #: Below this many blocks a forward grid leaves SMs idle; see `_forward`.
 _SM_BLOCKS = 128
@@ -3633,76 +3637,6 @@ def _short_forward_kernel(d, lq, lk, causal, mask_kind):
     return f"mea_fwd::forward_short<{d}, {flags}>", _KERNELS, 4
 
 
-_VIEW_PRODUCERS = frozenset(("getitem", "reshape", "transpose", "fuse_transpose"))
-
-
-def _has_gradient_observer(t):
-    # Native hooks live on the holder. Torch's retains_grad property reads
-    # that same dict (via _torch_object_state). Subclasses can use descriptors.
-    if type(t) is jt.Var and not t.__dict__:
-        return False
-    return (getattr(t, "_jittor_gradient_hooks", None)
-            or getattr(t, "_backward_hooks", None)
-            or getattr(t, "_retains_grad", False)
-            or getattr(t, "retains_grad", False))
-
-
-def _dtype_itemsize(dtype):
-    dsize = getattr(dtype, "dsize", None)
-    if callable(dsize):
-        return int(dsize())
-    itemsize = getattr(dtype, "itemsize", None)
-    if itemsize is not None:
-        return int(itemsize)
-    return int(jt.NanoString(_jittor_dtype_name(dtype)).dsize())
-
-
-def _view_root(tensor, training):
-    """Walk storage views, including pending producers without a Python base."""
-    root = tensor
-    depth = 0
-    while not root._storage_is_contiguous():
-        # Short chains need no allocation. A cycle also repeats after hop 4.
-        if depth >= 4:
-            if depth == 4:
-                seen = set()
-            ptr = root.var_ptr
-            if ptr in seen:
-                return None
-            seen.add(ptr)
-        depth += 1
-        if training:
-            if root.is_stop_grad() or _has_gradient_observer(root):
-                return None
-            # Walk one differentiable storage-view edge at a time via C++
-            # backward_grad_fn so C++ grad_hooks, ambiguous sibling wrappers,
-            # and intermediate observers are terminal and can never be bypassed
-            # by a flattened _view_base_object() or raw _inputs()[0] fallback.
-            parent = root._grad_storage_view_input(tensor)
-            if not isinstance(parent, jt.Var):
-                return None
-        else:
-            parent = root._view_base_object()
-            if not isinstance(parent, jt.Var):
-                if root._producer_name() not in _VIEW_PRODUCERS:
-                    return None
-                inputs = root._inputs()
-                if not inputs or not isinstance(inputs[0], jt.Var):
-                    return None
-                parent = inputs[0]
-        root = parent
-    if training and not root.requires_grad:
-        return None
-    a, b = root.dtype, tensor.dtype
-    if a != b and _jittor_dtype_name(a) != _jittor_dtype_name(b):
-        return None
-    if root.placement_backend != tensor.placement_backend:
-        return None
-    if root.device_id >= 0 and tensor.device_id >= 0 and root.device_id != tensor.device_id:
-        return None
-    return root
-
-
 def _dense_storage_layout(tensor):
     """A dense backing tensor, logical strides and its relative element offset.
 
@@ -3947,10 +3881,7 @@ class _FusedAttentionF32(jt.Function):
         if call.packed_qkv:
             dqkv = _backward(
                 query, None, None, grad_out, normalizer, delta, call, dout_seq=dout_seq)
-            dq = dqkv[:, :, 0, :, :].transpose(0, 2, 1, 3)
-            dk = dqkv[:, :, 1, :, :].transpose(0, 2, 1, 3)
-            dv = dqkv[:, :, 2, :, :].transpose(0, 2, 1, 3)
-            return dq, dk, dv, None
+            return (*unpack_gradients(dqkv), None)
         grad_query, grad_key, grad_value = _backward(
             query, key, value, grad_out, normalizer, delta, call, dout_seq=dout_seq)
         if call.group > 1:
@@ -3963,67 +3894,13 @@ def _packed_qkv_root_for_training(query, key, value):
     """Return differentiable dense ``(b, s, 3, h, d)`` root if ``q, k, v`` are
     hook-free view slices (or capture-time pending `.contiguous()` copies of
     view slices) of one contiguous packed QKV tensor, else None."""
-    shape = tuple(query.shape)
-    if shape != tuple(key.shape) or shape != tuple(value.shape) or jt.flags.no_grad:
-        return None
-    b, h, s, d = shape
-    if min(shape) <= 0:
-        return None
     tensors = (query, key, value)
     if (query._is_pending_contiguous() or key._is_pending_contiguous()
             or value._is_pending_contiguous()):
         if step_capture.tracing() or step_capture.active():
             tensors = tuple(t._input_no_schedule(0) if t._is_pending_contiguous()
                             and not _has_gradient_observer(t) else t for t in tensors)
-    if (tensors[0]._storage_is_contiguous() and tensors[1]._storage_is_contiguous()
-            and tensors[2]._storage_is_contiguous()):
-        return None
-    row = h * d
-    expected = (3 * s * row, d, 3 * row, 1)
-    root = None
-    offsets = []
-    for index, t in enumerate(tensors):
-        if not t.requires_grad:
-            return None
-        st = tuple(t._storage_strides())
-        if st != expected:
-            if len(st) != 4 or st[-1] != 1 or min(st) < 0:
-                return None
-            for size, stride, exp in zip(shape, st, expected):
-                if size > 1 and stride != exp:
-                    return None
-        cur = _view_root(t, training=True)
-        if cur is None:
-            return None
-        if root is None:
-            root = cur
-            if root.numel() != b * s * 3 * row:
-                return None
-            root_off = root._storage_offset()
-        elif cur.var_ptr != root.var_ptr:
-            return None
-        rel_off = int(t._storage_offset()) - int(root_off)
-        if rel_off != index * row:
-            return None
-        offsets.append(rel_off)
-    if root.is_finished:
-        root_addr = int(root._mem_ptr_now)
-        if not root_addr:
-            return None
-        elem_bytes = _dtype_itemsize(root.dtype)
-        for t, off in zip(tensors, offsets):
-            if not t.is_finished:
-                continue
-            t_addr = int(t._mem_ptr_now)
-            if not t_addr or t_addr != root_addr + off * elem_bytes:
-                return None
-    elif any(t.is_finished for t in tensors):
-        return None
-    target_shape = (b, s, 3, h, d)
-    # Always return a fresh unscheduled reshape holder pinning the original
-    # Var* so rebinding the caller's packed holder (e.g. packed.swap(other))
-    # after forward can never corrupt saved backward inputs.
-    return root._reshape_view_no_schedule(target_shape)
+    return packed_view(tensors, training=True)
 
 
 def _physical(t, preserve_gradient_edge=False):

@@ -40,7 +40,10 @@ def test_constructor_aliases_validation_and_sampling_policy():
     with pytest.raises(TypeError, match="both loc and mu"):
         torch.distributions.Normal(mu=0., loc=1., scale=1.)
     with pytest.raises(NotImplementedError, match="validate_args"):
-        torch.distributions.Gamma(1., 1., validate_args=True)
+        torch.distributions.LogNormal(0., 1., validate_args=True)
+    torch.distributions.Gamma(1., 1., validate_args=True)
+    with pytest.raises(ValueError):
+        torch.distributions.Gamma(-1., 1.)
     torch.distributions.Normal(0., 1., validate_args=True)
     with pytest.raises(ValueError):
         torch.distributions.Normal(0., -1.)

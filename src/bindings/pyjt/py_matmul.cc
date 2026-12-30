@@ -7,6 +7,7 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
 #include "core/var_holder.h"
 #include "ops/op_register.h"
+#include "ops/backend_dispatch.h"
 #include "runtime/device.h"
 #include "runtime/graph_capture.h"
 #include "type/nano_string.h"
@@ -503,6 +504,27 @@ PyObject* fast_matmul_dispatch(PyObject* a, PyObject* b, bool is_bmm,
         return nullptr;
     }
     const bool ng = runtime_flag_no_grad();
+    if (ng && rank == 3 && !left->is_last2_transpose_view() && !right->is_last2_transpose_view()
+            && av->is_finished() && bv->is_finished()) {
+        if (auto direct_bmm = lookup_cuda_bmm_direct_dispatch()) {
+            PyObject* direct = direct_bmm(a, b, tensor_type);
+            if (direct || PyErr_Occurred()) return direct;
+            // direct_bmm drains deferred Python releases; re-fetch and revalidate
+            // Var pointers and shapes before falling back to lazy cuBLAS BMM.
+            if (has_blocking_torch_wrapper_state(a) || has_blocking_torch_wrapper_state(b))
+                return nullptr;
+            av = left->var;
+            bv = right->var;
+            if (!av || !bv || av->dtype() != dt || bv->dtype() != dt
+                    || !av->placement.explicit_backend
+                    || av->placement.device.backend != BackendId::Cuda
+                    || av->placement != bv->placement || av->device_id != bv->device_id
+                    || av->num <= 0 || bv->num <= 0
+                    || av->shape.size() != 3 || bv->shape.size() != 3
+                    || av->shape[0] != bv->shape[0] || av->shape[2] != bv->shape[1])
+                return nullptr;
+        }
+    }
     PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(tensor_type));
     TensorPlacementScope place(av->placement);
     MatmulPrecisionScope precision(dt == ns_float16 || dt == ns_bfloat16);

@@ -461,6 +461,64 @@ class Normalize(_nn.Module):
         return f"Normalize(mean={self.mean}, std={self.std})"
 
 
+def _require_video(clip):
+    if not isinstance(clip, _jt.Var):
+        raise TypeError("video input must be a tensor")
+    if clip.ndim != 4:
+        raise ValueError("expected a video with shape (C, T, H, W)")
+
+
+def _normalize_video(clip, mean, std, inplace=False):
+    _require_video(clip)
+    import torch
+    from jittor._core.var import device_scope_like
+
+    with device_scope_like(clip, prefer_reference=True):
+        # Video channels are the first axis, unlike the image batch layout.
+        offset = torch.as_tensor(mean, dtype=clip.dtype, device=clip.device)
+        scale = torch.as_tensor(std, dtype=clip.dtype, device=clip.device)
+        if offset.ndim != 1 or scale.ndim != 1:
+            raise ValueError("expected channel statistics to be vectors")
+        channels = clip.shape[0]
+        if offset.numel() not in (1, channels) or scale.numel() not in (1, channels):
+            raise RuntimeError("video channel count and statistics do not match")
+        result = clip if inplace else clip.clone()
+        result.sub_(offset.reshape(-1, 1, 1, 1))
+        result.div_(scale.reshape(-1, 1, 1, 1))
+        return result
+
+
+def _center_crop_video(clip, crop_size):
+    _require_video(clip)
+    rows, cols = crop_size
+    height, width = clip.shape[-2:]
+    if rows > height or cols > width:
+        raise ValueError("requested video crop exceeds the frame size")
+    return _center_crop(clip, (rows, cols))
+
+
+class NormalizeVideo:
+    def __init__(self, mean, std, inplace=False):
+        self.mean = mean
+        self.std = std
+        self.inplace = inplace
+
+    def __call__(self, clip):
+        return _normalize_video(clip, self.mean, self.std, self.inplace)
+
+
+class CenterCropVideo:
+    def __init__(self, crop_size):
+        import numbers
+
+        if isinstance(crop_size, numbers.Number):
+            crop_size = (int(crop_size),) * 2
+        self.crop_size = crop_size
+
+    def __call__(self, clip):
+        return _center_crop_video(clip, self.crop_size)
+
+
 class ConvertImageDtype(_nn.Module):
     """torchvision.transforms.ConvertImageDtype with exact integer/float scaling."""
 
@@ -1014,6 +1072,8 @@ class _AnyModule(types.ModuleType):
             return _models
         if name == "utils":
             return _utils
+        if self.__name__ == "torchvision.transforms" and name in ("_transforms_video", "_functional_video"):
+            return _module_for_name(self.__name__ + "." + name)
         if name in ("functional", "v2", "transforms", "F"):   # real submodules
             return _module_for_name(getattr(self, "__name__", "torchvision") + "." + name)
         return type(name, (), {"__init__": lambda self, *a, **k: None})
@@ -1025,7 +1085,14 @@ def _module_for_name(name):
         return _models
     if name == "torchvision.utils":
         return _utils
-    return _AnyModule(name)
+    module = _AnyModule(name)
+    if name == "torchvision.transforms._transforms_video":
+        module.NormalizeVideo = NormalizeVideo
+        module.CenterCropVideo = CenterCropVideo
+    elif name == "torchvision.transforms._functional_video":
+        module.normalize = _normalize_video
+        module.center_crop = _center_crop_video
+    return module
 
 
 class _Finder(importlib.abc.MetaPathFinder, importlib.abc.Loader):

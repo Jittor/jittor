@@ -127,6 +127,20 @@ EXTERN_LIB void register_backend_op(
     bool allow_amp = false);
 
 EXTERN_LIB const BackendOpEntry& lookup_backend_op(BackendId backend, BackendOpSlot slot);
+
+// Direct-exec hooks for packed rank-3 CUDA BMM. Registered by the dynamically
+// loaded cuBLAS extern op library and CUDA linalg dispatcher so core never
+// takes a link dependency on libcublas.
+using CudaPackedBmmLaunchFn = bool (*)(
+    const void* a_ptr, const void* b_ptr, void* c_ptr,
+    int64_t batches, int64_t m, int64_t k, int64_t n,
+    NanoString dtype);
+using CudaBmmDirectDispatchFn = PyObject* (*)(
+    PyObject* a_obj, PyObject* b_obj, PyObject* tensor_type);
+EXTERN_LIB void register_cuda_packed_bmm_launcher(CudaPackedBmmLaunchFn fn);
+EXTERN_LIB CudaPackedBmmLaunchFn lookup_cuda_packed_bmm_launcher();
+EXTERN_LIB void register_cuda_bmm_direct_dispatch(CudaBmmDirectDispatchFn fn);
+EXTERN_LIB CudaBmmDirectDispatchFn lookup_cuda_bmm_direct_dispatch();
 EXTERN_LIB vector<string> backend_dtype_mask_names(uint32_t dtype_mask);
 
 class RegisterBackendOp {
