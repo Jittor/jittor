@@ -18,37 +18,13 @@
 #include "core/executor.h"
 #include "ops/op_register.h"
 
-using namespace std;
+#include "ops/conv2d_layout.h"
 
-static inline int findc(const char* format, const char& c) {
-    if (c==format[0]) return 0;
-    if (c==format[1]) return 1;
-    if (c==format[2]) return 2;
-    USER_CHECKop(c,==,format[3]) << "Not a valid format" << format << c;
-    return 3;
-}
+using namespace std;
 
 namespace jittor {
 
 #ifndef JIT
-
-static inline void get_shape(Var* x, const char* f, const string& format, int& a, int& b, int &c, int& d) {
-    auto& shape = x->shape;
-    a = shape[findc(format.c_str(), f[0])];
-    b = shape[findc(format.c_str(), f[1])];
-    c = shape[findc(format.c_str(), f[2])];
-    d = shape[findc(format.c_str(), f[3])];
-}
-
-static inline void set_shape(Var* x, const char* f, const string& format, int a, int b, int c, int d) {
-    int64 shape[4];
-    shape[findc(format.c_str(), f[0])] = a;
-    shape[findc(format.c_str(), f[1])] = b;
-    shape[findc(format.c_str(), f[2])] = c;
-    shape[findc(format.c_str(), f[3])] = d;
-    x->set_shape(NanoVector(
-        shape[0], shape[1], shape[2], shape[3]));
-}
 
 static auto make_backwardx = op_constructor<VarPtr, Var*, Var*, int, int, int, int, int, int, int, int, int, string, string, string>("cudnn_conv_backward_x");
 
@@ -86,11 +62,11 @@ CudnnConvBackwardXOp::CudnnConvBackwardXOp(Var* w, Var* dy, int height, int widt
 void CudnnConvBackwardXOp::infer_shape() {
     USER_CHECKop(w->shape.size(),==,4);
     USER_CHECKop(dy->shape.size(),==,4);
-    int xn, xc, wh, ww, wci, wco, yn, yc, yh, yw;
-    get_shape(w, "oihw", wformat, wco, wci, wh, ww);
-    get_shape(dy, "abcd", yformat, yn, yc, yh, yw);
-    xn = yn, xc = wci * groups;
-    set_shape(dx, "abcd", xformat, xn, xc, xh, xw);
+    const auto weight = conv2d::filter(wformat).read(w);
+    const auto grad = conv2d::activation(yformat).read(dy);
+    USER_CHECKop(grad[2],==,conv2d::output_size(xh, weight[2], strideh, paddingh, dilationh));
+    USER_CHECKop(grad[3],==,conv2d::output_size(xw, weight[3], stridew, paddingw, dilationw));
+    conv2d::activation(xformat).write(dx, {grad[0], conv2d::checked_mul64(weight[1], groups, "input channels"), xh, xw});
 }
 
 void CudnnConvBackwardXOp::jit_prepare(JK& jk) {
@@ -106,11 +82,9 @@ static auto make_conv = op_constructor<VarPtr, Var*, Var*, int, int, int, int, i
 static auto make_backwardw = op_constructor<VarPtr, Var*, Var*, int, int, int, int, int, int, int, int, int, string, string, string>("cudnn_conv_backward_w");
 
 VarPtr CudnnConvBackwardXOp::grad(Var* out, Var* dout, Var* v, int v_index) {
-    int xn, xc, wh, ww, wci, wco, yn, yc, yd, yh, yw;
-    w->shape.unpack(wco, wci, wh, ww);
-    
+    const auto weight = conv2d::filter(wformat).read(w);
     if (v_index == 0) {
-        return make_backwardw(dout, dy, wh, ww, strideh, stridew, paddingh, paddingw, dilationh, dilationw, groups, xformat, wformat, yformat);
+        return make_backwardw(dout, dy, weight[2], weight[3], strideh, stridew, paddingh, paddingw, dilationh, dilationw, groups, xformat, wformat, yformat);
     } else {
         return make_conv(dout, w, strideh, stridew, paddingh, paddingw, dilationh, dilationw, groups, xformat, wformat, yformat);
     }
@@ -134,31 +108,15 @@ void CudnnConvBackwardXOp::jit_run() {
 
     // Integer arithmetic on Var shapes down to the backend fast path; the
     // legacy descriptors are built below, only if the fallback needs them.
-    int dimX[] = {
-        (int)x->shape[findc("@XFORMAT", 'a')], // n
-        (int)x->shape[findc("@XFORMAT", 'b')], // c
-        (int)x->shape[findc("@XFORMAT", 'c')], // h
-        (int)x->shape[findc("@XFORMAT", 'd')], // w
-    };
-    int _strideX[] = {0,0,0,1};
-    for (int i=2; i>=0; i--) _strideX[i] = _strideX[i+1] * x->shape[i+1];
-    int strideX[] = {
-        _strideX[findc("@XFORMAT", 'a')], // n
-        _strideX[findc("@XFORMAT", 'b')], // c
-        _strideX[findc("@XFORMAT", 'c')], // h
-        _strideX[findc("@XFORMAT", 'd')], // w
-    };
-    auto ws = w->shape;
+    int dimX[4], strideX[4];
+    conv2d::dense_activation(x, "@XFORMAT", dimX, strideX);
     // cuDNN takes filter dimensions in KCRS order whatever the memory layout;
-    // read them through the layout string, as infer_shape does.
-    int dimW[] = {
-        (int)ws[findc("@WFORMAT", 'o')], (int)ws[findc("@WFORMAT", 'i')],
-        (int)ws[findc("@WFORMAT", 'h')], (int)ws[findc("@WFORMAT", 'w')],
-    };
+    // read and bounds-check them through the layout string, as infer_shape does.
+    int dimW[4];
+    conv2d::filter_dims(w, "@WFORMAT", dimW);
     // cudnn only support this two format
     // https://docs.nvidia.com/deeplearning/sdk/cudnn-api/index.html#cudnnSetFilterNdDescriptor
     #define filterFormat_oihw CUDNN_TENSOR_NCHW
-    #define filterFormat_iohw CUDNN_TENSOR_NCHW
     #define filterFormat_ohwi CUDNN_TENSOR_NHWC
 
     int padA[] = {paddingh, paddingw};
@@ -169,16 +127,12 @@ void CudnnConvBackwardXOp::jit_run() {
     // is the kernel rc order
     // currently, No perf difference is observed between
     // this two mode
-    bool has_fp16_or_bf16 = x->dtype() == ns_float16
-        || y->dtype() == ns_float16 || w->dtype() == ns_float16
-        || x->dtype() == ns_bfloat16
-        || y->dtype() == ns_bfloat16 || w->dtype() == ns_bfloat16;
+    const bool has_fp16_or_bf16 = cudnn_conv_has_fp16_or_bf16(x, y, w);
     cudnnDataType_t conv_compute_type =
         cudnn_conv_compute_type(has_fp16_or_bf16, getDataType<Ty>());
     int conv_math_key = 0;
 #ifndef IS_ROCM
-    bool fp32_conv = x->dtype() == ns_float32
-        && y->dtype() == ns_float32 && w->dtype() == ns_float32;
+    const bool fp32_conv = cudnn_conv_all_fp32(x, y, w);
     cudnnMathType_t conv_math_type =
         cudnn_conv_math_type(has_fp16_or_bf16, fp32_conv);
     conv_math_key = static_cast<int>(conv_math_type);
@@ -188,20 +142,8 @@ void CudnnConvBackwardXOp::jit_run() {
         << "computeType=" >> cudnn_data_type_name(conv_compute_type)
         << "mathType=" >> cudnn_math_type_name(conv_math_key);
 
-    int dimY[] = {
-        (int)y->shape[findc("@YFORMAT", 'a')], // n
-        (int)y->shape[findc("@YFORMAT", 'b')], // c
-        (int)y->shape[findc("@YFORMAT", 'c')], // h
-        (int)y->shape[findc("@YFORMAT", 'd')], // w
-    };
-    int _strideY[] = {0,0,0,1};
-    for (int i=2; i>=0; i--) _strideY[i] = _strideY[i+1] * y->shape[i+1];
-    int strideY[] = {
-        _strideY[findc("@YFORMAT", 'a')], // n
-        _strideY[findc("@YFORMAT", 'b')], // c
-        _strideY[findc("@YFORMAT", 'c')], // h
-        _strideY[findc("@YFORMAT", 'd')], // w
-    };
+    int dimY[4], strideY[4];
+    conv2d::dense_activation(y, "@YFORMAT", dimY, strideY);
 
 #ifndef IS_ROCM
     {

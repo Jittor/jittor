@@ -37,6 +37,25 @@ def _reference(x, w, b):
     return flat.reshape(list(x.shape[:-1]) + [w.shape[0]])
 
 
+class TestSmallGemvPolicy(unittest.TestCase):
+    def test_half_projection_regimes(self):
+        for dtype in ("bfloat16", "float16"):
+            for rows, cin, cout, expected in (
+                (1, 64, 64, "gemv_16f"),
+                (16, 8192, 512, "gemv_16f"),
+                (17, 8192, 512, ""),
+                (17, 4096, 2048, "gemv_16f_m32"),
+                (32, 4096, 2048, "gemv_16f_m32"),
+                (33, 4096, 2048, ""),
+                (17, 4104, 2048, ""),
+                (17, 4096, 2047, ""),
+                (8, 4095, 2048, ""),
+            ):
+                with self.subTest(rows=rows, cin=cin, cout=cout, dtype=dtype):
+                    self.assertEqual(_lt._special_regime(rows, cin, cout, dtype), expected)
+                    self.assertEqual(_lt._special_regime(rows, cin, cout, dtype, act="relu"), "")
+
+
 # `check_accelerator(...).enabled`, not `machine_has_accelerator`: the
 # question a gate asks is whether CUDA is usable in *this build*, not
 # whether the machine has a card. The helper's own docstring says so --
@@ -220,6 +239,42 @@ class TestLtLinearCuda(unittest.TestCase):
             np.testing.assert_allclose(fused.numpy().astype("float32"),
                                        portable.numpy().astype("float32"),
                                        rtol=2e-3, atol=2e-3)
+
+    def test_short_fp16_capture_uses_eager_matmul_at_product_threshold(self):
+        # 8 * 8192 * 512 is exactly the minimum product. Seven rows stay
+        # below the capture threshold even though the GEMV tile is legal.
+        with jt.flag_scope(use_cuda=1, amp_reg=0), jt.no_grad():
+            x, w, _ = self._arrays((8, 8192), 8192, 512)
+            x, w = jt.array(x).float16(), jt.array(w).float16()
+            ref = x.float32().numpy() @ w.float32().numpy().T
+            short = x[:7].contiguous()
+            with jt.flag_scope(keep_graph=2), patch.object(
+                    _lt, "_gemm_source", wraps=_lt._gemm_source) as generate:
+                self.assertIsNone(_lt.lt_linear_capture_cuda(short, w))
+                y = _lt.lt_linear_capture_cuda(x, w)
+                self.assertIsNotNone(y)
+                self.assertEqual(generate.call_count, 0)
+            self.assertEqual(y.dtype, x.dtype)
+            np.testing.assert_allclose(y.float32().numpy(), ref, rtol=3e-3, atol=3e-3)
+
+    def test_narrow_bfloat16_capture_replays_across_the_row_threshold(self):
+        # Integer multiples of 1/32 keep the FP32 dot products exact.
+        wn = self.rs.randint(-7, 8, size=(512, 8192)).astype("float32") / 32
+        weight = jt.array(wn).bfloat16()
+        with jt.no_grad():
+            for rows in (15, 16):
+                with self.subTest(rows=rows):
+                    runner = jt.capture_step(lambda x: nn.linear(x, weight))
+                    try:
+                        for _ in range(5):
+                            xn = self.rs.randint(-7, 8, size=(rows, 8192)).astype("float32") / 32
+                            out = runner(jt.array(xn).bfloat16())
+                            expected = jt.array(xn @ wn.T).bfloat16()
+                            self.assertEqual(out.dtype, weight.dtype)
+                            np.testing.assert_array_equal(out.float32().numpy(), expected.float32().numpy())
+                        self.assertGreater(runner.stats["graph"], 0)
+                    finally:
+                        runner.invalidate()
 
     def test_bias_free_bfloat16_deep_projection_replays(self):
         xn = self.rs.randint(-7, 8, size=(2, 64, 2048)).astype("float32") / 32

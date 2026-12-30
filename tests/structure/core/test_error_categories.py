@@ -335,7 +335,7 @@ MIGRATED_CUDNN_CONV_FORMAT_COMPARE_USER_BOUNDARIES = {
 # output spatial size is a caller argument (`nn.conv_transpose` passes it
 # through), and a negative one used to reach cuDNN as a descriptor error.
 MIGRATED_CUDNN_CONV_BWD_X_FORMAT_USER_BOUNDARIES = {
-    "backends/cuda/kernels/cudnn/cudnn_conv_backward_x_op.cc": 4,
+    "backends/cuda/kernels/cudnn/cudnn_conv_backward_x_op.cc": 6,
 }
 
 MIGRATED_CUDNN_CONV_BWD_X_FORMAT_COMPARE_USER_BOUNDARIES = {
@@ -345,7 +345,7 @@ MIGRATED_CUDNN_CONV_BWD_X_FORMAT_COMPARE_USER_BOUNDARIES = {
 # 2026-09-11: 3 -> 4. `0f5eab25e` added `USER_CHECK(kh > 0 && kw > 0)`; the
 # kernel size is a caller argument on this op just as it is on the forward.
 MIGRATED_CUDNN_CONV_BWD_W_FORMAT_USER_BOUNDARIES = {
-    "backends/cuda/kernels/cudnn/cudnn_conv_backward_w_op.cc": 4,
+    "backends/cuda/kernels/cudnn/cudnn_conv_backward_w_op.cc": 6,
 }
 
 MIGRATED_CUDNN_CONV_BWD_W_FORMAT_COMPARE_USER_BOUNDARIES = {
@@ -990,55 +990,72 @@ def test_cub_op_user_boundary_migration_is_explicit_and_bounded():
     assert "test_cub_rejects_non_int32_offsets" in arg_reduce_negative
 
 
+_CONV2D_LAYOUT = "src/ops/conv2d_layout.h"
+
+
+def _check_conv2d_constructor(boundaries, first, second, output):
+    # Each constructor still enforces two ranks, one axis comparison and
+    # its own channel/spatial check. The new length guard is additional.
+    [(relative, expected)] = boundaries.items()
+    source = (ROOT / relative).read_text().split("::grad(", 1)[0]
+    layout = (ROOT / _CONV2D_LAYOUT).read_text()
+    assert "USER_CHECK(format.size() == 4)" in layout
+    assert "Not a valid format" in layout
+    assert "index[i] = axis(format.c_str(), logical[i]);" in layout
+    assert source.count(first) == source.count(second) == 1
+    assert source.count(").read(") == 2
+    assert output in source
+    assert source.count("cudnn_check_conv_layout(") == 3
+    assert source.count("->shape.size(),==,4)") == 2
+    axis, _ = layout.split("struct Layout", 1)
+    assert _count_user_check_sites(source) + _count_user_check_sites(axis) == expected
+
+
+def _check_conv2d_format_comparison(boundaries):
+    [(relative, expected)] = boundaries.items()
+    source = (ROOT / relative).read_text()
+    layout = (ROOT / _CONV2D_LAYOUT).read_text()
+    marker = "USER_CHECKop(c,==,format[3])"
+    assert "conv2d::axis(" in source or "conv2d::filter_dims(" in source
+    assert marker in layout
+    assert "USER_CHECK(c==format[3])" not in source + layout
+    assert layout.count(marker) == expected
+
+
 def test_cudnn_conv_format_user_boundary_migration_is_explicit_and_bounded():
-    source = (ROOT / "backends/cuda/kernels/cudnn/cudnn_conv_op.cc").read_text()
-    actual = source.count("USER_CHECK(") + source.count("USER_CHECKop(")
-    assert actual == MIGRATED_CUDNN_CONV_FORMAT_USER_BOUNDARIES[
-        "backends/cuda/kernels/cudnn/cudnn_conv_op.cc"]
-    assert "Not a valid format" in source
+    _check_conv2d_constructor(
+        MIGRATED_CUDNN_CONV_FORMAT_USER_BOUNDARIES,
+        "conv2d::activation(xformat).read(x)", "conv2d::filter(wformat).read(w)",
+        "conv2d::activation(yformat).write(y,",
+    )
 
 
 def test_cudnn_conv_format_compare_is_a_catchable_user_error():
-    source = (ROOT / "backends/cuda/kernels/cudnn/cudnn_conv_op.cc").read_text()
-    marker = "USER_CHECKop(c,==,format[3])"
-    assert marker in source
-    assert "USER_CHECK(c==format[3])" not in source
-    assert source.count(marker) == MIGRATED_CUDNN_CONV_FORMAT_COMPARE_USER_BOUNDARIES[
-        "backends/cuda/kernels/cudnn/cudnn_conv_op.cc"]
+    _check_conv2d_format_comparison(MIGRATED_CUDNN_CONV_FORMAT_COMPARE_USER_BOUNDARIES)
 
 
 def test_cudnn_conv_bwd_x_format_user_boundary_migration_is_explicit_and_bounded():
-    source = (ROOT / "backends/cuda/kernels/cudnn/cudnn_conv_backward_x_op.cc").read_text()
-    actual = source.count("USER_CHECK(") + source.count("USER_CHECKop(")
-    assert actual == MIGRATED_CUDNN_CONV_BWD_X_FORMAT_USER_BOUNDARIES[
-        "backends/cuda/kernels/cudnn/cudnn_conv_backward_x_op.cc"]
-    assert "Not a valid format" in source
+    _check_conv2d_constructor(
+        MIGRATED_CUDNN_CONV_BWD_X_FORMAT_USER_BOUNDARIES,
+        "conv2d::filter(wformat).read(w)", "conv2d::activation(yformat).read(dy)",
+        "conv2d::activation(xformat).write(dx,",
+    )
 
 
 def test_cudnn_conv_bwd_x_format_compare_is_a_catchable_user_error():
-    source = (ROOT / "backends/cuda/kernels/cudnn/cudnn_conv_backward_x_op.cc").read_text()
-    marker = "USER_CHECKop(c,==,format[3])"
-    assert marker in source
-    assert "USER_CHECK(c==format[3])" not in source
-    assert source.count(marker) == MIGRATED_CUDNN_CONV_BWD_X_FORMAT_COMPARE_USER_BOUNDARIES[
-        "backends/cuda/kernels/cudnn/cudnn_conv_backward_x_op.cc"]
+    _check_conv2d_format_comparison(MIGRATED_CUDNN_CONV_BWD_X_FORMAT_COMPARE_USER_BOUNDARIES)
 
 
 def test_cudnn_conv_bwd_w_format_user_boundary_migration_is_explicit_and_bounded():
-    source = (ROOT / "backends/cuda/kernels/cudnn/cudnn_conv_backward_w_op.cc").read_text()
-    actual = source.count("USER_CHECK(") + source.count("USER_CHECKop(")
-    assert actual == MIGRATED_CUDNN_CONV_BWD_W_FORMAT_USER_BOUNDARIES[
-        "backends/cuda/kernels/cudnn/cudnn_conv_backward_w_op.cc"]
-    assert "Not a valid format" in source
+    _check_conv2d_constructor(
+        MIGRATED_CUDNN_CONV_BWD_W_FORMAT_USER_BOUNDARIES,
+        "conv2d::activation(xformat).read(x)", "conv2d::activation(yformat).read(dy)",
+        "conv2d::filter(wformat).write(dw,",
+    )
 
 
 def test_cudnn_conv_bwd_w_format_compare_is_a_catchable_user_error():
-    source = (ROOT / "backends/cuda/kernels/cudnn/cudnn_conv_backward_w_op.cc").read_text()
-    marker = "USER_CHECKop(c,==,format[3])"
-    assert marker in source
-    assert "USER_CHECK(c==format[3])" not in source
-    assert source.count(marker) == MIGRATED_CUDNN_CONV_BWD_W_FORMAT_COMPARE_USER_BOUNDARIES[
-        "backends/cuda/kernels/cudnn/cudnn_conv_backward_w_op.cc"]
+    _check_conv2d_format_comparison(MIGRATED_CUDNN_CONV_BWD_W_FORMAT_COMPARE_USER_BOUNDARIES)
 
 
 def test_backend_internal_assertion_classification_is_explicit():
