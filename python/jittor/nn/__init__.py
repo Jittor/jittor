@@ -26,7 +26,13 @@ from .attention import (
     sequence_lengths,
     varlen_scaled_dot_product_attention,
 )
-from .fused_moe import fused_moe
+from .fused_moe import (
+    fused_moe,
+    moe_align_block_size,
+    moe_shuffle_rows,
+    moe_sum,
+    moe_unpermute,
+)
 from .hadamard import hadamard_transform
 from .paged_attention import paged_attention, reshape_and_cache
 from .serving_ops import (
