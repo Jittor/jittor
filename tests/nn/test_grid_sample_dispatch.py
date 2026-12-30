@@ -102,3 +102,42 @@ def test_bicubic_reflects_singletons_and_rejects_volumes():
     for batch in (0, 1):
         with pytest.raises(jt.JittorValueError, match="only supports 4-D"):
             jt.nn.grid_sample(jt.ones((batch, 1, 2, 3, 4)), jt.zeros((batch, 1, 1, 1, 3)), mode="bicubic")
+
+
+def test_bicubic_grid_sample_large_coordinates_do_not_overflow_int32():
+    """Large finite positive/negative bicubic coordinates must apply border,
+    reflection, and zero padding before narrowing tap indices to int32."""
+    import numpy as np
+    import jittor as jt
+
+    # Width-3 input [0, 0, 1] reproduced Astra's counterexample:
+    # align_corners=True, border padding, float64 x = 2147483646.5 -> source = 2147483647.5 -> 1.0
+    x_np = np.array([[[[0.0, 0.0, 1.0],
+                       [0.0, 0.0, 1.0],
+                       [0.0, 0.0, 1.0]]]], dtype=np.float64)
+    for use_cuda in ([0, 1] if jt.has_cuda else [0]):
+        with jt.flag_scope(use_cuda=use_cuda):
+            x = jt.array(x_np, dtype="float64")
+            for coord_x, expected_border in ((2147483646.5, 1.0), (-2147483649.5, 0.0)):
+                grid = jt.array(np.array([[[[coord_x, 0.0]]]], dtype=np.float64), dtype="float64").start_grad()
+                out_b = jt.nn.grid_sample(x, grid, mode="bicubic", padding_mode="border", align_corners=True)
+                np.testing.assert_allclose(out_b.numpy(), np.full((1, 1, 1, 1), expected_border), rtol=1e-6, atol=1e-6)
+                gx_b = jt.grad(out_b.sum(), grid).numpy()
+                assert np.all(np.isfinite(gx_b)), f"Non-finite border grad: {gx_b}"
+
+                out_z = jt.nn.grid_sample(x, grid, mode="bicubic", padding_mode="zeros", align_corners=True)
+                np.testing.assert_allclose(out_z.numpy(), np.zeros((1, 1, 1, 1)), rtol=1e-6, atol=1e-6)
+                gx_z = jt.grad(out_z.sum(), grid).numpy()
+                assert np.all(np.isfinite(gx_z)), f"Non-finite zeros grad: {gx_z}"
+
+                # Reflection on large positive and negative coordinates must stay in-bounds & finite
+                for ac in (True, False):
+                    out_r = jt.nn.grid_sample(x, grid, mode="bicubic", padding_mode="reflection", align_corners=ac)
+                    assert np.all(np.isfinite(out_r.numpy())), f"Non-finite reflection output: {out_r.numpy()}"
+                    gx_r = jt.grad(out_r.sum(), grid).numpy()
+                    assert np.all(np.isfinite(gx_r)), f"Non-finite reflection grad: {gx_r}"
+
+            # Also verify zeros padding does not wrap 2^32 + 0.5 back into [0, 3)
+            grid_wrap = jt.array(np.array([[[[float((1 << 32) + 0.5), 0.0]]]], dtype=np.float64), dtype="float64")
+            out_zw = jt.nn.grid_sample(x, grid_wrap, mode="bicubic", padding_mode="zeros", align_corners=True)
+            np.testing.assert_allclose(out_zw.numpy(), np.zeros((1, 1, 1, 1)), rtol=1e-6, atol=1e-6)

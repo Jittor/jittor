@@ -320,18 +320,27 @@ def _cubic_taps(coordinate, length, shape, padding_mode, align_corners):
     delta = source - left
     weights = (_bicubic(delta + 1, -0.75, 2), _bicubic(delta, -0.75, 1),
                _bicubic(1 - delta, -0.75, 1), _bicubic(2 - delta, -0.75, 2))
-    base = left.int32()
     taps = []
     for offset, weight in zip((-1, 0, 1, 2), weights):
-        index = base + offset
+        coord = left + float(offset)
         if padding_mode == "border" or (padding_mode == "reflection" and length == 1):
-            index = clip_coordinates(index, length)
+            index = jt.minimum(jt.maximum(coord, 0.0), float(length - 1)).int32()
         elif padding_mode == "reflection":
             # Without corner alignment, both edge pixels repeat at each turn.
+            # Fold in floating point before narrowing to int32 so large finite
+            # positive/negative coordinates never overflow int32 or negation.
             edge = 0 if align_corners else 1
-            period = 2 * (length - 1 + edge)
-            folded = jt.ternary(index < 0, -index - edge, index) % period
-            index = jt.minimum(folded, period - edge - folded)
+            period_i = 2 * (length - 1 + edge)
+            period_f = float(period_i)
+            raw = jt.ternary(coord < 0.0, -coord - float(edge), coord)
+            folded = raw - jt.floor(raw / period_f) * period_f
+            folded_i = jt.minimum(jt.maximum(folded.int32(), 0), period_i - 1)
+            index = jt.minimum(folded_i, period_i - edge - folded_i)
+        else:
+            # zeros padding: map any out-of-range coordinate to -1 before int32
+            # narrowing so huge coordinates cannot wrap back into [0, length).
+            in_range = (coord >= 0.0) & (coord < float(length))
+            index = jt.ternary(in_range, coord, -1.0).int32()
         taps.append((index, weight))
     return taps
 
