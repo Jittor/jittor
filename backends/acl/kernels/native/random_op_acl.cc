@@ -111,6 +111,9 @@ extern "C" void jt_acl_uniform64_launch(void *output, uint64_t count,
             (count - 1) / 256 + 1, std::max(1, acl_ascendc_vector_cores())));
         const auto rng = reserve_acl_random(out->device_id, count);
         launch(out->mem_ptr, count, static_cast<uint64_t>(rng.seed), rng.offset, blocks, aclstream);
+        const auto error = aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+        USER_CHECK(error == ACL_SUCCESS)
+            << "ACL float64 uniform: AscendC kernel launch failed, error" << error;
         acl_ascendc_maybe_sync();
     }
 

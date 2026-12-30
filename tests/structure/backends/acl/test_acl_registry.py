@@ -29,6 +29,12 @@ def test_registry_has_one_tu_owner_and_preserves_typed_query_arguments(tmp_path)
     main.write_text(r'''
 #include "acl_op_registry.h"
 #include <cassert>
+#include <type_traits>
+static_assert(std::is_same<decltype(&aclGetViewShape),
+    aclnnStatus (*)(const aclTensor*, int64_t**, uint64_t*)>::value, "view shape ABI");
+static_assert(std::is_same<decltype(&aclrtPeekAtLastError),
+    aclError (*)(aclrtLastErrLevel)>::value, "launch error ABI");
+static_assert(ACL_RT_THREAD_LEVEL == 0, "thread-local launch errors");
 struct aclTensor {};
 struct aclScalar {};
 struct aclOpExecutor {};

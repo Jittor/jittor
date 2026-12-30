@@ -11,7 +11,7 @@ from jittor._runtime.fallback import forbid_backend_fallbacks
 @pytest.fixture(params=[0, 1], ids=["optimized", "unoptimized"])
 def acl_fp64(request):
     capability.require_accelerator("acl")
-    with jt.flag_scope(use_acl=1, use_cuda=1, auto_convert_64_to_32=0,
+    with jt.flag_scope(use_cuda=1, auto_convert_64_to_32=0,
                        gopt_disable=request.param), forbid_backend_fallbacks():
         yield
 

@@ -11,7 +11,7 @@ from jittor._runtime.fallback import forbid_backend_fallbacks
 @pytest.fixture
 def device():
     capability.require_accelerator("acl")
-    with jt.flag_scope(use_acl=1, use_cuda=1), forbid_backend_fallbacks():
+    with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks():
         index = jt.core.current_device()
         saved = jt.core.rng_state("acl", index)
         try:
