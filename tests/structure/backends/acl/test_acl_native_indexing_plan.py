@@ -45,6 +45,22 @@ void require(bool condition, const char* message) {
 int main() {
     std::string mode;
     std::cin >> mode;
+    if (mode == "operands") {
+        struct Edge {
+            bool control;
+            bool is_control() const { return control; }
+        };
+        const Edge data{false}, wait{true};
+        using Edges = std::vector<Edge>;
+        require(has_operands(Edges{data, wait, wait}, 1), "getitem with two controls");
+        require(has_operands(Edges{data, data, wait}, 2), "gather with control");
+        require(has_operands(Edges{data, data, data, wait}, 3), "scatter with control");
+        require(!has_operands(Edges{data, wait}, 2), "control is not a value");
+        require(!has_operands(Edges{data, wait, data}, 2), "interleaved control");
+        require(!has_operands(Edges{data, data, data}, 2), "extra index");
+        require(!has_operands(Edges{data}, 2), "missing operand");
+        return 0;
+    }
     if (mode == "intervals") {
         Selection selection;
         CopyPlan plan;
@@ -287,3 +303,7 @@ def test_copy_identity_overlap_and_address_overflow(indexing_plan):
                             capture_output=True, text=True, timeout=5)
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip() == "intervals-ok"
+
+
+def test_ordering_edges_are_not_index_operands(indexing_plan):
+    subprocess.run([str(indexing_plan)], input="operands\n", text=True, check=True, timeout=10)

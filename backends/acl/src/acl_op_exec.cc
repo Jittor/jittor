@@ -1379,9 +1379,13 @@ namespace jittor
         INTERNAL_ASSERT(*fn) << "Empty ACL implementation for" << op->name();
         if (out_fn) *out_fn = fn;
         string unsupported;
-        for (auto *input : op->inputs())
+        for (const auto &edge : op->_inputs)
+        {
+            if (edge.is_control()) continue;
+            auto *input = edge.node->var();
             if (!acl_has_dtype(input->dtype()))
                 unsupported = string(op->name()) + " does not support input dtype " + string(input->dtype().to_cstring());
+        }
         for (auto *output : op->outputs())
             if (!acl_has_dtype(output->dtype()))
                 unsupported = string(op->name()) + " does not support output dtype " + string(output->dtype().to_cstring());

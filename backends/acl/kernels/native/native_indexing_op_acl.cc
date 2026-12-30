@@ -158,7 +158,7 @@ bool planned_full_share(const Var* input, const Var* output) {
 string prepare_offsets(Op* op, Var* offsets, bool accumulate,
                        PreparedIndex& prepared, bool check_storage) {
     const int index_slot = accumulate ? 2 : 1;
-    if (op->inputs().size() != index_slot + 1 || op->outputs().size() != 1 ||
+    if (!acl_indexing::has_operands(op->_inputs, index_slot + 1) || op->outputs().size() != 1 ||
         op->input(index_slot) != offsets)
         return "unexpected storage indexing operands";
 
@@ -215,7 +215,8 @@ void execute_offsets(Op* op, Var* offsets, Var* updates = nullptr) {
 string prepare_getitem(GetitemOp* op, PreparedIndex& prepared, bool check_storage = true) {
     if (op->vs.n == 1 && op->vs.slices[0].is_storage_offsets())
         return prepare_offsets(op, op->vs.slices[0].var, false, prepared, check_storage);
-    if (op->inputs().size() != 1 || op->outputs().size() == 0 || op->outputs().size() > 2)
+    if (!acl_indexing::has_operands(op->_inputs, 1) ||
+        op->outputs().size() == 0 || op->outputs().size() > 2)
         return "advanced or invalid getitem arity";
     auto* input = op->input(0);
     auto* output = op->output(0);
@@ -303,7 +304,8 @@ string prepare_setitem(SetitemOp* op, PreparedIndex& prepared, bool check_storag
     if (op->op == ns_add && !op->has_const_val && op->vs.n == 1 &&
         op->vs.slices[0].is_storage_offsets())
         return prepare_offsets(op, op->vs.slices[0].var, true, prepared, check_storage);
-    if (op->inputs().size() != 2 || op->outputs().size() != 1)
+    if (op->has_const_val || !acl_indexing::has_operands(op->_inputs, 2) ||
+        op->outputs().size() != 1)
         return "advanced or invalid setitem arity";
     if (op->op != ns_void && op->op != ns_add)
         return "unsupported native ACL setitem reduction";
