@@ -786,7 +786,7 @@ def test_schema_quoted_default_omitted_args_and_transaction_acquire_interrupt():
         t.join(2.0)
         return acquired[0]
 
-    for target_fn in (tx_mod.InstallTransaction.acquire, tx_mod.InstallTransaction.release):
+    for target_fn in (tx_mod.InstallTransaction.__enter__, tx_mod.InstallTransaction._active_gen, tx_mod.InstallTransaction._active_body):
         line_events = []
         def _record(frame, event, arg, _fn=target_fn):
             if frame.f_code is _fn.__code__ and event == "line":
@@ -829,3 +829,150 @@ def test_schema_quoted_default_omitted_args_and_transaction_acquire_interrupt():
             assert _other_thread_can_lock(), (
                 f"leaked registry lock after {target_fn.__name__} interrupt idx={target_idx}"
             )
+
+def test_aten_rolled_back_generic_allowlist_overload_name_does_not_fallback():
+    """P1: Custom overload using another op's allowlisted name (e.g. add.msg) must not fall back after rollback."""
+    a = torch.tensor([7.0], device="cpu")
+    b = torch.tensor([2.0], device="cpu")
+    with runtime_hook("aten_allowlist_rollback"):
+        lib = torch.library.Library("aten", "FRAGMENT")
+        lib.define("add.msg(Tensor a, Tensor b) -> Tensor")
+        lib.impl("add.msg", lambda a, b: a * b, "CPU")
+        assert float(torch.ops.aten.add.msg(a, b).item()) == 14.0
+        assert torch.ops.aten.add.msg.has_kernel_for_dispatch_key("CPU")
+    release_runtime_hooks("aten_allowlist_rollback")
+    assert not torch.ops.aten.add.msg.has_kernel_for_dispatch_key("CPU")
+    with pytest.raises(NotImplementedError):
+        torch.ops.aten.add.msg(a, b)
+    with pytest.raises(NotImplementedError):
+        torch.ops.aten.add.msg.select_impl((a, b), {})
+    # Standard implemented ATen overloads (e.g. add.out, sub.out, sum.dim_IntList) remain supported
+    assert "out" in torch.ops.aten.add.overloads()
+    assert "out" in torch.ops.aten.sub.overloads()
+    assert "dim_IntList" in torch.ops.aten.sum.overloads()
+    assert torch.ops.aten.add.out.has_kernel_for_dispatch_key("CPU")
+    assert torch.ops.aten.sum.dim_IntList.has_kernel_for_dispatch_key("CPU")
+    assert callable(torch.ops.aten.add.out.select_impl((a, b), {}))
+    assert callable(torch.ops.aten.sum.dim_IntList.select_impl((a,), {}))
+    out_buf = torch.empty_like(a)
+    assert float(torch.ops.aten.add.out(a, b, out=out_buf).item()) == 9.0
+    assert float(out_buf.item()) == 9.0
+    assert float(torch.ops.aten.sub.out(a, b, out=out_buf).item()) == 5.0
+    mat = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device="cpu")
+    assert torch.ops.aten.sum.dim_IntList(mat, [1]).tolist() == [3.0, 7.0]
+
+
+def test_nested_transaction_release_and_active_interrupt_safety():
+    """P1: Interrupted nested release() and active() preserve parent lock/stack and never leave stale entries."""
+    import sys
+    import threading
+    from jittor.compat.transaction import InstallTransaction, current_transaction
+
+    lock = threading.RLock()
+
+    def other_thread_can_acquire():
+        got = []
+        def worker():
+            ok = lock.acquire(blocking=False)
+            got.append(ok)
+            if ok:
+                lock.release()
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+        return got[0]
+
+    def make_tx(name):
+        tx = InstallTransaction(name)
+        tx._lock = lock
+        return tx
+
+    from jittor.compat import transaction as tx_mod
+    tx_file = tx_mod.__file__
+
+    def run_line_injections(fn, targets=None):
+        fn()
+        events = []
+        def counter(frame, event, arg):
+            if (event == "line" and frame.f_code.co_filename == tx_file
+                    and (targets is None or frame.f_code.co_name in targets)):
+                events.append((frame.f_code.co_name, frame.f_lineno))
+            return counter
+        sys.settrace(counter)
+        try:
+            fn()
+        finally:
+            sys.settrace(None)
+        assert events
+        for idx, (fname, lineno) in enumerate(events):
+            seen = [0]
+            def tracer(frame, event, arg):
+                if (event == "line" and frame.f_code.co_filename == tx_file
+                        and (targets is None or frame.f_code.co_name in targets)):
+                    if seen[0] == idx:
+                        seen[0] += 1
+                        sys.settrace(None)
+                        raise KeyboardInterrupt(f"inject {fname}:{lineno}")
+                    seen[0] += 1
+                return tracer
+            sys.settrace(tracer)
+            try:
+                with pytest.raises(KeyboardInterrupt):
+                    fn()
+            finally:
+                sys.settrace(None)
+            assert current_transaction() is None, f"stack leaked at {fname}:{lineno}"
+            assert other_thread_can_acquire(), f"lock leaked at {fname}:{lineno}"
+
+    def nested_active():
+        outer = make_tx("outer")
+        inner = make_tx("inner")
+        with outer.active():
+            try:
+                with inner.active():
+                    assert current_transaction() is inner
+            finally:
+                assert current_transaction() is outer
+                assert not other_thread_can_acquire()
+
+    def nested_ctx():
+        outer = make_tx("outer")
+        inner = make_tx("inner")
+        with outer:
+            try:
+                with inner:
+                    assert current_transaction() is inner
+            finally:
+                assert current_transaction() is outer
+                assert not other_thread_can_acquire()
+
+    def reentrant_ctx():
+        tx = make_tx("reentrant")
+        with tx:
+            try:
+                with tx:
+                    assert current_transaction() is tx
+            finally:
+                assert current_transaction() is tx
+                assert not other_thread_can_acquire()
+
+    def nested_manual():
+        outer = make_tx("outer")
+        inner = make_tx("inner")
+        outer.acquire()
+        try:
+            inner.acquire()
+            try:
+                assert current_transaction() is inner
+            finally:
+                inner.release()
+                assert current_transaction() is outer
+                assert not other_thread_can_acquire()
+        finally:
+            outer.release()
+
+    # Inject at EVERY single transaction.py line event across active(), direct with, and reentrant with!
+    run_line_injections(nested_active, None)
+    run_line_injections(nested_ctx, None)
+    run_line_injections(reentrant_ctx, None)
+    run_line_injections(nested_manual, {"acquire", "_release_once", "_pop_from_stack"})

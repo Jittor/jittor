@@ -2,7 +2,7 @@
 from __future__ import absolute_import
 
 import threading
-from contextlib import contextmanager
+from contextlib import _GeneratorContextManager, contextmanager
 from functools import wraps
 from collections.abc import MutableMapping
 
@@ -158,65 +158,103 @@ class InstallTransaction:
         modules[name] = module
         self.record(modules, name, old, module)
 
-    def _pop_from_stack(self):
+    def _pop_from_stack(self, min_depth=0):
         stack = getattr(_ACTIVE_TRANSACTIONS, "stack", None)
         if stack is not None:
-            for index in range(len(stack) - 1, -1, -1):
+            for index in range(len(stack) - 1, min_depth - 1, -1):
                 if stack[index] is self:
                     stack.pop(index)
                     break
 
     def acquire(self):
-        locked = False
+        locked = []
+        depth = 0
         try:
-            locked = self._lock.acquire()
+            locked.append(self._lock.acquire())
             stack = getattr(_ACTIVE_TRANSACTIONS, "stack", None)
             if stack is None:
                 stack = _ACTIVE_TRANSACTIONS.stack = []
+            depth = len(stack)
             stack.append(self)
             return self
         except BaseException:
             try:
-                self._pop_from_stack()
+                self._pop_from_stack(depth)
             finally:
-                if locked:
+                if locked and locked[0]:
+                    locked.clear()
                     self._lock.release()
             raise
 
-    def release(self):
+    def _release_once(self, unlocked):
         try:
             self._pop_from_stack()
-        except BaseException:
-            self._pop_from_stack()
-            raise
         finally:
-            self._lock.release()
+            if not unlocked:
+                unlocked.append(self._lock.release())
 
-    __enter__ = acquire
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def release(self, _unlocked=None):
+        unlocked = [] if _unlocked is None else _unlocked
         try:
-            self.release()
+            self._release_once(unlocked)
         except BaseException:
             self._pop_from_stack()
-            try:
-                self._lock.release()
-            except RuntimeError:
-                pass
+            if not unlocked:
+                unlocked.append(self._lock.release())
             raise
-        return False
 
-    @contextmanager
-    def active(self):
-        with self._lock:
+    def _active_body(self):
+        stack = getattr(_ACTIVE_TRANSACTIONS, "stack", None)
+        if stack is None:
+            stack = _ACTIVE_TRANSACTIONS.stack = []
+        depth = len(stack)
+        try:
             try:
-                stack = getattr(_ACTIVE_TRANSACTIONS, "stack", None)
-                if stack is None:
-                    stack = _ACTIVE_TRANSACTIONS.stack = []
                 stack.append(self)
                 yield self
             finally:
-                self._pop_from_stack()
+                self._pop_from_stack(depth)
+        except BaseException:
+            self._pop_from_stack(depth)
+            raise
+
+    def _active_gen(self, prev_gen=None, restore_gen=False):
+        locked = []
+        unlocked = []
+        try:
+            try:
+                locked.append(self._lock.acquire())
+                yield from self._active_body()
+            finally:
+                if restore_gen:
+                    self.gen = prev_gen
+                if locked and locked[0] and not unlocked:
+                    unlocked.append(self._lock.release())
+        except BaseException:
+            if restore_gen:
+                self.gen = prev_gen
+            if locked and locked[0] and not unlocked:
+                unlocked.append(self._lock.release())
+            raise
+
+    def __enter__(self):
+        prev = getattr(self, "gen", None)
+        gen = self._active_gen(prev, True)
+        self.gen = gen
+        try:
+            return next(gen)
+        except BaseException:
+            self.gen = prev
+            raise
+
+    # Share stdlib's generator-resuming __exit__ directly so direct `with tx:`
+    # resumes the already-protected _active_gen frame with zero unprotected
+    # transaction.py initialization lines while the registry lock is held.
+    __exit__ = _GeneratorContextManager.__exit__
+
+    @contextmanager
+    def active(self):
+        yield from self._active_gen()
 
     def rollback(self):
         if self.state == "committed":

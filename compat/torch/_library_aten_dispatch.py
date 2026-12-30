@@ -1,0 +1,503 @@
+"""ATen eager fallback dispatch and proxy classes for torch.library."""
+import jittor as jt
+
+from ._library_dispatch import (
+    _argument_residency,
+    _call_with_registered_autograd,
+    _device_type_to_dispatch_key,
+    _dispatch_order,
+    _library_state,
+)
+
+_ATEN_SPECIAL_OPS = frozenset((
+    "linear", "conv1d", "conv2d", "conv3d",
+    "conv_transpose1d", "conv_transpose2d", "conv_transpose3d",
+    "convolution", "embedding", "slice", "select", "index", "alias",
+    "_to_copy", "to", "detach", "clone", "contiguous", "copy_",
+    "view", "_unsafe_view", "reshape", "t", "transpose",
+    "is_pinned", "_pin_memory",
+    "_convert_weight_to_int4pack", "_weight_int4pack_mm",
+    "_convert_weight_to_int4pack_for_cpu", "_weight_int4pack_mm_for_cpu",
+    "_weight_int4pack_mm_with_scales_and_zeros",
+))
+_ATEN_EAGER_DISPATCH_KEYS = frozenset((
+    "CPU", "CUDA", "PrivateUse1", "AutogradPrivateUse1",
+    "CompositeExplicitAutograd", "CompositeImplicitAutograd", "Autograd",
+))
+
+
+def _resolve_aten_function(name):
+    torch_module = _library_state()["torch_module"]
+    fn = getattr(torch_module, name, None)
+    return fn if callable(fn) else None
+
+
+_ATEN_FUNCTIONAL_OPS = frozenset((
+    "linear", "conv1d", "conv2d", "conv3d",
+    "conv_transpose1d", "conv_transpose2d", "conv_transpose3d",
+    "embedding",
+))
+_ATEN_CONV_NAMES = (
+    "conv1d", "conv2d", "conv3d",
+    "conv_transpose1d", "conv_transpose2d", "conv_transpose3d",
+)
+_ATEN_INT4_MM_OPS = frozenset((
+    "_weight_int4pack_mm",
+    "_weight_int4pack_mm_for_cpu",
+    "_weight_int4pack_mm_with_scales_and_zeros",
+))
+_ATEN_SPECIAL_METHOD_MAP = {
+    "alias": "view",
+    "_to_copy": "to",
+    "to": "to",
+    "detach": "detach",
+    "clone": "clone",
+    "contiguous": "contiguous",
+    "copy_": "copy_",
+    "view": "reshape",
+    "_unsafe_view": "reshape",
+    "reshape": "reshape",
+    "t": "t",
+    "transpose": "transpose",
+    "is_pinned": "is_pinned",
+    "_pin_memory": "pin_memory",
+    "slice": "__getitem__",
+    "index": "__getitem__",
+}
+
+
+def _resolve_aten_eager_locked(torch_module, name):
+    if name in _ATEN_SPECIAL_OPS:
+        fn = None
+        if name == "select":
+            fn = getattr(torch_module, "select", None)
+            if not callable(fn):
+                return None
+        elif name in _ATEN_FUNCTIONAL_OPS:
+            f_mod = getattr(getattr(torch_module, "nn", None), "functional", None)
+            fn = getattr(f_mod, name, None) if f_mod is not None else None
+            if not callable(fn):
+                return None
+        elif name == "convolution":
+            f_mod = getattr(getattr(torch_module, "nn", None), "functional", None)
+            if f_mod is None:
+                return None
+            fn = {k: getattr(f_mod, k, None) for k in _ATEN_CONV_NAMES}
+            if not any(callable(v) for v in fn.values()):
+                return None
+        elif name in _ATEN_INT4_MM_OPS:
+            fn = getattr(torch_module, "matmul", None)
+            if not callable(fn):
+                return None
+        elif name in _ATEN_SPECIAL_METHOD_MAP:
+            meth_name = _ATEN_SPECIAL_METHOD_MAP[name]
+            tensor_cls = getattr(torch_module, "Tensor", None)
+            meth = getattr(tensor_cls, meth_name, None) if tensor_cls is not None else None
+            fn = (tensor_cls, meth, getattr(jt.Var, meth_name, None))
+        return ("special", torch_module, fn)
+    fn = getattr(torch_module, name, None)
+    if callable(fn):
+        return ("func", torch_module, fn)
+    if not name.startswith("_"):
+        tensor_cls = getattr(torch_module, "Tensor", None)
+        meth = getattr(tensor_cls, name, None) if tensor_cls is not None else None
+        if callable(meth):
+            return ("method", torch_module, (tensor_cls, meth, getattr(jt.Var, name, None)))
+    return None
+
+
+def _aten_autograd_forward(aten_eager_call, eager_kind, torch_mod, op_name, fn_cap):
+    if eager_kind == "func" and callable(fn_cap):
+        return fn_cap
+    if eager_kind == "special":
+        if op_name in _ATEN_CONV_NAMES and callable(fn_cap):
+            return fn_cap
+        if op_name == "select":
+            def _select(input, dim, index):
+                return aten_eager_call(torch_mod, op_name, fn_cap, (input, dim, index), {})
+            return _select
+        if op_name == "linear":
+            def _linear(input, weight, bias=None):
+                return aten_eager_call(torch_mod, op_name, fn_cap, (input, weight, bias), {})
+            return _linear
+        if op_name == "embedding":
+            def _embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=False):
+                return aten_eager_call(
+                    torch_mod, op_name, fn_cap,
+                    (weight, indices, padding_idx, scale_grad_by_freq, sparse), {},
+                )
+            return _embedding
+        if op_name == "convolution":
+            def _convolution(input, weight, bias=None, stride=1, padding=0,
+                             dilation=1, transposed=False, output_padding=0, groups=1):
+                return aten_eager_call(
+                    torch_mod, op_name, fn_cap,
+                    (input, weight, bias, stride, padding, dilation, transposed, output_padding, groups), {},
+                )
+            return _convolution
+        if op_name == "slice":
+            def _slice(self, dim=0, start=0, end=None, step=1):
+                return aten_eager_call(torch_mod, op_name, fn_cap, (self, dim, start, end, step), {})
+            return _slice
+        if op_name == "transpose":
+            def _transpose(self, dim0, dim1):
+                return aten_eager_call(torch_mod, op_name, fn_cap, (self, dim0, dim1), {})
+            return _transpose
+    return lambda *a, **kw: aten_eager_call(torch_mod, op_name, fn_cap, a, kw)
+
+
+def _lookup_aten_registered(ns, name, overload):
+    ops = object.__getattribute__(ns, "_ops")
+    full = "%s.%s" % (name, overload)
+    if full in ops:
+        return ops[full]
+    if overload == "default" and name in ops:
+        return ops[name]
+    return None
+
+
+# Operator-specific eager overload allowlist shared by invocation, selection,
+# dispatch-key introspection, and overloads(). Unlisted operators expose only
+# their "default" eager overload so rolled-back custom overloads (such as
+# aten::add.msg) never silently fall back to the base eager kernel.
+_ATEN_BINARY_OVERLOADS = ("default", "Tensor", "Scalar", "out", "Tensor_out", "Scalar_out")
+_ATEN_UNARY_OUT_OVERLOADS = ("default", "out")
+_ATEN_REDUCE_DIM_OVERLOADS = ("default", "dim_IntList", "dim", "dim_int", "out", "IntList_out", "dim_out")
+_ATEN_EAGER_OVERLOADS = {
+    "_assert_async": ("default", "msg"),
+    "slice": ("Tensor", "default"),
+    "select": ("int", "Dimname", "default"),
+    "transpose": ("int", "Dimname", "default"),
+    "index": ("Tensor", "default"),
+    "to": ("dtype_layout", "dtype", "device", "other", "default"),
+    "view": ("default", "dtype"),
+    "div": _ATEN_BINARY_OVERLOADS + ("Tensor_mode", "Scalar_mode", "Tensor_mode_out", "Scalar_mode_out"),
+    "clamp": ("default", "Tensor", "out", "Tensor_out"),
+    "where": ("self", "default", "ScalarSelf", "ScalarOther", "Scalar"),
+    "squeeze": ("default", "dim", "dims"),
+    "split": ("Tensor", "sizes", "default"),
+    "fill": ("Scalar", "Tensor", "default"),
+    "masked_fill": ("Scalar", "Tensor", "default"),
+    "scatter": ("src", "value", "reduce", "value_reduce", "default"),
+    "arange": ("default", "start", "start_step", "out", "start_out"),
+    "zeros": ("default", "names", "out"),
+    "ones": ("default", "names", "out"),
+    "empty": ("default", "names", "memory_format", "out"),
+    "full": ("default", "names", "out"),
+    "norm": ("ScalarOpt_dim", "ScalarOpt_dtype", "ScalarOpt_dim_dtype", "Scalar", "default", "out"),
+    "var": ("default", "dim", "correction", "out", "correction_out"),
+    "std": ("default", "dim", "correction", "out", "correction_out"),
+    "max": ("default", "dim", "dim_max", "other", "out"),
+    "min": ("default", "dim", "dim_min", "other", "out"),
+    "softmax": ("int", "Dimname", "default"),
+    "log_softmax": ("int", "Dimname", "default"),
+    "cat": _ATEN_UNARY_OUT_OVERLOADS,
+    "stack": _ATEN_UNARY_OUT_OVERLOADS,
+    "mm": _ATEN_UNARY_OUT_OVERLOADS,
+    "bmm": _ATEN_UNARY_OUT_OVERLOADS,
+    "matmul": _ATEN_UNARY_OUT_OVERLOADS,
+    "addmm": _ATEN_UNARY_OUT_OVERLOADS,
+    "baddbmm": _ATEN_UNARY_OUT_OVERLOADS,
+    "mv": _ATEN_UNARY_OUT_OVERLOADS,
+    "dot": _ATEN_UNARY_OUT_OVERLOADS,
+    "lerp": ("Scalar", "Tensor", "Scalar_out", "Tensor_out", "default", "out"),
+    "addcmul": _ATEN_UNARY_OUT_OVERLOADS,
+    "addcdiv": _ATEN_UNARY_OUT_OVERLOADS,
+    "sort": ("default", "stable", "values", "values_stable"),
+    "topk": ("default", "values"),
+}
+for _op in (
+    "add", "sub", "mul", "pow", "remainder", "fmod", "atan2", "maximum", "minimum",
+    "eq", "ne", "lt", "le", "gt", "ge", "bitwise_and", "bitwise_or", "bitwise_xor",
+    "logical_and", "logical_or", "logical_xor", "floor_divide", "true_divide",
+):
+    _ATEN_EAGER_OVERLOADS[_op] = _ATEN_BINARY_OVERLOADS
+for _op in (
+    "sum", "mean", "prod", "amax", "amin", "argmax", "argmin", "any", "all",
+    "cumsum", "cumprod", "logsumexp", "nansum", "nanmean",
+):
+    _ATEN_EAGER_OVERLOADS[_op] = _ATEN_REDUCE_DIM_OVERLOADS
+for _op in (
+    "abs", "neg", "exp", "exp2", "expm1", "log", "log2", "log10", "log1p",
+    "sqrt", "rsqrt", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh",
+    "tanh", "sigmoid", "relu", "gelu", "silu", "floor", "ceil", "round", "trunc",
+    "sign", "reciprocal", "square", "isnan", "isinf", "isfinite", "logical_not",
+    "bitwise_not", "erf", "erfc",
+):
+    _ATEN_EAGER_OVERLOADS[_op] = _ATEN_UNARY_OUT_OVERLOADS
+
+
+def _aten_eager_overloads_locked(name):
+    torch_module = _library_state()["torch_module"]
+    if _resolve_aten_eager_locked(torch_module, name) is None:
+        return []
+    return list(_ATEN_EAGER_OVERLOADS.get(name, ("default",)))
+
+
+def _is_aten_eager_overload(name, overload):
+    return overload in _ATEN_EAGER_OVERLOADS.get(name, ("default",))
+
+
+def _resolve_aten_eager_overload_locked(torch_module, name, overload):
+    if not _is_aten_eager_overload(name, overload):
+        return None
+    return _resolve_aten_eager_locked(torch_module, name)
+
+
+def _snapshot_aten_call(ns, name, overload, args, kwargs):
+    reg = _lookup_aten_registered(ns, name, overload)
+    if reg is not None and reg._implementations:
+        selected = reg._select_impl_optional_locked(args, kwargs)
+        if selected is not None:
+            return ("reg", reg, selected, reg._backward, reg._setup_context, reg._schema, None)
+    torch_module = _library_state()["torch_module"]
+    eager = _resolve_aten_eager_overload_locked(torch_module, name, overload)
+    if eager is None:
+        if reg is not None:
+            fn, bwd, setup, schema = reg._snapshot_call_locked(args, kwargs)
+            return ("reg", reg, fn, bwd, setup, schema, None)
+        if not _is_aten_eager_overload(name, overload):
+            raise NotImplementedError(
+                "operator aten::%s.%s has no kernel" % (name, overload)
+            )
+        return ("eager", None, None, None, None, None, ("none", torch_module, name, None))
+    bwd = reg._backward if reg is not None else None
+    setup = reg._setup_context if reg is not None else None
+    schema = reg._schema if reg is not None else None
+    return ("eager", reg, eager[2], bwd, setup, schema, (eager[0], torch_module, name, eager[2]))
+
+
+def _select_aten_impl(ns, name, overload, args, kwargs):
+    from .aten_eager import aten_eager_call
+    reg = _lookup_aten_registered(ns, name, overload)
+    if reg is not None and reg._implementations:
+        selected = reg._select_impl_optional_locked(args, kwargs)
+        if selected is not None:
+            return selected
+    torch_module = _library_state()["torch_module"]
+    eager = _resolve_aten_eager_overload_locked(torch_module, name, overload)
+    if eager is None:
+        if reg is not None:
+            return reg._select_impl_locked(args, kwargs)
+        raise NotImplementedError(
+            "operator aten::%s.%s has no kernel" % (name, overload)
+        )
+    if eager[0] == "func":
+        return eager[2]
+    fn_cap = eager[2]
+    return _aten_autograd_forward(aten_eager_call, eager[0], torch_module, name, fn_cap)
+
+
+def _aten_has_kernel_locked(ns, name, overload, k):
+    key = _device_type_to_dispatch_key(str(k.name if hasattr(k, "name") else k))
+    reg = _lookup_aten_registered(ns, name, overload)
+    if reg is not None and key in reg._implementations:
+        return True
+    torch_module = _library_state()["torch_module"]
+    if _resolve_aten_eager_overload_locked(torch_module, name, overload) is None:
+        return False
+    return key in _ATEN_EAGER_DISPATCH_KEYS
+
+
+class _AtenOpOverloadProxy:
+    """Cached overload identity for ``torch.ops.aten.<name>.<overload>``."""
+
+    def __init__(self, name, overload, function=None, packet=None):
+        object.__setattr__(self, "_name", name)
+        object.__setattr__(self, "_overload", overload)
+        object.__setattr__(self, "_function", function)
+        object.__setattr__(self, "_packet", packet)
+        object.__setattr__(self, "__name__", "%s.%s" % (name, overload))
+        object.__setattr__(self, "__qualname__", "aten.%s.%s" % (name, overload))
+        object.__setattr__(self, "__module__", "torch.ops.aten")
+
+    def _ns_and_lock(self):
+        packet = object.__getattribute__(self, "_packet")
+        if packet is None:
+            return None, None
+        return (
+            object.__getattribute__(packet, "_namespace_obj"),
+            object.__getattribute__(packet, "_lock"),
+        )
+
+    def _registered_op(self):
+        ns, lock = object.__getattribute__(self, "_ns_and_lock")()
+        if ns is None or lock is None:
+            return None
+        from ..transaction import _call_locked
+        return _call_locked(
+            lock,
+            _lookup_aten_registered,
+            ns,
+            object.__getattribute__(self, "_name"),
+            object.__getattribute__(self, "_overload"),
+        )
+
+    @property
+    def overloadpacket(self):
+        packet = object.__getattribute__(self, "_packet")
+        if packet is not None:
+            ns = object.__getattribute__(packet, "_namespace_obj")
+            if ns is not None:
+                return getattr(ns, object.__getattribute__(self, "_name"))
+        return packet
+
+    def __call__(self, *args, **kwargs):
+        from .wrapper_subclass import dispatch_torch_dispatch
+        from .aten_eager import aten_eager_call
+        handled, result = dispatch_torch_dispatch(self, args, kwargs)
+        if handled:
+            return result
+        name = object.__getattribute__(self, "_name")
+        overload = object.__getattribute__(self, "_overload")
+        ns, lock = object.__getattribute__(self, "_ns_and_lock")()
+        if ns is not None and lock is not None:
+            from ..transaction import _call_locked
+            kind, reg, fn, backward, setup_context, schema, extra = _call_locked(
+                lock, _snapshot_aten_call, ns, name, overload, args, kwargs
+            )
+            if kind == "reg":
+                if backward is None:
+                    return fn(*args, **kwargs)
+                return _call_with_registered_autograd(
+                    reg, fn, args, kwargs,
+                    backward=backward, setup_context=setup_context, schema=schema,
+                )
+            eager_kind, torch_mod, op_name, fn_cap = extra
+            if backward is None:
+                return aten_eager_call(torch_mod, op_name, fn_cap, args, kwargs)
+            fwd = _aten_autograd_forward(
+                aten_eager_call, eager_kind, torch_mod, op_name, fn_cap
+            )
+            return _call_with_registered_autograd(
+                reg, fwd, args, kwargs,
+                backward=backward, setup_context=setup_context, schema=schema,
+            )
+        return aten_eager_call(
+            _library_state()["torch_module"],
+            name,
+            _resolve_aten_function(name),
+            args,
+            kwargs,
+        )
+
+    def select_impl(self, args=(), kwargs=None):
+        name = object.__getattribute__(self, "_name")
+        overload = object.__getattribute__(self, "_overload")
+        ns, lock = object.__getattribute__(self, "_ns_and_lock")()
+        if ns is not None and lock is not None:
+            from ..transaction import _call_locked
+            return _call_locked(
+                lock, _select_aten_impl, ns, name, overload, args, kwargs
+            )
+        if not _is_aten_eager_overload(name, overload):
+            raise NotImplementedError(
+                "operator aten::%s.%s has no kernel" % (name, overload)
+            )
+        fn = _resolve_aten_function(name)
+        if fn is None:
+            raise NotImplementedError(
+                "operator aten::%s.%s has no kernel" % (name, overload)
+            )
+        return fn
+
+    @property
+    def namespace(self):
+        return "aten"
+
+    @property
+    def tags(self):
+        reg = object.__getattribute__(self, "_registered_op")()
+        return reg.tags if reg is not None else ()
+
+    def has_kernel_for_dispatch_key(self, k):
+        name = object.__getattribute__(self, "_name")
+        overload = object.__getattribute__(self, "_overload")
+        ns, lock = object.__getattribute__(self, "_ns_and_lock")()
+        if ns is not None and lock is not None:
+            from ..transaction import _call_locked
+            return _call_locked(lock, _aten_has_kernel_locked, ns, name, overload, k)
+        if not _is_aten_eager_overload(name, overload) or _resolve_aten_function(name) is None:
+            return False
+        key = str(k.name if hasattr(k, "name") else k)
+        return _device_type_to_dispatch_key(key) in _ATEN_EAGER_DISPATCH_KEYS
+
+    def __repr__(self):
+        return "torch.ops.aten.%s.%s" % (
+            object.__getattribute__(self, "_name"),
+            object.__getattribute__(self, "_overload"),
+        )
+
+
+class _AtenOpProxy:
+    """A cached ``torch.ops.aten.<name>`` packet with stable overload proxies.
+
+    Libraries reference aten overloads (``aten.linear.default``,
+    ``aten.slice.Tensor``) as dictionary keys in subclass ``__torch_dispatch__``
+    tables and invoke them directly on inner tensors. Caching both packets and
+    per-overload proxies guarantees stable object identity, distinct hashes,
+    and consistent ``__torch_dispatch__`` routing across dynamic registrations.
+    """
+
+    def __init__(self, name, function=None, namespace_obj=None, lock=None):
+        object.__setattr__(self, "_name", name)
+        object.__setattr__(self, "_function", function)
+        object.__setattr__(self, "_overloads", {})
+        object.__setattr__(self, "_namespace_obj", namespace_obj)
+        object.__setattr__(self, "_lock", lock)
+        object.__setattr__(self, "__name__", str(name))
+        object.__setattr__(self, "__qualname__", "aten.%s" % name)
+        object.__setattr__(self, "__module__", "torch.ops.aten")
+
+    def __call__(self, *args, **kwargs):
+        return self.__getattr__("default")(*args, **kwargs)
+
+    def overloads(self):
+        """Return eager and registered overload names without executing the operator.
+
+        The proxy cache also contains names probed by dispatch tables. Such
+        lookups do not register kernels or extend the operator schema.
+        """
+        base = object.__getattribute__(self, "_name")
+        ns = object.__getattribute__(self, "_namespace_obj")
+        lock = object.__getattribute__(self, "_lock")
+        if ns is not None and lock is not None:
+            from ..transaction import _call_locked
+            def _collect():
+                names = list(_aten_eager_overloads_locked(base))
+                prefix = base + "."
+                reg = sorted(
+                    "default" if k == base else k[len(prefix):]
+                    for k in object.__getattribute__(ns, "_ops")
+                    if k == base or k.startswith(prefix)
+                )
+                for item in reg:
+                    if item not in names:
+                        names.append(item)
+                return names
+            return _call_locked(lock, _collect)
+        return list(_aten_eager_overloads_locked(base))
+
+    def __getattr__(self, overload):
+        if overload.startswith("__") and overload.endswith("__"):
+            raise AttributeError(overload)
+        overloads = object.__getattribute__(self, "_overloads")
+        proxy = overloads.get(overload)
+        if proxy is not None:
+            return proxy
+        name = object.__getattribute__(self, "_name")
+        lock = object.__getattribute__(self, "_lock")
+        if lock is not None:
+            from ..transaction import _call_locked
+            return _call_locked(
+                lock,
+                lambda: overloads.setdefault(
+                    overload, _AtenOpOverloadProxy(name, overload, None, self)
+                ),
+            )
+        return overloads.setdefault(
+            overload, _AtenOpOverloadProxy(name, overload, None, self)
+        )
+
+    def __repr__(self):
+        return "torch.ops.aten.%s" % object.__getattribute__(self, "_name")
