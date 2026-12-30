@@ -56,3 +56,21 @@ def test_later_alias_respects_deduplication_and_prefix(api):
     suffix = ".weight" if api == "named_parameters" else ".scale"
     assert [name for name, _ in both] == ["m.0" + suffix, "m.1" + suffix]
     assert both[0][1] is both[1][1]
+
+
+def test_modules_delegates_to_the_replacement_and_deduplicates_its_children():
+    shared, extra = torch.nn.ReLU(), torch.nn.ReLU()
+
+    class Replacement(torch.nn.Module):
+        def named_modules(self):
+            yield "", self
+            yield "shared", shared
+            yield "extra", extra
+
+    root = torch.nn.Sequential(shared, torch.nn.Module())
+    walk = root.modules()
+    assert next(walk) is root
+    assert next(walk) is shared
+    replacement = Replacement()
+    root[1] = replacement
+    assert list(walk) == [replacement, extra]

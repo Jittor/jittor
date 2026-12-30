@@ -592,20 +592,24 @@ def _named_modules(self, memo=None, prefix="", remove_duplicate=True):
                 name, mod = "", item
             yield (prefix + ("." if prefix and name else "") + name, mod)
         return
-    todo = [(prefix, self, True)]
+    # Retain only the parent and slot for pending siblings. A paused
+    # iterator may resume after an assignment or a Sequential reindex.
+    leave = object()
+    todo = [(prefix, None, None)]
     ancestors = set()
     walk_children = _WALK_CHILDREN
     while todo:
-        cur_prefix, current, is_root_step = todo.pop()
-        if is_root_step is None:
-            ancestors.remove(id(current))
+        cur_prefix, parent, key = todo.pop()
+        if key is leave:
+            ancestors.remove(id(parent))
             continue
+        current = self if parent is None else parent._modules.get(key)
         if not isinstance(current, jt.Module):
             continue
         cid = id(current)
         if cid in ancestors:
             continue
-        if not is_root_step and _has_custom_named_modules(current):
+        if parent is not None and _has_custom_named_modules(current):
             yield from _delegate_custom_named_modules(
                 current, seen, cur_prefix, remove_duplicate
             )
@@ -626,13 +630,13 @@ def _named_modules(self, memo=None, prefix="", remove_duplicate=True):
                 yield (sub_prefix, mod)
             continue
         yield (cur_prefix, current)
-        child_pairs = children_fn(current)
-        if child_pairs:
+        keys = [key for key, _ in children_fn(current)]
+        if keys:
             dot = cur_prefix + "." if cur_prefix else ""
             ancestors.add(cid)
-            todo.append(("", current, None))
-            for key, child in reversed(child_pairs):
-                todo.append((dot + str(key), child, False))
+            todo.append(("", current, leave))
+            for key in reversed(keys):
+                todo.append((dot + str(key), current, key))
 
 
 # torch's Module.load_state_dict(state, strict=True, assign=False) accepts a
