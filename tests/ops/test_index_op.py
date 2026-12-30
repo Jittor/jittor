@@ -17,6 +17,24 @@ class TestIndexOp(unittest.TestCase):
         c = a+b
         assert (c.data==[[0,1],[1,2]]).all(), c.data
 
+    def test_native_integer_range_and_fused_offsets(self):
+        # Exercise the underlying C++ entry used by stride and sort graphs.
+        # The Python index wrapper has a separate accelerator implementation.
+        for dtype in ("int32", "int64"):
+            for n in (1, 3, 263):
+                for fused in (False, True):
+                    with self.subTest(dtype=dtype, length=n, fused=fused):
+                        x = jt.ops.index([n], 0, dtype)
+                        expected = np.arange(n, dtype=dtype)
+                        if fused:
+                            x = x * 3 + 1
+                            expected = expected * 3 + 1
+                        self.assertEqual(str(x.dtype), dtype)
+                        if jt.flags.use_cuda:
+                            x.sync()
+                            self.assertEqual(x.location(), "device")
+                        np.testing.assert_array_equal(x.numpy(), expected)
+
     def test_multioutput(self):
         a,b = jt.index([2,2])
         jt.sync([a,b])

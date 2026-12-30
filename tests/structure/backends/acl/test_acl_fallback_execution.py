@@ -184,7 +184,13 @@ int main() {
 
 
 def test_runner_adapter_keeps_descriptor_lifecycle_for_direct_and_registered_calls(tmp_path):
-    runner = _declaration(SOURCE.read_text(encoding="utf-8"),
+    header = "aclops/acl_execution_runner.h"
+    for owner in (SOURCE, PLANNER):
+        text = owner.read_text(encoding="utf-8")
+        assert f'#include "{header}"' in text
+        assert "class AclExecutionRunner" not in text
+        assert "class AclResolvedRunner" not in text
+    runner = _declaration((ROOT / "backends/acl/include" / header).read_text(encoding="utf-8"),
                           "template<class Runner, bool UsesRegistry = true>", ";")
     harness = r'''
 #include <cassert>
@@ -199,8 +205,9 @@ struct Check {
 };
 #define INTERNAL_ASSERT(value) Check{bool(value)}
 using aclTensor = int;
-const std::map<std::string, int>& acl_op_registry() {
-    static const std::map<std::string, int> entries{{"registered", 1}};
+using AclOpRegistry = std::map<std::string, int>;
+const AclOpRegistry& acl_op_registry() {
+    static const AclOpRegistry entries{{"registered", 1}};
     return entries;
 }
 int drains = 0, destroys = 0, setups = 0, executes = 0, aclstream = 0;
@@ -217,13 +224,17 @@ struct Runner {
         if (failure == 1) throw failure;
     }
     void setupOutputDesc() { ++setups; outputTensors.push_back(&output); }
-    void executeOp(std::map<std::string, int>::const_iterator& entry) {
+    void executeOp(AclOpRegistry::const_iterator& entry) {
         ++executes;
         assert((entry == acl_op_registry().end()) == (name == "direct"));
         if (failure == 2) throw failure;
     }
     void cleanupDesc() {
-        for (auto* value : inputTensors) aclDestroyTensor(value);
+        for (auto*& value : inputTensors) {
+            aclDestroyTensor(value);
+            value = nullptr;
+        }
+        if (failure == 3) throw failure;
         for (auto* value : outputTensors) aclDestroyTensor(value);
     }
 };
@@ -237,6 +248,22 @@ int main() {
         catch (int value) { assert(value == failure); }
     }
     assert(setups == 7 && executes == 3 && destroys == 7 && drains == 2);
+    // A failure while recycling outputs must leave recycled inputs alone.
+    try { AclExecutionRunner<Runner>("registered", 3).run(); assert(false); }
+    catch (int value) { assert(value == 3); }
+    assert(setups == 9 && executes == 4 && destroys == 9 && drains == 3);
+    try { AclExecutionRunner<Runner>("missing", 0).run(); assert(false); }
+    catch (const std::logic_error&) {}
+    assert(setups == 9 && executes == 4 && destroys == 9 && drains == 3);
+
+    // A second lookup by name would fail. Both calls must use the entry
+    // supplied by preflight, including the case where cleanup itself fails.
+    auto selected = acl_op_registry().find("registered");
+    AclExecutionRunner<Runner>("resolved", 0).run_entry(selected);
+    assert(setups == 11 && executes == 5 && destroys == 11 && drains == 3);
+    try { AclExecutionRunner<Runner>("resolved", 3).run_entry(selected); assert(false); }
+    catch (int value) { assert(value == 3); }
+    assert(setups == 13 && executes == 6 && destroys == 13 && drains == 4);
 }
 '''
     result = _compile_and_run(tmp_path, "runner", harness.replace("ADAPTER", runner))
