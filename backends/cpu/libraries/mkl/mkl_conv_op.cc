@@ -13,35 +13,13 @@
 #include "mkl_conv_op.h"
 #include "ops/op_register.h"
 
+#include "ops/conv2d_layout.h"
+
 using namespace std;
 
 namespace jittor {
 
-static inline int findc(const string& format, const char& c) {
-    auto position = format.find(c);
-    USER_CHECK(format.size() == 4 && position != string::npos) << "Not a valid format" << format;
-    return int(position);
-}
-
-static inline void get_shape(Var* x, const char* f, const string& format, int& a, int& b, int &c, int& d) {
-    auto& shape = x->shape;
-    a = shape[findc(format, f[0])];
-    b = shape[findc(format, f[1])];
-    c = shape[findc(format, f[2])];
-    d = shape[findc(format, f[3])];
-}
-
 #ifndef JIT
-
-static inline void set_shape(Var* x, const char* f, const string& format, int a, int b, int c, int d) {
-    int64 shape[4];
-    shape[findc(format, f[0])] = a;
-    shape[findc(format, f[1])] = b;
-    shape[findc(format, f[2])] = c;
-    shape[findc(format, f[3])] = d;
-    x->set_shape(NanoVector(
-        shape[0], shape[1], shape[2], shape[3]));
-}
 
 MklConvOp::MklConvOp(Var* x, Var* w, int strideh, int stridew, int paddingh, int paddingw, int dilationh, int dilationw, int groups, string xformat, string wformat, string yformat)
     : x(x), w(w), strideh(strideh), stridew(stridew), paddingh(paddingh), paddingw(paddingw), dilationh(dilationh), dilationw(dilationw), groups(groups),
@@ -59,39 +37,30 @@ MklConvOp::MklConvOp(Var* x, Var* w, int strideh, int stridew, int paddingh, int
 }
 
 void MklConvOp::infer_shape() {
-    USER_CHECKop(x->shape.size(),==,4);
-    USER_CHECKop(w->shape.size(),==,4);
-    int xn, xc, xh, xw, wh, ww, wci, wco, yn, yc, yh, yw;
-    get_shape(x, "abcd", xformat, xn, xc, xh, xw);
-    get_shape(w, "oihw", wformat, wco, wci, wh, ww);
-    USER_CHECKop(wci * groups,==,xc);
-    USER_CHECK(wco % groups == 0 && wh > 0 && ww > 0) << "oneDNN invalid grouped channels or kernel shape";
-    yn = xn, yc = wco;
-    yh = (xh+paddingh*2-wh*dilationh+dilationh-1)/strideh+1;
-    yw = (xw+paddingw*2-ww*dilationw+dilationw-1)/stridew+1;
-    USER_CHECK(xh+paddingh*2 >= (wh-1)*dilationh+1 && xw+paddingw*2 >= (ww-1)*dilationw+1)
+    const auto input = conv2d::activation(xformat).read(x);
+    const auto weight = conv2d::filter(wformat).read(w);
+    USER_CHECKop(weight[1] * groups, ==, input[1]);
+    USER_CHECK(weight[0] % groups == 0 && weight[2] > 0 && weight[3] > 0)
+        << "oneDNN invalid grouped channels or kernel shape";
+    USER_CHECK(input[2] + 2LL * paddingh >= (weight[2] - 1) * dilationh + 1 &&
+               input[3] + 2LL * paddingw >= (weight[3] - 1) * dilationw + 1)
         << "oneDNN convolution kernel exceeds padded input";
-    set_shape(y, "abcd", yformat, yn, yc, yh, yw);
+    const auto height = conv2d::output_size(input[2], weight[2], strideh, paddingh, dilationh);
+    const auto width = conv2d::output_size(input[3], weight[3], stridew, paddingw, dilationw);
+    conv2d::activation(yformat).write(y, {input[0], weight[0], height, width});
 }
 
 static auto make_backwardx = op_constructor<VarPtr, Var*, Var*, int, int, int, int, int, int, int, int, int, string, string, string>("mkl_conv_backward_x");
 static auto make_backwardw = op_constructor<VarPtr, Var*, Var*, int, int, int, int, int, int, int, int, int, string, string, string>("mkl_conv_backward_w");
 
 VarPtr MklConvOp::grad(Var* out, Var* dout, Var* v, int v_index) {
-    // Same shape as CudnnConvOp::grad, down to reading the spatial sizes
-    // through the layout strings rather than assuming NCHW positions -- the
-    // backward ops need the *input's* h/w, which only the format tells you.
-    // This op carried no gradient at all while it was reachable solely as a
-    // relay inside a fused op, where autograd runs on the meta-op subgraph the
-    // relay stands in for.
-    int xn, xc, xh, xw, wh, ww, wci, wco;
-    get_shape(x, "abcd", xformat, xn, xc, xh, xw);
-    get_shape(w, "oihw", wformat, wco, wci, wh, ww);
+    const auto input = conv2d::activation(xformat).read(x);
+    const auto weight = conv2d::filter(wformat).read(w);
     if (v_index == 0)
-        return make_backwardx(w, dout, xh, xw, strideh, stridew, paddingh,
+        return make_backwardx(w, dout, input[2], input[3], strideh, stridew, paddingh,
                               paddingw, dilationh, dilationw, groups,
                               xformat, wformat, yformat);
-    return make_backwardw(x, dout, wh, ww, strideh, stridew, paddingh,
+    return make_backwardw(x, dout, weight[2], weight[3], strideh, stridew, paddingh,
                           paddingw, dilationh, dilationw, groups,
                           xformat, wformat, yformat);
 }

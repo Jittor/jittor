@@ -315,8 +315,22 @@ def _cudnn3d_half_fallback_enabled():
     return os.environ.get("JITTOR_CUDNN3D_HALF_NATIVE", "1") == "0"
 
 
-@native_rule("same_float:cudnn_conv_backward_x")
+def _pair_int(value):
+    return (value[0], value[1]) if isinstance(value, (tuple, list)) else (value, value)
+
+
+def _conv_transpose2d_output_padding_fits_stride(stride, output_padding):
+    sh, sw = _pair_int(stride)
+    oph, opw = _pair_int(output_padding)
+    return oph < sh and opw < sw
+
+
 def _supports_conv_transpose2d(x, weight, bias, stride, padding, output_padding, dilation, groups):
+    # cuDNN's backward-data primitive represents the forward-convolution inverse,
+    # which only maps back to the input spatial extent when output_padding < stride.
+    # Valid dilated geometries with stride <= output_padding < dilation use the composite path.
+    if not _conv_transpose2d_output_padding_fits_stride(stride, output_padding):
+        return False
     return x.dtype == weight.dtype and get_library_ops("cudnn") is not None
 
 
@@ -327,10 +341,12 @@ def _try_cudnn_conv_transpose2d(x, weight, bias, stride, padding, output_padding
     cudnn = get_library_ops("cudnn")
     if cudnn is None:
         return None
-    sh, sw = stride           if isinstance(stride, tuple)         else (stride, stride)
-    ph, pw = padding          if isinstance(padding, tuple)        else (padding, padding)
-    oph, opw = output_padding if isinstance(output_padding, tuple) else (output_padding, output_padding)
-    dh, dw = dilation         if isinstance(dilation, tuple)       else (dilation, dilation)
+    sh, sw = _pair_int(stride)
+    ph, pw = _pair_int(padding)
+    oph, opw = _pair_int(output_padding)
+    dh, dw = _pair_int(dilation)
+    if oph >= sh or opw >= sw:
+        return None
     _, _, H, W = x.shape
     _, _, Kh, Kw = weight.shape
     oH = (H - 1) * sh - 2 * ph + dh * (Kh - 1) + oph + 1
