@@ -4927,6 +4927,17 @@ VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
             var->share_with(replacement.ptr);
             var->set_storage_version(move(version));
             CHECK(var->alloc(replacement->allocator));
+            // As with storage_data_alias(), .data assignment can make two
+            // independent version counters refer to the same allocation.
+            // Neither counter can then guard cached reads or graph replay.
+            if (var->same_backing_storage(v->var)) {
+                auto target = var->storage_version_token();
+                auto donor = v->var->storage_version_token();
+                if (target != donor) {
+                    target->externally_visible.store(true, std::memory_order_relaxed);
+                    donor->externally_visible.store(true, std::memory_order_relaxed);
+                }
+            }
         }
         scalar_read_storage_epoch.fetch_add(1, std::memory_order_relaxed);
         return this;

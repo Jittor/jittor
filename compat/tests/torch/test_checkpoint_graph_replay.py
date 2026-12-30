@@ -385,6 +385,29 @@ def test_buffer_write_during_forward_remains_eager(device):
         assert not any(replay._sites[layer].plans.values())
 
 
+def test_buffer_replay_rejects_a_retained_data_alias(device):
+    layer = BufferedScale().to(device)
+    donor = torch.full_like(layer.factor, 2.)
+    donor.sync()
+    assert donor._step_guarded_storage_version()
+    layer.factor.data = donor
+    layer.factor.sync()
+    for step in range(4):
+        if step == 3:
+            donor.fill_(5.)
+        expected = 5. if step == 3 else 2.
+        x = torch.ones(4, 8, device=device, requires_grad=True)
+        output = checkpoint(layer, x, use_reentrant=True)
+        output.sum().backward()
+        np.testing.assert_array_equal(output.detach().cpu().numpy(), expected)
+        np.testing.assert_array_equal(x.grad.cpu().numpy(), expected)
+    assert not layer.factor._step_guarded_storage_version()
+    assert not donor._step_guarded_storage_version()
+    if device == "cuda":
+        site = replay._sites.get(layer)
+        assert site is None or not site.plans
+
+
 def test_buffer_guard_rejects_untrackable_storage():
     class Buffer:
         requires_grad = False
