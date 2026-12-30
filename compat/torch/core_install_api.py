@@ -1,6 +1,6 @@
 """Stable policy APIs and the explicit owner of the Pillow bridge."""
-import operator
 import weakref
+from collections.abc import Iterable
 
 from packaging.version import InvalidVersion, Version
 
@@ -13,19 +13,28 @@ from ..diagnostics import EXPECTED, swallowed
 from ..transaction import set_attr
 
 
-class _TorchVersion(str):
-    """Keep the reported version string comparable to release tuples and strings."""
+class TorchVersion(str):
+    """A version string comparable with strings, release tuples and Version."""
 
-    def _compare(self, other, compare, compare_str):
-        if isinstance(other, tuple):
-            release = Version(".".join(map(str, other)))
-            return compare(Version(self), release)
-        if isinstance(other, str):
-            try:
-                return compare(Version(self), Version(other))
-            except InvalidVersion:
-                return compare_str(self, other)
-        return compare_str(self, other)
+    __slots__ = ()
+    __module__ = "torch.torch_version"
+    # Rich comparison definitions must preserve the native string hash policy.
+    __hash__ = str.__hash__
+
+    def _convert_to_version(self, value):
+        if isinstance(value, Version):
+            return value
+        if isinstance(value, str):
+            return Version(value)
+        if isinstance(value, Iterable):
+            return Version(".".join(str(item) for item in value))
+        raise InvalidVersion(value)
+
+    def _cmp_wrapper(self, other, method):
+        try:
+            return getattr(Version(self), method)(self._convert_to_version(other))
+        except InvalidVersion:
+            return getattr(str, method)(self, other)
 
     @property
     def base_version(self):
@@ -35,19 +44,25 @@ class _TorchVersion(str):
             return str(self)
 
     def __lt__(self, other):
-        return self._compare(other, operator.lt, str.__lt__)
+        return self._cmp_wrapper(other, "__lt__")
 
     def __le__(self, other):
-        return self._compare(other, operator.le, str.__le__)
+        return self._cmp_wrapper(other, "__le__")
+
+    def __eq__(self, other):
+        return self._cmp_wrapper(other, "__eq__")
+
+    def __ne__(self, other):
+        return self._cmp_wrapper(other, "__ne__")
 
     def __gt__(self, other):
-        return self._compare(other, operator.gt, str.__gt__)
+        return self._cmp_wrapper(other, "__gt__")
 
     def __ge__(self, other):
-        return self._compare(other, operator.ge, str.__ge__)
+        return self._cmp_wrapper(other, "__ge__")
 
 
-TorchVersion = _TorchVersion
+_TorchVersion = TorchVersion
 
 
 def compat_allow_stub(value=None):

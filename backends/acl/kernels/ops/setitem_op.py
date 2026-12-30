@@ -12,6 +12,7 @@ from ._code import acl_code as setitem_cmd
 
 from ._code import acl_code as setitem_forward
 from .gather_scatter_op import IndexCopyACL
+from ._slices import normalize_indices
 
 
 from .._soc import kernel_available, soc_name
@@ -268,12 +269,9 @@ class SetItemACL(jt.Function):
         # self.value_shape = value.shape
         if not isinstance(slices, tuple):
             slices = (slices,)
-        slices = list(slices)
-        for i, s in enumerate(slices):
-            if isinstance(s, int) and s < 0:
-                slices[i] = x.shape[i] + s
-        slices = tuple(slices)
-        slices_list = list(slices)
+        slices_list = normalize_indices(slices, x.shape)
+        slices = tuple(slices_list)
+        self.input_slice = slices
 
         direct = _single_axis_index_copy(x, slices, value)
         if direct is not None:
@@ -547,17 +545,6 @@ class SetItemACL(jt.Function):
         if not contains_slice:
             raise TypeError("setitem expects at least one slice index")
         x_dim = len(x.shape)
-        slices = list(slices)
-        for s in slices:
-            if not isinstance(s, jt.Var) and s == Ellipsis:
-                slices = (
-                    slices[: slices.index(s)]
-                    + [slice(None, None, None)] * (x_dim - len(slices) + 1)
-                    + slices[slices.index(s) + 1 :]
-                )
-                break
-        slices = tuple(slices)
-        self.input_slice = slices
         if len(slices) < x_dim:
             slices += (slice(None, None, None),) * (x_dim - len(slices))
         if not kernel_available("StridedSliceAssignV2"):

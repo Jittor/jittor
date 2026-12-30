@@ -91,6 +91,10 @@ def _bootstrap_var_all_reduce(self, op="mean"):
         if op not in ("sum", "mean"):
             raise NotImplementedError(
                 "Jittor HCCL Var.mpi_all_reduce supports sum and mean only")
+        from jittor._core.dtypes import dtype_name as _dtype_name
+        if op == "mean" and _dtype_name(self.dtype) == "uint8":
+            result = hccl_ops.hccl_all_reduce(self.cast("int32"), "sum", 0)
+            return (result // world_size).cast("uint8")
         result = hccl_ops.hccl_all_reduce(self, "sum", 0)
         return result / world_size if op == "mean" else result
     ops = jt.compile_extern.nccl_ops

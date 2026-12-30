@@ -49,6 +49,20 @@ def draw():
     return value.detach().cpu().numpy().copy()
 
 
+def test_npu_random_module_replays_parent_state():
+    from torch.npu import random as rng
+
+    rng.manual_seed(1729)
+    saved = torch.npu.get_rng_state()
+    expected = draw()
+    rng.set_rng_state(saved)
+    np.testing.assert_array_equal(draw(), expected)
+    states = rng.get_rng_state_all()
+    rng.manual_seed_all(8719)
+    torch.npu.set_rng_state_all(states)
+    assert state_bytes(rng.get_rng_state()) == state_bytes(states[torch.npu.current_device()])
+
+
 def test_current_device_snapshot_replays_and_shares_native_owner():
     torch.npu.manual_seed(20261125)
     saved = torch.npu.get_rng_state()
