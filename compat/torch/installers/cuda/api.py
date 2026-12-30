@@ -2230,6 +2230,9 @@ class ProcessException(Exception):
         self.error_index = error_index
         self.pid = pid
 
+    def __reduce__(self):
+        return type(self), (self.msg, self.error_index, self.pid), self.__dict__
+
 
 class ProcessRaisedException(ProcessException, RuntimeError):
     """Raised when a spawned worker process terminates with a Python exception."""
@@ -2245,6 +2248,10 @@ class ProcessExitedException(ProcessException, RuntimeError):
         super().__init__(msg, error_index, error_pid)
         self.exit_code = exit_code
         self.signal_name = signal_name
+
+    def __reduce__(self):
+        return (type(self), (self.msg, self.error_index, self.pid, self.exit_code, self.signal_name),
+                self.__dict__)
 
 
 def _mp_worker_entry(fn, rank, args, error_queue):
@@ -2795,7 +2802,6 @@ _CUDA_FIDELITY_DETAILS = {
 _CUDA_PLACEHOLDERS = frozenset((
     CUDAGraph, CUDAPluggableAllocator, TorchFunctionMode,
     _api_cuda_ipc_collect, _api_cuda_memory__set_allocator_settings,
-    _api_mp_reductions_rebuild_cuda_tensor,
     _api_g__C__autograd__push_saved_tensors_default_hooks,
     _api_g__C__autograd__pop_saved_tensors_default_hooks,
     _api_cudnn_version, _api_cuda_backend_sdp_kernel,
@@ -2815,7 +2821,7 @@ def _register_cuda_fidelity(ctx):
     modules = ctx.registry.module_map
     namespaces = [("torch", ctx.target_namespace)]
     prefixes = ("torch.cuda", "torch.backends", "torch.accelerator", "torch._C")
-    ancillary = {"torch.overrides", "torch.multiprocessing.reductions",
+    ancillary = {"torch.overrides",
                  "torch.mps", "torch.cpu", "torch.npu", "torch.xpu", "torch.mtia"}
     namespaces.extend((name, module) for name, module in modules.items()
                       if name in ancillary or any(name == prefix or name.startswith(prefix + ".")

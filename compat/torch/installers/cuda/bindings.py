@@ -13,10 +13,6 @@ from .api import (
     _DisableTorchDispatch,
     EXPECTED,
     OutOfMemoryError,
-    ProcessContext,
-    ProcessExitedException,
-    ProcessRaisedException,
-    StorageWeakRef,
     TensorType,
     TorchFunctionMode,
     _CUDA_TENSOR_TYPES,
@@ -109,14 +105,6 @@ from .api import (
     _api_mod_seed,
     _api_mod_set_device,
     _api_mod_synchronize,
-    _api_mp_get_all_sharing_strategies,
-    _api_mp_get_sharing_strategy,
-    _api_mp_reductions_rebuild_cuda_tensor,
-    _api_mp_reductions_rebuild_tensor,
-    _api_mp_reductions_reduce_tensor,
-    _api_mp_set_sharing_strategy,
-    _api_mp_spawn,
-    _api_mp_start_processes,
     _api_mps_current_allocated_memory,
     _api_mps_driver_allocated_memory,
     _api_mps_is_available,
@@ -353,46 +341,6 @@ def _install_cuda(g, registry=None):
             _mod.driver_allocated_memory = getattr(
                 _mod, "driver_allocated_memory", _api_mps_driver_allocated_memory)
         setattr(g, _dev_ns, _mod)
-
-    if "torch.multiprocessing" not in _modules:
-        import multiprocessing as _mp
-        _modules["torch.multiprocessing"] = _mp
-    g.multiprocessing = _modules["torch.multiprocessing"]
-    # PyTorch's torch.multiprocessing.spawn reports worker failures with these
-    # exceptions; the stdlib spawn module Jittor aliases does not define them.
-    # transformers.test_tensor_parallel_mixin imports them at module load, and
-    # causal-LM test modules import that mixin. The alias can be imported under
-    # either name, and an import performed before this one would create a
-    # second module object, so publish one patched module under both names.
-    import importlib as _importlib
-    _mp_spawn = _importlib.import_module("multiprocessing.spawn")
-    _modules["torch.multiprocessing.spawn"] = _mp_spawn
-    _mp_spawn.ProcessRaisedException = ProcessRaisedException
-    _mp_spawn.ProcessExitedException = ProcessExitedException
-    _mp_spawn.ProcessContext = ProcessContext
-    _mp_spawn.start_processes = _api_mp_start_processes
-    _mp_spawn.spawn = _api_mp_spawn
-    _mp_reductions = _types.ModuleType("torch.multiprocessing.reductions")
-    _mp_reductions.reduce_tensor = _api_mp_reductions_reduce_tensor
-    _mp_reductions.rebuild_cuda_tensor = _api_mp_reductions_rebuild_cuda_tensor
-    _mp_reductions.rebuild_tensor = _api_mp_reductions_rebuild_tensor
-    _mp_reductions.StorageWeakRef = StorageWeakRef
-    _modules["torch.multiprocessing.reductions"] = _mp_reductions
-    try:
-        g.multiprocessing.reductions = _mp_reductions
-        g.multiprocessing.spawn = _api_mp_spawn
-        g.multiprocessing.start_processes = _api_mp_start_processes
-        g.multiprocessing.ProcessContext = ProcessContext
-        g.multiprocessing.ProcessRaisedException = ProcessRaisedException
-        g.multiprocessing.ProcessExitedException = ProcessExitedException
-        if not hasattr(g.multiprocessing, "get_all_sharing_strategies"):
-            g.multiprocessing.get_all_sharing_strategies = _api_mp_get_all_sharing_strategies
-        if not hasattr(g.multiprocessing, "get_sharing_strategy"):
-            g.multiprocessing.get_sharing_strategy = _api_mp_get_sharing_strategy
-        if not hasattr(g.multiprocessing, "set_sharing_strategy"):
-            g.multiprocessing.set_sharing_strategy = _api_mp_set_sharing_strategy
-    except (AttributeError, TypeError) as exc:
-        swallowed("torch/installers/cuda/bindings.py _install_cuda: g.multiprocessing.reductions = _mp_reductions", exc)
 
     if "torch.overrides" not in _modules:
         overrides = _types.ModuleType("torch.overrides")
