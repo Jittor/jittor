@@ -1,5 +1,7 @@
 #pragma once
+#include <memory>
 #include <unordered_map>
+#include <vector>
 #include <string>
 #include <acl/acl.h>
 #include <acl/acl_op_compiler.h>
@@ -49,6 +51,16 @@ namespace jittor
                                        std::vector<int64_t> &shape, void *deviceAddr, int64_t size,
                                        aclDataType dataType, aclTensor **tensor, bool use_nchw = false,
                                        const Var* storage = nullptr);
+    // CANN assumes ownership of every descriptor in a successful list.
+    // Keep the list on the runner so a failed launch drains the stream
+    // before the list destroys its children.
+    class AclIndexList {
+        std::unique_ptr<aclTensorList, decltype(&aclDestroyTensorList)> list{
+            nullptr, aclDestroyTensorList};
+    public:
+        aclTensorList *take(std::vector<aclTensor *>& inputs, size_t first);
+    };
+
     void RecycleAclTensor(std::vector<aclTensor *> &pool, aclTensor *tensor);
 
     struct ScopedDeviceScratch

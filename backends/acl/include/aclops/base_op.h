@@ -1,5 +1,4 @@
 #pragma once
-#include <memory>
 #include "utils.h"
 #include "acl_jittor.h"
 #include "runtime/device_state.h"
@@ -39,16 +38,6 @@ namespace jittor
 
     AclRunnerScratch *acl_scratch_acquire();
     void acl_scratch_release(AclRunnerScratch *scratch) noexcept;
-
-    // CANN assumes ownership of every descriptor in a successful list.
-    // Keep the list on the runner so a failed launch drains the stream
-    // before the list destroys its children.
-    class AclIndexList {
-        std::unique_ptr<aclTensorList, decltype(&aclDestroyTensorList)> list{
-            nullptr, aclDestroyTensorList};
-    public:
-        aclTensorList *take(std::vector<aclTensor *>& inputs, size_t first);
-    };
 
     class BaseOpRunner
     {
