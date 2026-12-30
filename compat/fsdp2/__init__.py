@@ -103,7 +103,7 @@ from ._state_dict import (_get_full_state_dict, _load_full_state_dict,
                          _gather_optimizer_state_dict, _shard_optimizer_state_dict,
                          _optimizer_checkpoint_parameter_names)
 
-from .grad_sync import _reduce_foreach_norms
+from .grad_sync import _mark_parameter_grad, _reduce_foreach_norms
 
 _fsdp_hooks.register(sys.modules[__name__])
 

@@ -3,6 +3,7 @@
 import numpy as np
 
 from jittor.distributed.fsdp.gradients import (
+    _mark_norm_group,
     _sync_sharded_grads_from_full_grads as _native_sync_sharded_grads)
 
 import jittor as jt
@@ -165,12 +166,12 @@ def _local_grad_from_visible_full(state, entry, full_grad):
         int(entry.shard_numel)))
 
 
-def _mark_norm_group(grad, state, entry):
-    object.__setattr__(grad, "_fsdp_norm_group", getattr(state, "shard_group", None))
-    # A user buffer or a slice copied from a visible full gradient may not
-    # carry the native FSDP entry. Keep only the global size on empty ranks.
-    if getattr(entry, "shard_numel", None) == 0:
-        object.__setattr__(grad, "_fsdp_norm_numel", entry.numel)
+def _mark_parameter_grad(param, grad):
+    """Refresh ownership from the parameter, even for custom optimizer slots."""
+    state, entry = shard._fsdp_param_entry(param)
+    if state is not None:
+        replicated = getattr(param, "_jittor_fsdp2_role", None) == "full"
+        _mark_norm_group(grad, state, entry, replicated=replicated)
 
 
 def _sync_visible_full_grads_to_optimizer(opt):
@@ -258,7 +259,7 @@ def refresh_visible_full_grads(opt):
                     full_grad = existing.stop_grad()
                 # A visible full gradient is already replicated, even though
                 # its parameter is FSDP-managed. Do not reduce its norm again.
-                object.__setattr__(full_grad, "_fsdp_norm_group", None)
+                _mark_norm_group(full_grad, state, entry, replicated=True)
                 object.__setattr__(full, "_torch_grad", full_grad)
                 entry.full_public_grad = full_grad
 

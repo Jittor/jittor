@@ -180,6 +180,71 @@ def _empty_shard_has_peers(grad):
     return size > 0 and group is not None and group.size() > 1
 
 
+def _logical_norm_input(grad, order):
+    """Exclude the padding of an equal-width non-flat FSDP shard."""
+    valid = getattr(grad, "_fsdp_norm_local_numel", None)
+    if valid is None or valid >= grad.numel():
+        return grad
+    logical = grad.reshape(-1)[:valid]
+    if not valid and order < 0 and _empty_shard_has_peers(grad):
+        # The empty rank must still submit a scalar to min / sum of powers.
+        return (logical.abs().sum() + float("inf")).reshape((1,))
+    return logical
+
+
+def _finish_shard_norm(total, inputs, error_if_nonfinite):
+    dtypes = {_jittor_dtype_name(t.dtype) for t in inputs}
+    if dtypes in ({"float16"}, {"bfloat16"}):
+        total = total.cast(next(iter(dtypes)))
+    if error_if_nonfinite and not np.isfinite(float(total.item())):
+        raise RuntimeError("The total norm for gradients is non-finite")
+    return total
+
+
+_MT_NORM_DTYPES = frozenset(("float32", "float16", "bfloat16", "float64"))
+
+_FOREACH_NORM_SAFE_CONVERT = {
+    ("float16", "float16"), ("float16", "float32"), ("float16", "float64"),
+    ("bfloat16", "bfloat16"), ("bfloat16", "float32"), ("bfloat16", "float64"),
+    ("float32", "float32"), ("float32", "float64"),
+    ("float64", "float64"),
+}
+
+
+def _prepare_foreach_norm(items, ord, req_dt, keep_wide):
+    # Slicing or casting drops Python metadata. Keep the original tensors
+    # for mesh participation, and reduce only their logical contents.
+    local, wide = [], {}
+    for index, t in enumerate(items):
+        if not isinstance(t, jt.Var):
+            raise TypeError("_foreach_norm expects a list of Tensors")
+        src_dt = _jittor_dtype_name(t.dtype)
+        if src_dt not in _MT_NORM_DTYPES and not src_dt.startswith("complex"):
+            raise RuntimeError("_foreach_norm expects floating point or complex tensors")
+        if req_dt is not None and src_dt in _MT_NORM_DTYPES and req_dt not in _MT_NORM_DTYPES:
+            raise RuntimeError("_foreach_norm expects a real floating point dtype for real inputs")
+        if t.numel() == 0 and (ord < 0 or ord == float("inf")):
+            if not _empty_shard_has_peers(t):
+                raise RuntimeError(
+                    f"_foreach_norm cannot compute the {ord} norm on an empty tensor "
+                    "because the operation does not have an identity"
+                )
+        if req_dt is not None:
+            if src_dt in _MT_NORM_DTYPES and req_dt in _MT_NORM_DTYPES:
+                if (src_dt, req_dt) not in _FOREACH_NORM_SAFE_CONVERT:
+                    raise RuntimeError(
+                        f"_foreach_norm: the dtype of the input ({src_dt}) should be "
+                        f"convertible without narrowing to the specified dtype ({req_dt})"
+                    )
+        tagged = getattr(t, "_fsdp_norm_group", None) is not None
+        local.append(_logical_norm_input(t, ord) if tagged else t)
+        if tagged or keep_wide:
+            target = req_dt or src_dt
+            if target in ("float16", "bfloat16"):
+                wide[index] = target
+    return local, wide
+
+
 def _reduce_norm_group(value, how, group):
     if group is None or group.size() == 1:
         return value
@@ -205,7 +270,7 @@ def _norm_to_placement(value, source, target):
 
 
 def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
-                           shard_reduce=False):
+                           shard_reduce=False, *, keep_wide=False):
     """Compute the total norm for a list of gradient Vars on device.
 
     ``shard_reduce`` says these gradients are *shards*: each rank holds a
@@ -232,17 +297,14 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
         for grad in grads:
             group = getattr(grad, "_fsdp_norm_group", None)
             groups.setdefault(group, []).append(grad)
-        norms = [_get_total_norm_device(values, norm_type, False,
+        norms = [_get_total_norm_device(values, norm_type, False, keep_wide=True,
                                        shard_reduce=group if group is not None else False)
                  for group, values in groups.items()]
-        # Each mesh already returned a norm in its output dtype. Reuse
-        # ordinary accumulation and placement rules instead of squaring
-        # FP16 scalars in place. Zero-order results are counts to add.
+        # Zero-order results are counts to add. All meshes retain their
+        # accumulation dtype until the final norm has been assembled.
         order = 1.0 if float(norm_type) == 0.0 else norm_type
         total = norms[0] if len(norms) == 1 else _get_total_norm_device(norms, order)
-        if error_if_nonfinite and not _math.isfinite(float(total.item())):
-            raise RuntimeError("The total norm for gradients is non-finite")
-        return total
+        return _finish_shard_norm(total, grads, error_if_nonfinite)
 
     def _across(value, how):
         if not shard_reduce:
@@ -251,6 +313,8 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
             return _reduce_norm_group(value, how, shard_reduce)
         return _collectives._reduce_scalar(value, how)
     p = float(norm_type)
+    if shard_reduce:
+        grads = [_logical_norm_input(g, p) for g in grads]
     if p < 0.0 and any(int(g.numel()) == 0 for g in grads):
         if not shard_reduce or any(not g.numel() and not _empty_shard_has_peers(g) for g in grads):
             raise RuntimeError(
@@ -265,7 +329,9 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
         for name in (_jittor_dtype_name(g.dtype) for g in grads)
     }
     acc_dtype = "float64" if "float64" in real_dtypes else "float32"
-    out_dtype = next(iter(real_dtypes)) if real_dtypes in ({"float16"}, {"bfloat16"}) else acc_dtype
+    out_dtype = acc_dtype
+    if not keep_wide and real_dtypes in ({"float16"}, {"bfloat16"}):
+        out_dtype = next(iter(real_dtypes))
 
     device_groups = {}
     for g in grads:
@@ -289,7 +355,7 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
             per_dev_norms = []
             for placement, dev_grads in device_groups.items():
                 n_d = _get_total_norm_device(
-                    dev_grads, norm_type, error_if_nonfinite=False, shard_reduce=False)
+                    dev_grads, norm_type, error_if_nonfinite=False, keep_wide=keep_wide)
                 n_d = _norm_to_placement(n_d, placement, target)
                 per_dev_norms.append(n_d.cast(acc_dtype).reshape((1,)))
             with _device_scope_like(anchor):

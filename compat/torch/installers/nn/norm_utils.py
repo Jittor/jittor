@@ -9,6 +9,7 @@ from ...grad import (
     _clip_grad_norm_device,
     _clip_grads_with_norm_device,
     _get_total_norm_device,
+    _finish_shard_norm,
     _preserve_grad_readers,
 )
 from ...tensor_state import latest_optimizer
@@ -31,7 +32,7 @@ def _stock_grad_types(frontend):
     return ()
 
 
-def _optimizer_grads(opt, frontend, params):
+def _optimizer_grads(opt, frontend, params, include_missing=False):
     """Resolve optimizer and published gradients once per clipping call."""
     from jittor.optim.base import Optimizer
     from ...tensor_state import get_tensor_state
@@ -75,7 +76,7 @@ def _optimizer_grads(opt, frontend, params):
                     # since find_grad last populated its cache.
                     if opt._grad_map:
                         opt._grad_map = {}
-                    return [g for g in slots if g is not None]
+                    return slots if include_missing else [g for g in slots if g is not None]
 
     # find_grad rebuilds the entire map on each miss so that in-place edits
     # to parameter groups are visible. Take one fresh snapshot here. Never
@@ -88,20 +89,20 @@ def _optimizer_grads(opt, frontend, params):
         grad = by_id.get(id(p))
         if grad is None:
             grad = getattr(p, fallback, None)
-        if grad is not None:
+        if include_missing or grad is not None:
             out.append(grad)
     return out
 
 
-def _grads_of(params):
+def _grads_of(params, *, include_missing=False):
     global _GRADS_OF_STATE_CLS, _GRADS_OF_PROTOCOL_FN
     frontend = get_install_context(jt).target_namespace
     opt = latest_optimizer(frontend)
     if opt is not None and isinstance(params, (list, tuple)) and params:
-        batch = _optimizer_grads(opt, frontend, params)
+        batch = _optimizer_grads(opt, frontend, params, include_missing)
         if batch is not None:
             return batch
-    if opt is None:
+    if opt is None and not include_missing:
         state_cls = _GRADS_OF_STATE_CLS
         proto_fn = _GRADS_OF_PROTOCOL_FN
         if state_cls is None:
@@ -135,7 +136,7 @@ def _grads_of(params):
                 gg = None
         if gg is None:
             gg = getattr(p, "grad", None)
-        if gg is not None:
+        if include_missing or gg is not None:
             out.append(gg)
     return out
 
@@ -174,8 +175,10 @@ def _total_norm(tensors, norm_type, error_if_nonfinite):
     # NCCL/HCCL cannot gather a host scalar. Stage only local norms on
     # the shard mesh, once per group, before combining them with replicas.
     if any(getattr(t, "_fsdp_norm_group", None) is not None for t in tensors):
-        from ...foreach import _foreach_norm
-        tensors = _foreach_norm(tensors, float(norm_type))
+        from ...foreach import _foreach_norm_impl
+        norms = _foreach_norm_impl(tensors, float(norm_type), keep_wide=True)
+        total = _get_total_norm_device(norms, norm_type)
+        return _finish_shard_norm(total, tensors, error_if_nonfinite)
     return _get_total_norm_device(tensors, norm_type, error_if_nonfinite)
 
 
@@ -183,12 +186,20 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2.0,
                     error_if_nonfinite=False, foreach=None, **k):
     del foreach
     parameters = _tensor_list(parameters)
-    grads = _grads_of(parameters)
+    sharded = _parameters_are_sharded(parameters)
+    grads = _grads_of(parameters, include_missing=sharded)
+    if sharded:
+        # A replacement or a custom optimizer slot may have lost its mesh.
+        # Keep missing entries in position until matching the owning parameter.
+        fsdp = _fsdp_hooks.provider()
+        for param, grad in zip(parameters, grads):
+            if grad is not None:
+                fsdp._mark_parameter_grad(param, grad)
+        grads = [g for g in grads if g is not None]
     # Run device reduction and frontend wrapping under no_grad so the returned
     # norm is always a detached leaf torch.Tensor (matching PyTorch), even for
     # empty or native-Var gradient lists.
     with jt.no_grad():
-        sharded = _parameters_are_sharded(parameters)
         if sharded and any(getattr(getattr(p, "_jittor_fsdp2_state", None),
                                    "offload_params", False) for p in parameters):
             total_norm = _total_norm(grads, norm_type, error_if_nonfinite)

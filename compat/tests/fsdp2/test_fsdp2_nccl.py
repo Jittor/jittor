@@ -249,6 +249,46 @@ class TestFSDP2Nccl(unittest.TestCase):
                                        rtol=2e-5, atol=2e-5)
 
     @jt.flag_scope(use_cuda=1, use_parallel_op_compiler=0, backend_fallback="error")
+    @mock.patch.dict(os.environ, {"JITTOR_FSDP2_FLAT": "0"})
+    def test_replaced_grad_keeps_shard_mesh(self):
+        import torch
+        from jittor.compat.fsdp2.grad_sync import _sync_sharded_grads_from_full_grads
+
+        mesh = fsdp2.init_device_mesh("cuda", (int(jt.world_size),))
+
+        def published(data, dtype, offload):
+            module = torch.nn.Linear(len(data), 1, bias=False, device="cpu", dtype=dtype)
+            policy = fsdp2.CPUOffloadPolicy() if offload else None
+            fsdp2.fully_shard(module, mesh=mesh, offload_policy=policy)
+            state = module._fsdp_state
+            self.assertFalse(state.true_fsdp_flat)
+            full = torch.tensor([data], device="cuda", dtype=dtype)
+            piece, = _sync_sharded_grads_from_full_grads(state, [full])
+            object.__setattr__(module.weight, "_torch_grad", piece)
+            return module.weight
+
+        for offload in (True, False):
+            weight = published([300., 400.], torch.float16, offload)
+            self.assertEqual(weight.grad.device.type, "cpu" if offload else "cuda")
+            if int(jt.rank) == 0:
+                # Only one rank replaces the gradient. All must enter the
+                # same mesh collectives with a scalar for this parameter.
+                weight.grad = torch.tensor([300.], device=weight.grad.device, dtype=torch.float16)
+            total = torch.nn.utils.get_total_norm([weight.grad])
+            clipped = torch.nn.utils.clip_grad_norm_([weight], 250., error_if_nonfinite=True)
+            self.assertEqual(total.dtype, torch.float16)
+            self.assertEqual(total.item(), 500.)
+            self.assertEqual(clipped.item(), 500.)
+            self.assertEqual(weight.grad.item(), {0: 150., 1: 200.}.get(int(jt.rank), 0.))
+
+        for order in (-math.inf, -2.):
+            weight = published([12.], torch.float32, True)
+            self.assertEqual(weight.grad.numel(), 1)
+            total = torch.nn.utils.clip_grad_norm_([weight], 6., norm_type=order)
+            self.assertAlmostEqual(total.item(), 12., places=5)
+            self.assertAlmostEqual(weight.grad.item(), 6. if int(jt.rank) == 0 else 0., places=5)
+
+    @jt.flag_scope(use_cuda=1, use_parallel_op_compiler=0, backend_fallback="error")
     def test_mesh_norm_keeps_ranks_with_no_local_piece(self):
         from types import SimpleNamespace
 
