@@ -1,6 +1,12 @@
 """Per-construction graph rewriting; external objects are never rewritten."""
 from collections import OrderedDict
+import collections
 import inspect
+from jittor.nn.modules.container import (
+    _clear_shadowed_attr,
+    _is_mutable_mapping,
+    _sequential_layers_map,
+)
 import types
 from typing import Any
 
@@ -221,3 +227,88 @@ def adopt_owned_children(owner, module, external, frozen=False):
             replacement = rewrite.replace(value)
             if replacement is not value:
                 setattr(module, name, replacement)
+
+
+_SEQUENTIAL_BOOL_STATE_ATTRS = frozenset(("is_train", "training", "_requires_grad"))
+_SEQUENTIAL_MAPPING_STATE_ATTRS = frozenset((
+    "layers",
+    "_modules",
+    "_parameters",
+    "_forward_hooks",
+    "_forward_pre_hooks",
+    "_backward_hooks",
+    "_backward_pre_hooks",
+))
+
+
+def sequential_module_setattr_step(module, owner, attributes, name, value, tv):
+    """Handle Torch Sequential child replacement and state writes in ``module_setattr``.
+
+    Returns ``(handled, sync_sequential_modules)``.
+    """
+    if tv is bool and name in _SEQUENTIAL_BOOL_STATE_ATTRS:
+        object.__setattr__(module, name, value)
+        return True, False
+    if tv is int and name == "_amp_level":
+        object.__setattr__(module, name, value)
+        return True, False
+    mod_cls = type(module)
+    is_stock_seq = (
+        mod_cls is owner._adapted_sequential_type
+        or mod_cls is owner.sequential_type
+    )
+    if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
+        if is_stock_seq:
+            layers = attributes.get("layers")
+            tl = type(layers)
+            if tl is not collections.OrderedDict and tl is not dict:
+                layers = _sequential_layers_map(module)
+        else:
+            layers = _sequential_layers_map(module)
+        if layers is not None and name in layers:
+            raise TypeError(f"cannot assign '{tv.__name__}' as child module '{name}'")
+        object.__setattr__(module, name, value)
+        return True, False
+    is_child_value = value is None or isinstance(value, owner.native_module)
+    is_mapping = not is_child_value and _is_mutable_mapping(value)
+    if is_mapping and name in _SEQUENTIAL_MAPPING_STATE_ATTRS:
+        return False, (name == "layers")
+    if is_stock_seq:
+        layers = attributes.get("layers")
+        tl = type(layers)
+        if tl is not collections.OrderedDict and tl is not dict:
+            layers = _sequential_layers_map(module)
+    else:
+        layers = _sequential_layers_map(module)
+    if layers is None:
+        return False, False
+    if is_mapping and attributes.get(name) is layers:
+        return False, True
+    if name in layers:
+        if not is_child_value:
+            raise TypeError(f"cannot assign '{tv.__name__}' as child module '{name}'")
+        # Sequential's registry, traversal and forward all read this mapping.
+        layers[name] = value
+        _clear_shadowed_attr(module, name, layers)
+        return True, False
+    return False, False
+
+
+def sync_sequential_modules_attr(module, attributes):
+    synced = _sequential_layers_map(module)
+    if synced is not None:
+        attributes["_modules"] = synced
+
+def _recurrent_all_weights(module):
+    """Resolve live parameters in Torch layer, direction and gate-group order."""
+    names = ["weight_ih", "weight_hh"]
+    if module.bias:
+        names.extend(("bias_ih", "bias_hh"))
+    if module.proj_size:
+        names.append("weight_hr")
+    directions = ("", "_reverse") if module.bidirectional else ("",)
+    return [
+        [getattr(module, f"{name}_l{layer}{direction}") for name in names]
+        for layer in range(module.num_layers)
+        for direction in directions
+    ]
