@@ -1,0 +1,40 @@
+"""Torch shape helpers keep the shard symbol available to fake operators."""
+
+import pickle
+
+import pytest
+import torch
+
+
+def test_integer_shape_arithmetic():
+    from torch.utils._sympy.functions import (
+        CeilToInt, CleanDiv, FloorDiv, FloorToInt, Mod, ModularIndexing, RoundToInt, TruncToInt,
+    )
+
+    assert torch.utils._sympy.functions.FloorDiv is FloorDiv
+    assert pickle.loads(pickle.dumps(FloorDiv)) is FloorDiv
+    assert FloorDiv(-7, 3) == -3
+    assert CleanDiv(12, 4) == 3
+    assert Mod(17, 5) == 2
+    assert ModularIndexing(23, 3, 4) == 3
+    assert (CeilToInt(-1.25), FloorToInt(-1.25), TruncToInt(-1.25)) == (-1, -2, -1)
+    assert (RoundToInt(2.5), RoundToInt(3.5)) == (2, 4)
+    with pytest.raises(ZeroDivisionError):
+        FloorDiv(1, 0)
+
+
+def test_floor_div_preserves_symbol_and_factor_until_substitution():
+    sympy = pytest.importorskip("sympy")
+    from torch.utils._sympy.functions import FloorDiv, ModularIndexing
+
+    size = sympy.Symbol("sequence", integer=True, positive=True)
+    local = FloorDiv(size, 4)
+    assert isinstance(local, FloorDiv)
+    assert local.is_integer and local.args == (size, 4)
+    assert (local.base, local.divisor) == local.args
+    assert pickle.loads(pickle.dumps(local)) == local
+    assert local.subs(size, 15) == 3
+    assert FloorDiv(size, 1) == size
+    assert ModularIndexing(size, 2, 4).subs(size, 19) == 1
+    with pytest.raises(ZeroDivisionError):
+        FloorDiv(size, 0)

@@ -825,6 +825,19 @@ class SummaryWriter:
         return False
 
 
+class _SympyFunctions(_types2.ModuleType):
+    """Keep the optional symbolic engine off the normal Torch import path."""
+
+    __all__ = ("FloorDiv", "CleanDiv", "Mod", "ModularIndexing",
+               "CeilToInt", "FloorToInt", "RoundToInt", "TruncToInt")
+
+    def __getattr__(self, name):
+        if name not in self.__all__:
+            raise AttributeError(name)
+        from .. import _sympy_functions
+        return getattr(_sympy_functions, name)
+
+
 class _UtilsNS(_types2.ModuleType):
     def __getattr__(self, name):
         full = "torch.utils." + name
@@ -1846,6 +1859,13 @@ def install(ctx):
     g.utils.__path__ = []
     g.utils.__package__ = "torch"
     _modules["torch.utils"] = g.utils
+    if "torch.utils._sympy" not in _modules:
+        package = _types2.ModuleType("torch.utils._sympy")
+        package.__path__ = []
+        _modules["torch.utils._sympy"] = package
+    if "torch.utils._sympy.functions" not in _modules:
+        _modules["torch.utils._sympy.functions"] = _SympyFunctions("torch.utils._sympy.functions")
+    g.utils._sympy = _modules["torch.utils._sympy"]
     # Optional libraries query this public Torch helper before choosing their
     # Triton kernels. Ask the existing real compiler/launcher bridge lazily;
     # merely importing torch.utils must not initialize a device or Triton.
