@@ -31,7 +31,13 @@ def _cuda_driver():
         for n in ("libcuda.so.1", "libcuda.so"):
             try:
                 lib = ctypes.CDLL(n)
-                lib.cuInit(0)
+                init_fn = getattr(lib, "cuInit", None)
+                if init_fn is not None:
+                    if isinstance(init_fn, ctypes._CFuncPtr):
+                        init_fn.argtypes = [ctypes.c_uint]
+                        init_fn.restype = ctypes.c_int
+                    if init_fn(0) != 0:
+                        continue
                 return lib, ctypes
             except OSError as exc:
                 swallowed("torch/installers/cuda/api.py _cuda_driver: lib = ctypes.CDLL(n)", exc)
@@ -49,13 +55,33 @@ def _cuda_device_index(device=None):
     """
     if device is None:
         return current_device()
+    if isinstance(device, bool):
+        raise ValueError("Invalid CUDA device ordinal: %r" % (device,))
+    if isinstance(device, int):
+        if device < 0:
+            raise ValueError("Invalid CUDA device ordinal: %r" % (device,))
+        return device
+    if isinstance(device, str):
+        if device in ("cuda", "npu"):
+            return current_device()
+        head, sep, tail = device.partition(":")
+        if head in ("cuda", "npu") and sep == ":" and tail.isascii() and tail.isdigit():
+            return int(tail)
+        raise ValueError("Expected a cuda device, but got: %s" % (device,))
+    if _device_is_cpu(device):
+        raise ValueError("Expected a cuda device, but got: %s" % (device,))
+    dev_type = getattr(device, "type", None)
+    if dev_type in ("cuda", "npu"):
+        idx = getattr(device, "index", None)
+        if idx is None:
+            return current_device()
+        if isinstance(idx, int) and not isinstance(idx, bool) and idx >= 0:
+            return idx
+        raise ValueError("Invalid CUDA device ordinal: %r" % (idx,))
     index = _cuda_index_of(device)
     if index is not None:
         return index
-    if _device_is_cpu(device):
-        raise ValueError("Expected a cuda device, but got: %s" % (device,))
-    # A bare "cuda" / torch.device("cuda") names no particular device.
-    return current_device()
+    raise ValueError("Expected a cuda device, but got: %s" % (device,))
 
 
 def _hip_driver():
@@ -191,6 +217,65 @@ def _rocm_native_props(index):
     return None
 
 
+def _cuda_device_attribute(device, attr, default):
+    """Query a positive integer CUDA driver device attribute.
+
+    Only successful driver responses are cached, so transient unavailability
+    never sticks and invalid ordinals on a live driver fail loudly.
+    """
+    if isinstance(device, bool) or (
+        isinstance(device, int) and not (0 <= device < (1 << 31))
+    ):
+        raise ValueError("Invalid CUDA device ordinal: %r" % (device,))
+    index = _cuda_device_index(device)
+    if not isinstance(index, int) or isinstance(index, bool) or not (0 <= index < (1 << 31)):
+        raise ValueError("Invalid CUDA device ordinal: %r" % (index,))
+    key = ("attr", int(attr), index)
+    cached = _cuda_props_cache.get(key)
+    if cached is not None:
+        return cached
+    lib, ctypes = _cuda_driver()
+    if lib is None:
+        return default
+    get_dev = getattr(lib, "cuDeviceGet", None)
+    get_attr = getattr(lib, "cuDeviceGetAttribute", None)
+    if get_dev is None or get_attr is None:
+        return default
+    try:
+        if isinstance(get_dev, ctypes._CFuncPtr):
+            get_dev.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+            get_dev.restype = ctypes.c_int
+        if isinstance(get_attr, ctypes._CFuncPtr):
+            get_attr.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+            get_attr.restype = ctypes.c_int
+        dev = ctypes.c_int(0)
+        dev_status = get_dev(ctypes.byref(dev), index)
+    except EXPECTED as exc:
+        swallowed("torch/installers/cuda/api.py _cuda_device_attribute: cuDeviceGet", exc)
+        return default
+    if dev_status != 0:
+        raise RuntimeError(
+            "cuDeviceGet failed for ordinal %d with CUDA error %s" % (index, dev_status)
+        )
+    try:
+        val = ctypes.c_int(0)
+        if get_attr(ctypes.byref(val), int(attr), dev) == 0 and val.value > 0:
+            result = int(val.value)
+            _cuda_props_cache[key] = result
+            return result
+    except EXPECTED as exc:
+        swallowed("torch/installers/cuda/api.py _cuda_device_attribute: cuDeviceGetAttribute", exc)
+    return default
+
+
+def _cuda_max_shared_memory_per_block_optin(device=None, default=49152):
+    """Return ``CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`` (97)."""
+    CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN = 97
+    return _cuda_device_attribute(
+        device, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, default
+    )
+
+
 def _cuda_sm_count(device=None):
     """SM (multiprocessor) count of CUDA device 0, queried via the driver.
 
@@ -283,6 +368,10 @@ class _DeviceProps:
         # The ordinal is resolved once and every field read from *it*: these
         # used to be four independent device-0 queries, so
         # `get_device_properties(1)` described device 0.
+        if isinstance(device, bool) or (
+            isinstance(device, int) and not (0 <= device < (1 << 31))
+        ):
+            raise ValueError("Invalid CUDA device ordinal: %r" % (device,))
         index = _cuda_device_index(device)
         cap = _cuda_capability(index)
         self.index = index
@@ -314,6 +403,9 @@ class _DeviceProps:
             self.regs_per_multiprocessor = int(rprops.get("regs_per_multiprocessor") or 65536)
             self.shared_memory_per_block = int(rprops.get("shared_memory_per_block") or 49152)
             self.shared_memory_per_multiprocessor = int(rprops.get("shared_memory_per_multiprocessor") or 102400)
+            self.shared_memory_per_block_optin = int(
+                rprops.get("shared_memory_per_block_optin") or self.shared_memory_per_block
+            )
         else:
             self.warp_size = 64 if is_rocm else 32
             if is_rocm:
@@ -323,8 +415,16 @@ class _DeviceProps:
             self.is_integrated = 0
             self.is_multi_gpu_board = 0
             self.regs_per_multiprocessor = 65536
-            self.shared_memory_per_block = 49152
-            self.shared_memory_per_multiprocessor = 102400
+            if not is_rocm and not getattr(jt.compiler, "has_acl", 0):
+                self.shared_memory_per_block = _cuda_device_attribute(index, 8, 49152)
+                self.shared_memory_per_multiprocessor = _cuda_device_attribute(index, 81, 102400)
+                self.shared_memory_per_block_optin = _cuda_max_shared_memory_per_block_optin(
+                    index, default=self.shared_memory_per_block
+                )
+            else:
+                self.shared_memory_per_block = 49152
+                self.shared_memory_per_multiprocessor = 102400
+                self.shared_memory_per_block_optin = self.shared_memory_per_block
 
     @property
     def uuid(self):
@@ -2137,6 +2237,9 @@ class ProcessException(Exception):
         self.error_index = error_index
         self.pid = pid
 
+    def __reduce__(self):
+        return type(self), (self.msg, self.error_index, self.pid), self.__dict__
+
 
 class ProcessRaisedException(ProcessException, RuntimeError):
     """Raised when a spawned worker process terminates with a Python exception."""
@@ -2152,6 +2255,10 @@ class ProcessExitedException(ProcessException, RuntimeError):
         super().__init__(msg, error_index, error_pid)
         self.exit_code = exit_code
         self.signal_name = signal_name
+
+    def __reduce__(self):
+        return (type(self), (self.msg, self.error_index, self.pid, self.exit_code, self.signal_name),
+                self.__dict__)
 
 
 def _mp_worker_entry(fn, rank, args, error_queue):
@@ -2702,7 +2809,6 @@ _CUDA_FIDELITY_DETAILS = {
 _CUDA_PLACEHOLDERS = frozenset((
     CUDAGraph, _CUDAGraphContext, CUDAPluggableAllocator, TorchFunctionMode,
     _api_cuda_ipc_collect, _api_cuda_memory__set_allocator_settings,
-    _api_mp_reductions_rebuild_cuda_tensor,
     _api_g__C__autograd__push_saved_tensors_default_hooks,
     _api_g__C__autograd__pop_saved_tensors_default_hooks,
     _api_cudnn_version, _api_cuda_backend_sdp_kernel,
@@ -2722,7 +2828,7 @@ def _register_cuda_fidelity(ctx):
     modules = ctx.registry.module_map
     namespaces = [("torch", ctx.target_namespace)]
     prefixes = ("torch.cuda", "torch.backends", "torch.accelerator", "torch._C")
-    ancillary = {"torch.overrides", "torch.multiprocessing.reductions",
+    ancillary = {"torch.overrides",
                  "torch.mps", "torch.cpu", "torch.npu", "torch.xpu", "torch.mtia"}
     namespaces.extend((name, module) for name, module in modules.items()
                       if name in ancillary or any(name == prefix or name.startswith(prefix + ".")

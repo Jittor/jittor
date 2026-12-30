@@ -466,6 +466,7 @@ struct SFRLAllocator : Allocator {
     void sync_and_clear_stream_blocks(std::unique_lock<std::recursive_mutex>* lock);
     CachingBlock* new_block(size_t size, size_t origin_size, CachingBlockPool* blocks, void* memory_ptr);
     void recycle_block(CachingBlock* block);
+    void release_for_driver(size_t bytes, std::unique_lock<std::recursive_mutex>* lock);
     void trim_before_growing(size_t need, std::unique_lock<std::recursive_mutex>* lock = nullptr);
     // An allocation the driver refused even after the retry, for the memory history.
     void note_history_oom(size_t requested);
@@ -502,6 +503,9 @@ struct SFRLAllocator : Allocator {
     virtual bool share_with(size_t size, size_t allocation, size_t offset) override;
     bool can_share() const override { return true; }
 };
+
+// Called outside the allocator by a device runtime before a lazy program load.
+void sfrl_reserve_for_driver(Device device, size_t available, size_t total);
 
 DECLARE_FLAG(int, use_sfrl_allocator);
 DECLARE_FLAG(int, sfrl_trim_before_grow);

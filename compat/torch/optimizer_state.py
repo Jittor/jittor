@@ -122,6 +122,26 @@ def _restore_state_buffer(value, param, existing, kind):
         return _native_optimizer_buffer(owned, existing)
 
 
+def _restore_adam_step(value, param, pg):
+    """Clone a loaded Adam/AdamW step tensor into owned storage matching moments."""
+    fused = bool(pg.get("fused") or pg.get("capturable"))
+    aligned = value
+    if fused:
+        if hasattr(aligned, "to") and type(aligned) is not jt.Var:
+            f32 = get_install_context(jt).target_namespace.float32
+            aligned = aligned.to(device=param.device, dtype=f32)
+        elif isinstance(aligned, jt.Var):
+            if _jittor_dtype_name(aligned.dtype) != "float32":
+                aligned = aligned.cast("float32")
+            p_backend = int(getattr(param, "placement_backend", -1))
+            if p_backend == 0:
+                aligned = aligned._copy_to_cpu()
+            elif p_backend > 0:
+                aligned = aligned.to_device(int(param.device_id))
+    with _placement_scope_like(aligned):
+        return aligned.clone().stop_grad()
+
+
 def _adagrad_step_tensor(value):
     """Create Torch's host step scalar through its placement-aware factory."""
     torch_owner = get_install_context(jt).target_namespace

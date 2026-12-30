@@ -544,6 +544,108 @@ def _snapshot_guard_value(value):
     return value
 
 
+def _same_input_containers(lhs, rhs):
+    """Exact structural + identity equality across plain argument containers."""
+    if type(lhs) is not type(rhs):
+        return False
+    if type(lhs) in (tuple, list):
+        return len(lhs) == len(rhs) and all(
+            _same_input_containers(a, b) for a, b in zip(lhs, rhs)
+        )
+    if type(lhs) is dict:
+        if len(lhs) != len(rhs):
+            return False
+        for (lk, lv), (rk, rv) in zip(lhs.items(), rhs.items()):
+            if lk != rk or type(lk) is not type(rk):
+                return False
+            if not _same_input_containers(lv, rv):
+                return False
+        return True
+    return lhs is rhs
+
+
+def _guards_retain_any(guards, targets):
+    """Return True if any guard closure/bound/slot state references a Var in `targets`."""
+    if not guards or not targets:
+        return False
+    import functools as _functools
+    import gc as _gc
+    import types as _types
+    target_ids = {id(t) for t in targets}
+    seen = set()
+    stack = []
+    for read, expected in guards:
+        stack.append(read)
+        stack.append(expected)
+    while stack:
+        obj = stack.pop()
+        oid = id(obj)
+        if oid in target_ids:
+            return True
+        if (oid in seen or obj is None
+                or isinstance(obj, (bool, int, float, str, bytes, type,
+                                    _types.ModuleType, _types.CodeType))):
+            continue
+        seen.add(oid)
+        if isinstance(obj, (tuple, list, set, frozenset)):
+            stack.extend(obj)
+            continue
+        if isinstance(obj, dict):
+            stack.extend(obj.keys())
+            stack.extend(obj.values())
+            continue
+        if isinstance(obj, _functools.partial):
+            stack.append(obj.func)
+            stack.append(obj.args)
+            if obj.keywords:
+                stack.append(obj.keywords)
+            continue
+        closure = getattr(obj, "__closure__", None)
+        if closure:
+            for cell in closure:
+                try:
+                    stack.append(cell.cell_contents)
+                except ValueError:
+                    pass
+        bound_self = getattr(obj, "__self__", None)
+        if bound_self is not None:
+            stack.append(bound_self)
+        bound_func = getattr(obj, "__func__", None)
+        if bound_func is not None:
+            stack.append(bound_func)
+        defaults = getattr(obj, "__defaults__", None)
+        if defaults:
+            stack.append(defaults)
+        kwdefaults = getattr(obj, "__kwdefaults__", None)
+        if kwdefaults:
+            stack.append(kwdefaults)
+        if not isinstance(obj, jt.Var) and not hasattr(obj, "__code__"):
+            od = getattr(obj, "__dict__", None)
+            if isinstance(od, dict):
+                stack.append(od)
+            for cls in type(obj).__mro__:
+                slots = cls.__dict__.get("__slots__")
+                if not slots:
+                    continue
+                if isinstance(slots, str):
+                    slots = (slots,)
+                for slot in slots:
+                    if slot in ("__dict__", "__weakref__"):
+                        continue
+                    if slot.startswith("__") and not slot.endswith("__"):
+                        attr = f"_{cls.__name__.lstrip('_')}{slot}"
+                    else:
+                        attr = slot
+                    try:
+                        stack.append(getattr(obj, attr))
+                    except AttributeError:
+                        pass
+            for ref in _gc.get_referents(obj):
+                if not isinstance(ref, (type, _types.ModuleType, _types.CodeType)):
+                    stack.append(ref)
+    return False
+
+
 def _guard_values_equal(lhs, rhs):
     if isinstance(lhs, np.ndarray) or isinstance(rhs, np.ndarray):
         return (isinstance(lhs, np.ndarray) and isinstance(rhs, np.ndarray)
@@ -741,7 +843,7 @@ class _StepRandom:
 
     def slot(self):
         if self.state is None:
-            self.state = live_array([self._seed, 0], self._advance, "int64")
+            self.state = live_array([self._seed, 0], self._advance, "int64").stop_grad()
         draw = self.draws
         self.draws += 1
         return draw
@@ -817,6 +919,54 @@ def random_keep(shape, p):
         if (n) jt_step_capture_keep<<<((n + 3) / 4 + 255) / 256, 256>>>(
             out0_p, n, (const long long*)in0_p, (long long)data["draw"], (float)data["p"]);
         """).stop_grad()
+
+
+def _reserve_live_rng_token():
+    """Reserve ``(full_64bit_seed, step_token)`` directly from backend RNG state.
+
+    Advances the backend stream counter/engine so sequential captures get
+    distinct seeds while any explicit reseed (including same-value A -> A)
+    resets the sequence deterministically without swallowing backend errors.
+    """
+    if jt.flags.use_cuda and getattr(jt.compiler, "has_acl", False):
+        dev = int(_core.current_device())
+        seed, step = _core._reserve_live_rng_token("acl", dev)
+        return int(seed), int(step)
+    seed, step = _core._reserve_live_rng_token("cpu", 0)
+    if jt.flags.use_cuda:
+        dev = int(_core.current_device())
+        step = int(step) ^ ((dev + 1) * 0x9e3779b97f4a7c15)
+    return int(seed), int(step)
+
+
+def can_use_live_rng():
+    """Whether an active step capture permits live device RNG draws."""
+    cap = _ACTIVE
+    return cap is not None and not _exact_refuses(cap)
+
+
+def live_rng_slot():
+    """Return ``(state_var, draw_slot)`` for an active step capture, or None.
+
+    Accelerator backends with their own device RNG kernel (such as Ascend ACL
+    dropout) can read ``[seed, base]`` from the same live ``int64[2]`` array
+    that ``_StepRandom`` advances before every replay, so recorded device graphs
+    produce independent draws on each step without depending on the host RNG.
+    """
+    cap = _ACTIVE
+    if cap is None or _exact_refuses(cap):
+        return None
+    if cap.random is None:
+        base_seed, step_tok = _reserve_live_rng_token()
+        # SplitMix64 mixing preserves all 64 bits of base_seed and step_tok
+        # into a non-negative int64 capture seed.
+        z = (base_seed ^ (((step_tok + 1) & 0xffffffffffffffff) * 0x9e3779b97f4a7c15)) & 0xffffffffffffffff
+        z = ((z ^ (z >> 30)) * 0xbf58476d1ce4e5b9) & 0xffffffffffffffff
+        z = ((z ^ (z >> 27)) * 0x94d049bb133111eb) & 0xffffffffffffffff
+        z = (z ^ (z >> 31)) & 0x7fffffffffffffff
+        cap.random = _StepRandom(z)
+    draw = cap.random.slot()
+    return cap.random.state, draw
 
 
 def _exact_refuses(cap):
@@ -904,7 +1054,7 @@ def _replayed_result(value, sources):
 
 class _Capture:
     __slots__ = ("inputs", "host_inputs", "outputs", "template", "roots", "state",
-                 "state_lists", "prologue", "guards", "fast_module_modes", "leaf_ptr_guards", "signature", "refused", "random",
+                 "state_lists", "prologue", "guards", "policy_guards", "fast_module_modes", "leaf_ptr_guards", "signature", "refused", "random",
                  "frozen_random", "exact", "graph_bytes", "private_input_bytes",
                  "packed_bytes", "published_gradients",
                  "gradient_leaves", "differentiable_leaves", "dynamic_prefix",
@@ -923,6 +1073,7 @@ class _Capture:
         self.post_stage_watched_vars = []
         self.ignored_readbacks = 0
         self.guards = []
+        self.policy_guards = []
         self.fast_module_modes = ()
         self.leaf_ptr_guards = None
         self.refused = None
@@ -1180,6 +1331,104 @@ def _write_back_in_graph(state, roots):
 
 
 _DEFAULT_TRY_STAGE_CUDA_STEP_INPUTS = getattr(_core, "_try_stage_cuda_step_inputs", None)
+_MAX_DIRECT_INPUT_VARIANTS = 4
+_DIRECT_INPUT_MIN_BYTES = 1 << 20
+_MAX_DIRECT_INPUT_TRACKED_KEYS = 64
+_MAX_DIRECT_VARIANT_OUT_BYTES = 2 << 30
+
+
+_UNSET = object()
+
+
+def _safe_template_eq(a, b):
+    """Equality check for template keys/contexts that never raises on tensor `__eq__`."""
+    if a is b:
+        return True
+    if isinstance(a, jt.Var) or isinstance(b, jt.Var):
+        return False
+    try:
+        return bool(a == b)
+    except (TypeError, RuntimeError, ValueError):
+        return False
+
+
+def _detach_and_release_direct_graph(direct_out_state, graph_out, handle):
+    """Detach direct outputs and release a captured graph handle (teardown-safe)."""
+    try:
+        if direct_out_state is not None and graph_out:
+            try:
+                _core._prepare_cuda_step_direct_outputs(
+                    direct_out_state, graph_out, True)
+            except RuntimeError:
+                # Match invalidate() teardown semantics: never abort graph_release
+                # or outer teardown on a runtime detach failure.
+                pass
+    finally:
+        if handle:
+            _core.graph_release(handle)
+
+
+def _same_output_template(a, b):
+    """Structural equality on `_output_template` trees without comparing prototype
+    dict/dataclass instances (which hold tensor values and raise on `!=`)."""
+    if type(a) is not tuple or type(b) is not tuple or len(a) != len(b):
+        return False
+    tag = a[0]
+    if tag != b[0]:
+        return False
+    if tag == "var":
+        return a[1] == b[1]
+    if tag == "const":
+        va, vb = a[1], b[1]
+        if type(va) is not type(vb):
+            return False
+        if va is None or isinstance(va, (bool, int, float, str, type)):
+            return va == vb
+        return va is vb
+    if tag in ("seq", "namedtuple"):
+        return (a[1] is b[1] and len(a[2]) == len(b[2])
+                and all(_same_output_template(x, y) for x, y in zip(a[2], b[2])))
+    if tag in ("dict", "dataclass"):
+        if type(a[1]) is not type(b[1]) or len(a[2]) != len(b[2]):
+            return False
+        for (ka, va), (kb, vb) in zip(a[2], b[2]):
+            if not _safe_template_eq(ka, kb) or not _same_output_template(va, vb):
+                return False
+        return True
+    if tag == "state":
+        if a[1] is not b[1] or len(a[2]) != len(b[2]):
+            return False
+        for (ka, va), (kb, vb) in zip(a[2], b[2]):
+            if ka != kb or not _same_output_template(va, vb):
+                return False
+        return True
+    if tag == "pytree":
+        return (a[1] is b[1] and type(a[2]) is type(b[2])
+                and _safe_template_eq(a[2], b[2])
+                and len(a[3]) == len(b[3])
+                and all(_same_output_template(x, y) for x, y in zip(a[3], b[3])))
+    return False
+
+
+class _DirectInputVariant:
+    """Captured device graph bound directly to one recurring caller input pointer set."""
+    __slots__ = (
+        "handle", "graph_out", "direct_out_state", "fast_replay",
+        "pool", "rebuilder", "out_bytes", "in_flight", "retired", "released",
+    )
+
+    def __init__(self, handle, graph_out, direct_out_state, fast_replay,
+                 pool, rebuilder, out_bytes):
+        self.handle = handle
+        self.graph_out = graph_out
+        self.direct_out_state = direct_out_state
+        self.fast_replay = fast_replay
+        self.pool = pool
+        self.rebuilder = rebuilder
+        self.out_bytes = out_bytes
+        self.in_flight = 0
+        self.retired = False
+        self.released = False
 
 
 class StepCapture:
@@ -1219,6 +1468,19 @@ class StepCapture:
         self._fast_rebuilder = None
         self._fast_has_state = False
         self._fast_has_constant_inputs = False
+        self._fast_expect_no_grad = True
+        self._direct_variants = ()
+        self._direct_variant_capsules = []
+        self._direct_variant_keys = set()
+        self._direct_ptr_hits = {}
+        self._direct_disabled = False
+        self._direct_recording = False
+        self._direct_gen = 0
+        self._direct_inflight = 0
+        self._direct_used = False
+        self._direct_mt_synced = False
+        self._direct_pending_variant = None
+        self._direct_lock = threading.Condition(threading.Lock())
         self._owner_thread = threading.get_ident()
         self._multi_thread = False
         self._init_cudagraph_epoch = _core._step_cudagraph_mark_epoch()
@@ -2181,12 +2443,13 @@ class StepCapture:
                     _core._prepare_cuda_step_direct_outputs(
                         self._direct_out_state, self._graph_out, True)
                 _core.graph_release(self._cuda_graph)
-                self._cuda_graph = 0
-                self._graph_out = None
-                self._direct_out_state = None
                 self._fast_replay = None
                 self._fast_replay_output_kind = -1
                 self._fast_rebuilder = None
+                self._cuda_graph = 0
+                self._graph_out = None
+                self._direct_out_state = None
+                self._retire_direct_variants()
                 self._graph_has_host_prefix = False
                 self._graph_has_dynamic_prefix = False
                 self._graph_host_prefix_bytes = 0
@@ -2284,27 +2547,545 @@ class StepCapture:
             self._fast_rebuilder = _compile_rebuilder(template) if output_kind == 3 else None
             self._fast_has_state = bool(olds)
             self._fast_has_constant_inputs = bool(cap.constant_inputs)
+            self._fast_expect_no_grad = bool(jt.flags.no_grad)
+
+    def _release_direct_variant(self, variant):
+        handle = variant.handle
+        variant.handle = 0
+        try:
+            _detach_and_release_direct_graph(
+                variant.direct_out_state, variant.graph_out, handle)
+        finally:
+            # Drop pool/rebuilder strictly AFTER graph_release(handle) so the
+            # underlying `_GraphPool` always outlives its graph executable.
+            variant.pool = None
+            variant.rebuilder = None
+
+    def _release_variants_unlocked(self, variants):
+        for variant in variants:
+            try:
+                self._release_direct_variant(variant)
+            except RuntimeError:
+                # Match invalidate() teardown semantics: finish releasing remaining
+                # variants rather than leaking handles on a runtime release failure.
+                pass
+
+    def _retire_direct_variants(self, mark_multi_thread=False):
+        to_release = []
+        need_mt_sync = False
+        with self._direct_lock:
+            if mark_multi_thread:
+                self._multi_thread = True
+            self._direct_gen += 1
+            variants = self._direct_variants
+            self._direct_variants = ()
+            self._direct_variant_capsules = []
+            self._direct_variant_keys = set()
+            self._direct_ptr_hits = {}
+            self._direct_disabled = False
+            if self._direct_pending_variant is not None:
+                self._direct_pending_variant.retired = True
+                _core._retire_fast_cuda_step_replay(self._direct_pending_variant.fast_replay)
+            for variant in variants:
+                variant.retired = True
+                _core._retire_fast_cuda_step_replay(variant.fast_replay)
+                if variant.in_flight == 0 and not variant.released:
+                    variant.released = True
+                    to_release.append(variant)
+            # Non-owner threads must wait for any owner-thread direct-variant
+            # recording or in-flight launch on `self._pool` before launching
+            # base `fast` on a different stream. Safe from deadlock: only
+            # `self._owner_thread` records or holds `_direct_inflight > 0`, and
+            # both always notify in `finally`.
+            if mark_multi_thread:
+                while self._direct_recording or self._direct_inflight > 0:
+                    self._direct_lock.wait()
+                need_mt_sync = self._direct_used and not self._direct_mt_synced
+        if to_release:
+            self._release_variants_unlocked(to_release)
+        if need_mt_sync:
+            # One-time single-thread -> multi-thread handoff: drain any prior
+            # owner-thread direct-variant kernels sharing `self._pool` before
+            # a non-owner thread launches base `fast` on another stream.
+            _core.sync_all(True)
+            with self._direct_lock:
+                self._direct_mt_synced = True
+
+    def _acquire_direct_snapshot(self):
+        with self._direct_lock:
+            if self._multi_thread or not self._direct_variants:
+                return None, None, _UNSET
+            snapshot = self._direct_variants
+            caps = self._direct_variant_capsules
+            rebuilder = snapshot[0].rebuilder
+            self._direct_inflight += 1
+            self._direct_used = True
+            for variant in snapshot:
+                variant.in_flight += 1
+            return snapshot, caps, rebuilder
+
+    def _end_direct_inflight(self, snapshot):
+        to_release = []
+        with self._direct_lock:
+            self._direct_inflight -= 1
+            for variant in snapshot:
+                variant.in_flight -= 1
+                if variant.retired and variant.in_flight == 0 and not variant.released:
+                    variant.released = True
+                    to_release.append(variant)
+            if self._direct_inflight == 0:
+                self._direct_lock.notify_all()
+        if to_release:
+            self._release_variants_unlocked(to_release)
+
+    def _finish_fast_replay(self, out, rebuilder=_UNSET, count_replay=True):
+        if count_replay:
+            self._cap_replays += 1
+            self.stats["replayed"] += 1
+            self.stats["graph"] += 1
+        rb = self._fast_rebuilder if rebuilder is _UNSET else rebuilder
+        if rb is not None:
+            return rb(out)
+        return out
+
+    def _can_use_direct_variants(self, cap, pool):
+        if (cap is None or not self._cuda_graph or self._fast_replay is None
+                or pool is None or self._graph_out is None
+                or self._graph_has_host_prefix or cap.dynamic_prefix is not None
+                or cap.host_inputs or cap.mutated_inputs or cap.post_stage_checks
+                or cap.state or cap.state_lists[0] or cap.prologue
+                or cap.constant_inputs or cap.random is not None or cap.frozen_random
+                or cap.differentiable_leaves or cap.scalar_guards
+                or not cap.inputs or self._multi_thread):
+            return False
+        io_bytes = sum(int(t.numel()) * _element_size(t.dtype) for t in cap.inputs)
+        io_bytes += sum(int(t.numel()) * _element_size(t.dtype) for t in cap.outputs)
+        return io_bytes >= _DIRECT_INPUT_MIN_BYTES
+
+    def _maybe_try_direct_variant(self, args, kwargs):
+        if bool(jt.flags.no_grad) != self._fast_expect_no_grad:
+            return None
+        with self._direct_lock:
+            if (self._multi_thread or self._direct_disabled or self._direct_recording
+                    or len(self._direct_variants) >= _MAX_DIRECT_INPUT_VARIANTS):
+                return None
+            cap = self._capture
+            fast = self._fast_replay
+            pool = self._pool
+            rebuilder = self._fast_rebuilder
+            if cap is None or fast is None or pool is None:
+                return None
+            gen = self._direct_gen
+            self._direct_recording = True
+        replay_result = None
+        try:
+            if not self._can_use_direct_variants(cap, pool):
+                with self._direct_lock:
+                    if self._direct_gen == gen:
+                        self._direct_disabled = True
+                return None
+            kw_arg = kwargs if kwargs else None
+            if not _core._match_fast_cuda_step_replay_args(fast, args, kw_arg):
+                return None
+            given = _input_vars((args, kwargs), [])
+            if len(given) != len(cap.inputs):
+                return None
+            ptrs = []
+            for g, c_in in zip(given, cap.inputs):
+                if (not g.is_finished or g.shape != c_in.shape or g.dtype != c_in.dtype
+                        or not g._storage_is_contiguous()
+                        or g.location() != "device"
+                        or (not jt.flags.no_grad and g.requires_grad)):
+                    return None
+                p = int(g._mem_ptr_now)
+                if not p:
+                    return None
+                ptrs.append(p)
+            key = tuple(ptrs)
+            with self._direct_lock:
+                if self._multi_thread or self._direct_gen != gen or self._capture is not cap:
+                    return None
+                if key in self._direct_variant_keys:
+                    return None
+                if (len(self._direct_ptr_hits) >= _MAX_DIRECT_INPUT_TRACKED_KEYS
+                        and key not in self._direct_ptr_hits):
+                    self._direct_disabled = True
+                    return None
+                hits = self._direct_ptr_hits.get(key, 0) + 1
+                self._direct_ptr_hits[key] = hits
+                if hits < 2:
+                    return None
+            # Validate every base-capture guard before speculative tracing.
+            if self._stale(cap, args, kwargs) is not None:
+                return None
+            variant = self._record_direct_input_variant(
+                cap, gen, pool, rebuilder, given, args, kwargs)
+            if variant is None:
+                return None
+            # Verify generation & multi-thread BEFORE running initial replay, and
+            # track in_flight so concurrent invalidation / multi-thread handoff
+            # defers release cleanly.
+            with self._direct_lock:
+                if (self._multi_thread or self._direct_gen != gen
+                        or self._capture is not cap):
+                    _core._retire_fast_cuda_step_replay(variant.fast_replay)
+                    variant.retired = True
+                    variant.released = True
+                    stale_variant = variant
+                else:
+                    variant.in_flight = 1
+                    self._direct_inflight += 1
+                    self._direct_used = True
+                    self._direct_pending_variant = variant
+                    stale_variant = None
+            if stale_variant is not None:
+                self._release_direct_variant(stale_variant)
+                return None
+            out = None
+            try:
+                out = _core._try_fast_cuda_step_replay(variant.fast_replay, args, kw_arg)
+            except BaseException:
+                with self._direct_lock:
+                    if self._direct_pending_variant is variant:
+                        self._direct_pending_variant = None
+                    variant.in_flight = 0
+                    self._direct_inflight -= 1
+                    variant.retired = True
+                    variant.released = True
+                    if self._direct_inflight == 0:
+                        self._direct_lock.notify_all()
+                self._release_direct_variant(variant)
+                raise
+            if out is None:
+                with self._direct_lock:
+                    if self._direct_pending_variant is variant:
+                        self._direct_pending_variant = None
+                    was_retired = variant.retired
+                    variant.in_flight = 0
+                    self._direct_inflight -= 1
+                    variant.retired = True
+                    variant.released = True
+                    if self._direct_gen == gen and not was_retired:
+                        self._direct_disabled = True
+                    if self._direct_inflight == 0:
+                        self._direct_lock.notify_all()
+                self._release_direct_variant(variant)
+                return None
+            commit_ok = False
+            with self._direct_lock:
+                if self._direct_pending_variant is variant:
+                    self._direct_pending_variant = None
+                variant.in_flight = 0
+                self._direct_inflight -= 1
+                if self._direct_inflight == 0:
+                    self._direct_lock.notify_all()
+                if (not self._multi_thread and self._direct_gen == gen
+                        and self._capture is cap and not variant.retired
+                        and key not in self._direct_variant_keys
+                        and len(self._direct_variants) < _MAX_DIRECT_INPUT_VARIANTS):
+                    self._direct_variants = self._direct_variants + (variant,)
+                    self._direct_variant_capsules = (
+                        list(self._direct_variant_capsules) + [variant.fast_replay]
+                    )
+                    self._direct_variant_keys.add(key)
+                    commit_ok = True
+                else:
+                    variant.retired = True
+                    variant.released = True
+                    _core._retire_fast_cuda_step_replay(variant.fast_replay)
+            if not commit_ok:
+                self._release_direct_variant(variant)
+                replay_result = (out, rebuilder, False)
+            else:
+                replay_result = (out, rebuilder, True)
+        finally:
+            with self._direct_lock:
+                self._direct_recording = False
+                self._direct_lock.notify_all()
+        if replay_result is not None:
+            r_out, r_rb, r_count = replay_result
+            return self._finish_fast_replay(r_out, rebuilder=r_rb, count_replay=r_count)
+        return None
+
+    def _record_direct_input_variant(self, cap, gen, pool, rebuilder, given, args, kwargs):
+        global _ACTIVE
+        out_bytes = sum(int(t.numel()) * _element_size(t.dtype) for t in cap.outputs)
+        with self._direct_lock:
+            if self._multi_thread or self._direct_gen != gen or self._capture is not cap:
+                return None
+            used_out_bytes = sum(var.out_bytes for var in self._direct_variants) + out_bytes
+            existing_outs = list(self._graph_out or ())
+            for var in self._direct_variants:
+                existing_outs.extend(var.graph_out)
+        limit = self._max_retained_bytes
+        if ((limit and cap.graph_bytes + used_out_bytes > limit)
+                or used_out_bytes > _MAX_DIRECT_VARIANT_OUT_BYTES):
+            with self._direct_lock:
+                if self._direct_gen == gen:
+                    self._direct_disabled = True
+            return None
+        # Refuse if any caller input aliases existing graph outputs or any
+        # base-capture non-input (closure/parameter) leaf — including exact
+        # identity `x = w` — so closure leaves never lose migration guards.
+        base_input_ptrs = {ci.var_ptr for ci in cap.inputs}
+        base_non_input_leaves = [
+            leaf for leaf in _core._step_leaf_holders(cap.roots)
+            if leaf.var_ptr not in base_input_ptrs
+        ]
+        if cap.folded_leaves:
+            base_non_input_leaves.extend(h for h, _, _ in cap.folded_leaves)
+        if cap.leaf_ptr_guards:
+            base_non_input_leaves.extend(h for h, _ in cap.leaf_ptr_guards)
+        for g in given:
+            for o in existing_outs:
+                if o is not None and _vars_alias_storage(g, o):
+                    return None
+            for leaf in base_non_input_leaves:
+                if leaf is not None and _vars_alias_storage(g, leaf):
+                    return None
+        host_objects = None
+        host_before = None
+        if cap.object_arguments is not None:
+            host_objects, _, _ = cap.object_arguments
+            host_before = _host_state(host_objects)
+        before_keep = jt.flags.keep_graph
+        flush_before = jt.flags.auto_flush_ops
+        async_flush_before = jt.flags.async_flush_ops
+        rank_before = jt.flags.auto_compile_shapes_rank
+        prev_active = _ACTIVE
+        v_cap = _Capture()
+        v_cap.exact = self._exact_random
+        v_roots = []
+        state_records = []
+        handle = 0
+        direct_out_state = None
+        outs = None
+        handed_off = False
+
+        def disable_direct():
+            with self._direct_lock:
+                if self._direct_gen == gen:
+                    self._direct_disabled = True
+
+        # Outermost finally unconditionally restores global _ACTIVE and jt.flags;
+        # middle finally releases kept v_roots; inner finally rolls back state
+        # records and releases uncommitted graph handles.
+        try:
+            jt.flags.auto_flush_ops = 0
+            jt.flags.async_flush_ops = 0
+            jt.flags.keep_graph = 2
+            if rank_before > 4:
+                jt.flags.auto_compile_shapes_rank = 4
+            try:
+                try:
+                    _ACTIVE = v_cap
+                    start_readbacks = _core._host_readback_count()
+                    v_cap.start_readbacks = start_readbacks
+                    args_copy, kwargs_copy = _map_inputs((args, kwargs), lambda v: v)
+                    _core._state_capture_begin()
+                    try:
+                        with _capture_barriers() as barriers, _no_auto():
+                            v_result = self._fn(*args_copy, **kwargs_copy)
+                    finally:
+                        state_records = _core._state_capture_end()
+                        _ACTIVE = prev_active
+                    expected_fn_guards = len(cap.guards) - len(cap.policy_guards)
+                    if (state_records or barriers
+                            or not _same_input_containers((args_copy, kwargs_copy), (args, kwargs))
+                            or v_cap.refused is not None or v_cap.random is not None
+                            or v_cap.prologue or v_cap.post_stage_checks
+                            or v_cap.published_gradients
+                            or v_cap.scalar_guards or v_cap.extra_folded_leaves
+                            or v_cap.shape_dependencies
+                            or len(v_cap.guards) != expected_fn_guards
+                            or _guards_retain_any(v_cap.guards, given)
+                            or (_core._host_readback_count() - v_cap.ignored_readbacks) != start_readbacks
+                            or _graph_has_nondeterministic_op()
+                            or (host_objects is not None
+                                and (host_before is None
+                                     or _host_state(host_objects) != host_before))):
+                        disable_direct()
+                        return None
+                    v_outs = []
+                    try:
+                        v_template = _output_template(
+                            v_result, v_outs, {},
+                            _object_ids((args_copy, kwargs_copy)) | _object_ids((args, kwargs)))
+                    except _Unreplayable:
+                        disable_direct()
+                        return None
+                    v_outs[:] = [_dense(o) for o in v_outs]
+                    if (not _same_output_template(v_template, cap.template)
+                            or len(v_outs) != len(cap.outputs)
+                            or any(a.shape != b.shape or a.dtype != b.dtype
+                                   for a, b in zip(v_outs, cap.outputs))):
+                        disable_direct()
+                        return None
+                    v_roots = [o for o in v_outs if not o.is_finished]
+                    if (not v_roots or len(v_roots) != len(v_outs)
+                            or _core.graph_host_work(v_roots)):
+                        disable_direct()
+                        return None
+                    given_var_ptrs = {g.var_ptr for g in given}
+                    v_non_input_leaves = list(base_non_input_leaves)
+                    v_non_input_leaves.extend(
+                        leaf for leaf in _core._step_leaf_holders(v_roots)
+                        if leaf.var_ptr not in given_var_ptrs
+                    )
+                    for g in given:
+                        if any(_vars_alias_storage(g, leaf) for leaf in v_non_input_leaves):
+                            return None
+                    protected_base = list(given) + existing_outs + v_non_input_leaves
+                    # Speculative device warmup + graph capture: catch RuntimeError
+                    # narrowly so OOM/capture failures disable direct variants and
+                    # fall back cleanly to base `self._fast_replay`.
+                    try:
+                        # Warm up once outside the private graph pool so v_outs acquire
+                        # default-allocator direct output addresses and complete lazy init.
+                        jt.sync(v_roots, False, False)
+                        direct_ptrs = []
+                        for idx, o in enumerate(v_outs):
+                            prot = protected_base + [other for j, other in enumerate(v_outs) if j != idx]
+                            ptr = _core._cuda_graph_direct_output_ptr(o, prot)
+                            if not ptr:
+                                # Refuse direct-input variants unless every output is directly
+                                # owned, avoiding any copied source lifetime ambiguity.
+                                disable_direct()
+                                return None
+                            direct_ptrs.append(ptr)
+                        with self._direct_lock:
+                            if self._multi_thread or self._direct_gen != gen or self._capture is not cap:
+                                return None
+                        direct_moved = False
+                        with _pool_scope(pool, allocate=True):
+                            if not _core.graph_capture_begin():
+                                disable_direct()
+                                return None
+                            try:
+                                jt.sync(v_roots, False, False)
+                                with jt.no_grad():
+                                    for src, ptr in zip(v_outs, direct_ptrs):
+                                        if _core._cuda_graph_direct_output_ptr(src, None) != ptr:
+                                            direct_moved = True
+                                            break
+                            finally:
+                                handle = _core.graph_capture_end()
+                        if not handle or direct_moved:
+                            disable_direct()
+                            return None
+                        outs = []
+                        for src in v_outs:
+                            ready = _core._make_ready_cuda_graph_output(src)
+                            if ready is None:
+                                disable_direct()
+                                return None
+                            outs.append(ready)
+                        _core.graph_bind_leaves(handle, v_outs, given)
+                        direct_out_state = _core._create_cuda_step_direct_out_state(
+                            outs, self._init_cudagraph_epoch)
+                        obj_args_arg = None
+                        if cap.object_arguments is not None:
+                            objects, _, reads = cap.object_arguments
+                            obj_args_arg = (objects, reads if reads else None)
+                        leaf_ptr_guards_arg = cap.leaf_ptr_guards if cap.leaf_ptr_guards else None
+                        out_reqs = [bool(t.requires_grad) for t in cap.outputs]
+                        variant_guards = list(v_cap.guards) + list(cap.policy_guards)
+                        variant_capsule = _core._build_fast_cuda_step_replay(
+                            handle, pool.handle, bool(self._guard_external_backward),
+                            bool(self._fast_expect_no_grad), args, kwargs if kwargs else None,
+                            given, (), cap.folded_leaves,
+                            cap.gradient_leaves if cap.gradient_leaves else None,
+                            (), None, None,
+                            variant_guards if variant_guards else None,
+                            None,
+                            out_reqs,
+                            cap.differentiable_leaves if cap.differentiable_leaves else None,
+                            outs, self._fast_replay_output_kind,
+                            obj_args_arg, None, leaf_ptr_guards_arg,
+                            direct_out_state,
+                            cap.fast_module_modes if cap.fast_module_modes else None,
+                            True,  # direct_inputs=True
+                        )
+                    except RuntimeError:
+                        disable_direct()
+                        return None
+                    if variant_capsule is None:
+                        disable_direct()
+                        return None
+                    # Release kept roots BEFORE transferring ownership so no
+                    # post-handoff exception can strand `handle` without an owner.
+                    while v_roots:
+                        r = v_roots.pop()
+                        if not r.is_finished:
+                            r._release_kept()
+                    variant = _DirectInputVariant(
+                        handle, outs, direct_out_state, variant_capsule,
+                        pool, rebuilder, out_bytes)
+                    handed_off = True
+                    return variant
+                finally:
+                    v_cap.pure_code.clear()
+                    v_cap.short_attention.clear()
+                    v_cap.mask_terms.clear()
+                    v_cap.pure_unary.clear()
+                    if state_records:
+                        with jt.no_grad():
+                            for holder, old, _ in reversed(state_records):
+                                holder._update(old)
+                    if not handed_off:
+                        _detach_and_release_direct_graph(
+                            direct_out_state, outs, handle)
+            finally:
+                for r in v_roots:
+                    if not r.is_finished:
+                        r._release_kept()
+        finally:
+            _ACTIVE = prev_active
+            jt.flags.auto_compile_shapes_rank = rank_before
+            jt.flags.keep_graph = before_keep
+            jt.flags.async_flush_ops = async_flush_before
+            jt.flags.auto_flush_ops = flush_before
 
     def __call__(self, *args, **kwargs):
         fast = self._fast_replay
         if (fast is not None
                 and _DEFAULT_TRY_STAGE_CUDA_STEP_INPUTS is not None
                 and _core._try_stage_cuda_step_inputs is _DEFAULT_TRY_STAGE_CUDA_STEP_INPUTS):
-            if (self._fast_has_state and not self._fast_has_constant_inputs
-                    and jt.flags.no_grad and not jt.flags.keep_graph
-                    and not _core.graph_capture_active()):
-                pending = _collect_pending_inputs(args, kwargs)
-                if pending:
-                    jt.sync(pending, False, False)
-            out = _core._try_fast_cuda_step_replay(fast, args, kwargs if kwargs else None)
-            if out is not None:
-                self._cap_replays += 1
-                self.stats["replayed"] += 1
-                self.stats["graph"] += 1
-                rebuilder = self._fast_rebuilder
-                if rebuilder is not None:
-                    return rebuilder(out)
-                return out
+            if self._owner_thread != threading.get_ident():
+                if (not self._multi_thread or self._direct_recording
+                        or self._direct_inflight > 0
+                        or (self._direct_used and not self._direct_mt_synced)):
+                    self._retire_direct_variants(mark_multi_thread=True)
+            elif (not self._multi_thread and not jt.flags.keep_graph
+                    and not _core.graph_capture_active()
+                    and not _core._state_capture_active()):
+                snapshot, caps, rebuilder = self._acquire_direct_snapshot()
+                if snapshot is not None:
+                    try:
+                        out = _core._try_fast_cuda_step_replay_any(
+                            caps, args, kwargs if kwargs else None)
+                    finally:
+                        self._end_direct_inflight(snapshot)
+                    if out is not None:
+                        return self._finish_fast_replay(out, rebuilder=rebuilder)
+                if (not self._multi_thread and not self._direct_disabled
+                        and len(self._direct_variants) < _MAX_DIRECT_INPUT_VARIANTS):
+                    d_out = self._maybe_try_direct_variant(args, kwargs)
+                    if d_out is not None:
+                        return d_out
+            # Re-read self._fast_replay in case a guard/callback or concurrent thread
+            # invalidated the capture before fallback replay.
+            fast = self._fast_replay
+            if fast is not None:
+                if (self._fast_has_state and not self._fast_has_constant_inputs
+                        and jt.flags.no_grad and not jt.flags.keep_graph
+                        and not _core.graph_capture_active()):
+                    pending = _collect_pending_inputs(args, kwargs)
+                    if pending:
+                        jt.sync(pending, False, False)
+                out = _core._try_fast_cuda_step_replay(fast, args, kwargs if kwargs else None)
+                if out is not None:
+                    return self._finish_fast_replay(out)
         fast = None
         if _core.graph_capture_active():
             # Leave leaf synchronization and graph recording to the caller.
@@ -2474,6 +3255,7 @@ class StepCapture:
         self._fast_rebuilder = None
         self._fast_has_state = False
         self._fast_has_constant_inputs = False
+        self._retire_direct_variants()
         if self._direct_out_state is not None and self._graph_out:
             try:
                 _core._prepare_cuda_step_direct_outputs(
@@ -2575,8 +3357,12 @@ class _PolicyStep(StepCapture):
         ref = self._module_ref
         cap.leaf_ptr_guards = [(v, v.var_ptr) for v in leaves]
         bindings = _ModuleBindings(module)
-        cap.guards.append((_make_fast_module_bindings_guard(bindings), True))
-        cap.guards.append((lambda: _training(ref()), _training(module)))
+        policy_guards = [
+            (_make_fast_module_bindings_guard(bindings), True),
+            (lambda: _training(ref()), _training(module)),
+        ]
+        cap.policy_guards.extend(policy_guards)
+        cap.guards.extend(policy_guards)
         return cap, result
 
 
