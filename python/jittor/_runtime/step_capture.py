@@ -741,7 +741,7 @@ class _StepRandom:
 
     def slot(self):
         if self.state is None:
-            self.state = live_array([self._seed, 0], self._advance, "int64")
+            self.state = live_array([self._seed, 0], self._advance, "int64").stop_grad()
         draw = self.draws
         self.draws += 1
         return draw
@@ -817,6 +817,63 @@ def random_keep(shape, p):
         if (n) jt_step_capture_keep<<<((n + 3) / 4 + 255) / 256, 256>>>(
             out0_p, n, (const long long*)in0_p, (long long)data["draw"], (float)data["p"]);
         """).stop_grad()
+
+
+_RNG_CAPTURE_SEQ_BY_KEY = {}
+
+
+def _active_rng_seed_key():
+    """Return ``(backend_key, device_index, full_64bit_seed)`` for live device RNG."""
+    try:
+        if jt.flags.use_cuda:
+            if getattr(jt.compiler, "has_acl", False):
+                backend = "acl"
+            elif getattr(jt.compiler, "has_rocm", False):
+                backend = "rocm"
+            else:
+                backend = "cuda"
+            dev = int(_core.current_device()) if hasattr(_core, "current_device") else 0
+            if hasattr(_core, "rng_initial_seed"):
+                return backend, dev, int(_core.rng_initial_seed(backend, dev))
+        if hasattr(_core, "rng_initial_seed"):
+            return "cpu", 0, int(_core.rng_initial_seed("cpu", 0))
+    except Exception:
+        pass
+    return "host", 0, int(jt.get_seed()) & 0xffffffffffffffff
+
+
+def can_use_live_rng():
+    """Whether an active step capture permits live device RNG draws."""
+    cap = _ACTIVE
+    return cap is not None and not _exact_refuses(cap)
+
+
+def live_rng_slot():
+    """Return ``(state_var, draw_slot)`` for an active step capture, or None.
+
+    Accelerator backends with their own device RNG kernel (such as Ascend ACL
+    dropout) can read ``[seed, base]`` from the same live ``int64[2]`` array
+    that ``_StepRandom`` advances before every replay, so recorded device graphs
+    produce independent draws on each step without depending on the host RNG.
+    """
+    cap = _ACTIVE
+    if cap is None or _exact_refuses(cap):
+        return None
+    if cap.random is None:
+        backend, dev, base_seed = _active_rng_seed_key()
+        seq_key = (backend, dev)
+        prev_seed, seq = _RNG_CAPTURE_SEQ_BY_KEY.get(seq_key, (None, 0))
+        seq = (seq + 1) if prev_seed == base_seed else 1
+        _RNG_CAPTURE_SEQ_BY_KEY[seq_key] = (base_seed, seq)
+        # SplitMix64 mixing preserves all 64 bits of base_seed (including upper 32 bits)
+        # and resets sequence when the device RNG is reseeded.
+        z = (base_seed ^ (seq * 0x9e3779b97f4a7c15)) & 0xffffffffffffffff
+        z = ((z ^ (z >> 30)) * 0xbf58476d1ce4e5b9) & 0xffffffffffffffff
+        z = ((z ^ (z >> 27)) * 0x94d049bb133111eb) & 0xffffffffffffffff
+        z = (z ^ (z >> 31)) & 0x7fffffffffffffff
+        cap.random = _StepRandom(z)
+    draw = cap.random.slot()
+    return cap.random.state, draw
 
 
 def _exact_refuses(cap):
