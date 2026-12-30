@@ -39,6 +39,20 @@ EXTERN_LIB bool acl_eager_stack(const std::vector<Var*>& inputs, int dim, Var* o
 EXTERN_LIB bool acl_eager_layer_norm(Var* x, Var* weight, Var* bias, double eps, Var* out);
 EXTERN_LIB bool acl_eager_rms_norm(Var* x, Var* weight, double eps, Var* out);
 EXTERN_LIB bool acl_eager_cumsum(Var* x, int dim, Var* out);
+EXTERN_LIB bool acl_eager_scatter_inplace(
+    Var* dst, int dim, Var* idx, Var* src, bool is_add, bool zero_first);
+EXTERN_LIB bool acl_eager_topk(
+    Var* x, int64_t k, int dim, bool largest, bool sorted, Var* out_vals, Var* out_idxs);
+EXTERN_LIB bool acl_eager_sort(
+    Var* x, int dim, bool descending, bool stable, Var* out_vals, Var* out_idxs);
+EXTERN_LIB bool acl_eager_group_norm(
+    Var* x, Var* weight, Var* bias, int64_t num_groups, double eps, Var* out);
+EXTERN_LIB bool acl_eager_reduce(
+    Var* x, const std::vector<int64_t>& dims, bool keepdim, bool is_mean, Var* out);
+EXTERN_LIB bool acl_eager_arg_reduce(
+    Var* x, int dim, bool keepdim, bool is_min, Var* out);
+EXTERN_LIB bool acl_eager_sdpa(
+    Var* q, Var* k, Var* v, double scale, bool is_causal, Var* out);
 EXTERN_LIB bool acl_soc_supports_bfloat16();
 
 } // namespace jittor
