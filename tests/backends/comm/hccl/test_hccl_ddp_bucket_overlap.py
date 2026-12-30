@@ -43,6 +43,9 @@ def test_hccl_ddp_overlap_static_invariants():
     assert "saved_storage_readers(all_vars)" in src
     assert "saved_storage_readers(all_written_and_chain)" in src
     assert "hccl_ddp_last_call_overlapped" in src
+    assert "vh->var_holder_next != vh" in src
+    assert "st.in_flight" in src
+    assert src.index("if (st.in_flight)") < src.index("vh->var_holder_next != vh")
     assert "v->share_src || v->share_next || !v->_outputs.empty()" in src
     assert "v->placement.device.backend != BackendId::Acl" in src
     # P1 regression guards: preserve #18671 is_hccl=True & isolate NCCL from HCCL overlap flag.
@@ -345,6 +348,24 @@ ok_cpu = fast_ddp([p_cpu0, p_cpu1], [1, 1], 0.5, 0)
 assert ok_cpu is False, f"expected False for explicit CPU pending grad, got {ok_cpu}"
 jt.sync_all(True)
 np.testing.assert_allclose(p_cpu0.numpy(), np.full((32,), 2.0, dtype=np.float32))
+
+# 3) Pending detached grad with an extra exact-Var alias (`g._alias()`) must return
+#    False cleanly (never mutate the external alias in place) and keep overlapped=False.
+#    Use rank-dependent values so an accidental all-reduce/average would change the value.
+rank = dist.get_rank()
+local_val = float((rank + 1) * 5.0)
+x_alias = jt.array(np.full((64,), local_val, dtype=np.float32))
+y_alias = jt.array(np.full((64,), local_val + 2.0, dtype=np.float32))
+jt.sync_all(True)
+p_a0 = (x_alias * 2.0).detach()
+p_a1 = (y_alias * 2.0).detach()
+assert not p_a0.is_finished and not p_a1.is_finished, "expected unfinished detached gradients"
+extra_alias = p_a0._alias()
+ok_alias = fast_ddp([p_a0, p_a1], [1, 1], 0.5, 0)
+assert ok_alias is False, f"expected False for exact-Var alias, got {ok_alias}"
+assert hccl_lib.hccl_ddp_last_call_overlapped() is False
+jt.sync_all(True)
+np.testing.assert_allclose(extra_alias.numpy(), np.full((64,), local_val * 2.0, dtype=np.float32))
 
 dist.barrier()
 dist.destroy_process_group()
