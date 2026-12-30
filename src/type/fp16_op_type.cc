@@ -33,6 +33,10 @@ struct FP16OpType : OpByType {
                 found_bf16 = 1;
         }
         if (!found_fp16) return "";
+        if (args.size() >= 4 && args[0] == "cast" && args[1] == "uint8" &&
+                (args[3] == "float16" || args[3] == "bfloat16")) {
+            return format("((uint8)(int64)(float32($2)))", args);
+        }
 #ifdef IS_ROCM
         const bool rocm_bf16 = is_cuda && found_bf16;
 #else
