@@ -127,12 +127,17 @@ def _fixed_tree_sum_last(v, jt):
 
 
 def _rms_normalize_portable(norm_in, eps_f, acc_dtype, batch_invariant, jt):
-    """Overflow-safe differentiable RMS normalization along the last dimension."""
+    """Overflow- and underflow-safe differentiable RMS normalization along the last dimension."""
+    lo = 1e-100 if acc_dtype == "float64" else 1e-15
     hi = 1e100 if acc_dtype == "float64" else 1e15
     amax = jt.abs(norm_in).max(dim=-1, keepdims=True).stop_grad()
-    need_scale = (jt.isfinite(amax) & (amax > hi)).stop_grad()
+    sqrt_eps = math.sqrt(float(eps_f)) if float(eps_f) > 0.0 else 0.0
+    scale_raw = (jt.maximum(amax, sqrt_eps) if sqrt_eps > 0.0 else amax).stop_grad()
+    need_scale = (
+        jt.isfinite(amax) & (scale_raw > 0.0) & ((scale_raw > hi) | (scale_raw < lo))
+    ).stop_grad()
     ones = jt.ones_like(amax).stop_grad()
-    scale = jt.where(need_scale, amax, ones).stop_grad()
+    scale = jt.where(need_scale, scale_raw, ones).stop_grad()
     scaled_in = norm_in / scale
     sq = scaled_in * scaled_in
     width = float(int(norm_in.shape[-1]))
@@ -140,7 +145,8 @@ def _rms_normalize_portable(norm_in, eps_f, acc_dtype, batch_invariant, jt):
         var = _fixed_tree_sum_last(sq, jt) / width
     else:
         var = sq.mean(dim=-1, keepdims=True)
-    eps_scaled = (float(eps_f) / scale) / scale
+    eps_ratio = (sqrt_eps / scale) if sqrt_eps > 0.0 else 0.0
+    eps_scaled = (eps_ratio * eps_ratio) if sqrt_eps > 0.0 else 0.0
     inv_rms = jt.rsqrt(var + eps_scaled)
     return scaled_in * inv_rms
 

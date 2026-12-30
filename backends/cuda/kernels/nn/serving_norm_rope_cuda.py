@@ -121,10 +121,12 @@ __global__ void qk_rms_norm_rotary_one_kernel(
             local_sq = fmaf(v, v, local_sq);
         }
         const float total_sq = block_reduce_sum_256(local_sq, smem_warps);
-        float inv_scale = 1.0f;
+        const float var_eps = total_sq / static_cast<float>(head_dim) + eps;
+        float row_scale = 1.0f;
+        bool use_scaled = false;
         float inv_rms;
-        if (isfinite(total_sq)) {
-            inv_rms = rsqrtf(total_sq / static_cast<float>(head_dim) + eps);
+        if (isfinite(total_sq) && isfinite(var_eps) && var_eps > 1e-30f) {
+            inv_rms = rsqrtf(var_eps);
         } else {
             float local_amax = 0.0f;
             for (int64_t d = static_cast<int64_t>(threadIdx.x);
@@ -133,19 +135,22 @@ __global__ void qk_rms_norm_rotary_one_kernel(
                 local_amax = (isnan(av) || isnan(local_amax)) ? NAN : fmaxf(local_amax, av);
             }
             const float row_amax = block_reduce_max_256(local_amax, smem_warps);
-            if (isfinite(row_amax) && row_amax > 0.0f) {
-                inv_scale = 1.0f / row_amax;
+            const float sqrt_eps = (eps > 0.0f) ? sqrtf(eps) : 0.0f;
+            const float cand_scale = (sqrt_eps > 0.0f) ? fmaxf(row_amax, sqrt_eps) : row_amax;
+            if (isfinite(row_amax) && cand_scale > 0.0f) {
+                row_scale = cand_scale;
+                use_scaled = true;
                 float scaled_sq = 0.0f;
                 for (int64_t d = static_cast<int64_t>(threadIdx.x);
                      d < head_dim; d += static_cast<int64_t>(blockDim.x)) {
-                    const float sv = static_cast<float>(x_row[d]) * inv_scale;
+                    const float sv = static_cast<float>(x_row[d]) / row_scale;
                     scaled_sq = fmaf(sv, sv, scaled_sq);
                 }
                 const float total_scaled_sq = block_reduce_sum_256(scaled_sq, smem_warps);
-                const float eps_s = (eps * inv_scale) * inv_scale;
-                inv_rms = rsqrtf(total_scaled_sq / static_cast<float>(head_dim) + eps_s);
+                const float eps_r = (sqrt_eps > 0.0f) ? (sqrt_eps / row_scale) : 0.0f;
+                inv_rms = rsqrtf(total_scaled_sq / static_cast<float>(head_dim) + eps_r * eps_r);
             } else {
-                inv_rms = rsqrtf(total_sq / static_cast<float>(head_dim) + eps);
+                inv_rms = rsqrtf(var_eps);
             }
         }
 
@@ -159,8 +164,8 @@ __global__ void qk_rms_norm_rotary_one_kernel(
             const int64_t d2 = IS_NEOX ? (p + half) : (2 * p + 1);
             const float v1 = static_cast<float>(x_row[d1]);
             const float v2 = static_cast<float>(x_row[d2]);
-            const float u1 = (inv_scale == 1.0f) ? (v1 * inv_rms) : ((v1 * inv_scale) * inv_rms);
-            const float u2 = (inv_scale == 1.0f) ? (v2 * inv_rms) : ((v2 * inv_scale) * inv_rms);
+            const float u1 = use_scaled ? ((v1 / row_scale) * inv_rms) : (v1 * inv_rms);
+            const float u2 = use_scaled ? ((v2 / row_scale) * inv_rms) : (v2 * inv_rms);
             const float n1 = u1 * (static_cast<float>(weight[d1]) + weight_offset);
             const float n2 = u2 * (static_cast<float>(weight[d2]) + weight_offset);
             if (valid_pos) {
@@ -176,7 +181,7 @@ __global__ void qk_rms_norm_rotary_one_kernel(
         for (int64_t d = rotary_dim + static_cast<int64_t>(threadIdx.x);
              d < head_dim; d += static_cast<int64_t>(blockDim.x)) {
             const float vd = static_cast<float>(x_row[d]);
-            const float ud = (inv_scale == 1.0f) ? (vd * inv_rms) : ((vd * inv_scale) * inv_rms);
+            const float ud = use_scaled ? ((vd / row_scale) * inv_rms) : (vd * inv_rms);
             const float nv = ud * (static_cast<float>(weight[d]) + weight_offset);
             o_row[d] = static_cast<ValT>(nv);
         }
@@ -218,10 +223,12 @@ __global__ void rms_norm_exact_kernel(
             local_sq = fmaf(v, v, local_sq);
         }
         const float total_sq = block_reduce_sum_256(local_sq, smem_warps);
-        float inv_scale = 1.0f;
+        const float var_eps = total_sq / static_cast<float>(hidden) + eps;
+        float row_scale = 1.0f;
+        bool use_scaled = false;
         float inv_rms;
-        if (isfinite(total_sq)) {
-            inv_rms = rsqrtf(total_sq / static_cast<float>(hidden) + eps);
+        if (isfinite(total_sq) && isfinite(var_eps) && var_eps > 1e-30f) {
+            inv_rms = rsqrtf(var_eps);
         } else {
             float local_amax = 0.0f;
             for (int64_t d = static_cast<int64_t>(threadIdx.x);
@@ -238,8 +245,11 @@ __global__ void rms_norm_exact_kernel(
                 local_amax = (isnan(av) || isnan(local_amax)) ? NAN : fmaxf(local_amax, av);
             }
             const float row_amax = block_reduce_max_256(local_amax, smem_warps);
-            if (isfinite(row_amax) && row_amax > 0.0f) {
-                inv_scale = 1.0f / row_amax;
+            const float sqrt_eps = (eps > 0.0f) ? sqrtf(eps) : 0.0f;
+            const float cand_scale = (sqrt_eps > 0.0f) ? fmaxf(row_amax, sqrt_eps) : row_amax;
+            if (isfinite(row_amax) && cand_scale > 0.0f) {
+                row_scale = cand_scale;
+                use_scaled = true;
                 float scaled_sq = 0.0f;
                 for (int64_t d = static_cast<int64_t>(threadIdx.x);
                      d < hidden; d += static_cast<int64_t>(blockDim.x)) {
@@ -251,14 +261,14 @@ __global__ void rms_norm_exact_kernel(
                     } else {
                         v = static_cast<float>(x_row[d]);
                     }
-                    const float sv = v * inv_scale;
+                    const float sv = v / row_scale;
                     scaled_sq = fmaf(sv, sv, scaled_sq);
                 }
                 const float total_scaled_sq = block_reduce_sum_256(scaled_sq, smem_warps);
-                const float eps_s = (eps * inv_scale) * inv_scale;
-                inv_rms = rsqrtf(total_scaled_sq / static_cast<float>(hidden) + eps_s);
+                const float eps_r = (sqrt_eps > 0.0f) ? (sqrt_eps / row_scale) : 0.0f;
+                inv_rms = rsqrtf(total_scaled_sq / static_cast<float>(hidden) + eps_r * eps_r);
             } else {
-                inv_rms = rsqrtf(total_sq / static_cast<float>(hidden) + eps);
+                inv_rms = rsqrtf(var_eps);
             }
         }
 
@@ -282,7 +292,7 @@ __global__ void rms_norm_exact_kernel(
             } else {
                 v = static_cast<float>(x_row[d]);
             }
-            float y = (inv_scale == 1.0f) ? (v * inv_rms) : ((v * inv_scale) * inv_rms);
+            float y = use_scaled ? ((v / row_scale) * inv_rms) : (v * inv_rms);
             if (HAS_WEIGHT) {
                 y = y * (static_cast<float>(w_row[d]) + weight_offset);
             }
@@ -376,7 +386,12 @@ def _qk_rms_norm_rotary_separate_cuda(
 ):
     if not _cuda_placement_ok(query, key, q_weight, k_weight, cos_sin_cache, positions):
         return None
-    if _output_requires_grad(query, key, q_weight, k_weight, cos_sin_cache):
+    grad_deps = (
+        (query, key, q_weight, k_weight, cos_sin_cache)
+        if rotary_dim > 0
+        else (query, key, q_weight, k_weight)
+    )
+    if _output_requires_grad(*grad_deps):
         return None
 
     dtype = _jittor_dtype_name(query.dtype)

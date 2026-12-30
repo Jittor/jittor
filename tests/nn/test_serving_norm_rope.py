@@ -432,3 +432,107 @@ class TestServingNormRopeOps(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_serving_norm_rope_p1_underflow_eps_overflow_and_rotary0_cuda_spy(monkeypatch):
+    """P1-1: tiny nonzero inputs [[1e-30, -1e-30]] with eps=0 normalize to [1, -1]
+    in both portable (FP32/FP64 + gradients) and CUDA kernels.
+    P1-2: [[1e19, -1e19]] with eps=3e38 avoids total_sq/width + eps overflow -> [0.5, -0.5].
+    P2-3: rotary_dim=0 with trainable unused cos_sin_cache still dispatches to CUDA.
+    P2-4: full-width rotation, fp32_residual=False, batched weights, and hidden=7168."""
+    import importlib
+    from tests._helpers import capability as _cap
+    snr_mod = importlib.import_module("jittor.nn.serving_norm_rope")
+
+    with jt.flag_scope(use_cuda=0):
+        for dt_name, val in (("float32", 1e-30), ("float64", 1e-300)):
+            x = jt.array(np.array([[val, -val]], dtype=np.float64), dtype=dt_name).start_grad()
+            w = jt.ones((2,), dtype=dt_name).stop_grad()
+            y = jt.nn.rms_norm_exact(x, w, eps=0.0)
+            np.testing.assert_allclose(y.float64().numpy(), np.array([[1.0, -1.0]]), rtol=1e-5, atol=1e-6)
+            gx = jt.grad((y * jt.array(np.array([[1.0, 2.0]], dtype=np.float64), dtype=dt_name)).sum(), x)
+            assert np.all(np.isfinite(gx.float64().numpy()))
+            if dt_name == "float32":
+                xe = jt.array(np.array([[1e19, -1e19]], dtype=np.float32)).stop_grad()
+                ye = jt.nn.rms_norm_exact(xe, w, eps=3e38)
+                np.testing.assert_allclose(ye.float64().numpy(), np.array([[0.5, -0.5]]), rtol=1e-4, atol=1e-5)
+
+    if _cap.check_accelerator("cuda", backend=jt).enabled:
+        hits = {"rms": 0, "qk": 0}
+        orig_sel = snr_mod.select_kernel
+        def spy_sel(name, *tensors):
+            k = orig_sel(name, *tensors)
+            if k is not None:
+                if "rms_norm_exact" in name:
+                    def w(*a, _k=k, **kw):
+                        r = _k(*a, **kw)
+                        assert r is not None
+                        hits["rms"] += 1
+                        return r
+                    return w
+                if "qk_rms_norm_rotary_separate" in name:
+                    def w(*a, _k=k, **kw):
+                        r = _k(*a, **kw)
+                        assert r is not None
+                        hits["qk"] += 1
+                        return r
+                    return w
+            return k
+        monkeypatch.setattr(snr_mod, "select_kernel", spy_sel)
+
+        with jt.flag_scope(use_cuda=1):
+            assert not jt.flags.no_grad
+            q0 = jt.array(np.array([[[1e-30, -1e-30, 1e-30, -1e-30]]], dtype=np.float32)).stop_grad()
+            k0 = jt.array(np.array([[[1e19, -1e19, 1e19, -1e19]]], dtype=np.float32)).stop_grad()
+            wq0 = jt.ones((4,), dtype="float32").stop_grad()
+            wk0 = jt.ones((4,), dtype="float32").stop_grad()
+            cs_tr = jt.zeros((4, 4), dtype="float32").start_grad()
+            pos0 = jt.array(np.array([0], dtype=np.int32)).stop_grad()
+            qo, ko = jt.nn.qk_rms_norm_rotary_separate(q0, k0, wq0, wk0, cs_tr, pos0, rotary_dim=0, eps=0.0)
+            assert qo.is_stop_grad() and ko.is_stop_grad()
+            assert hits["qk"] == 1
+            np.testing.assert_allclose(qo.numpy(), np.array([[[1.0, -1.0, 1.0, -1.0]]]), rtol=1e-5, atol=1e-6)
+            np.testing.assert_allclose(ko.numpy(), np.array([[[1.0, -1.0, 1.0, -1.0]]]), rtol=1e-5, atol=1e-6)
+
+            with jt.no_grad():
+                xt = jt.array(np.array([[1e-30, -1e-30]], dtype=np.float32))
+                wt2 = jt.ones((2,), dtype="float32")
+                yt = jt.nn.rms_norm_exact(xt, wt2, eps=0.0)
+                np.testing.assert_allclose(yt.numpy(), np.array([[1.0, -1.0]]), rtol=1e-5, atol=1e-6)
+
+                xe = jt.array(np.array([[1e19, -1e19]], dtype=np.float32))
+                ye = jt.nn.rms_norm_exact(xe, wt2, eps=3e38)
+                np.testing.assert_allclose(ye.numpy(), np.array([[0.5, -0.5]]), rtol=1e-4, atol=1e-5)
+
+                qo2, ko2 = jt.nn.qk_rms_norm_rotary_separate(k0, k0, wq0, wk0, cs_tr.stop_grad(), pos0, rotary_dim=0, eps=3e38)
+                np.testing.assert_allclose(qo2.numpy(), np.array([[[0.5, -0.5, 0.5, -0.5]]]), rtol=1e-4, atol=1e-5)
+
+                rng = np.random.RandomState(42)
+                x7 = rng.randn(2, 7168).astype(np.float32)
+                r7 = rng.randn(2, 7168).astype(np.float32)
+                w7 = rng.randn(7168).astype(np.float32)
+                yc, rc = jt.nn.rms_norm_exact(jt.array(x7).cast("float16"), jt.array(w7).cast("float16"), residual=jt.array(r7).cast("float16"), eps=1e-5, fp32_residual=False)
+                with jt.flag_scope(use_cuda=0):
+                    yp, rp = jt.nn.rms_norm_exact(jt.array(x7).cast("float16"), jt.array(w7).cast("float16"), residual=jt.array(r7).cast("float16"), eps=1e-5, fp32_residual=False)
+                np.testing.assert_allclose(yc.float32().numpy(), yp.float32().numpy(), rtol=2e-2, atol=2e-2)
+                np.testing.assert_allclose(rc.float32().numpy(), rp.float32().numpy(), rtol=1e-3, atol=1e-3)
+
+                qf = rng.randn(3, 2, 16).astype(np.float32)
+                kf = rng.randn(3, 1, 16).astype(np.float32)
+                wqf = rng.randn(16).astype(np.float32)
+                wkf = rng.randn(16).astype(np.float32)
+                csf = rng.randn(8, 16).astype(np.float32)
+                posf = np.array([0, 2, 5], dtype=np.int32)
+                qoc, koc = jt.nn.qk_rms_norm_rotary_separate(jt.array(qf), jt.array(kf), jt.array(wqf), jt.array(wkf), jt.array(csf), jt.array(posf), rotary_dim=16, eps=1e-6)
+                with jt.flag_scope(use_cuda=0):
+                    qop, kop = jt.nn.qk_rms_norm_rotary_separate(jt.array(qf), jt.array(kf), jt.array(wqf), jt.array(wkf), jt.array(csf), jt.array(posf), rotary_dim=16, eps=1e-6)
+                np.testing.assert_allclose(qoc.numpy(), qop.numpy(), rtol=1e-4, atol=1e-5)
+                np.testing.assert_allclose(koc.numpy(), kop.numpy(), rtol=1e-4, atol=1e-5)
+
+                xb = rng.randn(2, 3, 16).astype(np.float32)
+                wb = rng.randn(2, 16).astype(np.float32)
+                ybc = jt.nn.rms_norm_exact(jt.array(xb), jt.array(wb), eps=1e-5)
+                with jt.flag_scope(use_cuda=0):
+                    ybp = jt.nn.rms_norm_exact(jt.array(xb), jt.array(wb), eps=1e-5)
+                np.testing.assert_allclose(ybc.numpy(), ybp.numpy(), rtol=1e-4, atol=1e-5)
+                assert hits["rms"] >= 4 and hits["qk"] >= 3
