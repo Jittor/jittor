@@ -63,6 +63,17 @@ def test_lt_linear_wave49_plan_search_contracts():
     assert "jt_lt_check_algo_plans(lt, op, CUDA_R_16BF, la, lb, lc, candidates, wsize, 2, 1);" in src_gemm_large
 
 
+@pytest.mark.parametrize("rows,rank,policy", [(511, 64, "0, 0, 0"), (512, 64, "8, 0, 1"),
+                                              (512, 65, "0, 0, 0")])
+@pytest.mark.parametrize("kind", ["fwd", "dx", "dw"])
+def test_small_rank_training_plan_thresholds(rows, rank, policy, kind):
+    from jittor.backends.cuda.kernels.cublas import lt_linear_cuda as lt
+
+    src = lt._gemm_source(kind, rows, rank, 2048, "bfloat16", capture_tuning=True)
+    expected = f"jt_lt_check_algo_plans(lt, op, CUDA_R_16BF, la, lb, lc, candidates, wsize, {policy});"
+    assert expected in src
+
+
 @pytest.mark.cuda
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize("reverse_order", [False, True])

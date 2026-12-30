@@ -1910,8 +1910,12 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
         split_gemm_chunks = 8 if small_rank_train else (4 if deep_train else (2 if compute_bound_gemm else 0))
     else:
         split_gemm_chunks = 4 if (split_deep_gemm and rows * cout <= (1 << 21)) else (2 if split_deep_gemm else 0)
+    # Only training plans select the optional small-rank tile set.
+    plan_options = f"{split_gemm_chunks}, {int(compute_bound_gemm)}"
+    if half_training_plans:
+        plan_options += f", {int(small_rank_train)}"
     deep_dot_plans = f"""
-        jt_lt_check_algo_plans(lt, op, {ct}, la, lb, lc, candidates, wsize, {split_gemm_chunks}, {int(compute_bound_gemm)}, {int(small_rank_train)});
+        jt_lt_check_algo_plans(lt, op, {ct}, la, lb, lc, candidates, wsize, {plan_options});
 """ if (bf16_inference or half_training_plans) else ""
     gemm_force_post_act = (dtype == "float32" and act == "gelu_tanh"
                            and not forward_bias and not fold_bias)
@@ -2746,21 +2750,15 @@ def lt_linear_capture_cuda(x, weight):
         return None
     rows = _rows_of(x)
     cout, cin = map(int, weight.shape)
-    # Small-batch M=1..4 BF16/FP16 GEMVs are handled identically in eager and
-    # capture by precompiled k_gemv_16f_mw in cublas_matmul_op.cc -> gemm_sdpa.cu.
-    # Bias-free BF16 projections with 8 <= rows <= 16384 and cout >= 1024 share
-    # cublas_matmul_op.cc's short_gemm tuning so eager and capture select the
-    # exact same cuBLASLt plan while still offering fused activation epilogues.
+    # A narrow BF16 projection keeps the 16-row capture threshold. Smaller
+    # batches still reach the precompiled GEMV via matmul_transpose.
+    if dtype == "bfloat16":
+        shared_matmul = 8 <= rows <= 16384 and cout >= 1024
+    else:
+        # The C++ launcher checks device capability for the 17-32 row tile.
+        shared_matmul = _special_regime(rows, cin, cout, dtype) in ("gemv_16f", "gemv_16f_m32")
     product = rows * cin * cout
-    use_shared_small_gemv = (
-        (cin % 8) == 0 and cin >= 64 and cout >= 64
-        and (rows <= 16 or (rows <= 32 and cin <= 4096 and cout >= 2048))
-    )
-    use_shared_bf16_short_gemm = (
-        use_shared_small_gemv
-        or (dtype == "bfloat16" and 8 <= rows <= 16384 and cout >= 1024)
-    )
-    min_rows = 8 if use_shared_bf16_short_gemm else 16
+    min_rows = 8 if shared_matmul else 16
     if rows < min_rows or min(cin, cout) < 128 or product < (1 << 25):
         return None
     if not _on_the_device(x, weight) or any(
@@ -2775,7 +2773,7 @@ def lt_linear_capture_cuda(x, weight):
 
     shape = list(x.shape[:-1]) + [cout]
     mm = _get_cublas_matmul()
-    if use_shared_bf16_short_gemm and mm is not None:
+    if shared_matmul and mm is not None:
         result = mm(x, weight, False, True, False)
     else:
         source = _gemm_source("fwd", rows, cin, cout, dtype, capture_tuning=True,

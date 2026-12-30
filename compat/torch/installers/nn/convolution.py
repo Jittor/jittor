@@ -199,6 +199,18 @@ def _native_conv2d_state(nn):
             getattr(nn.functional, 'conv2d', conv2d), namespace_checks)
 
 
+def _publish(target, name, fn, *, replacing=None):
+    """Publish one convolution entry, preserving independently replaced aliases."""
+    nn = target.nn
+    for namespace in (target, nn, nn.functional):
+        if replacing is None or vars(namespace).get(name) is replacing:
+            setattr(namespace, name, fn)
+    if (replacing is not None and name == 'conv2d'
+            and getattr(jt.compiler, 'has_rocm', False)
+            and hasattr(jt.core, '_bind_rocm_torch_conv2d_state')):
+        jt.core._bind_rocm_torch_conv2d_state(_native_conv2d_state(nn))
+
+
 def install(ctx):
     global _tensor_type, _parameter_type
     nn = ctx.target_namespace.nn
@@ -208,9 +220,7 @@ def install(ctx):
         ('ConvTranspose1d', conv_transpose1d, True), ('ConvTranspose2d', conv_transpose2d, True),
         ('ConvTranspose3d', conv_transpose3d, True),
     ):
-        setattr(ctx.target_namespace, fn.__name__, fn)
-        setattr(nn.functional, fn.__name__, fn)
-        setattr(nn, fn.__name__, fn)
+        _publish(ctx.target_namespace, fn.__name__, fn)
         cls = getattr(nn, name)
         cls._torch_conv_namespace = nn.functional
         cls._torch_conv_name = fn.__name__
