@@ -38,6 +38,13 @@ def _check_rank(jt, dist, backend, rank):
     values = np.array([[0, 7, 128, 1, 255, 128], [255, 9, 1, 2, 255, 4]], dtype=np.uint8)
     for op, operation in (("sum", np.add), ("product", np.multiply)):
         _check_result(dist.all_reduce(jt.array(values[rank]), op), operation(*values), backend)
+    # P1-1 regression: uint8 mean must widen before division so values >= 128 do not wrap mod 256.
+    mean_vals = np.array([[127, 128, 200, 255, 0], [127, 128, 200, 255, 255]], dtype=np.uint8)
+    expected_mean = ((mean_vals[0].astype(np.int32) + mean_vals[1].astype(np.int32)) // 2).astype(np.uint8)
+    _check_result(dist.all_reduce(jt.array(mean_vals[rank])), expected_mean, backend)
+    _check_result(dist.all_reduce(jt.array(mean_vals[rank]), "mean"), expected_mean, backend)
+    if backend == "hccl":
+        _check_result(jt.array(mean_vals[rank]).mpi_all_reduce("mean"), expected_mean, backend)
     signed = np.array([[-1, 257], [511, -128]], dtype=np.int32)
     _check_result(dist.all_reduce(jt.array(signed[rank]), "min"), np.minimum(*signed), backend)
 

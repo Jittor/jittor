@@ -304,8 +304,12 @@ namespace jittor
             && !graph_capture_active() && !acl_graph_capture_active() && !acl_live_graphs();
         if (cold) {
             size_t available = 0, total = 0;
-            if (aclrtGetMemInfo(ACL_DDR_MEM, &available, &total) == ACL_SUCCESS)
-                sfrl_reserve_for_driver({BackendId::Acl, device}, available, total);
+            const auto& ops = backend_ops(BackendId::Acl);
+            if (ops.memory_info) {
+                ops.memory_info(device, available, total);
+                if (total > 0)
+                    sfrl_reserve_for_driver({BackendId::Acl, device}, available, total);
+            }
         }
         auto launch_ret = launcher(
             workspaceAddr, workspaceSize, executor, aclstream);
