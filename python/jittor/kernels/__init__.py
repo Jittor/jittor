@@ -13,6 +13,7 @@ __all__ = [
     "storage_window", "InitializedOutput", "cublas_linear", "prepare_bf16_linear",
     "prepared_bf16_linear_bytes", "tilelang_call", "batch_triton_launches",
     "copy_prefix_async",
+    "AsyncHostArrayView", "AsyncHostFetch", "fetch_async", "indexed_write_",
     "acl_copy_h2d_async", "acl_copy_d2h_async",
     "acl_fp8_e4m3_to_bf16", "acl_fp8_e4m3_to_w8a16_asym",
     "has_acl_fused_infer_attention", "acl_fused_infer_attention",
@@ -322,6 +323,14 @@ def copy_prefix_async(dst, src):
         return False
     fn(dst, src)
     return True
+
+
+from .host_transfer import (  # noqa: E402
+    AsyncHostArrayView,
+    AsyncHostFetch,
+    fetch_async,
+    indexed_write_,
+)
 
 
 def acl_copy_h2d_async(dst, src, dst_byte_offset=0):
