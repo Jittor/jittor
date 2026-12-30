@@ -544,6 +544,84 @@ def _snapshot_guard_value(value):
     return value
 
 
+def _same_input_containers(lhs, rhs):
+    """Exact structural + identity equality across plain argument containers."""
+    if type(lhs) is not type(rhs):
+        return False
+    if type(lhs) in (tuple, list):
+        return len(lhs) == len(rhs) and all(
+            _same_input_containers(a, b) for a, b in zip(lhs, rhs)
+        )
+    if type(lhs) is dict:
+        if len(lhs) != len(rhs):
+            return False
+        for (lk, lv), (rk, rv) in zip(lhs.items(), rhs.items()):
+            if lk != rk or type(lk) is not type(rk):
+                return False
+            if not _same_input_containers(lv, rv):
+                return False
+        return True
+    return lhs is rhs
+
+
+def _guards_retain_any(guards, targets):
+    """Return True if any guard closure/bound state references a Var in `targets`."""
+    if not guards or not targets:
+        return False
+    import functools as _functools
+    target_ids = {id(t) for t in targets}
+    seen = set()
+    stack = []
+    for read, expected in guards:
+        stack.append(read)
+        stack.append(expected)
+    while stack:
+        obj = stack.pop()
+        oid = id(obj)
+        if oid in target_ids:
+            return True
+        if oid in seen or obj is None or isinstance(obj, (bool, int, float, str, bytes, type)):
+            continue
+        seen.add(oid)
+        if isinstance(obj, (tuple, list, set, frozenset)):
+            stack.extend(obj)
+            continue
+        if isinstance(obj, dict):
+            stack.extend(obj.keys())
+            stack.extend(obj.values())
+            continue
+        if isinstance(obj, _functools.partial):
+            stack.append(obj.func)
+            stack.append(obj.args)
+            if obj.keywords:
+                stack.append(obj.keywords)
+            continue
+        closure = getattr(obj, "__closure__", None)
+        if closure:
+            for cell in closure:
+                try:
+                    stack.append(cell.cell_contents)
+                except ValueError:
+                    pass
+        bound_self = getattr(obj, "__self__", None)
+        if bound_self is not None:
+            stack.append(bound_self)
+        bound_func = getattr(obj, "__func__", None)
+        if bound_func is not None:
+            stack.append(bound_func)
+        defaults = getattr(obj, "__defaults__", None)
+        if defaults:
+            stack.append(defaults)
+        kwdefaults = getattr(obj, "__kwdefaults__", None)
+        if kwdefaults:
+            stack.append(kwdefaults)
+        if not isinstance(obj, jt.Var) and not hasattr(obj, "__code__"):
+            od = getattr(obj, "__dict__", None)
+            if isinstance(od, dict):
+                stack.append(od)
+    return False
+
+
 def _guard_values_equal(lhs, rhs):
     if isinstance(lhs, np.ndarray) or isinstance(rhs, np.ndarray):
         return (isinstance(lhs, np.ndarray) and isinstance(rhs, np.ndarray)
@@ -904,7 +982,7 @@ def _replayed_result(value, sources):
 
 class _Capture:
     __slots__ = ("inputs", "host_inputs", "outputs", "template", "roots", "state",
-                 "state_lists", "prologue", "guards", "fast_module_modes", "leaf_ptr_guards", "signature", "refused", "random",
+                 "state_lists", "prologue", "guards", "policy_guards", "fast_module_modes", "leaf_ptr_guards", "signature", "refused", "random",
                  "frozen_random", "exact", "graph_bytes", "private_input_bytes",
                  "packed_bytes", "published_gradients",
                  "gradient_leaves", "differentiable_leaves", "dynamic_prefix",
@@ -923,6 +1001,7 @@ class _Capture:
         self.post_stage_watched_vars = []
         self.ignored_readbacks = 0
         self.guards = []
+        self.policy_guards = []
         self.fast_module_modes = ()
         self.leaf_ptr_guards = None
         self.refused = None
@@ -2730,20 +2809,24 @@ class StepCapture:
                     _ACTIVE = v_cap
                     start_readbacks = _core._host_readback_count()
                     v_cap.start_readbacks = start_readbacks
+                    args_copy, kwargs_copy = _map_inputs((args, kwargs), lambda v: v)
                     _core._state_capture_begin()
                     try:
                         with _capture_barriers() as barriers, _no_auto():
-                            v_result = self._fn(*args, **kwargs)
+                            v_result = self._fn(*args_copy, **kwargs_copy)
                     finally:
                         state_records = _core._state_capture_end()
                         _ACTIVE = prev_active
+                    expected_fn_guards = len(cap.guards) - len(cap.policy_guards)
                     if (state_records or barriers
+                            or not _same_input_containers((args_copy, kwargs_copy), (args, kwargs))
                             or v_cap.refused is not None or v_cap.random is not None
                             or v_cap.prologue or v_cap.post_stage_checks
                             or v_cap.published_gradients
                             or v_cap.scalar_guards or v_cap.extra_folded_leaves
                             or v_cap.shape_dependencies
-                            or len(v_cap.guards) != len(cap.guards)
+                            or len(v_cap.guards) != expected_fn_guards
+                            or _guards_retain_any(v_cap.guards, given)
                             or (_core._host_readback_count() - v_cap.ignored_readbacks) != start_readbacks
                             or _graph_has_nondeterministic_op()
                             or (host_objects is not None
@@ -2754,7 +2837,8 @@ class StepCapture:
                     v_outs = []
                     try:
                         v_template = _output_template(
-                            v_result, v_outs, {}, _object_ids((args, kwargs)))
+                            v_result, v_outs, {},
+                            _object_ids((args_copy, kwargs_copy)) | _object_ids((args, kwargs)))
                     except _Unreplayable:
                         disable_direct()
                         return None
@@ -2833,13 +2917,14 @@ class StepCapture:
                             obj_args_arg = (objects, reads if reads else None)
                         leaf_ptr_guards_arg = cap.leaf_ptr_guards if cap.leaf_ptr_guards else None
                         out_reqs = [bool(t.requires_grad) for t in cap.outputs]
+                        variant_guards = list(v_cap.guards) + list(cap.policy_guards)
                         variant_capsule = _core._build_fast_cuda_step_replay(
                             handle, pool.handle, bool(self._guard_external_backward),
                             bool(self._fast_expect_no_grad), args, kwargs if kwargs else None,
                             given, (), cap.folded_leaves,
                             cap.gradient_leaves if cap.gradient_leaves else None,
                             (), None, None,
-                            v_cap.guards if v_cap.guards else None,
+                            variant_guards if variant_guards else None,
                             None,
                             out_reqs,
                             cap.differentiable_leaves if cap.differentiable_leaves else None,
@@ -2855,10 +2940,17 @@ class StepCapture:
                     if variant_capsule is None:
                         disable_direct()
                         return None
-                    handed_off = True
-                    return _DirectInputVariant(
+                    # Release kept roots BEFORE transferring ownership so no
+                    # post-handoff exception can strand `handle` without an owner.
+                    while v_roots:
+                        r = v_roots.pop()
+                        if not r.is_finished:
+                            r._release_kept()
+                    variant = _DirectInputVariant(
                         handle, outs, direct_out_state, variant_capsule,
                         pool, rebuilder, out_bytes)
+                    handed_off = True
+                    return variant
                 finally:
                     v_cap.pure_code.clear()
                     v_cap.short_attention.clear()
@@ -3193,8 +3285,12 @@ class _PolicyStep(StepCapture):
         ref = self._module_ref
         cap.leaf_ptr_guards = [(v, v.var_ptr) for v in leaves]
         bindings = _ModuleBindings(module)
-        cap.guards.append((_make_fast_module_bindings_guard(bindings), True))
-        cap.guards.append((lambda: _training(ref()), _training(module)))
+        policy_guards = [
+            (_make_fast_module_bindings_guard(bindings), True),
+            (lambda: _training(ref()), _training(module)),
+        ]
+        cap.policy_guards.extend(policy_guards)
+        cap.guards.extend(policy_guards)
         return cap, result
 
 

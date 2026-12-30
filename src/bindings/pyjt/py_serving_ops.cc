@@ -1048,7 +1048,7 @@ void fast_cuda_step_replay_destructor(PyObject* capsule) {
 }
 
 bool match_call_args(const FastCudaStepReplay& state, PyObject* args, PyObject* kwargs,
-                     vector<VarHolder*>* given) {
+                     vector<VarHolder*>* given, vector<PyObject*>* given_objs = nullptr) {
     if (!PyTuple_Check(args) || PyTuple_GET_SIZE(args) != (Py_ssize_t)state.pos_slots.size())
         return false;
     if (kwargs == nullptr || kwargs == Py_None) {
@@ -1060,7 +1060,7 @@ bool match_call_args(const FastCudaStepReplay& state, PyObject* args, PyObject* 
     }
     for (size_t i = 0; i < state.pos_slots.size(); ++i) {
         if (!match_arg_slot(PyTuple_GET_ITEM(args, i), state.pos_slots[i],
-                            state.guard_external_backward, given))
+                            state.guard_external_backward, given, given_objs))
             return false;
     }
     if (!state.kw_slots.empty()) {
@@ -1071,7 +1071,7 @@ bool match_call_args(const FastCudaStepReplay& state, PyObject* args, PyObject* 
             if (idx >= state.kw_slots.size()) return false;
             const auto& kw = state.kw_slots[idx];
             if (!same_scalar_or_key(key, kw.key)) return false;
-            if (!match_arg_slot(val, kw.slot, state.guard_external_backward, given))
+            if (!match_arg_slot(val, kw.slot, state.guard_external_backward, given, given_objs))
                 return false;
             ++idx;
         }
@@ -1833,7 +1833,14 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
 
     const size_t n_inputs = state->input_count();
     vector<VarHolder*> given(n_inputs, nullptr);
-    if (!match_call_args(*state, args, kwargs, &given))
+    struct GivenObjPin {
+        vector<PyObject*> objs;
+        explicit GivenObjPin(size_t n) : objs(n, nullptr) {}
+        ~GivenObjPin() {
+            for (PyObject* o : objs) Py_XDECREF(o);
+        }
+    } given_pin(n_inputs);
+    if (!match_call_args(*state, args, kwargs, &given, &given_pin.objs))
         Py_RETURN_NONE;
 
     const Device device{backend, current_device()};
@@ -1943,6 +1950,15 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
     if (state->retired.load(std::memory_order_acquire)
             || current_device() != device.index)
         Py_RETURN_NONE;
+    // Guards may mutate list/dict call arguments (replacing or removing nested
+    // tensors). Re-match arguments and reject replay if any binding changed;
+    // given_pin keeps the originally matched VarHolders alive across guards.
+    if (!state->guards.empty()) {
+        vector<VarHolder*> post_given(n_inputs, nullptr);
+        if (!match_call_args(*state, args, kwargs, &post_given)
+                || post_given != given)
+            Py_RETURN_NONE;
+    }
 
     uint64 synced_cross_thread_devices = 0;
     vector<Var*> destinations;

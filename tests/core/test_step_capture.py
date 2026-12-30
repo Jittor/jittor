@@ -2058,5 +2058,164 @@ class TestStepCaptureDirectInputVariants(unittest.TestCase):
         finally:
             jt.flags.async_execution = prev_async
 
+
+    def test_direct_input_variants_guard_mutation_container_safety_and_lifetime(self):
+        # Regressions for:
+        # P0-1: guard replacing last Python reference to a nested tensor in a mutable container
+        # P1-2: speculative tracing must not mutate caller-owned list/dict containers
+        # P1-3: input-capturing guard must not pin caller tensors in variant capsules
+        # P2-4: automatic _PolicyStep captures adopt direct-input variants while preserving policy guards
+        # P2-5: atomic handoff on construction failure + check_graph=1 native liveness verification
+        import gc
+        import weakref
+        rs = np.random.RandomState(45)
+
+        # (1) P0-1: Guard replaces last reference to nested list tensor during matching direct replay.
+        holder = [None]
+        replacement = jt.full((512, 512), 7.0, dtype="float32").sync()
+        trigger = [False]
+
+        def guard_mutator():
+            if trigger[0]:
+                # Drop the last Python reference to the original nested tensor inside caller's list!
+                holder[0][0] = replacement
+                gc.collect()
+            return 1
+
+        def list_step(xs):
+            step_capture.guard(guard_mutator)
+            return xs[0] * 2.0 + 1.0
+
+        with jt.no_grad(), jt.flag_scope(check_graph=1):
+            cap_mut = jt.capture_step(list_step)
+            box = [jt.full((512, 512), 3.0, dtype="float32").sync()]
+            for _ in range(8):
+                got = cap_mut(box)
+                jt.sync_all(True)
+                np.testing.assert_allclose(got.numpy(), np.full((512, 512), 7.0, dtype=np.float32))
+            self.assertEqual(len(cap_mut._direct_variants), 1)
+            # Trigger container replacement mid-guard on a matching direct-variant call:
+            # must NOT UAF/crash, must reject direct replay, and must compute with `replacement`.
+            holder[0] = box
+            trigger[0] = True
+            got_after = cap_mut(box)
+            jt.sync_all(True)
+            np.testing.assert_allclose(got_after.numpy(), np.full((512, 512), 15.0, dtype=np.float32))
+            holder[0] = None
+            jt.core.graph_check()
+            cap_mut.invalidate()
+            jt.core.graph_check()
+
+        # (2) P1-2: Speculative direct tracing must NOT mutate caller-owned list (`xs.pop()`).
+        def pop_step(xs):
+            v = xs.pop()
+            return v + 1.0
+
+        with jt.no_grad():
+            cap_pop = jt.capture_step(pop_step)
+            a = jt.full((512, 512), 2.0, dtype="float32").sync()
+            b = jt.full((512, 512), 5.0, dtype="float32").sync()
+            for step_i in range(8):
+                caller_list = [a, b]
+                out = cap_pop(caller_list)
+                jt.sync_all(True)
+                if step_i == 0:
+                    # First eager warmup call runs pop_step directly once.
+                    self.assertEqual(len(caller_list), 1)
+                    self.assertIs(caller_list[0], a)
+                else:
+                    # Capture, replays, and speculative direct tracing must NOT mutate caller_list.
+                    self.assertEqual(len(caller_list), 2)
+                    self.assertIs(caller_list[0], a)
+                    self.assertIs(caller_list[1], b)
+                np.testing.assert_allclose(out.numpy(), np.full((512, 512), 6.0, dtype=np.float32))
+            self.assertTrue(cap_pop._direct_disabled)
+            self.assertEqual(len(cap_pop._direct_variants), 0)
+            cap_pop.invalidate()
+
+        # (3) P1-3: Input-capturing guard (`guard(lambda: x.shape[0])`) must not retain caller tensors.
+        def guarded_input_step(x):
+            step_capture.guard(lambda: x.shape[0])
+            return x * 1.5 + 0.5
+
+        with jt.no_grad():
+            ephemeral = [jt.array(rs.randn(512, 512).astype("float32")).sync() for _ in range(2)]
+            wrefs = [weakref.ref(v) for v in ephemeral]
+            cap_g = jt.capture_step(guarded_input_step)
+            for i in range(10):
+                got = cap_g(ephemeral[i % 2])
+                jt.sync_all(True)
+            del ephemeral
+            gc.collect()
+            self.assertTrue(all(r() is None for r in wrefs), "input-capturing guard pinned caller Var")
+            cap_g.invalidate()
+            jt.gc()
+
+        # (4) P2-4: _PolicyStep adopts direct-input variants while preserving module-mode policy guards.
+        class _TinyLinear(jt.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = jt.array(rs.randn(512, 512).astype("float32")).sync()
+
+            def execute(self, x):
+                scale = 2.0 if self.is_training() else 0.5
+                return jt.matmul(x, self.w) * scale
+
+        with jt.no_grad(), jt.flag_scope(check_graph=1):
+            mod = _TinyLinear()
+            mod.eval()
+            p0 = jt.array(rs.randn(512, 512).astype("float32")).sync()
+            p1 = jt.array(rs.randn(512, 512).astype("float32")).sync()
+            pstep = step_capture._PolicyStep(mod, None, None)
+            for i in range(14):
+                x = p0 if i % 2 == 0 else p1
+                got = pstep(x)
+                jt.sync_all(True)
+                np.testing.assert_allclose(got.numpy(), mod.execute(x).numpy(), rtol=1e-3, atol=1e-3)
+            self.assertEqual(len(pstep._direct_variants), 2)
+            # Switching train/eval mode must invalidate/bypass the eval direct variant via policy guard.
+            mod.train()
+            got_train = pstep(p0)
+            jt.sync_all(True)
+            np.testing.assert_allclose(got_train.numpy(), mod.execute(p0).numpy(), rtol=1e-3, atol=1e-3)
+            jt.core.graph_check()
+            pstep.invalidate()
+            jt.core.graph_check()
+
+        # (5) P2-5: Exception during _DirectInputVariant construction must release graph cleanly under check_graph=1.
+        orig_cls = step_capture._DirectInputVariant
+        boom_calls = [0]
+
+        class _BoomVariant(orig_cls):
+            def __init__(self, *a, **kw):
+                boom_calls[0] += 1
+                raise RuntimeError("injected variant ctor failure")
+
+        def simple_step(x):
+            return x * 3.0 - 1.0
+
+        with jt.no_grad(), jt.flag_scope(check_graph=1):
+            x_in = jt.array(rs.randn(512, 512).astype("float32")).sync()
+            cap_fail = jt.capture_step(simple_step)
+            try:
+                step_capture._DirectInputVariant = _BoomVariant
+                for _ in range(8):
+                    try:
+                        got = cap_fail(x_in)
+                    except RuntimeError as exc:
+                        if "injected variant ctor failure" not in str(exc):
+                            raise
+                        got = simple_step(x_in)
+                    jt.sync_all(True)
+                    np.testing.assert_allclose(got.numpy(), simple_step(x_in).numpy(), rtol=1e-5, atol=1e-5)
+                self.assertGreaterEqual(boom_calls[0], 1)
+                self.assertEqual(len(cap_fail._direct_variants), 0)
+                jt.core.graph_check()
+            finally:
+                step_capture._DirectInputVariant = orig_cls
+                cap_fail.invalidate()
+                jt.gc()
+            jt.core.graph_check()
+
 if __name__ == "__main__":
     unittest.main()
