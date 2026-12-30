@@ -74,6 +74,19 @@ def leaf_gradient_layout_scope(resolver):
         _local.leaf_gradient_layout_resolver = previous
 
 
+@contextmanager
+def partitioned_parameter_backward_scope(logical_shape, gradient_layout):
+    """Preserve managed parameter holders in checkpoint hooks and backward.
+
+    The integration supplies its own logical shape and gradient layout
+    resolvers. The engine's forward hook materializes each managed parameter.
+    """
+    from jittor.autograd._checkpoint_capture import parameter_materialization_scope
+
+    with parameter_materialization_scope(logical_shape), leaf_gradient_layout_scope(gradient_layout):
+        yield
+
+
 def _resolve_leaf_gradient_layout(parameter, gradient):
     resolver = getattr(_local, "leaf_gradient_layout_resolver", None)
     return None if resolver is None else resolver(parameter, gradient)
