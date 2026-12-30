@@ -595,7 +595,7 @@ PyObject* make_fast_linear(PyObject* fallback, PyObject* tensor_type,
                            PyObject* param_type, PyObject* autocast_order,
                            PyObject* cublas_matmul_provider,
                            PyObject* lt_linear_header,
-                           PyObject* lt_linear_source);
+                           PyObject* lt_linear_source, PyObject* native_linear=nullptr);
 // @pyjt(_make_fast_functional_dispatch)
 PyObject* make_fast_functional_dispatch(PyObject* name, PyObject* fallback,
                                         PyObject* tensor_type, PyObject* param_type,

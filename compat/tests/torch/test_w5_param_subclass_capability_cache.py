@@ -152,6 +152,38 @@ def test_cpp_trampoline_and_cuda_fast_path_bypass_python_dispatch():
     _sync_device(dev)
 
 
+@pytest.mark.cuda
+def test_bf16_linear_subclass_keeps_live_bias_provider():
+    """A small product must reach the provider once after subclass dispatch."""
+    from jittor._runtime import dispatch
+
+    if not _has_cuda() or not getattr(jt.compiler, "is_cuda", False):
+        pytest.skip("requires CUDA")
+
+    calls = []
+
+    class Weight(nn.Parameter):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            calls.append(func)
+            return super().__torch_function__(func, types, args, kwargs or {})
+
+    with torch.no_grad():
+        x = torch.ones((4, 32), device="cuda", dtype=torch.bfloat16)
+        w = Weight(torch.ones((16, 32), device="cuda", dtype=x.dtype), requires_grad=False)
+        b = torch.ones((16,), device="cuda", dtype=x.dtype)
+        result = torch.zeros((4, 16), device="cuda", dtype=x.dtype)
+
+        def provider(value, weight, bias):
+            calls.append(provider)
+            assert value is x and weight is w and bias is b
+            return result
+
+        with dispatch.override_kernel("linear_bias_accumulator", "cuda", provider, priority=100):
+            assert F.linear(x, w, bias=b) is result
+        assert calls == [F.linear, provider]
+
+
 # ---------------------------------------------------------------------------
 # 2. Parameter subclass F.linear parity (plain & vLLM-style passthrough)
 # ---------------------------------------------------------------------------

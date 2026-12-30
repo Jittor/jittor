@@ -783,9 +783,15 @@ PyObject* fast_linear_call(PyObject* state, PyObject* const* args,
                         PyObject* out = compat_fast_detail::build_lt_linear_inference_shared(
                             x_obj, w_obj, b_obj, lt_header, lt_source);
                         if (out || PyErr_Occurred()) return out;
-                        // A declined BF16 inference shortcut may have a custom provider.
-                        if (dt == ns_bfloat16)
+                        if (dt == ns_bfloat16) {
+                            // Path 2 has already checked both subclass protocols and
+                            // the matrix shapes. Let the native owner select the live
+                            // bias provider without re-entering Torch dispatch.
+                            PyObject* native_linear = PyTuple_GET_ITEM(state, 9);
+                            if (native_linear != Py_None)
+                                return PyObject_CallFunctionObjArgs(native_linear, x_obj, w_obj, b_obj, nullptr);
                             return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
+                        }
                     }
                     // General bias linear (fp32/fp16/bf16, both no_grad & grad, preserving 1-rounding bf16 accumulator!)
                     if ((ng || rows < 1024 || double(rows) * cout * cin < double(int64(1) << 28))
@@ -913,7 +919,7 @@ PyObject* make_fast_linear(PyObject* fallback, PyObject* tensor_type,
                            PyObject* param_type, PyObject* autocast_order,
                            PyObject* cublas_matmul_provider,
                            PyObject* lt_linear_header,
-                           PyObject* lt_linear_source) {
+                           PyObject* lt_linear_source, PyObject* native_linear) {
     static PyMethodDef def = {"linear", reinterpret_cast<PyCFunction>(compat_fast_detail::PublicDispatch::invoke<fast_linear_call>),
         METH_FASTCALL | METH_KEYWORDS,
         "linear($self, /, input, weight, bias=None)\n--\n\nApplies a linear transformation."};
@@ -927,12 +933,12 @@ PyObject* make_fast_linear(PyObject* fallback, PyObject* tensor_type,
     if (!tid_obj.obj || !weak_slot.obj) return nullptr;
     Py_INCREF(Py_None);
     PyList_SET_ITEM(weak_slot.obj, 0, Py_None);
-    PyObjHolder state(PyTuple_Pack(9, fallback, tensor_type,
+    PyObjHolder state(PyTuple_Pack(10, fallback, tensor_type,
         param_type ? param_type : Py_None, autocast_order, tid_obj.obj,
         cublas_matmul_provider ? cublas_matmul_provider : Py_None,
         lt_linear_header ? lt_linear_header : Py_None,
         lt_linear_source ? lt_linear_source : Py_None,
-        weak_slot.obj));
+        weak_slot.obj, native_linear ? native_linear : Py_None));
     PyObject* fn = compat_fast_detail::PublicDispatch::bind(&def, state.obj, "torch.nn.functional");
     if (!fn) return nullptr;
     // Store a weak reference to the CFunction itself inside the 1-item list

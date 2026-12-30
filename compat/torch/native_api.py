@@ -639,8 +639,9 @@ def _install_cpp_fast_dispatch(context, target):
                 lt_source = getattr(_lt_lin, "_source", None)
             except ImportError as exc:
                 swallowed("torch/native_api.py _install_cpp_fast_dispatch", exc)
+            native_linear = context.state.get("nn_extra_native", {}).get("_jt_linear")
             F.linear = make_lin(orig_lin, tensor_type, param_type, autocast_order,
-                                cublas_mm, lt_header, lt_source)
+                                cublas_mm, lt_header, lt_source, native_linear)
             if (getattr(jt.compiler, "has_rocm", False)
                     and hasattr(core, "_bind_rocm_decode_linear")
                     and getattr(nn_mod, "Linear", None) is not None):
