@@ -1,6 +1,7 @@
 """ACL normalization and grouped serving implementations."""
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
+from collections import OrderedDict
 import math
 from numbers import Real
 import jittor as jt
@@ -186,11 +187,19 @@ _BN_DUMMY_STATS_CACHE = {}
 _BN_DUMMY_STATS_CACHE_LIMIT = 256
 
 
+def _constant_device(x):
+    """A constant created inside a capture must stay in that capture."""
+    from jittor._runtime import step_capture
+    device = int(getattr(x, "device_id", -1))
+    if device < 0 or getattr(jt.flags, "keep_graph", 0) == 2 or step_capture.active():
+        return None
+    return device
+
+
 def _cached_bn_dummy_stats(x, channels, stat_dt):
     from jittor._core.var import device_scope_like
-    from jittor._runtime import step_capture
-    dev_id = int(getattr(x, "device_id", -1))
-    if dev_id < 0 or getattr(jt.flags, "keep_graph", 0) == 2 or step_capture.active():
+    dev_id = _constant_device(x)
+    if dev_id is None:
         with device_scope_like(x), jt.no_grad():
             return (
                 jt.zeros((channels,), dtype=stat_dt).stop_grad(),
@@ -377,6 +386,45 @@ def _is_310p():
     if _IS_310P is None:
         _IS_310P = soc_name().startswith("Ascend310P")
     return _IS_310P
+
+
+# A unit vector is reusable across callers with the same placement and
+# row contract. Retain only a bounded number of dynamically observed widths.
+_RMS_UNITS = OrderedDict()
+
+
+def _rms_unit(x, width, dtype):
+    device = _constant_device(x)
+    key = (device, width, dtype)
+    if device is not None:
+        unit = _RMS_UNITS.get(key)
+        if unit is not None and unit.location() == "device" and int(unit.device_id) == device:
+            _RMS_UNITS.move_to_end(key)
+            return unit
+
+    from jittor._core.var import device_scope_like
+    with device_scope_like(x, prefer_reference=True), jt.no_grad():
+        unit = jt.ones((width,), dtype=dtype).stop_grad()
+    if device is not None:
+        _RMS_UNITS[key] = unit
+        if len(_RMS_UNITS) > 32:
+            _RMS_UNITS.popitem(last=False)
+    return unit
+
+
+def _rms_norm_weightless_acl(x, epsilon=1e-6):
+    if not (isinstance(x, jt.Var) and x.ndim and x.numel() > 0
+            and isinstance(epsilon, Real) and math.isfinite(epsilon) and epsilon > 0):
+        return None
+    dtype = _jittor_dtype_name(x.dtype)
+    if dtype not in ("float16", "bfloat16", "float32"):
+        return None
+    unit = _rms_unit(x, int(x.shape[-1]), dtype)
+
+    # Preserve any registered overrides of the ordinary weighted kernel.
+    from jittor._runtime.dispatch import try_dispatch
+    op = "nn.rms_norm.inference" if jt.flags.no_grad else "nn.rms_norm.training"
+    return try_dispatch(op, x, unit, float(epsilon))
 
 
 def _rms_norm_cuda_acl(x, gamma, epsilon=1e-06):

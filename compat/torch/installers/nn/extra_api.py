@@ -1349,13 +1349,16 @@ def _rms_norm_portable_fp32(x, normalized_shape, weight, eps):
         return y if name == wide else y.cast(name)
 
 
-_ACL_RMS_UNIT_CACHE = {}
+def _dispatch_weightless_rms_norm(x, epsilon):
+    op = ("nn.rms_norm.weightless.inference" if jt.flags.no_grad
+          else "nn.rms_norm.weightless.training")
+    return _try_dispatch(op, x, float(epsilon))
 
 
 def _try_acl_rms_norm(x, normalized_shape, weight, eps):
     """Dispatch stock ``nn.RMSNorm`` / ``F.rms_norm`` to fused ACL RMSNorm."""
     if not (
-        getattr(jt.flags, "use_acl", 0)
+        jt.compiler.has_acl
         and jt.flags.use_cuda
         and len(normalized_shape) == 1
         and isinstance(eps, _Real)
@@ -1371,38 +1374,27 @@ def _try_acl_rms_norm(x, normalized_shape, weight, eps):
         return None
     if name == "float16" and width < 16:
         return None
-    from jittor._core.var import device_scope_like
     from jittor._runtime.dispatch import dispatch_context
     tensors = (x,) if weight is None else (x, weight)
     if dispatch_context(tensors).backend != "acl":
         return None
     if weight is None:
-        dev_id = getattr(x, "device_id", -1)
-        if dev_id < 0:
-            dev_id = int(jt.core.current_device())
-        key = (dev_id, width, name)
-        w = _ACL_RMS_UNIT_CACHE.get(key)
-        if w is None:
-            with device_scope_like(x, prefer_reference=True):
-                w = jt.ones((width,), dtype=name)
-                w.stop_grad()
-            _ACL_RMS_UNIT_CACHE[key] = w
-    else:
-        if tuple(int(s) for s in weight.shape) != (width,):
+        return _dispatch_weightless_rms_norm(x, eps)
+    if tuple(int(s) for s in weight.shape) != (width,):
+        return None
+    w = weight
+    w_name = _dtype_to_str(w.dtype)
+    if not w._storage_is_contiguous():
+        w = w.contiguous()
+    if w_name != name:
+        if name == "float32" and w_name in ("float16", "bfloat16"):
+            # Tiny 1D weight cast preserves exact FP32 compute semantics.
+            w = w.cast("float32")
+        elif name in ("float16", "bfloat16") and w_name == "float32" and jt.flags.no_grad:
+            # aclnnRmsNorm accepts (fp16/bf16 x, fp32 gamma) directly in inference.
+            pass
+        else:
             return None
-        w = weight
-        w_name = _dtype_to_str(w.dtype)
-        if not w._storage_is_contiguous():
-            w = w.contiguous()
-        if w_name != name:
-            if name == "float32" and w_name in ("float16", "bfloat16"):
-                # Tiny 1D weight cast preserves exact FP32 compute semantics.
-                w = w.cast("float32")
-            elif name in ("float16", "bfloat16") and w_name == "float32" and jt.flags.no_grad:
-                # aclnnRmsNorm accepts (fp16/bf16 x, fp32 gamma) directly in inference.
-                pass
-            else:
-                return None
     op_name = "nn.rms_norm.inference" if jt.flags.no_grad else "nn.rms_norm.training"
     return _try_dispatch(op_name, x, w, float(eps))
 
@@ -1413,7 +1405,8 @@ def _try_single_round_rms_norm(x, normalized_shape, weight, eps):
     if len(normalized_shape) != 1 or tuple(x.shape[-1:]) != normalized_shape:
         return None
     if weight is None:
-        if (not _output_requires_grad_fn(x)
+        # The ACL path below applies its own width and epsilon admission.
+        if (not jt.compiler.has_acl and not _output_requires_grad_fn(x)
                 and name in ("float16", "bfloat16", "float32")
                 and (x._storage_is_contiguous() or name in ("float16", "bfloat16"))):
             return _try_dispatch("nn.rms_norm.weightless.inference", x, eps)
