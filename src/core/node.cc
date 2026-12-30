@@ -28,6 +28,13 @@ static bool h3_fuse_dump_on() {
 // See graph.cc: check_graph turns this on so that the dangling-node half of
 // do_graph_check has something to sweep in a build without NODE_MEMCHECK.
 int node_track_lived = 0;
+static thread_local bool tls_inference_mode = false;
+bool is_inference_mode_enabled() { return tls_inference_mode; }
+bool set_inference_mode_enabled(bool enabled) {
+    bool prev = tls_inference_mode;
+    tls_inference_mode = enabled;
+    return prev;
+}
 unordered_map<void*, int64> lived_nodes;
 unordered_map<int64, Node*> lived_nodes_id;
 std::atomic<int64> total_node{0};

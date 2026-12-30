@@ -36,6 +36,7 @@
 #include "ops/composite/clone_op.h"
 #include "ops/composite/strided_view_op.h"
 #include "ops/composite/getitem_op.h"
+#include "ops/composite/setitem_op.h"
 #include "ops/composite/indexed_storage_write_cuda.h"
 #include "type/fp16_compute.h"
 #include "mem/swap.h"
@@ -371,6 +372,7 @@ VarHolder* meta_strided_view(VarHolder* base, vector<int64> shape,
     VarPtr output(move(op->outputs_holder[0]));
     op->set_inputs({source});
     op->init();
+    output->set_flag(VarFlags::_inference_tensor, source->flag(VarFlags::_inference_tensor));
     if (!source->autograd_alias) {
         source->autograd_alias = std::make_shared<AutogradAliasState>();
         source->autograd_alias->own_requires_grad = !source->is_stop_grad()
@@ -2710,6 +2712,7 @@ void VarHolder::attach_view(VarHolder* base, VarViewStep final_step,
                        phys_step_off, phys_root_bytes, nullptr,
                        nullptr, nullptr};
     view->base_weakref = base_wr.release();
+    var->set_flag(VarFlags::_inference_tensor, base->var->flag(VarFlags::_inference_tensor));
     if (root->views) root->views->prev = view;
     root->views = view;
     retain_python_view_base();
@@ -3484,6 +3487,11 @@ void VarHolder::rebind_view_result(VarPtr&& v, bool preserve_grad_policy,
 
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 void VarHolder::set_requires_grad(bool flag) {
+    if (PREDICT_BRANCH_NOT_TAKEN(
+            flag && var->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled())) {
+        USER_CHECK(false)
+            << "Setting requires_grad=True on inference tensor outside InferenceMode is not allowed.";
+    }
     if (autograd_policy.stop_outputs_when_inputs_stopped
             && !flag && get_requires_grad()) {
         var->check_alias_history();
@@ -3546,6 +3554,12 @@ void VarHolder::mark_custom_backward_view(VarHolder* base) {
 }
 
 VarHolder* VarHolder::check_inplace_autograd() {
+    if (PREDICT_BRANCH_NOT_TAKEN(
+            var->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled())) {
+        USER_CHECK(false)
+            << "Inplace update to inference tensor outside InferenceMode is not allowed. "
+               "You can make a clone to get a normal tensor before doing inplace update.";
+    }
     if (runtime_flag_no_grad() || !autograd_policy.stop_outputs_when_inputs_stopped) return this;
     if (get_requires_grad() && var->autograd_alias
             && var->autograd_alias->created_without_grad
@@ -3571,6 +3585,12 @@ void VarHolder::record_inplace_write() {
 
 void VarHolder::record_inplace_write_impl(
         std::unordered_set<std::shared_ptr<uint64>>* logical_versions) {
+    if (PREDICT_BRANCH_NOT_TAKEN(
+            var->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled())) {
+        USER_CHECK(false)
+            << "Inplace update to inference tensor outside InferenceMode is not allowed. "
+               "You can make a clone to get a normal tensor before doing inplace update.";
+    }
     var->note_storage_mutation();
     if (!var->autograd_alias) {
         // Explicit Tensor policy counts the first real write even if nobody
@@ -4045,6 +4065,12 @@ VarHolder* VarHolder::rebind_detached(VarHolder* v) {
 
 VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy, bool detached) {
     // Detached rebinding replaces the holder without reading either storage.
+    if (!detached && PREDICT_BRANCH_NOT_TAKEN(
+            var->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled())) {
+        USER_CHECK(false)
+            << "Inplace update to inference tensor outside InferenceMode is not allowed. "
+               "You can make a clone to get a normal tensor before doing inplace update.";
+    }
     if (!detached && var->is_meta != v->var->is_meta && metadata_write(this, v)) return this;
     if (!detached && preserve_grad_policy && autograd_policy.preserve_requires_grad_on_assignment) {
         v->set_requires_grad_impl(get_requires_grad());
@@ -4090,6 +4116,7 @@ VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy, bool 
         if (var->grad_hook) replacement->grad_hook = var->grad_hook;
         if (var->name.ptr && !replacement->name.ptr) replacement->name = var->name;
     } else {
+        replacement->set_flag(VarFlags::_inference_tensor, var->flag(VarFlags::_inference_tensor));
         assign_var(replacement.ptr, var, preserve_grad_policy);
     }
     const bool owned = var_holder_prev != nullptr;
@@ -5212,11 +5239,115 @@ vector<uint64> VarHolder::step_guarded_storage_version() {
     return host_cache_version();
 }
 
+// Return true iff `root` is a chain of basic unit-step non-reduction SetitemOps
+// that provably overwrites 100% of an unallocated, un-finished EmptyOp along a
+// single axis (the standard graph emitted by jt.concat / torch.cat / jt.stack).
+// Every non-base value input written into the slices is appended to `extra_inputs`
+// so the caller validates all written sources for purity; partial or uninitialized
+// EmptyOps return false and remain rejected.
+static bool setitem_chain_fully_covers_empty(Var* root, int64 epoch,
+                                             vector<Var*>& extra_inputs,
+                                             size_t max_hops,
+                                             size_t& traversed_extra_nodes) {
+    const auto& shape = root->shape;
+    const int rank = static_cast<int>(shape.size());
+    if (rank <= 0) return false;
+    for (int d = 0; d < rank; ++d) {
+        if (shape[d] <= 0) return false;
+    }
+    int cat_dim = -1;
+    bool full_overwrite = false;
+    vector<std::pair<int64, int64>> intervals;
+    vector<Var*> values;
+    Var* cur = root;
+    for (size_t hop = 0; hop < max_hops; ++hop) {
+        if (!cur || cur->id <= epoch || cur->is_finished() || cur->mem_ptr
+                || cur->share_next || cur->share_src)
+            return false;
+        auto ver = cur->peek_storage_version();
+        if (ver && ver->externally_visible.load(std::memory_order_relaxed))
+            return false;
+        Op* op = cur->input();
+        if (!op || op->flag(OpFlags::_manual_device)) return false;
+        if (op->is_op(op_ids::empty())) {
+            if (!full_overwrite) {
+                if (intervals.empty() || cat_dim < 0) return false;
+                std::sort(intervals.begin(), intervals.end());
+                int64 covered = 0;
+                for (const auto& iv : intervals) {
+                    if (iv.first > covered) return false;
+                    if (iv.second > covered) covered = iv.second;
+                }
+                if (covered < shape[cat_dim]) return false;
+            }
+            extra_inputs.insert(extra_inputs.end(), values.begin(), values.end());
+            traversed_extra_nodes = hop;
+            return true;
+        }
+        if (!op->is_op(op_ids::setitem()) || op->inputs().size() == 0)
+            return false;
+        auto* sop = static_cast<SetitemOp*>(op);
+        if (sop->op != ns_void || sop->pending_dynamic_infer || cur->shape != shape)
+            return false;
+        const VarSlices& vs = sop->raw_vs;
+        if (vs.n > rank) return false;
+        int narrowed = -1;
+        int64 b_dim = 0, e_dim = 0;
+        for (int i = 0; i < vs.n; ++i) {
+            const auto& s = vs.slices[i];
+            const int64 dim_size = shape[i];
+            int64 b = 0, e = dim_size;
+            if (s.is_int()) {
+                int64 v = s.i < 0 ? s.i + dim_size : s.i;
+                if (v < 0 || v >= dim_size) return false;
+                b = v;
+                e = v + 1;
+            } else if (s.is_slice()) {
+                const auto& sl = s.slice;
+                if (!(sl.mask & 4) && sl.step != 1) return false;
+                b = (sl.mask & 1) ? 0 : sl.start;
+                e = (sl.mask & 2) ? dim_size : sl.stop;
+                if (b < 0) b += dim_size;
+                if (e < 0) e += dim_size;
+                b = std::max<int64>(0, std::min(b, dim_size));
+                e = std::max<int64>(0, std::min(e, dim_size));
+                if (e < b) e = b;
+            } else {
+                return false;
+            }
+            if (b != 0 || e != dim_size) {
+                if (narrowed != -1) return false;
+                narrowed = i;
+                b_dim = b;
+                e_dim = e;
+            }
+        }
+        if (narrowed == -1) {
+            full_overwrite = true;
+        } else if (!full_overwrite) {
+            if (cat_dim >= 0 && cat_dim != narrowed) return false;
+            cat_dim = narrowed;
+            if (e_dim > b_dim) intervals.emplace_back(b_dim, e_dim);
+        }
+        bool first = true;
+        for (auto* inp : op->inputs()) {
+            if (first) {
+                first = false;
+                continue;
+            }
+            values.push_back(inp);
+        }
+        cur = op->inputs().front();
+    }
+    return false;
+}
+
 // Keep the executor entry lock held across validation and the read.
 static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
                                              size_t max_nodes, int64 max_elements,
                                              int64 exposed_bytes = 0) {
     std::unordered_set<Var*> seen;
+    size_t helper_visited = 0;
     vector<Var*> stack{var};
     PyObjHolder guards(PyList_New(0));
     if (!guards.obj) return nullptr;
@@ -5234,7 +5365,7 @@ static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
         auto* value = stack.back();
         stack.pop_back();
         if (!seen.insert(value).second) continue;
-        if (seen.size() > max_nodes || value->num < 0 || value->num > max_elements)
+        if (seen.size() + helper_visited > max_nodes || value->num < 0 || value->num > max_elements)
             Py_RETURN_NONE;
         if (value->id <= epoch) {
             if (!value->is_finished() || !value->mem_ptr) Py_RETURN_NONE;
@@ -5292,7 +5423,32 @@ static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
         if (version && (version->externally_visible.load(std::memory_order_relaxed)
                         || ((value->is_finished() || value->mem_ptr)
                             && version->value.load(std::memory_order_relaxed)))) Py_RETURN_NONE;
-        if (!op->is_storage_view() && !pure_ops.count(op->name()))
+        bool is_pure_setitem = false;
+        if (op->is_op(op_ids::setitem()) && op->inputs().size() > 0
+                && !op->inputs().front()->is_finished()) {
+            vector<Var*> cat_inputs;
+            size_t used_nodes = seen.size() + helper_visited;
+            size_t rem_hops = (max_nodes >= used_nodes) ? (max_nodes - used_nodes + 1) : 0;
+            size_t traversed_extra = 0;
+            if (rem_hops > 0
+                    && setitem_chain_fully_covers_empty(
+                        value, epoch, cat_inputs, rem_hops, traversed_extra)) {
+                helper_visited += traversed_extra;
+                for (auto* inp : cat_inputs) stack.push_back(inp);
+                continue;
+            }
+            auto* sop = static_cast<SetitemOp*>(op);
+            if (sop->op == ns_void) {
+                is_pure_setitem = true;
+                for (int i = 0; i < sop->vs.n; ++i) {
+                    if (sop->vs.slices[i].is_var() || sop->vs.slices[i].is_str()) {
+                        is_pure_setitem = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!op->is_storage_view() && !is_pure_setitem && !pure_ops.count(op->name()))
             Py_RETURN_NONE;
         if (epoch < 0 && op->is_op(op_ids::array()) && value->num != 1)
             Py_RETURN_NONE;
@@ -5334,7 +5490,8 @@ PyObject* VarHolder::step_guarded_array(int64 epoch) {
 PyObject* VarHolder::step_guarded_predicate(int64 epoch) {
     const bool pure_const = (epoch < 0);
     const bool allowed = pure_const
-        ? (state_capture && !capture_saw_readback && keep_graph == 2)
+        ? (keep_graph == 2 && !graph_capture_active()
+           && (!state_capture || !capture_saw_readback))
         : can_guard_step_readback();
     if (!allowed || var->num != 1 || !var->dtype().is_bool())
         Py_RETURN_NONE;

@@ -2779,8 +2779,6 @@ PyObject* make_fast_is_tensor(PyObject* owner) {
 
 namespace {
 
-thread_local bool tls_inference_mode = false;
-
 // C++ context manager for torch.no_grad() / torch.enable_grad() /
 // torch.inference_mode(). Uses an inline 64-entry bitstack on the owning
 // thread (zero heap allocation on the common single-thread path) plus a
@@ -2840,7 +2838,7 @@ static PyObject* fast_grad_ctx_enter(PyObject* self_obj, PyObject* Py_UNUSED(ign
         auto* self = reinterpret_cast<FastGradModeCtx*>(self_obj);
         const uint64_t tid = static_cast<uint64_t>(PyThreadState_GetID(PyThreadState_Get()));
         bool prev = runtime_flag_no_grad();
-        bool prev_inf = tls_inference_mode;
+        bool prev_inf = is_inference_mode_enabled();
         if (!PREDICT_BRANCH_NOT_TAKEN(tid != self->owner_tid)) {
             if (PREDICT_BRANCH_NOT_TAKEN(self->depth >= 64)) {
                 PyErr_SetString(PyExc_RuntimeError, "grad mode context nesting depth exceeded 64");
@@ -2871,7 +2869,7 @@ static PyObject* fast_grad_ctx_enter(PyObject* self_obj, PyObject* Py_UNUSED(ign
         }
         set_runtime_no_grad_with_probe(self->target_no_grad);
         if (self->mode == 2) {
-            tls_inference_mode = self->target_no_grad;
+            set_inference_mode_enabled(self->target_no_grad);
         }
         Py_RETURN_NONE;
     } catch (const std::exception& error) {
@@ -2895,7 +2893,7 @@ static PyObject* fast_grad_ctx_exit(PyObject* self_obj, PyObject* const* args, P
                 set_runtime_no_grad_with_probe(prev);
                 if (self->mode == 2) {
                     bool prev_inf = ((self->saved_inf_bits >> self->depth) & 1u) != 0;
-                    tls_inference_mode = prev_inf;
+                    set_inference_mode_enabled(prev_inf);
                 }
             }
         } else {
@@ -2908,7 +2906,7 @@ static PyObject* fast_grad_ctx_exit(PyObject* self_obj, PyObject* const* args, P
                 set_runtime_no_grad_with_probe(prev);
                 if (self->mode == 2) {
                     bool prev_inf = ((it->second.saved_inf_bits >> it->second.depth) & 1u) != 0;
-                    tls_inference_mode = prev_inf;
+                    set_inference_mode_enabled(prev_inf);
                 }
                 if (it->second.depth == 0) {
                     tls_shared_grad_stacks.erase(it);
@@ -3071,16 +3069,6 @@ PyObject* make_fast_grad_mode(PyObject* fallback, int mode) {
     }
     PyObjHolder owner_hold(owner);
     return PyCFunction_NewEx(&defs[idx], state.obj, owner_hold.obj);
-}
-
-bool is_inference_mode_enabled() {
-    return tls_inference_mode;
-}
-
-bool set_inference_mode_enabled(bool enabled) {
-    bool prev = tls_inference_mode;
-    tls_inference_mode = enabled;
-    return prev;
 }
 
 } // namespace jittor

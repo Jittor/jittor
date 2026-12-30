@@ -86,6 +86,7 @@ Three ways, increasing in transparency:
 """
 import os
 import sys
+import threading
 import types
 import weakref
 
@@ -100,6 +101,9 @@ def batch_launches(kernels, *, allow_strided=False):
 
 __all__ = [
     "batch_launches",
+    "register_compile_only_descriptor",
+    "unregister_compile_only_descriptor",
+    "is_compile_only_descriptor",
     "jit", "JITFunction", "KernelInterface",
     "cdiv", "next_power_of_2", "Config", "autotune", "heuristics",
     "language", "runtime", "OutOfResources", "TritonError",
@@ -404,6 +408,313 @@ def _detect_real_triton():
     return real
 
 
+_COMPILE_ONLY_DESCRIPTOR_LOCK = threading.RLock()
+_COMPILE_ONLY_DESCRIPTOR_REFS = {}
+_COMPILE_ONLY_DESCRIPTOR_SNAPSHOT = ()
+_COMPILE_ONLY_DESCRIPTOR_VER = 0
+_DESCRIPTOR_TOKEN_UNSET = object()
+
+
+class _DescriptorLockGuard(object):
+    """Interrupt-safe RAII guard keeping descriptor refs, snapshot, and lock consistent."""
+    __slots__ = ("_lock", "_held", "_undo_add", "_undo_pop", "_dirty")
+
+    def __init__(self, lock):
+        self._lock = lock
+        self._held = False
+        self._undo_add = None
+        self._undo_pop = None
+        self._dirty = False
+        self._held = lock.acquire()
+
+    def close(self):
+        global _COMPILE_ONLY_DESCRIPTOR_VER
+        try:
+            if self._held:
+                undo_add = self._undo_add
+                if undo_add is not None:
+                    cid, token = undo_add
+                    cur = _COMPILE_ONLY_DESCRIPTOR_REFS.get(cid)
+                    if cur is not None and cur[1] is token:
+                        _COMPILE_ONLY_DESCRIPTOR_REFS.pop(cid, None)
+                        self._dirty = True
+                    self._undo_add = None
+                undo_pop = self._undo_pop
+                if undo_pop is not None:
+                    cid, existing, desc_type = undo_pop
+                    if (cid not in _COMPILE_ONLY_DESCRIPTOR_REFS
+                            and existing[0]() is desc_type):
+                        _COMPILE_ONLY_DESCRIPTOR_REFS[cid] = existing
+                        self._dirty = True
+                    self._undo_pop = None
+                if self._dirty:
+                    _COMPILE_ONLY_DESCRIPTOR_VER += 1
+                    _refresh_descriptor_snapshot_locked()
+                    self._dirty = False
+        finally:
+            if self._held:
+                self._held = bool(self._lock.release())
+
+    def __del__(self):
+        if getattr(self, "_held", False):
+            self.close()
+
+
+def _refresh_descriptor_snapshot_locked():
+    global _COMPILE_ONLY_DESCRIPTOR_SNAPSHOT
+    # Rebuild an immutable tuple from dict.copy() (single C-level copy immune to
+    # GC callbacks mutating the live dict during iteration) and retry if a
+    # re-entrant GC eviction updated _COMPILE_ONLY_DESCRIPTOR_VER mid-copy.
+    while True:
+        ver = _COMPILE_ONLY_DESCRIPTOR_VER
+        copied = _COMPILE_ONLY_DESCRIPTOR_REFS.copy()
+        snap = tuple(ref for ref, _ in copied.values())
+        if ver == _COMPILE_ONLY_DESCRIPTOR_VER:
+            _COMPILE_ONLY_DESCRIPTOR_SNAPSHOT = snap
+            return
+
+
+def _evict_compile_only_descriptor(dead_ref, cid):
+    global _COMPILE_ONLY_DESCRIPTOR_VER
+    guard = None
+    try:
+        guard = _DescriptorLockGuard(_COMPILE_ONLY_DESCRIPTOR_LOCK)
+        entry = _COMPILE_ONLY_DESCRIPTOR_REFS.get(cid)
+        if entry is not None and entry[0] is dead_ref:
+            guard._dirty = bool(_COMPILE_ONLY_DESCRIPTOR_REFS.pop(cid, None))
+            _COMPILE_ONLY_DESCRIPTOR_VER += 1
+            _refresh_descriptor_snapshot_locked()
+            guard._dirty = False
+        guard.close()
+    except BaseException:
+        if guard is not None:
+            guard.close()
+        raise
+    finally:
+        if guard is not None:
+            guard.close()
+
+
+def _jittor_var_type():
+    jt_mod = sys.modules.get("jittor")
+    if jt_mod is None:
+        return None
+    vt = getattr(jt_mod, "Var", None)
+    return vt if isinstance(vt, type) else None
+
+
+def _make_descriptor_weakref(descriptor_type, cid):
+    try:
+        return weakref.ref(
+            descriptor_type,
+            lambda r, _cid=cid: _evict_compile_only_descriptor(r, _cid),
+        )
+    except TypeError as exc:
+        raise TypeError(
+            "compile-only Triton descriptor type must support weak references"
+        ) from exc
+
+
+def register_compile_only_descriptor(descriptor_type, *, return_token=False):
+    """Register a pointer-descriptor class used only during Triton ``warmup=True``.
+
+    Registered descriptors (and classes defining ``__jittor_triton_compile_only__
+    = True``) are never treated as live Jittor tensors by the Triton bridge.
+    Calls with ``warmup=True`` delegate straight to upstream Triton's compiler
+    and reject mixing compile-only descriptors with real ``jittor.Var`` values.
+
+    When ``return_token=True``, returns ``(descriptor_type, token)`` where
+    ``token`` is a unique ownership handle if this call created the live
+    registration, or ``None`` if ``descriptor_type`` was already registered.
+    """
+    global _COMPILE_ONLY_DESCRIPTOR_VER
+    if not isinstance(descriptor_type, type):
+        raise TypeError("compile-only Triton descriptor must be a type")
+    if getattr(descriptor_type, "__module__", None) == "builtins":
+        raise ValueError(
+            "cannot register builtin type %s as a compile-only Triton descriptor"
+            % descriptor_type.__name__
+        )
+    try:
+        matches_object = isinstance(object(), descriptor_type)
+    except TypeError as exc:
+        raise TypeError(
+            "compile-only Triton descriptor type %r does not support isinstance()"
+            % (descriptor_type,)
+        ) from exc
+    if matches_object:
+        raise ValueError(
+            "cannot register %s as a compile-only Triton descriptor"
+            % descriptor_type.__name__
+        )
+    vt = _jittor_var_type()
+    if vt is not None:
+        try:
+            var_related = issubclass(vt, descriptor_type) or issubclass(descriptor_type, vt)
+        except TypeError as exc:
+            raise TypeError(
+                "compile-only Triton descriptor type %r does not support issubclass()"
+                % (descriptor_type,)
+            ) from exc
+        if var_related:
+            raise ValueError(
+                "cannot register jittor.Var, its base classes, or its subclasses "
+                "as a compile-only Triton descriptor"
+            )
+    cid = id(descriptor_type)
+    token = None
+    guard = None
+    try:
+        guard = _DescriptorLockGuard(_COMPILE_ONLY_DESCRIPTOR_LOCK)
+        existing = _COMPILE_ONLY_DESCRIPTOR_REFS.get(cid)
+        if existing is None or existing[0]() is not descriptor_type:
+            ref = _make_descriptor_weakref(descriptor_type, cid)
+            token = object()
+            guard._undo_add = (cid, token)
+            _COMPILE_ONLY_DESCRIPTOR_REFS[cid] = (ref, token)
+            guard._dirty = True
+            _COMPILE_ONLY_DESCRIPTOR_VER += 1
+            _refresh_descriptor_snapshot_locked()
+            guard._undo_add = None
+            guard._dirty = False
+        guard.close()
+    except BaseException:
+        if guard is not None:
+            guard.close()
+        raise
+    finally:
+        if guard is not None:
+            guard.close()
+    if return_token:
+        return descriptor_type, token
+    return descriptor_type
+
+
+def unregister_compile_only_descriptor(descriptor_type, *, token=_DESCRIPTOR_TOKEN_UNSET):
+    """Remove a previously registered compile-only Triton descriptor type.
+
+    When ``token`` is supplied, removal succeeds only if the currently live
+    registration carries that exact ownership token; ``token=None`` never
+    removes an entry.
+    """
+    global _COMPILE_ONLY_DESCRIPTOR_VER
+    if not isinstance(descriptor_type, type):
+        return False
+    if token is None:
+        return False
+    cid = id(descriptor_type)
+    guard = None
+    try:
+        guard = _DescriptorLockGuard(_COMPILE_ONLY_DESCRIPTOR_LOCK)
+        existing = _COMPILE_ONLY_DESCRIPTOR_REFS.get(cid)
+        removed = False
+        if existing is not None and existing[0]() is descriptor_type:
+            if token is _DESCRIPTOR_TOKEN_UNSET or existing[1] is token:
+                guard._undo_pop = (cid, existing, descriptor_type)
+                _COMPILE_ONLY_DESCRIPTOR_REFS.pop(cid, None)
+                guard._dirty = True
+                _COMPILE_ONLY_DESCRIPTOR_VER += 1
+                _refresh_descriptor_snapshot_locked()
+                guard._undo_pop = None
+                guard._dirty = False
+                removed = True
+        guard.close()
+        return removed
+    except BaseException:
+        if guard is not None:
+            guard.close()
+        raise
+    finally:
+        if guard is not None:
+            guard.close()
+
+
+def is_compile_only_descriptor(value):
+    """Return True if ``value`` is an instance of a compile-only Triton descriptor."""
+    if isinstance(value, type):
+        return False
+    vt = _jittor_var_type()
+    if vt is not None and isinstance(value, vt):
+        return False
+    for cls in type(value).__mro__:
+        if "__jittor_triton_compile_only__" in cls.__dict__:
+            if cls.__dict__["__jittor_triton_compile_only__"] is True:
+                return True
+            break
+    refs = _COMPILE_ONLY_DESCRIPTOR_SNAPSHOT
+    if refs:
+        for ref in refs:
+            cls = ref()
+            if cls is not None and isinstance(value, cls):
+                return True
+    return False
+
+
+def _constexpr_wrapper_types():
+    types_out = []
+    for mod_name in ("triton.language", "triton.language.core", __name__ + ".language",
+                     "jittor.compat.triton.language"):
+        mod = sys.modules.get(mod_name)
+        cls = getattr(mod, "constexpr", None) if mod is not None else None
+        if isinstance(cls, type) and cls not in types_out:
+            types_out.append(cls)
+    return tuple(types_out)
+
+
+def _iter_nested_values(args, kwargs):
+    """Iteratively yield all values across nested containers and constexpr wrappers (cycle-safe)."""
+    stack = list(args)
+    if kwargs:
+        stack.extend(kwargs.values())
+    constexpr_types = _constexpr_wrapper_types()
+    seen = set()
+    keepalive = []
+    while stack:
+        val = stack.pop()
+        yield val
+        if isinstance(val, (tuple, list, set, frozenset, dict)):
+            vid = id(val)
+            if vid in seen:
+                continue
+            seen.add(vid)
+            keepalive.append(val)
+            if isinstance(val, tuple):
+                stack.extend(tuple.__iter__(val))
+            elif isinstance(val, list):
+                stack.extend(list.__iter__(val))
+            elif isinstance(val, set):
+                stack.extend(set.__iter__(val))
+            elif isinstance(val, frozenset):
+                stack.extend(frozenset.__iter__(val))
+            else:
+                stack.extend(dict.keys(val))
+                stack.extend(dict.values(val))
+        elif constexpr_types and isinstance(val, constexpr_types):
+            vid = id(val)
+            if vid in seen:
+                continue
+            seen.add(vid)
+            keepalive.append(val)
+            if hasattr(val, "value"):
+                stack.append(val.value)
+
+
+def _args_have_compile_only_descriptor(args, kwargs):
+    for val in _iter_nested_values(args, kwargs):
+        if is_compile_only_descriptor(val):
+            return True
+    return False
+
+
+def _args_have_real_jittor_var(args, kwargs, vt):
+    if vt is None:
+        return False
+    for val in _iter_nested_values(args, kwargs):
+        if isinstance(val, vt):
+            return True
+    return False
+
+
 def _args_have_jittor_var(args, kwargs):
     """True if any launch arg is a device tensor we should run on jittor.
 
@@ -425,16 +736,16 @@ def _args_have_jittor_var(args, kwargs):
     # Leave compilation/launch to upstream Triton and the executor's stream.
     native_buffers = getattr(sys.modules.get("jittor.kernels"), "_Buffer", ())
 
-    def _is_t(v):
+    for v in _iter_nested_values(args, kwargs):
         if native_buffers and isinstance(v, native_buffers):
-            return False
-        if isinstance(v, tuple):
-            return any(_is_t(item) for item in v)
+            continue
+        if is_compile_only_descriptor(v):
+            continue
         if Var and isinstance(v, Var):
             return True
-        return hasattr(v, "data_ptr") and hasattr(v, "dtype") and hasattr(v, "shape")
-
-    return any(_is_t(v) for v in args) or any(_is_t(v) for v in kwargs.values())
+        if hasattr(v, "data_ptr") and hasattr(v, "dtype") and hasattr(v, "shape"):
+            return True
+    return False
 
 
 def _ensure_libcuda_linkable():
@@ -901,15 +1212,29 @@ def activate_bridge(real=None):
                 if _jt is not None:
                     vt = getattr(_jt, "Var", None)
                     _var_type_box[0] = vt
+            if warmup and _args_have_compile_only_descriptor(args, kwargs):
+                if vt is not None and _args_have_real_jittor_var(args, kwargs, vt):
+                    raise TypeError("compile-only warmup cannot mix real Jittor tensors")
+                return orig_run(self, *args, grid=grid, warmup=warmup, **kwargs)
+            has_jittor = False
             if vt is not None:
                 for _v in args:
                     if isinstance(_v, vt):
-                        return _backend_run(self, args, kwargs, grid, warmup=warmup)
-                if kwargs:
+                        has_jittor = True
+                        break
+                if not has_jittor and kwargs:
                     for _v in kwargs.values():
                         if isinstance(_v, vt):
-                            return _backend_run(self, args, kwargs, grid, warmup=warmup)
-            if _args_have_jittor_var(args, kwargs):
+                            has_jittor = True
+                            break
+            if not has_jittor:
+                has_jittor = _args_have_jittor_var(args, kwargs)
+            if has_jittor:
+                if _args_have_compile_only_descriptor(args, kwargs):
+                    raise TypeError(
+                        "compile-only Triton descriptor requires warmup=True and "
+                        "cannot be launched with Jittor tensors"
+                    )
                 return _backend_run(self, args, kwargs, grid, warmup=warmup)
             return orig_run(self, *args, grid=grid, warmup=warmup, **kwargs)
 
