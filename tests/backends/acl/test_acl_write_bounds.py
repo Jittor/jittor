@@ -8,6 +8,14 @@ from _helpers import capability
 from jittor._runtime.fallback import forbid_backend_fallbacks
 
 
+@pytest.fixture(autouse=True)
+def isolated_index_cache(monkeypatch):
+    from collections import OrderedDict
+    from jittor.backends.acl.kernels.ops import setitem_op
+
+    monkeypatch.setattr(setitem_op, "_SINGLE_AXIS_NORM_CACHE", OrderedDict())
+
+
 @pytest.fixture
 def device():
     if not capability.check_accelerator("acl", backend=jt).enabled:
@@ -104,3 +112,45 @@ def test_normalization_preserves_wide_bounds():
             index = jt.array(np.array([bad], dtype=np.int64), dtype="int64")
             with pytest.raises(IndexError, match="Index out of range"):
                 normalize_acl_single_axis_index(index, 4)
+
+
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+def test_normalized_write_coordinates_validate_every_replay(dtype):
+    from jittor.backends.acl.kernels.ops.setitem_op import normalize_acl_single_axis_index
+
+    def normalize(index):
+        return normalize_acl_single_axis_index(index, 4)
+
+    with jt.flag_scope(use_cuda=0), jt.no_grad():
+        step = jt.capture_step(normalize, record=False)
+        try:
+            for raw in ([-4, 0], [2, -3], [-1, 1], [0, -2]):
+                result = step(jt.array(raw, dtype=dtype))
+                np.testing.assert_array_equal(result.numpy(), np.asarray(raw) % 4)
+            assert step.refused is None
+            assert step.stats["replayed"] > 0
+            bad = 2**32 if dtype == "int64" else 4
+            with pytest.raises(IndexError, match="Index out of range"):
+                step(jt.array(np.array([0, bad], dtype=dtype), dtype=dtype))
+            np.testing.assert_array_equal(step(jt.array([-2, 3], dtype=dtype)).numpy(), [2, 3])
+        finally:
+            step.invalidate()
+
+
+def test_dynamic_write_index_refuses_replay_before_validation():
+    from jittor.backends.acl.kernels.ops.setitem_op import normalize_acl_single_axis_index
+
+    def normalize(index):
+        return normalize_acl_single_axis_index(index + 1, 4)
+
+    with jt.flag_scope(use_cuda=0), jt.no_grad():
+        step = jt.capture_step(normalize, record=False)
+        try:
+            for raw in (0, 1, -2):
+                actual = step(jt.array([raw], dtype="int32"))
+                np.testing.assert_array_equal(actual.numpy(), [(raw + 1) % 4])
+            assert "dynamic ACL write indices" in step.refused
+            with pytest.raises(IndexError, match="Index out of range"):
+                step(jt.array([3], dtype="int32"))
+        finally:
+            step.invalidate()
