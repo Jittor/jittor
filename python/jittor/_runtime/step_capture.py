@@ -63,7 +63,6 @@ import ctypes
 import sys
 import threading
 import weakref
-from contextvars import copy_context
 from contextlib import contextmanager
 
 import numpy as np
@@ -77,7 +76,7 @@ from .graph_replay import (_TRACING, _ModuleBindings, _auto_inputs, _capture_bar
                            _native_dtype, _object_ids, _training,
                            _graph_has_nondeterministic_op,
                            _input_vars, _map_inputs, _no_auto, _output_template,
-                           _rebuild, _signature)
+                           _rebuild, _release_capture_on_gc, _signature)
 
 
 
@@ -1164,16 +1163,14 @@ def _write_back_in_graph(state, roots):
     if any(v.location() != "device" for v in targets) or any(
             not v._storage_is_contiguous() for v in targets + values):
         return state
-    before = jt.flags.keep_graph
-    jt.flags.keep_graph = 2
-    try:
+    # Capture already committed these values. Building the batched copy
+    # with the caller's flush threshold (even one op) can execute the
+    # update again before the first replay has supplied a new batch.
+    with jt.flag_scope(keep_graph=2, auto_flush_ops=0, async_flush_ops=0):
         written = jt.write_back(targets, values)
-    finally:
-        jt.flags.keep_graph = before
-    written = list(written) if isinstance(written, (list, tuple)) else [written]
-    for var in written:
-        # Added after the capture's run, so that run did not mark it kept.
-        var._mark_kept()
+        written = list(written) if isinstance(written, (list, tuple)) else [written]
+        for var in written:
+            var._mark_kept()
     roots.extend(written)
     state = list(state)
     for i in pending:
@@ -1241,11 +1238,7 @@ class StepCapture:
         self.stats = {"eager": 0, "captured": 0, "replayed": 0, "graph": 0}
 
     def __del__(self):
-        try:
-            # Releasing graphs during GC may re-enter a frontend context update.
-            copy_context().run(self.invalidate)
-        except Exception:
-            pass
+        _release_capture_on_gc(self)
 
     @property
     def refused(self):
@@ -2390,6 +2383,11 @@ class StepCapture:
                     try:
                         with parallel_linear_scope(discovery):
                             result = self._eager(args, kwargs)
+                    except BaseException:
+                        # A failed warmup cannot establish capture eligibility.
+                        self._seen = None
+                        self._internal_no_grad = False
+                        raise
                     finally:
                         _GATED_DISCOVERY.reset(gated_token)
                     if self._refused is not None:
@@ -2409,7 +2407,13 @@ class StepCapture:
                     if self._specialize_inputs and self._guard_external_backward and self._refused is None:
                         self._input_versions = tuple(map(_input_storage_version, inputs))
                     return result
-                return self._eager(args, kwargs)
+                try:
+                    return self._eager(args, kwargs)
+                except BaseException:
+                    # A failed warmup cannot establish capture eligibility.
+                    self._seen = None
+                    self._internal_no_grad = False
+                    raise
             cap, result = self._capture_now(args, kwargs)
             self.stats["captured"] += 1
             if cap is None:

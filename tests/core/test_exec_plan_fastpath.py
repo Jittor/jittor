@@ -228,6 +228,42 @@ def test_deterministic_quick_hash_collision_lru_and_fallback():
         jt.core._exec_plan_cache_clear()
 
 
+def test_direct_verify_scalar_chain_rejects_same_rank_tensor():
+    """A change in scalar traits must reject the old plan even without broadcasts."""
+    import jittor as jt
+
+    probe = _probe(jt)
+    jt.core._exec_plan_cache_set_config(1, 512, 2048)
+    try:
+        with jt.flag_scope(use_cuda=0, lazy_execution=1):
+            scalar = np.array([[2.0]], dtype=np.float32)
+            matrix = np.arange(6, dtype=np.float32).reshape(2, 3)
+            x, y = jt.array(scalar).sync(), jt.array(matrix).sync()
+            jt.core._exec_plan_cache_clear()
+
+            def run(v, a):
+                np.testing.assert_array_equal(((v * v + v) * v).numpy(), (a * a + a) * a)
+
+            for _ in range(5):
+                run(x, scalar)
+            warm = _stats(probe)
+            assert warm["direct_hits"] >= 2
+
+            run(y, matrix)
+            changed = _stats(probe)
+            assert changed["plan_misses"] > warm["plan_misses"]
+            assert changed["direct_hits"] == warm["direct_hits"]
+
+            for _ in range(4):
+                run(y, matrix)
+            both = _stats(probe)
+            assert both["direct_hits"] >= changed["direct_hits"] + 2
+            run(x, scalar)
+            assert _stats(probe)["direct_hits"] == both["direct_hits"] + 1
+    finally:
+        jt.core._exec_plan_cache_clear()
+
+
 def test_direct_verify_shape_class_tiny_sibling_and_force_fuse_mismatches():
     """Verify verify_cached_plan_direct rejects exact same-topology mismatches in:
       1. Tiny-sibling bit 5 (`num=1` vs `num=8 <= 16` vs `num=64 > 16`).

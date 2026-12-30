@@ -12,6 +12,7 @@ from .parameter_containers import make_parameter_containers
 from .nn_adoption import (
     _recurrent_all_weights,
     sequential_module_setattr_step,
+    validate_module_setattr_overwrite,
     sync_sequential_modules_attr,
     _EMPTY_EXTERNAL, _can_skip_sequential_external_scan, _constructor_external_objects,
     _is_adopted_sequential_container, _is_primitive, adopt_owned_children,
@@ -51,20 +52,28 @@ def module_setattr(module, name, value):
         handled, sync_sequential_modules = sequential_module_setattr_step(module, owner, attributes, name, value, tv)
         if handled:
             return
+    if value is None:
+        return owner.native_module.__setattr__(module, name, value)
+    param_type = owner.Parameter
+    is_param = tv is param_type or (
+        tv not in (int, float, bool, str, bytes, owner.tensor_type)
+        and isinstance(value, param_type)
+    )
+    is_buffer_wrapper = getattr(tv, "_torch_is_buffer", False)
+    is_mod = isinstance(value, owner.native_module)
+    is_var = is_param or tv is owner.tensor_type or isinstance(value, owner.var_type)
+    validate_module_setattr_overwrite(owner, attributes, name, tv, is_param, is_var, is_mod, is_buffer_wrapper)
     if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
         object.__setattr__(module, name, value)
         return
-    if value is None:
-        return owner.native_module.__setattr__(module, name, value)
-    if getattr(tv, "_torch_is_buffer", False) and not name.startswith("_"):
+    if is_buffer_wrapper and not name.startswith("_"):
+        attributes.setdefault("_parameter_names", set()).discard(name)
+        attributes.setdefault("_non_parameter_names", set()).discard(name)
+        if name in attributes and isinstance(attributes[name], owner.native_module):
+            del attributes[name]
         module.register_buffer(name, value, persistent=getattr(value, "persistent", True))
         return
-    param_type = owner.Parameter
-    is_param = tv is param_type
-    is_var = is_param or tv is owner.tensor_type or isinstance(value, owner.var_type)
     if is_var:
-        if not is_param:
-            is_param = isinstance(value, param_type)
         if not name.startswith("_"):
             parameters = attributes.setdefault("_parameter_names", set())
             non_parameters = attributes.setdefault("_non_parameter_names", set())
@@ -89,7 +98,7 @@ def module_setattr(module, name, value):
     # blocks, where torch lists it after, and anything pairing parameters by
     # position paired the wrong ones.
     if isinstance(value, owner.native_module):
-        if name in attributes and not isinstance(attributes[name], owner.module_or_var):
+        if name in attributes and not isinstance(attributes[name], owner.module_or_var) and name not in attributes.get("_module_none_names", ()):
             del attributes[name]
         return owner.native_module.__setattr__(module, name, value)
     object.__setattr__(module, name, value)

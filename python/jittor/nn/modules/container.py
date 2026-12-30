@@ -352,8 +352,13 @@ class Sequential(jt.Module):
         return len(self.layers)
 
     def named_children(self):
-        return [(name, child) for name, child in self.layers.items()
-                if child is not None]
+        memo = set()
+        childs = []
+        for name, child in self.layers.items():
+            if child is not None and id(child) not in memo:
+                memo.add(id(child))
+                childs.append((name, child))
+        return childs
 
     @property
     def _modules(self):
@@ -392,7 +397,7 @@ class Sequential(jt.Module):
                 if layers is not None:
                     if is_mapping and self.__dict__.get(key) is layers:
                         sync_modules = True
-                    elif key in layers:
+                    elif key in layers or isinstance(value, jt.Module):
                         self.add_module(key, value)
                         return
         super().__setattr__(key, value)

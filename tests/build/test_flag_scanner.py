@@ -30,10 +30,11 @@ def _flag_functions(**environment):
     source = REPO / "python" / "jittor" / "build" / "codegen.py"
     tree = compiler_state_free_ast(ast.parse(source.read_text(encoding="utf8")))
     tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                 and node.name in {"strip_cxx_comments", "gen_jit_flags"}]
+                 and node.name == "gen_jit_flags"]
     namespace = dict(glob=glob, os=os, re=re,
                      LOG=SimpleNamespace(vv=lambda *args: None,
                                          vvvv=lambda *args: None))
+    namespace["strip_cxx_comments"] = strip_cxx_comments
     namespace.update(environment)
     namespace["core_root"] = runpy.run_path(
         str(REPO / "python/jittor/build/utils/backend_resources.py"))["core_root"]
@@ -43,8 +44,8 @@ def _flag_functions(**environment):
     return namespace
 
 
-def strip_cxx_comments(source):
-    return _flag_functions()["strip_cxx_comments"](source)
+strip_cxx_comments = runpy.run_path(
+    str(REPO / "python/jittor/build/utils/cxx_source.py"))["strip_cxx_comments"]
 
 
 class TestStripCxxComments(unittest.TestCase):
@@ -62,6 +63,11 @@ class TestStripCxxComments(unittest.TestCase):
         for text in ('const char* s = "// not a comment";',
                      'const char* s = "a /* b */ c";'):
             self.assertEqual(strip_cxx_comments(text), text)
+
+    def test_raw_literals_survive_embedded_quotes_and_comment_markers(self):
+        text = 'auto s = R"doc(" // info /* kept */)doc";'
+        self.assertEqual(strip_cxx_comments(text + " // gone").rstrip(), text)
+        self.assertNotIn("info", strip_cxx_comments(text, mask_literals=True))
 
     def test_an_unterminated_block_comment_does_not_hang(self):
         self.assertNotIn("x", strip_cxx_comments("/* x"))

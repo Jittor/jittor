@@ -109,19 +109,106 @@ class DistributionMethod:
                 if isinstance(cand, state.tensor_type):
                     reference = cand
                     break
-        with tensor_frontend(state.tensor_type, like=reference):
-            result = _adapter.implementation(*args, **kwargs)
-            if (_adapter.implementation.__name__ == "rsample"
-                    and isinstance(result, state.tensor_type)
-                    and not has_trainable_parameter(instance, state)):
-                result = result.stop_grad()
-            return result
+        scalar_params = inst_dict.get("_torch_scalar_params") if inst_dict else None
+        arg_ref = None
+        if scalar_params:
+            for item in args[1:]:
+                if isinstance(item, state.tensor_type):
+                    arg_ref = item
+                    break
+            if arg_ref is None:
+                for item in kwargs.values():
+                    if isinstance(item, state.tensor_type):
+                        arg_ref = item
+                        break
+        saved_attrs = None
+        if (scalar_params and arg_ref is not None and reference is not None
+                and arg_ref.device != reference.device):
+            saved_attrs = {}
+            target_dev = arg_ref.device
+            candidate_keys = set(scalar_params)
+            if isinstance(instance, native.Bernoulli):
+                candidate_keys.update(("_probs", "_logits"))
+            for key in candidate_keys:
+                if key in inst_dict and isinstance(inst_dict[key], state.tensor_type):
+                    old_val = inst_dict[key]
+                    if old_val.device != target_dev:
+                        saved_attrs[key] = old_val
+                        inst_dict[key] = old_val.to(target_dev)
+            if saved_attrs:
+                reference = arg_ref
+        try:
+            with tensor_frontend(state.tensor_type, like=reference):
+                result = _adapter.implementation(*args, **kwargs)
+                if (_adapter.implementation.__name__ == "rsample"
+                        and isinstance(result, state.tensor_type)
+                        and not has_trainable_parameter(instance, state)):
+                    result = result.stop_grad()
+                return result
+        finally:
+            if saved_attrs:
+                inst_dict.update(saved_attrs)
 
     def __reduce__(self):
         key = (cast(Any, self.owner).__name__, self.__name__, self.role)
         if resolve_distribution_member(*key) is not self:
             raise pickle.PicklingError("distribution member is not the currently published owner")
         return resolve_distribution_member, key
+
+
+
+
+def _param_violates(value, check_scalar, check_tensor):
+    if value is None:
+        return False
+    if isinstance(value, (int, float, bool)):
+        return bool(check_scalar(value))
+    if getattr(value, "_is_meta", False):
+        return False
+    if hasattr(value, "numel") and int(value.numel()) == 0:
+        return False
+    if hasattr(value, "any"):
+        bad = check_tensor(value)
+        return bool(bad.any().item())
+    return False
+
+
+def _validate_distribution_params(native, original, arguments):
+    if original is native.Normal.__init__:
+        sigma = arguments.get("sigma")
+        if _param_violates(sigma, lambda v: not (v > 0), lambda t: ~(t > 0)):
+            raise ValueError(
+                "Expected parameter scale of distribution Normal to satisfy "
+                "the constraint GreaterThan(lower_bound=0.0)"
+            )
+    elif original is native.Uniform.__init__:
+        low, high = arguments.get("low"), arguments.get("high")
+        if low is not None and high is not None:
+            if isinstance(low, (int, float, bool)) and isinstance(high, (int, float, bool)):
+                if not (high > low):
+                    raise ValueError("Uniform requires high > low")
+            elif not (getattr(low, "_is_meta", False) or getattr(high, "_is_meta", False)):
+                bad = ~(high > low)
+                if hasattr(bad, "numel") and int(bad.numel()) > 0 and bool(bad.any().item()):
+                    raise ValueError("Uniform requires high > low")
+    elif original is native.Bernoulli.__init__:
+        probs = arguments.get("probs")
+        if _param_violates(
+            probs,
+            lambda v: not (0.0 <= v <= 1.0),
+            lambda t: ~((t >= 0.0) & (t <= 1.0)),
+        ):
+            raise ValueError(
+                "Expected parameter probs of distribution Bernoulli to satisfy "
+                "the constraint Interval(lower_bound=0.0, upper_bound=1.0)"
+            )
+    elif original is native.Exponential.__init__:
+        rate = arguments.get("rate")
+        if _param_violates(rate, lambda v: not (v > 0), lambda t: ~(t > 0)):
+            raise ValueError(
+                "Expected parameter rate of distribution Exponential to satisfy "
+                "the constraint GreaterThan(lower_bound=0.0)"
+            )
 
 
 class DistributionConstructor(DistributionMethod):
@@ -136,9 +223,17 @@ class DistributionConstructor(DistributionMethod):
                     if internal in kwargs:
                         raise TypeError("received both %s and %s" % (public, internal))
                     kwargs[internal] = kwargs.pop(public)
+        validated_ctors = (
+            state.native.Normal.__init__,
+            state.native.Uniform.__init__,
+            state.native.Bernoulli.__init__,
+            state.native.Exponential.__init__,
+        )
+        validate_args = None
         if "validate_args" in kwargs and "validate_args" not in signature.parameters:
             kwargs = dict(kwargs)
-            if kwargs.pop("validate_args") not in (None, False):
+            validate_args = kwargs.pop("validate_args")
+            if original not in validated_ctors and validate_args not in (None, False):
                 raise NotImplementedError("this native distribution does not implement validate_args=True")
         bound = signature.bind(instance, *args, **kwargs)
         reference = None
@@ -151,17 +246,21 @@ class DistributionConstructor(DistributionMethod):
                  if name in TENSOR_PARAMETERS and isinstance(arg, state.tensor_type)),
                 None,
             )
+        if original in validated_ctors and validate_args is not False:
+            _validate_distribution_params(state.native, original, bound.arguments)
+        scalar_param_names = []
         with tensor_frontend(state.tensor_type, like=reference):
-            if original is state.native.Uniform.__init__:
-                low, high = bound.arguments.get("low"), bound.arguments.get("high")
-                if isinstance(low, (int, float)) and isinstance(high, (int, float)) and high <= low:
-                    raise ValueError("Uniform requires high > low")
             for name, value in tuple(bound.arguments.items()):
                 if name not in TENSOR_PARAMETERS or value is None:
                     continue
+                if isinstance(value, (int, float, bool)):
+                    scalar_param_names.append(name)
                 dtype = state.target.get_default_dtype() if isinstance(value, (int, float)) else None
                 bound.arguments[name] = state.target.as_tensor(value, dtype=dtype)
-            return original(*bound.args, **bound.kwargs)
+            result = original(*bound.args, **bound.kwargs)
+        if reference is None and scalar_param_names:
+            instance.__dict__["_torch_scalar_params"] = tuple(scalar_param_names)
+        return result
 
 
 class DistributionAdapterState:
