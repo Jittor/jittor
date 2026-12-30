@@ -1,12 +1,31 @@
 """Inclusive associative folds for the Torch compatibility frontend."""
 
 import jittor as jt
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._runtime.dispatch import dispatch_context as _dispatch_context
 
 from ...context import get_install_context
 from ...fidelity import Fidelity, register_fidelity
 from .scan_batching import (
-    batched_prefixes, can_batch, is_affine_composition, uses_bound_arithmetic,
+    batched_prefixes, can_batch, is_affine_composition, is_binary_addition,
+    uses_bound_arithmetic,
 )
+
+_NATIVE_ADD_SCAN_DTYPES = frozenset(("float32", "float64", "int32", "int64"))
+
+
+def _can_use_native_add_scan(tensor, device_type):
+    if _jittor_dtype_name(tensor.dtype) not in _NATIVE_ADD_SCAN_DTYPES:
+        return False
+    if device_type == "cpu":
+        return True
+    if device_type == "cuda":
+        return (
+            not getattr(jt.compiler, "has_rocm", False)
+            and not getattr(jt.compiler, "has_corex", False)
+            and _dispatch_context(tensor).backend == "cuda"
+        )
+    return False
 
 
 def _prefixes(items, combine):
@@ -69,22 +88,27 @@ def associative_scan(combine_fn, xs, dim, reverse=False, combine_mode="pointwise
 
     device_type = leaves[0].device.type
     if (combine_mode == "pointwise"
-            and (device_type == "cpu" or (device_type == "cuda" and jt.compiler.has_rocm))
-            and uses_bound_arithmetic(ctx)
-            and can_batch(combine_fn, xs, torch, leaves)):
-        if device_type == "cuda" and not reverse and is_affine_composition(combine_fn):
-            from jittor.backends.rocm.kernels.affine_scan import affine_scan
+            and device_type in ("cpu", "cuda")
+            and uses_bound_arithmetic(ctx)):
+        if (type(xs) is torch.Tensor
+                and _can_use_native_add_scan(xs, device_type)
+                and is_binary_addition(combine_fn, ctx)):
+            return jt.associative_scan(xs, dim=dim, op="add", reverse=reverse, exclusive=False)
+        if can_batch(combine_fn, xs, torch, leaves, context=ctx):
+            if (device_type == "cuda" and jt.compiler.has_rocm
+                    and not reverse and is_affine_composition(combine_fn)):
+                from jittor.backends.rocm.kernels.affine_scan import affine_scan
 
-            outputs = affine_scan(*leaves, dim)
-            if outputs is not None:
-                return pytree.tree_unflatten(outputs, spec)
-        values = [torch.movedim(leaf, dim, 0) for leaf in leaves]
-        if reverse:
-            values = [leaf.flip((0,)) for leaf in values]
-        result = batched_prefixes(values, combine, torch)
-        if reverse:
-            result = [leaf.flip((0,)) for leaf in result]
-        return pytree.tree_unflatten([torch.movedim(leaf, 0, dim) for leaf in result], spec)
+                outputs = affine_scan(*leaves, dim)
+                if outputs is not None:
+                    return pytree.tree_unflatten(outputs, spec)
+            values = [torch.movedim(leaf, dim, 0) for leaf in leaves]
+            if reverse:
+                values = [leaf.flip((0,)) for leaf in values]
+            result = batched_prefixes(values, combine, torch)
+            if reverse:
+                result = [leaf.flip((0,)) for leaf in result]
+            return pytree.tree_unflatten([torch.movedim(leaf, 0, dim) for leaf in result], spec)
 
     indices = range(length - 1, -1, -1) if reverse else range(length)
     items = [tuple(leaf[(slice(None),) * dim + (index,)] for leaf in leaves) for index in indices]
@@ -96,6 +120,8 @@ def associative_scan(combine_fn, xs, dim, reverse=False, combine_mode="pointwise
 
 register_fidelity(
     "torch._higher_order_ops.associative_scan", associative_scan, Fidelity.APPROXIMATE,
-    "inclusive scan on dense tensor pytrees with concrete lengths and batching for "
-    "straight-line pointwise arithmetic, without fused code generation or HOP tracing",
+    "inclusive scan on dense tensor pytrees with concrete lengths, CPU/CUDA batching "
+    "for straight-line pointwise arithmetic, and native ScanOp lowering for recognized "
+    "float32/float64/int32/int64 binary addition (approximate FP reassociation), "
+    "without general fused code generation or HOP tracing",
 )
