@@ -683,8 +683,10 @@ def _paged_attention_decode_cuda(
 
     When ``cu_seqlens_q`` is supplied (a device ``jt.Var``), runs the 8-warp
     device-indexed causal kernel directly against ``cu_seqlens_q`` so ragged
-    batches with empty requests (e.g. ``[0, 0, 2]``) are never misrouted without
-    introducing a host sync.
+    batches with empty requests (e.g. ``[0, 0, 2]``) are never misrouted.
+    Eager execution checks ``err_flag`` via a 4-byte host readback; graph
+    capture (``keep_graph=2``) skips the host readback and relies on in-kernel
+    bounds guards.
     """
     tensors = (query, kv_cache, seq_lens, block_table)
     if cu_seqlens_q is not None:
@@ -835,8 +837,6 @@ def _decode_source(layout, query_heads, kv_heads, head_dim, block_size, dtype, s
             double w_acc[ELEMS] = {};
             float q_reg[ELEMS];
             decode_load(query + query_base, q_reg, lane);
-            #pragma unroll
-            for (int i = 0; i < ELEMS; ++i) q_reg[i] *= %(scale).9ef;
 
             for (int64_t pos = warp; pos < seq_len; pos += NUM_WARPS) {
                 int64_t block = static_cast<int64_t>(row[pos / BLOCK_SIZE]);
@@ -853,7 +853,7 @@ def _decode_source(layout, query_heads, kv_heads, head_dim, block_size, dtype, s
                 #pragma unroll
                 for (int shift = 16; shift > 0; shift >>= 1)
                     score += __shfl_down_sync(0xffffffffu, score, shift);
-                score = __shfl_sync(0xffffffffu, score, 0);
+                score = __shfl_sync(0xffffffffu, score, 0) * %(scale).9ef;
 
                 if (!w_valid) {
                     w_max = score;
@@ -1081,6 +1081,10 @@ def _prefill_source(layout, query_heads, kv_heads, head_dim, block_size, dtype, 
             }
             const int64_t qlen = q_end - q_start;
             const int64_t raw_len = static_cast<int64_t>(seq_lens[req]);
+            if (raw_len <= 0 || max_blocks <= 0) {
+                if (tid < HEAD_DIM) output[query_base + tid] = out0_type(0.0f);
+                continue;
+            }
             const int64_t max_cap = max_blocks * BLOCK_SIZE;
             const int64_t seq_len = raw_len < max_cap ? raw_len : max_cap;
             const int64_t qpos = raw_len - qlen + (tok - q_start);
@@ -1112,8 +1116,6 @@ def _prefill_source(layout, query_heads, kv_heads, head_dim, block_size, dtype, 
             double w_acc[ELEMS] = {};
             float q_reg[ELEMS];
             decode_load(query + query_base, q_reg, lane);
-            #pragma unroll
-            for (int i = 0; i < ELEMS; ++i) q_reg[i] *= %(scale).9ef;
 
             for (int64_t pos = warp; pos < key_end; pos += NUM_WARPS) {
                 int64_t block = static_cast<int64_t>(row[pos / BLOCK_SIZE]);
@@ -1130,7 +1132,7 @@ def _prefill_source(layout, query_heads, kv_heads, head_dim, block_size, dtype, 
                 #pragma unroll
                 for (int shift = 16; shift > 0; shift >>= 1)
                     score += __shfl_down_sync(0xffffffffu, score, shift);
-                score = __shfl_sync(0xffffffffu, score, 0);
+                score = __shfl_sync(0xffffffffu, score, 0) * %(scale).9ef;
 
                 if (!w_valid) {
                     w_max = score;
@@ -1337,8 +1339,8 @@ def _gqa_decode_splitk_source(layout, kv_heads, group, block_size, segs, scale):
             const in2_type* __restrict__ block_table,
             const in3_type* __restrict__ seq_lens,
             out0_type* __restrict__ partial,
-            int requests,
-            int max_blocks,
+            int64_t requests,
+            int64_t max_blocks,
             int64_t num_blocks) {
         constexpr int D = 128;
         constexpr int G = %(group)d;
@@ -1396,7 +1398,6 @@ def _gqa_decode_splitk_source(layout, kv_heads, group, block_size, segs, scale):
                 load8_fp16_bf16(q_ptr, lane16, qv[g]);
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    qv[g][j] *= %(scale).9ef;
                     acc[g][j] = 0.0;
                 }
                 m[g] = 0.0f;
@@ -1422,6 +1423,7 @@ def _gqa_decode_splitk_source(layout, kv_heads, group, block_size, segs, scale):
                     dot += __shfl_xor_sync(mask16, dot, 4, 16);
                     dot += __shfl_xor_sync(mask16, dot, 2, 16);
                     dot += __shfl_xor_sync(mask16, dot, 1, 16);
+                    dot *= %(scale).9ef;
                     if (!has_v[g]) {
                         m[g] = dot;
                         l[g] = 1.0;
@@ -1497,7 +1499,7 @@ def _gqa_decode_splitk_source(layout, kv_heads, group, block_size, segs, scale):
     if (total_tasks > 0) {
         int blocks = (int)(total_tasks < 65535LL ? total_tasks : 65535LL);
         paged_decode_gqa_splitk_%(layout)s<<<blocks, 128>>>(
-            in0_p, in1_p, in2_p, in3_p, out0_p, (int)requests, in2_shape1, (int64_t)in1_shape0);
+            in0_p, in1_p, in2_p, in3_p, out0_p, requests, (int64_t)in2_shape1, (int64_t)in1_shape0);
         CHECK(0 == cudaGetLastError());
     }
     """ % {

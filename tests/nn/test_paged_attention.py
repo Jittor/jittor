@@ -953,3 +953,137 @@ def test_paged_attention_p1_regressions_metadata_masked_nan_and_cuda_overflow(mo
             assert np.all(np.isfinite(o_sk_np)), f"Split-K overflow: {o_sk_np.min()}..{o_sk_np.max()}"
             np.testing.assert_allclose(o_sk_np, np.full_like(o_sk_np, 60000.0), rtol=1e-2)
             assert hits["decode"] >= 4 and hits["prefill"] >= 3
+
+
+def test_paged_attention_r3_regressions_graph_hint_scale_order_and_slot_conflict(monkeypatch):
+    """Round-3 regressions: P1-1 keep_graph=2 host-hint bypass, P1-3 large Q * 0 K with scale>1,
+    P2-1 slot_mapping vs slots disagreement, and P2-2 4D duplicate/overlap CUDA dispatch spy."""
+    import importlib
+    import pytest
+
+    # P2-1: conflicting slot_mapping and slots must raise ValueError on both tensor and sequence inputs
+    k = jt.ones((1, 1, 4), dtype="float32").stop_grad()
+    v = jt.ones((1, 1, 4), dtype="float32").stop_grad()
+    cache = jt.zeros((2, 2, 4, 1, 4), dtype="float32").stop_grad()
+    with pytest.raises(ValueError, match="disagree"):
+        jt.nn.reshape_and_cache(k, v, cache, jt.array([0], dtype="int32"), slots=[1], layout="5d")
+    with pytest.raises(ValueError, match="disagree"):
+        jt.nn.reshape_and_cache(k, v, cache, [0], slots=[1], layout="5d")
+
+    if jt.has_cuda:
+        kv_mod = importlib.import_module("jittor.backends.cuda.kernels.nn.kv_cache_cuda")
+        hits = {"scatter": 0, "decode": 0, "prefill": 0}
+        orig_sc = kv_mod._reshape_and_cache_cuda
+        orig_dec = kv_mod._paged_attention_decode_cuda
+        orig_pre = kv_mod._paged_attention_prefill_cuda
+
+        def spy_sc(*a, **kw):
+            r = orig_sc(*a, **kw)
+            assert r is not None
+            hits["scatter"] += 1
+            return r
+
+        def spy_dec(*a, **kw):
+            r = orig_dec(*a, **kw)
+            assert r is not None
+            hits["decode"] += 1
+            return r
+
+        def spy_pre(*a, **kw):
+            r = orig_pre(*a, **kw)
+            assert r is not None
+            hits["prefill"] += 1
+            return r
+
+        monkeypatch.setattr(kv_mod, "_reshape_and_cache_cuda", spy_sc)
+        monkeypatch.setattr(kv_mod, "_paged_attention_decode_cuda", spy_dec)
+        monkeypatch.setattr(kv_mod, "_paged_attention_prefill_cuda", spy_pre)
+
+        with jt.flag_scope(use_cuda=1), jt.no_grad():
+            # P1-3: Q=[2e38], K=[[0], [0]], V=[[2], [4]], scale=2.0 -> must produce 3.0 (not NaN)
+            for layout in ("5d", "bhsd", "bshd"):
+                q_big = jt.full((1, 1, 4), 2e38, dtype="float32")
+                q_big_pre = jt.full((2, 1, 4), 2e38, dtype="float32")
+                if layout == "5d":
+                    c_big = jt.zeros((1, 2, 4, 1, 4), dtype="float32")
+                    c_big[0, 1, 0, 0, :] = 2.0
+                    c_big[0, 1, 1, 0, :] = 4.0
+                elif layout == "bhsd":
+                    c_big = jt.zeros((1, 1, 4, 8), dtype="float32")
+                    c_big[0, 0, 0, 4:] = 2.0
+                    c_big[0, 0, 1, 4:] = 4.0
+                else:
+                    c_big = jt.zeros((1, 4, 1, 8), dtype="float32")
+                    c_big[0, 0, 0, 4:] = 2.0
+                    c_big[0, 1, 0, 4:] = 4.0
+                bt_big = jt.array(np.array([[0]], dtype=np.int32))
+                sl_big = jt.array(np.array([2], dtype=np.int32))
+                o_d = jt.nn.paged_attention(q_big, c_big, None, sl_big, bt_big, scale=2.0, causal=True, layout=layout)
+                o_p = jt.nn.paged_attention(
+                    q_big_pre, c_big, jt.array([0, 2], dtype="int32"), sl_big, bt_big,
+                    scale=2.0, causal=True, layout=layout,
+                )
+                np.testing.assert_allclose(o_d.numpy(), np.full((1, 1, 4), 3.0, dtype=np.float32), rtol=1e-5)
+                np.testing.assert_allclose(o_p.numpy()[0], np.full((1, 4), 2.0, dtype=np.float32), rtol=1e-5)
+                np.testing.assert_allclose(o_p.numpy()[1], np.full((1, 4), 3.0, dtype=np.float32), rtol=1e-5)
+
+            # P1-1: keep_graph=2 with decode-like host hint query_lengths=[0,1,2] but device cu_seqlens_q=[0,0,2]
+            # must route through device-indexed prefill kernel (NOT offset-free decode) and honor dynamic offsets!
+            q_rag = jt.zeros((2, 1, 4), dtype="float32")
+            c_rag = jt.zeros((2, 1, 4, 8), dtype="float32")
+            c_rag[0, 0, 0, 4:] = 10.0  # req 0 val
+            c_rag[1, 0, 0, 4:] = 20.0  # req 1 pos 0 val
+            c_rag[1, 0, 1, 4:] = 40.0  # req 1 pos 1 val
+            bt_rag = jt.array(np.array([[0], [1]], dtype=np.int32))
+            sl_rag = jt.array(np.array([1, 2], dtype=np.int32))
+            cu_dev = jt.array(np.array([0, 0, 2], dtype=np.int32))
+            pre_before = hits["prefill"]
+            with jt.flag_scope(keep_graph=2):
+                out_kg = jt.nn.paged_attention(
+                    q_rag, c_rag, cu_dev, sl_rag, bt_rag, scale=1.0, causal=True,
+                    layout="bhsd", query_lengths=[0, 1, 2],
+                )
+            out_kg_np = out_kg.numpy()
+            assert hits["prefill"] == pre_before + 1
+            # For cu_seqlens_q=[0, 0, 2], req 1 owns both tokens: tok 0 sees pos 0 (20.0), tok 1 sees pos 0..1 (mean 30.0)
+            np.testing.assert_allclose(out_kg_np[0], np.full((1, 4), 20.0, dtype=np.float32), rtol=1e-5)
+            np.testing.assert_allclose(out_kg_np[1], np.full((1, 4), 30.0, dtype=np.float32), rtol=1e-5)
+            # Mutate cu_dev in-place to [0, 1, 2] with identical tensor shapes and verify replay updates outputs
+            cu_dev.assign(jt.array(np.array([0, 1, 2], dtype=np.int32)))
+            with jt.flag_scope(keep_graph=2):
+                out_kg2 = jt.nn.paged_attention(
+                    q_rag, c_rag, cu_dev, sl_rag, bt_rag, scale=1.0, causal=True,
+                    layout="bhsd", query_lengths=[0, 1, 2],
+                )
+            out_kg2_np = out_kg2.numpy()
+            assert hits["prefill"] == pre_before + 2
+            # For cu_seqlens_q=[0, 1, 2]: tok 0 -> req 0 (10.0), tok 1 -> req 1 pos 0..1 (mean 30.0)
+            np.testing.assert_allclose(out_kg2_np[0], np.full((1, 4), 10.0, dtype=np.float32), rtol=1e-5)
+            np.testing.assert_allclose(out_kg2_np[1], np.full((1, 4), 30.0, dtype=np.float32), rtol=1e-5)
+
+            # P2-2: 4D duplicate scatter + overlapping-storage swap both hit CUDA scatter spy
+            for layout in ("bhsd", "bshd"):
+                c4 = jt.zeros((2, 1, 4, 8) if layout == "bhsd" else (2, 4, 1, 8), dtype="float32")
+                k4 = jt.array(np.arange(3 * 4, dtype=np.float32).reshape(3, 1, 4) + 1.0)
+                v4 = jt.array(np.arange(3 * 4, dtype=np.float32).reshape(3, 1, 4) + 51.0)
+                jt.nn.reshape_and_cache(k4, v4, c4, jt.array([1, 0, 1], dtype="int32"), layout=layout)
+                got_k = c4[0, 0, 1, :4].numpy() if layout == "bhsd" else c4[0, 1, 0, :4].numpy()
+                got_v = c4[0, 0, 1, 4:].numpy() if layout == "bhsd" else c4[0, 1, 0, 4:].numpy()
+                np.testing.assert_allclose(got_k, k4[2, 0].numpy())
+                np.testing.assert_allclose(got_v, v4[2, 0].numpy())
+                # Overlapping storage swap: slice key/value directly out of c4 and swap slots 0 <-> 1
+                if layout == "bhsd":
+                    k_alias = c4[0, :, :2, :4].transpose(1, 0, 2)
+                    v_alias = c4[0, :, :2, 4:].transpose(1, 0, 2)
+                else:
+                    k_alias = c4[0, :2, :, :4]
+                    v_alias = c4[0, :2, :, 4:]
+                k0_old = k_alias[0, 0].numpy().copy()
+                k1_old = k_alias[1, 0].numpy().copy()
+                jt.nn.reshape_and_cache(k_alias, v_alias, c4, jt.array([1, 0], dtype="int32"), layout=layout)
+                new0 = c4[0, 0, 0, :4].numpy() if layout == "bhsd" else c4[0, 0, 0, :4].numpy()
+                new1 = c4[0, 0, 1, :4].numpy() if layout == "bhsd" else c4[0, 1, 0, :4].numpy()
+                np.testing.assert_allclose(new0, k1_old)
+                np.testing.assert_allclose(new1, k0_old)
+            assert hits["scatter"] >= 4
+            assert hits["decode"] >= 3

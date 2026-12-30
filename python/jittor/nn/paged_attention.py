@@ -243,21 +243,27 @@ def reshape_and_cache(key, value, kv_cache, slot_mapping, slots=None, layout="au
         raise RuntimeError(
             "reshape_and_cache does not support a trainable kv_cache outside jt.no_grad()"
         )
+    keep_graph_mode = int(getattr(jt.flags, "keep_graph", 0))
+    if slots is not None:
+        slots = _host_lengths(slots, "slots")
+        if len(slots) != num_tokens:
+            raise ValueError("slots length (%d) must match num_tokens (%d)" % (len(slots), num_tokens))
     if slot_mapping is not None:
         if isinstance(slot_mapping, jt.Var):
             _validate_int_1d(slot_mapping, "slot_mapping", expected_len=num_tokens)
+            if slots is not None and keep_graph_mode != 2:
+                if _host_lengths(slot_mapping, "slot_mapping") != slots:
+                    raise ValueError("slot_mapping tensor and slots disagree")
         else:
             sm_list = _host_lengths(slot_mapping, "slot_mapping")
             if len(sm_list) != num_tokens:
                 raise ValueError("slot_mapping length (%d) must match num_tokens (%d)" % (len(sm_list), num_tokens))
             if slots is None:
                 slots = sm_list
+            elif sm_list != slots:
+                raise ValueError("slot_mapping and slots disagree")
     elif slots is None:
         raise ValueError("either slot_mapping or slots must be provided")
-    if slots is not None:
-        slots = _host_lengths(slots, "slots")
-        if len(slots) != num_tokens:
-            raise ValueError("slots length (%d) must match num_tokens (%d)" % (len(slots), num_tokens))
     if num_tokens == 0 or num_blocks == 0:
         return kv_cache
 
@@ -281,7 +287,7 @@ def reshape_and_cache(key, value, kv_cache, slot_mapping, slots=None, layout="au
                 return kv_cache
 
     slot_capacity = num_blocks * block_size
-    if slots is None:
+    if slots is None or (keep_graph_mode == 2 and isinstance(slot_mapping, jt.Var)):
         slots = _host_lengths(slot_mapping, "slot_mapping")
     with _device_scope_like(kv_cache, prefer_reference=True), jt.flag_scope(amp_reg=0), jt.no_grad():
         # Snapshot inputs before mutating kv_cache so slot swaps within the
@@ -377,8 +383,10 @@ def paged_attention(query, kv_cache, cu_seqlens_q, seq_lens, block_table,
 
     Passing ``cu_seqlens_q=None`` denotes pure single-token decode (one query
     token per request). ``query_lengths``/``key_lengths`` may carry host lists
-    for ``cu_seqlens_q``/``seq_lens`` to spare device-to-host syncs on fallback
-    paths. Scores are accumulated in float32 and cast back to ``query.dtype``.
+    matching ``cu_seqlens_q``/``seq_lens``; in eager mode tensor-vs-host
+    agreement is checked via host readback, while under ``keep_graph=2`` device
+    ``cu_seqlens_q`` tensors are always forwarded directly to device-indexed
+    kernels. Scores are accumulated in float32 and cast back to ``query.dtype``.
     """
     from jittor.backends.cuda.kernels.nn.kv_cache_cuda import (
         _paged_attention_decode_cuda,
@@ -458,7 +466,9 @@ def paged_attention(query, kv_cache, cu_seqlens_q, seq_lens, block_table,
     if causal:
         requests_hint = table_rows
         confirmed_decode = (cu_seqlens_q is None)
-        if not confirmed_decode and host_starts is not None:
+        if not confirmed_decode and host_starts is not None and not (
+            keep_graph_mode == 2 and isinstance(cu_seqlens_q, jt.Var)
+        ):
             confirmed_decode = (
                 len(host_starts) == requests_hint + 1
                 and host_starts[0] == 0
