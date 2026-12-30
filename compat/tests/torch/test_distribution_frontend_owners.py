@@ -40,9 +40,20 @@ def test_constructor_aliases_validation_and_sampling_policy():
     with pytest.raises(TypeError, match="both loc and mu"):
         torch.distributions.Normal(mu=0., loc=1., scale=1.)
     with pytest.raises(NotImplementedError, match="validate_args"):
-        torch.distributions.Normal(0., 1., validate_args=True)
+        torch.distributions.Gamma(1., 1., validate_args=True)
+    torch.distributions.Normal(0., 1., validate_args=True)
+    with pytest.raises(ValueError):
+        torch.distributions.Normal(0., -1.)
+    torch.distributions.Normal(0., -1., validate_args=False)
+    with pytest.raises(ValueError):
+        torch.distributions.Bernoulli(probs=1.5)
+    torch.distributions.Bernoulli(probs=1.5, validate_args=False)
+    with pytest.raises(ValueError):
+        torch.distributions.Exponential(-1.0)
+    torch.distributions.Exponential(-1.0, validate_args=False)
     with pytest.raises(ValueError, match="high > low"):
         torch.distributions.Uniform(2., 1.)
+    torch.distributions.Uniform(2., 1., validate_args=False)
     mean = torch.tensor(0., requires_grad=True)
     differentiable = torch.distributions.Normal(mean, 1.)
     assert differentiable.loc is mean
@@ -108,3 +119,33 @@ def test_adapter_state_is_per_frontend_and_native_classes_are_untouched():
     assert type(left.mean) is TensorA and type(right.mean) is TensorB
     assert isinstance(left, first.adapt(Base)) and not isinstance(left, second.adapt(Base))
     assert vars(Normal) == before
+
+
+def test_scalar_distributions_log_prob_on_cuda_and_tensor_validation():
+    torch = compatibility_owner(jt)
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev in devices:
+        t = torch.tensor([0.5, 1.5, -0.5], dtype=torch.float32, device=dev)
+        u_lp = torch.distributions.Uniform(0.0, 2.0).log_prob(t)
+        assert type(u_lp) is torch.Tensor and u_lp.device.type == dev
+        got = u_lp.detach().cpu().numpy()
+        np.testing.assert_allclose(got[:2], [-np.log(2.0), -np.log(2.0)], rtol=1e-5)
+        assert np.isneginf(got[2])
+
+        n_lp = torch.distributions.Normal(0.0, 1.0).log_prob(t)
+        assert type(n_lp) is torch.Tensor and n_lp.device.type == dev
+
+        e_lp = torch.distributions.Exponential(1.5).log_prob(torch.tensor([0.5, 1.5], device=dev))
+        assert type(e_lp) is torch.Tensor and e_lp.device.type == dev
+
+        b_lp = torch.distributions.Bernoulli(probs=0.4).log_prob(torch.tensor([0.0, 1.0], device=dev))
+        assert type(b_lp) is torch.Tensor and b_lp.device.type == dev
+
+        with pytest.raises(ValueError):
+            torch.distributions.Normal(torch.tensor([0.0], device=dev), torch.tensor([-1.0], device=dev))
+        with pytest.raises(ValueError):
+            torch.distributions.Bernoulli(probs=torch.tensor([1.5], device=dev))
+        with pytest.raises(ValueError):
+            torch.distributions.Uniform(torch.tensor([2.0], device=dev), torch.tensor([1.0], device=dev))
+        with pytest.raises(ValueError):
+            torch.distributions.Exponential(torch.tensor([0.0], device=dev))
