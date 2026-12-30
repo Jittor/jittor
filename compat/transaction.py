@@ -29,6 +29,11 @@ def _clear_resolution_caches():
     clear()
 
 
+def _call_locked(lock, fn, *args, **kwargs):
+    with lock:
+        return fn(*args, **kwargs)
+
+
 class InstallTransaction:
     """Record reversible mutations and publish them atomically under a process lock."""
     _lock = threading.RLock()
@@ -268,20 +273,23 @@ class RuntimeHook(InstallTransaction):
             return
         super().rollback()
         self._entries.clear()
-        hooks = _RUNTIME_HOOKS.get(self.owner)
-        if hooks is not None:
-            hooks[:] = [hook for hook in hooks if hook is not self]
-            if not hooks:
-                _RUNTIME_HOOKS.pop(self.owner, None)
+        with self._lock:
+            hooks = _RUNTIME_HOOKS.get(self.owner)
+            if hooks is not None:
+                hooks[:] = [hook for hook in hooks if hook is not self]
+                if not hooks:
+                    _RUNTIME_HOOKS.pop(self.owner, None)
 
     def mutate_attr(self, target, name, value):
         if callable(getattr(type(target), "_binding_state", None)):
             return super().mutate_attr(target, name, value)
-        namespace = vars(target)
-        old = namespace.get(name, _MISSING)
+        use_dict = hasattr(target, "__dict__")
+        old = vars(target).get(name, _MISSING) if use_dict else getattr(target, name, _MISSING)
         expected = [old]
+
         def undo():
-            if vars(target).get(name, _MISSING) is not expected[0]:
+            cur = vars(target).get(name, _MISSING) if use_dict else getattr(target, name, _MISSING)
+            if cur is not expected[0]:
                 raise TransactionConflict("runtime hook lost attribute %r" % name)
             if expected[0] is old:
                 return
@@ -289,11 +297,12 @@ class RuntimeHook(InstallTransaction):
                 delattr(target, name)
             else:
                 setattr(target, name, old)
+
         self.record(target, name, old, value, undo=undo)
         try:
             setattr(target, name, value)
         finally:
-            expected[0] = vars(target).get(name, _MISSING)
+            expected[0] = vars(target).get(name, _MISSING) if use_dict else getattr(target, name, _MISSING)
 
     def replace_module(self, modules, name, value, expected=_NO_REPLACEMENT):
         # expected is supplied explicitly by callers replacing an existing slot.

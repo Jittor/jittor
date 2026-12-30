@@ -1,0 +1,701 @@
+"""Tests for public torch.library registry introspection and atomic fragment registration."""
+
+import pickle
+import pytest
+import torch
+
+from jittor.compat.torch import library as lib_mod
+from jittor.compat.torch.fidelity import fidelity_of
+from jittor.compat.transaction import (
+    TransactionConflict,
+    release_runtime_hooks,
+    runtime_hook,
+)
+
+
+def test_public_registry_api_identity_pickle_and_fidelity():
+    for name in ("has_registered_op", "registered_ops", "register_fragment"):
+        obj = getattr(torch.library, name)
+        assert obj is getattr(lib_mod, name)
+        assert obj.__module__ == lib_mod.__name__
+        assert "<locals>" not in obj.__qualname__
+        assert pickle.loads(pickle.dumps(obj)) is obj
+        assert fidelity_of("torch.library." + name).implementation is obj
+    lib = torch.library.Library("registry_prop_test", "FRAGMENT")
+    assert lib.is_transactional is True
+
+
+def test_has_registered_op_and_registered_ops_are_pure_and_non_mutating():
+    ns_name = "jittor_pure_query_ns"
+    assert ns_name not in vars(torch.ops)["_namespaces"]
+    assert torch.library.has_registered_op(ns_name, "missing") is False
+    assert torch.library.has_registered_op(ns_name + "::missing") is False
+    assert torch.library.registered_ops(ns_name) == ()
+    # Querying an unknown namespace must not lazily materialize it
+    assert ns_name not in vars(torch.ops)["_namespaces"]
+
+    # Querying torch.ops.aten for unregistered names must not treat lazy proxies as registered
+    assert torch.library.has_registered_op("aten", "nonexistent_probe_op_xyz") is False
+    assert torch.library.has_registered_op("aten::nonexistent_probe_op_xyz") is False
+
+    # Validation errors
+    for bad in ("no_colon", "a::b::c", "::op", "ns::", ""):
+        with pytest.raises(ValueError):
+            torch.library.has_registered_op(bad)
+    with pytest.raises(ValueError):
+        torch.library.has_registered_op("a::b", "c")
+    with pytest.raises(ValueError):
+        torch.library.has_registered_op("ns", "a::b")
+    with pytest.raises(TypeError):
+        torch.library.has_registered_op(123)
+    with pytest.raises(TypeError):
+        torch.library.registered_ops(123)
+    with pytest.raises(ValueError):
+        torch.library.registered_ops("a::b")
+
+
+def test_register_fragment_atomic_conflict_and_rollback():
+    ns_name = "jittor_frag_atomic_ns"
+    assert torch.library.registered_ops(ns_name) == ()
+
+    # Empty batch is a pure no-op and does not create an empty namespace
+    assert torch.library.register_fragment(ns_name, ()) == ()
+    assert ns_name not in vars(torch.ops)["_namespaces"]
+
+    # Validation errors leave no trace
+    with pytest.raises(ValueError, match="does not match entry name"):
+        torch.library.register_fragment(
+            ns_name, [("foo", "bar(Tensor x) -> Tensor", lambda x: x)]
+        )
+    with pytest.raises(ValueError, match="does not match fragment namespace"):
+        torch.library.register_fragment(
+            ns_name, [("foo", "other_ns::foo(Tensor x) -> Tensor", lambda x: x)]
+        )
+    with pytest.raises(ValueError, match="duplicate operator"):
+        torch.library.register_fragment(
+            ns_name,
+            [
+                ("foo", "foo(Tensor x) -> Tensor", lambda x: x),
+                ("foo", "foo(Tensor x) -> Tensor", lambda x: x),
+            ],
+        )
+    with pytest.raises(TypeError, match="callable"):
+        torch.library.register_fragment(
+            ns_name, [("foo", "foo(Tensor x) -> Tensor", 123)]
+        )
+    with pytest.raises(TypeError):
+        torch.library.register_fragment(ns_name, "not-triples")
+    assert ns_name not in vars(torch.ops)["_namespaces"]
+
+    # Successful multi-op registration (including qualified matching schema prefix)
+    names = torch.library.register_fragment(
+        ns_name,
+        [
+            ("add1", "add1(Tensor x) -> Tensor", lambda x: x + 1),
+            ("mul2", ns_name + "::mul2(Tensor x) -> Tensor", lambda x: x * 2),
+        ],
+    )
+    assert names == ("add1", "mul2")
+    assert torch.library.has_registered_op(ns_name, "add1") is True
+    assert torch.library.has_registered_op(ns_name + "::mul2") is True
+    assert torch.library.registered_ops(ns_name) == ("add1", "mul2")
+    assert getattr(torch.ops, ns_name).mul2._schema == ns_name + "::mul2(Tensor x) -> Tensor"
+    x = torch.tensor([3.0], device="cpu")
+    assert getattr(torch.ops, ns_name).add1(x).numpy().tolist() == [4.0]
+    assert getattr(torch.ops, ns_name).mul2(x).numpy().tolist() == [6.0]
+
+    # Conflict on any op in batch raises TransactionConflict with zero partial writes
+    with pytest.raises(TransactionConflict, match="custom conflict"):
+        torch.library.register_fragment(
+            ns_name,
+            [
+                ("brand_new", "brand_new(Tensor x) -> Tensor", lambda x: x),
+                ("add1", "add1(Tensor x) -> Tensor", lambda x: x + 99),
+            ],
+            conflict_message="custom conflict",
+        )
+    assert torch.library.has_registered_op(ns_name, "brand_new") is False
+    assert torch.library.registered_ops(ns_name) == ("add1", "mul2")
+
+    # Mid-batch failure under allow_existing=True rolls back earlier new ops atomically
+    orig_add1_schema = getattr(torch.ops, ns_name).add1._schema
+    with pytest.raises(RuntimeError, match="already has an implementation"):
+        torch.library.register_fragment(
+            ns_name,
+            [
+                ("temp_op", "temp_op(Tensor x) -> Tensor", lambda x: x),
+                ("add1", "add1(Tensor x) -> Tensor", lambda x: x + 2),
+            ],
+            allow_existing=True,
+        )
+    assert torch.library.has_registered_op(ns_name, "temp_op") is False
+    assert getattr(torch.ops, ns_name).add1._schema == orig_add1_schema
+    assert getattr(torch.ops, ns_name).add1(x).numpy().tolist() == [4.0]
+
+
+def test_register_fragment_participates_in_enclosing_runtime_hook():
+    owner = "jittor-frag-runtime-hook-test"
+    ns_name = "jittor_frag_hook_ns"
+    assert torch.library.registered_ops(ns_name) == ()
+
+    try:
+        with runtime_hook(owner):
+            names = torch.library.register_fragment(
+                ns_name,
+                [
+                    ("sub1", "sub1(Tensor x) -> Tensor", lambda x: x - 1),
+                    ("neg", "neg(Tensor x) -> Tensor", lambda x: -x),
+                ],
+            )
+            assert names == ("sub1", "neg")
+            assert torch.library.registered_ops(ns_name) == ("neg", "sub1")
+        assert torch.library.has_registered_op(ns_name, "sub1") is True
+        assert torch.library.has_registered_op(ns_name, "neg") is True
+    finally:
+        release_runtime_hooks(owner)
+
+    assert torch.library.has_registered_op(ns_name, "sub1") is False
+    assert torch.library.has_registered_op(ns_name, "neg") is False
+    assert torch.library.registered_ops(ns_name) == ()
+    assert ns_name not in vars(torch.ops)["_namespaces"]
+
+    # Enclosing runtime_hook exception also rolls back adopted fragment
+    with pytest.raises(RuntimeError, match="boom"):
+        with runtime_hook(owner + "-fail"):
+            torch.library.register_fragment(
+                ns_name,
+                [("ephemeral", "ephemeral(Tensor x) -> Tensor", lambda x: x)],
+            )
+            assert torch.library.has_registered_op(ns_name, "ephemeral") is True
+            raise RuntimeError("boom")
+    assert torch.library.has_registered_op(ns_name, "ephemeral") is False
+    assert ns_name not in vars(torch.ops)["_namespaces"]
+
+
+def test_register_fragment_multi_owner_schema_validation_and_adoption_safety():
+    import threading
+    from unittest import mock
+    import torch
+    from jittor.compat.transaction import (
+        InstallTransaction,
+        release_runtime_hooks,
+        runtime_hook,
+    )
+
+    ns_multi = "jittor_frag_multi_owner_ns"
+    owner_a = "test-frag-owner-a"
+    owner_b = "test-frag-owner-b"
+    try:
+        with runtime_hook(owner_a):
+            torch.library.register_fragment(
+                ns_multi,
+                [("op_a", "op_a(Tensor x) -> Tensor", lambda x: x + 1)],
+            )
+        with runtime_hook(owner_b):
+            torch.library.register_fragment(
+                ns_multi,
+                [("op_b", "op_b(Tensor x) -> Tensor", lambda x: x + 2)],
+            )
+        # Releasing owner_a must NOT delete owner_b's operator in the shared namespace
+        release_runtime_hooks(owner_a)
+        assert torch.library.has_registered_op(ns_multi, "op_a") is False
+        assert torch.library.has_registered_op(ns_multi, "op_b") is True
+        assert torch.library.registered_ops(ns_multi) == ("op_b",)
+        assert getattr(torch.ops, ns_multi).op_b(10) == 12
+    finally:
+        release_runtime_hooks(owner_a)
+        release_runtime_hooks(owner_b)
+    assert torch.library.registered_ops(ns_multi) == ()
+
+    # allow_existing=True must reject conflicting schemas and preserve existing tags
+    ns_schema = "jittor_frag_schema_ns"
+    owner_s = "test-frag-schema-owner"
+    try:
+        with runtime_hook(owner_s):
+            lib = torch.library.Library(ns_schema, "FRAGMENT", dispatch_key="CPU")
+            lib.define("keep(Tensor x) -> Tensor", tags=(torch.Tag.pointwise,))
+            lib.impl("keep", lambda x: x)
+            orig_tags = getattr(torch.ops, ns_schema).keep.tags
+            with pytest.raises(RuntimeError, match="does not match existing schema"):
+                torch.library.register_fragment(
+                    ns_schema,
+                    [("keep", "keep(Tensor x, int n) -> Tensor", lambda x, n: x)],
+                    allow_existing=True,
+                    dispatch_key="CUDA",
+                )
+            assert getattr(torch.ops, ns_schema).keep._schema == "%s::keep(Tensor x) -> Tensor" % ns_schema
+            assert getattr(torch.ops, ns_schema).keep.tags == orig_tags
+            # Matching schema on a new dispatch key succeeds and preserves tags
+            torch.library.register_fragment(
+                ns_schema,
+                [("keep", "keep(Tensor x) -> Tensor", lambda x: x)],
+                allow_existing=True,
+                dispatch_key="CUDA",
+            )
+            assert getattr(torch.ops, ns_schema).keep.tags == orig_tags
+    finally:
+        release_runtime_hooks(owner_s)
+
+    # Strict identifier, reserved-name, schema, and dispatch_key validation
+    for bad_ns in ("a:", "a b", "load_library", "get_or_create", "__dunder__"):
+        with pytest.raises(ValueError):
+            torch.library.register_fragment(bad_ns, [("ok", "ok() -> ()", lambda: None)])
+        with pytest.raises(ValueError):
+            torch.library.has_registered_op(bad_ns, "ok")
+        with pytest.raises(ValueError):
+            torch.library.registered_ops(bad_ns)
+    for bad_op in ("get_or_create", "a b", "foo:", "__init__"):
+        with pytest.raises(ValueError):
+            torch.library.register_fragment("valid_ns_check", [(bad_op, "%s() -> ()" % bad_op, lambda: None)])
+    for bad_schema in ("foo(", "foo(Tensor x) nonsense", "foo(Tensor x) ->", "foo(Tensor x) -> ("):
+        with pytest.raises(ValueError):
+            torch.library.register_fragment("valid_ns_check", [("foo", bad_schema, lambda x: x)])
+    for bad_key in (" ", "CPU CUDA", "CPU\n"):
+        with pytest.raises(ValueError):
+            torch.library.register_fragment(
+                "valid_ns_check",
+                [("foo", "foo() -> ()", lambda: None)],
+                dispatch_key=bad_key,
+            )
+
+    # Adoption failure (e.g. KeyboardInterrupt or parent error) must roll back cleanly
+    ns_adopt = "jittor_frag_adopt_fail_ns"
+    owner_adopt = "test-frag-adopt-fail"
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            with runtime_hook(owner_adopt):
+                with mock.patch.object(
+                    InstallTransaction, "adopt", side_effect=KeyboardInterrupt("abort adopt")
+                ):
+                    torch.library.register_fragment(
+                        ns_adopt,
+                        [("leak_check", "leak_check() -> ()", lambda: None)],
+                    )
+    finally:
+        release_runtime_hooks(owner_adopt)
+    assert torch.library.has_registered_op(ns_adopt, "leak_check") is False
+    assert ns_adopt not in vars(torch.ops)["_namespaces"]
+
+    # Concurrent reader must never observe uncommitted operator from a failing batch
+    ns_race = "jittor_frag_race_vis_ns"
+    owner_race = "test-frag-race-owner"
+    saw_uncommitted = []
+    stop = threading.Event()
+
+    def _reader():
+        while not stop.is_set():
+            try:
+                ns_obj = getattr(torch.ops, ns_race)
+                if hasattr(ns_obj, "temp_op"):
+                    saw_uncommitted.append(True)
+            except AttributeError:
+                pass
+
+    try:
+        with runtime_hook(owner_race):
+            torch.library.register_fragment(
+                ns_race,
+                [("taken_op", "taken_op(Tensor x) -> Tensor", lambda x: x)],
+            )
+            reader_t = threading.Thread(target=_reader)
+            reader_t.start()
+            try:
+                for _ in range(200):
+                    with pytest.raises(RuntimeError, match="already has an implementation"):
+                        torch.library.register_fragment(
+                            ns_race,
+                            [
+                                ("temp_op", "temp_op(Tensor x) -> Tensor", lambda x: x),
+                                ("taken_op", "taken_op(Tensor x) -> Tensor", lambda x: x),
+                            ],
+                            allow_existing=True,
+                        )
+            finally:
+                stop.set()
+                reader_t.join(timeout=5.0)
+            assert saw_uncommitted == []
+    finally:
+        release_runtime_hooks(owner_race)
+
+
+def test_register_fragment_multi_owner_op_lifecycle_and_strict_contracts():
+    import sys
+    import threading
+    import time
+    import typing
+    import torch
+    from jittor.compat.transaction import (
+        InstallTransaction,
+        release_runtime_hooks,
+        runtime_hook,
+    )
+
+    L = torch.library
+    x = torch.tensor([3.0], device="cpu")
+    namespaces = vars(torch.ops)["_namespaces"]
+
+    # 1. Multi-owner same operator: releasing hook A preserves hook B & permanent impls
+    owner_a = "test-r3-shared-op-a"
+    owner_b = "test-r3-shared-op-b"
+    ns_shared = "jittor_r3_shared_op_ns"
+    try:
+        with runtime_hook(owner_a):
+            L.register_fragment(
+                ns_shared,
+                [("f", "f(Tensor x) -> Tensor", lambda v: v + 1)],
+            )
+        with runtime_hook(owner_b):
+            L.register_fragment(
+                ns_shared,
+                [("f", "f(Tensor x) -> Tensor", lambda v: v + 96)],
+                allow_existing=True,
+                dispatch_key="CPU",
+            )
+        assert getattr(torch.ops, ns_shared).f(x).numpy().tolist() == [99.0]
+        release_runtime_hooks(owner_a)
+        assert L.has_registered_op(ns_shared, "f") is True
+        assert L.registered_ops(ns_shared) == ("f",)
+        assert getattr(torch.ops, ns_shared).f(x).numpy().tolist() == [99.0]
+        release_runtime_hooks(owner_b)
+        assert L.has_registered_op(ns_shared, "f") is False
+        assert ns_shared not in namespaces
+    finally:
+        release_runtime_hooks(owner_a)
+        release_runtime_hooks(owner_b)
+
+    # 2. A->B and B->A release orders leave zero empty namespaces behind
+    for order in (("r3_ns_a", "r3_ns_b"), ("r3_ns_b", "r3_ns_a")):
+        before = len(namespaces)
+        for i in range(20):
+            ns = "jittor_r3_order_%s_%d" % (order[0], i)
+            with runtime_hook("r3_ns_a"):
+                L.register_fragment(ns, [("op_a", "op_a() -> int", lambda: 1)])
+            with runtime_hook("r3_ns_b"):
+                L.register_fragment(ns, [("op_b", "op_b() -> int", lambda: 2)])
+            for owner in order:
+                release_runtime_hooks(owner)
+            assert L.registered_ops(ns) == ()
+        assert len(namespaces) == before
+
+    # 3. Cached _RegisteredOp reads serialize with active rolling-back runtime_hook
+    ns_iso = "jittor_r3_cached_iso_ns"
+    owner_iso = "test-r3-iso-base"
+    try:
+        with runtime_hook(owner_iso):
+            L.register_fragment(
+                ns_iso,
+                [("f", "f(Tensor x) -> Tensor", lambda v: v + 1)],
+            )
+        op = getattr(torch.ops, ns_iso).f
+        ready = threading.Event()
+
+        def _writer():
+            try:
+                with runtime_hook("test-r3-iso-writer"):
+                    L.register_fragment(
+                        ns_iso,
+                        [
+                            ("f", "f(Tensor x) -> Tensor", lambda v: v + 96),
+                            ("f.extra", "f.extra(Tensor x) -> Tensor", lambda v: v + 97),
+                        ],
+                        allow_existing=True,
+                        dispatch_key="CPU",
+                    )
+                    ready.set()
+                    time.sleep(0.05)
+                    raise ValueError("abort")
+            except ValueError:
+                pass
+
+        t = threading.Thread(target=_writer)
+        t.start()
+        assert ready.wait(5.0)
+        assert op(x).numpy().tolist() == [4.0]
+        assert op.has_kernel_for_dispatch_key("CPU") is False
+        assert op.overloads() == ["default"]
+        t.join(timeout=5.0)
+    finally:
+        release_runtime_hooks(owner_iso)
+
+    # 4. Line-by-line KeyboardInterrupt inside InstallTransaction.adopt() rolls back cleanly
+    adopt_code = InstallTransaction.adopt.__code__
+    for offset in range(1, 16):
+        target_ln = adopt_code.co_firstlineno + offset
+        ns_int = "jittor_r3_adopt_int_%d" % offset
+        fired = [False]
+
+        def _trace(frame, event, arg, _tln=target_ln, _fired=fired):
+            if (frame.f_code is adopt_code and event == "line"
+                    and frame.f_lineno == _tln and not _fired[0]):
+                _fired[0] = True
+                raise KeyboardInterrupt("interrupt adopt")
+            return _trace
+
+        try:
+            with runtime_hook(ns_int):
+                try:
+                    sys.settrace(_trace)
+                    L.register_fragment(ns_int, [("f", "f() -> int", lambda: 7)])
+                except KeyboardInterrupt:
+                    pass
+                finally:
+                    sys.settrace(None)
+            if fired[0]:
+                assert L.registered_ops(ns_int) == ()
+                assert ns_int not in namespaces
+        finally:
+            release_runtime_hooks(ns_int)
+
+    # 5. Schema parser accepts tuple returns & quoted ')' defaults, rejects malformed returns
+    def _pair(a: torch.Tensor, sep: str = ")") -> typing.Tuple[torch.Tensor, torch.Tensor]:
+        return a, a
+
+    inferred = L.infer_schema(_pair, mutates_args=(), op_name="pair_op")
+    owner_sch = "test-r3-schema-owner"
+    ns_sch = "jittor_r3_schema_ns"
+    try:
+        with runtime_hook(owner_sch):
+            L.register_fragment(
+                ns_sch,
+                [
+                    ("pair_op", inferred, lambda a, sep=")": (a, a)),
+                    ("grouped_topk", "grouped_topk(Tensor x, int k) -> (Tensor, Tensor)", lambda a, k: (a, a)),
+                ],
+            )
+            assert L.has_registered_op(ns_sch, "pair_op") is True
+            assert L.has_registered_op(ns_sch, "grouped_topk") is True
+    finally:
+        release_runtime_hooks(owner_sch)
+    for bad_ret in ("Tensor[", "Tensor]", "Tensor,", "Tensor(foo) extra extra", "(Tensor,)"):
+        with pytest.raises(ValueError):
+            L.register_fragment(ns_sch, [("f", "f(Tensor x) -> " + bad_ret, lambda v: v)])
+
+    # 6. Reserved attributes rejected, canonical dispatch keys enforced, standalone overloads work
+    for bad_ns in ("_namespaces", "_base"):
+        with pytest.raises(ValueError):
+            L.register_fragment(bad_ns, [("f", "f() -> ()", lambda: None)])
+    for bad_op in ("_ops", "_namespace", "_namespaces_dict", "_aten_proxies", "f.default", "f.tags", "f.name", "f._lock"):
+        with pytest.raises(ValueError):
+            L.register_fragment("jittor_r3_res_ns", [(bad_op, bad_op + "() -> ()", lambda: None)])
+    with pytest.raises(ValueError):
+        L.register_fragment("jittor_r3_dk_ns", [("f", "f() -> ()", lambda: None)], dispatch_key="CPPU")
+
+    owner_solo = "test-r3-solo-owner"
+    ns_solo = "jittor_r3_solo_ns"
+    try:
+        with runtime_hook(owner_solo):
+            L.register_fragment(
+                ns_solo,
+                [("solo.mode", "solo.mode(Tensor x) -> Tensor", lambda v: v + 4)],
+            )
+            assert L.has_registered_op(ns_solo, "solo") is False
+            assert L.has_registered_op(ns_solo, "solo.mode") is True
+            packet = getattr(torch.ops, ns_solo).solo
+            assert packet.overloads() == ["mode"]
+            assert packet.mode(x).numpy().tolist() == [7.0]
+            assert packet.mode.overloadpacket.mode(x).numpy().tolist() == [7.0]
+    finally:
+        release_runtime_hooks(owner_solo)
+    assert ns_solo not in namespaces
+
+
+
+
+def test_layered_override_aten_proxy_snapshot_and_autograd_binding():
+    """Verify layered overrides, ATen proxy identity/concurrency isolation, and autograd kwarg/schema binding."""
+    import sys
+    import threading
+    import numpy as np
+    import jittor as jt
+    from jittor.compat.torch import _library_dispatch as dispatch
+    from jittor.compat.torch.aten_eager import aten_eager_call
+    from jittor.compat import transaction as tx_mod
+
+    L = torch.library
+    initial_hooks = set(tx_mod._RUNTIME_HOOKS)
+
+    # 1. Layered impl/autograd overrides and out-of-order release preserve active ownership
+    ns_ov = "jittor_layered_ov_ns"
+    with runtime_hook("layer_a"):
+        L.register_fragment(
+            ns_ov,
+            [("f", "f(Tensor x) -> Tensor", lambda x: x * 2)],
+            dispatch_key="CompositeExplicitAutograd",
+        )
+        L.register_autograd(ns_ov + "::f", lambda ctx, g: g * 2)
+    with runtime_hook("layer_b"):
+        lib_b = L.Library(ns_ov, "FRAGMENT")
+        lib_b.impl("f", lambda x: x * 3, dispatch_key="CompositeExplicitAutograd", allow_override=True)
+        L.register_autograd(ns_ov + "::f", lambda ctx, g: g * 3)
+
+    x_in = jt.array([3.0]).start_grad()
+    y_b = getattr(torch.ops, ns_ov).f(x_in)
+    assert float(y_b.item()) == 9.0
+    assert float(jt.grad(y_b.sum(), x_in).item()) == 3.0
+
+    # Release A while B is active -> conflicts, B remains intact; then release B -> clean uninstall
+    with pytest.raises(TransactionConflict):
+        release_runtime_hooks("layer_a")
+    assert float(getattr(torch.ops, ns_ov).f(x_in).item()) == 9.0
+    release_runtime_hooks("layer_b")
+    assert not L.has_registered_op(ns_ov, "f")
+
+    # 2. ATen proxy identity and overload registration
+    aten_ns = torch.ops.aten
+    p_add = aten_ns.add
+    assert p_add.Tensor.overloadpacket is p_add
+    with runtime_hook("aten_ov"):
+        L.register_fragment(
+            "aten",
+            [("add.custom_ov", "add.custom_ov(Tensor a, Tensor b) -> Tensor", lambda a, b: a * b)],
+            dispatch_key="CompositeExplicitAutograd",
+        )
+        xa, xb = jt.array([7.0]), jt.array([2.0])
+        assert float(p_add.custom_ov(xa, xb).item()) == 14.0
+        assert float(p_add.Tensor.overloadpacket.custom_ov(xa, xb).item()) == 14.0
+    release_runtime_hooks("aten_ov")
+    assert torch.ops.aten is aten_ns
+
+    # 3. ATen eager snapshot isolation against uncommitted mutations on torch/functional/Var methods
+    x_r = jt.array([7.0, 5.0])
+    y_r = jt.array([2.0, 3.0])
+
+    class _AbortRace(Exception):
+        pass
+
+    for target_obj, attr_name, handle, call_args, expected in (
+        (torch, "add", torch.ops.aten.add.Tensor, (x_r, y_r), [9.0, 8.0]),
+        (torch, "select", torch.ops.aten.select.int, (x_r, 0, 1), [5.0]),
+        (
+            torch.nn.functional,
+            "linear",
+            torch.ops.aten.linear.default,
+            (jt.array([[1.0, 2.0]]), jt.array([[3.0, 4.0]])),
+            [[11.0]],
+        ),
+        (type(x_r), "clone", torch.ops.aten.clone.default, (x_r,), [7.0, 5.0]),
+    ):
+        for how in ("call", "select_impl"):
+            start, ready, end = threading.Event(), threading.Event(), threading.Event()
+
+            def _writer(tobj=target_obj, aname=attr_name, s=start, r=ready, e=end):
+                if not s.wait(4):
+                    return
+                try:
+                    with runtime_hook("abort_race") as tx:
+                        tx.mutate_attr(tobj, aname, lambda *a, **kw: y_r)
+                        r.set()
+                        assert e.wait(5)
+                        raise _AbortRace
+                except _AbortRace:
+                    pass
+
+            def _trace(frame, event, arg, s=start, r=ready):
+                if event == "call" and frame.f_code == aten_eager_call.__code__:
+                    s.set()
+                    assert r.wait(4)
+                return _trace
+
+            th = threading.Thread(target=_writer)
+            th.start()
+            fn = handle if how == "call" else handle.select_impl(call_args, {})
+            try:
+                if how == "select_impl":
+                    start.set()
+                    assert ready.wait(4)
+                else:
+                    sys.settrace(_trace)
+                obs = fn(*call_args)
+            finally:
+                sys.settrace(None)
+                end.set()
+                th.join()
+            np.testing.assert_allclose(np.asarray(obs.numpy()).reshape(-1), np.asarray(expected).reshape(-1))
+            np.testing.assert_allclose(np.asarray(handle(*call_args).numpy()).reshape(-1), np.asarray(expected).reshape(-1))
+
+    # 4. register_autograd keyword binding on ATen eager & NativeOperation ops
+    h_add = torch.ops.aten.add.Tensor
+    for mode in ("pos", "keywords", "reversed", "alpha"):
+        a = jt.array([7.0]).start_grad()
+        b = jt.array([2.0]).start_grad()
+        seen = []
+
+        def _setup(ctx, inputs, output, rec=seen):
+            rec.append(tuple(float(v.item()) if isinstance(v, jt.Var) else v for v in inputs))
+
+        with runtime_hook("aten_add_kw"):
+            L.register_autograd(h_add, lambda ctx, g: (g * 5.0, g * 3.0), setup_context=_setup)
+            if mode == "pos":
+                out = h_add(a, b)
+            elif mode == "keywords":
+                out = h_add(input=a, other=b)
+            elif mode == "reversed":
+                out = h_add(other=b, input=a)
+            else:
+                out = h_add(a, alpha=1, other=b)
+            grads = [float(g.item()) for g in jt.grad(out.sum(), [a, b])]
+        release_runtime_hooks("aten_add_kw")
+        assert float(out.item()) == 9.0
+        assert seen == [(7.0, 2.0, 1, None)]
+        assert grads == [5.0, 3.0]
+
+    h_mul = torch.ops.aten.mul.Tensor
+    for kw_rev in (False, True):
+        a = jt.array([7.0]).start_grad()
+        b = jt.array([2.0]).start_grad()
+        with runtime_hook("aten_mul_kw"):
+            L.register_autograd(h_mul, lambda ctx, g: (g * 5.0, g * 3.0))
+            out = h_mul(other=b, input=a) if kw_rev else h_mul(a, b)
+            grads = [float(g.item()) for g in jt.grad(out.sum(), [a, b])]
+        release_runtime_hooks("aten_mul_kw")
+        assert float(out.item()) == 14.0
+        assert grads == [5.0, 3.0]
+
+    # 5. Schema with omitted optional middle parameter & concurrent schema release snapshot
+    def _gap_fn(*a, **kw):
+        return a[0] + (kw["z"] if "z" in kw else a[2])
+
+    with runtime_hook("schema_gap"):
+        L.register_fragment(
+            "jittor_gap_ns",
+            [("f", "f(Tensor x, Tensor? y=None, Tensor? z=None) -> Tensor", _gap_fn)],
+            dispatch_key="CompositeExplicitAutograd",
+        )
+        h_gap = torch.ops.jittor_gap_ns.f
+        L.register_autograd(h_gap, lambda ctx, g: (5.0 * g, None, 3.0 * g))
+        xg, zg = jt.array([7.0]).start_grad(), jt.array([2.0]).start_grad()
+        out_gap = h_gap(x=xg, z=zg)
+        assert float(out_gap.item()) == 9.0
+        assert [float(v.item()) for v in jt.grad(out_gap.sum(), [xg, zg])] == [5.0, 3.0]
+    release_runtime_hooks("schema_gap")
+
+    def _rel_fn(*a, **kw):
+        return a[0] + a[1] if a else kw["x"] + kw["y"]
+
+    with runtime_hook("schema_rel"):
+        L.register_fragment(
+            "jittor_rel_ns",
+            [("f", "f(Tensor x, Tensor y) -> Tensor", _rel_fn)],
+            dispatch_key="CompositeExplicitAutograd",
+        )
+        h_rel = torch.ops.jittor_rel_ns.f
+        L.register_autograd(h_rel, lambda ctx, g: (5.0 * g, 3.0 * g))
+
+    def _release_trace(frame, event, arg):
+        if event == "call" and frame.f_code is dispatch._resolve_sig_info.__code__:
+            t = threading.Thread(target=release_runtime_hooks, args=("schema_rel",))
+            t.start()
+            t.join(5)
+            assert not t.is_alive()
+        return _release_trace
+
+    xr, yr = jt.array([7.0]).start_grad(), jt.array([2.0]).start_grad()
+    try:
+        sys.settrace(_release_trace)
+        out_rel = h_rel(y=yr, x=xr)
+    finally:
+        sys.settrace(None)
+        release_runtime_hooks("schema_rel")
+    assert float(out_rel.item()) == 9.0
+    assert [float(v.item()) for v in jt.grad(out_rel.sum(), [xr, yr])] == [5.0, 3.0]
+    assert set(tx_mod._RUNTIME_HOOKS) == initial_hooks
