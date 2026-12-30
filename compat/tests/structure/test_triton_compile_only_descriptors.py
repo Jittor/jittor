@@ -343,6 +343,15 @@ def test_bridge_run_routes_compile_only_warmup_and_rejects_mixed_vars():
                 t.join()
                 return out[0]
 
+            _probe_cls = type("_R6UnregProbe", (tuple,), {})
+            _probe_desc, _probe_tok = jt_triton.register_compile_only_descriptor(
+                _probe_cls, return_token=True
+            )
+            assert _probe_desc is _probe_cls
+            assert jt_triton.unregister_compile_only_descriptor(
+                _probe_cls, token=_probe_tok
+            ) is True
+
             for fn, make_call in (
                 (
                     jt_triton.register_compile_only_descriptor,
@@ -353,12 +362,11 @@ def test_bridge_run_routes_compile_only_warmup_and_rejects_mixed_vars():
                 (
                     jt_triton.unregister_compile_only_descriptor,
                     lambda k: (
-                        lambda c: lambda: jt_triton.unregister_compile_only_descriptor(
-                            c,
-                            token=jt_triton.register_compile_only_descriptor(
-                                c, return_token=True
-                            ),
-                        )
+                        lambda c: (
+                            lambda tok: lambda: jt_triton.unregister_compile_only_descriptor(
+                                c, token=tok
+                            )
+                        )(jt_triton.register_compile_only_descriptor(c, return_token=True)[1])
                     )(type("_R6Unreg_%s" % k, (tuple,), {})),
                 ),
                 (

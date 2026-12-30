@@ -157,39 +157,35 @@ _NATIVE_BMM_SIG = inspect.Signature((
 ))
 
 
+def _parse_schema_default(rhs):
+    import ast as _ast
+    val = rhs.strip()
+    if val == "None":
+        return None
+    if val in ("True", "true"):
+        return True
+    if val in ("False", "false"):
+        return False
+    try:
+        return _ast.literal_eval(val)
+    except (SyntaxError, ValueError):
+        return None
+
+
 def _signature_from_schema(schema):
+    from .library_metadata import _find_matching_paren, _split_top_level_commas
     if not isinstance(schema, str) or "(" not in schema:
         return None
-    start = schema.find("(") + 1
-    depth = 1
-    end = -1
-    for i in range(start, len(schema)):
-        ch = schema[i]
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                end = i
-                break
+    open_idx = schema.find("(")
+    end = _find_matching_paren(schema, open_idx)
     if end < 0:
         return None
-    body = schema[start:end].strip()
+    body = schema[open_idx + 1:end].strip()
     if not body:
         return inspect.Signature(())
-    parts, cur, bdepth = [], [], 0
-    for ch in body:
-        if ch in "([":
-            bdepth += 1
-        elif ch in ")]":
-            bdepth -= 1
-        if ch == "," and bdepth == 0:
-            parts.append("".join(cur).strip())
-            cur = []
-        else:
-            cur.append(ch)
-    if cur:
-        parts.append("".join(cur).strip())
+    parts = _split_top_level_commas(body)
+    if parts is None:
+        return None
     params, kwonly = [], False
     for raw in parts:
         if not raw:
@@ -198,7 +194,13 @@ def _signature_from_schema(schema):
             kwonly = True
             continue
         has_default = "=" in raw
-        left = raw.split("=", 1)[0].strip() if has_default else raw
+        if has_default:
+            left, rhs = raw.split("=", 1)
+            left = left.strip()
+            default = _parse_schema_default(rhs)
+        else:
+            left = raw
+            default = inspect.Parameter.empty
         tokens = left.split()
         if not tokens:
             return None
@@ -207,7 +209,6 @@ def _signature_from_schema(schema):
             return None
         kind = (inspect.Parameter.KEYWORD_ONLY if kwonly
                 else inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        default = _UNSET if has_default else inspect.Parameter.empty
         params.append(inspect.Parameter(pname, kind, default=default))
     try:
         return inspect.Signature(params)
@@ -280,6 +281,8 @@ def _call_with_registered_autograd(
         )(*[args[slot] for slot in slots])
 
     bound_ok = False
+    setup_template = None
+    setup_taped_positions = None
     if sig is not None:
         try:
             bound = sig.bind(*args, **kwargs)
@@ -300,8 +303,22 @@ def _call_with_registered_autograd(
             p.name: idx for idx, p in enumerate(sig.parameters.values())
             if p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
         }
+        bound_full = sig.bind(*args, **kwargs)
+        bound_full.apply_defaults()
+        setup_list = []
+        setup_name_pos = {}
+        for p in sig.parameters.values():
+            if p.kind == inspect.Parameter.VAR_POSITIONAL:
+                setup_list.extend(bound_full.arguments.get(p.name, ()))
+            elif p.kind == inspect.Parameter.VAR_KEYWORD:
+                setup_list.extend(bound_full.arguments.get(p.name, {}).values())
+            else:
+                setup_name_pos[p.name] = len(setup_list)
+                setup_list.append(bound_full.arguments.get(p.name, None))
+        setup_template = tuple(setup_list)
     else:
         param_index = {}
+        setup_name_pos = {}
     kw_slots = [
         (key, param_index.get(key, n_pos + j))
         for j, (key, value) in enumerate(bound_kwargs.items())
@@ -309,11 +326,17 @@ def _call_with_registered_autograd(
     ]
     if not slots and not kw_slots:
         return function(*args, **kwargs)
+    if setup_template is not None:
+        setup_taped_positions = (
+            list(slots) + [setup_name_pos.get(key) for key, _ in kw_slots]
+        )
     taped = ([bound_args[slot] for slot in slots]
              + [bound_kwargs[key] for key, _ in kw_slots])
     return _LibraryAutograd(
         op, function, bound_args, bound_kwargs, slots, kw_slots,
         backward=backward, setup_context=setup_context,
+        setup_template=setup_template,
+        setup_taped_positions=setup_taped_positions,
     )(*taped)
 
 
@@ -321,12 +344,15 @@ class _LibraryAutograd(jt.Function):
     """One native taped call; configuration is copied into its call context."""
 
     def __init__(self, op, function, args, kwargs, slots, kw_slots=(),
-                 backward=_UNSET, setup_context=_UNSET):
+                 backward=_UNSET, setup_context=_UNSET,
+                 setup_template=None, setup_taped_positions=None):
         self.op, self.function = op, function
         self.args, self.kwargs = args, kwargs
         self.slots, self.kw_slots = slots, kw_slots
         self._backward = op._backward if backward is _UNSET else backward
         self._setup_context = op._setup_context if setup_context is _UNSET else setup_context
+        self._setup_template = setup_template
+        self._setup_taped_positions = setup_taped_positions
 
     def execute(self, *taped):
         full = list(self.args)
@@ -357,8 +383,15 @@ class _LibraryAutograd(jt.Function):
                     ("float", "bfloat", "complex")):
                 value.start_grad()
         if self._setup_context is not None:
-            setup_inputs = (tuple(full) + tuple(full_kwargs.values())
-                            if full_kwargs else tuple(full))
+            if self._setup_template is not None and self._setup_taped_positions is not None:
+                s_vals = list(self._setup_template)
+                for pos, value in zip(self._setup_taped_positions, taped):
+                    if pos is not None and pos < len(s_vals):
+                        s_vals[pos] = value
+                setup_inputs = tuple(s_vals)
+            else:
+                setup_inputs = (tuple(full) + tuple(full_kwargs.values())
+                                if full_kwargs else tuple(full))
             self._setup_context(self._ctx, setup_inputs, output)
         return output
 
@@ -540,17 +573,49 @@ def _aten_eager_overloads_locked(name):
     return ["default"]
 
 
+_ATEN_EAGER_OVERLOAD_OVERRIDES = {
+    "mm": frozenset(("default", "out")),
+    "_assert_async": frozenset(("default", "msg")),
+    "slice": frozenset(("Tensor", "default")),
+    "select": frozenset(("int", "default")),
+    "transpose": frozenset(("int", "default")),
+    "index": frozenset(("Tensor", "default")),
+    "to": frozenset(("dtype_layout", "dtype", "device", "other", "default")),
+}
+_ATEN_STANDARD_EAGER_OVERLOADS = frozenset((
+    "default", "Tensor", "Scalar", "out", "int", "dim", "dims", "dim_IntList",
+    "dtype_layout", "dtype", "device", "other", "memory_format", "self", "msg",
+    "Tensor_mode", "Scalar_mode", "Tensor_Tensor", "Scalar_Tensor", "Tensor_Scalar",
+))
+
+
+def _is_aten_eager_overload(name, overload):
+    allowed = _ATEN_EAGER_OVERLOAD_OVERRIDES.get(name, _ATEN_STANDARD_EAGER_OVERLOADS)
+    return overload in allowed
+
+
+def _resolve_aten_eager_overload_locked(torch_module, name, overload):
+    if not _is_aten_eager_overload(name, overload):
+        return None
+    return _resolve_aten_eager_locked(torch_module, name)
+
+
 def _snapshot_aten_call(ns, name, overload, args, kwargs):
     reg = _lookup_aten_registered(ns, name, overload)
     if reg is not None and reg._implementations:
-        fn, bwd, setup, schema = reg._snapshot_call_locked(args, kwargs)
-        return ("reg", reg, fn, bwd, setup, schema, None)
+        selected = reg._select_impl_optional_locked(args, kwargs)
+        if selected is not None:
+            return ("reg", reg, selected, reg._backward, reg._setup_context, reg._schema, None)
     torch_module = _library_state()["torch_module"]
-    eager = _resolve_aten_eager_locked(torch_module, name)
+    eager = _resolve_aten_eager_overload_locked(torch_module, name, overload)
     if eager is None:
         if reg is not None:
             fn, bwd, setup, schema = reg._snapshot_call_locked(args, kwargs)
             return ("reg", reg, fn, bwd, setup, schema, None)
+        if not _is_aten_eager_overload(name, overload):
+            raise NotImplementedError(
+                "operator aten::%s.%s has no kernel" % (name, overload)
+            )
         return ("eager", None, None, None, None, None, ("none", torch_module, name, None))
     bwd = reg._backward if reg is not None else None
     setup = reg._setup_context if reg is not None else None
@@ -562,9 +627,11 @@ def _select_aten_impl(ns, name, overload, args, kwargs):
     from .aten_eager import aten_eager_call
     reg = _lookup_aten_registered(ns, name, overload)
     if reg is not None and reg._implementations:
-        return reg._select_impl_locked(args, kwargs)
+        selected = reg._select_impl_optional_locked(args, kwargs)
+        if selected is not None:
+            return selected
     torch_module = _library_state()["torch_module"]
-    eager = _resolve_aten_eager_locked(torch_module, name)
+    eager = _resolve_aten_eager_overload_locked(torch_module, name, overload)
     if eager is None:
         if reg is not None:
             return reg._select_impl_locked(args, kwargs)
@@ -580,10 +647,10 @@ def _select_aten_impl(ns, name, overload, args, kwargs):
 def _aten_has_kernel_locked(ns, name, overload, k):
     key = _device_type_to_dispatch_key(str(k.name if hasattr(k, "name") else k))
     reg = _lookup_aten_registered(ns, name, overload)
-    if reg is not None and reg._implementations:
-        return key in reg._implementations
+    if reg is not None and key in reg._implementations:
+        return True
     torch_module = _library_state()["torch_module"]
-    if _resolve_aten_eager_locked(torch_module, name) is None:
+    if _resolve_aten_eager_overload_locked(torch_module, name, overload) is None:
         return False
     return key in _ATEN_EAGER_DISPATCH_KEYS
 
@@ -679,6 +746,10 @@ class _AtenOpOverloadProxy:
             return _call_locked(
                 lock, _select_aten_impl, ns, name, overload, args, kwargs
             )
+        if not _is_aten_eager_overload(name, overload):
+            raise NotImplementedError(
+                "operator aten::%s.%s has no kernel" % (name, overload)
+            )
         fn = _resolve_aten_function(name)
         if fn is None:
             raise NotImplementedError(
@@ -702,7 +773,7 @@ class _AtenOpOverloadProxy:
         if ns is not None and lock is not None:
             from ..transaction import _call_locked
             return _call_locked(lock, _aten_has_kernel_locked, ns, name, overload, k)
-        if _resolve_aten_function(name) is None:
+        if not _is_aten_eager_overload(name, overload) or _resolve_aten_function(name) is None:
             return False
         key = str(k.name if hasattr(k, "name") else k)
         return _device_type_to_dispatch_key(key) in _ATEN_EAGER_DISPATCH_KEYS

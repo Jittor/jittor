@@ -158,20 +158,65 @@ class InstallTransaction:
         modules[name] = module
         self.record(modules, name, old, module)
 
-    def acquire(self):
-        self._lock.acquire()
+    def _pop_from_stack(self):
         stack = getattr(_ACTIVE_TRANSACTIONS, "stack", None)
-        if stack is None:
-            stack = _ACTIVE_TRANSACTIONS.stack = []
-        stack.append(self)
+        if stack is not None:
+            for index in range(len(stack) - 1, -1, -1):
+                if stack[index] is self:
+                    stack.pop(index)
+                    break
+
+    def acquire(self):
+        locked = False
+        try:
+            locked = self._lock.acquire()
+            stack = getattr(_ACTIVE_TRANSACTIONS, "stack", None)
+            if stack is None:
+                stack = _ACTIVE_TRANSACTIONS.stack = []
+            stack.append(self)
+            return self
+        except BaseException:
+            try:
+                self._pop_from_stack()
+            finally:
+                if locked:
+                    self._lock.release()
+            raise
 
     def release(self):
-        stack = getattr(_ACTIVE_TRANSACTIONS, "stack", [])
-        for index in range(len(stack)-1, -1, -1):
-            if stack[index] is self:
-                stack.pop(index)
-                break
-        self._lock.release()
+        try:
+            self._pop_from_stack()
+        except BaseException:
+            self._pop_from_stack()
+            raise
+        finally:
+            self._lock.release()
+
+    __enter__ = acquire
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            self.release()
+        except BaseException:
+            self._pop_from_stack()
+            try:
+                self._lock.release()
+            except RuntimeError:
+                pass
+            raise
+        return False
+
+    @contextmanager
+    def active(self):
+        with self._lock:
+            try:
+                stack = getattr(_ACTIVE_TRANSACTIONS, "stack", None)
+                if stack is None:
+                    stack = _ACTIVE_TRANSACTIONS.stack = []
+                stack.append(self)
+                yield self
+            finally:
+                self._pop_from_stack()
 
     def rollback(self):
         if self.state == "committed":
@@ -325,36 +370,35 @@ def runtime_hook(owner, parent_transaction=None):
     """Record one atomic runtime activation, preserving foreign writes on undo."""
     inherited = current_transaction()
     transaction = RuntimeHook(owner)
-    transaction.acquire()
-    previous = getattr(_HOOK_LOCAL, "transaction", None)
-    parent = previous if previous is not None else parent_transaction
-    if parent is None:
-        parent = inherited
-    _HOOK_LOCAL.transaction = transaction
-    try:
-        if parent is not None and parent.state != "open":
-            raise RuntimeError("runtime hook parent must be open")
-        yield transaction
-    except BaseException:
-        if transaction.state not in ("rolled_back", "failed"):
-            transaction.rollback()
-        raise
-    else:
+    with transaction.active():
+        previous = getattr(_HOOK_LOCAL, "transaction", None)
+        parent = previous if previous is not None else parent_transaction
+        if parent is None:
+            parent = inherited
+        _HOOK_LOCAL.transaction = transaction
         try:
-            if transaction.state == "rolled_back":
-                return
-            if transaction._entries and parent is not None:
-                parent.record_undo(transaction.rollback)
-                parent._covered_slots.update(transaction._covered_slots)
-            transaction.commit()
-            if transaction._entries:
-                _RUNTIME_HOOKS.setdefault(owner, []).append(transaction)
+            if parent is not None and parent.state != "open":
+                raise RuntimeError("runtime hook parent must be open")
+            yield transaction
         except BaseException:
-            transaction.rollback()
+            if transaction.state not in ("rolled_back", "failed"):
+                transaction.rollback()
             raise
-    finally:
-        _HOOK_LOCAL.transaction = previous
-        transaction.release()
+        else:
+            try:
+                if transaction.state == "rolled_back":
+                    return
+                if transaction._entries and parent is not None:
+                    parent.record_undo(transaction.rollback)
+                    parent._covered_slots.update(transaction._covered_slots)
+                transaction.commit()
+                if transaction._entries:
+                    _RUNTIME_HOOKS.setdefault(owner, []).append(transaction)
+            except BaseException:
+                transaction.rollback()
+                raise
+        finally:
+            _HOOK_LOCAL.transaction = previous
 
 
 def owned_runtime_hook(owner):

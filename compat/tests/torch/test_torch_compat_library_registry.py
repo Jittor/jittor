@@ -551,10 +551,42 @@ def test_layered_override_aten_proxy_snapshot_and_autograd_binding():
             dispatch_key="CompositeExplicitAutograd",
         )
         xa, xb = jt.array([7.0]), jt.array([2.0])
-        assert float(p_add.custom_ov(xa, xb).item()) == 14.0
+        cached_custom = p_add.custom_ov
+        assert float(cached_custom(xa, xb).item()) == 14.0
         assert float(p_add.Tensor.overloadpacket.custom_ov(xa, xb).item()) == 14.0
+        assert cached_custom.has_kernel_for_dispatch_key("CompositeExplicitAutograd") is True
     release_runtime_hooks("aten_ov")
     assert torch.ops.aten is aten_ns
+    # P1-1 regression: released custom ATen overload must NOT fall back to base eager add
+    assert cached_custom.has_kernel_for_dispatch_key("CompositeExplicitAutograd") is False
+    assert cached_custom.has_kernel_for_dispatch_key("CPU") is False
+    with pytest.raises(NotImplementedError, match="add.custom_ov"):
+        cached_custom.select_impl((xa, xb))
+    with pytest.raises(NotImplementedError, match="add.custom_ov"):
+        cached_custom(xa, xb)
+
+    # P1-2 regression: CUDA-only or Meta-only ATen override preserves CPU eager kernel
+    xa_cpu = torch.tensor([7.0], device="cpu")
+    xb_cpu = torch.tensor([2.0], device="cpu")
+    with runtime_hook("aten_cuda_only"):
+        lib_aten = L.Library("aten", "IMPL")
+        lib_aten.impl("add.Tensor", lambda a, b: a * b, dispatch_key="CUDA")
+        assert p_add.Tensor.has_kernel_for_dispatch_key("CUDA") is True
+        assert p_add.Tensor.has_kernel_for_dispatch_key("CPU") is True
+        assert p_add.Tensor.has_kernel_for_dispatch_key("Meta") is False
+        assert float(p_add.Tensor(xa_cpu, xb_cpu).item()) == 9.0
+        if torch.cuda.is_available():
+            xa_gpu = torch.tensor([7.0], device="cuda")
+            xb_gpu = torch.tensor([2.0], device="cuda")
+            assert float(p_add.Tensor(xa_gpu, xb_gpu).item()) == 14.0
+    release_runtime_hooks("aten_cuda_only")
+    with runtime_hook("aten_meta_only"):
+        lib_aten_m = L.Library("aten", "IMPL")
+        lib_aten_m.impl("add.Tensor", lambda a, b: a * 0, dispatch_key="Meta")
+        assert p_add.Tensor.has_kernel_for_dispatch_key("Meta") is True
+        assert p_add.Tensor.has_kernel_for_dispatch_key("CPU") is True
+        assert float(p_add.Tensor(xa_cpu, xb_cpu).item()) == 9.0
+    release_runtime_hooks("aten_meta_only")
 
     # 3. ATen eager snapshot isolation against uncommitted mutations on torch/functional/Var methods
     x_r = jt.array([7.0, 5.0])
@@ -699,3 +731,101 @@ def test_layered_override_aten_proxy_snapshot_and_autograd_binding():
     assert float(out_rel.item()) == 9.0
     assert [float(v.item()) for v in jt.grad(out_rel.sum(), [xr, yr])] == [5.0, 3.0]
     assert set(tx_mod._RUNTIME_HOOKS) == initial_hooks
+
+
+def test_schema_quoted_default_omitted_args_and_transaction_acquire_interrupt():
+    """Regressions for quoted-paren schema parsing, omitted defaults in setup_context, and tx lock interrupts."""
+    import sys
+    import threading
+    import jittor as jt
+    from jittor.compat import transaction as tx_mod
+
+    L = torch.library
+
+    # P1-3 regression: quoted ')' default + omitted middle default + reversed kwargs + setup_context
+    seen_setup = []
+
+    def _q_fn(*a, **kw):
+        x = a[0] if len(a) > 0 else kw["x"]
+        z = kw["z"] if "z" in kw else a[3]
+        return x + z
+
+    def _q_setup(ctx, inputs, output):
+        seen_setup.append(tuple(float(v.item()) if isinstance(v, jt.Var) else v for v in inputs))
+
+    with runtime_hook("schema_quoted_default"):
+        L.register_fragment(
+            "jittor_quoted_ns",
+            [("f", 'f(Tensor x, Tensor? y=None, str sep=")", Tensor? z=None) -> Tensor', _q_fn)],
+            dispatch_key="CompositeExplicitAutograd",
+        )
+        hq = torch.ops.jittor_quoted_ns.f
+        L.register_autograd(
+            hq,
+            lambda ctx, g: (5.0 * g, None, None, 3.0 * g),
+            setup_context=_q_setup,
+        )
+        xq = jt.array([7.0]).start_grad()
+        zq = jt.array([2.0]).start_grad()
+        out_q = hq(z=zq, x=xq)
+        assert float(out_q.item()) == 9.0
+        assert [float(v.item()) for v in jt.grad(out_q.sum(), [xq, zq])] == [5.0, 3.0]
+        assert seen_setup == [(7.0, None, ")", 2.0)]
+    release_runtime_hooks("schema_quoted_default")
+
+    # P1-4 regression: KeyboardInterrupt at EVERY line of InstallTransaction.acquire() and release()
+    # must never leak InstallTransaction._lock or leave stale entries on the thread-local stack.
+    def _other_thread_can_lock():
+        acquired = [False]
+        def _w():
+            if tx_mod.InstallTransaction._lock.acquire(timeout=0.5):
+                acquired[0] = True
+                tx_mod.InstallTransaction._lock.release()
+        t = threading.Thread(target=_w)
+        t.start()
+        t.join(2.0)
+        return acquired[0]
+
+    for target_fn in (tx_mod.InstallTransaction.acquire, tx_mod.InstallTransaction.release):
+        line_events = []
+        def _record(frame, event, arg, _fn=target_fn):
+            if frame.f_code is _fn.__code__ and event == "line":
+                line_events.append(frame.f_lineno)
+            return _record
+
+        tx0 = tx_mod.InstallTransaction("probe-record")
+        sys.settrace(_record)
+        try:
+            with tx0:
+                pass
+        finally:
+            sys.settrace(None)
+        assert len(line_events) >= 2, f"expected line events in {target_fn.__name__}"
+
+        for target_idx in range(len(line_events)):
+            hit = [0]
+            def _inject(frame, event, arg, _fn=target_fn, _idx=target_idx):
+                if frame.f_code is _fn.__code__ and event == "line":
+                    if hit[0] == _idx:
+                        hit[0] += 1
+                        raise KeyboardInterrupt("injected")
+                    hit[0] += 1
+                return _inject
+
+            tx = tx_mod.InstallTransaction(f"probe-{target_fn.__name__}-{target_idx}")
+            interrupted = False
+            sys.settrace(_inject)
+            try:
+                with tx:
+                    pass
+            except KeyboardInterrupt:
+                interrupted = True
+            finally:
+                sys.settrace(None)
+            assert interrupted, f"interrupt did not fire at {target_fn.__name__} idx={target_idx}"
+            assert tx_mod.current_transaction() is None, (
+                f"leaked active transaction after {target_fn.__name__} interrupt idx={target_idx}"
+            )
+            assert _other_thread_can_lock(), (
+                f"leaked registry lock after {target_fn.__name__} interrupt idx={target_idx}"
+            )

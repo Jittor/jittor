@@ -84,16 +84,26 @@ class _RegisteredOp:
             dispatch_key, function, allow_override,
         )
 
+    def _select_impl_optional_locked(self, args, kwargs):
+        impls = self._implementations
+        if not impls:
+            return None
+        residency = _argument_residency(args, kwargs)
+        for key in _dispatch_order(residency):
+            if key in impls:
+                return impls[key]
+        return None
+
     def _select_impl_locked(self, args, kwargs):
         impls = self._implementations
         if not impls:
             raise NotImplementedError(
                 "operator %s::%s has no Jittor implementation"
                 % (self.namespace, self.name))
+        selected = self._select_impl_optional_locked(args, kwargs)
+        if selected is not None:
+            return selected
         residency = _argument_residency(args, kwargs)
-        for key in _dispatch_order(residency):
-            if key in impls:
-                return impls[key]
         registered = sorted(k or "<default>" for k in impls)
         if all(k in _FAKE_ONLY_KEYS for k in impls):
             raise NotImplementedError(
@@ -466,15 +476,13 @@ def register_fragment(namespace, operators, *, allow_existing=False, dispatch_ke
                         % (namespace, name, norm_key))
         parent = current_transaction()
         child = InstallTransaction("torch.library.register_fragment")
-        child.acquire()
-        try:
-            _apply_fragment_locked(namespace, validated, ops, dispatch_key, parent, child)
-        except BaseException:
-            if child.state == "open":
-                child.rollback()
-            raise
-        finally:
-            child.release()
+        with child.active():
+            try:
+                _apply_fragment_locked(namespace, validated, ops, dispatch_key, parent, child)
+            except BaseException:
+                if child.state == "open":
+                    child.rollback()
+                raise
     return tuple(name for name, _, _ in validated)
 
 
