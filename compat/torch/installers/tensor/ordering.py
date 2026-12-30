@@ -204,9 +204,14 @@ def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
                 window[axis] = slice(0, k)
                 indices = indices[tuple(window)]
                 res = _owner._TopK(_owner._NATIVE_GATHER(input, axis, indices), indices.int64())
+    vals, idxs = res.values, res.indices
+    if isinstance(vals, _owner.jt.Var) and not vals._storage_is_contiguous():
+        vals = vals.contiguous()
+    if isinstance(idxs, _owner.jt.Var) and not idxs._storage_is_contiguous():
+        idxs = idxs.contiguous()
     if out is not None:
-        return _write_ordering_out(out, res.values, res.indices, _owner._TopK, "topk")
-    return res
+        return _write_ordering_out(out, vals, idxs, _owner._TopK, "topk")
+    return _owner._TopK(vals, idxs)
 
 
 def median(input, dim=None, keepdim=False, *, keepdims=None, out=None):
@@ -258,6 +263,10 @@ def median(input, dim=None, keepdim=False, *, keepdims=None, out=None):
             window[axis] = slice(lower, lower + 1) if keepdim else lower
             window = tuple(window)
             v, idx = values[window], indices[window].int64()
+    if isinstance(v, _owner.jt.Var) and not v._storage_is_contiguous():
+        v = v.contiguous()
+    if isinstance(idx, _owner.jt.Var) and not idx._storage_is_contiguous():
+        idx = idx.contiguous()
     if out is not None:
         return _write_ordering_out(out, v, idx, _owner._Median, "median")
     return _owner._Median(v, idx)
