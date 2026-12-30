@@ -13,6 +13,7 @@
 #include "ops/composite/code_source.h"
 #include <algorithm>
 #include <climits>
+#include <limits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -932,7 +933,7 @@ PyObject* linear_with_bias_training(PyObject* module, PyObject* dict, PyObject* 
         auto sum32 = make_linear_bias_add(product32.ptr, bias32.ptr, ns_add);
         return to_py_object<VarHolder*>(new VarHolder(make_cast_lt(sum32.ptr, ns_bfloat16)));
     }
-    if (dt == ns_float32 && rows >= 64 && rows <= 512 && wh->var->shape[0] >= 512 && wh->var->shape[1] >= 512) {
+    if (use_cublas_training_bias(dt, rows, wh->var->shape[1], wh->var->shape[0])) {
         static auto make_biased = op_constructor<VarPtr, Var*, Var*, bool, bool, bool, Var*>(
             "cublas_matmul");
         return to_py_object<VarHolder*>(new VarHolder(
@@ -943,17 +944,48 @@ PyObject* linear_with_bias_training(PyObject* module, PyObject* dict, PyObject* 
         make_linear_bias_add(product, bh->var, ns_add)));
 }
 
+inline bool py_int32_arg(PyObject* value, int& out) {
+    if (!PyLong_Check(value)) return false;
+    int overflow = 0;
+    long long v = PyLong_AsLongLongAndOverflow(value, &overflow);
+    if (overflow || (v == -1 && PyErr_Occurred())) {
+        PyErr_Clear();
+        return false;
+    }
+    if (v < INT_MIN || v > INT_MAX) return false;
+    out = static_cast<int>(v);
+    return true;
+}
+
 bool pair_of_ints(PyObject* value, int& a, int& b) {
-    if (PyLong_Check(value)) {
-        a = b = (int)PyLong_AsLong(value);
-        return !PyErr_Occurred();
+    int v = 0;
+    if (py_int32_arg(value, v)) {
+        a = b = v;
+        return true;
     }
     if (!(PyTuple_Check(value) || PyList_Check(value)) || PySequence_Size(value) != 2) return false;
     PyObjHolder first(PySequence_GetItem(value, 0)), second(PySequence_GetItem(value, 1));
-    if (!PyLong_Check(first.obj) || !PyLong_Check(second.obj)) return false;
-    a = (int)PyLong_AsLong(first.obj);
-    b = (int)PyLong_AsLong(second.obj);
-    return !PyErr_Occurred();
+    int v0 = 0, v1 = 0;
+    if (!py_int32_arg(first.obj, v0) || !py_int32_arg(second.obj, v1)) return false;
+    a = v0;
+    b = v1;
+    return true;
+}
+
+inline bool fast_conv_output_size(
+        int64 input, int64 kernel, int stride, int padding, int dilation, int64& out) {
+    if (input < 0 || kernel <= 0 || stride <= 0 || padding < 0 || dilation <= 0)
+        return false;
+    int64 pad2 = 2LL * static_cast<int64>(padding);
+    if (input > std::numeric_limits<int64>::max() - pad2) return false;
+    int64 padded = input + pad2;
+    int64 km1 = kernel - 1;
+    if (km1 > 0 && static_cast<int64>(dilation) > (std::numeric_limits<int64>::max() - 1) / km1)
+        return false;
+    int64 eff_k = static_cast<int64>(dilation) * km1 + 1;
+    if (padded < eff_k) return false;
+    out = (padded - eff_k) / static_cast<int64>(stride) + 1;
+    return out > 0;
 }
 
 // `channels_last_source`: the dense NHWC tensor `v` is an NCHW view of, or null.
@@ -1078,8 +1110,10 @@ PyObject* conv2d_inference(PyObject* module, PyObject* dict, PyObject* x) {
             && a->shape.size() == 4 && w->shape.size() == 4 && a->shape[1] == w->shape[1]
             && a->num > 0 && w->num > 0
             && (!has_bias || (bv_opt->shape.size() == 1 && bv_opt->shape[0] == w->shape[0]))) {
-        int64 oh = (a->shape[2] + 2 * ph - dh * (w->shape[2] - 1) - 1) / sh + 1;
-        int64 ow = (a->shape[3] + 2 * pw - dw * (w->shape[3] - 1) - 1) / sw + 1;
+        int64 oh = 0, ow = 0;
+        if (!fast_conv_output_size(a->shape[2], w->shape[2], sh, ph, dh, oh)
+                || !fast_conv_output_size(a->shape[3], w->shape[3], sw, pw, dw, ow))
+            return nullptr;
         // Skip 1x1 N=1 dense FP32 (handled by SGEMM in convolution.py) and
         // channels-last FP32 chains (handled by _try_cudnn_conv2d).
         bool is_1x1_n1 = (w->shape[2] == 1 && w->shape[3] == 1 && sh == 1 && sw == 1
@@ -1115,9 +1149,10 @@ PyObject* conv2d_inference(PyObject* module, PyObject* dict, PyObject* x) {
     if (has_bias && bv_opt->dtype() != dtype) return nullptr;
     if (!conv_cuda_operands_ok(a, w, bv_opt, /*require_explicit_cuda=*/false)) return nullptr;
     if (a->shape.size() != 4 || w->shape.size() != 4 || a->shape[1] != w->shape[1]) return nullptr;
-    int64 oh = (a->shape[2] + 2 * ph - dh * (w->shape[2] - 1) - 1) / sh + 1;
-    int64 ow = (a->shape[3] + 2 * pw - dw * (w->shape[3] - 1) - 1) / sw + 1;
-    if (oh <= 0 || ow <= 0) return nullptr;
+    int64 oh = 0, ow = 0;
+    if (!fast_conv_output_size(a->shape[2], w->shape[2], sh, ph, dh, oh)
+            || !fast_conv_output_size(a->shape[3], w->shape[3], sw, pw, dw, ow))
+        return nullptr;
     // Defer to Python `_try_cudnn_conv2d` during CUDA graph capture (zero
     // steady-state host cost) or on large outputs so cuDNN Frontend can fuse
     // Conv + BN + Residual + Act into a single Tensor Core kernel.
@@ -1311,8 +1346,9 @@ PyObject* conv1d_dispatch(PyObject* module, PyObject* dict, PyObject* x) {
         return nullptr;
     if (dt != ns_float32 && w->shape[2] == 1 && s == 1 && p == 0)
         return nullptr;
-    int64 ol = (a->shape[2] + 2 * p - d * (w->shape[2] - 1) - 1) / s + 1;
-    if (ol <= 0) return nullptr;
+    int64 ol = 0;
+    if (!fast_conv_output_size(a->shape[2], w->shape[2], s, p, d, ol))
+        return nullptr;
     if (runtime_flag_no_grad() && dt != ns_float32
             && a->shape[0] * w->shape[0] * ol >= (int64(1) << 19))
         return nullptr;

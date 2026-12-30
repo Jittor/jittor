@@ -110,6 +110,10 @@ def _supports_conv_transpose2d(x, weight, bias, stride, padding, output_padding,
         return False
     if groups != 1:
         return False
+    sh, sw = _pair(stride)
+    oph, opw = _pair(output_padding)
+    if oph >= sh or opw >= sw:
+        return False
     if not (x._storage_is_contiguous() and weight._storage_is_contiguous()):
         return False
     ops = get_library_ops("mkl", load=True)
@@ -128,6 +132,8 @@ def _try_onednn_conv_transpose2d(x, weight, bias, stride, padding,
     ph, pw = _pair(padding)
     oph, opw = _pair(output_padding)
     dh, dw = _pair(dilation)
+    if oph >= sh or opw >= sw:
+        return None
     H, W = x.shape[2], x.shape[3]
     kh, kw = weight.shape[2], weight.shape[3]
     # The size the *forward* convolution would have consumed. output_padding is

@@ -805,7 +805,7 @@ PyObject* fast_linear_call(PyObject* state, PyObject* const* args,
                             VarPtr out = compat_fast_detail::make_mm_unary(sum.ptr, ns_bfloat16);
                             return to_py_object<VarHolder*>(new VarHolder(move(out)));
                         }
-                        if (!ng && rows >= 64 && rows <= 512 && cout >= 512 && cin >= 512) {
+                        if (!ng && use_cublas_training_bias(dt, rows, cin, cout)) {
                             static auto make_biased_mm = op_constructor<VarPtr, Var*, Var*, bool, bool, bool, Var*>("cublas_matmul");
                             return to_py_object<VarHolder*>(new VarHolder(
                                 make_biased_mm(xg, wg, false, true, false, bg)));

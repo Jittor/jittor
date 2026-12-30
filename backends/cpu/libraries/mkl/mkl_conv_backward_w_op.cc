@@ -15,33 +15,12 @@
 
 #include "onednn_runtime.h"
 
+#include "ops/conv2d_layout.h"
+
 using namespace std;
 
 namespace jittor {
-static inline int findc(const string& format, const char& c) {
-    auto position = format.find(c);
-    USER_CHECK(format.size() == 4 && position != string::npos) << "Not a valid format" << format;
-    return int(position);
-}
-
 #ifndef JIT
-static inline void get_shape(Var* x, const char* f, const string& format, int& a, int& b, int &c, int& d) {
-    auto& shape = x->shape;
-    a = shape[findc(format, f[0])];
-    b = shape[findc(format, f[1])];
-    c = shape[findc(format, f[2])];
-    d = shape[findc(format, f[3])];
-}
-
-static inline void set_shape(Var* x, const char* f, const string& format, int a, int b, int c, int d) {
-    int64 shape[4];
-    shape[findc(format, f[0])] = a;
-    shape[findc(format, f[1])] = b;
-    shape[findc(format, f[2])] = c;
-    shape[findc(format, f[3])] = d;
-    x->set_shape(NanoVector(
-        shape[0], shape[1], shape[2], shape[3]));
-}
 
 MklConvBackwardWOp::MklConvBackwardWOp(Var* x, Var* dy, int kh, int kw, int strideh, int stridew, int paddingh, int paddingw, int dilationh, int dilationw, int groups, string xformat, string wformat, string yformat)
         : x(x), dy(dy), kh(kh), kw(kw), strideh(strideh), stridew(stridew), paddingh(paddingh), paddingw(paddingw), dilationh(dilationh), dilationw(dilationw), groups(groups), 
@@ -53,21 +32,16 @@ MklConvBackwardWOp::MklConvBackwardWOp(Var* x, Var* dy, int kh, int kw, int stri
 }
 
 void MklConvBackwardWOp::infer_shape() {
-    USER_CHECKop(x->shape.size(),==,4);
-    USER_CHECKop(dy->shape.size(),==,4);
-    int xn, xc, xh, xw, wh, ww, wci, wco, yn, yc, yh, yw;
-    get_shape(x, "abcd", xformat, xn, xc, xh, xw);
-    get_shape(dy, "abcd", yformat, yn, yc, yh, yw);
-    USER_CHECK(xn == yn && xc % groups == 0 && yc % groups == 0)
+    const auto input = conv2d::activation(xformat).read(x);
+    const auto grad = conv2d::activation(yformat).read(dy);
+    USER_CHECK(input[0] == grad[0] && input[1] % groups == 0 && grad[1] % groups == 0)
         << "oneDNN backward weight invalid batch or grouped channels";
-    USER_CHECK(xh+paddingh*2 >= (kh-1)*dilationh+1 && xw+paddingw*2 >= (kw-1)*dilationw+1
-        && yh == (xh+paddingh*2-(kh-1)*dilationh-1)/strideh+1
-        && yw == (xw+paddingw*2-(kw-1)*dilationw-1)/stridew+1)
+    USER_CHECK(input[2] + 2LL * paddingh >= (kh - 1LL) * dilationh + 1 &&
+               input[3] + 2LL * paddingw >= (kw - 1LL) * dilationw + 1 &&
+               grad[2] == conv2d::output_size(input[2], kh, strideh, paddingh, dilationh) &&
+               grad[3] == conv2d::output_size(input[3], kw, stridew, paddingw, dilationw))
         << "oneDNN backward weight gradient shape does not match convolution";
-    wco = yc, wci = xc / groups;
-    wh = kh;
-    ww = kw;
-    set_shape(dw, "oihw", wformat, wco, wci, wh, ww);
+    conv2d::filter(wformat).write(dw, {grad[1], input[1] / groups, kh, kw});
 }
 
 static const char* short_type(Var* x) {
