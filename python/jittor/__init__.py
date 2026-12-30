@@ -319,9 +319,25 @@ if compile_extern.hccl_ops is not None and not compile_extern.has_mpi:
 if compile_extern.nccl_ops is not None and not hasattr(core.Var, "mpi_all_reduce"):
     _nops = compile_extern.nccl_ops
     def _nccl_all_reduce(self, op="mean"):
+        from ._core.dtypes import dtype_name as _dtype_name
+        dtype_str = _dtype_name(self.dtype)
+        if dtype_str == "bool":
+            if op == "mean":
+                raise RuntimeError("Cannot use ReduceOp.AVG with boolean inputs")
+            return _nops.nccl_all_reduce(self.cast("uint8"), 0, "max").cast("bool")
+        world = compile_extern.world_size
+        if op == "mean" and dtype_str == "uint8":
+            r = _nops.nccl_all_reduce(self.cast("int32"))
+            return (r // world).cast("uint8")
         r = _nops.nccl_all_reduce(self)
         if op == "mean":
-            return r / compile_extern.world_size
+            if dtype_str in ("int8", "int16", "int32", "int64"):
+                from .ops import where as _jt_where
+                q = r // world
+                return _jt_where((r < 0) & ((r % world) != 0), q + 1, q).cast(dtype_str)
+            if dtype_str in ("uint8", "uint16", "uint32", "uint64"):
+                return (r // world).cast(dtype_str)
+            return r / world
         return r
     def _nccl_broadcast(self, root=0):
         return _nops.nccl_broadcast(self, root)

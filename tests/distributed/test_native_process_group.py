@@ -266,6 +266,70 @@ class TestNativeProcessGroup(unittest.TestCase):
         self.assertEqual(calls[0], ("create", (0, 2)))
         self.assertEqual(calls[1], ("all_reduce", (tensor, 9, "sum")))
 
+    def test_nccl_bool_sum_and_integer_mean_contracts(self):
+        import numpy as np
+
+        class FakeVar:
+            def __init__(self, arr):
+                self.arr = np.asarray(arr)
+                self.dtype = str(self.arr.dtype)
+            def cast(self, dt):
+                return FakeVar(self.arr.astype(dt))
+            def __floordiv__(self, other):
+                return FakeVar(self.arr // other)
+            def __mod__(self, other):
+                return FakeVar(self.arr % other)
+            def __lt__(self, other):
+                return FakeVar(self.arr < other)
+            def __ne__(self, other):
+                return FakeVar(self.arr != other)
+            def __and__(self, other):
+                return FakeVar(self.arr & other.arr)
+            def __add__(self, other):
+                return FakeVar(self.arr + (other.arr if isinstance(other, FakeVar) else other))
+
+        calls = []
+
+        def fake_nccl_all_reduce(x, handle=0, op="sum"):
+            calls.append((x.dtype, handle, op))
+            if op == "max":
+                return FakeVar(np.maximum(x.arr, np.array([0, 1], dtype=np.uint8)))
+            return FakeVar(x.arr * 2 + 1)
+
+        from contextlib import nullcontext
+        self.runtime.rank = 0
+        self.runtime.world_size = 2
+        self.runtime.where = lambda cond, a, b: FakeVar(np.where(cond.arr, a.arr, b.arr))
+        module = types.SimpleNamespace(nccl_create_process_group=lambda ranks: 7)
+        ops = types.SimpleNamespace(nccl_all_reduce=fake_nccl_all_reduce)
+        self.runtime.compile_extern = types.SimpleNamespace(nccl=module, nccl_ops=ops)
+        fake_utils = types.ModuleType("jittor_utils")
+        fake_utils.lock = types.SimpleNamespace(unlock_scope=nullcontext)
+        group = self.module.ProcessGroup([0, 1])
+        with patch.dict("sys.modules", {"jittor_utils": fake_utils}):
+            group._create_backend_communicator()
+
+        b = FakeVar(np.array([True, False], dtype=np.bool_))
+        b_sum = group.all_reduce(b, "sum")
+        self.assertEqual(b_sum.dtype, "bool")
+        np.testing.assert_array_equal(b_sum.arr, [True, True])
+        self.assertEqual(calls[-1], ("uint8", 7, "max"))
+
+        with self.assertRaises(RuntimeError):
+            group.all_reduce(b, "mean")
+
+        i32 = FakeVar(np.array([1, -2], dtype=np.int32))
+        i32_avg = group.all_reduce(i32, "mean")
+        self.assertEqual(i32_avg.dtype, "int32")
+        # 2 * [1, -2] + 1 = [3, -3] -> truncating div by 2 = [1, -1]
+        np.testing.assert_array_equal(i32_avg.arr, [1, -1])
+
+        u8 = FakeVar(np.array([200, 250], dtype=np.uint8))
+        u8_avg = group.all_reduce(u8, "mean")
+        self.assertEqual(u8_avg.dtype, "uint8")
+        # Cast to int32 before sum -> [401, 501] // 2 = [200, 250] (no uint8 overflow)
+        np.testing.assert_array_equal(u8_avg.arr, [200, 250])
+
 
 if __name__ == "__main__":
     unittest.main()
