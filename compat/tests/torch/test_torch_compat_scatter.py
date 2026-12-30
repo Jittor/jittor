@@ -717,5 +717,71 @@ class TestCudaEagerGatherScatter(Base):
             self.ac(base.grad.cpu().numpy(), np.full((2, 3), 3.0, dtype=np.float32))
 
 
+    def test_scatter_add_negative_dim_and_view_cuda(self):
+        with jt.flag_scope(use_cuda=1):
+            x = torch.randn(8, 128, device="cuda", dtype=torch.float32)
+            idx = torch.randint(0, 128, (8, 128), device="cuda", dtype=torch.int64)
+            g = torch.gather(x, 1, idx)
+            ref = torch.zeros_like(x).scatter_add(1, idx, g).cpu().numpy()
+
+            out_neg = torch.zeros_like(x)
+            out_neg.scatter_add_(-1, idx, g)
+            self.ac(out_neg.cpu().numpy(), ref, atol=1e-5, rtol=1e-5)
+
+            parent = torch.zeros(16, 128, device="cuda", dtype=torch.float32)
+            vw = parent[:8]
+            vw.scatter_add_(1, idx, g)
+            self.ac(parent[:8].cpu().numpy(), ref, atol=1e-5, rtol=1e-5)
+
+
+class TestNoGradSingletonConcurrency(unittest.TestCase):
+    def test_no_grad_enable_grad_singleton_interleaved_threads(self):
+        import threading
+        n_threads = 4
+        barrier = threading.Barrier(n_threads)
+        errs = []
+
+        def _worker(start_disabled):
+            try:
+                outer = torch.no_grad() if start_disabled else torch.enable_grad()
+                with outer:
+                    barrier.wait(timeout=10.0)
+                    for _ in range(30):
+                        assert torch.is_grad_enabled() == (not start_disabled)
+                        with torch.no_grad():
+                            barrier.wait(timeout=10.0)
+                            assert not torch.is_grad_enabled()
+                            with torch.enable_grad():
+                                barrier.wait(timeout=10.0)
+                                assert torch.is_grad_enabled()
+                            assert not torch.is_grad_enabled()
+                        assert torch.is_grad_enabled() == (not start_disabled)
+            except Exception as exc:
+                errs.append(exc)
+
+        threads = [
+            threading.Thread(target=_worker, args=(bool(i % 2),))
+            for i in range(n_threads)
+        ]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        self.assertEqual(errs, [])
+
+        @torch.no_grad()
+        def _dec_called(t):
+            return (t + 1.0).requires_grad
+
+        @torch.no_grad
+        def _dec_bare(t):
+            return (t + 1.0).requires_grad
+
+        a = torch.randn(4, requires_grad=True)
+        self.assertFalse(_dec_called(a))
+        self.assertFalse(_dec_bare(a))
+        self.assertTrue((a + 1.0).requires_grad)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

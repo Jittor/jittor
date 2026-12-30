@@ -67,7 +67,7 @@ PyObject* cuda_dispatch_order(PyObject* const* args, Py_ssize_t nargs) {
     VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
     if (!x || x->var->shape.size() < 1) return nullptr;
     int64 width = x->var->shape[x->var->shape.size() - 1];
-    if (width <= 0 || width > 2048) return nullptr;
+    if (width <= 0 || width > 8192) return nullptr;
     int64 k = 0;
     bool largest = true, keepdim = false;
     int mode = 0;
@@ -89,7 +89,7 @@ PyObject* cuda_dispatch_order(PyObject* const* args, Py_ssize_t nargs) {
             const int ndim = static_cast<int>(xv->shape.size());
             if (dt >= 0 && ndim >= 1) {
                 const int64_t xwidth = xv->shape[ndim - 1];
-                if (xwidth > 0 && xwidth <= 2048
+                if (xwidth > 0 && xwidth <= 8192
                         && (mode != 0 || (k >= 0 && k <= xwidth))
                         && (mode != 1 || (k >= 1 && k <= xwidth))) {
                     NanoVector oshape;
