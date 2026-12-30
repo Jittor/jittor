@@ -45,6 +45,7 @@ typedef enum { ACL_OPT_DETERMINISTIC = 0 } aclrtSysParamOpt;
 #define ACL_EVENT_SYNC 0x04
 #define ACL_EVENT_TIME_LINE 0x08
 #define ACL_DDR_MEM 0
+#define ACL_HBM_MEM 1
 
 typedef enum {
     ACL_FLOAT = 0, ACL_FLOAT16 = 1, ACL_INT8 = 2, ACL_INT32 = 3,

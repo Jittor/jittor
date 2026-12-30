@@ -1339,6 +1339,18 @@ class TestStepCaptureCuda(TestStepCapture):
         self.assertIsNone(cap._graph_refused)
         self.assertGreater(cap.stats["graph"], 0)
 
+    def test_batched_write_back_waits_for_the_next_step(self):
+        # Two independently updated parameters exercise the batched write.
+        # Capture must commit once even when every new op is flushed.
+        with jt.flag_scope(auto_flush_ops=1, auto_flush_bytes=0):
+            eager, captured = self._twins()
+            feeds = _feeds()
+            cap = self._check(eager, captured, feeds)
+            self.assertIsNone(cap.refused)
+            self.assertEqual(cap.stats["captured"], 1)
+            self.assertEqual(cap.stats["replayed"], len(feeds) - 2)
+            self.assertEqual(jt.flags.auto_flush_ops, 1)
+
     def test_capturing_runs_the_step_once(self):
         # CUDA launches what is pending every `auto_flush_ops` operators. In a
         # capture, each piece launched early was freed after its last use and
