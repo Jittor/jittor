@@ -1344,6 +1344,878 @@ def can_cast(from_dtype, to_dtype):
     return not (source != 0 and target == 0)
 
 
+def _storage_root_tensor(tensor):
+    cur = tensor
+    seen = set()
+    while cur is not None:
+        cid = id(cur)
+        if cid in seen:
+            break
+        seen.add(cid)
+        base_fn = getattr(cur, "_storage_view_base_object", None) or getattr(cur, "_view_base_object", None)
+        nxt = base_fn() if callable(base_fn) else None
+        if nxt is None or nxt is cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _max_shifted_sum_with_cap(shifted, cap):
+    """Exact max of ``sum u_i * r_i`` over ``|u_i| <= s_i - 1`` with ``sum u_i <= cap``.
+
+    Returns ``None`` if the linear constraint is infeasible.
+    """
+    low_sum = -sum(s - 1 for _, s in shifted)
+    if cap < low_sum:
+        return None
+    budget = cap - low_sum
+    total = -sum((s - 1) * r for r, s in shifted)
+    for r, s in sorted(shifted, key=lambda item: item[0], reverse=True):
+        if budget <= 0:
+            break
+        delta = min(budget, 2 * (s - 1))
+        total += delta * r
+        budget -= delta
+    return total
+
+
+def _group_offsets_if_no_overlap(group):
+    """Return the set of distinct offsets of ``group``, or ``None`` if it overlaps."""
+    offsets = {0}
+    for st, s in group:
+        next_offsets = set()
+        for base in offsets:
+            for i in range(s):
+                val = base + i * st
+                if val in next_offsets:
+                    return None
+                next_offsets.add(val)
+        offsets = next_offsets
+    return offsets
+
+
+def _modinv(a, m):
+    """Return modular multiplicative inverse of ``a`` modulo ``m`` (Python 3.7+)."""
+    t, new_t = 0, 1
+    r, new_r = m, a % m
+    while new_r:
+        q = r // new_r
+        t, new_t = new_t, t - q * new_t
+        r, new_r = new_r, r - q * new_r
+    return t % m
+
+
+def _mitm_half_sums(group):
+    """Return non-negative half of reachable signed sums of ``group``, or ``None`` if it overlaps."""
+    half = {0}
+    for idx, (st, s) in enumerate(group):
+        if idx > 0:
+            for c in range(1, s):
+                if (c * st) in half:
+                    return None
+        nxt = {c * st for c in range(s)}
+        for v in half:
+            if v == 0:
+                continue
+            for c in range(-(s - 1), s):
+                val = v + c * st
+                nxt.add(-val if val < 0 else val)
+        half = nxt
+    return half
+
+
+def _mitm_group_work(group):
+    """Exact upper bound on inner-loop iterations and final half-set size for ``group``."""
+    prod = 1
+    half = 1
+    work = 0
+    for idx, (_, s) in enumerate(group):
+        w = 2 * s - 1
+        pre_check = (s - 1) if idx > 0 else 0
+        work += pre_check + s + (half - 1) * w
+        prod *= w
+        half = (prod + 1) // 2
+    return work, half
+
+
+def _best_mitm_partition(active, limit, max_imbalance=None):
+    """Partition ``active`` into two groups minimizing exact MITM ``total_work``."""
+    items = sorted(active, key=lambda item: item[1])
+    n = len(items)
+    weights = [2 * s - 1 for _, s in items]
+    total_prod = 1
+    for w in weights:
+        total_prod *= w
+    if total_prod > 4 * limit * limit:
+        return None
+
+    # Seed with balanced descending greedy split so even large n has a tight upper bound.
+    desc = list(range(n - 1, -1, -1))
+    g_mask = 0
+    gl = gr = 1
+    for i in desc:
+        if gl <= gr:
+            gl *= weights[i]
+            g_mask |= 1 << i
+        else:
+            gr *= weights[i]
+    g_left = [items[i] for i in range(n) if (g_mask >> i) & 1]
+    g_right = [items[i] for i in range(n) if not ((g_mask >> i) & 1)]
+    g_wl, g_hl = _mitm_group_work(g_left)
+    g_wr, g_hr = _mitm_group_work(g_right)
+    g_tot = g_wl + g_wr + (g_hl if g_hl <= g_hr else g_hr)
+    g_ok = g_tot <= limit
+    if g_ok and max_imbalance is not None:
+        lo_h, hi_h = (g_hl, g_hr) if g_hl <= g_hr else (g_hr, g_hl)
+        if hi_h > lo_h * max_imbalance:
+            g_ok = False
+    best = [g_tot if g_ok else limit + 1, g_mask if g_ok else None]
+    steps = [4096]
+
+    # Fix items[0] (smallest dimension) in left by symmetry so incremental ascending
+    # order matches exact _mitm_group_work (smaller sizes built first).
+    s0 = items[0][1]
+    w0 = weights[0]
+    h0 = (w0 + 1) // 2
+
+    def dfs(idx, prod_l, half_l, work_l, cnt_l, prod_r, half_r, work_r, cnt_r, mask):
+        if steps[0] <= 0 or work_l + work_r >= best[0]:
+            return
+        steps[0] -= 1
+        if idx == n:
+            if max_imbalance is not None:
+                lo_h, hi_h = (half_l, half_r) if half_l <= half_r else (half_r, half_l)
+                if hi_h > lo_h * max_imbalance:
+                    return
+            tot = work_l + work_r + (half_l if half_l <= half_r else half_r)
+            if tot < best[0]:
+                best[0] = tot
+                best[1] = mask
+            return
+        s = items[idx][1]
+        w = weights[idx]
+        nl_work = work_l + ((s - 1) if cnt_l > 0 else 0) + s + (half_l - 1) * w
+        nl_prod = prod_l * w
+        nl_half = (nl_prod + 1) // 2
+        nr_work = work_r + ((s - 1) if cnt_r > 0 else 0) + s + (half_r - 1) * w
+        nr_prod = prod_r * w
+        nr_half = (nr_prod + 1) // 2
+        if prod_l <= prod_r:
+            dfs(idx + 1, nl_prod, nl_half, nl_work, cnt_l + 1,
+                prod_r, half_r, work_r, cnt_r, mask | (1 << idx))
+            dfs(idx + 1, prod_l, half_l, work_l, cnt_l,
+                nr_prod, nr_half, nr_work, cnt_r + 1, mask)
+        else:
+            dfs(idx + 1, prod_l, half_l, work_l, cnt_l,
+                nr_prod, nr_half, nr_work, cnt_r + 1, mask)
+            dfs(idx + 1, nl_prod, nl_half, nl_work, cnt_l + 1,
+                prod_r, half_r, work_r, cnt_r, mask | (1 << idx))
+
+    dfs(1, w0, h0, s0, 1, 1, 1, 0, 0, 1)
+    if best[1] is None:
+        return None
+    mask = best[1]
+    left = [items[i] for i in range(n) if (mask >> i) & 1]
+    right = [items[i] for i in range(n) if not ((mask >> i) & 1)]
+    return left, right, best[0]
+
+
+def _meet_in_the_middle_overlap(active, budget, max_work=150000, max_imbalance=None):
+    """Exact meet-in-the-middle overlap check when balanced half-products fit budget."""
+    if len(active) < 3:
+        return None
+    limit = budget[0] if budget[0] < max_work else max_work
+    if limit <= 0:
+        return None
+    part = _best_mitm_partition(active, limit, max_imbalance=max_imbalance)
+    if part is None:
+        return None
+    left, right, total_work = part
+    if total_work > limit:
+        return None
+    budget[0] -= total_work
+    sums_l = _mitm_half_sums(left)
+    if sums_l is None:
+        return True
+    sums_r = _mitm_half_sums(right)
+    if sums_r is None:
+        return True
+    if len(sums_l) <= len(sums_r):
+        sums_l.discard(0)
+        return not sums_l.isdisjoint(sums_r)
+    sums_r.discard(0)
+    return not sums_r.isdisjoint(sums_l)
+
+
+def _solve_shifted_overlap(shifted, st_p, s_p, lo_shift, budget):
+    """Exact overlap check in shifted coordinates around pivot ``(st_p, s_p)``.
+
+    For ``lo_shift=True`` (``st_i = st_p + r_i``), a non-zero collision with
+    ``S = sum c_i >= 0`` satisfies ``sum u_j * r_j = S * st_p`` and
+    ``-(s_p - 1) - S <= sum u_j <= (s_p - 1) - S``.
+    For ``lo_shift=False`` (``st_i = st_p - r_i``), it satisfies
+    ``sum u_j * r_j = S * st_p`` and ``S - (s_p - 1) <= sum u_j <= S + (s_p - 1)``.
+
+    Returns ``True`` (proven overlap), ``False`` (proven disjoint), or ``None``
+    when undecided (too many ``S`` steps or search budget exhausted).
+    """
+    import math as _math
+
+    m = len(shifted)
+    if m < 2:
+        return None
+    max_u = [s - 1 for _, s in shifted]
+    prefix_u_max = [0] * m
+    prefix_r_max = [0] * m
+    prefix_r_gcd = [0] * m
+    acc_u = 0
+    acc_r = 0
+    acc_g = 0
+    for i, (r, s) in enumerate(shifted):
+        mu = s - 1
+        acc_u += mu
+        acc_r += mu * r
+        acc_g = _math.gcd(acc_g, r)
+        prefix_u_max[i] = acc_u
+        prefix_r_max[i] = acc_r
+        prefix_r_gcd[i] = acc_g
+
+    g_all = prefix_r_gcd[-1]
+    s_min = g_all // _math.gcd(st_p, g_all)
+    init_hi = (s_p - 1) - s_min if lo_shift else s_min + (s_p - 1)
+    init_max = _max_shifted_sum_with_cap(shifted, init_hi)
+
+    mod_step = [1] * m
+    mod_inv = [0] * m
+    for i in range(1, m):
+        g_p = prefix_r_gcd[i - 1]
+        g_c = prefix_r_gcd[i]
+        mod = g_p // g_c
+        mod_step[i] = mod
+        if mod > 1:
+            mod_inv[i] = _modinv(shifted[i][0] // g_c, mod)
+
+    memo = {}
+
+    def can_repr(idx, target, rem_lo, rem_hi):
+        if budget[0] <= 0:
+            return None
+        budget[0] -= 1
+        p_u = prefix_u_max[idx]
+        if rem_lo < -p_u:
+            rem_lo = -p_u
+        if rem_hi > p_u:
+            rem_hi = p_u
+        if rem_lo > rem_hi:
+            return False
+        if abs(target) > prefix_r_max[idx] or (target % prefix_r_gcd[idx]) != 0:
+            return False
+        if idx == 0:
+            u0 = target // shifted[0][0]
+            return -max_u[0] <= u0 <= max_u[0] and rem_lo <= u0 <= rem_hi
+        if rem_hi < p_u:
+            cap_hi = _max_shifted_sum_with_cap(shifted[:idx + 1], rem_hi)
+            if cap_hi is None or target > cap_hi:
+                return False
+        if rem_lo > -p_u:
+            cap_lo = _max_shifted_sum_with_cap(shifted[:idx + 1], -rem_lo)
+            if cap_lo is None or -target > cap_lo:
+                return False
+        key = (idx, target, rem_lo, rem_hi)
+        if key in memo:
+            return memo[key]
+        r = shifted[idx][0]
+        mc = max_u[idx]
+        prev_r = prefix_r_max[idx - 1]
+        prev_u = prefix_u_max[idx - 1]
+        lo = -mc
+        u_lo = rem_lo - prev_u
+        if u_lo > lo:
+            lo = u_lo
+        t_lo = (target - prev_r + r - 1) // r
+        if t_lo > lo:
+            lo = t_lo
+        hi = mc
+        u_hi = rem_hi + prev_u
+        if u_hi < hi:
+            hi = u_hi
+        t_hi = (target + prev_r) // r
+        if t_hi < hi:
+            hi = t_hi
+        if lo > hi:
+            memo[key] = False
+            return False
+        mod = mod_step[idx]
+        if mod > 1:
+            u0 = ((target // prefix_r_gcd[idx]) * mod_inv[idx]) % mod
+            lo += (u0 - lo) % mod
+            if lo > hi:
+                memo[key] = False
+                return False
+        for u in range(lo, hi + 1, mod):
+            res = can_repr(idx - 1, target - u * r, rem_lo - u, rem_hi - u)
+            if res is True:
+                memo[key] = True
+                return True
+            if res is None:
+                return None
+        memo[key] = False
+        return False
+
+    # Phase 1: check S > 0 (multiples of s_min).
+    if init_max is not None and init_max >= s_min * st_p:
+        max_steps = (init_max if lo_shift else prefix_r_max[-1]) // (s_min * st_p)
+        if max_steps > 256:
+            return None
+        S = s_min
+        while True:
+            if lo_shift:
+                lo_sum = -(s_p - 1) - S
+                hi_sum = (s_p - 1) - S
+            else:
+                lo_sum = S - (s_p - 1)
+                hi_sum = S + (s_p - 1)
+                if lo_sum > prefix_u_max[-1]:
+                    break
+            cap_max = _max_shifted_sum_with_cap(shifted, hi_sum)
+            if cap_max is None or cap_max < S * st_p:
+                break
+            res = can_repr(m - 1, S * st_p, lo_sum, hi_sum)
+            if res is True:
+                return True
+            if res is None:
+                return None
+            S += s_min
+
+    # Phase 2: S = 0 (sum u_j * r_j = 0 with |sum u_j| <= s_p - 1).
+    sub = _exact_active_overlap_status(shifted, budget)
+    if sub is False:
+        return False
+    # Analytic O(1) check for k == 1: u_0 * r_0 + u_1 * r_1 = 0 with u_1 > 0
+    # has minimal positive solution u_1 = r_0 // g, u_0 = -(r_1 // g).
+    r0, r1 = shifted[0][0], shifted[1][0]
+    g01 = _math.gcd(r0, r1)
+    a01, b01 = r0 // g01, r1 // g01
+    if a01 <= max_u[1] and b01 <= max_u[0] and (b01 - a01) <= s_p - 1:
+        return True
+    for k in range(2, m):
+        r_k = shifted[k][0]
+        p_max = prefix_r_max[k - 1]
+        q_lim = min(max_u[k], p_max // r_k)
+        if q_lim <= 0:
+            continue
+        step_k = prefix_r_gcd[k - 1] // prefix_r_gcd[k]
+        if step_k > q_lim:
+            continue
+        for uk in range(step_k, q_lim + 1, step_k):
+            res = can_repr(k - 1, -uk * r_k, -(s_p - 1) - uk, (s_p - 1) - uk)
+            if res is True:
+                return True
+            if res is None:
+                return None
+    return False
+
+
+def _exact_active_overlap_status(active, node_budget=250000):
+    """Exact bounded Diophantine solver for internal overlap of sorted positive ``(stride, size)`` dims.
+
+    Returns ``True`` (proven overlap), ``False`` (proven disjoint), or ``None``
+    if the search budget is exhausted.
+    """
+    import math as _math
+
+    budget = node_budget if isinstance(node_budget, list) else [node_budget]
+    n = len(active)
+    if n <= 1:
+        return False
+    for i in range(n - 1):
+        if active[i][0] == active[i + 1][0]:
+            return True
+    for i in range(n):
+        sti, si = active[i]
+        for j in range(i + 1, n):
+            stj, sj = active[j]
+            g = _math.gcd(sti, stj)
+            if (stj // g) < si and (sti // g) < sj:
+                return True
+    if n == 2:
+        return False
+
+    prefix_max = [0] * n
+    prefix_gcd = [0] * n
+    prefix_numel = [1] * (n + 1)
+    max_c = [s - 1 for _, s in active]
+    acc_max = 0
+    acc_gcd = 0
+    for i, (st, s) in enumerate(active):
+        acc_max += (s - 1) * st
+        acc_gcd = _math.gcd(acc_gcd, st)
+        prefix_max[i] = acc_max
+        prefix_gcd[i] = acc_gcd
+        prefix_numel[i + 1] = prefix_numel[i] * s
+
+    # O(D) right-to-left peel: if gcd(strides[k:]) > max_offset(active[:k]),
+    # prefix and suffix cannot collide.
+    g_suf = 0
+    for k in range(n - 1, 0, -1):
+        g_suf = _math.gcd(g_suf, active[k][0])
+        if g_suf > prefix_max[k - 1]:
+            left = _exact_active_overlap_status(active[:k], budget)
+            if left is True:
+                return True
+            right = _exact_active_overlap_status(active[k:], budget)
+            if right is True:
+                return True
+            if left is False and right is False:
+                return False
+            return None
+
+    # Small-prefix modular split: if P = active[:k] has <= 4096 elements and all
+    # offsets of P are distinct modulo G = gcd(strides(S)), no non-zero
+    # difference of P is divisible by G, so P and S cannot collide.
+    g_suf = 0
+    for k in range(n - 1, 0, -1):
+        g_suf = _math.gcd(g_suf, active[k][0])
+        if prefix_numel[k] <= 4096 and prefix_numel[k] <= g_suf:
+            p_work = sum(prefix_numel[1:k + 1]) + prefix_numel[k]
+            if p_work > budget[0]:
+                continue
+            budget[0] -= p_work
+            p_offsets = _group_offsets_if_no_overlap(active[:k])
+            if p_offsets is None:
+                return True
+            if len({off % g_suf for off in p_offsets}) == len(p_offsets):
+                return _exact_active_overlap_status(active[k:], budget)
+
+    # Fast exact meet-in-the-middle for balanced small/medium half-products
+    # (e.g. arbitrary 8-D/9-D stride layouts) before trying shifted reductions.
+    mitm = _meet_in_the_middle_overlap(active, budget, max_work=90000, max_imbalance=16)
+    if mitm is not None:
+        return mitm
+
+    # Shifted-stride common-base reduction around st_0 and st_{n-1}.
+    st0, s0 = active[0]
+    shifted_lo = [(st - st0, s) for st, s in active[1:]]
+    sub_budget = min(budget[0] // 3, 50000)
+    if sub_budget > 0:
+        lo_budget = [sub_budget]
+        res_lo = _solve_shifted_overlap(shifted_lo, st0, s0, True, lo_budget)
+        budget[0] -= sub_budget - lo_budget[0]
+        if res_lo is not None:
+            return res_lo
+    stn, sn = active[-1]
+    shifted_hi = [(stn - st, s) for st, s in reversed(active[:-1])]
+    sub_budget = min(budget[0] // 2, 50000)
+    if sub_budget > 0:
+        hi_budget = [sub_budget]
+        res_hi = _solve_shifted_overlap(shifted_hi, stn, sn, False, hi_budget)
+        budget[0] -= sub_budget - hi_budget[0]
+        if res_hi is not None:
+            return res_hi
+
+    # Wider exact meet-in-the-middle for non-shifted medium stride layouts.
+    mitm = _meet_in_the_middle_overlap(active, budget, max_work=150000)
+    if mitm is not None:
+        return mitm
+
+    mod_step = [1] * n
+    mod_inv = [0] * n
+    for i in range(1, n):
+        g_p = prefix_gcd[i - 1]
+        g_c = prefix_gcd[i]
+        mod = g_p // g_c
+        mod_step[i] = mod
+        if mod > 1:
+            mod_inv[i] = _modinv(active[i][0] // g_c, mod)
+
+    for m in range(2, n):
+        st_m = active[m][0]
+        p_max = prefix_max[m - 1]
+        q_lim = min(max_c[m], p_max // st_m)
+        if q_lim <= 0:
+            continue
+        step_m = prefix_gcd[m - 1] // prefix_gcd[m]
+        if step_m > q_lim:
+            continue
+
+        memo = {}
+
+        def can_repr(idx, target):
+            if budget[0] <= 0:
+                return None
+            budget[0] -= 1
+            if target < 0:
+                target = -target
+            if target == 0:
+                return True
+            if target > prefix_max[idx] or (target % prefix_gcd[idx]) != 0:
+                return False
+            if idx == 0:
+                return True
+            key = (idx, target)
+            if key in memo:
+                return memo[key]
+            st = active[idx][0]
+            mc = max_c[idx]
+            prev_m = prefix_max[idx - 1]
+            lo = -mc
+            t_lo = (target - prev_m + st - 1) // st
+            if t_lo > lo:
+                lo = t_lo
+            hi = mc
+            t_hi = (target + prev_m) // st
+            if t_hi < hi:
+                hi = t_hi
+            if lo > hi:
+                memo[key] = False
+                return False
+            mod = mod_step[idx]
+            if mod > 1:
+                c0 = ((target // prefix_gcd[idx]) * mod_inv[idx]) % mod
+                lo += (c0 - lo) % mod
+                if lo > hi:
+                    memo[key] = False
+                    return False
+            for c in range(lo, hi + 1, mod):
+                res = can_repr(idx - 1, target - c * st)
+                if res is True:
+                    memo[key] = True
+                    return True
+                if res is None:
+                    return None
+            memo[key] = False
+            return False
+
+        for cm in range(step_m, q_lim + 1, step_m):
+            res = can_repr(m - 1, cm * st_m)
+            if res is True:
+                return True
+            if res is None:
+                return None
+    return False
+
+
+def _active_has_internal_overlap(active):
+    """Exact/conservative internal-overlap check on sorted positive ``(stride, size)`` dims."""
+    res = _exact_active_overlap_status(active)
+    return True if res is None else res
+
+
+def _has_internal_overlap(shape, strides):
+    if not shape:
+        return False
+    numel = 1
+    for s in shape:
+        numel *= s
+    if numel <= 1:
+        return False
+    active = []
+    for s, st in zip(shape, strides):
+        if s > 1:
+            if st == 0:
+                return True
+            active.append((abs(st), s))
+    if len(active) <= 1:
+        return False
+    active.sort(key=lambda item: item[0])
+    return _active_has_internal_overlap(active)
+
+
+def _byte_bounds(base_byte, shape, strides, elem_size):
+    lo = base_byte
+    hi = base_byte
+    for s, st in zip(shape, strides):
+        if s > 1:
+            delta = (s - 1) * st * elem_size
+            if delta >= 0:
+                hi += delta
+            else:
+                lo += delta
+    return lo, hi + elem_size
+
+
+def _strided_spans_proven_disjoint(d_base, d_shape, d_strides, d_elem,
+                                   s_base, s_shape, s_strides, s_elem):
+    """Return True when modular stride partitioning proves two views are disjoint."""
+    import math as _math
+
+    d_terms = [(abs(st) * d_elem, st * d_elem, s) for s, st in zip(d_shape, d_strides) if s > 1 and st != 0]
+    s_terms = [(abs(st) * s_elem, st * s_elem, s) for s, st in zip(s_shape, s_strides) if s > 1 and st != 0]
+    all_abs = sorted({t[0] for t in d_terms} | {t[0] for t in s_terms})
+    # Test every outer stride threshold: dims with |byte_stride| >= threshold
+    # shift offsets by multiples of their GCD G, while inner dims (< threshold)
+    # span a contiguous interval. If the two inner intervals never intersect
+    # modulo G, the two views cannot share any byte.
+    for threshold in all_abs:
+        g = 0
+        for ab, _, _ in d_terms:
+            if ab >= threshold:
+                g = _math.gcd(g, ab)
+        for ab, _, _ in s_terms:
+            if ab >= threshold:
+                g = _math.gcd(g, ab)
+        if g <= 0:
+            continue
+        d_lo = d_hi = d_base
+        for ab, bst, s in d_terms:
+            if ab < threshold:
+                delta = (s - 1) * bst
+                if delta >= 0:
+                    d_hi += delta
+                else:
+                    d_lo += delta
+        d_hi += d_elem
+        s_lo = s_hi = s_base
+        for ab, bst, s in s_terms:
+            if ab < threshold:
+                delta = (s - 1) * bst
+                if delta >= 0:
+                    s_hi += delta
+                else:
+                    s_lo += delta
+        s_hi += s_elem
+        d_w = d_hi - d_lo
+        s_w = s_hi - s_lo
+        if d_w + s_w <= g:
+            r = (d_lo - s_lo) % g
+            if r >= s_w and (r + d_w) <= g:
+                return True
+    return False
+
+
+def _egcd(a, b):
+    old_r, r = a, b
+    old_s, s = 1, 0
+    old_t, t = 0, 1
+    while r:
+        q = old_r // r
+        old_r, r = r, old_r - q * r
+        old_s, s = s, old_s - q * s
+        old_t, t = t, old_t - q * t
+    return old_r, old_s, old_t
+
+
+def _1d_linear_disjoint(d0, sd, nd, d_elem, s0, ss, ns, s_elem):
+    """Exact disjointness check for two 1-D positive-stride byte arithmetic progressions."""
+    g, x0, y0 = _egcd(sd, ss)
+    # Byte intervals [d0 + i*sd, d0 + i*sd + d_elem) and [s0 + j*ss, s0 + j*ss + s_elem)
+    # overlap iff d0 + i*sd < s0 + j*ss + s_elem and s0 + j*ss < d0 + i*sd + d_elem,
+    # i.e. s0 - d0 - d_elem < i*sd - j*ss < s0 - d0 + s_elem.
+    lo_rhs = s0 - d0 - d_elem + 1
+    hi_rhs = s0 - d0 + s_elem - 1
+    first_rhs = ((lo_rhs + g - 1) // g) * g
+    if first_rhs > hi_rhs:
+        return True
+    step_i = ss // g
+    step_j = sd // g
+    for rhs in range(first_rhs, hi_rhs + 1, g):
+        k = rhs // g
+        i0 = x0 * k
+        j0 = -y0 * k
+        t_lo_i = (-i0 + step_i - 1) // step_i
+        t_hi_i = (nd - 1 - i0) // step_i
+        t_lo_j = (-j0 + step_j - 1) // step_j
+        t_hi_j = (ns - 1 - j0) // step_j
+        if max(t_lo_i, t_lo_j) <= min(t_hi_i, t_hi_j):
+            return False
+    return True
+
+
+def _collect_clipped_byte_offsets(base, active, elem, clip_lo, clip_hi, limit):
+    """Enumerate byte start offsets intersecting ``[clip_lo, clip_hi)``, or ``None`` if > limit."""
+    min_start = clip_lo - elem + 1
+    max_start = clip_hi - 1
+    if not active:
+        return [base] if min_start <= base <= max_start else []
+    n = len(active)
+    suffix_span = [0] * (n + 1)
+    for k in range(n - 1, -1, -1):
+        suffix_span[k] = suffix_span[k + 1] + (active[k][1] - 1) * active[k][0]
+    out = []
+
+    def dfs(idx, cur):
+        if cur > max_start or cur + suffix_span[idx] < min_start:
+            return True
+        if idx == n:
+            if len(out) >= limit:
+                return False
+            out.append(cur)
+            return True
+        st, sz = active[idx]
+        rem = suffix_span[idx + 1]
+        i_lo = max(0, (min_start - cur - rem + st - 1) // st)
+        i_hi = min(sz - 1, (max_start - cur) // st)
+        for i in range(i_lo, i_hi + 1):
+            if not dfs(idx + 1, cur + i * st):
+                return False
+        return True
+
+    return out if dfs(0, base) else None
+
+
+def _strided_spans_proven_disjoint_exact(d_base, d_shape, d_strides, d_elem,
+                                         s_base, s_shape, s_strides, s_elem,
+                                         d_lo, d_hi, s_lo, s_hi):
+    """Exact disjointness for 1-D views (O(log stride)) and bounded multi-D views."""
+    d0 = d_base
+    d_act = []
+    for s, st in zip(d_shape, d_strides):
+        if s > 1 and st != 0:
+            bst = st * d_elem
+            if bst < 0:
+                d0 += (s - 1) * bst
+                bst = -bst
+            d_act.append((bst, s))
+    s0 = s_base
+    s_act = []
+    for s, st in zip(s_shape, s_strides):
+        if s > 1 and st != 0:
+            bst = st * s_elem
+            if bst < 0:
+                s0 += (s - 1) * bst
+                bst = -bst
+            s_act.append((bst, s))
+
+    if len(d_act) <= 1 and len(s_act) <= 1:
+        if not d_act and not s_act:
+            return (d0 + d_elem <= s0) or (s0 + s_elem <= d0)
+        if not d_act:
+            ss, ns = s_act[0]
+            j_lo = max(0, (d0 - s_elem - s0) // ss + 1)
+            j_hi = min(ns - 1, (d0 + d_elem - 1 - s0) // ss)
+            return j_lo > j_hi
+        if not s_act:
+            sd, nd = d_act[0]
+            i_lo = max(0, (s0 - d_elem - d0) // sd + 1)
+            i_hi = min(nd - 1, (s0 + s_elem - 1 - d0) // sd)
+            return i_lo > i_hi
+        return _1d_linear_disjoint(
+            d0, d_act[0][0], d_act[0][1], d_elem,
+            s0, s_act[0][0], s_act[0][1], s_elem,
+        )
+
+    clip_lo = max(d_lo, s_lo)
+    clip_hi = min(d_hi, s_hi)
+    d_act.sort(key=lambda item: item[0], reverse=True)
+    s_act.sort(key=lambda item: item[0], reverse=True)
+    d_offs = _collect_clipped_byte_offsets(d0, d_act, d_elem, clip_lo, clip_hi, 16384)
+    if d_offs is None:
+        return False
+    if not d_offs:
+        return True
+    s_offs = _collect_clipped_byte_offsets(s0, s_act, s_elem, clip_lo, clip_hi, 16384)
+    if s_offs is None:
+        return False
+    if not s_offs:
+        return True
+    if d_elem == s_elem and ((d0 - s0) % d_elem) == 0 and all(
+        (bst % d_elem) == 0 for bst, _ in d_act
+    ) and all((bst % s_elem) == 0 for bst, _ in s_act):
+        return set(d_offs).isdisjoint(s_offs)
+    d_offs.sort()
+    s_offs.sort()
+    i = j = 0
+    nd, ns = len(d_offs), len(s_offs)
+    while i < nd and j < ns:
+        da = d_offs[i]
+        sa = s_offs[j]
+        if da + d_elem <= sa:
+            i += 1
+        elif sa + s_elem <= da:
+            j += 1
+        else:
+            return False
+    return True
+
+
+def _check_elementwise_overlap(dst, src, op_name):
+    """Reject internal destination overlap and partial input/output overlap."""
+    ctx = _misc_context()
+    jt = ctx.native_backend
+    if not isinstance(dst, jt.Var) or getattr(dst, "_is_meta", False):
+        return
+    dst_shape = tuple(int(s) for s in dst.shape)
+    dst_numel = 1
+    for s in dst_shape:
+        dst_numel *= s
+    strides_fn = getattr(dst, "stride", None)
+    if callable(strides_fn):
+        dst_strides = tuple(int(s) for s in strides_fn())
+    else:
+        strides_fn = getattr(dst, "_storage_strides", None)
+        dst_strides = tuple(int(s) for s in strides_fn()) if callable(strides_fn) else None
+    if dst_strides is not None and len(dst_strides) == len(dst_shape):
+        if _has_internal_overlap(dst_shape, dst_strides):
+            raise RuntimeError(
+                f"{op_name}(): unsupported operation: more than one element of the "
+                "written-to tensor refers to a single memory location. "
+                "Please clone() the tensor before performing the operation."
+            )
+    if not isinstance(src, jt.Var) or dst_numel == 0:
+        return
+    src_shape = tuple(int(s) for s in src.shape)
+    src_numel = 1
+    for s in src_shape:
+        src_numel *= s
+    if src_numel == 0:
+        return
+    src_strides_fn = getattr(src, "stride", None)
+    if callable(src_strides_fn):
+        src_strides = tuple(int(s) for s in src_strides_fn())
+    else:
+        src_strides_fn = getattr(src, "_storage_strides", None)
+        src_strides = tuple(int(s) for s in src_strides_fn()) if callable(src_strides_fn) else None
+    if (dst_strides is None or src_strides is None
+            or len(dst_strides) != len(dst_shape) or len(src_strides) != len(src_shape)):
+        return
+    dst_elem = int(dst.element_size())
+    src_elem = int(src.element_size())
+    dst_root = _storage_root_tensor(dst)
+    src_root = _storage_root_tensor(src)
+    same_root = dst_root is src_root
+    if same_root:
+        dst_off_fn = getattr(dst, "_storage_offset", None)
+        src_off_fn = getattr(src, "_storage_offset", None)
+        if not (callable(dst_off_fn) and callable(src_off_fn)):
+            return
+        d_base = int(dst_off_fn()) * dst_elem
+        s_base = int(src_off_fn()) * src_elem
+    else:
+        if getattr(src, "_is_meta", False):
+            return
+        d_ptr = getattr(dst, "_mem_ptr_now", 0) or 0
+        s_ptr = getattr(src, "_mem_ptr_now", 0) or 0
+        if not d_ptr or not s_ptr:
+            return
+        d_base = int(d_ptr)
+        s_base = int(s_ptr)
+    d_lo, d_hi = _byte_bounds(d_base, dst_shape, dst_strides, dst_elem)
+    s_lo, s_hi = _byte_bounds(s_base, src_shape, src_strides, src_elem)
+    if d_lo < s_hi and s_lo < d_hi:
+        if _strided_spans_proven_disjoint(
+            d_base, dst_shape, dst_strides, dst_elem,
+            s_base, src_shape, src_strides, src_elem,
+        ) or _strided_spans_proven_disjoint_exact(
+            d_base, dst_shape, dst_strides, dst_elem,
+            s_base, src_shape, src_strides, src_elem,
+            d_lo, d_hi, s_lo, s_hi,
+        ):
+            return
+        exact_alias = (
+            dst_elem == src_elem
+            and d_base == s_base
+            and dst_shape == src_shape
+            and tuple(st for s, st in zip(dst_shape, dst_strides) if s > 1)
+            == tuple(st for s, st in zip(src_shape, src_strides) if s > 1)
+        )
+        if not exact_alias:
+            raise RuntimeError(
+                f"{op_name}(): unsupported operation: some elements of the input tensor "
+                "and the written-to tensor refer to a single memory location. "
+                "Please clone() the tensor before performing the operation."
+            )
+
+
 def _write_tensor_out(out, result, op_name, inputs=()):
     """Validate and write a tensor result into an ``out=`` buffer with Torch rules."""
     ctx = _misc_context()

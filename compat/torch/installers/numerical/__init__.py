@@ -1651,11 +1651,17 @@ def install(ctx):
         sparse_namespace = native_module_facade(_jt_sparse, "torch.sparse")
     ctx.registry.publish("torch.sparse", sparse_namespace)
     g.sparse = sparse_namespace
-    from .sparse import SparseDoubleTensor, SparseFloatTensor, SparseHalfTensor
+    from .sparse import (
+        SparseDoubleTensor,
+        SparseFloatTensor,
+        SparseHalfTensor,
+        check_sparse_tensor_invariants,
+    )
     sparse_namespace.mm = sparse_mm
     sparse_namespace.HalfTensor = SparseHalfTensor
     sparse_namespace.FloatTensor = SparseFloatTensor
     sparse_namespace.DoubleTensor = SparseDoubleTensor
+    sparse_namespace.check_sparse_tensor_invariants = check_sparse_tensor_invariants
     if not hasattr(sparse_namespace, "sum"):
         sparse_namespace.sum = _sparse_sum
     # torch.sparse._triton_ops_meta: Triton BSR autotuning metadata. This layer
@@ -1714,6 +1720,8 @@ def install(ctx):
         Fidelity.APPROXIMATE, "Existing dense-backed sparse reduction fallback")
     register_api_bindings(sparse_namespace, "torch.sparse", ("mm",),
         Fidelity.APPROXIMATE, "Native multiplication of scalar COO and dense 2-D matrices")
+    register_api_bindings(sparse_namespace, "torch.sparse", ("check_sparse_tensor_invariants",),
+        Fidelity.APPROXIMATE, "Process-global sparse COO/CSR invariant toggle and bounds validation")
 
 def install_parity(ctx):
     g = ctx.jittor_module

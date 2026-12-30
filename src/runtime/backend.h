@@ -64,8 +64,9 @@ struct BackendExecutionPolicy {
     // Releasing a raw segment back to the backend forces a full device
     // synchronize (ACL's `aclrtFree` does not wait for queued kernels, so
     // its raw free drains the device first). Speculative pool trimming on
-    // growth would stall the pipeline on every freed segment; only OOM
-    // retries and explicit `gc()` return cached segments when set.
+    // growth would stall the pipeline on every freed segment. Allow
+    // pressure-driven reclamation for driver allocations, but skip the
+    // speculative high-water trim when this is set.
     bool raw_free_is_synchronous = false;
     // True when `BackendStreamKind::Compute` resolves to a per-thread stream
     // (such as CUDA's `cudaStreamPerThread`) that requires explicit event
