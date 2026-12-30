@@ -326,5 +326,43 @@ def test_missing_hip_build_metadata_is_not_fabricated_or_swallowed(monkeypatch):
         bindings._install_version(target, ModuleRegistry(target, modules={}))
 
 
+
+
+def test_dual_bound_foreign_version_module_rejected_and_tx_rollback(monkeypatch):
+    from jittor.compat.torch.context import ModuleRegistry
+    from jittor.compat.torch.installers.cuda import bindings
+    from jittor.compat.transaction import InstallTransaction
+
+    target = ModuleType("dual_foreign_target")
+    foreign = ModuleType("torch.torch_version")
+    foreign.sentinel = "keep-me"
+    target.torch_version = foreign
+    previous = vars(foreign).copy()
+    registry = ModuleRegistry(target, modules={"torch.torch_version": foreign})
+    with pytest.raises(RuntimeError, match="torch.torch_version"):
+        bindings._install_version(target, registry)
+    assert vars(foreign) == previous
+    assert target.torch_version is foreign
+    assert not registry.owns("torch.torch_version")
+
+    t2 = ModuleType("tx_version_target")
+    reg2 = ModuleRegistry(t2, modules={})
+    compiler = SimpleNamespace(nvcc_version=(12, 2), build_config=None)
+    monkeypatch.setattr(bindings, "jt", SimpleNamespace(compiler=compiler))
+    bindings._install_version(t2, reg2)
+    assert t2.version.cuda == "12.2"
+
+    compiler.nvcc_version = (12, 9)
+    tx = InstallTransaction("test-version-rollback")
+    tx.acquire()
+    try:
+        bindings._install_version(t2, reg2)
+        assert t2.version.cuda == "12.9"
+        tx.rollback()
+    finally:
+        tx.release()
+    assert t2.version.cuda == "12.2"
+
+
 if __name__ == "__main__":
     unittest.main()

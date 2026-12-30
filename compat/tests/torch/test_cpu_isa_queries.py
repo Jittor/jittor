@@ -55,3 +55,23 @@ def test_cpu_stream_is_local_and_restored_on_error():
             raise ValueError("leave")
     assert cpu.current_stream() is initial
     assert cpu.Event().query()
+
+
+def test_cpu_stream_context_reuse_across_interleaved_contexts():
+    import contextvars
+
+    base_stream = torch.cpu.current_stream()
+    s1 = torch.cpu.Stream()
+    ctx_mgr = torch.cpu.stream(s1)
+    ctx_a = contextvars.copy_context()
+    ctx_b = contextvars.copy_context()
+
+    ctx_a.run(ctx_mgr.__enter__)
+    assert ctx_a.run(torch.cpu.current_stream) is s1
+    ctx_b.run(ctx_mgr.__enter__)
+    assert ctx_b.run(torch.cpu.current_stream) is s1
+    ctx_a.run(ctx_mgr.__exit__, None, None, None)
+    assert ctx_a.run(torch.cpu.current_stream) is base_stream
+    assert ctx_b.run(torch.cpu.current_stream) is s1
+    ctx_b.run(ctx_mgr.__exit__, None, None, None)
+    assert ctx_b.run(torch.cpu.current_stream) is base_stream

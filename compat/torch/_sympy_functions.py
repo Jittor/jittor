@@ -25,6 +25,14 @@ def _integers(*values):
     return sympy is None or all(value.is_Integer for value in values)
 
 
+def _is_zero_val(value):
+    return bool(value == 0 or getattr(value, "is_zero", False))
+
+
+def _zero_int():
+    return sympy.Integer(0) if sympy is not None else 0
+
+
 class FloorDiv(_IntegerFunction):
     """Keep symbolic operands intact so shape consumers can recover a shard."""
 
@@ -40,12 +48,30 @@ class FloorDiv(_IntegerFunction):
 
     @classmethod
     def eval(cls, base, divisor):
-        if divisor == 0:
+        if _is_zero_val(divisor):
             raise ZeroDivisionError("division by zero")
         if _integers(base, divisor):
             return base // divisor
-        if divisor == 1 and base.is_integer:
+        if _is_zero_val(base):
+            return _zero_int()
+        if divisor == 1 and (sympy is None or base.is_integer):
             return base
+
+    def _eval_is_nonnegative(self):
+        base, divisor = self.args
+        if base.is_nonnegative and divisor.is_positive:
+            return True
+        if base.is_nonpositive and divisor.is_negative:
+            return True
+        return None
+
+    def _eval_is_negative(self):
+        base, divisor = self.args
+        if base.is_negative and divisor.is_positive:
+            return True
+        if base.is_positive and divisor.is_negative:
+            return True
+        return None
 
 
 class CleanDiv(FloorDiv):
@@ -57,10 +83,24 @@ class Mod(_IntegerFunction):
 
     @classmethod
     def eval(cls, base, divisor):
-        if divisor == 0:
+        if _is_zero_val(divisor):
             raise ZeroDivisionError("modulo by zero")
+        if getattr(base, "is_negative", False) or (isinstance(base, int) and base < 0):
+            raise ValueError(f"Mod requires non-negative dividend, got {base!r}")
+        if getattr(divisor, "is_nonpositive", False) or (isinstance(divisor, int) and divisor <= 0):
+            raise ValueError(f"Mod requires positive divisor, got {divisor!r}")
+        if _is_zero_val(base):
+            return _zero_int()
+        if divisor == 1 and (sympy is None or base.is_integer or base.is_nonnegative):
+            return _zero_int()
         if _integers(base, divisor):
             return base % divisor
+
+    def _eval_is_nonnegative(self):
+        base, divisor = self.args
+        if divisor.is_positive or base.is_nonnegative:
+            return True
+        return None
 
 
 class ModularIndexing(_IntegerFunction):
@@ -68,10 +108,17 @@ class ModularIndexing(_IntegerFunction):
 
     @classmethod
     def eval(cls, base, divisor, modulus):
-        if divisor == 0 or modulus == 0:
+        if _is_zero_val(divisor) or _is_zero_val(modulus):
             raise ZeroDivisionError("division or modulo by zero")
+        if modulus == 1 and (sympy is None or base.is_integer or base.is_nonnegative):
+            return _zero_int()
         if _integers(base, divisor, modulus):
             return (base // divisor) % modulus
+
+    def _eval_is_nonnegative(self):
+        if self.args[2].is_positive:
+            return True
+        return None
 
 
 class _ToInt(_IntegerFunction):

@@ -557,28 +557,46 @@ def _install_version(g, registry=None):
         except EXPECTED as exc:
             swallowed("torch.version.cuda", exc)
 
-    # Resolve build metadata and check ownership before touching the target.
-    # A retry must keep the modules referenced by existing imports and show().
+    # Resolve build metadata and require positive registry ownership before
+    # reusing any pre-existing module (rejecting foreign modules even when
+    # bound on both the target attribute and the registry module map).
     for attr in ("version", "torch_version", "__config__"):
-        current = registry.get("torch." + attr)
-        if current is not None and current is not vars(g).get(attr):
+        fq = "torch." + attr
+        current = registry.get(fq)
+        target_val = vars(g).get(attr)
+        if current is not None:
+            if not registry.owns(fq, current) or (target_val is not None and target_val is not current):
+                raise RuntimeError("torch.%s already belongs to a different target" % attr)
+        elif target_val is not None and not registry.owns(fq, target_val):
             raise RuntimeError("torch.%s already belongs to a different target" % attr)
-    g.__jittor_version__ = jittor_version
-    g.__torch_version__ = torch_api_version
+
+    from ....transaction import current_transaction, _MISSING
+
+    tx = current_transaction()
+
+    def _set_attr(obj, name, value):
+        d = vars(obj)
+        old = d.get(name, _MISSING)
+        setattr(obj, name, value)
+        if tx is not None:
+            tx.record(d, name, old, value)
+
+    _set_attr(g, "__jittor_version__", jittor_version)
+    _set_attr(g, "__torch_version__", torch_api_version)
     version = registry.ensure("torch.version")
-    version.__version__ = torch_api_version
-    version.jittor = jittor_version
-    version.cuda = cuda
-    version.hip = hip
-    version.xpu = None
-    version.git_version = "jittor"
-    g.version = version
+    _set_attr(version, "__version__", torch_api_version)
+    _set_attr(version, "jittor", jittor_version)
+    _set_attr(version, "cuda", cuda)
+    _set_attr(version, "hip", hip)
+    _set_attr(version, "xpu", None)
+    _set_attr(version, "git_version", "jittor")
+    _set_attr(g, "version", version)
     torch_version_mod = registry.ensure("torch.torch_version")
-    torch_version_mod.TorchVersion = TorchVersion
-    torch_version_mod.internal_version = torch_api_version
-    torch_version_mod.__version__ = TorchVersion(torch_api_version)
-    torch_version_mod.__all__ = ("TorchVersion",)
-    g.torch_version = torch_version_mod
+    _set_attr(torch_version_mod, "TorchVersion", TorchVersion)
+    _set_attr(torch_version_mod, "internal_version", torch_api_version)
+    _set_attr(torch_version_mod, "__version__", TorchVersion(torch_api_version))
+    _set_attr(torch_version_mod, "__all__", ("TorchVersion",))
+    _set_attr(g, "torch_version", torch_version_mod)
     register_fidelity("torch.torch_version.TorchVersion", TorchVersion, Fidelity.APPROXIMATE,
                       "PEP 440 comparisons with string fallback and unchanged version text.")
     # Configuration queries describe the actual Jittor build behind the
@@ -594,16 +612,17 @@ def _install_version(g, registry=None):
             return (f"Jittor {jittor_version} (Torch API {torch_api_version})\n"
                     f"  - {toolkit}\n"
                     "  - Torch native backend: USE_MKL=OFF")
-        build_info.show = _show_config
+        _set_attr(build_info, "show", _show_config)
     if not hasattr(build_info, "parallel_info"):
-        build_info.parallel_info = lambda: (
+        _set_attr(build_info, "parallel_info", lambda: (
             f"Jittor parallel backend (HIP {version.hip})" if version.hip
             else f"Jittor parallel backend (CUDA {version.cuda})" if version.cuda
             else "Jittor parallel backend (CPU)"
-        )
+        ))
     if not hasattr(build_info, "_cxx_flags"):
-        build_info._cxx_flags = lambda: ""
-    g.__config__ = registry.publish("torch.__config__", build_info)
+        _set_attr(build_info, "_cxx_flags", lambda: "")
+    published_cfg = registry.publish("torch.__config__", build_info)
+    _set_attr(g, "__config__", published_cfg)
 
 
 def _install_accelerator(g, registry=None):
@@ -695,15 +714,20 @@ class StreamContext(AbstractContextManager):
 
     def __init__(self, stream):
         self.stream = stream
-        self._tokens = []
+        self._tokens = ContextVar(f"torch.cpu.stream_tokens.{id(self)}", default=())
 
     def __enter__(self):
         if self.stream is not None:
-            self._tokens.append(_current_cpu_stream.set(self.stream))
+            token = _current_cpu_stream.set(self.stream)
+            self._tokens.set(self._tokens.get() + (token,))
 
     def __exit__(self, exc_type, exc_value, traceback):
         if self.stream is not None:
-            _current_cpu_stream.reset(self._tokens.pop())
+            tokens = self._tokens.get()
+            if not tokens:
+                raise RuntimeError("CPU StreamContext exited without entering in this context")
+            _current_cpu_stream.reset(tokens[-1])
+            self._tokens.set(tokens[:-1])
 
 
 def _cpu_is_available():

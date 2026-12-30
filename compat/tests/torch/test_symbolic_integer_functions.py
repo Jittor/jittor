@@ -38,3 +38,31 @@ def test_floor_div_preserves_symbol_and_factor_until_substitution():
     assert ModularIndexing(size, 2, 4).subs(size, 19) == 1
     with pytest.raises(ZeroDivisionError):
         FloorDiv(size, 0)
+
+
+def test_mod_and_floordiv_torch_symbolic_contracts():
+    from torch.utils._sympy.functions import FloorDiv, Mod, ModularIndexing
+
+    assert Mod(0, 5) == 0
+    assert Mod(17, 1) == 0
+    assert FloorDiv(0, 5) == 0
+    with pytest.raises(ValueError, match="non-negative"):
+        Mod(-7, 3)
+    with pytest.raises(ValueError, match="positive"):
+        Mod(7, -3)
+    with pytest.raises(ZeroDivisionError):
+        FloorDiv(1, 0.0)
+    with pytest.raises(ZeroDivisionError):
+        Mod(1, 0)
+
+    sympy = pytest.importorskip("sympy")
+    pos = sympy.Symbol("n", integer=True, positive=True)
+    assert Mod(pos, 1) == 0
+    assert Mod(pos, 4).is_nonnegative is True
+    assert FloorDiv(pos, 4).is_nonnegative is True
+    assert ModularIndexing(pos, 2, 1) == 0
+    assert ModularIndexing(pos, 2, 4).is_nonnegative is True
+    with pytest.raises(ZeroDivisionError):
+        FloorDiv(pos, sympy.Float(0))
+    with pytest.raises(ZeroDivisionError):
+        Mod(pos, sympy.Float(0))

@@ -147,5 +147,33 @@ class MethodDeclarations(unittest.TestCase):
         )
 
 
+
+    def test_ambiguous_multi_frontend_rejected_and_bind_namespace_isolates(self):
+        api = self.api
+        ns_a = MetadataNamespace(api)
+        ns_b = MetadataNamespace(api)
+        with patch.dict(globals(), {'torch': ns_a}), patch.dict(sys.modules, {'torch': ns_b}):
+            with self.assertRaisesRegex(RuntimeError, 'Ambiguous torch.jit namespace'):
+                class Ambiguous:
+                    @api._overload_method
+                    def step(self, x: int) -> int:
+                        pass
+
+        ov_a, get_a = api.bind_namespace(ns_a.jit)
+        ov_b, get_b = api.bind_namespace(ns_b.jit)
+        with patch.dict(globals(), {'torch': ns_b}), patch.dict(sys.modules, {'torch': ns_b}):
+            alias_dec = ov_a
+
+            class Isolated:
+                @alias_dec
+                def step(self, x: int) -> int:
+                    pass
+
+                def step(self, x):
+                    return x
+
+            self.assertEqual(len(get_a(Isolated.step, Isolated)), 1)
+            self.assertIsNone(get_b(Isolated.step, Isolated))
+
 if __name__ == '__main__':
     unittest.main()

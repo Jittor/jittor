@@ -101,13 +101,23 @@ class MethodOverloadRegistry:
 
 def _namespace(function):
     candidate = getattr(function, '__globals__', {}).get('torch')
-    namespaces = [getattr(candidate, 'jit', None), getattr(sys.modules.get('torch'), 'jit', None)]
-    for namespace in namespaces:
+    cand_jit = getattr(candidate, 'jit', None)
+    sys_jit = getattr(sys.modules.get('torch'), 'jit', None)
+    valid = []
+    for namespace in (cand_jit, sys_jit):
         if (
             namespace is not None
             and getattr(namespace, '_overload_method', None) is _overload_method
+            and all(namespace is not seen for seen in valid)
         ):
-            return namespace
+            valid.append(namespace)
+    if len(valid) > 1:
+        raise RuntimeError(
+            'Ambiguous torch.jit namespace ownership across multiple installed frontends; '
+            'use bind_namespace(torch.jit) for detached frontends'
+        )
+    if len(valid) == 1:
+        return valid[0]
     raise RuntimeError(
         'Method overload declaration is not bound to an installed Jittor torch.jit namespace'
     )
@@ -141,3 +151,28 @@ def _get_overloaded_methods(method, owner_class):
     if not hasattr(method, '__name__'):
         return None
     return _registry(_namespace(method)).get(method, owner_class)
+
+
+def bind_namespace(namespace):
+    """Return ``(_overload_method, _get_overloaded_methods)`` explicitly bound to ``namespace``."""
+    registry = _registry(namespace)
+
+    def _bound_overload_method(function):
+        _check_overload_body(function)
+        frame = inspect.currentframe()
+        try:
+            caller = frame.f_back
+            class_name, class_first_line = caller.f_code.co_name, caller.f_code.co_firstlineno
+        finally:
+            del frame
+        registry.add(function, class_name, class_first_line)
+        return function
+
+    def _bound_get_overloaded_methods(method, owner_class):
+        if not hasattr(method, '__name__'):
+            return None
+        return registry.get(method, owner_class)
+
+    _bound_overload_method.__name__ = '_overload_method'
+    _bound_get_overloaded_methods.__name__ = '_get_overloaded_methods'
+    return _bound_overload_method, _bound_get_overloaded_methods
