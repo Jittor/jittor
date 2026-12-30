@@ -103,3 +103,12 @@ def test_npu_scan_boolean_policy_and_std_zero_variance_grad():
             x_nan = torch.tensor([[1.0, float("nan"), 1.0, 1.0]], device="npu", dtype=dt, requires_grad=True)
             torch.std(x_nan, dim=1, correction=0).sum().backward()
             assert torch.all(torch.isnan(x_nan.grad)).item(), (dt, x_nan.grad)
+
+            for inf_val in (float("inf"), float("-inf")):
+                x_inf = torch.tensor([[1.0, inf_val]], device="npu", dtype=dt, requires_grad=True)
+                torch.std(x_inf, dim=1, correction=0).sum().backward()
+                assert torch.all(torch.isnan(x_inf.grad)).item(), (dt, inf_val, x_inf.grad)
+
+        from jittor.backends.acl.kernels.ops.cumsum_op import CumsumACL
+        with pytest.raises(NotImplementedError):
+            CumsumACL()(b, 0)

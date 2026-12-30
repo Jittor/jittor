@@ -13,7 +13,7 @@ def _median_reference(x, dim, keepdim):
     if dim is None:
         flat = x.reshape(-1)
         k = (flat.size - 1) // 2
-        values = np.sort(flat)[k:k + 1]
+        values = np.sort(flat)[k].reshape((1,) * x.ndim if keepdim else ())
         grad_indices = np.array([np.argsort(flat)[k]], dtype=np.int64)
         return values, grad_indices
 

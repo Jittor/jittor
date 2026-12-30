@@ -991,7 +991,8 @@ __global__ void bwd_warp_k(
                     ok = ok && is_safe_zero_or_normal(a);
                     if (has_next_hi) {
                         AccT next_m;
-                        ok = ok && mul_safe(m, m_hi, next_m);
+                        const bool product_ok = mul_safe(m, m_hi, next_m);
+                        ok = ok && product_ok;
                         m = next_m;
                     } else {
                         has_next = false;

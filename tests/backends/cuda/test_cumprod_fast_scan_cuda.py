@@ -417,7 +417,7 @@ class TestCumprodFastScanCuda(unittest.TestCase):
                 )
 
     def test_cumprod_short_row_fp64_avoids_tree_overflow_and_underflow(self):
-        from jittor.backends.cuda.kernels.misc.tensor_ops import _cumprod_cuda_fast
+        from jittor.backends.cuda.kernels.misc.tensor_ops import _CumprodCuda
 
         for width in (3, 31, 32, 33, 255, 256, 257):
             row_ovf = np.ones((1, width), dtype=np.float64)
@@ -438,12 +438,13 @@ class TestCumprodFastScanCuda(unittest.TestCase):
                             expected = np.concatenate(
                                 [np.ones((1, 1), dtype=np.float64), expected[:, :-1]], axis=-1
                             )
-                        x = jt.array(arr)
-                        got = _cumprod_cuda_fast(x, -1, exclusive=exclusive).numpy()
+                        x = jt.array(arr, dtype="float64")
+                        self.assertEqual(str(x.dtype), "float64")
+                        got = _CumprodCuda(1, width, 1, exclusive=exclusive)(x).numpy()
                         np.testing.assert_allclose(got, expected, rtol=0.0, atol=0.0)
 
     def test_cumprod_warp_backward_avoids_synthetic_inf_times_zero_nan(self):
-        from jittor.backends.cuda.kernels.misc.tensor_ops import _cumprod_cuda_fast
+        from jittor.backends.cuda.kernels.misc.tensor_ops import _CumprodCuda
 
         for width in (2, 3, 31, 32, 33, 255, 256):
             for exclusive in (False, True):
@@ -452,9 +453,10 @@ class TestCumprodFastScanCuda(unittest.TestCase):
                         arr = np.ones((1, width), dtype=np.float64)
                         arr[0, width - 1] = inf_val
                         grad_arr = np.ones((1, width), dtype=np.float64)
-                        x = jt.array(arr).start_grad()
-                        y = _cumprod_cuda_fast(x, -1, exclusive=exclusive)
-                        g = jt.array(grad_arr)
+                        x = jt.array(arr, dtype="float64").start_grad()
+                        self.assertEqual(str(x.dtype), "float64")
+                        y = _CumprodCuda(1, width, 1, exclusive=exclusive)(x)
+                        g = jt.array(grad_arr, dtype="float64")
                         dx = jt.grad((y * g).sum(), x).numpy()
                         if exclusive:
                             self.assertEqual(dx[0, width - 1], 0.0)
