@@ -47,8 +47,12 @@ struct PublicEvent {
     // timing implementation checks the actual stream the events recorded on.
     std::shared_ptr<PublicStream> recorded_on;
 };
+enum class Resource { Stream, Event };
 struct PublicStreams {
     std::recursive_mutex mutex;
+    // A finalizer on another thread must not take the executor or call ACL.
+    std::mutex release_mutex;
+    vector<std::pair<Resource, uint64>> pending_releases;
     const int pid = process_id();
     const std::thread::id thread = std::this_thread::get_id();
     uint64 next = 1;
@@ -127,12 +131,45 @@ void submit() {
     // OLD selection before a stream change; it does not wait for the device.
     sync_all(false);
 }
-void sweep(PublicStreams& state) {
+bool defer_release(Resource kind, uint64 token) {
+    auto* state = existing.load(std::memory_order_acquire);
+    USER_CHECK(state && state->pid == process_id())
+        << "Public NPU stream handles cannot be inherited across fork";
+    if (state->closed) return true;
+    if (state->thread == std::this_thread::get_id()) return false;
+    std::lock_guard<std::mutex> lock(state->release_mutex);
+    if (!state->closed) state->pending_releases.emplace_back(kind, token);
+    return true;
+}
+void drain_releases(PublicStreams& state) {
+    std::lock_guard<std::mutex> lock(state.release_mutex);
+    for (auto request : state.pending_releases) {
+        auto drop = [&](auto& resources) {
+            auto it = resources.find(request.second);
+            if (it != resources.end() && it->second->exposed) --it->second->exposed;
+        };
+        if (request.first == Resource::Stream) drop(state.streams);
+        else drop(state.events);
+    }
+    state.pending_releases.clear();
+}
+void sweep(PublicStreams& state, PublicStream* checked = nullptr, bool complete = false) {
+    drain_releases(state);
     const auto& ops = native_ops();
-    // A queued stream wait retains its actual event until that stream is done.
-    for (auto& item : state.streams)
-        if (!item.second->waits.empty() && ops.stream_query(item.second->native))
-            item.second->waits.clear();
+    // Foreign deleters may enter Python again. Run them after registry iteration.
+    vector<vector<Allocation>> retired;
+    auto retire = [&](PublicStream& value) {
+        value.waits.clear();
+        if (!value.retained.empty()) {
+            retired.emplace_back();
+            retired.back().swap(value.retained);
+        }
+    };
+    for (auto& item : state.streams) {
+        auto& value = *item.second;
+        if (value.waits.empty() && value.retained.empty()) continue;
+        if (&value == checked ? complete : ops.stream_query(value.native)) retire(value);
+    }
     for (auto it = state.events.begin(); it != state.events.end();) {
         auto& value = it->second;
         if (!value->exposed && value.use_count() == 1) {
@@ -147,6 +184,7 @@ void sweep(PublicStreams& state) {
         auto& value = it->second;
         if (value->owned && !value->exposed && value.use_count() == 1) {
             ops.stream_synchronize(value->native);
+            retire(*value);
             ops.stream_destroy(value->native);
             it = state.streams.erase(it);
         } else ++it;
@@ -189,8 +227,7 @@ void public_stream_retain(uint64 token) {
     ++stream(state, token)->exposed;
 }
 void public_stream_release(uint64 token) {
-    auto* ptr = existing.load(std::memory_order_acquire);
-    if (ptr && ptr->closed && ptr->pid == process_id()) return;
+    if (defer_release(Resource::Stream, token)) return;
     ExecutorEntryScope entry;
     auto& state = owner(); std::lock_guard<std::recursive_mutex> lock(state.mutex);
     auto value = stream(state, token);
@@ -223,8 +260,9 @@ void public_stream_select(uint64 token) {
             ops.event_record(fence, previous->native);
             ops.stream_wait_event(next->native, fence);
             apply(previous->native, next->native, next->owned);
+            // The wait orders device work but does not establish host-visible
+            // completion. Keep previous's allocation leases until a query or sync.
             selected = next;
-            previous->retained.clear();
         }
         // Only an entry that captured a device may restore one. ACL leaves
         // the caller-device hooks empty, so preserve its negative sentinel.
@@ -239,15 +277,14 @@ bool public_stream_query(uint64 token) {
     auto& state = owner(); std::lock_guard<std::recursive_mutex> lock(state.mutex);
     auto value = stream(state, token); submit();
     const bool complete = native_ops().stream_query(value->native);
-    if (complete) { value->waits.clear(); value->retained.clear(); }
-    sweep(state); return complete;
+    sweep(state, value.get(), complete); return complete;
 }
 void public_stream_synchronize(uint64 token) {
     profile(); ExecutorEntryScope entry;
     auto& state = owner(); std::lock_guard<std::recursive_mutex> lock(state.mutex);
     auto value = stream(state, token); submit();
     { DeviceWaitScope wait; native_ops().stream_synchronize(value->native); }
-    value->waits.clear(); value->retained.clear(); sweep(state);
+    sweep(state, value.get(), true);
 }
 uint64 public_event_create(bool timing) {
     profile(); auto& state = owner(); std::lock_guard<std::recursive_mutex> lock(state.mutex);
@@ -266,8 +303,7 @@ void public_event_retain(uint64 token) {
     ++event(state, token)->exposed;
 }
 void public_event_release(uint64 token) {
-    auto* ptr = existing.load(std::memory_order_acquire);
-    if (ptr && ptr->closed && ptr->pid == process_id()) return;
+    if (defer_release(Resource::Event, token)) return;
     ExecutorEntryScope entry;
     auto& state = owner(); std::lock_guard<std::recursive_mutex> lock(state.mutex);
     auto value = event(state, token);
@@ -281,9 +317,15 @@ void public_event_record(uint64 event_id, uint64 stream_id) {
     USER_CHECK(!value->native.handle || value->native.device.index == target->native.device.index)
         << "An NPU event can only be recorded on its owning device";
     submit();
-    if (!value->native.handle)
-        value->native = backend_event(target->native.device, value->timing);
-    native_ops().event_record(value->native, target->native);
+    const auto& ops = native_ops();
+    if (value->native.handle) {
+        ops.event_record(value->native, target->native);
+    } else {
+        auto pending = backend_event(target->native.device, value->timing);
+        try { ops.event_record(pending, target->native); }
+        catch (...) { ops.event_destroy(pending); throw; }
+        value->native = pending;
+    }
     value->recorded_on = target;
 }
 void public_event_wait(uint64 event_id, uint64 stream_id) {
@@ -339,8 +381,8 @@ void public_stream_record_tensor(VarHolder* holder, uint64 stream_id) {
         && value->allocator->device() == target->native.device.index)
         << "record_stream tensor and stream must share an NPU device";
     if (value->mem_ptr) {
-        // Borrow precisely the allocation tuple, never a mutable Var. This
-        // lease is retired after a successful handoff or explicit completion.
+        // Borrow precisely the allocation tuple, never a mutable Var. Only
+        // actual completion of work on this stream retires its leases.
         target->retained.reserve(target->retained.size() + 1);
         USER_CHECK(value->allocator->share_with(value->size, value->allocation))
             << "NPU record_stream requires a shareable tensor allocation";
@@ -361,13 +403,9 @@ void check_public_stream_access() {
 void public_stream_reap_completed() {
     auto* state = existing.load(std::memory_order_acquire);
     if (!state || state->pid != process_id() || state->closed) return;
+    if (state->thread != std::this_thread::get_id()) return;
     ExecutorEntryScope entry;
     std::lock_guard<std::recursive_mutex> lock(state->mutex);
-    for (auto& item : state->streams) {
-        auto& value = item.second;
-        if (!value->retained.empty() && native_ops().stream_query(value->native))
-            value->retained.clear();
-    }
     sweep(*state);
 }
 
@@ -378,6 +416,7 @@ void public_stream_shutdown() {
     // native events and streams after its cached workspaces and coefficients.
     std::lock_guard<std::recursive_mutex> lock(state->mutex);
     state->closed = true;
+    drain_releases(*state);
     for (auto& item : state->streams) item.second->waits.clear();
     state->events.clear();
     state->handoffs.clear();

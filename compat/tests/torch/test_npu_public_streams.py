@@ -169,3 +169,19 @@ def test_stream_owner_thread_rejection_keeps_parent_usable(stream_profile):
         with pytest.raises(RuntimeError, match="one calling thread"):
             pool.submit(jt.core._public_stream_info, stream._token).result(timeout=5)
     assert stream.query()
+
+
+def test_worker_finalization_is_retired_by_owner(stream_profile):
+    from concurrent.futures import ThreadPoolExecutor
+
+    refs = [torch.npu.Stream()]
+    refs.append(refs[0].record_event())
+    stream_id, event_id = (value._token for value in refs)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(refs.clear).result(timeout=5)
+        pool.submit(gc.collect).result(timeout=5)
+    torch.npu.synchronize()
+    with pytest.raises(RuntimeError, match="released"):
+        jt.core._public_event_info(event_id)
+    with pytest.raises(RuntimeError, match="released"):
+        jt.core._public_stream_info(stream_id)
