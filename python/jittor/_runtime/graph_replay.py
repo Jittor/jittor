@@ -147,6 +147,25 @@ _NONDETERMINISTIC_OPS = ("random", "curand_random", "hiprand_random")
 
 
 _capture_state = threading.local()
+
+
+def _push_trace_mask_terms():
+    stack = getattr(_capture_state, "mask_terms_stack", None)
+    if stack is None:
+        stack = []
+        _capture_state.mask_terms_stack = stack
+    stack.append({})
+
+
+def _pop_trace_mask_terms():
+    stack = getattr(_capture_state, "mask_terms_stack", None)
+    if stack:
+        stack.pop()
+
+
+def _current_trace_mask_terms():
+    stack = getattr(_capture_state, "mask_terms_stack", None)
+    return stack[-1] if stack else None
 _module_regions = ContextVar("module regions", default=None)
 _live_replays = weakref.WeakSet()
 _runtime_exiting = False
@@ -1065,6 +1084,7 @@ class GraphReplay:
         if rank_before > 4:
             jt.flags.auto_compile_shapes_rank = 4
         readbacks = _core._host_readback_count()
+        _push_trace_mask_terms()
         _TRACING[0] += 1
         try:
             with _capture_barriers() as barriers, _no_auto(), jt.no_grad():
@@ -1126,6 +1146,7 @@ class GraphReplay:
                 return None
         finally:
             _TRACING[0] -= 1
+            _pop_trace_mask_terms()
             jt.flags.auto_compile_shapes_rank = rank_before
             jt.flags.async_flush_ops = async_flush_before
             jt.flags.auto_flush_ops = flush_before

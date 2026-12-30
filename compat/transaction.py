@@ -29,6 +29,19 @@ def _clear_resolution_caches():
     clear()
 
 
+class _ReleasedInterrupt(BaseException):
+    """Sentinel separating already-unlocked BaseExceptions from pre-setup interrupts."""
+    __slots__ = ("exc",)
+
+    def __init__(self, exc):
+        self.exc = exc
+
+
+def _call_locked(lock, fn, *args, **kwargs):
+    with lock:
+        return fn(*args, **kwargs)
+
+
 class InstallTransaction:
     """Record reversible mutations and publish them atomically under a process lock."""
     _lock = threading.RLock()
@@ -153,20 +166,93 @@ class InstallTransaction:
         modules[name] = module
         self.record(modules, name, old, module)
 
+    def _pop_from_stack(self, min_depth=0):
+        stack = getattr(_ACTIVE_TRANSACTIONS, "stack", None)
+        if stack is not None:
+            for index in range(len(stack) - 1, min_depth - 1, -1):
+                if stack[index] is self:
+                    stack.pop(index)
+                    break
+
     def acquire(self):
-        self._lock.acquire()
+        locked = []
+        depth = 0
+        try:
+            locked.append(self._lock.acquire())
+            stack = getattr(_ACTIVE_TRANSACTIONS, "stack", None)
+            if stack is None:
+                stack = _ACTIVE_TRANSACTIONS.stack = []
+            depth = len(stack)
+            stack.append(self)
+            return self
+        except BaseException:
+            try:
+                self._pop_from_stack(depth)
+            finally:
+                if locked and locked[0]:
+                    locked.clear()
+                    self._lock.release()
+            raise
+
+    def _release_once(self, unlocked):
+        try:
+            self._pop_from_stack()
+        finally:
+            if not unlocked:
+                unlocked.append(self._lock.release())
+
+    def _release_guarded(self, unlocked):
+        try:
+            self._release_once(unlocked)
+        except BaseException as exc:
+            self._pop_from_stack()
+            if not unlocked:
+                unlocked.append(self._lock.release())
+            raise _ReleasedInterrupt(exc) from None
+
+    def release(self):
+        try:
+            self._release_guarded([])
+        except _ReleasedInterrupt as wrapped:
+            raise wrapped.exc from None
+        except BaseException:
+            self._pop_from_stack()
+            self._lock.release()
+            raise
+
+    def _active_body(self):
         stack = getattr(_ACTIVE_TRANSACTIONS, "stack", None)
         if stack is None:
             stack = _ACTIVE_TRANSACTIONS.stack = []
-        stack.append(self)
+        depth = len(stack)
+        try:
+            try:
+                stack.append(self)
+                yield self
+            finally:
+                self._pop_from_stack(depth)
+        except BaseException:
+            self._pop_from_stack(depth)
+            raise
 
-    def release(self):
-        stack = getattr(_ACTIVE_TRANSACTIONS, "stack", [])
-        for index in range(len(stack)-1, -1, -1):
-            if stack[index] is self:
-                stack.pop(index)
-                break
-        self._lock.release()
+    def _active_gen(self):
+        locked = []
+        unlocked = []
+        try:
+            try:
+                locked.append(self._lock.acquire())
+                yield from self._active_body()
+            finally:
+                if locked and locked[0] and not unlocked:
+                    unlocked.append(self._lock.release())
+        except BaseException:
+            if locked and locked[0] and not unlocked:
+                unlocked.append(self._lock.release())
+            raise
+
+    @contextmanager
+    def active(self):
+        yield from self._active_gen()
 
     def rollback(self):
         if self.state == "committed":
@@ -268,20 +354,23 @@ class RuntimeHook(InstallTransaction):
             return
         super().rollback()
         self._entries.clear()
-        hooks = _RUNTIME_HOOKS.get(self.owner)
-        if hooks is not None:
-            hooks[:] = [hook for hook in hooks if hook is not self]
-            if not hooks:
-                _RUNTIME_HOOKS.pop(self.owner, None)
+        with self._lock:
+            hooks = _RUNTIME_HOOKS.get(self.owner)
+            if hooks is not None:
+                hooks[:] = [hook for hook in hooks if hook is not self]
+                if not hooks:
+                    _RUNTIME_HOOKS.pop(self.owner, None)
 
     def mutate_attr(self, target, name, value):
         if callable(getattr(type(target), "_binding_state", None)):
             return super().mutate_attr(target, name, value)
-        namespace = vars(target)
-        old = namespace.get(name, _MISSING)
+        use_dict = hasattr(target, "__dict__")
+        old = vars(target).get(name, _MISSING) if use_dict else getattr(target, name, _MISSING)
         expected = [old]
+
         def undo():
-            if vars(target).get(name, _MISSING) is not expected[0]:
+            cur = vars(target).get(name, _MISSING) if use_dict else getattr(target, name, _MISSING)
+            if cur is not expected[0]:
                 raise TransactionConflict("runtime hook lost attribute %r" % name)
             if expected[0] is old:
                 return
@@ -289,11 +378,12 @@ class RuntimeHook(InstallTransaction):
                 delattr(target, name)
             else:
                 setattr(target, name, old)
+
         self.record(target, name, old, value, undo=undo)
         try:
             setattr(target, name, value)
         finally:
-            expected[0] = vars(target).get(name, _MISSING)
+            expected[0] = vars(target).get(name, _MISSING) if use_dict else getattr(target, name, _MISSING)
 
     def replace_module(self, modules, name, value, expected=_NO_REPLACEMENT):
         # expected is supplied explicitly by callers replacing an existing slot.
@@ -316,36 +406,35 @@ def runtime_hook(owner, parent_transaction=None):
     """Record one atomic runtime activation, preserving foreign writes on undo."""
     inherited = current_transaction()
     transaction = RuntimeHook(owner)
-    transaction.acquire()
-    previous = getattr(_HOOK_LOCAL, "transaction", None)
-    parent = previous if previous is not None else parent_transaction
-    if parent is None:
-        parent = inherited
-    _HOOK_LOCAL.transaction = transaction
-    try:
-        if parent is not None and parent.state != "open":
-            raise RuntimeError("runtime hook parent must be open")
-        yield transaction
-    except BaseException:
-        if transaction.state not in ("rolled_back", "failed"):
-            transaction.rollback()
-        raise
-    else:
+    with transaction.active():
+        previous = getattr(_HOOK_LOCAL, "transaction", None)
+        parent = previous if previous is not None else parent_transaction
+        if parent is None:
+            parent = inherited
+        _HOOK_LOCAL.transaction = transaction
         try:
-            if transaction.state == "rolled_back":
-                return
-            if transaction._entries and parent is not None:
-                parent.record_undo(transaction.rollback)
-                parent._covered_slots.update(transaction._covered_slots)
-            transaction.commit()
-            if transaction._entries:
-                _RUNTIME_HOOKS.setdefault(owner, []).append(transaction)
+            if parent is not None and parent.state != "open":
+                raise RuntimeError("runtime hook parent must be open")
+            yield transaction
         except BaseException:
-            transaction.rollback()
+            if transaction.state not in ("rolled_back", "failed"):
+                transaction.rollback()
             raise
-    finally:
-        _HOOK_LOCAL.transaction = previous
-        transaction.release()
+        else:
+            try:
+                if transaction.state == "rolled_back":
+                    return
+                if transaction._entries and parent is not None:
+                    parent.record_undo(transaction.rollback)
+                    parent._covered_slots.update(transaction._covered_slots)
+                transaction.commit()
+                if transaction._entries:
+                    _RUNTIME_HOOKS.setdefault(owner, []).append(transaction)
+            except BaseException:
+                transaction.rollback()
+                raise
+        finally:
+            _HOOK_LOCAL.transaction = previous
 
 
 def owned_runtime_hook(owner):

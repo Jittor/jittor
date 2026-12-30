@@ -631,7 +631,7 @@ EXTERN_LIB void cuda_fast_memcpy_d2d(void* dst, const void* src, size_t bytes);
 
 // ---- Stage C: Ordering/CUB, Indexing/Embedding/Shape, Vision/Pool/Pad (fwd + bwd) ----
 
-// mode: 0=topk, 1=kthvalue, 2=median, 3=sort, 4=argsort (width <= 2048, dtype_id: 0=f32,1=f16,2=bf16)
+// mode: 0=topk, 1=kthvalue, 2=median, 3=sort, 4=argsort (width <= 8192, dtype_id: 0=f32,1=f16,2=bf16)
 EXTERN_LIB void cuda_fast_topk_select_lastdim(
     const void* x, void* val_out, int64_t* idx_out,
     int64_t rows, int64_t width, int64_t k, int largest, int mode, int dtype_id);

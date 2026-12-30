@@ -34,6 +34,14 @@ struct CublasBatchedMatmulOp : Op {
         return !trans_a && !trans_b && alpha == 1.0f;
     }
     void infer_shape() override;
+    bool saves_input_for_backward(int input_idx) const override {
+        auto needs_grad = [](const Var* v) {
+            return v && !v->is_stop_grad() && !v->flag(VarFlags::_requires_grad_disabled);
+        };
+        if (input_idx == 0) return needs_grad(b);
+        if (input_idx == 1) return needs_grad(a);
+        return false;
+    }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     void run() override;
     DECLARE_jit_run;

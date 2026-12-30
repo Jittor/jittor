@@ -1327,6 +1327,9 @@ public:
     // @pyjt(_is_view,_has_view_provenance)
     inline bool has_view_provenance() { return view != nullptr; }
 
+    // @pyjt(_is_inference)
+    inline bool is_inference() const { return var && var->flag(VarFlags::_inference_tensor); }
+
     // Read-only storage migration precondition, including pending views.
     // @pyjt(_has_storage_aliases)
     bool has_storage_aliases();

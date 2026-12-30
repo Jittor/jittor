@@ -101,6 +101,10 @@ struct ReindexOp : Op {
     
     const char* name() const override { return "reindex"; }
     bool needs_concrete_shapes_for_grad() const override { return pending_dynamic_inputs; }
+    bool saves_input_for_backward(int input_idx) const override {
+        return input_idx > 0 && x && !x->is_stop_grad()
+            && !x->flag(VarFlags::_requires_grad_disabled);
+    }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     void infer_shape() override;
     VarPtr duplicate() override;

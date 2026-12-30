@@ -16,6 +16,13 @@ struct TernaryOp : Op {
     TernaryOp(Var* cond, Var* x, Var* y);
     
     const char* name() const override { return "ternary"; }
+    bool saves_input_for_backward(int input_idx) const override {
+        if (input_idx != 0) return false;
+        auto needs_grad = [](const Var* v) {
+            return v && !v->is_stop_grad() && !v->flag(VarFlags::_requires_grad_disabled);
+        };
+        return needs_grad(x) || needs_grad(y);
+    }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     void infer_shape() override;
     DECLARE_jit_run;

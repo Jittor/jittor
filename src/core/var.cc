@@ -359,6 +359,9 @@ bool bind_reused_storage_locked(
 }
 
 void free_var(Var* v) {
+    if (PREDICT_BRANCH_NOT_TAKEN(v->flag(VarFlags::_had_backward_producer)
+            || v->flag(VarFlags::_graph_freed)))
+        erase_released_var_targets(v->id);
     if (PREDICT_BRANCH_NOT_TAKEN((bool)_var_free_hook)) _var_free_hook(v);
     Var::number_of_lived_vars.fetch_sub(1, std::memory_order_relaxed);
     if (save_mem) {
@@ -463,6 +466,8 @@ Var::Var(NanoVector shape, NanoString dtype)
     // auto-stop_grad like integer/bool vars are. Only non-float AND non-complex stops grad.
     const bool no_grad_now = runtime_flag_no_grad();
     flags.set(NodeFlags::_stop_grad, (!dtype.is_float() && !dtype.is_complex()) || no_grad_now);
+    if (PREDICT_BRANCH_NOT_TAKEN(is_inference_mode_enabled()))
+        set_flag(VarFlags::_inference_tensor);
     set_flag(VarFlags::_stop_fuse, no_fuse);
     ns = dtype;
     ASSERT(ns.is_dtype());
@@ -485,6 +490,8 @@ Var::Var(NanoVector shape, NanoString dtype, Device dev, bool is_scalar)
     placement = TensorPlacement(dev);
     set_flag(VarFlags::_stop_fuse, 1);
     set_flag(VarFlags::_placement_published, 1);
+    if (PREDICT_BRANCH_NOT_TAKEN(is_inference_mode_enabled()))
+        set_flag(VarFlags::_inference_tensor);
     if (is_scalar) set_flag(VarFlags::_is_scalar, 1);
     ns = dtype;
     ASSERT(ns.is_dtype());
@@ -669,6 +676,7 @@ void Var::share_with(Var* x, int64 offset) {
     set_storage_version(x->storage_version_token());
     if (x->flag(VarFlags::_capture_dynamic_input))
         set_flag(VarFlags::_capture_dynamic_input, 1);
+    set_flag(VarFlags::_inference_tensor, x->flag(VarFlags::_inference_tensor));
     atomic_store_release_ptr(&share_src, x);
     share_offset = offset;
     storage_offset_bytes = static_cast<size_t>(new_offset);
@@ -784,6 +792,7 @@ bool materialize_shared_storage_alias(
             view->set_flag(VarFlags::_host_resident, source->flag(VarFlags::_host_resident));
             if (source->flag(VarFlags::_capture_dynamic_input))
                 view->set_flag(VarFlags::_capture_dynamic_input, 1);
+            view->set_flag(VarFlags::_inference_tensor, source->flag(VarFlags::_inference_tensor));
         }
         share_group_link_locked(source, view);
     }
