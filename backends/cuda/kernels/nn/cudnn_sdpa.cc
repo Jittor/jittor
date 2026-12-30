@@ -157,10 +157,10 @@ fe::DataType_t io_type(int dtype) {
 }
 
 bool bias_uses_io_dtype() {
-    // The 9.10.2 SDPA engines on CUDA can read a declared FP32 bias as
+    // The 9.1.0 and 9.10.2 SDPA engines can read a declared FP32 bias as
     // the Q/K/V dtype. Describing the actual input type avoids that mismatch.
-    static const bool required = cudnnGetVersion() == 91002;
-    return required;
+    static const auto version = cudnnGetVersion();
+    return version == 90100 || version == 91002;
 }
 
 int backward_capture_alignment() {
@@ -457,6 +457,16 @@ const char* jt_cudnn_sdpa_last_error() { return last_error.c_str(); }
 int jt_cudnn_sdpa_supported(cudnnHandle_t handle, int dtype, int64_t b, int64_t h, int64_t hk,
         int64_t sq, int64_t skv, int64_t d, float scale, int causal, int training, int layout,
         int64_t bias_b, int64_t bias_h, int64_t* workspace) {
+    static const bool is_9_1_0 = cudnnGetVersion() == 90100;
+    if (is_9_1_0 && training) {
+        // Building a BF16 D128 plan for partial tiles can fault inside
+        // cuDNN even during eager warmup. Decline before creating a graph.
+        if (dtype == DTYPE_BF16 && d == 128 && (sq % 128 || skv % 128))
+            return 0;
+        // The backward row dot product reads O with the strides of dO.
+        // Let the caller materialize matching strides for this runtime.
+        if (layout & LAYOUT_DO_FLIP) return 0;
+    }
     try {
         auto forward = forward_graph(handle, dtype, b, h, hk, sq, skv, d, scale, causal, training,
                                      layout, bias_b, bias_h);
