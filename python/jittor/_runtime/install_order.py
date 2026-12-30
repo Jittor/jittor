@@ -75,6 +75,10 @@ SEQUENCE = (
         "precede the explicit in-place alias installation and the Torch "
         "wrappers, so every Var method provider settles first."),
     Step(
+        "nn.cuda_row_gather", False,
+        "backends/cuda/kernels/nn/softmax_cuda.py. Share row-gather metadata "
+        "between the Var and root index_select bindings after misc publishes them."),
+    Step(
         "backends.post_process", False,
         "compiler.backend_modules[*].post_process(context). Publishes backend "
         "native kernels after core registration. Backend execution policy lives "

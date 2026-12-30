@@ -1,6 +1,7 @@
 """Torch numerical linalg operations."""
 
 from collections import namedtuple
+from math import prod as _prod
 
 
 _QRFactors = namedtuple("linalg_qr", ("Q", "R"))
@@ -800,162 +801,120 @@ def einsum(equation, *operands):
     return res
 
 
+def _ordered_contraction(ndim_a, ndim_b, dims):
+    """Match A[..., K] with B[K, ...] or B[..., K] in the stated axis order."""
+    if type(dims) is int:
+        return (dims, False) if 0 < dims <= min(ndim_a, ndim_b) else None
+    if not isinstance(dims, (tuple, list)) or len(dims) != 2:
+        return None
+    left, right = dims
+    if not isinstance(left, (tuple, list)) or not isinstance(right, (tuple, list)):
+        return None
+    width = len(left)
+    if not 0 < width <= min(ndim_a, ndim_b) or len(right) != width:
+        return None
+
+    leading = trailing = True
+    for i, (a, b) in enumerate(zip(left, right)):
+        if type(a) is not int or type(b) is not int:
+            return None
+        if (a + ndim_a if a < 0 else a) != ndim_a - width + i:
+            return None
+        if b < 0:
+            b += ndim_b
+        leading &= b == i
+        trailing &= b == ndim_b - width + i
+    # For full contraction both orders match. Prefer ordinary matmul.
+    if leading or trailing:
+        return width, not leading
+    return None
+
+
+def _try_tensordot_mm(a, b, dims, dtype, matmul):
+    """Lower an ordered contraction, leaving broadcast and permutations to native."""
+    sa, sb = a.shape, b.shape
+    na, nb = len(sa), len(sb)
+    layout = _ordered_contraction(na, nb, dims)
+    if layout is None:
+        return None
+    width, transpose = layout
+    start = nb - width if transpose else 0
+    k = 1
+    for i in range(width):
+        size = sa[na - width + i]
+        if size != sb[start + i] or not size:
+            return None
+        k *= size
+    if (na == nb == 1 and dtype in _LINALG_FLOAT_DTYPES
+            and a.placement_backend == b.placement_backend == 1):
+        dot_op = _BACKEND_DOT if _BACKEND_DOT is not None else _get_backend_dot()
+        dot = dot_op(a, b)
+        if dot is not None:
+            return dot
+
+    shape = None
+    if na == nb == 2 and width == 1:
+        if not sa[0] or not sb[0 if transpose else 1]:
+            return None
+    else:
+        left = tuple(sa[:na - width])
+        right = tuple(sb[:start] if transpose else sb[width:])
+        shape = left + right
+        m, n = _prod(left), _prod(right)
+        if not m or not n:
+            return None
+        if na != 2 or width != 1:
+            a = a.reshape((m, k))
+        if nb != 2 or width != 1:
+            b = b.reshape((n, k) if transpose else (k, n))
+
+    widen = dtype == "float16" and a.placement_backend == b.placement_backend == 0
+    x, y = (a.float(), b.float()) if widen else (a, b)
+    if transpose and dtype in _LINALG_FLOAT_DTYPES and a.placement_backend == b.placement_backend:
+        from . import jt
+        result = _run_in_frontend_like(a, jt.nn.matmul_transpose, x, y)
+    else:
+        result = matmul(x, y.transpose(0, 1) if transpose else y)
+    if widen or (dtype == "int32" and result.dtype != a.dtype):
+        result = result.cast(a.dtype)
+    if shape is None or tuple(result.shape) == shape:
+        return result
+    return result.reshape(shape)
+
+
 def tensordot(a, b, dims=2, out=None):
-    """torch.tensordot with direct matmul fast path for standard contractions."""
+    """Contract matching axes, using the active frontend's matrix product."""
     from . import jt
     if out is None:
-        ac, VarCls, torch_matmul = _linalg_fast_ready()
-        if (not ac.order
-                and type(a) is VarCls and type(b) is VarCls and a.dtype == b.dtype):
-            dt = _linalg_dt_name(a.dtype)
-            if dt in _LINALG_FAST_DTYPES:
-                sa, sb = a.shape, b.shape
-                na, nb = len(sa), len(sb)
-                k_leading = 0
-                k_trailing = 0
-                if type(dims) is int:
-                    if 0 < dims <= na and dims <= nb:
-                        k_leading = dims
-                elif (isinstance(dims, (tuple, list)) and len(dims) == 2
-                        and isinstance(dims[0], (tuple, list)) and isinstance(dims[1], (tuple, list))):
-                    da_seq, db_seq = dims[0], dims[1]
-                    k = len(da_seq)
-                    if 0 < k <= na and k <= nb and len(db_seq) == k:
-                        is_trailing_a = True
-                        is_leading_b = True
-                        is_trailing_b = True
-                        for i in range(k):
-                            ax_a = da_seq[i]
-                            ax_b = db_seq[i]
-                            if type(ax_a) is not int or type(ax_b) is not int:
-                                is_trailing_a = False
-                                break
-                            if ax_a < 0:
-                                ax_a += na
-                            if ax_b < 0:
-                                ax_b += nb
-                            if ax_a != na - k + i:
-                                is_trailing_a = False
-                                break
-                            if ax_b != i:
-                                is_leading_b = False
-                            if ax_b != nb - k + i:
-                                is_trailing_b = False
-                        if is_trailing_a:
-                            if is_leading_b:
-                                k_leading = k
-                            elif is_trailing_b:
-                                k_trailing = k
-                if k_leading > 0:
-                    match = True
-                    k_sz = 1
-                    for i in range(k_leading):
-                        da = sa[na - k_leading + i]
-                        if da != sb[i]:
-                            match = False
-                            break
-                        k_sz *= da
-                    if match and k_sz > 0:
-                        if (na == 1 and nb == 1 and k_leading == 1
-                                and dt in _LINALG_FLOAT_DTYPES
-                                and a.placement_backend == 1 and b.placement_backend == 1):
-                            dot_op = _BACKEND_DOT if _BACKEND_DOT is not None else _get_backend_dot()
-                            r = dot_op(a, b)
-                            if r is not None:
-                                return r
-                        fa = tuple(sa[:na - k_leading])
-                        fb = tuple(sb[k_leading:])
-                        m_sz = 1
-                        for d in fa:
-                            m_sz *= d
-                        n_sz = 1
-                        for d in fb:
-                            n_sz *= d
-                        if m_sz > 0 and n_sz > 0:
-                            if na == 2 and nb == 2 and k_leading == 1:
-                                if dt == "float16" and a.placement_backend == 0 and b.placement_backend == 0:
-                                    return torch_matmul(a.float(), b.float()).cast(a.dtype)
-                                res = torch_matmul(a, b)
-                                return res.cast(a.dtype) if dt == "int32" and res.dtype != a.dtype else res
-                            a2 = a if (na == 2 and k_leading == 1) else a.reshape((m_sz, k_sz))
-                            b2 = b if (nb == 2 and k_leading == 1) else b.reshape((k_sz, n_sz))
-                            if dt == "float16" and a.placement_backend == 0 and b.placement_backend == 0:
-                                res = torch_matmul(a2.float(), b2.float()).cast(a.dtype)
-                            else:
-                                res = torch_matmul(a2, b2)
-                                if dt == "int32" and res.dtype != a.dtype:
-                                    res = res.cast(a.dtype)
-                            out_shape = fa + fb
-                            if not out_shape:
-                                return res.reshape(())
-                            return res if tuple(res.shape) == out_shape else res.reshape(out_shape)
-                elif k_trailing > 0:
-                    match = True
-                    k_sz = 1
-                    for i in range(k_trailing):
-                        da = sa[na - k_trailing + i]
-                        if da != sb[nb - k_trailing + i]:
-                            match = False
-                            break
-                        k_sz *= da
-                    if match and k_sz > 0:
-                        fa = tuple(sa[:na - k_trailing])
-                        fb = tuple(sb[:nb - k_trailing])
-                        m_sz = 1
-                        for d in fa:
-                            m_sz *= d
-                        n_sz = 1
-                        for d in fb:
-                            n_sz *= d
-                        if m_sz > 0 and n_sz > 0:
-                            a2 = a if (na == 2 and k_trailing == 1) else a.reshape((m_sz, k_sz))
-                            b2 = b if (nb == 2 and k_trailing == 1) else b.reshape((n_sz, k_sz))
-                            if dt == "float16" and a.placement_backend == 0 and b.placement_backend == 0:
-                                res = _run_in_frontend_like(a2, jt.nn.matmul_transpose, a2.float(), b2.float()).cast(a.dtype)
-                            elif dt in _LINALG_FLOAT_DTYPES and a.placement_backend == b.placement_backend:
-                                res = _run_in_frontend_like(a2, jt.nn.matmul_transpose, a2, b2)
-                            else:
-                                res = torch_matmul(a2, b2.transpose(0, 1))
-                            if dt == "int32" and res.dtype != a.dtype:
-                                res = res.cast(a.dtype)
-                            out_shape = fa + fb
-                            if not out_shape:
-                                return res.reshape(())
-                            return res if tuple(res.shape) == out_shape else res.reshape(out_shape)
-    if out is not None:
+        ac, tensor_type, matmul = _linalg_fast_ready()
+        if (not ac.order and type(a) is tensor_type and type(b) is tensor_type
+                and a.dtype == b.dtype):
+            dtype = _linalg_dt_name(a.dtype)
+            if dtype in _LINALG_FAST_DTYPES:
+                result = _try_tensordot_mm(a, b, dims, dtype, matmul)
+                if result is not None:
+                    return result
+    else:
         _check_out_autograd("tensordot", out, a, b)
-    fb = _TENSORDOT_FALLBACK[0]
-    fn = fb if fb is not None else jt.tensordot
-    like_var = a if isinstance(a, jt.Var) else (b if isinstance(b, jt.Var) else None)
-    a_in, b_in = a, b
-    restore_dt = None
-    if isinstance(a, jt.Var) and isinstance(b, jt.Var):
-        da_name = _linalg_dt_name(a.dtype)
-        db_name = _linalg_dt_name(b.dtype)
-        if da_name == db_name:
-            if da_name == "float16" and getattr(a, "placement_backend", -1) == 0 and getattr(b, "placement_backend", -1) == 0:
-                a_in, b_in = a.float(), b.float()
-                restore_dt = a.dtype
-            elif da_name == "int32":
-                restore_dt = a.dtype
-    res = (_run_in_frontend_like(like_var, fn, a_in, b_in, dims=dims)
-           if like_var is not None else _run_in_frontend(fn, a_in, b_in, dims=dims))
-    if restore_dt is not None and isinstance(res, jt.Var) and _linalg_dt_name(res.dtype) != _linalg_dt_name(restore_dt):
-        res = res.cast(restore_dt)
+    fallback = _TENSORDOT_FALLBACK[0]
+    fn = fallback if fallback is not None else jt.tensordot
+    like = a if isinstance(a, jt.Var) else b if isinstance(b, jt.Var) else None
+    promote = False
+    restore = False
+    if isinstance(a, jt.Var) and isinstance(b, jt.Var) and a.dtype == b.dtype:
+        dtype = _linalg_dt_name(a.dtype)
+        promote = dtype == "float16" and a.placement_backend == b.placement_backend == 0
+        restore = promote or dtype == "int32"
+    x, y = (a.float(), b.float()) if promote else (a, b)
+    if like is None:
+        result = _run_in_frontend(fn, x, y, dims=dims)
+    else:
+        result = _run_in_frontend_like(like, fn, x, y, dims=dims)
+    if restore and isinstance(result, jt.Var) and result.dtype != a.dtype:
+        result = result.cast(a.dtype)
     if out is not None:
-        if not isinstance(out, jt.Var):
-            raise TypeError(f"tensordot(): argument 'out' must be Tensor, not {type(out).__name__}")
-        if not _same_device(out, res):
-            raise RuntimeError(
-                f"Expected all tensors to be on the same device, but found at least two devices, {res.device} and {out.device}!"
-            )
-        if _linalg_dt_name(out.dtype) != _linalg_dt_name(res.dtype):
-            raise RuntimeError(
-                f"tensordot(): expected out tensor to have dtype {res.dtype}, but got {out.dtype} instead"
-            )
-        from ..core import _write_tensor_out
-        return _write_tensor_out(out, res, "tensordot", (a, b))
-    return res
+        return _finish_linalg_out("tensordot", out, result, (a, b))
+    return result
 
 
 def inner(input, other, *, out=None):
@@ -1867,12 +1826,26 @@ def vander(x, N=None, increasing=False):
     return jt.stack(columns, dim=1)
 
 
+def _check_square_matrices(input, op_name):
+    shape = tuple(int(d) for d in input.shape)
+    if len(shape) < 2:
+        raise RuntimeError(
+            f"{op_name}: The input tensor A must have at least 2 dimensions."
+        )
+    if shape[-2] != shape[-1]:
+        raise RuntimeError(
+            f"{op_name}: A must be batches of square matrices, "
+            f"but they are {shape[-2]} by {shape[-1]} matrices"
+        )
+
+
 def eig(input, *, out=None):
     """torch.linalg.eig: native complex eigenvalues/vectors in the input's precision."""
     import jittor as jt
     import jittor.linalg as native_linalg
     if out is not None:
         raise NotImplementedError("torch.linalg.eig(out=...) is not supported")
+    _check_square_matrices(input, "linalg.eig")
     name = jt.core._checked_dtype_name(input.dtype)
     if not name.startswith("complex"):
         input = input.cast("complex128" if name == "float64" else "complex64")
@@ -1920,6 +1893,7 @@ def eigvalsh(input, UPLO="L", *, out=None):
     uplo = str(UPLO).upper()
     if uplo not in ("L", "U"):
         raise ValueError(f"torch.linalg.eigvalsh: expected UPLO to be 'L' or 'U', got {UPLO!r}")
+    _check_square_matrices(input, "linalg.eigvalsh")
     mat = _prepare_torch_eigh_input(input, uplo)
     w, _ = native_linalg.eigh(mat)
     return _real_eigenvalues(w)
@@ -1931,6 +1905,7 @@ def eigh(input, UPLO="L", *, out=None):
     uplo = str(UPLO).upper()
     if uplo not in ("L", "U"):
         raise ValueError(f"torch.linalg.eigh: expected UPLO to be 'L' or 'U', got {UPLO!r}")
+    _check_square_matrices(input, "linalg.eigh")
     mat = _prepare_torch_eigh_input(input, uplo)
     w, v = native_linalg.eigh(mat)
     w = _real_eigenvalues(w)

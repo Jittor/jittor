@@ -35,6 +35,7 @@ import re
 import runpy
 
 from . import env_config
+from .cxx_source import strip_cxx_comments
 
 #: The `DEFINE_FLAG` sites, as `gen_jit_flags` reads them.
 _DEFINE_FLAG = re.compile(r"DEFINE_(RUNTIME_)?FLAG(_WITH_SETTER)?\((.*?)\);",
@@ -77,32 +78,6 @@ def _drop_test_only_regions(src):
     return "".join(kept)
 
 
-def _strip_cxx_comments(src):
-    # A commented-out DEFINE_FLAG must not become a manifest entry; see
-    # compiler.py's copy of this for the bug that motivated it.
-    out = []
-    i, n = 0, len(src)
-    while i < n:
-        c = src[i]
-        if c in '"\'':
-            j = i + 1
-            while j < n and src[j] != c:
-                j += 2 if src[j] == '\\' else 1
-            out.append(src[i:min(j + 1, n)])
-            i = j + 1
-        elif src.startswith("//", i):
-            j = src.find("\n", i)
-            i = n if j < 0 else j
-        elif src.startswith("/*", i):
-            j = src.find("*/", i + 2)
-            i = n if j < 0 else j + 2
-            out.append(" ")
-        else:
-            out.append(c)
-            i += 1
-    return "".join(out)
-
-
 def native_flags(source_root):
     """``{flag: (type, default, doc)}`` for every flag the core defines."""
     found: Dict[str, Tuple[str, str, str]] = {}
@@ -117,7 +92,7 @@ def native_flags(source_root):
             # default, doc)` parameter list is not a flag called "name".
             if os.path.basename(path) == "log.h":
                 continue
-            live = _drop_test_only_regions(_strip_cxx_comments(text))
+            live = _drop_test_only_regions(strip_cxx_comments(text))
             for _runtime, _setter, args in _DEFINE_FLAG.findall(live):
                 parts = args.split(",")
                 if len(parts) < 4:

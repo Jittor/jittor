@@ -27,6 +27,7 @@
 #include <mutex>
 #ifndef IS_ROCM
 #include "stream_compat.h"
+#include "ops/indexing/fast_scatter_op.h"
 #endif
 #include "core/var.h"
 #include "core/var_holder.h"
@@ -904,19 +905,9 @@ static Var* unwrap_passthrough(Var* v) {
     return cur;
 }
 
-static bool match_row_scatter_setitem(Var* v, Var*& out_base, Var*& out_idx, Var*& out_val) {
-    v = unwrap_passthrough(v);
-    if (!v || v->is_finished()) return false;
-    auto* si = dynamic_cast<SetitemOp*>(v->input());
-    if (!si || si->op != ns_add || si->has_const_val) return false;
-    if (si->vs.n != 1 || !si->vs.slices[0].is_var()) return false;
-    if (si->inputs().size() < 3) return false;
-    Var* base = si->input(0);
-    Var* val = si->input(1);
-    Var* idx = si->vs.slices[0].var;
-    if (!base || !val || !idx) return false;
+static bool match_row_scatter_shape(Var* v, Var* idx, Var* val) {
+    if (!idx || !val) return false;
     if (v->shape.size() < 2) return false;
-    if (base->shape != v->shape || base->dtype() != v->dtype()) return false;
     if (val->dtype() != v->dtype()) return false;
     if (idx->dtype() != ns_int32 && idx->dtype() != ns_int64) return false;
     if (idx->shape.size() < 1 || idx->num <= 0 || val->num <= 0) return false;
@@ -925,10 +916,51 @@ static bool match_row_scatter_setitem(Var* v, Var*& out_base, Var*& out_idx, Var
         if (val->shape[i] != idx->shape[i]) return false;
     for (size_t j = 1; j < v->shape.size(); ++j)
         if (val->shape[idx->shape.size() + j - 1] != v->shape[j]) return false;
-    out_base = base;
-    out_idx = idx;
-    out_val = val;
     return true;
+}
+
+static bool match_row_scatter_setitem(
+    Var* v, Var*& out_base, Var*& out_idx, Var*& out_val, bool& out_zero_base
+) {
+    v = unwrap_passthrough(v);
+    if (!v || v->is_finished()) return false;
+    if (auto* si = dynamic_cast<SetitemOp*>(v->input())) {
+        if (si->op != ns_add || si->has_const_val) return false;
+        if (si->vs.n != 1 || !si->vs.slices[0].is_var()) return false;
+        if (si->inputs().size() < 3) return false;
+        Var* base = si->input(0);
+        Var* val = si->input(1);
+        Var* idx = si->vs.slices[0].var;
+        if (!base || !match_row_scatter_shape(v, idx, val)) return false;
+        if (base->shape != v->shape || base->dtype() != v->dtype()) return false;
+        out_base = base;
+        out_idx = idx;
+        out_val = val;
+        out_zero_base = is_pending_zero_broadcast(base);
+        return true;
+    }
+#ifndef IS_ROCM
+    if (auto* fs = dynamic_cast<FastScatterOp*>(v->input())) {
+        if (fs->mode != 2 || fs->dim != 0 || fs->alpha != 1.0 || fs->in_place)
+            return false;
+        Var* idx = fs->idx;
+        Var* val = fs->src;
+        Var* base = fs->x;
+        if (!match_row_scatter_shape(v, idx, val)) return false;
+        if (fs->zero_base || !base) {
+            out_base = nullptr;
+            out_zero_base = true;
+        } else {
+            if (base->shape != v->shape || base->dtype() != v->dtype()) return false;
+            out_base = base;
+            out_zero_base = is_pending_zero_broadcast(base);
+        }
+        out_idx = idx;
+        out_val = val;
+        return true;
+    }
+#endif
+    return false;
 }
 
 vector<VarHolder*> nccl_decompose_sparse_scatter(VarHolder* gradient, int world_size) {
@@ -944,17 +976,18 @@ vector<VarHolder*> nccl_decompose_sparse_scatter(VarHolder* gradient, int world_
     Var* idx = nullptr;
     Var* val = nullptr;
     bool zero_base = false;
-    if (match_row_scatter_setitem(g, base, idx, val)) {
-        zero_base = is_pending_zero_broadcast(base);
+    if (match_row_scatter_setitem(g, base, idx, val, zero_base)) {
+        // matched directly
     } else if (auto* bin = dynamic_cast<BinaryOp*>(g->input())) {
         if (bin->ns != ns_add || bin->inputs().size() < 2) return {};
         Var* bx = bin->input(0);
         Var* by = bin->input(1);
         Var* sb = nullptr;
-        if (match_row_scatter_setitem(by, sb, idx, val) && is_pending_zero_broadcast(sb)) {
+        bool sb_zero = false;
+        if (match_row_scatter_setitem(by, sb, idx, val, sb_zero) && sb_zero) {
             base = unwrap_passthrough(bx);
             zero_base = is_pending_zero_broadcast(base);
-        } else if (match_row_scatter_setitem(bx, sb, idx, val) && is_pending_zero_broadcast(sb)) {
+        } else if (match_row_scatter_setitem(bx, sb, idx, val, sb_zero) && sb_zero) {
             base = unwrap_passthrough(by);
             zero_base = is_pending_zero_broadcast(base);
         } else {
