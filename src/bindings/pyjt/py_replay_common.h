@@ -189,7 +189,7 @@ inline bool build_arg_slot(PyObject* val, int& next_input_idx,
 }
 
 inline bool match_arg_slot(PyObject* val, const FastArgSlot& slot, bool guard_external_backward,
-                    vector<VarHolder*>* given) {
+                    vector<VarHolder*>* given, vector<PyObject*>* given_objs = nullptr) {
     switch (slot.kind) {
         case FastArgSlot::Kind::Var: {
             if (Py_TYPE(val) != slot.py_type) return false;
@@ -202,6 +202,11 @@ inline bool match_arg_slot(PyObject* val, const FastArgSlot& slot, bool guard_ex
                     if ((*given)[k] == vh) return false;
                 }
                 (*given)[slot.input_idx] = vh;
+            }
+            if (given_objs) {
+                Py_XDECREF((*given_objs)[slot.input_idx]);
+                Py_INCREF(val);
+                (*given_objs)[slot.input_idx] = val;
             }
             return true;
         }
@@ -221,7 +226,7 @@ inline bool match_arg_slot(PyObject* val, const FastArgSlot& slot, bool guard_ex
             if (n != (Py_ssize_t)slot.children.size()) return false;
             for (Py_ssize_t i = 0; i < n; ++i) {
                 PyObject* item = is_tuple ? PyTuple_GET_ITEM(val, i) : PyList_GET_ITEM(val, i);
-                if (!match_arg_slot(item, slot.children[i], guard_external_backward, given))
+                if (!match_arg_slot(item, slot.children[i], guard_external_backward, given, given_objs))
                     return false;
             }
             return true;
@@ -237,7 +242,7 @@ inline bool match_arg_slot(PyObject* val, const FastArgSlot& slot, bool guard_ex
                 if (idx >= slot.dict_entries.size()) return false;
                 if (!same_scalar_or_key(k, slot.dict_entries[idx].first)) return false;
                 if (!match_arg_slot(v, slot.dict_entries[idx].second,
-                                    guard_external_backward, given))
+                                    guard_external_backward, given, given_objs))
                     return false;
                 ++idx;
             }

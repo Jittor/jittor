@@ -16,13 +16,11 @@ def _base_lrs(opt):
         out.append(pg.get("lr", getattr(opt, "lr", 0.0)))
     return out or [getattr(opt, "lr", 0.0)]
 
-
 def _set_lrs(opt, lrs):
     for pg, lr in zip(getattr(opt, "param_groups", []) or [], lrs):
         pg["lr"] = lr
     try: opt.lr = lrs[0]
     except (AttributeError, TypeError) as exc: swallowed("torch/lr_scheduler.py _set_lrs: opt.lr = lrs[0]", exc)
-
 
 class _enable_get_lr_call:
     """Context manager matching ``torch.optim.lr_scheduler._enable_get_lr_call``."""
@@ -37,7 +35,6 @@ class _enable_get_lr_call:
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.o._get_lr_called_within_step = False
         return False
-
 
 class LRScheduler:
     _get_lr_called_within_step = False
@@ -97,7 +94,6 @@ class LRScheduler:
         _set_lrs(self.optimizer, lrs)
         self._last_lr = _base_lrs(self.optimizer)
 
-
 def _lambda_state_dict(scheduler):
     from types import FunctionType
     state = {k: v for k, v in scheduler.__dict__.items()
@@ -107,7 +103,6 @@ def _lambda_state_dict(scheduler):
         for fn in scheduler.lr_lambdas
     ]
     return state
-
 
 def _load_lambda_state_dict(scheduler, state):
     # Keep the receiving callables and the caller's checkpoint dictionary intact.
@@ -121,7 +116,6 @@ def _load_lambda_state_dict(scheduler, state):
     if "_last_lr" not in state or getattr(scheduler, "_last_lr", None) is None:
         scheduler._last_lr = _base_lrs(scheduler.optimizer)
 
-
 def _lr_lambdas(optimizer, lr_lambda):
     n = len(optimizer.param_groups)
     if isinstance(lr_lambda, (list, tuple)):
@@ -129,7 +123,6 @@ def _lr_lambdas(optimizer, lr_lambda):
             raise ValueError(f"Expected {n} lr_lambdas, but got {len(lr_lambda)}")
         return list(lr_lambda)
     return [lr_lambda] * n
-
 
 class LambdaLR(LRScheduler):
     def __init__(self, optimizer, lr_lambda, last_epoch=-1, verbose=False):
@@ -141,7 +134,6 @@ class LambdaLR(LRScheduler):
         _load_lambda_state_dict(self, sd)
     def get_lr(self):
         return [b * fn(self.last_epoch) for b, fn in zip(self.base_lrs, self.lr_lambdas)]
-
 
 class MultiplicativeLR(LRScheduler):
     def __init__(self, optimizer, lr_lambda, last_epoch=-1, verbose=False):
@@ -160,7 +152,6 @@ class MultiplicativeLR(LRScheduler):
             return current_lrs
         return [lr * fn(self.last_epoch) for lr, fn in zip(current_lrs, self.lr_lambdas)]
 
-
 class ConstantLR(LRScheduler):
     def __init__(self, optimizer, factor=1.0/3, total_iters=5, last_epoch=-1, verbose=False):
         self.factor = factor; self.total_iters = total_iters
@@ -174,7 +165,6 @@ class ConstantLR(LRScheduler):
     def _get_closed_form_lr(self):
         f = self.factor if self.last_epoch < self.total_iters else 1.0
         return [b * f for b in self.base_lrs]
-
 
 class LinearLR(LRScheduler):
     def __init__(self, optimizer, start_factor=1.0/3, end_factor=1.0, total_iters=5,
@@ -195,7 +185,6 @@ class LinearLR(LRScheduler):
         f = self.start_factor + (self.end_factor - self.start_factor) * (t / self.total_iters if self.total_iters else 1.0)
         return [b * f for b in self.base_lrs]
 
-
 class StepLR(LRScheduler):
     def __init__(self, optimizer, step_size, gamma=0.1, last_epoch=-1, verbose=False):
         self.step_size = step_size; self.gamma = gamma
@@ -206,7 +195,6 @@ class StepLR(LRScheduler):
         return [lr * self.gamma for lr in _base_lrs(self.optimizer)]
     def _get_closed_form_lr(self):
         return [b * self.gamma ** (self.last_epoch // self.step_size) for b in self.base_lrs]
-
 
 class MultiStepLR(LRScheduler):
     def __init__(self, optimizer, milestones, gamma=0.1, last_epoch=-1, verbose=False):
@@ -222,7 +210,6 @@ class MultiStepLR(LRScheduler):
         n = sum(count for epoch, count in self.milestones.items() if epoch <= self.last_epoch)
         return [b * self.gamma ** n for b in self.base_lrs]
 
-
 class ExponentialLR(LRScheduler):
     def __init__(self, optimizer, gamma, last_epoch=-1, verbose=False):
         self.gamma = gamma; self.base_lrs = _base_lrs(optimizer)
@@ -231,7 +218,6 @@ class ExponentialLR(LRScheduler):
         return _base_lrs(self.optimizer) if self.last_epoch == 0 else [lr * self.gamma for lr in _base_lrs(self.optimizer)]
     def _get_closed_form_lr(self):
         return [b * self.gamma ** max(self.last_epoch, 0) for b in self.base_lrs]
-
 
 class CosineAnnealingLR(LRScheduler):
     def __init__(self, optimizer, T_max, eta_min=0.0, last_epoch=-1, verbose=False):
@@ -254,7 +240,6 @@ class CosineAnnealingLR(LRScheduler):
         e = max(self.last_epoch, 0)
         return [self.eta_min + (b - self.eta_min) * (1 + _math.cos(_math.pi * e / self.T_max)) / 2
                 for b in self.base_lrs]
-
 
 class CosineAnnealingWarmRestarts(LRScheduler):
     def __init__(self, optimizer, T_0, T_mult=1, eta_min=0.0, last_epoch=-1, verbose=False):
@@ -303,7 +288,6 @@ class CosineAnnealingWarmRestarts(LRScheduler):
         self._last_lr = self.get_lr()
         _set_lrs(self.optimizer, self._last_lr)
 
-
 class PolynomialLR(LRScheduler):
     def __init__(self, optimizer, total_iters=5, power=1.0, last_epoch=-1, verbose=False):
         self.total_iters = total_iters; self.power = power
@@ -321,14 +305,12 @@ class PolynomialLR(LRScheduler):
         f = (1 - t / self.total_iters) ** self.power if self.total_iters else 1.0
         return [b * f for b in self.base_lrs]
 
-
 def _list_for_groups(value, n, name):
     if isinstance(value, (list, tuple)):
         if len(value) != n:
             raise ValueError(f"{name} length {len(value)} does not match optimizer param groups {n}")
         return [float(v) for v in value]
     return [float(value)] * n
-
 
 class OneCycleLR(LRScheduler):
     def __init__(self, optimizer, max_lr, total_steps=None, epochs=None, steps_per_epoch=None,
@@ -443,7 +425,6 @@ class OneCycleLR(LRScheduler):
                     pg["momentum"] = mom
         return lrs
 
-
 class SequentialLR(LRScheduler):
     def __init__(self, optimizer, schedulers, milestones, last_epoch=-1, verbose=False):
         self.optimizer = optimizer
@@ -492,7 +473,6 @@ class SequentialLR(LRScheduler):
     def get_last_lr(self):
         return list(getattr(self, "_last_lr", _base_lrs(self.optimizer)))
 
-
     def state_dict(self):
         state = super().state_dict()
         state.pop("_scheds")
@@ -512,7 +492,6 @@ class SequentialLR(LRScheduler):
                 scheduler.load_state_dict(child if isinstance(child, dict) else child.state_dict())
         super().load_state_dict(state)
 
-
 class ChainedScheduler:
     def __init__(self, schedulers, optimizer=None):
         self._scheds = list(schedulers)
@@ -531,37 +510,41 @@ class ChainedScheduler:
             for scheduler, child in zip(self._scheds, children):
                 scheduler.load_state_dict(child if isinstance(child, dict) else child.state_dict())
 
-
 class ReduceLROnPlateau:
     def __init__(self, optimizer, mode="min", factor=0.1, patience=10, threshold=1e-4,
                  threshold_mode="rel", cooldown=0, min_lr=0.0, eps=1e-8, **k):
+        if factor >= 1.0:
+            raise ValueError("Factor should be < 1.0.")
         if mode not in ("min", "max"):
             raise ValueError(f"mode {mode!r} is unknown; expected 'min' or 'max'")
         if threshold_mode not in ("rel", "abs"):
             raise ValueError(f"threshold_mode {threshold_mode!r} is unknown; expected 'rel' or 'abs'")
         self.optimizer = optimizer; self.mode = mode; self.factor = factor
-        self.patience = patience; self.threshold = threshold
-        self.threshold_mode = threshold_mode
-        self.cooldown = int(cooldown)
-        self.cooldown_counter = 0
-        self.eps = float(eps)
+        self.patience = patience; self.threshold = threshold; self.threshold_mode = threshold_mode
+        self.cooldown = int(cooldown); self.cooldown_counter = 0; self.eps = float(eps)
         n_groups = max(1, len(getattr(optimizer, "param_groups", ())))
         if isinstance(min_lr, (list, tuple)):
             if len(min_lr) != n_groups:
                 raise ValueError(f"expected {n_groups} min_lrs, got {len(min_lr)}")
-            self.min_lrs = [float(v) for v in min_lr]
+            self.default_min_lr = None; self.min_lrs = [float(v) for v in min_lr]
         else:
-            self.min_lrs = [float(min_lr)] * n_groups
-        self.min_lr = min_lr
-        self.best = None; self.num_bad = 0
+            self.default_min_lr = float(min_lr); self.min_lrs = [float(min_lr)] * n_groups
+        self.mode_worse = float("inf") if mode == "min" else float("-inf")
+        self.best = self.mode_worse; self.num_bad_epochs = 0; self.last_epoch = 0
         self._last_lr = self._current_lrs()
+
+    @property
+    def num_bad(self):
+        return self.num_bad_epochs
+
+    @num_bad.setter
+    def num_bad(self, value):
+        self.num_bad_epochs = int(value)
 
     def _current_lrs(self):
         pgs = getattr(self.optimizer, "param_groups", None)
-        if pgs:
-            default_lr = float(getattr(self.optimizer, "lr", 0.0))
-            return [float(pg.get("lr", default_lr)) for pg in pgs]
-        return [float(getattr(self.optimizer, "lr", 0.0))]
+        default_lr = float(getattr(self.optimizer, "lr", 0.0))
+        return [float(pg.get("lr", default_lr)) for pg in pgs] if pgs else [default_lr]
 
     def _is_better(self, current, best):
         if self.mode == "min" and self.threshold_mode == "rel":
@@ -575,40 +558,54 @@ class ReduceLROnPlateau:
     def step(self, metric=None, epoch=None):
         if metric is None: return
         m = float(metric)
-        if _math.isnan(m):
-            better = False
+        if epoch is None:
+            self.last_epoch = self.last_epoch + 1
         else:
-            better = self.best is None or self._is_better(m, self.best)
+            import warnings as _warnings
+            _warnings.warn("The epoch parameter in `scheduler.step()` is deprecated.", UserWarning)
+            self.last_epoch = epoch
+        better = False if _math.isnan(m) else (self.best is None or self._is_better(m, self.best))
         if better:
-            self.best = m
-            self.num_bad = 0
+            self.best = m; self.num_bad_epochs = 0
         else:
-            self.num_bad += 1
+            self.num_bad_epochs += 1
         if self.cooldown_counter > 0:
-            self.cooldown_counter -= 1
-            self.num_bad = 0
-        if self.num_bad > self.patience:
+            self.cooldown_counter -= 1; self.num_bad_epochs = 0
+        if self.num_bad_epochs > self.patience:
             cur_lrs = self._current_lrs()
-            min_lrs = self.min_lrs
-            if len(min_lrs) < len(cur_lrs):
-                min_lrs = list(min_lrs) + [min_lrs[-1] if min_lrs else 0.0] * (len(cur_lrs) - len(min_lrs))
+            if len(self.min_lrs) != len(cur_lrs):
+                if self.default_min_lr is None:
+                    raise RuntimeError(f"Expected {len(self.min_lrs)} param groups for explicit min_lr, got {len(cur_lrs)}")
+                self.min_lrs = [self.default_min_lr] * len(cur_lrs)
             new_lrs = [
-                max(floor, lr * self.factor) if (lr - max(floor, lr * self.factor)) > self.eps else lr
-                for lr, floor in zip(cur_lrs, min_lrs)
+                max(fl, lr * self.factor) if (lr - max(fl, lr * self.factor)) > self.eps else lr
+                for lr, fl in zip(cur_lrs, self.min_lrs)
             ]
             _set_lrs(self.optimizer, new_lrs)
-            self._last_lr = list(new_lrs)
-            self.cooldown_counter = self.cooldown
-            self.num_bad = 0
+            self._last_lr = list(new_lrs); self.cooldown_counter = self.cooldown; self.num_bad_epochs = 0
             return
         self._last_lr = self._current_lrs()
 
-    def get_last_lr(self):
-        return list(self._last_lr)
+    def get_last_lr(self): return list(self._last_lr)
     def state_dict(self):
-        return {k: v for k, v in self.__dict__.items() if k != "optimizer"}
-    def load_state_dict(self, sd): self.__dict__.update(sd)
-
+        return {k: (list(v) if isinstance(v, list) else v) for k, v in self.__dict__.items() if k != "optimizer"}
+    def load_state_dict(self, sd):
+        state = {k: (list(v) if isinstance(v, list) else v) for k, v in sd.items()}
+        if "num_bad_epochs" not in state and "num_bad" in state:
+            state["num_bad_epochs"] = state.pop("num_bad")
+        else:
+            state.pop("num_bad", None)
+        if "default_min_lr" not in state and "min_lr" in state:
+            old_min = state.pop("min_lr")
+            state["default_min_lr"] = None if isinstance(old_min, (list, tuple)) else float(old_min)
+        else:
+            state.pop("min_lr", None)
+        mode = state.get("mode", self.mode)
+        state.setdefault("mode_worse", float("inf") if mode == "min" else float("-inf"))
+        if state.get("best") is None:
+            state["best"] = state["mode_worse"]
+        state.setdefault("last_epoch", 0)
+        self.__dict__.update(state)
 
 class SWALR(LRScheduler):
     def __init__(self, optimizer, swa_lr, anneal_epochs=10, anneal_strategy="cos",
@@ -633,14 +630,11 @@ class SWALR(LRScheduler):
             alpha = (1 - _math.cos(_math.pi * t)) / 2
         return [b + (s - b) * alpha for b, s in zip(self.base_lrs, self.swa_lrs)]
 
-
 def _swa_average(averaged_param, current_param, num_averaged):
     return averaged_param + (current_param - averaged_param) / (num_averaged + 1)
 
-
 def get_swa_avg_fn():
     return _swa_average
-
 
 class _EMAAverage:
     def __init__(self, decay):
@@ -649,10 +643,8 @@ class _EMAAverage:
     def __call__(self, averaged_param, current_param, num_averaged):
         return self.decay * averaged_param + (1.0 - self.decay) * current_param
 
-
 def get_ema_avg_fn(decay=0.999):
     return _EMAAverage(decay)
-
 
 class AveragedModel(jt.nn.Module):
     def __init__(self, model, device=None, avg_fn=None, multi_avg_fn=None, use_buffers=False):
@@ -695,7 +687,6 @@ class AveragedModel(jt.nn.Module):
         except EXPECTED as exc:
             swallowed("torch/lr_scheduler.py update_parameters: self.n_averaged.update(self.n_averaged + 1)", exc)
             self.n_averaged = jt.array(n + 1).int64()
-
 
 def _update_bn(loader, model, device=None):
     """Recompute BatchNorm running statistics over `loader`.
@@ -740,7 +731,6 @@ def _update_bn(loader, model, device=None):
                     swallowed("torch/lr_scheduler.py _update_bn: bn.momentum = mom", exc)
         if not was_training:
             model.eval()
-
 
 def _install_lr_scheduler(g, registry=None):
     """Torch-compatible schedulers over independent native-backed optimizers. Jittor reads
