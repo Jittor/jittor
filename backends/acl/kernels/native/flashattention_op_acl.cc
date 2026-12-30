@@ -289,6 +289,8 @@ namespace jittor
             const std::vector<std::vector<int64_t>> &shapes,
             const std::vector<aclTensor *> &tensors,
             int64_t expectedBlockSize,
+            int64_t kvAxis,
+            bool requireContiguousKv,
             aclTensor *&keyTensor,
             aclTensor *&valTensor,
             aclTensor *&keyView,
@@ -301,18 +303,43 @@ namespace jittor
                 const auto &cacheShape = shapes[1];
                 const bool axis0_kv = (cacheShape[0] == 2);
                 const bool axis1_kv = (cacheShape[1] == 2);
-                CHECK(axis0_kv != axis1_kv)
-                    << "Ambiguous or invalid 5D paged kv_cache shape ["
-                    << cacheShape[0] << ", " << cacheShape[1] << ", ...]; "
-                    << "pass separate 4D (key_cache, value_cache) tensors when num_blocks == 2";
+                bool use_axis1 = false;
+                if (kvAxis == 0)
+                {
+                    CHECK(axis0_kv)
+                        << "Invalid 5D paged kv_cache shape ["
+                        << cacheShape[0] << ", " << cacheShape[1]
+                        << ", ...] for kv_axis=0 (expected dim 0 == 2)";
+                    use_axis1 = false;
+                }
+                else if (kvAxis == 1)
+                {
+                    CHECK(axis1_kv)
+                        << "Invalid 5D paged kv_cache shape ["
+                        << cacheShape[0] << ", " << cacheShape[1]
+                        << ", ...] for kv_axis=1 (expected dim 1 == 2)";
+                    use_axis1 = true;
+                }
+                else
+                {
+                    CHECK(kvAxis == -1) << "Invalid kvAxis=" << kvAxis << " (expected -1, 0, or 1)";
+                    CHECK(axis0_kv != axis1_kv)
+                        << "Ambiguous or invalid 5D paged kv_cache shape ["
+                        << cacheShape[0] << ", " << cacheShape[1] << ", ...]; "
+                        << "specify kv_axis=0/1 or pass separate 4D (key_cache, value_cache) tensors when num_blocks == 2";
+                    use_axis1 = axis1_kv;
+                }
                 int64_t blocks = 0, blockSize = 0, width = 0, valueOffset = 0;
                 std::vector<int64_t> viewStrides;
-                if (axis1_kv)
+                if (use_axis1)
                 {
                     blocks = cacheShape[0];
                     blockSize = cacheShape[2];
                     width = cacheShape[3] * cacheShape[4];
-                    viewStrides = {2 * blockSize * width, width, 1};
+                    CHECK(!requireContiguousKv || blocks <= 1)
+                        << "FusedInferAttention requires contiguous paged K/V caches when num_blocks > 1; "
+                        << "use kv_axis=0 ([2, NB, BS, Hkv, D]) or separate 4D (key_cache, value_cache) tensors";
+                    viewStrides = {(blocks > 1 ? 2 : 1) * blockSize * width, width, 1};
                     valueOffset = blockSize * width;
                 }
                 else
@@ -514,7 +541,8 @@ namespace jittor
             if (attr->hasBlockTable)
             {
                 build_paged_kv_views(
-                    in_, inputShapes, inputTensors, attr->blockSize,
+                    in_, inputShapes, inputTensors, attr->blockSize, attr->kvAxis,
+                    /*requireContiguousKv=*/true,
                     keyTensor, valTensor, keyView, valView, next_idx);
             }
             else
@@ -723,7 +751,8 @@ namespace jittor
             CHECK(inputShapes[1].size() == 5);
             size_t next_idx = 2;
             build_paged_kv_views(
-                in_, inputShapes, inputTensors, attr->blockSize,
+                in_, inputShapes, inputTensors, attr->blockSize, attr->kvAxis,
+                /*requireContiguousKv=*/false,
                 keyTensor, valueTensor, keyView, valueView, next_idx);
             blockTable = inputTensors[next_idx];
             if (inputShapes.size() == 4)

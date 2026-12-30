@@ -422,6 +422,7 @@ namespace jittor
         bool hasAttenMask = false;
         int64_t blockSize = 0;
         bool hasBlockTable = false;
+        int64_t kvAxis = -1;
         vector<int64_t> actualSeqLengths;
         vector<int64_t> actualSeqLengthsKv;
     };
@@ -465,6 +466,7 @@ namespace jittor
         int64_t innerPrecise;
         int64_t blockSize = 0;
         bool hasBlockTable = false;
+        int64_t kvAxis = -1;
         vector<int64_t> actualSeqLengths;
     };
 

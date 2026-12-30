@@ -268,7 +268,7 @@ def _paged_attention_decode_acl(query, kv_cache, block_table, scale,
         (batch, query_shape[1], 1, query_shape[2])
     )
     output = PagedIncreFlashAttentionACL(
-        query_shape[1], cache_shape[3], cache_shape[2], scale, lengths
+        query_shape[1], cache_shape[3], cache_shape[2], scale, lengths, kv_axis=1
     )(packed_query, kv_cache, block_table)
     _paged_attention_decode_acl.backend_name = \
         "acl_paged_incre_flash_attention_v4"
