@@ -2217,5 +2217,50 @@ class TestStepCaptureDirectInputVariants(unittest.TestCase):
                 jt.gc()
             jt.core.graph_check()
 
+    def test_direct_variant_slotted_guard_object_and_bound_method_do_not_pin_caller_tensor(self):
+        """P1: __slots__-backed guard callables and their bound methods must be detected."""
+        import gc
+        import weakref
+
+        class _SlottedShapeGuard:
+            __slots__ = ("x",)
+
+            def __init__(self, x):
+                self.x = x
+
+            def __call__(self):
+                return int(self.x.shape[0])
+
+        for use_bound_method in (False, True):
+            with jt.flag_scope(use_cuda=1, check_graph=1):
+                def fn(x):
+                    guard_obj = _SlottedShapeGuard(x)
+                    guard_fn = guard_obj.__call__ if use_bound_method else guard_obj
+                    step_capture.guard(guard_fn)
+                    return x + 1.0
+
+                cap = jt.capture_step(fn)
+                try:
+                    a = jt.ones((512, 512), dtype="float32")
+                    b = jt.ones((512, 512), dtype="float32") * 2.0
+                    a.sync()
+                    b.sync()
+                    for _ in range(5):
+                        cap(a).sync()
+                    ref = weakref.ref(b)
+                    for _ in range(3):
+                        cap(b).sync()
+                    assert len(cap._direct_variants) == 0, (
+                        f"expected slotted guard (bound={use_bound_method}) to refuse direct variant"
+                    )
+                    del b
+                    gc.collect()
+                    assert ref() is None, (
+                        f"slotted guard (bound={use_bound_method}) pinned caller input tensor"
+                    )
+                finally:
+                    cap.invalidate()
+
+
 if __name__ == "__main__":
     unittest.main()

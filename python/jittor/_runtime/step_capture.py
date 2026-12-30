@@ -565,10 +565,12 @@ def _same_input_containers(lhs, rhs):
 
 
 def _guards_retain_any(guards, targets):
-    """Return True if any guard closure/bound state references a Var in `targets`."""
+    """Return True if any guard closure/bound/slot state references a Var in `targets`."""
     if not guards or not targets:
         return False
     import functools as _functools
+    import gc as _gc
+    import types as _types
     target_ids = {id(t) for t in targets}
     seen = set()
     stack = []
@@ -580,7 +582,9 @@ def _guards_retain_any(guards, targets):
         oid = id(obj)
         if oid in target_ids:
             return True
-        if oid in seen or obj is None or isinstance(obj, (bool, int, float, str, bytes, type)):
+        if (oid in seen or obj is None
+                or isinstance(obj, (bool, int, float, str, bytes, type,
+                                    _types.ModuleType, _types.CodeType))):
             continue
         seen.add(oid)
         if isinstance(obj, (tuple, list, set, frozenset)):
@@ -619,6 +623,26 @@ def _guards_retain_any(guards, targets):
             od = getattr(obj, "__dict__", None)
             if isinstance(od, dict):
                 stack.append(od)
+            for cls in type(obj).__mro__:
+                slots = cls.__dict__.get("__slots__")
+                if not slots:
+                    continue
+                if isinstance(slots, str):
+                    slots = (slots,)
+                for slot in slots:
+                    if slot in ("__dict__", "__weakref__"):
+                        continue
+                    if slot.startswith("__") and not slot.endswith("__"):
+                        attr = f"_{cls.__name__.lstrip('_')}{slot}"
+                    else:
+                        attr = slot
+                    try:
+                        stack.append(getattr(obj, attr))
+                    except AttributeError:
+                        pass
+            for ref in _gc.get_referents(obj):
+                if not isinstance(ref, (type, _types.ModuleType, _types.CodeType)):
+                    stack.append(ref)
     return False
 
 
