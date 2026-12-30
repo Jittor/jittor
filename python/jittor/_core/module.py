@@ -1031,7 +1031,9 @@ class Module:
                 yield name, module
 
     def add_module(self, name, module):
-        setattr(self, name ,module)
+        if module is None:
+            vars(self).setdefault("_module_none_names", set()).add(name)
+        setattr(self, name, module)
         return self
 
     def register_module(self, name, module):
@@ -1808,6 +1810,7 @@ Returns a handle that removes both halves.
         attributes = self.__dict__
         attributes.get("_buffer_names", set()).discard(key)
         attributes.get("_non_persistent_buffer_names", set()).discard(key)
+        attributes.get("_module_none_names", set()).discard(key)
 
     def __getattr__(self, key):
         return object.__getattribute__(self, key)
@@ -1864,10 +1867,12 @@ Returns a handle that removes both halves.
         return self._named_vars("buffers", recurse)
 
     def named_children(self,):
+        memo = set()
         childs = []
-        for k,v in self.__dict__.items():
-            if isinstance(v,Module):
-                childs.append((k,v))
+        for k, v in self.__dict__.items():
+            if isinstance(v, Module) and id(v) not in memo:
+                memo.add(id(v))
+                childs.append((k, v))
         return childs
 
     def _convert_float_vars(self, method):

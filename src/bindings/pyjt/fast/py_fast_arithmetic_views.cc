@@ -6,6 +6,7 @@
 #include "ops/binary_op.h"
 #include "ops/broadcast_to_op.h"
 #include "ops/unary_op.h"
+#include "ops/backend_dispatch.h"
 #include "ops/composite/array_op.h"
 #include <cmath>
 #include <cstring>
@@ -535,6 +536,8 @@ PyObject* eager_inplace_fallback[9] = {};
 PyObject* eager_getitem_fallback = nullptr;
 PyObject* eager_mean_fallback = nullptr;
 bool eager_mean_checked = false;
+PyObject* eager_sum_fallback = nullptr;
+bool eager_sum_checked = false;
 PyObject* eager_graph_replay_state = nullptr;
 PyObject* eager_core_dict = nullptr;
 PyObject* eager_orig_fast_getitem = nullptr;
@@ -1633,22 +1636,155 @@ bool match_pending_affine_f32(Var* y, Var*& out_src, float& out_a, float& out_b,
 }
 #endif
 
+
+#if defined(IS_CUDA) && !defined(IS_COREX)
+static inline bool parse_direct_reduce_args(
+    PyObject* const* args, Py_ssize_t n, PyObject* keywords,
+    bool& has_dim, int64& dim_val, bool& keepdim
+) {
+    has_dim = false;
+    dim_val = 0;
+    keepdim = false;
+    bool has_keepdim = false;
+    if (n > 2) return false;
+    if (n >= 1) {
+        PyObject* d = args[0];
+        if (d == Py_None) {
+            has_dim = false;
+        } else if (PyLong_CheckExact(d) && !PyBool_Check(d)) {
+            int overflow = 0;
+            dim_val = PyLong_AsLongLongAndOverflow(d, &overflow);
+            if (overflow || (dim_val == -1 && PyErr_Occurred())) {
+                PyErr_Clear();
+                return false;
+            }
+            has_dim = true;
+        } else {
+            return false;
+        }
+    }
+    if (n == 2) {
+        if (!PyBool_Check(args[1])) return false;
+        keepdim = (args[1] == Py_True);
+        has_keepdim = true;
+    }
+    if (keywords) {
+        static PyObject* k_dim = PyUnicode_InternFromString("dim");
+        static PyObject* k_keepdim = PyUnicode_InternFromString("keepdim");
+        const Py_ssize_t nkw = PyTuple_GET_SIZE(keywords);
+        for (Py_ssize_t i = 0; i < nkw; ++i) {
+            PyObject* k = PyTuple_GET_ITEM(keywords, i);
+            PyObject* v = args[n + i];
+            if (k == k_dim) {
+                if (n >= 1) return false;
+                if (v == Py_None) {
+                    has_dim = false;
+                } else if (PyLong_CheckExact(v) && !PyBool_Check(v)) {
+                    int overflow = 0;
+                    dim_val = PyLong_AsLongLongAndOverflow(v, &overflow);
+                    if (overflow || (dim_val == -1 && PyErr_Occurred())) {
+                        PyErr_Clear();
+                        return false;
+                    }
+                    has_dim = true;
+                } else {
+                    return false;
+                }
+            } else if (k == k_keepdim) {
+                if (has_keepdim || !PyBool_Check(v)) return false;
+                keepdim = (v == Py_True);
+                has_keepdim = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static inline PyObject* try_direct_reduce_method(
+    PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* keywords, bool is_mean
+) {
+    if (Py_TYPE(self) != reinterpret_cast<PyTypeObject*>(eager_tensor_type)
+            || Py_TYPE(self)->tp_getattro != PyObject_GenericGetAttr
+            || !eager_cuda_arithmetic(eager_autocast_order, eager_binding_thread)
+            || runtime_flag_cuda_kernel_math() != "strict") {
+        return nullptr;
+    }
+    bool has_dim = false;
+    int64 dim_val = 0;
+    bool keepdim = false;
+    if (!parse_direct_reduce_args(args, n, keywords, has_dim, dim_val, keepdim))
+        return nullptr;
+    PyObject** dict_ptr = _PyObject_GetDictPtr(self);
+    if (dict_ptr && *dict_ptr && PyDict_GET_SIZE(*dict_ptr) > 0) {
+        static PyObject* k_fc = PyUnicode_InternFromString("_jittor_torch_force_cpu");
+        static PyObject* k_disp = PyUnicode_InternFromString("_jt_op_dispatch");
+        PyObject* fc = PyDict_GetItem(*dict_ptr, k_fc);
+        if ((fc && fc != Py_False) || PyDict_GetItem(*dict_ptr, k_disp) != nullptr)
+            return nullptr;
+    }
+    if (has_blocking_torch_wrapper_state(self)) return nullptr;
+    if (has_dim && dim_val < -1) return nullptr;
+    const auto& entry = lookup_backend_op(BackendId::Cuda, BackendOpSlot::ReduceExt);
+    if (!entry.py_fn) return nullptr;
+    GraphEntryScope graph_entry{true};
+    Var* v = GET_RAW_PTR(VarHolder, self)->var;
+    if (!v || !v->is_finished() || v->num <= 0) return nullptr;
+    const NanoString dt = v->dtype();
+    if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16) return nullptr;
+    const int nd = static_cast<int>(v->shape.size());
+    if (nd < 1) return nullptr;
+    PyObjHolder dim_mode_hold;
+    PyObject* mode_arg = Py_True;
+    if (has_dim) {
+        if (dim_val == -1) {
+            mode_arg = Py_False;
+        } else {
+            if (dim_val != nd - 1) return nullptr;
+            dim_mode_hold.assign(PyLong_FromLongLong(dim_val));
+            if (!dim_mode_hold.obj) return nullptr;
+            mode_arg = dim_mode_hold.obj;
+        }
+    }
+    static PyObject* k_sum = PyLong_FromLong(6);
+    static PyObject* k_mean = PyLong_FromLong(7);
+    static PyObject* k_zero = PyFloat_FromDouble(0.0);
+    PyObject* rargs[5] = {
+        self,
+        is_mean ? k_mean : k_sum,
+        k_zero,
+        keepdim ? Py_True : Py_False,
+        mode_arg,
+    };
+    PyTensorFrontendScope frontend(Py_TYPE(self));
+    return entry.py_fn(rargs, 5);
+}
+#endif
+
 PyObject* eager_mean_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
-    if (n == 0 && !keywords
-            && Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
-            && Py_TYPE(self)->tp_getattro == PyObject_GenericGetAttr
-            && eager_cuda_arithmetic(eager_autocast_order, eager_binding_thread)
-            && !save_mem && !profiler_enable
-            && !graph_capture_active() && !state_capture_active()
-            && async_exec_inflight.load(std::memory_order_acquire) == 0
-            && runtime_flag_cuda_kernel_math() == "strict") {
-        try {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    try {
+        if (PyObject* direct = try_direct_reduce_method(self, args, n, keywords, true)) {
+            return direct;
+        }
+        if (PyErr_Occurred()) return nullptr;
+#if !defined(_WIN32)
+        // Preserve pending FP32 affine-mean fusion for unfinished `x.mean()`.
+        if (n == 0 && !keywords
+                && Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
+                && Py_TYPE(self)->tp_getattro == PyObject_GenericGetAttr
+                && eager_cuda_arithmetic(eager_autocast_order, eager_binding_thread)
+                && !save_mem && !profiler_enable
+                && !graph_capture_active() && !state_capture_active()
+                && async_exec_inflight.load(std::memory_order_acquire) == 0
+                && runtime_flag_cuda_kernel_math() == "strict") {
             GraphEntryScope entry{true};
             auto* holder = GET_RAW_PTR(VarHolder, self);
             Var* v = holder->var;
             const int cur_dev = current_device();
             if (v->dtype() == ns_float32 && v->num > 0
+                    && !v->is_finished() && !v->autograd_alias
                     && v->placement.explicit_backend
                     && v->placement.device.backend == BackendId::Cuda
                     && v->device_id == cur_dev && cur_dev >= 0 && cur_dev < 64
@@ -1661,20 +1797,7 @@ PyObject* eager_mean_call(PyObject* self, PyObject* const* args, Py_ssize_t n, P
                     PyObject* fc = PyDict_GetItem(*dict_ptr, k_fc);
                     if (fc && fc != Py_False) force_cpu = true;
                 }
-                if (!force_cpu && v->is_finished() && v->mem_ptr && v->allocator
-                        && v->allocator->is_cuda() && v->is_contiguous()
-                        && (!holder->view || v->storage_offset_bytes == 0)) {
-                    FastEagerCudaScope scope(cur_dev, true);
-                    VarPtr out_mean = alloc_cuda_var({}, ns_float32, cur_dev, true);
-                    StepTraceDirectOpScope trace("eager_mean", cur_dev, out_mean->size);
-                    if (fast_mean_nvrtc_launch_mean(
-                            static_cast<const float*>(v->mem_ptr),
-                            static_cast<float*>(out_mean->mem_ptr),
-                            v->num, cur_dev)) {
-                        return make_py_var_typed(Py_TYPE(self), std::move(out_mean), false);
-                    }
-                } else if (!force_cpu && !v->is_finished() && !v->autograd_alias
-                        && can_replace_pending_var(self, nullptr)) {
+                if (!force_cpu && can_replace_pending_var(self, nullptr)) {
                     Var* src = nullptr;
                     float a = 1.0f, b = 0.0f;
                     int mode = 0;
@@ -1698,13 +1821,31 @@ PyObject* eager_mean_call(PyObject* self, PyObject* const* args, Py_ssize_t n, P
                     }
                 }
             }
-        } catch (const std::exception& error) {
-            if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
-            return nullptr;
         }
+#endif
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
     }
 #endif
     PyObjHolder method(PyMethod_New(eager_mean_fallback, self));
+    if (!method.obj) return nullptr;
+    return PyObject_Vectorcall(method.obj, args, size_t(n), keywords);
+}
+
+PyObject* eager_sum_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    try {
+        if (PyObject* direct = try_direct_reduce_method(self, args, n, keywords, false)) {
+            return direct;
+        }
+        if (PyErr_Occurred()) return nullptr;
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    }
+#endif
+    PyObjHolder method(PyMethod_New(eager_sum_fallback, self));
     if (!method.obj) return nullptr;
     return PyObject_Vectorcall(method.obj, args, size_t(n), keywords);
 }
@@ -1716,25 +1857,52 @@ inline void install_eager_mean_if_ready() {
     static PyMethodDef mean_method = {
         "mean", reinterpret_cast<PyCFunction>(eager_mean_call),
         METH_FASTCALL | METH_KEYWORDS, nullptr};
-    PyObject* existing = PyDict_GetItemString(ttype->tp_dict, "mean");
-    if (!existing) return;
-    if (Py_TYPE(existing) == &PyMethodDescr_Type
-            && reinterpret_cast<PyMethodDescrObject*>(existing)->d_method == &mean_method) {
-        eager_mean_checked = true;
-        return;
-    }
-    if (PyFunction_Check(existing)) {
-        PyObject* fname = PyObject_GetAttrString(existing, "__name__");
-        bool is_method_mean = fname && PyUnicode_CheckExact(fname)
-            && strcmp(PyUnicode_AsUTF8(fname), "_method_mean") == 0;
-        Py_XDECREF(fname);
-        if (is_method_mean) {
-            replace_reference(eager_mean_fallback, existing);
-            PyObjHolder descr(PyDescr_NewMethod(ttype, &mean_method));
-            if (descr.obj && PyObject_SetAttrString(eager_tensor_type, "mean", descr.obj) == 0) {
+    static PyMethodDef sum_method = {
+        "sum", reinterpret_cast<PyCFunction>(eager_sum_call),
+        METH_FASTCALL | METH_KEYWORDS, nullptr};
+    if (!eager_mean_checked) {
+        PyObject* existing = PyDict_GetItemString(ttype->tp_dict, "mean");
+        if (existing) {
+            if (Py_TYPE(existing) == &PyMethodDescr_Type
+                    && reinterpret_cast<PyMethodDescrObject*>(existing)->d_method == &mean_method) {
                 eager_mean_checked = true;
-            } else {
-                PyErr_Clear();
+            } else if (PyFunction_Check(existing)) {
+                PyObject* fname = PyObject_GetAttrString(existing, "__name__");
+                bool is_method_mean = fname && PyUnicode_CheckExact(fname)
+                    && strcmp(PyUnicode_AsUTF8(fname), "_method_mean") == 0;
+                Py_XDECREF(fname);
+                if (is_method_mean) {
+                    replace_reference(eager_mean_fallback, existing);
+                    PyObjHolder descr(PyDescr_NewMethod(ttype, &mean_method));
+                    if (descr.obj && PyObject_SetAttrString(eager_tensor_type, "mean", descr.obj) == 0) {
+                        eager_mean_checked = true;
+                    } else {
+                        PyErr_Clear();
+                    }
+                }
+            }
+        }
+    }
+    if (!eager_sum_checked) {
+        PyObject* existing = PyDict_GetItemString(ttype->tp_dict, "sum");
+        if (existing) {
+            if (Py_TYPE(existing) == &PyMethodDescr_Type
+                    && reinterpret_cast<PyMethodDescrObject*>(existing)->d_method == &sum_method) {
+                eager_sum_checked = true;
+            } else if (PyFunction_Check(existing)) {
+                PyObject* fname = PyObject_GetAttrString(existing, "__name__");
+                bool is_method_sum = fname && PyUnicode_CheckExact(fname)
+                    && strcmp(PyUnicode_AsUTF8(fname), "_torch_var_sum") == 0;
+                Py_XDECREF(fname);
+                if (is_method_sum) {
+                    replace_reference(eager_sum_fallback, existing);
+                    PyObjHolder descr(PyDescr_NewMethod(ttype, &sum_method));
+                    if (descr.obj && PyObject_SetAttrString(eager_tensor_type, "sum", descr.obj) == 0) {
+                        eager_sum_checked = true;
+                    } else {
+                        PyErr_Clear();
+                    }
+                }
             }
         }
     }
@@ -1744,7 +1912,8 @@ inline void install_eager_mean_if_ready() {
 
 namespace compat_fast_detail {
 void maybe_install_eager_mean() {
-    if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked)) install_eager_mean_if_ready();
+    if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked || !eager_sum_checked))
+        install_eager_mean_if_ready();
 }
 } // namespace compat_fast_detail
 
@@ -1964,6 +2133,7 @@ PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
         for (size_t i = 0; i < 5; ++i) mul_offers[i] = PyUnicode_InternFromString(multiply_keys[i]);
     }
     eager_mean_checked = false;
+    eager_sum_checked = false;
     replace_reference(eager_tensor_type, tensor_type);
     replace_reference(eager_autocast_order, autocast_order);
     eager_binding_thread = PyThreadState_GetID(PyThreadState_Get());

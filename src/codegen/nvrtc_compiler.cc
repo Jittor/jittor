@@ -818,10 +818,10 @@ static std::string emit_unary_expr(NanoString op, const std::string& x, NvrtcDTy
         }
         std::string f = emit_as_float(x, tx);
         if (ty == NvrtcDType::F16) {
-            return "_jt_f32_to_f16(1.0f / (1.0f + expf(fminf(-(" + f + "), 30.0f))))";
+            return "_jt_f32_to_f16(1.0f / (1.0f + expf(-(" + f + "))))";
         }
         if (ty == NvrtcDType::BF16) {
-            return "_jt_f32_to_bf16(1.0f / (1.0f + expf(fminf(-(" + f + "), 300.0f))))";
+            return "_jt_f32_to_bf16(1.0f / (1.0f + expf(-(" + f + "))))";
         }
         return "(1.0f / (1.0f + expf(-(" + f + "))))";
     }

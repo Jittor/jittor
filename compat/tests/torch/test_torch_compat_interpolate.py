@@ -322,5 +322,149 @@ class TestUpsampleModules(Base):
         both_devices(body)
 
 
+    def test_trilinear_5d_and_upsample(self):
+        # Regression for #19177: 5D trilinear interpolate/Upsample (forward + backward)
+        def body(dev):
+            x = torch.arange(1 * 2 * 2 * 3 * 2, dtype=torch.float32, device=dev).reshape(1, 2, 2, 3, 2)
+            y_sf = torch.nn.functional.interpolate(x, scale_factor=2, mode="trilinear", align_corners=False)
+            self.assertEqual(tuple(y_sf.shape), (1, 2, 4, 6, 4))
+            self.assertEqual(y_sf.device.type, dev)
+            self.ac(float(y_sf.sum().item()), 2208.0, atol=1e-4, msg=f"trilinear sf=2 {dev}")
+            self.ac(y_sf.reshape(-1)[:6].cpu().numpy(), [0.0, 0.25, 0.75, 1.0, 0.5, 0.75], atol=1e-5, msg=f"trilinear head {dev}")
+
+            y_sz = torch.nn.functional.interpolate(x, size=(4, 6, 4), mode="trilinear", align_corners=False)
+            self.ac(y_sz.cpu().numpy(), y_sf.cpu().numpy(), atol=1e-5, msg=f"trilinear size=464 {dev}")
+
+            y_up = torch.nn.Upsample(scale_factor=2, mode="trilinear")(x)
+            self.ac(y_up.cpu().numpy(), y_sf.cpu().numpy(), atol=1e-5, msg=f"Upsample trilinear {dev}")
+
+            y_ac = torch.nn.functional.interpolate(x, scale_factor=2, mode="trilinear", align_corners=True)
+            self.ac(y_ac.reshape(-1)[:6].cpu().numpy(), [0.0, 1/3, 2/3, 1.0, 0.8, 1.0 + 1/3 * 0.4], atol=1e-5, msg=f"trilinear ac=True {dev}")
+
+            y_frac_f = torch.nn.functional.interpolate(
+                x, scale_factor=(1.5, 1.2, 1.5), mode="trilinear", align_corners=False, recompute_scale_factor=False
+            )
+            y_frac_t = torch.nn.functional.interpolate(
+                x, scale_factor=(1.5, 1.2, 1.5), mode="trilinear", align_corners=False, recompute_scale_factor=True
+            )
+            self.assertEqual(tuple(y_frac_f.shape), (1, 2, 3, 3, 3))
+            self.ac(float(y_frac_f.sum().item()), 597.0, atol=1e-4, msg=f"trilinear frac recomp=False {dev}")
+            self.ac(float(y_frac_t.sum().item()), 621.0, atol=1e-4, msg=f"trilinear frac recomp=True {dev}")
+
+            y_eq = torch.nn.functional.interpolate(x, scale_factor=(1.2, 1.1, 1.2), mode="trilinear", align_corners=False)
+            self.ac(y_eq.cpu().numpy(), x.cpu().numpy(), atol=1e-6, msg=f"trilinear out==in {dev}")
+
+            y_mix = torch.nn.functional.interpolate(x, scale_factor=(1.2, 2.0, 1.2), mode="trilinear", align_corners=False)
+            self.ac(float(y_mix.sum().item()), 510.0, atol=1e-4, msg=f"trilinear mixed {dev}")
+            self.ac(y_mix.reshape(-1)[:6].cpu().numpy(), [0.0, 0.75, 0.5, 1.25, 1.5, 2.25], atol=1e-5, msg=f"trilinear mixed head {dev}")
+
+            # Backward parity against PyTorch 2.11 oracle
+            xg = x.clone().requires_grad_(True)
+            yg = torch.nn.functional.interpolate(xg, scale_factor=(1.5, 2.0, 1.5), mode="trilinear", align_corners=False)
+            w = torch.arange(1, yg.numel() + 1, dtype=torch.float32, device=dev).reshape(yg.shape)
+            (yg * w).sum().backward()
+            self.ac(float(xg.grad.sum().item()), 5886.0, atol=1e-3, msg=f"trilinear bwd sum {dev}")
+            self.ac(xg.grad.reshape(-1)[:6].cpu().numpy(), [41.4375, 47.4375, 66.75, 72.75, 92.0625, 98.0625], atol=1e-4, msg=f"trilinear bwd head {dev}")
+
+            with self.assertRaises(NotImplementedError):
+                torch.nn.functional.interpolate(torch.ones(1, 2, 3, 4, device=dev), scale_factor=2, mode="trilinear")
+            with self.assertRaises(ValueError):
+                torch.nn.functional.interpolate(x, size=(4, 6), mode="trilinear")
+
+            # Integer dtypes must be rejected even on identity or zero-sized output shapes
+            xi = torch.arange(8, dtype=torch.int64, device=dev).reshape(1, 1, 2, 2, 2)
+            with self.assertRaises(RuntimeError):
+                torch.nn.functional.interpolate(xi, scale_factor=2, mode="trilinear")
+            with self.assertRaises(RuntimeError):
+                torch.nn.functional.interpolate(xi, size=(2, 2, 2), mode="trilinear")
+
+            # Empty spatial input must raise; empty batch remains valid
+            with self.assertRaises(RuntimeError):
+                torch.nn.functional.interpolate(torch.empty((1, 1, 0, 3, 4), device=dev), size=(2, 3, 4), mode="trilinear")
+            y_empty_batch = torch.nn.functional.interpolate(
+                torch.empty((0, 2, 2, 3, 2), dtype=torch.float32, device=dev), scale_factor=2, mode="trilinear"
+            )
+            self.assertEqual(tuple(y_empty_batch.shape), (0, 2, 4, 6, 4))
+
+            # fp16 / bf16 / fp64 dtype preservation
+            for dt in (torch.float16, torch.bfloat16, torch.float64):
+                xd = x.to(dt)
+                yd = torch.nn.functional.interpolate(xd, scale_factor=2, mode="trilinear", align_corners=False)
+                self.assertEqual(yd.dtype, dt)
+                self.assertEqual(tuple(yd.shape), (1, 2, 4, 6, 4))
+
+            # Zero-sized output preserves shape, device, and autograd connectivity
+            xz = x.clone().requires_grad_(True)
+            yz = torch.nn.functional.interpolate(xz, size=(0, 3, 2), mode="trilinear", align_corners=False)
+            self.assertEqual(tuple(yz.shape), (1, 2, 0, 3, 2))
+            self.assertEqual(yz.device.type, dev)
+            self.assertTrue(yz.requires_grad)
+            yz.sum().backward()
+            self.ac(xz.grad.cpu().numpy(), np.zeros_like(x.cpu().numpy()), atol=1e-6, msg=f"trilinear zero grad {dev}")
+
+        both_devices(body)
+
+    def test_area_size_validation_and_zero_output(self):
+        # Regression for #19173: 3D/4D/5D area size length check and empty zero-size output
+        def body(dev):
+            x1 = torch.arange(1.0, 5.0, device=dev).reshape(1, 1, 4)
+            with self.assertRaises(ValueError):
+                torch.nn.functional.interpolate(x1, size=(2, 3), mode="area")
+            with self.assertRaises(ValueError):
+                torch.nn.functional.interpolate(torch.ones(1, 2, 2, 2, device=dev), size=(1, 2, 3), mode="area")
+            with self.assertRaises(ValueError):
+                torch.nn.functional.interpolate(torch.ones(1, 2, 2, 2, 2, device=dev), size=(1, 2), mode="area")
+
+            y1 = torch.nn.functional.interpolate(x1, size=(0,), mode="area")
+            self.assertEqual(tuple(y1.shape), (1, 1, 0))
+            self.assertEqual(y1.device.type, dev)
+            y1_int = torch.nn.functional.interpolate(x1, size=0, mode="area")
+            self.assertEqual(tuple(y1_int.shape), (1, 1, 0))
+
+            y2 = torch.nn.functional.interpolate(torch.ones(1, 2, 2, 2, device=dev), size=(0, 0), mode="area")
+            self.assertEqual(tuple(y2.shape), (1, 2, 0, 0))
+            self.assertEqual(y2.device.type, dev)
+            y2_partial = torch.nn.functional.interpolate(torch.ones(1, 2, 2, 2, device=dev), size=(0, 2), mode="area")
+            self.assertEqual(tuple(y2_partial.shape), (1, 2, 0, 2))
+
+            y3 = torch.nn.functional.interpolate(torch.ones(1, 2, 2, 2, 2, device=dev), scale_factor=0.1, mode="area")
+            self.assertEqual(tuple(y3.shape), (1, 2, 0, 0, 0))
+            self.assertEqual(y3.device.type, dev)
+
+            with self.assertRaises(RuntimeError):
+                torch.nn.functional.interpolate(x1, size=(-1,), mode="area")
+            with self.assertRaises(ValueError):
+                torch.nn.functional.interpolate(x1, size=(2,), mode="area", align_corners=False)
+            with self.assertRaises(RuntimeError):
+                torch.nn.functional.interpolate(torch.empty((1, 1, 0), device=dev), size=(2,), mode="area")
+
+        both_devices(body)
+
+    def test_bilinear_bicubic_out_eq_in_scale_factor(self):
+        # Regression for #19160: bilinear mixed out==in axis vs bicubic whole-shape out==in identity
+        def body(dev):
+            xb = torch.arange(15, dtype=torch.float32, device=dev).reshape(1, 1, 3, 5)
+            yb = torch.nn.functional.interpolate(xb, scale_factor=(1.2, 1.4), mode="bilinear")
+            self.assertEqual(tuple(yb.shape), (1, 1, 3, 7))
+            self.ac(float(yb.sum().item()), 123.66667, atol=1e-4, msg=f"bilinear mixed sum {dev}")
+            self.ac(float(yb[0, 0, 1, 0].item()), 3.75, atol=1e-5, msg=f"bilinear mixed row1 {dev}")
+
+            # Whole-shape out==in remains identity for both bilinear and bicubic
+            x4 = torch.arange(16, dtype=torch.float32, device=dev).reshape(1, 1, 4, 4)
+            yb_eq = torch.nn.functional.interpolate(x4, scale_factor=(1.2, 1.2), mode="bilinear")
+            self.ac(yb_eq.cpu().numpy(), x4.cpu().numpy(), atol=1e-6, msg=f"bilinear eq {dev}")
+
+            for ac in (None, False, True):
+                xc = torch.arange(4, dtype=torch.float32, device=dev).reshape(1, 1, 2, 2)
+                yc = torch.nn.functional.interpolate(xc, scale_factor=1.2, mode="bicubic", align_corners=ac)
+                self.ac(yc.cpu().numpy(), xc.cpu().numpy(), atol=1e-6, msg=f"bicubic eq ac={ac} {dev}")
+
+            # Nearest keeps per-axis out==in identity
+            yn = torch.nn.functional.interpolate(xb, scale_factor=(1.2, 1.4), mode="nearest")
+            self.ac(float(yn.sum().item()), 141.0, atol=1e-5, msg=f"nearest mixed {dev}")
+
+        both_devices(body)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
