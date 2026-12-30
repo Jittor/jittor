@@ -10,6 +10,10 @@ from jittor._runtime.graph_replay import _module_regions
 from .frontend import _default_tensor_dtype, make_parameter_type, tensor_frontend
 from .parameter_containers import make_parameter_containers
 from .nn_adoption import (
+    _recurrent_all_weights,
+    sequential_module_setattr_step,
+    validate_module_setattr_overwrite,
+    sync_sequential_modules_attr,
     _EMPTY_EXTERNAL, _can_skip_sequential_external_scan, _constructor_external_objects,
     _is_adopted_sequential_container, _is_primitive, adopt_owned_children,
 )
@@ -35,19 +39,6 @@ def _lstm_execute(self, input, hx=None):
     return self._torch_native_layer.execute(self, input, hx)
 
 
-def _recurrent_all_weights(module):
-    """Resolve live parameters in Torch layer, direction and gate-group order."""
-    names = ["weight_ih", "weight_hh"]
-    if module.bias:
-        names.extend(("bias_ih", "bias_hh"))
-    if module.proj_size:
-        names.append("weight_hr")
-    directions = ("", "_reverse") if module.bidirectional else ("",)
-    return [
-        [getattr(module, f"{name}_l{layer}{direction}") for name in names]
-        for layer in range(module.num_layers)
-        for direction in directions
-    ]
 
 
 def module_setattr(module, name, value):
@@ -55,28 +46,34 @@ def module_setattr(module, name, value):
     attributes = vars(module)
     if attributes.get("_native_parameter_construction", False):
         return owner.native_module.__setattr__(module, name, value)
-    layers = attributes.get("layers")
-    if layers is not None and isinstance(module, owner.sequential_type) and name in layers:
-        if value is not None and not isinstance(value, owner.native_module):
-            raise TypeError(f"cannot assign '{type(value).__name__}' as child module '{name}'")
-        # Sequential's registry, traversal and forward all read this mapping.
-        layers[name] = value
-        return
     tv = type(value)
+    sync_sequential_modules = False
+    if isinstance(module, owner.sequential_type) and isinstance(name, str):
+        handled, sync_sequential_modules = sequential_module_setattr_step(module, owner, attributes, name, value, tv)
+        if handled:
+            return
+    if value is None:
+        return owner.native_module.__setattr__(module, name, value)
+    param_type = owner.Parameter
+    is_param = tv is param_type or (
+        tv not in (int, float, bool, str, bytes, owner.tensor_type)
+        and isinstance(value, param_type)
+    )
+    is_buffer_wrapper = getattr(tv, "_torch_is_buffer", False)
+    is_mod = isinstance(value, owner.native_module)
+    is_var = is_param or tv is owner.tensor_type or isinstance(value, owner.var_type)
+    validate_module_setattr_overwrite(owner, attributes, name, tv, is_param, is_var, is_mod, is_buffer_wrapper)
     if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
         object.__setattr__(module, name, value)
         return
-    if value is None:
-        return owner.native_module.__setattr__(module, name, value)
-    if getattr(tv, "_torch_is_buffer", False) and not name.startswith("_"):
+    if is_buffer_wrapper and not name.startswith("_"):
+        attributes.setdefault("_parameter_names", set()).discard(name)
+        attributes.setdefault("_non_parameter_names", set()).discard(name)
+        if name in attributes and isinstance(attributes[name], owner.native_module):
+            del attributes[name]
         module.register_buffer(name, value, persistent=getattr(value, "persistent", True))
         return
-    param_type = owner.Parameter
-    is_param = tv is param_type
-    is_var = is_param or tv is owner.tensor_type or isinstance(value, owner.var_type)
     if is_var:
-        if not is_param:
-            is_param = isinstance(value, param_type)
         if not name.startswith("_"):
             parameters = attributes.setdefault("_parameter_names", set())
             non_parameters = attributes.setdefault("_non_parameter_names", set())
@@ -101,10 +98,12 @@ def module_setattr(module, name, value):
     # blocks, where torch lists it after, and anything pairing parameters by
     # position paired the wrong ones.
     if isinstance(value, owner.native_module):
-        if name in attributes and not isinstance(attributes[name], owner.module_or_var):
+        if name in attributes and not isinstance(attributes[name], owner.module_or_var) and name not in attributes.get("_module_none_names", ()):
             del attributes[name]
         return owner.native_module.__setattr__(module, name, value)
     object.__setattr__(module, name, value)
+    if sync_sequential_modules:
+        sync_sequential_modules_attr(module, attributes)
 
 
 #: The native module call (`src/bindings/pyjt/py_module_call.h`), once the
@@ -626,6 +625,7 @@ class NNFrontendOwner:
         self.native_module = backend.nn.Module
         self.var_type = getattr(backend, "Var", ())
         self.sequential_type = getattr(backend.nn, "Sequential", ())
+        self._adapted_sequential_type = None
         self.module_or_var = (
             (self.native_module, self.var_type)
             if isinstance(self.var_type, type)
@@ -727,6 +727,8 @@ class NNFrontendOwner:
         })
         adapted = type(native.__name__, (bridge, self.Module), namespace)
         self.adapters[native] = adapted
+        if native is self.sequential_type:
+            self._adapted_sequential_type = adapted
         return adapted
 
     def copy_module(self, source, name):

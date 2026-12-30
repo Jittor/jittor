@@ -80,38 +80,19 @@ class flag_scope(_call_no_record_scope):
     def __enter__(self):
         jt_flags = self.jt_flags
         if "use_cuda" not in jt_flags and "use_acl" not in jt_flags:
-            # Most scopes set no device flag -- `no_grad`, `compile_options`
-            # around a `jt.code` -- and for them the device steps below are
-            # no-ops: nothing to push, nothing to flush. This is the same
-            # sequence without them; it runs around every such op.
-            flags_bk = {}
-            self._flags_bk_stack.append([flags_bk, None])
+            # A scope owns every requested flag, even if entering it needs
+            # no write. Code inside the block can still change that flag.
+            # Snapshot before the first write so aliases see one state.
+            saved = {key: getattr(flags, key) for key in jt_flags}
+            self._flags_bk_stack.append((saved, None))
             try:
-                if len(jt_flags) == 1:
-                    # A lone flag cannot alias another one, so there is no
-                    # snapshot to take before the write.
-                    for k, v in jt_flags.items():
-                        origin = getattr(flags, k)
-                        if not isinstance(origin, dict) and origin == v:
-                            return
-                        flags_bk[k] = origin
-                        if isinstance(origin, dict):
-                            for ok, ov in origin.items():
-                                if ok not in v:
-                                    v[ok] = ov
-                        setattr(flags, k, v)
-                    return
-                originals = {key: getattr(flags, key) for key in jt_flags}
-                for k, v in jt_flags.items():
-                    origin = originals[k]
-                    if not isinstance(origin, dict) and origin == v:
+                for key, value in jt_flags.items():
+                    original = saved[key]
+                    if isinstance(original, dict):
+                        value = {**original, **value}
+                    elif original == value:
                         continue
-                    flags_bk[k] = origin
-                    if isinstance(origin, dict):
-                        for ok, ov in origin.items():
-                            if ok not in v:
-                                v[ok] = ov
-                    setattr(flags, k, v)
+                    setattr(flags, key, value)
             except BaseException:
                 self.__exit__(*_sys.exc_info())
                 raise
@@ -138,9 +119,7 @@ class flag_scope(_call_no_record_scope):
                 flags_bk[k] = origin
                 # merge dict attrs
                 if isinstance(origin, dict):
-                    for ok, ov in origin.items():
-                        if ok not in v:
-                            v[ok] = ov
+                    v = {**origin, **v}
                 setattr(flags, k, v)
         except BaseException:
             # A failed entry is already unwinding. Do not flush pending work
@@ -161,7 +140,8 @@ class flag_scope(_call_no_record_scope):
             restore_error = None
             for k, v in flags_bk.items():
                 try:
-                    setattr(flags, k, v)
+                    if getattr(flags, k) != v:
+                        setattr(flags, k, v)
                 except BaseException:
                     if restore_error is None:
                         restore_error = _sys.exc_info()

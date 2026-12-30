@@ -229,9 +229,8 @@ from .codegen import (
     gen_jit_flags,
     parse_var_members,
     gen_jit_op_maker,
-    _VAR_MEMBER_DECL,
-    _VAR_MEMBER_LOOSE,
 )
+from jittor_utils.cxx_source import _VAR_MEMBER_DECL, _VAR_MEMBER_LOOSE
 
 from .compilation import (
     _source_path,

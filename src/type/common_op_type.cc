@@ -102,6 +102,10 @@ struct CommonOpType : OpByType {
             if (!types.count(args[i]))
                 return "";
         }
+        if (args.size() >= 4 && args[0] == "cast" && args[1] == "uint8" &&
+                (args[3] == "float32" || args[3] == "float64")) {
+            return format("((uint8)(int64)($2))", args);
+        }
         auto& cuda_map = common_op_type_cuda_map;
 
         static unordered_map<string,string> cpu_map = {

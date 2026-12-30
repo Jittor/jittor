@@ -4,7 +4,7 @@ import math
 import weakref
 import jittor as jt
 from jittor import nn
-from functools import lru_cache
+from functools import lru_cache, wraps
 from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._runtime.backend_libraries import library_resource
 from jittor._runtime.dispatch import backend_op, optional_kernel, select_kernel
@@ -3094,6 +3094,23 @@ def _record_strided_softmax(out, src, norm_dim, mul_scale):
         tuple(int(s) for s in out.shape),
     )
     weakref.finalize(out, _STRIDED_SOFTMAX_PENDING.pop, oid, None)
+
+
+def wrap_index_select(native):
+    """Record CUDA row gathers for a possible strided softmax fusion."""
+    @wraps(native)
+    def index_select_entry(input, dim, indices):
+        out = native(input, dim, indices)
+        if (jt.flags.no_grad and isinstance(out, jt.Var)
+                and isinstance(input, jt.Var) and isinstance(indices, jt.Var)
+                and (dim == 0 or dim == -input.ndim)
+                and input.ndim == 2 and indices.ndim == 1
+                and input.placement_backend == 1 and indices.placement_backend == 1):
+            record_pending_row_gather(out, input, indices)
+        return out
+
+    index_select_entry._native_index_select = native
+    return index_select_entry
 
 
 def record_pending_row_gather(out, table, indices):

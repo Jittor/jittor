@@ -44,6 +44,10 @@ def _close_contraction(value, expected, dtype, device):
 def _device_scope_and_no_fallbacks(request):
     before = jt.core.backend_fallback_count()
     device = request.node.callspec.params['device']
+    # Only CUDA-specific cases require that backend. The general dtype
+    # sweep also uses the torch "cuda" spelling on ACL and ROCm builds.
+    if device == "cuda" and request.node.get_closest_marker("cuda"):
+        _test_capability.require_accelerator("cuda")
     # Native scalar factories follow the ambient backend. Exercise each
     # declared device under its own runtime scope, including on NPU hosts.
     with jt.runtime.scope(use_cuda=int(device != 'cpu')):
@@ -95,11 +99,11 @@ def test_pow_forward_and_both_input_gradients(device, dtype, spelling):
 
 
 @pytest.mark.parametrize("device,dtype", [
-    ("cpu", "bfloat16"), ("cuda", "bfloat16"), ("cuda", "float16"),
+    ("cpu", "bfloat16"),
+    pytest.param("cuda", "bfloat16", marks=pytest.mark.cuda),
+    pytest.param("cuda", "float16", marks=pytest.mark.cuda),
 ])
 def test_scalar_cube_uses_storage_precision_between_multiplications(device, dtype):
-    if device == "cuda":
-        _test_capability.require_accelerator("cuda")
     values = np.linspace(-3, 3, 129, dtype=np.float32)
     x = torch.tensor(values, dtype=getattr(torch, dtype), device=device, requires_grad=True)
     upstream = torch.tensor(np.linspace(.125, 1.125, 129, dtype=np.float32),

@@ -686,6 +686,8 @@ aclnnStatus try_grouped_matmul(
 
 void exec_acl_tile_contraction(Op *op) {
     auto *p = static_cast<Tile *>(op);
+    USER_CHECK(!p->saved)
+        << "tile_contraction(acl): saved preactivation output is not supported on ACL";
     if (!p->y->num) return;
 
     Allocator *alloc = runtime_executor().allocator;
