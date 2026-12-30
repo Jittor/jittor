@@ -131,7 +131,7 @@ __device__ __forceinline__ void t0_store_f32(void* p, int32_t idx, T0DType dt, f
         case T0DType::I32:  static_cast<int32_t*>(p)[idx] = static_cast<int32_t>(v); break;
         case T0DType::I64:  static_cast<int64_t*>(p)[idx] = static_cast<int64_t>(v); break;
         case T0DType::I8:   static_cast<int8_t*>(p)[idx] = static_cast<int8_t>(v); break;
-        case T0DType::U8:   static_cast<uint8_t*>(p)[idx] = static_cast<uint8_t>(v); break;
+        case T0DType::U8:   static_cast<uint8_t*>(p)[idx] = static_cast<uint8_t>(static_cast<int64_t>(v)); break;
         case T0DType::BOOL: static_cast<uint8_t*>(p)[idx] = (v != 0.0f) ? 1 : 0; break;
         default: break;
     }
@@ -146,7 +146,7 @@ __device__ __forceinline__ void t0_store_f64(void* p, int32_t idx, T0DType dt, d
         case T0DType::I32:  static_cast<int32_t*>(p)[idx] = static_cast<int32_t>(v); break;
         case T0DType::I64:  static_cast<int64_t*>(p)[idx] = static_cast<int64_t>(v); break;
         case T0DType::I8:   static_cast<int8_t*>(p)[idx] = static_cast<int8_t>(v); break;
-        case T0DType::U8:   static_cast<uint8_t*>(p)[idx] = static_cast<uint8_t>(v); break;
+        case T0DType::U8:   static_cast<uint8_t*>(p)[idx] = static_cast<uint8_t>(static_cast<int64_t>(v)); break;
         case T0DType::BOOL: static_cast<uint8_t*>(p)[idx] = (v != 0.0) ? 1 : 0; break;
         default: break;
     }
@@ -270,8 +270,6 @@ __device__ __forceinline__ float t0_apply_unary_f32(T0UnaryOp op, float x, T0DTy
         case T0UnaryOp::Tanh:     return ::tanhf(x);
         case T0UnaryOp::Atanh:    return ::atanhf(x);
         case T0UnaryOp::Sigmoid: {
-            if (ty == T0DType::F16) return 1.0f / (1.0f + ::expf(::fminf(-x, 30.0f)));
-            if (ty == T0DType::BF16) return 1.0f / (1.0f + ::expf(::fminf(-x, 300.0f)));
             return 1.0f / (1.0f + ::expf(-x));
         }
         case T0UnaryOp::Erf:      return ::erff(x);

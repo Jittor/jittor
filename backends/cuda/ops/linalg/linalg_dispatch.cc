@@ -368,6 +368,54 @@ PyObject* cuda_dispatch_sdpa(PyObject* const* args, Py_ssize_t nargs) {
         is_causal, seq_major_out, scale_val, has_scale));
 }
 
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+static PyObject* cuda_direct_bmm_rank3(PyObject* a_obj, PyObject* b_obj, PyObject* tensor_type) {
+    if (backend_deterministic_algorithms_enabled()) return nullptr;
+    auto launcher = lookup_cuda_packed_bmm_launcher();
+    if (!launcher) return nullptr;
+    DirectExecOptions opts{};
+    opts.require_contiguous = true;
+    opts.require_zero_offset = true;
+    opts.allow_empty = false;
+    opts.check_autograd = true;
+    DirectExecTarget target;
+    Var* av = nullptr;
+    Var* bv = nullptr;
+    if (!can_direct_exec_cuda(a_obj, b_obj, av, bv, target, opts)) return nullptr;
+    const NanoString dt = av->dtype();
+    if (bv->dtype() != dt || (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16))
+        return nullptr;
+    if (av->shape.size() != 3 || bv->shape.size() != 3) return nullptr;
+    const int64_t B = av->shape[0];
+    const int64_t M = av->shape[1];
+    const int64_t K = av->shape[2];
+    const int64_t N = bv->shape[2];
+    if (bv->shape[0] != B || bv->shape[1] != K) return nullptr;
+    if (B <= 0 || M <= 0 || K <= 0 || N <= 0) return nullptr;
+    if (B > INT_MAX || M > INT_MAX || K > INT_MAX || N > INT_MAX) return nullptr;
+    // Preserve specialized tiny FP32 kernels (K<=4 or N<=4) and FP32 row products (M==1).
+    if (dt == ns_float32 && (M == 1 || K <= 4 || N <= 4)) return nullptr;
+    // Checked int64 matrix stride bounds before opening scope.
+    if (M > INT64_MAX / K || K > INT64_MAX / N || M > INT64_MAX / N) return nullptr;
+    const int64_t mn = M * N;
+    if (B > INT64_MAX / mn) return nullptr;
+    PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(tensor_type));
+    return run_direct_cuda_single(
+        target, NanoVector{B, M, N}, dt,
+        [&](Var* out, DirectExecCudaScope& sc) -> bool {
+            sc.arm_launch();
+            return launcher(av->mem_ptr, bv->mem_ptr, out->mem_ptr, B, M, K, N, dt);
+        });
+}
+
+struct RegisterCudaBmmDirectDispatch {
+    RegisterCudaBmmDirectDispatch() {
+        register_cuda_bmm_direct_dispatch(&cuda_direct_bmm_rank3);
+    }
+};
+static RegisterCudaBmmDirectDispatch g_reg_cuda_bmm_direct_dispatch;
+#endif
+
 // ---------------- Static Registration Table ----------------
 
 RegisterBackendOp reg_cuda_dot          (BackendId::Cuda, BackendOpSlot::Dot,          cuda_dispatch_dot,           "fast_dot",           kDtypeFloat3);

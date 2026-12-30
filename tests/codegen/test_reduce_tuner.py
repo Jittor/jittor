@@ -17,6 +17,7 @@ import time
 import numpy as np
 from _helpers.logs import find_log_with_re
 from _helpers.tuner_parser import simple_parser
+from _helpers.tuner_normalization import cpu_tile, normalization_candidates
 
 class TestReduceTuner(unittest.TestCase):
     @classmethod
@@ -28,7 +29,8 @@ class TestReduceTuner(unittest.TestCase):
         a.data
 
         with jt.log_capture_scope(
-            log_v=0, log_vprefix="tuner_manager=100",
+            log_v=0, log_vprefix="tuner_manager=100", enable_tuner=1,
+            l1_cache_size=32768,
             # this value is used for force compile
             compile_options={"test_reduce_tuner":1}
         ) as logs:
@@ -45,7 +47,17 @@ class TestReduceTuner(unittest.TestCase):
 
     @jt.flag_scope(use_cuda=0)
     def test_reduce_tuner(self):
-        self.check(8192,8192, 0, 0, 0, 5, 0)
+        self.check(256, 256, 0, 0, 0, 5, 0)
+
+    @jt.flag_scope(use_cuda=0)
+    def test_reduce_tuner_with_32k_l1(self):
+        self.assertEqual(normalization_candidates(jt, "reduce"),
+                         [cpu_tile(2048)])
+
+    @jt.flag_scope(use_cuda=0)
+    def test_tile_fits_at_least_one_element(self):
+        candidates = normalization_candidates(jt, "reduce", cache_bytes=1, size=128)
+        self.assertEqual(candidates, [cpu_tile(1)])
 
 
 class TestReduceTunerCuda(unittest.TestCase):
@@ -63,11 +75,14 @@ class TestReduceTunerCuda(unittest.TestCase):
         with jt.flag_scope(use_cuda=1):
             a = jt.random([1024, 1024])
             a.sync()
+            # Fuse an elementwise producer so the reduction enters fused JIT
+            # compilation and TunerManager instead of the precompiled CUDA
+            # strided-reduction fastpath.
             with jt.log_capture_scope(
-                log_v=0, log_vprefix="tuner_manager=100",
+                log_v=0, log_vprefix="tuner_manager=100", enable_tuner=1,
                 compile_options={"test_reduce_tuner_cuda": 1},
             ) as logs:
-                jt.reduce(a, "add", (0,)).sync()
+                jt.reduce(a * 2.0 + 1.0, "add", (0,)).sync()
         found = find_log_with_re(
             logs, "Run tuner reduce: confidence\\((\\d+)\\) candidates\\((.*)\\)$")
         assert len(found) >= 1, logs

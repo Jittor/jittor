@@ -15,7 +15,7 @@ transpose flag, conv with its stride tuple -- should call the pair directly
 and skip re-deriving the key from freshly built attribute dicts.
 """
 
-from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.dtypes import dtype_name as canonical_dtype_name
 import jittor as jt
 
 from ._attributes import (
@@ -93,29 +93,6 @@ def structured_program(cuda_header, cuda_src, attribute_sets=None):
         data.update(attribute_payloads(attribute_sets))
         cuda_header += _ATTRIBUTE_INCLUDE
     return AclProgram(cuda_header, cuda_src, [], data)
-
-
-#: Canonical names by the raw dtype name ``dtype_name`` would read. That
-#: function is a pure function of that one string and rebuilds its alias table
-#: from a literal on every call, while this check runs once per activation,
-#: norm and product. `jittor._runtime.dispatch` keeps the same memo for kernel
-#: selection; this module cannot borrow it, because the ACL structure tests
-#: load these op modules on their own, with no jittor runtime behind them.
-_DTYPE_NAMES = {}
-
-
-def canonical_dtype_name(dtype):
-    """``dtype_name(dtype)``, memoised on the raw name it would have read."""
-    raw = getattr(dtype, "name", None)
-    if raw.__class__ is not str:
-        raw = getattr(dtype, "__name__", None)
-        if raw.__class__ is not str:
-            raw = str(dtype)
-    name = _DTYPE_NAMES.get(raw)
-    if name is None:
-        name = _jittor_dtype_name(dtype)
-        _DTYPE_NAMES[raw] = name
-    return name
 
 
 def scalar_key(value):
