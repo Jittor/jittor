@@ -64,12 +64,14 @@ def dispatch():
                     if dtype == torch.bfloat16:
                         assert not x.is_finished and not y.is_finished
                         assert [v.id for v in y._inputs()] == [x.id, layer.weight.id, layer.bias.id]
-                        if fn is not layer:
-                            assert "_fuse_activation" not in y.__dict__
+                        assert "_fuse_activation" not in y.__dict__
                     ref = lt.lt_linear_cuda(x, layer.weight, layer.bias)
-                    if dtype == torch.bfloat16 and len(shape) == 3 and fn is layer:
-                        for act in ("relu", "gelu_tanh"):
-                            fused = y._fuse_activation[1](act)
+                    if dtype == torch.bfloat16 and len(shape) == 3:
+                        for act, act_fn in (
+                            ("relu", F.relu),
+                            ("gelu_tanh", lambda t: F.gelu(t, approximate="tanh")),
+                        ):
+                            fused = act_fn(fn(x))
                             _equal(fused, ref._fuse_activation[1](act))
                     _equal(y, ref)
                     assert x.is_finished
