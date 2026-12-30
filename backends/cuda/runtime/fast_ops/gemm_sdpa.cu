@@ -3431,6 +3431,10 @@ template<int D>
 __device__ __forceinline__ float finish_val(const Args& p, int e, int64_t i, int j, float x) {
     if (p.bias) x += load<D>(p.bias, (p.offsets ? int64_t(e)*p.n : 0)+j);
     if (p.residual) x += load<D>(p.residual,i);
+    if (p.saved) {
+        if (p.act == 1) static_cast<uint8_t*>(p.saved)[i] = (x <= 0.f) ? uint8_t(0) : uint8_t(1);
+        else static_cast<float*>(p.saved)[i] = x;
+    }
     float dy = p.upstream ? load<D>(p.upstream,i) : 0;
     if (p.act == 1) {
         x = x <= 0 ? 0 : (p.upstream ? dy : x);
@@ -3867,7 +3871,7 @@ void mma_async(Args p) {
     const int lane_r = lane >> 2;
     const int lane_c = (lane & 3) * 2;
     const bool aligned_out4 = ((p.n & 1) == 0) && ((reinterpret_cast<uintptr_t>(p.out) & 3) == 0);
-    const bool simple_ep = !p.bias && !p.residual && !p.upstream && !p.act;
+    const bool simple_ep = !p.bias && !p.residual && !p.upstream && !p.act && !p.saved;
     auto* out16 = static_cast<uint16_t*>(p.out);
 
     if (simple_ep && aligned_out4) {
@@ -3889,6 +3893,46 @@ void mma_async(Args p) {
             }
         }
     } else if (aligned_out4) {
+        auto finish_pair = [&](int64_t idx, int s, float v0, float v1) -> uint32_t {
+            if (p.bias) {
+                const int64_t bi = (p.offsets ? int64_t(t.e) * p.n : 0) + s;
+                v0 += load<D>(p.bias, bi);
+                v1 += load<D>(p.bias, bi + 1);
+            }
+            if (p.residual) {
+                v0 += load<D>(p.residual, idx);
+                v1 += load<D>(p.residual, idx + 1);
+            }
+            if (p.saved) {
+                if (p.act == 1) {
+                    const uint8_t m0 = (v0 <= 0.f) ? uint8_t(0) : uint8_t(1);
+                    const uint8_t m1 = (v1 <= 0.f) ? uint8_t(0) : uint8_t(1);
+                    auto* mp = static_cast<uint8_t*>(p.saved) + idx;
+                    if ((reinterpret_cast<uintptr_t>(mp) & 1) == 0)
+                        *reinterpret_cast<uint16_t*>(mp) = uint16_t(m0) | (uint16_t(m1) << 8);
+                    else { mp[0] = m0; mp[1] = m1; }
+                } else {
+                    auto* fp = static_cast<float*>(p.saved) + idx;
+                    if ((reinterpret_cast<uintptr_t>(fp) & 7) == 0)
+                        *reinterpret_cast<float2*>(fp) = make_float2(v0, v1);
+                    else { fp[0] = v0; fp[1] = v1; }
+                }
+            }
+            auto apply = [&](float x, int64_t i) -> float {
+                float dy = p.upstream ? load<D>(p.upstream, i) : 0.f;
+                if (p.act == 1) return x <= 0.f ? 0.f : (p.upstream ? dy : x);
+                if (p.act == 2) {
+                    float cdf = 0.5f * erfcf(-0.7071067811865475f * x);
+                    return p.upstream ? dy * (cdf + x * 0.3989422804014327f * expf(-0.5f * x * x)) : x * cdf;
+                }
+                if (p.act == 3) {
+                    float sig = __fdiv_rn(1.f, 1.f + expf(-x));
+                    return p.upstream ? dy * sig * (1.f + x * (1.f - sig)) : x * sig;
+                }
+                return p.upstream ? dy : x;
+            };
+            return pack_pair_16f<D == 2>(apply(v0, idx), apply(v1, idx + 1));
+        };
         #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int r0 = t.row + row + i * 16 + lane_r;
@@ -3899,15 +3943,13 @@ void mma_async(Args p) {
                 if (s < p.n) {
                     if (r0 < t.m) {
                         const int64_t idx = t.y + int64_t(r0) * p.n + s;
-                        *reinterpret_cast<uint32_t*>(out16 + idx) = pack_pair_16f<D == 2>(
-                            finish_val<D>(p, t.e, idx, s, c[i][j][0]),
-                            finish_val<D>(p, t.e, idx + 1, s + 1, c[i][j][1]));
+                        *reinterpret_cast<uint32_t*>(out16 + idx) =
+                            finish_pair(idx, s, c[i][j][0], c[i][j][1]);
                     }
                     if (r1 < t.m) {
                         const int64_t idx = t.y + int64_t(r1) * p.n + s;
-                        *reinterpret_cast<uint32_t*>(out16 + idx) = pack_pair_16f<D == 2>(
-                            finish_val<D>(p, t.e, idx, s, c[i][j][2]),
-                            finish_val<D>(p, t.e, idx + 1, s + 1, c[i][j][3]));
+                        *reinterpret_cast<uint32_t*>(out16 + idx) =
+                            finish_pair(idx, s, c[i][j][2], c[i][j][3]);
                     }
                 }
             }
@@ -4180,9 +4222,10 @@ void launch(Args p, cudaStream_t stream) {
 void cuda_tile_contraction(TileContractionArgs p) {
     auto stream = fast_ops_stream();
 #if defined(JT_CONTRACTION_LT)
-    // Lt's GELU uses a tanh approximation. The native kernel owns exact
-    // Gaussian GELU, SiLU, ragged products and small/decode shapes.
-    if (!p.offsets && !p.ta && p.tb && p.groups == 1 && p.bias && !p.upstream &&
+    // Lt's GELU uses a tanh approximation and ReLU epilogue does not emit our
+    // 1-byte pre-rounding predicate mask. Native kernels own saved-preact paths,
+    // exact Gaussian GELU, SiLU, ragged products, and small/decode shapes.
+    if (!p.offsets && !p.ta && p.tb && p.groups == 1 && p.bias && !p.upstream && !p.saved &&
         p.act <= 1 && p.m >= 128 && p.n >= 512 && p.k >= 512 &&
         (p.dtype != 0 || p.n < 4096) &&
         p.k%8 == 0 && p.n%8 == 0 && is_aligned16(p.a) && is_aligned16(p.b) &&
@@ -4194,6 +4237,156 @@ void cuda_tile_contraction(TileContractionArgs p) {
     if (p.dtype == 0) contraction::launch<0>(p,stream);
     else if (p.dtype == 1) contraction::launch<1>(p,stream);
     else contraction::launch<2>(p,stream);
+    checkCudaErrors(cudaGetLastError());
+}
+
+namespace contraction {
+
+template<int Act>
+__device__ __forceinline__ float act_bwd_f32(float dy, float pre) {
+    if constexpr (Act == 2) {
+        float cdf = 0.5f * erfcf(-0.7071067811865475f * pre);
+        return dy * (cdf + pre * 0.3989422804014327f * expf(-0.5f * pre * pre));
+    } else {
+        float s = __fdiv_rn(1.f, 1.f + expf(-pre));
+        return dy * s * (1.f + pre * (1.f - s));
+    }
+}
+
+template<int D, int Act>
+__global__ void __launch_bounds__(256) k_act_bwd_scalar(
+    const void* __restrict__ upstream, const void* __restrict__ saved,
+    void* __restrict__ dpre, int64_t num
+) {
+    int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    for (; idx < num; idx += stride) {
+        if constexpr (Act == 1) {
+            const uint8_t m = static_cast<const uint8_t*>(saved)[idx];
+            if constexpr (D == 0) {
+                static_cast<float*>(dpre)[idx] = m ? static_cast<const float*>(upstream)[idx] : 0.f;
+            } else {
+                static_cast<uint16_t*>(dpre)[idx] = m ? static_cast<const uint16_t*>(upstream)[idx] : uint16_t(0);
+            }
+        } else {
+            const float dy = load<D>(upstream, idx);
+            const float pre = static_cast<const float*>(saved)[idx];
+            store<D>(dpre, idx, act_bwd_f32<Act>(dy, pre));
+        }
+    }
+}
+
+template<int D, int Act>
+__global__ void __launch_bounds__(256) k_act_bwd_vec(
+    const void* __restrict__ upstream, const void* __restrict__ saved,
+    void* __restrict__ dpre, int64_t num
+) {
+    constexpr int Vec = (D == 0) ? 4 : 8;
+    const int64_t vec_n = num / Vec;
+    int64_t vi = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    for (; vi < vec_n; vi += stride) {
+        if constexpr (D == 0) {
+            const float4 u = static_cast<const float4*>(upstream)[vi];
+            float4 out;
+            if constexpr (Act == 1) {
+                const uchar4 m = static_cast<const uchar4*>(saved)[vi];
+                out.x = m.x ? u.x : 0.f;
+                out.y = m.y ? u.y : 0.f;
+                out.z = m.z ? u.z : 0.f;
+                out.w = m.w ? u.w : 0.f;
+            } else {
+                const float4 p = static_cast<const float4*>(saved)[vi];
+                out.x = act_bwd_f32<Act>(u.x, p.x);
+                out.y = act_bwd_f32<Act>(u.y, p.y);
+                out.z = act_bwd_f32<Act>(u.z, p.z);
+                out.w = act_bwd_f32<Act>(u.w, p.w);
+            }
+            static_cast<float4*>(dpre)[vi] = out;
+        } else {
+            const uint4 u = static_cast<const uint4*>(upstream)[vi];
+            uint4 out;
+            if constexpr (Act == 1) {
+                const uint2 m = static_cast<const uint2*>(saved)[vi];
+                auto sel_pair = [](uint32_t pair, uint32_t mb) -> uint32_t {
+                    uint32_t lo = (mb & 0xffu) ? (pair & 0xffffu) : 0u;
+                    uint32_t hi = (mb & 0xff00u) ? (pair & 0xffff0000u) : 0u;
+                    return lo | hi;
+                };
+                out.x = sel_pair(u.x, m.x);
+                out.y = sel_pair(u.y, m.x >> 16);
+                out.z = sel_pair(u.z, m.y);
+                out.w = sel_pair(u.w, m.y >> 16);
+            } else {
+                const float4 p0 = static_cast<const float4*>(saved)[vi * 2];
+                const float4 p1 = static_cast<const float4*>(saved)[vi * 2 + 1];
+                float a0, a1, b0, b1, c0, c1, d0, d1;
+                unpack_pair_16f<D == 2>(u.x, a0, a1);
+                unpack_pair_16f<D == 2>(u.y, b0, b1);
+                unpack_pair_16f<D == 2>(u.z, c0, c1);
+                unpack_pair_16f<D == 2>(u.w, d0, d1);
+                out.x = pack_pair_16f<D == 2>(act_bwd_f32<Act>(a0, p0.x), act_bwd_f32<Act>(a1, p0.y));
+                out.y = pack_pair_16f<D == 2>(act_bwd_f32<Act>(b0, p0.z), act_bwd_f32<Act>(b1, p0.w));
+                out.z = pack_pair_16f<D == 2>(act_bwd_f32<Act>(c0, p1.x), act_bwd_f32<Act>(c1, p1.y));
+                out.w = pack_pair_16f<D == 2>(act_bwd_f32<Act>(d0, p1.z), act_bwd_f32<Act>(d1, p1.w));
+            }
+            static_cast<uint4*>(dpre)[vi] = out;
+        }
+    }
+    const int64_t tail_base = vec_n * Vec;
+    for (int64_t idx = tail_base + int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < num; idx += stride) {
+        if constexpr (Act == 1) {
+            const uint8_t m = static_cast<const uint8_t*>(saved)[idx];
+            if constexpr (D == 0) {
+                static_cast<float*>(dpre)[idx] = m ? static_cast<const float*>(upstream)[idx] : 0.f;
+            } else {
+                static_cast<uint16_t*>(dpre)[idx] = m ? static_cast<const uint16_t*>(upstream)[idx] : uint16_t(0);
+            }
+        } else {
+            const float dy = load<D>(upstream, idx);
+            const float pre = static_cast<const float*>(saved)[idx];
+            store<D>(dpre, idx, act_bwd_f32<Act>(dy, pre));
+        }
+    }
+}
+
+template<int D, int Act>
+void launch_act_bwd(const void* upstream, const void* saved, void* dpre,
+                    int64_t num, cudaStream_t stream) {
+    constexpr int Vec = (D == 0) ? 4 : 8;
+    const size_t saved_align = (Act == 1) ? (D == 0 ? 4 : 8) : 16;
+    const bool vec_ok = is_aligned16(upstream) && is_aligned16(dpre)
+        && ((reinterpret_cast<uintptr_t>(saved) & (saved_align - 1)) == 0);
+    if (vec_ok && num >= Vec) {
+        int64_t vec_n = num / Vec;
+        int blocks = int(std::min<int64_t>((vec_n + 255) / 256, 65535));
+        k_act_bwd_vec<D, Act><<<blocks, 256, 0, stream>>>(upstream, saved, dpre, num);
+    } else {
+        int blocks = int(std::min<int64_t>((num + 255) / 256, 65535));
+        k_act_bwd_scalar<D, Act><<<blocks, 256, 0, stream>>>(upstream, saved, dpre, num);
+    }
+}
+
+template<int D>
+void dispatch_act_bwd(const void* upstream, const void* saved, void* dpre,
+                      int64_t num, int act, cudaStream_t stream) {
+    if (act == 1) launch_act_bwd<D, 1>(upstream, saved, dpre, num, stream);
+    else if (act == 2) launch_act_bwd<D, 2>(upstream, saved, dpre, num, stream);
+    else launch_act_bwd<D, 3>(upstream, saved, dpre, num, stream);
+}
+
+} // namespace contraction
+
+void cuda_tile_contraction_act_bwd(
+    const void* upstream, const void* saved, void* dpre,
+    int64_t num, int dtype, int act
+) {
+    if (num <= 0) return;
+    auto stream = fast_ops_stream();
+    if (dtype == 0) contraction::dispatch_act_bwd<0>(upstream, saved, dpre, num, act, stream);
+    else if (dtype == 1) contraction::dispatch_act_bwd<1>(upstream, saved, dpre, num, act, stream);
+    else contraction::dispatch_act_bwd<2>(upstream, saved, dpre, num, act, stream);
     checkCudaErrors(cudaGetLastError());
 }
 } // namespace jittor

@@ -341,3 +341,41 @@ def test_torch_sequential_shadowed_attr_descriptor_and_param_delattr():
         aseq.add_module("foo", nn.Identity())
     assert aseq.foo is orig_buf
     assert "foo" in aseq.__dict__.get("_buffer_names", ())
+
+
+def test_torch_sequential_and_modulelist_setattr_registers_new_named_child():
+    # Regression for #19106.
+    for cls in (nn.Sequential, nn.ModuleList):
+        c = cls([nn.Linear(2, 2, bias=False)])
+        extra = nn.Linear(2, 2, bias=False)
+        c.extra = extra
+        assert c.extra is extra
+        assert "extra" in c._modules and c._modules["extra"] is extra
+        assert dict(c.named_children())["extra"] is extra
+        assert "extra.weight" in c.state_dict()
+        assert len(list(c.parameters())) == 2
+
+        priv = nn.ReLU()
+        c._priv = priv
+        assert "_priv" in c._modules and c._modules["_priv"] is priv
+
+        # Assigning None to a brand-new attribute does NOT register a child module.
+        c.fresh_none = None
+        assert "fresh_none" not in c._modules
+        assert c.fresh_none is None
+
+    # Module registration hook fires on new named child assignment too.
+    seen = []
+    replaced = nn.Identity()
+    handle = torch.nn.modules.module.register_module_module_registration_hook(
+        lambda mod, name, child: seen.append((mod, name, child)) or (replaced if name == "hooked" else None)
+    )
+    try:
+        seq = nn.Sequential(nn.ReLU())
+        orig = nn.Linear(2, 2)
+        seq.hooked = orig
+        assert seen == [(seq, "hooked", orig)]
+        assert seq.hooked is replaced
+        assert seq._modules["hooked"] is replaced
+    finally:
+        handle.remove()

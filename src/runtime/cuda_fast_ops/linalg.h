@@ -28,7 +28,11 @@ bool cuda_fast_sdpa_fwd(
 struct TileContractionArgs {
     const void *a, *b, *offsets, *bias, *residual, *upstream;
     void* out;
+    void* saved;
     int groups, m, n, k, dtype, act;
     bool ta, tb, wide_offsets, weight_grad, column_sum;
 };
 void cuda_tile_contraction(TileContractionArgs args);
+void cuda_tile_contraction_act_bwd(
+    const void* upstream, const void* saved, void* dpre,
+    int64_t num, int dtype, int act);

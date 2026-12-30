@@ -734,29 +734,467 @@ def bincount(input, weights=None, minlength=0):
         return out.scatter_add(0, x, src)
 
 
-def segment_reduce(data, reduce="sum", *, lengths=None, **kw):
-    assert lengths is not None, "torch_compat segment_reduce requires lengths="
-    lengths_list = [int(length) for length in lengths]
+_SEGMENT_REDUCE_OPS = {
+    "sum": "sum",
+    "mean": "mean",
+    "prod": "prod",
+    "max": "max",
+    "amax": "max",
+    "min": "min",
+    "amin": "min",
+}
+_SEGMENTED_NATIVE_DTYPES = frozenset(("float32", "float16", "bfloat16", "float64"))
+
+
+def _segmented_native_fn(op_name):
+    return getattr(jt, "segmented_" + op_name)
+
+
+def _segment_reduce_strict_index(value, label):
+    import operator as _op
+    if isinstance(value, bool):
+        raise TypeError(f"segment_reduce(): {label} must be an integer, not bool")
+    try:
+        return _op.index(value)
+    except TypeError as exc:
+        raise TypeError(f"segment_reduce(): {label} must be an integer, got {type(value).__name__}") from exc
+
+
+def _segment_reduce_validate_initial(initial):
+    if initial is None:
+        return None
+    if (isinstance(initial, (jt.Var, complex, _np.complexfloating, _np.ndarray))
+            or not isinstance(initial, (int, float, _np.number))):
+        raise TypeError(
+            f"segment_reduce(): initial must be a real scalar number, got {type(initial).__name__}"
+        )
+    return float(initial) if isinstance(initial, (float, _np.floating)) else initial
+
+
+def _segment_reduce_validate_host_meta(meta_host, n_tokens, use_offsets, unsafe):
+    if use_offsets:
+        if len(meta_host) < 1:
+            raise RuntimeError("segment_reduce(): offsets must have at least 1 element.")
+        if not unsafe:
+            if any(v < 0 or v > n_tokens for v in meta_host):
+                raise RuntimeError(
+                    "segment_reduce(): offsets must be within [0, data.size(axis)] when unsafe=False."
+                )
+            for idx in range(len(meta_host) - 1):
+                if meta_host[idx + 1] < meta_host[idx]:
+                    raise RuntimeError(
+                        "segment_reduce(): offsets must be nondecreasing when unsafe=False."
+                    )
+            return list(meta_host)
+        safe = []
+        cur = 0
+        for v in meta_host:
+            clamped = n_tokens if v > n_tokens else (0 if v < 0 else v)
+            if clamped > cur:
+                cur = clamped
+            safe.append(cur)
+        return safe
+
+    if len(meta_host) == 0:
+        if not unsafe:
+            raise RuntimeError("segment_reduce(): lengths must be non-empty when unsafe=False.")
+        return [0]
+    if not unsafe:
+        if any(v < 0 for v in meta_host):
+            raise RuntimeError("segment_reduce(): lengths contains negative value!")
+        total = sum(meta_host)
+        if total != n_tokens:
+            raise RuntimeError(
+                "segment_reduce(): Expected all rows of lengths along axis to sum to "
+                "data.size(lengths.dim()-1) when !unsafe."
+            )
+        offsets_host = [0]
+        acc = 0
+        for v in meta_host:
+            acc += v
+            offsets_host.append(acc)
+        return offsets_host
+
+    offsets_host = [0]
+    acc = 0
+    for v in meta_host:
+        step = n_tokens if v > n_tokens else (0 if v < 0 else v)
+        acc = n_tokens if acc + step > n_tokens else acc + step
+        offsets_host.append(acc)
+    return offsets_host
+
+
+def _segment_reduce_fallback_1d(data, op_name, meta, use_offsets, unsafe, initial):
+    from jittor._core.var import device_scope_like
+
+    n_tokens = int(data.shape[0])
+    if isinstance(meta, jt.Var):
+        meta_host = [int(v) for v in meta.stop_grad().numpy().reshape(-1).tolist()]
+    else:
+        meta_host = [_segment_reduce_strict_index(v, "offsets" if use_offsets else "lengths") for v in meta]
+    offsets_host = _segment_reduce_validate_host_meta(meta_host, n_tokens, use_offsets, unsafe)
+    num_segments = len(offsets_host) - 1
+    if num_segments == 0:
+        return data[:0]
+
     tail = list(data.shape[1:])
-    segs = []
-    start = 0
-    for length in lengths_list:
-        chunk = data[start : start + length]
-        start += length
-        if reduce == "sum":
-            r = chunk.sum(dim=0)
-        elif reduce == "mean":
-            r = chunk.mean(dim=0)
-        elif reduce == "prod":
-            r = chunk.prod(dim=0)
-        elif reduce in ("max", "amax"):
-            r = chunk.amax(dim=0)
-        elif reduce in ("min", "amin"):
-            r = chunk.amin(dim=0)
+    need_grad = (not jt.flags.no_grad) and bool(data.requires_grad)
+    with device_scope_like(data, prefer_reference=True):
+        zero_tail = (
+            data[:0].sum(dim=0).cast(data.dtype)
+            if need_grad
+            else jt.zeros(tail, dtype=data.dtype)
+        )
+        init_is_nan = False
+        init_scalar = None
+        if initial is not None:
+            init_is_nan = bool(initial != initial)
+            init_scalar = jt.array(initial, dtype=data.dtype).stop_grad()
+
+        nan_scalar = None
+        one_scalar = None
+        ninf_scalar = None
+        pinf_scalar = None
+        is_float_data = _jittor_dtype_name(data.dtype) in _SEGMENTED_NATIVE_DTYPES
+        if is_float_data:
+            nan_scalar = jt.array(float("nan"), dtype=data.dtype).stop_grad()
+            ninf_scalar = jt.array(float("-inf"), dtype=data.dtype).stop_grad()
+            pinf_scalar = jt.array(float("inf"), dtype=data.dtype).stop_grad()
+        one_scalar = jt.array(1, dtype=data.dtype).stop_grad()
+
+        segs = []
+        for seg_idx in range(num_segments):
+            lo = offsets_host[seg_idx]
+            hi = offsets_host[seg_idx + 1]
+            length = hi - lo
+            if length == 0:
+                if initial is not None:
+                    r = zero_tail + init_scalar
+                elif op_name == "sum":
+                    r = zero_tail
+                elif op_name == "mean":
+                    if not is_float_data:
+                        raise RuntimeError("segment_reduce(): empty mean requires floating dtype")
+                    r = zero_tail + nan_scalar
+                elif op_name == "prod":
+                    r = zero_tail + one_scalar
+                elif op_name == "max":
+                    if not is_float_data:
+                        raise RuntimeError("segment_reduce(): empty max without initial requires floating dtype")
+                    r = zero_tail + ninf_scalar
+                else:
+                    if not is_float_data:
+                        raise RuntimeError("segment_reduce(): empty min without initial requires floating dtype")
+                    r = zero_tail + pinf_scalar
+            else:
+                chunk = data[lo:hi]
+                if op_name == "sum":
+                    r = chunk.sum(dim=0)
+                    if initial is not None:
+                        r = r + init_scalar
+                elif op_name == "mean":
+                    if initial is not None:
+                        r = (chunk.sum(dim=0) + init_scalar) / length
+                    else:
+                        r = chunk.mean(dim=0)
+                elif op_name == "prod":
+                    r = chunk.prod(dim=0)
+                    if initial is not None:
+                        r = r * init_scalar
+                elif op_name in ("max", "min"):
+                    r = chunk.amax(dim=0) if op_name == "max" else chunk.amin(dim=0)
+                    if is_float_data:
+                        # ReduceOp::grad checks equality against the winning value,
+                        # which misses NaN winners (NaN != NaN). Route gradients
+                        # explicitly to NaN input elements when any NaN is present.
+                        nan_mask = chunk != chunk
+                        has_nan = nan_mask.any(dim=0)
+                        nan_cnt = nan_mask.cast(data.dtype).sum(dim=0).stop_grad()
+                        zero_s = jt.array(0, dtype=data.dtype).stop_grad()
+                        nan_val = jt.where(nan_mask, chunk, zero_s).sum(dim=0) / jt.maximum(nan_cnt, one_scalar)
+                        r = jt.where(has_nan, nan_val, r)
+                        if initial is not None:
+                            if init_is_nan:
+                                r = jt.where(has_nan, nan_val, zero_tail + nan_scalar)
+                            elif op_name == "max":
+                                r = jt.where(r < init_scalar, init_scalar, r)
+                            else:
+                                r = jt.where(r > init_scalar, init_scalar, r)
+                    elif initial is not None:
+                        if init_is_nan:
+                            r = zero_tail + nan_scalar
+                        elif op_name == "max":
+                            r = jt.where(r < init_scalar, init_scalar, r)
+                        else:
+                            r = jt.where(r > init_scalar, init_scalar, r)
+            segs.append(r.reshape([1] + tail))
+        return jt.concat(segs, dim=0)
+
+
+def _segment_reduce_native_1d(data, op_name, meta, use_offsets, unsafe):
+    from jittor._core.var import device_scope_like
+
+    n_tokens = int(data.shape[0])
+    seg_fn = _segmented_native_fn(op_name)
+
+    if not isinstance(meta, jt.Var):
+        meta_host = [_segment_reduce_strict_index(v, "offsets" if use_offsets else "lengths") for v in meta]
+        offsets_host = _segment_reduce_validate_host_meta(meta_host, n_tokens, use_offsets, unsafe)
+        num_segments = len(offsets_host) - 1
+        if num_segments == 0 or offsets_host[0] != 0 or offsets_host[-1] != n_tokens:
+            packed_host = [0] + offsets_host + [n_tokens]
+            slice_kind = "both"
         else:
-            raise ValueError(f"Unsupported segment_reduce op: {reduce}")
-        segs.append(r.reshape([1] + tail))
-    return jt.concat(segs, dim=0)
+            packed_host = offsets_host
+            slice_kind = "none"
+        with jt.no_grad(), device_scope_like(data, prefer_reference=True):
+            packed_offsets = jt.array(packed_host, dtype="int64").stop_grad()
+        out = seg_fn(data, packed_offsets)
+        if slice_kind == "both":
+            out = out[1:-1]
+        if op_name == "mean" and num_segments > 0 and out.numel() > 0:
+            empty_flags = [offsets_host[i] == offsets_host[i + 1] for i in range(num_segments)]
+            if any(empty_flags):
+                with jt.no_grad(), device_scope_like(data, prefer_reference=True):
+                    empty = jt.array(empty_flags, dtype="bool").reshape(
+                        [num_segments] + [1] * (data.ndim - 1)
+                    ).stop_grad()
+                    nan_fill = jt.array(float("nan"), dtype=data.dtype).stop_grad()
+                out = jt.where(empty, nan_fill, out)
+        return out
+
+    if use_offsets:
+        num_offsets = int(meta.shape[0])
+        if num_offsets < 1:
+            raise RuntimeError("segment_reduce(): offsets must have at least 1 element.")
+        num_segments = num_offsets - 1
+        with jt.no_grad(), device_scope_like(data, prefer_reference=True):
+            off_i64 = (
+                meta.stop_grad()
+                if _jittor_dtype_name(meta.dtype) == "int64"
+                else meta.stop_grad().cast("int64")
+            )
+            if not unsafe:
+                bad = ((off_i64 < 0) | (off_i64 > n_tokens)).any()
+                if num_segments > 0:
+                    bad = bad | (off_i64[1:] < off_i64[:-1]).any()
+                if bool(bad.item()):
+                    raise RuntimeError(
+                        "segment_reduce(): offsets must be nondecreasing and within "
+                        "[0, data.size(axis)] when unsafe=False."
+                    )
+                safe_off = off_i64
+            else:
+                clamped_off = off_i64.clamp(0, n_tokens)
+                safe_off = (
+                    jt.associative_scan(clamped_off, dim=0, op="max")
+                    if num_segments > 0
+                    else clamped_off
+                )
+            zero_i64 = jt.zeros((1,), dtype="int64").stop_grad()
+            n_i64 = jt.full((1,), n_tokens, dtype="int64").stop_grad()
+            packed_offsets = jt.concat([zero_i64, safe_off, n_i64], dim=0).stop_grad()
+        out = seg_fn(data, packed_offsets)[1:-1]
+        if op_name == "mean" and num_segments > 0 and out.numel() > 0:
+            with jt.no_grad(), device_scope_like(data, prefer_reference=True):
+                empty = (safe_off[1:] == safe_off[:-1]).reshape(
+                    [num_segments] + [1] * (data.ndim - 1)
+                ).stop_grad()
+                nan_fill = jt.array(float("nan"), dtype=data.dtype).stop_grad()
+            out = jt.where(empty, nan_fill, out)
+        return out
+
+    num_segments = int(meta.shape[0])
+    if num_segments == 0:
+        if not unsafe:
+            raise RuntimeError("segment_reduce(): lengths must be non-empty when unsafe=False.")
+        with jt.no_grad(), device_scope_like(data, prefer_reference=True):
+            packed_offsets = jt.array([0, 0, n_tokens], dtype="int64").stop_grad()
+        return seg_fn(data, packed_offsets)[1:-1]
+
+    with jt.no_grad(), device_scope_like(data, prefer_reference=True):
+        len_i64 = (
+            meta.stop_grad()
+            if _jittor_dtype_name(meta.dtype) == "int64"
+            else meta.stop_grad().cast("int64")
+        )
+        zero_i64 = jt.zeros((1,), dtype="int64").stop_grad()
+        if not unsafe:
+            ends = jt.associative_scan(len_i64, dim=0, op="add")
+            bad = (
+                ((len_i64 < 0) | (len_i64 > n_tokens) | (ends < 0)).any()
+                | (ends[-1] != n_tokens)
+            )
+            if bool(bad.item()):
+                raise RuntimeError(
+                    "segment_reduce(): Expected all rows of lengths along axis to sum to "
+                    "data.size(lengths.dim()-1) and be non-negative when !unsafe."
+                )
+            packed_offsets = jt.concat([zero_i64, ends], dim=0).stop_grad()
+            drop_tail = False
+        else:
+            clamped_len = len_i64.clamp(0, n_tokens)
+            ends = jt.associative_scan(clamped_len, dim=0, op="add")
+            safe_ends = jt.associative_scan(ends.clamp(0, n_tokens), dim=0, op="max")
+            n_i64 = jt.full((1,), n_tokens, dtype="int64").stop_grad()
+            packed_offsets = jt.concat([zero_i64, safe_ends, n_i64], dim=0).stop_grad()
+            drop_tail = True
+
+    out = seg_fn(data, packed_offsets)
+    if drop_tail:
+        out = out[:-1]
+    if op_name == "mean" and out.numel() > 0:
+        with jt.no_grad(), device_scope_like(data, prefer_reference=True):
+            if drop_tail:
+                empty_1d = packed_offsets[1:-1] == packed_offsets[:-2]
+            else:
+                empty_1d = len_i64 == 0
+            empty = empty_1d.reshape([num_segments] + [1] * (data.ndim - 1)).stop_grad()
+            nan_fill = jt.array(float("nan"), dtype=data.dtype).stop_grad()
+        out = jt.where(empty, nan_fill, out)
+    return out
+
+
+def segment_reduce(
+    data,
+    reduce="sum",
+    *,
+    lengths=None,
+    indices=None,
+    offsets=None,
+    axis=0,
+    unsafe=False,
+    initial=None,
+):
+    from jittor._runtime.dispatch import dispatch_context
+
+    op_name = _SEGMENT_REDUCE_OPS.get(reduce)
+    if op_name is None:
+        raise ValueError(f"Unsupported segment_reduce op: {reduce}")
+    if indices is not None:
+        raise NotImplementedError("segment_reduce(): indices is not supported")
+    if offsets is None and lengths is None:
+        raise RuntimeError("segment_reduce(): Either lengths or offsets must be defined.")
+    if not isinstance(data, jt.Var):
+        raise TypeError("segment_reduce(): data must be a Tensor")
+    if not isinstance(unsafe, bool):
+        raise TypeError(f"segment_reduce(): unsafe must be a bool, got {type(unsafe).__name__}")
+    initial = _segment_reduce_validate_initial(initial)
+    if data.ndim < 1:
+        raise RuntimeError("segment_reduce(): Expected data.dim() >= 1")
+
+    axis = _segment_reduce_strict_index(axis, "axis")
+    if axis < 0:
+        axis += data.ndim
+    if axis < 0 or axis >= data.ndim:
+        raise IndexError(
+            f"segment_reduce(): axis {axis} out of range for {data.ndim}-D input"
+        )
+
+    use_offsets = offsets is not None
+    meta = offsets if use_offsets else lengths
+    meta_name = "offsets" if use_offsets else "lengths"
+
+    if isinstance(meta, jt.Var):
+        if _jittor_dtype_name(meta.dtype) not in ("int32", "int64"):
+            raise RuntimeError(
+                f"segment_reduce(): {meta_name} must have int32 or int64 dtype, "
+                f"got {meta.dtype}"
+            )
+        data_dev = getattr(data, "device", None)
+        meta_dev = getattr(meta, "device", None)
+        if data_dev is not None and meta_dev is not None and data_dev != meta_dev:
+            raise RuntimeError(
+                f"segment_reduce(): Expected data and {meta_name} to be on the same device, "
+                f"got {data_dev} and {meta_dev}."
+            )
+        if meta.ndim < 1:
+            raise RuntimeError(
+                f"segment_reduce(): Expected {meta_name} to have at least 1 dimension."
+            )
+        if axis != meta.ndim - 1:
+            raise RuntimeError(
+                f"segment_reduce(): Expected axis to be the last dimension of "
+                f"{meta_name} but got {axis}."
+            )
+        if meta.ndim > 1:
+            lead = tuple(data.shape[:axis])
+            if tuple(meta.shape[:-1]) != lead:
+                raise RuntimeError(
+                    f"segment_reduce(): Expected leading dimensions of {meta_name} "
+                    f"{tuple(meta.shape[:-1])} to match data.shape[:axis] {lead}."
+                )
+            batch = 1
+            for s in lead:
+                batch *= int(s)
+            flat_data = data.reshape([batch] + list(data.shape[axis:]))
+            flat_meta = meta.reshape([batch, int(meta.shape[-1])])
+            kw = {"offsets": None, "lengths": None}
+            rows = []
+            for idx in range(batch):
+                kw[meta_name] = flat_meta[idx]
+                rows.append(
+                    segment_reduce(
+                        flat_data[idx],
+                        reduce,
+                        lengths=kw["lengths"],
+                        offsets=kw["offsets"],
+                        axis=0,
+                        unsafe=unsafe,
+                        initial=initial,
+                    )
+                )
+            if use_offsets and int(meta.shape[-1]) < 1:
+                raise RuntimeError("segment_reduce(): offsets must have at least 1 element.")
+            if not use_offsets and int(meta.shape[-1]) == 0 and not unsafe:
+                raise RuntimeError("segment_reduce(): lengths must be non-empty when unsafe=False.")
+            seg_out_len = int(meta.shape[-1]) - (1 if use_offsets else 0)
+            if batch == 0:
+                return data.reshape(list(lead) + [seg_out_len] + list(data.shape[axis + 1 :]))
+            return jt.stack(rows, dim=0).reshape(
+                list(lead) + [seg_out_len] + list(data.shape[axis + 1 :])
+            )
+    else:
+        if axis != 0:
+            raise RuntimeError(
+                f"segment_reduce(): Expected axis to be the last dimension of "
+                f"{meta_name} but got {axis}."
+            )
+
+    backend = dispatch_context(data).backend
+    native_backend_ok = (
+        _jittor_dtype_name(data.dtype) in _SEGMENTED_NATIVE_DTYPES
+        and (
+            backend == "cpu"
+            or (
+                backend == "cuda"
+                and not getattr(jt.compiler, "has_rocm", False)
+                and not getattr(jt.compiler, "has_corex", False)
+            )
+        )
+    )
+    if native_backend_ok and op_name in ("sum", "mean", "max", "min"):
+        if initial is None:
+            return _segment_reduce_native_1d(data, op_name, meta, use_offsets, unsafe)
+        if op_name in ("max", "min"):
+            from jittor._core.var import device_scope_like
+
+            out = _segment_reduce_native_1d(data, op_name, meta, use_offsets, unsafe)
+            if out.numel() > 0:
+                init_is_nan = bool(initial != initial)
+                with jt.no_grad(), device_scope_like(data, prefer_reference=True):
+                    init_scalar = jt.array(initial, dtype=data.dtype).stop_grad()
+                if init_is_nan:
+                    # Keep native SegmentedOp gradient path wherever the segment
+                    # already produced NaN (winning NaN input elements), while
+                    # returning NaN with zero grad for non-NaN/empty segments.
+                    out = jt.where(out != out, out, init_scalar)
+                elif op_name == "max":
+                    out = jt.where(out < init_scalar, init_scalar, out)
+                else:
+                    out = jt.where(out > init_scalar, init_scalar, out)
+            return out
+    return _segment_reduce_fallback_1d(data, op_name, meta, use_offsets, unsafe, initial)
 
 
 @lru_cache(maxsize=32)
@@ -983,17 +1421,15 @@ def get_default_device():
 
 
 def get_device_module(device=None):
-    """torch.get_device_module: the module that implements a device's runtime.
-
-    No argument means "the current accelerator", as in torch; under the facade
-    that is CUDA whenever jittor's ``use_cuda`` flag is on. MiniMax-H3's video
-    VAE stores the result and drives its ``device()`` scope and ``manual_seed``
-    through it, so a missing name aborted engine construction.
-    """
-    ctx = _misc_context()
-    g = ctx.jittor_module
-    resolved = get_default_device() if device is None else device
-    name = getattr(resolved, "type", None) or str(resolved).split(":")[0]
+    """Return the requested runtime, defaulting to the current accelerator."""
+    g = _misc_context().target_namespace
+    if device is None:
+        # A factory context (including cpu or meta) does not change the
+        # accelerator whose streams and events are in use.
+        device = g.accelerator.current_accelerator(check_available=True)
+        if device is None:
+            return g.cpu
+    name = getattr(device, "type", None) or str(device).split(":")[0]
     if name in ("cuda", "gpu"):
         return g.cuda
     if name == "npu" and hasattr(g, "npu"):
@@ -1559,7 +1995,7 @@ _MISC_DETAILS = {
     "fill": "out-of-place fill with scalar value and input/value autograd; device and dtype edge cases remain under validation",
     "fill_": "in-place tensor fill; inherits Tensor.fill_ device and autograd limitations",
     "bincount": "native scatter-add implementation; existing flatten/minlength behavior retained",
-    "segment_reduce": "lengths-based dim-0 reduction only; additional keyword semantics are not implemented",
+    "segment_reduce": "lengths/offsets reductions with axis, unsafe, and initial; CPU/CUDA float sum/mean/max/min (and float max/min with initial) lower to native SegmentedOp (FP32 accumulation for FP16/BF16, equal tie-splitting for both positive and negative extrema gradients); initial is applied after segment reduction (matching CUDA overflow ordering); non-empty integer data and Python list/tuple metadata are retained as compatibility extensions; indices and second-order gradients are not implemented",
     "finfo": "NumPy limits plus declared metadata-only low-precision specs; this does not enable their computation",
     "iinfo": "NumPy integer-limit metadata for supported dtype names",
     "is_autocast_available": "answers for the backends this build can run -- cpu and cuda always, npu when ACL is built -- so it is False for the xpu/mps/xla/ipu/mtia device types torch answers True for",

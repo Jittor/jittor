@@ -106,6 +106,39 @@ class TestCumprodFastScanCuda(unittest.TestCase):
         self.assertTrue(np.isfinite(dx2[0, 0]))
         np.testing.assert_allclose(dx2[0, 0], 1.0, rtol=1e-6, atol=1e-6)
 
+    def test_gradual_underflow_in_prefix_and_reverse_scan(self):
+        from jittor.backends.cuda.kernels.misc import tensor_ops as top
+
+        small, large = 2.0**-70, 2.0**70
+        for inner in (1, 3, 4):
+            data = np.ones((2, 257, inner), dtype=np.float32)
+            # Row 0 has a recoverable subnormal prefix. Row 1 has a
+            # recoverable subnormal suffix in the reverse recurrence.
+            data[0, 30:32] = small
+            data[0, 32] = large
+            data[1, 30] = large
+            data[1, 31:33] = small
+            data[1, 65] = -0.0
+            inclusive = np.cumprod(data, axis=1)
+            for exclusive in (False, True):
+                with self.subTest(inner=inner, exclusive=exclusive):
+                    x = jt.array(data).start_grad()
+                    y = top._CumprodCuda(2, 257, inner, exclusive=exclusive)(x)
+                    upstream = np.zeros_like(data)
+                    upstream[:, 32 + int(exclusive)] = 1
+                    dx = jt.grad((y * jt.array(upstream)).sum(), x)
+                    expected = inclusive
+                    if exclusive:
+                        expected = np.ones_like(data)
+                        expected[:, 1:] = inclusive[:, :-1]
+                    got = y.numpy()
+                    np.testing.assert_array_equal(got, expected)
+                    np.testing.assert_array_equal(np.signbit(got), np.signbit(expected))
+                    # Each tested coefficient is exactly a power of two.
+                    grad = dx.numpy()
+                    np.testing.assert_array_equal(grad[0, 32], small * small)
+                    np.testing.assert_array_equal(grad[1, 29], small)
+
     def test_float_dtypes_shapes_and_noncontig(self):
         rng = np.random.default_rng(42)
         cases = [
@@ -383,6 +416,54 @@ class TestCumprodFastScanCuda(unittest.TestCase):
                     rtol=1e-5, atol=1e-5,
                 )
 
+    def test_cumprod_short_row_fp64_avoids_tree_overflow_and_underflow(self):
+        from jittor.backends.cuda.kernels.misc.tensor_ops import _CumprodCuda
+
+        for width in (3, 31, 32, 33, 255, 256, 257):
+            row_ovf = np.ones((1, width), dtype=np.float64)
+            row_ovf[0, 0] = 2.0 ** -700
+            row_ovf[0, 1] = 2.0 ** 700
+            row_ovf[0, 2] = 2.0 ** 700
+
+            row_udf = np.ones((1, width), dtype=np.float64)
+            row_udf[0, 0] = 2.0 ** 700
+            row_udf[0, 1] = 2.0 ** -700
+            row_udf[0, 2] = 2.0 ** -700
+
+            for exclusive in (False, True):
+                for kind, arr in (("overflow", row_ovf), ("underflow", row_udf)):
+                    with self.subTest(width=width, exclusive=exclusive, kind=kind):
+                        expected = np.cumprod(arr, axis=-1)
+                        if exclusive:
+                            expected = np.concatenate(
+                                [np.ones((1, 1), dtype=np.float64), expected[:, :-1]], axis=-1
+                            )
+                        x = jt.array(arr, dtype="float64")
+                        self.assertEqual(str(x.dtype), "float64")
+                        got = _CumprodCuda(1, width, 1, exclusive=exclusive)(x).numpy()
+                        np.testing.assert_allclose(got, expected, rtol=0.0, atol=0.0)
+
+    def test_cumprod_warp_backward_avoids_synthetic_inf_times_zero_nan(self):
+        from jittor.backends.cuda.kernels.misc.tensor_ops import _CumprodCuda
+
+        for width in (2, 3, 31, 32, 33, 255, 256):
+            for exclusive in (False, True):
+                for inf_val in (float("inf"), float("-inf")):
+                    with self.subTest(width=width, exclusive=exclusive, inf_val=inf_val):
+                        arr = np.ones((1, width), dtype=np.float64)
+                        arr[0, width - 1] = inf_val
+                        grad_arr = np.ones((1, width), dtype=np.float64)
+                        x = jt.array(arr, dtype="float64").start_grad()
+                        self.assertEqual(str(x.dtype), "float64")
+                        y = _CumprodCuda(1, width, 1, exclusive=exclusive)(x)
+                        g = jt.array(grad_arr, dtype="float64")
+                        dx = jt.grad((y * g).sum(), x).numpy()
+                        if exclusive:
+                            self.assertEqual(dx[0, width - 1], 0.0)
+                            self.assertTrue(np.all(np.isfinite(dx[0, :width - 1])), dx)
+                        else:
+                            self.assertTrue(np.all(dx[0, :width - 1] == inf_val), dx)
+                            self.assertEqual(dx[0, width - 1], 1.0)
 
 if __name__ == "__main__":
     unittest.main()

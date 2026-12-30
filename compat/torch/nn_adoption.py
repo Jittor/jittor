@@ -3,7 +3,9 @@ from collections import OrderedDict
 import collections
 import inspect
 from jittor.nn.modules.container import (
+    _RESERVED_SEQUENTIAL_ATTRS,
     _clear_shadowed_attr,
+    _is_data_descriptor,
     _is_mutable_mapping,
     _sequential_layers_map,
 )
@@ -121,10 +123,14 @@ class ChildAdoption:
                 return value
             result: Any = object.__new__(owner.adapt_class(native_type))
             self.memo[id(value)] = result
-            for name, item in vars(value).items():
-                if name == "_modules":
-                    continue
-                setattr(result, name, self.adapt_value(item))
+            vars(result)["_native_parameter_construction"] = True
+            try:
+                for name, item in vars(value).items():
+                    if name == "_modules":
+                        continue
+                    setattr(result, name, self.adapt_value(item))
+            finally:
+                vars(result).pop("_native_parameter_construction", None)
             # A persistent child view belongs to its containing instance.
             # Rebind a copied view while keeping all actual children shared.
             result._modules
@@ -295,6 +301,15 @@ def sequential_module_setattr_step(module, owner, attributes, name, value, tv):
         layers[name] = value
         _clear_shadowed_attr(module, name, layers)
         return True, False
+    if (
+        is_child_value
+        and value is not None
+        and name not in _RESERVED_SEQUENTIAL_ATTRS
+        and not _is_data_descriptor(mod_cls, name)
+    ):
+        layers[name] = value
+        _clear_shadowed_attr(module, name, layers)
+        return True, False
     return False, False
 
 
@@ -316,3 +331,27 @@ def _recurrent_all_weights(module):
         for layer in range(module.num_layers)
         for direction in directions
     ]
+
+
+def validate_module_setattr_overwrite(
+    owner, attributes, name, tv, is_param, is_var, is_mod, is_buffer_wrapper
+):
+    if name.startswith("_") or is_param:
+        return
+    existing = attributes.get(name)
+    if name in attributes.get("_parameter_names", ()) or isinstance(existing, owner.Parameter):
+        raise TypeError(
+            f"cannot assign '{tv.__name__}' as parameter '{name}' "
+            "(torch.nn.Parameter or None expected)"
+        )
+    if not is_mod and isinstance(existing, owner.native_module):
+        raise TypeError(
+            f"cannot assign '{tv.__name__}' as child module '{name}' "
+            "(torch.nn.Module or None expected)"
+        )
+    if (not is_var and not is_mod and not is_buffer_wrapper
+            and name in attributes.get("_buffer_names", ())):
+        raise TypeError(
+            f"cannot assign '{tv.__name__}' as buffer '{name}' "
+            "(torch.Tensor or None expected)"
+        )

@@ -101,8 +101,10 @@ def test_normalize_and_centered_variance(width, offset, dtype):
         d = x - _row_sum(x) / np.float32(width)
         sq = _row_sum(d * d)[:, 0]
         for correction in (0, 1):
-            # The raw fast op returns zero for a nonpositive divisor.
-            var = sq / np.float32(width - correction) if width > correction else np.zeros_like(sq)
+            # FastReduceExtOp follows PyTorch's Welford finalize contract:
+            # a nonpositive divisor (width <= correction) yields NaN when m2 == 0
+            # or the mean is non-finite (width == 1 has m2 == 0 on all finite rows).
+            var = sq / np.float32(width - correction) if width > correction else np.full_like(sq, np.nan)
             for kind, ref in enumerate((var, np.sqrt(var))):
                 _check(jt.ops.fast_reduce_ext(v, kind, float(correction), False), ref, dtype)
 

@@ -27,7 +27,7 @@ def tiled_matmul(a, b, bias=None, residual=None, trans_a=False, trans_b=True,
     if residual is not None:
         tensors.append(residual)
     return _ops.tile_contraction(tensors, 0, trans_a, trans_b, _ACTS[epilogue],
-                                 bias is not None, residual is not None, False)
+                                 bias is not None, residual is not None, False)[0]
 
 
 def grouped_gemm(x, weights, offsets, bias=None, epilogue="none"):
@@ -43,4 +43,4 @@ def grouped_gemm(x, weights, offsets, bias=None, epilogue="none"):
     if bias is not None:
         tensors.append(bias)
     return _ops.tile_contraction(tensors, 1, False, True, _ACTS[epilogue],
-                                 bias is not None, False, False)
+                                 bias is not None, False, False)[0]

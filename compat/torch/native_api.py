@@ -599,6 +599,8 @@ def _install_cpp_fast_dispatch(context, target):
             # Rebinding a family must retain this installation's public
             # object and its __torch_function__ dispatch.
             context.state.setdefault("published_torch_functions", {})[attr_name] = wrapped
+            if attr_name == "add" and "scan_torch_add" in context.state:
+                context.state["scan_torch_add"] = wrapped
             if attr_name == "clamp" and hasattr(target, "clip"):
                 setattr(target, "clip", wrapped)
 
