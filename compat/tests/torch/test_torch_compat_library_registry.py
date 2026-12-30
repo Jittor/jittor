@@ -1199,3 +1199,37 @@ def test_aten_where_self_kwarg_and_named_outputs_unbiased_arange():
         assert float(torch.ops.aten.std(vec, True).item()) == 861.0
         assert float(torch.ops.aten.std(vec, [0]).item()) == 862.0
     release_runtime_hooks("aten_r7_packet_routing")
+
+    # R8 P1: Named output pairs reject invalid index/value dtypes or missing buffers with zero partial mutation
+    big = torch.arange(257, dtype=torch.float32, device="cpu")
+    for bad_dtype in (torch.uint8, torch.int32, torch.float32, torch.bool):
+        val_buf = torch.tensor(-1.0, dtype=torch.float32, device="cpu")
+        idx_buf = torch.tensor(1, dtype=bad_dtype, device="cpu")
+        with pytest.raises(RuntimeError):
+            torch.ops.aten.max(big, 0, max=val_buf, max_values=idx_buf)
+        assert float(val_buf.item()) == -1.0
+        assert bool(idx_buf.item()) is True if bad_dtype is torch.bool else float(idx_buf.item()) == 1.0
+
+        val_s = torch.tensor([-1.0, -2.0, -3.0], dtype=torch.float32, device="cpu")
+        idx_s = torch.tensor([1, 1, 1], dtype=bad_dtype, device="cpu")
+        with pytest.raises(RuntimeError):
+            torch.ops.aten.sort(vec, values=val_s, indices=idx_s)
+        assert val_s.tolist() == [-1.0, -2.0, -3.0]
+        with pytest.raises(RuntimeError):
+            torch.ops.aten.topk(vec, 2, values=val_s, indices=idx_s)
+        assert val_s.tolist() == [-1.0, -2.0, -3.0]
+        with pytest.raises(RuntimeError):
+            torch.ops.aten.min(vec, 0, min=val_buf, min_indices=idx_buf)
+        assert float(val_buf.item()) == -1.0
+
+    # Missing second destination buffer raises TypeError with zero mutation
+    val_only = torch.tensor(-1.0, dtype=torch.float32, device="cpu")
+    with pytest.raises(TypeError):
+        torch.ops.aten.max(big, 0, max=val_only)
+    assert float(val_only.item()) == -1.0
+
+    # R8 P2: where.self_out rejects incompatible destination dtype with zero mutation
+    bad_where_out = torch.tensor([-1.0, -1.0], dtype=torch.float32, device="cpu")
+    with pytest.raises(RuntimeError):
+        torch.ops.aten.where(cond, self=x, other=y, out=bad_where_out)
+    assert bad_where_out.tolist() == [-1.0, -1.0]

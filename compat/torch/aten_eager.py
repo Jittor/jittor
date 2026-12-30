@@ -245,7 +245,14 @@ def aten_eager_call(torch_mod, name, function, args, kwargs):
         res = fn(cond, x, y)
         out_dest = kwargs.get("out") if kwargs else None
         if out_dest is not None:
+            from jittor._core.dtypes import dtype_name as _dtype_name
             from .installers.core import _write_tensor_out
+            if not isinstance(out_dest, jt.Var):
+                raise TypeError(f"where(): argument 'out' must be Tensor, not {type(out_dest).__name__}")
+            if _dtype_name(out_dest.dtype) != _dtype_name(res.dtype):
+                raise RuntimeError(
+                    f"where(): expected out dtype {res.dtype}, got {out_dest.dtype}"
+                )
             return _write_tensor_out(out_dest, res, "where", inputs=(cond, x, y))
         return res
     if kwargs and "self" in kwargs:
@@ -257,18 +264,34 @@ def aten_eager_call(torch_mod, name, function, args, kwargs):
             else ("min", "min_indices") if name == "min"
             else ("values", "indices")
         )
-        if kwargs.get(pair_keys[0]) is not None or kwargs.get(pair_keys[1]) is not None:
-            v_dest = kwargs.get(pair_keys[0])
-            i_dest = kwargs.get(pair_keys[1])
+        has_v = pair_keys[0] in kwargs and kwargs[pair_keys[0]] is not None
+        has_i = pair_keys[1] in kwargs and kwargs[pair_keys[1]] is not None
+        if has_v or has_i:
+            if not (has_v and has_i):
+                raise TypeError(
+                    f"{name}(): named output overload requires both '{pair_keys[0]}' and '{pair_keys[1]}'"
+                )
+            v_dest, i_dest = kwargs[pair_keys[0]], kwargs[pair_keys[1]]
+            if not isinstance(v_dest, jt.Var) or not isinstance(i_dest, jt.Var):
+                raise TypeError(
+                    f"{name}(): output buffers '{pair_keys[0]}' and '{pair_keys[1]}' must be Tensors"
+                )
             inner_kw = {k: v for k, v in kwargs.items() if k not in pair_keys}
             fn = function if callable(function) else getattr(torch_mod, name)
             vals, idxs = fn(*args, **inner_kw)
-            from .installers.core import _write_tensor_out
-            if v_dest is not None:
-                vals = _write_tensor_out(v_dest, vals, name, inputs=args)
-            if i_dest is not None:
-                idxs = _write_tensor_out(i_dest, idxs, name, inputs=args)
-            return vals, idxs
+            if not jt.flags.no_grad and any(
+                bool(getattr(t, "requires_grad", False)) for t in (v_dest, i_dest, vals, idxs, *args)
+            ):
+                raise RuntimeError(
+                    f"{name}(): functions with out=... arguments don't support "
+                    "automatic differentiation, but one of the arguments requires grad."
+                )
+            for dest in (v_dest, i_dest):
+                check_inplace = getattr(dest, "_check_inplace_autograd", None)
+                if callable(check_inplace):
+                    check_inplace()
+            from .installers.tensor.ordering import _write_ordering_out
+            return _write_ordering_out((v_dest, i_dest), vals, idxs, lambda v, i: (v, i), name)
     if isinstance(function, tuple) and len(function) == 3:
         tensor_cls, meth_cap, var_meth_cap = function
         if not args:
