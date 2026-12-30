@@ -292,6 +292,11 @@ def _load_state_dict_torch(self, state_dict):
     _native_load_state_dict = _context.state["optimizer_native_api"]['_native_load_state_dict']
     if not isinstance(state_dict, Mapping) or "param_groups" not in state_dict:
         return _native_load_state_dict(self, state_dict)
+    return _apply_optimizer_load(self, _plan_optimizer_load(self, state_dict))
+
+
+def _plan_optimizer_load(self, state_dict):
+    """Prepare every group, including conversions, without mutating live state."""
     saved_groups = state_dict.get("param_groups", [])
     saved_state = state_dict.get("state", {})
     kind = _torch_optimizer_kind(self)
@@ -380,6 +385,11 @@ def _load_state_dict_torch(self, state_dict):
     # Publish the staged groups only after every such operation succeeds.
     prepared = [_prepare_loaded_group(pg, saved, slots, kind)
                 for pg, (saved, slots) in zip(self.param_groups, load_plan)]
+    return prepared, max_step, extra_state
+
+
+def _apply_optimizer_load(self, plan):
+    prepared, max_step, extra_state = plan
     for group, replacement in zip(self.param_groups, prepared):
         group.update(replacement)
     self.n_step = max_step
