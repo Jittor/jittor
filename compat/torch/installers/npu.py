@@ -1,17 +1,9 @@
-"""A Torch NPU device facade over the native ACL runtime.
+"""Torch NPU discovery, initialization and tensor operations over native ACL.
 
-``torch.npu`` is one of the device namespaces the CUDA installer creates, and
-until now every one of them got the same placeholders: ``is_available()``
-answered False and ``device_count()`` answered 0 on a machine with eight
-910Bs. A downstream library that asks before choosing a device -- which is
-what Transformers, ms-swift and DeepSpeed all do -- was told there was no NPU
-and went to the host.
-
-What is published here is discovery, selection and synchronization, plus the
-three ``torch_npu`` primitives a Torch model reaches for directly. It is not
-the torch_npu extension. Memory counters use the native pools and device
-free/total bytes come from ACL. Unsupported stream APIs still refuse.
+Public streams use the current device's shared allocator and an explicit
+handoff between streams. Unsupported driver options fail before allocation.
 """
+from collections import namedtuple
 import contextlib
 from operator import index
 import types
@@ -20,17 +12,15 @@ import jittor as jt
 
 from ..fidelity import Fidelity, register_api_bindings
 from ..types import device as TorchDevice
-
-
-def _acl_build():
-    """Whether this Jittor was built against ACL, not merely able to load it."""
-    return getattr(jt.compiler, "has_acl", 0) and getattr(
-        getattr(jt.compiler, "build_config", None), "backend", None) == "acl"
+from . import npu_lifecycle
+from .npu_lifecycle import _acl_build
 
 
 def device_count():
     if not _acl_build():
         return 0
+    if npu_lifecycle._is_in_bad_fork():
+        raise RuntimeError("Cannot re-initialize NPU in forked subprocess. Use spawn")
     # Ask the runtime, not the environment: a CANN or driver failure has to
     # surface, never be rounded down to "no devices".
     return int(jt.core.backend_device_count("acl"))
@@ -41,6 +31,7 @@ def is_available():
 
 
 def _require_acl():
+    npu_lifecycle._lazy_init()
     if not is_available():
         raise RuntimeError("The Jittor ACL/NPU backend has no available devices")
 
@@ -92,11 +83,13 @@ def synchronize(value=None):
     # This submits what is pending and waits for every device it touched,
     # which is stronger than the per-device wait torch documents.
     jt.sync_all(True)
+    jt.core._public_stream_reap_completed()
 
 
 def empty_cache():
     _require_acl()
     jt.sync_all(True)
+    jt.core._public_stream_reap_completed()
     jt.gc()
 
 
@@ -258,6 +251,37 @@ def get_device_name(device=None):
     return _read_device_name(device)
 
 
+NPUDeviceProperties = namedtuple("NPUDeviceProperties", ("name", "total_memory"))
+
+
+def get_device_properties(device=None):
+    selected = _index(device)
+    return NPUDeviceProperties(get_device_name(selected), mem_get_info(selected)[1])
+
+
+def memory_stats(device=None):
+    from collections import OrderedDict
+    from jittor.profiling._memory_stats import _STATS, _POOLS, _PARTS, _COUNTERS
+    selected = _index(device)
+    if not jt.flags.use_sfrl_allocator or jt.flags.use_nfef_allocator:
+        raise NotImplementedError("NPU pool statistics require the sharing SFRL allocator")
+    jt.sync_all(False)
+    values = list(jt.core.device_memory_stats(selected))
+    if not values:
+        return OrderedDict()
+    # Publish only the native counters. The CUDA summary adds extra synthetic
+    # fields which are not measurements of the ACL runtime.
+    names = ["{}.{}.{}".format(stat, pool, part)
+             for stat in _STATS for pool in _POOLS for part in _PARTS] + list(_COUNTERS)
+    if len(values) != len(names):
+        raise RuntimeError("Unexpected native NPU allocator statistics schema")
+    return OrderedDict(sorted(zip(names, map(int, values))))
+
+
+def initial_seed():
+    return int(jt.core.rng_initial_seed("acl", current_device()))
+
+
 def _unsupported(*args, **kw):
     raise NotImplementedError(
         "This NPU API is outside the Jittor ACL device facade")
@@ -333,9 +357,7 @@ def npu_fusion_attention(
 #: answer a question they cannot answer: a zero peak or an absent stream reads
 #: as a measurement, and a caller cannot tell it from one.
 _REFUSED = (
-    "is_initialized", "get_device_properties",
-    "reset_max_memory_allocated", "memory_stats",
-    "current_stream", "default_stream", "set_stream", "Stream", "Event",
+    "reset_max_memory_allocated",
     "set_compile_mode", "ipc_collect",
 )
 
@@ -396,8 +418,50 @@ def install(ctx):
         "Native per-device allocator statistics and ACL driver free/total memory.")
     register_api_bindings(
         npu, "torch.npu", _REFUSED, Fidelity.UNIMPLEMENTED,
-        "Refused rather than answered: no synthetic device metadata, memory "
-        "peaks or streams.")
+        "Unsupported driver controls and legacy reset aliases are refused.")
+
+    from . import npu_streams, npu_types
+    streams = types.ModuleType("torch.npu.streams")
+    for name in npu_streams.PUBLIC:
+        value = getattr(npu_streams, name)
+        setattr(npu, name, value)
+        setattr(streams, name, value)
+    registry.publish("torch.npu.streams", streams, replace=True)
+    npu.streams = streams
+    for module in (npu, streams):
+        register_api_bindings(
+            module, module.__name__, npu_streams.PUBLIC, Fidelity.APPROXIMATE,
+            "Owned ACL streams and events with ordered same-device handoffs. Requires one "
+            "calling thread, async_execution=0, sharing SFRL, priority zero and no capture.")
+    npu.get_device_properties = get_device_properties
+    npu.memory_stats = memory_stats
+    register_api_bindings(
+        npu, "torch.npu", ("get_device_properties", "memory_stats"), Fidelity.APPROXIMATE,
+        "Reports the SoC name, driver total memory and native allocator counters only.")
+    npu_lifecycle._bind_namespace(npu)
+    lifecycle = ("init", "is_initialized", "_lazy_call", "_lazy_init", "_is_in_bad_fork")
+    for name in lifecycle:
+        setattr(npu, name, getattr(npu_lifecycle, name))
+    for name in npu_types.PUBLIC:
+        setattr(npu, name, getattr(npu_types, name))
+    register_api_bindings(
+        npu, "torch.npu", lifecycle, Fidelity.APPROXIMATE,
+        "Lazy initialization runs on explicit NPU entry. A readiness query never starts ACL.")
+    register_api_bindings(
+        npu, "torch.npu", npu_types.PUBLIC, Fidelity.APPROXIMATE,
+        "Typed constructors place inputs on the current ACL device. Keyword arguments are unsupported.")
+    npu.initial_seed = initial_seed
+    random = registry.get("torch.npu.random")
+    if random is None:
+        random = types.ModuleType("torch.npu.random")
+        random.__all__ = ()
+        registry.publish("torch.npu.random", random, replace=True)
+    random.initial_seed = initial_seed
+    random.__all__ += ("initial_seed",)
+    for module in (npu, random):
+        register_api_bindings(
+            module, module.__name__, ("initial_seed",), Fidelity.EXACT,
+            "The initial seed of the current native ACL generator.")
 
     if not _acl_build():
         return

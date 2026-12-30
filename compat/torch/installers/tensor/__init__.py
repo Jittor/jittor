@@ -669,27 +669,33 @@ class _TypedTensorMeta(type):
     def __instancecheck__(cls, obj):
         return isinstance(obj, compatibility_owner(jt).Var) and _jittor_dtype_name(obj.dtype) == cls._jdtype
     def __call__(cls, *args, **kw):
-        with tensor_frontend(compatibility_owner(jt).Var):
-            tensor_input = len(args) == 1 and isinstance(args[0], compatibility_owner(jt).Var)
-            if tensor_input:
-                v = args[0]
-            elif len(args) == 1 and not isinstance(args[0], int):
-                data = args[0]
-                if cls._jdtype == "uint8":
-                    data = _byte_tensor_constructor_data(data)
-                v = jt.array(data, dtype=cls._jdtype)
-            elif len(args) == 0:
-                v = jt.zeros((0,), dtype=cls._jdtype)
-            else:
-                v = jt.zeros(tuple(int(a) for a in args), dtype=cls._jdtype)
-            result = v.cast(cls._jdtype)
-            # torch.FloatTensor()/IntTensor()/... return a leaf with
-            # requires_grad=False. Jittor's cast result is a non-leaf that
-            # reports requires_grad=True, so the leaf-only public setter raises;
-            # stop_grad() is the native way to clear the flag on a fresh result.
-            if not tensor_input:
-                result = result.stop_grad()
-            return result
+        return _typed_tensor_construct(cls, args)
+
+
+def _typed_tensor_construct(cls, args, *, device=None):
+    with tensor_frontend(compatibility_owner(jt).Var, device=device):
+        tensor_input = len(args) == 1 and isinstance(args[0], compatibility_owner(jt).Var)
+        if tensor_input:
+            v = args[0]
+            if device is not None:
+                v = v.to(device=device)
+        elif len(args) == 1 and not isinstance(args[0], int):
+            data = args[0]
+            if cls._jdtype == "uint8":
+                data = _byte_tensor_constructor_data(data)
+            v = jt.array(data, dtype=cls._jdtype)
+        elif len(args) == 0:
+            v = jt.zeros((0,), dtype=cls._jdtype)
+        else:
+            v = jt.zeros(tuple(int(a) for a in args), dtype=cls._jdtype)
+        result = v.cast(cls._jdtype)
+        # torch.FloatTensor()/IntTensor()/... return a leaf with
+        # requires_grad=False. Jittor's cast result is a non-leaf that
+        # reports requires_grad=True, so the leaf-only public setter raises;
+        # stop_grad() is the native way to clear the flag on a fresh result.
+        if not tensor_input:
+            result = result.stop_grad()
+        return result
 
 
 def _array_keep_dtype(data):

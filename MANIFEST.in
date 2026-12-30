@@ -1611,6 +1611,8 @@ include src/bindings/pyjt/py_acl_module_fast.cc
 include src/bindings/pyjt/py_arg_printer.cc
 include src/bindings/pyjt/py_arg_printer.h
 include src/bindings/pyjt/py_array_op.cc
+include src/bindings/pyjt/py_backend_lifecycle.cc
+include src/bindings/pyjt/py_backend_lifecycle.h
 include src/bindings/pyjt/py_caller.cc
 include src/bindings/pyjt/py_caller.h
 include src/bindings/pyjt/py_compat_fast.h
@@ -1963,6 +1965,8 @@ include src/runtime/backend.cc
 include src/runtime/backend.h
 include src/runtime/backend_fallback.cc
 include src/runtime/backend_fallback.h
+include src/runtime/backend_lifecycle.cc
+include src/runtime/backend_lifecycle.h
 include src/runtime/backend_registry.cc
 include src/runtime/backend_streams.cc
 include src/runtime/backend_streams.h
@@ -2029,6 +2033,8 @@ include src/runtime/profiler/simple_profiler.h
 include src/runtime/profiler/step_trace.cc
 include src/runtime/profiler/step_trace.h
 include src/runtime/profiler/vtop.cc
+include src/runtime/public_streams.cc
+include src/runtime/public_streams.h
 include src/runtime/random_generator.cc
 include src/runtime/random_generator.h
 include src/runtime/rematerialization_scope.h
