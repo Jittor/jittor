@@ -37,6 +37,10 @@ void make_foreign_allocation(Allocation& a, void* ptr, size_t size, std::functio
     Allocator* target = nullptr);
 
 EXTERN_LIB ForeignAllocator foreign_allocator;
+EXTERN_LIB std::atomic<int64> live_foreign_allocations;
+// Returns true iff any live foreign allocation on `device_id` (-1 for CPU,
+// >=0 for GPU) overlaps the physical byte span `[lo, hi)`.
+bool foreign_allocation_overlaps(int device_id, uintptr_t lo, uintptr_t hi);
 // Lazily-constructed, process-lifetime pool of per-device ForeignAllocator
 // instances, mirroring get_cuda_device_allocator's pattern. device_id=-1
 // returns the plain CPU foreign_allocator singleton above unchanged.

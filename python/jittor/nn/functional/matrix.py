@@ -372,6 +372,38 @@ def _blas_batched_matmul(a, b, trans_a=False, trans_b=False):
     return get_library_ops("blas").blas_batched_matmul(a, b, trans_a, trans_b)
 
 
+# CPU CBLAS has no half GEMM. Widen the two inputs, perform one GEMM and
+# round its completed result. Retain the generic path for empty contractions.
+_BLAS_HALF_DTYPES = {"float16", "bfloat16"}
+
+
+def _supports_blas_half_batched(a, b, trans_a=False, trans_b=False):
+    return (a.dtype == b.dtype and var_dtype_name(a) in _BLAS_HALF_DTYPES
+            and 0 not in a.shape and 0 not in b.shape
+            and get_library_ops("blas", load=True) is not None)
+
+
+def _supports_blas_half(a, b, trans_a=False, trans_b=False):
+    return a.ndim == b.ndim == 2 and _supports_blas_half_batched(a, b)
+
+
+def _blas_widened_product(gemm, a, b, trans_a, trans_b, fp32_output=False):
+    # Cast before batch expansion and only round once, after accumulation.
+    # A caller requesting FP32 must also receive it under a half preference.
+    keep_fp32 = fp32_output or jt.flags.amp_reg & jt.amp_flags.prefer32
+    with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+        result = gemm(a.float32(), b.float32(), trans_a, trans_b)
+        return result if keep_fp32 else result.cast(a.dtype)
+
+
+def _blas_half_matmul(a, b, trans_a=False, trans_b=False):
+    return _blas_widened_product(_blas_matmul, a, b, trans_a, trans_b)
+
+
+def _blas_half_batched_matmul(a, b, trans_a=False, trans_b=False):
+    return _blas_widened_product(_blas_batched_matmul, a, b, trans_a, trans_b)
+
+
 def _operand(name, x):
     """`a:float32[2, 3]` -- an operand as a shape error names it."""
     return "%s:%s%s" % (name, x.dtype, list(x.shape))
@@ -514,6 +546,10 @@ class _BFloat16MatmulAccumulator(jt.Function):
         return super()._run_call(a, b)
 
     def execute(self, a, b):
+        # Keep the widening inside the Function. Differentiating the FP32
+        # casts directly would skip the BF16 rounding in higher derivatives.
+        if _supports_blas_half(a, b):
+            return _blas_widened_product(_blas_matmul, a, b, False, True, fp32_output=True)
         return _matmul_transpose_contraction(a, b, fp32_output=True)
 
     def grad(self, g):
@@ -553,7 +589,7 @@ def _bfloat16_matmul_accumulator(a, b):
     ops = get_library_ops("mkl", load=True)
     if ops is not None and _cpu_has_onednn_bf16():
         return ops.mkl_matmul(a, b, False, True, True)
-    # use_mkl=0 or CPUs without AVX512/AMX BF16 use the native opmath route.
+    # Share the BF16 adjoint between CBLAS and the portable contraction.
     return _BFloat16MatmulAccumulator.apply(a, b)
 
 
@@ -720,7 +756,12 @@ def _matmul_kernel_dispatch(op, a, b, trans_a, trans_b):
 def _transpose_base_last2(x):
     query = getattr(x, "_is_last2_transpose_view", None)
     if query is not None and query():
-        base = x._transpose_view_base()
+        try:
+            base = x._transpose_view_base()
+        except jt.JittorShapeError:
+            # A backend slice may already have been materialized. If its
+            # original strides cannot be replayed, use the actual operand.
+            return None
     else:
         pending = getattr(x, "_is_pending_last2_transpose", None)
         if pending is not None and pending():
@@ -1559,6 +1600,14 @@ register_kernel("matmul", "cpu", _blas_matmul, dtypes=_BLAS_DTYPES, supports=_su
 register_kernel(
     "batched_matmul", "cpu", _blas_batched_matmul, dtypes=_BLAS_DTYPES,
     supports=_supports_blas_batched,
+)
+register_kernel(
+    "matmul", "cpu", _blas_half_matmul, dtypes=_BLAS_HALF_DTYPES,
+    supports=_supports_blas_half,
+)
+register_kernel(
+    "batched_matmul", "cpu", _blas_half_batched_matmul, dtypes=_BLAS_HALF_DTYPES,
+    supports=_supports_blas_half_batched,
 )
 del _backend, _complex, _dtypes, _supports
 

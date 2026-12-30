@@ -169,3 +169,37 @@ def test_transpose_of_a_transpose_keeps_the_intermediate(device, case):
     np.testing.assert_allclose(gbase.numpy(), expected_base)
     np.testing.assert_allclose(y.numpy(), np.transpose(np.transpose(base.numpy(),
         (1, 0) if case == "cancel" else (1, 0, 2)), perm))
+
+
+def test_materialized_slice_declines_only_transpose_replay_shape_errors(monkeypatch):
+    # Model an already materialized backend slice whose original stride chain
+    # cannot be reconstructed. The values and the product are still valid.
+    data = np.arange(18, dtype=np.float32).reshape(3, 6)
+    lhs = jt.array([[1., 2., 3., 4.]]).start_grad()
+    with jt.flag_scope(transpose_storage_view=1):
+        sliced = jt.array(data)[:, 1:5].contiguous().reshape((3, 4))
+        rhs = sliced.transpose(1, 0)
+        assert rhs._is_last2_transpose_view()
+        original = jt.Var._transpose_view_base
+        calls = []
+
+        def replay(value):
+            if value is rhs:
+                calls.append(value)
+                raise jt.JittorShapeError("cannot replay a materialized slice")
+            return original(value)
+
+        monkeypatch.setattr(jt.Var, "_transpose_view_base", replay)
+        product = jt.matmul(lhs, rhs)
+        assert calls
+        np.testing.assert_array_equal(product.numpy(), np.array([[1, 2, 3, 4]]) @ data[:, 1:5].T)
+        np.testing.assert_array_equal(jt.grad(product.sum(), lhs).numpy(), data[:, 1:5].sum(0, keepdims=True))
+        with pytest.raises(jt.JittorShapeError):
+            jt.matmul(jt.ones((2, 5)), rhs)
+
+        def unexpected(_):
+            raise RuntimeError("unexpected provider error")
+
+        monkeypatch.setattr(jt.Var, "_transpose_view_base", unexpected)
+        with pytest.raises(RuntimeError, match="unexpected provider error"):
+            matrix._transpose_base_last2(rhs)

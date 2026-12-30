@@ -272,6 +272,64 @@ class TestFFTOp(unittest.TestCase):
         grad_x_jt = jt.grad(loss, x).data[:, :, :, 0]
         assert(np.allclose(grad_x_jt, grad_x_torch))
 
+
+class TestFFTPrecision(unittest.TestCase):
+    def test_portable_dft_casts_both_operands_before_gemm(self):
+        from collections import OrderedDict
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        # Exercise the portable DFT on CPU without claiming an accelerator.
+        context = SimpleNamespace(backend="portable", device_id=-1)
+        real = np.array([1, 2, -3, 5], dtype=np.int32)
+        imag = np.array([0, 3, 1, -2], dtype=np.int32)
+        pair = jt.nn.ComplexNumber(jt.array(real), jt.array(imag))
+        original = jt.matmul
+        calls = []
+
+        def check_operands(lhs, rhs):
+            calls.append((str(lhs.dtype), str(rhs.dtype), jt.flags.amp_reg))
+            return original(lhs, rhs)
+
+        with patch.object(jt.fft, "_dft_mat_cache", OrderedDict()), \
+                patch.object(jt.fft, "dispatch_context", return_value=context), \
+                patch.object(jt, "matmul", side_effect=check_operands), \
+                jt.flag_scope(amp_reg=jt.amp_flags.prefer16):
+            result = jt.fft.fft(pair)
+            self.assertEqual(jt.flags.amp_reg, jt.amp_flags.prefer16)
+        self.assertEqual(calls, [("float32", "float32", 0)] * 4)
+        np.testing.assert_allclose(result.numpy(), np.fft.fft(real + 1j * imag), rtol=1e-5, atol=1e-5)
+
+    def test_amp_real_and_complex_round_trips_preserve_precision(self):
+        values = np.array([[.5, -1., .75, 2., -3.]], dtype=np.float32)
+        for dtype in ("float16", "bfloat16", "float32", "float64"):
+            x = jt.array(values).cast(dtype)
+            for amp in (jt.amp_flags.prefer16, jt.amp_flags.prefer_bfloat16):
+                with jt.flag_scope(amp_reg=amp):
+                    y = jt.fft.rfft(x)
+                    back = jt.fft.irfft(y, n=values.shape[-1])
+                    full = jt.fft.fft(x)
+                    inverse = jt.fft.ifft(full)
+                    self.assertEqual(jt.flags.amp_reg, amp)
+                    with self.assertRaises(RuntimeError):
+                        jt.fft.irfft(y, n=0)
+                    self.assertEqual(jt.flags.amp_reg, amp)
+                target = "complex128" if dtype == "float64" else "complex64"
+                self.assertEqual(str(y.dtype), target)
+                self.assertEqual(str(full.dtype), target)
+                self.assertEqual(str(back.dtype), "float64" if dtype == "float64" else "float32")
+                np.testing.assert_allclose(y.numpy(), np.fft.rfft(values), rtol=1e-5, atol=1e-5)
+                np.testing.assert_allclose(back.numpy(), values, rtol=1e-5, atol=1e-5)
+                np.testing.assert_allclose(inverse.numpy(), values, rtol=1e-5, atol=1e-5)
+
+    def test_fft_gradient_in_half_preference_region(self):
+        x = jt.array([.25, -.25, 2., 4.], dtype="float32").start_grad()
+        with jt.flag_scope(amp_reg=jt.amp_flags.prefer16):
+            result = jt.fft.fft(x)
+        grad = jt.grad(result.real.sum(), x)
+        np.testing.assert_allclose(grad.numpy(), [4, 0, 0, 0], atol=1e-6, rtol=1e-6)
+
+
 class TestIrfftAgainstNumpy(unittest.TestCase):
     """``jt.fft.irfft`` versus ``numpy.fft.irfft``.
 

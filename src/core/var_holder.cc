@@ -55,13 +55,15 @@ EXTERN_LIB void register_cleanup_callback(void (*cb)());
 
 static inline bool may_have_saved_storage_readers(const Var* v) noexcept {
     return async_exec_inflight.load(std::memory_order_acquire) != 0
+        || live_foreign_allocations.load(std::memory_order_acquire) > 0
         || atomic_load_acquire_ptr(&v->share_src) != nullptr
         || atomic_load_acquire_ptr(&v->share_next) != nullptr
         || !v->_outputs.empty();
 }
 
 static inline bool any_may_have_saved_storage_readers(const vector<Var*>& vars) noexcept {
-    if (PREDICT_BRANCH_NOT_TAKEN(async_exec_inflight.load(std::memory_order_acquire) != 0))
+    if (PREDICT_BRANCH_NOT_TAKEN(async_exec_inflight.load(std::memory_order_acquire) != 0
+            || live_foreign_allocations.load(std::memory_order_acquire) > 0))
         return true;
     for (const Var* v : vars) {
         if (atomic_load_acquire_ptr(&v->share_src) != nullptr
@@ -980,6 +982,10 @@ static void validate_logical_copy_alias(VarHolder* target, VarHolder* source) {
 void materialize_step_values(const vector<Var*>& roots, bool device_sync);
 
 int preserve_step_readers(const vector<VarHolder*>& storages) {
+    if (storages.empty()) return 0;
+    // Acquire ExecutorEntryScope BEFORE reading raw Var* pointers or collecting
+    // readers so no lock/GIL release can destroy a collected reader before use.
+    ExecutorEntryScope entry;
     vector<Var*> written;
     written.reserve(storages.size());
     for (VarHolder* holder : storages)
@@ -987,7 +993,9 @@ int preserve_step_readers(const vector<VarHolder*>& storages) {
     if (written.empty()) return 0;
     auto readers = saved_storage_readers(written);
     if (readers.empty()) return 0;
-    ExecutorEntryScope entry;
+    vector<VarPtr> held_readers;
+    held_readers.reserve(readers.size());
+    for (Var* r : readers) held_readers.emplace_back(r);
     materialize_step_values(readers, false);
     return (int)readers.size();
 }
@@ -5636,10 +5644,114 @@ void poll_fetches() {
             runtime_executor().run_sync(move(vars), false, false);
         }
     }
+    #ifdef HAS_ACCELERATOR
+    ExecutorEntryScope entry;
+    event_queue.flush();
+    #endif
+}
+
+void flush_fetch_events() {
 #ifdef HAS_ACCELERATOR
     ExecutorEntryScope entry;
     event_queue.flush();
 #endif
+}
+
+void submit_ready_fetches() {
+    vector<VarPtr> ready;
+    {
+        ExecutorEntryScope entry;
+        for (const auto& v : fetcher) {
+            auto* op = v.ptr->input();
+            if (!op) continue;
+            bool all_ready = true;
+            for (auto* in : op->inputs()) {
+                if (!in->is_finished()) {
+                    all_ready = false;
+                    break;
+                }
+            }
+            if (all_ready)
+                ready.emplace_back(v.ptr);
+        }
+    }
+    if (!ready.empty()) {
+        vector<Var*> vars;
+        vars.reserve(ready.size());
+        for (const auto& v : ready)
+            vars.push_back(v.ptr);
+        runtime_executor().run_sync(move(vars), false, false);
+    }
+#ifdef HAS_ACCELERATOR
+    ExecutorEntryScope entry;
+    event_queue.flush();
+#endif
+}
+
+uint64 latest_fetch_id_py() {
+    return latest_fetch_id();
+}
+
+uint64 create_fetch_py(const vector<VarHolder*>& inputs, FetchFunc&& func, bool submit_now) {
+    static auto make_fetch = op_constructor<VarPtr, vector<Var*>&&, FetchFunc&&>("fetch");
+    vector<Var*> vars;
+    vars.reserve(inputs.size());
+    for (VarHolder* vh : inputs) {
+        USER_CHECK(vh && vh->var) << "fetch input must be a valid Var";
+        vars.push_back(vh->var);
+    }
+    VarPtr out = make_fetch(move(vars), move(func));
+    uint64 fid = 0;
+    if (out && out->input() && out->input()->flags.get(NodeFlags::_fetch))
+        fid = static_cast<FetchOp*>(out->input())->fetch_id;
+    if (fid) {
+        struct FetchRegGuard {
+            uint64 id = 0;
+            bool committed = false;
+            ~FetchRegGuard() noexcept {
+                if (id && !committed) {
+                    try {
+                        retire_fetch_by_id(id);
+                    } catch (...) {
+                    }
+                }
+            }
+        } reg_guard{fid, false};
+        flush_overflow_fetches();
+        if (submit_now) {
+            ExecutorEntryScope entry;
+            submit_fetch_by_id(fid);
+        }
+        reg_guard.committed = true;
+    }
+    return fid;
+}
+
+bool submit_fetch_py(uint64 fetch_id) {
+    ExecutorEntryScope entry;
+    return submit_fetch_by_id(fetch_id);
+}
+
+bool retire_fetch_py(uint64 fetch_id) {
+    return retire_fetch_by_id(fetch_id);
+}
+
+bool complete_fetch_py(uint64 fetch_id) {
+    list<FetchResult> task;
+    {
+        ExecutorEntryScope entry(ExecutorEntryScope::NonBlocking{});
+        if (!entry.entered) return false;
+        GraphEntryScope graph_entry(GraphEntryScope::NonBlocking{});
+        if (!graph_entry.entered) return false;
+        task = claim_completed_fetch_by_id(fetch_id);
+    }
+    if (task.empty()) return false;
+    struct TaskReleaseGuard {
+        list<FetchResult>& task;
+        ~TaskReleaseGuard() { release_completed_fetch(std::move(task)); }
+    } release_guard{task};
+    task.front().call();
+    return true;
 }
 
 bool has_pending_graph() {
@@ -5753,8 +5865,10 @@ void sync_all(bool device_sync) {
             vars.push_back(var);
         return true;
     });
-    for (auto& v : fetcher)
-        vars.push_back(v.ptr);
+    for (auto& v : fetcher) {
+        if (!fetch_depends_on_failed(v.ptr))
+            vars.push_back(v.ptr);
+    }
     graph_check();
     runtime_executor().run_sync(vars, device_sync); //need sync at last
     #ifdef HAS_ACCELERATOR
