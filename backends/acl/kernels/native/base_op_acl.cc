@@ -3,6 +3,8 @@
 #include <Python.h>
 #include <pystate.h>
 #include <algorithm>
+#include <cstdint>
+#include <tuple>
 #include <queue>
 #include <set>
 #include "core/common.h"
@@ -22,6 +24,8 @@
 #include "core/executor.h"
 #include "runtime/device.h"
 #include "mem/allocator.h"
+#include "mem/allocator/sfrl_allocator.h"
+#include "runtime/graph_capture.h"
 #include "codegen/op_compiler.h"
 #include "ops/op_register.h"
 #include "codegen/opt/tuner_manager.h"
@@ -286,12 +290,31 @@ namespace jittor
             LOGf << "ACL operator has an empty execute launcher:" << name;
         if (workspaceSize > 0)
             mallocWorkSpace(workspaceSize);
+        // CANN can load a program on the first launch even when the
+        // workspace came from a cache. Check the *remaining* HBM after
+        // workspace allocation so a reused workspace is never charged twice.
+        // Keep the hot path thread-local and never collect during recording.
+        using Binary = std::tuple<int, std::uintptr_t, uint32, uint32>;
+        static thread_local std::set<Binary> loaded;
+        const int device = acl_runtime_current_device();
+        const Binary key{device, reinterpret_cast<std::uintptr_t>(launcher),
+                         in_.empty() || !in_[0] ? 0u : in_[0]->dtype().data,
+                         out_.empty() || !out_[0] ? 0u : out_[0]->dtype().data};
+        const bool cold = device >= 0 && !loaded.count(key)
+            && !graph_capture_active() && !acl_graph_capture_active() && !acl_live_graphs();
+        if (cold) {
+            size_t available = 0, total = 0;
+            if (aclrtGetMemInfo(ACL_DDR_MEM, &available, &total) == ACL_SUCCESS)
+                sfrl_reserve_for_driver({BackendId::Acl, device}, available, total);
+        }
         auto launch_ret = launcher(
             workspaceAddr, workspaceSize, executor, aclstream);
         if (launch_ret != ACL_SUCCESS)
             LOGf << "ACL operator" << name
                  << ": execute launcher failed, return code" << launch_ret
                  << acl_error_to_string(launch_ret);
+        if (cold && launch_ret == ACL_SUCCESS)
+            loaded.insert(key);
         if (synchronize)
             syncRun();
     }
