@@ -297,6 +297,8 @@ def _try_captured_indexed_store(self, slices, value):
         with _owner.jt.no_grad():
             if not value._storage_is_contiguous():
                 value = value.contiguous()
+            # This storage fast path runs before generic setitem aligns indices.
+            idx0 = _align_advanced_index(self, idx0)
             if not idx0._storage_is_contiguous():
                 idx0 = idx0.contiguous()
             norm_idx = _ACL_NORM_IDX_FN(idx0, dim_size)
