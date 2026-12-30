@@ -4174,15 +4174,18 @@ struct Monoid {
             p->aggregate = total;
             __threadfence();
             atomicExch(&p->status, Aggregate);
+            bool has_carry = false;
             for (auto* q = p - stride;; q -= stride) {
                 unsigned status;
                 do { status = atomicAdd(&q->status, 0u); } while (status == Invalid);
                 __threadfence();
-                carry = join(status == Prefix ? q->prefix : q->aggregate, carry);
+                S prev = status == Prefix ? q->prefix : q->aggregate;
+                carry = has_carry ? join(prev, carry) : prev;
+                has_carry = true;
                 if (status == Prefix) break;
             }
         }
-        p->prefix = join(carry, total);
+        p->prefix = tile ? join(carry, total) : total;
         __threadfence();
         atomicExch(&p->status, Prefix);
         return carry;
@@ -4290,7 +4293,7 @@ __global__ void scan_tile(V* x, V* b, V* y, unsigned* counter, int64_t rows,
             else v.v = cv.read(input[k]);
         }
         values[j] = total;
-        total = op.join(total, v);
+        total = (!Affine && !excl && j == 0 && t < count && lane < cols) ? v : op.join(total, v);
         if (!excl) values[j] = total;
     }
 
@@ -4319,8 +4322,9 @@ __global__ void scan_tile(V* x, V* b, V* y, unsigned* counter, int64_t rows,
             if (lane < 8) sums[lane] = z;
         }
         __syncthreads();
-        if (warp) before = op.join(sums[warp - 1], before);
+        if (warp) before = lane ? op.join(sums[warp - 1], before) : sums[warp - 1];
     }
+    const bool has_local_before = Strided ? (warp > 0) : (tid > 0);
     if (counter) {
         if (!warp && lane < (Strided ? cols : 1)) {
             auto* desc = reinterpret_cast<Tile<T>*>(counter + 4);
@@ -4329,14 +4333,21 @@ __global__ void scan_tile(V* x, V* b, V* y, unsigned* counter, int64_t rows,
                                       sums[Strided ? 224 + lane : 7]);
         }
         __syncthreads();
-        before = op.join(carry[Strided && lane < cols ? lane : 0], before);
+        if (tile) {
+            S c = carry[Strided && lane < cols ? lane : 0];
+            before = has_local_before ? op.join(c, before) : c;
+        }
     }
+    const bool has_before = has_local_before || (counter && tile);
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         int t = first + j;
         int k = rev ? count - 1 - t : t;
         if constexpr (Strided) k = k * 32 + lane;
-        if (t < count && lane < cols) input[k] = cv.write(op.join(before, values[j]).v);
+        if (t < count && lane < cols) {
+            S out_v = (!Affine && !excl && !has_before) ? values[j] : op.join(before, values[j]);
+            input[k] = cv.write(out_v.v);
+        }
     }
     __syncthreads();
     transfer<true, width>(y + base, input, inner, valid, cols);
