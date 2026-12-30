@@ -275,11 +275,11 @@ _REFUSED = (
 _MEMORY = ("memory_allocated", "memory_reserved", "max_memory_allocated",
            "max_memory_reserved", "reset_peak_memory_stats", "mem_get_info")
 
-_SUPPORTED = _MEMORY + ("is_available", "device_count", "current_device", "set_device",
+_SEEDS = ("manual_seed", "manual_seed_all")
+_STATES = ("get_rng_state", "set_rng_state", "get_rng_state_all", "set_rng_state_all")
+
+_SUPPORTED = _MEMORY + _SEEDS + _STATES + ("is_available", "device_count", "current_device", "set_device",
               "device", "get_device_name", "synchronize", "empty_cache", "is_bf16_supported",
-              "manual_seed", "manual_seed_all",
-              'get_rng_state', 'set_rng_state', 'get_rng_state_all',
-              'set_rng_state_all',
               "npu_rms_norm", "npu_rotary_mul", "npu_swiglu")
 
 
@@ -294,6 +294,13 @@ def install(ctx):
     registry.publish("torch.npu", npu, replace=True)
     target.npu = npu
 
+    # Keep both import paths on the same native generator and state format.
+    random = types.ModuleType("torch.npu.random")
+    random.__all__ = _SEEDS + _STATES
+    for name in random.__all__:
+        setattr(random, name, getattr(npu, name))
+    registry.publish("torch.npu.random", random, replace=True)
+
     register_api_bindings(
         npu, "torch.npu",
         ("is_available", "device_count", "current_device", "set_device",
@@ -302,19 +309,15 @@ def install(ctx):
         "Native ACL discovery and selection; the index accepts an int, a "
         "string, a torch.device or None, as torch's does.")
     register_api_bindings(
-        npu, "torch.npu", ("manual_seed", "manual_seed_all"),
-        Fidelity.EXACT,
-        "Seeds the ACL random generator used by Jittor device operations.")
-    register_api_bindings(
         npu, "torch.npu", ("get_device_name",), Fidelity.EXACT,
         "Query the actual selected ACL device and restore the previous device.")
-    register_api_bindings(
-        npu, "torch.npu",
-        (
-              'get_rng_state', 'set_rng_state', 'get_rng_state_all',
-              'set_rng_state_all',
-        ), Fidelity.EXACT,
-        'Opaque CPU ByteTensor snapshots of native ACL streams and counter positions.')
+    for module in (npu, random):
+        register_api_bindings(
+            module, module.__name__, _SEEDS, Fidelity.EXACT,
+            "Seeds the ACL random generator used by Jittor device operations.")
+        register_api_bindings(
+            module, module.__name__, _STATES, Fidelity.EXACT,
+            "Opaque CPU ByteTensor snapshots of native ACL streams and counter positions.")
     register_api_bindings(
         npu, "torch.npu", ("synchronize", "empty_cache"), Fidelity.APPROXIMATE,
         "Submits Jittor's pending work and waits for every device it "
