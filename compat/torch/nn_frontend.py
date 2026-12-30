@@ -1,5 +1,4 @@
 """Installation-owned NN types; implementation lives outside type factories."""
-import collections.abc
 import types
 import inspect
 from contextlib import contextmanager
@@ -8,10 +7,12 @@ from threading import Lock
 
 from jittor._core.dtypes import dtype_name
 from jittor._runtime.graph_replay import _module_regions
-from jittor.nn.modules.container import _sequential_layers_map
 from .frontend import _default_tensor_dtype, make_parameter_type, tensor_frontend
 from .parameter_containers import make_parameter_containers
 from .nn_adoption import (
+    _recurrent_all_weights,
+    sequential_module_setattr_step,
+    sync_sequential_modules_attr,
     _EMPTY_EXTERNAL, _can_skip_sequential_external_scan, _constructor_external_objects,
     _is_adopted_sequential_container, _is_primitive, adopt_owned_children,
 )
@@ -37,31 +38,6 @@ def _lstm_execute(self, input, hx=None):
     return self._torch_native_layer.execute(self, input, hx)
 
 
-def _recurrent_all_weights(module):
-    """Resolve live parameters in Torch layer, direction and gate-group order."""
-    names = ["weight_ih", "weight_hh"]
-    if module.bias:
-        names.extend(("bias_ih", "bias_hh"))
-    if module.proj_size:
-        names.append("weight_hr")
-    directions = ("", "_reverse") if module.bidirectional else ("",)
-    return [
-        [getattr(module, f"{name}_l{layer}{direction}") for name in names]
-        for layer in range(module.num_layers)
-        for direction in directions
-    ]
-
-
-_SEQUENTIAL_BOOL_STATE_ATTRS = frozenset(("is_train", "training", "_requires_grad"))
-_SEQUENTIAL_MAPPING_STATE_ATTRS = frozenset((
-    "layers",
-    "_modules",
-    "_parameters",
-    "_forward_hooks",
-    "_forward_pre_hooks",
-    "_backward_hooks",
-    "_backward_pre_hooks",
-))
 
 
 def module_setattr(module, name, value):
@@ -69,35 +45,12 @@ def module_setattr(module, name, value):
     attributes = vars(module)
     if attributes.get("_native_parameter_construction", False):
         return owner.native_module.__setattr__(module, name, value)
+    tv = type(value)
     sync_sequential_modules = False
     if isinstance(module, owner.sequential_type) and isinstance(name, str):
-        is_child_value = value is None or isinstance(value, owner.native_module)
-        is_mapping = (
-            not is_child_value and isinstance(value, collections.abc.MutableMapping)
-        )
-        is_internal_state_write = (
-            not is_child_value
-            and (
-                (name in _SEQUENTIAL_BOOL_STATE_ATTRS and type(value) is bool)
-                or (name == "_amp_level" and type(value) is int)
-                or (name in _SEQUENTIAL_MAPPING_STATE_ATTRS and is_mapping)
-            )
-        )
-        if is_internal_state_write:
-            if name == "layers" and is_mapping:
-                sync_sequential_modules = True
-        else:
-            layers = _sequential_layers_map(module)
-            if layers is not None:
-                if is_mapping and attributes.get(name) is layers:
-                    sync_sequential_modules = True
-                elif name in layers:
-                    if not is_child_value:
-                        raise TypeError(f"cannot assign '{type(value).__name__}' as child module '{name}'")
-                    # Sequential's registry, traversal and forward all read this mapping.
-                    layers[name] = value
-                    return
-    tv = type(value)
+        handled, sync_sequential_modules = sequential_module_setattr_step(module, owner, attributes, name, value, tv)
+        if handled:
+            return
     if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
         object.__setattr__(module, name, value)
         return
@@ -141,9 +94,7 @@ def module_setattr(module, name, value):
         return owner.native_module.__setattr__(module, name, value)
     object.__setattr__(module, name, value)
     if sync_sequential_modules:
-        synced = _sequential_layers_map(module)
-        if synced is not None:
-            attributes["_modules"] = synced
+        sync_sequential_modules_attr(module, attributes)
 
 
 #: The native module call (`src/bindings/pyjt/py_module_call.h`), once the
@@ -665,6 +616,7 @@ class NNFrontendOwner:
         self.native_module = backend.nn.Module
         self.var_type = getattr(backend, "Var", ())
         self.sequential_type = getattr(backend.nn, "Sequential", ())
+        self._adapted_sequential_type = None
         self.module_or_var = (
             (self.native_module, self.var_type)
             if isinstance(self.var_type, type)
@@ -766,6 +718,8 @@ class NNFrontendOwner:
         })
         adapted = type(native.__name__, (bridge, self.Module), namespace)
         self.adapters[native] = adapted
+        if native is self.sequential_type:
+            self._adapted_sequential_type = adapted
         return adapted
 
     def copy_module(self, source, name):

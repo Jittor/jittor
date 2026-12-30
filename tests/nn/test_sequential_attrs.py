@@ -1,5 +1,6 @@
 """Tests for native jt.nn.Sequential attribute replacement and deletion."""
 
+import collections
 from collections import OrderedDict
 import unittest
 
@@ -245,6 +246,89 @@ class TestSequentialAttributes(unittest.TestCase):
         np.testing.assert_allclose(useq(jt.array([2.0])).numpy(), np.array([30.0], dtype=np.float32))
         delattr(useq, "0")
         self.assertEqual(list(useq.keys()), ["1"])
+
+
+    def test_native_layers_child_shadowed_attr_and_descriptor_precedence(self):
+        # P1 #1: native replacement of a child named "layers" preserves container storage.
+        first = _Scale(2.0)
+        second = _Scale(5.0)
+        seq = nn.Sequential(OrderedDict([("layers", first)]))
+        seq.layers = second
+        self.assertIs(seq.layers["layers"], second)
+        self.assertIs(seq.__dict__["_modules"], seq.layers)
+        np.testing.assert_allclose(seq(jt.array([3.0])).numpy(), np.array([15.0], dtype=np.float32))
+        with self.assertRaises(AssertionError):
+            seq.layers = 123
+        self.assertIs(seq.layers["layers"], second)
+        del seq.layers
+        self.assertEqual(len(seq.layers), 0)
+        # Repeated deletion of child "layers" fails with AttributeError and preserves container.
+        seq_rep = nn.Sequential(OrderedDict([("layers", first), ("tail", _Scale(3.0))]))
+        del seq_rep.layers
+        with self.assertRaises(AttributeError):
+            del seq_rep.layers
+        np.testing.assert_allclose(seq_rep(jt.array([2.0])).numpy(), np.array([6.0], dtype=np.float32))
+
+        # Underscore-prefixed user attribute & buffer cleared consistently when replaced by child.
+        s_priv = nn.Sequential()
+        s_priv._head = _Scale(2.0)
+        p2, p3 = _Scale(3.0), _Scale(5.0)
+        s_priv.add_module("_head", p2)
+        self.assertIs(s_priv._head, p2)
+        s_priv._head = p3
+        self.assertIs(s_priv._head, p3)
+        np.testing.assert_allclose(s_priv(jt.array([2.0])).numpy(), np.array([10.0], dtype=np.float32))
+        del s_priv._head
+        self.assertFalse(hasattr(s_priv, "_head"))
+
+        # Atomicity: failed mapping insertion preserves existing shadowed buffer & metadata.
+        class RejectFooMap(collections.UserDict):
+            def __setitem__(self, k, v):
+                if k == "foo":
+                    raise RuntimeError("reject foo")
+                super().__setitem__(k, v)
+
+        s_atom = nn.Sequential()
+        s_atom.layers = RejectFooMap()
+        buf = jt.array([9.0])
+        s_atom.register_buffer("foo", buf, persistent=False)
+        with self.assertRaises(RuntimeError):
+            s_atom.add_module("foo", _Scale(2.0))
+        self.assertIs(s_atom.foo, buf)
+        self.assertIn("foo", s_atom.__dict__.get("_buffer_names", ()))
+
+        # P1 #2: shadowed plain attribute is cleared on add_module / replacement so
+        # attribute lookup, forward, and delattr remain consistent.
+        s2 = nn.Sequential()
+        s2.foo = _Scale(2.0)
+        m2 = _Scale(3.0)
+        m3 = _Scale(4.0)
+        s2.add_module("foo", m2)
+        self.assertIs(s2.foo, m2)
+        self.assertNotIn("foo", s2.__dict__)
+        s2.foo = m3
+        self.assertIs(s2.foo, m3)
+        np.testing.assert_allclose(s2(jt.array([2.0])).numpy(), np.array([8.0], dtype=np.float32))
+        del s2.foo
+        self.assertFalse(hasattr(s2, "foo"))
+
+        # P1 #3: data descriptor on `layers` takes precedence over stale __dict__["layers"].
+        class PropLayersSeq(nn.Sequential):
+            @property
+            def layers(self):
+                return self._backing
+
+            @layers.setter
+            def layers(self, value):
+                self._backing = value
+
+        pseq = PropLayersSeq(OrderedDict([("head", _Scale(2.0))]))
+        pseq.__dict__["layers"] = OrderedDict([("head", _Scale(99.0))])
+        rep = _Scale(7.0)
+        pseq.head = rep
+        self.assertIs(pseq.head, rep)
+        self.assertIs(pseq._backing["head"], rep)
+        np.testing.assert_allclose(pseq(jt.array([2.0])).numpy(), np.array([14.0], dtype=np.float32))
 
 
 if __name__ == "__main__":

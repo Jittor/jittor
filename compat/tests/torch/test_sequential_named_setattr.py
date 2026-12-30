@@ -264,3 +264,80 @@ def test_torch_sequential_numeric_delattr_and_descriptor_subclass():
     del bseq.foo
     bseq.foo = nn.Parameter(torch.ones(2))
     assert "foo" in bseq.state_dict()
+
+
+def test_torch_sequential_shadowed_attr_descriptor_and_param_delattr():
+    # Shadowed attribute cleared when child is added / replaced.
+    seq = nn.Sequential()
+    seq.foo = nn.Linear(2, 2, bias=False)
+    second = nn.Identity()
+    third = nn.ReLU()
+    seq.add_module("foo", second)
+    assert seq.foo is second
+    assert "foo" not in seq.__dict__
+    seq.foo = third
+    assert seq.foo is third
+    del seq.foo
+    assert not hasattr(seq, "foo")
+
+    # Data descriptor `layers` takes precedence over cached __dict__["layers"].
+    class PropSeq(nn.Sequential):
+        @property
+        def layers(self):
+            return self._real
+
+        @layers.setter
+        def layers(self, value):
+            self._real = value
+
+    pseq = PropSeq(OrderedDict([("a", nn.Identity())]))
+    pseq.__dict__["layers"] = OrderedDict([("a", nn.ReLU())])
+    rep = nn.Linear(2, 2, bias=False)
+    pseq.a = rep
+    assert pseq.a is rep
+    assert pseq._real["a"] is rep
+
+    # Deleting a standalone nn.Parameter clears `_parameter_names` so a subsequent
+    # plain tensor assignment is not misclassified as a parameter.
+    qseq = nn.Sequential(OrderedDict([("a", nn.Identity())]))
+    qseq.p = nn.Parameter(torch.ones(2))
+    assert "p" in dict(qseq.named_parameters())
+    del qseq.p
+    assert "p" not in qseq.__dict__.get("_parameter_names", ())
+    qseq.p = torch.ones(2)
+    assert "p" not in dict(qseq.named_parameters())
+
+    # Underscore-prefixed user attribute & buffer cleared consistently on add_module/replace.
+    p_seq = nn.Sequential()
+    p_seq._head = nn.Linear(2, 2, bias=False)
+    h2, h3 = nn.Identity(), nn.ReLU()
+    p_seq.add_module("_head", h2)
+    assert p_seq._head is h2
+    p_seq._head = h3
+    assert p_seq._head is h3
+    del p_seq._head
+    assert not hasattr(p_seq, "_head")
+
+    p_seq.register_buffer("_mask", torch.ones(2), persistent=False)
+    m_child = nn.Identity()
+    p_seq.add_module("_mask", m_child)
+    assert p_seq._mask is m_child
+    assert "_mask" not in p_seq.__dict__.get("_buffer_names", ())
+
+    # Atomicity: failed mapping write does not discard existing buffer registration.
+    import collections as _collections
+
+    class RejectFoo(_collections.UserDict):
+        def __setitem__(self, k, v):
+            if k == "foo":
+                raise RuntimeError("reject foo")
+            super().__setitem__(k, v)
+
+    aseq = nn.Sequential()
+    aseq.layers = RejectFoo()
+    orig_buf = torch.ones(2)
+    aseq.register_buffer("foo", orig_buf, persistent=False)
+    with pytest.raises(RuntimeError, match="reject foo"):
+        aseq.add_module("foo", nn.Identity())
+    assert aseq.foo is orig_buf
+    assert "foo" in aseq.__dict__.get("_buffer_names", ())
