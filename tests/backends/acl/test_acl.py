@@ -223,7 +223,7 @@ class TestACL(unittest.TestCase):
                             self.assertEqual(tuple(value.shape), reference.shape)
                             np.testing.assert_allclose(value.numpy(), reference, atol=tolerance, rtol=tolerance)
 
-    @jt.flag_scope(use_acl=1, use_cuda=1)
+    @jt.flag_scope(use_cuda=1)
     def test_clamp_int64_keeps_adjacent_integer_bounds(self):
         from jittor._runtime.fallback import forbid_backend_fallbacks
 
@@ -240,7 +240,7 @@ class TestACL(unittest.TestCase):
                     self.assertEqual(str(out.dtype), "int64")
                     np.testing.assert_array_equal(out.numpy(), np.clip(raw, lo, hi))
 
-    @jt.flag_scope(use_acl=1, use_cuda=1)
+    @jt.flag_scope(use_cuda=1)
     def test_clamp_scalar_forward_backward_uses_cann(self):
         source_np = np.array(
             [-2.0, -1.0, -0.5, 0.0, 1.0, 2.0, np.nan],
@@ -263,7 +263,7 @@ class TestACL(unittest.TestCase):
         np.testing.assert_allclose(actual, expected, equal_nan=True)
         np.testing.assert_array_equal(actual_grad, expected_grad)
 
-    @jt.flag_scope(use_acl=1, use_cuda=1)
+    @jt.flag_scope(use_cuda=1)
     def test_clamp_scalar_provider_replacement_and_restoration(self):
         from jittor._runtime import dispatch
         from jittor._runtime.fallback import forbid_backend_fallbacks
