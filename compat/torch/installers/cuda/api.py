@@ -1644,6 +1644,10 @@ def _torch_function_override(tp):
     override = getattr(tp, "__torch_function__", None)
     if override is None or override is _api_c_mod__disabled_torch_function_impl:
         return None
+    if tp.__dict__.get("_frontend_backend") is not None:
+        from ..tensor.subclass_support import _tensor_torch_function
+        if getattr(override, "__func__", override) is _tensor_torch_function:
+            return None
     return override
 
 
