@@ -14,8 +14,7 @@ from ...amp import _autocast_state, _preserve_autocast_arithmetic, _cuda_autocas
 from ...types import _PYTHON_SCALAR_DTYPES, _make_cpu_resident, _make_cuda_resident, _normalize_device_arg, _var_is_cpu_resident
 from ....stub_policy import degraded as _degraded, unimplemented as _unimplemented
 from ..core import _promote_pair, _write_tensor_out
-from . import interleaved_rope
-from .arithmetic import _half_scalar_product, _prepare_add_sub, _scaled_add_sub
+from . import arithmetic, interleaved_rope
 
 _owner = import_module(__package__)
 _NativeVar = _owner.jt.Var
@@ -1423,7 +1422,7 @@ def _add_sub(input, other, alpha, *, subtract=False, inplace=False, out=None):
     left = _dense_arithmetic_operand(input)
     right = _dense_arithmetic_operand(other)
     _check_meta_binary_devices(left, right)
-    left, right, alpha, common = _prepare_add_sub(
+    left, right, alpha, common = arithmetic._prepare_add_sub(
         left, right, alpha, subtract=subtract, inplace=inplace)
     if (inplace and not subtract and _CUDA_FAST_INPLACE_ADD is not None
             and isinstance(right, _NativeVar)
@@ -1433,9 +1432,9 @@ def _add_sub(input, other, alpha, *, subtract=False, inplace=False, out=None):
         return input
     if _preserve_autocast_arithmetic():
         with _owner.jt.flag_scope(amp_reg=_owner.jt.amp_flags.disabled):
-            result = _scaled_add_sub(left, right, alpha, common, subtract)
+            result = arithmetic._scaled_add_sub(left, right, alpha, common, subtract)
     else:
-        result = _scaled_add_sub(left, right, alpha, common, subtract)
+        result = arithmetic._scaled_add_sub(left, right, alpha, common, subtract)
     if inplace:
         return _write_inplace_arithmetic_result(input, result, fresh_result=True)
     if out is not None:
@@ -3732,7 +3731,7 @@ def _promoting_binary(self, other, opname, reflected):
                 and da == "float16" and db == "float32"
                 and not self_cuda and not other_cuda and _device(self).type == "cpu"):
             if not _owner.jt.flags.no_grad and not other.is_stop_grad():
-                return _half_scalar_product(self, other)
+                return arithmetic._half_scalar_product(self, other)
             return _binary_native(opname, self.float32(), other, native_api).cast(da)
         # `result_type`, not `_promote_pair`: a 0-dim operand promotes only
         # from a higher category, so half_tensor * tensor(2.0) stays half.
