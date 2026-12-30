@@ -16,6 +16,12 @@ def _assign_out(out, value):
     return out
 
 
+def _ensure_contiguous(value):
+    if isinstance(value, _JT_VAR) and not value._storage_is_contiguous():
+        return value.contiguous()
+    return value
+
+
 def _scan_dtype(name, input, dtype, out):
     """Resolve the public dtype before casting the input or writing out."""
     if dtype is not None:
@@ -49,9 +55,7 @@ def _cumulative(native, input, dim, dtype, out):
     result = native(input, dim)
     if out is not None:
         return _owner._assign_out(out, result)
-    if isinstance(result, _owner.jt.Var) and not result._storage_is_contiguous():
-        result = result.contiguous()
-    return result
+    return _ensure_contiguous(result)
 
 
 def cumsum(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
@@ -155,7 +159,7 @@ def cumprod(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
                     candidate = input.cast("int64").cast(target_name)
                 dispatched = kernel(candidate, actual_dim)
                 if dispatched is not None:
-                    return owner._assign_out(out, dispatched) if out is not None else dispatched
+                    return owner._assign_out(out, dispatched) if out is not None else _ensure_contiguous(dispatched)
             if name == "float64" or name.startswith(("int", "uint")):
                 # Inclusive doubling scan keeps integer products exact, including
                 # wraparound, and keeps double products in the autograd graph.
@@ -172,4 +176,4 @@ def cumprod(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
                     stride *= 2
             else:
                 result = owner._NATIVE_CUMPROD(result, dim)
-    return owner._assign_out(out, result) if out is not None else result
+    return owner._assign_out(out, result) if out is not None else _ensure_contiguous(result)
