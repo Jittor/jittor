@@ -15,7 +15,24 @@ from jittor._runtime.fallback import forbid_backend_fallbacks
     (slice(None, None, -1), 1, slice(99, 0, -2)),
     (slice(1, 2, -1), Ellipsis),
 ])
-def test_reverse_slice_forward_and_grad(key):
+def test_reverse_slice_forward_and_grad(key, monkeypatch):
+    from jittor.backends.acl.kernels import tensor
+
+    routed = []
+
+    def observe(name):
+        func = getattr(tensor, name)
+
+        def record(*args, **kwargs):
+            result = func(*args, **kwargs)
+            if result is not None:
+                routed.append(name)
+            return result
+
+        monkeypatch.setattr(tensor, name, record)
+
+    observe("_reverse_basic_slice")
+    observe("high_rank_slice_acl")
     if not capability.check_accelerator("acl", backend=jt).enabled:
         pytest.skip("ACL backend is unavailable")
     data = np.arange(60, dtype=np.float32).reshape(3, 4, 5)
@@ -23,6 +40,8 @@ def test_reverse_slice_forward_and_grad(key):
     with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks():
         x = jt.array(data.copy()).start_grad()
         y = x[key]
+        reflected = isinstance(key, tuple) and any(i is None for i in key)
+        assert routed == ["_reverse_basic_slice" if reflected else "high_rank_slice_acl"]
         assert tuple(y.shape) == expected.shape
         y.sync()
         if expected.size:

@@ -16,7 +16,7 @@ def test_acl_partition_builds_one_full_gradient(record_property):
     expected = data.copy()
     expected[:, :, 32:64] *= -2.0
     expected[:, :, 64:96] *= 0.5
-    with jt.flag_scope(use_acl=1, use_cuda=1), forbid_backend_fallbacks():
+    with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks():
         x = jt.array(data.copy()).start_grad()
         x.sync()
         profiling.record_memory_history(context=None, clear_history=True)

@@ -48,7 +48,7 @@ def test_generated_slice_fills_follow_the_explicit_input(monkeypatch):
     monkeypatch.setattr(index, "kernel_available", lambda name: False)
     # Check the operands before CodeOp can retarget pending constants.
     monkeypatch.setattr(index, "acl_emit", lambda program, inputs, *rest: [inputs])
-    with jt.flag_scope(use_acl=1, use_cuda=1):
+    with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks():
         with explicit_tensor_placement(2, jt.current_device()):  # ACL
             x = jt.zeros((2, 3, 7), "float32").start_grad()
             x.sync()

@@ -23,7 +23,7 @@ _SINGLE_AXIS_NORM_CACHE = OrderedDict()
 _SINGLE_AXIS_NORM_CACHE_MAX = 16
 
 
-def _validate_write_bounds(index, dim_size):
+def _validate_index_bounds(index, dim_size):
     with device_scope_like(index, prefer_reference=True), jt.no_grad():
         # Some ACL runtimes silently wrap out-of-range indices, even in
         # checked mode. Compare at the original coordinate width and read
@@ -36,36 +36,36 @@ def _validate_write_bounds(index, dim_size):
         return size
 
 
-def _normalize_write_index(index, dim_size):
+def _normalize_checked_index(index, dim_size, operation="write"):
     """Validate eager coordinates or register checks on the staged replay input."""
     if not index.numel():
         return index
     if jt.core.graph_capture_active():
-        raise RuntimeError("ACL indexed writes require bounds checks before graph recording")
+        raise RuntimeError(f"ACL indexed {operation}s require bounds checks before graph recording")
     if jt.core._state_capture_active():
         from jittor._runtime import step_capture
 
         if not step_capture.active():
-            raise RuntimeError("ACL indexed writes require staged step validation")
+            raise RuntimeError(f"ACL indexed {operation}s require staged step validation")
 
         def validate():
-            _validate_write_bounds(index, dim_size)
+            _validate_index_bounds(index, dim_size)
 
         if index.is_finished:
             # Validate once per unique leaf and axis during tracing, then
-            # again after input staging, before each replay submits a write.
-            key = ("acl_write_index", id(index), index.var_ptr,
+            # again after input staging, before each replay submits an indexed operation.
+            key = ("acl_checked_index", id(index), index.var_ptr,
                    tuple(index._step_guarded_storage_version()), dim_size)
             step_capture.validate_capture_leaves(key, validate, watched_vars=(index,))
         else:
             # A derived index cannot be checked before its producer executes.
-            step_capture.validate_refused_now("dynamic ACL write indices require eager validation",
+            step_capture.validate_refused_now(f"dynamic ACL {operation} indices require eager validation",
                                               validate)
         size = None
     else:
         if jt.flags.keep_graph:
-            jt.graph_replay_barrier("ACL indexed writes require bounds validation on replay")
-        size = _validate_write_bounds(index, dim_size)
+            jt.graph_replay_barrier(f"ACL indexed {operation}s require bounds validation on replay")
+        size = _validate_index_bounds(index, dim_size)
     with device_scope_like(index, prefer_reference=True), jt.no_grad():
         if size is None:
             size = jt.array(dim_size, dtype=index.dtype)
@@ -73,8 +73,8 @@ def _normalize_write_index(index, dim_size):
         return jt.ternary(index < zero, index + size, index).stop_grad()
 
 
-def normalize_acl_single_axis_index(index, dim_size):
-    """Normalize negative 1-D indices for ACL single-axis index_copy/storage writes.
+def normalize_acl_single_axis_index(index, dim_size, *, operation="write"):
+    """Check and normalize a single axis before an ACL gather or indexed write.
 
     Uses a bounded LRU cache keyed by object identity, storage version, dtype,
     device, and axis length. Storing a strong reference to ``index`` in the
@@ -85,11 +85,11 @@ def normalize_acl_single_axis_index(index, dim_size):
     # A replay overwrites staged input bytes without changing the holder.
     # Never reuse an eager normalization or cache a captured expression.
     if jt.flags.keep_graph or jt.core._state_capture_active() or jt.core.graph_capture_active():
-        return _normalize_write_index(index, dim_size)
+        return _normalize_checked_index(index, dim_size, operation)
     # A host-visible alias can change without bumping the storage version.
     ver = tuple(index._host_cache_version())
     if not ver:
-        return _normalize_write_index(index, dim_size)
+        return _normalize_checked_index(index, dim_size, operation)
     dt = _jittor_dtype_name(index.dtype)
     dev_id = int(getattr(index, "device_id", -1))
     key = (id(index), ver, dt, dev_id, dim_size)
@@ -98,7 +98,7 @@ def normalize_acl_single_axis_index(index, dim_size):
             and cached[2] == tuple(cached[1]._host_cache_version())):
         _SINGLE_AXIS_NORM_CACHE.move_to_end(key)
         return cached[1]
-    norm = _normalize_write_index(index, dim_size)
+    norm = _normalize_checked_index(index, dim_size, operation)
     norm_ver = tuple(norm._host_cache_version())
     if not norm_ver or ver != tuple(index._host_cache_version()):
         return norm
@@ -479,7 +479,7 @@ class SetItemACL(jt.Function):
                 else:
                     idx = s.cast(index_dtype)
                     if 0 not in logical_shape:
-                        idx = _normalize_write_index(idx, int(x.shape[dim]))
+                        idx = _normalize_checked_index(idx, int(x.shape[dim]))
                     s_shape = tuple(int(d) for d in idx.shape)
                     if total_ndim == 0:
                         target = (1,)

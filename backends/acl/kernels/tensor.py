@@ -683,36 +683,17 @@ def floor_int_acl(x):
     return FloorIntACL()(x)
 
 
-#: The numpy integer scalar types that reach an index, resolved once. Asking
-#: `hasattr(np, "int128")` per call goes through numpy's module `__getattr__`
-#: and raises -- twice an index, 5710 times a Qwen3 decode step -- to learn
-#: something that is fixed for the process.
-_NUMPY_INTS = tuple(
-    getattr(np, name) for name in
-    ("int8", "int16", "int32", "int64", "int128", "int256")
-    if hasattr(np, name))
+_HOST_COORDINATES = (list, tuple, range, np.ndarray, np.integer, np.bool_)
 
 
-def _host_index(x, index):
-    """Keep host coordinates wide until the tensor path validates the axis."""
-    if isinstance(index, _NUMPY_INTS):
-        return int(index)
-    if isinstance(index, (list, tuple, range)):
-        index = np.asarray(index)
-        if not index.size and index.dtype.kind == "f":
-            # NumPy infers float64 for a plain empty collection of indices.
-            index = index.astype(np.int32)
-    if not isinstance(index, np.ndarray):
-        return index
-    if index.dtype.kind == "b":
-        dtype = "bool"
-    elif index.dtype.kind in "iu" and np.can_cast(index.dtype, np.int64, casting="safe"):
-        dtype = "int32" if np.can_cast(index.dtype, np.int32, casting="safe") else "int64"
-    else:
-        raise TypeError("ACL array indices must be boolean or representable as int64")
-    from jittor._core.var import device_scope_like
-    with device_scope_like(x, prefer_reference=True):
-        return jt.array(index, dtype=dtype)
+def _host_key(x, key):
+    from .ops._indexing import host_index
+
+    if isinstance(key, tuple):
+        if not any(isinstance(i, _HOST_COORDINATES) for i in key):
+            return key
+        return tuple(host_index(x, i) for i in key)
+    return host_index(x, key) if isinstance(key, _HOST_COORDINATES) else key
 
 
 def _static_basic_view_index(index):
@@ -773,6 +754,7 @@ def _integer_prefix(items):
 def getitem_acl(x, slices, return_x=None):
     if return_x is not None:
         return None
+    slices = _host_key(x, slices)
     inserts_axis = slices is None or (
         type(slices) is tuple and any(item is None for item in slices))
     if _static_basic_view_index(slices):
@@ -809,8 +791,6 @@ def getitem_acl(x, slices, return_x=None):
         reverse = _reverse_basic_slice(x, slices)
         if reverse is not None:
             return reverse
-    if isinstance(slices, np.ndarray):
-        slices = _host_index(x, slices)
     selected = single_axis_gather_acl(x, slices)
     if selected is not None:
         return selected
@@ -825,21 +805,10 @@ def getitem_acl(x, slices, return_x=None):
         return None
     if isinstance(slices, jt.Var):
         return GetItemACL()(x, slices, return_x)
-    if isinstance(slices, list):
-        return GetItemACL()(x, jt.array(slices), return_x)
-    if isinstance(slices, np.integer) and not isinstance(slices, np.bool_):
-        slices = int(slices)
-
     if not isinstance(slices, Iterable) or isinstance(slices, str):
         return _getitem_without_none(x, slices)
     if not isinstance(slices, tuple):
         raise TypeError("ACL getitem slices must be a tuple, integer, slice, or tensor")
-
-    if any(isinstance(s, np.integer) and not isinstance(s, np.bool_) for s in slices):
-        slices = tuple(
-            int(s) if isinstance(s, np.integer) and not isinstance(s, np.bool_) else s
-            for s in slices
-        )
 
     slices_without_none = tuple(s for s in slices if s is not None)
     return _insert_axes(x, slices, _getitem_without_none(x, slices_without_none))
@@ -894,11 +863,7 @@ def _get_insert_positions(x, slices):
 def setitem_acl(x, slices, value, reduce=None):
     if reduce not in (None, "void"):
         return None
-    if isinstance(slices, tuple):
-        if any(isinstance(i, (list, tuple, range, np.ndarray, np.integer)) for i in slices):
-            slices = tuple(_host_index(x, i) for i in slices)
-    elif isinstance(slices, (list, range, np.ndarray, np.integer)):
-        slices = _host_index(x, slices)
+    slices = _host_key(x, slices)
     # A single-axis boolean selection has a one-dimensional result. Allow
     # a length-one RHS to broadcast along that axis. Keep the reshape in the
     # graph so its gradient returns to the original vector. Full masks on

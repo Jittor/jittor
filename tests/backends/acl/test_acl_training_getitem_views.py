@@ -21,7 +21,7 @@ def test_training_selection_shares_data_and_differentiates(key):
     source = np.arange(96, dtype=np.float32).reshape(4, 3, 8)
     expected = source[key]
     offset = expected.ctypes.data - source.ctypes.data
-    with jt.flag_scope(use_acl=1, use_cuda=1), forbid_backend_fallbacks():
+    with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks():
         x = jt.array(source.copy()).start_grad()
         y = x[key]
         jt.sync([x, y])
@@ -58,7 +58,7 @@ def test_irregular_crop_backward_reuses_fills_only_on_the_same_card(monkeypatch)
     source = np.arange(42, dtype=np.float32).reshape(2, 3, 7)
     ref = np.zeros_like(source)
     ref[..., 1:4] = 2 * source[..., 1:4]
-    with jt.flag_scope(use_acl=1, use_cuda=1, device_id=0), forbid_backend_fallbacks():
+    with jt.flag_scope(use_cuda=1, device_id=0), forbid_backend_fallbacks():
         for device in (0, 1, 0):
             with explicit_tensor_placement(2, device):  # keep the ambient device at 0
                 x = jt.array(source.copy()).start_grad()

@@ -1,5 +1,5 @@
 from jittor._core.shapes import broadcast_shape
-from ._indexing import indexed_shape
+from ._indexing import host_index, indexed_shape
 from ._attributes import attribute_program, code_program
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import jittor as jt
@@ -17,6 +17,16 @@ from ._code import acl_emit, acl_program, canonical_dtype_name
 getitem_forward = getitem_cmd
 _slice_zero_cache = OrderedDict()
 _AXIS_GATHER_PROGRAMS = {}
+
+
+def _checked_read(index, size):
+    # Check the original width before either a negative adjustment or a
+    # conversion. Staged steps must validate the new input on every replay.
+    from .setitem_op import normalize_acl_single_axis_index
+
+    if int(size) > (1 << 31) - 1 and _jittor_dtype_name(index.dtype) != "int64":
+        index = index.int64()
+    return normalize_acl_single_axis_index(index, int(size), operation="read")
 
 
 def _single_axis_gather_spec(x, slices):
@@ -48,21 +58,13 @@ def _single_axis_gather_spec(x, slices):
 
 
 class GatherV2ACL:
-    """Single-axis inference gather with a one-dimensional integer index.
-
-    GatherV2 preserves the existing 310P advanced-index SDK behavior, including
-    its known failure to raise CPU-style errors for out-of-range indices.
-    Numerical support is validated for legal indices; this adds no bounds
-    checking or new gradient contract.
-    """
+    """Single-axis inference gather with bounds checked before submission."""
 
     def __call__(self, x, dim, index):
         if not jt.flags.no_grad:
             raise RuntimeError("ACL single-axis GatherV2 requires no_grad")
         dim = int(dim) % x.ndim
-        # Adjust legal negative indices once, as the original Index path does.
-        # A modulo would also wrap invalid positive indices and change behavior.
-        index = jt.where(index < 0, index + x.shape[dim], index)
+        index = _checked_read(index, x.shape[dim])
         shape = list(x.shape)
         shape[dim] = index.shape[0]
         program = _AXIS_GATHER_PROGRAMS.get(dim)
@@ -166,6 +168,7 @@ def _leading_fancy_index_acl(x, slices):
     if len(out_shape) > 8:
         return None
     x_c = x if x._storage_is_contiguous() else x.contiguous()
+    indices = [_checked_read(idx, x.shape[dim]) for dim, idx in enumerate(indices)]
     idx_c = [i if i._storage_is_contiguous() else i.contiguous() for i in indices]
     return acl_emit(_index_program(len(idx_c)), [x_c] + idx_c, [x_c.dtype], [out_shape])[0]
 
@@ -186,7 +189,7 @@ def single_axis_gather_acl(x, slices):
             raise IndexError("boolean index length does not match indexed dimension")
         index = index.nonzero().reshape((-1,))
     else:
-        index = jt.where(index < 0, index + int(x.shape[axis]), index)
+        index = _checked_read(index, x.shape[axis])
     if int(index.shape[0]) == 0:
         return None
     from .gather_scatter_op import IndexSelectACL
@@ -883,14 +886,14 @@ class GetItemACL(jt.Function):
             return result[:output_len]
         self.x_shape = x.shape
         slices = normalize_indices(slices, x.shape)
-        for i, s in enumerate(slices):
-            if isinstance(s, list):
-                # A Python list inside a tuple is an advanced index, including
-                # x[[rows], ...]. Lower it through the same device-side Index
-                # path as a tensor index, rather than treating it as a slice.
-                if not all(isinstance(v, (int, np.integer)) for v in s):
-                    raise TypeError("ACL getitem list indices must contain integers")
-                slices[i] = jt.array(s, dtype="int32")
+        # Validate only the supplied coordinates, before generating any
+        # broadcasted index grids. Synthesized aranges are in range by design.
+        for i, item in enumerate(slices):
+            if isinstance(item, (list, tuple, range, np.ndarray, np.integer)):
+                item = host_index(x, item)
+            if isinstance(item, jt.Var) and _jittor_dtype_name(item.dtype) in ("int32", "int64"):
+                item = _checked_read(item, x.shape[i])
+            slices[i] = item
         slices = tuple(slices)
         expanded_indices = self.expand_single_tensor_index(x, slices)
         if self.empty_index_shape is not None:
@@ -907,10 +910,12 @@ class GetItemACL(jt.Function):
         if not contains_slice:
             indices = []
             output_shape = indexed_shape(x.shape, slices, "getitem")
-            for dim, ii in enumerate(slices):
-                index = ii if isinstance(ii, jt.Var) else jt.Var(ii)
-                index = jt.ternary(index < 0, index + x.shape[dim], index)
-                indices.append(index.int32())
+            wide = any(isinstance(i, jt.Var) and _jittor_dtype_name(i.dtype) == "int64"
+                       or type(i) is int and i > (1 << 31) - 1 for i in slices)
+            dtype = "int64" if wide else "int32"
+            for item in slices:
+                index = item.cast(dtype) if isinstance(item, jt.Var) else jt.array(item, dtype=dtype)
+                indices.append(index)
             if (
                 isinstance(slices[0], jt.Var)
                 or isinstance(slices[0], int)
