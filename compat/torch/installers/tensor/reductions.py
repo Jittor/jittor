@@ -1,7 +1,12 @@
 """Torch tensor reductions ownership."""
 
 from importlib import import_module as _import_module
+from jittor._runtime import dispatch as _dispatch
 from jittor._runtime.dispatch import backend_op
+
+_ORIG_SELECT_KERNEL = _dispatch.select_kernel
+_ORIG_DISPATCH_CONTEXT = _dispatch.dispatch_context
+_ORIG_BACKEND_OF = _dispatch.dispatch_context._backend_of
 
 _BACKEND_ARG_REDUCE = backend_op("arg_reduce")
 _BACKEND_REDUCE_EXT = backend_op("reduce_ext")
@@ -307,6 +312,15 @@ def argmax(input, dim=None, keepdim=False, keepdims=None, axis=None):
         with device_scope_like(input):
             return _owner.jt.zeros((), dtype="int64")
     if isinstance(dim, int):
+        if (not isinstance(dim, bool)
+                and _dispatch.select_kernel is _ORIG_SELECT_KERNEL
+                and _dispatch.dispatch_context is _ORIG_DISPATCH_CONTEXT
+                and _dispatch.dispatch_context._backend_of is _ORIG_BACKEND_OF):
+            acl_ar = getattr(_owner.jt.core, "_acl_eager_arg_reduce", None)
+            if acl_ar is not None:
+                acl_res = acl_ar(input, dim, bool(keepdim), False)
+                if acl_res is not None:
+                    return acl_res
         fast = _try_fast_arg_reduce(_owner.jt, input, dim, keepdim, False)
         if fast is not None:
             return fast[1]
@@ -338,6 +352,15 @@ def argmin(input, dim=None, keepdim=False, keepdims=None, axis=None):
         with device_scope_like(input):
             return _owner.jt.zeros((), dtype="int64")
     if isinstance(dim, int):
+        if (not isinstance(dim, bool)
+                and _dispatch.select_kernel is _ORIG_SELECT_KERNEL
+                and _dispatch.dispatch_context is _ORIG_DISPATCH_CONTEXT
+                and _dispatch.dispatch_context._backend_of is _ORIG_BACKEND_OF):
+            acl_ar = getattr(_owner.jt.core, "_acl_eager_arg_reduce", None)
+            if acl_ar is not None:
+                acl_res = acl_ar(input, dim, bool(keepdim), True)
+                if acl_res is not None:
+                    return acl_res
         fast = _try_fast_arg_reduce(_owner.jt, input, dim, keepdim, True)
         if fast is not None:
             return fast[1]
