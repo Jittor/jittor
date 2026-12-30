@@ -132,6 +132,17 @@ def _contiguous_span(shape, idx):
     return prefix * stride, stride, tail
 
 
+def _validate_basic_index(shape, idx):
+    # Basic indexing on a zero-stride view checks rank, bounds and slice
+    # steps without allocating tensor-sized storage. Advanced indexing can
+    # allocate a full result, so leave it to the actual array below.
+    items = idx if isinstance(idx, tuple) else (idx,)
+    if all(item is None or item is Ellipsis or isinstance(item, slice)
+           or (isinstance(item, (int, np.integer)) and not isinstance(item, bool))
+           for item in items):
+        np.broadcast_to(np.empty((), dtype=np.uint8), shape)[idx]
+
+
 def _raw_to_tensor(raw, st_dtype, shape, device, *, owned=False):
     array = _bytes_to_np(raw, st_dtype, shape)
     return _to_tensor(array, st_dtype, device, owned=owned)
@@ -173,7 +184,9 @@ class _PySafeSlice:
             itemsize = _ST[self._dtype][1]
             key, reader, offset, _length = self._source
             raw = _read_payload(key, reader, offset + start * itemsize, count * itemsize)
-            return _raw_to_tensor(raw, self._dtype, out_shape, self._device)
+            return _raw_to_tensor(raw, self._dtype, out_shape, self._device, owned=True)
+        if self._raw is None:
+            _validate_basic_index(self._shape, idx)
         raw = self._read_all()
         if idx is Ellipsis:
             return _raw_to_tensor(raw, self._dtype, self._shape, self._device)

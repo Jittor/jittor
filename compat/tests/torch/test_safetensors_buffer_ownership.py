@@ -53,3 +53,35 @@ def test_bfloat16_cached_slice_keeps_word_bits():
     sliced = lazy[:, 0]
     result = sliced.view(torch.int16).numpy().astype(np.uint16)
     np.testing.assert_array_equal(result, bits[::2])
+
+
+@pytest.mark.parametrize("idx", [3, (slice(None, None, 2), 4), (None, 0, -5),
+                                 (0, 0, 0), (Ellipsis, Ellipsis), (0, slice(None, None, 0))])
+def test_invalid_basic_index_does_not_read_payload(idx, monkeypatch):
+    def unexpected(*args):
+        pytest.fail("invalid basic index read the payload")
+
+    monkeypatch.setattr(codec, "_read_range", unexpected)
+    selection = codec._PySafeSlice(None, "F32", (3, 4), source=("x", None, 0, 48))
+    with pytest.raises((IndexError, ValueError)):
+        selection[idx]
+
+
+def test_fresh_contiguous_selections_each_own_their_buffer(tmp_path, monkeypatch):
+    path = tmp_path / "lazy.safetensors"
+    expected = np.arange(12, dtype=np.float32).reshape(3, 4)
+    codec._save_file({"x": torch.tensor(expected)}, path)
+    observed = []
+    original = torch.from_numpy
+
+    def capture(array):
+        observed.append(array.ctypes.data)
+        return original(array)
+
+    monkeypatch.setattr(torch, "from_numpy", capture)
+    with codec._PySafeOpen(path) as reader:
+        selection = reader.get_slice("x")
+        first, second = selection[1:], selection[1:]
+        assert observed == [first.data_ptr(), second.data_ptr()]
+    first.fill_(7)
+    np.testing.assert_array_equal(second.numpy(), expected[1:])
