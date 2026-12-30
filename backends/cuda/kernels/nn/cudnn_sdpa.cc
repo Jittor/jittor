@@ -450,6 +450,13 @@ int jt_cudnn_sdpa_backward_capture_alignment() {
     return backward_capture_alignment();
 }
 
+int jt_cudnn_sdpa_masked_backward_alignment() {
+    // On 9.1.0 the biased backward plan may fault during construction
+    // for partial tiles, before a recoverable status can be returned.
+    static const int alignment = cudnnGetVersion() == 90100 ? 128 : 1;
+    return alignment;
+}
+
 const char* jt_cudnn_sdpa_last_error() { return last_error.c_str(); }
 
 // Builds (and caches) the graphs a call would use; 0 if cuDNN cannot run it.
@@ -461,7 +468,7 @@ int jt_cudnn_sdpa_supported(cudnnHandle_t handle, int dtype, int64_t b, int64_t 
     if (is_9_1_0 && training) {
         // Building a BF16 D128 plan for partial tiles can fault inside
         // cuDNN even during eager warmup. Decline before creating a graph.
-        if (dtype == DTYPE_BF16 && d == 128 && (sq % 128 || skv % 128))
+        if ((bias_b || (dtype == DTYPE_BF16 && d == 128)) && (sq % 128 || skv % 128))
             return 0;
         // The backward row dot product reads O with the strides of dO.
         // Let the caller materialize matching strides for this runtime.

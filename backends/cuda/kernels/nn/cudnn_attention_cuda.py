@@ -319,6 +319,14 @@ def _backward_capture_alignment(library):
     return probe()
 
 
+@functools.lru_cache(maxsize=1)
+def _masked_backward_alignment(library):
+    probe = library.jt_cudnn_sdpa_masked_backward_alignment
+    probe.argtypes = []
+    probe.restype = ctypes.c_int
+    return probe()
+
+
 def _unsafe_backward_capture(library, query, key, value, bias):
     alignment = _backward_capture_alignment(library)
     if alignment == 1 or not (query.shape[2] % alignment or key.shape[2] % alignment):
@@ -2005,6 +2013,15 @@ def _prepare_mask_terms(mask, causal, check_absorbed, replace_infinity):
     return jt.ternary(live, bias, jt.zeros_like(bias)), live
 
 
+def _extend_axis(tensor, axis, count, fill=0):
+    if not count:
+        return tensor
+    shape = list(tensor.shape)
+    shape[axis] = count
+    tail = jt.full(shape, fill, dtype=tensor.dtype)
+    return jt.concat([tensor, tail], dim=axis)
+
+
 def _accuracy_admitted(query):
     # Executable cuDNN graphs are not necessarily accurate enough: BF16
     # small-head attention exceeded the public output/gradient budgets.
@@ -2229,6 +2246,22 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
                              replace_infinity=not io_bias)
     if bias is None:
         return None
+    pad_q = 0
+    if training and io_bias:
+        alignment = _masked_backward_alignment(library)
+        pad_q = -query_shape[2] % alignment
+        pad_k = -key_shape[2] % alignment
+        if pad_q or pad_k:
+            # Keep the logical token indices (including the causal diagonal).
+            # Exclude extra keys and give discarded query rows a finite bias.
+            with jt.flag_scope(amp_reg=0):
+                query = orig_query = _extend_axis(orig_query, 2, pad_q)
+                key = orig_key = _extend_axis(orig_key, 2, pad_k)
+                orig_value = _extend_axis(orig_value, 2, pad_k)
+                bias = _extend_axis(bias, 3, pad_k, float("-inf"))
+                bias = _extend_axis(bias, 2, pad_q)
+            layout = 0
+            used_pending = False
     if not _supported(query, key, scale, is_causal, training, bias, layout):
         if used_pending:
             query, q_seq = _physical(orig_query)
@@ -2243,6 +2276,8 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
         bias = _cast_io_bias(bias, query.dtype)
     if training:
         out = _CudnnAttention.apply(orig_query, orig_key, orig_value, bias, scale, bool(is_causal), layout)
+        if pad_q:
+            out = out[:, :, :query_shape[2]]
         return jt.ternary(live.broadcast(out.shape), out, jt.zeros_like(out))
     out = _forward(query, key, value, scale, bool(is_causal), False, bias, layout)[0]
     # Empty rows were made safe before cuDNN computes statistics. This masks
