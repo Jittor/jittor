@@ -3397,15 +3397,7 @@ __global__ void k_silu_16f_scalar(
     }
 }
 
-// ---- Fast O(L) CumMax / CumMin (uses cumminmax_combine from common.cuh) ----
-template <int IS_MIN>
-__device__ __forceinline__ void cumminmax_combine_f32_i32(
-    float av, int32_t ai, float bv, int32_t bi, float& ov, int32_t& oi
-) {
-    if (isnan(av)) { ov = av; oi = ai; return; }
-    bool b_wins = isnan(bv) || (IS_MIN ? (bv < av) : (bv > av));
-    if (b_wins) { ov = bv; oi = bi; } else { ov = av; oi = ai; }
-}
+// ---- Fast O(L) CumMax / CumMin (uses unified cumminmax_combine from common.cuh) ----
 
 // Sub-warp 128-bit vec4 cummax/cummin for FP32 rows with width <= 64 (16 lanes/row -> 2 rows/warp).
 template <int IS_MIN>
@@ -3428,9 +3420,9 @@ __global__ __launch_bounds__(256) void k_cumminmax_subwarp_f32_vec4(
             fv[0] = raw.x; fv[1] = raw.y; fv[2] = raw.z; fv[3] = raw.w;
             int32_t base_c = sub_lane << 2;
             fi[0] = base_c;
-            cumminmax_combine_f32_i32<IS_MIN>(fv[0], fi[0], fv[1], base_c + 1, fv[1], fi[1]);
-            cumminmax_combine_f32_i32<IS_MIN>(fv[1], fi[1], fv[2], base_c + 2, fv[2], fi[2]);
-            cumminmax_combine_f32_i32<IS_MIN>(fv[2], fi[2], fv[3], base_c + 3, fv[3], fi[3]);
+            cumminmax_combine<IS_MIN>(fv[0], fi[0], fv[1], base_c + 1, fv[1], fi[1]);
+            cumminmax_combine<IS_MIN>(fv[1], fi[1], fv[2], base_c + 2, fv[2], fi[2]);
+            cumminmax_combine<IS_MIN>(fv[2], fi[2], fv[3], base_c + 3, fv[3], fi[3]);
         } else {
             fv[3] = IS_MIN ? CUDART_INF_F : -CUDART_INF_F;
             fi[3] = static_cast<int32_t>(w4 << 2);
@@ -3441,16 +3433,16 @@ __global__ __launch_bounds__(256) void k_cumminmax_subwarp_f32_vec4(
         for (int d = 1; d < 16; d <<= 1) {
             float pv = __shfl_up_sync(0xffffffffu, tv, d, 16);
             int32_t pi = __shfl_up_sync(0xffffffffu, ti, d, 16);
-            if (sub_lane >= d) cumminmax_combine_f32_i32<IS_MIN>(pv, pi, tv, ti, tv, ti);
+            if (sub_lane >= d) cumminmax_combine<IS_MIN>(pv, pi, tv, ti, tv, ti);
         }
         float excl_v = __shfl_up_sync(0xffffffffu, tv, 1, 16);
         int32_t excl_i = __shfl_up_sync(0xffffffffu, ti, 1, 16);
         if (active) {
             if (sub_lane > 0) {
-                cumminmax_combine_f32_i32<IS_MIN>(excl_v, excl_i, fv[0], fi[0], fv[0], fi[0]);
-                cumminmax_combine_f32_i32<IS_MIN>(excl_v, excl_i, fv[1], fi[1], fv[1], fi[1]);
-                cumminmax_combine_f32_i32<IS_MIN>(excl_v, excl_i, fv[2], fi[2], fv[2], fi[2]);
-                cumminmax_combine_f32_i32<IS_MIN>(excl_v, excl_i, fv[3], fi[3], fv[3], fi[3]);
+                cumminmax_combine<IS_MIN>(excl_v, excl_i, fv[0], fi[0], fv[0], fi[0]);
+                cumminmax_combine<IS_MIN>(excl_v, excl_i, fv[1], fi[1], fv[1], fi[1]);
+                cumminmax_combine<IS_MIN>(excl_v, excl_i, fv[2], fi[2], fv[2], fi[2]);
+                cumminmax_combine<IS_MIN>(excl_v, excl_i, fv[3], fi[3], fv[3], fi[3]);
             }
             vp4[row * w4 + sub_lane] = make_float4(fv[0], fv[1], fv[2], fv[3]);
             int64_t ibase = (row * w4 + sub_lane) << 1;
@@ -3487,9 +3479,9 @@ __global__ __launch_bounds__(256) void k_cumminmax_warp_f32_vec4(
                 fv[0] = raw.x; fv[1] = raw.y; fv[2] = raw.z; fv[3] = raw.w;
                 int32_t base_c = static_cast<int32_t>(col << 2);
                 fi[0] = base_c;
-                cumminmax_combine_f32_i32<IS_MIN>(fv[0], fi[0], fv[1], base_c + 1, fv[1], fi[1]);
-                cumminmax_combine_f32_i32<IS_MIN>(fv[1], fi[1], fv[2], base_c + 2, fv[2], fi[2]);
-                cumminmax_combine_f32_i32<IS_MIN>(fv[2], fi[2], fv[3], base_c + 3, fv[3], fi[3]);
+                cumminmax_combine<IS_MIN>(fv[0], fi[0], fv[1], base_c + 1, fv[1], fi[1]);
+                cumminmax_combine<IS_MIN>(fv[1], fi[1], fv[2], base_c + 2, fv[2], fi[2]);
+                cumminmax_combine<IS_MIN>(fv[2], fi[2], fv[3], base_c + 3, fv[3], fi[3]);
             } else {
                 fv[3] = IS_MIN ? CUDART_INF_F : -CUDART_INF_F;
                 fi[3] = static_cast<int32_t>(w4 << 2);
@@ -3500,7 +3492,7 @@ __global__ __launch_bounds__(256) void k_cumminmax_warp_f32_vec4(
             for (int d = 1; d < 32; d <<= 1) {
                 float pv = __shfl_up_sync(0xffffffffu, tv, d);
                 int32_t pi = __shfl_up_sync(0xffffffffu, ti, d);
-                if (lane >= d) cumminmax_combine_f32_i32<IS_MIN>(pv, pi, tv, ti, tv, ti);
+                if (lane >= d) cumminmax_combine<IS_MIN>(pv, pi, tv, ti, tv, ti);
             }
             float excl_v = __shfl_up_sync(0xffffffffu, tv, 1);
             int32_t excl_i = __shfl_up_sync(0xffffffffu, ti, 1);
@@ -3509,14 +3501,14 @@ __global__ __launch_bounds__(256) void k_cumminmax_warp_f32_vec4(
                 float pref_v = carry_v;
                 int32_t pref_i = carry_i;
                 if (lane > 0) {
-                    if (has_carry) cumminmax_combine_f32_i32<IS_MIN>(carry_v, carry_i, excl_v, excl_i, pref_v, pref_i);
+                    if (has_carry) cumminmax_combine<IS_MIN>(carry_v, carry_i, excl_v, excl_i, pref_v, pref_i);
                     else { pref_v = excl_v; pref_i = excl_i; }
                 }
                 if (has_pref) {
-                    cumminmax_combine_f32_i32<IS_MIN>(pref_v, pref_i, fv[0], fi[0], fv[0], fi[0]);
-                    cumminmax_combine_f32_i32<IS_MIN>(pref_v, pref_i, fv[1], fi[1], fv[1], fi[1]);
-                    cumminmax_combine_f32_i32<IS_MIN>(pref_v, pref_i, fv[2], fi[2], fv[2], fi[2]);
-                    cumminmax_combine_f32_i32<IS_MIN>(pref_v, pref_i, fv[3], fi[3], fv[3], fi[3]);
+                    cumminmax_combine<IS_MIN>(pref_v, pref_i, fv[0], fi[0], fv[0], fi[0]);
+                    cumminmax_combine<IS_MIN>(pref_v, pref_i, fv[1], fi[1], fv[1], fi[1]);
+                    cumminmax_combine<IS_MIN>(pref_v, pref_i, fv[2], fi[2], fv[2], fi[2]);
+                    cumminmax_combine<IS_MIN>(pref_v, pref_i, fv[3], fi[3], fv[3], fi[3]);
                 }
                 vp4[row_base + col] = make_float4(fv[0], fv[1], fv[2], fv[3]);
                 int64_t ibase = (row_base + col) << 1;
@@ -3525,7 +3517,7 @@ __global__ __launch_bounds__(256) void k_cumminmax_warp_f32_vec4(
             }
             float end_v = tv;
             int32_t end_i = ti;
-            if (has_carry) cumminmax_combine_f32_i32<IS_MIN>(carry_v, carry_i, tv, ti, end_v, end_i);
+            if (has_carry) cumminmax_combine<IS_MIN>(carry_v, carry_i, tv, ti, end_v, end_i);
             carry_v = __shfl_sync(0xffffffffu, end_v, 31);
             carry_i = __shfl_sync(0xffffffffu, end_i, 31);
             has_carry = true;

@@ -234,7 +234,7 @@ def _ref_cumminmax(arr, dim, is_min):
         fi[r, 0] = 0
         for c in range(1, L):
             v = flat[r, c]
-            if not np.isnan(bv) and (np.isnan(v) or (v < bv if is_min else v > bv)):
+            if np.isnan(v) or (not np.isnan(bv) and (v <= bv if is_min else v >= bv)):
                 bv = v
                 bi = c
             fv[r, c] = bv
@@ -281,13 +281,16 @@ def test_acl_unary_ascendc_regimes_no_fallback(dtype, shape, dim, op, rev, excl)
     "shape,dim",
     [
         ((5, 64), -1),         # Narrow-D Batched-Row (D=1)
+        ((3, 4097), -1),       # Narrow-D streaming branch (L*D > 4096, D=1)
         ((3, 12, 3), 1),       # Narrow-D (D=3)
+        ((3, 1367, 3), 1),     # Narrow-D streaming branch (L*D > 4096, D=3)
         ((3, 16, 64), 1),      # Batched-Time (D=64)
+        ((3, 66, 64), 1),      # Batched-Time (> 4096 staging boundary)
         ((2, 10, 35), 1),      # Wide-D (odd D=35)
         ((2, 6, 1100), 1),     # Wide-D (> TILE_D=1024)
     ],
 )
-def test_acl_cummax_cummin_earliest_tie_nan_signed_zero_no_fallback(dtype, op_name, shape, dim):
+def test_acl_cummax_cummin_latest_tie_nan_signed_zero_no_fallback(dtype, op_name, shape, dim):
     _require_acl()
     rng = np.random.default_rng(910 + shape[-1])
     x_np = rng.uniform(-2.0, 2.0, size=shape).astype(np.float32)
@@ -330,8 +333,22 @@ def test_acl_cummax_cummin_earliest_tie_nan_signed_zero_no_fallback(dtype, op_na
 @pytest.mark.parametrize("op_name", ["cummax", "cummin"])
 def test_acl_cummax_cummin_grad_no_fallback(op_name):
     _require_acl()
-    x_np = np.array([[2.0, 5.0, 5.0, 1.0, 7.0], [3.0, -1.0, 4.0, -1.0, 2.0]], dtype=np.float32)
-    w_np = np.array([[1.0, 2.0, 3.0, 4.0, 5.0], [0.5, 1.5, 2.5, 3.5, 4.5]], dtype=np.float32)
+    x_np = np.array(
+        [
+            [2.0, 5.0, 5.0, 1.0, 7.0],
+            [3.0, -1.0, 4.0, -1.0, 2.0],
+            [1.0, np.nan, 3.0, np.nan, 2.0],
+        ],
+        dtype=np.float32,
+    )
+    w_np = np.array(
+        [
+            [1.0, 2.0, 3.0, 4.0, 5.0],
+            [0.5, 1.5, 2.5, 3.5, 4.5],
+            [1.0, 2.0, 3.0, 4.0, 5.0],
+        ],
+        dtype=np.float32,
+    )
     with jt.flag_scope(use_cuda=1, amp_reg=0), forbid_backend_fallbacks():
         for dim in (0, 1, -1):
             x = jt.array(x_np)
