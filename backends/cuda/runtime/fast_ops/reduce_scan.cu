@@ -905,7 +905,11 @@ __global__ __launch_bounds__(256) void k_arg_reduce_int_block(
 }
 
 __device__ __forceinline__ int scan_prod_is_risky(float x) {
-    uint32_t e = (__float_as_uint(x) >> 23) & 0xffu;
+    uint32_t u = __float_as_uint(x);
+    // Input NaN cannot be recovered by reassociation; do not rewind earlier
+    // finite columns onto the scalar sequential path.
+    if ((u & 0x7fffffffu) > 0x7f800000u) return 0;
+    uint32_t e = (u >> 23) & 0xffu;
     return (e <= 2u || e >= 253u) ? 1 : 0;
 }
 
