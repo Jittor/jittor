@@ -106,6 +106,7 @@ inline bool is_backward_leaf(Var* v) {
 }
 
 bool current_grad_retain_graph();
+EXTERN_LIB void erase_released_var_targets(int64 var_id);
 
 vector<VarPtr> grad(
     Var* loss,

@@ -1,5 +1,6 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
 #include "core/var_slices.h"
+#include "mem/allocator/foreign_allocator.h"
 #include "ops/binary_op.h"
 #include "ops/unary_op.h"
 #include "ops/reduce_op.h"
@@ -1506,7 +1507,9 @@ static bool resolve_cuda_mutable_dst(
     if (!var_holder_is_detached_or_no_grad(dst_holder)) return false;
     Var* dst = dst_holder->var;
     if (!dst || dst->num <= 0 || !dst->is_contiguous()
-            || dst->flag(VarFlags::_kept) || dst->flag(VarFlags::_execution_failed))
+            || dst->flag(VarFlags::_kept) || dst->flag(VarFlags::_execution_failed)
+            || PREDICT_BRANCH_NOT_TAKEN(
+                dst->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled()))
         return false;
     if (!var_targets_accel(dst, accel_backend))
         return false;
@@ -2172,7 +2175,9 @@ static bool resolve_cpu_mutable_dst(PyObject* dst_obj, MutableCudaDst& out) {
     if (!var_holder_is_detached_or_no_grad(dst_holder)) return false;
     Var* dst = dst_holder->var;
     if (!dst || dst->num <= 0 || !dst->is_contiguous()
-            || dst->flag(VarFlags::_kept) || dst->flag(VarFlags::_execution_failed))
+            || dst->flag(VarFlags::_kept) || dst->flag(VarFlags::_execution_failed)
+            || PREDICT_BRANCH_NOT_TAKEN(
+                dst->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled()))
         return false;
     if (dst->placement.explicit_backend && dst->placement.device.backend != BackendId::Cpu)
         return false;
@@ -2800,7 +2805,9 @@ static bool try_cuda_eager_scalar_expr_setitem(
     if (!var_holder_is_detached_or_no_grad(dst_holder)) return false;
     Var* dv = dst_holder->var;
     Var* sv = src_holder->var;
-    if (!dv || !sv || !dv->mem_ptr || !dv->is_finished() || sv->is_finished())
+    if (!dv || !sv || !dv->mem_ptr || !dv->is_finished() || sv->is_finished()
+            || PREDICT_BRANCH_NOT_TAKEN(
+                dv->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled()))
         return false;
     // Only evaluate directly into `dst` without materializing `sv` when `sv`
     // cannot be observed after this statement returns. A retained Python RHS
@@ -3140,7 +3147,10 @@ static bool try_cuda_lazy_setitem_basic(
     if (dst_holder->view || dst_holder->views) return false;
     Var* dv = dst_holder->var;
     Var* sv = src_holder->var;
-    if (!dv || !sv || dv == sv || sv->is_finished()) return false;
+    if (!dv || !sv || dv == sv || sv->is_finished()
+            || PREDICT_BRANCH_NOT_TAKEN(
+                dv->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled()))
+        return false;
     if (dv->share_src || dv->capture_owners || dv->is_meta
             || dv->flag(VarFlags::_kept) || dv->flag(VarFlags::_execution_failed)
             || dv->num <= 0 || !dv->is_contiguous() || !var_targets_cuda(dv))
@@ -3687,6 +3697,9 @@ bool cuda_fast_inplace_arith_impl(
 
     auto* dst_holder = GET_RAW_PTR(VarHolder, dst_obj);
     Var* dst = dst_holder->var;
+    if (dst && PREDICT_BRANCH_NOT_TAKEN(
+            dst->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled()))
+        return false;
     const bool no_grad_now = runtime_flag_no_grad();
     if (!no_grad_now && (dst_holder->get_requires_grad() || !dst->is_stop_grad()))
         return false;
@@ -5757,7 +5770,14 @@ PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj
     VarPtr fresh_x;
     {
         FastEagerCudaScope scope(src_dev, true);
-        if (!x_pending_zero) {
+        if (!scope.try_entry.owns) {
+            // Contended executor acquisition releases the GIL; decline the
+            // eager shortcut conservatively instead of revalidating every check.
+            Py_RETURN_NONE;
+        }
+        if (!x_pending_zero
+                && (x->share_src
+                    || live_foreign_allocations.load(std::memory_order_acquire) > 0)) {
             vector<Var*> targets{x};
             if (!saved_storage_readers(targets).empty()) Py_RETURN_NONE;
         }
@@ -6601,32 +6621,40 @@ inline bool parse_norm_1d_width(PyObject* shape_obj, int64& width) {
     return false;
 }
 
-inline bool parse_int_pair(PyObject* obj, int& a, int& b) {
+inline bool exact_int32_arg(PyObject* obj, int& out) {
     int64 v = 0;
-    if (exact_int_arg(obj, v)) { a = b = static_cast<int>(v); return true; }
+    if (!exact_int_arg(obj, v)) return false;
+    if (v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) return false;
+    out = static_cast<int>(v);
+    return true;
+}
+
+inline bool parse_int_pair(PyObject* obj, int& a, int& b) {
+    int v = 0;
+    if (exact_int32_arg(obj, v)) { a = b = v; return true; }
     if (PyTuple_CheckExact(obj) && PyTuple_GET_SIZE(obj) == 2) {
-        int64 v0 = 0, v1 = 0;
-        if (exact_int_arg(PyTuple_GET_ITEM(obj, 0), v0)
-                && exact_int_arg(PyTuple_GET_ITEM(obj, 1), v1)) {
-            a = static_cast<int>(v0); b = static_cast<int>(v1); return true;
+        int v0 = 0, v1 = 0;
+        if (exact_int32_arg(PyTuple_GET_ITEM(obj, 0), v0)
+                && exact_int32_arg(PyTuple_GET_ITEM(obj, 1), v1)) {
+            a = v0; b = v1; return true;
         }
     } else if (PyList_CheckExact(obj) && PyList_GET_SIZE(obj) == 2) {
-        int64 v0 = 0, v1 = 0;
-        if (exact_int_arg(PyList_GET_ITEM(obj, 0), v0)
-                && exact_int_arg(PyList_GET_ITEM(obj, 1), v1)) {
-            a = static_cast<int>(v0); b = static_cast<int>(v1); return true;
+        int v0 = 0, v1 = 0;
+        if (exact_int32_arg(PyList_GET_ITEM(obj, 0), v0)
+                && exact_int32_arg(PyList_GET_ITEM(obj, 1), v1)) {
+            a = v0; b = v1; return true;
         }
     }
     return false;
 }
 
 inline bool parse_int_single(PyObject* obj, int& a) {
-    int64 v = 0;
-    if (exact_int_arg(obj, v)) { a = static_cast<int>(v); return true; }
+    int v = 0;
+    if (exact_int32_arg(obj, v)) { a = v; return true; }
     if (PyTuple_CheckExact(obj) && PyTuple_GET_SIZE(obj) == 1) {
-        if (exact_int_arg(PyTuple_GET_ITEM(obj, 0), v)) { a = static_cast<int>(v); return true; }
+        if (exact_int32_arg(PyTuple_GET_ITEM(obj, 0), v)) { a = v; return true; }
     } else if (PyList_CheckExact(obj) && PyList_GET_SIZE(obj) == 1) {
-        if (exact_int_arg(PyList_GET_ITEM(obj, 0), v)) { a = static_cast<int>(v); return true; }
+        if (exact_int32_arg(PyList_GET_ITEM(obj, 0), v)) { a = v; return true; }
     }
     return false;
 }
@@ -6722,7 +6750,8 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                         && !kernel_op_registered("nn.relu")) {
                     auto* xh = GET_RAW_PTR(VarHolder, args[0]);
                     Var* xv = xh->var;
-                    if (xv->placement.explicit_backend
+                    if ((runtime_flag_no_grad() || xv->is_stop_grad())
+                            && xv->placement.explicit_backend
                             && (xv->placement.device.backend == BackendId::Cuda
                                 || xv->placement.device.backend == BackendId::Cpu)) {
                         if (xv->placement.device.backend == BackendId::Cuda
@@ -7627,7 +7656,7 @@ PyObject* make_fast_functional_dispatch(PyObject* name_obj, PyObject* fallback,
         {"dropout",     reinterpret_cast<PyCFunction>(fast_functional_call<FOP_DROPOUT>),     METH_FASTCALL | METH_KEYWORDS,
          "dropout($self, /, input, p=0.5, training=True, inplace=False)\n--\n\nRandomly zeroes some elements of the input tensor during training."},
         {"relu",        reinterpret_cast<PyCFunction>(fast_functional_call<FOP_RELU>),        METH_FASTCALL | METH_KEYWORDS,
-         "relu($self, /, x, inplace=False)\n--\n\nApplies the rectified linear unit function element-wise."},
+         "relu($self, /, input, inplace=False)\n--\n\nApplies the rectified linear unit function element-wise."},
         {"silu",        reinterpret_cast<PyCFunction>(fast_functional_call<FOP_SILU>),        METH_FASTCALL | METH_KEYWORDS,
          "silu($self, /, x, inplace=False)\n--\n\nApplies the Sigmoid Linear Unit (SiLU) function element-wise."},
         {"gelu",        reinterpret_cast<PyCFunction>(fast_functional_call<FOP_GELU>),        METH_FASTCALL | METH_KEYWORDS,

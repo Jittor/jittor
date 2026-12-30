@@ -210,6 +210,29 @@ bool is_canonical_disabled_torch_function(PyTypeObject* type) {
         Py_DECREF(fn);
         return match;
     }
+    if (canonical_tensor_type && reinterpret_cast<PyObject*>(type) == canonical_tensor_type
+            && Py_TYPE(tf) == &PyClassMethod_Type) {
+        static PyObject* k_sub_mod = PyUnicode_InternFromString("jittor.compat.torch.installers.tensor.subclass_support");
+        static PyObject* k_tensor_tf = PyUnicode_InternFromString("_tensor_torch_function");
+        if (!k_sub_mod || !k_tensor_tf) {
+            PyErr_Clear();
+            return false;
+        }
+        PyObject* mods = PyImport_GetModuleDict();
+        PyObject* sub_mod = mods ? PyDict_GetItem(mods, k_sub_mod) : nullptr;
+        PyObject* sub_dict = (sub_mod && PyModule_Check(sub_mod)) ? PyModule_GetDict(sub_mod) : nullptr;
+        PyObject* canonical_tensor_tf = sub_dict ? PyDict_GetItem(sub_dict, k_tensor_tf) : nullptr;
+        if (canonical_tensor_tf) {
+            PyObject* fn = PyObject_GetAttr(tf, k_func);
+            if (!fn) {
+                PyErr_Clear();
+                return false;
+            }
+            const bool match = (fn == canonical_tensor_tf);
+            Py_DECREF(fn);
+            return match;
+        }
+    }
     return false;
 }
 

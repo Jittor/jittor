@@ -636,7 +636,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     Var.__itruediv__ = _api_div
     # in-place unary math ops (recurrent_gemma uses x.log_(); common torch idioms)
     for name, implementation in _UNARY_INPLACE_APIS.items():
-        if name in ("abs_", "erf_", "reciprocal_", "rsqrt_", "hardsigmoid_", "hardswish_", "log2_") or not hasattr(Var, name):
+        if name in ("abs_", "erf_", "reciprocal_", "rsqrt_", "hardsigmoid_", "hardswish_", "log2_", "sqrt_", "sigmoid_") or not hasattr(Var, name):
             setattr(Var, name, implementation)
     # torch.clamp(input, min=None, max=None) and Tensor.clamp(min=, max=)
     # accept min/max as keyword args, either of which may be None. jittor's
@@ -844,6 +844,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     Var.backward = _backward
 
     Var.grad = property(_grad_get, _grad_set)
+    Var._grad = Var.grad
 
     # The core query is the source of truth for torch's backward-graph view.
     # Keep the compatibility spelling on Var so it follows the graph instead

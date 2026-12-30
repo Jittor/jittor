@@ -790,6 +790,8 @@ def _install_cpp_fast_dispatch(context, target):
                         convolution._publish(target, fname, wrapped_f, replacing=orig_f)
                     else:
                         setattr(F, fname, wrapped_f)
+    from .installers.tensor.subclass_support import enable_unbound_tensor_tf
+    enable_unbound_tensor_tf(tensor_type)
 
 
 __all__ = [*_NATIVE_NAMES, "NativeOperation", "operation", "install"]

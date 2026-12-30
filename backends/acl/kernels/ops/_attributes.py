@@ -1,6 +1,6 @@
-from collections import OrderedDict
 """Schemas for production ACL runners using the CodeOp data channel."""
 
+from collections import OrderedDict
 from types import MappingProxyType
 
 from .acl_data import AclDataInternalError, SCHEMA_VERSION, encode_code_data

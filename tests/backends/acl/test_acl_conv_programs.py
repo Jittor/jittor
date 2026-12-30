@@ -69,6 +69,8 @@ def test_encoded_attributes_cache_stays_bounded_across_dynamic_geometries():
     """P2-1: Encoded ACL attribute cache must evict rather than grow unboundedly."""
     from jittor.backends.acl.kernels.ops import _attributes as attr_mod
 
+    assert isinstance(attr_mod.__doc__, str) and attr_mod.__doc__.strip()
+
     limit = attr_mod._ENCODED_ATTRIBUTES_LIMIT
     assert 0 < limit <= 4096
     for n in range(1, limit + 40):

@@ -28,11 +28,11 @@ FastOrderOp::FastOrderOp(Var* x, int64 k, bool largest, int mode, bool keepdim)
     int64 width = x->shape[x->shape.size() - 1];
     if (mode == 0) {
         USER_CHECK(k >= 0 && k <= width) << "fast_order topk k out of range: k=" << k << " width=" << width;
-        USER_CHECK(width <= 2048) << "fast_order requires width <= 2048";
+        USER_CHECK(width <= 8192) << "fast_order requires width <= 8192";
     } else if (mode == 3 || mode == 4) {
-        USER_CHECK(width >= 0 && width <= 2048) << "fast_order requires 0 <= width <= 2048";
+        USER_CHECK(width >= 0 && width <= 8192) << "fast_order requires 0 <= width <= 8192";
     } else {
-        USER_CHECK(width > 0 && width <= 2048) << "fast_order requires 0 < width <= 2048";
+        USER_CHECK(width > 0 && width <= 8192) << "fast_order requires 0 < width <= 8192";
         if (mode == 1) {
             USER_CHECK(k >= 1 && k <= width) << "fast_order kthvalue k out of range: k=" << k << " width=" << width;
         }
