@@ -650,3 +650,70 @@ class TestSequenceMetadataOps(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_sequence_metadata_p0_int64_max_interval_narrowing_and_keep_graph():
+    """P0-1: cu_query_lens near INT64_MAX with clamped empty interval (lo > hi)
+    must not overflow signed int64 in paged_slot_mapping or paged_block_metadata.
+    P1-2: ragged_scatter_suffix must raise OverflowError on int64->int32 token narrowing
+    without mutating caller buffers.
+    P1-3: overflow under keep_graph=2 must raise OverflowError instead of silently succeeding."""
+    import pytest
+    from tests._helpers import capability as _cap
+
+    for dev_cuda in ([0, 1] if _cap.check_accelerator("cuda", backend=jt).enabled else [0]):
+        with jt.flag_scope(use_cuda=dev_cuda):
+            req = jt.array(np.array([0], dtype=np.int32), dtype="int32")
+            cu_q = jt.array(np.array([0, 2], dtype=np.int32), dtype="int32")
+            cu_s = jt.array(np.array([0, 2], dtype=np.int32), dtype="int32")
+            sl = jt.array(np.array([5], dtype=np.int32), dtype="int32")
+            th = jt.array(np.array([0], dtype=np.int32), dtype="int32")
+            fv_big = jt.array(np.array([4294967303], dtype=np.int64), dtype="int64")
+            st_ok = jt.array(np.array([[11]], dtype=np.int32), dtype="int32")
+            out_tok = jt.full((2,), -9, dtype="int32")
+            out_suf = jt.full((2,), -8, dtype="int32")
+            with pytest.raises(OverflowError):
+                jt.nn.ragged_scatter_suffix(
+                    req, cu_q, cu_s, sl, th, fv_big, st_ok,
+                    out_tokens=out_tok, out_suffix_indices=out_suf,
+                )
+            np.testing.assert_array_equal(out_tok.numpy(), np.array([-9, -9], dtype=np.int32))
+            np.testing.assert_array_equal(out_suf.numpy(), np.array([-8, -8], dtype=np.int32))
+
+            with pytest.raises(OverflowError):
+                jt.nn.ragged_scatter_suffix(req, cu_q, cu_s, sl, th, fv_big, st_ok)
+
+            i64_max = (1 << 63) - 1
+            cu_hi = jt.array(np.array([i64_max - 1, i64_max], dtype=np.int64), dtype="int64")
+            pos1 = jt.array(np.array([0], dtype=np.int64), dtype="int64")
+            bt1 = jt.array(np.array([[1]], dtype=np.int32), dtype="int32")
+            for out_dt in ("int32", "int64"):
+                out_s = jt.full((1,), -5, dtype=out_dt)
+                res_s = jt.nn.paged_slot_mapping(
+                    cu_hi, pos1, bt1, block_size=4, pad_value=-1, max_tokens=1, out=out_s,
+                )
+                jt.sync_all(True)
+                np.testing.assert_array_equal(res_s.numpy(), np.array([-5], dtype=out_dt))
+
+                nb1 = jt.array(np.array([[1]], dtype=np.int32), dtype="int32")
+                dst_bt = jt.full((1, 1), -3, dtype=out_dt)
+                out_sm = jt.full((1, 1), -5, dtype=out_dt)
+                res_bt, res_sm = jt.nn.paged_block_metadata(
+                    req, cu_hi, pos1, [bt1], nb1, [4],
+                    dst_block_tables=[dst_bt], out_slot_mappings=out_sm,
+                    pad_value=-1, max_tokens=1,
+                )
+                jt.sync_all(True)
+                np.testing.assert_array_equal(res_bt[0].numpy(), np.array([[1]], dtype=out_dt))
+                np.testing.assert_array_equal(res_sm.numpy(), np.array([[-5]], dtype=out_dt))
+
+            if dev_cuda == 1:
+                bt_ovf = jt.array(np.array([[1 << 30]], dtype=np.int64), dtype="int64")
+                cu_1 = jt.array(np.array([0, 1], dtype=np.int32), dtype="int32")
+                out_ovf = jt.full((1,), -7, dtype="int32")
+                with jt.flag_scope(keep_graph=2):
+                    with pytest.raises(OverflowError):
+                        jt.nn.paged_slot_mapping(
+                            cu_1, pos1, bt_ovf, block_size=4, pad_value=-1, out=out_ovf,
+                        )
+                np.testing.assert_array_equal(out_ovf.numpy(), np.array([-7], dtype=np.int32))

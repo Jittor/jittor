@@ -412,9 +412,10 @@ __global__ void check_paged_slot_mapping_kernel(
         if (src_row < 0 || src_row >= bt_rows) continue;
         const int64_t lo = start > 0 ? start : 0;
         const int64_t hi = end < actual ? end : actual;
-        for (int64_t tok = lo + static_cast<int64_t>(threadIdx.x);
-             tok < hi; tok += static_cast<int64_t>(blockDim.x)) {
-            if (tok < pos_len) {
+        if (lo < hi) {
+            for (int64_t tok = lo + static_cast<int64_t>(threadIdx.x);
+                 tok < hi; tok += static_cast<int64_t>(blockDim.x)) {
+                if (tok < pos_len) {
                 const int64_t pos = static_cast<int64_t>(positions[tok]);
                 if (pos >= 0) {
                     const int64_t blk_idx = pos / block_size;
@@ -429,6 +430,7 @@ __global__ void check_paged_slot_mapping_kernel(
                             }
                         }
                     }
+                }
                 }
             }
         }
@@ -473,8 +475,9 @@ __global__ void paged_slot_mapping_kernel(
         if (end > start) {
             const int64_t lo = start > 0 ? start : 0;
             const int64_t hi = end < actual ? end : actual;
-            for (int64_t tok = lo + static_cast<int64_t>(threadIdx.x);
-                 tok < hi; tok += static_cast<int64_t>(blockDim.x)) {
+            if (lo < hi) {
+                for (int64_t tok = lo + static_cast<int64_t>(threadIdx.x);
+                     tok < hi; tok += static_cast<int64_t>(blockDim.x)) {
                 int64_t val = pad_value;
                 if (tok < pos_len && src_row >= 0 && src_row < bt_rows) {
                     const int64_t pos = static_cast<int64_t>(positions[tok]);
@@ -490,7 +493,8 @@ __global__ void paged_slot_mapping_kernel(
                         }
                     }
                 }
-                out_slots[tok] = static_cast<OutT>(val);
+                    out_slots[tok] = static_cast<OutT>(val);
+                }
             }
         }
         if (seq_mode) __syncthreads();
@@ -560,8 +564,9 @@ __global__ void check_paged_block_metadata_kernel(
         if (CHECK_SLOT_I32 && entry.slot_enabled && end > start && active_blocks > 0) {
             const int64_t lo = start > 0 ? start : 0;
             const int64_t hi = end < actual ? end : actual;
-            for (int64_t tok = lo + static_cast<int64_t>(threadIdx.x);
-                 tok < hi; tok += static_cast<int64_t>(blockDim.x)) {
+            if (lo < hi) {
+                for (int64_t tok = lo + static_cast<int64_t>(threadIdx.x);
+                     tok < hi; tok += static_cast<int64_t>(blockDim.x)) {
                 if (tok < pos_len) {
                     const int64_t pos = static_cast<int64_t>(positions[tok]);
                     if (pos >= 0) {
@@ -576,6 +581,7 @@ __global__ void check_paged_block_metadata_kernel(
                                 }
                             }
                         }
+                    }
                     }
                 }
             }
@@ -647,8 +653,9 @@ __global__ void paged_block_metadata_kernel(
             const int64_t lo = start > 0 ? start : 0;
             const int64_t hi = end < actual ? end : actual;
             const SrcT* src_row = valid_state ? (entry.src + state * entry.src_cols) : nullptr;
-            for (int64_t tok = lo + static_cast<int64_t>(threadIdx.x);
-                 tok < hi; tok += static_cast<int64_t>(blockDim.x)) {
+            if (lo < hi) {
+                for (int64_t tok = lo + static_cast<int64_t>(threadIdx.x);
+                     tok < hi; tok += static_cast<int64_t>(blockDim.x)) {
                 int64_t val = pad_value;
                 if (entry.slot_enabled && valid_state && tok < pos_len) {
                     const int64_t pos = static_cast<int64_t>(positions[tok]);
@@ -663,7 +670,8 @@ __global__ void paged_block_metadata_kernel(
                         }
                     }
                 }
-                slots_row[tok] = static_cast<SlotT>(val);
+                    slots_row[tok] = static_cast<SlotT>(val);
+                }
             }
         }
         if (seq_mode) __syncthreads();
@@ -927,6 +935,8 @@ def _ragged_positions_cuda(
     request_indices, cu_query_lens, base_offsets = prepared
     check_pos_i32 = _jittor_dtype_name(out_positions.dtype) == "int32"
     check_seq_i32 = _jittor_dtype_name(out_seq_lens.dtype) == "int32"
+    if (check_pos_i32 or check_seq_i32) and int(getattr(jt.flags, "keep_graph", 0)) == 2:
+        return None
     flags_buf = jt.zeros((2,), dtype="int32").stop_grad()
 
     cuda_src = cached_source(
@@ -1127,7 +1137,18 @@ def _ragged_scatter_suffix_cuda(
         return _stop_grad_outputs(out_tokens), _stop_grad_outputs(out_suffix_indices)
 
     inputs = prepared
+    tok_narrow = (
+        _jittor_dtype_name(out_tokens.dtype) == "int32"
+        and (
+            _jittor_dtype_name(first_values.dtype) == "int64"
+            or _jittor_dtype_name(suffix_table.dtype) == "int64"
+        )
+    )
+    if tok_narrow:
+        return None
     check_suf_i32 = _jittor_dtype_name(out_suffix_indices.dtype) == "int32"
+    if check_suf_i32 and int(getattr(jt.flags, "keep_graph", 0)) == 2:
+        return None
     flags_buf = jt.zeros((2,), dtype="int32").stop_grad()
 
     cuda_src = cached_source(
@@ -1217,6 +1238,8 @@ def _paged_slot_mapping_cuda(
 
     inputs = prepared
     check_i32 = _jittor_dtype_name(out_slots.dtype) == "int32"
+    if check_i32 and int(getattr(jt.flags, "keep_graph", 0)) == 2:
+        return None
     flags_buf = jt.zeros((2,), dtype="int32").stop_grad()
 
     req_t = "in3_type" if has_req else "int32_t"
@@ -1339,6 +1362,8 @@ def _paged_block_metadata_cuda(
         and next(iter(src_dtypes)) == "int64"
         and _jittor_dtype_name(dst_block_tables[0].dtype) == "int32"
     )
+    if (check_slot_i32 or check_dst_i32) and int(getattr(jt.flags, "keep_graph", 0)) == 2:
+        return None
     flags_buf = jt.zeros((2,), dtype="int32").stop_grad()
     code_outputs = list(outputs) + [flags_buf]
     flags_p = "out%d_p" % len(outputs)

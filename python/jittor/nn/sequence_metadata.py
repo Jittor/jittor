@@ -680,14 +680,20 @@ def ragged_scatter_suffix(
         if int(sl_np[r]) <= int(th_np[state]):
             continue
         if num_first and 0 <= beg < tok_cap:
-            tok_arr[beg] = fv_np[state, 0]
+            v_tok = int(fv_np[state, 0])
+            if tok_dtype == "int32":
+                _check_int32_val(v_tok, "out_tokens")
+            tok_arr[beg] = v_tok
         draft_count = count - num_first
         if draft_count > 0 and max_draft > 0:
             i_hi = min(draft_count, max_draft)
             for i in range(i_hi):
                 dst_idx = q_end - draft_count + i
                 if 0 <= dst_idx < tok_cap:
-                    tok_arr[dst_idx] = st_np[state, i]
+                    v_tok = int(st_np[state, i])
+                    if tok_dtype == "int32":
+                        _check_int32_val(v_tok, "out_tokens")
+                    tok_arr[dst_idx] = v_tok
 
     return (
         _assign_int_buffer(out_tokens, tok_arr, tok_dtype, jt, ref=suffix_table),
