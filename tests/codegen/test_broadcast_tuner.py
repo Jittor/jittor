@@ -18,6 +18,7 @@ import time
 import numpy as np
 from _helpers.logs import find_log_with_re
 from _helpers.tuner_parser import simple_parser
+from _helpers.tuner_normalization import cpu_tile, normalization_candidates
 
 class TestBroadcastTuner(unittest.TestCase):
     @classmethod
@@ -30,7 +31,8 @@ class TestBroadcastTuner(unittest.TestCase):
         
 
         with jt.log_capture_scope(
-            log_v=0, log_vprefix="tuner_manager=100",
+            log_v=0, log_vprefix="tuner_manager=100", enable_tuner=1,
+            l1_cache_size=32768,
             # this value is used for force compile
             compile_options={"test_broadcast_tuner":1}
         ) as logs:
@@ -38,16 +40,27 @@ class TestBroadcastTuner(unittest.TestCase):
             a2mean=jt.mean(a*a, dims=[dim], keepdims=1)
             norm_aa=(a-amean.broadcast_var(a))/(jt.sqrt(a2mean-amean*amean).broadcast_var(a))
             norm_aa.data
-        logs = find_log_with_re(logs, 
-            "Run tuner broadcast: confidence\\((20)\\) candidates\\((.*)\\)$")
-        assert len(logs) == 1, logs
-        assert logs[0][0] == "20", "confidence of reorder should be 20"
-        candidates = simple_parser(logs[0][1])
-        assert candidates == {"order0": [0,], "order1": [1,], "order2": [0,], "split1": [2048,],}, candidates
-        
+        logs = find_log_with_re(logs,
+            r"Run tuner broadcast: confidence\((20)\) candidates\((.*)\)$")
+        # Stride-zero expand views feed two separate broadcast kernels.
+        assert len(logs) == 2, logs
+        parsed = [(int(conf), simple_parser(raw)) for conf, raw in logs]
+        assert parsed == [cpu_tile(4096), cpu_tile(2048)], parsed
+
     @jt.flag_scope(use_cuda=0)
     def test_broadcast_tuner(self):
-        self.check(8192,8192, 0, 0, 0, 5, 0)
+        self.check(256, 256, 0, 0, 0, 5, 0)
+
+    @jt.flag_scope(use_cuda=0)
+    def test_broadcast_tuner_with_32k_l1(self):
+        # Stride-zero expand views feed two separate broadcast kernels.
+        self.assertEqual(normalization_candidates(jt, "broadcast"),
+                         [cpu_tile(4096), cpu_tile(2048)])
+
+    @jt.flag_scope(use_cuda=0)
+    def test_tile_fits_at_least_one_element(self):
+        candidates = normalization_candidates(jt, "broadcast", cache_bytes=1, size=128)
+        self.assertEqual(candidates, [cpu_tile(1), cpu_tile(1)])
 
 
 class TestOutputStoresStayOrdinary(unittest.TestCase):

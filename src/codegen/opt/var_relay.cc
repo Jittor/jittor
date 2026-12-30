@@ -173,8 +173,9 @@ vector<pair<int,int>> VarRelayManager::get_op_relay_info(
     }
     for (auto op : fop->ops) {
         nodes[node_id(op)] = op;
-        for (auto var : op->inputs()) {
-            deps[node_id(var)]++;
+        for (auto& edge : op->_inputs) {
+            if (edge.is_control()) continue;
+            deps[node_id(edge.node)]++;
         }
     }
     vector<uint> q;
@@ -187,7 +188,8 @@ vector<pair<int,int>> VarRelayManager::get_op_relay_info(
         // if is input of fused_op, continue;
         if (node->is_var() && fop->vars[nid].type==0)
             continue;
-        for (auto i : node->_inputs) {
+        for (auto& i : node->_inputs) {
+            if (i.is_control()) continue;
             auto nnid = node_id(i.node);
             deps[nnid]--;
             if (!deps[nnid]) {

@@ -69,7 +69,7 @@ void scan_cpu(ScanOp& op, int64 outer, int64 length, int64 inner) {
                     T a = op.reverse ? (k ? T(x[i + inner]) : T(0)) : T(x[i]);
                     acc = a * acc + T(b[i]);
                 } else {
-                    acc = combine(acc, T(x[i]), op.kind);
+                    acc = (!op.exclusive && k == 0) ? T(x[i]) : combine(acc, T(x[i]), op.kind);
                 }
                 y[i] = Storage(op.exclusive ? before : acc);
             }

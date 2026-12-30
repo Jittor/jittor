@@ -467,5 +467,38 @@ class TestInfo(Base):
             self.assertEqual(getattr(another, field), getattr(expected, field))
 
 
+
+
+class TestFloatToUint8Wrap(Base):
+    def _assert_float_to_uint8(self, device):
+        vals = [-1.9, -0.5, 0.0, 1.9, 2.5, 255.9, 256.0, -257.0, 300.7, -300.7]
+        expected = [255, 0, 0, 1, 2, 255, 0, 255, 44, 212]
+        for dtype in (torch.float32, torch.float64):
+            f = torch.tensor(vals, device=device, dtype=dtype)
+            self.assertEqual(f.byte().cpu().tolist(), expected)
+            self.assertEqual(f.to(torch.uint8).cpu().tolist(), expected)
+            # Also exercise fused / graph-compiled cast path.
+            with jt.flag_scope(auto_flush_ops=0):
+                fused = (f * 1.0 + 0.0).to(torch.uint8)
+                self.assertEqual(fused.cpu().tolist(), expected)
+
+        vals_16 = [-2.0, -1.5, -0.5, 0.0, 1.5, 254.0, 256.0, -258.0, 300.0, -300.0]
+        expected_16 = [254, 255, 0, 0, 1, 254, 0, 254, 44, 212]
+        for dtype in (torch.float16, torch.bfloat16):
+            f = torch.tensor(vals_16, device=device, dtype=dtype)
+            self.assertEqual(f.byte().cpu().tolist(), expected_16)
+            self.assertEqual(f.to(torch.uint8).cpu().tolist(), expected_16)
+            with jt.flag_scope(auto_flush_ops=0):
+                fused = (f + 0.0).to(torch.uint8)
+                self.assertEqual(fused.cpu().tolist(), expected_16)
+
+    def test_float_to_uint8_wrap_cpu(self):
+        self._assert_float_to_uint8("cpu")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_float_to_uint8_wrap_cuda(self):
+        self._assert_float_to_uint8("cuda")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
