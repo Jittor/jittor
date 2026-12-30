@@ -38,9 +38,40 @@ def _jt():
     return jt
 
 
+_INT64_MAX = 0x7FFFFFFFFFFFFFFF
+
+
 def _check_var(value, name, jt):
     if not isinstance(value, jt.Var):
         raise TypeError("%s must be a jittor.Var" % name)
+
+
+def _check_alloc_elems(total_elems, elem_bytes=8, name="tensor"):
+    if total_elems < 0 or total_elems * elem_bytes > _INT64_MAX:
+        raise ValueError("%s element count overflows allocation bounds: %d" % (name, total_elems))
+
+
+def _scaled_rms_norm_fp64(val, eps_f, jt):
+    """Overflow/underflow-safe RMSNorm in FP64 preserving exact derivatives and NaN/Inf."""
+    abs_val = jt.abs(val)
+    row_max = abs_val.max(dim=-1, keepdims=True)
+    sqrt_eps = math.sqrt(eps_f) if eps_f > 0.0 else 0.0
+    scale_raw = jt.maximum(row_max, sqrt_eps) if sqrt_eps > 0.0 else row_max
+    # Treat scale as a positive finite constant per row so forward and higher-order
+    # derivatives are algebraically identical to val / sqrt(mean(val^2) + eps)
+    # without any abs/max subgradient kinks.
+    is_finite = jt.isfinite(row_max)
+    use_scaled = is_finite & (scale_raw > 0.0)
+    safe_m = jt.where(use_scaled, scale_raw, jt.ones_like(scale_raw)).stop_grad()
+    inv_m = (1.0 / safe_m).stop_grad()
+    scaled_val = val * inv_m
+    eps_scaled = (sqrt_eps * inv_m) * (sqrt_eps * inv_m) if sqrt_eps > 0.0 else 0.0
+    rms_scaled = safe_m * jt.sqrt((scaled_val * scaled_val).mean(dim=-1, keepdims=True) + eps_scaled)
+    norm_scaled = val / rms_scaled
+    # Unscaled fallback only executes for zero-with-eps=0 or non-finite rows.
+    safe_unscaled_val = jt.where(use_scaled, jt.zeros_like(val), val)
+    norm_unscaled = safe_unscaled_val * jt.rsqrt((safe_unscaled_val * safe_unscaled_val).mean(dim=-1, keepdims=True) + eps_f)
+    return jt.where(use_scaled, norm_scaled, norm_unscaled)
 
 
 def _maybe_load_cuda_kernels(jt):
@@ -116,6 +147,9 @@ def _get_amp_safe_fn_cls(jt):
 
         def execute(self, *args):
             self._args = args
+            self._req_mask = tuple(
+                (not bool(a.is_stop_grad())) and bool(a.requires_grad) for a in args
+            )
             jt_mod = self._jt
             with _device_scope_like(args[0], prefer_reference=True), jt_mod.flag_scope(
                 amp_reg=jt_mod.amp_flags.disabled
@@ -127,7 +161,7 @@ def _get_amp_safe_fn_cls(jt):
         def grad(self, *dys):
             args = self._args
             n_in = len(args)
-            req = [i for i, a in enumerate(args) if not bool(a.is_stop_grad())]
+            req = [i for i, need in enumerate(self._req_mask) if need]
             act = [(i, d) for i, d in enumerate(dys) if d is not None]
             if not req or not act:
                 return None if n_in == 1 else (None,) * n_in
@@ -136,18 +170,23 @@ def _get_amp_safe_fn_cls(jt):
             req_set = set(req)
 
             def _vjp(*vargs):
-                xs = [v.start_grad() if i in req_set else v for i, v in enumerate(vargs[:n_in])]
-                ys = fn(*xs)
-                loss = None
-                for (i, _), d in zip(act, vargs[n_in:]):
-                    term = (ys[i] * d).sum()
-                    loss = term if loss is None else (loss + term)
-                return tuple(jt_mod.grad(loss, [xs[i] for i in req]))
+                with jt_mod.flag_scope(no_grad=0):
+                    xs = [v.start_grad() if i in req_set else v for i, v in enumerate(vargs[:n_in])]
+                    ys = fn(*xs)
+                    loss = None
+                    for (i, _), d in zip(act, vargs[n_in:]):
+                        term = (ys[i] * d).sum()
+                        loss = term if loss is None else (loss + term)
+                    return tuple(jt_mod.grad(loss, [xs[i] for i in req]))
 
             req_dtypes = tuple(_dtype_name(args[i].dtype) for i in req)
-            gs = _AmpSafeFn(_vjp, req_dtypes, jt_mod)(*args, *(d for _, d in act))
+            outer_no_grad = bool(jt_mod.flags.no_grad)
+            with jt_mod.flag_scope(no_grad=0):
+                gs = _AmpSafeFn(_vjp, req_dtypes, jt_mod)(*args, *(d for _, d in act))
             if len(req) == 1:
                 gs = (gs,)
+            if outer_no_grad:
+                gs = tuple(g.stop_grad() for g in gs)
             out = [None] * n_in
             for idx, g in zip(req, gs):
                 out[idx] = g
@@ -174,6 +213,7 @@ def relu2(x):
     total = 1
     for dim in orig_shape:
         total *= dim
+    _check_alloc_elems(total, 8, "relu2")
     needs_grad = (not bool(jt.flags.no_grad)) and bool(x.requires_grad)
 
     if total == 0:
@@ -289,6 +329,7 @@ def gated_rms_norm(
     total_rows = 1
     for dim in x_shape[:-1]:
         total_rows *= dim
+    _check_alloc_elems(total_rows * hidden, 8, "gated_rms_norm")
     needs_grad = (not bool(jt.flags.no_grad)) and any(
         bool(t.requires_grad) for t in (x, weight, gate) if t is not None
     )
@@ -325,13 +366,13 @@ def gated_rms_norm(
             if offset_f != 0.0:
                 wa = wa + offset_f
         if norm_before_gate:
-            u = xa * jt.rsqrt((xa * xa).mean(dim=-1, keepdims=True) + eps_f)
+            u = _scaled_rms_norm_fp64(xa, eps_f, jt)
             if wa is not None:
                 u = u * wa
             y = u * ga
         else:
             v = xa * ga
-            y = v * jt.rsqrt((v * v).mean(dim=-1, keepdims=True) + eps_f)
+            y = _scaled_rms_norm_fp64(v, eps_f, jt)
             if wa is not None:
                 y = y * wa
         return (y,)

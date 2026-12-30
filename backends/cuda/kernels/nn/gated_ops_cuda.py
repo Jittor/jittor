@@ -4,8 +4,8 @@ import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._runtime.dispatch import optional_kernel
 
-from .._cuda_kernel_cache import cached_source
-from .._kernel_utils import _output_requires_grad, _stop_grad_outputs
+from ._inference import cached_source
+from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 
 _FLOAT_DTYPES = ("float16", "bfloat16", "float32")
 _ACT_TO_CODE = {
@@ -184,6 +184,7 @@ __global__ void gated_rms_norm_kernel(
             const float xf = static_cast<float>(x_row[d]);
             const float gf = static_cast<float>(g_row[d]);
             if ((ACT_KIND == 2 && gf < -5.0f && isfinite(gf))
+                    || ((ACT_KIND == 1 || ACT_KIND == 4) && gf < -40.0f && isfinite(gf))
                     || fabsf(xf) > 1e15f || (xf != 0.0f && fabsf(xf) < 1e-15f)
                     || fabsf(gf) > 1e15f || (gf != 0.0f && fabsf(gf) < 1e-15f)) {
                 local_need_d = 1;
@@ -294,15 +295,15 @@ def _relu2_cuda(x):
     total = 1
     for dim in x_shape:
         total *= dim
-    if total <= 0:
+    if total <= 0 or total * 8 > 0x7FFFFFFFFFFFFFFF:
         return None
 
     x = _ensure_contiguous(x).reshape((total,))
     cuda_src = cached_source(
         r"""
-        const int64_t n = static_cast<int64_t>(data["n"]);
+        const int64_t n = out0->num;
         const int threads = 256;
-        int64_t blocks = (n + threads - 1) / threads;
+        int64_t blocks = (n > 0) ? ((n - 1) / threads + 1) : 0;
         if (blocks > 65535) blocks = 65535;
         if (blocks > 0) {
             jt_gated_ops::relu2_kernel<in0_type><<<static_cast<int>(blocks), threads>>>(
@@ -319,7 +320,6 @@ def _relu2_cuda(x):
             [x],
             cuda_header=_GATED_OPS_HEADER,
             cuda_src=cuda_src,
-            data={"n": total},
         ).reshape(x_shape)
     return _stop_grad_outputs(out)
 
@@ -358,7 +358,7 @@ def _gated_rms_norm_cuda(
     total_rows = 1
     for dim in x_shape[:-1]:
         total_rows *= dim
-    if total_rows <= 0 or hidden <= 0:
+    if total_rows <= 0 or hidden <= 0 or total_rows * hidden * 8 > 0x7FFFFFFFFFFFFFFF:
         return None
 
     x = _ensure_contiguous(x).reshape((total_rows, hidden))
@@ -376,8 +376,8 @@ def _gated_rms_norm_cuda(
 
     cuda_src = cached_source(
         r"""
-        const int64_t total_rows = static_cast<int64_t>(data["total_rows"]);
-        const int64_t hidden = static_cast<int64_t>(data["hidden"]);
+        const int64_t total_rows = out0->shape[0];
+        const int64_t hidden = out0->shape[1];
         const double eps_d = static_cast<double>(data["eps"]);
         const double offset_d = static_cast<double>(data["weight_offset"]);
         int64_t blocks = total_rows;
@@ -409,8 +409,6 @@ def _gated_rms_norm_cuda(
             cuda_header=_GATED_OPS_HEADER,
             cuda_src=cuda_src,
             data={
-                "total_rows": total_rows,
-                "hidden": hidden,
                 "eps": float(eps),
                 "weight_offset": float(weight_offset),
             },

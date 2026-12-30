@@ -166,7 +166,8 @@ def test_relu2_and_gated_rms_norm_cpu():
     # 4. Module wrapper, non-contiguous views, empty rows, and argument validation
     layer = jt.nn.GatedRMSNorm(16, eps=1e-5, activation="swish", norm_before_gate=False, weight_offset=1.0)
     assert layer.activation == "silu"
-    xm = jt.array(rng.randn(4, 16).astype(np.float32)).transpose(0, 1).transpose(0, 1)
+    xm = jt.array(rng.randn(16, 4).astype(np.float32)).transpose(0, 1)
+    assert not xm._storage_is_contiguous()
     gm = jt.array(rng.randn(4, 16).astype(np.float32))
     ym = layer(xm, gm)
     assert tuple(ym.shape) == (4, 16)
@@ -255,3 +256,147 @@ def test_relu2_and_gated_rms_norm_cuda():
         yc = jt.nn.gated_rms_norm(xc, wc, gc, eps=1e-6, activation="silu", norm_before_gate=False)
         dxc, dgc, dwc = jt.grad(yc.sum(), [xc, gc, wc])
         assert all(np.all(np.isfinite(t.numpy())) for t in (yc, dxc, dgc, dwc))
+
+
+def test_gated_ops_extreme_fp64_no_grad_backward_hessian_and_exports():
+    import pickle
+    from jittor.nn import GatedRMSNorm, ReLU2, gated_rms_norm, relu2
+
+    # P2-2: public facade identity and pickle round-trip
+    assert jt.nn.relu2 is relu2
+    assert jt.nn.ReLU2 is ReLU2
+    assert jt.nn.gated_rms_norm is gated_rms_norm
+    assert jt.nn.GatedRMSNorm is GatedRMSNorm
+    assert isinstance(pickle.loads(pickle.dumps(ReLU2())), ReLU2)
+    mod = GatedRMSNorm(8, activation="silu", norm_before_gate=False, weight_offset=0.5)
+    mod_rt = pickle.loads(pickle.dumps(mod))
+    assert mod_rt.hidden_size == 8 and mod_rt.activation == "silu" and mod_rt.norm_before_gate is False
+
+    # P1-4: FP64 overflow/underflow safety in scaled RMSNorm
+    for val in (1e200, 1e-200):
+        x_ext = jt.array(np.array([[val]], dtype=np.float64), dtype="float64").stop_grad()
+        g_one = jt.array(np.array([[1.0]], dtype=np.float64), dtype="float64").stop_grad()
+        y0 = gated_rms_norm(x_ext, None, g_one, eps=0.0, activation="none", norm_before_gate=True)
+        np.testing.assert_allclose(y0.numpy(), np.array([[1.0]], dtype=np.float64), rtol=1e-12, atol=1e-12)
+    x_big = jt.array(np.array([[1e200]], dtype=np.float64), dtype="float64").stop_grad()
+    g_one = jt.array(np.array([[1.0]], dtype=np.float64), dtype="float64").stop_grad()
+    y_big = gated_rms_norm(x_big, None, g_one, eps=1e-6, activation="none", norm_before_gate=True)
+    np.testing.assert_allclose(y_big.numpy(), np.array([[1.0]], dtype=np.float64), rtol=1e-12, atol=1e-12)
+
+    # P1-5: backward invoked inside jt.no_grad() for a previously recorded forward
+    rng = np.random.RandomState(77)
+    x_np = rng.randn(2, 6).astype(np.float64)
+    g_np = rng.randn(2, 6).astype(np.float64)
+    w_np = rng.randn(6).astype(np.float64)
+    x1 = jt.array(x_np, dtype="float64").start_grad()
+    g1 = jt.array(g_np, dtype="float64").start_grad()
+    w1 = jt.array(w_np, dtype="float64").start_grad()
+    y1 = gated_rms_norm(x1, w1, g1, eps=1e-6, activation="silu", norm_before_gate=False)
+    ref_dx, ref_dg, ref_dw = jt.grad(y1.sum(), [x1, g1, w1])
+
+    x2 = jt.array(x_np, dtype="float64").start_grad()
+    g2 = jt.array(g_np, dtype="float64").start_grad()
+    w2 = jt.array(w_np, dtype="float64").start_grad()
+    loss2 = gated_rms_norm(x2, w2, g2, eps=1e-6, activation="silu", norm_before_gate=False).sum()
+    with jt.no_grad():
+        ng_dx, ng_dg, ng_dw = jt.grad(loss2, [x2, g2, w2])
+    np.testing.assert_allclose(ng_dx.numpy(), ref_dx.numpy(), rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(ng_dg.numpy(), ref_dg.numpy(), rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(ng_dw.numpy(), ref_dw.numpy(), rtol=1e-10, atol=1e-10)
+
+    # P2-1: numerical finite-difference Hessian-vector product check
+    v_np = rng.randn(2, 6).astype(np.float64)
+    xh = jt.array(x_np, dtype="float64").start_grad()
+    gh = jt.array(g_np, dtype="float64").stop_grad()
+    wh = jt.array(w_np, dtype="float64").stop_grad()
+    yh = gated_rms_norm(xh, wh, gh, eps=1e-6, activation="silu", norm_before_gate=True)
+    gx = jt.grad(yh.sum(), xh)
+    hvp = jt.grad((gx * jt.array(v_np, dtype="float64")).sum(), xh).numpy()
+    eps_fd = 1e-6
+    def _grad_at(arr):
+        xa = jt.array(arr, dtype="float64").start_grad()
+        ya = gated_rms_norm(xa, wh, gh, eps=1e-6, activation="silu", norm_before_gate=True)
+        return jt.grad(ya.sum(), xa).numpy()
+    hvp_fd = (_grad_at(x_np + eps_fd * v_np) - _grad_at(x_np - eps_fd * v_np)) / (2.0 * eps_fd)
+    np.testing.assert_allclose(hvp, hvp_fd, rtol=1e-5, atol=1e-5)
+
+    # Empty-row affine weight gradient must be zero and connected
+    xe = jt.zeros((0, 6), dtype="float32").start_grad()
+    ge = jt.zeros((0, 6), dtype="float32").start_grad()
+    we = jt.ones((6,), dtype="float32").start_grad()
+    ye = gated_rms_norm(xe, we, ge, eps=1e-6, activation="silu")
+    dwe = jt.grad(ye.sum(), we)
+    np.testing.assert_allclose(dwe.numpy(), np.zeros((6,), dtype=np.float32))
+
+
+@pytest.mark.skipif(not jt.has_cuda, reason="CUDA not available")
+def test_relu2_and_gated_rms_norm_cuda_native_inference_dispatch_and_precision(monkeypatch):
+    import jittor.backends.cuda.kernels.nn.gated_ops_cuda as gated_cuda
+    from jittor._runtime.dispatch import select_kernel
+    import jittor.nn.gated_ops as gated_mod
+
+    rng = np.random.RandomState(321)
+    calls = {"relu2": 0, "gated_rms_norm": 0}
+    orig_select = gated_mod.select_kernel
+
+    def spy_select(name, *tensors):
+        k = orig_select(name, *tensors)
+        if name == "nn.relu2.inference" and k is not None:
+            def wrapped(*a, **kw):
+                res = k(*a, **kw)
+                assert res is not None
+                calls["relu2"] += 1
+                return res
+            return wrapped
+        if name == "nn.gated_rms_norm.inference" and k is not None:
+            def wrapped(*a, **kw):
+                res = k(*a, **kw)
+                assert res is not None
+                calls["gated_rms_norm"] += 1
+                return res
+            return wrapped
+        return k
+
+    monkeypatch.setattr(gated_mod, "select_kernel", spy_select)
+    with jt.flag_scope(use_cuda=1, backend_fallback="error"), jt.no_grad():
+        x = jt.array(rng.randn(4, 33).astype(np.float32))
+        k_r2 = select_kernel("nn.relu2.inference", x)
+        k_grm = select_kernel("nn.gated_rms_norm.inference", x, x)
+        assert k_r2 is not None and k_r2.__name__ == "_relu2_cuda"
+        assert k_grm is not None and k_grm.__name__ == "_gated_rms_norm_cuda"
+
+        y = jt.nn.relu2(x)
+        assert y.is_stop_grad()
+        assert calls["relu2"] == 1
+        xref = x.float64().numpy()
+        np.testing.assert_allclose(y.float64().numpy(), np.where(xref <= 0.0, 0.0, xref) ** 2, rtol=1e-5, atol=1e-6)
+
+        # P1-3 counterexample: deep negative SiLU gate underflows in FP32 while row sum stays ordinary
+        x_u = jt.array(np.array([[1e14, 1.0]], dtype=np.float32))
+        g_u = jt.array(np.array([[-110.0, 1.0]], dtype=np.float32))
+        w_u = jt.array(np.array([1e38, 1.0], dtype=np.float32))
+        y_u = jt.nn.gated_rms_norm(
+            x_u, w_u, g_u, eps=1e-6, activation="silu", norm_before_gate=False
+        )
+        assert y_u.is_stop_grad()
+        assert calls["gated_rms_norm"] == 1
+        y_u_ref = _ref_gated_rms_norm(
+            x_u.float64().numpy(), w_u.float64().numpy(), g_u.float64().numpy(),
+            1e-6, "silu", False, 0.0,
+        )
+        np.testing.assert_allclose(y_u.float64().numpy(), y_u_ref, rtol=1e-4, atol=1e-3)
+        assert abs(float(y_u.numpy()[0, 0])) > 1e6
+
+        # Explicitly stopped inputs outside jt.no_grad() also hit native CUDA kernels
+        for act in ("silu", "gelu", "relu", "sigmoid", "none"):
+            for nb in (True, False):
+                xs = jt.array(rng.randn(3, 65).astype(np.float32)).stop_grad()
+                gs = jt.array(rng.randn(3, 65).astype(np.float32)).stop_grad()
+                ws = jt.array(rng.randn(65).astype(np.float32)).stop_grad()
+                ys = jt.nn.gated_rms_norm(xs, ws, gs, eps=1e-6, activation=act, norm_before_gate=nb, weight_offset=0.25)
+                yref = _ref_gated_rms_norm(
+                    xs.float64().numpy(), ws.float64().numpy(), gs.float64().numpy(),
+                    1e-6, act, nb, 0.25,
+                )
+                np.testing.assert_allclose(ys.float64().numpy(), yref, rtol=1e-4, atol=1e-5)
+        assert calls["gated_rms_norm"] == 11
