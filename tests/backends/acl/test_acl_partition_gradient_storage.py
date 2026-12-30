@@ -9,7 +9,7 @@ from jittor import profiling
 from jittor._runtime.fallback import forbid_backend_fallbacks
 
 
-def test_acl_partition_builds_one_full_gradient(record_property):
+def test_acl_partition_builds_one_full_gradient(request):
     if not _test_capability.check_accelerator("acl", backend=jt).enabled:
         pytest.skip("ACL backend is unavailable")
     data = np.random.default_rng(11).standard_normal((32, 32, 96)).astype(np.float32)
@@ -44,6 +44,8 @@ def test_acl_partition_builds_one_full_gradient(record_property):
         recorded = [ev for ev in prof.result.memory.events
                     if ev["kind"] == 0 and ev["bytes"] == block["size"]]
         assert len(recorded) == 1
-        record_property("requested_bytes", data.nbytes)
-        record_property("pool_block_bytes", block["size"])
+        request.node.user_properties.extend([
+            ("requested_bytes", data.nbytes),
+            ("pool_block_bytes", block["size"]),
+        ])
         np.testing.assert_allclose(gx.numpy(), expected, rtol=1e-5, atol=1e-5)
