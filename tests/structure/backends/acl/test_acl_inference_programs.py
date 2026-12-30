@@ -206,7 +206,7 @@ def test_fused_infer_attention_kv_axis_attribute_and_validation(inference_pipeli
     fa_cls = p.load("flashattention_op").FusedInferAttentionACL
     attr_data = p.load("_attributes").attribute_data
 
-    for bad in (2, -1, True, False):
+    for bad in (2, -1, True, False, 0.9, -0.9, 1.9, "0", "1"):
         with pytest.raises(ValueError, match="kv_axis"):
             fa_cls(8, 2, 0.125, kv_axis=bad)
 
@@ -224,8 +224,11 @@ def test_fused_infer_attention_kv_axis_attribute_and_validation(inference_pipeli
     })
     assert p.calls[-1]["data"] == expected0
 
-    fa_axis1 = fa_cls(8, 2, 0.125, layout="BNSD", block_size=128, kv_axis=1)
-    fa_axis1(q, kv_5d, block_table=bt)
+    import numpy as np
+    # 1-block [1, 2, BS, Hkv, D] kv_axis=1 stays zero-copy 5D with kvAxis=1.
+    kv_5d_1b = p.Tensor((1, 2, 128, 2, 128), "bfloat16")
+    fa_axis1 = fa_cls(8, 2, 0.125, layout="BNSD", block_size=128, kv_axis=np.int64(1))
+    fa_axis1(q, kv_5d_1b, block_table=bt)
     expected1 = attr_data("FusedInferAttention", {
         "headNum": 8, "keyValueHeadNum": 2, "scale": 0.125, "sparseMode": 0,
         "innerPrecise": 0, "preToken": 2147483647, "nextToken": 2147483647,
@@ -234,8 +237,22 @@ def test_fused_infer_attention_kv_axis_attribute_and_validation(inference_pipeli
     })
     assert p.calls[-1]["data"] == expected1
 
+    # Multi-block [NB=2, 2, BS, Hkv, D] kv_axis=1 unpacks to contiguous 4D (k, v)
+    # because CANN FusedInferAttentionScore requires contiguous paged K/V tensors.
+    class SliceableTensor(p.Tensor):
+        def __getitem__(self, item):
+            return SliceableTensor((self.shape[0], self.shape[2], self.shape[3], self.shape[4]), self.dtype)
+        def contiguous(self):
+            return SliceableTensor(self.shape, self.dtype)
+
+    kv_5d_sliceable = SliceableTensor((2, 2, 128, 2, 128), "bfloat16")
+    fa_axis1(q, kv_5d_sliceable, block_table=bt)
+    assert len(p.calls[-1]["inputs"]) == 4  # q, k_4d, v_4d, bt
+    assert p.calls[-1]["inputs"][1].shape == (2, 128, 2, 128)
+    assert p.calls[-1]["inputs"][2].shape == (2, 128, 2, 128)
+
     ifa_cls = p.load("flashattention_op").PagedIncreFlashAttentionACL
-    for bad in (2, -1, True, False):
+    for bad in (2, -1, True, False, 0.9, -0.9, 1.9, "0", "1"):
         with pytest.raises(ValueError, match="kv_axis"):
             ifa_cls(8, 2, 128, 0.125, [128], kv_axis=bad)
 

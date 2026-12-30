@@ -247,6 +247,7 @@ namespace jittor
             const std::vector<aclTensor *> &tensors,
             int64_t expectedBlockSize,
             int64_t kvAxis,
+            bool requireContiguousKv,
             aclTensor *&keyTensor,
             aclTensor *&valTensor,
             aclTensor *&keyView,
@@ -292,7 +293,10 @@ namespace jittor
                     blocks = cacheShape[0];
                     blockSize = cacheShape[2];
                     width = cacheShape[3] * cacheShape[4];
-                    viewStrides = {2 * blockSize * width, width, 1};
+                    CHECK(!requireContiguousKv || blocks <= 1)
+                        << "FusedInferAttention requires contiguous paged K/V caches when num_blocks > 1; "
+                        << "use kv_axis=0 ([2, NB, BS, Hkv, D]) or separate 4D (key_cache, value_cache) tensors";
+                    viewStrides = {(blocks > 1 ? 2 : 1) * blockSize * width, width, 1};
                     valueOffset = blockSize * width;
                 }
                 else
@@ -495,6 +499,7 @@ namespace jittor
             {
                 build_paged_kv_views(
                     in_, inputShapes, inputTensors, attr->blockSize, attr->kvAxis,
+                    /*requireContiguousKv=*/true,
                     keyTensor, valTensor, keyView, valView, next_idx);
             }
             else
@@ -704,6 +709,7 @@ namespace jittor
             size_t next_idx = 2;
             build_paged_kv_views(
                 in_, inputShapes, inputTensors, attr->blockSize, attr->kvAxis,
+                /*requireContiguousKv=*/false,
                 keyTensor, valueTensor, keyView, valueView, next_idx);
             blockTable = inputTensors[next_idx];
             if (inputShapes.size() == 4)
