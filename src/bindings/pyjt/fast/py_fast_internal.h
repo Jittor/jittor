@@ -358,6 +358,27 @@ inline PyObject* pack_clip_norm(PyObject* result_type, VarPtr&& total_norm, int 
 // memory-bandwidth bound and must stay lazy so multi-op chains fuse.
 constexpr int64 kMaxEagerElementwiseNumel = 2LL << 20;
 
+#ifdef IS_ACL
+inline bool acl_eager_var_placement_ok(const Var* v) {
+    if (!v || !v->allocator) return false;
+    const Device alloc_dev = allocation_device(v->allocator);
+    if (alloc_dev.backend != BackendId::Acl || alloc_dev.index < 0 || alloc_dev.index >= 64)
+        return false;
+    if (v->placement.explicit_backend) {
+        if (v->placement.device.backend != BackendId::Acl) return false;
+        if (v->placement.device.index >= 0 && v->placement.device.index != alloc_dev.index)
+            return false;
+        return true;
+    }
+    if (!runtime_use_cuda()) return false;
+    // Conservatively decline any explicit frontend placement scope (including
+    // explicit ACL device indices) for implicit FollowRuntime inputs so the
+    // standard placement resolver validates backend and device index identically.
+    if (frontend_placement_request().explicit_backend) return false;
+    return true;
+}
+#endif
+
 inline bool can_eager_cuda_var(PyObject* obj, Var*& out_var, int& dev_id, bool check_grad = true) {
     if (keep_graph || save_mem || profiler_enable
             || graph_capture_active() || state_capture_active() || step_trace_active()

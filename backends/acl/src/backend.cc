@@ -30,6 +30,7 @@ namespace jittor {
 EXTERN_LIB void init_acl_ops();
 void acl_eager_adamw_clear() noexcept;
 void acl_binary_scalar_pool_clear() noexcept;
+void acl_eager_sdpa_cache_clear() noexcept;
 
 namespace {
 
@@ -1234,6 +1235,7 @@ void shutdown_acl_backend() noexcept {
     acl_async_transfer_shutdown();
     acl_eager_adamw_clear();
     acl_binary_scalar_pool_clear();
+    acl_eager_sdpa_cache_clear();
     for (const auto& stream : owner->streams) {
         report_acl(aclrtSetDevice(stream.second.device), "select ACL unsubscribe device");
         if (stream.second.subscribed)
