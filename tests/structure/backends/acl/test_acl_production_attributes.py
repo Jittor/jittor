@@ -40,7 +40,30 @@ def test_dimensions_are_runtime_data_and_backward_keeps_its_own_values(pipeline)
     assert all("attr->dim" not in call["cuda_src"] for call in calls)
 
 
-def test_scalar_vector_and_composite_backward_owners_use_the_channel(pipeline):
+def _record_product_gradient(module, Tensor, monkeypatch):
+    """Give this test's metadata tensors pointwise operations and real ACL builders."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "jittor._core.var", SimpleNamespace(
+        device_scope_like=lambda *args, **kwargs: nullcontext()))
+    Tensor._alias = lambda self: Tensor(self.shape, self.dtype)
+    Tensor.cast = lambda self, dtype: Tensor(self.shape, dtype)
+    Tensor.float32 = lambda self: self.cast("float32")
+    Tensor.__eq__ = lambda self, other: self.cast("bool")
+    Tensor.__mul__ = Tensor.__truediv__ = lambda self, other: self._alias()
+    module.jt.ones = Tensor
+    module.jt.where = lambda mask, yes, no: yes if isinstance(yes, Tensor) else no
+    module.jt.gather = module.GatherACL().execute
+
+    def scatter(base, dim, index, source, reduce):
+        return module.ScatterACL().execute(
+            base, dim, index, source, "mul" if reduce == "multiply" else reduce)
+
+    module.jt.scatter = scatter
+
+
+def test_scalar_vector_and_composite_backward_owners_use_the_channel(pipeline, monkeypatch):
     load, Tensor, calls = pipeline
     data = load("_attributes").attribute_data
     x = Tensor((2, 3))
@@ -64,10 +87,15 @@ def test_scalar_vector_and_composite_backward_owners_use_the_channel(pipeline):
     gather.execute(x, 1, index)
     gather.grad(x)
     assert calls[-1]["data"] == data("Scatter", {"axis": 1, "reduction": 1})
-    scatter = load("gather_scatter_op").ScatterACL()
+    module = load("gather_scatter_op")
+    _record_product_gradient(module, Tensor, monkeypatch)
+    scatter = module.ScatterACL()
     scatter.execute(x, 0, index, x, "mul")
     assert calls[-1]["data"] == data("Scatter", {"axis": 0, "reduction": 2})
     scatter.grad(x)
+    assert calls[-4]["data"] == data("Scatter", {"axis": 0, "reduction": 2})
+    assert calls[-3]["data"] == data("Scatter", {"axis": 0, "reduction": 1})
+    assert calls[-2]["data"] == data("Gather", {"dim": 0})
     assert calls[-1]["data"] == data("Gather", {"dim": 0})
 
 

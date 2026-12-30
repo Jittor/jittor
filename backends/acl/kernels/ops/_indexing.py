@@ -13,7 +13,7 @@ def _index_shape(index):
         if not index:
             return (0,)
         inner = _index_shape(index[0])
-        if inner and any(_index_shape(row) != inner for row in index[1:]):
+        if any(_index_shape(row) != inner for row in index[1:]):
             raise ValueError("ragged sequence of indices")
         return (len(index),) + inner
     raise TypeError(f"unsupported ACL index type {type(index)}")

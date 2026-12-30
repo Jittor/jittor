@@ -866,6 +866,10 @@ class GetItemACL(jt.Function):
                 return self.execute(x, index_list, return_x)
             if x.shape != slices.shape:
                 raise ValueError("getitem mask shape must match input shape")
+            # The caller may rebind or edit this boolean holder before
+            # backward. Count, select and scatter from the same snapshot.
+            if not jt.flags.no_grad and not x.is_stop_grad():
+                slices = jt.Var.copy(slices).stop_grad()
             self.mask = slices
             self.type_ = "mask"
             output_len = slices.int32().sum().item() if slices.numel() else 0
@@ -1006,15 +1010,16 @@ class GetItemACL(jt.Function):
                 steps = self.steps
                 dims = self.dims
                 slices = self.slices
-                # 注意前向的维数可能会被压缩，所以这里要还原
-                for dim in self.squeeze_dims:
-                    grad_output = jt.unsqueeze(grad_output, dim)
                 if not kernel_available("StridedSliceAssignV2"):
                     # 310P 缺 StridedSliceAssignV2：零基座 + IndexPutImpl 组合散射
                     from .setitem_op import SetItemACL
 
                     base = jt.zeros(self.x_shape, dtype=grad_output.dtype)
                     return SetItemACL()(base, slices, grad_output), None
+                # IndexPut validates the public slice shape and restores integer
+                # axes itself. Only the direct strided writer needs them here.
+                for dim in self.squeeze_dims:
+                    grad_output = jt.unsqueeze(grad_output, dim)
                 # 适配华为奇怪的要求，最后一个维度的step必须是1
                 expand_dim = False
                 if isinstance(slices[-1], slice):

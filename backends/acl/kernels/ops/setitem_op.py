@@ -23,11 +23,8 @@ _SINGLE_AXIS_NORM_CACHE = OrderedDict()
 _SINGLE_AXIS_NORM_CACHE_MAX = 16
 
 
-def _normalize_write_index(index, dim_size):
-    """Reject invalid device coordinates before IndexPut or IndexCopy can write."""
-    if not index.numel():
-        return index
-    with device_scope_like(index), jt.no_grad():
+def _validate_write_bounds(index, dim_size):
+    with device_scope_like(index, prefer_reference=True), jt.no_grad():
         # Some ACL runtimes silently wrap out-of-range indices, even in
         # checked mode. Compare at the original coordinate width and read
         # just the reduced status. A bool reduction is unreliable on ACL.
@@ -36,6 +33,42 @@ def _normalize_write_index(index, dim_size):
         invalid = (index < lower) | (index >= size)
         if invalid.int32().max().item():
             raise IndexError(f"Index out of range for axis of size {dim_size}")
+        return size
+
+
+def _normalize_write_index(index, dim_size):
+    """Validate eager coordinates or register checks on the staged replay input."""
+    if not index.numel():
+        return index
+    if jt.core.graph_capture_active():
+        raise RuntimeError("ACL indexed writes require bounds checks before graph recording")
+    if jt.core._state_capture_active():
+        from jittor._runtime import step_capture
+
+        if not step_capture.active():
+            raise RuntimeError("ACL indexed writes require staged step validation")
+
+        def validate():
+            _validate_write_bounds(index, dim_size)
+
+        if index.is_finished:
+            # Validate once per unique leaf and axis during tracing, then
+            # again after input staging, before each replay submits a write.
+            key = ("acl_write_index", id(index), index.var_ptr,
+                   tuple(index._step_guarded_storage_version()), dim_size)
+            step_capture.validate_capture_leaves(key, validate, watched_vars=(index,))
+        else:
+            # A derived index cannot be checked before its producer executes.
+            step_capture.validate_refused_now("dynamic ACL write indices require eager validation",
+                                              validate)
+        size = None
+    else:
+        if jt.flags.keep_graph:
+            jt.graph_replay_barrier("ACL indexed writes require bounds validation on replay")
+        size = _validate_write_bounds(index, dim_size)
+    with device_scope_like(index, prefer_reference=True), jt.no_grad():
+        if size is None:
+            size = jt.array(dim_size, dtype=index.dtype)
         zero = jt.array(0, dtype=index.dtype)
         return jt.ternary(index < zero, index + size, index).stop_grad()
 
@@ -49,6 +82,10 @@ def normalize_acl_single_axis_index(index, dim_size):
     from aliasing a live cache entry.
     """
     dim_size = int(dim_size)
+    # A replay overwrites staged input bytes without changing the holder.
+    # Never reuse an eager normalization or cache a captured expression.
+    if jt.flags.keep_graph or jt.core._state_capture_active() or jt.core.graph_capture_active():
+        return _normalize_write_index(index, dim_size)
     # A host-visible alias can change without bumping the storage version.
     ver = tuple(index._host_cache_version())
     if not ver:

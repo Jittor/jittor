@@ -90,12 +90,14 @@ def test_acl_generated_slice_gradients(monkeypatch, force_concat):
                             lambda name: name != "ConstantPadNd" and available(name))
     monkeypatch.setattr(index, "_SLICE_PROGRAMS", {})
     monkeypatch.setattr(index, "_slice_zero_cache", OrderedDict())
-    kernel = "ConstantPadNd" if index.kernel_available("ConstantPadNd") else "Concat"
+    # Derive the expectation independently of the patched selector. A cold
+    # default run may use ConstantPadNd and never instantiate Concat.
+    kernel = "ConstantPadNd" if not force_concat and available("ConstantPadNd") else "Concat"
     shape = (2, 3, 8)
     slices = (slice(0, 3), slice(2, 6), slice(5, 8), slice(0, 3))
     dtypes = ("float16", "bfloat16", "float32") if supports_bfloat16() else ("float16", "float32")
     keys = set()
-    with jt.flag_scope(use_acl=1, use_cuda=1), forbid_backend_fallbacks():
+    with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks():
         for dtype in dtypes:
             for offset, part in enumerate(slices):
                 x = jt.zeros(shape, dtype=dtype).start_grad()

@@ -56,3 +56,46 @@ def test_acl_read_write_same_negative_axis(index):
         updated = SetItemACL()(x, index, -10)
         np.testing.assert_array_equal(updated.numpy(), expected)
         np.testing.assert_array_equal(x.numpy(), src)
+
+
+@pytest.mark.parametrize("key", [np.s_[1, :, :], np.s_[:, 1, :], np.s_[1, :, 2]])
+@pytest.mark.parametrize("device", ["cpu", "acl"])
+def test_integer_axis_adjoint_without_strided_assign(monkeypatch, key, device):
+    from jittor.backends.acl.kernels.ops import getitem_op, setitem_op
+
+    if device == "acl":
+        capability.require_accelerator("acl")
+    else:
+        # Exercise both real slice planners. Only stand in for SliceV2 and
+        # IndexPutImpl at their device submission boundaries.
+        def read(name, inputs, **kwargs):
+            assert name == "SliceV2"
+            expanded = tuple(slice(i, i + 1) if isinstance(i, int) else i for i in key)
+            return [jt.core.ops.getitem(inputs[0], expanded)]
+
+        def write(name, inputs, **kwargs):
+            assert name == "IndexPutImpl"
+            base, values, *indices = inputs
+            result = base.numpy().copy()
+            result[tuple(i.numpy() for i in indices)] = values.numpy()
+            return [jt.array(result)]
+
+        monkeypatch.setattr(getitem_op, "getitem_forward", read)
+        monkeypatch.setattr(setitem_op, "setitem_cmd", write)
+    for module in (getitem_op, setitem_op):
+        monkeypatch.setattr(module, "kernel_available",
+                            lambda name, query=module.kernel_available:
+                            name != "StridedSliceAssignV2" and query(name))
+    data = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+    weights = data[key] + 1
+    expected = np.zeros_like(data)
+    expected[key] = weights
+    with jt.flag_scope(use_cuda=int(device == "acl")), forbid_backend_fallbacks():
+        x = jt.array(data.copy()).start_grad()
+        selected = getitem_op.GetItemACL()(x, key)
+        gradient = jt.grad((selected * jt.array(weights)).sum(), x)
+        jt.sync([selected, gradient], device_sync=True, weak_sync=False)
+        if device == "acl":
+            assert selected.location() == gradient.location() == "device"
+        np.testing.assert_array_equal(selected.numpy(), data[key])
+        np.testing.assert_array_equal(gradient.numpy(), expected)

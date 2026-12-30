@@ -115,15 +115,44 @@ class ScatterACL(jt.Function):
 
     def execute(self, input, dim, index, src, reduce="void"):
         self.dim = dim
-        self.index = index
+        self.index = index._alias() if reduce == "mul" else index
         self.reduce = reduce
+        if reduce == "mul":
+            self.base, self.source = input._alias(), src._alias()
         return acl_code(
             "Scatter", [input, index, src], output_dtypes=[input.dtype],
             output_shapes=[input.shape],
             attributes={"axis": dim, "reduction": 1 if reduce == "add" else 2 if reduce == "mul" else 0},
         )[0]
 
+    def _multiply_grad(self, grad_output):
+        from jittor._core.dtypes import dtype_name
+        from jittor._core.var import device_scope_like
+
+        with device_scope_like(grad_output, prefer_reference=True):
+            dtype = self.base.dtype
+            work = "float32" if dtype_name(dtype) in ("float16", "bfloat16") else dtype
+            source = self.source.cast(work)
+            weight = grad_output.cast(work)
+            # Separate each bucket's zero count from its nonzero product.
+            # Dividing by a factor replaced with one is safe even at zero.
+            zero = source == 0
+            safe = jt.where(zero, 1, source)
+            product = jt.scatter(jt.ones(self.base.shape, work), self.dim, self.index,
+                                 safe, reduce="multiply")
+            zeros = zero.float32()
+            count = jt.scatter(jt.zeros(self.base.shape, "float32"), self.dim, self.index,
+                               zeros, reduce="add")
+            dx = jt.where(count == 0, weight * product, 0)
+            # A source contributes only if every *other* factor is nonzero.
+            live = jt.gather(count, self.dim, self.index) == zeros
+            scaled = self.base.cast(work) * weight * product
+            ds = jt.where(live, jt.gather(scaled, self.dim, self.index) / safe, 0)
+            return dx.cast(dtype), None, None, ds.cast(self.source.dtype)
+
     def grad(self, grad_output):
+        if self.reduce == "mul":
+            return self._multiply_grad(grad_output)
         grad_input = acl_code(
             "Gather", [grad_output, self.index], output_dtypes=[grad_output.dtype],
             output_shapes=[self.index.shape], attributes={"dim": self.dim},

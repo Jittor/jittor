@@ -39,3 +39,11 @@ def test_atan2_broadcast_shapes_and_values():
     x = np.array([3.0, 1.0, 4.0], dtype=np.float32)
     actual = jt.atan2(jt.array(y), jt.array(x))
     np.testing.assert_allclose(actual.numpy(), np.arctan2(y, x), rtol=1e-5)
+
+
+@pytest.mark.parametrize("ragged", [[0, [1, 2]], [[1, 2], 0]])
+def test_acl_ragged_scalar_and_sequence_indices(ragged):
+    from jittor.backends.acl.kernels.ops._indexing import indexed_shape
+
+    with pytest.raises(ValueError, match="ragged"):
+        indexed_shape((3, 4), (ragged,), "getitem")
