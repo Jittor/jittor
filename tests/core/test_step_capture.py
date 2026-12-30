@@ -1436,5 +1436,335 @@ class TestStepCaptureCuda(TestStepCapture):
             np.testing.assert_array_equal(v.numpy(), np.full((256, 256), value, "float32"))
 
 
+@unittest.skipIf(
+    not (_test_capability.check_accelerator("cuda", backend=jt).enabled
+         or _test_capability.check_accelerator("acl", backend=jt).enabled),
+    "no usable accelerator in this build",
+)
+@_test_preserve_policy(jt, "keep_graph", "auto_graph_replay", "auto_flush_ops",
+                       "auto_flush_bytes")
+class TestStepCaptureDirectInputVariants(unittest.TestCase):
+
+    def setUp(self):
+        self._use_cuda = jt.flags.use_cuda
+        jt.flags.use_cuda = 1
+        if not step_capture._core.graph_capture_supported():
+            jt.flags.use_cuda = self._use_cuda
+            self.skipTest("device graph capture unsupported")
+
+    def tearDown(self):
+        jt.flags.use_cuda = self._use_cuda
+
+    def test_direct_input_variants_rotating_pool_and_safety(self):
+        # Rotating pool of >= 1 MiB inputs records up to 4 zero-copy direct-input
+        # graph variants, observes in-place input mutations, preserves outputs
+        # within the same cudagraph_mark_step_begin() epoch, safely misses on
+        # non-contiguous/shape/dtype-changed inputs, and releases cleanly.
+        mark = getattr(step_capture._core, "_step_cudagraph_mark_step_begin", None)
+        rs = np.random.RandomState(42)
+        shape = (512, 512)
+        pool = [jt.array(rs.randn(*shape).astype("float32")) for _ in range(4)]
+        jt.sync(pool)
+
+        def step(x):
+            return jt.nn.relu(x * 2.0 + 1.0)
+
+        with jt.no_grad():
+            refs = [step(x).numpy().copy() for x in pool]
+            captured = jt.capture_step(step)
+            for i in range(14):
+                if mark is not None:
+                    mark()
+                got = captured(pool[i % 4])
+                jt.sync_all(True)
+            self.assertEqual(len(captured._direct_variants), 4)
+            self.assertFalse(captured._direct_disabled)
+            # Exact numerical parity on every rotating slot via direct variant hit.
+            for k, x in enumerate(pool):
+                if mark is not None:
+                    mark()
+                hit = step_capture._core._try_fast_cuda_step_replay_any(
+                    captured._direct_variant_capsules, (x,), None)
+                self.assertIsNotNone(hit)
+                np.testing.assert_allclose(hit.numpy(), refs[k], rtol=1e-5, atol=1e-5)
+
+            # In-place mutation of a pool tensor is observed immediately (zero stale copy).
+            pool[0].assign(pool[0] + 3.0)
+            pool[0].sync()
+            want_mut = step(pool[0]).numpy().copy()
+            if mark is not None:
+                mark()
+            got_mut = captured(pool[0])
+            np.testing.assert_allclose(got_mut.numpy(), want_mut, rtol=1e-5, atol=1e-5)
+
+            # Two calls on the same input in one mark_step_begin epoch must not
+            # clobber the first returned output (per-variant CoW protection).
+            if mark is not None:
+                mark()
+            out_a = captured(pool[1])
+            snap_a = out_a.numpy().copy()
+            pool[1].assign(pool[1] - 5.0)
+            pool[1].sync()
+            out_b = captured(pool[1])
+            np.testing.assert_allclose(out_a.numpy(), snap_a, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(
+                out_b.numpy(), step(pool[1]).numpy(), rtol=1e-5, atol=1e-5)
+
+            # Non-contiguous view of the same shape/storage must miss direct variants.
+            x_t = pool[2].transpose(0, 1)
+            self.assertFalse(x_t._storage_is_contiguous())
+            self.assertIsNone(step_capture._core._try_fast_cuda_step_replay_any(
+                captured._direct_variant_capsules, (x_t,), None))
+            if mark is not None:
+                mark()
+            got_t = captured(x_t)
+            np.testing.assert_allclose(
+                got_t.numpy(), step(x_t).numpy(), rtol=1e-5, atol=1e-5)
+
+            # Shape change and dtype change must miss direct variants and re-capture cleanly.
+            x_shape = jt.array(rs.randn(256, 512).astype("float32")).sync()
+            self.assertIsNone(step_capture._core._try_fast_cuda_step_replay_any(
+                captured._direct_variant_capsules, (x_shape,), None))
+            got_shape = captured(x_shape)
+            np.testing.assert_allclose(
+                got_shape.numpy(), step(x_shape).numpy(), rtol=1e-5, atol=1e-5)
+
+            x_f16 = jt.array(rs.randn(256, 512).astype("float16")).sync()
+            got_f16 = captured(x_f16)
+            np.testing.assert_allclose(
+                got_f16.float32().numpy(), step(x_f16).float32().numpy(), rtol=1e-2, atol=1e-2)
+
+            # Pure native jittor.Var CoW safety (without cudagraph_mark_step_begin)
+            # on a fresh StepCapture whose direct variants are active, plus invalidate().
+            cap_native = jt.capture_step(step)
+            for i in range(10):
+                _ = cap_native(pool[i % 2])
+                jt.sync_all(True)
+            self.assertEqual(len(cap_native._direct_variants), 2)
+            out_native_a = cap_native(pool[0])
+            jt.sync_all(True)
+            snap_native_a = out_native_a.numpy().copy()
+            pool[0].assign(pool[0] * 0.5)
+            pool[0].sync()
+            out_native_b = cap_native(pool[0])
+            jt.sync_all(True)
+            np.testing.assert_allclose(out_native_a.numpy(), snap_native_a, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(
+                out_native_b.numpy(), step(pool[0]).numpy(), rtol=1e-5, atol=1e-5)
+            cap_native.invalidate()
+            self.assertEqual(len(cap_native._direct_variants), 0)
+            self.assertEqual(len(cap_native._direct_variant_capsules), 0)
+
+            # invalidate() leaves the outer capture clean as well.
+            captured.invalidate()
+            self.assertEqual(len(captured._direct_variants), 0)
+            self.assertEqual(len(captured._direct_variant_capsules), 0)
+            jt.gc()
+
+    def test_direct_input_variants_guard_mode_switch_and_multithread_safety(self):
+        # Switching module mode (eval -> train -> eval) must never poison direct
+        # variants with mismatched guards, and cross-thread invocation must
+        # disable and release direct variants before sharing the graph pool.
+        import threading
+
+        class ModeNet(jt.nn.Module):
+            def execute(self, x):
+                return x * 2.0 if self.is_train else x * 3.0
+
+        net = ModeNet()
+        net.eval()
+        rs = np.random.RandomState(45)
+        pool = [jt.array(rs.randn(512, 512).astype("float32")).sync() for _ in range(2)]
+
+        with jt.no_grad():
+            captured = jt.capture_step(net)
+            for i in range(6):
+                got = captured(pool[i % 2])
+                jt.sync_all(True)
+                np.testing.assert_allclose(got.numpy(), pool[i % 2].numpy() * 3.0, rtol=1e-5)
+            # Switch to train mode and invoke twice on pool[0] — must NOT poison
+            # eval-mode direct variants.
+            net.train()
+            for _ in range(3):
+                got_tr = captured(pool[0])
+                jt.sync_all(True)
+                np.testing.assert_allclose(got_tr.numpy(), pool[0].numpy() * 2.0, rtol=1e-5)
+            net.eval()
+            got_ev = captured(pool[0])
+            jt.sync_all(True)
+            np.testing.assert_allclose(got_ev.numpy(), pool[0].numpy() * 3.0, rtol=1e-5)
+
+            # Re-warm direct variants in eval mode, then invoke from another thread.
+            for i in range(10):
+                _ = captured(pool[i % 2])
+                jt.sync_all(True)
+            self.assertGreater(len(captured._direct_variants), 0)
+
+            errors = []
+
+            dev_id = jt.core.current_device() if hasattr(jt.core, "current_device") else 0
+
+            def worker():
+                try:
+                    jt.flags.use_cuda = 1
+                    if hasattr(jt.core, "set_current_device"):
+                        jt.core.set_current_device(dev_id)
+                    elif hasattr(jt, "set_device"):
+                        jt.set_device(dev_id)
+                    with jt.no_grad():
+                        out_w = captured(pool[0])
+                        jt.sync_all(True)
+                        np.testing.assert_allclose(
+                            out_w.numpy(), pool[0].numpy() * 3.0, rtol=1e-5)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            th = threading.Thread(target=worker)
+            th.start()
+            th.join()
+            self.assertEqual(errors, [])
+            self.assertTrue(captured._multi_thread)
+            self.assertEqual(len(captured._direct_variants), 0)
+            captured.invalidate()
+            jt.gc()
+
+        # Concurrent barrier stress: owner & worker enter captured() simultaneously.
+        with jt.no_grad():
+            captured2 = jt.capture_step(net)
+            for i in range(10):
+                _ = captured2(pool[i % 2])
+                jt.sync_all(True)
+            self.assertGreater(len(captured2._direct_variants), 0)
+            barrier = threading.Barrier(2)
+            conc_errors = []
+
+            def worker_concurrent():
+                try:
+                    jt.flags.use_cuda = 1
+                    if hasattr(jt.core, "set_current_device"):
+                        jt.core.set_current_device(dev_id)
+                    elif hasattr(jt, "set_device"):
+                        jt.set_device(dev_id)
+                    with jt.no_grad():
+                        barrier.wait(timeout=10)
+                        for _ in range(4):
+                            out_w = captured2(pool[0])
+                            jt.sync_all(True)
+                            np.testing.assert_allclose(
+                                out_w.numpy(), pool[0].numpy() * 3.0, rtol=1e-5)
+                except BaseException as exc:
+                    conc_errors.append(exc)
+
+            th2 = threading.Thread(target=worker_concurrent)
+            th2.start()
+            barrier.wait(timeout=10)
+            for _ in range(4):
+                out_m = captured2(pool[1])
+                jt.sync_all(True)
+                np.testing.assert_allclose(out_m.numpy(), pool[1].numpy() * 3.0, rtol=1e-5)
+            th2.join()
+            self.assertEqual(conc_errors, [])
+            self.assertTrue(captured2._multi_thread)
+            self.assertEqual(len(captured2._direct_variants), 0)
+            captured2.invalidate()
+            jt.gc()
+
+        # Verify graph_bind_leaves excludes caller inputs AND storage-views of caller inputs.
+        import gc
+        import weakref
+
+        def view_step(x):
+            return jt.nn.relu(x.transpose(0, 1) * 1.5 + 0.25)
+
+        with jt.no_grad():
+            ephemeral = [jt.array(rs.randn(512, 512).astype("float32")).sync() for _ in range(2)]
+            wrefs = [weakref.ref(v) for v in ephemeral]
+            cap_view = jt.capture_step(view_step)
+            for i in range(10):
+                _ = cap_view(ephemeral[i % 2])
+                jt.sync_all(True)
+            self.assertEqual(len(cap_view._direct_variants), 2)
+            del ephemeral
+            gc.collect()
+            # Caller inputs (and their transpose views) must not be pinned alive by leaves_by_graph.
+            self.assertTrue(all(r() is None for r in wrefs))
+            cap_view.invalidate()
+            jt.gc()
+
+    def test_direct_input_variants_fresh_inputs_cap_and_disable(self):
+        # Distinct fresh inputs every call must never accumulate unbounded
+        # variants or leak memory; tracking disables after the key cap.
+        rs = np.random.RandomState(43)
+        shape = (512, 512)
+
+        def step(x):
+            return x * 1.5 - 0.25
+
+        with jt.no_grad():
+            captured = jt.capture_step(step)
+            held = []
+            for _ in range(72):
+                x = jt.array(rs.randn(*shape).astype("float32"))
+                x.sync()
+                held.append(x)  # keep distinct addresses alive
+                got = captured(x)
+                if len(held) in (1, 10, 72):
+                    np.testing.assert_allclose(
+                        got.numpy(), step(x).numpy(), rtol=1e-5, atol=1e-5)
+            self.assertTrue(captured._direct_disabled)
+            self.assertEqual(len(captured._direct_variants), 0)
+            captured.invalidate()
+            del held
+            jt.gc()
+
+    def test_direct_input_variants_async_execution_bf16(self):
+        # Verify direct-input variants under async_execution=1 with float32 and
+        # bfloat16 (when the active accelerator supports bfloat16) match eager.
+        mark = getattr(step_capture._core, "_step_cudagraph_mark_step_begin", None)
+        rs = np.random.RandomState(44)
+        dtypes = ["float32"]
+        if getattr(jt.compiler, "has_acl", False):
+            from jittor.backends.acl.kernels._soc import soc_name
+            if not soc_name().startswith("Ascend310P"):
+                dtypes.append("bfloat16")
+        else:
+            if getattr(jt.flags, "use_cuda", 0):
+                try:
+                    _probe = (jt.ones((4,), dtype="bfloat16") + 1).float32().numpy()
+                    if _probe.shape == (4,):
+                        dtypes.append("bfloat16")
+                except RuntimeError:
+                    pass
+        prev_async = jt.flags.async_execution
+        try:
+            jt.flags.async_execution = 1
+            for dtype in dtypes:
+                pool = [jt.array(rs.randn(512, 512).astype("float32")).cast(dtype)
+                        for _ in range(3)]
+                jt.sync(pool)
+
+                def step(x):
+                    return jt.nn.relu(x * 1.25 + 0.5)
+
+                with jt.no_grad():
+                    refs = [step(x).float32().numpy().copy() for x in pool]
+                    captured = jt.capture_step(step)
+                    for i in range(12):
+                        if mark is not None:
+                            mark()
+                        got = captured(pool[i % 3])
+                        jt.sync_all(True)
+                    self.assertEqual(len(captured._direct_variants), 3)
+                    for k, x in enumerate(pool):
+                        if mark is not None:
+                            mark()
+                        got = captured(x)
+                        np.testing.assert_allclose(
+                            got.float32().numpy(), refs[k], rtol=2e-2, atol=2e-2)
+                    captured.invalidate()
+                    jt.gc()
+        finally:
+            jt.flags.async_execution = prev_async
+
 if __name__ == "__main__":
     unittest.main()

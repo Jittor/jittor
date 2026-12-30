@@ -430,11 +430,41 @@ void graph_record_mutated_storage(uint64 op_id, Var* target) {
     recording_mutated_targets.push_back({op_id, VarPtr(target)});
 }
 
-void graph_bind_leaves(int64 graph, const vector<VarHolder*>& roots) {
+void graph_bind_leaves(int64 graph, const vector<VarHolder*>& roots,
+                       const vector<VarHolder*>& exclude_leaves) {
     GraphLeaves leaves;
     auto existing = leaves_by_graph.find(graph);
     if (existing != leaves_by_graph.end())
         leaves.mutated_targets = std::move(existing->second.mutated_targets);
+    struct ExcludedRange {
+        Allocator* allocator;
+        uintptr_t lo;
+        uintptr_t hi;
+    };
+    std::unordered_set<Var*> excluded;
+    vector<ExcludedRange> excluded_ranges;
+    excluded_ranges.reserve(exclude_leaves.size());
+    for (auto* holder : exclude_leaves) {
+        if (!holder || !holder->var) continue;
+        Var* ev = holder->var;
+        excluded.insert(ev);
+        if (ev->allocator && ev->mem_ptr && ev->size > 0) {
+            uintptr_t lo = reinterpret_cast<uintptr_t>(ev->mem_ptr);
+            excluded_ranges.push_back({ev->allocator, lo, lo + static_cast<uintptr_t>(ev->size)});
+        }
+    }
+    auto is_excluded = [&](Var* v) -> bool {
+        if (excluded.count(v)) return true;
+        if (!excluded_ranges.empty() && v->allocator && v->mem_ptr && v->size > 0) {
+            uintptr_t vlo = reinterpret_cast<uintptr_t>(v->mem_ptr);
+            uintptr_t vhi = vlo + static_cast<uintptr_t>(v->size);
+            for (const auto& er : excluded_ranges) {
+                if (v->allocator == er.allocator && vlo < er.hi && er.lo < vhi)
+                    return true;
+            }
+        }
+        return false;
+    };
     std::unordered_set<Var*> seen;
     std::unordered_set<Op*> seen_ops;
     vector<Var*> stack;
@@ -451,8 +481,10 @@ void graph_bind_leaves(int64 graph, const vector<VarHolder*>& roots) {
         // Recording skips that producer. Pin its bytes even when the caller
         // drops the kept graph immediately after binding (e.g. VJP seeds).
         if (v->is_finished() || !op || boundary || (v->mem_ptr && op->is_op(op_ids::array()))) {
-            leaves.vars.emplace_back(v);
-            leaves.addresses.push_back(v->mem_ptr);
+            if (!is_excluded(v)) {
+                leaves.vars.emplace_back(v);
+                leaves.addresses.push_back(v->mem_ptr);
+            }
             continue;
         }
         if (seen_ops.insert(op).second) {

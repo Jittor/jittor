@@ -1183,6 +1183,21 @@ def _write_back_in_graph(state, roots):
 
 
 _DEFAULT_TRY_STAGE_CUDA_STEP_INPUTS = getattr(_core, "_try_stage_cuda_step_inputs", None)
+_MAX_DIRECT_INPUT_VARIANTS = 4
+_DIRECT_INPUT_MIN_BYTES = 1 << 20
+_MAX_DIRECT_INPUT_TRACKED_KEYS = 64
+_MAX_DIRECT_VARIANT_OUT_BYTES = 2 << 30
+
+
+class _DirectInputVariant:
+    __slots__ = ("handle", "graph_out", "direct_out_state", "fast_replay", "out_bytes")
+
+    def __init__(self, handle, graph_out, direct_out_state, fast_replay, out_bytes):
+        self.handle = handle
+        self.graph_out = graph_out
+        self.direct_out_state = direct_out_state
+        self.fast_replay = fast_replay
+        self.out_bytes = out_bytes
 
 
 class StepCapture:
@@ -1222,6 +1237,13 @@ class StepCapture:
         self._fast_rebuilder = None
         self._fast_has_state = False
         self._fast_has_constant_inputs = False
+        self._fast_expect_no_grad = True
+        self._direct_variants = []
+        self._direct_variant_capsules = []
+        self._direct_variant_keys = set()
+        self._direct_ptr_hits = {}
+        self._direct_disabled = False
+        self._direct_lock = threading.Lock()
         self._owner_thread = threading.get_ident()
         self._multi_thread = False
         self._init_cudagraph_epoch = _core._step_cudagraph_mark_epoch()
@@ -2191,6 +2213,7 @@ class StepCapture:
                 self._cuda_graph = 0
                 self._graph_out = None
                 self._direct_out_state = None
+                self._release_direct_variants()
                 self._fast_replay = None
                 self._fast_replay_output_kind = -1
                 self._fast_rebuilder = None
@@ -2291,12 +2314,284 @@ class StepCapture:
             self._fast_rebuilder = _compile_rebuilder(template) if output_kind == 3 else None
             self._fast_has_state = bool(olds)
             self._fast_has_constant_inputs = bool(cap.constant_inputs)
+            self._fast_expect_no_grad = bool(jt.flags.no_grad)
+
+    def _release_direct_variant(self, v):
+        if v.direct_out_state is not None and v.graph_out:
+            _core._prepare_cuda_step_direct_outputs(
+                v.direct_out_state, v.graph_out, True)
+        if v.handle:
+            _core.graph_release(v.handle)
+
+    def _release_direct_variants_locked(self):
+        variants = self._direct_variants
+        self._direct_variants = []
+        self._direct_variant_capsules = []
+        self._direct_variant_keys = set()
+        self._direct_ptr_hits = {}
+        self._direct_disabled = False
+        for v in variants:
+            self._release_direct_variant(v)
+
+    def _release_direct_variants(self):
+        with self._direct_lock:
+            self._release_direct_variants_locked()
+
+    def _finish_fast_replay(self, out):
+        self._cap_replays += 1
+        self.stats["replayed"] += 1
+        self.stats["graph"] += 1
+        rebuilder = self._fast_rebuilder
+        if rebuilder is not None:
+            return rebuilder(out)
+        return out
+
+    def _can_use_direct_variants(self):
+        cap = self._capture
+        if (cap is None or not self._cuda_graph or self._fast_replay is None
+                or self._pool is None or self._graph_out is None
+                or self._graph_has_host_prefix or cap.dynamic_prefix is not None
+                or cap.host_inputs or cap.mutated_inputs or cap.post_stage_checks
+                or cap.state or cap.state_lists[0] or cap.prologue
+                or cap.constant_inputs or cap.random is not None or cap.frozen_random
+                or cap.differentiable_leaves or not cap.inputs or self._multi_thread):
+            return False
+        if cap.scalar_guards and any(
+                snapshot is not None for _, _, snapshot in cap.scalar_guards.values()):
+            return False
+        io_bytes = sum(int(v.numel()) * _element_size(v.dtype) for v in cap.inputs)
+        io_bytes += sum(int(v.numel()) * _element_size(v.dtype) for v in cap.outputs)
+        return io_bytes >= _DIRECT_INPUT_MIN_BYTES
+
+    def _maybe_try_direct_variant(self, args, kwargs):
+        cap = self._capture
+        if bool(jt.flags.no_grad) != self._fast_expect_no_grad:
+            return None
+        if not self._can_use_direct_variants():
+            self._direct_disabled = True
+            return None
+        kw_arg = kwargs if kwargs else None
+        if not _core._match_fast_cuda_step_replay_args(self._fast_replay, args, kw_arg):
+            return None
+        given = _input_vars((args, kwargs), [])
+        if len(given) != len(cap.inputs):
+            return None
+        ptrs = []
+        for g, c_in in zip(given, cap.inputs):
+            if (not g.is_finished or g.shape != c_in.shape or g.dtype != c_in.dtype
+                    or not g._storage_is_contiguous()
+                    or g.location() != "device"
+                    or (not jt.flags.no_grad and g.requires_grad)):
+                return None
+            p = int(g._mem_ptr_now)
+            if not p:
+                return None
+            ptrs.append(p)
+        key = tuple(ptrs)
+        if key in self._direct_variant_keys:
+            return None
+        if (len(self._direct_ptr_hits) >= _MAX_DIRECT_INPUT_TRACKED_KEYS
+                and key not in self._direct_ptr_hits):
+            self._direct_disabled = True
+            return None
+        hits = self._direct_ptr_hits.get(key, 0) + 1
+        self._direct_ptr_hits[key] = hits
+        if hits < 2:
+            return None
+        # Validate every base-capture guard (module modes, scalar/leaf/object
+        # guards, signature, etc.) before tracing so a stale call can never
+        # record a variant stamped with mismatched guards.
+        if self._stale(cap, args, kwargs) is not None:
+            return None
+        variant = self._record_direct_input_variant(cap, given, args, kwargs)
+        if variant is None:
+            return None
+        with self._direct_lock:
+            if (self._multi_thread or self._capture is not cap
+                    or key in self._direct_variant_keys
+                    or len(self._direct_variants) >= _MAX_DIRECT_INPUT_VARIANTS):
+                self._release_direct_variant(variant)
+                return None
+            out = _core._try_fast_cuda_step_replay(variant.fast_replay, args, kw_arg)
+            if out is None:
+                self._release_direct_variant(variant)
+                self._direct_disabled = True
+                return None
+            self._direct_variants.append(variant)
+            self._direct_variant_capsules.append(variant.fast_replay)
+            self._direct_variant_keys.add(key)
+        return self._finish_fast_replay(out)
+
+    def _record_direct_input_variant(self, cap, given, args, kwargs):
+        out_bytes = sum(int(v.numel()) * _element_size(v.dtype) for v in cap.outputs)
+        used_out_bytes = sum(v.out_bytes for v in self._direct_variants) + out_bytes
+        limit = self._max_retained_bytes
+        if (limit and cap.graph_bytes + used_out_bytes > limit) or used_out_bytes > _MAX_DIRECT_VARIANT_OUT_BYTES:
+            self._direct_disabled = True
+            return None
+        builder = getattr(_core, "_build_fast_cuda_step_replay", None)
+        if builder is None:
+            self._direct_disabled = True
+            return None
+        # Ensure no caller input overlaps any existing graph output (byte-range).
+        existing_outs = list(self._graph_out or ())
+        for v in self._direct_variants:
+            existing_outs.extend(v.graph_out)
+        for g in given:
+            for o in existing_outs:
+                if o is not None and _vars_alias_storage(g, o):
+                    return None
+        before_keep = jt.flags.keep_graph
+        rank_before = jt.flags.auto_compile_shapes_rank
+        v_roots = []
+        handle = 0
+        committed = False
+        try:
+            jt.flags.keep_graph = 2
+            if rank_before > 4:
+                jt.flags.auto_compile_shapes_rank = 4
+            rb0 = _core._host_readback_count()
+            _core._state_capture_begin()
+            try:
+                v_result = self._fn(*args, **kwargs)
+            finally:
+                state_records = _core._state_capture_end()
+            if state_records or _core._host_readback_count() != rb0 or _graph_has_nondeterministic_op():
+                self._direct_disabled = True
+                return None
+            v_outs = []
+            v_template = _output_template(v_result, v_outs, {}, _object_ids((args, kwargs)))
+            v_outs[:] = [_dense(o) for o in v_outs]
+            if (v_template != cap.template or len(v_outs) != len(cap.outputs)
+                    or any(a.shape != b.shape or a.dtype != b.dtype for a, b in zip(v_outs, cap.outputs))):
+                self._direct_disabled = True
+                return None
+            v_roots = [o for o in v_outs if not o.is_finished]
+            if not v_roots or _core.graph_host_work(v_roots):
+                self._direct_disabled = True
+                return None
+            protected_base = (
+                list(given)
+                + existing_outs
+                + ([h for h, _, _ in cap.folded_leaves] if cap.folded_leaves else [])
+            )
+            # Warm up once outside the private graph pool so v_outs acquire
+            # default-allocator addresses (required by _cuda_graph_direct_output_ptr
+            # for zero-copy direct outputs) and finish lazy kernel/plan init.
+            jt.sync(v_roots, False, False)
+            direct_ptrs = []
+            outs = []
+            for idx, o in enumerate(v_outs):
+                prot = protected_base + [other for j, other in enumerate(v_outs) if j != idx]
+                ptr = _core._cuda_graph_direct_output_ptr(o, prot)
+                direct_ptrs.append(ptr)
+                if ptr:
+                    outs.append(None)
+                else:
+                    jt.flags.keep_graph = 0
+                    try:
+                        outs.append(_empty_like(o))
+                    finally:
+                        jt.flags.keep_graph = 2
+            if self._multi_thread:
+                return None
+            direct_moved = False
+            with _pool_scope(self._pool, allocate=True):
+                if not _core.graph_capture_begin():
+                    self._direct_disabled = True
+                    return None
+                try:
+                    jt.sync(v_roots, False, False)
+                    with jt.no_grad():
+                        for out, src, ptr in zip(outs, v_outs, direct_ptrs):
+                            if ptr:
+                                if _core._cuda_graph_direct_output_ptr(src, None) != ptr:
+                                    direct_moved = True
+                                    break
+                            else:
+                                out._copy_into(src, False)
+                finally:
+                    handle = _core.graph_capture_end()
+            if not handle or direct_moved:
+                self._direct_disabled = True
+                return None
+            for idx, (src, ptr) in enumerate(zip(v_outs, direct_ptrs)):
+                if ptr:
+                    ready = _core._make_ready_cuda_graph_output(src)
+                    if ready is None:
+                        self._direct_disabled = True
+                        return None
+                    outs[idx] = ready
+            # Bind all leaves reachable from v_outs (including finished non-input
+            # outputs copied into outs), while excluding direct-bound caller inputs.
+            _core.graph_bind_leaves(handle, v_outs, given)
+            direct_out_state = _core._create_cuda_step_direct_out_state(
+                outs, self._init_cudagraph_epoch)
+            scalar_guards_arg = None
+            if cap.scalar_guards:
+                scalar_guards_arg = [
+                    (source, version) for source, version, _ in cap.scalar_guards.values()
+                ]
+            obj_args_arg = None
+            if cap.object_arguments is not None:
+                objects, _, reads = cap.object_arguments
+                obj_args_arg = (objects, reads if reads else None)
+            leaf_ptr_guards_arg = cap.leaf_ptr_guards if cap.leaf_ptr_guards else None
+            pool_handle = self._pool.handle if self._pool is not None else 0
+            out_reqs = [bool(o.requires_grad) for o in cap.outputs]
+            cap_obj = builder(
+                handle, pool_handle, bool(self._guard_external_backward),
+                bool(self._fast_expect_no_grad), args, kwargs if kwargs else None,
+                given, (), cap.folded_leaves, cap.gradient_leaves,
+                (), None, None,
+                cap.guards if cap.guards else None,
+                None,
+                out_reqs, cap.differentiable_leaves, outs, self._fast_replay_output_kind,
+                obj_args_arg, scalar_guards_arg, leaf_ptr_guards_arg,
+                direct_out_state,
+                cap.fast_module_modes if cap.fast_module_modes else None,
+                True,  # direct_inputs
+            )
+            if cap_obj is None:
+                self._direct_disabled = True
+                return None
+            committed = True
+            return _DirectInputVariant(
+                handle, outs, direct_out_state, cap_obj, out_bytes)
+        finally:
+            if handle and not committed:
+                _core.graph_release(handle)
+            for r in v_roots:
+                if not r.is_finished:
+                    r._release_kept()
+            jt.flags.auto_compile_shapes_rank = rank_before
+            jt.flags.keep_graph = before_keep
 
     def __call__(self, *args, **kwargs):
         fast = self._fast_replay
         if (fast is not None
                 and _DEFAULT_TRY_STAGE_CUDA_STEP_INPUTS is not None
                 and _core._try_stage_cuda_step_inputs is _DEFAULT_TRY_STAGE_CUDA_STEP_INPUTS):
+            if self._owner_thread != threading.get_ident():
+                if not self._multi_thread:
+                    with self._direct_lock:
+                        if not self._multi_thread:
+                            self._multi_thread = True
+                            self._release_direct_variants_locked()
+            elif (not self._multi_thread and not jt.flags.keep_graph
+                    and not _core.graph_capture_active()
+                    and not _core._state_capture_active()):
+                with self._direct_lock:
+                    if not self._multi_thread and self._direct_variant_capsules:
+                        out = _core._try_fast_cuda_step_replay_any(
+                            self._direct_variant_capsules, args, kwargs if kwargs else None)
+                        if out is not None:
+                            return self._finish_fast_replay(out)
+                if (not self._multi_thread and not self._direct_disabled
+                        and len(self._direct_variants) < _MAX_DIRECT_INPUT_VARIANTS):
+                    d_out = self._maybe_try_direct_variant(args, kwargs)
+                    if d_out is not None:
+                        return d_out
             if (self._fast_has_state and not self._fast_has_constant_inputs
                     and jt.flags.no_grad and not jt.flags.keep_graph
                     and not _core.graph_capture_active()):
@@ -2305,13 +2600,7 @@ class StepCapture:
                     jt.sync(pending, False, False)
             out = _core._try_fast_cuda_step_replay(fast, args, kwargs if kwargs else None)
             if out is not None:
-                self._cap_replays += 1
-                self.stats["replayed"] += 1
-                self.stats["graph"] += 1
-                rebuilder = self._fast_rebuilder
-                if rebuilder is not None:
-                    return rebuilder(out)
-                return out
+                return self._finish_fast_replay(out)
         fast = None
         if _core.graph_capture_active():
             # Leave leaf synchronization and graph recording to the caller.
@@ -2465,6 +2754,7 @@ class StepCapture:
         marks come off, so the graph is an ordinary pending one, and with the
         capture's references gone nothing holds the part that updates state.
         """
+        self._release_direct_variants()
         self._fast_replay = None
         self._fast_replay_output_kind = -1
         self._fast_rebuilder = None
