@@ -201,6 +201,19 @@ class SetItemACL(jt.Function):
         self.input_slice = slices
         if not isinstance(value, jt.Var):
             self.value_var = False
+        # For a scalar, x[...] and x[()] replace the whole value. Neither
+        # strided assign nor IndexPut has a physical axis to operate on.
+        if x.ndim == 0:
+            key = slices if isinstance(slices, tuple) else (slices,)
+            if not key or (len(key) == 1 and key[0] is Ellipsis):
+                self.type_ = "scalar"
+                with device_scope_like(x, prefer_reference=True):
+                    if not self.value_var:
+                        return jt.full((), value, dtype=x.dtype)
+                    if value.ndim:
+                        raise RuntimeError(
+                            f"Data dimension not match: cannot assign shape {tuple(value.shape)} to a scalar")
+                    return jt.Var.copy(value.cast(x.dtype))
         if isinstance(slices, jt.Var):
             if _jittor_dtype_name(slices.dtype) == "bool":
                 if 0 < slices.ndim < x.ndim:
@@ -707,6 +720,8 @@ class SetItemACL(jt.Function):
         return result
 
     def grad(self, grad_output):
+        if self.type_ == "scalar":
+            return jt.zeros_like(grad_output), None, grad_output if self.value_var else None
         if self.type_ == "mask":
             mask = self.input_slice
             value_grad = None
