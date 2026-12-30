@@ -86,6 +86,16 @@ def _rg_set(self, v):
     _native = _context.state["tensor_native_api"]
     _native_requires_grad = _native['_native_requires_grad']
     v = bool(v)
+    if v:
+        if self._is_inference() and not _owner.jt.core._is_inference_mode_enabled():
+            raise RuntimeError(
+                "Setting requires_grad=True on inference tensor outside InferenceMode is not allowed."
+            )
+        dt = _DTYPE_NAME(self.dtype)
+        if not (dt.startswith("float") or dt == "bfloat16" or dt.startswith("complex")):
+            raise RuntimeError(
+                "only Tensors of floating point and complex dtype can require gradients"
+            )
     fsdp_entry = getattr(self, "_jittor_fsdp2_entry", None)
     fsdp_state = getattr(self, "_jittor_fsdp2_state", None)
     if fsdp_entry is not None and fsdp_state is not None:

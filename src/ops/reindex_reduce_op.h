@@ -90,6 +90,12 @@ struct ReindexReduceOp : Op {
     
     const char* name() const override { return "reindex_reduce"; }
     bool needs_concrete_shapes_for_grad() const override { return pending_dynamic_inputs; }
+    bool saves_input_for_backward(int input_idx) const override {
+        if (!y || y->is_stop_grad() || y->flag(VarFlags::_requires_grad_disabled))
+            return false;
+        if (input_idx > 0) return true;
+        return input_idx == 0 && (ns == ns_maximum || ns == ns_minimum || ns == ns_multiply);
+    }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     void infer_shape() override;
     DECLARE_jit_run;

@@ -442,7 +442,17 @@ namespace {
 
 constexpr uint32_t kShortGemmDiskMagic = 0x53474D50u;
 constexpr uint32_t kShortGemmDiskVersion = 2u;
-constexpr uint32_t kShortGemmPolicyVersion = 2u; // 32 candidates, adaptive 10/5 timed repeats, 0.990f BF16 / 1.0f FP32
+struct ShortGemmPolicy {
+    uint32_t version;
+    int warmups;
+    int repeats;
+};
+
+constexpr ShortGemmPolicy short_gemm_policy(int rows) {
+    // Only the short-row budget changed in policy 2. Larger projections
+    // still use the original one warmup and five timed launches.
+    return rows <= 64 ? ShortGemmPolicy{2u, 2, 10} : ShortGemmPolicy{1u, 1, 5};
+}
 
 struct ShortGemmDiskRecord {
     uint32_t magic;
@@ -490,7 +500,7 @@ static std::string short_gemm_cache_file(
     char buf[256];
     std::snprintf(buf, sizeof(buf),
         "/short_gemm_v%u_p%u_%zu_ws%zu_sm%d%d_%d_%d_%d_%d_%d_%d%d.bin",
-        kShortGemmDiskVersion, kShortGemmPolicyVersion, cublas_ver, workspace_budget,
+        kShortGemmDiskVersion, short_gemm_policy(n).version, cublas_ver, workspace_budget,
         major, minor, sm_count, m, n, k, dtype,
         transpose_a ? 1 : 0, has_bias ? 1 : 0);
     return dir + buf;
@@ -592,6 +602,7 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
         const int dev = current_device();
         checkCudaErrors(cudaGetDeviceProperties(&prop, dev));
         const size_t cublas_ver = cublasLtGetVersion();
+        const auto policy = short_gemm_policy(n);
         const std::string cfile = short_gemm_cache_file(
             cublas_ver, workspace, prop.major, prop.minor, prop.multiProcessorCount,
             m, n, k, static_cast<int>(dtype), transpose_a, bias != nullptr);
@@ -607,7 +618,7 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
                     && !in.read(&extra, 1)
                     && rec.magic == kShortGemmDiskMagic
                     && rec.version == kShortGemmDiskVersion
-                    && rec.policy_version == kShortGemmPolicyVersion
+                    && rec.policy_version == policy.version
                     && rec.reserved == 0u
                     && rec.checksum == short_gemm_record_checksum(rec)
                     && rec.cublas_ver == cublas_ver
@@ -669,12 +680,11 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
         cudaEvent_t start, end;
         checkCudaErrors(cudaEventCreate(&start));
         checkCudaErrors(cudaEventCreate(&end));
-        int tune_repeats = (n <= 64) ? 10 : 5;
         auto measure = [&](auto launch) {
-            if (launch() != CUBLAS_STATUS_SUCCESS) return 1.e30f;
-            if (tune_repeats > 5 && launch() != CUBLAS_STATUS_SUCCESS) return 1.e30f;
+            for (int i = 0; i < policy.warmups; ++i)
+                if (launch() != CUBLAS_STATUS_SUCCESS) return 1.e30f;
             checkCudaErrors(cudaEventRecord(start, stream));
-            for (int repeat = 0; repeat < tune_repeats; ++repeat)
+            for (int repeat = 0; repeat < policy.repeats; ++repeat)
                 if (launch() != CUBLAS_STATUS_SUCCESS) return 1.e30f;
             checkCudaErrors(cudaEventRecord(end, stream));
             checkCudaErrors(cudaEventSynchronize(end));
@@ -713,7 +723,7 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
             std::memset(&rec, 0, sizeof(rec));
             rec.magic = kShortGemmDiskMagic;
             rec.version = kShortGemmDiskVersion;
-            rec.policy_version = kShortGemmPolicyVersion;
+            rec.policy_version = policy.version;
             rec.reserved = 0u;
             rec.cublas_ver = cublas_ver;
             rec.workspace_budget = workspace;

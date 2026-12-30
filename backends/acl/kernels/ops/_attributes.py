@@ -1,5 +1,6 @@
 """Schemas for production ACL runners using the CodeOp data channel."""
 
+from collections import OrderedDict
 from types import MappingProxyType
 
 from .acl_data import AclDataInternalError, SCHEMA_VERSION, encode_code_data
@@ -387,7 +388,8 @@ def _cache_key(value):
 #: forward program and once for each gradient program -- on every single call.
 #: The stored mappings are handed out read-only; every consumer copies entries
 #: out of them.
-_ENCODED_ATTRIBUTES = {}
+_ENCODED_ATTRIBUTES = OrderedDict()
+_ENCODED_ATTRIBUTES_LIMIT = 2048
 
 
 def attribute_data(name, attributes, *, prefix="acl_attr."):
@@ -404,11 +406,15 @@ def attribute_data(name, attributes, *, prefix="acl_attr."):
             key = (name, prefix, tuple(fields))
             cached = _ENCODED_ATTRIBUTES.get(key)
             if cached is not None:
+                _ENCODED_ATTRIBUTES.move_to_end(key)
                 return cached
     encoded = _attribute_data_uncached(name, attributes, prefix=prefix)
     if key is not None:
         encoded = MappingProxyType(encoded)
         _ENCODED_ATTRIBUTES[key] = encoded
+        _ENCODED_ATTRIBUTES.move_to_end(key)
+        while len(_ENCODED_ATTRIBUTES) > _ENCODED_ATTRIBUTES_LIMIT:
+            _ENCODED_ATTRIBUTES.popitem(last=False)
     return encoded
 
 
