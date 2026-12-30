@@ -538,3 +538,72 @@ class TestServingSelectionOps(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_serving_selection_p1_nonfinite_gelu_and_trainable_nondiff_cuda(monkeypatch):
+    """P1-1: consistent GELU on -inf/+inf/NaN across CPU/CUDA and grad/no-grad.
+    P1-2: non-differentiable ragged_topk_indices & per_token_group_quant_int8 dispatch
+    to CUDA even for trainable inputs outside jt.no_grad() and return stopped outputs.
+    P2-3: check_bounds=True rejects negative 1D and 2D lengths consistently."""
+    import importlib
+    import pytest
+    from tests._helpers import capability as _cap
+    ss_mod = importlib.import_module("jittor.nn.serving_selection")
+
+    arr = np.array([[-np.inf, 1.0], [np.inf, 1.0], [np.nan, 1.0], [-1.0, 2.0]], dtype=np.float32)
+    with jt.flag_scope(use_cuda=0):
+        for approx in ("none", "tanh"):
+            x_g = jt.array(arr).start_grad()
+            y_g = jt.nn.gelu_and_mul(x_g, approximate=approx).numpy()
+            assert y_g[0, 0] == 0.0, f"portable {approx} -inf gave {y_g[0, 0]}"
+            assert np.isposinf(y_g[1, 0]), f"portable {approx} +inf gave {y_g[1, 0]}"
+            assert np.isnan(y_g[2, 0]), f"portable {approx} NaN gave {y_g[2, 0]}"
+
+    sc_cpu = jt.array(np.arange(16, dtype=np.float32).reshape(2, 8)).stop_grad()
+    with jt.flag_scope(use_cuda=0):
+        for neg_len in (jt.array(np.array([-1, 4], dtype=np.int32)), jt.array(np.array([[-1], [4]], dtype=np.int32))):
+            out_neg = jt.nn.ragged_topk_indices(sc_cpu, k=2, lengths=neg_len, check_bounds=True).numpy()
+            np.testing.assert_array_equal(out_neg[0], np.array([-1, -1], dtype=np.int32))
+
+    if _cap.check_accelerator("cuda", backend=jt).enabled:
+        hits = {"topk": 0, "quant": 0, "gelu": 0}
+        orig_sel = ss_mod.select_kernel
+        def spy_sel(name, *tensors):
+            k = orig_sel(name, *tensors)
+            if k is not None:
+                for key, tag in (("ragged_topk_indices", "topk"), ("per_token_group_quant_int8", "quant"), ("gelu_and_mul", "gelu")):
+                    if key in name:
+                        def wrap(*a, _k=k, _tag=tag, **kw):
+                            r = _k(*a, **kw)
+                            assert r is not None
+                            hits[_tag] += 1
+                            return r
+                        return wrap
+            return k
+        monkeypatch.setattr(ss_mod, "select_kernel", spy_sel)
+
+        with jt.flag_scope(use_cuda=1):
+            assert not jt.flags.no_grad
+            with jt.no_grad():
+                for approx in ("none", "tanh"):
+                    x_c = jt.array(arr)
+                    y_c = jt.nn.gelu_and_mul(x_c, approximate=approx).numpy()
+                    assert y_c[0, 0] == 0.0, f"CUDA {approx} -inf gave {y_c[0, 0]}"
+                    assert np.isposinf(y_c[1, 0]), f"CUDA {approx} +inf gave {y_c[1, 0]}"
+                    assert np.isnan(y_c[2, 0]), f"CUDA {approx} NaN gave {y_c[2, 0]}"
+            assert hits["gelu"] == 2
+
+            sc_tr = jt.array(np.random.RandomState(0).randn(4, 16).astype(np.float32)).start_grad()
+            lens_tr = jt.array(np.array([10, 12, 8, 16], dtype=np.int32)).stop_grad()
+            idx_out = jt.nn.ragged_topk_indices(sc_tr, k=4, lengths=lens_tr, check_bounds=True)
+            assert idx_out.is_stop_grad()
+            assert hits["topk"] == 1
+
+            x_tr = jt.array(np.random.RandomState(1).randn(4, 32).astype(np.float32)).start_grad()
+            q_out, s_out = jt.nn.per_token_group_quant_int8(x_tr, group_size=16)
+            assert q_out.is_stop_grad() and s_out.is_stop_grad()
+            assert hits["quant"] == 1
+
+            for neg_len in (jt.array(np.array([-1, 4, 4, 4], dtype=np.int32)), jt.array(np.array([[-1], [4], [4], [4]], dtype=np.int32))):
+                out_neg = jt.nn.ragged_topk_indices(sc_tr, k=2, lengths=neg_len, check_bounds=True).numpy()
+                np.testing.assert_array_equal(out_neg[0], np.array([-1, -1], dtype=np.int32))

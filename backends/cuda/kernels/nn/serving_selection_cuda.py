@@ -415,7 +415,11 @@ __global__ void gelu_and_mul_kernel(
         const float g = static_cast<float>(x[r * stride + c]);
         const float u = static_cast<float>(x[r * stride + d + c]);
         float act;
-        if (TANH_APPROX) {
+        if (isnan(g)) {
+            act = g;
+        } else if (isinf(g)) {
+            act = (g < 0.0f) ? 0.0f : g;
+        } else if (TANH_APPROX) {
             const float kAlpha = 0.7978845608028654f;  // sqrt(2 / pi)
             const float inner = kAlpha * (g + 0.044715f * g * g * g);
             act = 0.5f * g * (1.0f + tanhf(inner));
@@ -517,10 +521,9 @@ def _ragged_topk_indices_cuda(
     tensors = [scores, lengths] if use_lengths else [scores, starts, ends]
     if not all(isinstance(t, jt.Var) for t in tensors):
         return None
-    if _output_requires_grad(tensors):
-        return None
     if not _same_cuda_device(tensors):
         return None
+    scores = scores.detach()
 
     rows, cols = int(scores.shape[0]), int(scores.shape[1])
     if rows <= 0 or k <= 0:
@@ -682,10 +685,9 @@ def _int8_quant_src():
 def _per_token_group_quant_int8_cuda(x, group_size, *, eps=1e-10):
     if not isinstance(x, jt.Var):
         return None
-    if _output_requires_grad((x,)):
-        return None
     if not _same_cuda_device((x,)):
         return None
+    x = x.detach()
     rows, hidden = int(x.shape[0]), int(x.shape[1])
     if rows <= 0 or hidden <= 0:
         return None

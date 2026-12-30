@@ -90,8 +90,10 @@ def ragged_topk_indices(
     """Select exact Top-``k`` column indices per row over ragged prefixes or intervals.
 
     Specify either ``lengths`` (1-D ``[batch]`` with ``next_n``, or 2-D ``[batch, next_n]``)
-    for prefix intervals ``[0, length)``, OR both ``starts`` and ``ends`` (1-D ``[rows]``)
-    for arbitrary intervals ``[start, end)``.
+    for prefix intervals ``[0, max(length, 0))`` (negative lengths explicitly represent
+    empty rows even when ``check_bounds=True``), OR both ``starts`` and ``ends`` (1-D
+    ``[rows]``) for arbitrary intervals ``[start, end)`` (where ``check_bounds=True``
+    validates ``0 <= start <= end <= cols``).
 
     Rows with effective length ``<= k`` return ``[0, 1, ..., length - 1]`` (or
     ``[start, ..., end - 1]`` if ``relative_indices=False``) padded with ``pad_value``
@@ -407,7 +409,7 @@ def _exact_gelu_f32_stable(gate_f32, jt):
     main_mask = (g >= -6.5).stop_grad()
     g_main = jt.where(main_mask, g, zero)
     val_main = 0.5 * g_main * (1.0 + jt.erf(g_main * _INV_SQRT2))
-    tail_mask = (jt.logical_not(main_mask) & (g > -37.0)).stop_grad()
+    tail_mask = (jt.logical_not(main_mask) & (g > -39.0)).stop_grad()
     g_tail = jt.where(tail_mask, g, jt.full_like(g, -6.5).stop_grad())
     inv_g2 = 1.0 / (g_tail * g_tail)
     asym = 1.0 + inv_g2 * (-1.0 + inv_g2 * (3.0 + inv_g2 * (-15.0 + inv_g2 * 105.0)))
@@ -449,7 +451,12 @@ def gelu_and_mul(x, approximate="none"):
         if approximate == "none":
             act = _exact_gelu_f32_stable(gate, jt)
         else:
-            act = jt.nn.gelu(gate, approximate=approximate)
+            zero = jt.zeros_like(gate).stop_grad()
+            is_fin = jt.isfinite(gate).stop_grad()
+            g_fin = jt.where(is_fin, gate, zero)
+            act_fin = jt.nn.gelu(g_fin, approximate=approximate)
+            act_nonfin = jt.where(gate < zero, zero, gate)
+            act = jt.where(is_fin, act_fin, act_nonfin)
         out = (act * up).cast(x.dtype)
         return out if needs_grad else out.stop_grad()
 
