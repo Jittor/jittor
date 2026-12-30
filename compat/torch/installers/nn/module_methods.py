@@ -56,6 +56,8 @@ _ORIG_MODULE_NAMED_BUFFERS = nn.Module.named_buffers
 _ORIG_MODULE_NAMED_MODULES = nn.Module.named_modules
 _ORIG_MODULE_LOAD_STATE_DICT = nn.Module.load_state_dict
 _ORIG_MODULE_LOAD_FROM_STATE_DICT = nn.Module._load_from_state_dict
+_ORIG_MODULE_REGISTER_BUFFER = nn.Module.register_buffer
+_ORIG_MODULE_ADD_MODULE = nn.Module.add_module
 _ORIG_MODULE_PARAMETERS = nn.Module.parameters
 _ORIG_MODULE_PARAMETER_MAP = nn.Module.__dict__["_parameters"].fget
 _ORIG_MODULE_GETATTR = nn.Module.__getattr__
@@ -2006,6 +2008,19 @@ def _register_parameter(self, name, param):
     # a torch-authored class otherwise only registers by that wrapper, and
     # the value handed here need not have gone through it (vLLM builds its
     # typed ModelWeightParameter through its own metaclass __call__).
+    if not self.__dict__.get("_native_parameter_construction", False):
+        if not isinstance(name, str):
+            raise TypeError(
+                f"parameter name should be a string. Got {type(name).__name__}"
+            )
+        if "." in name:
+            raise KeyError('parameter name can\'t contain "."')
+        if name == "":
+            raise KeyError('parameter name can\'t be empty string ""')
+        if (hasattr(self, name)
+                and name not in self.__dict__.get("_parameter_names", ())
+                and name not in self._parameters):
+            raise KeyError(f"attribute '{name}' already exists")
     if param is not None and not isinstance(param, jt.Var):
         raise TypeError("registered parameter must be a tensor or None")
     self.__dict__.setdefault("_parameter_names", set()).add(name)
@@ -2013,6 +2028,52 @@ def _register_parameter(self, name, param):
     self.__dict__.setdefault("_buffer_names", set()).discard(name)
     self.__dict__.setdefault("_non_persistent_buffer_names", set()).discard(name)
     object.__setattr__(self, name, param)
+
+
+def _register_buffer(self, name, tensor=None, persistent=True, **kwargs):
+    """Torch's ``register_buffer`` with PyTorch name/collision validation."""
+    if tensor is None and "value" in kwargs:
+        tensor = kwargs.pop("value")
+    if kwargs:
+        unexpected = next(iter(kwargs))
+        raise TypeError(
+            "register_buffer() got an unexpected keyword argument '%s'" % unexpected
+        )
+    if not self.__dict__.get("_native_parameter_construction", False):
+        if not isinstance(name, str):
+            raise TypeError(
+                f"buffer name should be a string. Got {type(name).__name__}"
+            )
+        if "." in name:
+            raise KeyError('buffer name can\'t contain "."')
+        if name == "":
+            raise KeyError('buffer name can\'t be empty string ""')
+        if (hasattr(self, name)
+                and name not in self.__dict__.get("_buffer_names", ())
+                and name not in self._buffers):
+            raise KeyError(f"attribute '{name}' already exists")
+        if tensor is not None and not isinstance(tensor, jt.Var):
+            raise TypeError(
+                f"cannot assign '{type(tensor).__name__}' object to buffer "
+                f"'{name}' (torch Tensor or None required)"
+            )
+    return _ORIG_MODULE_REGISTER_BUFFER(self, name, tensor, persistent=persistent)
+
+
+def _add_module(self, name, module):
+    """Torch's ``add_module`` with PyTorch name/type/collision validation."""
+    if not isinstance(module, jt.Module) and module is not None:
+        raise TypeError(f"{type(module).__name__} is not a Module subclass")
+    if not isinstance(name, str):
+        raise TypeError(f"module name should be a string. Got {type(name).__name__}")
+    if not self.__dict__.get("_native_parameter_construction", False):
+        if hasattr(self, name) and name not in self._modules:
+            raise KeyError(f"attribute '{name}' already exists")
+        if "." in name:
+            raise KeyError(f'module name can\'t contain ".", got: {name}')
+        if name == "":
+            raise KeyError('module name can\'t be empty string ""')
+    return _ORIG_MODULE_ADD_MODULE(self, name, module)
 
 
 def _module_type(self, dst_type=None):
@@ -2526,13 +2587,15 @@ def _install_module_methods(nn, registry=None):
         M.get_buffer = _get_buffer
     if not hasattr(M, "register_parameter"):
         M.register_parameter = _register_parameter
+    M.register_buffer = _register_buffer
+    M.add_module = _add_module
     if not hasattr(M, "type"):
         M.type = _module_type
     if not isinstance(M.__dict__.get("_non_persistent_buffers_set"), property):
         M._non_persistent_buffers_set = property(_nonpersist_set)
 
     register_api_bindings(M, 'torch.nn.Module',
-        ('__setattr__', 'buffers', 'cpu', 'cuda', 'double', 'eval', 'execute', 'float', 'forward', 'get_buffer', 'get_execution_pipelining', 'get_parameter', 'get_submodule', 'half', 'load_state_dict', 'named_buffers', 'named_modules', 'named_parameters', 'npu', 'parameters', 'register_parameter', 'set_execution_pipelining', 'set_submodule', 'to', 'to_empty', 'train', 'type', 'zero_grad') + tuple(()),
+        ('__setattr__', 'add_module', 'buffers', 'cpu', 'cuda', 'double', 'eval', 'execute', 'float', 'forward', 'get_buffer', 'get_execution_pipelining', 'get_parameter', 'get_submodule', 'half', 'load_state_dict', 'named_buffers', 'named_modules', 'named_parameters', 'npu', 'parameters', 'register_buffer', 'register_parameter', 'set_execution_pipelining', 'set_submodule', 'to', 'to_empty', 'train', 'type', 'zero_grad') + tuple(()),
         Fidelity.APPROXIMATE, 'Module state and parameter management over native holders; Torch lazy iterator, meta, and layout semantics are approximate')
     register_api_bindings(M, 'torch.nn.Module', ('extra_repr',),
         Fidelity.EXACT, 'Torch Module default extra_repr is empty; explicit subclass overrides retain normal MRO precedence')
