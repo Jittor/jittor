@@ -1,5 +1,6 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
 #include "core/var_slices.h"
+#include "mem/allocator/foreign_allocator.h"
 #include "ops/binary_op.h"
 #include "ops/unary_op.h"
 #include "ops/reduce_op.h"
@@ -5757,7 +5758,14 @@ PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj
     VarPtr fresh_x;
     {
         FastEagerCudaScope scope(src_dev, true);
-        if (!x_pending_zero) {
+        if (!scope.try_entry.owns) {
+            // Contended executor acquisition releases the GIL; decline the
+            // eager shortcut conservatively instead of revalidating every check.
+            Py_RETURN_NONE;
+        }
+        if (!x_pending_zero
+                && (x->share_src
+                    || live_foreign_allocations.load(std::memory_order_acquire) > 0)) {
             vector<Var*> targets{x};
             if (!saved_storage_readers(targets).empty()) Py_RETURN_NONE;
         }

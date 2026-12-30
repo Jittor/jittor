@@ -405,8 +405,120 @@ class TestR3SortingSelectionCuda:
         with pytest.raises(RuntimeError):
             jt.core.ops.fast_order(x, 5, False, 1, False)
 
-        # P1-4: native jt.sort(..., stable=True) preserves int32 index dtype across widths 2048 & 2049
-        for w in (16, 2048, 2049):
+        # P1-4: native jt.sort(..., stable=True) preserves int32 index dtype across widths 2048, 2049, 8192, 8193
+        for w in (16, 2048, 2049, 8192, 8193):
             xs = jt.array(np.arange(w, dtype=np.float32))
             _, idx_st = jt.sort(xs, dim=-1, stable=True)
             assert str(idx_st.dtype) == "int32", f"expected int32 at width={w}, got {idx_st.dtype}"
+
+
+@pytest.mark.cuda
+def test_fast_order_width_up_to_8192_and_k64_select():
+    if not jt.has_cuda:
+        pytest.skip("CUDA required")
+    from jittor._runtime.dispatch import backend_op
+    order_op = backend_op("order")
+    rng = np.random.default_rng(2026)
+
+    with jt.flag_scope(use_cuda=1):
+        for dt_name in ("float32", "float16", "bfloat16"):
+            for w in (2049, 4096, 4097, 8192):
+                arr = rng.standard_normal((5, w)).astype(np.float32)
+                arr[1, :64] = 0.0
+                arr[1, 1:64:2] = -0.0
+                arr[2, :] = np.round(arr[2, :] * 3.0) / 3.0
+                arr[3, 0] = np.inf
+                arr[3, -1] = -np.inf
+                arr[4, 0] = np.nan
+                arr[4, w // 2] = np.nan
+                x = jt.array(arr).cast(dt_name)
+                jt.sync([x])
+                ref_f = x.float32().numpy()
+
+                with jt.no_grad():
+                    # sort & argsort (direct exec)
+                    for desc in (False, True):
+                        sv, si = order_op(x, 0, desc, 3, False)
+                        assert sv.is_finished and si.is_finished
+                        _, ai = order_op(x, 0, desc, 4, False)
+                        assert ai.is_finished
+                        sv_np = sv.float32().numpy()
+                        si_np = si.numpy()
+                        ai_np = ai.numpy()
+                        np.testing.assert_array_equal(si_np, ai_np)
+                        for r in range(4):
+                            np.testing.assert_array_equal(sv_np[r], ref_f[r, si_np[r]])
+                            np.testing.assert_array_equal(np.sort(si_np[r]), np.arange(w))
+                            if desc:
+                                assert np.all(sv_np[r, :-1] >= sv_np[r, 1:])
+                            else:
+                                assert np.all(sv_np[r, :-1] <= sv_np[r, 1:])
+                        if desc:
+                            assert np.isnan(sv_np[4, 0]) and np.isnan(sv_np[4, 1]) and not np.isnan(sv_np[4, 2])
+                        else:
+                            assert np.isnan(sv_np[4, -1]) and np.isnan(sv_np[4, -2]) and not np.isnan(sv_np[4, -3])
+
+                    # topk across k <= 32, 33..64 (fast histogram select), and > 64 (CUB BlockRadixSort)
+                    for k in (1, 32, 33, 49, 64, 65, 128):
+                        for largest in (True, False):
+                            tv, ti = order_op(x, k, largest, 0, False)
+                            assert tv.is_finished and ti.is_finished
+                            tv_np = tv.float32().numpy()
+                            ti_np = ti.numpy()
+                            for r in range(4):
+                                np.testing.assert_array_equal(tv_np[r], ref_f[r, ti_np[r]])
+                                assert len(np.unique(ti_np[r])) == k
+                                exp = np.sort(ref_f[r])[::-1][:k] if largest else np.sort(ref_f[r])[:k]
+                                np.testing.assert_array_equal(tv_np[r], exp)
+                                for j in range(k - 1):
+                                    if tv_np[r, j] == tv_np[r, j + 1]:
+                                        assert ti_np[r, j] < ti_np[r, j + 1]
+                            if largest:
+                                assert np.isnan(tv_np[4, 0]) and (k == 1 or np.isnan(tv_np[4, 1]))
+                                if k >= 2:
+                                    np.testing.assert_array_equal(ti_np[4, :2], np.array([0, w // 2], dtype=np.int64))
+                            else:
+                                assert not np.any(np.isnan(tv_np[4]))
+
+                    # Signed-zero & cutoff-tie exact index stability at k=64
+                    tie_row = np.full((1, w), -1.0, dtype=np.float32)
+                    tie_row[0, 10:110] = 0.0
+                    tie_row[0, 11:110:2] = -0.0
+                    tie_x = jt.array(tie_row).cast(dt_name)
+                    jt.sync([tie_x])
+                    _, tie_i = order_op(tie_x, 64, True, 0, False)
+                    np.testing.assert_array_equal(tie_i.numpy()[0], np.arange(10, 74, dtype=np.int64))
+
+                    # kthvalue & median
+                    for kv in (1, w // 2, w):
+                        v, i = order_op(x[:4], kv, False, 1, False)
+                        v_np = v.float32().numpy()
+                        i_np = i.numpy()
+                        for r in range(4):
+                            exp = np.sort(ref_f[r])[kv - 1]
+                            assert v_np[r] == exp and ref_f[r, i_np[r]] == exp
+                    mv, _ = order_op(x, 0, False, 2, False)
+                    assert np.isnan(mv.float32().numpy()[4])
+
+        # Autograd backward for width=8192 verified against exact scatter reference
+        xg_np = rng.standard_normal((2, 8192)).astype(np.float32)
+        xg = jt.array(xg_np)
+        sv, si = jt.sort(xg, dim=-1)
+        tv, ti = jt.topk(xg, 64, dim=-1)
+        w_s = rng.standard_normal((2, 64)).astype(np.float32)
+        w_t = rng.standard_normal((2, 64)).astype(np.float32)
+        loss = (sv[:, :64] * jt.array(w_s)).sum() + (tv * jt.array(w_t)).sum()
+        gx = jt.grad(loss, xg).numpy()
+        ref_gx = np.zeros_like(xg_np)
+        si_np = si.numpy()
+        ti_np = ti.numpy()
+        for r in range(2):
+            np.add.at(ref_gx[r], si_np[r, :64], w_s[r])
+            np.add.at(ref_gx[r], ti_np[r], w_t[r])
+        np.testing.assert_allclose(gx, ref_gx, rtol=1e-5, atol=1e-5)
+
+        # Native jt.sort boundary dtype check at 8192 (fast_order -> int64) vs 8193 (argsort -> int32)
+        _, i8192 = jt.sort(jt.array(np.arange(8192, dtype=np.float32)), dim=-1)
+        _, i8193 = jt.sort(jt.array(np.arange(8193, dtype=np.float32)), dim=-1)
+        assert str(i8192.dtype) == "int64"
+        assert str(i8193.dtype) == "int32"
