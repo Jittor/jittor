@@ -461,7 +461,9 @@ register_fidelity(
     "torch.tensordot",
     tensordot,
     Fidelity.APPROXIMATE,
-    _NATIVE_OWNER_FIDELITY_DETAIL,
+    "Torch frontend contraction with a native Jittor path for general axes. "
+    "Keeps the result on the operand device and supports out= subject to "
+    "dtype, device and autograd checks. Sparse layouts are unsupported.",
 )
 register_fidelity(
     "torch.einsum",

@@ -868,7 +868,15 @@ Allocator* acl_allocator(int device, BackendMemoryKind kind) {
 }
 
 void memory_info(int device, size_t& free, size_t& total) {
-    on_device(device, [&] { check_acl(aclrtGetMemInfo(ACL_DDR_MEM, &free, &total), "aclrtGetMemInfo"); });
+    on_device(device, [&] {
+        size_t f = 0, t = 0;
+        aclError err = aclrtGetMemInfo(ACL_HBM_MEM, &f, &t);
+        if (err != ACL_SUCCESS || t == 0) {
+            check_acl(aclrtGetMemInfo(ACL_DDR_MEM, &f, &t), "aclrtGetMemInfo");
+        }
+        free = f;
+        total = t;
+    });
 }
 
 // ACL documents these as process-wide runtime options. Nothing is shadowed

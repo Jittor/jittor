@@ -335,10 +335,6 @@ _VARIANCE_FIDELITY_DETAIL = (
     "layout, and named-dimension semantics are not implemented"
 )
 
-from .reductions import _correction_to_unbiased
-
-from .reductions import _multidim_var
-
 from .reductions import var
 
 from .reductions import std
@@ -2192,7 +2188,6 @@ from .shape_api import (
     _index_add_inplace,
     _scatter_inplace,
     _scatter_add_inplace,
-    _looks_like_dtype,
     _norm_reduce_kw,
     _torch_reshape,
     _torch_permute,

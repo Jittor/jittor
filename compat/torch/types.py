@@ -320,8 +320,6 @@ class device:
     def __eq__(self, other):
         if isinstance(other, device):
             return self.type == other.type and self.index == other.index
-        if isinstance(other, str):
-            return str(self) == other or self.type == other
         return NotImplemented
 
     def __hash__(self):

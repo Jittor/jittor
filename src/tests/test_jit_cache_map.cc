@@ -6,9 +6,34 @@
 // ***************************************************************
 #include "core/fused_op.h"
 #include "core/op.h"
+#include "utils/cache_index.h"
 #include "utils/jit_cache_map.h"
 
 namespace jittor {
+
+JIT_TEST(jit_cache_key_segments) {
+    // Include an unaligned start, all tail lengths, binary bytes and a
+    // chain of variable-length records like the plan and kernel tables.
+    constexpr uint64_t plan_seed = 0x84222325cbf29ce4ULL;
+    constexpr uint64_t fused_seed = 0x9e3779b97f4a7c15ULL;
+    unsigned char input[33];
+    for (size_t i = 0; i < sizeof(input); ++i) input[i] = (i * 67) % 256;
+    auto plan = plan_seed, fused = fused_seed;
+    for (size_t n = 0; n < sizeof(input); ++n) {
+        const auto* data = reinterpret_cast<const char*>(input + 1);
+        ASSERTop(jit_cache_map<int>::hash_bytes(data, n), ==,
+                 mix_jit_key_bytes(plan_seed, data, n));
+        plan = mix_jit_key_bytes(plan, data, n);
+        fused = mix_jit_key_bytes(fused, data, n);
+    }
+    ASSERTop(mix_jit_key_bytes(plan_seed, nullptr, 0), ==, 0x1489ab319dab0833ULL);
+    // The original implementation reads whole words in native byte order.
+    uint16_t one = 1;
+    if (*reinterpret_cast<const unsigned char*>(&one) == 1) {
+        ASSERTop(plan, ==, 0x902de34d196bf4cdULL);
+        ASSERTop(fused, ==, 0x8ddb0dff7ddabd92ULL);
+    }
+}
 
 static string short_key(int i) { return string("k") + S(i); }
 
@@ -264,6 +289,76 @@ JIT_TEST(jit_cache_map_destroys_retired_values_unlocked) {
         ASSERT(ktable.find_copy("fresh", got));
         ASSERT(got && got->id == 2);
     }
+}
+
+JIT_TEST(cache_index_wraparound_and_shared_hash) {
+    cache_index::Table table;
+    auto lookup = [&](uint64_t hash, int32_t idx) {
+        return cache_index::find(table, hash, [idx](int32_t i) { return i == idx; });
+    };
+    ASSERTop(lookup(7, 0), ==, cache_index::kEmpty);
+    table.resize(8);
+    // The cluster starts at the final bucket. Slot zero holds a key at its
+    // ideal position. Deletion must pass over it and shift the colliding keys.
+    cache_index::insert(table, 7, 0);
+    cache_index::insert(table, 0, 1);
+    cache_index::insert(table, 15, 2);
+    cache_index::insert(table, 7, 3);
+    ASSERTop(lookup(7, 3), ==, 3);
+    ASSERTop(lookup(7, 2), ==, cache_index::kEmpty);
+    cache_index::erase(table, 7, 0);
+    ASSERTop(lookup(7, 0), ==, cache_index::kEmpty);
+    ASSERTop(lookup(0, 1), ==, 1);
+    ASSERTop(lookup(15, 2), ==, 2);
+    cache_index::relocate(table, 7, 3, 0);
+    ASSERTop(lookup(7, 0), ==, 0);
+    ASSERTop(lookup(7, 3), ==, cache_index::kEmpty);
+    cache_index::erase(table, 15, 2);
+    cache_index::erase(table, 0, 1);
+    ASSERTop(lookup(7, 0), ==, 0);
+    cache_index::erase(table, 7, 0);
+    for (const auto& slot : table) {
+        ASSERTop(slot.idx, ==, cache_index::kEmpty);
+        ASSERTop(slot.hash, ==, uint64_t(0));
+    }
+}
+
+JIT_TEST(cache_index_link_repair_after_compaction) {
+    struct Link { int32_t prev = -1, next = -1; };
+    vector<Link> nodes(4);
+    cache_index::Recency order;
+    for (int i = 0; i < 4; ++i) order.push_front(nodes, i);
+    order.touch(nodes, 2);
+    order.touch(nodes, 2);
+    // 2 -> 3 -> 1 -> 0. Move the interior record into the evicted tail.
+    auto drop = [&] {
+        int32_t victim = order.tail;
+        order.unlink(nodes, victim);
+        if (static_cast<size_t>(victim) != nodes.size() - 1) {
+            nodes[victim] = nodes.back();
+            order.link(nodes, victim);
+        }
+        nodes.pop_back();
+    };
+    drop();
+    ASSERTop(order.head, ==, 2);
+    ASSERTop(order.tail, ==, 1);
+    ASSERTop(nodes[2].next, ==, 0);
+    ASSERTop(nodes[0].prev, ==, 2);
+    ASSERTop(nodes[0].next, ==, 1);
+    ASSERTop(nodes[1].prev, ==, 0);
+    drop();  // The head moves from index 2 to 1.
+    ASSERTop(order.head, ==, 1);
+    ASSERTop(order.tail, ==, 0);
+    ASSERTop(nodes[0].prev, ==, 1);
+    drop();
+    ASSERTop(order.head, ==, 0);
+    ASSERTop(order.tail, ==, 0);
+    ASSERTop(nodes[0].prev, ==, -1);
+    ASSERTop(nodes[0].next, ==, -1);
+    drop();
+    ASSERTop(order.head, ==, -1);
+    ASSERTop(order.tail, ==, -1);
 }
 
 } // jittor

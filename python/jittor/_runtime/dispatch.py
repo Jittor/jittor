@@ -4,7 +4,8 @@ Registration has no bootstrap or driver side effects. Selection examines all
 tensor arguments without materializing them; selected implementations and
 capability predicates propagate their errors without trying another backend.
 """
-from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.dtypes import dtype_name as canonical_dtype_name
+from jittor._core.dtypes import _var_dtype_descriptor
 from jittor._core.dtypes import is_dtype as _is_dtype
 
 from contextlib import contextmanager
@@ -90,48 +91,18 @@ def _candidates(op, backend):
     return entries
 
 
-#: Canonical dtype names by the raw name `dtype_name` reads. That function is
-#: a pure function of that one string, and it rebuilds its alias table from a
-#: literal on every call; this runs once per tensor of every dispatched
-#: operator, and a native NanoString reaches the `str()` arm every time.
-_DTYPE_NAMES: Dict[str, str] = {}
-
-
-def canonical_dtype_name(dtype):
-    """`dtype_name(dtype)`, memoised on the raw name it would have read."""
-    raw = getattr(dtype, "name", None)
-    if raw.__class__ is not str:
-        raw = getattr(dtype, "__name__", None)
-        if raw.__class__ is not str:
-            raw = str(dtype)
-    name = _DTYPE_NAMES.get(raw)
-    if name is None:
-        name = _jittor_dtype_name(dtype)
-        _DTYPE_NAMES[raw] = name
-    return name
-
-
 def _dtype_names(tensors):
-    """Canonical dtype names of Vars, without a call per tensor.
-
-    A Var's dtype is always a native ``NanoString``, which carries neither
-    ``name`` nor ``__name__``; ``canonical_dtype_name`` therefore reaches
-    ``str()`` for every one of them after two failed attribute lookups. The
-    memo is the same one, so an unusual spelling still resolves through
-    ``dtype_name`` exactly once.
-    """
+    """Read native names directly, including when a frontend wraps Var.dtype."""
     if _VAR_TYPE is None:
         _bind_core()
-    native_dtype = _NATIVE_DTYPE
+    descriptor = _NATIVE_DTYPE
+    if descriptor is None:
+        # A stand-in core may provide only instance metadata.
+        return tuple(canonical_dtype_name(value.dtype) for value in tensors)
+    # Native descriptors return NanoStrings with canonical C++ names.
     names = []
     for value in tensors:
-        dtype = value.dtype if native_dtype is None else native_dtype.__get__(value, None)
-        raw = str(dtype)
-        name = _DTYPE_NAMES.get(raw)
-        if name is None:
-            name = _jittor_dtype_name(dtype)
-            _DTYPE_NAMES[raw] = name
-        names.append(name)
+        names.append(repr(descriptor.__get__(value)))
     return tuple(names)
 
 
@@ -200,7 +171,7 @@ def _bind_core():
     core = native.core
     _VAR_TYPE = core.Var
     _DISPATCH_CONTEXT_NATIVE = core.dispatch_context
-    _NATIVE_DTYPE = core.Var.__dict__.get("dtype")
+    _NATIVE_DTYPE = _var_dtype_descriptor(core.Var)
 
 
 #: `supports` predicates the native selector may evaluate itself, by the rule
@@ -366,7 +337,7 @@ def register_kernel(op, backend, implementation, *, dtypes=None,
     if dtypes is not None:
         if isinstance(dtypes, str):
             raise TypeError("kernel dtypes must be a collection of dtype names")
-        dtypes = frozenset(_jittor_dtype_name(value) if _is_dtype(value) else value
+        dtypes = frozenset(canonical_dtype_name(value) if _is_dtype(value) else value
                            for value in dtypes)
         if any(not isinstance(dtype, str) for dtype in dtypes):
             raise TypeError("kernel dtypes must contain dtype names")

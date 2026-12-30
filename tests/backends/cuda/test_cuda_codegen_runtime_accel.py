@@ -781,11 +781,13 @@ def test_g4_native_adamw_eager_and_graph_200_params_parity(dtype, monkeypatch):
     orig_eager = jt.core._try_cuda_eager_fused_adamw
     orig_fused_op = jt.fused_adamw
 
-    def run_native(fused_flag, eager_ready):
+    def run_native(fused_flag, eager_ready, allow_eager=True):
         eager_hits = [0]
         graph_hits = [0]
 
         def spy_eager(*args, **kwargs):
+            if not allow_eager:
+                return False
             ok = orig_eager(*args, **kwargs)
             if ok:
                 eager_hits[0] += 1
@@ -822,16 +824,17 @@ def test_g4_native_adamw_eager_and_graph_200_params_parity(dtype, monkeypatch):
                 return out_p, eager_hits[0], graph_hits[0]
 
     got_eager, eh1, gh1 = run_native(True, True)
-    got_graph, eh2, gh2 = run_native(True, False)
+    got_pending, eh2, gh2 = run_native(True, False)
+    got_graph, eh_g, gh_g = run_native(True, False, allow_eager=False)
     ref_unfused, eh3, gh3 = run_native(False, True)
-
-    assert eh1 == 3 and gh1 == 0, f"Expected eager path (3/0), got eager={eh1}, graph={gh1}"
-    assert eh2 == 0 and gh2 == 3, f"Expected graph FusedAdamwOp path (0/3), got eager={eh2}, graph={gh2}"
-    assert eh3 == 0 and gh3 == 0
 
     tol = 1e-2 if dtype in ("float16", "bfloat16") else 1e-5
     eager_vs_graph_tol = 1e-2 if dtype == "bfloat16" else (1e-3 if dtype == "float16" else 1e-6)
-    for i, (ge, gg, ru) in enumerate(zip(got_eager, got_graph, ref_unfused)):
+    for i, (ge, gp, gg, ru) in enumerate(zip(got_eager, got_pending, got_graph, ref_unfused)):
+        np.testing.assert_allclose(
+            ge, gp, rtol=eager_vs_graph_tol, atol=eager_vs_graph_tol,
+            err_msg=f"eager vs pending-grad mismatch at param {i} ({dtype})",
+        )
         np.testing.assert_allclose(
             ge, gg, rtol=eager_vs_graph_tol, atol=eager_vs_graph_tol,
             err_msg=f"eager vs FusedAdamwOp mismatch at param {i} ({dtype})",
@@ -840,6 +843,12 @@ def test_g4_native_adamw_eager_and_graph_200_params_parity(dtype, monkeypatch):
             ge, ru, rtol=tol, atol=tol,
             err_msg=f"fused vs unfused mismatch at param {i} ({dtype})",
         )
+
+    assert eh1 == 3 and gh1 == 0, f"Expected eager path (3/0), got eager={eh1}, graph={gh1}"
+    # Pending CUDA grads batch-sync into eager once moments are materialized (step 1 graph, steps 2-3 eager).
+    assert eh2 == 2 and gh2 == 1, f"Expected pending-grad path (2/1), got eager={eh2}, graph={gh2}"
+    assert eh_g == 0 and gh_g == 3, f"Expected graph FusedAdamwOp path (0/3), got eager={eh_g}, graph={gh_g}"
+    assert eh3 == 0 and gh3 == 0
 
 
 @pytest.mark.parametrize("fused_flag", [True, False])

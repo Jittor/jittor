@@ -285,12 +285,23 @@ class TestRandomOp(unittest.TestCase):
                 self.assertGreaterEqual(last, 0.0)
                 self.assertEqual(last, 0.0)
 
-    def test_linspace_single_step_is_the_start(self):
-        for start in (0.0, 3.5):
+    def _check_linspace_single_step(self):
+        for start in (0, 1, 0.0, 3.5):
             with self.subTest(start=start):
-                got = jt.linspace(start, 9.0, 1).numpy()
+                var = jt.linspace(start, 9, 1)
+                self.assertEqual(str(var.dtype), "float32")
+                got = var.numpy()
                 self.assertEqual(tuple(got.shape), (1,))
-                self.assertEqual(got[0], got.dtype.type(start))
+                self.assertEqual(got.dtype, np.float32)
+                self.assertEqual(got[0], np.float32(start))
+
+    def test_linspace_single_step_is_the_start(self):
+        self._check_linspace_single_step()
+
+    @unittest.skipIf(not _test_capability.check_accelerator('cuda', backend=jt).enabled, "Cuda not found")
+    @jt.flag_scope(use_cuda=1)
+    def test_linspace_single_step_is_the_start_cuda(self):
+        self._check_linspace_single_step()
 
 
 if __name__ == "__main__":
