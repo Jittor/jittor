@@ -91,10 +91,34 @@ int64 do_graph_check() {
     }
     for (uint i=0; i<queue.size(); i++) {
         auto* node = queue[i];
-        for (auto* i : node->inputs()) {
-            if (visited.count(i)) continue;
-            visited[i] = 0;
-            queue.push_back(i);
+        for (auto* in : node->inputs()) {
+            if (visited.count(in)) continue;
+            visited[in] = 0;
+            queue.push_back(in);
+        }
+        // Account for intentionally retained output tuples of reachable
+        // multi-output producers carrying a stopped _needed_by_backward
+        // auxiliary output (e.g., saved preactivations): either the auxiliary
+        // sibling (when forward holds y) or the primary sibling (when only lazy
+        // gradients retain the producer via the auxiliary) stays attached by
+        // design. Include all attached output Vars so strict graph checks
+        // validate their liveness instead of flagging them as dangling nodes.
+        if (!node->is_var() && node->outputs().size() > 1) {
+            bool has_saved_aux = false;
+            for (auto* out : node->outputs()) {
+                if (out->is_var() && out->is_stop_grad()
+                        && out->var()->flag(VarFlags::_needed_by_backward)) {
+                    has_saved_aux = true;
+                    break;
+                }
+            }
+            if (has_saved_aux) {
+                for (auto* out : node->outputs()) {
+                    if (!out->is_var() || visited.count(out)) continue;
+                    visited[out] = 0;
+                    queue.push_back(out);
+                }
+            }
         }
     }
     LOGvv << "Check all var size" << queue.size();

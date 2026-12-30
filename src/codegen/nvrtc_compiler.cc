@@ -705,6 +705,11 @@ static std::string emit_cast(const std::string& expr, NvrtcDType src, NvrtcDType
     if (dst == NvrtcDType::F16) return "_jt_f32_to_f16((float)(" + fval + "))";
     if (dst == NvrtcDType::BF16) return "_jt_f32_to_bf16((float)(" + fval + "))";
     if (dst == NvrtcDType::BOOL) return "(unsigned char)((" + fval + ") != 0)";
+    if (dst == NvrtcDType::U8 &&
+            (src == NvrtcDType::F32 || src == NvrtcDType::F64 ||
+             src == NvrtcDType::F16 || src == NvrtcDType::BF16)) {
+        return "((unsigned char)((long long)(" + fval + ")))";
+    }
     return "((" + std::string(storage_ctype(dst)) + ")(" + fval + "))";
 }
 
@@ -733,6 +738,7 @@ static std::string emit_from_float(const std::string& expr, NvrtcDType dst) {
     if (dst == NvrtcDType::F16) return "_jt_f32_to_f16(" + expr + ")";
     if (dst == NvrtcDType::BF16) return "_jt_f32_to_bf16(" + expr + ")";
     if (dst == NvrtcDType::BOOL) return "(unsigned char)((" + expr + ") != 0.0f)";
+    if (dst == NvrtcDType::U8) return "((unsigned char)((long long)(" + expr + ")))";
     return "((" + std::string(storage_ctype(dst)) + ")(" + expr + "))";
 }
 

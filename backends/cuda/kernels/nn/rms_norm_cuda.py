@@ -50,6 +50,16 @@ def _autocast_allows_fast_path(x, gamma=None, residual=None):
     return True
 
 
+_FP32_MAX = 3.4028234663852886e38
+
+
+def _valid_weight_offset(weight_offset):
+    if isinstance(weight_offset, bool) or not isinstance(weight_offset, (int, float)):
+        return False
+    value = float(weight_offset)
+    return math.isfinite(value) and abs(value) <= _FP32_MAX
+
+
 def _rms_norm_contract(x, gamma, epsilon, residual=None):
     if not isinstance(x, jt.Var) or not isinstance(gamma, jt.Var):
         return None
@@ -93,7 +103,8 @@ _RMS_NORM_SUBWARP_2B = r"""
             const in1_type* __restrict__ gamma,
             out0_type* __restrict__ y,
             long long rows,
-            float eps) {
+            float eps,
+            float w_off = 0.0f) {
         if (sizeof(in0_type) == 2 && sizeof(out0_type) == 2 && %(vec2_n)d > 0) {
             constexpr int kGroup = %(vec2_group)d;
             constexpr int kVecN = %(vec2_n)d;
@@ -129,7 +140,9 @@ _RMS_NORM_SUBWARP_2B = r"""
                         float normalized = static_cast<float>(vp[k]) * inv;
                         if (%(round_before_weight)d)
                             normalized = static_cast<float>(out0_type(normalized));
-                        op[k] = out0_type(normalized * static_cast<float>(gp[k]));
+                        float scale = static_cast<float>(gp[k]);
+                        if (%(has_weight_offset)d) scale += w_off;
+                        op[k] = out0_type(normalized * scale);
                     }
                 } else {
                     int d = lane * 8;
@@ -138,7 +151,9 @@ _RMS_NORM_SUBWARP_2B = r"""
                         float normalized = static_cast<float>(vp[k]) * inv;
                         if (%(round_before_weight)d)
                             normalized = static_cast<float>(out0_type(normalized));
-                        op[k] = out0_type(normalized * static_cast<float>(gamma[d + k]));
+                        float scale = static_cast<float>(gamma[d + k]);
+                        if (%(has_weight_offset)d) scale += w_off;
+                        op[k] = out0_type(normalized * scale);
                     }
                 }
                 uint4* y8 = reinterpret_cast<uint4*>(y + row * %(hidden_size)dLL);
@@ -159,7 +174,8 @@ _RMS_NORM_SOURCE = r"""
             const in0_type* __restrict__ x,
             const in1_type* __restrict__ gamma,
             out0_type* __restrict__ y,
-            float eps) {
+            float eps,
+            float w_off = 0.0f) {
         if (sizeof(in0_type) == 2 && sizeof(out0_type) == 2 && %(vec2_n)d > 0) {
             constexpr int kVecN = %(vec2_n)d;
             constexpr int kThreads = %(vec2_threads)d;
@@ -232,7 +248,9 @@ _RMS_NORM_SOURCE = r"""
                                 float normalized = static_cast<float>(vp[k]) * inv;
                                 if (%(round_before_weight)d)
                                     normalized = static_cast<float>(out0_type(normalized));
-                                op[k] = out0_type(normalized * static_cast<float>(gp[k]));
+                                float scale = static_cast<float>(gp[k]);
+                                if (%(has_weight_offset)d) scale += w_off;
+                                op[k] = out0_type(normalized * scale);
                             }
                         } else {
                             int d = v * 8;
@@ -241,7 +259,9 @@ _RMS_NORM_SOURCE = r"""
                                 float normalized = static_cast<float>(vp[k]) * inv;
                                 if (%(round_before_weight)d)
                                     normalized = static_cast<float>(out0_type(normalized));
-                                op[k] = out0_type(normalized * static_cast<float>(gamma[d + k]));
+                                float scale = static_cast<float>(gamma[d + k]);
+                                if (%(has_weight_offset)d) scale += w_off;
+                                op[k] = out0_type(normalized * scale);
                             }
                         }
                         y8[v] = outraw;
@@ -261,7 +281,9 @@ _RMS_NORM_SOURCE = r"""
                             float normalized = static_cast<float>(vp[k]) * inv;
                             if (%(round_before_weight)d)
                                 normalized = static_cast<float>(out0_type(normalized));
-                            op[k] = out0_type(normalized * static_cast<float>(gp[k]));
+                            float scale = static_cast<float>(gp[k]);
+                            if (%(has_weight_offset)d) scale += w_off;
+                            op[k] = out0_type(normalized * scale);
                         }
                     } else {
                         int d = v * 8;
@@ -270,7 +292,9 @@ _RMS_NORM_SOURCE = r"""
                             float normalized = static_cast<float>(vp[k]) * inv;
                             if (%(round_before_weight)d)
                                 normalized = static_cast<float>(out0_type(normalized));
-                            op[k] = out0_type(normalized * static_cast<float>(gamma[d + k]));
+                            float scale = static_cast<float>(gamma[d + k]);
+                            if (%(has_weight_offset)d) scale += w_off;
+                            op[k] = out0_type(normalized * scale);
                         }
                     }
                     y8[v] = outraw;
@@ -283,7 +307,8 @@ _RMS_NORM_SOURCE = r"""
             const in1_type* __restrict__ gamma,
             out0_type* __restrict__ y,
             long long rows,
-            float eps) {
+            float eps,
+            float w_off = 0.0f) {
         if (sizeof(in0_type) == 4 && sizeof(out0_type) == 4 && %(vec4_n)d > 0) {
             constexpr int kGroup = %(vec4_group)d;
             constexpr int kVecN = %(vec4_n)d;
@@ -314,6 +339,12 @@ _RMS_NORM_SOURCE = r"""
                         static_cast<float>(gamma[d + 2]),
                         static_cast<float>(gamma[d + 3]));
                 }
+                if (%(has_weight_offset)d) {
+                    gv.x += w_off;
+                    gv.y += w_off;
+                    gv.z += w_off;
+                    gv.w += w_off;
+                }
                 float4 outv;
                 outv.x = (val.x * inv) * gv.x;
                 outv.y = (val.y * inv) * gv.y;
@@ -328,7 +359,8 @@ _RMS_NORM_SOURCE = r"""
             const in0_type* __restrict__ x,
             const in1_type* __restrict__ gamma,
             out0_type* __restrict__ y,
-            float eps) {
+            float eps,
+            float w_off = 0.0f) {
         if (sizeof(in0_type) == 4 && sizeof(out0_type) == 4 && %(vec4_n)d > 0) {
             constexpr int kVecN = %(vec4_n)d;
             constexpr int kThreads = %(vec4_threads)d;
@@ -391,6 +423,12 @@ _RMS_NORM_SOURCE = r"""
                                 static_cast<float>(gamma[d + 2]),
                                 static_cast<float>(gamma[d + 3]));
                         }
+                        if (%(has_weight_offset)d) {
+                            gv.x += w_off;
+                            gv.y += w_off;
+                            gv.z += w_off;
+                            gv.w += w_off;
+                        }
                         float4 outv;
                         outv.x = (val.x * inv) * gv.x;
                         outv.y = (val.y * inv) * gv.y;
@@ -413,6 +451,12 @@ _RMS_NORM_SOURCE = r"""
                             static_cast<float>(gamma[d + 2]),
                             static_cast<float>(gamma[d + 3]));
                     }
+                    if (%(has_weight_offset)d) {
+                        gv.x += w_off;
+                        gv.y += w_off;
+                        gv.z += w_off;
+                        gv.w += w_off;
+                    }
                     float4 outv;
                     outv.x = (val.x * inv) * gv.x;
                     outv.y = (val.y * inv) * gv.y;
@@ -427,7 +471,8 @@ _RMS_NORM_SOURCE = r"""
             const in0_type* __restrict__ x,
             const in1_type* __restrict__ gamma,
             out0_type* __restrict__ y,
-            float eps) {
+            float eps,
+            float w_off = 0.0f) {
         long long row = blockIdx.x;
         long long row_offset = row * %(hidden_size)dLL;
         int tid = threadIdx.x;
@@ -490,6 +535,12 @@ _RMS_NORM_SOURCE = r"""
                                 static_cast<float>(gamma[d + 2]),
                                 static_cast<float>(gamma[d + 3]));
                         }
+                        if (%(has_weight_offset)d) {
+                            gv.x += w_off;
+                            gv.y += w_off;
+                            gv.z += w_off;
+                            gv.w += w_off;
+                        }
                         float4 outv;
                         outv.x = (val.x * inv) * gv.x;
                         outv.y = (val.y * inv) * gv.y;
@@ -511,6 +562,12 @@ _RMS_NORM_SOURCE = r"""
                             static_cast<float>(gamma[d + 1]),
                             static_cast<float>(gamma[d + 2]),
                             static_cast<float>(gamma[d + 3]));
+                    }
+                    if (%(has_weight_offset)d) {
+                        gv.x += w_off;
+                        gv.y += w_off;
+                        gv.z += w_off;
+                        gv.w += w_off;
                     }
                     float4 outv;
                     outv.x = (val.x * inv) * gv.x;
@@ -587,7 +644,9 @@ _RMS_NORM_SOURCE = r"""
                                 float normalized = static_cast<float>(vp[k]) * inv;
                                 if (%(round_before_weight)d)
                                     normalized = static_cast<float>(out0_type(normalized));
-                                op[k] = out0_type(normalized * static_cast<float>(gp[k]));
+                                float scale = static_cast<float>(gp[k]);
+                                if (%(has_weight_offset)d) scale += w_off;
+                                op[k] = out0_type(normalized * scale);
                             }
                         } else {
                             int d = v * 8;
@@ -596,7 +655,9 @@ _RMS_NORM_SOURCE = r"""
                                 float normalized = static_cast<float>(vp[k]) * inv;
                                 if (%(round_before_weight)d)
                                     normalized = static_cast<float>(out0_type(normalized));
-                                op[k] = out0_type(normalized * static_cast<float>(gamma[d + k]));
+                                float scale = static_cast<float>(gamma[d + k]);
+                                if (%(has_weight_offset)d) scale += w_off;
+                                op[k] = out0_type(normalized * scale);
                             }
                         }
                         y8[v] = outraw;
@@ -616,7 +677,9 @@ _RMS_NORM_SOURCE = r"""
                             float normalized = static_cast<float>(vp[k]) * inv;
                             if (%(round_before_weight)d)
                                 normalized = static_cast<float>(out0_type(normalized));
-                            op[k] = out0_type(normalized * static_cast<float>(gp[k]));
+                            float scale = static_cast<float>(gp[k]);
+                            if (%(has_weight_offset)d) scale += w_off;
+                            op[k] = out0_type(normalized * scale);
                         }
                     } else {
                         int d = v * 8;
@@ -625,7 +688,9 @@ _RMS_NORM_SOURCE = r"""
                             float normalized = static_cast<float>(vp[k]) * inv;
                             if (%(round_before_weight)d)
                                 normalized = static_cast<float>(out0_type(normalized));
-                            op[k] = out0_type(normalized * static_cast<float>(gamma[d + k]));
+                            float scale = static_cast<float>(gamma[d + k]);
+                            if (%(has_weight_offset)d) scale += w_off;
+                            op[k] = out0_type(normalized * scale);
                         }
                     }
                     y8[v] = outraw;
@@ -672,7 +737,9 @@ _RMS_NORM_SOURCE = r"""
                     float normalized = cache[i] * inv;
                     if (%(round_before_weight)d)
                         normalized = static_cast<float>(out0_type(normalized));
-                    y[row_offset + dim] = out0_type(normalized * static_cast<float>(gamma[dim]));
+                    float scale = static_cast<float>(gamma[dim]);
+                    if (%(has_weight_offset)d) scale += w_off;
+                    y[row_offset + dim] = out0_type(normalized * scale);
                 }
             }
         } else {
@@ -681,32 +748,35 @@ _RMS_NORM_SOURCE = r"""
                 float normalized = static_cast<float>(x[index]) * inv;
                 if (%(round_before_weight)d)
                     normalized = static_cast<float>(out0_type(normalized));
-                y[index] = out0_type(normalized * static_cast<float>(gamma[dim]));
+                float scale = static_cast<float>(gamma[dim]);
+                if (%(has_weight_offset)d) scale += w_off;
+                y[index] = out0_type(normalized * scale);
             }
         }
     }
     float eps = static_cast<float>(data["eps"]);
+    %(weight_offset_init)s
     long long rows = in0->num / %(hidden_size)d;
     if (sizeof(in0_type) == 2 && sizeof(out0_type) == 2 && %(vec2_n)d > 0
             && ((((size_t)in0_p | (size_t)out0_p) & 15u) == 0)) {
         if (%(vec2_subwarp)d) {
             constexpr int kRowsPerBlock = 128 / %(vec2_group)d;
             rms_norm_subwarp_2b<<<(unsigned)((rows + kRowsPerBlock - 1) / kRowsPerBlock), 128>>>(
-                in0_p, in1_p, out0_p, rows, eps);
+                in0_p, in1_p, out0_p, rows, eps, w_off);
         } else {
-            rms_norm_vec2b<<<(unsigned)rows, %(vec2_threads)d>>>(in0_p, in1_p, out0_p, eps);
+            rms_norm_vec2b<<<(unsigned)rows, %(vec2_threads)d>>>(in0_p, in1_p, out0_p, eps, w_off);
         }
     } else if (sizeof(in0_type) == 4 && sizeof(out0_type) == 4 && %(vec4_n)d > 0
             && ((((size_t)in0_p | (size_t)out0_p) & 15u) == 0)) {
         if (%(vec4_subwarp)d) {
             constexpr int kRowsPerBlock = 128 / %(vec4_group)d;
             rms_norm_subwarp_4b<<<(unsigned)((rows + kRowsPerBlock - 1) / kRowsPerBlock), 128>>>(
-                in0_p, in1_p, out0_p, rows, eps);
+                in0_p, in1_p, out0_p, rows, eps, w_off);
         } else {
-            rms_norm_vec4b<<<(unsigned)rows, %(vec4_threads)d>>>(in0_p, in1_p, out0_p, eps);
+            rms_norm_vec4b<<<(unsigned)rows, %(vec4_threads)d>>>(in0_p, in1_p, out0_p, eps, w_off);
         }
     } else {
-        rms_norm<<<(unsigned)rows, %(launch_threads)d>>>(in0_p, in1_p, out0_p, eps);
+        rms_norm<<<(unsigned)rows, %(launch_threads)d>>>(in0_p, in1_p, out0_p, eps, w_off);
     }
     CHECK(0 == cudaGetLastError());
     """
@@ -725,7 +795,8 @@ def _vec_launch_params(hidden_size, elem_per_vec):
 
 @lru_cache(maxsize=256)
 def _format_rms_norm_source(template, hidden_size, threads, warps,
-                            round_before_weight, subwarp_load=None):
+                            round_before_weight, subwarp_load=None,
+                            has_weight_offset=False):
     # Cap block size at 512 threads so SM89 (1536 threads/SM) runs 3 blocks/SM
     # at 100% occupancy instead of 1 block/SM (66.7%) with 1024 threads.
     launch_threads = min(threads, 512)
@@ -736,6 +807,11 @@ def _format_rms_norm_source(template, hidden_size, threads, warps,
             f"                const uint4* x8 = reinterpret_cast<const uint4*>(x + row * {hidden_size}LL);\n"
             "                raw = x8[lane];"
         )
+    has_off = int(bool(has_weight_offset))
+    weight_offset_init = (
+        'const float w_off = static_cast<float>(data["weight_offset"]);'
+        if has_off else "constexpr float w_off = 0.0f;"
+    )
     return template % {
         "subwarp_load": subwarp_load,
         "hidden_size": hidden_size,
@@ -754,10 +830,13 @@ def _format_rms_norm_source(template, hidden_size, threads, warps,
         "vec4_threads": vec4_threads,
         "vec4_warps": vec4_warps,
         "round_before_weight": int(round_before_weight),
+        "has_weight_offset": has_off,
+        "weight_offset_init": weight_offset_init,
     }
 
 
-def _rms_norm_source(hidden_size, threads, warps, epsilon_value=None, round_before_weight=True):
+def _rms_norm_source(hidden_size, threads, warps, epsilon_value=None,
+                     round_before_weight=True, has_weight_offset=False):
     """The CUDA source of the kernel below for one contract.
 
     Also what the native module call (`src/bindings/pyjt/py_module_call.cc`)
@@ -767,7 +846,8 @@ def _rms_norm_source(hidden_size, threads, warps, epsilon_value=None, round_befo
     compiled kernel.
     """
     return _format_rms_norm_source(
-        _RMS_NORM_SOURCE, hidden_size, threads, warps, round_before_weight)
+        _RMS_NORM_SOURCE, hidden_size, threads, warps, round_before_weight,
+        has_weight_offset=has_weight_offset)
 
 
 @native_rule("rms_norm_inference")
@@ -831,7 +911,7 @@ def _rms_norm_cuda(x, gamma, epsilon=1e-6):
 
 
 _WARP_RMS_NORM_4096 = r"""
-    __global__ static void warp_rms_norm_4096(@ARGS_DEF, float eps) {
+    __global__ static void warp_rms_norm_4096(@ARGS_DEF, float eps%(w_off_param)s) {
         @PRECALC
         constexpr int width = 4096;
         const int row = blockIdx.x * blockDim.y + threadIdx.y;
@@ -863,21 +943,26 @@ _WARP_RMS_NORM_4096 = r"""
         }
     }
     float eps = static_cast<float>(data["eps"]);
-    warp_rms_norm_4096<<<(in0_shape0 + 7) / 8, dim3(32, 8)>>>(@ARGS, eps);
+    %(w_off_init)s
+    warp_rms_norm_4096<<<(in0_shape0 + 7) / 8, dim3(32, 8)>>>(@ARGS, eps%(w_off_arg)s);
     CHECK(0 == cudaGetLastError());
     """
 
 
 @lru_cache(maxsize=32)
-def _warp_rms_norm_source(residual=False, weight_offset=0.0):
+def _warp_rms_norm_source(residual=False, has_weight_offset=False):
     def load(column):
         x = f"float(@in0(row, {column}))"
         return f"__fadd_rn({x}, float(@in1(row, {column})))" if residual else x
 
+    has_off = bool(has_weight_offset)
     weight = "float(in2_p[column])" if residual else "in1_p[column]"
-    if weight_offset:
-        weight = f"__fadd_rn({weight}, static_cast<float>({weight_offset!r}))"
+    if has_off:
+        weight = f"__fadd_rn({weight}, w_off)"
     return _WARP_RMS_NORM_4096 % {
+        "w_off_param": ", float w_off" if has_off else "",
+        "w_off_init": 'float w_off = static_cast<float>(data["weight_offset"]);' if has_off else "",
+        "w_off_arg": ", w_off" if has_off else "",
         "load_reduction": load("column + item"),
         "load_output": load("column"),
         "weight": weight,
@@ -1580,18 +1665,32 @@ def _rms_norm_view_cuda(x, gamma, epsilon):
     return None
 
 
-@optional_kernel("nn.rms_norm.single_round.inference", "cuda", supports=_rms_norm_supported)
-def _rms_norm_single_round_cuda(x, gamma, epsilon=1e-6):
+def _rms_norm_single_round_supported(x, gamma, epsilon=1e-6, weight_offset=0.0):
+    return _valid_weight_offset(weight_offset) and _rms_norm_contract(x, gamma, epsilon) is not None
+
+
+@optional_kernel("nn.rms_norm.single_round.inference", "cuda",
+                 supports=_rms_norm_single_round_supported)
+def _rms_norm_single_round_cuda(x, gamma, epsilon=1e-6, weight_offset=0.0):
     if not isinstance(x, jt.Var) or not isinstance(gamma, jt.Var):
         return None
-    if _is_wide_bfloat16_row(x) and _jittor_dtype_name(gamma.dtype) == "float32":
-        source = _warp_rms_norm_source()
+    if not _valid_weight_offset(weight_offset):
+        return None
+    offset_value = float(weight_offset)
+    if (_is_wide_bfloat16_row(x) and _jittor_dtype_name(gamma.dtype) == "float32"
+            and _rms_norm_contract(x, gamma, epsilon) is not None):
+        has_off = bool(offset_value)
+        source = _warp_rms_norm_source(residual=False, has_weight_offset=has_off)
+        code_data = {"eps": float(epsilon)}
+        if has_off:
+            code_data["weight_offset"] = offset_value
         return _stop_grad_outputs(
             jt.code(x.shape, x.dtype, [x, gamma], cuda_src=source,
-                    data={"eps": float(epsilon)}, backend="cuda"))
+                    data=code_data, backend="cuda"))
     hidden = int(x.shape[-1])
     dtype = _jittor_dtype_name(x.dtype)
-    if (0 < hidden <= 512 and hidden % 8 == 0 and dtype in ("bfloat16", "float16")
+    if (not offset_value
+            and 0 < hidden <= 512 and hidden % 8 == 0 and dtype in ("bfloat16", "float16")
             and gamma._storage_is_contiguous()
             and dispatch_context(x, gamma).backend == "cuda"):
         layout = _resolve_dense_view_layout(x, allow_packed=True)
@@ -1605,7 +1704,8 @@ def _rms_norm_single_round_cuda(x, gamma, epsilon=1e-6):
             if out is not None:
                 return _tag_rms_norm_src(out, base, strides, offset, gamma, epsilon)
             return None
-    return _rms_norm_cuda_code(x, gamma, epsilon, round_before_weight=False)
+    return _rms_norm_cuda_code(
+        x, gamma, epsilon, round_before_weight=False, weight_offset=offset_value)
 
 
 def _physical_row_order(x):
@@ -1624,28 +1724,39 @@ def _physical_row_order(x):
     return matrix, inverse
 
 
-def _rms_norm_cuda_code(x, gamma, epsilon, *, round_before_weight):
+def _rms_norm_cuda_code(x, gamma, epsilon, *, round_before_weight, weight_offset=0.0):
+    if not _valid_weight_offset(weight_offset):
+        return None
     contract = _rms_norm_contract(x, gamma, epsilon)
     if contract is None:
         return None
     hidden_size, threads, warps, epsilon_value = contract
+    offset_value = float(weight_offset)
+    has_offset = bool(offset_value)
     layout = None
     if not x._storage_is_contiguous() and dispatch_context(x, gamma).backend == "cuda":
         layout = _physical_row_order(x)
     matrix = x if layout is None else layout[0]
     # The residual/sandwich matcher in py_module_call.cc consumes the
     # _jt_rms_norm_rbw tag on a pending, aligned half-precision CodeOp.
-    allow_residual = (jt.flags.no_grad and hidden_size % 8 == 0
+    allow_residual = (not has_offset and jt.flags.no_grad and hidden_size % 8 == 0
                       and _jittor_dtype_name(x.dtype) in ("float16", "bfloat16")
                       and matrix._storage_is_contiguous() and gamma._storage_is_contiguous())
-    if not round_before_weight and not allow_residual:
+    if not round_before_weight and not allow_residual and not has_offset:
         normalized = _BACKEND_RMS_NORM(matrix, gamma, epsilon_value, False)
         if normalized is not None:
             return normalized if layout is None else normalized._storage_permute(layout[1])
-    cuda_src = _rms_norm_source(hidden_size, threads, warps, epsilon_value, round_before_weight)
+    cuda_src = _rms_norm_source(
+        hidden_size, threads, warps, epsilon_value, round_before_weight,
+        has_weight_offset=has_offset)
+    code_data = {"eps": epsilon_value}
+    if has_offset:
+        code_data["weight_offset"] = offset_value
+    else:
+        code_data["_jt_rms_norm_rbw"] = 1.0 if round_before_weight else 0.0
     normalized = _stop_grad_outputs(
         jt.code(matrix.shape, matrix.dtype, [matrix, gamma], cuda_src=cuda_src,
-                data={"eps": epsilon_value, "_jt_rms_norm_rbw": 1.0 if round_before_weight else 0.0}))
+                data=code_data))
     return normalized if layout is None else normalized._storage_permute(layout[1])
 
 
@@ -2061,53 +2172,74 @@ def _rms_norm_weightless_cuda(x, epsilon=1e-6):
     )
 
 
-def _add_rms_norm_supported(x, residual, gamma, epsilon=1e-6):
-    return _rms_norm_contract(x, gamma, epsilon, residual=residual) is not None
+def _add_rms_norm_supported(x, residual, gamma, epsilon=1e-6, weight_offset=0.0):
+    return (
+        _valid_weight_offset(weight_offset)
+        and _rms_norm_contract(x, gamma, epsilon, residual=residual) is not None
+    )
 
 
 @optional_kernel("nn.add_rms_norm.inference", ("cuda", "rocm_legacy", "corex_legacy"),
                  supports=_add_rms_norm_supported)
-def _fused_add_rms_norm_cuda(x, residual, gamma, epsilon=1e-6):
+def _fused_add_rms_norm_cuda(x, residual, gamma, epsilon=1e-6, weight_offset=0.0):
     """Inference-only fused residual add and CUDA RMSNorm."""
-    return _fused_add_rms_norm_cuda_code(x, residual, gamma, epsilon, round_before_weight=True)
+    return _fused_add_rms_norm_cuda_code(
+        x, residual, gamma, epsilon, round_before_weight=True,
+        weight_offset=float(weight_offset))
 
 
 @optional_kernel("nn.add_rms_norm.single_round.inference", "cuda",
                  supports=_add_rms_norm_supported)
-def _fused_add_rms_norm_single_round_cuda(x, residual, gamma, epsilon=1e-6):
-    return _fused_add_rms_norm_cuda_code(x, residual, gamma, epsilon, round_before_weight=False)
+def _fused_add_rms_norm_single_round_cuda(x, residual, gamma, epsilon=1e-6, weight_offset=0.0):
+    return _fused_add_rms_norm_cuda_code(
+        x, residual, gamma, epsilon, round_before_weight=False,
+        weight_offset=float(weight_offset))
 
 
 def _fp32_residual_supported(x, residual, gamma, epsilon=1e-6, weight_offset=0.0):
-    return math.isfinite(weight_offset) and _add_rms_norm_supported(x, residual, gamma, epsilon)
+    return _add_rms_norm_supported(x, residual, gamma, epsilon, weight_offset)
 
 
 @optional_kernel("nn.add_rms_norm.fp32_residual.inference", "cuda",
                  supports=_fp32_residual_supported)
 def _fused_add_rms_norm_fp32_residual_cuda(x, residual, gamma, epsilon=1e-6, weight_offset=0.0):
-    if _is_wide_bfloat16_row(x):
-        source = _warp_rms_norm_source(residual=True, weight_offset=float(weight_offset))
+    if not _valid_weight_offset(weight_offset):
+        return None
+    offset_value = float(weight_offset)
+    if (_is_wide_bfloat16_row(x)
+            and _rms_norm_contract(x, gamma, epsilon, residual=residual) is not None):
+        has_off = bool(offset_value)
+        source = _warp_rms_norm_source(residual=True, has_weight_offset=has_off)
+        code_data = {"eps": float(epsilon)}
+        if has_off:
+            code_data["weight_offset"] = offset_value
         return _stop_grad_outputs(jt.code(
             [x.shape, x.shape], [x.dtype, x.dtype], [x, residual, gamma],
-            cuda_src=source, data={"eps": float(epsilon)}, backend="cuda"))
+            cuda_src=source, data=code_data, backend="cuda"))
     return _fused_add_rms_norm_cuda_code(
         x, residual, gamma, epsilon, round_before_weight=False,
-        fp32_residual=True, weight_offset=weight_offset)
+        fp32_residual=True, weight_offset=offset_value)
 
 
 def _fused_add_rms_norm_cuda_code(x, residual, gamma, epsilon, *,
                                   round_before_weight, fp32_residual=False, weight_offset=0.0):
+    if not _valid_weight_offset(weight_offset):
+        return None
     contract = _rms_norm_contract(x, gamma, epsilon, residual=residual)
     if contract is None:
         return None
     hidden_size, threads, warps, epsilon_value = contract
     x_dtype = _jittor_dtype_name(x.dtype)
+    offset_value = float(weight_offset)
     cuda_src = _add_rms_norm_source(
-        hidden_size, threads, x_dtype, round_before_weight, fp32_residual, weight_offset)
+        hidden_size, threads, x_dtype, round_before_weight, fp32_residual, offset_value)
+    code_data = {"eps": epsilon_value}
+    if offset_value:
+        code_data["weight_offset"] = offset_value
     return _stop_grad_outputs(jt.code(
         [x.shape, x.shape], [x.dtype, x.dtype], [x, residual, gamma],
         cuda_src=cuda_src,
-        data={"eps": epsilon_value},
+        data=code_data,
     ))
 
 
@@ -2127,6 +2259,11 @@ def _add_rms_norm_source(hidden_size, threads, x_dtype, round_before_weight=True
     scale_load = "float rscale = static_cast<float>(res_scale[0]);" if has_residual_scale else ""
     scale_apply_2b = "tv = out1_type(static_cast<float>(tv) * rscale);" if has_residual_scale else ""
     scale_apply_scalar = "value = static_cast<float>(out1_type(value * rscale));" if has_residual_scale else ""
+    has_off = int(bool(weight_offset))
+    weight_offset_init = (
+        'const float w_off = static_cast<float>(data["weight_offset"]);'
+        if has_off else "constexpr float w_off = 0.0f;"
+    )
     return cached_source(r"""
     __device__ __forceinline__ float warp_sum(float value) {
         for (int offset = 16; offset > 0; offset >>= 1)
@@ -2150,7 +2287,7 @@ def _add_rms_norm_source(hidden_size, threads, x_dtype, round_before_weight=True
     __global__ __launch_bounds__(%(launch_threads)d) static void fused_add_rms_norm(
             const in0_type* __restrict__ x, const in1_type* __restrict__ residual,
             const in2_type* __restrict__ gamma, out0_type* __restrict__ y,
-            out1_type* __restrict__ residual_out, float eps%(scale_param)s) {
+            out1_type* __restrict__ residual_out, float eps, float w_off%(scale_param)s) {
         %(scale_load)s
         long long row = blockIdx.x;
         long long row_offset = row * %(hidden_size)dLL;
@@ -2225,10 +2362,10 @@ def _add_rms_norm_source(hidden_size, threads, x_dtype, round_before_weight=True
                                 static_cast<float>(gamma[d + 3]));
                         }
                         if (%(has_weight_offset)d) {
-                            gv.x += %(weight_offset)sf;
-                            gv.y += %(weight_offset)sf;
-                            gv.z += %(weight_offset)sf;
-                            gv.w += %(weight_offset)sf;
+                            gv.x += w_off;
+                            gv.y += w_off;
+                            gv.z += w_off;
+                            gv.w += w_off;
                         }
                         float4 outv;
                         outv.x = (tv.x * inv) * gv.x;
@@ -2253,10 +2390,10 @@ def _add_rms_norm_source(hidden_size, threads, x_dtype, round_before_weight=True
                             static_cast<float>(gamma[d + 3]));
                     }
                     if (%(has_weight_offset)d) {
-                        gv.x += %(weight_offset)sf;
-                        gv.y += %(weight_offset)sf;
-                        gv.z += %(weight_offset)sf;
-                        gv.w += %(weight_offset)sf;
+                        gv.x += w_off;
+                        gv.y += w_off;
+                        gv.z += w_off;
+                        gv.w += w_off;
                     }
                     float4 outv;
                     outv.x = (tv.x * inv) * gv.x;
@@ -2354,7 +2491,7 @@ def _add_rms_norm_source(hidden_size, threads, x_dtype, round_before_weight=True
                                 if (%(round_before_weight)d)
                                     normalized = static_cast<float>(out0_type(normalized));
                                 float scale = static_cast<float>(gp[k]);
-                                if (%(has_weight_offset)d) scale += %(weight_offset)sf;
+                                if (%(has_weight_offset)d) scale += w_off;
                                 op[k] = out0_type(normalized * scale);
                             }
                         } else {
@@ -2365,7 +2502,7 @@ def _add_rms_norm_source(hidden_size, threads, x_dtype, round_before_weight=True
                                 if (%(round_before_weight)d)
                                     normalized = static_cast<float>(out0_type(normalized));
                                 float scale = static_cast<float>(gamma[d + k]);
-                                if (%(has_weight_offset)d) scale += %(weight_offset)sf;
+                                if (%(has_weight_offset)d) scale += w_off;
                                 op[k] = out0_type(normalized * scale);
                             }
                         }
@@ -2385,7 +2522,7 @@ def _add_rms_norm_source(hidden_size, threads, x_dtype, round_before_weight=True
                         if (%(round_before_weight)d)
                             normalized = static_cast<float>(out0_type(normalized));
                         float scale = static_cast<float>(gamma[d + k]);
-                        if (%(has_weight_offset)d) scale += %(weight_offset)sf;
+                        if (%(has_weight_offset)d) scale += w_off;
                         op[k] = out0_type(normalized * scale);
                     }
                     y8[v] = outraw;
@@ -2441,7 +2578,7 @@ def _add_rms_norm_source(hidden_size, threads, x_dtype, round_before_weight=True
                     if (%(round_before_weight)d)
                         normalized = static_cast<float>(out0_type(normalized));
                     float scale = static_cast<float>(gamma[dim]);
-                    if (%(has_weight_offset)d) scale += %(weight_offset)sf;
+                    if (%(has_weight_offset)d) scale += w_off;
                     y[row_offset + dim] = out0_type(normalized * scale);
                 }
             }
@@ -2455,15 +2592,16 @@ def _add_rms_norm_source(hidden_size, threads, x_dtype, round_before_weight=True
                 if (%(round_before_weight)d)
                     normalized = static_cast<float>(out0_type(normalized));
                 float scale = static_cast<float>(gamma[dim]);
-                if (%(has_weight_offset)d) scale += %(weight_offset)sf;
+                if (%(has_weight_offset)d) scale += w_off;
                 y[index] = out0_type(normalized * scale);
             }
         }
     }
     float eps = static_cast<float>(data["eps"]);
+    %(weight_offset_init)s
     long long rows = in0->num / %(hidden_size)d;
     fused_add_rms_norm<<<(unsigned)rows, %(launch_threads)d>>>(
-        in0_p, in1_p, in2_p, out0_p, out1_p, eps%(scale_arg)s);
+        in0_p, in1_p, in2_p, out0_p, out1_p, eps, w_off%(scale_arg)s);
     CHECK(0 == cudaGetLastError());
     """, {
         "hidden_size": hidden_size,
@@ -2472,8 +2610,8 @@ def _add_rms_norm_source(hidden_size, threads, x_dtype, round_before_weight=True
         "vec2_n": vec2_n,
         "round_before_weight": int(round_before_weight),
         "fp32_residual": int(fp32_residual),
-        "has_weight_offset": int(bool(weight_offset)),
-        "weight_offset": repr(float(weight_offset)),
+        "has_weight_offset": has_off,
+        "weight_offset_init": weight_offset_init,
         "has_residual_scale": int(bool(has_residual_scale)),
         "scale_param": scale_param,
         "scale_arg": scale_arg,

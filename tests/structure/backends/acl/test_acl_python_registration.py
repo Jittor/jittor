@@ -215,7 +215,8 @@ def test_acl_install_publishes_real_owners_idempotently_without_facade_writes(pr
     # 107: +tensor.cummax, +tensor.cumprod.
     # 109: +nn.rms_norm.weightless.{inference,training}.
     # 110: +conv_transpose3d.
-    assert len(operations) == 110, "ACL kernel count changed; update deliberately"
+    # 108: +linalg.trace.
+    assert len(operations) == 111, "ACL kernel count changed; update deliberately"
     assert len(first) == len(operations)
     assert providers.dispatch.registered_kernel("conv3d", "acl") is providers.neural.conv3d_acl
     assert providers.dispatch.registered_kernel("conv_transpose2d", "acl") is providers.neural.conv_transpose2d_acl

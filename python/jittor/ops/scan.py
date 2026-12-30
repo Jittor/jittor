@@ -219,6 +219,7 @@ def _ensure_scan_bindings():
     global _JT_SCAN, _BACKEND_SCAN, _BACKEND_CUMMINMAX, _SCAN_BOUND
     if not _SCAN_BOUND:
         import jittor as jt
+        from .._core.dtypes import dtype_name
         from .._runtime.dispatch import dispatch_context
         _JT_SCAN = jt
         backend_scan = backend_op("scan")
@@ -229,7 +230,8 @@ def _ensure_scan_bindings():
             # Register the optional reverse scan before FastScanOp::grad
             # looks it up. Keep the shape guard in sync with fast_scan_op.cc.
             if (not cub_loaded and not is_prod and not jt.flags.no_grad
-                    and x.requires_grad and dim == x.ndim - 1 and x.dtype == jt.float32):
+                    and x.requires_grad and dim == x.ndim - 1
+                    and dtype_name(x.dtype) == "float32"):
                 width = x.shape[-1]
                 if (0 < width <= 128 and 8 <= x.numel() // width <= 2**31 - 8
                         and dispatch_context(x).backend == "cuda"):

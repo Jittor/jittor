@@ -7,6 +7,7 @@ from .ops.flashattention_op import fused_attention_gqa_acl, scaled_dot_product_a
 
 KERNELS = (
     ("linalg.vector_norm", normalization.vector_norm_acl),
+    ("linalg.trace", tensor.trace_acl),
     ("clamp", tensor.clamp_acl),
     ("clamp.scalar", tensor._clamp_acl),
     ("math.rsqrt", tensor.rsqrt_acl),

@@ -435,7 +435,7 @@ def sample_gamma(alpha, shape, *, dtype="float32"):
     # Draw a reproducible seed from Jittor's RNG so torch.manual_seed /
     # jt.set_global_seed controls CPU Gamma sampling without touching NumPy's
     # global RNG state.
-    with device_scope_like(alpha_b, prefer_reference=True), jt.flag_scope(amp_reg=0):
+    with device_scope_like(alpha_b, prefer_reference=True), jt.flag_scope(amp_reg=jt.amp_flags.disabled):
         seed_var = jt.random((2,), dtype="float64").stop_grad()
 
     # NumPy implements sampling and the pathwise gradient on the other backends.
