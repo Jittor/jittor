@@ -1595,7 +1595,47 @@ def _align_advanced_index(data, index):
     return index
 
 
+_VALID_INDEX_VAR_DTYPES = frozenset((
+    "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "bool",
+))
+
+
+def _list_has_non_int_index(seq):
+    for item in seq:
+        if isinstance(item, (list, tuple)):
+            if _list_has_non_int_index(item):
+                return True
+        elif isinstance(item, _NativeVar):
+            if _jittor_dtype_name(item.dtype) not in _VALID_INDEX_VAR_DTYPES:
+                return True
+        elif isinstance(item, _owner.np.ndarray):
+            if item.dtype.kind not in ("b", "i", "u"):
+                return True
+        elif isinstance(item, (float, complex, _owner.np.floating, _owner.np.complexfloating)):
+            return True
+    return False
+
+
 def _normalize_getitem_index(data, index, *, scalar_views=False):
+    if isinstance(index, (float, complex, _owner.np.floating, _owner.np.complexfloating)):
+        raise IndexError(
+            f"only integers, slices (`:`), ellipsis (`...`), None and long or byte "
+            f"Variables are valid indices (got {type(index).__name__})"
+        )
+    if isinstance(index, _NativeVar):
+        idx_dt = _jittor_dtype_name(index.dtype)
+        if idx_dt not in _VALID_INDEX_VAR_DTYPES:
+            raise IndexError(
+                "tensors used as indices must be long, int, byte or bool tensors"
+            )
+    if isinstance(index, _owner.np.ndarray) and index.dtype.kind not in ("b", "i", "u"):
+        raise IndexError(
+            "tensors used as indices must be long, int, byte or bool tensors"
+        )
+    if isinstance(index, list) and _list_has_non_int_index(index):
+        raise IndexError(
+            "tensors used as indices must be long, int, byte or bool tensors"
+        )
     if (scalar_views and isinstance(index, _NativeVar) and index.ndim == 0
             and _jittor_dtype_name(index.dtype) in (
                 "int8", "int16", "int32", "int64", "uint16", "uint32", "uint64")):
@@ -2565,20 +2605,55 @@ def _is_cuda(self):
     return not _owner._var_is_cpu_resident(self)
 
 
+def _narrow_int_arg(value, name, *, allow_scalar_tensor=False):
+    import operator as _operator
+    if isinstance(value, (bool, _owner.np.bool_)):
+        raise TypeError(f"narrow(): {name} must be an int, not bool")
+    if isinstance(value, _NativeVar):
+        if not allow_scalar_tensor:
+            raise TypeError(f"narrow(): {name} must be an int, not Tensor")
+        if value.ndim != 0:
+            raise RuntimeError("start must be an 0-dim integral Tensor.")
+        sdt = _jittor_dtype_name(value.dtype)
+        if sdt not in _VALID_INDEX_VAR_DTYPES or sdt == "bool":
+            raise RuntimeError("start must be an 0-dim integral Tensor.")
+        return int(value.item())
+    return _operator.index(value)
+
+
 def _narrow(self, dim, start, length):
-    if (_CUDA_FAST_NARROW is not None
-            and type(dim) is int and type(start) is int and type(length) is int):
-        out = _CUDA_FAST_NARROW(self, dim, start, length)
+    nd = self.ndim
+    if nd == 0:
+        raise RuntimeError("narrow() cannot be applied to a 0-dim tensor.")
+    dim_i = _narrow_int_arg(dim, "dim")
+    if dim_i < -nd or dim_i >= nd:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-nd}, {nd - 1}], but got {dim_i})"
+        )
+    d = dim_i if dim_i >= 0 else dim_i + nd
+    dim_size = int(self.shape[d])
+    start_i = _narrow_int_arg(start, "start", allow_scalar_tensor=True)
+    length_i = _narrow_int_arg(length, "length")
+    if start_i < -dim_size or start_i > dim_size:
+        raise IndexError(
+            f"start out of range (expected to be in range of [{-dim_size}, {dim_size}], but got {start_i})"
+        )
+    if start_i < 0:
+        start_i += dim_size
+    if length_i < 0:
+        raise RuntimeError("narrow(): length must be non-negative.")
+    if start_i + length_i > dim_size:
+        raise RuntimeError(
+            f"start ({start_i}) + length ({length_i}) exceeds dimension size ({dim_size})."
+        )
+    if _CUDA_FAST_NARROW is not None:
+        out = _CUDA_FAST_NARROW(self, d, start_i, length_i)
         if out is not None:
             return out
-    nd = self.ndim
-    d = dim if dim >= 0 else dim + nd
-    if start < 0:
-        start += self.shape[d]
     if nd == 1 and d == 0:
-        return self[slice(start, start + length)]
+        return self[slice(start_i, start_i + length_i)]
     sl = [slice(None)] * nd
-    sl[d] = slice(start, start + length)
+    sl[d] = slice(start_i, start_i + length_i)
     return self[tuple(sl)]
 
 
@@ -3239,8 +3314,133 @@ def _unsqueeze(self, *args, **kwargs):
     return _NativeVar.unsqueeze(self, *args, **kwargs)
 
 
+_AUTOCAST_MATMUL_DTYPES = frozenset(("float16", "bfloat16", "float32"))
+
+
+def _tensor_device_type(t):
+    dev = getattr(t, "device", None)
+    if dev is not None:
+        return getattr(dev, "type", None) or str(dev).split(":")[0]
+    backend = int(getattr(t, "placement_backend", -1))
+    if backend == 0:
+        return "cpu"
+    if backend > 0:
+        return "npu" if getattr(_owner.jt.compiler, "has_acl", 0) else "cuda"
+    return ("npu" if getattr(_owner.jt.compiler, "has_acl", 0) else "cuda") if _owner.jt.flags.use_cuda else "cpu"
+
+
+def _prepare_matmul_operands(*tensors, out=None):
+    """Validate matmul-family operand devices/dtypes and normalize autocast operands."""
+    vars_ = [t for t in tensors if isinstance(t, _NativeVar)]
+    if not vars_:
+        return tensors
+    first = vars_[0]
+    first_dt = _jittor_dtype_name(first.dtype)
+    first_dev = getattr(first, "device", None)
+    for t in vars_[1:]:
+        t_dev = getattr(t, "device", None)
+        if first_dev is not None and t_dev is not None and t_dev != first_dev:
+            raise RuntimeError(
+                f"Expected all tensors to be on the same device, but found at least two devices, "
+                f"{first_dev} and {t_dev}!"
+            )
+    if out is not None:
+        if not isinstance(out, _NativeVar):
+            raise TypeError("out must be a tensor")
+        out_dev = getattr(out, "device", None)
+        if first_dev is not None and out_dev is not None and out_dev != first_dev:
+            raise RuntimeError(
+                f"Expected all tensors to be on the same device, but found at least two devices, "
+                f"{first_dev} and {out_dev}!"
+            )
+        for t in vars_[1:]:
+            dt = _jittor_dtype_name(t.dtype)
+            if dt != first_dt:
+                raise RuntimeError(
+                    f"expected mat1 and mat2 to have the same dtype, but got: {first_dt} != {dt}"
+                )
+        out_dt = _jittor_dtype_name(out.dtype)
+        if out_dt != first_dt:
+            raise RuntimeError(
+                f"Expected out tensor to have dtype {first_dt}, but got {out_dt} instead"
+            )
+        return tensors
+    from ...amp import _autocast_state, autocast_configured_dtype
+    dev_type = _tensor_device_type(first)
+    if (bool(_autocast_state.enabled.get(dev_type, False))
+            and all(_jittor_dtype_name(t.dtype) in _AUTOCAST_MATMUL_DTYPES for t in vars_)):
+        target_dt = autocast_configured_dtype(dev_type)
+        if target_dt in _AUTOCAST_MATMUL_DTYPES:
+            return tuple(
+                t.cast(target_dt) if (isinstance(t, _NativeVar) and _jittor_dtype_name(t.dtype) != target_dt) else t
+                for t in tensors
+            )
+        return tensors
+    for t in vars_[1:]:
+        dt = _jittor_dtype_name(t.dtype)
+        if dt != first_dt:
+            raise RuntimeError(
+                f"expected mat1 and mat2 to have the same dtype, but got: {first_dt} != {dt}"
+            )
+    return tensors
+
+
+def _check_matmul_dtypes(*tensors, out=None):
+    return _prepare_matmul_operands(*tensors, out=out)
+
+
+def _prepare_matmul_native_args(op_key, args, kwargs, out_target, implementation, tensor_type):
+    if kwargs:
+        kwargs = dict(kwargs)
+        out_target = kwargs.pop("out", out_target)
+        kw_order = (
+            ("input", "batch1", "batch2") if op_key == "baddbmm"
+            else ("input", "other") if op_key == "matmul"
+            else ("input", "mat2")
+        )
+        for pos, name in enumerate(kw_order):
+            if name in kwargs:
+                if len(args) > pos:
+                    raise TypeError("%s received %s more than once" % (op_key, name))
+                if len(args) == pos:
+                    args += (kwargs.pop(name),)
+    n_ops = 3 if op_key == "baddbmm" else 2
+    if args:
+        head = _prepare_matmul_operands(*args[:n_ops], out=out_target)
+        args = tuple(head) + args[n_ops:]
+    fast_val = None
+    if out_target is not None:
+        from ...frontend import tensor_frontend
+        like = next((a for a in args if isinstance(a, _NativeVar)), None)
+        with tensor_frontend(tensor_type, like=like, default_placement=False),                 _owner.jt.flag_scope(amp_reg=_owner.jt.amp_flags.disabled):
+            res = implementation(*args, **kwargs)
+            if tuple(out_target.shape) != tuple(res.shape):
+                out_target.assign(res.cast(out_target.dtype))
+            else:
+                out_target.copy_(res)
+            fast_val = out_target
+    elif op_key == "matmul" and not kwargs and len(args) == 2:
+        direct = getattr(implementation, "_frontend_batched_matmul", None)
+        if direct is not None:
+            fast_val = direct(*args, tensor_type)
+    return args, kwargs, out_target, fast_val
+
+
+def _wrap_matmul_fallback(fn):
+    def _checked_matmul(self, other):
+        self, other = _prepare_matmul_operands(self, other)
+        return fn(self, other)
+    _checked_matmul.__name__ = getattr(fn, "__name__", "__matmul__")
+    return _checked_matmul
+
+
+def _torch_squeeze(input, dim=None):
+    return _squeeze(input, dim)
+
+
 def _squeeze(self, dim=None):
-    if dim == 0 and self.ndim > 1 and _owner.jt.flags.no_grad:
+    import operator as _operator
+    if type(dim) is int and dim == 0 and self.ndim > 1 and _owner.jt.flags.no_grad:
         if self.shape[0] != 1:
             return self
         fast = _owner.jt.core._fast_getitem(self, 0)
@@ -3257,10 +3457,25 @@ def _squeeze(self, dim=None):
         return out
     dims = dim if isinstance(dim, (tuple, list)) else (dim,)
     nd = self.ndim
-    # normalize negatives and keep only the dims whose size is 1 (torch
-    # silently ignores the rest). Remove from highest index to lowest so
-    # earlier removals don't shift the indices of later ones.
-    norm = sorted({(d if d >= 0 else d + nd) for d in dims}, reverse=True)
+    lo, hi = (-1, 0) if nd == 0 else (-nd, nd - 1)
+    seen = set()
+    norm_list = []
+    for raw_d in dims:
+        d = _operator.index(raw_d)
+        if d < lo or d > hi:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [{lo}, {hi}], but got {d})"
+            )
+        nd_d = 0 if nd == 0 else (d if d >= 0 else d + nd)
+        if nd_d in seen:
+            raise RuntimeError(f"dim {d} appears multiple times in the list of dims")
+        seen.add(nd_d)
+        norm_list.append(nd_d)
+    if nd == 0:
+        return self
+    # Keep only the dims whose size is 1 (torch silently ignores the rest).
+    # Remove from highest index to lowest so earlier removals don't shift later indices.
+    norm = sorted(norm_list, reverse=True)
     out = self
     for d in norm:
         if 0 <= d < out.ndim and out.shape[d] == 1:
@@ -3272,6 +3487,7 @@ def _squeeze(self, dim=None):
 
 
 def _baddbmm(self, batch1, batch2, *, beta=1, alpha=1):
+    self, batch1, batch2 = _prepare_matmul_operands(self, batch1, batch2)
     res = _owner.jt.matmul(batch1, batch2)
     if alpha != 1:
         res = res * alpha
@@ -3281,6 +3497,7 @@ def _baddbmm(self, batch1, batch2, *, beta=1, alpha=1):
 
 
 def _addmm_method(self, mat1, mat2, *, beta=1, alpha=1):
+    self, mat1, mat2 = _prepare_matmul_operands(self, mat1, mat2)
     res = _owner.jt.matmul(mat1, mat2)
     if alpha != 1:
         res = res * alpha
