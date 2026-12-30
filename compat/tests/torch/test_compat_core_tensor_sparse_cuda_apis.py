@@ -892,9 +892,15 @@ def test_check_sparse_tensor_invariants_context_decorator_and_coo():
         assert sorted_uncoal.is_coalesced() is False
         coal_copy = sorted_uncoal.coalesce()
         coal_copy.values().fill_(7.0)
-        coal_copy.indices().fill_(2)
+        coal_copy.indices().copy_(torch.tensor([[1, 2]], dtype=torch.int64))
         np.testing.assert_allclose(sorted_uncoal.to_dense().numpy(), [1.0, 2.0, 0.0])
-        np.testing.assert_allclose(coal_copy.to_dense().numpy(), [0.0, 0.0, 14.0])
+        np.testing.assert_allclose(coal_copy.to_dense().numpy(), [0.0, 7.0, 7.0])
+        # Corrupting coalesced indices to duplicates must fail invariant revalidation when enabled
+        coal_copy.indices().fill_(2)
+        with pytest.raises(RuntimeError, match="duplicate coordinates"):
+            coal_copy.to_dense()
+        with inv(False):
+            np.testing.assert_allclose(coal_copy.to_dense().numpy(), [0.0, 0.0, 14.0])
 
         single_uncoal = torch.sparse_coo_tensor(
             torch.tensor([[0]], dtype=torch.int64),
@@ -1327,3 +1333,139 @@ def test_cuda_device_string_syntax_validation():
             torch.cuda.get_device_properties(bad)
     assert cuda_api._cuda_device_index("cuda:0") == 0
     assert cuda_api._cuda_device_index("cuda") == torch.cuda.current_device()
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_mixed_width_overlap_guard_both_directions(device):
+    # P1-1 regression: _1d_linear_disjoint must use d_elem vs s_elem in the right direction.
+    from jittor.compat.torch.installers.core import (
+        _1d_linear_disjoint,
+        _strided_spans_proven_disjoint,
+        _strided_spans_proven_disjoint_exact,
+    )
+
+    # Direct solver unit checks in both directions (wide dst vs narrow src, and narrow dst vs wide src).
+    # dst bytes {0,1,2,3, 8,9,10,11}, src bytes {1, 9} -> overlapping!
+    assert _1d_linear_disjoint(0, 8, 2, 4, 1, 8, 2, 1) is False
+    # dst bytes {1, 9}, src bytes {0,1,2,3, 8,9,10,11} -> overlapping!
+    assert _1d_linear_disjoint(1, 8, 2, 1, 0, 8, 2, 4) is False
+    # dst bytes {0,1,2,3, 8,9,10,11}, src bytes {5, 13} -> disjoint!
+    assert _1d_linear_disjoint(0, 8, 2, 4, 5, 8, 2, 1) is True
+    # dst bytes {5, 13}, src bytes {0,1,2,3, 8,9,10,11} -> disjoint!
+    assert _1d_linear_disjoint(5, 8, 2, 1, 0, 8, 2, 4) is True
+
+    # Real tensor reinterpretation via view(torch.uint8) in both directions.
+    raw = torch.arange(16, dtype=torch.uint8, device=device)
+    wide = raw.view(torch.int32)[::2]          # bytes {0..3, 8..11}
+    narrow_hit = raw[1::8]                     # bytes {1, 9}
+    narrow_miss = raw[5::8]                    # bytes {5, 13}
+
+    # Wide dst vs narrow overlapping src must be rejected.
+    with pytest.raises(RuntimeError, match="single memory location"):
+        wide.bitwise_or_(narrow_hit)
+    # Narrow dst vs wide overlapping src must be rejected.
+    with pytest.raises(RuntimeError, match="single memory location"):
+        torch.square(wide, out=narrow_hit)
+    # Disjoint mixed-width views must be allowed in both directions.
+    wide.bitwise_or_(narrow_miss)
+    assert _strided_spans_proven_disjoint_exact(
+        0, (2,), (2,), 4, 5, (2,), (8,), 1, 0, 12, 5, 14
+    ) is True
+    torch.square(narrow_miss, out=wide)
+
+
+def test_sparse_coo_inplace_add_large_shape_lazy_without_dense():
+    # P1-2 regression: sparse COO += and coalesce() must stay lazy without materializing dense.
+    huge_shape = (100_000, 100_000, 4)  # 40B elements (~160 GB if dense!)
+    a = torch.sparse_coo_tensor(
+        torch.tensor([[0, 99_999], [1, 99_998]], dtype=torch.int64),
+        torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], dtype=torch.float32),
+        huge_shape,
+    ).coalesce()
+    b = torch.sparse_coo_tensor(
+        torch.tensor([[99_999, 50_000], [99_998, 50_000]], dtype=torch.int64),
+        torch.tensor([[1.5, 0.5, -1.0, 2.0], [9.0, 8.0, 7.0, 6.0]], dtype=torch.float32),
+        huge_shape,
+    ).coalesce()
+    assert a._dense is None and b._dense is None
+    a += b
+    assert a._dense is None
+    assert tuple(a.shape) == huge_shape
+    assert a.is_coalesced() is True
+    assert a._nnz() == 3
+    np.testing.assert_array_equal(a.indices().numpy(), [[0, 50_000, 99_999], [1, 50_000, 99_998]])
+    np.testing.assert_allclose(
+        a.values().numpy(),
+        [[1.0, 2.0, 3.0, 4.0], [9.0, 8.0, 7.0, 6.0], [6.5, 6.5, 6.0, 10.0]],
+    )
+    # Also test 2-D huge sparse_array path + empty LHS += huge RHS
+    empty_huge = torch.sparse_coo_tensor(
+        torch.empty((2, 0), dtype=torch.int64),
+        torch.empty((0, 4), dtype=torch.float32),
+        huge_shape,
+    ).coalesce()
+    empty_huge += b
+    assert empty_huge._dense is None
+    assert empty_huge._nnz() == 2
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_sparse_coo_and_csr_execution_on_cpu_and_cuda(device):
+    # P2-4 regression: exercise COO/CSR ops on both CPU and CUDA and assert device residency.
+    inv = torch.sparse.check_sparse_tensor_invariants
+    dev_type = "cuda" if device == "cuda" else "cpu"
+    with inv():
+        # Hybrid CSR on target device
+        csr = torch.sparse_csr_tensor(
+            torch.tensor([0, 1, 2], dtype=torch.int64, device=device),
+            torch.tensor([0, 1], dtype=torch.int64, device=device),
+            torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32, device=device),
+            size=(2, 2, 2),
+        )
+        csr_dense = csr.to_dense()
+        assert csr_dense.device.type == dev_type
+        np.testing.assert_allclose(
+            csr_dense.cpu().numpy(),
+            [[[1.0, 2.0], [0.0, 0.0]], [[0.0, 0.0], [3.0, 4.0]]],
+        )
+
+        # Duplicate COO reduction & coalesce on target device
+        dup = torch.sparse_coo_tensor(
+            torch.tensor([[1, 0, 1], [0, 1, 0]], dtype=torch.int64, device=device),
+            torch.tensor([2.5, 1.0, 3.5], dtype=torch.float32, device=device),
+            (2, 2),
+        )
+        coal = dup.coalesce()
+        assert coal.device.type == dev_type
+        assert coal.values().device.type == dev_type
+        assert coal.indices().device.type == dev_type
+        np.testing.assert_allclose(coal.to_dense().cpu().numpy(), [[0.0, 1.0], [6.0, 0.0]])
+
+        # Empty COO on target device
+        empty_coo = torch.sparse_coo_tensor(
+            torch.empty((2, 0), dtype=torch.int64, device=device),
+            torch.empty((0,), dtype=torch.float32, device=device),
+            (2, 3),
+        )
+        empty_dense = empty_coo.to_dense()
+        assert empty_dense.device.type == dev_type
+        np.testing.assert_allclose(empty_dense.cpu().numpy(), np.zeros((2, 3), dtype=np.float32))
+
+        # Mixed-dtype COO += on target device (float32 += int32, keeping float32 on device)
+        lhs = torch.sparse_coo_tensor(
+            torch.tensor([[0, 1]], dtype=torch.int64, device=device),
+            torch.tensor([1.5, 2.5], dtype=torch.float32, device=device),
+            (3,),
+        ).coalesce()
+        rhs = torch.sparse_coo_tensor(
+            torch.tensor([[1, 2]], dtype=torch.int64, device=device),
+            torch.tensor([4, 5], dtype=torch.int32, device=device),
+            (3,),
+        ).coalesce()
+        lhs += rhs
+        assert lhs._dense is None
+        assert lhs.device.type == dev_type
+        assert lhs.dtype == torch.float32
+        out_dense = lhs.to_dense()
+        assert out_dense.device.type == dev_type
+        np.testing.assert_allclose(out_dense.cpu().numpy(), [1.5, 6.5, 5.0])

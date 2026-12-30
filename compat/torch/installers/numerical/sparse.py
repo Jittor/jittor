@@ -457,7 +457,7 @@ class _SparseCOO:
                         self._coo.indices,
                         self._coo.values,
                         tuple(int(s) for s in self._coo.shape),
-                        is_coalesced=False,
+                        is_coalesced=self._coalesced,
                     )
                     self._validated_ver = ver
             return self._coo.to_dense()
@@ -471,7 +471,7 @@ class _SparseCOO:
                         self._raw_indices,
                         self._raw_values,
                         self._raw_size,
-                        is_coalesced=False,
+                        is_coalesced=self._coalesced,
                     )
                     self._validated_ver = ver
             return _coo_pairs_to_dense(
@@ -481,7 +481,11 @@ class _SparseCOO:
 
     @property
     def shape(self):
-        return (self._coo if self._coo is not None else self._dense).shape
+        if self._coo is not None:
+            return self._coo.shape
+        if self._raw_size is not None:
+            return self._raw_size
+        return self._dense.shape
 
     @property
     def ndim(self):
@@ -495,11 +499,23 @@ class _SparseCOO:
 
     @property
     def dtype(self):
-        return (self._coo if self._coo is not None else self._dense).dtype
+        if self._coo is not None:
+            return self._coo.dtype
+        if self._raw_values is not None:
+            return self._raw_values.dtype
+        if self._values is not None:
+            return self._values.dtype
+        return self._dense.dtype
 
     @property
     def device(self):
-        return (self._coo.values if self._coo is not None else self._dense).device
+        if self._coo is not None:
+            return self._coo.values.device
+        if self._raw_values is not None:
+            return self._raw_values.device
+        if self._values is not None:
+            return self._values.device
+        return self._dense.device
 
     def _scalar_coo(self):
         if self._coo is None:
@@ -541,9 +557,8 @@ class _SparseCOO:
         if self._raw_indices is not None and self._raw_values is not None:
             idx, vals = _coalesce_coo_pairs(self._raw_indices, self._raw_values)
             size = self._raw_size if self._raw_size is not None else tuple(int(s) for s in self._dense.shape)
-            dense = _coo_pairs_to_dense(idx, vals, size)
             return _SparseCOO(
-                dense=dense,
+                dense=None,
                 coalesced=True,
                 indices=idx,
                 values=vals,
@@ -605,10 +620,8 @@ class _SparseCOO:
         self_shape = tuple(int(s) for s in self.shape)
         other_shape = tuple(int(s) for s in other.shape) if isinstance(other, _SparseCOO) else None
         self_dt = _jittor_dtype_name(self.dtype)
-        other_dense = _as_dense(other)
-        other_dt = _jittor_dtype_name(other_dense.dtype) if hasattr(other_dense, "dtype") else self_dt
+        other_dt = _jittor_dtype_name(other.dtype) if hasattr(other, "dtype") else self_dt
         _check_sparse_inplace_dtype(self_dt, other_dt)
-        self_dense = self.to_dense()
         if (self_pairs is not None
                 and other_pairs is not None
                 and self_shape == other_shape):
@@ -631,7 +644,7 @@ class _SparseCOO:
                         )
                     o_idx_copy = o_idx.clone()
                     o_cast = o_vals.cast(self_dt).clone()
-                    self._dense = _coo_pairs_to_dense(o_idx_copy, o_cast, self_shape)
+                    self._dense = None
                     self._coo = None
                     self._coalesced = bool(other._coalesced)
                     self._indices = o_idx_copy if other._coalesced else None
@@ -639,10 +652,11 @@ class _SparseCOO:
                     self._raw_indices = o_idx_copy
                     self._raw_values = o_cast
                     self._raw_size = self_shape
+                    self._validated_ver = None
                     return self
                 both_coalesced = bool(self._coalesced and other._coalesced)
                 c_idx, c_vals = _merge_add_coo_pairs(s_idx, s_vals, o_idx, o_vals, self_dt)
-                self._dense = _coo_pairs_to_dense(c_idx, c_vals, self_shape)
+                self._dense = None
                 self._coo = None
                 self._coalesced = both_coalesced
                 self._indices = c_idx if both_coalesced else None
@@ -650,7 +664,10 @@ class _SparseCOO:
                 self._raw_indices = c_idx
                 self._raw_values = c_vals
                 self._raw_size = self_shape
+                self._validated_ver = None
                 return self
+        self_dense = self.to_dense()
+        other_dense = _as_dense(other)
         self._dense = (self_dense + other_dense).cast(self_dt)
         self._coo = None
         self._coalesced = False
@@ -659,6 +676,7 @@ class _SparseCOO:
         self._raw_indices = None
         self._raw_values = None
         self._raw_size = None
+        self._validated_ver = None
         return self
     def t(self):
         if self._coo is not None:
@@ -900,33 +918,16 @@ def sparse_coo_tensor(indices=None, values=None, size=None, dtype=None, device=N
                 validated=should_check,
             )
 
-    idx_np = indices.numpy().astype("int64").reshape(rank, nnz)
     if size is not None:
         full = [int(s) for s in size]
     else:
+        idx_np = indices.numpy().astype("int64").reshape(rank, nnz)
         full = [int(idx_np[s].max()) + 1 if nnz > 0 else 0 for s in range(rank)] + tail
     coalesced = nnz < 2 if is_coalesced is None else bool(is_coalesced)
     if should_check:
         _validate_coo_invariants(indices, values, full, is_coalesced=coalesced)
-    sparse_shape, tail_shape = full[:rank], full[rank:]
-    prod = 1
-    for d in sparse_shape:
-        prod *= int(d)
-    linear = np.zeros(nnz, dtype="int64")
-    stride = 1
-    for s in range(rank - 1, -1, -1):
-        linear = linear + idx_np[s] * stride
-        stride *= int(sparse_shape[s])
-    with device_scope_like(values, prefer_reference=True), tensor_frontend(
-        owner.Var, device=target_device
-    ):
-        flat = jt.zeros([prod] + tail_shape, dtype=_jittor_dtype_name(values.dtype))
-        if nnz > 0:
-            linear_t = jt.array(linear).int64()
-            flat = flat.index_add(0, linear_t, values.reshape([nnz] + tail_shape))
-        dense_out = flat.reshape(sparse_shape + tail_shape)
     return _SparseCOO(
-        dense_out,
+        None,
         coalesced=coalesced,
         indices=indices if coalesced else None,
         values=values if coalesced else None,

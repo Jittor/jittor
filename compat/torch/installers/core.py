@@ -1990,9 +1990,10 @@ def _1d_linear_disjoint(d0, sd, nd, d_elem, s0, ss, ns, s_elem):
     """Exact disjointness check for two 1-D positive-stride byte arithmetic progressions."""
     g, x0, y0 = _egcd(sd, ss)
     # Byte intervals [d0 + i*sd, d0 + i*sd + d_elem) and [s0 + j*ss, s0 + j*ss + s_elem)
-    # overlap iff s0 - d0 - s_elem < i*sd - j*ss < s0 - d0 + d_elem.
-    lo_rhs = s0 - d0 - s_elem + 1
-    hi_rhs = s0 - d0 + d_elem - 1
+    # overlap iff d0 + i*sd < s0 + j*ss + s_elem and s0 + j*ss < d0 + i*sd + d_elem,
+    # i.e. s0 - d0 - d_elem < i*sd - j*ss < s0 - d0 + s_elem.
+    lo_rhs = s0 - d0 - d_elem + 1
+    hi_rhs = s0 - d0 + s_elem - 1
     first_rhs = ((lo_rhs + g - 1) // g) * g
     if first_rhs > hi_rhs:
         return True
