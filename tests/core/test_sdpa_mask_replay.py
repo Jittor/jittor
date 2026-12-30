@@ -136,5 +136,42 @@ class TestSdpaMaskReplay(unittest.TestCase):
         np.testing.assert_allclose(captured_losses, eager_losses, atol=1e-4, rtol=1e-4)
 
 
+    def test_sdpa_bool_causal_mask_under_use_cuda_zero(self):
+        # Regression for #19169: explicit .cuda() inputs under ambient
+        # jt.flags.use_cuda == 0 must keep helper tensors created in
+        # _make_on_device pinned to CUDA and execute SDPA on device.
+        q, k, v, mask = _inputs(seed=7)
+        with jt.flag_scope(use_cuda=0), jt.no_grad():
+            self.assertTrue(causal_mask_rewrite(q, k, mask, False))
+            y_mask = nn.functional.scaled_dot_product_attention(
+                q, k, v, attn_mask=mask, is_causal=False
+            )
+            y_causal = nn.functional.scaled_dot_product_attention(
+                q, k, v, attn_mask=None, is_causal=True
+            )
+            jt.sync([y_mask, y_causal])
+            self.assertEqual(y_mask.location(), "device")
+            self.assertEqual(int(y_mask.device_id), int(q.device_id))
+            self.assertEqual(y_causal.location(), "device")
+            np.testing.assert_allclose(y_mask.numpy(), y_causal.numpy(), rtol=1e-5, atol=1e-5)
+
+        # FollowRuntime inputs (placement_backend == -1) follow the ambient
+        # use_cuda=0 policy and must still compute matching results on CPU.
+        with jt.flag_scope(use_cuda=1), jt.no_grad():
+            q2 = jt.array(q.numpy())
+            k2 = jt.array(k.numpy())
+            v2 = jt.array(v.numpy())
+            mask2 = jt.array(mask.numpy())
+            jt.sync([q2, k2, v2, mask2])
+        with jt.flag_scope(use_cuda=0), jt.no_grad():
+            self.assertTrue(causal_mask_rewrite(q2, k2, mask2, False))
+            y_mask2 = nn.functional.scaled_dot_product_attention(
+                q2, k2, v2, attn_mask=mask2, is_causal=False
+            )
+            jt.sync([y_mask2])
+            self.assertEqual(y_mask2.location(), "cpu")
+            np.testing.assert_allclose(y_mask2.numpy(), y_causal.numpy(), rtol=1e-5, atol=1e-5)
+
+
 if __name__ == "__main__":
     unittest.main()

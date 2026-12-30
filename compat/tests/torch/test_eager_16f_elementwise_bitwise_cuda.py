@@ -73,10 +73,7 @@ def test_eager_unary_16f_and_f32_parity(dtype, n):
         out = fn(inp)
         assert out.dtype == dtype, f"{name} dtype mismatch"
         assert out.device.type == "cuda", f"{name} device mismatch"
-        if name == "sigmoid" and dtype != torch.float32:
-            assert not out.is_finished, f"16f sigmoid must decline eager for lazy NaN parity ({dtype})"
-        else:
-            assert out.is_finished, f"expected eager finish for {name} dtype={dtype} n={n}"
+        assert out.is_finished, f"expected eager finish for {name} dtype={dtype} n={n}"
         assert not out.requires_grad, f"{name} unexpected requires_grad"
         if ref_fn is not None:
             ref = ref_fn(inp.float().cpu().numpy())
@@ -429,15 +426,16 @@ def test_sigmoid_special_values_consistent_across_eager_and_lazy(dtype):
     out_cut = torch.sigmoid(x_cut)
     out_over = torch.sigmoid(x_over)
     out_pending = torch.sigmoid(x_pending)
-    if dtype == torch.float32:
-        assert out_small.is_finished and out_cut.is_finished
-        assert not out_over.is_finished
-    else:
-        assert not out_small.is_finished and not out_cut.is_finished and not out_over.is_finished
+    assert out_small.is_finished and out_cut.is_finished
+    assert not out_over.is_finished
 
     ref_arr = out_pending.float().cpu().numpy()
     ref_bits = ref_arr.view(np.uint32)
     ref_nan = np.isnan(ref_arr)
+    assert ref_nan[0], f"{dtype}: sigmoid(NaN) must remain NaN, got {ref_arr[0]}"
+    assert ref_arr[1] == 0.0 and ref_arr[2] == 1.0
+    assert ref_arr[3] == 0.5 and ref_arr[4] == 0.5
+    assert ref_arr[5] == 0.0 and ref_arr[8] == 1.0
     for label, out in (("small", out_small), ("cut", out_cut[:len(specials)]), ("over", out_over[:len(specials)])):
         arr = out.float().cpu().numpy()
         np.testing.assert_array_equal(np.isnan(arr), ref_nan, err_msg=f"{dtype}:{label} nan mismatch")
