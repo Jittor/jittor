@@ -1,4 +1,6 @@
-"""Channels-last activations: an NCHW view of dense NHWC storage.
+"""Metadata-only layouts for neural network operations.
+
+Channels-last activations use an NCHW view of dense NHWC storage.
 
 A half-precision convolution that records no gradient hands its result out
 this way (see ``jittor.nn.backends.cudnn``), and the elementwise operators
@@ -8,6 +10,24 @@ the same way, instead of having it copied dense -- which would cost the copy
 and undo the layout for the next convolution too.
 """
 import jittor as jt
+from jittor._core.dtypes import dtype_name as _dtype_name
+from ._parallel_linear import lookup_packed_slice, packed_linear_slices
+
+
+def physical_row_order(x):
+    """A dense permutation of the row axes, plus its inverse, if one exists."""
+    strides = tuple(x._storage_strides())
+    last = len(strides) - 1
+    if last < 2 or strides[last] != 1 or any(s <= 0 for s in strides):
+        return None
+    axes = tuple(sorted(range(last), key=strides.__getitem__, reverse=True)) + (last,)
+    if axes == tuple(range(last + 1)):
+        return None
+    matrix = x._storage_permute(jt.NanoVector(axes))
+    if not matrix._storage_is_contiguous():
+        return None
+    inverse = jt.NanoVector(tuple(axes.index(axis) for axis in range(last + 1)))
+    return matrix, inverse
 
 
 def channels_last_source(x):
@@ -93,10 +113,134 @@ def _materialized_packed_base(src, dtype, bases):
     return base
 
 
+def _same_storage_type(a, b):
+    return (_dtype_name(a.dtype) == _dtype_name(b.dtype)
+            and a.placement_backend == b.placement_backend
+            and (a.device_id < 0 or b.device_id < 0 or a.device_id == b.device_id))
+
+
+def _dtype_itemsize(dtype):
+    dsize = getattr(dtype, "dsize", None)
+    if callable(dsize):
+        return int(dsize())
+    itemsize = getattr(dtype, "itemsize", None)
+    if itemsize is not None:
+        return int(itemsize)
+    return int(jt.core.NanoString(_dtype_name(dtype)).dsize())
+
+
+def _view_parent(view):
+    # Always walk the true storage carrier so .data rebinding on an earlier
+    # Python provenance owner never redirects inference readers to new storage.
+    parent = view._storage_view_base_object()
+    if not isinstance(parent, jt.Var):
+        if view.is_finished or not view._producer_is_view():
+            return None
+        inputs = view._inputs()
+        parent = inputs[0] if inputs else None
+    if isinstance(parent, jt.Var) and parent.var_ptr != view.var_ptr:
+        return parent
+    return None
+
+
+def _packed_strides(shape, strides, offset, start, width, pitch):
+    """Map a slice's dense row pitch to its packed pitch without crossing a row."""
+    row, column = divmod(offset, width)
+    last = column
+    mapped = []
+    for n, stride in zip(shape, strides):
+        if n > 1:
+            if stride < width:
+                last += (n - 1) * stride
+            elif stride % width:
+                return None
+            else:
+                stride = stride // width * pitch
+        mapped.append(stride)
+    if last >= width:
+        return None
+    return tuple(mapped), row * pitch + column + start
+
+
+def _packed_layout(root, shape, strides, offset, slices):
+    # Reshapes between the first dense root and its packed projection can
+    # change rank. Only cross views that preserve the start and storage type.
+    seen = set()
+    while root.id not in slices:
+        if root.var_ptr in seen:
+            return None
+        seen.add(root.var_ptr)
+        parent = _view_parent(root)
+        if (parent is None or not parent._storage_is_contiguous()
+                or parent._storage_offset() != root._storage_offset()
+                or not _same_storage_type(parent, root)):
+            return None
+        root = parent
+    packed, start, stop = slices[root.id]
+    if (not isinstance(packed, jt.Var) or not packed._storage_is_contiguous()
+            or not _same_storage_type(packed, root)
+            or packed.ndim < 2 or packed.ndim != root.ndim
+            or tuple(packed.shape[:-1]) != tuple(root.shape[:-1])
+            or not 0 <= start < stop <= packed.shape[-1]
+            or root.shape[-1] != stop - start):
+        return None
+    mapped = _packed_strides(shape, strides, offset, start, stop - start, packed.shape[-1])
+    if mapped is None:
+        return None
+    strides, offset = mapped
+    if offset + sum((n - 1) * s for n, s in zip(shape, strides)) >= packed.numel():
+        return None
+    return packed, strides, offset
+
+
+def resolve_dense_view_layout(tensor, *, allow_packed=True):
+    """Return (detached root, strides, relative offset, packed) for an inference reader.
+
+    Reject invalid geometry before consulting the current projection scope.
+    No tensor is materialized and the original gradient edge stays untouched.
+    """
+    if not isinstance(tensor, jt.Var) or tensor.ndim < 1:
+        return None
+    shape = tuple(tensor.shape)
+    strides = tuple(tensor._storage_strides())
+    if (len(strides) != len(shape) or any(n <= 0 for n in shape)
+            or strides[-1] != 1 or any(s < 0 for s in strides)):
+        return None
+    root = tensor
+    seen = set()
+    while not root._storage_is_contiguous():
+        if root.var_ptr in seen:
+            return None
+        seen.add(root.var_ptr)
+        root = _view_parent(root)
+        if root is None or not _same_storage_type(root, tensor):
+            return None
+    offset = tensor._storage_offset() - root._storage_offset()
+    if offset < 0 or offset + sum((n - 1) * s for n, s in zip(shape, strides)) >= root.numel():
+        return None
+    if tensor.is_finished:
+        if not root.is_finished:
+            return None
+        root_addr = int(root._mem_ptr_now)
+        t_addr = int(tensor._mem_ptr_now)
+        elem_bytes = _dtype_itemsize(root.dtype)
+        if not root_addr or not t_addr or t_addr != root_addr + offset * elem_bytes:
+            return None
+    elif root.is_finished and tensor is not root and tensor._storage_view_base_object() is None:
+        return None
+    slices = packed_linear_slices() if allow_packed else None
+    packed = _packed_layout(root, shape, strides, offset, slices) if slices else None
+    if packed is not None:
+        root, strides, offset = packed
+    if root.requires_grad:
+        # Native detach cuts history but leaves a trainable leaf. Only the
+        # private reader alias is inference-only, never the projection itself.
+        root = root.detach().stop_grad()
+    return root, strides, offset, packed is not None
+
+
 def _packed_slice_source(contig, bases):
     """Return ``(base, start, stop)`` for a pending contiguous of a trailing-dim slice."""
-    from jittor._core.dtypes import dtype_name as _dtype_name
-    from ._parallel_linear import lookup_packed_slice
 
     contig_dtype = _dtype_name(contig.dtype)
     hit = lookup_packed_slice(contig)
@@ -110,7 +254,7 @@ def _packed_slice_source(contig, bases):
     if (not isinstance(src, jt.Var) or src._storage_is_contiguous()
             or src.ndim != 3 or tuple(src.shape) != tuple(contig.shape)):
         return None
-    base = src._view_base_object()
+    base = src._storage_view_base_object()
     if base is None and src.is_finished and _dtype_name(src.dtype) == contig_dtype:
         base = _materialized_packed_base(src, contig_dtype, bases)
     if base is None and not src.is_finished and src._producer_name() in ("getitem", "slice"):
@@ -375,7 +519,6 @@ def peel_attention_qkv_views(query, key, value, scale):
     kernel layout; peeling wider packed projections would force cuDNN to copy
     ``k`` and ``v`` separately instead of sharing one contiguous ``kv`` slice.
     """
-    from jittor._core.dtypes import dtype_name as _dtype_name
 
     query, scale = peel_query_scalar_scale(query, scale)
     bases = {}

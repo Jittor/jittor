@@ -6,7 +6,7 @@ from jittor._core.var import device_scope_like
 import jittor as jt
 import numpy as np
 
-from .interpolation import _interpolate
+from .interpolation import _bicubic, _interpolate
 from ..._runtime.dispatch import backend_op, dispatch_context, register_kernel, select_kernel, try_dispatch
 
 _BACKEND_GRID_SAMPLE = backend_op("grid_sample")
@@ -311,6 +311,50 @@ def grid_sampler_3d(X, grid, mode, padding_mode, align_corners):
         )
 
 
+def _cubic_taps(coordinate, length, shape, padding_mode, align_corners):
+    # Compute the weights on the unpadded grid. Clamping or reflecting the
+    # coordinate before interpolation would change both values and gradients.
+    source = grid_sampler_unnormalize(coordinate, length, align_corners)
+    source = source.reindex(shape, ["i0", "i2", "i3"])
+    left = source.floor()
+    delta = source - left
+    weights = (_bicubic(delta + 1, -0.75, 2), _bicubic(delta, -0.75, 1),
+               _bicubic(1 - delta, -0.75, 1), _bicubic(2 - delta, -0.75, 2))
+    left64 = left.float64() if (padding_mode == "reflection" and length > 1) else None
+    taps = []
+    for offset, weight in zip((-1, 0, 1, 2), weights):
+        if padding_mode == "border" or (padding_mode == "reflection" and length == 1):
+            coord = left + float(offset)
+            index = jt.minimum(jt.maximum(coord, 0.0), float(length - 1)).int32()
+        elif padding_mode == "reflection":
+            # Without corner alignment, both edge pixels repeat at each turn.
+            # Promote `left` to float64 BEFORE adding tap offsets so +/- 1
+            # neighbors beyond 2**24 never round back to `left` (which would
+            # corrupt bicubic grid gradients). Fold exact integers in int64 up
+            # to 2**52 and use float64 fmod beyond 2**52 without cancellation.
+            edge = 0 if align_corners else 1
+            period_i = 2 * (length - 1 + edge)
+            coord64 = left64 + float(offset)
+            safe_i64 = (coord64 >= -4503599627370496.0) & (coord64 <= 4503599627370496.0)
+            ci = jt.ternary(safe_i64, coord64, 0.0).int64()
+            raw_i = jt.ternary(ci < 0, -ci - edge, ci)
+            folded_exact = (raw_i % period_i).int32()
+            period_f = float(period_i)
+            raw_f = jt.ternary(coord64 < 0.0, -coord64 - float(edge), coord64)
+            folded_f = jt.mod(raw_f, period_f)
+            folded_large = jt.minimum(jt.maximum(folded_f.int32(), 0), period_i - 1)
+            folded_i = jt.ternary(safe_i64, folded_exact, folded_large)
+            index = jt.minimum(folded_i, period_i - edge - folded_i)
+        else:
+            coord = left + float(offset)
+            # zeros padding: map any out-of-range coordinate to -1 before int32
+            # narrowing so huge coordinates cannot wrap back into [0, length).
+            in_range = (coord >= 0.0) & (coord < float(length))
+            index = jt.ternary(in_range, coord, -1.0).int32()
+        taps.append((index, weight))
+    return taps
+
+
 def grid_sampler_2d(X, grid, mode, padding_mode, align_corners):
     N = X.shape[0]
     C = X.shape[1]
@@ -325,6 +369,12 @@ def grid_sampler_2d(X, grid, mode, padding_mode, align_corners):
     with device_scope_like(X):
         cid = jt.index(shape, dim=1)
         nid = jt.index(shape, dim=0)
+
+    if mode == "bicubic":
+        xs = _cubic_taps(x, inp_W, shape, padding_mode, align_corners)
+        ys = _cubic_taps(y, inp_H, shape, padding_mode, align_corners)
+        return sum(wy * sum(wx * X.reindex([nid, cid, iy, ix], overflow_value=0.0)
+                            for ix, wx in xs) for iy, wy in ys)
 
     x = jt.nn.grid_sampler_compute_source_index(x, inp_W, padding_mode, align_corners)
     y = jt.nn.grid_sampler_compute_source_index(y, inp_H, padding_mode, align_corners)
@@ -367,6 +417,8 @@ def grid_sampler(X, grid, mode, padding_mode, align_corners):
             f"grid_sample expects matching batch size and grid last dim {X.ndim - 2}, got "
             f"input {list(X.shape)} and grid {list(grid.shape)}"
         )
+    if mode == "bicubic" and X.ndim != 4:
+        raise jt.JittorValueError("grid_sample mode='bicubic' only supports 4-D input")
     if any(int(s) <= 0 for s in X.shape[2:]):
         raise RuntimeError(
             f"grid_sampler(): expected input to have non-empty spatial dimensions, "
@@ -393,15 +445,17 @@ def grid_sample(
     padding_mode="zeros",
     align_corners=False,
 ):
-    if mode not in ("bilinear", "nearest"):
+    if mode not in ("bilinear", "nearest", "bicubic"):
         raise jt.JittorValueError(
-            f"grid_sample mode must be 'bilinear' or 'nearest', got {mode!r}"
+            f"grid_sample mode must be 'bilinear', 'nearest' or 'bicubic', got {mode!r}"
         )
     if padding_mode not in ("zeros", "border", "reflection"):
         raise jt.JittorValueError(
             f"grid_sample padding_mode must be 'zeros', 'border' or 'reflection', got {padding_mode!r}"
         )
-    if (input.ndim == 4 and grid.ndim == 4 and input.dtype == grid.dtype
+    # The backend opcode encodes only nearest and bilinear. Other modes
+    # still consult the public kernel registry before portable evaluation.
+    if (mode in _GS_MODE_MAP and input.ndim == 4 and grid.ndim == 4 and input.dtype == grid.dtype
             and input.shape[0] == grid.shape[0] and grid.shape[3] == 2
             and input.shape[0] > 0 and input.shape[1] > 0
             and input.shape[2] > 0 and input.shape[3] > 0
@@ -420,6 +474,11 @@ def grid_sample(
     kernel = select_kernel("nn.grid_sample", input, grid, mode, padding_mode, align_corners)
     if kernel is not None:
         return kernel(input, grid, mode, padding_mode, align_corners)
+    if mode == "bicubic":
+        with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+            if input.dtype == grid.dtype and _jittor_dtype_name(input.dtype) in ("float16", "bfloat16"):
+                return grid_sampler(input.float32(), grid.float32(), mode, padding_mode, align_corners).cast(input.dtype)
+            return grid_sampler(input, grid, mode, padding_mode, align_corners)
     # ROCm 2-D bilinear interpolation uses FP32 opmath for low-precision
     # operands. Rounding normalized coordinates and each interpolation weight
     # separately to half/BF16 can move the sample by a fraction of a pixel,

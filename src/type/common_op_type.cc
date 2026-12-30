@@ -62,7 +62,7 @@ unordered_map<string,string> common_op_type_cuda_map = {
     // forward values and every derivative that reuses the sigmoid output.
     // Do not clamp the negative tail: valid small results must stay small.
     {"sigmoid", "(($1) (1.0f/(1.0f+@if(@strcmp($1,float64)==0,::exp,::expf)(-($1)($2)))))"},
-    {"relu", "((($1)($2)>($1)(0.0f))?($1)($2):($1)(0.0f))"},
+    {"relu", "@if(@strcmp($1,float32)==0,((($1)($2)<($1)(0.0f))?($1)(0.0f):($1)($2)),@if(@strcmp($1,float64)==0,((($1)($2)<($1)(0.0))?($1)(0.0):($1)($2)),@if(@strcmp($1,float16)==0,((($1)($2)<($1)(0.0f))?($1)(0.0f):($1)($2)),@if(@strcmp($1,bfloat16)==0,((($1)($2)<($1)(0.0f))?($1)(0.0f):($1)($2)),((($1)($2)>($1)(0))?($1)($2):($1)(0))))))"},
     {"erf", "@if(@strcmp($1,float32)==0,(($1) ::erff(($2))),(($1) ::erf(($2))))"},
     {"erfinv", "@if(@strcmp($1,float32)==0,(($1) ::erfinvf(($1)($2))),(($1) ::erfinv(($1)($2))))"},
     {"cast", "(($1)($2))"},
@@ -139,7 +139,7 @@ struct CommonOpType : OpByType {
             {"tanh", "(($1) std::tanh(($2)))"},
             {"atanh", "(($1) std::atanh(($2)))"},
             {"sigmoid", "(($1)(($1)(1)/(($1)(1)+std::exp(-($1)($2)))))"},
-            {"relu", "((($1)($2)>($1)(0.0f))?($1)($2):($1)(0.0f))"},
+            {"relu", "@if(@strcmp($1,float32)==0,((($1)($2)<($1)(0.0f))?($1)(0.0f):($1)($2)),@if(@strcmp($1,float64)==0,((($1)($2)<($1)(0.0))?($1)(0.0):($1)($2)),@if(@strcmp($1,float16)==0,((($1)($2)<($1)(0.0f))?($1)(0.0f):($1)($2)),@if(@strcmp($1,bfloat16)==0,((($1)($2)<($1)(0.0f))?($1)(0.0f):($1)($2)),((($1)($2)>($1)(0))?($1)($2):($1)(0))))))"},
             {"erf", "@if(@strcmp($1,float32)==0,jittor::_fast_erff((float)($2)),(($1) std::erf(($2))))"},
             {"erfinv", "(jittor::_erfinv($2))"},
             {"cast", "(($1)($2))"},
