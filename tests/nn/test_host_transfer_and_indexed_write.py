@@ -948,7 +948,162 @@ class TestHostTransferAndIndexedWrite(unittest.TestCase):
                     t.start()
                 for t in ts:
                     t.join(timeout=15.0)
+                    self.assertFalse(t.is_alive())
                 self.assertEqual(thread_errs, [])
+
+    def test_nonblocking_query_and_zero_timeout_never_block_during_slow_submission(self):
+        """R2-P1-1: query() and synchronize(timeout=0) must return immediately while another thread submits."""
+        import threading
+        import time
+
+        a = (jt.arange(16, dtype="float32") + 1.0) * 2.0
+        handle = jt.kernels.fetch_async(a, sync=False)
+        entered = threading.Event()
+        release = threading.Event()
+        orig_sync = jt.sync
+
+        def slow_sync(vars_list, *args, **kwargs):
+            entered.set()
+            release.wait(timeout=5.0)
+            return orig_sync(vars_list, *args, **kwargs)
+
+        submit_err = []
+        def submit_worker():
+            try:
+                handle.synchronize(timeout=5.0)
+            except BaseException as exc:
+                submit_err.append(exc)
+
+        jt.sync = slow_sync
+        try:
+            t = threading.Thread(target=submit_worker)
+            t.start()
+            assert entered.wait(timeout=2.0), "submit thread did not enter jt.sync"
+
+            t0 = time.monotonic()
+            assert handle.query() is False
+            dt_q = time.monotonic() - t0
+            assert dt_q < 0.05, f"query() blocked during submission ({dt_q:.3f}s)"
+
+            t1 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                handle.synchronize(timeout=0.0)
+            dt_s = time.monotonic() - t1
+            assert dt_s < 0.05, f"synchronize(timeout=0) blocked during submission ({dt_s:.3f}s)"
+        finally:
+            release.set()
+            jt.sync = orig_sync
+            t.join(timeout=10.0)
+            assert not t.is_alive()
+        assert not submit_err, f"submit worker failed: {submit_err!r}"
+        np.testing.assert_allclose(handle.result(), (np.arange(16, dtype=np.float32) + 1.0) * 2.0)
+
+    def test_lazy_handle_submission_contention_all_workers_terminate(self):
+        """R2-P2-2: Multiple threads contending on a lazy unsubmitted handle all converge and terminate."""
+        import threading
+
+        x = (jt.arange(32, dtype="float32") + 3.0) * 1.5
+        handle = jt.kernels.fetch_async(x, sync=False)
+        barrier = threading.Barrier(4)
+        results = [None] * 4
+        errs = []
+
+        def worker(idx):
+            try:
+                barrier.wait()
+                if idx == 0:
+                    handle.query()
+                results[idx] = handle.result(timeout=10.0)
+            except BaseException as exc:
+                errs.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+            assert not t.is_alive(), "lazy contention worker hung"
+        assert not errs, f"lazy contention errors: {errs!r}"
+        expected = (np.arange(32, dtype=np.float32) + 3.0) * 1.5
+        for res in results:
+            np.testing.assert_allclose(res, expected)
+
+
+    def test_external_sync_all_records_fetch_completion_error_for_later_poll(self):
+        """R2-P1-2: Completion error raised during external jt.sync_all() is recorded and delivered on _complete_fetch."""
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        with jt.flag_scope(use_cuda=1):
+            x = (jt.arange(8, dtype="float32") + 1.0)
+            def failing_cb(arr):
+                raise RuntimeError("injected-external-fetch-error")
+            jt.fetch(x, failing_cb)
+            try:
+                fid = int(jt.core._latest_fetch_id())
+                self.assertGreater(fid, 0)
+                with self.assertRaisesRegex(RuntimeError, "injected-external-fetch-error"):
+                    jt.sync_all(True)
+                with self.assertRaisesRegex(RuntimeError, "injected-external-fetch-error"):
+                    jt.core._complete_fetch(fid)
+                # Recorded error is consumed once; subsequent poll must not re-raise or hang.
+                self.assertFalse(jt.core._complete_fetch(fid))
+            finally:
+                try:
+                    jt.sync_all(True)
+                except RuntimeError:
+                    pass
+            # Subsequent unrelated sync_all must remain clean
+            jt.sync_all(True)
+
+    def test_external_cpu_sync_all_failure_surfaces_on_repeated_handle_waits(self):
+        """R3-P1-1 & R3-P2-1: External CPU sync_all failure records exact error and unblocks repeated handle waits."""
+        with jt.flag_scope(use_cuda=0):
+            # 1) Direct jt.fetch CPU callback failure via external jt.sync_all() preserves exact message
+            x = jt.arange(8, dtype="float32") + 2.0
+            def failing_cpu_cb(arr):
+                raise RuntimeError("injected-external-cpu-fetch-error")
+            jt.fetch(x, failing_cpu_cb)
+            try:
+                fid = int(jt.core._latest_fetch_id())
+                self.assertGreater(fid, 0)
+                with self.assertRaisesRegex(RuntimeError, "injected-external-cpu-fetch-error"):
+                    jt.sync_all(True)
+                with self.assertRaisesRegex(RuntimeError, "injected-external-cpu-fetch-error"):
+                    jt.core._complete_fetch(fid)
+                self.assertFalse(jt.core._complete_fetch(fid))
+            finally:
+                try:
+                    jt.sync_all(True)
+                except RuntimeError:
+                    pass
+
+            # 2) AsyncHostFetch lazy CPU handle stranded by external conversion failure reports failure consistently
+            y = jt.arange(8, dtype="float32") + 5.0
+            handle = jt.kernels.fetch_async(y, sync=False)
+            # Simulate a native conversion/post-retire failure for this handle's fetch_id
+            # by forcing its underlying CPU FetchOp callback to raise during external sync_all.
+            y2 = jt.arange(8, dtype="float32") + 9.0
+            def fail_cb2(arr):
+                raise RuntimeError("cpu-handle-external-boom")
+            jt.fetch(y2, fail_cb2)
+            fid2 = int(jt.core._latest_fetch_id())
+            with self.assertRaisesRegex(RuntimeError, "cpu-handle-external-boom"):
+                jt.sync_all(True)
+            # Create a fresh lazy handle wired to fid2 (modeling pre-callback native failure where _complete never ran)
+            h_fail = jt.kernels.fetch_async(jt.arange(4, dtype="float32"), sync=False)
+            h_fail._retire_own()
+            h_fail._fetch_id = fid2
+            h_fail._submitted = False
+            self.assertTrue(h_fail.query())
+            for _ in range(3):
+                with self.assertRaises(RuntimeError) as ctx:
+                    h_fail.synchronize(timeout=1.0)
+                self.assertIn("cpu-handle-external-boom", str(ctx.exception.__cause__))
+                with self.assertRaises(RuntimeError) as ctx2:
+                    h_fail.result(timeout=1.0)
+                self.assertIn("cpu-handle-external-boom", str(ctx2.exception.__cause__))
+            # Original clean handle still completes normally
+            np.testing.assert_allclose(handle.result(timeout=5.0), np.arange(8, dtype=np.float32) + 5.0)
 
 if __name__ == "__main__":
     unittest.main()

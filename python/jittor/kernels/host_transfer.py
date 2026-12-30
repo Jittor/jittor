@@ -189,6 +189,8 @@ class AsyncHostFetch(object):
         self._label = label
         self._timeout = timeout_f
         self._submitted = bool(sync) or (len(eager_snaps) == len(snaps))
+        self._submitting = False
+        self._polling = False
         self._has_accelerator = any(_is_accelerator_var(s, jt) for s in snaps)
         self._fetch_id = 0
         # Retain private snapshot Vars until the fetch callback completes.
@@ -237,21 +239,36 @@ class AsyncHostFetch(object):
 
     def _poll_own(self):
         jt = self._jt
-        with self._lock:
-            if self._ready.is_set():
+        # Non-blocking lock acquisition guarantees query()/synchronize(timeout=0)
+        # never block behind another thread's submission or reentrant callback.
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            if self._ready.is_set() or self._submitting or self._polling:
                 return
-            try:
-                if self._fetch_id:
-                    complete_one = getattr(jt.core, "_complete_fetch", None)
-                    if complete_one is not None:
-                        complete_one(self._fetch_id)
-                        return
-                if self._submitted and self._has_accelerator:
-                    self._flush_events()
-            except BaseException as error:
-                self._error = error
+            self._polling = True
+            fetch_id = self._fetch_id
+            submitted = self._submitted
+            has_acc = self._has_accelerator
+        finally:
+            self._lock.release()
+        try:
+            if fetch_id:
+                complete_one = getattr(jt.core, "_complete_fetch", None)
+                if complete_one is not None:
+                    complete_one(fetch_id)
+                    return
+            if submitted and has_acc:
+                self._flush_events()
+        except BaseException as error:
+            with self._lock:
+                if self._error is None:
+                    self._error = error
                 self._sources = None
                 self._ready.set()
+        finally:
+            with self._lock:
+                self._polling = False
 
     def _retire_own(self):
         jt = self._jt
@@ -266,36 +283,58 @@ class AsyncHostFetch(object):
             if self._ready.is_set():
                 self._submitted = True
                 return
-            if self._submitted:
+            if self._submitted or self._submitting:
                 return
+            self._submitting = True
             sources = self._sources
-            try:
-                if sources:
-                    jt.sync(list(sources), False, False)
-                if self._fetch_id:
-                    submit_one = getattr(jt.core, "_submit_fetch", None)
-                    if submit_one is not None:
-                        if bool(submit_one(self._fetch_id)):
-                            self._submitted = True
-                        return
+            fetch_id = self._fetch_id
+        # Release lock BEFORE entering executor/native submission so concurrent
+        # query()/synchronize(timeout=0) and reentrant callbacks never block or deadlock.
+        did_submit = False
+        try:
+            if sources:
+                jt.sync(list(sources), False, False)
+            if fetch_id:
+                submit_one = getattr(jt.core, "_submit_fetch", None)
+                if submit_one is not None:
+                    did_submit = bool(submit_one(fetch_id))
+                else:
+                    submit_ready = getattr(jt.core, "submit_ready_fetches", None)
+                    if submit_ready is not None:
+                        submit_ready()
+                    else:
+                        jt.sync_all(False)
+                    did_submit = True
+            else:
                 submit_ready = getattr(jt.core, "submit_ready_fetches", None)
                 if submit_ready is not None:
                     submit_ready()
                 else:
                     jt.sync_all(False)
-                self._submitted = True
-            except BaseException as error:
-                self._retire_own()
-                self._error = error
+                did_submit = True
+        except BaseException as error:
+            self._retire_own()
+            with self._lock:
+                self._submitting = False
+                if self._error is None:
+                    self._error = error
                 self._sources = None
                 self._ready.set()
-                raise
+            raise
+        else:
+            with self._lock:
+                self._submitting = False
+                if did_submit or self._ready.is_set():
+                    self._submitted = True
 
     def query(self):
         """Return True if all host snapshots have landed (strictly non-blocking)."""
         if self._ready.is_set():
             return True
         if not self._has_accelerator:
+            if self._fetch_id:
+                self._poll_own()
+                return self._ready.is_set()
             return False
         if not self._submitted and not self._fetch_id:
             return False
@@ -312,7 +351,7 @@ class AsyncHostFetch(object):
             else:
                 deadline = None if eff_timeout is None else (time.monotonic() + eff_timeout)
                 while not self._ready.is_set():
-                    if self._fetch_id and self._has_accelerator:
+                    if self._fetch_id:
                         self._poll_own()
                         if self._ready.is_set():
                             break

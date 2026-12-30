@@ -6,9 +6,10 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
-#ifdef HAS_ACCELERATOR
 #include <exception>
 #include <mutex>
+#include <unordered_map>
+#ifdef HAS_ACCELERATOR
 #include "runtime/device.h"
 #include "runtime/backend_streams.h"
 #include "mem/allocator/sfrl_allocator.h"
@@ -24,6 +25,31 @@
 #include "runtime/executor_entry.h"
 
 namespace jittor {
+
+namespace {
+std::mutex failed_fetch_errors_mutex;
+std::unordered_map<uint64, std::string> failed_fetch_errors;
+constexpr size_t kMaxFailedFetchErrors = 4096;
+
+void record_fetch_error(uint64 id, const std::string& msg) {
+    if (!id) return;
+    std::lock_guard<std::mutex> guard(failed_fetch_errors_mutex);
+    if (failed_fetch_errors.size() >= kMaxFailedFetchErrors) {
+        failed_fetch_errors.erase(failed_fetch_errors.begin());
+    }
+    failed_fetch_errors[id] = msg;
+}
+
+bool consume_fetch_error(uint64 id, std::string& out_msg) {
+    if (!id) return false;
+    std::lock_guard<std::mutex> guard(failed_fetch_errors_mutex);
+    auto it = failed_fetch_errors.find(id);
+    if (it == failed_fetch_errors.end()) return false;
+    out_msg = std::move(it->second);
+    failed_fetch_errors.erase(it);
+    return true;
+}
+} // namespace
 
 #ifdef HAS_ACCELERATOR
 
@@ -66,8 +92,18 @@ static void fetch_caller() {
             }
         }
     }
-    if (!task.empty())
-        task.front().call();
+    if (!task.empty()) {
+        uint64 fid = task.front().fetch_id;
+        try {
+            task.front().call();
+        } catch (const std::exception& err) {
+            record_fetch_error(fid, err.what());
+            throw;
+        } catch (...) {
+            record_fetch_error(fid, "unknown error during async fetch completion");
+            throw;
+        }
+    }
 }
 
 static void to_fetch(void* user_data) {
@@ -219,9 +255,13 @@ bool retire_fetch_by_id(uint64 id) {
 
 list<FetchResult> claim_completed_fetch_by_id(uint64 id) {
     list<FetchResult> task;
+    if (!id) return task;
+    std::string recorded_err;
+    if (consume_fetch_error(id, recorded_err)) {
+        throw std::runtime_error(recorded_err);
+    }
 #ifdef HAS_ACCELERATOR
     fetcher_local::drain_retired_fetch_tasks();
-    if (!id) return task;
     bool pending_found = false;
     {
         std::lock_guard<std::mutex> guard(fetcher_local::m);
@@ -238,15 +278,34 @@ list<FetchResult> claim_completed_fetch_by_id(uint64 id) {
         }
     }
     if (pending_found && get_device_count()) {
-        // Surface sticky asynchronous backend errors instead of spinning forever
-        // on a host callback that can never fire after a stream failure.
+        // Surface sticky asynchronous backend errors (CUDA stream_query or ACL
+        // check_error) instead of spinning forever on a host callback that can
+        // never fire after a stream/reporter failure.
         auto& ops = backend_ops(accelerator_backend_id());
-        if (ops.stream_query) {
-            BackendStream copy_stream = backend_stream(
-                {accelerator_backend_id(), fetch_copy_device}, BackendStreamKind::Copy);
+        if (ops.stream_query || ops.check_error) {
             try {
-                (void)ops.stream_query(copy_stream);
+                if (ops.stream_query) {
+                    BackendStream copy_stream = backend_stream(
+                        {accelerator_backend_id(), fetch_copy_device}, BackendStreamKind::Copy);
+                    (void)ops.stream_query(copy_stream);
+                } else if (ops.check_error) {
+                    ops.check_error();
+                }
+            } catch (const std::exception& err) {
+                record_fetch_error(id, err.what());
+                std::lock_guard<std::mutex> guard(fetcher_local::m);
+                for (auto it = fetcher_local::fetch_tasks.begin();
+                     it != fetcher_local::fetch_tasks.end(); ++it) {
+                    if (it->fetch_id == id) {
+                        fetcher_local::aborted_fetch_tasks.splice(
+                            fetcher_local::aborted_fetch_tasks.end(),
+                            fetcher_local::fetch_tasks, it);
+                        break;
+                    }
+                }
+                throw;
             } catch (...) {
+                record_fetch_error(id, "asynchronous backend error during fetch");
                 std::lock_guard<std::mutex> guard(fetcher_local::m);
                 for (auto it = fetcher_local::fetch_tasks.begin();
                      it != fetcher_local::fetch_tasks.end(); ++it) {
@@ -501,6 +560,7 @@ void FetchOp::run() {
     event_queue.flush();
     #endif
     retire_on_exit = true;
+    try {
     CHECK(func.callback) << "FetchOp callback was already consumed";
     LOGvvvv << "fetch" << fetch_vars.size() << "vars" << fetch_vars;
     int i = 0;
@@ -656,6 +716,13 @@ void FetchOp::run() {
         fr.fetch_id = fetch_id;
         fr.dma_done.store(true, std::memory_order_relaxed);
         fr.call();
+    }
+    } catch (const std::exception& err) {
+        record_fetch_error(fetch_id, err.what());
+        throw;
+    } catch (...) {
+        record_fetch_error(fetch_id, "error during fetch execution");
+        throw;
     }
 }
 

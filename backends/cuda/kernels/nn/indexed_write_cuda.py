@@ -404,7 +404,10 @@ def _indexed_write_cuda(dst, indices, values):
             )
         else:
             # Large-destination O(n) sort-and-segment path: immune to hash collisions
-            # and avoids allocating an O(dst_numel) winner table.
+            # and avoids allocating an O(dst_numel) winner table. Decline if update
+            # count exceeds signed 32-bit INT_MAX (CUB segmented sort uses int offsets).
+            if n > 0x7fffffff:
+                return None
             idx64 = indices.int64()
             order, sorted_idx = jt.argsort(idx64, dim=0, dtype="int64")
             if n == 1:
