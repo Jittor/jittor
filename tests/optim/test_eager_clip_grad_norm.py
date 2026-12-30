@@ -78,3 +78,25 @@ def test_cuda_read_only_norm_preserves_values_and_versions(order, expected):
         assert norm.item() == pytest.approx(expected)
         assert _versions(grads) == before
         np.testing.assert_array_equal([g.item() for g in grads], [3., 4.])
+
+
+def test_acl_overlapping_imports_scale_in_parameter_order():
+    if not capability.check_accelerator("acl", backend=jt).enabled:
+        pytest.skip("requires ACL")
+    with jt.runtime.scope(use_cuda=1), jt.no_grad(), forbid_backend_fallbacks():
+        owner = _grad(*([1.] * 12))
+        grads = [jt.from_dlpack(owner._strided_view((8,), (1,), i).dlpack(), copy=False)
+                 for i in (0, 4)]
+        assert [g._storage_address for g in grads] == [
+            owner._storage_address, owner._storage_address + 4 * 4]
+        # No pending readers. Require the eager binding itself to handle
+        # the overlap instead of exercising a public API fallback.
+        before = _versions(grads)
+        norm, kind = jt.core._try_acl_eager_clip_grad_norm(grads, 2., 1e-6, jt.Var)
+        assert kind == 0 and norm.item() == pytest.approx(4.)
+        for old, new in zip(before, _versions(grads)):
+            assert old[:-1] == new[:-1] and new[-1] == old[-1] + 1
+        expected = np.ones(12, dtype=np.float32)
+        for start in (0, 4):
+            expected[start:start + 8] *= 2. / (4. + 1e-6)
+        np.testing.assert_allclose(owner.numpy(), expected, rtol=1e-6)

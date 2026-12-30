@@ -354,3 +354,65 @@ def test_all_runner_constructors_have_a_valid_registry_or_direct_owner():
             assert set(names) <= registered, (owner, set(names) - registered)
     assert checked and direct == direct_owners
     assert generic == {'UnaryOpRunner', 'BinaryOpRunner'}
+
+
+def test_clip_partial_launch_invalidates_versions_before_error(tmp_path):
+    """Inject a failed second bucket into the production ACL binding."""
+    import os
+    import shlex
+    import subprocess
+
+    fast = REPO_ROOT / "src/bindings/pyjt/fast"
+    header = (fast / "py_fast_internal.h").read_text()
+    binding = (fast / "py_fast_acl_eager.cc").read_text()
+    writes = _block_body(header, "inline void record_clip_writes(")
+    marker = "total_norm = std::move(vp);"
+    start = binding.index(marker, binding.index("PyObject* try_acl_eager_clip_grad_norm(")) + len(marker)
+    end = binding.index("return pack_clip_norm(", start)
+    driver = r'''
+#include <cassert>
+#include <stdexcept>
+#include <vector>
+using namespace std;
+#define Py_RETURN_NONE return false
+struct VarHolder {
+    int value = 2, version = 0;
+    void* mem_ptr = nullptr;
+    void record_inplace_write() { ++version; }
+};
+void record_clip_writes(const vector<VarHolder*>& holders) { WRITES }
+bool submit(int status, VarHolder& first, VarHolder& second) {
+    vector<VarHolder*> holders{&first, &second}, mut_ptrs = holders;
+    vector<int> numels{1,1}, dtypes{0,2};
+    auto* total_norm = &first;
+    double max_norm = 1., eps = 1e-6;
+    auto acl_fast_clip_grad_norm = [&](auto...) {
+        if (status == 0) return 0;
+        first.value /= 2;
+        if (status == -2) throw runtime_error("injected launch failure");
+        if (status < 0) return -1;
+        second.value /= 2;
+        return 1;
+    };
+    {
+        SUBMIT
+    return true;
+}
+int main() {
+    VarHolder a, b;
+    assert(!submit(0, a, b) && !a.version && !b.version);
+    for (int status : {-1, -2}) {
+        VarHolder x, y;
+        bool threw = false;
+        try { submit(status, x, y); } catch (const runtime_error&) { threw = true; }
+        assert(threw && x.value == 1 && y.value == 2 && x.version == 1 && y.version == 1);
+    }
+    assert(submit(1, a, b) && a.version == 1 && b.version == 1);
+}
+'''
+    unit = tmp_path / "clip_failure.cc"
+    unit.write_text(driver.replace("WRITES", writes).replace("SUBMIT", binding[start:end]))
+    executable = tmp_path / "clip_failure"
+    subprocess.run([*shlex.split(os.environ.get("CXX", "g++")), "-std=c++14",
+                    str(unit), "-o", str(executable)], check=True, timeout=60)
+    subprocess.run([str(executable)], check=True, timeout=10)

@@ -7,6 +7,7 @@
 // normalize, cosine_similarity, and count_nonzero kernels.
 #include "common.cuh"
 #include "ops/composite/adamw_lerp.h"
+#include "runtime/tensor_access.h"
 #include <type_traits>
 
 namespace jittor {
@@ -3762,18 +3763,11 @@ void cuda_fast_multi_tensor_norm(
 template <int Capacity>
 static bool mt_clip_overlaps(const MultiTensorLaunch<void*, Capacity>& launch) {
     if (launch.count < 2) return false;
-    struct Span { uintptr_t lo, hi; };
-    Span spans[Capacity];
-    constexpr uintptr_t widths[] = {4, 2, 2, 8};  // f32, f16, bf16, f64
-    for (int i = 0; i < launch.count; ++i) {
-        auto lo = reinterpret_cast<uintptr_t>(launch.ptr[i]);
-        spans[i] = {lo, lo + launch.numel[i] * widths[launch.dtype_id[i]]};
-    }
-    std::sort(spans, spans + launch.count,
-              [](const Span& a, const Span& b) { return a.lo < b.lo; });
-    for (int i = 1; i < launch.count; ++i)
-        if (spans[i - 1].hi > spans[i].lo) return true;
-    return false;
+    TensorAccess spans[Capacity];
+    constexpr size_t widths[] = {4, 2, 2, 8};  // f32, f16, bf16, f64
+    for (int i = 0; i < launch.count; ++i)
+        spans[i] = TensorAccess(launch.ptr[i], launch.numel[i], widths[launch.dtype_id[i]], true);
+    return has_overlapping_writes(spans, launch.count);
 }
 
 void cuda_fast_multi_tensor_clip_scale(

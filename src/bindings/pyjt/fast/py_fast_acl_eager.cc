@@ -540,19 +540,26 @@ PyObject* try_acl_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
         vp->finish_pending_liveness();
         total_norm = std::move(vp);
 
-        int rc = acl_fast_clip_grad_norm(
-            mut_ptrs.data(), numels.data(), dtypes.data(),
-            static_cast<int>(mut_ptrs.size()),
-            total_norm->mem_ptr, max_norm, eps);
+        int rc;
+        try {
+            rc = acl_fast_clip_grad_norm(
+                mut_ptrs.data(), numels.data(), dtypes.data(),
+                static_cast<int>(mut_ptrs.size()),
+                total_norm->mem_ptr, max_norm, eps);
+        } catch (...) {
+            // A later chunk may throw after the first write was submitted.
+            record_clip_writes(holders);
+            throw;
+        }
+        if (rc == 0) Py_RETURN_NONE;
+        // A partial launch cannot safely fall back. The backend only reports
+        // whether any write succeeded, so invalidate the full candidate set.
+        record_clip_writes(holders);
         if (rc < 0) {
             throw std::runtime_error(
                 "acl_fast_clip_grad_norm failed after mutating earlier gradient chunks");
         }
-        if (rc == 0) {
-            Py_RETURN_NONE;
-        }
     }
-    record_clip_writes(holders);
     return pack_clip_norm(result_type, move(total_norm), out_kind);
 #else
     (void)grads_obj; (void)max_norm; (void)eps; (void)result_type;

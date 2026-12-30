@@ -24,6 +24,7 @@
 #include "ops/composite/fused_adamw_op.h"
 #include "acl_runtime.h"
 #include "runtime/graph_capture.h"
+#include "runtime/tensor_access.h"
 #include "matmul_op_acl.h"
 #include <cstdlib>
 #include <cstring>
@@ -1662,6 +1663,8 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
         // Fall back for f16 (1) or other dtypes to preserve exact fp32
         // norm accumulation without risking fp16 per-tensor norm overflow.
         std::vector<int> b_f32, b_bf16;
+        std::vector<TensorAccess> writes;
+        writes.reserve(static_cast<size_t>(count));
         b_f32.reserve(static_cast<size_t>(count));
         b_bf16.reserve(static_cast<size_t>(count));
         for (int i = 0; i < count; ++i)
@@ -1672,6 +1675,7 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
                 continue;
             if (!ptrs[i])
                 return 0;
+            writes.emplace_back(ptrs[i], numels[i], dtypes[i] == 0 ? 4 : 2, true);
             if (dtypes[i] == 0)
                 b_f32.push_back(i);
             else
@@ -2014,6 +2018,21 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
             return true;
         };
 
+        // The norm uses the original values. Only scale writes need ordering,
+        // including aliases in different buckets or on opposite sides of a chunk.
+        if (has_overlapping_writes(writes.data(), writes.size()))
+        {
+            std::vector<int> one(1);
+            for (int i = 0; i < count; ++i)
+            {
+                if (numels[i] <= 0)
+                    continue;
+                one[0] = i;
+                if (!run_foreach_scale_bucket(one, dtypes[i] == 0 ? ACL_FLOAT : ACL_BF16))
+                    return any_mutated ? -1 : 0;
+            }
+            return 1;
+        }
         if (!b_f32.empty() && !run_foreach_scale_bucket(b_f32, ACL_FLOAT))
             return any_mutated ? -1 : 0;
         if (!b_bf16.empty() && !run_foreach_scale_bucket(b_bf16, ACL_BF16))
