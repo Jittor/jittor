@@ -85,6 +85,14 @@ def _fused_activation(x, act, *, inplace=False):
         fused = try_dispatch("linear_activation", x, act)
         if fused is not None:
             return fused
+    if (not inplace and _TRY_CUDA_LINEAR_EPILOGUE is not None
+            and not _RESIDUAL_OFFERS
+            and act in ("relu", "gelu_tanh")
+            and jt.flags.no_grad and not jt.flags.amp_reg and jt.flags.keep_graph == 0
+            and isinstance(x, jt.Var) and not x.is_finished):
+        fused = _TRY_CUDA_LINEAR_EPILOGUE(x, act)
+        if fused is not None:
+            return fused
     if not _RESIDUAL_OFFERS or x.is_finished:
         return None
     add, storage = x, False
@@ -118,6 +126,7 @@ def _fused_activation(x, act, *, inplace=False):
 
 
 _CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
+_TRY_CUDA_LINEAR_EPILOGUE = getattr(jt.core, "_try_cuda_linear_epilogue_consumer", None)
 _ORIG_TRY_DISPATCH = try_dispatch
 
 

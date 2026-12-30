@@ -2111,6 +2111,64 @@ class TestTorchNumericalFidelity(unittest.TestCase):
         self.assertIn("native", record.detail)
         self.assertIn("device", record.detail)
 
+    def test_trace_forward_backward_empty_and_transposed(self):
+        """Verify torch.trace preserves values, dtype, placement, and gradients on CPU
+        and active accelerator across square, rectangular, empty, and transposed inputs."""
+        rng = np.random.default_rng(19)
+        devices = [d for d in get_all_device_types() if d in ("cpu", "cuda")]
+        if not devices:
+            devices = ["cpu"]
+        for dev in devices:
+            for shape in ((6, 6), (4, 7), (7, 4), (0, 5)):
+                mat = rng.standard_normal(shape).astype(np.float32)
+                expected = float(np.trace(mat)) if min(shape) > 0 else 0.0
+                x = torch.tensor(mat, device=dev, dtype=torch.float32)
+                with torch.no_grad():
+                    y = torch.trace(x)
+                    yt = torch.trace(x.t())
+                self.assertEqual(y.dtype, torch.float32)
+                self.assertEqual(y.device.type, x.device.type)
+                self.assertEqual(yt.device.type, x.device.type)
+                np.testing.assert_allclose(float(y.cpu().item()), expected, rtol=1e-5, atol=1e-5)
+                np.testing.assert_allclose(float(yt.cpu().item()), expected, rtol=1e-5, atol=1e-5)
+
+                want_g = np.eye(shape[0], shape[1], dtype=np.float32)
+                xg = torch.tensor(mat, device=dev, dtype=torch.float32, requires_grad=True)
+                yg = torch.trace(xg)
+                self.assertEqual(yg.dtype, torch.float32)
+                self.assertEqual(yg.device.type, xg.device.type)
+                np.testing.assert_allclose(float(yg.detach().cpu().item()), expected, rtol=1e-5, atol=1e-5)
+                yg.backward()
+                self.assertEqual(xg.grad.dtype, torch.float32)
+                self.assertEqual(xg.grad.device.type, xg.device.type)
+                np.testing.assert_allclose(xg.grad.cpu().numpy(), want_g, rtol=1e-5, atol=1e-5)
+
+                xgt = torch.tensor(mat, device=dev, dtype=torch.float32, requires_grad=True)
+                ygt = torch.trace(xgt.t())
+                self.assertEqual(ygt.device.type, xgt.device.type)
+                np.testing.assert_allclose(float(ygt.detach().cpu().item()), expected, rtol=1e-5, atol=1e-5)
+                ygt.backward()
+                self.assertEqual(xgt.grad.device.type, xgt.device.type)
+                np.testing.assert_allclose(xgt.grad.cpu().numpy(), want_g, rtol=1e-5, atol=1e-5)
+
+            for np_dt, torch_dt, fill_val in (
+                (np.int8, torch.int8, 100),
+                (np.uint8, torch.uint8, 200),
+                (np.int32, torch.int32, 100000),
+                (np.int64, torch.int64, 1000000),
+            ):
+                imat = np.full((4, 4), fill_val, dtype=np_dt)
+                xi = torch.tensor(imat, device=dev, dtype=torch_dt)
+                yi = torch.trace(xi)
+                self.assertEqual(yi.dtype, torch.int64)
+                self.assertEqual(tuple(yi.shape), ())
+                self.assertEqual(int(yi.cpu().item()), 4 * fill_val)
+                xe = torch.tensor(np.zeros((0, 4), dtype=np_dt), device=dev, dtype=torch_dt)
+                ye = torch.trace(xe)
+                self.assertEqual(ye.dtype, torch.int64)
+                self.assertEqual(tuple(ye.shape), ())
+                self.assertEqual(int(ye.cpu().item()), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
