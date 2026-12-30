@@ -48,6 +48,7 @@ def test_acl_adapters_are_alive_when_workspace_shutdown_begins(tmp_path):
 #include <mutex>
 #include <set>
 #include <utility>
+#include <vector>
 using aclrtStream = void*;
 using aclrtEvent = void*;
 struct StreamRecord {};
