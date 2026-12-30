@@ -3349,11 +3349,18 @@ static void launch_precompiled_single_cuda_op(const PrecompiledDesc& d) {
                     && (d.dtype_id <= 2 || d.dtype_id == 17 || d.dtype_id == 18)) {
                 const int eff_dt = (d.dtype_id == 17) ? 1 : ((d.dtype_id == 18) ? 2 : d.dtype_id);
                 const int out_f32 = (d.dtype_id == 17 || d.dtype_id == 18) ? 1 : 0;
-                Allocator* alloc = get_allocator(Device{BackendId::Cuda, d.out->device_id}, false);
-                Allocation scratch(alloc, cuda_fast_reduce_full_scratch_bytes(d.width));
-                cuda_fast_reduce_full_fp(
-                    d.a->mem_ptr, d.out->mem_ptr, scratch.ptr,
-                    d.width, d.op_code, eff_dt, out_f32);
+                const size_t sbytes = cuda_fast_reduce_full_scratch_bytes(d.width);
+                if (sbytes > 0) {
+                    Allocator* alloc = get_allocator(Device{BackendId::Cuda, d.out->device_id}, false);
+                    Allocation scratch(alloc, sbytes);
+                    cuda_fast_reduce_full_fp(
+                        d.a->mem_ptr, d.out->mem_ptr, scratch.ptr,
+                        d.width, d.op_code, eff_dt, out_f32);
+                } else {
+                    cuda_fast_reduce_full_fp(
+                        d.a->mem_ptr, d.out->mem_ptr, nullptr,
+                        d.width, d.op_code, eff_dt, out_f32);
+                }
             } else {
                 cuda_fast_reduce_lastdim(d.a->mem_ptr, d.out->mem_ptr,
                     d.n, d.width, d.op_code, d.dtype_id, d.extra);
@@ -3391,6 +3398,26 @@ bool try_run_single_cuda_op_fast(
     (void)exe; (void)op; (void)vars; (void)device_sync; (void)weak_sync; (void)entry_device;
     return false;
 #else
+    // Fast single-op collapse for an exclusive planning-time cuBLASLt linear +
+    // activation consumer when all three linear operands are already finished.
+    // Declines cleanly without mutating state whenever any exclusivity, policy,
+    // or operand-readiness check fails, leaving full build_exec_plan intact.
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (op && op->flag(OpFlags::_has_gopt) && vars.size() == 1
+            && !check_graph && !keep_graph && !save_mem && !use_threading
+            && !graph_capture_active() && !profiler_enable && !profile_memory_enable
+            && !trace_py_var && !step_trace_active() && reuse_dying_inputs != 2 && !V_ON(1)
+            && op->is_op(op_ids::code())) {
+        auto* cop = static_cast<CodeOp*>(op);
+        if (cop->linear_epilogue_consumer.active) {
+            std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
+            SetupFreeBuffer defer_rewrites;
+            if (cop->try_fuse_linear_epilogue(/*planning_held=*/false)) {
+                cop->set_flag(OpFlags::_has_gopt, 0);
+            }
+        }
+    }
+#endif
     // A pending first data input already rules out single-op dispatch.
     // Avoid the device, allocator and placement probes for a lazy chain.
     if (op && !op->_inputs.empty() && !op->_inputs.front().is_control()

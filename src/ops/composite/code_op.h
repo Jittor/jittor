@@ -501,6 +501,7 @@ struct CodeOp : Op {
     void init_multi_outputs(const vector<NanoVector>& shapes, const vector<NanoString>& dtypes);
     // @pybind(None)
     CodeOp(NanoVector shape, NanoString dtype, vector<Var*>&& inputs, NativeCudaCode native);
+    bool try_fuse_linear_epilogue(bool planning_held);
     void graph_optimize() override;
     void run() override;
     DECLARE_jit_run;

@@ -1000,27 +1000,26 @@ CodeOp::CodeOp(NanoVector shape, NanoString dtype, vector<Var*>&& inputs, Native
     set_flag(OpFlags::_cuda);
 }
 
-void CodeOp::graph_optimize() {
-    if (!linear_epilogue_consumer.active) return;
+bool CodeOp::try_fuse_linear_epilogue(bool planning_held) {
+    if (!linear_epilogue_consumer.active) return false;
     const auto cons = linear_epilogue_consumer;
-    linear_epilogue_consumer.active = false;
-    if (!cons.fused_cuda_source || cons.capture || cons.rows < 16) return;
+    if (!cons.fused_cuda_source || cons.capture || cons.rows < 16) return false;
     if (!runtime_flag_no_grad() || amp_reg || keep_graph != 0
             || graph_capture_active() || state_capture_active()
             || backend_deterministic_algorithms_enabled()
             || accelerator_backend_id() != BackendId::Cuda
             || requested_backend() != BackendId::Cuda
             || rematerialization_owner != 0)
-        return;
+        return false;
     if (Op::_inputs.size() != 1 || Op::_outputs.size() != 1
             || _inputs.size() != 1 || _outputs.size() != 1)
-        return;
+        return false;
     if (Op::_inputs[0].is_control() || Op::_outputs[0].index < 0)
-        return;
+        return false;
     Var* y = _inputs[0];
     Var* out = _outputs[0];
     if (!y || !out || Op::_inputs[0].node != y || Op::_outputs[0].node != out)
-        return;
+        return false;
     // Execution-planning exclusivity: do not retire `y` if any Python holder,
     // second graph consumer, storage alias, capture owner, or mutation observes it.
     if (y->is_finished() || y->holder || y->allocator || y->mem_ptr
@@ -1041,11 +1040,11 @@ void CodeOp::graph_optimize() {
             || y->_outputs.front().node != this
             || y->_outputs.front().index < 0
             || !y->input())
-        return;
+        return false;
     if (auto y_sv = y->peek_storage_version()) {
         if (y_sv->value.load(std::memory_order_relaxed) != 0
                 || y_sv->externally_visible.load(std::memory_order_relaxed))
-            return;
+            return false;
     }
     auto* prod = dynamic_cast<CodeOp*>(y->input());
     if (!prod || prod == this
@@ -1053,28 +1052,32 @@ void CodeOp::graph_optimize() {
             || !prod->linear_epilogue_offer.active
             || prod->rematerialization_owner != 0
             || prod->requested_backend() != BackendId::Cuda)
-        return;
-    const int internal = 1 + (!prod->is_stop_grad() && prod->liveness.forward.active());
-    if (y->liveness.forward.count() != internal) return;
+        return false;
+    const int internal = (planning_held ? 1 : 0)
+        + (!prod->is_stop_grad() && prod->liveness.forward.active());
+    if (y->liveness.forward.count() != internal) return false;
     if (prod->Op::_inputs.size() != 3 || prod->Op::_outputs.size() != 1
             || prod->_inputs.size() != 3 || prod->_outputs.size() != 1)
-        return;
+        return false;
     if (prod->_outputs[0] != y || prod->Op::_outputs[0].node != y
             || prod->Op::_outputs[0].index < 0)
-        return;
+        return false;
     for (size_t i = 0; i < 3; ++i) {
         if (prod->Op::_inputs[i].is_control()
                 || prod->Op::_inputs[i].node != prod->_inputs[i])
-            return;
+            return false;
     }
     const auto& offer = prod->linear_epilogue_offer;
     if (offer.rows != cons.rows || offer.cin != cons.cin
             || offer.cout != cons.cout || offer.dtype != cons.dtype
             || offer.capture != cons.capture)
-        return;
+        return false;
     Var* a = prod->_inputs[0];
     Var* w = prod->_inputs[1];
     Var* b = prod->_inputs[2];
+    if (!planning_held && (!a || !w || !b
+            || !a->is_finished() || !w->is_finished() || !b->is_finished()))
+        return false;
     auto dense_cuda = [&](Var* v) {
         return v && !v->flags.get(NodeFlags::_queued_for_free)
             && v->dtype() == out->dtype()
@@ -1092,7 +1095,7 @@ void CodeOp::graph_optimize() {
             || !out->is_stop_grad() || !out->is_contiguous()
             || out->storage_offset_bytes != 0
             || out->has_dynamic_shape() || out->has_unresolved_storage_layout())
-        return;
+        return false;
     if (a->shape.size() < 2 || w->shape.size() != 2 || b->shape.size() != 1
             || out->shape.size() != a->shape.size()
             || w->shape[0] != offer.cout || w->shape[1] != offer.cin
@@ -1101,9 +1104,9 @@ void CodeOp::graph_optimize() {
             || out->shape[out->shape.size() - 1] != offer.cout
             || a->num != offer.rows * offer.cin
             || out->num != offer.rows * offer.cout)
-        return;
+        return false;
     for (int i = 0; i + 1 < a->shape.size(); ++i) {
-        if (out->shape[i] != a->shape[i]) return;
+        if (out->shape[i] != a->shape[i]) return false;
     }
     auto version_unchanged = [](Var* v, const StorageVersionPtr& tok, uint64 ver) {
         auto cur = v->peek_storage_version();
@@ -1118,8 +1121,9 @@ void CodeOp::graph_optimize() {
     if (!version_unchanged(a, offer.x_ver_token, offer.x_ver)
             || !version_unchanged(w, offer.w_ver_token, offer.w_ver)
             || !version_unchanged(b, offer.b_ver_token, offer.b_ver))
-        return;
+        return false;
     // Rewrite atomically into the single fused cuBLASLt linear+bias+activation kernel.
+    linear_epilogue_consumer.active = false;
     float32_precision = prod->float32_precision;
     backend = prod->backend;
     native_cuda_code = {};
@@ -1135,6 +1139,13 @@ void CodeOp::graph_optimize() {
     prod->linear_epilogue_offer.active = false;
     prod->release_inputs();
     prod->_inputs.clear();
+    return true;
+}
+
+void CodeOp::graph_optimize() {
+    if (!linear_epilogue_consumer.active) return;
+    try_fuse_linear_epilogue(/*planning_held=*/true);
+    linear_epilogue_consumer.active = false;
 }
 
 void CodeOp::run() {

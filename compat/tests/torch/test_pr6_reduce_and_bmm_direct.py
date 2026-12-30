@@ -7,14 +7,14 @@ import torch
 from jittor._runtime.dispatch import override_kernel
 
 
-def _has_nvidia_cuda():
-    return (
-        torch.cuda.is_available()
+def _skip_unless_nvidia_cuda():
+    if not (
+        jt.has_cuda
         and getattr(jt.compiler, "has_cuda", False)
-        and not getattr(jt.compiler, "has_rocm", False)
-        and not getattr(jt.compiler, "has_acl", False)
-    )
-
+        and not getattr(jt.compiler, "is_rocm", False)
+        and not getattr(jt.compiler, "is_corex", False)
+    ):
+        pytest.skip("requires NVIDIA CUDA")
 
 def _ready(t):
     t.sync()
@@ -24,8 +24,7 @@ def _ready(t):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("shape", [(64, 128), (256, 1024), (2048, 4096)])
 def test_direct_sum_mean_lastdim_and_full_parity(dtype, shape):
-    if not _has_nvidia_cuda():
-        pytest.skip("requires NVIDIA CUDA")
+    _skip_unless_nvidia_cuda()
     rng = np.random.default_rng(1234 + shape[0])
     arr = rng.standard_normal(shape).astype(np.float32) * 0.25
     x = _ready(torch.tensor(arr, dtype=dtype, device="cuda"))
@@ -67,8 +66,7 @@ def test_direct_sum_mean_lastdim_and_full_parity(dtype, shape):
 
 
 def test_full_reduce_overflow_recovery_and_specials():
-    if not _has_nvidia_cuda():
-        pytest.skip("requires NVIDIA CUDA")
+    _skip_unless_nvidia_cuda()
     with torch.no_grad():
         x_ovf = _ready(torch.full((2048, 4096), 1e35, dtype=torch.bfloat16, device="cuda"))
         m_ovf = x_ovf.mean()
@@ -101,8 +99,7 @@ def test_full_reduce_overflow_recovery_and_specials():
 
 
 def test_reduce_guards_int_promotion_out_dtype_grad_and_affine_mean():
-    if not _has_nvidia_cuda():
-        pytest.skip("requires NVIDIA CUDA")
+    _skip_unless_nvidia_cuda()
     with torch.no_grad():
         xi = _ready(torch.ones((16, 32), dtype=torch.int32, device="cuda"))
         si = xi.sum()
@@ -140,8 +137,7 @@ def test_reduce_guards_int_promotion_out_dtype_grad_and_affine_mean():
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("shape", [(8, 32, 64, 48), (16, 128, 64, 128)])
 def test_direct_bmm_rank3_parity_and_guards(dtype, shape):
-    if not _has_nvidia_cuda():
-        pytest.skip("requires NVIDIA CUDA")
+    _skip_unless_nvidia_cuda()
     B, M, K, N = shape
     a = _ready(torch.randn((B, M, K), dtype=dtype, device="cuda") * 0.2)
     b = _ready(torch.randn((B, K, N), dtype=dtype, device="cuda") * 0.2)
@@ -168,8 +164,7 @@ def test_direct_bmm_rank3_parity_and_guards(dtype, shape):
 
 
 def test_direct_bmm_declines_tiny_f32_row_product_transpose_deterministic_and_override():
-    if not _has_nvidia_cuda():
-        pytest.skip("requires NVIDIA CUDA")
+    _skip_unless_nvidia_cuda()
     with torch.no_grad():
         a_tiny = _ready(torch.randn((8, 16, 4), dtype=torch.float32, device="cuda"))
         b_tiny = _ready(torch.randn((8, 4, 16), dtype=torch.float32, device="cuda"))

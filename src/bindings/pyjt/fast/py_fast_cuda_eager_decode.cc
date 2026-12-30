@@ -5911,8 +5911,20 @@ static inline bool has_custom_op_dispatch_obj(PyObject* obj) {
 }
 
 static inline bool native_op_delegate_matches(PyObject* key, PyObject* expected) {
-    if (!expected || !nop_native_ops || !PyDict_CheckExact(nop_native_ops)) return false;
-    return PyDict_GetItem(nop_native_ops, key) == expected;
+    if (!expected || !nop_native_ops) return false;
+    if (PyDict_CheckExact(nop_native_ops))
+        return PyDict_GetItem(nop_native_ops, key) == expected;
+    if (Py_TYPE(nop_native_ops) == &PyDictProxy_Type) {
+        PyObject* v = PyObject_GetItem(nop_native_ops, key);
+        if (!v) {
+            if (PyErr_ExceptionMatches(PyExc_KeyError)) PyErr_Clear();
+            return false;
+        }
+        const bool ok = (v == expected);
+        Py_DECREF(v);
+        return ok;
+    }
+    return false;
 }
 
 // Pure C++ mirror of compat/torch/native_api.py::_ordinary_gather_context()
@@ -6011,17 +6023,50 @@ static bool gather_fast_env_ready(bool& did_ensure) {
     PyObject* solo_state = PyTuple_GET_ITEM(fast, 1);
     if (!PyModule_Check(disp_mod) || !PyList_CheckExact(solo_state) || PyList_GET_SIZE(solo_state) != 2)
         return false;
-    if (PyList_GET_ITEM(solo_state, 1) != Py_True) return false;
     PyObject* d_disp = PyModule_GetDict(disp_mod);
     if (!d_disp) return false;
     PyObject* gen_now = PyDict_GetItem(d_disp, k_gen);
     PyObject* gen_cached = PyList_GET_ITEM(solo_state, 0);
     if (!gen_now || !gen_cached || !PyLong_CheckExact(gen_now) || !PyLong_CheckExact(gen_cached))
         return false;
-    if (PyLong_AsLongLong(gen_now) != PyLong_AsLongLong(gen_cached) || PyErr_Occurred()) {
-        if (PyErr_Occurred()) PyErr_Clear();
+    long long gen_now_v = PyLong_AsLongLong(gen_now);
+    long long gen_cached_v = PyLong_AsLongLong(gen_cached);
+    if (PyErr_Occurred()) {
+        PyErr_Clear();
         return false;
     }
+    if (gen_now_v != gen_cached_v) {
+        // Cold start (_GATHER_SOLO_STATE == [-1, False]) or generation bumped
+        // after override_kernel exited: refresh once via _only_builtin_cuda_provider.
+        static PyObject* k_cgc = PyUnicode_InternFromString("_CANONICAL_GATHER_CUDA");
+        static PyObject* k_cgs = PyUnicode_InternFromString("_CANONICAL_GATHER_SUPPORTS");
+        static PyObject* k_tg = PyUnicode_InternFromString("tensor.gather");
+        PyObject* obcp = PyTuple_GET_ITEM(fast, 11);
+        PyObject* cgc = PyDict_GetItem(d_ai, k_cgc);
+        PyObject* cgs = PyDict_GetItem(d_ai, k_cgs);
+        if (!obcp || !cgc || !cgs) return false;
+        did_ensure = true;
+        PyObject* ob_args[3] = {k_tg, cgc, cgs};
+        PyObject* ok_obj = PyObject_Vectorcall(obcp, ob_args, 3, nullptr);
+        if (!ok_obj) {
+            PyErr_Clear();
+            return false;
+        }
+        bool ok = (ok_obj == Py_True);
+        Py_DECREF(ok_obj);
+        if (!ok) return false;
+        gen_now = PyDict_GetItem(d_disp, k_gen);
+        gen_cached = PyList_GET_ITEM(solo_state, 0);
+        if (!gen_now || !gen_cached || !PyLong_CheckExact(gen_now) || !PyLong_CheckExact(gen_cached))
+            return false;
+        gen_now_v = PyLong_AsLongLong(gen_now);
+        gen_cached_v = PyLong_AsLongLong(gen_cached);
+        if (PyErr_Occurred() || gen_now_v != gen_cached_v) {
+            if (PyErr_Occurred()) PyErr_Clear();
+            return false;
+        }
+    }
+    if (PyList_GET_ITEM(solo_state, 1) != Py_True) return false;
     PyObject* orig_try = PyTuple_GET_ITEM(fast, 2);
     if (PyDict_GetItem(d_ai, k_try) != orig_try
             || PyDict_GetItem(d_disp, k_try) != orig_try
@@ -6111,7 +6156,7 @@ static PyObject* fast_torch_sigmoid_lazy_cuda(PyObject* x_obj) {
     }
     auto* xh = GET_RAW_PTR(VarHolder, x_obj);
     Var* xv = xh->var;
-    if (!xv) return nullptr;
+    if (!xv || xv->is_meta) return nullptr;
     const NanoString dt = xv->dtype();
     if ((dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16)
             || !xv->placement.explicit_backend

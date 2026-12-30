@@ -1,7 +1,6 @@
 import cProfile
 import gc
-import subprocess
-import sys
+from _helpers.child_process import run_python_child
 import warnings
 
 import numpy as np
@@ -79,13 +78,8 @@ with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
             exp = lt.lt_linear_cuda(x, w, b)._fuse_activation[1](act)
             np.testing.assert_array_equal(got.float().cpu().numpy(), exp.float().cpu().numpy())
 """
-    res = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    res = run_python_child(["-c", code], text=True, check=False, merge_stderr=True)
+    assert res.returncode == 0, f"output:\n{res.stdout}"
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])

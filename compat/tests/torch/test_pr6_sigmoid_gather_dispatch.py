@@ -1,3 +1,5 @@
+import cProfile
+from _helpers.child_process import run_python_child
 """Regression tests for 16f sigmoid NaN/eager parity and fast torch.gather dispatch."""
 
 import numpy as np
@@ -101,6 +103,15 @@ def test_torch_gather_fast_dispatch_parity_and_guards(dtype):
     with torch.no_grad():
         out = torch.gather(x, 1, idx)
         assert out.is_finished, f"expected direct-exec gather for {dtype}"
+        prof = cProfile.Profile()
+        out_fast = prof.runcall(torch.gather, x, 1, idx)
+        py_frames = [
+            (e.code.co_filename, e.code.co_name, e.callcount)
+            for e in prof.getstats()
+            if not isinstance(e.code, str)
+        ]
+        assert py_frames == [], f"torch.gather executed Python frames instead of pure C++: {py_frames}"
+        assert out_fast.is_finished
         assert out.dtype == dtype and out.device.type == "cuda"
         ref = np.take_along_axis(x.float().cpu().numpy(), idx.cpu().numpy(), axis=1)
         np.testing.assert_allclose(out.float().cpu().numpy(), ref, rtol=0, atol=0)
@@ -164,9 +175,20 @@ def test_torch_gather_autograd_override_device_ctx_and_strict_bounds():
         ref3 = np.take_along_axis(x3.cpu().numpy(), idx3.cpu().numpy(), axis=2)
         np.testing.assert_allclose(y3.cpu().numpy(), ref3, rtol=0, atol=0)
 
-    bad_idx = _ready(torch.tensor([[-1, 0]], dtype=torch.int64, device="cuda"))
-    small_x = _ready(torch.randn((1, 4), dtype=torch.float32, device="cuda"))
-    with torch.no_grad(), pytest.raises(IndexError):
-        out_bad = torch.gather(small_x, 1, bad_idx)
-        out_bad.sync()
-        jt.sync_all(True)
+    # Run CUDA out-of-bounds gather check in a child process because a GPU
+    # strict-bounds trap intentionally marks the process CUDA context sticky.
+    oob_code = (
+        "import torch, jittor as jt\n"
+        "bad_idx = torch.tensor([[-1, 0]], dtype=torch.int64, device='cuda'); bad_idx.sync()\n"
+        "small_x = torch.randn((1, 4), dtype=torch.float32, device='cuda'); small_x.sync()\n"
+        "with torch.no_grad():\n"
+        "    try:\n"
+        "        out_bad = torch.gather(small_x, 1, bad_idx)\n"
+        "        out_bad.sync()\n"
+        "        jt.sync_all(True)\n"
+        "    except IndexError:\n"
+        "        raise SystemExit(0)\n"
+        "raise SystemExit(2)\n"
+    )
+    res = run_python_child(["-c", oob_code], text=True, check=False, merge_stderr=True)
+    assert res.returncode == 0, f"expected IndexError (rc=0), got rc={res.returncode}\n{res.stdout}"

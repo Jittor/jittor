@@ -1688,7 +1688,8 @@ __device__ __forceinline__ double warp_allsum_f64(double v) {
 
 static inline int full_reduce_blocks(int64_t n) {
     if (n <= 0) return 1;
-    int64_t b = (n + 4095) / 4096;
+    const int64_t work = (n >= 4) ? (n >> 2) : n;
+    int64_t b = (work + 255) / 256;
     if (b < 1) b = 1;
     if (b > 256) b = 256;
     return static_cast<int>(b);
@@ -1712,10 +1713,12 @@ __global__ __launch_bounds__(256) void k_reduce_full_stage1(
             const int64_t n4 = n >> 2;
             const int64_t tail = n4 << 2;
             const float4* p4 = reinterpret_cast<const float4*>(p);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
             for (int64_t i = gid; i < n4; i += gstride) {
                 float4 v = p4[i];
-                acc += (v.x + v.y) + (v.z + v.w);
+                s0 += v.x; s1 += v.y; s2 += v.z; s3 += v.w;
             }
+            acc = (s0 + s1) + (s2 + s3);
             if (blockIdx.x == 0 && tail + tid < n) {
                 acc += p[tail + tid];
             }
@@ -1729,14 +1732,16 @@ __global__ __launch_bounds__(256) void k_reduce_full_stage1(
             const int64_t n8 = n >> 3;
             const int64_t tail = n8 << 3;
             const uint4* p8 = reinterpret_cast<const uint4*>(p);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
             for (int64_t i = gid; i < n8; i += gstride) {
                 uint4 v = p8[i];
                 float a, b;
-                unpack_pair_16f<IS_BF16>(v.x, a, b); acc += a + b;
-                unpack_pair_16f<IS_BF16>(v.y, a, b); acc += a + b;
-                unpack_pair_16f<IS_BF16>(v.z, a, b); acc += a + b;
-                unpack_pair_16f<IS_BF16>(v.w, a, b); acc += a + b;
+                unpack_pair_16f<IS_BF16>(v.x, a, b); s0 += a + b;
+                unpack_pair_16f<IS_BF16>(v.y, a, b); s1 += a + b;
+                unpack_pair_16f<IS_BF16>(v.z, a, b); s2 += a + b;
+                unpack_pair_16f<IS_BF16>(v.w, a, b); s3 += a + b;
             }
+            acc = (s0 + s1) + (s2 + s3);
             if (blockIdx.x == 0 && tail + tid < n) {
                 acc += load_elem_f32<DTYPE>(p, tail + tid);
             }
@@ -1802,6 +1807,91 @@ __global__ __launch_bounds__(256) void k_reduce_full_stage2(
         }
     }
 
+    if (tid == 0) {
+        if constexpr (OP == 1) {
+            total /= static_cast<double>(n);
+        }
+        store_reduce_out<DTYPE, OUT_F32>(out, 0, static_cast<float>(total));
+    }
+}
+
+static constexpr int64_t kFullReduceOneBlockMax = 16384;
+
+template <int DTYPE, int OP, bool OUT_F32>
+__global__ __launch_bounds__(1024) void k_reduce_full_oneblock(
+    const void* __restrict__ xp, void* __restrict__ out, int64_t n
+) {
+    constexpr int NUM_WARPS = 32;
+    __shared__ float s_f32[NUM_WARPS];
+    __shared__ double s_f64[NUM_WARPS];
+    __shared__ int s_recompute;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    float acc = 0.0f;
+    if constexpr (DTYPE == 0) {
+        const float* p = static_cast<const float*>(xp);
+        if (n >= 16 && (reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
+            const int64_t n4 = n >> 2;
+            const int64_t tail = n4 << 2;
+            const float4* p4 = reinterpret_cast<const float4*>(p);
+            for (int64_t i = tid; i < n4; i += 1024) {
+                float4 v = p4[i];
+                acc += (v.x + v.y) + (v.z + v.w);
+            }
+            if (tail + tid < n) acc += p[tail + tid];
+        } else {
+            for (int64_t i = tid; i < n; i += 1024) acc += p[i];
+        }
+    } else {
+        constexpr bool IS_BF16 = (DTYPE == 2);
+        const uint16_t* p = static_cast<const uint16_t*>(xp);
+        if (n >= 32 && (reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
+            const int64_t n8 = n >> 3;
+            const int64_t tail = n8 << 3;
+            const uint4* p8 = reinterpret_cast<const uint4*>(p);
+            for (int64_t i = tid; i < n8; i += 1024) {
+                uint4 v = p8[i];
+                float a, b;
+                unpack_pair_16f<IS_BF16>(v.x, a, b); acc += a + b;
+                unpack_pair_16f<IS_BF16>(v.y, a, b); acc += a + b;
+                unpack_pair_16f<IS_BF16>(v.z, a, b); acc += a + b;
+                unpack_pair_16f<IS_BF16>(v.w, a, b); acc += a + b;
+            }
+            if (tail + tid < n) acc += load_elem_f32<DTYPE>(p, tail + tid);
+        } else {
+            for (int64_t i = tid; i < n; i += 1024) {
+                acc += load_elem_f32<DTYPE>(p, i);
+            }
+        }
+    }
+    acc = warp_allsum_f32(acc);
+    if (lane == 0) s_f32[wid] = acc;
+    __syncthreads();
+    double total = 0.0;
+    if (wid == 0) {
+        double v = static_cast<double>(s_f32[lane]);
+        v = warp_allsum_f64(v);
+        if (lane == 0) {
+            total = v;
+            s_recompute = isfinite(total) ? 0 : 1;
+        }
+    }
+    __syncthreads();
+    if (s_recompute) {
+        double racc = 0.0;
+        for (int64_t i = tid; i < n; i += 1024) {
+            racc += static_cast<double>(load_elem_f32<DTYPE>(xp, i));
+        }
+        racc = warp_allsum_f64(racc);
+        if (lane == 0) s_f64[wid] = racc;
+        __syncthreads();
+        if (wid == 0) {
+            double v = s_f64[lane];
+            v = warp_allsum_f64(v);
+            if (lane == 0) total = v;
+        }
+    }
     if (tid == 0) {
         if constexpr (OP == 1) {
             total /= static_cast<double>(n);
@@ -3261,6 +3351,7 @@ static void dispatch_reduce_bool_cnz(
 }
 
 size_t cuda_fast_reduce_full_scratch_bytes(int64_t n) {
+    if (n <= kFullReduceOneBlockMax) return 0;
     return static_cast<size_t>(full_reduce_blocks(n)) * sizeof(float);
 }
 
@@ -3268,10 +3359,28 @@ void cuda_fast_reduce_full_fp(
     const void* x, void* out, void* scratch,
     int64_t n, int op, int dtype_id, int out_f32
 ) {
-    if (n <= 0 || !scratch || (op != 0 && op != 1) || dtype_id < 0 || dtype_id > 2) return;
+    if (n <= 0 || (op != 0 && op != 1) || dtype_id < 0 || dtype_id > 2) return;
+    cudaStream_t st = fast_ops_stream();
+    if (n <= kFullReduceOneBlockMax) {
+        auto run_one = [&](auto dt_tag) {
+            constexpr int DT = decltype(dt_tag)::value;
+            if (out_f32) {
+                if (op == 0) k_reduce_full_oneblock<DT, 0, true><<<1, 1024, 0, st>>>(x, out, n);
+                else         k_reduce_full_oneblock<DT, 1, true><<<1, 1024, 0, st>>>(x, out, n);
+            } else {
+                if (op == 0) k_reduce_full_oneblock<DT, 0, false><<<1, 1024, 0, st>>>(x, out, n);
+                else         k_reduce_full_oneblock<DT, 1, false><<<1, 1024, 0, st>>>(x, out, n);
+            }
+        };
+        if (dtype_id == 0) run_one(std::integral_constant<int, 0>{});
+        else if (dtype_id == 1) run_one(std::integral_constant<int, 1>{});
+        else run_one(std::integral_constant<int, 2>{});
+        checkCudaErrors(cudaGetLastError());
+        return;
+    }
+    if (!scratch) return;
     const int blocks = full_reduce_blocks(n);
     float* partial = static_cast<float*>(scratch);
-    cudaStream_t st = fast_ops_stream();
     auto run = [&](auto dt_tag) {
         constexpr int DT = decltype(dt_tag)::value;
         k_reduce_full_stage1<DT><<<blocks, 256, 0, st>>>(x, partial, n);

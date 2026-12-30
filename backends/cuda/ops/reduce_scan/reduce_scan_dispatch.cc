@@ -241,12 +241,19 @@ PyObject* cuda_dispatch_reduce_ext(PyObject* const* args, Py_ssize_t nargs) {
                                     return true;
                                 case 6:
                                     if (rows == 1 && width > 4096 && eff_dt <= 2) {
-                                        Allocator* alloc = get_allocator(
-                                            Device{BackendId::Cuda, sc.device_id()}, false);
-                                        Allocation scratch(alloc, cuda_fast_reduce_full_scratch_bytes(width));
-                                        cuda_fast_reduce_full_fp(
-                                            xv->mem_ptr, out->mem_ptr, scratch.ptr,
-                                            width, 0, eff_dt, 0);
+                                        const size_t sbytes = cuda_fast_reduce_full_scratch_bytes(width);
+                                        if (sbytes > 0) {
+                                            Allocator* alloc = get_allocator(
+                                                Device{BackendId::Cuda, sc.device_id()}, false);
+                                            Allocation scratch(alloc, sbytes);
+                                            cuda_fast_reduce_full_fp(
+                                                xv->mem_ptr, out->mem_ptr, scratch.ptr,
+                                                width, 0, eff_dt, 0);
+                                        } else {
+                                            cuda_fast_reduce_full_fp(
+                                                xv->mem_ptr, out->mem_ptr, nullptr,
+                                                width, 0, eff_dt, 0);
+                                        }
                                     } else {
                                         cuda_fast_reduce_lastdim(
                                             xv->mem_ptr, out->mem_ptr, rows, width, 0, eff_dt,
@@ -255,12 +262,19 @@ PyObject* cuda_dispatch_reduce_ext(PyObject* const* args, Py_ssize_t nargs) {
                                     return true;
                                 case 7:
                                     if (rows == 1 && width > 4096 && eff_dt <= 2) {
-                                        Allocator* alloc = get_allocator(
-                                            Device{BackendId::Cuda, sc.device_id()}, false);
-                                        Allocation scratch(alloc, cuda_fast_reduce_full_scratch_bytes(width));
-                                        cuda_fast_reduce_full_fp(
-                                            xv->mem_ptr, out->mem_ptr, scratch.ptr,
-                                            width, 1, eff_dt, 0);
+                                        const size_t sbytes = cuda_fast_reduce_full_scratch_bytes(width);
+                                        if (sbytes > 0) {
+                                            Allocator* alloc = get_allocator(
+                                                Device{BackendId::Cuda, sc.device_id()}, false);
+                                            Allocation scratch(alloc, sbytes);
+                                            cuda_fast_reduce_full_fp(
+                                                xv->mem_ptr, out->mem_ptr, scratch.ptr,
+                                                width, 1, eff_dt, 0);
+                                        } else {
+                                            cuda_fast_reduce_full_fp(
+                                                xv->mem_ptr, out->mem_ptr, nullptr,
+                                                width, 1, eff_dt, 0);
+                                        }
                                     } else {
                                         cuda_fast_reduce_lastdim(
                                             xv->mem_ptr, out->mem_ptr, rows, width, 1, eff_dt, 0);
