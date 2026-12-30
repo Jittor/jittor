@@ -535,47 +535,53 @@ def _install_cuda(g, registry=None):
 
 def _install_version(g, registry=None):
     """Install torch.version for libraries that probe torch.cuda/hip versions."""
-    _modules = registry_for(g, registry).module_map
-    import types as _types
+    from ...core_install_api import TorchVersion
+
+    registry = registry_for(g, registry)
     torch_api_version = "2.11.0"
     jittor_version = getattr(g, "__jittor_version__", getattr(g, "__version__", getattr(jt, "__version__", None)))
-    g.__jittor_version__ = jittor_version
-    g.__torch_version__ = torch_api_version
-    version = _types.ModuleType("torch.version")
-    version.__version__ = torch_api_version
-    version.jittor = jittor_version
     compiler = getattr(jt, "compiler", None)
     config = getattr(compiler, "build_config", None)
+    cuda = hip = None
     if getattr(config, "has_rocm", False):
-        version.cuda = None
-        version.hip = config.resources.get("hip_version")
-        if not isinstance(version.hip, str) or not version.hip:
+        hip = config.resources.get("hip_version")
+        if not isinstance(hip, str) or not hip:
             raise RuntimeError("ROCm build metadata is missing the HIP SDK version")
     else:
         try:
             nv = getattr(compiler, "nvcc_version", None)
-            version.cuda = ".".join(map(str, nv[:2])) if nv else None
+            cuda = ".".join(map(str, nv[:2])) if nv else None
         except EXPECTED as exc:
-            swallowed("torch/installers/cuda/bindings.py _install_version: nv = getattr(getattr(jt, 'compiler', None), 'nvcc_versi...", exc)
-            version.cuda = None
-        version.hip = None
+            swallowed("torch.version.cuda", exc)
+
+    # Resolve build metadata and check ownership before touching the target.
+    # A retry must keep the modules referenced by existing imports and show().
+    for attr in ("version", "torch_version", "__config__"):
+        current = registry.get("torch." + attr)
+        if current is not None and current is not vars(g).get(attr):
+            raise RuntimeError("torch.%s already belongs to a different target" % attr)
+    g.__jittor_version__ = jittor_version
+    g.__torch_version__ = torch_api_version
+    version = registry.ensure("torch.version")
+    version.__version__ = torch_api_version
+    version.jittor = jittor_version
+    version.cuda = cuda
+    version.hip = hip
     version.xpu = None
     version.git_version = "jittor"
-    _modules["torch.version"] = version
     g.version = version
-    from ...core_install_api import TorchVersion
-    torch_version_mod = _types.ModuleType("torch.torch_version")
+    torch_version_mod = registry.ensure("torch.torch_version")
     torch_version_mod.TorchVersion = TorchVersion
     torch_version_mod.internal_version = torch_api_version
     torch_version_mod.__version__ = TorchVersion(torch_api_version)
-    _modules["torch.torch_version"] = torch_version_mod
+    torch_version_mod.__all__ = ("TorchVersion",)
     g.torch_version = torch_version_mod
+    register_fidelity("torch.torch_version.TorchVersion", TorchVersion, Fidelity.APPROXIMATE,
+                      "PEP 440 comparisons with string fallback and unchanged version text.")
     # Configuration queries describe the actual Jittor build behind the
     # Torch namespace. Do not advertise PyTorch's MKL sparse implementation
     # based on Jittor's optional oneDNN/BLAS libraries.
-    build_info = getattr(g, "__config__", None)
-    if build_info is None:
-        build_info = _modules.get("torch.__config__")
+    build_info = vars(g).get("__config__")
     if build_info is None:
         build_info = _types.ModuleType("torch.__config__")
     if not hasattr(build_info, "show"):
@@ -594,8 +600,7 @@ def _install_version(g, registry=None):
         )
     if not hasattr(build_info, "_cxx_flags"):
         build_info._cxx_flags = lambda: ""
-    _modules["torch.__config__"] = build_info
-    g.__config__ = build_info
+    g.__config__ = registry.publish("torch.__config__", build_info)
 
 
 def _install_accelerator(g, registry=None):
