@@ -4,6 +4,8 @@ import os
 import pytest
 import torch
 
+from jittor._runtime.fallback import forbid_backend_fallbacks
+
 pytestmark = pytest.mark.skipif(os.environ.get("JITTOR_TEST_DEVICES") != "npu",
                                 reason="requires a real ACL allocation")
 
@@ -65,3 +67,30 @@ def test_npu_double_fill_preserves_bits_and_storage(value):
     actual = np.asarray(alias.cpu().tolist(), dtype=np.float64)
     expected = np.full(6, value, dtype=np.float64)
     np.testing.assert_array_equal(actual.view(np.uint64), expected.view(np.uint64))
+
+
+def test_explicit_default_generator_uses_matching_global_stream():
+    torch.npu.init()
+    generators = torch.npu.default_generators
+    with forbid_backend_fallbacks():
+        for index, generator in enumerate(generators):
+            device = "npu:%d" % index
+            before = generator.get_state()
+            try:
+                explicit = torch.rand((16,), device=device, generator=generator)
+                assert explicit.device == generator.device
+                values = explicit.cpu().tolist()
+                after = generator.get_state().tolist()
+                assert after != before.tolist()
+                generator.set_state(before)
+                assert torch.rand((16,), device=device).cpu().tolist() == values
+                assert generator.get_state().tolist() == after
+                with pytest.raises(RuntimeError, match="device type"):
+                    torch.rand((16,), device="cpu", generator=generator)
+                if len(generators) > 1:
+                    other = (index + 1) % len(generators)
+                    with pytest.raises(RuntimeError, match="same ACL device"):
+                        torch.rand((16,), device="npu:%d" % other, generator=generator)
+                assert generator.get_state().tolist() == after
+            finally:
+                generator.set_state(before)

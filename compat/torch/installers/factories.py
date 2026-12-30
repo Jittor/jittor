@@ -2397,12 +2397,23 @@ def _native_generator(generator):
     default = getattr(context.target_namespace, "default_generator", None)
     native = getattr(generator, "_native", None)
     from ..generator import Generator
-    if generator is not default and (not isinstance(generator, Generator)
-                                     or not isinstance(native, jt.Generator)):
-        raise TypeError("generator must be a torch.Generator")
+    if generator is not default and native is None:
+        # Only the published per-device views can select the global ACL RNG.
+        # A user-created wrapper with the same device label is not an owner.
+        from . import npu_lifecycle
+        for index, owner in enumerate(npu_lifecycle.default_generators):
+            if generator is owner:
+                selected = "acl:%d" % index
+                break
+        else:
+            raise TypeError("generator must be a torch.Generator")
+    else:
+        if generator is not default and (not isinstance(generator, Generator)
+                                         or not isinstance(native, jt.Generator)):
+            raise TypeError("generator must be a torch.Generator")
+        selected = str(getattr(native, "device", "cpu"))
     placement = jt.core._current_tensor_placement()
     backend, ordinal = placement if placement is not None else (0, 0)
-    selected = str(getattr(native, "device", "cpu"))
     kind = selected.split(":", 1)[0]
     expected = {0: "cpu", 1: "cuda", 2: "acl"}.get(backend, "unsupported")
     if kind != expected:
