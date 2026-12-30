@@ -418,7 +418,7 @@ bool async_exec_placed() {
 }
 
 GraphEntryScope::GraphEntryScope(bool may_release_gil)
-    : outer(nullptr), locked(false), counted_thread(false) {
+    : outer(nullptr), locked(false), counted_thread(false), entered(true) {
     auto& tls = graph_entry_state();
     outer = tls.top_scope;
     tls.top_scope = this;
@@ -442,7 +442,36 @@ GraphEntryScope::GraphEntryScope(bool may_release_gil)
     }
 }
 
+GraphEntryScope::GraphEntryScope(NonBlocking)
+    : outer(nullptr), locked(false), counted_thread(false), entered(false) {
+    auto& tls = graph_entry_state();
+    outer = tls.top_scope;
+    tls.top_scope = this;
+    if (!outer && !tls.is_worker) {
+        active_binding_threads.fetch_add(1, std::memory_order_seq_cst);
+        counted_thread = true;
+        if (async_exec_inflight.load(std::memory_order_seq_cst)) {
+            if (!graph_mutation_mutex().try_lock()) {
+                tls.top_scope = outer;
+                active_binding_threads.fetch_sub(1, std::memory_order_release);
+                counted_thread = false;
+                return;
+            }
+            locked = true;
+        }
+    } else if ((outer == tls.suspended_at || !outer->locked)
+            && async_exec_inflight.load(std::memory_order_acquire)) {
+        if (!graph_mutation_mutex().try_lock()) {
+            tls.top_scope = outer;
+            return;
+        }
+        locked = true;
+    }
+    entered = true;
+}
+
 GraphEntryScope::~GraphEntryScope() {
+    if (!entered) return;
     if (locked) graph_mutation_mutex().unlock();
     graph_entry_state().top_scope = outer;
     if (counted_thread)
