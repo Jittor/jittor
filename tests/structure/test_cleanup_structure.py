@@ -252,12 +252,6 @@ class TestCleanupStructure(unittest.TestCase):
                 ),
             }
         )
-        tuple_helpers = frozenset(
-            {
-                ("backends/acl/kernels/ops/conv_op.py", "_ntuple"),
-                ("python/jittor/ops/tuples.py", "_ntuple"),
-            }
-        )
         # StochasticDepth / _make_divisible / SqueezeExcitation /
         # ConvNormActivation used to be listed here as reviewed copies; they now
         # live once in jittor/models/_utils.py.
@@ -303,7 +297,6 @@ class TestCleanupStructure(unittest.TestCase):
             if group in (
                 deploy_helpers,
                 stub_fallbacks,
-                tuple_helpers,
                 acl_forward_helpers,
             ):
                 return True

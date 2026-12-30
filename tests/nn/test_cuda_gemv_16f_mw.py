@@ -86,17 +86,7 @@ class TestCudaGemv16fMultiWarp(unittest.TestCase):
                     )
                 self.assertGreaterEqual(runner.stats["graph"], 1)
 
-    def test_short_gemm_persistent_cache_reload_and_rebuild(self):
-        cache_dir = jt.flags.cache_path
-        with jt.flag_scope(use_cuda=1), jt.no_grad():
-            # Trigger tuning & disk persistence for a large BF16 short_gemm shape.
-            rows, cout, cin = 128, 2560, 2560
-            x_np = (self.rs.randn(rows, cin) * 0.1).astype("float32")
-            w_np = (self.rs.randn(cout, cin) * 0.1).astype("float32")
-            x = jt.array(x_np).cast("bfloat16")
-            w = jt.array(w_np).cast("bfloat16")
-            expected = jt.nn.matmul_transpose(x, w).float32().numpy()
-
+    def _short_gemm_target(self):
         def _load_sym(lib_names, sym):
             for name in lib_names:
                 try:
@@ -119,6 +109,41 @@ class TestCudaGemv16fMultiWarp(unittest.TestCase):
         self.assertEqual(cuda_get_attr(ctypes.byref(min_), 76, dev.value), 0)
         self.assertEqual(cuda_get_attr(ctypes.byref(sms), 16, dev.value), 0)
         lt_ver = int(lt_get_ver())
+        return lt_ver, maj, min_, sms
+
+    def test_short_gemm_cache_policy_at_row_boundary(self):
+        cache_dir = jt.flags.cache_path
+        cout, cin = 1024, 512
+        with jt.flag_scope(use_cuda=1, amp_reg=0), jt.no_grad():
+            wn = self.rs.randint(-7, 8, size=(cout, cin)).astype("float32") / 32
+            weight = jt.array(wn).bfloat16()
+            for rows, policy in ((64, 2), (65, 1)):
+                with self.subTest(rows=rows, policy=policy):
+                    xn = self.rs.randint(-7, 8, size=(rows, cin)).astype("float32") / 32
+                    out = jt.nn.matmul_transpose(jt.array(xn).bfloat16(), weight)
+                    expected = jt.array(xn @ wn.T).bfloat16()
+                    np.testing.assert_array_equal(out.float32().numpy(), expected.float32().numpy())
+                    lt_ver, maj, min_, sms = self._short_gemm_target()
+                    filename = (
+                        f"short_gemm_v2_p{policy}_{lt_ver}_ws{32 << 20}_sm{maj.value}{min_.value}"
+                        f"_{sms.value}_{cout}_{rows}_{cin}_14_10.bin"
+                    )
+                    with open(os.path.join(cache_dir, filename), "rb") as handle:
+                        header = struct.unpack("=4I", handle.read(16))
+                    self.assertEqual(header, (0x53474D50, 2, policy, 0))
+
+    def test_short_gemm_persistent_cache_reload_and_rebuild(self):
+        cache_dir = jt.flags.cache_path
+        with jt.flag_scope(use_cuda=1), jt.no_grad():
+            # Trigger tuning & disk persistence for a large BF16 short_gemm shape.
+            rows, cout, cin = 128, 2560, 2560
+            x_np = (self.rs.randn(rows, cin) * 0.1).astype("float32")
+            w_np = (self.rs.randn(cout, cin) * 0.1).astype("float32")
+            x = jt.array(x_np).cast("bfloat16")
+            w = jt.array(w_np).cast("bfloat16")
+            expected = jt.nn.matmul_transpose(x, w).float32().numpy()
+
+        lt_ver, maj, min_, sms = self._short_gemm_target()
         cfile = os.path.join(
             cache_dir,
             f"short_gemm_v2_p1_{lt_ver}_ws{32 << 20}_sm{maj.value}{min_.value}_{sms.value}_{cout}_{rows}_{cin}_14_10.bin",
