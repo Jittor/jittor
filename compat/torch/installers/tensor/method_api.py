@@ -14,8 +14,7 @@ from ...amp import _autocast_state, _preserve_autocast_arithmetic, _cuda_autocas
 from ...types import _PYTHON_SCALAR_DTYPES, _make_cpu_resident, _make_cuda_resident, _normalize_device_arg, _var_is_cpu_resident
 from ....stub_policy import degraded as _degraded, unimplemented as _unimplemented
 from ..core import _promote_pair
-from . import interleaved_rope
-from .arithmetic import _half_scalar_product, _scaled_add_operands
+from . import arithmetic, interleaved_rope
 
 _owner = import_module(__package__)
 _NativeVar = _owner.jt.Var
@@ -1427,7 +1426,7 @@ def _add(input, other, *, alpha=1, out=None):
     _native = _context.state["tensor_native_api"]
     _native_add = _native['_native_add']
     if alpha != 1:
-        input, other = _scaled_add_operands(input, other, alpha)
+        input, other = arithmetic._scaled_add_operands(input, other, alpha)
     result = _native_add(input, other)
     if out is not None:
         return _owner._assign_out(out, result)
@@ -1440,11 +1439,11 @@ def _sub(input, other, *, alpha=1, out=None):
     if _preserve_autocast_arithmetic():
         with _owner.jt.flag_scope(amp_reg=_owner.jt.amp_flags.disabled):
             if alpha != 1:
-                input, other = _scaled_add_operands(input, other, alpha)
+                input, other = arithmetic._scaled_add_operands(input, other, alpha)
             result = input - other
     else:
         if alpha != 1:
-            input, other = _scaled_add_operands(input, other, alpha)
+            input, other = arithmetic._scaled_add_operands(input, other, alpha)
         result = input - other
     if out is not None:
         return _owner._assign_out(out, result)
@@ -3732,7 +3731,7 @@ def _promoting_binary(self, other, opname, reflected):
                 and da == "float16" and db == "float32"
                 and not self_cuda and not other_cuda and _device(self).type == "cpu"):
             if not _owner.jt.flags.no_grad and not other.is_stop_grad():
-                return _half_scalar_product(self, other)
+                return arithmetic._half_scalar_product(self, other)
             return _binary_native(opname, self.float32(), other, native_api).cast(da)
         # `result_type`, not `_promote_pair`: a 0-dim operand promotes only
         # from a higher category, so half_tensor * tensor(2.0) stays half.
@@ -4734,7 +4733,7 @@ def _inplace_add_sub(self, other, alpha, subtract=False):
             raise OverflowError("alpha is outside the integer scalar range")
         value = self + (other if alpha else False)
     else:
-        left, scaled_other = _scaled_add_operands(self, other, alpha, inplace=True)
+        left, scaled_other = arithmetic._scaled_add_operands(self, other, alpha, inplace=True)
         value = left - scaled_other if subtract else left + scaled_other
     return _write_inplace_arithmetic_result(self, value, fresh_result=True)
 
