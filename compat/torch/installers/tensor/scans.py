@@ -34,6 +34,8 @@ def _cumulative(native, input, dim, dtype, out):
     result = native(input, dim)
     if out is not None:
         return _owner._assign_out(out, result)
+    if isinstance(result, _owner.jt.Var) and not result._storage_is_contiguous():
+        result = result.contiguous()
     return result
 
 
