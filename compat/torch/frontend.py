@@ -502,6 +502,11 @@ def tensor_as_subclass(self, cls):
 class _ParameterMeta(_TensorMeta):
     """Metaclass matching PyTorch's Parameter isinstance check for tensor subclasses."""
 
+    # Only the Tensor root enables unbound method wrapping. Keep ordinary
+    # type lookup for Parameter so native linear can recognize static hooks.
+    # A custom metaclass can still override lookup and take the dynamic path.
+    __getattribute__ = type.__getattribute__
+
     def __instancecheck__(cls, instance):
         if cls.__dict__.get("_torch_is_base_parameter", False):
             tensor_type = cls.__dict__.get("_frontend_result_type")
