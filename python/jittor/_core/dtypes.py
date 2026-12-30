@@ -106,6 +106,10 @@ def _fallback_name(value):
 _VAR_DTYPE = None
 
 
+def _var_dtype_descriptor(cls):
+    return getattr(cls, "_frontend_native_dtype", None) or cls.__dict__.get("dtype")
+
+
 def var_dtype_name(var):
     """The canonical dtype name of a Var, read natively.
 
@@ -117,8 +121,7 @@ def var_dtype_name(var):
     getter = _VAR_DTYPE
     if getter is None:
         import jittor_core
-        cls = jittor_core.Var
-        getter = getattr(cls, "_frontend_native_dtype", None) or cls.__dict__["dtype"]
+        getter = _var_dtype_descriptor(jittor_core.Var)
         globals()["_VAR_DTYPE"] = getter
     return str(getter.__get__(var))
 

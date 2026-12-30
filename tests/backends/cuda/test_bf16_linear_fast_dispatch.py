@@ -54,9 +54,9 @@ def dispatch():
                 jt.sync_all(True)
                 for fn in _calls(layer):
                     fn(a).sum().item()
-                    x = a + a
-                    # Other dtypes can execute the add eagerly. Reuse the same
-                    # shapes across dtypes to catch prepared-source collisions.
+                    # Direct finished+finished add is now eager for f16/bf16;
+                    # use a scalar add (broadcast op) to keep x genuinely lazy.
+                    x = a + 0.0
                     if dtype == torch.bfloat16:
                         assert not x.is_finished
                     y, frames = _profile(fn, x)
@@ -85,10 +85,10 @@ def rounding():
         layer.weight.copy_(torch.tensor(w, device="cuda", dtype=torch.bfloat16))
         layer.bias.fill_(2. ** -8)
         for shape in ((1, 512), (16, 512)):
-            a = torch.full(shape, 0.5, device="cuda", dtype=torch.bfloat16)
+            a = torch.full(shape, 1.0, device="cuda", dtype=torch.bfloat16)
             jt.sync_all(True)
             for fn in _calls(layer):
-                x = a + a
+                x = a + 0.0
                 for ready in (False, True):
                     assert x.is_finished == ready
                     out = fn(x)

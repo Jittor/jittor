@@ -199,3 +199,109 @@ def test_concat_inference_retains_validation_errors_and_backend_failures(inferen
     with pytest.raises(RuntimeError) as caught:
         concat([p.Tensor((2, 3)), p.Tensor((2, 3))], 0)
     assert caught.value is error
+
+
+def test_fused_infer_attention_kv_axis_attribute_and_validation(inference_pipeline):
+    p = inference_pipeline
+    fa_cls = p.load("flashattention_op").FusedInferAttentionACL
+    attr_data = p.load("_attributes").attribute_data
+
+    for bad in (2, -1, True, False, 0.9, -0.9, 1.9, "0", "1"):
+        with pytest.raises(ValueError, match="kv_axis"):
+            fa_cls(8, 2, 0.125, kv_axis=bad)
+
+    q = p.Tensor((1, 8, 1, 128), "bfloat16")
+    kv_5d = p.Tensor((2, 2, 128, 2, 128), "bfloat16")
+    bt = p.Tensor((1, 2), "int32")
+
+    fa_axis0 = fa_cls(8, 2, 0.125, layout="BNSD", block_size=128, kv_axis=0)
+    fa_axis0(q, kv_5d, block_table=bt)
+    expected0 = attr_data("FusedInferAttention", {
+        "headNum": 8, "keyValueHeadNum": 2, "scale": 0.125, "sparseMode": 0,
+        "innerPrecise": 0, "preToken": 2147483647, "nextToken": 2147483647,
+        "inputLayout": "BNSD", "hasPse": False, "hasAttenMask": False,
+        "blockSize": 128, "hasBlockTable": True, "kvAxis": 0,
+    })
+    assert p.calls[-1]["data"] == expected0
+
+    import numpy as np
+    # 1-block [1, 2, BS, Hkv, D] kv_axis=1 stays zero-copy 5D with kvAxis=1.
+    kv_5d_1b = p.Tensor((1, 2, 128, 2, 128), "bfloat16")
+    fa_axis1 = fa_cls(8, 2, 0.125, layout="BNSD", block_size=128, kv_axis=np.int64(1))
+    fa_axis1(q, kv_5d_1b, block_table=bt)
+    expected1 = attr_data("FusedInferAttention", {
+        "headNum": 8, "keyValueHeadNum": 2, "scale": 0.125, "sparseMode": 0,
+        "innerPrecise": 0, "preToken": 2147483647, "nextToken": 2147483647,
+        "inputLayout": "BNSD", "hasPse": False, "hasAttenMask": False,
+        "blockSize": 128, "hasBlockTable": True, "kvAxis": 1,
+    })
+    assert p.calls[-1]["data"] == expected1
+
+    # Multi-block [NB=2, 2, BS, Hkv, D] kv_axis=1 unpacks to contiguous 4D (k, v)
+    # because CANN FusedInferAttentionScore requires contiguous paged K/V tensors.
+    class SliceableTensor(p.Tensor):
+        def __getitem__(self, item):
+            return SliceableTensor((self.shape[0], self.shape[2], self.shape[3], self.shape[4]), self.dtype)
+        def contiguous(self):
+            return SliceableTensor(self.shape, self.dtype)
+
+    kv_5d_sliceable = SliceableTensor((2, 2, 128, 2, 128), "bfloat16")
+    fa_axis1(q, kv_5d_sliceable, block_table=bt)
+    assert len(p.calls[-1]["inputs"]) == 4  # q, k_4d, v_4d, bt
+    assert p.calls[-1]["inputs"][1].shape == (2, 128, 2, 128)
+    assert p.calls[-1]["inputs"][2].shape == (2, 128, 2, 128)
+
+    ifa_cls = p.load("flashattention_op").PagedIncreFlashAttentionACL
+    for bad in (2, -1, True, False, 0.9, -0.9, 1.9, "0", "1"):
+        with pytest.raises(ValueError, match="kv_axis"):
+            ifa_cls(8, 2, 128, 0.125, [128], kv_axis=bad)
+
+    ifa_axis0 = ifa_cls(8, 2, 128, 0.125, [128], layout="BNSD", kv_axis=0)
+    ifa_axis0.execute(q, kv_5d, bt)
+    expected_ifa0 = attr_data("IncreFlashAttention", {
+        "scale": 0.125, "headNum": 8, "keyValueHeadNum": 2,
+        "inputLayout": "BNSD", "innerPrecise": 0, "blockSize": 128,
+        "hasBlockTable": True, "kvAxis": 0, "actualSeqLengths": [128],
+    })
+    assert p.calls[-1]["data"] == expected_ifa0
+
+    ifa_axis1 = ifa_cls(8, 2, 128, 0.125, [128], layout="BNSD", kv_axis=1)
+    ifa_axis1.execute(q, kv_5d, bt)
+    expected_ifa1 = attr_data("IncreFlashAttention", {
+        "scale": 0.125, "headNum": 8, "keyValueHeadNum": 2,
+        "inputLayout": "BNSD", "innerPrecise": 0, "blockSize": 128,
+        "hasBlockTable": True, "kvAxis": 1, "actualSeqLengths": [128],
+    })
+    assert p.calls[-1]["data"] == expected_ifa1
+
+    # Verify native IncreFlashAttentionOpRunner forwards attr->kvAxis (not hardcoded 1)
+    # and kv_cache.py passes kv_axis=1 for its [NB, 2, BS, Hkv, D] layout.
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[4]
+    native_src = (root / "backends" / "acl" / "kernels" / "native" / "flashattention_op_acl.cc").read_text()
+    incr_block = native_src.split("void IncreFlashAttentionOpRunner::executeOp")[1].split("blockTable = inputTensors")[0]
+    assert "attr->blockSize, attr->kvAxis," in incr_block
+    kv_src = (root / "backends" / "acl" / "kernels" / "kv_cache.py").read_text()
+    assert "kv_axis=1" in kv_src
+
+
+def test_fp8_e4m3fn_lut_decodes_nan_encodings(monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    import numpy as np
+
+    src = Path(__file__).resolve().parents[4] / "backends" / "acl" / "inference.py"
+    fake_jt = SimpleNamespace(
+        flags=SimpleNamespace(),
+        Module=object,
+        core=SimpleNamespace(Var=type("Var", (), {"dtype": property(lambda self: None)})),
+        nn=SimpleNamespace(Module=object, Linear=object),
+    )
+    monkeypatch.setitem(sys.modules, "jittor", fake_jt)
+    spec = importlib.util.spec_from_file_location("_acl_inference_lut_check", src)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    lut = mod._build_fp8_e4m3fn_lut()
+    assert np.isnan(lut[0x7F]) and np.isnan(lut[0xFF])
+    assert lut[0x00] == 0.0 and lut[0x80] == 0.0
+    assert lut[0x38] == 1.0 and lut[0x7E] == 448.0 and lut[0xFE] == -448.0

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 from types import SimpleNamespace
 
 
@@ -33,19 +34,14 @@ def compiler_state_free_ast(tree):
 def load_op_registration_generator(cache_path=None):
     compiler_path = JITTOR / "build" / "codegen.py"
     tree = compiler_state_free_ast(ast.parse(compiler_path.read_text(encoding="utf8")))
-    names = {"parse_var_members", "gen_jit_op_maker"}
-    patterns = {"_VAR_MEMBER_DECL", "_VAR_MEMBER_LOOSE"}
-    selected = [
-        node for node in tree.body
-        if (isinstance(node, ast.FunctionDef) and node.name in names)
-        or (isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id in patterns
-            for target in node.targets))
-    ]
+    selected = [node for node in tree.body
+                if isinstance(node, ast.FunctionDef) and node.name == "gen_jit_op_maker"]
     binding_tree = ast.parse((JITTOR / "build" / "pyjt_compiler.py").read_text(encoding="utf8"))
     selected.extend(node for node in binding_tree.body
                     if isinstance(node, ast.FunctionDef) and node.name == "parse_attrs")
     namespace = {
+        "parse_var_members": runpy.run_path(
+            str(JITTOR / "build/utils/cxx_source.py"))["parse_var_members"],
         "os": os,
         "re": re,
         "json": json,

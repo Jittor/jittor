@@ -401,6 +401,33 @@ def test_cuda_torch_xml_report_uses_junit_dir_when_set(monkeypatch, tmp_path):
     assert f"--junitxml={expected_xml}" in pytest_call
 
 
+def test_cuda_torch_failures_preserve_earlier_reports(monkeypatch, tmp_path):
+    from _helpers.nox_probe import _FakeSession, _load_noxfile
+
+    monkeypatch.setenv("JITTOR_TEST_JUNIT_DIR", str(tmp_path))
+    existing = tmp_path / "cuda-torch.xml"
+    existing.write_text("earlier run", encoding="utf-8")
+    module = _load_noxfile(monkeypatch, tmp_path)
+    reports = []
+
+    class FailedRun(_FakeSession):
+        def run(self, *args, **kwargs):
+            super().run(*args, **kwargs)
+            for arg in args:
+                if isinstance(arg, str) and arg.startswith("--junitxml="):
+                    path = Path(arg.split("=", 1)[1])
+                    reports.append(path)
+                    path.write_text("<testsuite/>", encoding="utf-8")
+
+    session = FailedRun(tmp_path, "/usr/bin/python3-config")
+    for _ in range(2):
+        with pytest.raises(ValueError, match="CUDA Torch coverage changed"):
+            module["_run_cuda_torch_cases"](session, "python", {"JITTOR_TEST_REQUIRE_CUDA": "1"})
+    assert existing.read_text(encoding="utf-8") == "earlier run"
+    assert len(set(reports)) == len(reports) == 2
+    assert all(path.parent == tmp_path.resolve() and path.is_file() for path in reports)
+
+
 def test_nox_controlled_wheel_and_compat_installs_keep_no_deps():
     source = (REPO_ROOT / "noxfile.py").read_text(encoding="utf-8")
     compat_start = source.index("def _install_compat_source(")

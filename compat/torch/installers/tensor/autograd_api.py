@@ -563,8 +563,12 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
         # Flush all newly computed CUDA leaf gradients in one fused async batch
         # before per-parameter accumulation or post-accumulate hooks consume
         # them one by one (which would otherwise split backward into N tiny batches).
+        _has_ddp_leaves = any(
+            p.__dict__.get("_jittor_ddp_state") is not None for p in leaves
+        )
         if (not create_graph and not retain_graph and _owner.jt.flags.use_cuda
                 and not _HCCL_OVERLAP_BUCKETS.get()
+                and not (_use_ddp_scope and _has_ddp_leaves)
                 and not _capturing_step
                 and not getattr(_GRAPH_REPLAY_STATE, "stack", ())):
             pending_grads = [
@@ -624,8 +628,22 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
         # what torch's autograd hooks guarantee: clipping and norm logging in
         # between must see the synchronised gradient.
         _run_post_accumulate_hooks(leaves, grad_by_id, create_graph=_cg)
-        if any(p.__dict__.get("_jittor_ddp_state") is not None for p in leaves):
-            _owner._ddp_all_reduce_grads(leaves)
+        if _has_ddp_leaves:
+            _active_ddp_states = {
+                id(p.__dict__["_jittor_ddp_state"])
+                for p in leaves
+                if id(p) in grad_by_id and p.__dict__.get("_jittor_ddp_state") is not None
+            }
+            _ddp_leaves = []
+            for p in leaves:
+                _st = p.__dict__.get("_jittor_ddp_state")
+                if _st is not None and (
+                    id(_st) in _active_ddp_states
+                    or getattr(_st, "find_unused_parameters", False)
+                ):
+                    _ddp_leaves.append(p)
+            if _ddp_leaves:
+                _owner._ddp_all_reduce_grads(_ddp_leaves)
         return grad_by_id
     if _use_ddp_scope:
         with _ddp_backward_bucket_scope(leaves, create_graph):

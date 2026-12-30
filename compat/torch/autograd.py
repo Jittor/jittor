@@ -99,9 +99,9 @@ def _sum_grad_to(grad, shape, *, requires_grad=True, fn_name=None, input_index=N
             raise RuntimeError(
                 f"{name} returned an invalid gradient{index} - got {list(gshape)} "
                 f"but expected shape compatible with {list(tshape)}")
-        from jittor._core.var import device_scope_like
-        with device_scope_like(grad, prefer_reference=True):
-            return jt.zeros(tshape, dtype=grad.dtype).stop_grad()
+        # A frozen input still needs a correctly placed placeholder.
+        return _materialized_zero_like(grad, create_graph=False, shape=tshape)
+
     reduce_dims = tuple(range(extra)) + tuple(
         extra + i for i, (t, g) in enumerate(zip(tshape, gshape[extra:]))
         if t == 1 and g != 1)
@@ -310,9 +310,13 @@ class _VJPSeedDirect(jt.Function):
     def grad(self, grad_out): return self._seed
 
 
-def _materialized_zero_like(inp, create_graph):
+def _materialized_zero_like(inp, create_graph, *, shape=None):
+    # Frozen inputs may need a different shape. Keep frontend device
+    # objects on both paths, including scalar and zero-length gradients.
     torch_ns = get_install_context(jt).target_namespace
-    zero = torch_ns.zeros(tuple(inp.shape), dtype=inp.dtype, device=inp.device)
+    if shape is None:
+        shape = tuple(inp.shape)
+    zero = torch_ns.zeros(shape, dtype=inp.dtype, device=inp.device)
     if create_graph:
         zero.start_grad()
     else:
