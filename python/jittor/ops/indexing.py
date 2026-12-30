@@ -1,5 +1,6 @@
 """Public Var indexing behavior and its installation boundary."""
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.shapes import broadcast_shape
 
 import numpy as np
 from jittor_core import Var
@@ -434,9 +435,28 @@ def _bool_mask_fill(x, slices, value):
         # Prefix masks can select rows, including legal matrix assignments.
         if len(items) == 1 and value.ndim > 1:
             return None
+        # A mask contributes one coordinate axis. Integers remove an axis,
+        # while explicit and implicit full slices retain their extents.
+        logical = []
+        axis = 0
+        for kind, item, width in items:
+            if kind == "mask":
+                logical.append(int(item.int32().sum().item()) if item.numel() else 0)
+            elif kind == "full":
+                logical.append(int(x.shape[axis]))
+            axis += width
+        target, source = tuple(logical), tuple(value.shape)
+        if source != target:
+            # Leave legal broadcasting, including redundant leading ones
+            # in mixed assignments, to the normal differentiable writer.
+            trimmed = source
+            while len(trimmed) > len(target) and trimmed[0] == 1:
+                trimmed = trimmed[1:]
+            if broadcast_shape(trimmed, target) != target:
+                raise ValueError(f"cannot broadcast value of shape {source} to {target}")
+            return None
         elements = int(value.numel())
-        true_count = int(mask.sum().item())
-        if elements != true_count or elements == 0:
+        if elements == 0:
             return None
         picked = mask.reshape(-1).int32().cumsum(0) - 1
         picked = picked.maximum(0).minimum(elements - 1)
