@@ -95,11 +95,17 @@ class TestAllocatorContracts(unittest.TestCase):
         # A zero-element var used to get the fake pointer 0x10 from the CUDA
         # allocators, and free() decided by size, so a reshape between alloc
         # and free sent 0x10 to cudaFree.
+        # Trigger a prior non-empty allocation so raw/nfef allocators also
+        # exercise repeated empty ArrayOp construction and materialization.
+        _prior = jt.array(np.ones((1,), "float32"))
+        assert _prior.numpy().shape == (1,)
         for name, flags in ALLOCATOR_FLAGS:
             with self.subTest(allocator=name):
                 with jt.flag_scope(**flags):
                     a = jt.array(np.zeros((0, 4), "float32"))
                     assert a.numpy().shape == (0, 4)
+                    a2 = jt.array(np.zeros((0, 4), "float32"))
+                    assert a2.numpy().shape == (0, 4)
                     b = a + 1
                     assert b.numpy().shape == (0, 4)
                     c = jt.concat(
