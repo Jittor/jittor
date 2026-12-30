@@ -696,9 +696,11 @@ def _state_dict_key_diff(root, state_dict):
     own = {}
     try:
         # Loading validates the registered namespace after pre-hooks. Export
-        # hooks may intentionally present different, portable checkpoint keys.
+        # hooks and subclass ``state_dict`` overrides may intentionally present
+        # extra metadata or portable checkpoint keys that are stripped before
+        # delegating to ``super().load_state_dict(...)``.
         with root._state_dict_hook_scope(False):
-            for name, value in root.state_dict().items():
+            for name, value in jt.Module.state_dict(root).items():
                 own[str(name)] = value
     except EXPECTED as exc:
         swallowed("torch/installers/nn.py _state_dict_key_diff: for name, value in root.state_dict().items():", exc)
