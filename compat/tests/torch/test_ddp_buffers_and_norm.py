@@ -26,6 +26,31 @@ def test_non_hccl_bucket_pack_preserves_values_and_shapes():
             assert actual.tolist() == expected.tolist()
 
 
+@pytest.mark.parametrize("is_hccl", [False, True])
+def test_eager_rank0_chunks_publish_before_repacking(is_hccl):
+    # Two tensors exactly fill the first chunk, then one oversized tensor
+    # and a short tail. Use the real pack, unpack and storage-copy paths.
+    values = [torch.full((n,), float(i)) for i, n in enumerate((1, 2, 5, 1))]
+    aliases = [value.detach() for value in values]
+    ptrs = [value.var_ptr for value in values]
+    sizes = []
+
+    def deliver(packed):
+        if sizes:
+            previous = 1 if len(sizes) == 1 else 2
+            assert aliases[previous].tolist() == [previous + 10.] * values[previous].numel()
+        sizes.append(sum(t.numel() for t in packed))
+        return [t + 10. for t in packed]
+
+    with torch.no_grad():
+        collectives._broadcast_eager_chunks(values, deliver, is_hccl, max_bytes=12)
+
+    assert sizes == [3, 5, 1]
+    assert [value.var_ptr for value in values] == ptrs
+    for i, alias in enumerate(aliases):
+        assert alias.tolist() == [i + 10.] * alias.numel()
+
+
 def test_mapped_concat_requires_hccl_and_no_grad():
     from types import SimpleNamespace
 
