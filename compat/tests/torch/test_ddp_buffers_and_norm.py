@@ -30,7 +30,11 @@ def test_non_hccl_bucket_pack_preserves_values_and_shapes():
 def test_eager_rank0_chunks_publish_before_repacking(is_hccl):
     # Two tensors exactly fill the first chunk, then one oversized tensor
     # and a short tail. Use the real pack, unpack and storage-copy paths.
-    values = [torch.full((n,), float(i)) for i, n in enumerate((1, 2, 5, 1))]
+    if is_hccl and not getattr(jt.compiler, "has_acl", False):
+        pytest.skip("HCCL packing uses the ACL mapped_concat kernel")
+    device = "npu" if is_hccl else "cpu"
+    values = [torch.full((n,), float(i), device=device, dtype=torch.float32)
+              for i, n in enumerate((1, 2, 5, 1))]
     aliases = [value.detach() for value in values]
     ptrs = [value.var_ptr for value in values]
     sizes = []
