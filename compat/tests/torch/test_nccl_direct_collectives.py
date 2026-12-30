@@ -41,8 +41,8 @@ def test_nccl_all_reduce_ops_and_direct_collectives():
         assert b_sum.dtype == torch.bool
         assert b_sum.cpu().tolist() == [True, False, True]
 
-        # Bool AVG is rejected consistently with PyTorch.
-        with pytest.raises(RuntimeError):
+        # Bool AVG is rejected with TypeError matching PyTorch 2.11 (#19165).
+        with pytest.raises(TypeError):
             torch.distributed.all_reduce(
                 torch.tensor([rank == 0, True], dtype=torch.bool, device="cuda"),
                 op=torch.distributed.ReduceOp.AVG,
@@ -54,10 +54,20 @@ def test_nccl_all_reduce_ops_and_direct_collectives():
         assert i32_avg.dtype == torch.int32
         np.testing.assert_array_equal(i32_avg.cpu().numpy(), [1, 2, -1, -2])
 
+        # uint8 AVG wraps modulo 256 during SUM before integer division, matching PyTorch (#19165).
+        # w=2: [3+4, 4+5, 200+200, 250+250] mod 256 = [7, 9, 144, 244] // 2 = [3, 4, 72, 122].
         u8_avg = torch.tensor([rank + 3, rank + 4, 200, 250], dtype=torch.uint8, device="cuda")
         torch.distributed.all_reduce(u8_avg, op=torch.distributed.ReduceOp.AVG)
         assert u8_avg.dtype == torch.uint8
-        np.testing.assert_array_equal(u8_avg.cpu().numpy(), [3, 4, 200, 250])
+        np.testing.assert_array_equal(u8_avg.cpu().numpy(), [3, 4, 72, 122])
+
+        u8_wrap = torch.tensor([200 + rank, 201 + rank, 250 + rank, 255 - rank], dtype=torch.uint8, device="cuda")
+        u8_snap = u8_wrap.int32() + 1
+        work_u8 = torch.distributed.all_reduce(u8_wrap, op=torch.distributed.ReduceOp.AVG, async_op=True)
+        work_u8.wait()
+        assert u8_wrap.dtype == torch.uint8
+        np.testing.assert_array_equal(u8_wrap.cpu().numpy(), [72, 73, 122, 126])
+        np.testing.assert_array_equal(u8_snap.cpu().numpy(), [201 + rank, 202 + rank, 251 + rank, 256 - rank])
 
         i64_avg = torch.tensor([rank + 10, -(rank + 1)], dtype=torch.int64, device="cuda")
         torch.distributed.all_reduce(i64_avg, op=torch.distributed.ReduceOp.AVG)
@@ -77,7 +87,7 @@ def test_nccl_all_reduce_ops_and_direct_collectives():
         u8_pg = torch.tensor([rank + 3, 200], dtype=torch.uint8, device="cuda")
         torch.distributed.all_reduce(u8_pg, op=torch.distributed.ReduceOp.AVG, group=pg_all)
         assert u8_pg.dtype == torch.uint8
-        np.testing.assert_array_equal(u8_pg.cpu().numpy(), [3, 200])
+        np.testing.assert_array_equal(u8_pg.cpu().numpy(), [3, 72])
 
         f32 = torch.tensor([float(rank + 2), float(rank + 4)], dtype=torch.float32, device="cuda")
         torch.distributed.all_reduce(f32, op=torch.distributed.ReduceOp.PRODUCT)

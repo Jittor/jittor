@@ -4,6 +4,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include "ops/backend_dispatch.h"
+#include <atomic>
 #include "bindings/pyjt/py_converter.h"
 #include "bindings/pyjt/py_tensor_frontend.h"
 #include "core/op.h"
@@ -470,6 +471,24 @@ bool can_fuse_lazy_unary_input(Var* x, int decomposed_ops) {
         }
     }
     return limit == 0 || (upstream_ops + decomposed_ops <= limit);
+}
+
+namespace {
+std::atomic<CudaPackedBmmLaunchFn> g_cuda_packed_bmm_launcher{nullptr};
+std::atomic<CudaBmmDirectDispatchFn> g_cuda_bmm_direct_dispatch{nullptr};
+} // namespace
+
+void register_cuda_packed_bmm_launcher(CudaPackedBmmLaunchFn fn) {
+    g_cuda_packed_bmm_launcher.store(fn, std::memory_order_release);
+}
+CudaPackedBmmLaunchFn lookup_cuda_packed_bmm_launcher() {
+    return g_cuda_packed_bmm_launcher.load(std::memory_order_acquire);
+}
+void register_cuda_bmm_direct_dispatch(CudaBmmDirectDispatchFn fn) {
+    g_cuda_bmm_direct_dispatch.store(fn, std::memory_order_release);
+}
+CudaBmmDirectDispatchFn lookup_cuda_bmm_direct_dispatch() {
+    return g_cuda_bmm_direct_dispatch.load(std::memory_order_acquire);
 }
 
 bool py_can_fuse_lazy_unary_ext(PyObject* x, int op_code, int flags_arg) {

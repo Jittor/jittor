@@ -906,6 +906,23 @@ vector<int64> fold_graph_constants(const vector<VarHolder*>& outputs,
     return dependencies;
 }
 
+namespace {
+thread_local Var* g_capture_h2d_source_var = nullptr;
+} // namespace
+
+ScopedCaptureH2DSourceVar::ScopedCaptureH2DSourceVar(Var* src)
+    : prev(g_capture_h2d_source_var) {
+    g_capture_h2d_source_var = src;
+}
+
+ScopedCaptureH2DSourceVar::~ScopedCaptureH2DSourceVar() {
+    g_capture_h2d_source_var = prev;
+}
+
+Var* current_capture_h2d_source_var() {
+    return g_capture_h2d_source_var;
+}
+
 void graph_release(int64 graph) {
     ExecutorEntryScope entry;
     backend_graph_release(reinterpret_cast<void*>(graph));

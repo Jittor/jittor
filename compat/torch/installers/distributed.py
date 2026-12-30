@@ -91,6 +91,10 @@ def _bootstrap_var_all_reduce(self, op="mean"):
         if op not in ("sum", "mean"):
             raise NotImplementedError(
                 "Jittor HCCL Var.mpi_all_reduce supports sum and mean only")
+        from jittor._core.dtypes import dtype_name as _dtype_name
+        if op == "mean" and _dtype_name(self.dtype) == "uint8":
+            result = hccl_ops.hccl_all_reduce(self.cast("int32"), "sum", 0)
+            return (result // world_size).cast("uint8")
         result = hccl_ops.hccl_all_reduce(self, "sum", 0)
         return result / world_size if op == "mean" else result
     ops = jt.compile_extern.nccl_ops
@@ -979,6 +983,13 @@ def _all_reduce(tensor, op=None, group=None, async_op=False):
         # on -- work it is not part of.
         return _collective_result(tensor, async_op, issued=False)
     reduce_name = _reduce_name(op, _ReduceOp)
+    raw_dtype = getattr(tensor, "dtype", None)
+    dtype_str = ""
+    if raw_dtype is not None:
+        from jittor._core.dtypes import dtype_name as _dtype_name
+        dtype_str = _dtype_name(raw_dtype)
+    if reduce_name == "mean" and dtype_str == "bool":
+        raise TypeError("Cannot use ReduceOp.AVG with boolean inputs")
     if (size == 1
             and (op is None or (type(op) is int and op in _IDENTITY_SINGLE_RANK_OPS))
             and (group is None or (
@@ -991,12 +1002,21 @@ def _all_reduce(tensor, op=None, group=None, async_op=False):
                 and getattr(_JittorProcessGroup, "_all_reduce_async", None) is _ORIG_PG_ALL_REDUCE_ASYNC
             ))):
         return _collective_result(tensor, async_op, issued=False)
-    if size > 1 and reduce_name == "mean":
-        raw_dtype = getattr(tensor, "dtype", None)
-        if raw_dtype is not None:
-            from jittor._core.dtypes import dtype_name as _dtype_name
-            if _dtype_name(raw_dtype) == "bool":
-                raise RuntimeError("Cannot use ReduceOp.AVG with boolean inputs")
+    if size > 1 and reduce_name == "mean" and dtype_str == "uint8":
+        backend = None
+        if group is not None and callable(getattr(group, "_collective_backend", None)):
+            backend = group._collective_backend()
+        elif _process_group.is_initialized():
+            backend = _process_group.get_backend()
+        if backend == "nccl":
+            # PyTorch NCCL AVG on uint8 wraps modulo 256 in the SUM phase
+            # before integer division by world_size; match that semantics.
+            if group is not None and hasattr(group, "_all_reduce"):
+                summed = group._all_reduce(tensor, "sum")
+            else:
+                summed = tensor.mpi_all_reduce("sum")
+            _copy_tensor(tensor, (summed.cast("int32") // size).cast("uint8"))
+            return _collective_result(tensor, async_op, issued=True)
     if (size > 1 and isinstance(tensor, jt.Var)
             and getattr(tensor, "_torch_wrapper_meta", None) is None
             and reduce_name in ("sum", "max", "min", "product")):
