@@ -812,6 +812,11 @@ public:
         return {uint64(var->id), token->identity, token->value.load(std::memory_order_relaxed)};
     }
 
+    // Lightweight version-checking handle owning only StorageMutationVersion
+    // (never owns Var, VarHolder, Op, or TapeOp, preventing autograd cycles).
+    // @pyjt(_storage_version_handle)
+    PyObject* storage_version_handle();
+
     // Resolve provisional dynamic shape or deferred storage layout before
     // capturing an external Python saved-version snapshot (no-op for static tensors).
     // @pyjt(_resolve_dynamic_layout_if_needed)
@@ -1584,6 +1589,11 @@ inline VarHolder* wrap_var_addr(int64 addr) {
 
 // @pyjt(reuse_np_array)
 VarHolder* reuse_np_array(PyObject* obj);
+
+// Returns true iff the StorageMutationVersion snapshot captured by
+// VarHolder._storage_version_handle() has not been mutated since capture.
+// @pyjt(_storage_version_unchanged)
+bool storage_version_unchanged(PyObject* handle);
 
 // Diagnostic counters for pooled VarStorage lifecycle:
 // [promotions, live_count, final_releases].

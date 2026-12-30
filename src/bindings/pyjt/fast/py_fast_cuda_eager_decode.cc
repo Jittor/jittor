@@ -6722,7 +6722,8 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                         && !kernel_op_registered("nn.relu")) {
                     auto* xh = GET_RAW_PTR(VarHolder, args[0]);
                     Var* xv = xh->var;
-                    if (xv->placement.explicit_backend
+                    if ((runtime_flag_no_grad() || xv->is_stop_grad())
+                            && xv->placement.explicit_backend
                             && (xv->placement.device.backend == BackendId::Cuda
                                 || xv->placement.device.backend == BackendId::Cpu)) {
                         if (xv->placement.device.backend == BackendId::Cuda
@@ -7619,7 +7620,7 @@ PyObject* make_fast_functional_dispatch(PyObject* name_obj, PyObject* fallback,
         {"dropout",     reinterpret_cast<PyCFunction>(fast_functional_call<FOP_DROPOUT>),     METH_FASTCALL | METH_KEYWORDS,
          "dropout($self, /, input, p=0.5, training=True, inplace=False)\n--\n\nRandomly zeroes some elements of the input tensor during training."},
         {"relu",        reinterpret_cast<PyCFunction>(fast_functional_call<FOP_RELU>),        METH_FASTCALL | METH_KEYWORDS,
-         "relu($self, /, x, inplace=False)\n--\n\nApplies the rectified linear unit function element-wise."},
+         "relu($self, /, input, inplace=False)\n--\n\nApplies the rectified linear unit function element-wise."},
         {"silu",        reinterpret_cast<PyCFunction>(fast_functional_call<FOP_SILU>),        METH_FASTCALL | METH_KEYWORDS,
          "silu($self, /, x, inplace=False)\n--\n\nApplies the Sigmoid Linear Unit (SiLU) function element-wise."},
         {"gelu",        reinterpret_cast<PyCFunction>(fast_functional_call<FOP_GELU>),        METH_FASTCALL | METH_KEYWORDS,
