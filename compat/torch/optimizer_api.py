@@ -16,7 +16,7 @@ from .optimizer_state import (
     _adam_state_realigned, _write_adamw_variance,
     _OptState, _ParamState, _TORCH_TO_NATIVE_STATE, _NATIVE_TO_TORCH_STATE,
     _adagrad_step_tensor, _torch_optimizer_kind, _load_custom_parameter_state,
-    _optimizer_extra_state, _uses_native_state, _restore_state_buffer,
+    _optimizer_extra_state, _uses_native_state, _restore_adam_step, _restore_state_buffer,
     _rmsprop_state_enabled, _clear_other_optimizers_grads,
 )
 from jittor.optim.base import _update_preserve_dtype
@@ -424,7 +424,7 @@ def _load_state_dict_torch(self, state_dict):
             if kind == "adagrad":
                 steps[i].update(_adagrad_step_tensor(step))
             elif kind in ("adam", "adamw") and isinstance(st.get("step"), jt.Var):
-                steps[i] = st["step"]
+                steps[i] = _restore_adam_step(st["step"], pg["params"][i], pg)
             elif kind in ("adam", "adamw") and step == 0 and "exp_avg" in st and "exp_avg_sq" in st:
                 fused = pg.get("fused") or pg.get("capturable")
                 device = pg["params"][i].device if fused else "cpu"

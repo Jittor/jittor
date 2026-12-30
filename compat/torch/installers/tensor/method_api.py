@@ -297,6 +297,8 @@ def _try_captured_indexed_store(self, slices, value):
         with _owner.jt.no_grad():
             if not value._storage_is_contiguous():
                 value = value.contiguous()
+            # This storage fast path runs before generic setitem aligns indices.
+            idx0 = _align_advanced_index(self, idx0)
             if not idx0._storage_is_contiguous():
                 idx0 = idx0.contiguous()
             norm_idx = _ACL_NORM_IDX_FN(idx0, dim_size)
@@ -1585,11 +1587,13 @@ def _drop_trailing_full_slices(data, index):
 def _align_advanced_index(data, index):
     """Move tensor indices beside the indexed tensor before native dispatch."""
     if isinstance(index, _NativeVar):
-        data_cuda = bool(getattr(data, "is_cuda", False))
-        index_cuda = bool(getattr(index, "is_cuda", False))
-        if data_cuda != index_cuda:
-            return index.cuda() if data_cuda else index.cpu()
-        return index
+        target = data.device
+        source = index.device
+        # Native Vars spell their logical device as a string. Compare the
+        # ordinal as well as the backend, without converting the index dtype.
+        if source == target or (isinstance(source, str) and source == str(target)):
+            return index
+        return index.to(device=target)
     if isinstance(index, tuple):
         return tuple(_align_advanced_index(data, item) for item in index)
     if isinstance(index, list):
@@ -1597,7 +1601,47 @@ def _align_advanced_index(data, index):
     return index
 
 
+_VALID_INDEX_VAR_DTYPES = frozenset((
+    "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "bool",
+))
+
+
+def _list_has_non_int_index(seq):
+    for item in seq:
+        if isinstance(item, (list, tuple)):
+            if _list_has_non_int_index(item):
+                return True
+        elif isinstance(item, _NativeVar):
+            if _jittor_dtype_name(item.dtype) not in _VALID_INDEX_VAR_DTYPES:
+                return True
+        elif isinstance(item, _owner.np.ndarray):
+            if item.dtype.kind not in ("b", "i", "u"):
+                return True
+        elif isinstance(item, (float, complex, _owner.np.floating, _owner.np.complexfloating)):
+            return True
+    return False
+
+
 def _normalize_getitem_index(data, index, *, scalar_views=False):
+    if isinstance(index, (float, complex, _owner.np.floating, _owner.np.complexfloating)):
+        raise IndexError(
+            f"only integers, slices (`:`), ellipsis (`...`), None and long or byte "
+            f"Variables are valid indices (got {type(index).__name__})"
+        )
+    if isinstance(index, _NativeVar):
+        idx_dt = _jittor_dtype_name(index.dtype)
+        if idx_dt not in _VALID_INDEX_VAR_DTYPES:
+            raise IndexError(
+                "tensors used as indices must be long, int, byte or bool tensors"
+            )
+    if isinstance(index, _owner.np.ndarray) and index.dtype.kind not in ("b", "i", "u"):
+        raise IndexError(
+            "tensors used as indices must be long, int, byte or bool tensors"
+        )
+    if isinstance(index, list) and _list_has_non_int_index(index):
+        raise IndexError(
+            "tensors used as indices must be long, int, byte or bool tensors"
+        )
     if (scalar_views and isinstance(index, _NativeVar) and index.ndim == 0
             and _jittor_dtype_name(index.dtype) in (
                 "int8", "int16", "int32", "int64", "uint16", "uint32", "uint64")):
@@ -2567,20 +2611,55 @@ def _is_cuda(self):
     return not _owner._var_is_cpu_resident(self)
 
 
+def _narrow_int_arg(value, name, *, allow_scalar_tensor=False):
+    import operator as _operator
+    if isinstance(value, (bool, _owner.np.bool_)):
+        raise TypeError(f"narrow(): {name} must be an int, not bool")
+    if isinstance(value, _NativeVar):
+        if not allow_scalar_tensor:
+            raise TypeError(f"narrow(): {name} must be an int, not Tensor")
+        if value.ndim != 0:
+            raise RuntimeError("start must be an 0-dim integral Tensor.")
+        sdt = _jittor_dtype_name(value.dtype)
+        if sdt not in _VALID_INDEX_VAR_DTYPES or sdt == "bool":
+            raise RuntimeError("start must be an 0-dim integral Tensor.")
+        return int(value.item())
+    return _operator.index(value)
+
+
 def _narrow(self, dim, start, length):
-    if (_CUDA_FAST_NARROW is not None
-            and type(dim) is int and type(start) is int and type(length) is int):
-        out = _CUDA_FAST_NARROW(self, dim, start, length)
+    nd = self.ndim
+    if nd == 0:
+        raise RuntimeError("narrow() cannot be applied to a 0-dim tensor.")
+    dim_i = _narrow_int_arg(dim, "dim")
+    if dim_i < -nd or dim_i >= nd:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-nd}, {nd - 1}], but got {dim_i})"
+        )
+    d = dim_i if dim_i >= 0 else dim_i + nd
+    dim_size = int(self.shape[d])
+    start_i = _narrow_int_arg(start, "start", allow_scalar_tensor=True)
+    length_i = _narrow_int_arg(length, "length")
+    if start_i < -dim_size or start_i > dim_size:
+        raise IndexError(
+            f"start out of range (expected to be in range of [{-dim_size}, {dim_size}], but got {start_i})"
+        )
+    if start_i < 0:
+        start_i += dim_size
+    if length_i < 0:
+        raise RuntimeError("narrow(): length must be non-negative.")
+    if start_i + length_i > dim_size:
+        raise RuntimeError(
+            f"start ({start_i}) + length ({length_i}) exceeds dimension size ({dim_size})."
+        )
+    if _CUDA_FAST_NARROW is not None:
+        out = _CUDA_FAST_NARROW(self, d, start_i, length_i)
         if out is not None:
             return out
-    nd = self.ndim
-    d = dim if dim >= 0 else dim + nd
-    if start < 0:
-        start += self.shape[d]
     if nd == 1 and d == 0:
-        return self[slice(start, start + length)]
+        return self[slice(start_i, start_i + length_i)]
     sl = [slice(None)] * nd
-    sl[d] = slice(start, start + length)
+    sl[d] = slice(start_i, start_i + length_i)
     return self[tuple(sl)]
 
 
@@ -3241,8 +3320,133 @@ def _unsqueeze(self, *args, **kwargs):
     return _NativeVar.unsqueeze(self, *args, **kwargs)
 
 
+_AUTOCAST_MATMUL_DTYPES = frozenset(("float16", "bfloat16", "float32"))
+
+
+def _tensor_device_type(t):
+    dev = getattr(t, "device", None)
+    if dev is not None:
+        return getattr(dev, "type", None) or str(dev).split(":")[0]
+    backend = int(getattr(t, "placement_backend", -1))
+    if backend == 0:
+        return "cpu"
+    if backend > 0:
+        return "npu" if getattr(_owner.jt.compiler, "has_acl", 0) else "cuda"
+    return ("npu" if getattr(_owner.jt.compiler, "has_acl", 0) else "cuda") if _owner.jt.flags.use_cuda else "cpu"
+
+
+def _prepare_matmul_operands(*tensors, out=None):
+    """Validate matmul-family operand devices/dtypes and normalize autocast operands."""
+    vars_ = [t for t in tensors if isinstance(t, _NativeVar)]
+    if not vars_:
+        return tensors
+    first = vars_[0]
+    first_dt = _jittor_dtype_name(first.dtype)
+    first_dev = getattr(first, "device", None)
+    for t in vars_[1:]:
+        t_dev = getattr(t, "device", None)
+        if first_dev is not None and t_dev is not None and t_dev != first_dev:
+            raise RuntimeError(
+                f"Expected all tensors to be on the same device, but found at least two devices, "
+                f"{first_dev} and {t_dev}!"
+            )
+    if out is not None:
+        if not isinstance(out, _NativeVar):
+            raise TypeError("out must be a tensor")
+        out_dev = getattr(out, "device", None)
+        if first_dev is not None and out_dev is not None and out_dev != first_dev:
+            raise RuntimeError(
+                f"Expected all tensors to be on the same device, but found at least two devices, "
+                f"{first_dev} and {out_dev}!"
+            )
+        for t in vars_[1:]:
+            dt = _jittor_dtype_name(t.dtype)
+            if dt != first_dt:
+                raise RuntimeError(
+                    f"expected mat1 and mat2 to have the same dtype, but got: {first_dt} != {dt}"
+                )
+        out_dt = _jittor_dtype_name(out.dtype)
+        if out_dt != first_dt:
+            raise RuntimeError(
+                f"Expected out tensor to have dtype {first_dt}, but got {out_dt} instead"
+            )
+        return tensors
+    from ...amp import _autocast_state, autocast_configured_dtype
+    dev_type = _tensor_device_type(first)
+    if (bool(_autocast_state.enabled.get(dev_type, False))
+            and all(_jittor_dtype_name(t.dtype) in _AUTOCAST_MATMUL_DTYPES for t in vars_)):
+        target_dt = autocast_configured_dtype(dev_type)
+        if target_dt in _AUTOCAST_MATMUL_DTYPES:
+            return tuple(
+                t.cast(target_dt) if (isinstance(t, _NativeVar) and _jittor_dtype_name(t.dtype) != target_dt) else t
+                for t in tensors
+            )
+        return tensors
+    for t in vars_[1:]:
+        dt = _jittor_dtype_name(t.dtype)
+        if dt != first_dt:
+            raise RuntimeError(
+                f"expected mat1 and mat2 to have the same dtype, but got: {first_dt} != {dt}"
+            )
+    return tensors
+
+
+def _check_matmul_dtypes(*tensors, out=None):
+    return _prepare_matmul_operands(*tensors, out=out)
+
+
+def _prepare_matmul_native_args(op_key, args, kwargs, out_target, implementation, tensor_type):
+    if kwargs:
+        kwargs = dict(kwargs)
+        out_target = kwargs.pop("out", out_target)
+        kw_order = (
+            ("input", "batch1", "batch2") if op_key == "baddbmm"
+            else ("input", "other") if op_key == "matmul"
+            else ("input", "mat2")
+        )
+        for pos, name in enumerate(kw_order):
+            if name in kwargs:
+                if len(args) > pos:
+                    raise TypeError("%s received %s more than once" % (op_key, name))
+                if len(args) == pos:
+                    args += (kwargs.pop(name),)
+    n_ops = 3 if op_key == "baddbmm" else 2
+    if args:
+        head = _prepare_matmul_operands(*args[:n_ops], out=out_target)
+        args = tuple(head) + args[n_ops:]
+    fast_val = None
+    if out_target is not None:
+        from ...frontend import tensor_frontend
+        like = next((a for a in args if isinstance(a, _NativeVar)), None)
+        with tensor_frontend(tensor_type, like=like, default_placement=False),                 _owner.jt.flag_scope(amp_reg=_owner.jt.amp_flags.disabled):
+            res = implementation(*args, **kwargs)
+            if tuple(out_target.shape) != tuple(res.shape):
+                out_target.assign(res.cast(out_target.dtype))
+            else:
+                out_target.copy_(res)
+            fast_val = out_target
+    elif op_key == "matmul" and not kwargs and len(args) == 2:
+        direct = getattr(implementation, "_frontend_batched_matmul", None)
+        if direct is not None:
+            fast_val = direct(*args, tensor_type)
+    return args, kwargs, out_target, fast_val
+
+
+def _wrap_matmul_fallback(fn):
+    def _checked_matmul(self, other):
+        self, other = _prepare_matmul_operands(self, other)
+        return fn(self, other)
+    _checked_matmul.__name__ = getattr(fn, "__name__", "__matmul__")
+    return _checked_matmul
+
+
+def _torch_squeeze(input, dim=None):
+    return _squeeze(input, dim)
+
+
 def _squeeze(self, dim=None):
-    if dim == 0 and self.ndim > 1 and _owner.jt.flags.no_grad:
+    import operator as _operator
+    if type(dim) is int and dim == 0 and self.ndim > 1 and _owner.jt.flags.no_grad:
         if self.shape[0] != 1:
             return self
         fast = _owner.jt.core._fast_getitem(self, 0)
@@ -3259,10 +3463,25 @@ def _squeeze(self, dim=None):
         return out
     dims = dim if isinstance(dim, (tuple, list)) else (dim,)
     nd = self.ndim
-    # normalize negatives and keep only the dims whose size is 1 (torch
-    # silently ignores the rest). Remove from highest index to lowest so
-    # earlier removals don't shift the indices of later ones.
-    norm = sorted({(d if d >= 0 else d + nd) for d in dims}, reverse=True)
+    lo, hi = (-1, 0) if nd == 0 else (-nd, nd - 1)
+    seen = set()
+    norm_list = []
+    for raw_d in dims:
+        d = _operator.index(raw_d)
+        if d < lo or d > hi:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [{lo}, {hi}], but got {d})"
+            )
+        nd_d = 0 if nd == 0 else (d if d >= 0 else d + nd)
+        if nd_d in seen:
+            raise RuntimeError(f"dim {d} appears multiple times in the list of dims")
+        seen.add(nd_d)
+        norm_list.append(nd_d)
+    if nd == 0:
+        return self
+    # Keep only the dims whose size is 1 (torch silently ignores the rest).
+    # Remove from highest index to lowest so earlier removals don't shift later indices.
+    norm = sorted(norm_list, reverse=True)
     out = self
     for d in norm:
         if 0 <= d < out.ndim and out.shape[d] == 1:
@@ -3274,6 +3493,7 @@ def _squeeze(self, dim=None):
 
 
 def _baddbmm(self, batch1, batch2, *, beta=1, alpha=1):
+    self, batch1, batch2 = _prepare_matmul_operands(self, batch1, batch2)
     res = _owner.jt.matmul(batch1, batch2)
     if alpha != 1:
         res = res * alpha
@@ -3282,7 +3502,493 @@ def _baddbmm(self, batch1, batch2, *, beta=1, alpha=1):
     return beta * self + res
 
 
+_FLOAT_MAX = {
+    "float16": 65504.0,
+    "bfloat16": 3.3895313892515355e38,
+    "float32": 3.4028234663852886e38,
+    "float64": 1.7976931348623157e308,
+}
+
+
+class _InplaceVersionErrorOnBackward(_owner.jt.Function):
+    """Preserve forward value while raising PyTorch's inplace-version error on backward."""
+
+    def execute(self, value, *_anchors):
+        out = value.copy()
+        out.start_grad()
+        return out
+
+    def grad(self, grad_out):
+        raise RuntimeError(
+            "one of the variables needed for gradient computation has been "
+            "modified by an inplace operation"
+        )
+
+
+class _CheckSavedVersions(_owner.jt.Function):
+    """Verify saved operand storage versions during backward (e.g. cast-promoted paths)."""
+
+    def __init__(self, checks):
+        super().__init__()
+        self._checks = checks
+
+    def execute(self, value):
+        out = value.detach()
+        out.start_grad()
+        return out
+
+    def grad(self, grad_out):
+        for tensor, expected_ver in self._checks:
+            if tensor._version != expected_ver:
+                raise RuntimeError(
+                    "one of the variables needed for gradient computation has been "
+                    "modified by an inplace operation"
+                )
+        return grad_out
+
+
+def _tensors_share_storage(a, b):
+    from ..core import _storage_root_tensor
+    if a is b:
+        return True
+    if _storage_root_tensor(a) is _storage_root_tensor(b):
+        return True
+    if not (getattr(a, "_is_meta", False) or getattr(b, "_is_meta", False)):
+        pa = getattr(a, "_mem_ptr_now", 0) or 0
+        pb = getattr(b, "_mem_ptr_now", 0) or 0
+        if pa and pb and pa == pb:
+            return True
+    return False
+
+
+def _coerce_baddbmm_scalar(val, target_dt, name):
+    import math as _math
+    import numpy as _np
+
+    if isinstance(val, _NativeVar):
+        if val.ndim != 0 or val.requires_grad:
+            raise TypeError(
+                f"baddbmm_() expects a scalar or non-differentiable 0-D Tensor for {name}"
+            )
+        val = val.item()
+    if not isinstance(val, (bool, int, float, complex)):
+        raise TypeError(f"baddbmm_() expects a numeric scalar for {name}")
+    if target_dt.startswith("complex"):
+        cval = complex(val)
+        if target_dt == "complex64":
+            limit = _FLOAT_MAX["float32"]
+            if ((_math.isfinite(cval.real) and abs(cval.real) > limit)
+                    or (_math.isfinite(cval.imag) and abs(cval.imag) > limit)):
+                raise RuntimeError(
+                    f"value {val} cannot be converted to type {target_dt} without overflow"
+                )
+        return cval
+    if isinstance(val, complex):
+        if val.imag != 0:
+            raise RuntimeError(
+                f"value cannot be converted to type {target_dt} without losing imaginary part"
+            )
+        val = val.real
+    if target_dt.startswith("uint"):
+        if isinstance(val, float):
+            if not _math.isfinite(val) or val < 0:
+                raise RuntimeError(
+                    f"value {val} cannot be converted to type {target_dt} without overflow"
+                )
+            val = int(val)
+        else:
+            val = int(val)
+        info = _np.iinfo(_np.dtype(target_dt))
+        modulus = int(info.max) + 1
+        if -modulus < val < 0:
+            return val + modulus
+        if val < 0 or val > int(info.max):
+            raise RuntimeError(
+                f"value {val} cannot be converted to type {target_dt} without overflow"
+            )
+        return val
+    if target_dt.startswith("int"):
+        if isinstance(val, float):
+            if not _math.isfinite(val):
+                raise RuntimeError(
+                    f"value {val} cannot be converted to type {target_dt}"
+                )
+            val = int(val)
+        else:
+            val = int(val)
+        info = _np.iinfo(_np.dtype(target_dt))
+        if val < int(info.min) or val > int(info.max):
+            raise RuntimeError(
+                f"value {val} cannot be converted to type {target_dt} without overflow"
+            )
+        return val
+    fval = float(val)
+    # FP16/BF16 baddbmm accumulates in FP32, so scalar range follows FP32.
+    check_dt = "float32" if target_dt in ("float16", "bfloat16") else target_dt
+    limit = _FLOAT_MAX.get(check_dt)
+    if limit is not None and _math.isfinite(fval) and abs(fval) > limit:
+        raise RuntimeError(
+            f"value {val} cannot be converted to type {target_dt} without overflow"
+        )
+    return fval
+
+
+def _baddbmm_(self, batch1, batch2, *, beta=1, alpha=1):
+    from jittor._core.var import device_scope_like
+    from ..core import _check_elementwise_overlap
+
+    if not isinstance(batch1, _NativeVar) or not isinstance(batch2, _NativeVar):
+        raise TypeError("baddbmm_() expects Tensor arguments for batch1 and batch2")
+    self_dt = _jittor_dtype_name(self.dtype)
+    if self_dt == "bool":
+        raise NotImplementedError('"baddbmm_" not implemented for Bool')
+    if batch1.ndim != 3:
+        raise RuntimeError(f"batch1 must be a 3D tensor, got {batch1.ndim}D")
+    if batch2.ndim != 3:
+        raise RuntimeError(f"batch2 must be a 3D tensor, got {batch2.ndim}D")
+    b1, m, k1 = (int(d) for d in batch1.shape)
+    b2, k2, n = (int(d) for d in batch2.shape)
+    if b1 != b2 or k1 != k2:
+        raise RuntimeError(
+            f"Expected batch1 and batch2 to have matching batch and inner dimensions, "
+            f"got {tuple(batch1.shape)} and {tuple(batch2.shape)}"
+        )
+    if tuple(self.shape) != (b1, m, n):
+        raise RuntimeError(
+            f"Bad in-place call: input tensor size {list(self.shape)} and "
+            f"output tensor size {[b1, m, n]} should match"
+        )
+    if self.device != batch1.device or self.device != batch2.device:
+        raise RuntimeError(
+            f"Expected all tensors to be on the same device, got {self.device}, "
+            f"{batch1.device}, and {batch2.device}"
+        )
+    if self.dtype != batch1.dtype or self.dtype != batch2.dtype:
+        raise RuntimeError(
+            f"Input dtypes must be the same, got: input {self.dtype}, "
+            f"batch1: {batch1.dtype}, batch2: {batch2.dtype}"
+        )
+    beta_val = _coerce_baddbmm_scalar(beta, self_dt, "beta")
+    alpha_val = _coerce_baddbmm_scalar(alpha, self_dt, "alpha")
+    _check_elementwise_overlap(self, None, "baddbmm_")
+    self._check_inplace_autograd()
+    if self.requires_grad and not _owner.jt.flags.no_grad and self._view_base_is_trainable_leaf():
+        raise RuntimeError(
+            "a view of a leaf Variable that requires grad is being used in an in-place operation."
+        )
+    has_grad = not _owner.jt.flags.no_grad and (
+        self.requires_grad or batch1.requires_grad or batch2.requires_grad
+    )
+    alias_b1 = _tensors_share_storage(self, batch1)
+    alias_b2 = _tensors_share_storage(self, batch2)
+    saved_alias_mutated = (
+        has_grad
+        and (
+            (batch2.requires_grad and alias_b1)
+            or (batch1.requires_grad and alias_b2)
+        )
+    )
+    saved_self = self.clone() if (has_grad and (self.requires_grad or beta_val != 0)) else self
+    # Only snapshot operands that genuinely alias the destination so independent
+    # operands retain native saved-tensor version tracking across post-forward writes.
+    saved_b1 = batch1.clone() if (has_grad and alias_b1) else batch1
+    saved_b2 = batch2.clone() if (has_grad and alias_b2) else batch2
+    low_precision = self_dt in ("float16", "bfloat16")
+    version_checks = []
+    if has_grad and not saved_alias_mutated and (low_precision or b1 == 0 or m == 0 or n == 0 or k1 == 0):
+        if batch2.requires_grad and not alias_b1:
+            version_checks.append((batch1, batch1._version))
+        if batch1.requires_grad and not alias_b2:
+            version_checks.append((batch2, batch2._version))
+    with device_scope_like(self, prefer_reference=True), _owner.jt.flag_scope(
+        amp_reg=_owner.jt.amp_flags.disabled
+    ):
+        if b1 == 0 or m == 0 or n == 0:
+            res = _owner.jt.empty(self.shape, self.dtype)
+            if has_grad:
+                res = _owner.jt.ternary(_owner.jt.zeros(self.shape, dtype="bool"), saved_self, res)
+                if saved_b1.requires_grad:
+                    res = res + saved_b1.sum() * 0
+                if saved_b2.requires_grad:
+                    res = res + saved_b2.sum() * 0
+        elif k1 == 0:
+            if beta_val == 0:
+                res = _owner.jt.zeros(self.shape, self.dtype)
+                if not _owner.jt.flags.no_grad and self.requires_grad:
+                    res = _owner.jt.ternary(
+                        _owner.jt.zeros(self.shape, dtype="bool"), saved_self, res
+                    )
+            elif beta_val == 1:
+                res = saved_self.clone()
+            elif low_precision:
+                res = (saved_self.float32() * beta_val).cast(self_dt)
+            else:
+                res = saved_self * beta_val
+            if has_grad:
+                if saved_b1.requires_grad:
+                    res = res + saved_b1.sum() * 0
+                if saved_b2.requires_grad:
+                    res = res + saved_b2.sum() * 0
+        else:
+            if low_precision:
+                prod = _owner.jt.matmul(saved_b1.float32(), saved_b2.float32())
+                if alpha_val != 1.0:
+                    prod = prod * alpha_val
+                if beta_val == 0.0:
+                    res = prod.cast(self_dt)
+                elif beta_val == 1.0:
+                    res = (saved_self.float32() + prod).cast(self_dt)
+                else:
+                    res = (saved_self.float32() * beta_val + prod).cast(self_dt)
+            else:
+                prod = _owner.jt.matmul(saved_b1, saved_b2)
+                if alpha_val != 1:
+                    prod = prod * alpha_val
+                if beta_val == 0:
+                    res = prod
+                elif beta_val == 1:
+                    res = saved_self + prod
+                else:
+                    res = saved_self * beta_val + prod
+            if beta_val == 0 and not _owner.jt.flags.no_grad and self.requires_grad:
+                res = _owner.jt.ternary(
+                    _owner.jt.zeros(self.shape, dtype="bool"), saved_self, res
+                )
+        if saved_alias_mutated:
+            res = _InplaceVersionErrorOnBackward.apply(res, saved_b1, saved_b2)
+        elif version_checks:
+            res = _CheckSavedVersions(version_checks)(res)
+    return _write_inplace_arithmetic_result(self, res, fresh_result=True)
+
+
+_BITWISE_INPLACE_DTYPES = frozenset((
+    "bool", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64",
+))
+_BITWISE_SHIFT_OPS = frozenset(("bitwise_left_shift_", "bitwise_right_shift_"))
+_INT_BITWIDTH = {
+    "int8": 8, "uint8": 8,
+    "int16": 16, "uint16": 16,
+    "int32": 32, "uint32": 32,
+    "int64": 64, "uint64": 64,
+}
+_SIGNED_TO_UNSIGNED = {
+    "int8": "uint8",
+    "int16": "uint16",
+    "int32": "uint32",
+    "int64": "uint64",
+}
+_WIDE_UNSIGNED_DTYPES = frozenset(("uint16", "uint32", "uint64"))
+
+
+def _shape_broadcasts_into(target_shape, other_shape):
+    if len(other_shape) > len(target_shape):
+        return False
+    pad = len(target_shape) - len(other_shape)
+    for t_dim, o_dim in zip(target_shape[pad:], other_shape):
+        if o_dim != 1 and o_dim != t_dim:
+            return False
+    return True
+
+
+def _inplace_bitwise(self, other, op_name):
+    import numpy as _np
+    from jittor._core.var import device_scope_like
+    from ..core import _check_elementwise_overlap, _promote_pair, can_cast
+
+    is_shift = op_name in _BITWISE_SHIFT_OPS
+    self_dt = _jittor_dtype_name(self.dtype)
+    if self_dt not in _BITWISE_INPLACE_DTYPES or (is_shift and self_dt == "bool"):
+        raise NotImplementedError(f'"{op_name}" not implemented for {self.dtype}')
+    is_meta = bool(getattr(self, "_is_meta", False))
+    shift_scalar_int = None
+    if isinstance(other, _NativeVar):
+        other_dt = _jittor_dtype_name(other.dtype)
+        if other_dt not in _BITWISE_INPLACE_DTYPES:
+            raise NotImplementedError(f'"{op_name}" not implemented for {other.dtype}')
+        if not _shape_broadcasts_into(
+            tuple(int(s) for s in self.shape),
+            tuple(int(s) for s in other.shape),
+        ):
+            raise RuntimeError(
+                f"output with shape {list(self.shape)} doesn't match the broadcast shape "
+                f"for operand shape {list(other.shape)}"
+            )
+        if other.device != self.device:
+            if other.ndim == 0 and other.device.type == "cpu":
+                if is_meta:
+                    namespace = get_install_context(_owner.jt).target_namespace
+                    other = namespace.empty((), dtype=other.dtype, device="meta")
+                else:
+                    other = other.to(self.device)
+            else:
+                raise RuntimeError(
+                    f"Expected all tensors to be on the same device, got {self.device} and {other.device}"
+                )
+        if (self_dt in _WIDE_UNSIGNED_DTYPES or other_dt in _WIDE_UNSIGNED_DTYPES) and self_dt != other_dt:
+            if self.ndim > 0 and other.ndim == 0:
+                # A 0-D scalar tensor promotes to the higher-dimensional
+                # integral target's dtype (matches PyTorch ResultTypeState).
+                if self_dt == "bool" and other_dt != "bool":
+                    raise RuntimeError(
+                        f"result type {other_dt} can't be cast to the desired output type {self.dtype}"
+                    )
+                promoted = self_dt
+            else:
+                raise RuntimeError(
+                    f"Promotion for uint16, uint32, uint64 types is not supported, "
+                    f"attempted to promote {self_dt} and {other_dt}"
+                )
+        else:
+            promoted = _promote_pair(self_dt, other_dt)
+        if not can_cast(promoted, self_dt):
+            raise RuntimeError(
+                f"result type {promoted} can't be cast to the desired output type {self.dtype}"
+            )
+        _check_elementwise_overlap(self, other, op_name)
+        lhs = self.cast(promoted) if self_dt != promoted else self
+        rhs = other.cast(promoted) if other_dt != promoted else other
+    elif isinstance(other, bool):
+        _check_elementwise_overlap(self, None, op_name)
+        lhs = self
+        if is_shift:
+            shift_scalar_int = int(other)
+        if is_meta:
+            rhs = other if self_dt == "bool" else int(other)
+        else:
+            with _owner.jt.flag_scope(auto_convert_64_to_32=0), \
+                 device_scope_like(self, prefer_reference=True):
+                rhs = _owner.jt.array(_np.asarray(int(other) if is_shift else other, dtype=self_dt))
+    elif isinstance(other, int):
+        if self_dt == "bool":
+            raise RuntimeError(
+                "result type Long can't be cast to the desired output type Bool"
+            )
+        if not (-(1 << 63) <= other < (1 << 64)):
+            raise OverflowError("Python int too large to convert to C long")
+        _check_elementwise_overlap(self, None, op_name)
+        lhs = self
+        if is_shift:
+            shift_scalar_int = other
+            bw = _INT_BITWIDTH[self_dt]
+            clamped = other if (0 <= other < bw) else 0
+            if is_meta:
+                rhs = clamped
+            else:
+                with _owner.jt.flag_scope(auto_convert_64_to_32=0), \
+                     device_scope_like(self, prefer_reference=True):
+                    rhs = _owner.jt.array(_np.asarray(clamped, dtype=self_dt))
+        else:
+            if -(1 << 63) <= other < (1 << 63):
+                # Bitwise ops have no carry across bits, so truncating a signed
+                # 64-bit scalar to self_dt produces the exact two's-complement bits
+                # of promoting to int64 and casting back to self_dt.
+                scalar = _np.asarray(other, dtype=_np.int64).astype(self_dt)
+            else:
+                scalar = _np.asarray(other, dtype=_np.uint64).astype(self_dt)
+            if is_meta:
+                rhs = int(scalar.item())
+            else:
+                with _owner.jt.flag_scope(auto_convert_64_to_32=0), \
+                     device_scope_like(self, prefer_reference=True):
+                    rhs = _owner.jt.array(scalar)
+    elif isinstance(other, (float, complex)):
+        raise RuntimeError(
+            f"result type {type(other).__name__} can't be cast to the desired output type {self.dtype}"
+        )
+    else:
+        raise TypeError(
+            f"{op_name}() received an invalid combination of arguments - got ({type(other).__name__},)"
+        )
+    jt_mod = _owner.jt
+    with jt_mod.flag_scope(auto_convert_64_to_32=0), \
+         device_scope_like(self, prefer_reference=True):
+        if is_shift:
+            native_op = jt_mod.left_shift if op_name == "bitwise_left_shift_" else jt_mod.right_shift
+            if is_meta:
+                result = native_op(lhs, rhs)
+            else:
+                bw = _INT_BITWIDTH[self_dt]
+                unsigned_dt = _SIGNED_TO_UNSIGNED.get(self_dt, self_dt)
+                is_signed = self_dt in _SIGNED_TO_UNSIGNED
+                if shift_scalar_int is not None:
+                    if shift_scalar_int < 0:
+                        result = jt_mod.zeros_like(self)
+                    elif shift_scalar_int >= bw:
+                        if op_name == "bitwise_right_shift_" and is_signed:
+                            result = jt_mod.ternary(
+                                self < 0,
+                                jt_mod.full_like(self, -1),
+                                jt_mod.zeros_like(self),
+                            )
+                        else:
+                            result = jt_mod.zeros_like(self)
+                    elif op_name == "bitwise_left_shift_":
+                        shift_u = jt_mod.array(_np.asarray(shift_scalar_int, dtype=unsigned_dt))
+                        result = jt_mod.left_shift(self.cast(unsigned_dt), shift_u).cast(self_dt)
+                    else:
+                        result = jt_mod.right_shift(self, rhs)
+                else:
+                    rhs_dt = _jittor_dtype_name(rhs.dtype)
+                    rhs_i64 = rhs.int64() if rhs_dt != "uint64" else rhs
+                    if rhs_dt == "uint64":
+                        in_range = rhs < bw
+                        too_large = rhs >= bw
+                    else:
+                        in_range = (rhs_i64 >= 0) & (rhs_i64 < bw)
+                        too_large = rhs_i64 >= bw
+                    safe_rhs = jt_mod.ternary(in_range, rhs, jt_mod.zeros_like(rhs))
+                    if op_name == "bitwise_left_shift_":
+                        shifted = jt_mod.left_shift(
+                            self.cast(unsigned_dt), safe_rhs.cast(unsigned_dt)
+                        ).cast(self_dt)
+                        result = jt_mod.ternary(in_range, shifted, jt_mod.zeros_like(self))
+                    else:
+                        shifted = jt_mod.right_shift(self, safe_rhs.cast(self_dt))
+                        if is_signed:
+                            overflow_val = jt_mod.ternary(
+                                self < 0,
+                                jt_mod.full_like(self, -1),
+                                jt_mod.zeros_like(self),
+                            )
+                            result = jt_mod.ternary(
+                                in_range,
+                                shifted,
+                                jt_mod.ternary(too_large, overflow_val, jt_mod.zeros_like(self)),
+                            )
+                        else:
+                            result = jt_mod.ternary(in_range, shifted, jt_mod.zeros_like(self))
+        else:
+            op = getattr(jt_mod, op_name[:-1])
+            result = op(lhs, rhs)
+    if _jittor_dtype_name(result.dtype) != self_dt:
+        result = result.cast(self_dt)
+    if tuple(self.shape) == () and tuple(result.shape) == (1,):
+        result = result.reshape(())
+    return _write_inplace_arithmetic_result(self, result, fresh_result=True)
+
+
+def _api_bitwise_and_(self, other):
+    return _inplace_bitwise(self, other, "bitwise_and_")
+
+
+def _api_bitwise_or_(self, other):
+    return _inplace_bitwise(self, other, "bitwise_or_")
+
+
+def _api_bitwise_xor_(self, other):
+    return _inplace_bitwise(self, other, "bitwise_xor_")
+
+
+def _api_bitwise_left_shift_(self, other):
+    return _inplace_bitwise(self, other, "bitwise_left_shift_")
+
+
+def _api_bitwise_right_shift_(self, other):
+    return _inplace_bitwise(self, other, "bitwise_right_shift_")
+
+
 def _addmm_method(self, mat1, mat2, *, beta=1, alpha=1):
+    self, mat1, mat2 = _prepare_matmul_operands(self, mat1, mat2)
     res = _owner.jt.matmul(mat1, mat2)
     if alpha != 1:
         res = res * alpha
@@ -3331,6 +4037,43 @@ def _api_eq_(self, other):
 
 def _api_ne_(self, other):
     return _ip(self, _torch_ne(self, other).cast(self.dtype))
+
+
+def _api_bitwise_not_(self):
+    dtype = _jittor_dtype_name(self.dtype)
+    if dtype == "bool":
+        return _api_logical_not_(self)
+    if not dtype.startswith(("int", "uint")):
+        raise NotImplementedError(f'"bitwise_not" not implemented for {self.dtype}')
+    return _ip(self, _owner.jt.bitwise_not(self), preserve_storage=True)
+
+
+def _logical_inplace(self, other, op):
+    if not isinstance(other, _NativeVar):
+        raise TypeError(f"{op.__name__}_(): argument 'other' must be Tensor")
+    result = op(self.cast("bool"), other.cast("bool"))
+    if tuple(result.shape) != tuple(self.shape):
+        raise RuntimeError(
+            f"output with shape {list(self.shape)} doesn't match the broadcast shape {list(result.shape)}"
+        )
+    return _ip(self, result.cast(self.dtype), preserve_storage=True)
+
+
+def _api_logical_or_(self, other):
+    return _logical_inplace(self, other, _owner.jt.logical_or)
+
+
+def _api_logical_and_(self, other):
+    return _logical_inplace(self, other, _owner.jt.logical_and)
+
+
+def _api_logical_xor_(self, other):
+    return _logical_inplace(self, other, _owner.jt.logical_xor)
+
+
+def _api_logical_not_(self):
+    result = _owner.jt.logical_not(self.cast("bool"))
+    return _ip(self, result.cast(self.dtype), preserve_storage=True)
 
 
 def _api_true_divide_(self, other):

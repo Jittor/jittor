@@ -270,8 +270,6 @@ __device__ __forceinline__ float t0_apply_unary_f32(T0UnaryOp op, float x, T0DTy
         case T0UnaryOp::Tanh:     return ::tanhf(x);
         case T0UnaryOp::Atanh:    return ::atanhf(x);
         case T0UnaryOp::Sigmoid: {
-            if (ty == T0DType::F16) return 1.0f / (1.0f + ::expf(::fminf(-x, 30.0f)));
-            if (ty == T0DType::BF16) return 1.0f / (1.0f + ::expf(::fminf(-x, 300.0f)));
             return 1.0f / (1.0f + ::expf(-x));
         }
         case T0UnaryOp::Erf:      return ::erff(x);

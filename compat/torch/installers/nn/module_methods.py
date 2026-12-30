@@ -514,21 +514,96 @@ def _named_buffers(self, prefix="", recurse=True, remove_duplicate=True):
         yield (prefix + ("." if prefix else "") + name, v)
 
 
+def _has_custom_named_modules(mod):
+    if "named_modules" in vars(mod):
+        return True
+    cls_nm = getattr(type(mod), "named_modules", None)
+    return cls_nm not in (_named_modules, _ORIG_MODULE_NAMED_MODULES, None)
+
+
+def _delegate_custom_named_modules(mod, seen, prefix, remove_duplicate):
+    import inspect as _inspect
+
+    supports_torch_kwargs = False
+    try:
+        params = _inspect.signature(mod.named_modules).parameters
+        has_varkw = any(p.kind is _inspect.Parameter.VAR_KEYWORD for p in params.values())
+        supports_torch_kwargs = has_varkw or all(
+            k in params for k in ("memo", "prefix", "remove_duplicate")
+        )
+    except (TypeError, ValueError):
+        supports_torch_kwargs = False
+    if supports_torch_kwargs:
+        yield from mod.named_modules(
+            memo=seen if remove_duplicate else None,
+            prefix=prefix,
+            remove_duplicate=remove_duplicate,
+        )
+        return
+    for item in mod.named_modules():
+        name, child = item if isinstance(item, tuple) and len(item) == 2 else ("", item)
+        if remove_duplicate:
+            if child in seen:
+                continue
+            seen.add(child)
+        sub_prefix = prefix + ("." if prefix and name else "") + name
+        yield (sub_prefix, child)
+
+
 def _named_modules(self, memo=None, prefix="", remove_duplicate=True):
     """Torch's ``named_modules``, accepting memo/prefix/remove_duplicate."""
     seen = set() if memo is None else memo
-    modules = self._iter_named_modules(memo=seen if remove_duplicate else None)
-    if (not prefix and type(self)._iter_named_modules is jt.Module._iter_named_modules
-            and "_iter_named_modules" not in vars(self)):
-        yield from modules
+    if (type(self)._iter_named_modules is not jt.Module._iter_named_modules
+            or "_iter_named_modules" in vars(self)):
+        modules = self._iter_named_modules(memo=seen if remove_duplicate else None)
+        for item in modules:
+            if isinstance(item, tuple) and len(item) == 2:
+                name, mod = item
+            else:
+                name, mod = "", item
+            yield (prefix + ("." if prefix and name else "") + name, mod)
         return
-    for item in modules:
-        # jittor yields (name, module) pairs
-        if isinstance(item, tuple) and len(item) == 2:
-            name, mod = item
-        else:
-            name, mod = "", item
-        yield (prefix + ("." if prefix and name else "") + name, mod)
+    todo = [(prefix, self, True)]
+    ancestors = set()
+    walk_children = _WALK_CHILDREN
+    while todo:
+        cur_prefix, current, is_root_step = todo.pop()
+        if is_root_step is None:
+            ancestors.remove(id(current))
+            continue
+        if not isinstance(current, jt.Module):
+            continue
+        cid = id(current)
+        if cid in ancestors:
+            continue
+        if not is_root_step and _has_custom_named_modules(current):
+            yield from _delegate_custom_named_modules(
+                current, seen, cur_prefix, remove_duplicate
+            )
+            continue
+        if remove_duplicate:
+            if current in seen:
+                continue
+            seen.add(current)
+        children_fn = walk_children.get(type(current).dfs)
+        if children_fn is None:
+            for item in current._iter_named_modules(memo=None):
+                name, mod = item if isinstance(item, tuple) and len(item) == 2 else ("", item)
+                if remove_duplicate and mod is not current:
+                    if mod in seen:
+                        continue
+                    seen.add(mod)
+                sub_prefix = cur_prefix + ("." if cur_prefix and name else "") + name
+                yield (sub_prefix, mod)
+            continue
+        yield (cur_prefix, current)
+        child_pairs = children_fn(current)
+        if child_pairs:
+            dot = cur_prefix + "." if cur_prefix else ""
+            ancestors.add(cid)
+            todo.append(("", current, None))
+            for key, child in reversed(child_pairs):
+                todo.append((dot + str(key), child, False))
 
 
 # torch's Module.load_state_dict(state, strict=True, assign=False) accepts a
@@ -1183,6 +1258,12 @@ def _set_is_train(self, mode):
 def _children(self):
     """Expose direct children as a fresh iterator without changing native traversal."""
     yield from jt.Module.children(self)
+
+
+def _modules(self):
+    """Expose this module and all submodules as a fresh iterator matching PyTorch."""
+    for _, module in self.named_modules():
+        yield module
 
 
 def _train(self, mode=True):
@@ -2530,6 +2611,7 @@ def _install_module_methods(nn, registry=None):
     M._parameters = property(_parameter_map_get, _parameter_map_set)
     M.parameters = _parameters
     M.children = _children
+    M.modules = _modules
     M.train = _train
     M.eval = _eval
     M._apply = _module_apply
@@ -2567,7 +2649,7 @@ def _install_module_methods(nn, registry=None):
         M._non_persistent_buffers_set = property(_nonpersist_set)
 
     register_api_bindings(M, 'torch.nn.Module',
-        ('__setattr__', 'add_module', 'buffers', 'cpu', 'cuda', 'double', 'eval', 'execute', 'float', 'forward', 'get_buffer', 'get_execution_pipelining', 'get_parameter', 'get_submodule', 'half', 'load_state_dict', 'named_buffers', 'named_modules', 'named_parameters', 'npu', 'parameters', 'register_buffer', 'register_parameter', 'set_execution_pipelining', 'set_submodule', 'to', 'to_empty', 'train', 'type', 'zero_grad') + tuple(()),
+        ('__setattr__', 'add_module', 'buffers', 'children', 'cpu', 'cuda', 'double', 'eval', 'execute', 'float', 'forward', 'get_buffer', 'get_execution_pipelining', 'get_parameter', 'get_submodule', 'half', 'load_state_dict', 'modules', 'named_buffers', 'named_modules', 'named_parameters', 'npu', 'parameters', 'register_buffer', 'register_parameter', 'set_execution_pipelining', 'set_submodule', 'to', 'to_empty', 'train', 'type', 'zero_grad') + tuple(()),
         Fidelity.APPROXIMATE, 'Module state and parameter management over native holders; Torch lazy iterator, meta, and layout semantics are approximate')
     register_api_bindings(M, 'torch.nn.Module', ('extra_repr',),
         Fidelity.EXACT, 'Torch Module default extra_repr is empty; explicit subclass overrides retain normal MRO precedence')
