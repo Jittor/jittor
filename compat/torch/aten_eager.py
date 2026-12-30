@@ -233,9 +233,42 @@ def aten_eager_call(torch_mod, name, function, args, kwargs):
         return _weight_int4pack_mm_with_scales_and_zeros(
             torch_mod, args[0], args[1], args[2], args[3], args[4], matmul_fn=function,
         )
+    if name == "where":
+        cond = args[0] if len(args) > 0 else kwargs["condition"]
+        has_x = len(args) > 1 or "self" in kwargs or "input" in kwargs
+        has_y = len(args) > 2 or "other" in kwargs
+        fn = function if callable(function) else torch_mod.where
+        if not has_x and not has_y:
+            return fn(cond)
+        x = args[1] if len(args) > 1 else (kwargs["self"] if "self" in kwargs else kwargs["input"])
+        y = args[2] if len(args) > 2 else kwargs["other"]
+        res = fn(cond, x, y)
+        out_dest = kwargs.get("out") if kwargs else None
+        if out_dest is not None:
+            from .installers.core import _write_tensor_out
+            return _write_tensor_out(out_dest, res, "where", inputs=(cond, x, y))
+        return res
     if kwargs and "self" in kwargs:
         args = (kwargs["self"],) + tuple(args)
         kwargs = {k: v for k, v in kwargs.items() if k != "self"}
+    if kwargs and name in ("sort", "topk", "max", "min"):
+        pair_keys = (
+            ("max", "max_values") if name == "max"
+            else ("min", "min_indices") if name == "min"
+            else ("values", "indices")
+        )
+        if kwargs.get(pair_keys[0]) is not None or kwargs.get(pair_keys[1]) is not None:
+            v_dest = kwargs.get(pair_keys[0])
+            i_dest = kwargs.get(pair_keys[1])
+            inner_kw = {k: v for k, v in kwargs.items() if k not in pair_keys}
+            fn = function if callable(function) else getattr(torch_mod, name)
+            vals, idxs = fn(*args, **inner_kw)
+            from .installers.core import _write_tensor_out
+            if v_dest is not None:
+                vals = _write_tensor_out(v_dest, vals, name, inputs=args)
+            if i_dest is not None:
+                idxs = _write_tensor_out(i_dest, idxs, name, inputs=args)
+            return vals, idxs
     if isinstance(function, tuple) and len(function) == 3:
         tensor_cls, meth_cap, var_meth_cap = function
         if not args:

@@ -95,6 +95,17 @@ def _argument_residency(args, kwargs):
             found = _walk_residency(value, var_type, accelerator_type, var_is_cpu_resident)
             if found is not None:
                 return found
+        dev = kwargs.get("device")
+        if dev is not None:
+            kind = getattr(dev, "type", None)
+            if kind is None and isinstance(dev, str):
+                kind = dev.split(":", 1)[0].strip().lower()
+            if kind == "cpu":
+                return "cpu"
+            if kind in ("npu", "privateuseone"):
+                return "npu"
+            if kind == "cuda":
+                return "cuda"
     return accelerator_type() if getattr(jt.flags, "use_cuda", 0) else "cpu"
 
 

@@ -1131,3 +1131,71 @@ def test_aten_packet_dispatch_selects_exact_registered_overload_with_kwargs_out_
         assert ret is dest
         assert tuple(dest.shape) == (1, 1)
         assert float(dest.item()) == 14.0
+
+
+def test_aten_where_self_kwarg_and_named_outputs_unbiased_arange():
+    """R7 P1: where(self=...) preserves condition position; named outputs, arange.start_out, and var/std unbiased bool route accurately."""
+    cond = torch.tensor([False, True], device="cpu")
+    x = torch.tensor([True, False], device="cpu")
+    y = torch.tensor([True, True], device="cpu")
+    assert torch.ops.aten.where(cond, x, y).tolist() == [True, False]
+    assert torch.ops.aten.where(cond, self=x, other=y).tolist() == [True, False]
+    assert torch.ops.aten.where(condition=cond, self=x, other=y).tolist() == [True, False]
+    assert torch.ops.aten.where.self(cond, self=x, other=y).tolist() == [True, False]
+    assert torch.ops.aten.where.self(condition=cond, self=x, other=y).tolist() == [True, False]
+    out_w = torch.empty((0,), dtype=torch.bool, device="cpu")
+    ret_w = torch.ops.aten.where(cond, self=x, other=y, out=out_w)
+    assert ret_w is out_w and out_w.tolist() == [True, False]
+
+    # Eager named output pair writeback for sort.values / topk.values / max.dim_max / min.dim_min
+    vec = torch.tensor([3.0, 1.0, 2.0], device="cpu")
+    sv, si = torch.empty((0,), device="cpu"), torch.empty((0,), dtype=torch.int64, device="cpu")
+    rv, ri = torch.ops.aten.sort(vec, values=sv, indices=si)
+    assert rv is sv and ri is si and sv.tolist() == [1.0, 2.0, 3.0] and si.tolist() == [1, 2, 0]
+    tv, ti = torch.empty((0,), device="cpu"), torch.empty((0,), dtype=torch.int64, device="cpu")
+    rv, ri = torch.ops.aten.topk(vec, 2, values=tv, indices=ti)
+    assert rv is tv and ri is ti and tv.tolist() == [3.0, 2.0] and ti.tolist() == [0, 2]
+    mv, mi = torch.empty((0,), device="cpu"), torch.empty((0,), dtype=torch.int64, device="cpu")
+    rv, ri = torch.ops.aten.max(vec, 0, max=mv, max_values=mi)
+    assert rv is mv and ri is mi and float(mv.item()) == 3.0 and int(mi.item()) == 0
+    nv, ni = torch.empty((0,), device="cpu"), torch.empty((0,), dtype=torch.int64, device="cpu")
+    rv, ri = torch.ops.aten.min(vec, 0, min=nv, min_indices=ni)
+    assert rv is nv and ri is ni and float(nv.item()) == 1.0 and int(ni.item()) == 1
+
+    # Distinct registered-kernel packet routing checks
+    with runtime_hook("aten_r7_packet_routing"):
+        lib = torch.library.Library("aten", "IMPL")
+        lib.impl("sort.default", lambda t, dim=-1, descending=False: (torch.tensor([801.0]), torch.tensor([0])), "CPU")
+        lib.impl("sort.stable", lambda t, stable=None, dim=-1, descending=False: (torch.tensor([802.0]), torch.tensor([0])), "CPU")
+        lib.impl("sort.values", lambda t, dim=-1, descending=False, values=None, indices=None: (torch.tensor([803.0]), torch.tensor([0])), "CPU")
+        lib.impl("sort.values_stable", lambda t, stable=None, dim=-1, descending=False, values=None, indices=None: (torch.tensor([804.0]), torch.tensor([0])), "CPU")
+        lib.impl("topk.default", lambda t, k, dim=-1, largest=True, sorted=True: (torch.tensor([811.0]), torch.tensor([0])), "CPU")
+        lib.impl("topk.values", lambda t, k, dim=-1, largest=True, sorted=True, values=None, indices=None: (torch.tensor([812.0]), torch.tensor([0])), "CPU")
+        lib.impl("max.dim", lambda t, dim, keepdim=False: (torch.tensor([821.0]), torch.tensor([0])), "CPU")
+        lib.impl("max.dim_max", lambda t, dim, keepdim=False, max=None, max_values=None: (torch.tensor([822.0]), torch.tensor([0])), "CPU")
+        lib.impl("min.dim", lambda t, dim, keepdim=False: (torch.tensor([831.0]), torch.tensor([0])), "CPU")
+        lib.impl("min.dim_min", lambda t, dim, keepdim=False, min=None, min_indices=None: (torch.tensor([832.0]), torch.tensor([0])), "CPU")
+        lib.impl("arange.start_step", lambda s, e, step=1, **kw: torch.tensor([841.0]), "CPU")
+        lib.impl("arange.start_out", lambda s, e, step=1, out=None: torch.tensor([842.0]), "CPU")
+        lib.impl("var.default", lambda t, unbiased=True: torch.tensor([851.0]), "CPU")
+        lib.impl("var.dim", lambda t, dim, unbiased=True, keepdim=False: torch.tensor([852.0]), "CPU")
+        lib.impl("std.default", lambda t, unbiased=True: torch.tensor([861.0]), "CPU")
+        lib.impl("std.dim", lambda t, dim, unbiased=True, keepdim=False: torch.tensor([862.0]), "CPU")
+
+        assert float(torch.ops.aten.sort(vec)[0].item()) == 801.0
+        assert float(torch.ops.aten.sort(vec, stable=True)[0].item()) == 802.0
+        assert float(torch.ops.aten.sort(vec, values=sv, indices=si)[0].item()) == 803.0
+        assert float(torch.ops.aten.sort(vec, stable=True, values=sv, indices=si)[0].item()) == 804.0
+        assert float(torch.ops.aten.topk(vec, 2)[0].item()) == 811.0
+        assert float(torch.ops.aten.topk(vec, 2, values=tv, indices=ti)[0].item()) == 812.0
+        assert float(torch.ops.aten.max(vec, 0)[0].item()) == 821.0
+        assert float(torch.ops.aten.max(vec, 0, max=mv, max_values=mi)[0].item()) == 822.0
+        assert float(torch.ops.aten.min(vec, 0)[0].item()) == 831.0
+        assert float(torch.ops.aten.min(vec, 0, min=nv, min_indices=ni)[0].item()) == 832.0
+        assert float(torch.ops.aten.arange(0, 4, 2, device="cpu").item()) == 841.0
+        assert float(torch.ops.aten.arange(0, 4, 2, out=sv).item()) == 842.0
+        assert float(torch.ops.aten.var(vec, False).item()) == 851.0
+        assert float(torch.ops.aten.var(vec, [0]).item()) == 852.0
+        assert float(torch.ops.aten.std(vec, True).item()) == 861.0
+        assert float(torch.ops.aten.std(vec, [0]).item()) == 862.0
+    release_runtime_hooks("aten_r7_packet_routing")

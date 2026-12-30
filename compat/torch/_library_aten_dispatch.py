@@ -375,11 +375,19 @@ def _select_aten_packet_overload(base, ns, lock, args, kwargs):
             return "unary_out" if has_out else "default"
         if "other" in kwargs or _is_tensor_arg(sec):
             return "out" if has_out else "other"
+        dim_out = has_out or (
+            (kwargs.get("max") is not None or kwargs.get("max_values") is not None)
+            if base == "max" else
+            (kwargs.get("min") is not None or kwargs.get("min_indices") is not None)
+        )
         if isinstance(sec, str):
-            return ("names_dim_" + base) if has_out else "names_dim"
-        return ("dim_" + base) if has_out else "dim"
+            return ("names_dim_" + base) if dim_out else "names_dim"
+        return ("dim_" + base) if dim_out else "dim"
     if base in ("var", "std"):
-        has_dim, dim_val = _extract_arg(args, kwargs, 1, ("dim",))
+        if len(args) >= 2 and isinstance(args[1], bool):
+            has_dim, dim_val = ("dim" in kwargs), kwargs.get("dim")
+        else:
+            has_dim, dim_val = _extract_arg(args, kwargs, 1, ("dim",))
         if "correction" in kwargs:
             if has_dim and _is_dimname_arg(dim_val):
                 return "correction_names_out" if has_out else "correction_names"
@@ -415,11 +423,19 @@ def _select_aten_packet_overload(base, ns, lock, args, kwargs):
             return "decimals_out" if has_out else "decimals"
         return "out" if has_out else "default"
     if base == "sort":
+        has_vals = has_out or kwargs.get("values") is not None or kwargs.get("indices") is not None
+        _, dim_val = _extract_arg(args, kwargs, 1, ("dim",))
+        is_dn = isinstance(dim_val, str)
         if "stable" in kwargs:
-            return "values_stable" if has_out else "stable"
-        return "values" if has_out else "default"
+            if is_dn:
+                return "dimname_values_stable" if has_vals else "dimname_stable"
+            return "values_stable" if has_vals else "stable"
+        if is_dn:
+            return "dimname_values" if has_vals else "dimname"
+        return "values" if has_vals else "default"
     if base == "topk":
-        return "values" if has_out else "default"
+        has_vals = has_out or kwargs.get("values") is not None or kwargs.get("indices") is not None
+        return "values" if has_vals else "default"
     if base == "view":
         _, arg1 = _extract_arg(args, kwargs, 1, ("size", "dtype"))
         return "dtype" if (arg1 is not None and not isinstance(arg1, (list, tuple, int))) else "default"
@@ -439,10 +455,10 @@ def _select_aten_packet_overload(base, ns, lock, args, kwargs):
             return ("reduce_out" if has_out else "reduce") if has_red else ("src_out" if has_out else "src")
         return ("value_reduce_out" if has_out else "value_reduce") if has_red else ("value_out" if has_out else "value")
     if base == "arange":
-        if len(args) >= 3 or "step" in kwargs:
-            return "start_step"
-        if len(args) >= 2 or "start" in kwargs:
-            return "start_out" if has_out else "start"
+        if len(args) >= 2 or "start" in kwargs or "step" in kwargs:
+            if has_out:
+                return "start_out"
+            return "start_step" if (len(args) >= 3 or "step" in kwargs) else "start"
         return "out" if has_out else "default"
     if base in ("cumsum", "cumprod"):
         _, dim_val = _extract_arg(args, kwargs, 1, ("dim",))
