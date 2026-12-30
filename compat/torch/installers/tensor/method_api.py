@@ -4395,11 +4395,13 @@ def _api_fill(self, val):
             and _is_positive_zero_scalar(val) and self._try_fill_zero_cuda()):
         return self
     with _new_scope(self, None):
-        # ACL has no double multiplication here. Fill the scalar directly so
-        # signed zero and the low bits of a double survive the in-place copy.
-        if direct_bool or (own_dtype == "float64" and type(val) in (int, float, bool)
-                           and self.device.type == "npu"):
+        if direct_bool:
             value = jt.full(self.shape, val, self.dtype)
+        elif own_dtype == "float64" and type(val) in (int, float, bool) and self.device.type == "npu":
+            # A Python float passed through full() can first become float32.
+            # Preserve all 64 bits and the original destination storage.
+            from ..npu_types import _double_constant
+            value = _double_constant(self.shape, val)
         else:
             value = jt.ones(self.shape, self.dtype).stop_grad() * val
             if _jittor_dtype_name(value.dtype) != own_dtype:
