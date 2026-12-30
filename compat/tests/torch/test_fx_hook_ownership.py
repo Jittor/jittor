@@ -1,4 +1,9 @@
 """FX borrows class slots during tracing. Restore ownership as well as values."""
+import gc
+import threading
+import weakref
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 import torch
 import torch.fx as fx
@@ -81,3 +86,46 @@ def test_trace_preserves_an_external_replacement():
         fx.symbolic_trace(Block())
     assert vars(Block)["_dispatch_call"] is replacement
     _check_restored(before)
+
+
+def test_overlapping_traces_use_thread_local_hooks_and_release_tracers():
+    entered = threading.Barrier(2, timeout=15)
+    ready = threading.Event()
+    release = threading.Event()
+
+    class Block(torch.nn.Module):
+        def forward(self, value):
+            ready.set()
+            entered.wait()
+            if self.wait:
+                assert release.wait(15)
+            return self.child(value) + self.bias
+
+    def trace(wait):
+        layer = Block()
+        layer.wait = wait
+        layer.child = torch.nn.ReLU()
+        layer.bias = torch.nn.Parameter(torch.ones(1))
+        tracer = fx.Tracer()
+        graph = tracer.trace(layer)
+        assert ("call_module", "child") in [(n.op, n.target) for n in graph.nodes]
+        assert ("get_attr", "bias") in [(n.op, n.target) for n in graph.nodes]
+        return weakref.ref(tracer)
+
+    ordinary = Block()
+    ordinary.bias = torch.nn.Parameter(torch.ones(1))
+    before = _slots(Block)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(trace, False)
+        assert ready.wait(15)
+        second = pool.submit(trace, True)
+        try:
+            a = first.result(timeout=20)
+            assert isinstance(ordinary.bias, torch.nn.Parameter)
+            assert torch.nn.ReLU()(torch.tensor([-1.])).item() == 0
+        finally:
+            release.set()
+        b = second.result(timeout=20)
+    _check_restored(before)
+    gc.collect()
+    assert a() is None and b() is None
