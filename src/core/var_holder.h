@@ -9,6 +9,7 @@
 #include "core/var.h"
 #include "core/var_slices.h"
 #include "ops/composite/array_op.h"
+#include "ops/composite/fetch_op.h"
 #include "mem/allocator.h"
 #include "mem/allocator/cuda_dual_allocator.h"
 // migration_device() calls current_device(); without this the declaration
@@ -811,6 +812,11 @@ public:
         return {uint64(var->id), token->identity, token->value.load(std::memory_order_relaxed)};
     }
 
+    // Lightweight version-checking handle owning only StorageMutationVersion
+    // (never owns Var, VarHolder, Op, or TapeOp, preventing autograd cycles).
+    // @pyjt(_storage_version_handle)
+    PyObject* storage_version_handle();
+
     // Resolve provisional dynamic shape or deferred storage layout before
     // capturing an external Python saved-version snapshot (no-op for static tensors).
     // @pyjt(_resolve_dynamic_layout_if_needed)
@@ -1410,6 +1416,36 @@ void sync_all(bool device_sync=false);
 void poll_fetches();
 
 /**
+ * Deliver already-completed asynchronous fetch callbacks without submitting
+ * or executing any unsubmitted lazy fetch graphs.
+ */
+// @pyjt(flush_fetch_events)
+void flush_fetch_events();
+
+/**
+ * Submit asynchronous fetches whose inputs are already materialized and
+ * deliver completed callbacks without executing unready lazy graphs.
+ */
+// @pyjt(submit_ready_fetches)
+void submit_ready_fetches();
+
+// @pyjt(_latest_fetch_id)
+uint64 latest_fetch_id_py();
+
+// @pyjt(_create_fetch)
+uint64 create_fetch_py(const vector<VarHolder*>& inputs, FetchFunc&& func, bool submit_now=false);
+
+// @pyjt(_submit_fetch)
+bool submit_fetch_py(uint64 fetch_id);
+
+// @pyjt(_retire_fetch)
+bool retire_fetch_py(uint64 fetch_id);
+
+// @pyjt(_complete_fetch)
+// @attrs(no_graph_entry)
+bool complete_fetch_py(uint64 fetch_id);
+
+/**
  * Index of the first of `vars` already computed, or -1. A captured step checks
  * its roots with this before every replay: 1,400 of them for a UNet training
  * step, a Python attribute read each, 0.15 ms a replay.
@@ -1553,6 +1589,11 @@ inline VarHolder* wrap_var_addr(int64 addr) {
 
 // @pyjt(reuse_np_array)
 VarHolder* reuse_np_array(PyObject* obj);
+
+// Returns true iff the StorageMutationVersion snapshot captured by
+// VarHolder._storage_version_handle() has not been mutated since capture.
+// @pyjt(_storage_version_unchanged)
+bool storage_version_unchanged(PyObject* handle);
 
 // Diagnostic counters for pooled VarStorage lifecycle:
 // [promotions, live_count, final_releases].

@@ -131,6 +131,70 @@ def providers(monkeypatch):
     return SimpleNamespace(native=native, dispatch=dispatch, calls=calls, load=load, **modules)
 
 
+def test_weightless_rms_registry_shares_units_only_at_the_same_placement(providers, monkeypatch):
+    from contextlib import nullcontext
+
+    runtime = sys.modules["jittor._runtime"]
+    monkeypatch.setattr(runtime, "step_capture", SimpleNamespace(active=lambda: False), raising=False)
+    monkeypatch.setitem(sys.modules, "jittor._core.var", SimpleNamespace(
+        device_scope_like=lambda x, **kwargs: nullcontext()))
+    monkeypatch.setattr(providers.native, "no_grad", nullcontext, raising=False)
+    providers.install.install()
+    calls = []
+    x = _Tensor((3, 32))
+    x.device_id = 0
+
+    def ones(shape, dtype):
+        unit = _Tensor(shape, dtype)
+        unit.device_id = x.device_id
+        unit.location = lambda: "device"
+        unit.stop_grad = lambda: unit
+        return unit
+
+    def weighted(operation, value, unit, epsilon):
+        calls.append(operation)
+        assert value is x and unit.is_stop_grad() and unit.shape == (value.shape[-1],)
+        assert unit.dtype == x.dtype and unit.device_id == value.device_id
+        assert epsilon == 1e-6
+        return unit
+
+    dispatch = providers.dispatch
+    monkeypatch.setattr(providers.native, "ones", ones, raising=False)
+    monkeypatch.setattr(dispatch, "try_dispatch", weighted)
+    inference = dispatch.registered_kernel("nn.rms_norm.weightless.inference", "acl")
+    training = dispatch.registered_kernel("nn.rms_norm.weightless.training", "acl")
+    first = inference(x)
+    monkeypatch.setattr(providers.native.flags, "no_grad", 0)
+    assert training(x) is first
+    assert calls == ["nn.rms_norm.inference", "nn.rms_norm.training"]
+
+    x.device_id = 1
+    other = training(x)
+    assert other is not first
+    x.dtype = "float16"
+    assert training(x) is not other
+    x.dtype = "float32"
+    runtime.step_capture.active = lambda: True
+    assert training(x) is not other
+    runtime.step_capture.active = lambda: False
+    assert training(x) is other
+    other.location = lambda: "cpu"
+    assert training(x) is not other
+    for width in range(100, 145):
+        x.shape = (3, width)
+        training(x)
+    assert len(providers.normalization._RMS_UNITS) <= 32
+
+
+@pytest.mark.parametrize("shape,dtype,epsilon", [
+    ((), "float32", 1e-6), ((0, 2), "float32", 1e-6), ((2,), "int32", 1e-6),
+    ((2,), "float16", 0.0), ((2,), "float16", float("nan")),
+])
+def test_acl_weightless_rms_rejects_before_allocation(providers, shape, dtype, epsilon):
+    assert providers.normalization._rms_norm_weightless_acl(_Tensor(shape, dtype), epsilon) is None
+    assert not providers.normalization._RMS_UNITS
+
+
 def test_acl_install_publishes_real_owners_idempotently_without_facade_writes(providers):
     before = vars(providers.native).copy()
     providers.install.install()
@@ -149,8 +213,9 @@ def test_acl_install_publishes_real_owners_idempotently_without_facade_writes(pr
     # 104: +nn.torch_cross_entropy.
     # 105: +nn.add_rms_norm.training.
     # 107: +tensor.cummax, +tensor.cumprod.
+    # 109: +nn.rms_norm.weightless.{inference,training}.
     # 108: +linalg.trace.
-    assert len(operations) == 108, "ACL kernel count changed; update deliberately"
+    assert len(operations) == 110, "ACL kernel count changed; update deliberately"
     assert len(first) == len(operations)
     assert providers.dispatch.registered_kernel("conv3d", "acl") is providers.neural.conv3d_acl
     assert providers.dispatch.registered_kernel("conv_transpose2d", "acl") is providers.neural.conv_transpose2d_acl

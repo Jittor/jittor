@@ -861,7 +861,193 @@ def _decode_attention(query, key, value, scale):
     return _decode_attention_acl(query, key, value, scale)
 
 
+
+def merge_attn_states(
+    prefix_output,
+    prefix_lse,
+    suffix_output,
+    suffix_lse,
+    *,
+    return_lse=False,
+    prefill_tokens_with_context=None,
+):
+    """Merge prefix and suffix attention states by log-sum-exp weighting.
+
+    Combines partial attention outputs ``prefix_output`` and ``suffix_output``
+    of shape ``[num_tokens, num_heads, head_size]`` (FP16, BF16, or FP32) using
+    their FP32 log-sum-exp statistics ``prefix_lse`` and ``suffix_lse`` of
+    shape ``[num_heads, num_tokens]``.
+
+    Semantics match FlashAttention / split-KV attention merging:
+
+    * Tokens with ``token_idx >= prefill_tokens_with_context`` copy
+      ``suffix_output`` and ``suffix_lse`` unchanged.
+    * ``+inf`` LSE sentinels (FlashAttention-2 empty-KV convention) are
+      normalized to ``-inf`` before merging.
+    * When both prefix and suffix are empty (``max_lse == -inf``), the merged
+      output selects ``prefix_output`` and the merged LSE is ``-inf`` (rather
+      than ``0/0 = NaN``).
+
+    On CUDA inference, dispatches to a single fused kernel supporting arbitrary
+    non-negative input strides (including padded head dimensions and transposed
+    LSE views). Falls back to a differentiable portable implementation on CPU,
+    non-CUDA backends, zero-sized inputs, or when gradients are enabled.
+    """
+    from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+    from jittor._core.var import device_scope_like
+    from jittor._runtime.dispatch import try_dispatch
+    from jittor.backends.cuda.kernels.nn import merge_attn_states_cuda as _merge_cuda  # noqa: F401
+
+    tensors = (prefix_output, prefix_lse, suffix_output, suffix_lse)
+    if not all(isinstance(t, jt.Var) for t in tensors):
+        raise TypeError("merge_attn_states expects jittor.Var tensor arguments")
+    po_shape = tuple(int(d) for d in prefix_output.shape)
+    so_shape = tuple(int(d) for d in suffix_output.shape)
+    if len(po_shape) != 3 or so_shape != po_shape:
+        raise ValueError(
+            "merge_attn_states outputs must share 3-D [tokens, heads, head_size] "
+            "shape, got %r and %r" % (po_shape, so_shape)
+        )
+    tokens, heads, head_size = po_shape
+    pl_shape = tuple(int(d) for d in prefix_lse.shape)
+    sl_shape = tuple(int(d) for d in suffix_lse.shape)
+    if pl_shape != (heads, tokens) or sl_shape != (heads, tokens):
+        raise ValueError(
+            "merge_attn_states LSE tensors must have shape (%d, %d), got %r and %r"
+            % (heads, tokens, pl_shape, sl_shape)
+        )
+    out_dtype = _jittor_dtype_name(prefix_output.dtype)
+    if out_dtype not in ("float16", "bfloat16", "float32"):
+        raise ValueError(
+            "merge_attn_states supports float16, bfloat16, or float32 outputs, got %r"
+            % (out_dtype,)
+        )
+    if _jittor_dtype_name(suffix_output.dtype) != out_dtype:
+        raise ValueError(
+            "merge_attn_states prefix_output and suffix_output dtypes must match, "
+            "got %r and %r" % (out_dtype, _jittor_dtype_name(suffix_output.dtype))
+        )
+    if (_jittor_dtype_name(prefix_lse.dtype) != "float32"
+            or _jittor_dtype_name(suffix_lse.dtype) != "float32"):
+        raise ValueError(
+            "merge_attn_states LSE tensors must have float32 dtype, got %r and %r"
+            % (_jittor_dtype_name(prefix_lse.dtype), _jittor_dtype_name(suffix_lse.dtype))
+        )
+    if prefill_tokens_with_context is None:
+        cutoff = tokens
+    elif isinstance(prefill_tokens_with_context, bool) or not isinstance(prefill_tokens_with_context, int):
+        raise TypeError("prefill_tokens_with_context must be an int or None")
+    else:
+        cutoff = max(0, min(tokens, prefill_tokens_with_context))
+
+    backends = {int(t.placement_backend) for t in tensors if int(t.placement_backend) >= 0}
+    if len(backends) > 1:
+        raise ValueError("merge_attn_states tensors must reside on the same backend")
+    dev_ids = {int(t.device_id) for t in tensors if int(t.device_id) >= 0}
+    if len(dev_ids) > 1:
+        raise ValueError("merge_attn_states tensors must reside on the same device")
+
+    return_lse = bool(return_lse)
+    fast = try_dispatch(
+        "nn.merge_attn_states.inference",
+        prefix_output,
+        prefix_lse,
+        suffix_output,
+        suffix_lse,
+        return_lse=return_lse,
+        prefill_tokens_with_context=cutoff,
+    )
+    if fast is not None:
+        return fast
+
+    amp_off = getattr(getattr(jt, "amp_flags", None), "disabled", 0)
+    with jt.flag_scope(amp_reg=amp_off), device_scope_like(prefix_output, prefer_reference=True):
+        if tokens == 0 or heads == 0:
+            empty_out = (prefix_output.float32() + suffix_output.float32()).cast(out_dtype)
+            if return_lse:
+                empty_lse = prefix_lse + suffix_lse
+                return empty_out, empty_lse
+            return empty_out
+
+        neg_inf = jt.full_like(prefix_lse, float("-inf"))
+        nan_lse = jt.full_like(prefix_lse, float("nan"))
+        zeros_lse = jt.zeros_like(prefix_lse)
+
+        p_f32 = prefix_output.float32()
+        s_f32 = suffix_output.float32()
+        zeros_3d = jt.zeros_like(p_f32)
+
+        if cutoff < tokens:
+            tok_idx = jt.arange(tokens, dtype="int32")
+            has_ctx_lse = (tok_idx < cutoff).reshape((1, tokens))
+            has_ctx_3d = (tok_idx < cutoff).reshape((tokens, 1, 1))
+            active_p_lse = jt.ternary(has_ctx_lse, prefix_lse, zeros_lse)
+            active_s_lse = jt.ternary(has_ctx_lse, suffix_lse, zeros_lse)
+            active_p_out = jt.ternary(has_ctx_3d, p_f32, zeros_3d)
+            active_s_out = jt.ternary(has_ctx_3d, s_f32, zeros_3d)
+        else:
+            has_ctx_lse = None
+            has_ctx_3d = None
+            active_p_lse = prefix_lse
+            active_s_lse = suffix_lse
+            active_p_out = p_f32
+            active_s_out = s_f32
+
+        p_norm = jt.ternary(active_p_lse == float("inf"), neg_inf, active_p_lse)
+        s_norm = jt.ternary(active_s_lse == float("inf"), neg_inf, active_s_lse)
+        has_nan = jt.isnan(p_norm) | jt.isnan(s_norm)
+        max_raw = jt.ternary(p_norm >= s_norm, p_norm, s_norm)
+        max_lse = jt.ternary(has_nan, nan_lse, max_raw)
+        not_nan = jt.logical_not(has_nan)
+        both_empty = not_nan & (max_lse == float("-inf"))
+        p_only_empty = not_nan & jt.logical_not(both_empty) & (p_norm == float("-inf"))
+        s_only_empty = not_nan & jt.logical_not(both_empty) & (s_norm == float("-inf"))
+        skip_merge = both_empty | p_only_empty | s_only_empty
+
+        safe_max = jt.ternary(skip_merge, zeros_lse, max_lse)
+        safe_p = jt.ternary(skip_merge, zeros_lse, p_norm)
+        safe_s = jt.ternary(skip_merge, zeros_lse, s_norm)
+
+        p_se = jt.exp(safe_p - safe_max)
+        s_se = jt.exp(safe_s - safe_max)
+        out_se = p_se + s_se
+
+        p_scale = (p_se / out_se).transpose(0, 1).unsqueeze(-1)
+        s_scale = (s_se / out_se).transpose(0, 1).unsqueeze(-1)
+        both_empty_3d = both_empty.transpose(0, 1).unsqueeze(-1)
+        p_only_empty_3d = p_only_empty.transpose(0, 1).unsqueeze(-1)
+        s_only_empty_3d = s_only_empty.transpose(0, 1).unsqueeze(-1)
+        skip_merge_3d = skip_merge.transpose(0, 1).unsqueeze(-1)
+        safe_p_out = jt.ternary(skip_merge_3d, zeros_3d, active_p_out)
+        safe_s_out = jt.ternary(skip_merge_3d, zeros_3d, active_s_out)
+        merged_f32 = safe_p_out * p_scale + safe_s_out * s_scale
+        selected_out = jt.ternary(
+            both_empty_3d | s_only_empty_3d,
+            active_p_out,
+            jt.ternary(p_only_empty_3d, active_s_out, merged_f32),
+        )
+        merged_out = selected_out.cast(out_dtype)
+        merged_lse = jt.ternary(
+            both_empty,
+            neg_inf,
+            jt.ternary(
+                p_only_empty,
+                s_norm,
+                jt.ternary(s_only_empty, p_norm, jt.log(out_se) + safe_max),
+            ),
+        )
+
+        if has_ctx_3d is not None:
+            merged_out = jt.ternary(has_ctx_3d, merged_out, suffix_output)
+            merged_lse = jt.ternary(has_ctx_lse, merged_lse, suffix_lse)
+
+        if return_lse:
+            return merged_out, merged_lse
+        return merged_out
+
+
 __all__ = [
+    "merge_attn_states",
     "paged_attention",
     "paged_attention_with_kv_update",
     "reshape_and_cache",

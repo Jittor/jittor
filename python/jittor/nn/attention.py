@@ -163,6 +163,39 @@ def _restore_dense(value, shape):
     return value.reshape(shape + tuple(int(size) for size in value.shape[1:]))
 
 
+def _validate_varlen_axis(name, lengths, offsets, max_len, row_elems, total_elems):
+    """Validate one host metadata snapshot after the batch shapes are known.
+
+    Offsets count elements. Lengths count tokens and may leave padding in a
+    segment, including an entirely empty sequence.
+    """
+    if offsets[0] < 0:
+        raise ValueError(f"cuDNN varlen SDPA requires non-negative {name} offsets, got {offsets[0]}")
+    for i, value in enumerate(lengths):
+        length = int(value)
+        start = int(offsets[i])
+        end = int(offsets[i + 1])
+        if length < 0 or length > max_len:
+            raise ValueError(
+                f"cuDNN varlen SDPA {name} seq_len[{i}]={length} exceeds [0, {max_len}]"
+            )
+        if start < 0 or end < start or end > total_elems:
+            raise ValueError(
+                f"cuDNN varlen SDPA {name} ragged_offset[{i}:{i + 2}]=({start}, {end}) "
+                f"out of bounds for {total_elems} elements"
+            )
+        if (start % row_elems) != 0 or (end % row_elems) != 0:
+            raise ValueError(
+                f"cuDNN varlen SDPA {name} ragged_offset[{i}:{i + 2}]=({start}, {end}) "
+                f"must align to token stride {row_elems}"
+            )
+        if start + length * row_elems > end:
+            raise ValueError(
+                f"cuDNN varlen SDPA {name} seq_len[{i}]={length} overflows segment "
+                f"({start}, {end}) with token stride {row_elems}"
+            )
+
+
 def _evict_varlen_cache_entry(cache, cache_key, token):
     lock = _VARLEN_META_CACHE_LOCK
     if lock is None or cache is None:
@@ -378,6 +411,8 @@ def varlen_scaled_dot_product_attention(
             raise ValueError("native varlen SDPA requires 3D [total_tokens, heads, head_dim] Q/K/V")
         h, d = int(q.shape[1]), int(q.shape[2])
         hk = int(k.shape[1])
+        if h <= 0 or hk <= 0 or d <= 0:
+            raise ValueError(f"native varlen SDPA requires positive head counts and width, got {h}, {hk}, {d}")
         if max_seqlen_q is None:
             raise ValueError("max_seqlen_q is required for native varlen SDPA")
 
@@ -504,33 +539,6 @@ def varlen_scaled_dot_product_attention(
                     raise ValueError(f"sum({name})={total} exceeds allocated tokens {max_tok}")
                 return offsets
 
-            def _check_axis(name, lens, offsets, max_len, row_elems, total_elems):
-                if offsets[0] < 0:
-                    raise ValueError(f"cuDNN varlen SDPA requires non-negative {name} offsets, got {offsets[0]}")
-                for i in range(batch):
-                    length = int(lens[i])
-                    start = int(offsets[i])
-                    end = int(offsets[i + 1])
-                    if length < 0 or length > max_len:
-                        raise ValueError(
-                            f"cuDNN varlen SDPA {name} seq_len[{i}]={length} exceeds [0, {max_len}]"
-                        )
-                    if start < 0 or end < start or end > total_elems:
-                        raise ValueError(
-                            f"cuDNN varlen SDPA {name} ragged_offset[{i}:{i + 2}]=({start}, {end}) "
-                            f"out of bounds for {total_elems} elements"
-                        )
-                    if (start % row_elems) != 0 or (end % row_elems) != 0:
-                        raise ValueError(
-                            f"cuDNN varlen SDPA {name} ragged_offset[{i}:{i + 2}]=({start}, {end}) "
-                            f"must align to token stride {row_elems}"
-                        )
-                    if start + length * row_elems > end:
-                        raise ValueError(
-                            f"cuDNN varlen SDPA {name} seq_len[{i}]={length} overflows segment "
-                            f"({start}, {end}) with token stride {row_elems}"
-                        )
-
             cuq_vals = _vals(orig_cuq)
             cukv_vals = _vals(orig_cukv)
             if cuq_vals is not None:
@@ -572,8 +580,8 @@ def varlen_scaled_dot_product_attention(
                     cu_kv_src = _cumsum_checked("seq_lens_kv", skv_vals, max_kv_i, kv_tok)
                     rkv_vals = [int(c) * kv_row for c in cu_kv_src]
 
-            _check_axis("query", sq_vals, rq_vals, max_q_i, q_row, q_tok * q_row)
-            _check_axis("kv", skv_vals, rkv_vals, max_kv_i, kv_row, kv_tok * kv_row)
+            _validate_varlen_axis("query", sq_vals, rq_vals, max_q_i, q_row, q_tok * q_row)
+            _validate_varlen_axis("kv", skv_vals, rkv_vals, max_kv_i, kv_row, kv_tok * kv_row)
             return sq_vals, skv_vals, rq_vals, rkv_vals
 
         ctx = dispatch_context(q)
