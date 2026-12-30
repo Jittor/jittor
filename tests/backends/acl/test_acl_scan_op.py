@@ -406,3 +406,45 @@ def test_acl_cumsum_cumprod_eager_and_grad_no_fallback(dtype):
                 ref_dcp[r, j] = acc
         np.testing.assert_allclose(_read_npu(dcp), ref_dcp, rtol=tol, atol=tol)
         jt.sync_all(True)
+
+
+def test_acl_cumsum_cumprod_dispatch_survives_ops_scan_submodule_import():
+    """Regression for #19040 shadowing: importing `jittor.ops.scan` binds the
+    submodule onto `jt.ops.scan`, which must not break ACL cumsum/cumprod."""
+    _require_acl()
+    import importlib
+
+    prev_scan = getattr(jt.ops, "scan", None)
+    try:
+        scan_mod = importlib.import_module("jittor.ops.scan")
+        # Ensure shadowing holds even when jittor.ops.scan is already cached in sys.modules.
+        setattr(jt.ops, "scan", scan_mod)
+        assert getattr(jt.ops, "scan", None) is scan_mod
+
+        rng = np.random.default_rng(123)
+        x_np = rng.uniform(0.5, 1.5, size=(4, 8, 16)).astype(np.float32)
+        with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks():
+            x = jt.array(x_np).stop_grad()
+            x_q = _read_npu(x).astype(np.float32)
+            for dim in (-1, 0, 1, -2):
+                out_cp = jt.cumprod(x, dim=dim)
+                out_cs = jt.cumsum(x, dim=dim)
+                np.testing.assert_allclose(
+                    _read_npu(out_cp), np.cumprod(x_q, axis=dim), rtol=1e-4, atol=1e-4
+                )
+                np.testing.assert_allclose(
+                    _read_npu(out_cs), np.cumsum(x_q, axis=dim), rtol=1e-4, atol=1e-4
+                )
+        # Out-of-range negative/positive dim must be rejected safely, never double-normalized.
+        with jt.flag_scope(use_cuda=1):
+            x2 = jt.ones((3, 4), dtype="float32")
+            for bad_dim in (-3, 2):
+                with pytest.raises((IndexError, RuntimeError)):
+                    jt.cumprod(x2, dim=bad_dim)
+                with pytest.raises((IndexError, RuntimeError)):
+                    jt.cumsum(x2, dim=bad_dim)
+    finally:
+        if prev_scan is not None:
+            setattr(jt.ops, "scan", prev_scan)
+        elif hasattr(jt.ops, "scan"):
+            delattr(jt.ops, "scan")
