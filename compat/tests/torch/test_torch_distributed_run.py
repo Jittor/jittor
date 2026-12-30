@@ -32,6 +32,86 @@ def _accelerate_filter_args(args, parser, default_args):
 
 
 class TestDistributedRun(unittest.TestCase):
+    def test_spawn_parent_and_child_bindings_are_exact_and_owned(self):
+        import importlib
+        import sys
+        from jittor.compat._aliases import torch_namespace_owned
+
+        from jittor.compat import torch as compat
+        self.assertIs(compat.install(torch), torch)
+        parent = sys.modules["torch.multiprocessing"]
+        child = sys.modules["torch.multiprocessing.spawn"]
+        api = importlib.import_module(
+            "jittor.compat.torch.installers.multiprocessing"
+        )
+        canonical = api.spawn
+        self.assertIs(vars(parent).get("spawn"), canonical)
+        self.assertIs(vars(child).get("spawn"), canonical)
+        self.assertTrue(torch_namespace_owned(torch))
+
+        def tampered_spawn(*args, **kwargs):
+            raise AssertionError("tampered spawn must never be invoked")
+
+        original_parent = vars(parent)["spawn"]
+        original_child = vars(child)["spawn"]
+        try:
+            setattr(parent, "spawn", tampered_spawn)
+            self.assertFalse(torch_namespace_owned(torch))
+            setattr(parent, "spawn", original_parent)
+
+            setattr(child, "spawn", tampered_spawn)
+            self.assertFalse(torch_namespace_owned(torch))
+            setattr(child, "spawn", original_child)
+
+            setattr(parent, "spawn", tampered_spawn)
+            setattr(child, "spawn", tampered_spawn)
+            self.assertFalse(torch_namespace_owned(torch))
+        finally:
+            setattr(parent, "spawn", original_parent)
+            setattr(child, "spawn", original_child)
+        self.assertTrue(torch_namespace_owned(torch))
+
+    def test_spawn_and_shared_memory_leave_stdlib_modules_intact(self):
+        import importlib
+        import multiprocessing
+        from multiprocessing import shared_memory
+        from torch.multiprocessing.spawn import ProcessRaisedException, spawn
+        from torch.multiprocessing.reductions import StorageWeakRef
+
+        stdlib = importlib.import_module("multiprocessing.spawn")
+        frontend = torch.multiprocessing
+        self.assertIsNot(frontend, multiprocessing)
+        self.assertIs(multiprocessing.spawn, stdlib)
+        self.assertIsNot(importlib.import_module("torch.multiprocessing.spawn"), stdlib)
+        self.assertTrue(callable(stdlib.get_executable))
+        self.assertFalse(hasattr(stdlib, "ProcessRaisedException"))
+        self.assertIs(spawn, frontend.spawn)
+        self.assertIs(ProcessRaisedException, frontend.ProcessRaisedException)
+        self.assertIs(StorageWeakRef, frontend.reductions.StorageWeakRef)
+        self.assertIs(frontend.get_context("spawn"), multiprocessing.get_context("spawn"))
+        region = shared_memory.SharedMemory(create=True, size=4)
+        try:
+            region.buf[:] = b"test"
+            self.assertEqual(bytes(region.buf), b"test")
+        finally:
+            region.close()
+            region.unlink()
+
+    def test_spawn_functions_and_worker_exceptions_round_trip(self):
+        import pickle
+        from torch.multiprocessing.spawn import (
+            ProcessExitedException, ProcessRaisedException, spawn, start_processes,
+        )
+
+        for worker in (spawn, start_processes):
+            self.assertIs(pickle.loads(pickle.dumps(worker)), worker)
+        for error in (ProcessRaisedException("failed", 1, 42),
+                      ProcessExitedException("killed", 2, 43, -9, "SIGKILL")):
+            restored = pickle.loads(pickle.dumps(error))
+            self.assertIs(type(restored), type(error))
+            self.assertEqual(vars(restored), vars(error))
+            self.assertEqual(str(restored), str(error))
+
     def test_import_preserves_activation_ownership(self):
         import importlib
         from jittor.compat import torch as compat
