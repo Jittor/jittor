@@ -120,6 +120,11 @@ from .method_api import (
     _api_le_,
     _api_eq_,
     _api_ne_,
+    _api_bitwise_not_,
+    _api_logical_and_,
+    _api_logical_or_,
+    _api_logical_xor_,
+    _api_logical_not_,
     _api_true_divide_,
     _api_log1p_,
     _narrow,
@@ -520,6 +525,14 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     Var.le_ = _api_le_
     Var.eq_ = _api_eq_
     Var.ne_ = _api_ne_
+    Var.bitwise_not_ = _api_bitwise_not_
+    Var.logical_and_ = _api_logical_and_
+    Var.logical_or_ = _api_logical_or_
+    Var.logical_xor_ = _api_logical_xor_
+    Var.logical_not_ = _api_logical_not_
+    register_api_bindings(
+        Var, "torch.Tensor", ("bitwise_not_", "logical_and_", "logical_or_", "logical_xor_", "logical_not_"),
+        Fidelity.APPROXIMATE, "In-place logical and bitwise writes use the native tensor operators.")
     Var.true_divide_ = _api_true_divide_
     Var.log1p_ = _api_log1p_
 

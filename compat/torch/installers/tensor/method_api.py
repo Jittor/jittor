@@ -3333,6 +3333,43 @@ def _api_ne_(self, other):
     return _ip(self, _torch_ne(self, other).cast(self.dtype))
 
 
+def _api_bitwise_not_(self):
+    dtype = _jittor_dtype_name(self.dtype)
+    if dtype == "bool":
+        return _api_logical_not_(self)
+    if not dtype.startswith(("int", "uint")):
+        raise NotImplementedError(f'"bitwise_not" not implemented for {self.dtype}')
+    return _ip(self, _owner.jt.bitwise_not(self), preserve_storage=True)
+
+
+def _logical_inplace(self, other, op):
+    if not isinstance(other, _NativeVar):
+        raise TypeError(f"{op.__name__}_(): argument 'other' must be Tensor")
+    result = op(self.cast("bool"), other.cast("bool"))
+    if tuple(result.shape) != tuple(self.shape):
+        raise RuntimeError(
+            f"output with shape {list(self.shape)} doesn't match the broadcast shape {list(result.shape)}"
+        )
+    return _ip(self, result.cast(self.dtype), preserve_storage=True)
+
+
+def _api_logical_or_(self, other):
+    return _logical_inplace(self, other, _owner.jt.logical_or)
+
+
+def _api_logical_and_(self, other):
+    return _logical_inplace(self, other, _owner.jt.logical_and)
+
+
+def _api_logical_xor_(self, other):
+    return _logical_inplace(self, other, _owner.jt.logical_xor)
+
+
+def _api_logical_not_(self):
+    result = _owner.jt.logical_not(self.cast("bool"))
+    return _ip(self, result.cast(self.dtype), preserve_storage=True)
+
+
 def _api_true_divide_(self, other):
     self_dt = _jittor_dtype_name(self.dtype)
     if self_dt not in ("float16", "bfloat16", "float32", "float64", "complex64", "complex128"):
