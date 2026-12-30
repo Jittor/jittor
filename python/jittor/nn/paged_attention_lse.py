@@ -164,7 +164,11 @@ def _physical_byte_span(tensor):
         return None, True
     if numel <= 0 or nbytes <= 0:
         return None, False
-    return (ptr, ptr + nbytes), not bool(tensor._storage_is_contiguous())
+    try:
+        is_contig = bool(tensor._storage_is_contiguous())
+    except Exception:
+        return None, True
+    return ((ptr, ptr + nbytes), False) if is_contig else (None, True)
 
 
 def _collect_storage_info(tensor):
@@ -949,7 +953,7 @@ def paged_attention_lse(
             q_chunk_size = 32
             zero_scalar = jt.zeros((1, 1, 1, 1), dtype=acc_dtype).stop_grad()
 
-            def _compute_scores(mask_3d, q_in, k_in):
+            def _compute_raw_scores(mask_3d, q_in, k_in):
                 parts = []
                 for qb0 in range(0, span_q, q_chunk_size):
                     qb1 = min(span_q, qb0 + q_chunk_size)
@@ -957,14 +961,21 @@ def paged_attention_lse(
                     k_safe = jt.where(m4, k_in.unsqueeze(1), zero_scalar)
                     s_sub = (q_in[:, qb0:qb1, :].unsqueeze(2) * k_safe).sum(dim=-1) * scale_f
                     parts.append(s_sub)
-                sc = parts[0] if len(parts) == 1 else jt.concat(parts, dim=1)
+                return parts[0] if len(parts) == 1 else jt.concat(parts, dim=1)
+
+            def _compute_scores(mask_3d, q_in, k_in):
+                sc = _compute_raw_scores(mask_3d, q_in, k_in)
                 if softcap_f > 0.0:
                     sc = softcap_f * jt.tanh(sc / softcap_f)
                 return sc
 
             if needs_grad:
                 with jt.no_grad():
-                    scores_probe = _compute_scores(vis_jt, q_h.detach(), k_h_row.detach())
+                    raw_probe = _compute_raw_scores(vis_jt, q_h.detach(), k_h_row.detach())
+                    raw_is_fin = jt.isfinite(raw_probe).stop_grad()
+                    scores_probe = (
+                        softcap_f * jt.tanh(raw_probe / softcap_f) if softcap_f > 0.0 else raw_probe
+                    )
                     scores_is_nan = jt.isnan(scores_probe).stop_grad()
                     scores_is_posinf = jt.isposinf(scores_probe).stop_grad()
                     scores_is_fin = jt.isfinite(scores_probe).stop_grad()
@@ -975,9 +986,13 @@ def paged_attention_lse(
                         has_keys_3d & has_fin_3d & jt.logical_not(has_nan_3d) & jt.logical_not(has_posinf_3d)
                     ).stop_grad()
                     fin_vis = (vis_jt & scores_is_fin).stop_grad()
-                # Exclude -inf visible logits from differentiable Q*K so 0 * (-inf) never
-                # contaminates dQ when a row mixes finite and -inf visible keys.
-                scores = _compute_scores(fin_vis & normal_3d, q_h, k_h_row)
+                # Exclude non-finite raw dot products from differentiable Q*K (including
+                # +-inf keys saturated by softcap) while keeping their saturated forward scores.
+                diff_scores = _compute_scores(fin_vis & raw_is_fin & normal_3d, q_h, k_h_row)
+                if softcap_f > 0.0:
+                    scores = jt.where(raw_is_fin, diff_scores, scores_probe.stop_grad())
+                else:
+                    scores = diff_scores
             else:
                 scores = _compute_scores(vis_jt, q_h, k_h_row)
                 scores_is_nan = jt.isnan(scores)

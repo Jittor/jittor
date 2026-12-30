@@ -71,19 +71,16 @@ __device__ __forceinline__ bool block_is_slot_winner(
         return false;
     }
     const int64_t hi_tok = static_cast<int64_t>(hi_p1 - 1ULL);
-    if (threadIdx.x == 0) *s_superseded = 0;
-    __syncthreads();
+    (void)s_superseded;
+    int found = 0;
     for (int64_t j = tok + 1 + static_cast<int64_t>(threadIdx.x);
          j <= hi_tok; j += static_cast<int64_t>(blockDim.x)) {
         if (static_cast<int64_t>(slots[j]) == slot) {
-            *s_superseded = 1;
+            found = 1;
             break;
         }
     }
-    __syncthreads();
-    const bool ok = (*s_superseded == 0);
-    __syncthreads();
-    return ok;
+    return __syncthreads_or(found) == 0;
 }
 
 template <typename ValT, typename SlotT, bool IS_HND>
@@ -344,16 +341,19 @@ __global__ void paged_attention_lse_kernel(
                         alpha = 1.0f;
                         p = expf(s - m);
                     }
-                    const float l_new = l * alpha + p;
-                    const float inv_l_new = 1.0f / l_new;
-                    const float scale_old = (l * alpha) * inv_l_new;
-                    const float scale_new = p * inv_l_new;
-                    l = l_new;
+                    const double l_old_d = static_cast<double>(l) * static_cast<double>(alpha);
+                    const double p_d = static_cast<double>(p);
+                    const double l_new_d = l_old_d + p_d;
+                    const double w_new = p_d / l_new_d;
+                    const double w_old = 1.0 - w_new;
+                    l = static_cast<float>(l_new_d);
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         const int64_t d = static_cast<int64_t>(lane) + static_cast<int64_t>(i) * 32;
                         if (d < head_dim) {
-                            acc_reg[i] = acc_reg[i] * scale_old + scale_new * static_cast<float>(v_ptr[d]);
+                            acc_reg[i] = static_cast<float>(
+                                static_cast<double>(acc_reg[i]) * w_old
+                                + static_cast<double>(static_cast<float>(v_ptr[d])) * w_new);
                         }
                     }
                 }
@@ -443,10 +443,10 @@ __global__ void paged_attention_lse_kernel(
                 }
                 continue;
             }
-            const float inv_l = 1.0f / l;
+            const double inv_l_d = 1.0 / static_cast<double>(l);
             for (int64_t d_base = 0; d_base < head_dim; d_base += 32) {
                 const int64_t d = d_base + lane;
-                float acc = 0.0f;
+                double acc = 0.0;
                 for (int64_t kp = k_lo; kp < k_hi; ++kp) {
                     const int64_t blk_idx = kp / block_size;
                     const int64_t blk_off = kp % block_size;
@@ -467,12 +467,12 @@ __global__ void paged_attention_lse_kernel(
                         s = softcap * tanhf(s / softcap);
                     }
                     if (isfinite(s) && d < head_dim) {
-                        const float prob = expf(s - m) * inv_l;
-                        acc += prob * static_cast<float>(v_ptr[d]);
+                        const double prob_d = static_cast<double>(expf(s - m)) * inv_l_d;
+                        acc += prob_d * static_cast<double>(static_cast<float>(v_ptr[d]));
                     }
                 }
                 if (d < head_dim) {
-                    o_ptr[d] = static_cast<ValT>(acc);
+                    o_ptr[d] = static_cast<ValT>(static_cast<float>(acc));
                 }
             }
             if (RETURN_LSE && lane == 0) {

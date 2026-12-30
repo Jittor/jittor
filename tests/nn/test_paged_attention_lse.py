@@ -697,3 +697,74 @@ class TestPagedAttentionLSE(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_paged_attention_lse_softcap_inf_key_backward_and_fltmax_cuda(monkeypatch):
+    # P1-2: softcap with infinite visible keys must preserve saturated forward score
+    # and keep dQ finite (no 0 * inf -> NaN).
+    for inf_val in (float("-inf"), float("inf")):
+        q = jt.array(np.array([[[1.0]]], dtype=np.float32)).start_grad()
+        kc = jt.array(np.array([[[[0.0]], [[inf_val]]]], dtype=np.float32)).stop_grad()
+        vc = jt.array(np.array([[[[3.0]], [[7.0]]]], dtype=np.float32)).stop_grad()
+        bt = jt.array(np.array([[0]], dtype=np.int32)).stop_grad()
+        sl = jt.array(np.array([2], dtype=np.int32)).stop_grad()
+        cu = jt.array(np.array([0, 1], dtype=np.int32)).stop_grad()
+        out, lse = jt.nn.paged_attention_lse(
+            q, kc, vc, cu, sl, bt, scale=1.0,
+            causal=False, softcap=1.0, return_lse=True,
+        )
+        assert np.all(np.isfinite(out.numpy()))
+        dq = jt.grad(out.sum(), q).numpy()
+        assert np.all(np.isfinite(dq)), f"Non-finite dQ with softcap and {inf_val} key: {dq}"
+
+    if jt.has_cuda:
+        import importlib
+        pal_mod = importlib.import_module("jittor.nn.paged_attention_lse")
+        hits = {"attn": 0, "scatter": 0}
+        orig_sel = pal_mod.select_kernel
+        def spy_sel(name, *tensors):
+            k = orig_sel(name, *tensors)
+            if k is not None and "paged_attention_lse" in name:
+                def w(*a, **kw):
+                    r = k(*a, **kw)
+                    assert r is not None
+                    hits["attn"] += 1
+                    return r
+                return w
+            if k is not None and "reshape_and_cache_separate" in name:
+                def w(*a, **kw):
+                    r = k(*a, **kw)
+                    assert r is not None
+                    hits["scatter"] += 1
+                    return r
+                return w
+            return k
+        monkeypatch.setattr(pal_mod, "select_kernel", spy_sel)
+        with jt.flag_scope(use_cuda=1), jt.no_grad():
+            # P1-3: 6 equal-logit keys with FLT_MAX values must stay finite (not +inf)
+            # across both head_dim <= 256 (fast path) and head_dim > 256 (general path).
+            fmax = np.float32(np.finfo(np.float32).max)
+            for hd in (8, 320):
+                q = jt.zeros((1, 1, hd), dtype="float32")
+                kc = jt.zeros((1, 6, 1, hd), dtype="float32")
+                vc = jt.full((1, 6, 1, hd), float(fmax), dtype="float32")
+                bt = jt.array(np.array([[0]], dtype=np.int32))
+                sl = jt.array(np.array([6], dtype=np.int32))
+                cu = jt.array(np.array([0, 1], dtype=np.int32))
+                out, _ = jt.nn.paged_attention_lse(
+                    q, kc, vc, cu, sl, bt, scale=1.0,
+                    causal=False, return_lse=True,
+                )
+                o_np = out.numpy()
+                assert np.all(np.isfinite(o_np)), f"FLT_MAX overflowed to inf for head_dim={hd}"
+                np.testing.assert_allclose(o_np, np.full_like(o_np, fmax), rtol=1e-5)
+            # Duplicate slots in HND scalar path must hit CUDA scatter and match last-token-wins
+            key_in = jt.array(np.arange(4 * 1 * 5, dtype=np.float32).reshape(4, 1, 5))
+            val_in = jt.array((np.arange(4 * 1 * 5, dtype=np.float32) + 100.0).reshape(4, 1, 5))
+            kc_hnd = jt.zeros((2, 1, 4, 5), dtype="float32")
+            vc_hnd = jt.zeros((2, 1, 4, 5), dtype="float32")
+            slots = jt.array(np.array([1, 1, 0, 1], dtype=np.int32))
+            jt.nn.reshape_and_cache_separate(key_in, val_in, kc_hnd, vc_hnd, slots, layout="hnd")
+            np.testing.assert_allclose(kc_hnd.numpy()[0, 0, 1], key_in.numpy()[3, 0])
+            np.testing.assert_allclose(vc_hnd.numpy()[0, 0, 1], val_in.numpy()[3, 0])
+            assert hits["attn"] >= 2 and hits["scatter"] >= 1
