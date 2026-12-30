@@ -1075,8 +1075,30 @@ DEF_IS(FetchFunc, T) from_py_object(PyObject* obj) {
     T func(
         // callback
         [obj](typename T::R* result) {
-            PyObjHolder arrays(to_py_tuple<vector<ArrayArgs>>(result->arrays));
-            PyObjHolder ret(PyObject_Call(obj, arrays.obj, nullptr));
+            PyObject* raw_arrays = to_py_tuple<vector<ArrayArgs>>(result->arrays);
+            PyObject* raw_ret = raw_arrays ? PyObject_Call(obj, raw_arrays, nullptr) : nullptr;
+            Py_XDECREF(raw_arrays);
+            if (!raw_ret) {
+                std::string msg = "Python error during fetch callback";
+                if (PyErr_Occurred()) {
+                    PyObject *ptype = nullptr, *pvalue = nullptr, *ptrace = nullptr;
+                    PyErr_Fetch(&ptype, &pvalue, &ptrace);
+                    PyErr_NormalizeException(&ptype, &pvalue, &ptrace);
+                    if (pvalue) {
+                        PyObject* s = PyObject_Str(pvalue);
+                        if (s) {
+                            const char* cs = PyUnicode_AsUTF8(s);
+                            if (cs && *cs) msg = cs;
+                            Py_DECREF(s);
+                        } else {
+                            PyErr_Clear();
+                        }
+                    }
+                    PyErr_Restore(ptype, pvalue, ptrace);
+                }
+                throw std::runtime_error(msg);
+            }
+            Py_DECREF(raw_ret);
         },
         // deleter
         [obj]() {

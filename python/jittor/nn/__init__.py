@@ -52,6 +52,7 @@ from .mla_cache import (
 from .gated_ops import GatedRMSNorm, ReLU2, gated_rms_norm, relu2
 from .hadamard import hadamard_transform
 from .paged_attention import (
+    merge_attn_states,
     paged_attention,
     paged_attention_with_kv_update,
     reshape_and_cache,

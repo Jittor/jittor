@@ -216,6 +216,18 @@ def rms_norm(x, weight, eps=1e-6, *, round_before_weight=True, weight_offset=0.0
         fused = try_dispatch(operation, x, backend_weight, eps, offset)
     if fused is not None:
         return fused
+    # A dense permutation of complete rows only changes their traversal
+    # order. Reduce in physical order to keep CPU vectorization (and hence
+    # FP32 summation order) identical to that of the underlying dense input.
+    layout = None
+    if (not x._storage_is_contiguous() and len(x.shape) >= 3
+            and isinstance(weight, jt.Var) and tuple(weight.shape) == (x.shape[-1],)
+            and not _output_requires_grad(x, weight)
+            and _query_backend(dispatch_context, x, weight) == "cpu"):
+        from .functional._layout import physical_row_order
+        layout = physical_row_order(x)
+        if layout is not None:
+            x = layout[0]
     dtype = x.dtype
     # The upcast protects a *narrow* input: fp16/bf16 accumulate the sum of
     # squares badly, so the normalisation is computed in float32 and cast back.
@@ -232,11 +244,13 @@ def rms_norm(x, weight, eps=1e-6, *, round_before_weight=True, weight_offset=0.0
         scale = jt.rsqrt((value * value).mean(-1, keepdims=True) + eps)
         normalized = value * scale
         if round_before_weight:
-            return normalized.cast(dtype) * weight
-        scale_weight = weight.cast(value.dtype)
-        if offset:
-            scale_weight = offset + scale_weight
-        return (normalized * scale_weight).cast(dtype)
+            result = normalized.cast(dtype) * weight
+        else:
+            scale_weight = weight.cast(value.dtype)
+            if offset:
+                scale_weight = offset + scale_weight
+            result = (normalized * scale_weight).cast(dtype)
+        return result if layout is None else result._storage_permute(layout[1])
 
 
 def rms_norm_gated(x, weight, gate, eps=1e-6, *, round_before_weight=True):
@@ -489,13 +503,14 @@ def qkv_split_qk_rms_norm_rotary(
 
 def rotary_embedding(positions, query, key, cos_sin_cache, head_size=None,
                      is_neox=True, rotary_dim=None):
-    """Apply rotary position embedding to packed ``query`` and ``key``.
+    """Apply rotary position embedding to ``query`` and ``key``.
 
     ``cos_sin_cache`` is indexed by position and holds the cosines in its first
     half and the sines in its second -- the form a serving stack builds once at
-    start-up. ``query`` and ``key`` are packed as ``[..., heads * head_size]``;
-    only the leading ``rotary_dim`` of each head is rotated, the rest passes
-    through, which is what lets a partially-rotary model use the same call.
+    start-up. Use packed ``[..., heads * head_size]`` or explicit
+    ``[tokens, heads, head_size]`` tensors, independently for query and key.
+    Only the leading ``rotary_dim`` of each head is rotated. The tail passes
+    through unchanged for partially rotary models.
 
     Returns the rotated ``(query, key)``. ``key`` may be None.
 
@@ -506,6 +521,8 @@ def rotary_embedding(positions, query, key, cos_sin_cache, head_size=None,
     if rotary_dim is None:
         rotary_dim = int(cos_sin_cache.shape[-1])
     rotary_dim = int(rotary_dim)
+    if positions.numel() == 0 and query.numel() == 0 and (key is None or key.numel() == 0):
+        return query.clone(), None if key is None else key.clone()
     acl_rotated = _rotary_embedding_acl(
         positions, query, key, cos_sin_cache,
         head_size, is_neox, rotary_dim)
@@ -527,7 +544,7 @@ def rotary_embedding(positions, query, key, cos_sin_cache, head_size=None,
         if packed is None:
             return None
         shape = tuple(int(size) for size in packed.shape)
-        heads = shape[-1] // head_size
+        heads = _rotary_heads(packed, flat.shape[0], head_size)
         view = packed.reshape((-1, heads, head_size))
         span = view[:, :, :rotary_dim]
         tail = view[:, :, rotary_dim:]
@@ -551,6 +568,16 @@ def rotary_embedding(positions, query, key, cos_sin_cache, head_size=None,
         return out.reshape(shape)
 
     return rotate(query), rotate(key)
+
+
+def _rotary_heads(value, tokens, head_size):
+    # [batch, sequence, head_size] is also a valid packed one-head input.
+    # The position count distinguishes it from [tokens, heads, head_size].
+    shape = value.shape
+    if (value.ndim >= 3 and shape[-1] == head_size
+            and value.numel() == tokens * shape[-2] * head_size):
+        return int(shape[-2])
+    return int(shape[-1]) // head_size
 
 
 def _supports_rotary_embedding_acl(
@@ -620,8 +647,8 @@ def _rotary_embedding_acl(
                                  (token_count, rotary_dim), cos_bsnd, sin_bsnd)
 
     from jittor.backends.acl.kernels.ops.rope_op import RotaryPositionEmbeddingACL
-    q_heads = int(query.shape[-1]) // head_size
-    k_heads = int(key.shape[-1]) // head_size
+    q_heads = _rotary_heads(query, token_count, head_size)
+    k_heads = _rotary_heads(key, token_count, head_size)
     q_bsnd = query.reshape((1, token_count, q_heads, head_size))
     k_bsnd = key.reshape((1, token_count, k_heads, head_size))
     rope = RotaryPositionEmbeddingACL(mode=0)
