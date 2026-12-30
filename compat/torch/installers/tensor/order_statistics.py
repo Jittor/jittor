@@ -45,6 +45,12 @@ def mode(input, dim=-1, keepdim=False, *, out=None):
                            torch.empty(shape, dtype=torch.int64, device=input.device))
         else:
             result = _reduce_mode(torch, input, dim, keepdim, size)
+    mv, mi = result
+    if isinstance(mv, jt.Var) and not mv._storage_is_contiguous():
+        mv = mv.contiguous()
+    if isinstance(mi, jt.Var) and not mi._storage_is_contiguous():
+        mi = mi.contiguous()
+    result = _Mode(mv, mi)
     if out is None:
         return result
     for target, value in zip((values, indices), result):
