@@ -66,8 +66,16 @@ def sync_sharded_grads(module, loss=None, *, divide_by_world_size=True):
 
 @common._state_frontend
 def _sync_sharded_grads_from_full_grads(state, full_grads, *, divide_by_world_size=True):
-    return _native_sync_sharded_grads(
+    sharded = _native_sync_sharded_grads(
         state, full_grads, divide_by_world_size=divide_by_world_size, api=shard)
+    # A rank may replace .grad before its first read. Enqueue the same
+    # reduce-scatter roots on every rank before a later norm collective can
+    # overtake them. Offload already materializes the shards on the host.
+    if not getattr(state, "offload_params", False) and _state_has_peers(state):
+        roots = [grad for grad in sharded if grad is not None]
+        if roots:
+            jt.sync(roots, False, False)
+    return sharded
 
 
 def _state_has_peers(state):
