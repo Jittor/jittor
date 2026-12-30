@@ -307,7 +307,8 @@ if compile_extern.hccl_ops is not None and not compile_extern.has_mpi:
     def _hccl_all_reduce(self, op="mean"):
         # HCCL supports sum/prod/max/min; emulate "mean" as sum / world_size.
         if op == "mean":
-            if str(self.dtype) == "uint8":
+            from jittor._core.dtypes import dtype_name as _dtype_name
+            if _dtype_name(self.dtype) == "uint8":
                 r = _hops.hccl_all_reduce(self.cast("int32"), "sum")
                 return (r // compile_extern.world_size).cast("uint8")
             r = _hops.hccl_all_reduce(self, "sum")

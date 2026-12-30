@@ -106,5 +106,46 @@ def test_uint8_collectives():
             dist.destroy_process_group()
 
 
+
+
+def _run_torch_hccl_uint8_avg_rank():
+    """Verify torch.distributed.all_reduce(ReduceOp.AVG) on uint8 for default & explicit groups."""
+    import torch
+    import torch.distributed as tdist
+
+    rank = int(os.environ["RANK"])
+    world_size = int(os.environ["WORLD_SIZE"])
+    assert world_size == 2
+    tdist.init_process_group(backend="hccl", rank=rank, world_size=world_size)
+    try:
+        vals = [128, 200, 255] if rank == 0 else [128, 200, 255]
+        expected = np.array([128, 200, 255], dtype=np.uint8)
+        # 1) Default process group (routes through Var.mpi_all_reduce("mean") with torch.uint8 frontend dtype!)
+        t_default = torch.tensor(vals, dtype=torch.uint8, device="cuda")
+        tdist.all_reduce(t_default, op=tdist.ReduceOp.AVG)
+        np.testing.assert_array_equal(t_default.cpu().numpy(), expected)
+
+        # 2) Asymmetric values across ranks: [128, 200, 254] & [130, 202, 255] -> floor((a+b)/2) = [129, 201, 254]
+        asym = [128, 200, 254] if rank == 0 else [130, 202, 255]
+        t_asym = torch.tensor(asym, dtype=torch.uint8, device="cuda")
+        tdist.all_reduce(t_asym, op=tdist.ReduceOp.AVG)
+        np.testing.assert_array_equal(t_asym.cpu().numpy(), np.array([129, 201, 254], dtype=np.uint8))
+
+        # 3) Explicit process group (routes through group._all_reduce("mean"))
+        explicit_group = tdist.new_group(ranks=[0, 1])
+        t_group = torch.tensor(vals, dtype=torch.uint8, device="cuda")
+        tdist.all_reduce(t_group, op=tdist.ReduceOp.AVG, group=explicit_group)
+        np.testing.assert_array_equal(t_group.cpu().numpy(), expected)
+
+        t_group_asym = torch.tensor(asym, dtype=torch.uint8, device="cuda")
+        tdist.all_reduce(t_group_asym, op=tdist.ReduceOp.AVG, group=explicit_group)
+        np.testing.assert_array_equal(t_group_asym.cpu().numpy(), np.array([129, 201, 254], dtype=np.uint8))
+        print("torch uint8 hccl avg verified", rank, flush=True)
+    finally:
+        tdist.destroy_process_group()
+
 if __name__ == "__main__":
-    test_uint8_collectives()
+    if os.environ.get("JITTOR_TEST_TORCH_HCCL_UINT8_AVG") == "1":
+        _run_torch_hccl_uint8_avg_rank()
+    else:
+        test_uint8_collectives()
