@@ -24,6 +24,19 @@ def _on_acl():
     return bool(getattr(jt.compiler, "has_acl", 0)) and bool(jt.flags.use_cuda)
 
 
+def test_random_module_shares_npu_callables():
+    import importlib
+    from jittor.compat.torch.fidelity import fidelity_of
+
+    module = importlib.import_module("torch.npu.random")
+    assert torch.npu.random is module
+    for name in ("manual_seed", "manual_seed_all", "get_rng_state", "set_rng_state",
+                 "get_rng_state_all", "set_rng_state_all"):
+        operation = getattr(torch.npu, name)
+        assert getattr(module, name) is operation
+        assert fidelity_of("torch.npu.random." + name).implementation is operation
+
+
 def test_npu_namespace_refuses_rather_than_inventing_a_device():
     if _on_acl():
         pytest.skip("this is the CPU half; the ACL half is the next case")

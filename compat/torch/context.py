@@ -165,6 +165,12 @@ class ModuleRegistry:
     def get(self, name):
         return self._modules.get(name)
 
+    def owns(self, name, module=None):
+        owned = self._published.get(name)
+        if owned is None:
+            return False
+        return True if module is None else (owned is module)
+
     def ensure(self, name, factory=None, package=False):
         module = self._modules.get(name)
         if module is not None:
