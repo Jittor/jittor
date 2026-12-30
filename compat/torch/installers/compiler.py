@@ -14,6 +14,7 @@ from ...diagnostics import swallowed
 from ...permissive import install_permissive_package
 from ...transaction import active_transaction
 from ..fidelity import Fidelity, register_api_bindings, register_fidelity
+from ..jit_overloads import _get_overloaded_methods, _overload_method as _api_jit_overload_method
 from ..library import _CustomOpDef
 from ..library import infer_schema as _api_library_infer_schema
 from ..library import install_torch_library
@@ -1479,7 +1480,11 @@ def install(ctx):
     _jit._script_if_tracing = _api_jit_script_if_tracing
     # Script overload decorators are registration-only in eager execution.
     _jit._overload = _api_jit_overload
-    _jit._overload_method = _api_jit_overload
+    _jit._overload_method = _api_jit_overload_method
+    _jit._get_overloaded_methods = _get_overloaded_methods
+    register_api_bindings(
+        _jit, "torch.jit", ("_overload_method", "_get_overloaded_methods"), Fidelity.APPROXIMATE,
+        "Register and query eager Python method declarations without compiling TorchScript.")
     _jit.ignore = _api_jit_ignore
     _jit.unused = _api_jit_unused
     _jit.export = _api_jit_export
