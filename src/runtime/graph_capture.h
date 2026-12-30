@@ -147,8 +147,12 @@ void graph_wait();
     that is no longer the parameter and may already be someone else's.
     `graph_leaves_moved` asks, before a launch.
  */
+// `exclude_leaves` omits direct-bound caller inputs (and storage views proven
+// to share the same allocation and lie physically contained within those
+// inputs) from `leaves_by_graph` so caller tensors are not pinned alive when
+// freed; direct-input replay validates their addresses explicitly instead.
 // @pyjt(graph_bind_leaves)
-void graph_bind_leaves(int64 graph, const vector<VarHolder*>& roots);
+void graph_bind_leaves(int64 graph, const vector<VarHolder*>& roots, const vector<VarHolder*>& exclude_leaves={});
 
 // Record in-place storage/version mutations performed by recorded ops
 // (such as IndexedStorageWriteOp) when a device graph launches directly.
@@ -222,5 +226,15 @@ vector<int64> fold_graph_constants(const vector<VarHolder*>& outputs,
  */
 // @pyjt(graph_release)
 void graph_release(int64 graph);
+
+// Scoped thread-local tracking of the host source Var* during DeviceCopyOp::run()
+// so backend H2D graph-capture staging can refresh mutable CPU inputs on replay
+// while non-DeviceCopyOp callers (e.g. VarHolder::write_inplace) stay snapshotted.
+struct ScopedCaptureH2DSourceVar {
+    Var* prev;
+    explicit ScopedCaptureH2DSourceVar(Var* src);
+    ~ScopedCaptureH2DSourceVar();
+};
+Var* current_capture_h2d_source_var();
 
 } // jittor

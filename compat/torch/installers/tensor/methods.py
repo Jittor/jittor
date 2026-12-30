@@ -1,5 +1,7 @@
 """Torch tensor methods ownership."""
+import weakref
 from ...fidelity import Fidelity, register_api_bindings, register_fidelity
+from ...frontend import tensor_frontend
 from ....transaction import set_attr
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
@@ -16,6 +18,11 @@ from .method_api import (
     _api_lerp_,
     _api_addcmul_,
     _api_addcdiv_,
+    _api_bitwise_and_,
+    _api_bitwise_or_,
+    _api_bitwise_xor_,
+    _api_bitwise_left_shift_,
+    _api_bitwise_right_shift_,
     _api_cumsum_,
     _api_div,
     _api_clamp_min,
@@ -92,6 +99,7 @@ from .method_api import (
     _attach_expand_grad_fn,
     _backward,
     _baddbmm,
+    _baddbmm_,
     _cast_if_needed,
     _clamp,
     _complex_scalar_var,
@@ -120,6 +128,11 @@ from .method_api import (
     _api_le_,
     _api_eq_,
     _api_ne_,
+    _api_bitwise_not_,
+    _api_logical_and_,
+    _api_logical_or_,
+    _api_logical_xor_,
+    _api_logical_not_,
     _api_true_divide_,
     _api_log1p_,
     _narrow,
@@ -284,7 +297,126 @@ def _install_chunk_adapter(Var, jt):
     Var.chunk = chunk
 
 
-def _install_expand_shape_adapter(Var):
+def _expand_one_element_spec(self, shape):
+    """Compute ``(resolved_shape, strides)`` for widening a 1-element tensor, or None."""
+    if getattr(self, "_torch_wrapper_meta", None) is not None or hasattr(self, "_nesting_depth"):
+        return None
+    if not hasattr(self, "stride") or not hasattr(self, "storage_offset"):
+        return None
+    src_shape = tuple(int(d) for d in self.shape)
+    src_numel = 1
+    for d in src_shape:
+        src_numel *= d
+    if src_numel != 1 or len(shape) < len(src_shape):
+        return None
+    pad = len(shape) - len(src_shape)
+    resolved = []
+    for i, dim in enumerate(shape):
+        d = int(dim)
+        if i < pad:
+            if d < 0:
+                return None
+            resolved.append(d)
+        else:
+            sd = src_shape[i - pad]
+            if d == -1:
+                d = sd
+            elif d != sd and sd != 1:
+                return None
+            if d < 0:
+                return None
+            resolved.append(d)
+    tgt_numel = 1
+    for d in resolved:
+        tgt_numel *= d
+    if tgt_numel <= 1:
+        return None
+    src_strides = tuple(int(s) for s in self.stride())
+    if len(src_strides) != len(src_shape) or any(st < 0 for st in src_strides):
+        return None
+    ndim = len(resolved)
+    strides = [0] * ndim
+    for i in range(ndim - 1, -1, -1):
+        td = resolved[i]
+        if i >= pad:
+            sd = src_shape[i - pad]
+            st = src_strides[i - pad]
+            strides[i] = 0 if (sd == 1 and td != 1) else st
+        elif td == 1:
+            strides[i] = resolved[i + 1] * strides[i + 1] if i + 1 < ndim else 1
+        else:
+            strides[i] = 0
+    return resolved, strides
+
+
+_META_EXPAND_FN_CACHE = weakref.WeakKeyDictionary()
+
+
+def _make_meta_expand_view(jt, x, resolved, strides, off, tensor_type=None):
+    native_off = int(x._storage_offset()) if hasattr(x, "_storage_offset") else 0
+    target_type = type(x) if tensor_type is None else tensor_type
+    with tensor_frontend(target_type, device="meta"):
+        if off != native_off:
+            backing = jt.core.meta_empty([off + 1], x.dtype, [])
+            return jt.core.meta_strided_view(backing, resolved, strides, off)
+        return jt.core.meta_strided_view(x, resolved, strides, 0)
+
+
+def _meta_expand_fn_class(jt):
+    base = jt.Function
+    ref = _META_EXPAND_FN_CACHE.get(base)
+    cls = None if ref is None else ref()
+    if cls is None:
+        class _MetaExpandOneElement(base):
+            """Differentiable meta 1-element expand backed by native ``meta_strided_view``."""
+
+            def execute(self, x, resolved, strides, off, jt_mod, tensor_type=None):
+                self.src_shape = tuple(int(d) for d in x.shape)
+                self.src_dtype = x.dtype
+                view = _make_meta_expand_view(
+                    jt_mod, x, resolved, strides, off, tensor_type
+                )
+                view.start_grad()
+                return view
+
+            def grad(self, grad_output):
+                out = grad_output.sum().reshape(self.src_shape)
+                return out.cast(self.src_dtype) if out.dtype != self.src_dtype else out
+
+        _META_EXPAND_FN_CACHE[base] = weakref.ref(_MetaExpandOneElement)
+        cls = _MetaExpandOneElement
+    return cls
+
+
+def _expand_one_element_view(jt, self, shape, native_call, meta_expand_fn=None, tensor_type=None):
+    """Represent a widened 1-element Torch expand as a persistent 0-stride view."""
+    spec = _expand_one_element_spec(self, shape)
+    if spec is None:
+        return _attach_expand_grad_fn(self, native_call())
+    resolved, strides = spec
+    off = int(self.storage_offset())
+    if getattr(self, "_is_meta", False):
+        meta_view = getattr(jt.core, "meta_strided_view", None)
+        if callable(meta_view):
+            if getattr(self, "requires_grad", False) and not jt.flags.no_grad:
+                fn_cls = _meta_expand_fn_class(jt) if meta_expand_fn is None else meta_expand_fn
+                res = fn_cls.apply(self, resolved, strides, off, jt, tensor_type)
+            else:
+                res = _make_meta_expand_view(jt, self, resolved, strides, off, tensor_type)
+            if hasattr(res, "_set_storage_view_of"):
+                res._set_storage_view_of(self, True)
+            return res
+        res = native_call()
+        res._jittor_torch_meta_layout = (tuple(strides), off)
+        return _attach_expand_grad_fn(self, res)
+    if hasattr(self, "as_strided") and hasattr(self, "_physical_storage_numel"):
+        phys_n = int(self._physical_storage_numel())
+        if 0 <= off < phys_n:
+            return self.as_strided(resolved, strides, off)
+    return _attach_expand_grad_fn(self, native_call())
+
+
+def _install_expand_shape_adapter(Var, jt):
     """Accept scalar tensor dimensions in ``Tensor.expand`` shape arguments.
 
     PyTorch permits a 0-D tensor (and SymInt-like scalar) as a dimension. A
@@ -296,6 +428,7 @@ def _install_expand_shape_adapter(Var):
     native = getattr(Var, "expand", None)
     if native is None or getattr(native, "_torch_shape_adapter", False):
         return
+    meta_expand_fn = _meta_expand_fn_class(jt)
 
     def expand(self, *shape):
         if len(shape) == 1:
@@ -313,13 +446,15 @@ def _install_expand_shape_adapter(Var):
             ):
                 shape = tuple(head)
         normalized = tuple(int(value) for value in shape)
-        return _attach_expand_grad_fn(self, native(self, *normalized))
+        return _expand_one_element_view(
+            jt, self, normalized, lambda: native(self, *normalized), meta_expand_fn, Var
+        )
 
     expand._torch_shape_adapter = True
     Var.expand = expand
 
 
-def _install_expand_as_grad_adapter(Var):
+def _install_expand_as_grad_adapter(Var, jt):
     """Give ``Tensor.expand_as`` torch's view identity when it is a no-op.
 
     ``Var.expand_as`` is the native ``broadcast_var``; a target shape equal to
@@ -330,9 +465,17 @@ def _install_expand_as_grad_adapter(Var):
     native = getattr(Var, "expand_as", None)
     if native is None or getattr(native, "_torch_expand_grad_adapter", False):
         return
+    meta_expand_fn = _meta_expand_fn_class(jt)
 
     def expand_as(self, other):
-        return _attach_expand_grad_fn(self, native(self, other))
+        if not isinstance(other, Var):
+            raise TypeError(
+                f"expand_as(): argument 'other' (position 1) must be Tensor, not {type(other).__name__}"
+            )
+        other_shape = tuple(int(d) for d in other.shape)
+        return _expand_one_element_view(
+            jt, self, other_shape, lambda: native(self, other), meta_expand_fn, Var
+        )
 
     expand_as._torch_expand_grad_adapter = True
     Var.expand_as = expand_as
@@ -407,8 +550,8 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     _bind_native_fast_paths(_owner.jt)
     _NativeVar = _owner.jt.Var
     _install_chunk_adapter(Var, _owner.jt)
-    _install_expand_shape_adapter(Var)
-    _install_expand_as_grad_adapter(Var)
+    _install_expand_shape_adapter(Var, _owner.jt)
+    _install_expand_as_grad_adapter(Var, _owner.jt)
     register_api_bindings(Var, 'torch.Tensor', ('chunk',), Fidelity.APPROXIMATE,
         'Shared-storage chunk views with the historical Jittor list return type')
     Var.__iter__ = _api_iter
@@ -519,6 +662,14 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     Var.le_ = _api_le_
     Var.eq_ = _api_eq_
     Var.ne_ = _api_ne_
+    Var.bitwise_not_ = _api_bitwise_not_
+    Var.logical_and_ = _api_logical_and_
+    Var.logical_or_ = _api_logical_or_
+    Var.logical_xor_ = _api_logical_xor_
+    Var.logical_not_ = _api_logical_not_
+    register_api_bindings(
+        Var, "torch.Tensor", ("bitwise_not_", "logical_and_", "logical_or_", "logical_xor_", "logical_not_"),
+        Fidelity.APPROXIMATE, "In-place logical and bitwise writes use the native tensor operators.")
     Var.true_divide_ = _api_true_divide_
     Var.log1p_ = _api_log1p_
 
@@ -913,6 +1064,18 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     # the method form). Mirror torch's keyword-only beta/alpha here.
     if not hasattr(Var, "baddbmm"):
         Var.baddbmm = _baddbmm
+    if not hasattr(Var, "baddbmm_"):
+        Var.baddbmm_ = _baddbmm_
+    if not hasattr(Var, "bitwise_and_"):
+        Var.bitwise_and_ = _api_bitwise_and_
+    if not hasattr(Var, "bitwise_or_"):
+        Var.bitwise_or_ = _api_bitwise_or_
+    if not hasattr(Var, "bitwise_xor_"):
+        Var.bitwise_xor_ = _api_bitwise_xor_
+    if not hasattr(Var, "bitwise_left_shift_"):
+        Var.bitwise_left_shift_ = _api_bitwise_left_shift_
+    if not hasattr(Var, "bitwise_right_shift_"):
+        Var.bitwise_right_shift_ = _api_bitwise_right_shift_
     # torch's Tensor.addmm(mat1, mat2, *, beta=1, alpha=1):
     #   out = beta * self + alpha * (mat1 @ mat2)   (2-D matmul)
     if not hasattr(Var, "addmm"):
@@ -983,7 +1146,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
         'Shares the public function implementation and preserves native explicit autocast policy')
 
     register_api_bindings(Var, 'torch.Tensor',
-        ('T', '__array__', '__bool__', '__iadd__', '__isub__', '__imul__', '__itruediv__', '__deepcopy__', '__getitem__', '__hash__', '__invert__', '__ne__', '__reduce__', '__reduce_ex__', '__setitem__', 'add_', 'addcdiv_', 'addcmul_', 'addmm', 'argwhere', 'as_strided', 'backward', 'baddbmm', 'clamp', 'clamp_', 'clip', 'clip_', 'contiguous', 'copy_', 'cpu', 'cuda', 'cumprod', 'cumsum', 'data', 'data_ptr', 'detach', 'device', 'div_', 'dtype', 'element_size', 'exponential_', 'fill_', 'fill_diagonal_', 'get_device', 'grad', 'grad_fn', 'is_complex', 'is_contiguous', 'is_cpu', 'is_cuda', 'is_floating_point', 'is_leaf', 'is_meta', 'is_mps', 'is_nested', 'is_pinned', 'is_shared', 'is_signed', 'is_xpu', 'item', 'lerp', 'lerp_', 'mT', 'mul_', 'multiply_', 'narrow', 'ndimension', 'ne', 'nelement', 'new', 'new_empty', 'new_full', 'new_ones', 'new_tensor', 'new_zeros', 'nonzero', 'norm', 'normal_', 'numpy', 'pin_memory', 'random_', 'requires_grad', 'requires_grad_', 'retain_grad', 'retains_grad', 'set_', 'share_memory_', 'squeeze', 'storage', 'storage_offset', 'stride', 'sub', 'sub_', 'subtract', 'tile', 'to', 'tolist', 'type', 'type_as', 'uniform_', 'untyped_storage', 'where', 'zero_') + tuple(_BINARY_APIS.keys() | _CAST_APIS.keys() | _UNARY_INPLACE_APIS.keys()),
+        ('T', '__array__', '__bool__', '__iadd__', '__isub__', '__imul__', '__itruediv__', '__deepcopy__', '__getitem__', '__hash__', '__invert__', '__ne__', '__reduce__', '__reduce_ex__', '__setitem__', 'add_', 'addcdiv_', 'addcmul_', 'addmm', 'argwhere', 'as_strided', 'backward', 'baddbmm', 'baddbmm_', 'bitwise_and_', 'bitwise_left_shift_', 'bitwise_or_', 'bitwise_right_shift_', 'bitwise_xor_', 'clamp', 'clamp_', 'clip', 'clip_', 'contiguous', 'copy_', 'cpu', 'cuda', 'cumprod', 'cumsum', 'data', 'data_ptr', 'detach', 'device', 'div_', 'dtype', 'element_size', 'exponential_', 'fill_', 'fill_diagonal_', 'get_device', 'grad', 'grad_fn', 'is_complex', 'is_contiguous', 'is_cpu', 'is_cuda', 'is_floating_point', 'is_leaf', 'is_meta', 'is_mps', 'is_nested', 'is_pinned', 'is_shared', 'is_signed', 'is_xpu', 'item', 'lerp', 'lerp_', 'mT', 'mul_', 'multiply_', 'narrow', 'ndimension', 'ne', 'nelement', 'new', 'new_empty', 'new_full', 'new_ones', 'new_tensor', 'new_zeros', 'nonzero', 'norm', 'normal_', 'numpy', 'pin_memory', 'random_', 'requires_grad', 'requires_grad_', 'retain_grad', 'retains_grad', 'set_', 'share_memory_', 'squeeze', 'storage', 'storage_offset', 'stride', 'sub', 'sub_', 'subtract', 'tile', 'to', 'tolist', 'type', 'type_as', 'uniform_', 'untyped_storage', 'where', 'zero_') + tuple(_BINARY_APIS.keys() | _CAST_APIS.keys() | _UNARY_INPLACE_APIS.keys()),
         Fidelity.APPROXIMATE, 'Tensor operations share the native Var/Op graph and explicit frontend state; unsupported layouts, device capabilities, and retained compatibility approximations remain restricted')
     register_api_bindings(Var, 'torch.Tensor', ('bernoulli_',), Fidelity.APPROXIMATE,
         'Device RNG sampling with scalar or broadcast floating probabilities, generator ownership, dtype and shared in-place write semantics; native streams do not match PyTorch sample sequences')

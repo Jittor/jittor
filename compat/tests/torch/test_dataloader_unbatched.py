@@ -108,3 +108,22 @@ def test_iterable_loader_does_not_call_map_batch_hook():
 
     loader = torch.utils.data.DataLoader(StreamWithHook(), batch_size=2, collate_fn=tuple)
     assert list(loader) == [(1, 2), (3,)]
+
+
+def test_iterable_loader_exposes_indices_separately_from_values():
+    from torch.utils.data.dataloader import _InfiniteConstantSampler
+
+    source = SizedStream()
+    single = torch.utils.data.DataLoader(source, batch_size=None)
+    assert isinstance(single.sampler, _InfiniteConstantSampler)
+    assert next(iter(single.sampler)) is None
+    assert single.batch_sampler is None
+    assert len(single) == 3
+    assert list(single) == [1, 2, 3]
+
+    batched = torch.utils.data.DataLoader(source, batch_size=2, collate_fn=tuple)
+    assert isinstance(batched.batch_sampler, torch.utils.data.BatchSampler)
+    assert batched.batch_sampler.sampler is batched.sampler
+    assert next(iter(batched.batch_sampler)) == [None, None]
+    assert len(batched) == 2
+    assert list(batched) == [(1, 2), (3,)]

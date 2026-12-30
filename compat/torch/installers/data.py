@@ -748,7 +748,10 @@ class _BaseDataLoaderIter:
 class _SingleProcessDataLoaderIter(_BaseDataLoaderIter):
     def __init__(self, loader):
         self._loader = loader
-        self._batch_iter = iter(loader.batch_sampler)
+        # Iterable datasets yield values, not the placeholder indices exposed
+        # by the public sampler. Never iterate the infinite sampler here.
+        batches = loader._iterable_batches if loader._iterable_dataset else loader.batch_sampler
+        self._batch_iter = iter(batches)
 
     def __next__(self):
         return _fetch_batch(self._loader, next(self._batch_iter))
@@ -1327,13 +1330,16 @@ class _DataLoader:
         if batch_sampler is not None:
             self.batch_sampler = batch_sampler
             self.sampler = None
+        elif self._iterable_dataset:
+            self.sampler = _InfiniteConstantSampler()
+            self.batch_sampler = (None if batch_size is None else
+                                  _BatchSampler(self.sampler, batch_size, drop_last))
+            self._iterable_batches = _IterableBatchSampler(dataset, batch_size, drop_last)
         else:
             self.sampler = sampler if sampler is not None else (
-                _IterableBatchSampler(dataset, batch_size, drop_last) if self._iterable_dataset else
-                (_RandomSampler(dataset, generator=generator) if shuffle else _SequentialSampler(dataset)))
-            self.batch_sampler = (_IterableBatchSampler(dataset, batch_size, drop_last) if self._iterable_dataset else
-                                  (_UnbatchedSampler(self.sampler) if batch_size is None
-                                  else _BatchSampler(self.sampler, batch_size, drop_last)))
+                _RandomSampler(dataset, generator=generator) if shuffle else _SequentialSampler(dataset))
+            self.batch_sampler = (_UnbatchedSampler(self.sampler) if batch_size is None
+                                  else _BatchSampler(self.sampler, batch_size, drop_last))
         self._iterator = None
     def __iter__(self):
         if int(self.num_workers or 0) > 0:
@@ -1345,6 +1351,8 @@ class _DataLoader:
             self._iterator = _SingleProcessDataLoaderIter(self)
         return self._iterator
     def __len__(self):
+        if self._iterable_dataset:
+            return len(self._iterable_batches)
         return len(self.batch_sampler)
 
     def check_worker_number_rationality(self):

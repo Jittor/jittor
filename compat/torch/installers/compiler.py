@@ -15,6 +15,7 @@ from ...diagnostics import swallowed
 from ...permissive import install_permissive_package
 from ...transaction import active_transaction
 from ..fidelity import Fidelity, register_api_bindings, register_fidelity
+from ..jit_overloads import _get_overloaded_methods, _overload_method as _api_jit_overload_method
 from ..library import _CustomOpDef
 from ..library import infer_schema as _api_library_infer_schema
 from ..library import install_torch_library
@@ -870,7 +871,42 @@ def _register_fx_fidelity(graph_module_cls):
         "Reports membership in the side-effectful callable registry.")
 
 
-_COMPILER_PLACEHOLDERS = frozenset((OptimizedModule,))
+class _TritonHelpers(_types2.ModuleType):
+    """Keep Triton optional when only importing compiler utilities."""
+
+    def __getattr__(self, name):
+        if name != "libdevice":
+            raise AttributeError(name)
+        from triton.language.extra import libdevice
+        return libdevice
+
+
+class _FXGraphPickler:
+    "Allow importing optional AOT tools while rejecting graph artifacts."
+
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError("Serializing compiled FX graphs requires a graph compiler")
+
+    @staticmethod
+    def dumps(obj, options=None):
+        raise NotImplementedError("Serializing compiled FX graphs requires a graph compiler")
+
+    @staticmethod
+    def loads(data, fake_mode):
+        raise NotImplementedError("Loading compiled FX graphs requires a graph compiler")
+
+    def reducer_override(self, obj):
+        raise NotImplementedError("FX graph reducers require a graph compiler")
+
+
+class _FXPicklerOptions:
+    def __init__(self, ops_filter=None, node_metadata_key_filter=None, ignore_raw_node=False):
+        self.ops_filter = ops_filter
+        self.node_metadata_key_filter = node_metadata_key_filter
+        self.ignore_raw_node = ignore_raw_node
+
+
+_COMPILER_PLACEHOLDERS = frozenset((OptimizedModule, _FXGraphPickler, _FXPicklerOptions))
 
 
 def _register_compiler_fidelity(ctx):
@@ -1468,7 +1504,11 @@ def install(ctx):
     _jit._script_if_tracing = _api_jit_script_if_tracing
     # Script overload decorators are registration-only in eager execution.
     _jit._overload = _api_jit_overload
-    _jit._overload_method = _api_jit_overload
+    _jit._overload_method = _api_jit_overload_method
+    _jit._get_overloaded_methods = _get_overloaded_methods
+    register_api_bindings(
+        _jit, "torch.jit", ("_overload_method", "_get_overloaded_methods"), Fidelity.APPROXIMATE,
+        "Register and query eager Python method declarations without compiling TorchScript.")
     _jit.ignore = _api_jit_ignore
     _jit.unused = _api_jit_unused
     _jit.export = _api_jit_export
@@ -1618,6 +1658,11 @@ def install(ctx):
     _fx.interpreter = _fx_interpreter
     _fx._symbolic_trace = _fx_symbolic
     _fx._compatibility = _fx_compat
+    _fx_pickler = _types2.ModuleType("torch.fx._graph_pickler")
+    _fx_pickler.GraphPickler = _FXGraphPickler
+    _fx_pickler.Options = _FXPicklerOptions
+    _fx._graph_pickler = _fx_pickler
+    _modules["torch.fx._graph_pickler"] = _fx_pickler
     _modules["torch.fx"] = _fx
     _modules["torch.fx.node"] = _fx_node
     _modules["torch.fx.graph"] = _fx_graph
@@ -1692,9 +1737,7 @@ def install(ctx):
     _dynamo.utils = _dynamo_utils
     _modules["torch._dynamo.utils"] = _dynamo_utils
     _ind_rt = _types2.ModuleType("torch._inductor.runtime")
-    _ind_th = _types2.ModuleType("torch._inductor.runtime.triton_helpers")
-    _ind_lib = _types2.ModuleType("torch._inductor.runtime.triton_helpers.libdevice")
-    _ind_th.libdevice = _ind_lib
+    _ind_th = _TritonHelpers("torch._inductor.runtime.triton_helpers")
     _ind_rt.triton_helpers = _ind_th
     _modules.setdefault("torch._inductor", _types2.ModuleType("torch._inductor"))
     _modules["torch._inductor"].runtime = _ind_rt
