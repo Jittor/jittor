@@ -12,6 +12,7 @@
 
 #include "ops/dispatch_common.h"
 #include "ops/fast_direct_exec.h"
+#include "mem/allocator.h"
 #include "runtime/cuda_fast_ops.h"
 #include "runtime/rematerialization_scope.h"
 
@@ -138,28 +139,36 @@ static inline bool try_unwrap_i32_to_i64_cast(
 #endif
 
 PyObject* cuda_dispatch_reduce_ext(PyObject* const* args, Py_ssize_t nargs) {
-    if (nargs < 2 || nargs > 4) return nullptr;
+    if (nargs < 2 || nargs > 5) return nullptr;
     int kind = 0;
     double param = 0.0;
     bool keepdims = false;
+    bool direct_only_mode = (nargs == 5);
+    bool full_reduce = false;
     if (!parse_int(args[1], kind)) return nullptr;
     if (kind < 0 || kind > 11) return nullptr;
     if (nargs >= 3 && !parse_double(args[2], param)) return nullptr;
     if (nargs >= 4 && !parse_bool(args[3], keepdims)) return nullptr;
+    if (direct_only_mode) {
+        if ((kind != 6 && kind != 7) || !parse_bool(args[4], full_reduce)) return nullptr;
+        if (runtime_flag_cuda_kernel_math() != "strict") return nullptr;
+    }
 
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
     {
         Var* xv = nullptr;
         DirectExecTarget tgt;
         DirectExecOptions opts;
-        opts.require_zero_offset = false;
+        opts.require_zero_offset = direct_only_mode;
         int eff_dt = -1;
         float eff_param = static_cast<float>(param);
         bool direct_ok = can_direct_exec_cuda(args[0], xv, tgt, opts);
         if (direct_ok) {
             eff_dt = reduce_ext_dtype_id(xv->dtype());
-            direct_ok = reduce_ext_supports_dtype(kind, eff_dt);
-        } else if (kind == 5 || kind == 6) {
+            direct_ok = direct_only_mode
+                ? (eff_dt >= 0 && eff_dt <= 2)
+                : reduce_ext_supports_dtype(kind, eff_dt);
+        } else if (!direct_only_mode && (kind == 5 || kind == 6)) {
             if (try_unwrap_i32_to_i64_cast(args[0], xv, tgt)) {
                 eff_dt = reduce_ext_dtype_id(xv->dtype());
                 eff_param = 1.0f;
@@ -168,13 +177,18 @@ PyObject* cuda_dispatch_reduce_ext(PyObject* const* args, Py_ssize_t nargs) {
         }
         if (direct_ok && xv->shape.size() >= 1) {
             const int ndim = static_cast<int>(xv->shape.size());
-            const int64_t width = xv->shape[ndim - 1];
+            const int64_t width = full_reduce ? xv->num : xv->shape[ndim - 1];
             if (width > 0 && xv->num > 0) {
-                const int64_t rows = xv->num / width;
+                const int64_t rows = full_reduce ? 1 : (xv->num / width);
                 NanoVector oshape;
                 bool is_scalar = false;
                 if (kind == 4) {
                     oshape = xv->shape;
+                } else if (full_reduce) {
+                    if (keepdims) {
+                        for (int i = 0; i < ndim; ++i) oshape.push_back(1);
+                    }
+                    is_scalar = (oshape.size() == 0);
                 } else {
                     for (int i = 0; i < ndim - 1; ++i) oshape.push_back(xv->shape[i]);
                     if (keepdims) oshape.push_back(1);
@@ -226,13 +240,31 @@ PyObject* cuda_dispatch_reduce_ext(PyObject* const* args, Py_ssize_t nargs) {
                                     }
                                     return true;
                                 case 6:
-                                    cuda_fast_reduce_lastdim(
-                                        xv->mem_ptr, out->mem_ptr, rows, width, 0, eff_dt,
-                                        (eff_dt == 3 && eff_param > 0.5f) ? 1 : 0);
+                                    if (rows == 1 && width > 4096 && eff_dt <= 2) {
+                                        Allocator* alloc = get_allocator(
+                                            Device{BackendId::Cuda, sc.device_id()}, false);
+                                        Allocation scratch(alloc, cuda_fast_reduce_full_scratch_bytes(width));
+                                        cuda_fast_reduce_full_fp(
+                                            xv->mem_ptr, out->mem_ptr, scratch.ptr,
+                                            width, 0, eff_dt, 0);
+                                    } else {
+                                        cuda_fast_reduce_lastdim(
+                                            xv->mem_ptr, out->mem_ptr, rows, width, 0, eff_dt,
+                                            (eff_dt == 3 && eff_param > 0.5f) ? 1 : 0);
+                                    }
                                     return true;
                                 case 7:
-                                    cuda_fast_reduce_lastdim(
-                                        xv->mem_ptr, out->mem_ptr, rows, width, 1, eff_dt, 0);
+                                    if (rows == 1 && width > 4096 && eff_dt <= 2) {
+                                        Allocator* alloc = get_allocator(
+                                            Device{BackendId::Cuda, sc.device_id()}, false);
+                                        Allocation scratch(alloc, cuda_fast_reduce_full_scratch_bytes(width));
+                                        cuda_fast_reduce_full_fp(
+                                            xv->mem_ptr, out->mem_ptr, scratch.ptr,
+                                            width, 1, eff_dt, 0);
+                                    } else {
+                                        cuda_fast_reduce_lastdim(
+                                            xv->mem_ptr, out->mem_ptr, rows, width, 1, eff_dt, 0);
+                                    }
                                     return true;
                                 case 8:
                                     cuda_fast_reduce_lastdim(
@@ -262,6 +294,7 @@ PyObject* cuda_dispatch_reduce_ext(PyObject* const* args, Py_ssize_t nargs) {
     }
 #endif
 
+    if (direct_only_mode) return nullptr;
     VarHolder* x = check_cuda_vh(args[0], kDtypeBasic6);
     if (!x || x->var->shape.size() < 1 || x->var->shape[x->var->shape.size() - 1] <= 0)
         return nullptr;

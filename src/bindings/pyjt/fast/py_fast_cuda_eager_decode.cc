@@ -7444,6 +7444,7 @@ void install_fast_native_ops(PyObject* native_op_cls, PyObject* tensor_type,
     nop_replace_ref(nop_cublas_bmm, cublas_bmm_provider == Py_None ? nullptr : cublas_bmm_provider);
     nop_replace_ref(nop_native_ops, (!native_torch_ops || native_torch_ops == Py_None) ? nullptr : native_torch_ops);
     nop_thread_id = PyThreadState_GetID(PyThreadState_Get());
+    maybe_install_eager_mean();
 
     static PyMethodDef call_def = {
         "__call__",

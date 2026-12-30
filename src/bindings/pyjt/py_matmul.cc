@@ -7,6 +7,7 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
 #include "core/var_holder.h"
 #include "ops/op_register.h"
+#include "ops/backend_dispatch.h"
 #include "runtime/device.h"
 #include "runtime/graph_capture.h"
 #include "type/nano_string.h"
@@ -503,6 +504,13 @@ PyObject* fast_matmul_dispatch(PyObject* a, PyObject* b, bool is_bmm,
         return nullptr;
     }
     const bool ng = runtime_flag_no_grad();
+    if (ng && rank == 3 && !left->is_last2_transpose_view() && !right->is_last2_transpose_view()
+            && av->is_finished() && bv->is_finished()) {
+        if (auto direct_bmm = lookup_cuda_bmm_direct_dispatch()) {
+            PyObject* direct = direct_bmm(a, b, tensor_type);
+            if (direct || PyErr_Occurred()) return direct;
+        }
+    }
     PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(tensor_type));
     TensorPlacementScope place(av->placement);
     MatmulPrecisionScope precision(dt == ns_float16 || dt == ns_bfloat16);

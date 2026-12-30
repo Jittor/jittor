@@ -3067,7 +3067,8 @@ static bool match_precompiled_single_op(Op* op, PrecompiledDesc& d, bool rocm) {
         const int dt = fast_dtype_id(x->dtype(), rocm);
         if (dt < 0) return false;
         if (rop->ns == ns_add) {
-            if (dt <= 2 && y->dtype() == x->dtype() && (rows >= 16 || width <= 65536)) {
+            if (dt <= 2 && y->dtype() == x->dtype()
+                    && (rows >= 16 || width <= 65536 || (!rocm && rows == 1))) {
                 d.kind = PrecompiledKind::ReduceLastdim;
                 d.op_code = 0;
                 d.dtype_id = dt;
@@ -3106,7 +3107,7 @@ static bool match_precompiled_single_op(Op* op, PrecompiledDesc& d, bool rocm) {
             return false;
         }
         if (rop->ns == ns_mean && dt <= 2 && y->dtype() == x->dtype()
-                && (rows >= 16 || width <= 65536)) {
+                && (rows >= 16 || width <= 65536 || (!rocm && rows == 1))) {
             d.kind = PrecompiledKind::ReduceLastdim;
             d.op_code = 1;
             d.dtype_id = dt;
@@ -3292,7 +3293,7 @@ static bool match_precompiled_cast_reduce_cuda_op(FusedOp& fused_op, Precompiled
     }
     const int64_t rows = in_x->num / width;
     if (rows != out_y->num || rows * width != in_x->num) return false;
-    if (!(rows >= 16 || width <= 65536)) return false;
+    if (!(rows >= 16 || width <= 65536 || rows == 1)) return false;
     d.kind = PrecompiledKind::ReduceLastdim;
     d.op_code = op_code;
     d.dtype_id = mixed_dt;
@@ -3344,8 +3345,19 @@ static void launch_precompiled_single_cuda_op(const PrecompiledDesc& d) {
                 d.b->mem_ptr, d.c->mem_ptr, d.out->mem_ptr, d.n, d.extra);
             return;
         case PrecompiledKind::ReduceLastdim:
-            cuda_fast_reduce_lastdim(d.a->mem_ptr, d.out->mem_ptr,
-                d.n, d.width, d.op_code, d.dtype_id, d.extra);
+            if (d.n == 1 && d.width > 4096 && (d.op_code == 0 || d.op_code == 1)
+                    && (d.dtype_id <= 2 || d.dtype_id == 17 || d.dtype_id == 18)) {
+                const int eff_dt = (d.dtype_id == 17) ? 1 : ((d.dtype_id == 18) ? 2 : d.dtype_id);
+                const int out_f32 = (d.dtype_id == 17 || d.dtype_id == 18) ? 1 : 0;
+                Allocator* alloc = get_allocator(Device{BackendId::Cuda, d.out->device_id}, false);
+                Allocation scratch(alloc, cuda_fast_reduce_full_scratch_bytes(d.width));
+                cuda_fast_reduce_full_fp(
+                    d.a->mem_ptr, d.out->mem_ptr, scratch.ptr,
+                    d.width, d.op_code, eff_dt, out_f32);
+            } else {
+                cuda_fast_reduce_lastdim(d.a->mem_ptr, d.out->mem_ptr,
+                    d.n, d.width, d.op_code, d.dtype_id, d.extra);
+            }
             return;
         case PrecompiledKind::ReduceProd:
             if (d.dtype_id == 0)
