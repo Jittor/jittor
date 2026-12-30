@@ -1340,6 +1340,34 @@ void SFRLAllocator::try_free_this_allocator(std::unique_lock<std::recursive_mute
     }
 }
 
+static size_t driver_shortfall(size_t available, size_t total, size_t need) {
+    if (!total || need > total) return 0;
+    const size_t headroom = std::min(size_t(1) << 29, total / 32);
+    const size_t target = need + std::min(headroom, total - need);
+    return target > available ? target - available : 0;
+}
+
+void SFRLAllocator::release_for_driver(size_t bytes, std::unique_lock<std::recursive_mutex>* lock) {
+    const size_t released = release_cached(large_blocks, (long long)bytes, lock);
+    if (released < bytes)
+        release_cached(small_blocks, (long long)(bytes - released), lock);
+}
+
+void sfrl_reserve_for_driver(Device device, size_t available, size_t total) {
+    const size_t bytes = driver_shortfall(available, total, 0);
+    if (!bytes || !sfrl_trim_before_grow || graph_capture_active()) return;
+    // This can run on the executor thread. Global GC waits for that thread
+    // and runs workspace hooks, so reclaim only idle segments of this pool.
+    auto* allocator = get_regular_allocator(device, false);
+    if (auto* stats = dynamic_cast<StatAllocator*>(allocator))
+        allocator = stats->underlying;
+    auto* pool = dynamic_cast<SFRLAllocator*>(allocator);
+    if (!pool || !pool->is_cuda() || pool->device() != device.index) return;
+    std::unique_lock<std::recursive_mutex> lock(pool->mutex, std::try_to_lock);
+    if (lock.owns_lock())
+        pool->release_for_driver(bytes, &lock);
+}
+
 void SFRLAllocator::trim_before_growing(size_t need, std::unique_lock<std::recursive_mutex>* lock) {
     flush_fast_bin();
     // A cache miss gives the pool a new segment while it may hold others that
@@ -1371,10 +1399,6 @@ void SFRLAllocator::trim_before_growing(size_t need, std::unique_lock<std::recur
             || capture_hold_active.load(std::memory_order_acquire)
             || graph_capture_active()) return;
 #ifdef HAS_ACCELERATOR
-    if (backend_ops(accelerator_backend_id()).execution.raw_free_is_synchronous)
-        return;
-#endif
-    #ifdef HAS_ACCELERATOR
     // Near capacity a previous high water mark is not a safe budget:
     // library workspaces and other pools can grow between steps. Keep
     // the same driver headroom as allocation_size(), even on a cache
@@ -1390,17 +1414,16 @@ void SFRLAllocator::trim_before_growing(size_t need, std::unique_lock<std::recur
         size_t available = 0, total = 0;
         auto target = allocation_device(this);
         backend_ops(target.backend).memory_info(target.index, available, total);
-        const size_t headroom = std::min(size_t(1) << 29, total / 32);
-        if (available < need + headroom) {
-            const size_t shortfall = need + headroom - available;
-            const size_t released = release_cached(large_blocks, (long long)shortfall, lock);
-            if (released < shortfall) {
-                release_cached(small_blocks, (long long)(shortfall - released), lock);
-            }
+        if (size_t bytes = driver_shortfall(available, total, need)) {
+            release_for_driver(bytes, lock);
             return;
         }
     }
-    #endif
+    // Synchronous frees are expensive even for idle segments. Do not run
+    // the speculative high-water passes on a backend that drains the device.
+    if (backend_ops(accelerator_backend_id()).execution.raw_free_is_synchronous)
+        return;
+#endif
     const int64 current_held = used_memory + unused_memory;
     const int64 projected = current_held + (int64)need;
     if (projected <= held_high) return;
@@ -2386,7 +2409,14 @@ void* SFRLAllocator::alloc(size_t size, size_t& allocation) {
     if (block == nullptr) {
         try_free_this_allocator(&lock);
         size_t alloc_size = allocation_size(size);
-        if (blocks == &large_blocks) {
+        bool check_pressure = blocks == &large_blocks;
+#ifdef HAS_ACCELERATOR
+        // A small segment can consume the last bytes required for an ACL
+        // program load too. Keep the normal CUDA small-pool path untouched.
+        if (!check_pressure && is_cuda() && unused_memory > 0)
+            check_pressure = backend_ops(accelerator_backend_id()).execution.raw_free_is_synchronous;
+#endif
+        if (check_pressure) {
             trim_before_growing(alloc_size, &lock);
             // `trim_before_growing` can unlock during device sync, allowing a
             // concurrent PTDS handoff to update `sole_ptds_tag`. Revalidate
