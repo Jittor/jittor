@@ -721,20 +721,40 @@ def _getitem_without_none(x, items):
 
 
 def _get_insert_positions(x, slices):
-    result = []
-    pos = 0
-    not_none_cnt = sum(1 for item in slices if item is not None)
-    for item in slices:
+    """Count the broadcast axes of advanced indices exactly once."""
+    if not any(item is None for item in slices):
+        return []
+    from .ops._slices import expand_slices
+
+    items = expand_slices(slices, x.ndim, pad=False)
+    if items is None:
+        raise IndexError("too many indices or multiple ellipses")
+    advanced = []
+    rank = 0
+    for axis, item in enumerate(items):
         if isinstance(item, jt.Var):
-            pos += 1
-        elif isinstance(item, int):
-            continue
-        elif item is None:
-            result.append(pos)
-            pos += 1
-        elif item is Ellipsis:
-            pos += 1 + x.ndim - not_none_cnt
+            width = 1 if _jittor_dtype_name(item.dtype) == "bool" else item.ndim
+        elif isinstance(item, list):
+            width = 1
         else:
+            continue
+        if width:
+            advanced.append(axis)
+            rank = max(rank, width)
+    # A separating slice or new axis moves the shared broadcast block to
+    # the front. Integer scalars consume an input axis but emit no axis.
+    first = advanced[0] if advanced else 0
+    if advanced and any(item is None or isinstance(item, slice)
+                        for item in items[first:advanced[-1]]):
+        first = 0
+    pos = 0
+    result = []
+    for i, item in enumerate(items):
+        if i == first:
+            pos += rank
+        if item is None:
+            result.append(pos)
+        if item is None or isinstance(item, slice):
             pos += 1
     return result
 

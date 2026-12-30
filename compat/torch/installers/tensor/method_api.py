@@ -1585,11 +1585,13 @@ def _drop_trailing_full_slices(data, index):
 def _align_advanced_index(data, index):
     """Move tensor indices beside the indexed tensor before native dispatch."""
     if isinstance(index, _NativeVar):
-        data_cuda = bool(getattr(data, "is_cuda", False))
-        index_cuda = bool(getattr(index, "is_cuda", False))
-        if data_cuda != index_cuda:
-            return index.cuda() if data_cuda else index.cpu()
-        return index
+        target = data.device
+        source = index.device
+        # Native Vars spell their logical device as a string. Compare the
+        # ordinal as well as the backend, without converting the index dtype.
+        if source == target or (isinstance(source, str) and source == str(target)):
+            return index
+        return index.to(device=target)
     if isinstance(index, tuple):
         return tuple(_align_advanced_index(data, item) for item in index)
     if isinstance(index, list):

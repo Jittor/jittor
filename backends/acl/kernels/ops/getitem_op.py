@@ -233,6 +233,11 @@ def _is_int_index(item):
     return isinstance(item, (int, np.integer)) and not isinstance(item, (bool, np.bool_))
 
 
+def _is_full_slice(item):
+    return (isinstance(item, slice) and item.start is None
+            and item.stop is None and item.step is None)
+
+
 class EmptyBasicSliceACL(jt.Function):
     """Differentiable zero-sized basic slice on ACL without emitting >8-D ops."""
 
@@ -810,60 +815,57 @@ class GetItemACL(jt.Function):
         return stride
 
     def expand_single_tensor_index(self, x, slices):
-        """Lower x[..., index, ...] with otherwise-full slices to Index."""
-        tensor_dims = [dim for dim, item in enumerate(slices) if isinstance(item, jt.Var)]
-        if len(tensor_dims) != 1:
+        """Lower a vector, scalar integers and full slices to Index coordinates."""
+        from jittor._core.var import device_scope_like
+
+        # execute() normalizes negative scalars on the expanded axes first.
+        # Leave trailing full slices implicit in both Index and its adjoint.
+        end = len(slices)
+        while end and _is_full_slice(slices[end - 1]):
+            end -= 1
+        active = slices[:end]
+        axes = [i for i, item in enumerate(active) if isinstance(item, jt.Var)]
+        if len(axes) != 1:
+            if axes and len(active) < len(slices) and all(isinstance(i, jt.Var) for i in active):
+                return active
             return None
-        tensor_dim = tensor_dims[0]
-        tensor_index = slices[tensor_dim]
-        if tensor_index.ndim != 1 or _jittor_dtype_name(tensor_index.dtype) not in (
-            "int32",
-            "int64",
-            "bool",
-        ):
+        axis = axes[0]
+        index = active[axis]
+        dtype = _jittor_dtype_name(index.dtype)
+        if index.ndim != 1 or dtype not in ("int32", "int64", "bool"):
+            return None
+        if any(i != axis and type(item) is not int and not _is_full_slice(item)
+               for i, item in enumerate(active)):
             return None
 
-        expanded_slices = expand_slices(slices, x.ndim)
-        if expanded_slices is None or len(expanded_slices) != x.ndim:
-            return None
-
-        tensor_dims = [dim for dim, item in enumerate(expanded_slices) if isinstance(item, jt.Var)]
-        if len(tensor_dims) != 1:
-            return None
-        tensor_dim = tensor_dims[0]
-        for dim, item in enumerate(expanded_slices):
-            if dim == tensor_dim:
-                continue
-            if not (
-                isinstance(item, slice)
-                and item.start is None
-                and item.stop is None
-                and item.step is None
-            ):
-                return None
-
-        self._unique_indices = False
-        if _jittor_dtype_name(tensor_index.dtype) == "bool":
-            if tensor_index.shape[0] != x.shape[tensor_dim]:
+        self._unique_indices = dtype == "bool"
+        if self._unique_indices:
+            if index.shape[0] != x.shape[axis]:
                 raise IndexError("boolean index length does not match indexed dimension")
-            # Nonzero produces strictly unique coordinates on the device, so
-            # backward does not need atomic scatter-accumulate.
-            self._unique_indices = True
-            tensor_index = tensor_index.nonzero().reshape((-1,))
+            # Nonzero coordinates are unique, so backward can skip accumulation.
+            positions = index.nonzero()
+            index = positions.reshape((positions.shape[0],))
 
-        output_shape = list(x.shape)
-        output_shape[tensor_dim] = int(tensor_index.shape[0])
-        if output_shape[tensor_dim] == 0:
-            # Nothing selected: there is no gather to lower, and CANN's Index
-            # rejects a zero-length index.
-            self.empty_index_shape = tuple(output_shape)
+        shape = [int(index.shape[0]) if i == axis else int(x.shape[i])
+                 for i, item in enumerate(active) if type(item) is not int]
+        if 0 in shape or 0 in x.shape[end:]:
+            self.empty_index_shape = tuple(shape) + tuple(x.shape[end:])
             return ()
+        if end == 1:
+            return (index,)
+
         indices = []
-        for dim, size in enumerate(output_shape):
-            index = tensor_index if dim == tensor_dim else jt.arange(int(x.shape[dim]))
-            view_shape = [1] * x.ndim
-            view_shape[dim] = int(size)
-            indices.append(index.reshape(view_shape).broadcast(output_shape))
+        out_axis = 0
+        with device_scope_like(x, prefer_reference=True):
+            for i, item in enumerate(active):
+                if type(item) is int:
+                    indices.append(jt.full(shape, item, dtype="int32"))
+                    continue
+                coord = index if i == axis else jt.arange(int(x.shape[i]))
+                view = [1] * len(shape)
+                view[out_axis] = shape[out_axis]
+                indices.append(coord.reshape(view).broadcast(shape))
+                out_axis += 1
         return tuple(indices)
 
     def execute(self, x, slices, return_x=None):
@@ -912,8 +914,10 @@ class GetItemACL(jt.Function):
         slices = tuple(slices)
         expanded_indices = self.expand_single_tensor_index(x, slices)
         if self.empty_index_shape is not None:
+            from jittor._core.var import _zeros_with_frontend
+
             self.type_ = "empty_index"
-            return jt.empty(self.empty_index_shape, dtype=x.dtype)
+            return _zeros_with_frontend(x, self.empty_index_shape, x.dtype)
         if expanded_indices is not None:
             slices = expanded_indices
         slices_list = list(slices)
@@ -1026,7 +1030,9 @@ class GetItemACL(jt.Function):
 
     def grad(self, grad_output):
         if self.type_ == "empty_index":
-            return jt.zeros(self.x_shape, dtype=grad_output.dtype), None
+            from jittor._core.var import _zeros_with_frontend
+
+            return _zeros_with_frontend(grad_output, self.x_shape, grad_output.dtype), None
         if self.type_ == "index":
             indices = self.indices
             if not kernel_available("IndexPutImplAccumulate"):
