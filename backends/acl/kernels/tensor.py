@@ -348,7 +348,11 @@ def multinomial_single_draw_acl(weights, num_samples=1, replacement=False):
 
 
 def cumsum_acl(input, dim=-1):
-    if 1 <= input.ndim <= 8 and input.numel() > 0 and _dt_in(input, _ACL_FLOAT_AND_INT_DTYPES):
+    if input.ndim == 0 or input.numel() == 0:
+        return input.clone()
+    if _dt_in(input, ("bool",)):
+        raise NotImplementedError("cumsum is not implemented for Bool on ACL")
+    if 1 <= input.ndim <= 8 and _dt_in(input, _ACL_FLOAT_AND_INT_DTYPES):
         return jt.ops.scan(input, int(dim), 0, False, False)
     return CumsumACL()(input, dim)
 

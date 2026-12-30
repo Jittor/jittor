@@ -4,6 +4,8 @@ from ._code import acl_code
 
 class CumsumACL(jt.Function):
     def execute(self, input, dim=-1):
+        if str(input.dtype) == "bool":
+            raise NotImplementedError("CumsumACL is not implemented for Bool")
         self.dim = dim
         return acl_code(
             "Cumsum", [input], output_dtypes=[input.dtype],

@@ -35,7 +35,7 @@ def test_layer_norm_autocast_affine_storage_and_gradients(input_dtype, affine_dt
     require_accelerator("acl")
     assert torch is not jt and torch.Tensor._frontend_backend is jt
     source = ((np.arange(1536).reshape(1, 2, 768) % 97 - 48) / 31).astype(np.float32)
-    with jt.flag_scope(use_acl=1, use_cuda=1), forbid_backend_fallbacks():
+    with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks():
         x = torch.tensor(source, device="npu", dtype=getattr(torch, input_dtype), requires_grad=True)
         weight = torch.tensor(np.linspace(.5, 1.5, 768, dtype=np.float32),
                               device="npu", dtype=getattr(torch, affine_dtype), requires_grad=True)

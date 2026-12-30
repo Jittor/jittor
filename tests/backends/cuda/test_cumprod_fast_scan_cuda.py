@@ -416,6 +416,52 @@ class TestCumprodFastScanCuda(unittest.TestCase):
                     rtol=1e-5, atol=1e-5,
                 )
 
+    def test_cumprod_short_row_fp64_avoids_tree_overflow_and_underflow(self):
+        from jittor.backends.cuda.kernels.misc.tensor_ops import _cumprod_cuda_fast
+
+        for width in (3, 31, 32, 33, 255, 256, 257):
+            row_ovf = np.ones((1, width), dtype=np.float64)
+            row_ovf[0, 0] = 2.0 ** -700
+            row_ovf[0, 1] = 2.0 ** 700
+            row_ovf[0, 2] = 2.0 ** 700
+
+            row_udf = np.ones((1, width), dtype=np.float64)
+            row_udf[0, 0] = 2.0 ** 700
+            row_udf[0, 1] = 2.0 ** -700
+            row_udf[0, 2] = 2.0 ** -700
+
+            for exclusive in (False, True):
+                for kind, arr in (("overflow", row_ovf), ("underflow", row_udf)):
+                    with self.subTest(width=width, exclusive=exclusive, kind=kind):
+                        expected = np.cumprod(arr, axis=-1)
+                        if exclusive:
+                            expected = np.concatenate(
+                                [np.ones((1, 1), dtype=np.float64), expected[:, :-1]], axis=-1
+                            )
+                        x = jt.array(arr)
+                        got = _cumprod_cuda_fast(x, -1, exclusive=exclusive).numpy()
+                        np.testing.assert_allclose(got, expected, rtol=0.0, atol=0.0)
+
+    def test_cumprod_warp_backward_avoids_synthetic_inf_times_zero_nan(self):
+        from jittor.backends.cuda.kernels.misc.tensor_ops import _cumprod_cuda_fast
+
+        for width in (2, 3, 31, 32, 33, 255, 256):
+            for exclusive in (False, True):
+                for inf_val in (float("inf"), float("-inf")):
+                    with self.subTest(width=width, exclusive=exclusive, inf_val=inf_val):
+                        arr = np.ones((1, width), dtype=np.float64)
+                        arr[0, width - 1] = inf_val
+                        grad_arr = np.ones((1, width), dtype=np.float64)
+                        x = jt.array(arr).start_grad()
+                        y = _cumprod_cuda_fast(x, -1, exclusive=exclusive)
+                        g = jt.array(grad_arr)
+                        dx = jt.grad((y * g).sum(), x).numpy()
+                        if exclusive:
+                            self.assertEqual(dx[0, width - 1], 0.0)
+                            self.assertTrue(np.all(np.isfinite(dx[0, :width - 1])), dx)
+                        else:
+                            self.assertTrue(np.all(dx[0, :width - 1] == inf_val), dx)
+                            self.assertEqual(dx[0, width - 1], 1.0)
 
 if __name__ == "__main__":
     unittest.main()

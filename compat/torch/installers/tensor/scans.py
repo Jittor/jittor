@@ -30,10 +30,13 @@ def _scan_dtype(name, input, dtype, out):
         source = _jittor_dtype_name(input.dtype)
         return "int64" if source == "bool" or source.startswith(("int", "uint")) else None
 
-    # CPU scalar and empty scans return before dispatching a scan kernel.
-    # For nonempty vectors PyTorch rejects both explicit and out-implied bool.
-    if target == "bool" and input.ndim and input.numel() and input.device.type == "cpu":
-        raise NotImplementedError(f"{name} is not implemented for Bool on CPU")
+    # Scalar and empty scans return before dispatching a scan kernel.
+    # For nonempty tensors reject explicit/out-implied bool on CPU and NPU
+    # (CANN aclnnCumsum does not safely accept ACL_BOOL).
+    if target == "bool" and input.ndim and input.numel() and input.device.type in ("cpu", "npu"):
+        raise NotImplementedError(
+            f"{name} is not implemented for Bool on {input.device.type.upper()}"
+        )
     return target
 
 

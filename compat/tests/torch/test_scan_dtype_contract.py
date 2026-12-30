@@ -60,3 +60,46 @@ def test_cpu_scan_accepts_boolean_scalar_and_empty_outputs(op, shape):
         assert value.dtype == torch.bool
         assert tuple(value.shape) == shape
         assert value.tolist() == x.bool().tolist()
+
+
+@pytest.mark.npu
+def test_npu_scan_boolean_policy_and_std_zero_variance_grad():
+    import jittor as jt
+    from _helpers.capability import require_accelerator
+    from jittor._runtime.fallback import forbid_backend_fallbacks
+
+    require_accelerator("acl")
+    with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks():
+        # Default bool cumsum promotes to int64 safely on NPU.
+        b = torch.tensor([True, False, True], device="npu")
+        cs = torch.cumsum(b, 0)
+        assert cs.dtype == torch.int64 and cs.tolist() == [1, 1, 2]
+
+        # Explicit bool / out=bool on nonempty NPU tensors must raise instead of reaching aclnnCumsum.
+        out_b = torch.zeros(3, dtype=torch.bool, device="npu")
+        for op in ("cumsum", "cumprod"):
+            call = getattr(torch, op)
+            with pytest.raises(NotImplementedError):
+                call(b, 0, dtype=torch.bool)
+            with pytest.raises(NotImplementedError):
+                call(b, 0, out=out_b)
+            assert out_b.tolist() == [False, False, False]
+
+        # Scalar and empty bool scans succeed on NPU without calling aclnnCumsum.
+        for shape in ((), (0,), (2, 0)):
+            empty_x = torch.ones(shape, device="npu")
+            for op in ("cumsum", "cumprod"):
+                res = getattr(torch, op)(empty_x, 0, dtype=torch.bool)
+                assert res.dtype == torch.bool and tuple(res.shape) == shape
+
+        # Constant-row std backward must produce 0 (not NaN) while preserving NaN propagation.
+        for dt in (torch.float32, torch.float16, torch.bfloat16):
+            for keepdim in (False, True):
+                x = torch.ones((2, 4), device="npu", dtype=dt, requires_grad=True)
+                torch.std(x, dim=1, correction=0, keepdim=keepdim).sum().backward()
+                assert x.grad is not None and x.grad.dtype == dt
+                assert torch.all(x.grad == 0).item(), (dt, keepdim, x.grad)
+
+            x_nan = torch.tensor([[1.0, float("nan"), 1.0, 1.0]], device="npu", dtype=dt, requires_grad=True)
+            torch.std(x_nan, dim=1, correction=0).sum().backward()
+            assert torch.all(torch.isnan(x_nan.grad)).item(), (dt, x_nan.grad)
