@@ -991,6 +991,12 @@ def _all_reduce(tensor, op=None, group=None, async_op=False):
                 and getattr(_JittorProcessGroup, "_all_reduce_async", None) is _ORIG_PG_ALL_REDUCE_ASYNC
             ))):
         return _collective_result(tensor, async_op, issued=False)
+    if size > 1 and reduce_name == "mean":
+        raw_dtype = getattr(tensor, "dtype", None)
+        if raw_dtype is not None:
+            from jittor._core.dtypes import dtype_name as _dtype_name
+            if _dtype_name(raw_dtype) == "bool":
+                raise RuntimeError("Cannot use ReduceOp.AVG with boolean inputs")
     if (size > 1 and isinstance(tensor, jt.Var)
             and getattr(tensor, "_torch_wrapper_meta", None) is None
             and reduce_name in ("sum", "max", "min", "product")):

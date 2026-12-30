@@ -157,3 +157,37 @@ def test_original_paths(shape, axis, dtype, prod):
     assert _scan_ops().count("cub_cumsum") == before
     assert str(dx.dtype) == dtype
     _check_device(dx, _suffix(np.ones(shape), axis))
+
+
+def test_fresh_process_torch_mode_reverse_scan():
+    # Torch-mode torch.float32 must still satisfy scan.py's float32 guard and
+    # trigger lazy CUB registration on the first differentiable short-row scan.
+    source = """
+from unittest.mock import patch
+
+import jittor as jt
+import numpy as np
+import torch
+from jittor._runtime import backend_libraries, forbid_backend_fallbacks
+
+with jt.flag_scope(use_cuda=1, auto_flush_ops=0), forbid_backend_fallbacks():
+    x = torch.ones((8, 32), dtype=torch.float32, device="cuda", requires_grad=True)
+    lookup = backend_libraries.get_library_ops
+    with patch.object(backend_libraries, "get_library_ops", wraps=lookup) as spy:
+        y = torch.cumsum(x, -1)
+        spy.assert_called_once_with("cub", load=True)
+    dx, = torch.autograd.grad(y.sum(), x)
+    ops = [n.split(",", 1)[1].split("->", 1)[0]
+           for n in jt.dump_all_graphs().nodes_info if n.startswith("Op(")]
+    assert ops.count("cub_cumsum") == 1 and "reindex" not in ops, ops
+    dx.sync()
+    assert dx.location() == "device"
+    np.testing.assert_array_equal(dx.cpu().numpy(), np.tile(np.arange(32, 0, -1), (8, 1)))
+"""
+    child = run_python_child(
+        ["-c", source],
+        env={"JITTOR_TORCH_SHIM": "1"},
+        timeout=300,
+        merge_stderr=True,
+    )
+    assert child.returncode == 0, child.stdout

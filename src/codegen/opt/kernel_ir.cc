@@ -6,6 +6,7 @@
 // ***************************************************************
 #include <algorithm>
 #include "codegen/opt/kernel_ir.h"
+#include "codegen/source_line.h"
 
 namespace jittor {
 
@@ -16,22 +17,8 @@ namespace jittor {
 // below is the caller's construct and reports as USER_CHECK/USER_ERROR. The
 // checks that guard this parser's own containers, the IR node shape, or what a
 // pass may produce stay ASSERT: their input is Jittor's own code.
-static uint source_line_at(const string& src, uint pos) {
-    uint line = 1;
-    for (uint i=0; i<pos && i<src.size(); i++)
-        if (src[i] == '\n') line++;
-    return line;
-}
-
 static uint quoted_literal_end(const string& src, uint pos, uint end) {
-    char quote = src[pos++];
-    while (pos < end) {
-        if (src[pos] == '\\') {
-            pos += 2;
-            continue;
-        }
-        if (src[pos++] == quote) return pos;
-    }
+    if (consume_quoted_literal(src, pos, end)) return pos;
     USER_ERROR << "unterminated C++ quoted literal in JIT source at line"
         << source_line_at(src, pos)
         << "; close the string or character literal";
