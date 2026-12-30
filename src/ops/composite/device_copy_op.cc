@@ -6,6 +6,7 @@
 #include "core/var.h"
 #include "mem/allocator.h"
 #include "ops/composite/device_copy_op.h"
+#include "runtime/graph_capture.h"
 #include "ops/composite/contiguous_op.h"
 #include "ops/op_register.h"
 #include "runtime/device.h"
@@ -185,6 +186,8 @@ void DeviceCopyOp::run() {
     auto target = allocation_device(y->allocator);
     // Ordered backend copies retain the source until the transfer completes
     // and make the destination compute stream wait before consuming it.
+    ScopedCaptureH2DSourceVar capture_h2d_guard(
+        source.backend == BackendId::Cpu ? x : nullptr);
     backend_copy(y->mem_ptr, target, x->mem_ptr, source, x->size, true);
 }
 

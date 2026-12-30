@@ -107,3 +107,84 @@ def test_paired_indices_and_new_axes(acl):
     ]:
         assert tuple(actual.shape) == expected.shape
         np.testing.assert_array_equal(actual.numpy(), expected)
+
+
+def test_acl_multi_index_bool_mask_composite_broadcast_grad_and_int64_bounds(monkeypatch):
+    """Regressions for Astra PR #19092 P1-1, P1-2, P1-3:
+    1) Multiple advanced indices with 1-D bool mask + int index + trailing slice
+       convert the bool mask via nonzero() instead of casting True/False to 1/0.
+    2) Broadcasted advanced indices x[i, j, :] work under Ascend310P composite
+       backward (_grad_index_composite) with nonuniform upstream gradients.
+    3) Mixed int64 index preserves 64-bit coordinates (never truncates 2**32 -> 0)."""
+    import importlib
+    import numpy as np
+    import jittor as jt
+    if not getattr(jt.compiler, "has_acl", False):
+        return
+    gi_mod = importlib.import_module("jittor.backends.acl.kernels.ops.getitem_op")
+    with jt.flag_scope(use_cuda=1, backend_fallback="error"):
+        # P1-1: x[mask, j, :] with mask=[True, True], j=[0, 1]
+        x = jt.arange(24).reshape(2, 3, 4).float32()
+        mask = jt.array(np.array([True, True], dtype=np.bool_))
+        j = jt.array(np.array([0, 1], dtype=np.int32), dtype="int32")
+        y = x[mask, j, :]
+        expected = np.arange(24, dtype=np.float32).reshape(2, 3, 4)[[0, 1], [0, 1], :]
+        np.testing.assert_allclose(y.numpy(), expected)
+
+        # P1-2: Broadcasted i=(2,1), j=(2,) with composite backward forced (Ascend310P path)
+        orig_avail = gi_mod.kernel_available
+        monkeypatch.setattr(
+            gi_mod, "kernel_available",
+            lambda name: False if name == "IndexPutImplAccumulate" else orig_avail(name),
+        )
+        xg = jt.arange(24).reshape(2, 3, 4).float32().start_grad()
+        ii = jt.array(np.array([[0], [1]], dtype=np.int32), dtype="int32")
+        jj = jt.array(np.array([0, 0], dtype=np.int32), dtype="int32")  # repeated coord
+        yg = xg[ii, jj, :]
+        up = jt.arange(1, 17).reshape(2, 2, 4).float32()
+        dx = jt.grad((yg * up).sum(), xg).numpy()
+        exp_dx = np.zeros((2, 3, 4), dtype=np.float32)
+        up_np = up.numpy()
+        np.add.at(exp_dx, (np.array([[0, 0], [1, 1]]), np.array([[0, 0], [0, 0]]), slice(None)), up_np)
+        np.testing.assert_allclose(dx, exp_dx)
+        monkeypatch.undo()
+
+        # P1-3: Mixed int64 index keeps 64-bit dtype (not truncated to int32)
+        fn = gi_mod.GetItemACL()
+        idx64 = jt.array(np.array([1], dtype=np.int64), dtype="int64")
+        expanded = fn.expand_single_tensor_index(x, (0, slice(None), idx64))
+        assert expanded is not None and len(expanded) == 3
+        assert all(str(t.dtype) == "int64" for t in expanded), [str(t.dtype) for t in expanded]
+
+def test_acl_bool_multi_index_implicit_and_explicit_trailing_match_fwd_bwd():
+    """P1: x[mask, j], x[mask, j, :], and x[mask, j, ...] must produce identical values & gradients."""
+    import numpy as np
+    if not getattr(jt.compiler, "has_acl", 0):
+        pytest.skip("ACL required")
+    with jt.runtime.scope(use_cuda=1):
+        base_np = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+        mask_np = np.array([True, True], dtype=bool)
+        j_np = np.array([0, 1], dtype=np.int32)
+        expected = base_np[mask_np, j_np]
+        w_np = np.arange(1, 9, dtype=np.float32).reshape(2, 4)
+        exp_grad = np.zeros_like(base_np)
+        exp_grad[0, 0] = w_np[0]
+        exp_grad[1, 1] = w_np[1]
+
+        for expr in (
+            lambda a, m, j: a[m, j],
+            lambda a, m, j: a[m, j, :],
+            lambda a, m, j: a[m, j, ...],
+        ):
+            a = jt.array(base_np).start_grad()
+            m = jt.array(mask_np)
+            j = jt.array(j_np)
+            out = expr(a, m, j)
+            np.testing.assert_array_equal(out.numpy(), expected)
+            (g,) = jt.grad((out * jt.array(w_np)).sum(), [a])
+            np.testing.assert_allclose(g.numpy(), exp_grad, atol=0.0)
+
+        # P2: Incompatible broadcast shapes raise ValueError (not accidental TypeError on None)
+        x = jt.arange(24, dtype="float32").reshape(2, 3, 4)
+        with pytest.raises((ValueError, IndexError, RuntimeError)):
+            _ = x[jt.array([0, 1], dtype="int32"), jt.array([0, 1, 2], dtype="int32"), :]
