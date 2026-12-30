@@ -72,11 +72,9 @@ VarPtr device_copy(Var* x, int device);
  * silently dropped. A record costs one allocation per basic index and answers
  * for every depth and every basic-index expression.
  *
- * ``base`` is weak on purpose. Owning it would make ``y`` outlive every slice
- * ever taken of it, which changes every lived-Var count in the tree and buys
- * nothing observable: a base no one names can only be read back through this
- * view. ``~VarHolder`` clears the pointer in each of its views instead, and a
- * view whose base is gone assigns locally.
+ * The Python base is weak. A view whose last sibling and base have died
+ * assigns locally. Multiple surviving native aliases across a detach share a
+ * C++ writeback root so even overlapping slices keep observing each other.
  *
  * That is only affordable because a view of a view is *flattened* when it is
  * recorded: ``steps`` runs from a root holder all the way down, so the
@@ -134,6 +132,9 @@ struct VarView {
     // CPython weakref mirroring `base_owner` so cyclic GC weakref callbacks
     // also observe expiry before `tp_clear` drops the strong `base_owner`.
     PyObject* base_owner_weakref = nullptr;
+    // Only set after the original root expires. A newly linked record inherits
+    // the anchor from its sibling. The anchor holds only raw links back to us.
+    std::shared_ptr<VarHolder> writeback_anchor = next ? next->writeback_anchor : nullptr;
     bool ends_in_detach() const {
         return !steps.empty() && steps.back().kind == VarViewStep::Detach;
     }

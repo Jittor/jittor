@@ -138,3 +138,88 @@ def test_detach_does_not_retain_a_python_owner():
     assert not d._is_view()
     d[0] = 4.
     np.testing.assert_array_equal(d.numpy(), [4., 2.])
+
+
+@pytest.mark.parametrize("kind", ["slice", "transpose", "reshape", "nested"])
+def test_no_grad_write_after_pre_detach_view_keeps_the_root_edge(kind):
+    parent = jt.array(np.arange(1., 7., dtype=np.float32))
+    source = parent * 2.
+    old = source + 5.
+    if kind == "slice":
+        alias = source[1:].detach()
+        key = 0
+    elif kind == "transpose":
+        alias = source.reshape(2, 3).transpose(0, 1).detach()
+        key = (1, 0)
+    elif kind == "reshape":
+        alias = source.reshape(3, 2).detach()
+        key = (0, 1)
+    else:
+        alias = source[1:].detach()[0:3].detach()
+        key = 0
+    replacement = jt.array(-7.)
+    version = source._autograd_version()
+    with jt.no_grad():
+        alias[key] = replacement
+    assert source.requires_grad and alias.requires_grad
+    assert source._autograd_version() == alias._autograd_version() == version + 1
+    np.testing.assert_array_equal(source.numpy(), [2., -7., 6., 8., 10., 12.])
+    np.testing.assert_array_equal(old.numpy(), [7., 9., 11., 13., 15., 17.])
+    dx, dr = jt.grad(source.sum() + alias.sum() + 3. * replacement.sum(), [parent, replacement])
+    np.testing.assert_array_equal(dx.numpy(), np.full(6, 2.))
+    np.testing.assert_array_equal(dr.numpy(), 3.)
+
+
+@pytest.mark.parametrize("ready", [False, True], ids=["lazy", "materialized"])
+@pytest.mark.parametrize("partial", [False, True], ids=["whole", "overlapping_slices"])
+def test_detached_siblings_still_write_through_after_root_collection(ready, partial):
+    source = jt.array([1., 2., 3., 4.])
+    if partial:
+        a, b = source[1:].detach(), source[:3].detach()
+    else:
+        a, b = source.detach(), source.detach()
+    if ready:
+        jt.sync([source, a, b], True, False)
+    ref = weakref.ref(source)
+    del source
+    gc.collect()
+    assert ref() is None
+
+    old = b + 10.
+    a[0] = 9.
+    np.testing.assert_array_equal(b.numpy(), [1., 9., 3.] if partial else [9., 2., 3., 4.])
+    np.testing.assert_array_equal(old.numpy(), [11., 12., 13.] if partial else [11., 12., 13., 14.])
+
+    # Reuse a view taken after the root died, then drop its original writer.
+    c = a[:2].detach()
+    del a
+    gc.collect()
+    b[1] = -4.
+    np.testing.assert_array_equal(c.numpy(), [-4., 3.] if partial else [9., -4.])
+    c[1] = 8.
+    np.testing.assert_array_equal(b.numpy(), [1., -4., 8.] if partial else [9., 8., 3., 4.])
+
+
+def test_storage_replacement_leaves_detached_siblings_on_the_old_allocation():
+    source = jt.array([1., 2., 3., 4.])
+    a, b = source[1:].detach(), source[:3].detach()
+    jt.sync([source, a, b], True, False)
+    source._update(jt.array([40., 50., 60., 70.]), logical_write=False)
+    a[0] = -3.
+    np.testing.assert_array_equal(b.numpy(), [1., -3., 3.])
+    np.testing.assert_array_equal(source.numpy(), [40., 50., 60., 70.])
+
+
+def test_copy_to_an_orphaned_logical_view_pins_its_native_root():
+    with jt.flag_scope(transpose_storage_view=0):
+        source = jt.array(np.arange(6, dtype=np.float32).reshape(2, 3)).stop_grad()
+        writer = source.transpose(0, 1).detach().stop_grad()
+        sibling = source.detach().stop_grad()
+        jt.sync([source, writer, sibling], True, False)
+        del source
+        gc.collect()
+        data = np.arange(11, 17, dtype=np.float32).reshape(3, 2)
+        with jt.no_grad():
+            assert writer._copy_view_into(jt.array(data).stop_grad())
+        np.testing.assert_array_equal(writer.numpy(), data)
+        np.testing.assert_array_equal(sibling.numpy(), data.T)
