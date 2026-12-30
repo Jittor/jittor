@@ -10,6 +10,7 @@
 #include "core/common.h"
 #include "core/var.h"
 #include "codegen/opt/tuner/broadcast_tuner.h"
+#include "codegen/opt/tuner/cpu_cache.h"
 #include "codegen/opt/pass_manager.h"
 #include "codegen/opt/pass/loop_var_analyze_pass.h"
 #include "codegen/opt/pass/split_loop_pass.h"
@@ -60,25 +61,7 @@ void BroadcastTuner::run(PassManager* pm, TunerManager* tm) {
     confidence = 20;
     if (number_of_ranges>2) confidence=9;
 
-    int var_size = 0;
-    map<size_t, int> var_map_input;
-    for (uint i=0; i<fo->vars.size(); i++)
-    if (fo->vars[i].type == 0){
-        Var* var = fo->vars[i].var;
-        if (var_map_input.count((size_t)var)) continue;
-        var_map_input[(size_t)var] = 1;
-        var_size += var->dsize();
-    }
-
-    int st = -1;
-    if (var_size==0) var_size=1;
-    for (int i = l1_cache_size/var_size; i; st++, i>>=1);
-
-    add_candidate("split1", 1<<st);
-    add_candidate("order0", 0);
-    add_candidate("order1", 1);
-    for (int i=2; i<=number_of_ranges; i++)
-        add_candidate("order"+S(i), 0);
+    add_cpu_cache_candidates(*this, *fo, number_of_ranges, CacheTraffic::Inputs);
     // No "use_movnt" candidate: UseMovntPass is gone. A non-temporal output
     // store is worth having -- a hand-vectorized _mm256_stream_ps loop reaches
     // 25.3 GB/s against 15.0 GB/s for an ordinary store on this hardware --

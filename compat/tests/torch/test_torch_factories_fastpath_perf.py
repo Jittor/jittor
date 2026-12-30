@@ -352,7 +352,7 @@ def test_empty_out_does_not_allocate_temporary_buffer(device, monkeypatch):
 @pytest.mark.parametrize("in_no_grad", [False, True])
 def test_fast_path_leaf_reactivation_accumulates_grad(factory, device, in_no_grad):
     if device == "meta":
-        pytest.skip("backward does not execute on meta tensors")
+        pytest.skip("harness-limited: meta tensors have no gradient values to compare with NumPy")
     ctx = torch.no_grad() if in_no_grad else contextlib.nullcontext()
     with ctx:
         x = _make(factory, (2, 3), device=device, dtype=torch.float32)

@@ -977,6 +977,49 @@ class TestStepCapture(unittest.TestCase):
                 jt.core._reset_tensor_placement(token)
 
 
+    def test_warmup_exception_resets_seen_before_capture(self):
+        # A transient failure during the first warmup call must not mark the
+        # signature as warmed up; otherwise the next call skips warmup and
+        # captures lazily-initialized state as a frozen leaf.
+        def make_step():
+            state = {"m": None, "first": True}
+
+            def step(x):
+                if state["first"]:
+                    state["first"] = False
+                    raise RuntimeError("transient first-call failure")
+                if state["m"] is None:
+                    state["m"] = jt.zeros_like(x)
+                state["m"].update(state["m"] * 0.5 + x * 2.0)
+                return state["m"] + 1.0
+
+            return state, step
+
+        xs = [jt.array(np.array([float(i + j) for j in range(4)], dtype="float32"))
+              for i in range(5)]
+
+        ref_state, ref_step = make_step()
+        ref_outs = []
+        for x in xs:
+            try:
+                ref_outs.append(ref_step(x).numpy().tolist())
+            except RuntimeError:
+                ref_outs.append(None)
+
+        cap_state, cap_step = make_step()
+        captured = jt.capture_step(cap_step, record=False)
+        cap_outs = []
+        for x in xs:
+            try:
+                cap_outs.append(captured(x).numpy().tolist())
+            except RuntimeError:
+                cap_outs.append(None)
+
+        self.assertEqual(cap_outs, ref_outs)
+        np.testing.assert_allclose(cap_state["m"].numpy(), ref_state["m"].numpy(), rtol=1e-5, atol=1e-5)
+        self.assertEqual(captured.stats["captured"], 1)
+        self.assertEqual(captured.stats["replayed"], 2)
+
 @unittest.skipIf(not _test_capability.check_accelerator("cuda", backend=jt).enabled,
                  "no usable CUDA in this build")
 @_test_preserve_policy(jt, "keep_graph", "auto_graph_replay", "auto_flush_ops",
@@ -1338,6 +1381,18 @@ class TestStepCaptureCuda(TestStepCapture):
         cap = self._check(eager, captured, _feeds(10))
         self.assertIsNone(cap._graph_refused)
         self.assertGreater(cap.stats["graph"], 0)
+
+    def test_batched_write_back_waits_for_the_next_step(self):
+        # Two independently updated parameters exercise the batched write.
+        # Capture must commit once even when every new op is flushed.
+        with jt.flag_scope(auto_flush_ops=1, auto_flush_bytes=0):
+            eager, captured = self._twins()
+            feeds = _feeds()
+            cap = self._check(eager, captured, feeds)
+            self.assertIsNone(cap.refused)
+            self.assertEqual(cap.stats["captured"], 1)
+            self.assertEqual(cap.stats["replayed"], len(feeds) - 2)
+            self.assertEqual(jt.flags.auto_flush_ops, 1)
 
     def test_capturing_runs_the_step_once(self):
         # CUDA launches what is pending every `auto_flush_ops` operators. In a

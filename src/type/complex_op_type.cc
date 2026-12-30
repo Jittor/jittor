@@ -37,6 +37,8 @@ struct ComplexOpType : OpByType {
                 // backward.
                 if (args[1] == "bool")
                     return format("((($2).real != 0) || (($2).imag != 0))", args);
+                if (args[1] == "uint8")
+                    return format("((uint8)(int64)(jittor::jt_creal($2)))", args);
                 return format("(($1)(jittor::jt_creal($2)))", args);
             }
             if (args[3] == "complex64" && args[1] == "complex128")

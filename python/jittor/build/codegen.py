@@ -1,12 +1,5 @@
 """Native binding and operator source generation."""
-import re
-
-# The Var* members of an op struct. Their names and byte offsets enter the op
-# registry, so a declaration this parser cannot read must fail during the build
-# instead of leaving the relayed member pointing at an old value.
-_VAR_MEMBER_DECL = re.compile(r"^[ \t]*Var[ \t]*\*(?P<names>[^;=(){}]*);", re.M)
-# Also recognize noncanonical spellings to report them explicitly.
-_VAR_MEMBER_LOOSE = re.compile(r"^[ \t]*(?:const[ \t]+)?(?:\w+::)*Var[ \t]*\*", re.M)
+from jittor_utils.cxx_source import parse_var_members, strip_cxx_comments
 
 
 def gen_jit_tests():
@@ -62,39 +55,6 @@ def gen_jit_tests():
         f.write(jit_src)
 
 
-def strip_cxx_comments(src):
-    """Remove /* */ and // comments, so a scanner reads only live code.
-
-    ``gen_jit_flags`` regexes DEFINE_FLAG out of the sources. Without this,
-    a *commented-out* definition is indistinguishable from a real one: 27
-    lines of commented-out flags in src/utils/flags.cc gave twelve flags a
-    second definition, and which default and doc string reached ``jt.flags``
-    depended on the order glob happened to return the files in.
-    """
-    out = []
-    i = 0
-    n = len(src)
-    while i < n:
-        c = src[i]
-        if c == '"' or c == "'":
-            j = i + 1
-            while j < n and src[j] != c:
-                j += 2 if src[j] == '\\' else 1
-            out.append(src[i:min(j+1, n)])
-            i = j + 1
-        elif src.startswith("//", i):
-            j = src.find("\n", i)
-            i = n if j < 0 else j
-        elif src.startswith("/*", i):
-            j = src.find("*/", i+2)
-            i = n if j < 0 else j + 2
-            out.append(" ")
-        else:
-            out.append(c)
-            i += 1
-    return "".join(out)
-
-
 def gen_jit_flags():
     from . import compiler as _compiler_state
     all_src = _compiler_state.glob.glob(_compiler_state.core_root(_compiler_state.jittor_path)+"/**/*.cc", recursive=True)
@@ -109,7 +69,7 @@ def gen_jit_flags():
             continue
         with open(src_name, 'rb') as f:
             src = f.read().decode("utf8")
-        defs = re_def.findall(_compiler_state.strip_cxx_comments(src))
+        defs = re_def.findall(strip_cxx_comments(src))
         for runtime, _, args in defs:
             args = args.split(",")
             type = args[0].strip()
@@ -193,33 +153,6 @@ def gen_jit_flags():
     _compiler_state.LOG.vvvv(jit_src)
     with open(_compiler_state.os.path.join(_compiler_state.cache_path, "gen", "jit_flags.h"), 'w', encoding='utf8') as f:
         f.write(jit_src)
-
-
-def parse_var_members(src, header="<src>"):
-    """Names of the Var* members declared in an op header, in declaration order."""
-    from . import compiler as _compiler_state
-    def statement(start):
-        end = src.find(";", start)
-        return src[start:end + 1 if end != -1 else len(src)].strip()
-
-    strict_starts = {m.start() for m in _VAR_MEMBER_DECL.finditer(src)}
-    unparsed = [
-        statement(m.start())
-        for m in _VAR_MEMBER_LOOSE.finditer(src)
-        if m.start() not in strict_starts and "(" not in statement(m.start())
-    ]
-    assert not unparsed, (
-        f"{header}: Var member declaration(s) this build step cannot read: "
-        f"{unparsed}. Write them as `Var* name;` or `Var* a, * b;` -- a member "
-        f"it cannot read is left out of the op registry, and relaying then "
-        f"leaves that member pointing at whatever it pointed at last, silently.")
-    names = []
-    for m in _compiler_state._VAR_MEMBER_DECL.finditer(src):
-        text = m.group("names")
-        for c in "*,":
-            text = text.replace(c, " ")
-        names.extend(text.split())
-    return names
 
 
 def gen_jit_op_maker(op_headers, export=False, extra_flags="", backend=None):
@@ -499,7 +432,7 @@ def gen_jit_op_maker(op_headers, export=False, extra_flags="", backend=None):
             name = 'make_'+func_name+'_'*i
             constructors.append(f"op_constructor_entry(&{name})")
         constructors = ",".join(constructors)
-        var_member = _compiler_state.parse_var_members(src, header)
+        var_member = parse_var_members(src, header, owner=name2)
         _compiler_state.LOG.vv("var_member "+str(var_member))
         var_member_src = [ f"VAR_MEMBER_NAME_AND_OFFSET({name}, {name2})" for name in var_member ]
         var_member_src = ",".join(var_member_src)

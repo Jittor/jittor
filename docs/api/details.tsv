@@ -1922,6 +1922,11 @@ torch.cuda.BFloat16Tensor	@return	返回 bfloat16 类型的 CUDA 张量。传入
 torch.cuda.BoolTensor	@return	返回 bool 类型的 CUDA 张量。传入一组整数维度时创建全零张量，无参时形状为 (0,)。	Returns a CUDA tensor of dtype bool. Integer dimensions create a zero-filled tensor. With no arguments the shape is (0,).
 torch.cuda.ByteTensor	@return	返回 uint8 类型的 CUDA 张量。传入一组整数维度时创建全零张量，无参时形状为 (0,)。	Returns a CUDA tensor of dtype uint8. Integer dimensions create a zero-filled tensor. With no arguments the shape is (0,).
 torch.cuda.CUDAGraph	@return	返回供类型标注使用的占位对象，当前没有图捕获或回放方法。	Returns a placeholder for type annotations. This object provides no graph capture or replay methods.
+torch.cuda.graph	cuda_graph	用于捕获的图对象。	Graph object intended for capture.
+torch.cuda.graph	pool	可选的内存池句柄。	Optional memory pool handle.
+torch.cuda.graph	stream	用于捕获的可选流。	Optional capture stream.
+torch.cuda.graph	capture_error_mode	请求的捕获错误处理模式，默认为 global。	Requested capture error mode. Defaults to global.
+torch.cuda.graph	@return	构造上下文时抛出 NotImplementedError。不会进入 with 语句体。	Construction raises NotImplementedError before the body of the with statement can run.
 torch.cuda.CUDAPluggableAllocator	@return	当前构造时直接抛出 NotImplementedError，不会加载共享库。	Construction currently raises NotImplementedError before loading the shared library.
 torch.cuda.CUDAPluggableAllocator	alloc_fn_name	分配函数的导出符号名。	Exported allocation function name.
 torch.cuda.CUDAPluggableAllocator	free_fn_name	释放函数的导出符号名。	Exported deallocation function name.
@@ -1972,7 +1977,7 @@ torch.cuda.manual_seed_all	@return	用同一个种子重置所有可见设备的
 torch.cuda.max_memory_allocated	@return	返回已分配内存的峰值字节数，取原生内存池峰值和兼容层采样峰值中的较大值。	Returns peak allocated bytes, taking the larger of the native pool peak and the sampled peak.
 torch.cuda.max_memory_allocated torch.cuda.max_memory_cached torch.cuda.max_memory_reserved torch.cuda.memory_allocated torch.cuda.memory_cached torch.cuda.memory_reserved torch.cuda.memory_stats torch.cuda.memory_summary torch.cuda.reset_accumulated_memory_stats torch.cuda.reset_max_memory_allocated torch.cuda.reset_peak_memory_stats	device	内存池所在设备，默认取当前设备。指定 CPU 或未启用 use_cuda 时查询主机内存池。	Device owning the pool, defaulting to the current device. CPU or disabled use_cuda selects the host pools.
 torch.cuda.max_memory_cached torch.cuda.max_memory_reserved	@return	返回设备内存池保留字节数的峰值，包含空闲缓存。查询主机内存池时返回当前保留量。	Returns peak bytes reserved by device pools, including idle cache. For host pools this reports current reserved bytes.
-torch.cuda.mem_get_info	@return	返回 (空闲字节数, 总字节数)。无法查询运行时时以总量减去 Jittor 保留量估算空闲值，可能高估可用空间。	Returns (free bytes, total bytes). When the runtime query is unavailable, free memory is estimated by subtracting Jittor reservations from total memory and may be overstated.
+torch.cuda.mem_get_info	@return	返回指定设备的 (空闲字节数, 总字节数)。每次调用都向后端驱动查询，查询失败时抛出 RuntimeError。	Returns (free bytes, total bytes) for the requested device. Each call queries the backend driver and raises RuntimeError if the query fails.
 torch.cuda.memory_allocated	@return	返回当前正在使用的内存字节数，空闲缓存不计入该值。	Returns bytes currently in use, excluding idle cached storage.
 torch.cuda.memory_cached torch.cuda.memory_reserved	@return	返回内存池当前持有的总字节数，包括正在使用及保留待复用的内存。	Returns bytes currently held by the pools, including live storage and memory retained for reuse.
 torch.cuda.memory_snapshot	@return	返回内存快照中的分段列表，每段包含分配块信息。	Returns the list of segments from the memory snapshot, including block information for each segment.
@@ -1991,8 +1996,8 @@ torch.cuda.set_rng_state	state	由同一 Jittor 后端的 get_rng_state 保存�
 torch.cuda.set_rng_state_all	@return	按设备顺序恢复生成器，返回 None。空序列不改变状态。	Restores generators in device order and returns None. An empty sequence leaves the states unchanged.
 torch.cuda.set_rng_state_all	states	按设备序号排列的 CPU uint8 状态张量序列，通常由 get_rng_state_all 返回。	Sequence of CPU uint8 state tensors ordered by device ordinal, typically from get_rng_state_all.
 torch.cuda.set_stream	@return	将指定流设为该线程的当前流，必要时切换到流所属设备，返回 None。	Selects this thread’s current stream, switching to its device if needed, and returns None.
-torch.cuda.set_stream torch.cuda.stream	stream	目标 torch.cuda.Stream 对象，None 表示不切换。	Target torch.cuda.Stream object. None leaves the stream unchanged.
-torch.cuda.stream	@return	返回上下文管理器，在作用域内选择指定流，退出时恢复原设备和相关设备的流。	Returns a context manager selecting a stream for the scope and restoring the previous device and affected streams on exit.
+torch.cuda.set_stream torch.cuda.stream torch.cuda.StreamContext	stream	目标 torch.cuda.Stream 对象，None 表示不切换。	Target torch.cuda.Stream object. None leaves the stream unchanged.
+torch.cuda.stream torch.cuda.StreamContext	@return	返回上下文管理器，在作用域内选择指定流，退出时恢复原设备和相关设备的流。	Returns a context manager selecting a stream for the scope and restoring the previous device and affected streams on exit.
 torch.cuda.synchronize	@return	等待本次运行涉及的所有设备完成计算并返回 None。传入设备只用于校验，不会缩小等待范围。	Waits for all devices used by this run and returns None. The device argument is validated without narrowing the wait.
 torch.cummax torch.cummin	@note	传入张量 x，可用 dim 指定累积轴，默认取最后一轴。	Pass a tensor x and optionally dim to select the scan axis, which defaults to the last axis.
 torch.deg2rad	@note	传入一个以度为单位的角度张量。	Pass a single tensor of angles in degrees.
@@ -4392,9 +4397,9 @@ torch.get_autocast_gpu_dtype	@note	已弃用。请改用 torch.get_autocast_dtyp
 torch.get_default_device	@return	返回表示默认设备的设备对象。若记录的默认设备为 CPU，或 CUDA 未启用，则返回 CPU。否则返回带当前设备索引的 CUDA 设备。	Returns a device object for the default device. Returns CPU if the recorded default is CPU or CUDA is disabled. Otherwise returns a CUDA device with the current device index.
 torch.get_default_device	@note	仅启用 CUDA 不会改变 CPU 默认设备。若读取当前设备索引时发生可处理的异常，或索引为负数，则使用 CUDA 索引 0。	Enabling CUDA alone does not change a CPU default. The CUDA index falls back to 0 if reading the current index raises a handled exception or yields a negative index.
 torch.get_default_dtype	@return	返回兼容层当前记录的默认浮点数据类型。	Returns the default floating-point dtype currently stored by the compatibility layer.
-torch.get_device_module	device	可选的设备对象或设备字符串。默认为 None，此时使用 get_default_device 的结果。设备索引不影响模块选择。	Optional device object or device string. Defaults to None, which uses the result of get_default_device. The device index does not affect module selection.
+torch.get_device_module	device	可选的设备对象或设备字符串。默认为 None，此时优先选择当前可用的加速器模块（支持 NPU/ACL 时优先返回 NPU 模块，否则在可用时返回 CUDA 模块，无可用加速器时回退至 CPU 模块），与 get_default_device 无关。设备索引不影响模块选择。	Optional device object or device string. Defaults to None, which selects an available accelerator module (preferring NPU/ACL when available, then CUDA, falling back to CPU otherwise) independent of get_default_device. The device index does not affect module selection.
 torch.get_device_module	@return	返回对应的 Jittor 设备模块。cuda 和 gpu 对应 CUDA 模块，cpu 对应 CPU 模块，npu 仅在存在 NPU 模块时受支持。不支持的设备类型会引发 NotImplementedError。	Returns the corresponding Jittor device module. The cuda and gpu types select the CUDA module, cpu selects the CPU module, and npu is supported only if an NPU module exists. Unsupported types raise NotImplementedError.
-torch.get_device_module	@note	省略设备时，启用 CUDA 并不意味着一定返回 CUDA 模块。	When the device is omitted, enabling CUDA does not necessarily select the CUDA module.
+torch.get_device_module	@note	省略设备时按当前可用加速器选择模块，不受默认工厂设备影响；传入显式设备参数可覆盖该选择。	When the device is omitted, module selection follows available accelerators rather than the default factory device; pass an explicit device argument to override.
 torch.get_num_interop_threads	@return	返回操作系统报告的 CPU 数量，类型为整数。若未获得有效计数，则返回 1。	Returns the operating system's reported CPU count as an integer, or 1 if no usable count is available.
 torch.get_num_interop_threads	@note	该值不反映算子间实际使用的线程数。	This does not report how many threads are actually used for inter-op execution.
 torch.get_num_threads	@return	返回算子内线程数的整数值。优先使用显式设置，其次使用 OMP_NUM_THREADS 中有效的正整数。两者均未提供时，若系统支持查询 CPU 亲和性，则使用亲和性掩码中的 CPU 数量，否则使用系统报告的 CPU 数量。计数为空或不可用时返回 1。	Returns the intra-op thread count as an integer. An explicit setting takes precedence, followed by a valid positive integer in OMP_NUM_THREADS. Otherwise it uses the number of CPUs in the process affinity mask if the platform exposes that query, or the reported CPU count if it does not. An empty or unavailable count falls back to 1.
