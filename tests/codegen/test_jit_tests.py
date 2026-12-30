@@ -119,8 +119,7 @@ class TestJitTests(unittest.TestCase):
 
     installed_test_names = ()
 
-    def test_fallback_probe_obeys_caller_policy(self):
-        name = "backend_fallback_checks_current_policy"
+    def _run_fallback_policy_probe(self, name):
         policy = jt.introspection.policy.runtime.backend_fallback
         self.assertIn(policy, ("error", "warn", "allow"))
         before = jt.core.backend_fallback_count()
@@ -157,7 +156,9 @@ class TestJitTests(unittest.TestCase):
 
 def _make_test(name):
     def generated_test(self):
-        if name in CRASHING_TESTS:
+        if name == "backend_fallback_checks_current_policy":
+            self._run_fallback_policy_probe(name)
+        elif name in CRASHING_TESTS:
             _run_crashing_test(self, name, CRASHING_TESTS[name])
         else:
             _run_test(name)

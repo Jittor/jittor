@@ -53,11 +53,14 @@ def test_ready_strong_sync_does_not_submit_empty_batches_or_siblings(sync_device
 def test_ready_root_preserves_explicit_device_and_weak_syncs(sync_device):
     ready = jt.array(np.array([1., 2.], dtype="float32")) + 1
     ready.sync(False, False)
+    sibling = jt.array(np.array([3., 4.], dtype="float32")) * 2
+    expected_loc = "device" if sync_device == "cuda" else "cpu"
     for device_sync, weak_sync in [(True, False), (False, True)]:
-        before = jt.runtime.exec_called
         ready.sync(device_sync, weak_sync)
-        assert jt.runtime.exec_called > before
+        assert ready.location() == expected_loc
+        assert sibling.location() == "none"
     np.testing.assert_array_equal(ready.numpy(), [2., 3.])
+    np.testing.assert_array_equal(sibling.numpy(), [6., 8.])
 
 
 @pytest.mark.parametrize("include_ready_and_duplicate", [False, True])

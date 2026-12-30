@@ -371,6 +371,7 @@ class DomainRouting(unittest.TestCase):
 
         class Var:
             requires_grad = True
+            is_finished = False
             ndim = 2
             shape = [2, 2]
             dtype = SimpleNamespace(is_float=lambda: False, is_complex=lambda: False)

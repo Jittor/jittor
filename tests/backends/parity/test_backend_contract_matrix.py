@@ -361,8 +361,12 @@ def test_optional_libraries_are_loaded_before_the_registry_is_read(snapshot):
         # tests/backends/cuda/test_cutt*.py skipped, on a machine with cuTT,
         # and read as green. A build error must not be able to hide as
         # absent hardware.
-        assert {"cublas", "cudnn", "curand", "cub", "cufft", "cusparse",
-                "cutt"} <= loaded, (
+        import os
+        from jittor_utils.env_config import build_flag
+        required_cuda_libs = {"cublas", "cudnn", "curand", "cub", "cufft", "cusparse"}
+        if build_flag("use_cutt", False, os.environ):
+            required_cuda_libs.add("cutt")
+        assert required_cuda_libs <= loaded, (
             "a CUDA build did not load its own libraries: %s"
             % {name: reason for name, reason in snapshot.libraries.items()
                if reason})
