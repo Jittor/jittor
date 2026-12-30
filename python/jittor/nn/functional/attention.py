@@ -184,7 +184,21 @@ def causal_mask_rewrite(query, key, attn_mask, is_causal):
         return False
     from jittor._runtime import graph_replay, step_capture
     if bool(graph_replay._TRACING[0]):
-        return False
+        terms = graph_replay._current_trace_mask_terms()
+        if terms is None:
+            return False
+        q_len, k_len, batch = int(query.shape[-2]), int(key.shape[-2]), int(query.shape[0])
+        ver = tuple(attn_mask._host_cache_version())
+        cache_key = ("causal", ver, q_len, k_len, batch) if ver else None
+        if cache_key is not None:
+            cached = terms.get(cache_key)
+            if cached is not None:
+                return cached
+        verdict = _exactly_causal_traced(
+            attn_mask, q_len, k_len, batch, pure_const=True)
+        if cache_key is not None:
+            terms[cache_key] = verdict
+        return verdict
     if step_capture.tracing():
         cap = step_capture._ACTIVE
         if cap is None:
@@ -306,9 +320,22 @@ def padded_causal_mask_rewrite(query, key, attn_mask, is_causal, value=None):
     if jt.core.graph_capture_active():
         return False
     from jittor._runtime import graph_replay, step_capture
-    if bool(graph_replay._TRACING[0]):
-        return False
     batch = int(query.shape[0])
+    if bool(graph_replay._TRACING[0]):
+        terms = graph_replay._current_trace_mask_terms()
+        if terms is None:
+            return False
+        ver = tuple(attn_mask._host_cache_version())
+        cache_key = ("padded_causal", ver, q_len, k_len, batch) if ver else None
+        if cache_key is not None:
+            cached = terms.get(cache_key)
+            if cached is not None:
+                return cached
+        verdict = _exactly_padded_causal_traced(
+            attn_mask, q_len, k_len, batch, pure_const=True)
+        if cache_key is not None:
+            terms[cache_key] = verdict
+        return verdict
     if step_capture.tracing():
         cap = step_capture._ACTIVE
         if cap is None:

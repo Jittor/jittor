@@ -504,11 +504,19 @@ _orig_no_grad = jt.no_grad
 _orig_enable_grad = jt.enable_grad
 
 
+_NO_GRAD_SINGLETON = _GradDecoratorCtx(_orig_no_grad, None, _no_grad_target=1)
+_ENABLE_GRAD_SINGLETON = _GradDecoratorCtx(_orig_enable_grad, None, _no_grad_target=0)
+
+
 def no_grad(func=None):
+    if func is None:
+        return _NO_GRAD_SINGLETON
     return _GradDecoratorCtx(_orig_no_grad, func, _no_grad_target=1)
 
 
 def enable_grad(func=None):
+    if func is None:
+        return _ENABLE_GRAD_SINGLETON
     return _GradDecoratorCtx(_orig_enable_grad, func, _no_grad_target=0)
 
 
