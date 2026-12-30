@@ -4,11 +4,13 @@ through a call-time import of that module: ``optimizer_api`` imports this one,
 and an import at module level here would put both on an import-time cycle.
 """
 from contextlib import nullcontext
+from functools import partial
 import jittor as jt
 from types import GetSetDescriptorType
 from jittor.optim.algorithms.adam import adam_update, _cuda_adam_updates, _supports_cuda_adam
 from jittor.optim.base import _effective_device, _update_preserve_dtype
 from jittor._runtime import dispatch as _dispatch
+from jittor.optim.algorithms.adam import apply_adam_update
 from .context import get_install_context
 from . import tensor_object_state as _tensor_object_state
 from .installers.tensor.method_api import (
@@ -280,8 +282,6 @@ def _adam_metadata_batch(group, grads, steps, advance=False):
         group, grads, steps,
         (jt.core.Var, frontend.Tensor, frontend.nn.Parameter),
         _ADAM_METADATA_PROTOCOL, advance)
-
-_update_in_target_dtype = _update_preserve_dtype
 
 def _cuda_adamw_fe_false(pg, grads, steps, lr, b0, b1, wd, eps, group_decoupled=True):
     from jittor.backends.cuda.kernels.optim import fused_adamw_cuda as _f
@@ -638,8 +638,9 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
             continue
         scalar_adamw = (group_decoupled and fused is not True
                         and (foreach is False or (foreach is None and fused is False)))
-        single = (len(pg["params"]) == 1 and not step_capture.active()
-                  and not step_capture.tracing())
+        single = len(pg["params"]) == 1 and not step_capture.active() and not step_capture.tracing()
+        write_variance = (_api._write_adamw_variance if group_decoupled and fused is not True
+                          and foreach is not True else None)
         with nullcontext() if single else _optimizer_write_scope():
             for i, (p, g, v, m) in enumerate(zip(
                     pg["params"], grads, pg["values"], pg["m"])):
@@ -655,16 +656,19 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                     _ordered_adamw_update(p, g, m, v, param_steps, i, lr, b0, b1, weight_decay, eps, maximize)
                     continue
                 param_steps[i] = int(param_steps[i]) + 1
-                _api._update_in_target_dtype(p, adam_update(
-                    p, -g if pg.get("maximize", False) else g, v, m,
-                    lr=lr, eps=eps, weight_decay=weight_decay,
-                    betas=(b0, b1), step=param_steps[i],
-                    decoupled_weight_decay=group_decoupled,
-                    torch_math=True, scalar_adamw=scalar_adamw,
-                    variance_writer=(_api._write_adamw_variance
-                                     if group_decoupled and fused is not True
-                                     and foreach is not True else None),
-                ), count_decay)
+                grad = -g if pg.get("maximize", False) else g
+                if (_api._jittor_dtype_name(p.dtype) == "bfloat16" and all(
+                        _class_descriptor(type(t), "_optimizer_update") is _ORIG_OPTIMIZER_UPDATE for t in (p, v, m))):
+                    apply_adam_update(p, grad, v, m, lr=lr, eps=eps, weight_decay=weight_decay, betas=(b0, b1),
+                                      step=param_steps[i], torch_math=True, scalar_adamw=scalar_adamw,
+                                      decoupled_weight_decay=group_decoupled, variance_writer=write_variance,
+                                      parameter_writer=partial(_api._update_in_target_dtype, count_decay=count_decay))
+                else:
+                    _api._update_in_target_dtype(p, adam_update(
+                        p, grad, v, m, lr=lr, eps=eps, weight_decay=weight_decay,
+                        betas=(b0, b1), step=param_steps[i], decoupled_weight_decay=group_decoupled,
+                        torch_math=True, scalar_adamw=scalar_adamw, variance_writer=write_variance,
+                    ), count_decay)
                 try:
                     if was_trainable and p.is_stop_grad():
                         p.start_grad()

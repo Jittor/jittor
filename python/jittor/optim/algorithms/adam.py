@@ -438,6 +438,45 @@ _cuda_adam_updates.pack_live_adam_hyperparameters = _adam_scalars
 register_kernel("optim.adam_fused", "cuda", _cuda_adam_updates, supports=_supports_cuda_adam)
 
 
+def _try_acl_adam_update(*args, **options):
+    from jittor.backends.acl.kernels.ops.adam_update import try_tiled_adam_update
+    return try_tiled_adam_update(*args, **options)
+
+
+register_kernel("optim.adam_update_", "acl", _try_acl_adam_update, dtypes=("bfloat16",))
+
+
+def apply_adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
+                      betas, step, decoupled_weight_decay=False, torch_math=False,
+                      variance_writer=None, parameter_writer=None, scalar_adamw=False):
+    """Apply one step, retrying the full expression only on an explicit decline."""
+    write_param = parameter_writer or _update_preserve_dtype
+    if torch_math:
+        kernel = select_kernel("optim.adam_update_", param, grad, value, momentum)
+        if kernel is not None:
+            applied = kernel(
+                param, grad, value, momentum, lr=lr, eps=eps, weight_decay=weight_decay,
+                betas=betas, step=step, decoupled_weight_decay=decoupled_weight_decay,
+                torch_math=True, variance_writer=variance_writer,
+                parameter_writer=write_param)
+            if applied is True:
+                return
+            if applied is not False:
+                raise TypeError("an in-place Adam kernel must return True or False")
+
+    updated = adam_update(
+        param, grad, value, momentum, lr=lr, eps=eps, weight_decay=weight_decay,
+        betas=betas, step=step, decoupled_weight_decay=decoupled_weight_decay,
+        torch_math=torch_math, scalar_adamw=scalar_adamw, variance_writer=variance_writer)
+    write_param(param, updated)
+
+
+def _torch_bias_correction(value, correction):
+    # Form BF16 scalars through FP32 to avoid narrowing in the constructor.
+    dtype = "float32" if dtype_name(value.dtype) == "bfloat16" else value.dtype
+    return jt.array(correction, dtype=dtype).cast(value.dtype).stop_grad()
+
+
 def _dense_cpu_moments(grad, value, momentum, b0, b1, variance_writer=None):
     """Fuse the FP32 moment passes for large contiguous CPU vectors."""
     if (len(grad.shape) != 1 or grad.numel() < 262144
@@ -549,9 +588,7 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
                 return _fused_adamw_cuda.scalar_addcdiv(param, momentum, value, inv_correction, eps, scale)
             denom = jt.sqrt(v_for_sqrt) * inv_correction + eps
         else:
-            scalar = (jt.array(correction, dtype="float32" if dtype_name(v_for_sqrt.dtype) == "bfloat16"
-                               else v_for_sqrt.dtype).cast(v_for_sqrt.dtype).stop_grad()
-                      if torch_math else correction)
+            scalar = _torch_bias_correction(v_for_sqrt, correction) if torch_math else correction
             denom = jt.sqrt(v_for_sqrt) / scalar + eps
         if backend == "cuda" and dtype_name(param.dtype) == "float16":
             # CUDA addcdiv computes the scaled quotient in opmath precision.
