@@ -1050,6 +1050,8 @@ def _interpolate_2d_scale_factor(input, scale_factor, mode, align_corners,
     if out_h <= 0 or out_w <= 0:
         raise RuntimeError(f"Output size ({out_h}, {out_w}) must be positive")
     exact_size = (h * sf_h == float(out_h) and w * sf_w == float(out_w))
+    if mode in ("bilinear", "bicubic") and out_h == h and out_w == w:
+        return input.clone()
     if align_corners or recompute_scale_factor or exact_size:
         return _jt_interpolate(input, size=(out_h, out_w), scale_factor=None,
                                mode=mode, align_corners=align_corners)
@@ -1058,8 +1060,8 @@ def _interpolate_2d_scale_factor(input, scale_factor, mode, align_corners,
     in_dtype = _jittor_dtype_name(input.dtype)
     if in_dtype == "float64":
         hid, wid = hid.float64(), wid.float64()
-    scale_h = 1.0 if (mode in ("nearest", "bilinear") and out_h == h) else (1.0 / sf_h)
-    scale_w = 1.0 if (mode in ("nearest", "bilinear") and out_w == w) else (1.0 / sf_w)
+    scale_h = 1.0 if (mode == "nearest" and out_h == h) else (1.0 / sf_h)
+    scale_w = 1.0 if (mode == "nearest" and out_w == w) else (1.0 / sf_w)
     if mode == "nearest":
         x = jt.floor(hid * scale_h).clamp(0, h - 1)
         y = jt.floor(wid * scale_w).clamp(0, w - 1)
@@ -1073,6 +1075,91 @@ def _interpolate_2d_scale_factor(input, scale_factor, mode, align_corners,
     if mode in ("bilinear", "bicubic") and _jittor_dtype_name(res.dtype) != in_dtype:
         res = res.cast(input.dtype)
     return res
+
+
+def _trilinear_interpolate_3d(input, size, scale_factor, align_corners, recompute_scale_factor):
+    if input.ndim != 5:
+        raise NotImplementedError(
+            f"Got {input.ndim}D input, but trilinear mode needs 5D input"
+        )
+    if not input.is_floating_point():
+        raise RuntimeError("trilinear interpolation requires floating-point input")
+    if (size is None) == (scale_factor is None):
+        raise ValueError("either size or scale_factor should be defined")
+    in_spatial = tuple(int(d) for d in input.shape[2:])
+    if size is not None:
+        if isinstance(size, (tuple, list)):
+            if len(size) != 3:
+                raise ValueError(
+                    f"Input and output must have the same number of spatial dimensions, "
+                    f"but got input with spatial dimensions of {list(in_spatial)} "
+                    f"and output size of {list(size)}."
+                )
+            targets = tuple(operator.index(s) for s in size)
+        else:
+            targets = (operator.index(size),) * 3
+        factors = (None, None, None)
+    else:
+        if isinstance(scale_factor, (tuple, list)):
+            if len(scale_factor) != 3:
+                raise ValueError("trilinear scale_factor must have three spatial factors")
+            raw_factors = scale_factor
+        else:
+            raw_factors = (scale_factor,) * 3
+        factors = []
+        targets = []
+        for length, sf in zip(in_spatial, raw_factors):
+            f = float(sf)
+            if not math.isfinite(f) or f <= 0:
+                raise ValueError("scale_factor must be finite and positive")
+            factors.append(f)
+            targets.append(math.floor(length * f))
+        factors = tuple(factors)
+        targets = tuple(targets)
+
+    if any(d <= 0 for d in in_spatial):
+        raise RuntimeError(
+            f"Input and output sizes should be greater than 0, but got input spatial {in_spatial}"
+        )
+    if any(t < 0 for t in targets):
+        raise RuntimeError(f"Output sizes must be non-negative, got {targets}")
+    if any(t == 0 for t in targets):
+        out_shape = tuple(int(d) for d in input.shape[:2]) + targets
+        empty = jt.zeros(out_shape, dtype=input.dtype)
+        if input.requires_grad:
+            empty = empty + (input.sum() * 0).cast(input.dtype)
+        return empty
+    if targets == in_spatial:
+        return input.clone()
+
+    in_dtype = _jittor_dtype_name(input.dtype)
+    compute_dtype = "float64" if in_dtype == "float64" else "float32"
+    result = input.cast(compute_dtype) if in_dtype != compute_dtype else input
+    for axis, length, target, factor in zip((2, 3, 4), in_spatial, targets, factors):
+        if align_corners:
+            if length == target:
+                continue
+            ratio = (length - 1) / (target - 1) if target > 1 else 0.0
+            positions = jt.arange(target, dtype=compute_dtype) * ratio
+        else:
+            scale = None if (size is not None or recompute_scale_factor) else (1.0 / factor)
+            if length == target and (scale is None or scale == 1.0):
+                continue
+            ratio = (length / target) if scale is None else scale
+            positions = (jt.arange(target, dtype=compute_dtype) + 0.5) * ratio - 0.5
+        positions = positions.clamp(0.0, length - 1)
+        left = positions.cast("int64")
+        right = (left + 1).clamp(0, length - 1)
+        weight = positions - left.cast(compute_dtype)
+        w_shape = [1, 1, 1, 1, 1]
+        w_shape[axis] = target
+        weight = weight.reshape(w_shape)
+        first = jt.index_select(result, axis, left)
+        second = jt.index_select(result, axis, right)
+        result = first * (1.0 - weight) + second * weight
+    if in_dtype != compute_dtype:
+        result = result.cast(input.dtype)
+    return result
 
 
 def _nearest_volume(input, size, scale_factor, recompute):
@@ -1135,6 +1222,8 @@ def _interpolate(input=None, size=None, scale_factor=None,
             return _nearest_volume(input, size, scale_factor, recompute_scale_factor)
         if mode == "linear":
             return _linear_interpolate_1d(input, size, scale_factor, ac, recompute_scale_factor)
+        if mode == "trilinear":
+            return _trilinear_interpolate_3d(input, size, scale_factor, ac, recompute_scale_factor)
         # The optional dense inference provider can carry Torch's explicit
         # scale and round once to the input dtype, before entering the legacy
         # native resize graph (whose bilinear arithmetic promotes to float32).
@@ -1150,20 +1239,52 @@ def _interpolate(input=None, size=None, scale_factor=None,
                 input, scale_factor, mode, ac, recompute_scale_factor, _jt_interpolate,
             )
         if mode == "area" and input.ndim in (3, 4, 5):
+            if align_corners is not None:
+                raise ValueError(
+                    "align_corners option can only be set with the interpolating modes: "
+                    "linear | bilinear | bicubic | trilinear"
+                )
             spatial = input.ndim - 2
-            if size is None and scale_factor is not None:
+            if (size is None) == (scale_factor is None):
+                raise ValueError("either size or scale_factor should be defined")
+            if size is None:
                 sfs = (tuple(scale_factor) if isinstance(scale_factor, (tuple, list))
                        else (scale_factor,) * spatial)
                 if len(sfs) != spatial:
                     raise ValueError(f"area scale_factor must have {spatial} spatial factor(s)")
-                size = tuple(math.floor(int(d) * float(sf)) for d, sf in zip(input.shape[2:], sfs))
+                out_sizes = []
+                for d, sf in zip(input.shape[2:], sfs):
+                    f = float(sf)
+                    if not math.isfinite(f) or f < 0:
+                        raise ValueError("scale_factor must be finite and non-negative")
+                    out_sizes.append(math.floor(int(d) * f))
+                size = tuple(out_sizes)
                 scale_factor = None
-            elif isinstance(size, int):
-                size = (size,) * spatial
+            elif isinstance(size, (tuple, list)):
+                if len(size) != spatial:
+                    raise ValueError(
+                        f"Input and output must have the same number of spatial dimensions, "
+                        f"but got input with spatial dimensions of {list(input.shape[2:])} "
+                        f"and output size of {list(size)}."
+                    )
+                size = tuple(operator.index(s) for s in size)
+            else:
+                size = (operator.index(size),) * spatial
+            if any(int(d) <= 0 for d in input.shape[2:]):
+                raise RuntimeError(
+                    f"Input sizes should be greater than 0, but got input spatial {tuple(int(d) for d in input.shape[2:])}"
+                )
+            if any(s < 0 for s in size):
+                raise RuntimeError(f"Output sizes must be non-negative, got {size}")
+            if any(s == 0 for s in size):
+                out_shape = tuple(int(d) for d in input.shape[:2]) + size
+                empty = jt.zeros(out_shape, dtype=input.dtype)
+                if input.requires_grad:
+                    empty = empty + (input.sum() * 0).cast(input.dtype)
+                return empty
             if input.ndim == 3:
-                out_w = operator.index(size[0] if isinstance(size, (tuple, list)) else size)
                 from jittor.nn.functional.pooling.pooling_1d import _adaptive_avg_pool1d
-                return _adaptive_avg_pool1d(input, output_size=out_w)
+                return _adaptive_avg_pool1d(input, output_size=size[0])
             if input.ndim == 5:
                 return _adaptive_avg_pool3d(input, size)
         if input.ndim == 3 and mode == "nearest":

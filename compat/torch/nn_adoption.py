@@ -389,7 +389,10 @@ def validate_module_setattr_overwrite(
             f"cannot assign '{tv.__name__}' as parameter '{name}' "
             "(torch.nn.Parameter or None expected)"
         )
-    if not is_mod and isinstance(existing, owner.native_module):
+    if not is_mod and (
+        isinstance(existing, owner.native_module)
+        or (existing is None and name in attributes.get("_module_none_names", ()))
+    ):
         raise TypeError(
             f"cannot assign '{tv.__name__}' as child module '{name}' "
             "(torch.nn.Module or None expected)"
