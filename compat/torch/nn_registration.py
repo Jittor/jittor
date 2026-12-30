@@ -1,4 +1,5 @@
 """Write parameter slots and route attribute assignment for the Torch module type."""
+from .nn_adoption import sequential_module_setattr_step, sync_sequential_modules_attr
 
 
 def register_parameter(self, name, param):
@@ -27,14 +28,12 @@ def module_setattr(module, name, value):
     attributes = vars(module)
     if attributes.get("_native_parameter_construction", False):
         return owner.native_module.__setattr__(module, name, value)
-    layers = attributes.get("layers")
-    if layers is not None and isinstance(module, owner.sequential_type) and name in layers:
-        if value is not None and not isinstance(value, owner.native_module):
-            raise TypeError(f"cannot assign '{type(value).__name__}' as child module '{name}'")
-        # Sequential's registry, traversal and forward all read this mapping.
-        layers[name] = value
-        return
     tv = type(value)
+    sync_sequential_modules = False
+    if isinstance(module, owner.sequential_type) and isinstance(name, str):
+        handled, sync_sequential_modules = sequential_module_setattr_step(module, owner, attributes, name, value, tv)
+        if handled:
+            return
     if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
         object.__setattr__(module, name, value)
         return
@@ -69,3 +68,5 @@ def module_setattr(module, name, value):
             del attributes[name]
         return owner.native_module.__setattr__(module, name, value)
     object.__setattr__(module, name, value)
+    if sync_sequential_modules:
+        sync_sequential_modules_attr(module, attributes)

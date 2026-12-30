@@ -11,6 +11,7 @@ from .frontend import _default_tensor_dtype, make_parameter_type, tensor_fronten
 from .nn_registration import module_setattr, register_parameter
 from .parameter_containers import make_parameter_containers
 from .nn_adoption import (
+    _recurrent_all_weights,
     _EMPTY_EXTERNAL, _can_skip_sequential_external_scan, _constructor_external_objects,
     _is_adopted_sequential_container, _is_primitive, adopt_owned_children,
 )
@@ -34,21 +35,6 @@ def _lstm_execute(self, input, hx=None):
     if isinstance(hx, list):
         hx = tuple(hx)
     return self._torch_native_layer.execute(self, input, hx)
-
-
-def _recurrent_all_weights(module):
-    """Resolve live parameters in Torch layer, direction and gate-group order."""
-    names = ["weight_ih", "weight_hh"]
-    if module.bias:
-        names.extend(("bias_ih", "bias_hh"))
-    if module.proj_size:
-        names.append("weight_hr")
-    directions = ("", "_reverse") if module.bidirectional else ("",)
-    return [
-        [getattr(module, f"{name}_l{layer}{direction}") for name in names]
-        for layer in range(module.num_layers)
-        for direction in directions
-    ]
 
 
 #: The native module call (`src/bindings/pyjt/py_module_call.h`), once the
@@ -574,6 +560,7 @@ class NNFrontendOwner:
         self.native_module = backend.nn.Module
         self.var_type = getattr(backend, "Var", ())
         self.sequential_type = getattr(backend.nn, "Sequential", ())
+        self._adapted_sequential_type = None
         self.module_or_var = (
             (self.native_module, self.var_type)
             if isinstance(self.var_type, type)
@@ -676,6 +663,8 @@ class NNFrontendOwner:
         })
         adapted = type(native.__name__, (bridge, self.Module), namespace)
         self.adapters[native] = adapted
+        if native is self.sequential_type:
+            self._adapted_sequential_type = adapted
         return adapted
 
     def copy_module(self, source, name):

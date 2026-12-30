@@ -2504,6 +2504,36 @@ class StepCapture:
                 root._release_kept()
         self._pool = None
 
+    def prime(self, *args, **kwargs):
+        """Mark ``(*args, **kwargs)``'s signature as already warmed up for capture.
+
+        When the caller has already run a warmup pass for this exact input
+        shape, dtype, aliasing, and (when external-backward guarding is
+        enabled) ``no_grad`` signature, priming lets the next call capture
+        immediately instead of running an extra eager warmup step. Fails
+        closed if a graph/state capture is currently active or if
+        external-backward guarding is enabled outside ``jt.no_grad()``.
+        If a capture is currently held, invalidates it before priming; if the
+        step is already permanently refused, returns ``self`` unchanged.
+        Returns ``self``.
+        """
+        if _core.graph_capture_active() or _core._state_capture_active():
+            raise RuntimeError(
+                "StepCapture.prime cannot be called while a capture is active"
+            )
+        if self._guard_external_backward and not jt.flags.no_grad:
+            raise RuntimeError(
+                "StepCapture.prime requires jt.no_grad() when external-backward "
+                "guarding is enabled"
+            )
+        if self._refused is not None:
+            return self
+        signature = self._call_signature(args, kwargs)
+        self.invalidate()
+        self._seen = signature
+        self._input_versions = ()
+        return self
+
 
 class _PolicyStep(StepCapture):
     """A module call the automatic replay policy captures, state included.
