@@ -148,11 +148,16 @@ __device__ __forceinline__ double apply_gate_act_d(double g) {
     if (ACT_KIND == 2) {
         if (isnan(g)) return g;
         if (isinf(g)) return (g < 0.0) ? 0.0 : g;
-        if (g >= 0.0) {
+        if (g >= -6.5) {
             return 0.5 * g * (1.0 + erf(g * 0.70710678118654752440));
         }
-        const double c = erfc(-g * 0.70710678118654752440);
-        return (c == 0.0) ? 0.0 : (0.5 * g * c);
+        if (g <= -39.0) {
+            return 0.0;
+        }
+        const double g2 = g * g;
+        const double inv_g2 = 1.0 / g2;
+        const double asym = 1.0 + inv_g2 * (-1.0 + inv_g2 * (3.0 + inv_g2 * (-15.0 + inv_g2 * 105.0)));
+        return (-0.39894228040143267794) * asym * exp(-0.5 * g2);
     }
     if (ACT_KIND == 3) {
         return (g <= 0.0) ? 0.0 : g;
@@ -222,9 +227,8 @@ __global__ void gated_rms_norm_kernel(
         }
         const float total_sq = block_reduce_sum_256(local_sq, smem_f);
         const int row_flag_d = block_reduce_or_256(local_need_d, smem_i);
-        const bool use_double = !isnan(total_sq) && (
-            row_flag_d != 0 || total_sq < 1e-30f || total_sq > 1e30f
-        );
+        const bool use_double = (row_flag_d != 0)
+            || (!isnan(total_sq) && (total_sq < 1e-30f || total_sq > 1e30f));
 
         double inv_rms_d = 0.0;
         double scale_d = 1.0;
