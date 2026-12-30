@@ -145,12 +145,23 @@ PyObject* cuda_dispatch_reduce_ext(PyObject* const* args, Py_ssize_t nargs) {
     bool keepdims = false;
     bool direct_only_mode = (nargs == 5);
     bool full_reduce = false;
+    int explicit_last_dim = -1;
     if (!parse_int(args[1], kind)) return nullptr;
     if (kind < 0 || kind > 11) return nullptr;
     if (nargs >= 3 && !parse_double(args[2], param)) return nullptr;
     if (nargs >= 4 && !parse_bool(args[3], keepdims)) return nullptr;
     if (direct_only_mode) {
-        if ((kind != 6 && kind != 7) || !parse_bool(args[4], full_reduce)) return nullptr;
+        if (kind != 6 && kind != 7) return nullptr;
+        if (PyBool_Check(args[4])) {
+            full_reduce = (args[4] == Py_True);
+        } else if (PyLong_CheckExact(args[4])) {
+            int parsed_dim = -1;
+            if (!parse_int(args[4], parsed_dim) || parsed_dim < 0) return nullptr;
+            full_reduce = false;
+            explicit_last_dim = parsed_dim;
+        } else {
+            return nullptr;
+        }
         if (runtime_flag_cuda_kernel_math() != "strict") return nullptr;
     }
 
@@ -177,6 +188,9 @@ PyObject* cuda_dispatch_reduce_ext(PyObject* const* args, Py_ssize_t nargs) {
         }
         if (direct_ok && xv->shape.size() >= 1) {
             const int ndim = static_cast<int>(xv->shape.size());
+            if (explicit_last_dim >= 0 && explicit_last_dim != ndim - 1) {
+                return nullptr;
+            }
             const int64_t width = full_reduce ? xv->num : xv->shape[ndim - 1];
             if (width > 0 && xv->num > 0) {
                 const int64_t rows = full_reduce ? 1 : (xv->num / width);

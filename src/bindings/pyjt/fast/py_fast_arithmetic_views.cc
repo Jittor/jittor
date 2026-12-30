@@ -1725,19 +1725,28 @@ static inline PyObject* try_direct_reduce_method(
             return nullptr;
     }
     if (has_blocking_torch_wrapper_state(self)) return nullptr;
+    if (has_dim && dim_val < -1) return nullptr;
+    const auto& entry = lookup_backend_op(BackendId::Cuda, BackendOpSlot::ReduceExt);
+    if (!entry.py_fn) return nullptr;
+    GraphEntryScope graph_entry{true};
     Var* v = GET_RAW_PTR(VarHolder, self)->var;
     if (!v || !v->is_finished() || v->num <= 0) return nullptr;
     const NanoString dt = v->dtype();
     if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16) return nullptr;
     const int nd = static_cast<int>(v->shape.size());
     if (nd < 1) return nullptr;
-    bool full_reduce = !has_dim;
+    PyObjHolder dim_mode_hold;
+    PyObject* mode_arg = Py_True;
     if (has_dim) {
-        int64 d = dim_val < 0 ? dim_val + nd : dim_val;
-        if (d != nd - 1) return nullptr;
+        if (dim_val == -1) {
+            mode_arg = Py_False;
+        } else {
+            if (dim_val != nd - 1) return nullptr;
+            dim_mode_hold.assign(PyLong_FromLongLong(dim_val));
+            if (!dim_mode_hold.obj) return nullptr;
+            mode_arg = dim_mode_hold.obj;
+        }
     }
-    const auto& entry = lookup_backend_op(BackendId::Cuda, BackendOpSlot::ReduceExt);
-    if (!entry.py_fn) return nullptr;
     static PyObject* k_sum = PyLong_FromLong(6);
     static PyObject* k_mean = PyLong_FromLong(7);
     static PyObject* k_zero = PyFloat_FromDouble(0.0);
@@ -1746,7 +1755,7 @@ static inline PyObject* try_direct_reduce_method(
         is_mean ? k_mean : k_sum,
         k_zero,
         keepdim ? Py_True : Py_False,
-        full_reduce ? Py_True : Py_False,
+        mode_arg,
     };
     PyTensorFrontendScope frontend(Py_TYPE(self));
     return entry.py_fn(rargs, 5);

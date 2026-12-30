@@ -3378,7 +3378,7 @@ void cuda_fast_reduce_full_fp(
         checkCudaErrors(cudaGetLastError());
         return;
     }
-    if (!scratch) return;
+    CHECK(scratch != nullptr) << "cuda_fast_reduce_full_fp requires scratch buffer for n > " << kFullReduceOneBlockMax;
     const int blocks = full_reduce_blocks(n);
     float* partial = static_cast<float*>(scratch);
     auto run = [&](auto dt_tag) {

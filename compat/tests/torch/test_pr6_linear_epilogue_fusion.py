@@ -369,3 +369,88 @@ def test_guardrails_grad_erf_gelu_inplace_amp_deterministic_and_overrides():
                 np.testing.assert_allclose(g1.cpu().numpy(), 13.0, atol=1e-5)
                 np.testing.assert_allclose(g2.cpu().numpy(), 13.0, atol=1e-5)
                 np.testing.assert_allclose(g3.cpu().numpy(), 13.0, atol=1e-5)
+
+
+
+def test_decorated_gelu_inference_override_not_impersonated():
+    """A @functools.wraps-decorated nn.gelu.inference override must never be bypassed."""
+    _require_cuda()
+    import functools
+    from jittor.backends.cuda.kernels.nn import gelu_training_cuda as gtc
+
+    orig_inf = getattr(gtc, "_gelu_inference_cuda", None)
+    assert orig_inf is not None, "expected canonical _gelu_inference_cuda export"
+    orig_wrapped = getattr(orig_inf, "__wrapped__", orig_inf)
+
+    with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+        x = torch.randn((64, 512), dtype=torch.bfloat16, device="cuda") * 0.2
+        layer = nn.Linear(512, 1024).to(device="cuda", dtype=torch.bfloat16).eval()
+        jt.sync([x, layer.weight, layer.bias], True)
+        # Warm producer so lt_linear_cuda epilogue offer is active
+        layer(x).sync()
+
+        hits = []
+
+        @functools.wraps(orig_wrapped)
+        def decorated_override(inp, approximate="none"):
+            hits.append(approximate)
+            return inp * 0.0 + 13.0
+
+        assert decorated_override.__module__ == orig_wrapped.__module__
+        assert decorated_override.__name__ == orig_wrapped.__name__
+        assert decorated_override.__wrapped__ is orig_wrapped
+
+        with jt_dispatch.override_kernel("nn.gelu.inference", "cuda", decorated_override):
+            g1 = F.gelu(F.linear(x, layer.weight, layer.bias), approximate="tanh")
+            g2 = nn.GELU(approximate="tanh")(layer(x))
+            g3 = jt.nn.gelu(F.linear(x, layer.weight, layer.bias), approximate="tanh")
+            assert len(hits) == 3, f"expected 3 decorated gelu override hits, got {len(hits)}"
+            np.testing.assert_allclose(g1.float().cpu().numpy(), 13.0, atol=1e-2)
+            np.testing.assert_allclose(g2.float().cpu().numpy(), 13.0, atol=1e-2)
+            np.testing.assert_allclose(g3.float().cpu().numpy(), 13.0, atol=1e-2)
+    gc.collect()
+
+
+def test_single_op_epilogue_collapse_respects_gopt_disable():
+    """gopt_disable=1 must disable single-op epilogue collapse just like build_exec_plan."""
+    _require_cuda()
+    with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+        x = torch.randn((64, 512), dtype=torch.bfloat16, device="cuda") * 0.2
+        layer = nn.Linear(512, 1024).to(device="cuda", dtype=torch.bfloat16).eval()
+        relu_m = nn.ReLU()
+        jt.sync([x, layer.weight, layer.bias], True)
+
+        # Warm plain linear and fused linear+relu kernels
+        layer(x).sync()
+        relu_m(layer(x)).sync()
+
+        _, plain_keys = _profile_code_keys(lambda: layer(x))
+        _, fused_keys = _profile_code_keys(lambda: relu_m(layer(x)))
+        assert len(plain_keys) == 1 and len(fused_keys) == 1
+        plain_tok = next(iter(plain_keys))
+        fused_tok = next(iter(fused_keys))
+        assert plain_tok != fused_tok
+
+        ref = _ref_linear_act(x, layer.weight, layer.bias, "relu").float().cpu().numpy()
+
+        with jt.flag_scope(gopt_disable=1):
+            # Non-profiled default weak_sync=True single-op path must stay accurate
+            y1 = F.relu(F.linear(x, layer.weight, layer.bias))
+            jt.sync([y1], True)
+            y2 = relu_m(layer(x))
+            jt.sync([y2], True)
+            np.testing.assert_allclose(y1.float().cpu().numpy(), ref, atol=5e-2, rtol=2e-2)
+            np.testing.assert_allclose(y2.float().cpu().numpy(), ref, atol=5e-2, rtol=2e-2)
+            # Profiled check confirms plain linear kernel runs and fused epilogue does not
+            _, disabled_keys = _profile_code_keys(lambda: relu_m(layer(x)))
+            assert plain_tok in disabled_keys, (
+                f"expected plain linear token under gopt_disable=1, got {disabled_keys}"
+            )
+            assert fused_tok not in disabled_keys, (
+                f"fused epilogue token ran despite gopt_disable=1: {disabled_keys}"
+            )
+
+        # After restoring gopt_disable=0, epilogue fusion resumes
+        _, resumed_keys = _profile_code_keys(lambda: relu_m(layer(x)))
+        assert resumed_keys == fused_keys
+    gc.collect()

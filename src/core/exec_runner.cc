@@ -197,6 +197,7 @@ struct OptionalLaunchErrorScope {
 };
 
 DECLARE_FLAG(int, profile_memory_enable);
+DECLARE_FLAG(int, gopt_disable);
 DECLARE_FLAG(int, use_threading);
 DECLARE_FLAG(int, profiler_enable);
 DECLARE_FLAG(int, trace_py_var);
@@ -3398,15 +3399,20 @@ bool try_run_single_cuda_op_fast(
     (void)exe; (void)op; (void)vars; (void)device_sync; (void)weak_sync; (void)entry_device;
     return false;
 #else
+    const BackendId accel = accelerator_backend_id();
+    if (!op || check_graph || keep_graph || save_mem || use_threading
+            || graph_capture_active() || profiler_enable || profile_memory_enable
+            || trace_py_var || step_trace_active() || reuse_dying_inputs == 2
+            || V_ON(1)
+            || (accel != BackendId::Cuda && accel != BackendId::Acl && accel != BackendId::Rocm))
+        return false;
     // Fast single-op collapse for an exclusive planning-time cuBLASLt linear +
     // activation consumer when all three linear operands are already finished.
-    // Declines cleanly without mutating state whenever any exclusivity, policy,
-    // or operand-readiness check fails, leaving full build_exec_plan intact.
+    // Respects `gopt_disable` and declines cleanly without mutating state
+    // whenever any exclusivity, policy, or operand-readiness check fails.
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (op && op->flag(OpFlags::_has_gopt) && vars.size() == 1
-            && !check_graph && !keep_graph && !save_mem && !use_threading
-            && !graph_capture_active() && !profiler_enable && !profile_memory_enable
-            && !trace_py_var && !step_trace_active() && reuse_dying_inputs != 2 && !V_ON(1)
+    if (accel == BackendId::Cuda && !gopt_disable
+            && op->flag(OpFlags::_has_gopt) && vars.size() == 1
             && op->is_op(op_ids::code())) {
         auto* cop = static_cast<CodeOp*>(op);
         if (cop->linear_epilogue_consumer.active) {
@@ -3420,15 +3426,8 @@ bool try_run_single_cuda_op_fast(
 #endif
     // A pending first data input already rules out single-op dispatch.
     // Avoid the device, allocator and placement probes for a lazy chain.
-    if (op && !op->_inputs.empty() && !op->_inputs.front().is_control()
+    if (!op->_inputs.empty() && !op->_inputs.front().is_control()
             && !op->_inputs.front().node->is_finished()) return false;
-    const BackendId accel = accelerator_backend_id();
-    if (!op || check_graph || keep_graph || save_mem || use_threading
-            || graph_capture_active() || profiler_enable || profile_memory_enable
-            || trace_py_var || step_trace_active() || reuse_dying_inputs == 2
-            || V_ON(1)
-            || (accel != BackendId::Cuda && accel != BackendId::Acl && accel != BackendId::Rocm))
-        return false;
 #if !defined(IS_CUDA)
     if (accel == BackendId::Cuda)
         return false;

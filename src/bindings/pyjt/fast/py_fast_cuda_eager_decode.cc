@@ -5912,10 +5912,18 @@ static inline bool has_custom_op_dispatch_obj(PyObject* obj) {
 
 static inline bool native_op_delegate_matches(PyObject* key, PyObject* expected) {
     if (!expected || !nop_native_ops) return false;
-    if (PyDict_CheckExact(nop_native_ops))
-        return PyDict_GetItem(nop_native_ops, key) == expected;
-    if (Py_TYPE(nop_native_ops) == &PyDictProxy_Type) {
-        PyObject* v = PyObject_GetItem(nop_native_ops, key);
+    PyObject* table = nop_native_ops;
+    if (PyDict_CheckExact(table)) {
+        static PyObject* k_nto = PyUnicode_InternFromString("native_torch_operations");
+        // nop_native_ops holds the live InstallContext.state dict so rebinding
+        // delegates on an already-sealed namespace is observed immediately.
+        PyObject* sub = PyDict_GetItem(table, k_nto);
+        if (sub) table = sub;
+    }
+    if (PyDict_CheckExact(table))
+        return PyDict_GetItem(table, key) == expected;
+    if (Py_TYPE(table) == &PyDictProxy_Type) {
+        PyObject* v = PyObject_GetItem(table, key);
         if (!v) {
             if (PyErr_ExceptionMatches(PyExc_KeyError)) PyErr_Clear();
             return false;
@@ -5929,6 +5937,9 @@ static inline bool native_op_delegate_matches(PyObject* key, PyObject* expected)
 
 // Pure C++ mirror of compat/torch/native_api.py::_ordinary_gather_context()
 // plus advanced_indexing.py::gather._cuda_fast identity & solo-provider guards.
+// Never holds borrowed Python references across reentrant Python callbacks:
+// any cold-path refresh takes strong refs, runs the helper, and restarts
+// verification from scratch with a bounded retry count.
 static bool gather_fast_env_ready(bool& did_ensure) {
     did_ensure = false;
     static PyObject* k_mod_na = PyUnicode_InternFromString("jittor.compat.torch.native_api");
@@ -5959,132 +5970,138 @@ static bool gather_fast_env_ready(bool& did_ensure) {
     static PyObject* k_idim = PyUnicode_InternFromString("_indexing_dim");
     static PyObject* k_iidx = PyUnicode_InternFromString("_indexing_index");
     static PyObject* k_dt = PyUnicode_InternFromString("_jittor_dtype_name");
+    static PyObject* k_cgc = PyUnicode_InternFromString("_CANONICAL_GATHER_CUDA");
+    static PyObject* k_cgs = PyUnicode_InternFromString("_CANONICAL_GATHER_SUPPORTS");
+    static PyObject* k_tg = PyUnicode_InternFromString("tensor.gather");
 
-    PyObject* mods = PyImport_GetModuleDict();
-    if (!mods) return false;
-    PyObject* m_na = PyDict_GetItem(mods, k_mod_na);
-    PyObject* m_fe = PyDict_GetItem(mods, k_mod_fe);
-    PyObject* m_ty = PyDict_GetItem(mods, k_mod_ty);
-    PyObject* m_ai = PyDict_GetItem(mods, k_mod_ai);
-    if (!m_na || !m_fe || !m_ty || !m_ai) return false;
+    bool refreshed_load = false;
+    bool refreshed_gen = false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        PyObject* mods = PyImport_GetModuleDict();
+        if (!mods) return false;
+        PyObject* m_na = PyDict_GetItem(mods, k_mod_na);
+        PyObject* m_fe = PyDict_GetItem(mods, k_mod_fe);
+        PyObject* m_ty = PyDict_GetItem(mods, k_mod_ty);
+        PyObject* m_ai = PyDict_GetItem(mods, k_mod_ai);
+        if (!m_na || !m_fe || !m_ty || !m_ai) return false;
 
-    PyObject* d_na = PyModule_GetDict(m_na);
-    PyObject* d_fe = PyModule_GetDict(m_fe);
-    PyObject* d_ty = PyModule_GetDict(m_ty);
-    PyObject* d_ai = PyModule_GetDict(m_ai);
-    if (!d_na || !d_fe || !d_ty || !d_ai) return false;
+        PyObject* d_na = PyModule_GetDict(m_na);
+        PyObject* d_fe = PyModule_GetDict(m_fe);
+        PyObject* d_ty = PyModule_GetDict(m_ty);
+        PyObject* d_ai = PyModule_GetDict(m_ai);
+        if (!d_na || !d_fe || !d_ty || !d_ai) return false;
 
-    // 1. Verify _ordinary_gather_context() invariants
-    PyObject* gf = PyDict_GetItem(d_na, k_gf);
-    PyObject* gp = PyDict_GetItem(d_na, k_gp);
-    PyObject* gdd = PyDict_GetItem(d_na, k_gdd);
-    if (!gf || PyDict_GetItem(d_na, k_tf) != gf) return false;
-    if (!gp || PyDict_GetItem(d_fe, k_pr) != gp) return false;
-    if (!gdd || PyDict_GetItem(d_fe, k_dd) != gdd) return false;
-    if (PyDict_GetItem(d_fe, k_defdev) != Py_None) return false;
-    PyObject* fe_adc = PyDict_GetItem(d_fe, k_adc);
-    PyObject* ty_adc = PyDict_GetItem(d_ty, k_adc_fn);
-    if (fe_adc != Py_None && (!ty_adc || fe_adc != ty_adc)) return false;
-    PyObject* ddc = PyDict_GetItem(d_ty, k_ddc);
-    if (!ddc) return false;
-    PyObject* stack = PyObject_GetAttr(ddc, k_stack);
-    if (!stack) {
-        if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
-            PyErr_Clear();
+        // 1. Verify _ordinary_gather_context() invariants
+        PyObject* gf = PyDict_GetItem(d_na, k_gf);
+        PyObject* gp = PyDict_GetItem(d_na, k_gp);
+        PyObject* gdd = PyDict_GetItem(d_na, k_gdd);
+        if (!gf || PyDict_GetItem(d_na, k_tf) != gf) return false;
+        if (!gp || PyDict_GetItem(d_fe, k_pr) != gp) return false;
+        if (!gdd || PyDict_GetItem(d_fe, k_dd) != gdd) return false;
+        if (PyDict_GetItem(d_fe, k_defdev) != Py_None) return false;
+        PyObject* fe_adc = PyDict_GetItem(d_fe, k_adc);
+        PyObject* ty_adc = PyDict_GetItem(d_ty, k_adc_fn);
+        if (fe_adc != Py_None && (!ty_adc || fe_adc != ty_adc)) return false;
+        PyObject* ddc = PyDict_GetItem(d_ty, k_ddc);
+        if (!ddc) return false;
+        PyObject* stack = PyObject_GetAttr(ddc, k_stack);
+        if (!stack) {
+            if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+                PyErr_Clear();
+            } else {
+                return false;
+            }
         } else {
-            return false;
+            bool non_empty = (stack != Py_None)
+                && (!PyList_CheckExact(stack) || PyList_GET_SIZE(stack) != 0);
+            Py_DECREF(stack);
+            if (non_empty) return false;
         }
-    } else {
-        bool non_empty = (stack != Py_None) && (!PyList_CheckExact(stack) || PyList_GET_SIZE(stack) != 0);
-        Py_DECREF(stack);
-        if (non_empty) return false;
-    }
 
-    // 2. Verify native_torch_operations["gather"] is the canonical advanced_indexing.gather
-    PyObject* g_fn = PyDict_GetItem(d_ai, k_gather);
-    if (!g_fn || !native_op_delegate_matches(k_gather, g_fn)) return false;
+        // 2. Verify live native_torch_operations["gather"] is canonical advanced_indexing.gather
+        PyObject* g_fn = PyDict_GetItem(d_ai, k_gather);
+        if (!g_fn || !native_op_delegate_matches(k_gather, g_fn)) return false;
 
-    // 3. Lazy-load CUDA indexing kernels once if not yet loaded
-    if (PyDict_GetItem(d_ai, k_loaded) != Py_True) {
-        PyObject* ensure_fn = PyDict_GetItem(d_ai, k_ensure);
-        if (!ensure_fn) return false;
-        did_ensure = true;
-        PyObject* r = PyObject_CallNoArgs(ensure_fn);
-        if (!r) return false;
-        Py_DECREF(r);
-        if (PyDict_GetItem(d_ai, k_loaded) != Py_True) return false;
-    }
-
-    // 4. Verify gather._cuda_fast (12-tuple) and _GATHER_SOLO_STATE
-    PyObject** g_dict_ptr = _PyObject_GetDictPtr(g_fn);
-    PyObject* fast = (g_dict_ptr && *g_dict_ptr) ? PyDict_GetItem(*g_dict_ptr, k_cuda_fast) : nullptr;
-    if (!fast || !PyTuple_CheckExact(fast) || PyTuple_GET_SIZE(fast) != 12) return false;
-    PyObject* disp_mod = PyTuple_GET_ITEM(fast, 0);
-    PyObject* solo_state = PyTuple_GET_ITEM(fast, 1);
-    if (!PyModule_Check(disp_mod) || !PyList_CheckExact(solo_state) || PyList_GET_SIZE(solo_state) != 2)
-        return false;
-    PyObject* d_disp = PyModule_GetDict(disp_mod);
-    if (!d_disp) return false;
-    PyObject* gen_now = PyDict_GetItem(d_disp, k_gen);
-    PyObject* gen_cached = PyList_GET_ITEM(solo_state, 0);
-    if (!gen_now || !gen_cached || !PyLong_CheckExact(gen_now) || !PyLong_CheckExact(gen_cached))
-        return false;
-    long long gen_now_v = PyLong_AsLongLong(gen_now);
-    long long gen_cached_v = PyLong_AsLongLong(gen_cached);
-    if (PyErr_Occurred()) {
-        PyErr_Clear();
-        return false;
-    }
-    if (gen_now_v != gen_cached_v) {
-        // Cold start (_GATHER_SOLO_STATE == [-1, False]) or generation bumped
-        // after override_kernel exited: refresh once via _only_builtin_cuda_provider.
-        static PyObject* k_cgc = PyUnicode_InternFromString("_CANONICAL_GATHER_CUDA");
-        static PyObject* k_cgs = PyUnicode_InternFromString("_CANONICAL_GATHER_SUPPORTS");
-        static PyObject* k_tg = PyUnicode_InternFromString("tensor.gather");
-        PyObject* obcp = PyTuple_GET_ITEM(fast, 11);
-        PyObject* cgc = PyDict_GetItem(d_ai, k_cgc);
-        PyObject* cgs = PyDict_GetItem(d_ai, k_cgs);
-        if (!obcp || !cgc || !cgs) return false;
-        did_ensure = true;
-        PyObject* ob_args[3] = {k_tg, cgc, cgs};
-        PyObject* ok_obj = PyObject_Vectorcall(obcp, ob_args, 3, nullptr);
-        if (!ok_obj) {
-            PyErr_Clear();
-            return false;
+        // 3. Lazy-load CUDA indexing kernels once if not yet loaded, then restart fresh.
+        if (PyDict_GetItem(d_ai, k_loaded) != Py_True) {
+            if (refreshed_load) return false;
+            PyObject* ensure_raw = PyDict_GetItem(d_ai, k_ensure);
+            if (!ensure_raw) return false;
+            Py_INCREF(ensure_raw);
+            PyObjHolder ensure_hold(ensure_raw);
+            refreshed_load = true;
+            did_ensure = true;
+            PyObject* r = PyObject_CallNoArgs(ensure_hold.obj);
+            if (!r) return false;
+            Py_DECREF(r);
+            continue;
         }
-        bool ok = (ok_obj == Py_True);
-        Py_DECREF(ok_obj);
-        if (!ok) return false;
-        gen_now = PyDict_GetItem(d_disp, k_gen);
-        gen_cached = PyList_GET_ITEM(solo_state, 0);
+
+        // 4. Verify gather._cuda_fast (12-tuple) and _GATHER_SOLO_STATE
+        PyObject** g_dict_ptr = _PyObject_GetDictPtr(g_fn);
+        PyObject* fast = (g_dict_ptr && *g_dict_ptr) ? PyDict_GetItem(*g_dict_ptr, k_cuda_fast) : nullptr;
+        if (!fast || !PyTuple_CheckExact(fast) || PyTuple_GET_SIZE(fast) != 12) return false;
+        PyObject* disp_mod = PyTuple_GET_ITEM(fast, 0);
+        PyObject* solo_state = PyTuple_GET_ITEM(fast, 1);
+        if (!PyModule_Check(disp_mod) || !PyList_CheckExact(solo_state) || PyList_GET_SIZE(solo_state) != 2)
+            return false;
+        PyObject* d_disp = PyModule_GetDict(disp_mod);
+        if (!d_disp) return false;
+        PyObject* gen_now = PyDict_GetItem(d_disp, k_gen);
+        PyObject* gen_cached = PyList_GET_ITEM(solo_state, 0);
         if (!gen_now || !gen_cached || !PyLong_CheckExact(gen_now) || !PyLong_CheckExact(gen_cached))
             return false;
-        gen_now_v = PyLong_AsLongLong(gen_now);
-        gen_cached_v = PyLong_AsLongLong(gen_cached);
-        if (PyErr_Occurred() || gen_now_v != gen_cached_v) {
-            if (PyErr_Occurred()) PyErr_Clear();
+        const long long gen_now_v = PyLong_AsLongLong(gen_now);
+        const long long gen_cached_v = PyLong_AsLongLong(gen_cached);
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
             return false;
         }
+        if (gen_now_v != gen_cached_v) {
+            if (refreshed_gen) return false;
+            PyObject* obcp_raw = PyTuple_GET_ITEM(fast, 11);
+            PyObject* cgc_raw = PyDict_GetItem(d_ai, k_cgc);
+            PyObject* cgs_raw = PyDict_GetItem(d_ai, k_cgs);
+            if (!obcp_raw || !cgc_raw || !cgs_raw) return false;
+            Py_INCREF(obcp_raw);
+            Py_INCREF(cgc_raw);
+            Py_INCREF(cgs_raw);
+            PyObjHolder obcp_hold(obcp_raw), cgc_hold(cgc_raw), cgs_hold(cgs_raw);
+            refreshed_gen = true;
+            did_ensure = true;
+            PyObject* ob_args[3] = {k_tg, cgc_hold.obj, cgs_hold.obj};
+            PyObject* ok_obj = PyObject_Vectorcall(obcp_hold.obj, ob_args, 3, nullptr);
+            if (!ok_obj) {
+                PyErr_Clear();
+                return false;
+            }
+            const bool ok = (ok_obj == Py_True);
+            Py_DECREF(ok_obj);
+            if (!ok) return false;
+            // Restart from scratch so all borrowed objects are re-fetched and revalidated.
+            continue;
+        }
+        if (PyList_GET_ITEM(solo_state, 1) != Py_True) return false;
+        PyObject* orig_try = PyTuple_GET_ITEM(fast, 2);
+        if (PyDict_GetItem(d_ai, k_try) != orig_try
+                || PyDict_GetItem(d_disp, k_try) != orig_try
+                || PyDict_GetItem(d_disp, k_sel) != PyTuple_GET_ITEM(fast, 3)
+                || PyDict_GetItem(d_disp, k_dc) != PyTuple_GET_ITEM(fast, 4)
+                || PyDict_GetItem(d_ai, k_idim) != PyTuple_GET_ITEM(fast, 7)
+                || PyDict_GetItem(d_ai, k_iidx) != PyTuple_GET_ITEM(fast, 8)
+                || PyDict_GetItem(d_ai, k_dt) != PyTuple_GET_ITEM(fast, 9)
+                || PyDict_GetItem(d_disp, k_cands) != PyTuple_GET_ITEM(fast, 5)) {
+            return false;
+        }
+        PyObject* dc_fn = PyTuple_GET_ITEM(fast, 4);
+        PyObject** dc_dict_ptr = _PyObject_GetDictPtr(dc_fn);
+        if (!dc_dict_ptr || !*dc_dict_ptr
+                || PyDict_GetItem(*dc_dict_ptr, k_bof) != PyTuple_GET_ITEM(fast, 6)) {
+            return false;
+        }
+        return true;
     }
-    if (PyList_GET_ITEM(solo_state, 1) != Py_True) return false;
-    PyObject* orig_try = PyTuple_GET_ITEM(fast, 2);
-    if (PyDict_GetItem(d_ai, k_try) != orig_try
-            || PyDict_GetItem(d_disp, k_try) != orig_try
-            || PyDict_GetItem(d_disp, k_sel) != PyTuple_GET_ITEM(fast, 3)
-            || PyDict_GetItem(d_disp, k_dc) != PyTuple_GET_ITEM(fast, 4)
-            || PyDict_GetItem(d_ai, k_idim) != PyTuple_GET_ITEM(fast, 7)
-            || PyDict_GetItem(d_ai, k_iidx) != PyTuple_GET_ITEM(fast, 8)
-            || PyDict_GetItem(d_ai, k_dt) != PyTuple_GET_ITEM(fast, 9)
-            || PyDict_GetItem(d_disp, k_cands) != PyTuple_GET_ITEM(fast, 5)) {
-        return false;
-    }
-    PyObject* dc_fn = PyTuple_GET_ITEM(fast, 4);
-    PyObject** dc_dict_ptr = _PyObject_GetDictPtr(dc_fn);
-    if (!dc_dict_ptr || !*dc_dict_ptr
-            || PyDict_GetItem(*dc_dict_ptr, k_bof) != PyTuple_GET_ITEM(fast, 6)) {
-        return false;
-    }
-    return true;
+    return false;
 }
 
 static PyObject* fast_torch_gather_cuda(PyObject* x_obj, PyObject* dim_obj, PyObject* idx_obj) {
@@ -6097,18 +6114,10 @@ static PyObject* fast_torch_gather_cuda(PyObject* x_obj, PyObject* dim_obj, PyOb
             || has_custom_op_dispatch_obj(idx_obj)) {
         return nullptr;
     }
-    Var* xv = GET_RAW_PTR(VarHolder, x_obj)->var;
-    Var* iv = GET_RAW_PTR(VarHolder, idx_obj)->var;
-    // Preserve pending log_softmax -> gather fusion when x is unfinished.
-    if (!xv || !iv || !xv->is_finished()
-            || !xv->placement.explicit_backend || xv->placement.device.backend != BackendId::Cuda
-            || iv->placement != xv->placement || iv->device_id != xv->device_id) {
-        return nullptr;
-    }
     bool did_ensure = false;
     if (!gather_fast_env_ready(did_ensure)) return nullptr;
     if (did_ensure) {
-        // Revalidate operands after reentrant _ensure_cuda_indexing() import.
+        // Revalidate operands after reentrant cold-path import or refresh.
         if (!is_plain_compat_var(x_obj, nop_tensor_type, nop_param_type)
                 || !is_plain_compat_var(idx_obj, nop_tensor_type, nop_param_type)
                 || has_blocking_torch_wrapper_state(x_obj)
@@ -6117,43 +6126,111 @@ static PyObject* fast_torch_gather_cuda(PyObject* x_obj, PyObject* dim_obj, PyOb
                 || has_custom_op_dispatch_obj(idx_obj)) {
             return nullptr;
         }
-        xv = GET_RAW_PTR(VarHolder, x_obj)->var;
-        iv = GET_RAW_PTR(VarHolder, idx_obj)->var;
-        if (!xv || !iv || !xv->is_finished()
-                || !xv->placement.explicit_backend || xv->placement.device.backend != BackendId::Cuda
-                || iv->placement != xv->placement || iv->device_id != xv->device_id) {
-            return nullptr;
-        }
     }
     const auto& entry = lookup_backend_op(BackendId::Cuda, BackendOpSlot::Gather);
     if (!entry.py_fn) return nullptr;
+    GraphEntryScope graph_entry{true};
+    Var* xv = GET_RAW_PTR(VarHolder, x_obj)->var;
+    Var* iv = GET_RAW_PTR(VarHolder, idx_obj)->var;
+    // Preserve pending log_softmax -> gather fusion when x is unfinished.
+    if (!xv || !iv || xv->is_meta || iv->is_meta || !xv->is_finished()
+            || !xv->placement.explicit_backend || xv->placement.device.backend != BackendId::Cuda
+            || iv->placement != xv->placement || iv->device_id != xv->device_id) {
+        return nullptr;
+    }
     static PyObject* k_strict = PyLong_FromLong(16);  // FastGatherOp::strict_bounds
-    static PyObject* k_shape3 = PyLong_FromLong(3);   // direct-only shape_mode=3
+    static PyObject* k_shape3 = PyLong_FromLong(3);   // strict-gather fast path (direct + lazy fallback)
     PyObject* gargs[5] = {x_obj, idx_obj, dim_obj, k_strict, k_shape3};
     PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(nop_tensor_type));
     TensorPlacementScope place(xv->placement);
     return entry.py_fn(gargs, 5);
 }
 
+static bool sigmoid_python_bindings_canonical() {
+    static PyObject* k_mod_jt = PyUnicode_InternFromString("jittor");
+    static PyObject* k_mod_var = PyUnicode_InternFromString("jittor._core.var");
+    static PyObject* k_mod_ai = PyUnicode_InternFromString("jittor.ops.advanced_indexing");
+    static PyObject* k_mod_disp = PyUnicode_InternFromString("jittor._runtime.dispatch");
+    static PyObject* k_mod_core = PyUnicode_InternFromString("jittor_core");
+    static PyObject* k_ops = PyUnicode_InternFromString("ops");
+    static PyObject* k_sigmoid = PyUnicode_InternFromString("sigmoid");
+    static PyObject* k_try_priv = PyUnicode_InternFromString("_try_dispatch");
+    static PyObject* k_native_sig = PyUnicode_InternFromString("_native_sigmoid");
+    static PyObject* k_orig_try = PyUnicode_InternFromString("_ORIG_TRY_DISPATCH");
+    static PyObject* k_orig_sel = PyUnicode_InternFromString("_ORIG_SELECT_KERNEL");
+    static PyObject* k_orig_dc = PyUnicode_InternFromString("_ORIG_DISPATCH_CONTEXT");
+    static PyObject* k_orig_cands = PyUnicode_InternFromString("_ORIG_CANDIDATES");
+    static PyObject* k_orig_bof = PyUnicode_InternFromString("_ORIG_BACKEND_OF");
+    static PyObject* k_try = PyUnicode_InternFromString("try_dispatch");
+    static PyObject* k_sel = PyUnicode_InternFromString("select_kernel");
+    static PyObject* k_dc = PyUnicode_InternFromString("dispatch_context");
+    static PyObject* k_cands = PyUnicode_InternFromString("_candidates");
+    static PyObject* k_bof = PyUnicode_InternFromString("_backend_of");
+
+    PyObject* mods = PyImport_GetModuleDict();
+    if (!mods) return false;
+    PyObject* m_jt = PyDict_GetItem(mods, k_mod_jt);
+    PyObject* m_var = PyDict_GetItem(mods, k_mod_var);
+    PyObject* m_ai = PyDict_GetItem(mods, k_mod_ai);
+    PyObject* m_disp = PyDict_GetItem(mods, k_mod_disp);
+    PyObject* m_core = PyDict_GetItem(mods, k_mod_core);
+    if (!m_jt || !m_var || !m_ai || !m_disp || !m_core) return false;
+
+    PyObject* d_jt = PyModule_GetDict(m_jt);
+    PyObject* d_var = PyModule_GetDict(m_var);
+    PyObject* d_ai = PyModule_GetDict(m_ai);
+    PyObject* d_disp = PyModule_GetDict(m_disp);
+    PyObject* d_core = PyModule_GetDict(m_core);
+    if (!d_jt || !d_var || !d_ai || !d_disp || !d_core) return false;
+
+    // 1. Live delegate table matches canonical jittor._core.var.sigmoid
+    PyObject* jt_sig = PyDict_GetItem(d_jt, k_sigmoid);
+    PyObject* var_sig = PyDict_GetItem(d_var, k_sigmoid);
+    if (!jt_sig || jt_sig != var_sig || !native_op_delegate_matches(k_sigmoid, jt_sig))
+        return false;
+
+    // 2. Live jittor._core.var._native_sigmoid matches immutable C++ jittor_core.ops.sigmoid
+    PyObject* core_ops = PyDict_GetItem(d_core, k_ops);
+    PyObject* d_ops = (core_ops && PyModule_Check(core_ops)) ? PyModule_GetDict(core_ops) : nullptr;
+    PyObject* core_sig = d_ops ? PyDict_GetItem(d_ops, k_sigmoid) : nullptr;
+    if (!core_sig || PyDict_GetItem(d_var, k_native_sig) != core_sig)
+        return false;
+
+    // 3. Live _try_dispatch & dispatch selector bindings match canonical originals
+    PyObject* orig_try = PyDict_GetItem(d_ai, k_orig_try);
+    PyObject* orig_sel = PyDict_GetItem(d_ai, k_orig_sel);
+    PyObject* orig_dc = PyDict_GetItem(d_ai, k_orig_dc);
+    PyObject* orig_cands = PyDict_GetItem(d_ai, k_orig_cands);
+    PyObject* orig_bof = PyDict_GetItem(d_ai, k_orig_bof);
+    if (!orig_try || !orig_sel || !orig_dc || !orig_cands || !orig_bof) return false;
+    if (PyDict_GetItem(d_var, k_try_priv) != orig_try
+            || PyDict_GetItem(d_disp, k_try) != orig_try
+            || PyDict_GetItem(d_disp, k_sel) != orig_sel
+            || PyDict_GetItem(d_disp, k_dc) != orig_dc
+            || PyDict_GetItem(d_disp, k_cands) != orig_cands) {
+        return false;
+    }
+    PyObject** dc_dict_ptr = _PyObject_GetDictPtr(orig_dc);
+    if (!dc_dict_ptr || !*dc_dict_ptr || PyDict_GetItem(*dc_dict_ptr, k_bof) != orig_bof)
+        return false;
+    return true;
+}
+
 static PyObject* fast_torch_sigmoid_lazy_cuda(PyObject* x_obj) {
     if (has_blocking_torch_wrapper_state(x_obj) || has_custom_op_dispatch_obj(x_obj))
         return nullptr;
-    static PyObject* k_mod_jt = PyUnicode_InternFromString("jittor");
-    static PyObject* k_sigmoid = PyUnicode_InternFromString("sigmoid");
-    PyObject* mods = PyImport_GetModuleDict();
-    PyObject* m_jt = mods ? PyDict_GetItem(mods, k_mod_jt) : nullptr;
-    PyObject* d_jt = m_jt ? PyModule_GetDict(m_jt) : nullptr;
-    PyObject* jt_sig = d_jt ? PyDict_GetItem(d_jt, k_sigmoid) : nullptr;
-    if (!jt_sig || !native_op_delegate_matches(k_sigmoid, jt_sig)) return nullptr;
+    if (!sigmoid_python_bindings_canonical()) return nullptr;
     bool queried = false;
     if (!sigmoid_cuda_override_clear(queried)) return nullptr;
     if (queried) {
         if (!is_plain_compat_var(x_obj, nop_tensor_type, nop_param_type)
                 || has_blocking_torch_wrapper_state(x_obj)
-                || has_custom_op_dispatch_obj(x_obj)) {
+                || has_custom_op_dispatch_obj(x_obj)
+                || !sigmoid_python_bindings_canonical()) {
             return nullptr;
         }
     }
+    GraphEntryScope entry{true};
     auto* xh = GET_RAW_PTR(VarHolder, x_obj);
     Var* xv = xh->var;
     if (!xv || xv->is_meta) return nullptr;
@@ -6163,7 +6240,6 @@ static PyObject* fast_torch_sigmoid_lazy_cuda(PyObject* x_obj) {
             || xv->placement.device.backend != BackendId::Cuda) {
         return nullptr;
     }
-    GraphEntryScope entry{true};
     PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(nop_tensor_type));
     TensorPlacementScope place(xv->placement);
     static auto make_sig_unary = op_constructor<VarPtr, Var*, NanoString>("unary");

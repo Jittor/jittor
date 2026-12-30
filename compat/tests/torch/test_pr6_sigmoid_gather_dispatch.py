@@ -192,3 +192,50 @@ def test_torch_gather_autograd_override_device_ctx_and_strict_bounds():
     )
     res = run_python_child(["-c", oob_code], text=True, check=False, merge_stderr=True)
     assert res.returncode == 0, f"expected IndexError (rc=0), got rc={res.returncode}\n{res.stdout}"
+
+
+def test_lazy_sigmoid_respects_live_var_dispatch_monkeypatches():
+    """Lazy CUDA sigmoid must observe live jittor._core.var._try_dispatch and _native_sigmoid."""
+    if not _has_nvidia_cuda():
+        pytest.skip("requires NVIDIA CUDA")
+    import jittor._core.var as jt_var
+
+    x = torch.randn((32, 32), dtype=torch.float32, device="cuda", requires_grad=True)
+    jt.sync([x], True)
+    expected = 1.0 / (1.0 + np.exp(-x.detach().cpu().numpy()))
+
+    orig_try = jt_var._try_dispatch
+    orig_native = jt_var._native_sigmoid
+    hits = []
+    try:
+        def spy_try(op_name, *args, **kwargs):
+            if op_name == "tensor.sigmoid":
+                hits.append("try_dispatch")
+                return args[0] * 0.0 + 3.5
+            return orig_try(op_name, *args, **kwargs)
+
+        jt_var._try_dispatch = spy_try
+        y1 = torch.sigmoid(x)
+        np.testing.assert_allclose(y1.detach().cpu().numpy(), 3.5, atol=1e-6)
+        assert hits == ["try_dispatch"]
+    finally:
+        jt_var._try_dispatch = orig_try
+
+    hits.clear()
+    try:
+        def spy_native(inp):
+            hits.append("native_sigmoid")
+            return orig_native(inp) + 2.0
+
+        jt_var._native_sigmoid = spy_native
+        y2 = torch.sigmoid(x)
+        np.testing.assert_allclose(y2.detach().cpu().numpy(), expected + 2.0, atol=1e-5, rtol=1e-5)
+        assert hits == ["native_sigmoid"]
+    finally:
+        jt_var._native_sigmoid = orig_native
+
+    # Restored path matches exact forward & backward
+    y3 = torch.sigmoid(x)
+    np.testing.assert_allclose(y3.detach().cpu().numpy(), expected, atol=1e-5, rtol=1e-5)
+    gx, = torch.autograd.grad(y3.sum(), (x,))
+    np.testing.assert_allclose(gx.detach().cpu().numpy(), expected * (1.0 - expected), atol=1e-5, rtol=1e-5)

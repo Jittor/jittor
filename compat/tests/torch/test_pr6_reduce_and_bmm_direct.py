@@ -215,3 +215,95 @@ def test_direct_bmm_declines_tiny_f32_row_product_transpose_deterministic_and_ov
             np.matmul(a.float().cpu().numpy(), b.float().cpu().numpy()),
             rtol=2e-2, atol=2e-2,
         )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_full_reduce_boundaries_tails_and_special_values_both_paths(dtype):
+    """Exact 4K/16K crossover boundaries, odd vector tails, and non-finite values in both paths."""
+    _skip_unless_nvidia_cuda()
+    rng = np.random.default_rng(77)
+    atol = 1e-3 if dtype == torch.float32 else (2e-1 if dtype == torch.float16 else 5e-1)
+    mean_atol = 1e-4 if dtype == torch.float32 else 1e-2
+
+    with torch.no_grad():
+        for n in (4095, 4096, 4097, 16383, 16384, 16385, 131071, 131073):
+            arr = (rng.standard_normal(n) * 0.25).astype(np.float32)
+            t = _ready(torch.tensor(arr, device="cuda", dtype=dtype))
+            ref_arr = t.float().cpu().numpy().astype(np.float64)
+            s_out = t.sum()
+            m_out = t.mean()
+            assert s_out.is_finished and m_out.is_finished
+            np.testing.assert_allclose(s_out.float().cpu().item(), float(ref_arr.sum()), atol=atol, rtol=2e-2)
+            np.testing.assert_allclose(m_out.float().cpu().item(), float(ref_arr.mean()), atol=mean_atol, rtol=2e-2)
+
+        # Exercise NaN, +Inf, -Inf, +Inf + -Inf, and large-sum overflow in BOTH one-block (8192) & two-pass (65536)
+        for n in (8192, 65536):
+            for vals, check in [
+                ([float("nan")] + [1.0] * (n - 1), lambda v: np.isnan(v)),
+                ([float("inf")] + [1.0] * (n - 1), lambda v: np.isposinf(v)),
+                ([float("-inf")] + [1.0] * (n - 1), lambda v: np.isneginf(v)),
+                ([float("inf"), float("-inf")] + [1.0] * (n - 2), lambda v: np.isnan(v)),
+            ]:
+                t = _ready(torch.tensor(np.array(vals, dtype=np.float32), device="cuda", dtype=dtype))
+                assert check(t.sum().float().cpu().item()), f"sum failed for n={n}, dtype={dtype}"
+                assert check(t.mean().float().cpu().item()), f"mean failed for n={n}, dtype={dtype}"
+
+            # Large finite values whose sum overflows fp16 (65504) or fp32-partial (3.4e38)
+            big_val = 200.0 if dtype == torch.float16 else (1e35 if dtype == torch.float32 else 1e34)
+            t_big = _ready(torch.full((n,), big_val, device="cuda", dtype=dtype))
+            m_big = t_big.mean().float().cpu().item()
+            assert np.isfinite(m_big) and abs(m_big - big_val) / max(abs(big_val), 1.0) < 2e-2, (
+                f"mean overflow recovery failed for n={n}, dtype={dtype}: got {m_big}, expected {big_val}"
+            )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_full_reduce_scratch_cuda_graph_capture_and_replay(dtype):
+    """Two-pass full reduction with scratch buffer stays safe across CUDA graph capture & replay."""
+    _skip_unless_nvidia_cuda()
+    if not jt.core.graph_capture_supported():
+        pytest.skip("requires NVIDIA CUDA graph capture support")
+    rng = np.random.default_rng(99)
+    n = 65536  # > 16384 -> exercises two-pass full reduce with RAII scratch allocation
+    x_np1 = (rng.standard_normal(n) * 0.5).astype(np.float32)
+    x_np2 = (rng.standard_normal(n) * 0.5 + 0.25).astype(np.float32)
+    x = torch.tensor(x_np1, device="cuda", dtype=dtype)
+    x.sync(True, False)
+    handle = 0
+    s_out = None
+    m_out = None
+    try:
+        with torch.no_grad(), jt.flag_scope(keep_graph=1):
+            s_out = x.sum()
+            m_out = x.mean()
+            jt.sync([s_out, m_out], True, False)
+            assert jt.core.graph_capture_begin()
+            try:
+                jt.sync([s_out, m_out], False, False)
+            finally:
+                handle = jt.core.graph_capture_end()
+        assert handle, "full reduction graph must produce a captured CUDA graph"
+        jt.core.graph_bind_leaves(handle, [s_out, m_out])
+        for arr in (x_np1, x_np2):
+            src_typed = torch.tensor(arr, device="cuda", dtype=dtype)
+            src_typed.sync(True, False)
+            ref = src_typed.float().cpu().numpy().astype(np.float64)
+            x._copy_into(src_typed, False)
+            jt.core.graph_launch(handle)
+            jt.core.graph_wait()
+            got_s = torch.empty_like(s_out)
+            got_m = torch.empty_like(m_out)
+            got_s.sync(True, False)
+            got_m.sync(True, False)
+            got_s._copy_into(s_out, False)
+            got_m._copy_into(m_out, False)
+            atol = 1e-2 if dtype == torch.float32 else 5e-1
+            np.testing.assert_allclose(got_s.float().cpu().item(), float(ref.sum()), atol=atol, rtol=2e-2)
+            np.testing.assert_allclose(got_m.float().cpu().item(), float(ref.mean()), atol=2e-2, rtol=2e-2)
+    finally:
+        if handle:
+            jt.core.graph_release(handle)
+        if s_out is not None:
+            s_out._release_kept()
+        if m_out is not None:
+            m_out._release_kept()

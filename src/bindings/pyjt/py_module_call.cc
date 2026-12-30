@@ -1423,53 +1423,11 @@ void refresh_gelu_override_cache() {
     bool train_ok = kernel_cuda_has_no_candidates("nn.gelu.training")
         || (tr_impl.obj && kernel_cuda_sole_candidate("nn.gelu.training", tr_impl.obj));
     gelu_no_override_ok = train_ok && kernel_cuda_has_no_candidates("nn.gelu");
-    PyObject* modules = PyImport_GetModuleDict();
-    PyObject* gmod = modules
-        ? PyDict_GetItemString(modules, "jittor.backends.cuda.kernels.nn.gelu_training_cuda")
-        : nullptr;
-    bool inf_sole = false;
-    if (train_ok && gmod) {
-        PyObject* dispatch_mod = PyDict_GetItemString(modules, "jittor._runtime.dispatch");
-        if (dispatch_mod) {
-            PyObject* raw_cands = PyObject_CallMethod(
-                dispatch_mod, "_candidates", "ss", "nn.gelu.inference", "cuda");
-            if (raw_cands) {
-                PyObjHolder cands(raw_cands);
-                if (PySequence_Check(cands.obj) && PySequence_Size(cands.obj) == 1) {
-                    PyObject* raw_first = PySequence_GetItem(cands.obj, 0);
-                    if (raw_first) {
-                        PyObjHolder first(raw_first);
-                        PyObject* raw_impl = PyObject_GetAttrString(first.obj, "implementation");
-                        if (raw_impl) {
-                            PyObjHolder impl(raw_impl);
-                            PyObject* wrapped = PyObject_GetAttrString(impl.obj, "__wrapped__");
-                            if (wrapped) {
-                                Py_DECREF(impl.obj);
-                                impl.obj = wrapped;
-                            } else {
-                                PyErr_Clear();
-                            }
-                            PyObject* raw_mod = PyObject_GetAttrString(impl.obj, "__module__");
-                            PyObject* raw_name = PyObject_GetAttrString(impl.obj, "__name__");
-                            PyObjHolder mod_attr, name_attr;
-                            mod_attr.obj = raw_mod;
-                            name_attr.obj = raw_name;
-                            if (mod_attr.obj && PyUnicode_Check(mod_attr.obj)
-                                    && name_attr.obj && PyUnicode_Check(name_attr.obj)
-                                    && PyUnicode_CompareWithASCIIString(
-                                        mod_attr.obj,
-                                        "jittor.backends.cuda.kernels.nn.gelu_training_cuda") == 0
-                                    && PyUnicode_CompareWithASCIIString(
-                                        name_attr.obj, "gelu_inference_cuda") == 0) {
-                                inf_sole = true;
-                            }
-                        }
-                    }
-                }
-            }
-            PyErr_Clear();
-        }
-    }
+    PyObjHolder inf_impl;
+    inf_impl.obj = lookup_module_attr_wrapped(
+        "jittor.backends.cuda.kernels.nn.gelu_training_cuda", "_gelu_inference_cuda");
+    bool inf_sole = train_ok && inf_impl.obj
+        && kernel_cuda_sole_candidate("nn.gelu.inference", inf_impl.obj);
     gelu_inf_fast_ok = inf_sole;
     gelu_epilogue_override_ok = gelu_no_override_ok
         && (kernel_cuda_has_no_candidates("nn.gelu.inference") || inf_sole);
