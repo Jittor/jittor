@@ -714,10 +714,16 @@ def dropout_acl(x, p=0.5, is_train=False):
         return None
     if x.ndim <= 0 or int(x.numel()) <= 0 or not _dtype_in(x, _F16_F32_BF16):
         return None
+    slot = None
     step_capture = sys.modules.get("jittor._runtime.step_capture")
     if step_capture is not None and step_capture.active():
-        return None
-    return _lazy_op('dropout_op', 'DropoutACL')()(x, prob, True)
+        if (not step_capture.can_use_live_rng()
+                or not _lazy_op('dropout_op', 'ascendc_live_rng_supported')(x, prob, True)):
+            return None
+        slot = step_capture.live_rng_slot()
+        if slot is None:
+            return None
+    return _lazy_op('dropout_op', 'DropoutACL')()(x, prob, True, _live_rng_slot=slot)
 
 
 def softmax_supported(x, log=False, zero_all_neg_inf=False, dim=None):

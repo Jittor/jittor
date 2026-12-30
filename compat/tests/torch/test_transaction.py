@@ -42,6 +42,7 @@ def test_failed_target_install_replays_rolled_back_steps_with_same_state(monkeyp
     backend.runtime = RuntimeState(RuntimeContext(types.SimpleNamespace()))
     initial_state = get_tensor_state(backend)
     target = TorchNamespace(backend)
+    published_version = sys.modules.get("torch.torch_version")
     marker = object()
     calls = []
     fail = [True]
@@ -74,6 +75,9 @@ def test_failed_target_install_replays_rolled_back_steps_with_same_state(monkeyp
     assert get_tensor_state(backend) is state
     assert state[17] is marker
     assert target.local_api is marker
+    # This test installed a detached namespace without the version step.
+    # Rebinding its math delegates cannot replace another frontend's module.
+    assert sys.modules.get("torch.torch_version") is published_version
 
 
 def _context(transaction=None):

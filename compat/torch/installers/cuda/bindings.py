@@ -1,5 +1,8 @@
 """Publish the stable CUDA API objects on an explicit installation target."""
 
+from contextlib import AbstractContextManager
+from contextvars import ContextVar
+
 from .api import (
     CUDAGraph,
     _CUDAGraphContext,
@@ -11,10 +14,6 @@ from .api import (
     _DisableTorchDispatch,
     EXPECTED,
     OutOfMemoryError,
-    ProcessContext,
-    ProcessExitedException,
-    ProcessRaisedException,
-    StorageWeakRef,
     TensorType,
     TorchFunctionMode,
     _CUDA_TENSOR_TYPES,
@@ -107,14 +106,6 @@ from .api import (
     _api_mod_seed,
     _api_mod_set_device,
     _api_mod_synchronize,
-    _api_mp_get_all_sharing_strategies,
-    _api_mp_get_sharing_strategy,
-    _api_mp_reductions_rebuild_cuda_tensor,
-    _api_mp_reductions_rebuild_tensor,
-    _api_mp_reductions_reduce_tensor,
-    _api_mp_set_sharing_strategy,
-    _api_mp_spawn,
-    _api_mp_start_processes,
     _api_mps_current_allocated_memory,
     _api_mps_driver_allocated_memory,
     _api_mps_is_available,
@@ -154,6 +145,7 @@ from .api import (
     swallowed,
 )
 from ...context import InstallContext, registry_for
+from ...fidelity import Fidelity, register_fidelity
 
 
 class _LinAlgError(RuntimeError):
@@ -318,6 +310,11 @@ def _install_cuda(g, registry=None):
     g.cuda = cuda
     _modules["torch.cuda"] = cuda
     _modules["torch.cuda.memory"] = cuda.memory
+    # Create our CPU namespace before adding generic device helpers. Never
+    # attach compatibility methods to an ambient torch.cpu module.
+    cpu = _types.ModuleType("torch.cpu")
+    cpu.__path__ = []
+    _modules["torch.cpu"] = cpu
     for _dev_ns in ("mps", "cpu", "npu", "xpu", "mtia"):
         _mod = _modules.get("torch." + _dev_ns)
         if _mod is None:
@@ -347,46 +344,6 @@ def _install_cuda(g, registry=None):
             _mod.driver_allocated_memory = getattr(
                 _mod, "driver_allocated_memory", _api_mps_driver_allocated_memory)
         setattr(g, _dev_ns, _mod)
-
-    if "torch.multiprocessing" not in _modules:
-        import multiprocessing as _mp
-        _modules["torch.multiprocessing"] = _mp
-    g.multiprocessing = _modules["torch.multiprocessing"]
-    # PyTorch's torch.multiprocessing.spawn reports worker failures with these
-    # exceptions; the stdlib spawn module Jittor aliases does not define them.
-    # transformers.test_tensor_parallel_mixin imports them at module load, and
-    # causal-LM test modules import that mixin. The alias can be imported under
-    # either name, and an import performed before this one would create a
-    # second module object, so publish one patched module under both names.
-    import importlib as _importlib
-    _mp_spawn = _importlib.import_module("multiprocessing.spawn")
-    _modules["torch.multiprocessing.spawn"] = _mp_spawn
-    _mp_spawn.ProcessRaisedException = ProcessRaisedException
-    _mp_spawn.ProcessExitedException = ProcessExitedException
-    _mp_spawn.ProcessContext = ProcessContext
-    _mp_spawn.start_processes = _api_mp_start_processes
-    _mp_spawn.spawn = _api_mp_spawn
-    _mp_reductions = _types.ModuleType("torch.multiprocessing.reductions")
-    _mp_reductions.reduce_tensor = _api_mp_reductions_reduce_tensor
-    _mp_reductions.rebuild_cuda_tensor = _api_mp_reductions_rebuild_cuda_tensor
-    _mp_reductions.rebuild_tensor = _api_mp_reductions_rebuild_tensor
-    _mp_reductions.StorageWeakRef = StorageWeakRef
-    _modules["torch.multiprocessing.reductions"] = _mp_reductions
-    try:
-        g.multiprocessing.reductions = _mp_reductions
-        g.multiprocessing.spawn = _api_mp_spawn
-        g.multiprocessing.start_processes = _api_mp_start_processes
-        g.multiprocessing.ProcessContext = ProcessContext
-        g.multiprocessing.ProcessRaisedException = ProcessRaisedException
-        g.multiprocessing.ProcessExitedException = ProcessExitedException
-        if not hasattr(g.multiprocessing, "get_all_sharing_strategies"):
-            g.multiprocessing.get_all_sharing_strategies = _api_mp_get_all_sharing_strategies
-        if not hasattr(g.multiprocessing, "get_sharing_strategy"):
-            g.multiprocessing.get_sharing_strategy = _api_mp_get_sharing_strategy
-        if not hasattr(g.multiprocessing, "set_sharing_strategy"):
-            g.multiprocessing.set_sharing_strategy = _api_mp_set_sharing_strategy
-    except (AttributeError, TypeError) as exc:
-        swallowed("torch/installers/cuda/bindings.py _install_cuda: g.multiprocessing.reductions = _mp_reductions", exc)
 
     if "torch.overrides" not in _modules:
         overrides = _types.ModuleType("torch.overrides")
@@ -581,47 +538,77 @@ def _install_cuda(g, registry=None):
 
 def _install_version(g, registry=None):
     """Install torch.version for libraries that probe torch.cuda/hip versions."""
-    _modules = registry_for(g, registry).module_map
-    import types as _types
+    from ...core_install_api import TorchVersion
+
+    registry = registry_for(g, registry)
     torch_api_version = "2.11.0"
     jittor_version = getattr(g, "__jittor_version__", getattr(g, "__version__", getattr(jt, "__version__", None)))
-    g.__jittor_version__ = jittor_version
-    g.__torch_version__ = torch_api_version
-    version = _types.ModuleType("torch.version")
-    version.__version__ = torch_api_version
-    version.jittor = jittor_version
     compiler = getattr(jt, "compiler", None)
     config = getattr(compiler, "build_config", None)
+    cuda = hip = None
     if getattr(config, "has_rocm", False):
-        version.cuda = None
-        version.hip = config.resources.get("hip_version")
-        if not isinstance(version.hip, str) or not version.hip:
+        hip = config.resources.get("hip_version")
+        if not isinstance(hip, str) or not hip:
             raise RuntimeError("ROCm build metadata is missing the HIP SDK version")
     else:
         try:
             nv = getattr(compiler, "nvcc_version", None)
-            version.cuda = ".".join(map(str, nv[:2])) if nv else None
+            cuda = ".".join(map(str, nv[:2])) if nv else None
         except EXPECTED as exc:
-            swallowed("torch/installers/cuda/bindings.py _install_version: nv = getattr(getattr(jt, 'compiler', None), 'nvcc_versi...", exc)
-            version.cuda = None
-        version.hip = None
-    version.xpu = None
-    version.git_version = "jittor"
-    _modules["torch.version"] = version
-    g.version = version
-    from ...core_install_api import TorchVersion
-    torch_version_mod = _types.ModuleType("torch.torch_version")
-    torch_version_mod.TorchVersion = TorchVersion
-    torch_version_mod.internal_version = torch_api_version
-    torch_version_mod.__version__ = TorchVersion(torch_api_version)
-    _modules["torch.torch_version"] = torch_version_mod
-    g.torch_version = torch_version_mod
+            swallowed("torch.version.cuda", exc)
+
+    # Resolve build metadata and require positive registry ownership before
+    # reusing any pre-existing module (rejecting foreign modules even when
+    # bound on both the target attribute and the registry module map).
+    for attr in ("version", "torch_version", "__config__"):
+        fq = "torch." + attr
+        current = registry.get(fq)
+        target_val = vars(g).get(attr)
+        if current is not None:
+            if not registry.owns(fq, current) or (target_val is not None and target_val is not current):
+                raise RuntimeError("torch.%s already belongs to a different target" % attr)
+        elif target_val is not None and not registry.owns(fq, target_val):
+            raise RuntimeError("torch.%s already belongs to a different target" % attr)
+
+    from ....transaction import current_transaction, _MISSING
+
+    tx = current_transaction()
+
+    def _set_attr(obj, name, value):
+        # Assign a single ledger owner per mutation: the outer installation
+        # transaction snapshots and records root namespace (`g`) attributes via
+        # `record_object_diffs(g, ...)`, while reused child modules record
+        # directly on `vars(obj)` so rollback never double-undoes root attrs.
+        if tx is not None and obj is not g:
+            d = vars(obj)
+            old = d.get(name, _MISSING)
+            setattr(obj, name, value)
+            tx.record(d, name, old, value)
+        else:
+            setattr(obj, name, value)
+
+    _set_attr(g, "__jittor_version__", jittor_version)
+    _set_attr(g, "__torch_version__", torch_api_version)
+    version = registry.ensure("torch.version")
+    _set_attr(version, "__version__", torch_api_version)
+    _set_attr(version, "jittor", jittor_version)
+    _set_attr(version, "cuda", cuda)
+    _set_attr(version, "hip", hip)
+    _set_attr(version, "xpu", None)
+    _set_attr(version, "git_version", "jittor")
+    _set_attr(g, "version", version)
+    torch_version_mod = registry.ensure("torch.torch_version")
+    _set_attr(torch_version_mod, "TorchVersion", TorchVersion)
+    _set_attr(torch_version_mod, "internal_version", torch_api_version)
+    _set_attr(torch_version_mod, "__version__", TorchVersion(torch_api_version))
+    _set_attr(torch_version_mod, "__all__", ("TorchVersion",))
+    _set_attr(g, "torch_version", torch_version_mod)
+    register_fidelity("torch.torch_version.TorchVersion", TorchVersion, Fidelity.APPROXIMATE,
+                      "PEP 440 comparisons with string fallback and unchanged version text.")
     # Configuration queries describe the actual Jittor build behind the
     # Torch namespace. Do not advertise PyTorch's MKL sparse implementation
     # based on Jittor's optional oneDNN/BLAS libraries.
-    build_info = getattr(g, "__config__", None)
-    if build_info is None:
-        build_info = _modules.get("torch.__config__")
+    build_info = vars(g).get("__config__")
     if build_info is None:
         build_info = _types.ModuleType("torch.__config__")
     if not hasattr(build_info, "show"):
@@ -631,17 +618,17 @@ def _install_version(g, registry=None):
             return (f"Jittor {jittor_version} (Torch API {torch_api_version})\n"
                     f"  - {toolkit}\n"
                     "  - Torch native backend: USE_MKL=OFF")
-        build_info.show = _show_config
+        _set_attr(build_info, "show", _show_config)
     if not hasattr(build_info, "parallel_info"):
-        build_info.parallel_info = lambda: (
+        _set_attr(build_info, "parallel_info", lambda: (
             f"Jittor parallel backend (HIP {version.hip})" if version.hip
             else f"Jittor parallel backend (CUDA {version.cuda})" if version.cuda
             else "Jittor parallel backend (CPU)"
-        )
+        ))
     if not hasattr(build_info, "_cxx_flags"):
-        build_info._cxx_flags = lambda: ""
-    _modules["torch.__config__"] = build_info
-    g.__config__ = build_info
+        _set_attr(build_info, "_cxx_flags", lambda: "")
+    published_cfg = registry.publish("torch.__config__", build_info)
+    _set_attr(g, "__config__", published_cfg)
 
 
 def _install_accelerator(g, registry=None):
@@ -695,9 +682,191 @@ def _install_accelerator(g, registry=None):
         registry.publish("torch.accelerator", accelerator)
 
 
+class Stream:
+    """CPU stream handle matching torch.cpu.Stream."""
+
+    def __init__(self, priority: int = -1) -> None:
+        pass
+
+    def wait_stream(self, stream) -> None:
+        pass
+
+    def record_event(self) -> None:
+        pass
+
+    def wait_event(self, event) -> None:
+        pass
+
+
+class Event:
+    def query(self) -> bool:
+        return True
+
+    def record(self, stream=None) -> None:
+        pass
+
+    def synchronize(self) -> None:
+        pass
+
+    def wait(self, stream=None) -> None:
+        pass
+
+
+_current_cpu_stream = ContextVar("torch.cpu.current_stream", default=Stream())
+_cpu_stream_entries = ContextVar("torch.cpu.stream_entries", default=())
+
+
+class StreamContext(AbstractContextManager):
+    """Select a synchronous stream in the current Python context."""
+
+    def __init__(self, stream):
+        self.stream = stream
+
+    def __enter__(self):
+        if self.stream is not None:
+            token = _current_cpu_stream.set(self.stream)
+            _cpu_stream_entries.set(_cpu_stream_entries.get() + ((id(self), token),))
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if self.stream is not None:
+            entries = _cpu_stream_entries.get()
+            self_id = id(self)
+            for idx in range(len(entries) - 1, -1, -1):
+                if entries[idx][0] == self_id:
+                    token = entries[idx][1]
+                    _current_cpu_stream.reset(token)
+                    _cpu_stream_entries.set(entries[:idx] + entries[idx + 1:])
+                    return
+            raise RuntimeError("CPU StreamContext exited without entering in this context")
+
+
+def _cpu_is_available():
+    return True
+
+
+def _cpu_is_initialized():
+    return True
+
+
+def _cpu_synchronize(device=None):
+    # CPU streams expose no asynchronous scheduling.
+    return None
+
+
+def _cpu_current_device():
+    return "cpu"
+
+
+def _cpu_current_stream(device=None):
+    return _current_cpu_stream.get()
+
+
+def _cpu_stream(stream):
+    return StreamContext(stream)
+
+
+def _cpu_set_device(device):
+    return None
+
+
+def _cpu_device_count():
+    return 1
+
+
+def _cpu_flag_intersection(cpuinfo, allowed):
+    """Only expose instructions available on every CPU in the affinity set."""
+    features = {}
+    for block in cpuinfo.split("\n\n"):
+        fields = {}
+        for line in block.splitlines():
+            name, separator, value = line.partition(":")
+            if separator:
+                fields[name.strip()] = value.strip()
+        index = fields.get("processor")
+        if index and index.isdecimal():
+            features[int(index)] = set(fields.get("flags", "").split())
+    selected = features.keys() if allowed is None else allowed
+    if not selected or not all(index in features for index in selected):
+        return set()
+    return set.intersection(*(features[index] for index in selected))
+
+
+def _cpu_has_feature(name):
+    import os
+    try:
+        affinity = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
+        with open("/proc/cpuinfo", encoding="ascii", errors="replace") as stream:
+            return name in _cpu_flag_intersection(stream.read(), affinity)
+    except OSError:
+        return False
+
+
+def _cpu_avx2():
+    return _cpu_has_feature("avx2")
+
+
+def _cpu_avx512():
+    return _cpu_has_feature("avx512f")
+
+
+def _cpu_avx512_bf16():
+    return _cpu_has_feature("avx512_bf16")
+
+
+def _cpu_amx_tile():
+    return _cpu_has_feature("amx_tile")
+
+
+def _install_cpu(cpu):
+    cpu.__all__ = (
+        "is_available", "is_initialized", "synchronize", "current_device",
+        "current_stream", "stream", "set_device", "device_count", "Stream",
+        "StreamContext", "Event",
+    )
+    cpu.is_available = _cpu_is_available
+    cpu.is_initialized = _cpu_is_initialized
+    cpu.synchronize = _cpu_synchronize
+    cpu.current_device = _cpu_current_device
+    cpu.current_stream = _cpu_current_stream
+    cpu.stream = _cpu_stream
+    cpu.set_device = _cpu_set_device
+    cpu.device_count = _cpu_device_count
+    for query, func in (
+        ("_is_avx2_supported", _cpu_avx2),
+        ("_is_avx512_supported", _cpu_avx512),
+        ("_is_avx512_bf16_supported", _cpu_avx512_bf16),
+        ("_is_amx_tile_supported", _cpu_amx_tile),
+    ):
+        setattr(cpu, query, func)
+        register_fidelity(
+            "torch.cpu." + query,
+            func,
+            Fidelity.APPROXIMATE,
+            "Linux CPU flags intersected over process affinity. "
+            "Unavailable or incomplete flag data reports unsupported.",
+        )
+    cpu.Stream = Stream
+    cpu.StreamContext = StreamContext
+    cpu.Event = Event
+    detail = (
+        "Native-compatible logical CPU stream/device API. Stream/Event waiting, "
+        "recording, and CPU synchronize are no-ops; StreamContext only swaps "
+        "and restores a logical current stream. No asynchronous scheduling or "
+        "torch.compile equivalence is claimed."
+    )
+    for name in cpu.__all__:
+        register_fidelity(
+            "torch.cpu." + name,
+            getattr(cpu, name),
+            Fidelity.APPROXIMATE,
+            detail,
+        )
+
+
 def install(ctx):
     g = ctx.jittor_module
     _install_cuda(g, ctx.registry)
+    _install_cpu(g.cpu)
     _install_version(g, ctx.registry)
     _install_accelerator(g, ctx.registry)
     _register_cuda_fidelity(ctx)

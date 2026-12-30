@@ -433,11 +433,49 @@ void graph_record_mutated_storage(uint64 op_id, Var* target) {
     recording_mutated_targets.push_back({op_id, VarPtr(target)});
 }
 
-void graph_bind_leaves(int64 graph, const vector<VarHolder*>& roots) {
+void graph_bind_leaves(int64 graph, const vector<VarHolder*>& roots,
+                       const vector<VarHolder*>& exclude_leaves) {
     GraphLeaves leaves;
     auto existing = leaves_by_graph.find(graph);
     if (existing != leaves_by_graph.end())
         leaves.mutated_targets = std::move(existing->second.mutated_targets);
+    struct ExcludedSpan {
+        Allocator* allocator;
+        size_t allocation;
+        uint64 lo;
+        uint64 hi;
+    };
+    auto extract_span = [](Var* v, ExcludedSpan& out) -> bool {
+        const int64 span = v->storage_span_bytes();
+        if (!v->allocator || !v->allocation || span <= 0) return false;
+        const uint64 lo = static_cast<uint64>(v->storage_offset_bytes);
+        const uint64 uspan = static_cast<uint64>(span);
+        if (uspan > std::numeric_limits<uint64>::max() - lo) return false;
+        out = {v->allocator, v->allocation, lo, lo + uspan};
+        return true;
+    };
+    std::unordered_set<Var*> excluded;
+    vector<ExcludedSpan> excluded_spans;
+    excluded_spans.reserve(exclude_leaves.size());
+    for (auto* holder : exclude_leaves) {
+        if (!holder || !holder->var) continue;
+        Var* ev = holder->var;
+        excluded.insert(ev);
+        ExcludedSpan es;
+        if (extract_span(ev, es)) excluded_spans.push_back(es);
+    }
+    auto is_excluded = [&](Var* v) -> bool {
+        if (excluded.count(v)) return true;
+        ExcludedSpan vs;
+        if (!excluded_spans.empty() && extract_span(v, vs)) {
+            for (const auto& es : excluded_spans) {
+                if (vs.allocator == es.allocator && vs.allocation == es.allocation
+                        && vs.lo >= es.lo && vs.hi <= es.hi)
+                    return true;
+            }
+        }
+        return false;
+    };
     std::unordered_set<Var*> seen;
     std::unordered_set<Op*> seen_ops;
     vector<Var*> stack;
@@ -454,8 +492,10 @@ void graph_bind_leaves(int64 graph, const vector<VarHolder*>& roots) {
         // Recording skips that producer. Pin its bytes even when the caller
         // drops the kept graph immediately after binding (e.g. VJP seeds).
         if (v->is_finished() || !op || boundary || (v->mem_ptr && op->is_op(op_ids::array()))) {
-            leaves.vars.emplace_back(v);
-            leaves.addresses.push_back(v->mem_ptr);
+            if (!is_excluded(v)) {
+                leaves.vars.emplace_back(v);
+                leaves.addresses.push_back(v->mem_ptr);
+            }
             continue;
         }
         if (seen_ops.insert(op).second) {
@@ -904,6 +944,23 @@ vector<int64> fold_graph_constants(const vector<VarHolder*>& outputs,
     } clear_keep;
     runtime_executor().run_sync(frontier, false, false);
     return dependencies;
+}
+
+namespace {
+thread_local Var* g_capture_h2d_source_var = nullptr;
+} // namespace
+
+ScopedCaptureH2DSourceVar::ScopedCaptureH2DSourceVar(Var* src)
+    : prev(g_capture_h2d_source_var) {
+    g_capture_h2d_source_var = src;
+}
+
+ScopedCaptureH2DSourceVar::~ScopedCaptureH2DSourceVar() {
+    g_capture_h2d_source_var = prev;
+}
+
+Var* current_capture_h2d_source_var() {
+    return g_capture_h2d_source_var;
 }
 
 void graph_release(int64 graph) {

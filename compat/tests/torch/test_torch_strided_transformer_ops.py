@@ -27,6 +27,20 @@ def _torch_graph_ops():
     ]
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_short_rms_rows_use_single_round_view_kernel(dtype):
+    _skip_unless_cuda_compat()
+    rng = np.random.default_rng(33)
+    with torch.no_grad(), jt.flag_scope(auto_flush_ops=0):
+        source = torch.tensor(rng.standard_normal((3, 5, 288)), dtype=dtype, device="cuda")
+        weight = torch.tensor(rng.uniform(0.5, 1.5, size=256), dtype=dtype, device="cuda")
+        rows = source[:, :, 7:263].transpose(0, 1)
+        actual = F.rms_norm(rows, (256,), weight, 1e-5)
+        assert actual._producer_name() == "code"
+        expected = F.rms_norm(rows.contiguous(), (256,), weight, 1e-5)
+        np.testing.assert_array_equal(actual.float().cpu().numpy(), expected.float().cpu().numpy())
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_torch_rms_and_layer_norm_on_pitched_transposed_views(dtype):
     _skip_unless_cuda_compat()
