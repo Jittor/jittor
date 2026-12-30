@@ -111,6 +111,14 @@ struct Op : Node {
     // (e.g. dynamic broadcast reduction axes, setitem value-gradient reduction,
     // reshape target shape) while dynamic inputs/inference are still pending.
     virtual bool needs_concrete_shapes_for_grad() const { return false; }
+    // True if backward w.r.t. any currently-differentiable input of this op
+    // reads input slot `input_idx` as saved state. Overridden by ops with
+    // operand-specific backward dependencies to reject inference tensors eagerly
+    // without false-positiving on non-saved operands (e.g. `where` data branches).
+    virtual bool saves_input_for_backward(int input_idx) const {
+        (void)input_idx;
+        return false;
+    }
     static constexpr uint32 backend_mask = OpBackendAny;
     // The outputs until the op maker takes them over. Inline: almost every op
     // has exactly one, and a heap vector here was an allocation per operator.

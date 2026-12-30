@@ -196,21 +196,33 @@ void check_backward_storage_read_slow(Var* value) {
     auto* reads = op_tls.backward_storage_reads;
     if (!reads || !value) return;
     auto token = value->peek_storage_version();
+    const bool is_inf = PREDICT_BRANCH_NOT_TAKEN(value->flag(VarFlags::_inference_tensor));
     for (auto* scope = reads; scope; scope = scope->previous) {
-        if (!scope->read_saved_var && scope->op) {
+        if (scope->op && (!scope->read_saved_var || is_inf)) {
             const Op* op = scope->op;
+            bool belongs = false;
             for (const auto& e : op->_inputs) {
                 if (!e.is_control() && e.node == value) {
-                    scope->read_saved_var = true;
+                    belongs = true;
                     break;
                 }
             }
-            if (!scope->read_saved_var) {
+            if (!belongs) {
                 for (const auto& e : op->_outputs) {
                     if (e.node == value) {
-                        scope->read_saved_var = true;
+                        belongs = true;
                         break;
                     }
+                }
+            }
+            if (belongs) {
+                scope->read_saved_var = true;
+                if (PREDICT_BRANCH_NOT_TAKEN(is_inf)) {
+                    USER_CHECK(false)
+                        << "Inference tensors cannot be saved for backward. Please do not use "
+                           "Tensors created in inference mode in computation tracked by autograd. "
+                           "To work around this, you can make a clone to get a normal tensor and "
+                           "use it in autograd.";
                 }
             }
         }
@@ -996,14 +1008,26 @@ void Op::init() {
     if (record_saved_versions)
         saved_storage_versions.reserve(post_n_inputs + _outputs.size());
     if (!manual_set_vnbb || record_saved_versions) {
+        const bool check_eager_inf = record_saved_versions && !is_storage_view();
+        int inp_idx = 0;
         for (Var* v : inputs()) {
             if (!manual_set_vnbb)
                 v->set_flag(VarFlags::_needed_by_backward);
+            if (PREDICT_BRANCH_NOT_TAKEN(
+                    check_eager_inf && v->flag(VarFlags::_inference_tensor)
+                    && saves_input_for_backward(inp_idx))) {
+                USER_CHECK(false)
+                    << "Inference tensors cannot be saved for backward. Please do not use "
+                       "Tensors created in inference mode in computation tracked by autograd. "
+                       "To work around this, you can make a clone to get a normal tensor and "
+                       "use it in autograd.";
+            }
             if (record_saved_versions) {
                 auto token = v->peek_storage_version();
                 uint64 ver = token ? token->value.load(std::memory_order_relaxed) : 0;
                 saved_storage_versions.push_back({move(token), ver, v->id});
             }
+            ++inp_idx;
         }
     }
     // A negative extent is an allocation upper bound until execution resolves
@@ -1036,6 +1060,12 @@ void Op::init() {
         }
     }
     cached_meta_state = output_meta ? 1 : 0;
+    if (first_init && is_storage_view() && !_inputs.empty() && !_inputs[0].is_control()
+            && _inputs[0].node->is_var()) {
+        const int inf = _inputs[0].node->var()->flag(VarFlags::_inference_tensor);
+        for (Var* v : outputs())
+            v->set_flag(VarFlags::_inference_tensor, inf);
+    }
     if (first_init && !metadata_only && is_storage_view()) {
         if (_inputs.size() == 1 && !_inputs[0].is_control()
                 && !all_inputs_stopped && !runtime_flag_no_grad())
