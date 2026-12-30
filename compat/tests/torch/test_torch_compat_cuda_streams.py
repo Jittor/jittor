@@ -302,34 +302,44 @@ class TestCudaStreams(unittest.TestCase):
                 cuda_pending.record_stream(torch.cuda.default_stream())
                 self.assertTrue(cuda_pending.is_finished)
 
+    def test_stream_context_restores_native_stream_after_inner_set_stream(self):
+        """Entering StreamContext on the already-current stream or same-handle alias restores native stream after inner set_stream."""
+        from unittest import mock
+        from jittor.compat.torch.installers.cuda import api as cuda_api
+
+        prev = torch.cuda.current_stream()
+        dev_idx = prev._device_index()
+        prev_h = int(prev.cuda_stream)
+        same_handle_alias = cuda_api._Stream(device=dev_idx, _is_default=True)
+        same_handle_alias.cuda_stream = prev_h
+        other = cuda_api._Stream(device=dev_idx, _is_default=True)
+        other.cuda_stream = prev_h + 42
+        expected_calls = [(dev_idx, prev_h + 42), (dev_idx, prev_h)]
+        recorded = []
+
+        def _fake_set(d, handle):
+            recorded.append((int(d), int(handle)))
+
+        with mock.patch.object(cuda_api, "_has_native_cuda_device", return_value=True), \
+                mock.patch.object(cuda_api, "_CUDA_USER_STREAM_SET_CURRENT", side_effect=_fake_set), \
+                mock.patch.object(cuda_api, "_flush_lazy_ops_async", return_value=None):
+            for label, target in (("same_object", prev), ("same_handle_alias", same_handle_alias)):
+                with self.subTest(case=label, exit="normal"):
+                    recorded.clear()
+                    with torch.cuda.StreamContext(target):
+                        torch.cuda.set_stream(other)
+                    self.assertIs(torch.cuda.current_stream(), prev)
+                    self.assertEqual(recorded, expected_calls)
+
+                with self.subTest(case=label, exit="exception"):
+                    recorded.clear()
+                    with self.assertRaisesRegex(RuntimeError, "boom"):
+                        with torch.cuda.StreamContext(target):
+                            torch.cuda.set_stream(other)
+                            raise RuntimeError("boom")
+                    self.assertIs(torch.cuda.current_stream(), prev)
+                    self.assertEqual(recorded, expected_calls)
+
+
 if __name__ == "__main__":
     unittest.main()
-
-
-def test_stream_context_restores_native_stream_after_inner_set_stream():
-    """Entering StreamContext on the already-current stream must still restore the native stream if the body switches streams."""
-    from unittest import mock
-    from compat.torch.installers.cuda import api as cuda_api
-
-    prev = torch.cuda.current_stream()
-    other = torch.cuda.Stream()
-    recorded = []
-
-    def _fake_set(dev_idx, handle):
-        recorded.append((int(dev_idx), int(handle)))
-
-    with mock.patch.object(cuda_api, "_has_native_cuda_device", return_value=True), \
-            mock.patch.object(cuda_api, "_CUDA_USER_STREAM_SET_CURRENT", side_effect=_fake_set), \
-            mock.patch.object(cuda_api, "_flush_lazy_ops_async", return_value=None):
-        with torch.cuda.StreamContext(prev):
-            torch.cuda.set_stream(other)
-        assert torch.cuda.current_stream() is prev
-        assert recorded[-1][1] == int(prev.cuda_stream)
-
-        recorded.clear()
-        with pytest.raises(RuntimeError, match="boom"):
-            with torch.cuda.StreamContext(prev):
-                torch.cuda.set_stream(other)
-                raise RuntimeError("boom")
-        assert torch.cuda.current_stream() is prev
-        assert recorded[-1][1] == int(prev.cuda_stream)
