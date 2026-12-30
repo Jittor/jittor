@@ -1646,6 +1646,14 @@ def _is_stateful_component(value):
             and callable(getattr(value, "load_state_dict", None)))
 
 
+def _distributed_sampler(loader):
+    # A supplied BatchSampler can own the distributed index sampler directly.
+    sampler = getattr(getattr(loader, "batch_sampler", None), "sampler", None)
+    if sampler is None:
+        sampler = getattr(loader, "sampler", None)
+    return sampler if isinstance(sampler, _DistributedSampler) else None
+
+
 def _stateful_sampler(loader):
     # An explicit batch sampler owns the plan. It can expose its own epoch
     # state or wrap a stateful index sampler (e.g. BatchSampler).
@@ -1825,7 +1833,7 @@ class _StatefulLoaderState:
             return bool(self._iterable_dataset)
         return isinstance(dataset, _IterableDataset) or not hasattr(dataset, "__len__")
 
-    def _loader_config(self, expected=None):
+    def _loader_config(self, expected=None, *, restoring=False):
         config = {key: getattr(self, key, None) for key in (
             "batch_size", "drop_last", "num_workers", "persistent_workers")}
         if not self._is_iterable_loader() and hasattr(self.dataset, "__len__"):
@@ -1835,6 +1843,20 @@ class _StatefulLoaderState:
             config["auto_collation"] = bool(getattr(self, "_auto_collation", False))
             if expected is not None and "auto_collation" not in expected:
                 expected = dict(expected, auto_collation=config["auto_collation"])
+        sampler = _distributed_sampler(self)
+        if sampler is not None:
+            topology = {name: getattr(sampler, name) for name in (
+                "rank", "num_replicas", "seed", "shuffle", "drop_last", "epoch")}
+            if restoring:
+                # A legacy rank-local plan has no proof of ownership. Keep
+                # accepting legacy snapshots for non-distributed loaders.
+                saved = (expected or {}).get("distributed_sampler")
+                if not isinstance(saved, dict) or any(
+                        type(saved.get(k)) is not type(v) for k, v in topology.items()):
+                    raise ValueError("Invalid or missing distributed sampler configuration")
+                # Each rank restores its own epoch, never the sender's rank.
+                topology["epoch"] = saved["epoch"]
+            config["distributed_sampler"] = topology
         if expected is not None and expected != config:
             raise ValueError("StatefulDataLoader configuration changed since the snapshot")
         return config
@@ -1955,7 +1977,7 @@ class _StatefulLoaderState:
         # Older version-one checkpoints did not record loader configuration.
         if "configuration" in state_dict and not isinstance(state_dict["configuration"], dict):
             raise ValueError("Invalid StatefulDataLoader configuration")
-        config = self._loader_config(state_dict.get("configuration"))
+        config = self._loader_config(state_dict.get("configuration"), restoring=True)
         active = state_dict["in_epoch"]
         if type(active) is not bool or type(state_dict[flag]) is not bool:
             raise ValueError("Invalid StatefulDataLoader checkpoint flags")
@@ -1983,6 +2005,8 @@ class _StatefulLoaderState:
         copied = _copy_data.deepcopy(state_dict)
         if copied[payload] is not None:
             target.load_state_dict(_copy_data.deepcopy(copied[payload]))
+        if "distributed_sampler" in config:
+            _distributed_sampler(self).set_epoch(config["distributed_sampler"]["epoch"])
         self._stateful_config = config
         self._stateful_active = None
         self._stateful_pending = copied

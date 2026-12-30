@@ -1,4 +1,5 @@
 """StatefulDataLoader checkpoint/resume tests across iterable, map, and CUDA workloads."""
+import copy
 import pickle
 import unittest
 
@@ -136,6 +137,93 @@ class TestStatefulDataLoader(unittest.TestCase):
         dataset.pop()
         with self.assertRaisesRegex(ValueError, "configuration"):
             loader.state_dict()
+
+    def test_distributed_sampler_snapshot_restores_epoch_and_rejects_foreign_plans(self):
+        dataset = list(range(12))
+
+        def loader(**changes):
+            options = dict(rank=0, num_replicas=2, shuffle=False, seed=17, drop_last=False)
+            sampler = torch.utils.data.DistributedSampler(dataset, **dict(options, **changes))
+            return StatefulDataLoader(dataset, sampler=sampler, batch_size=2, collate_fn=list)
+
+        source = loader()
+        source.sampler.set_epoch(4)
+        iterator = iter(source)
+        self.assertEqual(next(iterator), [0, 2])
+        state = source.state_dict()
+        for changed in (dict(rank=1), dict(num_replicas=3), dict(seed=19),
+                        dict(shuffle=True), dict(drop_last=True)):
+            with self.subTest(changed=changed):
+                other = loader(**changed)
+                other.sampler.set_epoch(9)
+                live = iter(other)
+                next(live)
+                before = other.state_dict()
+                with self.assertRaisesRegex(ValueError, "sampler|configuration"):
+                    other.load_state_dict(state)
+                self.assertEqual(other.state_dict(), before)
+                self.assertEqual(other.sampler.epoch, 9)
+        resumed = loader()
+        resumed.load_state_dict(state)
+        self.assertEqual(resumed.sampler.epoch, 4)
+        self.assertEqual(list(resumed), [[4, 6], [8, 10]])
+        self.assertEqual(list(iterator), [[4, 6], [8, 10]])
+
+    def test_distributed_sampler_resume_retains_shuffle_epoch(self):
+        dataset = list(range(16))
+
+        def make(world_size=2):
+            sampler = torch.utils.data.DistributedSampler(dataset, rank=1, num_replicas=world_size,
+                                                          shuffle=True, seed=42)
+            return StatefulDataLoader(dataset, sampler=sampler, batch_size=2, collate_fn=list)
+
+        original, resumed = make(), make()
+        original.sampler.set_epoch(7)
+        iterator = iter(original)
+        next(iterator)
+        state = original.state_dict()
+        resumed.load_state_dict(state)
+        self.assertEqual(resumed.sampler.epoch, 7)
+        self.assertEqual(list(resumed), list(iterator))
+        self.assertEqual(list(resumed), list(original))
+
+        # Both worlds yield four indices per rank. Batch counts and index
+        # bounds alone cannot detect an unrelated partition.
+        source, other = make(4), make(5)
+        self.assertEqual(len(source.sampler), len(other.sampler))
+        next(iter(source))
+        with self.assertRaisesRegex(ValueError, "configuration"):
+            other.load_state_dict(source.state_dict())
+
+    def test_wrapped_distributed_sampler_requires_typed_rank_metadata(self):
+        dataset = list(range(8))
+
+        def make(rank):
+            sampler = torch.utils.data.DistributedSampler(dataset, rank=rank, num_replicas=2,
+                                                          shuffle=False)
+            batches = torch.utils.data.BatchSampler(sampler, batch_size=2, drop_last=False)
+            return StatefulDataLoader(dataset, batch_sampler=batches, collate_fn=list)
+
+        original, resumed = make(0), make(1)
+        self.assertEqual(next(iter(original)), [0, 2])
+        state = original.state_dict()
+        with self.assertRaisesRegex(ValueError, "configuration"):
+            resumed.load_state_dict(state)
+        target = make(0)
+        for field in ("rank", "epoch"):
+            bad = copy.deepcopy(state)
+            bad["configuration"]["distributed_sampler"][field] = False
+            with self.assertRaisesRegex(ValueError, "configuration"):
+                target.load_state_dict(bad)
+        legacy = copy.deepcopy(state)
+        del legacy["configuration"]["distributed_sampler"]
+        with self.assertRaisesRegex(ValueError, "configuration"):
+            target.load_state_dict(legacy)
+        del legacy["configuration"]
+        with self.assertRaisesRegex(ValueError, "configuration"):
+            target.load_state_dict(legacy)
+        target.load_state_dict(state)
+        self.assertEqual(list(target), [[4, 6]])
 
     def test_invalid_batch_plan_does_not_replace_pending_resume(self):
         loader = StatefulDataLoader(list(range(4)), batch_size=2, collate_fn=list)
