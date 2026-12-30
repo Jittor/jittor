@@ -262,7 +262,11 @@ def npu_fusion_attention(
     next_tockens=2147483647, inner_precise=0, prefix=None, actual_seq_qlen=None,
     actual_seq_kvlen=None, sparse_mode=0, *, softmax_layout=None, sync=False,
 ):
-    """Run the ACL FlashAttention2 subset used by Transformers."""
+    """Run ACL FlashAttention2 and return non-differentiable softmax statistics.
+
+    Only the attention result has a backward rule. The native kernel saves
+    maximum and denominator for that backward, independent of the public views.
+    """
     if (input_layout not in ("BSND", "TND") or keep_prob != 1.0
             or sparse_mode not in (0, 2, 3) or pse is not None
             or padding_mask is not None or prefix is not None
@@ -311,7 +315,7 @@ def npu_fusion_attention(
     with tensor_frontend(get_install_context(jt).state["Var"], like=query):
         result, maximum, denominator = kernel(
             query, key, value, attenMask=atten_mask, return_statistics=True)
-    return result, maximum, denominator, None, 0, 0, 0
+        return result, maximum.detach(), denominator.detach(), None, 0, 0, 0
 
 
 #: Published as refusals rather than left to the shared placeholders, which
