@@ -1019,5 +1019,116 @@ class TestMlaCacheOps(unittest.TestCase):
                 self.assertEqual(int(jt.nn.paged_cache_gather(cc, cbt, ccu).placement_backend), 0)
 
 
+    def test_invalid_rope_position_nonfinite_pe_grad_isolation(self):
+        """P1-2: Invalid RoPE tokens with Inf/NaN PE must not contaminate row-0 cos/sin grads."""
+        with jt.flag_scope(use_cuda=0):
+            nope = jt.array(np.ones((3, 2, 4), dtype=np.float32), dtype="float32")
+            pe_np = np.array(
+                [
+                    [[1.5, -0.5, 2.0, 0.25], [-1.0, 0.75, 0.5, -1.25]],
+                    [[np.inf, -np.inf, np.nan, 1.0], [np.nan, np.inf, -np.inf, 2.0]],
+                    [[np.nan, 3.0, np.inf, -np.inf], [1.0, np.nan, 2.0, np.inf]],
+                ],
+                dtype=np.float32,
+            )
+            cs_np = np.array(
+                [
+                    [0.8, 0.6, 0.6, -0.8],
+                    [0.5, 0.8660254, 0.8660254, -0.5],
+                ],
+                dtype=np.float32,
+            )
+            pos = jt.array([0, -1, 5], dtype="int64")
+            for interleaved in (True, False):
+                pe = jt.array(pe_np, dtype="float32")
+                cs = jt.array(cs_np, dtype="float32")
+                pe.requires_grad = True
+                cs.requires_grad = True
+                out = jt.nn.mla_concat(
+                    nope,
+                    pe,
+                    broadcast_pe=False,
+                    positions=pos,
+                    cos_sin_cache=cs,
+                    rotary_interleaved=interleaved,
+                )
+                loss = (out * jt.array(np.arange(1, out.numel() + 1, dtype=np.float32).reshape(out.shape))).sum()
+                g_pe, g_cs = jt.grad(loss, [pe, cs])
+                g_pe_np = g_pe.numpy()
+                g_cs_np = g_cs.numpy()
+                self.assertTrue(np.all(np.isfinite(g_pe_np)), f"non-finite g_pe ({interleaved}): {g_pe_np}")
+                self.assertTrue(np.all(np.isfinite(g_cs_np)), f"non-finite g_cs ({interleaved}): {g_cs_np}")
+                np.testing.assert_array_equal(g_pe_np[1:], np.zeros_like(g_pe_np[1:]))
+                np.testing.assert_array_equal(g_cs_np[1:], np.zeros_like(g_cs_np[1:]))
+                # Compare row-0 grads against clean single-token reference (no invalid tokens)
+                pe_ref = jt.array(pe_np[:1], dtype="float32")
+                cs_ref = jt.array(cs_np, dtype="float32")
+                pe_ref.requires_grad = True
+                cs_ref.requires_grad = True
+                out_ref = jt.nn.mla_concat(
+                    nope[:1],
+                    pe_ref,
+                    broadcast_pe=False,
+                    positions=pos[:1],
+                    cos_sin_cache=cs_ref,
+                    rotary_interleaved=interleaved,
+                )
+                w0 = jt.array(np.arange(1, out_ref.numel() + 1, dtype=np.float32).reshape(out_ref.shape))
+                g_pe_ref, g_cs_ref = jt.grad((out_ref * w0).sum(), [pe_ref, cs_ref])
+                np.testing.assert_allclose(g_pe_np[:1], g_pe_ref.numpy(), rtol=1e-5, atol=1e-6)
+                np.testing.assert_allclose(g_cs_np, g_cs_ref.numpy(), rtol=1e-5, atol=1e-6)
+
+    @unittest.skipUnless(jt.has_cuda, "requires CUDA")
+    def test_cuda_frozen_leaves_dispatch_and_multiwarp_duplicate_slots(self):
+        """P2-4 & P1-1: Reversibly frozen leaves outside no_grad hit CUDA; multi-warp duplicate slots are deterministic."""
+        import importlib
+        mla_mod = importlib.import_module("jittor.nn.mla_cache")
+        orig_select = mla_mod.select_kernel
+        dispatched = []
+
+        def spy_select(name, *args, **kwargs):
+            kernel = orig_select(name, *args, **kwargs)
+            dispatched.append((name, kernel is not None))
+            return kernel
+
+        with jt.flag_scope(use_cuda=1):
+            nope = jt.array(np.random.randn(4, 2, 8).astype(np.float32), dtype="float32")
+            pe = jt.array(np.random.randn(4, 2, 4).astype(np.float32), dtype="float32")
+            pos = jt.array([0, 1, 2, 3], dtype="int64")
+            cs = jt.array(np.ones((8, 4), dtype=np.float32), dtype="float32")
+            # Reversibly frozen leaves (requires_grad=False without stop_grad()) outside no_grad()
+            nope.requires_grad = False
+            pe.requires_grad = False
+            cs.requires_grad = False
+            mla_mod.select_kernel = spy_select
+            try:
+                out_g = jt.nn.mla_concat(nope, pe, positions=pos, cos_sin_cache=cs)
+                out_g.sync()
+            finally:
+                mla_mod.select_kernel = orig_select
+            self.assertIn(("nn.mla_concat_cuda", True), dispatched)
+            with jt.flag_scope(use_cuda=0):
+                out_c = jt.nn.mla_concat(nope.cpu(), pe.cpu(), positions=pos.cpu(), cos_sin_cache=cs.cpu())
+            np.testing.assert_allclose(out_g.numpy(), out_c.numpy(), rtol=1e-5, atol=1e-6)
+
+            # Multi-warp duplicate slots (512 tokens all hitting a handful of slots)
+            with jt.no_grad():
+                n_tok = 512
+                slots_np = np.array([i % 7 for i in range(n_tok)], dtype=np.int64)
+                lat_np = np.arange(n_tok * 128, dtype=np.float32).reshape(n_tok, 128) * 1e-3
+                pe_np = np.arange(n_tok * 4, dtype=np.float32).reshape(n_tok, 4) * 1e-2
+                cache_g = jt.zeros((4, 4, 132), dtype="float32")
+                jt.nn.mla_concat_and_cache(
+                    jt.array(lat_np), jt.array(pe_np), cache_g, jt.array(slots_np), inplace=True,
+                )
+                cache_g.sync()
+                with jt.flag_scope(use_cuda=0):
+                    cache_c = jt.zeros((4, 4, 132), dtype="float32")
+                    jt.nn.mla_concat_and_cache(
+                        jt.array(lat_np), jt.array(pe_np), cache_c, jt.array(slots_np), inplace=True,
+                    )
+                np.testing.assert_allclose(cache_g.numpy(), cache_c.numpy(), rtol=0.0, atol=0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

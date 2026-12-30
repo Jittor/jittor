@@ -206,8 +206,7 @@ __device__ __forceinline__ bool block_is_slot_winner(
         const unsigned long long* __restrict__ bucket_max_tok_p1,
         int64_t tok,
         int64_t slot,
-        int64_t bucket_len,
-        int* s_superseded) {
+        int64_t bucket_len) {
     const unsigned long long hi_p1 = bucket_max_tok_p1[slot % bucket_len];
     if (hi_p1 == static_cast<unsigned long long>(tok + 1)) {
         return true;
@@ -216,19 +215,15 @@ __device__ __forceinline__ bool block_is_slot_winner(
         return false;
     }
     const int64_t hi_tok = static_cast<int64_t>(hi_p1 - 1ULL);
-    if (threadIdx.x == 0) *s_superseded = 0;
-    __syncthreads();
+    int found = 0;
     for (int64_t j = tok + 1 + static_cast<int64_t>(threadIdx.x);
          j <= hi_tok; j += static_cast<int64_t>(blockDim.x)) {
         if (static_cast<int64_t>(slots[j]) == slot) {
-            *s_superseded = 1;
+            found = 1;
             break;
         }
     }
-    __syncthreads();
-    const bool ok = (*s_superseded == 0);
-    __syncthreads();
-    return ok;
+    return __syncthreads_or(found) == 0;
 }
 
 template <typename LatT, typename PeT, typename SlotT, typename CacheT>
@@ -243,13 +238,12 @@ __global__ void mla_concat_cache_copy_kernel(
         int64_t dim_pe,
         int64_t slot_capacity,
         int64_t bucket_len) {
-    __shared__ int s_superseded;
     const int64_t width = dim_latent + dim_pe;
     for (int64_t tok = static_cast<int64_t>(blockIdx.x);
          tok < tokens; tok += static_cast<int64_t>(gridDim.x)) {
         const int64_t slot = static_cast<int64_t>(slots[tok]);
         if (slot < 0 || slot >= slot_capacity) continue;
-        if (!block_is_slot_winner(slots, bucket_max_tok_p1, tok, slot, bucket_len, &s_superseded)) {
+        if (!block_is_slot_winner(slots, bucket_max_tok_p1, tok, slot, bucket_len)) {
             continue;
         }
         const LatT* l_ptr = latent + tok * dim_latent;
@@ -282,14 +276,13 @@ __global__ void mla_concat_cache_rope_kernel(
         int64_t max_pos,
         int64_t slot_capacity,
         int64_t bucket_len) {
-    __shared__ int s_superseded;
     const int64_t width = dim_latent + dim_pe;
     const int64_t half = dim_pe / 2;
     for (int64_t tok = static_cast<int64_t>(blockIdx.x);
          tok < tokens; tok += static_cast<int64_t>(gridDim.x)) {
         const int64_t slot = static_cast<int64_t>(slots[tok]);
         if (slot < 0 || slot >= slot_capacity) continue;
-        if (!block_is_slot_winner(slots, bucket_max_tok_p1, tok, slot, bucket_len, &s_superseded)) {
+        if (!block_is_slot_winner(slots, bucket_max_tok_p1, tok, slot, bucket_len)) {
             continue;
         }
         const int64_t pos = static_cast<int64_t>(positions[tok]);
@@ -412,7 +405,6 @@ __global__ void quantize_and_cache_mla_kernel(
     __shared__ float s_amax[256];
     __shared__ int s_nan[256];
     __shared__ float s_scale;
-    __shared__ int s_superseded;
     const int tid = threadIdx.x;
     const int64_t total_tg = tokens * num_groups;
     for (int64_t tg = static_cast<int64_t>(blockIdx.x);
@@ -421,7 +413,7 @@ __global__ void quantize_and_cache_mla_kernel(
         const int64_t grp = tg - tok * num_groups;
         const int64_t slot = static_cast<int64_t>(slots[tok]);
         if (slot < 0 || slot >= slot_capacity) continue;
-        if (!block_is_slot_winner(slots, bucket_max_tok_p1, tok, slot, bucket_len, &s_superseded)) {
+        if (!block_is_slot_winner(slots, bucket_max_tok_p1, tok, slot, bucket_len)) {
             continue;
         }
 
@@ -505,7 +497,6 @@ __global__ void quantize_and_cache_indexer_kernel(
     __shared__ float s_amax[256];
     __shared__ int s_nan[256];
     __shared__ float s_scale;
-    __shared__ int s_superseded;
     const int tid = threadIdx.x;
     const int64_t total_tg = tokens * num_groups;
     const int64_t block_stride = block_size * row_bytes;
@@ -518,7 +509,7 @@ __global__ void quantize_and_cache_indexer_kernel(
         const int64_t grp = tg - tok * num_groups;
         const int64_t slot = static_cast<int64_t>(slots[tok]);
         if (slot < 0 || slot >= slot_capacity) continue;
-        if (!block_is_slot_winner(slots, bucket_max_tok_p1, tok, slot, bucket_len, &s_superseded)) {
+        if (!block_is_slot_winner(slots, bucket_max_tok_p1, tok, slot, bucket_len)) {
             continue;
         }
 

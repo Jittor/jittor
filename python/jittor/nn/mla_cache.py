@@ -27,6 +27,7 @@ import numpy as np
 
 from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._core.var import device_scope_like as _device_scope_like
+from jittor._runtime.core_api import _output_requires_grad
 from jittor._runtime.dispatch import select_kernel
 
 _FLOAT_DTYPES = ("float16", "bfloat16", "float32", "float64")
@@ -249,7 +250,10 @@ def _apply_rope_portable(pe, positions, cos_sin_cache, rotary_interleaved, out_d
     else:
         valid_mask = in_bounds.unsqueeze(1)
 
-    pe_c = pe.cast(compute_dtype)
+    cos = jt.where(valid_mask, cos, jt.zeros_like(cos))
+    sin = jt.where(valid_mask, sin, jt.zeros_like(sin))
+    pe_raw = pe.cast(compute_dtype)
+    pe_c = jt.where(valid_mask, pe_raw, jt.zeros_like(pe_raw))
     if rotary_interleaved:
         pair_shape = tuple(int(s) for s in pe.shape[:-1]) + (half, 2)
         pairs = pe_c.reshape(pair_shape)
@@ -271,9 +275,7 @@ def _apply_rope_portable(pe, positions, cos_sin_cache, rotary_interleaved, out_d
 
 
 def _needs_grad(jt, *tensors):
-    if jt.flags.no_grad:
-        return False
-    return any(isinstance(t, jt.Var) and not t.is_stop_grad() for t in tensors)
+    return _output_requires_grad(*tensors)
 
 
 def mla_concat(
@@ -410,8 +412,9 @@ def mla_concat_and_cache(
         key_pe: 2D ``[tokens, dim_pe]`` float tensor matching ``latent.dtype``.
         kv_cache: 3D ``[num_blocks, block_size, dim_latent + dim_pe]`` cache.
         slot_mapping: 1D ``[tokens]`` integer slot indices; slots ``< 0`` or
-            ``>= num_blocks * block_size`` are skipped. Active slots must be
-            distinct for parallel scatter.
+            ``>= num_blocks * block_size`` are skipped. When multiple tokens
+            map to the same valid slot, deterministic last-token-wins
+            semantics apply.
         positions: optional 1D ``[tokens]`` integer positions for RoPE on ``key_pe``.
         cos_sin_cache: optional 2D ``[max_pos, dim_pe]`` ``[cos, sin]`` table.
         rotary_interleaved: ``True`` for GPT-J interleaved pairs, ``False`` for NeoX.
@@ -699,8 +702,9 @@ def quantize_and_cache_mla(
     For ``dim_latent=512``, ``quant_block_size=128``, ``dim_pe=64`` (BF16),
     each row is 656 bytes.
 
-    Slots ``< 0`` or ``>= num_blocks * block_size`` are skipped. Active
-    nonnegative slots must be distinct for deterministic parallel scatter.
+    Slots ``< 0`` or ``>= num_blocks * block_size`` are skipped. When multiple
+    tokens map to the same valid slot, deterministic last-token-wins semantics
+    apply.
     """
     jt = _jt()
     _check_var(latent, "latent", jt)
@@ -843,8 +847,9 @@ def quantize_and_cache_indexer(
     dim + 4 * (dim // quant_block_size)]``), all ``block_size * dim`` quantized
     key bytes precede all ``block_size * num_groups * 4`` FP32 scale bytes.
 
-    Slots ``< 0`` or ``>= num_blocks * block_size`` are skipped. Active
-    nonnegative slots must be distinct for deterministic parallel scatter.
+    Slots ``< 0`` or ``>= num_blocks * block_size`` are skipped. When multiple
+    tokens map to the same valid slot, deterministic last-token-wins semantics
+    apply.
     """
     jt = _jt()
     _check_var(keys, "keys", jt)
