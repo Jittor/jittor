@@ -134,3 +134,52 @@ def test_override_can_load_custom_values_without_calling_the_base(device):
     assert not result.missing_keys and not result.unexpected_keys
     assert model[0].weight.item() == 8.
     assert model[1].weight.sum().item() == 3.
+
+
+def test_custom_state_dict_and_load_state_dict_override_extra_key():
+    import pytest
+    import torch
+    import torch.nn as nn
+
+    class Custom(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = nn.Linear(2, 2)
+            self.register_buffer("step", torch.tensor(0, dtype=torch.int64))
+            self.extra_loaded = None
+
+        def state_dict(self, *args, **kwargs):
+            sd = super().state_dict(*args, **kwargs)
+            sd["extra"] = torch.tensor([1.0], device=self.fc.weight.device)
+            return sd
+
+        def load_state_dict(self, sd, strict=True, assign=False):
+            sd = dict(sd)
+            self.extra_loaded = sd.pop("extra", None)
+            return super().load_state_dict(sd, strict=strict, assign=assign)
+
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev in devices:
+        m1, m2 = Custom().to(dev), Custom().to(dev)
+        with torch.no_grad():
+            m1.fc.weight.fill_(3.0)
+            m1.step.fill_(7)
+        sd = m1.state_dict()
+        assert "extra" in sd
+        res = m2.load_state_dict(sd, strict=True)
+        assert res.missing_keys == []
+        assert res.unexpected_keys == []
+        assert m2.extra_loaded is not None
+        assert m2.extra_loaded.cpu().tolist() == [1.0]
+        assert m2.fc.weight.cpu().tolist() == [[3.0, 3.0], [3.0, 3.0]]
+        assert int(m2.step.item()) == 7
+
+        # Genuine missing/unexpected keys must still fail under strict=True.
+        bad = dict(sd)
+        bad.pop("fc.bias")
+        with pytest.raises(RuntimeError, match="Missing key"):
+            m2.load_state_dict(bad, strict=True)
+        bad2 = dict(sd)
+        bad2["bogus"] = torch.tensor([0.0], device=dev)
+        with pytest.raises(RuntimeError, match="Unexpected key"):
+            m2.load_state_dict(bad2, strict=True)

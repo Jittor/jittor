@@ -749,7 +749,6 @@ class Identity(nn.Module):
 class ModuleDict(nn.Module):
     def __init__(self, modules=None):
         super().__init__()
-        self._keys = []
         if modules:
             self.update(modules)
     def update(self, modules):
@@ -758,30 +757,18 @@ class ModuleDict(nn.Module):
             self[k] = v
     def __setitem__(self, key, module):
         self.add_module(key, module)
-    def add_module(self, name, module):
-        super().add_module(name, module)
-        if name not in self._keys:
-            self._keys.append(name)
     def clear(self):
-        for key in list(self._keys):
-            del self[key]
+        self._modules.clear()
     def __getitem__(self, key):
-        try:
-            return getattr(self, key)
-        except AttributeError:
-            # torch's ModuleDict is a mapping: a missing key is a KeyError,
-            # which is also what ItemsView membership expects.
-            raise KeyError(key) from None
+        return self._modules[key]
     def __delitem__(self, key):
-        delattr(self, key)
-        if key in self._keys:
-            self._keys.remove(key)
+        del self._modules[key]
     def __contains__(self, key):
-        return key in self._keys
+        return key in self._modules
     def __len__(self):
-        return len(self._keys)
+        return len(self._modules)
     def __iter__(self):
-        return iter(self._keys)
+        return iter(self._modules)
     # torch returns the live dict views of ``_modules``: they support set
     # operations (``keys() & other``) and follow later insertions/deletions.
     def keys(self):
@@ -791,7 +778,9 @@ class ModuleDict(nn.Module):
     def items(self):
         return _collections_abc.ItemsView(self)
     def pop(self, key):
-        v = getattr(self, key); self.__delitem__(key); return v
+        v = self[key]
+        del self[key]
+        return v
 
 
 @jt.no_grad()

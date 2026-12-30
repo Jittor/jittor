@@ -905,7 +905,11 @@ __global__ __launch_bounds__(256) void k_arg_reduce_int_block(
 }
 
 __device__ __forceinline__ int scan_prod_is_risky(float x) {
-    uint32_t e = (__float_as_uint(x) >> 23) & 0xffu;
+    uint32_t u = __float_as_uint(x);
+    // Input NaN cannot be recovered by reassociation; do not rewind earlier
+    // finite columns onto the scalar sequential path.
+    if ((u & 0x7fffffffu) > 0x7f800000u) return 0;
+    uint32_t e = (u >> 23) & 0xffu;
     return (e <= 2u || e >= 253u) ? 1 : 0;
 }
 
@@ -1671,6 +1675,228 @@ __global__ __launch_bounds__(BLOCK_THREADS, (BLOCK_THREADS == 512 ? 2 : 1)) void
             }
         }
         __syncthreads();
+    }
+}
+
+__device__ __forceinline__ double warp_allsum_f64(double v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, o);
+    }
+    return v;
+}
+
+static inline int full_reduce_blocks(int64_t n) {
+    if (n <= 0) return 1;
+    const int64_t work = (n >= 4) ? (n >> 2) : n;
+    int64_t b = (work + 255) / 256;
+    if (b < 1) b = 1;
+    if (b > 256) b = 256;
+    return static_cast<int>(b);
+}
+
+template <int DTYPE>
+__global__ __launch_bounds__(256) void k_reduce_full_stage1(
+    const void* __restrict__ xp, float* __restrict__ partial, int64_t n
+) {
+    constexpr int NUM_WARPS = 8;
+    __shared__ float s_buf[NUM_WARPS];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int64_t gid = static_cast<int64_t>(blockIdx.x) * 256 + tid;
+    const int64_t gstride = static_cast<int64_t>(gridDim.x) * 256;
+    float acc = 0.0f;
+    if constexpr (DTYPE == 0) {
+        const float* p = static_cast<const float*>(xp);
+        if (n >= 16 && (reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
+            const int64_t n4 = n >> 2;
+            const int64_t tail = n4 << 2;
+            const float4* p4 = reinterpret_cast<const float4*>(p);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            for (int64_t i = gid; i < n4; i += gstride) {
+                float4 v = p4[i];
+                s0 += v.x; s1 += v.y; s2 += v.z; s3 += v.w;
+            }
+            acc = (s0 + s1) + (s2 + s3);
+            if (blockIdx.x == 0 && tail + tid < n) {
+                acc += p[tail + tid];
+            }
+        } else {
+            for (int64_t i = gid; i < n; i += gstride) acc += p[i];
+        }
+    } else {
+        constexpr bool IS_BF16 = (DTYPE == 2);
+        const uint16_t* p = static_cast<const uint16_t*>(xp);
+        if (n >= 32 && (reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
+            const int64_t n8 = n >> 3;
+            const int64_t tail = n8 << 3;
+            const uint4* p8 = reinterpret_cast<const uint4*>(p);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            for (int64_t i = gid; i < n8; i += gstride) {
+                uint4 v = p8[i];
+                float a, b;
+                unpack_pair_16f<IS_BF16>(v.x, a, b); s0 += a + b;
+                unpack_pair_16f<IS_BF16>(v.y, a, b); s1 += a + b;
+                unpack_pair_16f<IS_BF16>(v.z, a, b); s2 += a + b;
+                unpack_pair_16f<IS_BF16>(v.w, a, b); s3 += a + b;
+            }
+            acc = (s0 + s1) + (s2 + s3);
+            if (blockIdx.x == 0 && tail + tid < n) {
+                acc += load_elem_f32<DTYPE>(p, tail + tid);
+            }
+        } else {
+            for (int64_t i = gid; i < n; i += gstride) {
+                acc += load_elem_f32<DTYPE>(p, i);
+            }
+        }
+    }
+    acc = warp_allsum_f32(acc);
+    if (lane == 0) s_buf[wid] = acc;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < NUM_WARPS) ? s_buf[lane] : 0.0f;
+        v = warp_allsum_f32(v);
+        if (lane == 0) partial[blockIdx.x] = v;
+    }
+}
+
+template <int DTYPE, int OP, bool OUT_F32>
+__global__ __launch_bounds__(256) void k_reduce_full_stage2(
+    const void* __restrict__ xp, const float* __restrict__ partial,
+    void* __restrict__ out, int blocks, int64_t n
+) {
+    constexpr int NUM_WARPS = 8;
+    __shared__ double s_buf[NUM_WARPS];
+    __shared__ int s_recompute;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+
+    // Deterministic FP64 tree reduction of Stage-1 partial sums.
+    double acc = (tid < blocks) ? static_cast<double>(partial[tid]) : 0.0;
+    acc = warp_allsum_f64(acc);
+    if (lane == 0) s_buf[wid] = acc;
+    __syncthreads();
+    double total = 0.0;
+    if (wid == 0) {
+        double v = (lane < NUM_WARPS) ? s_buf[lane] : 0.0;
+        v = warp_allsum_f64(v);
+        if (lane == 0) {
+            total = v;
+            s_recompute = isfinite(total) ? 0 : 1;
+        }
+    }
+    __syncthreads();
+
+    // Non-finite check BEFORE division: parallel 256-thread deterministic FP64
+    // recomputation from original inputs recovers from FP32 partial overflow
+    // while preserving genuine NaNs, signed infinities, and mixed infinities.
+    if (s_recompute) {
+        double racc = 0.0;
+        for (int64_t i = tid; i < n; i += 256) {
+            racc += static_cast<double>(load_elem_f32<DTYPE>(xp, i));
+        }
+        racc = warp_allsum_f64(racc);
+        if (lane == 0) s_buf[wid] = racc;
+        __syncthreads();
+        if (wid == 0) {
+            double v = (lane < NUM_WARPS) ? s_buf[lane] : 0.0;
+            v = warp_allsum_f64(v);
+            if (lane == 0) total = v;
+        }
+    }
+
+    if (tid == 0) {
+        if constexpr (OP == 1) {
+            total /= static_cast<double>(n);
+        }
+        store_reduce_out<DTYPE, OUT_F32>(out, 0, static_cast<float>(total));
+    }
+}
+
+static constexpr int64_t kFullReduceOneBlockMax = 16384;
+
+template <int DTYPE, int OP, bool OUT_F32>
+__global__ __launch_bounds__(1024) void k_reduce_full_oneblock(
+    const void* __restrict__ xp, void* __restrict__ out, int64_t n
+) {
+    constexpr int NUM_WARPS = 32;
+    __shared__ float s_f32[NUM_WARPS];
+    __shared__ double s_f64[NUM_WARPS];
+    __shared__ int s_recompute;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    float acc = 0.0f;
+    if constexpr (DTYPE == 0) {
+        const float* p = static_cast<const float*>(xp);
+        if (n >= 16 && (reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
+            const int64_t n4 = n >> 2;
+            const int64_t tail = n4 << 2;
+            const float4* p4 = reinterpret_cast<const float4*>(p);
+            for (int64_t i = tid; i < n4; i += 1024) {
+                float4 v = p4[i];
+                acc += (v.x + v.y) + (v.z + v.w);
+            }
+            if (tail + tid < n) acc += p[tail + tid];
+        } else {
+            for (int64_t i = tid; i < n; i += 1024) acc += p[i];
+        }
+    } else {
+        constexpr bool IS_BF16 = (DTYPE == 2);
+        const uint16_t* p = static_cast<const uint16_t*>(xp);
+        if (n >= 32 && (reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
+            const int64_t n8 = n >> 3;
+            const int64_t tail = n8 << 3;
+            const uint4* p8 = reinterpret_cast<const uint4*>(p);
+            for (int64_t i = tid; i < n8; i += 1024) {
+                uint4 v = p8[i];
+                float a, b;
+                unpack_pair_16f<IS_BF16>(v.x, a, b); acc += a + b;
+                unpack_pair_16f<IS_BF16>(v.y, a, b); acc += a + b;
+                unpack_pair_16f<IS_BF16>(v.z, a, b); acc += a + b;
+                unpack_pair_16f<IS_BF16>(v.w, a, b); acc += a + b;
+            }
+            if (tail + tid < n) acc += load_elem_f32<DTYPE>(p, tail + tid);
+        } else {
+            for (int64_t i = tid; i < n; i += 1024) {
+                acc += load_elem_f32<DTYPE>(p, i);
+            }
+        }
+    }
+    acc = warp_allsum_f32(acc);
+    if (lane == 0) s_f32[wid] = acc;
+    __syncthreads();
+    double total = 0.0;
+    if (wid == 0) {
+        double v = static_cast<double>(s_f32[lane]);
+        v = warp_allsum_f64(v);
+        if (lane == 0) {
+            total = v;
+            s_recompute = isfinite(total) ? 0 : 1;
+        }
+    }
+    __syncthreads();
+    if (s_recompute) {
+        double racc = 0.0;
+        for (int64_t i = tid; i < n; i += 1024) {
+            racc += static_cast<double>(load_elem_f32<DTYPE>(xp, i));
+        }
+        racc = warp_allsum_f64(racc);
+        if (lane == 0) s_f64[wid] = racc;
+        __syncthreads();
+        if (wid == 0) {
+            double v = s_f64[lane];
+            v = warp_allsum_f64(v);
+            if (lane == 0) total = v;
+        }
+    }
+    if (tid == 0) {
+        if constexpr (OP == 1) {
+            total /= static_cast<double>(n);
+        }
+        store_reduce_out<DTYPE, OUT_F32>(out, 0, static_cast<float>(total));
     }
 }
 
@@ -3124,6 +3350,54 @@ static void dispatch_reduce_bool_cnz(
     }
 }
 
+size_t cuda_fast_reduce_full_scratch_bytes(int64_t n) {
+    if (n <= kFullReduceOneBlockMax) return 0;
+    return static_cast<size_t>(full_reduce_blocks(n)) * sizeof(float);
+}
+
+void cuda_fast_reduce_full_fp(
+    const void* x, void* out, void* scratch,
+    int64_t n, int op, int dtype_id, int out_f32
+) {
+    if (n <= 0 || (op != 0 && op != 1) || dtype_id < 0 || dtype_id > 2) return;
+    cudaStream_t st = fast_ops_stream();
+    if (n <= kFullReduceOneBlockMax) {
+        auto run_one = [&](auto dt_tag) {
+            constexpr int DT = decltype(dt_tag)::value;
+            if (out_f32) {
+                if (op == 0) k_reduce_full_oneblock<DT, 0, true><<<1, 1024, 0, st>>>(x, out, n);
+                else         k_reduce_full_oneblock<DT, 1, true><<<1, 1024, 0, st>>>(x, out, n);
+            } else {
+                if (op == 0) k_reduce_full_oneblock<DT, 0, false><<<1, 1024, 0, st>>>(x, out, n);
+                else         k_reduce_full_oneblock<DT, 1, false><<<1, 1024, 0, st>>>(x, out, n);
+            }
+        };
+        if (dtype_id == 0) run_one(std::integral_constant<int, 0>{});
+        else if (dtype_id == 1) run_one(std::integral_constant<int, 1>{});
+        else run_one(std::integral_constant<int, 2>{});
+        checkCudaErrors(cudaGetLastError());
+        return;
+    }
+    CHECK(scratch != nullptr) << "cuda_fast_reduce_full_fp requires scratch buffer for n > " << kFullReduceOneBlockMax;
+    const int blocks = full_reduce_blocks(n);
+    float* partial = static_cast<float*>(scratch);
+    auto run = [&](auto dt_tag) {
+        constexpr int DT = decltype(dt_tag)::value;
+        k_reduce_full_stage1<DT><<<blocks, 256, 0, st>>>(x, partial, n);
+        if (out_f32) {
+            if (op == 0) k_reduce_full_stage2<DT, 0, true><<<1, 256, 0, st>>>(x, partial, out, blocks, n);
+            else         k_reduce_full_stage2<DT, 1, true><<<1, 256, 0, st>>>(x, partial, out, blocks, n);
+        } else {
+            if (op == 0) k_reduce_full_stage2<DT, 0, false><<<1, 256, 0, st>>>(x, partial, out, blocks, n);
+            else         k_reduce_full_stage2<DT, 1, false><<<1, 256, 0, st>>>(x, partial, out, blocks, n);
+        }
+    };
+    if (dtype_id == 0) run(std::integral_constant<int, 0>{});
+    else if (dtype_id == 1) run(std::integral_constant<int, 1>{});
+    else run(std::integral_constant<int, 2>{});
+    checkCudaErrors(cudaGetLastError());
+}
+
 void cuda_fast_reduce_lastdim(
     const void* x, void* out, int64_t rows, int64_t width, int op, int dtype_id, int out_i64
 ) {
@@ -4170,15 +4444,18 @@ struct Monoid {
             p->aggregate = total;
             __threadfence();
             atomicExch(&p->status, Aggregate);
+            bool has_carry = false;
             for (auto* q = p - stride;; q -= stride) {
                 unsigned status;
                 do { status = atomicAdd(&q->status, 0u); } while (status == Invalid);
                 __threadfence();
-                carry = join(status == Prefix ? q->prefix : q->aggregate, carry);
+                S prev = status == Prefix ? q->prefix : q->aggregate;
+                carry = has_carry ? join(prev, carry) : prev;
+                has_carry = true;
                 if (status == Prefix) break;
             }
         }
-        p->prefix = join(carry, total);
+        p->prefix = tile ? join(carry, total) : total;
         __threadfence();
         atomicExch(&p->status, Prefix);
         return carry;
@@ -4286,7 +4563,7 @@ __global__ void scan_tile(V* x, V* b, V* y, unsigned* counter, int64_t rows,
             else v.v = cv.read(input[k]);
         }
         values[j] = total;
-        total = op.join(total, v);
+        total = (!Affine && !excl && j == 0 && t < count && lane < cols) ? v : op.join(total, v);
         if (!excl) values[j] = total;
     }
 
@@ -4315,8 +4592,9 @@ __global__ void scan_tile(V* x, V* b, V* y, unsigned* counter, int64_t rows,
             if (lane < 8) sums[lane] = z;
         }
         __syncthreads();
-        if (warp) before = op.join(sums[warp - 1], before);
+        if (warp) before = lane ? op.join(sums[warp - 1], before) : sums[warp - 1];
     }
+    const bool has_local_before = Strided ? (warp > 0) : (tid > 0);
     if (counter) {
         if (!warp && lane < (Strided ? cols : 1)) {
             auto* desc = reinterpret_cast<Tile<T>*>(counter + 4);
@@ -4325,14 +4603,21 @@ __global__ void scan_tile(V* x, V* b, V* y, unsigned* counter, int64_t rows,
                                       sums[Strided ? 224 + lane : 7]);
         }
         __syncthreads();
-        before = op.join(carry[Strided && lane < cols ? lane : 0], before);
+        if (tile) {
+            S c = carry[Strided && lane < cols ? lane : 0];
+            before = has_local_before ? op.join(c, before) : c;
+        }
     }
+    const bool has_before = has_local_before || (counter && tile);
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         int t = first + j;
         int k = rev ? count - 1 - t : t;
         if constexpr (Strided) k = k * 32 + lane;
-        if (t < count && lane < cols) input[k] = cv.write(op.join(before, values[j]).v);
+        if (t < count && lane < cols) {
+            S out_v = (!Affine && !excl && !has_before) ? values[j] : op.join(before, values[j]);
+            input[k] = cv.write(out_v.v);
+        }
     }
     __syncthreads();
     transfer<true, width>(y + base, input, inner, valid, cols);

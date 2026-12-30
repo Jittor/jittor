@@ -27,6 +27,7 @@
 #include "runtime/graph_capture.h"
 #include "ops/layout_propagation.h"
 #include "runtime/async_exec.h"
+#include "runtime/cuda_fast_ops.h"
 #include "core/executor.h"
 
 namespace jittor {
@@ -37,6 +38,14 @@ DECLARE_FLAG(int, auto_graph_replay);
 DECLARE_FLAG(int, auto_mixed_precision_level);
 DECLARE_FLAG(int, keep_graph);
 DECLARE_FLAG(int, acl_allow_hf32);
+
+namespace compat_fast_detail {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+void run_eager_gelu(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
+#endif
+PyObject* try_build_lt_linear_epilogue_consumer(PyObject* x, const char* act,
+                                                int unary_op_id, PyObject* frontend_type);
+} // namespace compat_fast_detail
 
 
 namespace {
@@ -161,6 +170,7 @@ uint64_t silu_empty_epoch = 0;
 bool silu_fast_cuda_ok = false;
 uint64_t gelu_check_epoch = 0;
 bool gelu_inf_fast_ok = false;
+bool gelu_epilogue_override_ok = false;
 bool gelu_no_override_ok = false;
 PyObject* gelu_function_cached = nullptr;
 PyObject* ordered_dict_type = nullptr;
@@ -1403,6 +1413,26 @@ PyObject* dropout_passthrough(PyObject* dict, PyObject* x) {
 // a residual offer anywhere (those are found through the add), a kernel
 // registered for the activation, the `jittor.nn` function replaced, arguments
 // beyond `inplace`, or an `inplace=True` not warned about yet.
+void refresh_gelu_override_cache() {
+    uint64_t cur = kernel_registry_epoch();
+    if (gelu_check_epoch == cur) return;
+    gelu_check_epoch = cur;
+    PyObjHolder tr_impl;
+    tr_impl.obj = lookup_module_attr_wrapped(
+        "jittor.backends.cuda.kernels.nn.gelu_training_cuda", "_gelu_training_cuda");
+    bool train_ok = kernel_cuda_has_no_candidates("nn.gelu.training")
+        || (tr_impl.obj && kernel_cuda_sole_candidate("nn.gelu.training", tr_impl.obj));
+    gelu_no_override_ok = train_ok && kernel_cuda_has_no_candidates("nn.gelu");
+    PyObjHolder inf_impl;
+    inf_impl.obj = lookup_module_attr_wrapped(
+        "jittor.backends.cuda.kernels.nn.gelu_training_cuda", "_gelu_inference_cuda");
+    bool inf_sole = train_ok && inf_impl.obj
+        && kernel_cuda_sole_candidate("nn.gelu.inference", inf_impl.obj);
+    gelu_inf_fast_ok = inf_sole;
+    gelu_epilogue_override_ok = gelu_no_override_ok
+        && (kernel_cuda_has_no_candidates("nn.gelu.inference") || inf_sole);
+}
+
 PyObject* activation_module(const TypeInfo& info, PyObject* dict, PyObject* x) {
     if (!nn_namespace || !residual_offers || !arg_policy_warned || !dict || !is_var(x))
         return nullptr;
@@ -1470,59 +1500,14 @@ PyObject* activation_module(const TypeInfo& info, PyObject* dict, PyObject* x) {
                     Py_DECREF(fused);
                 }
             }
+            if (!keep_graph && !v->is_finished()) {
+                PyObject* epilogue = compat_fast_detail::try_build_lt_linear_epilogue_consumer(
+                    x, "gelu_tanh", static_cast<int>(FastUnaryOp::GeluTanh), nullptr);
+                if (epilogue || PyErr_Occurred()) return epilogue;
+            }
         }
         if (keep_graph) return nullptr;
-        uint64_t cur = kernel_registry_epoch();
-        if (gelu_check_epoch != cur) {
-            gelu_check_epoch = cur;
-            PyObjHolder tr_impl;
-            tr_impl.obj = lookup_module_attr_wrapped(
-                "jittor.backends.cuda.kernels.nn.gelu_training_cuda", "_gelu_training_cuda");
-            bool train_ok = kernel_cuda_has_no_candidates("nn.gelu.training")
-                || (tr_impl.obj && kernel_cuda_sole_candidate("nn.gelu.training", tr_impl.obj));
-            gelu_no_override_ok = train_ok && kernel_cuda_has_no_candidates("nn.gelu");
-            PyObject* modules = PyImport_GetModuleDict();
-            PyObject* gmod = modules
-                ? PyDict_GetItemString(modules, "jittor.backends.cuda.kernels.nn.gelu_training_cuda")
-                : nullptr;
-            bool inf_sole = false;
-            if (train_ok && gmod) {
-                PyObject* dispatch_mod = PyDict_GetItemString(modules, "jittor._runtime.dispatch");
-                if (dispatch_mod) {
-                    PyObject* raw_cands = PyObject_CallMethod(
-                        dispatch_mod, "candidates", "ss", "nn.gelu.inference", "cuda");
-                    if (raw_cands) {
-                        PyObjHolder cands(raw_cands);
-                        if (PySequence_Check(cands.obj) && PySequence_Size(cands.obj) == 1) {
-                            PyObject* raw_first = PySequence_GetItem(cands.obj, 0);
-                            if (raw_first) {
-                                PyObjHolder first(raw_first);
-                                PyObject* raw_impl = PyObject_GetAttrString(first.obj, "implementation");
-                                if (raw_impl) {
-                                    PyObjHolder impl(raw_impl);
-                                    PyObject* raw_mod = PyObject_GetAttrString(impl.obj, "__module__");
-                                    PyObject* raw_name = PyObject_GetAttrString(impl.obj, "__name__");
-                                    PyObjHolder mod_attr, name_attr;
-                                    mod_attr.obj = raw_mod;
-                                    name_attr.obj = raw_name;
-                                    if (mod_attr.obj && PyUnicode_Check(mod_attr.obj)
-                                            && name_attr.obj && PyUnicode_Check(name_attr.obj)
-                                            && PyUnicode_CompareWithASCIIString(
-                                                mod_attr.obj,
-                                                "jittor.backends.cuda.kernels.nn.gelu_training_cuda") == 0
-                                            && PyUnicode_CompareWithASCIIString(
-                                                name_attr.obj, "gelu_inference_cuda") == 0) {
-                                        inf_sole = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    PyErr_Clear();
-                }
-            }
-            gelu_inf_fast_ok = inf_sole;
-        }
+        refresh_gelu_override_cache();
         if (gelu_inf_fast_ok && v->dtype() == ns_float32 && v->is_contiguous()
                 && v->num >= 1024 && has_gelu_input_boundary(v)) {
             PyObject* out = cuda_inference_gelu(x, is_tanh);
@@ -1543,9 +1528,11 @@ PyObject* activation_module(const TypeInfo& info, PyObject* dict, PyObject* x) {
     if (!function) return nullptr;
     PyObject* inplace = PyDict_GetItem(kw, interned(inplace_key, "inplace"));
     if (PyDict_GET_SIZE(kw) != (inplace ? 1 : 0)) return nullptr;
+    bool inplace_on = false;
     if (inplace) {
         int on = PyObject_IsTrue(inplace);
         if (on < 0) { PyErr_Clear(); return nullptr; }
+        inplace_on = (on != 0);
         if (on) {
             static PyObject* relu_key = Py_BuildValue("(ss)", "jittor.nn.relu", "inplace");
             static PyObject* silu_key = Py_BuildValue("(ss)", "jittor.nn.silu", "inplace");
@@ -1579,6 +1566,11 @@ PyObject* activation_module(const TypeInfo& info, PyObject* dict, PyObject* x) {
     }
     if (relu) {
         if (kernel_op_registered("nn.relu")) return nullptr;
+        if (!inplace_on && runtime_flag_no_grad() && !amp_reg && !keep_graph && !v->is_finished()) {
+            PyObject* epilogue = compat_fast_detail::try_build_lt_linear_epilogue_consumer(
+                x, "relu", static_cast<int>(FastUnaryOp::Relu), nullptr);
+            if (epilogue || PyErr_Occurred()) return epilogue;
+        }
         static auto make_unary_mc = op_constructor<VarPtr, Var*, NanoString>("unary");
         return wrap_like_input(x, make_unary_mc(v, ns_relu));
     }
@@ -1751,10 +1743,41 @@ PyObject* build_lt_linear_inference(PyObject* x, PyObject* weight, PyObject* bia
     for (int i = 0; i < rank - 1; i++) shape.push_back(a->shape[i]);
     shape.push_back(cout);
     PyTensorFrontendScope scope(x, nullptr, 0, false);
-    unique_ptr<VarHolder> out(new VarHolder(make_prepared_code(shape, dtype, {a, w, b},
-        found->second, {}, "")));
-    out->stop_grad();
-    return to_py_object<VarHolder*>(out.release());
+    VarPtr out_vp;
+    {
+        GraphEntryScope entry{true};
+        out_vp = make_prepared_code(shape, dtype, {a, w, b}, found->second, {}, "");
+        out_vp->set_stop_grad();
+#if defined(IS_CUDA) && !defined(IS_COREX)
+        if (act.empty() && rows >= 16 && !capture
+                && runtime_flag_no_grad() && !amp_reg && keep_graph == 0
+                && !graph_capture_active() && !state_capture_active()
+                && !backend_deterministic_algorithms_enabled()
+                && accelerator_backend_id() == BackendId::Cuda
+                && out_vp && !out_vp->is_finished()) {
+            if (auto* cop = dynamic_cast<CodeOp*>(out_vp->input())) {
+                cop->enable_fused_epilogue();
+                auto& offer = cop->linear_epilogue_offer;
+                offer.rows = rows;
+                offer.cin = cin;
+                offer.cout = cout;
+                offer.dtype = dtype;
+                offer.x_ver_token = a->peek_storage_version();
+                offer.w_ver_token = w->peek_storage_version();
+                offer.b_ver_token = b->peek_storage_version();
+                offer.x_ver = offer.x_ver_token
+                    ? offer.x_ver_token->value.load(std::memory_order_relaxed) : 0;
+                offer.w_ver = offer.w_ver_token
+                    ? offer.w_ver_token->value.load(std::memory_order_relaxed) : 0;
+                offer.b_ver = offer.b_ver_token
+                    ? offer.b_ver_token->value.load(std::memory_order_relaxed) : 0;
+                offer.capture = capture;
+                offer.active = true;
+            }
+        }
+#endif
+    }
+    return to_py_object<VarHolder*>(new VarHolder(move(out_vp)));
 }
 
 PyObject* biased_linear_inference(PyObject* module, PyObject* x, PyObject* weight, PyObject* bias) {
@@ -1797,9 +1820,20 @@ PyObject* biased_linear_inference(PyObject* module, PyObject* x, PyObject* weigh
     bool half = dtype == ns_float16;
     bool capture = half && keep_graph == 2;
     PyObject* y = build_lt_linear_inference(x, weight, bias, rows, cin, cout, dtype, capture, "");
-    // As for FP16 and FP32, only the module offers activation fusion.
-    // Retaining x on every functional result extends its storage lifetime.
+    // Planning-time FusionRole::kEpilogueFusible handles both F.linear and
+    // nn.Linear with zero Python functools.partial / __dict__ allocation and
+    // without retaining a strong Python reference to x. Retain _fuse_activation
+    // only when the planning offer is not active (e.g. FP16 keep_graph == 2).
     if (!y || !module) return y;
+    {
+        GraphEntryScope entry{true};
+        Var* yv = GET_RAW_PTR(VarHolder, y)->var;
+        auto* ycop = yv && !yv->is_finished() ? dynamic_cast<CodeOp*>(yv->input()) : nullptr;
+        if (ycop && ycop->fusion_role() == FusionRole::kEpilogueFusible
+                && ycop->linear_epilogue_offer.active) {
+            return y;
+        }
+    }
     if (rows >= 16 && lt_linear_act_build_fn && partial_type) {
         PyObjHolder holder(y);
         PyObjHolder build(PyObject_CallFunction(
@@ -3208,13 +3242,25 @@ bool is_parallel_linear_scope_active() {
 namespace compat_fast_detail {
 PyObject* build_lt_linear_inference_shared(PyObject* x, PyObject* weight, PyObject* bias,
                                            PyObject* header, PyObject* source_fn) {
+    bool source_updated = false;
     if (!lt_linear_source_fn && source_fn && source_fn != Py_None) {
         assign_ref(lt_linear_source_fn, source_fn);
+        source_updated = true;
     }
-    if (lt_linear_header_text.empty() && header && PyUnicode_Check(header)) {
+    if ((!lt_linear_header || lt_linear_header_text.empty())
+            && header && PyUnicode_Check(header)) {
         Py_ssize_t sz = 0;
         const char* ptr = PyUnicode_AsUTF8AndSize(header, &sz);
-        if (ptr) lt_linear_header_text.assign(ptr, sz);
+        if (ptr) {
+            if (lt_linear_header != header) {
+                assign_ref(lt_linear_header, header);
+                source_updated = true;
+            }
+            lt_linear_header_text.assign(ptr, sz);
+        }
+    }
+    if (source_updated) {
+        lt_linear_sources.clear();
     }
     if (!lt_linear_source_fn || lt_linear_header_text.empty()) return nullptr;
     if (GET_RAW_PTR(VarHolder, x)->var->dtype() == ns_bfloat16
@@ -3222,6 +3268,145 @@ PyObject* build_lt_linear_inference_shared(PyObject* x, PyObject* weight, PyObje
         return nullptr;
     TensorPlacementScope place(GET_RAW_PTR(VarHolder, x)->var->placement);
     return biased_linear_inference(nullptr, x, weight, bias);
+}
+
+static bool gelu_cuda_epilogue_override_ok() {
+    refresh_gelu_override_cache();
+    return gelu_epilogue_override_ok;
+}
+
+PyObject* try_build_lt_linear_epilogue_consumer(PyObject* x, const char* act,
+                                                int unary_op_id, PyObject* frontend_type) {
+#if !defined(IS_CUDA) || defined(IS_COREX)
+    (void)x; (void)act; (void)unary_op_id; (void)frontend_type;
+    return nullptr;
+#else
+    if (!x || !act || !is_var(x)) return nullptr;
+    if (!is_canonical_plain_torch_type(Py_TYPE(x), true)) return nullptr;
+    const bool is_relu = (strcmp(act, "relu") == 0);
+    const bool is_gelu_tanh = !is_relu && (strcmp(act, "gelu_tanh") == 0);
+    if (!is_relu && !is_gelu_tanh) return nullptr;
+    if (!lt_linear_source_fn || lt_linear_header_text.empty()) return nullptr;
+    if (!runtime_flag_no_grad() || amp_reg || keep_graph != 0
+            || graph_capture_active() || state_capture_active()
+            || backend_deterministic_algorithms_enabled()
+            || accelerator_backend_id() != BackendId::Cuda
+            || !runtime_flag_use_cuda())
+        return nullptr;
+    if (residual_offers && PyDict_GET_SIZE(residual_offers) != 0) return nullptr;
+    if (is_relu) {
+        if (kernel_op_registered("nn.relu")) return nullptr;
+    } else {
+        if (!gelu_cuda_epilogue_override_ok()) return nullptr;
+    }
+    if (PyFunction_Check(lt_linear_source_fn)) {
+        PyObject* globals = PyFunction_GetGlobals(lt_linear_source_fn);
+        if (globals) {
+            if (PyDict_GetItemString(globals, "_source") != lt_linear_source_fn)
+                return nullptr;
+            if (lt_linear_header
+                    && PyDict_GetItemString(globals, "_HEADER") != lt_linear_header)
+                return nullptr;
+        }
+    }
+
+    int64 offer_rows = 0, offer_cin = 0, offer_cout = 0;
+    NanoString offer_dtype{};
+    bool offer_capture = false;
+    NanoVector x_shape;
+    {
+        GraphEntryScope entry{true};
+        Var* xv = GET_RAW_PTR(VarHolder, x)->var;
+        if (!xv || xv->is_finished() || !xv->is_stop_grad()
+                || !var_on_cuda_or_ambient(xv)
+                || !xv->is_contiguous() || xv->storage_offset_bytes != 0
+                || xv->has_dynamic_shape() || xv->has_unresolved_storage_layout())
+            return nullptr;
+        auto* prod = dynamic_cast<CodeOp*>(xv->input());
+        if (!prod || prod->fusion_role() != FusionRole::kEpilogueFusible
+                || !prod->linear_epilogue_offer.active)
+            return nullptr;
+        const auto& offer = prod->linear_epilogue_offer;
+        if (offer.capture || offer.rows < 16 || offer.dtype != xv->dtype())
+            return nullptr;
+        offer_rows = offer.rows;
+        offer_cin = offer.cin;
+        offer_cout = offer.cout;
+        offer_dtype = offer.dtype;
+        offer_capture = offer.capture;
+        x_shape = xv->shape;
+    }
+
+    // Resolve and intern the fused CUDA source token under the Python GIL so
+    // CodeOp::graph_optimize() never touches Python or acquires the GIL.
+    const string act_str(act);
+    auto key = std::make_tuple(
+        offer_rows, offer_cin, offer_cout, offer_dtype.data, offer_capture, act_str);
+    auto found = lt_linear_sources.find(key);
+    if (found == lt_linear_sources.end()) {
+        PyObjHolder src(PyObject_CallFunction(lt_linear_source_fn, "LLLsOs",
+            (long long)offer_rows, (long long)offer_cin, (long long)offer_cout,
+            offer_dtype.to_cstring(), offer_capture ? Py_True : Py_False, act));
+        if (!src.obj) {
+            PyErr_Clear();
+            return nullptr;
+        }
+        Py_ssize_t size = 0;
+        const char* text = PyUnicode_AsUTF8AndSize(src.obj, &size);
+        if (!text) {
+            PyErr_Clear();
+            return nullptr;
+        }
+        const auto& source = code_source_token(lt_linear_header_text, string(text, size));
+        found = lt_linear_sources.emplace(key, &source).first;
+    }
+    const string* fused_src = found->second;
+
+    GraphEntryScope entry{true};
+    Var* xv = GET_RAW_PTR(VarHolder, x)->var;
+    if (!xv || xv->is_finished() || !xv->is_stop_grad()
+            || !var_on_cuda_or_ambient(xv)
+            || !xv->is_contiguous() || xv->storage_offset_bytes != 0
+            || xv->dtype() != offer_dtype || xv->shape != x_shape
+            || xv->has_dynamic_shape() || xv->has_unresolved_storage_layout())
+        return nullptr;
+    auto* prod = dynamic_cast<CodeOp*>(xv->input());
+    if (!prod || prod->fusion_role() != FusionRole::kEpilogueFusible
+            || !prod->linear_epilogue_offer.active
+            || prod->linear_epilogue_offer.rows != offer_rows
+            || prod->linear_epilogue_offer.cin != offer_cin
+            || prod->linear_epilogue_offer.cout != offer_cout
+            || prod->linear_epilogue_offer.dtype != offer_dtype
+            || prod->linear_epilogue_offer.capture != offer_capture)
+        return nullptr;
+
+    static auto make_native_code = op_constructor<
+        VarPtr, NanoVector, NanoString, vector<Var*>&&, NativeCudaCode>("code");
+    NativeCudaCode fallback_kernel{run_eager_gelu, unary_op_id, 0, 0.0};
+    auto build_consumer = [&]() -> PyObject* {
+        TensorPlacementScope place(xv->placement);
+        VarPtr out_vp = make_native_code(xv->shape, xv->dtype(), vector<Var*>{xv}, fallback_kernel);
+        out_vp->set_stop_grad();
+        if (auto* cop = dynamic_cast<CodeOp*>(out_vp->input())) {
+            auto& cons = cop->linear_epilogue_consumer;
+            cons.fused_cuda_source = fused_src;
+            cons.rows = offer_rows;
+            cons.cin = offer_cin;
+            cons.cout = offer_cout;
+            cons.dtype = offer_dtype;
+            cons.capture = offer_capture;
+            cons.active = true;
+            cop->set_flag(OpFlags::_has_gopt);
+        }
+        return to_py_object<VarHolder*>(new VarHolder(move(out_vp)));
+    };
+    if (frontend_type) {
+        PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(frontend_type));
+        return build_consumer();
+    }
+    PyTensorFrontendScope frontend(x, nullptr, 0, false);
+    return build_consumer();
+#endif
 }
 } // namespace compat_fast_detail
 
@@ -3425,6 +3610,22 @@ PyObject* lt_linear_act_build(PyObject* x, PyObject* weight, PyObject* bias,
     }
     const NanoString dtype = GET_RAW_PTR(VarHolder, x)->var->dtype();
     return build_lt_linear_inference(x, weight, bias, rows, cin, cout, dtype, capture, act);
+}
+
+PyObject* try_cuda_linear_epilogue_consumer_py(PyObject* x, const string& act) {
+    int op_id = -1;
+    if (act == "relu") op_id = static_cast<int>(FastUnaryOp::Relu);
+    else if (act == "gelu_tanh") op_id = static_cast<int>(FastUnaryOp::GeluTanh);
+    else {
+        Py_INCREF(Py_None);
+        return Py_None;
+    }
+    PyObject* out = compat_fast_detail::try_build_lt_linear_epilogue_consumer(
+        x, act.c_str(), op_id, nullptr);
+    if (out) return out;
+    if (PyErr_Occurred()) PyErr_Clear();
+    Py_INCREF(Py_None);
+    return Py_None;
 }
 
 PyObject* module_call_native(PyObject* module, PyObject* args, PyObject* kwargs) {

@@ -225,7 +225,7 @@ def _build_fp8_e4m3fn_lut():
         if exp == 0:
             lut[u] = sign * (man / 8.0) * (2.0 ** -6)
         elif exp == 15 and man == 7:
-            lut[u] = 0.0
+            lut[u] = np.nan
         else:
             lut[u] = sign * (1.0 + man / 8.0) * (2.0 ** (exp - 7))
     return lut

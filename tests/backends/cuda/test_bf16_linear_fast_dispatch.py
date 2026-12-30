@@ -54,9 +54,9 @@ def dispatch():
                 jt.sync_all(True)
                 for fn in _calls(layer):
                     fn(a).sum().item()
-                    x = a + a
-                    # Other dtypes can execute the add eagerly. Reuse the same
-                    # shapes across dtypes to catch prepared-source collisions.
+                    # Direct finished+finished add is now eager for f16/bf16;
+                    # use a scalar add (broadcast op) to keep x genuinely lazy.
+                    x = a + 0.0
                     if dtype == torch.bfloat16:
                         assert not x.is_finished
                     y, frames = _profile(fn, x)
@@ -64,12 +64,14 @@ def dispatch():
                     if dtype == torch.bfloat16:
                         assert not x.is_finished and not y.is_finished
                         assert [v.id for v in y._inputs()] == [x.id, layer.weight.id, layer.bias.id]
-                        if fn is not layer:
-                            assert "_fuse_activation" not in y.__dict__
+                        assert "_fuse_activation" not in y.__dict__
                     ref = lt.lt_linear_cuda(x, layer.weight, layer.bias)
-                    if dtype == torch.bfloat16 and len(shape) == 3 and fn is layer:
-                        for act in ("relu", "gelu_tanh"):
-                            fused = y._fuse_activation[1](act)
+                    if dtype == torch.bfloat16 and len(shape) == 3:
+                        for act, act_fn in (
+                            ("relu", F.relu),
+                            ("gelu_tanh", lambda t: F.gelu(t, approximate="tanh")),
+                        ):
+                            fused = act_fn(fn(x))
                             _equal(fused, ref._fuse_activation[1](act))
                     _equal(y, ref)
                     assert x.is_finished
@@ -85,10 +87,10 @@ def rounding():
         layer.weight.copy_(torch.tensor(w, device="cuda", dtype=torch.bfloat16))
         layer.bias.fill_(2. ** -8)
         for shape in ((1, 512), (16, 512)):
-            a = torch.full(shape, 0.5, device="cuda", dtype=torch.bfloat16)
+            a = torch.full(shape, 1.0, device="cuda", dtype=torch.bfloat16)
             jt.sync_all(True)
             for fn in _calls(layer):
-                x = a + a
+                x = a + 0.0
                 for ready in (False, True):
                     assert x.is_finished == ready
                     out = fn(x)

@@ -67,5 +67,84 @@ class TestModuleDictViews(unittest.TestCase):
         self.assertEqual(list(block.items()), [])
 
 
+    def test_setattr_delattr_none_and_non_module_consistency(self):
+        # Regression for #19174: setattr/delattr/None keep ModuleDict mapping views in sync with _modules
+        md = torch.nn.ModuleDict({"a": torch.nn.Identity()})
+        keys, items = md.keys(), md.items()
+        md.extra = torch.nn.Linear(2, 2)
+        self.assertEqual(len(md), 2)
+        self.assertEqual(list(keys), ["a", "extra"])
+        self.assertIn("extra", md)
+        self.assertIs(md["extra"], md.extra)
+        self.assertEqual([n for n, _ in md.named_children()], ["a", "extra"])
+        self.assertEqual(sorted(md.state_dict().keys()), ["extra.bias", "extra.weight"])
+        self.assertEqual([k for k, _ in items], ["a", "extra"])
+
+        md.non_module = 42
+        self.assertEqual(len(md), 2)
+        self.assertNotIn("non_module", md)
+
+        md.b = torch.nn.Identity()
+        md.b = None
+        self.assertIn("b", md)
+        self.assertIsNone(md["b"])
+        self.assertEqual([n for n, _ in md.named_children()], ["a", "extra"])
+
+        del md.b
+        md.b = None
+        self.assertNotIn("b", md)
+
+        md["placeholder"] = None
+        self.assertIn("placeholder", md)
+        self.assertIsNone(md.pop("placeholder"))
+        self.assertNotIn("placeholder", md)
+        with self.assertRaises(KeyError):
+            md.pop("missing")
+
+        del md.extra
+        self.assertEqual(len(md), 1)
+        self.assertEqual(list(keys), ["a"])
+        self.assertNotIn("extra", md)
+
+        # Filling a registered None placeholder preserves mapping insertion order
+        # and rejects non-Module overwrites.
+        ordered = torch.nn.ModuleDict()
+        ordered["a"] = None
+        ordered["b"] = torch.nn.Identity()
+        with self.assertRaises(TypeError):
+            ordered.a = 42
+        self.assertIn("a", ordered)
+        self.assertIsNone(ordered["a"])
+        ordered["a"] = torch.nn.Identity()
+        self.assertEqual(list(ordered.keys()), ["a", "b"])
+
+        # Module -> None -> Module replacement also preserves original slot order
+        ordered["a"] = None
+        ordered["c"] = torch.nn.Identity()
+        ordered["a"] = torch.nn.Identity()
+        self.assertEqual(list(ordered.keys()), ["a", "b", "c"])
+
+    def test_named_children_deduplicates_shared_submodules(self):
+        # Regression for #19128: named_children() deduplicates shared module instances like PyTorch
+        lin = torch.nn.Linear(2, 2)
+        seq = torch.nn.Sequential(lin, lin)
+        self.assertEqual([n for n, _ in seq.named_children()], ["0"])
+
+        class Pair(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = lin
+                self.b = lin
+
+        pair = Pair()
+        self.assertEqual([n for n, _ in pair.named_children()], ["a"])
+
+        md = torch.nn.ModuleDict({"x": lin, "y": lin})
+        self.assertEqual([n for n, _ in md.named_children()], ["x"])
+
+        ml = torch.nn.ModuleList([lin, lin])
+        self.assertEqual([n for n, _ in ml.named_children()], ["0"])
+
+
 if __name__ == "__main__":
     unittest.main()

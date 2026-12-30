@@ -41,17 +41,14 @@ class TestCuttUnavailableIsNotSkipped(unittest.TestCase):
         if not _test_capability.check_accelerator('cuda', backend=jt).enabled:
             self.skipTest("no CUDA on this machine")
         import _helpers.cutt as helper
-        original = helper.get_library_ops
-        helper.get_library_ops = lambda name, load=False: None
         raised = None
-        try:
-            with unittest.mock.patch.dict(os.environ, {"use_cutt": "1"}):
-                try:
-                    helper.require_cutt_ops()
-                except BaseException as exc:  # SkipTest is not an Exception
-                    raised = exc
-        finally:
-            helper.get_library_ops = original
+        with unittest.mock.patch.object(helper, "get_library_ops", return_value=None), \
+                unittest.mock.patch.dict(os.environ, {"use_cutt": "1"}):
+            os.environ.pop("JT_BUILD_USE_CUTT", None)
+            try:
+                helper.require_cutt_ops()
+            except BaseException as exc:
+                raised = exc
         # Catching BaseException rather than asserting on AssertionError is the
         # point: if the helper goes back to skipping, a SkipTest escaping an
         # assertRaises block would mark this test skipped, which is the very
@@ -68,8 +65,23 @@ class TestCuttUnavailableIsNotSkipped(unittest.TestCase):
             self.skipTest("no CUDA on this machine")
         import _helpers.cutt as helper
         with unittest.mock.patch.dict(os.environ, {"use_cutt": "0"}):
+            os.environ.pop("JT_BUILD_USE_CUTT", None)
             with self.assertRaises(unittest.SkipTest):
                 helper.require_cutt_ops()
+
+    def test_prefixed_setting_takes_precedence_over_legacy_flag(self):
+        # Only the build switch is under test. No CUDA library is loaded.
+        import _helpers.cutt as helper
+        with unittest.mock.patch.object(_test_capability, "check_accelerator") as capability, \
+                unittest.mock.patch.object(helper, "get_library_ops") as load:
+            capability.return_value.enabled = True
+            with unittest.mock.patch.dict(os.environ, {"JT_BUILD_USE_CUTT": "0", "use_cutt": "1"}):
+                with self.assertRaisesRegex(unittest.SkipTest, "disabled"):
+                    helper.require_cutt_ops()
+                load.assert_not_called()
+            with unittest.mock.patch.dict(os.environ, {"JT_BUILD_USE_CUTT": "1", "use_cutt": "0"}):
+                self.assertIs(helper.require_cutt_ops(), load.return_value)
+                load.assert_called_once_with("cutt", load=True)
 
 
 if __name__ == "__main__":

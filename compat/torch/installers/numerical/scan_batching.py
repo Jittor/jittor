@@ -7,7 +7,8 @@ import types
 
 
 _ELEMENTWISE = frozenset(('+', '-', '*'))
-_OPERATORS = (operator.add, operator.mul)
+_ORIGINAL_OPERATOR_ADD = operator.add
+_OPERATORS = (_ORIGINAL_OPERATOR_ADD, operator.mul)
 _ARITHMETIC_DESCRIPTORS = ('__add__', '__radd__', '__sub__', '__rsub__', '__mul__', '__rmul__')
 
 
@@ -15,6 +16,7 @@ def bind_tensor_arithmetic(context):
     tensor = context.target_namespace.Tensor
     descriptors = tuple(inspect.getattr_static(tensor, name) for name in _ARITHMETIC_DESCRIPTORS)
     context.state['scan_tensor_arithmetic'] = tensor, descriptors
+    context.state['scan_torch_add'] = getattr(context.target_namespace, 'add', None)
 
 
 def uses_bound_arithmetic(context):
@@ -67,7 +69,7 @@ def _tuple_tree(value, tensor_type):
     return None
 
 
-def can_batch(combine_fn, xs, torch, leaves):
+def can_batch(combine_fn, xs, torch, leaves, context=None):
     representative = leaves[0]
     if any(x.shape != representative.shape or x.dtype != representative.dtype
            or x.device != representative.device for x in leaves):
@@ -75,7 +77,8 @@ def can_batch(combine_fn, xs, torch, leaves):
     tree = _tuple_tree(xs, torch.Tensor)
     if tree is None:
         return False
-    if tree == 0 and any(combine_fn is op for op in _OPERATORS):
+    if tree == 0 and (any(combine_fn is op for op in _OPERATORS)
+                      or (context is not None and is_binary_addition(combine_fn, context))):
         return True
     return isinstance(combine_fn, types.FunctionType) and _pointwise_arithmetic(combine_fn.__code__, tree)
 
@@ -92,7 +95,35 @@ def _instructions(code):
                  if i.opname not in ('RESUME', 'NOP'))
 
 
+def _add_lr(left, right):
+    return left + right
+
+
+def _add_rl(left, right):
+    return right + left
+
+
+_ADD_INSTRUCTIONS = frozenset((
+    _instructions(_add_lr.__code__),
+    _instructions(_add_rl.__code__),
+))
 _AFFINE_INSTRUCTIONS = _instructions(_compose_affine.__code__)
+
+
+def is_binary_addition(combine_fn, context):
+    if combine_fn is _ORIGINAL_OPERATOR_ADD:
+        return True
+    orig_torch_add = context.state.get('scan_torch_add')
+    if (orig_torch_add is not None
+            and combine_fn is orig_torch_add
+            and getattr(context.target_namespace, 'add', None) is orig_torch_add):
+        return True
+    if type(combine_fn) is not types.FunctionType:
+        return False
+    code = combine_fn.__code__
+    return (code.co_argcount == 2 and not code.co_kwonlyargcount
+            and not code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS)
+            and _instructions(code) in _ADD_INSTRUCTIONS)
 
 
 def is_affine_composition(combine_fn):

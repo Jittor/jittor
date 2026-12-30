@@ -6,6 +6,7 @@ independently. Reductions replace N by S and preserve the floating input dtype.
 
 from jittor_core import Var, ops
 
+from .._core.dtypes import dtype_name
 from .._runtime.dispatch import dispatch_context
 
 
@@ -16,7 +17,7 @@ def _segmented(values, offsets, mode):
         raise ValueError("values must have a leading token dimension")
     if offsets.ndim != 1 or not offsets.shape[0]:
         raise ValueError("offsets must have shape [num_segments + 1]")
-    if str(offsets.dtype) not in ("int32", "int64"):
+    if dtype_name(offsets.dtype) not in ("int32", "int64"):
         raise TypeError("offsets must have dtype int32 or int64")
     if dispatch_context(values, offsets).backend not in ("cpu", "cuda", "acl"):
         raise ValueError("segmented operations require CPU, CUDA, or ACL tensors")

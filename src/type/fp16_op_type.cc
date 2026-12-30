@@ -33,6 +33,10 @@ struct FP16OpType : OpByType {
                 found_bf16 = 1;
         }
         if (!found_fp16) return "";
+        if (args.size() >= 4 && args[0] == "cast" && args[1] == "uint8" &&
+                (args[3] == "float16" || args[3] == "bfloat16")) {
+            return format("((uint8)(int64)(float32($2)))", args);
+        }
 #ifdef IS_ROCM
         const bool rocm_bf16 = is_cuda && found_bf16;
 #else
@@ -69,7 +73,7 @@ struct FP16OpType : OpByType {
             {"atan", "(($1) ::atanf(($2)))"},
             {"tanh", "(($1) ::tanhf(($2)))"},
             {"atanh", "(($1) ::atanhf(($2)))"},
-            {"sigmoid", "(($1) (1.0f/(1.0f+::expf((::min($1(-($2)), $1(@if(@strcmp($1,float16)==0,30,300))))))))"},
+            {"sigmoid", "(($1) (1.0f/(1.0f+::expf(-(float)($2)))))"},
             {"relu", "((($1)($2)>($1)(0.0f))?($1)($2):($1)(0.0f))"},
             {"erf", "(($1) ::erff(($2)))"},
             {"erfinv", "(($1) ::erfinvf(($1)($2)))"},
@@ -117,7 +121,7 @@ struct FP16OpType : OpByType {
             {"atan", "(($1) std::atan(($2)))"},
             {"tanh", "(($1) std::tanh(($2)))"},
             {"atanh", "(($1) std::atanh(($2)))"},
-            {"sigmoid", "(($1) (1.0f/(1.0f+std::exp(std::min<float>($1(-($2)), $1(@if(@strcmp($1,float32)==0,30,300)))))))"},
+            {"sigmoid", "(($1) (1.0f/(1.0f+std::exp(-float32($2)))))"},
             {"relu", "((($1)($2)>($1)(0.0f))?($1)($2):($1)(0.0f))"},
             {"erf", "(($1) std::erf(($2)))"},
             {"erfinv", "(jittor::_erfinv($2))"},
