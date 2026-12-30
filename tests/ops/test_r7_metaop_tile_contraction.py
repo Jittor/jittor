@@ -9,6 +9,7 @@ import jittor as jt
 from jittor._runtime.fallback import forbid_backend_fallbacks
 from _helpers import torch_runtime
 from _helpers.capability import require_accelerator
+from _helpers.child_process import run_python_child
 
 
 DTYPES = ("float32", "float16", "bfloat16")
@@ -288,3 +289,201 @@ def test_shared_bias_reduction(device):
     db = jt.grad((y * dy).sum(), b)
     assert tuple(db.shape) == (257,)
     np.testing.assert_array_equal(read(db, device), np.full((257,), 105))
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("dtype", ("float16", "bfloat16"))
+def test_cuda_async_pipeline_drain_and_all_layouts(dtype):
+    """Verify multi-stage cp.async prologue/drain, XOR swizzle, all 4 layouts, and misaligned fallback."""
+    require_accelerator("cuda")
+    rng = np.random.default_rng(2026)
+    tol = 2e-2 if dtype == "bfloat16" else 5e-3
+    with jt.flag_scope(use_cuda=1, amp_reg=0, auto_convert_64_to_32=0), forbid_backend_fallbacks():
+        # Small-tile (64x64x32, 3-stage) pipeline init/drain across K=0..128
+        for k in (0, 8, 16, 24, 32, 40, 64, 72, 96, 104, 128):
+            for m, n in ((64, 64), (64, 128), (128, 128), (136, 264), (3, 130)):
+                a = (rng.standard_normal((m, k)) * 0.1).astype(np.float32)
+                b = (rng.standard_normal((n, k)) * 0.1).astype(np.float32)
+                y = jt.tiled_matmul(jt.array(a, dtype=dtype), jt.array(b, dtype=dtype),
+                                    trans_a=False, trans_b=True)
+                np.testing.assert_allclose(read(y, "cuda"), a @ b.T, rtol=tol, atol=tol)
+
+        # All 4 transpose layouts (NN, NT, TN, TT) on small tiles
+        for m, n, k in ((64, 64, 64), (64, 128, 96), (128, 128, 128), (136, 144, 72)):
+            for ta, tb in ((False, False), (False, True), (True, False), (True, True)):
+                sa = (k, m) if ta else (m, k)
+                sb = (n, k) if tb else (k, n)
+                a = (rng.standard_normal(sa) * 0.1).astype(np.float32)
+                b = (rng.standard_normal(sb) * 0.1).astype(np.float32)
+                y = jt.tiled_matmul(jt.array(a, dtype=dtype), jt.array(b, dtype=dtype),
+                                    trans_a=ta, trans_b=tb)
+                ra = a.T if ta else a
+                rb = b.T if tb else b
+                np.testing.assert_allclose(read(y, "cuda"), ra @ rb, rtol=tol, atol=tol)
+
+        # 1) Odd N with 16B-aligned base & K%8==0 (mma_async scalar tail epilogue)
+        a_odd = (rng.standard_normal((130, 64)) * 0.1).astype(np.float32)
+        b_odd = (rng.standard_normal((129, 64)) * 0.1).astype(np.float32)
+        y_odd = jt.tiled_matmul(jt.array(a_odd, dtype=dtype), jt.array(b_odd, dtype=dtype))
+        np.testing.assert_allclose(read(y_odd, "cuda"), a_odd @ b_odd.T, rtol=tol, atol=tol)
+
+        # 2) True non-16B-aligned pointer view (2-byte shifted contiguous view with NaN guard -> mma_tiles fallback)
+        b_raw = (rng.standard_normal((64, 64)) * 0.1).astype(np.float32)
+        b_padded = np.pad(b_raw.ravel(), (1, 8), constant_values=np.nan)
+        b_mis = jt.array(b_padded, dtype=dtype)._strided_view((64, 64), (64, 1), 1).sync()
+        assert b_mis.device_raw_ptr % 16 != 0
+        a_mis = (rng.standard_normal((64, 64)) * 0.1).astype(np.float32)
+        y_mis = jt.tiled_matmul(jt.array(a_mis, dtype=dtype), b_mis)
+        np.testing.assert_allclose(read(y_mis, "cuda"), a_mis @ b_raw.T, rtol=tol, atol=tol)
+
+        # 3) Explicit odd physical stride (K=65, N=67 -> mma_tiles fallback)
+        a_str = (rng.standard_normal((64, 65)) * 0.1).astype(np.float32)
+        b_str = (rng.standard_normal((67, 65)) * 0.1).astype(np.float32)
+        y_str = jt.tiled_matmul(jt.array(a_str, dtype=dtype), jt.array(b_str, dtype=dtype))
+        np.testing.assert_allclose(read(y_str, "cuda"), a_str @ b_str.T, rtol=tol, atol=tol)
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("dtype", ("float16", "bfloat16"))
+def test_cuda_async_large_tile_families(dtype):
+    """Exercise 64x128x64 (2-stage) and 128x128x32 (3-stage NT/NN/TN/TT, num_k==1, partial GroupM)."""
+    require_accelerator("cuda")
+    rng = np.random.default_rng(2028)
+    with jt.flag_scope(use_cuda=1, amp_reg=0, auto_convert_64_to_32=0), forbid_backend_fallbacks():
+        def check_exact(m, n, k, ta, tb):
+            sa = (k, m) if ta else (m, k)
+            sb = (n, k) if tb else (k, n)
+            # Sparse {-1, 0, 1} keeps every dot product exact in both FP16 and BF16 (|dot| <= 128).
+            a = rng.choice(np.array([-1.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32), size=sa)
+            b = rng.choice(np.array([-1.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32), size=sb)
+            ra = a.T if ta else a
+            rb = b.T if tb else b
+            ref = ra @ rb
+            assert float(np.abs(ref).max()) <= 128.0
+            y = jt.tiled_matmul(jt.array(a, dtype=dtype), jt.array(b, dtype=dtype),
+                                trans_a=ta, trans_b=tb)
+            np.testing.assert_array_equal(read(y, "cuda"), ref)
+
+        # 64x128x64 (grid_of(64,128) >= 64, b128 < 256): partial final stage, buffer reuse, partial GroupM
+        for m, n, k in ((512, 1024, 72), (512, 1024, 136), (1032, 1024, 72)):
+            check_exact(m, n, k, False, True)
+        check_exact(512, 1024, 72, False, False)
+
+        # 128x128x32 3-stage (b128 >= 256): all 4 layouts (IsNT=true & IsNT=false)
+        for ta, tb in ((False, True), (False, False), (True, False), (True, True)):
+            check_exact(2048, 2048, 104, ta, tb)
+
+        # 128x128x32 3-stage with single real K-group (num_k == 1)
+        check_exact(2048, 2048, 32, False, True)
+        check_exact(2048, 2048, 32, False, False)
+
+        # 128x128x32 partial final GroupM=8 (mt = 17 = 2*8 + 1, b128 = 272 >= 256)
+        check_exact(2176, 2048, 72, False, True)
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("dtype", ("float16", "bfloat16"))
+def test_cuda_async_ragged_grouped_fwd_dx_dw_and_large_weights(dtype):
+    """Exercise irregular expert lengths (int32/int64), fwd/dX/dW/dB, and >64 MiB BK=64 dynamic-SMEM path."""
+    require_accelerator("cuda")
+    rng = np.random.default_rng(2027)
+    tol = 2e-2 if dtype == "bfloat16" else 5e-3
+    lens = [0, 1, 7, 13, 31, 32, 33, 64, 65, 96, 97, 130, 0]
+    cuts = [0]
+    for l in lens:
+        cuts.append(cuts[-1] + l)
+    total, experts = cuts[-1], len(lens)
+    with jt.flag_scope(use_cuda=1, amp_reg=0, auto_convert_64_to_32=0), forbid_backend_fallbacks():
+        for n, k in ((128, 64), (136, 72), (256, 128)):
+            for idx_dt in ("int32", "int64"):
+                x_np = (rng.standard_normal((total, k)) * 0.1).astype(np.float32)
+                w_np = (rng.standard_normal((experts, n, k)) * 0.1).astype(np.float32)
+                b_np = (rng.standard_normal((experts, n)) * 0.1).astype(np.float32)
+                g_np = (rng.standard_normal((total, n)) * 0.1).astype(np.float32)
+                x = jt.array(x_np, dtype=dtype).start_grad()
+                w = jt.array(w_np, dtype=dtype).start_grad()
+                b = jt.array(b_np, dtype=dtype).start_grad()
+                g = jt.array(g_np, dtype=dtype).stop_grad()
+                offs = jt.array(np.array(cuts, dtype=idx_dt)).stop_grad()
+                assert str(offs.dtype) == idx_dt
+                y = jt.grouped_gemm(x, w, offs, b, "none")
+                dx, dw, db = jt.grad((y * g).sum(), [x, w, b])
+                y_ref = np.zeros((total, n), np.float32)
+                dx_ref = np.zeros((total, k), np.float32)
+                dw_ref = np.zeros((experts, n, k), np.float32)
+                db_ref = np.zeros((experts, n), np.float32)
+                for e in range(experts):
+                    l, h = cuts[e], cuts[e + 1]
+                    if h > l:
+                        y_ref[l:h] = x_np[l:h] @ w_np[e].T + b_np[e]
+                        dx_ref[l:h] = g_np[l:h] @ w_np[e]
+                        dw_ref[e] = g_np[l:h].T @ x_np[l:h]
+                        db_ref[e] = g_np[l:h].sum(axis=0)
+                np.testing.assert_allclose(read(y, "cuda"), y_ref, rtol=tol, atol=tol)
+                np.testing.assert_allclose(read(dx, "cuda"), dx_ref, rtol=tol, atol=tol)
+                np.testing.assert_allclose(read(dw, "cuda"), dw_ref, rtol=tol, atol=tol)
+                np.testing.assert_allclose(read(db, "cuda"), db_ref, rtol=tol, atol=tol)
+
+        # >64 MiB grouped weights (E=17, N=2048, K=1024 -> 68 MiB, ragged total=2176, avg_m=128)
+        # exercises 128x128x64 dynamic-SMEM NT kernel; verify ALL 2176x2048 nonuniform entries.
+        e_lg, n_lg, k_lg = 17, 2048, 1024
+        lens_lg = [120 if i % 2 == 0 else 136 for i in range(e_lg - 1)] + [128]
+        cuts_lg = np.array([0] + list(np.cumsum(lens_lg)), dtype=np.int32)
+        total_lg = int(cuts_lg[-1])
+        assert total_lg == 17 * 128
+        # Rank-2 nonuniform exact construction: every (e, row, col) differs across experts/rows/cols.
+        p1 = np.zeros(k_lg, dtype=np.float32)
+        p2 = np.zeros(k_lg, dtype=np.float32)
+        q1 = np.zeros(k_lg, dtype=np.float32)
+        q2 = np.zeros(k_lg, dtype=np.float32)
+        p1[np.arange(0, k_lg, 64)] = 1.0       # 16 nonzeros across all BK=64 chunks
+        p2[np.arange(37, k_lg, 64)] = 1.0      # 16 nonzeros at odd K offsets
+        q1[np.arange(0, k_lg, 64)] = 1.0
+        q1[np.arange(37, k_lg, 128)] = 0.5
+        q2[np.arange(37, k_lg, 64)] = 1.0
+        u1 = rng.choice(np.array([-2.0, -1.0, 1.0, 2.0], dtype=np.float32), size=total_lg)
+        u2 = rng.choice(np.array([-1.0, 0.0, 1.0], dtype=np.float32), size=total_lg)
+        v1 = rng.choice(np.array([-1.0, 0.5, 1.0], dtype=np.float32), size=(e_lg, n_lg))
+        v2 = rng.choice(np.array([-1.0, 0.5, 1.0], dtype=np.float32), size=(e_lg, n_lg))
+        x_lg_np = u1[:, None] * p1[None, :] + u2[:, None] * p2[None, :]
+        w_lg_np = v1[:, :, None] * q1[None, None, :] + v2[:, :, None] * q2[None, None, :]
+        y_lg = jt.grouped_gemm(jt.array(x_lg_np, dtype=dtype),
+                               jt.array(w_lg_np, dtype=dtype),
+                               jt.array(cuts_lg))
+        y_np = read(y_lg, "cuda")
+        s11, s12 = float(p1 @ q1), float(p1 @ q2)
+        s21, s22 = float(p2 @ q1), float(p2 @ q2)
+        y_ref_lg = np.empty((total_lg, n_lg), dtype=np.float32)
+        for e in range(e_lg):
+            l, h = int(cuts_lg[e]), int(cuts_lg[e + 1])
+            y_ref_lg[l:h] = (
+                (u1[l:h, None] * v1[e, None, :]) * s11
+                + (u1[l:h, None] * v2[e, None, :]) * s12
+                + (u2[l:h, None] * v1[e, None, :]) * s21
+                + (u2[l:h, None] * v2[e, None, :]) * s22
+            )
+        assert float(np.abs(y_ref_lg).max()) <= 128.0
+        np.testing.assert_array_equal(y_np, y_ref_lg)
+
+
+@pytest.mark.cuda
+def test_cuda_async_malformed_offsets_trap():
+    """Malformed offsets must trap cleanly in isolated CUDA processes without OOB or div-by-zero."""
+    require_accelerator("cuda")
+    cases = [
+        (192, 128, 64, [128, 192]),
+        (512, 128, 64, [0, 448]),
+    ]
+    for m, n, k, bad_offs in cases:
+        code = (
+            "import jittor as jt; "
+            "jt.flags.use_cuda = 1; "
+            f"x = jt.ones(({m}, {k}), dtype='bfloat16'); "
+            f"w = jt.ones((1, {n}, {k}), dtype='bfloat16'); "
+            f"offs = jt.array({bad_offs}, dtype='int32'); "
+            "y = jt.grouped_gemm(x, w, offs); "
+            "y.sync()"
+        )
+        proc = run_python_child(["-c", code], crash_isolated=True, merge_stderr=True)
+        assert proc.returncode != 0, f"Expected CUDA trap failure for offsets={bad_offs}"
+        assert "illegal instruction" in proc.stdout.lower() or "cuda" in proc.stdout.lower(), proc.stdout
