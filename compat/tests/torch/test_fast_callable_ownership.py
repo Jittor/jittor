@@ -109,3 +109,58 @@ def test_reinstall_keeps_public_where_and_subclass_dispatch():
     assert torch.where(x > 0, x.as_subclass(Tracking), x) == "intercepted"
     assert torch.where(x > 0, input=x.as_subclass(Tracking), other=x) == "intercepted"
     assert calls == [published["where"], published["where"]]
+
+
+def test_fast_tensor_fidelity_uses_public_unbound_methods():
+    from jittor.compat.torch.fidelity import fidelity_of
+
+    torch = compatibility_owner(jt)
+    for name in ("copy_", "view", "add_", "contiguous"):
+        raw = vars(torch.Tensor)[name]
+        public = getattr(torch.Tensor, name)
+        assert inspect.ismethoddescriptor(raw)
+        assert fidelity_of("torch.Tensor." + name).implementation is public
+        if name == "copy_":
+            assert public is raw
+        else:
+            assert public.__wrapped__ is raw
+
+
+def test_fast_copy_dispatches_once_with_the_public_descriptor():
+    torch = compatibility_owner(jt)
+    calls = []
+    intercepted = object()
+
+    class Tracking(torch.Tensor):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            calls.append((func, types, args, kwargs))
+            if func is torch.Tensor.copy_ and type(args[0]) is not cls:
+                return intercepted
+            return super().__torch_function__(func, types, args, kwargs)
+
+    src = torch.ones(2)
+    dst = torch.zeros(2).as_subclass(Tracking)
+    copy = torch.Tensor.copy_
+    assert copy(dst, src, non_blocking=False) is dst
+    assert dst.copy_(src) is dst
+    assert copy(src, dst, True) is intercepted
+    assert src.copy_(dst) is intercepted
+    assert calls == [
+        (copy, (Tracking,), (dst, src), {"non_blocking": False}),
+        (copy, (Tracking,), (dst, src), {}),
+        (copy, (Tracking,), (src, dst, True), {}),
+        (copy, (Tracking,), (src, dst), {}),
+    ]
+    assert dst.tolist() == [1.0, 1.0]
+
+
+def test_fast_copy_cannot_mutate_an_inference_tensor_outside_inference_mode():
+    import pytest
+
+    torch = compatibility_owner(jt)
+    with torch.inference_mode():
+        dst = torch.zeros(2)
+    with torch.no_grad(), pytest.raises(RuntimeError, match="Inplace update to inference tensor"):
+        torch.Tensor.copy_(dst, torch.ones(2))
+    assert dst.tolist() == [0.0, 0.0]

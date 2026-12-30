@@ -78,12 +78,17 @@ def refresh_native_bindings(context):
     ):
         if namespace is None:
             continue
-        for name, implementation in vars(namespace).items():
-            if not isinstance(implementation, (BuiltinFunctionType, MethodDescriptorType)):
+        # Inspect raw bindings for native replacements, but publish the
+        # callable users see. Tensor lookup can populate its unbound cache.
+        for name, raw in vars(namespace).copy().items():
+            if not isinstance(raw, (BuiltinFunctionType, MethodDescriptorType)):
                 continue
             previous = _REGISTRY.get(prefix + "." + name)
-            if previous is not None and previous.implementation is not implementation:
-                register_fidelity(previous.api, implementation, previous.level, previous.detail)
+            if previous is None:
+                continue
+            public = getattr(namespace, name)
+            if previous.implementation is not public:
+                register_fidelity(previous.api, public, previous.level, previous.detail)
 
 
 def fidelity_of(api):
