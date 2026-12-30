@@ -316,7 +316,22 @@ class _ModuleVars(MutableMapping):
         return owner
 
     def _entries(self):
-        return self._module()._named_vars(self._kind, recurse=False, remove_duplicate=False)
+        module = self._module()
+        entries = module._named_vars(self._kind, recurse=False, remove_duplicate=False)
+        if self._kind != "parameters":
+            return entries
+        # Registered placeholders participate in slot lookup and ordering,
+        # never in tensor traversal (including state_dict and optimizers).
+        attrs = vars(module)
+        slots = attrs.get("_parameter_names", ())
+        empty = [key for key in slots if key in attrs and attrs[key] is None]
+        if not empty:
+            return entries
+        values = dict(entries)
+        values.update(dict.fromkeys(empty))
+        ordered = [(key, values.pop(key)) for key in attrs if key in values]
+        ordered.extend(values.items())  # container slots without a matching attribute
+        return ordered
 
     def __iter__(self):
         return iter(tuple(name for name, _ in self._entries()))
@@ -1793,8 +1808,10 @@ Returns a handle that removes both halves.
 
     def __delattr__(self, key):
         object.__delattr__(self, key)
-        # Deletion ends the buffer registration, even for a None placeholder.
+        # Deletion ends registration, even for a None placeholder.
         attributes = self.__dict__
+        attributes.get("_parameter_names", set()).discard(key)
+        attributes.get("_non_parameter_names", set()).discard(key)
         attributes.get("_buffer_names", set()).discard(key)
         attributes.get("_non_persistent_buffer_names", set()).discard(key)
 

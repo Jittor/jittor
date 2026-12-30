@@ -138,3 +138,72 @@ def test_registration_may_replace_storage_before_initialization(monkeypatch):
     for layer in (nn.Linear(3, 4), nn.Embedding(7, 4, padding_idx=0), nn.LayerNorm(4)):
         assert list(layer.parameters())
         assert all(p.is_meta for p in layer.parameters())
+
+
+def test_registered_placeholders_keep_order_but_are_not_tensors():
+    layer = nn.Linear(3, 4, bias=False)
+    assert list(layer._parameters) == ["weight", "bias"]
+    assert layer._parameters["bias"] is None
+    weight = layer.weight
+    layer.weight = None
+    assert list(layer._parameters.items()) == [("weight", None), ("bias", None)]
+    assert list(layer.named_parameters()) == [] and not layer.state_dict()
+    layer.weight = weight
+    assert list(layer._parameters) == ["weight", "bias"]
+    assert layer._parameters["weight"] is weight
+    assert list(layer.state_dict()) == ["weight"]
+    assert list(dict(layer.named_parameters())) == ["weight"]
+
+
+@pytest.mark.parametrize("decision", ["reject", "decline", "replace", "raise_after_write"])
+def test_adopted_constructor_parameters_publish_only_through_override(decision):
+    seen = []
+
+    class Layer(nn.LayerNorm):
+        def register_parameter(self, name, value):
+            seen.append((self, name, hasattr(self, name), name in self._parameters, value.dtype))
+            if name != "weight":
+                return super().register_parameter(name, value)
+            if decision == "decline":
+                return
+            if decision == "reject":
+                raise RuntimeError("not accepted")
+            super().register_parameter(name, nn.Parameter(value.detach() + 2))
+            if decision == "raise_after_write":
+                raise RuntimeError("not accepted")
+
+    if decision in ("reject", "raise_after_write"):
+        with pytest.raises(RuntimeError, match="not accepted"):
+            Layer(3, dtype=torch.float64)
+        layer = seen[0][0]
+        assert "bias" not in layer._parameters
+    else:
+        layer = Layer(3, dtype=torch.float64)
+    assert seen and all(not attr and not slot and dtype == torch.float64
+                        for _, _, attr, slot, dtype in seen)
+    if decision == "replace":
+        assert layer._parameters["weight"] is layer.weight
+        assert layer.weight.tolist() == [3., 3., 3.]
+    else:
+        assert not hasattr(layer, "weight") and "weight" not in layer._parameters
+        assert "weight" not in vars(layer).get("_parameter_names", ())
+
+
+def test_native_constructor_alias_uses_accepted_replacement():
+    owner = nn.Module._nn_frontend_owner
+
+    class Native(owner.native_module):
+        def __init__(self):
+            self.weight = torch.ones(2)
+            self.alias = [(self.weight,)]
+
+    class Layer(owner.adapt_class(Native)):
+        def register_parameter(self, name, value):
+            super().register_parameter(name, nn.Parameter(value.detach() + 1))
+
+    try:
+        layer = Layer()
+        assert layer.alias[0][0] is layer.weight
+        assert layer.weight.tolist() == [2., 2.]
+    finally:
+        owner.adapters.pop(Native, None)

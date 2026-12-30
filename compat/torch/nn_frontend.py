@@ -14,6 +14,7 @@ from .nn_adoption import (
     _recurrent_all_weights,
     _EMPTY_EXTERNAL, _can_skip_sequential_external_scan, _constructor_external_objects,
     _is_adopted_sequential_container, _is_primitive, adopt_owned_children,
+    publish_owned_parameters, registration_snapshot,
 )
 
 _FLOATING_DTYPES = frozenset(
@@ -444,6 +445,7 @@ class LayerInitializer:
         )
         external = None if skip_external else _constructor_external_objects(owner, args, kwargs)
         with tensor_frontend(owner.tensor_type, device=requested_device):
+            before = registration_snapshot(module)
             previous = vars(module).get("_native_parameter_construction")
             object.__setattr__(module, "_native_parameter_construction", True)
             try:
@@ -465,7 +467,7 @@ class LayerInitializer:
                 if padding_mode is not None:
                     # torch layers expose what they were built with.
                     object.__setattr__(module, "padding_mode", padding_mode)
-                adopted = adopt_owned_children(owner, module, external, frozen)
+                protected = adopt_owned_children(owner, module, external)
                 for _view_attr in ("_modules", "_parameters", "_buffers"):
                     getattr(module, _view_attr, None)
                 if self._is_batch_norm:
@@ -495,8 +497,7 @@ class LayerInitializer:
                     object.__setattr__(module, "_native_parameter_construction", previous)
             # The native initializer bypasses registration. An override must
             # see the final constructor dtype before it takes ownership.
-            for name in adopted:
-                module.register_parameter(name, vars(module)[name])
+            publish_owned_parameters(owner, module, protected, frozen, before)
 
     def _take_torch_only_kwargs(self, kwargs):
         """Remove torch-only keyword arguments the native ``__init__`` lacks.

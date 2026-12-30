@@ -202,20 +202,52 @@ class ParameterRewrite:
         return value
 
 
-def adopt_owned_children(owner, module, external, frozen=False):
+def adopt_owned_children(owner, module, external):
     adoption = ChildAdoption(owner, module, external)
     for name, value in tuple(vars(module).items()):
         replacement = adoption.adapt_value(value)
         if replacement is not value:
             setattr(module, name, replacement)
+    return adoption.protected
+
+
+_ROLE_SETS = ("_parameter_names", "_non_parameter_names", "_buffer_names",
+              "_non_persistent_buffer_names", "_module_none_names")
+
+
+def registration_snapshot(module):
+    """A reused initializer may already have a legitimate registration."""
+    attrs = vars(module)
+    if not attrs:
+        return {}
+    saved = attrs.copy()
+    for key in _ROLE_SETS:
+        if key in saved:
+            saved[key] = saved[key].copy()
+    return saved
+
+
+def _restore_slot(attrs, before, name):
+    if name in before:
+        attrs[name] = before[name]
+    else:
+        attrs.pop(name, None)
+    for role in _ROLE_SETS:
+        if name in before.get(role, ()):
+            attrs.setdefault(role, set()).add(name)
+        elif role in attrs:
+            attrs[role].discard(name)
+
+
+def publish_owned_parameters(owner, module, protected, frozen, before):
     # Role names may identify ParameterList entries, not Python attributes.
     # Replace by object identity through the owned container graph.
     roles = tuple(module._var_roles())
-    adoption.protected.update(id(value) for _, value, role in roles
-                              if role in ("buffer", "non_persistent_buffer"))
+    protected.update(id(value) for _, value, role in roles
+                     if role in ("buffer", "non_persistent_buffer"))
     replacements = {}
     for _, parameter, role in roles:
-        if (role != "parameter" or id(parameter) in adoption.protected
+        if (role != "parameter" or id(parameter) in protected
                 or not isinstance(parameter, owner.tensor_type)
                 or isinstance(parameter, owner.Parameter)):
             continue
@@ -225,18 +257,31 @@ def adopt_owned_children(owner, module, external, frozen=False):
             replacements[id(parameter)] = owner.Parameter(
                 parameter, requires_grad=not frozen and differentiable)
     if not replacements:
-        return ()
-    # Only direct attributes have a registration slot in this module.
-    # Container entries and parameters owned by children keep their own owner.
-    names = []
-    rewrite = ParameterRewrite(adoption.protected, replacements)
-    for name, value in tuple(vars(module).items()):
+        return
+
+    # Remove every provisional native slot before invoking any override.
+    # Keep raw objects alive while their identities key the alias rewrite.
+    attrs = vars(module)
+    staged = [(key, value) for key, value in attrs.items() if id(value) in replacements]
+    for name, _ in staged:
+        _restore_slot(attrs, before, name)
+    try:
+        for name, raw in staged:
+            module.register_parameter(name, replacements[id(raw)])
+            # An override can replace the proposed value through _parameters,
+            # or decline it. Never publish a declined tensor through an alias.
+            replacements[id(raw)] = attrs.get(name)
+    except BaseException:
+        for name, _ in staged:
+            _restore_slot(attrs, before, name)
+        raise
+
+    # ParameterList entries and recurrent weight lists have no direct slot.
+    rewrite = ParameterRewrite(protected, replacements)
+    for name, value in tuple(attrs.items()):
         replacement = rewrite.replace(value)
         if replacement is not value:
-            setattr(module, name, replacement)
-            if isinstance(replacement, owner.Parameter):
-                names.append(name)
-    return tuple(names)
+            object.__setattr__(module, name, replacement)
 
 
 _SEQUENTIAL_BOOL_STATE_ATTRS = frozenset(("is_train", "training", "_requires_grad"))
