@@ -117,7 +117,7 @@ class NativeOperation:
 
     _SPECIAL_OPS = frozenset((
         "pow", "prod", "rsqrt", "sqrt", "mul", "multiply", "sub", "subtract",
-        "bmm", "maximum", "minimum", "lgamma", "index_select",
+        "matmul", "bmm", "baddbmm", "squeeze", "maximum", "minimum", "lgamma", "index_select",
         "linalg.svd", "fft.fftfreq", "fft.rfftfreq", "unique", "unique_consecutive", "histc",
     ))
 
@@ -125,7 +125,7 @@ class NativeOperation:
         "matmul": 1, "bmm": 2, "mul": 3, "multiply": 3,
         "sub": 4, "subtract": 4, "chunk": 5, "split": 6,
         "squeeze": 7, "unsqueeze": 8, "transpose": 9,
-        "permute": 10, "reshape": 11,
+        "permute": 10, "reshape": 11, "gather": 12,
     }
 
     def __init__(self, name):
@@ -254,12 +254,6 @@ class NativeOperation:
                         result = native(*args, tensor_type)
                         if result is not NotImplemented:
                             return result
-                elif self._operation_key == "matmul" and n_args == 2:
-                    direct = getattr(implementation, "_frontend_batched_matmul", None)
-                    if direct is not None:
-                        value = direct(*args, tensor_type)
-                        if value is not None:
-                            return value
             nv = context.native_backend.Var
             source = (args[0] if (n_args and isinstance(args[0], nv)) else
                       args[1] if (n_args > 1 and isinstance(args[1], nv)) else
@@ -312,15 +306,15 @@ class NativeOperation:
             kwargs = dict(kwargs)
             out_target = kwargs.pop("out", None)
             kwargs.pop("sparse_grad", None)
-        elif self._operation_key == "bmm" and kwargs:
-            kwargs = dict(kwargs)
-            out_target = kwargs.pop("out", None)
-            for position, name in enumerate(("input", "mat2")):
-                if name in kwargs:
-                    if len(args) > position:
-                        raise TypeError("bmm received %s more than once" % name)
-                    if len(args) == position:
-                        args += (kwargs.pop(name),)
+        elif self._operation_key in ("matmul", "bmm", "baddbmm"):
+            from .installers.tensor.method_api import _prepare_matmul_native_args
+            args, kwargs, out_target, fast_val = _prepare_matmul_native_args(
+                self._operation_key, args, kwargs, out_target, implementation, tensor_type)
+            if fast_val is not None:
+                return fast_val
+        elif self._operation_key == "squeeze" and args and isinstance(args[0], context.state["Var"]):
+            from .installers.tensor.method_api import _torch_squeeze
+            return _torch_squeeze(*args, **kwargs)
         elif self._operation_key in ("maximum", "minimum") and kwargs:
             kwargs = dict(kwargs)
             out_target = kwargs.pop("out", None)
@@ -365,7 +359,7 @@ class NativeOperation:
         if like is None and isinstance(kwargs.get("input"), context.native_backend.Var):
             like = kwargs["input"]
         with tensor_frontend(context.state["Var"], device=device, like=like,
-                             default_placement=device is not None):
+                             default_placement=(device is not None or self._operation_key in ("fft.fftfreq", "fft.rfftfreq"))):
             if isinstance(implementation, type) and issubclass(implementation, context.native_backend.Function):
                 implementation = implementation()
             if self._operation_key in ("pow", "rsqrt", "sqrt", "mul", "multiply", "sub", "subtract") and _preserve_autocast_arithmetic():
@@ -594,12 +588,13 @@ def _install_cpp_fast_dispatch(context, target):
     install_nop = getattr(core, "_install_fast_native_ops", None)
     if install_nop is not None:
         install_nop(NativeOperation, tensor_type, param_type, autocast_order,
-                    cublas_mm, cublas_bmm)
+                    cublas_mm, cublas_bmm, context.state)
 
     # 4. Tensor.__matmul__ C++ METH_FASTCALL descriptor
     make_tmm = getattr(core, "_make_fast_tensor_matmul", None)
     if make_tmm is not None and hasattr(tensor_type, "__matmul__"):
-        orig_tmm = getattr(tensor_type, "__matmul__")
+        from .installers.tensor.method_api import _wrap_matmul_fallback
+        orig_tmm = _wrap_matmul_fallback(getattr(tensor_type, "__matmul__"))
         tmm_ref = [orig_tmm]
         tmm_fb = _wrap_fallback_with_tf(tmm_ref, orig_tmm)
         wrapped_tmm = make_tmm(
@@ -607,6 +602,8 @@ def _install_cpp_fast_dispatch(context, target):
         )
         tmm_ref[0] = wrapped_tmm
         tensor_type.__matmul__ = wrapped_tmm
+        if hasattr(tensor_type, "matmul"):
+            tensor_type.matmul = _wrap_matmul_fallback(tensor_type.matmul)
 
     # 5. Hot top-level torch.* C++ METH_FASTCALL wrappers
     # Note: torch.stack's Python fallback already dispatches __torch_function__.
@@ -627,6 +624,8 @@ def _install_cpp_fast_dispatch(context, target):
             else:
                 wrapped = builder(orig, tensor_type, param_type, autocast_order)
             setattr(target, attr_name, wrapped)
+            if attr_name == "add" and "scan_torch_add" in context.state:
+                context.state["scan_torch_add"] = wrapped
             if attr_name == "clamp" and hasattr(target, "clip"):
                 setattr(target, "clip", wrapped)
 

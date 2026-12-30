@@ -58,6 +58,7 @@ ArrayOp::ArrayOp(ArrayArgs&& args) {
             && !output->flag(VarFlags::_force_fuse)) {
         set_flag(OpFlags::_cpu, 0);
         set_flag(OpFlags::_cuda, 1);
+        if (output->num == 0 || output->size == 0) return;
         if (target_dev == cuda_dual_device_allocator.device()) {
             // free prev allocation first
             event_queue.flush();
@@ -70,6 +71,7 @@ ArrayOp::ArrayOp(ArrayArgs&& args) {
         }
     }
     #endif
+    if (output->num == 0 || output->size == 0) return;
     if (keep_inline(args.ptr, output->size)) return;
     // TODO: args.buffer too many copy
     new (&allocation) Allocation(get_array_host_allocator(), output->size);
@@ -100,6 +102,11 @@ void ArrayOp::jit_prepare(JK& jk) {
 }
 
 void ArrayOp::run() {
+    // Zero-element arrays carry no storage bytes; allocators may legitimately
+    // return nullptr for size-0 requests, so skip both adoption and the
+    // non-null re-run check.
+    if (output->num == 0 || output->size == 0)
+        return;
     if (inline_pending && !allocation.ptr) {
         // The output takes memory now: the allocation the constructor skipped.
         new (&allocation) Allocation(get_array_host_allocator(), output->size);

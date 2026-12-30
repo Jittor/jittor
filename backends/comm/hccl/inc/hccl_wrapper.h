@@ -154,4 +154,7 @@ inline void hccl_collective_end() {
     // @pyjt(hccl_ddp_all_reduce_buckets)
     bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> bucket_sizes, double inv_world, int group_id=0);
 
+    // @pyjt(hccl_ddp_last_call_overlapped)
+    bool hccl_ddp_last_call_overlapped();
+
 } // jittor

@@ -4,9 +4,23 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import jittor.compiler as compiler
 import jittor as jt
 import math
+import operator
 import numpy as np
 
 from collections import OrderedDict
+
+def _normalize_kv_axis(kv_axis):
+    if kv_axis is None:
+        return -1
+    if isinstance(kv_axis, bool):
+        raise ValueError(f"kv_axis must be None, 0, or 1, got {kv_axis!r}")
+    try:
+        axis = operator.index(kv_axis)
+    except TypeError as exc:
+        raise ValueError(f"kv_axis must be None, 0, or 1, got {kv_axis!r}") from exc
+    if axis not in (0, 1):
+        raise ValueError(f"kv_axis must be None, 0, or 1, got {kv_axis!r}")
+    return axis
 
 
 _causal_mask_cache = OrderedDict()
@@ -299,6 +313,7 @@ class FusedInferAttentionACL:
         actual_seq_lengths=None,
         actual_seq_lengths_kv=None,
         block_size=0,
+        kv_axis=None,
     ):
         self.headnum = int(headnum)
         self.key_value_headnum = int(key_value_headnum)
@@ -311,14 +326,36 @@ class FusedInferAttentionACL:
         self.actual_seq_lengths = tuple(int(v) for v in actual_seq_lengths) if actual_seq_lengths else ()
         self.actual_seq_lengths_kv = tuple(int(v) for v in actual_seq_lengths_kv) if actual_seq_lengths_kv else ()
         self.block_size = int(block_size)
+        self.kv_axis = _normalize_kv_axis(kv_axis)
 
     def __call__(self, query, key, value=None, pse=None, atten_mask=None, block_table=None):
         has_block_table = block_table is not None
+        eff_kv_axis = self.kv_axis
         if has_block_table and value is None:
             if key.ndim != 5:
                 raise ValueError("Unified paged kv_cache must be 5D")
-            inputs = [query, key]
             eff_block_size = self.block_size if self.block_size > 0 else int(key.shape[2])
+            use_axis1 = (
+                self.kv_axis == 1
+                or (self.kv_axis == -1 and int(key.shape[0]) != 2 and int(key.shape[1]) == 2)
+            )
+            if use_axis1 and int(key.shape[0]) > 1:
+                if int(key.shape[1]) != 2:
+                    raise ValueError(
+                        f"Invalid 5D paged kv_cache shape {tuple(key.shape)} for kv_axis=1 (expected dim 1 == 2)"
+                    )
+                # CANN aclnnFusedInferAttentionScoreV2 requires contiguous key/value
+                # tensors in paged attention (EZ0037). Slicing [NB, 2, BS, Hkv, D]
+                # along axis 1 when NB > 1 has non-contiguous block stride 2*S, so
+                # materialize contiguous 4D (key_cache, value_cache) tensors here.
+                k_4d = key[:, 0]
+                v_4d = key[:, 1]
+                k_4d = k_4d if (hasattr(k_4d, "_storage_is_contiguous") and k_4d._storage_is_contiguous()) else k_4d.contiguous()
+                v_4d = v_4d if (hasattr(v_4d, "_storage_is_contiguous") and v_4d._storage_is_contiguous()) else v_4d.contiguous()
+                inputs = [query, k_4d, v_4d]
+                eff_kv_axis = -1
+            else:
+                inputs = [query, key]
         else:
             if value is None:
                 raise ValueError("value is required unless a 5D paged kv_cache is passed with block_table")
@@ -349,6 +386,7 @@ class FusedInferAttentionACL:
             has_atten_mask,
             has_block_table,
             eff_block_size,
+            eff_kv_axis,
             len(inputs),
             self.actual_seq_lengths,
             self.actual_seq_lengths_kv,
@@ -369,6 +407,8 @@ class FusedInferAttentionACL:
                 "blockSize": eff_block_size,
                 "hasBlockTable": has_block_table,
             }
+            if eff_kv_axis >= 0:
+                attrs["kvAxis"] = eff_kv_axis
             if self.actual_seq_lengths:
                 attrs["actualSeqLengths"] = list(self.actual_seq_lengths)
             if self.actual_seq_lengths_kv:
@@ -777,6 +817,7 @@ class PagedIncreFlashAttentionACL(jt.Function):
         actual_seq_lengths,
         layout="BNSD",
         innerprecise=0,
+        kv_axis=None,
     ):
         self.headnum = int(headnum)
         self.key_value_headnum = int(key_value_headnum)
@@ -785,6 +826,7 @@ class PagedIncreFlashAttentionACL(jt.Function):
         self.actual_seq_lengths = [int(length) for length in actual_seq_lengths]
         self.layout = str(layout)
         self.innerprecise = int(innerprecise)
+        self.kv_axis = _normalize_kv_axis(kv_axis)
 
     def execute(self, q, kv_cache, block_table, atten_mask=None):
         inputs = [q, kv_cache, block_table]
@@ -798,24 +840,28 @@ class PagedIncreFlashAttentionACL(jt.Function):
             tuple(self.actual_seq_lengths),
             self.layout,
             self.innerprecise,
+            self.kv_axis,
             len(inputs),
         )
         program = _incre_attention_programs.get(cache_key)
         if program is None:
+            attrs = {
+                "scale": self.scale,
+                "headNum": self.headnum,
+                "keyValueHeadNum": self.key_value_headnum,
+                "inputLayout": self.layout,
+                "innerPrecise": self.innerprecise,
+                "blockSize": self.block_size,
+                "hasBlockTable": True,
+                "actualSeqLengths": self.actual_seq_lengths,
+            }
+            if self.kv_axis >= 0:
+                attrs["kvAxis"] = self.kv_axis
             program = acl_program(
                 "IncreFlashAttention",
                 len(inputs),
                 1,
-                attributes={
-                    "scale": self.scale,
-                    "headNum": self.headnum,
-                    "keyValueHeadNum": self.key_value_headnum,
-                    "inputLayout": self.layout,
-                    "innerPrecise": self.innerprecise,
-                    "blockSize": self.block_size,
-                    "hasBlockTable": True,
-                    "actualSeqLengths": self.actual_seq_lengths,
-                },
+                attributes=attrs,
             )
             if len(_incre_attention_programs) >= 256:
                 _incre_attention_programs.clear()

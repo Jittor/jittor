@@ -113,3 +113,62 @@ def test_acl_grouped_gemm_all_empty_and_zero_k():
         np.testing.assert_array_equal(_read(dw), np.zeros((4, 16, 8), dtype=np.float32))
         np.testing.assert_array_equal(_read(db), np.zeros((4, 16), dtype=np.float32))
         jt.sync_all(True)
+
+
+def test_acl_explicit_placement_under_cpu_default_scope():
+    """Explicitly placed ACL dense/grouped nonlinear contractions must stay on replay under use_cuda=0."""
+    require_accelerator("acl")
+    from jittor_core import ops as _ops
+    rng = np.random.default_rng(4099)
+    x_np = (rng.standard_normal((16, 32)) * 0.2).astype(np.float32)
+    w_np = (rng.standard_normal((24, 32)) * 0.2).astype(np.float32)
+    b_np = (rng.standard_normal((24,)) * 0.1).astype(np.float32)
+    gx_np = (rng.standard_normal((20, 32)) * 0.2).astype(np.float32)
+    gw_np = (rng.standard_normal((3, 24, 32)) * 0.2).astype(np.float32)
+    gb_np = (rng.standard_normal((3, 24)) * 0.1).astype(np.float32)
+    cuts = np.array([0, 7, 7, 20], dtype=np.int32)
+
+    # CPU reference
+    with jt.flag_scope(use_cuda=0, amp_reg=0):
+        xc, wc, bc = jt.array(x_np), jt.array(w_np), jt.array(b_np)
+        yc = jt.tiled_matmul(xc, wc, bc, epilogue="silu")
+        dxc, dwc, dbc = jt.grad(yc.sum(), [xc, wc, bc])
+        ref_dense = [yc.numpy(), dxc.numpy(), dwc.numpy(), dbc.numpy()]
+
+        gxc, gwc, gbc = jt.array(gx_np), jt.array(gw_np), jt.array(gb_np)
+        gyc = jt.grouped_gemm(gxc, gwc, jt.array(cuts).stop_grad(), gbc, "gelu")
+        dgxc, dgwc, dgbc = jt.grad(gyc.sum(), [gxc, gwc, gbc])
+        ref_grouped = [gyc.numpy(), dgxc.numpy(), dgwc.numpy(), dgbc.numpy()]
+
+    # Explicitly placed ACL tensors constructed & differentiated under ambient use_cuda=0
+    with jt.flag_scope(use_cuda=1, amp_reg=0):
+        xa = jt.array(x_np).to_device(0).start_grad()
+        wa = jt.array(w_np).to_device(0).start_grad()
+        ba = jt.array(b_np).to_device(0).start_grad()
+        gxa = jt.array(gx_np).to_device(0).start_grad()
+        gwa = jt.array(gw_np).to_device(0).start_grad()
+        gba = jt.array(gb_np).to_device(0).start_grad()
+        offs_a = jt.array(cuts).to_device(0).stop_grad()
+        jt.sync_all(True)
+
+    with jt.flag_scope(use_cuda=0, amp_reg=0, tile_contraction_save_preact_bytes=64 << 20), forbid_backend_fallbacks():
+        # Must NOT allocate saved preactivation output for explicitly placed ACL inputs under use_cuda=0
+        raw_dense = _ops.tile_contraction([xa, wa, ba], 0, False, True, 3, True, False, False)
+        assert len(raw_dense) == 1
+        raw_grouped = _ops.tile_contraction([gxa, gwa, offs_a, gba], 1, False, True, 2, True, False, False)
+        assert len(raw_grouped) == 1
+
+        ya = jt.tiled_matmul(xa, wa, ba, epilogue="silu")
+        dxa, dwa, dba = jt.grad(ya.sum(), [xa, wa, ba])
+        for actual, expected in zip((ya, dxa, dwa, dba), ref_dense):
+            actual.sync(True)
+            assert actual.location() == "device"
+            np.testing.assert_allclose(actual.numpy(), expected, rtol=1e-4, atol=1e-4)
+
+        gya = jt.grouped_gemm(gxa, gwa, offs_a, gba, "gelu")
+        dgxa, dgwa, dgba = jt.grad(gya.sum(), [gxa, gwa, gba])
+        for actual, expected in zip((gya, dgxa, dgwa, dgba), ref_grouped):
+            actual.sync(True)
+            assert actual.location() == "device"
+            np.testing.assert_allclose(actual.numpy(), expected, rtol=1e-4, atol=1e-4)
+    jt.sync_all(True)

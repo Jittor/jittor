@@ -26,17 +26,28 @@ from .attention import (
     sequence_lengths,
     varlen_scaled_dot_product_attention,
 )
-from .fused_moe import fused_moe
+from .fused_moe import (
+    fused_moe,
+    moe_align_block_size,
+    moe_shuffle_rows,
+    moe_sum,
+    moe_unpermute,
+)
+from .gated_ops import GatedRMSNorm, ReLU2, gated_rms_norm, relu2
+from .hadamard import hadamard_transform
 from .paged_attention import paged_attention, reshape_and_cache
 from .serving_ops import (
     dual_rms_norm,
     fused_add_rms_norm,
     has_qk_rms_norm_rotary,
     qk_rms_norm_rotary,
+    qkv_split_qk_rms_norm_rotary,
     rms_norm,
     rotary_emb,
     rotary_embedding,
     silu_and_mul,
+    silu_and_mul_with_clamp,
+    swiglu_oai,
 )
 from .dual_grid import finalize_dual_grid_mesh_cuda
 from .functional import *

@@ -367,5 +367,27 @@ class TestFusedOp(unittest.TestCase):
         check(64*16, 60*16, 64*16, 0, 1, 1, 60)
         check(64*16+5, 60*16+5, 64*16+5, 0, 1, 1, 50)
 
+    def test_control_dependency_on_fused_intermediate_does_not_require_storage(self):
+        # Regression for #19113: a control-only edge attached to a fused-away
+        # intermediate must not be promoted into a fused data input on either
+        # cold plan build (fused_op.cc) or cached plan wire replay (exec_plan.cc).
+        for step in range(4):
+            a = jt.arange(0, 4, dtype="float32") + float(step)
+            b = jt.arange(0, 5, dtype="float32") + float(step)
+            cat = jt.concat([a, b], dim=0)
+            reduced = cat + 3.0
+            out0 = reduced[:4] + 10.0
+            out1 = reduced[4:] + 10.0
+            # Attach control dependencies on `cat` (which can be fused into `reduced`).
+            out0._add_dependency([cat])
+            out1._add_dependency([cat])
+            jt.sync([out0, out1])
+            np.testing.assert_allclose(
+                out0.numpy(), np.arange(4, dtype=np.float32) + step + 13.0
+            )
+            np.testing.assert_allclose(
+                out1.numpy(), np.arange(5, dtype=np.float32) + step + 13.0
+            )
+
 if __name__ == "__main__":
     unittest.main()
