@@ -500,13 +500,16 @@ def scatter_acl(input, dim, index, src, reduce="void"):
         src = src.reshape(()).broadcast(index.shape).contiguous()
     if reduce == "multiply":
         reduce = "mul"
-    if reduce in ("max", "min", "amax", "amin", "maximum", "minimum"):
+    extremum = reduce in ("max", "min", "amax", "amin", "maximum", "minimum")
+    if (extremum or reduce == "mul") and tuple(index.shape) != tuple(src.shape):
+        # Slice before entering the Function so its gradient reaches exactly
+        # the consumed source region, including when src is larger than index.
+        if src.ndim != index.ndim or any(n < m for n, m in zip(src.shape, index.shape)):
+            raise ValueError("scatter source is smaller than its index")
+        src = src[tuple(slice(0, n) for n in index.shape)]
+    if extremum:
         # Plain Scatter only distinguishes overwrite, add and multiply.
         # Reuse the collision-aware extremum and its existing tie gradient.
-        if tuple(index.shape) != tuple(src.shape):
-            if src.ndim != index.ndim or any(n < m for n, m in zip(src.shape, index.shape)):
-                raise ValueError("scatter source is smaller than its index")
-            src = src[tuple(slice(0, n) for n in index.shape)]
         return scatter_reduce_acl(input, dim, index, src, reduce, include_self=True)
     norm_dim = int(dim)
     if isinstance(input, jt.Var) and norm_dim < 0:
