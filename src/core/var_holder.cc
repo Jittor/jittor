@@ -5584,11 +5584,24 @@ uint64 create_fetch_py(const vector<VarHolder*>& inputs, FetchFunc&& func, bool 
     if (out && out->input() && out->input()->flags.get(NodeFlags::_fetch))
         fid = static_cast<FetchOp*>(out->input())->fetch_id;
     if (fid) {
+        struct FetchRegGuard {
+            uint64 id = 0;
+            bool committed = false;
+            ~FetchRegGuard() noexcept {
+                if (id && !committed) {
+                    try {
+                        retire_fetch_by_id(id);
+                    } catch (...) {
+                    }
+                }
+            }
+        } reg_guard{fid, false};
         flush_overflow_fetches();
         if (submit_now) {
             ExecutorEntryScope entry;
             submit_fetch_by_id(fid);
         }
+        reg_guard.committed = true;
     }
     return fid;
 }

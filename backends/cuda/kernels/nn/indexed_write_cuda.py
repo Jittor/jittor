@@ -36,18 +36,20 @@ _PROVABLY_FRESH_PRODUCERS = frozenset((
     "where",
 ))
 
+_DIRECT_WINNER_MAX_DST_NUMEL = 4194304
+
 _INDEXED_WRITE_HEADER = r"""
 #include <stdint.h>
 
 namespace jt_indexed_write {
 
+// Direct collision-free winner table (used when dst_numel <= _DIRECT_WINNER_MAX_DST_NUMEL).
 template <typename IdxT>
-__global__ void mark_write_winners_kernel(
+__global__ void mark_write_winners_direct_kernel(
         const IdxT* __restrict__ indices,
         unsigned long long* __restrict__ winners,
         int64_t n,
-        int64_t dst_numel,
-        int64_t bucket_len) {
+        int64_t dst_numel) {
     const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x)
                      + static_cast<int64_t>(threadIdx.x);
@@ -55,48 +57,78 @@ __global__ void mark_write_winners_kernel(
         const int64_t pos = static_cast<int64_t>(indices[i]);
         if (pos >= 0 && pos < dst_numel) {
             atomicMax(
-                winners + (pos % bucket_len),
+                winners + pos,
                 static_cast<unsigned long long>(i + 1));
         }
     }
 }
 
-template <typename IdxT>
-__device__ __forceinline__ bool is_last_writer(
-        const IdxT* __restrict__ indices,
-        const unsigned long long* __restrict__ winners,
-        int64_t i,
-        int64_t pos,
-        int64_t bucket_len) {
-    const int64_t hi_p1 = static_cast<int64_t>(winners[pos % bucket_len]);
-    if (hi_p1 == i + 1) return true;
-    if (hi_p1 < i + 1) return false;
-    // Fast reject when the bucket winner itself targets the same destination pos.
-    if (static_cast<int64_t>(indices[hi_p1 - 1]) == pos) return false;
-    // Hash collision: verify no later index in (i, hi_p1 - 1) targets pos.
-    for (int64_t j = hi_p1 - 2; j > i; --j) {
-        if (static_cast<int64_t>(indices[j]) == pos) return false;
-    }
-    return true;
-}
-
 template <typename IdxT, typename ValT>
-__global__ void indexed_write_kernel(
+__global__ void indexed_write_direct_kernel(
         const IdxT* __restrict__ indices,
         const ValT* __restrict__ values,
         const unsigned long long* __restrict__ winners,
         ValT* __restrict__ dst,
         int64_t n,
-        int64_t dst_numel,
-        int64_t bucket_len) {
+        int64_t dst_numel) {
     const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x)
                      + static_cast<int64_t>(threadIdx.x);
          i < n; i += stride) {
         const int64_t pos = static_cast<int64_t>(indices[i]);
         if (pos >= 0 && pos < dst_numel) {
-            if (is_last_writer(indices, winners, i, pos, bucket_len)) {
+            if (winners[pos] == static_cast<unsigned long long>(i + 1)) {
                 dst[pos] = values[i];
+            }
+        }
+    }
+}
+
+// Sort-and-segment collision-free winner kernels for arbitrarily large dst_numel.
+// Each distinct destination index receives a unique segment ID in [0, n), eliminating
+// both hash collisions and O(dst_numel) scratch allocation.
+__global__ void mark_write_winners_seg_kernel(
+        const int64_t* __restrict__ sorted_indices,
+        const int64_t* __restrict__ orig_order,
+        const int64_t* __restrict__ seg_ids,
+        unsigned long long* __restrict__ winners,
+        int64_t n,
+        int64_t dst_numel) {
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+    for (int64_t k = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x)
+                     + static_cast<int64_t>(threadIdx.x);
+         k < n; k += stride) {
+        const int64_t pos = sorted_indices[k];
+        if (pos >= 0 && pos < dst_numel) {
+            const int64_t orig = orig_order[k];
+            const int64_t seg = seg_ids[k];
+            atomicMax(
+                winners + seg,
+                static_cast<unsigned long long>(orig + 1));
+        }
+    }
+}
+
+template <typename ValT>
+__global__ void indexed_write_seg_kernel(
+        const int64_t* __restrict__ sorted_indices,
+        const int64_t* __restrict__ orig_order,
+        const int64_t* __restrict__ seg_ids,
+        const ValT* __restrict__ values,
+        const unsigned long long* __restrict__ winners,
+        ValT* __restrict__ dst,
+        int64_t n,
+        int64_t dst_numel) {
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+    for (int64_t k = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x)
+                     + static_cast<int64_t>(threadIdx.x);
+         k < n; k += stride) {
+        const int64_t pos = sorted_indices[k];
+        if (pos >= 0 && pos < dst_numel) {
+            const int64_t orig = orig_order[k];
+            const int64_t seg = seg_ids[k];
+            if (winners[seg] == static_cast<unsigned long long>(orig + 1)) {
+                dst[pos] = values[orig];
             }
         }
     }
@@ -321,42 +353,111 @@ def _indexed_write_cuda(dst, indices, values):
         return dst
 
     indices, values = _isolate_overlapping_inputs((indices, values), dst)
-    bucket_len = min(dst_numel, 65536)
-    with jt.no_grad(), jt.flag_scope(amp_reg=0), _device_scope_like(dst, prefer_reference=True):
-        winners = jt.empty((bucket_len,), dtype="int64")
-    cuda_src = cached_source(
-        r"""
-        const int64_t n = static_cast<int64_t>(in0->num);
-        const int64_t dst_numel = static_cast<int64_t>(out0->num);
-        const int64_t bucket_len = static_cast<int64_t>(out1->num);
-        constexpr int THREADS = 256;
-        int64_t blocks = (n + THREADS - 1) / THREADS;
-        if (blocks > 65535) blocks = 65535;
-        if (blocks > 0 && dst_numel > 0 && bucket_len > 0) {
-            auto* winners_p = reinterpret_cast<unsigned long long*>(out1_p);
-            CHECK(cudaMemsetAsync(
-                winners_p, 0, static_cast<size_t>(bucket_len) * sizeof(unsigned long long)) == cudaSuccess);
-            jt_indexed_write::mark_write_winners_kernel<in0_type>
-                <<<static_cast<int>(blocks), THREADS>>>(
-                    in0_p, winners_p, n, dst_numel, bucket_len);
-            CHECK(0 == cudaGetLastError());
-            jt_indexed_write::indexed_write_kernel<in0_type, in1_type>
-                <<<static_cast<int>(blocks), THREADS>>>(
-                    in0_p, in1_p, winners_p, out0_p, n, dst_numel, bucket_len);
-        }
-        CHECK(0 == cudaGetLastError());
-        """,
-        {},
-    )
     dst_trainable = bool(dst.requires_grad)
-    with jt.no_grad(), jt.flag_scope(amp_reg=0):
-        jt.code(
-            [indices, values],
-            [dst, winners],
-            cuda_header=_INDEXED_WRITE_HEADER,
-            cuda_src=cuda_src,
-            data={"_order_prepared_storage_writes": 1},
-        )
-    if dst_trainable and not dst.requires_grad:
-        dst.start_grad()
+    with jt.no_grad(), jt.flag_scope(amp_reg=0), _device_scope_like(dst, prefer_reference=True):
+        if dst_trainable:
+            # P1-2: Never reassign a trainable dst VarHolder via jt.code + start_grad()
+            # because doing so severs non-leaf autograd history. Run the CUDA scatter on
+            # a device clone and commit via physical storage copy to preserve dst's
+            # VarHolder, autograd edges, storage allocation, and version counter.
+            preserve_readers = getattr(jt.core, "_preserve_step_readers", None)
+            if preserve_readers is not None:
+                for _ in range(16):
+                    if int(preserve_readers([dst])) <= 0:
+                        break
+            target = dst.detach().clone()
+        else:
+            target = dst
+
+        if dst_numel <= _DIRECT_WINNER_MAX_DST_NUMEL:
+            winners = jt.empty((dst_numel,), dtype="int64")
+            cuda_src = cached_source(
+                r"""
+                const int64_t n = static_cast<int64_t>(in0->num);
+                const int64_t dst_numel = static_cast<int64_t>(out0->num);
+                constexpr int THREADS = 256;
+                int64_t blocks = (n + THREADS - 1) / THREADS;
+                if (blocks > 65535) blocks = 65535;
+                if (blocks > 0 && dst_numel > 0) {
+                    auto* winners_p = reinterpret_cast<unsigned long long*>(out1_p);
+                    CHECK(cudaMemsetAsync(
+                        winners_p, 0, static_cast<size_t>(dst_numel) * sizeof(unsigned long long),
+                        cudaStreamPerThread) == cudaSuccess);
+                    jt_indexed_write::mark_write_winners_direct_kernel<in0_type>
+                        <<<static_cast<int>(blocks), THREADS, 0, cudaStreamPerThread>>>(
+                            in0_p, winners_p, n, dst_numel);
+                    CHECK(0 == cudaGetLastError());
+                    jt_indexed_write::indexed_write_direct_kernel<in0_type, in1_type>
+                        <<<static_cast<int>(blocks), THREADS, 0, cudaStreamPerThread>>>(
+                            in0_p, in1_p, winners_p, out0_p, n, dst_numel);
+                }
+                CHECK(0 == cudaGetLastError());
+                """,
+                {},
+            )
+            jt.code(
+                [indices, values],
+                [target, winners],
+                cuda_header=_INDEXED_WRITE_HEADER,
+                cuda_src=cuda_src,
+                data={"_order_prepared_storage_writes": 1},
+            )
+        else:
+            # Large-destination O(n) sort-and-segment path: immune to hash collisions
+            # and avoids allocating an O(dst_numel) winner table.
+            idx64 = indices.int64()
+            order, sorted_idx = jt.argsort(idx64, dim=0, dtype="int64")
+            if n == 1:
+                seg_ids = jt.zeros((1,), dtype="int64")
+            else:
+                is_new = jt.concat(
+                    [
+                        jt.ones((1,), dtype="int64"),
+                        (sorted_idx[1:] != sorted_idx[:-1]).int64(),
+                    ],
+                    dim=0,
+                )
+                seg_ids = jt.cumsum(is_new, dim=0) - 1
+            winners = jt.empty((n,), dtype="int64")
+            cuda_src = cached_source(
+                r"""
+                const int64_t n = static_cast<int64_t>(in0->num);
+                const int64_t dst_numel = static_cast<int64_t>(out0->num);
+                constexpr int THREADS = 256;
+                int64_t blocks = (n + THREADS - 1) / THREADS;
+                if (blocks > 65535) blocks = 65535;
+                if (blocks > 0 && dst_numel > 0) {
+                    auto* winners_p = reinterpret_cast<unsigned long long*>(out1_p);
+                    CHECK(cudaMemsetAsync(
+                        winners_p, 0, static_cast<size_t>(n) * sizeof(unsigned long long),
+                        cudaStreamPerThread) == cudaSuccess);
+                    jt_indexed_write::mark_write_winners_seg_kernel
+                        <<<static_cast<int>(blocks), THREADS, 0, cudaStreamPerThread>>>(
+                            reinterpret_cast<const int64_t*>(in0_p),
+                            reinterpret_cast<const int64_t*>(in1_p),
+                            reinterpret_cast<const int64_t*>(in2_p),
+                            winners_p, n, dst_numel);
+                    CHECK(0 == cudaGetLastError());
+                    jt_indexed_write::indexed_write_seg_kernel<in3_type>
+                        <<<static_cast<int>(blocks), THREADS, 0, cudaStreamPerThread>>>(
+                            reinterpret_cast<const int64_t*>(in0_p),
+                            reinterpret_cast<const int64_t*>(in1_p),
+                            reinterpret_cast<const int64_t*>(in2_p),
+                            in3_p, winners_p, out0_p, n, dst_numel);
+                }
+                CHECK(0 == cudaGetLastError());
+                """,
+                {},
+            )
+            jt.code(
+                [sorted_idx, order, seg_ids, values],
+                [target, winners],
+                cuda_header=_INDEXED_WRITE_HEADER,
+                cuda_src=cuda_src,
+                data={"_order_prepared_storage_writes": 1},
+            )
+
+        if dst_trainable:
+            if not dst._copy_view_into(target):
+                dst._copy_into(target)
     return dst

@@ -222,14 +222,43 @@ list<FetchResult> claim_completed_fetch_by_id(uint64 id) {
 #ifdef HAS_ACCELERATOR
     fetcher_local::drain_retired_fetch_tasks();
     if (!id) return task;
-    std::lock_guard<std::mutex> guard(fetcher_local::m);
-    for (auto it = fetcher_local::fetch_tasks.begin();
-         it != fetcher_local::fetch_tasks.end(); ++it) {
-        if (it->fetch_id == id) {
-            if (!it->dma_done.load(std::memory_order_acquire))
-                return task;
-            task.splice(task.end(), fetcher_local::fetch_tasks, it);
-            break;
+    bool pending_found = false;
+    {
+        std::lock_guard<std::mutex> guard(fetcher_local::m);
+        for (auto it = fetcher_local::fetch_tasks.begin();
+             it != fetcher_local::fetch_tasks.end(); ++it) {
+            if (it->fetch_id == id) {
+                if (!it->dma_done.load(std::memory_order_acquire)) {
+                    pending_found = true;
+                    break;
+                }
+                task.splice(task.end(), fetcher_local::fetch_tasks, it);
+                break;
+            }
+        }
+    }
+    if (pending_found && get_device_count()) {
+        // Surface sticky asynchronous backend errors instead of spinning forever
+        // on a host callback that can never fire after a stream failure.
+        auto& ops = backend_ops(accelerator_backend_id());
+        if (ops.stream_query) {
+            BackendStream copy_stream = backend_stream(
+                {accelerator_backend_id(), fetch_copy_device}, BackendStreamKind::Copy);
+            try {
+                (void)ops.stream_query(copy_stream);
+            } catch (...) {
+                std::lock_guard<std::mutex> guard(fetcher_local::m);
+                for (auto it = fetcher_local::fetch_tasks.begin();
+                     it != fetcher_local::fetch_tasks.end(); ++it) {
+                    if (it->fetch_id == id) {
+                        fetcher_local::aborted_fetch_tasks.splice(
+                            fetcher_local::aborted_fetch_tasks.end(),
+                            fetcher_local::fetch_tasks, it);
+                        break;
+                    }
+                }
+                throw;
+            }
         }
     }
 #else
@@ -493,8 +522,15 @@ void FetchOp::run() {
             // All source tensors were produced before this fetch runs. Once
             // the copy stream waits for a device, the same wait orders that
             // device's remaining copies in this fetch.
-            if (!src_bit || !(src_devices & src_bit))
-                backend_side_stream_wait_default(BackendStreamKind::Copy, copy_device, src);
+            if (!src_bit || !(src_devices & src_bit)) {
+                if (source.backend == BackendId::Acl && src != copy_device) {
+                    // ACL rejects cross-device event waits; synchronize the source
+                    // NPU before issuing the cross-device copy onto copy_stream.
+                    backend_synchronize(source);
+                } else {
+                    backend_side_stream_wait_default(BackendStreamKind::Copy, copy_device, src);
+                }
+            }
             src_devices |= src_bit;
             new (&allocation) Allocation(&cuda_dual_allocator, v->size);
             // Pin source storage BEFORE enqueueing the async copy so neither
@@ -536,8 +572,13 @@ void FetchOp::run() {
             // from, not only whichever one happens to be current.
             for (int d = 0; d < 64; d++) {
                 if (!((src_devices >> d) & 1)) continue;
-                backend_default_stream_wait_side(
-                    BackendStreamKind::Copy, copy_device, d);
+                if (accelerator_backend_id() == BackendId::Acl && d != copy_device) {
+                    if (current_device() != copy_device) set_current_device(copy_device);
+                    backend_ops(copy_stream.device.backend).stream_synchronize(copy_stream);
+                } else {
+                    backend_default_stream_wait_side(
+                        BackendStreamKind::Copy, copy_device, d);
+                }
             }
         }
         for (uint j=0; j<allocations.size(); j++) {

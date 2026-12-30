@@ -14,7 +14,7 @@ indexed_write_``). Provides two general-purpose serving and runtime primitives:
 """
 
 import math
-from threading import Event
+from threading import Event, Lock
 import time
 
 import numpy as np
@@ -183,6 +183,7 @@ class AsyncHostFetch(object):
         self._jt = jt
         self._count = len(snaps)
         self._ready = Event()
+        self._lock = Lock()
         self._arrays = None
         self._error = None
         self._label = label
@@ -236,13 +237,21 @@ class AsyncHostFetch(object):
 
     def _poll_own(self):
         jt = self._jt
-        if self._fetch_id:
-            complete_one = getattr(jt.core, "_complete_fetch", None)
-            if complete_one is not None:
-                complete_one(self._fetch_id)
+        with self._lock:
+            if self._ready.is_set():
                 return
-        if self._submitted and self._has_accelerator:
-            self._flush_events()
+            try:
+                if self._fetch_id:
+                    complete_one = getattr(jt.core, "_complete_fetch", None)
+                    if complete_one is not None:
+                        complete_one(self._fetch_id)
+                        return
+                if self._submitted and self._has_accelerator:
+                    self._flush_events()
+            except BaseException as error:
+                self._error = error
+                self._sources = None
+                self._ready.set()
 
     def _retire_own(self):
         jt = self._jt
@@ -253,31 +262,34 @@ class AsyncHostFetch(object):
 
     def _submit_own(self):
         jt = self._jt
-        if self._ready.is_set():
-            self._submitted = True
-            return
-        sources = self._sources
-        try:
-            if sources:
-                jt.sync(list(sources), False, False)
-            if self._fetch_id:
-                submit_one = getattr(jt.core, "_submit_fetch", None)
-                if submit_one is not None:
-                    if bool(submit_one(self._fetch_id)):
-                        self._submitted = True
-                    return
-            submit_ready = getattr(jt.core, "submit_ready_fetches", None)
-            if submit_ready is not None:
-                submit_ready()
-            else:
-                jt.sync_all(False)
-            self._submitted = True
-        except BaseException as error:
-            self._retire_own()
-            self._error = error
-            self._sources = None
-            self._ready.set()
-            raise
+        with self._lock:
+            if self._ready.is_set():
+                self._submitted = True
+                return
+            if self._submitted:
+                return
+            sources = self._sources
+            try:
+                if sources:
+                    jt.sync(list(sources), False, False)
+                if self._fetch_id:
+                    submit_one = getattr(jt.core, "_submit_fetch", None)
+                    if submit_one is not None:
+                        if bool(submit_one(self._fetch_id)):
+                            self._submitted = True
+                        return
+                submit_ready = getattr(jt.core, "submit_ready_fetches", None)
+                if submit_ready is not None:
+                    submit_ready()
+                else:
+                    jt.sync_all(False)
+                self._submitted = True
+            except BaseException as error:
+                self._retire_own()
+                self._error = error
+                self._sources = None
+                self._ready.set()
+                raise
 
     def query(self):
         """Return True if all host snapshots have landed (strictly non-blocking)."""

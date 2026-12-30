@@ -785,5 +785,170 @@ class TestHostTransferAndIndexedWrite(unittest.TestCase):
             self.assertEqual(errs, [])
 
 
+
+    def test_p1_p2_indexed_write_scalability_autograd_and_fetch_error_persistence(self):
+        # P1-1: Contiguous sequential writes > 65536 AND sort-and-segment collision-free path.
+        if jt.has_cuda:
+            import jittor.backends.cuda.kernels.nn.indexed_write_cuda as iwc
+
+            with jt.flag_scope(use_cuda=1), jt.no_grad():
+                n_big = 131072
+                dst_big = jt.zeros((n_big,), dtype="float32").sync()
+                idx_big = jt.arange(n_big, dtype="int32").sync()
+                val_big = (jt.arange(n_big, dtype="float32") + 1.0).sync()
+                jt.kernels.indexed_write_(dst_big, idx_big, val_big)
+                jt.sync_all(True)
+                np.testing.assert_allclose(
+                    dst_big.numpy(),
+                    np.arange(1, n_big + 1, dtype=np.float32),
+                    atol=0.0,
+                )
+
+                # Force the large-destination sort+segment path and test adversarial
+                # mod-65536 collisions + duplicates + negative + INT64_MIN/INT64_MAX.
+                orig_cap = iwc._DIRECT_WINNER_MAX_DST_NUMEL
+                try:
+                    iwc._DIRECT_WINNER_MAX_DST_NUMEL = 16
+                    dst_seg = jt.zeros((200000,), dtype="float32").sync()
+                    adv_idx = np.array(
+                        [0, 65536, 131072, 65536, -1, -(1 << 63), (1 << 63) - 1, 131072, 0],
+                        dtype=np.int64,
+                    )
+                    adv_val = np.array([1.0, 2.0, 3.0, 22.0, 99.0, 88.0, 77.0, 33.0, 11.0], dtype=np.float32)
+                    jt.kernels.indexed_write_(
+                        dst_seg,
+                        jt.array(adv_idx, dtype="int64").sync(),
+                        jt.array(adv_val, dtype="float32").sync(),
+                    )
+                    jt.sync_all(True)
+                    got_seg = dst_seg.numpy()
+                    self.assertEqual(float(got_seg[0]), 11.0)
+                    self.assertEqual(float(got_seg[65536]), 22.0)
+                    self.assertEqual(float(got_seg[131072]), 33.0)
+                    self.assertEqual(float(got_seg[1]), 0.0)
+                finally:
+                    iwc._DIRECT_WINNER_MAX_DST_NUMEL = orig_cap
+
+                # P2-2: Empty CUDA destination with both check_bounds=False and check_bounds=True.
+                empty_dst = jt.empty((0,), dtype="float32").sync()
+                jt.kernels.indexed_write_(
+                    empty_dst,
+                    jt.array([0], dtype="int32").sync(),
+                    jt.array([1.0], dtype="float32").sync(),
+                    check_bounds=False,
+                )
+                with self.assertRaises(ValueError):
+                    jt.kernels.indexed_write_(
+                        empty_dst,
+                        jt.array([0], dtype="int32").sync(),
+                        jt.array([1.0], dtype="float32").sync(),
+                        check_bounds=True,
+                    )
+
+                # P2-2: Destination aliased by index tensor itself (int32 dst used as indices).
+                aliased = jt.array([2, 0, 1, 3], dtype="int32").sync()
+                vals_a = jt.array([10, 20, 30, 40], dtype="int32").sync()
+                jt.kernels.indexed_write_(aliased, aliased, vals_a)
+                jt.sync_all(True)
+                np.testing.assert_array_equal(aliased.numpy(), np.array([20, 30, 10, 40], dtype=np.int32))
+
+            # P1-2: Trainable non-leaf destination under jt.no_grad() must preserve autograd graph
+            # matching CPU physical storage write!
+            for use_cuda in (0, 1):
+                with jt.flag_scope(use_cuda=use_cuda):
+                    x = jt.array([1.0, 2.0, 3.0], dtype="float32").start_grad()
+                    dst = x * 2.0
+                    with jt.no_grad():
+                        jt.kernels.indexed_write_(
+                            dst,
+                            jt.array([1], dtype="int32"),
+                            jt.array([9.0], dtype="float32"),
+                        )
+                    np.testing.assert_allclose(dst.numpy(), [2.0, 9.0, 6.0], atol=0.0)
+                    gx = jt.grad(dst.sum(), x)
+                    np.testing.assert_allclose(gx.numpy(), [2.0, 2.0, 2.0], atol=0.0)
+
+        # P1-3: One-shot native completion conversion exception must persist as terminal failure.
+        with jt.flag_scope(use_cuda=0):
+            src = jt.array([1.0, 2.0], dtype="float32").sync()
+            fh = jt.kernels.fetch_async(src, sync=False)
+            fh._ready.clear()
+            fh._arrays = None
+            fh._error = None
+            fh._submitted = True
+            fh._has_accelerator = True
+            fh._fetch_id = 999999999
+            calls = [0]
+            orig_complete = getattr(jt.core, "_complete_fetch", None)
+            def _boom_once(fid):
+                calls[0] += 1
+                if calls[0] == 1:
+                    raise MemoryError("simulated conversion failure")
+                return False
+            try:
+                jt.core._complete_fetch = _boom_once
+                with self.assertRaises(RuntimeError) as cm1:
+                    fh.synchronize(timeout=0.5)
+                self.assertIsInstance(cm1.exception.__cause__, MemoryError)
+                self.assertTrue(fh.query())
+                # Second wait MUST re-raise the persisted MemoryError, NOT TimeoutError!
+                with self.assertRaises(RuntimeError) as cm2:
+                    fh.synchronize(timeout=0.5)
+                self.assertIsInstance(cm2.exception.__cause__, MemoryError)
+            finally:
+                if orig_complete is not None:
+                    jt.core._complete_fetch = orig_complete
+
+        # P1-5: Failed overflow flush during registration must retire the newly created fetch.
+        with jt.flag_scope(use_cuda=0):
+            bad_old = jt.code(
+                (1,),
+                "float32",
+                [],
+                cpu_src='LOGf << "intentional overflow flush failure";',
+            )
+            queued = []
+            try:
+                queued.append(jt.kernels.fetch_async(bad_old, sync=False))
+                base = jt.array([1.0], dtype="float32").sync()
+                hit_overflow_err = False
+                for k in range(25):
+                    # Use lazy (unmaterialized) tensors so fetches stay queued until overflow flush.
+                    lazy_val = base + float(k + 1)
+                    try:
+                        queued.append(jt.kernels.fetch_async(lazy_val, sync=False))
+                    except RuntimeError:
+                        hit_overflow_err = True
+                        break
+                self.assertTrue(hit_overflow_err, "expected overflow flush failure to surface")
+            finally:
+                for h in queued:
+                    h._retire_own()
+            # Subsequent clean sync_all must succeed without orphan fetches remaining.
+            ok = jt.array([3.0, 4.0], dtype="float32") + 1.0
+            jt.sync_all(True)
+            np.testing.assert_allclose(ok.numpy(), [4.0, 5.0], atol=0.0)
+
+        # P2-2: Concurrent query() and result() on the same AsyncHostFetch handle.
+        if jt.has_cuda:
+            with jt.flag_scope(use_cuda=1):
+                big = (jt.arange(4096, dtype="float32") * 0.5).sync()
+                fh_conc = jt.kernels.fetch_async(big, sync=True)
+                thread_errs = []
+                def _poller():
+                    try:
+                        for _ in range(20):
+                            fh_conc.query()
+                        res = fh_conc.result(timeout=10.0)
+                        np.testing.assert_allclose(res, np.arange(4096, dtype=np.float32) * 0.5)
+                    except BaseException as exc:
+                        thread_errs.append(exc)
+                ts = [threading.Thread(target=_poller) for _ in range(4)]
+                for t in ts:
+                    t.start()
+                for t in ts:
+                    t.join(timeout=15.0)
+                self.assertEqual(thread_errs, [])
+
 if __name__ == "__main__":
     unittest.main()
