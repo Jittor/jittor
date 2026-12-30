@@ -111,13 +111,10 @@ void CudnnConvOp::jit_run() {
     // them. They are built further down, only when the fallback needs them.
     int dimX[4], strideX[4];
     conv2d::dense_activation(x, "@XFORMAT", dimX, strideX);
-    auto ws = w->shape;
     // cuDNN takes filter dimensions in KCRS order whatever the memory layout;
-    // read them through the layout string, as infer_shape does.
-    int dimW[] = {
-        (int)ws[conv2d::axis("@WFORMAT", 'o')], (int)ws[conv2d::axis("@WFORMAT", 'i')],
-        (int)ws[conv2d::axis("@WFORMAT", 'h')], (int)ws[conv2d::axis("@WFORMAT", 'w')],
-    };
+    // read and bounds-check them through the layout string, as infer_shape does.
+    int dimW[4];
+    conv2d::filter_dims(w, "@WFORMAT", dimW);
     // cudnn only support this two format
     // https://docs.nvidia.com/deeplearning/sdk/cudnn-api/index.html#cudnnSetFilterNdDescriptor
     #define filterFormat_oihw CUDNN_TENSOR_NCHW

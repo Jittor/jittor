@@ -63,3 +63,14 @@ def test_dynamic_geometries_do_not_pin_all_programs(transpose):
                 args.append((0, 0))
             build(False, *args, (1, 1), 1, 0)
         assert build.cache_info().currsize == capacity
+
+
+def test_encoded_attributes_cache_stays_bounded_across_dynamic_geometries():
+    """P2-1: Encoded ACL attribute cache must evict rather than grow unboundedly."""
+    from jittor.backends.acl.kernels.ops import _attributes as attr_mod
+
+    limit = attr_mod._ENCODED_ATTRIBUTES_LIMIT
+    assert 0 < limit <= 4096
+    for n in range(1, limit + 40):
+        conv._conv_program(False, (n, 1), (0, 0), (1, 1), 1, 0)
+    assert len(attr_mod._ENCODED_ATTRIBUTES) <= limit

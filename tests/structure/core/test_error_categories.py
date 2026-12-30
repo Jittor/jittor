@@ -335,7 +335,7 @@ MIGRATED_CUDNN_CONV_FORMAT_COMPARE_USER_BOUNDARIES = {
 # output spatial size is a caller argument (`nn.conv_transpose` passes it
 # through), and a negative one used to reach cuDNN as a descriptor error.
 MIGRATED_CUDNN_CONV_BWD_X_FORMAT_USER_BOUNDARIES = {
-    "backends/cuda/kernels/cudnn/cudnn_conv_backward_x_op.cc": 4,
+    "backends/cuda/kernels/cudnn/cudnn_conv_backward_x_op.cc": 6,
 }
 
 MIGRATED_CUDNN_CONV_BWD_X_FORMAT_COMPARE_USER_BOUNDARIES = {
@@ -345,7 +345,7 @@ MIGRATED_CUDNN_CONV_BWD_X_FORMAT_COMPARE_USER_BOUNDARIES = {
 # 2026-09-11: 3 -> 4. `0f5eab25e` added `USER_CHECK(kh > 0 && kw > 0)`; the
 # kernel size is a caller argument on this op just as it is on the forward.
 MIGRATED_CUDNN_CONV_BWD_W_FORMAT_USER_BOUNDARIES = {
-    "backends/cuda/kernels/cudnn/cudnn_conv_backward_w_op.cc": 4,
+    "backends/cuda/kernels/cudnn/cudnn_conv_backward_w_op.cc": 6,
 }
 
 MIGRATED_CUDNN_CONV_BWD_W_FORMAT_COMPARE_USER_BOUNDARIES = {
@@ -1016,7 +1016,7 @@ def _check_conv2d_format_comparison(boundaries):
     source = (ROOT / relative).read_text()
     layout = (ROOT / _CONV2D_LAYOUT).read_text()
     marker = "USER_CHECKop(c,==,format[3])"
-    assert "conv2d::axis(" in source
+    assert "conv2d::axis(" in source or "conv2d::filter_dims(" in source
     assert marker in layout
     assert "USER_CHECK(c==format[3])" not in source + layout
     assert layout.count(marker) == expected

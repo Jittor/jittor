@@ -7394,9 +7394,14 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                                     && xv->shape.size() == 4 && wv->shape.size() == 4
                                     && xv->shape[1] == wv->shape[1]
                                     && (!has_bias || (bv->shape.size() == 1 && bv->shape[0] == wv->shape[0]))) {
-                                int64 oh = (xv->shape[2] + 2 * ph - dh * (wv->shape[2] - 1) - 1) / sh + 1;
-                                int64 ow = (xv->shape[3] + 2 * pw - dw * (wv->shape[3] - 1) - 1) / sw + 1;
-                                bool is_1x1_n1 = (wv->shape[2] == 1 && wv->shape[3] == 1
+                                int64 kh = wv->shape[2], kw = wv->shape[3];
+                                int64 pad_h = xv->shape[2] + 2LL * ph;
+                                int64 pad_w = xv->shape[3] + 2LL * pw;
+                                int64 eff_kh = int64(dh) * (kh - 1) + 1;
+                                int64 eff_kw = int64(dw) * (kw - 1) + 1;
+                                int64 oh = (kh > 0 && pad_h >= eff_kh) ? ((pad_h - eff_kh) / sh + 1) : 0;
+                                int64 ow = (kw > 0 && pad_w >= eff_kw) ? ((pad_w - eff_kw) / sw + 1) : 0;
+                                bool is_1x1_n1 = (kh == 1 && kw == 1
                                     && sh == 1 && sw == 1 && ph == 0 && pw == 0
                                     && xv->shape[0] == 1 && oh * ow > 1);
                                 bool is_pointwise_half = (dt != ns_float32
@@ -7429,7 +7434,10 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                                     && xv->shape.size() == 3 && wv->shape.size() == 3
                                     && xv->shape[1] == wv->shape[1]
                                     && (!has_bias || (bv->shape.size() == 1 && bv->shape[0] == wv->shape[0]))) {
-                                int64 ol = (xv->shape[2] + 2 * p - d * (wv->shape[2] - 1) - 1) / s + 1;
+                                int64 kl = wv->shape[2];
+                                int64 pad_l = xv->shape[2] + 2LL * p;
+                                int64 eff_kl = int64(d) * (kl - 1) + 1;
+                                int64 ol = (kl > 0 && pad_l >= eff_kl) ? ((pad_l - eff_kl) / s + 1) : 0;
                                 bool is_pw_half_1d = (dt != ns_float32 && wv->shape[2] == 1 && s == 1 && p == 0);
                                 if (ol > 0 && !is_pw_half_1d
                                         && (dt == ns_float32 || !runtime_flag_no_grad()

@@ -64,6 +64,8 @@ void CudnnConvBackwardWOp::infer_shape() {
     USER_CHECKop(dy->shape.size(),==,4);
     const auto input = conv2d::activation(xformat).read(x);
     const auto grad = conv2d::activation(yformat).read(dy);
+    USER_CHECKop(grad[2],==,conv2d::output_size(input[2], kh, strideh, paddingh, dilationh));
+    USER_CHECKop(grad[3],==,conv2d::output_size(input[3], kw, stridew, paddingw, dilationw));
     conv2d::filter(wformat).write(dw, {grad[1], input[1] / groups, kh, kw});
 }
 
@@ -109,13 +111,10 @@ void CudnnConvBackwardWOp::jit_run() {
     // legacy descriptors are built below, only if the fallback needs them.
     int dimX[4], strideX[4];
     conv2d::dense_activation(x, "@XFORMAT", dimX, strideX);
-    auto ws = w->shape;
     // cuDNN takes filter dimensions in KCRS order whatever the memory layout;
-    // read them through the layout string, as infer_shape does.
-    int dimW[] = {
-        (int)ws[conv2d::axis("@WFORMAT", 'o')], (int)ws[conv2d::axis("@WFORMAT", 'i')],
-        (int)ws[conv2d::axis("@WFORMAT", 'h')], (int)ws[conv2d::axis("@WFORMAT", 'w')],
-    };
+    // read and bounds-check them through the layout string, as infer_shape does.
+    int dimW[4];
+    conv2d::filter_dims(w, "@WFORMAT", dimW);
     // cudnn only support this two format
     // https://docs.nvidia.com/deeplearning/sdk/cudnn-api/index.html#cudnnSetFilterNdDescriptor
     #define filterFormat_oihw CUDNN_TENSOR_NCHW

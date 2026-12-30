@@ -76,5 +76,41 @@ class TestConv2dLayout(JittorTestCase):
                 np.testing.assert_array_equal(dk.numpy(), _ordered(dw, "oihw", wf))
                 np.testing.assert_array_equal(dv.numpy(), _ordered(y, "abcd", yf))
 
+    def test_cudnn_rejects_unsupported_filter_layouts_while_onednn_computes_iohw(self, device):
+        library = "mkl" if device == "cpu" else "cudnn"
+        require_library(library)
+        ops = get_library_ops(library)
+        if device == "cuda":
+            x = jt.ones((1, 2, 4, 4))
+            w = jt.ones((2, 3, 1, 1))
+            dy = jt.ones((1, 3, 4, 4))
+            for wf in ("hwio", "iohw"):
+                with self.subTest(wformat=wf):
+                    with self.assertRaisesRegex(RuntimeError, "Not a valid format"):
+                        ops.cudnn_conv(x, w, 1, 1, 0, 0, 1, 1, 1, "abcd", wf, "abcd").sync()
+                    with self.assertRaisesRegex(RuntimeError, "Not a valid format"):
+                        ops.cudnn_conv_backward_x(w, dy, 4, 4, 1, 1, 0, 0, 1, 1, 1, "abcd", wf, "abcd").sync()
+                    with self.assertRaisesRegex(RuntimeError, "Not a valid format"):
+                        ops.cudnn_conv_backward_w(x, dy, 1, 1, 1, 1, 0, 0, 1, 1, 1, "abcd", wf, "abcd").sync()
+        else:
+            # oneDNN preserves broader filter permutations including exact iohw arithmetic
+            w_iohw = np.arange(1, 7, dtype=np.float32).reshape(2, 3, 1, 1)
+            dy = np.array([[[[1.0]], [[0.0]], [[0.0]]]], dtype=np.float32)
+            dx = ops.mkl_conv_backward_x(
+                jt.array(w_iohw), jt.array(dy), 1, 1, 1, 1, 0, 0, 1, 1, 1, "abcd", "iohw", "abcd"
+            )
+            dx.sync(True, False)
+            np.testing.assert_array_equal(dx.numpy().reshape(-1), np.array([1.0, 4.0], dtype=np.float32))
+
+    def test_undersized_input_for_kernel_is_rejected_before_division(self, device):
+        library = "mkl" if device == "cpu" else "cudnn"
+        require_library(library)
+        ops = get_library_ops(library)
+        conv = ops.mkl_conv if device == "cpu" else ops.cudnn_conv
+        x = jt.ones((1, 2, 2, 2))
+        w = jt.ones((3, 2, 3, 3))
+        with self.assertRaises(RuntimeError):
+            conv(x, w, 2, 2, 0, 0, 1, 1, 1, "abcd", "oihw", "abcd").sync()
+
 
 instantiate_device_type_tests(TestConv2dLayout, globals(), only_for=("cpu", "cuda"))

@@ -217,3 +217,43 @@ def test_logical_1d_convolution_metadata(device, transpose, sequence):
         # normalization must not mutate the native API or internal adapter.
         native = jt.nn.Conv1d(4, 6, 3)
         assert native.kernel_size == (3, 1)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_undersized_conv2d_input_rejected_across_all_torch_aliases(device):
+    """P1-2: 2x2 input with 3x3 kernel and stride 2 must raise across F.conv2d, torch.conv2d, and nn.Conv2d."""
+    require_physical_device(device)
+    with jt.flag_scope(use_cuda=int(device != 'cpu')):
+        x = torch.ones((1, 2, 2, 2), device=device)
+        w = torch.ones((3, 2, 3, 3), device=device)
+        layer = torch.nn.Conv2d(2, 3, 3, stride=2, bias=False).to(device)
+        for fn in (
+            lambda: torch.nn.functional.conv2d(x, w, stride=2),
+            lambda: torch.conv2d(x, w, stride=2),
+            lambda: torch.nn.conv2d(x, w, stride=2),
+            lambda: layer(x),
+        ):
+            with pytest.raises((RuntimeError, ValueError)):
+                out = fn()
+                out.sync()
+
+
+def test_device_assertions_map_all_three_accelerators_including_rocm(monkeypatch):
+    """P1-4: _device_assertions maps cpu->cpu, cuda->cuda/rocm (by has_rocm), and npu->acl."""
+    from types import SimpleNamespace
+    import jittor as jt
+    import _device_assertions as da
+
+    assert da.expected_native_backend("cpu", compiler=SimpleNamespace(has_rocm=False)) == "cpu"
+    assert da.expected_native_backend("cuda", compiler=SimpleNamespace(has_rocm=False)) == "cuda"
+    assert da.expected_native_backend("cuda", compiler=SimpleNamespace(has_rocm=True)) == "rocm"
+    assert da.expected_native_backend("npu", compiler=SimpleNamespace(has_rocm=False)) == "acl"
+
+    fake = SimpleNamespace(
+        device=SimpleNamespace(type="cuda"),
+        sync=lambda: None,
+        location=lambda: "device",
+    )
+    monkeypatch.setattr(jt.compiler, "has_rocm", True, raising=False)
+    monkeypatch.setattr(jt.core, "dispatch_context", lambda vals: ("rocm",))
+    da.require_residency(fake, "cuda")

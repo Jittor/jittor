@@ -55,39 +55,65 @@ def _reference(x, w, b, dy, stride, padding, dilation, groups):
     return y + b.reshape(1, -1, 1, 1, 1), dx, dw, dy.sum((0, 2, 3, 4))
 
 
-@pytest.mark.parametrize("stride,pad,out_pad,groups,shape", [
-    ((1, 1, 1), (0, 0, 0), (0, 0, 0), 1, (4, 4, 4)),
-    ((2, 2, 2), (1, 1, 1), (1, 0, 1), 1, (5, 4, 5)),
-    ((1, 2, 1), (0, 1, 0), (0, 1, 0), 2, (4, 5, 4)),
+@pytest.mark.parametrize("stride,pad,out_pad,dilation,groups,dtype,shape", [
+    ((1, 1, 1), (0, 0, 0), (0, 0, 0), (1, 1, 1), 1, "float32", (4, 4, 4)),
+    ((2, 2, 2), (1, 1, 1), (1, 0, 1), (1, 1, 1), 1, "float32", (5, 4, 5)),
+    ((1, 2, 1), (0, 1, 0), (0, 1, 0), (1, 1, 1), 2, "float32", (4, 5, 4)),
+    ((1, 1, 1), (0, 0, 0), (0, 0, 0), (2, 1, 2), 1, "float32", (5, 4, 5)),
+    ((2, 2, 2), (1, 1, 1), (1, 0, 1), (1, 1, 1), 1, "float16", (5, 4, 5)),
 ])
-def test_910b_volume_transpose_matches_scatter_and_gradients(stride, pad, out_pad, groups, shape):
+def test_910b_volume_transpose_matches_scatter_and_gradients(
+    monkeypatch, stride, pad, out_pad, dilation, groups, dtype, shape,
+):
     if not capability.check_accelerator("acl", backend=jt).enabled or not soc_name().startswith("Ascend910B"):
         pytest.skip("requires Ascend 910B")
+    from jittor.nn.functional import _convolution_reference
+    from jittor.backends.acl.kernels.ops import conv_op as acl_conv_op
+
+    def _forbid_ref(*args, **kwargs):
+        raise AssertionError("conv_transpose3d unexpectedly fell back to _convolution_reference")
+
+    monkeypatch.setattr(_convolution_reference, "conv_transpose3d", _forbid_ref)
+    native_bwd_calls = []
+    orig_bwd_prog = acl_conv_op._conv_transpose_bwd_program
+
+    def _track_bwd(*args, **kwargs):
+        native_bwd_calls.append(args)
+        return orig_bwd_prog(*args, **kwargs)
+
+    monkeypatch.setattr(acl_conv_op, "_conv_transpose_bwd_program", _track_bwd)
     rng = np.random.default_rng(73)
+    np_dtype = np.float16 if dtype == "float16" else np.float32
 
     def values(*dims):
-        return rng.integers(-7, 8, size=dims).astype(np.float32) / 16
+        return (rng.integers(-7, 8, size=dims).astype(np.float32) / 16).astype(np_dtype)
 
     x = values(1, 2, 3, 3, 3)
     w = values(2, 2, 2, 2, 2)
     b = values(2 * groups)
     dy = values(1, 2 * groups, *shape)
-    dilation = (1, 1, 1)
-    expected = _reference(x, w, b, dy, stride, pad, dilation, groups)
+    expected = _reference(
+        x.astype(np.float64), w.astype(np.float64), b.astype(np.float64),
+        dy.astype(np.float64), stride, pad, dilation, groups,
+    )
+    tol = 2e-2 if dtype == "float16" else 1e-5
     with jt.runtime.scope(use_cuda=1), forbid_backend_fallbacks():
-        inputs = [jt.array(value).start_grad() for value in (x, w, b)]
+        inputs = [jt.array(value, dtype=dtype).start_grad() for value in (x, w, b)]
 
         def forward():
-            return jt.nn.conv_transpose3d(*inputs, stride=stride, padding=pad,
-                                          output_padding=out_pad, groups=groups)
+            return jt.nn.conv_transpose3d(
+                *inputs, stride=stride, padding=pad,
+                output_padding=out_pad, dilation=dilation, groups=groups,
+            )
 
         with jt.no_grad():
             inference = forward()
             inference.sync()
         with jt.enable_grad():
             y = forward()
-            grads = jt.grad((y * jt.array(dy)).sum(), inputs)
+            grads = jt.grad((y * jt.array(dy, dtype=dtype)).sum(), inputs)
         jt.sync_all(True)
+        assert native_bwd_calls, "native ACL conv_transpose3d backward runner was not selected"
         for value, target in zip((inference, y, *grads), (expected[0], *expected)):
             assert value.location() == "device"
-            np.testing.assert_allclose(value.numpy(), target, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(value.float32().numpy(), target, rtol=tol, atol=tol)
