@@ -106,7 +106,7 @@ def _resolve_aten_eager_locked(torch_module, name):
     return None
 
 
-def _aten_autograd_forward(aten_eager_call, eager_kind, torch_mod, op_name, fn_cap):
+def _aten_autograd_forward(aten_eager_call, eager_kind, torch_mod, op_name, fn_cap, overload="default"):
     if eager_kind == "func" and callable(fn_cap):
         return fn_cap
     if eager_kind == "special":
@@ -143,7 +143,7 @@ def _aten_autograd_forward(aten_eager_call, eager_kind, torch_mod, op_name, fn_c
             def _transpose(self, dim0, dim1):
                 return aten_eager_call(torch_mod, op_name, fn_cap, (self, dim0, dim1), {})
             return _transpose
-    return lambda *a, **kw: aten_eager_call(torch_mod, op_name, fn_cap, a, kw)
+    return lambda *a, **kw: aten_eager_call(torch_mod, op_name, fn_cap, a, kw, overload=overload)
 
 
 def _lookup_aten_registered(ns, name, overload):
@@ -437,8 +437,13 @@ def _select_aten_packet_overload(base, ns, lock, args, kwargs):
         has_vals = has_out or kwargs.get("values") is not None or kwargs.get("indices") is not None
         return "values" if has_vals else "default"
     if base == "view":
-        _, arg1 = _extract_arg(args, kwargs, 1, ("size", "dtype"))
-        return "dtype" if (arg1 is not None and not isinstance(arg1, (list, tuple, int))) else "default"
+        from .types import dtype as _TorchDtype
+        if "dtype" in kwargs or (
+            len(args) == 2 and "size" not in kwargs
+            and isinstance(args[1], (_TorchDtype, jt.NanoString))
+        ):
+            return "dtype"
+        return "default"
     if base == "lerp":
         _, w = _extract_arg(args, kwargs, 2, ("weight",))
         wt = _is_tensor_arg(w)
@@ -549,7 +554,7 @@ def _select_aten_impl(ns, name, overload, args, kwargs):
     if eager[0] == "func":
         return eager[2]
     fn_cap = eager[2]
-    return _aten_autograd_forward(aten_eager_call, eager[0], torch_module, name, fn_cap)
+    return _aten_autograd_forward(aten_eager_call, eager[0], torch_module, name, fn_cap, overload=overload)
 
 
 def _aten_has_kernel_locked(ns, name, overload, k):
@@ -629,9 +634,9 @@ class _AtenOpOverloadProxy:
                 )
             eager_kind, torch_mod, op_name, fn_cap = extra
             if backward is None:
-                return aten_eager_call(torch_mod, op_name, fn_cap, args, kwargs)
+                return aten_eager_call(torch_mod, op_name, fn_cap, args, kwargs, overload=overload)
             fwd = _aten_autograd_forward(
-                aten_eager_call, eager_kind, torch_mod, op_name, fn_cap
+                aten_eager_call, eager_kind, torch_mod, op_name, fn_cap, overload=overload
             )
             return _call_with_registered_autograd(
                 reg, fwd, args, kwargs,
@@ -643,6 +648,7 @@ class _AtenOpOverloadProxy:
             _resolve_aten_function(name),
             args,
             kwargs,
+            overload=overload,
         )
 
     def select_impl(self, args=(), kwargs=None):

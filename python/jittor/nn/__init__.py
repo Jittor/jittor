@@ -33,8 +33,38 @@ from .fused_moe import (
     moe_sum,
     moe_unpermute,
 )
+from .moe_routing import (
+    moe_batched_align_block_size,
+    moe_grouped_align_block_size,
+    moe_grouped_topk,
+    moe_hash_route,
+    moe_permute,
+    moe_topk,
+)
+from .mla_cache import (
+    mla_concat,
+    mla_concat_and_cache,
+    paged_cache_gather,
+    paged_indexer_gather,
+    quantize_and_cache_indexer,
+    quantize_and_cache_mla,
+)
+from .gated_ops import GatedRMSNorm, ReLU2, gated_rms_norm, relu2
 from .hadamard import hadamard_transform
-from .paged_attention import paged_attention, reshape_and_cache
+from .paged_attention import (
+    merge_attn_states,
+    paged_attention,
+    paged_attention_with_kv_update,
+    reshape_and_cache,
+)
+from .sequence_metadata import (
+    paged_block_metadata,
+    paged_slot_mapping,
+    ragged_gather_rows,
+    ragged_positions,
+    ragged_scatter_suffix,
+)
+from .paged_attention_lse import paged_attention_lse, reshape_and_cache_separate
 from .serving_ops import (
     dual_rms_norm,
     fused_add_rms_norm,
@@ -48,6 +78,14 @@ from .serving_ops import (
     silu_and_mul_with_clamp,
     swiglu_oai,
 )
+from .serving_selection import (
+    apply_repetition_penalty,
+    gelu_and_mul,
+    per_token_group_quant_int8,
+    ragged_topk_indices,
+    vocab_parallel_embedding,
+)
+from .serving_norm_rope import qk_rms_norm_rotary_separate, rms_norm_exact, rotary_inv_freq
 from .dual_grid import finalize_dual_grid_mesh_cuda
 from .functional import *
 from .legacy_complex import ComplexNumber

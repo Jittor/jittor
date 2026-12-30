@@ -98,7 +98,7 @@ def module_setattr(module, name, value):
     # blocks, where torch lists it after, and anything pairing parameters by
     # position paired the wrong ones.
     if isinstance(value, owner.native_module):
-        if name in attributes and not isinstance(attributes[name], owner.module_or_var):
+        if name in attributes and not isinstance(attributes[name], owner.module_or_var) and name not in attributes.get("_module_none_names", ()):
             del attributes[name]
         return owner.native_module.__setattr__(module, name, value)
     object.__setattr__(module, name, value)

@@ -614,7 +614,7 @@ static inline float cpu_apply_unary_f32(T0UnaryOp op, float x, T0DType ty) {
         case T0UnaryOp::Conj:     return x;
         case T0UnaryOp::Abs:      return std::fabs(x);
         case T0UnaryOp::Negative: return -x;
-        case T0UnaryOp::Relu:     return x > 0.0f ? x : 0.0f;
+        case T0UnaryOp::Relu:     return x < 0.0f ? 0.0f : x;
         case T0UnaryOp::Exp:      return std::exp(x);
         case T0UnaryOp::Log:      return std::log(x);
         case T0UnaryOp::Log1p:    return std::log1p(x);
@@ -638,8 +638,6 @@ static inline float cpu_apply_unary_f32(T0UnaryOp op, float x, T0DType ty) {
         case T0UnaryOp::Tanh:     return std::tanh(x);
         case T0UnaryOp::Atanh:    return std::atanh(x);
         case T0UnaryOp::Sigmoid: {
-            if (ty == T0DType::F16) return 1.0f / (1.0f + std::exp(std::min(-x, 30.0f)));
-            if (ty == T0DType::BF16) return 1.0f / (1.0f + std::exp(std::min(-x, 300.0f)));
             return 1.0f / (1.0f + std::exp(-x));
         }
         case T0UnaryOp::Erf:      return (ty == T0DType::F32) ? _fast_erff(x) : std::erf(x);
@@ -654,7 +652,7 @@ static inline double cpu_apply_unary_f64(T0UnaryOp op, double x) {
         case T0UnaryOp::Conj:     return x;
         case T0UnaryOp::Abs:      return std::fabs(x);
         case T0UnaryOp::Negative: return -x;
-        case T0UnaryOp::Relu:     return x > 0.0 ? x : 0.0;
+        case T0UnaryOp::Relu:     return x < 0.0 ? 0.0 : x;
         case T0UnaryOp::Exp:      return std::exp(x);
         case T0UnaryOp::Log:      return std::log(x);
         case T0UnaryOp::Log1p:    return std::log1p(x);

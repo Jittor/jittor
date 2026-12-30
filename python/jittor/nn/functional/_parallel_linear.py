@@ -53,12 +53,23 @@ def observe_gated_projections(gate, value):
         planner.observe_gate(gate, value)
 
 
-def lookup_packed_slice(var):
-    """Return ``(result, start, stop)`` if ``var`` is a pending PackedLinears slice."""
+def parallel_linear_active():
+    """Both discovery and packed replay require the pending projection graph."""
+    return _PLANNER.get() is not None
+
+
+def packed_linear_slices():
+    """Expose the current replay's view metadata without caching it across scopes."""
     planner = _PLANNER.get()
-    if isinstance(planner, PackedLinears):
-        return planner.slices.get(var.id)
+    if isinstance(planner, PackedLinears) and planner.slices:
+        return planner.slices
     return None
+
+
+def lookup_packed_slice(var):
+    """Return (result, start, stop) for a pending packed projection."""
+    slices = packed_linear_slices()
+    return slices.get(var.id) if slices is not None else None
 
 
 def _version(tensor):

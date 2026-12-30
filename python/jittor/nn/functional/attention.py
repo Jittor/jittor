@@ -45,20 +45,23 @@ def _make_on_device(ref, factory):
     cur = dispatch_context()
     if cur.backend == ctx.backend and (ctx.device_id < 0 or cur.device_id == ctx.device_id):
         return factory()
+    from jittor._core.var import device_scope_like
     flag_scope = getattr(jt, "flag_scope", None)
     if ctx.backend == "cpu":
         if flag_scope is not None:
-            with flag_scope(use_cuda=0):
+            with flag_scope(use_cuda=0), device_scope_like(ref, prefer_reference=True):
                 out = factory()
                 cpu_fn = getattr(out, "cpu", None)
                 return cpu_fn() if cpu_fn is not None else out
         return factory()
     if ctx.backend in ("cuda", "rocm") and flag_scope is not None:
-        with flag_scope(use_cuda=1):
+        with flag_scope(use_cuda=1), device_scope_like(ref, prefer_reference=True):
             out = factory()
             to_device = getattr(out, "to_device", None)
-            if to_device is not None and ctx.device_id >= 0 and getattr(out, "device_id", -1) != ctx.device_id:
-                out = to_device(ctx.device_id)
+            if to_device is not None and ctx.device_id >= 0:
+                if (getattr(out, "placement_backend", -1) <= 0
+                        or getattr(out, "device_id", -1) != ctx.device_id):
+                    out = to_device(ctx.device_id)
             return out
     out = factory()
     to_device = getattr(out, "to_device", None)
@@ -181,7 +184,21 @@ def causal_mask_rewrite(query, key, attn_mask, is_causal):
         return False
     from jittor._runtime import graph_replay, step_capture
     if bool(graph_replay._TRACING[0]):
-        return False
+        terms = graph_replay._current_trace_mask_terms()
+        if terms is None:
+            return False
+        q_len, k_len, batch = int(query.shape[-2]), int(key.shape[-2]), int(query.shape[0])
+        ver = tuple(attn_mask._host_cache_version())
+        cache_key = ("causal", ver, q_len, k_len, batch) if ver else None
+        if cache_key is not None:
+            cached = terms.get(cache_key)
+            if cached is not None:
+                return cached
+        verdict = _exactly_causal_traced(
+            attn_mask, q_len, k_len, batch, pure_const=True)
+        if cache_key is not None:
+            terms[cache_key] = verdict
+        return verdict
     if step_capture.tracing():
         cap = step_capture._ACTIVE
         if cap is None:
@@ -303,9 +320,22 @@ def padded_causal_mask_rewrite(query, key, attn_mask, is_causal, value=None):
     if jt.core.graph_capture_active():
         return False
     from jittor._runtime import graph_replay, step_capture
-    if bool(graph_replay._TRACING[0]):
-        return False
     batch = int(query.shape[0])
+    if bool(graph_replay._TRACING[0]):
+        terms = graph_replay._current_trace_mask_terms()
+        if terms is None:
+            return False
+        ver = tuple(attn_mask._host_cache_version())
+        cache_key = ("padded_causal", ver, q_len, k_len, batch) if ver else None
+        if cache_key is not None:
+            cached = terms.get(cache_key)
+            if cached is not None:
+                return cached
+        verdict = _exactly_padded_causal_traced(
+            attn_mask, q_len, k_len, batch, pure_const=True)
+        if cache_key is not None:
+            terms[cache_key] = verdict
+        return verdict
     if step_capture.tracing():
         cap = step_capture._ACTIVE
         if cap is None:

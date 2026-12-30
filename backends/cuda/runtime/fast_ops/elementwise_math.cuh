@@ -119,7 +119,7 @@ __device__ __forceinline__ float apply_unary_f32(float x, float p0, float p1, in
         case (int)FastUnaryOp::Tan:         return ::tanf(x);
         case (int)FastUnaryOp::Tanh:        return ::tanhf(x);
         case (int)FastUnaryOp::Sigmoid:     return 1.0f / (1.0f + ::expf(-x));
-        case (int)FastUnaryOp::Relu:        return x > 0.0f ? x : 0.0f;
+        case (int)FastUnaryOp::Relu:        return x < 0.0f ? 0.0f : x;
         case (int)FastUnaryOp::Erf:         return ::erff(x);
         case (int)FastUnaryOp::Floor:       return ::floorf(x);
         case (int)FastUnaryOp::Ceil:        return ::ceilf(x);

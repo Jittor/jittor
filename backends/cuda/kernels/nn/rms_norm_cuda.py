@@ -1,14 +1,18 @@
 """CUDA inference kernels for multi-head RMS normalization."""
-from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 import math
 import weakref
 from functools import lru_cache
 
 import jittor as jt
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor.nn.functional._layout import resolve_dense_view_layout as _resolve_dense_view_layout
+from jittor.nn.functional._parallel_linear import packed_linear_slices
 from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 from jittor._runtime import dispatch as _dispatch_mod
 from jittor._runtime.dispatch import _NATIVE_DISPATCH_CONTEXT, backend_op, dispatch_context, native_rule, optional_kernel
+
+from jittor.nn.functional._layout import physical_row_order as _physical_row_order
 
 from ._inference import cached_source
 
@@ -974,7 +978,6 @@ def _is_wide_bfloat16_row(x):
     return x.ndim == 2 and x.shape[1] == 4096 and _jittor_dtype_name(x.dtype) == "bfloat16"
 
 
-_PARALLEL_LINEAR_MOD = None
 _NEOX_ROPE_CUDA_IMPL = None
 _CUDA_EXPLICIT_PB = None
 
@@ -1011,18 +1014,6 @@ def _is_cuda_triplet_fast(x, a, b):
     return True
 
 
-def _active_packed_planner():
-    global _PARALLEL_LINEAR_MOD
-    mod = _PARALLEL_LINEAR_MOD
-    if mod is None:
-        from jittor.nn.functional import _parallel_linear as mod
-        _PARALLEL_LINEAR_MOD = mod
-    planner = mod._PLANNER.get()
-    if isinstance(planner, mod.PackedLinears) and planner.slices:
-        return planner
-    return None
-
-
 def _get_neox_rope_cuda_impl():
     global _NEOX_ROPE_CUDA_IMPL
     fn = _NEOX_ROPE_CUDA_IMPL
@@ -1031,97 +1022,6 @@ def _get_neox_rope_cuda_impl():
         fn = getattr(_neox_rope_cuda, "__wrapped__", _neox_rope_cuda)
         _NEOX_ROPE_CUDA_IMPL = fn
     return fn
-
-
-def _resolve_dense_view_layout(tensor, *, allow_packed=True):
-    """Resolve a (possibly pending) strided view or PackedLinears slice to dense storage."""
-    if not isinstance(tensor, jt.Var) or tensor.ndim < 1:
-        return None
-    shape = tuple(int(n) for n in tensor.shape)
-    strides = tuple(int(s) for s in tensor._storage_strides())
-    if (len(strides) != len(shape) or any(n <= 0 for n in shape)
-            or strides[-1] != 1 or any(s < 0 for s in strides)):
-        return None
-    root = tensor
-    seen = set()
-    while not root._storage_is_contiguous():
-        rvp = int(root.var_ptr)
-        if rvp in seen:
-            return None
-        seen.add(rvp)
-        parent = root._view_base_object()
-        if not isinstance(parent, jt.Var):
-            if root.is_finished or not root._producer_is_view():
-                return None
-            ins = root._inputs()
-            if not ins:
-                return None
-            parent = ins[0]
-        if not isinstance(parent, jt.Var) or parent.var_ptr == root.var_ptr:
-            return None
-        root = parent
-    if (_jittor_dtype_name(root.dtype) != _jittor_dtype_name(tensor.dtype)
-            or int(root.placement_backend) != int(tensor.placement_backend)):
-        return None
-    if root.device_id >= 0 and tensor.device_id >= 0 and root.device_id != tensor.device_id:
-        return None
-    offset = int(tensor._storage_offset()) - int(root._storage_offset())
-    end = offset + sum((n - 1) * s for n, s in zip(shape, strides))
-    if offset < 0 or end >= int(root.numel()):
-        return None
-    if allow_packed and _active_packed_planner() is not None:
-        lookup_packed_slice = _PARALLEL_LINEAR_MOD.lookup_packed_slice
-        packed_root = root
-        packed_info = lookup_packed_slice(packed_root)
-        pseen = set()
-        while packed_info is None and int(packed_root.var_ptr) not in pseen:
-            pseen.add(int(packed_root.var_ptr))
-            parent = packed_root._view_base_object()
-            if not isinstance(parent, jt.Var):
-                if packed_root.is_finished or not packed_root._producer_is_view():
-                    break
-                ins = packed_root._inputs()
-                if not ins:
-                    break
-                parent = ins[0]
-            if (not isinstance(parent, jt.Var) or parent.var_ptr == packed_root.var_ptr
-                    or not parent._storage_is_contiguous()
-                    or int(parent._storage_offset()) != int(packed_root._storage_offset())):
-                break
-            packed_root = parent
-            packed_info = lookup_packed_slice(packed_root)
-        if packed_info is not None:
-            packed, start, stop = packed_info
-            slice_cout = int(stop) - int(start)
-            if (isinstance(packed, jt.Var) and packed._storage_is_contiguous()
-                    and _jittor_dtype_name(packed.dtype) == _jittor_dtype_name(packed_root.dtype)
-                    and int(packed.placement_backend) == int(packed_root.placement_backend)
-                    and (packed.device_id < 0 or packed_root.device_id < 0 or packed.device_id == packed_root.device_id)
-                    and packed.ndim == packed_root.ndim and packed.ndim >= 2
-                    and tuple(int(d) for d in packed_root.shape[:-1]) == tuple(int(d) for d in packed.shape[:-1])
-                    and int(packed_root.shape[-1]) == slice_cout and slice_cout > 0
-                    and int(start) >= 0 and int(stop) <= int(packed.shape[-1])):
-                total_cout = int(packed.shape[-1])
-                in_row_span = offset % slice_cout
-                ok = True
-                new_strides = []
-                for n, s in zip(shape, strides):
-                    if n <= 1:
-                        new_strides.append(s)
-                    elif s < slice_cout:
-                        in_row_span += (n - 1) * s
-                        new_strides.append(s)
-                    elif s % slice_cout == 0:
-                        new_strides.append((s // slice_cout) * total_cout)
-                    else:
-                        ok = False
-                        break
-                if ok and in_row_span < slice_cout:
-                    new_offset = (offset // slice_cout) * total_cout + (offset % slice_cout) + int(start)
-                    new_end = new_offset + sum((n - 1) * s for n, s in zip(shape, new_strides))
-                    if new_offset >= 0 and new_end < int(packed.numel()):
-                        return (packed.detach() if packed.requires_grad else packed), tuple(new_strides), new_offset, True
-    return (root.detach() if root.requires_grad else root), strides, offset, False
 
 
 _RMS_NORM_SRC = {}
@@ -1706,22 +1606,6 @@ def _rms_norm_single_round_cuda(x, gamma, epsilon=1e-6, weight_offset=0.0):
             return None
     return _rms_norm_cuda_code(
         x, gamma, epsilon, round_before_weight=False, weight_offset=offset_value)
-
-
-def _physical_row_order(x):
-    """A dense permutation of the row axes, plus its inverse, if one exists."""
-    strides = tuple(x._storage_strides())
-    last = len(strides) - 1
-    if strides[last] != 1 or any(s <= 0 for s in strides):
-        return None
-    axes = tuple(sorted(range(last), key=strides.__getitem__, reverse=True)) + (last,)
-    if axes == tuple(range(last + 1)):
-        return None
-    matrix = x._storage_permute(jt.NanoVector(axes))
-    if not matrix._storage_is_contiguous():
-        return None
-    inverse = jt.NanoVector(tuple(axes.index(axis) for axis in range(last + 1)))
-    return matrix, inverse
 
 
 def _rms_norm_cuda_code(x, gamma, epsilon, *, round_before_weight, weight_offset=0.0):
@@ -3955,7 +3839,7 @@ def _packed_neox_rope_source(shape, x_strides, x_offset, cos_strides, sin_stride
 
 def _try_packed_neox_rope_cuda(x, cos, sin):
     """Peel a PackedLinears slice copy out of NeoX RoPE when reading a packed view."""
-    if _active_packed_planner() is None:
+    if packed_linear_slices() is None:
         return None
     dtype = _jittor_dtype_name(x.dtype)
     if dtype not in ("bfloat16", "float16"):
@@ -4008,7 +3892,7 @@ def _neox_rope_rms_or_tag_supports(x, cos, sin):
         hidden = x.shape[nd - 1] if nd >= 2 else 0
         if dtype == "bfloat16" and nd == 4 and hidden == 64:
             return True
-        if 16 <= hidden <= 512 and (hidden & 15) == 0 and _active_packed_planner() is not None:
+        if 16 <= hidden <= 512 and (hidden & 15) == 0 and packed_linear_slices() is not None:
             layout = _resolve_dense_view_layout(x, allow_packed=True)
             if layout is not None and layout[3]:
                 return True

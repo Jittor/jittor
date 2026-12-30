@@ -36,6 +36,7 @@
 #include "ops/composite/clone_op.h"
 #include "ops/composite/strided_view_op.h"
 #include "ops/composite/getitem_op.h"
+#include "ops/composite/setitem_op.h"
 #include "ops/composite/indexed_storage_write_cuda.h"
 #include "type/fp16_compute.h"
 #include "mem/swap.h"
@@ -54,13 +55,15 @@ EXTERN_LIB void register_cleanup_callback(void (*cb)());
 
 static inline bool may_have_saved_storage_readers(const Var* v) noexcept {
     return async_exec_inflight.load(std::memory_order_acquire) != 0
+        || live_foreign_allocations.load(std::memory_order_acquire) > 0
         || atomic_load_acquire_ptr(&v->share_src) != nullptr
         || atomic_load_acquire_ptr(&v->share_next) != nullptr
         || !v->_outputs.empty();
 }
 
 static inline bool any_may_have_saved_storage_readers(const vector<Var*>& vars) noexcept {
-    if (PREDICT_BRANCH_NOT_TAKEN(async_exec_inflight.load(std::memory_order_acquire) != 0))
+    if (PREDICT_BRANCH_NOT_TAKEN(async_exec_inflight.load(std::memory_order_acquire) != 0
+            || live_foreign_allocations.load(std::memory_order_acquire) > 0))
         return true;
     for (const Var* v : vars) {
         if (atomic_load_acquire_ptr(&v->share_src) != nullptr
@@ -979,6 +982,10 @@ static void validate_logical_copy_alias(VarHolder* target, VarHolder* source) {
 void materialize_step_values(const vector<Var*>& roots, bool device_sync);
 
 int preserve_step_readers(const vector<VarHolder*>& storages) {
+    if (storages.empty()) return 0;
+    // Acquire ExecutorEntryScope BEFORE reading raw Var* pointers or collecting
+    // readers so no lock/GIL release can destroy a collected reader before use.
+    ExecutorEntryScope entry;
     vector<Var*> written;
     written.reserve(storages.size());
     for (VarHolder* holder : storages)
@@ -986,7 +993,9 @@ int preserve_step_readers(const vector<VarHolder*>& storages) {
     if (written.empty()) return 0;
     auto readers = saved_storage_readers(written);
     if (readers.empty()) return 0;
-    ExecutorEntryScope entry;
+    vector<VarPtr> held_readers;
+    held_readers.reserve(readers.size());
+    for (Var* r : readers) held_readers.emplace_back(r);
     materialize_step_values(readers, false);
     return (int)readers.size();
 }
@@ -4314,8 +4323,101 @@ void copy_wait(VarHolder* dst) {
     }
 }
 
+
+namespace {
+constexpr const char* kStorageVersionCapsuleName = "jittor.storage_version";
+void storage_version_capsule_destructor(PyObject* capsule) {
+    auto* raw = static_cast<StorageMutationVersion*>(
+        PyCapsule_GetPointer(capsule, kStorageVersionCapsuleName));
+    StorageVersionPtr::release_raw(raw);
+}
+} // namespace
+
+PyObject* VarHolder::storage_version_handle() {
+    auto token = var->storage_version_token();
+    const uint64 var_id = static_cast<uint64>(var->id);
+    const uint64 identity = token->identity;
+    const uint64 cur_val = token->value.load(std::memory_order_relaxed);
+    StorageMutationVersion* raw = token.detach();
+    PyObject* cap = PyCapsule_New(
+        raw, kStorageVersionCapsuleName, storage_version_capsule_destructor);
+    if (!cap) {
+        StorageVersionPtr::release_raw(raw);
+        return nullptr;
+    }
+    PyObject* vid_obj = PyLong_FromUnsignedLongLong(var_id);
+    PyObject* id_obj = PyLong_FromUnsignedLongLong(identity);
+    PyObject* val_obj = PyLong_FromUnsignedLongLong(cur_val);
+    if (!vid_obj || !id_obj || !val_obj) {
+        Py_XDECREF(vid_obj);
+        Py_XDECREF(id_obj);
+        Py_XDECREF(val_obj);
+        Py_DECREF(cap);
+        return nullptr;
+    }
+    PyObject* tup = PyTuple_New(4);
+    if (!tup) {
+        Py_DECREF(vid_obj);
+        Py_DECREF(id_obj);
+        Py_DECREF(val_obj);
+        Py_DECREF(cap);
+        return nullptr;
+    }
+    PyTuple_SET_ITEM(tup, 0, vid_obj);
+    PyTuple_SET_ITEM(tup, 1, id_obj);
+    PyTuple_SET_ITEM(tup, 2, val_obj);
+    PyTuple_SET_ITEM(tup, 3, cap);
+    return tup;
+}
+
+bool storage_version_unchanged(PyObject* handle) {
+    if (!handle || !PyTuple_Check(handle) || PyTuple_GET_SIZE(handle) != 4)
+        return false;
+    PyObject* val_obj = PyTuple_GET_ITEM(handle, 2);
+    PyObject* cap = PyTuple_GET_ITEM(handle, 3);
+    if (!PyCapsule_IsValid(cap, kStorageVersionCapsuleName))
+        return false;
+    unsigned long long expected = PyLong_AsUnsignedLongLong(val_obj);
+    if (expected == (unsigned long long)-1 && PyErr_Occurred()) {
+        PyErr_Clear();
+        return false;
+    }
+    auto* raw = static_cast<StorageMutationVersion*>(
+        PyCapsule_GetPointer(cap, kStorageVersionCapsuleName));
+    if (!raw) return false;
+    return raw->value.load(std::memory_order_relaxed) == static_cast<uint64>(expected);
+}
+
 VarHolder* VarHolder::update_copy_result(VarHolder* value) {
-    if (!view || !view->base) return _update(value);
+    if (!view || !view->base) {
+        check_inplace_autograd();
+        auto token = var->storage_version_token();
+        const bool preserve_policy = !(autograd_policy.preserve_requires_grad_on_assignment
+            && !get_requires_grad() && value && value->get_requires_grad());
+        if (value && value->var && var->is_meta == value->var->is_meta) {
+            if (value->var->peek_storage_version() != token) {
+                value->var->set_storage_version(token);
+            }
+            if (var->is_meta && var->shape == value->var->shape
+                    && var->dtype() == value->var->dtype()) {
+                value->var->storage_strides = var->storage_strides;
+                value->var->storage_offset_bytes = var->storage_offset_bytes;
+                value->var->storage_capacity_bytes = var->storage_capacity_bytes;
+            }
+        }
+        if (!preserve_policy && var->autograd_alias) {
+            var->autograd_alias->own_requires_grad = true;
+            var->autograd_alias->inherit_requires_grad = false;
+        }
+        auto* res = _update(value);
+        if (!preserve_policy) {
+            refresh_transpose_views(false);
+        }
+        if (var && var->peek_storage_version() == token) {
+            rebase_saved_storage_versions(var);
+        }
+        return res;
+    }
     check_inplace_autograd();
     USER_CHECK(!runtime_flag_no_grad()) << "recorded view copy commit requires grad mode";
     USER_CHECK(!state_capture) << "differentiable view copy commit during step capture is unsupported";
@@ -5108,11 +5210,115 @@ vector<uint64> VarHolder::step_guarded_storage_version() {
     return host_cache_version();
 }
 
+// Return true iff `root` is a chain of basic unit-step non-reduction SetitemOps
+// that provably overwrites 100% of an unallocated, un-finished EmptyOp along a
+// single axis (the standard graph emitted by jt.concat / torch.cat / jt.stack).
+// Every non-base value input written into the slices is appended to `extra_inputs`
+// so the caller validates all written sources for purity; partial or uninitialized
+// EmptyOps return false and remain rejected.
+static bool setitem_chain_fully_covers_empty(Var* root, int64 epoch,
+                                             vector<Var*>& extra_inputs,
+                                             size_t max_hops,
+                                             size_t& traversed_extra_nodes) {
+    const auto& shape = root->shape;
+    const int rank = static_cast<int>(shape.size());
+    if (rank <= 0) return false;
+    for (int d = 0; d < rank; ++d) {
+        if (shape[d] <= 0) return false;
+    }
+    int cat_dim = -1;
+    bool full_overwrite = false;
+    vector<std::pair<int64, int64>> intervals;
+    vector<Var*> values;
+    Var* cur = root;
+    for (size_t hop = 0; hop < max_hops; ++hop) {
+        if (!cur || cur->id <= epoch || cur->is_finished() || cur->mem_ptr
+                || cur->share_next || cur->share_src)
+            return false;
+        auto ver = cur->peek_storage_version();
+        if (ver && ver->externally_visible.load(std::memory_order_relaxed))
+            return false;
+        Op* op = cur->input();
+        if (!op || op->flag(OpFlags::_manual_device)) return false;
+        if (op->is_op(op_ids::empty())) {
+            if (!full_overwrite) {
+                if (intervals.empty() || cat_dim < 0) return false;
+                std::sort(intervals.begin(), intervals.end());
+                int64 covered = 0;
+                for (const auto& iv : intervals) {
+                    if (iv.first > covered) return false;
+                    if (iv.second > covered) covered = iv.second;
+                }
+                if (covered < shape[cat_dim]) return false;
+            }
+            extra_inputs.insert(extra_inputs.end(), values.begin(), values.end());
+            traversed_extra_nodes = hop;
+            return true;
+        }
+        if (!op->is_op(op_ids::setitem()) || op->inputs().size() == 0)
+            return false;
+        auto* sop = static_cast<SetitemOp*>(op);
+        if (sop->op != ns_void || sop->pending_dynamic_infer || cur->shape != shape)
+            return false;
+        const VarSlices& vs = sop->raw_vs;
+        if (vs.n > rank) return false;
+        int narrowed = -1;
+        int64 b_dim = 0, e_dim = 0;
+        for (int i = 0; i < vs.n; ++i) {
+            const auto& s = vs.slices[i];
+            const int64 dim_size = shape[i];
+            int64 b = 0, e = dim_size;
+            if (s.is_int()) {
+                int64 v = s.i < 0 ? s.i + dim_size : s.i;
+                if (v < 0 || v >= dim_size) return false;
+                b = v;
+                e = v + 1;
+            } else if (s.is_slice()) {
+                const auto& sl = s.slice;
+                if (!(sl.mask & 4) && sl.step != 1) return false;
+                b = (sl.mask & 1) ? 0 : sl.start;
+                e = (sl.mask & 2) ? dim_size : sl.stop;
+                if (b < 0) b += dim_size;
+                if (e < 0) e += dim_size;
+                b = std::max<int64>(0, std::min(b, dim_size));
+                e = std::max<int64>(0, std::min(e, dim_size));
+                if (e < b) e = b;
+            } else {
+                return false;
+            }
+            if (b != 0 || e != dim_size) {
+                if (narrowed != -1) return false;
+                narrowed = i;
+                b_dim = b;
+                e_dim = e;
+            }
+        }
+        if (narrowed == -1) {
+            full_overwrite = true;
+        } else if (!full_overwrite) {
+            if (cat_dim >= 0 && cat_dim != narrowed) return false;
+            cat_dim = narrowed;
+            if (e_dim > b_dim) intervals.emplace_back(b_dim, e_dim);
+        }
+        bool first = true;
+        for (auto* inp : op->inputs()) {
+            if (first) {
+                first = false;
+                continue;
+            }
+            values.push_back(inp);
+        }
+        cur = op->inputs().front();
+    }
+    return false;
+}
+
 // Keep the executor entry lock held across validation and the read.
 static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
                                              size_t max_nodes, int64 max_elements,
                                              int64 exposed_bytes = 0) {
     std::unordered_set<Var*> seen;
+    size_t helper_visited = 0;
     vector<Var*> stack{var};
     PyObjHolder guards(PyList_New(0));
     if (!guards.obj) return nullptr;
@@ -5130,7 +5336,7 @@ static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
         auto* value = stack.back();
         stack.pop_back();
         if (!seen.insert(value).second) continue;
-        if (seen.size() > max_nodes || value->num < 0 || value->num > max_elements)
+        if (seen.size() + helper_visited > max_nodes || value->num < 0 || value->num > max_elements)
             Py_RETURN_NONE;
         if (value->id <= epoch) {
             if (!value->is_finished() || !value->mem_ptr) Py_RETURN_NONE;
@@ -5188,7 +5394,32 @@ static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
         if (version && (version->externally_visible.load(std::memory_order_relaxed)
                         || ((value->is_finished() || value->mem_ptr)
                             && version->value.load(std::memory_order_relaxed)))) Py_RETURN_NONE;
-        if (!op->is_storage_view() && !pure_ops.count(op->name()))
+        bool is_pure_setitem = false;
+        if (op->is_op(op_ids::setitem()) && op->inputs().size() > 0
+                && !op->inputs().front()->is_finished()) {
+            vector<Var*> cat_inputs;
+            size_t used_nodes = seen.size() + helper_visited;
+            size_t rem_hops = (max_nodes >= used_nodes) ? (max_nodes - used_nodes + 1) : 0;
+            size_t traversed_extra = 0;
+            if (rem_hops > 0
+                    && setitem_chain_fully_covers_empty(
+                        value, epoch, cat_inputs, rem_hops, traversed_extra)) {
+                helper_visited += traversed_extra;
+                for (auto* inp : cat_inputs) stack.push_back(inp);
+                continue;
+            }
+            auto* sop = static_cast<SetitemOp*>(op);
+            if (sop->op == ns_void) {
+                is_pure_setitem = true;
+                for (int i = 0; i < sop->vs.n; ++i) {
+                    if (sop->vs.slices[i].is_var() || sop->vs.slices[i].is_str()) {
+                        is_pure_setitem = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!op->is_storage_view() && !is_pure_setitem && !pure_ops.count(op->name()))
             Py_RETURN_NONE;
         if (epoch < 0 && op->is_op(op_ids::array()) && value->num != 1)
             Py_RETURN_NONE;
@@ -5230,7 +5461,8 @@ PyObject* VarHolder::step_guarded_array(int64 epoch) {
 PyObject* VarHolder::step_guarded_predicate(int64 epoch) {
     const bool pure_const = (epoch < 0);
     const bool allowed = pure_const
-        ? (state_capture && !capture_saw_readback && keep_graph == 2)
+        ? (keep_graph == 2 && !graph_capture_active()
+           && (!state_capture || !capture_saw_readback))
         : can_guard_step_readback();
     if (!allowed || var->num != 1 || !var->dtype().is_bool())
         Py_RETURN_NONE;
@@ -5515,10 +5747,114 @@ void poll_fetches() {
             runtime_executor().run_sync(move(vars), false, false);
         }
     }
+    #ifdef HAS_ACCELERATOR
+    ExecutorEntryScope entry;
+    event_queue.flush();
+    #endif
+}
+
+void flush_fetch_events() {
 #ifdef HAS_ACCELERATOR
     ExecutorEntryScope entry;
     event_queue.flush();
 #endif
+}
+
+void submit_ready_fetches() {
+    vector<VarPtr> ready;
+    {
+        ExecutorEntryScope entry;
+        for (const auto& v : fetcher) {
+            auto* op = v.ptr->input();
+            if (!op) continue;
+            bool all_ready = true;
+            for (auto* in : op->inputs()) {
+                if (!in->is_finished()) {
+                    all_ready = false;
+                    break;
+                }
+            }
+            if (all_ready)
+                ready.emplace_back(v.ptr);
+        }
+    }
+    if (!ready.empty()) {
+        vector<Var*> vars;
+        vars.reserve(ready.size());
+        for (const auto& v : ready)
+            vars.push_back(v.ptr);
+        runtime_executor().run_sync(move(vars), false, false);
+    }
+#ifdef HAS_ACCELERATOR
+    ExecutorEntryScope entry;
+    event_queue.flush();
+#endif
+}
+
+uint64 latest_fetch_id_py() {
+    return latest_fetch_id();
+}
+
+uint64 create_fetch_py(const vector<VarHolder*>& inputs, FetchFunc&& func, bool submit_now) {
+    static auto make_fetch = op_constructor<VarPtr, vector<Var*>&&, FetchFunc&&>("fetch");
+    vector<Var*> vars;
+    vars.reserve(inputs.size());
+    for (VarHolder* vh : inputs) {
+        USER_CHECK(vh && vh->var) << "fetch input must be a valid Var";
+        vars.push_back(vh->var);
+    }
+    VarPtr out = make_fetch(move(vars), move(func));
+    uint64 fid = 0;
+    if (out && out->input() && out->input()->flags.get(NodeFlags::_fetch))
+        fid = static_cast<FetchOp*>(out->input())->fetch_id;
+    if (fid) {
+        struct FetchRegGuard {
+            uint64 id = 0;
+            bool committed = false;
+            ~FetchRegGuard() noexcept {
+                if (id && !committed) {
+                    try {
+                        retire_fetch_by_id(id);
+                    } catch (...) {
+                    }
+                }
+            }
+        } reg_guard{fid, false};
+        flush_overflow_fetches();
+        if (submit_now) {
+            ExecutorEntryScope entry;
+            submit_fetch_by_id(fid);
+        }
+        reg_guard.committed = true;
+    }
+    return fid;
+}
+
+bool submit_fetch_py(uint64 fetch_id) {
+    ExecutorEntryScope entry;
+    return submit_fetch_by_id(fetch_id);
+}
+
+bool retire_fetch_py(uint64 fetch_id) {
+    return retire_fetch_by_id(fetch_id);
+}
+
+bool complete_fetch_py(uint64 fetch_id) {
+    list<FetchResult> task;
+    {
+        ExecutorEntryScope entry(ExecutorEntryScope::NonBlocking{});
+        if (!entry.entered) return false;
+        GraphEntryScope graph_entry(GraphEntryScope::NonBlocking{});
+        if (!graph_entry.entered) return false;
+        task = claim_completed_fetch_by_id(fetch_id);
+    }
+    if (task.empty()) return false;
+    struct TaskReleaseGuard {
+        list<FetchResult>& task;
+        ~TaskReleaseGuard() { release_completed_fetch(std::move(task)); }
+    } release_guard{task};
+    task.front().call();
+    return true;
 }
 
 bool has_pending_graph() {
@@ -5632,8 +5968,10 @@ void sync_all(bool device_sync) {
             vars.push_back(var);
         return true;
     });
-    for (auto& v : fetcher)
-        vars.push_back(v.ptr);
+    for (auto& v : fetcher) {
+        if (!fetch_depends_on_failed(v.ptr))
+            vars.push_back(v.ptr);
+    }
     graph_check();
     runtime_executor().run_sync(vars, device_sync); //need sync at last
     #ifdef HAS_ACCELERATOR
