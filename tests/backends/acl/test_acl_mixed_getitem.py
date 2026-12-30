@@ -141,3 +141,36 @@ def test_acl_multi_index_bool_mask_composite_broadcast_grad_and_int64_bounds(mon
         expanded = fn.expand_single_tensor_index(x, (0, slice(None), idx64))
         assert expanded is not None and len(expanded) == 3
         assert all(str(t.dtype) == "int64" for t in expanded), [str(t.dtype) for t in expanded]
+
+def test_acl_bool_multi_index_implicit_and_explicit_trailing_match_fwd_bwd():
+    """P1: x[mask, j], x[mask, j, :], and x[mask, j, ...] must produce identical values & gradients."""
+    import numpy as np
+    if not getattr(jt.compiler, "has_acl", 0):
+        pytest.skip("ACL required")
+    with jt.runtime.scope(use_cuda=1):
+        base_np = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+        mask_np = np.array([True, True], dtype=bool)
+        j_np = np.array([0, 1], dtype=np.int32)
+        expected = base_np[mask_np, j_np]
+        w_np = np.arange(1, 9, dtype=np.float32).reshape(2, 4)
+        exp_grad = np.zeros_like(base_np)
+        exp_grad[0, 0] = w_np[0]
+        exp_grad[1, 1] = w_np[1]
+
+        for expr in (
+            lambda a, m, j: a[m, j],
+            lambda a, m, j: a[m, j, :],
+            lambda a, m, j: a[m, j, ...],
+        ):
+            a = jt.array(base_np).start_grad()
+            m = jt.array(mask_np)
+            j = jt.array(j_np)
+            out = expr(a, m, j)
+            np.testing.assert_array_equal(out.numpy(), expected)
+            (g,) = jt.grad((out * jt.array(w_np)).sum(), [a])
+            np.testing.assert_allclose(g.numpy(), exp_grad, atol=0.0)
+
+        # P2: Incompatible broadcast shapes raise ValueError (not accidental TypeError on None)
+        x = jt.arange(24, dtype="float32").reshape(2, 3, 4)
+        with pytest.raises((ValueError, IndexError, RuntimeError)):
+            _ = x[jt.array([0, 1], dtype="int32"), jt.array([0, 1, 2], dtype="int32"), :]

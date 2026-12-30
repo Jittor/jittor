@@ -826,7 +826,7 @@ class GetItemACL(jt.Function):
         active = slices[:end]
         axes = [i for i, item in enumerate(active) if isinstance(item, jt.Var)]
         if len(axes) != 1:
-            if axes and len(active) < len(slices) and all(isinstance(i, jt.Var) for i in active):
+            if axes and all(isinstance(i, jt.Var) for i in active):
                 if any(_jittor_dtype_name(i.dtype) not in ("int32", "int64", "bool") for i in active):
                     return None
                 from jittor._core.shapes import broadcast_shape
@@ -841,6 +841,8 @@ class GetItemACL(jt.Function):
                         item = pos.reshape((pos.shape[0],))
                     normalized.append(item)
                 bshape = broadcast_shape(*(tuple(int(s) for s in item.shape) for item in normalized))
+                if bshape is None:
+                    raise ValueError("getitem indices cannot be broadcast")
                 if 0 in bshape or 0 in x.shape[end:]:
                     self.empty_index_shape = tuple(bshape) + tuple(x.shape[end:])
                     return ()
