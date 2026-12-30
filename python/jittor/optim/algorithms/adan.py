@@ -1,6 +1,8 @@
 """Adan optimizer."""
 
+import math
 import jittor as jt
+from jittor._core.var import device_scope_like
 
 from ..base import (
     Optimizer, _grad_matches_param, _normalize_param_group, _param_requires_grad,
@@ -139,44 +141,44 @@ class Adan(Optimizer):
                 param_steps[i] += 1
                 n = float(param_steps[i])
                 first_step = param_steps[i] == 1
-                bias_correction1 = 1 - beta1 ** n
-                bias_correction2 = 1 - beta2 ** n
-                bias_correction3_sqrt = jt.sqrt(1 - beta3 ** n)
+                bias_correction1 = 1.0 - beta1 ** n
+                bias_correction2 = 1.0 - beta2 ** n
+                bias_correction3_sqrt = math.sqrt(1.0 - beta3 ** n)
                 step_size_diff = lr * beta2 * bias_correction3_sqrt / bias_correction2
                 step_size = lr * bias_correction3_sqrt / bias_correction1
                 eps_bias_sqrt = eps * bias_correction3_sqrt
 
-                if first_step:
-                    # Official Adan seeds pre_grad with the FIRST gradient, so
-                    # grad_diff is 0 on step 1. jittor seeded pre_grad with
-                    # zeros and still took the difference, making grad_diff = g
-                    # and giving a first update no other Adan produces. The old
-                    # guard here (`if self.n_step > 0`) never excluded anything:
-                    # pre_step() runs backward(), so n_step is already 1 by the
-                    # time the first step reaches this line.
-                    _update_preserve_dtype(pre_g, jt.zeros_like(pre_g))
-                else:
+                with device_scope_like(p, prefer_reference=True):
+                    if first_step:
+                        # Official Adan seeds pre_grad with the FIRST gradient, so
+                        # grad_diff is 0 on step 1. jittor seeded pre_grad with
+                        # zeros and still took the difference, making grad_diff = g
+                        # and giving a first update no other Adan produces. The old
+                        # guard here (`if self.n_step > 0`) never excluded anything:
+                        # pre_step() runs backward(), so n_step is already 1 by the
+                        # time the first step reaches this line.
+                        _update_preserve_dtype(pre_g, jt.zeros_like(pre_g))
+                    else:
+                        _update_preserve_dtype(
+                            pre_g, g - pre_g)  # Update pre_g as grad_diff
+
+                    _update_preserve_dtype(m, beta1 * m + (1 - beta1) * g)
                     _update_preserve_dtype(
-                        pre_g, g - pre_g)  # Update pre_g as grad_diff
+                        d, beta2 * d + (1 - beta2) * pre_g)
 
+                    _update_preserve_dtype(
+                        pre_g, jt.multiply(pre_g, beta2) + g)
 
-                _update_preserve_dtype(m, beta1 * m + (1 - beta1) * g)
-                _update_preserve_dtype(
-                    d, beta2 * d + (1 - beta2) * pre_g)
+                    _update_preserve_dtype(
+                        v, beta3 * v + (1 - beta3) * pre_g * pre_g)
 
-                _update_preserve_dtype(
-                    pre_g, jt.multiply(pre_g, beta2) + g)
+                    _update_preserve_dtype(
+                        p,
+                        p - (step_size * m + step_size_diff * d)
+                        / (jt.sqrt(v) + eps_bias_sqrt),
+                    )
+                    _update_preserve_dtype(p, p / (1 + lr * weight_decay))
 
-                _update_preserve_dtype(
-                    v, beta3 * v + (1 - beta3) * pre_g * pre_g)
-
-                _update_preserve_dtype(
-                    p,
-                    p - (step_size * m + step_size_diff * d)
-                    / (jt.sqrt(v) + eps_bias_sqrt),
-                )
-                _update_preserve_dtype(p, p / (1 + lr * weight_decay))
-
-                _update_preserve_dtype(
-                    pre_g, g)  # Update pre_g for the next iteration
+                    _update_preserve_dtype(
+                        pre_g, g)  # Update pre_g for the next iteration
         self.post_step()
