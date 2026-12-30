@@ -282,7 +282,7 @@ _REFUSED = (
 _MEMORY = ("memory_allocated", "memory_reserved", "max_memory_allocated",
            "max_memory_reserved", "reset_peak_memory_stats", "mem_get_info")
 
-_SEEDS = ("manual_seed", "manual_seed_all")
+_SEEDS = ("manual_seed", "manual_seed_all", "initial_seed")
 _STATES = ("get_rng_state", "set_rng_state", "get_rng_state_all", "set_rng_state_all")
 
 _SUPPORTED = _MEMORY + _SEEDS + _STATES + ("is_available", "device_count", "current_device", "set_device",
@@ -321,7 +321,7 @@ def install(ctx):
     for module in (npu, random):
         register_api_bindings(
             module, module.__name__, _SEEDS, Fidelity.EXACT,
-            "Seeds the ACL random generator used by Jittor device operations.")
+            "Set or read the seed of the native ACL generator used by Jittor device operations.")
         register_api_bindings(
             module, module.__name__, _STATES, Fidelity.EXACT,
             "Opaque CPU ByteTensor snapshots of native ACL streams and counter positions.")
@@ -371,18 +371,6 @@ def install(ctx):
     register_api_bindings(
         npu, "torch.npu", npu_types.PUBLIC, Fidelity.APPROXIMATE,
         "Typed constructors place inputs on the current ACL device. Keyword arguments are unsupported.")
-    npu.initial_seed = initial_seed
-    random = registry.get("torch.npu.random")
-    if random is None:
-        random = types.ModuleType("torch.npu.random")
-        random.__all__ = ()
-        registry.publish("torch.npu.random", random, replace=True)
-    random.initial_seed = initial_seed
-    random.__all__ += ("initial_seed",)
-    for module in (npu, random):
-        register_api_bindings(
-            module, module.__name__, ("initial_seed",), Fidelity.EXACT,
-            "The initial seed of the current native ACL generator.")
 
     if not _acl_build():
         return
