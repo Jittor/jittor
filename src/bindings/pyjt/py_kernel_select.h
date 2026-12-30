@@ -79,6 +79,16 @@ bool kernel_backend_sole_named_candidate(
     const char* supports_func_name = nullptr,
     std::initializer_list<NanoString> expected_dtypes = {});
 
+// True iff the candidate list for `op` on `backend` has exactly one stock
+// registration (no runtime_modes, no dtypes filter) matching
+// `(module_name, func_name)`, and either no `supports` predicate (when
+// `supports_func_name == nullptr`) or the exact named predicate
+// `(module_name, supports_func_name)`.
+bool kernel_backend_sole_unconditional_named_candidate(
+    const char* op, const char* backend,
+    const char* module_name, const char* func_name,
+    const char* supports_func_name = nullptr);
+
 // True iff every CUDA candidate for `op` declines under `no_grad` via the
 // native `rms_training` rule (or `op` has no CUDA candidates).
 bool kernel_cuda_declines_no_grad_rms_training(const char* op);

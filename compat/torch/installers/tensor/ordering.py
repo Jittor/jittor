@@ -1,5 +1,10 @@
 """Torch tensor ordering ownership."""
+from jittor._runtime import dispatch as _dispatch
 from jittor._runtime.dispatch import backend_op
+
+_ORIG_SELECT_KERNEL = _dispatch.select_kernel
+_ORIG_DISPATCH_CONTEXT = _dispatch.dispatch_context
+_ORIG_BACKEND_OF = _dispatch.dispatch_context._backend_of
 
 
 def _try_backend_order(jt, x, dim, k, largest, mode, keepdim):
@@ -9,6 +14,9 @@ def _try_backend_order(jt, x, dim, k, largest, mode, keepdim):
     if axis != x.ndim - 1:
         return None
     return backend_op("order")(x, int(k), bool(largest), int(mode), bool(keepdim))
+
+
+_ORIG_TRY_BACKEND_ORDER = _try_backend_order
 
 
 def _scalar_zero_index(jt, x):
@@ -72,20 +80,34 @@ def sort(input, dim=-1, descending=False, **kwargs):
             with tensor_frontend(target.Var, like=input):
                 idx = _owner.jt.empty(tuple(input.shape), dtype="int64")
             res = _owner._Sort(input.clone(), idx)
-        elif not kwargs.get("stable", False):
-            fast = _try_backend_order(_owner.jt, input, axis, 0, descending, 3, False)
-            if fast is not None:
-                res = _owner._Sort(fast[0], fast[1])
+        else:
+            stable = bool(kwargs.get("stable", False))
+            acl_sort = getattr(_owner.jt.core, "_acl_eager_sort", None)
+            acl_res = (
+                acl_sort(input, axis, bool(descending), stable)
+                if (acl_sort is not None
+                    and _dispatch.select_kernel is _ORIG_SELECT_KERNEL
+                    and _dispatch.dispatch_context is _ORIG_DISPATCH_CONTEXT
+                    and _dispatch.dispatch_context._backend_of is _ORIG_BACKEND_OF
+                    and _try_backend_order is _ORIG_TRY_BACKEND_ORDER)
+                else None
+            )
+            if acl_res is not None:
+                res = _owner._Sort(acl_res[0], acl_res[1])
+            elif not stable:
+                fast = _try_backend_order(_owner.jt, input, axis, 0, descending, 3, False)
+                if fast is not None:
+                    res = _owner._Sort(fast[0], fast[1])
+                else:
+                    indices, values = _owner._NATIVE_ARGSORT(
+                        input, dim=axis, descending=descending, dtype="int64"
+                    )
+                    res = _owner._Sort(values, indices)
             else:
                 indices, values = _owner._NATIVE_ARGSORT(
-                    input, dim=axis, descending=descending, dtype="int64"
+                    input, dim=axis, descending=descending, stable=True
                 )
-                res = _owner._Sort(values, indices)
-        else:
-            indices, values = _owner._NATIVE_ARGSORT(
-                input, dim=axis, descending=descending, stable=True
-            )
-            res = _owner._Sort(values, indices.int64())
+                res = _owner._Sort(values, indices.int64())
     if out is not None:
         return _write_ordering_out(out, res.values, res.indices, _owner._Sort, "sort")
     vals, idxs = res.values, res.indices
@@ -138,6 +160,7 @@ def argsort(input, dim=-1, descending=False, **kwargs):
     return res
 
 
+
 def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
     """Return the ``k`` largest (or smallest) values and their indices.
 
@@ -181,7 +204,21 @@ def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
                 idxs = _owner.jt.empty(tuple(out_shape), dtype="int64")
             res = _owner._TopK(vals, idxs)
         elif k > 0 and isinstance(input, _owner.jt.Var) and k <= int(input.shape[axis]):
-            fast = _try_backend_order(_owner.jt, input, axis, k, largest, 0, False)
+            acl_topk = getattr(_owner.jt.core, "_acl_eager_topk", None)
+            fast = (
+                acl_topk(input, int(k), axis, bool(largest), bool(sorted))
+                if (acl_topk is not None
+                    and isinstance(k, int) and not isinstance(k, bool)
+                    and getattr(_select_topk_kernel, "__module__", None) == "jittor.ops.sorting"
+                    and getattr(_select_topk_kernel, "__name__", None) == "_select_topk_kernel"
+                    and _try_backend_order is _ORIG_TRY_BACKEND_ORDER
+                    and _dispatch.select_kernel is _ORIG_SELECT_KERNEL
+                    and _dispatch.dispatch_context is _ORIG_DISPATCH_CONTEXT
+                    and _dispatch.dispatch_context._backend_of is _ORIG_BACKEND_OF)
+                else None
+            )
+            if fast is None:
+                fast = _try_backend_order(_owner.jt, input, axis, k, largest, 0, False)
             if fast is not None:
                 res = _owner._TopK(fast[0], fast[1])
             else:

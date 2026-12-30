@@ -43,7 +43,9 @@ def _sdpa_flash_stats():
 
 _SDPA_SERVICE_CACHE = [None, None]
 _IS_PURE_CUDA_BUILD = (not jt.compiler.has_rocm) and (not jt.compiler.has_acl)
+_IS_ACL_BUILD = bool(getattr(jt.compiler, "has_acl", False))
 _NATIVE_DISPATCH_CONTEXT = _dispatch_module._NATIVE_DISPATCH_CONTEXT
+_NATIVE_SELECT_KERNEL = _dispatch_module.select_kernel
 _NANO_STRING_TYPE = type(jt.core.NanoString("float32"))
 _DTYPE_STR_CACHE = {}
 _ARCH_CACHE = [None, (False, False)]
@@ -1034,6 +1036,38 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
         _autocast_dtype_fn = _ac_fn
         _autocast_state_ref = ac_st
     decode_attempted = False
+    if (not kw and attn_mask is None and not dropout_p
+            and _IS_ACL_BUILD and not ac_st.order):
+        acl_sdpa = getattr(jt.core, "_acl_eager_sdpa", None)
+        if acl_sdpa is not None:
+            flags = jt.flags
+            if (flags.use_cuda and flags.no_grad and not flags.amp_reg
+                    and _dispatch_module.dispatch_context is _NATIVE_DISPATCH_CONTEXT
+                    and _dispatch_module.select_kernel is _NATIVE_SELECT_KERNEL
+                    and _REGISTRY_HOOKS.dispatch_context is _NATIVE_DISPATCH_CONTEXT
+                    and _backend_hooks is _REGISTRY_HOOKS
+                    and _backend_hooks.__dict__.get("acl_scaled_dot_product_attention") is None
+                    and (scale is None or type(scale) in (int, float))):
+                cuda = _get_cuda_backends()
+                if (cuda.flash_sdp_enabled is _DEF_FLASH_SDP
+                        and cuda.mem_efficient_sdp_enabled is _DEF_MEM_EFF_SDP
+                        and cuda.math_sdp_enabled is _DEF_MATH_SDP
+                        and cuda.cudnn_sdp_enabled is _DEF_CUDNN_SDP
+                        and _SDP_BACKEND_FLAGS["flash"]
+                        and _SDP_BACKEND_FLAGS["mem_efficient"]
+                        and _SDP_BACKEND_FLAGS["math"]
+                        and _SDP_BACKEND_FLAGS["cudnn"]):
+                    _Var = jt.Var
+                    if (isinstance(query, _Var) and isinstance(key, _Var) and isinstance(value, _Var)
+                            and len(query.shape) == 4 and len(key.shape) == 4 and len(value.shape) == 4
+                            and (enable_gqa or (query.shape[1] == key.shape[1] == value.shape[1]))):
+                        head_dim = int(query.shape[-1])
+                        if 16 <= head_dim <= 256 and (head_dim % 16) == 0:
+                            scale_f = float(scale) if scale is not None else (head_dim ** -0.5)
+                            acl_out = acl_sdpa(query, key, value, scale_f, bool(is_causal))
+                            if acl_out is not None:
+                                _sdpa_flash_hit("acl_flash_attention_score_v1")
+                                return acl_out
     if (not kw and attn_mask is None and not dropout_p
             and _IS_PURE_CUDA_BUILD and not ac_st.order):
         flags = jt.flags
