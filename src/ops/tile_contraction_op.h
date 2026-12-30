@@ -12,11 +12,12 @@ struct TileContractionOp : Op {
     enum Mode { Dense, Packed, WeightGrad, ColumnSum, PackedSum };
     enum Activation { Identity, Relu, Gelu, Silu };
     Var *a, *b, *offsets, *bias;
-    Var *residual, *upstream, *y;
+    Var *residual, *upstream, *y, *saved;
     int mode, act;
     bool ta, tb;
     int64 groups, m, n, k;
 
+    // @attrs(multiple_outputs)
     TileContractionOp(vector<Var*>&& tensors, int mode, bool ta, bool tb,
                       int act, bool has_bias, bool has_residual, bool backward=false);
     const char* name() const override { return "tile_contraction"; }
