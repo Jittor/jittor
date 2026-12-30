@@ -36,10 +36,10 @@ namespace jittor
         }
     };
 
+    bool acl_dense_double_equal(const Var *x, const Var *y, const Var *z);
+
     AclRunnerScratch *acl_scratch_acquire();
     void acl_scratch_release(AclRunnerScratch *scratch) noexcept;
-
-    bool acl_dense_double_equal(const Var *x, const Var *y, const Var *z);
 
     class BaseOpRunner
     {
