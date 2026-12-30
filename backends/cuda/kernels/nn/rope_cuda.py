@@ -369,11 +369,19 @@ def _neox_rope_concat(prefix, rotated):
                    cuda_header=header, cuda_src=launch, backend="cuda")
 
 
+_NEOX_FP32 = r"""
+    __device__ static __forceinline__ float neox_component(float x, float c, float rotated, float s) {
+        // Eager RoPE rounds both products before adding, even on FMA-capable GPUs.
+        return __fadd_rn(__fmul_rn(x, c), __fmul_rn(rotated, s));
+    }
+"""
+
+
 @lru_cache(maxsize=128)
 def _neox_concat_source(shape, prefix_count, prefix_strides, x_strides, offsets, factors):
     _, heads, length, width = shape
     half = width // 2
-    header = f"""
+    header = _NEOX_FP32 + f"""
     __global__ static void neox_rope_concat(const float* prefix, const float* x,
             const float* cos, const float* sin, float* out, int64_t count) {{
         const int64_t stride = int64_t(blockDim.x) * gridDim.x;
@@ -397,8 +405,8 @@ def _neox_concat_source(shape, prefix_count, prefix_strides, x_strides, offsets,
                     + head * {int(factors[1] > 1)} * {factors[2]}LL
                     + token * {int(factors[2] > 1)}) * {width} + j;
                 float lo = src[0], hi = src[{half}];
-                dst[0] = lo * cos[factor] + (-hi) * sin[factor];
-                dst[{half}] = hi * cos[factor + {half}] + lo * sin[factor + {half}];
+                dst[0] = neox_component(lo, cos[factor], -hi, sin[factor]);
+                dst[{half}] = neox_component(hi, cos[factor + {half}], lo, sin[factor + {half}]);
             }}
         }}
     }}
@@ -418,7 +426,7 @@ def _neox_rope_source(d, float32, seq_major, c0_gt1, c1_gt1, c2_gt1):
     vec4 = int(float32 and half % 4 == 0)
     half_vec2 = max(1, half // 8)
     half_vec4 = max(1, half // 4)
-    return r"""
+    return _NEOX_FP32 + r"""
     __global__ static void neox_rope_vec2(
             const in0_type* __restrict__ x,
             const in1_type* __restrict__ cos_p,
@@ -513,15 +521,15 @@ def _neox_rope_source(d, float32, seq_major, c0_gt1, c1_gt1, c2_gt1):
                 float4 s1v = s4[cs_row * kFullVec + v];
                 float4 s2v = s4[cs_row * kFullVec + kHalfVec + v];
                 y4[row * kFullVec + v] = make_float4(
-                    x1.x * c1v.x + (-x2.x) * s1v.x,
-                    x1.y * c1v.y + (-x2.y) * s1v.y,
-                    x1.z * c1v.z + (-x2.z) * s1v.z,
-                    x1.w * c1v.w + (-x2.w) * s1v.w);
+                    neox_component(x1.x, c1v.x, -x2.x, s1v.x),
+                    neox_component(x1.y, c1v.y, -x2.y, s1v.y),
+                    neox_component(x1.z, c1v.z, -x2.z, s1v.z),
+                    neox_component(x1.w, c1v.w, -x2.w, s1v.w));
                 y4[row * kFullVec + kHalfVec + v] = make_float4(
-                    x2.x * c2v.x + x1.x * s2v.x,
-                    x2.y * c2v.y + x1.y * s2v.y,
-                    x2.z * c2v.z + x1.z * s2v.z,
-                    x2.w * c2v.w + x1.w * s2v.w);
+                    neox_component(x2.x, c2v.x, x1.x, s2v.x),
+                    neox_component(x2.y, c2v.y, x1.y, s2v.y),
+                    neox_component(x2.z, c2v.z, x1.z, s2v.z),
+                    neox_component(x2.w, c2v.w, x1.w, s2v.w));
             }
         }
     }
@@ -562,8 +570,8 @@ def _neox_rope_source(d, float32, seq_major, c0_gt1, c1_gt1, c2_gt1):
                 out0_type p2b = out0_type(a1 * s2v);
                 y[row * kD + kHalf + j] = out0_type(static_cast<float>(p2a) + static_cast<float>(p2b));
             } else {
-                y[row * kD + j] = out0_type(a1 * c1v + (-a2) * s1v);
-                y[row * kD + kHalf + j] = out0_type(a2 * c2v + a1 * s2v);
+                y[row * kD + j] = out0_type(neox_component(a1, c1v, -a2, s1v));
+                y[row * kD + kHalf + j] = out0_type(neox_component(a2, c2v, a1, s2v));
             }
         }
     }

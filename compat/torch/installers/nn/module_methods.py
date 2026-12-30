@@ -148,46 +148,16 @@ def _prefer_forward(cls):
     return result
 
 
-_ACL_WEIGHTLESS_RMS_UNITS = {}
-
-
 def _acl_weightless_rms_norm(value, epsilon):
-    import math as _math
-    from numbers import Real as _Real
-    if not (
-        getattr(jt.compiler, "has_acl", 0)
-        and getattr(jt.flags, "use_acl", 0)
-        and jt.flags.use_cuda
-        and isinstance(value, jt.Var)
-        and value.ndim >= 1
-        and isinstance(epsilon, _Real)
-        and not isinstance(epsilon, bool)
-        and _math.isfinite(float(epsilon))
-        and float(epsilon) > 0.0
-    ):
+    from numbers import Real
+    if not (jt.compiler.has_acl and jt.flags.use_cuda and isinstance(value, jt.Var)
+            and isinstance(epsilon, Real) and not isinstance(epsilon, bool)):
         return None
-    dtype_name = _jittor_dtype_name(value.dtype)
-    if dtype_name not in ("float16", "bfloat16", "float32"):
+    from jittor._runtime.dispatch import dispatch_context
+    from .extra_api import _dispatch_weightless_rms_norm
+    if dispatch_context(value).backend != "acl":
         return None
-    width = int(value.shape[-1])
-    if width <= 0:
-        return None
-    from jittor._core.var import device_scope_like
-    from jittor._runtime.dispatch import dispatch_context, try_dispatch
-    if dispatch_context((value,)).backend != "acl":
-        return None
-    dev_id = getattr(value, "device_id", -1)
-    if dev_id < 0:
-        dev_id = int(jt.core.current_device())
-    key = (dev_id, width, dtype_name)
-    unit = _ACL_WEIGHTLESS_RMS_UNITS.get(key)
-    if unit is None:
-        with device_scope_like(value, prefer_reference=True):
-            unit = jt.ones((width,), dtype=dtype_name)
-            unit.stop_grad()
-        _ACL_WEIGHTLESS_RMS_UNITS[key] = unit
-    op_name = "nn.rms_norm.inference" if jt.flags.no_grad else "nn.rms_norm.training"
-    return try_dispatch(op_name, value, unit, float(epsilon))
+    return _dispatch_weightless_rms_norm(value, epsilon)
 
 
 def _acl_bfloat16_rms_norm(value, weight, epsilon):
@@ -195,10 +165,12 @@ def _acl_bfloat16_rms_norm(value, weight, epsilon):
     if not (
         jt.compiler.has_acl
         and jt.flags.use_cuda
-        and jt.flags.use_acl
         and _jittor_dtype_name(value.dtype) == "bfloat16"
         and _jittor_dtype_name(weight.dtype) == "bfloat16"
     ):
+        return None
+    from jittor._runtime.dispatch import dispatch_context
+    if dispatch_context(value, weight).backend != "acl":
         return None
     backend = (
         (_backend_hooks.rms_norm_cuda or _rms_norm_cuda)

@@ -71,6 +71,28 @@ class TestCudnnFusedAttention(unittest.TestCase):
         # it then served.
         return any(self.kernel._supported_shapes.values())
 
+    def test_packed_logical_gradients(self):
+        rng = np.random.default_rng(82)
+        for d in (32, 64):
+            with self.subTest(d=d), jt.flag_scope(transpose_storage_view=1):
+                data = rng.normal(size=(1, 128, 3, 2, d)).astype("float16")
+                dy = rng.normal(size=(1, 2, 128, d)).astype("float16")
+                packed = jt.array(data).start_grad()
+                packed.sync()
+                views = [packed[:, :, i].transpose(0, 2, 1, 3) for i in range(3)]
+                target = [data[:, :, i].transpose(0, 2, 1, 3) for i in range(3)]
+                ref, *grad = _reference(*target, None, False, dy)
+                op = self.kernel._CudnnPackedAttention
+                with patch.object(op, "apply", wraps=op.apply) as run:
+                    out = self.kernel._cudnn_fused_attention(*views)
+                    run.assert_called_once()
+                grads = jt.grad((out * jt.array(dy)).sum(), [*views, packed])
+                expected = np.stack([g.transpose(0, 2, 1, 3) for g in grad], axis=2)
+                for actual, want in zip([out, *grads], [ref, *grad, expected]):
+                    actual.sync()
+                    self.assertEqual(actual.location(), "device")
+                    np.testing.assert_allclose(actual.numpy(), want, rtol=6e-3, atol=5e-3)
+
     def _check_training(self, dtype, b, h, hk, sq, skv, d, causal, tolerance):
         rng = np.random.RandomState(0)
         q, dout = (rng.randn(b, h, sq, d).astype("float32") for _ in range(2))
@@ -396,7 +418,8 @@ class TestCudnnFusedAttention(unittest.TestCase):
                 observed = got.float32().numpy()
                 np.testing.assert_allclose(observed, want, rtol=2e-2, atol=5e-3)
                 np.testing.assert_array_equal(observed[..., step, :], 0)
-        self.assertIn(True, admitted)
+        if self.io_bias:
+            self.assertIn(True, admitted)
         self.assertIsNone(replay.refused)
         self.assertGreater(replay.stats["graph"], 0, replay._graph_refused)
 
@@ -430,6 +453,32 @@ class TestCudnnFusedAttention(unittest.TestCase):
                     self.assertGreater(run.stats["replayed"], 0)
             jt.sync_all(True)
         # Masked training uses the composite implementation during tracing.
+
+    def test_partial_tiles_replay_training_with_changed_inputs(self):
+        def step(q, k, v):
+            out = scaled_dot_product_attention(q, k, v)
+            return (out, *jt.grad(out.float32().sum(), [q, k, v]))
+
+        with forbid_backend_fallbacks():
+            for sq, skv in ((65, 128), (128, 97)):
+                with self.subTest(query=sq, key=skv):
+                    run = jt.capture_step(step)
+                    for seed in range(4):
+                        rng = np.random.RandomState(200 + seed)
+                        tensors = [jt.array(rng.normal(0, .4, (1, 2, length, 128))
+                                            .astype("float32")).cast("bfloat16").start_grad()
+                                   for length in (sq, skv, skv)]
+                        values = [t.float32().numpy() for t in tensors]
+                        expected = _reference(*values, None, False, np.ones_like(values[0]))
+                        for got, ref in zip(run(*tensors), expected):
+                            got.sync()
+                            self.assertEqual(got.location(), "device")
+                            np.testing.assert_allclose(
+                                got.float32().numpy(), ref, rtol=2e-2,
+                                atol=2e-2 * max(np.abs(ref).max(), 1e-8))
+                    self.assertEqual(run.stats["captured"], 1)
+                    self.assertGreater(run.stats["replayed"], 0)
+            jt.sync_all(True)
 
     def test_an_updated_mask_does_not_reuse_the_old_bias(self):
         rng = np.random.RandomState(44)

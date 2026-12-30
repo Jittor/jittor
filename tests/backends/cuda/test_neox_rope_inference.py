@@ -78,6 +78,26 @@ class TestNeoxRopeInference(unittest.TestCase):
                 for seq_major in (False, True):
                     self._check((2, 8, 33, d), (1, 1, 33, d), dtype, seq_major=seq_major)
 
+    def test_fp32_rounds_both_products_before_adding(self):
+        # Widths cover float4 and scalar tails. The concatenation path reads
+        # the pre-rotation operands directly and must give the same answer.
+        with jt.flag_scope(keep_graph=2), jt.no_grad():
+            for width in (64, 132):
+                with self.subTest(width=width):
+                    x = self.rs.randn(2, 4, 3, width).astype(np.float32)
+                    c, s = self.rs.randn(2, 1, 1, 3, width).astype(np.float32)
+                    prefix = self.rs.randn(2, 4, 1, width).astype(np.float32)
+                    inputs = [jt.array(v) for v in (x, c, s, prefix)]
+                    jt.sync(inputs, True)
+                    rotated = try_dispatch("nn.neox_rope.inference", *inputs[:3])
+                    self.assertIsNotNone(rotated)
+                    merged = try_dispatch("nn.neox_rope_concat.inference", inputs[3], rotated)
+                    self.assertIsNotNone(merged)
+                    jt.sync([merged, rotated], True)
+                    ref = _reference_neox_rope(x, c, s, "float32")
+                    np.testing.assert_array_equal(rotated.numpy(), ref)
+                    np.testing.assert_array_equal(merged.numpy(), np.concatenate([prefix, ref], axis=2))
+
     def test_batched_cos_sin(self):
         for dtype in ("float32", "bfloat16"):
             self._check((2, 4, 17, 64), (2, 1, 17, 64), dtype, seq_major=True)
