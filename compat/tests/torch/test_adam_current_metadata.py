@@ -345,3 +345,21 @@ def test_adam_scan_keeps_private_counters_on_the_native_path():
     with torch.inference_mode():
         counter = opt.state[p]["step"]
     assert counter.is_inference() and scan(targets, steps, adam._AdamStep)
+
+
+def test_adamw_rejects_before_moving_unplaced_moments():
+    import jittor as jt
+
+    p, q = [torch.nn.Parameter(torch.ones(4, device="cpu")) for _ in range(2)]
+    opt = torch.optim.AdamW([{"params": [p]}, {"params": [q]}])
+    p.grad, q.grad = torch.ones_like(p), torch.ones_like(q)
+    # An implicit native buffer needs alignment even on the same physical CPU.
+    moment = jt.zeros(4).stop_grad()
+    opt.state[p]["exp_avg"] = moment
+    with torch.inference_mode():
+        opt.state[q]["step"] = torch.tensor(2., device="cpu")
+    assert moment.placement_backend != p.placement_backend
+    before = moment._saved_storage_version()
+    with pytest.raises(RuntimeError, match="Inplace update to inference tensor"):
+        opt.step()
+    assert moment._saved_storage_version() == before

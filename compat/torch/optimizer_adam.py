@@ -6,7 +6,7 @@ and an import at module level here would put both on an import-time cycle.
 from contextlib import nullcontext
 from functools import partial
 import jittor as jt
-from types import GetSetDescriptorType
+from types import GetSetDescriptorType, MethodType
 from jittor.optim.algorithms.adam import adam_update, _cuda_adam_updates, _supports_cuda_adam
 from jittor.optim.base import _effective_device, _update_preserve_dtype
 from jittor._runtime import dispatch as _dispatch
@@ -24,6 +24,7 @@ _ORIG_GRAD_FGET_CODE = _tensor_object_state._GRAD_PUBLICATION_PROTOCOL[2]
 _ORIG_GRAD_FGET_CLOSURE = _tensor_object_state._GRAD_PUBLICATION_PROTOCOL[3]
 _ORIG_GRAD_FSET_CODE = _tensor_object_state._GRAD_PUBLICATION_PROTOCOL[4]
 _ORIG_GET_STATE = _tensor_object_state._GRAD_PUBLICATION_PROTOCOL[6]
+_ORIG_PRE_STEP = jt.optim.Optimizer.pre_step
 _ORIG_OPTIMIZER_UPDATE = _optimizer_update
 _ORIG_OPTIMIZER_UPDATE_MANY = _optimizer_update_many
 def _grad_slot_protocol_intact(frontend, *, check_grad_setter=False):
@@ -358,7 +359,7 @@ def _get_step_capture():
         _CACHED_STEP_CAPTURE = _mod
     return _CACHED_STEP_CAPTURE
 
-def _check_adam_inference_writes(groups):
+def _check_adam_inference_writes(groups, *, live_grads=False):
     """Check all active destinations before advancing any group or step."""
     for group in groups:
         targets = group["params"], group["m"], group["values"]
@@ -368,16 +369,20 @@ def _check_adam_inference_writes(groups):
         steps = steps or ()
         # Only tagged destinations or noncanonical metadata need Python.
         # Gradients are read-only and inactive rows have no writes.
-        for i, (p, m, v, g) in enumerate(zip(*targets, group.get("grads") or ())):
-            if g is None:
-                continue
+        grads = group.get("grads") or ()
+        for i, (p, m, v) in enumerate(zip(*targets)):
             step = steps[i] if i < len(steps) else None
             counter = step.counter if isinstance(step, _AdamStep) else step
             for target in (p, m, v, counter):
-                if (isinstance(target, jt.Var) and jt.core.Var._is_inference(target)
-                        and p.requires_grad and isinstance(g, jt.Var) and g.shape == p.shape):
-                    jt.flags.node_order = 0
+                if not isinstance(target, jt.Var) or not jt.core.Var._is_inference(target):
+                    continue
+                g = (getattr(p, "_torch_grad", None) if live_grads else
+                     grads[i] if i < len(grads) else None)
+                if isinstance(g, jt.Var) and p.requires_grad and g.shape == p.shape:
+                    if not live_grads:
+                        jt.flags.node_order = 0
                     jt.core.Var._check_inplace_autograd(target)
+                break
 
 
 def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay):
@@ -419,7 +424,14 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
             return native_fsdp_loss if native_fsdp_loss is not None else loss
         _fsdp2_step.clear_fsdp_optimizer_grads(self)
     pre_step_loss = None if closure is not None and _api._optimizer_has_ready_grads(self) else loss
-    self.pre_step(pre_step_loss, retain_graph)
+    # Native pre_step can move state in place, changing its storage identity.
+    # Without a backward or custom hook the live grad already decides eligibility.
+    pre_step = self.pre_step
+    check_before_move = (pre_step_loss is None and closure is None and _fsdp2_step is None
+                         and type(pre_step) is MethodType and pre_step.__func__ is _ORIG_PRE_STEP)
+    if check_before_move:
+        _check_adam_inference_writes(self.param_groups, live_grads=True)
+    pre_step(pre_step_loss, retain_graph)
     if loss is None or closure is not None:
         # ZeRO-3 sets a flat parameter's grad before temporarily rebinding its
         # optimizer group. The tensor owns the current grad; an old group slot
@@ -458,7 +470,8 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
             object.__setattr__(
                 self, "_torch_backward_advanced_n_step", False)
         return native_fsdp_loss if native_fsdp_loss is not None else loss
-    _check_adam_inference_writes(self.param_groups)
+    if not check_before_move:
+        _check_adam_inference_writes(self.param_groups)
     step_capture = _get_step_capture()
     if not getattr(self, "_torch_backward_advanced_n_step", False):
         self.n_step = int(getattr(self, "n_step", 0)) + 1
