@@ -137,6 +137,14 @@ static inline cudnnDataType_t cudnn_dtype(NanoString dtype) {
 // accumulate precision going forward and another coming back, and neither was
 // written down anywhere.
 
+template<class Tensor>
+static inline bool cudnn_conv_has_fp16_or_bf16(Tensor* x, Tensor* y, Tensor* w) {
+    return x->dtype() == ns_float16
+        || y->dtype() == ns_float16 || w->dtype() == ns_float16
+        || x->dtype() == ns_bfloat16
+        || y->dtype() == ns_bfloat16 || w->dtype() == ns_bfloat16;
+}
+
 /** Accumulate type for the convolution descriptor.
 
     Reduced-precision operands accumulate in float32 -- the same rule the
@@ -148,6 +156,12 @@ static inline cudnnDataType_t cudnn_conv_compute_type(
 }
 
 #ifndef IS_ROCM
+template<class Tensor>
+static inline bool cudnn_conv_all_fp32(Tensor* x, Tensor* y, Tensor* w) {
+    return x->dtype() == ns_float32
+        && y->dtype() == ns_float32 && w->dtype() == ns_float32;
+}
+
 /** Math mode for the convolution descriptor.
 
     float32 operands follow `float32_cudnn_precision` (see
