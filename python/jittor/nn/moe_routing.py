@@ -226,6 +226,8 @@ def _route_weights_differentiable(
             else None
         )
         is_fin = jt.isfinite(x64)
+        is_neg_inf = (~is_fin) & (x64 < 0.0)
+        is_pos_inf = (~is_fin) & (x64 > 0.0)
         zeros = jt.zeros_like(x64)
         safe_x = jt.where(is_fin, x64, zeros)
         active = (
@@ -239,7 +241,15 @@ def _route_weights_differentiable(
             act_sel = jt.gather(active.int32(), 1, idx_jt) > 0
             if valid_jt is not None:
                 act_sel = act_sel & valid_jt
-            has_act = act_sel.any(dim=-1, keepdims=True)
+            if scoring == "sigmoid":
+                pos_inf_sel = jt.gather(is_pos_inf.int32(), 1, idx_jt) > 0
+                if valid_jt is not None:
+                    pos_inf_sel = pos_inf_sel & valid_jt
+                inc_sel = act_sel | pos_inf_sel
+            else:
+                pos_inf_sel = None
+                inc_sel = act_sel
+            has_act = inc_sel.any(dim=-1, keepdims=True)
             if scoring == "softmax":
                 u_sel = x_sel
             elif scoring == "sigmoid":
@@ -247,6 +257,8 @@ def _route_weights_differentiable(
                 xp = jt.where(pos, x_sel, jt.zeros_like(x_sel))
                 ax = jt.where(pos, x_sel, -x_sel)
                 u_sel = (x_sel - xp) - jt.log(1.0 + jt.exp(-ax))
+                # Saturated +Inf sigmoid entries have score 1.0 -> log(1.0) = 0.0 (constant).
+                u_sel = jt.where(pos_inf_sel, jt.zeros_like(u_sel), u_sel)
             else:  # sqrt_softplus: log(sqrt(softplus(x))) = 0.5 * log(softplus(x))
                 low = x_sel < -30.0
                 mx = jt.where(low, jt.zeros_like(x_sel), x_sel)
@@ -255,20 +267,32 @@ def _route_weights_differentiable(
                 ma = jt.where(mp, mx, -mx)
                 sp = mxp + jt.log(1.0 + jt.exp(-ma))
                 u_sel = jt.where(low, 0.5 * x_sel, 0.5 * jt.log(sp))
-            u_max = jt.where(act_sel, u_sel, jt.full_like(u_sel, -1e300)).max(
+            u_max = jt.where(inc_sel, u_sel, jt.full_like(u_sel, -1e300)).max(
                 dim=-1, keepdims=True
             ).stop_grad()
-            u_shift = jt.where(act_sel & has_act, u_sel - u_max, jt.zeros_like(u_sel))
-            ex = jt.where(act_sel & has_act, jt.exp(u_shift), jt.zeros_like(u_sel))
+            u_shift = jt.where(inc_sel & has_act, u_sel - u_max, jt.zeros_like(u_sel))
+            ex = jt.where(inc_sel & has_act, jt.exp(u_shift), jt.zeros_like(u_sel))
             esum = ex.sum(dim=-1, keepdims=True)
             safe_sum = jt.where(has_act & (esum > 0.0), esum, jt.ones_like(esum))
             w_diff = jt.where(has_act & (esum > 0.0), ex / safe_sum, jt.zeros_like(ex))
         else:
             if scoring == "softmax":
-                row_ok = is_fin.all(dim=-1, keepdims=True)
-                row_max = safe_x.max(dim=-1, keepdims=True).stop_grad()
-                ex = jt.exp(safe_x - row_max)
-                scores = jt.where(row_ok, ex / ex.sum(dim=-1, keepdims=True), zeros)
+                # Valid softmax rows may contain -Inf masks, but no NaN/+Inf and at least one finite entry.
+                row_ok = (is_fin | is_neg_inf).all(dim=-1, keepdims=True) & is_fin.any(
+                    dim=-1, keepdims=True
+                )
+                row_max = jt.where(
+                    is_fin, safe_x, jt.full_like(safe_x, -1e300)
+                ).max(dim=-1, keepdims=True).stop_grad()
+                valid_entry = is_fin & row_ok
+                ex = jt.where(
+                    valid_entry,
+                    jt.exp(jt.where(valid_entry, safe_x - row_max, zeros)),
+                    zeros,
+                )
+                esum = ex.sum(dim=-1, keepdims=True)
+                safe_esum = jt.where(row_ok & (esum > 0.0), esum, jt.ones_like(esum))
+                scores = jt.where(row_ok & (esum > 0.0), ex / safe_esum, zeros)
             elif scoring in ("sigmoid", "grouped_sigmoid"):
                 pos = safe_x >= 0.0
                 x_pos = jt.where(pos, safe_x, zeros)
@@ -291,14 +315,24 @@ def _route_weights_differentiable(
                 raise ValueError("Unsupported scoring mode: %r" % (scoring,))
 
             scores = jt.where(active, scores, zeros)
+            if scoring in ("sigmoid", "grouped_sigmoid"):
+                # Saturated +Inf sigmoid entries contribute constant 1.0 to normalization denominators.
+                scores = jt.where(is_pos_inf, jt.ones_like(scores), scores)
             gathered = jt.gather(scores, 1, idx_jt)
             if valid_jt is not None:
                 gathered = jt.where(valid_jt, gathered, jt.zeros_like(gathered))
             if renormalize:
                 denom = gathered.sum(dim=-1, keepdims=True) + float(eps)
-                use_norm = denom > 0.0
-                safe_denom = jt.where(use_norm, denom, jt.ones_like(denom))
-                w_diff = jt.where(use_norm, gathered / safe_denom, jt.zeros_like(gathered))
+                if float(eps) > 0.0:
+                    # Grouped routing always divides by (sum + eps), including negative sums.
+                    use_norm = jt.isfinite(denom) & (denom != 0.0)
+                    safe_denom = jt.where(use_norm, denom, jt.ones_like(denom))
+                    w_diff = jt.where(use_norm, gathered / safe_denom, jt.zeros_like(gathered))
+                else:
+                    # Hash identity routing falls back to unnormalized weights when sum <= 0.
+                    use_norm = denom > 0.0
+                    safe_denom = jt.where(use_norm, denom, jt.ones_like(denom))
+                    w_diff = jt.where(use_norm, gathered / safe_denom, gathered)
             else:
                 w_diff = gathered
 
@@ -369,6 +403,12 @@ def moe_topk(
         ``source_indices[row, rank] = rank * rows + row``.
     index_dtype : str, default "int32"
         Output dtype for ``topk_indices`` (``"int32"`` or ``"int64"``).
+
+    Notes
+    -----
+    The native CUDA inference kernel supports ``k <= 32``. Calls with
+    ``k > 32`` or requiring autograd fall back to the portable path, which
+    synchronizes to host and is not CUDA-graph-capturable.
     """
     jt = _jt()
     _check_var(logits, "logits", jt)
@@ -527,6 +567,11 @@ def moe_grouped_topk(
     re-applying softmax. When ``scoring="sigmoid"``, ``0.5 * tanh(0.5 * x) + 0.5``
     is applied in float32. Returns ``(topk_weights [rows, k] float32,
     topk_indices [rows, k] int32)``.
+
+    The native CUDA inference kernel supports ``k <= 32`` and
+    ``num_groups <= 256``. Calls exceeding those limits or requiring autograd
+    fall back to the portable path, which synchronizes to host and is not
+    CUDA-graph-capturable.
     """
     jt = _jt()
     _check_var(scores, "scores", jt)

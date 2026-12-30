@@ -963,5 +963,155 @@ class TestMoERoutingOps(unittest.TestCase):
             self.assertEqual(int(i_sm.numpy()[0, 0]), 1)
 
 
+    def test_nonpositive_renorm_masked_softmax_and_saturated_sigmoid_grads(self):
+        """P1-1, P1-2, P1-3: finite-difference verified autograd regressions."""
+        with jt.flag_scope(use_cuda=0):
+            # P1-1a: moe_hash_route identity renormalized with nonpositive sum [-2, -1]
+            x_h = jt.array(np.array([[-2.0, -1.0]], dtype=np.float32), dtype="float32")
+            x_h.requires_grad = True
+            w_h, _ = jt.nn.moe_hash_route(
+                x_h,
+                jt.array([0], dtype="int32"),
+                jt.array([[0, 1]], dtype="int32"),
+                scoring="identity",
+                renormalize=True,
+            )
+            np.testing.assert_allclose(w_h.numpy(), np.array([[-2.0, -1.0]], dtype=np.float32), rtol=1e-6, atol=1e-6)
+            g_h = jt.grad(w_h[0, 0], x_h).numpy()
+            np.testing.assert_allclose(g_h, np.array([[1.0, 0.0]], dtype=np.float32), rtol=1e-5, atol=1e-6)
+
+            # P1-1b: moe_grouped_topk probability renormalized with negative sum [-1, -2]
+            x_g = jt.array(np.array([[-1.0, -2.0]], dtype=np.float32), dtype="float32")
+            x_g.requires_grad = True
+            w_g, idx_g = jt.nn.moe_grouped_topk(
+                x_g, 2, scoring="probability", renormalize=True,
+            )
+            np.testing.assert_array_equal(idx_g.numpy(), np.array([[0, 1]], dtype=np.int32))
+            np.testing.assert_allclose(w_g.numpy(), np.array([[1.0 / 3.0, 2.0 / 3.0]], dtype=np.float32), rtol=1e-5, atol=1e-6)
+            g_g = jt.grad(w_g[0, 0], x_g).numpy()
+            np.testing.assert_allclose(g_g, np.array([[-2.0 / 9.0, 1.0 / 9.0]], dtype=np.float32), rtol=1e-5, atol=1e-6)
+
+            # P1-2: softmax with -Inf mask preserves finite expert gradients; +Inf/NaN/all -Inf stay zero
+            x_sm = jt.array(np.array([[1.0, 0.0, -np.inf]], dtype=np.float32), dtype="float32")
+            x_sm.requires_grad = True
+            w_sm, idx_sm = jt.nn.moe_topk(x_sm, 1, scoring="softmax", renormalize=False)
+            np.testing.assert_array_equal(idx_sm.numpy(), np.array([[0]], dtype=np.int32))
+            p0 = 1.0 / (1.0 + np.exp(-1.0))
+            expected_g = p0 * (1.0 - p0)
+            g_sm = jt.grad(w_sm[0, 0], x_sm).numpy()
+            np.testing.assert_allclose(g_sm, np.array([[expected_g, -expected_g, 0.0]], dtype=np.float32), rtol=1e-5, atol=1e-6)
+
+            # All-negative finite logits + -Inf mask (row_max must ignore -Inf, not clamp to 0)
+            x_sm_neg = jt.array(np.array([[-5.0, -6.0, -np.inf]], dtype=np.float32), dtype="float32")
+            x_sm_neg.requires_grad = True
+            w_sm_neg, _ = jt.nn.moe_topk(x_sm_neg, 1, scoring="softmax", renormalize=False)
+            g_sm_neg = jt.grad(w_sm_neg[0, 0], x_sm_neg).numpy()
+            np.testing.assert_allclose(g_sm_neg, np.array([[expected_g, -expected_g, 0.0]], dtype=np.float32), rtol=1e-5, atol=1e-6)
+
+            for bad_row in (
+                [1.0, 0.0, np.inf],
+                [1.0, 0.0, np.nan],
+                [-np.inf, -np.inf, -np.inf],
+            ):
+                x_bad = jt.array(np.array([bad_row], dtype=np.float32), dtype="float32")
+                x_bad.requires_grad = True
+                w_bad, _ = jt.nn.moe_topk(x_bad, 1, scoring="softmax", renormalize=False)
+                g_bad = jt.grad(w_bad.sum(), x_bad).numpy()
+                np.testing.assert_array_equal(g_bad, np.zeros((1, 3), dtype=np.float32))
+
+            # P1-3: renormalized sigmoid with [+Inf, 0.0] keeps saturated 1.0 in denominator -> dw0/dx1 = -1/9, dw1/dx1 = +1/9
+            for fn_name in ("moe_topk", "moe_grouped_topk", "moe_hash_route"):
+                x_inf = jt.array(np.array([[np.inf, 0.0]], dtype=np.float32), dtype="float32")
+                x_inf.requires_grad = True
+                if fn_name == "moe_topk":
+                    w_inf, idx_inf = jt.nn.moe_topk(x_inf, 2, scoring="sigmoid", renormalize=True)
+                elif fn_name == "moe_grouped_topk":
+                    w_inf, idx_inf = jt.nn.moe_grouped_topk(x_inf, 2, scoring="sigmoid", renormalize=True)
+                else:
+                    w_inf, idx_inf = jt.nn.moe_hash_route(
+                        x_inf,
+                        jt.array([0], dtype="int32"),
+                        jt.array([[0, 1]], dtype="int32"),
+                        scoring="sigmoid",
+                        renormalize=True,
+                    )
+                np.testing.assert_allclose(w_inf.numpy(), np.array([[2.0 / 3.0, 1.0 / 3.0]], dtype=np.float32), rtol=1e-5, atol=1e-6)
+                g0 = jt.grad(w_inf[0, 0], x_inf).numpy()
+                g1 = jt.grad(w_inf[0, 1], x_inf).numpy()
+                np.testing.assert_allclose(g0, np.array([[0.0, -1.0 / 9.0]], dtype=np.float32), rtol=1e-5, atol=1e-6, err_msg=fn_name)
+                np.testing.assert_allclose(g1, np.array([[0.0, 1.0 / 9.0]], dtype=np.float32), rtol=1e-5, atol=1e-6, err_msg=fn_name)
+
+    @unittest.skipUnless(jt.has_cuda, "requires CUDA")
+    def test_cuda_limit_boundaries_and_fallback_parity(self):
+        """P2-4: Verify CUDA dispatch at k=32 / num_groups=256 and clean portable fallback at k=33 / num_groups=257."""
+        import importlib
+        moe_mod = importlib.import_module("jittor.nn.moe_routing")
+        cuda_mod = importlib.import_module("jittor.backends.cuda.kernels.nn.moe_routing_cuda")
+        orig_topk = cuda_mod._moe_topk_cuda
+        orig_grp = cuda_mod._moe_grouped_topk_cuda
+        calls = []
+
+        def spy_topk(*args, **kwargs):
+            res = orig_topk(*args, **kwargs)
+            calls.append(("topk", kwargs.get("k", args[1] if len(args) > 1 else None), res is not None))
+            return res
+
+        def spy_grp(*args, **kwargs):
+            res = orig_grp(*args, **kwargs)
+            calls.append(("grouped", kwargs.get("num_groups", 1), args[1] if len(args) > 1 else kwargs.get("k"), res is not None))
+            return res
+
+        orig_select = moe_mod.select_kernel
+
+        def spy_select(name, *args, **kwargs):
+            kfn = orig_select(name, *args, **kwargs)
+            if name == "nn.moe_topk.inference" and kfn is not None:
+                return spy_topk
+            if name == "nn.moe_grouped_topk.inference" and kfn is not None:
+                return spy_grp
+            return kfn
+
+        rng = np.random.RandomState(42)
+        logits_np = rng.randn(3, 64).astype(np.float32)
+        grp256_np = rng.randn(2, 256).astype(np.float32)
+        grp257_np = rng.randn(2, 257).astype(np.float32)
+
+        moe_mod.select_kernel = spy_select
+        try:
+            with jt.flag_scope(use_cuda=1), jt.no_grad():
+                w32_g, i32_g = jt.nn.moe_topk(jt.array(logits_np), 32, scoring="softmax", renormalize=True)
+                w33_g, i33_g = jt.nn.moe_topk(jt.array(logits_np), 33, scoring="softmax", renormalize=True)
+                wg256_g, ig256_g = jt.nn.moe_grouped_topk(jt.array(grp256_np), 32, num_groups=256, topk_groups=32, scoring="sigmoid", renormalize=True)
+                wg257_g, ig257_g = jt.nn.moe_grouped_topk(jt.array(grp257_np), 4, num_groups=257, topk_groups=4, scoring="sigmoid", renormalize=True)
+                wg33_g, ig33_g = jt.nn.moe_grouped_topk(jt.array(grp256_np), 33, num_groups=64, topk_groups=16, scoring="sigmoid", renormalize=True)
+                for t in (w32_g, i32_g, w33_g, i33_g, wg256_g, ig256_g, wg257_g, ig257_g, wg33_g, ig33_g):
+                    t.sync()
+        finally:
+            moe_mod.select_kernel = orig_select
+
+        self.assertIn(("topk", 32, True), calls)
+        self.assertIn(("topk", 33, False), calls)
+        self.assertIn(("grouped", 256, 32, True), calls)
+        self.assertIn(("grouped", 257, 4, False), calls)
+        self.assertIn(("grouped", 64, 33, False), calls)
+
+        with jt.flag_scope(use_cuda=0), jt.no_grad():
+            w32_c, i32_c = jt.nn.moe_topk(jt.array(logits_np), 32, scoring="softmax", renormalize=True)
+            w33_c, i33_c = jt.nn.moe_topk(jt.array(logits_np), 33, scoring="softmax", renormalize=True)
+            wg256_c, ig256_c = jt.nn.moe_grouped_topk(jt.array(grp256_np), 32, num_groups=256, topk_groups=32, scoring="sigmoid", renormalize=True)
+            wg257_c, ig257_c = jt.nn.moe_grouped_topk(jt.array(grp257_np), 4, num_groups=257, topk_groups=4, scoring="sigmoid", renormalize=True)
+            wg33_c, ig33_c = jt.nn.moe_grouped_topk(jt.array(grp256_np), 33, num_groups=64, topk_groups=16, scoring="sigmoid", renormalize=True)
+
+        for (wg, ig), (wc, ic) in (
+            ((w32_g, i32_g), (w32_c, i32_c)),
+            ((w33_g, i33_g), (w33_c, i33_c)),
+            ((wg256_g, ig256_g), (wg256_c, ig256_c)),
+            ((wg257_g, ig257_g), (wg257_c, ig257_c)),
+            ((wg33_g, ig33_g), (wg33_c, ig33_c)),
+        ):
+            np.testing.assert_array_equal(ig.numpy(), ic.numpy())
+            np.testing.assert_allclose(wg.numpy(), wc.numpy(), rtol=1e-5, atol=1e-6)
+
+
 if __name__ == "__main__":
     unittest.main()
