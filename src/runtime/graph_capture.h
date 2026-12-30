@@ -223,4 +223,14 @@ vector<int64> fold_graph_constants(const vector<VarHolder*>& outputs,
 // @pyjt(graph_release)
 void graph_release(int64 graph);
 
+// Scoped thread-local tracking of the host source Var* during DeviceCopyOp::run()
+// so backend H2D graph-capture staging can refresh mutable CPU inputs on replay
+// while non-DeviceCopyOp callers (e.g. VarHolder::write_inplace) stay snapshotted.
+struct ScopedCaptureH2DSourceVar {
+    Var* prev;
+    explicit ScopedCaptureH2DSourceVar(Var* src);
+    ~ScopedCaptureH2DSourceVar();
+};
+Var* current_capture_h2d_source_var();
+
 } // jittor

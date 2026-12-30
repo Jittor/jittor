@@ -515,6 +515,18 @@ def _probe_tile_contraction(jt_):
     return jt_.tiled_matmul(x, weight, bias=bias, trans_b=True).numpy()
 
 
+def _probe_tile_contraction_act_bwd(jt_):
+    dy = jt_.array(_fixed((3, 5)))
+    pre = jt_.array(_fixed((3, 5), 0.5))
+    mask = (pre > 0).uint8()
+    ops = jt_.core.ops
+    return jt_.concat([
+        ops.tile_contraction_act_bwd(dy, mask, 1).reshape(-1),
+        ops.tile_contraction_act_bwd(dy, pre, 2).reshape(-1),
+        ops.tile_contraction_act_bwd(dy, pre, 3).reshape(-1),
+    ], dim=0).numpy()
+
+
 #: ``registry op name -> probe``.
 #:
 #: The keys are what ``backend_supported_ops`` returns. Where two backends give
@@ -574,6 +586,7 @@ PROBES = {
     "strided_view": _probe_strided_view,
     "tape": _probe_tape,
     "tile_contraction": _probe_tile_contraction,
+    "tile_contraction_act_bwd": _probe_tile_contraction_act_bwd,
     "transpose": _probe_transpose,
     "cutt_transpose": _probe_transpose,
     "ternary": _probe_ternary,

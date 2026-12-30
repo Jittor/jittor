@@ -709,7 +709,13 @@ def ifftn(input, s=None, dim=None, norm=None):
     return _fftn(input, s, dim, norm, True)
 
 
+def _require_real_fft_input(api, input):
+    if isinstance(input, _ComplexNumber) or (isinstance(input, jt.Var) and input.dtype.is_complex()):
+        raise RuntimeError(f"{api} expects a real input tensor, but got {input.dtype}")
+
+
 def rfft(input, n=None, dim=-1, norm=None):
+    _require_real_fft_input("rfft", input)
     with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
         return _rfft_impl(input, n, dim, norm)
 
@@ -1001,6 +1007,7 @@ def _resolve_nd_dims(ndim, s, dim):
 
 
 def rfftn(input, s=None, dim=None, norm=None):
+    _require_real_fft_input("rfftn", input)
     dims, sizes = _resolve_nd_dims(input.ndim, s, dim)
     if not dims:
         return _fft_core(input, None, -1, False, norm) if input.ndim > 0 else input
