@@ -263,6 +263,59 @@ class TestRotaryEmbedding(unittest.TestCase):
         view[..., :rotary_dim] = rotated
         return view.reshape(packed.shape)
 
+    def test_unpacked_heads_use_one_position_per_token(self):
+        rng = np.random.default_rng(137)
+        tokens, heads, width = 4, 3, 8
+        query = rng.normal(size=(tokens, heads, width)).astype("float32")
+        key = rng.normal(size=(tokens, 1, width)).astype("float32")
+        ids = np.array([6, 1, 0, 3], dtype=np.int32)
+        for neox, rotary_dim in ((True, width), (False, 4)):
+            cache = _rope_cache(9, rotary_dim)
+            x = jt.array(query).start_grad()
+            q, k = jt.nn.rotary_embedding(jt.array(ids), x, jt.array(key), jt.array(cache),
+                                          width, neox, rotary_dim)
+
+            def reference(value, table):
+                packed = value.reshape(tokens, -1)
+                return self._reference(packed, table[ids], width, rotary_dim, tokens, neox).reshape(value.shape)
+
+            np.testing.assert_allclose(q.numpy(), reference(query, cache), rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(k.numpy(), reference(key, cache), rtol=1e-5, atol=1e-5)
+            inverse = cache.copy()
+            inverse[:, rotary_dim // 2:] *= -1
+            grad = jt.grad(q.sum(), x)
+            np.testing.assert_allclose(grad.numpy(), reference(np.ones_like(query), inverse), rtol=1e-5, atol=1e-5)
+
+    def test_explicit_heads_inference_with_full_rotary_width(self):
+        tokens, heads, width = 3, 2, 64
+        query = np.arange(tokens * heads * width, dtype=np.float32).reshape(tokens, heads, width) / 128
+        key = query[:, :1].copy()
+        cache = _rope_cache(8, width)
+        positions = jt.array(np.arange(tokens, dtype=np.int32))
+        with jt.no_grad():
+            q, k = jt.nn.rotary_embedding(positions, jt.array(query), jt.array(key), jt.array(cache), width)
+        for value, output in ((query, q), (key, k)):
+            expected = self._reference(value.reshape(tokens, -1), cache, width, width, tokens, True)
+            np.testing.assert_allclose(output.numpy(), expected.reshape(value.shape), rtol=1e-5, atol=1e-5)
+
+    def test_packed_sequence_and_no_tokens(self):
+        cache = _rope_cache(8, 4)
+        query = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+        result, key = jt.nn.rotary_embedding(jt.array(np.arange(6, dtype=np.int32).reshape(2, 3)),
+                                              jt.array(query), None, jt.array(cache), 4)
+        target = self._reference(query.reshape(6, 4), cache, 4, 4, 6, True)
+        np.testing.assert_allclose(result.numpy(), target.reshape(query.shape), rtol=1e-5, atol=1e-5)
+        self.assertIsNone(key)
+        explicit = np.arange(48, dtype=np.float32).reshape(2, 2, 3, 4)
+        result, _ = jt.nn.rotary_embedding(jt.array(np.arange(4, dtype=np.int32).reshape(2, 2)),
+                                           jt.array(explicit), None, jt.array(cache), 4)
+        target = self._reference(explicit.reshape(4, 12), cache, 4, 4, 4, True)
+        np.testing.assert_allclose(result.numpy(), target.reshape(explicit.shape), rtol=1e-5, atol=1e-5)
+        result, key = jt.nn.rotary_embedding(jt.zeros((0,), dtype="int32"), jt.zeros((0, 3, 4)),
+                                              None, jt.array(cache), 4)
+        self.assertEqual(tuple(result.shape), (0, 3, 4))
+        self.assertIsNone(key)
+
     def test_neox_style_rotates_the_two_halves(self):
         tokens, heads, head_size = 7, 4, 16
         cache = _rope_cache(32, head_size)
