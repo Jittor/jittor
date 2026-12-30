@@ -1440,7 +1440,8 @@ def _add_sub(input, other, alpha, *, subtract=False, inplace=False, out=None):
     if inplace:
         return _write_inplace_arithmetic_result(input, result, fresh_result=True)
     if out is not None:
-        return _write_tensor_out(out, result, "sub" if subtract else "add", (input, other))
+        return _write_tensor_out(
+            out, result, "sub" if subtract else "add", (input, other), check_overlap=True)
     return result
 
 

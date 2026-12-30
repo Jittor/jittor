@@ -2216,7 +2216,7 @@ def _check_elementwise_overlap(dst, src, op_name):
             )
 
 
-def _write_tensor_out(out, result, op_name, inputs=()):
+def _write_tensor_out(out, result, op_name, inputs=(), *, check_overlap=False):
     """Validate and write a tensor result into an ``out=`` buffer with Torch rules."""
     ctx = _misc_context()
     jt = ctx.native_backend
@@ -2242,6 +2242,12 @@ def _write_tensor_out(out, result, op_name, inputs=()):
         raise RuntimeError(
             f"result type {result.dtype} can't be cast to the desired output type {out.dtype}"
         )
+    if check_overlap:
+        # Promotion and scaling can hide aliases. Compare the original
+        # operands before resizing or copying the temporary result.
+        for source in inputs:
+            if isinstance(source, jt.Var):
+                _check_elementwise_overlap(out, source, op_name)
     if tuple(out.shape) != tuple(result.shape):
         out.resize_(result.shape)
     out.copy_(result)

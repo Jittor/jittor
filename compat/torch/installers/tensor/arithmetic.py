@@ -159,7 +159,7 @@ def _bitwise_shift(input, other, out, fn, opcode, name):
     if out is None:
         return result
     from ..core import _write_tensor_out
-    return _write_tensor_out(out, result, name, (input, other))
+    return _write_tensor_out(out, result, name, (input, other), check_overlap=True)
 
 
 def bitwise_left_shift(input, other, *, out=None):

@@ -394,7 +394,9 @@ class NativeOperation:
             if out_target is not None:
                 if self._is_atan2_hypot or self._operation_key in BITWISE:
                     from .installers.core import _write_tensor_out
-                    return _write_tensor_out(out_target, result, self._operation_key, inputs=args)
+                    return _write_tensor_out(
+                        out_target, result, self._operation_key, inputs=args,
+                        check_overlap=self._operation_key in BITWISE)
                 if tuple(out_target.shape) != tuple(result.shape):
                     out_target.assign(result.cast(out_target.dtype))
                 else:
