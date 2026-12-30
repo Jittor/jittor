@@ -26,6 +26,14 @@ struct CublasMatmulOp : Op {
     CublasMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool fp32_output, Var* bias);
     
     const char* name() const override { return "cublas_matmul"; }
+    bool saves_input_for_backward(int input_idx) const override {
+        auto needs_grad = [](const Var* v) {
+            return v && !v->is_stop_grad() && !v->flag(VarFlags::_requires_grad_disabled);
+        };
+        if (input_idx == 0) return needs_grad(b);
+        if (input_idx == 1) return needs_grad(a);
+        return false;
+    }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     void infer_shape() override;
     void run() override;

@@ -422,3 +422,19 @@ __all__ = [
     "TorchTensorState", "get_tensor_state", "compatibility_owner",
     "bind_tensor_state", "snapshot_tensor_state", "record_tensor_state_changes",
 ]
+
+
+def _base_tensor_type(obj_or_cls, backend):
+    cls = obj_or_cls if isinstance(obj_or_cls, type) else type(obj_or_cls)
+    base_t = getattr(cls, "_frontend_result_type", None)
+    if base_t is not None:
+        return base_t
+    return getattr(compatibility_owner(backend), "Tensor", backend.Var)
+
+
+def get_requires_grad_raw(backend, tensor):
+    return bool(type.__getattribute__(_base_tensor_type(tensor, backend), "requires_grad").__get__(tensor))
+
+
+def set_requires_grad_raw(backend, tensor, flag):
+    type.__getattribute__(_base_tensor_type(tensor, backend), "requires_grad").__set__(tensor, bool(flag))

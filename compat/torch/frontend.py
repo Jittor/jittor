@@ -10,7 +10,7 @@ import weakref
 from typing import Any, Callable, Optional
 
 from .nested import _TensorIdentityMeta
-from .tensor_state import _backend_accel_info
+from .tensor_state import _backend_accel_info, get_requires_grad_raw, set_requires_grad_raw
 
 
 def _is_size_argument(value):
@@ -292,79 +292,75 @@ def frontend_factory(function, tensor_type):
     return FrontendFactory(function, tensor_type)
 
 
+def _construct_tensor_instance(cls, backend, args, kwargs):
+    requested_dtype = kwargs.pop("dtype", None)
+    device = kwargs.pop("device", None)
+    requested_requires_grad = kwargs.pop("requires_grad", None)
+    requires_grad = bool(requested_requires_grad)
+    kwargs.pop("pin_memory", None)
+    if kwargs:
+        raise TypeError("Tensor constructor does not accept keyword arguments: %s" % ", ".join(sorted(kwargs)))
+    from .nested import _TorchSize
+    dtype = requested_dtype if requested_dtype is not None else _default_tensor_dtype(backend)
+    source = args[0] if len(args) == 1 else None
+    alias_device = backend.Var.device.__get__(source) if isinstance(source, backend.Var) else device
+    with tensor_frontend(cls, like=source, device=alias_device):
+        if not args:
+            result = backend.empty((0,), dtype=dtype)
+        elif all(_is_size_argument(arg) for arg in args):
+            result = backend.empty(tuple(_operator.index(arg) for arg in args), dtype=dtype)
+        elif len(args) != 1:
+            raise TypeError("Tensor expects data or integer dimensions")
+        elif isinstance(args[0], (backend.NanoVector, _TorchSize)):
+            result = backend.empty(tuple(args[0]), dtype=dtype)
+        elif isinstance(args[0], backend.Var):
+            result = _native_ops.clone(args[0])
+            result._set_view_of(args[0], Ellipsis, requested_requires_grad is None)
+            if device is not None:
+                result = result.to(device=device)
+            if requested_dtype is not None:
+                result = result.to(dtype=requested_dtype)
+            if requested_requires_grad is not None:
+                set_requires_grad_raw(backend, result, requires_grad)
+            return result
+        else:
+            result = backend.array(args[0], dtype=dtype)
+        set_requires_grad_raw(backend, result, requires_grad)
+        return result
+
+
 class _TensorMeta(_TensorIdentityMeta):
+    def __new__(mcls, name, bases, namespace, **kwargs):
+        cls = super().__new__(mcls, name, bases, namespace, **kwargs)
+        if "_frontend_backend" not in namespace:
+            from .installers.tensor.subclass_support import ensure_subclass_tf_protocol
+            ensure_subclass_tf_protocol(cls)
+        return cls
+
+    def __getattribute__(cls, name):
+        val = super().__getattribute__(name)
+        if name != "__dict__" and type.__getattribute__(cls, "__dict__").get("_torch_unbound_tf_enabled", False):
+            from .installers.tensor.subclass_support import get_unbound_tensor_attr
+            return get_unbound_tensor_attr(cls, name, val)
+        return val
+
     def __call__(cls, *args, **kwargs):
         backend = vars(cls).get("_frontend_backend")
         if backend is None:
-            # A Tensor subtype may be rebuilt from another holder's __dict__.
-            # Keep its public constructor metadata, but never pass our holder's
-            # private autograd/residency state into the new subtype constructor.
-            from .tensor_object_state import TensorObjectState
-            if isinstance(kwargs.get("_torch_object_state"), TensorObjectState):
-                kwargs = dict(kwargs)
-                kwargs.pop("_torch_object_state")
-            return super().__call__(*args, **kwargs)
-        # torch's Tensor constructor spells dtype/device/requires_grad/pin_memory
-        # as keywords, and downstream code builds tensors that way -- `accelerate`
-        # moves a parameter with `param_cls(value, requires_grad=...)`. Rejecting
-        # every keyword made those calls fail; anything outside the documented
-        # four still raises.
-        requested_dtype = kwargs.pop("dtype", None)
-        device = kwargs.pop("device", None)
-        requested_requires_grad = kwargs.pop("requires_grad", None)
-        requires_grad = bool(requested_requires_grad)
-        kwargs.pop("pin_memory", None)
-        if kwargs:
-            raise TypeError(
-                "Tensor constructor does not accept keyword arguments: %s"
-                % ", ".join(sorted(kwargs))
-            )
-        from .nested import _TorchSize
-        dtype = requested_dtype if requested_dtype is not None else _default_tensor_dtype(backend)
-        source = args[0] if len(args) == 1 else None
-        # A native Var with no explicit backend follows the runtime, even
-        # while staged on the host. Create the alias there before any move.
-        alias_device = source.device if isinstance(source, backend.Var) else device
-        with tensor_frontend(cls, like=source, device=alias_device):
-            if not args:
-                result = backend.empty((0,), dtype=dtype)
-            elif all(_is_size_argument(arg) for arg in args):
-                # torch reads any integer (NumPy included) as a dimension.
-                result = backend.empty(tuple(_operator.index(arg) for arg in args), dtype=dtype)
-            elif len(args) != 1:
-                raise TypeError("Tensor expects data or integer dimensions")
-            elif isinstance(args[0], (backend.NanoVector, _TorchSize)):
-                result = backend.empty(tuple(args[0]), dtype=dtype)
-            elif isinstance(args[0], backend.Var):
-                # torch.Tensor(t) aliases t: the native clone op is the view;
-                # `Var.clone()` copies, as torch.Tensor.clone does.
-                result = _native_ops.clone(args[0])
-                # The native view owner preserves both the storage and the
-                # creation-mode-dependent gradient edge. An inherited flag
-                # under no_grad does not explicitly activate an accumulator.
-                result._set_view_of(args[0], Ellipsis, requested_requires_grad is None)
-                if device is not None:
-                    result = result.to(device=device)
-                if requested_dtype is not None:
-                    result = result.to(dtype=requested_dtype)
-                if requested_requires_grad is not None:
-                    result.requires_grad = requires_grad
-                return result
-            else:
-                result = backend.array(args[0], dtype=dtype)
-            result.requires_grad = requires_grad
-            return result
+            from .installers.tensor.subclass_support import call_tensor_subclass
+            return call_tensor_subclass(cls, super().__call__, _construct_tensor_instance, args, kwargs)
+        return _construct_tensor_instance(cls, backend, args, kwargs)
 
 
 def make_tensor_type(backend):
     """Create the installation's real type without writing to native Var."""
-    from .installers.cuda.api import _api_c_mod__disabled_torch_function_impl
+    from .installers.tensor.subclass_support import _tensor_torch_function
     from .tensor_object_state import tensor_object_properties
     from .wrapper_subclass import tensor_make_wrapper_subclass
     tensor_type = _TensorMeta("Tensor", (backend.Var,), {
         "__module__": "torch",
         "__slots__": () if getattr(backend.Var, "__weakrefoffset__", 0) else ("__weakref__",),
-        "__torch_function__": staticmethod(_api_c_mod__disabled_torch_function_impl),
+        "__torch_function__": classmethod(_tensor_torch_function),
         "_frontend_backend": backend,
         "_frontend_autograd_policy": 3,
         "_frontend_view_base_ownership": True,
@@ -466,7 +462,7 @@ def tensor_make_subclass(cls, data, requires_grad=False):
         raise TypeError("_make_subclass expects Tensor data")
     with tensor_frontend(cls, like=data):
         value = backend.Var.detach(data)
-    value.requires_grad = bool(requires_grad)
+    set_requires_grad_raw(backend, value, bool(requires_grad))
     return value
 
 
@@ -475,12 +471,15 @@ def tensor_as_subclass(self, cls):
     backend = getattr(cls, "_frontend_backend", None)
     if backend is None or not isinstance(cls, type) or not issubclass(cls, backend.Var):
         raise TypeError("as_subclass() argument 'cls' must be a Torch Tensor subclass")
+    from .installers.tensor.subclass_support import ensure_subclass_tf_protocol
+    ensure_subclass_tf_protocol(cls)
+    raw_rg = bool(get_requires_grad_raw(backend, self))
     with tensor_frontend(cls, like=self):
-        if self.requires_grad and not backend.flags.no_grad:
-            value = self.view(self.shape)
+        if raw_rg and not backend.flags.no_grad:
+            value = backend.Var.view(self, backend.Var.shape.__get__(self))
         else:
             value = backend.Var.detach(self)
-            value.requires_grad = bool(self.requires_grad)
+            set_requires_grad_raw(backend, value, raw_rg)
     return value
 
 
@@ -519,7 +518,7 @@ def parameter_new(cls, data=None, requires_grad=True):
         else:
             source = data if isinstance(data, backend.Var) else backend.array(data)
             value = backend.Var.detach(source)
-    value.requires_grad = bool(requires_grad)
+    set_requires_grad_raw(backend, value, bool(requires_grad))
     return value
 
 
@@ -536,12 +535,12 @@ def buffer_new(cls, data=None, *, persistent=True):
     with tensor_frontend(cls, like=data):
         if data is None:
             value = backend.empty((0,), dtype=_default_tensor_dtype(backend))
-            value.requires_grad = False
+            set_requires_grad_raw(backend, value, False)
         else:
             source = data if isinstance(data, backend.Var) else backend.array(data)
-            req_grad = bool(getattr(source, "requires_grad", False))
+            req_grad = bool(get_requires_grad_raw(backend, source))
             value = backend.Var.detach(source)
-            value.requires_grad = req_grad
+            set_requires_grad_raw(backend, value, req_grad)
     object.__setattr__(value, "persistent", bool(persistent))
     return value
 
@@ -743,8 +742,8 @@ def rebuild_tensor(tensor_type, array, dtype, requires_grad, device=None):
         # Freshly reconstructed tensors (e.g. bfloat16 cast from float32) may
         # record a producer under enabled gradients; deepcopy/unpickle must
         # yield a leaf, so cut any construction edge before restoring requires_grad.
-        value = value.stop_grad()
-        value.requires_grad = requires_grad
+        value = backend.Var.stop_grad(value)
+        set_requires_grad_raw(backend, value, requires_grad)
     return value
 
 
