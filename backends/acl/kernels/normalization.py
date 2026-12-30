@@ -3,6 +3,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 from collections import OrderedDict
 import math
+import threading
 from numbers import Real
 import jittor as jt
 from .ops.norms_op import (
@@ -191,7 +192,8 @@ def _constant_device(x):
     """A constant created inside a capture must stay in that capture."""
     from jittor._runtime import step_capture
     device = int(getattr(x, "device_id", -1))
-    if device < 0 or getattr(jt.flags, "keep_graph", 0) == 2 or step_capture.active():
+    if (device < 0 or getattr(jt.flags, "keep_graph", 0) == 2
+            or step_capture.active() or getattr(getattr(jt, "core", None), "graph_capture_active", lambda: False)()):
         return None
     return device
 
@@ -391,24 +393,32 @@ def _is_310p():
 # A unit vector is reusable across callers with the same placement and
 # row contract. Retain only a bounded number of dynamically observed widths.
 _RMS_UNITS = OrderedDict()
+_RMS_UNITS_LOCK = threading.Lock()
 
 
 def _rms_unit(x, width, dtype):
     device = _constant_device(x)
     key = (device, width, dtype)
     if device is not None:
-        unit = _RMS_UNITS.get(key)
-        if unit is not None and unit.location() == "device" and int(unit.device_id) == device:
-            _RMS_UNITS.move_to_end(key)
-            return unit
+        with _RMS_UNITS_LOCK:
+            unit = _RMS_UNITS.get(key)
+            if unit is not None and unit.location() == "device" and int(unit.device_id) == device:
+                _RMS_UNITS.move_to_end(key)
+                return unit
 
     from jittor._core.var import device_scope_like
     with device_scope_like(x, prefer_reference=True), jt.no_grad():
         unit = jt.ones((width,), dtype=dtype).stop_grad()
     if device is not None:
-        _RMS_UNITS[key] = unit
-        if len(_RMS_UNITS) > 32:
-            _RMS_UNITS.popitem(last=False)
+        with _RMS_UNITS_LOCK:
+            existing = _RMS_UNITS.get(key)
+            if existing is not None and existing.location() == "device" and int(existing.device_id) == device:
+                _RMS_UNITS.move_to_end(key)
+                return existing
+            _RMS_UNITS[key] = unit
+            _RMS_UNITS.move_to_end(key)
+            while len(_RMS_UNITS) > 32:
+                _RMS_UNITS.popitem(last=False)
     return unit
 
 

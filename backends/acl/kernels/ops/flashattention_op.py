@@ -1129,7 +1129,14 @@ def _aligned_mask_shape(shape, target):
 
 
 def _invert_bool_mask_cached(attn_mask, reshaped, mask_shape, target_shape):
-    """Invert a keep-True boolean mask into a drop-True CANN mask with safe per-Var caching."""
+    """Invert a keep-True boolean mask into a drop-True CANN mask with safe per-Var caching.
+
+    Returns ``(drop_mask, row_valid)`` where ``row_valid`` (shape ``mask_shape[:-1] + (1,)``)
+    marks query rows that attend to at least one key. For fully-masked rows, CANN's
+    FlashAttentionScore does not zero outputs, so we clear the drop bits on all-masked rows
+    to keep softmax finite and multiply the output by ``row_valid`` (zeroing both forward
+    output and backward gradients cleanly without any host sync).
+    """
     # CANN supports shared heads and a fully specified [B,H,L,S] mask.
     # Materialize a per-head mask shared across multiple batches.
     need_broadcast = (mask_shape[-2:] != target_shape[-2:]
@@ -1157,12 +1164,14 @@ def _invert_bool_mask_cached(attn_mask, reshaped, mask_shape, target_shape):
             cached = attn_mask.__dict__.get("_acl_sdpa_inv_mask")
             if cached is not None and cached[0] == cache_key:
                 return cached[1]
-    inv = jt.logical_not(reshaped)
+    row_valid = reshaped.any(dim=-1, keepdims=True)
+    inv = jt.logical_and(jt.logical_not(reshaped), row_valid)
     if need_broadcast:
         inv = inv.broadcast(target_shape)
+    result = (inv, row_valid)
     if can_cache:
-        attn_mask.__dict__["_acl_sdpa_inv_mask"] = (cache_key, inv)
-    return inv
+        attn_mask.__dict__["_acl_sdpa_inv_mask"] = (cache_key, result)
+    return result
 
 
 def _peel_repeated_kv(query_shape, key, value, dtype_name):
@@ -1280,12 +1289,16 @@ def scaled_dot_product_attention_acl(
             keep = attn_mask.reshape((mask_shape[0], mask_shape[3]))
             keep = keep.broadcast((batch, source_length))
             scale_factor = 1.0 / math.sqrt(head_dim) if scale is None else float(scale)
+            row_valid_310p = keep.any(dim=-1, keepdims=True)
+            safe_drop_310p = jt.logical_and(jt.logical_not(keep), row_valid_310p)
             scaled_dot_product_attention_acl.backend_name = "acl_incre_flash_attention_v4"
-            return IncreFlashAttentionACL(query_heads, key_heads, scale_factor)(
-                query, key, value, jt.logical_not(keep))
+            out_310p = IncreFlashAttentionACL(query_heads, key_heads, scale_factor)(
+                query, key, value, safe_drop_310p)
+            return out_310p * row_valid_310p.reshape((batch, 1, 1, 1)).cast(out_310p.dtype)
 
     real_shift = None
     bool_atten_mask = None
+    row_valid = None
     if attn_mask is not None:
         if is_causal or not isinstance(attn_mask, jt.Var):
             return None
@@ -1301,16 +1314,25 @@ def scaled_dot_product_attention_acl(
             return None
         reshaped = attn_mask if attn_mask.ndim == 4 else attn_mask.reshape(mask_shape)
         if mask_dtype == "bool":
-            bool_atten_mask = _invert_bool_mask_cached(attn_mask, reshaped, mask_shape, target_shape)
+            bool_atten_mask, row_valid = _invert_bool_mask_cached(attn_mask, reshaped, mask_shape, target_shape)
         else:
             if mask_dtype != dtype_name:
-                if mask_dtype == "float32" and dtype_name in ("bfloat16", "float16"):
-                    reshaped = reshaped.cast(dtype_name)
-                else:
-                    return None
+                # Decline mixed-precision additive masks (e.g. FP32 mask on FP16/BF16
+                # Q/K/V) rather than narrowing the bias and losing precision on large
+                # finite offsets (e.g. 4096 vs 4097) or collapsing to -inf.
+                return None
+            # Guard fully-masked (-inf) rows without host sync: replace all--inf
+            # rows with finite 0.0 for CANN softmax and zero output/grad via row_valid.
+            row_valid = jt.logical_not(reshaped == float("-inf")).any(dim=-1, keepdims=True)
+            safe_shift = jt.ternary(row_valid, reshaped, 0.0)
             if mask_shape != target_shape:
-                reshaped = reshaped.broadcast(target_shape)
-            real_shift = reshaped
+                safe_shift = safe_shift.broadcast(target_shape)
+            real_shift = safe_shift
+
+    def _mask_out(out):
+        if row_valid is None:
+            return out
+        return out * row_valid.cast(out.dtype)
 
     scale_factor = 1.0 / math.sqrt(head_dim) if scale is None else float(scale)
     decode_single = query_length == 1 and attn_mask is None and not is_causal
@@ -1324,7 +1346,7 @@ def scaled_dot_product_attention_acl(
             scaled_dot_product_attention_acl.backend_name = "acl_incre_flash_attention_v4"
             return IncreFlashAttentionACL(query_heads, key_heads, scale_factor)(query, key, value)
         scaled_dot_product_attention_acl.backend_name = "acl_composite_sdpa"
-        return _sdpa_composite(query, key, value, real_shift, is_causal, scale_factor)
+        return _mask_out(_sdpa_composite(query, key, value, real_shift, is_causal, scale_factor))
 
     # 910B inference routing: prefer IFA_V4 for single-token decode (unmasked or
     # head-shared bool mask) and FIA_V2 for prefill / non-causal / masked inference.
@@ -1340,19 +1362,19 @@ def scaled_dot_product_attention_acl(
                 if bm[1] == 1 and bm[2] == 1 and bm[3] == source_length:
                     if bm[0] == batch and ifa_available:
                         scaled_dot_product_attention_acl.backend_name = "acl_incre_flash_attention_v4"
-                        return IncreFlashAttentionACL(query_heads, key_heads, scale_factor)(
+                        return _mask_out(IncreFlashAttentionACL(query_heads, key_heads, scale_factor)(
                             query, key, value, bool_atten_mask
-                        )
+                        ))
                     if bm[0] in (1, batch) and fia_available:
                         scaled_dot_product_attention_acl.backend_name = "acl_fused_infer_attention_v2"
-                        return FusedInferAttentionACL(
+                        return _mask_out(FusedInferAttentionACL(
                             query_heads, key_heads, scale_factor, sparse_mode=0, inner_precise=0
-                        )(query, key, value, None, bool_atten_mask)
+                        )(query, key, value, None, bool_atten_mask))
             if real_shift is not None and fia_available:
                 scaled_dot_product_attention_acl.backend_name = "acl_fused_infer_attention_v2"
-                return FusedInferAttentionACL(
+                return _mask_out(FusedInferAttentionACL(
                     query_heads, key_heads, scale_factor, sparse_mode=0, inner_precise=0
-                )(query, key, value, real_shift, None)
+                )(query, key, value, real_shift, None))
 
         if fia_available:
             def _fia_peel_bsnd(t):
@@ -1419,14 +1441,14 @@ def scaled_dot_product_attention_acl(
                 bm = tuple(int(d) for d in bool_atten_mask.shape)
                 if bm[0] in (1, batch) and bm[1] == 1 and bm[2] == query_length and bm[3] == source_length:
                     scaled_dot_product_attention_acl.backend_name = "acl_fused_infer_attention_v2"
-                    return _fia_finish(FusedInferAttentionACL(
+                    return _mask_out(_fia_finish(FusedInferAttentionACL(
                         query_heads, key_heads, scale_factor, layout=fia_layout, sparse_mode=0, inner_precise=0
-                    )(fia_q, fia_k, fia_v, None, bool_atten_mask))
+                    )(fia_q, fia_k, fia_v, None, bool_atten_mask)))
             if real_shift is not None:
                 scaled_dot_product_attention_acl.backend_name = "acl_fused_infer_attention_v2"
-                return _fia_finish(FusedInferAttentionACL(
+                return _mask_out(_fia_finish(FusedInferAttentionACL(
                     query_heads, key_heads, scale_factor, layout=fia_layout, sparse_mode=0, inner_precise=0
-                )(fia_q, fia_k, fia_v, real_shift, None))
+                )(fia_q, fia_k, fia_v, real_shift, None)))
 
     if head_dim > 256:
         return None
@@ -1478,17 +1500,17 @@ def scaled_dot_product_attention_acl(
                 sparsemode=sparse_mode,
                 psetype=0 if real_shift is not None else 1,
             )(q_bsnd, k_bsnd, v_bsnd, real_shift, None, None, causal_mask)
-            return out_bsnd.transpose(1, 2)
+            return _mask_out(out_bsnd.transpose(1, 2))
 
     scaled_dot_product_attention_acl.backend_name = "acl_flash_attention_score_v2"
-    return FlashAttentionACL(
+    return _mask_out(FlashAttentionACL(
         query_heads,
         "BNSD",
         scale=scale_factor,
         prob=1.0 - drop_p,
         sparsemode=sparse_mode,
         psetype=0 if real_shift is not None else 1,
-    )(query, key, value, real_shift, None, None, causal_mask)
+    )(query, key, value, real_shift, None, None, causal_mask))
 
 
 scaled_dot_product_attention_acl.backend_name = "acl_flash_attention_score_v2"

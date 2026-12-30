@@ -3632,8 +3632,7 @@ def _true_division(self, other, opname):
             get_install_context(_owner.jt).target_namespace.result_type(self, other))
         tgt = _truediv_target(rt, rt)
         src_dt = _jittor_dtype_name(self.dtype)
-        acl_active = bool(getattr(_owner.jt.compiler, "has_acl", 0)) and (
-            bool(getattr(_owner.jt.flags, "use_acl", 0)) and bool(_owner.jt.flags.use_cuda))
+        acl_active = bool(getattr(_owner.jt.compiler, "has_acl", 0)) and bool(_owner.jt.flags.use_cuda)
         if (acl_active and opname == '__truediv__' and type(other) is float
                 and other == 1.0 and src_dt in ("float16", "float32")
                 and self.is_contiguous()

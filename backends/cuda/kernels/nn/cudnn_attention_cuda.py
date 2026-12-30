@@ -2240,6 +2240,35 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
                 orig_query, orig_key, orig_value, None, scale, bool(is_causal), layout)
         return logical(_forward(query, key, value, scale, bool(is_causal), False,
                                 layout=layout)[0])
+    # When the cuDNN engine cannot consume true -inf (replace_infinity=True), a
+    # finite -1e9 sentinel can be beaten by extreme finite QK logits (e.g. D=64,
+    # Q=K=16384 -> 2.147e9) for BOTH boolean masks and additive masks with -inf.
+    # Decline during capture (cannot inspect tensor magnitudes) or whenever QK
+    # logit spread / finite bias offset is not safely bounded below the sentinel.
+    if not io_bias:
+        from jittor._runtime import step_capture
+        if (jt.flags.keep_graph == 2 or step_capture.active()
+                or jt.core.graph_capture_active()):
+            return None
+        mask_dt = _jittor_dtype_name(attn_mask.dtype)
+        need_sentinel_check = (mask_dt == "bool")
+        min_finite_bias = 0.0
+        if not need_sentinel_check:
+            with jt.flag_scope(amp_reg=0):
+                mask_f32 = attn_mask.float32()
+                neg_inf = jt.isinf(mask_f32) & (mask_f32 < 0)
+                need_sentinel_check = bool(neg_inf.any().item())
+                if need_sentinel_check:
+                    min_finite_bias = float(jt.ternary(neg_inf, 0.0, mask_f32).min().item())
+        if need_sentinel_check:
+            if not math.isfinite(min_finite_bias) or min_finite_bias <= -1e8:
+                return None
+            with jt.flag_scope(amp_reg=0):
+                q_max = float(jt.abs(orig_query.float32()).max().item())
+                k_max = float(jt.abs(orig_key.float32()).max().item())
+            max_logit_spread = 2.0 * abs(float(scale)) * float(query_shape[3]) * q_max * k_max
+            if not math.isfinite(max_logit_spread) or max_logit_spread >= 1e8:
+                return None
     # Constant masks can use cuDNN's biased backward.
     bias, live = _mask_terms(attn_mask, _logical(query, q_seq), _logical(key, k_seq),
                              query.dtype, bool(is_causal), check_absorbed=training,
@@ -2454,6 +2483,9 @@ def _cudnn_fused_attention_verified(query, key, value, is_causal=False, scale=No
         and b * h * sq * 128 < (1 << 30) and b * hk * skv * 128 < (1 << 30)
     )
     if not (d64_native or d128_native):
+        library = _library()
+        if library is None or _unsafe_backward_capture(library, query, key, value, None):
+            return None
         if not _supported(q_phys, k_phys, scale_f, is_causal, True, layout=layout):
             return None
     ctx = _CudnnAttention()

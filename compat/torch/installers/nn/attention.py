@@ -672,6 +672,12 @@ def _select_stock_fused_route(query, key, value, q_shape, k_shape, v_shape,
             return None
     return None
 
+def _sdpa_capture_active(flags=None):
+    from jittor._runtime import step_capture as _sc
+    fl = jt.flags if flags is None else flags
+    return bool(fl.keep_graph == 2 or _sc.tracing() or jt.core.graph_capture_active())
+
+
 def _route_key(query, key, value, attn_mask, dropout_p, is_causal, scale,
                enable_gqa, backend, metadata, archs, training):
     signature, _, hook = metadata
@@ -702,7 +708,7 @@ def _route_key(query, key, value, attn_mask, dropout_p, is_causal, scale,
     return (signature, mask, bool(is_causal), scale, bool(enable_gqa),
             backend, archs, flags.device_id, query.placement_backend, query.device_id,
             key.placement_backend, key.device_id, value.placement_backend, value.device_id,
-            flags.no_grad, training,
+            flags.no_grad, training, _sdpa_capture_active(flags),
             id(hook), _dispatch_module.generation, _env_state["epoch"], token)
 
 
@@ -1105,11 +1111,12 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                                     gen = _dispatch_module.generation
                                     hook = _cuda_attention_hook(gen, "cuda")
                                     sig = (q_shape_t, k_shape_t, v_shape_t, q_dt, k_dt, v_dt)
+                                    _capturing = _sdpa_capture_active(flags)
                                     route_key = (
                                         sig, None, bool(is_causal), scale, bool(enable_gqa),
                                         "cuda", archs, flags.device_id,
                                         1, query.device_id, 1, key.device_id, 1, value.device_id,
-                                        no_grad, training,
+                                        no_grad, training, _capturing,
                                         id(hook), gen, _env_state["epoch"], token,
                                     )
                                     route = _ROUTES.get(route_key)

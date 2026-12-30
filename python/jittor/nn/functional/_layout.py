@@ -119,8 +119,20 @@ def _same_storage_type(a, b):
             and (a.device_id < 0 or b.device_id < 0 or a.device_id == b.device_id))
 
 
+def _dtype_itemsize(dtype):
+    dsize = getattr(dtype, "dsize", None)
+    if callable(dsize):
+        return int(dsize())
+    itemsize = getattr(dtype, "itemsize", None)
+    if itemsize is not None:
+        return int(itemsize)
+    return int(jt.core.NanoString(_dtype_name(dtype)).dsize())
+
+
 def _view_parent(view):
-    parent = view._view_base_object()
+    # Always walk the true storage carrier so .data rebinding on an earlier
+    # Python provenance owner never redirects inference readers to new storage.
+    parent = view._storage_view_base_object()
     if not isinstance(parent, jt.Var):
         if view.is_finished or not view._producer_is_view():
             return None
@@ -206,6 +218,16 @@ def resolve_dense_view_layout(tensor, *, allow_packed=True):
     offset = tensor._storage_offset() - root._storage_offset()
     if offset < 0 or offset + sum((n - 1) * s for n, s in zip(shape, strides)) >= root.numel():
         return None
+    if tensor.is_finished:
+        if not root.is_finished:
+            return None
+        root_addr = int(root._mem_ptr_now)
+        t_addr = int(tensor._mem_ptr_now)
+        elem_bytes = _dtype_itemsize(root.dtype)
+        if not root_addr or not t_addr or t_addr != root_addr + offset * elem_bytes:
+            return None
+    elif root.is_finished and tensor is not root and tensor._storage_view_base_object() is None:
+        return None
     slices = packed_linear_slices() if allow_packed else None
     packed = _packed_layout(root, shape, strides, offset, slices) if slices else None
     if packed is not None:
@@ -232,7 +254,7 @@ def _packed_slice_source(contig, bases):
     if (not isinstance(src, jt.Var) or src._storage_is_contiguous()
             or src.ndim != 3 or tuple(src.shape) != tuple(contig.shape)):
         return None
-    base = src._view_base_object()
+    base = src._storage_view_base_object()
     if base is None and src.is_finished and _dtype_name(src.dtype) == contig_dtype:
         base = _materialized_packed_base(src, contig_dtype, bases)
     if base is None and not src.is_finished and src._producer_name() in ("getitem", "slice"):

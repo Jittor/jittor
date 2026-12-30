@@ -71,3 +71,26 @@ def test_never_read_across_the_projection_boundary():
         assert resolve_dense_view_layout(jt.ones((2, 3)).transpose(1, 0)) is None
     for invalid in (None, jt.empty((0, 4)), jt.array(2.).reshape(())):
         assert resolve_dense_view_layout(invalid) is None
+
+def test_resolve_dense_view_layout_ignores_rebound_python_provenance_base():
+    """P1-2: Holder rebinding on a base Var must not redirect resolve_dense_view_layout to the new storage."""
+    src = jt.array(np.arange(2 * 3 * 8, dtype=np.float32).reshape(2, 3, 8))
+    src.sync()
+    with jt.flag_scope(transpose_storage_view=1):
+        view = src[:, :, 2:6].transpose(0, 2, 1)
+        expected = view.numpy().copy()
+        # Simulate .data replacement: rebind src to a new same-shaped storage while view keeps old storage
+        replacement = jt.full((2, 3, 8), 999.0, dtype="float32")
+        replacement.sync()
+        src.swap(replacement)
+        layout = resolve_dense_view_layout(view, allow_packed=False)
+        if layout is not None:
+            root, strides, offset, _ = layout
+            vals = root.numpy().reshape(-1)
+            reconstructed = np.array(
+                [vals[offset + sum(i * s for i, s in zip(idx, strides))]
+                 for idx in np.ndindex(tuple(view.shape))],
+                dtype=np.float32,
+            ).reshape(tuple(view.shape))
+            np.testing.assert_array_equal(reconstructed, expected)
+        np.testing.assert_array_equal(view.numpy(), expected)

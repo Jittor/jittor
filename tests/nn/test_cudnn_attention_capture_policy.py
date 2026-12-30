@@ -35,3 +35,32 @@ def test_backward_capture_uses_the_actual_gradient_route(
         assert sdpa._unsafe_backward_capture(None, q, kv, kv, bias) is decline
     monkeypatch.setattr(jt.core, "graph_capture_active", lambda: True)
     assert sdpa._unsafe_backward_capture(None, q, kv, kv, bias) is decline
+
+@pytest.mark.parametrize("width,q_heads,kv_heads,gqa", [
+    (32, 4, 4, False),
+    (80, 4, 4, False),
+    (32, 8, 2, True),
+    (80, 8, 2, True),
+])
+def test_verified_entry_enforces_backward_capture_policy_for_warm_routes(
+        monkeypatch, width, q_heads, kv_heads, gqa):
+    """P1-1: _cudnn_fused_attention_verified must decline unsafe partial-tile captures just like the ordinary path."""
+    monkeypatch.setattr(sdpa, "_library", lambda: object())
+    monkeypatch.setattr(sdpa, "_backward_capture_alignment", lambda lib: 128)
+    monkeypatch.setattr(sdpa, "_fa2_sm80_available", lambda dev: True)
+    monkeypatch.setattr(sdpa, "_fa2_ampere_ada_available", lambda dev: False)
+    monkeypatch.setattr(sdpa, "_supported", lambda *a, **kw: True)
+    monkeypatch.setattr(sdpa, "_guard_training_determinism", lambda: None)
+
+    q = jt.randn((1, q_heads, 65, width), dtype="float16").start_grad()
+    k = jt.randn((1, kv_heads, 128, width), dtype="float16").start_grad()
+    v = jt.randn((1, kv_heads, 128, width), dtype="float16").start_grad()
+
+    with jt.flag_scope(keep_graph=2):
+        assert sdpa._unsafe_backward_capture(object(), q, k, v, None) is True
+        res = sdpa._cudnn_fused_attention_verified(
+            q, k, v, is_causal=False, scale=None, enable_gqa=gqa,
+            q_shape=tuple(q.shape), k_shape=tuple(k.shape),
+            q_dt=q.dtype, pb=q.placement_backend, dev=q.device_id,
+        )
+        assert res is None
