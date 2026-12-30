@@ -35,6 +35,50 @@ def test_nccl_all_reduce_ops_and_direct_collectives():
         torch.distributed.all_reduce(b, op=torch.distributed.ReduceOp.MAX)
         assert bool(b.item()) is True
 
+        # Bool SUM uses logical OR semantics (default op and explicit SUM).
+        b_sum = torch.tensor([rank == 0, False, True], dtype=torch.bool, device="cuda")
+        torch.distributed.all_reduce(b_sum)
+        assert b_sum.dtype == torch.bool
+        assert b_sum.cpu().tolist() == [True, False, True]
+
+        # Bool AVG is rejected consistently with PyTorch.
+        with pytest.raises(RuntimeError):
+            torch.distributed.all_reduce(
+                torch.tensor([rank == 0, True], dtype=torch.bool, device="cuda"),
+                op=torch.distributed.ReduceOp.AVG,
+            )
+
+        # Integer AVG preserves original dtype with truncating division toward zero.
+        i32_avg = torch.tensor([rank + 1, rank + 2, -(rank + 1), -2], dtype=torch.int32, device="cuda")
+        torch.distributed.all_reduce(i32_avg, op=torch.distributed.ReduceOp.AVG)
+        assert i32_avg.dtype == torch.int32
+        np.testing.assert_array_equal(i32_avg.cpu().numpy(), [1, 2, -1, -2])
+
+        u8_avg = torch.tensor([rank + 3, rank + 4, 200, 250], dtype=torch.uint8, device="cuda")
+        torch.distributed.all_reduce(u8_avg, op=torch.distributed.ReduceOp.AVG)
+        assert u8_avg.dtype == torch.uint8
+        np.testing.assert_array_equal(u8_avg.cpu().numpy(), [3, 4, 200, 250])
+
+        i64_avg = torch.tensor([rank + 10, -(rank + 1)], dtype=torch.int64, device="cuda")
+        torch.distributed.all_reduce(i64_avg, op=torch.distributed.ReduceOp.AVG)
+        assert i64_avg.dtype == torch.int64
+        np.testing.assert_array_equal(i64_avg.cpu().numpy(), [10, -1])
+
+        # Subgroup ProcessGroup path: bool SUM and integer AVG.
+        pg_all = torch.distributed.new_group([0, 1])
+        b_pg = torch.tensor([rank == 0, False], dtype=torch.bool, device="cuda")
+        torch.distributed.all_reduce(b_pg, op=torch.distributed.ReduceOp.SUM, group=pg_all)
+        assert b_pg.dtype == torch.bool
+        assert b_pg.cpu().tolist() == [True, False]
+        i32_pg = torch.tensor([rank + 1, -(rank + 1)], dtype=torch.int32, device="cuda")
+        torch.distributed.all_reduce(i32_pg, op=torch.distributed.ReduceOp.AVG, group=pg_all)
+        assert i32_pg.dtype == torch.int32
+        np.testing.assert_array_equal(i32_pg.cpu().numpy(), [1, -1])
+        u8_pg = torch.tensor([rank + 3, 200], dtype=torch.uint8, device="cuda")
+        torch.distributed.all_reduce(u8_pg, op=torch.distributed.ReduceOp.AVG, group=pg_all)
+        assert u8_pg.dtype == torch.uint8
+        np.testing.assert_array_equal(u8_pg.cpu().numpy(), [3, 200])
+
         f32 = torch.tensor([float(rank + 2), float(rank + 4)], dtype=torch.float32, device="cuda")
         torch.distributed.all_reduce(f32, op=torch.distributed.ReduceOp.PRODUCT)
         np.testing.assert_allclose(f32.cpu().numpy(), [6.0, 20.0])

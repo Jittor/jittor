@@ -243,6 +243,23 @@ class TestArrayAndRandomAgree(unittest.TestCase):
                 self.assertEqual(str(jt.random((4,)).dtype),
                                  "float16", f"random level {level}")
 
+    def test_cpu_gamma_seed_is_independent_of_array_precision(self):
+        from jittor.math_util.gamma import sample_gamma
+
+        with jt.flag_scope(use_cuda=0):
+            alpha = jt.array([1.25, 2.5])
+            state = jt.core.rng_state("cpu")
+            self.addCleanup(jt.core.set_rng_state, "cpu", state)
+            with amp_level(0):
+                reference = sample_gamma(alpha, (4, 2)).numpy()
+            for level in (5, 6):
+                jt.core.set_rng_state("cpu", state)
+                with amp_level(level):
+                    policy = jt.flags.amp_reg
+                    actual = sample_gamma(alpha, (4, 2)).numpy()
+                    self.assertEqual(jt.flags.amp_reg, policy)
+                    np.testing.assert_array_equal(actual, reference)
+
     def test_without_array_prefer_neither_is_touched(self):
         # level 4 is prefer16 WITHOUT array_prefer
         with amp_level(4):

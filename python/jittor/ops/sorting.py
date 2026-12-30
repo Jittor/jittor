@@ -3,6 +3,8 @@
 import collections as _collections
 import operator as _operator
 from jittor_core import Var
+from .._core.function import Function
+from .._core.dtypes import dtype_name as _dtype_name
 from .._runtime.dispatch import backend_op, select_kernel, try_dispatch
 
 _BACKEND_ORDER = backend_op("order")
@@ -31,19 +33,38 @@ def sort(input, dim=-1, descending=False, stable=False):
     return value, index
 
 
-def _apply_tied_median_grad(orig_x, m, keepdim):
+class _MedianGradient(Function):
+    """The full reduction distributes the seed among equal selected values."""
+
+    def execute(self, x, value, matches):
+        self.matches = matches
+        return Var.copy(value).start_grad()
+
+    def grad(self, dout):
+        import jittor as jt
+        # Count outside half precision. Select explicitly so an infinite
+        # incoming gradient cannot contaminate unselected positions.
+        count = self.matches.int32().sum().maximum(1)
+        dtype = "float64" if _dtype_name(dout.dtype) == "float64" else "float32"
+        portion = (dout.cast(dtype) / count.cast(dtype)).cast(dout.dtype)
+        return jt.ternary(self.matches, portion, 0).cast(dout.dtype), None, None
+
+
+def _full_median_result(x, selected, keepdim):
     import jittor as jt
-    if (not jt.flags.no_grad and isinstance(orig_x, Var)
-            and not orig_x.is_stop_grad() and orig_x.numel() > 0):
-        # PyTorch full-reduction median splits gradient equally among all elements
-        # equal to the median value.
-        m_det = m.detach().reshape(())
-        mask = (orig_x == m_det).cast(orig_x.dtype).stop_grad()
-        raw_cnt = mask.sum().stop_grad()
-        tied_mean = (orig_x * mask).sum() / raw_cnt.maximum(1.0)
-        m_tied = m_det + (tied_mean - tied_mean.detach())
-        m = jt.ternary(raw_cnt > 0, m_tied, m.reshape(()))
-    return m.reshape(()) if not keepdim else m.reshape((1,) * orig_x.ndim)
+    value = selected.reshape(())
+    if x.dtype.is_float():
+        # Sorting backends place NaNs differently. A full median propagates
+        # any NaN and treats all NaN positions as tied.
+        missing = jt.isnan(x)
+        has_nan = missing.any().reshape(())
+        value = jt.ternary(has_nan, jt.full_like(value, float("nan")), value)
+        if not jt.flags.no_grad and x.requires_grad:
+            matches = jt.ternary(has_nan, missing, x == value).stop_grad()
+            # Keep the forward value independent of the tie count. A sum of
+            # selected values can overflow even when the median is finite.
+            value = _MedianGradient.apply(x, value.detach().stop_grad(), matches)
+    return value.reshape((1,) * x.ndim) if keepdim else value
 
 
 def median(x, dim=None, keepdim=False, keepdims=False):
@@ -52,10 +73,13 @@ def median(x, dim=None, keepdim=False, keepdims=False):
     full_reduction = dim is None
     orig_x = x
     if full_reduction:
+        if isinstance(x, Var) and x.numel() == 0 and x.dtype.is_float():
+            empty = (x.sum() + float("nan")).cast(x.dtype)
+            return empty.reshape((1,) * x.ndim if keepdim else ())
         if isinstance(x, Var) and 0 < x.numel() <= 2048:
             res = _try_backend_order(x.reshape(-1), 0, 0, False, 2, False)
             if res is not None:
-                return _apply_tied_median_grad(orig_x, res[0], keepdim)
+                return _full_median_result(orig_x, res[0], keepdim)
         x = x.reshape(-1)
         dim = 0
         requested_dim = dim
@@ -72,14 +96,14 @@ def median(x, dim=None, keepdim=False, keepdims=False):
     if res is not None:
         v = res[0]
         if full_reduction:
-            return _apply_tied_median_grad(orig_x, v, keepdim)
+            return _full_median_result(orig_x, v, keepdim)
         if x.ndim == 1 and not keepdim:
             return v.reshape(())
         return v
     fast_m = try_dispatch("tensor.median", orig_x if full_reduction else x, None if full_reduction else dim, False if full_reduction else keepdim)
     if fast_m is not None:
         if full_reduction:
-            return _apply_tied_median_grad(orig_x, fast_m, keepdim)
+            return _full_median_result(orig_x, fast_m, keepdim)
         v = fast_m[0]
         if x.ndim == 1 and not keepdim:
             return v.reshape(())
@@ -99,7 +123,7 @@ def median(x, dim=None, keepdim=False, keepdims=False):
         slices[dim] = k
     out = values[tuple(slices)]
     if full_reduction:
-        return _apply_tied_median_grad(orig_x, out, keepdim)
+        return _full_median_result(orig_x, out, keepdim)
     return out
 
 
@@ -476,21 +500,43 @@ def kthvalue(input, k, dim=None, keepdim=False, keepdims=False):
     keepdim = keepdim or keepdims
     if dim is None:
         dim = -1
+    if input.ndim == 0:
+        import operator as _operator
+        if isinstance(k, bool):
+            raise TypeError("kthvalue(): k must be an int, not bool")
+        k_i = _operator.index(k)
+        dim_i = _operator.index(dim)
+        if dim_i not in (-1, 0):
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [-1, 0], but got {dim_i})"
+            )
+        if k_i != 1:
+            raise RuntimeError("kthvalue(): selected number k out of range for dimension 0")
+        import jittor as jt
+        from jittor._core.var import device_scope_like
+        with device_scope_like(input, prefer_reference=True):
+            return _KthValueResult(input.clone(), jt.array(0, dtype="int64").reshape(()))
     if dim < 0:
         dim += input.ndim
     if 1 <= k <= int(input.shape[dim]):
         res = _try_backend_order(input, dim, k, False, 1, keepdim)
+        def _contig_kth(v, idx):
+            if hasattr(v, "_storage_is_contiguous") and not v._storage_is_contiguous():
+                v = v.contiguous()
+            if hasattr(idx, "_storage_is_contiguous") and not idx._storage_is_contiguous():
+                idx = idx.contiguous()
+            return _KthValueResult(v, idx)
         if res is not None:
             v, idx = res
             if input.ndim == 1 and not keepdim:
-                return _KthValueResult(v.reshape(()), idx.reshape(()))
-            return _KthValueResult(v, idx)
+                return _contig_kth(v.reshape(()), idx.reshape(()))
+            return _contig_kth(v, idx)
         fast_k = try_dispatch("tensor.kthvalue", input, int(k), int(dim), bool(keepdim))
         if fast_k is not None:
             v, idx = fast_k
             if input.ndim == 1 and not keepdim:
-                return _KthValueResult(v.reshape(()), idx.reshape(()))
-            return _KthValueResult(v, idx)
+                return _contig_kth(v.reshape(()), idx.reshape(()))
+            return _contig_kth(v, idx)
     import jittor as jt
     # native jt.argsort returns (index, values); the torch_compat layer overrides
     # the module-level argsort to torch's indices-only. Handle both.
@@ -511,4 +557,8 @@ def kthvalue(input, k, dim=None, keepdim=False, keepdims=False):
         else:
             indices = indices.squeeze(dim)
             values = values.squeeze(dim)
+    if hasattr(values, "_storage_is_contiguous") and not values._storage_is_contiguous():
+        values = values.contiguous()
+    if hasattr(indices, "_storage_is_contiguous") and not indices._storage_is_contiguous():
+        indices = indices.contiguous()
     return _KthValueResult(values, indices)

@@ -478,15 +478,48 @@ class ProcessGroup:
             ops = getattr(jt.compile_extern, "nccl_ops", None)
             if ops is None:
                 raise _jittor_error()("NCCL process-group backend is unavailable")
+            raw_dtype = getattr(tensor, "dtype", None)
+            if raw_dtype is None:
+                dtype_str = ""
+            elif isinstance(raw_dtype, str):
+                dtype_str = raw_dtype
+            else:
+                from jittor._core.dtypes import dtype_name as _dtype_name
+                dtype_str = _dtype_name(raw_dtype)
+            if dtype_str == "bool":
+                if operation == "mean":
+                    raise RuntimeError("Cannot use ReduceOp.AVG with boolean inputs")
+                if operation == "sum":
+                    return ops.nccl_all_reduce(
+                        tensor.cast("uint8"), handle or 0, "max").cast("bool")
             if operation in ("sum", "mean"):
-                result = ops.nccl_all_reduce(tensor, handle or 0, "sum")
-                return result / self.size() if operation == "mean" else result
+                size = self.size()
+                if operation == "mean" and dtype_str == "uint8":
+                    reduced = ops.nccl_all_reduce(
+                        tensor.cast("int32"), handle or 0, "sum")
+                    return (reduced // size).cast("uint8")
+                if dtype_str and dtype_str not in (
+                        "float16", "bfloat16", "float32", "float64",
+                        "int32", "int64", "uint8"):
+                    result = self._all_reduce_from_gather(tensor, "sum")
+                else:
+                    result = ops.nccl_all_reduce(tensor, handle or 0, "sum")
+                if operation == "mean":
+                    if dtype_str in ("int8", "int16", "int32", "int64"):
+                        q = result // size
+                        return jt.where(
+                            (result < 0) & ((result % size) != 0),
+                            q + 1,
+                            q,
+                        ).cast(dtype_str)
+                    if dtype_str in ("uint8", "uint16", "uint32", "uint64"):
+                        return (result // size).cast(dtype_str)
+                    return result / size
+                return result
             if tensor.requires_grad:
                 raise NotImplementedError(
                     "NCCL non-sum process-group reductions do not support autograd")
             reduce_op = "prod" if operation == "product" else operation
-            from jittor._core.dtypes import dtype_name as _dtype_name
-            dtype_str = _dtype_name(tensor.dtype)
             if dtype_str == "bool":
                 return ops.nccl_all_reduce(
                     tensor.cast("uint8"), handle or 0, reduce_op).cast("bool")
@@ -519,7 +552,7 @@ class ProcessGroup:
                 backend or "active backend"))
 
     def _all_reduce_from_gather(self, tensor, operation):
-        if tensor.requires_grad:
+        if operation != "sum" and tensor.requires_grad:
             raise NotImplementedError(
                 "{} non-sum process-group reductions do not support autograd".format(
                     self._collective_backend().upper()))
@@ -529,7 +562,9 @@ class ProcessGroup:
         gathered = gathered.reshape((self.size(),) + tuple(tensor.shape))
         result = gathered[0]
         for rank in range(1, self.size()):
-            if operation == "max":
+            if operation == "sum":
+                result = result + gathered[rank]
+            elif operation == "max":
                 result = jt.maximum(result, gathered[rank])
             elif operation == "min":
                 result = jt.minimum(result, gathered[rank])

@@ -354,16 +354,17 @@ def _resize_impl(img, size, mode="nearest", align_corners=False, tf_mode=False):
         y = wid * w / W
     elif mode == "area":
         """
-        Area interpolation uses AdaptivePool2D to resize origin images.
+        Area interpolation uses AdaptiveAvgPool2D semantics for both
+        downsampling and upsampling.
         """
-        stride = (h // H, w // W)
-        assert stride[0] > 0 and stride[1] > 0
-        x, y = jt.meshgrid(jt.arange(0, H, 1), jt.arange(0, W, 1))
-        startH = jt.floor(x * h / H).int32()
-        endH = jt.ceil((x + 1) * h / H).int32()
+        if h <= 0 or w <= 0 or H <= 0 or W <= 0:
+            raise RuntimeError(f"area interpolation requires positive spatial sizes, got ({h}, {w}) -> ({H}, {W})")
+        x, y = jt.meshgrid(jt.arange(0, H, 1, dtype="int32"), jt.arange(0, W, 1, dtype="int32"))
+        startH = (x * h) // H
+        endH = ((x + 1) * h + H - 1) // H
         maxH = max(((i + 1) * h + H - 1) // H - (i * h) // H for i in range(H))
-        startW = jt.floor(y * w / W).int32()
-        endW = jt.ceil((y + 1) * w / W).int32()
+        startW = (y * w) // W
+        endW = ((y + 1) * w + W - 1) // W
         maxW = max(((i + 1) * w + W - 1) // W - (i * w) // W for i in range(W))
         pixel_count = (endH - startH) * (endW - startW)
         adaptive_output = img.reindex(
@@ -376,7 +377,10 @@ def _resize_impl(img, size, mode="nearest", align_corners=False, tf_mode=False):
             ],
             overflow_value=0,
         )
-        return adaptive_output.reduce("sum", [4, 5]) / pixel_count[None, None, ...]
+        res = adaptive_output.reduce("sum", [4, 5]) / pixel_count[None, None, ...]
+        if dtype_name(res.dtype) != dtype_name(img.dtype):
+            res = res.cast(img.dtype)
+        return res
     else:
         if tf_mode:
             x = hid * h / H
@@ -442,7 +446,7 @@ def _nearest_interpolate_1d(x, size, scale_factor, recompute_scale_factor=None):
         scale = (width / output_width) if (recompute_scale_factor and output_width > 0) else (1.0 / factor)
     if output_width <= 0:
         raise RuntimeError("output length must be positive")
-    if width == output_width:
+    if width == output_width and scale == 1.0:
         return x.clone()
     with device_scope_like(x, prefer_reference=True):
         positions = (jt.arange(output_width, dtype="float32") * scale).int64()

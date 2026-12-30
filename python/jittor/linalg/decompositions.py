@@ -15,7 +15,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.function import Function
 from ._helpers import (
     _cuda_eigh, _cuda_svd_reduced, _cusolver_ops, _dense, _host_lapack, _is_cupy,
-    _batching_aware, _conj_T, _diag_embed, _diag_of, _eye_like,
+    _batching_aware, _conj_T, _conj_transpose, _diag_embed, _diag_of, _eye_like,
     _linalg_errors_raise, _is_native_complex, _reconnect,
 )
 from .results import SVD
@@ -648,25 +648,18 @@ def eigvalsh(x, UPLO='L'):
     return w
 
 
-def _single_cholesky_with_info(np, mat, upper):
-    m = mat.shape[0]
-    if m == 0:
-        return np.empty_like(mat), 0
-    work = np.swapaxes(mat, -1, -2).conj() if upper else mat
+def _single_lower_cholesky_with_info(work):
+    m = work.shape[0]
     try:
         from scipy.linalg import lapack as _scipy_lapack
         potrf = _scipy_lapack.get_lapack_funcs("potrf", (work,))
         fac, info = potrf(work, lower=1, overwrite_a=False, clean=True)
-        if upper:
-            fac = np.swapaxes(fac, -1, -2).conj()
-        return fac.astype(mat.dtype, copy=False), int(info)
+        return fac.astype(work.dtype, copy=False), int(info)
     except Exception:
         pass
     try:
         fac = np.linalg.cholesky(work)
-        if upper:
-            fac = np.swapaxes(fac, -1, -2).conj()
-        return fac.astype(mat.dtype, copy=False), 0
+        return fac.astype(work.dtype, copy=False), 0
     except np.linalg.LinAlgError:
         pass
     L = np.zeros_like(work)
@@ -677,8 +670,6 @@ def _single_cholesky_with_info(np, mat, upper):
             s = work[j, j]
         diag = float(np.real(s))
         if not np.isfinite(diag) or diag <= 0.0:
-            if upper:
-                L = np.swapaxes(L, -1, -2).conj()
             return L, j + 1
         L[j, j] = np.sqrt(diag)
         if j + 1 < m:
@@ -687,8 +678,6 @@ def _single_cholesky_with_info(np, mat, upper):
             else:
                 rem = work[j + 1 :, j]
             L[j + 1 :, j] = rem / L[j, j]
-    if upper:
-        L = np.swapaxes(L, -1, -2).conj()
     return L, 0
 
 
@@ -696,36 +685,36 @@ def _make_cholesky_ex_forward(upper):
     @_host_lapack
     def _cholesky_ex_forward(np, data):
         import numpy as host_np
+
         a = data["inputs"][0]
-        L_out = data["outputs"][0]
-        info_out = data["outputs"][1]
+        factor_out, info_out = data["outputs"]
+        if a.size == 0:
+            info_out.fill(0)
+            return
+
+        # Both the batched solver and its per-matrix recovery path read only
+        # the lower triangle. Convert the selected triangle just once per batch.
         m = a.shape[-1]
-        if m == 0 or a.size == 0:
-            info_out.fill(0)
-            return
-        flat_a = a.reshape((-1, m, m))
-        batch_n = flat_a.shape[0]
-        if batch_n == 0:
-            info_out.fill(0)
-            return
-        work = np.swapaxes(flat_a, -1, -2).conj() if upper else flat_a
+        flat = a.reshape((-1, m, m))
+        work = _conj_transpose(flat) if upper else flat
         try:
             with _linalg_errors_raise(np):
-                fac = np.linalg.cholesky(work)
-            if upper:
-                fac = np.swapaxes(fac, -1, -2).conj()
-            np.copyto(L_out, fac.reshape(a.shape))
-            info_out.fill(0)
-            return
+                factor = np.linalg.cholesky(work)
         except Exception:
-            pass
-        host_a = np.asnumpy(flat_a) if _is_cupy(np) else flat_a
-        flat_L = host_np.empty_like(host_a)
-        flat_info = host_np.empty((batch_n,), dtype=host_np.int32)
-        for i in range(batch_n):
-            flat_L[i], flat_info[i] = _single_cholesky_with_info(host_np, host_a[i], upper)
-        np.copyto(L_out, np.asarray(flat_L.reshape(a.shape)))
-        np.copyto(info_out, np.asarray(flat_info))
+            # A failing batched call does not tell us which minors failed.
+            host = np.asnumpy(work) if _is_cupy(np) else work
+            factors = host_np.empty_like(host)
+            info = host_np.empty(len(host), dtype=host_np.int32)
+            for i, matrix in enumerate(host):
+                factors[i], info[i] = _single_lower_cholesky_with_info(matrix)
+            factor = np.asarray(factors)
+            np.copyto(info_out, np.asarray(info))
+        else:
+            info_out.fill(0)
+        if upper:
+            factor = _conj_transpose(factor)
+        np.copyto(factor_out, factor.reshape(a.shape))
+
     return _cholesky_ex_forward
 
 
