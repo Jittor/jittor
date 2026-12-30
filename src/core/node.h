@@ -44,6 +44,8 @@ inline uint8& construction_node_order() {
 // Non-zero while lived_nodes is being maintained in a build without
 // NODE_MEMCHECK; set by check_graph's setter (graph.cc).
 EXTERN_LIB int node_track_lived;
+EXTERN_LIB bool is_inference_mode_enabled();
+EXTERN_LIB bool set_inference_mode_enabled(bool enabled);
 
 inline static Node* get_node(int64 id) 
 { return  lived_nodes_id.count(id) ? lived_nodes_id[id] : nullptr; }
@@ -159,6 +161,10 @@ struct VarFlags {
         // GraphedModule whose bytes are overwritten on every replay. Backend
         // static-weight layout caches must never cache or freeze this storage.
         _capture_dynamic_input,
+        // Created inside torch.inference_mode() or as a view/alias of one.
+        // Rejects in-place writes outside inference_mode, requires_grad_(True)
+        // outside inference_mode, and being saved for backward in autograd.
+        _inference_tensor,
         _end,
     };
 };

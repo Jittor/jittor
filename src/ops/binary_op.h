@@ -23,6 +23,7 @@ struct BinaryOp final : Op {
     static VarPtr forward_before_construct(Var* x, Var* y, NanoString op);
     
     const char* name() const override { return "binary"; }
+    bool saves_input_for_backward(int input_idx) const override;
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     void infer_shape() override;
     void run() override;

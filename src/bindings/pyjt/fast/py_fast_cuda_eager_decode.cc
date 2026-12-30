@@ -1507,7 +1507,9 @@ static bool resolve_cuda_mutable_dst(
     if (!var_holder_is_detached_or_no_grad(dst_holder)) return false;
     Var* dst = dst_holder->var;
     if (!dst || dst->num <= 0 || !dst->is_contiguous()
-            || dst->flag(VarFlags::_kept) || dst->flag(VarFlags::_execution_failed))
+            || dst->flag(VarFlags::_kept) || dst->flag(VarFlags::_execution_failed)
+            || PREDICT_BRANCH_NOT_TAKEN(
+                dst->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled()))
         return false;
     if (!var_targets_accel(dst, accel_backend))
         return false;
@@ -2173,7 +2175,9 @@ static bool resolve_cpu_mutable_dst(PyObject* dst_obj, MutableCudaDst& out) {
     if (!var_holder_is_detached_or_no_grad(dst_holder)) return false;
     Var* dst = dst_holder->var;
     if (!dst || dst->num <= 0 || !dst->is_contiguous()
-            || dst->flag(VarFlags::_kept) || dst->flag(VarFlags::_execution_failed))
+            || dst->flag(VarFlags::_kept) || dst->flag(VarFlags::_execution_failed)
+            || PREDICT_BRANCH_NOT_TAKEN(
+                dst->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled()))
         return false;
     if (dst->placement.explicit_backend && dst->placement.device.backend != BackendId::Cpu)
         return false;
@@ -2801,7 +2805,9 @@ static bool try_cuda_eager_scalar_expr_setitem(
     if (!var_holder_is_detached_or_no_grad(dst_holder)) return false;
     Var* dv = dst_holder->var;
     Var* sv = src_holder->var;
-    if (!dv || !sv || !dv->mem_ptr || !dv->is_finished() || sv->is_finished())
+    if (!dv || !sv || !dv->mem_ptr || !dv->is_finished() || sv->is_finished()
+            || PREDICT_BRANCH_NOT_TAKEN(
+                dv->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled()))
         return false;
     // Only evaluate directly into `dst` without materializing `sv` when `sv`
     // cannot be observed after this statement returns. A retained Python RHS
@@ -3141,7 +3147,10 @@ static bool try_cuda_lazy_setitem_basic(
     if (dst_holder->view || dst_holder->views) return false;
     Var* dv = dst_holder->var;
     Var* sv = src_holder->var;
-    if (!dv || !sv || dv == sv || sv->is_finished()) return false;
+    if (!dv || !sv || dv == sv || sv->is_finished()
+            || PREDICT_BRANCH_NOT_TAKEN(
+                dv->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled()))
+        return false;
     if (dv->share_src || dv->capture_owners || dv->is_meta
             || dv->flag(VarFlags::_kept) || dv->flag(VarFlags::_execution_failed)
             || dv->num <= 0 || !dv->is_contiguous() || !var_targets_cuda(dv))
@@ -3688,6 +3697,9 @@ bool cuda_fast_inplace_arith_impl(
 
     auto* dst_holder = GET_RAW_PTR(VarHolder, dst_obj);
     Var* dst = dst_holder->var;
+    if (dst && PREDICT_BRANCH_NOT_TAKEN(
+            dst->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled()))
+        return false;
     const bool no_grad_now = runtime_flag_no_grad();
     if (!no_grad_now && (dst_holder->get_requires_grad() || !dst->is_stop_grad()))
         return false;
