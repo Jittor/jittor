@@ -378,6 +378,18 @@ class Capture:
     def bind_parameters(self, values):
         return self._bind(values, replay_buffers=False)
 
+    def replay_leaves(self, leaves):
+        """Keep a materialized weight alive after the owner's release hook."""
+        resolve_shape = _parameter_shape.get()
+        if resolve_shape is None:
+            return leaves
+        slots = {key for owner, _, key in self.slots if isinstance(owner, Module)}
+        return [
+            leaf.detach() if (leaf is value and value.id in slots and value.requires_grad
+                              and resolve_shape(value) is not None) else leaf
+            for value, leaf in zip(self.values, leaves)
+        ]
+
     def replay(self, values):
         return self._bind(values, replay_buffers=True)
 

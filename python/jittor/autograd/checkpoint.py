@@ -283,6 +283,10 @@ class _Rematerialize(Function):
     def _vjp(self, leaves, grad_outputs):
         import jittor as jt
 
+        # A managed holder may be empty again by the time backward reads
+        # the weight. Only the private VJP uses dispatch-local leaves. The
+        # caller still accumulates on the original holder exactly once.
+        leaves = self.capture.replay_leaves(leaves)
         with _rematerialization_scope(), jt.enable_grad(), jt.flag_scope(
             auto_graph_replay=0, **self.amp_flags
         ), self.context_fn(), self.capture.replay(leaves) as fn:

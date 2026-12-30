@@ -514,3 +514,59 @@ def test_checkpoint_preserves_pending_random_draws(native_device):
     expected = run(False)
     for actual, reference in zip(run(True), expected):
         np.testing.assert_array_equal(actual, reference)
+
+
+def test_checkpoint_reentrant_empty_holder_matches_eager(native_device):
+    from jittor.compat.torch.gradient_task import partitioned_parameter_backward_scope
+
+    def run(recompute):
+        layer = torch.nn.Linear(2, 1, bias=False, device=native_device)
+        holder = layer.weight
+        full = torch.tensor([[2., 3.]], device=native_device)
+        x = torch.tensor([[4., 5.]], device=native_device, requires_grad=True)
+        events = []
+        accumulated = []
+
+        def materialize(module, args):
+            assert module.weight is holder and not holder.numel()
+            holder.data = full.detach().clone()
+            events.append("pre")
+
+        def release(module, args, output):
+            assert module.weight is holder
+            holder.data = torch.empty(0, device=native_device)
+            events.append("post")
+
+        def accumulated_grad(parameter):
+            assert parameter is holder
+            accumulated.append(snapshot(parameter.grad))
+
+        def shape(parameter):
+            return tuple(full.shape) if parameter is holder else None
+
+        def layout(parameter, gradient):
+            return gradient.contiguous() if parameter is holder else None
+
+        if recompute:
+            holder.data = torch.empty(0, device=native_device)
+            layer.register_forward_pre_hook(materialize)
+            layer.register_forward_hook(release)
+        else:
+            holder.data = full.detach().clone()
+        holder.register_post_accumulate_grad_hook(accumulated_grad)
+        with partitioned_parameter_backward_scope(shape, layout):
+            result = checkpoint(layer, x) if recompute else layer(x)
+            result.sum().backward()
+        assert layer.weight is holder
+        if recompute:
+            assert not holder.numel()
+            assert events == ["pre", "post"] * 2
+        assert len(accumulated) == 1
+        np.testing.assert_array_equal(accumulated[0], [[4., 5.]])
+        return snapshot(result), snapshot(x.grad), snapshot(holder.grad)
+
+    eager = run(False)
+    replay = run(True)
+    for original, rematerialized, expected in zip(eager, replay, ([[23.]], [[2., 3.]], [[4., 5.]])):
+        np.testing.assert_array_equal(original, expected)
+        np.testing.assert_array_equal(rematerialized, original)
