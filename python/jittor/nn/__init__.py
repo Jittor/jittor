@@ -33,6 +33,14 @@ from .fused_moe import (
     moe_sum,
     moe_unpermute,
 )
+from .moe_routing import (
+    moe_batched_align_block_size,
+    moe_grouped_align_block_size,
+    moe_grouped_topk,
+    moe_hash_route,
+    moe_permute,
+    moe_topk,
+)
 from .hadamard import hadamard_transform
 from .paged_attention import paged_attention, reshape_and_cache
 from .serving_ops import (
