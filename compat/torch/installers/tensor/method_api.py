@@ -13,9 +13,9 @@ from ...tensor_layout import (
 from ...amp import _autocast_state, _preserve_autocast_arithmetic, _cuda_autocast_fp32_input
 from ...types import _PYTHON_SCALAR_DTYPES, _make_cpu_resident, _make_cuda_resident, _normalize_device_arg, _var_is_cpu_resident
 from ....stub_policy import degraded as _degraded, unimplemented as _unimplemented
-from ..core import _promote_pair
+from ..core import _promote_pair, _write_tensor_out
 from . import interleaved_rope
-from .arithmetic import _half_scalar_product, _scaled_add_operands
+from .arithmetic import _half_scalar_product, _prepare_add_sub, _scaled_add_sub
 
 _owner = import_module(__package__)
 _NativeVar = _owner.jt.Var
@@ -1419,70 +1419,36 @@ def _dense_arithmetic_operand(other):
     return other.to_dense() if isinstance(other, _SparseCOO) else other
 
 
-def _add_number(value):
-    if isinstance(value, _NativeVar):
-        if value.ndim or value.requires_grad:
-            raise TypeError("add expects a number for alpha")
-        return value.item()
-    if isinstance(value, _owner.np.generic) and value.dtype.kind in "biufc":
-        value = value.item()
-    if not isinstance(value, (int, float, complex)):
-        raise TypeError("add expects numeric scalars")
-    return value
+def _add_sub(input, other, alpha, *, subtract=False, inplace=False, out=None):
+    left = _dense_arithmetic_operand(input)
+    right = _dense_arithmetic_operand(other)
+    _check_meta_binary_devices(left, right)
+    left, right, alpha, common = _prepare_add_sub(
+        left, right, alpha, subtract=subtract, inplace=inplace)
+    if (inplace and not subtract and _CUDA_FAST_INPLACE_ADD is not None
+            and isinstance(right, _NativeVar)
+            and isinstance(alpha, (int, float)) and not isinstance(alpha, bool)
+            and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
+            and _CUDA_FAST_INPLACE_ADD(left, right, float(alpha))):
+        return input
+    if _preserve_autocast_arithmetic():
+        with _owner.jt.flag_scope(amp_reg=_owner.jt.amp_flags.disabled):
+            result = _scaled_add_sub(left, right, alpha, common, subtract)
+    else:
+        result = _scaled_add_sub(left, right, alpha, common, subtract)
+    if inplace:
+        return _write_inplace_arithmetic_result(input, result, fresh_result=True)
+    if out is not None:
+        return _write_tensor_out(out, result, "sub" if subtract else "add", (input, other))
+    return result
 
 
 def _add(input, other, *, alpha=1, out=None):
-    input = _dense_arithmetic_operand(input)
-    other = _dense_arithmetic_operand(other)
-    _check_meta_binary_devices(input, other)
-    numbers_only = not isinstance(input, _NativeVar) and not isinstance(other, _NativeVar)
-    if numbers_only or type(alpha) is not int or alpha != 1:
-        # Check the promoted dtype before value shortcuts such as 1.0 == 1.
-        if not isinstance(input, _NativeVar):
-            input = _add_number(input)
-        if not isinstance(other, _NativeVar):
-            other = _add_number(other)
-        alpha = _add_number(alpha)
-        namespace = get_install_context(_owner.jt).target_namespace
-        dtype = namespace.result_type(input, other)
-        if isinstance(alpha, int) and not -(1 << 63) <= alpha < (1 << 64):
-            raise OverflowError("alpha is outside the integer scalar range")
-        if isinstance(alpha, bool) and dtype != namespace.bool:
-            raise RuntimeError("Boolean alpha only supported for Boolean results.")
-        if isinstance(alpha, float) and not (dtype.is_floating_point or dtype.is_complex):
-            raise RuntimeError("For integral input tensors, alpha must not be a floating point number.")
-        if isinstance(alpha, complex) and not dtype.is_complex:
-            raise RuntimeError("For non-complex input tensors, alpha must not be a complex number.")
-        if numbers_only:
-            input = namespace.tensor(input, dtype=dtype)
-        if dtype == namespace.bool:
-            # Keep the right operand's broadcast shape when zeroing its contribution.
-            if not alpha:
-                other = other * False if isinstance(other, _NativeVar) else False
-            alpha = 1
-    if alpha != 1:
-        input, other = _scaled_add_operands(input, other, alpha)
-    result = input + other
-    if out is not None:
-        return _owner._assign_out(out, result)
-    return result
+    return _add_sub(input, other, alpha, out=out)
 
 
 def _sub(input, other, *, alpha=1, out=None):
-    input = _dense_arithmetic_operand(input)
-    other = _dense_arithmetic_operand(other)
-    if _preserve_autocast_arithmetic():
-        with _owner.jt.flag_scope(amp_reg=_owner.jt.amp_flags.disabled):
-            if alpha != 1:
-                input, other = _scaled_add_operands(input, other, alpha)
-            result = input - other
-    else:
-        if alpha != 1:
-            input, other = _scaled_add_operands(input, other, alpha)
-        result = input - other
-    if out is not None:
-        return _owner._assign_out(out, result)
-    return result
+    return _add_sub(input, other, alpha, subtract=True, out=out)
 
 
 def _invert(self):
@@ -4508,48 +4474,12 @@ def _write_inplace_arithmetic_result(self, value, *, fresh_result=False):
     return _ip(self, value, preserve_storage=True, fresh_result=fresh_result)
 
 
-def _inplace_add_sub(self, other, alpha, subtract=False):
-    if (not subtract and _CUDA_FAST_INPLACE_ADD is not None
-            and isinstance(other, _NativeVar)
-            and isinstance(alpha, (int, float)) and not isinstance(alpha, bool)
-            and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
-            and _CUDA_FAST_INPLACE_ADD(self, other, float(alpha))):
-        return self
-    other = _dense_arithmetic_operand(other)
-    if subtract and (
-            _jittor_dtype_name(self.dtype) == "bool"
-            or isinstance(other, bool)
-            or (isinstance(other, _NativeVar)
-                and _jittor_dtype_name(other.dtype) == "bool")):
-        if type(alpha) is int and not -(1 << 63) <= alpha < (1 << 64):
-            raise OverflowError("alpha is outside the integer scalar range")
-        self._check_inplace_autograd()
-        raise RuntimeError("Subtraction with bool tensors is not supported")
-    if type(alpha) is int and alpha == 1:
-        # The default does not need a scale operator or an intermediate
-        # tensor. In particular, multiplying a bool RHS by 1 promotes it.
-        value = self - other if subtract else self + other
-    elif (not subtract and type(alpha) in (int, bool)
-            and _jittor_dtype_name(self.dtype) == "bool"
-            and (isinstance(other, bool)
-                 or (isinstance(other, _NativeVar)
-                     and _jittor_dtype_name(other.dtype) == "bool"))):
-        # Boolean alpha is logical, after the scalar integer-range check.
-        if not -(1 << 63) <= alpha < (1 << 64):
-            raise OverflowError("alpha is outside the integer scalar range")
-        value = self + (other if alpha else False)
-    else:
-        left, scaled_other = _scaled_add_operands(self, other, alpha)
-        value = left - scaled_other if subtract else left + scaled_other
-    return _write_inplace_arithmetic_result(self, value, fresh_result=True)
-
-
 def _api_add(self, o, alpha=1):
-    return _inplace_add_sub(self, o, alpha)
+    return _add_sub(self, o, alpha, inplace=True)
 
 
 def _api_sub(self, o, alpha=1):
-    return _inplace_add_sub(self, o, alpha, subtract=True)
+    return _add_sub(self, o, alpha, subtract=True, inplace=True)
 
 
 def _inplace_saved_input(self, other):

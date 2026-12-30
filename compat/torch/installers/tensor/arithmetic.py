@@ -12,31 +12,89 @@ from ...tensor_state import compatibility_owner
 from ...types import _device_type_name, _dtype_to_str
 
 
-def _scaled_add_operands(left, right, alpha):
-    """Apply alpha after promotion, including the CPU Half range check."""
-    if isinstance(alpha, np.generic) and alpha.dtype.kind in "biuf":
-        alpha = alpha.item()
+def _add_sub_number(value, name):
+    if isinstance(value, jt.Var):
+        if value.ndim or value.requires_grad:
+            raise TypeError(f"{name} expects a number for alpha")
+        return value.item()
+    if isinstance(value, np.generic) and value.dtype.kind in "biufc":
+        value = value.item()
+    if not isinstance(value, (int, float, complex)):
+        raise TypeError(f"{name} expects numeric scalars")
+    return value
+
+
+def _boolean_operand(value):
+    if isinstance(value, jt.Var):
+        return var_dtype_name(value) == "bool"
+    return isinstance(value, (bool, np.bool_))
+
+
+def _prepare_add_sub(left, right, alpha, *, subtract, inplace):
+    """Check the original operands before scaling or entering an eager writer."""
+    name = "sub" if subtract else "add"
+    default_scale = type(alpha) is int and alpha == 1
+    if not default_scale:
+        alpha = _add_sub_number(alpha, name)
+        if isinstance(alpha, int) and not -(1 << 63) <= alpha < (1 << 64):
+            raise OverflowError("alpha is outside the integer scalar range")
+    if subtract and (_boolean_operand(left) or _boolean_operand(right)):
+        if inplace:
+            left._check_inplace_autograd()
+        raise RuntimeError("Subtraction with bool tensors is not supported")
+    has_tensor = isinstance(left, jt.Var) or isinstance(right, jt.Var)
+    if has_tensor and default_scale:
+        return left, right, alpha, None
+
+    # Check the scalar category before value shortcuts such as 1.0 == 1.
     if not isinstance(left, jt.Var):
-        return left, right * alpha
-    common = left_dtype = var_dtype_name(left)
-    if isinstance(right, jt.Var):
-        right_dtype = var_dtype_name(right)
-        has_half = "float16" in (left_dtype, right_dtype)
-        # Scale in the common dtype. Multiplying a narrow integer first
-        # can wrap even when the result is floating point.
-        if left_dtype != right_dtype:
-            namespace = get_install_context(jt).target_namespace
-            common = _dtype_to_str(namespace.result_type(left, right))
-            if common is not None:
-                if has_half and left_dtype != common:
-                    left = left.cast(common)
-                if right_dtype != common:
-                    right = right.cast(common)
-    if common == "float16" and isinstance(alpha, (int, float)) and _device_type_name(left.device) == "cpu":
-        if abs(alpha) > 65504 and math.isfinite(alpha):
-            raise RuntimeError("value cannot be converted to type c10::Half without overflow")
-        alpha = float(np.float16(alpha))
-    return left, right * alpha
+        left = _add_sub_number(left, name)
+    if not isinstance(right, jt.Var):
+        right = _add_sub_number(right, name)
+    namespace = get_install_context(jt).target_namespace
+    dtype = namespace.result_type(left, right)
+    if isinstance(alpha, bool) and dtype != namespace.bool:
+        raise RuntimeError("Boolean alpha only supported for Boolean results.")
+    if isinstance(alpha, float) and not (dtype.is_floating_point or dtype.is_complex):
+        raise RuntimeError("For integral input tensors, alpha must not be a floating point number.")
+    if isinstance(alpha, complex) and not dtype.is_complex:
+        raise RuntimeError("For non-complex input tensors, alpha must not be a complex number.")
+    if not has_tensor:
+        left = namespace.tensor(left, dtype=dtype)
+    if dtype == namespace.bool:
+        # Multiplication by an integer would promote the RHS. Keep even a
+        # zero contribution on its original device and in its original shape.
+        if not alpha:
+            right = right * False if isinstance(right, jt.Var) else False
+        alpha = 1
+    return left, right, alpha, _dtype_to_str(dtype)
+
+
+def _scaled_add_sub(left, right, alpha, common, subtract):
+    """Scale in the promoted dtype and round CUDA reduced floats only once."""
+    if alpha == 1:
+        return left - right if subtract else left + right
+    work = common
+    if common in ("float16", "bfloat16"):
+        ref = left if isinstance(left, jt.Var) else right
+        device = _device_type_name(ref.device)
+        # A CPU scalar tensor may accompany a device-resident RHS.
+        if device == "cpu" and ref.ndim == 0 and isinstance(right, jt.Var):
+            device = _device_type_name(right.device)
+        if device == "cuda":
+            work = "float32"
+        elif device == "cpu" and common == "float16":
+            if abs(alpha) > 65504 and math.isfinite(alpha):
+                raise RuntimeError("value cannot be converted to type c10::Half without overflow")
+            alpha = float(np.float16(alpha))
+    # A Python scalar can promote a narrow tensor even on the left.
+    if isinstance(left, jt.Var) and var_dtype_name(left) != work:
+        left = left.cast(work)
+    if isinstance(right, jt.Var) and var_dtype_name(right) != work:
+        right = right.cast(work)
+    scaled = right * alpha
+    result = left - scaled if subtract else left + scaled
+    return result.cast(common) if work != common else result
 
 
 def _round_half_gradient(grad):
