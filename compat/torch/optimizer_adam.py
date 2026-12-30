@@ -14,7 +14,7 @@ from jittor.optim.algorithms.adam import apply_adam_update
 from .context import get_install_context
 from . import tensor_object_state as _tensor_object_state
 from .installers.tensor.method_api import (
-    _optimizer_write_scope, _optimizer_update, _optimizer_update_many,
+    _optimizer_write_scope, _optimizer_update, _optimizer_update_many, _OPTIMIZER_META_GETTER,
 )
 from .installers.tensor.autograd_api import _grad_set, _rg_get
 from ..diagnostics import EXPECTED, swallowed
@@ -156,13 +156,13 @@ class _AdamStep:
         return int(self) == int(other)
 
     def set(self, value):
-        self.value = value
         if self.counter is not None:
             with jt.no_grad():
                 if type(self.counter) is jt.Var:
                     self.counter._copy_into(jt.full_like(self.counter, value))
                 else:
                     self.counter.fill_(value)
+        self.value = value
 
 class _AdamSteps(list):
     """Native step bookkeeping backed by Torch's mutable scalar state.
@@ -274,6 +274,7 @@ _ADAM_METADATA_PROTOCOL = (
     )),
     (_AdamStep.value, _AdamStep.value.fget, _AdamStep.value.fget.__code__,
      _AdamStep.value.fset, _AdamStep.value.fset.__code__),
+    _OPTIMIZER_META_GETTER,
 )
 
 def _adam_metadata_batch(group, grads, steps, advance=False):
@@ -339,6 +340,7 @@ _BATCH_UPDATE_PROTOCOL = (
         ("type", type), ("list", list), ("tuple", tuple), ("len", len),
         ("zip", zip), ("getattr", getattr), ("any", any),
     )),
+    _OPTIMIZER_META_GETTER,
 )
 
 _CACHED_OPT_API = _CACHED_STEP_CAPTURE = None
@@ -355,6 +357,28 @@ def _get_step_capture():
         from jittor._runtime import step_capture as _mod
         _CACHED_STEP_CAPTURE = _mod
     return _CACHED_STEP_CAPTURE
+
+def _check_adam_inference_writes(groups):
+    """Check all active destinations before advancing any group or step."""
+    for group in groups:
+        targets = group["params"], group["m"], group["values"]
+        steps = group.get("_torch_steps")
+        if not jt.core._optimizer_may_write_inference(targets, steps, _AdamStep):
+            continue
+        steps = steps or ()
+        # Only tagged destinations or noncanonical metadata need Python.
+        # Gradients are read-only and inactive rows have no writes.
+        for i, (p, m, v, g) in enumerate(zip(*targets, group.get("grads") or ())):
+            if g is None:
+                continue
+            step = steps[i] if i < len(steps) else None
+            counter = step.counter if isinstance(step, _AdamStep) else step
+            for target in (p, m, v, counter):
+                if (isinstance(target, jt.Var) and jt.core.Var._is_inference(target)
+                        and p.requires_grad and isinstance(g, jt.Var) and g.shape == p.shape):
+                    jt.flags.node_order = 0
+                    jt.core.Var._check_inplace_autograd(target)
+
 
 def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay):
     _api = _get_opt_api()
@@ -434,6 +458,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
             object.__setattr__(
                 self, "_torch_backward_advanced_n_step", False)
         return native_fsdp_loss if native_fsdp_loss is not None else loss
+    _check_adam_inference_writes(self.param_groups)
     step_capture = _get_step_capture()
     if not getattr(self, "_torch_backward_advanced_n_step", False):
         self.n_step = int(getattr(self, "n_step", 0)) + 1

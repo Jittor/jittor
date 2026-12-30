@@ -990,8 +990,20 @@ bool optimizer_function_bindings(PyObject* function, PyObject* expected) {
     return true;
 }
 
+// Torch's unbound-method dispatcher forwards private optimizer fields.
+// Accept only its original getter and code, never a replacement metaclass.
+bool optimizer_plain_meta(PyTypeObject* meta, PyObject* expected) {
+    if (meta->tp_getattro == PyType_Type.tp_getattro) return true;
+    if (!PyTuple_CheckExact(expected) || PyTuple_GET_SIZE(expected) != 4
+            || ((PyObject*)meta != PyTuple_GET_ITEM(expected, 0)
+                && (PyObject*)meta != PyTuple_GET_ITEM(expected, 1))) return false;
+    auto* getter = optimizer_type_field((PyObject*)meta, "__getattribute__");
+    return getter == PyTuple_GET_ITEM(expected, 2)
+        && optimizer_function_code(getter, PyTuple_GET_ITEM(expected, 3));
+}
+
 bool optimizer_adam_protocol(PyObject* protocol, PyObject* types) {
-    if (!PyTuple_CheckExact(protocol) || PyTuple_GET_SIZE(protocol) != 11
+    if (!PyTuple_CheckExact(protocol) || PyTuple_GET_SIZE(protocol) != 12
             || !PyTuple_CheckExact(types) || PyTuple_GET_SIZE(types) != 3)
         return false;
     auto* step_type = PyTuple_GET_ITEM(protocol, 0);
@@ -1063,7 +1075,7 @@ bool optimizer_adam_protocol(PyObject* protocol, PyObject* types) {
     for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(types); ++i) {
         auto* type = PyTuple_GET_ITEM(types, i);
         if (!PyType_Check(type)
-                || Py_TYPE(type)->tp_getattro != PyType_Type.tp_getattro
+                || !optimizer_plain_meta(Py_TYPE(type), PyTuple_GET_ITEM(protocol, 11))
                 || optimizer_type_field(type, "shape") != PyTuple_GET_ITEM(protocol, 3)
                 || optimizer_type_field(type, "__getattribute__") != PyTuple_GET_ITEM(protocol, 5))
             return false;
@@ -1095,6 +1107,26 @@ PyObject* optimizer_adam_counter(PyObject* value, PyObject* step_type,
 }
 
 static bool is_plain_or_tracked_param_list(PyObject* obj);
+
+bool optimizer_may_write_inference(PyObject* groups, PyObject* steps, PyObject* step_type) {
+    if (is_inference_mode_enabled()) return false;
+    if (!PyTuple_CheckExact(groups)) return true;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(groups); ++i) {
+        auto* targets = PyTuple_GET_ITEM(groups, i);
+        if (!PyTuple_CheckExact(targets) && !is_plain_or_tracked_param_list(targets)) return true;
+        for (Py_ssize_t j = 0; j < PySequence_Fast_GET_SIZE(targets); ++j) {
+            auto* obj = PySequence_Fast_GET_ITEM(targets, j);
+            if (PyObject_TypeCheck(obj, &PyjtVarHolder.ht_type)
+                    && GET_RAW_PTR(VarHolder, obj)->is_inference()) return true;
+        }
+    }
+    if (!steps || steps == Py_None) return false;
+    if (!is_plain_or_tracked_param_list(steps) || !step_type || !PyType_Check(step_type)
+            || optimizer_type_field(step_type, "counter")) return true;
+    for (Py_ssize_t i = 0; i < PyList_GET_SIZE(steps); ++i)
+        if (!optimizer_adam_counter(PyList_GET_ITEM(steps, i), step_type, true)) return true;
+    return false;
+}
 
 PyObject* try_optimizer_adam_entries(PyObject* group, PyObject* gradients,
     PyObject* steps, PyObject* types, PyObject* protocol, bool advance) {
@@ -1250,7 +1282,7 @@ bool gradient_publication_protocol(PyObject* types, PyObject* protocol) {
 
 namespace {
 bool optimizer_batch_policy(PyObject* protocol, PyObject* writer) {
-    if (!PyTuple_CheckExact(protocol) || PyTuple_GET_SIZE(protocol) != 3
+    if (!PyTuple_CheckExact(protocol) || PyTuple_GET_SIZE(protocol) != 4
             || !PyFunction_Check(PyTuple_GET_ITEM(protocol, 0))) return false;
     auto* function = PyTuple_GET_ITEM(protocol, 0);
     return optimizer_function_code(function, PyTuple_GET_ITEM(protocol, 1))
@@ -1280,9 +1312,9 @@ bool optimizer_plain_type_dicts(PyTypeObject* type,
 // Ordinary function lookup cannot run Python. A metaclass or descriptor can;
 // leave those to the original getter rather than calling them speculatively.
 int optimizer_plain_writer(PyTypeObject* type, PyObject* writer, PyObject* key,
-                           std::unordered_set<PyTypeObject*>& checked) {
+                           std::unordered_set<PyTypeObject*>& checked, PyObject* protocol) {
     auto* meta = Py_TYPE(type);
-    if (meta->tp_getattro != PyType_Type.tp_getattro
+    if (!optimizer_plain_meta(meta, PyTuple_GET_ITEM(protocol, 3))
             || !optimizer_plain_type_dicts(type, checked)
             || !optimizer_plain_type_dicts(meta, checked)
             || _PyType_Lookup(meta, key)) return -1;
@@ -1340,7 +1372,7 @@ PyObject* try_pack_optimizer_updates(PyObject* active, PyObject* updates,
                     || !canonical_optimizer_holder(value, types)) Py_RETURN_NONE;
             auto* type = Py_TYPE(target);
             if (writers.insert(type).second
-                    && optimizer_plain_writer(type, writer, key.obj, checked) != 1) {
+                    && optimizer_plain_writer(type, writer, key.obj, checked, protocol) != 1) {
                 if (PyErr_Occurred()) return nullptr;
                 Py_RETURN_NONE;
             }
@@ -1369,7 +1401,7 @@ PyObject* try_optimizer_writers(PyObject* targets, PyObject* writer, PyObject* p
             ? PyTuple_GET_ITEM(targets, i) : PyList_GET_ITEM(targets, i);
         auto* type = Py_TYPE(target);
         if (!writers.insert(type).second) continue;
-        auto matches = optimizer_plain_writer(type, writer, key.obj, checked);
+        auto matches = optimizer_plain_writer(type, writer, key.obj, checked, protocol);
         if (PyErr_Occurred()) return nullptr;
         if (matches < 0) Py_RETURN_NONE;
         if (!matches) Py_RETURN_FALSE;

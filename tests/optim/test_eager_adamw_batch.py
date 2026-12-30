@@ -119,3 +119,36 @@ def test_cuda_host_step_admission_and_pending_gradient(dtype):
         p = p * (1 - lr * decay) - lr * m / (1 - beta1**4) / denom
         for value, expected in zip(second[:3], (p, m, v)):
             np.testing.assert_allclose(value.numpy(), expected, rtol=2e-5, atol=2e-6)
+
+
+@pytest.mark.parametrize("slot", [0, 1, 2, "counter"])
+def test_eager_adamw_rejects_inference_before_launch(slot):
+    step = _device_entry()
+    if slot == "counter" and not capability.check_accelerator("cuda", backend=jt).enabled:
+        pytest.skip("only CUDA accepts host step counters")
+    with jt.runtime.scope(use_cuda=1), jt.no_grad(), forbid_backend_fallbacks():
+        first, last = _entry(17, 0), list(_entry(17, 3))
+        previous = jt.core._is_inference_mode_enabled()
+        try:
+            jt.core._set_inference_mode_enabled(True)
+            if slot == "counter":
+                with jt.runtime.scope(use_cuda=0):
+                    target = jt.array(3., dtype="float32").stop_grad().sync()
+                last[4] = (3, target)
+            else:
+                target = last[slot] = _entry(17, 3)[slot]
+        finally:
+            jt.core._set_inference_mode_enabled(previous)
+        assert target._is_inference()
+        rows = [first, tuple(last)]
+        before = _versions(rows)
+        version = tuple(target._saved_storage_version())
+        with pytest.raises(RuntimeError, match="Inplace update to inference tensor"):
+            step(rows, *_ARGS)
+        assert _versions(rows) == before
+        assert tuple(target._saved_storage_version()) == version
+        if slot == "counter":
+            assert target.item() == 3.
+        for row in rows:
+            for value, initial in zip(row[:4], _values(17)):
+                np.testing.assert_array_equal(value.numpy(), initial)

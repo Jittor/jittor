@@ -98,3 +98,22 @@ def test_zero_distinguishes_nested_and_adjacent_external_ranges(device):
     np.testing.assert_array_equal(saved.cpu().numpy(), np.full(4, 6.))
     np.testing.assert_array_equal(owner.cpu().numpy(), [0.] * 16 + [1.] * 8)
     np.testing.assert_array_equal(unrelated.cpu().numpy(), np.full(8, 7.))
+
+
+def test_zero_grad_rejects_late_inference_before_zeroing(device):
+    p, q = [torch.nn.Parameter(torch.ones(4, device=device)) for _ in range(2)]
+    opt = torch.optim.AdamW([p, q])
+    p.grad = torch.ones_like(p)
+    with torch.inference_mode():
+        q.grad = torch.ones_like(q)
+    grads = [p.grad, q.grad]
+    before = [g._saved_storage_version() for g in grads]
+    with pytest.raises(RuntimeError, match="Inplace update to inference tensor"):
+        opt.zero_grad(set_to_none=False)
+    assert [g._saved_storage_version() for g in grads] == before
+    for g in grads:
+        np.testing.assert_array_equal(g.cpu().numpy(), np.ones(4))
+    with torch.inference_mode():
+        opt.zero_grad(set_to_none=False)
+    for g in grads:
+        np.testing.assert_array_equal(g.cpu().numpy(), np.zeros(4))

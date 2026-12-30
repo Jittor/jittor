@@ -56,6 +56,12 @@ bool try_optimizer_copies(PyObject* targets, PyObject* values);
 PyObject* try_optimizer_shape_changes(PyObject* params, PyObject* moments,
     PyObject* variances, PyObject* canonical_types);
 
+// False proves ordinary tensor destinations and private integer counters.
+// Unknown containers and exposed counters need the frontend's active-row check.
+// @pyjt(_optimizer_may_write_inference)
+bool optimizer_may_write_inference(PyObject* groups, PyObject* steps=nullptr,
+                                   PyObject* step_type=nullptr);
+
 // Fresh Adam entries or independently advanced, unexposed integer counters.
 // None leaves custom descriptors, counters and containers untouched. The
 // caller keeps provider selection between these two separate operations.

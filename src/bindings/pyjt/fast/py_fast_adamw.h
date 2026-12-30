@@ -117,6 +117,7 @@ struct EagerAdamwBatch {
                     || (v->dtype() != ns_float32 && v->dtype() != ns_float64)
                     || !writable(c.holder))
                 return false;
+            c.holder->check_inplace_autograd();
             c.ptr = v->mem_ptr;
             c.is_f64 = v->dtype() == ns_float64;
             written_vars.push_back(v);
@@ -139,6 +140,8 @@ struct EagerAdamwBatch {
             for (auto* h : {row.param, row.moment, row.variance}) {
                 auto* value = h->var;
                 if (!on_device(value, p, backend) || !writable(h)) return false;
+                // record_inplace_write() runs after launch, too late to reject a write.
+                h->check_inplace_autograd();
                 if (value->num) {
                     accesses.emplace_back(value->mem_ptr, value->size, 1, true);
                     written_vars.push_back(value);

@@ -4,7 +4,7 @@ from collections.abc import Sequence
 import warnings
 import contextlib
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
-from ...frontend import check_meta_binary_devices as _check_meta_binary_devices
+from ...frontend import _ParameterMeta, _TensorMeta, check_meta_binary_devices as _check_meta_binary_devices
 from ...context import get_install_context
 from ...tensor_object_state import TensorObjectState as _TensorObjectState
 from ...tensor_layout import (
@@ -924,9 +924,15 @@ def _optimizer_update_many(targets, values):
         return _owner.jt.core._commit_shared_updates(targets, values)
 
 
+# The builtin metaclass leaves private writers unchanged. A replacement
+# getter, including an in-place __code__ change, must use Python lookup.
+_OPTIMIZER_META_GETTER = (
+    _TensorMeta, _ParameterMeta, _TensorMeta.__getattribute__, _TensorMeta.__getattribute__.__code__,
+)
 _BATCH_WRITE_PROTOCOL = (
     _optimizer_update_many, _optimizer_update_many.__code__,
     (("type", type), ("getattr", getattr), ("any", any)),
+    _OPTIMIZER_META_GETTER,
 )
 
 
@@ -5262,6 +5268,10 @@ def _api_zero_batch(tensors):
     """Protect readers of all destinations before the first zero write."""
     if not tensors:
         return
+    if _owner.jt.core._optimizer_may_write_inference((tensors,)):
+        for tensor in tensors:
+            if isinstance(tensor, _NativeVar) and _NativeVar._is_inference(tensor):
+                _NativeVar._check_inplace_autograd(tensor)
     if _in_replay_or_capture() or _step_capture.active() or _step_capture.tracing():
         for tensor in tensors:
             tensor.zero_()

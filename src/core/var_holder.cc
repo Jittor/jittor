@@ -1473,6 +1473,7 @@ bool commit_shared_updates(const vector<VarHolder*>& targets,
                 || target->dtype() != source->dtype()
                 || !target->is_contiguous() || !source->is_contiguous())
             return false;
+        targets[i]->check_inplace_autograd();
     }
     for (size_t i=0; i<targets.size(); ++i)
         targets[i]->copy_into(sources[i], false);
