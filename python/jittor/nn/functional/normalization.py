@@ -624,6 +624,14 @@ def group_norm(x,
             and _group_norm_cuda is _ORIG_GN_CUDA_WRAPPER
             and isinstance(x, jt.Var) and x._storage_is_contiguous()
             and not jt.flags.amp_reg):
+        acl_gn = getattr(jt.core, "_acl_eager_group_norm", None)
+        if (acl_gn is not None and jt.flags.no_grad
+                and _dispatch.select_kernel is _select_kernel
+                and _dispatch.dispatch_context is _ORIG_DISPATCH_CONTEXT
+                and _backend_hooks.__dict__.get("group_norm_cuda") is None):
+            fast_acl = acl_gn(x, int(num_groups), weight, bias, float(eps))
+            if fast_acl is not None:
+                return fast_acl
         if _registered_kernel("nn.group_norm", "cuda") is _ORIG_GN_CUDA:
             need_grad = _output_requires_grad(x, weight, bias)
             custom_train = (

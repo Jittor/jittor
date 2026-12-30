@@ -291,6 +291,10 @@ namespace jittor
             return false;
         if (dim < 0 || dim >= static_cast<int>(ndim))
             return false;
+        for (size_t a = 0; a < ndim; ++a) {
+            if (static_cast<int>(a) != dim && idx->shape[a] > x->shape[a])
+                return false;
+        }
         if (x->num <= 0 || idx->num <= 0 || out->num <= 0)
             return false;
         if (!x->is_contiguous() || !idx->is_contiguous() || !out->is_contiguous())
@@ -341,8 +345,7 @@ namespace jittor
             x_t.tensor, static_cast<int64_t>(dim), idx_t.tensor, out_t.tensor,
             &ws_size, &executor);
         if (ws_ret != ACL_SUCCESS)
-            LOGf << "ACL Gather workspace query failed, return code " << ws_ret
-                 << " " << acl_error_to_string(ws_ret);
+            return false;
         if (ws_size > 0)
             mallocWorkSpace(ws_size);
         auto launch_ret = aclnnGather(ws_size > 0 ? workspaceAddr : nullptr, ws_size, executor, aclstream);
