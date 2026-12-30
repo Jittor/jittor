@@ -141,3 +141,62 @@ def test_bicubic_grid_sample_large_coordinates_do_not_overflow_int32():
             grid_wrap = jt.array(np.array([[[[float((1 << 32) + 0.5), 0.0]]]], dtype=np.float64), dtype="float64")
             out_zw = jt.nn.grid_sample(x, grid_wrap, mode="bicubic", padding_mode="zeros", align_corners=True)
             np.testing.assert_allclose(out_zw.numpy(), np.zeros((1, 1, 1, 1)), rtol=1e-6, atol=1e-6)
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("align_corners", [False, True])
+def test_bicubic_reflection_exact_integer_coordinates_beyond_fp32_24bit(dtype, align_corners):
+    """P1: Reflection folding must preserve exact integer indices beyond 2**24 in FP32 and FP64."""
+    np_dt = np.float32 if dtype == "float32" else np.float64
+    x_np = np.array([[[[0.0, 1.0, 2.0]]]], dtype=np_dt)
+    coords = [-11184814.0, 11184814.0, -33554434.0, 33554434.0, -100.0, 100.0]
+    edge = 0 if align_corners else 1
+    length = 3
+    period = 2 * (length - 1 + edge)
+
+    def _ref_reflect(c_int):
+        raw = (-c_int - edge) if c_int < 0 else c_int
+        folded = raw % period
+        return min(folded, period - edge - folded)
+
+    checked = 0
+    for norm_x in coords:
+        v = np_dt(norm_x)
+        if align_corners:
+            unnorm = float(np_dt((v + np_dt(1.0)) * np_dt(0.5) * np_dt(length - 1)))
+        else:
+            unnorm = float(np_dt(((v + np_dt(1.0)) * np_dt(length) - np_dt(1.0)) * np_dt(0.5)))
+        left_i = int(np.floor(unnorm))
+        delta = unnorm - left_i
+        if delta == 0.0:
+            expected_val = float(_ref_reflect(left_i))
+            grid_np = np.array([[[[norm_x, 0.0]]]], dtype=np_dt)
+            x_var = jt.array(x_np, dtype=dtype)
+            g_var = jt.array(grid_np, dtype=dtype)
+            assert str(x_var.dtype) == dtype and str(g_var.dtype) == dtype
+            got = jt.nn.grid_sample(
+                x_var, g_var,
+                mode="bicubic", padding_mode="reflection", align_corners=align_corners,
+            )
+            np.testing.assert_allclose(float(got.numpy().reshape(-1)[0]), expected_val, atol=1e-5)
+            checked += 1
+    assert checked >= 4
+
+
+def test_bicubic_reflection_large_fp32_coordinate_neighbor_tap_gradient():
+    """R3-P1: Promoting `left` to float64 before adding tap offsets preserves exact grid gradient beyond 2**24."""
+    x = jt.array(np.array([[[[0.0, 1.0, 2.0]]]], dtype=np.float32), dtype="float32")
+    grid = jt.array(np.array([[[[-11184814.0, 0.0]]]], dtype=np.float32), dtype="float32").start_grad()
+    out = jt.nn.grid_sample(x, grid, mode="bicubic", padding_mode="reflection", align_corners=False)
+    np.testing.assert_allclose(float(out.numpy().reshape(-1)[0]), 1.0, atol=1e-5)
+    (dg,) = jt.grad(out.sum(), [grid])
+    dg_np = dg.numpy().reshape(-1)
+    # At unnormalized x = -16777220 (delta=0), exact reflected 4-tap values are [2, 1, 0, 0].
+    # Bicubic Catmull-Rom (a=-0.75) derivative at delta=0 is a*(v[2]-v[0]) = -0.75*(0-2) = +1.5? Wait:
+    # d(sum w_k v_k)/d(delta)|_{delta=0}: w_{-1}'(0) = -a = +0.75? Let's verify:
+    # w_{-1}(t) = a*(t+1)^3 - 5a*(t+1)^2 + 8a*(t+1) - 4a -> w_{-1}'(0) = 3a - 10a + 8a = a = -0.75
+    # w_{0}(t)  = (a+2)*t^3 - (a+3)*t^2 + 1 -> w_0'(0) = 0
+    # w_{1}(t)  = (a+2)*(1-t)^3 - (a+3)*(1-t)^2 + 1 -> w_1'(0) = -3(a+2) + 2(a+3) = -a = +0.75
+    # w_{2}(t)  = a*(2-t)^3 - 5a*(2-t)^2 + 8a*(2-t) - 4a -> w_2'(0) = -12a + 20a - 8a = 0
+    # So d(out)/d(source_x) = a*v[-1] + (-a)*v[1] = -0.75*2 + 0.75*0 = -1.5;
+    # d(source_x)/d(norm_x) = length / 2 = 1.5 -> d(out)/d(norm_x) = -1.5 * 1.5 = -2.25!
+    np.testing.assert_allclose(float(dg_np[0]), -2.25, atol=1e-4)

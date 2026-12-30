@@ -320,23 +320,33 @@ def _cubic_taps(coordinate, length, shape, padding_mode, align_corners):
     delta = source - left
     weights = (_bicubic(delta + 1, -0.75, 2), _bicubic(delta, -0.75, 1),
                _bicubic(1 - delta, -0.75, 1), _bicubic(2 - delta, -0.75, 2))
+    left64 = left.float64() if (padding_mode == "reflection" and length > 1) else None
     taps = []
     for offset, weight in zip((-1, 0, 1, 2), weights):
-        coord = left + float(offset)
         if padding_mode == "border" or (padding_mode == "reflection" and length == 1):
+            coord = left + float(offset)
             index = jt.minimum(jt.maximum(coord, 0.0), float(length - 1)).int32()
         elif padding_mode == "reflection":
             # Without corner alignment, both edge pixels repeat at each turn.
-            # Fold in floating point before narrowing to int32 so large finite
-            # positive/negative coordinates never overflow int32 or negation.
+            # Promote `left` to float64 BEFORE adding tap offsets so +/- 1
+            # neighbors beyond 2**24 never round back to `left` (which would
+            # corrupt bicubic grid gradients). Fold exact integers in int64 up
+            # to 2**52 and use float64 fmod beyond 2**52 without cancellation.
             edge = 0 if align_corners else 1
             period_i = 2 * (length - 1 + edge)
+            coord64 = left64 + float(offset)
+            safe_i64 = (coord64 >= -4503599627370496.0) & (coord64 <= 4503599627370496.0)
+            ci = jt.ternary(safe_i64, coord64, 0.0).int64()
+            raw_i = jt.ternary(ci < 0, -ci - edge, ci)
+            folded_exact = (raw_i % period_i).int32()
             period_f = float(period_i)
-            raw = jt.ternary(coord < 0.0, -coord - float(edge), coord)
-            folded = raw - jt.floor(raw / period_f) * period_f
-            folded_i = jt.minimum(jt.maximum(folded.int32(), 0), period_i - 1)
+            raw_f = jt.ternary(coord64 < 0.0, -coord64 - float(edge), coord64)
+            folded_f = jt.mod(raw_f, period_f)
+            folded_large = jt.minimum(jt.maximum(folded_f.int32(), 0), period_i - 1)
+            folded_i = jt.ternary(safe_i64, folded_exact, folded_large)
             index = jt.minimum(folded_i, period_i - edge - folded_i)
         else:
+            coord = left + float(offset)
             # zeros padding: map any out-of-range coordinate to -1 before int32
             # narrowing so huge coordinates cannot wrap back into [0, length).
             in_range = (coord >= 0.0) & (coord < float(length))
