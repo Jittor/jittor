@@ -897,6 +897,66 @@ class TestQkvSplitQkRmsNormRotary(unittest.TestCase):
                 np.testing.assert_allclose(qkv_in.numpy(), 1.0, rtol=0, atol=0)
                 np.testing.assert_allclose(v_out.numpy(), 5.0, rtol=0, atol=0)
 
+        # 5. Empty QKV output preserves explicit CUDA placement under ambient CPU (CUDA, portable, & autograd)
+        if jt.has_cuda:
+            from jittor._runtime.fallback import forbid_backend_fallbacks
+
+            with jt.flag_scope(use_cuda=1):
+                qkv_dev = jt.empty((0, 4 * 16), dtype="float32").to_device(0).stop_grad()
+                qw_dev = jt.ones((16,), dtype="float32").to_device(0).stop_grad()
+                kw_dev = jt.ones((16,), dtype="float32").to_device(0).stop_grad()
+                pos_dev = jt.empty((0,), dtype="int64").to_device(0)
+                cache_dev = jt.array(_rope_cache(8, 16)).to_device(0).stop_grad()
+                jt.sync([qkv_dev, qw_dev, kw_dev, pos_dev, cache_dev], True, False)
+            self.assertGreater(int(qkv_dev.placement_backend), 0)
+            self.assertEqual(int(qkv_dev.device_id), 0)
+
+            with jt.flag_scope(use_cuda=0):
+                self.assertEqual(
+                    dispatch_context(qkv_dev, qw_dev, kw_dev, pos_dev, cache_dev).backend,
+                    "cuda",
+                )
+                # (a) CUDA empty inference path (forbid fallback confirms CUDA kernel selection)
+                with forbid_backend_fallbacks():
+                    q_e, k_e, v_e = jt.nn.qkv_split_qk_rms_norm_rotary(
+                        qkv_dev, qw_dev, kw_dev, pos_dev, cache_dev, 16, 2, 1
+                    )
+                for out_t in (q_e, k_e, v_e):
+                    self.assertEqual(int(out_t.placement_backend), int(qkv_dev.placement_backend))
+                    self.assertEqual(int(out_t.device_id), 0)
+                    self.assertEqual(dispatch_context(out_t).backend, "cuda")
+                    self.assertTrue(out_t.is_stop_grad())
+
+                # (b) Portable empty inference path via explicit kernel override
+                with override_kernel("nn.qkv_split_qk_rms_norm_rotary.inference", "cuda", None):
+                    q_ep, k_ep, v_ep = jt.nn.qkv_split_qk_rms_norm_rotary(
+                        qkv_dev, qw_dev, kw_dev, pos_dev, cache_dev, 16, 2, 1
+                    )
+                for out_t in (q_ep, k_ep, v_ep):
+                    self.assertEqual(int(out_t.placement_backend), int(qkv_dev.placement_backend))
+                    self.assertEqual(int(out_t.device_id), 0)
+                    self.assertEqual(dispatch_context(out_t).backend, "cuda")
+                    self.assertTrue(out_t.is_stop_grad())
+
+                # (c) Empty autograd path (_EmptyQkvSplitOutput) preserves placement & zero-grad connectivity
+                qkv_g = qkv_dev.clone().start_grad()
+                qw_g = qw_dev.clone().start_grad()
+                kw_g = kw_dev.clone().start_grad()
+                cache_g = cache_dev.clone().start_grad()
+                with jt.flag_scope(missing_grad_error=1):
+                    q_eg, k_eg, v_eg = jt.nn.qkv_split_qk_rms_norm_rotary(
+                        qkv_g, qw_g, kw_g, pos_dev, cache_g, 16, 2, 1
+                    )
+                    for out_t in (q_eg, k_eg, v_eg):
+                        self.assertEqual(int(out_t.placement_backend), int(qkv_dev.placement_backend))
+                        self.assertEqual(int(out_t.device_id), 0)
+                        self.assertEqual(dispatch_context(out_t).backend, "cuda")
+                        self.assertTrue(out_t.requires_grad)
+                    grads_g = jt.grad(q_eg.sum() + k_eg.sum() + v_eg.sum(), [qkv_g, qw_g, kw_g, cache_g])
+                    for g, ref in zip(grads_g, (qkv_g, qw_g, kw_g, cache_g)):
+                        self.assertEqual(tuple(g.shape), tuple(ref.shape))
+                        np.testing.assert_array_equal(g.numpy(), np.zeros(tuple(ref.shape), dtype=np.float32))
+
 
 if __name__ == "__main__":
     unittest.main()

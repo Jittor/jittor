@@ -17,6 +17,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 import jittor as jt
 from jittor._core.flags import _output_requires_grad, _stop_grad_outputs
+from jittor._core.var import device_scope_like
 from jittor._runtime.dispatch import (
     _query_backend, dispatch_context, optional_kernel, try_dispatch,
 )
@@ -380,7 +381,8 @@ class _EmptyQkvSplitOutput(jt.Function):
 
     def execute(self, *inputs):
         self._inputs = inputs
-        return tuple(jt.zeros(s, dtype=self._dtype) for s in self._shapes)
+        with device_scope_like(inputs[0], prefer_reference=True):
+            return tuple(jt.zeros(s, dtype=self._dtype) for s in self._shapes)
 
     def grad(self, *grad_outputs):
         return tuple(
@@ -467,11 +469,12 @@ def qkv_split_qk_rms_norm_rotary(
             return _EmptyQkvSplitOutput(q_shape, k_shape, v_shape, qkv.dtype)(
                 qkv, query_weight, key_weight, cos_sin_cache
             )
-        return (
-            jt.zeros(q_shape, dtype=qkv.dtype),
-            jt.zeros(k_shape, dtype=qkv.dtype),
-            jt.zeros(v_shape, dtype=qkv.dtype),
-        )
+        with device_scope_like(qkv, prefer_reference=True):
+            return _stop_grad_outputs((
+                jt.zeros(q_shape, dtype=qkv.dtype),
+                jt.zeros(k_shape, dtype=qkv.dtype),
+                jt.zeros(v_shape, dtype=qkv.dtype),
+            ))
     q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
     q_heads_view = q.reshape(leading + (num_q_heads, head_size))
     k_heads_view = k.reshape(leading + (num_kv_heads, head_size))

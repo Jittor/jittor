@@ -814,11 +814,13 @@ def _qkv_split_qk_rms_norm_rotary_cuda(
     k_shape = leading + (kv_heads * head_dim,)
     v_shape = leading + (kv_heads * head_dim,)
     if toks == 0:
-        return _stop_grad_outputs((
-            jt.empty(q_shape, dtype=qkv.dtype),
-            jt.empty(k_shape, dtype=qkv.dtype),
-            jt.empty(v_shape, dtype=qkv.dtype),
-        ))
+        from jittor._core.var import device_scope_like
+        with device_scope_like(qkv, prefer_reference=True):
+            return _stop_grad_outputs((
+                jt.empty(q_shape, dtype=qkv.dtype),
+                jt.empty(k_shape, dtype=qkv.dtype),
+                jt.empty(v_shape, dtype=qkv.dtype),
+            ))
     use_bf16_vec = (
         not rbw
         and head_dim == 128
