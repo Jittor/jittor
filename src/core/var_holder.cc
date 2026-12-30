@@ -4325,8 +4325,101 @@ void copy_wait(VarHolder* dst) {
     }
 }
 
+
+namespace {
+constexpr const char* kStorageVersionCapsuleName = "jittor.storage_version";
+void storage_version_capsule_destructor(PyObject* capsule) {
+    auto* raw = static_cast<StorageMutationVersion*>(
+        PyCapsule_GetPointer(capsule, kStorageVersionCapsuleName));
+    StorageVersionPtr::release_raw(raw);
+}
+} // namespace
+
+PyObject* VarHolder::storage_version_handle() {
+    auto token = var->storage_version_token();
+    const uint64 var_id = static_cast<uint64>(var->id);
+    const uint64 identity = token->identity;
+    const uint64 cur_val = token->value.load(std::memory_order_relaxed);
+    StorageMutationVersion* raw = token.detach();
+    PyObject* cap = PyCapsule_New(
+        raw, kStorageVersionCapsuleName, storage_version_capsule_destructor);
+    if (!cap) {
+        StorageVersionPtr::release_raw(raw);
+        return nullptr;
+    }
+    PyObject* vid_obj = PyLong_FromUnsignedLongLong(var_id);
+    PyObject* id_obj = PyLong_FromUnsignedLongLong(identity);
+    PyObject* val_obj = PyLong_FromUnsignedLongLong(cur_val);
+    if (!vid_obj || !id_obj || !val_obj) {
+        Py_XDECREF(vid_obj);
+        Py_XDECREF(id_obj);
+        Py_XDECREF(val_obj);
+        Py_DECREF(cap);
+        return nullptr;
+    }
+    PyObject* tup = PyTuple_New(4);
+    if (!tup) {
+        Py_DECREF(vid_obj);
+        Py_DECREF(id_obj);
+        Py_DECREF(val_obj);
+        Py_DECREF(cap);
+        return nullptr;
+    }
+    PyTuple_SET_ITEM(tup, 0, vid_obj);
+    PyTuple_SET_ITEM(tup, 1, id_obj);
+    PyTuple_SET_ITEM(tup, 2, val_obj);
+    PyTuple_SET_ITEM(tup, 3, cap);
+    return tup;
+}
+
+bool storage_version_unchanged(PyObject* handle) {
+    if (!handle || !PyTuple_Check(handle) || PyTuple_GET_SIZE(handle) != 4)
+        return false;
+    PyObject* val_obj = PyTuple_GET_ITEM(handle, 2);
+    PyObject* cap = PyTuple_GET_ITEM(handle, 3);
+    if (!PyCapsule_IsValid(cap, kStorageVersionCapsuleName))
+        return false;
+    unsigned long long expected = PyLong_AsUnsignedLongLong(val_obj);
+    if (expected == (unsigned long long)-1 && PyErr_Occurred()) {
+        PyErr_Clear();
+        return false;
+    }
+    auto* raw = static_cast<StorageMutationVersion*>(
+        PyCapsule_GetPointer(cap, kStorageVersionCapsuleName));
+    if (!raw) return false;
+    return raw->value.load(std::memory_order_relaxed) == static_cast<uint64>(expected);
+}
+
 VarHolder* VarHolder::update_copy_result(VarHolder* value) {
-    if (!view || !view->base) return _update(value);
+    if (!view || !view->base) {
+        check_inplace_autograd();
+        auto token = var->storage_version_token();
+        const bool preserve_policy = !(autograd_policy.preserve_requires_grad_on_assignment
+            && !get_requires_grad() && value && value->get_requires_grad());
+        if (value && value->var && var->is_meta == value->var->is_meta) {
+            if (value->var->peek_storage_version() != token) {
+                value->var->set_storage_version(token);
+            }
+            if (var->is_meta && var->shape == value->var->shape
+                    && var->dtype() == value->var->dtype()) {
+                value->var->storage_strides = var->storage_strides;
+                value->var->storage_offset_bytes = var->storage_offset_bytes;
+                value->var->storage_capacity_bytes = var->storage_capacity_bytes;
+            }
+        }
+        if (!preserve_policy && var->autograd_alias) {
+            var->autograd_alias->own_requires_grad = true;
+            var->autograd_alias->inherit_requires_grad = false;
+        }
+        auto* res = _update(value);
+        if (!preserve_policy) {
+            refresh_transpose_views(false);
+        }
+        if (var && var->peek_storage_version() == token) {
+            rebase_saved_storage_versions(var);
+        }
+        return res;
+    }
     check_inplace_autograd();
     USER_CHECK(!runtime_flag_no_grad()) << "recorded view copy commit requires grad mode";
     USER_CHECK(!state_capture) << "differentiable view copy commit during step capture is unsupported";

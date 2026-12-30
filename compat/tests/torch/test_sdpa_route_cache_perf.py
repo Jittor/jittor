@@ -809,10 +809,10 @@ def test_overlapping_calls_never_poison_route_cache_miss_or_kernel(monkeypatch):
         ),
     )
 
-    def make_tensor(dtype, shape=(1, 4, 128, 64)):
+    def make_tensor(dtype, shape=(1, 4, 128, 64), *, finished=True):
         return SimpleNamespace(
-            shape=shape, dtype=dtype, is_finished=True,
-            _producer_name=lambda: "",
+            shape=shape, dtype=dtype, is_finished=finished, device_id=3,
+            _producer_name=lambda: "" if finished else "clone",
         )
 
     def enc_supports(q, k, v, **kw):
@@ -848,7 +848,8 @@ def test_overlapping_calls_never_poison_route_cache_miss_or_kernel(monkeypatch):
     }
 
     def fake_stock_policy(q_shape, k_shape, v_shape, q_dtype, training, archs, *,
-                          grouped=False):
+                          grouped=False, dev_id=None):
+        assert dev_id == 3
         if grouped:
             pair = (gqa_kernel, gqa_supports)
             return ("nn.fused_attention_gqa", [(*pair, True)], [pair],
@@ -1156,10 +1157,7 @@ def test_overlapping_calls_never_poison_route_cache_miss_or_kernel(monkeypatch):
 
     monkeypatch.setattr(attention, "_peel_attention_qkv_views", lambda q, k, v, s: (q, k, v, s))
     monkeypatch.setattr(attention, "_native_scaled_dot_product_attention", counting_native)
-    pending_q = SimpleNamespace(
-        shape=(1, 4, 128, 64), dtype="float32", is_finished=False,
-        _producer_name=lambda: "clone",
-    )
+    pending_q = make_tensor("float32", finished=False)
     assert attention._scaled_dot_product_attention_body(
         pending_q, pending_q, pending_q, None, 0.0, False, None, False,
         "top_left", "cuda") == "native_pending"
@@ -1173,3 +1171,61 @@ def test_overlapping_calls_never_poison_route_cache_miss_or_kernel(monkeypatch):
     # Finished replay takes the cached direct kernel directly.
     assert invoke("float32", (1, 4, 128, 64)) == "encoder"
     assert native_calls[0] == 2
+
+
+def test_sdpa_route_key_fast_hit_and_capture_isolation(monkeypatch):
+    """R2-P1-1: _route_key() and fast lookup produce identical 21-tuples and isolate capture from eager routes."""
+    import torch
+    import jittor as jt
+    from jittor.compat.torch.installers.nn import attention
+
+    if not jt.has_cuda:
+        pytest.skip("CUDA required")
+
+    monkeypatch.setattr(attention, "_ROUTES", {})
+    with jt.flag_scope(use_cuda=1):
+        q = torch.randn((1, 4, 65, 32), dtype=torch.float16, device="cuda", requires_grad=True)
+        k = torch.randn((1, 4, 128, 32), dtype=torch.float16, device="cuda", requires_grad=True)
+        v = torch.randn((1, 4, 128, 32), dtype=torch.float16, device="cuda", requires_grad=True)
+        jt.sync([q, k, v], True)
+
+        # 1) Eager call populates _ROUTES with capturing=False
+        out1 = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        out1.sync()
+        assert len(attention._ROUTES) == 1
+        eager_key = next(iter(attention._ROUTES.keys()))
+        assert len(eager_key) == 21
+        assert eager_key[16] is False  # _capturing position
+
+        # 2) Second eager call hits the exact cached _ROUTES entry without calling _route_key()
+        route_key_calls = [0]
+        orig_rk = attention._route_key
+        def spy_rk(*a, **kw):
+            route_key_calls[0] += 1
+            return orig_rk(*a, **kw)
+        monkeypatch.setattr(attention, "_route_key", spy_rk)
+        out2 = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        out2.sync()
+        assert route_key_calls[0] == 0, "Fast lookup missed eager _ROUTES entry populated by _route_key()"
+        assert len(attention._ROUTES) == 1
+
+        # 3) Entering capture must miss eager_key, call _route_key(), and insert a separate capturing=True key
+        monkeypatch.setattr(jt.core, "graph_capture_active", lambda: True)
+        out3 = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        out3.sync()
+        assert route_key_calls[0] >= 1, "Capture call reused eager _ROUTES entry instead of selecting independently"
+        assert len(attention._ROUTES) == 2
+        cap_keys = [k for k in attention._ROUTES.keys() if k != eager_key]
+        assert len(cap_keys) == 1 and len(cap_keys[0]) == 21 and cap_keys[0][16] is True
+
+        # 4) Second capture call hits the capture _ROUTES entry via fast lookup
+        before_cap_hit = route_key_calls[0]
+        out4 = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        out4.sync()
+        assert route_key_calls[0] == before_cap_hit, "Fast lookup missed capture _ROUTES entry"
+
+        # 5) Exiting capture hits the original eager_key again via fast lookup
+        monkeypatch.setattr(jt.core, "graph_capture_active", lambda: False)
+        out5 = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        out5.sync()
+        assert route_key_calls[0] == before_cap_hit, "Fast lookup missed eager _ROUTES entry after exiting capture"
