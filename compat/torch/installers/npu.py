@@ -17,6 +17,7 @@ import types
 
 import jittor as jt
 
+from .._device_memory import driver_mem_info
 from ..fidelity import Fidelity, register_api_bindings
 from ..types import device as TorchDevice
 
@@ -225,23 +226,7 @@ def reset_peak_memory_stats(device=None):
 
 
 def mem_get_info(device=None):
-    from .cuda.api import _acl_mem_get_info_fn
-
-    selected = _index(device)
-    query = _acl_mem_get_info_fn()
-    if query is None:
-        raise RuntimeError("ACL memory query is unavailable")
-    previous = current_device()
-    try:
-        if selected != previous:
-            set_device(selected)
-        result = query()
-        if result is None:
-            raise RuntimeError("aclrtGetMemInfo failed")
-        return result
-    finally:
-        if selected != previous:
-            set_device(previous)
+    return driver_mem_info(_index(device))
 
 
 def _read_device_name(value):

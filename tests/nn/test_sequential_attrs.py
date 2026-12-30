@@ -331,5 +331,27 @@ class TestSequentialAttributes(unittest.TestCase):
         np.testing.assert_allclose(pseq(jt.array([2.0])).numpy(), np.array([14.0], dtype=np.float32))
 
 
+    def test_setattr_registers_new_named_child_on_sequential_and_modulelist(self):
+        # Regression for #19106: assigning a new Module attribute registers it
+        # in layers/_modules while assigning None to a new name stays a plain attr.
+        for container_cls in (nn.Sequential, nn.ModuleList):
+            c = container_cls([_Scale(2.0)])
+            extra = _Scale(3.0)
+            c.extra = extra
+            self.assertIs(c.extra, extra)
+            self.assertIn("extra", c.layers)
+            self.assertIs(c.layers["extra"], extra)
+            self.assertIn("extra", dict(c.named_children()))
+            self.assertIn("extra.weight", c.state_dict())
+            self.assertNotIn("extra", c.__dict__)
+
+            c._priv = nn.ReLU()
+            self.assertIn("_priv", c.layers)
+
+            c.placeholder = None
+            self.assertNotIn("placeholder", c.layers)
+            self.assertIsNone(c.placeholder)
+
+
 if __name__ == "__main__":
     unittest.main()

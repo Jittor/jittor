@@ -170,6 +170,18 @@ def _prepare_runtime_exit(release_resources):
             replay._discard_capture_without_execution()
 
 
+def _release_capture_on_gc(owner):
+    # A capture keeps executor nodes alive. Release them during ordinary GC
+    # without leaking reentrant frontend changes into the caller's Context.
+    # Once teardown begins the native graph and allocator may already be gone.
+    try:
+        if not _runtime_exiting and not sys.is_finalizing():
+            copy_context().run(owner.invalidate)
+    except Exception:
+        # The constructor may have failed before installing all resources.
+        pass
+
+
 def graph_replay_barrier(reason):
     """Refuse replay capture containing an opaque operation or foreign write."""
     for reasons in getattr(_capture_state, "stack", ()):
@@ -995,15 +1007,7 @@ class GraphReplay:
         return self._module_held
 
     def __del__(self):
-        # Without this a capture outlives everything: its nodes are marked so
-        # the executor never finishes them, and nobody else knows to ask.
-        try:
-            # Late interpreter shutdown must not recreate destroyed device plans.
-            # During normal GC, sync can reenter a frontend ContextVar update.
-            if not _runtime_exiting and not sys.is_finalizing():
-                copy_context().run(self.invalidate)
-        except Exception:
-            pass
+        _release_capture_on_gc(self)
 
     # -- capture -------------------------------------------------------
     def _params(self):

@@ -392,7 +392,7 @@ class Sequential(jt.Module):
                 if layers is not None:
                     if is_mapping and self.__dict__.get(key) is layers:
                         sync_modules = True
-                    elif key in layers:
+                    elif key in layers or isinstance(value, jt.Module):
                         self.add_module(key, value)
                         return
         super().__setattr__(key, value)

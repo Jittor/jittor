@@ -32,7 +32,11 @@ def test_device_scope_like_restores_independent_placements(device, monkeypatch):
     ref = torch.empty(1, device=device)
     backend = ref.placement_backend
     target = (backend, max(0, ref.device_id))
-    other = (1 - backend, 0)
+    # The Torch "cuda" spelling can select ACL, ROCm or Corex. Only CPU
+    # has ID zero. An outer scope needs a different valid request, even
+    # when a CPU-only worker has no accelerator to allocate on.
+    other = (0 if backend else 1, 0)
+    assert other[0] != backend
     enter = jt.core._try_enter_device_scope_like
     calls = []
 

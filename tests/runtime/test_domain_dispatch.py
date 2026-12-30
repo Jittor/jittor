@@ -23,15 +23,25 @@ def test_gamma_legacy_accelerators_keep_typed_kernel_registration(monkeypatch):
     # overload, so a float64 Var calls the device's own double-precision
     # routine instead of the ~1e-7 Lanczos series -- while `polygamma`'s CUDA
     # kernel is still hard-coded to `float`, which is what leaves one
-    # composite in the float64 row. A half Var has no device kernel on any
-    # width's registration, so all three composite.
-    rows = {
+    # composite in the float64 row. On CUDA, `backends.cuda.kernels.math.gamma`
+    # registers `_fast_lgamma_cuda`/`_fast_digamma_cuda` for float32 and
+    # float16 (while `polygamma` composites for float16); legacy accelerators
+    # have no half device kernels so all three composite there.
+    cuda_gamma = importlib.import_module("jittor.backends.cuda.kernels.math.gamma")
+    legacy_rows = {
         "float32": (gamma._gamma_cuda, gamma._digamma_cuda, gamma._polygamma_cuda),
         "float64": (gamma._gamma_cuda, gamma._digamma_cuda, gamma._polygamma_composite),
         "float16": (gamma._lgamma_composite, gamma._digamma_composite,
                     gamma._polygamma_composite),
     }
+    cuda_rows = {
+        "float32": (cuda_gamma._fast_lgamma_cuda, cuda_gamma._fast_digamma_cuda, gamma._polygamma_cuda),
+        "float64": (gamma._gamma_cuda, gamma._digamma_cuda, gamma._polygamma_composite),
+        "float16": (cuda_gamma._fast_lgamma_cuda, cuda_gamma._fast_digamma_cuda,
+                    gamma._polygamma_composite),
+    }
     for backend in ("cuda", "rocm_legacy", "corex_legacy"):
+        rows = cuda_rows if backend == "cuda" else legacy_rows
         for dtype, expected in rows.items():
             context = dispatch.DispatchContext(backend, 0, (dtype,))
             monkeypatch.setattr(dispatch, "dispatch_context", lambda *args, **kwargs: context)
@@ -102,9 +112,10 @@ def test_cpu_tensor_can_feed_the_cuda_runtime_target():
         x = jt.array([1.0, 2.0, 3.0])
         x.sync()
         assert x.location() == "cpu"
+    cuda_gamma = importlib.import_module("jittor.backends.cuda.kernels.math.gamma")
     with jt.flag_scope(use_cuda=1):
         assert dispatch_context(x).backend == "cuda"
-        assert select_kernel("math.lgamma", x) is gamma._gamma_cuda
+        assert select_kernel("math.lgamma", x) is cuda_gamma._fast_lgamma_cuda
         assert select_kernel("misc.scan_2d", x, False) is tensor_ops._scan_2d_cuda
         result = jt.cumsum(x, 0)
         result.sync()
@@ -115,11 +126,12 @@ def test_cpu_tensor_can_feed_the_cuda_runtime_target():
 @pytest.mark.skipif(not _test_capability.check_accelerator('cuda', backend=jt).enabled or not jt.compiler.is_cuda, reason="requires CUDA")
 def test_cuda_gamma_kernels_follow_the_element_type():
     gamma = importlib.import_module("jittor.math_util.gamma")
+    cuda_gamma = importlib.import_module("jittor.backends.cuda.kernels.math.gamma")
     with jt.flag_scope(use_cuda=1):
         single = jt.array([0.5, 1.5, 3.0], dtype="float32")
         double = single.float64()
         assert dispatch_context(single).backend == "cuda"
-        assert select_kernel("math.lgamma", single) is gamma._gamma_cuda
+        assert select_kernel("math.lgamma", single) is cuda_gamma._fast_lgamma_cuda
         # lgamma/digamma follow the Var's width (37256905); polygamma's CUDA
         # kernel is still a `float*` one, so a double Var keeps the composite.
         assert select_kernel("math.lgamma", double) is gamma._gamma_cuda
@@ -130,4 +142,27 @@ def test_cuda_gamma_kernels_follow_the_element_type():
             rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(
             gamma.lgamma.apply(double).numpy(), [math.lgamma(v) for v in (0.5, 1.5, 3.0)],
+            rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(not _test_capability.check_accelerator("cuda", backend=jt).enabled
+                    or not jt.compiler.is_cuda, reason="requires CUDA")
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_cuda_lgamma_values_and_derivatives(dtype):
+    gamma = importlib.import_module("jittor.math_util.gamma")
+    points = [0.5, 1.5, 3.0]
+    # psi(1/2) = -EulerGamma - 2 log(2), psi(x + 1) = psi(x) + 1/x.
+    half = -np.euler_gamma - 2 * math.log(2)
+    with jt.flag_scope(use_cuda=1, backend_fallback="error"):
+        single = jt.array(points, dtype="float32")
+        x = (single if dtype == "float32" else single.float64()).start_grad()
+        value = gamma.lgamma.apply(x)
+        derivative = jt.grad(value.sum(), x)
+        jt.sync([value, derivative], device_sync=True)
+        assert value.location() == derivative.location() == "device"
+        assert value.dtype == derivative.dtype == x.dtype
+        np.testing.assert_allclose(
+            value.numpy(), [math.lgamma(v) for v in points], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(
+            derivative.numpy(), [half, half + 2, 1.5 - np.euler_gamma],
             rtol=1e-5, atol=1e-5)

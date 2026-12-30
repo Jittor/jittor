@@ -410,11 +410,11 @@ def _take_tensors(tensors, size_limit):
 
 
 def _get_available_device_type():
-    if hasattr(_utilities_context().target_namespace, "cuda") and _utilities_context().target_namespace.cuda.is_available():
-        return "cuda"
-    if hasattr(_utilities_context().target_namespace, "npu") and _utilities_context().target_namespace.npu.is_available():
-        return "npu"
-    if hasattr(_utilities_context().target_namespace, "mps") and _utilities_context().target_namespace.mps.is_available():
+    target = _utilities_context().target_namespace
+    accelerator = target.accelerator.current_accelerator(check_available=True)
+    if accelerator is not None:
+        return accelerator.type
+    if hasattr(target, "mps") and target.mps.is_available():
         return "mps"
     return None
 

@@ -176,6 +176,8 @@ def test_sum_grad_to_defaults_and_frozen_zero_dtypes(device, target, dtype):
     assert not zero.requires_grad
     assert tuple(zero.shape) == target
     assert zero.dtype == grad.dtype and zero.device == grad.device
+    assert isinstance(zero.device, torch.device)
+    assert {grad.device: 1}[zero.device] == 1
     np.testing.assert_array_equal(zero.float().cpu().numpy() if dtype == torch.bfloat16 else zero.cpu().numpy(),
                                   np.zeros(target, dtype=np.float32 if dtype == torch.bfloat16 else zero.cpu().numpy().dtype))
 

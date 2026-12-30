@@ -257,5 +257,70 @@ class TestUpsampleModules(Base):
         both_devices(body)
 
 
+    def test_nearest_scale_factor_when_output_len_equals_input_len(self):
+        # Regression for #19107: when floor(len * sf) == len with sf != 1.0,
+        # 3D and 5D nearest apply 1/sf (without recompute_scale_factor) while
+        # 4D nearest/bilinear match PyTorch's per-axis identity when out == in.
+        def body(dev):
+            x3 = torch.tensor([[[10.0, 20.0]]], device=dev)
+            y3 = torch.nn.functional.interpolate(x3, scale_factor=1.3, mode="nearest")
+            self.ac(y3.cpu().numpy(), [[[10.0, 10.0]]], msg=f"3D nearest {dev}")
+            y3_recomp = torch.nn.functional.interpolate(
+                x3, scale_factor=1.3, mode="nearest", recompute_scale_factor=True
+            )
+            self.ac(y3_recomp.cpu().numpy(), [[[10.0, 20.0]]], msg=f"3D nearest recomp {dev}")
+
+            x4 = torch.arange(1, 9, dtype=torch.float32, device=dev).reshape(1, 1, 2, 4)
+            y4_n = torch.nn.functional.interpolate(x4, scale_factor=1.3, mode="nearest")
+            self.ac(
+                y4_n.cpu().numpy(),
+                [[[[1.0, 1.0, 2.0, 3.0, 4.0], [5.0, 5.0, 6.0, 7.0, 8.0]]]],
+                msg=f"4D nearest mixed {dev}",
+            )
+            x4_sq = torch.arange(1, 5, dtype=torch.float32, device=dev).reshape(1, 1, 2, 2)
+            y4_sq = torch.nn.functional.interpolate(x4_sq, scale_factor=1.3, mode="nearest")
+            self.ac(y4_sq.cpu().numpy(), [[[[1.0, 2.0], [3.0, 4.0]]]], msg=f"4D nearest sq {dev}")
+            y4_bi = torch.nn.functional.interpolate(x4_sq, scale_factor=1.3, mode="bilinear", align_corners=False)
+            self.ac(y4_bi.cpu().numpy(), [[[[1.0, 2.0], [3.0, 4.0]]]], atol=1e-5, msg=f"4D bilinear sq {dev}")
+
+            x5 = torch.arange(1, 9, dtype=torch.float32, device=dev).reshape(1, 1, 2, 2, 2)
+            y5 = torch.nn.functional.interpolate(x5, scale_factor=1.3, mode="nearest")
+            self.ac(y5.cpu().numpy(), np.ones((1, 1, 2, 2, 2), dtype=np.float32), msg=f"5D nearest {dev}")
+
+        both_devices(body)
+
+    def test_area_upsampling_and_downsampling_1d_2d_3d(self):
+        # Regression for #19123: area mode supports upsampling as well as downsampling.
+        def body(dev):
+            x2 = torch.arange(1, 5, dtype=torch.float32, device=dev).reshape(1, 1, 2, 2)
+            y2_3 = torch.nn.functional.interpolate(x2, size=(3, 3), mode="area")
+            self.ac(
+                y2_3.cpu().numpy(),
+                [[[[1.0, 1.5, 2.0], [2.0, 2.5, 3.0], [3.0, 3.5, 4.0]]]],
+                atol=1e-5,
+                msg=f"2D area 2->3 {dev}",
+            )
+            y2_4 = torch.nn.functional.interpolate(x2, scale_factor=2.0, mode="area")
+            self.ac(
+                y2_4.cpu().numpy(),
+                [[[[1.0, 1.0, 2.0, 2.0], [1.0, 1.0, 2.0, 2.0],
+                   [3.0, 3.0, 4.0, 4.0], [3.0, 3.0, 4.0, 4.0]]]],
+                atol=1e-5,
+                msg=f"2D area sf=2 {dev}",
+            )
+            y2_down = torch.nn.functional.interpolate(y2_4, size=(2, 2), mode="area")
+            self.ac(y2_down.cpu().numpy(), [[[[1.0, 2.0], [3.0, 4.0]]]], atol=1e-5, msg=f"2D area down {dev}")
+
+            x1 = torch.tensor([[[10.0, 20.0]]], device=dev)
+            self.ac(torch.nn.functional.interpolate(x1, size=3, mode="area").cpu().numpy(), [[[10.0, 15.0, 20.0]]], atol=1e-5, msg=f"1D area {dev}")
+            self.ac(torch.nn.functional.interpolate(x1, size=4, mode="area").cpu().numpy(), [[[10.0, 10.0, 20.0, 20.0]]], atol=1e-5, msg=f"1D area 2->4 {dev}")
+
+            x3 = torch.arange(1, 9, dtype=torch.float32, device=dev).reshape(1, 1, 2, 2, 2)
+            y3 = torch.nn.functional.interpolate(x3, size=(3, 3, 3), mode="area")
+            self.assertEqual(tuple(y3.shape), (1, 1, 3, 3, 3))
+
+        both_devices(body)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

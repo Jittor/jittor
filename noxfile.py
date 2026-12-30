@@ -2630,9 +2630,16 @@ def _run_cuda_torch_cases(session, python, env):
         report_root = Path(junit_dir).expanduser().resolve()
         report_root.mkdir(parents=True, exist_ok=True)
         report = report_root / "cuda-torch.xml"
+        # Keep the usual name for the first process without clobbering a
+        # concurrent worker or an earlier report in the same directory.
+        try:
+            report.touch(exist_ok=False)
+        except FileExistsError:
+            option, = junit_arguments((), "cuda-torch")
+            report = Path(option.split("=", 1)[1])
     else:
         report = Path(session.create_tmp()) / "cuda-torch.xml"
-    report.unlink(missing_ok=True)
+        report.unlink(missing_ok=True)
     scoped = dict(_mode_env(env, cases), JITTOR_TEST_ACCELERATOR_MIN_EXECUTED=str(len(cases)))
     _run_pytest_once(session, (*cases, f"--junitxml={report}"), scoped, runner=python)
     _check_cuda_torch_results(cases, report)

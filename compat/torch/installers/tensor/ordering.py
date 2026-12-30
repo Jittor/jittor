@@ -88,7 +88,15 @@ def sort(input, dim=-1, descending=False, **kwargs):
             res = _owner._Sort(values, indices.int64())
     if out is not None:
         return _write_ordering_out(out, res.values, res.indices, _owner._Sort, "sort")
-    return res
+    vals, idxs = res.values, res.indices
+    changed = False
+    if isinstance(vals, _owner.jt.Var) and not vals._storage_is_contiguous():
+        vals = vals.contiguous()
+        changed = True
+    if isinstance(idxs, _owner.jt.Var) and not idxs._storage_is_contiguous():
+        idxs = idxs.contiguous()
+        changed = True
+    return _owner._Sort(vals, idxs) if changed else res
 
 
 def argsort(input, dim=-1, descending=False, **kwargs):
@@ -122,9 +130,12 @@ def argsort(input, dim=-1, descending=False, **kwargs):
         fast = _try_backend_order(_owner.jt, input, axis, 0, descending, 4, False)
         if fast is not None:
             return fast[1]
-    return _owner._NATIVE_ARGSORT(
+    res = _owner._NATIVE_ARGSORT(
         input, dim=axis, descending=descending, stable=bool(kwargs.get("stable", False))
     )[0].int64()
+    if isinstance(res, _owner.jt.Var) and not res._storage_is_contiguous():
+        res = res.contiguous()
+    return res
 
 
 def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):

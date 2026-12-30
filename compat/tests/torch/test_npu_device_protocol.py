@@ -60,6 +60,9 @@ def test_npu_discovery_selection_and_synchronization():
     count = torch.npu.device_count()
     assert torch.npu.is_available() and count > 0
     assert torch.npu.is_bf16_supported() is True
+    assert torch.accelerator.current_accelerator(check_available=True).type == "npu"
+    assert torch.get_device_module() is torch.npu
+    assert torch._utils._get_available_device_type() == "npu"
 
     original = torch.npu.current_device()
     try:
