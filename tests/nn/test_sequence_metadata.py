@@ -717,3 +717,75 @@ def test_sequence_metadata_p0_int64_max_interval_narrowing_and_keep_graph():
                             cu_1, pos1, bt_ovf, block_size=4, pad_value=-1, out=out_ovf,
                         )
                 np.testing.assert_array_equal(out_ovf.numpy(), np.array([-7], dtype=np.int32))
+
+
+def test_sequence_metadata_reuse_rows_overlap_and_cuda_graph_replay():
+    """P1-1: reuse_rows=True must reject out_slot_mappings overlapping any dst_block_table
+    while allowing read-only dst_block_tables to alias each other.
+    P2-1: valid int64 paged_slot_mapping captures and replays with updated inputs on CUDA."""
+    import pytest
+    devs = [0, 1] if jt.has_cuda else [0]
+    for dev_cuda in devs:
+        with jt.flag_scope(use_cuda=dev_cuda), jt.no_grad():
+            req = jt.array(np.array([0], dtype=np.int32), dtype="int32")
+            cu = jt.array(np.array([0, 1], dtype=np.int32), dtype="int32")
+            pos = jt.array(np.array([0], dtype=np.int64), dtype="int64")
+            src_bt = jt.array(np.array([[7]], dtype=np.int64), dtype="int64")
+            nb = jt.array(np.array([[1]], dtype=np.int32), dtype="int32")
+
+            # Identical buffer: shared as both dst_block_tables[0] and out_slot_mappings
+            shared = jt.array(np.array([[99]], dtype=np.int64), dtype="int64")
+            with pytest.raises(ValueError, match="overlap"):
+                jt.nn.paged_block_metadata(
+                    req, cu, pos, [src_bt], nb, [4],
+                    dst_block_tables=[shared], out_slot_mappings=shared, reuse_rows=True,
+                )
+            np.testing.assert_array_equal(shared.numpy(), np.array([[99]], dtype=np.int64))
+
+            # Overlapping slice views from the same backing tensor
+            backing = jt.array(np.array([[11, 22], [33, 44]], dtype=np.int64), dtype="int64")
+            dst_view = backing[:1, :1]
+            slot_view = backing[:1, :1]
+            with pytest.raises(ValueError, match="overlap"):
+                jt.nn.paged_block_metadata(
+                    req, cu, pos, [src_bt], nb, [4],
+                    dst_block_tables=[dst_view], out_slot_mappings=slot_view, reuse_rows=True,
+                )
+            np.testing.assert_array_equal(backing.numpy(), np.array([[11, 22], [33, 44]], dtype=np.int64))
+
+            # Read-only dst_block_tables aliasing each other with disjoint out_slot_mappings stays allowed
+            aliased_dst = jt.array(np.array([[55]], dtype=np.int64), dtype="int64")
+            out_sm = jt.full((2, 1), -1, dtype="int64")
+            nb2 = jt.array(np.array([[1], [1]], dtype=np.int32), dtype="int32")
+            dsts, sm = jt.nn.paged_block_metadata(
+                req, cu, pos, [src_bt, src_bt], nb2, [4, 4],
+                dst_block_tables=[aliased_dst, aliased_dst], out_slot_mappings=out_sm, reuse_rows=True,
+            )
+            np.testing.assert_array_equal(dsts[0].numpy(), np.array([[55]], dtype=np.int64))
+            np.testing.assert_array_equal(dsts[1].numpy(), np.array([[55]], dtype=np.int64))
+            np.testing.assert_array_equal(sm.numpy(), np.array([[28], [28]], dtype=np.int64))
+
+            # P2-1: actual jt.capture_step recording & replay on CUDA with int64 output and changed inputs
+            if dev_cuda == 1:
+                cu_g = jt.array(np.array([0, 2], dtype=np.int32), dtype="int32")
+                pos_g = jt.array(np.array([0, 1], dtype=np.int64), dtype="int64")
+                bt_g = jt.array(np.array([[3, 5]], dtype=np.int64), dtype="int64")
+
+                def step(cu_in, pos_in, bt_in):
+                    return jt.nn.paged_slot_mapping(
+                        cu_in, pos_in, bt_in, block_size=4, pad_value=-1, max_tokens=2,
+                    )
+
+                captured = jt.capture_step(step)
+                for _ in range(5):
+                    r1 = captured(cu_g, pos_g, bt_g)
+                    r1.sync()
+                np.testing.assert_array_equal(r1.numpy(), np.array([12, 13], dtype=np.int64))
+                self_graph_hits = captured.stats.get("graph", 0)
+                assert self_graph_hits > 0, f"Expected CUDA graph replay hits, got {captured.stats} refused={captured.graph_refused!r}"
+                # Update inputs in-place and replay
+                pos_g.assign(jt.array(np.array([4, 5], dtype=np.int64), dtype="int64"))
+                r2 = captured(cu_g, pos_g, bt_g)
+                r2.sync()
+                np.testing.assert_array_equal(r2.numpy(), np.array([20, 21], dtype=np.int64))
+                assert captured.stats.get("graph", 0) > self_graph_hits

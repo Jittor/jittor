@@ -945,7 +945,7 @@ def _ragged_positions_cuda(
         const int64_t num_states = static_cast<int64_t>(data["num_states"]);
         const int64_t pos_cap = static_cast<int64_t>(data["pos_cap"]);
         const int64_t seq_cap = static_cast<int64_t>(data["seq_cap"]);
-        CHECK(cudaMemsetAsync(out2_p, 0, 2 * sizeof(int32_t)) == cudaSuccess);
+        CHECK(cudaMemsetAsync(out2_p, 0, 2 * sizeof(int32_t), cudaStreamPerThread) == cudaSuccess);
         if (num_reqs > 0) {
             jt_seq_meta::check_ragged_positions_kernel<
                 in0_type, in1_type, in2_type, %(chk_p)s, %(chk_s)s><<<1, 256>>>(
@@ -1040,9 +1040,9 @@ def _ragged_gather_rows_cuda(
         const int64_t max_seq_len = static_cast<int64_t>(data["max_seq_len"]);
         const int64_t tok_cap = static_cast<int64_t>(data["tok_cap"]);
         const int64_t la_count = static_cast<int64_t>(data["la_count"]);
-        CHECK(cudaMemsetAsync(%(flags_p)s, 0, 2 * sizeof(int32_t)) == cudaSuccess);
+        CHECK(cudaMemsetAsync(%(flags_p)s, 0, 2 * sizeof(int32_t), cudaStreamPerThread) == cudaSuccess);
         if (%(has_la)s && num_states > 0) {
-            CHECK(cudaMemsetAsync(%(owner_p)s, 0, static_cast<size_t>(num_states) * sizeof(unsigned long long)) == cudaSuccess);
+            CHECK(cudaMemsetAsync(%(owner_p)s, 0, static_cast<size_t>(num_states) * sizeof(unsigned long long), cudaStreamPerThread) == cudaSuccess);
         }
         int64_t chk_blocks = (num_reqs + 255) / 256;
         if (chk_blocks < 1) chk_blocks = 1;
@@ -1160,7 +1160,7 @@ def _ragged_scatter_suffix_cuda(
         const int64_t tok_cap = static_cast<int64_t>(data["tok_cap"]);
         const int64_t suf_cap = static_cast<int64_t>(data["suf_cap"]);
         const int64_t num_first = static_cast<int64_t>(data["num_first"]);
-        CHECK(cudaMemsetAsync(out2_p, 0, 2 * sizeof(int32_t)) == cudaSuccess);
+        CHECK(cudaMemsetAsync(out2_p, 0, 2 * sizeof(int32_t), cudaStreamPerThread) == cudaSuccess);
         jt_seq_meta::check_ragged_scatter_suffix_kernel<in1_type, in2_type, %(chk_s)s><<<1, 256>>>(
             in1_p, in2_p, out2_p, num_reqs, suf_cap);
         CHECK(0 == cudaGetLastError());
@@ -1254,7 +1254,7 @@ def _paged_slot_mapping_cuda(
         const int64_t block_size = static_cast<int64_t>(data["block_size"]);
         const int64_t slot_cap = static_cast<int64_t>(data["slot_cap"]);
         const int64_t pad_value = static_cast<int64_t>(data["pad_value"]);
-        CHECK(cudaMemsetAsync(out1_p, 0, 2 * sizeof(int32_t)) == cudaSuccess);
+        CHECK(cudaMemsetAsync(out1_p, 0, 2 * sizeof(int32_t), cudaStreamPerThread) == cudaSuccess);
         int64_t blocks = num_reqs > 0 ? num_reqs : 1;
         if (blocks > 65535) blocks = 65535;
         if (num_reqs > 0) {
@@ -1397,7 +1397,7 @@ def _paged_block_metadata_cuda(
         const int64_t slot_cap = static_cast<int64_t>(data["slot_cap"]);
         const int64_t pad_value = static_cast<int64_t>(data["pad_value"]);
         const bool reuse_rows = (static_cast<int>(data["reuse_rows"]) != 0);
-        CHECK(cudaMemsetAsync(%(flags_p)s, 0, 2 * sizeof(int32_t)) == cudaSuccess);
+        CHECK(cudaMemsetAsync(%(flags_p)s, 0, 2 * sizeof(int32_t), cudaStreamPerThread) == cudaSuccess);
         int64_t bx = num_reqs > 0 ? num_reqs : 1;
         if (bx > 65535) bx = 65535;
         if (num_reqs > 0) {

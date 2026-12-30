@@ -986,12 +986,15 @@ def paged_block_metadata(
 
     if slot_dtype == "int32":
         _check_int32_val(pad_value, "pad_value")
-    writable_outputs = (
-        (out_slot_mappings,)
-        if reuse_rows
-        else ((dst_tables if dst_was_provided else ()) + (out_slot_mappings,))
-    )
-    _check_disjoint_outputs(writable_outputs)
+    if reuse_rows:
+        # Read-only destination tables may alias one another, but out_slot_mappings
+        # must never overlap any reused destination table.
+        if out_slot_mappings is not None:
+            for dst_tbl in dst_tables:
+                _check_disjoint_outputs((out_slot_mappings, dst_tbl))
+    else:
+        writable_outputs = (dst_tables if dst_was_provided else ()) + (out_slot_mappings,)
+        _check_disjoint_outputs(writable_outputs)
 
     if num_reqs == 0 and slot_cap == 0:
         return tuple(d.stop_grad() for d in dst_tables), slots_buf.stop_grad()
