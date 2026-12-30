@@ -1584,6 +1584,8 @@ def _addmm_impl(input, mat1, mat2, *, beta=1, alpha=1):
     from . import (
         jt,
     )
+    from ..tensor.method_api import _prepare_matmul_operands
+    input, mat1, mat2 = _prepare_matmul_operands(input, mat1, mat2)
     if (type(alpha) in (int, float) and type(beta) in (int, float)
             and alpha == beta == 1):
         from jittor._runtime.dispatch import select_kernel
@@ -1644,7 +1646,9 @@ def addmm(input, mat1, mat2, *, beta=1, alpha=1):
 
 def _mm_impl(input, mat2, out=None):
     from . import jt
+    from ..tensor.method_api import _prepare_matmul_operands
     if out is None:
+        input, mat2 = _prepare_matmul_operands(input, mat2)
         return jt.matmul(input, mat2)
     from ...types import _dtype_to_str
     if not isinstance(out, jt.Var):

@@ -6,7 +6,6 @@ BITWISE = BITWISE_BINARY | {"bitwise_not"}
 OUT_OPERANDS = {
     **dict.fromkeys(BITWISE_BINARY, _BINARY),
     "bitwise_not": ("input",),
-    "bmm": ("input", "mat2"),
     "maximum": _BINARY,
     "minimum": _BINARY,
 }

@@ -907,16 +907,20 @@ def var(x, dim=None, dims=None, unbiased=False, keepdims=False, keepdim=None, co
         dims = list(range(len(shape)))
     elif dim is not None:
         dims = [dim]
+    elif len(dims) == 0:
+        dims = list(range(len(shape)))
 
-    mean = jt.mean(x, dims, keepdims=True)
-
+    ndim = len(shape)
+    norm_dims = _normalize_reduce_dims(dims, ndim)
     n = 1
-    for d in dims:
+    for d in norm_dims:
         n *= shape[d]
         new_shape[d] = 1
 
-    sqr = _abs_sq(x - mean)
-    sqr = jt.sum(sqr, dims=dims, keepdims=False)
+    diff = _compensated_centered(x, norm_dims)
+    sqr = _abs_sq(diff)
+    if norm_dims:
+        sqr = jt.sum(sqr, dims=norm_dims, keepdims=False)
     if correction is not None:
         denom = ori_float(n) - ori_float(correction)
         if denom < 0.0:
@@ -930,6 +934,52 @@ def var(x, dim=None, dims=None, unbiased=False, keepdims=False, keepdim=None, co
     if keepdims:
         sqr = sqr.view(new_shape)
     return sqr
+
+
+def _normalize_reduce_dims(dims, ndim):
+    """Validate and normalize reduction axes once without double-wrapping negative dims."""
+    import operator as _operator
+    lo, hi = (-1, 0) if ndim == 0 else (-ndim, ndim - 1)
+    out = []
+    seen = set()
+    for raw_d in dims:
+        d = _operator.index(raw_d)
+        if d < lo or d > hi:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [{lo}, {hi}], but got {d})"
+            )
+        nd_d = 0 if ndim == 0 else (d + ndim if d < 0 else d)
+        if nd_d in seen:
+            raise RuntimeError(f"dim {d} appears multiple times in the list of dims")
+        seen.add(nd_d)
+        if ndim > 0:
+            out.append(nd_d)
+    return out
+
+
+def _compensated_centered(x, norm_dims):
+    """Two-pass compensated centering along ``norm_dims`` preventing large-mean overflow and cancellation."""
+    import builtins as _builtins
+    import jittor as jt
+    if not norm_dims:
+        return x - x
+    if x.numel() > 0 and (x.dtype.is_float() or x.dtype.is_complex()):
+        with device_scope_like(x, prefer_reference=True):
+            mean1 = jt.mean(x, norm_dims, keepdims=True)
+            n = 1
+            for d in norm_dims:
+                n *= _builtins.int(x.shape[d])
+            scaled_mean = jt.sum(x * (1.0 / ori_float(n)), dims=norm_dims, keepdims=True)
+            if x.dtype.is_complex():
+                m1_finite = jt.isfinite(mean1.real) & jt.isfinite(mean1.imag)
+                sm_finite = jt.isfinite(scaled_mean.real) & jt.isfinite(scaled_mean.imag)
+            else:
+                m1_finite = jt.isfinite(mean1)
+                sm_finite = jt.isfinite(scaled_mean)
+            anchor = jt.where(m1_finite, mean1, jt.where(sm_finite, scaled_mean, jt.zeros_like(mean1))).stop_grad()
+            shifted = x - anchor
+            return shifted - jt.mean(shifted, norm_dims, keepdims=True)
+    return x - jt.mean(x, norm_dims, keepdims=True)
 
 Var.var = var
 
@@ -945,15 +995,22 @@ def std(x, dim=None, keepdim=False, keepdims=None):
     if keepdims is not None:
         keepdim = keepdims
     if dim is None:
-        out = _abs_sq(x - x.mean()).sum()
+        norm_dims = list(range(x.ndim))
+        diff = _compensated_centered(x, norm_dims)
+        out = _abs_sq(diff).sum() if norm_dims else _abs_sq(diff)
         result = _std_sqrt(out / (x.numel() - 1))
         return result.reshape((1,) * x.ndim) if keepdim and x.ndim else result
     else:
-        dimsize=x.size(dim)
-        mean=jt.mean(x, dim, keepdim=True)
-        out=_abs_sq(x - mean).sum(dim=dim, keepdim=keepdim)
-        out=out/(dimsize-1)
-        out=_std_sqrt(out)
+        norm_dims = _normalize_reduce_dims([dim], x.ndim)
+        if not norm_dims:
+            out = _abs_sq(x - x) / 0
+            return _std_sqrt(out)
+        d = norm_dims[0]
+        dimsize = x.size(d)
+        diff = _compensated_centered(x, [d])
+        out = _abs_sq(diff).sum(dim=d, keepdim=keepdim)
+        out = out / (dimsize - 1)
+        out = _std_sqrt(out)
         return out
 
 Var.std = std
