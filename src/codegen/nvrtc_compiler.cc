@@ -802,9 +802,12 @@ static std::string emit_unary_expr(NanoString op, const std::string& x, NvrtcDTy
     if (op == ns_relu) {
         if (is_half_dtype(ty)) {
             std::string f = emit_as_float(x, tx);
-            return emit_from_float("((" + f + ") > 0.0f ? (" + f + ") : 0.0f)", ty);
+            return emit_from_float("((" + f + ") < 0.0f ? 0.0f : (" + f + "))", ty);
         }
         std::string vx = emit_cast(x, tx, ty);
+        if (ty == NvrtcDType::F32 || ty == NvrtcDType::F64) {
+            return "((" + vx + ") < 0 ? (" + std::string(storage_ctype(ty)) + ")0 : (" + vx + "))";
+        }
         return "((" + vx + ") > 0 ? (" + vx + ") : (" + std::string(storage_ctype(ty)) + ")0)";
     }
     if (op == ns_round_int) return "((" + std::string(storage_ctype(ty)) + ")roundf(" + emit_as_float(x, tx) + "))";

@@ -557,6 +557,11 @@ def _cpu_fft(value, kind, length, dim, norm):
 
 
 def _fft_core(value, size, dim, inverse, norm=None):
+    with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+        return _fft_core_impl(value, size, dim, inverse, norm)
+
+
+def _fft_core_impl(value, size, dim, inverse, norm=None):
     probe = value.real if isinstance(value, _ComplexNumber) else value
     backend = dispatch_context(probe).backend
     if backend == "cpu":
@@ -593,6 +598,10 @@ def _fft_core(value, size, dim, inverse, norm=None):
     imag = _resize_last(imag0, size) if imag0 is not None else None
     length = real.shape[-1]
     cosine, sine = _dft_mats(length, inverse, real)
+    if real.dtype != cosine.dtype:
+        real = real.cast(cosine.dtype)
+    if imag is not None and imag.dtype != cosine.dtype:
+        imag = imag.cast(cosine.dtype)
 
     out_real = jt.matmul(real, cosine.transpose(1, 0))
     out_imag = jt.matmul(real, sine.transpose(1, 0))
@@ -707,6 +716,11 @@ def _require_real_fft_input(api, input):
 
 def rfft(input, n=None, dim=-1, norm=None):
     _require_real_fft_input("rfft", input)
+    with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+        return _rfft_impl(input, n, dim, norm)
+
+
+def _rfft_impl(input, n=None, dim=-1, norm=None):
     n = _validate_1d_fft_n(n)
     transformed = try_dispatch("fft.rfft", input, n, dim, norm)
     if transformed is not None:
@@ -863,6 +877,11 @@ def _cufft_irfft_1d(value, length, dim, norm=None):
 
 
 def irfft(input, n=None, dim=-1, norm=None):
+    with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+        return _irfft_impl(input, n, dim, norm)
+
+
+def _irfft_impl(input, n=None, dim=-1, norm=None):
     transformed = try_dispatch("fft.irfft", input, n, dim, norm)
     if transformed is not None:
         return transformed

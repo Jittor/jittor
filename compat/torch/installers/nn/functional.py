@@ -1576,6 +1576,82 @@ def _ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0,
         return (out / tl).mean()
 
 
+class _TorchReLU(jt.Function):
+    """PyTorch-faithful ReLU with cycle-free saved-output version checks and double backward."""
+
+    def __init__(self, tap, version_box):
+        super().__init__()
+        self._tap = tap
+        # Shared mutable box survives jt.Function.__call__'s tape copy and holds
+        # ONLY lightweight StorageMutationVersion handles (never Var/VarHolder
+        # refs), so discarded trainable forward outputs never leak via cycles.
+        # Layout: [out_version_handle, pre_version_handle_or_None]
+        self._version_box = version_box
+        self._res_val = None
+
+    def execute(self, x):
+        xd = x.detach()
+        res = nn.relu(xd, inplace=False).detach()
+        self._res_val = res.detach()
+        res.start_grad()
+        self._version_box[0] = res._storage_version_handle()
+        return res
+
+    def grad(self, grad_out):
+        from ...autograd import _backward_create_graph
+        out_handle, pre_handle = self._version_box
+        unchanged = jt.core._storage_version_unchanged
+        if ((out_handle is not None and not unchanged(out_handle))
+                or (pre_handle is not None and not unchanged(pre_handle))):
+            raise RuntimeError(
+                "one of the variables needed for gradient computation "
+                "has been modified by an inplace operation"
+            )
+        # After verifying neither output nor pre-commit alias storage was mutated,
+        # read the detached forward value (no cycle and no false-positive tape read).
+        dx = jt.ternary(self._res_val <= 0, jt.zeros_like(grad_out), grad_out)
+        if _backward_create_graph.get() and self._tap is not None:
+            dx = dx + self._tap
+        return dx
+
+
+def _bind_relu_saved_output(version_box, target, pre_alias=None):
+    out_handle = target._storage_version_handle()
+    version_box[0] = out_handle
+    if pre_alias is not None:
+        # Capture pre-commit storage token AFTER in-place commit so only
+        # subsequent writes via pre-existing detached aliases invalidate backward.
+        pre_handle = pre_alias._storage_version_handle()
+        if pre_handle[1] != out_handle[1]:
+            version_box[1] = pre_handle
+
+
+def _api_F_relu(input, inplace=False):
+    is_inplace = bool(inplace)
+    if not is_inplace:
+        if not isinstance(input, jt.Var) or jt.flags.no_grad or not input.requires_grad:
+            return nn.relu(input, inplace=False)
+        tap = _ZeroGradTap.apply(input)
+        version_box = [None, None]
+        out = _TorchReLU(tap, version_box)(input)
+        _bind_relu_saved_output(version_box, out)
+        return out
+    _check_activation_input(input, "relu")
+    if not jt.flags.no_grad and input.requires_grad:
+        _check_inplace_trainable(input)
+        pre_alias = input._alias()
+        tap = _ZeroGradTap.apply(input)
+        version_box = [None, None]
+        res = _TorchReLU(tap, version_box)(input)
+        out = _activation_result(input, res, True)
+        _bind_relu_saved_output(version_box, out, pre_alias=pre_alias)
+        return out
+    return _activation_result(input, nn.relu(input, inplace=False), True)
+
+
+_api_F_relu.__name__ = "relu"
+
+
 def _api_F_tanh(input):
     return input.tanh()
 
@@ -1724,7 +1800,7 @@ def _install_functional(ctx):
         F.batch_norm = wrap(F.batch_norm)
     if hasattr(nn, "dropout"):
         F.dropout = _dropout
-    if hasattr(nn, "relu"): F.relu = nn.relu
+    if hasattr(nn, "relu"): F.relu = _api_F_relu
     if hasattr(nn, "gelu"): F.gelu = nn.gelu
     if hasattr(nn, "softmax"):
         # torch: F.softmax(input, dim=None, _stacklevel=3, dtype=None).

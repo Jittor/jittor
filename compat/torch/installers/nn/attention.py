@@ -620,44 +620,6 @@ def _stock_fused_policy(q_shape, k_shape, v_shape, q_dtype, training, archs, *,
             fp16_rope_dynamic, f32_stable)
 
 
-def _stock_fused_route(kernel, q_shape, k_shape, v_shape, q_dtype, training,
-                       archs, *, grouped=False):
-    """Return `kernel` when it is a stock unmasked CUDA fused provider whose
-    admission and all higher-priority predicates depend strictly on route-key
-    metadata so no higher-priority predicate can take over on replay. Query
-    peeling folds only positive finite factors into the scale.
-    """
-    policy = _stock_fused_policy(
-        q_shape, k_shape, v_shape, q_dtype, training, archs, grouped=grouped)
-    if policy is None:
-        return None
-    op, allowed, known, flash_mod, f32_mod, fp16_rope_dynamic, f32_stable = policy
-    expected_supports = None
-    for stock_impl, stock_supports, eligible in allowed:
-        if kernel is stock_impl:
-            if not eligible:
-                return None
-            expected_supports = stock_supports
-            break
-    if expected_supports is None:
-        return None
-    for entry in _dispatch_module._candidates(op, "cuda"):
-        if entry.dtypes is not None or entry.runtime_modes is not None:
-            return None
-        if entry.implementation is kernel:
-            return kernel if entry.supports is expected_supports else None
-        if not any(entry.implementation is impl and entry.supports is sup
-                   for impl, sup in known):
-            return None
-        if (flash_mod is not None
-                and entry.supports is flash_mod._lazy_fast_encoder_attention_supports
-                and fp16_rope_dynamic):
-            return None
-        if f32_mod is not None and entry.supports is f32_mod._supports and not f32_stable:
-            return None
-    return None
-
-
 def _select_stock_fused_route(query, key, value, q_shape, k_shape, v_shape,
                               q_dtype, is_causal, scale, enable_gqa,
                               precision_options, training, archs, flags,
@@ -710,6 +672,12 @@ def _select_stock_fused_route(query, key, value, q_shape, k_shape, v_shape,
             return None
     return None
 
+def _sdpa_capture_active(flags=None):
+    from jittor._runtime import step_capture as _sc
+    fl = jt.flags if flags is None else flags
+    return bool(fl.keep_graph == 2 or _sc.tracing() or jt.core.graph_capture_active())
+
+
 def _route_key(query, key, value, attn_mask, dropout_p, is_causal, scale,
                enable_gqa, backend, metadata, archs, training):
     signature, _, hook = metadata
@@ -740,7 +708,7 @@ def _route_key(query, key, value, attn_mask, dropout_p, is_causal, scale,
     return (signature, mask, bool(is_causal), scale, bool(enable_gqa),
             backend, archs, flags.device_id, query.placement_backend, query.device_id,
             key.placement_backend, key.device_id, value.placement_backend, value.device_id,
-            flags.no_grad, training,
+            flags.no_grad, training, _sdpa_capture_active(flags),
             id(hook), _dispatch_module.generation, _env_state["epoch"], token)
 
 
@@ -1143,11 +1111,12 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                                     gen = _dispatch_module.generation
                                     hook = _cuda_attention_hook(gen, "cuda")
                                     sig = (q_shape_t, k_shape_t, v_shape_t, q_dt, k_dt, v_dt)
+                                    _capturing = _sdpa_capture_active(flags)
                                     route_key = (
                                         sig, None, bool(is_causal), scale, bool(enable_gqa),
                                         "cuda", archs, flags.device_id,
                                         1, query.device_id, 1, key.device_id, 1, value.device_id,
-                                        no_grad, training,
+                                        no_grad, training, _capturing,
                                         id(hook), gen, _env_state["epoch"], token,
                                     )
                                     route = _ROUTES.get(route_key)

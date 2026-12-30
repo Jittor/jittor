@@ -6714,7 +6714,8 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                         && !kernel_op_registered("nn.relu")) {
                     auto* xh = GET_RAW_PTR(VarHolder, args[0]);
                     Var* xv = xh->var;
-                    if (xv->placement.explicit_backend
+                    if ((runtime_flag_no_grad() || xv->is_stop_grad())
+                            && xv->placement.explicit_backend
                             && (xv->placement.device.backend == BackendId::Cuda
                                 || xv->placement.device.backend == BackendId::Cpu)) {
                         if (xv->placement.device.backend == BackendId::Cuda
@@ -7133,7 +7134,13 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                                     if ((dt == ns_bfloat16 || dt == ns_float16)
                                             && (nd <= 3 || width > 256)
                                             && sr_ok) {
-                                        if ((!xv->is_contiguous() || !wv->is_contiguous())
+                                        // Leave short, unit-stride rows to nn.rms_norm.view.inference.
+                                        // Its single-round kernel also handles packed projection offsets.
+                                        const bool short_view = width <= 256 && width % 8 == 0
+                                            && !xv->is_contiguous() && wv->is_contiguous()
+                                            && xv->storage_strides.size() == xv->shape.size()
+                                            && xv->storage_strides[nd - 1] == 1;
+                                        if (!short_view && (!xv->is_contiguous() || !wv->is_contiguous())
                                                 && has_op("fast_rms_norm")) {
                                             GraphEntryScope entry{true};
                                             static auto make_frms_sr = op_constructor<VarPtr, Var*, Var*, float64, bool>("fast_rms_norm");
@@ -7605,7 +7612,7 @@ PyObject* make_fast_functional_dispatch(PyObject* name_obj, PyObject* fallback,
         {"dropout",     reinterpret_cast<PyCFunction>(compat_fast_detail::PublicDispatch::invoke<fast_functional_call<FOP_DROPOUT>>),     METH_FASTCALL | METH_KEYWORDS,
          "dropout($self, /, input, p=0.5, training=True, inplace=False)\n--\n\nRandomly zeroes some elements of the input tensor during training."},
         {"relu",        reinterpret_cast<PyCFunction>(compat_fast_detail::PublicDispatch::invoke<fast_functional_call<FOP_RELU>>),        METH_FASTCALL | METH_KEYWORDS,
-         "relu($self, /, x, inplace=False)\n--\n\nApplies the rectified linear unit function element-wise."},
+         "relu($self, /, input, inplace=False)\n--\n\nApplies the rectified linear unit function element-wise."},
         {"silu",        reinterpret_cast<PyCFunction>(compat_fast_detail::PublicDispatch::invoke<fast_functional_call<FOP_SILU>>),        METH_FASTCALL | METH_KEYWORDS,
          "silu($self, /, x, inplace=False)\n--\n\nApplies the Sigmoid Linear Unit (SiLU) function element-wise."},
         {"gelu",        reinterpret_cast<PyCFunction>(compat_fast_detail::PublicDispatch::invoke<fast_functional_call<FOP_GELU>>),        METH_FASTCALL | METH_KEYWORDS,

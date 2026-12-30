@@ -246,7 +246,7 @@ __device__ __forceinline__ float t0_apply_unary_f32(T0UnaryOp op, float x, T0DTy
         case T0UnaryOp::Conj:     return x;
         case T0UnaryOp::Abs:      return ::fabsf(x);
         case T0UnaryOp::Negative: return -x;
-        case T0UnaryOp::Relu:     return x > 0.0f ? x : 0.0f;
+        case T0UnaryOp::Relu:     return x < 0.0f ? 0.0f : x;
         case T0UnaryOp::Exp:      return ::expf(x);
         case T0UnaryOp::Log:      return ::logf(x);
         case T0UnaryOp::Log1p:    return ::log1pf(x);
@@ -284,7 +284,7 @@ __device__ __forceinline__ double t0_apply_unary_f64(T0UnaryOp op, double x) {
         case T0UnaryOp::Conj:     return x;
         case T0UnaryOp::Abs:      return ::fabs(x);
         case T0UnaryOp::Negative: return -x;
-        case T0UnaryOp::Relu:     return x > 0.0 ? x : 0.0;
+        case T0UnaryOp::Relu:     return x < 0.0 ? 0.0 : x;
         case T0UnaryOp::Exp:      return ::exp(x);
         case T0UnaryOp::Log:      return ::log(x);
         case T0UnaryOp::Log1p:    return ::log1p(x);

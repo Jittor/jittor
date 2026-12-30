@@ -64,10 +64,13 @@ struct GraphEntryScope {
     GraphEntryScope* outer;
     bool locked;
     bool counted_thread;
+    bool entered;
     // Cached by capture_launch_origin on first use. Popping this scope
     // restores the outer cache along with the rest of the binding state.
     uint64 launch_origin = 0;
+    struct NonBlocking {};
     explicit GraphEntryScope(bool may_release_gil=true);
+    explicit GraphEntryScope(NonBlocking);
     ~GraphEntryScope();
 };
 
