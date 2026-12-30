@@ -1469,3 +1469,107 @@ def test_sparse_coo_and_csr_execution_on_cpu_and_cuda(device):
         out_dense = lhs.to_dense()
         assert out_dense.device.type == dev_type
         np.testing.assert_allclose(out_dense.cpu().numpy(), [1.5, 6.5, 5.0])
+
+def test_sparse_coo_iadd_rejects_device_mismatch_without_mutating_destination():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for cross-device sparse += check")
+
+    # Empty CPU destination += non-empty CUDA RHS must raise and keep CPU destination intact
+    lhs_empty_cpu = torch.sparse_coo_tensor(
+        torch.empty((2, 0), dtype=torch.int64, device="cpu"),
+        torch.empty((0,), dtype=torch.float32, device="cpu"),
+        size=(3, 4),
+    )
+    rhs_cuda = torch.sparse_coo_tensor(
+        torch.tensor([[0, 2], [1, 3]], dtype=torch.int64, device="cuda"),
+        torch.tensor([1.5, -2.0], dtype=torch.float32, device="cuda"),
+        size=(3, 4),
+    )
+    with pytest.raises(RuntimeError, match="same device"):
+        lhs_empty_cpu += rhs_cuda
+    assert lhs_empty_cpu.device.type == "cpu"
+    assert lhs_empty_cpu._nnz() == 0
+    np.testing.assert_array_equal(lhs_empty_cpu.to_dense().numpy(), np.zeros((3, 4), dtype=np.float32))
+
+    # Empty CUDA destination += non-empty CPU RHS
+    lhs_empty_cuda = torch.sparse_coo_tensor(
+        torch.empty((2, 0), dtype=torch.int64, device="cuda"),
+        torch.empty((0,), dtype=torch.float32, device="cuda"),
+        size=(3, 4),
+    )
+    rhs_cpu = torch.sparse_coo_tensor(
+        torch.tensor([[1], [2]], dtype=torch.int64, device="cpu"),
+        torch.tensor([4.0], dtype=torch.float32, device="cpu"),
+        size=(3, 4),
+    )
+    with pytest.raises(RuntimeError, match="same device"):
+        lhs_empty_cuda += rhs_cpu
+    assert lhs_empty_cuda.device.type == "cuda"
+    assert lhs_empty_cuda._nnz() == 0
+
+    # Non-empty CPU destination += empty CUDA RHS must also reject
+    lhs_cpu = torch.sparse_coo_tensor(
+        torch.tensor([[0], [1]], dtype=torch.int64, device="cpu"),
+        torch.tensor([7.0], dtype=torch.float32, device="cpu"),
+        size=(3, 4),
+    )
+    with pytest.raises(RuntimeError, match="same device"):
+        lhs_cpu += lhs_empty_cuda
+    assert lhs_cpu.device.type == "cpu"
+    assert lhs_cpu._nnz() == 1
+    assert float(lhs_cpu.to_dense()[0, 1].item()) == 7.0
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"])
+def test_sparse_coo_2d_scalar_iadd_stays_lazy_and_works_with_sparse_mm(device):
+    # Large 2-D scalar COO (100_000 x 100_000 = 40 GB if dense!) must stay lazy through +=
+    big_a = torch.sparse_coo_tensor(
+        torch.tensor([[0, 99999], [1, 99998]], dtype=torch.int64, device=device),
+        torch.tensor([1.5, 2.5], dtype=torch.float32, device=device),
+        size=(100000, 100000),
+    )
+    big_b = torch.sparse_coo_tensor(
+        torch.tensor([[0, 50000], [1, 50000]], dtype=torch.int64, device=device),
+        torch.tensor([0.5, -3.0], dtype=torch.float32, device=device),
+        size=(100000, 100000),
+    )
+    big_a += big_b
+    assert big_a._dense is None
+    c = big_a.coalesce()
+    assert c._dense is None
+    assert c.device.type == device
+    assert c._nnz() == 3
+
+    # 2-D scalar COO += COO must seamlessly feed torch.sparse.mm() (both non-empty and empty-lhs)
+    rhs_dense = torch.tensor(
+        [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]],
+        dtype=torch.float32,
+        device=device,
+    )
+    a = torch.sparse_coo_tensor(
+        torch.tensor([[0, 1], [1, 3]], dtype=torch.int64, device=device),
+        torch.tensor([2.0, -1.0], dtype=torch.float32, device=device),
+        size=(3, 4),
+    )
+    b = torch.sparse_coo_tensor(
+        torch.tensor([[0, 2], [1, 0]], dtype=torch.int64, device=device),
+        torch.tensor([0.5, 3.0], dtype=torch.float32, device=device),
+        size=(3, 4),
+    )
+    a += b
+    got = torch.sparse.mm(a, rhs_dense)
+    expected = torch.matmul(a.to_dense(), rhs_dense)
+    assert got.device.type == device
+    np.testing.assert_allclose(got.cpu().numpy(), expected.cpu().numpy(), rtol=1e-5, atol=1e-5)
+
+    # Also after empty LHS += non-empty RHS
+    e = torch.sparse_coo_tensor(
+        torch.empty((2, 0), dtype=torch.int64, device=device),
+        torch.empty((0,), dtype=torch.float32, device=device),
+        size=(3, 4),
+    )
+    e += b
+    got_e = torch.sparse.mm(e, rhs_dense)
+    expected_e = torch.matmul(b.to_dense(), rhs_dense)
+    assert got_e.device.type == device
+    np.testing.assert_allclose(got_e.cpu().numpy(), expected_e.cpu().numpy(), rtol=1e-5, atol=1e-5)

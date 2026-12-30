@@ -518,9 +518,21 @@ class _SparseCOO:
         return self._dense.device
 
     def _scalar_coo(self):
-        if self._coo is None:
-            raise NotImplementedError("this operation requires a 2-D scalar COO tensor")
-        return self._coo
+        if self._coo is not None:
+            return self._coo
+        pairs = self._coo_pairs()
+        if pairs is not None:
+            idx, vals = pairs
+            shape = self.shape
+            if (len(shape) == 2 and idx.ndim == 2 and int(idx.shape[0]) == 2
+                    and vals.ndim == 1):
+                from . import jt
+                from jittor._core.var import device_scope_like
+                from jittor.sparse import sparse_array
+                with device_scope_like(vals, prefer_reference=True):
+                    self._coo = sparse_array(idx, vals, jt.NanoVector(shape))
+                return self._coo
+        raise NotImplementedError("this operation requires a 2-D scalar COO tensor")
 
     def _nnz(self):
         if self._coo is not None:
@@ -615,6 +627,14 @@ class _SparseCOO:
     def __neg__(self):
         return _SparseCOO(-self.to_dense())
     def __iadd__(self, other):
+        if hasattr(other, "device"):
+            self_dev = self.device
+            other_dev = other.device
+            if self_dev != other_dev and str(self_dev) != str(other_dev):
+                raise RuntimeError(
+                    "Expected all tensors to be on the same device, but found at least two devices, %s and %s!"
+                    % (self_dev, other_dev)
+                )
         self_pairs = self._coo_pairs()
         other_pairs = other._coo_pairs() if isinstance(other, _SparseCOO) else None
         self_shape = tuple(int(s) for s in self.shape)
