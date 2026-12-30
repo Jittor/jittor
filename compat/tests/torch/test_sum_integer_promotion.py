@@ -1,19 +1,19 @@
 """Integral sum promotion, checked against independent integer arithmetic.
 
 The expected dtype and overflow contracts were verified with genuine PyTorch.
-CPU and CUDA tensors are explicitly placed rather than following global flags.
+CPU, CUDA and NPU tensors use explicit placements.
 """
 
 import numpy as np
 import pytest
 import torch
 
+from _device_assertions import DEVICES, require_physical_device, require_residency
 
-@pytest.fixture(params=["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])
+
+@pytest.fixture(params=DEVICES)
 def device(request):
-    if request.param == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA is unavailable")
-    return request.param
+    return require_physical_device(request.param)
 
 
 INTEGER_DTYPES = (torch.bool, torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64)
@@ -24,6 +24,8 @@ def test_default_sum_promotes_integral_input(device, dtype):
     value = torch.tensor([[1, 0], [1, 1]], dtype=dtype, device=device)
     method = value.sum()
     module = torch.sum(value, dim=(0, 1), keepdim=True)
+    require_residency(method, device)
+    require_residency(module, device)
     assert method.dtype == module.dtype == torch.int64
     assert method.device.type == module.device.type == device
     assert tuple(method.shape) == ()
@@ -36,6 +38,8 @@ def test_explicit_sum_dtype_is_preserved(device, dtype):
     value = torch.tensor([[1, 0], [1, 1]], dtype=torch.int32, device=device)
     method = value.sum(dim=(0, 1), keepdim=True, dtype=dtype)
     module = torch.sum(value, dim=(0, 1), keepdim=True, dtype=dtype)
+    require_residency(method, device)
+    require_residency(module, device)
     assert method.dtype == module.dtype == dtype
     assert method.device.type == module.device.type == device
     assert tuple(method.shape) == tuple(module.shape) == (1, 1)
@@ -55,6 +59,7 @@ def test_out_selects_dtype_and_preserves_identity(device, dtype):
     out = torch.empty((2, 1), dtype=dtype, device=device)
     result = torch.sum(value, dim=1, keepdim=True, out=out)
     assert result is out
+    require_residency(out, device)
     assert out.dtype == dtype
     assert out.device.type == device
     expected = [[-2 if dtype == torch.int32 else 4294967294], [3]]

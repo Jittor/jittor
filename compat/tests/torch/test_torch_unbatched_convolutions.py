@@ -7,10 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from _helpers import capability
-
-
-DEVICES = ['cpu'] + (['cuda'] if capability.any_accelerator_enabled(backend=jt) else [])
+from _device_assertions import DEVICES, require_physical_device, require_residency
 
 
 @pytest.mark.parametrize('device', DEVICES)
@@ -23,7 +20,8 @@ def test_unbatched_function_module_alias_and_keywords(device, ndim, transposed):
     kw = {'stride': 2, 'padding': 1, 'groups': 1}
     if transposed:
         kw['output_padding'] = 1
-    with jt.flag_scope(use_cuda=int(device == 'cuda')), torch.no_grad():
+    require_physical_device(device)
+    with jt.flag_scope(use_cuda=int(device != 'cpu')), torch.no_grad():
         layer = cls(2, 3, 2, **kw).to(device)
         x = torch.tensor(np.arange(2 * np.prod(spatial), dtype='float32').reshape((2,) + spatial) / 13, device=device)
         fn = getattr(F, name)
@@ -44,6 +42,7 @@ def test_unbatched_function_module_alias_and_keywords(device, ndim, transposed):
             assert calls == [(1, 2, *spatial)] * len(outputs)
         for out in outputs:
             assert out.device.type == device and out.dtype == x.dtype
+            require_residency(out, device)
             np.testing.assert_allclose(out.detach().cpu().numpy(), reference, rtol=1e-5, atol=1e-5)
 
 
@@ -51,11 +50,13 @@ def test_unbatched_function_module_alias_and_keywords(device, ndim, transposed):
 @pytest.mark.parametrize('ndim', [1, 2, 3])
 def test_unbatched_module_padding_mode(device, ndim):
     cls = getattr(torch.nn, f'Conv{ndim}d')
-    with jt.flag_scope(use_cuda=int(device == 'cuda')), torch.no_grad():
+    require_physical_device(device)
+    with jt.flag_scope(use_cuda=int(device != 'cpu')), torch.no_grad():
         layer = cls(2, 2, 3, padding=1, padding_mode='replicate').to(device)
         x = torch.randn((2,) + (4,) * ndim, device=device)
         expected = layer(x.unsqueeze(0))[0]
         actual = layer(x)
+        require_residency(actual, device)
         np.testing.assert_allclose(actual.cpu().numpy(), expected.cpu().numpy(), rtol=1e-5, atol=1e-5)
 
 
@@ -70,6 +71,35 @@ def test_conv2d_native_rank_and_module_override_are_preserved():
         assert tuple(y.shape) == (3, 4, 5)
         with pytest.raises(jt.JittorShapeError, match='3-D or 4-D input'):
             jt.nn.conv2d(torch.ones((4, 5)), torch.ones((3, 2, 1, 1)))
+
+
+@pytest.mark.parametrize("name", ["conv1d", "conv2d"])
+def test_aliases_pass_the_same_public_function_to_subclasses(name):
+    class Override:
+        @classmethod
+        def __torch_function__(cls, fn, types, args=(), kwargs=None):
+            return fn, args, kwargs
+
+    x = Override()
+    public = getattr(F, name)
+    assert getattr(jt.nn, name) is not public
+    for namespace in (torch, torch.nn, F):
+        fn, args, kwargs = getattr(namespace, name)(x, weight=x, padding=2)
+        assert fn is public and args == (x,)
+        assert kwargs == {"weight": x, "padding": 2}
+
+
+def test_installing_fast_convolution_keeps_independent_overrides():
+    from types import SimpleNamespace
+    from jittor.compat.torch.installers.nn import convolution
+
+    original, override, fast = object(), object(), object()
+    target = SimpleNamespace(nn=SimpleNamespace(functional=SimpleNamespace()))
+    convolution._publish(target, "conv1d", original)
+    target.nn.conv1d = override
+    convolution._publish(target, "conv1d", fast, replacing=original)
+    assert target.conv1d is target.nn.functional.conv1d is fast
+    assert target.nn.conv1d is override
 
 
 def test_conv_overrides_run_before_unbatching_and_can_delegate():
@@ -100,7 +130,8 @@ def test_conv_overrides_run_before_unbatching_and_can_delegate():
 @pytest.mark.parametrize('transposed', [False, True])
 def test_unbatched_gradients_match_explicit_batch(device, ndim, transposed):
     fn = getattr(F, f'conv{"_transpose" if transposed else ""}{ndim}d')
-    with jt.flag_scope(use_cuda=int(device == 'cuda')), torch.enable_grad():
+    require_physical_device(device)
+    with jt.flag_scope(use_cuda=int(device != 'cpu')), torch.enable_grad():
         x = torch.randn((2,) + (3,) * ndim, device=device, requires_grad=True)
         w = torch.randn((2, 2) + (2,) * ndim, device=device, requires_grad=True)
         b = torch.randn((2,), device=device, requires_grad=True)
@@ -109,6 +140,8 @@ def test_unbatched_gradients_match_explicit_batch(device, ndim, transposed):
             return torch.autograd.grad(loss, (x, w, b))
         first = grads(x); second = grads(x.unsqueeze(0))
         for a, b_grad in zip(first, second):
+            require_residency(a, device)
+            require_residency(b_grad, device)
             np.testing.assert_allclose(a.detach().cpu().numpy(), b_grad.detach().cpu().numpy(), rtol=2e-5, atol=2e-5)
 
 
@@ -137,7 +170,8 @@ def test_unbatched_convolutions_observe_the_batched_autocast_policy():
 def test_unbatched_grouped_convolution(device, ndim, transposed):
     cls = getattr(torch.nn, f'Conv{"Transpose" if transposed else ""}{ndim}d')
     fn = getattr(F, f'conv{"_transpose" if transposed else ""}{ndim}d')
-    with jt.flag_scope(use_cuda=int(device == 'cuda')), torch.no_grad():
+    require_physical_device(device)
+    with jt.flag_scope(use_cuda=int(device != 'cpu')), torch.no_grad():
         layer = cls(4, 4, 2, groups=2).to(device)
         x = torch.randn((4,) + (4,) * ndim, device=device)
         expected = fn(x.unsqueeze(0), layer.weight, layer.bias, groups=2)[0]
@@ -158,7 +192,8 @@ def test_logical_1d_convolution_metadata(device, transpose, sequence):
     kw = dict(stride=arg(2), padding=arg(1), dilation=arg(2), groups=2)
     if transpose:
         kw['output_padding'] = arg(1)
-    with jt.flag_scope(use_cuda=int(device == 'cuda')), torch.no_grad():
+    require_physical_device(device)
+    with jt.flag_scope(use_cuda=int(device != 'cpu')), torch.no_grad():
         layer = cls(4, 6, arg(3), **kw).to(device)
         assert layer.kernel_size == (3,)
         assert layer.stride == (2,) and layer.padding == (1,) and layer.dilation == (2,)
@@ -182,3 +217,171 @@ def test_logical_1d_convolution_metadata(device, transpose, sequence):
         # normalization must not mutate the native API or internal adapter.
         native = jt.nn.Conv1d(4, 6, 3)
         assert native.kernel_size == (3, 1)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_undersized_conv2d_input_rejected_across_all_torch_aliases(device):
+    """P1-2: 2x2 input with 3x3 kernel and stride 2 must raise across F.conv2d, torch.conv2d, and nn.Conv2d."""
+    require_physical_device(device)
+    with jt.flag_scope(use_cuda=int(device != 'cpu')):
+        x = torch.ones((1, 2, 2, 2), device=device)
+        w = torch.ones((3, 2, 3, 3), device=device)
+        layer = torch.nn.Conv2d(2, 3, 3, stride=2, bias=False).to(device)
+        for fn in (
+            lambda: torch.nn.functional.conv2d(x, w, stride=2),
+            lambda: torch.conv2d(x, w, stride=2),
+            lambda: torch.nn.conv2d(x, w, stride=2),
+            lambda: layer(x),
+        ):
+            with pytest.raises((RuntimeError, ValueError)):
+                out = fn()
+                out.sync()
+
+
+def test_device_assertions_map_all_three_accelerators_including_rocm(monkeypatch):
+    """P1-4: _device_assertions maps cpu->cpu, cuda->cuda/rocm (by has_rocm), and npu->acl."""
+    from types import SimpleNamespace
+    import jittor as jt
+    import _device_assertions as da
+
+    assert da.expected_native_backend("cpu", compiler=SimpleNamespace(has_rocm=False)) == "cpu"
+    assert da.expected_native_backend("cuda", compiler=SimpleNamespace(has_rocm=False)) == "cuda"
+    assert da.expected_native_backend("cuda", compiler=SimpleNamespace(has_rocm=True)) == "rocm"
+    assert da.expected_native_backend("npu", compiler=SimpleNamespace(has_rocm=False)) == "acl"
+
+    fake = SimpleNamespace(
+        device=SimpleNamespace(type="cuda"),
+        sync=lambda: None,
+        location=lambda: "device",
+    )
+    monkeypatch.setattr(jt.compiler, "has_rocm", True, raising=False)
+    monkeypatch.setattr(jt.core, "dispatch_context", lambda vals: ("rocm",))
+    da.require_residency(fake, "cuda")
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_dilated_conv_transpose_output_padding_ge_stride_forward_and_grad(device):
+    """P1-1: valid dilated conv_transpose{1,2}d with stride <= output_padding < dilation must succeed with exact grads."""
+    require_physical_device(device)
+    from jittor.nn.backends import cudnn as jt_cudnn, onednn as jt_onednn
+
+    with jt.flag_scope(use_cuda=int(device != 'cpu')):
+        x2 = torch.tensor(
+            np.arange(1, 9, dtype=np.float32).reshape(1, 2, 2, 2) / 4.0,
+            device=device,
+            requires_grad=True,
+        )
+        w2 = torch.tensor(
+            np.arange(1, 25, dtype=np.float32).reshape(2, 3, 2, 2) / 8.0,
+            device=device,
+            requires_grad=True,
+        )
+        b2 = torch.tensor([0.25, -0.5, 0.75], dtype=torch.float32, device=device, requires_grad=True)
+
+        assert not jt_cudnn._supports_conv_transpose2d(x2, w2, b2, (1, 1), (0, 0), (1, 1), (2, 2), 1)
+        assert not jt_onednn._supports_conv_transpose2d(x2, w2, b2, (1, 1), (0, 0), (1, 1), (2, 2), 1)
+
+        y2 = torch.nn.functional.conv_transpose2d(x2, w2, b2, stride=1, dilation=2, output_padding=1)
+        assert tuple(y2.shape) == (1, 3, 5, 5)
+        go2 = np.arange(1, 76, dtype=np.float32).reshape(1, 3, 5, 5) / 16.0
+        (y2 * torch.tensor(go2, device=device)).sum().backward()
+
+        # Analytical reference for dilated transposed 2D conv (stride=1, pad=0, dilation=2, output_padding=1)
+        x2_np = x2.detach().cpu().numpy()
+        w2_np = w2.detach().cpu().numpy()
+        b2_np = b2.detach().cpu().numpy()
+        ref_y2 = np.broadcast_to(b2_np[None, :, None, None], (1, 3, 5, 5)).copy()
+        ref_dx2 = np.zeros_like(x2_np)
+        ref_dw2 = np.zeros_like(w2_np)
+        for ci in range(2):
+            for co in range(3):
+                for ih in range(2):
+                    for iw in range(2):
+                        for kh in range(2):
+                            for kw in range(2):
+                                oh = ih + 2 * kh
+                                ow = iw + 2 * kw
+                                ref_y2[0, co, oh, ow] += x2_np[0, ci, ih, iw] * w2_np[ci, co, kh, kw]
+                                ref_dx2[0, ci, ih, iw] += go2[0, co, oh, ow] * w2_np[ci, co, kh, kw]
+                                ref_dw2[ci, co, kh, kw] += go2[0, co, oh, ow] * x2_np[0, ci, ih, iw]
+        ref_db2 = go2.sum(axis=(0, 2, 3))
+        np.testing.assert_allclose(y2.detach().cpu().numpy(), ref_y2, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(x2.grad.cpu().numpy(), ref_dx2, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(w2.grad.cpu().numpy(), ref_dw2, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(b2.grad.cpu().numpy(), ref_db2, rtol=1e-5, atol=1e-5)
+
+        # 1D dilated transposed convolution (stride=1, dilation=2, output_padding=1)
+        x1 = torch.tensor(
+            np.arange(1, 5, dtype=np.float32).reshape(1, 2, 2) / 4.0,
+            device=device,
+            requires_grad=True,
+        )
+        w1 = torch.tensor(
+            np.arange(1, 13, dtype=np.float32).reshape(2, 3, 2) / 8.0,
+            device=device,
+            requires_grad=True,
+        )
+        b1 = torch.tensor([0.1, -0.2, 0.3], dtype=torch.float32, device=device, requires_grad=True)
+        y1 = torch.nn.functional.conv_transpose1d(x1, w1, b1, stride=1, dilation=2, output_padding=1)
+        assert tuple(y1.shape) == (1, 3, 5)
+        go1 = np.arange(1, 16, dtype=np.float32).reshape(1, 3, 5) / 8.0
+        (y1 * torch.tensor(go1, device=device)).sum().backward()
+
+        x1_np = x1.detach().cpu().numpy()
+        w1_np = w1.detach().cpu().numpy()
+        b1_np = b1.detach().cpu().numpy()
+        ref_y1 = np.broadcast_to(b1_np[None, :, None], (1, 3, 5)).copy()
+        ref_dx1 = np.zeros_like(x1_np)
+        ref_dw1 = np.zeros_like(w1_np)
+        for ci in range(2):
+            for co in range(3):
+                for il in range(2):
+                    for kl in range(2):
+                        ol = il + 2 * kl
+                        ref_y1[0, co, ol] += x1_np[0, ci, il] * w1_np[ci, co, kl]
+                        ref_dx1[0, ci, il] += go1[0, co, ol] * w1_np[ci, co, kl]
+                        ref_dw1[ci, co, kl] += go1[0, co, ol] * x1_np[0, ci, il]
+        ref_db1 = go1.sum(axis=(0, 2))
+        np.testing.assert_allclose(y1.detach().cpu().numpy(), ref_y1, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(x1.grad.cpu().numpy(), ref_dx1, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(w1.grad.cpu().numpy(), ref_dw1, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(b1.grad.cpu().numpy(), ref_db1, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_conv_out_of_int32_stride_does_not_narrow(device):
+    """P1-2: 2**32 + 1 stride/dilation in scalar/tuple/list forms must not narrow to 1 on fast paths."""
+    require_physical_device(device)
+    huge = (1 << 32) + 1  # 4294967297 -> wraps to 1 if narrowed unchecked to int32
+
+    def check_or_exact(call, expected_shape):
+        try:
+            out = call()
+            out.sync()
+        except (OverflowError, ValueError, RuntimeError):
+            return
+        assert tuple(out.shape) == expected_shape
+
+    with jt.flag_scope(use_cuda=int(device != 'cpu')):
+        x2 = torch.ones((1, 2, 5, 5), device=device)
+        w2 = torch.ones((3, 2, 3, 3), device=device)
+        for stride, expected in ((huge, (1, 3, 1, 1)), ((huge, 1), (1, 3, 1, 3)), ([huge, 1], (1, 3, 1, 3))):
+            check_or_exact(lambda s=stride: torch.nn.functional.conv2d(x2, w2, stride=s), expected)
+            layer2 = torch.nn.Conv2d(2, 3, 3, stride=stride, bias=False).to(device)
+            check_or_exact(lambda m=layer2: m(x2), expected)
+        # Huge dilation yields negative output size and must raise, never narrow to dilation=1.
+        for dilation in (huge, (huge, 1), [huge, 1]):
+            with pytest.raises((OverflowError, ValueError, RuntimeError)):
+                out = torch.nn.functional.conv2d(x2, w2, dilation=dilation)
+                out.sync()
+
+        x1 = torch.ones((1, 2, 5), device=device)
+        w1 = torch.ones((3, 2, 3), device=device)
+        for stride in (huge, (huge,), [huge]):
+            check_or_exact(lambda s=stride: torch.nn.functional.conv1d(x1, w1, stride=s), (1, 3, 1))
+            layer1 = torch.nn.Conv1d(2, 3, 3, stride=stride, bias=False).to(device)
+            check_or_exact(lambda m=layer1: m(x1), (1, 3, 1))
+        for dilation in (huge, (huge,), [huge]):
+            with pytest.raises((OverflowError, ValueError, RuntimeError)):
+                out = torch.nn.functional.conv1d(x1, w1, dilation=dilation)
+                out.sync()
