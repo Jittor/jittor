@@ -842,12 +842,101 @@ PyObject* rocm_plain_binary(PyObject* self, PyObject* other) {
 }
 #endif
 
+#ifdef IS_ACL
+template <int Code>
+PyObject* acl_plain_binary(PyObject* self, PyObject* other) {
+    if (accelerator_backend_id() != BackendId::Acl
+            || !runtime_flag_no_grad() || keep_graph || amp_reg || save_mem
+            || profiler_enable || step_trace_active()
+            || graph_capture_active() || state_capture_active()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || !eager_autocast_order || PyList_GET_SIZE(eager_autocast_order) != 0
+            || PyThreadState_GetID(PyThreadState_Get()) != eager_binding_thread
+            || Py_TYPE(self) != reinterpret_cast<PyTypeObject*>(eager_tensor_type)
+            || Py_TYPE(other) != Py_TYPE(self)
+            || Py_TYPE(self)->tp_getattro != PyObject_GenericGetAttr
+            || !GET_INITED_FLAG(VarHolder, 1, self)
+            || !GET_INITED_FLAG(VarHolder, 1, other))
+        return none();
+    for (auto* obj : {self, other}) {
+        auto** dict = _PyObject_GetDictPtr(obj);
+        if (dict && *dict && PyDict_GET_SIZE(*dict)
+                && !(PyDict_GET_SIZE(*dict) == 1
+                    && PyDict_GetItem(*dict, ext_mutable_key) == Py_True))
+            return none();
+        if (has_blocking_torch_wrapper_state(obj)) return none();
+    }
+    static unsigned int clean_version = 0;
+    auto* type = Py_TYPE(self);
+    if (!clean_version || !PyType_HasFeature(type, Py_TPFLAGS_VALID_VERSION_TAG)
+            || clean_version != type->tp_version_tag) {
+        for (auto* key : add_offers)
+            if (_PyType_Lookup(type, key)) return none();
+        for (auto* key : mul_offers)
+            if (_PyType_Lookup(type, key)) return none();
+        static auto* nhwc_key = PyUnicode_InternFromString("_jt_nhwc_norm");
+        if (_PyType_Lookup(type, rotate_half_key) || _PyType_Lookup(type, nhwc_key))
+            return none();
+        if (PyType_HasFeature(type, Py_TPFLAGS_VALID_VERSION_TAG))
+            clean_version = type->tp_version_tag;
+    }
+    GraphEntryScope entry{true};
+    if (frontend_placement_request().explicit_backend) return none();
+    Var* a = GET_RAW_PTR(VarHolder, self)->var;
+    Var* b = GET_RAW_PTR(VarHolder, other)->var;
+    if (!a || !b || !a->is_finished() || !b->is_finished()
+            || !a->mem_ptr || !b->mem_ptr || a->is_meta || b->is_meta
+            || a->flag(VarFlags::_execution_failed) || b->flag(VarFlags::_execution_failed)
+            || !a->is_contiguous() || !b->is_contiguous()
+            || a->num <= 0 || b->num <= 0
+            || a->shape.size() > 8 || b->shape.size() > 8)
+        return none();
+    const NanoString dt = a->dtype();
+    if (b->dtype() != dt
+            || (dt != ns_float32 && dt != ns_float16
+                && !(dt == ns_bfloat16 && acl_soc_supports_bfloat16())))
+        return none();
+    if (!(a->shape == b->shape || (a->num == 1 && b->num == 1)))
+        return none();
+    if (!acl_eager_var_placement_ok(a) || !acl_eager_var_placement_ok(b))
+        return none();
+    const Device da = allocation_device(a->allocator);
+    const Device db = allocation_device(b->allocator);
+    if (da.index != db.index) return none();
+    const bool keep_implicit = !a->placement.explicit_backend && !b->placement.explicit_backend;
+    if (Code % 2) std::swap(a, b);
+    const auto eager_op = Code < B_SUB ? FastBinaryOp::Add
+        : Code < B_MUL ? FastBinaryOp::Sub : FastBinaryOp::Mul;
+    const NanoVector& out_shape = (a->shape.size() >= b->shape.size()) ? a->shape : b->shape;
+    VarPtr out;
+    {
+        FastEagerCudaScope scope(da.index, true);
+        if (!scope.try_entry.owns) return none();
+        out = alloc_cuda_var(out_shape, dt, da.index, out_shape.size() == 0);
+        if (keep_implicit) out->placement = TensorPlacement{};
+        StepTraceDirectOpScope trace("acl_eager_binary", da.index, out->size);
+        if (!acl_eager_binary(a, b, static_cast<int>(eager_op), out.ptr))
+            return none();
+    }
+    return make_py_var_typed(type, std::move(out), false);
+}
+#endif
+
 template <int Code>
 PyObject* eager_binary_method(PyObject* self, PyObject* other) {
-    if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked)) install_eager_mean_if_ready();
+    if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked || !eager_sum_checked))
+        install_eager_mean_if_ready();
 #ifdef IS_ROCM
     try {
         PyObjHolder result(rocm_plain_binary<Code>(self, other));
+        if (!result.obj || result.obj != Py_None) return result.release();
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    }
+#elif defined(IS_ACL)
+    try {
+        PyObjHolder result(acl_plain_binary<Code>(self, other));
         if (!result.obj || result.obj != Py_None) return result.release();
     } catch (const std::exception& error) {
         if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
@@ -1637,7 +1726,7 @@ bool match_pending_affine_f32(Var* y, Var*& out_src, float& out_a, float& out_b,
 #endif
 
 
-#if defined(IS_CUDA) && !defined(IS_COREX)
+#if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)
 static inline bool parse_direct_reduce_args(
     PyObject* const* args, Py_ssize_t n, PyObject* keywords,
     bool& has_dim, int64& dim_val, bool& keepdim
@@ -1702,6 +1791,7 @@ static inline bool parse_direct_reduce_args(
     return true;
 }
 
+#if defined(IS_CUDA) && !defined(IS_COREX)
 static inline PyObject* try_direct_reduce_method(
     PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* keywords, bool is_mean
 ) {
@@ -1760,6 +1850,90 @@ static inline PyObject* try_direct_reduce_method(
     PyTensorFrontendScope frontend(Py_TYPE(self));
     return entry.py_fn(rargs, 5);
 }
+#elif defined(IS_ACL)
+static inline PyObject* try_acl_direct_reduce_method(
+    PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* keywords, bool is_mean
+) {
+    if (Py_TYPE(self) != reinterpret_cast<PyTypeObject*>(eager_tensor_type)
+            || Py_TYPE(self)->tp_getattro != PyObject_GenericGetAttr
+            || PyThreadState_GetID(PyThreadState_Get()) != eager_binding_thread
+            || !eager_autocast_order || PyList_GET_SIZE(eager_autocast_order) != 0
+            || !runtime_flag_no_grad() || amp_reg || keep_graph || save_mem
+            || profiler_enable || step_trace_active()
+            || graph_capture_active() || state_capture_active()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || accelerator_backend_id() != BackendId::Acl) {
+        return nullptr;
+    }
+    bool has_dim = false;
+    int64 dim_val = 0;
+    bool keepdim = false;
+    if (!parse_direct_reduce_args(args, n, keywords, has_dim, dim_val, keepdim))
+        return nullptr;
+    PyObject** dict_ptr = _PyObject_GetDictPtr(self);
+    if (dict_ptr && *dict_ptr && PyDict_GET_SIZE(*dict_ptr) > 0) {
+        static PyObject* k_fc = PyUnicode_InternFromString("_jittor_torch_force_cpu");
+        static PyObject* k_disp = PyUnicode_InternFromString("_jt_op_dispatch");
+        PyObject* fc = PyDict_GetItem(*dict_ptr, k_fc);
+        if ((fc && fc != Py_False) || PyDict_GetItem(*dict_ptr, k_disp) != nullptr)
+            return nullptr;
+    }
+    if (has_blocking_torch_wrapper_state(self)) return nullptr;
+    GraphEntryScope graph_entry{true};
+    VarHolder* vh = GET_RAW_PTR(VarHolder, self);
+    Var* v = vh ? vh->var : nullptr;
+    if (!v || !v->is_finished() || !v->mem_ptr || v->num <= 0 || v->is_meta
+            || v->flag(VarFlags::_execution_failed))
+        return nullptr;
+    if (!acl_eager_var_placement_ok(v)) return nullptr;
+    const Device dev = allocation_device(v->allocator);
+    const bool keep_implicit = !v->placement.explicit_backend;
+    const NanoString dt = v->dtype();
+    if (dt != ns_float32 && dt != ns_float16
+            && !(dt == ns_bfloat16 && acl_soc_supports_bfloat16()))
+        return nullptr;
+    const int nd = static_cast<int>(v->shape.size());
+    if (nd < 1 || nd > 8) return nullptr;
+    if (!v->is_contiguous()) {
+        if (v->storage_span_bytes() <= 0) return nullptr;
+        for (int i = 0; i < nd; ++i) {
+            if (v->storage_stride(i) < 0) return nullptr;
+        }
+    }
+    std::vector<int64_t> dims;
+    NanoVector out_shape;
+    if (has_dim) {
+        int64 d = dim_val < 0 ? dim_val + nd : dim_val;
+        if (d < 0 || d >= nd) return nullptr;
+        dims.push_back(static_cast<int64_t>(d));
+        for (int i = 0; i < nd; ++i) {
+            if (i == d) {
+                if (keepdim) out_shape.push_back(1);
+            } else {
+                out_shape.push_back(v->shape[i]);
+            }
+        }
+    } else {
+        dims.reserve(static_cast<size_t>(nd));
+        for (int i = 0; i < nd; ++i) {
+            dims.push_back(static_cast<int64_t>(i));
+            if (keepdim) out_shape.push_back(1);
+        }
+    }
+    VarPtr out;
+    {
+        FastEagerCudaScope scope(dev.index, true);
+        if (!scope.try_entry.owns) return nullptr;
+        out = alloc_cuda_var(out_shape, dt, dev.index, out_shape.size() == 0);
+        if (keep_implicit) out->placement = TensorPlacement{};
+        StepTraceDirectOpScope trace(is_mean ? "acl_eager_mean" : "acl_eager_sum",
+                                     dev.index, out->size);
+        if (!acl_eager_reduce(v, dims, keepdim, is_mean, out.ptr))
+            return nullptr;
+    }
+    return wrap_like(self, new VarHolder(std::move(out)));
+}
+#endif
 #endif
 
 PyObject* eager_mean_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
@@ -1827,6 +2001,16 @@ PyObject* eager_mean_call(PyObject* self, PyObject* const* args, Py_ssize_t n, P
         if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
         return nullptr;
     }
+#elif defined(IS_ACL)
+    try {
+        if (PyObject* direct = try_acl_direct_reduce_method(self, args, n, keywords, true)) {
+            return direct;
+        }
+        if (PyErr_Occurred()) return nullptr;
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    }
 #endif
     PyObjHolder method(PyMethod_New(eager_mean_fallback, self));
     if (!method.obj) return nullptr;
@@ -1837,6 +2021,16 @@ PyObject* eager_sum_call(PyObject* self, PyObject* const* args, Py_ssize_t n, Py
 #if defined(IS_CUDA) && !defined(IS_COREX)
     try {
         if (PyObject* direct = try_direct_reduce_method(self, args, n, keywords, false)) {
+            return direct;
+        }
+        if (PyErr_Occurred()) return nullptr;
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    }
+#elif defined(IS_ACL)
+    try {
+        if (PyObject* direct = try_acl_direct_reduce_method(self, args, n, keywords, false)) {
             return direct;
         }
         if (PyErr_Occurred()) return nullptr;

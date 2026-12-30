@@ -1116,6 +1116,14 @@ def _resolve_fast_dtype_name(req_dtype):
     return dt_name
 
 
+def _is_fast_accel_pb(pb):
+    if pb == -1:
+        return bool(jt.flags.use_cuda)
+    if getattr(jt.compiler, "has_acl", False):
+        return pb == 2
+    return pb == 1
+
+
 def _try_cuda_fast_like(name, fast_fn, x, kwargs):
     target = _EMPTY_FAST_TARGET
     if target is None:
@@ -1132,8 +1140,7 @@ def _try_cuda_fast_like(name, fast_fn, x, kwargs):
     if not _cuda_like_delegate_matches(name, state):
         return None
     if not kwargs:
-        pb = x.placement_backend
-        if pb != 1 and (pb != -1 or not jt.flags.use_cuda):
+        if not _is_fast_accel_pb(x.placement_backend):
             return None
         sh = _canonical_contiguous_shape(x)
         if sh is None:
@@ -1141,8 +1148,7 @@ def _try_cuda_fast_like(name, fast_fn, x, kwargs):
         dt_name = _resolve_fast_dtype_name(x.dtype)
         return fast_fn(sh, dt_name, tensor_type, x.device_id) if type(dt_name) is str else None
     if len(kwargs) == 1 and "dtype" in kwargs:
-        pb = x.placement_backend
-        if pb != 1 and (pb != -1 or not jt.flags.use_cuda):
+        if not _is_fast_accel_pb(x.placement_backend):
             return None
         sh = _canonical_contiguous_shape(x)
         if sh is None:
@@ -1165,8 +1171,7 @@ def _try_cuda_fast_like(name, fast_fn, x, kwargs):
         return None
     dev = kwargs.get("device")
     if dev is None:
-        pb = x.placement_backend
-        if pb != 1 and (pb != -1 or not jt.flags.use_cuda):
+        if not _is_fast_accel_pb(x.placement_backend):
             return None
         dev_id = x.device_id
     else:
@@ -1199,8 +1204,7 @@ def empty_like(*args, **kwargs):
                             and state.get("factory_implementations", {}).get("empty_like") is _empty_like_implementation):
                         xd = x.__dict__
                         if not (xd and (xd.get("_jittor_torch_meta") or xd.get("_jittor_torch_meta_data"))):
-                            pb = x.placement_backend
-                            if pb == 1 or (pb == -1 and jt.flags.use_cuda):
+                            if _is_fast_accel_pb(x.placement_backend):
                                 sh = _canonical_contiguous_shape(x)
                                 if sh is not None:
                                     dt = x.dtype
