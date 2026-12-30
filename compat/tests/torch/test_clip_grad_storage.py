@@ -43,6 +43,34 @@ def test_norm_clipping_preserves_overlapping_imports(device, order, precomputed)
     np.testing.assert_allclose(owner.cpu().numpy(), reference, rtol=1e-6)
 
 
+@pytest.mark.parametrize("mode", ["norm", "precomputed", "value"])
+def test_inference_gradient_rejected_before_any_write(device, mode):
+    params = [torch.nn.Parameter(torch.zeros(1, device=device)) for _ in range(2)]
+    params[0].grad = torch.tensor([3.], device=device)
+    with torch.inference_mode():
+        params[1].grad = torch.tensor([4.], device=device)
+    grads = [p.grad for p in params]
+    assert grads[1].is_inference() and not grads[0].is_inference()
+    utils = torch.nn.utils
+    total = utils.get_total_norm(grads)
+    assert total.item() == 5.
+    before = [g._version for g in grads]
+    with pytest.raises(RuntimeError, match="Inplace update to inference tensor"):
+        if mode == "precomputed":
+            utils.clip_grads_with_norm_(params, 2., total)
+        elif mode == "value":
+            utils.clip_grad_value_(params, 2.)
+        else:
+            utils.clip_grad_norm_(params, 2.)
+    assert [g.item() for g in grads] == [3., 4.]
+    assert [g._version for g in grads] == before
+
+    if mode == "norm":
+        with torch.inference_mode():
+            assert utils.clip_grad_norm_(params, 2.).item() == 5.
+        np.testing.assert_allclose([g.item() for g in grads], [1.2, 1.6], rtol=1e-6)
+
+
 def test_value_clipping_writes_to_an_external_gradient(device):
     owner = torch.tensor([2., -3., 0., 4.], device=device)
     grad = torch.from_dlpack(owner)

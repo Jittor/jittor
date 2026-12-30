@@ -474,6 +474,14 @@ def _portable_total_norm(grads, p, _across, acc_dtype):
     return total
 
 
+def _check_clip_writes(grads):
+    # no_grad does not permit writing an inference tensor outside inference
+    # mode. Check the whole batch before a fused launch or the first store.
+    for grad in grads:
+        if isinstance(grad, jt.Var) and grad._is_inference():
+            grad._check_inplace_autograd()
+
+
 def _preserve_grad_readers(grads):
     # Independent DLPack imports may overlap even when they have unrelated
     # storage tokens. Resolve pending readers across the entire batch before
@@ -490,6 +498,7 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
     if not grads:
         return
 
+    _check_clip_writes(grads)
     device_groups = {}
     for g in grads:
         placement = tuple(jt.core.dispatch_context([g]))
@@ -615,6 +624,7 @@ def _try_rocm_clip_l2(grads, max_norm):
 
     context = get_install_context(jt, required=False)
     tensor_type = context.target_namespace.Tensor if context is not None else jt.core.Var
+    _check_clip_writes(grads)
     return jt.core._try_rocm_clip_grad_l2(grads, tensor_type, max_norm, _clip_l2_source(len(grads)))
 
 

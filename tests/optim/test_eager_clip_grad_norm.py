@@ -49,6 +49,23 @@ def test_late_view_declines_the_entire_batch_without_version_changes():
         np.testing.assert_array_equal(parent.numpy(), [[11, 4], [7, 5]])
 
 
+def test_late_inference_gradient_declines_the_entire_batch():
+    clip = _accelerated_clip()
+    with jt.runtime.scope(use_cuda=1), jt.no_grad(), forbid_backend_fallbacks():
+        first = _grad(3)
+        previous = jt.core._set_inference_mode_enabled(True)
+        try:
+            tail = _grad(4)
+        finally:
+            jt.core._set_inference_mode_enabled(previous)
+        assert tail._is_inference()
+        grads = [first, tail]
+        before = _versions(grads)
+        assert clip(grads, 2.5, 1e-6, jt.Var) is None
+        assert _versions(grads) == before
+        np.testing.assert_array_equal([g.item() for g in grads], [3., 4.])
+
+
 def test_success_updates_each_gradient_once_and_returns_the_unscaled_norm():
     clip = _accelerated_clip()
     with jt.runtime.scope(use_cuda=1), jt.no_grad(), forbid_backend_fallbacks():

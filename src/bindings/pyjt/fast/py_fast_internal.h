@@ -330,6 +330,7 @@ inline bool can_write_clip_gradient(VarHolder* holder, bool no_grad_mode) {
     auto* value = holder->var;
     if (!value || value->is_meta || value->flag(VarFlags::_kept)
             || value->flag(VarFlags::_execution_failed)
+            || (holder->is_inference() && !is_inference_mode_enabled())
             || !value->is_contiguous() || value->capture_owners)
         return false;
     return no_grad_mode || (!holder->get_requires_grad()

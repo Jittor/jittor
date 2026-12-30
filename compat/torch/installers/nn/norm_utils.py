@@ -6,6 +6,7 @@ from .... import fsdp_hooks as _fsdp_hooks
 from ....diagnostics import EXPECTED, swallowed
 from ...context import get_install_context
 from ...grad import (
+    _check_clip_writes,
     _clip_grad_norm_device,
     _clip_grads_with_norm_device,
     _get_total_norm_device,
@@ -215,6 +216,7 @@ def clip_grad_value_(parameters, clip_value, foreach=None, **k):
     del foreach
     with jt.no_grad():
         grads = _grads_of(_tensor_list(parameters))
+        _check_clip_writes(grads)
         _preserve_grad_readers(grads)
         for grad in grads:
             _update_preserve_dtype(grad, grad.clamp(-clip_value, clip_value))

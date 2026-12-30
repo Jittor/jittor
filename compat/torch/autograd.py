@@ -13,7 +13,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.hooks import _backward_grad_mode as _backward_create_graph, _tensor_hook_runner
 from jittor._runtime import step_capture as _step_capture
 from .context import get_install_context
-from ._grad_hooks import _GradHookResults
+from ._grad_hooks import _GradHookResults, _merge_saved_rebinds, _rebind_save_for_backward_tensors
 from ._placeholder_context import _PlaceholderContext
 from . import profiler as _profiler
 from ..diagnostics import EXPECTED, swallowed
@@ -45,16 +45,16 @@ def snapshot_saved_storage_version(tensor):
 
 
 def save_for_backward(self, *tensors):
-    _Var, origins = jt.Var, self.__dict__.get("_torch_saved_input_origins")
-    if origins:
-        saved = tuple(origins.get(id(t), t) if t is not None else None for t in tensors)
-    else:
-        saved = tensors
+    _Var = jt.Var
+    saved = _rebind_save_for_backward_tensors(self, tensors, _Var)
     self._saved_tensors = saved
+    recording = self.__dict__.get("_torch_autograd_recording", False)
     vers = []
     for t in saved:
         if t is None or (type(t) is not _Var and not isinstance(t, _Var)): vers.append(None)
         else:
+            if recording and t._is_inference():
+                raise RuntimeError("Inference tensors cannot be saved for backward. Please do not use Tensors created in inference mode in computation tracked by autograd.")
             if not t.is_finished: t._resolve_dynamic_layout_if_needed()
             vers.append(t._saved_storage_version())
     self._saved_versions = tuple(vers)
@@ -574,12 +574,9 @@ def backward(tensors, grad_tensors=None, retain_graph=None,
     with jt.enable_grad():
         loss = _build_vjp_loss(ts, gts, create_graph=bool(create_graph),
                                allow_non_scalar_none=False)
-    # A direct VJP seed may reduce to a native Var. Its backward method
-    # is not the Torch accumulator. Use the installed Tensor entry point
-    # for the synthetic root, keeping the original graph and callbacks.
-    tensor_type = get_install_context(jt).target_namespace.Tensor
-    tensor_type.backward(loss, retain_graph=retain_graph, create_graph=create_graph,
-                         inputs=inputs)
+    # A VJP root can be a native Var. Route it through the Torch accumulator.
+    get_install_context(jt).target_namespace.Tensor.backward(
+        loss, retain_graph=retain_graph, create_graph=create_graph, inputs=inputs)
     return None
 
 
@@ -651,16 +648,22 @@ class Function(jt.Function):
         return cls()(*args, **kw)
 
     def _rebind_saved_inputs(self, taped_inputs, input_sources=None):
-        if self.__dict__.pop("_jt_direct_caller_inputs", False):
+        d = self.__dict__
+        if d.pop("_jt_direct_caller_inputs", False): return
+        if d.pop("_saved_tensors_rebound", False):
+            st, prev = d.pop("_saved_tensors", None), d.get("_taped_input_rebinds")
+            try: super()._rebind_saved_inputs(taped_inputs, input_sources)
+            finally:
+                if st is not None: d["_saved_tensors"] = st
+                _merge_saved_rebinds(self, prev)
             return
-        # save_for_backward recognizes exact input objects. A different holder
-        # of the same tape still needs the native Var-id walk and version map.
         super()._rebind_saved_inputs(taped_inputs, input_sources)
 
     def execute(self, *args, **kwargs):
         cls, d, _Var = type(self), self.__dict__, jt.Var
         callers, input_ids = d.pop("_torch_caller_inputs", ()), None
         if callers:
+            d["_torch_autograd_recording"] = True
             uses_triton = getattr(cls, "_jt_uses_triton", False)
             if (uses_triton and not jt.flags.keep_graph
                     and not (_GRAPH_CAP_ACTIVE and _GRAPH_CAP_ACTIVE())
@@ -677,10 +680,15 @@ class Function(jt.Function):
                 if has_direct:
                     args = tuple(fwd_args)
                     if not origins: d["_jt_direct_caller_inputs"] = True
-                if origins: self._torch_saved_input_origins = origins
+                if origins:
+                    self._torch_saved_input_origins = origins
+                    self._torch_saved_input_vids = {t.id: c for t, c in zip(args, callers) if id(t) in origins}
             else:
                 input_ids = {id(t) for t in args if type(t) is _Var or isinstance(t, _Var)}
-                self._torch_saved_input_origins = {id(t): c for t, c in zip(args, callers) if t is not c and isinstance(t, _Var) and isinstance(c, _Var)}
+                pairs = [(t, c) for t, c in zip(args, callers) if t is not c and isinstance(t, _Var) and isinstance(c, _Var)]
+                if pairs:
+                    self._torch_saved_input_origins = {id(t): c for t, c in pairs}
+                    self._torch_saved_input_vids = {t.id: c for t, c in pairs}
         try:
             with jt.no_grad():
                 setup_context = getattr(cls, "setup_context", None)
@@ -688,7 +696,9 @@ class Function(jt.Function):
                     result = cls.forward(*args, **kwargs); setup_context(self, args, result)
                 else: result = cls.forward(self, *args, **kwargs)
         finally:
+            d.pop("_torch_autograd_recording", None)
             d.pop("_torch_saved_input_origins", None)
+            d.pop("_torch_saved_input_vids", None)
             non_diff = d.pop("_non_differentiable", ())
         detach_ids = input_ids
         if non_diff:

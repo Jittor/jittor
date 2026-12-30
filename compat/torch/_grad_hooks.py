@@ -55,3 +55,61 @@ class _GradHookResults(dict):
             incoming_id, incoming = observed
             if incoming.id == incoming_id:
                 return incoming
+
+
+def _rebind_save_for_backward_tensors(ctx, tensors, var_type):
+    """Map taped Function inputs and their aliases back to caller Vars, recording rebinds."""
+    d = ctx.__dict__
+    origins = d.get("_torch_saved_input_origins")
+    vid_origins = d.get("_torch_saved_input_vids")
+    if not origins and not vid_origins:
+        return tensors
+    out = []
+    rebinds = None
+    aliases = None
+    for t in tensors:
+        if t is not None and (type(t) is var_type or isinstance(t, var_type)):
+            c = origins.get(id(t)) if origins else None
+            if c is not None:
+                if rebinds is None:
+                    rebinds = {}
+                rebinds[t.id] = c.id
+                out.append(c)
+                continue
+            if vid_origins:
+                c = vid_origins.get(t.id)
+                if c is not None:
+                    if rebinds is None:
+                        rebinds = {}
+                    rebinds[t.id] = c.id
+                    # Repeated saves of one holder must share its replacement.
+                    # Distinct holders can share a Var id, so key by Python identity.
+                    if aliases is None:
+                        aliases = {}
+                    key = id(t)
+                    if key not in aliases:
+                        aliases[key] = c._alias()
+                    out.append(aliases[key])
+                    continue
+        out.append(t)
+    ctx._saved_tensors_rebound = True
+    if rebinds:
+        prev = d.get("_taped_input_rebinds")
+        if prev is None:
+            ctx._taped_input_rebinds = rebinds
+        else:
+            prev.update(rebinds)
+    return tuple(out)
+
+
+def _merge_saved_rebinds(ctx, prev):
+    if not prev:
+        return
+    d = ctx.__dict__
+    cur = d.get("_taped_input_rebinds")
+    if cur is None or cur is prev:
+        d["_taped_input_rebinds"] = prev
+    else:
+        merged = dict(prev)
+        merged.update(cur)
+        d["_taped_input_rebinds"] = merged
