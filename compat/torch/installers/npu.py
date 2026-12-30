@@ -13,6 +13,7 @@ the torch_npu extension. Memory counters use the native pools and device
 free/total bytes come from ACL. Unsupported stream APIs still refuse.
 """
 import contextlib
+from operator import index
 import types
 
 import jittor as jt
@@ -262,6 +263,72 @@ def _unsupported(*args, **kw):
         "This NPU API is outside the Jittor ACL device facade")
 
 
+def _packed_sequence_ends(values, tokens):
+    ends = tuple(index(value) for value in values)
+    if (not ends or ends[-1] != tokens
+            or any(a >= b for a, b in zip((0,) + ends, ends))):
+        raise ValueError("Packed attention requires increasing sequence ends covering all tokens")
+    return ends
+
+
+def npu_fusion_attention(
+    query=None, key=None, value=None, head_num=None, input_layout=None, pse=None, padding_mask=None,
+    atten_mask=None, scale=1.0, keep_prob=1.0, pre_tockens=2147483647,
+    next_tockens=2147483647, inner_precise=0, prefix=None, actual_seq_qlen=None,
+    actual_seq_kvlen=None, sparse_mode=0, *, softmax_layout=None, sync=False,
+):
+    """Run the ACL FlashAttention2 subset used by Transformers."""
+    if (input_layout not in ("BSND", "TND") or keep_prob != 1.0
+            or sparse_mode not in (0, 2, 3) or pse is not None
+            or padding_mask is not None or prefix is not None
+            or sync or (softmax_layout is not None and
+                        (input_layout != "TND" or softmax_layout != "TND"))):
+        raise NotImplementedError("Unsupported NPU FlashAttention layout or options")
+    _require_acl()
+    from jittor.backends.acl.kernels.ops.flashattention_op import FlashAttentionACL
+    from jittor.backends.acl.kernels._soc import kernel_available
+    from ..context import get_install_context
+    from ..frontend import tensor_frontend
+    from ..types import _dtype_to_str
+
+    if not kernel_available("FlashAttention"):
+        raise NotImplementedError("FlashAttention is unavailable on this NPU")
+    if not all(isinstance(t, jt.Var) for t in (query, key, value)):
+        raise TypeError("NPU FlashAttention requires query, key and value tensors")
+    head_num = index(head_num)
+    rank = 3 if input_layout == "TND" else 4
+    if (any(t.ndim != rank or t.device.type != "npu" or t.device != query.device
+            or t.dtype != query.dtype for t in (query, key, value))
+            or _dtype_to_str(query.dtype) not in ("float16", "bfloat16")
+            or key.shape != value.shape or query.shape[-1] != key.shape[-1]
+            or head_num <= 0 or head_num != query.shape[-2] or key.shape[-2] <= 0
+            or head_num % key.shape[-2]):
+        raise ValueError("Incompatible NPU FlashAttention inputs")
+    if ((atten_mask is None) != (sparse_mode == 0)
+            or (atten_mask is not None and (
+                atten_mask.device != query.device or _dtype_to_str(atten_mask.dtype) != "bool"
+                or tuple(atten_mask.shape) != (2048, 2048)))):
+        raise ValueError("Causal NPU FlashAttention requires a 2048 by 2048 boolean mask")
+    if input_layout == "TND":
+        if actual_seq_qlen is None or actual_seq_kvlen is None:
+            raise ValueError("TND attention requires both sequence endpoints")
+        actual_seq_qlen = _packed_sequence_ends(actual_seq_qlen, query.shape[0])
+        actual_seq_kvlen = _packed_sequence_ends(actual_seq_kvlen, key.shape[0])
+        if len(actual_seq_qlen) != len(actual_seq_kvlen):
+            raise ValueError("TND attention requires matched query and key sequence counts")
+    elif actual_seq_qlen is not None or actual_seq_kvlen is not None or query.shape[0] != key.shape[0]:
+        raise ValueError("BSND attention requires aligned batches")
+    kernel = FlashAttentionACL(
+        int(head_num), input_layout, scale=float(scale), pretokens=int(pre_tockens),
+        nexttokens=int(next_tockens), innerprecise=int(inner_precise), sparsemode=int(sparse_mode),
+        actual_seq_qlen=actual_seq_qlen, actual_seq_kvlen=actual_seq_kvlen,
+    )
+    with tensor_frontend(get_install_context(jt).state["Var"], like=query):
+        result, maximum, denominator = kernel(
+            query, key, value, attenMask=atten_mask, return_statistics=True)
+    return result, maximum, denominator, None, 0, 0, 0
+
+
 #: Published as refusals rather than left to the shared placeholders, which
 #: answer a question they cannot answer: a zero peak or an absent stream reads
 #: as a measurement, and a caller cannot tell it from one.
@@ -348,14 +415,12 @@ def install(ctx):
     facade.npu_rms_norm = npu_rms_norm
     facade.npu_rotary_mul = npu_rotary_mul
     facade.npu_swiglu = npu_swiglu
-    # Transformers imports this even for eager attention. A refusal is the
-    # honest export; a silent unfused stand-in would be a different model.
-    facade.npu_fusion_attention = _unsupported
+    facade.npu_fusion_attention = npu_fusion_attention
     register_api_bindings(
         facade, "torch_npu",
         ("npu_rms_norm", "npu_rotary_mul", "npu_swiglu"), Fidelity.APPROXIMATE,
         "The same ACL tensor graphs torch.npu publishes.")
     register_api_bindings(
-        facade, "torch_npu", ("npu_fusion_attention",), Fidelity.UNIMPLEMENTED,
-        "Fused NPU attention is not implemented by this device facade.")
+        facade, "torch_npu", ("npu_fusion_attention",), Fidelity.APPROXIMATE,
+        "ACL BSND and TND attention without dropout. Unsupported options are rejected.")
     registry.publish("torch_npu", facade, bind_parent=False)
