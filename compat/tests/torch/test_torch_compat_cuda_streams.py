@@ -13,7 +13,7 @@ class TestCudaStreams(unittest.TestCase):
     def test_cuda_api_objects_are_pickleable_and_describe_limits(self):
         import pickle
         from jittor.compat.torch.fidelity import Fidelity, fidelity_of
-        for name in ("Stream", "Event", "device", "device_of", "FloatTensor",
+        for name in ("Stream", "StreamContext", "Event", "device", "device_of", "FloatTensor",
                      "current_stream", "set_stream", "default_stream", "memory_stats",
                      "memory_allocated", "empty_cache", "get_rng_state"):
             implementation = getattr(torch.cuda, name)
@@ -117,6 +117,25 @@ class TestCudaStreams(unittest.TestCase):
         stream = torch.cuda.Stream(device=0, priority=-1)
         self.assertEqual(stream.device, torch.device("cuda", 0))
         self.assertEqual(stream.priority, -1)
+
+    def test_public_stream_context_restores_after_exception(self):
+        from jittor.compat.torch.fidelity import Fidelity, fidelity_of
+
+        def context(stream: torch.cuda.Stream) -> torch.cuda.StreamContext:
+            return torch.cuda.stream(stream)
+
+        before = torch.cuda.current_stream()
+        stream = torch.cuda.Stream()
+        ctx = context(stream)
+        self.assertIsInstance(ctx, torch.cuda.StreamContext)
+        self.assertIs(fidelity_of("torch.cuda.StreamContext").level, Fidelity.APPROXIMATE)
+        with self.assertRaisesRegex(RuntimeError, "abort"):
+            with ctx, torch.cuda.StreamContext(None):
+                self.assertIs(torch.cuda.current_stream(), stream)
+                raise RuntimeError("abort")
+        self.assertIs(torch.cuda.current_stream(), before)
+        with self.assertRaises(TypeError):
+            torch.cuda.StreamContext(object())
 
     def test_stream_context_restores_nested_state(self):
         default = torch.cuda.default_stream()
@@ -282,6 +301,45 @@ class TestCudaStreams(unittest.TestCase):
                 self.assertFalse(cuda_pending.is_finished)
                 cuda_pending.record_stream(torch.cuda.default_stream())
                 self.assertTrue(cuda_pending.is_finished)
+
+    def test_stream_context_restores_native_stream_after_inner_set_stream(self):
+        """Entering StreamContext on the already-current stream or same-handle alias restores native stream after inner set_stream."""
+        from unittest import mock
+        from jittor.compat.torch.installers.cuda import api as cuda_api
+
+        prev = torch.cuda.current_stream()
+        dev_idx = prev._device_index()
+        prev_h = int(prev.cuda_stream)
+        same_handle_alias = cuda_api._Stream(device=dev_idx, _is_default=True)
+        same_handle_alias.cuda_stream = prev_h
+        other = cuda_api._Stream(device=dev_idx, _is_default=True)
+        other.cuda_stream = prev_h + 42
+        expected_calls = [(dev_idx, prev_h + 42), (dev_idx, prev_h)]
+        recorded = []
+
+        def _fake_set(d, handle):
+            recorded.append((int(d), int(handle)))
+
+        with mock.patch.object(cuda_api, "_has_native_cuda_device", return_value=True), \
+                mock.patch.object(cuda_api, "_CUDA_USER_STREAM_SET_CURRENT", side_effect=_fake_set), \
+                mock.patch.object(cuda_api, "_flush_lazy_ops_async", return_value=None):
+            for label, target in (("same_object", prev), ("same_handle_alias", same_handle_alias)):
+                with self.subTest(case=label, exit="normal"):
+                    recorded.clear()
+                    with torch.cuda.StreamContext(target):
+                        torch.cuda.set_stream(other)
+                    self.assertIs(torch.cuda.current_stream(), prev)
+                    self.assertEqual(recorded, expected_calls)
+
+                with self.subTest(case=label, exit="exception"):
+                    recorded.clear()
+                    with self.assertRaisesRegex(RuntimeError, "boom"):
+                        with torch.cuda.StreamContext(target):
+                            torch.cuda.set_stream(other)
+                            raise RuntimeError("boom")
+                    self.assertIs(torch.cuda.current_stream(), prev)
+                    self.assertEqual(recorded, expected_calls)
+
 
 if __name__ == "__main__":
     unittest.main()

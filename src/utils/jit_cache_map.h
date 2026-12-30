@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "core/common.h"
+#include "utils/cache_index.h"
 
 namespace jittor {
 
@@ -23,6 +24,43 @@ namespace jittor {
 // Defined in op.cc; read on every insertion, so a change takes effect at once
 // and no static-initialisation order between the flag and the tables matters.
 DECLARE_FLAG(int, jit_cache_size);
+
+// Mix one segment of an in-memory cache key. The execution planner and
+// fused kernels chain segments, each with its own length and caller seed.
+// Callers retain the complete key and compare it on lookup.
+inline uint64_t mix_jit_key_bytes(uint64_t h, const void* raw, size_t len) noexcept {
+    const uint64_t m = 0xc6a4a7935bd1e995ULL;
+    const int r = 47;
+    h ^= uint64_t(len) * m;
+    const char* p = static_cast<const char*>(raw);
+    while (len >= 8) {
+        uint64_t k;
+        std::memcpy(&k, p, sizeof(k));
+        p += 8;
+        len -= 8;
+        k *= m;
+        k ^= k >> r;
+        k *= m;
+        h ^= k;
+        h *= m;
+    }
+    const unsigned char* tail = reinterpret_cast<const unsigned char*>(p);
+    switch (len) {
+        case 7: h ^= uint64_t(tail[6]) << 48; // fallthrough
+        case 6: h ^= uint64_t(tail[5]) << 40; // fallthrough
+        case 5: h ^= uint64_t(tail[4]) << 32; // fallthrough
+        case 4: h ^= uint64_t(tail[3]) << 24; // fallthrough
+        case 3: h ^= uint64_t(tail[2]) << 16; // fallthrough
+        case 2: h ^= uint64_t(tail[1]) << 8;  // fallthrough
+        case 1: h ^= uint64_t(tail[0]);
+                h *= m;
+        default: break;
+    }
+    h ^= h >> r;
+    h *= m;
+    h ^= h >> r;
+    return h;
+}
 
 // A bounded map from a jit key to a compiled product.
 //
@@ -89,12 +127,8 @@ struct jit_cache_map {
         Item(const string& k, uint64 h) : first(k), second(), hash(h) {}
     };
 
-    struct Bucket {
-        uint64 hash{0};
-        int32_t idx{-1};
-    };
-
-    static constexpr int32_t kEmpty = -1;
+    using Bucket = cache_index::Bucket;
+    static constexpr int32_t kEmpty = cache_index::kEmpty;
 
     // Guards `entries`, `buckets`, and `clock`.
     //
@@ -128,37 +162,7 @@ struct jit_cache_map {
     size_t capacity = 0;
 
     static inline uint64 hash_bytes(const char* data, size_t len) {
-        const uint64 m = 0xc6a4a7935bd1e995ULL;
-        const int r = 47;
-        uint64 h = 0x84222325cbf29ce4ULL ^ (uint64(len) * m);
-        const char* p = data;
-        const char* end = data + (len & ~size_t(7));
-        while (p != end) {
-            uint64 k;
-            std::memcpy(&k, p, sizeof(k));
-            p += 8;
-            k *= m;
-            k ^= k >> r;
-            k *= m;
-            h ^= k;
-            h *= m;
-        }
-        const unsigned char* tail = reinterpret_cast<const unsigned char*>(p);
-        switch (len & 7) {
-            case 7: h ^= uint64(tail[6]) << 48; // fallthrough
-            case 6: h ^= uint64(tail[5]) << 40; // fallthrough
-            case 5: h ^= uint64(tail[4]) << 32; // fallthrough
-            case 4: h ^= uint64(tail[3]) << 24; // fallthrough
-            case 3: h ^= uint64(tail[2]) << 16; // fallthrough
-            case 2: h ^= uint64(tail[1]) << 8;  // fallthrough
-            case 1: h ^= uint64(tail[0]);
-                    h *= m;
-            default: break;
-        }
-        h ^= h >> r;
-        h *= m;
-        h ^= h >> r;
-        return h;
+        return mix_jit_key_bytes(0x84222325cbf29ce4ULL, data, len);
     }
 
     inline size_t max_entries() const {
@@ -173,20 +177,10 @@ struct jit_cache_map {
 
     // Caller holds `lock`. Returns index in `entries`, or -1 if absent.
     inline int32_t find_index_unlocked(const char* data, size_t len, uint64 h) const {
-        const size_t cap = buckets.size();
-        if (!cap) return kEmpty;
-        const size_t mask = cap - 1;
-        size_t pos = (size_t)h & mask;
-        for (;;) {
-            const Bucket& b = buckets[pos];
-            if (b.idx == kEmpty) return kEmpty;
-            if (b.hash == h) {
-                const string& k = entries[b.idx].first;
-                if (k.size() == len && (len == 0 || std::memcmp(k.data(), data, len) == 0))
-                    return b.idx;
-            }
-            pos = (pos + 1) & mask;
-        }
+        return cache_index::find(buckets, h, [&](int32_t i) {
+            const string& k = entries[i].first;
+            return k.size() == len && (len == 0 || std::memcmp(k.data(), data, len) == 0);
+        });
     }
 
     /* The cached value, or nullptr if this key is not in the table.
@@ -270,7 +264,7 @@ struct jit_cache_map {
                 }
                 idx = (int32_t)entries.size();
                 entries.emplace_back(key, h);
-                insert_bucket_unlocked(h, idx);
+                cache_index::insert(buckets, h, idx);
             }
             touch(entries[idx].second);
             T displaced(std::move(entries[idx].second.value));
@@ -324,7 +318,7 @@ struct jit_cache_map {
                     }
                     idx = (int32_t)entries.size();
                     entries.emplace_back(*lookup_key, h);
-                    insert_bucket_unlocked(h, idx);
+                    cache_index::insert(buckets, h, idx);
                     touch(entries[idx].second);
                     return entries[idx].second.value;
                 }
@@ -346,58 +340,14 @@ struct jit_cache_map {
         entry.used = ++clock;
     }
 
-    // Caller holds `lock`.
-    void insert_bucket_unlocked(uint64 h, int32_t idx) {
-        const size_t mask = buckets.size() - 1;
-        size_t pos = (size_t)h & mask;
-        while (buckets[pos].idx != kEmpty) {
-            pos = (pos + 1) & mask;
-        }
-        buckets[pos].hash = h;
-        buckets[pos].idx = idx;
-    }
-
-    // Caller holds `lock`.
+    // Caller holds the map lock.
     void rehash_unlocked(size_t new_cap) {
-        buckets.assign(new_cap, Bucket{0, kEmpty});
-        for (int32_t i = 0; i < (int32_t)entries.size(); ++i) {
-            insert_bucket_unlocked(entries[i].hash, i);
-        }
+        buckets.assign(new_cap, Bucket{});
+        for (int32_t i = 0; i < (int32_t)entries.size(); ++i)
+            cache_index::insert(buckets, entries[i].hash, i);
     }
 
-    // Caller holds `lock`. Backward-shift deletion avoids tombstones.
-    void erase_bucket_unlocked(uint64 h, int32_t idx) {
-        const size_t mask = buckets.size() - 1;
-        size_t pos = (size_t)h & mask;
-        while (buckets[pos].idx != idx) {
-            pos = (pos + 1) & mask;
-        }
-        size_t hole = pos;
-        size_t cur = (hole + 1) & mask;
-        while (buckets[cur].idx != kEmpty) {
-            size_t ideal = (size_t)buckets[cur].hash & mask;
-            if (((hole - ideal) & mask) < ((cur - ideal) & mask)) {
-                buckets[hole] = buckets[cur];
-                hole = cur;
-            }
-            cur = (cur + 1) & mask;
-        }
-        buckets[hole].idx = kEmpty;
-        buckets[hole].hash = 0;
-    }
-
-    // Caller holds `lock`.
-    void update_bucket_idx_unlocked(uint64 h, int32_t old_idx, int32_t new_idx) {
-        const size_t mask = buckets.size() - 1;
-        size_t pos = (size_t)h & mask;
-        while (buckets[pos].idx != old_idx) {
-            pos = (pos + 1) & mask;
-        }
-        buckets[pos].idx = new_idx;
-    }
-
-    // Caller holds `lock`. Detaches evicted entries into `retired` so their
-    // destructors run after `lock` is released.
+    // Caller holds the map lock. Retire values outside the critical section.
     void evict_down_to_unlocked(size_t keep, std::vector<Item>& retired) {
         if (entries.size() <= keep) return;
         retired.reserve(retired.size() + (entries.size() - keep));
@@ -412,11 +362,11 @@ struct jit_cache_map {
             }
             const uint64 victim_hash = entries[oldest].hash;
             retired.push_back(std::move(entries[oldest]));
-            erase_bucket_unlocked(victim_hash, oldest);
+            cache_index::erase(buckets, victim_hash, oldest);
             int32_t last = (int32_t)entries.size() - 1;
             if (oldest != last) {
                 entries[oldest] = std::move(entries[last]);
-                update_bucket_idx_unlocked(entries[oldest].hash, last, oldest);
+                cache_index::relocate(buckets, entries[oldest].hash, last, oldest);
             }
             entries.pop_back();
         }

@@ -21,7 +21,7 @@ opaque CUB boundary. The fast path is installed over ``Var.sum`` and
 """
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
-from functools import lru_cache, wraps
+from functools import lru_cache
 
 import jittor as jt
 from jittor._runtime import dispatch as _dispatch
@@ -298,6 +298,17 @@ def _explicit_axes(x, args, kwargs):
     return normalized, keep
 
 
+@lru_cache(maxsize=4)
+def _has_reduction_candidate(generation, mean, explicit_cpu):
+    # Four (operation, placement) pairs per registry generation. The
+    # dispatcher includes wildcard kernels and invalidates on override.
+    backends = ("cpu",) if explicit_cpu else ("cpu", "acl")
+    return any(_dispatch._candidates("nn.full_reduce", backend)
+               or _dispatch._candidates("nn.axis_reduce", backend)
+               or (mean and _dispatch._candidates("nn.spatial_mean", backend))
+               for backend in backends)
+
+
 def _route(native, mean):
     """Route admitted whole-Var reductions and frozen spatial means.
 
@@ -306,18 +317,18 @@ def _route(native, mean):
     so the decision to take the fast path is made in exactly one place.
     """
 
+    # An automatically placed input can still follow the active scope.
+    # Probe only CPU and ACL when the build has no CUDA-style reductions.
+    local_only = not (jt.compiler.is_cuda or jt.compiler.has_rocm or jt.compiler.has_corex)
+
     def reduce_entry(x, *args, **kwargs):
         is_var = isinstance(x, jt.Var)
         if is_var:
-            # Only explicit CPU placement is independent of the runtime and
-            # frontend device scopes. The registry includes wildcard entries
-            # and invalidates its candidate lists on mutation.
-            if (x.placement_backend == 0
+            explicit_cpu = x.placement_backend == 0
+            if ((explicit_cpu or local_only)
                     and _dispatch.select_kernel is _dispatch._NATIVE_SELECT_OWNER
                     and _dispatch.dispatch_context is _dispatch._NATIVE_DISPATCH_CONTEXT
-                    and not _dispatch._candidates("nn.full_reduce", "cpu")
-                    and (not mean or not _dispatch._candidates("nn.spatial_mean", "cpu"))
-                    and not _dispatch._candidates("nn.axis_reduce", "cpu")):
+                    and not _has_reduction_candidate(_dispatch.generation, mean, explicit_cpu)):
                 return native(x, *args, **kwargs)
             # Avoid building a generator for every accelerator reduction.
             for size in x.uncertain_shape:
@@ -364,23 +375,6 @@ def _route(native, mean):
     return reduce_entry
 
 
-def _wrap_index_select(native):
-    @wraps(native)
-    def index_select_entry(input, dim, indices):
-        out = native(input, dim, indices)
-        if (jt.flags.no_grad and isinstance(out, jt.Var)
-                and isinstance(input, jt.Var) and isinstance(indices, jt.Var)
-                and (dim == 0 or dim == -input.ndim)
-                and input.ndim == 2 and indices.ndim == 1
-                and input.placement_backend == 1 and indices.placement_backend == 1):
-            from .softmax_cuda import record_pending_row_gather
-            record_pending_row_gather(out, input, indices)
-        return out
-
-    index_select_entry._native_index_select = native
-    return index_select_entry
-
-
 def install_full_reduce_fast_path():
     """Route whole-Var ``sum``/``mean`` through the two-stage CUDA reduction.
 
@@ -413,10 +407,6 @@ def install_full_reduce_fast_path():
         if native is None:
             continue
         setattr(jt, name, _route(native, mean=is_mean))
-    if hasattr(jt.Var, "index_select"):
-        jt.Var.index_select = _wrap_index_select(jt.Var.index_select)
-    if hasattr(jt, "index_select"):
-        jt.index_select = _wrap_index_select(jt.index_select)
     jt.Var._full_reduce_fast_path = True
 
 

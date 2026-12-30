@@ -167,6 +167,36 @@ class TestFlagScopeWithoutDeviceFlags(unittest.TestCase):
             self.assertEqual((jt.flags.no_grad, jt.flags.log_v), (1, 1))
         self.assertEqual((jt.flags.no_grad, jt.flags.log_v), (0, 0))
 
+    def test_equal_flag_still_restores_body_writes(self):
+        initial = jt.flags.no_grad
+        with jt.flag_scope(no_grad=initial):
+            jt.flags.no_grad = not initial
+            with jt.flag_scope(no_grad=not initial):
+                jt.flags.no_grad = initial
+            self.assertEqual(jt.flags.no_grad, not initial)
+        self.assertEqual(jt.flags.no_grad, initial)
+
+    def test_equal_flush_limits_survive_exception(self):
+        # The capture suite saves these limits before forcing a flush
+        # after each operator. A later step must see its own limits.
+        ops, size = jt.flags.auto_flush_ops, jt.flags.auto_flush_bytes
+        with self.assertRaisesRegex(RuntimeError, "step failed"):
+            with jt.flag_scope(auto_flush_ops=ops, auto_flush_bytes=size):
+                jt.flags.auto_flush_ops = 1 if ops != 1 else 2
+                jt.flags.auto_flush_bytes = 0 if size else 1
+                raise RuntimeError("step failed")
+        self.assertEqual((jt.flags.auto_flush_ops, jt.flags.auto_flush_bytes), (ops, size))
+
+    def test_reused_scope_does_not_capture_old_compile_options(self):
+        options = {"scope_inner": 1}
+        scope = jt.flag_scope(compile_options=options)
+        for value in (1, 2):
+            with jt.flag_scope(compile_options={"scope_outer": value}):
+                with scope:
+                    self.assertEqual(jt.flags.compile_options["scope_outer"], value)
+                self.assertEqual(jt.flags.compile_options["scope_outer"], value)
+        self.assertEqual(options, {"scope_inner": 1})
+
     def test_no_grad_takes_more_flags(self):
         jt.flags.no_grad, jt.flags.log_v = 0, 0
         with jt.no_grad(log_v=1):

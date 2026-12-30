@@ -128,9 +128,16 @@ def cumprod_acl(x, dim=-1):
 
 
 def histc_acl(x, bins, min_val, max_val):
-    if x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
-        return histc_acl_call(x, bins, min_val, max_val)
-    return None
+    if not _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
+        return None
+    if x.numel() == 0:
+        # The ACL histogram kernel rejects empty tensors. Match its output
+        # dtype and placement without constructing a reindex reduction.
+        from jittor._core.var import device_scope_like
+
+        with device_scope_like(x, prefer_reference=True):
+            return jt.zeros((bins,), dtype=x.dtype)
+    return histc_acl_call(x, bins, min_val, max_val)
 
 
 def atan2_acl(y, x):
@@ -342,7 +349,11 @@ def multinomial_single_draw_acl(weights, num_samples=1, replacement=False):
 
 
 def cumsum_acl(input, dim=-1):
-    if 1 <= input.ndim <= 8 and input.numel() > 0 and _dt_in(input, _ACL_FLOAT_AND_INT_DTYPES):
+    if input.ndim == 0 or input.numel() == 0:
+        return input.clone()
+    if _dt_in(input, ("bool",)):
+        raise NotImplementedError("cumsum is not implemented for Bool on ACL")
+    if 1 <= input.ndim <= 8 and _dt_in(input, _ACL_FLOAT_AND_INT_DTYPES):
         return jt.ops.scan(input, int(dim), 0, False, False)
     return CumsumACL()(input, dim)
 

@@ -12,6 +12,7 @@
 #include "core/op.h"
 #include "core/fused_op.h"
 #include "codegen/op_compiler.h"
+#include "codegen/source_line.h"
 #include "codegen/nvrtc_compiler.h"
 #include "codegen/jit_compiler.h"
 #include "utils/cache_compile.h"
@@ -27,22 +28,8 @@
 
 namespace jittor {
 
-static uint source_line_at(const string& src, uint pos) {
-    uint line = 1;
-    for (uint i=0; i<pos && i<src.size(); i++)
-        if (src[i] == '\n') line++;
-    return line;
-}
-
 static uint quoted_literal_end(const string& src, uint pos, uint end) {
-    char quote = src[pos++];
-    while (pos < end) {
-        if (src[pos] == '\\') {
-            pos += 2;
-            continue;
-        }
-        if (src[pos++] == quote) return pos;
-    }
+    if (consume_quoted_literal(src, pos, end)) return pos;
     CHECK(0) << "Jit source error at line" << source_line_at(src, pos)
         << ": unterminated C++ quoted literal";
     return end;

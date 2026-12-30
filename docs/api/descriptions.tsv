@@ -47,7 +47,8 @@ CIFAR10	读取十类小尺寸彩色图片及标签。	Load small color images wi
 CIFAR100	读取一百类小尺寸彩色图片及标签。	Load small color images with one hundred class labels.
 CTCLoss ctc_loss	对可能的时间对齐求和，训练输入和标签长度不同的序列。	Sum over possible alignments between input frames and shorter label sequences.
 CUDAExtension	配置需要 CUDA 工具链的扩展构建。	Configure an extension requiring the CUDA toolchain.
-CUDAGraph	表示可捕获和重复发射的 CUDA 工作图，受后端限制。	Represent captured CUDA work for repeated launches subject to backend limitations.
+CUDAGraph	用于 CUDA 图的类型标注。当前不支持手动捕获和重放。	Use this placeholder for CUDA graph type annotations. Explicit capture and replay are unsupported.
+torch.cuda.graph	保留手动捕获 CUDA 图的上下文接口，构造时抛出 NotImplementedError。	Expose the CUDA graph context for compatibility. Construction raises NotImplementedError.
 CUDAPluggableAllocator	描述外部 CUDA 分配器接口，实际替换能力取决于后端。	Describe an external CUDA allocator interface, subject to backend support.
 Categorical	按各类别概率或分数建模，样本是类别下标。	Model class indices with probabilities or logits.
 Cauchy	按位置和尺度定义厚尾柯西分布。	Define a heavy-tailed Cauchy law by location and scale.
@@ -1250,7 +1251,7 @@ stop_fuse	阻止算子跨过该张量融合。	Prevent fusion across this tensor
 stop_grad	阻断经过该张量的梯度传播。	Block gradients through this tensor.
 storage_offset	查询首个元素相对存储起点的偏移。	Read the first element’s offset within storage.
 storage_window	描述底层存储中参与读写的区间。	Describe a region of storage for kernel access.
-stream	在局部范围使用给定流。	Select a stream for a scope.
+stream torch.cuda.StreamContext	在局部范围使用给定流。	Select a stream for a scope.
 stride	返回沿各维移动一步跨过的元素数。	Read the step per axis in elements.
 sub subtract	从第一个输入逐元素减去第二个输入。	Subtract the second input from the first elementwise.
 submanifold_conv3d	只在已有活跃体素处计算三维卷积。	Compute 3D convolution at existing active voxels.

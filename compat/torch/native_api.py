@@ -627,6 +627,8 @@ def _install_cpp_fast_dispatch(context, target):
             else:
                 wrapped = builder(orig, tensor_type, param_type, autocast_order)
             setattr(target, attr_name, wrapped)
+            if attr_name == "add" and "scan_torch_add" in context.state:
+                context.state["scan_torch_add"] = wrapped
             if attr_name == "clamp" and hasattr(target, "clip"):
                 setattr(target, "clip", wrapped)
 

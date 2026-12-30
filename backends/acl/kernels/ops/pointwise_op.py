@@ -209,4 +209,7 @@ class VarStdACL(jt.Function):
         if not self.is_std:
             return g_kept * (2.0 / denom) * diff
         y_kept = self.y if self.keepdim else self.y.reshape(kshape)
-        return (g_kept * diff) / (denom * y_kept)
+        zero_std = y_kept == 0
+        safe_y = jt.ternary(zero_std, jt.ones_like(y_kept), y_kept)
+        grad = (g_kept * diff) / (denom * safe_y)
+        return jt.ternary(zero_std, jt.zeros_like(grad), grad)

@@ -168,6 +168,34 @@ class TestTorchOrdering(cu.JittorTestCase):
         np.testing.assert_array_equal(here, np.argsort(keys, axis=1))
 
 
+    def test_sort_argsort_cumsum_cumprod_dim0_contiguous(self, device):
+        for dtype in (torch.float32, torch.int32):
+            x = torch.tensor([[3, 1, 5], [2, 4, 0]], dtype=dtype, device=device)
+            for stable in (False, True):
+                v, i = torch.sort(x, dim=0, stable=stable)
+                self.assertTrue(v.is_contiguous(), f"sort values {dtype} {device} stable={stable}")
+                self.assertTrue(i.is_contiguous(), f"sort indices {dtype} {device} stable={stable}")
+                self.assertEqual(tuple(v.stride()), (3, 1))
+                self.assertEqual(tuple(i.stride()), (3, 1))
+                self.assertEqual(v.view(-1).cpu().tolist(), [2, 1, 0, 3, 4, 5])
+                self.assertEqual(i.view(-1).cpu().tolist(), [1, 0, 1, 0, 1, 0])
+
+                ai = torch.argsort(x, dim=0, stable=stable)
+                self.assertTrue(ai.is_contiguous(), f"argsort {dtype} {device} stable={stable}")
+                self.assertEqual(tuple(ai.stride()), (3, 1))
+                self.assertEqual(ai.view(-1).cpu().tolist(), [1, 0, 1, 0, 1, 0])
+
+            cs = torch.cumsum(x, dim=0)
+            self.assertTrue(cs.is_contiguous(), f"cumsum {dtype} {device}")
+            self.assertEqual(tuple(cs.stride()), (3, 1))
+            self.assertEqual(cs.view(-1).cpu().tolist(), [3, 1, 5, 5, 5, 5])
+
+            cp = torch.cumprod(x, dim=0)
+            self.assertTrue(cp.is_contiguous(), f"cumprod {dtype} {device}")
+            self.assertEqual(tuple(cp.stride()), (3, 1))
+            self.assertEqual(cp.view(-1).cpu().tolist(), [3, 1, 5, 6, 4, 0])
+
+
 instantiate_device_type_tests(TestTorchOrdering, globals())
 
 
