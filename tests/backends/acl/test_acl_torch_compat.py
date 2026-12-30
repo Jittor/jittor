@@ -1393,3 +1393,76 @@ class TestACLTorchCompat(unittest.TestCase):
         with self.assertRaises(ValueError):
             tvF.normalize(f16, [1e5, 0.5, 0.5], [0.5, 0.5, 0.5], inplace=True)
         np.testing.assert_allclose(f16.numpy(), 3.0, atol=1e-3)
+
+    def test_acl_torch_cumprod_cumsum_survives_ops_scan_shadowing(self):
+        import importlib
+        prev_scan = getattr(jt.ops, "scan", None)
+        try:
+            scan_mod = importlib.import_module("jittor.ops.scan")
+            # Ensure shadowing holds even when jittor.ops.scan is already cached in sys.modules.
+            setattr(jt.ops, "scan", scan_mod)
+            self.assertIs(getattr(jt.ops, "scan", None), scan_mod)
+            rng = np.random.default_rng(7)
+            x_np = rng.uniform(0.5, 1.5, size=(4, 8)).astype(np.float32)
+            with jt.flag_scope(use_cuda=1, backend_fallback="error"):
+                for dtype, tol in ((torch.float32, 1e-4), (torch.bfloat16, 2e-2)):
+                    x = torch.tensor(x_np, device="cuda", dtype=dtype, requires_grad=True)
+                    x_q = x.detach().float().cpu().numpy()
+                    cp = torch.cumprod(x, dim=-1)
+                    cs = torch.cumsum(x, dim=-1)
+                    self.assertEqual(cp.dtype, dtype)
+                    self.assertEqual(cs.dtype, dtype)
+                    self.assertEqual(cp.device.type, x.device.type)
+                    self.assertEqual(cs.device.type, x.device.type)
+                    np.testing.assert_allclose(cp.detach().float().cpu().numpy(), np.cumprod(x_q, axis=-1), rtol=tol, atol=tol)
+                    np.testing.assert_allclose(cs.detach().float().cpu().numpy(), np.cumsum(x_q, axis=-1), rtol=tol, atol=tol)
+                    (cp.float().sum() + cs.float().sum()).backward()
+                    self.assertIsNotNone(x.grad)
+                    self.assertEqual(x.grad.device.type, x.device.type)
+                    self.assertTrue(np.all(np.isfinite(x.grad.float().cpu().numpy())))
+        finally:
+            if prev_scan is not None:
+                setattr(jt.ops, "scan", prev_scan)
+            elif hasattr(jt.ops, "scan"):
+                delattr(jt.ops, "scan")
+
+    def test_acl_torch_trace_no_fallback(self):
+        rng = np.random.default_rng(7)
+
+        def check_scalar(val, expected_val, src, dtype, tol):
+            self.assertEqual(val.dtype, dtype)
+            self.assertEqual(val.device.type, src.device.type)
+            np.testing.assert_allclose(float(val.detach().float().cpu().item()), expected_val, rtol=tol, atol=tol)
+
+        with jt.flag_scope(use_cuda=1, backend_fallback="error"):
+            for dtype, tol in ((torch.float32, 1e-4), (torch.bfloat16, 2e-2), (torch.float16, 2e-2)):
+                for shape in ((16, 16), (12, 20), (20, 12), (0, 4)):
+                    mat = rng.standard_normal(shape).astype(np.float32)
+                    t = torch.tensor(mat, device="cuda", dtype=dtype)
+                    t_q = t.detach().float().cpu().numpy()
+                    expected = float(np.trace(t_q)) if min(shape) > 0 else 0.0
+                    # 1. no_grad path (jt.diagonal)
+                    with torch.no_grad():
+                        tr = torch.trace(t)
+                        tr_t = torch.trace(t.t())
+                    check_scalar(tr, expected, t, dtype, tol)
+                    check_scalar(tr_t, expected, t, dtype, tol)
+                    # 2. stop_grad tensor outside torch.no_grad()
+                    check_scalar(torch.trace(t), expected, t, dtype, tol)
+                    # 3. grad-enabled path (jt.diag): forward + backward + transposed + empty
+                    tg = torch.tensor(mat, device="cuda", dtype=dtype, requires_grad=True)
+                    out = torch.trace(tg)
+                    check_scalar(out, expected, tg, dtype, tol)
+                    out.backward()
+                    want_grad = np.eye(shape[0], shape[1], dtype=np.float32)
+                    self.assertEqual(tg.grad.dtype, dtype)
+                    self.assertEqual(tg.grad.device.type, tg.device.type)
+                    np.testing.assert_allclose(tg.grad.float().cpu().numpy(), want_grad, rtol=tol, atol=tol)
+
+                    tgt = torch.tensor(mat, device="cuda", dtype=dtype, requires_grad=True)
+                    out_t = torch.trace(tgt.t())
+                    check_scalar(out_t, expected, tgt, dtype, tol)
+                    out_t.backward()
+                    self.assertEqual(tgt.grad.dtype, dtype)
+                    self.assertEqual(tgt.grad.device.type, tgt.device.type)
+                    np.testing.assert_allclose(tgt.grad.float().cpu().numpy(), want_grad, rtol=tol, atol=tol)

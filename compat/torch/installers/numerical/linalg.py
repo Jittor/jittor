@@ -1523,10 +1523,13 @@ def _trace_impl(input):
     if size == 0:
         return input.reshape((-1,))[:0].sum()
     if isinstance(input, jt.Var) and input.ndim == 2:
-        from jittor._runtime.dispatch import backend_op
+        from jittor._runtime.dispatch import backend_op, try_dispatch
         res = backend_op("shape")(input, 0, 0, 4)
         if res is not None:
             return res
+        dispatched = try_dispatch("linalg.trace", input)
+        if dispatched is not None:
+            return dispatched
     return input.reindex([size], ["i0", "i0"]).sum()
 
 
