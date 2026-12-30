@@ -672,9 +672,11 @@ def _moe_align_block_size_cuda(topk_ids, num_experts, block_size, *, expert_map=
         return None
     if topk_ids.ndim != 2 or _jittor_dtype_name(topk_ids.dtype) not in ("int32", "int64"):
         return None
-    if isinstance(num_experts, bool) or not isinstance(num_experts, int) or num_experts <= 0:
+    if (isinstance(num_experts, bool) or not isinstance(num_experts, int)
+            or not 1 <= num_experts <= 1048576):
         return None
-    if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size <= 0:
+    if (isinstance(block_size, bool) or not isinstance(block_size, int)
+            or not 1 <= block_size <= 2147483647):
         return None
     n = int(topk_ids.shape[0]) * int(topk_ids.shape[1])
     if n <= 0 or n > 2147483647:

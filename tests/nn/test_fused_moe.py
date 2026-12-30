@@ -559,6 +559,49 @@ class TestMoEServingOps(unittest.TestCase):
         with self.assertRaises(ValueError):
             jt.nn.moe_align_block_size(jt.zeros((2, 2), "int32"), 4, 0)
 
+    def test_portable_amp_fp32_accumulation_and_validation_edges(self):
+        # Portable moe_sum & moe_unpermute must keep FP32 accumulation even under AMP
+        # (e.g., [32768, 32768, -32768] overflows FP16 if intermediate adds downcast).
+        amp_modes = [jt.amp_flags.prefer16]
+        if hasattr(jt.amp_flags, "prefer_bfloat16"):
+            amp_modes.append(jt.amp_flags.prefer_bfloat16)
+        devices = [0, 1] if jt.has_cuda else [0]
+        for use_cuda in devices:
+            for amp_mode in amp_modes:
+                with jt.flag_scope(use_cuda=use_cuda, amp_reg=amp_mode):
+                    x_np = np.array([[[32768.0, 1.0], [32768.0, 2.0], [-32768.0, 3.0]]], dtype=np.float16)
+                    x = jt.array(x_np).start_grad()
+                    y = jt.nn.moe_sum(x)
+                    np.testing.assert_allclose(y.float32().numpy(), [[32768.0, 6.0]], rtol=0, atol=0)
+                    gx = jt.grad(y.float32().sum(), [x])[0].float32().numpy()
+                    np.testing.assert_allclose(gx, np.ones_like(x_np, dtype=np.float32), rtol=0, atol=0)
+
+                    p_np = np.array([[32768.0, 1.0], [32768.0, 2.0], [-32768.0, 3.0]], dtype=np.float16)
+                    p = jt.array(p_np).start_grad()
+                    w = jt.array(np.array([[1.0, 1.0, 1.0]], dtype=np.float32)).start_grad()
+                    inv = jt.array(np.array([[0, 1, 2]], dtype=np.int32))
+                    u = jt.nn.moe_unpermute(p, w, inv)
+                    np.testing.assert_allclose(u.float32().numpy(), [[32768.0, 6.0]], rtol=0, atol=0)
+                    gp, gw = jt.grad(u.float32().sum(), [p, w])
+                    self.assertTrue(np.isfinite(gp.float32().numpy()).all())
+                    self.assertTrue(np.isfinite(gw.float32().numpy()).all())
+
+        # moe_sum rejects expert_map without topk_ids
+        with self.assertRaises(ValueError):
+            jt.nn.moe_sum(jt.ones((2, 2, 4), "float32"), expert_map=jt.array([0, 1]).int32())
+
+        # moe_align_block_size rejects num_experts outside int32 range without allocating offsets
+        r_overflow = jt.array(np.array([[2 ** 31]], dtype=np.int64)).int64()
+        with self.assertRaises(ValueError):
+            jt.nn.moe_align_block_size(r_overflow, 2 ** 31 + 1, 1)
+
+        # Valid huge int32 num_experts with block_size=1 completes cleanly via sparse portable path
+        r_edge = jt.array(np.array([[2 ** 31 - 2, 3]], dtype=np.int64)).int64()
+        s_edge, e_edge, t_edge = jt.nn.moe_align_block_size(r_edge, 2 ** 31 - 1, 1)
+        self.assertEqual(int(t_edge.numpy()[0]), 2)
+        np.testing.assert_array_equal(s_edge.numpy(), np.array([1, 0], dtype=np.int32))
+        np.testing.assert_array_equal(e_edge.numpy(), np.array([3, 2 ** 31 - 2], dtype=np.int32))
+
 
 if __name__ == "__main__":
     unittest.main()

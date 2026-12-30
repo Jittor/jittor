@@ -422,11 +422,7 @@ def moe_sum(x, *, topk_ids=None, expert_map=None):
                 raise ValueError("moe_sum expert_map must be a 1-D int32 or int64 tensor")
             tensors.append(expert_map)
     elif expert_map is not None:
-        if not isinstance(expert_map, jt.Var):
-            raise TypeError("moe_sum expert_map must be a jittor.Var or None")
-        if expert_map.ndim != 1 or _jittor_dtype_name(expert_map.dtype) not in ("int32", "int64"):
-            raise ValueError("moe_sum expert_map must be a 1-D int32 or int64 tensor")
-        tensors.append(expert_map)
+        raise ValueError("moe_sum expert_map requires topk_ids")
 
     _validate_same_device(tensors, "moe_sum")
 
@@ -439,7 +435,8 @@ def moe_sum(x, *, topk_ids=None, expert_map=None):
     if fast is not None:
         return fast
 
-    with device_scope_like(x, prefer_reference=True):
+    amp_off = getattr(getattr(jt, "amp_flags", None), "disabled", 0)
+    with jt.flag_scope(amp_reg=amp_off), device_scope_like(x, prefer_reference=True):
         if tokens == 0 or hidden == 0:
             return x.float32().sum(dim=1).cast(out_dtype)
         if topk == 0:
@@ -563,7 +560,8 @@ def moe_unpermute(permuted_hidden_states, topk_weights, inv_permuted_idx):
     if fast is not None:
         return fast
 
-    with device_scope_like(permuted_hidden_states, prefer_reference=True):
+    amp_off = getattr(getattr(jt, "amp_flags", None), "disabled", 0)
+    with jt.flag_scope(amp_reg=amp_off), device_scope_like(permuted_hidden_states, prefer_reference=True):
         if tokens == 0 or width == 0 or topk == 0 or expanded_rows == 0:
             return _EmptyZeroOutput((tokens, width), out_dtype)(
                 permuted_hidden_states, topk_weights
@@ -605,8 +603,9 @@ def moe_align_block_size(topk_ids, num_experts, block_size, *, expert_map=None):
         )
     if _jittor_dtype_name(topk_ids.dtype) not in ("int32", "int64"):
         raise ValueError("moe_align_block_size topk_ids must be int32 or int64")
-    if isinstance(num_experts, bool) or not isinstance(num_experts, int) or num_experts <= 0:
-        raise ValueError("moe_align_block_size num_experts must be a positive int")
+    if (isinstance(num_experts, bool) or not isinstance(num_experts, int)
+            or not 1 <= num_experts <= 2147483647):
+        raise ValueError("moe_align_block_size num_experts must be a positive int32")
     if (isinstance(block_size, bool) or not isinstance(block_size, int)
             or not 1 <= block_size <= 2147483647):
         raise ValueError("moe_align_block_size block_size must be a positive int32")
@@ -664,16 +663,25 @@ def moe_align_block_size(topk_ids, num_experts, block_size, *, expert_map=None):
         sorted_np = np.full((capacity,), n, dtype=np.int32)
         expert_np = np.full((num_blocks,), -1, dtype=np.int32)
         cursor = 0
-        for e in range(num_experts):
-            positions = np.flatnonzero(mapped == e)
-            cnt = int(positions.shape[0])
-            if cnt == 0:
-                continue
-            padded = ((cnt + block_size - 1) // block_size) * block_size
-            sorted_np[cursor:cursor + cnt] = positions.astype(np.int32)
-            for b in range(cursor // block_size, (cursor + padded) // block_size):
-                expert_np[b] = e
-            cursor += padded
+        valid_pos = np.flatnonzero(mapped >= 0)
+        if valid_pos.size > 0:
+            valid_experts = mapped[valid_pos]
+            order = np.argsort(valid_experts, kind="stable")
+            ordered_experts = valid_experts[order]
+            ordered_pos = valid_pos[order]
+            unique_e, starts, counts = np.unique(
+                ordered_experts, return_index=True, return_counts=True
+            )
+            for e, start, cnt in zip(unique_e, starts, counts):
+                e_i = int(e)
+                s_i = int(start)
+                c_i = int(cnt)
+                padded = ((c_i + block_size - 1) // block_size) * block_size
+                sorted_np[cursor:cursor + c_i] = ordered_pos[s_i:s_i + c_i].astype(np.int32)
+                b0 = cursor // block_size
+                b1 = (cursor + padded) // block_size
+                expert_np[b0:b1] = e_i
+                cursor += padded
         return (
             jt.array(sorted_np).int32(),
             jt.array(expert_np).int32(),
