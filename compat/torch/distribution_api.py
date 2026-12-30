@@ -46,11 +46,9 @@ def _sampling_scope(function):
     @wraps(function)
     def call(self, *args, **kwargs):
         target = getattr(self, "_frontend_type", None)
-        scope: ContextManager[Any]
-        if target is not None:
-            scope = tensor_frontend(target)
-        else:
-            scope = nullcontext()
+        ref = next((getattr(self, k, None) for k in ("probs", "logits", "total_count", "loc", "scale", "df", "temperature")
+                    if isinstance(getattr(self, k, None), jt.Var)), None)
+        scope: ContextManager[Any] = tensor_frontend(target, like=ref) if target is not None else nullcontext()
         with scope:
             return function(self, *args, **kwargs)
     return call
@@ -587,18 +585,20 @@ class NegativeBinomial(jt.distributions.Distribution):
         self._frontend_type = _tensor_type()
         if (probs is None) == (logits is None):
             raise ValueError("Either `probs` or `logits` must be specified, but not both.")
-        self.total_count = total_count if isinstance(total_count, jt.Var) else jt.array(total_count).float32()
-        if logits is None:
-            self.probs = probs if isinstance(probs, jt.Var) else jt.array(probs).float32()
-            self.logits = jt.log(jt.clamp(self.probs, min_v=1e-6)) - jt.log(jt.clamp(1.0 - self.probs, min_v=1e-6))
-        else:
-            self.logits = logits if isinstance(logits, jt.Var) else jt.array(logits).float32()
-            self.probs = jt.sigmoid(self.logits)
-        super().__init__(
-            batch_shape=Gumbel._batch_shape(self.total_count, self.logits),
-            event_shape=(),
-            validate_args=validate_args,
-        )
+        ref = next((v for v in (probs, logits, total_count) if isinstance(v, jt.Var)), None)
+        with _scope_like(self._frontend_type, ref):
+            if logits is None:
+                self.total_count, self.probs = _broadcast_vars(total_count, probs)
+                if str(self.total_count.dtype) != str(self.probs.dtype):
+                    self.total_count = self.total_count.cast(self.probs.dtype)
+                self.logits = jt.log(jt.clamp(self.probs, min_v=1e-6)) - jt.log(jt.clamp(1.0 - self.probs, min_v=1e-6))
+            else:
+                self.total_count, self.logits = _broadcast_vars(total_count, logits)
+                if str(self.total_count.dtype) != str(self.logits.dtype):
+                    self.total_count = self.total_count.cast(self.logits.dtype)
+                self.probs = jt.sigmoid(self.logits)
+            bs = tuple(int(s) for s in self.logits.shape)
+        super().__init__(batch_shape=bs, event_shape=(), validate_args=validate_args)
 
     @property
     def mode(self):
@@ -614,15 +614,13 @@ class NegativeBinomial(jt.distributions.Distribution):
 
     @_sampling_scope
     def log_prob(self, value):
-        v = value if isinstance(value, jt.Var) else jt.array(value).float32()
+        v = value if isinstance(value, jt.Var) else jt.array(value).cast(self.probs.dtype)
         log_unnormalized = v * jt.log(jt.clamp(self.probs, min_v=1e-6)) + self.total_count * jt.log(
             jt.clamp(1.0 - self.probs, min_v=1e-6)
         )
-        log_norm = (
-            jt.lgamma.apply(self.total_count + v)
-            - jt.lgamma.apply(1.0 + v)
-            - jt.lgamma.apply(self.total_count)
-        )
+        tc_plus_v = self.total_count + v
+        log_norm = jt.lgamma.apply(tc_plus_v) - jt.lgamma.apply(1.0 + v) - jt.lgamma.apply(self.total_count)
+        log_norm = jt.where(tc_plus_v == 0.0, jt.zeros_like(log_norm), log_norm)
         return log_unnormalized + log_norm
 
     @_sampling_scope

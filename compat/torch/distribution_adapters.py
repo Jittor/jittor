@@ -1,6 +1,7 @@
 """Explicit distribution method/constructor adapters with per-frontend state."""
 import inspect
 import pickle
+import threading
 from types import MethodType
 from typing import Any, cast
 
@@ -137,6 +138,10 @@ class DistributionMethod:
                         inst_dict[key] = old_val.to(target_dev)
             if saved_attrs:
                 reference = arg_ref
+        is_expand = (_adapter.__name__ == "expand")
+        prev_val = inst_dict.get("_torch_validate_args", None) if is_expand else None
+        if is_expand:
+            _EXPAND_STATE.depth = getattr(_EXPAND_STATE, "depth", 0) + 1
         try:
             with tensor_frontend(state.tensor_type, like=reference):
                 result = _adapter.implementation(*args, **kwargs)
@@ -144,8 +149,12 @@ class DistributionMethod:
                         and isinstance(result, state.tensor_type)
                         and not has_trainable_parameter(instance, state)):
                     result = result.stop_grad()
+                if is_expand and prev_val is not None and isinstance(result, native.Distribution):
+                    result.__dict__["_torch_validate_args"] = prev_val
                 return result
         finally:
+            if is_expand:
+                _EXPAND_STATE.depth = max(0, getattr(_EXPAND_STATE, "depth", 1) - 1)
             if saved_attrs:
                 inst_dict.update(saved_attrs)
 
@@ -158,6 +167,9 @@ class DistributionMethod:
 
 
 
+_EXPAND_STATE = threading.local()
+
+
 def _param_violates(value, check_scalar, check_tensor):
     if value is None:
         return False
@@ -165,22 +177,164 @@ def _param_violates(value, check_scalar, check_tensor):
         return bool(check_scalar(value))
     if getattr(value, "_is_meta", False):
         return False
-    if hasattr(value, "numel") and int(value.numel()) == 0:
-        return False
-    if hasattr(value, "any"):
+    if hasattr(value, "numel"):
+        if int(value.numel()) == 0:
+            return False
         bad = check_tensor(value)
         return bool(bad.any().item())
+    if isinstance(value, (list, tuple)):
+        return any(_param_violates(v, check_scalar, check_tensor) for v in value)
+    import numpy as _np
+    if isinstance(value, _np.ndarray):
+        if value.size == 0:
+            return False
+        import jittor as jt
+        return _param_violates(jt.array(value), check_scalar, check_tensor)
     return False
 
 
+def _is_nonneg_int_scalar(v):
+    import math
+    return not isinstance(v, bool) and math.isfinite(float(v)) and float(v) >= 0.0 and float(v) == math.floor(float(v))
+
+
+def _is_nonneg_int_tensor(t):
+    import jittor as jt
+    from jittor._core.dtypes import dtype_name as _dt_name
+    if _dt_name(t.dtype) == "bool":
+        return jt.zeros_like(t).bool()
+    if t.dtype.is_int():
+        return t >= 0
+    return jt.isfinite(t) & (t >= 0.0) & (t == jt.floor(t))
+
+
+def _check_real(val, param, dist_name):
+    if _param_violates(val, lambda v: v != v, lambda t: ~(t == t)):
+        raise ValueError(
+            f"Expected parameter {param} of distribution {dist_name} to satisfy the constraint Real()"
+        )
+
+
+def _check_positive(val, param, dist_name):
+    if _param_violates(val, lambda v: not (v > 0), lambda t: ~(t > 0)):
+        raise ValueError(
+            f"Expected parameter {param} of distribution {dist_name} to satisfy "
+            f"the constraint GreaterThan(lower_bound=0.0)"
+        )
+
+
+def _check_nonnegative(val, param, dist_name):
+    if _param_violates(val, lambda v: not (v >= 0), lambda t: ~(t >= 0)):
+        raise ValueError(
+            f"Expected parameter {param} of distribution {dist_name} to satisfy "
+            f"the constraint GreaterThanEq(lower_bound=0.0)"
+        )
+
+
+def _check_interval(val, param, dist_name, lo, hi, *, lo_closed=True, hi_closed=True):
+    def _sc(v):
+        ok_lo = (v >= lo) if lo_closed else (v > lo)
+        ok_hi = (v <= hi) if hi_closed else (v < hi)
+        return not (ok_lo and ok_hi)
+    def _tn(t):
+        ok_lo = (t >= lo) if lo_closed else (t > lo)
+        ok_hi = (t <= hi) if hi_closed else (t < hi)
+        return ~(ok_lo & ok_hi)
+    if _param_violates(val, _sc, _tn):
+        raise ValueError(
+            f"Expected parameter {param} of distribution {dist_name} to satisfy "
+            f"the constraint Interval(lower_bound={lo}, upper_bound={hi})"
+        )
+
+
+def _as_validation_var(value):
+    import jittor as jt
+    import numpy as _np
+    if isinstance(value, jt.Var):
+        return value
+    if isinstance(value, (_np.ndarray, list, tuple)):
+        return jt.array(value)
+    return None
+
+
+def _check_categorical_probs(probs, dist_name):
+    import jittor as jt
+    if probs is None:
+        return
+    if isinstance(probs, (int, float, bool)):
+        raise ValueError("`probs` parameter must be at least one-dimensional.")
+    if getattr(probs, "_is_meta", False):
+        return
+    t = _as_validation_var(probs)
+    if t is None:
+        return
+    if int(t.ndim) < 1:
+        raise ValueError("`probs` parameter must be at least one-dimensional.")
+    if int(t.numel()) == 0:
+        if int(t.shape[-1]) == 0:
+            raise ValueError(f"Expected parameter probs of distribution {dist_name} to satisfy Simplex()")
+        return
+    if bool((~((t >= 0.0) & jt.isfinite(t))).any().item()):
+        raise ValueError(f"Expected parameter probs of distribution {dist_name} to satisfy Simplex()")
+    if bool((~(t.sum(dim=-1) > 0.0)).any().item()):
+        raise ValueError(f"Expected parameter probs of distribution {dist_name} to satisfy Simplex()")
+
+
+def _check_categorical_logits(logits, dist_name):
+    import jittor as jt
+    if logits is None:
+        return
+    if isinstance(logits, (int, float, bool)):
+        raise ValueError("`logits` parameter must be at least one-dimensional.")
+    if getattr(logits, "_is_meta", False):
+        return
+    t = _as_validation_var(logits)
+    if t is None:
+        return
+    if int(t.ndim) < 1:
+        raise ValueError("`logits` parameter must be at least one-dimensional.")
+    if int(t.numel()) == 0:
+        if int(t.shape[-1]) == 0:
+            raise ValueError(f"Expected parameter logits of distribution {dist_name} to satisfy Real()")
+        return
+    if bool((jt.isnan(t) | (t == float("inf"))).any().item()):
+        raise ValueError(f"Expected parameter logits of distribution {dist_name} to satisfy Real()")
+    if bool((t == float("-inf")).all(dim=-1).any().item()):
+        raise ValueError(f"Expected parameter logits of distribution {dist_name} to satisfy Real()")
+
+
+def _validated_ctor_set(native):
+    from .distribution_api import Binomial, NegativeBinomial, StudentT
+    from .distribution_extra import Chi2, FisherSnedecor
+    ctors = [
+        native.Normal.__init__,
+        native.Uniform.__init__,
+        native.Bernoulli.__init__,
+        native.Exponential.__init__,
+        native.Categorical.__init__,
+        native.OneHotCategorical.__init__,
+        native.Dirichlet.__init__,
+        native.Geometric.__init__,
+        native.Beta.__init__,
+        native.Gamma.__init__,
+        native.Poisson.__init__,
+        Binomial.__init__,
+        NegativeBinomial.__init__,
+        StudentT.__init__,
+        Chi2.__init__,
+        FisherSnedecor.__init__,
+    ]
+    if hasattr(native, "GammaDistribution"):
+        ctors.append(native.GammaDistribution.__init__)
+    return tuple(ctors)
+
+
 def _validate_distribution_params(native, original, arguments):
+    from .distribution_api import Binomial, NegativeBinomial, StudentT
+    from .distribution_extra import Chi2, FisherSnedecor
     if original is native.Normal.__init__:
-        sigma = arguments.get("sigma")
-        if _param_violates(sigma, lambda v: not (v > 0), lambda t: ~(t > 0)):
-            raise ValueError(
-                "Expected parameter scale of distribution Normal to satisfy "
-                "the constraint GreaterThan(lower_bound=0.0)"
-            )
+        _check_real(arguments.get("mu"), "loc", "Normal")
+        _check_positive(arguments.get("sigma"), "scale", "Normal")
     elif original is native.Uniform.__init__:
         low, high = arguments.get("low"), arguments.get("high")
         if low is not None and high is not None:
@@ -192,23 +346,77 @@ def _validate_distribution_params(native, original, arguments):
                 if hasattr(bad, "numel") and int(bad.numel()) > 0 and bool(bad.any().item()):
                     raise ValueError("Uniform requires high > low")
     elif original is native.Bernoulli.__init__:
-        probs = arguments.get("probs")
-        if _param_violates(
-            probs,
-            lambda v: not (0.0 <= v <= 1.0),
-            lambda t: ~((t >= 0.0) & (t <= 1.0)),
-        ):
-            raise ValueError(
-                "Expected parameter probs of distribution Bernoulli to satisfy "
-                "the constraint Interval(lower_bound=0.0, upper_bound=1.0)"
-            )
+        _check_interval(arguments.get("probs"), "probs", "Bernoulli", 0.0, 1.0)
+        _check_real(arguments.get("logits"), "logits", "Bernoulli")
     elif original is native.Exponential.__init__:
-        rate = arguments.get("rate")
-        if _param_violates(rate, lambda v: not (v > 0), lambda t: ~(t > 0)):
+        _check_positive(arguments.get("rate"), "rate", "Exponential")
+    elif original in (native.Categorical.__init__, native.OneHotCategorical.__init__):
+        name = "Categorical" if original is native.Categorical.__init__ else "OneHotCategorical"
+        probs, logits = arguments.get("probs"), arguments.get("logits")
+        if (probs is None) == (logits is None):
+            raise ValueError("Either `probs` or `logits` must be specified, but not both.")
+        _check_categorical_probs(probs, name)
+        _check_categorical_logits(logits, name)
+    elif original is native.Dirichlet.__init__:
+        conc = arguments.get("concentration")
+        t_conc = _as_validation_var(conc)
+        if isinstance(conc, (int, float, bool)) or (t_conc is not None and int(t_conc.ndim) < 1):
+            raise ValueError("`concentration` parameter must be at least one-dimensional.")
+        _check_positive(conc, "concentration", "Dirichlet")
+    elif original is native.Geometric.__init__:
+        p_val = arguments.get("probs") if arguments.get("probs") is not None else arguments.get("p")
+        _check_interval(p_val, "probs", "Geometric", 0.0, 1.0, lo_closed=False, hi_closed=True)
+        _check_real(arguments.get("logits"), "logits", "Geometric")
+    elif original is native.Beta.__init__:
+        _check_positive(arguments.get("concentration1"), "concentration1", "Beta")
+        _check_positive(arguments.get("concentration0"), "concentration0", "Beta")
+    elif original is native.Gamma.__init__ or (
+        hasattr(native, "GammaDistribution") and original is native.GammaDistribution.__init__
+    ):
+        _check_positive(arguments.get("concentration"), "concentration", "Gamma")
+        _check_positive(arguments.get("rate"), "rate", "Gamma")
+    elif original is native.Poisson.__init__:
+        _check_nonnegative(arguments.get("rate"), "rate", "Poisson")
+    elif original is Binomial.__init__:
+        tc = arguments.get("total_count")
+        if _param_violates(tc, lambda v: not _is_nonneg_int_scalar(v), lambda t: ~_is_nonneg_int_tensor(t)):
             raise ValueError(
-                "Expected parameter rate of distribution Exponential to satisfy "
-                "the constraint GreaterThan(lower_bound=0.0)"
+                "Expected parameter total_count of distribution Binomial to satisfy "
+                "the constraint IntegerGreaterThan(lower_bound=0)"
             )
+        _check_interval(arguments.get("probs"), "probs", "Binomial", 0.0, 1.0)
+        _check_real(arguments.get("logits"), "logits", "Binomial")
+    elif original is NegativeBinomial.__init__:
+        _check_nonnegative(arguments.get("total_count"), "total_count", "NegativeBinomial")
+        _check_interval(arguments.get("probs"), "probs", "NegativeBinomial", 0.0, 1.0, lo_closed=True, hi_closed=False)
+        _check_real(arguments.get("logits"), "logits", "NegativeBinomial")
+    elif original is StudentT.__init__:
+        _check_positive(arguments.get("df"), "df", "StudentT")
+        _check_real(arguments.get("loc"), "loc", "StudentT")
+        _check_positive(arguments.get("scale"), "scale", "StudentT")
+    elif original is FisherSnedecor.__init__:
+        _check_positive(arguments.get("df1"), "df1", "FisherSnedecor")
+        _check_positive(arguments.get("df2"), "df2", "FisherSnedecor")
+    elif original is Chi2.__init__:
+        _check_positive(arguments.get("df"), "df", "Chi2")
+
+
+_REFERENCE_PARAMS = TENSOR_PARAMETERS | frozenset({"df", "df1", "df2", "total_count"})
+
+
+def _set_default_validate_args(cls, value):
+    if value not in (True, False):
+        raise ValueError("Expected bool, got %r" % (value,))
+    cls._validate_args = bool(value)
+
+
+def _default_validate_args(state, instance):
+    dist_mod = getattr(state.target, "distributions", None)
+    front_base = getattr(dist_mod, "Distribution", None) if dist_mod is not None else None
+    for cls in (type(instance), front_base):
+        if cls is not None and "_validate_args" in vars(cls):
+            return bool(vars(cls)["_validate_args"])
+    return True
 
 
 class DistributionConstructor(DistributionMethod):
@@ -223,12 +431,7 @@ class DistributionConstructor(DistributionMethod):
                     if internal in kwargs:
                         raise TypeError("received both %s and %s" % (public, internal))
                     kwargs[internal] = kwargs.pop(public)
-        validated_ctors = (
-            state.native.Normal.__init__,
-            state.native.Uniform.__init__,
-            state.native.Bernoulli.__init__,
-            state.native.Exponential.__init__,
-        )
+        validated_ctors = _validated_ctor_set(state.native)
         validate_args = None
         if "validate_args" in kwargs and "validate_args" not in signature.parameters:
             kwargs = dict(kwargs)
@@ -236,6 +439,8 @@ class DistributionConstructor(DistributionMethod):
             if original not in validated_ctors and validate_args not in (None, False):
                 raise NotImplementedError("this native distribution does not implement validate_args=True")
         bound = signature.bind(instance, *args, **kwargs)
+        if "validate_args" in signature.parameters:
+            validate_args = bound.arguments.get("validate_args")
         reference = None
         if original is state.native.Wishart.__init__:
             matrices = (bound.arguments.get(name) for name in WISHART_MATRIX_PARAMETERS)
@@ -243,11 +448,13 @@ class DistributionConstructor(DistributionMethod):
         if reference is None:
             reference = next(
                 (arg for name, arg in bound.arguments.items()
-                 if name in TENSOR_PARAMETERS and isinstance(arg, state.tensor_type)),
+                 if name in _REFERENCE_PARAMS and isinstance(arg, state.tensor_type)),
                 None,
             )
-        if original in validated_ctors and validate_args is not False:
-            _validate_distribution_params(state.native, original, bound.arguments)
+        expanding = getattr(_EXPAND_STATE, "depth", 0) > 0
+        should_validate = False if expanding else (
+            _default_validate_args(state, instance) if validate_args is None else bool(validate_args)
+        )
         scalar_param_names = []
         with tensor_frontend(state.tensor_type, like=reference):
             for name, value in tuple(bound.arguments.items()):
@@ -257,7 +464,14 @@ class DistributionConstructor(DistributionMethod):
                     scalar_param_names.append(name)
                 dtype = state.target.get_default_dtype() if isinstance(value, (int, float)) else None
                 bound.arguments[name] = state.target.as_tensor(value, dtype=dtype)
+            if original in (state.native.Categorical.__init__, state.native.OneHotCategorical.__init__):
+                if (bound.arguments.get("probs") is None) == (bound.arguments.get("logits") is None):
+                    raise ValueError("Either `probs` or `logits` must be specified, but not both.")
+            if original in validated_ctors and should_validate:
+                _validate_distribution_params(state.native, original, bound.arguments)
             result = original(*bound.args, **bound.kwargs)
+        if not expanding:
+            instance.__dict__["_torch_validate_args"] = should_validate
         if reference is None and scalar_param_names:
             instance.__dict__["_torch_scalar_params"] = tuple(scalar_param_names)
         return result
@@ -317,6 +531,9 @@ class DistributionAdapterState:
             doc = f"{original.__name__}{signature.replace(parameters=params)}\n\n" \
                   f"Distribution backed by {original.__module__}.{original.__qualname__}."
         attributes["__doc__"] = doc
+        if original is self.native.Distribution:
+            attributes["_validate_args"] = True
+            attributes["set_default_validate_args"] = classmethod(_set_default_validate_args)
         if original is self.native.Normal:
             attributes["loc"] = property(normal_loc, set_normal_loc)
             attributes["scale"] = property(normal_scale, set_normal_scale)
