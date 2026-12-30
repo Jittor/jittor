@@ -638,8 +638,6 @@ static inline float cpu_apply_unary_f32(T0UnaryOp op, float x, T0DType ty) {
         case T0UnaryOp::Tanh:     return std::tanh(x);
         case T0UnaryOp::Atanh:    return std::atanh(x);
         case T0UnaryOp::Sigmoid: {
-            if (ty == T0DType::F16) return 1.0f / (1.0f + std::exp(std::min(-x, 30.0f)));
-            if (ty == T0DType::BF16) return 1.0f / (1.0f + std::exp(std::min(-x, 300.0f)));
             return 1.0f / (1.0f + std::exp(-x));
         }
         case T0UnaryOp::Erf:      return (ty == T0DType::F32) ? _fast_erff(x) : std::erf(x);
