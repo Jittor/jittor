@@ -9,6 +9,7 @@
 #include "core/var.h"
 #include "core/var_slices.h"
 #include "ops/composite/array_op.h"
+#include "ops/composite/fetch_op.h"
 #include "mem/allocator.h"
 #include "mem/allocator/cuda_dual_allocator.h"
 // migration_device() calls current_device(); without this the declaration
@@ -1418,6 +1419,36 @@ void sync_all(bool device_sync=false);
  */
 // @pyjt(poll_fetches)
 void poll_fetches();
+
+/**
+ * Deliver already-completed asynchronous fetch callbacks without submitting
+ * or executing any unsubmitted lazy fetch graphs.
+ */
+// @pyjt(flush_fetch_events)
+void flush_fetch_events();
+
+/**
+ * Submit asynchronous fetches whose inputs are already materialized and
+ * deliver completed callbacks without executing unready lazy graphs.
+ */
+// @pyjt(submit_ready_fetches)
+void submit_ready_fetches();
+
+// @pyjt(_latest_fetch_id)
+uint64 latest_fetch_id_py();
+
+// @pyjt(_create_fetch)
+uint64 create_fetch_py(const vector<VarHolder*>& inputs, FetchFunc&& func, bool submit_now=false);
+
+// @pyjt(_submit_fetch)
+bool submit_fetch_py(uint64 fetch_id);
+
+// @pyjt(_retire_fetch)
+bool retire_fetch_py(uint64 fetch_id);
+
+// @pyjt(_complete_fetch)
+// @attrs(no_graph_entry)
+bool complete_fetch_py(uint64 fetch_id);
 
 /**
  * Index of the first of `vars` already computed, or -1. A captured step checks
