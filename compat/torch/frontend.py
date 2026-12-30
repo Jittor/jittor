@@ -500,11 +500,7 @@ def tensor_as_subclass(self, cls):
 
 
 class _ParameterMeta(_TensorMeta):
-    """Metaclass matching PyTorch's Parameter isinstance check for tensor subclasses."""
-
-    # Only the Tensor root enables unbound method wrapping. Keep ordinary
-    # type lookup for Parameter so native linear can recognize static hooks.
-    # A custom metaclass can still override lookup and take the dynamic path.
+    """Keep static hook lookup for native linear and PyTorch's Parameter instance check."""
     __getattribute__ = type.__getattribute__
 
     def __instancecheck__(cls, instance):
@@ -521,8 +517,7 @@ def parameter_new(cls, data=None, requires_grad=True):
     tensor_type = cls._frontend_result_type
     if (data is not None and isinstance(data, tensor_type)
             and type(data) not in (backend.Var, tensor_type, cls)):
-        # Custom Tensor subclass (e.g. TorchAO Int8Tensor): preserve subclass
-        # identity through detach().requires_grad_() and mark _is_param = True.
+        # Preserve custom tensor subclasses such as TorchAO Int8Tensor through detach().
         t = data.detach()
         t.requires_grad_(bool(requires_grad))
         if type(t) is not type(data):
