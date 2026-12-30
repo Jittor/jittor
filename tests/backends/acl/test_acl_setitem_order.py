@@ -48,3 +48,29 @@ def test_acl_getitem_respects_control_inputs(gopt_disable):
         assert result.location() == "device"
         np.testing.assert_array_equal(result.numpy(), source[:, 1:5])
         np.testing.assert_array_equal(pending.numpy(), np.full(17, 2, dtype=np.float32))
+
+
+@pytest.mark.parametrize("gopt_disable", [0, 1])
+@pytest.mark.parametrize("device", ["cpu", "acl"])
+def test_constant_rhs_cannot_consume_a_control_edge(device, gopt_disable):
+    if device == "acl":
+        capability.require_accelerator("acl")
+    with jt.flag_scope(use_cuda=int(device == "acl"), gopt_disable=gopt_disable), forbid_backend_fallbacks():
+        data = np.arange(10, dtype=np.float32)
+        base = jt.array(data.copy())
+        key = slice(1, 9, 2)
+        bits = int(np.float32(-3.25).view(np.uint32))
+        out = jt.core.ops.setitem(base, key, bits, "float32", "void")
+        # A control with a matching length must not be taken as four values.
+        pending = jt.array(np.arange(4, dtype=np.float32)) + 7
+        assert not pending.is_finished
+        out._add_dependency([pending])
+        out.sync(device_sync=True, weak_sync=False)
+        assert pending.is_finished
+        if device == "acl":
+            assert out.location() == "device"
+        expected = data.copy()
+        expected[key] = -3.25
+        np.testing.assert_array_equal(out.numpy(), expected)
+        np.testing.assert_array_equal(pending.numpy(), np.arange(4, dtype=np.float32) + 7)
+        np.testing.assert_array_equal(base.numpy(), data)

@@ -1018,8 +1018,8 @@ def test_index_addition_and_tensor_lists_use_shared_failure_cleanup(monkeypatch)
         query = aclnnAddGetWorkspaceSize(first, second, &size, &exec);
     """) == {"aclnnIndex", "aclnnInplaceAdd"}
     native = (ROOT / "backends/acl/kernels/native/native_indexing_op_acl.cc").read_text()
-    assert "AclExecutionRunner<AddSelectionRunner, false>" in native
-    assert "aclnnInplaceAdd" in scan(native)
+    assert "AclExecutionRunner<SliceUpdateRunner, false>" in native
+    assert {"aclnnInplaceAdd", "aclnnInplaceFillScalar"} <= scan(native)
     assert "aclnnInplaceAdd(" not in native and "mallocWorkSpace(" not in native
     get = (ROOT / "backends/acl/kernels/native/getitem_op_acl.cc").read_text()
     put = (ROOT / "backends/acl/kernels/native/setitem_op_acl.cc").read_text()
