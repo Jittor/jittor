@@ -14,6 +14,15 @@
 #include <aclnnop/aclnn_layer_norm.h>
 #include <aclnnop/aclnn_rms_norm.h>
 #include <aclnnop/aclnn_cumsum.h>
+#include <aclnnop/aclnn_argmax.h>
+#include <aclnnop/aclnn_argmin.h>
+#include <aclnnop/aclnn_flash_attention_score.h>
+#include <aclnnop/aclnn_group_norm.h>
+#include <aclnnop/aclnn_scatter.h>
+#include <aclnnop/aclnn_topk.h>
+#include <aclnnop/level2/aclnn_sort.h>
+#include <cmath>
+#include <cstdio>
 #include <algorithm>
 #include <cstring>
 #include <mutex>
@@ -622,6 +631,553 @@ bool acl_eager_cumsum(Var* x, int dim, Var* out) {
     aclnnStatus ws_ret = aclnnCumsumGetWorkspaceSize(
         x_t.tensor, static_cast<int64_t>(dim), acl_dt, out_t.tensor, &ws_size, &executor);
     return launch_acl_checked(ws_ret, ws_size, executor, aclnnCumsum);
+}
+
+namespace {
+
+inline bool is_acl_order_dtype(NanoString dt) {
+    if (dt == ns_float32 || dt == ns_float16 || dt == ns_int32 || dt == ns_int64
+            || dt == ns_int16 || dt == ns_int8 || dt == ns_uint8)
+        return true;
+    if (dt == ns_bfloat16) return acl_soc_supports_bfloat16();
+    return false;
+}
+
+inline bool is_acl_scatter_dtype(NanoString dt) {
+    if (dt == ns_float32 || dt == ns_float16 || dt == ns_int32 || dt == ns_int64)
+        return true;
+    if (dt == ns_bfloat16) return acl_soc_supports_bfloat16();
+    return false;
+}
+
+constexpr int64_t kCompressedCausalMaskDim = 2048;
+
+struct CausalMaskCache {
+    std::mutex mu;
+    void* ptrs[64] = {};
+
+    void* get_or_create(int dev) {
+        if (dev < 0 || dev >= 64) return nullptr;
+        std::lock_guard<std::mutex> lock(mu);
+        if (!acl_backend_is_alive()) return nullptr;
+        if (ptrs[dev]) return ptrs[dev];
+        constexpr size_t kN = static_cast<size_t>(kCompressedCausalMaskDim);
+        constexpr size_t kBytes = kN * kN;
+        // Allocate and populate the host mask BEFORE switching ACL device so
+        // any allocation exception leaves device state completely untouched.
+        std::vector<uint8_t> host(kBytes, 0);
+        for (size_t r = 0; r < kN; ++r) {
+            if (r + 1 < kN) {
+                std::memset(host.data() + r * kN + (r + 1), 1, kN - (r + 1));
+            }
+        }
+        struct ScopedDeviceRestore {
+            int prev = -1;
+            bool active = false;
+            ~ScopedDeviceRestore() noexcept {
+                if (active && prev >= 0) {
+                    aclError rst = aclrtSetDevice(prev);
+                    if (rst != ACL_SUCCESS) {
+                        std::fprintf(stderr,
+                            "ACL SDPA causal mask: restore device %d failed (%d)\n",
+                            prev, int(rst));
+                    }
+                }
+            }
+        } restore_guard;
+        int prev_dev = -1;
+        const bool have_prev = (aclrtGetDevice(&prev_dev) == ACL_SUCCESS);
+        if (!have_prev || prev_dev != dev) {
+            if (aclrtSetDevice(dev) != ACL_SUCCESS) return nullptr;
+            restore_guard.prev = prev_dev;
+            restore_guard.active = have_prev && (prev_dev >= 0);
+        }
+        void* dev_ptr = nullptr;
+        aclError st = aclrtMalloc(&dev_ptr, kBytes, ACL_MEM_MALLOC_HUGE_FIRST);
+        if (st == ACL_SUCCESS && dev_ptr) {
+            st = aclrtMemcpy(dev_ptr, kBytes, host.data(), kBytes, ACL_MEMCPY_HOST_TO_DEVICE);
+            if (st != ACL_SUCCESS) {
+                (void)aclrtFree(dev_ptr);
+                dev_ptr = nullptr;
+            }
+        } else {
+            dev_ptr = nullptr;
+        }
+        if (!dev_ptr) return nullptr;
+        ptrs[dev] = dev_ptr;
+        return dev_ptr;
+    }
+
+    // Called exclusively by shutdown_acl_backend() after stream drain and
+    // before aclFinalize(); publish_fast_state(false, 0) has already run so
+    // do not gate cleanup on acl_backend_is_alive().
+    void clear_on_shutdown() noexcept {
+        std::lock_guard<std::mutex> lock(mu);
+        int prev_dev = -1;
+        const bool have_prev = (aclrtGetDevice(&prev_dev) == ACL_SUCCESS);
+        for (int dev = 0; dev < 64; ++dev) {
+            if (!ptrs[dev]) continue;
+            aclError set_st = aclrtSetDevice(dev);
+            if (set_st != ACL_SUCCESS) {
+                std::fprintf(stderr,
+                    "ACL shutdown: select device %d for SDPA causal mask cleanup failed (%d)\n",
+                    dev, int(set_st));
+                continue;
+            }
+            aclError free_st = aclrtFree(ptrs[dev]);
+            if (free_st != ACL_SUCCESS) {
+                std::fprintf(stderr,
+                    "ACL shutdown: aclrtFree SDPA causal mask on device %d failed (%d)\n",
+                    dev, int(free_st));
+                continue;
+            }
+            ptrs[dev] = nullptr;
+        }
+        if (have_prev && prev_dev >= 0) (void)aclrtSetDevice(prev_dev);
+    }
+};
+
+std::atomic<bool> g_sdpa_mask_cache_created{false};
+
+CausalMaskCache& sdpa_causal_mask_cache() {
+    static CausalMaskCache* cache = []() {
+        auto* c = new CausalMaskCache();
+        g_sdpa_mask_cache_created.store(true, std::memory_order_release);
+        return c;
+    }();
+    return *cache;
+}
+
+} // namespace
+
+void acl_eager_sdpa_cache_clear() noexcept {
+    if (!g_sdpa_mask_cache_created.load(std::memory_order_acquire)) return;
+    sdpa_causal_mask_cache().clear_on_shutdown();
+}
+
+bool acl_eager_scatter_inplace(
+    Var* dst, int dim, Var* idx, Var* src, bool is_add, bool zero_first) {
+    if (!dst || !idx || !src || !dst->mem_ptr || !idx->mem_ptr || !src->mem_ptr)
+        return false;
+    if (dst->num <= 0 || idx->num <= 0 || src->num <= 0) return false;
+    if (!dst->is_contiguous() || !idx->is_contiguous() || !src->is_contiguous())
+        return false;
+    const size_t nd = dst->shape.size();
+    if (nd < 1 || nd > 8 || idx->shape.size() != nd || src->shape != idx->shape)
+        return false;
+    if (dim < 0 || dim >= static_cast<int>(nd)) return false;
+    for (size_t a = 0; a < nd; ++a) {
+        if (static_cast<int>(a) != dim && idx->shape[a] > dst->shape[a])
+            return false;
+    }
+    const NanoString dt = dst->dtype();
+    if (src->dtype() != dt || !is_acl_scatter_dtype(dt)) return false;
+    const NanoString idt = idx->dtype();
+    if (idt != ns_int64 && idt != ns_int32) return false;
+
+    std::vector<int64_t> dst_sh(nd), idx_sh(nd);
+    for (size_t i = 0; i < nd; ++i) {
+        dst_sh[i] = dst->shape[i];
+        idx_sh[i] = idx->shape[i];
+    }
+
+    AclScratchGuard guard{acl_scratch_acquire()};
+    auto& pool = guard.s->descriptors;
+    const aclDataType acl_dt = get_dtype(dt);
+    const aclDataType idx_dt = get_dtype(idt);
+
+    ScopedRecycledTensor dst_t{&pool, nullptr};
+    ScopedRecycledTensor idx_t{&pool, nullptr};
+    ScopedRecycledTensor src_t{&pool, nullptr};
+    if (AcquireAclTensor(pool, dst_sh, dst->mem_ptr, dst->size, acl_dt, &dst_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, idx_sh, idx->mem_ptr, idx->size, idx_dt, &idx_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, idx_sh, src->mem_ptr, src->size, acl_dt, &src_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+
+    // Query workspace BEFORE zeroing dst so any decline leaves dst untouched.
+    uint64_t ws_size = 0;
+    aclOpExecutor* executor = nullptr;
+    aclnnStatus ws_ret = aclnnInplaceScatterGetWorkspaceSize(
+        dst_t.tensor, static_cast<int64_t>(dim), idx_t.tensor, src_t.tensor,
+        is_add ? 1LL : 0LL, &ws_size, &executor);
+    if (ws_ret != ACL_SUCCESS) return false;
+    if (zero_first) {
+        if (!acl_eager_memset_zero(dst->mem_ptr, static_cast<size_t>(dst->size),
+                                   acl_runtime_current_device()))
+            return false;
+    }
+    return launch_acl_checked(ws_ret, ws_size, executor, aclnnInplaceScatter);
+}
+
+bool acl_eager_topk(
+    Var* x, int64_t k, int dim, bool largest, bool sorted, Var* out_vals, Var* out_idxs) {
+    if (!x || !out_vals || !out_idxs || !x->mem_ptr || !out_vals->mem_ptr || !out_idxs->mem_ptr)
+        return false;
+    if (x->num <= 0 || !x->is_contiguous() || !out_vals->is_contiguous() || !out_idxs->is_contiguous())
+        return false;
+    const size_t nd = x->shape.size();
+    if (nd < 1 || nd > 8 || dim < 0 || dim >= static_cast<int>(nd)) return false;
+    if (k <= 0 || k > x->shape[dim]) return false;
+    const NanoString dt = x->dtype();
+    if (!is_acl_order_dtype(dt) || out_vals->dtype() != dt || out_idxs->dtype() != ns_int64)
+        return false;
+    if (out_vals->shape.size() != nd || out_idxs->shape != out_vals->shape) return false;
+    std::vector<int64_t> x_sh(nd), o_sh(nd);
+    for (size_t i = 0; i < nd; ++i) {
+        x_sh[i] = x->shape[i];
+        o_sh[i] = out_vals->shape[i];
+        if (static_cast<int>(i) == dim) {
+            if (o_sh[i] != k) return false;
+        } else if (o_sh[i] != x_sh[i]) {
+            return false;
+        }
+    }
+
+    AclScratchGuard guard{acl_scratch_acquire()};
+    auto& pool = guard.s->descriptors;
+    const aclDataType acl_dt = get_dtype(dt);
+
+    ScopedRecycledTensor x_t{&pool, nullptr};
+    ScopedRecycledTensor v_t{&pool, nullptr};
+    ScopedRecycledTensor i_t{&pool, nullptr};
+    if (AcquireAclTensor(pool, x_sh, x->mem_ptr, x->size, acl_dt, &x_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, o_sh, out_vals->mem_ptr, out_vals->size, acl_dt, &v_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, o_sh, out_idxs->mem_ptr, out_idxs->size, ACL_INT64, &i_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+
+    uint64_t ws_size = 0;
+    aclOpExecutor* executor = nullptr;
+    aclnnStatus ws_ret = aclnnTopkGetWorkspaceSize(
+        x_t.tensor, k, static_cast<int64_t>(dim), largest, sorted,
+        v_t.tensor, i_t.tensor, &ws_size, &executor);
+    return launch_acl_checked(ws_ret, ws_size, executor, aclnnTopk);
+}
+
+bool acl_eager_sort(
+    Var* x, int dim, bool descending, bool stable, Var* out_vals, Var* out_idxs) {
+    if (!x || !out_vals || !out_idxs || !x->mem_ptr || !out_vals->mem_ptr || !out_idxs->mem_ptr)
+        return false;
+    if (x->num <= 0 || !x->is_contiguous() || !out_vals->is_contiguous() || !out_idxs->is_contiguous())
+        return false;
+    const size_t nd = x->shape.size();
+    if (nd < 1 || nd > 8 || dim < 0 || dim >= static_cast<int>(nd)) return false;
+    const NanoString dt = x->dtype();
+    if (!is_acl_order_dtype(dt) || out_vals->dtype() != dt || out_idxs->dtype() != ns_int64)
+        return false;
+    if (out_vals->shape != x->shape || out_idxs->shape != x->shape) return false;
+
+    std::vector<int64_t> sh(nd);
+    for (size_t i = 0; i < nd; ++i) sh[i] = x->shape[i];
+
+    AclScratchGuard guard{acl_scratch_acquire()};
+    auto& pool = guard.s->descriptors;
+    const aclDataType acl_dt = get_dtype(dt);
+
+    ScopedRecycledTensor x_t{&pool, nullptr};
+    ScopedRecycledTensor v_t{&pool, nullptr};
+    ScopedRecycledTensor i_t{&pool, nullptr};
+    if (AcquireAclTensor(pool, sh, x->mem_ptr, x->size, acl_dt, &x_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, sh, out_vals->mem_ptr, out_vals->size, acl_dt, &v_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, sh, out_idxs->mem_ptr, out_idxs->size, ACL_INT64, &i_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+
+    uint64_t ws_size = 0;
+    aclOpExecutor* executor = nullptr;
+    aclnnStatus ws_ret = aclnnSortGetWorkspaceSize(
+        x_t.tensor, stable, static_cast<int64_t>(dim), descending,
+        v_t.tensor, i_t.tensor, &ws_size, &executor);
+    return launch_acl_checked(ws_ret, ws_size, executor, aclnnSort);
+}
+
+bool acl_eager_group_norm(
+    Var* x, Var* weight, Var* bias, int64_t num_groups, double eps, Var* out) {
+    if (!x || !out || !x->mem_ptr || !out->mem_ptr) return false;
+    if (x->num <= 0 || x->shape != out->shape || !x->is_contiguous() || !out->is_contiguous())
+        return false;
+    const size_t nd = x->shape.size();
+    if (nd < 2 || nd > 8 || num_groups <= 0) return false;
+    if (!std::isfinite(eps) || eps <= 0.0) return false;
+    const NanoString dt = x->dtype();
+    if (out->dtype() != dt || !is_acl_eager_float(dt)) return false;
+    const int64_t N = x->shape[0];
+    const int64_t C = x->shape[1];
+    if (N <= 0 || C <= 0 || (C % num_groups) != 0) return false;
+    int64_t spatial = 1;
+    for (size_t i = 2; i < nd; ++i) {
+        if (x->shape[i] <= 0) return false;
+        spatial *= x->shape[i];
+    }
+    // Avoid the known CANN aclnnGroupNorm tile-8 performance cliff for 2 <= spatial <= 7.
+    if (spatial >= 2 && spatial <= 7) return false;
+    if (weight && (!weight->mem_ptr || !weight->is_contiguous() || weight->dtype() != dt
+                   || weight->shape.size() != 1 || weight->shape[0] != C))
+        return false;
+    if (bias && (!bias->mem_ptr || !bias->is_contiguous() || bias->dtype() != dt
+                 || bias->shape.size() != 1 || bias->shape[0] != C))
+        return false;
+
+    std::vector<int64_t> x_sh(nd);
+    for (size_t i = 0; i < nd; ++i) x_sh[i] = x->shape[i];
+    const std::vector<int64_t> stat_sh{N, num_groups};
+    const size_t stat_elems = static_cast<size_t>(N) * static_cast<size_t>(num_groups);
+    const size_t raw_bytes = std::max<size_t>(1, stat_elems * x->dsize());
+    const size_t aligned_bytes = (raw_bytes + 31u) & ~size_t(31u);
+    const int dev = acl_runtime_current_device();
+    Allocator* alloc = get_allocator(Device{BackendId::Acl, dev}, false);
+    if (!alloc) return false;
+
+    ScopedDeviceScratch scratch_buf;
+    scratch_buf.init(alloc, aligned_bytes * 2u, "AclEagerGroupNorm");
+    void* mean_ptr = scratch_buf.ptr;
+    void* rstd_ptr = static_cast<char*>(scratch_buf.ptr) + aligned_bytes;
+
+    AclScratchGuard guard{acl_scratch_acquire()};
+    auto& pool = guard.s->descriptors;
+    const aclDataType acl_dt = get_dtype(dt);
+
+    ScopedRecycledTensor x_t{&pool, nullptr};
+    ScopedRecycledTensor w_t{&pool, nullptr};
+    ScopedRecycledTensor b_t{&pool, nullptr};
+    ScopedRecycledTensor out_t{&pool, nullptr};
+    ScopedRecycledTensor mean_t{&pool, nullptr};
+    ScopedRecycledTensor rstd_t{&pool, nullptr};
+
+    if (AcquireAclTensor(pool, x_sh, x->mem_ptr, x->size, acl_dt, &x_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, x_sh, out->mem_ptr, out->size, acl_dt, &out_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, stat_sh, mean_ptr, static_cast<int64_t>(raw_bytes), acl_dt, &mean_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, stat_sh, rstd_ptr, static_cast<int64_t>(raw_bytes), acl_dt, &rstd_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    const std::vector<int64_t> w_sh{C};
+    if (weight && AcquireAclTensor(pool, w_sh, weight->mem_ptr, weight->size, acl_dt, &w_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    if (bias && AcquireAclTensor(pool, w_sh, bias->mem_ptr, bias->size, acl_dt, &b_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+
+    uint64_t ws_size = 0;
+    aclOpExecutor* executor = nullptr;
+    aclnnStatus ws_ret = aclnnGroupNormGetWorkspaceSize(
+        x_t.tensor, w_t.tensor, b_t.tensor, N, C, spatial, num_groups, eps,
+        out_t.tensor, mean_t.tensor, rstd_t.tensor, &ws_size, &executor);
+    return launch_acl_checked(ws_ret, ws_size, executor, aclnnGroupNorm);
+}
+
+bool acl_eager_reduce(
+    Var* x, const std::vector<int64_t>& dims, bool keepdim, bool is_mean, Var* out) {
+    if (!x || !out || !x->mem_ptr || !out->mem_ptr) return false;
+    if (x->num <= 0 || out->num <= 0 || !out->is_contiguous()) return false;
+    const size_t nd = x->shape.size();
+    if (nd < 1 || nd > 8 || dims.empty()) return false;
+    const NanoString dt = x->dtype();
+    if (out->dtype() != dt || !is_acl_eager_float(dt)) return false;
+    const bool x_contig = x->is_contiguous();
+    if (!x_contig) {
+        if (x->storage_span_bytes() <= 0) return false;
+        for (size_t i = 0; i < nd; ++i) {
+            if (x->storage_stride(static_cast<int>(i)) < 0) return false;
+        }
+    }
+    uint8_t seen_mask = 0;
+    for (int64_t d : dims) {
+        if (d < 0 || d >= static_cast<int64_t>(nd)) return false;
+        const uint8_t bit = static_cast<uint8_t>(1u << d);
+        if (seen_mask & bit) return false;
+        seen_mask |= bit;
+    }
+    NanoVector expected_shape;
+    for (size_t i = 0; i < nd; ++i) {
+        if (seen_mask & static_cast<uint8_t>(1u << i)) {
+            if (keepdim) expected_shape.push_back(1);
+        } else {
+            expected_shape.push_back(x->shape[i]);
+        }
+    }
+    if (out->shape != expected_shape) return false;
+
+    std::vector<int64_t> x_sh(nd);
+    for (size_t i = 0; i < nd; ++i) x_sh[i] = x->shape[i];
+    std::vector<int64_t> out_sh(out->shape.size());
+    for (size_t i = 0; i < out->shape.size(); ++i) out_sh[i] = out->shape[i];
+
+    AclScratchGuard guard{acl_scratch_acquire()};
+    auto& pool = guard.s->descriptors;
+    const aclDataType acl_dt = get_dtype(dt);
+
+    ScopedRecycledTensor x_t{&pool, nullptr};
+    ScopedRecycledTensor out_t{&pool, nullptr};
+    if (AcquireAclTensor(pool, x_sh, x->mem_ptr, x->size, acl_dt, &x_t.tensor,
+                         false, x_contig ? nullptr : x) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, out_sh, out->mem_ptr, out->size, acl_dt, &out_t.tensor,
+                         false, nullptr) != ACL_SUCCESS)
+        return false;
+
+    struct IntArrayGuard {
+        aclIntArray* p = nullptr;
+        ~IntArrayGuard() { if (p) aclDestroyIntArray(p); }
+    } dim_guard{aclCreateIntArray(dims.data(), dims.size())};
+    if (!dim_guard.p) return false;
+
+    uint64_t ws_size = 0;
+    aclOpExecutor* executor = nullptr;
+    if (is_mean) {
+        aclnnStatus ws_ret = aclnnMeanGetWorkspaceSize(
+            x_t.tensor, dim_guard.p, keepdim, acl_dt, out_t.tensor, &ws_size, &executor);
+        return launch_acl_checked(ws_ret, ws_size, executor, aclnnMean);
+    }
+    aclnnStatus ws_ret = aclnnReduceSumGetWorkspaceSize(
+        x_t.tensor, dim_guard.p, keepdim, acl_dt, out_t.tensor, &ws_size, &executor);
+    return launch_acl_checked(ws_ret, ws_size, executor, aclnnReduceSum);
+}
+
+bool acl_eager_arg_reduce(
+    Var* x, int dim, bool keepdim, bool is_min, Var* out) {
+    if (!x || !out || !x->mem_ptr || !out->mem_ptr) return false;
+    if (x->num <= 0 || out->num <= 0 || !x->is_contiguous() || !out->is_contiguous())
+        return false;
+    const size_t nd = x->shape.size();
+    if (nd < 1 || nd > 8 || dim < 0 || dim >= static_cast<int>(nd)) return false;
+    const NanoString dt = x->dtype();
+    if (out->dtype() != ns_int64) return false;
+    if (!is_acl_eager_float(dt) && dt != ns_int32 && dt != ns_int64) return false;
+    NanoVector expected_shape;
+    for (size_t i = 0; i < nd; ++i) {
+        if (static_cast<int>(i) == dim) {
+            if (keepdim) expected_shape.push_back(1);
+        } else {
+            expected_shape.push_back(x->shape[i]);
+        }
+    }
+    if (out->shape != expected_shape) return false;
+
+    std::vector<int64_t> x_sh(nd);
+    for (size_t i = 0; i < nd; ++i) x_sh[i] = x->shape[i];
+    std::vector<int64_t> out_sh(out->shape.size());
+    for (size_t i = 0; i < out->shape.size(); ++i) out_sh[i] = out->shape[i];
+
+    AclScratchGuard guard{acl_scratch_acquire()};
+    auto& pool = guard.s->descriptors;
+    const aclDataType acl_dt = get_dtype(dt);
+
+    ScopedRecycledTensor x_t{&pool, nullptr};
+    ScopedRecycledTensor out_t{&pool, nullptr};
+    if (AcquireAclTensor(pool, x_sh, x->mem_ptr, x->size, acl_dt, &x_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, out_sh, out->mem_ptr, out->size, ACL_INT64, &out_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+
+    uint64_t ws_size = 0;
+    aclOpExecutor* executor = nullptr;
+    if (is_min) {
+        aclnnStatus ws_ret = aclnnArgMinGetWorkspaceSize(
+            x_t.tensor, static_cast<int64_t>(dim), keepdim, out_t.tensor, &ws_size, &executor);
+        return launch_acl_checked(ws_ret, ws_size, executor, aclnnArgMin);
+    }
+    aclnnStatus ws_ret = aclnnArgMaxGetWorkspaceSize(
+        x_t.tensor, static_cast<int64_t>(dim), keepdim, out_t.tensor, &ws_size, &executor);
+    return launch_acl_checked(ws_ret, ws_size, executor, aclnnArgMax);
+}
+
+bool acl_eager_sdpa(
+    Var* q, Var* k, Var* v, double scale, bool is_causal, Var* out) {
+    if (!q || !k || !v || !out || !q->mem_ptr || !k->mem_ptr || !v->mem_ptr || !out->mem_ptr)
+        return false;
+    if (std::strncmp(acl_soc_name(), "Ascend310", 9) == 0) return false;
+    if (!q->is_contiguous() || !k->is_contiguous() || !v->is_contiguous() || !out->is_contiguous())
+        return false;
+    if (q->shape.size() != 4 || k->shape.size() != 4 || v->shape.size() != 4
+            || out->shape != q->shape)
+        return false;
+    const NanoString dt = q->dtype();
+    if (k->dtype() != dt || v->dtype() != dt || out->dtype() != dt) return false;
+    if (dt != ns_float16 && !(dt == ns_bfloat16 && acl_soc_supports_bfloat16()))
+        return false;
+    const int64_t B = q->shape[0];
+    const int64_t Hq = q->shape[1];
+    const int64_t S = q->shape[2];
+    const int64_t D = q->shape[3];
+    const int64_t Hkv = k->shape[1];
+    if (B <= 0 || Hq <= 0 || Hkv <= 0 || (Hq % Hkv) != 0 || v->shape[1] != Hkv)
+        return false;
+    if (k->shape[0] != B || v->shape[0] != B || k->shape[2] != S || v->shape[2] != S
+            || k->shape[3] != D || v->shape[3] != D)
+        return false;
+    if (S <= 1 || S > kCompressedCausalMaskDim || D < 16 || D > 256 || (D % 16) != 0)
+        return false;
+    if (!std::isfinite(scale)) return false;
+
+    const int dev = acl_runtime_current_device();
+    void* mask_ptr = nullptr;
+    if (is_causal) {
+        mask_ptr = sdpa_causal_mask_cache().get_or_create(dev);
+        if (!mask_ptr) return false;
+    }
+
+    Allocator* alloc = get_allocator(Device{BackendId::Acl, dev}, false);
+    if (!alloc) return false;
+    const std::vector<int64_t> stat_sh{B, Hq, S, 8};
+    const size_t stat_bytes = static_cast<size_t>(B) * static_cast<size_t>(Hq)
+        * static_cast<size_t>(S) * 8u * sizeof(float);
+    const size_t aligned_stat = (stat_bytes + 511u) & ~size_t(511u);
+
+    ScopedDeviceScratch stat_buf;
+    stat_buf.init(alloc, aligned_stat * 2u, "AclEagerSDPA");
+    void* smax_ptr = stat_buf.ptr;
+    void* ssum_ptr = static_cast<char*>(stat_buf.ptr) + aligned_stat;
+
+    AclScratchGuard guard{acl_scratch_acquire()};
+    auto& pool = guard.s->descriptors;
+    const aclDataType acl_dt = get_dtype(dt);
+    const std::vector<int64_t> q_sh{B, Hq, S, D};
+    const std::vector<int64_t> kv_sh{B, Hkv, S, D};
+    const std::vector<int64_t> mask_sh{kCompressedCausalMaskDim, kCompressedCausalMaskDim};
+
+    ScopedRecycledTensor q_t{&pool, nullptr};
+    ScopedRecycledTensor k_t{&pool, nullptr};
+    ScopedRecycledTensor v_t{&pool, nullptr};
+    ScopedRecycledTensor o_t{&pool, nullptr};
+    ScopedRecycledTensor m_t{&pool, nullptr};
+    ScopedRecycledTensor smax_t{&pool, nullptr};
+    ScopedRecycledTensor ssum_t{&pool, nullptr};
+
+    if (AcquireAclTensor(pool, q_sh, q->mem_ptr, q->size, acl_dt, &q_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, kv_sh, k->mem_ptr, k->size, acl_dt, &k_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, kv_sh, v->mem_ptr, v->size, acl_dt, &v_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, q_sh, out->mem_ptr, out->size, acl_dt, &o_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, stat_sh, smax_ptr, static_cast<int64_t>(stat_bytes), ACL_FLOAT, &smax_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    if (AcquireAclTensor(pool, stat_sh, ssum_ptr, static_cast<int64_t>(stat_bytes), ACL_FLOAT, &ssum_t.tensor, false, nullptr) != ACL_SUCCESS)
+        return false;
+    if (is_causal) {
+        constexpr int64_t kMaskBytes = kCompressedCausalMaskDim * kCompressedCausalMaskDim;
+        if (AcquireAclTensor(pool, mask_sh, mask_ptr, kMaskBytes, ACL_BOOL, &m_t.tensor, false, nullptr) != ACL_SUCCESS)
+            return false;
+    }
+
+    char layout_buf[8] = "BNSD";
+    uint64_t ws_size = 0;
+    aclOpExecutor* executor = nullptr;
+    aclnnStatus ws_ret = aclnnFlashAttentionScoreGetWorkspaceSize(
+        q_t.tensor, k_t.tensor, v_t.tensor,
+        nullptr, nullptr, nullptr,
+        is_causal ? m_t.tensor : nullptr, nullptr,
+        scale, 1.0, 2147483647LL, is_causal ? 0LL : 2147483647LL,
+        Hq, layout_buf, 0LL, is_causal ? 2LL : 0LL,
+        smax_t.tensor, ssum_t.tensor, nullptr, o_t.tensor,
+        &ws_size, &executor);
+    return launch_acl_checked(ws_ret, ws_size, executor, aclnnFlashAttentionScore);
 }
 
 } // namespace jittor
