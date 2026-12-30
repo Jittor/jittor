@@ -125,7 +125,7 @@ class NativeOperation:
         "matmul": 1, "bmm": 2, "mul": 3, "multiply": 3,
         "sub": 4, "subtract": 4, "chunk": 5, "split": 6,
         "squeeze": 7, "unsqueeze": 8, "transpose": 9,
-        "permute": 10, "reshape": 11,
+        "permute": 10, "reshape": 11, "gather": 12,
     }
 
     def __init__(self, name):
@@ -594,7 +594,7 @@ def _install_cpp_fast_dispatch(context, target):
     install_nop = getattr(core, "_install_fast_native_ops", None)
     if install_nop is not None:
         install_nop(NativeOperation, tensor_type, param_type, autocast_order,
-                    cublas_mm, cublas_bmm)
+                    cublas_mm, cublas_bmm, context.state)
 
     # 4. Tensor.__matmul__ C++ METH_FASTCALL descriptor
     make_tmm = getattr(core, "_make_fast_tensor_matmul", None)
