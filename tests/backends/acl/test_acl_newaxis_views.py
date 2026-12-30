@@ -58,8 +58,7 @@ def test_newaxis_strided_writeback_updates_base_and_sibling(device):
     expected = source.copy()
     expected[key] = weights
 
-    scope = dict(use_acl=1, use_cuda=1) if device == "acl" else dict(use_cuda=0)
-    with jt.flag_scope(**scope), jt.no_grad(), forbid_backend_fallbacks():
+    with jt.flag_scope(use_cuda=int(device == "acl")), jt.no_grad(), forbid_backend_fallbacks():
         base = jt.array(source.copy())
         view = base[key] if device == "acl" else getitem_acl(base, key)
         sibling = base[key] if device == "acl" else getitem_acl(base, key)
@@ -117,7 +116,7 @@ def test_newaxis_training_layout_and_gradient(columns):
     dx = np.zeros_like(source)
     dx[key] = weights
 
-    with jt.flag_scope(use_acl=1, use_cuda=1), forbid_backend_fallbacks():
+    with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks():
         base = jt.array(source.copy()).start_grad()
         view = base[key]
         assert view.requires_grad
@@ -154,3 +153,40 @@ def test_newaxis_lazy_write_preserves_untouched_columns(device):
             assert base.location() == view.location() == "device"
         np.testing.assert_array_equal(base.numpy(), expected)
         np.testing.assert_array_equal(view.numpy(), expected[key])
+
+
+
+@pytest.mark.parametrize("layout", ["transpose", "gapped"])
+@pytest.mark.parametrize("device", ["cpu", "acl"])
+def test_newaxis_replays_current_layout_and_writeback(device, layout):
+    if device == "acl" and not capability.check_accelerator("acl", backend=jt).enabled:
+        pytest.skip("ACL backend is unavailable")
+    from jittor.backends.acl.kernels.tensor import getitem_acl
+
+    key = (slice(None), None, slice(None))
+    with jt.flag_scope(use_cuda=int(device == "acl")), jt.no_grad(), forbid_backend_fallbacks():
+        base = jt.array(np.arange(12, dtype=np.float32).reshape(3, 4))
+        view = base[key] if device == "acl" else getitem_acl(base, key)
+        sibling = base[key] if device == "acl" else getitem_acl(base, key)
+        jt.sync([base, view, sibling])
+        if layout == "transpose":
+            values = np.arange(12, dtype=np.float32).reshape(4, 3) + 20
+            replacement = jt.array(values.copy()).transpose(0, 1)
+            expected = values.T
+        else:
+            values = np.arange(24, dtype=np.float32).reshape(3, 8) + 20
+            replacement = jt.array(values.copy())[:, 1::2]
+            expected = values[:, 1::2]
+        base.assign(replacement)
+        jt.sync([base, view, sibling])
+        strides = [s // values.itemsize for s in expected[key].strides]
+        for alias in (view, sibling):
+            assert alias._is_view()
+            assert alias._storage_address == base._storage_address
+            assert list(alias._storage_strides()) == strides
+            np.testing.assert_array_equal(alias.numpy(), expected[key])
+        written = (expected[key] * -3).copy()
+        view.assign(jt.array(written))
+        jt.sync([base, view, sibling])
+        np.testing.assert_array_equal(base.numpy(), written[:, 0])
+        np.testing.assert_array_equal(sibling.numpy(), written)

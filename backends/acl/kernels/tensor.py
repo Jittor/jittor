@@ -800,13 +800,8 @@ def getitem_acl(x, slices, return_x=None):
         result = jt.core.ops.getitem(x, slices)
         if type(x) is jt.Var and inserts_axis:
             items = (None,) if slices is None else slices
-            strides = list(result._storage_strides())
-            for axis in _get_insert_positions(x, items):
-                strides[axis] = 0
-            # Record the selection first. The strided view then flattens to
-            # the same root and replays both steps on a base reassignment.
             result._set_view_of(x, slices)
-            return result._strided_view(result.shape, strides, 0, follow_source_dtype=True)
+            return result._inserted_axis_layout(_get_insert_positions(x, items))
         return result
     # A reflected view can insert axes in the same operation. Leave other
     # negative strides to the staged planner, including high-rank flips.

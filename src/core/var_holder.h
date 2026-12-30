@@ -90,7 +90,7 @@ VarPtr device_copy(Var* x, int device);
  * this record would outlive.
  */
 struct VarViewStep {
-    enum Kind { Slice, Transpose, Expand, Reshape, Reinterpret, Strided } kind;
+    enum Kind { Slice, Transpose, Expand, Reshape, Reinterpret, Strided, InsertedAxes } kind;
     VarSlices slices;
     NanoVector axes;
     NanoVector strides;
@@ -696,8 +696,9 @@ public:
     // @pyjt(_storage_data_alias)
     VarHolder* storage_data_alias();
     // @pyjt(_strided_view)
-    VarHolder* strided_view(NanoVector shape, NanoVector strides, int64 storage_offset,
-                            bool follow_source_dtype=false);
+    VarHolder* strided_view(NanoVector shape, NanoVector strides, int64 storage_offset);
+    // @pyjt(_inserted_axis_layout)
+    VarHolder* inserted_axis_layout(NanoVector axes);
     // @pyjt(_strided_view_from)
     VarHolder* strided_view_from(
         VarHolder* grad_src, NanoVector shape, NanoVector strides, int64 storage_offset,
