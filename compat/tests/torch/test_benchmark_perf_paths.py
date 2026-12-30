@@ -7,6 +7,8 @@ import unittest
 import numpy as np
 import pytest
 import jittor as jt
+
+from _helpers import capability as _test_capability
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -906,6 +908,7 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
 
     @pytest.mark.cuda
+    @_test_capability.accelerator_required("cuda", backend=jt)
     def test_wave28_fusable_gather_and_softmax_scale(self):
         rng = np.random.RandomState(20261130)
         # 1. Fused pending scalar multiply / divide in strided softmax (no_grad)

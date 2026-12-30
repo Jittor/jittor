@@ -1730,6 +1730,7 @@ include src/codegen/opt/tuner/broadcast_tuner.cc
 include src/codegen/opt/tuner/broadcast_tuner.h
 include src/codegen/opt/tuner/conv_tuner.cc
 include src/codegen/opt/tuner/conv_tuner.h
+include src/codegen/opt/tuner/cpu_cache.h
 include src/codegen/opt/tuner/matmul_tuner.cc
 include src/codegen/opt/tuner/matmul_tuner.h
 include src/codegen/opt/tuner/reduce_tuner.cc
@@ -1742,6 +1743,7 @@ include src/codegen/opt/tuner_manager.cc
 include src/codegen/opt/tuner_manager.h
 include src/codegen/opt/var_relay.cc
 include src/codegen/opt/var_relay.h
+include src/codegen/source_line.h
 include src/core/common.h
 include src/core/core.h
 include src/core/event_queue.cc
@@ -1952,6 +1954,8 @@ include src/ops/segmented_op.h
 include src/ops/ternary_op.cc
 include src/ops/ternary_op.h
 include src/ops/ternary_op.jit.cc
+include src/ops/tile_contraction_act_bwd_op.cc
+include src/ops/tile_contraction_act_bwd_op.h
 include src/ops/tile_contraction_op.cc
 include src/ops/tile_contraction_op.h
 include src/ops/unary_op.cc
@@ -2105,6 +2109,7 @@ include src/type/rocm_bfloat16.h
 include src/type/stream_load.h
 include src/utils/cache_compile.cc
 include src/utils/cache_compile.h
+include src/utils/cache_index.h
 include src/utils/cgroup_memory.h
 include src/utils/cross_platform.h
 include src/utils/cstr.h

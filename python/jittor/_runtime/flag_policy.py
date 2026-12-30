@@ -17,6 +17,7 @@ RUNTIME_FLAGS = frozenset((
     "lazy_execution", "eager_other_op_dispatch", "eager_storage_views", "auto_flush_ops", "auto_flush_bytes", "async_execution", "async_flush_ops", "async_release_lag_bytes", "async_min_caller_us", "fuse_op_limit", "fuse_op_hard_limit", "fuse_scalar_chains", "fuse_tiny_op_limit", "batch_slice_grads", "auto_compile_shapes_rank", "fuse_into_reduce", "reuse_dying_inputs", "stream_dying_inputs", "vectorize_flat_loops", "keep_graph",
     "transpose_storage_view", "propagate_storage_layout",
     "auto_graph_replay", "auto_graph_replay_bytes", "auto_graph_replay_retain_bytes",
+    "tile_contraction_save_preact_bytes",
     "gopt_disable", "use_threading",
     "use_parallel_op_compiler", "jit_tier", "jit_tier1_threshold", "use_nvrtc",
     "float32_matmul_precision", "float32_cudnn_precision", "use_tensorcore",

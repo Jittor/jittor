@@ -14,9 +14,11 @@ using namespace fast_ops_detail;
 namespace {
 
 // ---- Vectorized 128-bit single-read warp softmax forward (width <= 1024) ----
+// Inlining specializes the row offset for the dense and strided entry points.
 template <int IS_LOG, int PER4>
-__global__ __launch_bounds__(256) void k_softmax_warp_f32_vec4(
-    const float* __restrict__ xp, float* __restrict__ yp, int64_t rows, int64_t width
+__device__ __forceinline__ void softmax_warp_f32_vec4_rows(
+    const float* __restrict__ xp, float* __restrict__ yp, int64_t rows, int64_t width,
+    const FastStridedDesc* outer
 ) {
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -24,7 +26,8 @@ __global__ __launch_bounds__(256) void k_softmax_warp_f32_vec4(
     const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
     const int w4 = static_cast<int>(width >> 2);
     for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
-        const float4* xrow = reinterpret_cast<const float4*>(xp + row * width);
+        const int64_t offset = outer ? strided_offset(row, *outer) : row * width;
+        const float4* xrow = reinterpret_cast<const float4*>(xp + offset);
         float4* yrow = reinterpret_cast<float4*>(yp + row * width);
         float4 cache[PER4];
         float max_v = -CUDART_INF_F;
@@ -86,9 +89,17 @@ __global__ __launch_bounds__(256) void k_softmax_warp_f32_vec4(
     }
 }
 
+template <int IS_LOG, int PER4>
+__global__ __launch_bounds__(256) void k_softmax_warp_f32_vec4(
+    const float* __restrict__ xp, float* __restrict__ yp, int64_t rows, int64_t width
+) {
+    softmax_warp_f32_vec4_rows<IS_LOG, PER4>(xp, yp, rows, width, nullptr);
+}
+
 template <bool IS_BF16, int IS_LOG, int PER8>
-__global__ __launch_bounds__(256) void k_softmax_warp_16f_vec8(
-    const uint16_t* __restrict__ xp, uint16_t* __restrict__ yp, int64_t rows, int64_t width
+__device__ __forceinline__ void softmax_warp_16f_vec8_rows(
+    const uint16_t* __restrict__ xp, uint16_t* __restrict__ yp, int64_t rows, int64_t width,
+    const FastStridedDesc* outer
 ) {
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -96,7 +107,8 @@ __global__ __launch_bounds__(256) void k_softmax_warp_16f_vec8(
     const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
     const int w8 = static_cast<int>(width >> 3);
     for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
-        const uint4* xrow = reinterpret_cast<const uint4*>(xp + row * width);
+        const int64_t offset = outer ? strided_offset(row, *outer) : row * width;
+        const uint4* xrow = reinterpret_cast<const uint4*>(xp + offset);
         uint4* yrow = reinterpret_cast<uint4*>(yp + row * width);
         float c0[PER8], c1[PER8], c2[PER8], c3[PER8], c4[PER8], c5[PER8], c6[PER8], c7[PER8];
         float max_v = -CUDART_INF_F;
@@ -167,6 +179,13 @@ __global__ __launch_bounds__(256) void k_softmax_warp_16f_vec8(
             }
         }
     }
+}
+
+template <bool IS_BF16, int IS_LOG, int PER8>
+__global__ __launch_bounds__(256) void k_softmax_warp_16f_vec8(
+    const uint16_t* __restrict__ xp, uint16_t* __restrict__ yp, int64_t rows, int64_t width
+) {
+    softmax_warp_16f_vec8_rows<IS_BF16, IS_LOG, PER8>(xp, yp, rows, width, nullptr);
 }
 
 template <int DTYPE, int IS_LOG>
@@ -979,73 +998,7 @@ __global__ __launch_bounds__(256) void k_softmax_warp_f32_vec4_strided(
     const float* __restrict__ xp, float* __restrict__ yp,
     FastStridedDesc outer_desc, int64_t rows, int64_t width
 ) {
-    const int wid = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int wpb = blockDim.x >> 5;
-    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
-    const int w4 = static_cast<int>(width >> 2);
-    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
-        const int64_t x_base = strided_offset(row, outer_desc);
-        const float4* xrow = reinterpret_cast<const float4*>(xp + x_base);
-        float4* yrow = reinterpret_cast<float4*>(yp + row * width);
-        float4 cache[PER4];
-        float max_v = -CUDART_INF_F;
-        auto upd = [&](float a) {
-            max_v = (isnan(a) || isnan(max_v)) ? CUDART_NAN_F : (a > max_v ? a : max_v);
-        };
-        #pragma unroll
-        for (int i = 0; i < PER4; ++i) {
-            int j = lane + (i << 5);
-            if (j < w4) {
-                float4 v = xrow[j];
-                cache[i] = v;
-                upd(v.x); upd(v.y); upd(v.z); upd(v.w);
-            }
-        }
-        max_v = warp_allmax_nan_f32(max_v);
-        float sum = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < PER4; ++i) {
-            int j = lane + (i << 5);
-            if (j < w4) {
-                float4 v = cache[i];
-                if constexpr (IS_LOG) {
-                    v.x -= max_v; v.y -= max_v; v.z -= max_v; v.w -= max_v;
-                    cache[i] = v;
-                    sum += ::expf(v.x) + ::expf(v.y) + ::expf(v.z) + ::expf(v.w);
-                } else {
-                    v.x = ::expf(v.x - max_v);
-                    v.y = ::expf(v.y - max_v);
-                    v.z = ::expf(v.z - max_v);
-                    v.w = ::expf(v.w - max_v);
-                    cache[i] = v;
-                    sum += v.x + v.y + v.z + v.w;
-                }
-            }
-        }
-        sum = warp_allsum_f32(sum);
-        if constexpr (IS_LOG) {
-            float lse = ::logf(sum);
-            #pragma unroll
-            for (int i = 0; i < PER4; ++i) {
-                int j = lane + (i << 5);
-                if (j < w4) {
-                    float4 v = cache[i];
-                    yrow[j] = make_float4(v.x - lse, v.y - lse, v.z - lse, v.w - lse);
-                }
-            }
-        } else {
-            float inv = 1.0f / sum;
-            #pragma unroll
-            for (int i = 0; i < PER4; ++i) {
-                int j = lane + (i << 5);
-                if (j < w4) {
-                    float4 v = cache[i];
-                    yrow[j] = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
-                }
-            }
-        }
-    }
+    softmax_warp_f32_vec4_rows<IS_LOG, PER4>(xp, yp, rows, width, &outer_desc);
 }
 
 template <bool IS_BF16, int IS_LOG, int PER8>
@@ -1053,82 +1006,7 @@ __global__ __launch_bounds__(256) void k_softmax_warp_16f_vec8_strided(
     const uint16_t* __restrict__ xp, uint16_t* __restrict__ yp,
     FastStridedDesc outer_desc, int64_t rows, int64_t width
 ) {
-    const int wid = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int wpb = blockDim.x >> 5;
-    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
-    const int w8 = static_cast<int>(width >> 3);
-    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
-        const int64_t x_base = strided_offset(row, outer_desc);
-        const uint4* xrow = reinterpret_cast<const uint4*>(xp + x_base);
-        uint4* yrow = reinterpret_cast<uint4*>(yp + row * width);
-        float c0[PER8], c1[PER8], c2[PER8], c3[PER8], c4[PER8], c5[PER8], c6[PER8], c7[PER8];
-        float max_v = -CUDART_INF_F;
-        auto upd = [&](float a) {
-            max_v = (isnan(a) || isnan(max_v)) ? CUDART_NAN_F : (a > max_v ? a : max_v);
-        };
-        #pragma unroll
-        for (int i = 0; i < PER8; ++i) {
-            int j = lane + (i << 5);
-            if (j < w8) {
-                uint4 v = xrow[j];
-                unpack_pair_16f<IS_BF16>(v.x, c0[i], c1[i]);
-                unpack_pair_16f<IS_BF16>(v.y, c2[i], c3[i]);
-                unpack_pair_16f<IS_BF16>(v.z, c4[i], c5[i]);
-                unpack_pair_16f<IS_BF16>(v.w, c6[i], c7[i]);
-                upd(c0[i]); upd(c1[i]); upd(c2[i]); upd(c3[i]);
-                upd(c4[i]); upd(c5[i]); upd(c6[i]); upd(c7[i]);
-            }
-        }
-        max_v = warp_allmax_nan_f32(max_v);
-        float sum = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < PER8; ++i) {
-            int j = lane + (i << 5);
-            if (j < w8) {
-                if constexpr (IS_LOG) {
-                    c0[i] -= max_v; c1[i] -= max_v; c2[i] -= max_v; c3[i] -= max_v;
-                    c4[i] -= max_v; c5[i] -= max_v; c6[i] -= max_v; c7[i] -= max_v;
-                    sum += ::expf(c0[i]) + ::expf(c1[i]) + ::expf(c2[i]) + ::expf(c3[i])
-                         + ::expf(c4[i]) + ::expf(c5[i]) + ::expf(c6[i]) + ::expf(c7[i]);
-                } else {
-                    c0[i] = ::expf(c0[i] - max_v); c1[i] = ::expf(c1[i] - max_v);
-                    c2[i] = ::expf(c2[i] - max_v); c3[i] = ::expf(c3[i] - max_v);
-                    c4[i] = ::expf(c4[i] - max_v); c5[i] = ::expf(c5[i] - max_v);
-                    c6[i] = ::expf(c6[i] - max_v); c7[i] = ::expf(c7[i] - max_v);
-                    sum += c0[i] + c1[i] + c2[i] + c3[i] + c4[i] + c5[i] + c6[i] + c7[i];
-                }
-            }
-        }
-        sum = warp_allsum_f32(sum);
-        if constexpr (IS_LOG) {
-            float lse = ::logf(sum);
-            #pragma unroll
-            for (int i = 0; i < PER8; ++i) {
-                int j = lane + (i << 5);
-                if (j < w8) {
-                    yrow[j] = make_uint4(
-                        pack_pair_16f<IS_BF16>(c0[i] - lse, c1[i] - lse),
-                        pack_pair_16f<IS_BF16>(c2[i] - lse, c3[i] - lse),
-                        pack_pair_16f<IS_BF16>(c4[i] - lse, c5[i] - lse),
-                        pack_pair_16f<IS_BF16>(c6[i] - lse, c7[i] - lse));
-                }
-            }
-        } else {
-            float inv = 1.0f / sum;
-            #pragma unroll
-            for (int i = 0; i < PER8; ++i) {
-                int j = lane + (i << 5);
-                if (j < w8) {
-                    yrow[j] = make_uint4(
-                        pack_pair_16f<IS_BF16>(c0[i] * inv, c1[i] * inv),
-                        pack_pair_16f<IS_BF16>(c2[i] * inv, c3[i] * inv),
-                        pack_pair_16f<IS_BF16>(c4[i] * inv, c5[i] * inv),
-                        pack_pair_16f<IS_BF16>(c6[i] * inv, c7[i] * inv));
-                }
-            }
-        }
-    }
+    softmax_warp_16f_vec8_rows<IS_BF16, IS_LOG, PER8>(xp, yp, rows, width, &outer_desc);
 }
 
 template <int DTYPE, int IS_LOG>
