@@ -249,7 +249,7 @@ def test_full_reduce_boundaries_tails_and_special_values_both_paths(dtype):
                 assert check(t.mean().float().cpu().item()), f"mean failed for n={n}, dtype={dtype}"
 
             # Large finite values whose sum overflows fp16 (65504) or fp32-partial (3.4e38)
-            big_val = 200.0 if dtype == torch.float16 else (1e35 if dtype == torch.float32 else 1e34)
+            big_val = 200.0 if dtype == torch.float16 else 1e37
             t_big = _ready(torch.full((n,), big_val, device="cuda", dtype=dtype))
             m_big = t_big.mean().float().cpu().item()
             assert np.isfinite(m_big) and abs(m_big - big_val) / max(abs(big_val), 1.0) < 2e-2, (
