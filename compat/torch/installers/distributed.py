@@ -1652,8 +1652,8 @@ def _futures_collect_all(futures):
 
 
 def _futures_wait_all(futures):
-    """Wait on all ``Future``s in order and return their values."""
-    return [fut.wait() for fut in futures]
+    """Apply collect_all's error ordering before unwrapping the child values."""
+    return [fut.wait() for fut in _futures_collect_all(futures).wait()]
 
 
 class ZeroRedundancyOptimizer:
