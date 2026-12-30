@@ -452,11 +452,15 @@ def gelu_and_mul(x, approximate="none"):
             act = _exact_gelu_f32_stable(gate, jt)
         else:
             zero = jt.zeros_like(gate).stop_grad()
-            is_fin = jt.isfinite(gate).stop_grad()
-            g_fin = jt.where(is_fin, gate, zero)
-            act_fin = jt.nn.gelu(g_fin, approximate=approximate)
-            act_nonfin = jt.where(gate < zero, zero, gate)
-            act = jt.where(is_fin, act_fin, act_nonfin)
+            # For |gate| >= 20, tanh(sqrt(2/pi) * (x + 0.044715 * x^3)) saturates
+            # to exact +-1 in FP32/FP64 with zero sech^2 derivative; routing those
+            # gates around the cubic kernel prevents v^2 -> inf and 0 * inf = NaN
+            # in CUDA tanh-GELU backward while preserving exact identity/zero/NaN.
+            is_mid = (jt.isfinite(gate) & (gate > -20.0) & (gate < 20.0)).stop_grad()
+            g_mid = jt.where(is_mid, gate, zero)
+            act_mid = jt.nn.gelu(g_mid, approximate=approximate)
+            act_sat = jt.where(gate <= -20.0, zero, gate)
+            act = jt.where(is_mid, act_mid, act_sat)
         out = (act * up).cast(x.dtype)
         return out if needs_grad else out.stop_grad()
 

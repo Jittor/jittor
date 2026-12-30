@@ -544,7 +544,7 @@ def test_serving_selection_p1_nonfinite_gelu_and_trainable_nondiff_cuda(monkeypa
     """P1-1: consistent GELU on -inf/+inf/NaN across CPU/CUDA and grad/no-grad.
     P1-2: non-differentiable ragged_topk_indices & per_token_group_quant_int8 dispatch
     to CUDA even for trainable inputs outside jt.no_grad() and return stopped outputs.
-    P2-3: check_bounds=True rejects negative 1D and 2D lengths consistently."""
+    P2-3: negative 1D and 2D lengths represent empty rows under check_bounds=True."""
     import importlib
     import pytest
     from tests._helpers import capability as _cap
@@ -607,3 +607,26 @@ def test_serving_selection_p1_nonfinite_gelu_and_trainable_nondiff_cuda(monkeypa
             for neg_len in (jt.array(np.array([-1, 4, 4, 4], dtype=np.int32)), jt.array(np.array([[-1], [4], [4], [4]], dtype=np.int32))):
                 out_neg = jt.nn.ragged_topk_indices(sc_tr, k=2, lengths=neg_len, check_bounds=True).numpy()
                 np.testing.assert_array_equal(out_neg[0], np.array([-1, -1], dtype=np.int32))
+
+
+def test_gelu_and_mul_large_finite_gate_gradients_cpu_and_cuda():
+    """P1-1: Large finite gates (+1e20, -1e20) must produce exact finite gradients
+    in both tanh and exact modes on CPU and CUDA."""
+    from tests._helpers import capability as _cap
+    devs = [0, 1] if _cap.check_accelerator("cuda", backend=jt).enabled else [0]
+    for dev_cuda in devs:
+        with jt.flag_scope(use_cuda=dev_cuda):
+            for approx in ("tanh", "none"):
+                x_pos = jt.array(np.array([[1e20, 1.0]], dtype=np.float32), dtype="float32").start_grad()
+                y_pos = jt.nn.gelu_and_mul(x_pos, approximate=approx)
+                np.testing.assert_allclose(y_pos.numpy(), np.array([[1e20]], dtype=np.float32), rtol=1e-5)
+                gx_pos = jt.grad(y_pos.sum(), x_pos).numpy()
+                assert np.all(np.isfinite(gx_pos)), f"Non-finite +1e20 grad dev={dev_cuda} approx={approx}: {gx_pos}"
+                np.testing.assert_allclose(gx_pos, np.array([[1.0, 1e20]], dtype=np.float32), rtol=1e-5, atol=1e-5)
+
+                x_neg = jt.array(np.array([[-1e20, 1.0]], dtype=np.float32), dtype="float32").start_grad()
+                y_neg = jt.nn.gelu_and_mul(x_neg, approximate=approx)
+                np.testing.assert_allclose(y_neg.numpy(), np.array([[0.0]], dtype=np.float32), atol=0.0)
+                gx_neg = jt.grad(y_neg.sum(), x_neg).numpy()
+                assert np.all(np.isfinite(gx_neg)), f"Non-finite -1e20 grad dev={dev_cuda} approx={approx}: {gx_neg}"
+                np.testing.assert_allclose(gx_neg, np.array([[0.0, 0.0]], dtype=np.float32), atol=1e-6)
