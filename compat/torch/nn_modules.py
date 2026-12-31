@@ -13,6 +13,7 @@ from .fidelity import Fidelity, register_fidelity
 from . import nn_frontend as _nn_frontend
 from ..transaction import set_attr
 from ..diagnostics import EXPECTED, swallowed
+import jittor._core.module as _core_module
 from jittor._core.module import (
     _GLOBAL_FORWARD_HOOKS,
     _GLOBAL_FORWARD_PRE_HOOKS,
@@ -30,14 +31,38 @@ if _on_global_hook_state_change not in _GLOBAL_HOOK_LISTENERS:
     _GLOBAL_HOOK_LISTENERS.append(_on_global_hook_state_change)
 
 
+def _sync_registration_hook_slot(hooks):
+    _core_module._MODULE_REGISTRATION_HOOK = (
+        _notify_module_registration if hooks else None
+    )
+
+
+def _notify_module_registration(self, name, value):
+    reference = getattr(type(self), "_torch_registration_context", None)
+    context = reference() if reference is not None else None
+    if context is None:
+        return value
+    state = context.state.get("nn_module_registration")
+    if state is None:
+        return value
+    for hook in tuple(state["hooks"].values()):
+        replacement = hook(self, name, value)
+        if replacement is not None:
+            value = replacement
+    return value
+
+
 class _ModuleRegistrationHandle:
-    def __init__(self, hooks, hook_id):
+    def __init__(self, hooks, hook_id, on_change=None):
         self.hooks, self.id = hooks, hook_id
         self._hook = hooks[hook_id]
+        self._on_change = on_change
 
     def remove(self):
         if self.hooks.get(self.id) is self._hook:
             self.hooks.pop(self.id, None)
+            if self._on_change is not None:
+                self._on_change(self.hooks)
         self._hook = None
 
     def __enter__(self):
@@ -59,7 +84,8 @@ def register_module_module_registration_hook(hook):
     hooks = state["hooks"]
     hook_id = max(hooks, default=-1) + 1
     hooks[hook_id] = hook
-    return _ModuleRegistrationHandle(hooks, hook_id)
+    _sync_registration_hook_slot(hooks)
+    return _ModuleRegistrationHandle(hooks, hook_id, _sync_registration_hook_slot)
 
 
 def module_setattr(self, name, value):
@@ -68,11 +94,23 @@ def module_setattr(self, name, value):
     if context is None:
         raise RuntimeError("Module registration owner is no longer active")
     state = context.state["nn_module_registration"]
-    if isinstance(value, state["module_type"]):
-        for hook in tuple(state["hooks"].values()):
-            replacement = hook(self, name, value)
-            if replacement is not None:
-                value = replacement
+    hooks = state["hooks"]
+    if hooks:
+        mod_type = state["module_type"]
+        should_fire = isinstance(value, mod_type)
+        if not should_fire and value is None and isinstance(name, str):
+            attrs = self.__dict__
+            layers = attrs.get("layers")
+            should_fire = (
+                isinstance(attrs.get(name), mod_type)
+                or name in attrs.get("_module_none_names", ())
+                or (isinstance(layers, dict) and name in layers)
+            )
+        if should_fire:
+            for hook in tuple(hooks.values()):
+                replacement = hook(self, name, value)
+                if replacement is not None:
+                    value = replacement
     return state["setattr"](self, name, value)
 
 
@@ -122,6 +160,7 @@ def install_module_namespace(nn, registry=None):
         })
     set_attr(nn.Module, "_torch_registration_context", weakref.ref(context), context=context)
     set_attr(nn.Module, "__setattr__", module_setattr, context=context)
+    _sync_registration_hook_slot(registration_hooks)
 
     module_mod._global_module_registration_hooks = registration_hooks
     module_mod.register_module_module_registration_hook = register_module_module_registration_hook

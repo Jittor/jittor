@@ -75,12 +75,35 @@ FastSiluOp::FastSiluOp(Var* x, Var* y) : x(x), y(y), dout(nullptr), out(nullptr)
 }
 
 FastSiluOp::FastSiluOp(Var* x, Var* dout, int bwd_mode)
-    : x(x), y(nullptr), dout(dout), out(nullptr), bwd_mode(bwd_mode) {
+    : x(x), y(bwd_mode == 4 ? dout : nullptr), dout(bwd_mode == 4 ? nullptr : dout),
+      out(nullptr), bwd_mode(bwd_mode) {
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_silu requires CUDA";
-    USER_CHECK(bwd_mode == 1 || bwd_mode == 3) << "fast_silu invalid 2-input bwd_mode";
+    USER_CHECK(bwd_mode == 1 || bwd_mode == 3 || bwd_mode == 4)
+        << "fast_silu invalid 2-input mode";
     int dt = fast_silu_dtype_id(x->dtype());
-    int ddt = fast_silu_dtype_id(dout->dtype());
     USER_CHECK(dt >= 0) << "fast_silu requires float32/float16/bfloat16";
+    if (bwd_mode == 4) {
+        // Mode 4: inference-only rounded-intermediate silu(x) * y fusion that
+        // preserves the FP16/BF16 SiLU dtype boundary without changing the
+        // differentiable 2-input FastSiluOp(x, y) FP32-opmath contract.
+        USER_CHECK(x->dtype() == y->dtype()) << "fast_silu fused mul dtype mismatch";
+        USER_CHECK(runtime_flag_no_grad() || (x->is_stop_grad() && y->is_stop_grad()))
+            << "fast_silu mode 4 is inference-only";
+        if (!x->is_contiguous() || !y->is_contiguous()) {
+            VarPtr xc = x->is_contiguous() ? VarPtr() : contiguous_storage(x);
+            VarPtr yc = y->is_contiguous() ? VarPtr() : contiguous_storage(y);
+            static auto ctor = op_constructor<VarPtr, Var*, Var*, int>("fast_silu");
+            forward(ctor(xc ? xc.ptr : x, yc ? yc.ptr : y, bwd_mode));
+            return;
+        }
+        set_flag(OpFlags::_cuda, 1);
+        set_flag(OpFlags::_cpu, 0);
+        set_flag(OpFlags::_manual_set_vnbb);
+        out = create_output(nullptr, x->dtype());
+        out->set_stop_grad();
+        return;
+    }
+    int ddt = fast_silu_dtype_id(dout->dtype());
     USER_CHECK(ddt == dt || ddt == 0) << "fast_silu bwd dout dtype mismatch";
     if (!x->is_contiguous() || !dout->is_contiguous()) {
         VarPtr xc = x->is_contiguous() ? VarPtr() : contiguous_storage(x);
@@ -152,6 +175,7 @@ VarPtr FastSiluOp::grad(Var* out_v, Var* g, Var* v, int v_index) {
     static auto make_number = op_constructor<VarPtr, float, Var*>("number");
     static auto make_broadcast = op_constructor<VarPtr, Var*, NanoVector, NanoVector>("broadcast_to");
 
+    USER_CHECK(bwd_mode != 4) << "fast_silu mode 4 is inference-only";
     if (bwd_mode == 0) {
         static auto make_bwd2 = op_constructor<VarPtr, Var*, Var*, int>("fast_silu");
         static auto make_bwd3 = op_constructor<VarPtr, Var*, Var*, Var*, int>("fast_silu");
@@ -270,13 +294,15 @@ void FastSiluOp::run() {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     if (!out->num) return;
     int dt = fast_silu_dtype_id(x->dtype());
-    if (bwd_mode != 0) {
+    if (bwd_mode == 4) {
+        cuda_fast_silu_mul(x->mem_ptr, y->mem_ptr, out->mem_ptr, out->num, dt, 1);
+    } else if (bwd_mode != 0) {
         int ddt = fast_silu_dtype_id(dout->dtype());
         cuda_fast_silu_grad(
             x->mem_ptr, dout->mem_ptr, y ? y->mem_ptr : nullptr,
             out->mem_ptr, out->num, dt, ddt, bwd_mode);
     } else if (y) {
-        cuda_fast_silu_mul(x->mem_ptr, y->mem_ptr, out->mem_ptr, out->num, dt);
+        cuda_fast_silu_mul(x->mem_ptr, y->mem_ptr, out->mem_ptr, out->num, dt, 0);
     } else {
         cuda_fast_silu(x->mem_ptr, out->mem_ptr, out->num, dt);
     }

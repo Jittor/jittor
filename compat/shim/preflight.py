@@ -582,7 +582,6 @@ def prepare_import_environment(
         _set_env_dir(env, "JITTOR_SHARED_CACHE", shared_cas)
 
     shim_dirs = [
-        ("TORCH_HOME", "torch_home"),
         ("JITTOR_TORCH_EXTENSIONS_DIR", "torch_extensions"),
         ("TORCH_EXTENSIONS_DIR", "torch_extensions"),
         ("CUDA_CACHE_PATH", "cuda_cache"),
@@ -593,6 +592,7 @@ def prepare_import_environment(
     ]
     if isolate_home:
         shim_dirs.extend([
+            ("TORCH_HOME", "torch_home"),
             ("XDG_CACHE_HOME", "xdg_cache"),
             ("PIP_CACHE_DIR", "pip_cache"),
         ])

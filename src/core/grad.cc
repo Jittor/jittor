@@ -15,6 +15,9 @@
 #include "runtime/node_index.h"
 #include "ops/op_register.h"
 #include "ops/composite/getitem_op.h"
+#include "ops/binary_op.h"
+#include "ops/unary_op.h"
+#include "ops/reduce_op.h"
 #include "core/var_slices.h"
 #include "core/var_holder.h"
 #include "runtime/device.h"
@@ -157,6 +160,458 @@ VarHolder* snapshot_step_gradient(VarHolder* gradient) {
 
 VarHolder* ready_step_gradient(VarHolder* source) {
     return new VarHolder(ready_storage_alias(source));
+}
+
+
+std::atomic<int32> saved_tensors_hooks_active_count{0};
+std::atomic<int32> autograd_node_hooks_active_count{0};
+
+namespace {
+
+static constexpr uint8_t kOpPackedSavedFlag = 1u << 3;
+
+struct ScopedPyObj {
+    PyObject* obj = nullptr;
+    ScopedPyObj() = default;
+    explicit ScopedPyObj(PyObject* p) : obj(p) {}
+    ScopedPyObj(const ScopedPyObj&) = delete;
+    ScopedPyObj& operator=(const ScopedPyObj&) = delete;
+    ScopedPyObj(ScopedPyObj&& other) noexcept : obj(other.obj) { other.obj = nullptr; }
+    ScopedPyObj& operator=(ScopedPyObj&& other) noexcept {
+        if (this != &other) {
+            Py_XDECREF(obj);
+            obj = other.obj;
+            other.obj = nullptr;
+        }
+        return *this;
+    }
+    ~ScopedPyObj() { Py_XDECREF(obj); }
+    void reset(PyObject* p = nullptr) {
+        PyObject* old = obj;
+        obj = p;
+        Py_XDECREF(old);
+    }
+    PyObject* release() {
+        PyObject* p = obj;
+        obj = nullptr;
+        return p;
+    }
+};
+
+PyObject* g_saved_pack_runner = nullptr;
+PyObject* g_saved_unpack_runner = nullptr;
+PyObject* g_saved_cleanup_runner = nullptr;
+PyObject* g_node_prehook_runner = nullptr;
+PyObject* g_node_posthook_runner = nullptr;
+PyObject* g_node_has_hook_fn = nullptr;
+
+inline void assign_py_callback(PyObject*& slot, PyObject* cb) {
+    PyObject* next = (cb && cb != Py_None) ? cb : nullptr;
+    Py_XINCREF(next);
+    PyObject* prev = slot;
+    slot = next;
+    Py_XDECREF(prev);
+}
+
+inline bool var_needs_grad_edge(const Var* v) {
+    return v && !v->is_stop_grad() && !v->flag(VarFlags::_requires_grad_disabled);
+}
+
+inline bool is_python_number_var(Var* v) {
+    while (v) {
+        if (v->flag(VarFlags::_python_number)) return true;
+        Op* prod = v->input();
+        if (!prod) return false;
+        if ((prod->is_op(op_ids::broadcast_to())
+                || (prod->is_op(op_ids::unary()) && static_cast<UnaryOp*>(prod)->ns == ns_cast))
+                && !prod->_inputs.empty() && !prod->_inputs.front().is_control()) {
+            v = prod->_inputs.front().node->var();
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+inline void require_hook_contract(bool cond, const char* msg) {
+    if (!cond) {
+        PyErr_SetString(PyExc_RuntimeError, msg);
+        throw std::runtime_error(msg);
+    }
+}
+
+PyObject* find_or_wrap_python_tensor(Var* v) {
+    if (!v) {
+        Py_RETURN_NONE;
+    }
+    VarHolder* head = v->holder;
+    if (head) {
+        VarHolder* cur = head;
+        PyObject* fallback = nullptr;
+        do {
+            if (cur->holder_link.linked() && cur->python_owner) {
+                PyObject* cand = cur->python_owner;
+                if (!fallback) fallback = cand;
+                if (tensor_type_dispatch_info(Py_TYPE(cand)).has(TTF_HAS_FRONTEND_MARKER)) {
+                    Py_INCREF(cand);
+                    return cand;
+                }
+            }
+            cur = cur->var_holder_next;
+        } while (cur && cur != head);
+        if (fallback) {
+            Py_INCREF(fallback);
+            return fallback;
+        }
+    }
+    return to_py_object<VarHolder*>(new VarHolder(v));
+}
+
+bool call_pack_slot(int64 op_id, const char* kind, int slot, Var* v) {
+    if (!g_saved_pack_runner || !v) return false;
+    ScopedPyObj py_var(find_or_wrap_python_tensor(v));
+    if (!py_var.obj) throw std::runtime_error("failed to wrap saved tensor");
+    ScopedPyObj py_op_id(PyLong_FromLongLong(static_cast<long long>(op_id)));
+    ScopedPyObj py_kind(PyUnicode_FromString(kind));
+    ScopedPyObj py_slot(PyLong_FromLong(slot));
+    ScopedPyObj res(PyObject_CallFunctionObjArgs(
+        g_saved_pack_runner, py_op_id.obj, py_kind.obj, py_slot.obj, py_var.obj, nullptr));
+    if (!res.obj) {
+        throw std::runtime_error("saved_tensors_hooks pack_hook failed");
+    }
+    return res.obj == Py_True;
+}
+
+Var* call_unpack_slot(int64 op_id, const char* kind, int slot, vector<ScopedPyObj>& keep_py) {
+    if (!g_saved_unpack_runner) return nullptr;
+    ScopedPyObj py_op_id(PyLong_FromLongLong(static_cast<long long>(op_id)));
+    ScopedPyObj py_kind(PyUnicode_FromString(kind));
+    ScopedPyObj py_slot(PyLong_FromLong(slot));
+    ScopedPyObj res(PyObject_CallFunctionObjArgs(
+        g_saved_unpack_runner, py_op_id.obj, py_kind.obj, py_slot.obj, nullptr));
+    if (!res.obj) {
+        throw std::runtime_error("saved_tensors_hooks unpack_hook failed");
+    }
+    if (res.obj == Py_None) return nullptr;
+    if (!PyObject_TypeCheck(res.obj, &PyjtVarHolder.ht_type)) {
+        PyErr_Format(PyExc_TypeError,
+                     "unpack_hook expected to return a Tensor, got %s",
+                     Py_TYPE(res.obj)->tp_name);
+        throw std::runtime_error("saved_tensors_hooks unpack_hook type error");
+    }
+    VarHolder* vh = GET_RAW_PTR(VarHolder, res.obj);
+    Var* unpacked = vh->var;
+    keep_py.push_back(move(res));
+    return unpacked;
+}
+
+inline bool is_matmul_op(Op* op) {
+    const string ex = op->name_ex();
+    return ex == "blas_matmul" || ex == "cublas_matmul" || ex == "matmul"
+        || ex == "bmm" || ex == "blas_batched_matmul" || ex == "cublas_batched_matmul";
+}
+
+struct UnpackSavedOpGuard {
+    Op* op = nullptr;
+    Var* orig_bx = nullptr;
+    Var* orig_by = nullptr;
+    Var* orig_ux = nullptr;
+    Var* orig_uy = nullptr;
+    Var* orig_rx = nullptr;
+    Var* orig_ry = nullptr;
+    vector<pair<size_t, Node*>> orig_input_nodes;
+    vector<ScopedPyObj> keep_py;
+    int kind = 0;
+
+    void apply(Op* target_op, Var*& out_ref, int x_index) {
+        if (!target_op || !g_saved_unpack_runner) return;
+        op = target_op;
+        if (op->is_op(op_ids::binary())) {
+            auto* bop = static_cast<BinaryOp*>(op);
+            orig_bx = bop->x;
+            orig_by = bop->y;
+            kind = 1;
+            if (bop->ns == ns_multiply) {
+                if (x_index == 0) {
+                    if (Var* u1 = call_unpack_slot(op->id, "i", 1, keep_py)) bop->y = u1;
+                } else if (x_index == 1) {
+                    if (Var* u0 = call_unpack_slot(op->id, "i", 0, keep_py)) bop->x = u0;
+                }
+            } else if (bop->ns == ns_divide) {
+                if (x_index == 0) {
+                    if (Var* u1 = call_unpack_slot(op->id, "i", 1, keep_py)) bop->y = u1;
+                } else if (x_index == 1) {
+                    if (Var* u0 = call_unpack_slot(op->id, "i", 0, keep_py)) bop->x = u0;
+                    if (Var* u1 = call_unpack_slot(op->id, "i", 1, keep_py)) bop->y = u1;
+                }
+            } else {
+                if (Var* u0 = call_unpack_slot(op->id, "i", 0, keep_py)) bop->x = u0;
+                if (Var* u1 = call_unpack_slot(op->id, "i", 1, keep_py)) bop->y = u1;
+            }
+            return;
+        }
+        if (op->is_op(op_ids::unary())) {
+            auto* uop = static_cast<UnaryOp*>(op);
+            orig_ux = uop->x;
+            orig_uy = uop->y;
+            kind = 2;
+            if (Var* u0 = call_unpack_slot(op->id, "i", 0, keep_py)) uop->x = u0;
+            if (Var* uo = call_unpack_slot(op->id, "o", 0, keep_py)) {
+                uop->y = uo;
+                out_ref = uo;
+            }
+            return;
+        }
+        if (op->is_op(op_ids::reduce())) {
+            auto* rop = static_cast<ReduceOp*>(op);
+            orig_rx = rop->x;
+            orig_ry = rop->y;
+            kind = 3;
+            if (Var* u0 = call_unpack_slot(op->id, "i", 0, keep_py)) rop->x = u0;
+            if (Var* uo = call_unpack_slot(op->id, "o", 0, keep_py)) {
+                rop->y = uo;
+                out_ref = uo;
+            }
+            return;
+        }
+        kind = 4;
+        if (is_matmul_op(op) && op->_inputs.size() >= 2) {
+            int other_slot = (x_index == 0) ? 1 : 0;
+            if (Var* u = call_unpack_slot(op->id, "i", other_slot, keep_py)) {
+                auto it = op->_inputs.begin();
+                if (other_slot == 1) ++it;
+                orig_input_nodes.push_back({static_cast<size_t>(other_slot), it->node});
+                it->node = u;
+            }
+            return;
+        }
+        size_t idx = 0;
+        for (auto it = op->_inputs.begin(); it != op->_inputs.end(); ++it, ++idx) {
+            if (it->is_control()) continue;
+            if (Var* u = call_unpack_slot(op->id, "i", static_cast<int>(idx), keep_py)) {
+                orig_input_nodes.push_back({idx, it->node});
+                it->node = u;
+            }
+        }
+    }
+
+    ~UnpackSavedOpGuard() {
+        if (!op) return;
+        if (kind == 1) {
+            auto* bop = static_cast<BinaryOp*>(op);
+            bop->x = orig_bx;
+            bop->y = orig_by;
+        } else if (kind == 2) {
+            auto* uop = static_cast<UnaryOp*>(op);
+            uop->x = orig_ux;
+            uop->y = orig_uy;
+        } else if (kind == 3) {
+            auto* rop = static_cast<ReduceOp*>(op);
+            rop->x = orig_rx;
+            rop->y = orig_ry;
+        } else if (kind == 4 && !orig_input_nodes.empty()) {
+            for (const auto& entry : orig_input_nodes) {
+                auto it = op->_inputs.begin();
+                for (size_t s = 0; s < entry.first && it != op->_inputs.end(); ++s) ++it;
+                if (it != op->_inputs.end()) it->node = entry.second;
+            }
+        }
+    }
+};
+
+Op* resolve_effective_grad_op(Var* v, int* out_nr_ptr = nullptr) {
+    if (out_nr_ptr) *out_nr_ptr = 0;
+    Op* op = backward_grad_fn(v);
+    if (!op) return nullptr;
+    if (dynamic_cast<TapeOp*>(op) != nullptr) {
+        for (const auto& e : op->_inputs) {
+            if (e.is_control()) continue;
+            Var* bridge = e.node->var();
+            Op* bop = bridge ? bridge->input() : nullptr;
+            if (bop && bop->flag(OpFlags::_grads) && dynamic_cast<Tapes*>(bop) != nullptr) {
+                if (out_nr_ptr) {
+                    int oi = 0;
+                    for (Var* o : bop->outputs()) {
+                        if (o == bridge) {
+                            *out_nr_ptr = oi;
+                            break;
+                        }
+                        ++oi;
+                    }
+                }
+                return bop;
+            }
+        }
+    }
+    if (out_nr_ptr) {
+        int oi = 0;
+        for (Var* o : op->outputs()) {
+            if (o == v) {
+                *out_nr_ptr = oi;
+                break;
+            }
+            ++oi;
+        }
+    }
+    return op;
+}
+
+string effective_grad_op_raw_name(Op* op) {
+    if (auto* tapes = dynamic_cast<Tapes*>(op)) {
+        void* raw_cb = tapes->callback.python_callable;
+        if (raw_cb) {
+            PyObject* py_cb = reinterpret_cast<PyObject*>(raw_cb);
+            if (PyMethod_Check(py_cb)) {
+                PyObject* self_obj = PyMethod_GET_SELF(py_cb);
+                if (self_obj) {
+                    return string("fn:") + Py_TYPE(self_obj)->tp_name;
+                }
+            }
+        }
+        return string("tapes");
+    }
+    if (op->is_op(op_ids::binary())) {
+        auto* bop = static_cast<BinaryOp*>(op);
+        if (bop->ns == ns_pow && bop->x && bop->y
+                && !is_python_number_var(bop->x)
+                && !is_python_number_var(bop->y)) {
+            return string("binary.pow_tensor");
+        }
+    }
+    return op->name_ex();
+}
+
+bool op_has_registered_node_hook(int64 op_id) {
+    if (!g_node_has_hook_fn) return false;
+    ScopedPyObj py_id(PyLong_FromLongLong(static_cast<long long>(op_id)));
+    ScopedPyObj res(PyObject_CallOneArg(g_node_has_hook_fn, py_id.obj));
+    if (!res.obj) {
+        throw std::runtime_error("node hook query failed");
+    }
+    return res.obj == Py_True;
+}
+
+PyObject* wrap_grad_var_tuple(Var* const* vars, int count) {
+    ScopedPyObj tup(PyTuple_New(count));
+    if (!tup.obj) throw std::runtime_error("PyTuple_New failed");
+    for (int i = 0; i < count; ++i) {
+        if (vars[i]) {
+            PyObject* item = to_py_object<VarHolder*>(new VarHolder(vars[i]));
+            if (!item) throw std::runtime_error("wrap VarHolder failed");
+            PyTuple_SET_ITEM(tup.obj, i, item);
+        } else {
+            Py_INCREF(Py_None);
+            PyTuple_SET_ITEM(tup.obj, i, Py_None);
+        }
+    }
+    return tup.release();
+}
+
+} // namespace
+
+bool maybe_pack_op_saved_tensors(Op* op) {
+    if (!op || !g_saved_pack_runner) return false;
+    bool any_packed = false;
+    if (op->is_op(op_ids::binary())) {
+        auto* bop = static_cast<BinaryOp*>(op);
+        if (bop->saves_input_for_backward(0) && bop->x && !is_python_number_var(bop->x))
+            any_packed |= call_pack_slot(op->id, "i", 0, bop->x);
+        if (bop->saves_input_for_backward(1) && bop->y && !is_python_number_var(bop->y))
+            any_packed |= call_pack_slot(op->id, "i", 1, bop->y);
+        return any_packed;
+    }
+    if (op->is_op(op_ids::unary())) {
+        auto* uop = static_cast<UnaryOp*>(op);
+        if (!var_needs_grad_edge(uop->x) || is_python_number_var(uop->x))
+            return false;
+        const bool no_in = uop->ns.get(NanoString::_no_need_back_in);
+        const bool no_out = uop->ns.get(NanoString::_no_need_back_out);
+        if (uop->ns == ns_cast || uop->ns.is_float() || uop->ns == ns_negative || uop->ns == ns_conj
+                || uop->ns == ns_imag || uop->ns == ns_as_imag)
+            return false;
+        if (!no_in && no_out) {
+            any_packed |= call_pack_slot(op->id, "i", 0, uop->x);
+        } else if (no_in && !no_out) {
+            any_packed |= call_pack_slot(op->id, "o", 0, uop->y);
+        } else if (!no_in && !no_out) {
+            if (uop->ns == ns_exp || uop->ns == ns_sqrt
+                    || uop->ns == ns_sigmoid || uop->ns == ns_tanh) {
+                any_packed |= call_pack_slot(op->id, "o", 0, uop->y);
+            } else {
+                any_packed |= call_pack_slot(op->id, "i", 0, uop->x);
+            }
+        }
+        return any_packed;
+    }
+    if (op->is_op(op_ids::reduce())) {
+        auto* rop = static_cast<ReduceOp*>(op);
+        if (!var_needs_grad_edge(rop->x)) return false;
+        if (rop->ns == ns_maximum || rop->ns == ns_minimum || rop->ns == ns_multiply) {
+            any_packed |= call_pack_slot(op->id, "i", 0, rop->x);
+            any_packed |= call_pack_slot(op->id, "o", 0, rop->y);
+        }
+        return any_packed;
+    }
+    if (is_matmul_op(op) && op->_inputs.size() >= 2) {
+        auto it = op->_inputs.begin();
+        Var* in0 = it->node->var();
+        ++it;
+        Var* in1 = it->node->var();
+        if (var_needs_grad_edge(in1) && in0 && !is_python_number_var(in0))
+            any_packed |= call_pack_slot(op->id, "i", 0, in0);
+        if (var_needs_grad_edge(in0) && in1 && !is_python_number_var(in1))
+            any_packed |= call_pack_slot(op->id, "i", 1, in1);
+        return any_packed;
+    }
+    int idx = 0;
+    for (const auto& e : op->_inputs) {
+        if (e.is_control()) {
+            ++idx;
+            continue;
+        }
+        Var* v = e.node->var();
+        if (v && !is_python_number_var(v) && op->saves_input_for_backward(idx)) {
+            any_packed |= call_pack_slot(op->id, "i", idx, v);
+        }
+        ++idx;
+    }
+    return any_packed;
+}
+
+void cleanup_op_autograd_hooks(int64 op_id) noexcept {
+    if (!Py_IsInitialized() || !g_saved_cleanup_runner) return;
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    PyObject *err_type = nullptr, *err_val = nullptr, *err_tb = nullptr;
+    PyErr_Fetch(&err_type, &err_val, &err_tb);
+    PyObject* py_id = PyLong_FromLongLong(static_cast<long long>(op_id));
+    if (py_id) {
+        PyObject* res = PyObject_CallOneArg(g_saved_cleanup_runner, py_id);
+        Py_XDECREF(res);
+        Py_DECREF(py_id);
+    }
+    PyErr_Clear();
+    PyErr_Restore(err_type, err_val, err_tb);
+    PyGILState_Release(gstate);
+}
+
+void set_saved_tensors_hook_callbacks(PyObject* pack_runner, PyObject* unpack_runner, PyObject* cleanup_runner) {
+    assign_py_callback(g_saved_pack_runner, pack_runner);
+    assign_py_callback(g_saved_unpack_runner, unpack_runner);
+    assign_py_callback(g_saved_cleanup_runner, cleanup_runner);
+}
+
+void set_saved_tensors_hooks_active(int delta) {
+    saved_tensors_hooks_active_count.fetch_add(delta, std::memory_order_relaxed);
+}
+
+void set_autograd_node_hook_callbacks(PyObject* prehook_runner, PyObject* posthook_runner, PyObject* has_hook_fn) {
+    assign_py_callback(g_node_prehook_runner, prehook_runner);
+    assign_py_callback(g_node_posthook_runner, posthook_runner);
+    assign_py_callback(g_node_has_hook_fn, has_hook_fn);
+}
+
+void set_autograd_node_hooks_active(int delta) {
+    autograd_node_hooks_active_count.fetch_add(delta, std::memory_order_relaxed);
 }
 
 AutogradPolicyState autograd_policy;
@@ -373,6 +828,10 @@ VarPtr make_grad(Op* op, Var* out, Var* dout, Var* x, int x_index, bool* read_sa
     Float32PrecisionScope precision_scope(op->float32_precision);
     LaunchOriginScope origin_scope(op->launch_origin);
     BackwardStorageReadScope storage_reads(op);
+    UnpackSavedOpGuard unpack_guard;
+    if (PREDICT_BRANCH_NOT_TAKEN((op->init_tracking_flags & kOpPackedSavedFlag) != 0)) {
+        unpack_guard.apply(op, out, x_index);
+    }
     auto dx = op->grad(out, dout, x, x_index);
     if (dx) check_backward_storage_read(dx.ptr);
     if (read_saved_var && storage_reads.read_saved_var)
@@ -446,12 +905,80 @@ Op* backward_grad_fn(Var* v) {
     return nullptr;
 }
 
+namespace {
+PyObject* build_grad_op_info(Op* op, std::unordered_map<Op*, PyObject*>& memo) {
+    auto it = memo.find(op);
+    if (it != memo.end()) {
+        Py_INCREF(it->second);
+        return it->second;
+    }
+    string raw_name = effective_grad_op_raw_name(op);
+    vector<ScopedPyObj> edges;
+    edges.reserve(op->_inputs.size());
+    for (const auto& e : op->_inputs) {
+        if (e.is_control()) continue;
+        Var* in = e.node->var();
+        if (!in || is_python_number_var(in)) continue;
+        const bool edge_disabled = !requires_grad(in)
+            || (is_requires_grad_disabled_edge(in, op) && !lookup_unrecorded_view_edge(in, op));
+        if (edge_disabled) {
+            Py_INCREF(Py_None);
+            edges.emplace_back(Py_None);
+            continue;
+        }
+        int child_out_nr = 0;
+        Op* child_op = resolve_effective_grad_op(in, &child_out_nr);
+        if (child_op) {
+            ScopedPyObj child_info(build_grad_op_info(child_op, memo));
+            if (!child_info.obj) return nullptr;
+            ScopedPyObj entry(Py_BuildValue("(sOi)", "op", child_info.obj, child_out_nr));
+            if (!entry.obj) return nullptr;
+            edges.push_back(move(entry));
+        } else {
+            ScopedPyObj py_leaf(find_or_wrap_python_tensor(in));
+            if (!py_leaf.obj) return nullptr;
+            ScopedPyObj entry(Py_BuildValue("(sOL)", "leaf", py_leaf.obj, static_cast<long long>(in->id)));
+            if (!entry.obj) return nullptr;
+            edges.push_back(move(entry));
+        }
+    }
+    ScopedPyObj edges_tup(PyTuple_New(static_cast<Py_ssize_t>(edges.size())));
+    if (!edges_tup.obj) return nullptr;
+    for (size_t i = 0; i < edges.size(); ++i) {
+        PyTuple_SET_ITEM(edges_tup.obj, static_cast<Py_ssize_t>(i), edges[i].release());
+    }
+    ScopedPyObj info(Py_BuildValue("(LsO)", static_cast<long long>(op->id), raw_name.c_str(), edges_tup.obj));
+    if (!info.obj) return nullptr;
+    memo[op] = info.obj;
+    return info.release();
+}
+} // namespace
+
+PyObject* grad_fn_info(VarHolder* vh) {
+    if (!vh || !vh->var) {
+        Py_RETURN_NONE;
+    }
+    vh->observe_alias_history();
+    int out_nr = 0;
+    Op* op = resolve_effective_grad_op(vh->var, &out_nr);
+    if (!op) {
+        if (jittor::is_backward_leaf(vh->var)) {
+            Py_RETURN_NONE;
+        }
+        int64 released_id = -2 - static_cast<int64>(vh->var->id);
+        ScopedPyObj empty_tup(PyTuple_New(0));
+        return Py_BuildValue("(LsO)", static_cast<long long>(released_id), "ReleasedBackward0", empty_tup.obj);
+    }
+    std::unordered_map<Op*, PyObject*> memo;
+    return build_grad_op_info(op, memo);
+}
+
 inline static void assign_attrs(Var* a, Var* b) {
     if (b->flag(VarFlags::_stop_fuse))
         a->set_flag(VarFlags::_stop_fuse);
 }
 
-static void apply_tensor_hook(Var* var, VarPtr& gradient) {
+void apply_tensor_hook(Var* var, VarPtr& gradient) {
     // Keep the callback alive if its Python hook removes itself or rebinds
     // the parameter while running. A missing gradient never fires a hook.
     auto callback = var->grad_hook;
@@ -1402,6 +1929,124 @@ vector<VarPtr> grad(
     // Snapshot one var's outgoing structure immediately before consuming it.
     // Grad construction may append new consumers to this same list, or add
     // outputs to an upstream op that has not been visited yet.
+    std::unordered_map<Op*, std::vector<VarPtr>> hooked_op_dins;
+    auto run_hooked_ordinary_op = [&](const auto& snapshot, bool& has_hook_out) -> VarPtr {
+        Op* op = snapshot.op;
+        has_hook_out = false;
+        if (PREDICT_BRANCH_NOT_TAKEN(autograd_node_hooks_active_count.load(std::memory_order_relaxed) != 0)) {
+            auto cached = hooked_op_dins.find(op);
+            if (cached != hooked_op_dins.end()) {
+                has_hook_out = true;
+                int slot = snapshot.input_index;
+                if (slot >= 0 && static_cast<size_t>(slot) < cached->second.size())
+                    return cached->second[slot];
+                return nullptr;
+            }
+            if (op_has_registered_node_hook(op->id)) {
+                has_hook_out = true;
+                int n_o = static_cast<int>(snapshot.out_size);
+                vector<VarPtr> owned_douts(n_o);
+                vector<Var*> eff_douts(n_o, nullptr);
+                bool any_dout = false;
+                for (int oi = 0; oi < n_o; ++oi) {
+                    int oid = snapshot_outputs[snapshot.out_begin + oi].second;
+                    if (oid >= 0 && grads[oid]) {
+                        eff_douts[oi] = grads[oid].ptr;
+                        any_dout = true;
+                    }
+                }
+                int n_i = static_cast<int>(op->_inputs.size());
+                vector<VarPtr> all_dins(n_i);
+                if (!any_dout) {
+                    hooked_op_dins.emplace(op, move(all_dins));
+                    return nullptr;
+                }
+                ScopedPyObj py_go(wrap_grad_var_tuple(eff_douts.data(), n_o));
+                if (g_node_prehook_runner) {
+                    ScopedPyObj py_id(PyLong_FromLongLong(static_cast<long long>(op->id)));
+                    ScopedPyObj pre_res(PyObject_CallFunctionObjArgs(
+                        g_node_prehook_runner, py_id.obj, py_go.obj, nullptr));
+                    if (!pre_res.obj) throw std::runtime_error("node prehook failed");
+                    if (pre_res.obj != Py_None) {
+                        require_hook_contract(PyTuple_Check(pre_res.obj) && PyTuple_GET_SIZE(pre_res.obj) == n_o, "node prehook must return a tuple matching grad_outputs length");
+                        for (int oi = 0; oi < n_o; ++oi) {
+                            PyObject* item = PyTuple_GET_ITEM(pre_res.obj, oi);
+                            if (item == Py_None) {
+                                eff_douts[oi] = nullptr;
+                            } else {
+                                require_hook_contract(PyObject_TypeCheck(item, &PyjtVarHolder.ht_type), "node prehook grad_output must be Tensor or None");
+                                Var* rep = GET_RAW_PTR(VarHolder, item)->var;
+                                owned_douts[oi] = rep;
+                                eff_douts[oi] = rep;
+                            }
+                        }
+                        py_go.reset(wrap_grad_var_tuple(eff_douts.data(), n_o));
+                    }
+                }
+                vector<int> exposed_slots;
+                vector<Var*> exposed_ptrs;
+                int in_idx = 0;
+                for (auto it = op->_inputs.begin(); it != op->_inputs.end(); ++it, ++in_idx) {
+                    if (it->is_control()) continue;
+                    Var* in_var = it->node->var();
+                    if (!in_var || is_python_number_var(in_var)) continue;
+                    const bool disabled = !requires_grad(in_var)
+                        || (is_requires_grad_disabled_edge(in_var, op)
+                            && !lookup_unrecorded_view_edge(in_var, op));
+                    VarPtr acc_din;
+                    if (!disabled) {
+                        for (int oi = 0; oi < n_o; ++oi) {
+                            if (!eff_douts[oi]) continue;
+                            Var* out_var = snapshot_outputs[snapshot.out_begin + oi].first;
+                            bool read_saved = false;
+                            VarPtr piece = make_grad(op, out_var, eff_douts[oi], in_var, in_idx, &read_saved);
+                            if (read_saved) saved_state_ops.push_back(op);
+                            piece = normalize_recorded_gradient(in_var, move(piece));
+                            if (piece) {
+                                if (acc_din) {
+                                    acc_din = make_binary(acc_din, piece, ns_add);
+                                    assign_attrs(acc_din.ptr, in_var);
+                                } else {
+                                    acc_din = move(piece);
+                                }
+                            }
+                        }
+                    }
+                    all_dins[in_idx] = move(acc_din);
+                    exposed_slots.push_back(in_idx);
+                    exposed_ptrs.push_back(all_dins[in_idx].ptr);
+                }
+                if (g_node_posthook_runner) {
+                    ScopedPyObj py_gi(wrap_grad_var_tuple(
+                        exposed_ptrs.data(), static_cast<int>(exposed_ptrs.size())));
+                    ScopedPyObj py_id(PyLong_FromLongLong(static_cast<long long>(op->id)));
+                    ScopedPyObj post_res(PyObject_CallFunctionObjArgs(
+                        g_node_posthook_runner, py_id.obj, py_gi.obj, py_go.obj, nullptr));
+                    if (!post_res.obj) throw std::runtime_error("node hook failed");
+                    if (post_res.obj != Py_None) {
+                        require_hook_contract(PyTuple_Check(post_res.obj) && PyTuple_GET_SIZE(post_res.obj) == static_cast<Py_ssize_t>(exposed_slots.size()), "node hook must return a tuple matching grad_inputs length");
+                        for (size_t k_idx = 0; k_idx < exposed_slots.size(); ++k_idx) {
+                            PyObject* item = PyTuple_GET_ITEM(post_res.obj, static_cast<Py_ssize_t>(k_idx));
+                            int target_slot = exposed_slots[k_idx];
+                            if (item == Py_None) {
+                                all_dins[target_slot] = nullptr;
+                            } else {
+                                require_hook_contract(PyObject_TypeCheck(item, &PyjtVarHolder.ht_type), "node hook grad_input must be Tensor or None");
+                                all_dins[target_slot] = GET_RAW_PTR(VarHolder, item)->var;
+                            }
+                        }
+                    }
+                }
+                int slot = snapshot.input_index;
+                VarPtr ret = (slot >= 0 && static_cast<size_t>(slot) < all_dins.size())
+                    ? all_dins[slot] : VarPtr(nullptr);
+                hooked_op_dins.emplace(op, move(all_dins));
+                return ret;
+            }
+        }
+        return nullptr;
+    };
+
     for (int i=1; i<gvars.size(); i++) {
         Var* var = gvars[i];
         outgoing.clear();
@@ -1450,7 +2095,7 @@ vector<VarPtr> grad(
             }
             batched[idx] = 1;
         };
-        if (batch_slice_grads > 0 && (int)outgoing.size() >= batch_slice_grads
+        if (!PREDICT_BRANCH_NOT_TAKEN(autograd_node_hooks_active_count.load(std::memory_order_relaxed) != 0) && batch_slice_grads > 0 && (int)outgoing.size() >= batch_slice_grads
                 && !var->recorded_gradient_shape
                 && var->dtype() != ns_bool) {
             vector<int64> offsets;
@@ -1821,6 +2466,34 @@ vector<VarPtr> grad(
                         douts[oi] = nullptr;
                 }
                 if (!has_any_dout) continue;
+                const bool tapes_has_hook = PREDICT_BRANCH_NOT_TAKEN(
+                    autograd_node_hooks_active_count.load(std::memory_order_relaxed) != 0)
+                    && op_has_registered_node_hook(op->id);
+                vector<VarPtr> owned_pre_douts;
+                ScopedPyObj py_tapes_go;
+                if (PREDICT_BRANCH_NOT_TAKEN(tapes_has_hook)) {
+                    py_tapes_go.reset(wrap_grad_var_tuple(douts, n_o));
+                    if (g_node_prehook_runner) {
+                        ScopedPyObj py_id(PyLong_FromLongLong(static_cast<long long>(op->id)));
+                        ScopedPyObj pre_res(PyObject_CallFunctionObjArgs(
+                            g_node_prehook_runner, py_id.obj, py_tapes_go.obj, nullptr));
+                        if (!pre_res.obj) throw std::runtime_error("node prehook failed");
+                        if (pre_res.obj != Py_None) {
+                            require_hook_contract(PyTuple_Check(pre_res.obj) && PyTuple_GET_SIZE(pre_res.obj) == n_o, "node prehook must return a tuple matching grad_outputs length");
+                            owned_pre_douts.resize(n_o);
+                            for (int oi = 0; oi < n_o; ++oi) {
+                                PyObject* item = PyTuple_GET_ITEM(pre_res.obj, oi);
+                                if (item == Py_None) douts[oi] = nullptr;
+                                else {
+                                    require_hook_contract(PyObject_TypeCheck(item, &PyjtVarHolder.ht_type), "node prehook grad_output must be Tensor or None");
+                                    owned_pre_douts[oi] = GET_RAW_PTR(VarHolder, item)->var;
+                                    douts[oi] = owned_pre_douts[oi].ptr;
+                                }
+                            }
+                            py_tapes_go.reset(wrap_grad_var_tuple(douts, n_o));
+                        }
+                    }
+                }
                 TraceGradGuard trace_guard(op);
                 {
                     AmpGradGuard agg(op);
@@ -1832,6 +2505,26 @@ vector<VarPtr> grad(
                         if (dins[j]) check_backward_storage_read(dins[j].ptr);
                     if (storage_reads.read_saved_var)
                         saved_state_ops.push_back(op);
+                }
+                if (PREDICT_BRANCH_NOT_TAKEN(tapes_has_hook) && g_node_posthook_runner) {
+                    vector<Var*> raw_din_ptrs(n_i);
+                    for (int j = 0; j < n_i; ++j) raw_din_ptrs[j] = dins[j].ptr;
+                    ScopedPyObj py_gi(wrap_grad_var_tuple(raw_din_ptrs.data(), n_i));
+                    ScopedPyObj py_id(PyLong_FromLongLong(static_cast<long long>(op->id)));
+                    ScopedPyObj post_res(PyObject_CallFunctionObjArgs(
+                        g_node_posthook_runner, py_id.obj, py_gi.obj, py_tapes_go.obj, nullptr));
+                    if (!post_res.obj) throw std::runtime_error("node hook failed");
+                    if (post_res.obj != Py_None) {
+                        require_hook_contract(PyTuple_Check(post_res.obj) && PyTuple_GET_SIZE(post_res.obj) == n_i, "node hook must return a tuple matching grad_inputs length");
+                        for (int j = 0; j < n_i; ++j) {
+                            PyObject* item = PyTuple_GET_ITEM(post_res.obj, j);
+                            if (item == Py_None) dins[j] = nullptr;
+                            else {
+                                require_hook_contract(PyObject_TypeCheck(item, &PyjtVarHolder.ht_type), "node hook grad_input must be Tensor or None");
+                                dins[j] = GET_RAW_PTR(VarHolder, item)->var;
+                            }
+                        }
+                    }
                 }
                 for (int i=0; i<n_i; i++) {
                     int id = snapshot_input_grad_ids[snapshot.in_begin + i];
@@ -1865,6 +2558,19 @@ vector<VarPtr> grad(
                     }
                 }
             } else {
+                bool handled_by_node_hook = false;
+                VarPtr hooked_dvar = run_hooked_ordinary_op(snapshot, handled_by_node_hook);
+                if (PREDICT_BRANCH_NOT_TAKEN(handled_by_node_hook)) {
+                    if (hooked_dvar) {
+                        if (grad) {
+                            grad = make_binary(grad, hooked_dvar, ns_add);
+                            assign_attrs(grad.ptr, var);
+                        } else {
+                            grad = move(hooked_dvar);
+                        }
+                    }
+                    continue;
+                }
                 for (size_t oi = 0; oi < snapshot.out_size; ++oi) {
                     const auto& output = snapshot_outputs[snapshot.out_begin + oi];
                     Var* out = output.first;

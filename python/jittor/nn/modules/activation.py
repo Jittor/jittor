@@ -35,13 +35,15 @@ class ELU(jt.Module):
 
 
 class PReLU(jt.Module):
-    def __init__(self, num_parameters=1, init_=0.25):
+    def __init__(self, num_parameters=1, init_=0.25, device=None, dtype=None):
+        from jittor._core.dtypes import dtype_name as _jittor_dtype_name
         self.num_parameters = num_parameters
+        init_dtype = _jittor_dtype_name(dtype) if dtype is not None else "float32"
         # `contiguous()` because `init.constant` hands back a storage-less
         # broadcast, which a parameter read on every forward has to
         # materialise again each time. Same reason as
         # `nn.modules.normalization._constant_parameter`.
-        self.weight = jt.init.constant((num_parameters,), "float32", init_).contiguous()
+        self.weight = jt.init.constant((num_parameters,), init_dtype, init_).contiguous()
 
     def execute(self, x):
         return jt.nn.prelu(x, self.weight)

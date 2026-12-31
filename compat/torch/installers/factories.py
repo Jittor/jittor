@@ -2323,12 +2323,12 @@ def _linspace_adapter(original, *args, dtype=None, **kwargs):
                   args[1] if len(args) > 1 else kwargs.get("end"))
         scalar_bounds = all(isinstance(value, (int, float, np.integer, np.floating))
                             for value in bounds)
-        if (resolved_dtype == "float32" and scalar_bounds
-                and _placement_request(
-                    jt,
-                    kwargs.get("device") if kwargs.get("device") is not None
-                    else getattr(kwargs.get("out"), "device", None),
-                )[0] == 0):
+        _lin_req = _placement_request(
+            jt,
+            kwargs.get("device") if kwargs.get("device") is not None
+            else getattr(kwargs.get("out"), "device", None),
+        ) if resolved_dtype == "float32" and scalar_bounds else None
+        if _lin_req is not None and _lin_req[0] == 0:
             original = _functools.partial(_ctor, "linspace", _linspace_cpu_float32, True)
     if dtype is not None:
         # The constructor casts before detaching/registering the fresh leaf.

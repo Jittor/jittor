@@ -25,6 +25,7 @@ from .method_api import (
     _api_bitwise_right_shift_,
     _api_cumsum_,
     _api_div,
+    _api_pow_,
     _api_clamp_min,
     _api_clamp_max,
     _api_clamp_min_,
@@ -38,6 +39,8 @@ from .method_api import (
     _api_bernoulli,
     _api_bernoulli_out,
     _api_to_dense,
+    _api_to_sparse,
+    _api_to_sparse_csr,
     _api_is_inference,
     _api_array_wrap,
     _api_reversed,
@@ -58,7 +61,18 @@ from .method_api import (
     _api_is_signed,
     _api_storage,
     _api_untyped_storage,
+    _api_storage_type,
+    _api_resize_as_,
     _api_data_ptr,
+    _api_format,
+    _api_int,
+    _api_float,
+    _api_complex,
+    _api_copy,
+    _api_deepcopy,
+    _api_dlpack,
+    _api_dlpack_device,
+    _internal_host_numpy,
     _api_share_memory,
     _api_is_shared,
     _api_is_contiguous,
@@ -294,6 +308,30 @@ def _install_chunk_adapter(Var, jt):
         return list(parts) if type(parts) is tuple else parts
 
     Var.chunk = chunk
+
+
+def _install_split_adapter(Var, jt):
+    """Route Tensor.split through the native shared-storage split dispatcher."""
+    native = jt.Var.split
+    if Var is jt.Var or Var.split is not native:
+        return
+    make_split = getattr(jt.core, "_make_fast_split", None)
+    dispatch = make_split(native, Var, None) if make_split is not None else native
+
+    def split(self, split_size_or_sections=None, dim=0, **kwargs):
+        if "split_size" in kwargs:
+            if split_size_or_sections is not None:
+                raise TypeError("split() got multiple values for argument 'split_size'")
+            split_size_or_sections = kwargs.pop("split_size")
+        if kwargs:
+            raise TypeError(f"split() got unexpected keyword arguments: {', '.join(sorted(kwargs))}")
+        if split_size_or_sections is None:
+            raise TypeError("split() missing required argument: 'split_size'")
+        if type(self) is not Var or self.placement_backend not in (0, 1):
+            return native(self, split_size_or_sections, dim)
+        return dispatch(self, split_size_or_sections, dim)
+
+    Var.split = split
 
 
 def _expand_one_element_spec(self, shape):
@@ -549,6 +587,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     _bind_native_fast_paths(_owner.jt)
     _NativeVar = _owner.jt.Var
     _install_chunk_adapter(Var, _owner.jt)
+    _install_split_adapter(Var, _owner.jt)
     _install_expand_shape_adapter(Var, _owner.jt)
     _install_expand_as_grad_adapter(Var, _owner.jt)
     register_api_bindings(Var, 'torch.Tensor', ('chunk',), Fidelity.APPROXIMATE,
@@ -622,6 +661,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     Var.mul_ = _api_mul
     Var.multiply_ = _api_mul
     Var.div_ = _api_div
+    Var.pow_ = _api_pow_
     # Native augmented assignment preserves a formerly frozen destination's
     # stop-grad policy. Torch instead connects it to a differentiable RHS,
     # just as add_/sub_/mul_/div_ already do through the shared _ip owner.
@@ -633,6 +673,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     Var.__isub__ = _api_sub
     Var.__imul__ = _api_mul
     Var.__itruediv__ = _api_div
+    Var.__ipow__ = _api_pow_
     # in-place unary math ops (recurrent_gemma uses x.log_(); common torch idioms)
     for name, implementation in _UNARY_INPLACE_APIS.items():
         if name in ("abs_", "erf_", "reciprocal_", "rsqrt_", "hardsigmoid_", "hardswish_", "log2_", "sqrt_", "sigmoid_") or not hasattr(Var, name):
@@ -694,6 +735,13 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     Var.bernoulli_ = _api_bernoulli
     Var.bernoulli = _api_bernoulli_out
     Var.to_dense = _api_to_dense
+    Var.to_sparse = _api_to_sparse
+    Var.to_sparse_coo = _api_to_sparse
+    Var.to_sparse_csr = _api_to_sparse_csr
+    register_api_bindings(
+        Var, "torch.Tensor", ("to_sparse", "to_sparse_coo", "to_sparse_csr"),
+        Fidelity.APPROXIMATE, "Convert strided tensors to sparse COO/CSR wrappers.",
+    )
     Var.is_inference = _api_is_inference
     Var.__array_wrap__ = _api_array_wrap
     Var.__reversed__ = _api_reversed
@@ -734,10 +782,14 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     # .data_ptr() / .untyped_storage().nbytes() to detect shared/tied weights.
     # Expose the native allocation address so detached aliases and offset
     # views retain their shared storage identity.
-    if not hasattr(Var, "storage"):
-        Var.storage = _api_storage
-    if not hasattr(Var, "untyped_storage"):
-        Var.untyped_storage = _api_untyped_storage
+    Var.storage = _api_storage
+    Var.untyped_storage = _api_untyped_storage
+    Var.storage_type = _api_storage_type
+    Var.resize_as_ = _api_resize_as_
+    register_api_bindings(
+        Var, "torch.Tensor", ("storage_type", "resize_as_"),
+        Fidelity.APPROXIMATE, "Typed storage class query and template-shaped in-place resize.",
+    )
     Var.record_stream = _record_stream
     register_fidelity(
         "torch.Tensor.record_stream", _record_stream, Fidelity.APPROXIMATE,
@@ -792,12 +844,23 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     # so the stock reduce recurses forever (pickle re-reduces the Var arg). Make
     # Vars picklable by serializing through numpy + dtype (needed for Ray to
     # ship token tensors to reward actors, torch.multiprocessing, etc.).
+    Var._jt_host_numpy = _internal_host_numpy
     if not getattr(Var, "_reduce_wrapped", False):
         if Var is not _NativeVar:
-            from ...frontend import deepcopy_tensor, reduce_tensor
-            Var.__reduce__ = reduce_tensor
+            from .printing import format_torch_tensor
+            Var.__reduce__ = lambda self: _api_reduce_ex(self, 2)
             Var.__reduce_ex__ = _api_reduce_ex
-            Var.__deepcopy__ = deepcopy_tensor
+            Var.__repr__ = format_torch_tensor
+            Var.__str__ = format_torch_tensor
+            Var.__format__ = _api_format
+            Var.__int__ = _api_int
+            Var.__float__ = _api_float
+            Var.__complex__ = _api_complex
+            Var.__array_priority__ = 1000
+            Var.__copy__ = _api_copy
+            Var.__deepcopy__ = _api_deepcopy
+            Var.__dlpack__ = _api_dlpack
+            Var.__dlpack_device__ = _api_dlpack_device
         else:
             Var.__reduce__ = _api_reduce
         Var._reduce_wrapped = True
@@ -837,8 +900,9 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
 
     Var.backward = _backward
 
-    Var.grad = property(_grad_get, _grad_set)
-    Var._grad = Var.grad
+    from .subclass_support import _NamedTensorProperty
+    Var.grad = _NamedTensorProperty(_grad_get, _grad_set, name="grad")
+    Var._grad = _NamedTensorProperty(_grad_get, _grad_set, name="_grad")
 
     # The core query is the source of truth for torch's backward-graph view.
     # Keep the compatibility spelling on Var so it follows the graph instead

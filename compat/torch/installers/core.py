@@ -402,29 +402,339 @@ _PROMO_ROWS = {
 _PROMO_IDX = {n: i for i, n in enumerate(_PROMO_ORDER)}
 
 
+_STORAGE_ITEMSIZE = {
+    "bool": 1, "uint8": 1, "int8": 1,
+    "int16": 2, "uint16": 2, "float16": 2, "bfloat16": 2,
+    "int32": 4, "uint32": 4, "float32": 4,
+    "int64": 8, "uint64": 8, "float64": 8, "complex64": 8,
+    "complex128": 16,
+}
+
+
+def _storage_root_var(v):
+    cur = v
+    seen = set()
+    while isinstance(cur, jt.Var) and id(cur) not in seen:
+        seen.add(id(cur))
+        phys_fn = getattr(cur, "_storage_view_is_physical", None)
+        if callable(phys_fn) and not bool(phys_fn()):
+            break
+        base_fn = getattr(cur, "_storage_view_base_object", None) or getattr(cur, "_view_base_object", None)
+        base = base_fn() if callable(base_fn) else None
+        if base is None or base is cur:
+            break
+        cur = base
+    return cur
+
+
+def _storage_flat_var(v):
+    cur = _storage_root_var(v)
+    flat_fn = getattr(cur, "_storage_flat_view", None)
+    if callable(flat_fn):
+        from ..frontend import tensor_frontend
+        with tensor_frontend(type(cur), like=cur):
+            return flat_fn()
+    return cur
+
+
 class UntypedStorage:
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, _var=None, device=None, **kwargs):
         self.args = args
         self.kwargs = kwargs
+        ctx = _misc_context()
+        target = ctx.target_namespace
+        if _var is not None:
+            self._var = _var
+        elif len(args) == 0:
+            self._var = target.empty((0,), dtype=target.uint8, device=device or "cpu")
+        elif len(args) == 1 and isinstance(args[0], int) and not isinstance(args[0], bool):
+            self._var = target.zeros((int(args[0]),), dtype=target.uint8, device=device or "cpu")
+        elif len(args) == 1:
+            seq = list(args[0])
+            self._var = target.tensor(seq, dtype=target.uint8, device=device or "cpu")
+        else:
+            self._var = target.empty((0,), dtype=target.uint8, device=device or "cpu")
+
+    def _root_var(self):
+        return _storage_root_var(self._var)
+
+    def _flat_var(self):
+        return _storage_flat_var(self._var)
+
+    def _byte_view(self):
+        ctx = _misc_context()
+        target = ctx.target_namespace
+        nb = self.nbytes()
+        if nb == 0:
+            return target.empty((0,), dtype=target.uint8, device=self.device)
+        flat = self._flat_var()
+        dt_name = _dtype_to_str(flat.dtype)
+        if dt_name == "uint8" and int(flat.numel()) == nb:
+            return flat
+        from ..frontend import tensor_frontend
+        with tensor_frontend(target.Tensor, like=flat):
+            return jt.reinterpret_view(flat, (nb,), "uint8")
+
+    def nbytes(self):
+        if getattr(self._var, "_is_meta", False):
+            return 0
+        return int(self._var._physical_storage_nbytes())
+
+    def size(self):
+        return self.nbytes()
+
+    def __len__(self):
+        return self.nbytes()
+
+    def element_size(self):
+        return 1
+
+    def data_ptr(self):
+        if getattr(self._var, "_is_meta", False) or self.nbytes() == 0:
+            return 0
+        jt.graph_replay_barrier("UntypedStorage.data_ptr exposes storage to an external consumer")
+        root = self._root_var()
+        dsize = _STORAGE_ITEMSIZE.get(_dtype_to_str(root.dtype), 4)
+        return int(root._storage_address) - int(root._storage_offset()) * dsize
+
+    @property
+    def device(self):
+        return self._var.device
+
+    def untyped(self):
+        return self
 
     def _typed_storage(self):
         return TypedStorage(wrap_storage=self)
 
+    def tolist(self):
+        bv = self._byte_view()
+        if int(bv.numel()) == 0:
+            return []
+        return [int(x) for x in bv._jt_host_numpy().reshape(-1).tolist()]
+
+    def __getitem__(self, idx):
+        bv = self._byte_view()
+        res = bv[idx]
+        if isinstance(idx, int) and not isinstance(idx, bool):
+            return int(res.item())
+        return UntypedStorage(_var=res.clone())
+
+    def __setitem__(self, idx, value):
+        bv = self._byte_view()
+        bv[idx] = value
+
+    def fill_(self, value):
+        bv = self._byte_view()
+        if int(bv.numel()) > 0:
+            bv.fill_(int(value) & 0xFF)
+        return self
+
+    def copy_(self, source, non_blocking=False):
+        del non_blocking
+        src_bv = source._byte_view() if isinstance(source, UntypedStorage) else source.untyped()._byte_view()
+        self._byte_view().copy_(src_bv)
+        return self
+
+    def clone(self):
+        return UntypedStorage(_var=self._byte_view().clone())
+
+    def resize_(self, size):
+        ctx = _misc_context()
+        target = ctx.target_namespace
+        new_n = int(size)
+        if new_n < 0:
+            raise RuntimeError(f"Trying to create tensor with negative dimension {new_n}")
+        old_bv = self._byte_view()
+        new_bv = target.zeros((new_n,), dtype=target.uint8, device=self.device)
+        keep = min(int(old_bv.numel()), new_n)
+        if keep > 0:
+            new_bv[:keep].copy_(old_bv[:keep])
+        self._var = new_bv
+        return self
+
+    def is_shared(self):
+        return bool(self._root_var().is_shared())
+
+    def share_memory_(self):
+        self._root_var().share_memory_()
+        return self
+
+    def is_pinned(self):
+        return bool(self._root_var().is_pinned())
+
+    def cpu(self):
+        if str(self.device) == "cpu":
+            return self
+        return UntypedStorage(_var=self._byte_view().cpu())
+
+    def cuda(self, device=None, non_blocking=False):
+        return UntypedStorage(_var=self._byte_view().cuda(device=device, non_blocking=non_blocking))
+
+    def to(self, *args, **kwargs):
+        return UntypedStorage(_var=self._byte_view().to(*args, **kwargs))
+
+    @classmethod
+    def from_buffer(cls, buffer, byte_order="native", count=-1, offset=0, *, dtype=None):
+        import numpy as _np
+        ctx = _misc_context()
+        target = ctx.target_namespace
+        dt_str = _dtype_to_str(dtype) if dtype is not None else "uint8"
+        itemsize = _STORAGE_ITEMSIZE.get(dt_str, 1)
+        byte_cnt = -1 if int(count) < 0 else int(count) * itemsize
+        raw = _np.frombuffer(buffer, dtype=_np.uint8, count=byte_cnt, offset=int(offset)).copy()
+        if byte_order not in ("native", "little" if _np.little_endian else "big") and itemsize > 1:
+            raw = raw.reshape(-1, itemsize)[:, ::-1].reshape(-1).copy()
+        t = target.tensor(raw, dtype=target.uint8)
+        return cls(_var=t)
+
+    @classmethod
+    def from_file(cls, filename, shared=False, nbytes=0):
+        del shared
+        import os as _os
+        import numpy as _np
+        ctx = _misc_context()
+        target = ctx.target_namespace
+        nb = int(nbytes)
+        if _os.path.exists(filename):
+            raw = _np.fromfile(filename, dtype=_np.uint8, count=nb if nb > 0 else -1)
+            if nb > raw.size:
+                pad = _np.zeros(nb - raw.size, dtype=_np.uint8)
+                raw = _np.concatenate([raw, pad])
+        else:
+            raw = _np.zeros(max(0, nb), dtype=_np.uint8)
+        return cls(_var=target.tensor(raw, dtype=target.uint8))
+
 
 class TypedStorage:
     def __init__(
-        self, *args, wrap_storage=None, dtype=None, device=None, _internal=False, **kwargs
+        self, *args, wrap_storage=None, dtype=None, device=None, _internal=False, _var=None, **kwargs
     ):
+        del _internal
         ctx = _misc_context()
-        g = ctx.jittor_module
-        self._untyped_storage = wrap_storage
-        self.dtype = dtype if dtype is not None else getattr(g, "float32", "float32")
-        self.device = device
+        target = ctx.target_namespace
+        if _var is not None:
+            self._untyped_storage = UntypedStorage(_var=_var)
+            self.dtype = _var.dtype if dtype is None else dtype
+        elif wrap_storage is not None:
+            self._untyped_storage = wrap_storage if isinstance(wrap_storage, UntypedStorage) else UntypedStorage(_var=getattr(wrap_storage, "_var", None))
+            self.dtype = dtype if dtype is not None else getattr(target, "float32")
+        else:
+            self.dtype = dtype if dtype is not None else getattr(target, "float32")
+            if len(args) == 0:
+                t = target.empty((0,), dtype=self.dtype, device=device or "cpu")
+            elif len(args) == 1 and isinstance(args[0], int) and not isinstance(args[0], bool):
+                t = target.zeros((int(args[0]),), dtype=self.dtype, device=device or "cpu")
+            elif len(args) == 1 and isinstance(args[0], UntypedStorage):
+                self._untyped_storage = args[0]
+                self.args = args
+                self.kwargs = kwargs
+                return
+            elif len(args) == 1:
+                t = target.tensor(list(args[0]), dtype=self.dtype, device=device or "cpu")
+            else:
+                t = target.empty((0,), dtype=self.dtype, device=device or "cpu")
+            self._untyped_storage = UntypedStorage(_var=t)
         self.args = args
         self.kwargs = kwargs
 
+    @property
+    def device(self):
+        return self._untyped_storage.device
+
     def untyped(self):
         return self._untyped_storage
+
+    def _untyped(self):
+        return self._untyped_storage
+
+    def element_size(self):
+        return _STORAGE_ITEMSIZE.get(_dtype_to_str(self.dtype), 4)
+
+    def nbytes(self):
+        return self._untyped_storage.nbytes()
+
+    def size(self):
+        return self.nbytes() // self.element_size()
+
+    def __len__(self):
+        return self.size()
+
+    def data_ptr(self):
+        return self._untyped_storage.data_ptr()
+
+    def _typed_view(self):
+        ctx = _misc_context()
+        target = ctx.target_namespace
+        cnt = self.size()
+        if cnt == 0:
+            return target.empty((0,), dtype=self.dtype, device=self.device)
+        flat = self._untyped_storage._flat_var()
+        dt_str = _dtype_to_str(self.dtype)
+        if _dtype_to_str(flat.dtype) == dt_str and int(flat.numel()) == cnt:
+            return flat
+        bv = self._untyped_storage._byte_view()
+        used_bytes = cnt * self.element_size()
+        if int(bv.numel()) != used_bytes:
+            bv = bv[:used_bytes]
+        from ..frontend import tensor_frontend
+        with tensor_frontend(target.Tensor, like=bv):
+            return jt.reinterpret_view(bv, (cnt,), dt_str)
+
+    def tolist(self):
+        tv = self._typed_view()
+        if int(tv.numel()) == 0:
+            return []
+        return tv._jt_host_numpy().reshape(-1).tolist()
+
+    def __getitem__(self, idx):
+        tv = self._typed_view()
+        res = tv[idx]
+        if isinstance(idx, int) and not isinstance(idx, bool):
+            return res.item()
+        return TypedStorage(_var=res.clone(), dtype=self.dtype)
+
+    def __setitem__(self, idx, value):
+        tv = self._typed_view()
+        tv[idx] = value
+
+    def fill_(self, value):
+        tv = self._typed_view()
+        if int(tv.numel()) > 0:
+            tv.fill_(value)
+        return self
+
+    def copy_(self, source, non_blocking=False):
+        del non_blocking
+        src_tv = source._typed_view() if isinstance(source, TypedStorage) else TypedStorage(wrap_storage=source, dtype=self.dtype)._typed_view()
+        self._typed_view().copy_(src_tv)
+        return self
+
+    def resize_(self, size):
+        self._untyped_storage.resize_(int(size) * self.element_size())
+        return self
+
+    def clone(self):
+        return TypedStorage(wrap_storage=self._untyped_storage.clone(), dtype=self.dtype)
+
+    def is_shared(self):
+        return self._untyped_storage.is_shared()
+
+    def share_memory_(self):
+        self._untyped_storage.share_memory_()
+        return self
+
+    def is_pinned(self):
+        return self._untyped_storage.is_pinned()
+
+    def cpu(self):
+        return TypedStorage(wrap_storage=self._untyped_storage.cpu(), dtype=self.dtype)
+
+    def cuda(self, device=None, non_blocking=False):
+        return TypedStorage(wrap_storage=self._untyped_storage.cuda(device=device, non_blocking=non_blocking), dtype=self.dtype)
+
+    def to(self, *args, **kwargs):
+        return TypedStorage(wrap_storage=self._untyped_storage.to(*args, **kwargs), dtype=self.dtype)
 
 
 class _RandomModule(_types_random.ModuleType):
@@ -2290,8 +2600,9 @@ def get_default_device():
         return g.device(g.empty((0,), device=active).device)
     from ..frontend import default_device as _recorded_default
     spelling = _recorded_default()
-    if str(spelling).split(":")[0] == "cpu":
-        return g.device("cpu")
+    prefix = str(spelling).split(":", 1)[0]
+    if prefix in ("cpu", "meta"):
+        return g.device(spelling)
     if not jt.flags.use_cuda:
         return g.device("cpu")
     try:
@@ -2397,24 +2708,15 @@ def set_default_device(device=None):
         _restore_default_device_index(ctx)
         _record_default_device(None)
         return None
-    if isinstance(device, str):
-        name, _, raw_index = device.partition(":")
-        index = int(raw_index) if raw_index.isdigit() else None
-    else:
-        name = getattr(device, "type", None) or str(device)
-        index = getattr(device, "index", None)
-        if not isinstance(index, int) or isinstance(index, bool):
-            index = None
-        if index is None and ":" in str(name):
-            name, _, raw_index = str(name).partition(":")
-            index = int(raw_index) if raw_index.isdigit() else None
-    name = str(name).split(":")[0]
-    if name == "cpu":
+    from ..types import device as _torch_device
+    parsed = _torch_device(device)
+    name, index = parsed.type, parsed.index
+    if name in ("cpu", "meta"):
         _set_install_flag(ctx, "use_cuda", 0)
         _restore_default_device_index(ctx)
-        _record_default_device('cpu')
+        _record_default_device(str(parsed))
         return None
-    if name in ("cuda", "gpu", "npu"):
+    if name in ("cuda", "npu"):
         if not jt.has_cuda:
             raise RuntimeError(
                 "torch.set_default_device(%r): this build has no CUDA/NPU device available."
@@ -2448,44 +2750,49 @@ def set_default_device(device=None):
     from ...stub_policy import unimplemented
 
     return unimplemented(
-        "torch.set_default_device(%r)" % (name,),
+        "torch.set_default_device(%r)" % (str(parsed),),
         "silently keep the previous default device",
-        "Only 'cpu' and 'cuda' defaults are supported.",
+        "Only 'cpu', 'cuda', and 'meta' defaults are supported.",
     )
 
 
-def set_printoptions(precision=None, threshold=None, edgeitems=None,
-                     linewidth=None, profile=None, sci_mode=None):
-    """Configure NumPy-backed tensor printing options (matches torch.set_printoptions)."""
+def set_printoptions(
+    precision=None,
+    threshold=None,
+    edgeitems=None,
+    linewidth=None,
+    profile=None,
+    sci_mode=None,
+):
+    ctx = _misc_context()
+    tensor_str_mod = ctx.registry.module_map.get("torch._tensor_str")
+    opts = getattr(tensor_str_mod, "PRINT_OPTS", None)
     if profile == "default":
-        precision = 4 if precision is None else precision
-        threshold = 1000 if threshold is None else threshold
-        edgeitems = 3 if edgeitems is None else edgeitems
-        linewidth = 80 if linewidth is None else linewidth
+        opts_prec, opts_thresh, opts_edge, opts_lw = 4, 1000, 3, 80
     elif profile == "short":
-        precision = 2 if precision is None else precision
-        threshold = 1000 if threshold is None else threshold
-        edgeitems = 2 if edgeitems is None else edgeitems
-        linewidth = 80 if linewidth is None else linewidth
+        opts_prec, opts_thresh, opts_edge, opts_lw = 2, 1000, 2, 80
     elif profile == "full":
-        precision = 4 if precision is None else precision
-        threshold = float("inf") if threshold is None else threshold
-        edgeitems = 3 if edgeitems is None else edgeitems
-        linewidth = 80 if linewidth is None else linewidth
-    kwargs = {}
-    if precision is not None:
-        kwargs["precision"] = int(precision)
-    if threshold is not None:
-        kwargs["threshold"] = int(threshold) if threshold != float("inf") else 10**9
-    if edgeitems is not None:
-        kwargs["edgeitems"] = int(edgeitems)
-    if linewidth is not None:
-        kwargs["linewidth"] = int(linewidth)
-    if sci_mode is not None:
-        kwargs["suppress"] = not bool(sci_mode)
-    if kwargs:
-        import numpy as _np
-        _np.set_printoptions(**kwargs)
+        opts_prec, opts_thresh, opts_edge, opts_lw = 4, float("inf"), 3, 80
+    else:
+        opts_prec = opts_thresh = opts_edge = opts_lw = None
+
+    if opts is not None:
+        if profile in ("default", "short", "full"):
+            opts.precision = opts_prec
+            opts.threshold = opts_thresh
+            opts.edgeitems = opts_edge
+            opts.linewidth = opts_lw
+            opts.sci_mode = None
+        if precision is not None:
+            opts.precision = precision
+        if threshold is not None:
+            opts.threshold = threshold
+        if edgeitems is not None:
+            opts.edgeitems = edgeitems
+        if linewidth is not None:
+            opts.linewidth = linewidth
+        opts.sci_mode = None if sci_mode is None else bool(sci_mode)
+
 
 
 def _result_type_info(x):
@@ -2672,44 +2979,103 @@ is_autocast_enabled = _is_autocast_enabled
 get_autocast_dtype = _get_autocast_dtype
 
 
-class DoubleStorage(TypedStorage):
-    pass
+class _LegacyTypedStorageMeta(type):
+    @property
+    def dtype(cls):
+        ctx = _misc_context()
+        return getattr(ctx.target_namespace, cls._dtype_name)
+
+    def __instancecheck__(cls, instance):
+        if type.__instancecheck__(cls, instance):
+            return True
+        return isinstance(instance, TypedStorage) and _dtype_to_str(instance.dtype) == cls._dtype_name
 
 
-class FloatStorage(TypedStorage):
-    pass
+class _LegacyTypedStorageBase(TypedStorage, metaclass=_LegacyTypedStorageMeta):
+    _dtype_name = "float32"
+
+    def __new__(cls, *args, **kwargs):
+        if cls is _LegacyTypedStorageBase:
+            return super().__new__(cls)
+        kwargs.setdefault("dtype", cls.dtype)
+        return TypedStorage(*args, **kwargs)
+
+    @classmethod
+    def from_buffer(cls, buffer, byte_order="native", count=-1, offset=0):
+        u = UntypedStorage.from_buffer(
+            buffer, byte_order=byte_order, count=count, offset=offset, dtype=cls.dtype
+        )
+        return TypedStorage(wrap_storage=u, dtype=cls.dtype)
+
+    @classmethod
+    def from_file(cls, filename, shared=False, size=0):
+        itemsize = _STORAGE_ITEMSIZE.get(cls._dtype_name, 4)
+        u = UntypedStorage.from_file(filename, shared=shared, nbytes=int(size) * itemsize)
+        return TypedStorage(wrap_storage=u, dtype=cls.dtype)
 
 
-class HalfStorage(TypedStorage):
-    pass
+class DoubleStorage(_LegacyTypedStorageBase):
+    _dtype_name = "float64"
 
 
-class BFloat16Storage(TypedStorage):
-    pass
+class FloatStorage(_LegacyTypedStorageBase):
+    _dtype_name = "float32"
 
 
-class LongStorage(TypedStorage):
-    pass
+class HalfStorage(_LegacyTypedStorageBase):
+    _dtype_name = "float16"
 
 
-class IntStorage(TypedStorage):
-    pass
+class BFloat16Storage(_LegacyTypedStorageBase):
+    _dtype_name = "bfloat16"
 
 
-class ShortStorage(TypedStorage):
-    pass
+class LongStorage(_LegacyTypedStorageBase):
+    _dtype_name = "int64"
 
 
-class CharStorage(TypedStorage):
-    pass
+class IntStorage(_LegacyTypedStorageBase):
+    _dtype_name = "int32"
 
 
-class ByteStorage(TypedStorage):
-    pass
+class ShortStorage(_LegacyTypedStorageBase):
+    _dtype_name = "int16"
 
 
-class BoolStorage(TypedStorage):
-    pass
+class CharStorage(_LegacyTypedStorageBase):
+    _dtype_name = "int8"
+
+
+class ByteStorage(_LegacyTypedStorageBase):
+    _dtype_name = "uint8"
+
+
+class BoolStorage(_LegacyTypedStorageBase):
+    _dtype_name = "bool"
+
+
+class ComplexFloatStorage(_LegacyTypedStorageBase):
+    _dtype_name = "complex64"
+
+
+class ComplexDoubleStorage(_LegacyTypedStorageBase):
+    _dtype_name = "complex128"
+
+
+_DTYPE_TO_STORAGE_CLS = {
+    "float64": DoubleStorage,
+    "float32": FloatStorage,
+    "float16": HalfStorage,
+    "bfloat16": BFloat16Storage,
+    "int64": LongStorage,
+    "int32": IntStorage,
+    "int16": ShortStorage,
+    "int8": CharStorage,
+    "uint8": ByteStorage,
+    "bool": BoolStorage,
+    "complex64": ComplexFloatStorage,
+    "complex128": ComplexDoubleStorage,
+}
 
 
 _STORAGE_TYPES = (
@@ -2725,6 +3091,8 @@ _STORAGE_TYPES = (
     CharStorage,
     ByteStorage,
     BoolStorage,
+    ComplexFloatStorage,
+    ComplexDoubleStorage,
 )
 
 
@@ -2949,7 +3317,8 @@ class _PrintOptions:
 
 
 def _default_tensor_str(tensor, indent=0):
-    return str(tensor)
+    from .tensor.printing import format_torch_tensor
+    return format_torch_tensor(tensor, indent=indent)
 
 
 def install_misc(ctx):

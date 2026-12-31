@@ -64,10 +64,53 @@ def _full_shape(sample_shape, batch_shape, event_shape=()):
     0-d value torch returns rather than a one-element vector. '''
     return _norm_sample_shape(sample_shape) + tuple(batch_shape) + tuple(event_shape)
 
+def _clamp_probs(probs):
+    import jittor as jt
+    eps = float(jt.finfo(probs.dtype).eps)
+    flag = (probs == probs).cast(probs.dtype)
+    zero = flag - flag
+    lo = zero + eps
+    hi = (zero + 1.0) - lo
+    return jt.minimum(jt.maximum(probs, lo), hi)
+
+def _is_tensor_like_native(v):
+    import jittor as jt
+    return isinstance(v, jt.Var) or hasattr(v, "__torch_function__")
+
+def _scalar_to_like_var(val, dtype):
+    import jittor as jt
+    from jittor._core.dtypes import dtype_name
+    dt = dtype_name(dtype)
+    if dt == "bfloat16":
+        return jt.array(float(val), dtype="float32").cast("bfloat16")
+    if dt in ("float16", "float32", "float64"):
+        return jt.array(float(val), dtype=dt)
+    if dt == "bool":
+        return jt.array(bool(val), dtype="bool")
+    return jt.array(int(val), dtype=dt)
+
+def _check_runtime_broadcast_shapes(tensors):
+    out = ()
+    for t in tensors:
+        s = tuple(int(d) for d in t.shape)
+        ndim = max(len(out), len(s))
+        res = []
+        for idx in range(ndim):
+            da = out[idx - (ndim - len(out))] if idx >= ndim - len(out) else 1
+            db = s[idx - (ndim - len(s))] if idx >= ndim - len(s) else 1
+            if da != db and da != 1 and db != 1:
+                raise RuntimeError(
+                    f"The size of tensor a ({da}) must match the size of tensor b ({db}) "
+                    f"at non-singleton dimension {idx}"
+                )
+            res.append(db if da == 1 else da)
+        out = tuple(res)
+    return out
+
 def _broadcast_var(value, shape):
     import jittor as jt
     value = value if isinstance(value, jt.Var) else jt.array(value)
-    cur = tuple(value.shape)
+    cur = tuple(int(d) for d in value.shape)
     if cur == tuple(shape) or not shape:
         return value
     if _prod(cur) == 1:
@@ -75,8 +118,30 @@ def _broadcast_var(value, shape):
     return value.broadcast(shape)
 
 def broadcast_all(*values):
-    batch_shape = _bshape(*values)
-    return tuple(_broadcast_var(value, batch_shape) for value in values)
+    import jittor as jt
+    from numbers import Number as _Number
+    from jittor._core.var import device_scope_like
+    if not all(_is_tensor_like_native(v) or isinstance(v, _Number) for v in values):
+        raise ValueError(
+            "Input arguments must all be instances of Number, "
+            "torch.Tensor or objects implementing __torch_function__."
+        )
+    if not values:
+        return ()
+    first_var = next((v for v in values if isinstance(v, jt.Var)), None)
+    if not all(_is_tensor_like_native(v) for v in values):
+        if first_var is not None:
+            with device_scope_like(first_var, prefer_reference=True):
+                converted = [
+                    v if _is_tensor_like_native(v) else _scalar_to_like_var(v, first_var.dtype)
+                    for v in values
+                ]
+        else:
+            converted = [v if _is_tensor_like_native(v) else jt.array(float(v), dtype="float32") for v in values]
+    else:
+        converted = list(values)
+    batch_shape = _check_runtime_broadcast_shapes(converted)
+    return tuple(_broadcast_var(v, batch_shape) for v in converted)
 
 def simple_presum(x):
     import jittor as jt
@@ -106,7 +171,7 @@ def _softplus(z):
 def _log_temperature(temperature):
     import jittor as jt
     if isinstance(temperature, jt.Var):
-        return jt.safe_log(temperature)
+        return jt.log(temperature)
     return math.log(float(temperature))
 
 def _no_closed_form(cls_name, name):

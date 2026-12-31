@@ -500,7 +500,7 @@ def _as_typed_storage_flat(backing, target_dtype, g):
             "torch/serialization/portable.py _as_typed_storage_flat: jt.reinterpret_view",
             exc,
         )
-    raw = np.ascontiguousarray(flat.cpu().numpy()).tobytes()[:aligned_bytes]
+    raw = np.ascontiguousarray(flat._jt_host_numpy()).tobytes()[:aligned_bytes]
     arr = np.frombuffer(raw, dtype=np.dtype(target_dn)).copy()
     return g.tensor(arr, dtype=target_obj, device=flat.device, requires_grad=False)
 

@@ -48,6 +48,16 @@ void Var::check_alias_history() const {
             << ", current version" << *autograd_alias->version
             >> "). Avoid modifying tensors needed for backward in place, or clone before mutating.";
     }
+    if (autograd_alias && autograd_alias->multi_output_view) {
+        USER_CHECK(*autograd_alias->version == autograd_alias->creation_version)
+            << "Output of a function that returns multiple views is a view and its base "
+               "or another view of its base has been modified inplace "
+            << "(view shape" << shape << ", dtype" << dtype()
+            << ", created at storage version" << autograd_alias->creation_version
+            << ", current version" << *autograd_alias->version
+            >> "). Such functions do not allow the output views to be modified inplace. "
+               "You should replace the inplace operation by an out-of-place one.";
+    }
     USER_CHECK(!autograd_alias || !autograd_alias->stale_unrecorded_view())
         << "A view was created in no_grad mode and its base or another view "
            "of its base has been modified inplace (view shape" << shape << ", dtype" << dtype()

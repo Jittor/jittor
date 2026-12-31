@@ -95,6 +95,11 @@ void run_eager_binary(Var* const* inputs, Var* out, const NativeCudaCode& kernel
     }
 }
 
+void run_eager_silu_mul(Var* const* inputs, Var* out, const NativeCudaCode&) {
+    const int dt = out->dtype() == ns_float32 ? 0 : (out->dtype() == ns_float16 ? 1 : 2);
+    cuda_fast_silu_mul(inputs[0]->mem_ptr, inputs[1]->mem_ptr, out->mem_ptr, out->num, dt, 1);
+}
+
 void run_eager_gelu(Var* const* inputs, Var* out, const NativeCudaCode& kernel) {
     if (out->dtype() == ns_float32) {
         cuda_fast_unary_f32(static_cast<FastUnaryOp>(kernel.first), inputs[0]->ptr<float>(),
@@ -153,7 +158,6 @@ struct FastMeanNvrtc {
         CUfunction fn_mean_partial = nullptr;
         CUfunction fn_affine_mean_partial = nullptr;
         CUfunction fn_mean_finish = nullptr;
-        CUfunction fn_swiglu = nullptr;
         CUfunction fn_gather_rows_2d = nullptr;
         CUfunction fn_gather_pairs_2d = nullptr;
         CUfunction fn_index_add_dim0 = nullptr;
@@ -423,43 +427,6 @@ __global__ void k_mean_finish_f32(const float* __restrict__ partial,
     }
 }
 
-__global__ void k_swiglu_f32(const float* __restrict__ gate,
-                             const float* __restrict__ up,
-                             float* __restrict__ out,
-                             long long n) {
-    long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    long long stride = (long long)gridDim.x * blockDim.x;
-    if (n >= 4 && ((((unsigned long long)gate | (unsigned long long)up | (unsigned long long)out) & 15ull) == 0ull)) {
-        long long n4 = n >> 2;
-        const float4* __restrict__ g4 = reinterpret_cast<const float4*>(gate);
-        const float4* __restrict__ u4 = reinterpret_cast<const float4*>(up);
-        float4* __restrict__ o4 = reinterpret_cast<float4*>(out);
-        for (long long i = tid; i < n4; i += stride) {
-            float4 g = g4[i];
-            float4 u = u4[i];
-            float4 r;
-            r.x = (g.x / (1.0f + expf(-g.x))) * u.x;
-            r.y = (g.y / (1.0f + expf(-g.y))) * u.y;
-            r.z = (g.z / (1.0f + expf(-g.z))) * u.z;
-            r.w = (g.w / (1.0f + expf(-g.w))) * u.w;
-            o4[i] = r;
-        }
-        long long tail = n4 << 2;
-        if (blockIdx.x == 0 && threadIdx.x < 4) {
-            long long i = tail + threadIdx.x;
-            if (i < n) {
-                float gx = gate[i];
-                out[i] = (gx / (1.0f + expf(-gx))) * up[i];
-            }
-        }
-    } else {
-        for (long long i = tid; i < n; i += stride) {
-            float gx = gate[i];
-            out[i] = (gx / (1.0f + expf(-gx))) * up[i];
-        }
-    }
-}
-
 struct JtIndexFault {
     long long index;
     long long size;
@@ -638,7 +605,6 @@ __global__ void k_index_add_dim0_f32(float* __restrict__ out,
         if (cuModuleGetFunction(&entry.fn_mean_partial, entry.mod, "k_mean_partial_f32") != kCudaSuccess ||
             cuModuleGetFunction(&entry.fn_affine_mean_partial, entry.mod, "k_affine_mean_partial_f32") != kCudaSuccess ||
             cuModuleGetFunction(&entry.fn_mean_finish, entry.mod, "k_mean_finish_f32") != kCudaSuccess ||
-            cuModuleGetFunction(&entry.fn_swiglu, entry.mod, "k_swiglu_f32") != kCudaSuccess ||
             cuModuleGetFunction(&entry.fn_gather_rows_2d, entry.mod, "k_gather_rows_2d_f32") != kCudaSuccess ||
             cuModuleGetFunction(&entry.fn_gather_pairs_2d, entry.mod, "k_gather_pairs_2d_f32") != kCudaSuccess ||
             cuModuleGetFunction(&entry.fn_index_add_dim0, entry.mod, "k_index_add_dim0_f32") != kCudaSuccess) {
@@ -726,22 +692,6 @@ __global__ void k_index_add_dim0_f32(float* __restrict__ out,
         CUstream stream = static_cast<CUstream>(backend_stream(dev, BackendStreamKind::Compute).handle);
         unsigned long long dptr = reinterpret_cast<unsigned long long>(dst);
         return cuMemcpyHtoDAsync(dptr, src, nbytes, stream) == kCudaSuccess;
-    }
-
-    bool launch_swiglu_f32(const float* gate, const float* up, float* out, int64_t n, int dev_id) {
-        CtxEntry e{};
-        if (!get_entry(e)) return false;
-        Device dev{BackendId::Cuda, dev_id};
-        CUstream stream = static_cast<CUstream>(backend_stream(dev, BackendStreamKind::Compute).handle);
-        int64_t work = n >= 4 ? (n >> 2) : n;
-        int blocks = static_cast<int>(std::min<int64_t>(65535, std::max<int64_t>(1, (work + 255) / 256)));
-        long long n_ll = static_cast<long long>(n);
-        const void* g_p = gate;
-        const void* u_p = up;
-        void* o_p = out;
-        void* args[] = {&g_p, &u_p, &o_p, &n_ll};
-        return cuLaunchKernel(e.fn_swiglu, static_cast<unsigned int>(blocks), 1, 1,
-                              256, 1, 1, 0, stream, args, nullptr) == kCudaSuccess;
     }
 
     bool launch_gather_rows_2d_f32(const float* x, const void* idx, float* out,
@@ -1142,12 +1092,6 @@ void run_eager_sgemm_nt(Var* const* inputs, Var* out, const NativeCudaCode& kern
         inputs[0]->ptr<float>(), inputs[1]->ptr<float>(), out->ptr<float>(),
         static_cast<int>(kernel.first), static_cast<int>(kernel.second),
         static_cast<int>(inputs[1]->shape[1]), out->device_id));
-}
-
-void run_eager_swiglu_f32(Var* const* inputs, Var* out, const NativeCudaCode&) {
-    CHECK(FastMeanNvrtc::instance().launch_swiglu_f32(
-        inputs[0]->ptr<float>(), inputs[1]->ptr<float>(), out->ptr<float>(),
-        out->num, out->device_id));
 }
 
 void run_eager_gather_rows_2d_f32(Var* const* inputs, Var* out, const NativeCudaCode& kernel) {

@@ -39,10 +39,11 @@ class RNN(RNNBase):
     '''
     def __init__(self, input_size: int, hidden_size: int, num_layers: int = 1,
         nonlinearity: str = 'tanh', bias: bool = True, batch_first: bool = False,
-        dropout: float = 0, bidirectional: bool = False) -> None:
+        dropout: float = 0, bidirectional: bool = False,
+        device=None, dtype=None) -> None:
         super().__init__('RNN', input_size, hidden_size, num_layers=num_layers,
             bias=bias, batch_first=batch_first, dropout=dropout,
-            bidirectional=bidirectional)
+            bidirectional=bidirectional, device=device, dtype=dtype)
 
         if not nonlinearity in ['tanh', 'relu']:
             raise ValueError('Unrecognized nonlinearity: ' + nonlinearity)
@@ -99,10 +100,12 @@ class LSTM(RNNBase):
     '''
 
     def __init__(self, input_size, hidden_size, num_layers=1, bias=True,
-            batch_first=False, dropout=0, bidirectional=False, proj_size=0):
+            batch_first=False, dropout=0, bidirectional=False, proj_size=0,
+            device=None, dtype=None):
         super().__init__('LSTM', input_size, hidden_size, num_layers=num_layers,
             bias=bias, batch_first=batch_first, dropout=dropout,
-            bidirectional=bidirectional, proj_size=proj_size)
+            bidirectional=bidirectional, proj_size=proj_size,
+            device=device, dtype=dtype)
 
     def call_rnn_cell(self, input, hidden, suffix):
         h, c = hidden
@@ -158,10 +161,10 @@ class GRU(RNNBase):
 
     def __init__(self, input_size: int, hidden_size: int, num_layers: int = 1,
         bias: bool = True, batch_first: bool = False, dropout: float = 0,
-        bidirectional: bool = False) -> None:
+        bidirectional: bool = False, device=None, dtype=None) -> None:
         super().__init__('GRU', input_size, hidden_size, num_layers=num_layers,
             bias=bias, batch_first=batch_first, dropout=dropout,
-            bidirectional=bidirectional)
+            bidirectional=bidirectional, device=device, dtype=dtype)
 
     def call_rnn_cell(self, input, hidden, suffix):
         ih = jt.nn.matmul_transpose(input, getattr(self, f'weight_ih_{suffix}'))

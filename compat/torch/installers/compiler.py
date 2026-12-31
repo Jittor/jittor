@@ -19,12 +19,12 @@ from ..library import _CustomOpDef
 from ..library import infer_schema as _api_library_infer_schema
 from ..library import install_torch_library
 from ..quantization_fusion import bind_activation_fusion
+from ..quantization_decomposed import install_quantized_decomposed
 from ..quantization import (
     MinMaxObserver,
     PerChannelMinMaxObserver,
     QSCHEMES,
     bind_quantization_protocols,
-    install_quantized_decomposed,
     qscheme,
 )
 from ..context import get_install_context
@@ -1120,44 +1120,119 @@ def _dynamo_dict_keys_getitem(d, key):
     return list(d)[key]
 
 
-def _api_jit_isinstance(obj, target_type):
-    """Runtime ``torch.jit.isinstance`` supporting typing generics and plain types."""
+_JIT_RAW_TYPE_NAME_MAPPING = {
+    dict: "dict",
+    list: "list",
+    tuple: "tuple",
+    typing.Dict: "Dict",
+    typing.List: "List",
+    typing.Optional: "Optional",
+    typing.Tuple: "Tuple",
+}
+
+
+def _jit_check_args_exist(target_type):
+    name = _JIT_RAW_TYPE_NAME_MAPPING.get(target_type)
+    if name:
+        if name.endswith("ict"):
+            raise RuntimeError(
+                f"Attempted to use {name} without contained types. "
+                f"Please add contained type, e.g. {name}[int, int]"
+            )
+        raise RuntimeError(
+            f"Attempted to use {name} without a contained type. "
+            f"Please add a contained type, e.g. {name}[int]"
+        )
+
+
+def _jit_container_checker(obj, target_type):
     origin = typing.get_origin(target_type)
-    args = typing.get_args(target_type)
+    _jit_check_args_exist(target_type)
     if origin is None:
-        if target_type is typing.Any:
+        return False
+    args = typing.get_args(target_type)
+    union_type = getattr(_types2, "UnionType", None)
+    if origin is typing.Union or (
+        union_type is not None and isinstance(origin, type) and issubclass(origin, union_type)
+    ):
+        if obj is None and type(None) in args:
             return True
-        if isinstance(target_type, type):
-            return isinstance(obj, target_type)
-        return isinstance(obj, target_type)
-    if origin is typing.Union:
-        return any(_api_jit_isinstance(obj, arg) for arg in args)
-    if origin in (list, typing.List):
+        for arg in args:
+            if typing.get_origin(arg) is not None:
+                if _jit_container_checker(obj, arg):
+                    return True
+            else:
+                _jit_check_args_exist(arg)
+                if isinstance(obj, arg):
+                    return True
+        return False
+    if origin is list or origin is typing.List:
+        if not args:
+            _jit_check_args_exist(typing.List if target_type is typing.List else list)
         if not isinstance(obj, list):
             return False
-        if not args:
-            return True
-        return all(_api_jit_isinstance(item, args[0]) for item in obj)
-    if origin in (dict, typing.Dict):
+        el_type = args[0]
+        if typing.get_origin(el_type) is not None:
+            return all(_jit_container_checker(item, el_type) for item in obj)
+        _jit_check_args_exist(el_type)
+        return all(isinstance(item, el_type) for item in obj)
+    if origin is dict or origin is typing.Dict:
+        if len(args) != 2:
+            _jit_check_args_exist(typing.Dict if target_type is typing.Dict else dict)
         if not isinstance(obj, dict):
             return False
-        if len(args) != 2:
-            return True
-        return all(
-            _api_jit_isinstance(k, args[0]) and _api_jit_isinstance(v, args[1])
-            for k, v in obj.items()
-        )
-    if origin in (tuple, typing.Tuple):
+        key_type, val_type = args[0], args[1]
+        for k, v in obj.items():
+            if typing.get_origin(key_type) is not None:
+                if not _jit_container_checker(k, key_type):
+                    return False
+            else:
+                _jit_check_args_exist(key_type)
+                if not isinstance(k, key_type):
+                    return False
+            if typing.get_origin(val_type) is not None:
+                if not _jit_container_checker(v, val_type):
+                    return False
+            else:
+                _jit_check_args_exist(val_type)
+                if not isinstance(v, val_type):
+                    return False
+        return True
+    if origin is tuple or origin is typing.Tuple:
+        if not args:
+            _jit_check_args_exist(typing.Tuple if target_type is typing.Tuple else tuple)
         if not isinstance(obj, tuple):
             return False
-        if not args:
-            return True
-        if len(args) == 2 and args[1] is Ellipsis:
-            return all(_api_jit_isinstance(item, args[0]) for item in obj)
         if len(obj) != len(args):
             return False
-        return all(_api_jit_isinstance(item, t) for item, t in zip(obj, args))
-    return isinstance(obj, origin)
+        for el, el_type in zip(obj, args):
+            if typing.get_origin(el_type) is not None:
+                if not _jit_container_checker(el, el_type):
+                    return False
+            else:
+                _jit_check_args_exist(el_type)
+                if not isinstance(el, el_type):
+                    return False
+        return True
+    return False
+
+
+def _api_jit_isinstance(obj, target_type):
+    """Runtime ``torch.jit.isinstance`` aligned with PyTorch 2.11 ``_jit_internal._isinstance``."""
+    import collections.abc as _cabc
+
+    origin = typing.get_origin(target_type)
+    if origin is None and isinstance(target_type, _cabc.Container):
+        if not isinstance(target_type, tuple):
+            raise RuntimeError(
+                "The second argument to `torch.jit.isinstance` must be a type "
+                "or a tuple of types"
+            )
+        return any(_api_jit_isinstance(obj, item) for item in target_type)
+    if origin is not None:
+        return _jit_container_checker(obj, target_type)
+    _jit_check_args_exist(target_type)
+    return isinstance(obj, target_type)
 
 
 def _func_jvp(func, primals, tangents, *, strict=False, has_aux=False):
@@ -1836,3 +1911,5 @@ def install_parity(ctx):
     onnx._constants = onnx_constants
     g.onnx = onnx
     _register_compiler_fidelity(ctx)
+    from jittor.compat.torch import flop_counter as _fc_init
+    _fc_init.ensure_default_formulas(g)

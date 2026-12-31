@@ -5,9 +5,11 @@ Logical streams, pool-recorded memory peaks and unsupported placeholders retain 
 existing behavior and have explicit fidelity records.
 """
 
+import sys
 import contextlib
 import itertools
 import threading
+import warnings
 import types as _types
 
 import jittor as jt
@@ -132,30 +134,77 @@ def _hip_gcn_arch_name(device=None):
     return arch
 
 
-def _cuda_device_name(device=None):
-    """The marketing name of one device, queried per ordinal.
+def _validate_cuda_query_ordinal(device=None):
+    """Resolve and range-check a CUDA device ordinal for get_device_* queries.
 
-    The whole props family used to cache a single answer under one key and
-    hand it back for every index, so ``get_device_name(1)`` reported device
-    0's name -- indistinguishable on a uniform box and simply wrong on a
-    mixed one. Each entry is now keyed by the ordinal it was read from.
+    Matches PyTorch's ``_get_device_index`` + ``get_device_properties`` contract:
+    non-CUDA devices raise ``ValueError``; booleans, negative indices, and
+    ordinals >= ``device_count()`` raise ``AssertionError("Invalid device id")``.
     """
-    index = _cuda_device_index(device)
+    if isinstance(device, bool):
+        raise AssertionError("Invalid device id")
+    if isinstance(device, int):
+        if device < 0:
+            raise AssertionError("Invalid device id")
+        index = int(device)
+    elif device is None:
+        index = int(current_device())
+    elif isinstance(device, str):
+        if device in ("cuda", "npu"):
+            index = int(current_device())
+        else:
+            head, sep, tail = device.partition(":")
+            if head not in ("cuda", "npu"):
+                raise ValueError("Expected a cuda device, but got: %s" % (device,))
+            if sep == ":" and tail.isascii() and tail.isdigit():
+                index = int(tail)
+            else:
+                raise ValueError("Expected a cuda device, but got: %s" % (device,))
+    elif _device_is_cpu(device):
+        raise ValueError("Expected a cuda device, but got: %s" % (device,))
+    else:
+        dev_type = getattr(device, "type", None)
+        if dev_type in ("cuda", "npu"):
+            idx = getattr(device, "index", None)
+            if idx is None:
+                index = int(current_device())
+            elif isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+                raise AssertionError("Invalid device id")
+            else:
+                index = int(idx)
+        else:
+            parsed = _cuda_index_of(device)
+            if parsed is None:
+                raise ValueError("Expected a cuda device, but got: %s" % (device,))
+            if parsed < 0:
+                raise AssertionError("Invalid device id")
+            index = int(parsed)
+    count = int(device_count())
+    if index < 0 or (count > 0 and index >= count) or (count == 0 and index >= 1):
+        raise AssertionError("Invalid device id")
+    return index
+
+
+def _cuda_device_name(device=None):
+    """The marketing name of one device, queried per ordinal."""
+    index = _validate_cuda_query_ordinal(device)
     key = ("name", index)
     name = _cuda_props_cache.get(key)
     if name is not None:
         return name
     name = "CUDA"
+    dev_status = 0
     try:
         lib, ctypes = _cuda_driver()
         if lib is not None:
             dev = ctypes.c_int(0)
-            lib.cuDeviceGet(ctypes.byref(dev), index)
-            buf = ctypes.create_string_buffer(256)
-            lib.cuDeviceGetName(buf, len(buf), dev)
-            got = buf.value.decode("utf-8", "ignore")
-            if got:
-                name = got
+            dev_status = int(lib.cuDeviceGet(ctypes.byref(dev), index))
+            if dev_status == 0:
+                buf = ctypes.create_string_buffer(256)
+                if lib.cuDeviceGetName(buf, len(buf), dev) == 0:
+                    got = buf.value.decode("utf-8", "ignore")
+                    if got:
+                        name = got
         else:
             hlib, ctypes = _hip_driver()
             if hlib is not None:
@@ -166,32 +215,30 @@ def _cuda_device_name(device=None):
                         name = got
     except EXPECTED as exc:
         swallowed("torch/installers/cuda/api.py _cuda_device_name: lib, ctypes = _cuda_driver()", exc)
+    if dev_status != 0:
+        raise AssertionError("Invalid device id")
     _cuda_props_cache[key] = name
     return name
 
 
 def _cuda_capability(device=None):
-    """(major, minor) compute capability of one CUDA device.
-
-    Queried from the CUDA driver for the ordinal asked for -- it used to
-    always read device 0 and cache that one answer -- and falls back to
-    (8, 0) when the driver query is unavailable (e.g. Ascend NPU).
-    """
-    index = _cuda_device_index(device)
+    """(major, minor) compute capability of one CUDA device."""
+    index = _validate_cuda_query_ordinal(device)
     key = ("cap", index)
     cc = _cuda_props_cache.get(key)
     if cc is not None:
         return cc
     cc = (8, 0)
+    dev_status = 0
     try:
         lib, ctypes = _cuda_driver()
         if lib is not None:
             dev = ctypes.c_int(0)
-            lib.cuDeviceGet(ctypes.byref(dev), index)
-            maj = ctypes.c_int(0); mino = ctypes.c_int(0)
-            lib.cuDeviceComputeCapability(ctypes.byref(maj), ctypes.byref(mino), dev)
-            if maj.value > 0:
-                cc = (maj.value, mino.value)
+            dev_status = int(lib.cuDeviceGet(ctypes.byref(dev), index))
+            if dev_status == 0:
+                maj = ctypes.c_int(0); mino = ctypes.c_int(0)
+                if lib.cuDeviceComputeCapability(ctypes.byref(maj), ctypes.byref(mino), dev) == 0 and maj.value > 0:
+                    cc = (maj.value, mino.value)
         else:
             hlib, ctypes = _hip_driver()
             if hlib is not None:
@@ -200,6 +247,8 @@ def _cuda_capability(device=None):
                     cc = (maj.value, mino.value)
     except EXPECTED as exc:
         swallowed("torch/installers/cuda/api.py _cuda_capability: lib, ctypes = _cuda_driver()", exc)
+    if dev_status != 0:
+        raise AssertionError("Invalid device id")
     _cuda_props_cache[key] = cc
     return cc
 
@@ -365,14 +414,8 @@ class _DeviceProps:
     (alias ``multiprocessor_count``), ``warp_size``, ``max_threads_per_*``.
     """
     def __init__(self, device=None):
-        # The ordinal is resolved once and every field read from *it*: these
-        # used to be four independent device-0 queries, so
-        # `get_device_properties(1)` described device 0.
-        if isinstance(device, bool) or (
-            isinstance(device, int) and not (0 <= device < (1 << 31))
-        ):
-            raise ValueError("Invalid CUDA device ordinal: %r" % (device,))
-        index = _cuda_device_index(device)
+        # The ordinal is resolved and range-checked once before any driver query.
+        index = _validate_cuda_query_ordinal(device)
         cap = _cuda_capability(index)
         self.index = index
         self.name = "Ascend910B/NPU" if getattr(jt.compiler, "has_acl", 0) else _cuda_device_name(index)
@@ -416,6 +459,7 @@ class _DeviceProps:
             self.is_multi_gpu_board = 0
             self.regs_per_multiprocessor = 65536
             if not is_rocm and not getattr(jt.compiler, "has_acl", 0):
+                self.max_threads_per_multi_processor = _cuda_device_attribute(index, 39, 2048)
                 self.shared_memory_per_block = _cuda_device_attribute(index, 8, 49152)
                 self.shared_memory_per_multiprocessor = _cuda_device_attribute(index, 81, 102400)
                 self.shared_memory_per_block_optin = _cuda_max_shared_memory_per_block_optin(
@@ -798,11 +842,10 @@ def _empty_cache():
 
 
 def _device_name(device=None, *a, **k):
-    try:
-        return "Ascend910B/NPU" if getattr(jt.compiler, "has_acl", 0) else _cuda_device_name(device)
-    except EXPECTED as exc:
-        swallowed("torch/installers/cuda/api.py _device_name: return 'Ascend910B/NPU' if getattr(jt.compiler, 'has_ac...", exc)
-        return "CUDA"
+    index = _validate_cuda_query_ordinal(device)
+    if getattr(jt.compiler, "has_acl", 0):
+        return "Ascend910B/NPU"
+    return _cuda_device_name(index)
 
 
 class _CudaTypedTensorMeta(type):
@@ -870,14 +913,18 @@ class _Stream:
         self._owned = False
         if device is None:
             dev_idx = int(current_device())
+        elif isinstance(device, bool):
+            raise RuntimeError("invalid argument to exchangeDevice")
         elif isinstance(device, int):
-            dev_idx = int(device)
+            dev_idx = int(current_device()) if device < 0 else int(device)
         else:
             parsed = device_type(device)
-            if getattr(parsed, "type", "cuda") != "cuda":
-                raise ValueError(f"Expected a cuda device, got {parsed}")
+            if getattr(parsed, "type", "cuda") not in ("cuda", "npu"):
+                raise ValueError(f"Expected a cuda device, but got: {parsed}")
             raw_idx = getattr(parsed, "index", None)
             dev_idx = int(raw_idx) if (raw_idx is not None and raw_idx >= 0) else int(current_device())
+        if not _is_default and dev_idx >= max(1, int(device_count())):
+            raise RuntimeError("CUDA error: invalid device ordinal")
         self._device_idx = dev_idx
         self.device = device_type("cuda", dev_idx)
         self.priority = int(priority)
@@ -1628,6 +1675,9 @@ class _DisableAutocast:
         return False
 
 
+_SUBCLASS_SUPPORT_MOD_NAME = "jittor.compat.torch.installers.tensor.subclass_support"
+
+
 def _torch_function_override(tp):
     """The `__torch_function__` that dispatch should call for `tp`, or None.
 
@@ -1637,43 +1687,107 @@ def _torch_function_override(tp):
     inherit it), while dispatch is disabled on this thread, and for a type
     whose hook is ``torch._C._disabled_torch_function_impl``.
     """
-    if (tp is jt.Var
-            or tp.__dict__.get("_torch_is_base_parameter", False)
+    if tp is jt.Var:
+        return None
+    tp_dict = tp.__dict__
+    if (tp_dict.get("_torch_is_base_parameter", False)
             or getattr(_TORCH_FUNCTION_STATE, "depth", 0)):
         return None
     override = getattr(tp, "__torch_function__", None)
     if override is None or override is _api_c_mod__disabled_torch_function_impl:
         return None
-    if tp.__dict__.get("_frontend_backend") is not None:
-        from ..tensor.subclass_support import _tensor_torch_function
-        if getattr(override, "__func__", override) is _tensor_torch_function:
+    if tp_dict.get("_frontend_backend") is not None:
+        sub_mod = sys.modules.get(_SUBCLASS_SUPPORT_MOD_NAME)
+        if sub_mod is None:
+            from ..tensor import subclass_support as sub_mod
+        base_tf = getattr(sub_mod, "_tensor_torch_function", None)
+        if base_tf is not None and getattr(override, "__func__", override) is base_tf:
             return None
     return override
 
 
-def _has_torch_function(*relevant_args):
-    """Truthfully report whether any argument overrides __torch_function__.
-
-    Was `lambda *a, **k: False`, so every torch-function protocol check
-    in downstream code took the "plain tensor" branch and a tensor
-    subclass's override was silently skipped.
-    """
-    for group in relevant_args:
-        items = group if isinstance(group, (tuple, list, set)) else (group,)
-        for item in items:
-            if _torch_function_override(type(item)) is not None:
-                return True
+def _has_torch_function(relevant_args):
+    """Truthfully report whether any element of ``relevant_args`` overrides ``__torch_function__``."""
+    try:
+        items = tuple(relevant_args)
+    except TypeError:
+        raise TypeError("expected a sequence") from None
+    if getattr(_TORCH_FUNCTION_STATE, "depth", 0):
+        return False
+    for item in items:
+        if _torch_function_override(type(item)) is not None:
+            return True
     return False
 
 
-def _handle_torch_function(public_api, relevant_args, *args, **kwargs):
-    for item in (relevant_args or ()):
-        override = _torch_function_override(type(item))
-        if override is None:
+def _has_torch_function_unary(arg):
+    return _torch_function_override(type(arg)) is not None
+
+
+def _has_torch_function_variadic(*args):
+    if getattr(_TORCH_FUNCTION_STATE, "depth", 0):
+        return False
+    for item in args:
+        if _torch_function_override(type(item)) is not None:
+            return True
+    return False
+
+
+def _get_overloaded_args(relevant_args):
+    if getattr(_TORCH_FUNCTION_STATE, "depth", 0):
+        return []
+    overloaded_types = set()
+    overloaded_args = []
+    for arg in relevant_args:
+        arg_type = type(arg)
+        if (
+            arg_type in overloaded_types
+            or arg_type.__dict__.get("_torch_is_base_parameter", False)
+        ):
             continue
-        types_tuple = tuple(type(a) for a in relevant_args)
-        return override(public_api, types_tuple, args, kwargs)
-    return public_api(*args, **kwargs)
+        override = getattr(arg_type, "__torch_function__", None)
+        if override is None or override is _api_c_mod__disabled_torch_function_impl:
+            continue
+        if overloaded_types:
+            overloaded_types.add(arg_type)
+            index = len(overloaded_args)
+            for i, old_arg in enumerate(overloaded_args):
+                if issubclass(arg_type, type(old_arg)):
+                    index = i
+                    break
+            overloaded_args.insert(index, arg)
+        else:
+            overloaded_types = {arg_type}
+            overloaded_args = [arg]
+    return overloaded_args
+
+
+def _handle_torch_function(public_api, relevant_args, *args, **kwargs):
+    overloaded_args = _get_overloaded_args(relevant_args)
+    types = tuple(type(a) for a in overloaded_args)
+    for overloaded_arg in overloaded_args:
+        torch_func_method = overloaded_arg.__torch_function__
+        if (
+            hasattr(torch_func_method, "__self__")
+            and torch_func_method.__self__ is overloaded_arg
+            and torch_func_method is not _api_c_mod__disabled_torch_function_impl
+        ):
+            warnings.warn(
+                "Defining your `__torch_function__ as a plain method is deprecated and "
+                "will be an error in future, please define it as a classmethod.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        result = torch_func_method(public_api, types, args, kwargs)
+        if result is not NotImplemented:
+            return result
+    mod_name = getattr(public_api, "__module__", None)
+    fn_name = getattr(public_api, "__name__", repr(public_api))
+    func_name = "%s.%s" % (mod_name, fn_name) if mod_name else fn_name
+    raise TypeError(
+        "no implementation found for '%s' on types that implement "
+        "__torch_function__: %s" % (func_name, [type(arg) for arg in overloaded_args])
+    )
 
 
 def _parse_to(*args, **kwargs):
@@ -1829,10 +1943,18 @@ def _get_float32_matmul_precision():
 
 def _set_float32_matmul_precision(precision):
     if not isinstance(precision, str):
-        raise TypeError("precision must be a string")
-    precision = precision.lower()
+        raise RuntimeError(
+            "set_float32_matmul_precision expects a str, but got %s"
+            % type(precision).__name__
+        )
     if precision not in ("highest", "high", "medium"):
-        raise ValueError("precision must be one of 'highest', 'high', or 'medium'")
+        warnings.warn(
+            "%s is not one of 'highest', 'high', or 'medium'; the "
+            "currentsetFloat32MatmulPrecision call has no effect." % precision,
+            UserWarning,
+            stacklevel=2,
+        )
+        return None
     _set_precision_tier("matmul", precision)
 
 
@@ -1880,7 +2002,14 @@ def _api_cuda_synchronize(device=None, *a, **k):
     stronger wait is performed. Reported as APPROXIMATE for that reason.
     """
     if device is not None:
-        _cuda_device_index(device)
+        if isinstance(device, bool):
+            raise RuntimeError("invalid argument to exchangeDevice")
+        if isinstance(device, int):
+            idx = int(current_device()) if device < 0 else int(device)
+        else:
+            idx = int(_cuda_device_index(device))
+        if idx >= max(1, int(device_count())):
+            raise RuntimeError("CUDA error: invalid device ordinal")
     return jt.sync_all(True)
 
 
@@ -2519,7 +2648,11 @@ _SDP_BACKEND_FLAGS = {
     "mem_efficient": True,
     "math": True,
     "cudnn": True,
+    "overrideable": True,
 }
+
+_DEFAULT_SDP_PRIORITY_ORDER = [1, 2, 0, 3, 4]
+_SDP_PRIORITY_ORDER = [1, 2, 0, 3, 4]
 
 
 def _enable_sdp_backend(name, enabled=True):
@@ -2557,6 +2690,264 @@ def _api_cuda_backend_enable_cudnn_sdp(enabled=True):
 
 def _api_cuda_backend_cudnn_sdp_enabled():
     return _SDP_BACKEND_FLAGS["cudnn"]
+
+
+def _api_cuda_backend_enable_overrideable_sdp(enabled=True):
+    return _enable_sdp_backend("overrideable", enabled)
+
+
+def _api_cuda_backend_overrideable_sdp_enabled():
+    return _SDP_BACKEND_FLAGS["overrideable"]
+
+
+def _api_c_get_sdp_priority_order():
+    return list(_SDP_PRIORITY_ORDER)
+
+
+def _api_c_set_sdp_priority_order(priority_order):
+    _SDP_PRIORITY_ORDER[:] = [int(x) for x in priority_order]
+    return None
+
+
+class _SDPBackendMeta(type):
+    pass
+
+
+_SDPBackendMeta.__name__ = "pybind11_type"
+_SDPBackendMeta.__qualname__ = "pybind11_type"
+
+
+class SDPBackend(metaclass=_SDPBackendMeta):
+    """pybind11-compatible SDPBackend enum matching ``torch.nn.attention.SDPBackend``."""
+
+    __slots__ = ("_name", "_value")
+    _by_value = {}
+    __members__ = {}
+
+    def __new__(cls, value):
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(
+                f"__init__(): incompatible constructor arguments. Got {type(value).__name__}"
+            )
+        member = cls._by_value.get(value)
+        if member is None:
+            raise ValueError(f"{value} is not a valid SDPBackend")
+        return member
+
+    @classmethod
+    def _define(cls, name, value):
+        inst = object.__new__(cls)
+        inst._name = name
+        inst._value = value
+        cls._by_value[value] = inst
+        cls.__members__[name] = inst
+        setattr(cls, name, inst)
+        return inst
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def value(self) -> int:
+        return self._value
+
+    def __int__(self) -> int:
+        return self._value
+
+    def __index__(self) -> int:
+        return self._value
+
+    def __repr__(self) -> str:
+        return f"<SDPBackend.{self._name}: {self._value}>"
+
+    def __str__(self) -> str:
+        return f"SDPBackend.{self._name}"
+
+    def __hash__(self) -> int:
+        return hash((SDPBackend, self._value))
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, SDPBackend):
+            return self._value == other._value
+        return False
+
+    def __ne__(self, other: object) -> bool:
+        if isinstance(other, SDPBackend):
+            return self._value != other._value
+        return True
+
+    def __reduce__(self):
+        return (SDPBackend, (self._value,))
+
+
+for _b_name, _b_val in (
+    ("ERROR", -1),
+    ("MATH", 0),
+    ("FLASH_ATTENTION", 1),
+    ("EFFICIENT_ATTENTION", 2),
+    ("CUDNN_ATTENTION", 3),
+    ("OVERRIDEABLE", 4),
+):
+    SDPBackend._define(_b_name, _b_val)
+
+SDPBackend.__module__ = "torch.nn.attention"
+SDPBackend.__name__ = "SDPBackend"
+SDPBackend.__qualname__ = "SDPBackend"
+
+
+class _Pybind11ClassMeta(type):
+    pass
+
+
+_Pybind11ClassMeta.__name__ = "pybind11_type"
+_Pybind11ClassMeta.__qualname__ = "pybind11_type"
+
+
+class SDPAParams(metaclass=_Pybind11ClassMeta):
+    """Parameter bundle matching ``torch.backends.cuda.SDPAParams``."""
+
+    def __init__(
+        self,
+        query,
+        key,
+        value,
+        attn_mask,
+        dropout,
+        is_causal,
+        enable_gqa=False,
+    ):
+        self.query = query
+        self.key = key
+        self.value = value
+        self.attn_mask = attn_mask
+        self.dropout = float(dropout)
+        self.is_causal = bool(is_causal)
+        self.enable_gqa = bool(enable_gqa)
+
+
+def is_flash_attention_available():
+    import importlib.util as _ilu
+    if getattr(jt.compiler, "has_cuda", False) or getattr(jt, "has_cuda", False):
+        return True
+    return _ilu.find_spec("jittor.backends.cuda") is not None
+
+
+def _sdp_device_type(tensor):
+    dev = getattr(tensor, "device", None)
+    return getattr(dev, "type", str(dev)) if dev is not None else "cpu"
+
+
+def _sdp_dtype_str(tensor):
+    dt = getattr(tensor, "dtype", None)
+    s = str(dt)
+    return s[6:] if s.startswith("torch.") else s
+
+
+def _sdp_check_common(params, debug):
+    q, k, v = params.query, params.key, params.value
+    if q is None or k is None or v is None:
+        if debug:
+            warnings.warn("All of query, key, and value tensors must be non-null.", UserWarning, stacklevel=3)
+        return False
+    if q.dim() != 4 or k.dim() != 4 or v.dim() != 4:
+        if debug:
+            warnings.warn("Both fused kernels require query, key and value to be 4 dimensional.", UserWarning, stacklevel=3)
+        return False
+    q_dev = _sdp_device_type(q)
+    if q_dev != "cuda" or _sdp_device_type(k) != "cuda" or _sdp_device_type(v) != "cuda":
+        if debug:
+            warnings.warn("All inputs must be on CUDA device.", UserWarning, stacklevel=3)
+        return False
+    q_dt = _sdp_dtype_str(q)
+    if q_dt != _sdp_dtype_str(k) or q_dt != _sdp_dtype_str(v):
+        if debug:
+            warnings.warn("All inputs must have the same dtype.", UserWarning, stacklevel=3)
+        return False
+    if any(int(s) == 0 for t in (q, k, v) for s in t.shape):
+        if debug:
+            warnings.warn("Inputs with zero-sized dimensions are not supported by fused kernels.", UserWarning, stacklevel=3)
+        return False
+    hq, hk, hv = int(q.shape[1]), int(k.shape[1]), int(v.shape[1])
+    if params.enable_gqa:
+        if hk != hv or hk <= 0 or (hq % hk) != 0:
+            if debug:
+                warnings.warn("Grouped query attention requires query heads to be a multiple of key/value heads.", UserWarning, stacklevel=3)
+            return False
+    elif not (hq == hk == hv):
+        if debug:
+            warnings.warn("Non-GQA fused attention requires matching head counts across query, key, and value.", UserWarning, stacklevel=3)
+        return False
+    if int(q.shape[0]) != int(k.shape[0]) or int(q.shape[0]) != int(v.shape[0]):
+        if debug:
+            warnings.warn("Batch sizes of query, key, and value must match.", UserWarning, stacklevel=3)
+        return False
+    if int(k.shape[2]) != int(v.shape[2]) or int(q.shape[3]) != int(k.shape[3]):
+        if debug:
+            warnings.warn("Sequence length of key/value and head dimension of query/key must match.", UserWarning, stacklevel=3)
+        return False
+    return True
+
+
+def can_use_flash_attention(params, debug=False):
+    if not is_flash_attention_available():
+        if debug:
+            warnings.warn("Flash attention was not compiled for this build.", UserWarning, stacklevel=2)
+        return False
+    if not _SDP_BACKEND_FLAGS["flash"]:
+        if debug:
+            warnings.warn("Flash attention has been runtime disabled.", UserWarning, stacklevel=2)
+        return False
+    if not _sdp_check_common(params, debug):
+        return False
+    if params.attn_mask is not None:
+        if debug:
+            warnings.warn("Flash attention does not support non-null attn_mask.", UserWarning, stacklevel=2)
+        return False
+    q_dt = _sdp_dtype_str(params.query)
+    if q_dt not in ("float16", "bfloat16"):
+        if debug:
+            warnings.warn(
+                f"Expected query, key and value to all be of dtype: {{Half, BFloat16}}. Got Query dtype: {params.query.dtype}.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return False
+    d_q = int(params.query.shape[3])
+    d_v = int(params.value.shape[3])
+    if d_q != d_v or d_q > 256:
+        if debug:
+            warnings.warn("Flash attention requires head_dim <= 256 and matching value head_dim.", UserWarning, stacklevel=2)
+        return False
+    return True
+
+
+def can_use_efficient_attention(params, debug=False):
+    if not _SDP_BACKEND_FLAGS["mem_efficient"]:
+        if debug:
+            warnings.warn("Efficient attention has been runtime disabled.", UserWarning, stacklevel=2)
+        return False
+    if not _sdp_check_common(params, debug):
+        return False
+    q_dt = _sdp_dtype_str(params.query)
+    if q_dt not in ("float16", "bfloat16", "float32"):
+        if debug:
+            warnings.warn(
+                f"Expected query, key and value to all be of dtype: {{Half, BFloat16, Float}}. Got Query dtype: {params.query.dtype}.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return False
+    mask = params.attn_mask
+    if mask is not None:
+        m_dt = _sdp_dtype_str(mask)
+        if _sdp_device_type(mask) != "cuda" or m_dt not in (q_dt, "bool"):
+            if debug:
+                warnings.warn("Efficient attention attn_mask must be on CUDA with matching dtype or bool.", UserWarning, stacklevel=2)
+            return False
+    return True
 
 
 def _api_mps_is_available():
@@ -2650,7 +3041,8 @@ def _api_mod_max_memory_allocated(*a, **k):
 
 
 def _api_overrides_get_default_nowrap_functions():
-    return set()
+    from ..tensor.subclass_support import _get_default_nowrap_functions
+    return _get_default_nowrap_functions(_cuda_target())
 
 
 def _api_c_mod__get_tracing_state():

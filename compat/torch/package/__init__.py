@@ -60,6 +60,7 @@ import importlib
 import io
 import itertools
 import json
+import platform
 import os
 import sys
 import weakref
@@ -103,7 +104,7 @@ class PackagingError(Exception):
     """
 
 
-class EmptyMatchError(PackagingError):
+class EmptyMatchError(Exception):
     """A pattern matched no source modules.
 
     Source patterns are not implemented here; the class exists so callers that
@@ -186,28 +187,34 @@ class OrderedImporter(Importer):
     """Try a sequence of importers in order; the first answer wins."""
 
     def __init__(self, *importers):
-        if not importers:
-            raise ValueError("OrderedImporter requires at least one importer")
-        for importer in importers:
-            if not isinstance(importer, Importer):
-                raise TypeError(
-                    "OrderedImporter arguments must be Importer instances, got %r"
-                    % (type(importer),))
-        self._importers = tuple(importers)
+        self._importers = list(importers)
+
+    @staticmethod
+    def _check_importer(importer):
+        if not isinstance(importer, Importer):
+            raise TypeError(
+                "%r is not a Importer. All importers in OrderedImporter must "
+                "inherit from Importer." % (importer,)
+            )
+        return importer
 
     def import_module(self, module_name):
         error = None
         for importer in self._importers:
+            self._check_importer(importer)
             try:
                 return importer.import_module(module_name)
             except ImportError as exc:
                 if error is None:
                     error = exc
-        raise error if error is not None else ImportError(module_name)
+        raise error if error is not None else ModuleNotFoundError(
+            "No module named %r" % (module_name,)
+        )
 
     def get_name(self, obj, name=None):
         error = None
         for importer in self._importers:
+            self._check_importer(importer)
             try:
                 return importer.get_name(obj, name)
             except (ObjNotFoundError, ObjMismatchError) as exc:
@@ -218,6 +225,7 @@ class OrderedImporter(Importer):
     def whichmodule(self, obj, name):
         error = None
         for importer in self._importers:
+            self._check_importer(importer)
             try:
                 return importer.whichmodule(obj, name)
             except (ObjNotFoundError, ObjMismatchError) as exc:
@@ -292,8 +300,8 @@ class PackageExporter(object):
             raise TypeError(
                 "PackageExporter expects a filename or a binary file-like "
                 "object, got %r" % (type(f),))
-        self._zip = zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED)
-        self._zip.writestr(_VERSION_RECORD, _FORMAT + "\n")
+        self.zip_file = zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED)
+        self.zip_file.writestr(_VERSION_RECORD, _FORMAT + "\n")
         self._entries = collections.OrderedDict()
         self._written = set()
         self._closed = False
@@ -310,9 +318,10 @@ class PackageExporter(object):
         return False
 
     def get_unique_id(self):
-        """Return a process-unique ``<torch_package_N>`` style identifier."""
+        """Return an exporter-unique decimal identifier starting at ``'0'``."""
+        ret = str(self._unique_id)
         self._unique_id += 1
-        return "<torch_package_%d>" % (self._unique_id,)
+        return ret
 
     def save_pickle(self, package, resource, obj, dependencies=True,
                     pickle_protocol=3):
@@ -338,22 +347,27 @@ class PackageExporter(object):
         self._write(package, resource, text.encode("utf-8"), "text")
 
     def save_binary(self, package, resource, binary):
-        """Store raw bytes ``binary`` under ``package.resource``."""
-        if not isinstance(binary, (bytes, bytearray, memoryview)):
-            raise TypeError("binary must be bytes-like, got %r" % (type(binary),))
-        self._write(package, resource, bytes(binary), "binary")
+        """Store raw bytes (or UTF-8-encoded ``str``) ``binary`` under ``package.resource``."""
+        if isinstance(binary, str):
+            payload = binary.encode("utf-8")
+        elif isinstance(binary, (bytes, bytearray, memoryview)):
+            payload = bytes(binary)
+        else:
+            raise TypeError("binary must be bytes-like or str, got %r" % (type(binary),))
+        self._write(package, resource, payload, "binary")
 
     def _write(self, package, resource, payload, kind):
-        if self._closed:
-            raise ValueError("cannot save into a closed PackageExporter")
+        zf = self.zip_file
         _validate_package(package)
         _validate_resource(resource)
         path = _record_path(package, resource)
         if path in self._written:
-            raise ValueError(
-                "resource %r in package %r resolves to %r, which was already "
-                "written to this archive" % (resource, package, path))
-        self._zip.writestr(path, payload)
+            display_name = "%s/%s" % (package.replace(".", "/"), resource)
+            raise AssertionError(
+                "Tried to write file %r, but it already exists in this "
+                "archive. Please file a bug." % (display_name,)
+            )
+        zf.writestr(path, payload)
         self._written.add(path)
         self._entries[(package, resource)] = {
             "package": package,
@@ -367,7 +381,7 @@ class PackageExporter(object):
     def _manifest(self):
         return {
             "format": _FORMAT,
-            "python_version": sys.version,
+            "python_version": platform.python_version(),
             "entries": list(self._entries.values()),
         }
 
@@ -376,8 +390,9 @@ class PackageExporter(object):
         if self._closed:
             return
         manifest = json.dumps(self._manifest(), indent=1, sort_keys=True)
-        self._zip.writestr(_MANIFEST_RECORD, manifest.encode("utf-8"))
-        self._zip.close()
+        self.zip_file.writestr(_MANIFEST_RECORD, manifest.encode("utf-8"))
+        self.zip_file.close()
+        del self.zip_file
         self._closed = True
         if self.buffer is not None:
             self.buffer.flush()
@@ -385,7 +400,8 @@ class PackageExporter(object):
     def _close_without_manifest(self):
         if self._closed:
             return
-        self._zip.close()
+        self.zip_file.close()
+        del self.zip_file
         self._closed = True
         if self.buffer is not None:
             self.buffer.flush()
@@ -475,14 +491,16 @@ class PackageImporter(Importer):
         try:
             self._zip = zipfile.ZipFile(source, "r")
         except zipfile.BadZipFile as exc:
-            raise ImportError(
-                "torch.package.PackageImporter: %r is not a zip archive, so it "
-                "is not a torch.package archive" % (self.filename,)) from exc
+            raise RuntimeError(
+                "PytorchStreamReader failed reading zip archive: not a ZIP archive. "
+                "torch.package.PackageImporter: %r is not a zip archive"
+                % (self.filename,)
+            ) from exc
         self.modules = {}
         self.extern_modules = []
         try:
             self._entries = self._read_manifest()
-        except ImportError:
+        except RuntimeError:
             self._zip.close()
             raise
         self._id = "<torch_package_%d>" % (next(_IMPORTER_IDS))
@@ -502,7 +520,7 @@ class PackageImporter(Importer):
         try:
             raw = self._zip.read(_MANIFEST_RECORD)
         except KeyError:
-            raise ImportError(
+            raise RuntimeError(
                 "torch.package.PackageImporter: archive %r has no %s record. "
                 "It was either written by an exporter that never reached "
                 "close(), or it is a PyTorch torch.package archive, whose "
@@ -511,11 +529,11 @@ class PackageImporter(Importer):
         try:
             data = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
-            raise ImportError(
+            raise RuntimeError(
                 "torch.package.PackageImporter: archive %r has an unreadable "
                 "%s record" % (self.filename, _MANIFEST_RECORD)) from exc
         if not isinstance(data, dict) or data.get("format") != _FORMAT:
-            raise ImportError(
+            raise RuntimeError(
                 "torch.package.PackageImporter: archive %r declares format %r; "
                 "this Jittor implementation reads %r only"
                 % (self.filename,
@@ -525,25 +543,25 @@ class PackageImporter(Importer):
         record_paths = {}
         for item in data.get("entries", []):
             if not isinstance(item, dict):
-                raise ImportError(
+                raise RuntimeError(
                     "torch.package.PackageImporter: archive %r has a malformed "
                     "manifest entry" % (self.filename,))
             try:
                 package = _validate_package(item.get("package"))
                 resource = _validate_resource(item.get("resource"))
             except ValueError as exc:
-                raise ImportError(
+                raise RuntimeError(
                     "torch.package.PackageImporter: archive %r has a malformed "
                     "manifest entry: %s" % (self.filename, exc)) from exc
             expected = _record_path(package, resource)
             if item.get("path") != expected:
-                raise ImportError(
+                raise RuntimeError(
                     "torch.package.PackageImporter: archive %r maps %s.%s to %r, "
                     "expected %r"
                     % (self.filename, package, resource, item.get("path"),
                        expected))
             if expected in record_paths:
-                raise ImportError(
+                raise RuntimeError(
                     "torch.package.PackageImporter: archive %r records %r twice "
                     "(%s.%s and %s.%s)"
                     % (self.filename, expected, record_paths[expected][0],
