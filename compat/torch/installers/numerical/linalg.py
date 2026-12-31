@@ -1284,10 +1284,8 @@ def cov(input, *, correction=1, fweights=None, aweights=None):
             # float64 weights with complex64 input promote to complex128 instead
             # of downcasting weights to float32 -> inf, while int64 fweights do
             # not spuriously widen float32/complex64 outputs to 64-bit.
-            out_dt = x
-            for rw in raw_weights:
-                out_dt = target.result_type(out_dt, rw)
-            out_dtype = _dtype_to_str(out_dt)
+            from ..core import _result_type_many
+            out_dtype = _result_type_many(x, *raw_weights)
             is_cplx = str(out_dtype).startswith("complex")
             w_real_dtype = _dtype_to_str(w.dtype)
             if is_cplx and out_dtype == "complex128" and w_real_dtype != "float64":

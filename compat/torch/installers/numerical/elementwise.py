@@ -846,6 +846,7 @@ def div(input, other, *, rounding_mode=None, out=None):
 
 def _div_result(input, other, rounding_mode):
     from . import _native_div, jt
+    from ..core import _has_wide_unsigned_operand, result_type
     from ...frontend import check_meta_binary_devices as _check_meta_binary_devices
 
     _check_meta_binary_devices(input, other)
@@ -853,6 +854,14 @@ def _div_result(input, other, rounding_mode):
         raise RuntimeError(
             "div expected rounding_mode to be one of None, 'trunc', or 'floor' "
             "but found %r" % (rounding_mode,))
+    if _has_wide_unsigned_operand(input, other):
+        if rounding_mode is None:
+            return input / other
+        promoted = result_type(input, other)
+        if input.dtype != promoted:
+            input = input.cast(promoted)
+        if other.dtype != promoted:
+            other = other.cast(promoted)
     if rounding_mode is None:
         return _native_div(input, other)
     floored = jt.floor_divide(input, other)

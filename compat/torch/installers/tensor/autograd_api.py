@@ -85,7 +85,8 @@ def _rg_set(self, v):
     _context = get_install_context(_owner.jt)
     _native = _context.state["tensor_native_api"]
     _native_requires_grad = _native['_native_requires_grad']
-    v = bool(v)
+    if not isinstance(v, bool):
+        raise RuntimeError("requires_grad must be a bool")
     if v:
         if self._is_inference() and not _owner.jt.core._is_inference_mode_enabled():
             raise RuntimeError(
@@ -126,9 +127,14 @@ def _rg_set(self, v):
         _register_leaf(self)
 
 
-def requires_grad_(self, v=True):
-    self.requires_grad = v
-    if v:
+def requires_grad_(self, requires_grad=True):
+    if not isinstance(requires_grad, bool):
+        raise TypeError(
+            "requires_grad_(): argument 'requires_grad' (position 1) must be bool, "
+            f"not {type(requires_grad).__name__}"
+        )
+    self.requires_grad = requires_grad
+    if requires_grad:
         _register_leaf(self)
     return self
 

@@ -119,6 +119,7 @@ from .method_api import (
     _complex_scalar_var,
     _copy_,
     _optimizer_update,
+    _data_delete,
     _data_get,
     _data_owner_uses_device,
     _data_set,
@@ -841,7 +842,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     # `param.data = new_tensor`). jittor's native Var.data returns a numpy
     # ndarray, breaking `param.data.to(...)`. Override to torch semantics.
     if not getattr(Var, "_data_wrapped", False):
-        Var.data = property(_data_get, _data_set)
+        Var.data = property(_data_get, _data_set, _data_delete)
         Var._data_wrapped = True
     _install_data_getter_fastpath(g, Var)
 
