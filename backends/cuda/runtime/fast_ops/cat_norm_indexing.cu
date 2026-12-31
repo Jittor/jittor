@@ -4467,7 +4467,7 @@ uint64_t cuda_fast_ops_test_slice_write_vec16_count() {
 
 // ============================================================================
 // Fused SwiGLU silu(x) * y (FP32 opmath for f32/f16/bf16; optional intermediate
-// FP16/BF16 SiLU boundary rounding for inference F.silu(x) * y fusion)
+// FP16/BF16 SiLU boundary rounding for F.silu(x) * y fusion)
 // ============================================================================
 template <int DTYPE, bool ROUND_SILU>
 __global__ void k_silu_mul_scalar(
@@ -4570,6 +4570,81 @@ void cuda_fast_silu_mul(const void* x, const void* y, void* out, int64_t n, int 
     }
     checkCudaErrors(cudaGetLastError());
 }
+namespace {
+// Keep the two narrow boundaries of the unfused graph. In particular
+// silu_f32 divides by the denominator; multiplying by its reciprocal is
+// not bit-equivalent. Share expf with the strict SiLU derivative.
+template <int DT>
+__device__ __forceinline__ float swiglu_round(float v) {
+    if constexpr (DT == 2) return bf16_bits_to_f32(f32_to_bf16_bits(v));
+    if constexpr (DT == 1) return fp16_bits_to_f32(f32_to_fp16_bits(v));
+    return v;
+}
+
+template <typename T, int N>
+struct alignas(sizeof(T) * N) SwigluPack { T lane[N]; };
+
+template <int DT, typename Pack>
+__global__ void k_swiglu_grad(
+    const Pack* x, const Pack* y, const Pack* dout, Pack* dx, Pack* dy, int64_t n
+) {
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n; i += int64_t(gridDim.x) * blockDim.x) {
+        const Pack a = x[i], b = y[i], d = dout[i];
+        Pack gx, gy;
+        constexpr int lanes = sizeof(Pack) / sizeof(a.lane[0]);
+        #pragma unroll
+        for (int j = 0; j < lanes; ++j) {
+            const float gate = load_elem_f32<DT>(a.lane, j);
+            const float up = load_elem_f32<DT>(b.lane, j);
+            const float grad = load_elem_f32<DT>(d.lane, j);
+            const float ds = swiglu_round<DT>(__fmul_rn(grad, up));
+            const float denom = __fadd_rn(1.f, ::expf(-gate));
+            const float s = swiglu_round<DT>(__fdiv_rn(gate, denom));
+            // Match silu_grad_eval_f32<1>, including the negative tail.
+            const float sig = __fdiv_rn(1.f, denom);
+            const float inner = __fadd_rn(1.f, __fmul_rn(gate, __fsub_rn(1.f, sig)));
+            const float deriv = gate < -88.f ? 0.f : __fmul_rn(sig, inner);
+            store_elem_f32<DT>(gx.lane, j, __fmul_rn(ds, deriv));
+            store_elem_f32<DT>(gy.lane, j, __fmul_rn(grad, s));
+        }
+        dx[i] = gx;
+        dy[i] = gy;
+    }
+}
+
+template <int DT, typename T, int N>
+static void launch_swiglu_grad(
+    const void* x, const void* y, const void* g, void* dx, void* dy, int64_t n
+) {
+    using Pack = SwigluPack<T, N>;
+    k_swiglu_grad<DT, Pack><<<grid_blocks(n / N), 256, 0, fast_ops_stream()>>>(
+        static_cast<const Pack*>(x), static_cast<const Pack*>(y), static_cast<const Pack*>(g),
+        static_cast<Pack*>(dx), static_cast<Pack*>(dy), n / N);
+}
+
+} // namespace
+
+EXTERN_LIB void cuda_fast_swiglu_grad(
+    const void* x, const void* y, const void* g, void* dx, void* dy, int64_t n, int dtype_id
+) {
+    const bool aligned = is_aligned16(x) && is_aligned16(y) && is_aligned16(g)
+        && is_aligned16(dx) && is_aligned16(dy);
+    auto launch = [&](auto dt) {
+        constexpr int id = decltype(dt)::value;
+        using T = typename std::conditional<id == 0, float, uint16_t>::type;
+        constexpr int width = 16 / sizeof(T);
+        if (aligned && n % width == 0)
+            launch_swiglu_grad<id, T, width>(x, y, g, dx, dy, n);
+        else
+            launch_swiglu_grad<id, T, 1>(x, y, g, dx, dy, n);
+    };
+    if (dtype_id == 0) launch(std::integral_constant<int, 0>{});
+    else if (dtype_id == 1) launch(std::integral_constant<int, 1>{});
+    else launch(std::integral_constant<int, 2>{});
+    checkCudaErrors(cudaGetLastError());
+}
+
 namespace {
 
 __global__ void k_sum_lastdim_warp_f32(

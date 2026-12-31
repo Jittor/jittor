@@ -17,6 +17,7 @@ struct CloneOp : Op {
     bool supports_eager_storage_view() const override { return !pending_dynamic_inputs; }
     bool input_layout_unresolved = false;
     bool preserve_storage_version = false;
+    bool separate_history = false;
     bool has_unresolved_storage_layout() const override {
         return needs_shape_reinfer() && input_layout_unresolved;
     }
@@ -24,6 +25,8 @@ struct CloneOp : Op {
     CloneOp(Var* x);
     // @pybind(None)
     CloneOp(Var* x, bool detached);
+    // @pybind(None)
+    CloneOp(Var* x, Var* history);
     
     const char* name() const override { return "clone"; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;

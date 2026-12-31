@@ -5,6 +5,8 @@
 // ***************************************************************
 #include "ops/elementwise/fast_silu_op.h"
 #include "core/var.h"
+#include "core/grad.h"
+#include "core/graph.h"
 #include "ops/op_register.h"
 #include "runtime/cuda_fast_ops.h"
 #include "runtime/device.h"
@@ -22,7 +24,7 @@ static int fast_silu_dtype_id(NanoString dt) {
     return -1;
 }
 
-FastSiluOp::FastSiluOp(Var* x) : x(x), y(nullptr), dout(nullptr), out(nullptr), bwd_mode(0) {
+FastSiluOp::FastSiluOp(Var* x) : x(x), y(nullptr), dout(nullptr), out(nullptr), dy(nullptr), bwd_mode(0) {
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_silu requires CUDA";
     if (!x->is_contiguous()) {
         VarPtr xc = contiguous_storage(x);
@@ -45,7 +47,7 @@ FastSiluOp::FastSiluOp(Var* x) : x(x), y(nullptr), dout(nullptr), out(nullptr), 
     }
 }
 
-FastSiluOp::FastSiluOp(Var* x, Var* y) : x(x), y(y), dout(nullptr), out(nullptr), bwd_mode(0) {
+FastSiluOp::FastSiluOp(Var* x, Var* y) : x(x), y(y), dout(nullptr), out(nullptr), dy(nullptr), bwd_mode(0) {
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_silu requires CUDA";
     USER_CHECK(x->dtype() == y->dtype()) << "fast_silu fused mul dtype mismatch";
     if (!x->is_contiguous() || !y->is_contiguous()) {
@@ -76,19 +78,16 @@ FastSiluOp::FastSiluOp(Var* x, Var* y) : x(x), y(y), dout(nullptr), out(nullptr)
 
 FastSiluOp::FastSiluOp(Var* x, Var* dout, int bwd_mode)
     : x(x), y(bwd_mode == 4 ? dout : nullptr), dout(bwd_mode == 4 ? nullptr : dout),
-      out(nullptr), bwd_mode(bwd_mode) {
+      out(nullptr), dy(nullptr), bwd_mode(bwd_mode) {
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_silu requires CUDA";
     USER_CHECK(bwd_mode == 1 || bwd_mode == 3 || bwd_mode == 4)
         << "fast_silu invalid 2-input mode";
     int dt = fast_silu_dtype_id(x->dtype());
     USER_CHECK(dt >= 0) << "fast_silu requires float32/float16/bfloat16";
     if (bwd_mode == 4) {
-        // Mode 4: inference-only rounded-intermediate silu(x) * y fusion that
-        // preserves the FP16/BF16 SiLU dtype boundary without changing the
-        // differentiable 2-input FastSiluOp(x, y) FP32-opmath contract.
+        // Mode 4 preserves the rounded SiLU boundary of two public ops.
+        // The explicit two-input FastSiluOp still uses FP32 intermediates.
         USER_CHECK(x->dtype() == y->dtype()) << "fast_silu fused mul dtype mismatch";
-        USER_CHECK(runtime_flag_no_grad() || (x->is_stop_grad() && y->is_stop_grad()))
-            << "fast_silu mode 4 is inference-only";
         if (!x->is_contiguous() || !y->is_contiguous()) {
             VarPtr xc = x->is_contiguous() ? VarPtr() : contiguous_storage(x);
             VarPtr yc = y->is_contiguous() ? VarPtr() : contiguous_storage(y);
@@ -100,7 +99,13 @@ FastSiluOp::FastSiluOp(Var* x, Var* dout, int bwd_mode)
         set_flag(OpFlags::_cpu, 0);
         set_flag(OpFlags::_manual_set_vnbb);
         out = create_output(nullptr, x->dtype());
-        out->set_stop_grad();
+        if (runtime_flag_no_grad() || (x->is_stop_grad() && y->is_stop_grad())) {
+            out->set_stop_grad();
+        } else {
+            set_flag(OpFlags::_grads);
+            x->set_flag(VarFlags::_needed_by_backward);
+            if (!x->is_stop_grad()) y->set_flag(VarFlags::_needed_by_backward);
+        }
         return;
     }
     int ddt = fast_silu_dtype_id(dout->dtype());
@@ -130,7 +135,7 @@ FastSiluOp::FastSiluOp(Var* x, Var* dout, int bwd_mode)
 }
 
 FastSiluOp::FastSiluOp(Var* x, Var* dout, Var* y, int bwd_mode)
-    : x(x), y(y), dout(dout), out(nullptr), bwd_mode(bwd_mode) {
+    : x(x), y(y), dout(dout), out(nullptr), dy(nullptr), bwd_mode(bwd_mode) {
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_silu requires CUDA";
     USER_CHECK(bwd_mode == 2) << "fast_silu invalid 3-input bwd_mode";
     USER_CHECK(x->dtype() == y->dtype()) << "fast_silu fused mul dtype mismatch";
@@ -166,16 +171,147 @@ FastSiluOp::FastSiluOp(Var* x, Var* dout, Var* y, int bwd_mode)
     }
 }
 
+// This private view represents the SiLU node of an unobservable temporary.
+// No activation buffer is allocated. Its single consumer reads the gate and
+// computes rounded SiLU and multiply in the same kernel.
+FastSiluOp::FastSiluOp(Var* x, int mode) : FastSiluOp(x) {
+    USER_CHECK((mode == kSiluEdge || mode == kMaterializeSilu) && x->is_contiguous())
+        << "invalid internal SiLU mode";
+    bwd_mode = mode;
+}
+
+FastSiluOp::FastSiluOp(Var* left, Var* right, bool reversed)
+    : FastSiluOp(reversed ? right : left, reversed ? left : right, 4) {
+    this->reversed = reversed;
+    ns = ns_multiply;
+}
+
+bool FastSiluOp::saves_input_for_backward(int index) const {
+    auto active = [](Var* v) {
+        return v && !v->is_stop_grad() && !v->flag(VarFlags::_requires_grad_disabled);
+    };
+    const bool dx = active(x), du = active(y), dg = active(dout);
+    if (bwd_mode == kDualGrad || bwd_mode == kMaterializeSilu) return false;
+    if (!dout) {
+        if (index == int(reversed)) return dx || du;
+        return index == int(!reversed) && y && dx;
+    }
+    // Backward modes take (x, dout[, up]). A derivative with respect to
+    // a factor only needs the other factors and the original gate.
+    if (index == 0) return dx || dg || du;
+    if (index == 1) return dx || du;
+    return index == 2 && y && (dx || dg);
+}
+
+// Internal first-order backward only. During create_graph we build the
+// separate differentiable operations below instead.
+FastSiluOp::FastSiluOp(Var* x, Var* y, Var* dout)
+    : x(x), y(y), dout(dout), out(nullptr), dy(nullptr), bwd_mode(kDualGrad) {
+    USER_CHECK(accelerator_backend_id() == BackendId::Cuda && !current_grad_create_graph())
+        << "rounded SwiGLU dual backward requires first-order CUDA gradients";
+    USER_CHECK(x->dtype() == y->dtype() && x->dtype() == dout->dtype()
+            && fast_silu_dtype_id(x->dtype()) >= 0)
+        << "rounded SwiGLU backward dtype mismatch";
+    USER_CHECK(x->is_contiguous() && y->is_contiguous() && dout->is_contiguous())
+        << "rounded SwiGLU backward requires contiguous inputs";
+    set_flag(OpFlags::_cuda, 1);
+    set_flag(OpFlags::_cpu, 0);
+    set_flag(OpFlags::_manual_set_vnbb);
+    out = create_output(nullptr, x->dtype());
+    dy = create_output(nullptr, y->dtype());
+    out->set_stop_grad();
+    dy->set_stop_grad();
+}
+
+void FastSiluOp::grads(Var** douts, VarPtr* dins) {
+    Var* g = douts[0];
+    if (!g) return;
+    const int gate_slot = reversed ? 1 : 0;
+    const int up_slot = 1 - gate_slot;
+    Var* x = input(gate_slot);
+    Var* y = input(up_slot);
+    auto needed = [&](Var* value) {
+        return !value->is_stop_grad() && !is_requires_grad_disabled_edge(value, this)
+            && grad_input_reachable(value);
+    };
+    const bool need_x = needed(x);
+    const bool need_y = needed(y);
+    // Node hooks may be registered after forward. They must see and be able
+    // to replace d_silu before the SiLU derivative is applied.
+    // A higher-order materialization can also feed d_silu. Accumulate
+    // all contributions at the activation before taking its derivative.
+    if (!current_grad_create_graph() && need_x && need_y && x->_outputs.size() == 1
+            && g->is_contiguous()
+            && g->shape == x->shape && g->dtype() == x->dtype()
+            && !autograd_node_hooks_active_count.load(std::memory_order_relaxed)) {
+        static auto both = op_constructor<vector<VarPtr>, Var*, Var*, Var*>("fast_silu");
+        auto grads = both(x, y, g);
+        if (ns == ns_multiply) mark_precomputed_grad(x, grads[0].ptr);
+        dins[gate_slot] = move(grads[0]);
+        dins[up_slot] = move(grads[1]);
+        return;
+    }
+    static auto mul = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
+    static auto cast = op_constructor<VarPtr, Var*, NanoString>("unary");
+    static auto silu = op_constructor<VarPtr, Var*>("fast_silu");
+    static auto silu_grad = op_constructor<VarPtr, Var*, Var*, int>("fast_silu");
+    auto product = [&](Var* other) {
+        auto v = mul(other, g, ns_multiply);
+        if (v->dtype() != x->dtype()) v = cast(v.ptr, x->dtype());
+        return v;
+    };
+    if (need_x) {
+        auto ds = product(y);
+        dins[gate_slot] = ns == ns_multiply ? move(ds) : silu_grad(x, ds.ptr, 1);
+    }
+    if (need_y) {
+        // Reconstruct the activation value from the private edge's gate
+        // storage. Keep that edge in the graph so its original node hooks
+        // and SiLU derivative run when a mixed derivative traverses it.
+        static auto materialize = op_constructor<VarPtr, Var*, int>("fast_silu");
+        auto s = ns == ns_multiply && current_grad_create_graph()
+            ? materialize(x, kMaterializeSilu) : silu(x);
+        dins[up_slot] = product(s.ptr);
+    }
+}
+
 VarPtr FastSiluOp::grad(Var* out_v, Var* g, Var* v, int v_index) {
-    (void)out_v;
     (void)v;
+    // UnpackSavedOpGuard replaces the graph slots, not the execution
+    // pointers cached by FastSiluOp. Read the live operands for this VJP.
+    Var* x = input(0);
+    const bool fused_forward = bwd_mode == 0 && _inputs.size() > 1 && !_inputs[1].is_control();
+    Var* y = bwd_mode == 2 ? input(2) : (fused_forward ? input(1) : nullptr);
+    Var* dout = bwd_mode >= 1 && bwd_mode <= 3 ? input(1) : nullptr;
+    VarPtr saved_x, saved_y, saved_dout;
+    if (has_packed_saved_tensors() && current_grad_create_graph()) {
+        static auto reconnect = op_constructor<VarPtr, Var*, Var*>("clone");
+        auto restore = [](Var*& value, Var* original, VarPtr& hold) {
+            if (value && value != original && !original->is_stop_grad()
+                    && !original->flag(VarFlags::_requires_grad_disabled)) {
+                hold = reconnect(value, original);
+                value = hold.ptr;
+            }
+        };
+        restore(x, this->x, saved_x);
+        restore(y, this->y, saved_y);
+        restore(dout, this->dout, saved_dout);
+    }
     static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
     static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
     static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
     static auto make_number = op_constructor<VarPtr, float, Var*>("number");
     static auto make_broadcast = op_constructor<VarPtr, Var*, NanoVector, NanoVector>("broadcast_to");
 
-    USER_CHECK(bwd_mode != 4) << "fast_silu mode 4 is inference-only";
+    // Materialization changes physical representation only. The logical
+    // activation is its input, whose derivative must execute exactly once.
+    if (bwd_mode == kMaterializeSilu) return g;
+    if (bwd_mode == kSiluEdge) {
+        if (is_precomputed_grad(out_v, g)) return g;
+        static auto silu_grad = op_constructor<VarPtr, Var*, Var*, int>("fast_silu");
+        return silu_grad(x, g, 1);
+    }
+    USER_CHECK(bwd_mode < 4) << "unexpected rounded SwiGLU gradient mode";
     if (bwd_mode == 0) {
         static auto make_bwd2 = op_constructor<VarPtr, Var*, Var*, int>("fast_silu");
         static auto make_bwd3 = op_constructor<VarPtr, Var*, Var*, Var*, int>("fast_silu");
@@ -288,15 +424,20 @@ void FastSiluOp::infer_shape() {
     if (y) USER_CHECK(x->shape == y->shape) << "fast_silu fused mul shape mismatch";
     if (dout) USER_CHECK(x->shape == dout->shape) << "fast_silu bwd shape mismatch";
     out->set_shape(x->shape);
+    if (bwd_mode == kSiluEdge) out->share_with(x);
+    if (dy) dy->set_shape(x->shape);
 }
 
 void FastSiluOp::run() {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!out->num) return;
+    if (!out->num || bwd_mode == kSiluEdge) return;
     int dt = fast_silu_dtype_id(x->dtype());
-    if (bwd_mode == 4) {
+    if (bwd_mode == kDualGrad) {
+        cuda_fast_swiglu_grad(x->mem_ptr, y->mem_ptr, dout->mem_ptr,
+            out->mem_ptr, dy->mem_ptr, out->num, dt);
+    } else if (bwd_mode == 4) {
         cuda_fast_silu_mul(x->mem_ptr, y->mem_ptr, out->mem_ptr, out->num, dt, 1);
-    } else if (bwd_mode != 0) {
+    } else if (bwd_mode != 0 && bwd_mode != kMaterializeSilu) {
         int ddt = fast_silu_dtype_id(dout->dtype());
         cuda_fast_silu_grad(
             x->mem_ptr, dout->mem_ptr, y ? y->mem_ptr : nullptr,

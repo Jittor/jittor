@@ -107,6 +107,23 @@ inline bool is_backward_leaf(Var* v) {
 }
 
 bool current_grad_retain_graph();
+// Torch builds derivatives with grad enabled even on first-order backward.
+// Only the matching preparation may opt out of constructing higher VJPs.
+struct GradPreparationScope {
+    VarHolder* previous;
+    explicit GradPreparationScope(VarHolder* loss, bool create_graph);
+    GradPreparationScope(const GradPreparationScope&) = delete;
+    GradPreparationScope& operator=(const GradPreparationScope&) = delete;
+    ~GradPreparationScope();
+};
+EXTERN_LIB bool current_grad_create_graph();
+// Whether the current reverse traversal reaches this input (including
+// intermediate nodes between the loss and a requested leaf).
+EXTERN_LIB bool grad_input_reachable(Var* input);
+// A grouped VJP may already include a private input edge's derivative.
+// Identity is scoped to this reverse traversal, even across nested hooks.
+EXTERN_LIB void mark_precomputed_grad(Var* edge, Var* gradient);
+EXTERN_LIB bool is_precomputed_grad(Var* edge, Var* gradient);
 EXTERN_LIB std::atomic<int32> saved_tensors_hooks_active_count;
 EXTERN_LIB std::atomic<int32> autograd_node_hooks_active_count;
 

@@ -1830,6 +1830,80 @@ PyObject* acl_lazy_rope_mul(PyObject* self, PyObject* other) {
 }
 #endif
 
+#if defined(IS_CUDA) && !defined(IS_COREX)
+static VarPtr training_swiglu(Var* s, Var* up, PyObject* activation, bool reversed) {
+    if (s->is_finished() || !s->input() || !has_op("fast_silu")) return {};
+    static const auto silu_id = get_op_id("fast_silu");
+    Op* op = s->input();
+    if (!op->is_op(silu_id) || op->_inputs.size() != 1 || op_has_control_deps(op)
+            || op->has_packed_saved_tensors())
+        return {};
+    // A second native holder (_alias), a live VarPtr, or another consumer
+    // makes the activation observable even with a single Python reference.
+    auto* holder = GET_RAW_PTR(VarHolder, activation);
+    auto producer_claim = [](Op* producer) -> int {
+        return !producer->is_stop_grad() && producer->liveness.forward.active();
+    };
+    if (s->holder != holder || holder->var_holder_prev != holder
+            || holder->var_holder_next != holder || !s->_outputs.empty()
+            || s->liveness.forward.count() != 1 + producer_claim(op))
+        return {};
+    // Bypassing an observed SiLU would disconnect its gradient. Python
+    // retain_grad is tracked on the tensor, separately from native hooks.
+    // A live Python reference can also request the gradient after multiply.
+    static PyObject* state = PyUnicode_InternFromString("_torch_object_state");
+    static PyObject* retained = PyUnicode_InternFromString("_torch_retains_grad");
+    static PyObject* hooks = PyUnicode_InternFromString("_torch_hooks");
+    if (Py_REFCNT(activation) > 1 || arithmetic_offer(activation, state)
+            || arithmetic_offer(activation, retained) || arithmetic_offer(activation, hooks))
+        return {};
+    Var* gate = op->input(0);
+    if (!gate || gate->dtype() != up->dtype() || gate->shape != up->shape
+            || gate->is_stop_grad() != s->is_stop_grad()
+            || (s->is_stop_grad() && up->is_stop_grad())) return {};
+    // Backward recomputes SiLU from gate storage. An external owner could
+    // mutate that storage (including through .data) after the forward pass.
+    // Follow pending storage views to reject an observable base as well.
+    for (Var* value = gate; ; ) {
+        Op* producer = value->input();
+        if (!producer || value->is_finished() || value->holder
+                || value->flag(VarFlags::_kept) || value->capture_owners
+                || value->share_next || value->share_prev || value->mem_ptr
+                || value->_outputs.size() != 1 || value->_inputs.size() != 1
+                || value->liveness.forward.count() != producer_claim(producer)
+                || op_has_control_deps(producer))
+            return {};
+        // A pending TapeOp also borrows its first input's storage but
+        // may have a second input for the custom backward callback.
+        if (!value->share_src) {
+            if (producer->is_storage_view() || value->autograd_alias) return {};
+            break;
+        }
+        if (producer->_inputs.empty() || value->share_src != producer->input(0)) return {};
+        value = value->share_src;
+    }
+    const int dev = current_device();
+    for (Var* v : {s, gate, up}) {
+        if (v->is_meta || v->grad_hook || v->capture_owners || !v->is_contiguous()
+                || v->flag(VarFlags::_kept) || v->flag(VarFlags::_execution_failed)
+                || v->flag(VarFlags::_requires_grad_disabled)
+                || !(v->placement == s->placement) || v->placement.device.index != dev
+                || (v->device_id >= 0 && v->device_id != dev)
+                || op_has_control_deps(v->input())) return {};
+    }
+    // Inference operands must follow the normal SiLU/Mul save checks.
+    if (gate->flag(VarFlags::_inference_tensor) || up->flag(VarFlags::_inference_tensor))
+        return {};
+    // The private SiLU edge aliases gate storage. Its only consumer computes
+    // both forward operations, while autograd still sees both original nodes.
+    static auto edge = op_constructor<VarPtr, Var*, int>("fast_silu");
+    static auto rounded = op_constructor<VarPtr, Var*, Var*, bool>("fast_silu");
+    VarPtr activation_edge = edge(gate, 6);
+    return reversed ? rounded(up, activation_edge.ptr, true)
+                    : rounded(activation_edge.ptr, up, false);
+}
+#endif
+
 template <int Code>
 PyObject* eager_binary_method(PyObject* self, PyObject* other) {
     if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked || !eager_sum_checked))
@@ -2318,6 +2392,21 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                 TensorPlacementScope place_scope(a->placement);
                 Var* av = lh->grad_input();
                 Var* bv = rh->grad_input();
+#if defined(IS_CUDA) && !defined(IS_COREX)
+                if (op == ns_multiply && !runtime_flag_no_grad() && !keep_graph
+                        && av->placement.device.backend == BackendId::Cuda
+                        && accelerator_backend_id() == BackendId::Cuda
+                        && av->num > 0 && av->shape == bv->shape
+                        && !graph_capture_active() && !state_capture_active()
+                        && !save_mem && !profiler_enable && !step_trace_active()
+                        && !async_exec_inflight.load(std::memory_order_acquire)
+                        && !autograd_node_hooks_active_count.load(std::memory_order_relaxed)
+                        && !saved_tensors_hooks_active_count.load(std::memory_order_relaxed)) {
+                    auto fused = training_swiglu(av, bv, Code % 2 ? other : self, false);
+                    if (!fused) fused = training_swiglu(bv, av, Code % 2 ? self : other, true);
+                    if (fused) return to_py_object<VarHolder*>(new VarHolder(move(fused)));
+                }
+#endif
                 return to_py_object<VarHolder*>(new VarHolder(make_eager_binary(av, bv, op)));
             }
         } catch (const std::exception& error) {
