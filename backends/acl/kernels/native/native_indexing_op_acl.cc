@@ -215,7 +215,8 @@ string prepare_vector_index(Var* input, Var* index, Var* output, Var* value,
     const auto dt = input->dtype();
     if (dt != ns_float32 && dt != ns_float16 && dt != ns_int32 && dt != ns_int64
             && !(dt == ns_bfloat16 && acl_soc_supports_bfloat16())
-            && (accumulate || (dt != ns_complex64 && dt != ns_int16 && dt != ns_int8
+            && dt != ns_complex64
+            && (accumulate || (dt != ns_int16 && dt != ns_int8
                                && dt != ns_uint8 && dt != ns_bool)))
         return "unsupported native ACL indexing dtype or reduction";
     if (dt != output->dtype() || (value && (value->dtype() != dt || input->shape != output->shape)))

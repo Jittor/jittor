@@ -7,6 +7,7 @@ namespace jittor {
 
 struct Op;
 struct Var;
+struct NanoString;
 
 EXTERN_LIB int acl_runtime_current_device();
 EXTERN_LIB aclrtStream acl_current_stream();
@@ -42,6 +43,7 @@ EXTERN_LIB bool acl_eager_matmul(
     Var* a, Var* b, Var* out, bool trans_a, bool trans_b, bool allow_hf32);
 EXTERN_LIB bool acl_eager_unary(
     Var* x, int op_id, double p0, double p1, int flags, Var* out);
+EXTERN_LIB bool acl_eager_complex_binary(NanoString a, NanoString b, int op_id);
 EXTERN_LIB bool acl_eager_binary(Var* a, Var* b, int op_id, Var* out);
 EXTERN_LIB bool acl_eager_softmax(Var* x, int dim, bool is_log, Var* out);
 EXTERN_LIB bool acl_eager_where(Var* cond, Var* a, Var* b, Var* out);

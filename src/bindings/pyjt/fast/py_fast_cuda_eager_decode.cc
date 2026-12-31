@@ -30,7 +30,8 @@ PyObject* cuda_eager_unary(PyObject* x, int op_id, double p0, double p1, int fla
     if (!can_eager_cuda_var(x, xv, dev_id)) return none();
     if (!acl_eager_var_placement_ok(xv)) return none();
     const NanoString dt = xv->dtype();
-    if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16) return none();
+    if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16
+            && !(dt == ns_complex64 && op_id == static_cast<int>(FastUnaryOp::Neg))) return none();
     if (dt == ns_bfloat16 && !acl_soc_supports_bfloat16()) return none();
     const bool keep_implicit = !xv->placement.explicit_backend;
     VarPtr out;
@@ -61,8 +62,12 @@ PyObject* cuda_eager_binary(PyObject* x, PyObject* y, int op_id) {
     int dev_x = -1, dev_y = -1;
     if (!can_eager_cuda_var(x, xv, dev_x) || !can_eager_cuda_var(y, yv, dev_y)) return none();
     if (dev_x != dev_y) return none();
-    const NanoString dt = xv->dtype();
-    if (yv->dtype() != dt || (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16))
+    const bool paired = acl_eager_complex_binary(xv->dtype(), yv->dtype(), op_id);
+    if (paired && (!acl_eager_var_placement_ok(xv) || !acl_eager_var_placement_ok(yv)
+            || allocation_device(xv->allocator).index != dev_x
+            || allocation_device(yv->allocator).index != dev_y)) return none();
+    const NanoString dt = paired ? ns_complex64 : xv->dtype();
+    if (!paired && (yv->dtype() != dt || (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16)))
         return none();
     if (dt == ns_bfloat16 && !acl_soc_supports_bfloat16()) return none();
     if ((xv->placement.explicit_backend && xv->placement.device.backend != BackendId::Acl)
@@ -87,7 +92,10 @@ PyObject* cuda_eager_binary(PyObject* x, PyObject* y, int op_id) {
     VarPtr out;
     {
         FastEagerCudaScope scope(dev_x, true);
+        if (!scope.try_entry.owns) return none();
         out = alloc_cuda_var(out_shape, dt, dev_x, out_shape.size() == 0);
+        if (!xv->placement.explicit_backend && !yv->placement.explicit_backend)
+            out->placement = TensorPlacement{};
         if (!acl_eager_binary(xv, yv, op_id, out.ptr))
             return none();
     }
@@ -622,12 +630,12 @@ PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj
     else if (dt == ns_int64) dtype_id = 4;
     else if (dt == ns_bool) dtype_id = 5;
 #ifdef IS_ACL
-    // Only an overwrite can transport the two components as one word.
-    if (accel_backend == BackendId::Acl && dt == ns_complex64) {
-        if (is_add) Py_RETURN_NONE;
-    } else
+    // ACL transports overwrite as one word and accumulates two float lanes.
+    const bool complex_scatter = accel_backend == BackendId::Acl && dt == ns_complex64;
+#else
+    constexpr bool complex_scatter = false;
 #endif
-    if (dtype_id < 0 || (is_add && dtype_id > 3)) Py_RETURN_NONE;
+    if (!complex_scatter && (dtype_id < 0 || (is_add && dtype_id > 3))) Py_RETURN_NONE;
 
     const NanoString idt = idx->dtype();
     if (idt != ns_int32 && idt != ns_int64) Py_RETURN_NONE;

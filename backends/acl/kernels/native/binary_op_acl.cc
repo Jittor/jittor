@@ -75,6 +75,148 @@ namespace jittor
         return holder.scalar;
     }
 
+    aclScalar *acl_float_unit()
+    {
+        return getUnitScalar<float, ACL_FLOAT>();
+    }
+
+    struct FloatLaneDesc
+    {
+        int64_t shape[8], stride[8];
+
+        bool acquire(std::vector<aclTensor *> &pool, Var *v, int rank, aclTensor **tensor) const
+        {
+            // mem_ptr already includes storage_offset_bytes. The storage size
+            // is the accessible span in floats, not the logical element count.
+            const int64_t lanes = v->storage_span_bytes() / sizeof(float);
+            return AcquireAclTensorLayout(pool, shape, rank, ACL_FLOAT, stride,
+                                          aclFormat::ACL_FORMAT_ND, &lanes, 1,
+                                          v->mem_ptr, tensor) == ACL_SUCCESS;
+        }
+    };
+
+    static const char *complex_binary_layout(const Var *a, const Var *b, const Var *out,
+                                             FloatLaneDesc (&desc)[3], int &rank, bool allocated)
+    {
+        const Var *vars[] = {a, b, out};
+        rank = 0;
+        if (out->dtype() != ns_complex64 || (a->dtype() != ns_complex64 && b->dtype() != ns_complex64))
+            return "Expected a complex64 operand and result";
+        bool flat = true;
+        const int ndim = out->shape.size();
+        for (const Var *v : vars)
+        {
+            if (!acl_float_lane_layout(v, v == out, allocated) || int(v->shape.size()) > ndim)
+                return "Invalid or unresolved ACL float lane layout";
+            flat = flat && v->dtype() == ns_complex64 && v->shape == out->shape && v->is_contiguous();
+        }
+        if (!out->num) return nullptr;
+        for (const Var *v : {a, b})
+        {
+            if (!v->num) return "Empty input to nonempty complex operation";
+            if (!allocated) continue;
+            const auto src = reinterpret_cast<uintptr_t>(v->mem_ptr);
+            const auto dst = reinterpret_cast<uintptr_t>(out->mem_ptr);
+            if (src <= dst ? dst - src < uintptr_t(v->storage_span_bytes())
+                           : src - dst < uintptr_t(out->storage_span_bytes()))
+                return "Overlapping complex input and output";
+        }
+
+        for (int i = 0; !flat && i < ndim; ++i)
+        {
+            const int64_t extent = out->shape[i];
+            int64_t dims[3], strides[3];
+            bool merge = ndim >= 8 && rank > 0;
+            for (int j = 0; j < 3; ++j)
+            {
+                const Var *v = vars[j];
+                const int axis = i + int(v->shape.size()) - ndim;
+                dims[j] = axis < 0 ? 1 : v->shape[axis];
+                if (dims[j] != 1 && dims[j] != extent) return "Invalid ACL broadcast extent";
+                const int64_t step = axis < 0 ? 0 : v->storage_stride(axis);
+                const int lanes = v->dtype() == ns_complex64 ? 2 : 1;
+                if (step > INT64_MAX / lanes) return "ACL float lane stride overflow";
+                strides[j] = step * lanes;
+                // A merged axis must be wholly broadcast or wholly present,
+                // and advance affinely for all three descriptors.
+                if (merge && !((desc[j].shape[rank-1] == 1 && dims[j] == 1)
+                    || (desc[j].shape[rank-1] != 1 && dims[j] != 1
+                        && strides[j] <= INT64_MAX / dims[j]
+                        && desc[j].stride[rank-1] == strides[j] * dims[j])))
+                    merge = false;
+            }
+            if (dims[0] != extent && dims[1] != extent) return "Invalid ACL output extent";
+            if (ndim >= 8 && extent == 1) continue;
+            if (!merge && rank == 7) return "Complex broadcast needs more than eight ACL axes";
+            if (!merge) ++rank;
+            for (int j = 0; j < 3; ++j)
+            {
+                desc[j].shape[rank-1] = merge ? desc[j].shape[rank-1] * dims[j] : dims[j];
+                desc[j].stride[rank-1] = strides[j];
+            }
+        }
+        for (int j = 0; j < 3; ++j)
+        {
+            desc[j].shape[rank] = flat ? 2 * out->num : (vars[j]->dtype() == ns_complex64 ? 2 : 1);
+            desc[j].stride[rank] = 1;
+        }
+        ++rank;
+        return nullptr;
+    }
+
+    const char *acl_complex_binary_error(NanoString op, const Var *a, const Var *b, const Var *out)
+    {
+        const bool x = a->dtype() == ns_complex64, y = b->dtype() == ns_complex64;
+        if (op == ns_add || op == ns_subtract)
+        {
+            if (!x || !y) return "Add/Sub requires matching complex64 dtypes on ACL";
+        }
+        else if (!(x && b->dtype() == ns_float32 && (op == ns_multiply || op == ns_divide))
+                 && !(y && a->dtype() == ns_float32 && op == ns_multiply))
+            return "Unsupported complex64 scaling on ACL";
+        FloatLaneDesc desc[3];
+        int rank;
+        return complex_binary_layout(a, b, out, desc, rank, false);
+    }
+
+    bool acquire_complex_binary(std::vector<aclTensor *> &pool, Var *a, Var *b, Var *out,
+                                aclTensor **x, aclTensor **y, aclTensor **z)
+    {
+        FloatLaneDesc desc[3];
+        int rank;
+        if (complex_binary_layout(a, b, out, desc, rank, true)) return false;
+        return !rank || (desc[0].acquire(pool, a, rank, x) && desc[1].acquire(pool, b, rank, y)
+                         && desc[2].acquire(pool, out, rank, z));
+    }
+
+    bool acquire_complex_unary(std::vector<aclTensor *> &pool, Var *a, Var *out,
+                               aclTensor **x, aclTensor **z)
+    {
+        FloatLaneDesc desc[3];
+        int rank;
+        if (a->shape != out->shape || complex_binary_layout(a, a, out, desc, rank, true)) return false;
+        return !rank || (desc[0].acquire(pool, a, rank, x) && desc[2].acquire(pool, out, rank, z));
+    }
+
+    void BinaryOpRunner::setupInputDesc()
+    {
+        const bool x = in_[0]->dtype() == ns_complex64, y = in_[1]->dtype() == ns_complex64;
+        paired = ((name == "Add" || name == "Sub") && x && y)
+            || (name == "Mul" && x != y) || (name == "RealDiv" && x && !y);
+        if (!paired) return BaseOpRunner::setupInputDesc();
+        // Choose one layout for all three tensors before acquiring any descriptor.
+        inputTensors.resize(2, nullptr);
+        outputTensors.resize(1, nullptr);
+        if (!acquire_complex_binary(scratch->descriptors, in_[0], in_[1], out_[0],
+                                    &inputTensors[0], &inputTensors[1], &outputTensors[0]))
+            LOGf << name << ": failed to prepare complex64 float lanes";
+    }
+
+    void BinaryOpRunner::setupOutputDesc()
+    {
+        if (!paired) BaseOpRunner::setupOutputDesc();
+    }
+
     BinaryOpRunner::BinaryOpRunner() : BaseOpRunner("binary")
     {
         use_nchw = false;
@@ -83,11 +225,12 @@ namespace jittor
 
     void BinaryOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        if (paired && !out_[0]->num) return;
         aclScalar *alpha = nullptr;
 
         if (name == string("Add") || name == string("Sub"))
         {
-            if (get_dtype(in_[0]->dtype()) == ACL_FLOAT)
+            if (paired || get_dtype(in_[0]->dtype()) == ACL_FLOAT)
             {
                 alpha = getUnitScalar<float, ACL_FLOAT>();
             }
@@ -339,8 +482,25 @@ namespace jittor
         is_group_op = false;
     }
 
+    void BinaryScalarOpRunner::setupInputDesc()
+    {
+        if (in_[0]->dtype() != ns_complex64) return BaseOpRunner::setupInputDesc();
+        inputTensors.resize(1, nullptr);
+        outputTensors.resize(1, nullptr);
+        if (scalar_dtype != ns_float32 || (op_ns != ns_multiply && (op_ns != ns_divide || reverse_scalar))
+            || !acquire_complex_unary(scratch->descriptors, in_[0], out_[0],
+                                      &inputTensors[0], &outputTensors[0]))
+            LOGf << name << ": invalid complex64 scalar operation";
+    }
+
+    void BinaryScalarOpRunner::setupOutputDesc()
+    {
+        if (in_[0]->dtype() != ns_complex64) BaseOpRunner::setupOutputDesc();
+    }
+
     void BinaryScalarOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        if (in_[0]->dtype() == ns_complex64 && !out_[0]->num) return;
         aclScalar *other = nullptr;
         bool use_mul_recip = false;
         if (scalar_dtype == ns_float32 || scalar_dtype == ns_float16 || scalar_dtype == ns_bfloat16)

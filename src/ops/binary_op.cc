@@ -851,12 +851,22 @@ BinaryOp::BinaryOp(Var* x, Var* y, NanoString op) : x(x), y(y) {
         }
     }
 
+    // Preserve the real operand for ACL lane scaling. Casting it to
+    // complex would select complex arithmetic and lose its real VJP.
+    const bool mixed_acl = ((x->dtype() == ns_complex64 && !y->dtype().is_complex())
+                         || (y->dtype() == ns_complex64 && !x->dtype().is_complex()))
+        && construction_target_backend(x) == BackendId::Acl;
+    const bool acl_scale = mixed_acl &&
+        ((x->dtype() == ns_complex64 && y->dtype() == ns_float32 && (op == ns_multiply || op == ns_divide))
+         || (y->dtype() == ns_complex64 && x->dtype() == ns_float32 && op == ns_multiply));
+    USER_CHECK(!mixed_acl || (op != ns_add && op != ns_subtract))
+        << "ACL Add/Sub requires matching complex64 operands";
     // Complex C++ operators are width-specific. Promoting only the output
     // leaves c64*f64 computing in c64 (and c64+c128 cannot compile at all).
     // Cast operands through the differentiable unary path before arithmetic.
     // Use add's promotion for comparisons too: their output dtype is bool,
     // but their operands must still be compared at the common complex width.
-    if (x->dtype() != y->dtype() &&
+    if (!acl_scale && x->dtype() != y->dtype() &&
         (x->dtype().is_complex() || y->dtype().is_complex())) {
         auto dtype = binary_dtype_infer(ns_add, x->ns, y->ns,
             x->flag(VarFlags::_is_scalar), y->flag(VarFlags::_is_scalar));
@@ -868,7 +878,7 @@ BinaryOp::BinaryOp(Var* x, Var* y, NanoString op) : x(x), y(y) {
     }
 
     #ifdef IS_ACL
-    if (x->dtype() != y->dtype()) {
+    if (!acl_scale && x->dtype() != y->dtype()) {
         auto dtype = binary_dtype_infer(ns_add, x->ns, y->ns, 0, 0);
         auto xp = make_unary(x, dtype);
         auto yp = make_unary(y, dtype);
@@ -1058,7 +1068,7 @@ bool BinaryOp::saves_input_for_backward(int input_idx) const {
     return false;
 }
 
-VarPtr BinaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
+VarPtr BinaryOp::grad(Var* /*out*/, Var* dout, Var* v, int v_index) {
     if (layout_value && v_index >= 2) return nullptr;
     if (ns == ns_add) return dout;
     if (ns == ns_subtract) {
@@ -1066,6 +1076,23 @@ VarPtr BinaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
             return dout;
         else
             return make_unary(dout, ns_negative);
+    }
+    if (z->dtype() == ns_complex64 && v->dtype() == ns_float32
+            && (ns == ns_multiply || ns == ns_divide)
+            && construction_target_backend(z) == BackendId::Acl) {
+        // Re(dout * conj(value)) is the dot product of the two float
+        // lanes. BroadcastToOp::grad reduces the resulting real tensor.
+        static auto view = op_constructor<VarPtr, Var*, NanoVector, NanoString>("reinterpret_view");
+        static auto reduce = op_constructor<VarPtr, Var*, NanoString, NanoVector, bool>("reduce");
+        static auto reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
+        Var* value = ns == ns_divide ? z : (v_index == 0 ? y : x);
+        NanoVector pairs = {value->num, 2};
+        auto a = view(contiguous_storage(dout), pairs, ns_float32);
+        auto b = view(contiguous_storage(value), pairs, ns_float32);
+        auto dot = reduce(make_binary(a, b, ns_multiply), ns_add, {1}, false);
+        auto real = reshape(dot, v->shape);
+        if (ns == ns_multiply) return real;
+        return make_binary(make_unary(real, ns_negative), y, ns_divide);
     }
     if (ns == ns_multiply) {
         Var* other = (v_index == 0) ? y : x;

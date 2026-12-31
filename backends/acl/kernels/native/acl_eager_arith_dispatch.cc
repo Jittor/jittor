@@ -162,10 +162,13 @@ PyObject* acl_plain_binary(PyObject* self, PyObject* other, int code,
             || !a->is_contiguous() || !b->is_contiguous()
             || a->num <= 0 || b->num <= 0 || a->shape.size() > 8 || b->shape.size() > 8)
         return nullptr;
-    const NanoString dt = a->dtype();
-    if (b->dtype() != dt
+    const auto eager_op = code < B_SUB ? FastBinaryOp::Add
+        : code < B_MUL ? FastBinaryOp::Sub : FastBinaryOp::Mul;
+    const bool paired = acl_eager_complex_binary(a->dtype(), b->dtype(), static_cast<int>(eager_op));
+    const NanoString dt = paired ? ns_complex64 : a->dtype();
+    if (!paired && (b->dtype() != dt
             || (dt != ns_float32 && dt != ns_float16
-                && !(dt == ns_bfloat16 && acl_soc_supports_bfloat16())))
+                && !(dt == ns_bfloat16 && acl_soc_supports_bfloat16()))))
         return nullptr;
     if (!(a->shape == b->shape || (a->num == 1 && b->num == 1)))
         return nullptr;
@@ -176,8 +179,6 @@ PyObject* acl_plain_binary(PyObject* self, PyObject* other, int code,
     if (da.index != db.index) return nullptr;
     const bool keep_implicit = !a->placement.explicit_backend && !b->placement.explicit_backend;
     if (code % 2) std::swap(a, b);
-    const auto eager_op = code < B_SUB ? FastBinaryOp::Add
-        : code < B_MUL ? FastBinaryOp::Sub : FastBinaryOp::Mul;
     const NanoVector& out_shape = (a->shape.size() >= b->shape.size()) ? a->shape : b->shape;
     VarPtr out;
     {
@@ -467,7 +468,9 @@ PyObject* try_direct_reduce_method(PyObject* self, PyObject* const* args, Py_ssi
     const Device dev = allocation_device(v->allocator);
     const bool keep_implicit = !v->placement.explicit_backend;
     const NanoString dt = v->dtype();
-    if (dt != ns_float32 && dt != ns_float16 && !(dt == ns_bfloat16 && acl_soc_supports_bfloat16()))
+    if (dt != ns_float32 && dt != ns_float16
+            && !(dt == ns_complex64 && !is_mean)
+            && !(dt == ns_bfloat16 && acl_soc_supports_bfloat16()))
         return nullptr;
     const int nd = static_cast<int>(v->shape.size());
     if (nd < 1 || nd > 8) return nullptr;

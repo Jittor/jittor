@@ -124,7 +124,9 @@ MIGRATED_REINTERPRET_VIEW_BOUNDARIES = {
 MIGRATED_BINARY_SHAPE_BOUNDARIES = {
     # 2026-10-05: 3 -> 4. `maximum`/`minimum` of a complex operand is a caller
     # error (complex numbers have no order); it used to fail in the compiler.
-    "src/ops/binary_op.cc": 4,
+    # 2027-01-01: 4 -> 5. ACL `add`/`subtract` on mixed complex64/real operands
+    # requires matching complex64 inputs as an explicit caller boundary.
+    "src/ops/binary_op.cc": 5,
 }
 
 # 2026-09-10: both counts were one short of the source before the index bounds
@@ -596,6 +598,7 @@ def test_binary_shape_migration_is_explicit_and_bounded():
     assert "ASSERT(ns.is_binary())" not in source
     assert source.count("USER_CHECK(x_ok && y_ok)") == 1
     assert source.count("USER_CHECK(!x->dtype().is_complex() && !y->dtype().is_complex())") == 1
+    assert source.count("USER_CHECK(!mixed_acl || (op != ns_add && op != ns_subtract))") == 1
 
 
 def test_setitem_shape_migration_is_explicit_and_bounded():

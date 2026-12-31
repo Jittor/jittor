@@ -135,6 +135,20 @@ def _scan_acl(x, dim, op_code):
     d = _normalize_acl_dim(dim, x.ndim)
     if d is None:
         return None
+    if op_code == _SCAN_OP_SUM and 1 <= x.ndim <= 8 and x.numel() > 0 and _dt_in(x, ("complex64",)):
+        # Mirror acl_dispatch_scan when the direct binding is unavailable.
+        original = list(x.shape)
+        dense = x.clone() if x._storage_offset() else _contiguous_if_needed(x)
+        if x.ndim == 8:
+            inner = 1
+            for n in original[d + 1:]:
+                inner *= n
+            dense = dense.reshape([-1, original[d], inner])
+            d = 1
+        lanes = jt.reinterpret_view(dense, list(dense.shape) + [2], "float32")
+        sums = jt.core.ops.scan(lanes, d, op_code, False, False)
+        result = jt.reinterpret_view(sums, list(dense.shape), "complex64")
+        return result.reshape(original) if x.ndim == 8 else result
     if 1 <= x.ndim <= 8 and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
         return jt.core.ops.scan(x, d, op_code, False, False)
     return None
@@ -342,9 +356,6 @@ def gather_acl(input, dim, index):
         return None
     if getattr(jt.flags, "no_grad", 0) or input.is_stop_grad():
         return GatherACL._fast_infer(input, dim, index)
-    # Repeated indices need a numerical scatter-add in the adjoint.
-    if _dt_in(input, ("complex64",)):
-        return None
     return GatherACL()(input, dim, index)
 
 
@@ -437,11 +448,8 @@ def cumsum_acl(input, dim=-1):
         return input.clone()
     if _dt_in(input, ("bool",)):
         raise NotImplementedError("cumsum is not implemented for Bool on ACL")
-    if _dt_in(input, ("complex64",)):
-        # An integer payload scan would add bit patterns instead of values.
-        return None
     out = _scan_acl(input, d, _SCAN_OP_SUM)
-    if out is not None:
+    if out is not None or _dt_in(input, ("complex64",)):
         return out
     return CumsumACL()(input, d)
 
@@ -547,7 +555,12 @@ def index_add_acl(x, dim, index, source, alpha=1):
     if index.ndim != 1 or source.ndim != x.ndim:
         return None
     x_dt = _jittor_dtype_name(x.dtype)
-    if x_dt != _jittor_dtype_name(source.dtype) or not _acl_index_add_dtype_ok(x_dt):
+    if x_dt != _jittor_dtype_name(source.dtype):
+        return None
+    if x_dt == "complex64":
+        if alpha != 1 or x.ndim > 7:
+            return None
+    elif not _acl_index_add_dtype_ok(x_dt):
         return None
     idx_dt = _jittor_dtype_name(index.dtype)
     if idx_dt not in _SCATTER_INDEX_DTYPES:
@@ -583,7 +596,7 @@ def scatter_acl(input, dim, index, src, reduce="void"):
     dim = _acl_index_axis(input, dim, index)
     if dim is None or reduce not in ("void", "add", "mul"):
         return None
-    if _dt_in(input, ("complex64",)) and reduce != "void":
+    if _dt_in(input, ("complex64",)) and reduce == "mul":
         return None
     if isinstance(src, jt.Var):
         if _jittor_dtype_name(src.dtype) != _jittor_dtype_name(input.dtype):
@@ -604,7 +617,7 @@ def scatter_acl(input, dim, index, src, reduce="void"):
     if index.numel() == 0:
         return input.clone()
     inference = jt.flags.no_grad or (input.is_stop_grad() and src.is_stop_grad())
-    if not inference and (reduce == "mul" or _dt_in(input, ("complex64",))):
+    if not inference and (reduce == "mul" or (reduce == "void" and _dt_in(input, ("complex64",)))):
         return None
     if (inference and reduce == "add"
             and all(int(index.shape[a]) == int(input.shape[a])

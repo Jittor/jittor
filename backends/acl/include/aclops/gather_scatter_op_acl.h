@@ -4,6 +4,10 @@
 
 namespace jittor
 {
+    // Append component lanes to complex payloads or a stride-zero pair to indices.
+    bool acquire_index_lanes(std::vector<aclTensor*>& pool, Var* v, aclTensor** tensor,
+                             bool write = false);
+
     class GatherOpRunner : public BaseOpRunner
     {
 

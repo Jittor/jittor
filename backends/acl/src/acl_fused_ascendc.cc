@@ -17,6 +17,8 @@
 // checked, never assumed:
 //   * vars use supported float32/float16/bfloat16 (plus bool for compare/where)
 //     combinations, device storage, and checked dense or broadcast layouts;
+//   * alternatively, dense same-shape complex64 Add/Sub/Neg groups run
+//     componentwise over twice as many float32 lanes;
 //   * every node is an elementwise unary/binary/compare/ternary/copy or a
 //     terminal trailing-axis reduce (sum/mean/max/min) with verified AscendC
 //     vector lowering;
@@ -65,6 +67,7 @@ extern char **environ;
 #include "utils/cache_compile.h"
 #include "acl_jittor.h"
 #include "acl_fused_ascendc.h"
+#include "aclops/utils.h"
 
 namespace jittor
 {
@@ -178,6 +181,8 @@ namespace jittor
             vector<int> input_period;
             vector<int> input_mode;
             vector<VarSlot> outputs;
+            // Kernel argument types. Node::dtype retains the logical graph type.
+            bool complex_linear = false;
             vector<NanoString> input_dtype;
             vector<NanoString> output_dtype;
             int align = 8;
@@ -688,6 +693,32 @@ namespace jittor
             if (std::strcmp(n, "reduce") == 0) return kReduce;
             if (std::strcmp(n, "array") == 0) return kConst;
             return kCopy;   // "contiguous" or "broadcast_to"
+        }
+
+        // Check before cache lookup: the structural key omits extents and
+        // output layouts. A complex scalar cannot use kInScalar, which would
+        // broadcast only its real lane.
+        bool dense_complex_linear(FusedOp *fop)
+        {
+            Var *ref = fop->ops.front()->output(0);
+            if (ref->num <= 0 || ref->num > 0x7fffffff / 2) return false;
+            auto matches = [&](Var *v) {
+                return var_is_plain(v, ns_complex64) && v->num == ref->num
+                    && v->shape == ref->shape && !v->has_unresolved_storage_layout()
+                    && (!v->mem_ptr || acl_complex_layout(v));
+            };
+            for (Op *op : fop->ops)
+            {
+                const auto kind = classify(op);
+                if (!((kind == kBinary && (op->ns == ns_add || op->ns == ns_subtract))
+                      || (kind == kUnary && op->ns == ns_negative)))
+                    return false;
+                if (op->inputs().size() != (kind == kBinary ? 2 : 1)) return false;
+                if (op->outputs().size() != 1 || !matches(op->output(0))) return false;
+                for (Var *v : op->inputs())
+                    if (!matches(v)) return false;
+            }
+            return true;
         }
 
         // ---- source generation -------------------------------------------
@@ -2412,6 +2443,9 @@ namespace jittor
             // Avoid regressing huge single-row reductions where CANN's multi-core
             // tree reduce beats a single-block loop.
             if (m < 8 && r > 65536) return false;
+            // Padded per-row DMA costs more than the native reduction for long runs of pairs.
+            if (x->dtype() == ns_float32 && r == 2 && m >= (1LL << 20) && rop->ns == ns_add)
+                return false;
             trailing_dims = rank - k;
             rows = m;
             width = r;
@@ -2652,6 +2686,7 @@ namespace jittor
             bool any_f16 = false, any_bf16 = false;
             auto note_float_dtype = [&](NanoString d) -> bool
             {
+                if (plan.complex_linear) return d == ns_complex64;
                 int es; string ct;
                 if (!supported_dtype(d, es, ct)) return false;
                 if (d == ns_float16) any_f16 = true;
@@ -2881,7 +2916,8 @@ namespace jittor
                     if (!var_on_device(v)) return reject("group input not device-resident/aligned");
                     int per = 0;
                     int mode = kInDense;
-                    int lane = vec_lane(v->dtype());
+                    const NanoString lane_dtype = plan.complex_linear ? ns_float32 : v->dtype();
+                    int lane = vec_lane(lane_dtype);
                     int op_tper = broadcast_op_trailing_period(op, v, lane);
                     if (v->num == 1 && numel > 1)
                     {
@@ -2937,7 +2973,7 @@ namespace jittor
                         plan.inputs.push_back(VarSlot{k, j});
                         plan.input_period.push_back(per);
                         plan.input_mode.push_back(mode);
-                        plan.input_dtype.push_back(v->dtype());
+                        plan.input_dtype.push_back(lane_dtype);
                         nd.src[j] = -idx - 1;
                     }
                     else
@@ -2956,7 +2992,7 @@ namespace jittor
                     if (!var_on_device(out)) return reject("output not device-resident/aligned");
                     nd.out_mat = n_out++;
                     plan.outputs.push_back(VarSlot{k, -1});
-                    plan.output_dtype.push_back(out->dtype());
+                    plan.output_dtype.push_back(plan.complex_linear ? ns_float32 : out->dtype());
                     if (nd.kind == kReduce)
                     {
                         if (plan.reduce_node < 0)
@@ -3102,11 +3138,11 @@ namespace jittor
                         if (g >= (int)plan.inputs.size()) return false;
                         if (v != locate(fop, plan.nodes, plan.inputs[g])) return false;
                         if (!var_on_device(v)) return false;
-                        if (v->dtype() != plan.input_dtype[g]) return false;
+                        if (v->dtype() != (plan.complex_linear ? ns_complex64 : plan.input_dtype[g])) return false;
                         int expected_mode = plan.input_mode[g];
                         int actual_per = 0;
                         int actual_mode = kInDense;
-                        int lane = vec_lane(v->dtype());
+                        int lane = vec_lane(plan.input_dtype[g]);
                         int op_tper = broadcast_op_trailing_period(op, v, lane);
                         if (v->num == 1 && numel > 1)
                         {
@@ -3162,6 +3198,9 @@ namespace jittor
             }
             if (numel <= 0 || numel > (int64)0x7fffffff) return false;
 
+            // From here on counts and buffer sizes are in kernel lanes.
+            if (plan.complex_linear) numel *= 2;
+
             // Alias check: elementwise in-place is safe only when input and output
             // are the exact same dense buffer; reduced output cannot alias any input.
             for (int oi = 0; oi < (int)plan.outputs.size(); oi++)
@@ -3170,7 +3209,7 @@ namespace jittor
                 char *ob = (char *)ov->mem_ptr;
                 const bool is_red_out = plan.has_reduce && plan_is_red_out(oi);
                 const int64 out_elems = is_red_out ? rows : numel;
-                const int64 out_bytes = out_elems * dtype_size(ov->dtype());
+                const int64 out_bytes = out_elems * dtype_size(plan.output_dtype[oi]);
                 for (int ii = 0; ii < (int)plan.inputs.size(); ii++)
                 {
                     Var *iv = locate(fop, plan.nodes, plan.inputs[ii]);
@@ -3181,7 +3220,7 @@ namespace jittor
                              || plan.input_mode[ii] == kInLargeTrailingBcast)
                         in_elems = plan.input_period[ii];
                     else if (plan.input_mode[ii] == kInRowBcast) in_elems = rows;
-                    int64 in_bytes = in_elems * dtype_size(iv->dtype());
+                    int64 in_bytes = in_elems * dtype_size(plan.input_dtype[ii]);
                     if (!is_red_out && !plan.has_reduce && ib == ob && in_bytes == out_bytes)
                         continue;
                     if (ib < ob + out_bytes && ob < ib + in_bytes) return false;
@@ -3191,7 +3230,7 @@ namespace jittor
                     Var *o2v = locate(fop, plan.nodes, plan.outputs[oj]);
                     char *o2 = (char *)o2v->mem_ptr;
                     const bool is_red2 = plan.has_reduce && plan_is_red_out(oj);
-                    const int64 o2_bytes = (is_red2 ? rows : numel) * dtype_size(o2v->dtype());
+                    const int64 o2_bytes = (is_red2 ? rows : numel) * dtype_size(plan.output_dtype[oj]);
                     if (o2 < ob + out_bytes && ob < o2 + o2_bytes) return false;
                 }
             }
@@ -3422,8 +3461,11 @@ extern "C" void jt_asc_launch(void** p, uint32_t, uint32_t blocks, void* stream)
         if (!soc_supported) return false;
 
         const int nn = (int)fop->ops.size();
-        if (nn < acl_ascendc_min_nodes || nn > kMaxNodes)
+        if (nn == 0 || nn < acl_ascendc_min_nodes || nn > kMaxNodes)
             return false;
+
+        const bool complex_linear = fop->ops.front()->output(0)->dtype() == ns_complex64;
+        if (complex_linear && !dense_complex_linear(fop)) return false;
 
         const uint64 key = fop_struct_key(fop);
         std::shared_ptr<const Plan> plan;
@@ -3438,9 +3480,10 @@ extern "C" void jt_asc_launch(void** p, uint32_t, uint32_t blocks, void* stream)
         }
 
         int64 numel = 0, rows = 0, width = 0;
-        if (!plan || !validate(fop, *plan, numel, rows, width))
+        if (!plan || plan->complex_linear != complex_linear || !validate(fop, *plan, numel, rows, width))
         {
             auto fresh = std::make_shared<Plan>();
+            fresh->complex_linear = complex_linear;
             bool compile_pending = false;
             if (!analyze(fop, *fresh, compile_pending)
                 || !validate(fop, *fresh, numel, rows, width))

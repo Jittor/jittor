@@ -241,7 +241,9 @@ aclTensor *make_contig_tensor(const std::vector<int64_t> &shape, void *ptr, aclD
     return t;
 }
 
-void exec_aclnn(aclnnStatus ws_ret, uint64_t ws_size, aclOpExecutor *exec,
+// Bind the workspace query outputs by reference. C++ does not guarantee
+// evaluation of the query before the other arguments at the call site.
+void exec_aclnn(aclnnStatus ws_ret, const uint64_t &ws_size, aclOpExecutor *const &exec,
                 AclExecFn launcher, const char *ctx) {
     USER_CHECK(ws_ret == ACL_SUCCESS)
         << "scan(acl): " << ctx << " GetWorkspaceSize failed: "
@@ -874,6 +876,106 @@ static void emit_simd_minmax_step(std::string &s, const char *indent,
     s += std::string(indent) + "PipeBarrier<PIPE_V>();\n";
 }
 
+static bool compensated_add(int dt_code, int kind) {
+    return dt_code == 0 && kind == ScanOp::Add;
+}
+
+// Keep each rounding point explicit, including on the scalar streaming path.
+static const char *compensated_scalar_src = R"asc(
+static __aicore__ inline bool jt_is_finite_f32(float x) {
+    const float limit = 0x1.fffffep127f;
+    return x >= -limit && x <= limit;
+}
+
+static __aicore__ inline float jt_combine_compensated(float hi, float x, float &lo) {
+    volatile float s = hi + x;
+    if (!jt_is_finite_f32(s)) {
+        lo = 0.0f;
+        return s;
+    }
+    // Knuth TwoSum, then fold the old low part into the error.
+    volatile float v = s - hi;
+    volatile float u = s - v;
+    volatile float a = hi - u;
+    volatile float b = x - v;
+    volatile float e = a + b;
+    volatile float c = lo + e;
+    // FastTwoSum. Avoid changing -0 to +0 for an exact sum.
+    volatile float next = c == 0.0f ? s : s + c;
+    volatile float delta = next - s;
+    lo = jt_is_finite_f32(next) ? c - delta : 0.0f;
+    return next;
+}
+)asc";
+
+static void emit_compensated_buffers(std::string &s, const char *capacity) {
+    s += std::string("    constexpr uint32_t CAP = ") + capacity + ";\n";
+    s += R"asc(    TBuf<QuePosition::VECCALC> b_work, b_mask;
+    pipe.InitBuffer(b_work, 6u * CAP * 4u);
+    pipe.InitBuffer(b_mask, CAP / 8u + 64u);
+    LocalTensor<float> low = b_work.Get<float>();
+    LocalTensor<float> sum_f = low[CAP];
+    LocalTensor<float> a_f = low[2u * CAP];
+    LocalTensor<float> b_f = low[3u * CAP];
+    LocalTensor<float> c_f = low[4u * CAP];
+    LocalTensor<float> zero_f = low[5u * CAP];
+    LocalTensor<uint8_t> mask = b_mask.Get<uint8_t>();
+    Duplicate(zero_f, 0.0f, CAP);
+    PipeBarrier<PIPE_V>();
+)asc";
+}
+
+// Use only the scan kernels' vector primitives. Negation via Muls(-1)
+// is exact. Compare and Select use full 64-lane repeats, including tails.
+static void emit_compensated_step(std::string &s, const char *x, const char *count) {
+    s += std::string("                LocalTensor<float> input_f = ") + x + ";\n";
+    s += std::string("                uint32_t n = ") + count + ";\n";
+    s += R"asc(                Add(sum_f, h_f, input_f, n);
+                Muls(a_f, h_f, -1.0f, n);
+                PipeBarrier<PIPE_V>();
+                Add(b_f, sum_f, a_f, n);  // v
+                PipeBarrier<PIPE_V>();
+                Muls(a_f, b_f, -1.0f, n);
+                PipeBarrier<PIPE_V>();
+                Add(b_f, sum_f, a_f, n);  // u
+                Add(c_f, input_f, a_f, n);  // x - v
+                PipeBarrier<PIPE_V>();
+                Muls(a_f, b_f, -1.0f, n);
+                PipeBarrier<PIPE_V>();
+                Add(b_f, h_f, a_f, n);  // hi - u
+                PipeBarrier<PIPE_V>();
+                Add(a_f, b_f, c_f, n);
+                PipeBarrier<PIPE_V>();
+                Muls(b_f, sum_f, -1.0f, n);
+                PipeBarrier<PIPE_V>();
+                Add(c_f, low, a_f, n);
+                PipeBarrier<PIPE_V>();
+                Add(a_f, sum_f, b_f, n);  // s - s is zero iff finite
+                PipeBarrier<PIPE_V>();
+                Compare(mask, a_f, zero_f, CMPMODE::EQ, n);
+                PipeBarrier<PIPE_V>();
+                Select(low, mask, c_f, zero_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, n);
+                PipeBarrier<PIPE_V>();
+                Add(a_f, sum_f, low, n);
+                Compare(mask, low, zero_f, CMPMODE::EQ, n);
+                PipeBarrier<PIPE_V>();
+                Select(h_f, mask, sum_f, a_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, n);
+                PipeBarrier<PIPE_V>();
+                Add(a_f, h_f, b_f, n);  // next - s
+                Muls(c_f, h_f, -1.0f, n);
+                PipeBarrier<PIPE_V>();
+                Muls(b_f, a_f, -1.0f, n);
+                PipeBarrier<PIPE_V>();
+                Add(a_f, h_f, c_f, n);  // also catch overflow in next
+                PipeBarrier<PIPE_V>();
+                Add(c_f, low, b_f, n);
+                Compare(mask, a_f, zero_f, CMPMODE::EQ, n);
+                PipeBarrier<PIPE_V>();
+                Select(low, mask, c_f, zero_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, n);
+                PipeBarrier<PIPE_V>();
+)asc";
+}
+
 std::string build_unary_batched_src(int dt_code, int kind) {
     const char *CT = ctype_for_code(dt_code);
     const int dsz = dsize_for_code(dt_code);
@@ -899,6 +1001,7 @@ std::string build_unary_batched_src(int dt_code, int kind) {
     s += "    pipe.InitBuffer(b_xf, (MAX_ELEMS + 64u) * 4u);\n";
     s += "    pipe.InitBuffer(b_yf, MAX_ELEMS * 4u);\n";
     s += "    pipe.InitBuffer(b_hf, MAX_D * 4u);\n";
+    if (compensated_add(dt_code, kind)) emit_compensated_buffers(s, "MAX_D");
     if (is_minmax) {
         s += "    TBuf<QuePosition::VECCALC> b_tmp, b_cand, b_mh, b_mx, b_mw;\n";
         s += "    pipe.InitBuffer(b_tmp, MAX_D * 4u);\n";
@@ -944,7 +1047,9 @@ std::string build_unary_batched_src(int dt_code, int kind) {
         s += std::string(indent) + "        DataCopy(y_f[off], h_f, D);\n";
         s += std::string(indent) + "        PipeBarrier<PIPE_V>();\n";
         s += std::string(indent) + "    }\n";
-        if (kind == ScanOp::Add) {
+        if (compensated_add(dt_code, kind)) {
+            emit_compensated_step(s, "x_f[off]", "d_al");
+        } else if (kind == ScanOp::Add) {
             s += std::string(indent) + "    Add(h_f, h_f, x_f[off], D);\n";
             s += std::string(indent) + "    PipeBarrier<PIPE_V>();\n";
         } else if (kind == ScanOp::Mul) {
@@ -964,6 +1069,7 @@ std::string build_unary_batched_src(int dt_code, int kind) {
     s += "    for (uint32_t row = bid; row < outer; row += blocks) {\n";
     s += "        uint64_t row_base = (uint64_t)row * (uint64_t)L * (uint64_t)D;\n";
     s += std::string("        Duplicate(h_f, ") + unary_identity_expr(kind) + ", d_al);\n";
+    if (compensated_add(dt_code, kind)) s += "        Duplicate(low, 0.0f, d_al);\n";
     s += "        PipeBarrier<PIPE_ALL>();\n";
     s += "        if (!reverse) {\n";
     s += "            for (uint32_t t0 = 0; t0 < L; t0 += tc_max) {\n";
@@ -1057,6 +1163,7 @@ std::string build_unary_wide_src(int dt_code, int kind) {
     s += "    pipe.InitBuffer(b_xf, TILE_D * 4u);\n";
     s += "    pipe.InitBuffer(b_yf, TILE_D * 4u);\n";
     s += "    pipe.InitBuffer(b_hf, TILE_D * 4u);\n";
+    if (compensated_add(dt_code, kind)) emit_compensated_buffers(s, "TILE_D");
     if (is_minmax) {
         s += "    TBuf<QuePosition::VECCALC> b_tmp, b_cand, b_mh, b_mx, b_mw;\n";
         s += "    pipe.InitBuffer(b_tmp, TILE_D * 4u);\n";
@@ -1094,6 +1201,7 @@ std::string build_unary_wide_src(int dt_code, int kind) {
     s += "        DataCopyExtParams ep{1, dc * " + std::to_string(dsz) + "u, 0, 0, 0};\n";
     s += std::string("        DataCopyPadExtParams<") + CT + "> pp{false, 0, 0, 0};\n";
     s += std::string("        Duplicate(h_f, ") + unary_identity_expr(kind) + ", dc_al);\n";
+    if (compensated_add(dt_code, kind)) s += "        Duplicate(low, 0.0f, dc_al);\n";
     s += "        Duplicate(x_f, 0.0f, dc_al);\n";
     s += "        PipeBarrier<PIPE_ALL>();\n";
     s += "        for (uint32_t step = 0; step < L; ++step) {\n";
@@ -1125,7 +1233,9 @@ std::string build_unary_wide_src(int dt_code, int kind) {
     s += "                    DataCopy(y_f, h_f, dc_al);\n";
     s += "                    PipeBarrier<PIPE_V>();\n";
     s += "                }\n";
-    if (kind == ScanOp::Add) {
+    if (compensated_add(dt_code, kind)) {
+        emit_compensated_step(s, "x_f", "dc_al");
+    } else if (kind == ScanOp::Add) {
         s += "                Add(h_f, h_f, x_f, dc);\n";
         s += "                PipeBarrier<PIPE_V>();\n";
     } else if (kind == ScanOp::Mul) {
@@ -1162,6 +1272,9 @@ std::string build_unary_narrow_src(int dt_code, int kind) {
     std::string s;
     s += "#include \"kernel_operator.h\"\n#include <acl/acl.h>\nusing namespace AscendC;\n\n";
     s += "constexpr uint32_t MAX_ELEMS = 4096;\n\n";
+    const bool compensate = compensated_add(dt_code, kind);
+    if (compensate) s += compensated_scalar_src;
+    const char *combine = compensate ? "jt_combine_compensated(h[d], xv, lo[d])" : "jt_combine(h[d], xv)";
     s += "static __aicore__ inline bool jt_is_nan_f32(float v) {\n";
     s += "    uint32_t u = *reinterpret_cast<const uint32_t*>(&v);\n";
     s += "    return (u & 0x7fffffffu) > 0x7f800000u;\n";
@@ -1237,6 +1350,7 @@ std::string build_unary_narrow_src(int dt_code, int kind) {
     s += "            for (uint32_t r = 0; r < rb; ++r) {\n";
     s += "                uint32_t rbase = r * re;\n";
     s += "                for (uint32_t d = 0; d < D; ++d) h[d] = kIdent;\n";
+    if (compensate) s += "                float lo[8] = {};\n";
     s += "                for (uint32_t step = 0; step < L; ++step) {\n";
     s += "                    uint32_t t = reverse ? (L - 1u - step) : step;\n";
     s += "                    uint32_t off = rbase + t * D;\n";
@@ -1246,8 +1360,9 @@ std::string build_unary_narrow_src(int dt_code, int kind) {
     s += "                            if (exclusive) { y_f.SetValue(off + d, h[d]); h[d] = xv; }\n";
     s += "                            else { h[d] = xv; y_f.SetValue(off + d, h[d]); }\n";
     s += "                        } else {\n";
-    s += "                            if (exclusive) { y_f.SetValue(off + d, h[d]); h[d] = jt_combine(h[d], xv); }\n";
-    s += "                            else { h[d] = jt_combine(h[d], xv); y_f.SetValue(off + d, h[d]); }\n";
+    s += "                            if (exclusive) y_f.SetValue(off + d, h[d]);\n";
+    s += std::string("                            h[d] = ") + combine + ";\n";
+    s += "                            if (!exclusive) y_f.SetValue(off + d, h[d]);\n";
     s += "                        }\n";
     s += "                    }\n";
     s += "                }\n";
@@ -1271,6 +1386,7 @@ std::string build_unary_narrow_src(int dt_code, int kind) {
     s += "        for (uint32_t row = r_beg; row < r_end; ++row) {\n";
     s += "            uint64_t row_base = (uint64_t)row * row_elems;\n";
     s += "            for (uint32_t d = 0; d < D; ++d) h[d] = kIdent;\n";
+    if (compensate) s += "            float lo[8] = {};\n";
     s += "            for (uint32_t k0 = 0; k0 < L; k0 += tc_max) {\n";
     s += "                uint32_t cnt = (L - k0) < tc_max ? (L - k0) : tc_max;\n";
     s += "                uint32_t t0 = reverse ? (L - k0 - cnt) : k0;\n";
@@ -1297,8 +1413,9 @@ std::string build_unary_narrow_src(int dt_code, int kind) {
     s += "                            if (exclusive) { y_f.SetValue(off + d, h[d]); h[d] = xv; }\n";
     s += "                            else { h[d] = xv; y_f.SetValue(off + d, h[d]); }\n";
     s += "                        } else {\n";
-    s += "                            if (exclusive) { y_f.SetValue(off + d, h[d]); h[d] = jt_combine(h[d], xv); }\n";
-    s += "                            else { h[d] = jt_combine(h[d], xv); y_f.SetValue(off + d, h[d]); }\n";
+    s += "                            if (exclusive) y_f.SetValue(off + d, h[d]);\n";
+    s += std::string("                            h[d] = ") + combine + ";\n";
+    s += "                            if (!exclusive) y_f.SetValue(off + d, h[d]);\n";
     s += "                        }\n";
     s += "                    }\n";
     s += "                }\n";
@@ -1333,6 +1450,7 @@ UnaryScanLaunchFn get_unary_kernel(int regime, int dt_code, int kind) {
             "jt_unary_batched_launch", "jt_unary_wide_launch", "jt_unary_narrow_launch"};
         std::string tag = std::string("acl_scan_unary_") + rnames[regime] + "_"
             + dnames[dt_code] + "_" + unary_kind_name(kind);
+        if (compensated_add(dt_code, kind)) tag += "_twosum_v1";
         std::string code = (regime == 0) ? build_unary_batched_src(dt_code, kind)
             : (regime == 1) ? build_unary_wide_src(dt_code, kind)
                             : build_unary_narrow_src(dt_code, kind);
@@ -1819,8 +1937,16 @@ void exec_unary_scan_acl(ScanOp *op) {
         TensorGuard dst(make_contig_tensor(shape, out_ptr, work_dt));
         uint64_t ws = 0;
         aclOpExecutor *exec = nullptr;
-        exec_aclnn(s.cumsum_v2_ws(src.t, dim, op->exclusive, op->reverse, dst.t, &ws, &exec),
-                   ws, exec, s.cumsum_v2, "CumsumV2");
+        // Without the optional AscendC toolchain retain CANN's on-device
+        // accumulation precision. CumsumV2 also supports reverse/exclusive VJPs.
+        if (s.cumsum_v2_ws && s.cumsum_v2) {
+            exec_aclnn(s.cumsum_v2_ws(src.t, dim, op->exclusive, op->reverse, dst.t, &ws, &exec),
+                       ws, exec, s.cumsum_v2, "CumsumV2");
+        } else {
+            USER_CHECK(!op->reverse && !op->exclusive) << "aclnnCumsumV2 unavailable";
+            exec_aclnn(aclnnCumsumGetWorkspaceSize(src.t, dim, work_dt, dst.t, &ws, &exec),
+                       ws, exec, aclnnCumsum, "Cumsum");
+        }
     } else {
         // Mul / Max / Min: optional flip -> cum{prod,max,min} -> optional exclusive shift -> optional flip
         ScopedDeviceScratch flip_in_guard, scan_tmp_guard, excl_tmp_guard, idx_guard;
@@ -1956,6 +2082,7 @@ std::string acl_scan_unsupported_reason(Op *base) {
     }
 
     if (op->kind == ScanOp::Add) {
+        if (dt == ns_float32) return {};
         if (!s.cumsum_v2_ws || !s.cumsum_v2) return "aclnnCumsumV2 unavailable";
         return {};
     }
@@ -1990,9 +2117,21 @@ void exec_acl_scan(Op *base) {
 
 bool acl_ascendc_unary_scan_run(
     Var *x, int dim, int kind, bool reverse, bool exclusive, Var *out) {
-    if (!x || !out || x->num == 0) return true;
-    const int dt_code = dtype_code_of(x->dtype());
-    if (dt_code < 0 || out->dtype() != x->dtype()) return false;
+    if (!x || !out || out->dtype() != x->dtype() || out->shape != x->shape) return false;
+    // Dense complex Add is two independent float32 scans at each inner index.
+    const bool paired = x->dtype() == ns_complex64;
+    if (paired && kind != ScanOp::Add) return false;
+    if (!x->num) return true;
+    if (paired) {
+        if (!acl_complex_layout(x) || !acl_complex_layout(out, true)
+            || !x->is_contiguous() || !out->is_contiguous() || x->storage_offset_bytes)
+            return false;
+        const auto a = reinterpret_cast<uintptr_t>(x->mem_ptr);
+        const auto b = reinterpret_cast<uintptr_t>(out->mem_ptr);
+        if ((a < b ? b - a : a - b) < static_cast<uintptr_t>(x->size)) return false;
+    }
+    const int dt_code = paired ? 0 : dtype_code_of(x->dtype());
+    if (dt_code < 0) return false;
     if (kind < ScanOp::Add || kind > ScanOp::Min) return false;
     const int rank = static_cast<int>(x->shape.size());
     if (rank < 1 || rank > 8) return false;
@@ -2006,6 +2145,10 @@ bool acl_ascendc_unary_scan_run(
     if (outer > 0x7fffffffLL || length > 0x7fffffffLL || inner > 0x7fffffffLL)
         return false;
 
+    if (paired) {
+        if (inner > 0x7fffffffLL / 2) return false;
+        inner *= 2;
+    }
     const int regime = choose_unary_regime(inner);
     auto launcher = get_unary_kernel(regime, dt_code, kind);
     if (!launcher) return false;
@@ -2030,6 +2173,8 @@ bool acl_ascendc_unary_scan_run(
              reverse ? 1u : 0u,
              exclusive ? 1u : 0u,
              bd, aclstream);
+    const auto status = aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+    USER_CHECK(status == ACL_SUCCESS) << "AscendC unary scan launch failed: " << status;
     acl_ascendc_maybe_sync();
     return true;
 }
@@ -2137,7 +2282,7 @@ PyObject *acl_dispatch_scan(PyObject *const *args, Py_ssize_t nargs) {
     const NanoString dt = v->dtype();
     if (dt == ns_bfloat16 && !acl_soc_supports_bfloat16()) return nullptr;
     if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16
-            && dt != ns_int32 && dt != ns_int64)
+            && dt != ns_int32 && dt != ns_int64 && dt != ns_complex64)
         return nullptr;
     const int rank = static_cast<int>(v->shape.size());
     if (rank < 1 || rank > 8 || v->num <= 0) return nullptr;
@@ -2163,19 +2308,24 @@ PyObject *acl_dispatch_scan(PyObject *const *args, Py_ssize_t nargs) {
     }
     if (!sole_cache[idx]) return nullptr;
 
+    const bool paired = dt == ns_complex64;
+    if (paired && is_prod) return nullptr;
     const int kind = is_prod ? ScanOp::Mul : ScanOp::Add;
 
-    // Direct eager execution for materialized stop-grad / no_grad float tensors.
-    if (dtype_code_of(dt) >= 0) {
+    // Direct eager execution for materialized stop-grad / no_grad tensors.
+    if (paired || dtype_code_of(dt) >= 0) {
         Var *xv = nullptr;
         int dev_id = -1;
-        if (can_acl_direct_eager(args[0], xv, dev_id)) {
+        if (can_acl_direct_eager(args[0], xv, dev_id)
+                && (!paired || (xv->is_contiguous() && xv->storage_offset_bytes == 0
+                    && compat_fast_detail::acl_eager_var_placement_ok(xv) && allocation_device(xv->allocator).index == dev_id))) {
             using namespace compat_fast_detail;
             VarPtr out;
             bool ok = false;
             {
                 FastEagerCudaScope scope(dev_id, true);
                 out = alloc_cuda_var(xv->shape, dt, dev_id, false);
+                if (paired && !xv->placement.explicit_backend) out->placement = TensorPlacement{};
                 ok = acl_ascendc_unary_scan_run(xv, dim, kind, false, false, out.ptr);
             }
             if (ok) {
@@ -2185,7 +2335,31 @@ PyObject *acl_dispatch_scan(PyObject *const *args, Py_ssize_t nargs) {
     }
 
     static auto scan_ctor = op_constructor<VarPtr, Var *, int, int, bool, bool>("scan");
-    VarPtr out = scan_ctor(vh->grad_input(), dim, kind, false, false);
+    Var *input = vh->grad_input();
+    if (paired) {
+        static auto view = op_constructor<VarPtr, Var *, NanoVector, NanoString>("reinterpret_view");
+        static auto reshape = op_constructor<VarPtr, Var *, NanoVector>("reshape");
+        static auto copy = op_constructor<VarPtr, Var *>("copy");
+        // contiguous_storage alone can retain a dense slice's nonzero offset.
+        auto dense = input->current_storage_offset_bytes() ? copy(input) : contiguous_storage(input);
+        const auto original = input->shape;
+        if (rank == 8) {
+            // Reserve one axis for the pair without exceeding ScanOp's rank limit.
+            int64_t outer = 1, inner = 1;
+            for (int i = 0; i < dim; ++i) outer *= original[i];
+            for (int i = dim + 1; i < rank; ++i) inner *= original[i];
+            dense = reshape(dense.ptr, NanoVector(outer, original[dim], inner));
+            dim = 1;
+        }
+        auto shape = dense->shape;
+        shape.push_back(2);
+        auto lanes = view(dense.ptr, shape, ns_float32);
+        auto sums = scan_ctor(lanes.ptr, dim, ScanOp::Add, false, false);
+        auto result = view(sums.ptr, dense->shape, ns_complex64);
+        if (rank == 8) result = reshape(result.ptr, original);
+        return compat_fast_detail::wrap_like(args[0], new VarHolder(std::move(result)));
+    }
+    VarPtr out = scan_ctor(input, dim, kind, false, false);
     return compat_fast_detail::wrap_like(args[0], new VarHolder(std::move(out)));
 }
 
@@ -2236,6 +2410,8 @@ PyObject *acl_dispatch_cumminmax(PyObject *const *args, Py_ssize_t nargs) {
     return nullptr;
 }
 
+// BackendDtypeBits has no complex bit. dispatch_slot_fast calls the handler
+// directly, so the Add-only complex64 check belongs in acl_dispatch_scan.
 RegisterBackendOp reg_acl_scan(
     BackendId::Acl, BackendOpSlot::Scan, acl_dispatch_scan,
     "acl_scan", kDtypeFloat3 | kDtypeInt32_64, /*allow_amp=*/true);

@@ -212,6 +212,7 @@ bool acl_pending_complex_zero(Var* x);
 EXTERN_LIB bool acl_eager_memset_zero(void* ptr, size_t size, int dev_id);
 EXTERN_LIB bool acl_eager_unary(
     Var* x, int op_id, double p0, double p1, int flags, Var* out);
+EXTERN_LIB bool acl_eager_complex_binary(NanoString a, NanoString b, int op_id);
 EXTERN_LIB bool acl_eager_binary(Var* a, Var* b, int op_id, Var* out);
 EXTERN_LIB bool acl_eager_softmax(Var* x, int dim, bool is_log, Var* out);
 EXTERN_LIB bool acl_eager_where(Var* cond, Var* a, Var* b, Var* out);

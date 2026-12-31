@@ -555,11 +555,20 @@ namespace jittor
         for (auto *output : op->outputs())
             if (!acl_has_dtype(output->dtype()))
                 return string(cname) + " does not support output dtype " + string(output->dtype().to_cstring());
-        if ((std::strcmp(cname, "Add") == 0 || std::strcmp(cname, "Sub") == 0)
+        if (op->is_op(op_ids::binary())
+            && (op->ns == ns_add || op->ns == ns_subtract
+                || ((op->ns == ns_multiply || op->ns == ns_divide)
+                    && op->input(0)->dtype() != op->input(1)->dtype()))
             && (op->input(0)->dtype() == ns_complex64
                 || op->input(1)->dtype() == ns_complex64
                 || op->output(0)->dtype() == ns_complex64))
-            return string(cname) + " has no complex alpha-scalar implementation";
+        {
+            if (auto reason = acl_complex_binary_error(op->ns, op->input(0), op->input(1), op->output(0)))
+                return reason;
+        }
+        if (op->is_op(op_ids::reduce()) && op->input(0)->dtype() == ns_complex64
+            && (op->ns != ns_add || op->output(0)->dtype() != ns_complex64))
+            return "ACL complex64 reduction requires Sum";
         if (out_entry) *out_entry = found;
         if (out_name) *out_name = cname;
         return {};

@@ -18,6 +18,8 @@ namespace jittor
 
     // Only for value transport. Arithmetic must retain its numeric dtype.
     bool acl_complex_layout(const Var* v, bool write = false);
+    // Planning can precede allocation. At launch, also require live storage.
+    bool acl_float_lane_layout(const Var* v, bool write, bool allocated);
     aclDataType acl_payload_dtype(const Var* v);
 
     // CANN SoC identity, queried once per process. The inference series
@@ -74,6 +76,11 @@ namespace jittor
                               const std::vector<int64_t> &shape, void *deviceAddr, int64_t size,
                               aclDataType dataType, aclTensor **tensor, bool use_nchw = false,
                               const Var* storage = nullptr);
+    aclError AcquireAclTensorLayout(std::vector<aclTensor *> &pool,
+                                    const int64_t *shape, size_t rank, aclDataType dataType,
+                                    const int64_t *strides, aclFormat format,
+                                    const int64_t *storage_dims, size_t storage_rank,
+                                    void *deviceAddr, aclTensor **tensor);
     aclError AcquireFakeTransAclTensor(std::vector<aclTensor *> &pool,
                                        std::vector<int64_t> &shape, void *deviceAddr, int64_t size,
                                        aclDataType dataType, aclTensor **tensor, bool use_nchw = false,

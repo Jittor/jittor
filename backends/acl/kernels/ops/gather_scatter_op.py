@@ -90,6 +90,8 @@ class GatherACL(jt.Function):
             base = grad_output.new_zeros(self.input_shape).stop_grad()
         else:
             base = jt.zeros(self.input_shape, dtype=grad_output.dtype)
+        if str(grad_output.dtype) == "complex64" and not self.index.numel():
+            return base
         return apply_adjoint(ScatterACL(), base, self.dim, self.index, grad_output, "add")
 
 
@@ -98,6 +100,22 @@ class ScatterACL(jt.Function):
     def _fast_infer(input, dim, index, src, reduce="void"):
         dim = int(dim)
         red = 1 if reduce == "add" else 2 if reduce == "mul" else 0
+        if red == 1 and str(input.dtype) == "complex64" and input.ndim == 8:
+            # Free one axis for the component pair. A shorter leading extent
+            # is fine when the inner extent matches the base's row length.
+            for k in range(7):
+                if dim in (k, k + 1) or input.shape[k + 1] != index.shape[k + 1]:
+                    continue
+
+                def collapse(t):
+                    shape = list(t.shape)
+                    shape[k:k + 2] = [shape[k] * shape[k + 1]]
+                    return t.reshape(shape)
+
+                result = ScatterACL._fast_infer(
+                    collapse(input), dim - int(dim > k), collapse(index), collapse(src), reduce)
+                return result.reshape(input.shape)
+            raise NotImplementedError("complex scatter-add needs a coalescible rank-8 axis pair")
         key = (dim, red)
         program = _SCATTER_INFER_PROGRAMS.get(key)
         if program is None:
@@ -186,7 +204,16 @@ class IndexAddACL(jt.Function):
     def grad(self, grad_output):
         # d(self) = grad_output, d(dim)=None, d(index)=None, d(source) = index_select(grad_output, dim, index)
         grad_c = grad_output if grad_output._storage_is_contiguous() else grad_output.contiguous()
-        grad_source = IndexSelectACL()(grad_c, self.dim, self.index, need_grad=False)
+        if str(grad_c.dtype) == "complex64":
+            # Keep the transpose of index_add on the tape for double backward.
+            shape = [1] * grad_c.ndim
+            shape[self.dim] = self.index.numel()
+            target = list(grad_c.shape)
+            target[self.dim] = self.index.numel()
+            index = self.index.reshape(shape).broadcast(target)
+            grad_source = apply_adjoint(GatherACL(), grad_c, self.dim, index)
+        else:
+            grad_source = IndexSelectACL()(grad_c, self.dim, self.index, need_grad=False)
         return grad_output, None, None, grad_source
 
 

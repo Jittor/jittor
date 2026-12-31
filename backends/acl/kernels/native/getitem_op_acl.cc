@@ -27,6 +27,7 @@
 #include "utils/str_utils.h"
 #include "aclnn/aclnn.h"
 #include "getitem_op_acl.h"
+#include "gather_scatter_op_acl.h"
 #include "acl_runtime.h"
 #include <cmath>
 #include <cstdint>
@@ -308,6 +309,7 @@ namespace jittor
 
     IndexPutImplAccumulateOpRunner::IndexPutImplAccumulateOpRunner() : BaseOpRunner("IndexPutImplAccumulate")
     {
+        payload_copy = true;
     }
 
     void IndexPutImplAccumulateOpRunner::executeOp(AclOpRegistry::const_iterator &it)
@@ -319,12 +321,25 @@ namespace jittor
         // was a write-only `output` whose zero-fill Jittor did not track as a
         // dependency, so it could be ordered after this accumulate or reuse a
         // stale buffer -> wrong, run-order-dependent gradients.
-        USER_CHECK(in_[0]->dtype() != ns_complex64 && out_[0]->dtype() != ns_complex64)
-            << "Complex IndexPut accumulation requires float component addition";
+        USER_CHECK(in_[0]->dtype() == out_[0]->dtype()) << "IndexPut gradient dtype mismatch";
+        const bool pair = out_[0]->dtype() == ns_complex64;
+        auto& pool = scratch->descriptors;
+        ScopedRecycledTensor src{&pool}, dst{&pool};
+        if (pair) {
+            if (!out_[0]->num) return;
+            for (auto* input : in_) {
+                USER_CHECK(!out_[0]->shares_allocation_with(input))
+                    << "Complex IndexPut gradient aliases an input";
+            }
+            USER_CHECK(out_[0]->is_contiguous()
+                       && acquire_index_lanes(pool, in_[0], &src.tensor)
+                       && acquire_index_lanes(pool, out_[0], &dst.tensor, true))
+                << "Invalid complex IndexPut gradient layout";
+        }
         auto indexTensorListInput = take_index_list(inputTensors, 1);
         zeroOutput(0);
-        ret = aclnnIndexPutImplGetWorkspaceSize(outputTensors[0], indexTensorListInput.get(),
-            inputTensors[0], accumulate, /*unsafe=*/false, &workspaceSize, &executor);
+        ret = aclnnIndexPutImplGetWorkspaceSize(pair ? dst.tensor : outputTensors[0],
+            indexTensorListInput.get(), pair ? src.tensor : inputTensors[0], accumulate, /*unsafe=*/false, &workspaceSize, &executor);
 
         launch(ret, aclnnIndexPutImpl, true);
 

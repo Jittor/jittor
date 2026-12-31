@@ -96,8 +96,7 @@ def test_mask_where_and_collections():
 
 
 def test_stack_scalars_from_batched_slice_gradients():
-    # stack_scalars is internal to grad.cc. Its consumer accumulates numerical
-    # values, so exercise it with float32 until complex scatter-add is available.
+    # Exercise the internal stack_scalars path in grad.cc.
     with jt.flag_scope(no_grad=0, batch_slice_grads=4):
         x = jt.array(np.arange(8, dtype=np.float32)).start_grad()
         weights = jt.array(np.arange(1, 9, dtype=np.float32)).stop_grad()
@@ -119,11 +118,11 @@ def test_unsupported_types_decline_before_emission(dtype):
     assert _searchsorted_acl(index, x, False, "int32", None) is None
 
 
-def test_invalid_index_metadata_and_complex_add_decline():
+def test_invalid_index_metadata_and_complex_mul_decline():
     x = jt.array(payload())
     idx = jt.zeros((4, 6), dtype="int32")
     assert tensor.gather_acl(x, 2, idx) is None
     assert tensor.gather_acl(x, 0, jt.zeros((4, 7), "int32")) is None
     assert tensor.gather_acl(x, 0, idx.float32()) is None
-    assert tensor.scatter_acl(x, 0, idx, x, "add") is None
+    assert tensor.scatter_acl(x, 0, idx, x, "mul") is None
     assert tensor.scatter_acl(x, 0, idx, idx) is None

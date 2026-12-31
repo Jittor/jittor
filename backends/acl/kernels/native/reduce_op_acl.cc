@@ -52,8 +52,113 @@ namespace jittor
             aclDestroyIntArray(dim);
     }
 
+    bool acquire_complex_sum(std::vector<aclTensor *> &pool, Var *x, Var *out,
+                             const std::vector<int64_t> &dims, bool keep,
+                             std::vector<int64_t> &axes, aclTensor **src, aclTensor **dst,
+                             ComplexSumSlices *slices)
+    {
+        if (!acl_complex_layout(x) || !acl_complex_layout(out, true)
+            || !out->is_contiguous() || !x->num || !out->num) return false;
+        const uintptr_t a = reinterpret_cast<uintptr_t>(x->mem_ptr);
+        const uintptr_t b = reinterpret_cast<uintptr_t>(out->mem_ptr);
+        if (a <= b ? b - a < static_cast<uintptr_t>(x->storage_span_bytes())
+                   : a - b < static_cast<uintptr_t>(out->size)) return false;
+
+        // Merge only adjacent axes with the same reduction status and a
+        // single affine stride. The component axis never enters the mask.
+        const int rank = x->shape.size();
+        std::vector<bool> reduce(rank, dims.empty());
+        for (auto d : dims) {
+            if (d < 0 || d >= rank || reduce[d]) return false;
+            reduce[d] = true;
+        }
+        std::vector<int64_t> shape, strides, result;
+        std::vector<bool> groups;
+        for (int i = 0; i < rank; ++i) {
+            const int64_t n = x->shape[i];
+            if (n == 1) continue;
+            const int64_t st = x->storage_stride(i);
+            if (st < 0 || st > INT64_MAX / 2) return false;
+            if (!shape.empty() && groups.back() == reduce[i]
+                && st <= INT64_MAX / 2 / n && strides.back() == 2 * st * n) {
+                shape.back() *= n;
+                strides.back() = 2 * st;
+            } else {
+                shape.push_back(n);
+                strides.push_back(2 * st);
+                groups.push_back(reduce[i]);
+            }
+        }
+        // Alternating masks can leave eight groups. Slice the outermost
+        // retained group so each launch writes a disjoint dense output slab.
+        // Direct eager declines before writing and lets the graph do this.
+        int64_t offset = 0, slab = 0, count = 1;
+        if (shape.size() == 8 && slices) {
+            auto first = std::find(groups.begin(), groups.end(), false);
+            if (first == groups.end()) return false;
+            const auto i = first - groups.begin();
+            count = slices->count = shape[i];
+            offset = slices->index * strides[i];
+            slab = slices->index * (out->size / count);
+            shape.erase(shape.begin() + i);
+            strides.erase(strides.begin() + i);
+            groups.erase(first);
+        }
+        axes.clear();
+        for (size_t i = 0; i < shape.size(); ++i) {
+            if (groups[i]) {
+                axes.push_back(i);
+                if (keep) result.push_back(1);
+            } else {
+                result.push_back(shape[i]);
+                count *= shape[i];
+            }
+        }
+        // Empty ACL axes means reduce everything, including the pair.
+        // A scalar or a reduction over singleton axes needs a dummy axis.
+        if (axes.empty()) {
+            axes.push_back(shape.size());
+            shape.push_back(1);
+            strides.push_back(2);
+            if (keep) result.push_back(1);
+        }
+        if (shape.size() > 7 || count != out->num) return false;
+        shape.push_back(2);
+        strides.push_back(1);
+        result.push_back(2);
+        const int64_t span = x->storage_span_bytes() / 4 - offset;
+        return AcquireAclTensorLayout(pool, shape.data(), shape.size(), ACL_FLOAT,
+                   strides.data(), ACL_FORMAT_ND, &span, 1,
+                   static_cast<float *>(x->mem_ptr) + offset, src) == ACL_SUCCESS
+            && AcquireAclTensor(pool, result, static_cast<char *>(out->mem_ptr) + slab,
+                                out->size / (slices ? slices->count : 1), ACL_FLOAT, dst) == ACL_SUCCESS;
+    }
+
     void ReduceOpRunner::setupInputDesc()
     {
+        if (in_[0]->dtype() == ns_complex64) {
+            USER_CHECK(op_idx == 9 && out_[0]->dtype() == ns_complex64)
+                << "ACL complex64 reduction requires Sum";
+            inputTensors.resize(1, nullptr);
+            outputTensors.resize(1, nullptr);
+            if (!out_[0]->num) return;
+            if (!in_[0]->num) {
+                USER_CHECK(acl_complex_layout(in_[0]) && acl_complex_layout(out_[0], true)
+                           && out_[0]->is_contiguous()) << "Invalid empty complex sum";
+                USER_CHECK(AcquireAclTensor(scratch->descriptors, {2 * out_[0]->num},
+                           out_[0]->mem_ptr, out_[0]->size, ACL_FLOAT, &outputTensors[0]) == ACL_SUCCESS)
+                    << "Failed to prepare empty complex sum output";
+                return;
+            }
+            attr = dynamic_cast<ReduceAttr *>(op_attr.get());
+            keepdims = attr->keepdims;
+            USER_CHECK(acquire_complex_sum(scratch->descriptors, in_[0], out_[0], attr->axes,
+                                           keepdims, shifted_axes_, &inputTensors[0], &outputTensors[0], &slices_))
+                << "Unsupported ACL complex64 Sum layout";
+            dim = aclCreateIntArray(shifted_axes_.data(), shifted_axes_.size());
+            USER_CHECK(dim) << "ACL complex64 Sum axes creation failed";
+            return;
+        }
         auto input_num = in_.size();
         inputShapes.resize(input_num);
         for (size_t input_idx = 0; input_idx < input_num; input_idx++)
@@ -89,6 +194,7 @@ namespace jittor
 
     void ReduceOpRunner::setupOutputDesc()
     {
+        if (in_[0]->dtype() == ns_complex64) return;
         auto output_num = out_.size();
         outputShapes.resize(output_num);
         for (size_t output_idx = 1; output_idx < output_num; output_idx++)
@@ -156,8 +262,27 @@ namespace jittor
         {
         case 9:
         {
-            ret = aclnnReduceSumGetWorkspaceSize(inputTensors[0], dim, keepdims, get_dtype(out_[0]->dtype()), outputTensors[0], &workspaceSize, &executor);
-            launch(ret, aclnnReduceSum, true);
+            if (!out_[0]->num) return;
+            if (in_[0]->dtype() == ns_complex64 && !in_[0]->num) {
+                ret = aclnnInplaceZeroGetWorkspaceSize(outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnInplaceZero, true);
+                return;
+            }
+            const auto dtype = out_[0]->dtype() == ns_complex64 ? ACL_FLOAT : get_dtype(out_[0]->dtype());
+            for (; slices_.index < slices_.count; ++slices_.index) {
+                if (slices_.index) {
+                    auto &pool = scratch->descriptors;
+                    RecycleAclTensor(pool, inputTensors[0]);
+                    RecycleAclTensor(pool, outputTensors[0]);
+                    inputTensors[0] = outputTensors[0] = nullptr;
+                    USER_CHECK(acquire_complex_sum(pool, in_[0], out_[0], attr->axes, keepdims,
+                               shifted_axes_, &inputTensors[0], &outputTensors[0], &slices_))
+                        << "Invalid complex Sum slab";
+                }
+                ret = aclnnReduceSumGetWorkspaceSize(inputTensors[0], dim, keepdims, dtype,
+                                                    outputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnReduceSum, true);
+            }
             break;
         }
         case 10:
