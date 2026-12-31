@@ -25,7 +25,47 @@ namespace {
 
 #ifdef IS_ACL
 static bool effective_acl_allow_hf32() {
-    return acl_allow_hf32 != 0;
+    if (acl_allow_hf32 != 0) return true;
+    PyObject* mods = PyImport_GetModuleDict();
+    if (!mods) return false;
+    static PyObject* k_jt = PyUnicode_InternFromString("jittor");
+    static PyObject* k_hf32 = PyUnicode_InternFromString("acl_allow_hf32");
+    PyObject* jt_mod = PyDict_GetItem(mods, k_jt);
+    if (!jt_mod) return false;
+    PyObject* d = PyModule_GetDict(jt_mod);
+    if (!d) return false;
+    PyObject* v = PyDict_GetItem(d, k_hf32);
+    if (!v || v == Py_False || v == Py_None) return false;
+    const int truth = PyObject_IsTrue(v);
+    if (truth < 0) { PyErr_Clear(); return false; }
+    return truth != 0;
+}
+
+static bool acl_eager_matmul_sole_ok(bool is_bmm) {
+    if (!acl_dispatch_owners_unchanged()) return false;
+    const uint64_t cur_epoch = kernel_registry_epoch();
+    if (is_bmm) {
+        static uint64_t bmm_epoch = 0;
+        static bool bmm_sole = false;
+        if (bmm_epoch != cur_epoch) {
+            bmm_sole = kernel_backend_sole_unconditional_named_candidate(
+                "batched_matmul", "acl",
+                "jittor.backends.acl.kernels.neural", "bmm_acl",
+                "_matching_matmul_dtype", "jittor.backends.acl.kernels.install");
+            bmm_epoch = cur_epoch;
+        }
+        return bmm_sole;
+    }
+    static uint64_t mm_epoch = 0;
+    static bool mm_sole = false;
+    if (mm_epoch != cur_epoch) {
+        mm_sole = kernel_backend_sole_unconditional_named_candidate(
+            "matmul", "acl",
+            "jittor.backends.acl.kernels.neural", "matmul_acl",
+            "_matching_matmul_dtype", "jittor.backends.acl.kernels.install");
+        mm_epoch = cur_epoch;
+    }
+    return mm_sole;
 }
 
 static bool can_eager_acl_var_holder(VarHolder* vh, Var*& out_var, int& dev_id, bool check_grad) {
@@ -166,40 +206,113 @@ PyObject* acl_eager_matmul_fast(PyObject* a_obj, PyObject* b_obj,
             return nullptr;
     }
 
+    if (!is_exact_canonical_frontend_var(a_obj) || !is_exact_canonical_frontend_var(b_obj))
+        return nullptr;
+    if (!acl_eager_var_placement_ok(a) || !acl_eager_var_placement_ok(b))
+        return nullptr;
     const NanoString dt = a->dtype();
     if ((dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16) || b->dtype() != dt)
         return nullptr;
     const size_t rank = a->shape.size();
-    if (b->shape.size() != rank) return nullptr;
+    const size_t b_rank = b->shape.size();
+    const bool nd_x_2d = (!is_bmm && rank >= 3 && b_rank == 2 && !ta);
+    if (!nd_x_2d && b_rank != rank) return nullptr;
     if (is_bmm ? (rank != 3) : (rank < 2)) return nullptr;
+    const bool use_batched_provider = (rank >= 3 && !nd_x_2d);
+    if (!acl_eager_autocast_clear() || !acl_eager_matmul_sole_ok(use_batched_provider))
+        return nullptr;
 
     NanoVector out_shape;
     for (size_t i = 0; i + 2 < rank; ++i) {
-        if (a->shape[i] != b->shape[i]) return nullptr;
+        if (!nd_x_2d && a->shape[i] != b->shape[i]) return nullptr;
         out_shape.push_back_check_overflow(a->shape[i]);
     }
     const int64_t M = ta ? a->shape[rank - 1] : a->shape[rank - 2];
     const int64_t Ka = ta ? a->shape[rank - 2] : a->shape[rank - 1];
-    const int64_t Kb = tb ? b->shape[rank - 1] : b->shape[rank - 2];
-    const int64_t N = tb ? b->shape[rank - 2] : b->shape[rank - 1];
+    const int64_t Kb = tb ? b->shape[b_rank - 1] : b->shape[b_rank - 2];
+    const int64_t N = tb ? b->shape[b_rank - 2] : b->shape[b_rank - 1];
     if (M <= 0 || N <= 0 || Ka <= 0 || Ka != Kb) return nullptr;
     out_shape.push_back_check_overflow(M);
     out_shape.push_back_check_overflow(N);
 
     const bool allow_hf32 = (dt == ns_float32) ? effective_acl_allow_hf32() : false;
+    const bool keep_implicit = !a->placement.explicit_backend && !b->placement.explicit_backend;
     VarPtr out;
     {
         FastEagerCudaScope scope(a_dev, true);
+        if (!scope.try_entry.owns) return nullptr;
         out = alloc_cuda_var(out_shape, dt, a_dev, false);
+        if (keep_implicit) out->placement = TensorPlacement{};
         StepTraceDirectOpScope trace("acl_fast_matmul", a_dev, out->size);
         if (!acl_eager_matmul(a, b, out.ptr, ta, tb, allow_hf32))
             return nullptr;
     }
     PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(tensor_type));
-    TensorPlacementScope place(a->placement);
+    TensorPlacementScope place(keep_implicit ? TensorPlacement{} : a->placement);
     return to_py_object<VarHolder*>(new VarHolder(std::move(out)));
 #else
     (void)a_obj; (void)b_obj; (void)is_bmm; (void)tensor_type;
+    return nullptr;
+#endif
+}
+
+PyObject* acl_eager_linear_dispatch(PyObject* x_obj, PyObject* w_obj,
+                                    PyObject* bias_obj, bool allow_hf32) {
+#ifdef IS_ACL
+    if (!runtime_flag_no_grad() || !acl_eager_autocast_clear()
+            || !acl_dispatch_owners_unchanged()
+            || keep_graph || amp_reg || save_mem || profiler_enable
+            || step_trace_active() || graph_capture_active() || state_capture_active()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || accelerator_backend_id() != BackendId::Acl
+            || !is_exact_canonical_frontend_var(x_obj)
+            || !is_exact_canonical_frontend_var(w_obj)
+            || (bias_obj && bias_obj != Py_None && !is_exact_canonical_frontend_var(bias_obj)))
+        return nullptr;
+    Var* xv = nullptr;
+    Var* wv = nullptr;
+    Var* bv = nullptr;
+    int x_dev = -1, w_dev = -1, b_dev = -1;
+    if (!can_eager_cuda_var(x_obj, xv, x_dev, true)
+            || !can_eager_cuda_var(w_obj, wv, w_dev, true)
+            || x_dev != w_dev || x_dev < 0 || x_dev >= 64)
+        return nullptr;
+    if (!acl_eager_var_placement_ok(xv) || !acl_eager_var_placement_ok(wv))
+        return nullptr;
+    const bool has_bias = (bias_obj != nullptr && bias_obj != Py_None);
+    if (has_bias) {
+        if (!can_eager_cuda_var(bias_obj, bv, b_dev, true)
+                || b_dev != x_dev || !acl_eager_var_placement_ok(bv))
+            return nullptr;
+    }
+    const size_t xdim = xv->shape.size();
+    if (xdim < 1 || wv->shape.size() != 2) return nullptr;
+    const int64 out_f = wv->shape[0];
+    const int64 in_f = wv->shape[1];
+    if (out_f <= 0 || in_f <= 0 || xv->shape[xdim - 1] != in_f) return nullptr;
+    if (bv && (bv->shape.size() != 1 || bv->shape[0] != out_f)) return nullptr;
+
+    NanoVector out_shape;
+    for (size_t i = 0; i + 1 < xdim; ++i)
+        out_shape.push_back_check_overflow(xv->shape[i]);
+    out_shape.push_back_check_overflow(out_f);
+
+    const bool keep_implicit = !xv->placement.explicit_backend
+        && !wv->placement.explicit_backend
+        && (!bv || !bv->placement.explicit_backend);
+    VarPtr out;
+    {
+        FastEagerCudaScope scope(x_dev, true);
+        if (!scope.try_entry.owns) return nullptr;
+        out = alloc_cuda_var(out_shape, xv->dtype(), x_dev, false);
+        if (keep_implicit) out->placement = TensorPlacement{};
+        StepTraceDirectOpScope trace("acl_eager_linear", x_dev, out->size);
+        if (!acl_eager_linear(xv, wv, bv, out.ptr, allow_hf32))
+            return nullptr;
+    }
+    return wrap_like(x_obj, new VarHolder(std::move(out)));
+#else
+    (void)x_obj; (void)w_obj; (void)bias_obj; (void)allow_hf32;
     return nullptr;
 #endif
 }

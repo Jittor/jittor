@@ -156,15 +156,36 @@ def equal(a, b):
     """Return a Python bool for Torch's same-shape, elementwise equality."""
     from . import (
         EXPECTED,
-        _NestedTensor,
+        _NestedTensorBase,
         jt,
         swallowed,
     )
+    if (getattr(a, "is_sparse", False) or getattr(b, "is_sparse", False)
+            or getattr(a, "is_sparse_csr", False) or getattr(b, "is_sparse_csr", False)):
+        sp_obj = a if (getattr(a, "is_sparse", False) or getattr(a, "is_sparse_csr", False)) else b
+        dev_str = str(getattr(sp_obj, "device", "cpu"))
+        is_csr = bool(getattr(sp_obj, "is_sparse_csr", False))
+        if is_csr:
+            backend = "SparseCsrCUDA" if dev_str.startswith("cuda") else "SparseCsrCPU"
+        else:
+            backend = "SparseCUDA" if dev_str.startswith("cuda") else "SparseCPU"
+        raise NotImplementedError(
+            f"Could not run 'aten::equal' with arguments from the '{backend}' backend."
+        )
+    if not isinstance(a, (jt.Var, _NestedTensorBase)):
+        ta = type(a).__name__ if type(a).__module__ == "builtins" else f"{type(a).__module__}.{type(a).__qualname__}"
+        raise TypeError(f"equal(): argument 'input' (position 1) must be Tensor, not {ta}")
+    if not isinstance(b, (jt.Var, _NestedTensorBase)):
+        tb = type(b).__name__ if type(b).__module__ == "builtins" else f"{type(b).__module__}.{type(b).__qualname__}"
+        raise TypeError(f"equal(): argument 'other' (position 2) must be Tensor, not {tb}")
+    if isinstance(a, _NestedTensorBase) or isinstance(b, _NestedTensorBase):
+        return bool(a.equal(b)) if isinstance(a, _NestedTensorBase) else False
+    if a.device != b.device:
+        raise RuntimeError(
+            f"Expected all tensors to be on the same device, but got other is on {b.device}, "
+            f"different from other tensors on {a.device} (when checking argument in method wrapper_CUDA__equal)"
+        )
     try:
-        if isinstance(a, _NestedTensor) or isinstance(b, _NestedTensor):
-            return bool(a.equal(b)) if isinstance(a, _NestedTensor) else False
-        if not isinstance(a, jt.Var) or not isinstance(b, jt.Var):
-            return bool(a == b)
         if tuple(a.shape) != tuple(b.shape):
             return False
         if a.numel() == 0:
@@ -350,7 +371,8 @@ def index_copy_(input, dim, index, source):
                     indices[axis] = index
                     input[tuple(indices)] = source
                     return input
-            return input.copy_(index_copy(input, dim, index, source))
+            recv = input._inplace_view_receiver()
+            return input.copy_(index_copy(input if recv is None else recv, dim, index, source))
         if input._mem_ptr_now and not jt.core._state_capture_active():
             jt.graph_replay_barrier("an in-place storage update requires step capture")
         idx = index if index.is_contiguous() else index.contiguous()
@@ -365,7 +387,8 @@ def index_copy_(input, dim, index, source):
         slices[axis] = index
         input[tuple(slices)] = source
         return input
-    return input.copy_(index_copy(input, dim, index, source))
+    recv = input._inplace_view_receiver()
+    return input.copy_(index_copy(input if recv is None else recv, dim, index, source))
 
 
 _INTEGER_INDEX_DTYPES = ("int64", "int32")
@@ -512,7 +535,8 @@ def index_put_(input, indices, values, accumulate=False):
         )
         if 0 in expected_val_shape:
             if needs_grad:
-                input.copy_(_index_put_empty_anchor(jt, input, vals))
+                recv = input._inplace_view_receiver()
+                input.copy_(_index_put_empty_anchor(jt, input if recv is None else recv, vals))
             return input
         linear = None
         for k, coord in enumerate(wrapped):
@@ -524,7 +548,8 @@ def index_put_(input, indices, values, accumulate=False):
             vals = jt.broadcast(vals, expected_val_shape)
         flat_linear = linear.reshape((-1,))
         flat_vals = vals.reshape((int(flat_linear.shape[0]),) + tail_shape)
-        flat_input = input.reshape((lead_size,) + tail_shape)
+        recv = input._inplace_view_receiver()
+        flat_input = (input if recv is None else recv).reshape((lead_size,) + tail_shape)
         updated = flat_input.index_add(0, flat_linear, flat_vals).reshape(shape)
     if needs_grad:
         input.copy_(updated)

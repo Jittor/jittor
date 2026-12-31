@@ -109,9 +109,109 @@ def _embedding_compat(input, weight, padding_idx=None, max_norm=None,
         )
         if handled:
             return res
+    if sparse and not jt.flags.no_grad and isinstance(weight, jt.Var) and weight.requires_grad and weight.ndim == 2:
+        return _run_sparse_grad_embedding(
+            weight, input, padding_idx,
+            lambda w_proxy: nn.embedding(
+                input, w_proxy, padding_idx=padding_idx, max_norm=None,
+                norm_type=norm_type, scale_grad_by_freq=scale_grad_by_freq,
+                sparse=True,
+            ),
+            max_norm=max_norm, norm_type=norm_type,
+        )
     return nn.embedding(input, weight, padding_idx=padding_idx, max_norm=max_norm,
                         norm_type=norm_type, scale_grad_by_freq=scale_grad_by_freq,
                         sparse=sparse)
+
+
+def _run_sparse_grad_embedding(weight, input, padding_idx, forward_fn, *, max_norm=None, norm_type=2.0):
+    import numpy as _np
+    from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+    from jittor._core.hooks import grad_hooker
+    from jittor._core.var import device_scope_like
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+    from ..numerical.sparse import _SparseCOO
+
+    inp_var = input if isinstance(input, jt.Var) else jt.array(input)
+    num_emb = int(weight.shape[0])
+    emb_dim = int(weight.shape[1])
+    pad_i = None
+    if padding_idx is not None:
+        pad_i = int(padding_idx)
+        if pad_i < 0:
+            pad_i += num_emb
+    if max_norm is not None and int(inp_var.numel()) > 0 and emb_dim > 0:
+        from jittor.nn.functional.embedding import _renorm_rows
+        with jt.no_grad():
+            _renorm_rows(weight, inp_var.reshape((-1,)), max_norm, norm_type)
+    saved_inp = inp_var.detach()
+
+    def _capture_sparse_grad(grad_inputs):
+        g_w = grad_inputs[0]
+        if g_w is None:
+            return None
+        owner = compatibility_owner(jt)
+        dev = weight.device
+        w_dt = _jittor_dtype_name(weight.dtype)
+        with jt.no_grad(), device_scope_like(weight, prefer_reference=True), tensor_frontend(owner.Var, device=dev):
+            if int(saved_inp.numel()) == 0:
+                uniq_np = _np.empty((0,), dtype=_np.int64)
+            else:
+                idx_np = _np.asarray(saved_inp._jt_host_numpy(), dtype=_np.int64).reshape(-1)
+                valid = (idx_np >= 0) & (idx_np < num_emb)
+                if pad_i is not None:
+                    valid &= (idx_np != pad_i)
+                uniq_np = _np.unique(idx_np[valid])
+            nnz = int(uniq_np.shape[0])
+            if nnz == 0:
+                coo_idx = jt.empty((1, 0), dtype="int64")
+                coo_vals = jt.empty((0, emb_dim), dtype=w_dt)
+            else:
+                uniq_v = jt.array(uniq_np).int64()
+                coo_idx = uniq_v.reshape((1, nnz))
+                coo_vals = g_w.detach().cast(w_dt)[uniq_v]
+            sp_grad = _SparseCOO(
+                None,
+                coalesced=False,
+                raw_indices=coo_idx,
+                raw_values=coo_vals,
+                raw_size=(num_emb, emb_dim),
+            )
+            weight.__dict__.setdefault("_torch_pending_sparse_grads", []).append(sp_grad)
+        return None
+
+    (w_proxy,) = grad_hooker((weight,), _capture_sparse_grad)
+    return forward_fn(w_proxy)
+
+
+def _embedding_bag_compat(
+    input, weight, offsets=None, max_norm=None, norm_type=2.0,
+    scale_grad_by_freq=False, mode="mean", sparse=False,
+    per_sample_weights=None, include_last_offset=False, padding_idx=None,
+):
+    if (sparse and mode != "max" and not jt.flags.no_grad
+            and isinstance(weight, jt.Var) and weight.requires_grad and weight.ndim == 2):
+        return _run_sparse_grad_embedding(
+            weight, input, padding_idx,
+            lambda w_proxy: nn.embedding_bag(
+                input, w_proxy, offsets=offsets, mode=mode,
+                per_sample_weights=per_sample_weights,
+                include_last_offset=include_last_offset,
+                padding_idx=padding_idx, max_norm=None,
+                norm_type=norm_type, scale_grad_by_freq=scale_grad_by_freq,
+                sparse=True,
+            ),
+            max_norm=max_norm, norm_type=norm_type,
+        )
+    return nn.embedding_bag(
+        input, weight, offsets=offsets, mode=mode,
+        per_sample_weights=per_sample_weights,
+        include_last_offset=include_last_offset,
+        padding_idx=padding_idx, max_norm=max_norm,
+        norm_type=norm_type, scale_grad_by_freq=scale_grad_by_freq,
+        sparse=sparse,
+    )
 
 
 def _pixel_shuffle(input, upscale_factor):
@@ -335,25 +435,33 @@ class _InplaceLeakyReluCPU(jt.Function):
         return dx
 
 
+def _inplace_view_src(tensor, inplace):
+    if not inplace:
+        return tensor
+    recv = tensor._inplace_view_receiver()
+    return tensor if recv is None else recv
+
+
 def _selu(input, inplace=False):
     _check_activation_input(input, "selu")
     trainable_ip = inplace and not jt.flags.no_grad and input.requires_grad
     if trainable_ip:
         _check_inplace_trainable(input)
+    src = _inplace_view_src(input, trainable_ip)
     flags = _FAST_UNARY_USE_OUTPUT_GRAD if trainable_ip else 0
-    res = _BACKEND_UNARY_EXT(input, 33, 0.0, 0.0, flags)
+    res = _BACKEND_UNARY_EXT(src, 33, 0.0, 0.0, flags)
     if res is not None:
         return _activation_result(input, res, inplace)
     from jittor._runtime.dispatch import try_dispatch
-    fast = try_dispatch("nn.selu", input)
+    fast = try_dispatch("nn.selu", src)
     if fast is not None:
         return _activation_result(input, fast, inplace)
     a = 1.6732632423543772848170429916717
     s = 1.0507009873554804934193349852946
-    le_zero = input <= 0
-    negative_input = jt.ternary(le_zero, input, 0.0)
+    le_zero = src <= 0
+    negative_input = jt.ternary(le_zero, src, 0.0)
     negative = a * jt.expm1(negative_input)
-    output = jt.ternary(le_zero, s * negative, s * input)
+    output = jt.ternary(le_zero, s * negative, s * src)
     return _activation_result(input, output, inplace)
 
 
@@ -387,8 +495,9 @@ def _hardtanh(input, min_val=-1.0, max_val=1.0, inplace=False):
     else:
         if inplace:
             _check_inplace_trainable(input)
-        tap = _ZeroGradTap.apply(input)
-        output = _MaskedHardtanh(tap, min_val, max_val)(input)
+        src = _inplace_view_src(input, inplace)
+        tap = _ZeroGradTap.apply(src)
+        output = _MaskedHardtanh(tap, min_val, max_val)(src)
     return _activation_result(input, output, inplace)
 
 
@@ -625,18 +734,19 @@ def _leaky_relu_(input, negative_slope=0.01):
     trainable_ip = not jt.flags.no_grad and input.requires_grad
     if trainable_ip:
         _check_inplace_trainable(input)
-        res = _BACKEND_UNARY_EXT(input, 39, float(negative_slope), 0.0, _FAST_UNARY_USE_OUTPUT_GRAD)
+        src = _inplace_view_src(input, True)
+        res = _BACKEND_UNARY_EXT(src, 39, float(negative_slope), 0.0, _FAST_UNARY_USE_OUTPUT_GRAD)
         if res is not None:
             return _activation_result(input, res, True)
         if math.isnan(float(negative_slope)) or negative_slope < 0:
-            out = jt.nn.leaky_relu(input, scale=negative_slope)
+            out = jt.nn.leaky_relu(src, scale=negative_slope)
             out = _RejectInplaceBackward(
                 "In-place leakyReLu backward calculation is triggered with a negative slope which is not supported.",
                 out,
-            )(input)
+            )(src)
         else:
-            tap = _ZeroGradTap.apply(input)
-            out = _InplaceLeakyReluCPU(tap, negative_slope)(input)
+            tap = _ZeroGradTap.apply(src)
+            out = _InplaceLeakyReluCPU(tap, negative_slope)(src)
         return _activation_result(input, out, True)
     out = jt.nn.leaky_relu(input, scale=negative_slope)
     return _activation_result(input, out, True)
@@ -647,17 +757,18 @@ def _elu_(input, alpha=1.0):
     trainable_ip = not jt.flags.no_grad and input.requires_grad
     if trainable_ip:
         _check_inplace_trainable(input)
-        res = _BACKEND_UNARY_EXT(input, 31, float(alpha), 0.0, _FAST_UNARY_USE_OUTPUT_GRAD)
+        src = _inplace_view_src(input, True)
+        res = _BACKEND_UNARY_EXT(src, 31, float(alpha), 0.0, _FAST_UNARY_USE_OUTPUT_GRAD)
         if res is not None:
             return _activation_result(input, res, True)
-        le_zero = input <= 0
-        negative_x = jt.ternary(le_zero, input, 0.0)
-        out = jt.ternary(le_zero, alpha * jt.expm1(negative_x), input)
+        le_zero = src <= 0
+        negative_x = jt.ternary(le_zero, src, 0.0)
+        out = jt.ternary(le_zero, alpha * jt.expm1(negative_x), src)
         if math.isnan(float(alpha)) or alpha < 0:
             out = _RejectInplaceBackward(
                 "In-place elu backward calculation is triggered with a negative slope which is not supported.",
                 out,
-            )(input)
+            )(src)
         return _activation_result(input, out, True)
     out = jt.nn.elu(input, alpha=alpha)
     return _activation_result(input, out, True)
@@ -665,12 +776,14 @@ def _elu_(input, alpha=1.0):
 
 def _rrelu_(input, lower=1.0 / 8, upper=1.0 / 3, training=False):
     _check_activation_input(input, "rrelu_")
-    out = jt.nn.rrelu(input, lower=lower, upper=upper, training=training)
+    src = _inplace_view_src(input, True)
+    out = jt.nn.rrelu(src, lower=lower, upper=upper, training=training)
     return _activation_result(input, out, True)
 
 
 def _threshold(input, threshold, value, inplace=False):
-    out = jt.ternary(input > threshold, input, jt.full_like(input, value))
+    src = _inplace_view_src(input, inplace)
+    out = jt.ternary(src > threshold, src, jt.full_like(src, value))
     return _activation_result(input, out, inplace)
 
 def _triplet(anchor, positive, negative, margin=1.0, p=2.0, eps=1e-6,
@@ -1477,9 +1590,9 @@ def _ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0,
     from jittor._core.var import device_scope_like
     lp_dtype = _dtype_to_str(log_probs.dtype)
     def _ints(v):
-        return [int(x) for x in (v.numpy().reshape(-1) if isinstance(v, jt.Var) else _np_ctc.asarray(v).reshape(-1))]
+        return [int(x) for x in (v._jt_host_numpy().reshape(-1) if isinstance(v, jt.Var) else _np_ctc.asarray(v).reshape(-1))]
     in_lens, tgt_lens = _ints(input_lengths), _ints(target_lengths)
-    tnp = targets.numpy() if isinstance(targets, jt.Var) else _np_ctc.asarray(targets)
+    tnp = targets._jt_host_numpy() if isinstance(targets, jt.Var) else _np_ctc.asarray(targets)
     flat = (tnp.ndim == 1)
     def _shift(v, k):
         if k <= 0:
@@ -1588,16 +1701,26 @@ class _TorchReLU(jt.Function):
         # Layout: [out_version_handle, pre_version_handle_or_None]
         self._version_box = version_box
         self._res_val = None
+        self._packed_res = None
 
     def execute(self, x):
+        from ... import _autograd_graph
         xd = x.detach()
         res = nn.relu(xd, inplace=False).detach()
-        self._res_val = res.detach()
         res.start_grad()
+        if _autograd_graph.has_active_saved_tensors_hooks():
+            is_packed, payload = _autograd_graph.pack_single_tensor(res)
+            if is_packed:
+                self._packed_res = payload
+            else:
+                self._res_val = res.detach()
+        else:
+            self._res_val = res.detach()
         self._version_box[0] = res._storage_version_handle()
         return res
 
     def grad(self, grad_out):
+        from ... import _autograd_graph
         from ...autograd import _backward_create_graph
         out_handle, pre_handle = self._version_box
         unchanged = jt.core._storage_version_unchanged
@@ -1609,7 +1732,11 @@ class _TorchReLU(jt.Function):
             )
         # After verifying neither output nor pre-commit alias storage was mutated,
         # read the detached forward value (no cycle and no false-positive tape read).
-        dx = jt.ternary(self._res_val <= 0, jt.zeros_like(grad_out), grad_out)
+        res_val = (
+            _autograd_graph.unpack_single_tensor(self._packed_res)
+            if self._packed_res is not None else self._res_val
+        )
+        dx = jt.ternary(res_val <= 0, jt.zeros_like(grad_out), grad_out)
         if _backward_create_graph.get() and self._tap is not None:
             dx = dx + self._tap
         return dx
@@ -1640,9 +1767,10 @@ def _api_F_relu(input, inplace=False):
     if not jt.flags.no_grad and input.requires_grad:
         _check_inplace_trainable(input)
         pre_alias = input._alias()
-        tap = _ZeroGradTap.apply(input)
+        src = _inplace_view_src(input, True)
+        tap = _ZeroGradTap.apply(src)
         version_box = [None, None]
-        res = _TorchReLU(tap, version_box)(input)
+        res = _TorchReLU(tap, version_box)(src)
         out = _activation_result(input, res, True)
         _bind_relu_saved_output(version_box, out, pre_alias=pre_alias)
         return out
@@ -1703,25 +1831,26 @@ def _api_F_celu(input, alpha=1.0, inplace=False):
     trainable_ip = inplace and not jt.flags.no_grad and input.requires_grad
     if trainable_ip:
         _check_inplace_trainable(input)
+    src = _inplace_view_src(input, trainable_ip)
     flags = _FAST_UNARY_USE_OUTPUT_GRAD if trainable_ip else 0
-    res = _BACKEND_UNARY_EXT(input, 32, float(alpha), 0.0, flags)
+    res = _BACKEND_UNARY_EXT(src, 32, float(alpha), 0.0, flags)
     if res is not None:
         return _activation_result(input, res, inplace)
     from jittor._runtime.dispatch import try_dispatch
     from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
-    fast = try_dispatch("nn.celu", input, alpha=alpha)
+    fast = try_dispatch("nn.celu", src, alpha=alpha)
     if fast is not None:
         output = fast
     else:
-        le_zero = input <= 0
-        negative_input = jt.ternary(le_zero, input, 0.0)
+        le_zero = src <= 0
+        negative_input = jt.ternary(le_zero, src, 0.0)
         negative = alpha * jt.expm1(negative_input / alpha)
-        output = jt.ternary(le_zero, negative, input)
+        output = jt.ternary(le_zero, negative, src)
     if trainable_ip and (math.isnan(float(alpha)) or alpha < 0):
         output = _RejectInplaceBackward(
             "In-place elu backward calculation is triggered with a negative slope which is not supported.",
             output,
-        )(input)
+        )(src)
     return _activation_result(input, output, inplace)
 
 
@@ -1780,11 +1909,12 @@ def _install_functional(ctx):
                 )
             if inplace:
                 _check_inplace_trainable(input)
+            src = _inplace_view_src(input, inplace)
             if not input.requires_grad and not jt.flags.no_grad:
                 with jt.no_grad():
-                    out = nn.dropout(input, p=p_val, is_train=True)
+                    out = nn.dropout(src, p=p_val, is_train=True)
             else:
-                out = nn.dropout(input, p=p_val, is_train=True)
+                out = nn.dropout(src, p=p_val, is_train=True)
             if inplace:
                 input.copy_(out)
                 return input
@@ -1977,6 +2107,7 @@ def _install_functional(ctx):
                 return _orig_ln(input, normalized_shape, weight, bias, eps, elementwise_affine)
             F.layer_norm = _torch_layer_norm
     if hasattr(nn, "embedding"): F.embedding = _embedding_compat
+    if hasattr(nn, "embedding_bag"): F.embedding_bag = _embedding_bag_compat
     if getattr(jt.compiler, "has_rocm", False):
         from .pooling import install as install_pooling
         install_pooling(nn, F)
@@ -2000,7 +2131,7 @@ def _install_functional(ctx):
     })
 
     register_api_bindings(F, 'torch.nn.functional',
-        ('adaptive_avg_pool1d', 'adaptive_avg_pool3d', 'avg_pool1d', 'celu', 'celu_', 'cross_entropy', 'ctc_loss', 'dropout1d', 'elu_', 'embedding', 'gelu', 'gumbel_softmax', 'hardtanh', 'hardtanh_', 'interpolate', 'layer_norm', 'leaky_relu_', 'linear', 'log_softmax', 'logsigmoid', 'max_pool1d', 'max_pool2d', 'max_pool3d', 'max_unpool2d', 'max_unpool3d', 'pixel_shuffle', 'pixel_unshuffle', 'poisson_nll_loss', 'relu', 'rms_norm', 'rrelu_', 'selu', 'selu_', 'softmax', 'softmin', 'tanhshrink', 'threshold', 'triplet_margin_loss') + tuple(()),
+        ('adaptive_avg_pool1d', 'adaptive_avg_pool3d', 'avg_pool1d', 'celu', 'celu_', 'cross_entropy', 'ctc_loss', 'dropout1d', 'elu_', 'embedding', 'embedding_bag', 'gelu', 'gumbel_softmax', 'hardtanh', 'hardtanh_', 'interpolate', 'layer_norm', 'leaky_relu_', 'linear', 'log_softmax', 'logsigmoid', 'max_pool1d', 'max_pool2d', 'max_pool3d', 'max_unpool2d', 'max_unpool3d', 'pixel_shuffle', 'pixel_unshuffle', 'poisson_nll_loss', 'relu', 'rms_norm', 'rrelu_', 'selu', 'selu_', 'softmax', 'softmin', 'tanhshrink', 'threshold', 'triplet_margin_loss') + tuple(()),
         Fidelity.APPROXIMATE, 'Native neural-network mathematics with Torch argument adaptation; dtype, backend, and optional parameter restrictions apply')
     register_api_bindings(F, "torch.nn.functional",
         ("binary_cross_entropy", "cosine_embedding_loss", "gaussian_nll_loss",

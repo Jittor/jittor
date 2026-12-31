@@ -17,6 +17,7 @@ EXTERN_LIB void bind_python_tensor_owner(PyObject* object);
 // Fast wrap type lookup for a plain frontend instance: returns an explicit
 // active frontend context type if set, otherwise Py_TYPE(self) (new ref).
 EXTERN_LIB PyObject* fast_wrap_plain_frontend_type(PyObject* self);
+EXTERN_LIB bool is_canonical_frontend_type(PyTypeObject* t);
 
 // @pyjt(_set_tensor_frontend_type)
 PyObject* set_tensor_frontend_type(PyObject* type);
@@ -114,6 +115,99 @@ EXTERN_LIB bool is_canonical_plain_torch_type(PyTypeObject* type, bool allow_par
 // built-in `staticmethod`) AND the owning module dict still maps to that exact
 // sentinel. Never invokes user descriptors or properties.
 EXTERN_LIB bool is_canonical_disabled_torch_function(PyTypeObject* type);
+
+// C-level metaclass base for Torch Tensor/Parameter/Buffer types so class
+// attribute lookups stay in C (zero Python frames on the common path) and C++
+// fast paths can recognize canonical Tensor metaclasses via tp_getattro.
+// @pyjt(_tensor_meta_base)
+PyObject* tensor_meta_base();
+
+// True when `fn` is the C tp_getattro of the canonical Tensor metaclass base.
+EXTERN_LIB bool is_canonical_tensor_meta_getattro(getattrofunc fn);
+
+// True when `meta` uses standard type attribute lookup (plain `type` or the
+// canonical C Tensor metaclass base without Python __getattribute__/__getattr__).
+EXTERN_LIB bool is_standard_meta_getattro(PyTypeObject* meta);
+
+// Classification of a raw MRO `__torch_function__` / `__torch_dispatch__` hook
+// without invoking arbitrary user descriptors (`__get__`).
+enum class TorchHookKind : uint8_t {
+    Absent = 0,                 // Attribute not found in MRO
+    Disabled = 1,               // Explicit None, staticmethod(None) (matching Python resolved None), or canonical disabled sentinel
+    CanonicalTensorDefault = 2, // Exact canonical Tensor's live _tensor_torch_function classmethod
+    ActiveStatic = 3,           // Plain function/CFunction or staticmethod/classmethod wrapping one
+    Dynamic = 4,                // Unknown/dynamic descriptor or non-standard metaclass lookup
+};
+
+enum TensorTypeFlag : uint32_t {
+    TTF_NONE                 = 0,
+    TTF_IS_VARHOLDER         = 1u << 0,
+    TTF_EXACT_VAR            = 1u << 1,
+    TTF_EXACT_TENSOR         = 1u << 2,
+    TTF_EXACT_PARAM          = 1u << 3,
+    TTF_EXACT_BUFFER         = 1u << 4,
+    TTF_IS_PARAM_SUBTYPE     = 1u << 5,
+    TTF_HAS_FRONTEND_MARKER  = 1u << 6,
+    TTF_STD_GETATTRO         = 1u << 7,
+    TTF_STD_SETATTRO         = 1u << 8,
+    TTF_STD_META             = 1u << 9,
+    TTF_NO_META_HOOKS        = 1u << 10,
+    TTF_NO_TYPE_WRAPPER_META = 1u << 11,
+    TTF_NO_TYPE_JT_DISPATCH  = 1u << 12,
+    TTF_TF_WRAPPED           = 1u << 13,
+    TTF_TD_WRAPPED           = 1u << 14,
+    TTF_TF_USES_SENTINEL     = 1u << 15,
+};
+
+// Allocation-free value summary of a Python type's frontend & protocol facts.
+// Returned by value so nested Python callbacks can never invalidate a caller's
+// reference to a cache entry.
+struct TensorTypeDispatchInfo {
+    uint32_t flags = TTF_NONE;
+    TorchHookKind tf = TorchHookKind::Dynamic;
+    TorchHookKind td = TorchHookKind::Dynamic;
+
+    inline bool has(uint32_t mask) const { return (flags & mask) == mask; }
+
+    inline bool has_ordinary_meta_lookup() const {
+        return has(TTF_STD_META | TTF_NO_META_HOOKS);
+    }
+
+    inline bool has_no_torch_dispatch() const {
+        return td == TorchHookKind::Absent || td == TorchHookKind::Disabled;
+    }
+
+    inline bool has_disabled_or_default_torch_function() const {
+        return tf == TorchHookKind::Absent
+            || tf == TorchHookKind::Disabled
+            || tf == TorchHookKind::CanonicalTensorDefault;
+    }
+
+    // Named policy predicate for fast paths requiring an exact canonical type
+    // (Var, Tensor, and optionally Parameter/Buffer) with standard getter,
+    // ordinary metaclass lookup, no type-level wrapper/op-dispatch hooks, no
+    // __torch_dispatch__ (Absent or Disabled, including staticmethod(None) to match
+    // Python's resolved attribute semantics), and disabled/default __torch_function__.
+    inline bool is_canonical_plain_no_protocol(bool allow_param_and_buffer) const {
+        const bool is_canon = has(TTF_EXACT_VAR) || has(TTF_EXACT_TENSOR)
+            || (allow_param_and_buffer && (has(TTF_EXACT_PARAM) || has(TTF_EXACT_BUFFER)));
+        if (!is_canon) return false;
+        const uint32_t req = TTF_STD_GETATTRO | TTF_STD_META | TTF_NO_META_HOOKS
+            | TTF_NO_TYPE_WRAPPER_META | TTF_NO_TYPE_JT_DISPATCH;
+        return has(req) && has_no_torch_dispatch() && has_disabled_or_default_torch_function();
+    }
+};
+
+// Unified cached type-level capability & protocol classification (GIL held).
+EXTERN_LIB TensorTypeDispatchInfo tensor_type_dispatch_info(PyTypeObject* tp);
+
+// Invalidate all cached TensorTypeDispatchInfo entries (bumping dispatch epoch).
+EXTERN_LIB void invalidate_tensor_type_dispatch_cache();
+
+// Private diagnostic binding returning (flags: int, tf_kind: int, td_kind: int)
+// for a Python type, or None if `cls` is not a type.
+// @pyjt(_tensor_type_dispatch_flags)
+PyObject* py_tensor_type_dispatch_flags(PyObject* cls);
 
 // True when `raw_state` is an exact instance of the installed canonical
 // `TensorObjectState` with unmodified C slot descriptors for `scalar_marker`,

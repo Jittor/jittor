@@ -441,7 +441,7 @@ EXTERN_LIB void cuda_fast_strided_to_dense(
 
 // Fused SwiGLU: out[i] = silu(x[i]) * y[i] with FP32 opmath (dtype_id: 0=f32, 1=f16, 2=bf16)
 EXTERN_LIB void cuda_fast_silu_mul(
-    const void* x, const void* y, void* out, int64_t n, int dtype_id);
+    const void* x, const void* y, void* out, int64_t n, int dtype_id, int round_silu = 0);
 
 // Precompiled FP32 tiny-dim matmul/bmm fast paths (avoids cuBLAS launch/tile overhead on K<=4 / N<=4 / 3x3)
 EXTERN_LIB void cuda_fast_tiny_matmul_f32(

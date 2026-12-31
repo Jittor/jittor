@@ -390,7 +390,9 @@ namespace jittor
         if (dt == ns_bfloat16 && !acl_soc_supports_bfloat16())
             return false;
         const size_t rank = a->shape.size();
-        if (rank < 2 || b->shape.size() != rank || out->shape.size() != rank)
+        const size_t b_rank = b->shape.size();
+        const bool nd_x_2d = (rank >= 3 && b_rank == 2 && !trans_a);
+        if (rank < 2 || (!nd_x_2d && b_rank != rank) || out->shape.size() != rank)
             return false;
         if (a->num <= 0 || b->num <= 0 || out->num <= 0)
             return false;
@@ -403,14 +405,14 @@ namespace jittor
         int64_t batch_total = 1;
         for (size_t i = 0; i + 2 < rank; ++i)
         {
-            if (a->shape[i] != b->shape[i] || a->shape[i] != out->shape[i] || a->shape[i] <= 0)
+            if ((!nd_x_2d && a->shape[i] != b->shape[i]) || a->shape[i] != out->shape[i] || a->shape[i] <= 0)
                 return false;
             batch_total *= a->shape[i];
         }
         const int64_t a0 = a->shape[rank - 2];
         const int64_t a1 = a->shape[rank - 1];
-        const int64_t b0 = b->shape[rank - 2];
-        const int64_t b1 = b->shape[rank - 1];
+        const int64_t b0 = b->shape[b_rank - 2];
+        const int64_t b1 = b->shape[b_rank - 1];
         const int64_t M = trans_a ? a1 : a0;
         const int64_t Ka = trans_a ? a0 : a1;
         const int64_t Kb = trans_b ? b1 : b0;
@@ -426,14 +428,16 @@ namespace jittor
         } guard{acl_scratch_acquire()};
         auto &pool = guard.s->descriptors;
 
-        std::vector<int64_t> a_sh = (rank == 2)
-            ? std::vector<int64_t>{a0, a1}
+        const bool use_2d_mm = (rank == 2 || nd_x_2d);
+        const int64_t flat_M = nd_x_2d ? (batch_total * M) : M;
+        std::vector<int64_t> a_sh = use_2d_mm
+            ? std::vector<int64_t>{nd_x_2d ? flat_M : a0, a1}
             : std::vector<int64_t>{batch_total, a0, a1};
-        std::vector<int64_t> b_sh = (rank == 2)
+        std::vector<int64_t> b_sh = use_2d_mm
             ? std::vector<int64_t>{b0, b1}
             : std::vector<int64_t>{batch_total, b0, b1};
-        const std::vector<int64_t> out_sh = (rank == 2)
-            ? std::vector<int64_t>{M, N}
+        const std::vector<int64_t> out_sh = use_2d_mm
+            ? std::vector<int64_t>{flat_M, N}
             : std::vector<int64_t>{batch_total, M, N};
         const aclDataType acl_dt = get_dtype(dt);
 
@@ -464,11 +468,11 @@ namespace jittor
         if (AcquireAclTensor(pool, out_sh, out->mem_ptr, out->size, acl_dt, &out_t.tensor, false, nullptr) != ACL_SUCCESS)
             return false;
 
-        acl_check_fp32_cube(cube_math_type, dt, rank == 2 ? "MatMul" : "BatchMatMul");
+        acl_check_fp32_cube(cube_math_type, dt, use_2d_mm ? "MatMul" : "BatchMatMul");
 
         uint64_t ws_size = 0;
         aclOpExecutor *executor = nullptr;
-        if (rank == 2)
+        if (use_2d_mm)
         {
             auto ws_ret = aclnnMatmulGetWorkspaceSize(
                 a_t.tensor, b_t.tensor, out_t.tensor, cube_math_type, &ws_size, &executor);
@@ -501,6 +505,114 @@ namespace jittor
             auto sret = aclrtSynchronizeStream(aclstream);
             if (sret != ACL_SUCCESS)
                 LOGf << "ACL MatMul sync failed, return code " << sret
+                     << " " << acl_error_to_string(sret);
+        }
+        return true;
+    }
+
+    bool acl_eager_linear(
+        Var *x, Var *w, Var *bias, Var *out, bool allow_hf32)
+    {
+        if (!x || !w || !out || !x->mem_ptr || !w->mem_ptr || !out->mem_ptr)
+            return false;
+        if (bias && !bias->mem_ptr)
+            return false;
+        const NanoString dt = x->dtype();
+        if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16)
+            return false;
+        if (w->dtype() != dt || out->dtype() != dt || (bias && bias->dtype() != dt))
+            return false;
+        if (dt == ns_bfloat16 && !acl_soc_supports_bfloat16())
+            return false;
+        const int8_t cube_math_type = (dt == ns_float32 && allow_hf32) ? 1 : 0;
+        if (dt == ns_float32 && cube_math_type == 0 && !acl_soc_supports_fp32_cube())
+            return false;
+
+        const size_t xdim = x->shape.size();
+        if (xdim < 1 || w->shape.size() != 2 || out->shape.size() != xdim)
+            return false;
+        const int64_t N = w->shape[0];
+        const int64_t K = w->shape[1];
+        if (N <= 0 || K <= 0 || x->shape[xdim - 1] != K || out->shape[xdim - 1] != N)
+            return false;
+        if (x->num <= 0 || w->num <= 0 || out->num <= 0)
+            return false;
+        int64_t M = 1;
+        for (size_t i = 0; i + 1 < xdim; ++i)
+        {
+            if (x->shape[i] != out->shape[i] || x->shape[i] <= 0)
+                return false;
+            M *= x->shape[i];
+        }
+        if (M <= 0 || x->num != M * K || out->num != M * N)
+            return false;
+        if (bias && (bias->shape.size() != 1 || bias->shape[0] != N || !bias->is_contiguous()))
+            return false;
+        if (!x->is_contiguous() || !w->is_contiguous() || !out->is_contiguous())
+            return false;
+
+        struct ScratchGuard {
+            AclRunnerScratch *s;
+            ~ScratchGuard() { acl_scratch_release(s); }
+        } guard{acl_scratch_acquire()};
+        auto &pool = guard.s->descriptors;
+
+        const std::vector<int64_t> x_sh{M, K};
+        std::vector<int64_t> w_sh{N, K};
+        const std::vector<int64_t> out_sh{M, N};
+        const aclDataType acl_dt = get_dtype(dt);
+
+        ScopedRecycledTensor x_t{&pool, nullptr};
+        ScopedRecycledTensor w_t{&pool, nullptr};
+        ScopedRecycledTensor out_t{&pool, nullptr};
+        ScopedRecycledTensor b_t{&pool, nullptr};
+
+        if (AcquireAclTensor(pool, x_sh, x->mem_ptr, x->size, acl_dt, &x_t.tensor, false, nullptr) != ACL_SUCCESS)
+            return false;
+        if (AcquireFakeTransAclTensor(pool, w_sh, w->mem_ptr, w->size, acl_dt, &w_t.tensor, false, nullptr) != ACL_SUCCESS)
+            return false;
+        if (AcquireAclTensor(pool, out_sh, out->mem_ptr, out->size, acl_dt, &out_t.tensor, false, nullptr) != ACL_SUCCESS)
+            return false;
+
+        uint64_t ws_size = 0;
+        aclOpExecutor *executor = nullptr;
+        if (bias)
+        {
+            const std::vector<int64_t> b_sh{1, N};
+            if (AcquireAclTensor(pool, b_sh, bias->mem_ptr, bias->size, acl_dt, &b_t.tensor, false, nullptr) != ACL_SUCCESS)
+                return false;
+            acl_check_fp32_cube(cube_math_type, dt, "Addmm");
+            aclScalar *one = addmm_unit_scalar(dt);
+            if (!one) return false;
+            auto ws_ret = aclnnAddmmGetWorkspaceSize(
+                b_t.tensor, x_t.tensor, w_t.tensor,
+                one, one, out_t.tensor, cube_math_type,
+                &ws_size, &executor);
+            if (ws_ret != ACL_SUCCESS) return false;
+            if (ws_size > 0) mallocWorkSpace(ws_size);
+            auto launch_ret = aclnnAddmm(ws_size > 0 ? workspaceAddr : nullptr, ws_size, executor, aclstream);
+            if (launch_ret != ACL_SUCCESS)
+                LOGf << "ACL Eager Linear Addmm launch failed, return code " << launch_ret
+                     << " " << acl_error_to_string(launch_ret);
+        }
+        else
+        {
+            acl_check_fp32_cube(cube_math_type, dt, "MatMul");
+            auto ws_ret = aclnnMatmulGetWorkspaceSize(
+                x_t.tensor, w_t.tensor, out_t.tensor, cube_math_type,
+                &ws_size, &executor);
+            if (ws_ret != ACL_SUCCESS) return false;
+            if (ws_size > 0) mallocWorkSpace(ws_size);
+            auto launch_ret = aclnnMatmul(ws_size > 0 ? workspaceAddr : nullptr, ws_size, executor, aclstream);
+            if (launch_ret != ACL_SUCCESS)
+                LOGf << "ACL Eager Linear MatMul launch failed, return code " << launch_ret
+                     << " " << acl_error_to_string(launch_ret);
+        }
+        if (runtime_device_state().sync_run)
+        {
+            auto sret = aclrtSynchronizeStream(aclstream);
+            if (sret != ACL_SUCCESS)
+                LOGf << "ACL Eager Linear sync failed, return code " << sret
                      << " " << acl_error_to_string(sret);
         }
         return true;

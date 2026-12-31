@@ -9,8 +9,10 @@ from jittor._core.dtypes import dtype_name
 from jittor._runtime.graph_replay import _module_regions
 from .frontend import _default_tensor_dtype, make_parameter_type, tensor_frontend
 from .parameter_containers import make_parameter_containers
+from jittor.nn.modules.container import _is_data_descriptor
 from .nn_adoption import (
-    _recurrent_all_weights,
+    _init_group_norm, _init_instance_norm, _instance_norm_execute,
+    _reset_multihead_parameters, _recurrent_all_weights,
     sequential_module_setattr_step,
     validate_module_setattr_overwrite,
     sync_sequential_modules_attr,
@@ -39,8 +41,6 @@ def _lstm_execute(self, input, hx=None):
     return self._torch_native_layer.execute(self, input, hx)
 
 
-
-
 def module_setattr(module, name, value):
     owner = type(module)._nn_frontend_owner
     attributes = vars(module)
@@ -62,6 +62,15 @@ def module_setattr(module, name, value):
     is_buffer_wrapper = getattr(tv, "_torch_is_buffer", False)
     is_mod = isinstance(value, owner.native_module)
     is_var = is_param or tv is owner.tensor_type or isinstance(value, owner.var_type)
+    if (
+        not is_param
+        and not is_mod
+        and not is_buffer_wrapper
+        and name not in attributes
+        and _is_data_descriptor(type(module), name)
+    ):
+        object.__setattr__(module, name, value)
+        return
     validate_module_setattr_overwrite(owner, attributes, name, tv, is_param, is_var, is_mod, is_buffer_wrapper)
     if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
         object.__setattr__(module, name, value)
@@ -188,6 +197,12 @@ def module_init(module, *args, **kwargs):
 
 def register_full_backward_hook(module, hook, prepend=False):
     """Register a hook receiving this call's positional input and output gradients."""
+    if module._is_full_backward_hook is False:
+        raise RuntimeError(
+            "Cannot use both regular backward hooks and full backward hooks on a single Module. "
+            "Please use only one of them."
+        )
+    module.__dict__["_is_full_backward_hook"] = True
     return module._add_hook("_full_backward_hooks", hook, prepend=prepend)
 
 
@@ -246,116 +261,16 @@ def _first_tensor(owner, args, kwargs):
     return None
 
 
-def _init_group_norm(native_init, module, num_groups, num_channels, eps=1e-5,
-                     affine=True, device=None, dtype=None, *, is_train=True):
-    # The frontend applies device and dtype around the native initializer.
-    native_init(module, num_groups, num_channels, eps, affine, is_train)
-
-
-def _init_instance_norm(native_init, module, num_features, eps=1e-5, momentum=0.1,
-                        affine=False, track_running_stats=False, device=None,
-                        dtype=None, *, is_train=True, sync=True):
-    native_init(module, num_features, eps, 0.1, affine, is_train, sync)
-    module.momentum = momentum
-    module.track_running_stats = bool(track_running_stats)
-    if not affine:
-        module.weight = None
-        module.bias = None
-    if module.track_running_stats:
-        backend = module._nn_frontend_owner.backend
-        module.register_buffer(
-            "running_mean", backend.zeros((num_features,), dtype="float32").stop_grad()
-        )
-        module.register_buffer(
-            "running_var", backend.ones((num_features,), dtype="float32").stop_grad()
-        )
-        module.register_buffer(
-            "num_batches_tracked", backend.array(0, dtype="int64").stop_grad()
-        )
-    else:
-        module.register_buffer("running_mean", None)
-        module.register_buffer("running_var", None)
-        module.register_buffer("num_batches_tracked", None)
-
-
-def _instance_norm_execute(self, x):
-    backend = self._nn_frontend_owner.backend
-    if not self.track_running_stats:
-        return self._torch_native_layer.execute(self, x)
-    ndim = x.ndim
-    spatial_rank = self._spatial_dims
-    if spatial_rank is not None and ndim not in (spatial_rank + 1, spatial_rank + 2):
-        raise ValueError(f"expected {spatial_rank + 1}D or {spatial_rank + 2}D input (got {ndim}D input)")
-    batched = spatial_rank is None or ndim == spatial_rank + 2
-    channel_axis = 1 if batched else 0
-    c = int(self.num_features)
-    if x.shape[channel_axis] != c:
-        raise ValueError(f"expected {c} channels, got {x.shape[channel_axis]}")
-    spatial_dims = tuple(range(channel_axis + 1, ndim))
-    bcast_shape = (1,) * channel_axis + (c,) + (1,) * len(spatial_dims)
-    if self.is_training() or self.running_mean is None or self.running_var is None:
-        mean = x.mean(dims=spatial_dims, keepdims=True)
-        diff = x - mean
-        var = (diff * diff).mean(dims=spatial_dims, keepdims=True)
-        out = diff / backend.sqrt(var + self.eps)
-        if self.is_training() and self.running_mean is not None and self.running_var is not None:
-            n_spatial = 1
-            for d in spatial_dims:
-                n_spatial *= int(x.shape[d])
-            with backend.no_grad():
-                factor = 0.0 if self.momentum is None else float(self.momentum)
-                var_unbiased = var * (float(n_spatial) / float(n_spatial - 1)) if n_spatial > 1 else var
-                if batched:
-                    stat_mean = mean.mean(dims=(0,)).reshape((c,))
-                    stat_var = var_unbiased.mean(dims=(0,)).reshape((c,))
-                else:
-                    stat_mean = mean.reshape((c,))
-                    stat_var = var_unbiased.reshape((c,))
-                self.running_mean.assign(
-                    (1.0 - factor) * self.running_mean + factor * stat_mean.cast(self.running_mean.dtype)
-                )
-                self.running_var.assign(
-                    (1.0 - factor) * self.running_var + factor * stat_var.cast(self.running_var.dtype)
-                )
-    else:
-        r_mean = self.running_mean.reshape(bcast_shape).cast(x.dtype)
-        r_var = self.running_var.reshape(bcast_shape).cast(x.dtype)
-        out = (x - r_mean) / backend.sqrt(r_var + self.eps)
-    if self.weight is not None:
-        out = out * self.weight.reshape(bcast_shape)
-    if self.bias is not None:
-        out = out + self.bias.reshape(bcast_shape)
-    return out
-
-
-def _reset_multihead_parameters(module, dtype_name=None):
-    # The Torch frontend owns the public init namespace. Resolve it afresh
-    # so normal initialization scopes and user overrides are observed, and
-    # keep existing Parameter objects rather than reassigning casts.
-    owner = type(module)._nn_frontend_owner
-    init = owner.modules[id(owner.backend.nn)].init
-    if module._qkv_same_embed_dim:
-        init.xavier_uniform_(module.in_proj_weight)
-    else:
-        init.xavier_uniform_(module.q_proj_weight)
-        init.xavier_uniform_(module.k_proj_weight)
-        init.xavier_uniform_(module.v_proj_weight)
-    if module.in_proj_bias is not None:
-        init.constant_(module.in_proj_bias, 0.0)
-        init.constant_(module.out_proj.bias, 0.0)
-    if module.bias_k is not None:
-        init.xavier_normal_(module.bias_k)
-    if module.bias_v is not None:
-        init.xavier_normal_(module.bias_v)
-
-
 class LayerInitializer:
     """Descriptor binds one native initializer to one frontend owner."""
     def __init__(self, owner, native):
         self.owner = owner
         self.native = native
         nn_mod = owner.backend.nn
-        self._sequential = native is getattr(nn_mod, "Sequential", None)
+        self._sequential = native in (
+            getattr(nn_mod, "Sequential", None),
+            getattr(nn_mod, "ModuleList", None),
+        )
         self._group_norm = native is getattr(nn_mod, "GroupNorm", None)
         self._conv1d = native is getattr(nn_mod, "Conv1d", None)
         self._is_embedding = native.__name__ == "Embedding"
@@ -625,7 +540,9 @@ class NNFrontendOwner:
         self.native_module = backend.nn.Module
         self.var_type = getattr(backend, "Var", ())
         self.sequential_type = getattr(backend.nn, "Sequential", ())
+        self.modulelist_type = getattr(backend.nn, "ModuleList", ())
         self._adapted_sequential_type = None
+        self._adapted_modulelist_type = None
         self.module_or_var = (
             (self.native_module, self.var_type)
             if isinstance(self.var_type, type)
@@ -729,6 +646,8 @@ class NNFrontendOwner:
         self.adapters[native] = adapted
         if native is self.sequential_type:
             self._adapted_sequential_type = adapted
+        elif native is self.modulelist_type:
+            self._adapted_modulelist_type = adapted
         return adapted
 
     def copy_module(self, source, name):

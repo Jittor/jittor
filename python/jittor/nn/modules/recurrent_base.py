@@ -13,7 +13,8 @@ class RNNBase(jt.Module):
     def __init__(self, mode: str, input_size: int, hidden_size: int,
             num_layers: int = 1, bias: bool = True, batch_first: bool = False,
             dropout: float = 0, bidirectional: bool = False,
-            proj_size: int = 0, nonlinearity: str = None) -> None:
+            proj_size: int = 0, nonlinearity: str = None,
+            device=None, dtype=None) -> None:
         super().__init__()
 
         self.mode = mode
@@ -38,15 +39,16 @@ class RNNBase(jt.Module):
 
         num_directions = 1 + bidirectional
         k = math.sqrt(1 / hidden_size)
+        init_dtype = _jittor_dtype_name(dtype) if dtype is not None else 'float32'
 
         def build_unit(name, in_channels, out_channels=None):
             if out_channels is not None:
                 shape = (in_channels, out_channels)
             else:
                 shape = (in_channels,)
-            setattr(self, name, jt.nn.init.uniform(shape, 'float32', -k, k))
+            setattr(self, name, jt.nn.init.uniform(shape, init_dtype, -k, k))
             if self.bidirectional:
-                setattr(self, name + '_reverse', jt.nn.init.uniform(shape, 'float32', -k, k))
+                setattr(self, name + '_reverse', jt.nn.init.uniform(shape, init_dtype, -k, k))
 
         for layer in range(num_layers):
             if layer == 0:

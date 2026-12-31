@@ -245,8 +245,6 @@ from .tensor_protocol import peek_s
 from .tensor_protocol import peek
 from .numerical import Finfo
 from .numerical import bfloat16_finfo
-bfloat16_finfo.min = -1e38
-bfloat16_finfo.max = 1e38
 from .numerical import finfo
 from .numerical import iinfo
 from .tensor_protocol import _accelerator_index

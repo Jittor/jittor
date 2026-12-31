@@ -55,25 +55,25 @@ class UpsampleNearest2dACL:
 
 
 
-class UpsampleBilinear2dACL:
-    """Size-based bilinear resize with either corner alignment and native backward."""
+_UPSAMPLE_BILINEAR_PROGRAMS = {}
+_UPSAMPLE_BILINEAR_PROGRAM_LIMIT = 256
 
-    def __call__(self, input, output_size, align_corners=False):
-        if input.ndim != 4:
-            raise ValueError("bilinear 2-D upsample expects a 4-D input")
-        if not getattr(jt.flags, "no_grad", 0) and str(input.dtype).replace("torch.", "") == "bfloat16":
-            return self(input.cast("float32"), output_size, align_corners).cast("bfloat16")
-        output_size = tuple(int(size) for size in output_size)
-        if len(output_size) != 2 or any(size <= 0 for size in output_size):
-            raise ValueError("output_size must contain two positive dimensions")
+
+def _upsample_bilinear_program(input_shape, output_size, align_corners, no_grad):
+    key = (input_shape, output_size, bool(align_corners), bool(no_grad))
+    prog = _UPSAMPLE_BILINEAR_PROGRAMS.get(key)
+    if prog is None:
+        from ._code import acl_program
+
+        if len(_UPSAMPLE_BILINEAR_PROGRAMS) >= _UPSAMPLE_BILINEAR_PROGRAM_LIMIT:
+            _UPSAMPLE_BILINEAR_PROGRAMS.clear()
         attrs = {
             "outputSize": list(output_size),
-            "inputSize": list(input.shape),
+            "inputSize": list(input_shape),
             "alignCorners": bool(align_corners),
         }
-        attr_code = attribute_program("UpsampleBilinear2d", attrs)
-        grad_src = None
-        if not getattr(jt.flags, "no_grad", 0):
+        grad_src = []
+        if not no_grad:
             bwd_attr = attribute_program("UpsampleBilinear2dBackward", attrs)
             grad_src = [
                 code_program(
@@ -84,9 +84,35 @@ class UpsampleBilinear2dACL:
                     ]
                 )
             ]
-        return _upsample_cmd("UpsampleBilinear2d", [input], input.dtype,
-                             tuple(input.shape[:2]) + output_size, attr_code,
-                             cuda_grad_src=grad_src)
+        attr_code = attribute_program("UpsampleBilinear2d", attrs)
+        prog = acl_program(
+            "UpsampleBilinear2d",
+            1,
+            1,
+            attr_code=attr_code,
+            cuda_grad_src=grad_src,
+        )
+        _UPSAMPLE_BILINEAR_PROGRAMS[key] = prog
+    return prog
+
+
+class UpsampleBilinear2dACL:
+    """Size-based bilinear resize with either corner alignment and native backward."""
+
+    def __call__(self, input, output_size, align_corners=False):
+        if input.ndim != 4:
+            raise ValueError("bilinear 2-D upsample expects a 4-D input")
+        no_grad = bool(getattr(jt.flags, "no_grad", 0))
+        if not no_grad and str(input.dtype).replace("torch.", "") == "bfloat16":
+            return self(input.cast("float32"), output_size, align_corners).cast("bfloat16")
+        output_size = tuple(int(size) for size in output_size)
+        if len(output_size) != 2 or any(size <= 0 for size in output_size):
+            raise ValueError("output_size must contain two positive dimensions")
+        from ._code import acl_emit
+
+        in_shape = tuple(int(s) for s in input.shape)
+        prog = _upsample_bilinear_program(in_shape, output_size, align_corners, no_grad)
+        return acl_emit(prog, [input], [input.dtype], [in_shape[:2] + output_size])[0]
 
 
 class UpsampleBicubic2dACL(UpsampleNearest2dACL):

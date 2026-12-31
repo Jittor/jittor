@@ -497,7 +497,7 @@ def _snapshot_values(tensors):
     values = {}
     for key, value in tensors.items():
         if not isinstance(value, jt.Var):
-            values[key] = np.asarray(value.numpy() if hasattr(value, "numpy") else value)
+            values[key] = np.asarray(value._jt_host_numpy() if hasattr(value, "_jt_host_numpy") else (value.numpy() if hasattr(value, "numpy") else value))
             continue
         ctx = dispatch_context(value)
         if _writable_dtype(value) == "bfloat16":

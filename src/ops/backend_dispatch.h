@@ -189,6 +189,12 @@ EXTERN_LIB bool can_fuse_lazy_unary_input(Var* x, int decomposed_ops);
 // Python-accessible single-source-of-truth wrapper so Python CUDA fallbacks
 // (e.g. pointwise_cuda.py) reuse `nvrtc_fusible_unary_ext_budget` and
 // `can_fuse_lazy_unary_input` without duplicating op budgets.
+// Read-only backend query: true when `op` is a 2-tensor CUDA FastCat2Op with
+// `neg_a=true`, `fill_side=0`, and normalized concatenation axis == `dim`.
+using FastCat2NegADimQueryFn = bool(*)(const Op*, int);
+EXTERN_LIB void register_fast_cat2_neg_a_dim_query(FastCat2NegADimQueryFn fn);
+EXTERN_LIB bool is_fast_cat2_neg_a_dim(const Op* op, int dim);
+
 // @pyjt(_can_fuse_lazy_unary_ext)
 bool py_can_fuse_lazy_unary_ext(PyObject* x, int op_code, int flags_arg = 0);
 

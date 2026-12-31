@@ -45,7 +45,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 @functools.lru_cache(None)
 def _extension():
     from torch.utils.cpp_extension import load_inline
-    return load_inline("jittor_philox_checkpoint_probe", cuda_sources=_SOURCE,
+    return load_inline("jittor_philox_checkpoint_probe", cpp_sources="", cuda_sources=_SOURCE,
                        extra_cuda_cflags=["-std=c++17"], verbose=False)
 
 
