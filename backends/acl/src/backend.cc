@@ -6,7 +6,9 @@
 #include "core/var.h"
 #include "runtime/graph_capture.h"
 #include "runtime/backend.h"
+#include "runtime/backend_lifecycle.h"
 #include "runtime/backend_streams.h"
+#include "runtime/public_streams.h"
 #include "runtime/device_state.h"
 #include "mem/allocator.h"
 #include "mem/mem_info.h"
@@ -71,9 +73,17 @@ struct AclState {
     int count = 0;
     std::set<int> touched;
     std::map<int, aclrtStream> compute;
+    // Only populated by an explicit public stream switch. A device with an
+    // override temporarily has an empty fast slot. Ordinary cache hits below
+    // continue to use exactly the same pointer load as before.
+    std::vector<aclrtStream> selected;
     std::map<aclrtStream, StreamRecord> streams;
     std::map<aclrtEvent, EventRecord> events;
     std::map<void*, MemoryRecord> memory;
+    // SFRL keeps raw adapter pointers through workspace teardown. A local
+    // static registry created on first use would die before Finalizer.
+    std::mutex allocator_mutex;
+    std::map<std::pair<int, BackendMemoryKind>, std::unique_ptr<Allocator>> allocators;
     // Device pairs peer access has been enabled for, each way once.
     std::set<std::pair<int, int>> peer_access;
     std::map<int, std::unique_ptr<ReportThread>> reporters;
@@ -121,6 +131,7 @@ std::atomic<uint32_t> device_epoch{1};
 void publish_fast_state(bool ready, int count) {
     ready_device_count.store(count, std::memory_order_relaxed);
     backend_ready.store(ready, std::memory_order_release);
+    publish_acl_initialization(ready);
 }
 
 void forget_fast_compute_streams() {
@@ -355,6 +366,10 @@ void* compute_stream(int device) {
             return cached;
     validate_device(device);
     std::lock_guard<std::recursive_mutex> guard(state().mutex);
+    if (size_t(device) < state().selected.size() && state().selected[device]) {
+        check_public_stream_access();
+        return state().selected[device];
+    }
     auto found = state().compute.find(device);
     if (found == state().compute.end()) {
         auto stream = static_cast<aclrtStream>(create_stream(device, false));
@@ -363,6 +378,24 @@ void* compute_stream(int device) {
     if (unsigned(device) < unsigned(kFastDeviceSlots))
         fast_compute_stream[device].store(found->second, std::memory_order_release);
     return found->second;
+}
+
+void switch_public_stream(BackendStream previous, BackendStream next, bool owned) {
+    const int device = next.device.index;
+    validate_stream(next);
+    USER_CHECK(previous.device.index == device && previous.handle == compute_stream(device))
+        << "Stale ACL stream selection";
+    USER_CHECK(!acl_graph_capture_active()) << "Cannot switch streams during ACL graph capture";
+    {
+        std::lock_guard<std::recursive_mutex> guard(state().mutex);
+        if (state().selected.size() <= size_t(device)) state().selected.resize(device + 1);
+        state().selected[device] = owned ? static_cast<aclrtStream>(next.handle) : nullptr;
+        if (unsigned(device) < unsigned(kFastDeviceSlots))
+            fast_compute_stream[device].store(owned ? nullptr : next.handle, std::memory_order_release);
+    }
+    // The handoff event orders the incoming stream after every former use.
+    // A later GC must synchronize the incoming stream, even for a cache hit.
+    acl_rebind_eager_workspace(device, next.handle);
 }
 
 // -- graph capture ---------------------------------------------------------
@@ -440,6 +473,10 @@ void graph_gone() {
 }
 
 bool graph_capture_begin(int device) {
+    {
+        std::lock_guard<std::recursive_mutex> guard(state().mutex);
+        if (size_t(device) < state().selected.size() && state().selected[device]) return false;
+    }
     bool started = false;
     void* cap_stream = nullptr;
     on_device(device, [&] {
@@ -572,6 +609,18 @@ void synchronize_stream(BackendStream stream) {
     check_callback_failure();
 }
 
+bool query_stream(BackendStream stream) {
+    validate_stream(stream);
+    aclrtStreamStatus status = ACL_STREAM_STATUS_NOT_READY;
+    on_device(stream.device.index, [&] {
+        check_acl(aclrtStreamQuery(static_cast<aclrtStream>(stream.handle), &status),
+                  "aclrtStreamQuery");
+    });
+    USER_CHECK(status == ACL_STREAM_STATUS_COMPLETE || status == ACL_STREAM_STATUS_NOT_READY)
+        << "Unknown CANN stream query status";
+    return status == ACL_STREAM_STATUS_COMPLETE;
+}
+
 void destroy_stream(BackendStream stream) {
     validate_stream(stream);
     bool subscribed = false;
@@ -620,14 +669,13 @@ void destroy_stream(BackendStream stream) {
 void* create_event(int device, bool timing) {
     aclrtEvent event = nullptr;
     on_device(device, [&] {
-        // `...ExWithFlag` for the plain event because the caller records it
+        // `...ExWithFlag` for both event types because the caller records them
         // again every time it needs it -- the compute-stream handoff keeps
         // one event per device and records it once per batch -- and only
         // that constructor gives an event that "can be reused naturally".
         // An `aclrtCreateEvent` event fails the second record with
         // ACL_ERROR_RT_FEATURE_NOT_SUPPORT (207000).
-        auto status = timing ? aclrtCreateEventWithFlag(&event, ACL_EVENT_TIME_LINE)
-                             : aclrtCreateEventExWithFlag(&event, ACL_EVENT_SYNC);
+        auto status = aclrtCreateEventExWithFlag(&event, timing ? ACL_EVENT_TIME_LINE : ACL_EVENT_SYNC);
         check_acl(status, "create ACL event");
         try {
             std::lock_guard<std::recursive_mutex> guard(state().mutex);
@@ -672,6 +720,8 @@ bool query_event(BackendEvent event) {
         check_acl(aclrtQueryEventStatus(static_cast<aclrtEvent>(event.handle), &status),
                   "aclrtQueryEventStatus");
     });
+    USER_CHECK(status == ACL_EVENT_RECORDED_STATUS_COMPLETE || status == ACL_EVENT_RECORDED_STATUS_NOT_READY)
+        << "Unknown CANN event query status";
     return status == ACL_EVENT_RECORDED_STATUS_COMPLETE;
 }
 
@@ -710,8 +760,25 @@ void wait_event(BackendStream stream, BackendEvent event) {
     });
 }
 
+// After stream drain the workspace allocator can still request a device
+// barrier before returning a cached block. The provider is closed to all
+// other callers. Only the shutdown thread may fence the selected device.
+thread_local bool releasing_shutdown_workspaces = false;
+
 void synchronize(uint64 devices) {
-    initialize();
+    // Preserve initialize()'s single acquire load on the ready path.
+    if (!backend_ready.load(std::memory_order_acquire)) {
+        if (releasing_shutdown_workspaces) {
+            int32_t device = -1;
+            check_acl(aclrtGetDevice(&device), "query ACL workspace device");
+            USER_CHECK(device >= 0 && device < 64 && devices == (1ull << device))
+                << "unexpected device during ACL workspace shutdown";
+            check_acl(aclrtSynchronizeDevice(), "synchronize ACL workspace device");
+            check_callback_failure();
+            return;
+        }
+        initialize_locked();
+    }
     if (!devices) {
         int device = acl_runtime_current_device();
         USER_CHECK(device >= 0) << "No ACL device is available";
@@ -1012,9 +1079,9 @@ Allocator* acl_allocator(int device, BackendMemoryKind kind) {
     USER_CHECK(kind == BackendMemoryKind::Device || kind == BackendMemoryKind::Pinned)
         << "ACL allocator does not support managed memory";
     validate_device(device);
-    static std::mutex mutex;
-    static std::map<std::pair<int, BackendMemoryKind>, std::unique_ptr<AclAllocator>> allocators;
-    std::lock_guard<std::mutex> guard(mutex);
+    auto& owner = state();
+    std::lock_guard<std::mutex> guard(owner.allocator_mutex);
+    auto& allocators = owner.allocators;
     auto key = std::make_pair(device, kind);
     auto found = allocators.find(key);
     if (found == allocators.end())
@@ -1230,8 +1297,11 @@ void shutdown_acl_backend() noexcept {
     // Workspace cleanup may return raw cached blocks to the provider. Let
     // those frees run, but defer finalization until all stream resources close.
     owner->drained = true;
-    release_all_acl_workspaces();
+    releasing_shutdown_workspaces = true;
+    release_all_acl_workspaces();  // noexcept, selects each workspace's owning device
+    releasing_shutdown_workspaces = false;
     release_all_acl_foreach_coefficients();
+    public_stream_shutdown();
     acl_async_transfer_shutdown();
     acl_eager_adamw_clear();
     acl_binary_scalar_pool_clear();
@@ -1296,6 +1366,8 @@ BackendOps make_acl_backend() {
     ops.stream_create = create_stream;
     ops.stream_destroy = destroy_stream;
     ops.stream_synchronize = synchronize_stream;
+    ops.stream_query = query_stream;
+    register_public_stream_switch(switch_public_stream);
     ops.event_create = create_event;
     ops.event_destroy = destroy_event;
     ops.event_record = record_event;

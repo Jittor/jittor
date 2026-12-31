@@ -10,7 +10,7 @@ import weakref
 from typing import Any, Callable, Optional
 
 from .nested import _TensorIdentityMeta
-from .tensor_state import get_requires_grad_raw, set_requires_grad_raw
+from .tensor_state import _backend_accel_info, get_requires_grad_raw, set_requires_grad_raw
 
 
 def _is_size_argument(value):
@@ -87,22 +87,6 @@ def set_default_device_spelling(device):
 
 
 _BACKEND_IDS = {"cuda": 1, "acl": 2, "acl_legacy": 2, "rocm": 3, "corex": 4}
-_PLACEMENT_CACHE = {}
-
-
-def _backend_accel_info(core):
-    key = (id(core), core.registered_backends)
-    cached = _PLACEMENT_CACHE.get(key)
-    if cached is not None:
-        return cached
-    registered = frozenset(core.registered_backends()) - {"cpu"}
-    default_accel = next(iter(registered), "cuda")
-    counts = {name: core.backend_device_count(name) for name in registered}
-    info = (registered, default_accel, counts)
-    if len(_PLACEMENT_CACHE) > 8:
-        _PLACEMENT_CACHE.clear()
-    _PLACEMENT_CACHE[key] = info
-    return info
 
 
 def _placement_request(backend, device, like=None, default_placement=True):

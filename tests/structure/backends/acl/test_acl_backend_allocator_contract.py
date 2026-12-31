@@ -27,6 +27,62 @@ def test_acl_allocator_preserves_device_identity_and_pinned_host_semantics():
     assert "free_memory(device_, kind_, pointer);" in body
 
 
+def test_acl_adapters_are_alive_when_workspace_shutdown_begins(tmp_path):
+    """Exercise actual static destruction order without touching a dead pointer."""
+    import os
+    import shlex
+    import subprocess
+
+    text = SOURCE.read_text(encoding="utf-8")
+    state = text[text.index("struct AclState {"):text.index("// One ACL operator resolves")]
+    factory = text[text.index("Allocator* acl_allocator("):text.index("void memory_info(")]
+    finalizer = next(line for line in text.splitlines() if line.startswith("struct Finalizer "))
+    source = tmp_path / "adapter_lifetime.cc"
+    source.write_text(r"""
+#include <atomic>
+#include <cassert>
+#include <cstdio>
+#include <exception>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <utility>
+#include <vector>
+using aclrtStream = void*;
+using aclrtEvent = void*;
+struct StreamRecord {};
+struct EventRecord {};
+struct MemoryRecord {};
+struct ReportThread {};
+enum class BackendMemoryKind { Device, Pinned, Managed };
+struct Check { template<class T> Check& operator<<(T) { return *this; } };
+#define USER_CHECK(x) (assert(x), Check{})
+void validate_device(int device) { assert(device == 0 || device == 1); }
+int live = 0;
+struct Allocator { virtual ~Allocator() = default; };
+struct AclAllocator final : Allocator {
+    AclAllocator(int, BackendMemoryKind) { ++live; }
+    ~AclAllocator() override { --live; }
+};
+void shutdown_acl_backend() noexcept { std::printf("live=%d\n", live); }
+""" + state + factory + finalizer + r"""
+int main() {
+    auto* first = acl_allocator(0, BackendMemoryKind::Device);
+    assert(first == acl_allocator(0, BackendMemoryKind::Device));
+    assert(first != acl_allocator(1, BackendMemoryKind::Device));
+    assert(first != acl_allocator(0, BackendMemoryKind::Pinned));
+    assert(live == 3);
+}
+""", encoding="utf-8")
+    binary = tmp_path / "adapter_lifetime"
+    subprocess.run([*shlex.split(os.environ.get("CXX", "c++")), "-std=c++17",
+                    "-pthread", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(binary)],
+                   check=True, timeout=60)
+    result = subprocess.run([str(binary)], check=True, timeout=10, capture_output=True, text=True)
+    assert result.stdout.strip() == "live=3"
+
+
 def test_p2p_refusal_is_device_local_and_only_retries_allocation_errors(tmp_path):
     """Execute the allocator against injected ACL statuses; no device claim."""
     import os
@@ -134,3 +190,86 @@ int main(int argc, char** argv) {
     subprocess.run([str(binary)], check=True)
     for value in ('', '0', '1'):
         subprocess.run([str(binary), value], check=True)
+
+
+def test_allocator_sync_during_workspace_shutdown(tmp_path):
+    """Run the provider sync and the shutdown call site with a closed backend."""
+    import os
+    import shlex
+    import subprocess
+
+    text = SOURCE.read_text(encoding="utf-8")
+    begin = text.index("thread_local bool releasing_shutdown_workspaces")
+    end = text.index("aclrtMemcpyKind copy_kind", begin)
+    cleanup = text[text.index("    releasing_shutdown_workspaces = true;"):
+                   text.index("    release_all_acl_foreach_coefficients();")]
+    source = tmp_path / "shutdown.cc"
+    source.write_text(r'''
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <stdexcept>
+#include <thread>
+using uint64 = uint64_t;
+struct Check { template<class T> Check& operator<<(T) { return *this; } };
+#define USER_CHECK(x) ((x) ? Check{} : throw std::runtime_error("invalid device"))
+std::atomic<bool> backend_ready{false};
+bool alive = true;
+int device = 3, query_error = 0, sync_error = 0, barriers = 0, checks = 0;
+void initialize_locked() {
+    if (!alive) throw std::runtime_error("closed");
+    backend_ready = true;
+}
+void check_acl(int code, const char*) { if (code) throw std::runtime_error("ACL"); }
+int aclrtGetDevice(int* result) { *result = device; return query_error; }
+int aclrtSynchronizeDevice() { ++barriers; return sync_error; }
+void check_callback_failure() { ++checks; }
+int acl_runtime_current_device() { return device; }
+template<class F> void on_device(int d, F f) { assert(d == device); f(); }
+''' + text[begin:end] + r'''
+void reject(uint64 mask) {
+    try { synchronize(mask); } catch (const std::runtime_error&) { return; }
+    assert(false);
+}
+void release_all_acl_workspaces() noexcept {
+    // Another thread cannot acquire permission from the shutdown caller.
+    std::thread([]{ reject(8); }).join();
+    reject(0);
+    reject(1);
+    reject(9);
+    query_error = 1;
+    reject(8);
+    query_error = 0;
+    device = -1;
+    reject(8);
+    device = 64;
+    reject(8);
+    device = 3;
+    assert(barriers == 2);
+    sync_error = 1;
+    reject(8);
+    sync_error = 0;
+    assert(barriers == 3 && checks == 2);
+    synchronize(8);
+    device = 0;
+    synchronize(1);
+}
+int main() {
+    synchronize(0);
+    assert(backend_ready);
+    alive = false;  // locking again would fail
+    synchronize(8);
+    assert(barriers == 2 && checks == 2);
+    backend_ready = false;
+    reject(8);
+''' + cleanup + r'''
+    assert(barriers == 5 && checks == 4);
+    reject(1);
+    assert(barriers == 5);
+}
+''', encoding="utf-8")
+    binary = tmp_path / "shutdown"
+    subprocess.run([*shlex.split(os.environ.get("CXX", "c++")), "-std=c++17",
+                    "-pthread", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(binary)],
+                   check=True, timeout=60)
+    subprocess.run([str(binary)], check=True, timeout=10)
