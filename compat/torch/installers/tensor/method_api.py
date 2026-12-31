@@ -1969,6 +1969,9 @@ def _data_get(self):
         st = sd.get("_torch_object_state")
         if type(st) is _TensorObjectState:
             is_0d = st.scalar_marker
+        elif st is not None:
+            # A state subclass can publish the shared mapping during this read.
+            is_0d = bool(getattr(self, "_torch_0d", False))
         else:
             is_0d = bool(sd.get("_torch_0d", False))
     else:
