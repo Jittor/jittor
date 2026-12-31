@@ -476,8 +476,8 @@ class TestMasked(Base):
                     ("tensor value", torch.masked_fill(
                         source, mask, torch.tensor(-1.0, device=dev)))):
                 self.assertEqual(out.device.type, dev, f"masked_fill {name} {dev}")
-                self.ac(out.numpy(), np.where(m, -1.0, x), msg=f"masked_fill {name} {dev}")
-            self.ac(source.numpy(), x, msg=f"masked_fill input unchanged {dev}")
+                self.ac(out.cpu().numpy(), np.where(m, -1.0, x), msg=f"masked_fill {name} {dev}")
+            self.ac(source.cpu().numpy(), x, msg=f"masked_fill input unchanged {dev}")
         both_devices(body)
 
     def test_masked_fill_broadcast_mask(self):
@@ -513,16 +513,21 @@ class TestTake(Base):
             base = torch.tensor(x, device=dev)
             transposed, ref_t = base.transpose(0, 2), x.transpose(2, 1, 0)   # (5, 6, 4)
             index = np.array([[[3, 0, 1]]], dtype="int64")                  # broadcast
-            self.ac(torch.take_along_dim(transposed, torch.tensor(index, device=dev), dim=2).numpy(),
+            selected = torch.take_along_dim(transposed, torch.tensor(index, device=dev), dim=2)
+            self.assertEqual(selected.device.type, dev)
+            self.ac(selected.cpu().numpy(),
                     np.take_along_axis(ref_t, np.broadcast_to(index, (5, 6, 3)), axis=2),
                     msg=f"take_along_dim transposed+broadcast {dev}")
             sliced, ref_s = base[1:, ::2, 1:3], x[1:, ::2, 1:3]             # (3, 3, 2)
             strided = torch.tensor(big, device=dev)[::2, ::2, ::4]          # (3, 2, 2)
-            self.ac(torch.take_along_dim(sliced, strided, dim=1).numpy(),
+            selected = torch.take_along_dim(sliced, strided, dim=1)
+            self.assertEqual(selected.device.type, dev)
+            self.ac(selected.cpu().numpy(),
                     np.take_along_axis(ref_s, big[::2, ::2, ::4], axis=1),
                     msg=f"take_along_dim sliced+strided {dev}")
             flat = torch.take_along_dim(transposed, torch.tensor([7, 0, 119], device=dev))
-            self.ac(flat.numpy(), ref_t.reshape(-1)[[7, 0, 119]],
+            self.assertEqual(flat.device.type, dev)
+            self.ac(flat.cpu().numpy(), ref_t.reshape(-1)[[7, 0, 119]],
                     msg=f"take_along_dim flat {dev}")
         both_devices(body)
 
