@@ -62,8 +62,8 @@ class TestSVD(Base):
             # ... and plain 3-tuple unpack / indexing still work
             u, s, vh = r
             self.assertEqual(len(r), 3, f"len==3 {dev}")
-            self.ac(r[0].numpy(), u.numpy(), msg=f"index0==U {dev}")
-            self.ac(r.S.numpy(), s.numpy(), msg=f".S==index1 {dev}")
+            self.ac(r[0].numpy(force=True), u.numpy(force=True), msg=f"index0==U {dev}")
+            self.ac(r.S.numpy(force=True), s.numpy(force=True), msg=f".S==index1 {dev}")
         both_devices(body)
 
     # ---- default is the reduced form (jittor-native contract) ----------------
@@ -78,7 +78,7 @@ class TestSVD(Base):
             r = torch.linalg.svd(jt.array(B))           # no kwarg -> full
             self.assertEqual(tuple(r.U.shape), (5, 5), f"default full U {dev}")
             self.assertEqual(tuple(r.Vh.shape), (3, 3), f"default full Vh {dev}")
-            recon = r.U.numpy()[:, :3] @ np.diag(r.S.numpy()) @ r.Vh.numpy()
+            recon = r.U.numpy(force=True)[:, :3] @ np.diag(r.S.numpy(force=True)) @ r.Vh.numpy(force=True)
             self.ac(recon, B, atol=1e-3, msg=f"default full recon {dev}")
         both_devices(body)
 
@@ -93,13 +93,13 @@ class TestSVD(Base):
             self.assertEqual(tuple(full.U.shape), (5, 5), f"full U tall {dev}")
             self.assertEqual(tuple(full.Vh.shape), (3, 3), f"full Vh tall {dev}")
             self.assertEqual(tuple(full.S.shape), (3,), f"full S tall {dev}")
-            recon = full.U.numpy()[:, :k] @ np.diag(full.S.numpy()) @ full.Vh.numpy()[:k, :]
+            recon = full.U.numpy(force=True)[:, :k] @ np.diag(full.S.numpy(force=True)) @ full.Vh.numpy(force=True)[:k, :]
             self.ac(recon, B, atol=1e-3, msg=f"full recon tall {dev}")
 
             thin = torch.linalg.svd(jt.array(B), full_matrices=False)
             self.assertEqual(tuple(thin.U.shape), (5, 3), f"thin U tall {dev}")
             self.assertEqual(tuple(thin.Vh.shape), (3, 3), f"thin Vh tall {dev}")
-            recon2 = thin.U.numpy() @ np.diag(thin.S.numpy()) @ thin.Vh.numpy()
+            recon2 = thin.U.numpy(force=True) @ np.diag(thin.S.numpy(force=True)) @ thin.Vh.numpy(force=True)
             self.ac(recon2, B, atol=1e-3, msg=f"thin recon tall {dev}")
         both_devices(body)
 
@@ -113,13 +113,13 @@ class TestSVD(Base):
             full = torch.linalg.svd(jt.array(W), full_matrices=True)
             self.assertEqual(tuple(full.U.shape), (3, 3), f"full U wide {dev}")
             self.assertEqual(tuple(full.Vh.shape), (5, 5), f"full Vh wide {dev}")
-            recon = full.U.numpy() @ np.diag(full.S.numpy()) @ full.Vh.numpy()[:k, :]
+            recon = full.U.numpy(force=True) @ np.diag(full.S.numpy(force=True)) @ full.Vh.numpy(force=True)[:k, :]
             self.ac(recon, W, atol=1e-3, msg=f"full recon wide {dev}")
 
             thin = torch.linalg.svd(jt.array(W), full_matrices=False)
             self.assertEqual(tuple(thin.U.shape), (3, 3), f"thin U wide {dev}")
             self.assertEqual(tuple(thin.Vh.shape), (3, 5), f"thin Vh wide {dev}")
-            recon2 = thin.U.numpy() @ np.diag(thin.S.numpy()) @ thin.Vh.numpy()
+            recon2 = thin.U.numpy(force=True) @ np.diag(thin.S.numpy(force=True)) @ thin.Vh.numpy(force=True)
             self.ac(recon2, W, atol=1e-3, msg=f"thin recon wide {dev}")
         both_devices(body)
 
@@ -132,9 +132,9 @@ class TestSVD(Base):
             full = torch.linalg.svd(jt.array(A))
             self.assertEqual((tuple(full.U.shape), tuple(full.Vh.shape)),
                              ((4, 4), (4, 4)), f"square shapes {dev}")
-            recon = full.U.numpy() @ np.diag(full.S.numpy()) @ full.Vh.numpy()
+            recon = full.U.numpy(force=True) @ np.diag(full.S.numpy(force=True)) @ full.Vh.numpy(force=True)
             self.ac(recon, A, atol=1e-3, msg=f"square recon {dev}")
-            self.ac(full.S.numpy(), np.linalg.svd(A, compute_uv=False),
+            self.ac(full.S.numpy(force=True), np.linalg.svd(A, compute_uv=False),
                     rtol=1e-3, msg=f"square S desc {dev}")
         both_devices(body)
 
@@ -147,7 +147,7 @@ class TestSVD(Base):
             self.assertEqual(tuple(full.U.shape), (2, 5, 5), f"batched full U {dev}")
             self.assertEqual(tuple(full.Vh.shape), (2, 3, 3), f"batched full Vh {dev}")
             self.assertEqual(tuple(full.S.shape), (2, 3), f"batched S {dev}")
-            U, S, Vh = full.U.numpy(), full.S.numpy(), full.Vh.numpy()
+            U, S, Vh = full.U.numpy(force=True), full.S.numpy(force=True), full.Vh.numpy(force=True)
             for i in range(2):
                 recon = U[i][:, :3] @ np.diag(S[i]) @ Vh[i][:3, :]
                 self.ac(recon, Bb[i], atol=1e-3, msg=f"batched recon[{i}] {dev}")
@@ -160,7 +160,7 @@ class TestSVD(Base):
         A = np.random.RandomState(5).randn(6, 4).astype("float32")
 
         def body(dev):
-            S = torch.linalg.svd(jt.array(A), full_matrices=False).S.numpy()
+            S = torch.linalg.svd(jt.array(A), full_matrices=False).S.numpy(force=True)
             self.assertTrue(np.all(np.diff(S) <= 1e-5), f"S descending {dev}")
             self.ac(S, np.linalg.svd(A, compute_uv=False), rtol=1e-3,
                     msg=f"S values {dev}")
@@ -188,17 +188,17 @@ class TestSvdvals(Base):
             def body(dev, A=A, ref=ref, shape=shape):
                 sv = torch.linalg.svdvals(jt.array(A))
                 self.assertEqual(tuple(sv.shape), (min(shape),), f"svdvals shape {shape} {dev}")
-                self.assertTrue(np.all(np.diff(sv.numpy()) <= 1e-5),
+                self.assertTrue(np.all(np.diff(sv.numpy(force=True)) <= 1e-5),
                                 f"svdvals descending {shape} {dev}")
-                self.ac(sv.numpy(), ref, rtol=1e-3, msg=f"svdvals {shape} {dev}")
+                self.ac(sv.numpy(force=True), ref, rtol=1e-3, msg=f"svdvals {shape} {dev}")
             both_devices(body)
 
     def test_svdvals_matches_svd_S(self):
         A = np.random.RandomState(13).randn(5, 3).astype("float32")
 
         def body(dev):
-            sv = torch.linalg.svdvals(jt.array(A)).numpy()
-            s_from_svd = torch.linalg.svd(jt.array(A), full_matrices=False).S.numpy()
+            sv = torch.linalg.svdvals(jt.array(A)).numpy(force=True)
+            s_from_svd = torch.linalg.svd(jt.array(A), full_matrices=False).S.numpy(force=True)
             self.ac(sv, s_from_svd, rtol=1e-4, msg=f"svdvals==svd.S {dev}")
         both_devices(body)
 

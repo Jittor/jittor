@@ -123,6 +123,7 @@ def providers(monkeypatch):
     # Conv3d checks a lazily queried SoC capability; load its real host-only
     # owner before neural.py in this package with an intentionally empty path.
     load("jittor.backends.acl.kernels._soc", KERNELS / "_soc.py")
+    load("jittor.backends.acl.kernels.ops.linalg_op", KERNELS / "ops/linalg_op.py")
     modules = {}
     for name in ("tensor", "normalization", "neural", "install"):
         module = load("jittor.backends.acl.kernels." + name, KERNELS / (name + ".py"))
@@ -216,7 +217,8 @@ def test_acl_install_publishes_real_owners_idempotently_without_facade_writes(pr
     # 109: +nn.rms_norm.weightless.{inference,training}.
     # 110: +linalg.trace.
     # 111: +conv_transpose3d.
-    assert len(operations) == 111, "ACL kernel count changed; update deliberately"
+    # 115: +linalg.svd_reduced, +linalg.svd_full, +linalg.svd_values, +linalg_solve.
+    assert len(operations) == 115, "ACL kernel count changed; update deliberately"
     assert len(first) == len(operations)
     assert providers.dispatch.registered_kernel("conv3d", "acl") is providers.neural.conv3d_acl
     assert providers.dispatch.registered_kernel("conv_transpose2d", "acl") is providers.neural.conv_transpose2d_acl

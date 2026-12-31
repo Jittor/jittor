@@ -149,6 +149,8 @@ def test_registry_owners_and_custom_copy_cleanup_compile_and_execute(tmp_path):
     base_source = BASE_OP.read_text()
     run = 'void BaseOpRunner::run() {' + _block_body(
         base_source, 'void BaseOpRunner::run()') + '}'
+    cleanup = 'void BaseOpRunner::cleanupDesc() {' + _block_body(
+        base_source, 'void BaseOpRunner::cleanupDesc()') + '}'
     copy_source = (ACLOPS / "flashattention_op_acl.cc").read_text()
     copy_run = "void KVCacheMemcpyOpRunner::run() {" + _block_body(
         copy_source, "void KVCacheMemcpyOpRunner::run()") + "}"
@@ -199,19 +201,25 @@ int aclDestroyTensor(aclTensor* tensor) { events.push_back("destroy"); delete te
     owners = r'''
 namespace jittor {
 AclRunnerScratch *acl_scratch_acquire() { return new AclRunnerScratch; }
-void acl_scratch_release(AclRunnerScratch *scratch) noexcept { delete scratch; }
+void acl_scratch_release(AclRunnerScratch *scratch) noexcept {
+    for (auto* t : scratch->inputTensors) assert(!t);
+    for (auto* t : scratch->outputTensors) assert(!t);
+    for (auto* t : scratch->descriptors) delete t;
+    delete scratch;
+}
+void RecycleAclTensor(vector<aclTensor*>& pool, aclTensor* t) {
+    assert(t);
+    if (failure == 4) throw std::bad_alloc();
+    events.push_back("recycle");
+    pool.push_back(t);
+}
 void BaseOpRunner::setupInputDesc() {
-    events.push_back("input"); inputTensors.push_back(new aclTensor);
+    events.push_back("input"); inputTensors.push_back(new aclTensor); inputTensors.push_back(nullptr);
     if (failure == 1) throw std::runtime_error("input failure");
 }
 void BaseOpRunner::setupOutputDesc() {
     events.push_back("output"); outputTensors.push_back(new aclTensor);
     if (failure == 2) throw std::runtime_error("output failure");
-}
-void BaseOpRunner::cleanupDesc() {
-    events.push_back("cleanup");
-    for (auto*& tensor : inputTensors) { delete tensor; tensor = nullptr; }
-    for (auto*& tensor : outputTensors) { delete tensor; tensor = nullptr; }
 }
 void BaseOpRunner::syncRun() {}
 struct TruthReduceOpRunner : BaseOpRunner {
@@ -240,6 +248,7 @@ struct GenericRunner : BaseOpRunner {
     GenericRunner(string name, bool grouped) : BaseOpRunner(name) { is_group_op = grouped; }
     void executeOp(AclOpRegistry::const_iterator& it) override {
         assert(it != acl_op_registry().end()); events.push_back(name);
+        if (failure == 3) throw std::runtime_error("launch failure");
     }
 };
 '''
@@ -250,12 +259,12 @@ int main() {
     registry["All"] = registry["Any"] = registry["IncreFlashAttention"] = 1;
     for (bool all : {false, true}) {
         events.clear(); TruthReduceOpRunner runner(all); runner.run();
-        assert(events == vector<string>({"input", "output", all ? "All" : "Any", "cleanup"}));
+        assert(events == vector<string>({"input", "output", all ? "All" : "Any", "recycle", "recycle"}));
     }
     events.clear(); KVCacheMemcpyOpRunner copy; copy.run();
-    assert(events == vector<string>({"input", "output", "KVCacheMemcpy", "cleanup"}));
+    assert(events == vector<string>({"input", "output", "KVCacheMemcpy", "recycle", "recycle"}));
     events.clear(); IncreFlashAttentionOpRunner attention; attention.run();
-    assert(events == vector<string>({"input", "output", "IncreFlashAttention", "cleanup"}));
+    assert(events == vector<string>({"input", "output", "IncreFlashAttention", "recycle", "recycle"}));
     for (int phase : {1, 2, 3}) {
         events.clear(); failure = phase; KVCacheMemcpyOpRunner failed;
         bool caught = false;
@@ -283,13 +292,33 @@ int main() {
         assert(caught && events.empty());
         registry["Present"] = 1;
         GenericRunner present("Present", grouped); present.run();
-        assert(events == vector<string>({"input", "output", "Present", "cleanup"}));
+        assert(events == vector<string>({"input", "output", "Present", "recycle", "recycle"}));
+        for (int phase : {1, 2, 3}) {
+            events.clear(); failure = phase;
+            GenericRunner failed("Present", grouped);
+            bool threw = false;
+            try { failed.run(); }
+            catch (const std::runtime_error&) { threw = true; }
+            vector<string> expected{"input"};
+            if (phase >= 2) expected.push_back("output");
+            if (phase == 3) expected.push_back("Present");
+            expected.push_back("recycle");
+            if (phase >= 2) expected.push_back("recycle");
+            assert(threw && events == expected);
+        }
+        failure = 4;
+        events.clear();
+        GenericRunner exhausted("Present", grouped);
+        exhausted.run();
+        exhausted.cleanupDesc();  // cleared slots are safe to visit again
+        assert(events == vector<string>({"input", "output", "Present", "destroy", "destroy"}));
+        failure = 0;
         registry.clear();
     }
 }
 '''
     unit = tmp_path / 'runner_dispatch.cc'
-    unit.write_text(preamble + header + owners + run + copy_run + '\n'.join(constructors) + checks)
+    unit.write_text(preamble + header + owners + cleanup + run + copy_run + '\n'.join(constructors) + checks)
     executable = tmp_path / 'runner_dispatch'
     result = subprocess.run(
         [*shlex.split(os.environ.get('CXX', 'g++')), '-std=c++14',

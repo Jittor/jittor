@@ -212,13 +212,15 @@ def build(acl_root, out):
         '#pragma once\n#include "acl/acl.h"\n', encoding="utf-8")
 
     entries = collect_entry_points(acl_root)
-    lines = [ENTRY_HEADER]
+    # Match the SDK's C linkage, including launchers declared independently.
+    lines = [ENTRY_HEADER, 'extern "C" {']
     for name in entries:
         if name.endswith("GetWorkspaceSize"):
             lines.append("aclnnStatus {}(...);".format(name))
         else:
             lines.append("aclnnStatus {}(void *workspace, uint64_t workspaceSize, "
                          "aclOpExecutor *executor, aclrtStream stream);".format(name))
+    lines.append("}")
     (out / "acl" / "aclnn_entry_points.h").write_text("\n".join(lines) + "\n",
                                                       encoding="utf-8")
 

@@ -218,6 +218,8 @@ def _svd_reduced(x):
 
 def _svd_reduced_backward(x, u_saved, s_saved, vh_saved, gu, gs, gvh):
     import jittor as jt
+    if not x.numel():
+        return jt.zeros_like(x)
     complex_input = _is_native_complex(x)
     m, n = x.shape[-2:]
     k = min(m, n)
@@ -266,6 +268,10 @@ class _SVDFull(Function):
 
     def execute(self, xt):
         import jittor as jt
+        kernel = select_kernel("linalg.svd_full", xt)
+        if kernel is not None:
+            self.u, self.s, self.v = kernel(xt)
+            return self.u, self.s, self.v
         on_cuda = _is_cuda_var(jt, xt)
         if on_cuda:
             ops = _cusolver_ops()
@@ -340,11 +346,9 @@ def svd(x, full_matrices=False, *, compute_uv=True, driver=None):
         facing ``torch.linalg.svd`` default is meant to be supplied at the
         torch-compat boundary.)
 
-    ``S`` is sorted in descending order. The reduced form (and the square case,
-    where reduced == full) is differentiable; the full form on a *non-square*
-    matrix is computed via numpy without a gradient on ``U``/``Vh`` (the extra
-    orthogonal-complement columns/rows have no unique gradient) — use
-    ``full_matrices=False`` or :func:`svdvals` when gradients are needed.
+    ``S`` is sorted in descending order. Both forms differentiate through the
+    leading K singular vectors. The extra orthogonal-complement columns or
+    rows in the full form have no unique gradient and are ignored.
 
     Singular values that are equal up to rounding (within
     ``32 * max(M, N) * eps * S.max()``), or zero, have singular vectors that
@@ -364,6 +368,16 @@ def svd(x, full_matrices=False, *, compute_uv=True, driver=None):
     from ..nn import ComplexNumber
     from .complex import complex_svd
     if not compute_uv:
+        import jittor as jt
+        kernel = select_kernel("linalg.svd_values", x)
+        if kernel is not None:
+            # The singular-value adjoint needs the leading singular vectors.
+            s = kernel(x) if jt.flags.no_grad or x.is_stop_grad() else _svd_reduced(x)[1]
+            m, n = x.shape[-2:]
+            k = min(m, n)
+            batch = tuple(x.shape[:-2])
+            return SVD(x.new_zeros(batch + (m, m if full_matrices else k)),
+                       s, x.new_zeros(batch + (n if full_matrices else k, n)))
         _arg_policy.ignored(
             "jittor.linalg.svd", "compute_uv", compute_uv,
             "U and Vh are computed and returned anyway, so none of the work the "
@@ -415,6 +429,11 @@ def svdvals(x, *, driver=None):
         return _svd_reduced(x)[1]
     if isinstance(x, ComplexNumber):
         return complex_svd(x)[1]
+    import jittor as jt
+    if jt.flags.no_grad or x.is_stop_grad():
+        kernel = select_kernel("linalg.svd_values", x)
+        if kernel is not None:
+            return kernel(x)
     return _svd_reduced(x)[1]
 
 

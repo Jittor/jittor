@@ -209,20 +209,18 @@ namespace jittor
 
     void BaseOpRunner::cleanupDesc()
     {
-        auto input_num = in_.size();
-        auto output_num = out_.size();
-        // Clearing the slot as it goes keeps the failure path in
-        // AclExecutionRunner::run from destroying a descriptor that is already
-        // back in the pool.
-        for (int idx = 0; idx < input_num; idx++)
-        {
-            RecycleAclTensor(scratch->descriptors, inputTensors[idx]);
-            inputTensors[idx] = nullptr;
-        }
-        for (int idx = 0; idx < output_num; idx++)
-        {
-            RecycleAclTensor(scratch->descriptors, outputTensors[idx]);
-            outputTensors[idx] = nullptr;
+        // Setup may have populated only part of either descriptor vector.
+        for (auto* slots : {&inputTensors, &outputTensors}) {
+            for (auto*& desc : *slots) {
+                if (!desc) continue;
+                try {
+                    RecycleAclTensor(scratch->descriptors, desc);
+                } catch (const std::bad_alloc&) {
+                    // A failed pool growth must not mask the launch error.
+                    aclDestroyTensor(desc);
+                }
+                desc = nullptr;
+            }
         }
     }
 
@@ -283,7 +281,8 @@ namespace jittor
 
     void BaseOpRunner::launch(aclnnStatus workspace_ret,
                               AclExecuteLauncher launcher,
-                              bool synchronize)
+                              bool synchronize,
+                              aclrtStream independent_stream)
     {
         checkRet(workspace_ret);
         if (!launcher)
@@ -311,8 +310,12 @@ namespace jittor
                     sfrl_reserve_for_driver({BackendId::Acl, device}, available, total);
             }
         }
-        auto launch_ret = launcher(
-            workspaceAddr, workspaceSize, executor, aclstream);
+        // The shared workspace belongs to the compute stream. Only a
+        // workspace-free call can use a stream joined by its caller.
+        CHECK(!independent_stream || (!workspaceSize && !synchronize));
+        auto launch_ret = independent_stream
+            ? launcher(nullptr, 0, executor, independent_stream)
+            : launcher(workspaceAddr, workspaceSize, executor, aclstream);
         if (launch_ret != ACL_SUCCESS)
             LOGf << "ACL operator" << name
                  << ": execute launcher failed, return code" << launch_ret
@@ -345,30 +348,16 @@ namespace jittor
     // Base run method with common operator lookup logic
     void BaseOpRunner::run()
     {
-        if (is_group_op)
-        {
-            auto it = acl_op_registry().find(name);
-            if (it == acl_op_registry().end())
-            {
-                LOGf << "ACL operator has no registered launcher:" << name;
-            }
-            setupInputDesc();
-            setupOutputDesc();
-            executeOp(it);
-            cleanupDesc();
-        }
-        else
-        {
-            auto it = acl_op_registry().find(name);
-            if (it == acl_op_registry().end())
-            {
-                LOGf << "ACL operator has no registered launcher:" << name;
-            }
-            setupInputDesc();
-            setupOutputDesc();
-            executeOp(it);
-            cleanupDesc();
-        }
+        auto it = acl_op_registry().find(name);
+        if (it == acl_op_registry().end())
+            LOGf << "ACL operator has no registered launcher:" << name;
+        struct DescriptorGuard {
+            BaseOpRunner& runner;
+            ~DescriptorGuard() { runner.cleanupDesc(); }
+        } guard{*this};
+        setupInputDesc();
+        setupOutputDesc();
+        executeOp(it);
     }
 
 }

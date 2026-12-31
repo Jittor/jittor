@@ -34,7 +34,7 @@ using LaunchRedFn = void (*)(void**, uint32_t, uint32_t, uint32_t, void*);
 enum NanoString { ns_float32, ns_float16, ns_bfloat16, ns_bool, ns_add, ns_subtract,
     ns_multiply, ns_divide, ns_maximum, ns_minimum, ns_abs, ns_negative, ns_cast,
     ns_exp, ns_log, ns_sqrt, ns_sigmoid, ns_tanh, ns_relu, ns_mean,
-    ns_less, ns_less_equal, ns_greater, ns_greater_equal, ns_equal, ns_not_equal };
+    ns_less, ns_less_equal, ns_greater, ns_greater_equal, ns_equal, ns_not_equal, ns_pow };
 string S(int n) { return std::to_string(n); }
 '''
     source += section('constexpr int kMaxNodes', 'typedef void (*LaunchFn)')

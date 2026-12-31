@@ -72,7 +72,7 @@ class TestLinalg(Base):
     def test_inv(self):
         A = self.spd(5, 1)
         def body(dev):
-            inv = torch.linalg.inv(jt.array(A)).numpy()
+            inv = torch.linalg.inv(jt.array(A)).numpy(force=True)
             self.ac(inv @ A, np.eye(5), atol=1e-3, msg=f"inv@A==I {dev}")
         both_devices(body)
 
@@ -175,9 +175,9 @@ class TestLinalg(Base):
             # reconstruction. Ask for the reduced form, which is what this
             # check is about.
             U, S, Vh = torch.linalg.svd(jt.array(A), full_matrices=False)
-            self.ac(np.sort(S.numpy())[::-1], np.linalg.svd(A, compute_uv=False),
+            self.ac(np.sort(S.numpy(force=True))[::-1], np.linalg.svd(A, compute_uv=False),
                     rtol=1e-3, msg=f"singular values {dev}")
-            recon = U.numpy() @ np.diag(S.numpy()) @ Vh.numpy()
+            recon = U.numpy(force=True) @ np.diag(S.numpy(force=True)) @ Vh.numpy(force=True)
             self.ac(recon, A, atol=1e-3, msg=f"U@S@Vh==A {dev}")
         both_devices(body)
 
@@ -186,7 +186,7 @@ class TestLinalg(Base):
         A = np.random.RandomState(6).randn(4, 6).astype("float32")
         def body(dev):
             S = torch.linalg.svd(jt.array(A))[1]
-            self.ac(np.sort(S.numpy())[::-1], np.linalg.svd(A, compute_uv=False),
+            self.ac(np.sort(S.numpy(force=True))[::-1], np.linalg.svd(A, compute_uv=False),
                     rtol=1e-3, msg=f"singular values via svd {dev}")
         both_devices(body)
 

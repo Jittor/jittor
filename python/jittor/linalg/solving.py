@@ -22,7 +22,7 @@ from ._helpers import (
     _transpose,
 )
 from .results import INVEX
-from jittor._runtime.dispatch import select_kernel
+from jittor._runtime.dispatch import dispatch_context, select_kernel
 
 _CUSOLVER_PATH_REGISTERED = False
 
@@ -569,12 +569,122 @@ def _solve_matrix(a, b, known=None):
     return _Solve(a, b, known)(a, b)
 
 
+def _is_full_rank_mod_p(a, p):
+    """A full-rank reduction certifies nonsingularity of binary FP32 data."""
+    n = a.shape[0]
+    # frexp also normalizes subnormals. The 24-bit significand is exact,
+    # and powers of two (including negative ones) are units modulo odd p.
+    m, e = np.frexp(a)
+    mant = np.ldexp(m, 24).astype(np.int64)
+    powers, indices = np.unique(e - 24, return_inverse=True)
+    # Python 3.7 requires nonnegative exponents for modular powers.
+    inv_two = (p + 1) // 2
+    residues = np.array([pow(2 if k >= 0 else inv_two, abs(int(k)), p)
+                         for k in powers], dtype=np.int64)
+    mat = ((mant % p) * residues[indices].reshape(n, n)) % p
+    # The primes are below 2**31, so products of residues fit in int64.
+    for col in range(n):
+        nz = np.flatnonzero(mat[col:, col])
+        if not nz.size:
+            return False
+        pivot = col + nz[0]
+        if pivot != col:
+            mat[[col, pivot]] = mat[[pivot, col]]
+        # The first nonzero became the pivot. If swapped, the displaced
+        # row had a zero here, so the other nonzero indices still apply.
+        if nz.size > 1:
+            rows = col + nz[1:]
+            inv = pow(int(mat[col, col]), p - 2, p)
+            factors = (mat[rows, col] * inv) % p
+            mat[rows, col:] = (mat[rows, col:] - np.outer(factors, mat[col, col:])) % p
+    return True
+
+
+def _check_ambiguous_rank(a):
+    """Resolve a low FP64 numerical rank without rejecting tiny pivots."""
+    if not np.tril(a, -1).any() or not np.triu(a, 1).any():
+        if not np.diag(a).all():
+            raise np.linalg.LinAlgError("Singular matrix")
+    else:
+        # A nonzero determinant modulo any prime suffices. Three zero
+        # residues are strong evidence of singularity, not a proof.
+        primes = (2147483647, 2147483629, 2147483587)
+        if not any(_is_full_rank_mod_p(a, p) for p in primes):
+            raise np.linalg.LinAlgError("Singular matrix")
+
+
+def _solve_nonfinite(a, b):
+    """Partial pivoting with explicit IEEE propagation for non-finite inputs.
+
+    LAPACK builds disagree on NaN pivots and may skip zero multipliers.
+    Visit each row even for a zero RHS width so zero pivots still raise.
+    """
+    lu, x = a.copy(), b.copy()
+    with np.errstate(invalid="ignore"):
+        for i in range(len(lu)):
+            pivot = i + np.argmax(np.abs(lu[i:, i]))
+            if lu[pivot, i] == 0:
+                raise np.linalg.LinAlgError("Singular matrix")
+            if pivot != i:
+                lu[[i, pivot]] = lu[[pivot, i]]
+                x[[i, pivot]] = x[[pivot, i]]
+            factors = lu[i + 1:, i:i + 1] / lu[i, i]
+            lu[i + 1:, i + 1:] -= factors * lu[i, i + 1:]
+            x[i + 1:] -= factors * x[i]
+        for i in reversed(range(len(lu))):
+            x[i] /= lu[i, i]
+            x[:i] -= lu[:i, i:i + 1] * x[i]
+    return x
+
+
+def _checked_solve_fp32(a, b):
+    """FP64 recovery for a declined FP32 solve, including empty RHS."""
+    out = np.empty_like(b, dtype=np.float32)
+    if not a.size:
+        return out
+    n = a.shape[-1]
+    for index in np.ndindex(a.shape[:-2]):
+        matrix = np.asarray(a[index], dtype=np.float64)
+        rhs = np.asarray(b[index], dtype=np.float64)
+        # A non-finite RHS must never bypass the coefficient rank check.
+        if not np.isfinite(matrix).all():
+            out[index] = _solve_nonfinite(matrix, rhs)
+            continue
+
+        # Power-of-two equilibration preserves every FP32 significand.
+        rows = np.max(np.abs(matrix), axis=1, keepdims=True)
+        if np.any(rows == 0):
+            raise np.linalg.LinAlgError("Singular matrix")
+        row_scale = np.ldexp(1., np.frexp(rows)[1])
+        scaled = matrix / row_scale
+        cols = np.max(np.abs(scaled), axis=0, keepdims=True)
+        if np.any(cols == 0):
+            raise np.linalg.LinAlgError("Singular matrix")
+        col_scale = np.ldexp(1., np.frexp(cols)[1])
+        scaled /= col_scale
+        if np.linalg.matrix_rank(scaled) < n:
+            _check_ambiguous_rank(matrix)
+        if rhs.size:
+            y = np.linalg.solve(scaled, rhs / row_scale)
+            out[index] = y / col_scale.T
+    return out
+
+
+@_host_lapack
+def _checked_solve_forward(np, data):
+    np.copyto(data["outputs"][0], _checked_solve_fp32(*data["inputs"]))
+
+
 @_host_lapack
 def _solve_forward(np, data):
     a, b = data["inputs"]
     L = data["outputs"][0]
     if _is_cupy(np) and a.ndim == 2 and b.size and a.dtype == b.dtype == L.dtype:
         _cuda_gesv(np, a, b, L)
+        return
+    if (not _is_cupy(np) and a.dtype == b.dtype == np.float32
+            and (not b.size or not np.isfinite(a).all() or not np.isfinite(b).all())):
+        np.copyto(L, _checked_solve_fp32(a, b))
         return
     with _linalg_errors_raise(np):
         ans = np.linalg.solve(a, b)
@@ -618,7 +728,14 @@ class _Solve(Function):
         kernel = select_kernel("linalg_solve", at, bt)
         self.x = kernel(at, bt) if kernel is not None else None
         if self.x is None:
-            self.x = jt.numpy_code([bt.shape], [bt.dtype], [at, bt], _solve_forward)[0]
+            forward = _solve_forward
+            if dispatch_context(at, bt).backend == "acl":
+                # numpy_code stages ACL inputs on the host internally. The
+                # executor therefore cannot infer this fallback from placement.
+                jt.core._check_cpu_fallback("linalg.solve", "no certified ACL solution")
+                if at.dtype == bt.dtype and _jittor_dtype_name(at.dtype) == "float32":
+                    forward = _checked_solve_forward
+            self.x = jt.numpy_code([bt.shape], [bt.dtype], [at, bt], forward)[0]
         return self.x
 
     def grad(self, dout):
