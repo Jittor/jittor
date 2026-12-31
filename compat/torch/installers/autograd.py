@@ -15,11 +15,6 @@ def _install_autograd(g, registry=None):
     registry = registry or ctx.registry
     autograd = registry.ensure("torch.autograd")
     autograd.Function = g.Function
-    autograd.no_grad = g.no_grad
-    autograd.enable_grad = g.enable_grad
-    from .core import is_grad_enabled, set_grad_enabled
-    autograd.set_grad_enabled = set_grad_enabled
-    autograd.is_grad_enabled = is_grad_enabled
     autograd._is_checkpoint_valid = _is_checkpoint_valid
     autograd.Variable = g.Tensor
     g.Tensor._execution_engine = api._Engine()
@@ -28,6 +23,13 @@ def _install_autograd(g, registry=None):
         setattr(autograd, name, getattr(api, name))
     g.autograd = autograd
     autograd.__path__ = getattr(autograd, "__path__", [])
+    from .core import set_grad_enabled
+    grad_mode = registry.ensure("torch.autograd.grad_mode")
+    grad_mode.__all__ = ["no_grad", "enable_grad", "set_grad_enabled", "inference_mode"]
+    for cls in (g.no_grad, g.enable_grad, set_grad_enabled, g.inference_mode):
+        setattr(grad_mode, cls.__name__, cls)
+        setattr(autograd, cls.__name__, cls)
+    autograd.grad_mode = grad_mode
     from jittor.autograd import functional as native_functional
     functional = registry.ensure("torch.autograd.functional")
     functional.__dict__.update({name: value for name, value in vars(native_functional).items()

@@ -39,7 +39,8 @@ The archive is a zip file with these records::
 
 ``<pkg path>`` replaces dots in the package name with ``/``.  Each manifest
 entry records the package, resource, kind (``pickle``/``text``/``binary``),
-record path, byte size and SHA-256 digest.  The manifest is written by
+record path, byte size and SHA-256 digest. Kind describes the writer only.
+Each loader interprets the record bytes directly. The manifest is written by
 ``close()``; an exporter abandoned without closing leaves a readable zip that
 is rejected on import because the manifest is missing.
 
@@ -571,20 +572,24 @@ class PackageImporter(Importer):
         self._python_version = data.get("python_version")
         return entries
 
-    def _entry(self, package, resource):
+    def load_binary(self, package, resource):
+        """Return the raw bytes stored under ``package.resource``."""
         _validate_package(package)
         _validate_resource(resource)
         entry = self._entries.get((package, resource))
-        if entry is None:
-            raise KeyError(
-                "resource %r in package %r is not present in this archive"
-                % (resource, package))
-        return entry
-
-    def load_binary(self, package, resource):
-        """Return the raw bytes stored under ``package.resource``."""
-        entry = self._entry(package, resource)
-        return self._zip.read(entry["path"])
+        if entry is not None:
+            try:
+                return self._zip.read(entry["path"])
+            except KeyError:
+                # The manifest can outlive a missing zip record.
+                pass
+        elif not any(pkg == package or pkg.startswith(package + ".")
+                     for pkg, _ in self._entries):
+            raise ModuleNotFoundError(
+                f'No module named "{package}" in self-contained archive "{self.filename}" '
+                'and the module is also not in the list of allowed external modules')
+        path = package.replace(".", "/") + "/" + resource
+        raise RuntimeError(f"PytorchStreamReader failed locating file {path}: file not found.")
 
     def load_text(self, package, resource, encoding="utf-8", errors="strict"):
         """Return the stored bytes decoded as text."""
@@ -596,13 +601,8 @@ class PackageImporter(Importer):
         ``map_location`` is forwarded to ``torch.load``.  Unpickling executes
         the pickle's reconstruction code; only load trusted archives.
         """
-        entry = self._entry(package, resource)
-        if entry.get("kind") != "pickle":
-            raise ValueError(
-                "resource %r in package %r was saved as %r, not a pickle"
-                % (resource, package, entry.get("kind")))
         return _live_torch().load(
-            io.BytesIO(self._zip.read(entry["path"])),
+            io.BytesIO(self.load_binary(package, resource)),
             map_location=map_location,
             weights_only=False,
         )

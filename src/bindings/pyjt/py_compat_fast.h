@@ -612,7 +612,11 @@ PyObject* make_fast_split(PyObject* fallback, PyObject* tensor_type,
 // @pyjt(_make_fast_is_tensor)
 PyObject* make_fast_is_tensor(PyObject* owner);
 // @pyjt(_make_fast_grad_mode)
-PyObject* make_fast_grad_mode(PyObject* fallback, int mode);
+PyObject* make_fast_grad_mode(PyObject* decorate, int mode);
+// @pyjt(_torch_grad_enabled)
+bool torch_grad_enabled();
+// @pyjt(_set_inference_grad_enabled)
+void set_inference_grad_enabled(bool enabled);
 // @pyjt(_is_inference_mode_enabled)
 bool is_inference_mode_enabled();
 // @pyjt(_set_inference_mode_enabled)

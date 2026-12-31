@@ -2907,7 +2907,7 @@ def set_autocast_enabled(device_type, enabled=None, *a, **k):
 
 
 def is_grad_enabled():
-    return not bool(getattr(jt.flags, "no_grad", 0))
+    return jt.core._torch_grad_enabled()
 
 
 def is_inference_mode_enabled():
@@ -2918,15 +2918,25 @@ def is_inference_mode_enabled():
 
 
 def _set_no_grad_flag(disabled):
-    jt.flags.no_grad = 1 if disabled else 0
+    if is_inference_mode_enabled():
+        jt.core._set_inference_grad_enabled(not disabled)
+    else:
+        jt.flags.no_grad = 1 if disabled else 0
 
 
-class _SetGradEnabled:
+class set_grad_enabled:
     """Context manager, bare toggle, and decorator matching ``torch.set_grad_enabled``."""
 
+    __module__ = "torch.autograd.grad_mode"
+
     def __init__(self, mode):
+        if type(mode) is not bool:
+            raise TypeError(
+                "set_grad_enabled(): argument 'enabled' (position 1) must be bool, "
+                f"not {type(mode).__name__}"
+            )
         self.prev = is_grad_enabled()
-        self.mode = bool(mode)
+        self.mode = mode
         _set_no_grad_flag(not self.mode)
 
     def __enter__(self):
@@ -2960,14 +2970,10 @@ class _SetGradEnabled:
         return wrapped
 
     def clone(self):
-        return _SetGradEnabled(self.mode)
+        return set_grad_enabled(self.mode)
 
     def __repr__(self):
         return f"set_grad_enabled(mode={self.mode})"
-
-
-def set_grad_enabled(mode):
-    return _SetGradEnabled(mode)
 
 
 def get_autocast_gpu_dtype(*args, **kwargs):

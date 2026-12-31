@@ -244,8 +244,9 @@ class TestQuantizationAndScriptStubs(unittest.TestCase):
                 expected = torch.relu(model.linear(x) * 2.0 + x)
                 got = model(x)
                 self.assertEqual(got.device.type, device)
-                np.testing.assert_allclose(got.numpy(), expected.numpy(), rtol=1e-6)
-                self.assertEqual(model.ops.add(x, x).numpy().tolist(), [[2.0, -4.0]])
+                np.testing.assert_allclose(
+                    got.detach().cpu().numpy(), expected.detach().cpu().numpy(), rtol=1e-6)
+                self.assertEqual(model.ops.add(x, x).tolist(), [[2.0, -4.0]])
                 with self.assertRaises(RuntimeError):
                     model.ops(x)
 

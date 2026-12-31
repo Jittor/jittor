@@ -2,6 +2,8 @@
 
 import collections as _collections
 import contextlib as _contextlib
+import contextvars as _contextvars
+import functools as _functools
 import sys as _sys
 import threading as _threading
 import types as _types2
@@ -145,9 +147,61 @@ def compile(model=None, *args, **kwargs):
     return step
 
 
-def script(obj=None, **kwargs):
-    """TorchScript scripting remains an explicit eager pass-through."""
-    return obj if obj is not None else (lambda value: value)
+# The shim executes Python instead of producing a TorchScript artifact. Scope
+# the mode to every invocation, including indirect calls and nested modules.
+_jit_mode = _contextvars.ContextVar("jit_mode", default=None)
+
+
+def _jit_call(mode, fn, args, kwargs):
+    token = _jit_mode.set(mode)
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        _jit_mode.reset(token)
+
+
+def _jit_function(fn, mode):
+    # Keep the existing identity guarantee for simple tensor arithmetic with
+    # no references to globals, attributes or closures.
+    code = getattr(fn, "__code__", None)
+    if (code is not None and not code.co_names and not code.co_freevars
+            and not fn.__defaults__ and not fn.__kwdefaults__
+            and not any(isinstance(c, _types2.CodeType) for c in code.co_consts)):
+        return fn
+
+    @_functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        return _jit_call(mode, fn, args, kwargs)
+
+    return wrapped
+
+
+class _JitModule:
+    """Delegate to the original module without changing its eager methods."""
+
+    def __init__(self, mod, mode, methods):
+        self._module = mod
+        self._mode = mode
+        for name in methods:
+            setattr(self, name, _jit_function(getattr(mod, name), mode))
+
+    def __call__(self, *args, **kwargs):
+        return _jit_call(self._mode, self._module, args, kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._module, name)
+
+
+def script(obj, optimize=None, _frames_up=0, _rcb=None, example_inputs=None):
+    if isinstance(obj, jt.nn.Module):
+        return _JitModule(obj, "script", ("forward",))
+    if isinstance(obj, (list, dict, type)):
+        return obj
+    if not callable(obj):
+        if type(obj).__module__ == "builtins":
+            raise TypeError(f"{type(obj)} is a built-in class")
+        return obj
+    return _jit_function(obj, "script")
 
 
 def script_method(fn):
@@ -157,22 +211,92 @@ def script_method(fn):
     return fn
 
 
-def trace(func=None, example_inputs=None, *args, **kwargs):
-    """Expose eager tracing behavior as a stable module-level object."""
+def _trace_policy(check_trace):
     from ...stub_policy import degraded, unimplemented
-    if kwargs.get("check_trace"):
+    if check_trace:
         unimplemented(
             "torch.jit.trace(check_trace=True)",
             "report an unchecked traced graph comparison",
             "Pass check_trace=False, or verify outputs yourself.",
         )
-    if func is not None:
-        degraded(
-            "torch.jit.trace",
-            "return an eager callable instead of a TorchScript artifact",
-            "Values are identical; only the traced artifact is missing.",
-        )
-    return func if func is not None else (lambda value: value)
+    degraded(
+        "torch.jit.trace",
+        "return an eager callable instead of a TorchScript artifact",
+        "Tracing branches run in Python on each call.",
+    )
+
+
+def _check_trace_value(value, *, output=False, strict=False):
+    if isinstance(value, jt.Var):
+        return
+    if isinstance(value, dict):
+        if output and strict:
+            raise RuntimeError("Encountering a dict at the output of the tracer might "
+                               "cause the trace to be incorrect. Pass strict=False.")
+        items = value.values()
+    elif isinstance(value, (list, tuple)):
+        items = value
+    else:
+        raise RuntimeError(f"Type {type(value).__name__!r} cannot be traced. "
+                           "Expected a tensor or a nested container of tensors.")
+    for item in items:
+        _check_trace_value(item, output=output, strict=strict)
+
+
+def _trace_example(fn, inputs, kwargs, strict):
+    if kwargs is not None:
+        if not isinstance(kwargs, dict):
+            raise TypeError("example_kwarg_inputs must be a dictionary")
+        args = ()
+        _check_trace_value(kwargs)
+    else:
+        args = (inputs,) if isinstance(inputs, (jt.Var, dict)) else tuple(inputs)
+        kwargs = {}
+        _check_trace_value(args)
+    result = _jit_call("trace", fn, args, kwargs)
+    _check_trace_value(result, output=True, strict=strict)
+
+
+# An omitted check_trace retains the shim's eager, unchecked default.
+def trace(func, example_inputs=None, optimize=None, check_trace=False,
+          check_inputs=None, check_tolerance=1e-5, strict=True,
+          _force_outplace=False, _module_class=None, _compilation_unit=None,
+          example_kwarg_inputs=None, _store_inputs=True):
+    if not callable(func):
+        raise RuntimeError("Could not get name of python class object")
+    owner = getattr(func, "__self__", None)
+    if isinstance(owner, jt.nn.Module):
+        if func.__name__ != "forward":
+            raise AttributeError("Use trace_module to trace individual module methods")
+        func = owner
+    is_module = isinstance(func, jt.nn.Module)
+    if is_module and example_inputs is None and not isinstance(example_kwarg_inputs, dict):
+        raise RuntimeError("example_kwarg_inputs should be a dict")
+    _trace_policy(check_trace)
+    _trace_example(func, example_inputs, example_kwarg_inputs, strict)
+    if is_module:
+        return _JitModule(func, "trace", ("forward",))
+    return _jit_function(func, "trace")
+
+
+def trace_module(mod, inputs, optimize=None, check_trace=False,
+                 check_inputs=None, check_tolerance=1e-5, strict=True,
+                 _force_outplace=False, _module_class=None, _compilation_unit=None,
+                 example_inputs_is_kwarg=False, _store_inputs=True):
+    if not isinstance(mod, jt.nn.Module):
+        raise AttributeError("expected torch.nn.Module as the first argument")
+    if not isinstance(inputs, dict):
+        raise AttributeError("expected a dictionary of (method_name, input) pairs")
+    methods = {name: getattr(mod, name) for name in inputs}
+    _trace_policy(check_trace)
+    for name, method in methods.items():
+        fn = mod if name == "forward" else method
+        example = inputs[name]
+        if example_inputs_is_kwarg and isinstance(example, dict):
+            _trace_example(fn, None, example, strict)
+        else:
+            _trace_example(fn, example, None, strict)
+    return _JitModule(mod, "trace", methods)
 
 
 import abc as _abc
@@ -623,32 +747,61 @@ def _api_compiler_cudagraph_mark_step_begin(*a, **k):
     return None
 
 
-def _api_jit_script_if_tracing(f):
-    return f
+def _api_jit_script_if_tracing(fn):
+    @_functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if _api_jit_is_tracing():
+            return _jit_call("script", fn, args, kwargs)
+        return fn(*args, **kwargs)
+
+    wrapper.__original_fn = fn
+    wrapper.__script_if_tracing_wrapper = True
+    return wrapper
 
 
-def _api_jit_ignore(f=None, **k):
-    return f if callable(f) else _identity
+def _api_jit_ignore(drop=False, **kwargs):
+    def ignore(fn):
+        fn._torchscript_modifier = "ignore (leave as a call to Python, cannot be torch.jit.save'd)"
+        return fn
+
+    if callable(drop):
+        return ignore(drop)
+    if not isinstance(drop, bool):
+        raise RuntimeError("Argument to @torch.jit.ignore must be a bool or a "
+                           f"function but got {drop}")
+    return _api_jit_unused if drop or kwargs.get("drop_on_export") else ignore
 
 
-def _api_jit_unused(f):
-    return f
+def _api_jit_unused(fn):
+    if isinstance(fn, property):
+        _api_jit_unused(fn.fget)
+        if fn.fset is not None:
+            _api_jit_unused(fn.fset)
+    else:
+        fn._torchscript_modifier = "unused (ignored and replaced with raising of an exception)"
+    return fn
 
 
-def _api_jit_export(f):
-    return f
+def _api_jit_export(fn):
+    fn._torchscript_modifier = "export (compile this function even if nothing calls it)"
+    return fn
 
 
 def _api_jit_is_scripting():
-    return False
+    return _jit_mode.get() == "script"
 
 
 def _api_jit_is_tracing():
-    return False
+    return _jit_mode.get() == "trace"
 
 
-def _api_jit_interface(c):
-    return c
+def _api_jit_interface(obj):
+    if not isinstance(obj, type):
+        raise RuntimeError("interface must be applied to a class")
+    for method in vars(obj).values():
+        if isinstance(method, _types2.FunctionType) and "return" not in method.__annotations__:
+            raise RuntimeError("interface declarations must have a return type annotated.")
+    return obj
 
 
 def _api_jit_attribute(value, type=None):
@@ -656,10 +809,8 @@ def _api_jit_attribute(value, type=None):
     return value
 
 
-def _api_jit_annotate(type, value):
-    # Same contract as `annotate`: a static type hint for the compiler, the
-    # value at runtime.
-    return value
+def _api_jit_annotate(the_type, the_value):
+    return the_value
 
 
 _FX_PYTREE_NODES = {}
@@ -1358,8 +1509,6 @@ def install(ctx):
 
     _bind_missing(g, "compile", compile)
     _bind_missing(g, "_disable_dynamo", _api_dynamo_disable)
-    # torch.jit: jittor has no TorchScript; the script/trace decorators are pass-throughs
-    # (the eager fn already runs), and is_scripting/is_tracing report False.
     import typing as _typing
     _compiler = getattr(g, "compiler", None) or _types2.ModuleType("torch.compiler")
     _cid = _api_cid
@@ -1531,7 +1680,7 @@ def install(ctx):
     _jit.script = script
     _jit.script_method = script_method
     _jit.trace = trace
-    _jit.trace_module = trace
+    _jit.trace_module = trace_module
     # TorchScript's annotate() is an eager identity at runtime: it carries a
     # static type hint for the compiler and must return the supplied value.
     # The shim does not emit TorchScript, but downstream code still calls this
@@ -1548,7 +1697,7 @@ def install(ctx):
         "Method binding and execution are eager. No TorchScript artifact is emitted.")
     register_fidelity(
         "torch.jit.trace", trace, Fidelity.APPROXIMATE,
-        "Jittor returns the eager callable instead of a traced artifact.")
+        "Jittor evaluates example inputs once and re-executes Python in tracing mode.")
     _jit.script_if_tracing = _api_jit_script_if_tracing
     # The private spelling torchvision applies at module scope.
     _jit._script_if_tracing = _api_jit_script_if_tracing
@@ -1566,7 +1715,7 @@ def install(ctx):
     _jit.is_tracing = _api_jit_is_tracing
     _jit.isinstance = _api_jit_isinstance
     _jit.ScriptModule = g.nn.Module
-    # Eager ``script`` returns the original Python callable; expose the
+    # Eager ``script`` returns a Python callable; expose the
     # callable type so libraries using ``isinstance(fn, torch.jit.ScriptFunction)``
     # retain their structural check without fabricating a compiled artifact.
     _jit.ScriptFunction = _types2.FunctionType

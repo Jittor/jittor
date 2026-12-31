@@ -21,7 +21,6 @@ from .. import collectives as _collectives
 import collections.abc as _collections_abc
 import functools as _functools
 import inspect as _inspect
-import threading as _threading
 
 
 class _ScopedGenerator(_collections_abc.Generator):
@@ -52,123 +51,28 @@ class _ScopedGenerator(_collections_abc.Generator):
             return self._gen.close()
 
 
-_JT_FLAGS = jt.flags
-
-
-class _GradDecoratorCtx:
-    """Mimics torch.no_grad/enable_grad: usable as a context manager, a bare
-    decorator (@torch.no_grad), and a called decorator (@torch.no_grad())."""
-
-    def __init__(self, scope_factory, func=None, _no_grad_target=None):
-        self._scope_factory = scope_factory
-        self._func = func if callable(func) else None
-        self._no_grad_target = _no_grad_target
-        self._scope_stacks = _threading.local()
-        if self._func is not None:
-            # Outer tracing decorators inspect the callable before binding it.
-            # Keep the scope factory and function private to this descriptor.
-            _functools.update_wrapper(self, self._func, updated=())
-
-    def _wrap_func(self, func):
-        if _inspect.isgeneratorfunction(func):
-            scope_factory = self._scope_factory
-            @_functools.wraps(func)
-            def gen_wrapped(*a, **k):
-                return _ScopedGenerator(func(*a, **k), scope_factory)
-            return gen_wrapped
-        target = self._no_grad_target
-        if target is not None:
-            jt_flags = _JT_FLAGS
-            @_functools.wraps(func)
-            def fast_wrapped(*a, **k):
-                prev = jt_flags.no_grad
-                if prev != target:
-                    jt_flags.no_grad = target
-                try:
-                    return func(*a, **k)
-                finally:
-                    if jt_flags.no_grad != prev:
-                        jt_flags.no_grad = prev
-            return fast_wrapped
+def _decorate_grad_mode(ctx, func):
+    """Bind a native, reentrant grad context to a Python function or method."""
+    if _inspect.isgeneratorfunction(func):
         @_functools.wraps(func)
-        def wrapped(*a, **k):
-            with self._scope_factory():
-                return func(*a, **k)
-        return wrapped
+        def gen_wrapped(*args, **kwargs):
+            return _ScopedGenerator(func(*args, **kwargs), ctx.clone)
 
-    def __call__(self, *args, **kwargs):
-        # used as @torch.no_grad() returning a decorator, then applied to a func
-        if self._func is None and len(args) == 1 and callable(args[0]) and not kwargs:
-            return self._wrap_func(args[0])
-        # used as @torch.no_grad (bare): self._func was set at construction
-        if self._func is not None:
-            if _inspect.isgeneratorfunction(self._func):
-                return self._wrap_func(self._func)(*args, **kwargs)
-            target = self._no_grad_target
-            if target is not None:
-                jt_flags = _JT_FLAGS
-                prev = jt_flags.no_grad
-                if prev != target:
-                    jt_flags.no_grad = target
-                try:
-                    return self._func(*args, **kwargs)
-                finally:
-                    if jt_flags.no_grad != prev:
-                        jt_flags.no_grad = prev
-            with self._scope_factory():
-                return self._func(*args, **kwargs)
-        raise TypeError("no_grad/enable_grad misuse")
+        return gen_wrapped
 
-    def __get__(self, obj, objtype=None):
-        # Descriptor protocol: when @torch.no_grad wraps a *method*, this instance
-        # replaces the method in the class dict. Without __get__, `inst.method`
-        # returns this object unbound, so `self` is never passed and the first
-        # real arg wrongly binds to the method's `self` (e.g. transformers'
-        # @torch.no_grad ConversionOps.convert -> "missing 'input_dict'"). Bind
-        # the instance like a normal function descriptor. Plain context-manager
-        # instances (no wrapped func) are never class attributes -> return self.
-        if self._func is None or obj is None:
-            return self
-        import types as _types
-        return _types.MethodType(self, obj)
+    @_functools.wraps(func)
+    def wrapped(*args, **kwargs):
+        with ctx:
+            return func(*args, **kwargs)
 
-    def __enter__(self):
-        target = self._no_grad_target
-        if target is not None:
-            jt_flags = _JT_FLAGS
-            prev = jt_flags.no_grad
-            scopes = getattr(self._scope_stacks, "items", None)
-            if scopes is None:
-                scopes = []
-                self._scope_stacks.items = scopes
-            scopes.append(prev)
-            if prev != target:
-                jt_flags.no_grad = target
-            return None
-        scopes = getattr(self._scope_stacks, "items", None)
-        if scopes is None:
-            scopes = []
-            self._scope_stacks.items = scopes
-        scope = self._scope_factory()
-        scopes.append(scope)
-        try:
-            return scope.__enter__()
-        except BaseException:
-            scopes.pop()
-            raise
-
-    def __exit__(self, *exc):
-        scopes = getattr(self._scope_stacks, "items", None)
-        if not scopes:
-            return False
-        if self._no_grad_target is not None:
-            prev = scopes.pop()
-            if _JT_FLAGS.no_grad != prev:
-                _JT_FLAGS.no_grad = prev
-            return False
-        return scopes.pop().__exit__(*exc)
+    return wrapped
 
 
+# Publish the same native classes before decorators run at import time and
+# throughout the lifetime of the frontend, including namespace reinstallation.
+no_grad = jt.core._make_fast_grad_mode(_decorate_grad_mode, 0)
+enable_grad = jt.core._make_fast_grad_mode(_decorate_grad_mode, 1)
+inference_mode = jt.core._make_fast_grad_mode(_decorate_grad_mode, 2)
 
 
 def _reduce_norm_group(value, how, group):
