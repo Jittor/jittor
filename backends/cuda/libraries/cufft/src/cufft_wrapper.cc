@@ -8,6 +8,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include <atomic>
+#include <cmath>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -17,10 +18,16 @@
 #include "runtime/backend.h"
 #include "runtime/async_exec.h"
 #include "runtime/backend_streams.h"
+#include "runtime/executor_entry.h"
 #include "runtime/graph_capture.h"
+#include "runtime/launch_diagnostics.h"
 #include "runtime/tensor_placement.h"
+#include "core/exec_runner.h"
 #include "core/var_holder.h"
 #include "mem/allocator.h"
+#include "mem/swap.h"
+#include "runtime/profiler/profiler.h"
+#include "runtime/profiler/step_trace.h"
 #include "bindings/pyjt/py_converter.h"
 #include "bindings/pyjt/py_tensor_frontend.h"
 #include "device_plan_cache.h"
@@ -28,6 +35,7 @@
 namespace jittor {
 
 DECLARE_RUNTIME_FLAG(bool, no_grad);
+DECLARE_FLAG(int, keep_graph);
 
 int cufft_max_cache_size = 32;
 static constexpr uint64 kCufftExternalStreamTag = ~uint64(0);
@@ -413,18 +421,17 @@ inline PyObject* cufft_none() {
 }
 
 inline bool cufft_can_eager(PyObject* obj, Var*& out_var, int& dev_id) {
-    if (graph_capture_active() || state_capture_active()
+    if (keep_graph || save_mem || profiler_enable
+            || graph_capture_active() || state_capture_active() || step_trace_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || accelerator_backend_id() != BackendId::Cuda)
         return false;
     if (!PyObject_TypeCheck(obj, &PyjtVarHolder.ht_type)) return false;
-    PyTypeObject* t = Py_TYPE(obj);
-    static PyObject* k_frontend_backend = PyUnicode_InternFromString("_frontend_backend");
-    if (t != &PyjtVarHolder.ht_type
-            && (!t->tp_dict || !k_frontend_backend || PyDict_GetItem(t->tp_dict, k_frontend_backend) == nullptr))
+    if (!is_canonical_frontend_type(Py_TYPE(obj)))
         return false;
     auto* vh = GET_RAW_PTR(VarHolder, obj);
     Var* v = vh->var;
+    if (!v || v->is_meta || v->flag(VarFlags::_execution_failed)) return false;
     if (vh->view) {
         if (v->storage_offset_bytes != 0) return false;
         v->refresh_alias_requires_grad();
@@ -497,34 +504,46 @@ struct CufftOwnedStreamLease {
 };
 
 struct CufftEagerStreamScope {
-    ExecutorEntryScope entry;
-    // Member destruction order guarantees `~CufftEagerStreamScope()` finishes
-    // `backend_compute_stream_release()` BEFORE `owned_lease` unregisters the
-    // owned stream tag (and releases cleanly if `backend_compute_stream_acquire`
-    // throws). This closes both entry and exit stream-handoff windows.
+    PrimaryCtxVerifiedScope primary_ctx_scope;
+    TryExecutorEntryScope try_entry;
+    std::unique_ptr<ExecutorEntryScope> slow_entry;
+    // Member destruction order guarantees `launch_guard` completes stream
+    // handoff BEFORE `owned_lease` unregisters the owned stream tag and BEFORE
+    // `device_guard` restores any prior device.
+    ScopedDeviceSwitchGuard device_guard;
     CufftOwnedStreamLease owned_lease;
-    int dev_id;
-    explicit CufftEagerStreamScope(int d) : dev_id(d) {
-        if (d != current_device()) set_current_device(d);
+    DirectLaunchScope launch_guard;
+    LaunchErrorScope error_scope;
+    bool acquired_ = false;
+
+    explicit CufftEagerStreamScope(int d)
+        : primary_ctx_scope(d),
+          error_scope({BackendId::Cuda, d}) {
+        const bool fast_owned = try_entry.owns && d == current_device()
+            && backend_compute_stream_owned_here();
+        if (!fast_owned) {
+            if (!try_entry.owns) {
+                // Non-blocking entry never drops the GIL or graph lock; decline
+                // on contention so raw Var* metadata cannot go stale.
+                slow_entry.reset(new ExecutorEntryScope(ExecutorEntryScope::NonBlocking{}));
+                if (!slow_entry->entered) {
+                    slow_entry.reset();
+                    return;
+                }
+            }
+            device_guard.switch_to(d, current_device());
+        }
         cudaStream_t cur_stream = cuda_compute_stream(d);
         uint64 stream_tag = cuda_active_compute_stream_tag(d);
         if (stream_tag != kCufftExternalStreamTag
                 && cur_stream != nullptr && cur_stream != cudaStreamPerThread) {
             owned_lease.acquire(d, cur_stream, stream_tag);
         }
-        backend_compute_stream_acquire();
+        launch_guard.begin_compute({BackendId::Cuda, d}, !fast_owned);
+        acquired_ = true;
     }
-    ~CufftEagerStreamScope() {
-        if (dev_id >= 0 && dev_id < 64) {
-            try {
-                backend_compute_stream_release(1ull << dev_id);
-            } catch (const std::exception& error) {
-                LOGe << "cuFFT eager stream handoff release failed:" << error.what();
-            } catch (...) {
-                LOGe << "cuFFT eager stream handoff release failed with an unknown exception";
-            }
-        }
-    }
+
+    bool acquired() const { return acquired_; }
 };
 
 inline PyObject* cufft_wrap(PyObject* like, VarPtr&& vp) {
@@ -552,7 +571,13 @@ PyObject* cufft_eager_rfft_1d(PyObject* x, double scale) {
     if (L <= 0) return cufft_none();
     int64 keep = L / 2 + 1;
     int64 batch = xv->num / L;
+    VarPtr x_pin(xv);
+    const NanoVector x_shape = xv->shape;
+    const int64 x_num = xv->num;
+    const int64 x_size = xv->size;
+    void* const x_ptr = xv->mem_ptr;
     CufftEagerStreamScope stream_scope(dev_id);
+    if (!stream_scope.acquired()) return cufft_none();
 
     auto stream = cuda_compute_stream(dev_id);
     uint64 stream_tag = cuda_active_compute_stream_tag(dev_id);
@@ -566,25 +591,35 @@ PyObject* cufft_eager_rfft_1d(PyObject* x, double scale) {
     auto plan_entry = cufft_get_plan_eager(key, stream, stream_tag);
     cufftHandle plan = plan_entry->value;
 
+    // Plan cache LRU eviction calls DeviceWaitScope which releases the GIL;
+    // revalidate holder identity and eligibility before launching.
+    Var* xv_now = nullptr;
+    int dev_now = -1;
+    if (!cufft_can_eager(x, xv_now, dev_now) || xv_now != x_pin.ptr || dev_now != dev_id
+            || xv_now->dtype() != dt || xv_now->shape != x_shape
+            || xv_now->num != x_num || xv_now->size != x_size || xv_now->mem_ptr != x_ptr)
+        return cufft_none();
+
     NanoVector out_shape;
-    for (int i = 0; i < nd - 1; ++i) out_shape.push_back(xv->shape[i]);
+    for (int i = 0; i < nd - 1; ++i) out_shape.push_back(x_shape[i]);
     out_shape.push_back(keep);
     NanoString out_dt = (dt == ns_float64) ? ns_complex128 : ns_complex64;
     VarPtr out = cufft_alloc_var(out_shape, out_dt, dev_id);
 
     if (dt == ns_float32) {
-        CUFFT_CALL(cufftExecR2C(plan, (cufftReal*)xv->mem_ptr, (cufftComplex*)out->mem_ptr));
+        CUFFT_CALL(cufftExecR2C(plan, (cufftReal*)x_ptr, (cufftComplex*)out->mem_ptr));
         cufft_note_exec_done(plan_entry.get(), stream);
         if (scale != 1.0) {
             cufft_scale_inplace_f32((float*)out->mem_ptr, out->num * 2, (float)scale, stream);
         }
     } else {
-        CUFFT_CALL(cufftExecD2Z(plan, (cufftDoubleReal*)xv->mem_ptr, (cufftDoubleComplex*)out->mem_ptr));
+        CUFFT_CALL(cufftExecD2Z(plan, (cufftDoubleReal*)x_ptr, (cufftDoubleComplex*)out->mem_ptr));
         cufft_note_exec_done(plan_entry.get(), stream);
         if (scale != 1.0) {
             cufft_scale_inplace_f64((double*)out->mem_ptr, out->num * 2, scale, stream);
         }
     }
+    stream_scope.launch_guard.complete();
     return cufft_wrap(x, std::move(out));
 }
 
@@ -598,7 +633,13 @@ PyObject* cufft_eager_irfft_1d(PyObject* x, int64 length, double scale) {
     int64 keep = length / 2 + 1;
     if (length <= 0 || xv->shape[nd - 1] != keep) return cufft_none();
     int64 batch = xv->num / keep;
+    VarPtr x_pin(xv);
+    const NanoVector x_shape = xv->shape;
+    const int64 x_num = xv->num;
+    const int64 x_size = xv->size;
+    void* const x_ptr = xv->mem_ptr;
     CufftEagerStreamScope stream_scope(dev_id);
+    if (!stream_scope.acquired()) return cufft_none();
 
     auto stream = cuda_compute_stream(dev_id);
     uint64 stream_tag = cuda_active_compute_stream_tag(dev_id);
@@ -612,12 +653,35 @@ PyObject* cufft_eager_irfft_1d(PyObject* x, int64 length, double scale) {
     auto plan_entry = cufft_get_plan_eager(key, stream, stream_tag);
     cufftHandle plan = plan_entry->value;
 
+    Var* xv_now = nullptr;
+    int dev_now = -1;
+    if (!cufft_can_eager(x, xv_now, dev_now) || xv_now != x_pin.ptr || dev_now != dev_id
+            || xv_now->dtype() != dt || xv_now->shape != x_shape
+            || xv_now->num != x_num || xv_now->size != x_size || xv_now->mem_ptr != x_ptr)
+        return cufft_none();
+
     Allocator* talloc = get_allocator(Device{BackendId::Cuda, dev_id}, true);
-    Allocation scratch(talloc, xv->size);
-    checkCudaErrors(cudaMemcpyAsync(scratch.ptr, xv->mem_ptr, xv->size, cudaMemcpyDeviceToDevice, stream));
+    Allocation scratch(talloc, x_size);
+    // Out-of-place C2R/Z2D always overwrites its input buffer, so we must copy
+    // into `scratch`. By linearity of DFT, fold well-conditioned scaling into
+    // that copy pass and eliminate the post-FFT scaling pass (saving 33% HBM
+    // traffic and one kernel launch).
+    const bool fuse_prescale = (scale != 1.0) && std::isfinite(scale)
+        && (dt == ns_complex128 || (std::fabs(scale) >= 1e-6 && std::fabs(scale) <= 1e6));
+    if (fuse_prescale) {
+        if (dt == ns_complex64) {
+            cufft_copy_scale_f32((const float*)x_ptr, (float*)scratch.ptr,
+                                 x_num * 2, (float)scale, stream);
+        } else {
+            cufft_copy_scale_f64((const double*)x_ptr, (double*)scratch.ptr,
+                                 x_num * 2, scale, stream);
+        }
+    } else {
+        checkCudaErrors(cudaMemcpyAsync(scratch.ptr, x_ptr, x_size, cudaMemcpyDeviceToDevice, stream));
+    }
 
     NanoVector out_shape;
-    for (int i = 0; i < nd - 1; ++i) out_shape.push_back(xv->shape[i]);
+    for (int i = 0; i < nd - 1; ++i) out_shape.push_back(x_shape[i]);
     out_shape.push_back(length);
     NanoString out_dt = (dt == ns_complex128) ? ns_float64 : ns_float32;
     VarPtr out = cufft_alloc_var(out_shape, out_dt, dev_id);
@@ -625,16 +689,17 @@ PyObject* cufft_eager_irfft_1d(PyObject* x, int64 length, double scale) {
     if (dt == ns_complex64) {
         CUFFT_CALL(cufftExecC2R(plan, (cufftComplex*)scratch.ptr, (cufftReal*)out->mem_ptr));
         cufft_note_exec_done(plan_entry.get(), stream);
-        if (scale != 1.0) {
+        if (scale != 1.0 && !fuse_prescale) {
             cufft_scale_inplace_f32((float*)out->mem_ptr, out->num, (float)scale, stream);
         }
     } else {
         CUFFT_CALL(cufftExecZ2D(plan, (cufftDoubleComplex*)scratch.ptr, (cufftDoubleReal*)out->mem_ptr));
         cufft_note_exec_done(plan_entry.get(), stream);
-        if (scale != 1.0) {
+        if (scale != 1.0 && !fuse_prescale) {
             cufft_scale_inplace_f64((double*)out->mem_ptr, out->num, scale, stream);
         }
     }
+    stream_scope.launch_guard.complete();
     return cufft_wrap(x, std::move(out));
 }
 
@@ -648,7 +713,13 @@ PyObject* cufft_eager_c2c_1d(PyObject* x, bool inverse, double scale) {
     int64 L = xv->shape[nd - 1];
     if (L <= 0) return cufft_none();
     int64 batch = xv->num / L;
+    VarPtr x_pin(xv);
+    const NanoVector x_shape = xv->shape;
+    const int64 x_num = xv->num;
+    const int64 x_size = xv->size;
+    void* const x_ptr = xv->mem_ptr;
     CufftEagerStreamScope stream_scope(dev_id);
+    if (!stream_scope.acquired()) return cufft_none();
 
     auto stream = cuda_compute_stream(dev_id);
     uint64 stream_tag = cuda_active_compute_stream_tag(dev_id);
@@ -662,22 +733,30 @@ PyObject* cufft_eager_c2c_1d(PyObject* x, bool inverse, double scale) {
     auto plan_entry = cufft_get_plan_eager(key, stream, stream_tag);
     cufftHandle plan = plan_entry->value;
 
-    VarPtr out = cufft_alloc_var(xv->shape, dt, dev_id);
+    Var* xv_now = nullptr;
+    int dev_now = -1;
+    if (!cufft_can_eager(x, xv_now, dev_now) || xv_now != x_pin.ptr || dev_now != dev_id
+            || xv_now->dtype() != dt || xv_now->shape != x_shape
+            || xv_now->num != x_num || xv_now->size != x_size || xv_now->mem_ptr != x_ptr)
+        return cufft_none();
+
+    VarPtr out = cufft_alloc_var(x_shape, dt, dev_id);
     if (dt == ns_complex64) {
-        CUFFT_CALL(cufftExecC2C(plan, (cufftComplex*)xv->mem_ptr, (cufftComplex*)out->mem_ptr,
+        CUFFT_CALL(cufftExecC2C(plan, (cufftComplex*)x_ptr, (cufftComplex*)out->mem_ptr,
                                 inverse ? CUFFT_INVERSE : CUFFT_FORWARD));
         cufft_note_exec_done(plan_entry.get(), stream);
         if (scale != 1.0) {
             cufft_scale_inplace_f32((float*)out->mem_ptr, out->num * 2, (float)scale, stream);
         }
     } else {
-        CUFFT_CALL(cufftExecZ2Z(plan, (cufftDoubleComplex*)xv->mem_ptr, (cufftDoubleComplex*)out->mem_ptr,
+        CUFFT_CALL(cufftExecZ2Z(plan, (cufftDoubleComplex*)x_ptr, (cufftDoubleComplex*)out->mem_ptr,
                                 inverse ? CUFFT_INVERSE : CUFFT_FORWARD));
         cufft_note_exec_done(plan_entry.get(), stream);
         if (scale != 1.0) {
             cufft_scale_inplace_f64((double*)out->mem_ptr, out->num * 2, scale, stream);
         }
     }
+    stream_scope.launch_guard.complete();
     return cufft_wrap(x, std::move(out));
 }
 
@@ -692,7 +771,13 @@ PyObject* cufft_eager_fft_real_1d(PyObject* x, bool inverse, double scale) {
     if (L <= 0) return cufft_none();
     int64 keep = L / 2 + 1;
     int64 batch = xv->num / L;
+    VarPtr x_pin(xv);
+    const NanoVector x_shape = xv->shape;
+    const int64 x_num = xv->num;
+    const int64 x_size = xv->size;
+    void* const x_ptr = xv->mem_ptr;
     CufftEagerStreamScope stream_scope(dev_id);
+    if (!stream_scope.acquired()) return cufft_none();
 
     auto stream = cuda_compute_stream(dev_id);
     uint64 stream_tag = cuda_active_compute_stream_tag(dev_id);
@@ -706,24 +791,397 @@ PyObject* cufft_eager_fft_real_1d(PyObject* x, bool inverse, double scale) {
     auto plan_entry = cufft_get_plan_eager(key, stream, stream_tag);
     cufftHandle plan = plan_entry->value;
 
+    Var* xv_now = nullptr;
+    int dev_now = -1;
+    if (!cufft_can_eager(x, xv_now, dev_now) || xv_now != x_pin.ptr || dev_now != dev_id
+            || xv_now->dtype() != dt || xv_now->shape != x_shape
+            || xv_now->num != x_num || xv_now->size != x_size || xv_now->mem_ptr != x_ptr)
+        return cufft_none();
+
     Allocator* talloc = get_allocator(Device{BackendId::Cuda, dev_id}, true);
     size_t half_bytes = (size_t)batch * (size_t)keep * (dt == ns_float64 ? 16u : 8u);
     Allocation half_buf(talloc, half_bytes);
 
     NanoString out_dt = (dt == ns_float64) ? ns_complex128 : ns_complex64;
-    VarPtr out = cufft_alloc_var(xv->shape, out_dt, dev_id);
+    VarPtr out = cufft_alloc_var(x_shape, out_dt, dev_id);
     if (dt == ns_float32) {
-        CUFFT_CALL(cufftExecR2C(plan, (cufftReal*)xv->mem_ptr, (cufftComplex*)half_buf.ptr));
+        CUFFT_CALL(cufftExecR2C(plan, (cufftReal*)x_ptr, (cufftComplex*)half_buf.ptr));
         cufft_note_exec_done(plan_entry.get(), stream);
         cufft_expand_hermitian_f32((const float*)half_buf.ptr, (float*)out->mem_ptr,
                                    batch, keep, L, (float)scale, inverse ? 1 : 0, stream);
     } else {
-        CUFFT_CALL(cufftExecD2Z(plan, (cufftDoubleReal*)xv->mem_ptr, (cufftDoubleComplex*)half_buf.ptr));
+        CUFFT_CALL(cufftExecD2Z(plan, (cufftDoubleReal*)x_ptr, (cufftDoubleComplex*)half_buf.ptr));
         cufft_note_exec_done(plan_entry.get(), stream);
         cufft_expand_hermitian_f64((const double*)half_buf.ptr, (double*)out->mem_ptr,
                                    batch, keep, L, scale, inverse ? 1 : 0, stream);
     }
+    stream_scope.launch_guard.complete();
     return cufft_wrap(x, std::move(out));
+}
+
+#if PY_VERSION_HEX >= 0x03090000
+namespace {
+
+inline bool cufft_exact_int64(PyObject* obj, int64& out) {
+    if (!obj || PyBool_Check(obj) || !PyLong_CheckExact(obj)) return false;
+    int overflow = 0;
+    long long v = PyLong_AsLongLongAndOverflow(obj, &overflow);
+    if (overflow != 0 || (v == -1 && PyErr_Occurred())) {
+        PyErr_Clear();
+        return false;
+    }
+    out = static_cast<int64>(v);
+    return true;
+}
+
+inline bool cufft_has_blocking_dict_attr(PyObject* obj) {
+    PyObject** dict_ptr = _PyObject_GetDictPtr(obj);
+    if (!dict_ptr || !*dict_ptr || !PyDict_CheckExact(*dict_ptr) || PyDict_GET_SIZE(*dict_ptr) == 0)
+        return false;
+    static PyObject* k_ext_mutable = PyUnicode_InternFromString("_jittor_torch_ext_mutable");
+    PyObject* d = *dict_ptr;
+    if (PyDict_GET_SIZE(d) == 1 && PyDict_GetItem(d, k_ext_mutable) != nullptr)
+        return false;
+    static PyObject* k_wrapper_meta = PyUnicode_InternFromString("_torch_wrapper_meta");
+    static PyObject* k_is_meta = PyUnicode_InternFromString("_is_meta");
+    static PyObject* k_torch_meta = PyUnicode_InternFromString("_jittor_torch_meta");
+    static PyObject* k_torch_meta_data = PyUnicode_InternFromString("_jittor_torch_meta_data");
+    static PyObject* k_op_dispatch = PyUnicode_InternFromString("_jt_op_dispatch");
+    static PyObject* k_force_cpu = PyUnicode_InternFromString("_jittor_torch_force_cpu");
+    auto truthy = [&](PyObject* k) -> bool {
+        if (!k) return false;
+        PyObject* v = PyDict_GetItem(d, k);
+        return v != nullptr && v != Py_None && v != Py_False;
+    };
+    return truthy(k_wrapper_meta) || truthy(k_is_meta) || truthy(k_torch_meta)
+        || truthy(k_torch_meta_data) || truthy(k_op_dispatch) || truthy(k_force_cpu);
+}
+
+inline bool cufft_type_hooks_clean(PyObject* type_obj, PyObject* orig_tf) {
+    if (!type_obj || type_obj == Py_None || !PyType_Check(type_obj)) return false;
+    auto* tp = reinterpret_cast<PyTypeObject*>(type_obj);
+    PyObject* td = tp->tp_dict;
+    if (!td || !PyDict_CheckExact(td)) return false;
+    static PyObject* k_tf = PyUnicode_InternFromString("__torch_function__");
+    static PyObject* k_td = PyUnicode_InternFromString("__torch_dispatch__");
+    PyObject* cur_tf = PyDict_GetItem(td, k_tf);
+    if (orig_tf == Py_None) {
+        if (cur_tf != nullptr && cur_tf != Py_None) return false;
+    } else if (cur_tf != orig_tf) {
+        return false;
+    }
+    PyObject* cur_td = PyDict_GetItem(td, k_td);
+    if (cur_td != nullptr && cur_td != Py_None) return false;
+    return true;
+}
+
+inline bool cufft_dispatch_hooks_clean(PyObject* md, PyObject* fft_md) {
+    static PyObject* k_try = PyUnicode_InternFromString("try_dispatch");
+    static PyObject* k_try_owner = PyUnicode_InternFromString("_NATIVE_TRY_DISPATCH_OWNER");
+    static PyObject* k_sel = PyUnicode_InternFromString("select_kernel");
+    static PyObject* k_sel_owner = PyUnicode_InternFromString("_NATIVE_SELECT_OWNER");
+    static PyObject* k_dc = PyUnicode_InternFromString("dispatch_context");
+    static PyObject* k_dc_owner = PyUnicode_InternFromString("_NATIVE_DISPATCH_CONTEXT");
+    static PyObject* k_bof = PyUnicode_InternFromString("_backend_of");
+    static PyObject* k_ns = PyUnicode_InternFromString("_NATIVE_SELECT");
+    static PyObject* k_nsfn = PyUnicode_InternFromString("_NATIVE_SELECT_FN");
+    PyObject* try_fn = PyDict_GetItem(md, k_try);
+    PyObject* try_owner = PyDict_GetItem(md, k_try_owner);
+    if (!try_fn || try_fn != try_owner) return false;
+    PyObject* sel_fn = PyDict_GetItem(md, k_sel);
+    PyObject* sel_owner = PyDict_GetItem(md, k_sel_owner);
+    if (!sel_fn || sel_fn != sel_owner) return false;
+    PyObject* dc_fn = PyDict_GetItem(md, k_dc);
+    PyObject* dc_owner = PyDict_GetItem(md, k_dc_owner);
+    if (!dc_fn || dc_fn != dc_owner) return false;
+    PyObject* canon_bof = PyDict_GetItem(md, k_bof);
+    PyObject** dc_dp = _PyObject_GetDictPtr(dc_owner);
+    if (!canon_bof || !dc_dp || !*dc_dp || PyDict_GetItem(*dc_dp, k_bof) != canon_bof)
+        return false;
+    PyObject* ns = PyDict_GetItem(md, k_ns);
+    PyObject* nsfn = PyDict_GetItem(md, k_nsfn);
+    if (ns == Py_False || (ns && ns != Py_None && ns != nsfn)) return false;
+    if (!fft_md) return false;
+    if (PyDict_GetItem(fft_md, k_try) != try_owner) return false;
+    if (PyDict_GetItem(fft_md, k_dc) != dc_owner) return false;
+    return true;
+}
+
+inline bool cufft_dispatch_clear(PyObject* dispatch_mod, PyObject* fft_mod,
+                                 PyObject* op_name, PyObject* cache_list, bool& reentered) {
+    reentered = false;
+    static PyObject* k_gen = PyUnicode_InternFromString("generation");
+    static PyObject* k_cands = PyUnicode_InternFromString("_candidates");
+    static PyObject* k_cuda = PyUnicode_InternFromString("cuda");
+    PyObject* md = PyModule_GetDict(dispatch_mod);
+    PyObject* fft_md = PyModule_GetDict(fft_mod);
+    if (!md || !fft_md || !cufft_dispatch_hooks_clean(md, fft_md)) return false;
+    PyObject* gen_obj = PyDict_GetItem(md, k_gen);
+    if (!gen_obj || !PyLong_CheckExact(gen_obj)) return false;
+    int overflow = 0;
+    long long gen = PyLong_AsLongLongAndOverflow(gen_obj, &overflow);
+    if (overflow != 0 || (gen == -1 && PyErr_Occurred())) { PyErr_Clear(); return false; }
+    PyObject* cached_gen = PyList_GET_ITEM(cache_list, 0);
+    if (cached_gen && PyLong_CheckExact(cached_gen)) {
+        int cov = 0;
+        long long cg = PyLong_AsLongLongAndOverflow(cached_gen, &cov);
+        if (cov == 0 && !(cg == -1 && PyErr_Occurred()) && cg == gen) {
+            return PyList_GET_ITEM(cache_list, 1) == Py_True;
+        }
+        PyErr_Clear();
+    }
+    Py_INCREF(gen_obj);
+    PyObjHolder gen_hold(gen_obj);
+    PyObject* cands_fn = PyDict_GetItem(md, k_cands);
+    if (!cands_fn) return false;
+    reentered = true;
+    PyObject* call_args[2] = {op_name, k_cuda};
+    PyObject* cands_raw = PyObject_Vectorcall(cands_fn, call_args, 2, nullptr);
+    if (!cands_raw) {
+        PyErr_Clear();
+        return false;
+    }
+    PyObjHolder cands(cands_raw);
+    Py_ssize_t len = PySequence_Size(cands.obj);
+    if (len < 0) {
+        PyErr_Clear();
+        return false;
+    }
+    // Revalidate all dispatch hooks and live generation after reentrant Python call.
+    if (!cufft_dispatch_hooks_clean(md, fft_md)) return false;
+    PyObject* gen_after_obj = PyDict_GetItem(md, k_gen);
+    if (!gen_after_obj || !PyLong_CheckExact(gen_after_obj)) return false;
+    int ov2 = 0;
+    long long gen_after = PyLong_AsLongLongAndOverflow(gen_after_obj, &ov2);
+    if (ov2 != 0 || (gen_after == -1 && PyErr_Occurred()) || gen_after != gen) {
+        PyErr_Clear();
+        return false;
+    }
+    PyObject* ok_obj = (len == 0) ? Py_True : Py_False;
+    Py_INCREF(gen_hold.obj);
+    Py_INCREF(ok_obj);
+    PyList_SetItem(cache_list, 0, gen_hold.obj);
+    PyList_SetItem(cache_list, 1, ok_obj);
+    return len == 0;
+}
+
+PyObject* fast_fft_1d_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
+    Py_INCREF(state);
+    PyObjHolder state_hold(state);
+    PyObject* fallback = PyTuple_GET_ITEM(state, 0);
+    const bool is_irfft = (PyTuple_GET_ITEM(state, 1) == Py_True);
+    if (n >= 1 && n <= 4 && !keep_graph && !save_mem && !profiler_enable
+            && !graph_capture_active() && !state_capture_active() && !step_trace_active()
+            && async_exec_inflight.load(std::memory_order_acquire) == 0
+            && accelerator_backend_id() == BackendId::Cuda) {
+        static PyObject* kw_n = PyUnicode_InternFromString("n");
+        static PyObject* kw_dim = PyUnicode_InternFromString("dim");
+        static PyObject* kw_norm = PyUnicode_InternFromString("norm");
+        static PyObject* k_nat_ops = PyUnicode_InternFromString("native_torch_operations");
+
+        PyObject* x = args[0];
+        PyObject* n_obj = (n >= 2) ? args[1] : Py_None;
+        PyObject* dim_obj = (n >= 3) ? args[2] : nullptr;
+        PyObject* norm_obj = (n >= 4) ? args[3] : Py_None;
+        bool has_n = (n >= 2), has_dim = (n >= 3), has_norm = (n >= 4);
+        bool args_ok = true;
+        if (keywords && PyTuple_CheckExact(keywords)) {
+            const Py_ssize_t nkw = PyTuple_GET_SIZE(keywords);
+            for (Py_ssize_t i = 0; i < nkw; ++i) {
+                PyObject* k = PyTuple_GET_ITEM(keywords, i);
+                PyObject* v = args[n + i];
+                if (k == kw_n || (PyUnicode_CheckExact(k) && PyUnicode_CompareWithASCIIString(k, "n") == 0)) {
+                    if (has_n) { args_ok = false; break; }
+                    n_obj = v; has_n = true;
+                } else if (k == kw_dim || (PyUnicode_CheckExact(k) && PyUnicode_CompareWithASCIIString(k, "dim") == 0)) {
+                    if (has_dim) { args_ok = false; break; }
+                    dim_obj = v; has_dim = true;
+                } else if (k == kw_norm || (PyUnicode_CheckExact(k) && PyUnicode_CompareWithASCIIString(k, "norm") == 0)) {
+                    if (has_norm) { args_ok = false; break; }
+                    norm_obj = v; has_norm = true;
+                } else {
+                    args_ok = false;
+                    break;
+                }
+            }
+        }
+        if (args_ok) {
+            PyObject* tensor_type = PyTuple_GET_ITEM(state, 2);
+            PyObject* param_type = PyTuple_GET_ITEM(state, 3);
+            PyObject* ctx_state = PyTuple_GET_ITEM(state, 4);
+            PyObject* orig_impl = PyTuple_GET_ITEM(state, 5);
+            PyObject* dispatch_mod = PyTuple_GET_ITEM(state, 6);
+            PyObject* fft_mod = PyTuple_GET_ITEM(state, 7);
+            PyObject* orig_tensor_tf = PyTuple_GET_ITEM(state, 8);
+            PyObject* orig_param_tf = PyTuple_GET_ITEM(state, 9);
+            PyObject* op_name = PyTuple_GET_ITEM(state, 10);
+            PyObject* cache_list = PyTuple_GET_ITEM(state, 11);
+
+            PyObject* xt = reinterpret_cast<PyObject*>(Py_TYPE(x));
+            const bool type_ok = (xt == tensor_type) || (param_type != Py_None && xt == param_type);
+            if (type_ok && GET_INITED_FLAG(VarHolder, 1, x)
+                    && cufft_type_hooks_clean(tensor_type, orig_tensor_tf)
+                    && (param_type == Py_None || cufft_type_hooks_clean(param_type, orig_param_tf))
+                    && !cufft_has_blocking_dict_attr(x)) {
+                PyObject* nat_ops = PyDict_CheckExact(ctx_state)
+                    ? PyDict_GetItem(ctx_state, k_nat_ops) : nullptr;
+                PyObject* cur_impl = nullptr;
+                PyObjHolder cur_impl_owned;
+                if (nat_ops) {
+                    if (PyDict_CheckExact(nat_ops)) {
+                        cur_impl = PyDict_GetItem(nat_ops, op_name);
+                    } else {
+                        cur_impl_owned.obj = PyObject_GetItem(nat_ops, op_name);
+                        if (!cur_impl_owned.obj) PyErr_Clear();
+                        cur_impl = cur_impl_owned.obj;
+                    }
+                }
+                bool reentered = false;
+                if (cur_impl == orig_impl && cufft_dispatch_clear(dispatch_mod, fft_mod, op_name, cache_list, reentered)) {
+                    bool still_ok = true;
+                    if (reentered) {
+                        PyObject* nat_ops2 = PyDict_CheckExact(ctx_state)
+                            ? PyDict_GetItem(ctx_state, k_nat_ops) : nullptr;
+                        PyObject* cur_impl2 = nullptr;
+                        PyObjHolder cur_impl2_owned;
+                        if (nat_ops2) {
+                            if (PyDict_CheckExact(nat_ops2)) {
+                                cur_impl2 = PyDict_GetItem(nat_ops2, op_name);
+                            } else {
+                                cur_impl2_owned.obj = PyObject_GetItem(nat_ops2, op_name);
+                                if (!cur_impl2_owned.obj) PyErr_Clear();
+                                cur_impl2 = cur_impl2_owned.obj;
+                            }
+                        }
+                        still_ok = (cur_impl2 == orig_impl)
+                            && cufft_type_hooks_clean(tensor_type, orig_tensor_tf)
+                            && (param_type == Py_None || cufft_type_hooks_clean(param_type, orig_param_tf))
+                            && !cufft_has_blocking_dict_attr(x);
+                    }
+                    auto* vh = still_ok ? GET_RAW_PTR(VarHolder, x) : nullptr;
+                    if (vh) {
+                    Var* xv = vh->var;
+                    if (xv && !xv->is_meta && xv->shape.size() > 0 && xv->num > 0) {
+                        const int nd = static_cast<int>(xv->shape.size());
+                        int64 dim_val = -1;
+                        bool dim_ok = true;
+                        if (dim_obj != nullptr) {
+                            dim_ok = cufft_exact_int64(dim_obj, dim_val)
+                                && (dim_val == -1 || dim_val == nd - 1);
+                        }
+                        int64 req_n = -1;
+                        bool n_ok = true;
+                        if (n_obj != Py_None) {
+                            n_ok = cufft_exact_int64(n_obj, req_n) && req_n >= 1;
+                        }
+                        int norm_mode = 0; // 0=backward, 1=forward, 2=ortho
+                        bool norm_ok = true;
+                        if (norm_obj != Py_None) {
+                            if (!PyUnicode_CheckExact(norm_obj)) {
+                                norm_ok = false;
+                            } else if (PyUnicode_CompareWithASCIIString(norm_obj, "backward") == 0) {
+                                norm_mode = 0;
+                            } else if (PyUnicode_CompareWithASCIIString(norm_obj, "forward") == 0) {
+                                norm_mode = 1;
+                            } else if (PyUnicode_CompareWithASCIIString(norm_obj, "ortho") == 0) {
+                                norm_mode = 2;
+                            } else {
+                                norm_ok = false;
+                            }
+                        }
+                        if (dim_ok && n_ok && norm_ok) {
+                            const int64 last = xv->shape[nd - 1];
+                            int64 length = 0;
+                            bool len_ok = false;
+                            if (!is_irfft) {
+                                length = (req_n < 0) ? last : req_n;
+                                len_ok = (length == last && length > 0);
+                            } else {
+                                length = (req_n < 0) ? (2 * (last - 1)) : req_n;
+                                len_ok = (length >= 1 && last == (length / 2 + 1));
+                            }
+                            if (len_ok) {
+                                double scale = 1.0;
+                                if (norm_mode == 2) {
+                                    scale = 1.0 / std::sqrt(static_cast<double>(length));
+                                } else if (norm_mode == 1) {
+                                    scale = is_irfft ? 1.0 : (1.0 / static_cast<double>(length));
+                                } else {
+                                    scale = is_irfft ? (1.0 / static_cast<double>(length)) : 1.0;
+                                }
+                                PyObject* res = is_irfft
+                                    ? cufft_eager_irfft_1d(x, length, scale)
+                                    : cufft_eager_rfft_1d(x, scale);
+                                if (!res) return nullptr;
+                                if (res != Py_None) return res;
+                                Py_DECREF(res);
+                            }
+                        }
+                    }
+                    }
+                }
+            }
+        }
+    }
+    if (fallback == Py_None) return cufft_none();
+    return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), keywords);
+}
+
+PyObject* make_fast_fft_1d(bool is_irfft, PyObject* fallback, PyObject* tensor_type,
+                           PyObject* param_type, PyObject* ctx_state, PyObject* orig_impl,
+                           PyObject* dispatch_mod, PyObject* fft_mod,
+                           PyObject* orig_tensor_tf, PyObject* orig_param_tf) {
+    static PyMethodDef rfft_def = {
+        "rfft", reinterpret_cast<PyCFunction>(fast_fft_1d_call),
+        METH_FASTCALL | METH_KEYWORDS, nullptr};
+    static PyMethodDef irfft_def = {
+        "irfft", reinterpret_cast<PyCFunction>(fast_fft_1d_call),
+        METH_FASTCALL | METH_KEYWORDS, nullptr};
+    PyObjHolder op_name(PyUnicode_InternFromString(is_irfft ? "fft.irfft" : "fft.rfft"));
+    PyObjHolder cache_list(PyList_New(2));
+    if (!op_name.obj || !cache_list.obj) return nullptr;
+    PyObject* neg1 = PyLong_FromLong(-1);
+    if (!neg1) return nullptr;
+    Py_INCREF(Py_False);
+    PyList_SET_ITEM(cache_list.obj, 0, neg1);
+    PyList_SET_ITEM(cache_list.obj, 1, Py_False);
+    PyObject* flag_obj = is_irfft ? Py_True : Py_False;
+    PyObjHolder state(PyTuple_Pack(
+        12, fallback, flag_obj, tensor_type, param_type, ctx_state, orig_impl,
+        dispatch_mod, fft_mod, orig_tensor_tf, orig_param_tf, op_name.obj, cache_list.obj));
+    if (!state.obj) return nullptr;
+    return PyCFunction_NewEx(is_irfft ? &irfft_def : &rfft_def, state.obj, nullptr);
+}
+
+} // namespace
+#endif
+
+PyObject* make_fast_rfft(PyObject* fallback, PyObject* tensor_type, PyObject* param_type,
+                         PyObject* ctx_state, PyObject* orig_impl, PyObject* dispatch_mod,
+                         PyObject* fft_mod, PyObject* orig_tensor_tf, PyObject* orig_param_tf) {
+#if PY_VERSION_HEX >= 0x03090000
+    return make_fast_fft_1d(false, fallback, tensor_type, param_type, ctx_state,
+                            orig_impl, dispatch_mod, fft_mod, orig_tensor_tf, orig_param_tf);
+#else
+    (void)tensor_type; (void)param_type; (void)ctx_state; (void)orig_impl;
+    (void)dispatch_mod; (void)fft_mod; (void)orig_tensor_tf; (void)orig_param_tf;
+    Py_INCREF(fallback);
+    return fallback;
+#endif
+}
+
+PyObject* make_fast_irfft(PyObject* fallback, PyObject* tensor_type, PyObject* param_type,
+                          PyObject* ctx_state, PyObject* orig_impl, PyObject* dispatch_mod,
+                          PyObject* fft_mod, PyObject* orig_tensor_tf, PyObject* orig_param_tf) {
+#if PY_VERSION_HEX >= 0x03090000
+    return make_fast_fft_1d(true, fallback, tensor_type, param_type, ctx_state,
+                            orig_impl, dispatch_mod, fft_mod, orig_tensor_tf, orig_param_tf);
+#else
+    (void)tensor_type; (void)param_type; (void)ctx_state; (void)orig_impl;
+    (void)dispatch_mod; (void)fft_mod; (void)orig_tensor_tf; (void)orig_param_tf;
+    Py_INCREF(fallback);
+    return fallback;
+#endif
 }
 
 } // jittor

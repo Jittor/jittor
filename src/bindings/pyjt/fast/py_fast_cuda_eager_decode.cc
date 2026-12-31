@@ -1,4 +1,5 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
+#include "bindings/pyjt/py_module_call.h"
 #include "core/var_slices.h"
 #include "mem/allocator/foreign_allocator.h"
 #include "ops/binary_op.h"
@@ -125,8 +126,15 @@ PyObject* cuda_eager_unary(PyObject* x, int op_id, double p0, double p1, int fla
     Var* xv = nullptr;
     int dev_id = -1;
     if (!can_eager_cuda_var(x, xv, dev_id)) return none();
-    if (xv->num > kMaxEagerElementwiseNumel) return none();
     const FastUnaryOp effective_op = static_cast<FastUnaryOp>(op_id);
+    const NanoString pre_dt = xv->dtype();
+    const bool allow_large_gelu =
+        (effective_op == FastUnaryOp::Gelu || effective_op == FastUnaryOp::GeluTanh)
+        && (pre_dt == ns_float16 || pre_dt == ns_bfloat16)
+        && accelerator_backend_id() == BackendId::Cuda
+        && runtime_flag_no_grad()
+        && runtime_flag_cuda_kernel_math() == "strict";
+    if (!allow_large_gelu && xv->num > kMaxEagerElementwiseNumel) return none();
     bool queried = false;
     if (effective_op == FastUnaryOp::Relu) {
         if (!relu_cuda_override_clear(queried)) return none();
@@ -139,7 +147,7 @@ PyObject* cuda_eager_unary(PyObject* x, int op_id, double p0, double p1, int fla
         // Revalidate after potentially reentrant Python candidate lookup
         // in case the input holder was rebound, mutated, or moved off CUDA.
         if (!can_eager_cuda_var(x, xv, dev_id)) return none();
-        if (xv->num > kMaxEagerElementwiseNumel) return none();
+        if (!allow_large_gelu && xv->num > kMaxEagerElementwiseNumel) return none();
     }
     const NanoString dt = xv->dtype();
     if (dt == ns_float32) {
@@ -154,6 +162,36 @@ PyObject* cuda_eager_unary(PyObject* x, int op_id, double p0, double p1, int fla
     }
     if ((dt == ns_float16 || dt == ns_bfloat16)
             && eager_16f_autocast_clear()) {
+        if (allow_large_gelu && xv->num >= (int64(1) << 20)) {
+            // Non-blocking executor acquisition (matching py_fast_nvrtc_cublas.cc):
+            // never releases the GIL on cross-thread contention, declining cleanly
+            // to standard fallback if another thread holds executor entry.
+            PrimaryCtxVerifiedScope primary_ctx_scope(dev_id);
+            TryExecutorEntryScope try_entry;
+            std::unique_ptr<ExecutorEntryScope> slow_entry;
+            ScopedDeviceSwitchGuard device_guard;
+            DirectLaunchScope launch_guard;
+            LaunchErrorScope error_scope({BackendId::Cuda, dev_id});
+            if (try_entry.owns && dev_id == current_device()
+                    && backend_compute_stream_owned_here()) {
+                launch_guard.begin_compute({BackendId::Cuda, dev_id}, false);
+            } else {
+                if (!try_entry.owns) {
+                    slow_entry.reset(new ExecutorEntryScope(ExecutorEntryScope::NonBlocking{}));
+                    if (!slow_entry->entered) return none();
+                }
+                device_guard.switch_to(dev_id, current_device());
+                launch_guard.begin_compute({BackendId::Cuda, dev_id}, true);
+            }
+            VarPtr out = alloc_cuda_var(xv->shape, dt, dev_id, xv->shape.size() == 0);
+            cuda_fast_unary_16f(
+                effective_op,
+                xv->mem_ptr, out->mem_ptr,
+                xv->num, static_cast<float>(p0), static_cast<float>(p1), flags,
+                dt == ns_bfloat16 ? 1 : 0);
+            launch_guard.complete();
+            return wrap_like(x, new VarHolder(std::move(out)));
+        }
         EagerCudaLaunchScope launch(dev_id);
         VarPtr out = alloc_cuda_var(xv->shape, dt, dev_id, xv->shape.size() == 0);
         cuda_fast_unary_16f(
@@ -1429,6 +1467,254 @@ PyObject* make_fast_empty(PyObject* fallback, PyObject* tensor_type,
 #else
     (void)tensor_type; (void)factories_dict; (void)orig_fresh_empty;
     (void)dtype_cache; (void)default_impl; (void)ctx_state; (void)get_default_dtype;
+    Py_INCREF(fallback);
+    return fallback;
+#endif
+}
+
+#if PY_VERSION_HEX >= 0x03090000
+static PyObject* zeros_like_name_key = nullptr;
+static PyObject* zeros_like_var_key = nullptr;
+static PyObject* zeros_like_is_meta = nullptr;
+static PyObject* zeros_like_torch_meta = nullptr;
+static PyObject* zeros_like_torch_meta_data = nullptr;
+
+inline void init_zeros_like_interns() {
+    init_empty_interns();
+    if (!zeros_like_name_key) {
+        zeros_like_name_key = PyUnicode_InternFromString("zeros_like");
+        zeros_like_var_key = PyUnicode_InternFromString("Var");
+        zeros_like_is_meta = PyUnicode_InternFromString("_is_meta");
+        zeros_like_torch_meta = PyUnicode_InternFromString("_jittor_torch_meta");
+        zeros_like_torch_meta_data = PyUnicode_InternFromString("_jittor_torch_meta_data");
+    }
+}
+
+static PyObject* eager_zeros_like_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
+    PyObject* fallback = PyTuple_GET_ITEM(state, 0);
+#if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)
+    if (n == 1 && !keywords) {
+        const BackendId accel_backend = accelerator_backend_id();
+        if (!keep_graph && !graph_capture_active() && !state_capture_active()
+                && async_exec_inflight.load(std::memory_order_acquire) == 0
+                && runtime_use_cuda()
+                && is_fast_eager_accel_backend(accel_backend)) {
+            PyObject* x = args[0];
+            PyObject* tensor_type = PyTuple_GET_ITEM(state, 1);
+            PyObject* ns_dict = PyTuple_GET_ITEM(state, 2);
+            PyObject* default_impl = PyTuple_GET_ITEM(state, 3);
+            PyObject* ctx_state = PyTuple_GET_ITEM(state, 4);
+            PyObject* expected_func = PyTuple_GET_ITEM(state, 5);
+            PyObject* expected_args = PyTuple_GET_ITEM(state, 6);
+            if (reinterpret_cast<PyObject*>(Py_TYPE(x)) == tensor_type
+                    && GET_INITED_FLAG(VarHolder, 1, x)
+                    && PyDict_CheckExact(ns_dict)
+                    && PyDict_GetItem(ns_dict, zeros_like_var_key) == tensor_type) {
+                bool meta_blocked = false;
+                PyObject** dict_ptr = _PyObject_GetDictPtr(x);
+                if (dict_ptr && *dict_ptr && PyDict_CheckExact(*dict_ptr) && PyDict_GET_SIZE(*dict_ptr) > 0) {
+                    PyObject* d = *dict_ptr;
+                    auto truthy = [&](PyObject* k) -> bool {
+                        PyObject* v = PyDict_GetItem(d, k);
+                        return v != nullptr && v != Py_None && v != Py_False;
+                    };
+                    meta_blocked = truthy(zeros_like_is_meta) || truthy(zeros_like_torch_meta)
+                        || truthy(zeros_like_torch_meta_data);
+                }
+                if (!meta_blocked && !has_blocking_torch_wrapper_state(x)) {
+                    auto* vh = GET_RAW_PTR(VarHolder, x);
+                    Var* xv = vh->var;
+                    auto has_canonical_contiguous_strides = [](const Var* v) -> bool {
+                        if (!v->is_contiguous()) return false;
+                        if (v->storage_strides.size() == 0) return true;
+                        const size_t nd = v->shape.size();
+                        if (v->storage_strides.size() != nd) return false;
+                        int64 expected = 1;
+                        for (size_t i = nd; i-- > 0;) {
+                            if (v->storage_strides[i] != expected) return false;
+                            expected *= v->shape[i];
+                        }
+                        return true;
+                    };
+                    if (xv && !xv->is_meta && xv->num > 0
+                            && has_canonical_contiguous_strides(xv)
+                            && xv->placement.explicit_backend
+                            && xv->placement.device.backend == accel_backend) {
+                        int dev_id = xv->device_id;
+                        if (dev_id < 0) dev_id = xv->placement.device.index;
+                        if (dev_id >= 0 && dev_id < 64) {
+                            const NanoString dtype = xv->dtype();
+                            const bool dt_ok = (dtype == ns_float32 || dtype == ns_float16
+                                || dtype == ns_bfloat16 || dtype == ns_float64
+                                || dtype == ns_int64 || dtype == ns_int32
+                                || dtype == ns_int16 || dtype == ns_int8
+                                || dtype == ns_uint8 || dtype == ns_bool);
+                            if (dt_ok) {
+                                PyObject* fimpls = PyDict_CheckExact(ctx_state)
+                                    ? PyDict_GetItem(ctx_state, empty_fimpls_key) : nullptr;
+                                PyObject* cur_impl = nullptr;
+                                PyObjHolder cur_owned;
+                                if (fimpls) {
+                                    if (PyDict_CheckExact(fimpls)) {
+                                        cur_impl = PyDict_GetItem(fimpls, zeros_like_name_key);
+                                    } else {
+                                        cur_owned.obj = PyObject_GetItem(fimpls, zeros_like_name_key);
+                                        if (!cur_owned.obj) PyErr_Clear();
+                                        cur_impl = cur_owned.obj;
+                                    }
+                                }
+                                bool delegate_ok = (cur_impl == default_impl);
+                                if (delegate_ok && expected_func != Py_None && expected_args != Py_None) {
+                                    static PyObject* k_func = PyUnicode_InternFromString("func");
+                                    static PyObject* k_args = PyUnicode_InternFromString("args");
+                                    static PyObject* k_kw = PyUnicode_InternFromString("keywords");
+                                    PyObjHolder cf(PyObject_GetAttr(cur_impl, k_func));
+                                    PyObjHolder ca(PyObject_GetAttr(cur_impl, k_args));
+                                    PyObjHolder ck(PyObject_GetAttr(cur_impl, k_kw));
+                                    if (!cf.obj || !ca.obj || !ck.obj) {
+                                        PyErr_Clear();
+                                        delegate_ok = false;
+                                    } else if (cf.obj != expected_func) {
+                                        delegate_ok = false;
+                                    } else if (ca.obj != expected_args) {
+                                        if (!PyTuple_CheckExact(ca.obj)
+                                                || PyTuple_GET_SIZE(ca.obj) != PyTuple_GET_SIZE(expected_args)) {
+                                            delegate_ok = false;
+                                        } else {
+                                            for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(expected_args); ++i) {
+                                                if (PyTuple_GET_ITEM(ca.obj, i) != PyTuple_GET_ITEM(expected_args, i)) {
+                                                    delegate_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (delegate_ok && ck.obj != Py_None
+                                            && !(PyDict_CheckExact(ck.obj) && PyDict_GET_SIZE(ck.obj) == 0)) {
+                                        delegate_ok = false;
+                                    }
+                                }
+                                if (delegate_ok) {
+                                    try {
+                                        auto* type = reinterpret_cast<PyTypeObject*>(tensor_type);
+                                        // Re-read holder var and copy shape by value after delegate checks;
+                                        // acquire executor ownership non-blockingly so the GIL is never dropped.
+                                        Var* xv_now = vh->var;
+                                        int dev_now = (xv_now && xv_now->device_id >= 0)
+                                            ? xv_now->device_id
+                                            : (xv_now ? xv_now->placement.device.index : -1);
+                                        if (xv_now && !xv_now->is_meta && xv_now->num > 0
+                                                && has_canonical_contiguous_strides(xv_now)
+                                                && xv_now->placement.explicit_backend
+                                                && xv_now->placement.device.backend == accel_backend
+                                                && xv_now->dtype() == dtype
+                                                && dev_now == dev_id) {
+                                            const NanoVector shape = xv_now->shape;
+                                            const bool is_scalar = (shape.size() == 0);
+                                            VarPtr out;
+                                            bool launched = false;
+                                            {
+                                                struct TryZerosLikeScope {
+                                                    PrimaryCtxVerifiedScope primary_ctx_scope;
+                                                    TryExecutorEntryScope try_entry;
+                                                    std::unique_ptr<ExecutorEntryScope> slow_entry;
+                                                    ScopedDeviceSwitchGuard device_guard;
+                                                    DirectLaunchScope launch_guard;
+                                                    LaunchErrorScope error_scope;
+                                                    bool acquired = false;
+                                                    explicit TryZerosLikeScope(int d, BackendId b)
+                                                        : primary_ctx_scope(
+#if defined(IS_CUDA) && !defined(IS_COREX)
+                                                              (b == BackendId::Cuda) ? d : -1
+#else
+                                                              -1
+#endif
+                                                          ),
+                                                          error_scope({b, d}) {
+                                                        if (!PREDICT_BRANCH_NOT_TAKEN(!(try_entry.owns && d == current_device()
+                                                                && backend_compute_stream_owned_here()))) {
+                                                            launch_guard.begin_compute({b, d}, false);
+                                                            acquired = true;
+                                                            return;
+                                                        }
+                                                        if (!try_entry.owns) {
+                                                            slow_entry.reset(new ExecutorEntryScope(ExecutorEntryScope::NonBlocking{}));
+                                                            if (!slow_entry->entered) {
+                                                                slow_entry.reset();
+                                                                return;
+                                                            }
+                                                        }
+                                                        device_guard.switch_to(d, current_device());
+                                                        launch_guard.begin_compute({b, d}, true);
+                                                        acquired = true;
+                                                    }
+                                                };
+                                                TryZerosLikeScope scope(dev_id, accel_backend);
+                                                if (scope.acquired) {
+                                                    out = alloc_cuda_var(shape, dtype, dev_id, is_scalar);
+                                                    StepTraceDirectOpScope trace("cuda_fast_zeros", dev_id, out->size);
+#if defined(IS_CUDA) && !defined(IS_COREX)
+                                                    if (accel_backend == BackendId::Cuda) {
+                                                        cuda_fill_bytes(out->mem_ptr, Device{BackendId::Cuda, dev_id}, 0, out->size);
+                                                        scope.launch_guard.complete();
+                                                        launched = true;
+                                                    }
+#endif
+#ifdef IS_ACL
+                                                    if (accel_backend == BackendId::Acl) {
+                                                        if (acl_eager_memset_zero(out->mem_ptr, static_cast<size_t>(out->size), dev_id)) {
+                                                            scope.launch_guard.complete();
+                                                            launched = true;
+                                                        }
+                                                    }
+#endif
+                                                }
+                                            }
+                                            if (launched) {
+                                                PyObjHolder result(make_py_var_typed(type, std::move(out), false));
+                                                if (!result.obj) return nullptr;
+                                                static PyObject* k_ext_mutable = PyUnicode_InternFromString("_jittor_torch_ext_mutable");
+                                                if (PyObject_SetAttr(result.obj, k_ext_mutable, Py_True) < 0) return nullptr;
+                                                return result.release();
+                                            }
+                                        }
+                                    } catch (const std::exception& error) {
+                                        if (!PyErr_Occurred())
+                                            PyErr_SetString(python_error_class(error), error.what());
+                                        return nullptr;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void)state;
+#endif
+    return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), keywords);
+}
+#endif
+
+PyObject* make_fast_zeros_like(PyObject* fallback, PyObject* tensor_type,
+    PyObject* namespace_dict, PyObject* default_impl, PyObject* ctx_state) {
+#if PY_VERSION_HEX >= 0x03090000
+    init_zeros_like_interns();
+    static PyMethodDef zeros_like_method = {
+        "zeros_like", reinterpret_cast<PyCFunction>(eager_zeros_like_call),
+        METH_FASTCALL | METH_KEYWORDS, nullptr};
+    PyObjHolder expected_func, expected_args;
+    snapshot_partial_metadata(default_impl, expected_func, expected_args);
+    PyObjHolder state(PyTuple_Pack(7, fallback, tensor_type, namespace_dict,
+        default_impl, ctx_state, expected_func.obj, expected_args.obj));
+    if (!state.obj) return nullptr;
+    PyObjHolder owner(PyObject_GetAttrString(fallback, "__module__"));
+    if (!owner.obj) PyErr_Clear();
+    return PyCFunction_NewEx(&zeros_like_method, state.obj, owner.obj);
+#else
+    (void)tensor_type; (void)namespace_dict; (void)default_impl; (void)ctx_state;
     Py_INCREF(fallback);
     return fallback;
 #endif
@@ -6378,6 +6664,7 @@ PyObject* nop_cublas_bmm = nullptr;
 PyObject* nop_native_ops = nullptr;
 PyObject* nop_kind_key = nullptr;
 PyObject* nop_opkey_key = nullptr;
+PyObject* nop_fft_fast_key = nullptr;
 PyObject* nop_kw_dim = nullptr;
 PyObject* nop_kw_chunks = nullptr;
 PyObject* nop_kw_split_size = nullptr;
@@ -6843,6 +7130,21 @@ PyObject* fast_native_op_call(PyObject* self, PyObject* const* args,
                     && accelerator_backend_id() == BackendId::Cuda) {
                 res = fast_torch_gather_cuda(args[0], args[1], args[2]);
                 if (PyErr_Occurred()) return nullptr;
+            } else if ((kind == 13 || kind == 14) && n >= 1
+                    && PyThreadState_GetID(PyThreadState_Get()) == nop_thread_id
+                    && nop_autocast_order && PyList_GET_SIZE(nop_autocast_order) == 0
+                    && accelerator_backend_id() == BackendId::Cuda) {
+                PyObject* fft_fn = nop_fft_fast_key ? PyDict_GetItem(dict, nop_fft_fast_key) : nullptr;
+                if (fft_fn && fft_fn != Py_None) {
+                    Py_INCREF(fft_fn);
+                    PyObjHolder fft_fn_hold(fft_fn);
+                    res = PyObject_Vectorcall(fft_fn_hold.obj, args, static_cast<size_t>(n), kwnames);
+                    if (!res) return nullptr;
+                    if (res == Py_None) {
+                        Py_DECREF(res);
+                        res = nullptr;
+                    }
+                }
 #endif
             } else if (kind >= 100 && kind < 200 && !kwnames && n == 1
                     && !amp_reg && PyThreadState_GetID(PyThreadState_Get()) == nop_thread_id
@@ -7407,12 +7709,16 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                             const int op_id = is_tanh ? static_cast<int>(FastUnaryOp::GeluTanh)
                                                       : static_cast<int>(FastUnaryOp::Gelu);
                             // Precompiled zero-JIT CUDA FastUnaryExtOp (exact FP32-opmath fwd & bwd!)
-                            // Under no_grad, defer pending tensors (e.g. Linear -> GELU fusion
-                            // via nn.gelu.inference) and large >=1M-elem half tensors (which may
-                            // fuse with subsequent multiply via nn.gelu_and_mul.inference) to Python.
+                            // Under no_grad, defer pending tensors (Linear -> GELU fusion). Under
+                            // strict kernel math, gelu_inference_cuda -> _cuda_inference_gelu
+                            // already launches cuda_fast_unary_16f eagerly for >=1M finished
+                            // contiguous 16f inputs (both exact and tanh); dispatch it directly
+                            // here to avoid Python dispatch overhead while keeping non-strict
+                            // math on the lazy gelu_and_mul fusion path.
                             bool inf_gelu_ok = !runtime_flag_no_grad()
                                 || (xv->is_finished() && xv->is_contiguous()
-                                    && (dt == ns_float32 || xv->num < (int64(1) << 20)));
+                                    && (dt == ns_float32 || xv->num < (int64(1) << 20)
+                                        || runtime_flag_cuda_kernel_math() == "strict"));
                             if (inf_gelu_ok) {
                                 if (dt == ns_float32 || dt == ns_float16 || dt == ns_bfloat16) {
                                     PyObject* eager = cuda_eager_unary(args[0], op_id);
@@ -8091,6 +8397,7 @@ void install_fast_native_ops(PyObject* native_op_cls, PyObject* tensor_type,
     if (!nop_kind_key) {
         nop_kind_key = PyUnicode_InternFromString("_fast_op_kind");
         nop_opkey_key = PyUnicode_InternFromString("_operation_key");
+        nop_fft_fast_key = PyUnicode_InternFromString("_fast_fft_call");
         nop_kw_dim = PyUnicode_InternFromString("dim");
         nop_kw_chunks = PyUnicode_InternFromString("chunks");
         nop_kw_split_size = PyUnicode_InternFromString("split_size_or_sections");

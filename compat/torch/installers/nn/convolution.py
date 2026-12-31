@@ -254,14 +254,18 @@ def _publish(target, name, fn, *, replacing=None):
 def install(ctx):
     global _tensor_type, _parameter_type, _ORIG_JT_CONV_TRANSPOSE2D, _ACL_TRY_EAGER_CONV_TRANSPOSE2D, _ORIG_TENSOR_TF, _ORIG_PARAM_TF
     _ORIG_JT_CONV_TRANSPOSE2D = jt.nn.conv_transpose2d
-    from jittor.nn.functional.convolution_transpose import _try_acl_eager_conv_transpose2d
+    from jittor.nn.functional.convolution_transpose import _try_eager_conv_transpose2d
     nn = ctx.target_namespace.nn
     _tensor_type, _parameter_type = nn.Module._frontend_tensor_type, nn.Parameter
     _ORIG_TENSOR_TF = _tensor_type.__dict__.get('__torch_function__')
     _ORIG_PARAM_TF = _parameter_type.__dict__.get('__torch_function__')
+    _has_eager_ct2d = (
+        getattr(jt.core, '_acl_eager_conv_transpose2d', None) is not None
+        or (getattr(jt.compiler, 'has_cuda', False) and not getattr(jt.compiler, 'has_rocm', False))
+    )
     _ACL_TRY_EAGER_CONV_TRANSPOSE2D = (
-        _try_acl_eager_conv_transpose2d
-        if (getattr(jt.core, '_acl_eager_conv_transpose2d', None) is not None
+        _try_eager_conv_transpose2d
+        if (_has_eager_ct2d
             and _ORIG_TENSOR_TF is not None
             and _original_override(_tensor_type) is None
             and _original_override(_parameter_type) is None)
@@ -279,3 +283,22 @@ def install(ctx):
         if not transposed:
             cls._conv_forward = _conv_forward
         cls.forward = cls.execute = _transpose_forward if transposed else _forward
+    cfg_ct2d = getattr(jt.core, '_configure_compat_conv_transpose2d_fast', None)
+    if cfg_ct2d is not None:
+        if (getattr(jt.compiler, 'has_cuda', False)
+                and not getattr(jt.compiler, 'has_rocm', False)
+                and _ACL_TRY_EAGER_CONV_TRANSPOSE2D is not None):
+            from jittor.nn.functional import convolution_transpose as _ct_mod
+            from jittor._runtime import dispatch as _disp_mod
+            from jittor._runtime.backend_libraries import get_library as _get_lib
+            cfg_ct2d((
+                _transpose_forward, conv_transpose2d, _ORIG_JT_CONV_TRANSPOSE2D,
+                nn.functional, jt.nn, _tensor_type, _parameter_type,
+                _ORIG_TENSOR_TF, _ORIG_PARAM_TF, _cuda_api, _original_override,
+                globals(), _original_with_batch, _disp_mod,
+                _ct_mod._ORIG_SELECT_KERNEL, _ct_mod._ORIG_DISPATCH_CONTEXT,
+                _ct_mod._ORIG_BACKEND_OF, _get_lib, _ct_mod,
+                _ct_mod._cuda_conv_transpose2d_sole_stock,
+            ))
+        else:
+            cfg_ct2d(None)

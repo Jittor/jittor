@@ -1,4 +1,6 @@
 #include "bindings/pyjt/py_module_call.h"
+#include "mem/swap.h"
+#include "runtime/profiler/step_trace.h"
 #include "bindings/pyjt/py_module_call_rocm.h"
 #include "bindings/pyjt/py_type_lifetime.h"
 #include "bindings/pyjt/py_tensor_frontend.h"
@@ -36,6 +38,7 @@ namespace jittor {
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 DECLARE_FLAG(int, amp_reg);
 DECLARE_FLAG(int, auto_graph_replay);
+DECLARE_FLAG(int64, auto_graph_replay_bytes);
 DECLARE_FLAG(int, auto_mixed_precision_level);
 DECLARE_FLAG(int, keep_graph);
 DECLARE_FLAG(int, acl_allow_hf32);
@@ -313,6 +316,10 @@ uint64_t conv2d_subset_epoch = 0;
 bool conv2d_subset_ok = false;
 uint64_t conv1d_width_epoch = 0;
 bool conv1d_width_ok = false;
+PyObject* ct2d_state = nullptr;
+PyObject* ct2d_forward_fn = nullptr;
+long long ct2d_sole_gen = -1;
+bool ct2d_sole_ok = false;
 
 bool conv2d_builtin_kernels_ok() {
     if (!conv_cudnn_kernel || !conv2d_allowed_kernels) return false;
@@ -424,6 +431,7 @@ enum class FastExecuteKind : uint8_t {
     Linear,
     Conv,
     Conv1d,
+    ConvTranspose2d,
     BatchNorm,
     LayerNorm,
     Dropout,
@@ -520,6 +528,7 @@ void refresh_frontend_dispatch(PyTypeObject* type, TypeInfo& info) {
         if (execute == linear_execute) info.fast_execute = FastExecuteKind::Linear;
         else if (execute == conv_execute) info.fast_execute = FastExecuteKind::Conv;
         else if (conv1d_execute && execute == conv1d_execute) info.fast_execute = FastExecuteKind::Conv1d;
+        else if (ct2d_forward_fn && execute == ct2d_forward_fn) info.fast_execute = FastExecuteKind::ConvTranspose2d;
         else if (execute == batch_norm_execute) info.fast_execute = FastExecuteKind::BatchNorm;
         else if (execute == layer_norm_execute) info.fast_execute = FastExecuteKind::LayerNorm;
         else if (execute == dropout_execute) info.fast_execute = FastExecuteKind::Dropout;
@@ -1031,6 +1040,60 @@ inline bool conv_attrs_canonical(PyObject* module, bool is_conv1d) {
             return false;
     }
     return true;
+}
+
+inline bool conv_transpose2d_attrs_canonical(PyObject* module) {
+    if (!conv_attrs_canonical(module, false)) return false;
+    PyTypeObject* module_type = Py_TYPE(module);
+    static PyObject* k_out_padding = PyUnicode_InternFromString("output_padding");
+    static PyObject* k_group = PyUnicode_InternFromString("group");
+    if (_PyType_Lookup(module_type, k_group))
+        return false;
+    // compat/torch/installers/nn/extras.py installs class default
+    // ConvTranspose2d.output_padding = (0, 0). A plain 2-int tuple is not a
+    // descriptor and is always shadowed by instance __dict__["output_padding"],
+    // whereas any descriptor or custom override declines to Python.
+    PyObject* op_attr = _PyType_Lookup(module_type, k_out_padding);
+    if (op_attr) {
+        if (!PyTuple_CheckExact(op_attr) || PyTuple_GET_SIZE(op_attr) != 2)
+            return false;
+        PyObject* o0 = PyTuple_GET_ITEM(op_attr, 0);
+        PyObject* o1 = PyTuple_GET_ITEM(op_attr, 1);
+        if (PyBool_Check(o0) || !PyLong_CheckExact(o0)
+                || PyBool_Check(o1) || !PyLong_CheckExact(o1))
+            return false;
+    }
+    return true;
+}
+
+inline bool exact_pair_of_ints(PyObject* obj, int& a, int& b) {
+    if (!obj) return false;
+    auto parse_exact_int = [](PyObject* o, int& out) -> bool {
+        if (!o || PyBool_Check(o) || !PyLong_CheckExact(o)) return false;
+        int overflow = 0;
+        long long v = PyLong_AsLongLongAndOverflow(o, &overflow);
+        if (overflow != 0 || (v == -1 && PyErr_Occurred())
+                || v < INT_MIN || v > INT_MAX) {
+            PyErr_Clear();
+            return false;
+        }
+        out = static_cast<int>(v);
+        return true;
+    };
+    if (PyLong_CheckExact(obj)) {
+        if (!parse_exact_int(obj, a)) return false;
+        b = a;
+        return true;
+    }
+    if (PyTuple_CheckExact(obj) && PyTuple_GET_SIZE(obj) == 2) {
+        return parse_exact_int(PyTuple_GET_ITEM(obj, 0), a)
+            && parse_exact_int(PyTuple_GET_ITEM(obj, 1), b);
+    }
+    if (PyList_CheckExact(obj) && PyList_GET_SIZE(obj) == 2) {
+        return parse_exact_int(PyList_GET_ITEM(obj, 0), a)
+            && parse_exact_int(PyList_GET_ITEM(obj, 1), b);
+    }
+    return false;
 }
 
 inline bool conv_cuda_operands_ok(const Var* a, const Var* w, const Var* b,
@@ -2981,6 +3044,265 @@ void maybe_record_gated_mlp_discovery(PyObject* module, PyObject* x) {
     else Py_DECREF(rec);
 }
 
+PyObject* conv_transpose2d_inference(PyObject* module, TypeInfo& info, PyObject* dict, PyObject* x) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    (void)info;
+    if (!ct2d_state || !ct2d_forward_fn
+            || !dict || !runtime_flag_no_grad() || amp_reg
+            || keep_graph || save_mem || profiler_enable
+            || graph_capture_active() || state_capture_active() || step_trace_active()
+            || accelerator_backend_id() != BackendId::Cuda)
+        return nullptr;
+    static PyObject* k_conv_name = PyUnicode_InternFromString("_torch_conv_name");
+    static PyObject* k_conv_ns = PyUnicode_InternFromString("_torch_conv_namespace");
+    static PyObject* k_ct2d = PyUnicode_InternFromString("conv_transpose2d");
+    static PyObject* k_tf_ovr = PyUnicode_InternFromString("_torch_function_override");
+    static PyObject* k_with_batch = PyUnicode_InternFromString("_with_batch");
+    static PyObject* k_tf = PyUnicode_InternFromString("__torch_function__");
+    static PyObject* k_td = PyUnicode_InternFromString("__torch_dispatch__");
+    static PyObject* k_sel = PyUnicode_InternFromString("select_kernel");
+    static PyObject* k_dc = PyUnicode_InternFromString("dispatch_context");
+    static PyObject* k_bof = PyUnicode_InternFromString("_backend_of");
+    static PyObject* k_try = PyUnicode_InternFromString("try_dispatch");
+    static PyObject* k_owner = PyUnicode_InternFromString("_NATIVE_TRY_DISPATCH_OWNER");
+    static PyObject* k_ns = PyUnicode_InternFromString("_NATIVE_SELECT");
+    static PyObject* k_nsfn = PyUnicode_InternFromString("_NATIVE_SELECT_FN");
+    static PyObject* k_gen = PyUnicode_InternFromString("generation");
+    static PyObject* k_cudnn = PyUnicode_InternFromString("cudnn");
+    static PyObject* k_eager_ct2d = PyUnicode_InternFromString("cudnn_eager_conv_transpose2d");
+    static PyObject* k_stride = PyUnicode_InternFromString("stride");
+    static PyObject* k_padding = PyUnicode_InternFromString("padding");
+    static PyObject* k_out_padding = PyUnicode_InternFromString("output_padding");
+    static PyObject* k_dilation = PyUnicode_InternFromString("dilation");
+    static PyObject* k_groups = PyUnicode_InternFromString("groups");
+    static PyObject* k_group = PyUnicode_InternFromString("group");
+
+    Py_INCREF(dict);
+    PyObjHolder dict_hold(dict);
+    if (!conv_transpose2d_attrs_canonical(module))
+        return nullptr;
+    if (PyDict_GetItem(dict, k_conv_name) || PyDict_GetItem(dict, k_conv_ns))
+        return nullptr;
+    PyTypeObject* mtype = Py_TYPE(module);
+    PyObject* cname = _PyType_Lookup(mtype, k_conv_name);
+    if (!cname || !PyUnicode_CheckExact(cname)
+            || PyUnicode_CompareWithASCIIString(cname, "conv_transpose2d") != 0)
+        return nullptr;
+
+    PyObject* conv_ct2d_fn = PyTuple_GET_ITEM(ct2d_state, 1);
+    PyObject* orig_jt_ct2d = PyTuple_GET_ITEM(ct2d_state, 2);
+    PyObject* nn_func_mod = PyTuple_GET_ITEM(ct2d_state, 3);
+    PyObject* jt_nn_mod = PyTuple_GET_ITEM(ct2d_state, 4);
+    PyObject* tensor_type = PyTuple_GET_ITEM(ct2d_state, 5);
+    PyObject* param_type = PyTuple_GET_ITEM(ct2d_state, 6);
+    PyObject* orig_t_tf = PyTuple_GET_ITEM(ct2d_state, 7);
+    PyObject* orig_p_tf = PyTuple_GET_ITEM(ct2d_state, 8);
+    PyObject* cuda_api_mod = PyTuple_GET_ITEM(ct2d_state, 9);
+    PyObject* orig_ovr = PyTuple_GET_ITEM(ct2d_state, 10);
+    PyObject* conv_mod = PyTuple_GET_ITEM(ct2d_state, 11);
+    PyObject* orig_wb = PyTuple_GET_ITEM(ct2d_state, 12);
+    PyObject* disp_mod = PyTuple_GET_ITEM(ct2d_state, 13);
+    PyObject* orig_sel = PyTuple_GET_ITEM(ct2d_state, 14);
+    PyObject* orig_dc = PyTuple_GET_ITEM(ct2d_state, 15);
+    PyObject* orig_bof = PyTuple_GET_ITEM(ct2d_state, 16);
+    PyObject* get_lib_fn = PyTuple_GET_ITEM(ct2d_state, 17);
+    PyObject* ct_mod = PyTuple_GET_ITEM(ct2d_state, 18);
+    PyObject* sole_stock_fn = PyTuple_GET_ITEM(ct2d_state, 19);
+
+    if (_PyType_Lookup(mtype, k_conv_ns) != nn_func_mod)
+        return nullptr;
+
+    PyObject* d_cuda_api = PyModule_GetDict(cuda_api_mod);
+    PyObject* d_conv = PyDict_CheckExact(conv_mod) ? conv_mod : PyModule_GetDict(conv_mod);
+    PyObject* d_nn_func = PyModule_GetDict(nn_func_mod);
+    PyObject* d_jt_nn = PyModule_GetDict(jt_nn_mod);
+    PyObject* d_disp = PyModule_GetDict(disp_mod);
+    PyObject* d_ct = PyModule_GetDict(ct_mod);
+    if (!d_cuda_api || !d_conv || !d_nn_func || !d_jt_nn || !d_disp || !d_ct)
+        return nullptr;
+    auto check_dispatch_env = [&]() -> bool {
+        if (PyDict_GetItem(d_cuda_api, k_tf_ovr) != orig_ovr
+                || PyDict_GetItem(d_conv, k_with_batch) != orig_wb
+                || PyDict_GetItem(d_nn_func, k_ct2d) != conv_ct2d_fn
+                || PyDict_GetItem(d_jt_nn, k_ct2d) != orig_jt_ct2d)
+            return false;
+        if (PyDict_GetItem(d_ct, k_sel) != orig_sel
+                || PyDict_GetItem(d_disp, k_sel) != orig_sel
+                || PyDict_GetItem(d_ct, k_dc) != orig_dc
+                || PyDict_GetItem(d_disp, k_dc) != orig_dc
+                || PyDict_GetItem(d_disp, k_try) != PyDict_GetItem(d_disp, k_owner))
+            return false;
+        PyObject* ns_val = PyDict_GetItem(d_disp, k_ns);
+        if (ns_val == Py_False || (ns_val && ns_val != Py_None && ns_val != PyDict_GetItem(d_disp, k_nsfn)))
+            return false;
+        PyObject** dc_dp = _PyObject_GetDictPtr(orig_dc);
+        if (!dc_dp || !*dc_dp || PyDict_GetItem(*dc_dp, k_bof) != orig_bof)
+            return false;
+        auto* t_tp = reinterpret_cast<PyTypeObject*>(tensor_type);
+        auto* p_tp = reinterpret_cast<PyTypeObject*>(param_type);
+        if (!t_tp->tp_dict || !p_tp->tp_dict) return false;
+        if (PyDict_GetItem(t_tp->tp_dict, k_tf) != orig_t_tf
+                || PyDict_GetItem(p_tp->tp_dict, k_tf) != orig_p_tf)
+            return false;
+        PyObject* t_td = _PyType_Lookup(t_tp, k_td);
+        PyObject* p_td = _PyType_Lookup(p_tp, k_td);
+        if ((t_td && t_td != Py_None) || (p_td && p_td != Py_None))
+            return false;
+        return true;
+    };
+    if (!check_dispatch_env()) return nullptr;
+
+    PyObject* weight_raw = PyDict_GetItem(dict, name_weight());
+    PyObject* bias_raw = PyDict_GetItem(dict, name_bias());
+    if (!weight_raw || bias_raw != Py_None) return nullptr;
+    Py_INCREF(weight_raw);
+    PyObjHolder weight_hold(weight_raw);
+    PyObject* weight = weight_hold.obj;
+
+    PyObject* xt = reinterpret_cast<PyObject*>(Py_TYPE(x));
+    PyObject* wt = reinterpret_cast<PyObject*>(Py_TYPE(weight));
+    if ((xt != tensor_type && xt != param_type)
+            || (wt != tensor_type && wt != param_type))
+        return nullptr;
+    if (!GET_INITED_FLAG(VarHolder, 1, x) || !GET_INITED_FLAG(VarHolder, 1, weight))
+        return nullptr;
+    if (has_op_dispatch_attr(x) || has_op_dispatch_attr(weight))
+        return nullptr;
+
+    auto read_geometry = [&](int& sh_, int& sw_, int& ph_, int& pw_,
+                             int& oph_, int& opw_, int& dh_, int& dw_) -> bool {
+        PyObject* groups = PyDict_GetItem(dict, k_groups);
+        if (!groups) groups = PyDict_GetItem(dict, k_group);
+        if (!groups || PyBool_Check(groups) || !PyLong_CheckExact(groups) || PyLong_AsLong(groups) != 1)
+            return false;
+        PyObject* stride = PyDict_GetItem(dict, k_stride);
+        PyObject* padding = PyDict_GetItem(dict, k_padding);
+        PyObject* out_padding = PyDict_GetItem(dict, k_out_padding);
+        PyObject* dilation = PyDict_GetItem(dict, k_dilation);
+        if (!stride || !padding || !out_padding || !dilation
+                || !exact_pair_of_ints(stride, sh_, sw_)
+                || !exact_pair_of_ints(padding, ph_, pw_)
+                || !exact_pair_of_ints(out_padding, oph_, opw_)
+                || !exact_pair_of_ints(dilation, dh_, dw_)) {
+            PyErr_Clear();
+            return false;
+        }
+        return !(sh_ <= 0 || sw_ <= 0 || ph_ < 0 || pw_ < 0 || oph_ < 0 || opw_ < 0
+                 || dh_ <= 0 || dw_ <= 0 || oph_ >= sh_ || opw_ >= sw_);
+    };
+
+    int sh = 0, sw = 0, ph = 0, pw = 0, oph = 0, opw = 0, dh = 0, dw = 0;
+    if (!read_geometry(sh, sw, ph, pw, oph, opw, dh, dw))
+        return nullptr;
+
+    Var* xv = GET_RAW_PTR(VarHolder, x)->var;
+    Var* wv = GET_RAW_PTR(VarHolder, weight)->var;
+    if (!xv || !wv || !xv->is_finished() || !wv->is_finished()
+            || !xv->placement.explicit_backend || xv->placement.device.backend != BackendId::Cuda
+            || !wv->placement.explicit_backend || wv->placement.device.backend != BackendId::Cuda)
+        return nullptr;
+
+    auto read_gen = [&](long long& out_gen) -> bool {
+        PyObject* gen_obj = PyDict_GetItem(d_disp, k_gen);
+        if (!gen_obj || !PyLong_CheckExact(gen_obj)) return false;
+        int overflow = 0;
+        long long g = PyLong_AsLongLongAndOverflow(gen_obj, &overflow);
+        if (overflow != 0 || (g == -1 && PyErr_Occurred())) { PyErr_Clear(); return false; }
+        out_gen = g;
+        return true;
+    };
+
+    long long gen = -1;
+    if (!read_gen(gen)) return nullptr;
+    if (ct2d_sole_gen != gen) {
+        bool ok = false;
+        {
+            GraphLockSuspend python_call;
+            PyObject* res = PyObject_Vectorcall(sole_stock_fn, nullptr, 0, nullptr);
+            if (!res) {
+                PyErr_Clear();
+                return nullptr;
+            }
+            ok = (res == Py_True);
+            Py_DECREF(res);
+        }
+        long long gen_after = -1;
+        if (!read_gen(gen_after) || gen_after != gen)
+            return nullptr;
+        ct2d_sole_gen = gen;
+        ct2d_sole_ok = ok;
+    }
+    if (!ct2d_sole_ok) return nullptr;
+
+    PyObjHolder sh_o(PyLong_FromLong(sh)), sw_o(PyLong_FromLong(sw));
+    PyObjHolder ph_o(PyLong_FromLong(ph)), pw_o(PyLong_FromLong(pw));
+    PyObjHolder oph_o(PyLong_FromLong(oph)), opw_o(PyLong_FromLong(opw));
+    PyObjHolder dh_o(PyLong_FromLong(dh)), dw_o(PyLong_FromLong(dw));
+    PyObjHolder g_o(PyLong_FromLong(1));
+    if (!sh_o.obj || !sw_o.obj || !ph_o.obj || !pw_o.obj
+            || !oph_o.obj || !opw_o.obj || !dh_o.obj || !dw_o.obj || !g_o.obj) {
+        PyErr_Clear();
+        return nullptr;
+    }
+    PyObject* out = nullptr;
+    {
+        GraphLockSuspend python_call;
+        PyObject* lib_arg[1] = {k_cudnn};
+        PyObject* cudnn_lib_raw = PyObject_Vectorcall(get_lib_fn, lib_arg, 1, nullptr);
+        if (!cudnn_lib_raw) return nullptr;
+        PyObjHolder cudnn_lib(cudnn_lib_raw);
+        if (cudnn_lib.obj == Py_None) return nullptr;
+        PyObject* eager_fn_raw = PyObject_GetAttr(cudnn_lib.obj, k_eager_ct2d);
+        if (!eager_fn_raw) {
+            PyErr_Clear();
+            return nullptr;
+        }
+        PyObjHolder eager_fn(eager_fn_raw);
+
+        // Revalidate live module dict identity, weight/bias/geometry, dispatch
+        // env & generation after any reentrant Python call before invoking eager cuDNN.
+        PyObject** live_dp = _PyObject_GetDictPtr(module);
+        PyObject* live_dict = live_dp ? *live_dp : nullptr;
+        long long gen_now = -1;
+        int sh2 = 0, sw2 = 0, ph2 = 0, pw2 = 0, oph2 = 0, opw2 = 0, dh2 = 0, dw2 = 0;
+        if (!live_dict || live_dict != dict
+                || !check_dispatch_env()
+                || !read_gen(gen_now) || gen_now != gen
+                || PyDict_GetItem(live_dict, name_weight()) != weight
+                || PyDict_GetItem(live_dict, name_bias()) != Py_None
+                || !read_geometry(sh2, sw2, ph2, pw2, oph2, opw2, dh2, dw2)
+                || sh2 != sh || sw2 != sw || ph2 != ph || pw2 != pw
+                || oph2 != oph || opw2 != opw || dh2 != dh || dw2 != dw
+                || has_op_dispatch_attr(x) || has_op_dispatch_attr(weight)) {
+            return nullptr;
+        }
+        Var* xv2 = GET_RAW_PTR(VarHolder, x)->var;
+        Var* wv2 = GET_RAW_PTR(VarHolder, weight)->var;
+        if (!xv2 || !wv2 || !xv2->is_finished() || !wv2->is_finished()
+                || !xv2->placement.explicit_backend || xv2->placement.device.backend != BackendId::Cuda
+                || !wv2->placement.explicit_backend || wv2->placement.device.backend != BackendId::Cuda) {
+            return nullptr;
+        }
+
+        PyObject* call_args[12] = {
+            x, weight, Py_None,
+            sh_o.obj, sw_o.obj, ph_o.obj, pw_o.obj,
+            oph_o.obj, opw_o.obj, dh_o.obj, dw_o.obj, g_o.obj
+        };
+        out = PyObject_Vectorcall(eager_fn.obj, call_args, 12, nullptr);
+    }
+    if (!out) return nullptr;
+    if (out == Py_None) {
+        Py_DECREF(out);
+        return nullptr;
+    }
+    return out;
+#else
+    (void)module; (void)info; (void)dict; (void)x;
+    return nullptr;
+#endif
+}
+
 PyObject* fused_gelu_module_inference(PyObject* module, TypeInfo& info, PyObject* dict, PyObject* x) {
     if (amp_reg || keep_graph == 1 || !runtime_flag_use_cuda()
             || accelerator_backend_id() != BackendId::Cuda || !is_var(x))
@@ -3179,6 +3501,14 @@ PyObject* dispatch_native(PyObject* module, TypeInfo& info, PyObject* args, PyOb
     if (!kwargs && PyTuple_GET_SIZE(args) == 1) {
         PyObject* fast = rocm_torch_conv2d_inference(module, dict, PyTuple_GET_ITEM(args, 0));
         if (fast || PyErr_Occurred()) return fast;
+        if (info.fast_execute == FastExecuteKind::ConvTranspose2d
+                && (!info.prefer_forward || info.cached_forward == ct2d_forward_fn)
+                && !(dict && (PyDict_GetItem(dict, name_execute()) || PyDict_GetItem(dict, name_forward())))) {
+            PyObject* ct2d_out = conv_transpose2d_inference(module, info, dict, PyTuple_GET_ITEM(args, 0));
+            if (ct2d_out || PyErr_Occurred()) return ct2d_out;
+            dict_ptr = _PyObject_GetDictPtr(module);
+            dict = dict_ptr ? *dict_ptr : nullptr;
+        }
     }
     if (info.prefer_forward) {
         if (!kwargs && PyTuple_GET_SIZE(args) == 1) {
@@ -3748,6 +4078,7 @@ PyObject* py_int_one = nullptr;
 // Fast check of module shortcut prerequisites; sets `is_depth_zero` when the
 // call is outermost so the caller can manage depth=1 without Python frames.
 inline bool shortcut_vec(PyObject* module, const TypeInfo& info,
+                         PyObject* const* args, Py_ssize_t n,
                          bool& is_depth_zero, PyObject*& depth_holder_out) {
     is_depth_zero = false;
     depth_holder_out = nullptr;
@@ -3794,9 +4125,38 @@ inline bool shortcut_vec(PyObject* module, const TypeInfo& info,
         if (nz == 0) {
             // The outer call owns replay policy on every backend. An ordinary
             // grad-enabled call also retires any earlier inference recording.
-            if (auto_graph_replay && (runtime_flag_no_grad() ||
-                    PyDict_GetItem(dict, interned(auto_replay_key, "_auto_graph_replay"))))
-                return false;
+            // When no replay state exists yet and every positional argument is a
+            // plain Var whose total size already exceeds `auto_graph_replay_bytes`,
+            // `_auto_replay_for` leaves the module untouched and returns None, so
+            // stay on the C++ shortcut instead of bouncing through Python.
+            if (auto_graph_replay) {
+                if (PyDict_GetItem(dict, interned(auto_replay_key, "_auto_graph_replay")))
+                    return false;
+                if (runtime_flag_no_grad()) {
+                    const int64 limit = auto_graph_replay_bytes;
+                    bool exceeds_limit = (n > 0 && limit >= 0);
+                    int64 total_bytes = 0;
+                    for (Py_ssize_t i = 0; i < n && exceeds_limit; ++i) {
+                        if (!is_var(args[i])) {
+                            exceeds_limit = false;
+                            break;
+                        }
+                        Var* av = GET_RAW_PTR(VarHolder, args[i])->var;
+                        if (!av || av->is_meta || av->size < 0) {
+                            exceeds_limit = false;
+                            break;
+                        }
+                        const int64 sz = av->size;
+                        if (sz > limit - total_bytes) {
+                            total_bytes = limit + 1;
+                            break;
+                        }
+                        total_bytes += sz;
+                    }
+                    if (!(exceeds_limit && total_bytes > limit))
+                        return false;
+                }
+            }
             is_depth_zero = true;
             depth_holder_out = depth_borrowed;
         }
@@ -3881,6 +4241,14 @@ PyObject* dispatch_native_vec(PyObject* module, TypeInfo& info,
     if (n == 1) {
         PyObject* fast = rocm_torch_conv2d_inference(module, dict, args[0]);
         if (fast || PyErr_Occurred()) return fast;
+        if (info.fast_execute == FastExecuteKind::ConvTranspose2d
+                && (!info.prefer_forward || info.cached_forward == ct2d_forward_fn)
+                && !(dict && (PyDict_GetItem(dict, name_execute()) || PyDict_GetItem(dict, name_forward())))) {
+            PyObject* ct2d_out = conv_transpose2d_inference(module, info, dict, args[0]);
+            if (ct2d_out || PyErr_Occurred()) return ct2d_out;
+            dict_ptr = _PyObject_GetDictPtr(module);
+            dict = dict_ptr ? *dict_ptr : nullptr;
+        }
     }
     if (info.prefer_forward) {
         if (n == 1) {
@@ -4076,7 +4444,7 @@ PyObject* fast_module_call_method(PyObject* module, PyObject* const* args,
         }
         PyObject* result = nullptr;
         bool is_d0 = false;
-        if (!shortcut_vec(module, info, is_d0, scope.depth_holder)) {
+        if (!shortcut_vec(module, info, args, n, is_d0, scope.depth_holder)) {
             result = call_with_vec(info.native_call, module, args, n);
             if (result && parallel_linear_scope && n == 1)
                 maybe_record_gated_mlp_discovery(module, args[0]);
@@ -4132,6 +4500,21 @@ void configure_compat_conv_fast(PyObject* conv1d_exec, PyObject* conv2d_allowed,
     assign_ref(conv1d_width_kernel, conv1d_width_impl == Py_None ? nullptr : conv1d_width_impl);
     conv2d_subset_epoch = 0;
     conv1d_width_epoch = 0;
+    for (auto& kv : type_info) kv.second.dispatch_version = 0;
+    last_type_key = nullptr;
+    last_type_info = nullptr;
+}
+
+void configure_compat_conv_transpose2d_fast(PyObject* state) {
+    if (!state || state == Py_None || !PyTuple_CheckExact(state) || PyTuple_GET_SIZE(state) != 20) {
+        assign_ref(ct2d_state, nullptr);
+        ct2d_forward_fn = nullptr;
+    } else {
+        assign_ref(ct2d_state, state);
+        ct2d_forward_fn = PyTuple_GET_ITEM(state, 0);
+    }
+    ct2d_sole_gen = -1;
+    ct2d_sole_ok = false;
     for (auto& kv : type_info) kv.second.dispatch_version = 0;
     last_type_key = nullptr;
     last_type_info = nullptr;

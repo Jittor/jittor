@@ -391,6 +391,9 @@ PyObject* make_fast_empty(PyObject* fallback, PyObject* tensor_type,
 PyObject* make_fast_zeros(PyObject* fallback, PyObject* tensor_type,
     PyObject* dtype_cache, PyObject* default_impl, PyObject* ctx_state,
     PyObject* get_default_dtype = nullptr);
+// @pyjt(_make_fast_zeros_like)
+PyObject* make_fast_zeros_like(PyObject* fallback, PyObject* tensor_type,
+    PyObject* namespace_dict, PyObject* default_impl, PyObject* ctx_state);
 // @pyjt(_cuda_fast_copy)
 bool cuda_fast_copy(PyObject* dst_obj, PyObject* src_obj, bool non_blocking = false);
 // @pyjt(_total_node_id)
