@@ -19,7 +19,9 @@ from jittor.nn.functional.attention import (
 )
 from ....diagnostics import EXPECTED, swallowed, sdpa_flash_stats, _sdpa_service
 from ..cuda.api import (
+    _DEFAULT_SDP_PRIORITY_ORDER,
     _SDP_BACKEND_FLAGS,
+    _SDP_PRIORITY_ORDER,
     _api_cuda_backend_flash_sdp_enabled as _DEF_FLASH_SDP,
     _api_cuda_backend_mem_efficient_sdp_enabled as _DEF_MEM_EFF_SDP,
     _api_cuda_backend_math_sdp_enabled as _DEF_MATH_SDP,
@@ -757,6 +759,43 @@ def _requested_attention(query, key, value, mask, dropout, causal, scale, gqa, p
     """Honor explicit backend policies before consulting cached automatic routes."""
     flash, efficient, math, cudnn = policy
     sf = 1./_math.sqrt(int(q_shape[-1])) if scale is None else scale
+    if _SDP_PRIORITY_ORDER != _DEFAULT_SDP_PRIORITY_ORDER:
+        eff_mask = mask
+        eff_causal = causal
+        if causal_alignment == "bottom_right" and causal and mask is None \
+                and int(q_shape[-2]) > 0 and int(q_shape[-2]) != int(key.shape[-2]):
+            eff_mask = _bottom_right_causal_mask(query, q_shape[-2], key.shape[-2])
+            eff_causal = False
+        for backend_id in _SDP_PRIORITY_ORDER:
+            if backend_id == 1 and flash:
+                prev_miss = getattr(_ROUTE_TLS, "miss", None)
+                try:
+                    output = _try_flash_scaled_dot_product_attention(
+                        query, key, value, mask, dropout, causal, sf, enable_gqa=gqa,
+                        allow_math_fallback=False, causal_alignment=causal_alignment)
+                finally:
+                    _ROUTE_TLS.miss = prev_miss
+                if output is not None:
+                    return output
+            elif backend_id == 2 and efficient:
+                output = _dispatch_module.try_dispatch(
+                    'nn.memory_efficient_attention', query, key, value,
+                    attn_mask=eff_mask, dropout_p=dropout, is_causal=eff_causal,
+                    scale=scale, enable_gqa=gqa, **precision)
+                if output is not None:
+                    return output
+            elif backend_id == 3 and cudnn:
+                output = _dispatch_module.try_dispatch(
+                    'nn.cudnn_attention', query, key, value,
+                    attn_mask=eff_mask, dropout_p=dropout, is_causal=eff_causal,
+                    scale=scale, enable_gqa=gqa, **precision)
+                if output is not None:
+                    return output
+            elif backend_id == 0 and math:
+                return _native_attention_dispatch(
+                    query, key, value, eff_mask, dropout, eff_causal, scale, gqa,
+                    use_fused=False, **precision)
+        raise RuntimeError('No available kernel for the requested SDPA backends')
     if flash:
         prev_miss = getattr(_ROUTE_TLS, "miss", None)
         try:
@@ -829,7 +868,7 @@ def _scaled_dot_product_attention_body(query, key, value, attn_mask,
     efficient = cuda.mem_efficient_sdp_enabled()
     math = cuda.math_sdp_enabled()
     cudnn = cuda.cudnn_sdp_enabled()
-    default_policy = flash_enabled and efficient and math and cudnn
+    default_policy = flash_enabled and efficient and math and cudnn and (_SDP_PRIORITY_ORDER == _DEFAULT_SDP_PRIORITY_ORDER)
     q_shape = query.shape
     k_shape = None
     if (causal_alignment == "top_left" and len(q_shape) == 4
@@ -1062,7 +1101,8 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                         and _SDP_BACKEND_FLAGS["flash"]
                         and _SDP_BACKEND_FLAGS["mem_efficient"]
                         and _SDP_BACKEND_FLAGS["math"]
-                        and _SDP_BACKEND_FLAGS["cudnn"]):
+                        and _SDP_BACKEND_FLAGS["cudnn"]
+                        and _SDP_PRIORITY_ORDER == _DEFAULT_SDP_PRIORITY_ORDER):
                     _Var = jt.Var
                     if (isinstance(query, _Var) and isinstance(key, _Var) and isinstance(value, _Var)
                             and len(query.shape) == 4 and len(key.shape) == 4 and len(value.shape) == 4
@@ -1092,6 +1132,7 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                         and _SDP_BACKEND_FLAGS["mem_efficient"]
                         and _SDP_BACKEND_FLAGS["math"]
                         and _SDP_BACKEND_FLAGS["cudnn"]
+                        and _SDP_PRIORITY_ORDER == _DEFAULT_SDP_PRIORITY_ORDER
                         and _dispatch_module.dispatch_context is _NATIVE_DISPATCH_CONTEXT
                         and _REGISTRY_HOOKS.dispatch_context is _NATIVE_DISPATCH_CONTEXT):
                     q_shape = query.shape
@@ -1321,6 +1362,20 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
         raise TypeError(
             "scaled_dot_product_attention() got unexpected keyword argument(s): %s"
             % unexpected)
+    if attn_mask is not None and getattr(attn_mask, "_is_torch_causal_bias", False):
+        if is_causal:
+            raise ValueError("CausalBias should not be used with causal=True")
+        cb_variant = int(attn_mask.variant)
+        if attn_mask.seq_len_q == attn_mask.seq_len_kv or cb_variant == 1:
+            attn_mask = None
+            is_causal = True
+        elif cb_variant == 2:
+            attn_mask = attn_mask._materialize(query.device)
+            is_causal = False
+        else:
+            raise ValueError(
+                f"CausalBias.variant must be a CausalVariant type, but found: {attn_mask.variant}"
+            )
     if is_causal and attn_mask is not None:
         raise RuntimeError(
             "Explicit attn_mask should not be set when is_causal=True")

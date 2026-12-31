@@ -2648,7 +2648,11 @@ _SDP_BACKEND_FLAGS = {
     "mem_efficient": True,
     "math": True,
     "cudnn": True,
+    "overrideable": True,
 }
+
+_DEFAULT_SDP_PRIORITY_ORDER = [1, 2, 0, 3, 4]
+_SDP_PRIORITY_ORDER = [1, 2, 0, 3, 4]
 
 
 def _enable_sdp_backend(name, enabled=True):
@@ -2686,6 +2690,264 @@ def _api_cuda_backend_enable_cudnn_sdp(enabled=True):
 
 def _api_cuda_backend_cudnn_sdp_enabled():
     return _SDP_BACKEND_FLAGS["cudnn"]
+
+
+def _api_cuda_backend_enable_overrideable_sdp(enabled=True):
+    return _enable_sdp_backend("overrideable", enabled)
+
+
+def _api_cuda_backend_overrideable_sdp_enabled():
+    return _SDP_BACKEND_FLAGS["overrideable"]
+
+
+def _api_c_get_sdp_priority_order():
+    return list(_SDP_PRIORITY_ORDER)
+
+
+def _api_c_set_sdp_priority_order(priority_order):
+    _SDP_PRIORITY_ORDER[:] = [int(x) for x in priority_order]
+    return None
+
+
+class _SDPBackendMeta(type):
+    pass
+
+
+_SDPBackendMeta.__name__ = "pybind11_type"
+_SDPBackendMeta.__qualname__ = "pybind11_type"
+
+
+class SDPBackend(metaclass=_SDPBackendMeta):
+    """pybind11-compatible SDPBackend enum matching ``torch.nn.attention.SDPBackend``."""
+
+    __slots__ = ("_name", "_value")
+    _by_value = {}
+    __members__ = {}
+
+    def __new__(cls, value):
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(
+                f"__init__(): incompatible constructor arguments. Got {type(value).__name__}"
+            )
+        member = cls._by_value.get(value)
+        if member is None:
+            raise ValueError(f"{value} is not a valid SDPBackend")
+        return member
+
+    @classmethod
+    def _define(cls, name, value):
+        inst = object.__new__(cls)
+        inst._name = name
+        inst._value = value
+        cls._by_value[value] = inst
+        cls.__members__[name] = inst
+        setattr(cls, name, inst)
+        return inst
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def value(self) -> int:
+        return self._value
+
+    def __int__(self) -> int:
+        return self._value
+
+    def __index__(self) -> int:
+        return self._value
+
+    def __repr__(self) -> str:
+        return f"<SDPBackend.{self._name}: {self._value}>"
+
+    def __str__(self) -> str:
+        return f"SDPBackend.{self._name}"
+
+    def __hash__(self) -> int:
+        return hash((SDPBackend, self._value))
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, SDPBackend):
+            return self._value == other._value
+        return False
+
+    def __ne__(self, other: object) -> bool:
+        if isinstance(other, SDPBackend):
+            return self._value != other._value
+        return True
+
+    def __reduce__(self):
+        return (SDPBackend, (self._value,))
+
+
+for _b_name, _b_val in (
+    ("ERROR", -1),
+    ("MATH", 0),
+    ("FLASH_ATTENTION", 1),
+    ("EFFICIENT_ATTENTION", 2),
+    ("CUDNN_ATTENTION", 3),
+    ("OVERRIDEABLE", 4),
+):
+    SDPBackend._define(_b_name, _b_val)
+
+SDPBackend.__module__ = "torch.nn.attention"
+SDPBackend.__name__ = "SDPBackend"
+SDPBackend.__qualname__ = "SDPBackend"
+
+
+class _Pybind11ClassMeta(type):
+    pass
+
+
+_Pybind11ClassMeta.__name__ = "pybind11_type"
+_Pybind11ClassMeta.__qualname__ = "pybind11_type"
+
+
+class SDPAParams(metaclass=_Pybind11ClassMeta):
+    """Parameter bundle matching ``torch.backends.cuda.SDPAParams``."""
+
+    def __init__(
+        self,
+        query,
+        key,
+        value,
+        attn_mask,
+        dropout,
+        is_causal,
+        enable_gqa=False,
+    ):
+        self.query = query
+        self.key = key
+        self.value = value
+        self.attn_mask = attn_mask
+        self.dropout = float(dropout)
+        self.is_causal = bool(is_causal)
+        self.enable_gqa = bool(enable_gqa)
+
+
+def is_flash_attention_available():
+    import importlib.util as _ilu
+    if getattr(jt.compiler, "has_cuda", False) or getattr(jt, "has_cuda", False):
+        return True
+    return _ilu.find_spec("jittor.backends.cuda") is not None
+
+
+def _sdp_device_type(tensor):
+    dev = getattr(tensor, "device", None)
+    return getattr(dev, "type", str(dev)) if dev is not None else "cpu"
+
+
+def _sdp_dtype_str(tensor):
+    dt = getattr(tensor, "dtype", None)
+    s = str(dt)
+    return s[6:] if s.startswith("torch.") else s
+
+
+def _sdp_check_common(params, debug):
+    q, k, v = params.query, params.key, params.value
+    if q is None or k is None or v is None:
+        if debug:
+            warnings.warn("All of query, key, and value tensors must be non-null.", UserWarning, stacklevel=3)
+        return False
+    if q.dim() != 4 or k.dim() != 4 or v.dim() != 4:
+        if debug:
+            warnings.warn("Both fused kernels require query, key and value to be 4 dimensional.", UserWarning, stacklevel=3)
+        return False
+    q_dev = _sdp_device_type(q)
+    if q_dev != "cuda" or _sdp_device_type(k) != "cuda" or _sdp_device_type(v) != "cuda":
+        if debug:
+            warnings.warn("All inputs must be on CUDA device.", UserWarning, stacklevel=3)
+        return False
+    q_dt = _sdp_dtype_str(q)
+    if q_dt != _sdp_dtype_str(k) or q_dt != _sdp_dtype_str(v):
+        if debug:
+            warnings.warn("All inputs must have the same dtype.", UserWarning, stacklevel=3)
+        return False
+    if any(int(s) == 0 for t in (q, k, v) for s in t.shape):
+        if debug:
+            warnings.warn("Inputs with zero-sized dimensions are not supported by fused kernels.", UserWarning, stacklevel=3)
+        return False
+    hq, hk, hv = int(q.shape[1]), int(k.shape[1]), int(v.shape[1])
+    if params.enable_gqa:
+        if hk != hv or hk <= 0 or (hq % hk) != 0:
+            if debug:
+                warnings.warn("Grouped query attention requires query heads to be a multiple of key/value heads.", UserWarning, stacklevel=3)
+            return False
+    elif not (hq == hk == hv):
+        if debug:
+            warnings.warn("Non-GQA fused attention requires matching head counts across query, key, and value.", UserWarning, stacklevel=3)
+        return False
+    if int(q.shape[0]) != int(k.shape[0]) or int(q.shape[0]) != int(v.shape[0]):
+        if debug:
+            warnings.warn("Batch sizes of query, key, and value must match.", UserWarning, stacklevel=3)
+        return False
+    if int(k.shape[2]) != int(v.shape[2]) or int(q.shape[3]) != int(k.shape[3]):
+        if debug:
+            warnings.warn("Sequence length of key/value and head dimension of query/key must match.", UserWarning, stacklevel=3)
+        return False
+    return True
+
+
+def can_use_flash_attention(params, debug=False):
+    if not is_flash_attention_available():
+        if debug:
+            warnings.warn("Flash attention was not compiled for this build.", UserWarning, stacklevel=2)
+        return False
+    if not _SDP_BACKEND_FLAGS["flash"]:
+        if debug:
+            warnings.warn("Flash attention has been runtime disabled.", UserWarning, stacklevel=2)
+        return False
+    if not _sdp_check_common(params, debug):
+        return False
+    if params.attn_mask is not None:
+        if debug:
+            warnings.warn("Flash attention does not support non-null attn_mask.", UserWarning, stacklevel=2)
+        return False
+    q_dt = _sdp_dtype_str(params.query)
+    if q_dt not in ("float16", "bfloat16"):
+        if debug:
+            warnings.warn(
+                f"Expected query, key and value to all be of dtype: {{Half, BFloat16}}. Got Query dtype: {params.query.dtype}.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return False
+    d_q = int(params.query.shape[3])
+    d_v = int(params.value.shape[3])
+    if d_q != d_v or d_q > 256:
+        if debug:
+            warnings.warn("Flash attention requires head_dim <= 256 and matching value head_dim.", UserWarning, stacklevel=2)
+        return False
+    return True
+
+
+def can_use_efficient_attention(params, debug=False):
+    if not _SDP_BACKEND_FLAGS["mem_efficient"]:
+        if debug:
+            warnings.warn("Efficient attention has been runtime disabled.", UserWarning, stacklevel=2)
+        return False
+    if not _sdp_check_common(params, debug):
+        return False
+    q_dt = _sdp_dtype_str(params.query)
+    if q_dt not in ("float16", "bfloat16", "float32"):
+        if debug:
+            warnings.warn(
+                f"Expected query, key and value to all be of dtype: {{Half, BFloat16, Float}}. Got Query dtype: {params.query.dtype}.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return False
+    mask = params.attn_mask
+    if mask is not None:
+        m_dt = _sdp_dtype_str(mask)
+        if _sdp_device_type(mask) != "cuda" or m_dt not in (q_dt, "bool"):
+            if debug:
+                warnings.warn("Efficient attention attn_mask must be on CUDA with matching dtype or bool.", UserWarning, stacklevel=2)
+            return False
+    return True
 
 
 def _api_mps_is_available():
