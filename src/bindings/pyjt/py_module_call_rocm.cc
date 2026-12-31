@@ -131,8 +131,9 @@ bool default_attribute_lookup(PyObject* module) {
 bool is_ordinary_rocm_var(PyObject* value) {
     if (!is_var(value)) return false;
     PyTypeObject* type = Py_TYPE(value);
-    if (type->tp_getattro != PyObject_GenericGetAttr
-            || type->tp_setattro != PyObject_GenericSetAttr
+    const auto info = tensor_type_dispatch_info(type);
+    if (!info.is_canonical_plain_no_protocol(/*allow_param_and_buffer=*/true)
+            || !info.has(TTF_STD_SETATTRO)
             || !default_attribute_lookup(value))
         return false;
     auto* tf_key = interned(k_torch_function, "__torch_function__");
@@ -145,12 +146,6 @@ bool is_ordinary_rocm_var(PyObject* value) {
     auto* st_key = interned(k_object_state, "_torch_object_state");
     if (!tf_key || !td_key || !wm_key || !jtd_key || !s0d_key || !own_key || !cpu_key || !st_key)
         return false;
-    if (!is_canonical_plain_torch_type(type, /*allow_param_and_buffer=*/true)) return false;
-    if (!is_canonical_disabled_torch_function(type)) return false;
-    for (PyObject* hook_key : {td_key, wm_key, jtd_key}) {
-        auto* hook = _PyType_Lookup(type, hook_key);
-        if (hook && hook != Py_None) return false;
-    }
     auto** dict = _PyObject_GetDictPtr(value);
     if (dict && *dict) {
         for (PyObject* marker : {wm_key, s0d_key, own_key, cpu_key, jtd_key, tf_key, td_key}) {

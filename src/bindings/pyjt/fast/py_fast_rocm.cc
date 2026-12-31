@@ -532,8 +532,7 @@ PyObject* try_rocm_fast_gelu(PyObject* x, Var* var, NanoString own, bool low) {
             && var->is_contiguous() && !var->storage_offset_bytes
             && var->placement.explicit_backend && var->placement.device.backend == BackendId::Rocm
             && GET_INITED_FLAG(VarHolder, 1, x)
-            && is_canonical_plain_torch_type(Py_TYPE(x), /*allow_param_and_buffer=*/false)
-            && Py_TYPE(x)->tp_getattro == PyObject_GenericGetAttr))
+            && tensor_type_dispatch_info(Py_TYPE(x)).is_canonical_plain_no_protocol(/*allow_param_and_buffer=*/false)))
         return nullptr;
     static auto* wrapper_key = PyUnicode_InternFromString("_torch_wrapper_meta");
     static auto* jtd_key = PyUnicode_InternFromString("_jt_op_dispatch");
@@ -545,12 +544,6 @@ PyObject* try_rocm_fast_gelu(PyObject* x, Var* var, NanoString own, bool low) {
     static auto* state_key = PyUnicode_InternFromString("_torch_object_state");
     if (!wrapper_key || !jtd_key || !tf_key || !td_key || !scalar_0d_key
             || !data_owner_key || !force_cpu_key || !state_key)
-        return nullptr;
-    for (PyObject* hook_key : {wrapper_key, jtd_key, td_key}) {
-        auto* hook = _PyType_Lookup(Py_TYPE(x), hook_key);
-        if (hook && hook != Py_None) return nullptr;
-    }
-    if (!is_canonical_disabled_torch_function(Py_TYPE(x)))
         return nullptr;
     auto** attrs = _PyObject_GetDictPtr(x);
     if (attrs && *attrs) {
