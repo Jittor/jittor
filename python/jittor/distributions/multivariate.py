@@ -27,10 +27,11 @@ class Dirichlet(Distribution):
         # torch parity: sample_shape + batch_shape + event_shape. Gamma-draw at the
         # FULL shape (concentration broadcasts in) then normalize over the event axis;
         # was: sample_shape alone, which dropped batch dims and crashed when batched.
+        from jittor._core.dtypes import dtype_name
         from jittor.math_util.gamma import sample_gamma
         a = self.concentration
         shape = _full_shape(sample_shape, self.batch_shape, self.event_shape)
-        g = sample_gamma(a, shape)
+        g = sample_gamma(a, shape, dtype=dtype_name(a.dtype))
         return g / g.sum(-1, keepdims=True)
 
     def log_prob(self, value):

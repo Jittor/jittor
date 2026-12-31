@@ -605,15 +605,36 @@ def _to_float(x: Var) -> Var:
 
 
 class Finfo:
-    pass
+    def __init__(self, *, bits, min_v, max_v, eps, tiny, resolution, dtype):
+        self.bits = bits
+        self.min = min_v
+        self.max = max_v
+        self.eps = eps
+        self.tiny = tiny
+        self.smallest_normal = tiny
+        self.resolution = resolution
+        self.dtype = dtype
+
+    def __repr__(self):
+        return (
+            f"finfo(resolution={self.resolution}, min={self.min}, max={self.max}, "
+            f"eps={self.eps}, tiny={self.tiny}, dtype={self.dtype})"
+        )
 
 
-bfloat16_finfo = Finfo()
+bfloat16_finfo = Finfo(
+    bits=16,
+    min_v=-3.3895313892515355e38,
+    max_v=3.3895313892515355e38,
+    eps=0.0078125,
+    tiny=1.1754943508222875e-38,
+    resolution=0.01,
+    dtype="bfloat16",
+)
 
 def finfo(dtype):
-    import jittor as jt
     if _jittor_dtype_name(dtype) == "bfloat16":
-        return jt.misc.bfloat16_finfo
+        return bfloat16_finfo
     if callable(dtype) and hasattr(dtype, "__name__"):
         dtype = dtype.__name__.split('.')[-1]
     else:

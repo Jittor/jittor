@@ -17,16 +17,29 @@ def _native_distribution_call(name, arguments):
         return implementation(*arguments)
 
 
-def kl_divergence(cur_dist, old_dist):
-    return _native_distribution_call("kl_divergence", (cur_dist, old_dist))
-
-
+def kl_divergence(cur_dist, old_dist): return _native_distribution_call("kl_divergence", (cur_dist, old_dist))
 def broadcast_all(*values):
-    return _native_distribution_call("broadcast_all", values)
+    from numbers import Number as _Number
+    from jittor.distributions._utils import _check_runtime_broadcast_shapes
+    ctx = get_install_context(jt)
+    target = ctx.target_namespace
+    is_tlike = lambda v: isinstance(v, jt.Var) or hasattr(v, "__torch_function__")
+    if not all(is_tlike(v) or isinstance(v, _Number) for v in values):
+        raise ValueError(
+            "Input arguments must all be instances of Number, "
+            "torch.Tensor or objects implementing __torch_function__."
+        )
+    if not values:
+        return ()
+    if not all(is_tlike(v) for v in values):
+        first = next((v for v in values if isinstance(v, jt.Var)), None)
+        opts = {"dtype": first.dtype, "device": first.device} if first is not None else {"dtype": target.get_default_dtype()}
+        values = tuple(v if is_tlike(v) else target.tensor(v, **opts) for v in values)
+    _check_runtime_broadcast_shapes([v for v in values if isinstance(v, jt.Var)])
+    return target.broadcast_tensors(*values)
 
 
-def simple_presum(x):
-    return _native_distribution_call("simple_presum", (x,))
+def simple_presum(x): return _native_distribution_call("simple_presum", (x,))
 
 
 DISTRIBUTION_FUNCTIONS = MappingProxyType({
@@ -35,11 +48,9 @@ DISTRIBUTION_FUNCTIONS = MappingProxyType({
     "simple_presum": simple_presum,
 })
 
-
 def _tensor_type():
     context = get_install_context(jt, required=False)
     return None if context is None else context.target_namespace.Var
-
 
 def _sampling_scope(function):
     @wraps(function)
@@ -51,7 +62,6 @@ def _sampling_scope(function):
         with scope:
             return function(self, *args, **kwargs)
     return call
-
 
 def unsupported_register_kl(*args, **kwargs):
     raise NotImplementedError("this distribution backend has no KL registration support")
@@ -546,11 +556,17 @@ class StudentT(jt.distributions.Distribution):
     @property
     def mode(self): return self.loc
     @property
-    def mean(self): return self.loc
+    def mean(self):
+        with _scope_like(self._frontend_type, self.df): return jt.where(self.df > 1.0, self.loc, jt.full_like(self.loc, float("nan")))
     @property
-    def variance(self): return self.scale * self.scale * self.df / jt.clamp(self.df - 2.0, min_v=1e-6)
+    def variance(self):
+        with _scope_like(self._frontend_type, self.df):
+            denom = jt.where(self.df > 2.0, self.df - 2.0, jt.ones_like(self.df))
+            var = jt.where(self.df > 2.0, self.scale * self.scale * self.df / denom, jt.full_like(self.df, float("inf")))
+            return jt.where(self.df > 1.0, var, jt.full_like(self.df, float("nan")))
     @property
-    def stddev(self): return self.variance.sqrt()
+    def stddev(self):
+        with _scope_like(self._frontend_type, self.df): return self.variance.sqrt()
 
     @_sampling_scope
     def log_prob(self, value):
@@ -596,11 +612,13 @@ class NegativeBinomial(jt.distributions.Distribution):
             raise ValueError("Either `probs` or `logits` must be specified, but not both.")
         ref = next((v for v in (probs, logits, total_count) if isinstance(v, jt.Var)), None)
         with _scope_like(self._frontend_type, ref):
+            from jittor.distributions._utils import _clamp_probs
             if logits is None:
                 self.total_count, self.probs = _broadcast_vars(total_count, probs)
                 if str(self.total_count.dtype) != str(self.probs.dtype):
                     self.total_count = self.total_count.cast(self.probs.dtype)
-                self.logits = jt.log(jt.clamp(self.probs, min_v=1e-6)) - jt.log(jt.clamp(1.0 - self.probs, min_v=1e-6))
+                p_c = _clamp_probs(self.probs)
+                self.logits = jt.log(p_c) - jt.log1p(-p_c)
             else:
                 self.total_count, self.logits = _broadcast_vars(total_count, logits)
                 if str(self.total_count.dtype) != str(self.logits.dtype):
@@ -611,38 +629,29 @@ class NegativeBinomial(jt.distributions.Distribution):
 
     @property
     def mode(self):
-        return jt.floor(jt.clamp(self.total_count - 1.0, min_v=0.0) * jt.exp(self.logits))
-
+        with _scope_like(self._frontend_type, self.logits): return jt.floor(jt.clamp(self.total_count - 1.0, min_v=0.0) * jt.exp(self.logits))
     @property
     def mean(self):
-        return self.total_count * jt.exp(self.logits)
-
+        with _scope_like(self._frontend_type, self.logits): return self.total_count * jt.exp(self.logits)
     @property
     def variance(self):
-        return self.mean / jt.clamp(1.0 - self.probs, min_v=1e-6)
+        with _scope_like(self._frontend_type, self.logits): return self.mean / jt.sigmoid(-self.logits)
 
     @_sampling_scope
     def log_prob(self, value):
-        v = value if isinstance(value, jt.Var) else jt.array(value).cast(self.probs.dtype)
-        log_unnormalized = v * jt.log(jt.clamp(self.probs, min_v=1e-6)) + self.total_count * jt.log(
-            jt.clamp(1.0 - self.probs, min_v=1e-6)
-        )
+        v = _as_float_var(value, self.logits)
+        log_unnorm = self.total_count * jt.nn.log_sigmoid(-self.logits) + v * jt.nn.log_sigmoid(self.logits)
         tc_plus_v = self.total_count + v
         log_norm = jt.lgamma.apply(tc_plus_v) - jt.lgamma.apply(1.0 + v) - jt.lgamma.apply(self.total_count)
-        log_norm = jt.where(tc_plus_v == 0.0, jt.zeros_like(log_norm), log_norm)
-        return log_unnormalized + log_norm
+        return log_unnorm + jt.where(tc_plus_v == 0.0, jt.zeros_like(log_norm), log_norm)
 
     @_sampling_scope
     def sample(self, sample_shape=()):
         shape = Gumbel._sample_shape(sample_shape, self.batch_shape)
         return jt.floor(jt.clamp(self.mean + jt.randn(shape) * self.variance.sqrt(), min_v=0.0)).stop_grad()
 
-
 def _scope_like(target, reference):
-    if target is None:
-        return nullcontext()
-    return tensor_frontend(target, like=reference)
-
+    return nullcontext() if target is None else tensor_frontend(target, like=reference)
 
 def _as_float_var(value, reference=None):
     if isinstance(value, jt.Var):
@@ -653,7 +662,6 @@ def _as_float_var(value, reference=None):
     if dtype not in ("float32", "float64", "float16", "bfloat16"):
         dtype = "float32"
     return jt.array(value).cast(dtype)
-
 
 def _broadcast_vars(*values):
     ref = next((v for v in values if isinstance(v, jt.Var)), None)
@@ -695,10 +703,8 @@ class Binomial(jt.distributions.Distribution):
                 total_v, probs_v = _broadcast_vars(total_count, probs)
                 self.total_count = total_v
                 self.probs = probs_v
-                dname = str(probs_v.dtype).replace("torch.", "")
-                eps = {"float64": 2.220446049250313e-16, "float32": 1.1920929e-7,
-                       "float16": 9.765625e-4, "bfloat16": 7.8125e-3}.get(dname, 1.1920929e-7)
-                clamped = jt.clamp(probs_v, min_v=eps, max_v=1.0 - eps)
+                from jittor.distributions._utils import _clamp_probs
+                clamped = _clamp_probs(probs_v)
                 self.logits = jt.log(clamped) - jt.log1p(-clamped)
             else:
                 total_v, logits_v = _broadcast_vars(total_count, logits)
@@ -710,28 +716,20 @@ class Binomial(jt.distributions.Distribution):
         super().__init__(batch_shape=batch_shape, event_shape=(), validate_args=validate_args)
 
     @property
-    def param_shape(self):
-        return self._param.shape
-
+    def param_shape(self): return self._param.shape
     @property
     def mean(self):
-        with _scope_like(self._frontend_type, self._param):
-            return self.total_count * self.probs
-
+        with _scope_like(self._frontend_type, self._param): return self.total_count * self.probs
     @property
     def mode(self):
         with _scope_like(self._frontend_type, self._param):
             return jt.minimum(jt.floor((self.total_count + 1.0) * self.probs), self.total_count)
-
     @property
     def variance(self):
-        with _scope_like(self._frontend_type, self._param):
-            return self.total_count * self.probs * (1.0 - self.probs)
-
+        with _scope_like(self._frontend_type, self._param): return self.total_count * self.probs * (1.0 - self.probs)
     @property
     def stddev(self):
-        with _scope_like(self._frontend_type, self._param):
-            return self.variance.sqrt()
+        with _scope_like(self._frontend_type, self._param): return self.variance.sqrt()
 
     def expand(self, batch_shape, _instance=None):
         target_shape = tuple(int(s) for s in batch_shape)
