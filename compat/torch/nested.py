@@ -69,6 +69,9 @@ class _TorchSize(tuple):
             (d if isinstance(d, _RaggedSymInt) else index(d) for d in sizes),
         )
 
+    def __repr__(self):
+        return f"torch.Size({list(self)!r})"
+
     def numel(self):
         n = 1
         for d in self:

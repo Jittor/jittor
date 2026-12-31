@@ -2,6 +2,7 @@
 import os
 from typing import Any, Callable, Dict, Optional, Union
 from .portable import load, save
+from .torch_archive import _get_layout
 from .safetensors import _install_safetensors_shim as _install_safetensors_shim
 from ..fidelity import Fidelity, register_api_bindings
 from .security import add_safe_globals, get_safe_globals, clear_safe_globals, safe_globals
@@ -37,9 +38,6 @@ def install(ctx):
     module.safe_globals = safe_globals
     module.DEFAULT_PROTOCOL = DEFAULT_PROTOCOL
     module.MAP_LOCATION = MAP_LOCATION
-    def _get_layout(name):
-        attr = str(name).split(".")[-1]
-        return getattr(g, attr, getattr(g, "strided", name))
 
     module._is_zipfile = _is_zipfile
     module._get_layout = _get_layout

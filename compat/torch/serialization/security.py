@@ -96,6 +96,7 @@ _SAFE_GLOBALS = frozenset((
     ("jittor.compat.torch.types", "_restore_dtype"),
     ("jittor.compat.torch.types", "device"),
     ("torch", "dtype"), ("torch", "device"), ("torch", "Size"),
+    ("torch.serialization", "_get_layout"),
 ))
 
 
