@@ -671,7 +671,8 @@ bool kernel_clamp_is_default(const char* backend) {
 bool kernel_backend_sole_unconditional_named_candidate(
     const char* op, const char* backend,
     const char* module_name, const char* func_name,
-    const char* supports_func_name) {
+    const char* supports_func_name,
+    const char* supports_module_name) {
     if (!candidates_fn || !registered_ops || !module_name || !func_name) return false;
     if (!kernel_op_registered(op)) return false;
     const auto& entries = lookup(op, backend);
@@ -679,7 +680,8 @@ bool kernel_backend_sole_unconditional_named_candidate(
     const auto& entry = entries[0];
     if (entry.runtime_modes || entry.dtypes) return false;
     if (supports_func_name) {
-        if (!callable_matches_unwrapped_name(entry.supports, module_name, supports_func_name))
+        const char* sup_mod = supports_module_name ? supports_module_name : module_name;
+        if (!callable_matches_unwrapped_name(entry.supports, sup_mod, supports_func_name))
             return false;
     } else if (entry.supports) {
         return false;

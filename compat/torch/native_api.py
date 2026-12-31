@@ -126,7 +126,7 @@ class NativeOperation:
         "matmul": 1, "bmm": 2, "mul": 3, "multiply": 3,
         "sub": 4, "subtract": 4, "chunk": 5, "split": 6,
         "squeeze": 7, "unsqueeze": 8, "transpose": 9,
-        "permute": 10, "reshape": 11, "gather": 12,
+        "permute": 10, "reshape": 11, "gather": 12, "fft.rfft": 13, "fft.irfft": 14,
     }
 
     def __init__(self, name):
@@ -237,6 +237,9 @@ class NativeOperation:
                 if handled:
                     return res
         implementation = state["native_torch_operations"][self._operation_key]
+        if self._fast_op_kind in (13, 14) and not getattr(self, "_fast_fft_bound", False):
+            from .installers.numerical.signal import _bind_fast_fft_call
+            _bind_fast_fft_call(self, jittor_mod, tensor_type, context, state, implementation)
         if self._is_plain and out_target is None and (
                 not kwargs or (self._is_plain_kwargs and "input" not in kwargs and "out" not in kwargs)):
             if not kwargs:
@@ -570,6 +573,8 @@ def _install_cpp_fast_dispatch(context, target):
         swallowed("torch/native_api.py _install_cpp_fast_dispatch", exc)
 
     # 3. NativeOperation.__call__ C++ METH_FASTCALL dispatcher
+    from .installers.numerical.signal import _prepare_fast_fft_ops
+    _prepare_fast_fft_ops(_OPERATIONS, context, tensor_type)
     install_nop = getattr(core, "_install_fast_native_ops", None)
     if install_nop is not None:
         install_nop(NativeOperation, tensor_type, param_type, autocast_order,
@@ -750,17 +755,11 @@ def _install_cpp_fast_dispatch(context, target):
             conv_extra = (cudnn_conv2d_impl, conv2d_allowed, conv1d_width_impl) if (cudnn_conv2d_impl and conv2d_allowed) else None
 
             extras = {
-                "dropout": None,
-                "relu": res_offers,
-                "silu": (res_offers, silu_impl),
+                "dropout": None, "relu": res_offers, "silu": (res_offers, silu_impl),
                 "gelu": (res_offers, gelu_train_impl, gelu_inf_impl),
-                "softmax": softmax_v1_impl,
-                "log_softmax": softmax_v1_impl,
-                "rms_norm": rms_sr_extra,
-                "layer_norm": ln_inf_impl,
-                "conv2d": conv_extra,
-                "conv1d": conv_extra,
-                "embedding": None,
+                "softmax": softmax_v1_impl, "log_softmax": softmax_v1_impl,
+                "rms_norm": rms_sr_extra, "layer_norm": ln_inf_impl,
+                "conv2d": conv_extra, "conv1d": conv_extra, "embedding": None,
             }
             for fname, extra in extras.items():
                 orig_f = getattr(F, fname, None)

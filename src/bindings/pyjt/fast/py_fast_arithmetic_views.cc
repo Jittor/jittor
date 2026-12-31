@@ -920,6 +920,426 @@ PyObject* acl_plain_binary(PyObject* self, PyObject* other) {
     }
     return make_py_var_typed(type, std::move(out), false);
 }
+
+static bool acl_eager_rope_sole_ok() {
+    if (!acl_dispatch_owners_unchanged()) return false;
+    static uint64_t cached_epoch = 0;
+    static bool cached_sole = false;
+    const uint64_t cur_epoch = kernel_registry_epoch();
+    if (cached_epoch != cur_epoch) {
+        cached_sole = kernel_backend_sole_unconditional_named_candidate(
+            "nn.neox_rope.inference", "acl",
+            "jittor.backends.acl.kernels.neural", "neox_rope_acl");
+        cached_epoch = cur_epoch;
+    }
+    return cached_sole;
+}
+
+static bool acl_eager_concat_sole_ok() {
+    if (!acl_dispatch_owners_unchanged()) return false;
+    static uint64_t cached_epoch = 0;
+    static bool cached_sole = false;
+    const uint64_t cur_epoch = kernel_registry_epoch();
+    if (cached_epoch != cur_epoch) {
+        cached_sole = kernel_backend_sole_unconditional_named_candidate(
+            "tensor.concat", "acl",
+            "jittor.backends.acl.kernels.tensor", "concat")
+            && kernel_backend_has_no_candidates("tensor.cat_exclusive_cumprod", "acl");
+        cached_epoch = cur_epoch;
+    }
+    return cached_sole;
+}
+
+static bool acl_pending_or_ready_placement_ok(const Var* v) {
+    if (!v || v->is_meta || v->flag(VarFlags::_execution_failed)) return false;
+    if (v->is_finished()) return acl_eager_var_placement_ok(v);
+    if (v->placement.explicit_backend) {
+        if (v->placement.device.backend != BackendId::Acl) return false;
+        if (v->device_id >= 0 && v->placement.device.index >= 0
+                && v->device_id != v->placement.device.index)
+            return false;
+        return true;
+    }
+    return runtime_use_cuda() && !frontend_placement_request().explicit_backend;
+}
+
+static bool acl_shapes_broadcastable(const NanoVector& a, const NanoVector& b) {
+    const int na = static_cast<int>(a.size());
+    const int nb = static_cast<int>(b.size());
+    const int n = na < nb ? na : nb;
+    for (int i = 1; i <= n; ++i) {
+        const int64 da = a[na - i];
+        const int64 db = b[nb - i];
+        if (da != db && da != 1 && db != 1) return false;
+    }
+    return true;
+}
+
+static bool can_eager_acl_rope_table_var(PyObject* obj, Var*& out_var, int& dev_id) {
+    if (!is_plain_frontend_var(obj) || has_blocking_torch_wrapper_state(obj))
+        return false;
+    auto* vh = GET_RAW_PTR(VarHolder, obj);
+    Var* v = vh->var;
+    if (!v || !v->is_finished() || !v->mem_ptr || !v->allocator || !v->allocator->is_cuda()
+            || v->storage_offset_bytes != 0 || v->num <= 0
+            || v->flag(VarFlags::_execution_failed))
+        return false;
+    const int d = v->device_id < 0 ? allocation_device(v->allocator).index : v->device_id;
+    if (d < 0 || d >= 64) return false;
+    out_var = v;
+    dev_id = d;
+    return true;
+}
+
+static PyObject* try_acl_eager_rope_add_pair(PyObject* product_obj, PyObject* sin_term_obj,
+                                             PyObject* tag) {
+    if (!PyTuple_CheckExact(tag) || PyTuple_GET_SIZE(tag) != 2)
+        return none();
+    PyObject* src_obj = PyTuple_GET_ITEM(tag, 0);
+    PyObject* sin_obj = PyTuple_GET_ITEM(tag, 1);
+    Py_INCREF(src_obj);
+    PyObjHolder hold_src(src_obj);
+    Py_INCREF(sin_obj);
+    PyObjHolder hold_sin(sin_obj);
+    if (!is_exact_canonical_frontend_var(product_obj)
+            || !is_exact_canonical_frontend_var(sin_term_obj)
+            || !is_exact_canonical_frontend_var(src_obj)
+            || !is_exact_canonical_frontend_var(sin_obj)
+            || has_blocking_torch_wrapper_state(product_obj)
+            || has_blocking_torch_wrapper_state(sin_term_obj))
+        return none();
+    if (!acl_eager_rope_sole_ok())
+        return none();
+    PyObject* cos_raw = neox_rope_cosine(product_obj, src_obj);
+    if (!cos_raw) return nullptr;
+    PyObjHolder cos_hold(cos_raw);
+    if (cos_raw == Py_None || !is_exact_canonical_frontend_var(cos_raw))
+        return none();
+    // Revalidate all underlying Vars after callback-capable checks.
+    Var* src_v = nullptr;
+    Var* sin_v = nullptr;
+    Var* cos_v = nullptr;
+    int src_dev = -1, sin_dev = -1, cos_dev = -1;
+    if (!can_eager_cuda_var(src_obj, src_v, src_dev, true)
+            || !can_eager_acl_rope_table_var(sin_obj, sin_v, sin_dev)
+            || !can_eager_acl_rope_table_var(cos_raw, cos_v, cos_dev)
+            || src_dev != sin_dev || cos_dev != src_dev
+            || src_dev < 0 || src_dev >= 64)
+        return none();
+    Var* prod_v = GET_RAW_PTR(VarHolder, product_obj)->var;
+    Var* st_v = GET_RAW_PTR(VarHolder, sin_term_obj)->var;
+    if (!prod_v || !st_v || prod_v->is_finished() || st_v->is_finished()
+            || prod_v->shape != src_v->shape || st_v->shape != src_v->shape)
+        return none();
+    Op* st_mul = st_v->input();
+    if (!st_mul || !st_mul->is_op(op_ids::binary()) || st_mul->ns != ns_multiply
+            || st_mul->inputs().size() < 2)
+        return none();
+    auto strip_bcast = [](Var* v) -> Var* {
+        while (v && !v->is_finished()) {
+            Op* op = v->input();
+            if (!op || !op->is_op(op_ids::broadcast_to()) || op->_inputs.empty())
+                break;
+            v = op->input(0);
+        }
+        return v;
+    };
+    auto matches_sin = [&](Var* v) -> bool {
+        if (v == sin_v) return true;
+        if (!v || !v->is_finished() || v->dtype() != sin_v->dtype()
+                || v->mem_ptr != sin_v->mem_ptr
+                || !v->shares_allocation_with(sin_v))
+            return false;
+        const size_t vn = v->shape.size();
+        const size_t sn = sin_v->shape.size();
+        if (sn > vn) return false;
+        const size_t pad = vn - sn;
+        for (size_t idx = 0; idx < vn; ++idx) {
+            if (v->shape[idx] <= 1) continue;
+            if (idx < pad) {
+                if (v->storage_stride(idx) != 0) return false;
+            } else {
+                const int64 sd = sin_v->shape[idx - pad];
+                if (sd == 1) {
+                    if (v->storage_stride(idx) != 0) return false;
+                } else if (v->shape[idx] != sd
+                        || v->storage_stride(idx) != sin_v->storage_stride(idx - pad)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    Var* st_l = strip_bcast(st_mul->input(0));
+    Var* st_r = strip_bcast(st_mul->input(1));
+    Var* rot_in = matches_sin(st_l) ? st_r : (matches_sin(st_r) ? st_l : nullptr);
+    if (!rot_in || rot_in->is_finished() || rot_in->shape != src_v->shape)
+        return none();
+    // P1-1: Validate that rot_in is genuinely an unmodified rotate_half(src_v)
+    // concat expression, never a custom concat override or mutated intermediate.
+    Op* rot_op = rot_in->input();
+    static const OpId mapped_concat_id = get_op_id("mapped_concat");
+    if (!rot_op || rot_op->_inputs.size() != 2 || !rot_op->is_op(mapped_concat_id))
+        return none();
+    Var* r_neg = rot_op->input(0);
+    Var* r_pos = rot_op->input(1);
+    if (!r_neg || !r_pos || r_neg->shape != r_pos->shape
+            || r_neg->shape.size() != 4 || r_neg->shape[3] * 2 != src_v->shape[3])
+        return none();
+    VarPtr matched_src = matching_rotate_half_source_owned(r_neg, r_pos, 3);
+    if (!matched_src || matched_src.ptr != src_v)
+        return none();
+    static PyObject* k_rope_sin_stamp = PyUnicode_InternFromString("_jt_rope_sin_stamp");
+    if (PyObject* raw_stamp = k_rope_sin_stamp ? arithmetic_offer(sin_term_obj, k_rope_sin_stamp) : nullptr) {
+        if (!PyTuple_CheckExact(raw_stamp) || PyTuple_GET_SIZE(raw_stamp) != 8)
+            return none();
+        auto check_u64 = [](PyObject* item, uint64 expected) -> bool {
+            if (!PyLong_CheckExact(item)) return false;
+            unsigned long long val = PyLong_AsUnsignedLongLong(item);
+            if (val == static_cast<unsigned long long>(-1) && PyErr_Occurred()) {
+                PyErr_Clear();
+                return false;
+            }
+            return static_cast<uint64>(val) == expected;
+        };
+        auto* st_h = GET_RAW_PTR(VarHolder, sin_term_obj);
+        auto* src_h = GET_RAW_PTR(VarHolder, src_obj);
+        auto* sin_h = GET_RAW_PTR(VarHolder, sin_obj);
+        if (!check_u64(PyTuple_GET_ITEM(raw_stamp, 0), reinterpret_cast<uintptr_t>(st_v))
+                || !check_u64(PyTuple_GET_ITEM(raw_stamp, 1), st_h->autograd_version())
+                || !check_u64(PyTuple_GET_ITEM(raw_stamp, 2), reinterpret_cast<uintptr_t>(src_v))
+                || !check_u64(PyTuple_GET_ITEM(raw_stamp, 3), src_h->autograd_version())
+                || !check_u64(PyTuple_GET_ITEM(raw_stamp, 4), reinterpret_cast<uintptr_t>(sin_v))
+                || !check_u64(PyTuple_GET_ITEM(raw_stamp, 5), sin_h->autograd_version())
+                || !check_u64(PyTuple_GET_ITEM(raw_stamp, 6), reinterpret_cast<uintptr_t>(rot_in))
+                || !check_u64(PyTuple_GET_ITEM(raw_stamp, 7),
+                              rot_in->autograd_alias ? *rot_in->autograd_alias->version : 0))
+            return none();
+    }
+    if (!acl_eager_var_placement_ok(src_v)
+            || !acl_eager_var_placement_ok(cos_v)
+            || !acl_eager_var_placement_ok(sin_v))
+        return none();
+    const bool keep_implicit = !src_v->placement.explicit_backend
+        && !cos_v->placement.explicit_backend
+        && !sin_v->placement.explicit_backend;
+    VarPtr out;
+    {
+        FastEagerCudaScope scope(src_dev, true);
+        if (!scope.try_entry.owns) return none();
+        out = alloc_cuda_var(src_v->shape, src_v->dtype(), src_dev, false);
+        if (keep_implicit) out->placement = TensorPlacement{};
+        StepTraceDirectOpScope trace("acl_eager_rope", src_dev, out->size);
+        if (!acl_eager_rope(src_v, cos_v, sin_v, out.ptr))
+            return none();
+    }
+    return wrap_like(src_obj, new VarHolder(std::move(out)));
+}
+
+template <int Code>
+PyObject* acl_eager_rope_binary(PyObject* self, PyObject* other) {
+    if (Code != B_ADD && Code != B_RADD) return none();
+    if (accelerator_backend_id() != BackendId::Acl
+            || !runtime_flag_no_grad() || !acl_eager_autocast_clear()
+            || keep_graph || amp_reg || save_mem || profiler_enable
+            || step_trace_active() || graph_capture_active() || state_capture_active()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || !rope_sin_key)
+        return none();
+    if (Py_TYPE(self) != reinterpret_cast<PyTypeObject*>(eager_tensor_type)
+            || Py_TYPE(other) != Py_TYPE(self)
+            || Py_TYPE(self)->tp_getattro != PyObject_GenericGetAttr
+            || !GET_INITED_FLAG(VarHolder, 1, self)
+            || !GET_INITED_FLAG(VarHolder, 1, other))
+        return none();
+    PyObject* raw_tag = arithmetic_offer(other, rope_sin_key);
+    if (raw_tag) {
+        Py_INCREF(raw_tag);
+        PyObjHolder hold_tag(raw_tag);
+        PyObject* res = try_acl_eager_rope_add_pair(self, other, hold_tag.obj);
+        if (!res || res != Py_None) return res;
+        Py_DECREF(res);
+    }
+    raw_tag = arithmetic_offer(self, rope_sin_key);
+    if (raw_tag) {
+        Py_INCREF(raw_tag);
+        PyObjHolder hold_tag(raw_tag);
+        PyObject* res = try_acl_eager_rope_add_pair(other, self, hold_tag.obj);
+        if (!res || res != Py_None) return res;
+        Py_DECREF(res);
+    }
+    return none();
+}
+
+template <int Code>
+PyObject* acl_lazy_rope_mul(PyObject* self, PyObject* other) {
+    if (Code != B_MUL && Code != B_RMUL) return none();
+    if (accelerator_backend_id() != BackendId::Acl || !runtime_use_cuda()
+            || !runtime_flag_no_grad() || !acl_eager_autocast_clear()
+            || keep_graph || amp_reg || save_mem || profiler_enable
+            || step_trace_active() || graph_capture_active() || state_capture_active()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || !rotate_half_key || !rope_sin_key)
+        return none();
+    auto* type = reinterpret_cast<PyTypeObject*>(eager_tensor_type);
+    if (Py_TYPE(self) != type || Py_TYPE(other) != type
+            || type->tp_getattro != PyObject_GenericGetAttr
+            || !GET_INITED_FLAG(VarHolder, 1, self)
+            || !GET_INITED_FLAG(VarHolder, 1, other)
+            || has_blocking_torch_wrapper_state(self)
+            || has_blocking_torch_wrapper_state(other))
+        return none();
+    static unsigned int clean_version = 0;
+    if (!clean_version || !PyType_HasFeature(type, Py_TPFLAGS_VALID_VERSION_TAG)
+            || clean_version != type->tp_version_tag) {
+        for (auto* key : add_offers)
+            if (_PyType_Lookup(type, key)) return none();
+        for (auto* key : mul_offers)
+            if (_PyType_Lookup(type, key)) return none();
+        static auto* nhwc_key = PyUnicode_InternFromString("_jt_nhwc_norm");
+        if (_PyType_Lookup(type, rotate_half_key) || _PyType_Lookup(type, nhwc_key))
+            return none();
+        if (PyType_HasFeature(type, Py_TPFLAGS_VALID_VERSION_TAG))
+            clean_version = type->tp_version_tag;
+    }
+    static PyObject* rotate_half_stamp_key = PyUnicode_InternFromString("_jt_rotate_half_stamp");
+    auto dict_allowed = [](PyObject* obj, PyObject*& rot_src) -> bool {
+        rot_src = nullptr;
+        auto** dp = _PyObject_GetDictPtr(obj);
+        if (!dp || !*dp) return true;
+        PyObject* d = *dp;
+        const Py_ssize_t sz = PyDict_GET_SIZE(d);
+        if (sz == 0) return true;
+        Py_ssize_t allowed = 0;
+        if (ext_mutable_key && PyDict_GetItem(d, ext_mutable_key) == Py_True)
+            ++allowed;
+        if (PyObject* rs = PyDict_GetItem(d, rotate_half_key)) {
+            rot_src = rs;
+            ++allowed;
+            if (rotate_half_stamp_key && PyDict_GetItem(d, rotate_half_stamp_key))
+                ++allowed;
+        }
+        return allowed == sz;
+    };
+    PyObject* rot_self = nullptr;
+    PyObject* rot_other = nullptr;
+    if (!dict_allowed(self, rot_self) || !dict_allowed(other, rot_other))
+        return none();
+    if (rot_self && rot_other)
+        return none();
+    const bool has_rot = (rot_self != nullptr || rot_other != nullptr);
+    PyObjHolder hold_rot_src;
+    if (has_rot) {
+        PyObject* raw_src = rot_self ? rot_self : rot_other;
+        Py_INCREF(raw_src);
+        hold_rot_src.assign(raw_src);
+    }
+    GraphEntryScope entry{true};
+    if (frontend_placement_request().explicit_backend) return none();
+    Var* a = GET_RAW_PTR(VarHolder, self)->var;
+    Var* b = GET_RAW_PTR(VarHolder, other)->var;
+    if (!a || !b || a->num <= 0 || b->num <= 0) return none();
+    const NanoString dt = a->dtype();
+    if (b->dtype() != dt
+            || (dt != ns_float32 && dt != ns_float16
+                && !(dt == ns_bfloat16 && acl_soc_supports_bfloat16())))
+        return none();
+    const size_t na = a->shape.size();
+    const size_t nb = b->shape.size();
+    if (na < 1 || na > 4 || nb < 1 || nb > 4 || (na != 4 && nb != 4))
+        return none();
+    if (!has_rot && (!a->is_finished() || !b->is_finished() || a->shape == b->shape))
+        return none();
+    if (dt == ns_float32 && ((na == 3 && !a->is_contiguous()) || (nb == 3 && !b->is_contiguous())))
+        return none();
+    if (!acl_pending_or_ready_placement_ok(a) || !acl_pending_or_ready_placement_ok(b)
+            || a->placement != b->placement)
+        return none();
+    auto eff_dev = [](const Var* v) -> int {
+        if (v->is_finished() && v->allocator) return allocation_device(v->allocator).index;
+        if (v->placement.explicit_backend && v->placement.device.index >= 0)
+            return v->placement.device.index;
+        return v->device_id >= 0 ? v->device_id : current_device();
+    };
+    if (eff_dev(a) != eff_dev(b)) return none();
+    if (!acl_shapes_broadcastable(a->shape, b->shape)) return none();
+    Var* lhs = (Code % 2) ? b : a;
+    Var* rhs = (Code % 2) ? a : b;
+    TensorPlacementScope placement_scope(a->placement);
+    FrontendPrecisionGuard precision_scope(type);
+    PyObjHolder result(make_py_var_typed(type, make_eager_binary(lhs, rhs, ns_multiply), true));
+    if (!result.obj) return nullptr;
+    if (has_rot) {
+        PyObject* rot_obj = rot_self ? self : other;
+        PyObject* factor = rot_self ? other : self;
+        Var* rot_v = rot_self ? a : b;
+        Var* fac_v = rot_self ? b : a;
+        bool rot_valid = false;
+        if (is_exact_canonical_frontend_var(hold_rot_src.obj)
+                && rot_v && !rot_v->is_finished()) {
+            Var* src_v = GET_RAW_PTR(VarHolder, hold_rot_src.obj)->var;
+            Op* rot_op = rot_v->input();
+            static const OpId mapped_concat_id = get_op_id("mapped_concat");
+            if (src_v && rot_op && rot_op->_inputs.size() == 2
+                    && rot_op->is_op(mapped_concat_id)) {
+                Var* r_neg = rot_op->input(0);
+                Var* r_pos = rot_op->input(1);
+                if (r_neg && r_pos && r_neg->shape == r_pos->shape
+                        && r_neg->shape.size() == 4
+                        && r_neg->shape[3] * 2 == src_v->shape[3]) {
+                    VarPtr matched = matching_rotate_half_source_owned(r_neg, r_pos, 3);
+                    rot_valid = (matched && matched.ptr == src_v);
+                }
+            }
+            if (rot_valid && rotate_half_stamp_key) {
+                if (PyObject* raw_st = arithmetic_offer(rot_obj, rotate_half_stamp_key)) {
+                    auto check_u64 = [](PyObject* item, uint64 expected) -> bool {
+                        if (!PyLong_CheckExact(item)) return false;
+                        unsigned long long val = PyLong_AsUnsignedLongLong(item);
+                        if (val == static_cast<unsigned long long>(-1) && PyErr_Occurred()) {
+                            PyErr_Clear();
+                            return false;
+                        }
+                        return static_cast<uint64>(val) == expected;
+                    };
+                    auto* rot_h = GET_RAW_PTR(VarHolder, rot_obj);
+                    auto* src_h = GET_RAW_PTR(VarHolder, hold_rot_src.obj);
+                    if (!PyTuple_CheckExact(raw_st) || PyTuple_GET_SIZE(raw_st) != 4
+                            || !check_u64(PyTuple_GET_ITEM(raw_st, 0), reinterpret_cast<uintptr_t>(rot_v))
+                            || !check_u64(PyTuple_GET_ITEM(raw_st, 1), rot_h->autograd_version())
+                            || !check_u64(PyTuple_GET_ITEM(raw_st, 2), reinterpret_cast<uintptr_t>(src_v))
+                            || !check_u64(PyTuple_GET_ITEM(raw_st, 3), src_h->autograd_version()))
+                        rot_valid = false;
+                }
+            }
+        }
+        if (rot_valid) {
+            PyObjHolder offer(PyTuple_Pack(2, hold_rot_src.obj, factor));
+            if (!offer.obj) return nullptr;
+            if (PyObject_SetAttr(result.obj, rope_sin_key, offer.obj) < 0) return nullptr;
+            static PyObject* k_rope_sin_stamp = PyUnicode_InternFromString("_jt_rope_sin_stamp");
+            if (k_rope_sin_stamp) {
+                auto* res_h = GET_RAW_PTR(VarHolder, result.obj);
+                auto* src_h = GET_RAW_PTR(VarHolder, hold_rot_src.obj);
+                auto* fac_h = GET_RAW_PTR(VarHolder, factor);
+                auto* rot_h = GET_RAW_PTR(VarHolder, rot_obj);
+                PyObjHolder stamp(Py_BuildValue(
+                    "(KKKKKKKK)",
+                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(res_h->var)),
+                    static_cast<unsigned long long>(res_h->autograd_version()),
+                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(src_h->var)),
+                    static_cast<unsigned long long>(src_h->autograd_version()),
+                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(fac_v)),
+                    static_cast<unsigned long long>(fac_h->autograd_version()),
+                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(rot_v)),
+                    static_cast<unsigned long long>(rot_h->autograd_version())));
+                if (!stamp.obj) return nullptr;
+                if (PyObject_SetAttr(result.obj, k_rope_sin_stamp, stamp.obj) < 0) return nullptr;
+            }
+        }
+    }
+    return result.release();
+}
 #endif
 
 template <int Code>
@@ -938,6 +1358,14 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
     try {
         PyObjHolder result(acl_plain_binary<Code>(self, other));
         if (!result.obj || result.obj != Py_None) return result.release();
+        if (Code == B_ADD || Code == B_RADD) {
+            PyObjHolder rope_res(acl_eager_rope_binary<Code>(self, other));
+            if (!rope_res.obj || rope_res.obj != Py_None) return rope_res.release();
+        }
+        if (Code == B_MUL || Code == B_RMUL) {
+            PyObjHolder rope_mul(acl_lazy_rope_mul<Code>(self, other));
+            if (!rope_mul.obj || rope_mul.obj != Py_None) return rope_mul.release();
+        }
     } catch (const std::exception& error) {
         if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
         return nullptr;
@@ -1406,6 +1834,57 @@ PyObject* eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObje
                                 }
                             }
                         }
+                    } else if (count == 2 && (axis == -1 || axis == 3)
+                            && !keep_graph && !graph_capture_active() && !state_capture_active()
+                            && async_exec_inflight.load(std::memory_order_acquire) == 0
+                            && acl_eager_autocast_clear()
+                            && !frontend_placement_request().explicit_backend
+                            && rotate_half_key && concat_selector_unchanged()
+                            && acl_eager_concat_sole_ok() && acl_eager_rope_sole_ok()) {
+                        auto* type = reinterpret_cast<PyTypeObject*>(PyTuple_GET_ITEM(state, 0));
+                        if (Py_TYPE(items[0]) == type && Py_TYPE(items[1]) == type
+                                && type->tp_getattro == PyObject_GenericGetAttr
+                                && GET_INITED_FLAG(VarHolder, 1, items[0])
+                                && GET_INITED_FLAG(VarHolder, 1, items[1])
+                                && !has_blocking_torch_wrapper_state(items[0])
+                                && !has_blocking_torch_wrapper_state(items[1])) {
+                            GraphEntryScope entry{true};
+                            Var* neg_v = GET_RAW_PTR(VarHolder, items[0])->var;
+                            Var* pos_v = GET_RAW_PTR(VarHolder, items[1])->var;
+                            if (neg_v && pos_v && !neg_v->is_finished()
+                                    && neg_v->shape.size() == 4 && pos_v->shape.size() == 4
+                                    && neg_v->shape == pos_v->shape && neg_v->num > 0
+                                    && neg_v->dtype() == pos_v->dtype()
+                                    && (neg_v->dtype() == ns_float32 || neg_v->dtype() == ns_float16
+                                        || (neg_v->dtype() == ns_bfloat16 && acl_soc_supports_bfloat16()))
+                                    && acl_pending_or_ready_placement_ok(neg_v)
+                                    && acl_pending_or_ready_placement_ok(pos_v)
+                                    && neg_v->placement == pos_v->placement
+                                    && can_read_original_storage(neg_v)
+                                    && can_read_original_storage(pos_v)) {
+                                VarPtr source = matching_rotate_half_source_owned(neg_v, pos_v, 3);
+                                if (source && source->dtype() == neg_v->dtype()
+                                        && acl_pending_or_ready_placement_ok(source.ptr)
+                                        && source->placement == pos_v->placement) {
+                                    PyObjHolder original;
+                                    {
+                                        PyTensorFrontendScope scope(items[1]);
+                                        original.assign(to_py_object<VarHolder*>(new VarHolder(std::move(source))));
+                                    }
+                                    if (!original.obj) return nullptr;
+                                    static auto make_mapped_concat =
+                                        op_constructor<VarPtr, vector<Var*>&&, int>("mapped_concat");
+                                    TensorPlacementScope placement_scope(pos_v->placement);
+                                    FrontendPrecisionGuard precision_scope(type);
+                                    PyObjHolder out(make_py_var_typed(
+                                        type, make_mapped_concat({neg_v, pos_v}, 3), true));
+                                    if (!out.obj) return nullptr;
+                                    if (PyObject_SetAttr(out.obj, rotate_half_key, original.obj) < 0)
+                                        return nullptr;
+                                    return out.release();
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1451,20 +1930,20 @@ PyObject* eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObje
                                                    GET_RAW_PTR(VarHolder, items[i])->var);
                     }
                     if (plain) {
-                        Var* source = nullptr;
+                        VarPtr source;
                         if (count == 2 && (axis == -1 || axis == 3)) {
                             Var* negative = GET_RAW_PTR(VarHolder, items[0])->var;
                             Var* positive = GET_RAW_PTR(VarHolder, items[1])->var;
                             if (can_read_original_storage(negative) && can_read_original_storage(positive))
-                                source = matching_rotate_half_source(negative, positive, 3);
+                                source = matching_rotate_half_source_owned(negative, positive, 3);
                             if (source && (source->dtype() != negative->dtype()
                                     || source->dtype() != positive->dtype()
-                                    || !same_accelerator_placement(source, positive)))
+                                    || !same_accelerator_placement(source.ptr, positive)))
                                 source = nullptr;
                         }
                         if (!rocm) {
                             PyObjHolder out;
-                            out.obj = source ? eager_rotate_half(items[1], source)
+                            out.obj = source ? eager_rotate_half(items[1], source.ptr)
                                              : fast_cat(tensors, axis);
                             if (!out.obj || out.obj != Py_NotImplemented) return out.release();
                         } else if (owners_match(rocm_cat_checks) && concat_selector_unchanged()) {
@@ -1478,7 +1957,7 @@ PyObject* eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObje
                                         rocm_cat_provider, rocm_cat_supports, a->dtype())) {
                                 PyObjHolder out;
                                 if (source) {
-                                    out.obj = eager_rotate_half(items[1], source);
+                                    out.obj = eager_rotate_half(items[1], source.ptr);
                                     if (!out.obj) return nullptr;
                                     if (out.obj != Py_NotImplemented) return out.release();
                                     Py_DECREF(out.obj);
@@ -2954,8 +3433,46 @@ bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_res
 
 PyObject* fast_contiguous(PyObject* self, PyObject* tensor_type) {
     if (!is_var(self) || !PyType_Check(tensor_type)) return none();
+    auto* out_type = reinterpret_cast<PyTypeObject*>(tensor_type);
+    if (!PyType_IsSubtype(out_type, &PyjtVarHolder.ht_type)) return none();
     auto* holder = GET_RAW_PTR(VarHolder, self);
-    TensorPlacement placement = holder->var->placement;
+    Var* v = holder->var;
+#ifdef IS_ACL
+    if (v && accelerator_backend_id() == BackendId::Acl
+            && (out_type == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
+                || out_type == &PyjtVarHolder.ht_type)
+            && !v->is_contiguous()
+            && runtime_flag_no_grad() && !keep_graph && !amp_reg && !save_mem
+            && !profiler_enable && !step_trace_active()
+            && !graph_capture_active() && !state_capture_active()
+            && async_exec_inflight.load(std::memory_order_acquire) == 0
+            && is_exact_canonical_frontend_var(self)
+            && !has_blocking_torch_wrapper_state(self)
+            && v->is_finished() && !v->is_meta && v->mem_ptr && v->allocator && v->allocator->is_cuda()
+            && v->num > 0 && !v->flag(VarFlags::_kept) && !v->flag(VarFlags::_execution_failed)
+            && acl_eager_var_placement_ok(v)) {
+        const int dev_id = allocation_device(v->allocator).index;
+        if (dev_id >= 0 && dev_id < 64) {
+            const bool keep_implicit = !v->placement.explicit_backend;
+            VarPtr out;
+            bool launched = false;
+            {
+                FastEagerCudaScope scope(dev_id, true);
+                if (scope.try_entry.owns) {
+                    out = alloc_cuda_var(v->shape, v->dtype(), dev_id, v->shape.size() == 0);
+                    if (keep_implicit) out->placement = TensorPlacement{};
+                    StepTraceDirectOpScope trace("acl_eager_contiguous", dev_id, out->size);
+                    launched = acl_eager_contiguous(v, out.ptr);
+                }
+            }
+            if (launched) {
+                return make_py_var_typed(
+                    reinterpret_cast<PyTypeObject*>(tensor_type), std::move(out), false);
+            }
+        }
+    }
+#endif
+    TensorPlacement placement = v->placement;
     if (!placement.explicit_backend || (placement.device.backend != BackendId::Cpu
             && placement.device.backend != BackendId::Cuda)) return none();
     // As tensor_frontend(..., like=self): the owner selects the result type

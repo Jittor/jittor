@@ -1706,18 +1706,91 @@ def _cat_grad_result(value, tensors):
     return value
 
 
+def _canonical_concat_unoverridden(tensors):
+    import sys as _sys
+    from jittor._runtime import dispatch as _d
+    if (_d.dispatch_context is not _d._NATIVE_DISPATCH_CONTEXT
+            or _d.select_kernel is not _d._NATIVE_SELECT_OWNER
+            or _d.try_dispatch is not _d._NATIVE_TRY_DISPATCH_OWNER
+            or _d._NATIVE_SELECT is False
+            or (_d._NATIVE_SELECT is not None and _d._NATIVE_SELECT is not _d._NATIVE_SELECT_FN)):
+        return False
+    backend = _d.dispatch_context(tensors).backend
+    cands = _d._candidates("tensor.concat", backend)
+    cum_cands = _d._candidates("tensor.cat_exclusive_cumprod", backend)
+    if cum_cands and (backend == "acl" or any(getattr(t, "ndim", 0) >= 4 and int(t.shape[3]) == 1 for t in tensors)):
+        return False
+    if backend == "cpu":
+        return not cands
+    if backend == "cuda":
+        if cands:
+            return False
+        scands = _d._candidates("tensor.concat.strided_inference", "cuda")
+        if not scands:
+            return True
+        if len(scands) != 1:
+            return False
+        sc = scands[0]
+        sfn = sc.implementation
+        smod = _sys.modules.get("jittor.backends.cuda.kernels.misc.concat_cuda")
+        orig_strided = getattr(smod, "concat_strided_inference", None) if smod is not None else None
+        orig_strided_impl = getattr(orig_strided, "__wrapped__", orig_strided)
+        return (
+            orig_strided_impl is not None
+            and sfn is orig_strided_impl
+            and not hasattr(sfn, "__wrapped__")
+        )
+    if backend == "acl":
+        if len(cands) != 1:
+            return False
+        c = cands[0]
+        fn = c.implementation
+        acl_mod = _sys.modules.get("jittor.backends.acl.kernels.tensor")
+        orig_concat = getattr(acl_mod, "_ORIG_CONCAT", None) if acl_mod is not None else None
+        return (
+            orig_concat is not None
+            and fn is orig_concat
+            and not hasattr(fn, "__wrapped__")
+            and c.supports is None
+            and c.dtypes is None
+            and c.runtime_modes is None
+        )
+    if backend == "rocm":
+        if not cands:
+            return True
+        if len(cands) != 1:
+            return False
+        c = cands[0]
+        fn = c.implementation
+        rocm_mod = _sys.modules.get("jittor.backends.rocm.kernels")
+        orig_rocm = getattr(rocm_mod, "_concat", None) if rocm_mod is not None else None
+        return (
+            orig_rocm is not None
+            and fn is orig_rocm
+            and not hasattr(fn, "__wrapped__")
+        )
+    return False
+
+
 def _maybe_tag_rotate_half(result, tensors, dim):
     if (
         (dim == -1 or dim == 3)
         and isinstance(result, jt.Var)
+        and not result.is_finished
+        and result._producer_name() in ("concat", "mapped_concat", "code", "setitem", "ternary")
         and result.ndim == 4
         and isinstance(tensors, (list, tuple))
         and len(tensors) == 2
+        and _canonical_concat_unoverridden(tensors)
     ):
         from jittor.ops.concatenation import _detect_rotate_half_source
         src = _detect_rotate_half_source(tensors, 3)
         if src is not None:
             result._jt_rotate_half_src = src
+            result._jt_rotate_half_stamp = (
+                result.var_ptr, result._autograd_version(),
+                src.var_ptr, src._autograd_version(),
+            )
             if (not src.is_stop_grad()
                     and (result.is_stop_grad()
                          or tensors[0].is_stop_grad()

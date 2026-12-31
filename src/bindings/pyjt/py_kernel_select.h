@@ -87,7 +87,8 @@ bool kernel_backend_sole_named_candidate(
 bool kernel_backend_sole_unconditional_named_candidate(
     const char* op, const char* backend,
     const char* module_name, const char* func_name,
-    const char* supports_func_name = nullptr);
+    const char* supports_func_name = nullptr,
+    const char* supports_module_name = nullptr);
 
 // True iff every CUDA candidate for `op` declines under `no_grad` via the
 // native `rms_training` rule (or `op` has no CUDA candidates).
