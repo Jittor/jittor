@@ -1,4 +1,7 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
+#if PY_VERSION_HEX < 0x030A0000
+#include <frameobject.h>
+#endif
 #include "mem/allocator/sfrl_allocator.h"
 #include "ops/composite/tape_op.h"
 #include <algorithm>
@@ -968,9 +971,31 @@ bool optimizer_function_bindings(PyObject* function, PyObject* expected) {
     builtins.obj = k_builtins ? PyObject_GetAttr(function, k_builtins) : nullptr;
     if (!builtins.obj) return false;
 #else
-    // Older interpreters have no function.__builtins__; their normal Python
-    // path remains available rather than guessing the function's environment.
-    return false;
+    // CPython < 3.10 frame construction (PyFrame_New) inherits the active
+    // frame's f_builtins when caller and callee share globals; otherwise it
+    // resolves builtins from globals["__builtins__"].
+    PyFrameObject* frame = PyEval_GetFrame();
+    if (!frame) return false;
+    if (frame->f_globals == globals) {
+        if (!frame->f_builtins || !PyDict_CheckExact(frame->f_builtins)) return false;
+        Py_INCREF(frame->f_builtins);
+        builtins.obj = frame->f_builtins;
+    } else {
+        static PyObject* k_builtins = PyUnicode_InternFromString("__builtins__");
+        PyObject* raw_b = k_builtins ? PyDict_GetItemWithError(globals, k_builtins) : nullptr;
+        if (!raw_b) return false;
+        if (PyDict_CheckExact(raw_b)) {
+            Py_INCREF(raw_b);
+            builtins.obj = raw_b;
+        } else if (PyModule_CheckExact(raw_b)) {
+            PyObject* md = PyModule_GetDict(raw_b);
+            if (!md || !PyDict_CheckExact(md)) return false;
+            Py_INCREF(md);
+            builtins.obj = md;
+        } else {
+            return false;
+        }
+    }
 #endif
     if (!optimizer_string_keys(builtins.obj)) return false;
     for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(expected); ++i) {
@@ -1057,8 +1082,12 @@ bool optimizer_adam_protocol(PyObject* protocol, PyObject* types) {
     if (!optimizer_function_bindings(function, builtins)) return false;
     for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(types); ++i) {
         auto* type = PyTuple_GET_ITEM(types, i);
+        auto* meta = Py_TYPE(type);
         if (!PyType_Check(type)
-                || Py_TYPE(type)->tp_getattro != PyType_Type.tp_getattro
+                || !is_standard_meta_getattro(meta)
+                || optimizer_type_field(reinterpret_cast<PyObject*>(meta), "shape")
+                || optimizer_type_field(reinterpret_cast<PyObject*>(meta), "requires_grad")
+                || optimizer_type_field(reinterpret_cast<PyObject*>(meta), "_frontend_native_requires_grad")
                 || optimizer_type_field(type, "shape") != PyTuple_GET_ITEM(protocol, 3)
                 || optimizer_type_field(type, "__getattribute__") != PyTuple_GET_ITEM(protocol, 5))
             return false;
@@ -1277,7 +1306,7 @@ bool optimizer_plain_type_dicts(PyTypeObject* type,
 int optimizer_plain_writer(PyTypeObject* type, PyObject* writer, PyObject* key,
                            std::unordered_set<PyTypeObject*>& checked) {
     auto* meta = Py_TYPE(type);
-    if (meta->tp_getattro != PyType_Type.tp_getattro
+    if (!is_standard_meta_getattro(meta)
             || !optimizer_plain_type_dicts(type, checked)
             || !optimizer_plain_type_dicts(meta, checked)
             || _PyType_Lookup(meta, key)) return -1;
@@ -2672,7 +2701,7 @@ static bool may_proxy_class(PyTypeObject* type) {
     auto* getattro = type->tp_getattro;
     if (getattro == PyObject_GenericGetAttr
             || getattro == PyjtVarHolder.ht_type.tp_getattro
-            || getattro == PyType_Type.tp_getattro
+            || is_standard_meta_getattro(type)
             || getattro == PyModule_Type.tp_getattro
             || getattro == PyMethod_Type.tp_getattro)
         return false;

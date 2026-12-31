@@ -5,6 +5,7 @@ Logical streams, pool-recorded memory peaks and unsupported placeholders retain 
 existing behavior and have explicit fidelity records.
 """
 
+import sys
 import contextlib
 import itertools
 import threading
@@ -1628,6 +1629,9 @@ class _DisableAutocast:
         return False
 
 
+_SUBCLASS_SUPPORT_MOD_NAME = "jittor.compat.torch.installers.tensor.subclass_support"
+
+
 def _torch_function_override(tp):
     """The `__torch_function__` that dispatch should call for `tp`, or None.
 
@@ -1637,16 +1641,21 @@ def _torch_function_override(tp):
     inherit it), while dispatch is disabled on this thread, and for a type
     whose hook is ``torch._C._disabled_torch_function_impl``.
     """
-    if (tp is jt.Var
-            or tp.__dict__.get("_torch_is_base_parameter", False)
+    if tp is jt.Var:
+        return None
+    tp_dict = tp.__dict__
+    if (tp_dict.get("_torch_is_base_parameter", False)
             or getattr(_TORCH_FUNCTION_STATE, "depth", 0)):
         return None
     override = getattr(tp, "__torch_function__", None)
     if override is None or override is _api_c_mod__disabled_torch_function_impl:
         return None
-    if tp.__dict__.get("_frontend_backend") is not None:
-        from ..tensor.subclass_support import _tensor_torch_function
-        if getattr(override, "__func__", override) is _tensor_torch_function:
+    if tp_dict.get("_frontend_backend") is not None:
+        sub_mod = sys.modules.get(_SUBCLASS_SUPPORT_MOD_NAME)
+        if sub_mod is None:
+            from ..tensor import subclass_support as sub_mod
+        base_tf = getattr(sub_mod, "_tensor_torch_function", None)
+        if base_tf is not None and getattr(override, "__func__", override) is base_tf:
             return None
     return override
 

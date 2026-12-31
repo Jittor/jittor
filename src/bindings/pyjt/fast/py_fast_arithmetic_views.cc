@@ -1,4 +1,5 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
+#include "ops/composite/code_op.h"
 #include "mem/allocator/foreign_allocator.h"
 #ifdef IS_ACL
 #include "acl_runtime.h"
@@ -728,17 +729,147 @@ bool rope_rms_or_tag_declines(const Var* xv) {
     return true;
 }
 
-PyObject* eager_rope_add(PyObject* product, PyObject* tag, const Var* like) {
+bool rope_check_u64_item(PyObject* item, uint64 expected) {
+    if (!PyLong_CheckExact(item)) return false;
+    unsigned long long val = PyLong_AsUnsignedLongLong(item);
+    if (val == static_cast<unsigned long long>(-1) && PyErr_Occurred()) {
+        PyErr_Clear();
+        return false;
+    }
+    return static_cast<uint64>(val) == expected;
+}
+
+bool rope_var_matches_sin(Var* v, Var* sin_v) {
+    if (v == sin_v) return true;
+    if (!v || !sin_v || !v->is_finished() || !sin_v->is_finished()
+            || v->dtype() != sin_v->dtype()
+            || v->mem_ptr != sin_v->mem_ptr
+            || !v->shares_allocation_with(sin_v))
+        return false;
+    const size_t vn = v->shape.size();
+    const size_t sn = sin_v->shape.size();
+    if (sn > vn) return false;
+    const size_t pad = vn - sn;
+    for (size_t idx = 0; idx < vn; ++idx) {
+        if (v->shape[idx] <= 1) continue;
+        if (idx < pad) {
+            if (v->storage_stride(idx) != 0) return false;
+        } else {
+            const int64 sd = sin_v->shape[idx - pad];
+            if (sd == 1) {
+                if (v->storage_stride(idx) != 0) return false;
+            } else if (v->shape[idx] != sd
+                    || v->storage_stride(idx) != sin_v->storage_stride(idx - pad)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool validate_rotate_half_producer(Var* rot_v, Var* src_v, PyObject* rot_obj,
+                                   PyObject* src_obj, bool require_stamp_for_code) {
+    if (!rot_v || !src_v || rot_v->is_finished() || rot_v->shape != src_v->shape)
+        return false;
+    Op* rot_op = rot_v->input();
+    if (!rot_op) return false;
+    static PyObject* k_rot_stamp = PyUnicode_InternFromString("_jt_rotate_half_stamp");
+    PyObject* raw_st = (rot_obj && k_rot_stamp) ? arithmetic_offer(rot_obj, k_rot_stamp) : nullptr;
+    if (raw_st) {
+        if (!rot_obj || !src_obj || !PyTuple_CheckExact(raw_st) || PyTuple_GET_SIZE(raw_st) != 4)
+            return false;
+        auto* rot_h = GET_RAW_PTR(VarHolder, rot_obj);
+        auto* src_h = GET_RAW_PTR(VarHolder, src_obj);
+        if (!rope_check_u64_item(PyTuple_GET_ITEM(raw_st, 0), reinterpret_cast<uintptr_t>(rot_v))
+                || !rope_check_u64_item(PyTuple_GET_ITEM(raw_st, 1), rot_h->autograd_version())
+                || !rope_check_u64_item(PyTuple_GET_ITEM(raw_st, 2), reinterpret_cast<uintptr_t>(src_v))
+                || !rope_check_u64_item(PyTuple_GET_ITEM(raw_st, 3), src_h->autograd_version()))
+            return false;
+    }
+    if (rot_op->is_op(op_ids::code())) {
+        if (require_stamp_for_code && !raw_st) return false;
+        auto* code_op = static_cast<CodeOp*>(rot_op);
+        if (code_op->prepared_cuda_source != &rotate_half_code_token()
+                || !concat_selector_unchanged() || rot_op->_inputs.size() != 1
+                || rot_op->input(0) != src_v)
+            return false;
+        if (accelerator_backend_id() == BackendId::Rocm)
+            return rocm_rope_owners_match();
+        return !kernel_op_registered("tensor.concat");
+    }
+    static const OpId concat_id = has_op("concat") ? get_op_id("concat") : OpId{};
+    static const OpId mapped_concat_id = has_op("mapped_concat") ? get_op_id("mapped_concat") : OpId{};
+    if (rot_op->_inputs.size() == 2
+            && ((has_op("concat") && rot_op->is_op(concat_id))
+                || (has_op("mapped_concat") && rot_op->is_op(mapped_concat_id)))) {
+        Var* r_neg = rot_op->input(0);
+        Var* r_pos = rot_op->input(1);
+        if (!r_neg || !r_pos || r_neg->shape != r_pos->shape
+                || r_neg->shape.size() != 4 || r_neg->shape[3] * 2 != src_v->shape[3])
+            return false;
+        VarPtr matched = matching_rotate_half_source_owned(r_neg, r_pos, 3);
+        return matched && matched.ptr == src_v;
+    }
+    return false;
+}
+
+PyObject* eager_rope_add(PyObject* product, PyObject* sin_term_obj, PyObject* tag, const Var* like) {
     if (!eager_rope_provider || !PyTuple_CheckExact(tag) || PyTuple_GET_SIZE(tag) != 2)
         return none();
     PyObject* source = PyTuple_GET_ITEM(tag, 0);
     PyObject* sine = PyTuple_GET_ITEM(tag, 1);
     // Factor recovery strips pending broadcasts. Check both products before
     // replacing the addition with a kernel whose output has the source shape.
-    if (!is_var(source) || !is_var(sine)
-            || like->shape != GET_RAW_PTR(VarHolder, source)->var->shape
-            || !same_accelerator_placement(like, GET_RAW_PTR(VarHolder, source)->var)
-            || !same_accelerator_placement(like, GET_RAW_PTR(VarHolder, sine)->var))
+    if (!is_var(source) || !is_var(sine) || !is_var(sin_term_obj))
+        return none();
+    Var* src_v = GET_RAW_PTR(VarHolder, source)->var;
+    Var* sin_v = GET_RAW_PTR(VarHolder, sine)->var;
+    Var* st_v = GET_RAW_PTR(VarHolder, sin_term_obj)->var;
+    if (!src_v || !sin_v || !st_v || st_v->is_finished()
+            || like->shape != src_v->shape || st_v->shape != src_v->shape
+            || !same_accelerator_placement(like, src_v)
+            || !same_accelerator_placement(like, sin_v))
+        return none();
+    // Validate sin_term_obj's live multiplication producer and all 8 fields of
+    // _jt_rope_sin_stamp so in-place mutations on the sine product or rotation
+    // intermediate can never be silently replaced by fused RoPE.
+    Op* st_mul = st_v->input();
+    if (!st_mul || !st_mul->is_op(op_ids::binary()) || st_mul->ns != ns_multiply
+            || st_mul->inputs().size() < 2)
+        return none();
+    auto strip_bcast = [](Var* v) -> Var* {
+        while (v && !v->is_finished()) {
+            Op* op = v->input();
+            if (!op || !op->is_op(op_ids::broadcast_to()) || op->_inputs.empty())
+                break;
+            v = op->input(0);
+        }
+        return v;
+    };
+    Var* st_l = strip_bcast(st_mul->input(0));
+    Var* st_r = strip_bcast(st_mul->input(1));
+    Var* rot_in = rope_var_matches_sin(st_l, sin_v)
+        ? st_r : (rope_var_matches_sin(st_r, sin_v) ? st_l : nullptr);
+    if (!rot_in || rot_in->is_finished() || rot_in->shape != src_v->shape)
+        return none();
+    static PyObject* k_sin_stamp = PyUnicode_InternFromString("_jt_rope_sin_stamp");
+    PyObject* raw_stamp = k_sin_stamp ? arithmetic_offer(sin_term_obj, k_sin_stamp) : nullptr;
+    if (!raw_stamp || !PyTuple_CheckExact(raw_stamp) || PyTuple_GET_SIZE(raw_stamp) != 8)
+        return none();
+    auto* st_h = GET_RAW_PTR(VarHolder, sin_term_obj);
+    auto* src_h = GET_RAW_PTR(VarHolder, source);
+    auto* sin_h = GET_RAW_PTR(VarHolder, sine);
+    const uint64 rot_ver = rot_in->autograd_alias ? *rot_in->autograd_alias->version : 0;
+    if (!rope_check_u64_item(PyTuple_GET_ITEM(raw_stamp, 0), reinterpret_cast<uintptr_t>(st_v))
+            || !rope_check_u64_item(PyTuple_GET_ITEM(raw_stamp, 1), st_h->autograd_version())
+            || !rope_check_u64_item(PyTuple_GET_ITEM(raw_stamp, 2), reinterpret_cast<uintptr_t>(src_v))
+            || !rope_check_u64_item(PyTuple_GET_ITEM(raw_stamp, 3), src_h->autograd_version())
+            || !rope_check_u64_item(PyTuple_GET_ITEM(raw_stamp, 4), reinterpret_cast<uintptr_t>(sin_v))
+            || !rope_check_u64_item(PyTuple_GET_ITEM(raw_stamp, 5), sin_h->autograd_version())
+            || !rope_check_u64_item(PyTuple_GET_ITEM(raw_stamp, 6), reinterpret_cast<uintptr_t>(rot_in))
+            || !rope_check_u64_item(PyTuple_GET_ITEM(raw_stamp, 7), rot_ver))
+        return none();
+    if (!validate_rotate_half_producer(rot_in, src_v, nullptr, nullptr, /*require_stamp_for_code=*/false))
         return none();
     Py_INCREF(tag);
     PyObjHolder hold(tag);
@@ -798,6 +929,19 @@ PyObject* eager_rotate_half(PyObject* like, Var* source) {
         make_strided_code(source->shape, dtype, {source}, &code, {},
             accelerator_backend_id() == BackendId::Rocm ? "rocm" : "cuda", true))));
     if (PyObject_SetAttr(rotated.obj, rotate_half_key, original.obj) < 0) return nullptr;
+    static PyObject* k_rot_stamp = PyUnicode_InternFromString("_jt_rotate_half_stamp");
+    if (k_rot_stamp) {
+        auto* rot_h = GET_RAW_PTR(VarHolder, rotated.obj);
+        auto* orig_h = GET_RAW_PTR(VarHolder, original.obj);
+        PyObjHolder stamp(Py_BuildValue(
+            "(KKKK)",
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(rot_h->var)),
+            static_cast<unsigned long long>(rot_h->autograd_version()),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(orig_h->var)),
+            static_cast<unsigned long long>(orig_h->autograd_version())));
+        if (!stamp.obj) return nullptr;
+        if (PyObject_SetAttr(rotated.obj, k_rot_stamp, stamp.obj) < 0) return nullptr;
+    }
     return rotated.release();
 }
 
@@ -1442,11 +1586,24 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                     // Only extend the existing plain ROCm route to the two
                     // recognized RoPE offers; all other tagged operands still
                     // belong to the Python fusion handlers.
+                    static PyObject* k_rot_stamp = PyUnicode_InternFromString("_jt_rotate_half_stamp");
+                    static PyObject* k_sin_stamp = PyUnicode_InternFromString("_jt_rope_sin_stamp");
                     auto admitted = [](PyObject* obj) {
                         auto** dict = _PyObject_GetDictPtr(obj);
-                        if (!dict || !*dict || !PyDict_GET_SIZE(*dict)) return true;
-                        return PyDict_GET_SIZE(*dict) == 1 &&
-                            (PyDict_GetItem(*dict, rotate_half_key) || PyDict_GetItem(*dict, rope_sin_key));
+                        if (!dict || !*dict) return true;
+                        PyObject* d = *dict;
+                        const Py_ssize_t sz = PyDict_GET_SIZE(d);
+                        if (sz == 0) return true;
+                        Py_ssize_t allowed = 0;
+                        if (PyDict_GetItem(d, rotate_half_key)) {
+                            ++allowed;
+                            if (k_rot_stamp && PyDict_GetItem(d, k_rot_stamp)) ++allowed;
+                        }
+                        if (PyDict_GetItem(d, rope_sin_key)) {
+                            ++allowed;
+                            if (k_sin_stamp && PyDict_GetItem(d, k_sin_stamp)) ++allowed;
+                        }
+                        return allowed == sz;
                     };
                     if (!admitted(self) || !admitted(other)) plain = false;
                     for (auto* key : add_offers) if (_PyType_Lookup(Py_TYPE(self), key)) plain = false;
@@ -1459,8 +1616,8 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                     PyObject* left = arithmetic_offer(self, rope_sin_key);
                     PyObject* right = arithmetic_offer(other, rope_sin_key);
                     if (plain && a->shape == b->shape && bool(left) != bool(right)) {
-                        PyObject* fused = left ? eager_rope_add(other, left, a)
-                                               : eager_rope_add(self, right, a);
+                        PyObject* fused = left ? eager_rope_add(other, self, left, a)
+                                               : eager_rope_add(self, other, right, a);
                         if (!fused || fused != Py_None) return fused;
                         Py_DECREF(fused);
                         // Fall back to Python RoPE handlers (interleaved RoPE or
@@ -1593,14 +1750,42 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                     if (Code == B_MUL || Code == B_RMUL) {
                         PyObject* first = Code % 2 ? other : self;
                         PyObject* second = Code % 2 ? self : other;
+                        PyObject* rot_obj = first;
+                        PyObject* sin_obj = second;
                         PyObject* src = arithmetic_offer(first, rotate_half_key);
                         if (!src) {
                             src = arithmetic_offer(second, rotate_half_key);
-                            second = first;
+                            rot_obj = second;
+                            sin_obj = first;
                         }
-                        if (src) {
-                            PyObjHolder offer(PyTuple_Pack(2, src, second));
-                            if (PyObject_SetAttr(result.obj, rope_sin_key, offer.obj) < 0) return nullptr;
+                        if (src && is_var(src) && is_var(rot_obj) && is_var(sin_obj)) {
+                            auto* rot_h = GET_RAW_PTR(VarHolder, rot_obj);
+                            auto* src_h = GET_RAW_PTR(VarHolder, src);
+                            if (validate_rotate_half_producer(
+                                    rot_h->var, src_h->var, rot_obj, src,
+                                    /*require_stamp_for_code=*/true)) {
+                                PyObjHolder offer(PyTuple_Pack(2, src, sin_obj));
+                                if (!offer.obj) return nullptr;
+                                if (PyObject_SetAttr(result.obj, rope_sin_key, offer.obj) < 0) return nullptr;
+                                static PyObject* k_sin_stamp =
+                                    PyUnicode_InternFromString("_jt_rope_sin_stamp");
+                                if (k_sin_stamp) {
+                                    auto* res_h = GET_RAW_PTR(VarHolder, result.obj);
+                                    auto* sin_h = GET_RAW_PTR(VarHolder, sin_obj);
+                                    PyObjHolder stamp(Py_BuildValue(
+                                        "(KKKKKKKK)",
+                                        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(res_h->var)),
+                                        static_cast<unsigned long long>(res_h->autograd_version()),
+                                        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(src_h->var)),
+                                        static_cast<unsigned long long>(src_h->autograd_version()),
+                                        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(sin_h->var)),
+                                        static_cast<unsigned long long>(sin_h->autograd_version()),
+                                        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(rot_h->var)),
+                                        static_cast<unsigned long long>(rot_h->autograd_version())));
+                                    if (!stamp.obj) return nullptr;
+                                    if (PyObject_SetAttr(result.obj, k_sin_stamp, stamp.obj) < 0) return nullptr;
+                                }
+                            }
                         }
                     }
                     return result.release();

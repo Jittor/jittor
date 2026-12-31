@@ -370,7 +370,10 @@ def _rebuild_nested_tensor(encoded_tensors, ragged_idx):
     return _NestedTensor.from_tensors(tensors, ragged_idx=ragged_idx)
 
 
-class _TensorIdentityMeta(type):
+_TensorMetaBase = jt.core._tensor_meta_base() if hasattr(jt.core, "_tensor_meta_base") else type
+
+
+class _TensorIdentityMeta(_TensorMetaBase):
     # A ragged shape cannot be stored in a dense VarHolder. Recognize the
     # packed representation only at the public Tensor root, never through
     # an inherited check on Parameter or a user-defined Tensor subclass.
