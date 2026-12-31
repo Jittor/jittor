@@ -2,6 +2,7 @@
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._runtime.backend_libraries import get_library as _get_library
 from jittor._runtime.dispatch import dispatch_context, select_kernel
 from jittor._runtime import dispatch as _jt_dispatch
 
@@ -9,6 +10,9 @@ _ORIG_SELECT_KERNEL = select_kernel
 _ORIG_DISPATCH_CONTEXT = dispatch_context
 _ORIG_BACKEND_OF = dispatch_context._backend_of
 _ACL_EAGER_CONV_TRANSPOSE2D = getattr(jt.core, "_acl_eager_conv_transpose2d", None)
+_CUDA_CT2D_SOLE_CACHE = [-1, False]
+_CUDA_CT2D_STOCK_REF = [False, None, None]  # [loaded, stock_impl, stock_supports]
+_CUDA_CT2D_STOCK_DTYPES = frozenset(("float16", "float32", "bfloat16"))
 
 
 from numbers import Integral as _Integral
@@ -33,9 +37,44 @@ def _exact_int32_pair(value):
     return None if (a is None or b is None) else (a, b)
 
 
-def _try_acl_eager_conv_transpose2d(x, weight, bias, stride, padding, output_padding, dilation, groups):
+def _cuda_conv_transpose2d_sole_stock():
+    gen = _jt_dispatch.generation
+    if _CUDA_CT2D_SOLE_CACHE[0] == gen:
+        return _CUDA_CT2D_SOLE_CACHE[1]
+    if not _CUDA_CT2D_STOCK_REF[0]:
+        _CUDA_CT2D_STOCK_REF[0] = True
+        try:
+            from jittor.nn.backends import cudnn as _cudnn_nn
+            _impl = getattr(_cudnn_nn, "_try_cudnn_conv_transpose2d", None)
+            _impl = getattr(_impl, "__wrapped__", _impl)
+            _sup = getattr(_cudnn_nn, "_supports_conv_transpose2d", None)
+            _CUDA_CT2D_STOCK_REF[1] = _impl
+            _CUDA_CT2D_STOCK_REF[2] = _sup
+        except ImportError:
+            _CUDA_CT2D_STOCK_REF[1] = None
+            _CUDA_CT2D_STOCK_REF[2] = None
+    stock_impl = _CUDA_CT2D_STOCK_REF[1]
+    stock_sup = _CUDA_CT2D_STOCK_REF[2]
+    if stock_impl is None or stock_sup is None:
+        return False
+    cands = _jt_dispatch._candidates("conv_transpose2d", "cuda")
+    if _jt_dispatch.generation != gen:
+        return False
+    ok = (
+        len(cands) == 1
+        and cands[0].implementation is stock_impl
+        and cands[0].supports is stock_sup
+        and cands[0].dtypes == _CUDA_CT2D_STOCK_DTYPES
+        and cands[0].runtime_modes is None
+    )
+    _CUDA_CT2D_SOLE_CACHE[0] = gen
+    _CUDA_CT2D_SOLE_CACHE[1] = ok
+    return ok
+
+
+def _try_eager_conv_transpose2d(x, weight, bias, stride, padding, output_padding, dilation, groups):
     if (
-        _ACL_EAGER_CONV_TRANSPOSE2D is None
+        (_ACL_EAGER_CONV_TRANSPOSE2D is None and (not isinstance(x, jt.Var) or x.placement_backend != 1))
         or select_kernel is not _ORIG_SELECT_KERNEL
         or _jt_dispatch.select_kernel is not _ORIG_SELECT_KERNEL
         or dispatch_context is not _ORIG_DISPATCH_CONTEXT
@@ -60,15 +99,42 @@ def _try_acl_eager_conv_transpose2d(x, weight, bias, stride, padding, output_pad
     g_val = _exact_int32(groups)
     if s_pair is None or p_pair is None or op_pair is None or d_pair is None or g_val is None or g_val <= 0:
         return None
-    allow_hf32 = bool(getattr(jt.flags, "acl_allow_hf32", 0) or getattr(jt, "acl_allow_hf32", False))
-    return _ACL_EAGER_CONV_TRANSPOSE2D(
-        x, weight, bias,
-        s_pair[0], s_pair[1],
-        p_pair[0], p_pair[1],
-        op_pair[0], op_pair[1],
-        d_pair[0], d_pair[1],
-        g_val, allow_hf32,
-    )
+    if _ACL_EAGER_CONV_TRANSPOSE2D is not None:
+        allow_hf32 = bool(getattr(jt.flags, "acl_allow_hf32", 0) or getattr(jt, "acl_allow_hf32", False))
+        res = _ACL_EAGER_CONV_TRANSPOSE2D(
+            x, weight, bias,
+            s_pair[0], s_pair[1],
+            p_pair[0], p_pair[1],
+            op_pair[0], op_pair[1],
+            d_pair[0], d_pair[1],
+            g_val, allow_hf32,
+        )
+        if res is not None:
+            return res
+    if (
+        bias is None
+        and g_val == 1
+        and op_pair[0] < s_pair[0]
+        and op_pair[1] < s_pair[1]
+        and x.placement_backend == 1
+        and weight.placement_backend == 1
+        and _cuda_conv_transpose2d_sole_stock()
+    ):
+        cudnn_lib = _get_library("cudnn")
+        eager_fn = getattr(cudnn_lib, "cudnn_eager_conv_transpose2d", None) if cudnn_lib is not None else None
+        if eager_fn is not None:
+            return eager_fn(
+                x, weight, bias,
+                s_pair[0], s_pair[1],
+                p_pair[0], p_pair[1],
+                op_pair[0], op_pair[1],
+                d_pair[0], d_pair[1],
+                g_val,
+            )
+    return None
+
+
+_try_acl_eager_conv_transpose2d = _try_eager_conv_transpose2d
 
 from ._amp import align_mixed_float_operands, bias_for_compute_dtype
 from . import _convolution_reference
