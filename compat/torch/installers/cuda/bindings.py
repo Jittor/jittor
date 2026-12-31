@@ -117,6 +117,8 @@ from .api import (
     _get_float32_matmul_precision,
     _handle_torch_function,
     _has_torch_function,
+    _has_torch_function_unary,
+    _has_torch_function_variadic,
     _mem_get_info,
     _mem_max,
     _mem_max_reserved,
@@ -353,8 +355,8 @@ def _install_cuda(g, registry=None):
         overrides.BaseTorchFunctionMode = TorchFunctionMode
         overrides.get_default_nowrap_functions = _api_overrides_get_default_nowrap_functions
         overrides.has_torch_function = _has_torch_function
-        overrides.has_torch_function_unary = _has_torch_function
-        overrides.has_torch_function_variadic = _has_torch_function
+        overrides.has_torch_function_unary = _has_torch_function_unary
+        overrides.has_torch_function_variadic = _has_torch_function_variadic
         overrides.handle_torch_function = _handle_torch_function
         _modules["torch.overrides"] = overrides
     g.overrides = _modules["torch.overrides"]

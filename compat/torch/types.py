@@ -296,6 +296,8 @@ class device:
                     index = int(raw)
                 except ValueError:
                     raise RuntimeError("Invalid device string: '%s'" % (type,))
+            if not name or not (name[0].isalpha() or name[0] == "_"):
+                raise RuntimeError("Invalid device string: '%s'" % (type,))
             t, i = _check_type(name), _check_index(index)
         else:
             raise TypeError("torch.device(): expected a string, an int or a torch.device, "

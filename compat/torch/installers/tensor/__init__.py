@@ -494,7 +494,7 @@ def _install_reductions(g):
         Var.logaddexp = logaddexp
 
 from ...tensor_state import compatibility_owner
-from ...frontend import _placement_request, tensor_frontend
+from ...frontend import _placement_request, default_device as _default_device, tensor_frontend
 
 _native_grad = jt.grad
 _native_index_select = jt.index_select
@@ -973,7 +973,14 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
                     _fast0 = _try_cuda_fast_scalar_tensor(_sval0, _sshp0, _ds0, _fdev0, Var)
                     if _fast0 is not None:
                         return _fast0
-    meta = _is_meta_device_request(device) or (device is None and in_meta_device_context())
+    from ...types import _DEFAULT_DEVICE_CONTEXT
+    _all_stk = getattr(_DEFAULT_DEVICE_CONTEXT, "all_stack", None)
+    meta = _is_meta_device_request(device) or (
+        device is None and (
+            getattr(_all_stk[-1], "type", None) == "meta" if _all_stk
+            else _is_meta_device_request(_default_device())
+        )
+    )
     source_device = "meta" if meta else (data.device if isinstance(data, jt.Var) else device)
     with tensor_frontend(Var, device=source_device, like=data):
         if (not requires_grad and not meta and not pin_memory):
@@ -1169,7 +1176,14 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
 def as_tensor(data, dtype=None, device=None):
     g = compatibility_owner(jt)
     Var = g.Var
-    meta = _is_meta_device_request(device) or (device is None and in_meta_device_context())
+    from ...types import _DEFAULT_DEVICE_CONTEXT
+    _all_stk = getattr(_DEFAULT_DEVICE_CONTEXT, "all_stack", None)
+    meta = _is_meta_device_request(device) or (
+        device is None and (
+            getattr(_all_stk[-1], "type", None) == "meta" if _all_stk
+            else _is_meta_device_request(_default_device())
+        )
+    )
     source_device = "meta" if meta else (data.device if isinstance(data, jt.Var) else device)
     with tensor_frontend(Var, device=source_device, like=data):
         if isinstance(data, jt.Var):
@@ -2307,7 +2321,8 @@ def install_methods(ctx):
     Var.t_ = _torch_t_
     Var.squeeze_ = _torch_squeeze_
     Var.unsqueeze_ = _torch_unsqueeze_
-    Var._base = property(_torch_view_base)
+    from .subclass_support import _NamedTensorProperty
+    Var._base = _NamedTensorProperty(_torch_view_base, name="_base")
     g.unbind, Var.unbind = _unbind_bindings(g, Var)
     ctx.state["default_tensor_unbind"] = Var.unbind
     register_api_bindings(g, "torch", ("unbind",), Fidelity.APPROXIMATE,
