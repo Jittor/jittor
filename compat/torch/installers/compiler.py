@@ -1453,61 +1453,138 @@ def _api_jit_isinstance(obj, target_type):
     return isinstance(obj, target_type)
 
 
-def _func_jvp(func, primals, tangents, *, strict=False, has_aux=False):
-    """Exact Jacobian-vector product via double-VJP (``torch.func.jvp``)."""
-    from jittor._core.var import device_scope_like
-
+def _jvp_inputs(tree, primals, tangents):
+    prefix = "jvp(f, primals, tangents): "
     if not isinstance(primals, tuple):
-        primals = tuple(primals)
-    if not isinstance(tangents, tuple):
-        tangents = tuple(tangents)
-    if len(primals) != len(tangents):
+        raise RuntimeError(prefix + "Expected primals to be a tuple. "
+                           "E.g. it should be valid to call f(*primals).")
+    xs, spec = tree.tree_flatten(primals)
+    vs, tangent_spec = tree.tree_flatten(tangents)
+    if spec != tangent_spec:
+        raise RuntimeError(prefix + "Expected primals and tangents to have the same python structure.")
+    if not xs:
+        raise RuntimeError(prefix + "Expected primals to contain at least one Tensor.")
+    for name, leaves in (("primal", xs), ("tangent", vs)):
+        for leaf in leaves:
+            if not isinstance(leaf, jt.Var):
+                raise RuntimeError(prefix + f"Expected {name}s to only contain Tensors, got {type(leaf)}")
+            if not (leaf.is_floating_point() or leaf.is_complex()):
+                raise ValueError(f"Expected {name} to be floating point or complex, but got: {leaf.dtype}")
+    for x, v in zip(xs, vs):
+        if tuple(x.shape) != tuple(v.shape):
+            raise RuntimeError(
+                "Trying to set a forward gradient that has a different size than that of "
+                "the original Tensor, this is not supported. Tensor is of size "
+                f"{list(x.shape)} while the given forward gradient is of size {list(v.shape)}.")
+    return xs, vs, spec
+
+
+def _jvp_leaf(y, inputs, directions, strict):
+    torch = _compiler_context().target_namespace
+    if y.requires_grad and (y.is_floating_point() or y.is_complex()):
+        # Differentiate the pullback in its seed. autograd.grad provides the
+        # real pairing for complex tensors and preserves unused inputs as None.
+        seed = torch.zeros_like(y, requires_grad=True)
+        grads = torch.autograd.grad(y, inputs, seed, create_graph=True, allow_unused=True)
+        active = [(g, v) for g, v in zip(grads, directions) if g is not None and g.requires_grad]
+        if active:
+            values, weights = zip(*active)
+            tangent, = torch.autograd.grad(
+                values, seed, weights, create_graph=True, allow_unused=True)
+            if tangent is not None:
+                # The forward product and quotient rules include a primal term
+                # times the fixed operand's zero tangent. Reverse AD elides it
+                # for constant Jacobians, losing the zero second derivative.
+                if (not tangent.requires_grad
+                        and y.grad_fn_name in ("binary.multiply", "binary.divide")):
+                    tangent = tangent + y * 0
+                return tangent
+    if strict:
         raise RuntimeError(
-            f"Expected primals and tangents to have the same length, got {len(primals)} and {len(tangents)}"
-        )
+            "jvp(f, primals, tangents, strict=True): The output of f is independent "
+            "of the inputs. This is not allowed with strict=True.")
+    return torch.zeros_like(y)
 
-    primal_vars = []
-    for p in primals:
-        if isinstance(p, jt.Var):
-            pv = p.detach().clone().start_grad()
-            primal_vars.append(pv)
-        else:
-            primal_vars.append(p)
 
-    out = func(*primal_vars)
-    aux = None
-    if has_aux:
-        out, aux = out
-
-    single_out = isinstance(out, jt.Var)
-    out_list = [out] if single_out else list(out)
-
-    jvp_results = []
-    var_primals = [p for p in primal_vars if isinstance(p, jt.Var)]
-    var_tangents = [t for p, t in zip(primal_vars, tangents) if isinstance(p, jt.Var)]
-
-    for y in out_list:
-        if not isinstance(y, jt.Var):
-            jvp_results.append(None)
+def _jvp_restore_grad(value, temporary):
+    """Hide gradient edges introduced solely for the two reverse passes."""
+    if not value.requires_grad:
+        return value
+    if jt.flags.no_grad:
+        return value.detach()
+    if not temporary:
+        return value
+    # The callable may also close over parameters. Preserve any path to a
+    # caller-owned leaf, even when all the supplied primals were fixed.
+    root = value.grad_fn
+    if root is None:
+        return value.detach() if value.id in temporary else value
+    stack, seen = [root], set()
+    while stack:
+        node = stack.pop()
+        if node in seen:
             continue
-        with device_scope_like(y):
-            u = jt.zeros_like(y).start_grad()
-            s = (y * u).sum()
-            vjps = jt.grad(s, var_primals)
-            dot = None
-            for g_i, t_i in zip(vjps, var_tangents):
-                term = (g_i * t_i).sum()
-                dot = term if dot is None else (dot + term)
-            if dot is None:
-                jvp_y = jt.zeros_like(y)
-            else:
-                jvp_y = jt.grad(dot, u)
-            jvp_results.append(jvp_y)
+        seen.add(node)
+        leaf = getattr(node, "variable", None)
+        if leaf is not None and leaf.id not in temporary:
+            return value
+        stack.extend(child for child, _ in node.next_functions if child is not None)
+    return value.detach()
 
-    tangents_out = jvp_results[0] if single_out else tuple(jvp_results)
+
+def _func_jvp(func, primals, tangents, *, strict=False, has_aux=False):
+    """Compute a pytree JVP by differentiating the seeded pullback."""
+    tree = _compiler_context().target_namespace.utils._pytree
+    xs, vs, spec = _jvp_inputs(tree, primals, tangents)
+    with jt.enable_grad():
+        # Separate repeated or related arguments for partial derivatives while
+        # keeping the clone edges back to trainable caller tensors.
+        inputs = [x.clone() for x in xs]
+        temporary = set()
+        for x in inputs:
+            if not x.requires_grad:
+                x.start_grad()
+                temporary.add(x.id)
+        result = func(*tree.tree_unflatten(inputs, spec))
+        if has_aux:
+            if not isinstance(result, tuple) or len(result) != 2:
+                raise RuntimeError(
+                    "jvp(f, primals, tangents): output of function f should be a tuple: "
+                    "(output, aux) if has_aux is True")
+            result, aux = result
+            aux_leaves, aux_spec = tree.tree_flatten(aux)
+            for leaf in aux_leaves:
+                if not isinstance(leaf, jt.Var):
+                    raise RuntimeError(f"Expected tensors, got unsupported type {type(leaf)}")
+
+        ys, out_spec = tree.tree_flatten(result)
+        if not ys:
+            raise RuntimeError("jvp(f, primals, tangents): Expected f to have non-empty output")
+        for y in ys:
+            if not isinstance(y, jt.Var):
+                raise RuntimeError(
+                    "jvp(f, primals, tangents): expected f(*primals) to return only tensors, "
+                    f"got unsupported type {type(y)}")
+        dys = [_jvp_leaf(y, inputs, vs, strict) for y in ys]
+
+    def restore(leaves, spec):
+        return tree.tree_unflatten([_jvp_restore_grad(y, temporary) for y in leaves], spec)
+
+    result = restore(ys, out_spec)
+    # A non-retained primal backward releases unheld intermediates. Keep the
+    # shared clone edges alive for a subsequent backward through the tangent.
+    # Use a fresh holder in case a linear pullback returned the caller's v.
+    shared = tuple(p for p in inputs if p.id not in temporary)
+    for i, dy in enumerate(dys):
+        dy = _jvp_restore_grad(dy, temporary)
+        if shared and dy.requires_grad:
+            dy = dy._alias()
+            dy._jvp_inputs = shared
+        dys[i] = dy
+    tangent = tree.tree_unflatten(dys, out_spec)
     if has_aux:
-        return out, tangents_out, aux
-    return out, tangents_out
+        return result, tangent, restore(aux_leaves, aux_spec)
+    return result, tangent
 
 
 class TracerWarning(UserWarning):

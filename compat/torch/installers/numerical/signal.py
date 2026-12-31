@@ -1,4 +1,5 @@
 """Torch numerical signal operations."""
+import numbers
 import operator as _operator
 
 _I0E_COEFF_A = (
@@ -120,75 +121,85 @@ def _aten_calc_i0(np, x_arr, is_f64):
         return out.reshape(x.shape)
 
 
-def _real_window_dtype(selected):
-    if selected == "complex64":
-        return "float32"
-    if selected == "complex128":
-        return "float64"
-    return selected
-
-
-def hann_window(window_length, periodic=True, *, dtype=None, device=None,
-                requires_grad=False, **kwargs):
-    """Create a Hann window matching ATen's in-dtype rounding semantics."""
-    import math
-    from . import (
-        jt,
-        np,
-    )
+def _window_options(name, window_length, periodic, dtype, layout, device, requires_grad):
+    from . import jt
+    from ...dtype_metadata import _torch_scalar_type_name
     from ...tensor_state import compatibility_owner
-    from ...types import _dtype_to_str
+    from ...types import _dtype_arg
+
     owner = compatibility_owner(jt)
-    selected = _dtype_to_str(dtype if dtype is not None else owner.get_default_dtype())
-    if selected not in ("float16", "bfloat16", "float32", "float64",
-                        "complex64", "complex128"):
-        raise RuntimeError("hann_window requires a floating point or complex dtype")
-    if isinstance(window_length, bool):
-        raise TypeError("hann_window window_length must be an integer")
     try:
+        if isinstance(window_length, bool):
+            raise TypeError
         length = _operator.index(window_length)
     except TypeError:
-        raise TypeError("hann_window window_length must be an integer")
+        raise TypeError(
+            f"{name}(): argument 'window_length' (position 1) must be int, "
+            f"not {type(window_length).__name__}"
+        ) from None
+    if not isinstance(periodic, bool):
+        raise TypeError(f"{name}(): argument 'periodic' must be bool")
+    if requires_grad is not None and not isinstance(requires_grad, bool):
+        raise TypeError(f"{name}(): argument 'requires_grad' must be bool")
+    if layout is not None:
+        if not isinstance(layout, owner.layout):
+            raise TypeError(f"{name}(): argument 'layout' must be torch.layout")
+        if layout != owner.strided:
+            raise RuntimeError(f"{name} is not implemented for sparse types")
+    selected = _dtype_arg(dtype if dtype is not None else owner.get_default_dtype(), name)
+    if selected not in ("float16", "bfloat16", "float32", "float64", "complex64", "complex128"):
+        raise RuntimeError(f"{name} expects floating point dtypes")
     if length < 0:
-        raise RuntimeError(
-            "hann_window requires non-negative window_length, got window_length=%d" % length)
-    real_dt_str = _real_window_dtype(selected)
-    real_dt = getattr(owner, real_dt_str)
-    target_dt = getattr(owner, selected)
+        raise RuntimeError(f"{name} requires non-negative window_length, got window_length={length}")
+    # Lengths 0 and 1 bypass arange in both ATen constructors.
+    if length > 1 and selected.startswith("complex"):
+        backend = owner.get_default_device() if device is None else owner.device(device)
+        raise NotImplementedError(
+            f'"arange_{backend.type}" not implemented for ' + repr(_torch_scalar_type_name(selected))
+        )
+    return owner, length, getattr(owner, selected)
+
+
+def hann_window(window_length, periodic=True, *, dtype=None, layout=None,
+                device=None, requires_grad=False):
+    """Create a Hann window matching ATen's in-dtype rounding semantics."""
+    import math
+    owner, length, target_dt = _window_options(
+        "hann_window", window_length, periodic, dtype, layout, device, requires_grad)
     if length <= 1:
-        res = owner.ones((max(length, 0),), dtype=target_dt, device=device)
+        res = owner.ones((length,), dtype=target_dt, device=device)
     else:
         denominator = float(length if periodic else (length - 1))
-        idx = owner.arange(length, dtype=real_dt, device=device)
-        step = owner.tensor(2.0 * math.pi / denominator, dtype=real_dt, device=device)
-        half = owner.tensor(0.5, dtype=real_dt, device=device)
+        idx = owner.arange(length, dtype=target_dt, device=device)
+        step = owner.tensor(2.0 * math.pi / denominator, dtype=target_dt, device=device)
+        half = owner.tensor(0.5, dtype=target_dt, device=device)
         res = half - (idx * step).cos() * half
-        if selected != real_dt_str:
-            res = res.to(dtype=target_dt)
     if requires_grad:
         res = res.requires_grad_(True)
     return res
 
 
-def kaiser_window(window_length, periodic=True, beta=12.0, *, dtype=None,
-                  device=None, requires_grad=False, **kwargs):
+_UNSET = object()
+
+
+def kaiser_window(window_length, periodic=_UNSET, beta=_UNSET, *, dtype=None,
+                  layout=None, device=None, requires_grad=False):
     """Create a Kaiser window matching ATen's opmath Cephes ``i0`` evaluation."""
-    from . import (
-        jt,
-        np,
-    )
-    from ...tensor_state import compatibility_owner
-    from ...types import _dtype_to_str
-    owner = compatibility_owner(jt)
-    selected = _dtype_to_str(dtype if dtype is not None else owner.get_default_dtype())
-    if selected not in ("float16", "bfloat16", "float32", "float64",
-                        "complex64", "complex128"):
-        raise RuntimeError("kaiser_window requires a floating point or complex dtype")
-    length = int(window_length)
-    if length < 0:
-        raise RuntimeError("kaiser_window requires non-negative window_length, got %d" % length)
-    real_dt_str = _real_window_dtype(selected)
-    is_f64 = real_dt_str == "float64"
+    from . import jt, np
+    # The overload with an explicit beta also requires periodic.
+    if beta is _UNSET:
+        beta = 12.0
+    elif periodic is _UNSET:
+        raise TypeError("kaiser_window() requires periodic when beta is specified")
+    elif isinstance(beta, jt.Var) and beta.ndim == 0 and not beta.requires_grad:
+        beta = beta.item()
+    if not isinstance(beta, numbers.Real):
+        raise TypeError("kaiser_window(): argument 'beta' must be a real number")
+    if periodic is _UNSET:
+        periodic = True
+    owner, length, target_dt = _window_options(
+        "kaiser_window", window_length, periodic, dtype, layout, device, requires_grad)
+    is_f64 = target_dt == owner.float64
     tp = np.float64 if is_f64 else np.float32
     if length <= 1:
         window = np.ones(max(length, 0), dtype=tp)
@@ -208,7 +219,6 @@ def kaiser_window(window_length, periodic=True, beta=12.0, *, dtype=None,
             denom = _aten_calc_i0(np, np.array([b], dtype=tp), is_f64)[0]
             window = (_aten_calc_i0(np, rad, is_f64) / denom).astype(tp)
     op_dt = getattr(owner, "float64" if is_f64 else "float32")
-    target_dt = getattr(owner, selected)
     res = owner.tensor(window, dtype=op_dt, device=device)
     if res.dtype != target_dt:
         res = res.to(dtype=target_dt)
@@ -222,15 +232,34 @@ def stft(input, n_fft, hop_length=None, win_length=None, window=None,
          return_complex=None):
     """Adapt Torch's STFT protocol to the shared native signal operation."""
     from jittor.fft import stft as native_stft
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    from ...dtype_metadata import _torch_scalar_type_name
+
+    if not isinstance(input, jt.Var) or (window is not None and not isinstance(window, jt.Var)):
+        raise TypeError("stft: input and window must be tensors")
+    dtype = dtype_name(input.dtype)
+    window_dtype = dtype_name(window.dtype) if window is not None else dtype
+    complex_frames = dtype.startswith("complex") or window_dtype.startswith("complex")
     if return_complex is None:
+        if not complex_frames:
+            raise RuntimeError("stft requires the return_complex parameter for real inputs")
+        return_complex = True
+    if onesided is None:
+        onesided = not complex_frames
+    if dtype in ("float16", "bfloat16") and dtype == window_dtype:
+        backend = "MKL FFT" if input.device.type == "cpu" else "cuFFT"
         raise RuntimeError(
-            "stft requires the return_complex parameter for real inputs")
-    return native_stft(
+            f"{backend} doesn't support tensors of type: {_torch_scalar_type_name(dtype)}")
+    result = native_stft(
         input, n_fft, hop_length=hop_length, win_length=win_length,
         window=window, center=center, pad_mode=pad_mode,
-        normalized=normalized, onesided=True if onesided is None else onesided,
+        normalized=normalized, onesided=onesided,
         return_complex=return_complex,
     )
+    if not input.requires_grad and (window is None or not window.requires_grad):
+        return result.detach()
+    return result
 
 
 def istft(input, n_fft, hop_length=None, win_length=None, window=None,
@@ -238,11 +267,22 @@ def istft(input, n_fft, hop_length=None, win_length=None, window=None,
           return_complex=False):
     """Adapt Torch's ISTFT protocol to the shared native signal operation."""
     from jittor.fft import istft as native_istft
-    return native_istft(
+    from . import jt
+    if isinstance(input, jt.Var) and not input.is_complex():
+        raise RuntimeError(
+            "istft requires a complex-valued input tensor matching the output "
+            "from stft with return_complex=True.")
+    result = native_istft(
         input, n_fft, hop_length=hop_length, win_length=win_length,
         window=window, center=center, normalized=normalized,
         onesided=onesided, length=length, return_complex=return_complex,
+        _check_nola=True,
     )
+    if not input.requires_grad and (window is None or not window.requires_grad):
+        return result.detach()
+    return result
+
+
 def _prepare_fast_fft_ops(operations, context, tensor_type):
     """Snapshot canonical install-time FFT delegate & hook identities."""
     nat_ops = context.state.get("native_torch_operations")

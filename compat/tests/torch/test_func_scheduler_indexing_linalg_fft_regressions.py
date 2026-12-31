@@ -37,15 +37,15 @@ class TestFuncSchedulerIndexingLinalgFftRegressions(unittest.TestCase):
                 self.assertFalse(x.requires_grad)
 
                 g = torch.func.grad(lambda t: (t * t).sum())(x)
-                np.testing.assert_allclose(g.cpu().numpy(), [6.0, -8.0], atol=1e-5)
+                np.testing.assert_allclose(g.detach().cpu().numpy(), [6.0, -8.0], atol=1e-5)
                 self.assertFalse(x.requires_grad)
 
                 g2, val = torch.func.grad_and_value(lambda t: (t * t).sum())(x)
-                np.testing.assert_allclose(g2.cpu().numpy(), [6.0, -8.0], atol=1e-5)
+                np.testing.assert_allclose(g2.detach().cpu().numpy(), [6.0, -8.0], atol=1e-5)
                 self.assertAlmostEqual(float(val.item()), 25.0, places=5)
 
                 jac = torch.func.jacrev(lambda t: t * t)(x)
-                np.testing.assert_allclose(jac.cpu().numpy(), [[6.0, 0.0], [0.0, -8.0]], atol=1e-5)
+                np.testing.assert_allclose(jac.detach().cpu().numpy(), [[6.0, 0.0], [0.0, -8.0]], atol=1e-5)
 
     def test_functional_call_preserves_tied_weights(self):
         class _Tied(nn.Module):
