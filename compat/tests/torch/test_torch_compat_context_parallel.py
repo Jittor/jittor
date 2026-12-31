@@ -71,10 +71,11 @@ class TestContextParallelSurface(unittest.TestCase):
         environment = dict(os.environ)
         try:
             os.environ.pop("LOCAL_RANK", None)
-            self.assertEqual(get_node_local_rank(), 0)
+            with self.assertRaises(RuntimeError):
+                get_node_local_rank()
             self.assertEqual(get_node_local_rank(fallback_rank=5), 5)
-            self.assertEqual(get_node_local_rank(fallback_rank=None),
-                             torch.distributed.get_rank())
+            with self.assertRaises(RuntimeError):
+                get_node_local_rank(fallback_rank=None)
             os.environ["LOCAL_RANK"] = "3"
             self.assertEqual(get_node_local_rank(), 3)
         finally:

@@ -2271,6 +2271,8 @@ def auto_replay_for(module, args, kw):
         return None
     nbytes, objects = found
     if state is None:
+        if nbytes > flags.auto_graph_replay_bytes:
+            return None
         # Written through __dict__: Module.__setattr__ classifies assignments
         # into parameters and buffers, and this is neither.
         state = attributes["_auto_graph_replay"] = _AutoState()

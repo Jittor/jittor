@@ -296,6 +296,8 @@ class device:
                     index = int(raw)
                 except ValueError:
                     raise RuntimeError("Invalid device string: '%s'" % (type,))
+            if not name or not (name[0].isalpha() or name[0] == "_"):
+                raise RuntimeError("Invalid device string: '%s'" % (type,))
             t, i = _check_type(name), _check_index(index)
         else:
             raise TypeError("torch.device(): expected a string, an int or a torch.device, "
@@ -745,7 +747,7 @@ def _make_cuda_resident(v, force=False, inplace=False, device=None):
             return out
         except EXPECTED as exc:
             swallowed("torch/types.py _make_cuda_resident: if (not inplace) and loc == 'cpu':", exc)
-    arr = v.numpy()
+    arr = v._jt_host_numpy() if hasattr(v, '_jt_host_numpy') else v.numpy()
     with jt.flag_scope(use_cuda=1):
         out = jt.array(arr)
         out.sync()

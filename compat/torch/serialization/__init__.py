@@ -37,7 +37,12 @@ def install(ctx):
     module.safe_globals = safe_globals
     module.DEFAULT_PROTOCOL = DEFAULT_PROTOCOL
     module.MAP_LOCATION = MAP_LOCATION
+    def _get_layout(name):
+        attr = str(name).split(".")[-1]
+        return getattr(g, attr, getattr(g, "strided", name))
+
     module._is_zipfile = _is_zipfile
+    module._get_layout = _get_layout
     module.load = load
     module.save = save
     register_api_bindings(module, "torch.serialization",

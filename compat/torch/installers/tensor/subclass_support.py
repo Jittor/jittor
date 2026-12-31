@@ -132,6 +132,14 @@ def _lookup_raw_mro_attr(cls, name):
     return None
 
 
+class _NamedTensorProperty(property):
+    """C-backed property carrying ``__name__`` like PyTorch's C getset descriptors."""
+
+    def __init__(self, fget=None, fset=None, fdel=None, doc=None, *, name=""):
+        super().__init__(fget, fset, fdel, doc)
+        self.__name__ = name
+
+
 def _get_default_nowrap_functions(torch_mod):
     """Match PyTorch 2.11's get_default_nowrap_functions() (grad, _grad, _base)."""
     t = torch_mod.Tensor

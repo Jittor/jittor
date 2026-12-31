@@ -14,7 +14,7 @@ from jittor.optim.algorithms.adam import apply_adam_update
 from .context import get_install_context
 from . import tensor_object_state as _tensor_object_state
 from .installers.tensor.method_api import (
-    _optimizer_write_scope, _optimizer_update, _optimizer_update_many, _OPTIMIZER_META_GETTER,
+    _optimizer_write_scope, _optimizer_update, _optimizer_update_many,
 )
 from .installers.tensor.autograd_api import _grad_set, _rg_get
 from ..diagnostics import EXPECTED, swallowed
@@ -275,7 +275,6 @@ _ADAM_METADATA_PROTOCOL = (
     )),
     (_AdamStep.value, _AdamStep.value.fget, _AdamStep.value.fget.__code__,
      _AdamStep.value.fset, _AdamStep.value.fset.__code__),
-    _OPTIMIZER_META_GETTER,
 )
 
 def _adam_metadata_batch(group, grads, steps, advance=False):
@@ -341,7 +340,6 @@ _BATCH_UPDATE_PROTOCOL = (
         ("type", type), ("list", list), ("tuple", tuple), ("len", len),
         ("zip", zip), ("getattr", getattr), ("any", any),
     )),
-    _OPTIMIZER_META_GETTER,
 )
 
 _CACHED_OPT_API = _CACHED_STEP_CAPTURE = None

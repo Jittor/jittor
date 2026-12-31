@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <limits>
 #include "core/var_holder.h"
+#include "ops/composite/tape_op.h"
 #include "core/step_readouts.h"
 #include "ops/layout_propagation.h"
 #include "core/var.h"
@@ -975,6 +976,7 @@ static void validate_logical_copy_alias(VarHolder* target, VarHolder* source) {
     auto* target_root = target->view && target->view->base ? target->view->base : target;
     auto* source_root = source->view && source->view->base ? source->view->base : source;
     if (target_root != source_root) return;
+    if (target->has_conj_in_view() || source->has_conj_in_view()) return;
     USER_CHECK((!target->view || target->storage_view_is_physical())
             && (!source->view || source->storage_view_is_physical()))
         << "_copy_into source and destination have overlapping logical view storage";
@@ -1482,7 +1484,9 @@ bool commit_shared_updates(const vector<VarHolder*>& targets,
 
 // A write into metadata has no bytes to change. Validate its logical contract
 // without submitting the source graph; real destinations cannot read meta data.
-static bool metadata_write(VarHolder* target, VarHolder* source, bool check_autograd = true) {
+bool VarHolder::metadata_write(VarHolder* target, VarHolder* source, bool check_autograd,
+        std::unordered_set<std::shared_ptr<uint64>>* logical_versions,
+        std::unordered_set<StorageMutationVersion*>* storage_versions) {
     if (!target->var->is_meta) {
         source->var->require_storage("copy from meta into real tensor");
         return false;
@@ -1492,7 +1496,7 @@ static bool metadata_write(VarHolder* target, VarHolder* source, bool check_auto
     USER_CHECK(target->var->dtype() == source->var->dtype())
         << "Meta assignment requires matching dtypes";
     if (check_autograd) target->check_inplace_autograd();
-    target->record_inplace_write();
+    target->record_inplace_write_impl(logical_versions, storage_versions);
     return true;
 }
 
@@ -1595,7 +1599,9 @@ bool VarHolder::try_fill_zero_cuda() {
 
 void VarHolder::copy_into_impl(VarHolder* src, bool sync_src,
         std::unordered_set<std::shared_ptr<uint64>>* logical_versions,
-        bool check_autograd) {
+        bool check_autograd,
+        bool refresh_conj,
+        std::unordered_set<StorageMutationVersion*>* storage_versions) {
     var->require_storage("physical storage copy");
     src->var->require_storage("physical storage copy");
     if (check_autograd) check_inplace_autograd();
@@ -1609,7 +1615,18 @@ void VarHolder::copy_into_impl(VarHolder* src, bool sync_src,
     // Neither sync waits on the device; both only resolve what the Var is
     // still pending on. The copy itself is stream-ordered against the work
     // already queued, which is what makes this usable once per step.
-    sync(false, false);
+    if (refresh_conj) {
+        if (PREDICT_BRANCH_NOT_TAKEN(has_conj_in_view()))
+            refresh_conj_if_stale();
+        if (src && PREDICT_BRANCH_NOT_TAKEN(src->has_conj_in_view()))
+            src->refresh_conj_if_stale();
+        sync(false, false);
+    } else if (!var->is_finished()) {
+        // Internal in-place buffer update from copy_view_into_impl: write into
+        // the already-validated destination buffer without re-allocating it via
+        // refresh_conj_if_stale(), so existing aliases sharing this buffer stay coherent.
+        runtime_executor().run_sync({var}, false, false);
+    }
     // A kept graph re-executes whenever its output is synced, so a reader
     // that already has the bytes -- the caller of a replayed graph -- must be
     // able to say so instead of paying for the whole graph again.
@@ -1628,7 +1645,7 @@ void VarHolder::copy_into_impl(VarHolder* src, bool sync_src,
         }
     }
 #endif
-    record_inplace_write_impl(logical_versions);
+    record_inplace_write_impl(logical_versions, storage_versions);
     if (plan == StorageCopy::NoOp) return;
     // A strided source -- a channels-last activation read as NCHW, a
     // transposed view -- is made dense first; the copy below moves raw bytes.
@@ -1883,9 +1900,12 @@ static VarPtr apply_view_step(Var* value, const VarViewStep& step,
         return make_storage_broadcast(value, NanoVector(step.axes), NanoVector());
     if (step.kind == VarViewStep::Reshape)
         return make_storage_reshape(value, NanoVector(step.axes));
+    if (step.kind == VarViewStep::Conj)
+        return make_unary(value, ns_conj);
     if (step.kind == VarViewStep::Reinterpret) {
         auto result = make_dtype_view(value, NanoVector(step.axes), step.dtype);
-        result.set_stop_grad(true);
+        if (!step.preserve_grad)
+            result.set_stop_grad(true);
         return result;
     }
     if (step.kind == VarViewStep::Transpose)
@@ -1975,7 +1995,7 @@ void VarHolder::clear_collectable_view_base() {
 
 PyObject* VarHolder::view_base_object() {
     PyObject* owner = nullptr;
-    if (view) {
+    if (view && !view->detached_base) {
         if (view->base_owner)
             owner = live_weakref_target(view->base_owner_weakref);
         if (!owner && view->base && view->base->python_owner) {
@@ -2178,8 +2198,10 @@ bool VarHolder::reanchor_views_to_flat(VarHolder* flat) {
     size_t idx = 0;
     for (auto* w = views; w; ++idx) {
         auto* next = w->next;
-        if (!prefix.empty())
+        if (!prefix.empty()) {
             w->steps = move(new_steps[idx]);
+            w->recompute_conj_flags();
+        }
         w->base = flat;
         w->prev = nullptr;
         w->next = flat->views;
@@ -2570,6 +2592,19 @@ static bool autograd_alias_reaches(VarHolder* holder, VarHolder* base) {
 
 bool VarHolder::view_base_is_trainable_leaf() {
     if (!view) return false;
+    if (view->detached_base) return false;
+    if (view->has_detached_grad_base) {
+        PyObject* bo = live_weakref_target(view->base_owner_weakref);
+        if (bo && PyObject_TypeCheck(bo, &PyjtVarHolder.ht_type)) {
+            auto* boh = GET_RAW_PTR(VarHolder, bo);
+            if (boh && boh != this && boh->var) {
+                return !boh->var->is_stop_grad()
+                    && !boh->var->flag(VarFlags::_requires_grad_disabled)
+                    && jittor::is_backward_leaf(boh->var);
+            }
+        }
+        return false;
+    }
     auto* owner = this;
     while (owner->view && owner->view->base)
         owner = owner->view->base;
@@ -2675,7 +2710,8 @@ void VarHolder::attach_view(VarHolder* base, VarViewStep final_step,
         state->source = source;
         state->version = base->ensure_autograd_alias()->version;
         state->custom_backward_view = source->custom_backward_view;
-        state->creation_version = source->custom_backward_view
+        state->multi_output_view = source->multi_output_view;
+        state->creation_version = (source->custom_backward_view || source->multi_output_view)
             ? source->creation_version : *state->version;
         state->created_without_grad = runtime_flag_no_grad();
         state->recorded_view_history = !runtime_flag_no_grad() && backward_grad_fn(var);
@@ -2713,10 +2749,37 @@ void VarHolder::attach_view(VarHolder* base, VarViewStep final_step,
                        phys_step_off, phys_root_bytes, nullptr,
                        nullptr, nullptr};
     view->base_weakref = base_wr.release();
+    view->recompute_conj_flags();
     var->set_flag(VarFlags::_inference_tensor, base->var->flag(VarFlags::_inference_tensor));
     if (root->views) root->views->prev = view;
     root->views = view;
-    retain_python_view_base();
+    PyObject* detached_owner = nullptr;
+    size_t grad_step_off = 0;
+    if (base->view && base->view->detached_base && base->python_owner) {
+        detached_owner = base->python_owner;
+        grad_step_off = base->view->steps.size();
+    } else if (base->view && base->view->has_detached_grad_base && base->view->base_owner) {
+        PyObject* live = live_weakref_target(base->view->base_owner_weakref);
+        if (live && live == base->view->base_owner) {
+            detached_owner = live;
+            grad_step_off = base->view->grad_step_offset;
+        }
+    }
+    if (detached_owner) {
+        Py_INCREF(detached_owner);
+        view->base_owner = detached_owner;
+        view->base_owner_weakref = make_py_weakref(detached_owner);
+        view->has_detached_grad_base = true;
+        view->grad_step_offset = grad_step_off;
+    } else {
+        retain_python_view_base();
+    }
+    if (has_conj_in_view()) {
+        auto root_tok = root->var->storage_version_token();
+        if (var->peek_storage_version() != root_tok)
+            var->set_storage_version(root_tok);
+        record_conj_sync_version();
+    }
 }
 
 VarHolder* VarHolder::set_transpose_view_of(VarHolder* base, NanoVector axes) {
@@ -2766,10 +2829,23 @@ VarHolder* VarHolder::set_dtype_view_of(VarHolder* base, bool preserve_grad) {
     USER_CHECK(base && shares_physical_storage(var, base->var))
         << "dtype view requires shared physical storage";
     drop_view();
-    attach_view(base, VarViewStep(NanoVector(var->shape), var->dtype()));
+    attach_view(base, VarViewStep(NanoVector(var->shape), var->dtype(), preserve_grad));
     if (!preserve_grad) {
         // Tensor.view(dtype) shares the mutation version but has no autograd
         // relationship, even for a same-dtype view of a trainable source.
+        // Establish it as an independent detached gradient root so derived views
+        // propagate provenance to this view, rebase differentiable writes onto
+        // it, and refresh sibling views from the updated root.
+        if (view) {
+            view->detached_base = true;
+            if (view->has_detached_grad_base) {
+                Py_CLEAR(view->base_owner);
+                Py_CLEAR(view->base_owner_weakref);
+                view->has_detached_grad_base = false;
+                view->grad_step_offset = 0;
+                retain_python_view_base();
+            }
+        }
         if (var->autograd_alias) {
             auto state = var->autograd_alias;
             state->source.reset();
@@ -2778,6 +2854,9 @@ VarHolder* VarHolder::set_dtype_view_of(VarHolder* base, bool preserve_grad) {
             state->created_without_grad = false;
             state->recorded_view_history = false;
             state->source_edge_enabled = false;
+            state->multi_output_view = false;
+            state->custom_backward_view = false;
+            state->creation_version = state->version ? *state->version : 0;
         }
         var->set_flag(VarFlags::_unrecorded_view, 0);
         stop_grad();
@@ -2920,6 +2999,18 @@ VarHolder* VarHolder::transpose_view_source() {
     result->view = new VarView{root, result, move(steps), nullptr, root->views, physical,
                                0, -1, nullptr, nullptr, nullptr};
     result->view->base_weakref = base_wr.release();
+    if (view->has_detached_grad_base && view->base_owner
+            && view->grad_step_offset < result->view->steps.size()) {
+        PyObject* live = live_weakref_target(view->base_owner_weakref);
+        if (live && live == view->base_owner) {
+            Py_INCREF(live);
+            result->view->base_owner = live;
+            result->view->base_owner_weakref = make_py_weakref(live);
+            result->view->has_detached_grad_base = true;
+            result->view->grad_step_offset = view->grad_step_offset;
+        }
+    }
+    result->view->recompute_conj_flags();
     if (root->views) root->views->prev = result->view;
     root->views = result->view;
     return result;
@@ -2955,6 +3046,8 @@ static bool view_step_fits(Var* value, const VarViewStep& step) {
         int64 max_elems = total_bytes / elem_bytes;
         return hi < max_elems;
     }
+    if (step.kind == VarViewStep::Conj)
+        return value->dtype().is_complex();
     if (step.kind == VarViewStep::Reinterpret) {
         int64 target = 1;
         for (int i=0; i<(int)step.axes.size(); ++i) target *= step.axes[i];
@@ -3008,6 +3101,16 @@ static bool view_step_fits(Var* value, const VarViewStep& step) {
 }
 
 static void preserve_copy_storage(VarPtr& value, VarHolder* destination) {
+    if (destination->var->is_meta) {
+        if (value && value->is_meta
+                && value->shape == destination->var->shape
+                && value->dtype() == destination->var->dtype()) {
+            value->storage_strides = destination->var->storage_strides;
+            value->storage_offset_bytes = destination->var->storage_offset_bytes;
+            value->storage_capacity_bytes = destination->var->storage_capacity_bytes;
+        }
+        return;
+    }
     if (!destination->var->allocator) return;
     unique_ptr<VarHolder> storage(new VarHolder(ready_storage_alias(destination)));
     VarHolder replacement(move(value));
@@ -3023,20 +3126,86 @@ static void preserve_copy_storage(VarPtr& value, VarHolder* destination) {
     value = VarPtr(replacement.var);
 }
 
+static bool var_has_differentiable_consumer(Var* v, Op* ignore_op = nullptr);
+static bool shapes_squeeze_compatible(const NanoVector& a, const NanoVector& b);
+
+struct ScopedNoGrad {
+    bool prev;
+    explicit ScopedNoGrad(bool val) : prev(runtime_flag_no_grad()) { runtime_flag_no_grad() = val; }
+    ~ScopedNoGrad() { runtime_flag_no_grad() = prev; }
+};
+
+static GradCallback make_nograd_origin_tape_callback(
+        const NanoVector& captured_shape, int64 captured_num) {
+    return GradCallback(
+        [captured_shape, captured_num](int n_douts, Var** douts, int n_dins, VarPtr* dins) {
+            (void)n_douts;
+            if (n_dins <= 0 || !douts || !douts[0]) return;
+            Var* dout = douts[0];
+            if (dout->shape == captured_shape) {
+                dins[0] = VarPtr(dout);
+                return;
+            }
+            if (dout->num == captured_num
+                    && shapes_squeeze_compatible(dout->shape, captured_shape)) {
+                auto dense = contiguous_storage(dout);
+                dins[0] = make_storage_reshape(dense.ptr, NanoVector(captured_shape));
+                return;
+            }
+            USER_CHECK(false)
+                << "Function returned an invalid gradient at index 0 - got "
+                << dout->shape << " but expected shape compatible with " << captured_shape;
+        },
+        []() {}
+    );
+}
+
 void VarHolder::refresh_transpose_views(bool preserve_grad_policy, VarView* only,
-        bool preserve_copy_storage) {
-    for (auto* record = views; record; ) {
-        // drop_view() below unlinks and frees `record`, so step off it first.
-        auto* next = record->next;
-        if (only && record != only) {
-            record = next;
-            continue;
+        bool preserve_copy_storage, VarHolder* direct_mutated_owner) {
+    auto resolve_detached_grad_root = [](VarView* rec) -> VarHolder* {
+        if (!rec || !rec->has_detached_grad_base) return nullptr;
+        PyObject* bo = live_weakref_target(rec->base_owner_weakref);
+        if (bo && PyObject_TypeCheck(bo, &PyjtVarHolder.ht_type)) {
+            auto* boh = GET_RAW_PTR(VarHolder, bo);
+            if (boh && boh->var) return boh;
+        }
+        return nullptr;
+    };
+    auto is_conj_record_stale = [this](VarView* rec) -> bool {
+        if (!rec || !rec->has_conj) return false;
+        auto cur_tok = var->peek_storage_version();
+        uint64 cur_sv = cur_tok ? cur_tok->value.load(std::memory_order_acquire) : 0;
+        uint64 cur_av = var->autograd_alias ? var->autograd_alias->load_version() : 0;
+        return !(cur_tok == rec->conj_base_token
+            && cur_sv == rec->conj_sync_version
+            && cur_av == rec->conj_alias_version);
+    };
+    auto refresh_one = [&](VarView* record) {
+        if (!record || !record->owner) return;
+        VarHolder* replay_root = this;
+        size_t step_start = 0;
+        bool detached_parent_expired = false;
+        if (record->has_detached_grad_base) {
+            VarHolder* grad_root = resolve_detached_grad_root(record);
+            if (grad_root && record->grad_step_offset <= record->steps.size()) {
+                replay_root = grad_root;
+                step_start = record->grad_step_offset;
+            } else {
+                detached_parent_expired = true;
+            }
         }
         auto state = record->owner->var->autograd_alias;
-        bool rebase = state && !state->created_without_grad && state->source
+        bool rebase = !detached_parent_expired && !record->detached_base
+            && state && !state->created_without_grad && state->source
             && (state->recorded_view_history || state->source->requires_grad())
             && state->creation_version != *state->version;
-        bool freeze_edge = rebase && state->recorded_view_history && !get_requires_grad();
+        bool conj_keep_grad = !detached_parent_expired && record->has_conj && !record->detached_base
+            && state && !state->created_without_grad
+            && (state->recorded_view_history || (state->source && state->source->requires_grad()))
+            && !record->owner->var->is_stop_grad()
+            && !record->owner->var->flag(VarFlags::_unrecorded_view);
+        bool record_grad = rebase || conj_keep_grad;
+        bool freeze_edge = rebase && state->recorded_view_history && !replay_root->get_requires_grad();
         // Rebuilding a view after an unrecorded store is graph bookkeeping,
         // not a new user operation under that store's no-grad scope. Views
         // originally created with recording enabled keep a recorded producer.
@@ -3054,17 +3223,18 @@ void VarHolder::refresh_transpose_views(bool preserve_grad_policy, VarView* only
                 source->set_flag(VarFlags::_requires_grad_disabled, disabled);
                 runtime_flag_no_grad() = previous;
             }
-        } recording(rebase, var, freeze_edge);
-        VarPtr value(var);
+        } recording(record_grad, replay_root->var, freeze_edge);
+        VarPtr value(replay_root->var);
         bool fits = true;
-        bool physical = !view || view->physical_storage;
-        for (const auto& step : record->steps) {
+        bool physical = !replay_root->view || replay_root->view->physical_storage;
+        for (size_t idx = step_start; idx < record->steps.size(); ++idx) {
+            const auto& step = record->steps[idx];
             if (!view_step_fits(value.ptr, step)) {
                 fits = false;
                 break;
             }
             VarPtr next_value;
-            if (freeze_edge && !var->is_stop_grad()) {
+            if (freeze_edge && !replay_root->var->is_stop_grad()) {
                 // Snapshot the disabled source edge without permanently stopping
                 // the recorded view. Otherwise rebind_view_result must clone a
                 // stopped value and the alias becomes a new backward leaf.
@@ -3078,16 +3248,130 @@ void VarHolder::refresh_transpose_views(bool preserve_grad_policy, VarView* only
             value = move(next_value);
         }
         if (fits) {
-            if (state && !rebase
-                    && record->owner->var->flag(VarFlags::_unrecorded_view))
+            VarHolder* owner = record->owner;
+            unique_ptr<VarHolder> saved_nograd_origin;
+            unique_ptr<VarHolder> saved_hook_origin;
+            unique_ptr<VarHolder> saved_deferred_hook_origin;
+            std::shared_ptr<GradCallback> temporarily_moved_hook;
+            if (record->detached_base || detached_parent_expired) {
+                bool owner_stopped = owner->var->is_stop_grad();
+                bool owner_trainable = record->detached_base && owner->get_requires_grad()
+                    && !owner_stopped
+                    && !owner->var->flag(VarFlags::_requires_grad_disabled);
+                if (owner_trainable && !jittor::is_backward_leaf(owner->var)) {
+                    // `owner` is a detached storage alias that has acquired its own
+                    // differentiable non-leaf history (e.g. via `d.copy_(v)` or `d.real = v`).
+                    // Refresh its forward values from physical storage while preserving
+                    // its existing backward graph without connecting backward to `this`.
+                    // Anchor every value-only refresh directly against a stable
+                    // `nograd_root_origin` so:
+                    //  1. hooks registered before OR after refresh target the same
+                    //     logical producer and observe merged pre+post branch grads;
+                    //  2. repeated alias refreshes drop transient identity TapeOps and
+                    //     keep live Var count O(1) instead of chaining O(N) TapeOps.
+                    value = jittor::detach(value.ptr);
+                    if (value->is_stop_grad())
+                        value.set_stop_grad(false);
+                    if (record->has_conj) {
+                        auto root_tok = var->storage_version_token();
+                        if (value->peek_storage_version() != root_tok)
+                            value->set_storage_version(root_tok);
+                    }
+                    Var* orig_var = nullptr;
+                    if (owner->hook_origin && owner->hook_origin->var)
+                        saved_hook_origin = move(owner->hook_origin);
+                    if (owner->nograd_root_origin && owner->nograd_root_origin->var) {
+                        orig_var = owner->nograd_root_origin->var;
+                        saved_nograd_origin = move(owner->nograd_root_origin);
+                    } else {
+                        orig_var = owner->var;
+                        saved_nograd_origin.reset(new VarHolder(VarPtr(orig_var)));
+                    }
+                    // Keep hooks solely on `orig_var` so assign_var never duplicates
+                    // them onto transient refresh TapeOp Vars.
+                    if (owner->var != orig_var && owner->var->grad_hook) {
+                        if (!orig_var->grad_hook)
+                            orig_var->grad_hook = move(owner->var->grad_hook);
+                        else
+                            owner->var->grad_hook.reset();
+                    }
+                    struct EnableGradScope {
+                        bool prev;
+                        EnableGradScope() : prev(runtime_flag_no_grad()) { runtime_flag_no_grad() = 0; }
+                        ~EnableGradScope() { runtime_flag_no_grad() = prev; }
+                    } eg_guard;
+                    AutogradPolicyOverride policy_guard({true, true});
+                    static auto make_tape = op_constructor<VarPtr, Var*>("tape");
+                    VarHolder rep_holder(make_tape(value.ptr));
+                    GradCallback cb = make_nograd_origin_tape_callback(
+                        NanoVector(orig_var->shape), orig_var->num);
+                    new Tapes(vector<Var*>{orig_var}, &rep_holder, move(cb));
+                    value = VarPtr(rep_holder.var);
+                    if (owner->var == orig_var && orig_var->grad_hook)
+                        temporarily_moved_hook = move(orig_var->grad_hook);
+                } else if (owner_trainable
+                        && jittor::is_backward_leaf(owner->var)
+                        && var_has_differentiable_consumer(owner->var)) {
+                    // Preserve prior detached leaf Var while live external forward graphs
+                    // still depend on it so pre-refresh losses accumulate into `owner.grad`.
+                    owner->prune_prior_leaf_vars();
+                    auto leaf_hook = owner->var->grad_hook;
+                    if (leaf_hook) owner->var->grad_hook.reset();
+                    owner->prior_leaf_vars.push_back(
+                        unique_ptr<VarHolder>(new VarHolder(VarPtr(owner->var))));
+                    value = jittor::detach(value.ptr);
+                    if (leaf_hook && !value->grad_hook)
+                        value->grad_hook = move(leaf_hook);
+                    if (!owner_stopped && value->is_stop_grad())
+                        value.set_stop_grad(false);
+                } else {
+                    value = jittor::detach(value.ptr);
+                    if (!owner_stopped && value->is_stop_grad())
+                        value.set_stop_grad(false);
+                }
+            } else if (state && !record_grad
+                    && (owner->var->flag(VarFlags::_unrecorded_view)
+                        || owner->var->is_stop_grad())) {
                 value = jittor::detach(value.ptr);
-            record->owner->rebind_view_result(move(value), preserve_grad_policy, preserve_copy_storage);
+            }
+            if (record->has_conj) {
+                auto root_tok = var->storage_version_token();
+                if (value->peek_storage_version() != root_tok)
+                    value->set_storage_version(root_tok);
+            }
+            if (rebase && !record->detached_base && !detached_parent_expired
+                    && owner != direct_mutated_owner) {
+                Var* existing_hook =
+                    (owner->deferred_hook_origin && owner->deferred_hook_origin->var
+                        && owner->deferred_hook_origin->var->grad_hook)
+                    ? owner->deferred_hook_origin->var
+                    : ((owner->hook_origin && owner->hook_origin->var
+                            && owner->hook_origin->var->grad_hook)
+                        ? owner->hook_origin->var
+                        : (owner->var->grad_hook ? owner->var : nullptr));
+                if (existing_hook && !jittor::is_backward_leaf(existing_hook))
+                    saved_deferred_hook_origin.reset(new VarHolder(VarPtr(existing_hook)));
+            }
+            owner->rebind_view_result(move(value), preserve_grad_policy, preserve_copy_storage);
+            if (saved_nograd_origin) {
+                if (temporarily_moved_hook && saved_nograd_origin->var)
+                    saved_nograd_origin->var->grad_hook = move(temporarily_moved_hook);
+                owner->nograd_root_origin = move(saved_nograd_origin);
+            }
+            if (saved_hook_origin)
+                owner->hook_origin = move(saved_hook_origin);
+            if (saved_deferred_hook_origin)
+                owner->deferred_hook_origin = move(saved_deferred_hook_origin);
+            if (owner->has_conj_in_view())
+                owner->record_conj_sync_version();
             if (rebase) {
-                state->source_edge_enabled = get_requires_grad();
+                state->source_edge_enabled = replay_root->get_requires_grad();
                 state->recorded_view_history = true;
                 state->inherit_requires_grad = false;
                 state->own_requires_grad = true;
-                auto* current = record->owner->var;
+                if (!state->multi_output_view && !state->custom_backward_view)
+                    state->creation_version = *state->version;
+                auto* current = owner->var;
                 current->set_flag(VarFlags::_unrecorded_view, 0);
                 current->set_flag(VarFlags::_requires_grad_disabled, 0);
             }
@@ -3097,7 +3381,29 @@ void VarHolder::refresh_transpose_views(bool preserve_grad_policy, VarView* only
             // views do after `x.data = y` replaces the storage under them.
             record->owner->drop_view();
         }
-        record = next;
+    };
+
+    if (only) {
+        if (only->has_detached_grad_base) {
+            VarHolder* grad_root = resolve_detached_grad_root(only);
+            if (grad_root && grad_root->view && grad_root->view->base == this
+                    && is_conj_record_stale(grad_root->view)) {
+                refresh_one(grad_root->view);
+            }
+        }
+        refresh_one(only);
+        return;
+    }
+
+    // Two passes ensure detached storage aliases (e.g. `d = x.conj().detach()`)
+    // are refreshed before any views derived from them (`d.conj()`, `d.imag`).
+    for (int pass = 0; pass < 2; ++pass) {
+        for (auto* record = views; record; ) {
+            auto* next = record->next;
+            if ((pass == 0) == record->detached_base)
+                refresh_one(record);
+            record = next;
+        }
     }
 }
 
@@ -3198,11 +3504,15 @@ static VarPtr view_assignment_value(Var* base, const vector<VarViewStep>& steps,
                     }
                 }
             }
+        } else if (steps[i].kind == VarViewStep::Conj) {
+            updated = make_unary(value, ns_conj);
         } else if (steps[i].kind == VarViewStep::Reinterpret) {
             // Invert the byte interpretation, never a numeric cast. This
             // lets a later slice assignment write through the dtype view and
             // through any earlier shape/transpose/slice steps to the root.
             updated = make_dtype_view(value, NanoVector(target->shape), target->dtype());
+            if (!steps[i].preserve_grad)
+                updated.set_stop_grad(true);
         } else if (steps[i].kind == VarViewStep::Expand || steps[i].kind == VarViewStep::Reshape) {
             USER_CHECK(value->num == target->num)
                 << "Cannot write to an expanded view with overlapping storage";
@@ -3218,19 +3528,186 @@ static VarPtr view_assignment_value(Var* base, const vector<VarViewStep>& steps,
     return updated;
 }
 
-bool VarHolder::write_through_view(Var* value, bool preserve_grad_policy) {
+VarHolder* VarHolder::resolve_detached_grad_root() {
+    if (!view || !view->has_detached_grad_base) return nullptr;
+    PyObject* bo = live_weakref_target(view->base_owner_weakref);
+    if (bo && PyObject_TypeCheck(bo, &PyjtVarHolder.ht_type)) {
+        auto* boh = GET_RAW_PTR(VarHolder, bo);
+        if (boh && boh->var && view->grad_step_offset < view->steps.size()
+                && autograd_alias_reaches(this, boh)) {
+            return boh;
+        }
+    }
+    return nullptr;
+}
+
+void VarHolder::refresh_detached_derived_views(
+        VarHolder* base, bool policy, bool preserve_storage,
+        VarHolder* direct_mutated_owner) {
+    if (!base || !python_owner) return;
+    for (auto* rec = base->views; rec; ) {
+        auto* next = rec->next;
+        if (rec != this->view && rec->has_detached_grad_base
+                && live_weakref_target(rec->base_owner_weakref) == python_owner) {
+            base->refresh_transpose_views(policy, rec, preserve_storage, direct_mutated_owner);
+        }
+        rec = next;
+    }
+}
+
+void VarHolder::commit_detached_diff_result(
+        VarHolder* base, VarPtr&& result, Var* extra_value,
+        bool preserve_policy, bool preserve_storage,
+        std::unordered_set<std::shared_ptr<uint64>>& logical_versions,
+        std::unordered_set<StorageMutationVersion*>& storage_versions,
+        VarHolder* direct_mutated_owner) {
+    record_inplace_write_impl(&logical_versions, &storage_versions);
+    auto root_tok = base->var->storage_version_token();
+    rebind_view_result(move(result), preserve_policy, preserve_storage, direct_mutated_owner);
+    if (has_conj_in_view()) {
+        if (var->peek_storage_version() != root_tok)
+            var->set_storage_version(root_tok);
+        record_conj_sync_version();
+    }
+    if (autograd_policy.preserve_requires_grad_on_assignment) {
+        if (extra_value && extra_value != var) {
+            extra_value->set_storage_version(root_tok);
+            rebase_saved_storage_versions(extra_value);
+        }
+        rebase_saved_storage_versions(var);
+    }
+    refresh_detached_derived_views(base, preserve_policy, preserve_storage, direct_mutated_owner);
+}
+
+bool VarHolder::write_through_view(Var* value, bool preserve_grad_policy,
+        bool defer_self_rebase) {
     if (!view || !view->base) return false;
-    auto updated = view_assignment_value(view->base->var, view->steps, value);
-    record_inplace_write();
+    if (PREDICT_BRANCH_NOT_TAKEN(has_conj_in_view()))
+        refresh_conj_if_stale();
     VarHolder* base = view->base;
-    base->rebind_view_result(move(updated), preserve_grad_policy);
-    if (value && autograd_policy.preserve_requires_grad_on_assignment
-            && !runtime_flag_no_grad() && !value->is_stop_grad()) {
-        auto token = base->var->storage_version_token();
-        if (view && view->base == base && var && var->peek_storage_version() != token)
-            var->set_storage_version(token);
-        value->set_storage_version(token);
-        rebase_saved_storage_versions(value);
+    VarHolder* direct_owner = defer_self_rebase ? nullptr : this;
+    auto needs_detached_autograd_isolation = [&]() -> bool {
+        if (base->get_requires_grad() || backward_grad_fn(base->var) || base->has_grad_hook())
+            return true;
+        if (get_requires_grad() || backward_grad_fn(var) || has_grad_hook())
+            return true;
+        if (!runtime_flag_no_grad() && value && !value->is_stop_grad()
+                && !value->flag(VarFlags::_requires_grad_disabled))
+            return true;
+        for (auto* rec = base->views; rec; rec = rec->next) {
+            VarHolder* sib = rec->owner;
+            if (!sib || !sib->var) continue;
+            if (sib->get_requires_grad() || backward_grad_fn(sib->var) || sib->has_grad_hook())
+                return true;
+        }
+        return false;
+    };
+    const bool linked_to_base = (!view->detached_base
+        && !view->has_detached_grad_base
+        && autograd_alias_reaches(this, base))
+        || !needs_detached_autograd_isolation();
+    if (linked_to_base) {
+        auto updated = view_assignment_value(base->var, view->steps, value);
+        record_inplace_write();
+        base->rebind_view_result(move(updated), preserve_grad_policy, base->var->is_meta, direct_owner);
+        if (value && autograd_policy.preserve_requires_grad_on_assignment
+                && !runtime_flag_no_grad() && !value->is_stop_grad()) {
+            auto token = base->var->storage_version_token();
+            if (view && view->base == base && var && var->peek_storage_version() != token)
+                var->set_storage_version(token);
+            value->set_storage_version(token);
+            rebase_saved_storage_versions(value);
+        }
+        return true;
+    }
+
+    // Detached view writeback (`detached_base`, `has_detached_grad_base`, or an
+    // autograd-disconnected dtype view): commit physical bytes into `base` without
+    // altering `base`'s leaf identity or autograd graph, while preserving any
+    // differentiable mutation history on the detached owner (or `this`).
+    ExecutorEntryScope entry;
+    PyObjHolder owners(PyList_New(0));
+    CHECKop(PyList_Append(owners.obj, GET_OBJ_FROM_RAW_PTR(base)), ==, 0);
+    for (auto* record = base->views; record; record = record->next)
+        CHECKop(PyList_Append(owners.obj, GET_OBJ_FROM_RAW_PTR(record->owner)), ==, 0);
+
+    const bool value_requires_grad = value && !value->is_stop_grad()
+        && !value->flag(VarFlags::_requires_grad_disabled);
+
+    VarHolder* detached_grad_root = resolve_detached_grad_root();
+    unique_ptr<VarHolder> detached_grad_updated;
+    bool detached_grad_preserve_policy = preserve_grad_policy;
+    bool detached_grad_is_diff = false;
+    if (detached_grad_root) {
+        if (detached_grad_root->has_conj_in_view())
+            detached_grad_root->refresh_conj_if_stale();
+        detached_grad_is_diff = !runtime_flag_no_grad()
+            && (detached_grad_root->get_requires_grad() || value_requires_grad);
+        if (detached_grad_is_diff) {
+            detached_grad_preserve_policy =
+                !(autograd_policy.preserve_requires_grad_on_assignment
+                  && !detached_grad_root->get_requires_grad()
+                  && value_requires_grad);
+            vector<VarViewStep> tail_steps(
+                view->steps.begin() + view->grad_step_offset, view->steps.end());
+            detached_grad_updated.reset(new VarHolder(
+                view_assignment_value(detached_grad_root->var, tail_steps, value)));
+            if (!detached_grad_updated->var->is_meta)
+                detached_grad_updated->sync(false, false);
+        }
+    }
+
+    const bool self_is_diff = !detached_grad_root && !runtime_flag_no_grad()
+        && (get_requires_grad() || value_requires_grad);
+    VarPtr self_diff_result;
+    if (self_is_diff && value) {
+        self_diff_result = VarPtr(value);
+        if (!self_diff_result->is_meta) {
+            VarHolder sync_val{VarPtr(value)};
+            sync_val.sync(false, false);
+        }
+    }
+
+    unique_ptr<VarHolder> phys_updated;
+    {
+        ScopedNoGrad guard(true);
+        phys_updated.reset(new VarHolder(
+            view_assignment_value(base->var, view->steps, value)));
+        if (!phys_updated->var->is_meta)
+            phys_updated->sync(false, false);
+    }
+
+    // Commit physical bytes to `base` and any materialized sibling views in a
+    // single logical/storage-version transaction without altering `base`'s graph.
+    std::unordered_set<std::shared_ptr<uint64>> logical_versions;
+    std::unordered_set<StorageMutationVersion*> storage_versions;
+    if (!base->copy_view_into_impl(phys_updated.get(), false, &logical_versions, &storage_versions))
+        base->copy_into_impl(phys_updated.get(), true, &logical_versions, false, true, &storage_versions);
+
+    if (detached_grad_root) {
+        if (detached_grad_is_diff && detached_grad_updated) {
+            detached_grad_root->commit_detached_diff_result(
+                base, VarPtr(detached_grad_updated->var), value,
+                detached_grad_preserve_policy, true,
+                logical_versions, storage_versions, direct_owner);
+        } else {
+            detached_grad_root->record_inplace_write_impl(&logical_versions, &storage_versions);
+            if (detached_grad_root->view && detached_grad_root->view->base == base)
+                base->refresh_transpose_views(preserve_grad_policy, detached_grad_root->view, false, direct_owner);
+            detached_grad_root->refresh_detached_derived_views(base, preserve_grad_policy, false, direct_owner);
+        }
+    } else if (self_is_diff && self_diff_result.ptr) {
+        const bool effective_preserve_policy = preserve_grad_policy
+            && !(autograd_policy.preserve_requires_grad_on_assignment
+                 && !get_requires_grad() && value_requires_grad);
+        commit_detached_diff_result(
+            base, move(self_diff_result), value,
+            effective_preserve_policy, true,
+            logical_versions, storage_versions, direct_owner);
+    } else {
+        record_inplace_write_impl(&logical_versions, &storage_versions);
+        base->refresh_transpose_views(preserve_grad_policy, view, false, direct_owner);
+        refresh_detached_derived_views(base, preserve_grad_policy, false, direct_owner);
     }
     return true;
 }
@@ -3239,8 +3716,14 @@ bool VarHolder::copy_view_into(VarHolder* src) {
     return copy_view_into_impl(src, true);
 }
 
-bool VarHolder::copy_view_into_impl(VarHolder* src, bool check_autograd) {
-    if (metadata_write(this, src, check_autograd)) return true;
+bool VarHolder::copy_view_into_impl(VarHolder* src, bool check_autograd,
+        std::unordered_set<std::shared_ptr<uint64>>* logical_versions_out,
+        std::unordered_set<StorageMutationVersion*>* storage_versions_out) {
+    if (PREDICT_BRANCH_NOT_TAKEN(has_conj_in_view()))
+        refresh_conj_if_stale();
+    if (src && PREDICT_BRANCH_NOT_TAKEN(src->has_conj_in_view()))
+        src->refresh_conj_if_stale();
+    if (metadata_write(this, src, check_autograd, logical_versions_out, storage_versions_out)) return true;
     if (check_autograd) check_inplace_autograd();
     ExecutorEntryScope entry;
     auto* base = view && view->base ? view->base : this;
@@ -3272,7 +3755,7 @@ bool VarHolder::copy_view_into_impl(VarHolder* src, bool check_autograd) {
     src->sync(false, false);
     validate_logical_copy_alias(this, src);
     if (validate_storage_copy(var, src->var) == StorageCopy::NoOp) {
-        record_inplace_write();
+        record_inplace_write_impl(logical_versions_out, storage_versions_out);
         return true;
     }
     static auto make_copy = op_constructor<VarPtr, Var*>("copy");
@@ -3399,10 +3882,17 @@ bool VarHolder::copy_view_into_impl(VarHolder* src, bool check_autograd) {
     // physical mutation/readers/copies still run for every allocation.
     // The user-facing autograd check already ran on `this` at entry; internal
     // root and sibling buffer refreshes must not throw mid-commit.
-    std::unordered_set<std::shared_ptr<uint64>> logical_versions;
-    base->copy_into_impl(updated.get(), true, &logical_versions, false);
-    for (size_t i=0; i<destinations.size(); ++i)
-        destinations[i]->copy_into_impl(values[i].get(), true, &logical_versions, false);
+    std::unordered_set<std::shared_ptr<uint64>> local_logical_versions;
+    std::unordered_set<StorageMutationVersion*> local_storage_versions;
+    auto* logical_versions = logical_versions_out ? logical_versions_out : &local_logical_versions;
+    auto* storage_versions = storage_versions_out ? storage_versions_out : &local_storage_versions;
+    base->copy_into_impl(updated.get(), true, logical_versions, false, true, storage_versions);
+    for (size_t i=0; i<destinations.size(); ++i) {
+        destinations[i]->copy_into_impl(
+            values[i].get(), true, logical_versions, false, /*refresh_conj=*/false, storage_versions);
+        if (destinations[i]->has_conj_in_view())
+            destinations[i]->record_conj_sync_version();
+    }
     return true;
 }
 
@@ -3442,7 +3932,11 @@ static inline void assign_var(Var* a, Var* b, bool preserve_grad_policy = true) 
             && !a->flag(VarFlags::_requires_grad_disabled);
         a->autograd_alias->inherit_requires_grad = false;
     }
-    if (b->grad_hook) a->grad_hook = b->grad_hook;
+    // Transfer gradient hooks only for identity-preserving leaf updates.
+    // Non-leaf hooks stay on their original backward edge (never copied onto
+    // mutated or refreshed non-leaf Vars, matching PyTorch autograd semantics).
+    if (b->grad_hook && jittor::is_backward_leaf(b))
+        a->grad_hook = b->grad_hook;
     if (b->flag(VarFlags::_placement_published))
         a->set_flag(VarFlags::_placement_published);
     a->name = move(b->name);
@@ -3465,7 +3959,10 @@ void VarHolder::operator=(VarPtr&& v) {
 }
 
 void VarHolder::rebind_view_result(VarPtr&& v, bool preserve_grad_policy,
-        bool preserve_copy_storage) {
+        bool preserve_copy_storage, VarHolder* direct_mutated_owner) {
+    nograd_root_origin.reset();
+    hook_origin.reset();
+    deferred_hook_origin.reset();
     if (preserve_copy_storage) jittor::preserve_copy_storage(v, this);
     if (preserve_grad_policy && autograd_policy.preserve_requires_grad_on_assignment) {
         if (var->is_stop_grad() != v->is_stop_grad())
@@ -3483,7 +3980,7 @@ void VarHolder::rebind_view_result(VarPtr&& v, bool preserve_grad_policy,
     if (owned) own_holder();
     track_pending();
     v.ptr = nullptr;
-    refresh_transpose_views(preserve_grad_policy, nullptr, preserve_copy_storage);
+    refresh_transpose_views(preserve_grad_policy, nullptr, preserve_copy_storage, direct_mutated_owner);
 }
 
 DECLARE_RUNTIME_FLAG(bool, no_grad);
@@ -3554,6 +4051,16 @@ void VarHolder::mark_custom_backward_view(VarHolder* base) {
     state->custom_backward_view = true;
 }
 
+void VarHolder::mark_multi_output_view() {
+    if (runtime_flag_no_grad() || !get_requires_grad())
+        return;
+    auto state = ensure_autograd_alias();
+    if (!state->multi_output_view) {
+        state->multi_output_view = true;
+        state->creation_version = *state->version;
+    }
+}
+
 VarHolder* VarHolder::check_inplace_autograd() {
     if (PREDICT_BRANCH_NOT_TAKEN(
             var->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled())) {
@@ -3572,6 +4079,10 @@ VarHolder* VarHolder::check_inplace_autograd() {
     if (get_requires_grad()) {
         USER_CHECK(!var->autograd_alias || !var->autograd_alias->custom_backward_view)
             << "A custom backward view is being modified inplace.";
+        USER_CHECK(!var->autograd_alias || !var->autograd_alias->multi_output_view)
+            << "Output of a function that returns multiple views is being modified inplace. "
+               "Such functions do not allow the output views to be modified inplace. "
+               "You should replace the inplace operation by an out-of-place one.";
         USER_CHECK(!jittor::is_backward_leaf(var))
             << "a leaf Variable that requires grad is being used in an in-place operation.";
         USER_CHECK(!view_base_is_trainable_leaf())
@@ -3585,14 +4096,17 @@ void VarHolder::record_inplace_write() {
 }
 
 void VarHolder::record_inplace_write_impl(
-        std::unordered_set<std::shared_ptr<uint64>>* logical_versions) {
+        std::unordered_set<std::shared_ptr<uint64>>* logical_versions,
+        std::unordered_set<StorageMutationVersion*>* storage_versions) {
     if (PREDICT_BRANCH_NOT_TAKEN(
             var->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled())) {
         USER_CHECK(false)
             << "Inplace update to inference tensor outside InferenceMode is not allowed. "
                "You can make a clone to get a normal tensor before doing inplace update.";
     }
-    var->note_storage_mutation();
+    auto tok = var->storage_version_token();
+    if (!storage_versions || storage_versions->insert(tok.get()).second)
+        var->note_storage_mutation();
     if (!var->autograd_alias) {
         // Explicit Tensor policy counts the first real write even if nobody
         // has queried the version or created an alias yet. Native policy keeps
@@ -3603,13 +4117,62 @@ void VarHolder::record_inplace_write_impl(
     auto version = var->autograd_alias->version;
     if (!logical_versions || logical_versions->insert(version).second)
         ++*version;
+}
 
+static VarHolder* resolve_view_grad_root(VarHolder* vh, size_t& step_start) {
+    step_start = 0;
+    if (!vh || !vh->view || !vh->view->base || vh->view->detached_base)
+        return nullptr;
+    if (vh->view->has_detached_grad_base) {
+        PyObject* bo = live_weakref_target(vh->view->base_owner_weakref);
+        if (bo && PyObject_TypeCheck(bo, &PyjtVarHolder.ht_type)) {
+            auto* boh = GET_RAW_PTR(VarHolder, bo);
+            if (boh && boh->var && vh->view->grad_step_offset < vh->view->steps.size()
+                    && autograd_alias_reaches(vh, boh)) {
+                step_start = vh->view->grad_step_offset;
+                return boh;
+            }
+        }
+        return nullptr;
+    }
+    if (!autograd_alias_reaches(vh, vh->view->base))
+        return nullptr;
+    return vh->view->base;
+}
+
+static bool view_chain_has_grad_hook(const VarHolder* vh, Var* stop_var) {
+    if (!vh || !vh->var) return false;
+    if (vh->has_grad_hook()) return true;
+    if (!vh->view || !stop_var || vh->var == stop_var) return false;
+    const uint64* vh_version = vh->var->autograd_alias
+        ? vh->var->autograd_alias->version.get() : nullptr;
+    Var* cur = vh->var;
+    // Walk single-differentiable-input view/metadata edges from `vh->var` back
+    // to `stop_var` (exclusive) without ever crossing outside `vh`'s alias family.
+    while (cur && cur != stop_var) {
+        if (cur->grad_hook) return true;
+        if (vh_version && cur->autograd_alias && cur->autograd_alias->version.get() != vh_version)
+            break;
+        Op* op = backward_grad_fn(cur);
+        if (!op) break;
+        Var* next_var = nullptr;
+        for (Var* in : op->inputs()) {
+            if (!in || in->is_stop_grad()) continue;
+            if (next_var) { next_var = nullptr; break; }
+            next_var = in;
+        }
+        if (!next_var || next_var == cur) break;
+        cur = next_var;
+    }
+    return false;
 }
 
 // Physical view writeback can run eagerly, but consuming autograd history is
 // observable: Torch rebases a view using the source policy at its first real
 // history query or grad-mode use, not at requires_grad_ or storage inspection.
 void VarHolder::observe_alias_history() {
+    if (PREDICT_BRANCH_NOT_TAKEN(deferred_hook_origin != nullptr))
+        deferred_hook_origin.reset();
     var->refresh_alias_requires_grad();
     var->check_alias_history();
     auto state = var->autograd_alias;
@@ -3619,24 +4182,34 @@ void VarHolder::observe_alias_history() {
     // while its source is frozen. Preserve the pending epoch: activating the
     // source later can then rebase this actual write, unlike an untouched view.
     if (!state->recorded_view_history && !state->source->requires_grad()) return;
+    size_t grad_step_unused = 0;
+    VarHolder* grad_root = resolve_view_grad_root(this, grad_step_unused);
+    Var* stop_var = grad_root ? grad_root->var
+        : ((view && view->base) ? view->base->var : nullptr);
+    const bool root_rg = grad_root ? grad_root->get_requires_grad()
+        : ((view && view->base) ? view->base->get_requires_grad() : false);
     if (view && view->base && view->physical_storage
             && state->recorded_view_history
-            && state->source_edge_enabled == view->base->get_requires_grad()
-            && shares_physical_storage(var, view->base->var)) {
+            && state->source_edge_enabled == root_rg
+            && shares_physical_storage(var, view->base->var)
+            && !view_chain_has_grad_hook(this, stop_var)) {
         // An imperative store changed bytes and the shared version, not this
         // physical view's allocation or recorded source policy. Keep its real
-        // producer and materialized buffer. Rebuilding it here would discard
-        // the original AD owner merely because somebody inspected is_leaf.
+        // producer and materialized buffer when no observable view hook sits
+        // on the view chain. Rebuilding it here would discard the original AD
+        // owner merely because somebody inspected is_leaf.
         state->creation_version = *state->version;
         return;
     }
     if (view && view->base
             && (state->recorded_view_history || state->source->requires_grad()))
-        view->base->refresh_transpose_views(true, view);
+        view->base->refresh_transpose_views(true, view, false, this);
     state->creation_version = *state->version;
 }
 
 Var* VarHolder::grad_input() {
+    if (PREDICT_BRANCH_NOT_TAKEN(has_conj_in_view()))
+        refresh_conj_if_stale();
     if (!runtime_flag_no_grad()) observe_alias_history();
     return var;
 }
@@ -3698,11 +4271,6 @@ VarHolder* VarHolder::strided_view(
     return out;
 }
 
-struct ScopedNoGrad {
-    bool prev;
-    explicit ScopedNoGrad(bool val) : prev(runtime_flag_no_grad()) { runtime_flag_no_grad() = val; }
-    ~ScopedNoGrad() { runtime_flag_no_grad() = prev; }
-};
 
 VarHolder* VarHolder::strided_view_from(
         VarHolder* grad_src, NanoVector shape, NanoVector strides, int64 storage_offset,
@@ -3748,6 +4316,8 @@ void VarHolder::resolve_dynamic_layout() {
 }
 
 int64 VarHolder::physical_storage_nbytes() {
+    if (PREDICT_BRANCH_NOT_TAKEN(has_conj_in_view()) && view->base)
+        return view->base->physical_storage_nbytes();
     if (PREDICT_BRANCH_NOT_TAKEN(var->has_dynamic_shape() || var->has_unresolved_storage_layout()))
         resolve_dynamic_layout();
     size_t elem_bytes = var->dsize();
@@ -3804,6 +4374,8 @@ int64 VarHolder::physical_storage_numel() {
 VarHolder* VarHolder::strided_view_in_allocation(
         NanoVector shape, NanoVector strides, int64 storage_offset,
         NanoVector self_strides, int64 self_offset, int64 allocation_numel) {
+    if (PREDICT_BRANCH_NOT_TAKEN(has_conj_in_view()))
+        refresh_conj_if_stale();
     bool grad_enabled = !runtime_flag_no_grad() && get_requires_grad();
     VarPtr out_var;
     if (grad_enabled) {
@@ -3842,7 +4414,8 @@ VarHolder* VarHolder::strided_view_in_allocation(
         state->source = source;
         state->version = version_owner->ensure_autograd_alias()->version;
         state->custom_backward_view = source->custom_backward_view;
-        state->creation_version = source->custom_backward_view
+        state->multi_output_view = source->multi_output_view;
+        state->creation_version = (source->custom_backward_view || source->multi_output_view)
             ? source->creation_version : *state->version;
         state->created_without_grad = runtime_flag_no_grad();
         state->recorded_view_history = !runtime_flag_no_grad() && backward_grad_fn(out->var);
@@ -3893,9 +4466,35 @@ VarHolder* VarHolder::strided_view_in_allocation(
                                     prefix_len, alloc_bytes, nullptr,
                                     nullptr, nullptr};
             out->view->base_weakref = base_wr.release();
+            out->view->recompute_conj_flags();
             if (root->views) root->views->prev = out->view;
             root->views = out->view;
-            out->retain_python_view_base();
+            if (view->detached_base && python_owner) {
+                Py_INCREF(python_owner);
+                out->view->base_owner = python_owner;
+                out->view->base_owner_weakref = make_py_weakref(python_owner);
+                out->view->has_detached_grad_base = true;
+                out->view->grad_step_offset = view->steps.size();
+            } else if (view->has_detached_grad_base && view->base_owner) {
+                PyObject* live = live_weakref_target(view->base_owner_weakref);
+                if (live && live == view->base_owner) {
+                    Py_INCREF(live);
+                    out->view->base_owner = live;
+                    out->view->base_owner_weakref = make_py_weakref(live);
+                    out->view->has_detached_grad_base = true;
+                    out->view->grad_step_offset = view->grad_step_offset;
+                } else {
+                    out->retain_python_view_base();
+                }
+            } else {
+                out->retain_python_view_base();
+            }
+            if (out->has_conj_in_view()) {
+                auto root_tok = root->var->storage_version_token();
+                if (out->var->peek_storage_version() != root_tok)
+                    out->var->set_storage_version(root_tok);
+                out->record_conj_sync_version();
+            }
         }
     } else {
         const size_t var_off = var->current_storage_offset_bytes();
@@ -3968,6 +4567,9 @@ void mark_python_number(VarHolder* holder) {
 }
 
 VarHolder* VarHolder::start_grad() {
+    nograd_root_origin.reset();
+    hook_origin.reset();
+    deferred_hook_origin.reset();
     if (!var->dtype().is_float() && !var->dtype().is_complex()) {
         std::stringstream message;
         message << "requires_grad has no effect on this " << var->dtype() << var->shape
@@ -4001,26 +4603,293 @@ bool VarHolder::is_backward_leaf() {
 }
 
 void VarHolder::set_grad_hook(GradCallback&& callback) {
-    var->grad_hook = std::make_shared<GradCallback>(move(callback));
+    Var* target = (deferred_hook_origin && deferred_hook_origin->var) ? deferred_hook_origin->var
+        : ((hook_origin && hook_origin->var) ? hook_origin->var
+            : ((nograd_root_origin && nograd_root_origin->var) ? nograd_root_origin->var : var));
+    target->grad_hook = std::make_shared<GradCallback>(move(callback));
 }
 
 void VarHolder::clear_grad_hook() {
+    if (deferred_hook_origin && deferred_hook_origin->var)
+        deferred_hook_origin->var->grad_hook.reset();
+    if (hook_origin && hook_origin->var)
+        hook_origin->var->grad_hook.reset();
+    if (nograd_root_origin && nograd_root_origin->var)
+        nograd_root_origin->var->grad_hook.reset();
     var->grad_hook.reset();
 }
 
+bool VarHolder::has_grad_hook() const {
+    Var* target = (deferred_hook_origin && deferred_hook_origin->var) ? deferred_hook_origin->var
+        : ((hook_origin && hook_origin->var) ? hook_origin->var
+            : ((nograd_root_origin && nograd_root_origin->var) ? nograd_root_origin->var : var));
+    return target && static_cast<bool>(target->grad_hook);
+}
+
+PyObject* VarHolder::inplace_view_receiver() {
+    if (!view || !view->base || view->detached_base
+            || runtime_flag_no_grad() || !get_requires_grad())
+        Py_RETURN_NONE;
+    if (var->flag(VarFlags::_unrecorded_view)
+            || (var->autograd_alias && var->autograd_alias->created_without_grad))
+        Py_RETURN_NONE;
+    observe_alias_history();
+    if (!view || !view->base || view->detached_base || !get_requires_grad())
+        Py_RETURN_NONE;
+    size_t step_start = 0;
+    VarHolder* grad_root = resolve_view_grad_root(this, step_start);
+    if (!grad_root || !grad_root->var)
+        Py_RETURN_NONE;
+    if (jittor::is_backward_leaf(grad_root->var) && grad_root->get_requires_grad())
+        Py_RETURN_NONE;
+    if (!view_chain_has_grad_hook(this, grad_root->var))
+        Py_RETURN_NONE;
+    if (PREDICT_BRANCH_NOT_TAKEN(has_conj_in_view()))
+        refresh_conj_if_stale();
+    VarPtr cur(grad_root->grad_input());
+    for (size_t idx = step_start; idx < view->steps.size(); ++idx)
+        cur = apply_view_step(cur.ptr, view->steps[idx], view->physical_storage);
+    if (var->flag(VarFlags::_is_scalar))
+        cur->set_flag(VarFlags::_is_scalar, 1);
+    if (view->has_conj && view->base && view->base->var) {
+        auto root_tok = view->base->var->storage_version_token();
+        if (cur->peek_storage_version() != root_tok)
+            cur->set_storage_version(root_tok);
+    }
+    return to_py_object<VarHolder*>(new VarHolder(move(cur)));
+}
+
 PyObject* VarHolder::collectable_grad_hook_slow() {
-    if (!var->_outputs.empty() || var->grad_hook.use_count() != 1)
+    Var* target = var;
+    VarHolder* owner_holder = this;
+    bool using_deferred = false;
+    if (deferred_hook_origin && deferred_hook_origin->var
+            && deferred_hook_origin->var->grad_hook) {
+        target = deferred_hook_origin->var;
+        owner_holder = deferred_hook_origin.get();
+        using_deferred = true;
+    } else if (hook_origin && hook_origin->var && hook_origin->var->grad_hook) {
+        target = hook_origin->var;
+        owner_holder = hook_origin.get();
+    } else if (nograd_root_origin && nograd_root_origin->var
+            && nograd_root_origin->var->grad_hook) {
+        target = nograd_root_origin->var;
+        owner_holder = nograd_root_origin.get();
+    }
+    const bool using_origin = !using_deferred && (target != var);
+    if (!target || target->grad_hook.use_count() != 1)
         return nullptr;
+    auto sole_holder_check = [](Var* v, VarHolder* h) -> bool {
+        if (!v || !h) return false;
+        return h->var_holder_prev ? (h->var_holder_next == h) : (v->holder == nullptr);
+    };
     // Every registered holder in `runtime_holder_state().holders()` belongs to
     // `var`'s exact-Var intrusive ring (`var_holder_prev`/`var_holder_next`).
     // Checking whether any other registered holder shares `var` is O(1).
-    if (var_holder_prev ? (var_holder_next != this) : (var->holder != nullptr))
+    if (!sole_holder_check(target, owner_holder))
         return nullptr;
-    return reinterpret_cast<PyObject*>(var->grad_hook->python_callable);
+    if (using_deferred) {
+        if (!target->_outputs.empty()) {
+            // When an indexed assignment reads its own receiver (e.g. `y[0] = y[0] * 3`),
+            // `deferred_hook_origin` (`target`) feeds into `this->var` via the internal
+            // writeback subgraph (optionally passing through `view->base_owner` when `this`
+            // is the sole Python owner of that base). Expose the hook to cyclic GC iff
+            // `this` is the sole holder of `var`, `var` has no consumers, and every
+            // differentiable consumer path from `target` stays inside unheld intermediates
+            // (or this holder's solely owned base/origins) and terminates at `var`.
+            if (!var || !var->_outputs.empty()) return nullptr;
+            if (!sole_holder_check(var, this)) return nullptr;
+
+            VarHolder* sole_owned_base = nullptr;
+            if (view && view->base_owner && Py_REFCNT(view->base_owner) == 1
+                    && PyObject_TypeCheck(view->base_owner, &PyjtVarHolder.ht_type)) {
+                auto* bo = GET_RAW_PTR(VarHolder, view->base_owner);
+                if (bo && bo != this && bo->var && sole_holder_check(bo->var, bo)) {
+                    bool other_views = (bo == view->base)
+                        ? (view->prev != nullptr || view->next != nullptr || bo->views != view)
+                        : (bo->views != nullptr);
+                    if (!other_views)
+                        sole_owned_base = bo;
+                }
+            }
+
+            auto has_no_external_deferred_holder = [&](Var* v) -> bool {
+                if (v == target) return true;
+                if (sole_owned_base && v == sole_owned_base->var) return true;
+                if (nograd_root_origin && v == nograd_root_origin->var)
+                    return sole_holder_check(v, nograd_root_origin.get());
+                if (hook_origin && v == hook_origin->var)
+                    return sole_holder_check(v, hook_origin.get());
+                return v->holder == nullptr;
+            };
+
+            auto inspect_deferred_node = [&](Var* cur, auto&& push_fn) -> bool {
+                if (cur == var) return true;
+                if (!has_no_external_deferred_holder(cur)) return false;
+                bool saw_diff = false;
+                for (Op* consumer : cur->outputs()) {
+                    if (!consumer) continue;
+                    if (auto* tapes = dynamic_cast<Tapes*>(consumer)) {
+                        saw_diff = true;
+                        if (tapes->_outputs.size() != 1) return false;
+                        Var* marker = tapes->_outputs.front().node->var();
+                        if (!marker || marker->holder != nullptr || marker->_outputs.size() != 1)
+                            return false;
+                        auto* tape_op = dynamic_cast<TapeOp*>(marker->_outputs.front().node);
+                        if (!tape_op || tape_op->_outputs.size() != 1) return false;
+                        Var* out_v = tape_op->_outputs.front().node->var();
+                        if (!out_v) return false;
+                        if (!push_fn(out_v)) return false;
+                        continue;
+                    }
+                    if (consumer->is_stop_grad() || is_requires_grad_disabled_edge(cur, consumer))
+                        continue;
+                    for (Var* out : consumer->outputs()) {
+                        if (out && !out->is_stop_grad() && !out->flag(VarFlags::_unrecorded_view)) {
+                            saw_diff = true;
+                            if (!push_fn(out)) return false;
+                        }
+                    }
+                }
+                return saw_diff || cur == target;
+            };
+
+            // Fast zero-allocation traversal on the stack for typical self-RHS
+            // writeback subgraphs; only spill to heap inside a noexcept boundary.
+            constexpr size_t kSmallCap = 64;
+            Var* small_visited[kSmallCap];
+            Var* small_stack[kSmallCap];
+            size_t small_visited_n = 0;
+            size_t small_stack_n = 0;
+            bool overflowed = false;
+            auto small_contains = [&](Var* v) -> bool {
+                for (size_t i = 0; i < small_visited_n; ++i)
+                    if (small_visited[i] == v) return true;
+                return false;
+            };
+            small_visited[small_visited_n++] = target;
+            small_stack[small_stack_n++] = target;
+            while (small_stack_n > 0) {
+                Var* cur = small_stack[--small_stack_n];
+                bool ok = inspect_deferred_node(cur, [&](Var* out_v) -> bool {
+                    if (small_contains(out_v)) return true;
+                    if (small_visited_n >= kSmallCap || small_stack_n >= kSmallCap) {
+                        overflowed = true;
+                        return false;
+                    }
+                    small_visited[small_visited_n++] = out_v;
+                    small_stack[small_stack_n++] = out_v;
+                    return true;
+                });
+                if (!ok) {
+                    if (!overflowed) return nullptr;
+                    break;
+                }
+            }
+            if (overflowed) {
+                try {
+                    unordered_set<Var*> visited;
+                    vector<Var*> stack;
+                    visited.insert(target);
+                    stack.push_back(target);
+                    while (!stack.empty()) {
+                        Var* cur = stack.back();
+                        stack.pop_back();
+                        bool ok = inspect_deferred_node(cur, [&](Var* out_v) -> bool {
+                            if (visited.insert(out_v).second)
+                                stack.push_back(out_v);
+                            return true;
+                        });
+                        if (!ok) return nullptr;
+                    }
+                } catch (...) {
+                    return nullptr;
+                }
+            }
+        }
+    } else if (!using_origin) {
+        if (!target->_outputs.empty()) return nullptr;
+    } else {
+        // When routing through `hook_origin` / `nograd_root_origin`, expose the
+        // hook to Python cyclic GC iff `this` is the sole holder of `var`, `var`
+        // has no external consumers, and every differentiable path from `target`
+        // is an unbranched internal metadata/tape chain terminating at `var`.
+        // Uses a zero-allocation Floyd tortoise-and-hare walk (no fixed depth cap).
+        if (!var || !var->_outputs.empty()) return nullptr;
+        if (!sole_holder_check(var, this)) return nullptr;
+
+        auto has_no_external_holder = [&](Var* v) -> bool {
+            if (v == target) return true;
+            if (nograd_root_origin && v == nograd_root_origin->var)
+                return sole_holder_check(v, nograd_root_origin.get());
+            if (hook_origin && v == hook_origin->var)
+                return sole_holder_check(v, hook_origin.get());
+            return v->holder == nullptr;
+        };
+
+        auto advance_sole_internal = [&](Var* cur, bool* saw_any_diff = nullptr) -> Var* {
+            if (saw_any_diff) *saw_any_diff = false;
+            if (!cur || cur == var) return nullptr;
+            if (!has_no_external_holder(cur)) return nullptr;
+            Var* next_var = nullptr;
+            for (Op* consumer : cur->outputs()) {
+                if (!consumer) continue;
+                if (auto* tapes = dynamic_cast<Tapes*>(consumer)) {
+                    if (saw_any_diff) *saw_any_diff = true;
+                    if (tapes->_outputs.size() != 1) return nullptr;
+                    Var* marker = tapes->_outputs.front().node->var();
+                    if (!marker || marker->holder != nullptr || marker->_outputs.size() != 1)
+                        return nullptr;
+                    auto* tape_op = dynamic_cast<TapeOp*>(marker->_outputs.front().node);
+                    if (!tape_op || tape_op->_outputs.size() != 1) return nullptr;
+                    Var* out_v = tape_op->_outputs.front().node->var();
+                    if (!out_v || next_var) return nullptr;
+                    next_var = out_v;
+                    continue;
+                }
+                if (consumer->is_stop_grad() || is_requires_grad_disabled_edge(cur, consumer))
+                    continue;
+                Var* diff_out = nullptr;
+                for (Var* out : consumer->outputs()) {
+                    if (out && !out->is_stop_grad() && !out->flag(VarFlags::_unrecorded_view)) {
+                        if (saw_any_diff) *saw_any_diff = true;
+                        if (diff_out) return nullptr;
+                        diff_out = out;
+                    }
+                }
+                if (!diff_out) continue;
+                if (next_var) return nullptr;
+                next_var = diff_out;
+            }
+            return next_var;
+        };
+
+        bool target_has_diff = false;
+        Var* slow = advance_sole_internal(target, &target_has_diff);
+        if (target_has_diff) {
+            Var* fast = (slow && slow != var) ? advance_sole_internal(slow) : slow;
+            while (slow && fast && slow != var && fast != var) {
+                if (slow == fast) return nullptr;
+                slow = advance_sole_internal(slow);
+                fast = advance_sole_internal(fast);
+                if (fast && fast != var) fast = advance_sole_internal(fast);
+            }
+            if (slow != var && fast != var) return nullptr;
+        }
+    }
+    return reinterpret_cast<PyObject*>(target->grad_hook->python_callable);
 }
 
 void VarHolder::clear_collectable_grad_hook() {
-    if (collectable_grad_hook()) var->grad_hook.reset();
+    if (collectable_grad_hook()) {
+        if (deferred_hook_origin && deferred_hook_origin->var)
+            deferred_hook_origin->var->grad_hook.reset();
+        if (hook_origin && hook_origin->var)
+            hook_origin->var->grad_hook.reset();
+        if (nograd_root_origin && nograd_root_origin->var)
+            nograd_root_origin->var->grad_hook.reset();
+        var->grad_hook.reset();
+    }
 }
 
 int64 VarHolder::grad_fn_node_id() {
@@ -4055,7 +4924,11 @@ string VarHolder::to_string() {
 }
 
 VarHolder* VarHolder::assign(VarHolder* v) {
-    return assign_impl(v, true, false);
+    return assign_impl(v, true, false, false);
+}
+
+VarHolder* VarHolder::assign_indexed_view(VarHolder* v) {
+    return assign_impl(v, true, false, true);
 }
 
 VarHolder* VarHolder::rebind_detached(VarHolder* v) {
@@ -4064,7 +4937,700 @@ VarHolder* VarHolder::rebind_detached(VarHolder* v) {
     return assign_impl(v, true, true);
 }
 
-VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy, bool detached) {
+// has_conj_in_view() and is_conj_view() are inlined in var_holder.h via cached VarView flags.
+
+bool VarHolder::is_neg_view() const {
+    if (!view || var->dtype().is_complex()) return false;
+    bool conj_parity = false;
+    bool after_complex_to_real = false;
+    for (const auto& step : view->steps) {
+        if (step.kind == VarViewStep::Conj) {
+            if (!after_complex_to_real) conj_parity = !conj_parity;
+        } else if (step.kind == VarViewStep::Reinterpret) {
+            if (!step.dtype.is_complex() && conj_parity)
+                after_complex_to_real = true;
+            else if (step.dtype.is_complex())
+                after_complex_to_real = false;
+        } else if (after_complex_to_real && step.kind == VarViewStep::Slice) {
+            if (step.slices.n > 0) {
+                const auto& last = step.slices.slices[step.slices.n - 1];
+                if (last.is_int()) {
+                    if (last.i == 1 || last.i == -1) return true;
+                    if (last.i == 0) return false;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static unique_ptr<VarHolder> build_conj_physical_holder(VarHolder* self) {
+    if (!self->view || !self->view->base) return nullptr;
+    struct NoGradScope {
+        bool prev;
+        NoGradScope() : prev(runtime_flag_no_grad()) { runtime_flag_no_grad() = 1; }
+        ~NoGradScope() { runtime_flag_no_grad() = prev; }
+    } ng_guard;
+    AutogradPolicyOverride policy_guard({});
+    VarHolder* root = self->view->base;
+    root->sync(false, false);
+    VarPtr cur(root->var);
+    for (const auto& step : self->view->steps) {
+        if (step.kind == VarViewStep::Conj) continue;
+        if (!view_step_fits(cur.ptr, step)) return nullptr;
+        cur = apply_view_step(cur.ptr, step, /*physical=*/true);
+    }
+    return unique_ptr<VarHolder>(new VarHolder(move(cur)));
+}
+
+uint64 VarHolder::conj_storage_address() {
+    if (auto phys = build_conj_physical_holder(this))
+        return phys->storage_address();
+    sync(false, false);
+    var->storage_version_token()->externally_visible.store(true, std::memory_order_relaxed);
+    return var->mem_ptr
+        ? reinterpret_cast<uint64>(var->mem_ptr)
+            + (var->storage_span_bytes() == 0 ? var->storage_offset_bytes : 0)
+        : 0;
+}
+
+int64 VarHolder::conj_storage_offset() {
+    if (auto phys = build_conj_physical_holder(this))
+        return phys->storage_offset();
+    if (PREDICT_BRANCH_NOT_TAKEN(var->has_dynamic_shape() || var->has_unresolved_storage_layout()))
+        resolve_dynamic_layout();
+    return var->storage_offset_bytes / var->dsize();
+}
+
+NanoVector VarHolder::conj_storage_strides() {
+    if (auto phys = build_conj_physical_holder(this))
+        return phys->get_storage_strides();
+    if (PREDICT_BRANCH_NOT_TAKEN(var->has_dynamic_shape() || var->has_unresolved_storage_layout()))
+        resolve_dynamic_layout();
+    NanoVector strides;
+    for (uint i = 0; i < var->shape.size(); ++i) strides.push_back(var->storage_stride(i));
+    return strides;
+}
+
+bool VarHolder::conj_storage_is_contiguous() {
+    if (auto phys = build_conj_physical_holder(this))
+        return phys->var->is_contiguous();
+    return var->is_contiguous();
+}
+
+void VarHolder::record_conj_sync_version() {
+    if (!view || !view->base) return;
+    VarHolder* root = view->base;
+    view->conj_base_token = root->var->storage_version_token();
+    view->conj_sync_version = view->conj_base_token
+        ? view->conj_base_token->value.load(std::memory_order_acquire) : 0;
+    view->conj_alias_version = root->var->autograd_alias
+        ? root->var->autograd_alias->load_version() : 0;
+}
+
+void refresh_conj_holder_if_stale(VarHolder* holder) {
+    if (PREDICT_BRANCH_NOT_TAKEN(holder && holder->has_conj_in_view()))
+        holder->refresh_conj_if_stale();
+}
+
+void VarHolder::refresh_conj_if_stale() {
+    if (!has_conj_in_view() || !view->base) return;
+    static thread_local bool in_conj_refresh = false;
+    if (in_conj_refresh) return;
+    VarHolder* root = view->base;
+    auto cur_tok = root->var->peek_storage_version();
+    uint64 cur_sv = cur_tok ? cur_tok->value.load(std::memory_order_acquire) : 0;
+    uint64 cur_av = root->var->autograd_alias
+        ? root->var->autograd_alias->load_version() : 0;
+    if (cur_tok == view->conj_base_token
+            && cur_sv == view->conj_sync_version
+            && cur_av == view->conj_alias_version)
+        return;
+    struct RefreshGuard {
+        bool& flag;
+        explicit RefreshGuard(bool& f) : flag(f) { flag = true; }
+        ~RefreshGuard() { flag = false; }
+    } guard(in_conj_refresh);
+    root->refresh_transpose_views(/*preserve_grad_policy=*/true, /*only=*/view);
+    if (view && view->base)
+        record_conj_sync_version();
+}
+
+VarHolder* VarHolder::detach_conj_view() {
+    refresh_conj_if_stale();
+    auto* out = new VarHolder(jittor::detach(var));
+    if (!view) return out;
+    if (view->base) {
+        VarHolder* root = view->base;
+        vector<VarViewStep> steps = view->steps;
+        PyOwnedPtr base_wr(make_py_weakref(root->python_owner));
+        out->view = new VarView{root, out, move(steps), nullptr, root->views,
+                                false, 0, -1, nullptr, nullptr, nullptr};
+        out->view->base_weakref = base_wr.release();
+        out->view->detached_base = true;
+        out->view->recompute_conj_flags();
+        if (root->views) root->views->prev = out->view;
+        root->views = out->view;
+        PyObject* root_owner = (root->view && root->view->base_owner)
+            ? root->view->base_owner : root->python_owner;
+        if (root_owner) {
+            Py_INCREF(root_owner);
+            out->view->base_owner = root_owner;
+            out->view->base_owner_weakref = make_py_weakref(root_owner);
+        }
+        auto root_tok = root->var->storage_version_token();
+        if (out->var->peek_storage_version() != root_tok)
+            out->var->set_storage_version(root_tok);
+        out->record_conj_sync_version();
+        if (autograd_policy.stop_outputs_when_inputs_stopped) {
+            auto state = std::make_shared<AutogradAliasState>();
+            state->version = root->ensure_autograd_alias()->version;
+            state->creation_version = *state->version;
+            out->var->autograd_alias = move(state);
+        }
+    } else {
+        out->view = new VarView{nullptr, out, view->steps, nullptr, nullptr,
+                                false, 0, -1, nullptr, nullptr, nullptr};
+        out->view->detached_base = true;
+        out->view->recompute_conj_flags();
+    }
+    return out;
+}
+
+VarHolder* VarHolder::conj_view() {
+    USER_CHECK(var->dtype().is_complex()) << "_conj_view requires a complex tensor";
+    refresh_conj_if_stale();
+    // Ensure the physical root owns a storage mutation token before constructing
+    // the conjugated Var so saved-tensor version checks observe alias writes.
+    VarHolder* phys_root = (view && view->base) ? view->base : this;
+    phys_root->var->storage_version_token();
+    // Always preserve the autograd edge from `this` (honoring detach(),
+    // retain_grad(), and gradient hooks on intermediate conjugates) while
+    // tracking storage geometry & conjugation parity via VarViewStep::Conj.
+    auto* out = new VarHolder(make_unary(grad_input(), ns_conj));
+    out->attach_view(this, VarViewStep(VarViewStep::Conj));
+    out->record_conj_sync_version();
+    return out;
+}
+
+static bool var_has_differentiable_consumer(Var* v, Op* ignore_op) {
+    if (!v) return false;
+    for (Op* consumer : v->outputs()) {
+        if (!consumer || consumer == ignore_op
+                || consumer->is_stop_grad()
+                || is_requires_grad_disabled_edge(v, consumer))
+            continue;
+        for (Var* out : consumer->outputs()) {
+            if (out && !out->is_stop_grad() && !out->flag(VarFlags::_unrecorded_view))
+                return true;
+        }
+    }
+    return false;
+}
+
+void VarHolder::prune_prior_leaf_vars() {
+    if (prior_leaf_vars.empty()) return;
+    prior_leaf_vars.erase(
+        std::remove_if(prior_leaf_vars.begin(), prior_leaf_vars.end(),
+            [](const unique_ptr<VarHolder>& h) {
+                return !h || !h->var || !var_has_differentiable_consumer(h->var);
+            }),
+        prior_leaf_vars.end());
+}
+
+static bool shapes_squeeze_compatible(const NanoVector& a, const NanoVector& b) {
+    if (a == b) return true;
+    int64 na = 1, nb = 1;
+    vector<int64> anz, bnz;
+    for (size_t i = 0; i < a.size(); ++i) {
+        na *= a[i];
+        if (a[i] != 1) anz.push_back(a[i]);
+    }
+    for (size_t i = 0; i < b.size(); ++i) {
+        nb *= b[i];
+        if (b[i] != 1) bnz.push_back(b[i]);
+    }
+    return na == nb && anz == bnz;
+}
+
+vector<VarPtr> grad_with_prior_leaves(
+    VarHolder* loss,
+    const vector<VarHolder*>& targets,
+    bool retain_graph,
+    bool keep_unused_null,
+    bool preserve_hook_results
+) {
+    loss->observe_alias_history();
+    bool has_priors = false;
+    for (auto* v : targets) {
+        v->observe_alias_history();
+        if (PREDICT_BRANCH_NOT_TAKEN(!v->prior_leaf_vars.empty())) {
+            v->prune_prior_leaf_vars();
+            if (!v->prior_leaf_vars.empty()) has_priors = true;
+        }
+    }
+    vector<Var*> vs;
+    vs.reserve(targets.size());
+    for (auto* v : targets) vs.push_back(v->var);
+    if (!has_priors) {
+        return grad(loss->var, vs, retain_graph, keep_unused_null, preserve_hook_results);
+    }
+    vector<size_t> prior_owners;
+    vector<uint8_t> target_has_prior(targets.size(), 0);
+    for (size_t i = 0; i < targets.size(); ++i) {
+        for (const auto& ph : targets[i]->prior_leaf_vars) {
+            if (ph && ph->var && !ph->var->_outputs.empty()) {
+                vs.push_back(ph->var);
+                prior_owners.push_back(i);
+                target_has_prior[i] = 1;
+            }
+        }
+    }
+    // Suppress leaf hooks on targets that have live prior leaf Vars during the
+    // raw backward traversal so pre- and post-mutation contributions merge first
+    // and each logical leaf's hook executes exactly once on the combined grad.
+    struct SavedHook {
+        Var* var;
+        std::shared_ptr<GradCallback> hook;
+        size_t first_target_idx;
+    };
+    struct HookRestoreGuard {
+        vector<SavedHook> saved;
+        ~HookRestoreGuard() {
+            for (auto& entry : saved) {
+                if (entry.var && !entry.var->grad_hook)
+                    entry.var->grad_hook = move(entry.hook);
+            }
+        }
+    } hook_guard;
+    for (size_t i = 0; i < targets.size(); ++i) {
+        if (!target_has_prior[i]) continue;
+        Var* tv = targets[i]->var;
+        if (!tv || !tv->grad_hook) continue;
+        bool seen = false;
+        for (const auto& s : hook_guard.saved) {
+            if (s.var == tv) { seen = true; break; }
+        }
+        if (!seen) {
+            hook_guard.saved.push_back({tv, move(tv->grad_hook), i});
+            tv->grad_hook.reset();
+        }
+    }
+    vector<VarPtr> all_grads;
+    {
+        all_grads = grad(loss->var, vs, retain_graph, keep_unused_null, preserve_hook_results);
+    }
+    // Restore suppressed hooks immediately before combining & invoking them once.
+    vector<std::pair<Var*, size_t>> hooked_targets;
+    hooked_targets.reserve(hook_guard.saved.size());
+    for (auto& entry : hook_guard.saved) {
+        if (entry.var && !entry.var->grad_hook)
+            entry.var->grad_hook = move(entry.hook);
+        hooked_targets.emplace_back(entry.var, entry.first_target_idx);
+    }
+    hook_guard.saved.clear();
+
+    vector<VarPtr> grads;
+    grads.reserve(targets.size());
+    for (size_t i = 0; i < targets.size(); ++i)
+        grads.push_back(move(all_grads[i]));
+    static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
+    for (size_t k = 0; k < prior_owners.size(); ++k) {
+        VarPtr& pg = all_grads[targets.size() + k];
+        if (!pg) continue;
+        size_t owner = prior_owners[k];
+        const NanoVector& dst_shape = targets[owner]->var->shape;
+        USER_CHECK(shapes_squeeze_compatible(pg->shape, dst_shape))
+            << "Function returned an invalid gradient at index 0 - got "
+            << pg->shape << " but expected shape compatible with " << dst_shape;
+        if (pg->shape != dst_shape) {
+            auto dense = contiguous_storage(pg.ptr);
+            pg = make_storage_reshape(dense.ptr, NanoVector(dst_shape));
+        }
+        if (!grads[owner]) {
+            grads[owner] = move(pg);
+        } else {
+            grads[owner] = make_binary(grads[owner].ptr, pg.ptr, ns_add);
+        }
+    }
+    for (const auto& ht : hooked_targets) {
+        Var* tv = ht.first;
+        size_t first_idx = ht.second;
+        if (!grads[first_idx]) continue;
+        apply_tensor_hook(tv, grads[first_idx]);
+        for (size_t j = first_idx + 1; j < targets.size(); ++j) {
+            if (targets[j]->var == tv)
+                grads[j] = VarPtr(grads[first_idx].ptr);
+        }
+    }
+    if (!retain_graph) {
+        for (auto* v : targets) {
+            if (!v->prior_leaf_vars.empty()) v->prune_prior_leaf_vars();
+        }
+    }
+    return grads;
+}
+
+VarHolder* VarHolder::apply_inplace_view(VarHolder* v) {
+    USER_CHECK(v && v->var) << "inplace view requires a view result";
+    // Enforce all inplace autograd/inference guards before recording any write
+    // or mutating tensor metadata.
+    check_inplace_autograd();
+
+    const bool was_leaf = jittor::is_backward_leaf(var);
+    const bool is_detached_storage_view = (this->view && this->view->base && this->view->detached_base);
+    const bool was_view = (this->view && this->view->base && !this->view->detached_base);
+    const bool in_no_grad = runtime_flag_no_grad();
+    const bool old_rg = get_requires_grad();
+    const bool old_stop_grad = var->is_stop_grad();
+    const bool old_explicit_rg = var->flag(VarFlags::_explicit_requires_grad);
+    const bool old_rg_disabled = var->flag(VarFlags::_requires_grad_disabled);
+    const bool old_unrecorded = var->flag(VarFlags::_unrecorded_view);
+    auto old_alias = var->autograd_alias;
+    NanoVector old_shape(var->shape);
+    const int64 old_num = var->num;
+    const size_t old_detached_step_count = is_detached_storage_view ? this->view->steps.size() : 0;
+    VarHolder* detached_phys_root = is_detached_storage_view ? this->view->base : nullptr;
+    PyObject* phys_root_py = nullptr;
+    if (is_detached_storage_view && detached_phys_root) {
+        if (this->view->base_owner) {
+            phys_root_py = live_weakref_target(this->view->base_owner_weakref);
+        }
+        if (!phys_root_py) {
+            phys_root_py = (detached_phys_root->view && detached_phys_root->view->base_owner)
+                ? detached_phys_root->view->base_owner : detached_phys_root->python_owner;
+        }
+        if (phys_root_py == python_owner) phys_root_py = nullptr;
+    } else if (was_view && this->view && this->view->base_owner) {
+        phys_root_py = live_weakref_target(this->view->base_owner_weakref);
+    }
+    PyStrongRef phys_root_pin(phys_root_py);
+
+    // Inplace metadata views bump the shared logical version counter (matching PyTorch).
+    record_inplace_write();
+    if (v == this) {
+        return this;
+    }
+    note_rebind(this);
+    drop_capture_record(this);
+
+    VarPtr replacement(v->var);
+    const bool detached_leaf_mutation = !was_view && was_leaf && (in_no_grad || !old_rg);
+    if (detached_leaf_mutation) {
+        nograd_root_origin.reset();
+        hook_origin.reset();
+        deferred_hook_origin.reset();
+        // Move leaf hook solely onto the replacement Var before recording `var`
+        // in `prior_leaf_vars` so pre- and post-mutation branches never invoke
+        // the hook separately.
+        auto leaf_hook = var->grad_hook;
+        if (leaf_hook) var->grad_hook.reset();
+        // P0-3: Preserve prior leaf Var while live external forward graphs still
+        // depend on it so pre-mutation branches still accumulate into this leaf.
+        if (old_rg && !old_stop_grad && !old_rg_disabled
+                && var_has_differentiable_consumer(var, v->var ? v->var->input() : nullptr)) {
+            prune_prior_leaf_vars();
+            prior_leaf_vars.push_back(unique_ptr<VarHolder>(new VarHolder(VarPtr(var))));
+        }
+        // Keep a root leaf mutated under no_grad (or non-trainable) as a genuine
+        // detached leaf sharing storage & version, never a stale unrecorded view of itself.
+        replacement = jittor::detach(replacement.ptr);
+        if (old_stop_grad != replacement->is_stop_grad())
+            replacement.set_stop_grad(old_stop_grad);
+        replacement->set_flag(VarFlags::_explicit_requires_grad, old_explicit_rg);
+        replacement->set_flag(VarFlags::_requires_grad_disabled, old_rg_disabled);
+        replacement->set_flag(VarFlags::_unrecorded_view, 0);
+        if (is_detached_storage_view && detached_phys_root && detached_phys_root->var) {
+            auto root_tok = detached_phys_root->var->storage_version_token();
+            if (replacement->peek_storage_version() != root_tok)
+                replacement->set_storage_version(root_tok);
+        }
+        if (var->autograd_alias) {
+            auto state = var->autograd_alias;
+            state->source.reset();
+            state->created_without_grad = false;
+            state->recorded_view_history = false;
+            state->inherit_requires_grad = false;
+            state->source_edge_enabled = false;
+            state->own_requires_grad = !old_stop_grad && !old_rg_disabled;
+            if (!state->multi_output_view && !state->custom_backward_view)
+                state->creation_version = *state->version;
+            replacement->autograd_alias = move(state);
+        }
+        if (leaf_hook && !replacement->grad_hook)
+            replacement->grad_hook = move(leaf_hook);
+    } else if (!was_view && !was_leaf && in_no_grad && old_rg) {
+        // P0-4 Case A & P1-1: Non-leaf root mutated under no_grad() keeps its
+        // original pre-mutation producer edge across chained metadata mutations
+        // (e.g. h.t_(); h.t_()) without validating transient intermediate shapes.
+        struct EnableGradScope {
+            bool prev;
+            EnableGradScope() : prev(runtime_flag_no_grad()) { runtime_flag_no_grad() = 0; }
+            ~EnableGradScope() { runtime_flag_no_grad() = prev; }
+        } eg_guard;
+        AutogradPolicyOverride policy_guard({true, true});
+        Var* orig_var = var;
+        if (nograd_root_origin && nograd_root_origin->var) {
+            orig_var = nograd_root_origin->var;
+        } else {
+            nograd_root_origin.reset(new VarHolder(VarPtr(var)));
+        }
+        replacement->autograd_alias.reset();
+        replacement->set_flag(VarFlags::_unrecorded_view, 0);
+        if (replacement->is_stop_grad())
+            replacement.set_stop_grad(false);
+        static auto make_tape = op_constructor<VarPtr, Var*>("tape");
+        VarHolder rep_holder(make_tape(replacement.ptr));
+        GradCallback cb = make_nograd_origin_tape_callback(
+            NanoVector(orig_var->shape), orig_var->num);
+        new Tapes(vector<Var*>{orig_var}, &rep_holder, move(cb));
+        replacement = VarPtr(rep_holder.var);
+        if (var->autograd_alias) {
+            auto state = var->autograd_alias;
+            if (!state->multi_output_view && !state->custom_backward_view)
+                state->creation_version = *state->version;
+            replacement->autograd_alias = move(state);
+        }
+        replacement->set_flag(VarFlags::_unrecorded_view, 0);
+    } else {
+        // Match PyTorch's AutogradMeta::hooks_ across grad-mode metadata-only
+        // view mutations (`t_()`, `squeeze_()`, etc.) using `hook_origin`, while
+        // always resetting `nograd_root_origin` so a subsequent `no_grad()`
+        // metadata op captures this differentiable post-mutation Var instead of
+        // bypassing the grad-mode view edge.
+        Var* existing_hook_var = (hook_origin && hook_origin->var && hook_origin->var->grad_hook)
+            ? hook_origin->var
+            : ((nograd_root_origin && nograd_root_origin->var && nograd_root_origin->var->grad_hook)
+                ? nograd_root_origin->var
+                : (var->grad_hook ? var : nullptr));
+        const bool keep_hook_origin = !was_leaf && !in_no_grad && old_rg
+            && existing_hook_var != nullptr;
+        if (keep_hook_origin) {
+            if (!hook_origin || hook_origin->var != existing_hook_var)
+                hook_origin.reset(new VarHolder(VarPtr(existing_hook_var)));
+        } else {
+            hook_origin.reset();
+        }
+        deferred_hook_origin.reset();
+        nograd_root_origin.reset();
+        // Do NOT copy `var->grad_hook` onto `replacement` when `replacement`
+        // differentiates through `var`, otherwise pre-mutation hooks fire twice.
+        if (was_view) {
+            if (in_no_grad && !old_unrecorded
+                    && (!old_alias || !old_alias->created_without_grad)
+                    && old_rg && v->view && v->view->base && v->view->base != this) {
+                // P0-4 Case B: A differentiable view mutated in-place under no_grad()
+                // keeps a rebased differentiable view edge against its live root
+                // (respecting any detached grad base boundary).
+                struct EnableGradScope {
+                    bool prev;
+                    EnableGradScope() : prev(runtime_flag_no_grad()) { runtime_flag_no_grad() = 0; }
+                    ~EnableGradScope() { runtime_flag_no_grad() = prev; }
+                } eg_guard;
+                AutogradPolicyOverride policy_guard({true, true});
+                VarHolder* replay_root = v->view->base;
+                size_t step_start = 0;
+                if (v->view->has_detached_grad_base) {
+                    PyObject* bo = live_weakref_target(v->view->base_owner_weakref);
+                    if (bo && PyObject_TypeCheck(bo, &PyjtVarHolder.ht_type)) {
+                        auto* boh = GET_RAW_PTR(VarHolder, bo);
+                        if (boh && boh->var && v->view->grad_step_offset <= v->view->steps.size()) {
+                            replay_root = boh;
+                            step_start = v->view->grad_step_offset;
+                        }
+                    }
+                }
+                VarPtr cur(replay_root->grad_input());
+                for (size_t idx = step_start; idx < v->view->steps.size(); ++idx)
+                    cur = apply_view_step(cur.ptr, v->view->steps[idx], /*physical=*/true);
+                replacement = move(cur);
+                if (v->view->has_conj && v->view->base && v->view->base->var) {
+                    auto root_tok = v->view->base->var->storage_version_token();
+                    if (replacement->peek_storage_version() != root_tok)
+                        replacement->set_storage_version(root_tok);
+                }
+                if (old_alias) {
+                    if (!old_alias->multi_output_view && !old_alias->custom_backward_view)
+                        old_alias->creation_version = *old_alias->version;
+                    replacement->autograd_alias = old_alias;
+                }
+                replacement->set_flag(VarFlags::_unrecorded_view, 0);
+            } else if (in_no_grad && old_alias) {
+                replacement->autograd_alias = old_alias;
+                replacement->set_flag(VarFlags::_unrecorded_view, old_unrecorded);
+            } else if (replacement->autograd_alias) {
+                if (!replacement->autograd_alias->multi_output_view
+                        && !replacement->autograd_alias->custom_backward_view)
+                    replacement->autograd_alias->creation_version =
+                        *replacement->autograd_alias->version;
+            }
+        } else {
+            if (var->autograd_alias) {
+                auto state = var->autograd_alias;
+                if (!state->multi_output_view && !state->custom_backward_view)
+                    state->creation_version = *state->version;
+                replacement->autograd_alias = move(state);
+            }
+            replacement->set_flag(VarFlags::_unrecorded_view, 0);
+        }
+    }
+    if (var->name.ptr && !replacement->name.ptr)
+        replacement->name = var->name;
+    replacement->set_flag(VarFlags::_inference_tensor, var->flag(VarFlags::_inference_tensor));
+
+    auto compute_inverse_metadata_steps = [](const vector<VarViewStep>& src_steps,
+                                             size_t begin_idx,
+                                             NanoVector cur_shape,
+                                             vector<VarViewStep>& inv_out) -> bool {
+        if (begin_idx >= src_steps.size()) return false;
+        vector<VarViewStep> fwd_inv;
+        for (size_t i = begin_idx; i < src_steps.size(); ++i) {
+            const auto& step = src_steps[i];
+            if (step.kind == VarViewStep::Transpose) {
+                const auto& axes = step.axes;
+                vector<int64> inv_vals(axes.size());
+                NanoVector next_shape;
+                for (size_t j = 0; j < axes.size(); ++j) {
+                    inv_vals[axes[j]] = static_cast<int64>(j);
+                    next_shape.push_back(cur_shape[axes[j]]);
+                }
+                NanoVector inv_axes = NanoVector::make(inv_vals.data(), inv_vals.size());
+                fwd_inv.emplace_back(move(inv_axes));
+                cur_shape = move(next_shape);
+            } else if (step.kind == VarViewStep::Reshape) {
+                fwd_inv.emplace_back(VarViewStep::Reshape, NanoVector(cur_shape));
+                cur_shape = step.axes;
+            } else {
+                return false;
+            }
+        }
+        for (auto it = fwd_inv.rbegin(); it != fwd_inv.rend(); ++it)
+            inv_out.push_back(move(*it));
+        return !inv_out.empty();
+    };
+
+    if (was_view) {
+        // `this` is itself a view of some live root: transfer `v->view` (already
+        // flattened against the same root) to `this` so root and siblings are untouched.
+        VarView* new_view = nullptr;
+        if (v->view && v->view->base && v->view->base != this) {
+            new_view = v->view;
+            v->view = nullptr;
+            new_view->owner = this;
+        }
+        drop_view();
+        if (new_view) {
+            this->view = new_view;
+            retain_python_view_base();
+        }
+        if (this->views) orphan_views();
+    } else if (is_detached_storage_view) {
+        // Keep a detached storage alias (e.g. `d = x.conj().detach()`) detached
+        // with `d._base is None` while preserving storage coherence with `x`
+        // and rebasing any existing derived views of `d`.
+        vector<VarViewStep> extra_steps;
+        vector<VarViewStep> inv_steps;
+        bool can_rebase_derived = false;
+        if (v->view && v->view->base == detached_phys_root
+                && v->view->steps.size() > old_detached_step_count) {
+            for (size_t i = old_detached_step_count; i < v->view->steps.size(); ++i)
+                extra_steps.push_back(v->view->steps[i]);
+            can_rebase_derived = compute_inverse_metadata_steps(
+                v->view->steps, old_detached_step_count, old_shape, inv_steps);
+        }
+        VarView* new_view = nullptr;
+        if (v->view && v->view->base == detached_phys_root) {
+            new_view = v->view;
+            v->view = nullptr;
+            new_view->owner = this;
+            new_view->detached_base = true;
+            new_view->has_detached_grad_base = false;
+            new_view->grad_step_offset = 0;
+            Py_CLEAR(new_view->base_owner);
+            Py_CLEAR(new_view->base_owner_weakref);
+            new_view->recompute_conj_flags();
+        } else {
+            v->drop_view();
+        }
+        drop_view();
+        if (new_view) {
+            this->view = new_view;
+            PyObject* root_owner = phys_root_py;
+            if (!root_owner && detached_phys_root) {
+                root_owner = (detached_phys_root->view && detached_phys_root->view->base_owner)
+                    ? detached_phys_root->view->base_owner : detached_phys_root->python_owner;
+            }
+            if (root_owner && root_owner != python_owner) {
+                Py_INCREF(root_owner);
+                this->view->base_owner = root_owner;
+                this->view->base_owner_weakref = make_py_weakref(root_owner);
+            }
+        }
+        if (detached_phys_root && python_owner && can_rebase_derived) {
+            for (auto* w = detached_phys_root->views; w; w = w->next) {
+                if (w == this->view || !w->has_detached_grad_base) continue;
+                PyObject* bo = live_weakref_target(w->base_owner_weakref);
+                if (bo != python_owner || w->grad_step_offset > w->steps.size()) continue;
+                vector<VarViewStep> rebased;
+                rebased.reserve(w->steps.size() + extra_steps.size() + inv_steps.size());
+                for (size_t i = 0; i < w->grad_step_offset; ++i)
+                    rebased.push_back(w->steps[i]);
+                for (const auto& s : extra_steps) rebased.push_back(s);
+                for (const auto& s : inv_steps) rebased.push_back(s);
+                for (size_t i = w->grad_step_offset; i < w->steps.size(); ++i)
+                    rebased.push_back(move(w->steps[i]));
+                w->steps = move(rebased);
+                w->grad_step_offset += extra_steps.size();
+                w->recompute_conj_flags();
+            }
+        }
+        if (this->views) orphan_views();
+    } else {
+        // `this` is a root (or orphaned view): compute exact inverse metadata
+        // step(s) before detaching `v`, then rebase every pre-existing child in
+        // `this->views` so old children remain live and write through in both directions.
+        vector<VarViewStep> inv_steps;
+        bool can_rebase_children = false;
+        if (v->view && v->view->base == this && !v->view->steps.empty()) {
+            can_rebase_children = compute_inverse_metadata_steps(
+                v->view->steps, 0, old_shape, inv_steps);
+        }
+        v->drop_view();
+        drop_view();
+        if (this->views) {
+            if (can_rebase_children && !inv_steps.empty()) {
+                for (auto* w = this->views; w; w = w->next) {
+                    vector<VarViewStep> rebased;
+                    rebased.reserve(inv_steps.size() + w->steps.size());
+                    for (const auto& s : inv_steps) rebased.push_back(s);
+                    for (auto& s : w->steps) rebased.push_back(move(s));
+                    w->steps = move(rebased);
+                    w->recompute_conj_flags();
+                    if (!w->physical_storage)
+                        w->physical_step_offset += inv_steps.size();
+                    if (w->has_detached_grad_base)
+                        w->grad_step_offset += inv_steps.size();
+                }
+            } else {
+                orphan_views();
+            }
+        }
+    }
+
+    const bool owned = var_holder_prev != nullptr;
+    release_holder();
+    replacement->own_both_liveness();
+    var->release_both_liveness();
+    var = replacement.ptr;
+    if (owned) own_holder();
+    track_pending();
+    if (has_conj_in_view())
+        record_conj_sync_version();
+    return this;
+}
+
+VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy, bool detached,
+        bool defer_self_rebase) {
     // Detached rebinding replaces the holder without reading either storage.
     if (!detached && PREDICT_BRANCH_NOT_TAKEN(
             var->flag(VarFlags::_inference_tensor) && !is_inference_mode_enabled())) {
@@ -4105,9 +5671,12 @@ VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy, bool 
         // is a write to the thing it is a view of.
         // Validate and build the view writeback BEFORE advancing the version
         // counter so a rejected overlapping write does not poison saved tensors.
-        if (write_through_view(replacement.ptr, preserve_grad_policy)) return this;
+        if (write_through_view(replacement.ptr, preserve_grad_policy, defer_self_rebase)) return this;
         record_inplace_write();
     }
+    nograd_root_origin.reset();
+    hook_origin.reset();
+    deferred_hook_origin.reset();
     note_rebind(this);
     drop_capture_record(this);
     if (detached) {
@@ -4461,14 +6030,30 @@ VarHolder* VarHolder::update_copy_result(VarHolder* value) {
         CHECKop(PyList_Append(owners.obj, GET_OBJ_FROM_RAW_PTR(record->owner)), ==, 0);
     const bool preserve_policy = !(autograd_policy.preserve_requires_grad_on_assignment
         && !get_requires_grad() && value->get_requires_grad());
-    const bool linked_to_base = autograd_alias_reaches(this, base);
+    const bool linked_to_base = !view->detached_base
+        && !view->has_detached_grad_base
+        && autograd_alias_reaches(this, base);
+    VarHolder* detached_grad_root = linked_to_base ? nullptr : resolve_detached_grad_root();
+    unique_ptr<VarHolder> detached_grad_updated;
+    bool detached_grad_preserve_policy = true;
+    if (detached_grad_root) {
+        if (detached_grad_root->has_conj_in_view())
+            detached_grad_root->refresh_conj_if_stale();
+        detached_grad_preserve_policy = !(autograd_policy.preserve_requires_grad_on_assignment
+            && !detached_grad_root->get_requires_grad() && value->get_requires_grad());
+        vector<VarViewStep> tail_steps(
+            view->steps.begin() + view->grad_step_offset, view->steps.end());
+        detached_grad_updated.reset(new VarHolder(
+            view_assignment_value(detached_grad_root->var, tail_steps, value->var)));
+        detached_grad_updated->sync(false, false);
+    }
     unique_ptr<VarHolder> updated;
     if (linked_to_base) {
         updated.reset(new VarHolder(
             view_assignment_value(base->var, view->steps, value->var)));
         updated->sync(false, false);
     } else {
-        // Target is autograd-detached from `base` (e.g., via a dtype view).
+        // Target is autograd-detached from `base` (e.g., via a dtype view or detached conj).
         // Compute updated bytes without creating a grad edge on `base`.
         ScopedNoGrad guard(true);
         updated.reset(new VarHolder(
@@ -4476,16 +6061,22 @@ VarHolder* VarHolder::update_copy_result(VarHolder* value) {
         updated->sync(false, false);
     }
     // User-facing autograd validation already ran on `this` above. Commit
-    // storage bytes through the internal path so a detached dtype view over
-    // a trainable leaf updates storage without triggering a leaf check on `base`.
-    if (!base->copy_view_into_impl(updated.get(), false))
-        base->copy_into_impl(updated.get(), true, nullptr, false);
+    // storage bytes in a single version transaction without altering `base`'s graph.
+    std::unordered_set<std::shared_ptr<uint64>> logical_versions;
+    std::unordered_set<StorageMutationVersion*> storage_versions;
+    if (!base->copy_view_into_impl(updated.get(), false, &logical_versions, &storage_versions))
+        base->copy_into_impl(updated.get(), true, &logical_versions, false, true, &storage_versions);
     if (linked_to_base) {
         VarPtr result(updated->var);
-        base->rebind_view_result(move(result), preserve_policy, true);
+        base->rebind_view_result(move(result), preserve_policy, true, this);
+    } else if (detached_grad_root && detached_grad_updated) {
+        detached_grad_root->commit_detached_diff_result(
+            base, VarPtr(detached_grad_updated->var), value->var,
+            detached_grad_preserve_policy, true, logical_versions, storage_versions, this);
     } else {
-        VarPtr result(value->var);
-        rebind_view_result(move(result), preserve_policy, true);
+        commit_detached_diff_result(
+            base, VarPtr(value->var), nullptr,
+            preserve_policy, true, logical_versions, storage_versions, this);
     }
     return this;
 }
@@ -5078,9 +6669,12 @@ VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
     check_inplace_autograd();
     record_inplace_write();
     v->var->autograd_alias = var->autograd_alias;
-    if (var->grad_hook) v->var->grad_hook = var->grad_hook;
+    if (var->grad_hook && jittor::is_backward_leaf(var)) v->var->grad_hook = var->grad_hook;
     if (var->flag(VarFlags::_placement_published))
         v->var->set_flag(VarFlags::_placement_published);
+    nograd_root_origin.reset();
+    hook_origin.reset();
+    deferred_hook_origin.reset();
     note_rebind(this);
     drop_capture_record(this);
     const bool owned = var_holder_prev != nullptr;
@@ -5100,6 +6694,8 @@ static void sync_holders_span(
         VarHolder* const* vh_data, size_t vh_size, bool device_sync, bool weak_sync);
 
 VarHolder* VarHolder::sync(bool device_sync, bool weak_sync) {
+    if (PREDICT_BRANCH_NOT_TAKEN(has_conj_in_view()))
+        refresh_conj_if_stale();
     check_backward_storage_read(var);
     VarHolder* self = this;
     sync_holders_span(&self, 1, device_sync, weak_sync);
@@ -5139,6 +6735,8 @@ static bool host_copy_without_migration(Var* var, ArrayArgs& result) {
 #endif
 
 ArrayArgs VarHolder::fetch_sync() {
+    if (PREDICT_BRANCH_NOT_TAKEN(has_conj_in_view()))
+        refresh_conj_if_stale();
     var->require_storage("numpy/fetch");
     check_backward_storage_read(var);
     note_readback();
@@ -5223,12 +6821,16 @@ inline static void cast_item_data(ItemData& data) {
 }
 
 ItemData VarHolder::item() {
+    if (PREDICT_BRANCH_NOT_TAKEN(has_conj_in_view()))
+        refresh_conj_if_stale();
     var->require_storage("item");
     note_readback();
     return read_item(true);
 }
 
 ItemData VarHolder::item_without_migration() {
+    if (PREDICT_BRANCH_NOT_TAKEN(has_conj_in_view()))
+        refresh_conj_if_stale();
     var->require_storage("item");
     note_readback();
     return read_item(false);
@@ -6023,6 +7625,10 @@ void sync_all(bool device_sync) {
 
 static void sync_holders_span(
         VarHolder* const* vh_data, size_t vh_size, bool device_sync, bool weak_sync) {
+    for (size_t i = 0; i < vh_size; ++i) {
+        if (vh_data[i] && PREDICT_BRANCH_NOT_TAKEN(vh_data[i]->has_conj_in_view()))
+            vh_data[i]->refresh_conj_if_stale();
+    }
     auto& holder_state = runtime_holder_state();
     if (!check_graph && !keep_graph && !graph_capture_active()
             && fetcher.empty() && fetcher_to_free.empty()

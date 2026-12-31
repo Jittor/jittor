@@ -1,6 +1,9 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
 #include "bindings/pyjt/fast/py_fast_adamw.h"
 #include "mem/allocator/foreign_allocator.h"
+#if PY_VERSION_HEX < 0x030A0000
+#include <frameobject.h>
+#endif
 #include "mem/allocator/sfrl_allocator.h"
 #include "runtime/tensor_access.h"
 #include "ops/composite/tape_op.h"
@@ -656,16 +659,14 @@ PyObject* grad_optional_prepare(VarHolder* loss,
             loss->sync(false, false);
         }
     }
-    loss->observe_alias_history();
+    // Use the same differentiation and alias observation as grad_optional,
+    // including any live pre-mutation leaf aliases from no_grad metadata views.
+    const int64 before_backward = total_node.load(std::memory_order_relaxed);
+    auto grads = grad_with_prior_leaves(
+        loss, targets, retain_graph, false, hook_results && PyDict_Check(hook_results));
     vector<Var*> inputs;
     inputs.reserve(targets.size());
-    for (auto* target : targets) {
-        target->observe_alias_history();
-        inputs.push_back(target->var);
-    }
-    // Use the same differentiation and alias observation as grad_optional.
-    const int64 before_backward = total_node.load(std::memory_order_relaxed);
-    auto grads = grad(loss->var, inputs, retain_graph, false, hook_results && PyDict_Check(hook_results));
+    for (auto* target : targets) inputs.push_back(target->var);
     bool prepared = !graph_capture_active();
     // Check after traversal: even an unhooked target can receive a hook's
     // replacement unchanged. Detaching it here would lose its native ID.
@@ -973,9 +974,31 @@ bool optimizer_function_bindings(PyObject* function, PyObject* expected) {
     builtins.obj = k_builtins ? PyObject_GetAttr(function, k_builtins) : nullptr;
     if (!builtins.obj) return false;
 #else
-    // Older interpreters have no function.__builtins__; their normal Python
-    // path remains available rather than guessing the function's environment.
-    return false;
+    // CPython < 3.10 frame construction (PyFrame_New) inherits the active
+    // frame's f_builtins when caller and callee share globals; otherwise it
+    // resolves builtins from globals["__builtins__"].
+    PyFrameObject* frame = PyEval_GetFrame();
+    if (!frame) return false;
+    if (frame->f_globals == globals) {
+        if (!frame->f_builtins || !PyDict_CheckExact(frame->f_builtins)) return false;
+        Py_INCREF(frame->f_builtins);
+        builtins.obj = frame->f_builtins;
+    } else {
+        static PyObject* k_builtins = PyUnicode_InternFromString("__builtins__");
+        PyObject* raw_b = k_builtins ? PyDict_GetItemWithError(globals, k_builtins) : nullptr;
+        if (!raw_b) return false;
+        if (PyDict_CheckExact(raw_b)) {
+            Py_INCREF(raw_b);
+            builtins.obj = raw_b;
+        } else if (PyModule_CheckExact(raw_b)) {
+            PyObject* md = PyModule_GetDict(raw_b);
+            if (!md || !PyDict_CheckExact(md)) return false;
+            Py_INCREF(md);
+            builtins.obj = md;
+        } else {
+            return false;
+        }
+    }
 #endif
     if (!optimizer_string_keys(builtins.obj)) return false;
     for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(expected); ++i) {
@@ -990,20 +1013,8 @@ bool optimizer_function_bindings(PyObject* function, PyObject* expected) {
     return true;
 }
 
-// Torch's unbound-method dispatcher forwards private optimizer fields.
-// Accept only its original getter and code, never a replacement metaclass.
-bool optimizer_plain_meta(PyTypeObject* meta, PyObject* expected) {
-    if (meta->tp_getattro == PyType_Type.tp_getattro) return true;
-    if (!PyTuple_CheckExact(expected) || PyTuple_GET_SIZE(expected) != 4
-            || ((PyObject*)meta != PyTuple_GET_ITEM(expected, 0)
-                && (PyObject*)meta != PyTuple_GET_ITEM(expected, 1))) return false;
-    auto* getter = optimizer_type_field((PyObject*)meta, "__getattribute__");
-    return getter == PyTuple_GET_ITEM(expected, 2)
-        && optimizer_function_code(getter, PyTuple_GET_ITEM(expected, 3));
-}
-
 bool optimizer_adam_protocol(PyObject* protocol, PyObject* types) {
-    if (!PyTuple_CheckExact(protocol) || PyTuple_GET_SIZE(protocol) != 12
+    if (!PyTuple_CheckExact(protocol) || PyTuple_GET_SIZE(protocol) != 11
             || !PyTuple_CheckExact(types) || PyTuple_GET_SIZE(types) != 3)
         return false;
     auto* step_type = PyTuple_GET_ITEM(protocol, 0);
@@ -1074,8 +1085,12 @@ bool optimizer_adam_protocol(PyObject* protocol, PyObject* types) {
     if (!optimizer_function_bindings(function, builtins)) return false;
     for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(types); ++i) {
         auto* type = PyTuple_GET_ITEM(types, i);
+        auto* meta = Py_TYPE(type);
         if (!PyType_Check(type)
-                || !optimizer_plain_meta(Py_TYPE(type), PyTuple_GET_ITEM(protocol, 11))
+                || !is_standard_meta_getattro(meta)
+                || optimizer_type_field(reinterpret_cast<PyObject*>(meta), "shape")
+                || optimizer_type_field(reinterpret_cast<PyObject*>(meta), "requires_grad")
+                || optimizer_type_field(reinterpret_cast<PyObject*>(meta), "_frontend_native_requires_grad")
                 || optimizer_type_field(type, "shape") != PyTuple_GET_ITEM(protocol, 3)
                 || optimizer_type_field(type, "__getattribute__") != PyTuple_GET_ITEM(protocol, 5))
             return false;
@@ -1282,7 +1297,7 @@ bool gradient_publication_protocol(PyObject* types, PyObject* protocol) {
 
 namespace {
 bool optimizer_batch_policy(PyObject* protocol, PyObject* writer) {
-    if (!PyTuple_CheckExact(protocol) || PyTuple_GET_SIZE(protocol) != 4
+    if (!PyTuple_CheckExact(protocol) || PyTuple_GET_SIZE(protocol) != 3
             || !PyFunction_Check(PyTuple_GET_ITEM(protocol, 0))) return false;
     auto* function = PyTuple_GET_ITEM(protocol, 0);
     return optimizer_function_code(function, PyTuple_GET_ITEM(protocol, 1))
@@ -1312,9 +1327,9 @@ bool optimizer_plain_type_dicts(PyTypeObject* type,
 // Ordinary function lookup cannot run Python. A metaclass or descriptor can;
 // leave those to the original getter rather than calling them speculatively.
 int optimizer_plain_writer(PyTypeObject* type, PyObject* writer, PyObject* key,
-                           std::unordered_set<PyTypeObject*>& checked, PyObject* protocol) {
+                           std::unordered_set<PyTypeObject*>& checked) {
     auto* meta = Py_TYPE(type);
-    if (!optimizer_plain_meta(meta, PyTuple_GET_ITEM(protocol, 3))
+    if (!is_standard_meta_getattro(meta)
             || !optimizer_plain_type_dicts(type, checked)
             || !optimizer_plain_type_dicts(meta, checked)
             || _PyType_Lookup(meta, key)) return -1;
@@ -1372,7 +1387,7 @@ PyObject* try_pack_optimizer_updates(PyObject* active, PyObject* updates,
                     || !canonical_optimizer_holder(value, types)) Py_RETURN_NONE;
             auto* type = Py_TYPE(target);
             if (writers.insert(type).second
-                    && optimizer_plain_writer(type, writer, key.obj, checked, protocol) != 1) {
+                    && optimizer_plain_writer(type, writer, key.obj, checked) != 1) {
                 if (PyErr_Occurred()) return nullptr;
                 Py_RETURN_NONE;
             }
@@ -1401,7 +1416,7 @@ PyObject* try_optimizer_writers(PyObject* targets, PyObject* writer, PyObject* p
             ? PyTuple_GET_ITEM(targets, i) : PyList_GET_ITEM(targets, i);
         auto* type = Py_TYPE(target);
         if (!writers.insert(type).second) continue;
-        auto matches = optimizer_plain_writer(type, writer, key.obj, checked, protocol);
+        auto matches = optimizer_plain_writer(type, writer, key.obj, checked);
         if (PyErr_Occurred()) return nullptr;
         if (matches < 0) Py_RETURN_NONE;
         if (!matches) Py_RETURN_FALSE;
@@ -2413,7 +2428,7 @@ static bool may_proxy_class(PyTypeObject* type) {
     auto* getattro = type->tp_getattro;
     if (getattro == PyObject_GenericGetAttr
             || getattro == PyjtVarHolder.ht_type.tp_getattro
-            || getattro == PyType_Type.tp_getattro
+            || is_standard_meta_getattro(type)
             || getattro == PyModule_Type.tp_getattro
             || getattro == PyMethod_Type.tp_getattro)
         return false;

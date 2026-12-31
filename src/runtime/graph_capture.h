@@ -56,6 +56,9 @@ bool graph_capture_begin();
 // @pyjt(graph_host_prefix_bytes)
 int64 graph_host_prefix_bytes(const vector<VarHolder*>& roots, bool dynamic=false);
 
+// @pyjt(graph_host_prefix_boundary_ids)
+vector<int64> graph_host_prefix_boundary_ids(const vector<VarHolder*>& roots, bool dynamic=false);
+
 /** Recompute an admissible CPU prefix/H2D, then capture its device suffix. */
 // @pyjt(graph_capture_begin_host_prefix)
 bool graph_capture_begin_host_prefix(const vector<VarHolder*>& roots, bool dynamic=false);

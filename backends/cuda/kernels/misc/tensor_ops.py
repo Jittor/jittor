@@ -589,18 +589,24 @@ def _scan_2d_cuda(x, reverse):
 def unique_sort_header():
     return ('''
         #undef out
+        #include <type_traits>
         #include <thrust/extrema.h>
         #include <thrust/device_ptr.h>
         #include <thrust/execution_policy.h>
         #include <thrust/device_vector.h>
-        #include <thrust/sequence.h>
-
         #include <thrust/sequence.h>
         #include <thrust/sort.h>
         #include <thrust/unique.h>
 
         #include <cub/cub.cuh>
         #include <core/executor.h>
+        #include "type/fp_class_compute.h"
+        template <typename T>
+        __host__ __device__ inline typename std::enable_if<std::is_integral<T>::value, bool>::type
+        _jt_unique_isnan(T) { return false; }
+        template <typename T>
+        __host__ __device__ inline typename std::enable_if<!std::is_integral<T>::value, bool>::type
+        _jt_unique_isnan(T x) { return ::jittor::_fp_isnan(x); }
         '''
     )
 
@@ -650,7 +656,14 @@ def unique_sort_source():
                         for(int i = 0; i < dimsize; ++i) {
                             input_flatten_type lhs = input_ptr[i + a * dimsize],
                                             rhs = input_ptr[i + b * dimsize];
-                            if (lhs != rhs) return lhs < rhs;
+                            bool lhs_nan = _jt_unique_isnan(lhs),
+                                 rhs_nan = _jt_unique_isnan(rhs);
+                            if (lhs_nan || rhs_nan) {
+                                if (lhs_nan && rhs_nan) continue;
+                                return rhs_nan;
+                            }
+                            if (lhs < rhs) return true;
+                            if (rhs < lhs) return false;
                         }
                         return false;
                     });
@@ -1306,17 +1319,397 @@ def _cumprod_bwd_cuda_code(x, y, dout, outer, dim_size, inner, exclusive=False):
     return kernel(xc.shape, xc.dtype, [xc, yc, gc], scalars=(outer, dim_size, inner))
 
 
-class _CumprodCuda(jt.Function):
-    def __init__(self, outer, dim_size, inner, exclusive=False):
+def _cumprod_bwd_grad_scan(x, dy, g2, dim, exclusive):
+    """Zero-safe, infinitely differentiable higher-order backward for CUDA cumprod_bwd."""
+    orig_dt = x.dtype
+    dname = _jittor_dtype_name(orig_dt)
+    need_x = not x.is_stop_grad()
+    need_dy = not dy.is_stop_grad()
+    if not need_x and not need_dy:
+        return None, None
+
+    ndim = len(x.shape)
+    d = dim + ndim if dim < 0 else dim
+    L = int(x.shape[d])
+
+    def _slice_axis(v, start, stop):
+        sh = list(v.shape)
+        sh[d] = stop - start
+        idx = [f"i{i}" for i in range(ndim)]
+        if start != 0:
+            idx[d] += f"+{start}"
+        return jt.core.ops.reindex(v, sh, idx, 0.0, [], [])
+
+    def _pad_axis(v, left_pad, out_len):
+        sh = list(v.shape)
+        sh[d] = out_len
+        idx = [f"i{i}" for i in range(ndim)]
+        if left_pad != 0:
+            idx[d] += f"-{left_pad}"
+        return jt.core.ops.reindex(v, sh, idx, 0.0, [], [])
+
+    def _zeros_like(v):
+        idx = [f"i{i}" for i in range(ndim)]
+        return jt.core.ops.reindex(v, list(v.shape), idx, 0.0, ["1"], [])
+
+    if L <= 1:
+        d_x = _zeros_like(x) if need_x else None
+        if not need_dy:
+            d_dy = None
+        elif exclusive:
+            d_dy = _zeros_like(dy)
+        else:
+            d_dy = g2.cast(orig_dt) if _jittor_dtype_name(g2.dtype) != dname else g2
+        return d_x, d_dy
+
+    widen = dname in ("float16", "bfloat16") or not dname.startswith("float")
+    work_dt = "float32" if widen else dname
+    xv = x.cast(work_dt) if _jittor_dtype_name(x.dtype) != work_dt else x
+    dyv = dy.cast(work_dt) if _jittor_dtype_name(dy.dtype) != work_dt else dy
+    gv = g2.cast(work_dt) if _jittor_dtype_name(g2.dtype) != work_dt else g2
+
+    min_norm_val = 2.2250738585072014e-308 if work_dt == "float64" else 1.17549435e-38
+
+    def _const_like(val, ref, dt=work_dt):
+        return jt.array(val, dtype=dt).broadcast(ref.shape).stop_grad()
+
+    emin_val = -1022 if work_dt == "float64" else -126
+    emax_val = 1023 if work_dt == "float64" else 127
+    pow2_nbits = 10 if work_dt == "float64" else 7
+
+    def _pow2_from_int(e_int):
+        z_i = _const_like(0, e_int, dt="int32")
+        is_neg = e_int < z_i
+        mag = jt.ternary(is_neg, -e_int, e_int)
+        one_p = _const_like(1.0, e_int)
+        res = one_p
+        for b in range(pow2_nbits):
+            bit = 1 << b
+            has_bit = jt.core.ops.binary(mag, _const_like(bit, e_int, dt="int32"), "bitwise_and") > z_i
+            pos_fac = _const_like(float(2.0 ** bit), e_int)
+            neg_fac = _const_like(float(2.0 ** (-bit)), e_int)
+            fac = jt.ternary(is_neg, neg_fac, pos_fac)
+            res = res * jt.ternary(has_bit, fac, one_p)
+        return res
+
+    def _balance_scales(x_in, dy_in, g_in, n_len):
+        with jt.no_grad():
+            ax = jt.abs(x_in.detach().stop_grad()).stop_grad()
+            ag = jt.abs(g_in.detach().stop_grad()).stop_grad()
+            ady = jt.abs(dy_in.detach().stop_grad()).stop_grad() if need_x else None
+            mn = _const_like(min_norm_val, ax)
+            inf_v = _const_like(float("inf"), ax)
+            one_p = _const_like(1.0, ax)
+            zero_p = _const_like(0.0, ax)
+            thresh_p = _const_like(0.75, ax)
+            inv_ln2 = _const_like(1.4426950408889634, ax)
+
+            def _all_f(cond):
+                r = jt.core.ops.reduce(cond.cast("int32"), "minimum", d, True)
+                return (r > 0).broadcast(ax.shape)
+
+            def _any_f(cond):
+                r = jt.core.ops.reduce(cond.cast("int32"), "maximum", d, True)
+                return (r > 0).broadcast(ax.shape)
+
+            y_a = jt.core.ops.scan(ax, d, 1, False, False)
+            base_ok_dy = jt.logical_and(
+                jt.logical_and(jt.logical_and(ax >= mn, ax < inf_v), jt.logical_and(y_a >= mn, y_a < inf_v)),
+                ag < inf_v,
+            )
+            base_ok_dy_f = _all_f(base_ok_dy)
+            ax_m = jt.ternary(base_ok_dy_f, ax, one_p)
+            ya_m = jt.ternary(base_ok_dy_f, y_a, one_p)
+            ag_m = jt.ternary(base_ok_dy_f, ag, zero_p)
+
+            E_raw = jt.core.ops.unary(jt.log(ya_m) * inv_ln2, "round").cast("int32")
+            emin_i = _const_like(emin_val, E_raw, dt="int32")
+            emax_i = _const_like(emax_val, E_raw, dt="int32")
+            zero_i = _const_like(0, E_raw, dt="int32")
+            E_clamped = jt.minimum(jt.maximum(E_raw, emin_i), emax_i)
+            E_prev = _pad_axis(_slice_axis(E_clamped, 0, n_len - 1), 1, n_len)
+            neg_e = E_prev - E_clamped
+            e_ok = jt.logical_and(neg_e >= emin_i, neg_e <= emax_i)
+            e_ok_f = _all_f(jt.logical_and(base_ok_dy_f, e_ok))
+
+            scale_y_cand = _pow2_from_int(jt.ternary(e_ok_f, E_clamped, zero_i))
+            inv_step_cand = _pow2_from_int(jt.ternary(e_ok_f, neg_e, zero_i))
+
+            xs_p = ax_m * inv_step_cand
+            gs_p = ag_m * inv_step_cand
+            gs_ok = jt.logical_and(gs_p < inf_v, jt.logical_or(jt.logical_not(ag_m > zero_p), gs_p >= mn))
+            ps_p = jt.core.ops.scan(xs_p, d, 1, False, True)
+            gps_p = gs_p * ps_p
+            us_p = jt.core.ops.scan(xs_p, gps_p, d, False)
+            s_ok_common = jt.logical_and(e_ok_f, gs_ok)
+            for term in (ps_p, gps_p, us_p):
+                s_ok_common = jt.logical_and(s_ok_common, term < inf_v)
+
+            d_dy_s_p = None
+            s_safe_dy = None
+            if need_dy:
+                d_dy_s_p = us_p * scale_y_cand
+                s_safe_dy = _all_f(jt.logical_and(s_ok_common, d_dy_s_p < inf_v))
+
+            ady_m = None
+            has_dy_suff = None
+            dys_p = None
+            ghs_pad_p = None
+            dxs_p = None
+            s_safe_x = None
+            if need_x:
+                ady_fin_f = _all_f(jt.logical_and(e_ok_f, ady < inf_v))
+                ady_m = jt.ternary(ady_fin_f, ady, zero_p)
+                ady_tail_pad = _pad_axis(_slice_axis(ady_m, 1, n_len), 1, n_len)
+                has_g_pref = jt.core.ops.scan(ag_m, d, 2, False, False) > zero_p
+                has_dy_suff = jt.core.ops.scan(ady_tail_pad, d, 2, True, False) > zero_p
+                dys_p = ady_m * scale_y_cand
+                dy_active = jt.logical_and(ady_tail_pad > zero_p, has_g_pref)
+                dys_ok = jt.logical_and(dys_p < inf_v, jt.logical_or(jt.logical_not(dy_active), dys_p >= mn))
+
+                hs_p = jt.core.ops.scan(xs_p, dys_p, d, True)
+                hs_tail = _slice_axis(hs_p, 1, n_len)
+                dx_hs = _pad_axis(hs_tail * _slice_axis(us_p, 0, n_len - 1), 1, n_len)
+                ghs_tail = _slice_axis(gs_p, 1, n_len) * hs_tail
+                dhps_head = jt.core.ops.scan(_slice_axis(xs_p, 0, n_len - 1), ghs_tail, d, True)
+                dx_ps = _pad_axis(_slice_axis(ps_p, 0, n_len - 1) * dhps_head, 0, n_len)
+                dxs_p = (dx_ps + dx_hs) * inv_step_cand
+                ghs_pad_p = _pad_axis(ghs_tail, 1, n_len)
+                dhps_pad = _pad_axis(dhps_head, 0, n_len)
+                s_x_ok = jt.logical_and(jt.logical_and(ady_fin_f, s_ok_common), dys_ok)
+                for term in (hs_p, ghs_pad_p, dhps_pad, dxs_p):
+                    s_x_ok = jt.logical_and(s_x_ok, term < inf_v)
+                s_safe_x = _all_f(s_x_ok)
+
+            s_safe_any = jt.logical_or(s_safe_dy, s_safe_x) if (need_dy and need_x) else (s_safe_dy if need_dy else s_safe_x)
+            ax_s = jt.ternary(s_safe_any, ax, one_p)
+            ya_s = jt.ternary(s_safe_any, ya_m, one_p)
+            ag_s = jt.ternary(s_safe_any, ag, zero_p)
+            gs_s = jt.ternary(s_safe_any, gs_p, zero_p)
+            p_b = jt.core.ops.scan(ax_s, d, 1, False, True)
+            gp_b = ag_s * p_b
+            u_b = jt.core.ops.scan(ax_s, gp_b, d, False)
+
+            gp_under = jt.logical_and(jt.logical_and(ag_s >= mn, p_b >= mn), gp_b < mn)
+            gs_for_min = jt.ternary(gs_s >= mn, gs_s, inf_v)
+            min_gs_pref = jt.core.ops.scan(gs_for_min, d, 3, False, False)
+            max_gs_pref = jt.core.ops.scan(gs_s, d, 2, False, False)
+            min_gs_fin = jt.ternary(min_gs_pref < inf_v, min_gs_pref, zero_p)
+            u_env_under = jt.logical_and(min_gs_pref < inf_v, (ya_s * min_gs_fin) < mn)
+            u_env_over = jt.logical_and(max_gs_pref >= mn, jt.logical_not((ya_s * max_gs_pref) < inf_v))
+
+            b_bad_u = jt.logical_or(
+                jt.logical_or(jt.logical_not(p_b < inf_v), jt.logical_not(gp_b < inf_v)),
+                jt.logical_not(u_b < inf_v),
+            )
+            for term in (gp_under, u_env_under, u_env_over):
+                b_bad_u = jt.logical_or(b_bad_u, term)
+
+            scale_y_dy = inv_step_dy = None
+            if need_dy:
+                b_bad_dy = jt.logical_or(b_bad_u, jt.logical_and(d_dy_s_p >= mn, u_b < thresh_p * d_dy_s_p))
+                use_scale_dy = jt.logical_and(s_safe_dy, _any_f(b_bad_dy))
+                scale_y_dy = jt.ternary(use_scale_dy, scale_y_cand, one_p).stop_grad()
+                inv_step_dy = jt.ternary(use_scale_dy, inv_step_cand, one_p).stop_grad()
+
+            scale_y_x = inv_step_x = None
+            if need_x:
+                ax_sx = jt.ternary(s_safe_x, ax, one_p)
+                ya_sx = jt.ternary(s_safe_x, ya_m, one_p)
+                ag_sx = jt.ternary(s_safe_x, ag, zero_p)
+                gs_sx = jt.ternary(s_safe_x, gs_p, zero_p)
+                ady_sx = jt.ternary(s_safe_x, ady_m, zero_p)
+                dys_sx = jt.ternary(s_safe_x, dys_p, zero_p)
+                ghs_sx = jt.ternary(s_safe_x, ghs_pad_p, zero_p)
+                h_b = jt.core.ops.scan(ax_sx, ady_sx, d, True)
+                h_b_tail = _slice_axis(h_b, 1, n_len)
+                u_b_head = _slice_axis(u_b, 0, n_len - 1)
+                dx_h_b = _pad_axis(h_b_tail * u_b_head, 1, n_len)
+
+                gh_b_tail = _slice_axis(ag_sx, 1, n_len) * h_b_tail
+                dh_p_b_head = jt.core.ops.scan(_slice_axis(ax_sx, 0, n_len - 1), gh_b_tail, d, True)
+                dx_p_b = _pad_axis(_slice_axis(p_b, 0, n_len - 1) * dh_p_b_head, 0, n_len)
+                dx_b = dx_p_b + dx_h_b
+
+                gh_b_pad = _pad_axis(gh_b_tail, 1, n_len)
+                h_b_tail_pad = _pad_axis(h_b_tail, 1, n_len)
+                dh_p_b_pad = _pad_axis(dh_p_b_head, 0, n_len)
+                b_bad_x = jt.logical_and(b_bad_u, has_dy_suff)
+                for term in (h_b, gh_b_pad, dh_p_b_pad, dx_b):
+                    b_bad_x = jt.logical_or(b_bad_x, jt.logical_not(term < inf_v))
+                b_bad_x = jt.logical_or(b_bad_x, jt.logical_and(dxs_p >= mn, dx_b < thresh_p * dxs_p))
+                gh_under = jt.logical_and(
+                    jt.logical_and(ag_sx >= mn, h_b_tail_pad >= mn),
+                    jt.logical_and(gh_b_pad < mn, ghs_sx >= mn),
+                )
+
+                dys_for_min = jt.ternary(dys_sx >= mn, dys_sx, inf_v)
+                min_dys_suff = jt.core.ops.scan(dys_for_min, d, 3, True, False)
+                max_dys_suff = jt.core.ops.scan(dys_sx, d, 2, True, False)
+                min_dys_fin = jt.ternary(min_dys_suff < inf_v, min_dys_suff, zero_p)
+                h_env_under = jt.logical_and(min_dys_suff < inf_v, (min_dys_fin / ya_sx) < mn)
+                h_env_over = jt.logical_and(max_dys_suff >= mn, jt.logical_not((max_dys_suff / ya_sx) < inf_v))
+
+                gs_min_dys = gs_sx * min_dys_fin
+                gs_min_ok = jt.logical_and(jt.logical_and(gs_sx >= mn, min_dys_suff < inf_v), gs_min_dys >= mn)
+                ghs_for_min = jt.ternary(ghs_sx >= mn, ghs_sx, inf_v)
+                g_term_min = jt.ternary(gs_min_ok, gs_min_dys, ghs_for_min)
+                min_dhp_suff = jt.core.ops.scan(g_term_min, d, 3, True, True)
+                max_dhp_suff = jt.core.ops.scan(ghs_sx, d, 2, True, True)
+                min_dhp_fin = jt.ternary(min_dhp_suff < inf_v, min_dhp_suff, zero_p)
+                max_dhp_pos = jt.ternary(max_dhp_suff >= mn, max_dhp_suff, zero_p)
+                dhp_env_under = jt.logical_and(min_dhp_suff < inf_v, (min_dhp_fin / ya_sx) < mn)
+                dhp_env_over = jt.logical_and(max_dhp_suff >= mn, jt.logical_not((max_dhp_pos / ya_sx) < inf_v))
+
+                for term in (gh_under, h_env_under, h_env_over, dhp_env_under, dhp_env_over):
+                    b_bad_x = jt.logical_or(b_bad_x, term)
+                use_scale_x = jt.logical_and(s_safe_x, _any_f(b_bad_x))
+                scale_y_x = jt.ternary(use_scale_x, scale_y_cand, one_p).stop_grad()
+                inv_step_x = jt.ternary(use_scale_x, inv_step_cand, one_p).stop_grad()
+            return scale_y_dy, inv_step_dy, scale_y_x, inv_step_x
+
+    def _inclusive_dual_branch(x_in, dy_in, g_in):
+        n_len = int(x_in.shape[d])
+        zero_f = _const_like(0.0, x_in)
+        if n_len <= 1:
+            return (zero_f if need_x else None), (g_in if need_dy else None)
+
+        scale_y_dy, inv_step_dy, scale_y_x, inv_step_x = _balance_scales(x_in, dy_in, g_in, n_len)
+
+        # Unified division-free polynomial ScanOp recurrence (zero divisions by x).
+        d_dy_out = None
+        if need_dy:
+            x_sd = x_in * inv_step_dy
+            g_sd = g_in * inv_step_dy
+            p_d = jt.core.ops.scan(x_sd, d, 1, False, True)
+            u_d = jt.core.ops.scan(x_sd, g_sd * p_d, d, False)
+            d_dy_out = u_d * scale_y_dy
+        dx_out = None
+        if need_x:
+            x_sx = x_in * inv_step_x
+            g_sx = g_in * inv_step_x
+            dy_sx = dy_in * scale_y_x
+            p_x = jt.core.ops.scan(x_sx, d, 1, False, True)
+            u_x = jt.core.ops.scan(x_sx, g_sx * p_x, d, False)
+            h_fb = jt.core.ops.scan(x_sx, dy_sx, d, True)
+            h_tail = _slice_axis(h_fb, 1, n_len)
+            dx_h_tail = h_tail * _slice_axis(u_x, 0, n_len - 1)
+            dx_h = _pad_axis(dx_h_tail, 1, n_len)
+
+            gh_tail = _slice_axis(g_sx, 1, n_len) * h_tail
+            dh_p_head = jt.core.ops.scan(_slice_axis(x_sx, 0, n_len - 1), gh_tail, d, True)
+            dx_p_head = _slice_axis(p_x, 0, n_len - 1) * dh_p_head
+            dx_p = _pad_axis(dx_p_head, 0, n_len)
+            dx_out = (dx_p + dx_h) * inv_step_x
+        return dx_out, d_dy_out
+
+    if exclusive:
+        x_head = _slice_axis(xv, 0, L - 1)
+        dy_tail = _slice_axis(dyv, 1, L)
+        g_head = _slice_axis(gv, 0, L - 1)
+        dx_head, d_dy_tail = _inclusive_dual_branch(x_head, dy_tail, g_head)
+        d_x = None
+        if need_x:
+            dx = _zeros_like(x) if L == 2 else _pad_axis(dx_head, 0, L)
+            d_x = dx.cast(orig_dt) if (widen and L > 2) else dx
+        d_dy = None
+        if need_dy:
+            u_out = _pad_axis(d_dy_tail, 1, L)
+            d_dy = u_out.cast(orig_dt) if widen else u_out
+        return d_x, d_dy
+
+    dx, d_dy_w = _inclusive_dual_branch(xv, dyv, gv)
+    d_x = (dx.cast(orig_dt) if widen else dx) if need_x else None
+    d_dy = (d_dy_w.cast(orig_dt) if widen else d_dy_w) if need_dy else None
+    return d_x, d_dy
+
+
+def _snapshot_cumprod_version(var):
+    handles = []
+    seen = set()
+    cur = var
+    for _ in range(64):
+        if cur is None or not isinstance(cur, jt.Var):
+            break
+        if not cur.is_finished:
+            cur._resolve_dynamic_layout_if_needed()
+        h = cur._storage_version_handle()
+        key = (h[1], h[2])
+        if key not in seen:
+            seen.add(key)
+            handles.append((cur is var, h))
+        if cur.is_finished or not cur._producer_is_view():
+            break
+        ins = cur._inputs()
+        if not ins:
+            break
+        cur = ins[0]
+    return tuple(handles)
+
+
+def _check_saved_cumprod_version(var, saved_handles, role):
+    cur_ver = tuple(var._saved_storage_version())
+    for is_primary, handle in saved_handles:
+        if not jt.core._storage_version_unchanged(handle):
+            raise RuntimeError(
+                "one of the variables needed for gradient computation has been "
+                f"modified by an inplace operation: cumprod {role} changed "
+                f"version from {handle[2]} to {cur_ver[2]}"
+            )
+        if is_primary and (cur_ver[1] != handle[1] or cur_ver[2] != handle[2]):
+            raise RuntimeError(
+                "one of the variables needed for gradient computation has been "
+                f"modified by an inplace operation: cumprod {role} changed "
+                f"version from {handle[2]} to {cur_ver[2]}"
+            )
+
+
+class _CumprodBwdCuda(jt.Function):
+    def __init__(self, dim, outer, dim_size, inner, exclusive, y_fwd, orig_x, orig_dy):
+        self.dim = dim
         self.outer = outer
         self.dim_size = dim_size
         self.inner = inner
         self.exclusive = bool(exclusive)
+        self.y_fwd = y_fwd
+        self._orig_x = orig_x
+        self._orig_dy = orig_dy
+        self._saved_x_ver = _snapshot_cumprod_version(orig_x)
+        self._saved_dy_ver = _snapshot_cumprod_version(orig_dy)
+
+    def execute(self, x, dy):
+        return _cumprod_bwd_cuda_code(
+            x, self.y_fwd, dy, self.outer, self.dim_size, self.inner, self.exclusive
+        )
+
+    def grad(self, g2):
+        if g2 is None:
+            return None, None
+        _check_saved_cumprod_version(self._orig_x, self._saved_x_ver, "backward input x")
+        _check_saved_cumprod_version(self._orig_dy, self._saved_dy_ver, "backward grad_output")
+        from jittor._core.var import device_scope_like
+        with device_scope_like(g2):
+            return _cumprod_bwd_grad_scan(
+                self._orig_x, self._orig_dy, g2, self.dim, self.exclusive
+            )
+
+
+class _CumprodCuda(jt.Function):
+    def __init__(self, outer, dim_size, inner, exclusive=False, *, dim=None, orig_x=None):
+        self.outer = outer
+        self.dim_size = dim_size
+        self.inner = inner
+        self.exclusive = bool(exclusive)
+        self.dim = dim
+        self._orig_x = orig_x
 
     def execute(self, x):
         xc = x if x._storage_is_contiguous() else x.contiguous()
         y = _cumprod_fwd_cuda_code(xc, self.outer, self.dim_size, self.inner, self.exclusive)
         self.saved = (xc, y)
+        self._saved_y_ver = _snapshot_cumprod_version(y)
+        x_watch = self._orig_x if self._orig_x is not None else xc
+        self._saved_x_ver = _snapshot_cumprod_version(x_watch)
         return y
 
     def grad(self, g):
@@ -1324,7 +1717,15 @@ class _CumprodCuda(jt.Function):
             return None
         from jittor._core.var import device_scope_like
         xc, y = self.saved
+        _check_saved_cumprod_version(y, self._saved_y_ver, "forward output")
+        x_watch = self._orig_x if self._orig_x is not None else xc
+        _check_saved_cumprod_version(x_watch, self._saved_x_ver, "input")
         with device_scope_like(g):
+            if not jt.flags.no_grad and self._orig_x is not None and self.dim is not None:
+                return _CumprodBwdCuda(
+                    self.dim, self.outer, self.dim_size, self.inner,
+                    self.exclusive, y, self._orig_x, g
+                )(self._orig_x, g)
             return _cumprod_bwd_cuda_code(
                 xc, y, g, self.outer, self.dim_size, self.inner, self.exclusive
             )
@@ -1357,7 +1758,7 @@ def _cumprod_cuda_fast(x, dim):
             y = _stop_grad_outputs(y)
     else:
         with device_scope_like(x):
-            y = _CumprodCuda(outer, dim_size, inner, exclusive=False)(x)
+            y = _CumprodCuda(outer, dim_size, inner, exclusive=False, dim=dim, orig_x=x)(x)
     _record_pending_cumprod(y, x, dim, outer, dim_size, inner, dname, cp_needs_grad)
     return y
 
@@ -1447,7 +1848,7 @@ def _cat_exclusive_cumprod_cuda(a, b, dim):
             out = _cumprod_fwd_cuda_code(x, outer, dim_size, inner, exclusive=True)
             return _stop_grad_outputs(out)
     with device_scope_like(x):
-        return _CumprodCuda(outer, dim_size, inner, exclusive=True)(x)
+        return _CumprodCuda(outer, dim_size, inner, exclusive=True, dim=d, orig_x=x)(x)
 
 
 for _backend in _CUDA_CODE_BACKENDS:

@@ -197,3 +197,31 @@ def test_empty_optimizer_group_keeps_its_unpublished_state(device):
     assert optimizer._Optimizer__zero_grad
     assert group["grads"] == []
     np.testing.assert_array_equal(_array(other.grad), [4.])
+
+
+def test_sparse_embedding_keeps_optimizer_slot_and_rejects_mixed_accumulation(device):
+    weight = torch.nn.Parameter(torch.ones((3, 2), device=device))
+    optimizer = torch.optim.SGD([weight], lr=.125)
+    indices = torch.tensor([1, 1], dtype=torch.int64, device=device)
+
+    def backward_sparse():
+        torch.nn.functional.embedding(indices, weight, sparse=True).sum().backward()
+
+    backward_sparse()
+    sparse = weight.grad
+    backward_sparse()
+    assert sparse.is_sparse and weight.grad is sparse
+    assert optimizer.param_groups[0]["grads"][0] is sparse
+    with pytest.raises(RuntimeError, match="dense gradient into a sparse gradient"):
+        weight.square().sum().backward()
+    assert weight.grad is sparse
+    np.testing.assert_array_equal(_array(sparse.to_dense()), [[0., 0.], [4., 4.], [0., 0.]])
+
+    optimizer.zero_grad(set_to_none=True)
+    weight.square().sum().backward()
+    dense = weight.grad
+    with pytest.raises(RuntimeError, match="sparse gradient into a dense gradient"):
+        backward_sparse()
+    assert weight.grad is dense
+    assert optimizer.param_groups[0]["grads"][0] is dense
+    np.testing.assert_array_equal(_array(dense), np.full((3, 2), 2.))

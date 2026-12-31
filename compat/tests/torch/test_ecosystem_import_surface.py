@@ -258,7 +258,7 @@ def test_aten_overload_queries_do_not_dispatch_or_register_probed_names():
 
 def test_custom_op_direct_and_dispatch_calls_share_setup_context():
     @torch.library.custom_op("context_check::scale", mutates_args=())
-    def scale(x, factor):
+    def scale(x: torch.Tensor, factor: float) -> torch.Tensor:
         return x.detach() * factor
 
     def setup(ctx, inputs, output):

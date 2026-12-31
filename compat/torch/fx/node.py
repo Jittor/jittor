@@ -365,15 +365,21 @@ class Node(object):
             target_str = getattr(target, "__name__", repr(target))
         else:
             target_str = target
-        if self.op in ("placeholder", "output"):
+        if self.op == "placeholder":
+            label = "placeholder[target=%s]" % target_str
+            line = "%%%s : [num_users=%d] = %s" % (
+                self.name, len(self.users), label)
+            if self.args:
+                line += "(default=%s)" % _format_arg(self.args[0])
+            if placeholder_names is not None:
+                placeholder_names.append(self.name)
+            return line
+        if self.op == "output":
             label = self.op
         else:
             label = "%s[target=%s]" % (self.op, target_str)
         line = "%%%s : [num_users=%d] = %s" % (
             self.name, len(self.users), label)
-        if self.op != "placeholder":
-            line += "(args = %s, kwargs = %s)" % (
-                _format_arg(self.args), _format_arg(self.kwargs))
-        if placeholder_names is not None and self.op == "placeholder":
-            placeholder_names.append(self.name)
+        line += "(args = %s, kwargs = %s)" % (
+            _format_arg(self.args), _format_arg(self.kwargs))
         return line

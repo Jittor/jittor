@@ -53,8 +53,9 @@ class BatchNorm(Module):
         self.momentum = momentum
         self.affine = affine
         self.track_running_stats = track_running_stats
-        self.weight = _constant_parameter((num_features,), "float32", 1.0) if affine else 1.0
-        self.bias = _constant_parameter((num_features,), "float32", 0.0) if affine else 0.0
+        init_dtype = _jittor_dtype_name(dtype) if dtype is not None else "float32"
+        self.weight = _constant_parameter((num_features,), init_dtype, 1.0) if affine else 1.0
+        self.bias = _constant_parameter((num_features,), init_dtype, 0.0) if affine else 0.0
         # register_buffer, not a tagged assignment. Tagging the Var
         # (`object.__setattr__(buf, "is_buffer", True)`) records the classification
         # on the OBJECT, and the object does not survive being replaced: after
@@ -65,10 +66,10 @@ class BatchNorm(Module):
         # records the NAME on the module, which no reassignment can lose. That name
         # set is exactly the mechanism this bypassed.
         self.register_buffer(
-            "running_mean", _constant_parameter((num_features,), "float32", 0.0).stop_grad()
+            "running_mean", _constant_parameter((num_features,), init_dtype, 0.0).stop_grad()
         )
         self.register_buffer(
-            "running_var", _constant_parameter((num_features,), "float32", 1.0).stop_grad()
+            "running_var", _constant_parameter((num_features,), init_dtype, 1.0).stop_grad()
         )
         # Keep num_batches_tracked non-persistent for exponential moving average
         # to preserve legacy Jittor checkpoints, but persist it when momentum is
@@ -230,11 +231,12 @@ class LayerNorm(Module):
         self.normalized_shape = tuple(normalized_shape)
         self.eps = eps
         self.elementwise_affine = elementwise_affine
+        init_dtype = _jittor_dtype_name(dtype) if dtype is not None else "float32"
         self.weight = (
-            _constant_parameter(normalized_shape, "float32", 1.0) if elementwise_affine else None
+            _constant_parameter(normalized_shape, init_dtype, 1.0) if elementwise_affine else None
         )
         self.bias = (
-            _constant_parameter(normalized_shape, "float32", 0.0)
+            _constant_parameter(normalized_shape, init_dtype, 0.0)
             if elementwise_affine and bias
             else None
         )

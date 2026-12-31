@@ -187,7 +187,7 @@ class TestInferSchema(unittest.TestCase):
             torch.library.infer_schema(bad_mutation, mutates_args=["missing"])
         with self.assertRaisesRegex(ValueError, "varargs"):
             torch.library.infer_schema(variadic, mutates_args=[])
-        with self.assertRaisesRegex(ValueError, "sequence of argument names"):
+        with self.assertRaisesRegex(ValueError, r"sequence of (?:argument names|the names of the arguments)"):
             torch.library.infer_schema(bad_mutation, mutates_args="all")
 
 

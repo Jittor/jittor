@@ -471,8 +471,11 @@ def _isinf_acl(x):
 
 def _isfinite_acl(x):
     import jittor as jt
+    from .._core.var import device_scope_like
     x = x if isinstance(x, Var) else jt.array(x)
-    if not x.dtype.is_float(): return jt.ones(x.shape, "bool")
+    if not x.dtype.is_float():
+        with device_scope_like(x, prefer_reference=True):
+            return jt.ones(x.shape, "bool")
     if not _ieee_acl():
         pos, neg = _inf_masks_acl(x)
         return jt.logical_not(jt.logical_or(pos, neg))
@@ -518,7 +521,9 @@ def _classify(x, predicate, acl_body, integral):
         imag = _classify(x.imag, predicate, acl_body, integral)
         return (real & imag) if predicate == "isfinite" else (real | imag)
     if not x.dtype.is_float():
-        return (jt.ones if integral else jt.zeros)(x.shape, "bool")
+        from .._core.var import device_scope_like
+        with device_scope_like(x, prefer_reference=True):
+            return (jt.ones if integral else jt.zeros)(x.shape, "bool")
     return select_kernel("misc.classify", x)(x, predicate, acl_body)
 
 
@@ -605,15 +610,36 @@ def _to_float(x: Var) -> Var:
 
 
 class Finfo:
-    pass
+    def __init__(self, *, bits, min_v, max_v, eps, tiny, resolution, dtype):
+        self.bits = bits
+        self.min = min_v
+        self.max = max_v
+        self.eps = eps
+        self.tiny = tiny
+        self.smallest_normal = tiny
+        self.resolution = resolution
+        self.dtype = dtype
+
+    def __repr__(self):
+        return (
+            f"finfo(resolution={self.resolution}, min={self.min}, max={self.max}, "
+            f"eps={self.eps}, tiny={self.tiny}, dtype={self.dtype})"
+        )
 
 
-bfloat16_finfo = Finfo()
+bfloat16_finfo = Finfo(
+    bits=16,
+    min_v=-3.3895313892515355e38,
+    max_v=3.3895313892515355e38,
+    eps=0.0078125,
+    tiny=1.1754943508222875e-38,
+    resolution=0.01,
+    dtype="bfloat16",
+)
 
 def finfo(dtype):
-    import jittor as jt
     if _jittor_dtype_name(dtype) == "bfloat16":
-        return jt.misc.bfloat16_finfo
+        return bfloat16_finfo
     if callable(dtype) and hasattr(dtype, "__name__"):
         dtype = dtype.__name__.split('.')[-1]
     else:

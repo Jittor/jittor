@@ -76,23 +76,11 @@ def _getattr(self, name):
 
 
 def _register_backward_hook(self, hook):
-    native_handle = _ORIG_MODULE_REGISTER_BACKWARD_HOOK(self, hook)
-    hooks = self._hooks("_backward_hooks", create=True)
-    key = next(nn.Module._hook_serial)
-    hooks[key] = hook
-
-    def remove():
-        native_handle.remove()
-        hooks.pop(key, None)
-
-    return _RemovableHandle(remove, key)
+    return _ORIG_MODULE_REGISTER_BACKWARD_HOOK(self, hook)
 
 
 def _remove_backward_hook(self):
     _ORIG_MODULE_REMOVE_BACKWARD_HOOK(self)
-    hooks = self._hooks("_backward_hooks")
-    if hooks is not None:
-        hooks.clear()
 
 
 # torch models define forward(); jittor calls execute(). Make the base
@@ -794,48 +782,16 @@ def _load_state_dict(self, state_dict, strict=True, assign=False):
             self, state_dict, strict)
         if fsdp_result is not None:
             return fsdp_result
-    if any(getattr(_checkpoint_local_loader(module), "__func__", None) is not _load_from_state_dict
-           for _, module in _walk(self)):
-        return _load_state_dict_with_overrides(self, state_dict, strict, assign)
-    state_dict, hook_missing, hook_unexpected, hook_errors = (
-        self._prepare_load_state_dict(state_dict, strict))
-    if hook_errors:
-        raise RuntimeError("Error(s) in loading state_dict:\n\t" +
-                           "\n\t".join(hook_errors))
-    missing, unexpected, mismatched = _state_dict_key_diff(self, state_dict)
-    missing = hook_missing + missing
-    unexpected = hook_unexpected + unexpected
-    # torch raises on a shape mismatch whatever `strict` says: the value
-    # cannot be copied at all.  jittor's load_parameters only LOG.e'd it.
-    if mismatched:
-        raise RuntimeError(
-            "Error(s) in loading state_dict for %s:\n\t%s"
-            % (type(self).__name__,
-               "\n\t".join(
-                   "size mismatch for %s: copying a param with shape %s "
-                   "from checkpoint, the shape in current model is %s."
-                   % (k, list(a), list(b)) for k, a, b in mismatched)))
-    if has_load_post_hooks(self):
-        load_state = {k: v for k, v in state_dict.items() if str(k) not in set(unexpected)} if unexpected else state_dict
-        _apply_loaded_parameters(self, load_state, assign)
-        incompatible = _IncompatibleKeys(missing, unexpected)
-        apply_load_post(self, incompatible)
-        return _load_incompatible_keys(self, strict, incompatible.missing_keys, incompatible.unexpected_keys, [])
-    result = _load_incompatible_keys(self, strict, missing, unexpected, [])
-    if unexpected:
-        # The native loader warns about unknown keys even for strict=False.
-        state_dict = {k: v for k, v in state_dict.items() if str(k) not in set(unexpected)}
-    _apply_loaded_parameters(self, state_dict, assign)
-    return result
+    return _load_state_dict_with_overrides(self, state_dict, strict, assign)
 
 
 def _load_incompatible_keys(module, strict, missing, unexpected, errors):
     messages = list(errors)
     if strict and unexpected:
-        keys = ", ".join('"%s"' % key for key in sorted(unexpected))
+        keys = ", ".join('"%s"' % key for key in unexpected)
         messages.insert(0, f"Unexpected key(s) in state_dict: {keys}.")
     if strict and missing:
-        keys = ", ".join('"%s"' % key for key in sorted(missing))
+        keys = ", ".join('"%s"' % key for key in missing)
         messages.insert(0, f"Missing key(s) in state_dict: {keys}.")
     if messages:
         raise RuntimeError(
@@ -844,7 +800,7 @@ def _load_incompatible_keys(module, strict, missing, unexpected, errors):
     return _IncompatibleKeys(missing, unexpected)
 
 
-def _apply_loaded_parameters(self, state_dict, assign, recurse=True):
+def _apply_loaded_parameters(self, state_dict, assign, recurse=True, *, _synced=False):
     if not recurse and not state_dict:
         return
     # preserve trainable flags: jittor assign can flip stop_grad
@@ -894,7 +850,8 @@ def _apply_loaded_parameters(self, state_dict, assign, recurse=True):
         # Pending clones/reads must observe the pre-load bytes, just as eager
         # Torch snapshots do. Synchronization orders execution without a host
         # device wait before the subsequent native buffer writes.
-        jt.sync_all()
+        if not _synced:
+            jt.sync_all()
         remaining = {}
         for key, value in load_state.items():
             target = _find_state_target(self, key)
@@ -966,40 +923,77 @@ def _apply_loaded_parameters(self, state_dict, assign, recurse=True):
         swallowed("torch/installers/nn.py _load_state_dict: restore trainable parameters", exc)
 
 
+def _direct_module_children(module):
+    children_fn = _WALK_CHILDREN.get(type(module).dfs)
+    if children_fn is not None and "dfs" not in module.__dict__:
+        return [(str(k), c) for k, c in children_fn(module) if c is not None]
+    return [(str(k), c) for k, c in module._modules.items() if c is not None]
+
+
 def _load_state_dict_with_overrides(root, state_dict, strict, assign):
+    from jittor._core.state_dict_hooks import apply_module_load_post
+
+    if not isinstance(state_dict, _collections.abc.Mapping):
+        raise TypeError(
+            f"Expected state_dict to be dict-like, got {type(state_dict)}."
+        )
+    if not assign:
+        jt.sync_all()
     metadata = getattr(state_dict, "_metadata", None)
     missing, unexpected, errors = [], [], []
-    stack = [("", _collections.OrderedDict(state_dict))]
-    for name, module in _walk(root):
-        prefix = name + "." if name else ""
-        if name:
-            while not prefix.startswith(stack[-1][0]):
-                stack.pop()
-            parent_state = stack[-1][1]
-            local_state = {key: value for key, value in parent_state.items()
-                           if key.startswith(prefix)}
-            stack.append((prefix, local_state))
-        local_metadata = {} if metadata is None else dict(metadata.get(name, {}))
-        if assign:
-            local_metadata["assign_to_params_buffers"] = True
-        # The module override can migrate its entire subtree before the next
-        # child sees its portion of the state. Each child validates its own keys.
-        _checkpoint_local_loader(module)(
-            stack[-1][1], prefix, local_metadata, True, missing, unexpected, errors)
-    if has_load_post_hooks(root):
-        incompatible = _IncompatibleKeys(missing, unexpected)
-        apply_load_post(root, incompatible)
-        missing, unexpected = incompatible.missing_keys, incompatible.unexpected_keys
-    return _load_incompatible_keys(root, strict, missing, unexpected, errors)
+    incompatible = _IncompatibleKeys(missing, unexpected)
+    root_state = _collections.OrderedDict(state_dict)
+    if metadata is not None:
+        root_state._metadata = metadata
+    ancestors = set()
+
+    def load(module, local_state, prefix=""):
+        mid = id(module)
+        if mid in ancestors:
+            return
+        ancestors.add(mid)
+        try:
+            meta_key = prefix[:-1]
+            local_metadata = {} if metadata is None else dict(metadata.get(meta_key, {}))
+            if assign:
+                local_metadata["assign_to_params_buffers"] = True
+            local_metadata["_jt_load_synced"] = True
+            _checkpoint_local_loader(module)(
+                local_state,
+                prefix,
+                local_metadata,
+                True,
+                incompatible.missing_keys,
+                incompatible.unexpected_keys,
+                errors,
+            )
+            for name, child in _direct_module_children(module):
+                child_prefix = prefix + name + "."
+                child_state = _collections.OrderedDict(
+                    (k, v) for k, v in local_state.items() if str(k).startswith(child_prefix)
+                )
+                load(child, child_state, child_prefix)
+            apply_module_load_post(module, incompatible)
+        finally:
+            ancestors.remove(mid)
+
+    load(root, root_state)
+    return _load_incompatible_keys(
+        root, strict, incompatible.missing_keys, incompatible.unexpected_keys, errors
+    )
 
 
 def _load_from_state_dict(self, state, prefix="", local_metadata=None, strict=True,
                           missing_keys=None, unexpected_keys=None, error_msgs=None):
     if missing_keys is None:
         return _ORIG_MODULE_LOAD_FROM_STATE_DICT(self, state, prefix)
-    metadata = local_metadata if local_metadata is not None else {}
+    from ...wrapper_subclass import is_wrapper_subclass
+
+    metadata = dict(local_metadata) if local_metadata is not None else {}
+    synced = bool(metadata.pop("_jt_load_synced", False))
     apply_load_pre(self, state, prefix, metadata, strict, missing_keys, unexpected_keys, error_msgs)
     own_state = dict(self._named_vars("state", recurse=False, remove_duplicate=False))
+    local_modules = dict(_direct_module_children(self))
     local_values = {}
     for name, target in own_state.items():
         key = prefix + name
@@ -1007,25 +1001,35 @@ def _load_from_state_dict(self, state, prefix="", local_metadata=None, strict=Tr
             if strict and name != "num_batches_tracked":
                 missing_keys.append(key)
             continue
-        value = _state_source_to_var(state[key])
-        if value.shape != target.shape:
+        raw_val = state[key]
+        if is_lazy(raw_val) and is_lazy(target):
+            continue
+        value = raw_val if is_wrapper_subclass(raw_val) else _state_source_to_var(raw_val)
+        val_shape = getattr(value, "shape", None)
+        if val_shape is not None and tuple(int(d) for d in val_shape) != tuple(int(d) for d in target.shape):
             error_msgs.append(
-                f"size mismatch for {key}: copying a param with shape {list(value.shape)} "
+                f"size mismatch for {key}: copying a param with shape {list(val_shape)} "
                 f"from checkpoint, the shape in current model is {list(target.shape)}.")
         else:
             local_values[name] = value
     if strict:
         for key in state:
-            if not key.startswith(prefix):
+            skey = str(key)
+            if not skey.startswith(prefix):
                 continue
-            name, dot, _ = key[len(prefix):].partition(".")
+            name, dot, _ = skey[len(prefix):].partition(".")
             if dot:
-                if not isinstance(_find_state_target(self, name), nn.Module):
-                    unexpected_keys.append(key)
+                if name not in local_modules and not isinstance(_find_state_target(self, name), nn.Module):
+                    unexpected_keys.append(skey)
             elif name not in own_state:
-                unexpected_keys.append(key)
+                unexpected_keys.append(skey)
     _apply_loaded_parameters(
-        self, local_values, metadata.get("assign_to_params_buffers", False), recurse=False)
+        self,
+        local_values,
+        metadata.get("assign_to_params_buffers", False),
+        recurse=False,
+        _synced=synced,
+    )
 
 
 # torch's Module.parameters() returns an *iterator*; peft does
