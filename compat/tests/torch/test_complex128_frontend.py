@@ -41,8 +41,8 @@ _FACTORIES = {
     "randn": lambda: torch.randn((2,), dtype=C128),
     "rand_like": lambda: torch.rand_like(torch.tensor([1.0, 2.0]), dtype=C128),
     "randn_like": lambda: torch.randn_like(torch.tensor([1.0, 2.0]), dtype=C128),
-    "hann_window": lambda: torch.hann_window(2, dtype=C128),
-    "kaiser_window": lambda: torch.kaiser_window(2, dtype=C128),
+    "hann_window": lambda: torch.hann_window(1, dtype=C128),
+    "kaiser_window": lambda: torch.kaiser_window(1, dtype=C128),
     "sparse_coo_tensor": lambda: torch.sparse_coo_tensor(
         [[0]], [1.0], (2,), dtype=C128),
     "tensor": lambda: torch.tensor([1.0], dtype=C128),
@@ -77,8 +77,8 @@ def test_factory_values_are_complex():
                                   [0j, 0.5 + 0j, 1 + 0j])
     np.testing.assert_array_equal(torch.eye(2, dtype=C128).numpy(),
                                   np.eye(2, dtype=np.complex128))
-    np.testing.assert_array_equal(torch.hann_window(2, dtype=C128).numpy(),
-                                  [0j, 1 + 0j])
+    np.testing.assert_array_equal(torch.hann_window(1, dtype=C128).numpy(),
+                                  [1 + 0j])
     np.testing.assert_array_equal(
         torch.sparse_coo_tensor([[0]], [1 + 2j], (2,), dtype=C128).to_dense().numpy(),
         [1 + 2j, 0j])

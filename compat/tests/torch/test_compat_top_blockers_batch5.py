@@ -211,12 +211,13 @@ def test_batch5b_nn_functional_and_conv_parity(device):
     assert np.allclose(y.detach().cpu().numpy(), [7.0, 6.0], atol=1e-5)
     assert np.allclose(dy.detach().cpu().numpy(), [3.0, 1.0], atol=1e-5)
     gy, gdy, aux = torch.func.jvp(
-        lambda a, b: ((a * b).sum(), "aux"),
+        lambda a, b: ((a * b).sum(), a + b),
         (torch.tensor([1.0, 2.0], device=device), torch.tensor([3.0, 4.0], device=device)),
         (torch.tensor([0.5, 1.0], device=device), torch.tensor([2.0, -0.5], device=device)),
         has_aux=True,
     )
-    assert aux == "aux" and abs(float(gy.item()) - 11.0) < 1e-5 and abs(float(gdy.item()) - 6.5) < 1e-5
+    assert aux.tolist() == [4.0, 6.0]
+    assert abs(float(gy.item()) - 11.0) < 1e-5 and abs(float(gdy.item()) - 6.5) < 1e-5
 
 
 def test_batch5bc_surface_data_dist_optim_dynamo_and_jit():

@@ -138,25 +138,22 @@ def test_stft_invalid_sizes_raise(kwargs):
 
 
 @pytest.mark.parametrize("use_cuda", _DEVICES)
-def test_stft_other_float_dtypes_transform_in_float32(use_cuda):
-    # The NumPy implementation this replaced accepted float64 and returned
-    # complex64; so does the native one, for half precision as well.
+def test_stft_double_preserves_precision(use_cuda):
     samples = np.linspace(-0.7, 1.1, 32)
     window = np.hanning(8)
     expected = _reference(samples, window, 8, 4)
     with jt.runtime.scope(use_cuda=use_cuda):
-        for dtype, tolerance in ((torch.float64, 2e-5), (torch.float16, 2e-2)):
-            result = torch.stft(
-                torch.tensor(samples, dtype=dtype), 8, hop_length=4,
-                window=torch.tensor(window, dtype=dtype), center=False,
-                return_complex=True)
-            assert str(result.dtype) == "torch.complex64"
-            np.testing.assert_allclose(result.numpy(), expected, rtol=tolerance, atol=tolerance)
+        result = torch.stft(
+            torch.tensor(samples, dtype=torch.float64), 8, hop_length=4,
+            window=torch.tensor(window, dtype=torch.float64), center=False,
+            return_complex=True)
+        assert result.dtype == torch.complex128
+        np.testing.assert_allclose(result.numpy(), expected, rtol=1e-12, atol=1e-12)
 
 
 def test_stft_unsupported_dtype_and_window_contracts_are_explicit():
     with jt.runtime.scope(use_cuda=0):
-        with pytest.raises(NotImplementedError, match="real floating"):
+        with pytest.raises(RuntimeError, match="floating point or complex"):
             torch.stft(torch.ones(16, dtype=torch.int32), 8, return_complex=True)
         with pytest.raises(RuntimeError, match="window"):
             torch.stft(torch.ones(16), 8, window=torch.ones(7), return_complex=True)
@@ -187,7 +184,8 @@ def test_istft_roundtrip_on_cpu_and_cuda(center, normalized, onesided, use_cuda)
     with jt.runtime.scope(use_cuda=use_cuda):
         t = torch.arange(257, dtype=torch.float32)
         samples = torch.stack(((0.1 * t).sin(), (0.3 * t).cos()))
-        window = torch.hann_window(32)
+        # Without center padding a Hann window leaves sample zero uncovered.
+        window = torch.hann_window(32) if center else torch.ones(32)
         spec = torch.stft(
             samples, 32, hop_length=8, win_length=32, window=window,
             center=center, normalized=normalized, onesided=onesided,
@@ -198,23 +196,14 @@ def test_istft_roundtrip_on_cpu_and_cuda(center, normalized, onesided, use_cuda)
             center=center, normalized=normalized, onesided=onesided,
             length=257 if center else None,
         )
-        if center:
-            assert tuple(restored.shape) == (2, 257)
-            np.testing.assert_allclose(
-                restored.detach().cpu().numpy(),
-                samples.detach().cpu().numpy(),
-                rtol=2e-5,
-                atol=3e-5,
-            )
-        else:
-            # With center=False, interior region away from edge taper matches exactly
-            interior = slice(32, restored.shape[-1] - 32)
-            np.testing.assert_allclose(
-                restored[:, interior].detach().cpu().numpy(),
-                samples[:, interior].detach().cpu().numpy(),
-                rtol=2e-5,
-                atol=3e-5,
-            )
+        size = 257 if center else 256
+        assert tuple(restored.shape) == (2, size)
+        np.testing.assert_allclose(
+            restored.detach().cpu().numpy(),
+            samples[:, :size].detach().cpu().numpy(),
+            rtol=2e-5,
+            atol=3e-5,
+        )
 
 
 @pytest.mark.parametrize("use_cuda", _DEVICES)
@@ -225,7 +214,7 @@ def test_istft_real_imag_and_unbatched_no_host_copy(use_cuda):
         window = torch.hann_window(32)
         spec_ri = torch.stft(samples, 32, hop_length=8, window=window, return_complex=False)
         with patch.object(torch.Tensor, "numpy", side_effect=AssertionError("host read")):
-            restored = torch.istft(spec_ri, 32, hop_length=8, window=window, length=128)
+            restored = torch.istft(torch.view_as_complex(spec_ri), 32, hop_length=8, window=window, length=128)
             restored.sync()
         assert tuple(restored.shape) == (128,)
         np.testing.assert_allclose(

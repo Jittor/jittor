@@ -98,16 +98,16 @@ def test_batch3a_special_linalg_cov_spmm(device):
     ec = torch.special.erfc(xt)
     ln = torch.special.log_ndtr(xt)
     ref_erfc = np.array([math.erfc(v) for v in xs])
-    assert np.allclose(ec.cpu().numpy(), ref_erfc, rtol=1e-12, atol=1e-14)
+    assert np.allclose(ec.detach().cpu().numpy(), ref_erfc, rtol=1e-12, atol=1e-14)
     # Check erfcx identity against exp(x^2) * erfc(x) on moderate points and asymptotic on tail
     for idx_i in (2, 3, 4, 5):
         v = xs[idx_i]
         expected = math.exp(v * v) * math.erfc(v)
-        assert abs(ex.cpu().numpy()[idx_i] - expected) / abs(expected) < 1e-12
-    assert abs(ex.cpu().numpy()[-1] - (1.0 / (math.sqrt(math.pi) * 12.0))) < 1e-3
+        assert abs(ex.detach().cpu().numpy()[idx_i] - expected) / abs(expected) < 1e-12
+    assert abs(ex.detach().cpu().numpy()[-1] - (1.0 / (math.sqrt(math.pi) * 12.0))) < 1e-3
     # Check log_ndtr on positive/moderate and deep negative tail (-30)
-    assert abs(ln.cpu().numpy()[3] - math.log(0.5)) < 1e-14
-    assert np.isfinite(ln.cpu().numpy()[0]) and ln.cpu().numpy()[0] < -450.0
+    assert abs(ln.detach().cpu().numpy()[3] - math.log(0.5)) < 1e-14
+    assert np.isfinite(ln.detach().cpu().numpy()[0]) and ln.detach().cpu().numpy()[0] < -450.0
     ln.sum().backward()
     assert np.all(np.isfinite(xt.grad.cpu().numpy()))
 

@@ -164,7 +164,7 @@ class TestRFFT(Base):
         m2_np = (rng.randn(4, 2) + 1j * rng.randn(4, 2)).astype("complex64")
 
         def materialize(value):
-            np.array(value.numpy(), copy=True)
+            np.array(value.detach().numpy(), copy=True)
 
         def body(dev):
             def a():
@@ -195,13 +195,13 @@ class TestRFFT(Base):
             for value in forward:
                 materialize(value)
 
-            gx, gy = a(), b()
+            gx, gy = a().requires_grad_(), b()
             materialize(torch.grad(((gx * gy).abs()).sum(), gx))
-            gx = a()
+            gx = a().requires_grad_()
             materialize(torch.grad(torch.exp(gx).abs().sum(), gx))
-            gx, gy = torch.tensor(m1_np), torch.tensor(m2_np)
+            gx, gy = torch.tensor(m1_np, requires_grad=True), torch.tensor(m2_np)
             materialize(torch.grad(torch.matmul(gx, gy).abs().sum(), gx))
-            gx = a()
+            gx = a().requires_grad_()
             bridge = torch.nn.view_as_complex(torch.nn.view_as_real(gx))
             materialize(torch.grad(bridge.abs().sum(), gx))
 

@@ -1890,22 +1890,17 @@ def install_parity(ctx):
     g.linalg = linalg
 
     special = registry.ensure("torch.special")
-    for name in ("erf", "erfc", "erfinv", "exp", "expm1", "log1p", "sinc"):
-        value = getattr(g, name, None)
-        if value is not None:
-            setattr(special, name, value)
-    special.expit = getattr(g, "sigmoid")
-    special.entr = _special_entr
-    from .elementwise import erfc as _special_erfc, erfcx as _special_erfcx, i0, log_ndtr as _special_log_ndtr, logit, ndtri as _special_ndtri
-    special.logit = logit
-    special.i0 = i0
-    special.erfc = _special_erfc
-    special.erfcx = _special_erfcx
-    special.log_ndtr = _special_log_ndtr
-    special.ndtri = _special_ndtri
+    from . import elementwise
+    for name in ("erf", "erfinv", "expm1", "log1p", "sinc"):
+        setattr(special, name, _special_unary(name, getattr(g, name)))
+    for name in ("erfc", "erfcx", "i0", "log_ndtr", "ndtri"):
+        setattr(special, name, _special_unary(name, getattr(elementwise, name)))
+    special.expit = _special_unary("expit", g.sigmoid)
+    special.entr = _special_unary("entr", _special_entr)
+    special.logit = _special_unary("logit", elementwise.logit)
     special.logsumexp = _special_logsumexp
-    _bind_missing(g, "logit", logit)
-    _bind_missing(g, "erfc", _special_erfc)
+    _bind_missing(g, "logit", elementwise.logit)
+    _bind_missing(g, "erfc", elementwise.erfc)
     g.special = special
 
     from .quasirandom import SobolEngine
@@ -1970,17 +1965,78 @@ def install_parity(ctx):
         functional_mod.F = g.nn.functional
     g.functional = functional_mod
 
-def _special_entr(input):
-    """torch.special.entr: -x*log(x) for x > 0, 0 at 0, -inf for x < 0 (NaN stays NaN)."""
-    import jittor as jt
-    x = input
-    dname = str(x.dtype).replace("torch.", "")
-    if dname in ("bool", "uint8", "int8", "int16", "int32", "int64"):
-        from ...context import get_install_context
-        default_dtype = get_install_context(jt).target_namespace.get_default_dtype()
-        x = x.cast(str(default_dtype).replace("torch.", ""))
-    elif dname not in ("float16", "bfloat16", "float32", "float64"):
-        raise NotImplementedError(f'"entr" not implemented for {x.dtype!r}')
+
+def _special_result(name, input, result, out):
+    from ..core import _write_tensor_out
+
+    # Native constants in composite kernels can carry a gradient edge.
+    if not input.requires_grad and result.requires_grad:
+        result = result.detach()
+    if out is None:
+        return result
+    old = tuple(out.shape) if isinstance(out, jt.Var) and out.numel() else None
+    _write_tensor_out(out, result, "special_" + name, inputs=(input,))
+    if old is not None and old != tuple(result.shape):
+        import warnings
+        warnings.warn(
+            f"An output with one or more elements was resized since it had shape {list(old)}, "
+            f"which does not match the required output shape {list(result.shape)}.",
+            UserWarning, stacklevel=4)
+    return out
+
+
+def _special_unary(name, operation):
+    """Apply torch.special's contracts without changing the top-level alias."""
+    from jittor._core.dtypes import dtype_name
+    from ...dtype_metadata import _torch_scalar_type_name
+    from ..core import get_default_dtype
+
+    def apply(input, out, *args):
+        if not isinstance(input, jt.Var):
+            raise TypeError(
+                f"special_{name}(): argument 'input' (position 1) must be Tensor, "
+                f"not {type(input).__name__}"
+            )
+        dtype = dtype_name(input.dtype)
+        if dtype.startswith(("int", "uint")) or dtype == "bool":
+            dtype = dtype_name(get_default_dtype())
+        half = dtype in ("float16", "bfloat16")
+        if ((dtype.startswith("complex") and name not in ("expit", "expm1", "log1p", "sinc"))
+                or (half and name in ("erfcx", "log_ndtr", "ndtri"))):
+            backend = input.device.type
+            vml = "_vml" if backend == "cpu" and name in ("erf", "erfinv", "erfc", "i0") else ""
+            raise NotImplementedError(
+                f'"{name}{vml}_{backend}" not implemented for ' + repr(_torch_scalar_type_name(dtype))
+            )
+        compute = "float32" if half else dtype
+        x = input if dtype_name(input.dtype) == compute else input.cast(compute)
+        if dtype.startswith("complex") and name == "expit":
+            result = 1 / (1 + jt.exp(-x))
+        elif dtype.startswith("complex") and name == "expm1":
+            # exp(a) cos(b) - 1 without cancellation for small a and b.
+            a, b = x.real, x.imag
+            real = operation(a) * jt.cos(b) - 2 * jt.sin(b * 0.5).square()
+            imag = jt.exp(a) * jt.sin(b)
+            result = jt.nn.view_as_complex(jt.stack([real, imag], dim=-1))
+        else:
+            result = operation(x, *args)
+        if dtype_name(result.dtype) != dtype:
+            result = result.cast(dtype)
+        return _special_result(name, input, result, out)
+
+    if name == "logit":
+        def special(input, eps=None, *, out=None):
+            return apply(input, out, eps)
+    else:
+        def special(input, *, out=None):
+            return apply(input, out)
+
+    special.__name__ = "special_" + name
+    return special
+
+
+def _special_entr(x):
+    """-x*log(x) for x > 0, 0 at 0, -inf for x < 0 (NaN stays NaN)."""
     safe = jt.where(x > 0, x, jt.ones_like(x))
     value = -x * jt.log(safe)
     value = jt.where(x == 0, jt.zeros_like(x), value)
@@ -1993,11 +2049,7 @@ def _special_logsumexp(input, dim, keepdim=False, *, out=None):
     from ...context import get_install_context
     target = get_install_context(jt).target_namespace
     result = target.logsumexp(input, dim=dim, keepdim=keepdim)
-    if out is not None:
-        if tuple(out.shape) != tuple(result.shape):
-            out.resize_(result.shape)
-        return out.copy_(result)
-    return result
+    return _special_result("logsumexp", input, result, out)
 
 
 def _compat_searchsorted(sorted_sequence=None, values=None, *, out_int32=False,
