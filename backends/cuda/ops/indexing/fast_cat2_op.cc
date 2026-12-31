@@ -9,6 +9,7 @@
 #include "core/var.h"
 #include "core/var_slices.h"
 #include "ops/op_register.h"
+#include "ops/backend_dispatch.h"
 #include "runtime/cuda_fast_ops.h"
 #include "runtime/device.h"
 #include "runtime/profiler/profiler.h"
@@ -17,6 +18,21 @@
 namespace jittor {
 
 JT_DEFINE_NODE_POOL(FastCat2Op)
+
+static bool query_fast_cat2_neg_a_dim(const Op* op, int dim) {
+    static const OpId fast_cat2_id = get_op_id("fast_cat2");
+    if (!op || !op->is_op(fast_cat2_id)) return false;
+    const auto* fc = static_cast<const FastCat2Op*>(op);
+    if (!fc->neg_a || fc->fill_side != 0 || !fc->a || !fc->b) return false;
+    const int nd = static_cast<int>(fc->a->shape.size());
+    const int norm_dim = fc->dim < 0 ? fc->dim + nd : fc->dim;
+    return norm_dim == dim;
+}
+
+static const bool k_reg_fast_cat2_neg_a_dim_query = []() {
+    register_fast_cat2_neg_a_dim_query(&query_fast_cat2_neg_a_dim);
+    return true;
+}();
 
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 

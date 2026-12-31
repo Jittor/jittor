@@ -335,7 +335,10 @@ def _get_parent_snap_list(parent, allow_sync, *, materialized=False):
         return snap[2]
     if not allow_sync or not parent._storage_is_contiguous():
         return None
-    arr = parent.numpy().reshape(-1).tolist()
+    # A scalar or list snapshot is a private copy. The public Tensor.numpy()
+    # export boundary rejects accelerator storage even for integer tensors.
+    array = jt.Var.numpy(parent) if isinstance(parent, jt.Var) else parent.numpy()
+    arr = array.reshape(-1).tolist()
     ver = guard()
     if cur_ver == ver and cur_ptr == parent.var_ptr:
         parent._jt_host_snap_list = (cur_ptr, ver, arr)

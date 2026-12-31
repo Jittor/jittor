@@ -19,7 +19,9 @@ from jittor.nn.functional.attention import (
 )
 from ....diagnostics import EXPECTED, swallowed, sdpa_flash_stats, _sdpa_service
 from ..cuda.api import (
+    _DEFAULT_SDP_PRIORITY_ORDER,
     _SDP_BACKEND_FLAGS,
+    _SDP_PRIORITY_ORDER,
     _api_cuda_backend_flash_sdp_enabled as _DEF_FLASH_SDP,
     _api_cuda_backend_mem_efficient_sdp_enabled as _DEF_MEM_EFF_SDP,
     _api_cuda_backend_math_sdp_enabled as _DEF_MATH_SDP,
@@ -465,6 +467,8 @@ def _try_flash_scaled_dot_product_attention(query, key, value, attn_mask,
 # dynamically-gated providers run once through native SDPA.
 _ROUTES = {}
 _ROUTES_LOCK = _threading.Lock()
+_FAST_LAST_SDPA = None
+_FAST_BF16_MMA_REF = [False, None, None]  # [loaded, _bf16_mma_fa2_cuda, flash_attention_cuda module]
 
 
 def _remember_route(route_key, entry):
@@ -489,9 +493,11 @@ def _demote_direct_route(route_key, route, training):
     if training and det_fn is not None and det_fn():
         return
     miss, cast, _ = route
+    global _FAST_LAST_SDPA
     with _ROUTES_LOCK:
         if _ROUTES.get(route_key) is route:
             _ROUTES[route_key] = (miss, cast, None)
+        _FAST_LAST_SDPA = None
 # Native _repeated_heads can unwrap pending clones and contiguous views.
 _POSSIBLE_REPEAT = ("reshape", "clone", "contiguous")
 _STABLE_MISSES = frozenset((
@@ -739,8 +745,10 @@ def _get_cuda_backends():
     ctx = get_install_context(jt)
     if _cuda_backends_cache[0] is ctx:
         return _cuda_backends_cache[1]
+    global _FAST_LAST_SDPA
     with _ROUTES_LOCK:
         _ROUTES.clear()
+        _FAST_LAST_SDPA = None
     cuda = ctx.target_namespace.backends.cuda
     _cuda_backends_cache = (ctx, cuda)
     return cuda
@@ -751,6 +759,43 @@ def _requested_attention(query, key, value, mask, dropout, causal, scale, gqa, p
     """Honor explicit backend policies before consulting cached automatic routes."""
     flash, efficient, math, cudnn = policy
     sf = 1./_math.sqrt(int(q_shape[-1])) if scale is None else scale
+    if _SDP_PRIORITY_ORDER != _DEFAULT_SDP_PRIORITY_ORDER:
+        eff_mask = mask
+        eff_causal = causal
+        if causal_alignment == "bottom_right" and causal and mask is None \
+                and int(q_shape[-2]) > 0 and int(q_shape[-2]) != int(key.shape[-2]):
+            eff_mask = _bottom_right_causal_mask(query, q_shape[-2], key.shape[-2])
+            eff_causal = False
+        for backend_id in _SDP_PRIORITY_ORDER:
+            if backend_id == 1 and flash:
+                prev_miss = getattr(_ROUTE_TLS, "miss", None)
+                try:
+                    output = _try_flash_scaled_dot_product_attention(
+                        query, key, value, mask, dropout, causal, sf, enable_gqa=gqa,
+                        allow_math_fallback=False, causal_alignment=causal_alignment)
+                finally:
+                    _ROUTE_TLS.miss = prev_miss
+                if output is not None:
+                    return output
+            elif backend_id == 2 and efficient:
+                output = _dispatch_module.try_dispatch(
+                    'nn.memory_efficient_attention', query, key, value,
+                    attn_mask=eff_mask, dropout_p=dropout, is_causal=eff_causal,
+                    scale=scale, enable_gqa=gqa, **precision)
+                if output is not None:
+                    return output
+            elif backend_id == 3 and cudnn:
+                output = _dispatch_module.try_dispatch(
+                    'nn.cudnn_attention', query, key, value,
+                    attn_mask=eff_mask, dropout_p=dropout, is_causal=eff_causal,
+                    scale=scale, enable_gqa=gqa, **precision)
+                if output is not None:
+                    return output
+            elif backend_id == 0 and math:
+                return _native_attention_dispatch(
+                    query, key, value, eff_mask, dropout, eff_causal, scale, gqa,
+                    use_fused=False, **precision)
+        raise RuntimeError('No available kernel for the requested SDPA backends')
     if flash:
         prev_miss = getattr(_ROUTE_TLS, "miss", None)
         try:
@@ -823,7 +868,7 @@ def _scaled_dot_product_attention_body(query, key, value, attn_mask,
     efficient = cuda.mem_efficient_sdp_enabled()
     math = cuda.math_sdp_enabled()
     cudnn = cuda.cudnn_sdp_enabled()
-    default_policy = flash_enabled and efficient and math and cudnn
+    default_policy = flash_enabled and efficient and math and cudnn and (_SDP_PRIORITY_ORDER == _DEFAULT_SDP_PRIORITY_ORDER)
     q_shape = query.shape
     k_shape = None
     if (causal_alignment == "top_left" and len(q_shape) == 4
@@ -1056,7 +1101,8 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                         and _SDP_BACKEND_FLAGS["flash"]
                         and _SDP_BACKEND_FLAGS["mem_efficient"]
                         and _SDP_BACKEND_FLAGS["math"]
-                        and _SDP_BACKEND_FLAGS["cudnn"]):
+                        and _SDP_BACKEND_FLAGS["cudnn"]
+                        and _SDP_PRIORITY_ORDER == _DEFAULT_SDP_PRIORITY_ORDER):
                     _Var = jt.Var
                     if (isinstance(query, _Var) and isinstance(key, _Var) and isinstance(value, _Var)
                             and len(query.shape) == 4 and len(key.shape) == 4 and len(value.shape) == 4
@@ -1068,6 +1114,7 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                             if acl_out is not None:
                                 _sdpa_flash_hit("acl_flash_attention_score_v1")
                                 return acl_out
+    global _FAST_LAST_SDPA
     if (not kw and attn_mask is None and not dropout_p
             and _IS_PURE_CUDA_BUILD and not ac_st.order):
         flags = jt.flags
@@ -1085,9 +1132,55 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                         and _SDP_BACKEND_FLAGS["mem_efficient"]
                         and _SDP_BACKEND_FLAGS["math"]
                         and _SDP_BACKEND_FLAGS["cudnn"]
+                        and _SDP_PRIORITY_ORDER == _DEFAULT_SDP_PRIORITY_ORDER
                         and _dispatch_module.dispatch_context is _NATIVE_DISPATCH_CONTEXT
                         and _REGISTRY_HOOKS.dispatch_context is _NATIVE_DISPATCH_CONTEXT):
                     q_shape = query.shape
+                    # 1-slot hot hit for repeated no-grad non-decode CUDA fused attention
+                    # (avoids rebuilding the 21-tuple route key and re-checking supports()).
+                    fast_last = _FAST_LAST_SDPA
+                    if (fast_last is not None and _ROUTES and flags.no_grad and not enable_gqa
+                            and (scale is None or type(scale) in (int, float))
+                            and _env_state["watching"]
+                            and _backend_hooks is _REGISTRY_HOOKS
+                            and _architecture is _DEF_ARCHITECTURE
+                            and query.is_finished and key.is_finished and value.is_finished
+                            and not _sdpa_capture_active(flags)):
+                        (e_route_key, e_route, e_qshape, e_kshape, e_vshape, e_qdt_raw,
+                         e_causal, e_scale, e_fdev, e_qdev, e_kdev, e_vdev, e_gen, e_epoch,
+                         e_token, e_archs, e_math, e_miss, e_direct, e_fa_mod,
+                         e_seq_major, e_prec) = fast_last
+                        if (_ROUTES.get(e_route_key) is e_route
+                                and bool(is_causal) == e_causal and scale == e_scale
+                                and _dispatch_module.generation == e_gen
+                                and _env_state["epoch"] == e_epoch
+                                and flags.device_id == e_fdev
+                                and flags.cuda_kernel_math == e_math
+                                and query.device_id == e_qdev
+                                and key.device_id == e_kdev
+                                and value.device_id == e_vdev
+                                and (query.dtype is e_qdt_raw or query.dtype == e_qdt_raw)
+                                and (key.dtype is e_qdt_raw or key.dtype == e_qdt_raw)
+                                and (value.dtype is e_qdt_raw or value.dtype == e_qdt_raw)
+                                and len(q_shape) == 4
+                                and q_shape[0] == e_qshape[0] and q_shape[1] == e_qshape[1]
+                                and q_shape[2] == e_qshape[2] and q_shape[3] == e_qshape[3]
+                                and key.shape == e_kshape and value.shape == e_vshape
+                                and tuple(getattr(flags, "cuda_archs", None) or ()) == e_archs
+                                and jt.core.dispatch_context(())[0] == "cuda"
+                                and _flash_loader().backend_cache_token() == e_token):
+                            _record_flash_miss(e_miss)
+                            out = None
+                            if e_fa_mod is not None:
+                                live_sdpa = getattr(e_fa_mod, "_BACKEND_SDPA", None)
+                                if live_sdpa is not None:
+                                    out = live_sdpa(query, key, value, e_causal, e_seq_major, scale)
+                            if out is None:
+                                out = e_direct(query, key, value, attn_mask=None, dropout_p=0.0,
+                                               is_causal=is_causal, scale=scale, **e_prec)
+                            if out is not None:
+                                return out
+                            _FAST_LAST_SDPA = None
                     if len(q_shape) == 4:
                         q_len = q_shape[2]
                         k_shape = key.shape
@@ -1146,12 +1239,15 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                                     hook = _cuda_attention_hook(gen, "cuda")
                                     sig = (q_shape_t, k_shape_t, v_shape_t, q_dt, k_dt, v_dt)
                                     _capturing = _sdpa_capture_active(flags)
+                                    env_epoch = _env_state["epoch"]
+                                    cur_fdev = flags.device_id
+                                    cur_math = flags.cuda_kernel_math
                                     route_key = (
                                         sig, None, bool(is_causal), scale, bool(enable_gqa),
-                                        "cuda", archs, flags.device_id,
+                                        "cuda", archs, cur_fdev,
                                         1, query.device_id, 1, key.device_id, 1, value.device_id,
                                         no_grad, training, _capturing,
-                                        id(hook), gen, _env_state["epoch"], token,
+                                        id(hook), gen, env_epoch, token,
                                     )
                                     route = _ROUTES.get(route_key)
                                     if route is not None:
@@ -1195,6 +1291,64 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                                                                  is_causal=is_causal, scale=pscale,
                                                                  **({} if enable_gqa else precision_options))
                                                 if out is not None:
+                                                    if (no_grad and not training and not enable_gqa
+                                                            and not _capturing and not cast
+                                                            and q_dt == k_dt == v_dt
+                                                            and query.is_finished and key.is_finished and value.is_finished):
+                                                        if not _FAST_BF16_MMA_REF[0]:
+                                                            _FAST_BF16_MMA_REF[0] = True
+                                                            _cnn = getattr(
+                                                                getattr(getattr(getattr(jt, "backends", None), "cuda", None),
+                                                                        "kernels", None),
+                                                                "nn", None)
+                                                            _fa_c = getattr(_cnn, "flash_attention_cuda", None)
+                                                            if _fa_c is not None:
+                                                                _FAST_BF16_MMA_REF[1] = getattr(_fa_c, "_bf16_mma_fa2_cuda", None)
+                                                                _FAST_BF16_MMA_REF[2] = _fa_c
+                                                        e_fa_mod = None
+                                                        e_seq_major = (q_shape_t[1] > 1 and q_shape_t[2] > 1)
+                                                        if (direct is _FAST_BF16_MMA_REF[1]
+                                                                and _FAST_BF16_MMA_REF[2] is not None
+                                                                and q_dt == "bfloat16"
+                                                                and q_shape_t[3] in (64, 128)
+                                                                and k_shape_t[1] == v_shape_t[1]
+                                                                and k_shape_t[2] == v_shape_t[2]
+                                                                and k_shape_t[3] == q_shape_t[3]
+                                                                and v_shape_t[3] == q_shape_t[3]):
+                                                            b0, h0, lq0, d0 = q_shape_t
+                                                            lk0 = k_shape_t[2]
+                                                            if d0 == 128:
+                                                                q_blocks_128 = (lq0 + 31) // 32
+                                                                if not (b0 * h0 * q_blocks_128 < 96 and lk0 >= 256):
+                                                                    e_fa_mod = _FAST_BF16_MMA_REF[2]
+                                                            elif d0 == 64:
+                                                                q_blocks_64 = (lq0 + 63) // 64
+                                                                tot64 = b0 * h0 * q_blocks_64
+                                                                nt64 = (lk0 + 63) // 64
+                                                                split64 = (not is_causal and lk0 >= 512 and (
+                                                                    (tot64 <= 192 and nt64 >= 6)
+                                                                    or (tot64 <= 512 and (tot64 % 128) != 0
+                                                                        and (tot64 % 128) <= 64 and nt64 >= 4)))
+                                                                if not split64:
+                                                                    e_fa_mod = _FAST_BF16_MMA_REF[2]
+                                                        if (_dispatch_module.generation == gen
+                                                                and _env_state["epoch"] == env_epoch
+                                                                and _env_state["watching"]
+                                                                and _backend_hooks is _REGISTRY_HOOKS
+                                                                and _architecture is _DEF_ARCHITECTURE
+                                                                and _ROUTES.get(route_key) is route
+                                                                and flags.device_id == cur_fdev
+                                                                and flags.cuda_kernel_math == cur_math
+                                                                and tuple(getattr(flags, "cuda_archs", None) or ()) == archs
+                                                                and _flash_loader().backend_cache_token() == token):
+                                                            _prec = {"allow_reduced_precision": True} if q_dt == "bfloat16" else {}
+                                                            _FAST_LAST_SDPA = (
+                                                                route_key, route, q_shape_t, k_shape_t, v_shape_t, q_dt_raw,
+                                                                bool(is_causal), scale, cur_fdev,
+                                                                query.device_id, key.device_id, value.device_id,
+                                                                gen, env_epoch, token, archs, cur_math,
+                                                                miss, direct, e_fa_mod, e_seq_major, _prec,
+                                                            )
                                                     return out
                                                 _demote_direct_route(route_key, route, training)
                                         precision_options = {"allow_reduced_precision": True} if q_dt == "bfloat16" else {}
@@ -1208,6 +1362,20 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
         raise TypeError(
             "scaled_dot_product_attention() got unexpected keyword argument(s): %s"
             % unexpected)
+    if attn_mask is not None and getattr(attn_mask, "_is_torch_causal_bias", False):
+        if is_causal:
+            raise ValueError("CausalBias should not be used with causal=True")
+        cb_variant = int(attn_mask.variant)
+        if attn_mask.seq_len_q == attn_mask.seq_len_kv or cb_variant == 1:
+            attn_mask = None
+            is_causal = True
+        elif cb_variant == 2:
+            attn_mask = attn_mask._materialize(query.device)
+            is_causal = False
+        else:
+            raise ValueError(
+                f"CausalBias.variant must be a CausalVariant type, but found: {attn_mask.variant}"
+            )
     if is_causal and attn_mask is not None:
         raise RuntimeError(
             "Explicit attn_mask should not be set when is_causal=True")
@@ -1266,10 +1434,11 @@ def _scaled_grouped_mm(*args, **kwargs):
         "is not implemented in jittor-compat")
 
 def install_attention(ctx):
-    global _cuda_backends_cache
+    global _cuda_backends_cache, _FAST_LAST_SDPA
     _cuda_backends_cache = (None, None)
     with _ROUTES_LOCK:
         _ROUTES.clear()
+        _FAST_LAST_SDPA = None
     _cuda_attention_hook.cache_clear()
     _flash_loader.cache_clear()
     _hopper_fa3.cache_clear()

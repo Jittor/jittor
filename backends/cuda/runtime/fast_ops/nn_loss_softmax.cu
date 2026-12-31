@@ -1899,8 +1899,10 @@ __device__ __forceinline__ float eval_pointwise_loss(float x, float t, float par
     } else if constexpr (KIND == 4) {
         return ::fabsf(x - t);
     } else if constexpr (KIND == 5) {
-        float st = t > 1e-12f ? t : 1e-12f;
-        return t * (::logf(st) - x);
+        if (isnan(x) || isnan(t)) return x + t;
+        if (t > 0.0f) return t * (::logf(t) - x);
+        if (t == 0.0f) return 0.0f;
+        return CUDART_NAN_F;
     } else if constexpr (KIND == 6) {
         return ::expf(t) * (t - x);
     } else {

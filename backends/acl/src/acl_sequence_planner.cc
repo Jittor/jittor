@@ -148,10 +148,8 @@ namespace jittor
             bool active = false;
             bool reverse_scalar = false;
             bool is_identity = false;
+            bool is_square = false;
             int tensor_port = 0;
-            int cast_op = -1;
-            int bcast_op = -1;
-            int array_op = -1;
             NanoString eff_ns = ns_add;
             NanoString scalar_dtype = ns_float32;
             alignas(8) char scalar_bytes[8] = {};
@@ -215,6 +213,12 @@ namespace jittor
                 eff = ns_mod;
                 return true;
             }
+            if (ns == ns_pow)
+            {
+                if (scalar_port != 1 || !is_float_dt || out_dtype != dtype) return false;
+                eff = ns_pow;
+                return true;
+            }
             if (out_dtype != ns_bool) return false;
             if (ns == ns_equal || ns == ns_not_equal) { eff = ns; return true; }
             if (ns == ns_less) { eff = scalar_port == 1 ? ns_less : ns_greater; return true; }
@@ -257,6 +261,40 @@ namespace jittor
             return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | half_m);
         };
 
+        auto fp16_bits_to_float = [](uint16_t bits) -> float {
+            uint32_t s = (bits >> 15) & 1u, e = (bits >> 10) & 0x1fu, m = bits & 0x3ffu;
+            uint32_t wide = 0;
+            if (e == 0) {
+                if (m == 0) wide = s << 31;
+                else {
+                    e = 1;
+                    while ((m & 0x400u) == 0) { m <<= 1; e--; }
+                    m &= 0x3ffu;
+                    wide = (s << 31) | ((e + 127 - 15) << 23) | (m << 13);
+                }
+            } else if (e == 31) {
+                wide = (s << 31) | 0x7f800000u | (m << 13);
+            } else {
+                wide = (s << 31) | ((e - 15 + 127) << 23) | (m << 13);
+            }
+            float f = 0.0f;
+            std::memcpy(&f, &wide, sizeof(f));
+            return f;
+        };
+        auto bf16_bits_to_float = [](uint16_t bits) -> float {
+            uint32_t wide = static_cast<uint32_t>(bits) << 16;
+            float f = 0.0f;
+            std::memcpy(&f, &wide, sizeof(f));
+            return f;
+        };
+        auto float32_to_bf16_bits = [](float f) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, sizeof(u));
+            if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0)
+                return static_cast<uint16_t>((u >> 16) | 0x0040u);
+            return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+        };
+
         auto convert_host_scalar_ptr = [&](const void *ptr, NanoString src_dt, int src_dsize,
                                            NanoString dst_dt, char out_bytes[8]) -> bool {
             if (!ptr) return false;
@@ -267,33 +305,67 @@ namespace jittor
             }
             double fval = 0.0;
             int64_t ival = 0;
+            uint64_t uval = 0;
             bool is_int_src = false;
-            if (src_dt == ns_int32)
+            bool is_uint_src = false;
+            if (src_dt == ns_int8)
             {
-                int32_t v = 0;
-                std::memcpy(&v, ptr, sizeof(v));
-                ival = v;
-                fval = static_cast<double>(v);
-                is_int_src = true;
+                int8_t v = 0; std::memcpy(&v, ptr, sizeof(v));
+                ival = v; fval = static_cast<double>(v); is_int_src = true;
+            }
+            else if (src_dt == ns_int16)
+            {
+                int16_t v = 0; std::memcpy(&v, ptr, sizeof(v));
+                ival = v; fval = static_cast<double>(v); is_int_src = true;
+            }
+            else if (src_dt == ns_int32)
+            {
+                int32_t v = 0; std::memcpy(&v, ptr, sizeof(v));
+                ival = v; fval = static_cast<double>(v); is_int_src = true;
             }
             else if (src_dt == ns_int64)
             {
                 std::memcpy(&ival, ptr, sizeof(ival));
-                fval = static_cast<double>(ival);
-                is_int_src = true;
+                fval = static_cast<double>(ival); is_int_src = true;
+            }
+            else if (src_dt == ns_uint8)
+            {
+                uint8_t v = 0; std::memcpy(&v, ptr, sizeof(v));
+                uval = v; fval = static_cast<double>(v); is_uint_src = true;
+            }
+            else if (src_dt == ns_uint16)
+            {
+                uint16_t v = 0; std::memcpy(&v, ptr, sizeof(v));
+                uval = v; fval = static_cast<double>(v); is_uint_src = true;
+            }
+            else if (src_dt == ns_uint32)
+            {
+                uint32_t v = 0; std::memcpy(&v, ptr, sizeof(v));
+                uval = v; fval = static_cast<double>(v); is_uint_src = true;
+            }
+            else if (src_dt == ns_uint64)
+            {
+                std::memcpy(&uval, ptr, sizeof(uval));
+                fval = static_cast<double>(uval); is_uint_src = true;
             }
             else if (src_dt == ns_bool)
             {
-                uint8_t v = 0;
-                std::memcpy(&v, ptr, sizeof(v));
-                ival = v ? 1 : 0;
-                fval = v ? 1.0 : 0.0;
-                is_int_src = true;
+                uint8_t v = 0; std::memcpy(&v, ptr, sizeof(v));
+                ival = v ? 1 : 0; fval = v ? 1.0 : 0.0; is_int_src = true;
+            }
+            else if (src_dt == ns_float16)
+            {
+                uint16_t bits = 0; std::memcpy(&bits, ptr, sizeof(bits));
+                fval = static_cast<double>(fp16_bits_to_float(bits));
+            }
+            else if (src_dt == ns_bfloat16)
+            {
+                uint16_t bits = 0; std::memcpy(&bits, ptr, sizeof(bits));
+                fval = static_cast<double>(bf16_bits_to_float(bits));
             }
             else if (src_dt == ns_float32)
             {
-                float v = 0.0f;
-                std::memcpy(&v, ptr, sizeof(v));
+                float v = 0.0f; std::memcpy(&v, ptr, sizeof(v));
                 fval = static_cast<double>(v);
             }
             else if (src_dt == ns_float64)
@@ -302,6 +374,44 @@ namespace jittor
             }
             else
             {
+                return false;
+            }
+            if (is_uint_src)
+            {
+                if (dst_dt == ns_int64)
+                {
+                    if (uval > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+                    int64_t dst = static_cast<int64_t>(uval);
+                    std::memcpy(out_bytes, &dst, sizeof(dst));
+                    return true;
+                }
+                if (dst_dt == ns_int32)
+                {
+                    if (uval > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
+                    int32_t dst = static_cast<int32_t>(uval);
+                    std::memcpy(out_bytes, &dst, sizeof(dst));
+                    return true;
+                }
+                if (dst_dt == ns_float32)
+                {
+                    float dst = static_cast<float>(uval);
+                    std::memcpy(out_bytes, &dst, sizeof(dst));
+                    return true;
+                }
+                if (dst_dt == ns_float16)
+                {
+                    if (uval > 65504ull) return false;
+                    uint16_t h = float32_to_fp16_bits(static_cast<float>(uval));
+                    std::memcpy(out_bytes, &h, sizeof(h));
+                    return true;
+                }
+                if (dst_dt == ns_bfloat16)
+                {
+                    if (uval > (1ULL << 24)) return false;
+                    uint16_t bf = float32_to_bf16_bits(static_cast<float>(uval));
+                    std::memcpy(out_bytes, &bf, sizeof(bf));
+                    return true;
+                }
                 return false;
             }
             if (dst_dt == ns_int64)
@@ -345,37 +455,33 @@ namespace jittor
             }
             if (dst_dt == ns_float32)
             {
-                float dst = static_cast<float>(fval);
+                float dst = is_int_src ? static_cast<float>(ival) : static_cast<float>(fval);
                 std::memcpy(out_bytes, &dst, sizeof(dst));
                 return true;
             }
             if (dst_dt == ns_float16)
             {
-                uint16_t h = float32_to_fp16_bits(static_cast<float>(fval));
+                if (is_int_src && (ival < -65504 || ival > 65504))
+                    return false;
+                if (src_dt == ns_float64
+                    && (!std::isfinite(fval) || static_cast<double>(static_cast<float>(fval)) != fval))
+                    return false;
+                uint16_t h = float32_to_fp16_bits(is_int_src ? static_cast<float>(ival) : static_cast<float>(fval));
                 std::memcpy(out_bytes, &h, sizeof(h));
                 return true;
             }
             if (dst_dt == ns_bfloat16)
             {
-                float f = static_cast<float>(fval);
-                uint32_t u = 0;
-                std::memcpy(&u, &f, sizeof(u));
-                uint16_t bf = 0;
-                if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0)
-                    bf = static_cast<uint16_t>((u >> 16) | 0x0040u);
-                else
-                    bf = static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+                if (is_int_src && (ival < -(1LL << 24) || ival > (1LL << 24)))
+                    return false;
+                if (src_dt == ns_float64
+                    && (!std::isfinite(fval) || static_cast<double>(static_cast<float>(fval)) != fval))
+                    return false;
+                uint16_t bf = float32_to_bf16_bits(is_int_src ? static_cast<float>(ival) : static_cast<float>(fval));
                 std::memcpy(out_bytes, &bf, sizeof(bf));
                 return true;
             }
             return false;
-        };
-
-        auto convert_host_scalar = [&](ArrayOp *aop, NanoString dst_dt, char out_bytes[8]) -> bool {
-            if (!aop || aop->output->num != 1 || !aop->host_value_known())
-                return false;
-            return convert_host_scalar_ptr(
-                aop->ptr<void>(), aop->output->dtype(), aop->output->dsize(), dst_dt, out_bytes);
         };
 
         auto is_identity_scalar = [&](NanoString eff_ns, bool rev_scalar, NanoString dt,
@@ -420,124 +526,404 @@ namespace jittor
         };
 
 
+        auto is_exact_two_ptr = [](const void *ptr, NanoString src_dt) -> bool {
+            if (!ptr) return false;
+            if (src_dt == ns_int32) {
+                int32_t v = 0; std::memcpy(&v, ptr, 4); return v == 2;
+            }
+            if (src_dt == ns_int64) {
+                int64_t v = 0; std::memcpy(&v, ptr, 8); return v == 2;
+            }
+            if (src_dt == ns_float32) {
+                float v = 0.0f; std::memcpy(&v, ptr, 4); return v == 2.0f;
+            }
+            if (src_dt == ns_float64) {
+                double v = 0.0; std::memcpy(&v, ptr, 8); return v == 2.0;
+            }
+            if (src_dt == ns_float16 || src_dt == ns_bfloat16) {
+                uint16_t bits = 0; std::memcpy(&bits, ptr, 2); return bits == 0x4000u;
+            }
+            return false;
+        };
+        auto is_exact_two_array = [&](ArrayOp *aop) -> bool {
+            if (!aop || !aop->output || aop->output->num != 1 || !aop->host_value_known())
+                return false;
+            if (aop->has_python_float && aop->output->dtype() == ns_float64)
+                return aop->python_float == 2.0;
+            return is_exact_two_ptr(aop->ptr<void>(), aop->output->dtype());
+        };
+
         auto is_fused_output = [&](Var *v) -> bool {
             for (auto *o : op->outputs())
                 if (o == v) return true;
             return false;
         };
 
+        // Compute topological order over the sequence for forward scalar constant
+        // propagation and reverse dead-constant elimination.
+        SmallVector<int, 32> topo_order;
+        topo_order.reserve(len);
+        {
+            SmallVector<int, 32> tmp_indeg;
+            tmp_indeg.reserve(len);
+            SmallVector<int, 32> tq;
+            tq.reserve(len);
+            for (int i = 0; i < len; ++i)
+            {
+                tmp_indeg.push_back(op_indeg[i]);
+                if (op_indeg[i] == 0) tq.push_back(i);
+            }
+            for (size_t head = 0; head < tq.size(); ++head)
+            {
+                int u = tq[head];
+                topo_order.push_back(u);
+                for (int v : out_edges[u])
+                    if (--tmp_indeg[v] == 0) tq.push_back(v);
+            }
+        }
+
+        // Host-known scalar constant propagation through ArrayOp, BroadcastToOp,
+        // UnaryOp(cast/negative), and constant-only BinaryOp(add/sub/mul/div).
+        struct PropScalarConst
+        {
+            bool valid = false;
+            bool is_exact_two = false;
+            NanoString dtype = ns_float32;
+            int dsize = 4;
+            alignas(8) char bytes[8] = {};
+        };
+        SmallVector<PropScalarConst, 32> prop_const;
+        prop_const.reserve(len);
+        for (int i = 0; i < len; ++i) prop_const.push_back(PropScalarConst{});
+
+        auto is_supported_prop_dtype = [](NanoString dt) -> bool {
+            return dt == ns_float32 || dt == ns_float16 || dt == ns_bfloat16
+                || dt == ns_float64 || dt == ns_int8 || dt == ns_int16
+                || dt == ns_int32 || dt == ns_int64 || dt == ns_uint8
+                || dt == ns_uint16 || dt == ns_uint32 || dt == ns_uint64
+                || dt == ns_bool;
+        };
+        auto is_exact_two_ext_ptr = [&](const void *ptr, NanoString dt) -> bool {
+            if (is_exact_two_ptr(ptr, dt)) return true;
+            if (!ptr) return false;
+            if (dt == ns_int8) { int8_t v = 0; std::memcpy(&v, ptr, 1); return v == 2; }
+            if (dt == ns_int16) { int16_t v = 0; std::memcpy(&v, ptr, 2); return v == 2; }
+            if (dt == ns_uint8) { uint8_t v = 0; std::memcpy(&v, ptr, 1); return v == 2u; }
+            if (dt == ns_uint16) { uint16_t v = 0; std::memcpy(&v, ptr, 2); return v == 2u; }
+            if (dt == ns_uint32) { uint32_t v = 0; std::memcpy(&v, ptr, 4); return v == 2u; }
+            if (dt == ns_uint64) { uint64_t v = 0; std::memcpy(&v, ptr, 8); return v == 2ull; }
+            return false;
+        };
+        auto make_prop_from_array = [&](ArrayOp *aop) -> PropScalarConst {
+            PropScalarConst pc;
+            if (!aop || !aop->output || aop->output->num != 1 || !aop->host_value_known())
+                return pc;
+            const NanoString dt = aop->output->dtype();
+            const int ds = aop->output->dsize();
+            if (!is_supported_prop_dtype(dt) || ds <= 0 || ds > 8 || !aop->ptr<void>())
+                return pc;
+            pc.valid = true;
+            pc.dtype = dt;
+            pc.dsize = ds;
+            if (dt == ns_float64 && aop->has_python_float)
+                std::memcpy(pc.bytes, &aop->python_float, 8);
+            else
+                std::memcpy(pc.bytes, aop->ptr<void>(), ds);
+            pc.is_exact_two = is_exact_two_array(aop) || is_exact_two_ext_ptr(pc.bytes, dt);
+            return pc;
+        };
+        auto cast_prop_const = [&](const PropScalarConst &in_c, NanoString dst_dt, int dst_ds) -> PropScalarConst {
+            PropScalarConst out_c;
+            if (!in_c.valid || dst_ds <= 0 || dst_ds > 8) return out_c;
+            if (convert_host_scalar_ptr(in_c.bytes, in_c.dtype, in_c.dsize, dst_dt, out_c.bytes))
+            {
+                out_c.valid = true;
+                out_c.dtype = dst_dt;
+                out_c.dsize = dst_ds;
+                out_c.is_exact_two = in_c.is_exact_two && (dst_dt != ns_bool);
+            }
+            return out_c;
+        };
+        auto resolve_var_const = [&](Var *v) -> PropScalarConst {
+            const int vid = find_internal_var(v);
+            if (vid >= 0) return prop_const[var_producer[vid]];
+            // Cross-boundary peek: read host-known scalar from external pending
+            // ArrayOp/BroadcastTo/Cast or finished 1-element host Var without
+            // ever marking external ops in skip_op.
+            Var *cur = v;
+            SmallVector<std::pair<NanoString, int>, 4> cast_chain;
+            int cast_hops = 0;
+            PropScalarConst base;
+            for (int depth = 0; depth < 4 && cur; ++depth)
+            {
+                if (cur->is_finished())
+                {
+                    if (!(acl_live_graphs() > 0 || graph_capture_active())
+                        && cur->num == 1 && cur->mem_ptr && cur->allocator && !cur->allocator->is_cuda()
+                        && is_supported_prop_dtype(cur->dtype())
+                        && cur->dsize() > 0 && cur->dsize() <= 8)
+                    {
+                        base.valid = true;
+                        base.dtype = cur->dtype();
+                        base.dsize = cur->dsize();
+                        std::memcpy(base.bytes, cur->mem_ptr, cur->dsize());
+                        base.is_exact_two = is_exact_two_ext_ptr(cur->mem_ptr, cur->dtype());
+                    }
+                    break;
+                }
+                Op *ext_op = cur->input();
+                if (!ext_op) break;
+                if (ext_op->is_op(op_ids::array()))
+                {
+                    base = make_prop_from_array(static_cast<ArrayOp *>(ext_op));
+                    break;
+                }
+                if (ext_op->is_op(op_ids::broadcast_to()))
+                {
+                    auto *bc = static_cast<BroadcastToOp *>(ext_op);
+                    if (bc->inputs().size() != 1 || bc->x->num != 1 || bc->x->dtype() != cur->dtype())
+                        break;
+                    cur = bc->x;
+                    continue;
+                }
+                if (cast_hops < 1 && ext_op->is_op(op_ids::unary()))
+                {
+                    auto *uop = static_cast<UnaryOp *>(ext_op);
+                    if (uop->ns != ns_cast) break;
+                    cast_chain.push_back({cur->dtype(), cur->dsize()});
+                    ++cast_hops;
+                    cur = uop->x;
+                    continue;
+                }
+                break;
+            }
+            if (!base.valid) return base;
+            for (int ci = static_cast<int>(cast_chain.size()) - 1; ci >= 0; --ci)
+            {
+                base = cast_prop_const(base, cast_chain[ci].first, cast_chain[ci].second);
+                if (!base.valid) return base;
+            }
+            return base;
+        };
+
+        auto decode_float_prop = [&](const PropScalarConst &pc, float &out_f) -> bool {
+            if (!pc.valid) return false;
+            if (pc.dtype == ns_float32) { std::memcpy(&out_f, pc.bytes, 4); return true; }
+            if (pc.dtype == ns_float16) { uint16_t b = 0; std::memcpy(&b, pc.bytes, 2); out_f = fp16_bits_to_float(b); return true; }
+            if (pc.dtype == ns_bfloat16) { uint16_t b = 0; std::memcpy(&b, pc.bytes, 2); out_f = bf16_bits_to_float(b); return true; }
+            return false;
+        };
+        auto encode_float_prop = [&](float f, NanoString dt, PropScalarConst &out_c) -> bool {
+            if (!std::isfinite(f)) return false;
+            if (dt == ns_float32)
+            {
+                out_c.valid = true; out_c.dtype = dt; out_c.dsize = 4;
+                std::memcpy(out_c.bytes, &f, 4);
+                return true;
+            }
+            if (dt == ns_float16)
+            {
+                uint16_t h = float32_to_fp16_bits(f);
+                if (!std::isfinite(fp16_bits_to_float(h))) return false;
+                out_c.valid = true; out_c.dtype = dt; out_c.dsize = 2;
+                std::memcpy(out_c.bytes, &h, 2);
+                return true;
+            }
+            if (dt == ns_bfloat16)
+            {
+                uint16_t bf = float32_to_bf16_bits(f);
+                if (!std::isfinite(bf16_bits_to_float(bf))) return false;
+                out_c.valid = true; out_c.dtype = dt; out_c.dsize = 2;
+                std::memcpy(out_c.bytes, &bf, 2);
+                return true;
+            }
+            return false;
+        };
+
+        if (static_cast<int>(topo_order.size()) == len)
+        {
+            for (int u : topo_order)
+            {
+                if (ops[u]->is_op(op_ids::array()))
+                {
+                    prop_const[u] = make_prop_from_array(static_cast<ArrayOp *>(ops[u]));
+                    continue;
+                }
+                if (ops[u]->outputs().size() != 1) continue;
+                Var *out = ops[u]->output(0);
+                if (ops[u]->is_op(op_ids::broadcast_to()))
+                {
+                    auto *bc = static_cast<BroadcastToOp *>(ops[u]);
+                    if (bc->inputs().size() == 1 && bc->x->dtype() == bc->z->dtype())
+                    {
+                        PropScalarConst xc = resolve_var_const(bc->x);
+                        if (xc.valid) prop_const[u] = xc;
+                    }
+                    continue;
+                }
+                if (ops[u]->is_op(op_ids::unary()))
+                {
+                    auto *uop = static_cast<UnaryOp *>(ops[u]);
+                    PropScalarConst xc = resolve_var_const(uop->x);
+                    if (!xc.valid) continue;
+                    if (uop->ns == ns_cast)
+                    {
+                        prop_const[u] = cast_prop_const(xc, uop->y->dtype(), uop->y->dsize());
+                    }
+                    else if (uop->ns == ns_negative && uop->y->dtype() == xc.dtype)
+                    {
+                        PropScalarConst neg_c;
+                        float fv = 0.0f;
+                        if (decode_float_prop(xc, fv) && std::isfinite(fv))
+                        {
+                            if (encode_float_prop(-fv, xc.dtype, neg_c))
+                                prop_const[u] = neg_c;
+                        }
+                        else if (xc.dtype == ns_int32)
+                        {
+                            int32_t iv = 0; std::memcpy(&iv, xc.bytes, 4);
+                            if (iv != std::numeric_limits<int32_t>::min())
+                            {
+                                int32_t r = -iv;
+                                neg_c.valid = true; neg_c.dtype = ns_int32; neg_c.dsize = 4;
+                                std::memcpy(neg_c.bytes, &r, 4);
+                                prop_const[u] = neg_c;
+                            }
+                        }
+                        else if (xc.dtype == ns_int64)
+                        {
+                            int64_t iv = 0; std::memcpy(&iv, xc.bytes, 8);
+                            if (iv != std::numeric_limits<int64_t>::min())
+                            {
+                                int64_t r = -iv;
+                                neg_c.valid = true; neg_c.dtype = ns_int64; neg_c.dsize = 8;
+                                std::memcpy(neg_c.bytes, &r, 8);
+                                prop_const[u] = neg_c;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (ops[u]->is_op(op_ids::binary()))
+                {
+                    auto *bop = static_cast<BinaryOp *>(ops[u]);
+                    if (bop->x->dtype() != bop->y->dtype() || bop->z->dtype() != bop->x->dtype())
+                        continue;
+                    PropScalarConst xc = resolve_var_const(bop->x);
+                    if (!xc.valid) continue;
+                    PropScalarConst yc = resolve_var_const(bop->y);
+                    if (!yc.valid) continue;
+                    float fa = 0.0f, fb = 0.0f;
+                    if (decode_float_prop(xc, fa) && decode_float_prop(yc, fb))
+                    {
+                        if (!std::isfinite(fa) || !std::isfinite(fb)) continue;
+                        float r = 0.0f;
+                        bool ok = true;
+                        if (bop->ns == ns_add) r = fa + fb;
+                        else if (bop->ns == ns_subtract) r = fa - fb;
+                        else if (bop->ns == ns_multiply) r = fa * fb;
+                        else if (bop->ns == ns_divide) { if (fb == 0.0f) ok = false; else r = fa / fb; }
+                        else ok = false;
+                        if (ok)
+                        {
+                            PropScalarConst rc;
+                            if (encode_float_prop(r, bop->z->dtype(), rc))
+                                prop_const[u] = rc;
+                        }
+                    }
+                    else if (bop->z->dtype() == ns_int32)
+                    {
+                        int32_t ia = 0, ib = 0;
+                        std::memcpy(&ia, xc.bytes, 4);
+                        std::memcpy(&ib, yc.bytes, 4);
+                        int64_t r64 = 0;
+                        bool ok = true;
+                        if (bop->ns == ns_add) r64 = static_cast<int64_t>(ia) + static_cast<int64_t>(ib);
+                        else if (bop->ns == ns_subtract) r64 = static_cast<int64_t>(ia) - static_cast<int64_t>(ib);
+                        else if (bop->ns == ns_multiply) r64 = static_cast<int64_t>(ia) * static_cast<int64_t>(ib);
+                        else ok = false;
+                        if (ok && r64 >= std::numeric_limits<int32_t>::min()
+                            && r64 <= std::numeric_limits<int32_t>::max())
+                        {
+                            int32_t r32 = static_cast<int32_t>(r64);
+                            PropScalarConst rc;
+                            rc.valid = true; rc.dtype = ns_int32; rc.dsize = 4;
+                            std::memcpy(rc.bytes, &r32, 4);
+                            prop_const[u] = rc;
+                        }
+                    }
+                    else if (bop->z->dtype() == ns_int64)
+                    {
+                        int64_t ia = 0, ib = 0;
+                        std::memcpy(&ia, xc.bytes, 8);
+                        std::memcpy(&ib, yc.bytes, 8);
+                        __int128 r128 = 0;
+                        bool ok = true;
+                        if (bop->ns == ns_add) r128 = static_cast<__int128>(ia) + static_cast<__int128>(ib);
+                        else if (bop->ns == ns_subtract) r128 = static_cast<__int128>(ia) - static_cast<__int128>(ib);
+                        else if (bop->ns == ns_multiply) r128 = static_cast<__int128>(ia) * static_cast<__int128>(ib);
+                        else ok = false;
+                        if (ok && r128 >= static_cast<__int128>(std::numeric_limits<int64_t>::min())
+                            && r128 <= static_cast<__int128>(std::numeric_limits<int64_t>::max()))
+                        {
+                            int64_t r64 = static_cast<int64_t>(r128);
+                            PropScalarConst rc;
+                            rc.valid = true; rc.dtype = ns_int64; rc.dsize = 8;
+                            std::memcpy(rc.bytes, &r64, 8);
+                            prop_const[u] = rc;
+                        }
+                    }
+                    (void)out;
+                }
+            }
+        }
+
         for (int u = 0; u < len; ++u)
         {
             if (!ops[u]->is_op(op_ids::binary())) continue;
             auto *bop = static_cast<BinaryOp *>(ops[u]);
             if (bop->z->shape.size() == 0) continue;
-            // Fold 1: host-known scalar ArrayOp (-> optional Cast / BroadcastToOp) -> BinaryOp
+            // Pure constant-only binary intermediates stay eligible for folding into
+            // downstream consumers and dead-constant elimination rather than launching
+            // a standalone scalar binary kernel on constant broadcasts.
+            if (prop_const[u].valid && !bop->z->mem_ptr && !is_fused_output(bop->z))
+                continue;
+            // Fold 1: host-known scalar constant expression -> BinaryOp
             for (int sp = 1; sp >= 0; --sp)
             {
                 Var *sv = sp == 1 ? bop->y : bop->x;
                 Var *tv = sp == 1 ? bop->x : bop->y;
-                if (tv == sv || tv->shape != bop->z->shape || tv->dtype() != sv->dtype())
+                const bool allow_mixed_pow_scalar = (bop->ns == ns_pow && sp == 1);
+                if (tv == sv || tv->shape != bop->z->shape
+                    || (!allow_mixed_pow_scalar && tv->dtype() != sv->dtype()))
                     continue;
                 NanoString eff = ns_add;
                 bool rev_scalar = false;
                 if (!scalar_binary_eff_ns(bop->ns, sp, tv->dtype(), bop->z->dtype(), eff, rev_scalar))
                     continue;
-                Var *cur = sv;
-                int cast_idx = -1;
-                int bc_idx = -1;
-                int arr_idx = -1;
-                ArrayOp *ext_aop = nullptr;
-                Var *ext_host_var = nullptr;
-                bool crossed_boundary = false;
-                int cast_hops = 0;
-                for (int depth = 0; depth < 4 && cur; ++depth)
-                {
-                    const int vid = find_internal_var(cur);
-                    if (vid >= 0 && !crossed_boundary)
-                    {
-                        const int prod = var_producer[vid];
-                        if (ops[prod]->is_op(op_ids::array()))
-                        {
-                            arr_idx = prod;
-                            break;
-                        }
-                        if (bc_idx < 0 && ops[prod]->is_op(op_ids::broadcast_to()))
-                        {
-                            auto *bc = static_cast<BroadcastToOp *>(ops[prod]);
-                            if (bc->inputs().size() != 1 || bc->x->num != 1 || bc->x->dtype() != cur->dtype())
-                                break;
-                            bc_idx = prod;
-                            cur = bc->x;
-                            continue;
-                        }
-                        if (cast_idx < 0 && cast_hops < 1 && ops[prod]->is_op(op_ids::unary()))
-                        {
-                            auto *uop = static_cast<UnaryOp *>(ops[prod]);
-                            if (uop->ns != ns_cast)
-                                break;
-                            cast_idx = prod;
-                            ++cast_hops;
-                            cur = uop->x;
-                            continue;
-                        }
-                        break;
-                    }
-                    // Cross-boundary peek: read host-known scalar from external pending
-                    // ArrayOp/BroadcastTo/Cast or finished 1-element host Var without
-                    // ever marking external ops in skip_op.
-                    crossed_boundary = true;
-                    if (cur->is_finished())
-                    {
-                        if (!(acl_live_graphs() > 0 || graph_capture_active())
-                            && cur->num == 1 && cur->mem_ptr && cur->allocator && !cur->allocator->is_cuda())
-                            ext_host_var = cur;
-                        break;
-                    }
-                    Op *ext_op = cur->input();
-                    if (!ext_op) break;
-                    if (ext_op->is_op(op_ids::array()))
-                    {
-                        ext_aop = static_cast<ArrayOp *>(ext_op);
-                        break;
-                    }
-                    if (ext_op->is_op(op_ids::broadcast_to()))
-                    {
-                        auto *bc = static_cast<BroadcastToOp *>(ext_op);
-                        if (bc->inputs().size() != 1 || bc->x->num != 1 || bc->x->dtype() != cur->dtype())
-                            break;
-                        cur = bc->x;
-                        continue;
-                    }
-                    if (cast_hops < 1 && ext_op->is_op(op_ids::unary()))
-                    {
-                        auto *uop = static_cast<UnaryOp *>(ext_op);
-                        if (uop->ns != ns_cast)
-                            break;
-                        ++cast_hops;
-                        cur = uop->x;
-                        continue;
-                    }
-                    break;
-                }
+                PropScalarConst svc = resolve_var_const(sv);
+                if (!svc.valid) continue;
                 ScalarBinaryFold fold;
                 bool converted = false;
-                if (arr_idx >= 0)
-                    converted = convert_host_scalar(static_cast<ArrayOp *>(ops[arr_idx]), tv->dtype(), fold.scalar_bytes);
-                else if (ext_aop)
-                    converted = convert_host_scalar(ext_aop, tv->dtype(), fold.scalar_bytes);
-                else if (ext_host_var)
+                if (eff == ns_pow)
+                {
+                    if (!svc.is_exact_two) continue;
+                    converted = true;
+                }
+                else
+                {
                     converted = convert_host_scalar_ptr(
-                        ext_host_var->mem_ptr, ext_host_var->dtype(), ext_host_var->dsize(),
-                        tv->dtype(), fold.scalar_bytes);
+                        svc.bytes, svc.dtype, svc.dsize, tv->dtype(), fold.scalar_bytes);
+                }
                 if (converted)
                 {
+                    if (eff == ns_pow)
+                        fold.is_square = true;
+                    else
+                        fold.is_identity = is_identity_scalar(eff, rev_scalar, tv->dtype(), fold.scalar_bytes);
                     fold.active = true;
                     fold.reverse_scalar = rev_scalar;
-                    fold.is_identity = is_identity_scalar(eff, rev_scalar, tv->dtype(), fold.scalar_bytes);
                     fold.tensor_port = 1 - sp;
-                    fold.cast_op = cast_idx;
-                    fold.bcast_op = bc_idx;
-                    fold.array_op = arr_idx;
                     fold.eff_ns = eff;
                     fold.scalar_dtype = tv->dtype();
                     scalar_folds[u] = fold;
@@ -566,147 +952,101 @@ namespace jittor
             }
         }
 
-        auto reads_as_tensor_operand = [&](int c, Var *prod_out) -> bool {
-            if (!ops[c]->is_op(op_ids::binary()))
-                return false;
-            auto *cbop = static_cast<BinaryOp *>(ops[c]);
-            if (scalar_folds[c].active)
+        auto consumer_ignores_input = [&](int c, Var *prod_out) -> bool {
+            if (skip_op[c] && !bcast_used_by_fold2[c])
+                return true;
+            if (scalar_folds[c].active && ops[c]->is_op(op_ids::binary()))
             {
+                auto *cbop = static_cast<BinaryOp *>(ops[c]);
                 Var *tv = scalar_folds[c].tensor_port == 0 ? cbop->x : cbop->y;
-                return tv == prod_out;
-            }
-            if (bcast_folds[c].active)
-            {
-                Var *tv = bcast_folds[c].folded_port == 0 ? cbop->y : cbop->x;
-                return tv == prod_out;
+                return prod_out != tv;
             }
             return false;
         };
 
-        // Pass 1: elide internal Cast ops directly consumed by scalar_folds (Array->Bcast->Cast->Binary).
-        for (int ci = 0; ci < len; ++ci)
+        // Unified reverse-topological dead-constant and Fold-2 broadcast elimination:
+        // any internal propagated scalar constant (ArrayOp, BroadcastToOp, Cast/Neg,
+        // or constant-only BinaryOp) whose consumers all skip or scalar-fold it is
+        // elided cleanly without allocating or launching intermediate HBM kernels.
+        int skipped_const_ops = 0;
+        if (static_cast<int>(topo_order.size()) == len)
         {
-            if (!ops[ci]->is_op(op_ids::unary()) || out_edges[ci].empty()) continue;
-            auto *uop = static_cast<UnaryOp *>(ops[ci]);
-            if (uop->ns != ns_cast || uop->y->mem_ptr || is_fused_output(uop->y)) continue;
-            bool all_fold1 = true;
-            for (int c : out_edges[ci])
+            for (int ti = len - 1; ti >= 0; --ti)
             {
-                if (reads_as_tensor_operand(c, uop->y)
-                    || !(scalar_folds[c].active && scalar_folds[c].cast_op == ci))
+                const int u = topo_order[ti];
+                if (out_edges[u].empty() || ops[u]->outputs().size() != 1) continue;
+                Var *out = ops[u]->output(0);
+                if (prop_const[u].valid && !out->mem_ptr && !is_fused_output(out))
                 {
-                    all_fold1 = false;
-                    break;
+                    bool all_ignored = true;
+                    for (int c : out_edges[u])
+                    {
+                        if (!consumer_ignores_input(c, out))
+                        {
+                            all_ignored = false;
+                            break;
+                        }
+                    }
+                    if (all_ignored)
+                    {
+                        skip_op[u] = 1;
+                        ++skipped_const_ops;
+                        continue;
+                    }
+                }
+                if (ops[u]->is_op(op_ids::broadcast_to()))
+                {
+                    auto *bc = static_cast<BroadcastToOp *>(ops[u]);
+                    if (bc->inputs().size() != 1 || bc->z->mem_ptr || is_fused_output(bc->z))
+                    {
+                        for (int c : out_edges[u])
+                            if (bcast_folds[c].active && bcast_folds[c].bcast_op == u)
+                                bcast_folds[c].active = false;
+                        continue;
+                    }
+                    bool all_fold2 = true;
+                    for (int c : out_edges[u])
+                    {
+                        if (!ops[c]->is_op(op_ids::binary()))
+                        {
+                            all_fold2 = false;
+                            break;
+                        }
+                        auto *cbop = static_cast<BinaryOp *>(ops[c]);
+                        if (bcast_folds[c].active && bcast_folds[c].bcast_op == u)
+                        {
+                            Var *tv = bcast_folds[c].folded_port == 0 ? cbop->y : cbop->x;
+                            if (tv == bc->z)
+                            {
+                                all_fold2 = false;
+                                break;
+                            }
+                        }
+                        else
+                        {
+                            all_fold2 = false;
+                            break;
+                        }
+                    }
+                    if (all_fold2)
+                    {
+                        skip_op[u] = 1;
+                        bcast_used_by_fold2[u] = 1;
+                        const int xvid = find_internal_var(bc->x);
+                        if (xvid >= 0)
+                            var_outdeg[xvid] += static_cast<int>(out_edges[u].size()) - 1;
+                    }
+                    else
+                    {
+                        for (int c : out_edges[u])
+                            if (bcast_folds[c].active && bcast_folds[c].bcast_op == u)
+                                bcast_folds[c].active = false;
+                    }
                 }
             }
-            if (all_fold1)
-                skip_op[ci] = 1;
         }
-
-        // Pass 2: elide internal BroadcastToOps when all consumers fold them uniformly.
-        for (int bi = 0; bi < len; ++bi)
-        {
-            if (!ops[bi]->is_op(op_ids::broadcast_to()) || out_edges[bi].empty()) continue;
-            auto *bc = static_cast<BroadcastToOp *>(ops[bi]);
-            if (bc->inputs().size() != 1 || bc->z->mem_ptr || is_fused_output(bc->z))
-            {
-                for (int c : out_edges[bi])
-                    if (bcast_folds[c].active && bcast_folds[c].bcast_op == bi)
-                        bcast_folds[c].active = false;
-                continue;
-            }
-            bool all_fold1 = true;
-            bool all_fold2 = true;
-            for (int c : out_edges[bi])
-            {
-                if (reads_as_tensor_operand(c, bc->z))
-                {
-                    all_fold1 = false;
-                    all_fold2 = false;
-                    continue;
-                }
-                const bool via_cast = skip_op[c] && !bcast_used_by_fold2[c];
-                if (!via_cast && !(scalar_folds[c].active && scalar_folds[c].bcast_op == bi))
-                    all_fold1 = false;
-                if (!(bcast_folds[c].active && bcast_folds[c].bcast_op == bi))
-                    all_fold2 = false;
-            }
-            if (all_fold1)
-            {
-                skip_op[bi] = 1;
-            }
-            else if (all_fold2)
-            {
-                skip_op[bi] = 1;
-                bcast_used_by_fold2[bi] = 1;
-                const int xvid = find_internal_var(bc->x);
-                if (xvid >= 0)
-                    var_outdeg[xvid] += static_cast<int>(out_edges[bi].size()) - 1;
-            }
-            else
-            {
-                // Partially folded BroadcastToOp still runs; keep its Fold-2
-                // consumers reading bc->z so lifetime accounting stays simple.
-                for (int c : out_edges[bi])
-                    if (bcast_folds[c].active && bcast_folds[c].bcast_op == bi)
-                        bcast_folds[c].active = false;
-            }
-        }
-
-        // Pass 3: elide internal Cast ops feeding skipped BroadcastToOps (Array->Cast->Bcast->Binary).
-        for (int ci = 0; ci < len; ++ci)
-        {
-            if (skip_op[ci] || !ops[ci]->is_op(op_ids::unary()) || out_edges[ci].empty()) continue;
-            auto *uop = static_cast<UnaryOp *>(ops[ci]);
-            if (uop->ns != ns_cast || uop->y->mem_ptr || is_fused_output(uop->y)) continue;
-            bool all_skipped = true;
-            for (int c : out_edges[ci])
-            {
-                if (reads_as_tensor_operand(c, uop->y))
-                {
-                    all_skipped = false;
-                    break;
-                }
-                const bool via_bcast = skip_op[c] && !bcast_used_by_fold2[c];
-                const bool direct = scalar_folds[c].active && scalar_folds[c].cast_op == ci;
-                if (!via_bcast && !direct)
-                {
-                    all_skipped = false;
-                    break;
-                }
-            }
-            if (all_skipped)
-                skip_op[ci] = 1;
-        }
-
-        // Pass 4: elide internal ArrayOps when all consumers fold their host scalar.
-        for (int ai = 0; ai < len; ++ai)
-        {
-            if (!ops[ai]->is_op(op_ids::array()) || out_edges[ai].empty()) continue;
-            auto *aop = static_cast<ArrayOp *>(ops[ai]);
-            if (aop->output->mem_ptr || is_fused_output(aop->output)) continue;
-            bool all_folded = true;
-            for (int c : out_edges[ai])
-            {
-                if (reads_as_tensor_operand(c, aop->output))
-                {
-                    all_folded = false;
-                    break;
-                }
-                const bool via_skipped = skip_op[c] && !bcast_used_by_fold2[c];
-                const bool direct = scalar_folds[c].active
-                    && scalar_folds[c].array_op == ai
-                    && scalar_folds[c].bcast_op == -1
-                    && scalar_folds[c].cast_op == -1;
-                if (!via_skipped && !direct)
-                {
-                    all_folded = false;
-                    break;
-                }
-            }
-            if (all_folded)
-                skip_op[ai] = 1;
-        }
+        if (skipped_const_ops > 0)
+            LOGvvv << "ACL ScalarConstProp elided_const_ops=" << skipped_const_ops;
 
         std::vector<Var *> cast_override_in(len, nullptr);
         // Pass 5: fold intra-FusedOp SiLU (x * sigmoid(x)) when sigmoid output is
@@ -817,8 +1157,50 @@ namespace jittor
             }
         };
 
+        string unsupported_reason;
+        for (int i = 0; i < len && unsupported_reason.empty(); ++i)
+        {
+            if (skip_op[i]) continue;
+            if (cast_override_in[i] != nullptr)
+            {
+                auto *uop = static_cast<UnaryOp *>(ops[i]);
+                unsupported_reason = acl_named_launcher_unsupported(
+                    "Cast", AclOpFunctions::QueryKind::Cast, cast_override_in[i]->dtype(), uop->y->dtype());
+                continue;
+            }
+            if (silu_folds[i] != nullptr)
+            {
+                auto *bop = static_cast<BinaryOp *>(ops[i]);
+                unsupported_reason = acl_named_launcher_unsupported(
+                    "SiLU", AclOpFunctions::QueryKind::Unary, silu_folds[i]->dtype(), bop->z->dtype());
+                continue;
+            }
+            if (scalar_folds[i].active)
+            {
+                const auto &sf = scalar_folds[i];
+                auto *bop = static_cast<BinaryOp *>(ops[i]);
+                Var *tv = sf.tensor_port == 0 ? bop->x : bop->y;
+                if (sf.is_square)
+                {
+                    unsupported_reason = acl_named_launcher_unsupported(
+                        "Mul", AclOpFunctions::QueryKind::Binary, tv->dtype(), bop->z->dtype());
+                }
+                else
+                {
+                    if (!acl_dtype_supported(tv->dtype()))
+                        unsupported_reason = string("ScalarBinaryFold does not support input dtype ")
+                            + string(tv->dtype().to_cstring());
+                    else if (!acl_dtype_supported(bop->z->dtype()))
+                        unsupported_reason = string("ScalarBinaryFold does not support output dtype ")
+                            + string(bop->z->dtype().to_cstring());
+                }
+                continue;
+            }
+            unsupported_reason = acl_single_op_unsupported(ops[i]);
+        }
+
         int total = 0;
-        dispatch_acl_sequence_checked(op, ops, [&]
+        dispatch_acl_sequence_checked(op, unsupported_reason, [&]
         {
             while (!queue.empty())
             {
@@ -884,6 +1266,20 @@ namespace jittor
                         << "current fused scalar-binary input is not allocated:"
                         << current_op->name() << tv;
                     alloc_outputs(current_op);
+                    if (sf.is_square)
+                    {
+                        LOGvv << "ACL ScalarBinaryFold pow(x,2)->Mul dtype=" << tv->dtype();
+                        AclExecutionRunner<BinaryOpRunner> runner;
+                        runner.add(tv, true);
+                        runner.add(tv, true);
+                        runner.add(bop->z, false);
+                        runner.name = "Mul";
+                        runner.jt_name = "multiply";
+                        runner.run();
+                        for (auto *in : current_op->inputs())
+                            release_consumed_var(in);
+                        continue;
+                    }
                     if (sf.is_identity && tv->dtype() == bop->z->dtype()
                         && tv->shape == bop->z->shape
                         && tv->is_contiguous() && bop->z->is_contiguous()

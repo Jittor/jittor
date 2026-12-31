@@ -123,7 +123,8 @@ class TestBinomialAndLKJCholesky(unittest.TestCase):
         m3 = t.adaptive_autorange(min_run_time=0.005, max_run_time=0.05)
         self.assertGreaterEqual(len(m3.raw_times), 1)
 
-        cmp_table = benchmark.Compare([m1, m2]).trim_significant_figures()
+        cmp_table = benchmark.Compare([m1, m2])
+        self.assertIsNone(cmp_table.trim_significant_figures())
         self.assertIn("cpu", str(cmp_table))
 
 

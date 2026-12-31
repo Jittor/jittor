@@ -57,7 +57,8 @@ class TestGradcheck(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             torch.autograd.gradcheck(func, (x,), check_forward_ad=True)
         with self.assertRaises(NotImplementedError):
-            torch.autograd.gradcheck(func, (x,), masked=True)
+            torch.autograd.gradcheck(func, (x,), check_batched_grad=True)
+        self.assertTrue(torch.autograd.gradcheck(func, (x,), masked=True))
 
 
 class TestNonfiniteGradcheck(unittest.TestCase):

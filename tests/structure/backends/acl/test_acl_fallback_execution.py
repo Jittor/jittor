@@ -250,7 +250,14 @@ def test_preflight_and_execution_share_launcher_keys_before_any_fallback_migrati
     assert fallback.index("AclCpuFallbackScope restore") < fallback.index("migrate_to_cpu(")
     assert "try_exec_and_fallback_cpu" not in source
     assert 'LOGir << "fallback cpu"' not in source
-    assert "dispatch_acl_checked(fused_acl_unsupported(ops)" in source
+    assert "dispatch_acl_checked(unsupported_reason," in source
+    planner = PLANNER.read_text(encoding="utf-8")
+    assert "if (skip_op[i]) continue;" in planner
+    assert "acl_named_launcher_unsupported(" in planner
+    assert "acl_single_op_unsupported(ops[i])" in planner
+    assert "dispatch_acl_sequence_checked(op, unsupported_reason," in planner
+    assert planner.index("acl_single_op_unsupported(ops[i])") < planner.index("dispatch_acl_sequence_checked(op, unsupported_reason,")
+    assert planner.index("dispatch_acl_sequence_checked(op, unsupported_reason,") < planner.index("while (!queue.empty())")
     assert PLANNER.read_text(encoding="utf-8").count("op.name = fused_acl_name(current_op);") == 6
     assert "AclExecutionRunner<ArgReduceOpRunner, false>" in source
     assert "AclExecutionRunner<AdamWListOpRunner, false>" in source

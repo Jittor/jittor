@@ -657,16 +657,61 @@ def float_power(input, exponent):
     return _float_power_impl(input, exponent)
 
 
+_ISCLOSE_SCALAR_NAMES = {
+    "bool": "Bool",
+    "uint8": "Byte",
+    "int8": "Char",
+    "int16": "Short",
+    "int32": "Int",
+    "int64": "Long",
+    "uint16": "UInt16",
+    "uint32": "UInt32",
+    "uint64": "UInt64",
+    "float16": "Half",
+    "bfloat16": "BFloat16",
+    "float32": "Float",
+    "float64": "Double",
+    "complex64": "ComplexFloat",
+    "complex128": "ComplexDouble",
+}
+
+
 def _isclose_impl(a, b, rtol=1e-5, atol=1e-8, equal_nan=False, **kwargs):
-    from . import (
-        jt,
-    )
-    finite = jt.isfinite(a) & jt.isfinite(b)
-    close_finite = jt.abs(a - b) <= (atol + rtol * jt.abs(b))
-    out = jt.ternary(finite, close_finite, a == b)
-    if equal_nan:
-        out = out | (jt.isnan(a) & jt.isnan(b))
-    return out
+    from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+    from jittor._core.var import device_scope_like
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+    from . import jt
+
+    if not isinstance(a, jt.Var):
+        raise TypeError(f"isclose(): argument 'input' (position 1) must be Tensor, not {type(a).__name__}")
+    if not isinstance(b, jt.Var):
+        raise TypeError(f"isclose(): argument 'other' (position 2) must be Tensor, not {type(b).__name__}")
+    dt_a = _jittor_dtype_name(a.dtype)
+    dt_b = _jittor_dtype_name(b.dtype)
+    if dt_a != dt_b:
+        na = _ISCLOSE_SCALAR_NAMES.get(dt_a, dt_a)
+        nb = _ISCLOSE_SCALAR_NAMES.get(dt_b, dt_b)
+        raise RuntimeError(f"{na} did not match {nb}")
+    if a.device != b.device:
+        raise RuntimeError(
+            f"Expected all tensors to be on the same device, but found at least two devices, {a.device} and {b.device}!"
+        )
+    owner = compatibility_owner(jt)
+    dev = a.device
+    with device_scope_like(a, prefer_reference=True), tensor_frontend(owner.Var, device=dev):
+        if dt_a == "bool":
+            return a == b
+        if dt_a in ("uint8", "int8", "int16", "int32", "int64", "uint16", "uint32", "uint64"):
+            af = a.cast("float64")
+            bf = b.cast("float64")
+            return jt.abs(af - bf) <= (atol + rtol * jt.abs(bf))
+        finite = jt.isfinite(a) & jt.isfinite(b)
+        close_finite = jt.abs(a - b) <= (atol + rtol * jt.abs(b))
+        out = jt.ternary(finite, close_finite, a == b)
+        if equal_nan:
+            out = out | (jt.isnan(a) & jt.isnan(b))
+        return out
 
 
 def isclose(a, b, rtol=1e-5, atol=1e-8, equal_nan=False, **kwargs):

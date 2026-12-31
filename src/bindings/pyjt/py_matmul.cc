@@ -150,60 +150,6 @@ enum class ParamClass : uint8_t {
     NeedsPython = 3,      // Has __torch_dispatch__, dynamic descriptor, or custom metaclass -> defer without __get__ in C++
 };
 
-struct ParamSubclassCacheEntry {
-    PyTypeObject* tp = nullptr;
-    PyTypeObject* meta = nullptr;
-    unsigned int version_tag = 0;
-    unsigned int meta_version_tag = 0;
-    ParamClass cls = ParamClass::NotParamSubclass;
-    bool tf_is_wrapped = false;
-    bool td_is_wrapped = false;
-};
-
-inline bool valid_type_version(PyTypeObject* tp, unsigned int& tag_out) {
-    if (!tp || !PyType_HasFeature(tp, Py_TPFLAGS_VALID_VERSION_TAG)) return false;
-    unsigned int ver = tp->tp_version_tag;
-    if (ver == 0) return false;
-    tag_out = ver;
-    return true;
-}
-
-// Resolve the canonical torch._C._disabled_torch_function_impl sentinel by
-// identity once so later mutations to nn.Parameter.__torch_function__ never
-// fool the classifier into treating an inherited custom hook as disabled.
-static PyObject* resolve_canonical_disabled_tf(PyTypeObject* param_type) {
-    static PyObject* cached_sentinel = nullptr;
-    if (cached_sentinel) return cached_sentinel;
-    static PyObject* k_mod = PyUnicode_InternFromString("jittor.compat.torch.installers.cuda.api");
-    static PyObject* k_attr = PyUnicode_InternFromString("_api_c_mod__disabled_torch_function_impl");
-    PyObject* mods = PyImport_GetModuleDict();
-    if (mods && k_mod && k_attr) {
-        PyObject* mod = PyDict_GetItem(mods, k_mod);
-        if (mod) {
-            PyObject* fn = PyObject_GetAttr(mod, k_attr);
-            if (fn) {
-                cached_sentinel = fn; // process-lifetime sentinel reference
-                return cached_sentinel;
-            }
-            PyErr_Clear();
-        }
-    }
-    if (param_type) {
-        static PyObject* k_tf = PyUnicode_InternFromString("__torch_function__");
-        PyObject* fn = PyObject_GetAttr(reinterpret_cast<PyObject*>(param_type), k_tf);
-        if (fn) {
-            if (fn != Py_None) {
-                cached_sentinel = fn;
-                return cached_sentinel;
-            }
-            Py_DECREF(fn);
-        } else {
-            PyErr_Clear();
-        }
-    }
-    return nullptr;
-}
-
 static PyObject* resolve_dispatch_linear_fallback() {
     static PyObject* cached = nullptr;
     if (cached) return cached;
@@ -237,157 +183,49 @@ static PyObject* resolve_dispatch_linear_fallback() {
     return nullptr;
 }
 
-static bool has_standard_type_lookup(PyTypeObject* tp, PyObject* k_tf, PyObject* k_td) {
-    PyTypeObject* meta = Py_TYPE(tp);
-    if (!meta || meta->tp_getattro != PyType_Type.tp_getattro) return false;
-    static PyObject* k_getattr = PyUnicode_InternFromString("__getattr__");
-    if (_PyType_Lookup(meta, k_getattr) != nullptr) return false;
-    if (_PyType_Lookup(meta, k_tf) != nullptr) return false;
-    if (_PyType_Lookup(meta, k_td) != nullptr) return false;
-    return true;
-}
-
-// Inspect a raw MRO attribute entry (`_PyType_Lookup`, borrowed, NEVER invoking
-// user `__get__`). Returns false for any dynamic/unknown descriptor so C++
-// immediately defers to Python without speculative evaluation.
-static bool inspect_static_raw_attr(PyObject* raw, PyObject* disabled_tf,
-                                    bool is_tf, bool& is_disabled_out,
-                                    bool& is_wrapped_out) {
-    is_wrapped_out = false;
-    if (!raw || raw == Py_None) {
-        is_disabled_out = true;
-        return true;
-    }
-    if (Py_IS_TYPE(raw, &PyFunction_Type) || Py_IS_TYPE(raw, &PyCFunction_Type)) {
-        is_disabled_out = is_tf ? (disabled_tf != nullptr && raw == disabled_tf) : false;
-        return true;
-    }
-    bool is_sm = Py_IS_TYPE(raw, &PyStaticMethod_Type);
-    bool is_cm = !is_sm && Py_IS_TYPE(raw, &PyClassMethod_Type);
-    if (is_sm || is_cm) {
-        static PyObject* k_func = PyUnicode_InternFromString("__func__");
-        PyObject* wrapped = PyObject_GetAttr(raw, k_func);
-        if (!wrapped) {
-            PyErr_Clear();
-            return false;
-        }
-        bool ok = (wrapped == Py_None && is_sm)
-            || Py_IS_TYPE(wrapped, &PyFunction_Type)
-            || Py_IS_TYPE(wrapped, &PyCFunction_Type);
-        if (ok) {
-            is_wrapped_out = true;
-            if (is_tf) {
-                is_disabled_out = is_sm && (wrapped == Py_None
-                    || (disabled_tf != nullptr && wrapped == disabled_tf));
-            } else {
-                is_disabled_out = is_sm && (wrapped == Py_None);
-            }
-        }
-        Py_DECREF(wrapped);
-        return ok;
-    }
-    return false;
-}
-
-// Revalidate a cached staticmethod/classmethod wrapper whose `__func__` may
-// have been mutated in-place via `slot.__init__(...)` without bumping
-// `tp->tp_version_tag`.
-static bool revalidate_wrapped_attr(PyTypeObject* tp, PyObject* k_attr,
-                                    PyObject* disabled_tf, bool is_tf,
-                                    bool expected_disabled) {
-    PyObject* raw = _PyType_Lookup(tp, k_attr);
-    if (!raw) return false;
-    bool is_disabled_now = false;
-    bool is_wrapped_now = false;
-    if (!inspect_static_raw_attr(raw, disabled_tf, is_tf, is_disabled_now, is_wrapped_now)) {
-        return false;
-    }
-    return is_wrapped_now && (is_disabled_now == expected_disabled);
-}
-
-// Classify `tp` (exact `param_type` or a subclass) purely via raw MRO
-// inspection (`_PyType_Lookup`), NEVER invoking arbitrary user `__get__` or
-// custom metaclass `__getattribute__`.
-static ParamClass classify_param_subclass(PyTypeObject* tp, PyTypeObject* param_type,
-                                          PyObject* disabled_tf) {
+// Classify `tp` (exact `param_type` or a subclass) via the unified cached
+// `tensor_type_dispatch_info()` classifier, preserving exact `nn.Parameter`
+// __torch_function__ exemption and `ActiveTFOnly` trampoline semantics.
+static ParamClass classify_param_subclass(PyTypeObject* tp, PyTypeObject* param_type) {
     if (!param_type || !PyType_IsSubtype(tp, param_type)) {
         return ParamClass::NotParamSubclass;
     }
-    static PyObject* k_td = PyUnicode_InternFromString("__torch_dispatch__");
-    static PyObject* k_tf = PyUnicode_InternFromString("__torch_function__");
-    static constexpr size_t kCacheSize = 32;
-    thread_local ParamSubclassCacheEntry cache[kCacheSize];
-    PyTypeObject* meta = Py_TYPE(tp);
-    unsigned int ver = 0;
-    unsigned int mver = 0;
-    size_t slot = ((reinterpret_cast<uintptr_t>(tp) >> 4)
-        ^ (reinterpret_cast<uintptr_t>(tp) >> 10)) & (kCacheSize - 1);
-    if (valid_type_version(tp, ver) && valid_type_version(meta, mver)
-            && cache[slot].tp == tp && cache[slot].version_tag == ver
-            && cache[slot].meta == meta && cache[slot].meta_version_tag == mver) {
-        const auto& entry = cache[slot];
-        bool still_valid = true;
-        if (entry.td_is_wrapped) {
-            bool expected_td_disabled = (entry.cls != ParamClass::NeedsPython);
-            if (!revalidate_wrapped_attr(tp, k_td, disabled_tf, false, expected_td_disabled)) {
-                still_valid = false;
-            }
-        }
-        if (still_valid && entry.tf_is_wrapped && tp != param_type) {
-            bool expected_tf_disabled = (entry.cls == ParamClass::PlainDisabled);
-            if (!revalidate_wrapped_attr(tp, k_tf, disabled_tf, true, expected_tf_disabled)) {
-                still_valid = false;
-            }
-        }
-        if (still_valid) {
-            return entry.cls;
-        }
-    }
-
-    if (!has_standard_type_lookup(tp, k_tf, k_td)) {
+    const TensorTypeDispatchInfo info = tensor_type_dispatch_info(tp);
+    if (!info.has_ordinary_meta_lookup() || !info.has_no_torch_dispatch()) {
         return ParamClass::NeedsPython;
     }
-
-    PyObject* raw_td = _PyType_Lookup(tp, k_td);
-    bool td_disabled = true;
-    bool td_wrapped = false;
-    if (!inspect_static_raw_attr(raw_td, disabled_tf, false, td_disabled, td_wrapped)) {
-        return ParamClass::NeedsPython;
-    }
-
-    ParamClass result = ParamClass::PlainDisabled;
-    bool tf_wrapped = false;
-    if (!td_disabled) {
-        result = ParamClass::NeedsPython;
-    } else if (tp == param_type) {
+    if (tp == param_type) {
         // Exact nn.Parameter never participates in __torch_function__
         // (matching PyTorch 2.11), even if nn.Parameter.__torch_function__
-        // is mutated; inheriting subclasses still inspect raw_tf below.
-        result = ParamClass::PlainDisabled;
-    } else {
-        PyObject* raw_tf = _PyType_Lookup(tp, k_tf);
-        bool tf_disabled = true;
-        if (!inspect_static_raw_attr(raw_tf, disabled_tf, true, tf_disabled, tf_wrapped)) {
+        // is mutated; inheriting subclasses still inspect info.tf below.
+        return ParamClass::PlainDisabled;
+    }
+    switch (info.tf) {
+        case TorchHookKind::Absent:
+        case TorchHookKind::Disabled:
+            return ParamClass::PlainDisabled;
+        case TorchHookKind::ActiveStatic:
+        case TorchHookKind::CanonicalTensorDefault:
+            return ParamClass::ActiveTFOnly;
+        case TorchHookKind::Dynamic:
+        default:
             return ParamClass::NeedsPython;
-        }
-        result = tf_disabled ? ParamClass::PlainDisabled : ParamClass::ActiveTFOnly;
     }
-
-    unsigned int ver_after = 0;
-    unsigned int mver_after = 0;
-    if (valid_type_version(tp, ver_after) && valid_type_version(meta, mver_after)) {
-        cache[slot] = {tp, meta, ver_after, mver_after, result, tf_wrapped, td_wrapped};
-    }
-    return result;
 }
 
 inline bool is_plain_mm_var(PyObject* obj, PyObject* tensor_type, PyObject* param_type,
-                            PyObject* disabled_tf, bool allow_disabled_tf = false) {
+                            bool allow_disabled_tf = false) {
     PyTypeObject* tp = Py_TYPE(obj);
-    if (tp == reinterpret_cast<PyTypeObject*>(tensor_type)) return true;
+    if (tp == reinterpret_cast<PyTypeObject*>(tensor_type)) {
+        const TensorTypeDispatchInfo info = tensor_type_dispatch_info(tp);
+        if (!info.has_ordinary_meta_lookup() || !info.has_no_torch_dispatch()) return false;
+        if (info.has_disabled_or_default_torch_function()) return true;
+        return allow_disabled_tf && g_tf_disabled_depth > 0
+            && info.tf == TorchHookKind::ActiveStatic;
+    }
     if (param_type && param_type != Py_None) {
         auto* pt = reinterpret_cast<PyTypeObject*>(param_type);
-        ParamClass cls = classify_param_subclass(tp, pt, disabled_tf);
+        ParamClass cls = classify_param_subclass(tp, pt);
         if (cls == ParamClass::PlainDisabled) return true;
         if (cls == ParamClass::ActiveTFOnly) {
             return allow_disabled_tf && g_tf_disabled_depth > 0;
@@ -421,14 +259,8 @@ PyObject* fast_matmul_dispatch(PyObject* a, PyObject* b, bool is_bmm,
             || !autocast_order
             || PyThreadState_GetID(PyThreadState_Get()) != thread_id
             || PyList_GET_SIZE(autocast_order) != 0
-            || !is_plain_mm_var(a, tensor_type, param_type,
-                resolve_canonical_disabled_tf(
-                    param_type && param_type != Py_None
-                        ? reinterpret_cast<PyTypeObject*>(param_type) : nullptr))
-            || !is_plain_mm_var(b, tensor_type, param_type,
-                resolve_canonical_disabled_tf(
-                    param_type && param_type != Py_None
-                        ? reinterpret_cast<PyTypeObject*>(param_type) : nullptr))
+            || !is_plain_mm_var(a, tensor_type, param_type)
+            || !is_plain_mm_var(b, tensor_type, param_type)
             || has_blocking_torch_wrapper_state(a)
             || has_blocking_torch_wrapper_state(b))
         return nullptr;
@@ -637,7 +469,6 @@ PyObject* fast_linear_call(PyObject* state, PyObject* const* args,
     PyTypeObject* t_tp = reinterpret_cast<PyTypeObject*>(ttype);
     PyTypeObject* p_tp = (ptype && ptype != Py_None)
         ? reinterpret_cast<PyTypeObject*>(ptype) : nullptr;
-    PyObject* disabled_tf = p_tp ? compat_fast_detail::resolve_canonical_disabled_tf(p_tp) : nullptr;
 
     auto get_self_fn = [&]() -> PyObject* {
         PyObject* weak_slot = PyTuple_GET_SIZE(state) > 8 ? PyTuple_GET_ITEM(state, 8) : Py_None;
@@ -652,6 +483,7 @@ PyObject* fast_linear_call(PyObject* state, PyObject* const* args,
     // b is non-participating or same subclass, and dispatch is active.
     if (args_ok && !kwnames && compat_fast_detail::g_tf_disabled_depth == 0
             && p_tp
+            && compat_fast_detail::is_plain_mm_var(x_obj, ttype, nullptr, false)
             && Py_TYPE(x_obj) == t_tp
             && Py_TYPE(w_obj) != t_tp
             && Py_TYPE(w_obj) != p_tp
@@ -660,11 +492,11 @@ PyObject* fast_linear_call(PyObject* state, PyObject* const* args,
             && !compat_fast_detail::has_custom_op_dispatch(x_obj)
             && !compat_fast_detail::has_custom_op_dispatch(w_obj)) {
         auto* w_tp = Py_TYPE(w_obj);
-        auto w_cls = compat_fast_detail::classify_param_subclass(w_tp, p_tp, disabled_tf);
+        auto w_cls = compat_fast_detail::classify_param_subclass(w_tp, p_tp);
         bool b_single_participant = (b_obj == Py_None
             || Py_TYPE(b_obj) == t_tp
             || Py_TYPE(b_obj) == w_tp
-            || compat_fast_detail::classify_param_subclass(Py_TYPE(b_obj), p_tp, disabled_tf)
+            || compat_fast_detail::classify_param_subclass(Py_TYPE(b_obj), p_tp)
                 == compat_fast_detail::ParamClass::PlainDisabled);
         if (w_cls == compat_fast_detail::ParamClass::ActiveTFOnly
                 && b_single_participant
@@ -720,10 +552,10 @@ PyObject* fast_linear_call(PyObject* state, PyObject* const* args,
             && accelerator_backend_id() == BackendId::Cuda
             && PyThreadState_GetID(PyThreadState_Get()) == tid
             && PyList_GET_SIZE(ac) == 0
-            && compat_fast_detail::is_plain_mm_var(x_obj, ttype, ptype, disabled_tf, true)
-            && compat_fast_detail::is_plain_mm_var(w_obj, ttype, ptype, disabled_tf, true)
+            && compat_fast_detail::is_plain_mm_var(x_obj, ttype, ptype, true)
+            && compat_fast_detail::is_plain_mm_var(w_obj, ttype, ptype, true)
             && (b_obj == Py_None
-                || compat_fast_detail::is_plain_mm_var(b_obj, ttype, ptype, disabled_tf, true))
+                || compat_fast_detail::is_plain_mm_var(b_obj, ttype, ptype, true))
             && !compat_fast_detail::has_blocking_torch_wrapper_state(x_obj)
             && !compat_fast_detail::has_blocking_torch_wrapper_state(w_obj)
             && !compat_fast_detail::has_custom_op_dispatch(x_obj)
@@ -839,8 +671,17 @@ PyObject* fast_linear_call(PyObject* state, PyObject* const* args,
                 continue;
             }
             PyTypeObject* a_tp = Py_TYPE(a);
-            if (a_tp == t_tp) continue;
-            if (p_tp && compat_fast_detail::classify_param_subclass(a_tp, p_tp, disabled_tf)
+            if (a_tp == t_tp) {
+                const TensorTypeDispatchInfo t_info = tensor_type_dispatch_info(a_tp);
+                if (t_info.has_ordinary_meta_lookup()
+                        && t_info.has_no_torch_dispatch()
+                        && t_info.has_disabled_or_default_torch_function()) {
+                    continue;
+                }
+                may_have_tf = true;
+                break;
+            }
+            if (p_tp && compat_fast_detail::classify_param_subclass(a_tp, p_tp)
                     == compat_fast_detail::ParamClass::PlainDisabled) {
                 continue;
             }
@@ -891,10 +732,6 @@ PyObject* make_fast_tensor_matmul(PyObject* fallback, PyObject* tensor_type,
     tmm_replace_ref(tmm_fallback, fallback);
     tmm_replace_ref(tmm_tensor_type, tensor_type);
     tmm_replace_ref(tmm_param_type, param_type == Py_None ? nullptr : param_type);
-    if (param_type && param_type != Py_None) {
-        compat_fast_detail::resolve_canonical_disabled_tf(
-            reinterpret_cast<PyTypeObject*>(param_type));
-    }
     tmm_replace_ref(tmm_autocast_order, autocast_order);
     tmm_replace_ref(tmm_mm_prov, cublas_matmul_provider == Py_None ? nullptr : cublas_matmul_provider);
     tmm_replace_ref(tmm_bmm_prov, cublas_bmm_provider == Py_None ? nullptr : cublas_bmm_provider);
@@ -917,10 +754,6 @@ PyObject* make_fast_linear(PyObject* fallback, PyObject* tensor_type,
     static PyMethodDef def = {"linear", reinterpret_cast<PyCFunction>(fast_linear_call),
         METH_FASTCALL | METH_KEYWORDS,
         "linear($self, /, input, weight, bias=None)\n--\n\nApplies a linear transformation."};
-    if (param_type && param_type != Py_None) {
-        compat_fast_detail::resolve_canonical_disabled_tf(
-            reinterpret_cast<PyTypeObject*>(param_type));
-    }
     uint64 tid = PyThreadState_GetID(PyThreadState_Get());
     PyObjHolder tid_obj(PyLong_FromUnsignedLongLong(tid));
     PyObjHolder weak_slot(PyList_New(1));

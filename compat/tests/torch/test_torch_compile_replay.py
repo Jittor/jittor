@@ -298,12 +298,93 @@ class TestCompileReplayCuda(_Case, unittest.TestCase):
                 return torch.cat((x + 2, x * 3)).cuda()
 
             compiled = torch.compile(apply, mode="reduce-overhead")
+            saved = []
             for offset in range(6):
                 x = torch.tensor([offset, offset + 1], device="cpu")
                 out = compiled(x)
                 self.assertEqual(out.device.type, "cuda")
-                self.assertEqual(out.tolist(), [offset + 2, offset + 3, 3 * offset, 3 * (offset + 1)])
+                expected = [offset + 2, offset + 3, 3 * offset, 3 * (offset + 1)]
+                self.assertEqual(out.tolist(), expected)
+                saved.append((out, expected))
             self.assertGreater(compiled.stats["graph"], 0, compiled.graph_refused)
+            # Host-prefix staging isolation: earlier returned outputs are not
+            # overwritten when subsequent graph replays update the prefix.
+            for out, expected in saved:
+                self.assertEqual(out.tolist(), expected)
+
+    def test_small_computed_host_concat_view_feeds_a_cuda_graph(self):
+        with torch.no_grad(), jt.flag_scope(backend_fallback="error"):
+            def apply(x):
+                return torch.cat((x + 2, x * 3)).cuda().view(2, 2)
+
+            compiled = torch.compile(apply, mode="reduce-overhead")
+            saved = []
+            for offset in range(6):
+                x = torch.tensor([offset, offset + 1], device="cpu")
+                out = compiled(x)
+                self.assertEqual(out.device.type, "cuda")
+                expected = [[offset + 2, offset + 3], [3 * offset, 3 * (offset + 1)]]
+                self.assertEqual(out.tolist(), expected)
+                saved.append((out, expected))
+            self.assertGreater(compiled.stats["graph"], 0, compiled.graph_refused)
+            for out, expected in saved:
+                self.assertEqual(out.tolist(), expected)
+
+    def test_aliased_outputs_preserve_same_call_storage_aliasing_across_graph_replay(self):
+        with torch.no_grad(), jt.flag_scope(backend_fallback="error"):
+            # Host-prefix concat returning (z, z.view(2, 2)) must replay via CUDA
+            # graph, preserve live same-call aliasing in both directions, and keep
+            # earlier calls isolated from later replays.
+            def apply_host_view(x):
+                z = torch.cat((x + 2, x * 3)).cuda()
+                return z, z.view(2, 2)
+
+            compiled = torch.compile(apply_host_view, mode="reduce-overhead")
+            saved = []
+            for offset in range(6):
+                x = torch.tensor([4.0 + offset, 5.0 + offset], device="cpu")
+                z, view = compiled(x)
+                exp = [6.0 + offset, 7.0 + offset, 12.0 + 3.0 * offset, 15.0 + 3.0 * offset]
+                self.assertEqual(z.tolist(), exp)
+                self.assertEqual(view.tolist(), [exp[:2], exp[2:]])
+                z.add_(10.0)
+                exp2 = [v + 10.0 for v in exp]
+                self.assertEqual(view.tolist(), [exp2[:2], exp2[2:]])
+                view.add_(5.0)
+                exp3 = [v + 5.0 for v in exp2]
+                self.assertEqual(z.tolist(), exp3)
+                saved.append((z, view, exp3))
+            self.assertGreater(compiled.stats["graph"], 0, compiled.graph_refused)
+            for z_old, view_old, exp3 in saved:
+                self.assertEqual(z_old.tolist(), exp3)
+                self.assertEqual(view_old.tolist(), [exp3[:2], exp3[2:]])
+
+            # Reversed order (view first, contiguous owner second) and non-contiguous transpose.
+            def apply_rev_and_t(x):
+                z = (x * 2.0 + 1.0).view(2, 2)
+                return z.t(), z
+
+            compiled_t = torch.compile(apply_rev_and_t, mode="reduce-overhead")
+            for offset in range(6):
+                x = torch.tensor([1.0 + offset, 2.0, 3.0, 4.0], device="cuda")
+                zt, z = compiled_t(x)
+                z.add_(10.0)
+                self.assertEqual(zt.tolist(), z.t().tolist())
+            self.assertGreater(compiled_t.stats["graph"], 0, compiled_t.graph_refused)
+
+            # Overlapping slices without a single covering returned output must
+            # decline capture and preserve eager aliasing on every call.
+            def apply_overlap(x):
+                z = x * 2.0 + 1.0
+                return z[:3], z[1:]
+
+            compiled_ov = torch.compile(apply_overlap, mode="reduce-overhead")
+            for offset in range(6):
+                x = torch.tensor([1.0 + offset, 2.0, 3.0, 4.0], device="cuda")
+                a, b = compiled_ov(x)
+                a.add_(10.0)
+                self.assertEqual(b[:2].tolist(), a[1:].tolist())
+            self.assertIsNotNone(compiled_ov.refused)
 
     def test_step_guards_small_tensor_reads_used_by_python(self):
         with torch.no_grad(), jt.flag_scope(backend_fallback="error"):

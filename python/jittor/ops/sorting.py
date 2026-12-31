@@ -53,6 +53,34 @@ class _MedianGradient(Function):
         return jt.ternary(self.matches, portion, 0).cast(dout.dtype), None, None
 
 
+def _propagate_dim_median_nan(x, v, idx, axis, keepdim):
+    import jittor as jt
+    from jittor._core.var import device_scope_like
+    if not isinstance(x, Var) or not x.dtype.is_float() or int(x.numel()) == 0:
+        return v, idx
+    rank = x.ndim
+    dim_len = int(x.shape[axis])
+    if dim_len <= 0:
+        return v, idx
+    keep_shape = tuple(1 if i == axis else int(x.shape[i]) for i in range(rank))
+    out_shape = keep_shape if keepdim else tuple(
+        int(x.shape[i]) for i in range(rank) if i != axis
+    )
+    with device_scope_like(x, prefer_reference=True):
+        nan_mask = jt.isnan(x)
+        has_nan = nan_mask.any(dim=axis, keepdims=True)
+        pos_shape = tuple(dim_len if i == axis else 1 for i in range(rank))
+        pos = jt.index((dim_len,), dim=0, dtype="int64").reshape(pos_shape).broadcast(x.shape)
+        sentinel = jt.full(x.shape, dim_len, dtype="int64")
+        first_nan = jt.ternary(nan_mask, pos, sentinel).min(dim=axis, keepdims=True).int64()
+        idx_keep = idx.int64() if keepdim else idx.int64().reshape(keep_shape)
+        idx_keep = jt.ternary(has_nan, first_nan, idx_keep)
+        v_keep = jt.gather(x, axis, idx_keep)
+        if not keepdim:
+            return v_keep.reshape(out_shape), idx_keep.reshape(out_shape)
+        return v_keep, idx_keep
+
+
 def _full_median_result(x, selected, keepdim):
     import jittor as jt
     value = selected.reshape(())
@@ -97,25 +125,28 @@ def median(x, dim=None, keepdim=False, keepdims=False):
         )
     res = _try_backend_order(x, dim, 0, False, 2, keepdim)
     if res is not None:
-        v = res[0]
+        v, idx = res[0], res[1]
         if full_reduction:
             return _full_median_result(orig_x, v, keepdim)
         if x.ndim == 1 and not keepdim:
-            return v.reshape(())
+            v, idx = v.reshape(()), idx.reshape(())
+        v, _ = _propagate_dim_median_nan(x, v, idx, dim, keepdim)
         return v
     fast_m = try_dispatch("tensor.median", orig_x if full_reduction else x, None if full_reduction else dim, False if full_reduction else keepdim)
     if fast_m is not None:
         if full_reduction:
             return _full_median_result(orig_x, fast_m, keepdim)
-        v = fast_m[0]
+        v, idx = fast_m[0], fast_m[1]
         if x.ndim == 1 and not keepdim:
-            return v.reshape(())
+            v, idx = v.reshape(()), idx.reshape(())
+        v, _ = _propagate_dim_median_nan(x, v, idx, dim, keepdim)
         return v
 
     sorted_result = jt.argsort(x, dim)
     if isinstance(sorted_result, (tuple, list)):
-        _, values = sorted_result
+        indices, values = sorted_result
     else:
+        indices = sorted_result
         values = jt.gather(x, dim, sorted_result)
 
     slices = [slice(None)] * x.ndim
@@ -124,9 +155,12 @@ def median(x, dim=None, keepdim=False, keepdims=False):
         slices[dim] = slice(k, k + 1)
     else:
         slices[dim] = k
-    out = values[tuple(slices)]
+    window = tuple(slices)
+    out = values[window]
     if full_reduction:
         return _full_median_result(orig_x, out, keepdim)
+    idx = indices[window].int64()
+    out, _ = _propagate_dim_median_nan(x, out, idx, dim, keepdim)
     return out
 
 
@@ -213,6 +247,14 @@ def unique(
     indice = code((input_flatten.shape[0], ), 'int32', [input_flatten],
         cpu_header='''
         #include <algorithm>
+        #include <type_traits>
+        #include "type/fp_class_compute.h"
+        template <typename T>
+        inline typename std::enable_if<std::is_integral<T>::value, bool>::type
+        _jt_unique_isnan(T) { return false; }
+        template <typename T>
+        inline typename std::enable_if<!std::is_integral<T>::value, bool>::type
+        _jt_unique_isnan(T x) { return ::jittor::_fp_isnan(x); }
         ''',
         cpu_src='''
         @alias(input_flatten, in0)
@@ -220,14 +262,18 @@ def unique(
 
         int dimlen = input_flatten_shape0, dimsize = input_flatten_shape1;
         for(int i = 0; i < dimlen; ++i) @indice(i) = i;
-        // input_flatten_type, not int. Truncating the key made 1.5 and 1.2
-        // compare equal, so the duplicate-dropping pass -- which only
-        // merges *neighbours* -- left both in the output, unsorted.
         std::sort(&@indice(0), &@indice(dimlen), [&](int a, int b){
             for(int i = 0; i < dimsize; ++i) {
                 input_flatten_type lhs = @input_flatten(a, i),
                                    rhs = @input_flatten(b, i);
-                if (lhs != rhs) return lhs < rhs;
+                bool lhs_nan = _jt_unique_isnan(lhs),
+                     rhs_nan = _jt_unique_isnan(rhs);
+                if (lhs_nan || rhs_nan) {
+                    if (lhs_nan && rhs_nan) continue;
+                    return rhs_nan;
+                }
+                if (lhs < rhs) return true;
+                if (rhs < lhs) return false;
             }
             return false;
         });

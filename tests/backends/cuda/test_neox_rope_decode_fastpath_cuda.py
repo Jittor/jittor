@@ -239,8 +239,8 @@ class TestNeoxRopeDecodeFastpathCuda(unittest.TestCase):
 
                 self.assertTrue(cos_b.is_finished)
                 self.assertFalse(cos_b._storage_is_contiguous())
-                # Raw _neox_rope misses because finished broadcast view shape != sin_base shape.
-                self.assertIsNone(jt.core._neox_rope(x, cos_b, sin_base))
+                # Raw _neox_rope collapses finished stride-0 broadcast views to match sin_base.
+                self.assertTrue(jt.core._neox_rope(x, cos_b, sin_base))
 
                 ref = _neox_rope_ref_np(
                     x.float32().numpy(),

@@ -12,6 +12,11 @@ namespace jittor {
 namespace fast_ops_detail {
 
 __device__ __forceinline__ float f_signed_powf(float x, float y) {
+    if (y == 2.0f) return x * x;
+    if (y == 1.0f) return x;
+    if (y == 0.0f) return 1.0f;
+    if (y == 3.0f) return (x * x) * x;
+    if (y == -1.0f) return 1.0f / x;
     if (x < 0.0f && ::floorf(y) == y)
         return ::powf(-x, y) * (::fmodf(y, 2.0f) != 0.0f ? -1.0f : 1.0f);
     return ::powf(x, y);

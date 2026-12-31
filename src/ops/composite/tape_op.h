@@ -67,6 +67,7 @@ struct Tapes final : Op {
         GradCallback&& grad_callback
     );
     const char* name() const override { return "tapes"; }
+    bool allows_real_inputs_in_meta() const override { return true; }
     void grads(Var** douts, VarPtr* dins) override;
 };
 

@@ -713,6 +713,11 @@ def layer_norm(
     eps: float = 1e-5,
     elementwise_affine: bool = True,
 ):
+    dispatch = getattr(x, '_jt_op_dispatch', None) or getattr(weight, '_jt_op_dispatch', None) or getattr(bias, '_jt_op_dispatch', None)
+    if dispatch is not None:
+        w_arg = None if (type(weight) in (int, float) and weight == 1) else weight
+        b_arg = None if (type(bias) in (int, float) and bias == 0) else bias
+        return dispatch('layer_norm', x, normalized_shape, w_arg, b_arg, eps)
     try:
         if (
             _ACL_FAST_LAYER_NORM is not None

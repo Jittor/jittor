@@ -462,8 +462,15 @@ class DistributionConstructor(DistributionMethod):
                     continue
                 if isinstance(value, (int, float, bool)):
                     scalar_param_names.append(name)
-                dtype = state.target.get_default_dtype() if isinstance(value, (int, float)) else None
-                bound.arguments[name] = state.target.as_tensor(value, dtype=dtype)
+                if isinstance(value, (int, float, bool)) and reference is not None:
+                    dev = reference.device
+                    dtype = reference.dtype if reference.is_floating_point() else (
+                        state.target.get_default_dtype() if isinstance(value, (int, float)) else None
+                    )
+                else:
+                    dev = None
+                    dtype = state.target.get_default_dtype() if isinstance(value, (int, float)) else None
+                bound.arguments[name] = state.target.as_tensor(value, dtype=dtype, device=dev)
             if original in (state.native.Categorical.__init__, state.native.OneHotCategorical.__init__):
                 if (bound.arguments.get("probs") is None) == (bound.arguments.get("logits") is None):
                     raise ValueError("Either `probs` or `logits` must be specified, but not both.")

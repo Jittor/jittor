@@ -155,6 +155,7 @@ _DISPATCH_CONTEXT_NATIVE = None
 #: bound: the same walk over the arguments, placement query and candidate
 #: loop as `select_kernel` below, without a frame per step.
 _NATIVE_SELECT = None
+_NATIVE_SELECT_FN = None
 #: The native Var's own `dtype` getter. A frontend tensor type overrides
 #: `dtype` with a Python property returning its framework's dtype object; the
 #: dispatcher only needs the name, and reading it here skips that property --
@@ -197,7 +198,7 @@ def native_rule(rule):
 
 def _bind_native_select():
     """Hand the registry's resolver to the native selection loop."""
-    global _NATIVE_SELECT
+    global _NATIVE_SELECT, _NATIVE_SELECT_FN
     if _VAR_TYPE is None:
         _bind_core()
     core = sys.modules["jittor"].core
@@ -212,6 +213,7 @@ def _bind_native_select():
         for predicate, rule in _NATIVE_RULES.items():
             core._kernel_select_native_rule(predicate, rule)
         _NATIVE_SELECT = core._kernel_select
+        _NATIVE_SELECT_FN = _NATIVE_SELECT
     return _NATIVE_SELECT
 
 
@@ -444,6 +446,9 @@ def try_dispatch(op, *args, **kwargs):
     else:
         implementation = select_kernel(op, *args, **kwargs)
     return None if implementation is None else implementation(*args, **kwargs)
+
+
+_NATIVE_TRY_DISPATCH_OWNER = try_dispatch
 
 
 def _is_registered(op):

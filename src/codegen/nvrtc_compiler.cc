@@ -487,6 +487,12 @@ static bool is_signed_int_dtype(NvrtcDType dt) {
         || dt == NvrtcDType::I32 || dt == NvrtcDType::I64;
 }
 
+static bool is_unsigned_int_dtype(NvrtcDType dt) {
+    return dt == NvrtcDType::U8 || dt == NvrtcDType::U16
+        || dt == NvrtcDType::U32 || dt == NvrtcDType::U64
+        || dt == NvrtcDType::BOOL;
+}
+
 static const char* storage_ctype(NvrtcDType dt) {
     switch (dt) {
         case NvrtcDType::F32: return "float";
@@ -967,33 +973,48 @@ static std::string emit_binary_expr(
     }
 
     if (op == ns_pow) {
+        auto emit_pow_f32 = [&]() -> std::string {
+            const std::string fx = emit_as_float(x, tx);
+            if (is_signed_int_dtype(ty))
+                return "_jt_signed_pow_f32_i64(" + fx + ", ((long long)(" + y + ")))";
+            if (is_unsigned_int_dtype(ty))
+                return "_jt_signed_pow_f32_u64(" + fx + ", ((unsigned long long)(" + y + ")))";
+            return "_jt_signed_pow_f32(" + fx + ", " + emit_as_float(y, ty) + ")";
+        };
+        auto emit_pow_f64 = [&]() -> std::string {
+            const std::string dx = emit_as_double(x, tx);
+            if (is_signed_int_dtype(ty))
+                return "_jt_signed_pow_f64_i64(" + dx + ", ((long long)(" + y + ")))";
+            if (is_unsigned_int_dtype(ty))
+                return "_jt_signed_pow_f64_u64(" + dx + ", ((unsigned long long)(" + y + ")))";
+            return "_jt_signed_pow_f64(" + dx + ", " + emit_as_double(y, ty) + ")";
+        };
         if (is_half_dtype(tz)) {
-            return emit_from_float(
-                "_jt_signed_pow_f32(" + emit_as_float(x, tx) + ", " + emit_as_float(y, ty) + ")", tz);
+            return emit_from_float(emit_pow_f32(), tz);
         }
         if (tz == NvrtcDType::F32) {
-            auto needs_f64_pow = [](NvrtcDType dt) {
-                return dt == NvrtcDType::I32 || dt == NvrtcDType::U32
-                    || dt == NvrtcDType::I64 || dt == NvrtcDType::U64;
-            };
-            if (needs_f64_pow(tx) || needs_f64_pow(ty)) {
-                return "((float)_jt_signed_pow_f64(" + emit_as_double(x, tx) + ", " + emit_as_double(y, ty) + "))";
-            }
-            const std::string f32_exp = emit_as_float(y, ty);
-            const std::string f32_base = emit_as_float(x, tx);
-#ifndef IS_ROCM
-            if (tx == NvrtcDType::F32) {
-                const std::string base = emit_as_double(x, tx);
-                return "((" + f32_exp + " == 2.0f) ? __fmul_rn(" + f32_base + ", " + f32_base
-                    + ") : ((" + f32_exp + " == 3.0f) ? (float)(" + base + " * " + base
-                    + " * " + base + ") : _jt_signed_pow_f32(" + f32_base + ", " + f32_exp + ")))";
-            }
-#endif
-            return "_jt_signed_pow_f32(" + f32_base + ", " + f32_exp + ")";
+            return emit_pow_f32();
         }
-        // Match common_op_type_cuda_map: float64 and integer pow compute in double then cast to tz
-        std::string d = "_jt_signed_pow_f64(" + emit_as_double(x, tx) + ", " + emit_as_double(y, ty) + ")";
-        if (tz == NvrtcDType::F64) return d;
+        if (tz == NvrtcDType::F64) return emit_pow_f64();
+        if (!is_float_dtype(tz) && !is_float_dtype(tx) && !is_float_dtype(ty)) {
+            const std::string b_expr = is_signed_int_dtype(tx)
+                ? ("((unsigned long long)(long long)(" + x + "))")
+                : ("((unsigned long long)(" + x + "))");
+            const std::string e_expr = is_signed_int_dtype(ty)
+                ? ("((unsigned long long)(long long)(" + y + "))")
+                : ("((unsigned long long)(" + y + "))");
+            const std::string base_neg1 = is_signed_int_dtype(tx)
+                ? ("(((long long)(" + x + ")) == -1ll)")
+                : "false";
+            const std::string exp_neg = is_signed_int_dtype(ty)
+                ? ("(((long long)(" + y + ")) < 0ll)")
+                : "false";
+            std::string call = "_jt_pow_int(" + b_expr + ", " + e_expr + ", " + base_neg1 + ", " + exp_neg + ")";
+            if (tz == NvrtcDType::BOOL)
+                return "((unsigned char)(" + call + " != 0ull))";
+            return "((" + std::string(storage_ctype(tz)) + ")(" + call + "))";
+        }
+        std::string d = emit_pow_f64();
         return "((" + std::string(storage_ctype(tz)) + ")(" + d + "))";
     }
 
@@ -1190,15 +1211,106 @@ __device__ __forceinline__ double _jt_max_f64(double a, double b) {
 __device__ __forceinline__ double _jt_min_f64(double a, double b) {
     return ((a < b) | (a != a)) ? a : b;
 }
+__device__ __forceinline__ unsigned long long _jt_pow_int(
+    unsigned long long b, unsigned long long e, bool base_neg1, bool exp_neg
+) {
+    if (e == 0ull) return 1ull;
+    if (b == 1ull) return 1ull;
+    if (base_neg1) return (e & 1ull) ? (unsigned long long)(-1ll) : 1ull;
+    if (exp_neg) return 0ull;
+    if (b == 0ull) return 0ull;
+    unsigned long long res = 1ull;
+    while (e > 0ull) {
+        if (e & 1ull) res *= b;
+        e >>= 1;
+        if (e > 0ull) b *= b;
+    }
+    return res;
+}
 __device__ __forceinline__ float _jt_signed_pow_f32(float x, float y) {
+    if (y == 2.0f) return x * x;
+    if (y == 1.0f) return x;
+    if (y == 0.0f) return 1.0f;
+    if (y == 3.0f) return (x * x) * x;
+    if (y == -1.0f) return 1.0f / x;
     if (x < 0.0f && floorf(y) == y)
         return powf(-x, y) * (fmodf(y, 2.0f) != 0.0f ? -1.0f : 1.0f);
     return powf(x, y);
 }
+__device__ __forceinline__ float _jt_signed_pow_f32_i64(float x, long long y) {
+    if (y == 2ll) return x * x;
+    if (y == 1ll) return x;
+    if (y == 0ll) return 1.0f;
+    if (y == 3ll) return (x * x) * x;
+    if (y == -1ll) return 1.0f / x;
+    const bool odd = (y & 1ll) != 0ll;
+    if (x == 0.0f) {
+        const bool neg = (copysignf(1.0f, x) < 0.0f) && odd;
+        if (y < 0ll) return neg ? -__int_as_float(0x7f800000) : __int_as_float(0x7f800000);
+        return neg ? -0.0f : 0.0f;
+    }
+    if (x < 0.0f) {
+        float r = powf(-x, (float)y);
+        return odd ? -r : r;
+    }
+    return powf(x, (float)y);
+}
+__device__ __forceinline__ float _jt_signed_pow_f32_u64(float x, unsigned long long y) {
+    if (y == 2ull) return x * x;
+    if (y == 1ull) return x;
+    if (y == 0ull) return 1.0f;
+    if (y == 3ull) return (x * x) * x;
+    const bool odd = (y & 1ull) != 0ull;
+    if (x == 0.0f)
+        return ((copysignf(1.0f, x) < 0.0f) && odd) ? -0.0f : 0.0f;
+    if (x < 0.0f) {
+        float r = powf(-x, (float)y);
+        return odd ? -r : r;
+    }
+    return powf(x, (float)y);
+}
 __device__ __forceinline__ double _jt_signed_pow_f64(double x, double y) {
+    if (y == 2.0) return x * x;
+    if (y == 1.0) return x;
+    if (y == 0.0) return 1.0;
+    if (y == 3.0) return (x * x) * x;
+    if (y == -1.0) return 1.0 / x;
     if (x < 0.0 && floor(y) == y)
         return pow(-x, y) * (fmod(y, 2.0) != 0.0 ? -1.0 : 1.0);
     return pow(x, y);
+}
+__device__ __forceinline__ double _jt_signed_pow_f64_i64(double x, long long y) {
+    if (y == 2ll) return x * x;
+    if (y == 1ll) return x;
+    if (y == 0ll) return 1.0;
+    if (y == 3ll) return (x * x) * x;
+    if (y == -1ll) return 1.0 / x;
+    const bool odd = (y & 1ll) != 0ll;
+    if (x == 0.0) {
+        const bool neg = (copysign(1.0, x) < 0.0) && odd;
+        const double inf = (double)__int_as_float(0x7f800000);
+        if (y < 0ll) return neg ? -inf : inf;
+        return neg ? -0.0 : 0.0;
+    }
+    if (x < 0.0) {
+        double r = pow(-x, (double)y);
+        return odd ? -r : r;
+    }
+    return pow(x, (double)y);
+}
+__device__ __forceinline__ double _jt_signed_pow_f64_u64(double x, unsigned long long y) {
+    if (y == 2ull) return x * x;
+    if (y == 1ull) return x;
+    if (y == 0ull) return 1.0;
+    if (y == 3ull) return (x * x) * x;
+    const bool odd = (y & 1ull) != 0ull;
+    if (x == 0.0)
+        return ((copysign(1.0, x) < 0.0) && odd) ? -0.0 : 0.0;
+    if (x < 0.0) {
+        double r = pow(-x, (double)y);
+        return odd ? -r : r;
+    }
+    return pow(x, (double)y);
 }
 __device__ __forceinline__ float _jt_floor_div_f32(float x, float y) {
     if (y == 0.0f) return x / y;

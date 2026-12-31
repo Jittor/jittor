@@ -15,7 +15,6 @@
 
 namespace jittor {
 
-DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 TapeOp::TapeOp(Var* x) {
     set_flag(OpFlags::_cpu);
@@ -100,10 +99,6 @@ Tapes::Tapes(
     vector<Var*> tin(taped_inputs.size());
     for (int i=0; i<taped_inputs.size(); i++) {
         tin[i] = taped_inputs[i]->var->input()->inputs().front();
-        tin[i]->refresh_alias_requires_grad();
-        // Check before connecting any external graph edges: a rejected view
-        // must not leave neighbours pointing at a partially constructed Tapes.
-        if (!runtime_flag_no_grad()) tin[i]->check_alias_history();
     }
     
 
@@ -113,29 +108,60 @@ Tapes::Tapes(
         |                                         ^
         +---> tapes ------------------------------+
     */
-    // set tape output
+    // Validate output tapes before creating any graph edges.
     for (int i=0; i<taped_outputs.size(); i++) {
-        VarPtr out(0, taped_outputs[i]->var->dtype());
-        out->add_inputs({this});
         auto v = taped_outputs[i]->var;
         auto op = v->input();
         // Wiring a new input into a tape that already ran corrupts its
         // liveness bookkeeping; fail loudly instead.
         ASSERT(op && !op->is_finished())
             << "tape output" << i << "must still be pending when taped together";
-        op->add_inputs(vector<Node*>{out.ptr});
+    }
+    // set tape output (defer attaching to external output TapeOps until init() succeeds)
+    vector<VarPtr> tape_outs;
+    tape_outs.reserve(taped_outputs.size());
+    for (int i=0; i<taped_outputs.size(); i++) {
+        VarPtr out(0, taped_outputs[i]->var->dtype());
+        out->add_inputs({this});
+        tape_outs.push_back(move(out));
     }
     // set tapes input 
     add_inputs(tin);
     // Grouped custom backward uses the same construction-time eligibility
     // as ordinary Ops. In particular a publicly trainable, unrecorded view
     // must not acquire an input edge just because another taped input has one.
-    init();
-    // Clear _must_stay_pending on output tapes only after Tapes is fully wired
-    // and initialized so an exception above leaves them protected from early flush.
+    try {
+        init();
+    } catch (...) {
+        // Detach this partially constructed node cleanly without triggering
+        // Node::free(this) (C++ exception unwind owns deleting `this`).
+        flags.set(NodeFlags::_queued_for_free, 1);
+        release_inputs();
+        for (auto& out : tape_outs)
+            out->release_inputs();
+        throw;
+    }
+    // Mark the 0-element autograd bridge outputs and Tapes itself as meta only
+    // when every forward output is meta. Whenever any forward output is real,
+    // exec_runner executes Tapes and allocates every bridge output, so all
+    // bridge outputs must remain non-meta (real 0-byte handles).
+    bool any_real_output = false;
+    bool any_meta_output = false;
     for (int i=0; i<taped_outputs.size(); i++) {
-        if (auto* op = taped_outputs[i]->var->input())
+        if (taped_outputs[i]->var->is_meta) any_meta_output = true;
+        else any_real_output = true;
+    }
+    const bool tapes_meta = (!any_real_output && any_meta_output);
+    for (int i=0; i<taped_outputs.size(); i++)
+        tape_outs[i]->is_meta = tapes_meta;
+    cached_meta_state = tapes_meta ? 1 : 0;
+    // Wire output bridge edges and clear _must_stay_pending only after Tapes is
+    // fully initialized so an exception above leaves external TapeOps untouched.
+    for (int i=0; i<taped_outputs.size(); i++) {
+        if (auto* op = taped_outputs[i]->var->input()) {
+            op->add_inputs(vector<Node*>{tape_outs[i].ptr});
             op->set_flag(OpFlags::_must_stay_pending, 0);
+        }
     }
     // stop grad for input and output
     for (int i=0; i<taped_inputs.size(); i++) {
@@ -159,20 +185,27 @@ Tapes::Tapes(
     set_flag(OpFlags::_manual_device);
     callback = move(grad_callback);
 
-    for (Var* in : raw_inputs) {
-        in->refresh_alias_requires_grad();
-        if (!runtime_flag_no_grad()) in->check_alias_history();
-    }
-    VarPtr out(0, taped_output->var->dtype());
-    out->add_inputs({this});
+    // Alias history and device/meta checks run inside rollback-protected init().
     auto v = taped_output->var;
     auto op = v->input();
     ASSERT(op && !op->is_finished())
         << "tape output must still be pending when taped together";
-    op->add_inputs(vector<Node*>{out.ptr});
+    VarPtr out(0, taped_output->var->dtype());
+    out->add_inputs({this});
 
     add_inputs(raw_inputs);
-    init();
+    try {
+        init();
+    } catch (...) {
+        flags.set(NodeFlags::_queued_for_free, 1);
+        release_inputs();
+        out->release_inputs();
+        throw;
+    }
+    const bool out_meta = taped_output->var->is_meta;
+    out->is_meta = out_meta;
+    cached_meta_state = out_meta ? 1 : 0;
+    op->add_inputs(vector<Node*>{out.ptr});
     op->set_flag(OpFlags::_must_stay_pending, 0);
     taped_output->var->input()->inputs().front()->set_stop_grad();
 }

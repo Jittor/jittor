@@ -30,7 +30,14 @@ def __iter__(x):
 
 
 def __contains__(x, key):
-    return bool((x == key).any())
+    if not isinstance(key, (Var, int, float, bool, complex, np.number, np.bool_)):
+        raise RuntimeError(
+            f"Tensor.__contains__ only supports Tensor or scalar, but you passed in a {type(key)}."
+        )
+    res = x == key
+    if isinstance(res, bool):
+        return res
+    return bool(res.any())
 
 
 def new(x, *args):
@@ -41,6 +48,8 @@ def new(x, *args):
 
 
 def __index__(x):
+    if int(x.numel()) != 1 or not (x.dtype.is_int() or x.dtype.is_bool()):
+        raise TypeError("only integer tensors of a single element can be converted to an index")
     if x.placement_backend in (1, 2):
         from jittor._runtime.host_cache import try_index_from_view
 
@@ -50,16 +59,19 @@ def __index__(x):
     return int(x.item())
 
 
-def tolist(x):
+def _cached_tolist(x):
     # Floating point lists never use the integer iteration cache. Keep
     # this common case off the lazy import and storage validation path.
     if not x.dtype.is_float() and x.ndim == 1 and x.placement_backend in (1, 2):
         from jittor._runtime.host_cache import try_small_tolist
 
-        values = try_small_tolist(x)
-        if values is not None:
-            return values
-    return x.numpy().tolist()
+        return try_small_tolist(x)
+    return None
+
+
+def tolist(x):
+    cached = _cached_tolist(x)
+    return cached if cached is not None else x.numpy().tolist()
 
 
 def contiguous(x): return _native_ops.contiguous(x)

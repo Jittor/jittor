@@ -6,10 +6,12 @@
 // ***************************************************************
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include "core/var.h"
 #include "ops/binary_op.h"
 #include "ops/layout_propagation.h"
 #include "ops/broadcast_to_op.h"
+#include "ops/unary_op.h"
 #include "ops/op_register.h"
 #include "ops/composite/array_op.h"
 #include "ops/rocm_rotary_fusion.h"
@@ -1143,14 +1145,192 @@ VarPtr BinaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     }
     if (ns == ns_pow) {
         if (v_index == 0) {
-            // dout * y * x^(y-1)
+            struct ExtractedPyScalar {
+                bool is_int = false;
+                int64 ival = 0;
+                double fval = 0.0;
+            };
+            auto try_extract_python_scalar = [](Var* var, ExtractedPyScalar& out_s) -> bool {
+                Var* cur = var;
+                NanoString cast_dt = ns_void;
+                int cast_hops = 0;
+                for (int depth = 0; depth < 6 && cur; ++depth) {
+                    if (cur->flag(VarFlags::_python_number)) break;
+                    if (cur->is_finished()) return false;
+                    Op* prod = cur->input();
+                    if (!prod) return false;
+                    if (prod->is_op(op_ids::broadcast_to())) {
+                        auto* bc = static_cast<BroadcastToOp*>(prod);
+                        if (bc->inputs().size() != 1) return false;
+                        cur = bc->x;
+                        continue;
+                    }
+                    if (cast_hops < 1 && prod->is_op(op_ids::unary())) {
+                        auto* uop = static_cast<UnaryOp*>(prod);
+                        if (uop->ns != ns_cast) return false;
+                        cast_dt = cur->dtype();
+                        ++cast_hops;
+                        cur = uop->x;
+                        continue;
+                    }
+                    return false;
+                }
+                if (!cur || !cur->flag(VarFlags::_python_number)
+                        || cur->num != 1 || cur->is_meta)
+                    return false;
+                Op* prod = cur->input();
+                if (!prod || !prod->is_op(op_ids::array())) return false;
+                auto* aop = static_cast<ArrayOp*>(prod);
+                if (!aop->host_value_known()) return false;
+                const NanoString dt = cur->dtype();
+                ExtractedPyScalar raw{};
+                if (dt == ns_int32) {
+                    int64 v = static_cast<int64>(*aop->ptr<int32>());
+                    raw = {true, v, static_cast<double>(v)};
+                } else if (dt == ns_int64) {
+                    int64 v = *aop->ptr<int64>();
+                    raw = {true, v, static_cast<double>(v)};
+                } else if (dt == ns_int16) {
+                    int64 v = static_cast<int64>(*aop->ptr<int16>());
+                    raw = {true, v, static_cast<double>(v)};
+                } else if (dt == ns_int8) {
+                    int64 v = static_cast<int64>(*aop->ptr<int8>());
+                    raw = {true, v, static_cast<double>(v)};
+                } else if (dt == ns_uint8) {
+                    int64 v = static_cast<int64>(*aop->ptr<uint8>());
+                    raw = {true, v, static_cast<double>(v)};
+                } else if (dt == ns_float32) {
+                    double fv = static_cast<double>(*aop->ptr<float32>());
+                    if (!std::isfinite(fv)) return false;
+                    raw = {false, 0, fv};
+                } else if (dt == ns_float64) {
+                    double fv = *aop->ptr<float64>();
+                    if (!std::isfinite(fv)) return false;
+                    raw = {false, 0, fv};
+                } else {
+                    return false;
+                }
+                if (cast_hops == 0 || cast_dt == dt) {
+                    out_s = raw;
+                    return true;
+                }
+                // Only accept demonstrably lossless casts (e.g. ACL's dtype-normalization
+                // Cast(int32(2) -> float32)) so narrowed values never misclassify.
+                if (cast_dt == ns_float32) {
+                    if (raw.is_int) {
+                        if (raw.ival < -(1LL << 24) || raw.ival > (1LL << 24)) return false;
+                        out_s = {false, 0, static_cast<double>(static_cast<float32>(raw.ival))};
+                        return true;
+                    }
+                    float32 fv = static_cast<float32>(raw.fval);
+                    if (!std::isfinite(fv) || static_cast<double>(fv) != raw.fval) return false;
+                    out_s = {false, 0, static_cast<double>(fv)};
+                    return true;
+                }
+                if (cast_dt == ns_float64) {
+                    if (raw.is_int && (raw.ival < -(1LL << 53) || raw.ival > (1LL << 53)))
+                        return false;
+                    out_s = {false, 0, raw.fval};
+                    return true;
+                }
+                if (cast_dt == ns_int64 && raw.is_int) {
+                    out_s = raw;
+                    return true;
+                }
+                if (cast_dt == ns_float16 && raw.is_int && raw.ival >= -2048 && raw.ival <= 2048) {
+                    out_s = {false, 0, static_cast<double>(raw.ival)};
+                    return true;
+                }
+                if (cast_dt == ns_bfloat16 && raw.is_int && raw.ival >= -128 && raw.ival <= 128) {
+                    out_s = {false, 0, static_cast<double>(raw.ival)};
+                    return true;
+                }
+                return false;
+            };
+            auto make_safe_pow_y_minus_1 = [&](Var* base_x, Var* exp_y) -> VarPtr {
+                const NanoString ydt = exp_y->dtype();
+                if (ydt == ns_int8 || ydt == ns_int16 || ydt == ns_int32
+                        || ydt == ns_uint8 || ydt == ns_uint16 || ydt == ns_uint32) {
+                    // Explicitly widen exp_y to int64 before subtracting weak scalar 1,
+                    // because int_binary_dtype preserves the non-scalar operand's dtype.
+                    auto wide_y = make_unary(exp_y, ns_int64);
+                    int64 one64 = 1;
+                    auto ones = make_array(&one64, {}, ns_int64);
+                    auto y_1 = make_binary(wide_y, ones, ns_subtract);
+                    return make_binary(base_x, y_1, ns_pow);
+                }
+                if (ydt == ns_int64) {
+                    // Guard INT64_MIN - 1 without signed overflow using a single pow
+                    // node so no inactive INT64_MIN pow branch can emit 0*inf NaNs
+                    // during higher-order differentiation. At exp == INT64_MIN,
+                    // exp_y - 0 == -2^63 matches PyTorch 2.11's float64 contract.
+                    int64 min64 = std::numeric_limits<int64>::min();
+                    int64 zero64 = 0;
+                    int64 one64 = 1;
+                    auto y_is_min = make_binary(exp_y, make_array(&min64, {}, ns_int64), ns_equal);
+                    auto step = make_ternary(
+                        y_is_min,
+                        make_array(&zero64, {}, ns_int64),
+                        make_array(&one64, {}, ns_int64));
+                    auto y_1 = make_binary(exp_y, step, ns_subtract);
+                    return make_binary(base_x, y_1, ns_pow);
+                }
+                int number = 1;
+                auto ones = make_array(&number, {}, ns_int32);
+                auto y_1 = make_binary(exp_y, ones, ns_subtract);
+                return make_binary(base_x, y_1, ns_pow);
+            };
+            ExtractedPyScalar exp_s;
+            const bool y_non_diff = y->is_stop_grad() || y->flag(VarFlags::_requires_grad_disabled);
+            if (y_non_diff && try_extract_python_scalar(y, exp_s)) {
+                const bool is_zero = exp_s.is_int ? (exp_s.ival == 0) : (exp_s.fval == 0.0);
+                const bool is_two = exp_s.is_int ? (exp_s.ival == 2) : (exp_s.fval == 2.0);
+                const bool is_three = exp_s.is_int ? (exp_s.ival == 3) : (exp_s.fval == 3.0);
+                if (is_zero)
+                    return make_number(0, dout);
+                if (is_two) {
+                    auto d = make_binary(dout, y, ns_multiply);
+                    return make_binary(d, x, ns_multiply);
+                }
+                if (is_three) {
+                    auto d = make_binary(dout, y, ns_multiply);
+                    // Preserve the original pow's wider compute dtype (e.g. native fp16->fp32)
+                    // so x * x cannot overflow half precision before multiplying by small dout.
+                    VarPtr x_sq_in = x;
+                    if (z->dtype().is_float() && x->dtype().is_float()
+                            && z->dtype().dsize() > x->dtype().dsize()) {
+                        x_sq_in = make_unary(x, z->dtype());
+                    }
+                    auto x2 = make_binary(x_sq_in, x_sq_in, ns_multiply);
+                    return make_binary(d, x2, ns_multiply);
+                }
+                // Note: exp == 1 intentionally falls through here (`d * x^0`) so
+                // create_graph=True retains x in the graph (matching PyTorch 2.11).
+                auto d = make_binary(dout, y, ns_multiply);
+                VarPtr x_y_1;
+                if (exp_s.is_int) {
+                    if (exp_s.ival == std::numeric_limits<int64>::min()) {
+                        // Matches PyTorch 2.11's float64 pow backward contract (-2^63 - 1 -> -2^63).
+                        double ym1_f64 = -9223372036854775808.0;
+                        auto ym1 = make_array(&ym1_f64, {}, ns_float64);
+                        x_y_1 = make_binary(x, ym1, ns_pow);
+                    } else {
+                        int64 ym1_i64 = exp_s.ival - 1;
+                        auto ym1 = make_array(&ym1_i64, {}, ns_int64);
+                        x_y_1 = make_binary(x, ym1, ns_pow);
+                    }
+                } else {
+                    x_y_1 = make_safe_pow_y_minus_1(x, y);
+                }
+                return make_binary(d, x_y_1, ns_multiply);
+            }
+            // dout * y * x^(y-1), with derivative 0 at y == 0 (avoiding 0 * 0^-1 = NaN).
             auto d = make_binary(dout, y, ns_multiply);
-            // auto ones = make_number(1, dout);
-            int number = 1;
-            auto ones = make_array(&number, {}, ns_int32);
-            auto y_1 = make_binary(y, ones, ns_subtract);
-            auto x_y_1 = make_binary(x, y_1, ns_pow);
-            return make_binary(d, x_y_1, ns_multiply);
+            auto y_is_0 = make_binary(y, make_number(0, y), ns_equal);
+            auto safe_x = make_ternary(y_is_0, make_number(1, x), x);
+            auto x_y_1 = make_safe_pow_y_minus_1(safe_x, y);
+            auto grad_x = make_binary(d, x_y_1, ns_multiply);
+            return make_ternary(y_is_0, make_number(0, grad_x), grad_x);
         } else {
             // dout * x^y * log(x), with derivative 0 at x == 0, y >= 0 (avoiding 0 * -inf = NaN).
             auto zeros = make_number(0, dout);

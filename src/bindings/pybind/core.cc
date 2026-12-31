@@ -19,14 +19,7 @@ SEH_HOOK;
 EXTERN_LIB void pyjt_def_all(PyObject* m);
 
 vector<VarHolder*> _grad(VarHolder* loss, const vector<VarHolder*>& targets, bool retain_graph) {
-   loss->observe_alias_history();
-   vector<Var*> vs;
-   vs.reserve(targets.size());
-   for (auto* v : targets) {
-       v->observe_alias_history();
-       vs.push_back(v->var);
-   }
-   auto grads = grad(loss->var, vs, retain_graph);
+   auto grads = grad_with_prior_leaves(loss, targets, retain_graph, true, false);
    vector<VarHolder*> grads_hold;
    grads_hold.reserve(targets.size());
    for (auto& grad : grads)
@@ -40,14 +33,7 @@ vector<Maybe<VarHolder>> _grad_optional(
     bool retain_graph,
     bool preserve_hook_results
 ) {
-   loss->observe_alias_history();
-   vector<Var*> vs;
-   vs.reserve(targets.size());
-   for (auto* v : targets) {
-       v->observe_alias_history();
-       vs.push_back(v->var);
-   }
-   auto grads = grad(loss->var, vs, retain_graph, false, preserve_hook_results);
+   auto grads = grad_with_prior_leaves(loss, targets, retain_graph, false, preserve_hook_results);
    vector<Maybe<VarHolder>> grads_hold;
    grads_hold.reserve(targets.size());
    for (auto& grad : grads) {
