@@ -1012,10 +1012,9 @@ def _prims_elementwise_dtypes(*args, type_promotion_kind):
     if not vals:
         dt = target.get_default_dtype()
         return dt, dt
-    result_dtype = vals[0].dtype if isinstance(vals[0], jt.Var) else target.result_type(vals[0], vals[0])
-    for v in vals[1:]:
-        result_dtype = target.result_type(result_dtype, v)
-    name = getattr(result_dtype, "_jittor_name", str(result_dtype).replace("torch.", ""))
+    from .core import _result_type_many
+    name = _result_type_many(*vals)
+    result_dtype = getattr(target, name)
     if type_promotion_kind is ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT:
         if name in _PRIMS_INTEGER_DTYPE_NAMES or name == "bool":
             result_dtype = target.get_default_dtype()

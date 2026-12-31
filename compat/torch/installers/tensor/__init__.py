@@ -1810,7 +1810,7 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
     out_dtype = tensors[0].dtype
     for t in tensors[1:]:
         if t.dtype != out_dtype:
-            out_dtype = g.result_type(out_dtype, t.dtype)
+            out_dtype = g.promote_types(out_dtype, t.dtype)
     target_dtype_name = _dtype_to_str(out_dtype)
     if len(nonempty) == 0:
         ref = next((t for t in tensors if tuple(t.shape) != (0,)), tensors[0])

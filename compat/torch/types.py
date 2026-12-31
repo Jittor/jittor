@@ -207,6 +207,27 @@ def _dtype_to_str(d, *, require_compute=True):
     return str(d)
 
 
+def _argument_type_name(value):
+    if isinstance(value, dtype):
+        return "torch.dtype"
+    cls = type(value)
+    return "numpy." + cls.__name__ if cls.__module__ == "numpy" else cls.__name__
+
+
+def _dtype_arg(value, op, arg="dtype", position=None, *, require_compute=True):
+    """Validate a public Torch argument before resolving its compute or metadata name."""
+    if isinstance(value, dtype):
+        return value._jittor_compute_name if require_compute else value.name
+    if value is complex:
+        return "complex128"
+    if type(value) is type and value in _PYTHON_SCALAR_DTYPES:
+        return _PYTHON_SCALAR_DTYPES[value]
+    where = f" (position {position})" if position is not None else ""
+    raise TypeError(
+        f"{op}(): argument '{arg}'{where} must be torch.dtype, not {_argument_type_name(value)}"
+    )
+
+
 def kind_of(value):
     return type(value).__name__
 
