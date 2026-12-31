@@ -3470,12 +3470,6 @@ void VarHolder::refresh_transpose_views(bool preserve_grad_policy, VarView* only
     }
 }
 
-struct ScopedNoGrad {
-    bool prev;
-    explicit ScopedNoGrad(bool val) : prev(runtime_flag_no_grad()) { runtime_flag_no_grad() = val; }
-    ~ScopedNoGrad() { runtime_flag_no_grad() = prev; }
-};
-
 // A store through detach is invisible to backward. Use the new storage
 // for forward, and keep the original edge (even under no_grad). A fresh
 // detached input lets Tapes stop its producer without modifying the RHS.

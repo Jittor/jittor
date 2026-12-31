@@ -500,6 +500,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
             object.__setattr__(
                 self, "_torch_backward_advanced_n_step", False)
         return native_fsdp_loss if native_fsdp_loss is not None else loss
+    _api._validate_active_state(self)
     step_capture = _get_step_capture()
     if not getattr(self, "_torch_backward_advanced_n_step", False):
         self.n_step = int(getattr(self, "n_step", 0)) + 1
@@ -754,11 +755,11 @@ def _validate_adam_execution_options(options):
 
 def _initialize_adam(self, params, lr, args, kwargs, name):
     from . import optimizer_api as _api
-    # Normalize Torch's positional signature (betas, eps, weight_decay) into
+    # Normalize Torch's positional signature (betas, eps, weight_decay, amsgrad) into
     # explicit keywords so native Jittor's (eps, betas, weight_decay) order
     # cannot swap betas and eps when passed positionally.
     if args:
-        positional_names = ("betas", "eps", "weight_decay")
+        positional_names = ("betas", "eps", "weight_decay", "amsgrad")
         if len(args) > len(positional_names):
             raise TypeError(
                 "%s() takes at most %d positional arguments (%d given)"
