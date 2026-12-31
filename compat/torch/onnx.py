@@ -1,5 +1,6 @@
 """Inference ONNX export from the Jittor frontend's symbolic FX graph."""
 
+from collections.abc import Mapping
 from contextvars import ContextVar
 from enum import IntEnum
 import inspect
@@ -72,6 +73,7 @@ class _ModelGraph:
         self.ranks = {}
         self.dtypes = {}
         self.constants = {}
+        self.bfloat16_values = set()
 
     def attribute(self, node):
         value = self.root
@@ -88,13 +90,37 @@ class _ModelGraph:
 
     def initializer(self, key, tensor, transform=None):
         if key not in self.initializers:
-            value = tensor.detach().cpu().numpy() if hasattr(tensor, "detach") else np.asarray(tensor)
+            if not hasattr(tensor, "detach"):
+                value = np.asarray(tensor)
+            elif dtype_name(tensor.dtype) == "bfloat16":
+                # The Torch frontend rejects .numpy() on BF16. Read the raw
+                # words so transpose and *_like retain the correct dtype.
+                import torch
+                dtype = self.onnx.helper.tensor_dtype_to_np_dtype(self.onnx.TensorProto.BFLOAT16)
+                value = tensor.detach().cpu().view(torch.int16).numpy().view(dtype)
+            else:
+                value = tensor.detach().cpu().numpy()
             if transform is not None:
                 value = transform(value)
-            self.initializers[key] = self.onnx.numpy_helper.from_array(value, self.new_name())
+            initializer = self.onnx.numpy_helper.from_array(value, self.new_name())
+            self.initializers[key] = initializer
+            if initializer.data_type == self.onnx.TensorProto.BFLOAT16:
+                self.bfloat16_values.add(initializer.name)
         return self.initializers[key].name
 
     def emit(self, op, inputs, output=None, **attributes):
+        # ORT CPU lacks BF16 arithmetic kernels and older Conv schemas
+        # disallow BF16. Widen operands and round once per FX operation.
+        if self.bfloat16_values and op not in ("Cast", "Identity"):
+            inputs = [self.emit("Cast", [name], to=self.onnx.TensorProto.FLOAT)
+                      if name in self.bfloat16_values else name for name in inputs]
+        if self.opset < 7:
+            if op in ("Add", "Sub", "Mul", "Div"):
+                attributes["broadcast"] = 1
+            elif op == "BatchNormalization":
+                attributes["is_test"] = 1
+                if self.opset < 6:
+                    attributes["consumed_inputs"] = [0, 0, 0, 1, 1]
         output = output if output is not None else self.new_name()
         self.nodes.append(self.onnx.helper.make_node(op, inputs, [output], **attributes))
         return output
@@ -145,14 +171,22 @@ class _ModelGraph:
             raise NotImplementedError("ONNX AveragePool export does not support a custom divisor")
         attrs = {
             "kernel_shape": _tuple(module.kernel_size, 2), "strides": _tuple(module.stride, 2),
-            "pads": _tuple(module.padding, 2) * 2, "ceil_mode": int(module.ceil_mode),
+            "pads": _tuple(module.padding, 2) * 2,
         }
+        if module.ceil_mode:
+            if self.opset < 10:
+                raise NotImplementedError("ONNX pooling with ceil_mode requires opset 10 or later")
+            attrs["ceil_mode"] = 1
         if maximum:
-            dilation = getattr(module, "dilation", None)
-            if dilation is not None:
-                attrs["dilations"] = _tuple(dilation, 2)
-        else:
-            attrs["count_include_pad"] = int(module.count_include_pad)
+            dilation = _tuple(getattr(module, "dilation", None) or 1, 2)
+            if dilation != (1, 1):
+                if self.opset < 10:
+                    raise NotImplementedError("ONNX MaxPool with dilation requires opset 10 or later")
+                attrs["dilations"] = dilation
+        elif module.count_include_pad and any(attrs["pads"]):
+            if self.opset < 7:
+                raise NotImplementedError("ONNX count_include_pad requires opset 7 or later")
+            attrs["count_include_pad"] = 1
         return self.emit("MaxPool" if maximum else "AveragePool", [source], **attrs)
 
     def flatten(self, source, start_dim, end_dim):
@@ -233,25 +267,38 @@ class _ModelGraph:
         self.ranks[node] = self.ranks[input] - int(weight_rank == 1)
         return self.emit("Add", [result, self.values[bias]]) if bias is not None else result
 
-    def tensor_mean(self, node, input, dim=None, keepdim=False, *, dtype=None):
+    def tensor_reduce(self, node, input, dim=None, keepdim=False, *, dtype=None):
+        op, axes_version = ("ReduceMean", 18) if node.target == "mean" else ("ReduceSum", 13)
         if dtype is not None:
-            raise NotImplementedError("ONNX mean with an explicit result dtype is not supported")
+            raise NotImplementedError(f"ONNX {op} with an explicit result dtype is not supported")
         rank = self.ranks[input]
         axes = () if dim is None else (dim,) if isinstance(dim, int) else tuple(dim)
         if not all(isinstance(axis, int) and -rank <= axis < rank for axis in axes):
-            raise NotImplementedError("ONNX mean requires constant valid axes")
+            raise NotImplementedError(f"ONNX {op} requires constant valid axes")
         axes = tuple(axis % rank for axis in axes)
         if len(set(axes)) != len(axes):
-            raise ValueError("Duplicate axes in ONNX mean")
+            raise ValueError(f"Duplicate axes in ONNX {op}")
         reduced = len(axes) if axes else rank
         self.ranks[node] = rank if keepdim else rank - reduced
         inputs = [self.values[input]]
         attrs = {"keepdims": int(keepdim)}
-        if axes and self.opset >= 18:
-            inputs.append(self.initializer(("mean_axes", axes), np.array(axes, dtype=np.int64)))
+        if axes and self.opset >= axes_version:
+            inputs.append(self.initializer(("reduce_axes", axes), np.array(axes, dtype=np.int64)))
         elif axes:
             attrs["axes"] = axes
-        return self.emit("ReduceMean", inputs, **attrs)
+        return self.emit(op, inputs, **attrs)
+
+    def tensor_transpose(self, node, source, *dims):
+        rank = self.ranks[source]
+        self.ranks[node] = rank
+        if node.target == "transpose":
+            first, second = dims
+            perm = list(range(rank))
+            perm[first], perm[second] = perm[second], perm[first]
+        else:
+            perm = _as_items(dims[0]) if len(dims) == 1 else dims
+            perm = [axis % rank for axis in perm]
+        return self.emit("Transpose", [self.values[source]], perm=perm)
 
     def lower_rank_guard(self, node, torch):
         # A declared ONNX tensor may have dynamic extents, but its rank is fixed.
@@ -276,7 +323,9 @@ class _ModelGraph:
 
     def _scalar_constant(self, scalar, elem_type):
         tp = self.onnx.TensorProto
-        if elem_type in (tp.FLOAT, tp.DOUBLE, tp.FLOAT16, tp.BFLOAT16):
+        if elem_type == tp.BFLOAT16:
+            elem_type = tp.FLOAT
+        if elem_type in (tp.FLOAT, tp.DOUBLE, tp.FLOAT16):
             vals = [float(scalar)]
         elif elem_type == tp.BOOL:
             vals = [bool(scalar)]
@@ -326,8 +375,11 @@ class _ModelGraph:
             (node, _onnx_elem_type(helper, sample.dtype))
             for node, sample in zip(inputs, examples)
         )
+        bf16 = self.onnx.TensorProto.BFLOAT16
         for node in graph.nodes:
             if node.op == "placeholder":
+                if self.dtypes[node] == bf16:
+                    self.bfloat16_values.add(self.values[node])
                 continue
             if node.op == "call_module":
                 if node.args and isinstance(node.args[0], Node) and node.args[0] in self.dtypes:
@@ -343,10 +395,10 @@ class _ModelGraph:
                 self.values[node] = self.initializer(("attr", node.target), value)
                 self.ranks[node] = value.ndim
                 self.dtypes[node] = _onnx_elem_type(helper, value.dtype)
-            elif node.op == "call_method" and node.target == "mean":
-                if node.args and isinstance(node.args[0], Node) and node.args[0] in self.dtypes:
-                    self.dtypes[node] = self.dtypes[node.args[0]]
-                self.values[node] = self.tensor_mean(node, *node.args, **node.kwargs)
+            elif node.op == "call_method" and node.target in ("mean", "sum", "transpose", "permute"):
+                self.dtypes[node] = self.dtypes[node.args[0]]
+                method = self.tensor_reduce if node.target in ("mean", "sum") else self.tensor_transpose
+                self.values[node] = method(node, *node.args, **node.kwargs)
             elif node.op == "output":
                 results = _as_items(node.args[0])
                 if len(results) != len(output_names):
@@ -373,6 +425,9 @@ class _ModelGraph:
                         self.emit("Identity", [val_name], output=name)
             else:
                 raise NotImplementedError(f"ONNX export has no lowering for FX {node.op} {node.target}")
+            if self.dtypes.get(node) == bf16 and self.values[node] not in self.bfloat16_values:
+                self.values[node] = self.emit("Cast", [self.values[node]], to=bf16)
+                self.bfloat16_values.add(self.values[node])
 
 
 def _write_model(onnx, model, f):
@@ -390,7 +445,59 @@ def _write_model(onnx, model, f):
             temporary.unlink()
 
 
-def export(model, args, f, *, export_params=True, verbose=False,
+def _trace_root(model, nn):
+    # Native unary layers inherit a variadic forward alias. Trace them as
+    # submodules so the same lowering handles a standalone layer or container.
+    if type(model).forward is not nn.Module.forward or "execute" in vars(type(model)):
+        return model
+
+    class UnaryRoot(nn.Module):
+        def __init__(self, layer):
+            super().__init__()
+            self.layer = layer
+
+        def forward(self, input):
+            return self.layer(input)
+
+    return UnaryRoot(model)
+
+
+def _bind_inputs(model, args, kwargs, torch):
+    args = _as_items(args)
+    if kwargs is None and args and isinstance(args[-1], Mapping):
+        args, kwargs = args[:-1], args[-1]
+    if kwargs is None:
+        kwargs = {}
+    if not isinstance(kwargs, Mapping):
+        raise TypeError("ONNX export expects kwargs to be a mapping")
+    if (not args and not kwargs) or not all(
+            isinstance(item, torch.Tensor) for item in (*args, *kwargs.values())):
+        raise TypeError("ONNX export expects tensor example inputs")
+    entry = model.execute if type(model).forward is torch.nn.Module.forward else model.forward
+    signature = inspect.signature(entry)
+    bound = signature.bind(*args, **kwargs)
+    defaults = {name: param.default for name, param in signature.parameters.items()
+                if name not in bound.arguments}
+    return bound, defaults
+
+
+def _propagate_dynamic_axes(onnx, model, outputs):
+    # Infer on the lowered graph without constraining it to the example sizes.
+    # Keep explicit output labels and fall back to eager sizes for unknown ranks.
+    for output in model.graph.output:
+        output.type.tensor_type.ClearField("shape")
+    inferred = onnx.shape_inference.infer_shapes(model)
+    for output, example, info in zip(model.graph.output, outputs, inferred.graph.output):
+        output.CopyFrom(example)
+        dims = output.type.tensor_type.shape.dim
+        inferred_dims = info.type.tensor_type.shape.dim
+        if len(dims) == len(inferred_dims):
+            for dim, inferred_dim in zip(dims, inferred_dims):
+                if not dim.dim_param and inferred_dim.dim_param:
+                    dim.dim_param = inferred_dim.dim_param
+
+
+def export(model, args=(), f=None, *, kwargs=None, export_params=True, verbose=False,
            input_names=None, output_names=None, opset_version=None,
            dynamic_axes=None, keep_initializers_as_inputs=False, dynamo=False,
            training=TrainingMode.EVAL, operator_export_type=0):
@@ -405,14 +512,16 @@ def export(model, args, f, *, export_params=True, verbose=False,
         raise NotImplementedError("ONNX training export is not supported")
     if f is None:
         raise ValueError("ONNX export requires a file path or a binary stream")
-    args = _as_items(args)
-    if not args or not all(isinstance(item, torch.Tensor) for item in args):
-        raise TypeError("ONNX export expects positional tensor example inputs")
     if not isinstance(model, torch.nn.Module):
         raise TypeError("ONNX export expects a torch.nn.Module")
-    opset = 17 if opset_version is None else opset_version
-    if not isinstance(opset, int) or not 11 <= opset <= onnx.defs.onnx_opset_version():
-        raise ValueError("ONNX export requires an installed opset version of at least 11")
+    constants = torch.onnx._constants
+    opset = constants.ONNX_DEFAULT_OPSET if opset_version is None else opset_version
+    # The 2.11 legacy exporter also recognizes three pre-minimum opsets.
+    if (type(opset) is not int or opset > onnx.defs.onnx_opset_version()
+            or not (opset in (1, 5, 6) or constants.ONNX_MIN_OPSET <= opset <= constants.ONNX_MAX_OPSET)):
+        raise RuntimeError(f"Unsupported onnx_opset_version: {opset}")
+    root = _trace_root(model, torch.nn)
+    bound, defaults = _bind_inputs(root, args, kwargs, torch)
 
     modes = [(part, part.training) for part in model.modules()]
     if training is TrainingMode.PRESERVE and any(state for _, state in modes):
@@ -421,16 +530,15 @@ def export(model, args, f, *, export_params=True, verbose=False,
     try:
         model.eval()
         with torch.inference_mode():
-            graph = torch.fx.Tracer().trace(model)
-            outputs = _as_items(model(*args))
+            graph = torch.fx.Tracer().trace(root, concrete_args=defaults)
+            outputs = _as_items(root(*bound.args, **bound.kwargs))
         placeholders = [node.target for node in graph.nodes if node.op == "placeholder"]
-        if len(placeholders) != len(args):
-            raise NotImplementedError("ONNX export requires a tensor example for each forward argument")
+        examples = [bound.arguments[name] for name in placeholders]
         if not all(isinstance(item, torch.Tensor) for item in outputs):
             raise NotImplementedError("ONNX export expects a tensor or a flat sequence of tensors")
         inputs = list(input_names) if input_names is not None else placeholders
         names = list(output_names) if output_names is not None else [f"output{i}" for i in range(len(outputs))]
-        if len(inputs) != len(args) or len(names) != len(outputs):
+        if len(inputs) != len(examples) or len(names) != len(outputs):
             raise ValueError("ONNX names must match the number of inputs and outputs")
         reserved = inputs + names
         if not all(isinstance(name, str) and name for name in reserved) or len(set(reserved)) != len(reserved):
@@ -438,21 +546,24 @@ def export(model, args, f, *, export_params=True, verbose=False,
         axes = dynamic_axes or {}
         if set(axes) - set(reserved):
             raise ValueError("Dynamic axes name an unknown ONNX input or output")
-        builder = _ModelGraph(onnx, model, reserved, opset)
-        builder.lower(graph, inputs, names, args, torch)
+        builder = _ModelGraph(onnx, root, reserved, opset)
+        builder.lower(graph, inputs, names, examples, torch)
         helper = onnx.helper
-        graph_inputs = [_shape_info(helper, name, item, axes) for name, item in zip(inputs, args)]
+        graph_inputs = [_shape_info(helper, name, item, axes) for name, item in zip(inputs, examples)]
         graph_outputs = [_shape_info(helper, name, item, axes) for name, item in zip(names, outputs)]
         initializers = list(builder.initializers.values())
-        if keep_initializers_as_inputs:
+        imports = [helper.make_opsetid("", opset)]
+        ir_version = helper.find_min_ir_version_for(imports)
+        if keep_initializers_as_inputs or ir_version < 4:
             graph_inputs.extend(helper.make_tensor_value_info(t.name, t.data_type, t.dims)
                                 for t in initializers)
         result = helper.make_model(
             helper.make_graph(builder.nodes, type(model).__name__, graph_inputs, graph_outputs,
                               initializer=initializers),
-            # IR 8 expresses these tensor graphs and is supported by older runtimes.
-            producer_name="jittor", ir_version=8, opset_imports=[helper.make_opsetid("", opset)],
+            producer_name="jittor", ir_version=ir_version, opset_imports=imports,
         )
+        if any(name in axes for name in inputs):
+            _propagate_dynamic_axes(onnx, result, graph_outputs)
         onnx.checker.check_model(result)
         if verbose:
             print(f"ONNX graph {result.graph.name}: {len(builder.nodes)} nodes at opset {opset}")
