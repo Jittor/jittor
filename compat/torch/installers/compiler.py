@@ -1018,7 +1018,7 @@ def _register_fx_fidelity(graph_module_cls):
         "Recurses over every aggregate leaf exactly as torch.fx.node.")
     register_fidelity(
         "torch.fx.has_side_effect", has_side_effect, Fidelity.EXACT,
-        "Reports membership in the side-effectful callable registry.")
+        "Registers a side-effectful callable and returns it unchanged.")
 
 
 class _TritonHelpers(_types2.ModuleType):
@@ -2003,7 +2003,17 @@ def install(ctx):
 
 def install_parity(ctx):
     import typing
+    from ..fx.node import _random_functions
+
     g = ctx.jittor_module
+    # Public random factories are installed after FX. Even an unused draw
+    # advances the RNG state and must survive dead-code elimination.
+    for name in ("rand", "randn", "randint", "randperm", "rand_like", "randn_like",
+                 "randint_like", "normal", "poisson", "bernoulli", "multinomial"):
+        fn = getattr(ctx.target_namespace, name, None)
+        if callable(fn):
+            _random_functions.add(fn)
+
     registry = ctx.registry
     module = registry.ensure
     annotations = module("torch.jit.annotations")

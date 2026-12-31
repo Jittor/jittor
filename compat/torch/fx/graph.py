@@ -8,7 +8,10 @@ from __future__ import absolute_import
 
 import inspect
 import keyword
+import warnings
 from collections import OrderedDict, namedtuple
+
+import jittor as jt
 
 from .node import Node, _legal_ops, _safe_identifier, _target_to_str, map_arg
 
@@ -32,14 +35,15 @@ class _Namespace:
             candidate = "_unnamed"
         if candidate in self._illegal_names or keyword.iskeyword(candidate):
             candidate = candidate + "_"
-        if candidate not in self._used_names:
-            name = candidate
-        else:
-            count = self._base_count.get(candidate, 0) + 1
-            while f"{candidate}_{count}" in self._used_names:
-                count += 1
-            self._base_count[candidate] = count
-            name = f"{candidate}_{count}"
+        base, _, suffix = candidate.rpartition("_")
+        if not base or not suffix.isdecimal():
+            base = candidate
+        name = candidate
+        count = self._base_count.get(base, 0)
+        while name in self._used_names:
+            count += 1
+            name = f"{base}_{count}"
+        self._base_count[base] = count
         self._used_names.add(name)
         if obj is None:
             self._unassociated_names.add(name)
@@ -48,6 +52,7 @@ class _Namespace:
         return name
 
     def associate_name_with_obj(self, name, obj):
+        self._unassociated_names.discard(name)
         self._obj_to_name[obj] = name
         self._used_names.add(name)
 
@@ -137,7 +142,7 @@ class Graph(object):
         self._root = Node(self, "", "root", "", (), {})
         self._root._next = self._root
         self._root._prev = self._root
-        self._used_names = {}
+        self._graph_namespace = _Namespace()
         self._insert = self._root.prepend
         self._len = 0
         self._owning_module = owning_module
@@ -171,19 +176,6 @@ class Graph(object):
     def placeholder_nodes(self):
         return [n for n in self.nodes if n.op == "placeholder"]
 
-    def _create_name(self, candidate):
-        candidate = _safe_identifier(candidate)
-        if candidate not in self._used_names:
-            self._used_names[candidate] = 1
-            return candidate
-        number = self._used_names[candidate]
-        while True:
-            name = "%s_%d" % (candidate, number)
-            number += 1
-            if name not in self._used_names:
-                self._used_names[candidate] = number
-                return name
-
     def create_node(self, op, target, args=None, kwargs=None, name=None,
                     type_expr=None):
         """Append a node at the current insertion point and return it."""
@@ -197,8 +189,9 @@ class Graph(object):
             raise AssertionError("kwargs must be a dict, got %r"
                                  % (type(kwargs),))
         candidate = name if name is not None else _target_to_str(target)
-        name = self._create_name(candidate)
+        name = self._graph_namespace.create_name(candidate, None)
         node = Node(self, name, op, target, args, kwargs, type_expr)
+        self._graph_namespace.associate_name_with_obj(name, node)
         self._insert(node)
         return node
 
@@ -238,17 +231,18 @@ class Graph(object):
         return self.create_node("get_attr", qualified_name,
                                 type_expr=type_expr)
 
-    def call_module(self, module_name, args, kwargs=None, type_expr=None):
+    def call_module(self, module_name, args=None, kwargs=None, type_expr=None):
         return self.create_node("call_module", module_name, args, kwargs,
                                 type_expr=type_expr)
 
-    def call_method(self, method_name, args, kwargs=None, type_expr=None):
+    def call_method(self, method_name, args=None, kwargs=None, type_expr=None):
         return self.create_node("call_method", method_name, args, kwargs,
                                 type_expr=type_expr)
 
-    def call_function(self, the_function, args, kwargs=None, type_expr=None):
+    def call_function(self, the_function, args=None, kwargs=None, type_expr=None,
+                      name=None):
         return self.create_node("call_function", the_function, args, kwargs,
-                                type_expr=type_expr)
+                                name=name, type_expr=type_expr)
 
     def output(self, result, type_expr=None):
         return self.create_node("output", "output", (result,), {},
@@ -267,7 +261,10 @@ class Graph(object):
                 "Tried to erase Node %s but it still had %d users: %s"
                 % (to_erase, len(to_erase.users), list(to_erase.users)))
         if to_erase._erased:
+            warnings.warn("erase_node(%s) on an already erased node" % to_erase,
+                          stacklevel=2)
             return
+        self._graph_namespace.unassociate_name_with_obj(to_erase)
         to_erase._remove_from_list()
         to_erase._erased = True
         self._len -= 1
@@ -276,17 +273,26 @@ class Graph(object):
             map_arg(to_erase._args, lambda n: None),
             map_arg(to_erase._kwargs, lambda n: None))
 
-    def eliminate_dead_code(self):
-        changed = True
-        while changed:
-            changed = False
-            for node in reversed(self.nodes):
-                if node.op == "output":
-                    continue
-                if node.users or node.is_impure():
-                    continue
+    def eliminate_dead_code(self, is_impure_node=None):
+        """Remove unused pure nodes and return whether any were erased."""
+        self.lint()
+        changed = False
+        # Visit users first so a single pass also removes dead dependencies.
+        for node in reversed(self.nodes):
+            impure = (node.is_impure() if is_impure_node is None
+                      else is_impure_node(node))
+            if not impure and not node.users:
                 self.erase_node(node)
                 changed = True
+
+        if self.owning_module is not None:
+            from .interpreter import GraphModule
+            targets = {n.target for n in self.nodes if n.op == "get_attr"}
+            for name, child in self.owning_module.named_children():
+                if name in targets and isinstance(child, GraphModule):
+                    changed |= child.graph.eliminate_dead_code()
+                    child.recompile()
+        return changed
 
     def node_copy(self, node, arg_transform=lambda x: x):
         args = map_arg(node.args, arg_transform)
@@ -330,15 +336,17 @@ class Graph(object):
                         "non-call_function target is not a string")
                 if node.op in ("get_attr", "call_module"):
                     target = self._owning_module
-                    for atom in node.target.split("."):
-                        if atom.isdigit() and hasattr(target, "__getitem__"):
-                            target = target[int(atom)]
-                        elif hasattr(target, atom):
-                            target = getattr(target, atom)
-                        else:
+                    atoms = node.target.split(".")
+                    for i, atom in enumerate(atoms):
+                        target = getattr(target, atom, None)
+                        if target is None:
                             raise RuntimeError(
-                                "Node %s references nonexistent target %s"
-                                % (node, node.target))
+                                f"Node {node} target {node.target} references "
+                                f"nonexistent attribute {atom} of {'.'.join(atoms[:i])}")
+                        if node.op == "call_module" and not isinstance(target, jt.nn.Module):
+                            raise RuntimeError(
+                                f"Node {node} target {node.target} {atom} of "
+                                f"{'.'.join(atoms[:i])} does not reference an nn.Module")
 
     # -- code generation --------------------------------------------------
     def python_code(self, root_module="self", **kwargs):
@@ -421,16 +429,14 @@ class Graph(object):
             global_refs[name] = a
             return name
 
-        def fmt_kwargs(kwargs_):
-            if not kwargs_:
-                return ""
-            parts = []
+        def fmt_args(args_, kwargs_):
+            parts = [fmt(a) for a in args_]
             for k, v in kwargs_.items():
                 if k.isidentifier() and not keyword.iskeyword(k):
                     parts.append("%s=%s" % (k, fmt(v)))
                 else:
                     parts.append("**{%r: %s}" % (k, fmt(v)))
-            return ", " + ", ".join(parts)
+            return ", ".join(parts)
 
         def attr_chain(target):
             expr = root_module
@@ -454,17 +460,13 @@ class Graph(object):
                 continue
             emitted += 1
             name = local_name(node)
-            args_str = ", ".join(fmt(a) for a in node.args)
             if node.op == "get_attr":
                 lines.append("    %s = %s" % (name, attr_chain(node.target)))
-            elif node.op == "call_module":
-                lines.append("    %s = %s(%s%s)" % (
-                    name, attr_chain(node.target), args_str,
-                    fmt_kwargs(node.kwargs)))
-            elif node.op == "call_function":
-                lines.append("    %s = %s(%s%s)" % (
-                    name, global_name(node.target), args_str,
-                    fmt_kwargs(node.kwargs)))
+            elif node.op in ("call_module", "call_function"):
+                access = (attr_chain(node.target) if node.op == "call_module"
+                          else global_name(node.target))
+                lines.append("    %s = %s(%s)" % (
+                    name, access, fmt_args(node.args, node.kwargs)))
             elif node.op == "call_method":
                 if not node.args:
                     raise RuntimeError(
@@ -475,10 +477,8 @@ class Graph(object):
                     access = "%s.%s" % (receiver, method)
                 else:
                     access = "%s(%s, %r)" % (global_name(getattr), receiver, method)
-                lines.append("    %s = %s(%s%s)" % (
-                    name, access,
-                    ", ".join(fmt(a) for a in node.args[1:]),
-                    fmt_kwargs(node.kwargs)))
+                lines.append("    %s = %s(%s)" % (
+                    name, access, fmt_args(node.args[1:], node.kwargs)))
             elif node.op == "output":
                 if len(node.args) != 1:
                     raise RuntimeError("output node must have one argument")

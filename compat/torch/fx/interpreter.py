@@ -7,12 +7,13 @@
 from __future__ import absolute_import
 
 import builtins
-from collections import OrderedDict
+from operator import attrgetter
 
 import jittor as jt
 
 from .graph import Graph
-from .node import map_arg
+from .node import map_aggregate, map_arg
+from .proxy import Proxy, Tracer
 
 
 # ---------------------------------------------------------------------------
@@ -34,33 +35,66 @@ class GraphModule(jt.nn.Module):
         if graph is None:
             graph = getattr(root, "graph", None)
             if graph is None:
-                from .proxy import Tracer
                 graph = Tracer().trace(root)
         if not isinstance(graph, Graph):
             raise TypeError("graph must be a torch.fx.Graph")
         self.__dict__["_class_name"] = class_name
         self.__dict__["_compiled_forward"] = None
-        self.__dict__["_graph"] = graph
-        graph.owning_module = self
-
-        if isinstance(root, dict):
-            for key, value in root.items():
-                setattr(self, key, value)
-        elif isinstance(root, jt.nn.Module):
-            self._copy_referenced_attrs(root, graph)
-        elif root is not None:
+        if isinstance(root, jt.nn.Module):
+            self.training = root.training
+        elif root is not None and not isinstance(root, dict):
             raise TypeError("root must be an nn.Module or a dict of attributes")
 
-        self.recompile()
+        if root is not None:
+            self._copy_referenced_attrs(root, graph)
+        self.graph = graph
 
     def _copy_referenced_attrs(self, root, graph):
-        top_level = OrderedDict()
+        targets = {}
         for node in graph.nodes:
-            if node.op in ("get_attr", "call_module"):
-                top_level.setdefault(str(node.target).split(".")[0], None)
-        for name in top_level:
-            if hasattr(root, name):
-                setattr(self, name, getattr(root, name))
+            if node.op not in ("get_attr", "call_module"):
+                continue
+            target = node.target
+            if isinstance(root, dict) and target not in root:
+                raise RuntimeError(
+                    "Node %s referenced target %s but that target was not "
+                    "provided in ``root``!" % (node, target))
+            targets[target] = None
+
+        nn = getattr(type(self), "_nn_frontend_owner", jt.nn)
+        # Install parents first. A shared module already owns its attributes,
+        # so do not re-register its tensors or change the original module.
+        for target in sorted(targets, key=lambda name: name.count(".")):
+            *prefix, field = target.split(".")
+            if isinstance(root, dict):
+                value = root[target]
+            else:
+                value = attrgetter(target)(root)
+                if any(".".join(prefix[:i]) in targets
+                       for i in range(1, len(prefix) + 1)):
+                    continue
+            owner = self._ensure_module_path(prefix)
+            if owner is None:
+                raise RuntimeError("Non-module parent for target %s" % target)
+            if isinstance(value, nn.Parameter) and hasattr(owner, "register_parameter"):
+                owner.register_parameter(field, value)
+            elif isinstance(value, jt.Var) and not isinstance(value, nn.Parameter):
+                owner.register_buffer(field, value)
+            else:
+                setattr(owner, field, value)
+
+    def _ensure_module_path(self, atoms):
+        nn = getattr(type(self), "_nn_frontend_owner", jt.nn)
+        owner = self
+        for atom in atoms:
+            child = getattr(owner, atom, None)
+            if child is None:
+                child = nn.Module()
+                setattr(owner, atom, child)
+            elif not isinstance(child, jt.nn.Module):
+                return None
+            owner = child
+        return owner
 
     @property
     def graph(self):
@@ -88,6 +122,7 @@ class GraphModule(jt.nn.Module):
         namespace = {}
         exec(code.src, globals_, namespace)
         self.__dict__["_compiled_forward"] = namespace["forward"]
+        return code
 
     @property
     def code(self):
@@ -100,33 +135,55 @@ class GraphModule(jt.nn.Module):
             compiled = self.__dict__["_compiled_forward"]
         return compiled(self, *args, **kwargs)
 
-    def add_submodule(self, target, module):
-        """Register ``module`` at the (possibly dotted) ``target`` path."""
-        if not target:
-            raise ValueError("target must be a non-empty string")
-        atoms = target.split(".")
-        owner = self
-        for atom in atoms[:-1]:
-            if atom.isdigit() and hasattr(owner, "__getitem__"):
-                owner = owner[int(atom)]
-            else:
-                child = getattr(owner, atom, None)
-                if not isinstance(child, jt.nn.Module):
-                    child = jt.nn.Module()
-                    setattr(owner, atom, child)
-                owner = child
-        setattr(owner, atoms[-1], module)
+    def add_submodule(self, target, m):
+        """Register a module, creating missing parents along the path."""
+        *prefix, field = target.split(".")
+        owner = self._ensure_module_path(prefix)
+        if owner is None:
+            return False
+        owner.add_module(field, m)
+        return True
 
     def get_submodule(self, target):
-        """torch's dotted-path submodule lookup."""
         module = self
         if target:
             for atom in target.split("."):
-                if atom.isdigit() and hasattr(module, "__getitem__"):
-                    module = module[int(atom)]
-                else:
-                    module = getattr(module, atom)
+                module = getattr(module, atom)
+                if not isinstance(module, jt.nn.Module):
+                    raise AttributeError("%s is not an nn.Module" % atom)
         return module
+
+    def delete_submodule(self, target):
+        prefix, _, field = target.rpartition(".")
+        try:
+            owner = self.get_submodule(prefix)
+        except AttributeError:
+            return False
+        if not isinstance(getattr(owner, field, None), jt.nn.Module):
+            return False
+        delattr(owner, field)
+        return True
+
+    def delete_all_unused_submodules(self):
+        """Preserve referenced paths and the internals of called modules."""
+        used = set()
+        for node in self.graph.nodes:
+            if node.op not in ("call_module", "get_attr"):
+                continue
+            path = node.target
+            while path:
+                used.add(path)
+                path = path.rpartition(".")[0]
+            if node.op == "call_module":
+                try:
+                    child = self.get_submodule(node.target)
+                except AttributeError:
+                    continue
+                used.update(node.target + "." + name
+                            for name, _ in child.named_modules() if name)
+        for name, _ in list(self.named_modules()):
+            if name and name not in used:
+                self.delete_submodule(name)
 
     def print_readable(self, print_output=True, include_stride=False,
                        include_device=False, colored=False):
@@ -278,12 +335,42 @@ class Interpreter(object):
         return map_arg(args, load)
 
 
+class _TransformerTracer(Tracer):
+    def is_leaf_module(self, m, module_qualified_name):
+        return True
+
+
 class Transformer(Interpreter):
-    """Interpreter whose ``transform`` hook can rewrite every node result."""
+    """Interpret nodes symbolically to build a rewritten GraphModule."""
 
-    def transform(self, value):
-        return value
+    def __init__(self, module):
+        super().__init__(module)
+        self.new_graph = Graph()
+        self.new_graph.set_codegen(self.graph._codegen)
+        self.tracer = _TransformerTracer()
+        self.tracer.graph = self.new_graph
+        self.tracer.root = module
 
-    def run_node(self, n):
-        result = super(Transformer, self).run_node(n)
-        return self.transform(result)
+    def placeholder(self, target, args, kwargs):
+        return self.tracer.create_proxy("placeholder", target, args, kwargs)
+
+    def get_attr(self, target, args, kwargs):
+        return self.tracer.create_proxy("get_attr", target, args, kwargs)
+
+    def call_function(self, target, args, kwargs):
+        return self.tracer.create_proxy("call_function", target, args, kwargs)
+
+    def call_module(self, target, args, kwargs):
+        module = self.fetch_attr(target)
+        return self.tracer.call_module(module, module.forward, args, kwargs)
+
+    def transform(self):
+        from . import _public_graph_module_class
+
+        result = super().run(enable_io_processing=False)
+        if result is not None:
+            output = map_aggregate(
+                result, lambda value: value.node if isinstance(value, Proxy) else value)
+            node = self.new_graph.output(output)
+            node.meta.update(self.graph.output_node().meta)
+        return _public_graph_module_class()(self.module, self.new_graph)

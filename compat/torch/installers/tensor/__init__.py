@@ -2315,7 +2315,7 @@ def install(ctx):
     g._check_tensor_all_with = _check_tensor_all_with
     g._assert = _assert
     from ...fx.node import _side_effectful_functions
-    _side_effectful_functions.add(_assert)
+    _side_effectful_functions.update((_assert, _assert_async))
     g._assert_async = _assert_async
     register_api_bindings(g, "torch", ("_assert",), Fidelity.APPROXIMATE,
                           "Eager scalar assertions and TorchFunction dispatch")
