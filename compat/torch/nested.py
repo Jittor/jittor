@@ -664,13 +664,18 @@ class _TensorIdentityMeta(_TensorMetaBase):
     # packed representation only at the public Tensor root, never through
     # an inherited check on Parameter or a user-defined Tensor subclass.
     def __instancecheck__(cls, instance):
-        if cls.__base__ is _NativeVar and issubclass(type(instance), _NestedTensorBase):
+        if cls.__base__ is _NativeVar and (
+            issubclass(type(instance), _NestedTensorBase)
+            or getattr(type(instance), "_is_dtensor_class", False)
+        ):
             return True
         return type.__instancecheck__(cls, instance)
 
     def __subclasscheck__(cls, subclass):
         return (type.__subclasscheck__(cls, subclass) or
-                (cls.__base__ is _NativeVar and issubclass(subclass, _NestedTensorBase)))
+                (cls.__base__ is _NativeVar and (
+                    issubclass(subclass, _NestedTensorBase)
+                    or getattr(subclass, "_is_dtensor_class", False))))
 
 
 def nested_tensor_type():

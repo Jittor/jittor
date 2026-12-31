@@ -26,6 +26,7 @@ from ..checkpoint_state import (
     get_model_state_dict, set_model_state_dict, get_state_dict, set_state_dict,
 )
 from .. import checkpoint_io as _checkpoint_io
+from .. import checkpoint_metadata as _checkpoint_meta
 from ..ddp_comm_hooks import install_ddp_comm_hooks
 from ..model_averaging import install_model_averaging
 from ..fidelity import Fidelity, register_api_bindings
@@ -1883,14 +1884,8 @@ class ZeroRedundancyOptimizer:
         return self.optim.load_state_dict(state_dict)
 
 
-class FileSystemReader:
-    def __init__(self, path, *a, **k):
-        self.path = path
-
-
-class FileSystemWriter:
-    def __init__(self, path, *a, **k):
-        self.path = path
+FileSystemReader = _checkpoint_meta.FileSystemReader
+FileSystemWriter = _checkpoint_meta.FileSystemWriter
 
 
 @dataclass
@@ -2343,20 +2338,8 @@ _dcp_hint = ("The default filesystem plan lives in jittor.compat.torch."
              "entry points remain unsupported.")
 
 
-class DefaultSavePlanner:
-    """Import boundary for callers using FULL, rather than sharded, files."""
-
-    def __init__(self, *args, **kwargs):
-        raise NotImplementedError(
-            "torch.distributed.checkpoint.default_planner.DefaultSavePlanner: "
-            "sharded checkpoint planning is not implemented; use FULL state dicts and torch.save")
-
-
-class DefaultLoadPlanner:
-    def __init__(self, *args, **kwargs):
-        raise NotImplementedError(
-            "torch.distributed.checkpoint.default_planner.DefaultLoadPlanner: "
-            "sharded checkpoint planning is not implemented; use FULL state dicts and torch.load")
+DefaultSavePlanner = _checkpoint_meta.DefaultSavePlanner
+DefaultLoadPlanner = _checkpoint_meta.DefaultLoadPlanner
 
 
 def _api_checkpoint_fs_write_item(*args, **kwargs):
@@ -2571,15 +2554,31 @@ def _install_distributed(g, registry=None):
     checkpoint.__path__ = getattr(checkpoint, "__path__", [])
     checkpoint.FileSystemReader = FileSystemReader
     checkpoint.FileSystemWriter = FileSystemWriter
-    # The default filesystem plan is implemented in checkpoint_io: each rank
-    # writes its own shards under <checkpoint_id>/<rank>/, rank 0 writes the
-    # shared .metadata index, and unsupported options (planner=, storage_*=,
-    # async_staging=, dedup_*=) are refused instead of silently dropping the
-    # checkpoint.
+    checkpoint.DefaultSavePlanner = DefaultSavePlanner
+    checkpoint.DefaultLoadPlanner = DefaultLoadPlanner
+    checkpoint.CheckpointException = _checkpoint_meta.CheckpointException
+    checkpoint.Metadata = _checkpoint_meta.Metadata
+    checkpoint.MetadataIndex = _checkpoint_meta.MetadataIndex
+    checkpoint.TensorStorageMetadata = _checkpoint_meta.TensorStorageMetadata
+    checkpoint.BytesStorageMetadata = _checkpoint_meta.BytesStorageMetadata
+    checkpoint.ChunkStorageMetadata = _checkpoint_meta.ChunkStorageMetadata
+    checkpoint.TensorProperties = _checkpoint_meta.TensorProperties
+    checkpoint.StorageMeta = _checkpoint_meta.StorageMeta
     checkpoint.load_state_dict = _checkpoint_io.load_state_dict
     checkpoint.save_state_dict = _checkpoint_io.save_state_dict
     checkpoint.load = _checkpoint_io.load
     checkpoint.save = _checkpoint_io.save
+    checkpoint_meta_mod = _types.ModuleType("torch.distributed.checkpoint.metadata")
+    checkpoint_meta_mod.Metadata = _checkpoint_meta.Metadata
+    checkpoint_meta_mod.MetadataIndex = _checkpoint_meta.MetadataIndex
+    checkpoint_meta_mod.TensorStorageMetadata = _checkpoint_meta.TensorStorageMetadata
+    checkpoint_meta_mod.BytesStorageMetadata = _checkpoint_meta.BytesStorageMetadata
+    checkpoint_meta_mod.ChunkStorageMetadata = _checkpoint_meta.ChunkStorageMetadata
+    checkpoint_meta_mod.TensorProperties = _checkpoint_meta.TensorProperties
+    checkpoint_meta_mod.StorageMeta = _checkpoint_meta.StorageMeta
+    checkpoint_meta_mod._MEM_FORMAT_ENCODING = _checkpoint_meta._MEM_FORMAT_ENCODING
+    checkpoint_api_mod = _types.ModuleType("torch.distributed.checkpoint.api")
+    checkpoint_api_mod.CheckpointException = _checkpoint_meta.CheckpointException
     checkpoint_sd = _types.ModuleType("torch.distributed.checkpoint.state_dict")
     checkpoint_sd.StateDictOptions = StateDictOptions
     checkpoint_sd.get_model_state_dict = _get_model_state_dict
@@ -2588,8 +2587,6 @@ def _install_distributed(g, registry=None):
     checkpoint_sd.set_optimizer_state_dict = set_optimizer_state_dict
     checkpoint_sd.get_state_dict = _api_checkpoint_sd_get_state_dict
     checkpoint_sd.set_state_dict = _api_checkpoint_sd_set_state_dict
-    # The deployed Torch tree provides checkpoint/stateful.py; keep that class
-    # when present so user protocols and checkpoint_io._is_stateful agree.
     checkpoint_stateful = _modules.get("torch.distributed.checkpoint.stateful")
     if checkpoint_stateful is None:
         checkpoint_stateful = _types.ModuleType(
@@ -2600,20 +2597,22 @@ def _install_distributed(g, registry=None):
     checkpoint_planner = _types.ModuleType("torch.distributed.checkpoint.default_planner")
     checkpoint_planner.DefaultSavePlanner = DefaultSavePlanner
     checkpoint_planner.DefaultLoadPlanner = DefaultLoadPlanner
-    for name in ("DefaultSavePlanner", "DefaultLoadPlanner"):
-        _record_unimplemented("torch.distributed.checkpoint.default_planner." + name,
-                              "plan no sharded checkpoint reads or writes", _dcp_hint)
     checkpoint_fs = _types.ModuleType("torch.distributed.checkpoint.filesystem")
     checkpoint_fs.FileSystemReader = FileSystemReader
     checkpoint_fs.FileSystemWriter = FileSystemWriter
+    checkpoint_fs._StorageInfo = _checkpoint_meta._StorageInfo
     checkpoint_fs.SerializationFormat = SerializationFormat
     checkpoint_fs._write_item = _api_checkpoint_fs_write_item
     _record_unimplemented('torch.distributed.checkpoint.filesystem._write_item', _dcp_save_effect, _dcp_hint)
     _modules["torch.distributed.checkpoint"] = checkpoint
+    _modules["torch.distributed.checkpoint.metadata"] = checkpoint_meta_mod
+    _modules["torch.distributed.checkpoint.api"] = checkpoint_api_mod
     _modules["torch.distributed.checkpoint.state_dict"] = checkpoint_sd
     _modules["torch.distributed.checkpoint.stateful"] = checkpoint_stateful
     _modules["torch.distributed.checkpoint.filesystem"] = checkpoint_fs
     _modules["torch.distributed.checkpoint.default_planner"] = checkpoint_planner
+    checkpoint.metadata = checkpoint_meta_mod
+    checkpoint.api = checkpoint_api_mod
     checkpoint.default_planner = checkpoint_planner
     checkpoint.state_dict = checkpoint_sd
     checkpoint.stateful = checkpoint_stateful

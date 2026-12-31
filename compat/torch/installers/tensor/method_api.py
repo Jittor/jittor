@@ -5183,6 +5183,8 @@ def _move_to_accel_like(var, ref):
     return var.to_device(int(dev_idx))
 
 def _promoting_binary(self, other, opname, reflected):
+    if getattr(type(other), "_is_dtensor_class", False):
+        return NotImplemented
     _check_meta_binary_devices(self, other)
     context = get_install_context(_owner.jt)
     native_api = context.state["tensor_native_api"]
@@ -5531,6 +5533,8 @@ def _try_rope_add(self, other, cos_term, sin_term, tag, reflected=False):
 
 
 def _tensor_add(self, other):
+    if getattr(type(other), "_is_dtensor_class", False):
+        return NotImplemented
     host_tag_pair = bool(_JT_HOST_TAGS) and (id(self) in _JT_HOST_TAGS or id(other) in _JT_HOST_TAGS)
     if host_tag_pair and not getattr(self, "_is_meta", False) and not getattr(other, "_is_meta", False):
         cached = _try_host_scalar_binary("add", self, other)
