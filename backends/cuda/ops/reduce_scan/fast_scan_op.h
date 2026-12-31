@@ -5,6 +5,7 @@
 // ***************************************************************
 #pragma once
 #include "core/op.h"
+#include "ops/reduce_scan/fast_cumprod_bwd_op.h"
 
 namespace jittor {
 
@@ -12,10 +13,13 @@ namespace jittor {
 // cumsum grad uses reverse FastScanOp; cumprod grad uses zero-safe O(D)
 // FastCumprodBwdOp.
 struct FastScanOp : Op {
+    static constexpr bool accepts_storage_strides = true;
     Var* x;
     Var* out;
     int dim;
     bool is_prod;
+    vector<FastScanSavedWatch> input_watches;
+    vector<FastScanSavedWatch> output_watches;
 
     FastScanOp(Var* x, int dim=-1, bool is_prod=false);
 
