@@ -1944,6 +1944,15 @@ def install_parity(ctx):
         ("frexp", _namedtuple("frexp", ["mantissa", "exponent"])),
     ):
         setattr(return_types_mod, _rt_name, _rt_cls)
+    for name, fields in (
+        ("slogdet", _SlogdetResult._fields),
+        ("qr", _QRFactors._fields),
+        ("lstsq", _LstsqResult._fields),
+        ("svd", ("U", "S", "Vh")),
+        ("eig", ("eigenvalues", "eigenvectors")),
+    ):
+        typename = f"linalg_{name}_out"
+        setattr(return_types_mod, typename, _namedtuple(typename, fields, module="torch.return_types"))
     g.return_types = return_types_mod
 
     # torch.functional: re-export standard functional tensor ops from torch.

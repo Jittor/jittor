@@ -97,6 +97,13 @@ _NATIVE_MODULE_NAMES = {
 }
 
 
+_LINALG_OUT = frozenset({
+    "linalg.inv", "linalg.eigvals", "linalg.matrix_power", "linalg.matrix_rank",
+    "linalg.cond", "linalg.norm", "linalg.vector_norm", "linalg.matrix_norm",
+    "linalg.svd", "linalg.svdvals",
+})
+
+
 _PLAIN_SCALAR_TYPES = frozenset((int, float, bool, str, type(None)))
 def _is_plain_arg(value):
     return type(value) in (tuple, list) and len(value) <= 8 and all(type(e) in _PLAIN_SCALAR_TYPES for e in value)
@@ -119,7 +126,7 @@ class NativeOperation:
     _SPECIAL_OPS = frozenset((
         "pow", "prod", "rsqrt", "sqrt", "mul", "multiply", "sub", "subtract",
         "matmul", "bmm", "baddbmm", "squeeze", "maximum", "minimum", "lgamma", "index_select",
-        "linalg.svd", "fft.fftfreq", "fft.rfftfreq", "unique", "unique_consecutive", "histc",
+        "linalg.svd", "linalg.svdvals", "fft.fftfreq", "fft.rfftfreq", "unique", "unique_consecutive", "histc",
     ))
 
     _FAST_OP_KINDS = {
@@ -350,7 +357,14 @@ class NativeOperation:
             if len(args) >= 3 and hasattr(args[2], "ndim") and args[2].ndim == 0:
                 args = (args[0], args[1], args[2].reshape((1,))) + args[3:]
         defaults = self._TORCH_DEFAULTS.get(self._operation_key)
-        if defaults:
+        if kwargs and self._operation_key in _LINALG_OUT:
+            out_target = kwargs.pop("out", None)
+            if "input" in kwargs or "A" in kwargs:
+                arg = "input" if "input" in kwargs else "A"
+                if args or "x" in kwargs:
+                    raise TypeError(f"{self._operation_key} received the input more than once")
+                args = (kwargs.pop(arg),)
+        if defaults and len(args) < 2:
             kwargs = dict(kwargs)
             for name, value in defaults.items():
                 kwargs.setdefault(name, value)
@@ -415,6 +429,12 @@ class NativeOperation:
                 from jittor._core.dtypes import dtype_name as _dt_name
                 if _dt_name(result[1].dtype).startswith("complex"):
                     result = type(result)(result[0], result[1].real, result[2])
+            if self._operation_key == "linalg.svdvals":
+                from .installers.numerical.linalg import _real_spectrum
+                result = _real_spectrum(result)
+            if out_target is not None and self._operation_key in _LINALG_OUT:
+                from .installers.numerical.linalg import _linalg_out
+                return _linalg_out(self._operation_key.split(".")[1], out_target, result, like)
             if out_target is not None:
                 if self._operation_key == "kthvalue":
                     from .installers.tensor.ordering import _write_ordering_out

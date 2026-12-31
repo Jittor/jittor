@@ -37,7 +37,6 @@ def matrix_rank(x, tol=None, hermitian=False):
     """
     import jittor as jt
     from .decompositions import eigh
-    from .decompositions import svd
     if hermitian:
         if x.shape[-2] != x.shape[-1]:
             raise ValueError("matrix_rank(hermitian=True) expects square matrices")
@@ -47,7 +46,7 @@ def matrix_rank(x, tol=None, hermitian=False):
         # reduced svd keeps S differentiable and is shape-agnostic; the rank
         # itself is non-differentiable (an integer count), but other callers of
         # the returned S (matrix_norm/cond) rely on the gradient.
-        _, s, _ = svd(x, full_matrices=False)
+        s = _real_singular_values(x)
 
     smax = _native_ops.reduce_maximum(s, -1)
     # torch_compat gives max(dim=...) the torch return type (values, indices),
@@ -149,14 +148,20 @@ def matrix_norm(x, ord='fro', dim=(-2, -1), keepdim=False):
 def _matrix_singular_values(x, d0, d1):
     # Bring the two matrix axes to the last two positions, run the existing
     # differentiable svd, and return the singular values (shape batch + [k]).
-    from .decompositions import svd
     nd = len(x.shape)
     others = [a for a in range(nd) if a not in (d0, d1)]
     perm = others + [d0, d1]
     xt = x.permute(perm) if perm != list(range(nd)) else x
     # reduced form -> differentiable singular values (nuc/2/-2 matrix norms)
-    _, s, _ = svd(xt, full_matrices=False)
-    return s
+    return _real_singular_values(xt)
+
+
+def _real_singular_values(x):
+    # Native complex SVD stores the real spectrum in a complex Var. Rank,
+    # condition number and spectral norms all reduce over real values.
+    from .decompositions import svd
+    _, s, _ = svd(x, full_matrices=False)
+    return s.real if _jittor_dtype_name(s.dtype).startswith("complex") else s
 
 
 _JT_MOD = None
@@ -536,12 +541,11 @@ def cond(x, p=None):
     :param p: order of the norm used for the condition number.
     :return: condition number with shape ``x.shape[:-2]``.
     """
-    from .decompositions import svd
     from .solving import inv
     import math
     if p is None or p == 2 or p == -2:
         # reduced form -> differentiable singular values
-        _, s, _ = svd(x, full_matrices=False)
+        s = _real_singular_values(x)
         smax = _native_ops.reduce_maximum(s, -1)
         smin = _native_ops.reduce_minimum(s, -1)
         if p == -2:
