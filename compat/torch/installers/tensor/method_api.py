@@ -2243,8 +2243,12 @@ def _nonzero(self, as_tuple=False, **kw):
         if mask is not None:
             idx = _context.target_namespace.tensor(
                 _owner.np.argwhere(mask), dtype="int64", device=self.device)
-    if idx is None and not as_tuple:
-        idx = _try_host_nonzero_1d_bool(self)
+    if (idx is None and not as_tuple and _owner.jt.flags.no_grad
+            and self.ndim == 1 and self.placement_backend in (1, 2)):
+        # The tiny-mask cache reads an internal snapshot and constructs a new
+        # index array. Keep its tensor type and device consistent with out=.
+        with _new_scope(self, None), _internal_numpy_export_scope():
+            idx = _try_host_nonzero_1d_bool(self)
     if idx is None:
         idx = _native_nonzero(self)
     if not as_tuple:
@@ -6422,8 +6426,13 @@ def _api_ne_alias(self, other):
     return _torch_ne(self, other)
 
 
-def _api_nonzero(input, as_tuple=False, **kw):
-    return _nonzero(input, as_tuple=as_tuple)
+def _api_nonzero(input, as_tuple=False, *, out=None):
+    if out is None:
+        return _nonzero(input, as_tuple=as_tuple)
+    if as_tuple:
+        raise RuntimeError("nonzero does not support the out kwarg when as_tuple is True")
+    from ..core import _write_tensor_out
+    return _write_tensor_out(out, _nonzero(input), "nonzero", exact_dtype=True)
 
 
 def _random_inplace(self, draw, *parameters, generator=None):

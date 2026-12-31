@@ -106,28 +106,17 @@ def _torch_norm_impl(input, p="fro", dim=None, keepdim=False, dtype=None):
 _CUDA_EAGER_WHERE = getattr(jt.core, "_cuda_eager_where", None)
 
 
-def _where_scalar_dtype(scalar, peer_var):
-    if peer_var is not None:
-        pname = _jittor_dtype_name(peer_var.dtype)
-        if pname.startswith(("float", "bfloat", "complex")):
-            return pname
-        if isinstance(scalar, complex):
-            return "complex128"
-        if isinstance(scalar, float):
-            return "float32"
-        if pname == "bool" and isinstance(scalar, int) and not isinstance(scalar, bool):
-            return "int64"
-        return pname
-    if isinstance(scalar, complex):
-        return "complex128"
-    if isinstance(scalar, float):
-        return "float32"
-    if isinstance(scalar, bool):
-        return "bool"
-    return "int64"
-
-
 def _torch_where_select(condition, input, other):
+    if isinstance(condition, jt.Var):
+        cond_dtype = _jittor_dtype_name(condition.dtype)
+        if cond_dtype != "bool":
+            from .dtype_metadata import _torch_scalar_type_name
+            raise RuntimeError(
+                "where expected condition to be a boolean tensor, but got a tensor "
+                f"with dtype {_torch_scalar_type_name(cond_dtype)}"
+            )
+    elif not isinstance(condition, (bool, np.bool_)):
+        raise TypeError("where(): condition must be a boolean tensor")
     var_args = [x for x in (condition, input, other) if isinstance(x, jt.Var)]
     any_meta = any(getattr(x, "_is_meta", False) for x in var_args)
     if any_meta:
@@ -149,17 +138,18 @@ def _torch_where_select(condition, input, other):
     ref_dev = (input if isinstance(input, jt.Var) else
                (other if isinstance(other, jt.Var) else
                 (condition if isinstance(condition, jt.Var) else None)))
-    in_var = input if isinstance(input, jt.Var) else None
-    oth_var = other if isinstance(other, jt.Var) else None
+    from .installers.core import _result_type_many
+    # Resolve tensor, zero-dimensional and Python scalar tiers before converting
+    # either operand. Native ternary would otherwise promote by byte width.
+    dtype = _result_type_many(input, other)
 
-    def _to_var(x, peer_var, force_bool=False):
+    def _to_var(x, dt):
         if isinstance(x, jt.Var):
             if any_meta and not getattr(x, "_is_meta", False):
-                out = jt.core.meta_to(x, _jittor_dtype_name(x.dtype))
+                out = jt.core.meta_to(x, dt)
                 out._torch_0d = True
                 return out
-            return x
-        dt = "bool" if force_bool else _where_scalar_dtype(x, peer_var)
+            return x if _jittor_dtype_name(x.dtype) == dt else x.cast(dt)
         if any_meta:
             out = jt.core.meta_empty([], dt)
             out.requires_grad_(False)
@@ -174,33 +164,9 @@ def _torch_where_select(condition, input, other):
             arr = arr.reshape(())
         return arr
 
-    if in_var is None and oth_var is None:
-        if any(isinstance(v, complex) for v in (input, other)):
-            pair_dt = "complex128"
-        elif any(isinstance(v, float) for v in (input, other)):
-            pair_dt = "float32"
-        elif all(isinstance(v, bool) for v in (input, other)):
-            pair_dt = "bool"
-        else:
-            pair_dt = "int64"
-        if any_meta:
-            a = jt.core.meta_empty([], pair_dt)
-            b = jt.core.meta_empty([], pair_dt)
-            a.requires_grad_(False)
-            b.requires_grad_(False)
-            a._torch_0d = True
-            b._torch_0d = True
-        elif ref_dev is not None:
-            with device_scope_like(ref_dev):
-                a = jt.array(input, dtype=pair_dt).reshape(())
-                b = jt.array(other, dtype=pair_dt).reshape(())
-        else:
-            a = jt.array(input, dtype=pair_dt).reshape(())
-            b = jt.array(other, dtype=pair_dt).reshape(())
-    else:
-        a = _to_var(input, oth_var)
-        b = _to_var(other, in_var)
-    cond = _to_var(condition, None, force_bool=True)
+    a = _to_var(input, dtype)
+    b = _to_var(other, dtype)
+    cond = _to_var(condition, "bool")
 
     shapes = [tuple(int(d) for d in x.shape) for x in (cond, a, b)]
     out_shape: Any = ()
@@ -227,10 +193,7 @@ def _torch_where_select(condition, input, other):
             return x.reshape((1,) * len(bcast_shape)).broadcast(bcast_shape)
         return x.broadcast(bcast_shape)
 
-    cond_b = _bcast(cond)
-    if _jittor_dtype_name(cond_b.dtype) != "bool":
-        cond_b = cond_b.bool()
-    result = jt.ternary(cond_b, _bcast(a), _bcast(b))
+    result = jt.ternary(_bcast(cond), _bcast(a), _bcast(b))
     if is_scalar and result.ndim != 0:
         result = result.reshape(())
     if jt.flags.no_grad or not any(isinstance(x, jt.Var) and x.requires_grad

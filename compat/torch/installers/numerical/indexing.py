@@ -275,8 +275,11 @@ def tensor_split(input, indices_or_sections, dim=0):
     return result
 
 
-def take(input, index):
+def take(input, index, *, out=None):
     """Select flattened elements using Torch's ``take`` semantics."""
+    if out is not None:
+        from ..core import _write_tensor_out
+        return _write_tensor_out(out, take(input, index), "take", (input, index), exact_dtype=True)
     from . import jt
     from jittor._runtime.dispatch import backend_op
     if (isinstance(input, jt.Var) and isinstance(index, jt.Var)

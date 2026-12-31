@@ -964,10 +964,14 @@ def set_autocast_cache_enabled(enabled, *a, **k):
 
 
 def where(condition, input=None, other=None, *, out=None):
+    if out is not None and not (isinstance(input, jt.Var) and isinstance(other, jt.Var)):
+        raise TypeError("where() with out= requires condition, input and other tensors")
     if input is None and other is None:
         if isinstance(condition, jt.Var) and condition.placement_backend in (1, 2) and condition._is_view():
             from jittor._runtime.host_cache import try_host_where
-            cached = try_host_where(condition)
+            from .tensor.method_api import _internal_numpy_export_scope
+            with _internal_numpy_export_scope():
+                cached = try_host_where(condition)
             if cached is not None:
                 return cached
         native = _misc_context().state["core_native_api"]
@@ -986,7 +990,10 @@ def where(condition, input=None, other=None, *, out=None):
         return (idx.reshape(-1),)
     if input is None or other is None:
         raise TypeError("torch.where expected either 1 or 3 arguments")
-    return _torch_where_select(condition, input, other)
+    result = _torch_where_select(condition, input, other)
+    if out is not None:
+        return _write_tensor_out(out, result, "where", (condition, input, other), exact_dtype=True)
+    return result
 
 
 def fill(input, value):
@@ -2574,7 +2581,7 @@ def _check_elementwise_overlap(dst, src, op_name):
             )
 
 
-def _write_tensor_out(out, result, op_name, inputs=()):
+def _write_tensor_out(out, result, op_name, inputs=(), *, exact_dtype=False):
     """Validate and write a tensor result into an ``out=`` buffer with Torch rules."""
     ctx = _misc_context()
     jt = ctx.native_backend
@@ -2596,6 +2603,8 @@ def _write_tensor_out(out, result, op_name, inputs=()):
         raise RuntimeError(
             f"{op_name}(): expected out on device {res_dev}, got {out_dev}"
         )
+    if exact_dtype and _jittor_dtype_name(result.dtype) != _jittor_dtype_name(out.dtype):
+        raise RuntimeError(f"{op_name}(): expected out dtype {result.dtype}, got {out.dtype}")
     if not can_cast(result.dtype, out.dtype):
         raise RuntimeError(
             f"result type {result.dtype} can't be cast to the desired output type {out.dtype}"

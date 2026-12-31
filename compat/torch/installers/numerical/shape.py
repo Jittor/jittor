@@ -292,6 +292,70 @@ def _triangular_indices(row, col, offset, dtype, device, layout, upper):
     return g.nonzero(mask, as_tuple=False).transpose(0, 1).to(dtype=dtype)
 
 
+def flip(input, dims):
+    from . import jt
+    from .reductions import _reduction_dims
+
+    if not isinstance(dims, (tuple, list)):
+        raise TypeError(
+            f"flip(): argument 'dims' (position 2) must be tuple of ints, not {type(dims).__name__}"
+        )
+    axes = _reduction_dims(input.ndim, dims)
+    if input.ndim == 0 or not axes:
+        return input.clone()
+    return jt.flip(input, axes)
+
+
+def _roll_ints(values):
+    import operator
+    if not isinstance(values, (tuple, list)):
+        values = (values,)
+    if any(isinstance(v, bool) for v in values):
+        raise TypeError("roll(): shifts and dims must be integers")
+    return tuple(operator.index(v) for v in values)
+
+
+def roll(input, shifts, dims=None):
+    from . import jt
+
+    shifts = _roll_ints(shifts)
+    dims = () if dims is None else _roll_ints(dims)
+    if not shifts:
+        raise RuntimeError("`shifts` required")
+    if not dims and len(shifts) == 1:
+        return jt.roll(input, shifts[0])
+    if len(shifts) != len(dims):
+        raise RuntimeError(
+            f"shifts and dimensions must align. shifts: {len(shifts)}, dims:{len(dims)}"
+        )
+    # Native roll accumulates repeated axes. Validate before its modulo step.
+    rank = input.ndim
+    for dim in dims:
+        if rank == 0:
+            raise IndexError(f"Dimension specified as {dim} but tensor has no dimensions")
+        if not -rank <= dim < rank:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [{-rank}, {rank - 1}], but got {dim})"
+            )
+    if len(dims) == 1:
+        return jt.roll(input, shifts[0], dims[0])
+    return jt.roll(input, shifts, dims)
+
+
+def meshgrid(*tensors, indexing=None):
+    from . import jt
+
+    if len(tensors) == 1 and isinstance(tensors[0], (tuple, list)):
+        tensors = tensors[0]
+    if not tensors:
+        raise RuntimeError("meshgrid expects a non-empty TensorList")
+    if indexing not in (None, "ij", "xy"):
+        raise RuntimeError(
+            f'torch.meshgrid: indexing must be one of "xy" or "ij", but received: {indexing}'
+        )
+    return tuple(jt.meshgrid(*tensors, indexing=indexing))
+
+
 def fliplr(input):
     """Reverse the columns of a dense tensor with at least two dimensions."""
     from . import jt

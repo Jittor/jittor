@@ -305,7 +305,9 @@ class NativeOperation:
             from .installers.tensor.shape_api import _method_prod
             with tensor_frontend(context.state["Var"], like=args[0], default_placement=False):
                 return _method_prod(args[0], *args[1:], **kwargs)
-        if self._operation_key == "gather" and kwargs:
+        if self._operation_key == "kthvalue" and "out" in kwargs:
+            out_target = kwargs.pop("out")
+        elif self._operation_key == "gather" and kwargs:
             kwargs = dict(kwargs)
             out_target = kwargs.pop("out", None)
             kwargs.pop("sparse_grad", None)
@@ -412,6 +414,17 @@ class NativeOperation:
                 if _dt_name(result[1].dtype).startswith("complex"):
                     result = type(result)(result[0], result[1].real, result[2])
             if out_target is not None:
+                if self._operation_key == "kthvalue":
+                    from .installers.tensor.ordering import _write_ordering_out
+                    if (not isinstance(out_target, (tuple, list)) or len(out_target) != 2
+                            or not all(isinstance(t, jittor_mod.Var) for t in out_target)):
+                        raise TypeError("kthvalue(): out must be a pair of tensors")
+                    if not jittor_mod.flags.no_grad and any(t.requires_grad for t in (args[0], *out_target)):
+                        raise RuntimeError("kthvalue(): out= does not support automatic differentiation")
+                    return _write_ordering_out(
+                        out_target, result.values, result.indices,
+                        context.target_namespace.return_types.kthvalue_out, "kthvalue",
+                    )
                 if self._operation_key in ("atan2", "arctan2", "hypot"):
                     from .installers.core import _write_tensor_out
                     return _write_tensor_out(out_target, result, self._operation_key, inputs=args)
@@ -489,6 +502,10 @@ def install(context):
             setattr(target_module, name, api)
             register_fidelity("torch." + key, api, Fidelity.APPROXIMATE,
                               "Shared native implementation in an owned module and frontend scope; native dtype/backend limitations remain")
+    # Keep NativeOperation's frontend scope and subclass dispatch while
+    # validating Torch arguments before reaching the native shape kernels.
+    from .installers.numerical.shape import flip, meshgrid, roll
+    delegates.update(flip=flip, meshgrid=meshgrid, roll=roll)
     bind_delegates(context, "native_torch_operations", delegates)
     # Rebinding delegates on an already published namespace must not wrap
     # its C++ descriptors again. A view would call itself as its fallback.
