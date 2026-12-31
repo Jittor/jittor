@@ -422,11 +422,17 @@ def smooth_l1_loss(y_true, y_pred, reduction="mean", beta=1.0):
     return _reduce(loss, reduction)
 
 
-def huber_loss(input, target, reduction="mean", delta=1.0):
+def huber_loss(input, target, reduction="mean", delta=1.0, weight=None):
     """Huber loss with the PyTorch reduction and ``delta`` contract."""
     if delta <= 0:
         raise ValueError("delta must be greater than zero")
     _check_reduction(reduction)
+    if weight is not None:
+        if weight.shape != input.shape:
+            raise ValueError("Weights and input must have the same size.")
+        # Huber averages weighted elements, regardless of the sum of weights.
+        loss = huber_loss(input, target, reduction="none", delta=delta)
+        return _reduce(loss * weight, reduction)
     res = _try_backend_loss(input, target, 1, float(delta), _RED_MODE[reduction])
     if res is not None:
         return res
@@ -537,7 +543,12 @@ def binary_cross_entropy(input, target, weight=None, size_average=None, reduce=N
 def kl_div(input, target, size_average=None, reduce=None, reduction="mean",
            log_target=False):
     """Kullback-Leibler divergence with Torch-compatible reductions."""
-    reduction = _legacy_reduction(reduction, size_average, reduce)
+    if size_average is not None or reduce is not None:
+        # Legacy flags choose the kernel reduction, but the original string
+        # still controls PyTorch's subsequent division by the batch size.
+        mode = _legacy_reduction(reduction, size_average, reduce)
+        result = kl_div(input, target, reduction=mode, log_target=log_target)
+        return result / input.shape[0] if reduction == "batchmean" and input.ndim else result
     allowed = _REDUCTIONS + ("batchmean",)
     _check_reduction(reduction, allowed)
     if reduction != "batchmean" or (input.ndim >= 1 and input.shape[0] > 0):
@@ -564,6 +575,8 @@ def kl_div(input, target, size_average=None, reduce=None, reduction="mean",
 def margin_ranking_loss(input1, input2, target, margin=0.0,
                         size_average=None, reduce=None, reduction="mean"):
     from ..._core.var import device_scope_like
+    if input1.ndim != input2.ndim or input1.ndim != target.ndim:
+        raise RuntimeError("margin_ranking_loss : All input tensors should have same dimension")
     raw = -target * (input1 - input2) + margin
     with device_scope_like(raw, prefer_reference=True):
         loss = jt.ternary(raw < 0.0, jt.zeros_like(raw).stop_grad(), raw)
@@ -601,12 +614,12 @@ def cosine_embedding_loss(input1, input2, target, margin=0.0,
 
 
 def gaussian_nll_loss(input, target, var, full=False, eps=1e-6, reduction="mean"):
-    # PyTorch appends a trailing singleton axis when `var` provides one
-    # variance per example (`var.shape == input.shape[:-1]`).
-    if (isinstance(var, jt.Var) and isinstance(input, jt.Var)
-            and var.ndim == input.ndim - 1
-            and tuple(int(s) for s in var.shape) == tuple(int(s) for s in input.shape[:-1])):
-        var = var.unsqueeze(-1)
+    if isinstance(var, jt.Var) and var.shape != input.shape:
+        if tuple(var.shape) == tuple(input.shape[:-1]):
+            var = var.unsqueeze(-1)
+        elif (var.ndim != input.ndim or
+              [v for v, d in zip(var.shape, input.shape) if v != d] != [1]):
+            raise ValueError("var is of incorrect size")
     # Match PyTorch: clamp variance at eps in forward while preserving unit
     # derivative with respect to `var` even where `var < eps`.
     clamped = jt.maximum(var, eps)

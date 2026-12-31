@@ -40,6 +40,21 @@ class CrossEntropyLoss(Module):
         )
 
 
+class CTCLoss(Module):
+    def __init__(self, blank=0, reduction="mean", zero_infinity=False):
+        super().__init__()
+        self.blank = blank
+        self.reduction = reduction
+        self.zero_infinity = zero_infinity
+
+    def execute(self, log_probs, targets, input_lengths, target_lengths):
+        functional = get_install_context(jt).target_namespace.nn.functional
+        return functional.ctc_loss(
+            log_probs, targets, input_lengths, target_lengths,
+            blank=self.blank, reduction=self.reduction, zero_infinity=self.zero_infinity,
+        )
+
+
 class HuberLoss(_FunctionalLoss):
     functional_name = "huber_loss"
     defaults = (("reduction", "mean"), ("delta", 1.0))
@@ -71,7 +86,7 @@ class GaussianNLLLoss(_FunctionalLoss):
 class NLLLoss(_FunctionalLoss):
     functional_name = "nll_loss"
     defaults = (("reduction", "mean"),)
-    argument_order = ("weight", "size_average", "ignore_index")
+    argument_order = ("weight", "size_average", "ignore_index", "reduce", "reduction")
 
 
 class PoissonNLLLoss(_FunctionalLoss):

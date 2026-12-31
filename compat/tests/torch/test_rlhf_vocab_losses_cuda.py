@@ -376,7 +376,7 @@ with jt.flag_scope(use_cuda=1), torch.no_grad():
     idx = torch.tensor([[0, {bad_val}, 1, 2], [0, 1, 2, 3]], device="cuda", dtype=torch.{idx_dtype})
     lp = F.log_softmax(x, -1)
     try:
-        _ = lp.gather(-1, idx).numpy()
+        _ = lp.gather(-1, idx).cpu().numpy()
     except (IndexError, jt.JittorIndexError):
         sys.exit(0)
     sys.exit(2)
