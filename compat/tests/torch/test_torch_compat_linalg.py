@@ -94,7 +94,8 @@ class TestLinalg(Base):
             self.ac(right.numpy() @ A, B, atol=1e-3, msg=f"batched X@A==B {dev}")
             out = torch.empty_like(right)
             self.assertIs(torch.linalg.solve(matrix, rhs, left=False, out=out), out)
-            self.ac(out.numpy(), right.numpy(), atol=1e-5, msg=f"right solve out {dev}")
+            self.assertEqual(out.device.type, dev)
+            self.ac(out.cpu().numpy(), right.numpy(), atol=1e-5, msg=f"right solve out {dev}")
             # The right solve differentiates through the transposed left solve.
             grad = jt.grad(torch.linalg.solve(matrix, rhs, left=False).sum(), rhs)
             ref = np.ones((2, 3, 3), "float32") @ np.linalg.inv(A).transpose(0, 2, 1)

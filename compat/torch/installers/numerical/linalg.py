@@ -133,14 +133,14 @@ def pca_lowrank(A, q=6, center=True, niter=2):
     return svd_lowrank(centered, q=q, niter=niter)
 
 
-def qr(input, mode="reduced"):
+def qr(input, mode="reduced", *, out=None):
     """Return the QR factors with the torch.linalg.qr mode and named outputs."""
     import jittor.linalg as native_linalg
 
-    return _QRFactors(*native_linalg.qr(input, mode=mode))
+    return _linalg_out("qr", out, _QRFactors(*native_linalg.qr(input, mode=mode)), input)
 
 
-def det(input):
+def det(input, *, out=None):
     """Matrix determinant with torch's shape: ``input.shape[:-2]`` (0-dim for one matrix).
 
     The native owner keeps a legacy trailing 1 for an unbatched input, which
@@ -149,15 +149,15 @@ def det(input):
     from . import (
         jt,
     )
-    return jt.linalg.det(input).reshape(tuple(input.shape[:-2]))
+    return _linalg_out("det", out, jt.linalg.det(input).reshape(tuple(input.shape[:-2])), input)
 
 
-def slogdet(input):
+def slogdet(input, *, out=None):
     """torch.linalg.slogdet: namedtuple(sign, logabsdet), each shaped ``input.shape[:-2]``."""
     import jittor.linalg as native_linalg
     sign, logabsdet = native_linalg.slogdet(input)
     shape = tuple(input.shape[:-2])
-    return _SlogdetResult(sign.reshape(shape), logabsdet.reshape(shape))
+    return _linalg_out("slogdet", out, _SlogdetResult(sign.reshape(shape), logabsdet.reshape(shape)), input)
 
 
 def logdet(input):
@@ -264,6 +264,49 @@ def _check_out_autograd(op_name, out, *tensors):
             "%s(): functions with out=... arguments don't support automatic "
             "differentiation, but one of the arguments requires grad." % op_name
         )
+
+
+def _linalg_out(name, out, result, *inputs):
+    """Validate every output before writing any part of a decomposition."""
+    if out is None:
+        return result
+    from . import jt
+    from ..core import can_cast
+    from ...tensor_state import compatibility_owner
+    import warnings
+
+    multi = isinstance(result, tuple)
+    if multi and (not isinstance(out, (list, tuple)) or len(out) != len(result)):
+        raise TypeError(f"{name}(): out must be a tuple of {len(result)} tensors")
+    buffers = out if multi else (out,)
+    values = result if multi else (result,)
+    # These ATen out kernels accept category-preserving casts. The other
+    # kernels require the result dtype, even for a wider output buffer.
+    allow_cast = name in ("cond", "matrix_rank", "eig", "eigvals", "lstsq")
+    for buf, value in zip(buffers, values):
+        if not isinstance(buf, jt.Var):
+            raise TypeError(f"{name}(): expected a Tensor in out, got {type(buf).__name__}")
+        if not _same_device(buf, value):
+            raise RuntimeError(f"{name}(): expected out on device {value.device}, got {buf.device}")
+        if _linalg_dt_name(buf.dtype) != _linalg_dt_name(value.dtype):
+            if not allow_cast or not can_cast(value.dtype, buf.dtype):
+                raise RuntimeError(f"{name}(): expected out dtype {value.dtype}, got {buf.dtype}")
+        if name not in ("cond", "matrix_rank", "norm", "matrix_norm", "eigvals"):
+            _check_out_autograd(name, buf, *inputs)
+    for buf, value in zip(buffers, values):
+        if tuple(buf.shape) != tuple(value.shape):
+            if buf.numel():
+                warnings.warn(
+                    f"An output with one or more elements was resized since it had shape {list(buf.shape)}, "
+                    f"which does not match the required output shape {list(value.shape)}.",
+                    UserWarning, stacklevel=3,
+                )
+            buf.resize_(value.shape)
+        buf.copy_(value)
+    if multi:
+        result_type = getattr(compatibility_owner(jt).return_types, f"linalg_{name}_out")
+        return result_type(*buffers)
+    return out
 
 
 def _finish_linalg_out(op_name, out, result, inputs, *, exact_dtype=True):
@@ -1174,12 +1217,12 @@ def bitwise_right_shift(input, other, *, out=None):
     return result
 
 
-def inverse(input):
+def inverse(input, *, out=None):
     """Compute a matrix inverse via Jittor's native linalg owner."""
     from . import (
         jt,
     )
-    return jt.linalg.inv(input)
+    return _linalg_out("inverse", out, jt.linalg.inv(input), input)
 
 
 def vecdot(x, y, *, dim=-1, out=None):
@@ -1396,7 +1439,7 @@ def ger(input, vec2, *, out=None):
 dsmm = spmm
 
 
-def lstsq(A, B, rcond=None, *, driver=None):
+def lstsq(A, B, rcond=None, *, driver=None, out=None):
     """``torch.linalg.lstsq``: least-squares solution and driver-specific diagnostics."""
     import numpy as np
     from . import jt
@@ -1457,7 +1500,7 @@ def lstsq(A, B, rcond=None, *, driver=None):
             res = jt.empty((0,), dtype=real_dtype)
         if b_is_1d:
             sol = sol.squeeze(-1)
-        return _LstsqResult(sol, res, rank, singular)
+        return _linalg_out("lstsq", out, _LstsqResult(sol, res, rank, singular), A, B)
 
 
 def solve(A, B, *, left=True, out=None):
@@ -1879,16 +1922,14 @@ def eig(input, *, out=None):
     """torch.linalg.eig: native complex eigenvalues/vectors in the input's precision."""
     import jittor as jt
     import jittor.linalg as native_linalg
-    if out is not None:
-        raise NotImplementedError("torch.linalg.eig(out=...) is not supported")
     _check_square_matrices(input, "linalg.eig")
     name = jt.core._checked_dtype_name(input.dtype)
     if not name.startswith("complex"):
         input = input.cast("complex128" if name == "float64" else "complex64")
-    return native_linalg.eig(input)
+    return _linalg_out("eig", out, native_linalg.eig(input), input)
 
 
-def _real_eigenvalues(w):
+def _real_spectrum(w):
     import jittor as jt
     return w.real if jt.core._checked_dtype_name(w.dtype).startswith("complex") else w
 
@@ -1924,15 +1965,13 @@ def _prepare_torch_eigh_input(input, uplo):
 def eigvalsh(input, UPLO="L", *, out=None):
     """torch.linalg.eigvalsh: real eigenvalues, also for a complex Hermitian input."""
     import jittor.linalg as native_linalg
-    if out is not None:
-        raise NotImplementedError("torch.linalg.eigvalsh(out=...) is not supported")
     uplo = str(UPLO).upper()
     if uplo not in ("L", "U"):
         raise ValueError(f"torch.linalg.eigvalsh: expected UPLO to be 'L' or 'U', got {UPLO!r}")
     _check_square_matrices(input, "linalg.eigvalsh")
     mat = _prepare_torch_eigh_input(input, uplo)
     w, _ = native_linalg.eigh(mat)
-    return _real_eigenvalues(w)
+    return _linalg_out("eigvalsh", out, _real_spectrum(w), input)
 
 
 def eigh(input, UPLO="L", *, out=None):
@@ -1944,7 +1983,7 @@ def eigh(input, UPLO="L", *, out=None):
     _check_square_matrices(input, "linalg.eigh")
     mat = _prepare_torch_eigh_input(input, uplo)
     w, v = native_linalg.eigh(mat)
-    w = _real_eigenvalues(w)
+    w = _real_spectrum(w)
     if out is not None:
         out_w, out_v = out
         if tuple(out_w.shape) != tuple(w.shape):
@@ -2038,32 +2077,39 @@ def cholesky_inverse(input, upper=False, *, out=None):
     return res
 
 
-def pinv(input, *, atol=None, rtol=None, hermitian=False, out=None, rcond=None):
+def pinv(input, rcond=None, hermitian=False, *, atol=None, rtol=None, out=None):
     """``torch.linalg.pinv`` with ``atol``, ``rtol``/``rcond``, ``hermitian``, and ``out``."""
     import jittor as jt
     import numpy as np
     from jittor._core.dtypes import dtype_name
     from jittor._core.var import device_scope_like
-    if rcond is not None and rtol is not None:
-        raise RuntimeError("torch.linalg.pinv: cannot specify both rcond and rtol")
+    if rcond is not None and (atol is not None or rtol is not None):
+        raise TypeError("torch.linalg.pinv: rcond cannot be combined with atol or rtol")
     dt = dtype_name(input.dtype)
     eps = float(np.finfo(np.float64 if dt in ("float64", "complex128") else np.float32).eps)
     m, n = int(input.shape[-2]), int(input.shape[-1])
+    atol = 0.0 if atol is None else atol
+    if rcond is not None:
+        rtol = rcond
     if rtol is None:
-        if rcond is not None:
-            rtol = rcond
-        elif atol is None:
-            rtol = max(m, n) * eps
+        default = max(m, n) * eps
+        if isinstance(atol, jt.Var):
+            rtol = jt.where(atol > 0, 0.0, default)
         else:
-            rtol = 0.0
-    atol_val = 0.0 if atol is None else atol
+            rtol = 0.0 if atol > 0 else default
+    # Tensor tolerances broadcast over batches, not the singular-value axis.
+    if isinstance(atol, jt.Var):
+        atol = atol.unsqueeze(-1)
+    if isinstance(rtol, jt.Var):
+        rtol = rtol.unsqueeze(-1)
+
     with device_scope_like(input):
         is_complex = dt in ("complex64", "complex128")
         if hermitian:
             w, v = eigh(input, UPLO="L")
             abs_w = jt.abs(w)
             max_w = abs_w.max(dim=-1, keepdims=True)
-            tol = atol_val + rtol * max_w
+            tol = jt.maximum(rtol * max_w, atol)
             w_inv = jt.ternary(abs_w > tol, 1.0 / jt.ternary(abs_w > tol, w, jt.ones_like(w)), jt.zeros_like(w))
             vh = v.transpose(-2, -1)
             if is_complex:
@@ -2074,7 +2120,7 @@ def pinv(input, *, atol=None, rtol=None, hermitian=False, out=None, rcond=None):
             u, s, vh = jt.linalg.svd(input, full_matrices=False)
             s_real = s.real if is_complex else s
             max_s = s_real.max(dim=-1, keepdims=True) if int(s_real.shape[-1]) > 0 else jt.zeros_like(s_real)
-            tol = atol_val + rtol * max_s
+            tol = jt.maximum(rtol * max_s, atol)
             safe_s = jt.ternary(s_real > tol, s_real, jt.ones_like(s_real))
             s_inv = jt.ternary(s_real > tol, 1.0 / safe_s, jt.zeros_like(s_real))
             uh = u.transpose(-2, -1)
