@@ -589,18 +589,24 @@ def _scan_2d_cuda(x, reverse):
 def unique_sort_header():
     return ('''
         #undef out
+        #include <type_traits>
         #include <thrust/extrema.h>
         #include <thrust/device_ptr.h>
         #include <thrust/execution_policy.h>
         #include <thrust/device_vector.h>
-        #include <thrust/sequence.h>
-
         #include <thrust/sequence.h>
         #include <thrust/sort.h>
         #include <thrust/unique.h>
 
         #include <cub/cub.cuh>
         #include <core/executor.h>
+        #include "type/fp_class_compute.h"
+        template <typename T>
+        __host__ __device__ inline typename std::enable_if<std::is_integral<T>::value, bool>::type
+        _jt_unique_isnan(T) { return false; }
+        template <typename T>
+        __host__ __device__ inline typename std::enable_if<!std::is_integral<T>::value, bool>::type
+        _jt_unique_isnan(T x) { return ::jittor::_fp_isnan(x); }
         '''
     )
 
@@ -650,7 +656,14 @@ def unique_sort_source():
                         for(int i = 0; i < dimsize; ++i) {
                             input_flatten_type lhs = input_ptr[i + a * dimsize],
                                             rhs = input_ptr[i + b * dimsize];
-                            if (lhs != rhs) return lhs < rhs;
+                            bool lhs_nan = _jt_unique_isnan(lhs),
+                                 rhs_nan = _jt_unique_isnan(rhs);
+                            if (lhs_nan || rhs_nan) {
+                                if (lhs_nan && rhs_nan) continue;
+                                return rhs_nan;
+                            }
+                            if (lhs < rhs) return true;
+                            if (rhs < lhs) return false;
                         }
                         return false;
                     });

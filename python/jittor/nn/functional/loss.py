@@ -547,9 +547,15 @@ def kl_div(input, target, size_average=None, reduce=None, reduction="mean",
     if log_target:
         loss = jt.exp(target) * (target - input)
     else:
-        positive = target > 0
-        safe_target = jt.ternary(positive, target, jt.ones_like(target))
-        loss = jt.ternary(positive, target * (jt.log(safe_target) - input), jt.zeros_like(input))
+        from ..._core.var import device_scope_like
+        if not isinstance(target, jt.Var):
+            with device_scope_like(input, prefer_reference=True):
+                target = jt.array(target, dtype=input.dtype)
+        with device_scope_like(input, prefer_reference=True):
+            zero_t = target == 0
+            safe_x = jt.ternary(zero_t & jt.isinf(input), jt.zeros_like(input), input)
+            xlogy_tt = jt.ternary(zero_t, jt.zeros_like(target), target * jt.log(target))
+            loss = xlogy_tt - target * safe_x
     if reduction == "batchmean":
         return loss.sum() if input.ndim == 0 else loss.sum() / input.shape[0]
     return _reduce(loss, reduction, allowed)
@@ -567,9 +573,29 @@ def margin_ranking_loss(input1, input2, target, margin=0.0,
 
 def cosine_embedding_loss(input1, input2, target, margin=0.0,
                           size_average=None, reduce=None, reduction="mean"):
-    dim = 0 if (isinstance(input1, jt.Var) and input1.ndim == 1) else 1
-    cosine = cosine_similarity(input1, input2, dim=dim)
-    loss = jt.ternary(target == 1, 1.0 - cosine, jt.maximum(cosine - margin, 0.0))
+    from ..._core.var import device_scope_like
+    if not isinstance(input1, jt.Var):
+        input1 = jt.array(input1)
+    with device_scope_like(input1, prefer_reference=True):
+        if not isinstance(input2, jt.Var):
+            input2 = jt.array(input2, dtype=input1.dtype)
+        if not isinstance(target, jt.Var):
+            target = jt.array(target)
+        prod = input1 * input2
+        dim = 0 if prod.ndim == 1 else 1
+        eps = 1e-12
+        prod_sum = prod.sum(dim=dim)
+        mag_sq1 = (input1 * input1).sum(dim=dim) + eps
+        mag_sq2 = (input2 * input2).sum(dim=dim) + eps
+        cosine = prod_sum / jt.sqrt(mag_sq1 * mag_sq2)
+        neg_raw = cosine - margin
+        zeros = jt.zeros_like(cosine)
+        neg_loss = jt.ternary(neg_raw < 0.0, zeros, neg_raw)
+        loss = jt.ternary(
+            target == 1,
+            1.0 - cosine,
+            jt.ternary(target == -1, neg_loss, zeros),
+        )
     reduction = _legacy_reduction(reduction, size_average, reduce)
     return _reduce(loss, reduction)
 
