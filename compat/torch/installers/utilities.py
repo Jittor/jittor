@@ -17,7 +17,6 @@ from ..context import get_install_context, registry_for
 from ..fidelity import Fidelity, register_api_bindings, register_fidelity
 from .. import benchmark as _torch_benchmark
 from .. import profiler as _torch_profiler
-from .._placeholder_context import _PlaceholderContext
 
 from ..grad_scaler import _GradScaler
 from ..amp import (
@@ -135,26 +134,8 @@ class _NodeDef:
         self.flatten_with_keys_fn = flatten_with_keys_fn
 
 
-class FakeTensor:
-    """Annotation placeholder; no fake execution semantics."""
-
-
 class FunctionalTensor:
     """Annotation placeholder; no functionalization semantics."""
-
-
-class UnsupportedFakeTensorException(RuntimeError):
-    """Exception raised when an op is unsupported under ``FakeTensorMode``."""
-
-
-class FakeTensorMode(_PlaceholderContext):
-    """Import-compatible mode placeholder; no fake-tensor dispatch is installed."""
-
-    def is_our_fake(self, t):
-        return isinstance(t, FakeTensor) and getattr(t, "fake_mode", None) is self
-
-    def from_tensor(self, tensor, static_shapes=None, shape_env=None, **kwargs):
-        return tensor
 
 
 def _api_is_fbcode():
@@ -1696,18 +1677,6 @@ def _api_pytree_register_constant(cls, name=None, namespace=None):
     return cls
 
 
-def _api_fake_tensor_unset_fake_temporarily():
-    return _ctxlib_utils.nullcontext()
-
-
-def _api_fake_tensor_is_fake(tensor=None):
-    return False
-
-
-def _api_fake_tensor_maybe_get_fake_mode(t):
-    return getattr(t, "fake_mode", None)
-
-
 _INTRA_OP_THREADS = None
 
 
@@ -1746,8 +1715,7 @@ def _api_g_set_num_interop_threads(*args, **kwargs):
 
 
 _UTILITY_PLACEHOLDERS = frozenset((
-    FakeTensor, FakeTensorMode, FunctionalTensor,
-    _api_fake_tensor_unset_fake_temporarily, _api_fake_tensor_is_fake,
+    FunctionalTensor,
     _api_g_set_num_threads, _api_g_set_num_interop_threads,
     load_url,
 ))
@@ -2053,30 +2021,42 @@ def install(ctx):
     g.utils.dlpack = _modules["torch.utils.dlpack"]
     g.from_dlpack = from_dlpack
     if "torch._subclasses.fake_tensor" not in _modules:
-        _subclasses = _types2.ModuleType("torch._subclasses")
-        _fake_tensor = _types2.ModuleType("torch._subclasses.fake_tensor")
-        _functional_tensor = _types2.ModuleType("torch._subclasses.functional_tensor")
-        _fake_tensor.FakeTensor = FakeTensor
-        _fake_tensor.FakeTensorMode = FakeTensorMode
-        _fake_tensor.UnsupportedFakeTensorException = UnsupportedFakeTensorException
-        _fake_tensor.unset_fake_temporarily = (
-            _api_fake_tensor_unset_fake_temporarily
-        )
-        _fake_tensor.is_fake = _api_fake_tensor_is_fake
-        _fake_tensor.maybe_get_fake_mode = _api_fake_tensor_maybe_get_fake_mode
+        from .. import fake_tensor
+        from ...permissive import PermissiveModule
+        from .cuda.api import _DisableTorchDispatch
+
+        _subclasses = ctx.registry.ensure("torch._subclasses")
+        _subclasses.__path__ = []
+        _fake_tensor = ctx.registry.ensure("torch._subclasses.fake_tensor")
+        _fake_tensor.FakeTensor = fake_tensor.make_fake_tensor_type(g)
+        for name in ("FakeTensorMode", "FakeTensorConverter", "UnsupportedFakeTensorException",
+                     "DataDependentOutputException", "DynamicOutputShapeException",
+                     "unset_fake_temporarily", "is_fake", "maybe_get_fake_mode"):
+            setattr(_fake_tensor, name, getattr(fake_tensor, name))
+        _functional_tensor = ctx.registry.ensure("torch._subclasses.functional_tensor")
         _functional_tensor.FunctionalTensor = FunctionalTensor
         _subclasses.fake_tensor = _fake_tensor
         _subclasses.functional_tensor = _functional_tensor
-        # torch re-exports these from the package itself, and code imports them
-        # from whichever of the two spellings it was written against.
-        _subclasses.FakeTensor = _fake_tensor.FakeTensor
-        _subclasses.FakeTensorMode = _fake_tensor.FakeTensorMode
-        _subclasses.UnsupportedFakeTensorException = UnsupportedFakeTensorException
-        _subclasses.FunctionalTensor = _functional_tensor.FunctionalTensor
-        _modules["torch._subclasses"] = _subclasses
-        _modules["torch._subclasses.fake_tensor"] = _fake_tensor
-        _modules["torch._subclasses.functional_tensor"] = _functional_tensor
-        setattr(g, "_subclasses", _subclasses)
+        _subclasses.FunctionalTensor = FunctionalTensor
+        for name in ("FakeTensor", "FakeTensorMode", "UnsupportedFakeTensorException"):
+            setattr(_subclasses, name, getattr(_fake_tensor, name))
+        g._subclasses = _subclasses
+        guards = PermissiveModule("torch._guards")
+        guards.TracingContext = fake_tensor.TracingContext
+        guards.tracing = fake_tensor.tracing
+        guards.active_fake_mode = fake_tensor.active_fake_mode
+        guards.detect_fake_mode = fake_tensor.detect_fake_mode
+        _modules["torch._guards"] = g._guards = guards
+        mode_utils = ctx.registry.ensure("torch.utils._mode_utils")
+        mode_utils.no_dispatch = _DisableTorchDispatch
+        mode_utils.all_same_mode = fake_tensor.all_same_mode
+        g.utils._mode_utils = mode_utils
+        for module in (_fake_tensor, _subclasses, guards, mode_utils):
+            register_api_bindings(module, module.__name__,
+                                  (name for name in vars(module) if not name.startswith("_")
+                                   and name != "FunctionalTensor"),
+                                  Fidelity.APPROXIMATE,
+                                  "Concrete-shape fake dispatch on meta tensors without symbolic shape execution.")
     if "torch.utils.flop_counter" not in _modules:
         from jittor.compat.torch import flop_counter as _torch_flop_counter
         _torch_flop_counter.ensure_default_formulas(g)

@@ -887,9 +887,18 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
         raise TypeError(f"tensor() got an unexpected keyword argument '{next(iter(kw))}'")
     if _active_threads and any_torch_dispatch_mode_on_stack():
         from ..._dispatch_mode import _disable_current_modes
-        # Materializing the data is internal. PyTorch exposes only lift_fresh.
+        from ...fake_tensor import active_fake_mode
+        # Only lift_fresh is visible to modes. Infer literal metadata without
+        # staging real storage, including for simulated accelerator devices.
+        mode = active_fake_mode()
         with _disable_current_modes():
-            value = tensor(data, dtype=dtype, device=device, pin_memory=pin_memory)
+            if mode is None:
+                value = tensor(data, dtype=dtype, device=device, pin_memory=pin_memory)
+            else:
+                owner = compatibility_owner(jt)
+                logical = owner.get_default_device() if device is None else owner.device(device)
+                elem = tensor(data, dtype=dtype, device="meta")
+                value = mode.fake_tensor_converter.from_meta_and_device(mode, elem, logical)
         result = compatibility_owner(jt).ops.aten.lift_fresh.default(value)
         return result.requires_grad_(True) if requires_grad else result
     _src_np_elem_strides = None

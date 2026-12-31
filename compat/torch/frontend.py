@@ -781,12 +781,18 @@ def deepcopy_tensor(value, memo):
         raise RuntimeError("Only Tensors created explicitly by the user (graph leaves) support the deepcopy protocol at the moment")
     from copy import deepcopy
     from .tensor_object_state import TensorObjectState, get_tensor_object_state
-    is_meta = bool(getattr(value, "_is_meta", False))
+    if value._is_meta:
+        # PyTorch clones storage-free leaves with preserve_format. Keep dense
+        # permutations, but pack gaps in sliced views instead of serializing them.
+        from .tensor_layout import resolve_meta_strides
+        data = tuple(value.shape)
+        strides = resolve_meta_strides(data, value.stride())
+        device = "meta"
+    else:
+        data, strides, device = value.numpy(), None, str(value.device)
     result = rebuild_tensor(
-        type(value), tuple(int(d) for d in value.shape) if is_meta else value.numpy(),
-        _jittor_dtype_name(value.dtype), value.requires_grad,
-        "meta" if is_meta else str(value.device),
-        tuple(int(s) for s in value.stride()) if is_meta else None)
+        type(value), data, _jittor_dtype_name(value.dtype),
+        value.requires_grad, device, strides)
     memo[id(value)] = result
     state = _python_state(value)
     original_state = get_tensor_object_state(value)

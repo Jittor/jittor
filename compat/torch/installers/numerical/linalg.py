@@ -3,6 +3,8 @@
 from collections import namedtuple
 from math import prod as _prod
 
+from ..._dispatch_mode import _active_threads
+
 
 _QRFactors = namedtuple("linalg_qr", ("Q", "R"))
 _SlogdetResult = namedtuple("linalg_slogdet", ("sign", "logabsdet"))
@@ -23,6 +25,12 @@ def eye(n, m=None, dtype=None, device=None, requires_grad=False, out=None, **kwa
     from . import (
         _dtype_to_str,
     )
+    if _active_threads and out is None:
+        from ...wrapper_subclass import dispatch_torch_dispatch
+        args = (n,) if m is None else (n, m)
+        handled, result = dispatch_torch_dispatch("eye", args, dict(kwargs, dtype=dtype, device=device))
+        if handled:
+            return result.requires_grad_(True) if requires_grad else result
     shape = (int(n), int(n)) if m is None else (int(n), int(m))
     import jittor as jt
     import jittor.init as _init

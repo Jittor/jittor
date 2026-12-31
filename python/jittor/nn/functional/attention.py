@@ -41,6 +41,10 @@ _EXACT_CAUSAL = (None, False)
 
 def _make_on_device(ref, factory):
     """Construct a helper tensor via ``factory()`` on ``ref``'s backend/device."""
+    if ref._is_meta:
+        from jittor._core.var import device_scope_like
+        with device_scope_like(ref):
+            return factory()
     ctx = dispatch_context(ref)
     cur = dispatch_context()
     if cur.backend == ctx.backend and (ctx.device_id < 0 or cur.device_id == ctx.device_id):

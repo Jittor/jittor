@@ -2221,6 +2221,11 @@ def _torch_ne(input, other, *, out=None):
 
 
 def _nonzero(self, as_tuple=False, **kw):
+    if self._is_meta:
+        from ...wrapper_subclass import dispatch_torch_dispatch
+        handled, result = dispatch_torch_dispatch("nonzero", (self,))
+        if handled:
+            return result
     _context = get_install_context(_owner.jt)
     _native = _context.state["tensor_native_api"]
     _native_nonzero = _native['_native_nonzero']
@@ -2863,7 +2868,7 @@ def _data_get(self):
     sd = self.__dict__
     if sd:
         st = sd.get("_torch_object_state")
-        if type(st) is _TensorObjectState:
+        if isinstance(st, _TensorObjectState):
             is_0d = st.scalar_marker
         else:
             is_0d = bool(sd.get("_torch_0d", False))

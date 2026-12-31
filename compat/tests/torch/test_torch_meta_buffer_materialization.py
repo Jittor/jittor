@@ -21,7 +21,7 @@ class TestMetaBufferMaterialization(unittest.TestCase):
             self.assertEqual(module.position_ids._storage_address, 0)
             self.assertIs(dict(module.named_buffers())["position_ids"], module.position_ids)
             self.assertNotIn("position_ids", module.state_dict())
-            with self.assertRaisesRegex(RuntimeError, "meta"):
+            with self.assertRaisesRegex(TypeError, "can't convert meta device type tensor to numpy"):
                 module.position_ids.numpy()
 
     def test_empty_like_of_meta_buffer_allocates_fresh_cpu_storage(self):
@@ -98,7 +98,7 @@ class TestMetaBufferPlacement(unittest.TestCase):
             self.assertTrue(materialized.is_cuda)
             materialized.copy_(torch.arange(4, dtype=torch.float32, device="cuda"))
             np.testing.assert_array_equal(
-                materialized.numpy(), np.arange(4, dtype="float32"))
+                materialized.cpu().numpy(), np.arange(4, dtype="float32"))
 
     @unittest.skipUnless(
         _test_capability.check_accelerator("cuda", backend=jt).enabled,

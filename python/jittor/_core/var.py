@@ -615,6 +615,9 @@ class placement_scope_like:
         return False
 
 
+_META_SCOPE = object()
+
+
 class device_scope_like:
     """Run a block so that constructors allocate on `x`'s device.
 
@@ -655,9 +658,17 @@ class device_scope_like:
         x = self._x
         prefer = self._prefer_reference
         saved = core._try_enter_device_scope_like(x, prefer)
-        if saved is not NotImplemented:
-            if saved is not None:
-                self._token, self._prev_construction = saved
+        if saved is not NotImplemented and saved is not None:
+            self._token, self._prev_construction = saved
+            return None
+
+        # Meta has no physical placement token. An explicit factory device
+        # (e.g. zeros_like(meta, device="cpu")) still takes precedence.
+        if getattr(x, "_is_meta", False) and (prefer or cur_p() is None):
+            self._prev_construction = core._set_meta_construction(True)
+            self._token = _META_SCOPE
+            return None
+        if saved is None:
             return None
 
         requested = cur_p()
@@ -711,13 +722,16 @@ class device_scope_like:
                 _SCOPE_CORE_FUNCS[6].device_id = restore_dev
         finally:
             if token is not None:
-                _, _, reset_p, _, restore_c, _, _ = _SCOPE_CORE_FUNCS
                 prev_c = self._prev_construction
                 self._prev_construction = None
-                try:
-                    restore_c(prev_c)
-                finally:
-                    reset_p(token)
+                if token is _META_SCOPE:
+                    core._set_meta_construction(prev_c)
+                else:
+                    _, _, reset_p, _, restore_c, _, _ = _SCOPE_CORE_FUNCS
+                    try:
+                        restore_c(prev_c)
+                    finally:
+                        reset_p(token)
         return False
 
 

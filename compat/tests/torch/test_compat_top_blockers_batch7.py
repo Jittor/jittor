@@ -452,7 +452,8 @@ def test_batch7c_checkpoint_serialization_fx_pytree_and_runtime_surfaces():
 
     assert issubclass(torch._subclasses.UnsupportedFakeTensorException, RuntimeError)
     t_ft = torch.zeros(2, 3)
-    assert torch._subclasses.FakeTensorMode().from_tensor(t_ft) is t_ft
+    mode = torch._subclasses.FakeTensorMode()
+    assert mode.is_our_fake(mode.from_tensor(t_ft))
 
     from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND, elementwise_dtypes
 

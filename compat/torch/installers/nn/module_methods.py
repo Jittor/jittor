@@ -1694,17 +1694,18 @@ def _module_to(self, *args, **kwargs):
 
 
 def _module_empty_conversion(dev, value):
-    # A module can have initialized parents and meta children. Preserve
-    # existing values through the same placement path as Module.to().
-    if not getattr(value, "_is_meta", False):
-        return _module_to_conversion(None, dev, False, value)
     owner = compatibility_owner(jt)
-    return owner.empty_like(value, device=dev, requires_grad=not value.is_stop_grad())
+    out = owner.empty_like(value, device=dev, requires_grad=not value.is_stop_grad())
+    # EmptyOp is lazy. Allocate before _apply releases the old storage so
+    # the allocator cannot hand its address straight back to this parameter.
+    if not out._is_meta and not value._is_meta and value._mem_ptr_now:
+        out.sync()
+    return out
 
 
 def _module_to_empty(self, *, device, recurse=True):
-    """Materialize meta tensors and move initialized tensors with their values."""
-    dev = _normalize_device_arg(device, "torch.nn.Module.to_empty")
+    """Allocate fresh parameters and buffers without copying their storage."""
+    dev = None if device is None else _normalize_device_arg(device, "torch.nn.Module.to_empty")
     dev_kind = _device_type_name(dev)
     if dev_kind in ("cuda", "npu"):
         from ...frontend import _placement_request
@@ -1714,6 +1715,11 @@ def _module_to_empty(self, *, device, recurse=True):
     with _optimizer_write_scope():
         return self._apply(
             _functools.partial(_module_empty_conversion, dev), recurse=recurse)
+
+
+_module_to_empty.__name__ = "to_empty"
+_module_to_empty.__qualname__ = "Module.to_empty"
+
 
 def _module_accelerator_device(kind, dev):
     """The device ``Module.cuda``/``Module.npu`` was asked for.
@@ -2219,8 +2225,8 @@ register_fidelity(
     "and metadata-only meta tensors.")
 register_fidelity(
     "torch.nn.Module.to_empty", _module_to_empty, Fidelity.APPROXIMATE,
-    "Materializes meta tensors with fresh storage and preserves existing values "
-    "for real tensors. Follows native meta Parameter replacement and recurse= policy.")
+    "Reallocates parameters and buffers without copying values. device=None "
+    "keeps each tensor on its own device. Follows native meta Parameter replacement and recurse= policy.")
 register_fidelity(
     "torch.nn.Module.cuda", _module_cuda, Fidelity.APPROXIMATE,
     "Delegates to to(); a bare .cuda() keeps a parameter on the device it is "
