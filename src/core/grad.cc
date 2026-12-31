@@ -2139,7 +2139,10 @@ vector<VarPtr> grad(
             }
             batched[idx] = 1;
         };
-        if (!PREDICT_BRANCH_NOT_TAKEN(autograd_node_hooks_active_count.load(std::memory_order_relaxed) != 0) && batch_slice_grads > 0 && (int)outgoing.size() >= batch_slice_grads
+        // Grouping bypasses each slice node's VJP. Leave observed nodes
+        // on the ordinary path so their pre/post hooks see the original edges.
+        const bool group_slices = !autograd_node_hooks_active_count.load(std::memory_order_relaxed);
+        if (group_slices && batch_slice_grads > 0 && (int)outgoing.size() >= batch_slice_grads
                 && !var->recorded_gradient_shape
                 && var->dtype() != ns_bool) {
             vector<int64> offsets;
@@ -2222,7 +2225,7 @@ vector<VarPtr> grad(
         // or through identical-shape `reshape -> getitem` consumers (e.g. fused
         // QKV views unwrapped into separate `reshape` nodes before SDPA): avoid
         // allocating zero-filled buffers and running N additive `setitem` kernels.
-        if (!grad && outgoing.size() == 1 && !any_batched
+        if (group_slices && !grad && outgoing.size() == 1 && !any_batched
                 && !var->grad_hook && !var->recorded_gradient_shape
                 && !var->flag(VarFlags::_unrecorded_view)
                 && var->dtype() != ns_bool && var->num > 0) {
@@ -2243,7 +2246,7 @@ vector<VarPtr> grad(
                 }
             }
         }
-        if (outgoing.size() >= 2 && !var->recorded_gradient_shape
+        if (group_slices && outgoing.size() >= 2 && !var->recorded_gradient_shape
                 && var->dtype() != ns_bool && var->num > 0) {
             cands.clear();
             for (uint k = 0; k < outgoing.size(); ++k) {
@@ -2404,21 +2407,22 @@ vector<VarPtr> grad(
                         }
                         combined = move(acc);
                     } else if (!var->is_meta && group.size() <= 32
-                               && has_op("fast_cat_n")
-                               && accelerator_backend_id() == BackendId::Cuda
-                               && req_backend == BackendId::Cuda) {
-                        bool all_cuda_pieces = true;
+                               && req_backend == accelerator_backend_id()
+                               && ((req_backend == BackendId::Cuda && has_op("fast_cat_n"))
+                                   || (req_backend == BackendId::Acl && !current_grad_create_graph()
+                                       && nd <= 8 && (var->dtype() == ns_float32 || var->dtype() == ns_float16
+                                                      || var->dtype() == ns_bfloat16)
+                                       && has_op("mapped_concat")))) {
+                        bool same_backend = true;
                         for (size_t j = 0; j < group.size(); ++j) {
                             Var* vj = owned[j].ptr;
                             if (vj->placement.explicit_backend
-                                    && vj->placement.device.backend != BackendId::Cuda) {
-                                all_cuda_pieces = false;
+                                    && vj->placement.device.backend != req_backend) {
+                                same_backend = false;
                                 break;
                             }
                         }
-                        if (all_cuda_pieces) {
-                            static auto make_fast_cat_n =
-                                op_constructor<VarPtr, vector<Var*>&&, int>("fast_cat_n");
+                        if (same_backend) {
                             vector<VarPtr> reshaped;
                             reshaped.reserve(group.size());
                             vector<Var*> raw_pieces;
@@ -2434,7 +2438,23 @@ vector<VarPtr> grad(
                                     raw_pieces.push_back(owned[j].ptr);
                                 }
                             }
-                            combined = make_fast_cat_n(move(raw_pieces), axis);
+                            if (req_backend == BackendId::Acl) {
+                                // The mapped Cat is inference-only. Scope no_grad
+                                // to this first-order VJP, never a user hook or
+                                // a differentiable (create_graph) backward.
+                                struct NoGradScope {
+                                    bool previous = runtime_flag_no_grad();
+                                    NoGradScope() { runtime_flag_no_grad() = true; }
+                                    ~NoGradScope() { runtime_flag_no_grad() = previous; }
+                                } no_grad_scope;
+                                static auto make_mapped_concat =
+                                    op_constructor<VarPtr, vector<Var*>&&, int>("mapped_concat");
+                                combined = make_mapped_concat(move(raw_pieces), axis);
+                            } else {
+                                static auto make_fast_cat_n =
+                                    op_constructor<VarPtr, vector<Var*>&&, int>("fast_cat_n");
+                                combined = make_fast_cat_n(move(raw_pieces), axis);
+                            }
                         }
                     }
 
@@ -2627,7 +2647,10 @@ vector<VarPtr> grad(
                             && op->is_op(op_ids::getitem())
                             && !var->recorded_gradient_shape
                             && grad->shape == var->shape
-                            && grad->dtype() == var->dtype()) {
+                            && grad->dtype() == var->dtype()
+                            // Native ACL setitem supports overwrite only. For
+                            // incomplete/overlapping groups add ordinary VJPs.
+                            && op->requested_backend() != BackendId::Acl) {
                         // A slice's gradient goes straight into the running
                         // sum: one in-place setitem instead of a zero-filled
                         // input-sized buffer, a setitem into it and a

@@ -25,6 +25,7 @@
 #include "acl_runtime.h"
 #include "runtime/graph_capture.h"
 #include "matmul_op_acl.h"
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <atomic>
@@ -40,12 +41,62 @@ namespace jittor
 
     namespace
     {
+        void destroy_adamw_event(aclrtEvent event) noexcept
+        {
+            const auto status = aclrtDestroyEvent(event);
+            if (status != ACL_SUCCESS)
+                std::fprintf(stderr, "ACL shutdown: aclrtDestroyEvent (AdamW) failed with status %d\n",
+                             int(status));
+        }
+
+        // A pinned source must stay immutable until its H2D DMA completes.
+        // The pool mutex serializes submission, not device consumption.
+        struct AdamWUploadSlot
+        {
+            aclrtEvent event = nullptr;
+            bool pending = false;
+            bool poisoned = false;
+
+            bool upload(float *device, float *host, const float *values, size_t count, aclrtStream stream)
+            {
+                if (poisoned)
+                    throw std::runtime_error("ACL AdamW upload slot has unresolved DMA");
+                if (!event && (aclrtCreateEventExWithFlag(&event, ACL_EVENT_SYNC) != ACL_SUCCESS || !event))
+                    return false;
+                if (pending && aclrtSynchronizeEvent(event) != ACL_SUCCESS)
+                    throw std::runtime_error("ACL AdamW upload event synchronization failed");
+                pending = false;
+                const size_t bytes = count * sizeof(float);
+                std::memcpy(host, values, bytes);
+                if (aclrtMemcpyAsync(device, bytes, host, bytes, ACL_MEMCPY_HOST_TO_DEVICE, stream)
+                        != ACL_SUCCESS)
+                    return false;
+                if (aclrtRecordEvent(event, stream) == ACL_SUCCESS)
+                    pending = true;
+                else if (aclrtSynchronizeStream(stream) != ACL_SUCCESS)
+                {
+                    poisoned = true;
+                    throw std::runtime_error("ACL AdamW could not establish upload completion");
+                }
+                return true;
+            }
+
+            bool release() noexcept
+            {
+                if (poisoned || (pending && aclrtSynchronizeEvent(event) != ACL_SUCCESS))
+                    return false;
+                if (event) destroy_adamw_event(event);
+                return true;
+            }
+        };
+
         struct AclEagerAdamWDeviceState
         {
             static constexpr size_t kStepSlots = 256;
             float *host_steps = nullptr;
             float *dev_steps = nullptr;
             size_t next_slot = 0;
+            AdamWUploadSlot step_uploads[kStepSlots];
             void *workspace = nullptr;
             size_t workspace_cap = 0;
             void *clip_scratch = nullptr;
@@ -59,6 +110,7 @@ namespace jittor
             size_t foreach_coeff_slot = 0;
             static constexpr size_t kForeachCoeffSlots = 64;
             static constexpr size_t kForeachCoeffStride = 8;
+            AdamWUploadSlot coeff_uploads[kForeachCoeffSlots];
             static constexpr size_t kDescSlots = 8;
             void *host_descs[kDescSlots] = {nullptr};
             size_t host_descs_cap[kDescSlots] = {0};
@@ -577,6 +629,11 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
                 {
                     if (cur_dev != kv.first && aclrtSetDevice(kv.first) == ACL_SUCCESS)
                         cur_dev = kv.first;
+                    bool drained = true;
+                    for (auto &slot : kv.second.step_uploads) drained &= slot.release();
+                    for (auto &slot : kv.second.coeff_uploads) drained &= slot.release();
+                    // Do not free memory potentially still referenced by a failed DMA.
+                    if (!drained) continue;
                     if (kv.second.workspace) aclrtFree(kv.second.workspace);
                     if (kv.second.clip_scratch) aclrtFree(kv.second.clip_scratch);
                     if (kv.second.clip_dev_one) aclrtFree(kv.second.clip_dev_one);
@@ -596,7 +653,7 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
                         {
                             if (kv.second.desc_events[s])
                             {
-                                aclrtDestroyEvent(kv.second.desc_events[s]);
+                                destroy_adamw_event(kv.second.desc_events[s]);
                                 kv.second.desc_events[s] = nullptr;
                                 kv.second.desc_event_recorded[s] = false;
                             }
@@ -1144,15 +1201,9 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
                     CHECK(st != nullptr)
                         << "fused AdamW fallback failed to initialize device step slot";
                     const size_t slot = st->next_slot++ & (AclEagerAdamWDeviceState::kStepSlots - 1u);
-                    st->host_steps[slot] = step_0based;
-                    ret = aclrtMemcpyAsync(
-                        st->dev_steps + slot, sizeof(float),
-                        st->host_steps + slot, sizeof(float),
-                        ACL_MEMCPY_HOST_TO_DEVICE, aclstream);
-                    if (ret != ACL_SUCCESS)
-                        throw std::runtime_error(
-                            "fused AdamW live-header step H2D copy failed: " +
-                            acl_error_to_string(ret));
+                    if (!st->step_uploads[slot].upload(st->dev_steps + slot, st->host_steps + slot,
+                                                       &step_0based, 1, aclstream))
+                        throw std::runtime_error("fused AdamW live-header step H2D copy failed");
                     step_ptr = st->dev_steps + slot;
                     step_acl_dt = ACL_FLOAT;
                 }
@@ -1238,10 +1289,9 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
         if (count <= 0 || !acl_backend_is_alive())
             return false;
         aclDataType acl_dt = ACL_FLOAT;
-        size_t elem_bytes = 4;
-        if (dtype_id == 0) { acl_dt = ACL_FLOAT; elem_bytes = 4; }
-        else if (dtype_id == 1) { acl_dt = ACL_FLOAT16; elem_bytes = 2; }
-        else if (dtype_id == 2) { acl_dt = ACL_BF16; elem_bytes = 2; }
+        if (dtype_id == 0) acl_dt = ACL_FLOAT;
+        else if (dtype_id == 1) acl_dt = ACL_FLOAT16;
+        else if (dtype_id == 2) acl_dt = ACL_BF16;
         else return false;
 
         const int dev = acl_runtime_current_device();
@@ -1252,21 +1302,6 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
         std::lock_guard<std::mutex> lk(pool.mu);
         auto *st = pool.get_or_init_locked(dev);
         if (!st) return false;
-
-        const size_t slot = st->next_slot++ & (AclEagerAdamWDeviceState::kStepSlots - 1u);
-        st->host_steps[slot] = step_f32;
-        if (aclrtMemcpyAsync(
-                st->dev_steps + slot, sizeof(float),
-                st->host_steps + slot, sizeof(float),
-                ACL_MEMCPY_HOST_TO_DEVICE, stream) != ACL_SUCCESS)
-            return false;
-
-        int64_t one = 1;
-        std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)> stepTensor(
-            aclCreateTensor(&one, 1, ACL_FLOAT, &one, 0,
-                            ACL_FORMAT_ND, &one, 1, st->dev_steps + slot),
-            aclDestroyTensor);
-        if (!stepTensor) return false;
 
         if (dtype_id == 0 || dtype_id == 1 || dtype_id == 2)
         {
@@ -1352,12 +1387,29 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
                 if (numels[i] > 0) single_idx.push_back(i);
         }
 
+        // Only ApplyAdamWV2 reads a device step. Prepare it before any
+        // foreach mutation so an allocation/upload failure is safe to retry.
+        std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)> stepTensor(nullptr, aclDestroyTensor);
+        if (!single_idx.empty())
+        {
+            const size_t slot = st->next_slot++ & (AclEagerAdamWDeviceState::kStepSlots - 1u);
+            if (!st->step_uploads[slot].upload(st->dev_steps + slot, st->host_steps + slot,
+                                               &step_f32, 1, stream))
+                return false;
+
+            int64_t one = 1;
+            stepTensor.reset(
+                aclCreateTensor(&one, 1, ACL_FLOAT, &one, 0,
+                                ACL_FORMAT_ND, &one, 1, st->dev_steps + slot));
+            if (!stepTensor) return false;
+        }
+
         auto ensure_adamw_ws = [&](uint64_t ws_size) -> bool {
             if (ws_size <= st->workspace_cap) return true;
             if (st->workspace)
             {
-                aclrtSynchronizeStream(stream);
-                aclrtFree(st->workspace);
+                if (aclrtSynchronizeStream(stream) != ACL_SUCCESS || aclrtFree(st->workspace) != ACL_SUCCESS)
+                    return false;
                 st->workspace = nullptr;
                 st->workspace_cap = 0;
             }
@@ -1420,19 +1472,17 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
             const double bc2 = 1.0 - std::pow(beta2, step_1);
             const double sqrt_bc2 = std::sqrt(bc2);
 
-            const size_t cslot = (st->foreach_coeff_slot++ & (AclEagerAdamWDeviceState::kForeachCoeffSlots - 1u))
-                                 * AclEagerAdamWDeviceState::kForeachCoeffStride;
-            float *hc = st->foreach_host_coeff + cslot;
-            float *dc = st->foreach_dev_coeff + cslot;
-            hc[0] = static_cast<float>(1.0 - lr * weight_decay);
-            hc[1] = static_cast<float>(beta1);
-            hc[2] = static_cast<float>(1.0 - beta1);
-            hc[3] = static_cast<float>(beta2);
-            hc[4] = static_cast<float>(1.0 - beta2);
-            hc[5] = static_cast<float>(eps * sqrt_bc2);
-            hc[6] = static_cast<float>(-lr * sqrt_bc2 / bc1);
-            if (aclrtMemcpyAsync(dc, 7 * sizeof(float), hc, 7 * sizeof(float),
-                                 ACL_MEMCPY_HOST_TO_DEVICE, stream) != ACL_SUCCESS)
+            const size_t slot = st->foreach_coeff_slot++ & (AclEagerAdamWDeviceState::kForeachCoeffSlots - 1u);
+            const size_t offset = slot * AclEagerAdamWDeviceState::kForeachCoeffStride;
+            float *dc = st->foreach_dev_coeff + offset;
+            const float coefficients[] = {
+                static_cast<float>(1.0 - lr * weight_decay),
+                static_cast<float>(beta1), static_cast<float>(1.0 - beta1),
+                static_cast<float>(beta2), static_cast<float>(1.0 - beta2),
+                static_cast<float>(eps * sqrt_bc2), static_cast<float>(-lr * sqrt_bc2 / bc1)
+            };
+            if (!st->coeff_uploads[slot].upload(dc, st->foreach_host_coeff + offset,
+                                                coefficients, 7, stream))
                 return false;
 
             auto mk_c = [&](int idx) {
@@ -1483,7 +1533,9 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
                                  const std::vector<int64_t> &ns) -> bool {
                 auto *l1 = make_list(x1, ns), *l2 = make_list(x2, ns), *ol = make_list(out, ns);
                 if (!l1 || !l2 || !ol) {
-                    if (l1) aclDestroyTensorList(l1); if (l2) aclDestroyTensorList(l2); if (ol) aclDestroyTensorList(ol);
+                    if (l1) aclDestroyTensorList(l1);
+                    if (l2) aclDestroyTensorList(l2);
+                    if (ol) aclDestroyTensorList(ol);
                     return false;
                 }
                 uint64_t ws = 0; aclOpExecutor *ex = nullptr;
@@ -1499,8 +1551,10 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
                                      const std::vector<void *> &out, const std::vector<int64_t> &ns) -> bool {
                 auto *l1 = make_list(x1, ns), *l2 = make_list(x2, ns), *l3 = make_list(x3, ns), *ol = make_list(out, ns);
                 if (!l1 || !l2 || !l3 || !ol) {
-                    if (l1) aclDestroyTensorList(l1); if (l2) aclDestroyTensorList(l2);
-                    if (l3) aclDestroyTensorList(l3); if (ol) aclDestroyTensorList(ol);
+                    if (l1) aclDestroyTensorList(l1);
+                    if (l2) aclDestroyTensorList(l2);
+                    if (l3) aclDestroyTensorList(l3);
+                    if (ol) aclDestroyTensorList(ol);
                     return false;
                 }
                 uint64_t ws = 0; aclOpExecutor *ex = nullptr;
@@ -1540,8 +1594,10 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
                                      const std::vector<void *> &out, const std::vector<int64_t> &ns) -> bool {
                 auto *l1 = make_list(x1, ns), *l2 = make_list(x2, ns), *l3 = make_list(x3, ns), *ol = make_list(out, ns);
                 if (!l1 || !l2 || !l3 || !ol) {
-                    if (l1) aclDestroyTensorList(l1); if (l2) aclDestroyTensorList(l2);
-                    if (l3) aclDestroyTensorList(l3); if (ol) aclDestroyTensorList(ol);
+                    if (l1) aclDestroyTensorList(l1);
+                    if (l2) aclDestroyTensorList(l2);
+                    if (l3) aclDestroyTensorList(l3);
+                    if (ol) aclDestroyTensorList(ol);
                     return false;
                 }
                 uint64_t ws = 0; aclOpExecutor *ex = nullptr;
@@ -1593,6 +1649,12 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
         }
 
         bool any_single_mutated = !small_f32.empty();
+        auto fail_single = [&](const char *phase) -> bool {
+            if (any_single_mutated)
+                throw std::runtime_error(std::string("acl_fast_fused_adamw ") + phase +
+                    " failed after mutating earlier tensors; refusing to retry the bucket");
+            return false;
+        };
         for (int i : single_idx)
         {
             int64_t n = numels[i];
@@ -1610,37 +1672,17 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
                 aclCreateTensor(&n, 1, acl_dt, &stride, 0, ACL_FORMAT_ND, &n, 1, const_cast<void *>(g_ptrs[i])),
                 aclDestroyTensor);
             if (!pT || !mT || !vT || !gT)
-                return false;
+                return fail_single("descriptor creation");
 
             uint64_t ws_size = 0;
             aclOpExecutor *executor = nullptr;
             auto ret = aclnnApplyAdamWV2GetWorkspaceSize(
                 pT.get(), mT.get(), vT.get(), nullptr, gT.get(), stepTensor.get(),
                 lr_f, b1_f, b2_f, wd_f, eps_f, false, false, &ws_size, &executor);
-            if (ret != ACL_SUCCESS)
-                return false;
-
-            if (ws_size > st->workspace_cap)
-            {
-                if (st->workspace)
-                {
-                    aclrtSynchronizeStream(stream);
-                    aclrtFree(st->workspace);
-                    st->workspace = nullptr;
-                    st->workspace_cap = 0;
-                }
-                void *ws = nullptr;
-                if (aclrtMalloc(&ws, ws_size, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS || !ws)
-                    return false;
-                st->workspace = ws;
-                st->workspace_cap = ws_size;
-            }
+            if (ret != ACL_SUCCESS) return fail_single("workspace query");
+            if (!ensure_adamw_ws(ws_size)) return fail_single("workspace allocation");
             ret = aclnnApplyAdamWV2(ws_size ? st->workspace : nullptr, ws_size, executor, stream);
-            if (ret != ACL_SUCCESS) {
-                if (any_single_mutated)
-                    throw std::runtime_error("acl_fast_fused_adamw failed after mutating earlier tensors");
-                return false;
-            }
+            if (ret != ACL_SUCCESS) return fail_single("launch");
             any_single_mutated = true;
         }
         return true;

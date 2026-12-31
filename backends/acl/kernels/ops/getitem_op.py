@@ -560,6 +560,11 @@ def basic_slice_acl(x, slices):
         # A full slice needs the native identity view and its identity gradient.
         return jt.core.ops.clone(x)
 
+    # A clamped empty range has no addressable source. Neither the slice
+    # kernel nor its pad/assignment VJP may dereference an empty descriptor.
+    if any(stop <= start for start, stop in zip(begins, ends)):
+        return jt.core.ops.getitem(x, slices)
+
     if (
         (getattr(jt.flags, "no_grad", 0) or x.is_stop_grad())
         and x._storage_is_contiguous()

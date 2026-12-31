@@ -179,7 +179,11 @@ using std::vector;
 using aclnnStatus = int;
 using aclrtStream = void*;
 struct aclOpExecutor {};
-struct aclTensor {};
+int live_tensors = 0;
+struct aclTensor {
+    aclTensor() { ++live_tensors; }
+    ~aclTensor() { --live_tensors; }
+};
 struct Var {};
 struct AclOpAttr { virtual ~AclOpAttr() = default; };
 struct ReduceAttr : AclOpAttr {};
@@ -248,6 +252,7 @@ struct GenericRunner : BaseOpRunner {
     GenericRunner(string name, bool grouped) : BaseOpRunner(name) { is_group_op = grouped; }
     void executeOp(AclOpRegistry::const_iterator& it) override {
         assert(it != acl_op_registry().end()); events.push_back(name);
+        if (failure == 5) throw std::runtime_error("workspace query failure");
         if (failure == 3) throw std::runtime_error("launch failure");
     }
 };
@@ -293,18 +298,22 @@ int main() {
         registry["Present"] = 1;
         GenericRunner present("Present", grouped); present.run();
         assert(events == vector<string>({"input", "output", "Present", "recycle", "recycle"}));
-        for (int phase : {1, 2, 3}) {
-            events.clear(); failure = phase;
-            GenericRunner failed("Present", grouped);
-            bool threw = false;
-            try { failed.run(); }
-            catch (const std::runtime_error&) { threw = true; }
-            vector<string> expected{"input"};
-            if (phase >= 2) expected.push_back("output");
-            if (phase == 3) expected.push_back("Present");
-            expected.push_back("recycle");
-            if (phase >= 2) expected.push_back("recycle");
-            assert(threw && events == expected);
+        for (int phase : {1, 2, 3, 5}) {
+            const int before = live_tensors;
+            {
+                events.clear(); failure = phase;
+                GenericRunner failed("Present", grouped);
+                bool threw = false;
+                try { failed.run(); }
+                catch (const std::runtime_error&) { threw = true; }
+                vector<string> expected{"input"};
+                if (phase >= 2) expected.push_back("output");
+                if (phase == 3 || phase == 5) expected.push_back("Present");
+                expected.push_back("recycle");
+                if (phase >= 2) expected.push_back("recycle");
+                assert(threw && events == expected);
+            }
+            assert(live_tensors == before);
         }
         failure = 4;
         events.clear();
@@ -383,3 +392,67 @@ def test_all_runner_constructors_have_a_valid_registry_or_direct_owner():
             assert set(names) <= registered, (owner, set(names) - registered)
     assert checked and direct == direct_owners
     assert generic == {'UnaryOpRunner', 'BinaryOpRunner'}
+
+
+def test_adamw_fallback_never_retries_mutated_buckets(tmp_path):
+    """Inject failures into the production single-tensor loop, including after foreach."""
+    import os
+    import shlex
+    import subprocess
+
+    body = _block_body((ACLOPS / "adamw_op_acl.cc").read_text(), "bool acl_fast_fused_adamw(")
+    loop = body[body.index("bool any_single_mutated"):]
+    source = r'''
+#include <cassert>
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+struct aclTensor {};
+struct aclOpExecutor {};
+constexpr int ACL_SUCCESS = 0, ACL_FORMAT_ND = 0;
+int phase, fail_at, updated, live;
+bool fail(int stage) { return phase == stage && updated == fail_at; }
+template<class... Args> aclTensor* aclCreateTensor(Args...) {
+    if (fail(1)) return nullptr;
+    ++live;
+    return new aclTensor;
+}
+void aclDestroyTensor(aclTensor* t) { --live; delete t; }
+template<class... Args> int aclnnApplyAdamWV2GetWorkspaceSize(Args...) { return fail(2); }
+bool ensure_adamw_ws(uint64_t) { return !fail(3); }
+template<class... Args> int aclnnApplyAdamWV2(Args...) {
+    if (fail(4)) return 1;
+    ++updated;
+    return ACL_SUCCESS;
+}
+bool attempt(bool foreach_done) {
+    std::vector<int> small_f32(foreach_done ? 16 : 0), single_idx{0,1};
+    int64_t numels[2] = {1,1};
+    void *p_ptrs[2]{}, *m_ptrs[2]{}, *v_ptrs[2]{}, *g_ptrs[2]{};
+    int acl_dt=0, lr_f=0, b1_f=0, b2_f=0, wd_f=0, eps_f=0, stream=0;
+    std::unique_ptr<aclTensor> stepTensor;
+    struct State { void* workspace = nullptr; } state, *st=&state;
+''' + loop + r'''
+}
+int main() {
+    for (phase=1; phase<=4; ++phase) {
+        for (fail_at=0; fail_at<=1; ++fail_at) {
+            for (bool mixed : {false,true}) {
+                updated=0;
+                bool threw=false;
+                try { bool ok=attempt(mixed); assert(!ok); }
+                catch (const std::runtime_error&) { threw=true; }
+                assert(threw == (mixed || fail_at != 0));
+                assert(updated == fail_at && live == 0);
+            }
+        }
+    }
+}
+'''
+    unit = tmp_path / "adamw_retry.cc"
+    unit.write_text(source)
+    binary = tmp_path / "adamw_retry"
+    subprocess.run([*shlex.split(os.environ.get("CXX", "g++")), "-std=c++14",
+                    str(unit), "-o", str(binary)], check=True, timeout=60)
+    subprocess.run([str(binary)], check=True, timeout=10)

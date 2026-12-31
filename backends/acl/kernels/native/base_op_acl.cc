@@ -213,13 +213,14 @@ namespace jittor
         for (auto* slots : {&inputTensors, &outputTensors}) {
             for (auto*& desc : *slots) {
                 if (!desc) continue;
+                auto* tensor = desc;
+                desc = nullptr;
                 try {
-                    RecycleAclTensor(scratch->descriptors, desc);
+                    RecycleAclTensor(scratch->descriptors, tensor);
                 } catch (const std::bad_alloc&) {
                     // A failed pool growth must not mask the launch error.
-                    aclDestroyTensor(desc);
+                    aclDestroyTensor(tensor);
                 }
-                desc = nullptr;
             }
         }
     }
