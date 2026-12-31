@@ -4,7 +4,12 @@ import warnings
 
 from jittor.nn.functional.interpolation import _interpolate_antialiased
 from jittor.nn.functional.loss import (
-    _ce_cast_candidate, _ce_cast_input, _checked_class_target, _legacy_reduction,
+    _ce_cast_candidate, _ce_cast_input, _checked_class_target, _check_reduction,
+    _legacy_reduction, _reduce,
+    binary_cross_entropy_with_logits as _native_bce_logits,
+    l1_loss as _native_l1,
+    mse_loss as _native_mse,
+    nll_loss as _native_nll,
     smooth_l1_loss as _native_smooth_l1,
 )
 from ...fidelity import Fidelity, register_api_bindings
@@ -836,30 +841,85 @@ def _threshold(input, threshold, value, inplace=False):
     out = jt.ternary(src > threshold, src, jt.full_like(src, value))
     return _activation_result(input, out, inplace)
 
+
+class _ZeroNorm(jt.Function):
+    """The zero norm participates in backward but has no input derivative."""
+
+    def execute(self, diff):
+        return (diff != 0).cast(diff.dtype).sum(-1)
+
+    def grad(self, grad_output):
+        return None
+
+
+def _binary_cross_entropy_with_logits(input, target, weight=None, size_average=None,
+                                      reduce=None, reduction="mean", pos_weight=None):
+    reduction = _legacy_reduction(reduction, size_average, reduce)
+    _check_reduction(reduction)
+    return _native_bce_logits(input, target, weight=weight, pos_weight=pos_weight,
+                              reduction=reduction)
+
+
+def _nll_loss(input, target, weight=None, size_average=None, ignore_index=-100,
+              reduce=None, reduction="mean"):
+    reduction = _legacy_reduction(reduction, size_average, reduce)
+    return _native_nll(input, target, weight=weight, ignore_index=ignore_index, reduction=reduction)
+
+
+def _regression_loss(fn, input, target, size_average, reduce, reduction, weight):
+    reduction = _legacy_reduction(reduction, size_average, reduce)
+    if weight is None:
+        return fn(input, target, reduction=reduction)
+    if weight.shape != input.shape:
+        raise ValueError("Weights and input must have the same size.")
+    weighted = fn(input, target, reduction="none") * weight
+    if reduction == "mean":
+        return weighted.sum() / weight.sum()
+    return _reduce(weighted, reduction)
+
+
+def _mse_loss(input, target, size_average=None, reduce=None, reduction="mean", weight=None):
+    return _regression_loss(_native_mse, input, target, size_average, reduce, reduction, weight)
+
+
+def _l1_loss(input, target, size_average=None, reduce=None, reduction="mean", weight=None):
+    return _regression_loss(_native_l1, input, target, size_average, reduce, reduction, weight)
+
+
 def _triplet(anchor, positive, negative, margin=1.0, p=2.0, eps=1e-6,
              swap=False, size_average=None, reduce=None, reduction="mean"):
     reduction = _legacy_reduction(reduction, size_average, reduce)
+    _check_reduction(reduction)
+
     def _d(a, b):
-        return (jt.abs(a - b + eps) ** p).sum(-1) ** (1.0 / p)
+        diff = a - b + eps
+        if p == 0:
+            return _ZeroNorm()(diff)
+        return jt.linalg.vector_norm(diff, ord=p, dim=-1)
+
     dp, dn = _d(anchor, positive), _d(anchor, negative)
     if swap:
-        dn = jt.minimum(dn, _d(positive, negative))
-    loss = jt.maximum(dp - dn + margin, 0.0)
-    return loss.mean() if reduction == "mean" else (loss.sum() if reduction == "sum" else loss)
+        # Reduce both distances together to split the derivative at ties.
+        dn = jt.amin(jt.stack([dn, _d(positive, negative)]), dim=0)
+    raw = margin + dp - dn
+    loss = jt.ternary(raw < 0, jt.zeros_like(raw), raw)
+    return _reduce(loss, reduction)
+
 
 def _poisson_nll(input, target, log_input=True, full=False, size_average=None,
                  eps=1e-8, reduce=None, reduction="mean"):
     reduction = _legacy_reduction(reduction, size_average, reduce)
+    _check_reduction(reduction)
     loss = (jt.exp(input) - target * input) if log_input else (input - target * jt.log(input + eps))
     if full:
         import math as _mp
         stir = target * jt.log(jt.maximum(target, eps)) - target + 0.5 * jt.log(2 * _mp.pi * jt.maximum(target, eps))
         loss = loss + jt.ternary(target > 1, stir, jt.zeros_like(target))
-    return loss.mean() if reduction == "mean" else (loss.sum() if reduction == "sum" else loss)
+    return _reduce(loss, reduction)
 
 from ...context import get_install_context
 from types import MappingProxyType
-from .loss_modules import CrossEntropyLoss, LOSS_CLASSES, PixelShuffle, PixelUnshuffle
+from .loss_modules import CTCLoss, CrossEntropyLoss, LOSS_CLASSES, PixelShuffle, PixelUnshuffle
 from .extra_api import _adapt_extra, _rms_norm_portable_fp32, _try_acl_rms_norm, _try_single_round_rms_norm
 
 _JT_SOFTMAX = None
@@ -1473,6 +1533,8 @@ def _cross_entropy(input, target, weight=None, size_average=None,
                    label_smoothing=0.0):
     from jittor._runtime.amp_context import torch_autocast_active
     from jittor.nn.functional._amp import prefers_half
+    if ignore_index is None:
+        raise TypeError("cross_entropy_loss(): argument 'ignore_index' must be int, not NoneType")
     # Cross entropy is a float32 autocast operation, including its reduction
     # and log-softmax. Merely casting the input leaves the AMP register able
     # to lower the intermediates again.
@@ -1524,7 +1586,6 @@ def _cross_entropy(input, target, weight=None, size_average=None,
         return res.cast(in_dt) if upcast else res
     C = int(input.shape[1]) if input.ndim >= 2 else int(input.shape[-1])
     if not label_smoothing:
-        ii = -100 if ignore_index is None else ignore_index
         # Check ownership before flattening or forwarding the original
         # operand. Keep the public dtype, including autocast's FP32.
         in_dt = _jittor_dtype_name(input.dtype)
@@ -1535,7 +1596,7 @@ def _cross_entropy(input, target, weight=None, size_average=None,
         if input.ndim == 1:
             target = _checked_class_target(target, C, ignore_index)
             out = _jt_ce(input.reshape((1, C)), target.reshape((1,)),
-                         weight=weight, ignore_index=ii, reduction=reduction,
+                         weight=weight, ignore_index=ignore_index, reduction=reduction,
                          _preserve_half_dtype=preserve_half)
             res = out.reshape(()) if reduction == "none" else out
         elif input.ndim > 2:
@@ -1548,10 +1609,10 @@ def _cross_entropy(input, target, weight=None, size_average=None,
                          or (input.placement_backend < 0 and jt.flags.use_cuda))):
                 res = try_dispatch(
                     "nn.torch_cross_entropy", x_flat, t_flat,
-                    weight=weight, ignore_index=ii, reduction=reduction,
+                    weight=weight, ignore_index=ignore_index, reduction=reduction,
                 )
             if res is None:
-                res = _jt_ce(x_flat, t_flat, weight=weight, ignore_index=ii,
+                res = _jt_ce(x_flat, t_flat, weight=weight, ignore_index=ignore_index,
                              reduction=reduction, _preserve_half_dtype=preserve_half)
             if reduction == "none":
                 res = res.reshape(target.shape)
@@ -1562,10 +1623,10 @@ def _cross_entropy(input, target, weight=None, size_average=None,
                          or (input.placement_backend < 0 and jt.flags.use_cuda))):
                 res = try_dispatch(
                     "nn.torch_cross_entropy", input, target,
-                    weight=weight, ignore_index=ii, reduction=reduction,
+                    weight=weight, ignore_index=ignore_index, reduction=reduction,
                 )
             if res is None:
-                res = _jt_ce(input, target, weight=weight, ignore_index=ii,
+                res = _jt_ce(input, target, weight=weight, ignore_index=ignore_index,
                              reduction=reduction, _preserve_half_dtype=preserve_half)
         if in_dt in ("float16", "bfloat16") and _jittor_dtype_name(res.dtype) != in_dt:
             res = res.cast(in_dt)
@@ -1649,16 +1710,57 @@ def _ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0,
     import numpy as _np_ctc
     from jittor._core.var import device_scope_like
     lp_dtype = _dtype_to_str(log_probs.dtype)
-    def _ints(v):
-        return [int(x) for x in (v._jt_host_numpy().reshape(-1) if isinstance(v, jt.Var) else _np_ctc.asarray(v).reshape(-1))]
-    in_lens, tgt_lens = _ints(input_lengths), _ints(target_lengths)
-    tnp = targets._jt_host_numpy() if isinstance(targets, jt.Var) else _np_ctc.asarray(targets)
-    flat = (tnp.ndim == 1)
+    _check_reduction(reduction)
+    if log_probs.ndim not in (2, 3) or not log_probs.numel():
+        raise RuntimeError("log_probs must be a non-empty 2D or 3D tensor")
+    if lp_dtype not in ("float32", "float64"):
+        raise NotImplementedError(f"ctc_loss not implemented for {lp_dtype}")
+    if not 0 <= blank < log_probs.shape[-1]:
+        raise RuntimeError("blank must be in label range")
+    unbatched = log_probs.ndim == 2
+    if unbatched:
+        log_probs = log_probs.unsqueeze(1)
+    T, N, _ = log_probs.shape
+
+    if isinstance(input_lengths, jt.Var) != isinstance(target_lengths, jt.Var):
+        raise TypeError("input_lengths and target_lengths must both be tensors or sequences of ints")
+
+    def _lengths(name, values):
+        if isinstance(values, jt.Var):
+            if "int" not in _jittor_dtype_name(values.dtype):
+                raise RuntimeError(f"{name} must be integral")
+            values = values._jt_host_numpy().reshape(-1)
+        elif any(isinstance(v, bool) for v in values):
+            raise TypeError(f"{name} must be a sequence of ints")
+        lengths = [operator.index(v) for v in values]
+        if len(lengths) != N:
+            raise RuntimeError(f"{name} must be of size batch_size")
+        if min(lengths) < 0:
+            raise RuntimeError(f"Expected {name} to have value at least 0")
+        return lengths
+
+    in_lens = _lengths("input_lengths", input_lengths)
+    tgt_lens = _lengths("target_lengths", target_lengths)
+    if max(in_lens) > T:
+        raise RuntimeError(f"Expected input_lengths to have value at most {T}")
+    flat = targets.ndim == 1
+    if flat:
+        if targets.shape[0] != sum(tgt_lens):
+            raise RuntimeError("1D targets must have size sum(target_lengths)")
+    elif targets.ndim != 2 or targets.shape[0] != N:
+        raise RuntimeError("Expected targets to have shape (batch_size, S)")
+    elif targets.shape[1] < max(tgt_lens):
+        raise RuntimeError(f"Expected tensor to have size at least {max(tgt_lens)} at dimension 1 for targets")
+    tnp = targets._jt_host_numpy()
+
     def _shift(v, k):
         if k <= 0:
             return v
+        if k >= v.shape[0]:  # empty target: the only state is blank
+            return jt.full_like(v, float("-inf")).stop_grad()
         pad = jt.full((k,), float("-inf"), dtype=lp_dtype).stop_grad()
         return jt.concat([pad, v[:int(v.shape[0]) - k]])
+
     def _lse(mats):
         m = mats[0]
         for x in mats[1:]:
@@ -1674,10 +1776,7 @@ def _ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0,
         safe_total = jt.ternary(all_neg_inf, jt.ones_like(total), total)
         neg_inf = jt.full_like(m, float("-inf")).stop_grad()
         return jt.ternary(all_neg_inf, neg_inf, safe_m + jt.log(safe_total))
-    unbatched = (log_probs.ndim == 2)
-    if unbatched:
-        log_probs = log_probs.unsqueeze(1)
-    N = log_probs.shape[1]
+
     losses, offset = [], 0
     with device_scope_like(log_probs, prefer_reference=True):
         for n in range(N):
@@ -1745,7 +1844,7 @@ def _ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0,
             return out.reshape(()) if unbatched else out
         if reduction == "sum":
             return out.sum()
-        tl = jt.array(_np_ctc.array([max(s, 1) for s in tgt_lens], dtype="float64" if lp_dtype == "float64" else "float32"), dtype=lp_dtype)
+        tl = jt.array([max(s, 1) for s in tgt_lens], dtype=lp_dtype)
         return (out / tl).mean()
 
 
@@ -2034,10 +2133,17 @@ def _install_functional(ctx):
         ("margin_ranking_loss", _native_margin_ranking),
     ):
         setattr(F, _name, _fn)
+    F.binary_cross_entropy_with_logits = _binary_cross_entropy_with_logits
+    F.nll_loss = _nll_loss
+    F.mse_loss = _mse_loss
+    F.l1_loss = _l1_loss
     F.smooth_l1_loss = _smooth_l1_loss
+    F.ctc_loss = _ctc_loss
     if not hasattr(F, "poisson_nll_loss"):
         F.poisson_nll_loss = _poisson_nll
-    # CrossEntropyLoss needs Torch's constructor and functional arguments.
+    # Override native modules whose Torch semantics require the functional adapters.
+    nn.CTCLoss = _adapt_extra(CTCLoss, ctx.registry)
+    nn.modules.loss.CTCLoss = nn.CTCLoss
     nn.CrossEntropyLoss = _adapt_extra(CrossEntropyLoss, ctx.registry)
     nn.modules.loss.CrossEntropyLoss = nn.CrossEntropyLoss
     ctx.registry.module_map["torch.nn.modules.loss"] = nn.modules.loss
@@ -2146,15 +2252,6 @@ def _install_functional(ctx):
         F.grad = nn.grad
     if not hasattr(F, "triplet_margin_loss"):
         F.triplet_margin_loss = _triplet
-    if not hasattr(F, "poisson_nll_loss"):
-        F.poisson_nll_loss = _poisson_nll
-    if not hasattr(F, "ctc_loss"):
-        # F.ctc_loss (wav2vec2 / speech ASR): the CTC forward (alpha) DP in log space.
-        # log_probs (T,N,C) log-softmax; targets (N,S) padded or 1-D concatenated.
-        # Differentiable (grad flows to log_probs). Verified bit-equal to real torch.
-        import numpy as _np_ctc
-        _CNEG = -1e30
-        F.ctc_loss = _ctc_loss
     if hasattr(nn, "layer_norm"): F.layer_norm = nn.layer_norm
     if (getattr(jt.compiler, "has_rocm", False)
             and hasattr(jt.core, "_rocm_eager_gelu")):
@@ -2192,17 +2289,17 @@ def _install_functional(ctx):
         "_jt_log_softmax": locals().get("_jt_log_softmax"),
         "_jt_interpolate": locals().get("_jt_interpolate"),
         "_jt_ce": locals().get("_jt_ce"),
-        "_CNEG": locals().get("_CNEG"),
     })
 
     register_api_bindings(F, 'torch.nn.functional',
         ('adaptive_avg_pool1d', 'adaptive_avg_pool3d', 'adaptive_max_pool3d', 'avg_pool1d', 'celu', 'celu_', 'cross_entropy', 'ctc_loss', 'dropout1d', 'elu_', 'embedding', 'embedding_bag', 'gelu', 'gumbel_softmax', 'hardtanh', 'hardtanh_', 'interpolate', 'layer_norm', 'leaky_relu_', 'linear', 'log_softmax', 'logsigmoid', 'max_pool1d', 'max_pool2d', 'max_pool3d', 'max_unpool2d', 'max_unpool3d', 'pixel_shuffle', 'pixel_unshuffle', 'poisson_nll_loss', 'relu', 'rms_norm', 'rrelu_', 'selu', 'selu_', 'softmax', 'softmin', 'tanhshrink', 'threshold', 'triplet_margin_loss') + tuple(()),
         Fidelity.APPROXIMATE, 'Native neural-network mathematics with Torch argument adaptation; dtype, backend, and optional parameter restrictions apply')
     register_api_bindings(F, "torch.nn.functional",
-        ("binary_cross_entropy", "cosine_embedding_loss", "gaussian_nll_loss",
+        ("binary_cross_entropy", "binary_cross_entropy_with_logits", "nll_loss", "mse_loss",
+         "l1_loss", "cosine_embedding_loss", "gaussian_nll_loss",
          "huber_loss", "kl_div", "margin_ranking_loss"), Fidelity.APPROXIMATE,
         "Reuses the canonical native loss implementation and supported argument subset")
     register_api_bindings(nn, "torch.nn",
-        tuple(template.__name__ for template in LOSS_CLASSES) + ("CrossEntropyLoss", "PixelShuffle", "PixelUnshuffle"),
+        tuple(template.__name__ for template in LOSS_CLASSES) + ("CrossEntropyLoss", "CTCLoss", "PixelShuffle", "PixelUnshuffle"),
         Fidelity.APPROXIMATE, "Module-owned layer implementations reuse native functionals; "
         "installation adapters preserve Tensor and parameter ownership")

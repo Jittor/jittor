@@ -85,7 +85,7 @@ class TestCrossEntropy(Base):
         logits, tgt, logp = self.logits, self.tgt, self.logp
         ref = -logp[np.arange(6), tgt]
         def body(dev):
-            self.ac(F.cross_entropy(t(logits), t(tgt), reduction="none").numpy(), ref,
+            self.ac(F.cross_entropy(t(logits), t(tgt), reduction="none").numpy(force=True), ref,
                     atol=1e-5, msg=f"ce none {dev}")
         both_devices(body)
 
@@ -93,9 +93,9 @@ class TestCrossEntropy(Base):
         logits, tgt, logp = self.logits, self.tgt, self.logp
         per = -logp[np.arange(6), tgt]
         def body(dev):
-            self.scalar(F.cross_entropy(t(logits), t(tgt)).numpy(), per.mean(),
+            self.scalar(F.cross_entropy(t(logits), t(tgt)).numpy(force=True), per.mean(),
                         msg=f"ce mean {dev}")
-            self.scalar(F.cross_entropy(t(logits), t(tgt), reduction="sum").numpy(),
+            self.scalar(F.cross_entropy(t(logits), t(tgt), reduction="sum").numpy(force=True),
                         per.sum(), places=2, msg=f"ce sum {dev}")
         both_devices(body)
 
@@ -111,10 +111,10 @@ class TestCrossEntropy(Base):
                                ([0, 1, 9, 3, 2, 1], {"label_smoothing": 0.1})):
                 with self.subTest(target=target, **kw):
                     with self.assertRaises(IndexError):
-                        F.cross_entropy(logits, t(np.array(target, "int64")), **kw).numpy()
+                        F.cross_entropy(logits, t(np.array(target, "int64")), **kw).numpy(force=True)
             ref = -self.logp[np.arange(6), self.tgt][self.tgt != 2].mean()
             tgt = np.where(self.tgt == 2, -1, self.tgt)
-            self.scalar(F.cross_entropy(logits, t(tgt), ignore_index=-1).numpy(), ref,
+            self.scalar(F.cross_entropy(logits, t(tgt), ignore_index=-1).numpy(force=True), ref,
                         msg="a negative ignore_index is still ignored")
 
     def test_module_default_ignore_index(self):
@@ -124,7 +124,7 @@ class TestCrossEntropy(Base):
         def body(dev):
             criterion = nn.CrossEntropyLoss()
             self.assertEqual(criterion.ignore_index, -100)
-            self.scalar(criterion(t(self.logits), t(target)).numpy(), expected,
+            self.scalar(criterion(t(self.logits), t(target)).numpy(force=True), expected,
                         msg=f"module default ignore_index {dev}")
         both_devices(body)
 
@@ -135,7 +135,7 @@ class TestCrossEntropy(Base):
             keep = tgt != ign
             ref = -logp[np.arange(6), tgt][keep].sum() / keep.sum()
             def body(dev, ign=ign, ref=ref):
-                self.scalar(F.cross_entropy(t(logits), t(tgt), ignore_index=ign).numpy(),
+                self.scalar(F.cross_entropy(t(logits), t(tgt), ignore_index=ign).numpy(force=True),
                             ref, msg=f"ce ignore_index={ign} {dev}")
             both_devices(body)
 
@@ -145,7 +145,7 @@ class TestCrossEntropy(Base):
         num = -(logp[np.arange(6), tgt] * w[tgt]).sum()
         den = w[tgt].sum()
         def body(dev):
-            self.scalar(F.cross_entropy(t(logits), t(tgt), weight=t(w)).numpy(),
+            self.scalar(F.cross_entropy(t(logits), t(tgt), weight=t(w)).numpy(force=True),
                         num / den, msg=f"ce weight {dev}")
         both_devices(body)
 
@@ -210,7 +210,7 @@ class TestCrossEntropy(Base):
         smooth_tgt = (1 - ls) * onehot + ls / C
         per = -(smooth_tgt * logp).sum(-1)
         def body(dev):
-            self.scalar(F.cross_entropy(t(logits), t(tgt), label_smoothing=ls).numpy(),
+            self.scalar(F.cross_entropy(t(logits), t(tgt), label_smoothing=ls).numpy(force=True),
                         per.mean(), msg=f"ce label_smoothing {dev}")
         both_devices(body)
 
@@ -221,9 +221,9 @@ class TestCrossEntropy(Base):
         lp = np_logsoftmax(logits, 1)
         per = -np.take_along_axis(lp, tgt[:, None], axis=1)[:, 0]
         def body(dev):
-            self.scalar(F.cross_entropy(t(logits), t(tgt)).numpy(), per.mean(),
+            self.scalar(F.cross_entropy(t(logits), t(tgt)).numpy(force=True), per.mean(),
                         msg=f"ce 4d mean {dev}")
-            self.ac(F.cross_entropy(t(logits), t(tgt), reduction="none").numpy(), per,
+            self.ac(F.cross_entropy(t(logits), t(tgt), reduction="none").numpy(force=True), per,
                     atol=1e-5, msg=f"ce 4d none {dev}")
         both_devices(body)
 
@@ -253,12 +253,12 @@ class TestCrossEntropy(Base):
             def body(dev):
                 x = t(logits).detach().requires_grad_(True)
                 loss = F.cross_entropy(x, t(tgt), weight=t(w))
-                self.scalar(loss.numpy(), ref_w_mean, msg=f"ce {tag} weighted mean {dev}")
+                self.scalar(loss.numpy(force=True), ref_w_mean, msg=f"ce {tag} weighted mean {dev}")
                 loss.backward()
-                self.ac(x.grad.numpy(), ref_grad, atol=1e-5, msg=f"ce {tag} grad {dev}")
-                self.ac(F.cross_entropy(t(logits), t(tgt), reduction="none").numpy(),
+                self.ac(x.grad.numpy(force=True), ref_grad, atol=1e-5, msg=f"ce {tag} grad {dev}")
+                self.ac(F.cross_entropy(t(logits), t(tgt), reduction="none").numpy(force=True),
                         per, atol=1e-5, msg=f"ce {tag} none {dev}")
-                self.scalar(F.cross_entropy(t(logits), t(tgt), reduction="sum").numpy(),
+                self.scalar(F.cross_entropy(t(logits), t(tgt), reduction="sum").numpy(force=True),
                             per.sum(), places=3, msg=f"ce {tag} sum {dev}")
             both_devices(body)
 
@@ -271,11 +271,11 @@ class TestCrossEntropy(Base):
         lp = np_logsoftmax(logits, -1)
         per = -(soft * lp).sum(-1)
         def body(dev):
-            self.scalar(F.cross_entropy(t(logits), t(soft)).numpy(), per.mean(),
+            self.scalar(F.cross_entropy(t(logits), t(soft)).numpy(force=True), per.mean(),
                         msg=f"ce soft mean {dev}")
-            self.scalar(F.cross_entropy(t(logits), t(soft), reduction="sum").numpy(),
+            self.scalar(F.cross_entropy(t(logits), t(soft), reduction="sum").numpy(force=True),
                         per.sum(), places=3, msg=f"ce soft sum {dev}")
-            self.ac(F.cross_entropy(t(logits), t(soft), reduction="none").numpy(), per,
+            self.ac(F.cross_entropy(t(logits), t(soft), reduction="none").numpy(force=True), per,
                     atol=1e-5, msg=f"ce soft none {dev}")
         both_devices(body)
 
@@ -290,9 +290,9 @@ class TestCrossEntropy(Base):
         tgt_s = (1 - ls) * soft + ls / 3
         per_ls = -(tgt_s * lp).sum(-1)
         def body(dev):
-            self.scalar(F.cross_entropy(t(logits), t(soft), weight=t(w)).numpy(),
+            self.scalar(F.cross_entropy(t(logits), t(soft), weight=t(w)).numpy(force=True),
                         per_w.mean(), msg=f"ce soft weight {dev}")
-            self.scalar(F.cross_entropy(t(logits), t(soft), label_smoothing=ls).numpy(),
+            self.scalar(F.cross_entropy(t(logits), t(soft), label_smoothing=ls).numpy(force=True),
                         per_ls.mean(), msg=f"ce soft smoothing {dev}")
         both_devices(body)
 
@@ -320,7 +320,7 @@ class TestCrossEntropy(Base):
             target = torch.tensor(targets, device=dev)
             actual = criterion(logits, target)
             self.assertEqual(actual.device.type, dev)
-            self.scalar(actual.numpy(), expected, places=5, msg=f"smoothed criterion {dev}")
+            self.scalar(actual.numpy(force=True), expected, places=5, msg=f"smoothed criterion {dev}")
 
         both_devices(body)
 
@@ -329,11 +329,11 @@ class TestCrossEntropy(Base):
         logits, tgt, logp = self.logits, self.tgt, self.logp
         per = -logp[np.arange(6), tgt]
         def body(dev):
-            self.scalar(nn.CrossEntropyLoss(reduction="sum")(t(logits), t(tgt)).numpy(),
+            self.scalar(nn.CrossEntropyLoss(reduction="sum")(t(logits), t(tgt)).numpy(force=True),
                         per.sum(), places=2, msg=f"CELoss sum {dev}")
-            self.ac(nn.CrossEntropyLoss(reduction="none")(t(logits), t(tgt)).numpy(),
+            self.ac(nn.CrossEntropyLoss(reduction="none")(t(logits), t(tgt)).numpy(force=True),
                     per, atol=1e-5, msg=f"CELoss none {dev}")
-            self.scalar(nn.CrossEntropyLoss()(t(logits), t(tgt)).numpy(), per.mean(),
+            self.scalar(nn.CrossEntropyLoss()(t(logits), t(tgt)).numpy(force=True), per.mean(),
                         msg=f"CELoss mean {dev}")
         both_devices(body)
 
@@ -351,11 +351,11 @@ class TestNLLLoss(Base):
         logp, tgt = self.logp, self.tgt
         per = -logp[np.arange(6), tgt]
         def body(dev):
-            self.scalar(F.nll_loss(t(logp), t(tgt)).numpy(), per.mean(),
+            self.scalar(F.nll_loss(t(logp), t(tgt)).numpy(force=True), per.mean(),
                         msg=f"nll mean {dev}")
-            self.scalar(F.nll_loss(t(logp), t(tgt), reduction="sum").numpy(), per.sum(),
+            self.scalar(F.nll_loss(t(logp), t(tgt), reduction="sum").numpy(force=True), per.sum(),
                         places=3, msg=f"nll sum {dev}")
-            self.ac(F.nll_loss(t(logp), t(tgt), reduction="none").numpy(), per,
+            self.ac(F.nll_loss(t(logp), t(tgt), reduction="none").numpy(force=True), per,
                     atol=1e-5, msg=f"nll none {dev}")
         both_devices(body)
 
@@ -366,7 +366,7 @@ class TestNLLLoss(Base):
             keep = tgt != ign
             ref = -logp[np.arange(6), tgt][keep].sum() / keep.sum()
             def body(dev, ign=ign, ref=ref):
-                self.scalar(F.nll_loss(t(logp), t(tgt), ignore_index=ign).numpy(), ref,
+                self.scalar(F.nll_loss(t(logp), t(tgt), ignore_index=ign).numpy(force=True), ref,
                             msg=f"nll ignore_index={ign} {dev}")
             both_devices(body)
 
@@ -379,7 +379,7 @@ class TestNLLLoss(Base):
             den = (w[tgt] * keep).sum()
             def body(dev, ign=ign, num=num, den=den):
                 self.scalar(F.nll_loss(t(logp), t(tgt), weight=t(w),
-                                       ignore_index=ign).numpy(), num / den,
+                                       ignore_index=ign).numpy(force=True), num / den,
                             msg=f"nll weight ignore={ign} {dev}")
             both_devices(body)
 
@@ -389,7 +389,7 @@ class TestNLLLoss(Base):
         def body(dev):
             w = torch.ones((4,))
             F.nll_loss(t(logp), t(tgt), weight=w, ignore_index=0)
-            self.ac(w.numpy(), np.ones(4, dtype="float32"), msg=f"nll weight intact {dev}")
+            self.ac(w.numpy(force=True), np.ones(4, dtype="float32"), msg=f"nll weight intact {dev}")
         both_devices(body)
 
 
@@ -406,11 +406,11 @@ class TestBCE(Base):
         p, y = self.p, self.y
         per = -(y * np.log(p) + (1 - y) * np.log(1 - p))
         def body(dev):
-            self.scalar(F.binary_cross_entropy(t(p), t(y)).numpy(), per.mean(),
+            self.scalar(F.binary_cross_entropy(t(p), t(y)).numpy(force=True), per.mean(),
                         msg=f"bce mean {dev}")
-            self.scalar(F.binary_cross_entropy(t(p), t(y), reduction="sum").numpy(),
+            self.scalar(F.binary_cross_entropy(t(p), t(y), reduction="sum").numpy(force=True),
                         per.sum(), places=3, msg=f"bce sum {dev}")
-            self.ac(F.binary_cross_entropy(t(p), t(y), reduction="none").numpy(), per,
+            self.ac(F.binary_cross_entropy(t(p), t(y), reduction="none").numpy(force=True), per,
                     atol=1e-5, msg=f"bce none {dev}")
         both_devices(body)
 
@@ -420,7 +420,7 @@ class TestBCE(Base):
         w = rng.rand(3, 4).astype("float32")
         per = -(y * np.log(p) + (1 - y) * np.log(1 - p)) * w
         def body(dev):
-            self.scalar(F.binary_cross_entropy(t(p), t(y), weight=t(w)).numpy(),
+            self.scalar(F.binary_cross_entropy(t(p), t(y), weight=t(w)).numpy(force=True),
                         per.mean(), msg=f"bce weight {dev}")
         both_devices(body)
 
@@ -429,13 +429,13 @@ class TestBCE(Base):
         sig = 1.0 / (1.0 + np.exp(-logits))
         per = -(y * np.log(sig) + (1 - y) * np.log(1 - sig))
         def body(dev):
-            self.scalar(F.binary_cross_entropy_with_logits(t(logits), t(y)).numpy(),
+            self.scalar(F.binary_cross_entropy_with_logits(t(logits), t(y)).numpy(force=True),
                         per.mean(), msg=f"bce_logits mean {dev}")
             self.scalar(F.binary_cross_entropy_with_logits(
-                t(logits), t(y), reduction="sum").numpy(), per.sum(), places=3,
+                t(logits), t(y), reduction="sum").numpy(force=True), per.sum(), places=3,
                 msg=f"bce_logits sum {dev}")
             self.ac(F.binary_cross_entropy_with_logits(
-                t(logits), t(y), reduction="none").numpy(), per, atol=1e-5,
+                t(logits), t(y), reduction="none").numpy(force=True), per, atol=1e-5,
                 msg=f"bce_logits none {dev}")
         both_devices(body)
 
@@ -446,7 +446,7 @@ class TestBCE(Base):
         per = -(pw * y * np.log(sig) + (1 - y) * np.log(1 - sig))
         def body(dev):
             self.scalar(F.binary_cross_entropy_with_logits(
-                t(logits), t(y), pos_weight=t(pw)).numpy(), per.mean(),
+                t(logits), t(y), pos_weight=t(pw)).numpy(force=True), per.mean(),
                 msg=f"bce_logits pos_weight {dev}")
         both_devices(body)
 
@@ -455,9 +455,9 @@ class TestBCE(Base):
         sig = 1.0 / (1.0 + np.exp(-logits))
         per = -(y * np.log(sig) + (1 - y) * np.log(1 - sig))
         def body(dev):
-            self.scalar(nn.BCEWithLogitsLoss(reduction="sum")(t(logits), t(y)).numpy(),
+            self.scalar(nn.BCEWithLogitsLoss(reduction="sum")(t(logits), t(y)).numpy(force=True),
                         per.sum(), places=3, msg=f"BCEWithLogitsLoss sum {dev}")
-            self.scalar(nn.BCEWithLogitsLoss()(t(logits), t(y)).numpy(), per.mean(),
+            self.scalar(nn.BCEWithLogitsLoss()(t(logits), t(y)).numpy(force=True), per.mean(),
                         msg=f"BCEWithLogitsLoss mean {dev}")
         both_devices(body)
 
@@ -476,11 +476,11 @@ class TestKLDiv(Base):
         inp, tgt = self.inp, self.tgt
         elem = tgt * (np.log(tgt) - inp)
         def body(dev):
-            self.scalar(F.kl_div(t(inp), t(tgt)).numpy(), elem.sum() / elem.size,
+            self.scalar(F.kl_div(t(inp), t(tgt)).numpy(force=True), elem.sum() / elem.size,
                         msg=f"kl mean {dev}")
-            self.scalar(F.kl_div(t(inp), t(tgt), reduction="sum").numpy(), elem.sum(),
+            self.scalar(F.kl_div(t(inp), t(tgt), reduction="sum").numpy(force=True), elem.sum(),
                         places=3, msg=f"kl sum {dev}")
-            self.scalar(F.kl_div(t(inp), t(tgt), reduction="batchmean").numpy(),
+            self.scalar(F.kl_div(t(inp), t(tgt), reduction="batchmean").numpy(force=True),
                         elem.sum() / inp.shape[0], msg=f"kl batchmean {dev}")
         both_devices(body)
 
@@ -490,7 +490,7 @@ class TestKLDiv(Base):
         logt = np_logsoftmax(rng.randn(4, 5).astype("float32"), -1).astype("float32")
         elem = np.exp(logt) * (logt - inp)
         def body(dev):
-            self.scalar(F.kl_div(t(inp), t(logt), log_target=True).numpy(),
+            self.scalar(F.kl_div(t(inp), t(logt), log_target=True).numpy(force=True),
                         elem.sum() / elem.size, msg=f"kl log_target {dev}")
         both_devices(body)
 
@@ -498,9 +498,9 @@ class TestKLDiv(Base):
         inp, tgt = self.inp, self.tgt
         elem = tgt * (np.log(tgt) - inp)
         def body(dev):
-            self.scalar(nn.KLDivLoss(reduction="batchmean")(t(inp), t(tgt)).numpy(),
+            self.scalar(nn.KLDivLoss(reduction="batchmean")(t(inp), t(tgt)).numpy(force=True),
                         elem.sum() / inp.shape[0], msg=f"KLDivLoss batchmean {dev}")
-            self.scalar(nn.KLDivLoss(reduction="sum")(t(inp), t(tgt)).numpy(),
+            self.scalar(nn.KLDivLoss(reduction="sum")(t(inp), t(tgt)).numpy(force=True),
                         elem.sum(), places=3, msg=f"KLDivLoss sum {dev}")
         both_devices(body)
 
@@ -518,11 +518,11 @@ class TestSmoothL1Huber(Base):
         d = np.abs(a - b)
         per = np.where(d < 1.0, 0.5 * d * d, d - 0.5)   # torch beta=1
         def body(dev):
-            self.ac(F.smooth_l1_loss(t(a), t(b), reduction="none").numpy(), per,
+            self.ac(F.smooth_l1_loss(t(a), t(b), reduction="none").numpy(force=True), per,
                     atol=1e-5, msg=f"smooth_l1 none {dev}")
-            self.scalar(F.smooth_l1_loss(t(a), t(b)).numpy(), per.mean(),
+            self.scalar(F.smooth_l1_loss(t(a), t(b)).numpy(force=True), per.mean(),
                         msg=f"smooth_l1 mean {dev}")
-            self.scalar(F.smooth_l1_loss(t(a), t(b), reduction="sum").numpy(), per.sum(),
+            self.scalar(F.smooth_l1_loss(t(a), t(b), reduction="sum").numpy(force=True), per.sum(),
                         places=3, msg=f"smooth_l1 sum {dev}")
 
     def test_smooth_l1_beta_gradient(self):
@@ -544,9 +544,9 @@ class TestSmoothL1Huber(Base):
         for delta in [1.0, 2.0, 0.5]:
             per = np.where(d < delta, 0.5 * d * d, delta * (d - 0.5 * delta))
             def body(dev, delta=delta, per=per):
-                self.ac(F.huber_loss(t(a), t(b), reduction="none", delta=delta).numpy(),
+                self.ac(F.huber_loss(t(a), t(b), reduction="none", delta=delta).numpy(force=True),
                         per, atol=1e-5, msg=f"huber delta={delta} none {dev}")
-                self.scalar(F.huber_loss(t(a), t(b), delta=delta).numpy(), per.mean(),
+                self.scalar(F.huber_loss(t(a), t(b), delta=delta).numpy(force=True), per.mean(),
                             msg=f"huber delta={delta} mean {dev}")
             both_devices(body)
 
@@ -555,7 +555,7 @@ class TestSmoothL1Huber(Base):
         d = np.abs(a - b)
         per = np.where(d < 2.0, 0.5 * d * d, 2.0 * (d - 1.0))
         def body(dev):
-            self.scalar(nn.HuberLoss(delta=2.0)(t(a), t(b)).numpy(), per.mean(),
+            self.scalar(nn.HuberLoss(delta=2.0)(t(a), t(b)).numpy(force=True), per.mean(),
                         msg=f"HuberLoss delta=2 {dev}")
         both_devices(body)
 
@@ -571,10 +571,10 @@ class TestMargin(Base):
             per = np.maximum(-y * (x1 - x2) + margin, 0.0)
             def body(dev, margin=margin, per=per):
                 self.scalar(F.margin_ranking_loss(t(x1), t(x2), t(y),
-                                                  margin=margin).numpy(), per.mean(),
+                                                  margin=margin).numpy(force=True), per.mean(),
                             msg=f"margin_ranking margin={margin} {dev}")
                 self.ac(F.margin_ranking_loss(t(x1), t(x2), t(y), margin=margin,
-                                              reduction="none").numpy(), per, atol=1e-5,
+                                              reduction="none").numpy(force=True), per, atol=1e-5,
                         msg=f"margin_ranking none {dev}")
             both_devices(body)
 
@@ -586,7 +586,7 @@ class TestMargin(Base):
         cos = (a * b).sum(1) / (np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1))
         per = np.where(y == 1, 1.0 - cos, np.maximum(cos - margin, 0.0))
         def body(dev):
-            self.scalar(F.cosine_embedding_loss(t(a), t(b), t(y), margin=margin).numpy(),
+            self.scalar(F.cosine_embedding_loss(t(a), t(b), t(y), margin=margin).numpy(force=True),
                         per.mean(), places=4, msg=f"cosine_embedding {dev}")
         both_devices(body)
 
@@ -596,7 +596,7 @@ class TestMargin(Base):
         y = np.array([1, -1, 1, 1, -1], dtype="float32")
         per = np.maximum(-y * (x1 - x2) + 0.5, 0.0)
         def body(dev):
-            self.scalar(nn.MarginRankingLoss(margin=0.5)(t(x1), t(x2), t(y)).numpy(),
+            self.scalar(nn.MarginRankingLoss(margin=0.5)(t(x1), t(x2), t(y)).numpy(force=True),
                         per.mean(), msg=f"MarginRankingLoss {dev}")
         both_devices(body)
 
