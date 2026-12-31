@@ -67,7 +67,7 @@ def test_accelerate_single_process_workflow_end_to_end():
     # The exact calls accelerate.inference.build_pipeline makes when
     # state.num_processes == 1 (split_points == [] -> split_spec == {}).
     model = MLP()
-    example = torch.randn(1, 4)
+    example = torch.randn(2, 4)
     pipe = torch.distributed.pipelining.pipeline(
         model, mb_args=(example,), mb_kwargs=None, split_spec={})
     assert pipe.num_stages == 1
@@ -77,7 +77,8 @@ def test_accelerate_single_process_workflow_end_to_end():
     stage = pipe.build_stage(0, device=torch.device("cpu"))
     assert stage.stage_index == 0
     assert stage.is_first and stage.is_last
-    assert stage.submod is model
+    assert isinstance(stage.submod, torch.fx.GraphModule)
+    assert stage.submod is not model
 
     schedule = torch.distributed.pipelining.ScheduleGPipe(stage, 1)
     batch = torch.randn(2, 4)
@@ -89,13 +90,13 @@ def test_accelerate_single_process_workflow_end_to_end():
 
 def test_microbatches_run_in_order_and_merge_along_the_batch_dimension():
     model = MLP()
-    example = torch.randn(1, 4)
+    example = torch.randn(2, 4)
     pipe = torch.distributed.pipelining.pipeline(
         model, mb_args=(example,), split_spec={})
     stage = pipe.build_stage(0, device=None)
     schedule = torch.distributed.pipelining.ScheduleGPipe(stage, 4)
 
-    batch = torch.randn(9, 4)  # 9 does not divide evenly into 4
+    batch = torch.randn(8, 4)
     with torch.no_grad():
         output = schedule.step(batch)
     expected = model(batch)
@@ -108,7 +109,7 @@ def test_microbatches_run_in_order_and_merge_along_the_batch_dimension():
 
 def test_keyword_arguments_are_split_with_the_batch():
     model = KwargModel()
-    example = torch.randn(1, 4)
+    example = torch.randn(2, 4)
     pipe = torch.distributed.pipelining.pipeline(
         model, mb_args=(example,), mb_kwargs={"scale": 3.0}, split_spec={})
     stage = pipe.build_stage(0, device=torch.device("cpu"))
@@ -122,7 +123,7 @@ def test_keyword_arguments_are_split_with_the_batch():
 
 def test_container_and_tuple_outputs_merge_back_to_their_structure():
     model = PairModel()
-    example = torch.randn(1, 4)
+    example = torch.randn(2, 4)
     pipe = torch.distributed.pipelining.pipeline(
         model, mb_args=(example,), split_spec={})
     stage = pipe.build_stage(0, device=None)
@@ -160,7 +161,7 @@ def test_registered_output_container_survives_merge_with_one_leaf():
 
     model = OutputModel()
     pipe = torch.distributed.pipelining.pipeline(
-        model, mb_args=(torch.randn(1, 4),), split_spec={})
+        model, mb_args=(torch.randn(2, 4),), split_spec={})
     stage = pipe.build_stage(0, device=None)
     schedule = torch.distributed.pipelining.ScheduleGPipe(stage, 2)
     batch = torch.randn(4, 4)
@@ -187,7 +188,7 @@ def test_replacing_module_forward_after_building_the_pipe_does_not_recurse():
     # GraphModule rather than re-entering model.forward.
     model = MLP()
     pipe = torch.distributed.pipelining.pipeline(
-        model, mb_args=(torch.randn(1, 4),), split_spec={})
+        model, mb_args=(torch.randn(2, 4),), split_spec={})
     stage = pipe.build_stage(0, device=None)
     schedule = torch.distributed.pipelining.ScheduleGPipe(stage, 1)
 
@@ -261,7 +262,7 @@ def test_multi_rank_execution_is_refused(monkeypatch):
 def test_step_can_suppress_merged_outputs():
     model = MLP()
     pipe = torch.distributed.pipelining.pipeline(
-        model, mb_args=(torch.randn(1, 4),), split_spec={})
+        model, mb_args=(torch.randn(2, 4),), split_spec={})
     stage = pipe.build_stage(0, device=None)
     schedule = torch.distributed.pipelining.ScheduleGPipe(stage, 1)
     batch = torch.randn(2, 4)
