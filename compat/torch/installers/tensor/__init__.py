@@ -1701,6 +1701,8 @@ def _maybe_tag_rotate_half(result, tensors, dim):
     if (
         (dim == -1 or dim == 3)
         and isinstance(result, jt.Var)
+        and not result.is_finished
+        and result._producer_name() in ("concat", "mapped_concat", "code", "setitem", "ternary")
         and result.ndim == 4
         and isinstance(tensors, (list, tuple))
         and len(tensors) == 2
@@ -1709,6 +1711,10 @@ def _maybe_tag_rotate_half(result, tensors, dim):
         src = _detect_rotate_half_source(tensors, 3)
         if src is not None:
             result._jt_rotate_half_src = src
+            result._jt_rotate_half_stamp = (
+                result.var_ptr, result._autograd_version(),
+                src.var_ptr, src._autograd_version(),
+            )
             if (not src.is_stop_grad()
                     and (result.is_stop_grad()
                          or tensors[0].is_stop_grad()

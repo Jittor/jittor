@@ -250,7 +250,7 @@ inline NanoVector acl_nv2(int64 a, int64 b) {
 
 PyObject* acl_fast_linear_impl(PyObject* x, PyObject* weight, PyObject* bias) {
     if (!runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Acl
-            || amp_reg || !acl_eager_autocast_clear()
+            || amp_reg || !acl_eager_autocast_clear() || !acl_dispatch_owners_unchanged()
             || module_call_in_parallel_linear_scope() || !x || !weight)
         return nullptr;
     if (runtime_flag_no_grad()) {

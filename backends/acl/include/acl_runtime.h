@@ -63,5 +63,7 @@ EXTERN_LIB bool acl_eager_conv_transpose2d(
     int sh, int sw, int ph, int pw, int oph, int opw, int dh, int dw,
     int groups, bool allow_hf32);
 EXTERN_LIB bool acl_soc_supports_bfloat16();
+const char* acl_soc_name();
+bool acl_soc_supports_fp32_cube();
 
 } // namespace jittor

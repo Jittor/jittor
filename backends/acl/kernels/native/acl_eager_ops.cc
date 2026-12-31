@@ -1247,6 +1247,7 @@ bool acl_eager_rope(Var* x, Var* cos, Var* sin, Var* out) {
 
     const char* soc = acl_soc_name();
     const bool is_310p = soc && std::strncmp(soc, "Ascend310P", 10) == 0;
+    if (is_310p && x_sh[2] == 1) return false;
     const int64_t D = x_sh[3];
     const int64_t align = is_310p ? 64 : (dt == ns_float32 ? 16 : 32);
     if (D > 1024 || (D % align) != 0 || cs_sh[3] != D) return false;

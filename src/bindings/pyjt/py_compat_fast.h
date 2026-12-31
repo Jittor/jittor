@@ -490,6 +490,7 @@ PyObject* acl_eager_conv_transpose2d_py(
 PyObject* acl_eager_linear_dispatch(PyObject* x_obj, PyObject* w_obj,
                                     PyObject* bias_obj, bool allow_hf32);
 bool acl_eager_autocast_clear();
+bool acl_dispatch_owners_unchanged();
 // Direct eager precompiled CUDA multi-tensor in-place AdamW step.
 // Returns true if the entire active batch was executed in-place on CUDA.
 // @pyjt(_try_cuda_eager_fused_adamw)

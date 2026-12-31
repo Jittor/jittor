@@ -11,6 +11,28 @@ _ORIG_BACKEND_OF = dispatch_context._backend_of
 _ACL_EAGER_CONV_TRANSPOSE2D = getattr(jt.core, "_acl_eager_conv_transpose2d", None)
 
 
+from numbers import Integral as _Integral
+
+
+def _exact_int32(value):
+    if type(value) is int:
+        return value if -2147483648 <= value <= 2147483647 else None
+    if not isinstance(value, _Integral) or isinstance(value, bool):
+        return None
+    iv = int(value)
+    if iv < -2147483648 or iv > 2147483647:
+        return None
+    return iv
+
+
+def _exact_int32_pair(value):
+    if not isinstance(value, (tuple, list)) or len(value) != 2:
+        return None
+    a = _exact_int32(value[0])
+    b = _exact_int32(value[1])
+    return None if (a is None or b is None) else (a, b)
+
+
 def _try_acl_eager_conv_transpose2d(x, weight, bias, stride, padding, output_padding, dilation, groups):
     if (
         _ACL_EAGER_CONV_TRANSPOSE2D is None
@@ -19,6 +41,8 @@ def _try_acl_eager_conv_transpose2d(x, weight, bias, stride, padding, output_pad
         or dispatch_context is not _ORIG_DISPATCH_CONTEXT
         or _jt_dispatch.dispatch_context is not _ORIG_DISPATCH_CONTEXT
         or _jt_dispatch.dispatch_context._backend_of is not _ORIG_BACKEND_OF
+        or _jt_dispatch.try_dispatch is not _jt_dispatch._NATIVE_TRY_DISPATCH_OWNER
+        or not _jt_dispatch._NATIVE_SELECT
         or not isinstance(x, jt.Var)
         or not isinstance(weight, jt.Var)
         or (bias is not None and not isinstance(bias, jt.Var))
@@ -27,14 +51,21 @@ def _try_acl_eager_conv_transpose2d(x, weight, bias, stride, padding, output_pad
         or (bias is not None and getattr(bias, "_jt_op_dispatch", None) is not None)
     ):
         return None
+    s_pair = _exact_int32_pair(stride)
+    p_pair = _exact_int32_pair(padding)
+    op_pair = _exact_int32_pair(output_padding)
+    d_pair = _exact_int32_pair(dilation)
+    g_val = _exact_int32(groups)
+    if s_pair is None or p_pair is None or op_pair is None or d_pair is None or g_val is None or g_val <= 0:
+        return None
     allow_hf32 = bool(getattr(jt.flags, "acl_allow_hf32", 0) or getattr(jt, "acl_allow_hf32", False))
     return _ACL_EAGER_CONV_TRANSPOSE2D(
         x, weight, bias,
-        int(stride[0]), int(stride[1]),
-        int(padding[0]), int(padding[1]),
-        int(output_padding[0]), int(output_padding[1]),
-        int(dilation[0]), int(dilation[1]),
-        int(groups), allow_hf32,
+        s_pair[0], s_pair[1],
+        p_pair[0], p_pair[1],
+        op_pair[0], op_pair[1],
+        d_pair[0], d_pair[1],
+        g_val, allow_hf32,
     )
 
 from ._amp import align_mixed_float_operands, bias_for_compute_dtype

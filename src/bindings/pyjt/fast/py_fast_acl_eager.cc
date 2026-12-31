@@ -25,7 +25,47 @@ namespace {
 
 #ifdef IS_ACL
 static bool effective_acl_allow_hf32() {
-    return acl_allow_hf32 != 0;
+    if (acl_allow_hf32 != 0) return true;
+    PyObject* mods = PyImport_GetModuleDict();
+    if (!mods) return false;
+    static PyObject* k_jt = PyUnicode_InternFromString("jittor");
+    static PyObject* k_hf32 = PyUnicode_InternFromString("acl_allow_hf32");
+    PyObject* jt_mod = PyDict_GetItem(mods, k_jt);
+    if (!jt_mod) return false;
+    PyObject* d = PyModule_GetDict(jt_mod);
+    if (!d) return false;
+    PyObject* v = PyDict_GetItem(d, k_hf32);
+    if (!v || v == Py_False || v == Py_None) return false;
+    const int truth = PyObject_IsTrue(v);
+    if (truth < 0) { PyErr_Clear(); return false; }
+    return truth != 0;
+}
+
+static bool acl_eager_matmul_sole_ok(bool is_bmm) {
+    if (!acl_dispatch_owners_unchanged()) return false;
+    const uint64_t cur_epoch = kernel_registry_epoch();
+    if (is_bmm) {
+        static uint64_t bmm_epoch = 0;
+        static bool bmm_sole = false;
+        if (bmm_epoch != cur_epoch) {
+            bmm_sole = kernel_backend_sole_unconditional_named_candidate(
+                "batched_matmul", "acl",
+                "jittor.backends.acl.kernels.neural", "bmm_acl",
+                "_matching_matmul_dtype", "jittor.backends.acl.kernels.install");
+            bmm_epoch = cur_epoch;
+        }
+        return bmm_sole;
+    }
+    static uint64_t mm_epoch = 0;
+    static bool mm_sole = false;
+    if (mm_epoch != cur_epoch) {
+        mm_sole = kernel_backend_sole_unconditional_named_candidate(
+            "matmul", "acl",
+            "jittor.backends.acl.kernels.neural", "matmul_acl",
+            "_matching_matmul_dtype", "jittor.backends.acl.kernels.install");
+        mm_epoch = cur_epoch;
+    }
+    return mm_sole;
 }
 
 static bool can_eager_acl_var_holder(VarHolder* vh, Var*& out_var, int& dev_id, bool check_grad) {
@@ -166,9 +206,11 @@ PyObject* acl_eager_matmul_fast(PyObject* a_obj, PyObject* b_obj,
             return nullptr;
     }
 
+    if (!is_exact_canonical_frontend_var(a_obj) || !is_exact_canonical_frontend_var(b_obj))
+        return nullptr;
     if (!acl_eager_var_placement_ok(a) || !acl_eager_var_placement_ok(b))
         return nullptr;
-    if (!acl_eager_autocast_clear())
+    if (!acl_eager_autocast_clear() || !acl_eager_matmul_sole_ok(is_bmm))
         return nullptr;
     const NanoString dt = a->dtype();
     if ((dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16) || b->dtype() != dt)
@@ -217,10 +259,14 @@ PyObject* acl_eager_linear_dispatch(PyObject* x_obj, PyObject* w_obj,
                                     PyObject* bias_obj, bool allow_hf32) {
 #ifdef IS_ACL
     if (!runtime_flag_no_grad() || !acl_eager_autocast_clear()
+            || !acl_dispatch_owners_unchanged()
             || keep_graph || amp_reg || save_mem || profiler_enable
             || step_trace_active() || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
-            || accelerator_backend_id() != BackendId::Acl)
+            || accelerator_backend_id() != BackendId::Acl
+            || !is_exact_canonical_frontend_var(x_obj)
+            || !is_exact_canonical_frontend_var(w_obj)
+            || (bias_obj && bias_obj != Py_None && !is_exact_canonical_frontend_var(bias_obj)))
         return nullptr;
     Var* xv = nullptr;
     Var* wv = nullptr;

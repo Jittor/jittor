@@ -446,6 +446,9 @@ def try_dispatch(op, *args, **kwargs):
     return None if implementation is None else implementation(*args, **kwargs)
 
 
+_NATIVE_TRY_DISPATCH_OWNER = try_dispatch
+
+
 def _is_registered(op):
     """Whether anything is registered under ``op`` on any backend."""
     return op in _registered_ops

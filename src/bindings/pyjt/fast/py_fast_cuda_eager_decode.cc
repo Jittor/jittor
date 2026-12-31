@@ -6213,7 +6213,12 @@ PyObject* acl_eager_conv_transpose2d_py(
             "conv_transpose2d_supported");
         cached_epoch = cur_epoch;
     }
-    if (!cached_sole) Py_RETURN_NONE;
+    if (!cached_sole || !acl_dispatch_owners_unchanged()) Py_RETURN_NONE;
+    if (!is_exact_canonical_frontend_var(x_obj) || !is_exact_canonical_frontend_var(w_obj))
+        Py_RETURN_NONE;
+    const bool has_bias = (bias_obj != nullptr && bias_obj != Py_None);
+    if (has_bias && !is_exact_canonical_frontend_var(bias_obj))
+        Py_RETURN_NONE;
     Var* xv = nullptr;
     Var* wv = nullptr;
     Var* bv = nullptr;
@@ -6224,15 +6229,29 @@ PyObject* acl_eager_conv_transpose2d_py(
         Py_RETURN_NONE;
     if (!acl_eager_var_placement_ok(xv) || !acl_eager_var_placement_ok(wv))
         Py_RETURN_NONE;
-    const bool has_bias = (bias_obj != nullptr && bias_obj != Py_None);
     if (has_bias) {
         if (!can_eager_cuda_var(bias_obj, bv, b_dev, true)
                 || b_dev != x_dev || !acl_eager_var_placement_ok(bv))
             Py_RETURN_NONE;
     }
+    const NanoString dt = xv->dtype();
+    if (wv->dtype() != dt || (bv && bv->dtype() != dt)) Py_RETURN_NONE;
+    if (dt != ns_float16 && dt != ns_float32
+            && !(dt == ns_bfloat16 && acl_soc_supports_bfloat16()))
+        Py_RETURN_NONE;
+    if (dt == ns_float32 && !allow_hf32 && !acl_soc_supports_fp32_cube())
+        Py_RETURN_NONE;
+    const char* soc = acl_soc_name();
+    if (!soc || (std::strncmp(soc, "Ascend910B", 10) != 0
+            && std::strncmp(soc, "Ascend310P", 10) != 0))
+        Py_RETURN_NONE;
+    constexpr int64 kMaxI32 = std::numeric_limits<int>::max();
     if (xv->shape.size() != 4 || wv->shape.size() != 4
             || sh <= 0 || sw <= 0 || dh <= 0 || dw <= 0
-            || ph < 0 || pw < 0 || oph < 0 || opw < 0 || groups <= 0)
+            || ph < 0 || pw < 0 || oph < 0 || opw < 0 || groups <= 0
+            || sh > kMaxI32 || sw > kMaxI32 || dh > kMaxI32 || dw > kMaxI32
+            || ph > kMaxI32 || pw > kMaxI32 || oph > kMaxI32 || opw > kMaxI32
+            || groups > kMaxI32)
         Py_RETURN_NONE;
     if (oph >= std::max(sh, dh) || opw >= std::max(sw, dw))
         Py_RETURN_NONE;
@@ -6241,11 +6260,25 @@ PyObject* acl_eager_conv_transpose2d_py(
     if (N <= 0 || C <= 0 || H <= 0 || W <= 0 || wi <= 0 || wo <= 0 || kh <= 0 || kw <= 0)
         Py_RETURN_NONE;
     if (C != wi || (C % groups) != 0) Py_RETURN_NONE;
-    const int64 oc = wo * groups;
-    const int64 oh = (H - 1) * sh - 2 * ph + dh * (kh - 1) + oph + 1;
-    const int64 ow = (W - 1) * sw - 2 * pw + dw * (kw - 1) + opw + 1;
-    if (oh <= 0 || ow <= 0) Py_RETURN_NONE;
+    const __int128 oc128 = static_cast<__int128>(wo) * static_cast<__int128>(groups);
+    const __int128 oh128 = static_cast<__int128>(H - 1) * sh
+        - static_cast<__int128>(2) * ph
+        + static_cast<__int128>(dh) * (kh - 1) + oph + 1;
+    const __int128 ow128 = static_cast<__int128>(W - 1) * sw
+        - static_cast<__int128>(2) * pw
+        + static_cast<__int128>(dw) * (kw - 1) + opw + 1;
+    constexpr __int128 kMaxI64 = std::numeric_limits<int64_t>::max();
+    if (oc128 <= 0 || oh128 <= 0 || ow128 <= 0
+            || oc128 > kMaxI64 || oh128 > kMaxI64 || ow128 > kMaxI64)
+        Py_RETURN_NONE;
+    const int64 oc = static_cast<int64>(oc128);
+    const int64 oh = static_cast<int64>(oh128);
+    const int64 ow = static_cast<int64>(ow128);
     if (bv && (bv->shape.size() != 1 || bv->shape[0] != oc)) Py_RETURN_NONE;
+    const int64 dsize = xv->dsize();
+    if (dsize <= 0) Py_RETURN_NONE;
+    const __int128 numel128 = static_cast<__int128>(N) * oc128 * oh128 * ow128;
+    if (numel128 <= 0 || numel128 > kMaxI64 / dsize) Py_RETURN_NONE;
 
     NanoVector out_shape;
     out_shape.push_back_check_overflow(N);
@@ -7286,7 +7319,7 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                             "jittor.backends.acl.kernels.neural", "_silu_acl");
                         acl_silu_epoch = cur_epoch;
                     }
-                    if (acl_silu_sole) {
+                    if (acl_silu_sole && acl_dispatch_owners_unchanged()) {
                         PyObject* eager = cuda_eager_silu(args[0]);
                         if (!eager) return nullptr;
                         if (eager != Py_None) return eager;
@@ -8181,12 +8214,67 @@ PyObject* make_fast_functional_dispatch(PyObject* name_obj, PyObject* fallback,
 
 #ifdef IS_ACL
 namespace compat_fast_detail {
+bool is_exact_canonical_frontend_var(PyObject* obj) {
+    if (!obj || !GET_INITED_FLAG(VarHolder, 1, obj)) return false;
+    PyTypeObject* tp = Py_TYPE(obj);
+    return (eager_tensor_type && tp == reinterpret_cast<PyTypeObject*>(eager_tensor_type))
+        || (eager_param_type && tp == reinterpret_cast<PyTypeObject*>(eager_param_type))
+        || tp == &PyjtVarHolder.ht_type;
+}
 } // namespace compat_fast_detail
 bool acl_eager_autocast_clear() {
     return eager_16f_autocast_clear();
 }
+bool acl_dispatch_owners_unchanged() {
+    PyObject* mods = PyImport_GetModuleDict();
+    if (!mods) return false;
+    static PyObject* k_mod = PyUnicode_InternFromString("jittor._runtime.dispatch");
+    PyObject* mod = PyDict_GetItem(mods, k_mod);
+    if (!mod) return false;
+    PyObject* md = PyModule_GetDict(mod);
+    if (!md) return false;
+    static PyObject* k_select = PyUnicode_InternFromString("select_kernel");
+    static PyObject* k_select_owner = PyUnicode_InternFromString("_NATIVE_SELECT_OWNER");
+    static PyObject* k_dc = PyUnicode_InternFromString("dispatch_context");
+    static PyObject* k_dc_owner = PyUnicode_InternFromString("_NATIVE_DISPATCH_CONTEXT");
+    static PyObject* k_td = PyUnicode_InternFromString("try_dispatch");
+    static PyObject* k_td_owner = PyUnicode_InternFromString("_NATIVE_TRY_DISPATCH_OWNER");
+    static PyObject* k_native_sel = PyUnicode_InternFromString("_NATIVE_SELECT");
+    static PyObject* k_bo = PyUnicode_InternFromString("_backend_of");
+    PyObject* sel = PyDict_GetItem(md, k_select);
+    PyObject* sel_own = PyDict_GetItem(md, k_select_owner);
+    PyObject* dc = PyDict_GetItem(md, k_dc);
+    PyObject* dc_own = PyDict_GetItem(md, k_dc_owner);
+    PyObject* td = PyDict_GetItem(md, k_td);
+    PyObject* td_own = PyDict_GetItem(md, k_td_owner);
+    PyObject* nsel = PyDict_GetItem(md, k_native_sel);
+    if (!sel || !sel_own || sel != sel_own
+            || !dc || !dc_own || dc != dc_own
+            || !td || !td_own || td != td_own
+            || nsel == Py_False)
+        return false;
+    PyObject* orig_bo = PyDict_GetItem(md, k_bo);
+    PyObject** dc_dict_ptr = _PyObject_GetDictPtr(dc);
+    if (orig_bo && dc_dict_ptr && *dc_dict_ptr) {
+        PyObject* cur_bo = PyDict_GetItem(*dc_dict_ptr, k_bo);
+        if (cur_bo != orig_bo) return false;
+    }
+    return true;
+}
 #else
+namespace compat_fast_detail {
+bool is_exact_canonical_frontend_var(PyObject* obj) {
+    if (!obj || !GET_INITED_FLAG(VarHolder, 1, obj)) return false;
+    PyTypeObject* tp = Py_TYPE(obj);
+    return (eager_tensor_type && tp == reinterpret_cast<PyTypeObject*>(eager_tensor_type))
+        || (eager_param_type && tp == reinterpret_cast<PyTypeObject*>(eager_param_type))
+        || tp == &PyjtVarHolder.ht_type;
+}
+} // namespace compat_fast_detail
 bool acl_eager_autocast_clear() {
+    return true;
+}
+bool acl_dispatch_owners_unchanged() {
     return true;
 }
 #endif

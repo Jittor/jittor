@@ -4504,10 +4504,41 @@ def _try_fused_neox_rope_add(cos_term, src, sin_tensor, sin_term=None):
     """Fuse ``(x * cos) + (rotate_half(x) * sin)`` into one CUDA/ACL RoPE kernel."""
     if not isinstance(cos_term, _owner.jt.Var) or cos_term.shape != src.shape:
         return None
-    if sin_term is not None and (
-        not isinstance(sin_term, _owner.jt.Var) or sin_term.shape != src.shape
-    ):
-        return None
+    if sin_term is not None:
+        if (not isinstance(sin_term, _owner.jt.Var) or sin_term.is_finished
+                or sin_term.shape != src.shape or sin_term._producer_name() != "binary"):
+            return None
+        s_ins = sin_term._inputs()
+        if len(s_ins) < 2:
+            return None
+        def _strip_bc(v):
+            while isinstance(v, _owner.jt.Var) and not v.is_finished and v._producer_name() == "broadcast_to":
+                bi = v._inputs()
+                if not bi:
+                    break
+                v = bi[0]
+            return v
+        def _matches_sin(v):
+            if v.var_ptr == sin_tensor.var_ptr:
+                return True
+            if (not v.is_finished or not sin_tensor.is_finished
+                    or v.dtype != sin_tensor.dtype
+                    or v.data_ptr() == 0 or v.data_ptr() != sin_tensor.data_ptr()):
+                return False
+            vs, ss = tuple(v.shape), tuple(sin_tensor.shape)
+            if len(ss) > len(vs):
+                return False
+            pad = len(vs) - len(ss)
+            v_strides = v.stride()
+            for idx in range(len(vs)):
+                sd = 1 if idx < pad else ss[idx - pad]
+                if vs[idx] != sd and not (sd == 1 and v_strides[idx] == 0):
+                    return False
+            return True
+        l_in, r_in = _strip_bc(s_ins[0]), _strip_bc(s_ins[1])
+        rot_cand = r_in if _matches_sin(l_in) else (l_in if _matches_sin(r_in) else None)
+        if rot_cand is None or not _valid_rotate_half_expr(rot_cand, src):
+            return None
     if not _owner.jt.flags.no_grad:
         if not src.is_stop_grad() and (
             cos_term.is_stop_grad()
@@ -4771,9 +4802,27 @@ def _cuda_scalar_multiply(self, other):
     return _owner._mark_cpu_like(result, self)
 
 
+def _valid_rotate_half_expr(rot, src):
+    if not isinstance(rot, _owner.jt.Var) or rot.is_finished:
+        return False
+    stamp = getattr(rot, "_jt_rotate_half_stamp", None)
+    if stamp is not None:
+        if stamp != (rot.var_ptr, rot._autograd_version(), src.var_ptr, src._autograd_version()):
+            return False
+    pname = rot._producer_name()
+    if pname in ("code", "setitem", "ternary"):
+        return True
+    if pname in ("concat", "mapped_concat"):
+        ins = rot._inputs()
+        if len(ins) == 2:
+            matched = _owner.jt.core._rotate_half_source(ins[0], ins[1], 3)
+            return matched is not None and matched.var_ptr == src.var_ptr
+    return False
+
+
 def _tag_rope_sin_mul(left, right, out):
     rh_src = getattr(left, "_jt_rotate_half_src", None)
-    if rh_src is not None and isinstance(right, _owner.jt.Var):
+    if rh_src is not None and isinstance(right, _owner.jt.Var) and _valid_rotate_half_expr(left, rh_src):
         if _owner.jt.flags.no_grad or not (
             getattr(left, "_jt_rotate_half_no_grad", False)
             or (not rh_src.is_stop_grad() and (left.is_stop_grad() or out.is_stop_grad()))
@@ -4782,7 +4831,7 @@ def _tag_rope_sin_mul(left, right, out):
             out._jt_rope_sin = (rh_src, right)
     elif isinstance(right, _owner.jt.Var):
         rh_src = getattr(right, "_jt_rotate_half_src", None)
-        if rh_src is not None:
+        if rh_src is not None and _valid_rotate_half_expr(right, rh_src):
             if _owner.jt.flags.no_grad or not (
                 getattr(right, "_jt_rotate_half_no_grad", False)
                 or (not rh_src.is_stop_grad() and (right.is_stop_grad() or out.is_stop_grad()))

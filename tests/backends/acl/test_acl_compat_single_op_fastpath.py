@@ -828,13 +828,16 @@ def test_acl_eager_rope_fastpath_and_guards():
                 cos = torch.tensor(c_np, device="cuda", dtype=dt)
                 sin = torch.tensor(s_np, device="cuda", dtype=dt)
                 jt.sync_all(True)
+                is_310p = _acl_soc.soc_name().startswith("Ascend310P")
                 out = (q * cos) + (rotate_half(q) * sin)
-                assert out.is_finished, f"expected eager ACL RoPE for {dt}"
+                if not is_310p:
+                    assert out.is_finished, f"expected eager ACL RoPE for {dt}"
                 np.testing.assert_allclose(out.float().numpy(), ref_rope(q_np, c_np, s_np), atol=tol, rtol=tol)
 
                 # Commuted operand order: (rotate_half(q) * sin) + (q * cos)
                 out_comm = (rotate_half(q) * sin) + (q * cos)
-                assert out_comm.is_finished
+                if not is_310p:
+                    assert out_comm.is_finished
                 np.testing.assert_allclose(out_comm.float().numpy(), out.float().numpy(), atol=1e-5)
 
                 # Standalone rotate_half materialization must match exact numpy slice
@@ -849,7 +852,8 @@ def test_acl_eager_rope_fastpath_and_guards():
                 s_bsnd = torch.tensor(s_np.transpose(0, 2, 1, 3).copy(), device="cuda", dtype=dt)
                 jt.sync_all(True)
                 out_bsnd = (q_bsnd * c_bsnd) + (rotate_half(q_bsnd) * s_bsnd)
-                assert out_bsnd.is_finished
+                if not is_310p:
+                    assert out_bsnd.is_finished
                 np.testing.assert_allclose(
                     out_bsnd.float().numpy(),
                     ref_rope(q_np.transpose(0, 2, 1, 3), c_np.transpose(0, 2, 1, 3), s_np.transpose(0, 2, 1, 3)),
@@ -861,7 +865,8 @@ def test_acl_eager_rope_fastpath_and_guards():
                 s2 = sin.reshape(32, 64)
                 jt.sync_all(True)
                 out_2d = (q * c2) + (rotate_half(q) * s2)
-                assert out_2d.is_finished
+                if not is_310p:
+                    assert out_2d.is_finished
                 np.testing.assert_allclose(out_2d.float().numpy(), out.float().numpy(), atol=1e-5)
 
         # Guards (FP32)
@@ -904,7 +909,8 @@ def test_acl_eager_rope_fastpath_and_guards():
             # inference_mode works identically
             with torch.inference_mode():
                 out_im = (q * cos) + (rotate_half(q) * sin)
-                assert out_im.is_finished
+                if not _acl_soc.soc_name().startswith("Ascend310P"):
+                    assert out_im.is_finished
                 np.testing.assert_allclose(out_im.numpy(), ref_rope(q_np, c_np, s_np), atol=1e-4)
 
             # autocast declines ACL eager RoPE
@@ -1078,25 +1084,30 @@ def test_acl_eager_linear_matmul_nd_and_swiglu_chain():
                     x = torch.tensor(x_np, device="cuda", dtype=dt)
                     jt.sync_all(True)
 
+                    cube_ok = (dt != torch.float32) or _acl_soc.supports_fp32_cube()
                     y_nb = F.linear(x, w)
-                    assert y_nb.is_finished, f"expected eager linear no-bias for {shape} {dt}"
+                    if cube_ok:
+                        assert y_nb.is_finished, f"expected eager linear no-bias for {shape} {dt}"
                     np.testing.assert_allclose(y_nb.float().numpy(), x_np @ w_np.T, atol=tol, rtol=tol)
 
                     y_b = F.linear(x, w, b)
-                    assert y_b.is_finished, f"expected eager linear with bias for {shape} {dt}"
+                    if cube_ok:
+                        assert y_b.is_finished, f"expected eager linear with bias for {shape} {dt}"
                     np.testing.assert_allclose(y_b.float().numpy(), x_np @ w_np.T + b_np, atol=tol, rtol=tol)
 
                 # ND x 2D torch.matmul eager path
+                cube_ok = (dt != torch.float32) or _acl_soc.supports_fp32_cube()
                 x3_np = rng.standard_normal((2, 8, 32)).astype(np.float32) * 0.3
                 m2_np = rng.standard_normal((32, 48)).astype(np.float32) * 0.2
                 x3 = torch.tensor(x3_np, device="cuda", dtype=dt)
                 m2 = torch.tensor(m2_np, device="cuda", dtype=dt)
                 jt.sync_all(True)
                 mm = torch.matmul(x3, m2)
-                assert mm.is_finished, f"expected eager 3Dx2D matmul for {dt}"
+                if cube_ok:
+                    assert mm.is_finished, f"expected eager 3Dx2D matmul for {dt}"
                 np.testing.assert_allclose(mm.float().numpy(), x3_np @ m2_np, atol=tol, rtol=tol)
 
-                # Full SwiGLU chain: every intermediate + final output is eager (is_finished=True)
+                # Full SwiGLU chain: every intermediate + final output is eager (is_finished=True) when cube supported
                 wg_np = rng.standard_normal((64, 32)).astype(np.float32) * 0.2
                 wu_np = rng.standard_normal((64, 32)).astype(np.float32) * 0.2
                 wd_np = rng.standard_normal((32, 64)).astype(np.float32) * 0.2
@@ -1109,7 +1120,8 @@ def test_acl_eager_linear_matmul_nd_and_swiglu_chain():
                 u = F.linear(x3, wu)
                 m = s * u
                 d = F.linear(m, wd)
-                assert g.is_finished and s.is_finished and u.is_finished and m.is_finished and d.is_finished
+                if cube_ok:
+                    assert g.is_finished and s.is_finished and u.is_finished and m.is_finished and d.is_finished
                 g_ref = x3_np @ wg_np.T
                 s_ref = g_ref / (1.0 + np.exp(-g_ref))
                 d_ref = (s_ref * (x3_np @ wu_np.T)) @ wd_np.T
@@ -1207,7 +1219,8 @@ def test_acl_eager_conv_transpose2d_fastpath_and_guards():
                         stride=cfg["stride"], padding=cfg["padding"],
                         output_padding=cfg["output_padding"], groups=cfg["groups"], dilation=cfg["dilation"],
                     )
-                    assert y_eager.is_finished, f"expected eager conv_transpose2d for {cfg} {dt}"
+                    if dt != torch.float32 or _acl_soc.supports_fp32_cube():
+                        assert y_eager.is_finished, f"expected eager conv_transpose2d for {cfg} {dt}"
 
                     with jt.flag_scope(keep_graph=1):
                         y_ref = F.conv_transpose2d(
@@ -1298,3 +1311,171 @@ def test_acl_eager_conv_transpose2d_fastpath_and_guards():
         yi_cpu = F.conv_transpose2d(xi, wi, bi, stride=2, padding=1, output_padding=1)
         yi_cpu.sync()
         assert yi_cpu.location() == "cpu"
+
+
+def test_acl_pr3_review_regressions():
+    """Verify all Astra review regressions:
+    P0-1 (_fast_contiguous incompatible type), P0-2/P1-2 (mismatched-shape concat & autograd ring isolation),
+    P0-3 (seq==1 decode RoPE), P1-1 (custom tensor.concat modification not discarded by RoPE),
+    P1-3 (torch.matmul(x3, w2) and @ override_kernel + legacy jt.acl_allow_hf32),
+    P1-4 (nn.ConvTranspose2d __torch_function__ hook), P1-5 (conv_transpose2d non-int/bool/3-tuple coercion),
+    and P2-2 (dispatch_context / select_kernel / try_dispatch sentinel monkeypatches)."""
+    from jittor._runtime import dispatch as _dispatch
+    from jittor._runtime.dispatch import override_kernel
+    from jittor.backends.acl.kernels import _soc as _acl_soc
+
+    def rotate_half(x):
+        h = x.shape[-1] // 2
+        return torch.cat((-x[..., h:], x[..., :h]), dim=-1)
+
+    with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks():
+        rng = np.random.default_rng(404)
+
+        # P0-1: _fast_contiguous rejects non-VarHolder types safely without memory corruption
+        with torch.no_grad():
+            t = torch.randn((4, 8), device="cuda", dtype=torch.float32).transpose(0, 1)
+            jt.sync_all(True)
+            assert jt.core._fast_contiguous(t, object) is None
+            assert jt.core._fast_contiguous(t, dict) is None
+            class _PlainPy:
+                pass
+            assert jt.core._fast_contiguous(t, _PlainPy) is None
+
+        # P0-2 / P1-2: mismatched-shape concat must raise shape error (never recover full source from ring)
+        with torch.no_grad():
+            xm = torch.randn((2, 4, 16, 64), device="cuda", dtype=torch.float32)
+            jt.sync_all(True)
+            assert jt.core._rotate_half_source(-xm[..., 32:], xm[:1, ..., :32], 3) is None
+            with pytest.raises((RuntimeError, ValueError)):
+                torch.cat((-xm[..., 32:], xm[:1, ..., :32]), dim=-1)
+
+        # P1-2 autograd: detached alias sharing storage ring must NOT leak into autograd rotate_half
+        x_leaf = torch.randn((2, 4, 8, 64), device="cuda", dtype=torch.float32, requires_grad=True)
+        _det_alias = x_leaf.detach()
+        jt.sync_all(True)
+        rh_ag = rotate_half(x_leaf)
+        assert not rh_ag.is_finished
+        rh_ag.sum().backward()
+        assert x_leaf.grad is not None
+        expected_g = np.concatenate([np.ones((2, 4, 8, 32), dtype=np.float32), -np.ones((2, 4, 8, 32), dtype=np.float32)], axis=-1)
+        np.testing.assert_allclose(x_leaf.grad.numpy(), expected_g, atol=1e-4)
+
+        # P0-3: Autoregressive decode shape [1, 32, 1, 128] FP16 (seq==1) produces finite accurate output
+        with torch.no_grad():
+            qd_np = rng.standard_normal((1, 32, 1, 128)).astype(np.float32) * 0.5
+            cd_np = rng.standard_normal((1, 1, 1, 128)).astype(np.float32) * 0.5
+            sd_np = rng.standard_normal((1, 1, 1, 128)).astype(np.float32) * 0.5
+            qd = torch.tensor(qd_np, device="cuda", dtype=torch.float16)
+            cd = torch.tensor(cd_np, device="cuda", dtype=torch.float16)
+            sd = torch.tensor(sd_np, device="cuda", dtype=torch.float16)
+            jt.sync_all(True)
+            yd = (qd * cd) + (rotate_half(qd) * sd)
+            if _acl_soc.soc_name().startswith("Ascend310P"):
+                assert not yd.is_finished
+            yd_np = yd.float().numpy()
+            assert np.all(np.isfinite(yd_np))
+            ref_d = qd_np * cd_np + np.concatenate((-qd_np[..., 64:], qd_np[..., :64]), axis=-1) * sd_np
+            np.testing.assert_allclose(yd_np, ref_d, atol=2e-2, rtol=2e-2)
+
+        # P1-1: custom tensor.concat returning modified pending expr (+ 1.0) MUST NOT be discarded by RoPE fusion
+        with torch.no_grad():
+            q_np = rng.standard_normal((2, 4, 16, 64)).astype(np.float32) * 0.3
+            c_np = rng.standard_normal((1, 1, 16, 64)).astype(np.float32) * 0.3
+            s_np = rng.standard_normal((1, 1, 16, 64)).astype(np.float32) * 0.3
+            q = torch.tensor(q_np, device="cuda", dtype=torch.float32)
+            c = torch.tensor(c_np, device="cuda", dtype=torch.float32)
+            s = torch.tensor(s_np, device="cuda", dtype=torch.float32)
+            jt.sync_all(True)
+            with override_kernel("tensor.concat", "acl", lambda xs, dim=0: jt.core.ops.mapped_concat(xs, dim) + 1.0):
+                y_mod = (q * c) + (rotate_half(q) * s)
+                ref_rh = np.concatenate((-q_np[..., 32:], q_np[..., :32]), axis=-1)
+                ref_mod = q_np * c_np + (ref_rh + 1.0) * s_np
+                np.testing.assert_allclose(y_mod.numpy(), ref_mod, atol=1e-4, rtol=1e-4)
+
+        # P1-3: ND x 2D torch.matmul(x3, w2) and x3 @ w2 MUST honor override_kernel("matmul", "acl", ...)
+        with torch.no_grad():
+            x3 = torch.randn((2, 8, 32), device="cuda", dtype=torch.float32)
+            w2 = torch.randn((32, 48), device="cuda", dtype=torch.float32)
+            jt.sync_all(True)
+            mm_hits = [0]
+            def _ov_mm(a, b, ta=False, tb=False):
+                mm_hits[0] += 1
+                out_n = b.shape[0] if tb else b.shape[1]
+                return jt.zeros(tuple(a.shape[:-1]) + (out_n,), dtype=a.dtype) + 5.25
+            with override_kernel("matmul", "acl", _ov_mm):
+                r1 = torch.matmul(x3, w2)
+                r2 = x3 @ w2
+                assert mm_hits[0] >= 2
+                np.testing.assert_allclose(r1.numpy(), np.full((2, 8, 48), 5.25, dtype=np.float32), atol=1e-5)
+                np.testing.assert_allclose(r2.numpy(), np.full((2, 8, 48), 5.25, dtype=np.float32), atol=1e-5)
+
+        # P1-4: nn.ConvTranspose2d module call honors __torch_function__ hook
+        with torch.no_grad():
+            tf_hits = [0]
+            class _HookTensor(torch.Tensor):
+                @classmethod
+                def __torch_function__(cls, func, types, args=(), kwargs=None):
+                    tf_hits[0] += 1
+                    kwargs = {} if kwargs is None else kwargs
+                    return super().__torch_function__(func, types, args, kwargs)
+            mod_ct = torch.nn.ConvTranspose2d(4, 6, kernel_size=3, stride=2, padding=1).cuda().half()
+            xh_raw = torch.randn((1, 4, 6, 6), device="cuda", dtype=torch.float16)
+            jt.sync_all(True)
+            xh = xh_raw.as_subclass(_HookTensor)
+            _ = mod_ct(xh)
+            assert tf_hits[0] >= 1
+
+        # P1-5: _try_acl_eager_conv_transpose2d declines non-int/bool/wrong-len spatial params without coercion
+        from jittor.nn.functional.convolution_transpose import _try_acl_eager_conv_transpose2d
+        with torch.no_grad():
+            xc = torch.randn((1, 4, 6, 6), device="cuda", dtype=torch.float16)
+            wc = torch.randn((4, 6, 3, 3), device="cuda", dtype=torch.float16)
+            jt.sync_all(True)
+            assert _try_acl_eager_conv_transpose2d(xc, wc, None, (1.75, 2), (0, 0), (0, 0), (1, 1), 1) is None
+            assert _try_acl_eager_conv_transpose2d(xc, wc, None, (True, 1), (0, 0), (0, 0), (1, 1), 1) is None
+            assert _try_acl_eager_conv_transpose2d(xc, wc, None, (1, 1, 1), (0, 0), (0, 0), (1, 1), 1) is None
+            assert _try_acl_eager_conv_transpose2d(xc, wc, None, (1, 1), (0, 0), (0, 0), (1, 1), True) is None
+            assert _try_acl_eager_conv_transpose2d(xc, wc, None, (1, 1), (0, 0), (0, 0), (1, 1), 1.5) is None
+
+        # P2-2: sentinel monkeypatch of dispatch.dispatch_context (registry unchanged) declines ACL eager shortcuts
+        with torch.no_grad():
+            orig_dc = _dispatch.dispatch_context
+            dc_hits = [0]
+            def _wrapped_dc(*args, **kwargs):
+                dc_hits[0] += 1
+                return orig_dc(*args, **kwargs)
+            _wrapped_dc._backend_of = orig_dc._backend_of
+            b_lin = torch.randn((48,), device="cuda", dtype=torch.float16)
+            w2t = w2.t().contiguous()
+            jt.sync_all(True)
+            try:
+                _dispatch.dispatch_context = _wrapped_dc
+                prev = dc_hits[0]
+                y_si = F.silu(x3)
+                assert not y_si.is_finished and dc_hits[0] > prev
+
+                prev = dc_hits[0]
+                y_mm = torch.matmul(x3, w2)
+                assert not y_mm.is_finished and dc_hits[0] > prev
+
+                # Without bias, _acl_fast_linear declines -> select_kernel("matmul") invokes
+                # _wrapped_dc -> matmul_acl executes after dispatch_context was observed.
+                prev = dc_hits[0]
+                _ = F.linear(x3, w2t)
+                assert dc_hits[0] > prev
+
+                # With bias, _acl_fast_linear declines -> select_kernel("linear_bias_accumulator")
+                # invokes _wrapped_dc -> lazy mapped_matmul.
+                prev = dc_hits[0]
+                y_lin_b = F.linear(x3, w2t, b_lin)
+                assert not y_lin_b.is_finished and dc_hits[0] > prev
+
+                prev = dc_hits[0]
+                y_rp = (q * c) + (rotate_half(q) * s)
+                assert not y_rp.is_finished and dc_hits[0] > prev
+
+                prev = dc_hits[0]
+                y_ct = F.conv_transpose2d(xc, wc, stride=2, padding=1)
+                assert not y_ct.is_finished and dc_hits[0] > prev
+            finally:
+                _dispatch.dispatch_context = orig_dc

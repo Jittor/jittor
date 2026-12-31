@@ -174,6 +174,8 @@ inline bool can_read_original_storage(Var* value) {
 }
 
 Var* matching_rotate_half_source(Var* negative, Var* positive, int64 dim);
+VarPtr matching_rotate_half_source_owned(Var* negative, Var* positive, int64 dim);
+bool is_exact_canonical_frontend_var(PyObject* obj);
 
 inline int positive_basic_item(PyObject* item) {
     if (PyLong_CheckExact(item) || item == Py_None || item == Py_Ellipsis) return 1;

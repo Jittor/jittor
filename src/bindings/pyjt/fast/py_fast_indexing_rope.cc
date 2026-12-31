@@ -1,3 +1,4 @@
+#include <mutex>
 #include "bindings/pyjt/fast/py_fast_internal.h"
 #include "ops/backend_dispatch.h"
 #include "ops/broadcast_to_op.h"
@@ -868,10 +869,13 @@ Op* pending_producer(Var* var) {
 
 Var* without_clones(Var* var) {
     static const OpId clone = get_op_id("clone");
+    static const OpId contiguous = get_op_id("contiguous");
     while (auto* op = pending_producer(var)) {
-        if (!op->is_op(clone) || op->_inputs.empty()) break;
-        if (!runtime_flag_no_grad() && op->is_stop_grad()) break;
-        var = op->input(0);
+        if ((!op->is_op(clone) && !op->is_op(contiguous)) || op->_inputs.empty()) break;
+        if (!runtime_flag_no_grad() && (op->is_stop_grad() || var->is_stop_grad())) break;
+        Var* in = op->input(0);
+        if (!in || in->shape != var->shape || in->dtype() != var->dtype()) break;
+        var = in;
     }
     return var;
 }
@@ -970,13 +974,16 @@ VarPtr recover_eager_transposed_factor(Var* transposed, const NanoVector& axes) 
 } // namespace
 
 namespace compat_fast_detail {
-Var* matching_rotate_half_source(Var* negative, Var* positive, int64 dim) {
+VarPtr matching_rotate_half_source_owned(Var* negative, Var* positive, int64 dim) {
     constexpr int rank = 4;
-    if (dim != rank - 1 || negative->shape.size() != rank || positive->shape.size() != rank)
+    if (!negative || !positive || dim != rank - 1
+            || negative->shape.size() != rank || positive->shape.size() != rank
+            || negative->shape != positive->shape)
         return nullptr;
     const auto half = negative->shape[dim];
     if (half <= 0 || positive->shape[dim] != half) return nullptr;
-    Op* negation = pending_producer(negative);
+    Var* neg_var = without_clones(negative);
+    Op* negation = pending_producer(neg_var);
     if (!negation || !negation->is_op(op_ids::unary()) || negation->ns != ns_negative
             || negation->inputs().size() != 1 || negation->input(0)->shape != negative->shape)
         return nullptr;
@@ -992,47 +999,55 @@ Var* matching_rotate_half_source(Var* negative, Var* positive, int64 dim) {
             || (upper_slice && upper_slice->is_stop_grad())
             || (lower_slice && lower_slice->is_stop_grad());
     };
+    // Physical share-ring recovery is strictly limited to no_grad when no async
+    // executor batch is mutating rings, and holds share_ring_mutex() while
+    // validating and acquiring an owning VarPtr to the recovered source.
     if (!upper_slice && !lower_slice
+            && runtime_flag_no_grad()
+            && async_exec_inflight.load(std::memory_order_acquire) == 0
             && upper->is_finished() && lower->is_finished()
             && upper->mem_ptr && lower->mem_ptr
-            && upper->allocator && upper->allocator == lower->allocator
-            && upper->allocation == lower->allocation
-            && lower->share_next && upper->dtype() == lower->dtype()) {
+            && upper->dtype() == lower->dtype()) {
         const int64 elem_bytes = lower->dsize();
         const int64 half_bytes = half * elem_bytes;
         if (elem_bytes > 0
-                && upper->storage_offset_bytes == lower->storage_offset_bytes + half_bytes
+                && upper->storage_offset_bytes == lower->storage_offset_bytes + static_cast<size_t>(half_bytes)
                 && static_cast<const char*>(upper->mem_ptr)
                     == static_cast<const char*>(lower->mem_ptr) + half_bytes) {
-            int hops = 0;
-            for (Var* cand = lower->share_next; cand && cand != lower && hops < 32;
-                    cand = cand->share_next, ++hops) {
-                if (!cand->is_finished() || !cand->mem_ptr
-                        || cand->flag(VarFlags::_execution_failed)
-                        || cand->dtype() != lower->dtype()
-                        || cand->shape.size() != rank
-                        || cand->shape[dim] != 2 * half
-                        || cand->storage_stride(dim) != 1
-                        || cand->storage_offset_bytes != lower->storage_offset_bytes
-                        || cand->mem_ptr != lower->mem_ptr)
-                    continue;
-                if (grad_chain_broken(cand))
-                    continue;
-                bool match = true;
-                for (int axis = 0; axis < rank; ++axis) {
-                    if (axis != dim && cand->shape[axis] != negative->shape[axis]) {
-                        match = false;
-                        break;
+            std::lock_guard<std::mutex> ring_lock(share_ring_mutex());
+            if (upper->allocator && upper->allocator == lower->allocator
+                    && upper->allocation == lower->allocation
+                    && lower->share_next) {
+                int hops = 0;
+                for (Var* cand = lower->share_next; cand && cand != lower && hops < 32;
+                        cand = cand->share_next, ++hops) {
+                    if (!cand->is_finished() || !cand->mem_ptr
+                            || cand->flag(VarFlags::_execution_failed)
+                            || cand->dtype() != lower->dtype()
+                            || cand->shape.size() != rank
+                            || cand->shape[dim] != 2 * half
+                            || cand->storage_stride(dim) != 1
+                            || cand->storage_offset_bytes != lower->storage_offset_bytes
+                            || cand->mem_ptr != lower->mem_ptr)
+                        continue;
+                    bool match = true;
+                    for (int axis = 0; axis < rank; ++axis) {
+                        if (axis != dim
+                                && (cand->shape[axis] != negative->shape[axis]
+                                    || cand->shape[axis] != positive->shape[axis])) {
+                            match = false;
+                            break;
+                        }
+                        const auto stride = cand->storage_stride(axis);
+                        if (lower->storage_stride(axis) != stride
+                                || upper->storage_stride(axis) != stride) {
+                            match = false;
+                            break;
+                        }
                     }
-                    const auto stride = cand->storage_stride(axis);
-                    if (lower->storage_stride(axis) != stride
-                            || upper->storage_stride(axis) != stride) {
-                        match = false;
-                        break;
-                    }
+                    if (match)
+                        return VarPtr(cand);
                 }
-                if (match)
-                    return cand;
             }
         }
         return nullptr;
@@ -1148,14 +1163,20 @@ Var* matching_rotate_half_source(Var* negative, Var* positive, int64 dim) {
 }
 } // namespace compat_fast_detail
 
+Var* matching_rotate_half_source(Var* negative, Var* positive, int64 dim) {
+    VarPtr owned = matching_rotate_half_source_owned(negative, positive, dim);
+    return owned.ptr;
+}
+
 PyObject* rotate_half_source(PyObject* negative, PyObject* positive, int64 dim) {
     if (PyObject_TypeCheck(negative, &PyjtVarHolder.ht_type)
             && PyObject_TypeCheck(positive, &PyjtVarHolder.ht_type)) {
-        auto* source = matching_rotate_half_source(GET_RAW_PTR(VarHolder, negative)->var,
-                                                   GET_RAW_PTR(VarHolder, positive)->var, dim);
+        VarPtr source = matching_rotate_half_source_owned(
+            GET_RAW_PTR(VarHolder, negative)->var,
+            GET_RAW_PTR(VarHolder, positive)->var, dim);
         if (source) {
             PyTensorFrontendScope scope(positive);
-            return to_py_object<VarHolder*>(new VarHolder(source));
+            return to_py_object<VarHolder*>(new VarHolder(std::move(source)));
         }
     }
     Py_RETURN_NONE;
