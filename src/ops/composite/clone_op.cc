@@ -33,7 +33,16 @@ CloneOp::CloneOp(Var* x, bool detached) : x(x) {
         y->name = x->name;
 }
 
+// An unpack hook supplies the storage, but higher derivatives belong to
+// the original saved tensor. A view keeps the value exact even for infinities.
+CloneOp::CloneOp(Var* x, Var* history) : CloneOp(x, false) {
+    separate_history = true;
+    USER_CHECK(x->shape == history->shape && x->dtype() == history->dtype())
+        << "unpacked tensor must match the saved shape and dtype";
+}
+
 VarPtr CloneOp::grad(Var* out, Var* dout, Var* v, int v_index) {
+    if (separate_history && v_index != 1) return nullptr;
     return make_clone(dout);
 }
 

@@ -83,10 +83,13 @@ struct Op : Node {
     //   bit 0: this op incremented `g_unresolved_layout_ops` in Op::init()
     //   bit 1: the inline disabled-gradient edge below is an unrecorded view
     //   bit 2: an opaque op explicitly accepts a fused epilogue
+    //   bit 3: a saved-tensor hook packed state for this op
+    static constexpr uint8_t kTrackedPackedSaved = 1u << 3;
     static constexpr uint8_t kEpilogueFusible = 1u << 2;
     static constexpr uint8_t kTrackedUnresolvedLayout = 1u << 0;
     static constexpr uint8_t kInlineDisabledUnrecorded = 1u << 1;
     uint8_t init_tracking_flags = 0;
+    bool has_packed_saved_tensors() const { return init_tracking_flags & kTrackedPackedSaved; }
     // Functional construction provenance; temporary fused wrappers never
     // replace the ownership of their original member producers.
     uint64 rematerialization_owner = 0;

@@ -168,8 +168,6 @@ std::atomic<int32> autograd_node_hooks_active_count{0};
 
 namespace {
 
-static constexpr uint8_t kOpPackedSavedFlag = 1u << 3;
-
 struct ScopedPyObj {
     PyObject* obj = nullptr;
     ScopedPyObj() = default;
@@ -829,7 +827,7 @@ VarPtr make_grad(Op* op, Var* out, Var* dout, Var* x, int x_index, bool* read_sa
     LaunchOriginScope origin_scope(op->launch_origin);
     BackwardStorageReadScope storage_reads(op);
     UnpackSavedOpGuard unpack_guard;
-    if (PREDICT_BRANCH_NOT_TAKEN((op->init_tracking_flags & kOpPackedSavedFlag) != 0)) {
+    if (PREDICT_BRANCH_NOT_TAKEN(op->has_packed_saved_tensors())) {
         unpack_guard.apply(op, out, x_index);
     }
     auto dx = op->grad(out, dout, x, x_index);
@@ -1037,7 +1035,14 @@ static thread_local const vector<Var*>* active_grad_gvars = nullptr;
 static thread_local const NodeIndex* active_grad_gvar_index = nullptr;
 static thread_local const vector<uint8_t>* active_grad_is_target = nullptr;
 
+// Keep only stable IDs. Materializing a sibling in a tensor hook can
+// release a gradient's producer before its private edge is visited.
+using PrecomputedGrads = SmallVector<pair<int64, int64>, 4>;
+static thread_local PrecomputedGrads* active_precomputed_grads = nullptr;
+
 struct ActiveGradTargetScope {
+    PrecomputedGrads precomputed;
+    PrecomputedGrads* prev_precomputed = active_precomputed_grads;
     const vector<Var*>* prev_gvars;
     const NodeIndex* prev_index;
     const vector<uint8_t>* prev_target;
@@ -1049,16 +1054,34 @@ struct ActiveGradTargetScope {
         : prev_gvars(active_grad_gvars),
           prev_index(active_grad_gvar_index),
           prev_target(active_grad_is_target) {
+        active_precomputed_grads = &precomputed;
         active_grad_gvars = gvars;
         active_grad_gvar_index = idx;
         active_grad_is_target = tgt;
     }
     ~ActiveGradTargetScope() {
+        active_precomputed_grads = prev_precomputed;
         active_grad_gvars = prev_gvars;
         active_grad_gvar_index = prev_index;
         active_grad_is_target = prev_target;
     }
 };
+
+void mark_precomputed_grad(Var* edge, Var* gradient) {
+    ASSERT(active_precomputed_grads);
+    active_precomputed_grads->emplace_back(edge->id, gradient->id);
+}
+
+bool is_precomputed_grad(Var* edge, Var* gradient) {
+    if (!active_precomputed_grads) return false;
+    for (const auto& entry : *active_precomputed_grads)
+        if (entry.first == edge->id && entry.second == gradient->id) return true;
+    return false;
+}
+
+bool grad_input_reachable(Var* input) {
+    return !active_grad_gvar_index || active_grad_gvar_index->get(input) >= 0;
+}
 
 bool any_active_grad_target(const vector<VarHolder*>& vars) {
     for (VarHolder* vh : vars) {
@@ -1217,6 +1240,21 @@ struct GradScratchLease {
 } // namespace
 
 static thread_local bool g_current_grad_retain_graph = true;
+static thread_local bool g_current_grad_create_graph = true;
+static thread_local VarHolder* first_order_loss = nullptr;
+
+GradPreparationScope::GradPreparationScope(VarHolder* loss, bool create_graph)
+    : previous(first_order_loss) {
+    first_order_loss = create_graph ? nullptr : loss;
+}
+
+GradPreparationScope::~GradPreparationScope() {
+    first_order_loss = previous;
+}
+
+bool current_grad_create_graph() {
+    return g_current_grad_create_graph;
+}
 
 bool current_grad_retain_graph() {
     return g_current_grad_retain_graph;
@@ -1433,13 +1471,19 @@ void erase_released_var_targets(int64 var_id) {
     // Destroy dropped node outside the mutex.
 }
 
-struct GradRetainScope {
-    bool prev;
-    explicit GradRetainScope(bool retain) : prev(g_current_grad_retain_graph) {
+struct GradGraphScope {
+    bool prev_retain, prev_create;
+    GradGraphScope(bool retain, Var* loss)
+        : prev_retain(g_current_grad_retain_graph), prev_create(g_current_grad_create_graph) {
         g_current_grad_retain_graph = retain;
+        // Consume the opt-in once. A nested native grad() in a hook must
+        // keep its normal differentiable behavior, even on the same loss.
+        g_current_grad_create_graph = !first_order_loss || first_order_loss->var != loss;
+        if (!g_current_grad_create_graph) first_order_loss = nullptr;
     }
-    ~GradRetainScope() {
-        g_current_grad_retain_graph = prev;
+    ~GradGraphScope() {
+        g_current_grad_retain_graph = prev_retain;
+        g_current_grad_create_graph = prev_create;
     }
 };
 
@@ -1462,7 +1506,7 @@ vector<VarPtr> grad(
     bool materialize_grads,
     bool preserve_hook_results
 ) {
-    GradRetainScope retain_scope(retain_graph);
+    GradGraphScope graph_scope(retain_graph, loss);
     LOGvv << "loss:" >> loss << "targets:" >> targets;
     USER_CHECK(loss->is_float()) << "Loss should be float, got dtype"
         << loss->dtype() << "with shape" << loss->shape

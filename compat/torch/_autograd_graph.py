@@ -71,6 +71,7 @@ def _set_post_accumulate_installer(fn):
 
 _RAW_OP_NAME_MAP = {
     "binary.multiply": "MulBackward0",
+    "fast_silu.multiply": "MulBackward0",
     "binary.add": "AddBackward0",
     "binary.subtract": "SubBackward0",
     "binary.divide": "DivBackward0",
