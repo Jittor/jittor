@@ -630,6 +630,16 @@ def reduce_tensor(value):
             "multiprocessing shared-memory views are not supported; "
             "send the shared base tensor and create the view in the child")
     is_meta = bool(getattr(value, "_is_meta", False))
+    if not is_meta and (value._is_view() or not value.is_contiguous()
+                        or value.storage_offset() or value.numel() != value._physical_storage_numel()):
+        # A logical NumPy export drops the unused prefix/suffix of a slice
+        # and materializes expanded axes. Serialize the allocation once.
+        flat = value._storage_flat_view()
+        return (rebuild_tensor, (
+            type(value), flat.numpy(), _jittor_dtype_name(value.dtype),
+            value.requires_grad, str(value.device), tuple(value.stride()),
+            tuple(value.shape), value.storage_offset(),
+        ), _python_state(value))
     return (rebuild_tensor, (
         type(value), tuple(int(d) for d in value.shape) if is_meta else value.numpy(),
         _jittor_dtype_name(value.dtype), value.requires_grad,
@@ -743,13 +753,16 @@ def rebuild_shared_tensor(tensor_type, name, shape, dtype, requires_grad):
     return value
 
 
-def rebuild_tensor(tensor_type, array, dtype, requires_grad, device=None, strides=None):
+def rebuild_tensor(tensor_type, array, dtype, requires_grad, device=None, strides=None,
+                   shape=None, storage_offset=0):
     # Rebuild the holder without rerunning an application subclass's __init__.
     backend = tensor_type._frontend_backend
     with tensor_frontend(tensor_type, device=device):
         value = (backend.core.meta_empty(list(array), dtype, list(strides))
                  if device == "meta" and strides is not None
                  else backend.array(array, dtype=dtype))
+        if shape is not None:
+            value = value.as_strided(shape, strides, storage_offset)
         # Cut any construction edge (e.g. bfloat16 cast) before restoring requires_grad.
         value = backend.Var.stop_grad(value)
         set_requires_grad_raw(backend, value, requires_grad)

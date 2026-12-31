@@ -6,6 +6,7 @@ import numpy as _np_pt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import jittor as jt
 from ..context import get_install_context
+from ..types import dtype as _dtype
 from .security import _resolve_global
 
 _TORCH_STORAGE_DTYPE = {
@@ -72,8 +73,22 @@ def _checked_layout(offset, size, stride, storage_size, key):
     return numel, stride
 
 
-def _cpu_device(*args, **kwargs):
-    return "cpu"
+def _get_layout(name):
+    # This is callable from restricted pickles. Never resolve arbitrary
+    # torch attributes specified by checkpoint contents.
+    for attr in ("strided", "sparse_coo", "sparse_csr", "sparse_csc",
+                 "sparse_bsr", "sparse_bsc", "jagged"):
+        if name == "torch." + attr:
+            return getattr(get_install_context(jt).target_namespace, attr)
+    raise _pickle.UnpicklingError("unknown checkpoint layout: %r" % (name,))
+
+
+def _rebuild_meta_tensor_no_storage(dtype, size, stride, requires_grad=False):
+    if not isinstance(dtype, _dtype) or dtype.name not in _dtype._supported:
+        raise _pickle.UnpicklingError("unsupported meta tensor dtype")
+    if len(size) != len(stride) or any(d < 0 for d in (*size, *stride)):
+        raise _pickle.UnpicklingError("invalid meta tensor size or stride")
+    return _meta_tensor(size, dtype, stride, 0, bool(requires_grad))
 
 
 def _meta_tensor(size, dtype, stride, offset, requires_grad):
@@ -93,7 +108,7 @@ def _load_parameter(data, requires_grad):
 
 class _ArchiveUnpickler(_pickle.Unpickler):
     def __init__(self, stream, archive, data_dir, weights_only, source_devices,
-                 map_location=None, view_specs=None, byteorder="<"):
+                 map_location=None, view_specs=None, byteorder="<", restore_location=None):
         super().__init__(stream)
         self.archive = archive
         self.data_dir = data_dir
@@ -101,6 +116,7 @@ class _ArchiveUnpickler(_pickle.Unpickler):
         self.weights_only = bool(weights_only)
         self.source_devices = source_devices
         self.map_location = map_location
+        self.restore_location = restore_location
         self.view_specs = view_specs
         self.storage_cache = {}
         self.base_tensors = {}
@@ -166,10 +182,31 @@ class _ArchiveUnpickler(_pickle.Unpickler):
             parameter.__dict__.update(a[0])
         return parameter
 
+    def _rebuild_sparse_tensor(self, layout, data):
+        g = get_install_context(jt).target_namespace
+        # The components are ordinary storage views. Restore them through the
+        # same per-archive memo as dense tensors before wrapping them.
+        if self.restore_location is not None:
+            data = self.restore_location(data)
+        if layout is g.sparse_coo and len(data) in (3, 4):
+            indices, values, size = data[:3]
+            coalesced = data[3] if len(data) == 4 else None
+            return g.sparse_coo_tensor(indices, values, size, is_coalesced=coalesced,
+                                       check_invariants=True)
+        if layout is g.sparse_csr and len(data) == 4:
+            return g.sparse_csr_tensor(*data, check_invariants=True)
+        raise _pickle.UnpicklingError("unsupported sparse checkpoint layout or data: %r" % (layout,))
+
     def find_class(self, module, name):
+        if module == "torch._utils" and name == "_rebuild_meta_tensor_no_storage":
+            return _rebuild_meta_tensor_no_storage
+        if module == "torch._utils" and name == "_rebuild_sparse_tensor":
+            return self._rebuild_sparse_tensor
+        if module == "torch" and name in _dtype._supported:
+            return _dtype(name)
         if module == "torch._utils" and name in ("_rebuild_tensor_v2", "_rebuild_tensor"):
             return self._rebuild_tensor_v2
-        if module == "torch._utils" and name.startswith("_rebuild_parameter"):
+        if module == "torch._utils" and name in ("_rebuild_parameter", "_rebuild_parameter_with_state"):
             return self._rebuild_parameter
         if name.endswith("Storage") and module.startswith("torch"):
             if name not in _TORCH_STORAGE_DTYPE:
@@ -178,15 +215,11 @@ class _ArchiveUnpickler(_pickle.Unpickler):
         if module == "collections" and name == "OrderedDict":
             from collections import OrderedDict
             return OrderedDict
-        if module == "torch" and name == "Size":
-            return tuple
-        if module == "torch" and name == "device":
-            return _cpu_device
         return _resolve_global(module, name, self.weights_only)
 
 
 def _load_torch_pt(path_or_file, weights_only=True, source_devices=None,
-                   map_location=None, view_specs=None):
+                   map_location=None, view_specs=None, restore_location=None):
     with _zipfile.ZipFile(path_or_file, "r") as archive:
         pkl_name = next(name for name in archive.namelist() if name.endswith("data.pkl"))
         prefix = pkl_name[:-len("data.pkl")]
@@ -198,4 +231,5 @@ def _load_torch_pt(path_or_file, weights_only=True, source_devices=None,
         stream = _io.BytesIO(archive.read(pkl_name))
         return _ArchiveUnpickler(stream, archive, prefix + "data/", weights_only,
                                  source_devices, map_location, view_specs=view_specs,
+                                 restore_location=restore_location,
                                  byteorder="<" if mark == b"little" else ">").load()

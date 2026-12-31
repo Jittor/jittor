@@ -2,6 +2,7 @@
 import os as _os_pickle
 import pickle as _pickle
 from collections import OrderedDict as _OrderedDict
+from functools import partial
 from threading import Event as _Event
 import numpy as np
 import jittor as jt
@@ -620,7 +621,9 @@ def _apply_map_location(obj, map_location, _depth=0, source_devices=None,
             rebuilt = g.nn.Parameter(rebuilt, requires_grad=req_grad)
         _object_memo[id(obj)] = rebuilt
         return rebuilt
-    if not isinstance(obj, jt.Var):
+    # Storage-less meta tensors have no location to remap. Storage-backed
+    # tensors requested on meta were already constructed there by the reader.
+    if not isinstance(obj, jt.Var) or getattr(obj, "_is_meta", False):
         return obj
     if id(obj) in _object_memo:
         return _object_memo[id(obj)]
@@ -703,9 +706,6 @@ def _apply_map_location(obj, map_location, _depth=0, source_devices=None,
         _object_memo[id(obj)] = res
         return res
     if name == "meta":
-        if obj.is_meta:
-            _object_memo[id(obj)] = obj
-            return obj
         moved = _meta_tensor(tuple(obj.shape), obj.dtype, obj.stride(),
                              obj.storage_offset(), obj.requires_grad)
         res = _load_parameter(moved, obj.requires_grad) if isinstance(obj, g.nn.Parameter) else moved
@@ -811,10 +811,16 @@ def load(f, map_location=None, pickle_module=None, *, weights_only=None,
     if _zip:
         source_devices = {}
         view_specs = {}
-        return _apply_map_location(
-            _load_torch_pt(f, weights_only=weights_only, source_devices=source_devices,
-                           map_location=map_location, view_specs=view_specs),
-            map_location, source_devices=source_devices, _view_specs=view_specs)
+        # Share storage moves across sparse components and the final object.
+        # Each traversal needs its own id memo because temporary component
+        # tuples can be released and their tensor ids reused during unpickling.
+        restore = partial(_apply_map_location, map_location=map_location,
+                          source_devices=source_devices, _view_specs=view_specs,
+                          _moved_storages={})
+        loaded = _load_torch_pt(f, weights_only=weights_only, source_devices=source_devices,
+                                map_location=map_location, view_specs=view_specs,
+                                restore_location=restore)
+        return restore(loaded)
     if path is not None and path.lower().endswith((".pth", ".pt", ".bin")) and _is_legacy_torch_pickle(path):
         if weights_only:
             raise _pickle.UnpicklingError(
