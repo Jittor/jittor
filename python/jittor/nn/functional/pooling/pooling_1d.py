@@ -92,6 +92,8 @@ def _max_pool1d(x, *, ceil_mode, kernel_size, padding, return_indices, stride):
 
 def _max_pool1d_batched(x, *, ceil_mode, kernel_size, padding, return_indices, stride):
     N, C, L = x.shape
+    if C == 0:
+        raise RuntimeError(f"Expected non-zero channel dimension for 1D pooling, got {list(x.shape)}")
     k, s, p = int(kernel_size), int(stride), int(padding)
     lo = _pool_output_size(L, k, s, p, ceil_mode)
     if lo > 0 and (lo - 1) * s < L + p:
@@ -122,9 +124,10 @@ def _max_pool1d_batched(x, *, ceil_mode, kernel_size, padding, return_indices, s
                    overflow_value=float("-inf"))
     if not return_indices and (jt.flags.no_grad or x.is_stop_grad()):
         return xx.reduce("maximum", [3])
-    offsets, values = jt.arg_reduce(xx, "max", 3)
     if not return_indices:
-        return values
+        return jt.arg_reduce(xx, "max", 3)[1]
+    from .adaptive import _indexed_window_max
+    values, offsets = _indexed_window_max(xx)
     with device_scope_like(x, prefer_reference=True):
         starts = jt.index((lo,), 0, dtype="int64") * s - p
     return values, (starts + offsets).maximum(0)
@@ -160,6 +163,8 @@ def _avg_pool1d(x, *, ceil_mode, count_include_pad, kernel_size, padding, stride
 
 def _avg_pool1d_batched(x, *, ceil_mode, count_include_pad, kernel_size, padding, stride):
     N, C, L = x.shape
+    if C == 0:
+        raise RuntimeError(f"Expected non-zero channel dimension for 1D pooling, got {list(x.shape)}")
     k, s, p = int(kernel_size), int(stride), int(padding)
     lo = _pool_output_size(L, k, s, p, ceil_mode)
     if lo > 0:

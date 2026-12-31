@@ -11,7 +11,7 @@ from jittor._runtime.dispatch import _query_backend, dispatch_context, optional_
 
 from ._amp import align_mixed_float_operands, bias_for_compute_dtype, prefers_half
 from . import _convolution_reference
-from ._convolution_dispatch import allow_composite, check_volume_bias
+from ._convolution_dispatch import allow_composite, check_volume_bias, empty_channel_conv
 
 _ORIG_SELECT_KERNEL = select_kernel
 _ACL_FAST_CONV2D = getattr(jt.core, "_acl_fast_conv2d", None)
@@ -176,6 +176,8 @@ def conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1,
     out_width = (width + pw*2 - Kw*dw + dw - 1)//sw + 1
     if out_height <= 0 or out_width <= 0:
         _check_conv2d_output_size(x, out_height, out_width, (Kh, Kw), stride, padding, dilation)
+    if channels == 0 or out_channels == 0:
+        return empty_channel_conv(x, weight, bias, (batch, 0, out_height, out_width), groups)
     pointwise_inference = (Kh == 1 and Kw == 1 and groups == 1
                            and sh == 1 and sw == 1 and ph == 0 and pw == 0
                            and jt.flags.no_grad and not jt.flags.amp_reg)
@@ -329,6 +331,10 @@ def conv3d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
             or x_shape[4] + 2 * pw < dw * (kw - 1) + 1):
         raise jt.JittorShapeError(f"conv3d output is non-positive for input={x_shape}, weight={w_shape}, "
                                   f"stride={stride}, padding={padding}, dilation={dilation}")
+    if w_in_c == 0 or out_channels == 0:
+        spatial = tuple((size + 2 * p - d * (k - 1) - 1) // s + 1
+                        for size, p, d, k, s in zip(x_shape[2:], padding, dilation, w_shape[2:], stride))
+        return empty_channel_conv(x, weight, bias, (x_shape[0], 0, *spatial), groups)
     if bias is not None:
         check_volume_bias("conv3d", x, weight, bias, out_channels)
     if x.dtype != weight.dtype:

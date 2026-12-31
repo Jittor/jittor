@@ -108,6 +108,8 @@ def _avg_pool_nd(x, rank, kernel_size, stride, padding, ceil_mode,
     strides = kernel if stride is None else as_tuple(stride)
     pads = as_tuple(padding)
     x_shape = x.shape
+    if x_shape[1] == 0:
+        raise RuntimeError(f"{api}: Expected non-zero channel dimension, got {list(x_shape)}")
     if rank == 2:
         k0, k1 = kernel
         s0, s1 = strides
@@ -300,8 +302,10 @@ def adaptive_avg_pool2d(input, output_size):
             normalized_size.append(size)
         out_height, out_width = normalized_size
         output_size = (out_height, out_width)
-    if in_shape[-3] <= 0 or in_shape[-2] <= 0 or in_shape[-1] <= 0:
-        raise ValueError("adaptive_avg_pool2d requires nonempty channel and spatial dimensions")
+    if in_shape[-2] <= 0 or in_shape[-1] <= 0:
+        raise ValueError("adaptive_avg_pool2d requires nonempty spatial dimensions")
+    if in_shape[-3] == 0:
+        return input.reshape((*in_shape[:-2], out_height, out_width))
     if in_ndim == 3:
         return adaptive_avg_pool2d(input.unsqueeze(0), output_size).squeeze(0)
     n, channels, height, width = in_shape

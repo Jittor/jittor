@@ -33,7 +33,7 @@ def test_cross_entropy_and_nll_cuda_cpu_parity(reduction, weighted):
         lg = fn(xg, tg, weight=wg, ignore_index=ign, reduction=reduction)
         (lg.sum() if reduction == "none" else lg).backward()
 
-        np.testing.assert_allclose(lg.cpu().numpy(), lc.numpy(), rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(lg.detach().cpu().numpy(), lc.detach().numpy(), rtol=1e-4, atol=1e-4)
         np.testing.assert_allclose(xg.grad.cpu().numpy(), xc.grad.numpy(), rtol=1e-4, atol=1e-4)
 
 
@@ -52,7 +52,7 @@ def test_bce_with_logits_cuda_cpu_parity(reduction):
     lg = F.binary_cross_entropy_with_logits(xg, torch.tensor(t_np, device="cuda"), reduction=reduction)
     (lg.sum() if reduction == "none" else lg).backward()
 
-    np.testing.assert_allclose(lg.cpu().numpy(), lc.numpy(), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(lg.detach().cpu().numpy(), lc.detach().numpy(), rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(xg.grad.cpu().numpy(), xc.grad.numpy(), rtol=1e-4, atol=1e-4)
 
 
@@ -70,7 +70,7 @@ def test_adaptive_and_avg_pool_cuda_cpu_parity():
         yg = F.adaptive_avg_pool2d(xg, out_sz)
         (yg * torch.tensor(w, device="cuda")).sum().backward()
 
-        np.testing.assert_allclose(yg.cpu().numpy(), yc.numpy(), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(yg.detach().cpu().numpy(), yc.detach().numpy(), rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(xg.grad.cpu().numpy(), xc.grad.numpy(), rtol=1e-4, atol=1e-4)
 
     xc2 = torch.tensor(img2, requires_grad=True)
@@ -79,7 +79,7 @@ def test_adaptive_and_avg_pool_cuda_cpu_parity():
     xg2 = torch.tensor(img2, device="cuda", requires_grad=True)
     yg2 = F.avg_pool2d(xg2, 3, stride=2, padding=1, count_include_pad=False)
     yg2.sum().backward()
-    np.testing.assert_allclose(yg2.cpu().numpy(), yc2.numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(yg2.detach().cpu().numpy(), yc2.detach().numpy(), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(xg2.grad.cpu().numpy(), xc2.grad.numpy(), rtol=1e-4, atol=1e-4)
 
     vol3 = rng.randn(2, 4, 7, 8, 9).astype(np.float32)
@@ -89,7 +89,7 @@ def test_adaptive_and_avg_pool_cuda_cpu_parity():
     xg = torch.tensor(vol3, device="cuda", requires_grad=True)
     yg = F.avg_pool3d(xg, 3, stride=2, padding=1, count_include_pad=False)
     yg.sum().backward()
-    np.testing.assert_allclose(yg.cpu().numpy(), yc.numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(yg.detach().cpu().numpy(), yc.detach().numpy(), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(xg.grad.cpu().numpy(), xc.grad.numpy(), rtol=1e-4, atol=1e-4)
 
 

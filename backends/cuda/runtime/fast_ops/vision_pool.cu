@@ -756,7 +756,7 @@ __global__ __launch_bounds__(256, 2) void k_maxpool2d_t(
                     const int64_t ro = ih * W;
                     for (int64_t iw = w0; iw < w1; ++iw) {
                         AccT v = load_vp<DTYPE>(xp, pbase + ro + iw);
-                        if (!has || (!isnan(best) && (isnan(v) || v > best))) {
+                        if (!has || isnan(v) || v > best) {
                             best = v;
                             best_idx = ro + iw;
                             has = true;
@@ -817,7 +817,7 @@ __global__ __launch_bounds__(256, 2) void k_maxpool3d_t(
                         const int64_t ro = dof + ih * W;
                         for (int64_t iw = w0; iw < w1; ++iw) {
                             AccT v = load_vp<DTYPE>(xp, vbase + ro + iw);
-                            if (!has || (!isnan(best) && (isnan(v) || v > best))) {
+                            if (!has || isnan(v) || v > best) {
                                 best = v;
                                 best_idx = ro + iw;
                                 has = true;

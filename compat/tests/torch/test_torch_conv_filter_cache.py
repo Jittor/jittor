@@ -24,9 +24,13 @@ class TestConvFilterLayout(unittest.TestCase):
     def test_a_moved_weight_copies_pickles_and_reloads(self):
         conv = torch.nn.Conv2d(8, 8, 3, padding=1).cuda().half()
         x = torch.randn(1, 8, 6, 6, device="cuda", dtype=torch.float16)
+        # The inference cache only moves materialized filters.
+        conv.weight.sync()
         values = conv.weight.detach().cpu().numpy()
         with torch.no_grad():
-            conv(x)
+            # Small dense NCHW convolutions can stay OIHW. Exercise the
+            # channels-last path before checking that the moved filter copies.
+            conv(x.permute(0, 2, 3, 1).contiguous().permute(0, 3, 1, 2))
             self.assertIn(_cudnn._FILTER_OHWI, conv.weight.__dict__)
             want = conv(x).float().cpu().numpy()
         self.assertTrue(_cudnn._is_ohwi_storage(conv.weight))

@@ -27,7 +27,7 @@ def test_linear_ncl_interpolation_and_view_gradient(device, dtype, length, kwarg
         target = y.shape[-1]
         seed = torch.tensor(rng.integers(-7,8,tuple(y.shape))/8, device=device, dtype=dtype)
         grad = torch.autograd.grad((y*seed).sum(), x)[0]
-        host = source.float().cpu().numpy().astype(np.float64)
+        host = source.detach().float().cpu().numpy().astype(np.float64)
         cot = seed.float().cpu().numpy().astype(np.float64)
         want = np.empty(y.shape, dtype=np.float64)
         dx = np.zeros_like(host)
@@ -47,7 +47,7 @@ def test_linear_ncl_interpolation_and_view_gradient(device, dtype, length, kwarg
         tol = .01 if dtype == torch.bfloat16 else (.002 if dtype == torch.float16 else 3e-6)
         assert y.dtype == grad.dtype == dtype
         assert y.device.type == grad.device.type == device
-        np.testing.assert_allclose(y.float().cpu().numpy(),want,rtol=tol,atol=tol)
+        np.testing.assert_allclose(y.detach().float().cpu().numpy(),want,rtol=tol,atol=tol)
         np.testing.assert_allclose(grad.float().cpu().numpy(),dx.swapaxes(-1,-2),rtol=tol,atol=tol)
 
 

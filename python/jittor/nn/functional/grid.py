@@ -248,6 +248,10 @@ class _AttachZeroGridGrad(jt.Function):
     def execute(self, out, grid):
         self._grid_shape = grid.shape
         self._grid_dtype = grid.dtype
+        # A detached image gives reindex a stopped output. Keep the custom
+        # backward reachable without doing arithmetic on grid (possibly NaN).
+        if out.is_stop_grad() and not jt.flags.no_grad:
+            return out.detach().start_grad()
         return out
 
     def grad(self, grad_out):

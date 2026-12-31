@@ -78,6 +78,8 @@ def _pool3d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
             return res[0].squeeze(0), res[1].squeeze(0)
         return res.squeeze(0)
     N,C,D,H,W = x.shape
+    if C == 0:
+        raise RuntimeError(f"Expected non-zero channel dimension for pooling, got {list(x.shape)}")
     d, h, w = (
         _pool_output_size(size, kernel, stride, padding, ceil_mode)
         for size, kernel, stride, padding in zip(
@@ -130,13 +132,16 @@ def _pool3d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
         else:
             forward_body += f'''
                 auto out_value = @expand_op(init_{op}, @out_type);
-                int64 out_index = -1;
+                int64 out_index = ((int64)k2 * in0_shape3 + k3) * in0_shape4 + k4;
                 for (int p = k2; p < k2_; ++p)
                     for (int q = k3; q < k3_; ++q)
-                        for (int r = k4; r < k4_; ++r)
-                            if (out_value < @in0(i0, i1, p, q, r)) {{
-                            out_value = @in0(i0, i1, p, q, r);
-                            out_index = ((int64)p * in0_shape3 + q) * in0_shape4 + r;
+                        for (int r = k4; r < k4_; ++r) {{
+                            const auto v = @in0(i0, i1, p, q, r);
+                            // Equal maxima keep the first index. Each NaN replaces the winner.
+                            if (v > out_value || v != v) {{
+                                out_value = v;
+                                out_index = ((int64)p * in0_shape3 + q) * in0_shape4 + r;
+                            }}
                         }}
                 @out(i0, i1, i2, i3, i4) = out_value;
                 @out1(i0, i1, i2, i3, i4) = out_index;
@@ -162,6 +167,10 @@ def _pool3d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
                         }}
             '''
         if return_indices:
+            backward_body = '''
+                const int64 idx = @pout1(i0,i1,i2,i3,i4);
+                atomicAdd((&@out(i0,i1,0,0,0) + idx), @dout(i0,i1,i2,i3,i4));
+            '''
             # int64 like torch's return_indices, and the encoding
             # below is computed in int64 too: it is a *flat* offset
             # into one (n, c) plane, so `(p * H + q) * W + r` leaves

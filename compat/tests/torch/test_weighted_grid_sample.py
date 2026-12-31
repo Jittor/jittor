@@ -31,7 +31,7 @@ def test_stacked_bilinear_samples_reduce_with_shared_weights(levels, points, cha
             packed.sync()
         return (packed * torch.tensor(weights, device=device)[:, None]).sum(-1)
 
-    with torch.no_grad(), jt.flag_scope(backend_fallback="error"):
+    with torch.no_grad(), jt.flag_scope(use_cuda=1, backend_fallback="error"):
         expected = calculate("cpu")
         separate = calculate("cuda", separate=True)
         result = calculate("cuda")

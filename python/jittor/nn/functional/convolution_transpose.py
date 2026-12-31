@@ -138,7 +138,7 @@ _try_acl_eager_conv_transpose2d = _try_eager_conv_transpose2d
 
 from ._amp import align_mixed_float_operands, bias_for_compute_dtype
 from . import _convolution_reference
-from ._convolution_dispatch import allow_composite, check_volume_bias
+from ._convolution_dispatch import allow_composite, check_volume_bias, empty_channel_conv
 from ._layout import channels_last_source
 
 
@@ -259,6 +259,8 @@ def conv_transpose(input, weight, bias=None, stride=1, padding=0, output_padding
         h_out = (H-1) * stride_h + output_padding[0] - 2*padding_h + 1 + (h-1)*dilation_h
         w_out = (W-1) * stride_w + output_padding[1] - 2*padding_w + 1 + (w-1)*dilation_w
         out_shape = (N, o, h_out, w_out)
+        if i == 0 or o == 0:
+            return empty_channel_conv(input, weight, bias, out_shape, groups, transposed=True)
         if (jt.flags.no_grad and not jt.flags.amp_reg
                 and stride == (h, w) and padding == (0, 0)
                 and output_padding == (0, 0) and dilation == (1, 1)
@@ -341,6 +343,8 @@ def conv_transpose(input, weight, bias=None, stride=1, padding=0, output_padding
         oh = (H-1) * stride_h + output_padding[0] - 2*padding_h + 1 + (h-1)*dilation_h
         ow = (W-1) * stride_w + output_padding[1] - 2*padding_w + 1 + (w-1)*dilation_w
         out_shape = (N, oc, oh, ow)
+        if i == 0 or o == 0:
+            return empty_channel_conv(input, weight, bias, out_shape, groups, transposed=True)
         # The grouped branch never asked for an accelerated kernel, so a
         # depthwise transposed convolution always took the eight-dimensional
         # lowering below -- while the `groups == 1` branch above has asked
@@ -417,6 +421,8 @@ def conv_transpose3d(input, weight, bias=None, stride=1, padding=0, output_paddi
     out_shape = (N, out_channels, d_out, h_out, w_out)
     if bias is False:
         bias = None
+    if i == 0 or o == 0:
+        return empty_channel_conv(input, weight, bias, out_shape, groups, transposed=True)
     if bias is not None and not isinstance(bias, jt.Var):
         raise jt.JittorTypeError(f"conv_transpose3d: bias must be None or jt.Var, got {type(bias).__name__}")
     if bias is not None:
