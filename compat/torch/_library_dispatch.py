@@ -6,24 +6,24 @@ from typing import Any, Optional, Tuple, cast
 import jittor as jt
 from ..diagnostics import swallowed
 
-# Dispatch keys, in the order torch's dispatcher would consider them for a real
-# (non-meta) tensor of each residency. "Meta" is deliberately absent from all
-# lists: a meta kernel returns a correctly-shaped tensor holding NOTHING, so
-# serving a real call from it produces fake numbers silently.
+# Dispatch keys in PyTorch DispatchKeySet priority order for a real (non-meta)
+# tensor of each residency: per-device Autograd and generic Autograd run before
+# backend and CompositeExplicitAutograd kernels. "Meta" is deliberately absent
+# so real calls never execute shape-only meta kernels.
 _CUDA_DISPATCH_ORDER = (
-    "CUDA", "AutogradCUDA",
+    "AutogradCUDA", "Autograd", "CUDA",
     "CompositeExplicitAutograd", "CompositeExplicitAutogradNonFunctional",
-    "CompositeImplicitAutograd", "Autograd", "BackendSelect", "",
+    "CompositeImplicitAutograd", "BackendSelect", "",
 )
 _CPU_DISPATCH_ORDER = (
-    "CPU", "AutogradCPU",
+    "AutogradCPU", "Autograd", "CPU",
     "CompositeExplicitAutograd", "CompositeExplicitAutogradNonFunctional",
-    "CompositeImplicitAutograd", "Autograd", "BackendSelect", "",
+    "CompositeImplicitAutograd", "BackendSelect", "",
 )
 _NPU_DISPATCH_ORDER = (
-    "PrivateUse1", "AutogradPrivateUse1",
+    "AutogradPrivateUse1", "Autograd", "PrivateUse1",
     "CompositeExplicitAutograd", "CompositeExplicitAutogradNonFunctional",
-    "CompositeImplicitAutograd", "Autograd", "BackendSelect", "",
+    "CompositeImplicitAutograd", "BackendSelect", "",
 )
 _FAKE_ONLY_KEYS = ("Meta", "FakeTensor", "SparseCPU", "SparseCUDA")
 
@@ -381,6 +381,8 @@ class _LibraryAutograd(jt.Function):
             full_kwargs = self.kwargs
         self._ctx = _AutogradContext(origins)
         output = self.function(*full, **full_kwargs)
+        if getattr(self.op, "_is_custom_op", False) and getattr(self.op, "_overridden_by_integration", None) is None:
+            _check_custom_op_aliasing(self.op, self.function, full, full_kwargs, output)
         # A registered backward, rather than the kernel's internal graph,
         # owns differentiation. Under explicit-requires-grad policy a detached
         # forward result stays stopped unless it is enabled before native tape
@@ -417,6 +419,259 @@ class _LibraryAutograd(jt.Function):
             produced[idx] if idx < len(produced) else None
             for idx in (*self.slots, *(idx for _, idx in self.kw_slots))
         )
+
+
+def _select_impl_from_map(impls, residency):
+    order = _dispatch_order(residency)
+    backend_key = ("PrivateUse1" if residency == "npu" else
+                   "CUDA" if residency == "cuda" else "CPU")
+    auto_dev_key = "Autograd" + backend_key
+    cim_fills_autograd = (
+        "CompositeImplicitAutograd" in impls
+        and auto_dev_key not in impls
+        and backend_key not in impls
+        and "CompositeExplicitAutograd" not in impls
+        and "CompositeExplicitAutogradNonFunctional" not in impls
+    )
+    for key in order:
+        if cim_fills_autograd and key == "Autograd":
+            return impls["CompositeImplicitAutograd"]
+        if key in impls:
+            return impls[key]
+    return None
+
+
+_VALID_LIBRARY_KINDS = ("DEF", "IMPL", "FRAGMENT")
+
+
+def _validate_raw_dispatch_key(dispatch_key):
+    from .library_metadata import _VALID_DISPATCH_KEYS
+    raw = dispatch_key.name if hasattr(dispatch_key, "name") else dispatch_key
+    if not isinstance(raw, str):
+        raise TypeError("dispatch_key must be a str or DispatchKey, got %s" % type(raw).__name__)
+    if raw not in _VALID_DISPATCH_KEYS:
+        raise RuntimeError("could not parse dispatch key: %s" % (raw,))
+    return raw
+
+
+def _validate_public_dispatch_key(device_or_key):
+    from .library_metadata import _VALID_DISPATCH_KEYS
+    raw = device_or_key.name if hasattr(device_or_key, "name") else device_or_key
+    if not isinstance(raw, str):
+        raise TypeError("dispatch key must be a str, got %s" % type(raw).__name__)
+    mapped = _device_type_to_dispatch_key(raw)
+    if mapped not in _VALID_DISPATCH_KEYS or mapped == "":
+        raise RuntimeError("could not parse dispatch key: %s" % (raw,))
+    return mapped
+
+
+def _validate_library_init(kind, dispatch_key=""):
+    kind_str = str(kind)
+    if kind_str not in _VALID_LIBRARY_KINDS:
+        raise ValueError("Unsupported kind: ", kind)
+    dk = _validate_raw_dispatch_key(dispatch_key)
+    if dk != "" and kind_str in ("DEF", "FRAGMENT"):
+        raise RuntimeError(
+            "!dispatch_key_.has_value() INTERNAL ASSERT FAILED: "
+            "Library kind %s does not accept a dispatch_key (%s)" % (kind_str, dk)
+        )
+    return kind_str, dk
+
+
+def _normalize_and_validate_tags(tags):
+    from .library_metadata import Tag
+    if isinstance(tags, Tag):
+        return (tags,)
+    if isinstance(tags, (str, bytes)):
+        raise TypeError("define(): incompatible function arguments for tags")
+    try:
+        tags_tuple = tuple(tags)
+    except TypeError:
+        raise TypeError("define(): incompatible function arguments for tags")
+    for item in tags_tuple:
+        if not isinstance(item, Tag):
+            raise TypeError(
+                "define(): incompatible function arguments: expected Sequence[torch.Tag], got %s"
+                % type(item).__name__
+            )
+    return tags_tuple
+
+
+def _validate_schema_body(schema_text, *, require_name):
+    from .library_metadata import (
+        _find_matching_paren, _is_valid_return_annotation, _split_top_level_commas,
+    )
+    if not isinstance(schema_text, str):
+        raise TypeError("schema must be a str")
+    s = schema_text.strip()
+    open_idx = s.find("(")
+    if open_idx < 0:
+        raise RuntimeError("Tried to parse a function schema but only the operator name was given")
+    head = s[:open_idx].strip()
+    if require_name and not head:
+        raise RuntimeError("expected ident before '(' in schema %r" % (schema_text,))
+    if not require_name and head:
+        raise ValueError("expected a qualified operator name and a nameless schema")
+    close_idx = _find_matching_paren(s, open_idx)
+    if close_idx < 0:
+        raise RuntimeError("unclosed argument list in schema %r" % (schema_text,))
+    args_inner = s[open_idx + 1:close_idx].strip()
+    if args_inner:
+        parts = _split_top_level_commas(args_inner)
+        if not parts or not all(parts):
+            raise RuntimeError("invalid argument list in schema %r" % (schema_text,))
+    tail = s[close_idx + 1:].strip()
+    if not tail.startswith("->"):
+        if not require_name:
+            raise ValueError("expected a qualified operator name and a nameless schema")
+        raise RuntimeError("expected '->' in schema %r" % (schema_text,))
+    ret = tail[2:].strip()
+    if not ret:
+        raise RuntimeError("expected ident but found 'eof' here: %s" % (schema_text,))
+    if not _is_valid_return_annotation(ret):
+        raise RuntimeError("invalid return annotation in schema %r" % (schema_text,))
+    return s
+
+
+def _format_recorded_schema(full_schema):
+    import re as _re
+    return _re.sub(
+        r"\b(float\??\s+[A-Za-z_][A-Za-z0-9_]*=-?\d+)\.0(?=\s*[,)])",
+        r"\1.",
+        full_schema,
+    )
+
+
+def _iter_vars(obj):
+    if isinstance(obj, jt.Var):
+        yield obj
+    elif isinstance(obj, (tuple, list)):
+        for item in obj:
+            if isinstance(item, jt.Var):
+                yield item
+
+
+def _var_alias_tokens(var):
+    tokens = [ ("id", id(var)) ]
+    cur = var
+    seen = {id(var)}
+    while True:
+        base = getattr(cur, "_torch_view_base", None)
+        if base is None:
+            base = getattr(cur, "_base", None)
+        if not isinstance(base, jt.Var) or id(base) in seen:
+            break
+        seen.add(id(base))
+        cur = base
+    tokens.append(("root", id(cur)))
+    if not getattr(var, "is_meta", False):
+        sv = var._saved_storage_version()
+        if sv and len(sv) >= 2 and sv[1]:
+            tokens.append(("storage", int(sv[1])))
+    return tokens
+
+
+def _check_custom_op_aliasing(op, fn, args, kwargs, output):
+    out_vars = list(_iter_vars(output))
+    if not out_vars:
+        return
+    input_tokens = set()
+    for a in args:
+        for v in _iter_vars(a):
+            input_tokens.update(_var_alias_tokens(v))
+    if kwargs:
+        for a in kwargs.values():
+            for v in _iter_vars(a):
+                input_tokens.update(_var_alias_tokens(v))
+    seen_out_tokens = set()
+    for out_v in out_vars:
+        toks = _var_alias_tokens(out_v)
+        if any(t in input_tokens or t in seen_out_tokens for t in toks):
+            mod_name = getattr(fn, "__module__", "<unknown>")
+            raise RuntimeError(
+                "%s (with implementation in <module %r>): The output of this custom "
+                "operator (1) must not also be an input to this custom operator and "
+                "(2) may not alias any inputs to this custom operator or other returns. "
+                "The most common way to trigger this error is if we have y = custom_op(x) "
+                "and y and x are the same Tensor. Please instead return a clone of the "
+                "Tensor, e.g. custom_op(x) -> x.clone()." % (op.name, mod_name)
+            )
+        seen_out_tokens.update(toks)
+
+
+class _UnregisteredCustomOpAutograd(jt.Function):
+    """Propagates requires_grad for custom_op without register_autograd and errors on backward."""
+
+    def __init__(self, op, function, args, kwargs):
+        self.op = op
+        self.function = function
+        self.args = args
+        self.kwargs = kwargs
+        self.was_tuple = False
+
+    def execute(self, *taped):
+        output = self.function(*self.args, **self.kwargs)
+        _check_custom_op_aliasing(self.op, self.function, self.args, self.kwargs, output)
+        self.was_tuple = isinstance(output, tuple)
+        from jittor._core.dtypes import dtype_name
+        outputs = output if isinstance(output, (tuple, list)) else (output,)
+        for value in outputs:
+            if isinstance(value, jt.Var) and dtype_name(value.dtype).startswith(
+                    ("float", "bfloat", "complex")):
+                value.start_grad()
+        return output
+
+    def grad(self, *grads):
+        raise RuntimeError(
+            "Trying to backward through %s.%s.default but no autograd formula "
+            "was registered. Please use register_autograd to add one."
+            % (self.op.namespace, self.op.name)
+        )
+
+
+def _call_custom_op(op, function, args, kwargs):
+    if getattr(op, "_overridden_by_integration", None) is not None:
+        return function(*args, **kwargs)
+    grad_enabled = not getattr(jt.flags, "no_grad", 0)
+    if grad_enabled:
+        grad_inputs = [v for a in args for v in _iter_vars(a) if v.requires_grad]
+        if kwargs:
+            grad_inputs.extend(v for a in kwargs.values() for v in _iter_vars(a) if v.requires_grad)
+        if grad_inputs:
+            runner = _UnregisteredCustomOpAutograd(op, function, args, kwargs)
+            res = runner(*grad_inputs)
+            if runner.was_tuple and isinstance(res, list):
+                return tuple(res)
+            return res
+    output = function(*args, **kwargs)
+    _check_custom_op_aliasing(op, function, args, kwargs, output)
+    return output
+
+
+def _try_base_getattr(base, name):
+    from ..diagnostics import swallowed
+    try:
+        return True, getattr(base, name)
+    except AttributeError as exc:
+        swallowed("torch/library.py __getattr__: return getattr(base, name)", exc)
+        return False, None
+
+
+def _operator_name(schema_or_name):
+    name = str(schema_or_name).split("(", 1)[0]
+    if "::" in name:
+        _, name = name.split("::", 1)
+    return name.strip()
+
+
+def _integration_custom_op_overrides():
+    from ..diagnostics import EXPECTED, swallowed
+    try:
+        from ..integrations import custom_op_overrides
+        return custom_op_overrides()
+    except EXPECTED as exc:
+        swallowed("torch/library.py _integration_custom_op_overrides: from ..integrations import custom_op_overrides", exc)
+        return {}
 
 
 def _library_state():

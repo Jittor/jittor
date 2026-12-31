@@ -212,9 +212,9 @@ def test_register_fragment_multi_owner_schema_validation_and_adoption_safety():
     owner_s = "test-frag-schema-owner"
     try:
         with runtime_hook(owner_s):
-            lib = torch.library.Library(ns_schema, "FRAGMENT", dispatch_key="CPU")
+            lib = torch.library.Library(ns_schema, "FRAGMENT")
             lib.define("keep(Tensor x) -> Tensor", tags=(torch.Tag.pointwise,))
-            lib.impl("keep", lambda x: x)
+            lib.impl("keep", lambda x: x, dispatch_key="CPU")
             orig_tags = getattr(torch.ops, ns_schema).keep.tags
             with pytest.raises(RuntimeError, match="does not match existing schema"):
                 torch.library.register_fragment(
