@@ -1011,16 +1011,14 @@ class Optimizer(object):
             from jittor.distributed.process_group import _optimizer_legacy_collectives
             collective_mean, collective_broadcast = _optimizer_legacy_collectives()
 
-            def add_dep(value):
-                nonlocal dep
-                value._add_dependency(dep)
-                dep = [value]
+            chain = _get_ddp_mod()._chain_dependency
 
             def reduce_gradient(gradient):
+                nonlocal dep
                 reduced = collective_mean(gradient)
                 if reduced is not gradient:
                     gradient.assign(reduced)
-                    add_dep(gradient._input(0))
+                    dep = chain(gradient, dep)
 
             managed_parameter_ids = ddp_parameter_ids | tp_parameter_ids | fsdp_parameter_ids
             for parameter, gradient in entries:
@@ -1038,7 +1036,7 @@ class Optimizer(object):
                     synchronized = collective_broadcast(parameter)
                     if synchronized is not parameter:
                         parameter.assign(synchronized)
-                        add_dep(parameter)
+                        dep = chain(parameter, dep, through_input=False)
 
         # Standalone `optimizer.backward(loss)` is used for gradient
         # accumulation across micro-batches. Materialize the accumulated

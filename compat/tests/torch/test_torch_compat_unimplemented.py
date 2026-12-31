@@ -1037,6 +1037,7 @@ class TestDistributedStubs(StubPolicyBase):
         try:
             cur, groups = dist.new_subgroups_by_enumeration([[0]])
             self.assertIsNotNone(cur)
+            self.assertIs(cur, dist.group.WORLD)
             self.assertEqual(groups, [cur])
             self.assertEqual(dist.get_process_group_ranks(cur), [0])
         finally:

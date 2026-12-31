@@ -209,6 +209,156 @@ class TestCheckpointStateOptions(unittest.TestCase):
             set_optimizer_state_dict(model, optim, partial, options=StateDictOptions(strict=True))
         self.assert_tree(get_optimizer_state_dict(model, optim), original)
 
+    def test_joint_strict_missing_optimizer_state_preserves_model_and_optimizer(self):
+        if self.jt is None:
+            self.skipTest("Jittor checks optimizer FQNs before publishing model weights")
+        model = Blocks()
+        optim = optimizer(model)
+        update(model, optim)
+        before = snapshot(get_state_dict(model, optim))
+        partial = snapshot(before[1])
+        del partial["state"]["a.weight"]
+        partial["param_groups"][0]["lr"] = .9
+        replacement = {key: torch.zeros_like(value) for key, value in before[0].items()}
+        with self.assertRaisesRegex(RuntimeError, "a.weight"):
+            set_state_dict(model, optim, model_state_dict=replacement,
+                           optim_state_dict=partial, options=StateDictOptions(strict=True))
+        self.assert_tree(get_state_dict(model, optim), before)
+
+    def test_joint_restore_rejects_a_foreign_optimizer_before_writing_weights(self):
+        if self.jt is None:
+            self.skipTest("Jittor validates optimizer owners before publishing new weights")
+        model, other = Blocks(), Blocks()
+        optim = optimizer(other)
+        update(other, optim)
+        before = snapshot(get_model_state_dict(model))
+        prior = snapshot(get_optimizer_state_dict(other, optim))
+        replacement = {key: torch.zeros_like(value) for key, value in before.items()}
+        with self.assertRaisesRegex(ValueError, "does not belong"):
+            set_state_dict(model, optim, model_state_dict=replacement,
+                           optim_state_dict=prior, options=StateDictOptions(strict=False))
+        self.assert_tree(get_model_state_dict(model), before)
+        self.assert_tree(get_optimizer_state_dict(other, optim), prior)
+
+    def test_joint_bad_step_in_second_optimizer_does_not_publish_any_state(self):
+        if self.jt is None:
+            self.skipTest("Jittor plans all optimizer restores before publishing model weights")
+        model = Blocks()
+        first = torch.optim.AdamW(model.a.parameters(), lr=.01)
+        second = torch.optim.AdamW(model.ab.parameters(), lr=.02)
+        update(model, first)
+        update(model, second)
+        optimizers = (first, second)
+        before = snapshot(get_state_dict(model, optimizers))
+        state = snapshot(before[1])
+        state["state"]["ab.bias"]["step"] = -1
+        state["param_groups"][0]["lr"] = 4.
+        replacement = {name: torch.zeros_like(value) for name, value in before[0].items()}
+        with self.assertRaisesRegex(ValueError, "non-negative"):
+            set_state_dict(model, optimizers, model_state_dict=replacement, optim_state_dict=state)
+        self.assert_tree(get_state_dict(model, optimizers), before)
+
+        from unittest.mock import patch
+        from jittor.compat.torch import optimizer_state
+
+        restore = optimizer_state._restore_state_buffer
+
+        def fail_conversion(value, parameter, *args):
+            if parameter is model.ab.bias:
+                raise RuntimeError("late optimizer conversion")
+            return restore(value, parameter, *args)
+
+        state = snapshot(before[1])
+        state["param_groups"][0]["lr"] = 4.
+        with patch.object(optimizer_state, "_restore_state_buffer", fail_conversion):
+            with self.assertRaisesRegex(RuntimeError, "late optimizer conversion"):
+                set_state_dict(model, optimizers, model_state_dict=replacement, optim_state_dict=state)
+        self.assert_tree(get_state_dict(model, optimizers), before)
+
+    def test_joint_malformed_adagrad_accumulator_preserves_weights(self):
+        if self.jt is None:
+            self.skipTest("Jittor validates accumulator shapes before publishing model weights")
+        model = Blocks()
+        optim = torch.optim.Adagrad(model.a.parameters(), lr=.02)
+        before = snapshot(get_state_dict(model, optim))
+        state = snapshot(before[1])
+        state["state"]["a.weight"]["sum"] = torch.zeros(3, device=DEVICE)
+        replacement = {name: torch.zeros_like(value) for name, value in before[0].items()}
+        with self.assertRaisesRegex(ValueError, "Adagrad sum"):
+            set_state_dict(model, optim, model_state_dict=replacement, optim_state_dict=state)
+        self.assert_tree(get_state_dict(model, optim), before)
+
+    def _sharded_linear(self):
+        if self.jt is None:
+            self.skipTest("Jittor FSDP storage regression")
+        from unittest.mock import patch
+        from jittor.compat import fsdp2
+
+        model = torch.nn.Linear(2, 2, bias=False, device=DEVICE)
+        with patch.object(fsdp2._common, "_in_true_distributed", return_value=True), \
+                patch.dict(os.environ, {"JITTOR_FSDP2_FLAT": "0"}):
+            mesh = fsdp2.init_device_mesh(DEVICE, (1,))
+            fsdp2.fully_shard(model, mesh=mesh)
+        self.assertTrue(model._fsdp_state.true_fsdp_initialized)
+        return model
+
+    def test_joint_fsdp_rejects_foreign_shard_before_flat_or_named_restore(self):
+        model, foreign = self._sharded_linear(), self._sharded_linear()
+        optim = torch.optim.AdamW(foreign.parameters(), lr=.025)
+        for flat in (False, True):
+            with self.subTest(flat=flat):
+                before = snapshot(model.state_dict())
+                replacement = {name: torch.ones_like(value) for name, value in before.items()}
+                state = ({"param_groups.weight.lr": .5} if flat else
+                         {"state": {}, "param_groups": [{"params": ["weight"], "lr": .5}]})
+                with self.assertRaisesRegex(ValueError, "does not belong"):
+                    set_state_dict(model, optim, model_state_dict=replacement,
+                                   optim_state_dict=state, options=StateDictOptions(
+                                       flatten_optimizer_state_dict=flat, strict=False))
+                self.assert_tree(model.state_dict(), before)
+                self.assertEqual(optim.param_groups[0]["lr"], .025)
+
+    def test_joint_fsdp_wrong_full_moment_preserves_shard(self):
+        model = self._sharded_linear()
+        optim = torch.optim.AdamW(model.parameters(), lr=.025)
+        before = snapshot(model.weight)
+        state = {"state": {"weight": {"step": 1, "exp_avg": torch.zeros(3, device=DEVICE)}},
+                 "param_groups": [{"params": ["weight"]}]}
+        with self.assertRaisesRegex(ValueError, "FULL FSDP optimizer tensor has wrong shape"):
+            set_state_dict(model, optim, model_state_dict={"weight": torch.ones(2, 2, device=DEVICE)},
+                           optim_state_dict=state, options=StateDictOptions(full_state_dict=True))
+        self.assert_tree(model.weight, before)
+
+    def test_joint_fsdp_recognizes_a_stale_shard_by_entry(self):
+        model = self._sharded_linear()
+        from jittor.compat.fsdp2 import shard
+
+        stale = model.weight
+        optim = torch.optim.AdamW([stale], lr=.025)
+        live_state = optim.state
+        state = model._fsdp_state
+        entry, = state.true_fsdp_params
+        current = stale.detach().clone().requires_grad_(True)
+        entry.shard = shard._mark_fsdp_param_var(current, state, entry, "shard")
+        object.__setattr__(model, "weight", current)
+        set_state_dict(model, optim, model_state_dict={},
+                       optim_state_dict={"param_groups.weight.lr": .5, "state.weight.step": 2,
+                                         "state.weight.metadata.tag": 7,
+                                         "state.weight.exp_avg": torch.ones_like(current),
+                                         "state.weight.exp_avg_sq": torch.ones_like(current)},
+                       options=StateDictOptions(flatten_optimizer_state_dict=True, strict=False))
+        self.assertIs(optim.param_groups[0]["params"][0], current)
+        self.assertEqual(optim.param_groups[0]["lr"], .5)
+        self.assertIs(optim.param_groups[0]["_torch_adam_params"][0], current)
+        self.assertIs(optim.state, live_state)
+        self.assertNotIn(stale, live_state)
+        self.assertIn(current, live_state)
+        self.assertEqual(live_state[current]["metadata"], {"tag": 7})
+        self.assertIs(live_state[current]["exp_avg"], optim.param_groups[0]["m"][0])
+        restored = get_optimizer_state_dict(model, optim)["state"]["weight"]
+        self.assertEqual(restored["step"].item(), 2)
+        self.assert_tree(restored["exp_avg"], torch.ones_like(current))
+
     def test_nonstrict_missing_optimizer_state_resets_only_that_parameter(self):
         model = Blocks()
         optim = optimizer(model)
@@ -323,6 +473,81 @@ class TestCheckpointStateOptions(unittest.TestCase):
         state["param_groups"][0]["params"].append("ab.weight")
         with self.assertRaises(ValueError):
             set_optimizer_state_dict(model, optim, state)
+
+    def test_duplicate_group_aliases_rejected_before_joint_restore(self):
+        if self.jt is None:
+            self.skipTest("Jittor's stricter malformed-checkpoint validation")
+        model = Blocks(tied=True)
+        optim = optimizer(model)
+        update(model, optim)
+        original = snapshot(get_state_dict(model, optim))
+        replacement = {key: torch.zeros_like(value) for key, value in original[0].items()}
+        for duplicate in ("a.weight", "ab.weight"):
+            invalid = snapshot(original[1])
+            invalid["param_groups"][0]["lr"] = .9
+            invalid["param_groups"].append({"params": [duplicate], "lr": .5})
+            with self.assertRaisesRegex(ValueError, "duplicate optimizer checkpoint"):
+                set_optimizer_state_dict(model, optim, invalid)
+            self.assert_tree(get_state_dict(model, optim), original)
+            with self.assertRaisesRegex(ValueError, "duplicate optimizer checkpoint"):
+                set_state_dict(model, optim, model_state_dict=replacement, optim_state_dict=invalid)
+            self.assert_tree(get_state_dict(model, optim), original)
+
+    def test_shared_optimizer_owners_rejected_before_save_or_restore(self):
+        if self.jt is None:
+            self.skipTest("Jittor rejects lossy named optimizer checkpoints")
+        model = Blocks(tied=True)
+        source = optimizer(model)
+        update(model, source)
+        source.zero_grad(set_to_none=True)
+        model_state = snapshot(get_model_state_dict(model))
+        replacement = {key: torch.zeros_like(value) for key, value in model_state.items()}
+        for flat in (False, True):
+            options = StateDictOptions(flatten_optimizer_state_dict=flat)
+            saved = snapshot(get_optimizer_state_dict(model, source, options=options))
+            for action in ("save", "load", "joint"):
+                with self.subTest(flat=flat, action=action):
+                    first = torch.optim.AdamW(model.a.parameters(), lr=.01)
+                    second = torch.optim.AdamW(model.ab.parameters(), lr=.02)
+                    targets = (first, second)
+                    before = snapshot([opt.state_dict() for opt in targets])
+                    with self.assertRaisesRegex(ValueError, "duplicate optimizer checkpoint parameter owner"):
+                        if action == "save":
+                            get_optimizer_state_dict(model, targets, options=options)
+                        elif action == "load":
+                            set_optimizer_state_dict(model, targets, saved, options=options)
+                        else:
+                            set_state_dict(model, targets, model_state_dict=replacement,
+                                           optim_state_dict=saved, options=options)
+                    self.assert_tree(get_model_state_dict(model), model_state)
+                    self.assert_tree([opt.state_dict() for opt in targets], before)
+                    self.assertIs(model.a.weight, model.ab.weight)
+
+    def test_conflicting_saved_options_fail_before_joint_model_restore(self):
+        if self.jt is None:
+            self.skipTest("Jittor rejects ambiguous group merges")
+        for flat in (False, True):
+            with self.subTest(flat=flat):
+                model = Blocks()
+                first = torch.optim.AdamW(model.a.parameters(), lr=.01)
+                second = torch.optim.AdamW(model.ab.parameters(), lr=.02)
+                update(model, first)
+                update(model, second)
+                options = StateDictOptions(flatten_optimizer_state_dict=flat)
+                saved = snapshot(get_optimizer_state_dict(model, (first, second), options=options))
+                # Reversing independent optimizers is valid. A merged group
+                # cannot express both learning rates.
+                first.param_groups[0]["lr"] = 4.
+                set_optimizer_state_dict(model, (second, first), saved, options=options)
+                self.assertEqual(first.param_groups[0]["lr"], .01)
+                self.assertEqual(second.param_groups[0]["lr"], .02)
+                merged = optimizer(model)
+                before = snapshot((get_model_state_dict(model), merged.state_dict()))
+                replacement = {key: torch.zeros_like(value) for key, value in before[0].items()}
+                with self.assertRaisesRegex(ValueError, "inconsistent optimizer parameter-group option"):
+                    set_state_dict(model, merged, model_state_dict=replacement,
+                                   optim_state_dict=saved, options=options)
+                self.assert_tree((get_model_state_dict(model), merged.state_dict()), before)
 
     def test_strict_failure_does_not_load_an_earlier_optimizer(self):
         model = Blocks()

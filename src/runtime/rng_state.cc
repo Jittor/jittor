@@ -285,19 +285,14 @@ AclRngSpan reserve_acl_random(int device, int64 elements) {
     return span;
 }
 
+// Retain the private bindings for older frontends. The regular CPU
+// generator now orders pending draws without a device-wide wait.
 string checkpoint_cpu_rng_state() {
-    async_exec_wait();
-    ExecutorEntryScope lock;
-    sync_all(false);
-    return encode_state("cpu", 0);
+    return rng_state("cpu", 0);
 }
 
 void set_checkpoint_cpu_rng_state(const string& state) {
-    const auto parsed = parse_state(state, "cpu", 0);
-    async_exec_wait();
-    ExecutorEntryScope lock;
-    sync_all(false);
-    apply_state("cpu", 0, parsed);
+    set_rng_state("cpu", state, 0);
 }
 
 string rng_state(const string& backend, int device) {

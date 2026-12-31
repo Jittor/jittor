@@ -1306,6 +1306,7 @@ torch.cuda.device	进入上下文时切换当前 CUDA 设备，退出时恢复�
 torch.cuda.is_initialized	检查 CUDA 是否可用且 Jittor 已启用 CUDA 执行。	Check that CUDA is available and Jittor has enabled CUDA execution.
 torch.distributed.all_gather	按进程顺序把每个进程的张量写入预先分配的 tensor_list，每个进程对应一项。	Gather tensors in rank order into the preallocated tensor_list, with one entry per rank.
 torch.distributed.all_reduce	对组内各进程的张量逐元素归约，默认求和。结果写回各进程的输入张量。	Reduce tensors elementwise across ranks, summing by default. Write the result back to the input tensor on each rank.
+torch.distributed.all_to_all_single	在单进程组内将整个输入张量复制到指定输出。	Copy the full input into the supplied output in a single-process group.
 torch.distributed.broadcast	将源进程的张量发送到全组，结果写入每个进程传入的张量。	Broadcast the source tensor to the group, writing into the supplied tensor on each rank.
 torch.distributed.gather	把组内各进程的张量收集到目标进程。	Collect tensors from all ranks on a destination rank.
 torch.distributed.reduce_scatter	每个进程提供一个张量列表，每个目标进程对应一项。将对应项求和后写入目标进程的 output，目前仅支持求和。	Supply one tensor per destination rank in input_list. Sum corresponding entries into each destination’s output. Only SUM is supported.

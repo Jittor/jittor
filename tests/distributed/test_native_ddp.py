@@ -150,6 +150,54 @@ class TestNativeDistributedDataParallel(unittest.TestCase):
             optimizer.step()
             self.assertAlmostEqual(float(model.module.weight.numpy()[0]), 1.7, places=5)
 
+    def test_ready_collective_result_or_input(self):
+        for ready_result in (True, False):
+            def reduce(value, op):
+                if tuple(value.shape) != (1,):
+                    return value  # Parameter/step signature exchange.
+                result = value + 4.0
+                result.sync()
+                return result if ready_result else result + 0.0
+
+            with self.subTest(ready_result=ready_result), _native_dist(2, all_reduce=reduce):
+                model = DistributedDataParallel(_OneWeight())
+                grad = jt.array([1.0])
+                _, pending = ddp._sync_optimizer_gradients([(model.module.weight, grad)])
+                self.assertEqual(pending, [])
+                self.assertEqual(grad.numpy().tolist(), [5.0])
+
+    def test_ready_collective_keeps_the_previous_pending_dependency(self):
+        done = jt.array([3.0])
+        done.sync()
+        pending = [jt.array([7.0]) + 1.0]
+        self.assertIs(ddp._chain_dependency(done, pending), pending)
+        self.assertIs(ddp._chain_dependency(done, pending, through_input=False), pending)
+        self.assertIs(ddp._chain_dependency(done + 0.0, pending), pending)
+        with self.assertRaisesRegex(RuntimeError, "unexecuted tensor"):
+            done._add_dependency(pending)
+
+    def test_pending_collectives_are_still_ordered(self):
+        first = jt.array([1.0]) + 2.0
+        second = jt.array([3.0]) * 2.0
+        chain = ddp._chain_dependency(first + 1.0, [])
+        self.assertEqual(len(chain), 1)
+        chain = ddp._chain_dependency(second + 1.0, chain)
+        self.assertEqual(len(chain), 1)
+        self.assertFalse(first.is_finished)
+        chain[0].sync()
+        self.assertTrue(first.is_finished)
+        self.assertEqual(second.numpy().tolist(), [6.0])
+
+    def test_pending_broadcast_links_the_output_itself(self):
+        previous = jt.array([5.0]) + 1.0
+        broadcast = jt.array([7.0]) * 3.0
+        pending = ddp._chain_dependency(broadcast, [previous], through_input=False)
+        self.assertIs(pending[0], broadcast)
+        self.assertFalse(previous.is_finished)
+        broadcast.sync()
+        self.assertTrue(previous.is_finished)
+        self.assertEqual(broadcast.numpy().tolist(), [21.0])
+
     def test_static_steps_only_verify_the_first_synced_backward(self):
         with _native_dist(2) as (_, calls), patch.object(
             ddp, "_signature_check", wraps=ddp._signature_check

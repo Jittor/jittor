@@ -10,7 +10,7 @@ from jittor._runtime.graph_replay import (
     _capture_barriers, _dense, _element_size, _empty_like, _native_dtype, _training,
 )
 from jittor._runtime.step_capture import _GraphPool, _pool_scope, active
-from jittor.autograd._checkpoint_capture import flatten
+from jittor.autograd._checkpoint_capture import _read_slot, flatten
 
 _sites = weakref.WeakKeyDictionary()
 _arenas = weakref.WeakValueDictionary()
@@ -59,6 +59,29 @@ def _static_spec(spec):
     return all(_static_spec(child) for child in spec[-1])
 
 
+def _buffer_signature(slots, device):
+    """Only read-only, versioned device storage can be bound to a recording.
+
+    _step_guarded_storage_version rejects unfinished, foreign and externally
+    writable storage. Keep no strong references to modules in the site cache.
+    """
+    entries = []
+    for owner, name, key, buf in slots:
+        try:
+            current = _read_slot(owner, name)
+        except KeyError:
+            return None
+        if (current is not buf or buf.requires_grad or _unsafe(buf)
+                or not buf.numel() or not buf.placement_backend
+                or buf.device_id not in (-1, device)):
+            return None
+        version = buf._step_guarded_storage_version()
+        if not version or version[0] != key:
+            return None
+        entries.append((id(owner), name, tuple(version), _meta(buf)))
+    return tuple(entries)
+
+
 def _site(ctx):
     c = ctx.capture
     amp = ctx.amp_flags["amp_reg"]
@@ -75,7 +98,6 @@ def _site(ctx):
             and amp & (amp_flags.prefer16 | amp_flags.prefer_bfloat16))
         or not ctx.preserve_rng_state
         or jt.core._cuda_user_stream_get_current(jt.current_device())
-        or c.buffer_slots
         or c.attr_slots
         or not c.slots
     ):
@@ -102,6 +124,14 @@ def _site(ctx):
         )
         modules.append((id(m), scalars))
     device = jt.current_device()
+    buffers = _buffer_signature(c.buffer_slots, device)
+    if buffers is None:
+        # A freshly replaced buffer can still be lazy. Discard both plans
+        # immediately without forcing its allocation or retaining old storage.
+        previous = _sites.get(module)
+        if previous is not None:
+            previous.plans.clear()
+        return
     params = {key for _, _, key in c.slots}
     if any(
         _unsafe(v)
@@ -125,14 +155,15 @@ def _site(ctx):
         tuple(ctx.amp_flags.items()),
     )
     site = _sites.get(module)
-    if site is None or site.signature != signature:
-        _sites[module] = _Site(signature, moving)
+    if site is None or site.signature != signature or site.buffers != buffers:
+        _sites[module] = _Site(signature, moving, buffers)
         return
     return site
 
 
 class _Site:
-    def __init__(self, signature, moving):
+    def __init__(self, signature, moving, buffers):
+        self.buffers = buffers
         self.signature = signature
         self.moving = moving
         self.plans = {}
@@ -358,6 +389,10 @@ def run(ctx, grads=None):
                 or active() or jt.core.graph_capture_active() or jt.core._state_capture_active()
                 or jt.core._cuda_user_stream_get_current(forward.device)):
             return
+        # A forward may be waiting for backward when the live buffer
+        # changes. Eager rematerialization still owns the original snapshot.
+        if site.buffers and _buffer_signature(ctx.capture.buffer_slots, forward.device) != site.buffers:
+            return
         sources.extend(v for v in grads if v is not None)
     sig = tuple(_meta(v) if v is not None else None for v in grads or ())
     plan = site.plans.get(backward)
@@ -421,7 +456,9 @@ def run(ctx, grads=None):
                 _checkpoint_draw.reset(token)
             # Snapshots are dense. Preserve the caller-visible layout of views.
             if (not barriers and before == jt.core._host_readback_count()
-                    and (backward or all(v._storage_is_contiguous() for v in roots))):
+                    and (backward or all(v._storage_is_contiguous() for v in roots))
+                    and (not site.buffers or
+                         _buffer_signature(ctx.capture.buffer_slots, plan.device) == site.buffers)):
                 plan.record(roots)
 
         site.plans[backward] = plan if plan.handle else None

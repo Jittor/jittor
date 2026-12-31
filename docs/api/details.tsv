@@ -2029,6 +2029,13 @@ torch.distributed.all_gather_object torch.distributed.broadcast_object_list torc
 torch.distributed.all_gather_object	@return	每个成员按组内编号顺序收到全部对象，结果写入 object_list，返回 None。	Writes all contributed objects into each member’s object_list in group rank order. Returns None.
 torch.distributed.all_gather_object torch.distributed.gather_object	obj	当前进程贡献的可用 pickle 序列化的 Python 对象。	Pickle-serializable Python object contributed by this rank.
 torch.distributed.all_gather_object	object_list	可修改的输出列表，须预留至少与组大小相同的项数。	Mutable output list preallocated with at least one slot per group member.
+torch.distributed.all_to_all_single	output	预分配的输出张量，形状、数据类型和设备须与输入一致。	Preallocated output tensor matching the input shape, dtype and device.
+torch.distributed.all_to_all_single	input	至少有一维的输入张量。	Input tensor with at least one dimension.
+torch.distributed.all_to_all_single	output_split_sizes	可省略。传入时须为只包含输入第 0 维长度的列表或元组。	Optional list or tuple containing only the length of the first input dimension.
+torch.distributed.all_to_all_single	input_split_sizes	可省略。传入时须为只包含输入第 0 维长度的列表或元组。	Optional list or tuple containing only the length of the first input dimension.
+torch.distributed.all_to_all_single	group	进程组。默认使用全局组。仅支持单进程执行。	Process group, defaulting to the world group. Only single-process execution is supported.
+torch.distributed.all_to_all_single	async_op	为 True 时返回工作句柄。	Set to True to request a work handle.
+torch.distributed.all_to_all_single	@return	将结果写入 output。默认返回 None，async_op=True 时返回 Work 句柄。	Writes to output and returns None by default or a Work handle when async_op=True.
 torch.distributed.all_reduce	@return	将逐元素归约结果原地写回每个组成员的 tensor，保持其形状。	Writes the elementwise reduction into tensor on each group member, preserving its shape.
 torch.distributed.all_reduce	op	ReduceOp 常量。None 默认求和，也可选 MEAN、MAX、MIN 或 PRODUCT 等，支持范围取决于后端。	ReduceOp constant. None selects SUM. Other options include MEAN, MAX, MIN and PRODUCT depending on the backend.
 torch.distributed.all_reduce	tensor	既提供本地输入又接收归约结果的张量，各进程的形状和数据类型应一致。	Tensor used as both local input and destination. Shape and dtype should match across ranks.

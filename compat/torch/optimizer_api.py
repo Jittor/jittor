@@ -15,14 +15,11 @@ from .. import fsdp_hooks as _fsdp_hooks
 from .optimizer_state import (
     _adam_state_realigned, _write_adamw_variance,
     _OptState, _ParamState, _TORCH_TO_NATIVE_STATE,
-    _adagrad_step_tensor, _torch_optimizer_kind, _load_custom_parameter_state,
-    _empty_buffer, _uses_native_state, _restore_adam_step, _restore_state_buffer,
+    _torch_optimizer_kind, _load_custom_parameter_state,
+    _uses_native_state, _prepare_loaded_group,
     _GROUP_INTERNALS, _loaded_group, _validate_active_state, _clear_other_optimizers_grads,
 )
 from jittor.optim.base import _update_preserve_dtype
-from jittor.optim.algorithms.sgd import (
-    momentum_initialized_flags as _momentum_initialized_flags,
-)
 from .tensor_state import get_tensor_state
 from .installers.tensor.autograd_api import _optimizer_maybe_has_fsdp_params
 
@@ -266,15 +263,18 @@ def _state_dict_torch(self):
 
 
 def _load_state_dict_torch(self, state_dict):
-    _context = get_install_context(jt)
-    g = _context.target_namespace
-    _native_load_state_dict = _context.state["optimizer_native_api"]['_native_load_state_dict']
-    if not isinstance(state_dict, Mapping):
-        raise TypeError("loaded optimizer state_dict must be a mapping")
-    if "defaults" in state_dict and "param_groups" not in state_dict:
-        result = _native_load_state_dict(self, state_dict)
+    if isinstance(state_dict, Mapping) and "defaults" in state_dict and "param_groups" not in state_dict:
+        native = get_install_context(jt).state["optimizer_native_api"]["_native_load_state_dict"]
+        result = native(self, state_dict)
         self.__dict__.pop("_torch_state_view", None)
         return result
+    return _apply_optimizer_load(self, _plan_optimizer_load(self, state_dict))
+
+
+def _plan_optimizer_load(self, state_dict):
+    """Prepare every group, including conversions, without mutating live state."""
+    if not isinstance(state_dict, Mapping):
+        raise TypeError("loaded optimizer state_dict must be a mapping")
     saved_groups = state_dict["param_groups"]
     saved_state = state_dict["state"]
     kind = _torch_optimizer_kind(self)
@@ -289,7 +289,6 @@ def _load_state_dict_torch(self, state_dict):
     load_plan = []
     max_step = 0
     extra_state = {}
-    entries = {}
     consumed_keys = set()
     missing = object()
     for saved_pg, current_pg in zip(saved_groups, self.param_groups):
@@ -307,6 +306,7 @@ def _load_state_dict_torch(self, state_dict):
             from jittor.optim.algorithms.adagrad import validate_adagrad_options
             validate_adagrad_options(dict(current_pg, **saved_pg))
         slots = []
+        entries = {}
         for param_index, pid in enumerate(saved_params):
             try:
                 key = pid
@@ -326,7 +326,7 @@ def _load_state_dict_torch(self, state_dict):
             if not native_state:
                 if st is not missing:
                     param = current_pg["params"][param_index]
-                    extra_state[param] = _load_custom_parameter_state(st, param, saved_pg)
+                    entries[param_index] = _load_custom_parameter_state(st, param, saved_pg)
                 slots.append(({}, 0))
                 continue
             present = st is not missing
@@ -354,10 +354,10 @@ def _load_state_dict_torch(self, state_dict):
                         continue
                     if not isinstance(st[key], jt.Var):
                         raise TypeError(f"loaded optimizer {key} must be a tensor")
-                entries[id(param)] = (param, {
+                entries[param_index] = {
                     k: _load_custom_parameter_state(v, param, saved_pg, k)
                     for k, v in st.items() if k not in fields and k != "step"
-                })
+                }
             step = 1 if st else 0
             if "step" in st:
                 value = st["step"]
@@ -373,48 +373,34 @@ def _load_state_dict_torch(self, state_dict):
                 step = int(numeric)
             max_step = max(max_step, step)
             slots.append((st, step))
-        load_plan.append((saved_pg, slots))
+        load_plan.append((saved_pg, slots, entries))
     extra_state.update((key, value) for key, value in saved_state.items()
                        if key not in consumed_keys)
-    # Apply only after the complete input has been validated. This keeps
-    # malformed loads atomic instead of leaving half-reset moments.
-    for pg, (saved_pg, slots) in zip(self.param_groups, load_plan):
+    prepared = [(_prepare_loaded_group(pg, saved, slots, kind, entries), entries)
+                for pg, (saved, slots, entries) in zip(self.param_groups, load_plan)]
+    return prepared, max_step, extra_state
+
+
+def _apply_optimizer_load(self, plan):
+    prepared, max_step, extra_state = plan
+    # Bind after all conversions. FSDP may have replaced a parameter view
+    # since planning, so the public state must follow the live slot.
+    entries = {}
+    native = _uses_native_state(_torch_optimizer_kind(self))
+    for pg, (_, values) in zip(self.param_groups, prepared):
+        for index, state in values.items():
+            param = pg["params"][index]
+            if native:
+                entries[id(param)] = (param, state)
+            else:
+                extra_state[param] = state
+    for pg, (replacement, _) in zip(self.param_groups, prepared):
         for key in list(pg):
             if key not in _GROUP_INTERNALS:
                 del pg[key]
-        pg.update(saved_pg)
-        steps = _torch_param_steps(pg)
-        for i in range(len(steps)):
-            if kind != "adagrad":
-                list.__setitem__(steps, i, 0)
-            if kind == "sgd":
-                _momentum_initialized_flags(pg)[i] = False
-        for i, (st, step) in enumerate(slots):
-            for torch_key, native in _TORCH_TO_NATIVE_STATE.get(kind, {}).items():
-                if i >= len(pg.get(native, ())):
-                    continue
-                if torch_key not in st or (torch_key == "momentum_buffer" and st[torch_key] is None):
-                    pg[native][i] = _empty_buffer(pg[native][i], kind)
-                    continue
-                pg[native][i] = _restore_state_buffer(
-                    st[torch_key], pg["params"][i], pg[native][i], kind)
-                entries[id(pg["params"][i])][1][torch_key] = pg[native][i]
-                if kind == "sgd" and torch_key == "momentum_buffer":
-                    _momentum_initialized_flags(pg)[i] = True
-            if kind == "adagrad":
-                steps[i].update(_adagrad_step_tensor(step))
-            elif kind in ("adam", "adamw") and isinstance(st.get("step"), jt.Var):
-                steps[i] = _restore_adam_step(st["step"], pg["params"][i], pg)
-            elif kind in ("adam", "adamw") and step == 0 and "exp_avg" in st and "exp_avg_sq" in st:
-                fused = pg.get("fused") or pg.get("capturable")
-                device = pg["params"][i].device if fused else "cpu"
-                dtype = g.float64 if not fused and g.get_default_dtype() == g.float64 else g.float32
-                steps[i] = g.tensor(0., dtype=dtype, device=device)
-            else:
-                steps[i] = step
-            if "step" in st:
-                entries[id(pg["params"][i])][1]["step"] = (
-                    steps[i].tensor() if isinstance(steps[i], _AdamStep) else steps[i])
+        pg.update(replacement)
+        if "_torch_adam_params" in pg:
+            pg["_torch_adam_params"] = tuple(pg["params"])
     self.n_step = max_step
     self.state._restore(entries, extra_state)
     return None
@@ -543,7 +529,26 @@ class LBFGS(jt.optim.Optimizer):
 
 def _lsd(self, state):
     _context = get_install_context(jt)
-    _orig_lsd = _context.state["optimizer_native_api"]['_orig_lsd']
+    return _load_preserving_trainability(self, _context.state["optimizer_native_api"]["_orig_lsd"], state)
+
+
+def _prepare_checkpoint_load(optimizer, state_dict):
+    """Return a deferred load, retaining the public contract for custom loaders."""
+    from functools import partial
+
+    load = optimizer.load_state_dict
+    implementation = getattr(load, "__func__", None)
+    if implementation not in (_lsd, _load_state_dict_torch):
+        if _uses_native_state(_torch_optimizer_kind(optimizer)):
+            _plan_optimizer_load(optimizer, state_dict)
+        return partial(load, state_dict)
+    plan = _plan_optimizer_load(optimizer, state_dict)
+    if implementation is _lsd:
+        return partial(_load_preserving_trainability, optimizer, _apply_optimizer_load, plan)
+    return partial(_apply_optimizer_load, optimizer, plan)
+
+
+def _load_preserving_trainability(self, load, state):
     trainable = []
     try:
         for pg in self.param_groups:
@@ -552,7 +557,7 @@ def _lsd(self, state):
                     trainable.append(p)
     except EXPECTED as exc:
         swallowed("torch/optimizers.py _lsd: for pg in self.param_groups:", exc)
-    r = _orig_lsd(self, state)
+    r = load(self, state)
     for p in trainable:
         try: p.start_grad()
         except EXPECTED as exc: swallowed("torch/optimizers.py _lsd: p.start_grad()", exc)

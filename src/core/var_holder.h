@@ -1261,6 +1261,16 @@ public:
         return inputs;
     }
 
+    // A collective may already have run, including at the graph entry
+    // boundary after _inputs(). Test readiness and link in one entry.
+    // Keep _add_dependency strict for callers that require a lazy target.
+    // @pyjt(_try_add_dependency)
+    inline bool _try_add_dependency(vector<VarHolder*>&& vars) {
+        if (var->is_finished()) return false;
+        if (!vars.empty()) _add_dependency(move(vars));
+        return true;
+    }
+
     /* Add dependency, make var computed after vars
     */
     // @pyjt(_add_dependency)

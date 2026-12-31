@@ -1206,6 +1206,21 @@ def _all_reduce(tensor, op=None, group=None, async_op=False):
     return _collective_result(tensor, async_op, issued=size > 1)
 
 
+def _all_to_all_single(output, input, output_split_sizes=None, input_split_sizes=None,
+                       group=None, async_op=False):
+    from ...functional_collectives import _validate_single_exchange
+
+    _opaque_for_graph_replay("torch.distributed.all_to_all_single")
+    _require_supported_group(group)
+    _validate_single_exchange(input, output_split_sizes, input_split_sizes, group)
+    if output.dtype != input.dtype or output.device != input.device:
+        raise ValueError("all_to_all_single output must match input dtype and device")
+    if tuple(output.shape) != tuple(input.shape):
+        raise ValueError("all_to_all_single output shape must match the single-process result")
+    _copy_tensor(output, input)
+    return _collective_result(output, async_op, issued=False)
+
+
 def _all_gather(tensor_list, tensor, group=None, async_op=False):
 
     _opaque_for_graph_replay("torch.distributed.all_gather")
@@ -1479,7 +1494,7 @@ def _new_group(ranks=None, *args, **kwargs):
                 prefix="jittor/torch/gloo/subgroup/{}".format(seq),
                 timeout=timeout,
             )
-        _process_group._STATE["pg_map"][group] = ("gloo",)
+        _process_group._get_state()["pg_map"][group] = ("gloo",)
         pg_map[group] = ("gloo",)
         return group
 
@@ -1830,8 +1845,8 @@ def _futures_collect_all(futures):
 
 
 def _futures_wait_all(futures):
-    """Wait on all ``Future``s in order and return their values."""
-    return [fut.wait() for fut in futures]
+    """Apply collect_all's error ordering before unwrapping the child values."""
+    return [fut.wait() for fut in _futures_collect_all(futures).wait()]
 
 
 class ZeroRedundancyOptimizer:
@@ -2334,9 +2349,8 @@ _dcp_save_effect = ("write no bytes at all while reporting a successful "
                     "save, silently discarding the checkpoint")
 
 
-_dcp_hint = ("The default filesystem plan lives in jittor.compat.torch."
-             "checkpoint_io; the low-level filesystem writer and planner "
-             "entry points remain unsupported.")
+_dcp_hint = ("Use torch.distributed.checkpoint.save with checkpoint_id= or "
+             "FileSystemWriter. The low-level _write_item interface is unsupported.")
 
 
 DefaultSavePlanner = _checkpoint_meta.DefaultSavePlanner
@@ -2397,6 +2411,7 @@ def _install_distributed(g, registry=None):
     dist.barrier = _barrier
     dist.all_reduce = _all_reduce
     dist.all_gather = _all_gather
+    dist.all_to_all_single = _all_to_all_single
     dist.all_gather_into_tensor = _all_gather_into_tensor
     dist.reduce_scatter = _reduce_scatter
     dist.reduce_scatter_tensor = _reduce_scatter_tensor
@@ -2685,6 +2700,8 @@ def _install_distributed(g, registry=None):
         Fidelity.APPROXIMATE,
         "Reuses native ProcessGroup, store and collective owners; group, reduction "
         "and backend capability limits and existing Work semantics apply")
+    register_api_bindings(dist, "torch.distributed", ("all_to_all_single",),
+        Fidelity.APPROXIMATE, "Single process only. Copies into the supplied output and supports Work")
     register_api_bindings(dist, "torch.distributed", ("GradBucket",),
         Fidelity.UNIMPLEMENTED, "Importable type; construction refuses unavailable native DDP buckets")
     register_api_bindings(dist, "torch.distributed",
@@ -2703,16 +2720,21 @@ def _install_distributed(g, registry=None):
     register_api_bindings(join_mod, "torch.distributed.algorithms.join",
         ("Join", "Joinable", "JoinHook"), Fidelity.UNIMPLEMENTED,
         "Import-compatible context and hooks do not implement uneven-input communication")
+    for namespace in (checkpoint, checkpoint_fs):
+        register_api_bindings(namespace, namespace.__name__,
+            ("FileSystemReader", "FileSystemWriter"), Fidelity.APPROXIMATE,
+            "Built-in filesystem storage for DCP save/load via storage_writer= "
+            "and storage_reader=, with optional checkpoint_id= override")
+    for namespace in (checkpoint, checkpoint_planner):
+        register_api_bindings(namespace, namespace.__name__,
+            ("DefaultSavePlanner", "DefaultLoadPlanner"), Fidelity.APPROXIMATE,
+            "Built-in planner options include dedup_save_to_lowest_rank on save "
+            "and allow_partial_load on load. Custom planners are unsupported")
     register_api_bindings(checkpoint, "torch.distributed.checkpoint",
-        ("load_state_dict", "save_state_dict", "load", "save", "FileSystemReader", "FileSystemWriter"),
+        ("load_state_dict", "save_state_dict", "load", "save"),
         Fidelity.APPROXIMATE,
-        "Default filesystem plan only: each rank writes its own shards with "
-        "torch.save under <checkpoint_id>/<rank>/, rank 0 writes .metadata, "
-        "and load reads the same rank layout; planner=, storage_*=, async "
-        "staging, deduplication and resharding across world sizes are refused")
-    register_api_bindings(checkpoint_planner, "torch.distributed.checkpoint.default_planner",
-        ("DefaultSavePlanner", "DefaultLoadPlanner"), Fidelity.UNIMPLEMENTED,
-        "Import-compatible names; construction refuses unavailable sharded checkpoint planning")
+        "Built-in filesystem storage and default planners only. Custom storage "
+        "and planners, async_staging, dedup_save and dedup_load are unsupported")
     register_api_bindings(checkpoint_sd, "torch.distributed.checkpoint.state_dict",
         ("StateDictOptions", "get_model_state_dict", "set_model_state_dict", "get_state_dict", "set_state_dict",
          "get_optimizer_state_dict", "set_optimizer_state_dict"),

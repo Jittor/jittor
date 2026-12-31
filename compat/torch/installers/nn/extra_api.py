@@ -469,19 +469,9 @@ class _DistributedDataParallel(_DataParallel):
                     "that parameter's gradient will NOT be synchronised, "
                     "so this rank's copy of it will diverge")
 
-    @_contextlib.contextmanager
     def no_sync(self):
         """Context manager to skip gradient synchronization during accumulation."""
-        state = self._jittor_ddp_state
-        old_sync = state.sync_enabled
-        old_req = self.require_backward_grad_sync
-        state.sync_enabled = False
-        self.require_backward_grad_sync = False
-        try:
-            yield
-        finally:
-            state.sync_enabled = old_sync
-            self.require_backward_grad_sync = old_req
+        return _DDPNoSync(self)
 
     @_contextlib.contextmanager
     def join(self, divide_by_initial_world_size=True, enable=True,
@@ -492,8 +482,14 @@ class _DistributedDataParallel(_DataParallel):
     def register_comm_hook(self, state, hook):
         if not callable(hook):
             raise TypeError("Communication hook must be callable.")
-        if getattr(hook, "__name__", "") == "_unsupported":
-            hook(state, None)
+        # The native reducer implements the default all-reduce. Storing
+        # an arbitrary callback here would silently skip its bucket work.
+        from ...ddp_comm_hooks import allreduce_hook
+        if hook is not allreduce_hook:
+            raise NotImplementedError(
+                "Custom DDP communication hooks are not implemented. "
+                "Use default_hooks.allreduce_hook."
+            )
         self._comm_hook_state = state
         self._comm_hook = hook
         return None
@@ -579,22 +575,22 @@ class _DistributedDataParallel(_DataParallel):
         return data
 
 
-class _DDPNoSync:
+class _DDPNoSync(_contextlib.ContextDecorator):
     def __init__(self, ddp):
         self._ddp = ddp
-        self._previous = None
+        self._previous = []
 
     def __enter__(self):
         state = self._ddp._jittor_ddp_state
-        self._previous = state.sync_enabled
+        self._previous.append((state, state.sync_enabled, self._ddp.require_backward_grad_sync))
         state.sync_enabled = False
         self._ddp.require_backward_grad_sync = False
         return None
 
     def __exit__(self, *exc_info):
-        state = self._ddp._jittor_ddp_state
-        state.sync_enabled = self._previous
-        self._ddp.require_backward_grad_sync = bool(self._previous)
+        state, sync, backward_sync = self._previous.pop()
+        state.sync_enabled = sync
+        self._ddp.require_backward_grad_sync = backward_sync
         return False
 
 

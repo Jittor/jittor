@@ -102,6 +102,54 @@ def test_installer_and_bootstrap_bind_stable_implementations():
             dist.distributed_c10d._get_default_group()
 
 
+@pytest.mark.parametrize("ranks, local_rank", [([0, 2], 1), ([0, 1], -1)])
+def test_gloo_subgroup_registration_and_cleanup(distributed_state, monkeypatch, ranks, local_rank):
+    from unittest.mock import Mock
+    from jittor.distributed import gloo
+
+    state, world, groups = distributed_state
+    state["store"] = object()
+    native = owner._process_group
+    shared = native._get_state()
+    monkeypatch.setitem(shared, "pg_map", {})
+    monkeypatch.setitem(shared, "comm_state", {})
+    monkeypatch.setattr(native, "get_rank", lambda: 2)
+    monkeypatch.setenv("JT_RENDEZVOUS_TIMEOUT_S", "23")
+    create = Mock()
+    monkeypatch.setattr(gloo, "GlooCommunicator", create)
+
+    monkeypatch.setattr(owner, "_GLOO_SUBGROUP_SEQ", 0)
+    if local_rank < 0:
+        # Public new_group returns a token, but subgroup enumeration keeps
+        # a group object on every rank for ordered cleanup and rollback.
+        token = owner._new_group(ranks, backend="gloo")
+        assert token == owner._NON_GROUP_MEMBER
+        assert groups == {world: ("nccl",)}
+        assert shared["pg_map"] == {}
+        assert owner._GLOO_SUBGROUP_SEQ == 1
+        create.assert_not_called()
+        group = owner._new_group(ranks, backend="gloo", _return_nonmember_token=False)
+    else:
+        group = owner._new_group(ranks, backend="gloo")
+    assert group.rank() == local_rank
+    assert groups[group] == shared["pg_map"][group] == ("gloo",)
+    if local_rank >= 0:
+        create.assert_called_once_with(
+            state["store"], rank=local_rank, world_size=len(ranks),
+            prefix="jittor/torch/gloo/subgroup/1", timeout=23.0,
+        )
+        assert group._gloo_comm is create.return_value
+    else:
+        create.assert_not_called()
+
+    owner._destroy_process_group(group)
+    assert groups == {world: ("nccl",)}
+    assert shared["pg_map"] == {}
+    if local_rank >= 0:
+        create.return_value.close.assert_called_once_with()
+        assert group._gloo_comm is None
+
+
 def test_group_creation_and_rank_maps(distributed_state, monkeypatch):
     _, _, groups = distributed_state
     native = owner._process_group

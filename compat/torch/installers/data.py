@@ -1654,6 +1654,24 @@ def _is_stateful_component(value):
             and callable(getattr(value, "load_state_dict", None)))
 
 
+def _distributed_sampler(loader):
+    # A supplied BatchSampler can own the distributed index sampler directly.
+    sampler = getattr(getattr(loader, "batch_sampler", None), "sampler", None)
+    if sampler is None:
+        sampler = getattr(loader, "sampler", None)
+    return sampler if isinstance(sampler, _DistributedSampler) else None
+
+
+def _stateful_sampler(loader):
+    # An explicit batch sampler owns the plan. It can expose its own epoch
+    # state or wrap a stateful index sampler (e.g. BatchSampler).
+    batches = getattr(loader, "batch_sampler", None)
+    if _is_stateful_component(batches):
+        return batches
+    sampler = getattr(loader, "sampler", None)
+    return sampler if sampler is not None else getattr(batches, "sampler", None)
+
+
 class _ListBatchSampler(_Sampler):
     """Replay a precomputed sequence of map-style index batches."""
 
@@ -1683,7 +1701,7 @@ class _StatefulIterableIter(_BaseDataLoaderIter):
                 try:
                     next(self._data_iter)
                 except StopIteration:
-                    break
+                    raise ValueError("StatefulDataLoader cursor exceeds the available items") from None
         self._batches_yielded = int(batches_yielded)
         self._items_yielded = int(items_yielded)
         self._in_epoch = True
@@ -1727,7 +1745,8 @@ class _StatefulIterableIter(_BaseDataLoaderIter):
                 "batches_yielded": 0,
                 "items_yielded": 0,
                 "has_dataset_state": self._has_dataset_state,
-                "dataset_state": None,
+                "dataset_state": (_copy_data.deepcopy(self._dataset.state_dict())
+                                  if self._has_dataset_state else None),
             }
         return {
             "version": 1,
@@ -1779,7 +1798,7 @@ class _StatefulMapIter(_BaseDataLoaderIter):
         return batch
 
     def snapshot(self):
-        sampler = getattr(self._loader, "sampler", None)
+        sampler = _stateful_sampler(self._loader)
         has_sampler_state = _is_stateful_component(sampler)
         if not self._in_epoch:
             return {
@@ -1814,6 +1833,7 @@ class _StatefulLoaderState:
         super().__init__(*args, **kwargs)
         self._stateful_pending = None
         self._stateful_active = None
+        self._stateful_config = None
 
     def _is_iterable_loader(self):
         dataset = getattr(self, "dataset", None)
@@ -1821,19 +1841,47 @@ class _StatefulLoaderState:
             return bool(self._iterable_dataset)
         return isinstance(dataset, _IterableDataset) or not hasattr(dataset, "__len__")
 
+    def _loader_config(self, expected=None, *, restoring=False):
+        config = {key: getattr(self, key, None) for key in (
+            "batch_size", "drop_last", "num_workers", "persistent_workers")}
+        if not self._is_iterable_loader() and hasattr(self.dataset, "__len__"):
+            config["dataset_size"] = len(self.dataset)
+        if config["batch_size"] is None and not self._is_iterable_loader():
+            # Unbatched and custom-batched loaders both expose batch_size=None.
+            config["auto_collation"] = bool(getattr(self, "_auto_collation", False))
+            if expected is not None and "auto_collation" not in expected:
+                expected = dict(expected, auto_collation=config["auto_collation"])
+        sampler = _distributed_sampler(self)
+        if sampler is not None:
+            topology = {name: getattr(sampler, name) for name in (
+                "rank", "num_replicas", "seed", "shuffle", "drop_last", "epoch")}
+            if restoring:
+                # A legacy rank-local plan has no proof of ownership. Keep
+                # accepting legacy snapshots for non-distributed loaders.
+                saved = (expected or {}).get("distributed_sampler")
+                if not isinstance(saved, dict) or any(
+                        type(saved.get(k)) is not type(v) for k, v in topology.items()):
+                    raise ValueError("Invalid or missing distributed sampler configuration")
+                # Each rank restores its own epoch, never the sender's rank.
+                topology["epoch"] = saved["epoch"]
+            config["distributed_sampler"] = topology
+        if expected is not None and expected != config:
+            raise ValueError("StatefulDataLoader configuration changed since the snapshot")
+        return config
+
     def __iter__(self):
         pending = self._stateful_pending
-        self._stateful_pending = None
+        config = self._loader_config(self._stateful_config if pending is not None else None)
         if self._is_iterable_loader():
             skip_items = 0
             batches_yielded = 0
             items_yielded = 0
             dataset_state = None
-            if pending is not None and pending.get("in_epoch", False):
-                batches_yielded = int(pending.get("batches_yielded", 0))
-                items_yielded = int(pending.get("items_yielded", 0))
-                if pending.get("has_dataset_state"):
-                    dataset_state = pending.get("dataset_state")
+            if pending is not None and pending["in_epoch"]:
+                batches_yielded = pending["batches_yielded"]
+                items_yielded = pending["items_yielded"]
+                if pending["has_dataset_state"]:
+                    dataset_state = pending["dataset_state"]
                 else:
                     skip_items = items_yielded
             iterator = _StatefulIterableIter(
@@ -1843,23 +1891,29 @@ class _StatefulLoaderState:
                 items_yielded=items_yielded,
                 dataset_state=dataset_state,
             )
-            self._stateful_active = iterator
-            self._iterator = iterator
-            return iterator
-        if pending is not None and pending.get("in_epoch", False):
-            epoch_batches = pending["epoch_batches"]
-            batches_yielded = int(pending["batches_yielded"])
         else:
-            epoch_batches = [list(batch) for batch in self.batch_sampler]
-            batches_yielded = 0
-        iterator = _StatefulMapIter(self, epoch_batches, batches_yielded=batches_yielded)
+            if pending is not None and pending["in_epoch"]:
+                epoch_batches = pending["epoch_batches"]
+                batches_yielded = pending["batches_yielded"]
+            else:
+                epoch_batches = [list(batch) for batch in self.batch_sampler]
+                batches_yielded = 0
+            iterator = _StatefulMapIter(self, epoch_batches, batches_yielded=batches_yielded)
+        self._stateful_config = config
+        self._stateful_pending = None
         self._stateful_active = iterator
         self._iterator = iterator
         return iterator
 
     def state_dict(self):
+        config = self._loader_config(self._stateful_config)
         if self._stateful_pending is not None:
             return _copy_data.deepcopy(self._stateful_pending)
+        state = self._snapshot_loader()
+        state["configuration"] = config
+        return state
+
+    def _snapshot_loader(self):
         if self._stateful_active is not None:
             return self._stateful_active.snapshot()
         if self._is_iterable_loader():
@@ -1874,7 +1928,7 @@ class _StatefulLoaderState:
                 "has_dataset_state": has_dataset_state,
                 "dataset_state": _copy_data.deepcopy(dataset.state_dict()) if has_dataset_state else None,
             }
-        sampler = getattr(self, "sampler", None)
+        sampler = _stateful_sampler(self)
         has_sampler_state = _is_stateful_component(sampler)
         return {
             "version": 1,
@@ -1886,37 +1940,82 @@ class _StatefulLoaderState:
             "sampler_state": _copy_data.deepcopy(sampler.state_dict()) if has_sampler_state else None,
         }
 
+    def _validate_epoch_batches(self, batches, position, active):
+        if not isinstance(batches, (list, tuple)) or position > len(batches):
+            raise ValueError("Invalid StatefulDataLoader batch plan or position")
+        if not active:
+            if batches:
+                raise ValueError("An inactive loader cannot contain a batch plan")
+            return
+        if any(not isinstance(batch, (list, tuple)) for batch in batches):
+            raise ValueError("Invalid StatefulDataLoader batch")
+        # Custom samplers can legitimately use non-integral keys and ragged batches.
+        sampler = getattr(self, "sampler", None)
+        if type(sampler) not in (_SequentialSampler, _RandomSampler, _DistributedSampler):
+            return
+        size = len(self.dataset)
+        width = self.batch_size or 1
+        full, tail = divmod(len(sampler), width)
+        if len(batches) != full + int(bool(tail) and not self.drop_last):
+            raise ValueError("Invalid StatefulDataLoader batch count")
+        for i, batch in enumerate(batches):
+            if len(batch) != (width if i < full else tail):
+                raise ValueError("Invalid StatefulDataLoader batch length")
+            if any(isinstance(index, bool) or not isinstance(index, _numbers_data.Integral)
+                   or not 0 <= index < size for index in batch):
+                raise ValueError("Invalid StatefulDataLoader dataset index")
+
     def load_state_dict(self, state_dict):
         if not isinstance(state_dict, dict):
             raise TypeError("StatefulDataLoader.load_state_dict expects a dict, got %s"
                             % type(state_dict).__name__)
-        if "version" not in state_dict or state_dict.get("kind") not in ("iterable", "map"):
-            raise ValueError("Invalid StatefulDataLoader state_dict: missing version or kind")
-        expected_kind = "iterable" if self._is_iterable_loader() else "map"
-        if state_dict["kind"] != expected_kind:
-            raise ValueError("StatefulDataLoader checkpoint kind %r does not match %r loader"
-                             % (state_dict["kind"], expected_kind))
+        iterable = self._is_iterable_loader()
+        kind = "iterable" if iterable else "map"
+        component = "dataset" if iterable else "sampler"
+        payload = component + "_state"
+        flag = "has_" + payload
+        fields = {"version", "kind", "in_epoch", "batches_yielded", flag, payload,
+                  "items_yielded" if iterable else "epoch_batches"}
+        if state_dict.get("kind") != kind:
+            raise ValueError("StatefulDataLoader checkpoint kind does not match the loader")
+        if set(state_dict) - {"configuration"} != fields:
+            raise ValueError("Invalid StatefulDataLoader checkpoint fields")
+        if type(state_dict["version"]) is not int or state_dict["version"] != 1:
+            raise ValueError("Unsupported StatefulDataLoader checkpoint version")
+        # Older version-one checkpoints did not record loader configuration.
+        if "configuration" in state_dict and not isinstance(state_dict["configuration"], dict):
+            raise ValueError("Invalid StatefulDataLoader configuration")
+        config = self._loader_config(state_dict.get("configuration"), restoring=True)
+        active = state_dict["in_epoch"]
+        if type(active) is not bool or type(state_dict[flag]) is not bool:
+            raise ValueError("Invalid StatefulDataLoader checkpoint flags")
+        batches = state_dict["batches_yielded"]
+        if type(batches) is not int or batches < 0 or (batches and not active):
+            raise ValueError("Invalid StatefulDataLoader batches_yielded")
+        if iterable:
+            items = state_dict["items_yielded"]
+            width = config["batch_size"] or 1
+            if (type(items) is not int or items < 0 or (items + width - 1) // width != batches
+                    or (config["drop_last"] and items % width)):
+                raise ValueError("Invalid StatefulDataLoader item count")
+        else:
+            self._validate_epoch_batches(state_dict["epoch_batches"], batches, active)
+
+        target = self.dataset if iterable else _stateful_sampler(self)
+        if (active or state_dict[flag]) and state_dict[flag] != _is_stateful_component(target):
+            raise ValueError("Cannot restore StatefulDataLoader " + payload)
+        if state_dict[payload] is not None and not state_dict[flag]:
+            raise ValueError("Unexpected StatefulDataLoader " + payload)
+        if active and state_dict[flag] and state_dict[payload] is None:
+            raise ValueError("Missing StatefulDataLoader " + payload)
+
+        # Do not call user restoration code or discard a live cursor on invalid metadata.
         copied = _copy_data.deepcopy(state_dict)
-        if expected_kind == "map" and copied.get("in_epoch", False):
-            if "epoch_batches" not in copied or "batches_yielded" not in copied:
-                raise ValueError("Map-style StatefulDataLoader checkpoint is missing epoch_batches/batches_yielded")
-            if int(copied["batches_yielded"]) < 0 or int(copied["batches_yielded"]) > len(copied["epoch_batches"]):
-                raise ValueError("Invalid batches_yielded %r for epoch of %d batches"
-                                 % (copied["batches_yielded"], len(copied["epoch_batches"])))
-        if expected_kind == "iterable":
-            if int(copied.get("batches_yielded", 0)) < 0 or int(copied.get("items_yielded", 0)) < 0:
-                raise ValueError("Iterable StatefulDataLoader checkpoint has negative progress counters")
-            if copied.get("has_dataset_state") and copied.get("dataset_state") is not None:
-                dataset = getattr(self, "dataset", None)
-                if not _is_stateful_component(dataset):
-                    raise ValueError(
-                        "Checkpoint contains dataset state, but dataset does not implement load_state_dict"
-                    )
-                dataset.load_state_dict(_copy_data.deepcopy(copied["dataset_state"]))
-        elif copied.get("has_sampler_state") and copied.get("sampler_state") is not None:
-            sampler = getattr(self, "sampler", None)
-            if _is_stateful_component(sampler):
-                sampler.load_state_dict(_copy_data.deepcopy(copied["sampler_state"]))
+        if copied[payload] is not None:
+            target.load_state_dict(_copy_data.deepcopy(copied[payload]))
+        if "distributed_sampler" in config:
+            _distributed_sampler(self).set_epoch(config["distributed_sampler"]["epoch"])
+        self._stateful_config = config
         self._stateful_active = None
         self._stateful_pending = copied
         return None
@@ -1958,8 +2057,9 @@ for _name, _implementation in _DATA_APIS.items():
     )
 register_fidelity(
     "torch.utils.checkpoint.checkpoint", _checkpoint, Fidelity.APPROXIMATE,
-    "native first-order reentrant activation replay with RNG and captured parameter gradients; "
-    "non-reentrant and debug/context_fn variants are not implemented",
+    "Native first-order tensor replay with RNG and captured parameter gradients for "
+    "both use_reentrant=True and use_reentrant=False. Full non-reentrant semantics, "
+    "explicit context_fn, debug=True and non-default determinism_check are unsupported.",
 )
 register_fidelity(
     "torchdata.stateful_dataloader.StatefulDataLoader", StatefulDataLoader,
