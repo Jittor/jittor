@@ -31,7 +31,9 @@ def is_available():
 
 
 def _require_acl():
-    npu_lifecycle._lazy_init()
+    # Only an ACL build can drain the initialization queue.
+    if _acl_build():
+        npu_lifecycle._lazy_init()
     if not is_available():
         raise RuntimeError("The Jittor ACL/NPU backend has no available devices")
 
