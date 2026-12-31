@@ -599,7 +599,8 @@ class _DDPNoSync:
 
 
 def _flex_attention(*args, **kwargs):
-    raise NotImplementedError("flex_attention is not supported on jittor backend")
+    from .flex_attention import flex_attention as _impl
+    return _impl(*args, **kwargs)
 
 
 _GRADS_OF_STATE_CLS = None
@@ -2659,19 +2660,23 @@ def _dropout_execute(self, input):
 
 
 def _api_flex_mod_create_block_mask(*args, **kwargs):
-    return None
+    from .flex_attention import create_block_mask as _impl
+    return _impl(*args, **kwargs)
 
 
 def _api_flex_mod_and_masks(*args, **kwargs):
-    return None
+    from .flex_attention import and_masks as _impl
+    return _impl(*args, **kwargs)
 
 
 def _api_flex_mod_or_masks(*args, **kwargs):
-    return None
+    from .flex_attention import or_masks as _impl
+    return _impl(*args, **kwargs)
 
 
 def _api_flex_mod_noop_mask(*args, **kwargs):
-    return None
+    from .flex_attention import noop_mask as _impl
+    return _impl(*args, **kwargs)
 
 
 _NOT_INVERTIBLE = object()
