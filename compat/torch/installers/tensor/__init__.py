@@ -19,6 +19,7 @@ import numpy as _numpy
 
 from ...functional import _diff, _torch_norm_impl, _torch_where_select, _trapz
 from ...generator import Generator
+from ..._dispatch_mode import _active_threads, any_torch_dispatch_mode_on_stack
 from ...context import get_install_context
 
 from ...grad import _GradDecoratorCtx
@@ -940,6 +941,13 @@ def _infer_meta_data_spec(data, np_mod, default_float_ds, need_dtype=True):
 def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False, **kw):
     if kw:
         raise TypeError(f"tensor() got an unexpected keyword argument '{next(iter(kw))}'")
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        from ..._dispatch_mode import _disable_current_modes
+        # Materializing the data is internal. PyTorch exposes only lift_fresh.
+        with _disable_current_modes():
+            value = tensor(data, dtype=dtype, device=device, pin_memory=pin_memory)
+        result = compatibility_owner(jt).ops.aten.lift_fresh.default(value)
+        return result.requires_grad_(True) if requires_grad else result
     _src_np_elem_strides = None
     if isinstance(data, _numpy.ndarray):
         _validate_numpy_array_for_torch(data, caller="tensor")
@@ -1673,10 +1681,11 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
     # An active __torch_function__ owns the call even for Var subclasses
     # and may accept combinations that the dense implementation rejects.
     from ..cuda.api import _torch_function_override
-    fast_inputs = (out is None and axis is None and type(dim) is int
+    g = compatibility_owner(jt)
+    tensor_type = g.Var
+    fast_inputs = (not _active_threads and out is None and axis is None and type(dim) is int
                    and type(tensors) in (list, tuple)
-                   and all(isinstance(t, jt.Var) and _torch_function_override(type(t)) is None
-                           for t in tensors))
+                   and all(type(t) is tensor_type or type(t) is jt.Var for t in tensors))
     if fast_inputs:
         if tensors:
             _check_cat_meta_placement(tensors)
@@ -1741,7 +1750,6 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
                 if _jittor_dtype_name(result.dtype) != name0:
                     result = result.cast(name0)
                 return _maybe_tag_rotate_half(_cat_grad_result(result, seq), seq, dim)
-    g = compatibility_owner(jt)
     if axis is not None: dim = axis      # torch accepts axis= (mmrotate PSC head)
     # Honor the __torch_function__ protocol: tensordict (and other tensor-likes)
     # override torch.cat to handle their own structure -- e.g. cat a list of
@@ -1800,6 +1808,12 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
             raise TypeError(
                 f"no implementation found for 'torch.cat' on types that implement __torch_function__: {list(ordered_types)}"
             )
+        if not fast_inputs:
+            from ...wrapper_subclass import dispatch_public_op
+            kw = {} if out is None else {"out": out}
+            handled, result = dispatch_public_op("cat", (_seq, dim), kw)
+            if handled:
+                return result
     tensors = [t for t in tensors if t is not None]
     if not fast_inputs and (tensors or out is not None):
         # Even skipped empty inputs and a write-through out= must agree.
@@ -2435,7 +2449,12 @@ from .shape_api import (
 )
 from types import MappingProxyType
 
+_DENSE_TYPE = None
+
+
 def install_methods(ctx):
+    global _DENSE_TYPE
+    _DENSE_TYPE = ctx.state["Var"]
     g = ctx.jittor_module
     Var = ctx.state["Var"]
     _DTYPE_OBJS = ctx.state["dtypes"]
@@ -2482,6 +2501,7 @@ def install_methods(ctx):
     # that is what `_torch_reshape` would delegate to.
     from . import shape_api as _shape_api
     from jittor._core import var as _native_var
+    _shape_api._TENSOR_TYPE = Var
     _shape_api._SIZE_CLS = _Size
     _shape_api._FAST_VIEW = (getattr(jt.core, "_fast_view", None)
                              if _orig_reshape is _native_var.reshape else None)
@@ -2504,7 +2524,7 @@ def install_methods(ctx):
     # first positional arg (torch also allows axis as a dim alias).
 
 
-    _orig_var_sum = Var.sum
+    _orig_var_sum = _shape_api._NATIVE_SUM = Var.sum
     _native_reductions = {}
     _orig_module_sum = getattr(g, "sum", None)
     Var.sum = _torch_var_sum

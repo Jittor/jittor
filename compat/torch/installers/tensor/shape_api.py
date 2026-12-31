@@ -1,9 +1,12 @@
 """Stable Torch shape and reduction adapters using native Tensor operations."""
+from ..._dispatch_mode import _active_threads
 from ...context import get_install_context
 from . import jt, np, dtype, _jittor_dtype_name, _dtype_to_str, _diff, _trapz, nn
 from .method_api import _ip, _tensor_pow
 from ...amp import _autocast_fp32_call, _autocast_state
 
+_TENSOR_TYPE = None
+_NATIVE_SUM = None
 _CUDA_EAGER_SUM_LASTDIM = None
 _CUDA_EAGER_SUM_PROBED = False
 from jittor.backends.cuda.kernels.indexing.index_add_cuda import (
@@ -133,6 +136,11 @@ def _torch_transpose(input, *dims, **kwargs):
 
 
 def _torch_t(input):
+    if _active_threads:
+        from ...wrapper_subclass import dispatch_public_op
+        handled, result = dispatch_public_op("t", (input,), {}, _torch_t)
+        if handled:
+            return result
     if getattr(input, "_torch_wrapper_meta", None) is not None:
         from ...wrapper_subclass import _w_t
         return _w_t(input)
@@ -425,6 +433,12 @@ _PROMOTE_TO_INT64 = ("bool", "uint8", "int8", "uint16", "int16", "uint32", "int3
 
 
 def _torch_var_sum(self, *a, **k):
+    if _active_threads or (type(self) is not _TENSOR_TYPE
+                           and getattr(type(self), "_torch_wrapper_protocol_installed", False)):
+        from ...wrapper_subclass import dispatch_public_op
+        handled, result = dispatch_public_op("sum", (self,) + a, k, get_install_context(jt).target_namespace.sum)
+        if handled:
+            return result
     global _CUDA_EAGER_SUM_LASTDIM, _CUDA_EAGER_SUM_PROBED
     if not _CUDA_EAGER_SUM_PROBED:
         _CUDA_EAGER_SUM_LASTDIM = getattr(jt.core, '_cuda_eager_sum_lastdim', None)
@@ -452,13 +466,10 @@ def _torch_var_sum(self, *a, **k):
             _fast = _CUDA_EAGER_SUM_LASTDIM(self, _dim, _keep)
             if _fast is not None:
                 return _fast
-    _context = get_install_context(jt)
-    _native = _context.state["tensor_shape_api"]
-    _orig_var_sum = _native['_orig_var_sum']
     if not a and not k:
         # Preserve the no-argument fast path, including integer accumulation.
         if _jittor_dtype_name(self.dtype) not in _PROMOTE_TO_INT64:
-            return _autocast_fp32_call(_orig_var_sum, self)
+            return _autocast_fp32_call(_NATIVE_SUM, self)
         dt, out = "int64", None
     else:
         out = k.pop("out", None)
@@ -488,7 +499,7 @@ def _torch_var_sum(self, *a, **k):
             fused = try_reduce_sampled_grids(self)
             if fused is not None:
                 return fused
-    result = _autocast_fp32_call(_orig_var_sum, self, *a, eligible=dt is None and out is None, **k)
+    result = _autocast_fp32_call(_NATIVE_SUM, self, *a, eligible=dt is None and out is None, **k)
     if dt is not None and _jittor_dtype_name(result.dtype) != dt:
         result = result.cast(dt)
     if out is not None:
@@ -499,9 +510,8 @@ def _torch_var_sum(self, *a, **k):
 
 def _torch_sum(input, *a, **k):
     # Only a native holder can use the dense reduction descriptor.
-    _Var = get_install_context(jt).state["Var"]
-    if type(input) is _Var:
-        return _Var.sum(input, *a, **k)
+    if type(input) is _TENSOR_TYPE:
+        return _TENSOR_TYPE.sum(input, *a, **k)
     if isinstance(input, jt.Var):
         return _torch_var_sum(input, *a, **k)
     if getattr(input, "is_nested", False) and hasattr(input, "sum"):
@@ -677,6 +687,12 @@ def _reduction_target(name, x, args, requested, out):
 
 
 def _method_mean(self, *a, **k):
+    if _active_threads or (type(self) is not _TENSOR_TYPE
+                           and getattr(type(self), "_torch_wrapper_protocol_installed", False)):
+        from ...wrapper_subclass import dispatch_public_op
+        handled, result = dispatch_public_op("mean", (self,) + a, k, get_install_context(jt).target_namespace.mean)
+        if handled:
+            return result
     # torch casts the input before reducing when dtype is supplied. The native
     # reduction has no dtype keyword, and passing it through raises TypeError.
     out = k.pop('out', None)

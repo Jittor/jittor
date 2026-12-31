@@ -391,7 +391,16 @@ def ensure_subclass_tf_protocol(cls):
         return
     if cls.__dict__.get("_torch_wrapper_protocol_installed", False):
         return
-    if "__torch_dispatch__" in cls.__dict__ or "__tensor_flatten__" in cls.__dict__:
+    if "__torch_dispatch__" in cls.__dict__:
+        # PyTorch opts out only the inherited Tensor default, never a user
+        # override. Inspect the raw classmethod without invoking descriptors.
+        inherited = _lookup_raw_mro_attr(cls, "__torch_function__")
+        if ("__torch_function__" not in cls.__dict__ and isinstance(inherited, classmethod)
+                and inherited.__func__ is _tensor_torch_function):
+            from ..cuda.api import _api_c_mod__disabled_torch_function_impl
+            cls.__torch_function__ = staticmethod(_api_c_mod__disabled_torch_function_impl)
+        return
+    if "__tensor_flatten__" in cls.__dict__ or _lookup_raw_mro_attr(cls, "__torch_dispatch__") is not None:
         return
     backend = _lookup_raw_mro_attr(cls, "_frontend_backend")
     if backend is None or not issubclass(cls, backend.Var):

@@ -9,6 +9,7 @@ from types import MethodType
 import weakref
 from typing import Any, Callable, Optional
 
+from ._dispatch_mode import _active_threads
 from .nested import _TensorIdentityMeta
 from .tensor_state import get_requires_grad_raw, set_requires_grad_raw
 
@@ -408,6 +409,12 @@ def _get_clone_deps():
 def clone(input, *, memory_format=None):
     """Copy Tensor storage through the native copy op, preserving gradients."""
     backend, CHANNELS_LAST_3D, copy_channels_last_3d, compatibility_owner, _var_is_cpu_resident, eager_clone = _get_clone_deps()
+    if _active_threads:
+        from .wrapper_subclass import dispatch_public_op
+        kw = {} if memory_format is None else {"memory_format": memory_format}
+        handled, result = dispatch_public_op("clone", (input,), kw, clone)
+        if handled:
+            return result
     if (eager_clone is not None
             and (memory_format is None
                  or memory_format in ("preserve_format", "contiguous_format"))):

@@ -225,39 +225,122 @@ def dispatch_linear_fallback(public_fn, fallback, args, kwargs):
         _TF_CHECKED_FN.fn = prev
 
 
-def dispatch_torch_dispatch(aten_op, args, kwargs=None):
-    """Run Layer-2 ``__torch_dispatch__`` if any tensor arg defines it."""
+def _dispatch_result(aten_op, result):
+    """Validate Tensor results at the Python/ATen boundary."""
+    name = aten_op.__name__
+    if name in ("is_pinned.default", "equal.default", "allclose.default"):
+        if isinstance(result, bool):
+            return True, result
+        raise RuntimeError(f"Unable to cast {result} to bool")
+    # PyTorch converts None to an undefined Tensor for Tensor returns.
+    if result is None or isinstance(result, jt.Var):
+        return True, result
+    if name.split(".")[0] in ("split", "split_with_sizes", "unbind", "chunk",
+                              "sort", "topk", "max", "min", "var_mean", "std_mean"):
+        if isinstance(result, (list, tuple)) and all(isinstance(x, jt.Var) for x in result):
+            return True, result
+    raise RuntimeError(f"Unable to cast {result} to Tensor")
+
+
+def dispatch_torch_dispatch(aten_op, args, kwargs=None, *, allow_not_implemented=False):
+    """Dispatch to the innermost mode, then participating Tensor subclasses."""
     from .installers.cuda.api import _is_torch_dispatch_disabled
+    from ._dispatch_mode import _get_current_dispatch_mode, _pop_mode_temporarily
+
     if _is_torch_dispatch_disabled():
         return False, _NOT_DISPATCHED
     kwargs = {} if kwargs is None else kwargs
     handlers = {}
-    all_types = []
     checked = set()
+    wrapper = False
     for obj in _iter_relevant_objects(args, kwargs):
-        if isinstance(obj, jt.Var):
-            tp = type(obj)
-            if tp in checked:
-                continue
-            checked.add(tp)
-            all_types.append(tp)
-            dispatch_fn = getattr(tp, "__torch_dispatch__", None)
-            if dispatch_fn is not None:
-                handlers[tp] = dispatch_fn
-    if not handlers:
-        return False, _NOT_DISPATCHED
-    ordered_types = _order_types_by_mro(all_types)
-    for tp in ordered_types:
-        dispatch_fn = handlers.get(tp)
-        if dispatch_fn is None:
+        tp = type(obj)
+        if tp in checked or not isinstance(obj, jt.Var):
             continue
-        res = dispatch_fn(aten_op, ordered_types, args, kwargs)
+        checked.add(tp)
+        dispatch_fn = getattr(tp, "__torch_dispatch__", None)
+        if dispatch_fn is not None:
+            handlers[tp] = dispatch_fn
+            wrapper = wrapper or is_wrapper_subclass(obj)
+    mode = _get_current_dispatch_mode()
+    if mode is None and not handlers:
+        return False, _NOT_DISPATCHED
+    if isinstance(aten_op, str):
+        aten_op, args, kwargs = _resolve_aten_call(aten_op, args, kwargs)
+    ordered_types = _order_types_by_mro(handlers)
+    if mode is not None:
+        with _pop_mode_temporarily():
+            res = mode.__torch_dispatch__(aten_op, ordered_types, args, kwargs)
         if res is not NotImplemented:
-            return True, res
-    raise NotImplementedError(
-        "No __torch_dispatch__ implementation handled %r for types %r"
-        % (aten_op, ordered_types)
+            return _dispatch_result(aten_op, res)
+    for tp in ordered_types:
+        res = handlers[tp](aten_op, ordered_types, args, kwargs)
+        if res is not NotImplemented:
+            # Non-wrapper Parameter hooks also implement internal, non-ATen
+            # protocols (e.g. the frontend linear delegate).
+            return _dispatch_result(aten_op, res) if wrapper else (True, res)
+    if allow_not_implemented:
+        return False, _NOT_DISPATCHED
+    raise TypeError(
+        f"Multiple dispatch failed for 'torch._ops.aten.{aten_op.__name__}'; "
+        "all __torch_dispatch__ handlers returned NotImplemented:"
     )
+
+
+def dispatch_public_op(name, args, kwargs, public_fn=None):
+    """Resolve the ATen overload only after __torch_function__ delegates."""
+    if public_fn is not None:
+        handled, result = dispatch_torch_function(public_fn, args, kwargs)
+        if handled:
+            return True, result
+    return dispatch_torch_dispatch(name, args, kwargs)
+
+
+def _resolve_aten_call(name, args, kwargs):
+    """Translate Python arguments only when there is a callback to receive them."""
+    from ._library_aten_dispatch import _select_aten_packet_overload
+
+    torch = compatibility_owner(jt)
+    kwargs = dict(kwargs)
+    name = {"multiply": "mul", "subtract": "sub", "divide": "div",
+            "true_divide": "div"}.get(name, name)
+    if not args and "input" in kwargs:
+        args = (kwargs.pop("input"),)
+    if name in ("add", "sub", "mul", "div", "matmul"):
+        if len(args) == 1 and "other" in kwargs:
+            args += (kwargs.pop("other"),)
+        if len(args) == 2 and name == "matmul":
+            ranks = (args[0].ndim, args[1].ndim)
+            name = {(2, 2): "mm", (1, 1): "dot", (2, 1): "mv",
+                    (3, 3): "bmm"}.get(ranks, name)
+        elif name in ("add", "mul") and len(args) == 2 and not isinstance(args[0], jt.Var):
+            args = args[::-1]
+    elif name in ("sum", "mean"):
+        if len(args) > 1 or "dim" in kwargs or "keepdim" in kwargs:
+            dim = args[1] if len(args) > 1 else kwargs.pop("dim", None)
+            keep = args[2] if len(args) > 2 else kwargs.pop("keepdim", False)
+            if isinstance(dim, int):
+                dim = [dim]
+            elif isinstance(dim, tuple):
+                dim = list(dim)
+            args = (args[0], dim, True) if keep else (args[0], dim)
+    elif name in ("cat", "stack"):
+        values = args[0] if args else kwargs.pop("tensors")
+        dim = args[1] if len(args) > 1 else kwargs.pop("dim", kwargs.pop("axis", 0))
+        args = (list(values), dim) if dim else (list(values),)
+    elif name in ("view", "reshape", "permute", "expand") and len(args) > 1:
+        shape = args[1] if isinstance(args[1], (tuple, list)) else args[1:]
+        args = (args[0], list(shape))
+
+    if name in ("add", "sub", "mul", "div"):
+        # Python arithmetic uses the Tensor overload even for wrapped scalars.
+        overload = "out" if kwargs.get("out") is not None else "Tensor"
+        if name == "div" and "rounding_mode" in kwargs:
+            overload += "_mode"
+    else:
+        overload = _select_aten_packet_overload(name, None, None, args, kwargs)
+    aten_op = getattr(getattr(torch.ops.aten, name), overload)
+    return aten_op, args, kwargs
 
 
 def dispatch_subclass_op(torch_fn, aten_op, args, kwargs=None):
@@ -354,21 +437,21 @@ def _w_to(self, *args, **kwargs):
     if handled:
         return res
     try:
-        handled, res = dispatch_torch_dispatch(aten._to_copy.default, (self,) + args, kwargs)
+        handled, res = dispatch_torch_dispatch(
+            aten._to_copy.default, (self,) + args, kwargs, allow_not_implemented=True,
+        )
         if handled:
             return res
     except NotImplementedError as exc:
         swallowed("torch/wrapper_subclass.py _w_to: fallback to aten.to.dtype_layout", exc)
-        dev, dt, _, _ = torch_mod._C._nn._parse_to(*args, **kwargs)
-        to_kw = {}
-        if dev is not None:
-            to_kw["device"] = torch_mod.device(dev)
-        if dt is not None:
-            to_kw["dtype"] = dt
-        handled, res = dispatch_torch_dispatch(aten.to.dtype_layout, (self,), to_kw)
-        if handled:
-            return res
-        raise
+    dev, dt, _, _ = torch_mod._C._nn._parse_to(*args, **kwargs)
+    to_kw = {}
+    if dev is not None:
+        to_kw["device"] = torch_mod.device(dev)
+    if dt is not None:
+        to_kw["dtype"] = dt
+    _, res = dispatch_torch_dispatch(aten.to.dtype_layout, (self,), to_kw)
+    return res
 
 
 def _w_cpu(self, memory_format=None): return self.to("cpu")
@@ -480,20 +563,17 @@ def _w_getitem(self, item):
 
 
 class _BinaryWrapperMethod:
-    """Descriptor dispatching a binary operator through ``dispatch_subclass_op``."""
+    """Share ATen overload selection with the corresponding public op."""
 
-    def __init__(self, torch_name, aten_name, aten_overload, reverse=False):
+    def __init__(self, torch_name, reverse=False):
         self._torch_name = torch_name
-        self._aten_name = aten_name
-        self._aten_overload = aten_overload
         self._reverse = reverse
 
     def __call__(self, self_obj, other):
         torch_mod = compatibility_owner(jt)
         torch_fn = getattr(torch_mod, self._torch_name)
-        aten_op = getattr(getattr(torch_mod.ops.aten, self._aten_name), self._aten_overload)
         args = (other, self_obj) if self._reverse else (self_obj, other)
-        handled, res = dispatch_subclass_op(torch_fn, aten_op, args, {})
+        handled, res = dispatch_public_op(self._torch_name, args, {}, torch_fn)
         return res if handled else NotImplemented
 
     def __get__(self, instance, owner=None):
@@ -574,15 +654,15 @@ _WRAPPER_METHODS = (
     ("is_pinned", _w_is_pinned), ("pin_memory", _w_pin_memory),
     ("select", _w_select), ("t", _w_t), ("transpose", _w_transpose),
     ("view", _w_view), ("reshape", _w_reshape), ("__getitem__", _w_getitem),
-    ("__add__", _BinaryWrapperMethod("add", "add", "Tensor", False)),
-    ("__radd__", _BinaryWrapperMethod("add", "add", "Tensor", True)),
-    ("__sub__", _BinaryWrapperMethod("sub", "sub", "Tensor", False)),
-    ("__rsub__", _BinaryWrapperMethod("sub", "sub", "Tensor", True)),
-    ("__mul__", _BinaryWrapperMethod("mul", "mul", "Tensor", False)),
-    ("__rmul__", _BinaryWrapperMethod("mul", "mul", "Tensor", True)),
-    ("__truediv__", _BinaryWrapperMethod("div", "div", "Tensor", False)),
-    ("__matmul__", _BinaryWrapperMethod("matmul", "mm", "default", False)),
-    ("__rmatmul__", _BinaryWrapperMethod("matmul", "mm", "default", True)),
+    ("__add__", _BinaryWrapperMethod("add")),
+    ("__radd__", _BinaryWrapperMethod("add", reverse=True)),
+    ("__sub__", _BinaryWrapperMethod("sub")),
+    ("__rsub__", _BinaryWrapperMethod("sub", reverse=True)),
+    ("__mul__", _BinaryWrapperMethod("mul")),
+    ("__rmul__", _BinaryWrapperMethod("mul", reverse=True)),
+    ("__truediv__", _BinaryWrapperMethod("div")),
+    ("__matmul__", _BinaryWrapperMethod("matmul")),
+    ("__rmatmul__", _BinaryWrapperMethod("matmul", reverse=True)),
     ("__deepcopy__", _w_deepcopy), ("__reduce_ex__", _w_reduce_ex),
     ("_jt_op_dispatch", _w_jt_op_dispatch),
 )
