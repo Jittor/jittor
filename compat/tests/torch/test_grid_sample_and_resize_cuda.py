@@ -26,7 +26,7 @@ def test_grid_sample_2d_cuda_cpu_parity(mode, padding_mode, align_corners):
     yg = F.grid_sample(xg, gg, mode=mode, padding_mode=padding_mode, align_corners=align_corners)
     (yg * torch.tensor(w_np, device="cuda")).sum().backward()
 
-    np.testing.assert_allclose(yg.cpu().numpy(), yc.numpy(), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(yg.detach().cpu().numpy(), yc.detach().numpy(), rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(xg.grad.cpu().numpy(), xc.grad.numpy(), rtol=1e-3, atol=1e-3)
     if mode == "bilinear":
         np.testing.assert_allclose(gg.grad.cpu().numpy(), gc.grad.numpy(), rtol=1e-3, atol=1e-3)
@@ -48,7 +48,7 @@ def test_interpolate_bilinear_cuda_cpu_parity(out_size, align_corners):
     yg = F.interpolate(xg, size=out_size, mode="bilinear", align_corners=align_corners)
     (yg * torch.tensor(w_np, device="cuda")).sum().backward()
 
-    np.testing.assert_allclose(yg.cpu().numpy(), yc.numpy(), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(yg.detach().cpu().numpy(), yc.detach().numpy(), rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(xg.grad.cpu().numpy(), xc.grad.numpy(), rtol=1e-3, atol=1e-3)
 
 
@@ -67,7 +67,7 @@ def test_affine_grid_4d_cuda_cpu_parity(align_corners):
     gg = F.affine_grid(tg, (4, 8, 11, 13), align_corners=align_corners)
     (gg * torch.tensor(w_np, device="cuda")).sum().backward()
 
-    np.testing.assert_allclose(gg.cpu().numpy(), gc.numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(gg.detach().cpu().numpy(), gc.detach().numpy(), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(tg.grad.cpu().numpy(), tc.grad.numpy(), rtol=1e-3, atol=1e-3)
 
 

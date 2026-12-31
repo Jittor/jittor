@@ -56,6 +56,19 @@ def _argmax_indices(x, dim):
     return res[0] if isinstance(res, tuple) else res
 
 
+def _indexed_window_max(windows):
+    """Choose the last NaN or the first maximum in a flattened window."""
+    axis = windows.ndim - 1
+    idx = _argmax_indices(windows, axis)
+    if _jittor_dtype_name(windows.dtype) in ("float16", "bfloat16", "float32", "float64"):
+        # argmax by itself breaks all ties at the first position, even NaNs.
+        with device_scope_like(windows, prefer_reference=True):
+            offsets = jt.index(windows.shape, axis, dtype="int32")
+            last_nan = jt.ternary(windows != windows, offsets, -1).reduce("maximum", [axis])
+            idx = jt.ternary(last_nan >= 0, last_nan, idx)
+    return windows.gather(axis, idx.unsqueeze(-1)).squeeze(-1), idx
+
+
 def _adaptive_max_pool_nd(x, output_size, spatial_rank, return_indices, api):
     ndim = len(x.shape)
     if ndim not in (spatial_rank + 1, spatial_rank + 2):
@@ -64,6 +77,8 @@ def _adaptive_max_pool_nd(x, output_size, spatial_rank, return_indices, api):
     if unbatched:
         x = x.unsqueeze(0)
     out_sizes = _normalize_adaptive_output_size(x, output_size, spatial_rank, api)
+    if x.shape[1] == 0:
+        raise RuntimeError(f"{api}(): Expected input to have non-zero size for non-batch dimensions")
     in_sizes = tuple(int(s) for s in x.shape[2:])
     if any(s <= 0 for s in in_sizes):
         raise ValueError(f"{api} requires non-empty spatial dimensions, got {tuple(x.shape)}")
@@ -147,10 +162,11 @@ def _adaptive_max_pool_nd(x, output_size, spatial_rank, return_indices, api):
     for k in max_ks:
         win_vol *= k
     flat_win = windowed.reshape([N, C] + list(out_sizes) + [win_vol])
-    local_idx = _argmax_indices(flat_win, -1)
-    y = flat_win.gather(-1, local_idx.unsqueeze(-1)).squeeze(-1)
     if not return_indices:
+        local_idx = _argmax_indices(flat_win, -1)
+        y = flat_win.gather(-1, local_idx.unsqueeze(-1)).squeeze(-1)
         return y.squeeze(0) if unbatched else y
+    y, local_idx = _indexed_window_max(flat_win)
     # Decode local_idx into per-axis offsets and map to flat spatial index.
     rem = local_idx.int64()
     coords = []
@@ -177,6 +193,8 @@ def _adaptive_avg_pool3d_general(x, output_size):
         x = x.unsqueeze(0)
     od, oh, ow = _normalize_adaptive_output_size(x, output_size, 3, "adaptive_avg_pool3d")
     N, C, D, H, W = x.shape
+    if C == 0:
+        raise RuntimeError("adaptive_avg_pool3d(): Expected input to have non-zero size for non-batch dimensions")
     if D <= 0 or H <= 0 or W <= 0:
         raise ValueError(f"adaptive_avg_pool3d requires non-empty spatial dimensions, got {tuple(x.shape)}")
     if od == 1 and oh == 1 and ow == 1:

@@ -103,7 +103,7 @@ class TestInterpolatePlacement(Base):
                 source, size=(512, 512), mode="bilinear", align_corners=False
             )
             prediction = resized.argmax(1)
-            np.testing.assert_array_equal(prediction.numpy(), np.full((1, 512, 512), 149))
+            np.testing.assert_array_equal(prediction.detach().cpu().numpy(), np.full((1, 512, 512), 149))
             self.assertEqual(resized.device.type, "cpu")
             self.assertEqual(prediction.device.type, "cpu")
             self.assertLessEqual(torch.cuda.max_memory_allocated(), before)
@@ -116,28 +116,28 @@ class TestInterpolateNearest(Base):
     def test_nearest_scale2_upsample(self):
         x = np.random.RandomState(40).randn(1, 2, 3, 3).astype("float32")
         def body(dev):
-            g = F.interpolate(torch.tensor(x), scale_factor=2, mode="nearest").numpy()
+            g = F.interpolate(torch.tensor(x), scale_factor=2, mode="nearest").detach().cpu().numpy()
             self.ac(g, nearest_ref(x, 6, 6), atol=1e-5, msg=f"nearest x2 {dev}")
         both_devices(body)
 
     def test_nearest_size_upsample_noninteger(self):
         x = np.arange(16).reshape(1, 1, 4, 4).astype("float32")
         def body(dev):
-            g = F.interpolate(torch.tensor(x), size=(6, 6), mode="nearest").numpy()
+            g = F.interpolate(torch.tensor(x), size=(6, 6), mode="nearest").detach().cpu().numpy()
             self.ac(g, nearest_ref(x, 6, 6), atol=1e-5, msg=f"nearest 4->6 {dev}")
         both_devices(body)
 
     def test_nearest_size_downsample(self):
         x = np.arange(16).reshape(1, 1, 4, 4).astype("float32")
         def body(dev):
-            g = F.interpolate(torch.tensor(x), size=(3, 3), mode="nearest").numpy()
+            g = F.interpolate(torch.tensor(x), size=(3, 3), mode="nearest").detach().cpu().numpy()
             self.ac(g, nearest_ref(x, 3, 3), atol=1e-5, msg=f"nearest 4->3 {dev}")
         both_devices(body)
 
     def test_nearest_rectangular(self):
         x = np.random.RandomState(43).randn(2, 3, 4, 6).astype("float32")
         def body(dev):
-            g = F.interpolate(torch.tensor(x), size=(8, 3), mode="nearest").numpy()
+            g = F.interpolate(torch.tensor(x), size=(8, 3), mode="nearest").detach().cpu().numpy()
             self.ac(g, nearest_ref(x, 8, 3), atol=1e-5, msg=f"nearest rect {dev}")
         both_devices(body)
 
@@ -150,7 +150,7 @@ class TestInterpolateBilinear(Base):
         x = np.random.RandomState(41).randn(1, 2, 4, 4).astype("float32")
         def body(dev):
             g = F.interpolate(torch.tensor(x), size=(8, 8), mode="bilinear",
-                              align_corners=True).numpy()
+                              align_corners=True).detach().cpu().numpy()
             self.ac(g, bilinear_ref(x, 8, 8, True), atol=1e-3,
                     msg=f"bilinear AC=True {dev}")
         both_devices(body)
@@ -159,7 +159,7 @@ class TestInterpolateBilinear(Base):
         x = np.random.RandomState(42).randn(1, 2, 4, 4).astype("float32")
         def body(dev):
             g = F.interpolate(torch.tensor(x), size=(8, 8), mode="bilinear",
-                              align_corners=False).numpy()
+                              align_corners=False).detach().cpu().numpy()
             self.ac(g, bilinear_ref(x, 8, 8, False), atol=1e-3,
                     msg=f"bilinear AC=False {dev}")
         both_devices(body)
@@ -168,7 +168,7 @@ class TestInterpolateBilinear(Base):
         x = np.random.RandomState(44).randn(1, 3, 5, 5).astype("float32")
         def body(dev):
             g = F.interpolate(torch.tensor(x), scale_factor=2, mode="bilinear",
-                              align_corners=False).numpy()
+                              align_corners=False).detach().cpu().numpy()
             self.ac(g, bilinear_ref(x, 10, 10, False), atol=1e-3,
                     msg=f"bilinear scale2 {dev}")
         both_devices(body)
@@ -177,7 +177,7 @@ class TestInterpolateBilinear(Base):
         x = np.random.RandomState(45).randn(1, 2, 4, 6).astype("float32")
         def body(dev):
             g = F.interpolate(torch.tensor(x), size=(7, 9), mode="bilinear",
-                              align_corners=True).numpy()
+                              align_corners=True).detach().cpu().numpy()
             self.ac(g, bilinear_ref(x, 7, 9, True), atol=1e-3,
                     msg=f"bilinear rect AC=True {dev}")
         both_devices(body)
@@ -193,7 +193,7 @@ class TestInterpolateBicubic(Base):
         x = np.full((1, 2, 4, 4), 3.5, dtype="float32")
         def body(dev):
             g = F.interpolate(torch.tensor(x), size=(7, 7), mode="bicubic",
-                              align_corners=False).numpy()
+                              align_corners=False).detach().cpu().numpy()
             self.ac(g, np.full((1, 2, 7, 7), 3.5), atol=1e-3,
                     msg=f"bicubic const {dev}")
         both_devices(body)
@@ -226,7 +226,7 @@ class TestUpsampleModules(Base):
     def test_upsample_nearest_scale2(self):
         x = np.random.RandomState(47).randn(1, 2, 3, 4).astype("float32")
         def body(dev):
-            g = nn.Upsample(scale_factor=2, mode="nearest")(torch.tensor(x)).numpy()
+            g = nn.Upsample(scale_factor=2, mode="nearest")(torch.tensor(x)).detach().cpu().numpy()
             self.ac(g, nearest_ref(x, 6, 8), atol=1e-5, msg=f"Upsample nearest {dev}")
         both_devices(body)
 
@@ -234,7 +234,7 @@ class TestUpsampleModules(Base):
         x = np.random.RandomState(48).randn(1, 2, 4, 4).astype("float32")
         def body(dev):
             g = nn.Upsample(scale_factor=2, mode="bilinear",
-                            align_corners=True)(torch.tensor(x)).numpy()
+                            align_corners=True)(torch.tensor(x)).detach().cpu().numpy()
             self.ac(g, bilinear_ref(x, 8, 8, True), atol=1e-3,
                     msg=f"Upsample bilinear AC=True {dev}")
         both_devices(body)
@@ -242,7 +242,7 @@ class TestUpsampleModules(Base):
     def test_upsampling_nearest2d(self):
         x = np.random.RandomState(49).randn(1, 3, 4, 5).astype("float32")
         def body(dev):
-            g = nn.UpsamplingNearest2d(scale_factor=2)(torch.tensor(x)).numpy()
+            g = nn.UpsamplingNearest2d(scale_factor=2)(torch.tensor(x)).detach().cpu().numpy()
             self.ac(g, nearest_ref(x, 8, 10), atol=1e-5,
                     msg=f"UpsamplingNearest2d {dev}")
         both_devices(body)
@@ -250,7 +250,7 @@ class TestUpsampleModules(Base):
     def test_upsampling_bilinear2d(self):
         x = np.random.RandomState(50).randn(1, 2, 4, 4).astype("float32")
         def body(dev):
-            g = nn.UpsamplingBilinear2d(scale_factor=2)(torch.tensor(x)).numpy()
+            g = nn.UpsamplingBilinear2d(scale_factor=2)(torch.tensor(x)).detach().cpu().numpy()
             # UpsamplingBilinear2d implies align_corners=True in torch.
             self.ac(g, bilinear_ref(x, 8, 8, True), atol=1e-3,
                     msg=f"UpsamplingBilinear2d {dev}")

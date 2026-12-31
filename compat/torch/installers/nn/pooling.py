@@ -31,6 +31,8 @@ def _try_direct_max_pool2d(x4, ks, steps, pd, ceil, indices):
     if k0 <= 0 or k1 <= 0 or s0 <= 0 or s1 <= 0 or p0 < 0 or p1 < 0 or p0 * 2 > k0 or p1 * 2 > k1:
         return None
     _, c, H, W = x4.shape
+    if c == 0:
+        raise RuntimeError(f"max_pool2d: Expected non-zero channel dimension, got {list(x4.shape)}")
     if not indices and (not x4._storage_is_contiguous() or c == 1 or (H == 1 and W == 1)):
         return None
     if H + 2 * p0 < k0 or W + 2 * p1 < k1:

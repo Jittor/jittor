@@ -80,4 +80,4 @@ def test_module_assign_restores_saved_values_after_meta_offload():
         assert not module.weight.is_meta and not module.scale.is_meta
         assert module.weight.requires_grad
         for key, value in module.state_dict().items():
-            np.testing.assert_array_equal(value.numpy(), saved[key].numpy())
+            np.testing.assert_array_equal(value.detach().numpy(), saved[key].detach().numpy())

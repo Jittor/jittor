@@ -86,11 +86,16 @@ def test_integer_scale_functional_and_upsample_module(dtype, factor):
 @pytest.mark.parametrize("factor", [1.6, .5, (2, 1.5)])
 def test_fractional_explicit_scale_is_not_silently_replaced_by_output_ratio(factor):
     with jt.flag_scope(use_cuda=0, use_acl=0):
-        x = torch.ones((1, 1, 3, 4), device="cpu")
-        with pytest.raises(NotImplementedError, match="integer scale_factor only"):
-            torch.nn.functional.interpolate(x, scale_factor=factor, mode="nearest-exact")
-        with pytest.raises(NotImplementedError, match="integer scale_factor only"):
-            torch.nn.Upsample(scale_factor=factor, mode="nearest-exact")(x)
+        values = np.arange(12, dtype=np.float32).reshape(1, 1, 3, 4)
+        x = torch.tensor(values, device="cpu")
+        fy, fx = factor if isinstance(factor, tuple) else (factor, factor)
+        rows = ((np.arange(int(3 * fy)) + .5) / fy).astype(int)
+        cols = ((np.arange(int(4 * fx)) + .5) / fx).astype(int)
+        expected = values[:, :, rows[:, None], cols]
+        functional = torch.nn.functional.interpolate(x, scale_factor=factor, mode="nearest-exact")
+        module = torch.nn.Upsample(scale_factor=factor, mode="nearest-exact")(x)
+        for y in (functional, module):
+            np.testing.assert_array_equal(y.numpy(), expected)
 
 
 @pytest.mark.parametrize("dtype", ["float16", "float32"])

@@ -38,7 +38,7 @@ _DEVICES = [("cpu", 0)] + ([("cuda", 1)] if _test_capability.any_accelerator_ena
 def both_devices(fn):
     """Run ``fn(device_name)`` once per available device under the right flag scope."""
     for name, use_cuda in _DEVICES:
-        with jt.flag_scope(use_cuda=use_cuda):
+        with jt.flag_scope(use_cuda=use_cuda), torch.device(name):
             fn(name)
 
 
@@ -263,7 +263,7 @@ class TestConv2dFunctional(Base):
         for stride, pad in [(1, 0), (2, 1), (1, 2), (3, 1)]:
             def body(dev, stride=stride, pad=pad):
                 g = F.conv2d(torch.tensor(x), torch.tensor(w), torch.tensor(b),
-                             stride=stride, padding=pad).numpy()
+                             stride=stride, padding=pad).detach().cpu().numpy()
                 self.ac(g, conv2d_ref(x, w, b, stride, pad),
                         msg=f"conv2d s{stride}p{pad} {dev}")
             both_devices(body)
@@ -272,7 +272,7 @@ class TestConv2dFunctional(Base):
         x, w = self.x, self.w
         def body(dev):
             g = F.conv2d(torch.tensor(x), torch.tensor(w), None,
-                         stride=1, padding=2, dilation=2).numpy()
+                         stride=1, padding=2, dilation=2).detach().cpu().numpy()
             self.ac(g, conv2d_ref(x, w, None, 1, 2, 2), msg=f"conv2d dil2 {dev}")
         both_devices(body)
 
@@ -281,7 +281,7 @@ class TestConv2dFunctional(Base):
         x = rs.randn(2, 4, 6, 6).astype("float32")   # groups=2 -> Cin_g=2
         w = rs.randn(6, 2, 3, 3).astype("float32")   # Cout=6
         def body(dev):
-            g = F.conv2d(torch.tensor(x), torch.tensor(w), None, groups=2).numpy()
+            g = F.conv2d(torch.tensor(x), torch.tensor(w), None, groups=2).detach().cpu().numpy()
             self.ac(g, conv2d_ref(x, w, None, 1, 0, 1, 2), msg=f"conv2d groups2 {dev}")
         both_devices(body)
 
@@ -290,7 +290,7 @@ class TestConv2dFunctional(Base):
         x = rs.randn(2, 4, 6, 6).astype("float32")
         w = rs.randn(4, 1, 3, 3).astype("float32")   # groups=Cin=Cout=4
         def body(dev):
-            g = F.conv2d(torch.tensor(x), torch.tensor(w), None, padding=1, groups=4).numpy()
+            g = F.conv2d(torch.tensor(x), torch.tensor(w), None, padding=1, groups=4).detach().cpu().numpy()
             self.ac(g, conv2d_ref(x, w, None, 1, 1, 1, 4), msg=f"conv2d depthwise {dev}")
         both_devices(body)
 
@@ -308,7 +308,7 @@ class TestConvTranspose2dFunctional(Base):
     def test_conv_transpose2d_basic(self):
         x, w, b = self.x, self.w, self.b
         def body(dev):
-            g = F.conv_transpose2d(torch.tensor(x), torch.tensor(w), torch.tensor(b)).numpy()
+            g = F.conv_transpose2d(torch.tensor(x), torch.tensor(w), torch.tensor(b)).detach().cpu().numpy()
             self.ac(g, conv_transpose2d_ref(x, w, b), msg=f"convT basic {dev}")
         both_devices(body)
 
@@ -316,7 +316,7 @@ class TestConvTranspose2dFunctional(Base):
         x, w, b = self.x, self.w, self.b
         def body(dev):
             g = F.conv_transpose2d(torch.tensor(x), torch.tensor(w), torch.tensor(b),
-                                   stride=2, padding=1, output_padding=1).numpy()
+                                   stride=2, padding=1, output_padding=1).detach().cpu().numpy()
             self.ac(g, conv_transpose2d_ref(x, w, b, 2, 1, 1),
                     msg=f"convT s2p1op1 {dev}")
         both_devices(body)
@@ -333,7 +333,7 @@ class TestPoolFunctional(Base):
         x = self.x
         for k, s, p in [(2, None, 0), (3, 2, 1), (2, 2, 0)]:
             def body(dev, k=k, s=s, p=p):
-                g = F.max_pool2d(torch.tensor(x), k, stride=s, padding=p).numpy()
+                g = F.max_pool2d(torch.tensor(x), k, stride=s, padding=p).detach().cpu().numpy()
                 self.ac(g, pool2d_ref(x, k, s, p, mode="max"),
                         msg=f"maxpool k{k}s{s}p{p} {dev}")
             both_devices(body)
@@ -345,11 +345,11 @@ class TestPoolFunctional(Base):
         def body(dev):
             x = torch.tensor(self.x)
             module = torch.nn.MaxPool2d([2, 3], stride=[2, 1], padding=[0, 1])
-            self.ac(module(x).numpy(), expected, msg=f"MaxPool2d list module {dev}")
+            self.ac(module(x).detach().cpu().numpy(), expected, msg=f"MaxPool2d list module {dev}")
             result = torch.nn.functional.max_pool2d(x, [2, 3], stride=[2, 1], padding=[0, 1])
-            self.ac(result.numpy(), expected, msg=f"MaxPool2d list functional {dev}")
+            self.ac(result.detach().cpu().numpy(), expected, msg=f"MaxPool2d list functional {dev}")
             default_stride = torch.nn.MaxPool2d([2, 3])
-            self.ac(default_stride(x).numpy(), pool2d_ref(self.x, [2, 3], mode="max"),
+            self.ac(default_stride(x).detach().cpu().numpy(), pool2d_ref(self.x, [2, 3], mode="max"),
                     msg=f"MaxPool2d list default stride {dev}")
 
         both_devices(body)
@@ -379,14 +379,14 @@ class TestPoolFunctional(Base):
         self.assertFalse(x._storage_is_contiguous())
         output = torch.nn.functional.max_pool2d(x, kernel, stride, padding)
         gradient, = torch.autograd.grad((output * torch.tensor(seed)).sum(), (source,))
-        self.ac(output.numpy(), expected, msg="CPU channels-last max pooling output")
-        self.ac(gradient.numpy().transpose(0, 3, 1, 2), expected_grad,
+        self.ac(output.detach().cpu().numpy(), expected, msg="CPU channels-last max pooling output")
+        self.ac(gradient.detach().cpu().numpy().transpose(0, 3, 1, 2), expected_grad,
                 msg="CPU channels-last max pooling gradient")
 
     def test_max_pool2d_ceil_mode(self):
         x = self.x
         def body(dev):
-            g = F.max_pool2d(torch.tensor(x), 3, stride=2, ceil_mode=True).numpy()
+            g = F.max_pool2d(torch.tensor(x), 3, stride=2, ceil_mode=True).detach().cpu().numpy()
             self.ac(g, pool2d_ref(x, 3, 2, 0, ceil_mode=True, mode="max"),
                     msg=f"maxpool ceil {dev}")
         both_devices(body)
@@ -395,7 +395,7 @@ class TestPoolFunctional(Base):
         x = self.x
         for k, s, p in [(2, None, 0), (2, 2, 0), (4, 4, 0)]:
             def body(dev, k=k, s=s, p=p):
-                g = F.avg_pool2d(torch.tensor(x), k, stride=s, padding=p).numpy()
+                g = F.avg_pool2d(torch.tensor(x), k, stride=s, padding=p).detach().cpu().numpy()
                 self.ac(g, pool2d_ref(x, k, s, p, mode="avg"),
                         msg=f"avgpool k{k}s{s}p{p} {dev}")
             both_devices(body)
@@ -404,7 +404,7 @@ class TestPoolFunctional(Base):
         # default count_include_pad=True: padded zeros are counted in the divisor.
         x = self.x
         def body(dev):
-            g = F.avg_pool2d(torch.tensor(x), 3, stride=2, padding=1).numpy()
+            g = F.avg_pool2d(torch.tensor(x), 3, stride=2, padding=1).detach().cpu().numpy()
             self.ac(g, pool2d_ref(x, 3, 2, 1, mode="avg", count_include_pad=True),
                     msg=f"avgpool incl {dev}")
         both_devices(body)
@@ -412,7 +412,7 @@ class TestPoolFunctional(Base):
     def test_avg_pool2d_ceil_mode(self):
         x = self.x
         def body(dev):
-            g = F.avg_pool2d(torch.tensor(x), 3, stride=2, ceil_mode=True).numpy()
+            g = F.avg_pool2d(torch.tensor(x), 3, stride=2, ceil_mode=True).detach().cpu().numpy()
             self.ac(g, pool2d_ref(x, 3, 2, 0, ceil_mode=True, mode="avg"),
                     msg=f"avgpool ceil {dev}")
         both_devices(body)
@@ -421,7 +421,7 @@ class TestPoolFunctional(Base):
         x = self.x
         def body(dev):
             g = F.avg_pool2d(torch.tensor(x), 3, stride=2, padding=1,
-                             count_include_pad=False).numpy()
+                             count_include_pad=False).detach().cpu().numpy()
             self.ac(g, pool2d_ref(x, 3, 2, 1, mode="avg", count_include_pad=False),
                     msg=f"avgpool excl {dev}")
         both_devices(body)
@@ -440,7 +440,7 @@ class TestAdaptivePool(Base):
         x = self.x
         for out in [1, 2, 4, 8]:
             def body(dev, out=out):
-                g = F.adaptive_avg_pool2d(torch.tensor(x), out).numpy()
+                g = F.adaptive_avg_pool2d(torch.tensor(x), out).detach().cpu().numpy()
                 self.ac(g, adaptive_avg_ref(x, out), msg=f"adaptive_avg out{out} {dev}")
             both_devices(body)
 
@@ -448,7 +448,7 @@ class TestAdaptivePool(Base):
         x = self.x
         for out in [1, 2, 4]:
             def body(dev, out=out):
-                g = nn.AdaptiveMaxPool2d(out)(torch.tensor(x)).numpy()
+                g = nn.AdaptiveMaxPool2d(out)(torch.tensor(x)).detach().cpu().numpy()
                 self.ac(g, adaptive_max_ref(x, out), msg=f"adaptive_max out{out} {dev}")
             both_devices(body)
 
@@ -456,14 +456,14 @@ class TestAdaptivePool(Base):
         # non-square but each dim still divides evenly (H=8->4, W=8->2).
         x = self.x
         def body(dev):
-            g = F.adaptive_avg_pool2d(torch.tensor(x), (4, 2)).numpy()
+            g = F.adaptive_avg_pool2d(torch.tensor(x), (4, 2)).detach().cpu().numpy()
             self.ac(g, adaptive_avg_ref(x, (4, 2)), msg=f"adaptive_avg (4,2) {dev}")
         both_devices(body)
 
     def test_adaptive_avg_pool2d_nondivisor(self):
         x = self.x
         def body(dev):
-            g = F.adaptive_avg_pool2d(torch.tensor(x), 3).numpy()
+            g = F.adaptive_avg_pool2d(torch.tensor(x), 3).detach().cpu().numpy()
             self.ac(g, adaptive_avg_ref(x, 3), msg=f"adaptive_avg out3 {dev}")
         both_devices(body)
 
@@ -487,7 +487,7 @@ class TestModuleForward(Base):
             self.assertIs(layer.bias, bias)
             bound = 1 / math.sqrt(12)
             for param in (weight, bias):
-                values = param.numpy()
+                values = param.detach().cpu().numpy()
                 self.assertTrue(np.any(values != 0), msg=dev)
                 self.assertLessEqual(np.abs(values).max(), bound)
             self.assertEqual(tuple(layer(torch.ones(1, 4, 4)).shape), (1, 8, 8))
@@ -510,7 +510,7 @@ class TestModuleForward(Base):
                                        padding=[1, 2], dilation=[1, 2], groups=2)
                     layer.weight.assign(jt.array(w))
                     layer.bias.assign(jt.array(b))
-                    got = layer(torch.tensor(x)).numpy()
+                    got = layer(torch.tensor(x)).detach().cpu().numpy()
                     self.assertEqual(got.shape, expected.shape)
                     self.ac(got, expected, msg=f"Conv2d list geometry {dev}")
 
@@ -534,7 +534,7 @@ class TestModuleForward(Base):
             m = nn.Conv2d(3, 5, 3, stride=2, padding=1)
             m.weight = jt.array(w)
             m.bias = jt.array(b)
-            g = m(torch.tensor(x)).numpy()
+            g = m(torch.tensor(x)).detach().cpu().numpy()
             self.ac(g, conv2d_ref(x, w, b, 2, 1), msg=f"Conv2d module {dev}")
         both_devices(body)
 
@@ -546,21 +546,21 @@ class TestModuleForward(Base):
             m = nn.Conv2d(2, 3, 3, bias=False)
             m.weight = jt.array(w)
             self.assertIsNone(m.bias, "bias=False should give bias is None")
-            g = m(torch.tensor(x)).numpy()
+            g = m(torch.tensor(x)).detach().cpu().numpy()
             self.ac(g, conv2d_ref(x, w, None), msg=f"Conv2d nobias {dev}")
         both_devices(body)
 
     def test_maxpool2d_module(self):
         x = np.random.RandomState(22).randn(2, 3, 8, 8).astype("float32")
         def body(dev):
-            g = nn.MaxPool2d(2)(torch.tensor(x)).numpy()
+            g = nn.MaxPool2d(2)(torch.tensor(x)).detach().cpu().numpy()
             self.ac(g, pool2d_ref(x, 2, mode="max"), msg=f"MaxPool2d module {dev}")
         both_devices(body)
 
     def test_avgpool2d_module(self):
         x = np.random.RandomState(23).randn(2, 3, 8, 8).astype("float32")
         def body(dev):
-            g = nn.AvgPool2d(2)(torch.tensor(x)).numpy()
+            g = nn.AvgPool2d(2)(torch.tensor(x)).detach().cpu().numpy()
             self.ac(g, pool2d_ref(x, 2, mode="avg"), msg=f"AvgPool2d module {dev}")
         both_devices(body)
 
@@ -581,7 +581,7 @@ class TestModuleForward(Base):
             native.weight, native.bias = m.weight, m.bias
             self.assertEqual(m.padding_mode, "zeros")
             self.assertEqual(tuple(m.padding), (1, 1, 1))
-            self.ac(m(torch.tensor(x)).numpy(), native(torch.tensor(x)).numpy(),
+            self.ac(m(torch.tensor(x)).detach().cpu().numpy(), native(torch.tensor(x)).detach().cpu().numpy(),
                     msg=f"Conv3d padding_mode='zeros' {dev}")
         both_devices(body)
         # torch defines `padding_mode` as "pad the input, then convolve with no
@@ -590,7 +590,7 @@ class TestModuleForward(Base):
         self.assertEqual(m.padding_mode, "reflect")
         padded = F.pad(torch.tensor(x), (1, 1, 1, 1, 1, 1), mode="reflect")
         expected = F.conv3d(padded, m.weight, m.bias, m.stride, 0, m.dilation, m.groups)
-        self.ac(m(torch.tensor(x)).numpy(), expected.numpy(),
+        self.ac(m(torch.tensor(x)).detach().cpu().numpy(), expected.detach().cpu().numpy(),
                 msg="Conv3d padding_mode='reflect'")
         # torch raises ValueError for an unknown mode.
         with self.assertRaises(ValueError):
@@ -628,17 +628,17 @@ class TestModuleForward(Base):
                     expected = conv(explicit, m.weight, m.bias, 1, 0, dilation)
                     got = m(x)
                     self.assertEqual(got.device.type, dev, label)
-                    self.ac(got.numpy(), expected.numpy(), msg=label)
+                    self.ac(got.detach().cpu().numpy(), expected.detach().cpu().numpy(), msg=label)
                     if mode == "zeros":
                         self.ac(conv(x, m.weight, m.bias, padding=padding,
-                                     dilation=dilation).numpy(),
-                                expected.numpy(), msg="functional " + label)
+                                     dilation=dilation).detach().cpu().numpy(),
+                                expected.detach().cpu().numpy(), msg="functional " + label)
             # numpy reference for one asymmetric case, independent of F.pad.
             w = rs.randn(4, 3, 4, 4).astype("float32")
             xn = rs.randn(1, 3, 7, 8).astype("float32")
             padded = np.pad(xn, ((0, 0), (0, 0), (1, 2), (1, 2)))
             self.ac(torch.nn.functional.conv2d(torch.tensor(xn, device=dev), torch.tensor(w, device=dev),
-                                               padding="same").numpy(),
+                                               padding="same").detach().cpu().numpy(),
                     conv2d_ref(padded, w), msg=f"F.conv2d same even kernel {dev}")
             with self.assertRaises(ValueError):
                 torch.nn.ConvTranspose2d(3, 4, 3, padding_mode="reflect")
@@ -666,7 +666,7 @@ class TestNormModules(Base):
             m.bias = jt.array(b)
             m.eval()
             self.assertFalse(m.is_train, "eval() must set is_train False")
-            g = m(torch.tensor(x)).numpy()
+            g = m(torch.tensor(x)).detach().cpu().numpy()
             self.ac(g, batchnorm_eval_ref(x, rm, rv, w, b, 1e-5),
                     atol=1e-4, msg=f"BatchNorm2d eval {dev}")
         both_devices(body)
@@ -685,7 +685,7 @@ class TestNormModules(Base):
             m.weight = jt.array(np.ones(4, "float32"))
             m.bias = jt.array(np.zeros(4, "float32"))
             m.eval()
-            g = m(torch.tensor(x)).numpy()
+            g = m(torch.tensor(x)).detach().cpu().numpy()
             # running_mean=0, running_var=1, eps=0 -> identity in eval mode
             self.ac(g, x, atol=1e-4, msg=f"BN eval identity {dev}")
         both_devices(body)
@@ -699,7 +699,7 @@ class TestNormModules(Base):
             m = nn.GroupNorm(3, 6, eps=1e-5)
             m.weight = jt.array(w)
             m.bias = jt.array(b)
-            g = m(torch.tensor(x)).numpy()
+            g = m(torch.tensor(x)).detach().cpu().numpy()
             self.ac(g, groupnorm_ref(x, 3, w, b, 1e-5), atol=1e-3,
                     msg=f"GroupNorm {dev}")
         both_devices(body)
@@ -712,7 +712,7 @@ class TestNormModules(Base):
         def body(dev):
             m = nn.GroupNorm(1, 4, eps=1e-5)
             m.weight = jt.array(w); m.bias = jt.array(b)
-            g = m(torch.tensor(x)).numpy()
+            g = m(torch.tensor(x)).detach().cpu().numpy()
             self.ac(g, groupnorm_ref(x, 1, w, b, 1e-5), atol=1e-3,
                     msg=f"GroupNorm G=1 {dev}")
         both_devices(body)
@@ -730,7 +730,7 @@ class TestNormModules(Base):
                                  "jittor InstanceNorm2d defaults affine=True")
             m.weight = jt.array(w)
             m.bias = jt.array(b)
-            g = m(torch.tensor(x)).numpy()
+            g = m(torch.tensor(x)).detach().cpu().numpy()
             self.ac(g, instancenorm_ref(x, w, b, 1e-5), atol=1e-3,
                     msg=f"InstanceNorm2d {dev}")
         both_devices(body)
@@ -744,12 +744,12 @@ class TestInterpolate(Base):
         def body(dev):
             x = torch.tensor([[[0., 2., 4., 6.]]])
             interpolate = torch.nn.functional.interpolate
-            g = interpolate(x, scale_factor=1.6, mode="linear").numpy()
+            g = interpolate(x, scale_factor=1.6, mode="linear").detach().cpu().numpy()
             self.ac(g, [[[0., .875, 2.125, 3.375, 4.625, 5.875]]], msg=dev)
             g = interpolate(x, scale_factor=1.6, mode="linear",
-                            recompute_scale_factor=True).numpy()
+                            recompute_scale_factor=True).detach().cpu().numpy()
             self.ac(g, [[[0., 1., 7 / 3, 11 / 3, 5., 6.]]], msg=dev)
-            g = interpolate(x, size=7, mode="linear", align_corners=True).numpy()
+            g = interpolate(x, size=7, mode="linear", align_corners=True).detach().cpu().numpy()
             self.ac(g, np.arange(7).reshape(1, 1, 7), msg=dev)
 
         both_devices(body)
@@ -770,7 +770,7 @@ class TestInterpolate(Base):
     def test_interpolate_nearest_upsample(self):
         x = np.random.RandomState(40).randn(1, 2, 3, 3).astype("float32")
         def body(dev):
-            g = F.interpolate(torch.tensor(x), scale_factor=2, mode="nearest").numpy()
+            g = F.interpolate(torch.tensor(x), scale_factor=2, mode="nearest").detach().cpu().numpy()
             self.ac(g, nearest_ref(x, 2), atol=1e-5, msg=f"interp nearest x2 {dev}")
         both_devices(body)
 
@@ -778,7 +778,7 @@ class TestInterpolate(Base):
         x = np.random.RandomState(41).randn(1, 2, 4, 4).astype("float32")
         def body(dev):
             g = F.interpolate(torch.tensor(x), size=(8, 8), mode="bilinear",
-                              align_corners=True).numpy()
+                              align_corners=True).detach().cpu().numpy()
             self.ac(g, bilinear_ref(x, 8, 8, True), atol=1e-3,
                     msg=f"interp bilinear AC=True {dev}")
         both_devices(body)
@@ -787,7 +787,7 @@ class TestInterpolate(Base):
         x = np.random.RandomState(42).randn(1, 2, 4, 4).astype("float32")
         def body(dev):
             g = F.interpolate(torch.tensor(x), size=(8, 8), mode="bilinear",
-                              align_corners=False).numpy()
+                              align_corners=False).detach().cpu().numpy()
             self.ac(g, bilinear_ref(x, 8, 8, False), atol=1e-3,
                     msg=f"interp bilinear AC=False {dev}")
         both_devices(body)
@@ -803,7 +803,7 @@ class TestPad(Base):
     def test_pad_constant(self):
         x = self.x; pad = (1, 2, 3, 1)
         def body(dev):
-            g = F.pad(torch.tensor(x), pad, mode="constant", value=7.0).numpy()
+            g = F.pad(torch.tensor(x), pad, mode="constant", value=7.0).detach().cpu().numpy()
             self.ac(g, pad_ref(x, pad, "constant", 7.0), atol=1e-5,
                     msg=f"pad constant {dev}")
         both_devices(body)
@@ -811,7 +811,7 @@ class TestPad(Base):
     def test_pad_default_is_zero_constant(self):
         x = self.x; pad = (1, 2, 3, 1)
         def body(dev):
-            g = F.pad(torch.tensor(x), pad).numpy()
+            g = F.pad(torch.tensor(x), pad).detach().cpu().numpy()
             self.ac(g, pad_ref(x, pad, "constant", 0.0), atol=1e-5,
                     msg=f"pad default {dev}")
         both_devices(body)
@@ -819,7 +819,7 @@ class TestPad(Base):
     def test_pad_replicate(self):
         x = self.x; pad = (1, 2, 3, 1)
         def body(dev):
-            g = F.pad(torch.tensor(x), pad, mode="replicate").numpy()
+            g = F.pad(torch.tensor(x), pad, mode="replicate").detach().cpu().numpy()
             self.ac(g, pad_ref(x, pad, "replicate"), atol=1e-5,
                     msg=f"pad replicate {dev}")
         both_devices(body)
@@ -827,7 +827,7 @@ class TestPad(Base):
     def test_pad_reflect(self):
         x = self.x; pad = (1, 1, 1, 1)   # reflect needs pad < dim
         def body(dev):
-            g = F.pad(torch.tensor(x), pad, mode="reflect").numpy()
+            g = F.pad(torch.tensor(x), pad, mode="reflect").detach().cpu().numpy()
             self.ac(g, pad_ref(x, pad, "reflect"), atol=1e-5,
                     msg=f"pad reflect {dev}")
         both_devices(body)
@@ -835,7 +835,7 @@ class TestPad(Base):
     def test_pad_circular(self):
         x = self.x; pad = (1, 1, 1, 1)
         def body(dev):
-            g = F.pad(torch.tensor(x), pad, mode="circular").numpy()
+            g = F.pad(torch.tensor(x), pad, mode="circular").detach().cpu().numpy()
             self.ac(g, pad_ref(x, pad, "circular"), atol=1e-5,
                     msg=f"pad circular {dev}")
         both_devices(body)

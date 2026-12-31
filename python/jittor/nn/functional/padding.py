@@ -92,6 +92,10 @@ def pad(x, padding=None, mode="constant", value=0, pad=None):
             f"got padding={padding} for input shape {list(x.shape)}"
         )
 
+    if mode in ("reflect", "replicate") and x_ndim in (plen // 2 + 1, plen // 2 + 2):
+        if x.shape[-(plen // 2 + 1)] == 0:
+            raise RuntimeError(f"Expected non-zero channel dimension for {mode} padding, got {list(x.shape)}")
+
     # Fast exact-int normalization for common 2/4/6-element pad tuples/lists.
     if plen == 2 and type(padding[0]) is int and type(padding[1]) is int:
         pl, pr = padding[0], padding[1]

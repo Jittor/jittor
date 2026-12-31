@@ -130,11 +130,11 @@ class TestAvgPoolCountIncludePad(Base):
         x = self.x
 
         def body(dev):
-            d = F.avg_pool2d(torch.tensor(x), 3, stride=2, padding=1).numpy()
+            d = F.avg_pool2d(torch.tensor(x), 3, stride=2, padding=1).detach().cpu().numpy()
             self.ac(d, avg_pool2d_ref(x, 3, 2, 1, count_include_pad=True),
                     msg=f"avgpool default(incl) {dev}")
             e = F.avg_pool2d(torch.tensor(x), 3, stride=2, padding=1,
-                             count_include_pad=True).numpy()
+                             count_include_pad=True).detach().cpu().numpy()
             self.ac(e, d, msg=f"avgpool explicit incl==default {dev}")
         both_devices(body)
 
@@ -144,7 +144,7 @@ class TestAvgPoolCountIncludePad(Base):
 
         def body(dev):
             g = F.avg_pool2d(torch.tensor(x), 3, stride=2, padding=1,
-                             count_include_pad=False).numpy()
+                             count_include_pad=False).detach().cpu().numpy()
             self.ac(g, avg_pool2d_ref(x, 3, 2, 1, count_include_pad=False),
                     msg=f"avgpool excl {dev}")
         both_devices(body)
@@ -156,9 +156,9 @@ class TestAvgPoolCountIncludePad(Base):
 
         def body(dev):
             incl = F.avg_pool2d(torch.tensor(x), 3, stride=2, padding=1,
-                                count_include_pad=True).numpy()
+                                count_include_pad=True).detach().cpu().numpy()
             excl = F.avg_pool2d(torch.tensor(x), 3, stride=2, padding=1,
-                                count_include_pad=False).numpy()
+                                count_include_pad=False).detach().cpu().numpy()
             self.assertFalse(np.allclose(incl, excl),
                              f"count_include_pad False must change padded borders {dev}")
         both_devices(body)
@@ -170,7 +170,7 @@ class TestAvgPoolCountIncludePad(Base):
             for cip in (True, False):
                 def body(dev, k=k, s=s, p=p, cip=cip):
                     g = F.avg_pool2d(torch.tensor(x), k, stride=s, padding=p,
-                                     count_include_pad=cip).numpy()
+                                     count_include_pad=cip).detach().cpu().numpy()
                     self.ac(g, avg_pool2d_ref(x, k, s, p, count_include_pad=cip),
                             msg=f"avgpool k{k}s{s}p{p}cip{cip} {dev}")
                 both_devices(body)
@@ -181,7 +181,7 @@ class TestAvgPoolCountIncludePad(Base):
         for cip in (True, False):
             def body(dev, cip=cip):
                 g = F.avg_pool2d(torch.tensor(x), 3, stride=2, padding=1,
-                                 ceil_mode=True, count_include_pad=cip).numpy()
+                                 ceil_mode=True, count_include_pad=cip).detach().cpu().numpy()
                 self.ac(g, avg_pool2d_ref(x, 3, 2, 1, ceil_mode=True,
                                           count_include_pad=cip),
                         msg=f"avgpool ceil cip{cip} {dev}")
@@ -192,7 +192,7 @@ class TestAvgPoolCountIncludePad(Base):
         x = self.x
         for k, s in [(2, None), (2, 2), (4, 4)]:
             def body(dev, k=k, s=s):
-                g = F.avg_pool2d(torch.tensor(x), k, stride=s).numpy()
+                g = F.avg_pool2d(torch.tensor(x), k, stride=s).detach().cpu().numpy()
                 self.ac(g, avg_pool2d_ref(x, k, s, 0), msg=f"avgpool k{k}s{s} {dev}")
             both_devices(body)
 
@@ -201,7 +201,7 @@ class TestAvgPoolCountIncludePad(Base):
 
         def body(dev):
             m = nn.AvgPool2d(3, stride=2, padding=1, count_include_pad=False)
-            g = m(torch.tensor(x)).numpy()
+            g = m(torch.tensor(x)).detach().cpu().numpy()
             self.ac(g, avg_pool2d_ref(x, 3, 2, 1, count_include_pad=False),
                     msg=f"AvgPool2d module excl {dev}")
         both_devices(body)
@@ -240,7 +240,7 @@ class TestAvgPoolCountIncludePad(Base):
                 xj = torch.tensor(x, requires_grad=True)
                 y = F.avg_pool2d(xj, k, stride=s, padding=p,
                                  count_include_pad=cip).sum()
-                ga = jt.grad(y, [xj])[0].numpy()
+                ga = jt.grad(y, [xj])[0].detach().cpu().numpy()
                 self.ac(ga, ref_grad(cip), atol=1e-3, rtol=1e-3,
                         msg=f"avgpool grad cip{cip} {dev}")
         both_devices(body)
@@ -255,7 +255,7 @@ class TestAdaptiveAvgPoolNonDivisor(Base):
         for H, O in [(8, 3), (8, 5), (8, 6), (10, 3), (10, 4), (9, 4), (13, 5), (7, 4)]:
             x = np.random.RandomState(3).randn(2, 3, H, H).astype("float32")
             def body(dev, x=x, O=O):
-                g = F.adaptive_avg_pool2d(torch.tensor(x), O).numpy()
+                g = F.adaptive_avg_pool2d(torch.tensor(x), O).detach().cpu().numpy()
                 self.ac(g, adaptive_avg_ref(x, O), msg=f"adaptive {x.shape}->{O} {dev}")
             both_devices(body)
 
@@ -264,7 +264,7 @@ class TestAdaptiveAvgPoolNonDivisor(Base):
                           ((8, 8), (3, 5)), ((11, 13), (4, 4)), ((5, 7), (2, 3))]:
             x = np.random.RandomState(4).randn(2, 3, H, W).astype("float32")
             def body(dev, x=x, O=O):
-                g = F.adaptive_avg_pool2d(torch.tensor(x), O).numpy()
+                g = F.adaptive_avg_pool2d(torch.tensor(x), O).detach().cpu().numpy()
                 self.ac(g, adaptive_avg_ref(x, O),
                         msg=f"adaptive {x.shape}->{O} {dev}")
             both_devices(body)
@@ -274,14 +274,14 @@ class TestAdaptiveAvgPoolNonDivisor(Base):
         x = np.random.RandomState(3).randn(2, 3, 8, 8).astype("float32")
         for O in [1, 2, 4, 8]:
             def body(dev, O=O):
-                g = F.adaptive_avg_pool2d(torch.tensor(x), O).numpy()
+                g = F.adaptive_avg_pool2d(torch.tensor(x), O).detach().cpu().numpy()
                 self.ac(g, adaptive_avg_ref(x, O), msg=f"adaptive divisor {O} {dev}")
             both_devices(body)
 
     def test_output_one_is_global_mean(self):
         x = np.random.RandomState(5).randn(2, 3, 7, 11).astype("float32")
         def body(dev):
-            g = F.adaptive_avg_pool2d(torch.tensor(x), 1).numpy()
+            g = F.adaptive_avg_pool2d(torch.tensor(x), 1).detach().cpu().numpy()
             self.ac(g, x.astype(np.float64).mean(axis=(2, 3), keepdims=True),
                     msg=f"adaptive global mean {dev}")
         both_devices(body)
@@ -289,7 +289,7 @@ class TestAdaptiveAvgPoolNonDivisor(Base):
     def test_module_form_matches(self):
         x = np.random.RandomState(6).randn(2, 3, 10, 10).astype("float32")
         def body(dev):
-            g = nn.AdaptiveAvgPool2d((3, 3))(torch.tensor(x)).numpy()
+            g = nn.AdaptiveAvgPool2d((3, 3))(torch.tensor(x)).detach().cpu().numpy()
             self.ac(g, adaptive_avg_ref(x, 3), msg=f"AdaptiveAvgPool2d module {dev}")
         both_devices(body)
 
@@ -297,7 +297,7 @@ class TestAdaptiveAvgPoolNonDivisor(Base):
         # torch: output_size=(None, W) keeps H unchanged, pools only W.
         x = np.random.RandomState(7).randn(2, 3, 6, 8).astype("float32")
         def body(dev):
-            g = F.adaptive_avg_pool2d(torch.tensor(x), (None, 3)).numpy()
+            g = F.adaptive_avg_pool2d(torch.tensor(x), (None, 3)).detach().cpu().numpy()
             self.ac(g, adaptive_avg_ref(x, (6, 3)), msg=f"adaptive (None,3) {dev}")
         both_devices(body)
 
@@ -322,7 +322,7 @@ class TestAdaptiveAvgPoolNonDivisor(Base):
         def body(dev):
             xj = torch.tensor(x, requires_grad=True)
             y = F.adaptive_avg_pool2d(xj, O).sum()
-            ga = jt.grad(y, [xj])[0].numpy()
+            ga = jt.grad(y, [xj])[0].detach().cpu().numpy()
             self.ac(ga, ref_grad(), atol=1e-3, rtol=1e-3,
                     msg=f"adaptive grad {dev}")
         both_devices(body)

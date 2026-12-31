@@ -730,6 +730,13 @@ def _max_unpool3d(input, indices, kernel_size, stride=None, padding=0, output_si
     return out.squeeze(0) if unbatched else out
 
 
+def _adaptive_max_pool3d(input, output_size, return_indices=False):
+    from jittor._core.var import device_scope_like
+    from jittor.nn.functional.pooling.adaptive import _adaptive_max_pool3d as native
+    with device_scope_like(input):
+        return native(input, output_size=output_size, return_indices=return_indices)
+
+
 def _adaptive_avg_pool3d(input, output_size):
     from jittor._core.var import device_scope_like
     from jittor.nn.functional.pooling.adaptive import (
@@ -1211,6 +1218,9 @@ def _interpolate_2d_scale_factor(input, scale_factor, mode, align_corners,
     if align_corners or recompute_scale_factor or exact_size:
         return _jt_interpolate(input, size=(out_h, out_w), scale_factor=None,
                                mode=mode, align_corners=align_corners)
+    if mode == "nearest-exact":
+        # A fractional scale must survive rounding of the output size.
+        return _nearest_spatial(input, None, (sf_h, sf_w), False, exact=True)
     from jittor.nn.functional.interpolation import _interpolate as _interp_coords
     nid, cid, hid, wid = jt.index((n, c, out_h, out_w))
     in_dtype = _jittor_dtype_name(input.dtype)
@@ -1318,14 +1328,14 @@ def _trilinear_interpolate_3d(input, size, scale_factor, align_corners, recomput
     return result
 
 
-def _nearest_volume(input, size, scale_factor, recompute):
+def _nearest_spatial(input, size, scale_factor, recompute, *, exact=False):
     if (size is None) == (scale_factor is None):
         raise ValueError("Specify either size or scale_factor for interpolation")
     args = size if size is not None else scale_factor
     if not isinstance(args, (tuple, list)):
-        args = (args,) * 3
-    if len(args) != 3:
-        raise ValueError("Expected three spatial dimensions for NCDHW interpolation")
+        args = (args,) * (input.ndim - 2)
+    if len(args) != input.ndim - 2:
+        raise ValueError("Input and output must have the same number of spatial dimensions")
 
     # Separate axis gathers keep the index tensors one-dimensional. Backward
     # accumulates repeated samples through the existing index_select rule.
@@ -1345,7 +1355,8 @@ def _nearest_volume(input, size, scale_factor, recompute):
         scale = length / target if size is not None or recompute else 1.0 / factor
         if length == target and scale == 1.0:
             continue
-        positions = (jt.arange(target, dtype="float32") * scale).int64()
+        dst = jt.arange(target, dtype="float32")
+        positions = ((dst + 0.5 if exact else dst) * scale).int64()
         result = jt.index_select(result, axis, positions.minimum(length - 1))
     return result.clone() if result is input else result
 
@@ -1364,6 +1375,17 @@ def _interpolate(input=None, size=None, scale_factor=None,
         raise ValueError(
             "recompute_scale_factor is not meaningful with an explicit size."
         )
+    if align_corners is not None and mode in ("nearest", "nearest-exact", "area"):
+        raise ValueError(
+            "align_corners option can only be set with the interpolating modes: "
+            "linear | bilinear | bicubic | trilinear"
+        )
+    if mode == "nearest-exact" and (size is None) == (scale_factor is None):
+        raise ValueError("Specify either size or scale_factor for interpolation")
+    if mode != "area" and input.ndim in (3, 4, 5) and input.shape[1] == 0:
+        raise RuntimeError(
+            f"Non-empty {input.ndim}D data tensor expected but got a tensor with sizes {list(input.shape)}"
+        )
     ac = False if align_corners is None else align_corners
     if antialias:
         return _interpolate_antialiased(input, size, scale_factor, mode, ac, recompute_scale_factor)
@@ -1373,9 +1395,7 @@ def _interpolate(input=None, size=None, scale_factor=None,
     # input device even when the process is currently using an accelerator.
     with tensor_frontend(_context.target_namespace.Var, device=input.device):
         if input.ndim == 5 and mode == "nearest":
-            if align_corners is not None:
-                raise ValueError("nearest interpolation does not accept align_corners")
-            return _nearest_volume(input, size, scale_factor, recompute_scale_factor)
+            return _nearest_spatial(input, size, scale_factor, recompute_scale_factor)
         if mode == "linear":
             return _linear_interpolate_1d(input, size, scale_factor, ac, recompute_scale_factor)
         if mode == "trilinear":
@@ -1389,17 +1409,14 @@ def _interpolate(input=None, size=None, scale_factor=None,
                                   mode, ac, recompute_scale_factor)
             if result is not None:
                 return result
+        if mode == "nearest-exact" and input.ndim in (3, 5):
+            return _nearest_spatial(input, size, scale_factor, recompute_scale_factor, exact=True)
         if (scale_factor is not None and size is None
-                and input.ndim == 4 and mode in ("nearest", "bilinear", "bicubic")):
+                and input.ndim == 4 and mode in ("nearest", "nearest-exact", "bilinear", "bicubic")):
             return _interpolate_2d_scale_factor(
                 input, scale_factor, mode, ac, recompute_scale_factor, _jt_interpolate,
             )
         if mode == "area" and input.ndim in (3, 4, 5):
-            if align_corners is not None:
-                raise ValueError(
-                    "align_corners option can only be set with the interpolating modes: "
-                    "linear | bilinear | bicubic | trilinear"
-                )
             spatial = input.ndim - 2
             if (size is None) == (scale_factor is None):
                 raise ValueError("either size or scale_factor should be defined")
@@ -2103,6 +2120,8 @@ def _install_functional(ctx):
         F.adaptive_avg_pool1d = _adaptive_avg_pool1d_fn
     if not hasattr(g, "adaptive_avg_pool1d"):
         g.adaptive_avg_pool1d = F.adaptive_avg_pool1d
+    if not hasattr(F, "adaptive_max_pool3d"):
+        F.adaptive_max_pool3d = _adaptive_max_pool3d
     if not hasattr(F, "adaptive_avg_pool3d"):
         F.adaptive_avg_pool3d = _adaptive_avg_pool3d
     if not hasattr(F, "channel_shuffle"):
@@ -2177,7 +2196,7 @@ def _install_functional(ctx):
     })
 
     register_api_bindings(F, 'torch.nn.functional',
-        ('adaptive_avg_pool1d', 'adaptive_avg_pool3d', 'avg_pool1d', 'celu', 'celu_', 'cross_entropy', 'ctc_loss', 'dropout1d', 'elu_', 'embedding', 'embedding_bag', 'gelu', 'gumbel_softmax', 'hardtanh', 'hardtanh_', 'interpolate', 'layer_norm', 'leaky_relu_', 'linear', 'log_softmax', 'logsigmoid', 'max_pool1d', 'max_pool2d', 'max_pool3d', 'max_unpool2d', 'max_unpool3d', 'pixel_shuffle', 'pixel_unshuffle', 'poisson_nll_loss', 'relu', 'rms_norm', 'rrelu_', 'selu', 'selu_', 'softmax', 'softmin', 'tanhshrink', 'threshold', 'triplet_margin_loss') + tuple(()),
+        ('adaptive_avg_pool1d', 'adaptive_avg_pool3d', 'adaptive_max_pool3d', 'avg_pool1d', 'celu', 'celu_', 'cross_entropy', 'ctc_loss', 'dropout1d', 'elu_', 'embedding', 'embedding_bag', 'gelu', 'gumbel_softmax', 'hardtanh', 'hardtanh_', 'interpolate', 'layer_norm', 'leaky_relu_', 'linear', 'log_softmax', 'logsigmoid', 'max_pool1d', 'max_pool2d', 'max_pool3d', 'max_unpool2d', 'max_unpool3d', 'pixel_shuffle', 'pixel_unshuffle', 'poisson_nll_loss', 'relu', 'rms_norm', 'rrelu_', 'selu', 'selu_', 'softmax', 'softmin', 'tanhshrink', 'threshold', 'triplet_margin_loss') + tuple(()),
         Fidelity.APPROXIMATE, 'Native neural-network mathematics with Torch argument adaptation; dtype, backend, and optional parameter restrictions apply')
     register_api_bindings(F, "torch.nn.functional",
         ("binary_cross_entropy", "cosine_embedding_loss", "gaussian_nll_loss",

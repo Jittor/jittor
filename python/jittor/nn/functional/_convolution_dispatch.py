@@ -39,3 +39,28 @@ def check_volume_bias(op, x, weight, bias, channels):
             return
     raise NotImplementedError(f"{op}: unsupported bias dtype {dtype} on rocm:{ctx.device_id}, "
                               f"input={tuple(x.shape)}, weight={tuple(weight.shape)}")
+
+
+def empty_channel_conv(x, weight, bias, shape, groups, *, transposed=False):
+    """Handle zero channels before dispatching a convolution to a provider."""
+    if weight.shape[0] == 0:
+        raise RuntimeError(
+            f"Given groups={groups}, expected weight to be at least {groups} at dimension 0, "
+            f"but got weight of size {list(weight.shape)} instead"
+        )
+    if transposed:
+        from jittor._runtime.dispatch import dispatch_context
+        # PyTorch CUDA permits zero output channels with nonzero input channels.
+        if dispatch_context(x, weight).backend != "cuda":
+            expected = "2D or 4D" if weight.ndim == 4 else "5D"
+            raise RuntimeError(f"non-empty {expected} weight tensor expected, but got: {list(weight.shape)}")
+        x = x[:, :0]
+    channels = 0 if transposed else weight.shape[0]
+    if bias is not None and tuple(bias.shape) != (channels,):
+        raise RuntimeError(f"Expected bias of size {channels}, got {list(bias.shape)}")
+    # Preserve the three gradient edges without ever broadcasting the bias
+    # to the nominal output channel count.
+    y = x.reshape(shape) + weight.reshape(shape)
+    if bias is not None:
+        y = y + bias[:0].reshape(shape)
+    return y

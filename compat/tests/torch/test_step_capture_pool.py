@@ -94,13 +94,18 @@ def test_shared_scratch_orders_graphs_launched_from_different_threads():
     assert all(r.stats['graph'] >= 2 for r in runners), [
         (r.stats, r.refused, r._graph_refused) for r in runners]
 
+    # Grad mode is thread-local. Replay with the same mode as capture.
+    @torch.no_grad()
+    def replay(runner, x):
+        return runner(x)
+
     outputs = []
     # Each worker has its own CUDA per-thread stream. Keep returned values
     # until both workers have repeatedly reused the same scratch addresses.
     with ThreadPoolExecutor(max_workers=1) as first, ThreadPoolExecutor(max_workers=1) as second:
         for index in range(12):
             value = .1 + index * .03
-            futures = [worker.submit(runner, torch.full(shape, value, device='cuda'))
+            futures = [worker.submit(replay, runner, torch.full(shape, value, device='cuda'))
                        for worker, runner, shape in zip((first, second), runners, shapes)]
             outputs.extend((future.result(timeout=30), shape, value)
                            for future, shape in zip(futures, shapes))

@@ -17,6 +17,12 @@ bool pending_cuda_code_is(VarHolder* value, const string& source, const string& 
     auto* op = var->input();
     if (var->is_finished() || !op || !op->is_op(get_op_id("code"))) return false;
     const auto* code = static_cast<const CodeOp*>(op);
+    // Prepared CodeOps keep the launch program in the source table.
+    if (code->prepared_cuda_source) {
+        const string *h = nullptr, *src = nullptr;
+        return code_source_raw(*code->prepared_cuda_source, h, src)
+            && *src == source && *h == header;
+    }
     return code->cuda_src == source && code->cuda_header == header;
 }
 
