@@ -32,6 +32,7 @@ def make_inplace_alias(name, operation):
     alias table stays a table instead of 114 near-identical closures.
     """
     def inplace(self, *args, **kwargs):
-        return self.assign(operation(self, *args, **kwargs))
+        recv = self._inplace_view_receiver()
+        return self.assign(operation(self if recv is None else recv, *args, **kwargs))
     inplace.__name__ = name
     return inplace

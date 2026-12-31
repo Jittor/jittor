@@ -350,7 +350,8 @@ def index_copy_(input, dim, index, source):
                     indices[axis] = index
                     input[tuple(indices)] = source
                     return input
-            return input.copy_(index_copy(input, dim, index, source))
+            recv = input._inplace_view_receiver()
+            return input.copy_(index_copy(input if recv is None else recv, dim, index, source))
         if input._mem_ptr_now and not jt.core._state_capture_active():
             jt.graph_replay_barrier("an in-place storage update requires step capture")
         idx = index if index.is_contiguous() else index.contiguous()
@@ -365,7 +366,8 @@ def index_copy_(input, dim, index, source):
         slices[axis] = index
         input[tuple(slices)] = source
         return input
-    return input.copy_(index_copy(input, dim, index, source))
+    recv = input._inplace_view_receiver()
+    return input.copy_(index_copy(input if recv is None else recv, dim, index, source))
 
 
 _INTEGER_INDEX_DTYPES = ("int64", "int32")
@@ -512,7 +514,8 @@ def index_put_(input, indices, values, accumulate=False):
         )
         if 0 in expected_val_shape:
             if needs_grad:
-                input.copy_(_index_put_empty_anchor(jt, input, vals))
+                recv = input._inplace_view_receiver()
+                input.copy_(_index_put_empty_anchor(jt, input if recv is None else recv, vals))
             return input
         linear = None
         for k, coord in enumerate(wrapped):
@@ -524,7 +527,8 @@ def index_put_(input, indices, values, accumulate=False):
             vals = jt.broadcast(vals, expected_val_shape)
         flat_linear = linear.reshape((-1,))
         flat_vals = vals.reshape((int(flat_linear.shape[0]),) + tail_shape)
-        flat_input = input.reshape((lead_size,) + tail_shape)
+        recv = input._inplace_view_receiver()
+        flat_input = (input if recv is None else recv).reshape((lead_size,) + tail_shape)
         updated = flat_input.index_add(0, flat_linear, flat_vals).reshape(shape)
     if needs_grad:
         input.copy_(updated)

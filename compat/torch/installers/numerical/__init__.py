@@ -103,7 +103,20 @@ from .complex import real
 
 from .complex import imag
 
-from .complex import conj
+from .complex import (
+    _tensor_real_get,
+    _tensor_real_set,
+    _tensor_imag_get,
+    _tensor_imag_set,
+    _tensor_conj,
+    _tensor_is_conj,
+    _tensor_is_neg,
+    conj,
+    is_conj,
+    is_neg,
+    resolve_conj,
+    resolve_neg,
+)
 
 from .complex import angle
 
@@ -1383,7 +1396,50 @@ def install(ctx):
     g.imag = imag
     _bind_missing(g, "polar", polar)                                        # -> native complex64
     g.conj = conj
+    g.is_conj = is_conj
+    g.is_neg = is_neg
+    g.resolve_conj = resolve_conj
+    g.resolve_neg = resolve_neg
     g.angle = angle
+    Var.real = property(_tensor_real_get, _tensor_real_set)
+    Var.imag = property(_tensor_imag_get, _tensor_imag_set)
+    Var.conj = _tensor_conj
+    Var.is_conj = _tensor_is_conj
+    Var.is_neg = _tensor_is_neg
+    Var.resolve_conj = resolve_conj
+    Var.resolve_neg = resolve_neg
+    register_fidelity(
+        "torch.is_conj", is_conj, Fidelity.EXACT,
+        "Reports native conjugated-view bit on complex tensors and batched views.",
+    )
+    register_fidelity(
+        "torch.is_neg", is_neg, Fidelity.APPROXIMATE,
+        "Reports native negative-view bit on conjugated imaginary views.",
+    )
+    register_fidelity(
+        "torch.resolve_conj", resolve_conj, Fidelity.EXACT,
+        "Materializes conjugated views into fresh storage and clears the conjugate bit; returns input unchanged otherwise.",
+    )
+    register_fidelity(
+        "torch.resolve_neg", resolve_neg, Fidelity.APPROXIMATE,
+        "Materializes negated views into fresh storage and clears the negative bit; returns input unchanged otherwise.",
+    )
+    register_fidelity(
+        "torch.Tensor.resolve_conj", resolve_conj, Fidelity.EXACT,
+        "Materializes conjugated views into fresh storage and clears the conjugate bit; returns self unchanged otherwise.",
+    )
+    register_fidelity(
+        "torch.Tensor.resolve_neg", resolve_neg, Fidelity.APPROXIMATE,
+        "Materializes negated views into fresh storage and clears the negative bit; returns self unchanged otherwise.",
+    )
+    register_fidelity(
+        "torch.Tensor.is_conj", _tensor_is_conj, Fidelity.EXACT,
+        "Reports native conjugated-view parity backed by VarViewStep::Conj.",
+    )
+    register_fidelity(
+        "torch.Tensor.is_neg", _tensor_is_neg, Fidelity.APPROXIMATE,
+        "Reports native negative-view parity for conjugated imaginary component views.",
+    )
     # torch.abs of a complex tensor is its magnitude; jittor's abs only takes real Vars.
     g.abs = abs
     Var.abs = _tensor_abs

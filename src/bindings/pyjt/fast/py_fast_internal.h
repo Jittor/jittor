@@ -156,8 +156,16 @@ inline PyObject* wrap_like(PyObject* self, VarHolder* holder) {
 }
 
 inline bool basic_item(PyObject* item) {
-    return PyLong_CheckExact(item) || PySlice_Check(item) || item == Py_None
-        || item == Py_Ellipsis;
+    if (PyLong_CheckExact(item) || item == Py_None || item == Py_Ellipsis)
+        return true;
+    if (!PySlice_Check(item))
+        return false;
+    auto* slice = reinterpret_cast<PySliceObject*>(item);
+    for (PyObject* bound : {slice->start, slice->stop, slice->step}) {
+        if (bound != Py_None && !PyLong_CheckExact(bound) && !PyBool_Check(bound))
+            return false;
+    }
+    return true;
 }
 
 inline bool exact_int(PyObject* value, int64& out) {

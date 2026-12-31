@@ -25,6 +25,7 @@ from .method_api import (
     _api_bitwise_right_shift_,
     _api_cumsum_,
     _api_div,
+    _api_pow_,
     _api_clamp_min,
     _api_clamp_max,
     _api_clamp_min_,
@@ -297,6 +298,30 @@ def _install_chunk_adapter(Var, jt):
     Var.chunk = chunk
 
 
+def _install_split_adapter(Var, jt):
+    """Route Tensor.split through the native shared-storage split dispatcher."""
+    native = jt.Var.split
+    if Var is jt.Var or Var.split is not native:
+        return
+    make_split = getattr(jt.core, "_make_fast_split", None)
+    dispatch = make_split(native, Var, None) if make_split is not None else native
+
+    def split(self, split_size_or_sections=None, dim=0, **kwargs):
+        if "split_size" in kwargs:
+            if split_size_or_sections is not None:
+                raise TypeError("split() got multiple values for argument 'split_size'")
+            split_size_or_sections = kwargs.pop("split_size")
+        if kwargs:
+            raise TypeError(f"split() got unexpected keyword arguments: {', '.join(sorted(kwargs))}")
+        if split_size_or_sections is None:
+            raise TypeError("split() missing required argument: 'split_size'")
+        if type(self) is not Var or self.placement_backend not in (0, 1):
+            return native(self, split_size_or_sections, dim)
+        return dispatch(self, split_size_or_sections, dim)
+
+    Var.split = split
+
+
 def _expand_one_element_spec(self, shape):
     """Compute ``(resolved_shape, strides)`` for widening a 1-element tensor, or None."""
     if getattr(self, "_torch_wrapper_meta", None) is not None or hasattr(self, "_nesting_depth"):
@@ -550,6 +575,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     _bind_native_fast_paths(_owner.jt)
     _NativeVar = _owner.jt.Var
     _install_chunk_adapter(Var, _owner.jt)
+    _install_split_adapter(Var, _owner.jt)
     _install_expand_shape_adapter(Var, _owner.jt)
     _install_expand_as_grad_adapter(Var, _owner.jt)
     register_api_bindings(Var, 'torch.Tensor', ('chunk',), Fidelity.APPROXIMATE,
@@ -623,6 +649,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     Var.mul_ = _api_mul
     Var.multiply_ = _api_mul
     Var.div_ = _api_div
+    Var.pow_ = _api_pow_
     # Native augmented assignment preserves a formerly frozen destination's
     # stop-grad policy. Torch instead connects it to a differentiable RHS,
     # just as add_/sub_/mul_/div_ already do through the shared _ip owner.
@@ -634,6 +661,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     Var.__isub__ = _api_sub
     Var.__imul__ = _api_mul
     Var.__itruediv__ = _api_div
+    Var.__ipow__ = _api_pow_
     # in-place unary math ops (recurrent_gemma uses x.log_(); common torch idioms)
     for name, implementation in _UNARY_INPLACE_APIS.items():
         if name in ("abs_", "erf_", "reciprocal_", "rsqrt_", "hardsigmoid_", "hardswish_", "log2_", "sqrt_", "sigmoid_") or not hasattr(Var, name):

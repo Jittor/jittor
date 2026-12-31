@@ -2266,8 +2266,12 @@ from .shape_api import (
     _torch_reshape,
     _torch_permute,
     _torch_transpose,
+    _torch_transpose_,
     _unbind_bindings,
     _torch_t,
+    _torch_t_,
+    _torch_squeeze_,
+    _torch_unsqueeze_,
     _torch_view,
     _torch_view_base,
     _torch_size,
@@ -2298,7 +2302,11 @@ def install_methods(ctx):
     Var.size = _torch_size
     Var.permute = g.permute = _torch_permute
     Var.transpose = g.transpose = _torch_transpose
+    Var.transpose_ = _torch_transpose_
     Var.t = g.t = _torch_t
+    Var.t_ = _torch_t_
+    Var.squeeze_ = _torch_squeeze_
+    Var.unsqueeze_ = _torch_unsqueeze_
     Var._base = property(_torch_view_base)
     g.unbind, Var.unbind = _unbind_bindings(g, Var)
     ctx.state["default_tensor_unbind"] = Var.unbind

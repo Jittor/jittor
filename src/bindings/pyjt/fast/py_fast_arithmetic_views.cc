@@ -220,8 +220,12 @@ PyObject* cuda_half_scalar_product(PyObject* self, PyObject* scalar) {
 PyObject* autocast_tensor_binary(PyObject* self, PyObject* other, int code) {
     if (code < B_ADD || code > B_RMUL || !is_var(self) || !is_var(other))
         return none();
-    Var* a = GET_RAW_PTR(VarHolder, self)->var;
-    Var* b = GET_RAW_PTR(VarHolder, other)->var;
+    auto* ah = GET_RAW_PTR(VarHolder, self);
+    auto* bh = GET_RAW_PTR(VarHolder, other);
+    if (PREDICT_BRANCH_NOT_TAKEN(ah->has_conj_in_view())) ah->refresh_conj_if_stale();
+    if (PREDICT_BRANCH_NOT_TAKEN(bh->has_conj_in_view())) bh->refresh_conj_if_stale();
+    Var* a = ah->var;
+    Var* b = bh->var;
     if (a->is_meta || b->is_meta || !is_floating(a->dtype()) || a->dtype() != b->dtype()
             || construction_target_backend(a) != construction_target_backend(b)
             || !a->shape.size() || !b->shape.size())
@@ -370,7 +374,10 @@ PyObject* fast_binary(PyObject* self, PyObject* other, int code) {
     if (code < 0 || code >= B_COUNT || !binary_slots[code] || !mark_cpu_like_fn
             || !is_var(self))
         return none();
-    Var* self_var = GET_RAW_PTR(VarHolder, self)->var;
+    auto* self_holder = GET_RAW_PTR(VarHolder, self);
+    if (PREDICT_BRANCH_NOT_TAKEN(self_holder->has_conj_in_view()))
+        self_holder->refresh_conj_if_stale();
+    Var* self_var = self_holder->var;
     if (self_var->is_meta) return none();
     NanoString own = self_var->dtype();
     bool division = (code == B_TRUEDIV || code == B_RTRUEDIV);
@@ -379,8 +386,11 @@ PyObject* fast_binary(PyObject* self, PyObject* other, int code) {
         return none();
     bool scalar = false;
     if (is_var(other)) {
+        auto* other_holder = GET_RAW_PTR(VarHolder, other);
+        if (PREDICT_BRANCH_NOT_TAKEN(other_holder->has_conj_in_view()))
+            other_holder->refresh_conj_if_stale();
         Var* sv = self_var;
-        Var* ov = GET_RAW_PTR(VarHolder, other)->var;
+        Var* ov = other_holder->var;
         if (ov->is_meta || ov->dtype() != own) return none();
         if (is_mod) {
             if (is_uint(own) || own == ns_bool || own.is_complex()) return none();
@@ -1419,8 +1429,12 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                 }
 #endif
                 GraphEntryScope entry{true};
-                Var* a = GET_RAW_PTR(VarHolder, self)->var;
-                Var* b = GET_RAW_PTR(VarHolder, other)->var;
+                auto* sh0 = GET_RAW_PTR(VarHolder, self);
+                auto* oh0 = GET_RAW_PTR(VarHolder, other);
+                if (PREDICT_BRANCH_NOT_TAKEN(sh0->has_conj_in_view())) sh0->refresh_conj_if_stale();
+                if (PREDICT_BRANCH_NOT_TAKEN(oh0->has_conj_in_view())) oh0->refresh_conj_if_stale();
+                Var* a = sh0->var;
+                Var* b = oh0->var;
                 const auto dtype = a->dtype();
                 bool plain = dtype == b->dtype() && is_floating(dtype)
                     && same_accelerator_placement(a, b);
@@ -1604,7 +1618,9 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
             } else if (!((Code == B_ADD || Code == B_RADD) && val == 1.0)) {
                 try {
                     GraphEntryScope entry{true};
-                    Var* a = GET_RAW_PTR(VarHolder, self)->var;
+                    auto* shs = GET_RAW_PTR(VarHolder, self);
+                    if (PREDICT_BRANCH_NOT_TAKEN(shs->has_conj_in_view())) shs->refresh_conj_if_stale();
+                    Var* a = shs->var;
                     const auto dtype = a->dtype();
                     bool plain = (dtype == ns_float32 || dtype == ns_float64)
                         && a->placement.explicit_backend
@@ -1689,6 +1705,8 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
             GraphEntryScope entry{true};
             auto* sh = GET_RAW_PTR(VarHolder, self);
             auto* oh = GET_RAW_PTR(VarHolder, other);
+            if (PREDICT_BRANCH_NOT_TAKEN(sh->has_conj_in_view())) sh->refresh_conj_if_stale();
+            if (PREDICT_BRANCH_NOT_TAKEN(oh->has_conj_in_view())) oh->refresh_conj_if_stale();
             Var* a = sh->var;
             Var* b = oh->var;
             const auto dtype = a->dtype();
@@ -2981,7 +2999,10 @@ PyObject* fast_gelu(PyObject* x) {
     if (!is_var(x) || !binary_slots[B_MUL] || !binary_slots[B_RMUL] || !binary_slots[B_RADD]
             || !mark_cpu_like_fn || kernel_op_registered("nn.gelu"))
         return none();
-    Var* var = GET_RAW_PTR(VarHolder, x)->var;
+    auto* xh = GET_RAW_PTR(VarHolder, x);
+    if (PREDICT_BRANCH_NOT_TAKEN(xh->has_conj_in_view()))
+        xh->refresh_conj_if_stale();
+    Var* var = xh->var;
     NanoString own = var->dtype();
     if (!is_floating(own)) return none();
     bool low = own == ns_float16 || own == ns_bfloat16;
@@ -3163,6 +3184,7 @@ PyObject* storage_view(PyObject* self, const NanoVector& shape) {
 
 PyObject* fast_view(PyObject* self, PyObject* shape) {
     if (!is_var(self) || !PyTuple_Check(shape)) return none();
+    if (PREDICT_BRANCH_NOT_TAKEN(GET_RAW_PTR(VarHolder, self)->has_conj_in_view())) return none();
     NanoVector target;
     int inferred = 0;
     if (PyTuple_GET_SIZE(shape) == 1 && Py_TYPE(PyTuple_GET_ITEM(shape, 0)) == &PyjtNanoVector) {
@@ -3222,8 +3244,11 @@ bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value) {
     // Stay under the generated binding's graph lock, as assign does. This
     // builds new dependencies; it neither enters nor drains the executor.
     auto* target = GET_RAW_PTR(VarHolder, self);
+    auto* val_holder = GET_RAW_PTR(VarHolder, value);
+    if (PREDICT_BRANCH_NOT_TAKEN(target->has_conj_in_view() || val_holder->has_conj_in_view()))
+        return false;
     Var* a = target->var;
-    Var* b = GET_RAW_PTR(VarHolder, value)->var;
+    Var* b = val_holder->var;
     NanoString dtype = a->dtype();
     // WriteBack orders and copies storage without floating-point arithmetic.
     // Integer updates need the same alias/version guards, not a global drain.
@@ -3298,6 +3323,8 @@ bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_res
     // that graph lock and allow queued work to allocate the pending result.
     auto* target = GET_RAW_PTR(VarHolder, self);
     auto* replacement = GET_RAW_PTR(VarHolder, value);
+    if (PREDICT_BRANCH_NOT_TAKEN(target->has_conj_in_view() || replacement->has_conj_in_view()))
+        return false;
     Var* a = target->var;
     Var* b = replacement->var;
     NanoString dtype = a->dtype();
@@ -3436,6 +3463,7 @@ PyObject* fast_contiguous(PyObject* self, PyObject* tensor_type) {
     auto* out_type = reinterpret_cast<PyTypeObject*>(tensor_type);
     if (!PyType_IsSubtype(out_type, &PyjtVarHolder.ht_type)) return none();
     auto* holder = GET_RAW_PTR(VarHolder, self);
+    if (PREDICT_BRANCH_NOT_TAKEN(holder->has_conj_in_view())) return none();
     Var* v = holder->var;
 #ifdef IS_ACL
     if (v && accelerator_backend_id() == BackendId::Acl
@@ -3484,7 +3512,10 @@ PyObject* fast_contiguous(PyObject* self, PyObject* tensor_type) {
 
 PyObject* fast_unsqueeze(PyObject* self, int64 dim) {
     if (!is_var(self)) return none();
-    Var* var = GET_RAW_PTR(VarHolder, self)->var;
+    auto* holder = GET_RAW_PTR(VarHolder, self);
+    if (PREDICT_BRANCH_NOT_TAKEN(holder->has_conj_in_view()))
+        holder->refresh_conj_if_stale();
+    Var* var = holder->var;
     int ndim = var->shape.size();
     if (dim < 0) dim += ndim + 1;
     if (dim < 0 || dim > ndim || ndim >= 10 || var->has_dynamic_shape()
@@ -3508,6 +3539,8 @@ PyObject* fast_unsqueeze(PyObject* self, int64 dim) {
 
 namespace {
 PyObject* storage_permute_by(PyObject* self, VarHolder* holder, const NanoVector& axes) {
+    if (PREDICT_BRANCH_NOT_TAKEN(holder->has_conj_in_view()))
+        holder->refresh_conj_if_stale();
     Var* src = holder->var;
     const bool detached_or_ng = runtime_flag_no_grad()
         || (src->is_stop_grad()
@@ -3627,6 +3660,8 @@ PyObject* fast_storage_permute(PyObject* self, PyObject* axes) {
 namespace {
 // `jittor.transpose(self, axes)` for a valid permutation.
 PyObject* transpose_by(PyObject* self, VarHolder* holder, NanoVector axes) {
+    if (PREDICT_BRANCH_NOT_TAKEN(holder->has_conj_in_view()))
+        holder->refresh_conj_if_stale();
     int ndim = holder->var->shape.size();
     if (kernel_op_registered("tensor.transpose")) return none();
     PyTensorFrontendScope scope(self, nullptr, 0, false);
@@ -3893,6 +3928,7 @@ PyObject* try_cuda_strided_materialize(PyObject* self, VarHolder* holder,
 PyObject* fast_view_from_vec(PyObject* self, PyObject* const* args, Py_ssize_t n,
                              bool allow_copy, bool native_contig_ok) {
     if (!is_var(self) || n <= 0) return nullptr;
+    if (PREDICT_BRANCH_NOT_TAKEN(GET_RAW_PTR(VarHolder, self)->has_conj_in_view())) return nullptr;
     NanoVector target;
     int inferred = 0;
     if (n == 1 && Py_TYPE(args[0]) == &PyjtNanoVector) {
@@ -4269,7 +4305,8 @@ inline bool is_fast_view_self(PyObject* self) {
 template <int Slot>
 PyObject* fast_tensor_view_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
     try {
-    if ((!kwnames && is_fast_view_self(self))) {
+    if ((!kwnames && is_fast_view_self(self)
+            && !PREDICT_BRANCH_NOT_TAKEN(GET_RAW_PTR(VarHolder, self)->has_conj_in_view()))) {
         PyObject* out = nullptr;
             if (Slot == FV_VIEW || Slot == FV_RESHAPE) {
                 if (n >= 1) {
@@ -4499,6 +4536,9 @@ PyObject* fast_where_call(PyObject* state, PyObject* const* args, Py_ssize_t n, 
                 auto* ch = GET_RAW_PTR(VarHolder, c_obj);
                 auto* ah = GET_RAW_PTR(VarHolder, a_obj);
                 auto* bh = GET_RAW_PTR(VarHolder, b_obj);
+                if (PREDICT_BRANCH_NOT_TAKEN(ch->has_conj_in_view())) ch->refresh_conj_if_stale();
+                if (PREDICT_BRANCH_NOT_TAKEN(ah->has_conj_in_view())) ah->refresh_conj_if_stale();
+                if (PREDICT_BRANCH_NOT_TAKEN(bh->has_conj_in_view())) bh->refresh_conj_if_stale();
                 Var* cv = ch->var;
                 Var* av = ah->var;
                 Var* bv = bh->var;
@@ -4578,6 +4618,11 @@ PyObject* fast_stack_call(PyObject* state, PyObject* const* args, Py_ssize_t n, 
                     }
                 }
                 if (all_plain) {
+                    for (Py_ssize_t i = 0; i < count; ++i) {
+                        auto* ih = GET_RAW_PTR(VarHolder, items[i]);
+                        if (PREDICT_BRANCH_NOT_TAKEN(ih->has_conj_in_view()))
+                            ih->refresh_conj_if_stale();
+                    }
                     Var* v0 = GET_RAW_PTR(VarHolder, items[0])->var;
                     int nd = static_cast<int>(v0->shape.size());
                     int64 d = dim < 0 ? dim + nd + 1 : dim;

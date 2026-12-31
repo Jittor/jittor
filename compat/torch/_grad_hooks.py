@@ -105,3 +105,60 @@ def _merge_saved_rebinds(ctx, prev):
         merged = dict(prev)
         merged.update(cur)
         d["_taped_input_rebinds"] = merged
+
+
+def _is_meta_var(v):
+    return bool(getattr(v, "_is_meta", False) or getattr(v, "_jittor_torch_meta", False))
+
+
+def _vjp_term_device_key(v):
+    if _is_meta_var(v):
+        return ("meta", -1)
+    pb = int(v.placement_backend)
+    if pb == 0 or (pb < 0 and not jt.flags.use_cuda):
+        return ("cpu", -1)
+    dev = int(v.device_id)
+    if dev < 0:
+        dev = int(jt.flags.device_id) if jt.flags.use_cuda else 0
+    return (pb if pb > 0 else 1, dev)
+
+
+class _MultiRootVJP(jt.Function):
+    """Aggregate scalar VJP terms across distinct devices without cross-device ops."""
+
+    def execute(self, *terms):
+        from .context import get_install_context
+        specs = []
+        first_real = None
+        for t in terms:
+            key = _vjp_term_device_key(t)
+            specs.append((tuple(t.shape), t.dtype, t.device))
+            if first_real is None and key[0] != "meta":
+                first_real = (t.dtype, t.device)
+        self._term_specs = tuple(specs)
+        torch_ns = get_install_context(jt).target_namespace
+        if first_real is None:
+            return torch_ns.zeros((), dtype=terms[0].dtype, device="meta", requires_grad=True)
+        return torch_ns.zeros((), dtype=first_real[0], device=first_real[1], requires_grad=True)
+
+    def grad(self, grad_out):
+        from .context import get_install_context
+        torch_ns = get_install_context(jt).target_namespace
+        out_grads = []
+        for shape, dtype, dev in self._term_specs:
+            g = torch_ns.ones(shape, dtype=dtype, device=dev).detach()
+            g.stop_grad()
+            out_grads.append(g)
+        return tuple(out_grads)
+
+
+def _combine_vjp_terms(terms):
+    if len(terms) == 1:
+        return terms[0]
+    first_key = _vjp_term_device_key(terms[0])
+    if all(_vjp_term_device_key(t) == first_key for t in terms[1:]):
+        loss = terms[0]
+        for term in terms[1:]:
+            loss = loss + term
+        return loss
+    return _MultiRootVJP()(*terms)

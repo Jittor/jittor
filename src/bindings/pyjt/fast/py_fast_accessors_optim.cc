@@ -653,16 +653,14 @@ PyObject* grad_optional_prepare(VarHolder* loss,
             loss->sync(false, false);
         }
     }
-    loss->observe_alias_history();
+    // Use the same differentiation and alias observation as grad_optional,
+    // including any live pre-mutation leaf aliases from no_grad metadata views.
+    const int64 before_backward = total_node.load(std::memory_order_relaxed);
+    auto grads = grad_with_prior_leaves(
+        loss, targets, retain_graph, false, hook_results && PyDict_Check(hook_results));
     vector<Var*> inputs;
     inputs.reserve(targets.size());
-    for (auto* target : targets) {
-        target->observe_alias_history();
-        inputs.push_back(target->var);
-    }
-    // Use the same differentiation and alias observation as grad_optional.
-    const int64 before_backward = total_node.load(std::memory_order_relaxed);
-    auto grads = grad(loss->var, inputs, retain_graph, false, hook_results && PyDict_Check(hook_results));
+    for (auto* target : targets) inputs.push_back(target->var);
     bool prepared = !graph_capture_active();
     // Check after traversal: even an unhooked target can receive a hook's
     // replacement unchanged. Detaching it here would lose its native ID.

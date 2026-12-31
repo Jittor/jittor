@@ -13,7 +13,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.hooks import _backward_grad_mode as _backward_create_graph, _tensor_hook_runner
 from jittor._runtime import step_capture as _step_capture
 from .context import get_install_context
-from ._grad_hooks import _GradHookResults, _merge_saved_rebinds, _rebind_save_for_backward_tensors
+from ._grad_hooks import _GradHookResults, _combine_vjp_terms, _is_meta_var, _merge_saved_rebinds, _rebind_save_for_backward_tensors
 from ._placeholder_context import _PlaceholderContext
 from . import profiler as _profiler
 from ..diagnostics import EXPECTED, swallowed
@@ -301,6 +301,8 @@ class _VJPSeed(jt.Function):
 
 class _VJPSeedDirect(jt.Function):
     def execute(self, out):
+        if _is_meta_var(out):
+            return get_install_context(jt).target_namespace.zeros((), dtype=out.dtype, device="meta", requires_grad=True)
         pb = out.placement_backend
         if pb == 0 and jt.flags.use_cuda:
             with jt.flag_scope(use_cuda=0): return jt.core.ops.array(0.0).cpu()
@@ -398,10 +400,7 @@ def _build_vjp_loss(outs, gos, *, create_graph, allow_non_scalar_none=False):
                       allow_non_scalar_none=allow_non_scalar_none)
             for o, w in zip(outs, gos)
         ]
-    loss = terms[0]
-    for term in terms[1:]:
-        loss = loss + term
-    return loss
+    return _combine_vjp_terms(terms)
 
 
 def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
@@ -574,8 +573,8 @@ def backward(tensors, grad_tensors=None, retain_graph=None,
     with jt.enable_grad():
         loss = _build_vjp_loss(ts, gts, create_graph=bool(create_graph),
                                allow_non_scalar_none=False)
-    loss.backward(retain_graph=retain_graph, create_graph=create_graph,
-                  inputs=inputs)
+    get_install_context(jt).target_namespace.Tensor.backward(
+        loss, retain_graph=retain_graph, create_graph=create_graph, inputs=inputs)
     return None
 
 
