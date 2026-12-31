@@ -446,6 +446,31 @@ class TestFromNumpy(Base):
                                  f"from_numpy dtype {dt} {dev}")
         both_devices(body)
 
+    def test_from_numpy_bool_shares_host_storage(self):
+        def body(dev):
+            arr = np.zeros((2, 4), dtype=np.bool_)
+            v = torch.from_numpy(arr)
+            self.assertEqual(v.dtype, torch.bool, f"bool dtype {dev}")
+            arr[0, 1] = True
+            arr[1, 3] = True
+            self.ae(v.numpy(), arr, msg=f"numpy->tensor bool alias {dev}")
+            v.fill_(True)
+            self.ae(arr, np.ones((2, 4), dtype=np.bool_),
+                    msg=f"tensor->numpy bool fill_(True) {dev}")
+            v.fill_(False)
+            self.ae(arr, np.zeros((2, 4), dtype=np.bool_),
+                    msg=f"tensor->numpy bool fill_(False) {dev}")
+            # Read-only bool arrays still convert safely via copy.
+            ro = np.array([True, False, True], dtype=np.bool_)
+            ro.setflags(write=False)
+            rv = torch.from_numpy(ro)
+            self.ae(rv.numpy(), ro, msg=f"readonly bool array {dev}")
+            # Empty contiguous bool arrays succeed without error.
+            empty = np.zeros((0, 4), dtype=np.bool_)
+            ev = torch.from_numpy(empty)
+            self.assertEqual(tuple(ev.shape), (0, 4), f"empty bool shape {dev}")
+        both_devices(body)
+
     def test_from_numpy_wide_dtypes(self):
         # Unlike plain jt.array (which narrows), the torch-compat from_numpy
         # PRESERVES float64 and int64 (matching torch). This is the counterpart

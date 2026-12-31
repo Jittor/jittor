@@ -1250,13 +1250,18 @@ def from_numpy(arr, *, device=None):
     g = compatibility_owner(jt)
     Var = g.Var
     with tensor_frontend(Var, device=device if device is not None else "cpu"):
-        if (type(arr) is _numpy.ndarray and arr.dtype.kind in 'fiuc'
+        if (type(arr) is _numpy.ndarray and arr.dtype.kind in 'fiucb'
                 and arr.dtype.itemsize <= 8 and arr.dtype.isnative
                 and arr.flags.writeable and arr.flags.c_contiguous
                 and hasattr(arr, '__dlpack__')):
             # A contiguous NumPy CPU array can supply its capsule directly.
             # The native importer validates it and retains the storage owner.
-            v = jt.core.from_dlpack_capsule(arr.__dlpack__()).stop_grad()
+            try:
+                capsule = arr.__dlpack__()
+            except (TypeError, BufferError):
+                v = _array_keep_dtype(arr)
+            else:
+                v = jt.core.from_dlpack_capsule(capsule).stop_grad()
         else:
             v = _array_keep_dtype(arr)
         v.requires_grad_(False)
