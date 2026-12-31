@@ -853,13 +853,14 @@ class ConvTranspose1d(nn.Module):
     # rides the cuDNN memory-efficient path.
     def __init__(self, in_channels, out_channels, kernel_size, stride=1,
                  padding=0, output_padding=0, groups=1, bias=True,
-                 dilation=1, **k):
+                 dilation=1, device=None, dtype=None):
         super().__init__()
         import math as _math
         import jittor as _jt2
         def single(value):
             return tuple(value) if isinstance(value, (tuple, list)) else (value,)
 
+        init_dtype = _dtype_to_str(dtype) if dtype is not None else "float"
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.kernel_size = tuple(int(v) for v in single(kernel_size))
@@ -869,11 +870,11 @@ class ConvTranspose1d(nn.Module):
         self.dilation = tuple(int(v) for v in single(dilation))
         self.groups = groups
         self.weight = _jt2.init.invariant_uniform(
-            [in_channels, out_channels // groups, self.kernel_size[0]], dtype="float")
+            [in_channels, out_channels // groups, self.kernel_size[0]], dtype=init_dtype)
         if bias:
             fan = (in_channels // groups) * self.kernel_size[0]
             bound = 1.0 / _math.sqrt(fan) if fan > 0 else 0.0
-            self.bias = _jt2.init.uniform([out_channels], "float", -bound, bound)
+            self.bias = _jt2.init.uniform([out_channels], init_dtype, -bound, bound)
         else:
             self.bias = None
 
@@ -1450,14 +1451,17 @@ def _try_single_round_rms_norm(x, normalized_shape, weight, eps):
 
 
 class RMSNorm(nn.Module):
-    def __init__(self, normalized_shape, eps=None, elementwise_affine=True, **k):
+    def __init__(self, normalized_shape, eps=None, elementwise_affine=True,
+                 device=None, dtype=None):
         super().__init__()
         import jittor as _jt2
         if isinstance(normalized_shape, int):
             normalized_shape = (normalized_shape,)
         self.normalized_shape = tuple(normalized_shape)
         self.eps = eps
-        self.weight = _jt2.ones(normalized_shape) if elementwise_affine else None
+        init_dtype = _dtype_to_str(dtype) if dtype is not None else "float32"
+        self.weight = (_jt2.ones(self.normalized_shape, dtype=init_dtype)
+                       if elementwise_affine else None)
 
     @jt.no_grad()
     def reset_parameters(self):
@@ -1500,6 +1504,26 @@ def _act_fn(activation):
     return {"relu": nn.relu, "gelu": nn.gelu}.get(activation, nn.relu)
 
 
+def _transformer_seq_len(x, batch_first):
+    if x.ndim == 2:
+        return int(x.shape[0])
+    return int(x.shape[1] if batch_first else x.shape[0])
+
+
+def _detect_is_causal_mask(mask, is_causal=None, size=None):
+    make_causal = is_causal is True
+    if is_causal is None and mask is not None and mask.ndim >= 2:
+        sz = size if size is not None else int(mask.shape[-2])
+        causal_comparison = Transformer.generate_square_subsequent_mask(
+            sz, device=mask.device, dtype=mask.dtype
+        )
+        if tuple(int(s) for s in mask.shape) == tuple(int(s) for s in causal_comparison.shape):
+            make_causal = bool((mask == causal_comparison).all())
+        else:
+            make_causal = False
+    return make_causal
+
+
 class TransformerEncoderLayer(nn.Module):
     def __init__(self, d_model, nhead, dim_feedforward=2048, dropout=0.1,
                  activation="relu", layer_norm_eps=1e-5, batch_first=False,
@@ -1510,13 +1534,15 @@ class TransformerEncoderLayer(nn.Module):
         if dtype is not None:
             dtype_for_compute(dtype)
         super().__init__()
+        factory_kwargs = {"device": device, "dtype": dtype}
         self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout,
-                                               batch_first=batch_first, bias=bias)
-        self.linear1 = nn.Linear(d_model, dim_feedforward, bias=bias)
+                                               batch_first=batch_first, bias=bias,
+                                               **factory_kwargs)
+        self.linear1 = nn.Linear(d_model, dim_feedforward, bias=bias, **factory_kwargs)
         self.dropout = nn.Dropout(dropout)
-        self.linear2 = nn.Linear(dim_feedforward, d_model, bias=bias)
-        self.norm1 = nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias)
-        self.norm2 = nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias)
+        self.linear2 = nn.Linear(dim_feedforward, d_model, bias=bias, **factory_kwargs)
+        self.norm1 = nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias, **factory_kwargs)
+        self.norm2 = nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias, **factory_kwargs)
         self.dropout1 = nn.Dropout(dropout)
         self.dropout2 = nn.Dropout(dropout)
         self.norm_first = norm_first
@@ -1550,9 +1576,15 @@ class TransformerEncoder(nn.Module):
         self.norm = norm
 
     def execute(self, src, mask=None, src_key_padding_mask=None, is_causal=None):
+        batch_first = (
+            getattr(getattr(self.layers[0], "self_attn", None), "batch_first", False)
+            if len(self.layers) > 0 else False
+        )
+        is_causal = _detect_is_causal_mask(mask, is_causal, _transformer_seq_len(src, batch_first))
         out = src
         for layer in self.layers:
-            out = layer(out, src_mask=mask, src_key_padding_mask=src_key_padding_mask)
+            out = layer(out, src_mask=mask, src_key_padding_mask=src_key_padding_mask,
+                        is_causal=is_causal)
         if self.norm is not None:
             out = self.norm(out)
         return out
@@ -1568,16 +1600,19 @@ class TransformerDecoderLayer(nn.Module):
         if dtype is not None:
             dtype_for_compute(dtype)
         super().__init__()
+        factory_kwargs = {"device": device, "dtype": dtype}
         self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout,
-                                               batch_first=batch_first, bias=bias)
+                                               batch_first=batch_first, bias=bias,
+                                               **factory_kwargs)
         self.multihead_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout,
-                                                    batch_first=batch_first, bias=bias)
-        self.linear1 = nn.Linear(d_model, dim_feedforward, bias=bias)
+                                                    batch_first=batch_first, bias=bias,
+                                                    **factory_kwargs)
+        self.linear1 = nn.Linear(d_model, dim_feedforward, bias=bias, **factory_kwargs)
         self.dropout = nn.Dropout(dropout)
-        self.linear2 = nn.Linear(dim_feedforward, d_model, bias=bias)
-        self.norm1 = nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias)
-        self.norm2 = nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias)
-        self.norm3 = nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias)
+        self.linear2 = nn.Linear(dim_feedforward, d_model, bias=bias, **factory_kwargs)
+        self.norm1 = nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias, **factory_kwargs)
+        self.norm2 = nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias, **factory_kwargs)
+        self.norm3 = nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias, **factory_kwargs)
         self.dropout1 = nn.Dropout(dropout)
         self.dropout2 = nn.Dropout(dropout)
         self.dropout3 = nn.Dropout(dropout)
@@ -1622,11 +1657,17 @@ class TransformerDecoder(nn.Module):
     def execute(self, tgt, memory, tgt_mask=None, memory_mask=None,
                 tgt_key_padding_mask=None, memory_key_padding_mask=None,
                 tgt_is_causal=None, memory_is_causal=False):
+        batch_first = (
+            getattr(getattr(self.layers[0], "self_attn", None), "batch_first", False)
+            if len(self.layers) > 0 else False
+        )
+        tgt_is_causal = _detect_is_causal_mask(tgt_mask, tgt_is_causal, _transformer_seq_len(tgt, batch_first))
         out = tgt
         for layer in self.layers:
             out = layer(out, memory, tgt_mask=tgt_mask, memory_mask=memory_mask,
                         tgt_key_padding_mask=tgt_key_padding_mask,
                         memory_key_padding_mask=memory_key_padding_mask,
+                        tgt_is_causal=tgt_is_causal,
                         memory_is_causal=memory_is_causal)
         if self.norm is not None:
             out = self.norm(out)
@@ -1645,33 +1686,44 @@ class Transformer(nn.Module):
         if dtype is not None:
             dtype_for_compute(dtype)
         super().__init__()
+        factory_kwargs = {"device": device, "dtype": dtype}
         self.batch_first = batch_first
         self.d_model = d_model
         self.nhead = nhead
         if custom_encoder is not None:
             self.encoder = custom_encoder
         else:
-            el = nn.TransformerEncoderLayer(d_model, nhead, dim_feedforward, dropout,
-                                            activation, layer_norm_eps, batch_first, norm_first, bias)
-            self.encoder = nn.TransformerEncoder(el, num_encoder_layers,
-                                                 nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias))
+            el = nn.TransformerEncoderLayer(
+                d_model, nhead, dim_feedforward, dropout,
+                activation, layer_norm_eps, batch_first, norm_first, bias,
+                **factory_kwargs)
+            self.encoder = nn.TransformerEncoder(
+                el, num_encoder_layers,
+                nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias, **factory_kwargs))
         if custom_decoder is not None:
             self.decoder = custom_decoder
         else:
-            dl = nn.TransformerDecoderLayer(d_model, nhead, dim_feedforward, dropout,
-                                            activation, layer_norm_eps, batch_first, norm_first, bias)
-            self.decoder = nn.TransformerDecoder(dl, num_decoder_layers,
-                                                 nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias))
+            dl = nn.TransformerDecoderLayer(
+                d_model, nhead, dim_feedforward, dropout,
+                activation, layer_norm_eps, batch_first, norm_first, bias,
+                **factory_kwargs)
+            self.decoder = nn.TransformerDecoder(
+                dl, num_decoder_layers,
+                nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias, **factory_kwargs))
 
     def execute(self, src, tgt, src_mask=None, tgt_mask=None, memory_mask=None,
                 src_key_padding_mask=None, tgt_key_padding_mask=None,
                 memory_key_padding_mask=None, src_is_causal=None,
                 tgt_is_causal=None, memory_is_causal=False):
-        memory = self.encoder(src, mask=src_mask, src_key_padding_mask=src_key_padding_mask)
-        return self.decoder(tgt, memory, tgt_mask=tgt_mask, memory_mask=memory_mask,
-                            tgt_key_padding_mask=tgt_key_padding_mask,
-                            memory_key_padding_mask=memory_key_padding_mask,
-                            memory_is_causal=memory_is_causal)
+        memory = self.encoder(
+            src, mask=src_mask, src_key_padding_mask=src_key_padding_mask,
+            is_causal=src_is_causal)
+        return self.decoder(
+            tgt, memory, tgt_mask=tgt_mask, memory_mask=memory_mask,
+            tgt_key_padding_mask=tgt_key_padding_mask,
+            memory_key_padding_mask=memory_key_padding_mask,
+            tgt_is_causal=tgt_is_causal,
+            memory_is_causal=memory_is_causal)
 
     @staticmethod
     def generate_square_subsequent_mask(sz, device=None, dtype=None):
@@ -1686,9 +1738,11 @@ class Transformer(nn.Module):
 
 class SyncBatchNorm(nn.BatchNorm):
     def __init__(self, num_features, eps=1e-5, momentum=0.1, affine=True,
-                 track_running_stats=True, process_group=None, **kw):
+                 track_running_stats=True, process_group=None,
+                 device=None, dtype=None):
         super().__init__(num_features, eps=eps, momentum=momentum, affine=affine,
-                         sync=True, track_running_stats=track_running_stats, **kw)
+                         sync=True, track_running_stats=track_running_stats,
+                         device=device, dtype=dtype)
         object.__setattr__(self, "process_group", process_group)
     @classmethod
     def convert_sync_batchnorm(cls, module, process_group=None):
