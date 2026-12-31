@@ -504,10 +504,41 @@ def _group_size(group):
     return int(size() if callable(size) else size or 1)
 
 
+_UNINIT_PG_MSG = (
+    "Default process group has not been initialized, please make sure to call init_process_group."
+)
+
+
+def _is_world_registered(_context=None):
+    if _context is None:
+        _context = get_install_context(jt).state["distributed_api"]
+    world_group = _context["world_group"]
+    return bool(
+        _context["state"]["initialized"]
+        or _native_distributed_active()
+        or world_group in _context["pg_map"]
+    )
+
+
+def _require_default_group(_context=None):
+    if _context is None:
+        _context = get_install_context(jt).state["distributed_api"]
+    world_group = _context["world_group"]
+    if getattr(world_group, "_compat_destroyed", False):
+        raise RuntimeError(
+            "Default process group was destroyed; call init_process_group again"
+        )
+    if not _is_world_registered(_context):
+        raise ValueError(_UNINIT_PG_MSG)
+    return world_group
+
+
 def _require_supported_group(group, allow_subgroup=False, allow_nonmember=False):
     _context = get_install_context(jt).state["distributed_api"]
     world_group = _context["world_group"]
-    if getattr(world_group, "_compat_destroyed", False):
+    if group is None:
+        _require_default_group(_context)
+    elif getattr(world_group, "_compat_destroyed", False):
         raise RuntimeError(
             "Default process group was destroyed; call init_process_group again")
     if group == _NON_GROUP_MEMBER:
@@ -746,19 +777,90 @@ import types as _types
 import datetime as _datetime_c10d
 
 
-def _register_world(context, store):
+_KNOWN_C10D_BACKENDS = frozenset(
+    ("gloo", "nccl", "mpi", "hccl", "ucc", "xccl", "undefined")
+)
+
+
+def _validate_torch_backend(backend, check_availability=True):
+    if backend is None:
+        return "undefined"
+    raw = str(backend).strip()
+    if not raw or raw.lower() == "undefined":
+        return "undefined"
+    if "," in raw:
+        parts = [p.strip() for p in raw.split(",")]
+        for part in parts:
+            dev, sep, bk = part.partition(":")
+            if not sep or not dev.strip() or not bk.strip():
+                raise AssertionError(f"Unknown c10d backend type {raw.upper()}")
+            bk_low = bk.strip().lower()
+            if bk_low not in _KNOWN_C10D_BACKENDS:
+                raise AssertionError(f"Unknown backend type {bk.strip()}")
+        return raw.lower()
+    if ":" in raw:
+        dev, sep, bk = raw.partition(":")
+        if not dev.strip() or not bk.strip():
+            raise AssertionError(f"Unknown backend type {raw}")
+        name = bk.strip().lower()
+        if name not in _KNOWN_C10D_BACKENDS:
+            raise AssertionError(f"Unknown backend type {bk.strip()}")
+    else:
+        name = raw.lower()
+        if name not in _KNOWN_C10D_BACKENDS:
+            raise AssertionError(f"Unknown backend type {raw}")
+    if check_availability and not _native_distributed_active():
+        if name == "mpi" and not _api_dist_is_mpi_available():
+            raise RuntimeError(
+                "Distributed package doesn't have MPI built in. MPI is only "
+                "included if you build PyTorch from source on a host that has "
+                "MPI installed."
+            )
+        if name == "nccl":
+            target_ns = get_install_context(jt).target_namespace
+            cuda_mod = getattr(target_ns, "cuda", None)
+            has_gpu = (
+                bool(cuda_mod.is_available())
+                if cuda_mod is not None and hasattr(cuda_mod, "is_available")
+                else bool(getattr(jt, "has_cuda", False))
+            )
+            if not has_gpu:
+                raise ValueError(
+                    "ProcessGroupNCCL is only supported with GPUs, no GPUs found!"
+                )
+    return name if ":" not in raw else raw.lower()
+
+
+def _register_world(context, store, backend_name=None):
     state = context["state"]
     world = context["world_group"]
     state["initialized"] = True
     state["store"] = store
     world._compat_destroyed = False
     world._compat_destroyed_backend = None
-    context["pg_map"][world] = (world._get_backend_name(),)
+    if backend_name is not None:
+        if hasattr(world, "_backend_kind"):
+            world._backend_kind = backend_name
+        _process_group._STATE["backend"] = backend_name
+    effective_backend = (
+        backend_name
+        if backend_name is not None
+        else world._get_backend_name()
+    )
+    context["pg_map"][world] = (effective_backend,)
+    dist_mod = context.get("dist")
+    if dist_mod is not None:
+        if hasattr(dist_mod, "GroupMember"):
+            dist_mod.GroupMember.WORLD = world
+        if hasattr(dist_mod, "group"):
+            dist_mod.group.WORLD = world
 
 
 def _init_process_group(*args, **kwargs):
     _context = get_install_context(jt).state["distributed_api"]
     state = _context['state']
+    if state["initialized"]:
+        raise ValueError("trying to initialize the default process group twice!")
     world_group = _context['world_group']
     rank_arg = kwargs.get("rank", -1)
     world_arg = kwargs.get("world_size", -1)
@@ -768,10 +870,23 @@ def _init_process_group(*args, **kwargs):
     store = kwargs.get("store")
     if store is not None and init_method is not None:
         raise ValueError("init_process_group accepts store or init_method, not both")
+    backend = kwargs.get("backend", args[0] if args else None)
+    validated_backend = _validate_torch_backend(backend)
+    backend_name = str(backend).lower() if backend is not None else None
+    gloo_requested = _process_group._is_gloo_request(backend_name)
+    owned_backend = getattr(world_group, "_compat_destroyed_backend", None)
     if init_method is not None:
         store, requested_rank, requested_world_size = next(
-            _store_rendezvous(
+            _rendezvous(
                 init_method, rank=rank_arg, world_size=world_arg,
+                timeout=kwargs.get("timeout"),
+            )
+        )
+    elif (store is None and not _native_distributed_active()
+          and owned_backend is None and gloo_requested):
+        store, requested_rank, requested_world_size = next(
+            _rendezvous(
+                "env://", rank=rank_arg, world_size=world_arg,
                 timeout=kwargs.get("timeout"),
             )
         )
@@ -783,14 +898,7 @@ def _init_process_group(*args, **kwargs):
         requested_rank = int(
             os.environ.get("RANK", 0) if int(rank_arg) < 0 else rank_arg
         )
-    backend = kwargs.get("backend", args[0] if args else None)
-    backend_name = str(backend).lower() if backend is not None else None
-    gloo_requested = _process_group._is_gloo_request(backend_name)
-    # A launcher-owned HCCL/NCCL/MPI communicator survives logical WORLD
-    # destruction until process exit. Re-register that live runtime instead
-    # of attempting the separate dynamic (NCCL-only) bootstrap path.
-    owned_backend = getattr(world_group, "_compat_destroyed_backend", None)
-    if getattr(world_group, "_compat_destroyed", False) and owned_backend is not None:
+    if owned_backend is not None:
         if (backend_name is not None
                 and not _backend_matches_active(backend_name, owned_backend)):
             raise RuntimeError(
@@ -802,6 +910,7 @@ def _init_process_group(*args, **kwargs):
             rank=requested_rank, world_size=requested_world_size,
             timeout=kwargs.get("timeout"),
         )
+        validated_backend = owned_backend
     if gloo_requested and not _native_distributed_active():
         _process_group.init_process_group(
             backend="gloo",
@@ -811,7 +920,7 @@ def _init_process_group(*args, **kwargs):
             world_size=requested_world_size,
             timeout=kwargs.get("timeout"),
         )
-        _register_world(_context, _process_group.get_default_store())
+        _register_world(_context, _process_group.get_default_store(), "gloo")
         return None
     timeout = kwargs.get("timeout", args[2] if len(args) > 2 else None)
     device_id = kwargs.get("device_id", args[8] if len(args) > 8 else None)
@@ -833,6 +942,7 @@ def _init_process_group(*args, **kwargs):
             "multi-rank torch.distributed requires launching Jittor with "
             "jittor.distributed.launch or explicit dynamic bootstrap"
         )
+    final_backend = validated_backend
     if _native_distributed_active():
         active_backend = world_group._get_backend_name()
         if backend_name is not None and not _backend_matches_active(
@@ -846,7 +956,18 @@ def _init_process_group(*args, **kwargs):
             raise RuntimeError("torch/Jittor distributed world-size mismatch")
         if "rank" in kwargs and requested_rank != _distributed_rank():
             raise RuntimeError("torch/Jittor distributed rank mismatch")
-    _register_world(_context, store)
+        if active_backend and active_backend != "undefined":
+            final_backend = active_backend
+    else:
+        _process_group._STATE.update({
+            "initialized": True,
+            "destroyed": False,
+            "backend": final_backend,
+            "rank": requested_rank,
+            "world_size": requested_world_size,
+            "store": store,
+        })
+    _register_world(_context, store, final_backend)
     state.pop("nccl_barrier", None)
     state.pop("nccl_barrier_sequence", None)
     if bootstrapped and store is not None and _api_dist_get_backend() == "nccl":
@@ -861,19 +982,27 @@ def _destroy_process_group(group=None):
     _context = get_install_context(jt).state["distributed_api"]
     state = _context['state']
     world_group = _context['world_group']
-    if group is not None and group is not world_group:
+    if group is None:
+        if not _is_world_registered(_context):
+            raise AssertionError("Process group cannot be None")
+    elif group is not world_group:
+        if group == _NON_GROUP_MEMBER:
+            return None
+        if group not in _context['pg_map']:
+            raise AssertionError("Process group cannot be None")
         _process_group.destroy_process_group(group)
         _context['pg_map'].pop(group, None)
         return None
     state.pop("nccl_barrier", None)
     state.pop("nccl_barrier_sequence", None)
 
-    # Both layers must forget WORLD. Otherwise is_initialized() rediscovers
-    # the native registration after only the Torch-facing state is cleared.
-    # Backend communicators remain process-owned, as in the native API.
     native_store = _process_group.get_default_store()
+    has_live_multi_comm = (
+        _native_distributed_active()
+        and (_process_group._runtime_distributed() or _process_group.get_world_size() > 1)
+    )
     active_backend = (_process_group.get_backend()
-                      if _native_distributed_active()
+                      if has_live_multi_comm
                       else getattr(world_group, "_compat_destroyed_backend", None))
     if active_backend == "nccl" and _process_group.is_initialized():
         jt.compile_extern.cancel_pending_nccl()
@@ -888,11 +1017,16 @@ def _destroy_process_group(group=None):
             close()
     state["store"] = None
     state["initialized"] = False
-    world_group._compat_destroyed = True
+    world_group._compat_destroyed = False
     world_group._compat_destroyed_backend = (
         active_backend if active_backend in ("hccl", "nccl", "mpi") else None)
     _context['pg_map'].clear()
-    _context['pg_map'][world_group] = ("undefined",)
+    dist_mod = _context.get("dist")
+    if dist_mod is not None:
+        if hasattr(dist_mod, "GroupMember"):
+            dist_mod.GroupMember.WORLD = None
+        if hasattr(dist_mod, "group"):
+            dist_mod.group.WORLD = None
     return None
 
 
@@ -900,12 +1034,24 @@ def _get_rank(group=None):
     if group == _NON_GROUP_MEMBER:
         return -1
     if group is None:
+        _require_default_group()
         return _distributed_rank()
+    _context = get_install_context(jt).state["distributed_api"]
+    if group not in _context["pg_map"]:
+        raise ValueError(f"Group {group} is not registered.")
     rank = getattr(group, "rank", None)
     return int(rank() if callable(rank) else rank or 0)
 
 
 def _get_world_size(group=None):
+    if group == _NON_GROUP_MEMBER:
+        return -1
+    if group is None:
+        _require_default_group()
+        return _distributed_world_size()
+    _context = get_install_context(jt).state["distributed_api"]
+    if group not in _context["pg_map"]:
+        raise ValueError(f"Group {group} is not registered.")
     return _group_size(group)
 
 
@@ -1156,7 +1302,7 @@ def _broadcast(tensor, src=0, group=None, async_op=False, group_src=None):
     if group is not None and _get_rank(group) < 0:
         return _collective_result(tensor, async_op, issued=False)
     root = int(src if group_src is None else
-               _api_dist_get_global_rank(group, group_src))
+               _api_dist_get_global_rank(_require_default_group() if group is None else group, group_src))
     if (size > 1 and isinstance(tensor, jt.Var)
             and getattr(tensor, "_torch_wrapper_meta", None) is None):
         nccl, handle = _nccl_direct_target(group)
@@ -1279,47 +1425,67 @@ def _gather_object(obj, object_gather_list=None, dst=0, group=None,
     return None
 
 
+_GLOO_SUBGROUP_SEQ = 0
+
+
 def _new_group(ranks=None, *args, **kwargs):
+    global _GLOO_SUBGROUP_SEQ
+    return_nonmember = bool(kwargs.pop("_return_nonmember_token", True))
     _require_supported_group(None, allow_subgroup=True)
     _context = get_install_context(jt).state["distributed_api"]
     pg_map = _context["pg_map"]
     req_backend = kwargs.get("backend", args[1] if len(args) > 1 else None)
-    req_backend_str = str(req_backend).strip().lower() if req_backend is not None else ""
+    if req_backend is not None:
+        validated_sub_backend = _validate_torch_backend(req_backend)
+    else:
+        validated_sub_backend = None
+    req_backend_str = (
+        validated_sub_backend
+        if validated_sub_backend is not None
+        else _api_dist_get_backend()
+    )
+    world_sz = _distributed_world_size()
+    my_rank = _distributed_rank()
+    normalized = (
+        tuple(range(world_sz))
+        if ranks is None else tuple(int(rank) for rank in ranks)
+    )
+    if not normalized:
+        raise ValueError("process group ranks cannot be empty")
+    if len(set(normalized)) != len(normalized):
+        raise ValueError("process group ranks must be unique")
+    if any(rank < 0 or rank >= world_sz for rank in normalized):
+        raise ValueError("process group rank is outside WORLD")
+
     store = _context["state"].get("store")
-    if req_backend_str == "gloo" and store is not None:
-        normalized = (
-            tuple(range(_distributed_world_size()))
-            if ranks is None else tuple(int(rank) for rank in ranks)
-        )
-        if not normalized:
-            raise ValueError("process group ranks cannot be empty")
-        if len(set(normalized)) != len(normalized):
-            raise ValueError("process group ranks must be unique")
-        if any(rank < 0 or rank >= _distributed_world_size() for rank in normalized):
-            raise ValueError("process group rank is outside WORLD")
-        if len(normalized) > 1:
-            from jittor.distributed.gloo import GlooCommunicator
-            group = _JittorProcessGroup(normalized, "subgroup")
-            seq = _context["state"].get("gloo_subgroup_seq", 0) + 1
-            _context["state"]["gloo_subgroup_seq"] = seq
-            group._backend_kind = "gloo"
-            group._backend_handle = seq
-            local_rank = group.rank()
-            if local_rank >= 0:
-                timeout = float(os.environ.get("JT_RENDEZVOUS_TIMEOUT_S", "300"))
-                group._gloo_comm = GlooCommunicator(
-                    store,
-                    rank=local_rank,
-                    world_size=len(normalized),
-                    prefix="jittor/torch/gloo/subgroup/{}".format(seq),
-                    timeout=timeout,
-                )
-            _process_group._STATE["pg_map"][group] = (group._get_backend_name(),)
-            pg_map[group] = (group._get_backend_name(),)
-            return group
-    # Let the native owner validate membership and track the communicator
-    # so destroying WORLD also closes any live Gloo subgroups.
+    if req_backend_str == "gloo" and store is not None and len(normalized) > 1:
+        _GLOO_SUBGROUP_SEQ += 1
+        seq = _GLOO_SUBGROUP_SEQ
+        if my_rank not in normalized and return_nonmember:
+            return _NON_GROUP_MEMBER
+        from jittor.distributed.gloo import GlooCommunicator
+        group = _JittorProcessGroup(normalized, "subgroup")
+        group._backend_kind = "gloo"
+        group._backend_handle = seq
+        local_rank = group.rank()
+        if local_rank >= 0:
+            timeout = float(os.environ.get("JT_RENDEZVOUS_TIMEOUT_S", "300"))
+            group._gloo_comm = GlooCommunicator(
+                store,
+                rank=local_rank,
+                world_size=len(normalized),
+                prefix="jittor/torch/gloo/subgroup/{}".format(seq),
+                timeout=timeout,
+            )
+        _process_group._STATE["pg_map"][group] = ("gloo",)
+        pg_map[group] = ("gloo",)
+        return group
+
+    if my_rank not in normalized and return_nonmember:
+        return _NON_GROUP_MEMBER
     group = _process_group.new_group(ranks)
+    if validated_sub_backend is not None and hasattr(group, "_backend_kind"):
+        group._backend_kind = validated_sub_backend
     pg_map[group] = (group._get_backend_name(),)
     return group
 
@@ -1347,8 +1513,7 @@ class P2POp:
 
 
 def _p2p_group(group):
-    _context = get_install_context(jt).state["distributed_api"]
-    return _context['world_group'] if group is None else group
+    return _require_default_group() if group is None else group
 
 
 def _p2p_peer_argument(rank, group_rank, group, role):
@@ -1455,7 +1620,7 @@ def _new_subgroups_by_enumeration(ranks_per_subgroup_list=None, *args, **kwargs)
     try:
         with ExitStack() as rollback:
             for members in groups:
-                group = _new_group(members, *args, **kwargs)
+                group = _new_group(members, *args, _return_nonmember_token=False, **kwargs)
                 rollback.callback(_destroy_process_group, group)
                 process_groups.append(group)
                 if rank in members:
@@ -1768,9 +1933,83 @@ class _RendezvousModule(_types.ModuleType):
         return self.rendezvous(*args, **kwargs)
 
 
+def _extract_rdv_int(explicit, query_vals, env_name):
+    if explicit is not None and int(explicit) >= 0:
+        return int(explicit)
+    if query_vals:
+        return int(query_vals[0])
+    if env_name is not None and env_name in os.environ:
+        return int(os.environ[env_name])
+    return None
+
+
 def _rendezvous(url, rank=-1, world_size=-1, **kwargs):
+    from urllib.parse import parse_qs, urlparse
+    parsed = urlparse(str(url))
+    scheme = parsed.scheme
+    if scheme not in ("env", "tcp", "file"):
+        label = f"{scheme}://" if scheme else str(url)
+        raise RuntimeError(f"No rendezvous handler for {label}")
+    query = parse_qs(parsed.query)
+    if scheme == "env":
+        resolved_rank = _extract_rdv_int(rank, query.get("rank"), "RANK")
+        if resolved_rank is None:
+            raise ValueError(
+                "Error initializing torch.distributed using env:// rendezvous: "
+                "environment variable RANK expected, but not set"
+            )
+        resolved_world = _extract_rdv_int(world_size, query.get("world_size"), "WORLD_SIZE")
+        if resolved_world is None:
+            raise ValueError(
+                "Error initializing torch.distributed using env:// rendezvous: "
+                "environment variable WORLD_SIZE expected, but not set"
+            )
+        if "MASTER_ADDR" not in os.environ or not os.environ["MASTER_ADDR"]:
+            raise ValueError(
+                "Error initializing torch.distributed using env:// rendezvous: "
+                "environment variable MASTER_ADDR expected, but not set"
+            )
+        if "MASTER_PORT" not in os.environ or not os.environ["MASTER_PORT"]:
+            raise ValueError(
+                "Error initializing torch.distributed using env:// rendezvous: "
+                "environment variable MASTER_PORT expected, but not set"
+            )
+    elif scheme == "file":
+        if query.get("rank") and rank is not None and int(rank) >= 0:
+            raise AssertionError("rank specified both in URL and as argument")
+        if query.get("world_size") and world_size is not None and int(world_size) >= 0:
+            raise AssertionError("world_size specified both in URL and as argument")
+        resolved_rank = _extract_rdv_int(rank, query.get("rank"), None)
+        if resolved_rank is None:
+            raise ValueError(
+                "Error initializing torch.distributed using file:// rendezvous: "
+                "rank parameter missing"
+            )
+        resolved_world = _extract_rdv_int(world_size, query.get("world_size"), None)
+        if resolved_world is None:
+            raise ValueError(
+                "Error initializing torch.distributed using file:// rendezvous: "
+                "world_size parameter missing"
+            )
+    else:
+        if query.get("rank") and rank is not None and int(rank) >= 0:
+            raise AssertionError("rank specified both in URL and as argument")
+        if query.get("world_size") and world_size is not None and int(world_size) >= 0:
+            raise AssertionError("world_size specified both in URL and as argument")
+        resolved_rank = _extract_rdv_int(rank, query.get("rank"), None)
+        if resolved_rank is None:
+            raise ValueError(
+                "Error initializing torch.distributed using tcp:// rendezvous: "
+                "rank parameter missing"
+            )
+        resolved_world = _extract_rdv_int(world_size, query.get("world_size"), None)
+        if resolved_world is None:
+            raise ValueError(
+                "Error initializing torch.distributed using tcp:// rendezvous: "
+                "world_size parameter missing"
+            )
     yield from _store_rendezvous(
-        url, rank=rank, world_size=world_size,
+        url, rank=resolved_rank, world_size=resolved_world,
         timeout=kwargs.get("timeout"),
     )
 
@@ -1936,38 +2175,70 @@ def _api_dist_is_initialized(*a, **k):
 
 def _api_dist_get_backend(group=None):
     _context = get_install_context(jt).state["distributed_api"]
-    world_group = _context['world_group']
-    return group._get_backend_name() if group is not None and hasattr(group, '_get_backend_name') else world_group._get_backend_name()
+    if group is None:
+        world_group = _require_default_group(_context)
+        entry = _context["pg_map"].get(world_group)
+        return entry[0] if entry else world_group._get_backend_name()
+    if group == _NON_GROUP_MEMBER or group not in _context["pg_map"]:
+        raise ValueError(f"Invalid process group specified: {group}")
+    entry = _context["pg_map"].get(group)
+    if entry:
+        return entry[0]
+    return group._get_backend_name() if hasattr(group, "_get_backend_name") else "undefined"
 
 
-def _api_dist_get_global_rank(group=None, group_rank=0):
-    return int(group_rank) if group is None or getattr(group, 'ranks', None) is None else int(group.ranks[int(group_rank)])
+def _api_dist_get_global_rank(group, group_rank):
+    _context = get_install_context(jt).state["distributed_api"]
+    if group is None or group == _NON_GROUP_MEMBER or group not in _context["pg_map"]:
+        raise ValueError(
+            f"Group {group} is not registered, please create group with torch.distributed.new_group API"
+        )
+    ranks = _api_dist_get_process_group_ranks(group)
+    idx = int(group_rank)
+    if not (0 <= idx < len(ranks)):
+        raise ValueError(f"Group rank {group_rank} is not part of group {group}")
+    return int(ranks[idx])
 
 
 def _api_dist_get_group_rank(group, global_rank):
+    _context = get_install_context(jt).state["distributed_api"]
+    if group is None or group == _NON_GROUP_MEMBER or group not in _context["pg_map"]:
+        raise ValueError(
+            f"Group {group} is not registered, please create group with torch.distributed.new_group API"
+        )
     ranks = _api_dist_get_process_group_ranks(group)
     try:
         return int(ranks.index(int(global_rank)))
     except ValueError as exc:
-        raise ValueError(f'Global rank {global_rank} is not part of group ranks {ranks}') from exc
+        raise ValueError(f"Global rank {global_rank} is not part of group {group}") from exc
 
 
-def _api_get_node_local_rank(fallback_rank=0):
-    """Torch's ``get_node_local_rank``: LOCAL_RANK, then the caller's fallback.
-
-    ``fallback_rank=None`` asks for the global rank, which is what torch does
-    when a launcher sets no ``LOCAL_RANK``.
-    """
-    local_rank = os.environ.get("LOCAL_RANK")
-    if local_rank is not None and str(local_rank).strip() != "":
-        return int(local_rank)
-    if fallback_rank is None:
-        return int(_distributed_rank())
-    return int(fallback_rank)
+def _api_get_node_local_rank(fallback_rank: int | None = None) -> int:
+    if "LOCAL_RANK" in os.environ:
+        return int(os.environ["LOCAL_RANK"])
+    if fallback_rank is not None:
+        return int(fallback_rank)
+    raise RuntimeError(
+        "LOCAL_RANK is not in the environment. Consider passing fallback_rank to "
+        "allow `get_node_local_rank` to work, assuming you are not running in a "
+        "multi-device context and want the code to run locally instead."
+    )
 
 
 def _api_dist_get_process_group_ranks(group=None):
-    return list(range(_distributed_world_size())) if group is None or getattr(group, 'ranks', None) is None else list(group.ranks)
+    _context = get_install_context(jt).state["distributed_api"]
+    if group is None:
+        _require_default_group(_context)
+        return list(range(_distributed_world_size()))
+    if group == _NON_GROUP_MEMBER or group not in _context["pg_map"]:
+        raise ValueError(
+            f"Group {group} is not registered, please create group with torch.distributed.new_group API"
+        )
+    return (
+        list(range(_distributed_world_size()))
+        if getattr(group, "ranks", None) is None
+        else list(group.ranks)
+    )
 
 
 def _api_dist_is_torchelastic_launched(*a, **k):
@@ -1979,9 +2250,7 @@ def _api_c10d_is_xccl_available(*a, **k):
 
 
 def _api_c10d_get_default_group(*a, **k):
-    _context = get_install_context(jt).state["distributed_api"]
-    world_group = _context['world_group']
-    return world_group
+    return _require_default_group()
 
 
 def _api_c10d_get_default_store(*a, **k):
@@ -2114,11 +2383,10 @@ def _install_distributed(g, registry=None):
     # Executable leaves need a filesystem spec for ``python -m``; publishing
     # a synthetic module in the registry alone cannot provide that entry point.
     dist.__path__ = [os.path.join(os.path.dirname(__file__), "..", "distributed_cli")]
-    state = {"initialized": _native_distributed_active(), "store": None}
-    # init_process_group attaches its communicator to this stable object.
-    # An independent WORLD here silently makes explicit Gloo reductions local.
+    init_active = _native_distributed_active()
+    state = {"initialized": init_active, "store": None}
     world_group = _process_group.get_default_group()
-    pg_map = {world_group: (world_group._get_backend_name(),)}
+    pg_map = {world_group: (world_group._get_backend_name(),)} if init_active else {}
     get_install_context(g).state["distributed_api"] = MappingProxyType({
         "state": state, "world_group": world_group, "pg_map": pg_map, "dist": dist,
     })
@@ -2163,9 +2431,10 @@ def _install_distributed(g, registry=None):
     dist.ReduceOp = getattr(dist, "ReduceOp", _ReduceOp)
     if not hasattr(dist.ReduceOp, "RedOpType"):
         dist.ReduceOp.RedOpType = dist.ReduceOp
+    initial_world = world_group if init_active else None
     dist.GroupMember = type(
-        "GroupMember", (), {"WORLD": world_group, "NON_GROUP_MEMBER": _NON_GROUP_MEMBER})
-    dist.group = type("group", (), {"WORLD": world_group})
+        "GroupMember", (), {"WORLD": initial_world, "NON_GROUP_MEMBER": _NON_GROUP_MEMBER})
+    dist.group = type("group", (), {"WORLD": initial_world})
 
     for sub in ("tensor", "fsdp", "device_mesh", "algorithms", "_composable",
                 "checkpoint", "_shard", "nn"):

@@ -212,6 +212,14 @@ def _consume_prefix_in_state_dict_if_present(state_dict, prefix):
             metadata[renamed] = metadata.pop(key)
 
 
+import types as _types_parallel_pkg
+
+
+class _CallableDataParallelModule(_types_parallel_pkg.ModuleType):
+    def __call__(self, *args, **kwargs):
+        return _extra_api._parallel_data_parallel(*args, **kwargs)
+
+
 def _install_nn_extras(nn, registry=None):
     # Activation modules torch has that jittor.nn may lack.
     active_registry = registry_for(jt, registry)
@@ -353,12 +361,15 @@ def _install_nn_extras(nn, registry=None):
     parallel_mod.DataParallel = getattr(parallel_mod, "DataParallel", _DataParallel)
     parallel_dp_mod = _modules.get("torch.nn.parallel.data_parallel")
     if parallel_dp_mod is None:
-        parallel_dp_mod = _types_nn_private.ModuleType("torch.nn.parallel.data_parallel")
+        parallel_dp_mod = _CallableDataParallelModule("torch.nn.parallel.data_parallel")
         _modules["torch.nn.parallel.data_parallel"] = parallel_dp_mod
+    elif not isinstance(parallel_dp_mod, _CallableDataParallelModule):
+        parallel_dp_mod.__class__ = _CallableDataParallelModule
     dp = parallel_mod.DataParallel
     dp.__module__ = parallel_dp_mod.__name__
     dp.__name__ = dp.__qualname__ = "DataParallel"
     parallel_dp_mod.DataParallel = dp
+    parallel_dp_mod.data_parallel = _extra_api._parallel_data_parallel
     parallel_mod.data_parallel = parallel_dp_mod
     parallel_mod.DistributedDataParallel = getattr(
         parallel_mod, "DistributedDataParallel", _DistributedDataParallel)

@@ -2047,8 +2047,8 @@ torch.distributed.gather_object	dst	接收对象列表的全局进程编号，�
 torch.distributed.gather_object	group_dst	可选的组内目标编号，指定后优先于 dst。	Optional group-local destination rank. Takes precedence over dst.
 torch.distributed.gather_object	object_gather_list	目标进程须提供长度至少为组大小的列表。其他进程须传 None。	List with at least one slot per member on the destination. All other ranks must pass None.
 torch.distributed.get_backend	@return	返回组的后端名称字符串。缺少后端信息时可能返回默认名称 mpi，可另用 is_initialized() 检查初始化状态。	Returns the group’s backend name as a string. The name can default to mpi when backend information is missing. Check initialization separately with is_initialized().
-torch.distributed.get_node_local_rank	@return	返回非空环境变量 LOCAL_RANK 的整数值。变量缺失或为空时按 fallback_rank 取值。	Returns the integer value of a nonempty LOCAL_RANK environment variable. Missing or empty values use fallback_rank.
-torch.distributed.get_node_local_rank	fallback_rank	备用整数编号，默认 0。传 None 时使用全局进程编号。	Fallback integer rank, defaulting to 0. Pass None to use the global rank.
+torch.distributed.get_node_local_rank	@return	返回环境变量 LOCAL_RANK 的整数值；未设置时若提供了非 None 的 fallback_rank 则返回其整数值，否则抛出 RuntimeError。	Returns the integer value of LOCAL_RANK from the environment, or int(fallback_rank) when fallback_rank is not None; raises RuntimeError otherwise.
+torch.distributed.get_node_local_rank	fallback_rank	当环境变量 LOCAL_RANK 未设置时使用的可选备用整数编号，默认 None。	Optional fallback integer rank used when LOCAL_RANK is not set in the environment, defaulting to None.
 torch.distributed.group	@return	通过类属性 group.WORLD 访问默认 ProcessGroup，无须实例化。	Access the default ProcessGroup through the group.WORLD class attribute without creating an instance.
 torch.distributed.init_device_mesh	@note	可用关键字 _init_backend=False 跳过创建子组通信器。	Pass _init_backend=False to skip subgroup communicator creation.
 torch.distributed.init_device_mesh	@return	返回 DeviceMesh，从全局编号 0 开始按行优先顺序填充指定形状。	Returns a DeviceMesh filled in row-major order with consecutive global ranks starting at 0.
@@ -2251,8 +2251,11 @@ torch.nn.CrossMapLRN2d	alpha	邻域平方和的系数为 alpha 除以 size。	Th
 torch.nn.CrossMapLRN2d	beta	归一化分母的幂指数。	Exponent applied to the normalization denominator.
 torch.nn.CrossMapLRN2d	k	求幂前加到缩放后平方和的常数。	Constant added to the scaled sum of squares before exponentiation.
 torch.nn.CrossMapLRN2d	size	通道窗口的大小，取正整数。	Positive channel window size.
-torch.nn.DataParallel	@return	兼容包装器。调用时将全部位置和关键字参数直接交给 module 并返回其结果。构造时多余参数被忽略，不执行跨设备拆分或复制。	Compatibility wrapper forwarding all call arguments to module and returning its result. Extra constructor arguments are ignored. It does not scatter inputs or replicate the module across devices.
+torch.nn.DataParallel	@return	数据并行包装器。在存在 CUDA 设备时将输入沿 dim 拆分到 device_ids 并将结果合并到 output_device；无 CUDA 时保留 device_ids=[] 并直接转发给 module。	Data-parallel wrapper that scatters inputs along dim across device_ids and gathers outputs onto output_device when CUDA is available, or sets device_ids=[] and forwards directly to module on CPU-only hosts.
+torch.nn.DataParallel	device_ids	参与数据并行的 CUDA 设备列表，默认使用全部可见 CUDA 设备。	CUDA devices participating in data parallelism, defaulting to all visible CUDA devices.
+torch.nn.DataParallel	dim	切分输入与合并输出所沿的批次维度，默认 0。	Batch dimension along which inputs are scattered and outputs are gathered, defaulting to 0.
 torch.nn.DataParallel	module	需要包装的模块实例，可通过包装器的 module 属性访问。	Module instance to wrap, accessible through the wrapper’s module attribute.
+torch.nn.DataParallel	output_device	合并输出所在的设备，默认取 device_ids[0]。	Destination device for gathered outputs, defaulting to device_ids[0].
 torch.nn.Dropout1d	@return	逐通道丢弃层，输入为 (N, C, L)，可省略 N。训练时每个样本独立将整个通道置零，保留的通道除以 1 − p。输出形状不变。	Channel dropout layer for (N, C, L) input with optional N. Training drops entire channels independently per sample and divides retained channels by 1 − p. Output shape is unchanged.
 torch.nn.Dropout2d	@note	可通过额外关键字 is_train 设置初始训练状态，默认启用训练。	The extra is_train keyword sets the initial training state, enabled by default.
 torch.nn.Dropout3d	@return	逐通道丢弃层，输入为 (N, C, D, H, W)，可省略 N。训练时每个样本独立将整个通道置零，保留的通道除以 1 − p。输出形状不变。	Channel dropout layer for (N, C, D, H, W) input with optional N. Training drops entire channels independently per sample and divides retained channels by 1 − p. Output shape is unchanged.

@@ -94,7 +94,12 @@ def test_installer_and_bootstrap_bind_stable_implementations():
         assert pickle.loads(pickle.dumps(implementation)) is implementation
     assert dist.ProcessGroup is owner._JittorProcessGroup
     assert dist.distributed_c10d.Work is owner._JittorWork
-    assert dist.distributed_c10d._get_default_group() is dist.group.WORLD
+    if dist.is_initialized():
+        assert dist.distributed_c10d._get_default_group() is dist.group.WORLD
+    else:
+        assert dist.group.WORLD is None
+        with pytest.raises(ValueError, match="Default process group has not been initialized"):
+            dist.distributed_c10d._get_default_group()
 
 
 def test_group_creation_and_rank_maps(distributed_state, monkeypatch):
