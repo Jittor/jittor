@@ -206,7 +206,8 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
     # parameters, accumulation, create_graph and custom Python protocols keep
     # the loop below.
     param_groups = opt.param_groups
-    if not create_graph:
+    has_sparse_grad = any(getattr(gv, "is_sparse", False) for gv in grad_by_id.values())
+    if not create_graph and not has_sparse_grad:
         frontend = get_install_context(_owner.jt).target_namespace
         published = _owner.jt.core._try_publish_fresh_gradients(
             param_groups, grad_by_id, filled_param_ids,
@@ -266,11 +267,24 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
                     continue
                 stored = existing
             else:
-                if not create_graph and not g.is_stop_grad():
-                    g = g.stop_grad()
-                if not isinstance(existing, _NativeVar):
-                    existing = getattr(p, "_torch_grad", None)
-                if isinstance(existing, _NativeVar) and existing.shape == g.shape:
+                if getattr(g, "is_sparse", False):
+                    if existing is None:
+                        existing = getattr(p, "_torch_grad", None)
+                    if existing is None:
+                        stored = g
+                    elif getattr(existing, "is_sparse", False):
+                        existing += g
+                        stored = existing
+                    else:
+                        raise RuntimeError("Trying to accumulate a sparse gradient into a dense gradient")
+                else:
+                    if not create_graph and not g.is_stop_grad():
+                        g = g.stop_grad()
+                    if not isinstance(existing, _NativeVar):
+                        existing = getattr(p, "_torch_grad", None)
+                    if getattr(existing, "is_sparse", False):
+                        raise RuntimeError("Trying to accumulate a dense gradient into a sparse gradient")
+                if not getattr(g, "is_sparse", False) and isinstance(existing, _NativeVar) and existing.shape == g.shape:
                     if create_graph:
                         stored = existing + g
                     else:
@@ -283,7 +297,7 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
                             g = existing + g
                             existing.update(g)
                             stored = existing
-                else:
+                elif not getattr(g, "is_sparse", False):
                     stored = g
             if i >= g_len:
                 while g_len <= i:
@@ -581,48 +595,52 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
                 pending_grads.append(self)
             if len(pending_grads) >= 2 or (_defer_fwd_sync and pending_grads):
                 _owner.jt.sync(pending_grads, False, False)
-        if prepared and _fsdp2_backward is None and len(opt_ids) == len(leaves):
+        has_pending_sparse = any(
+            p.__dict__.get("_torch_pending_sparse_grads") for p in leaves
+        )
+        if prepared and not has_pending_sparse and _fsdp2_backward is None and len(opt_ids) == len(leaves):
             grad_by_id = {id(p): gr for p, gr in zip(leaves, grads) if gr is not None}
         else:
             grad_by_id = {}
             for p, gr in zip(leaves, grads):
+                pending_sp = p.__dict__.pop("_torch_pending_sparse_grads", None) if has_pending_sparse else None
                 if gr is None:
                     if (id(p) not in opt_ids and id(p) not in retained_ids
                             and not tensor_state.leaf_params.is_weak(id(p))):
                         tensor_state.leaf_params.pop(id(p), None)
                     continue
-                # torch's AccumulateGrad gives a leaf a grad of the leaf's own dtype.
-                # jt.grad does not: under autocast a float32 weight read by a
-                # float16 op comes back with a float16 grad, and AdamW's
-                # (1 - beta2) * g * g then underflows in float16 -- an lr / eps step,
-                # NaN on the next forward (test_torch_amp_training_loop.py).
-                if not prepared:
+                if pending_sp:
+                    if len(pending_sp) == 1:
+                        gr = pending_sp[0]
+                    else:
+                        acc_sp = pending_sp[0].clone()
+                        for extra_sp in pending_sp[1:]:
+                            acc_sp += extra_sp
+                        gr = acc_sp
+                elif not prepared:
                     if gr.dtype != p.dtype:
                         gr = gr.cast(p.dtype)
                     if not create_graph:
                         gr = gr.detach()
                 grad_by_id[id(p)] = gr
                 if id(p) not in opt_ids:
-                    # non-optimizer leaf (retain_grad screenspace etc.): accumulate
-                    # onto .grad like torch (zeroed externally / per render).
-                    #
-                    # In place, the way torch's AccumulateGrad does it: when .grad
-                    # already exists, torch adds into that very tensor. Rebuilding it
-                    # with ``prev + gr`` is numerically identical but hands back a new
-                    # object, and a caller that already holds the previous ``.grad``
-                    # (a training loop keeping ``[p.grad for p in model.parameters()]``,
-                    # for instance) then keeps a full gradient set alive per step. That
-                    # is a memory regression against torch, not a rounding detail.
                     prev = getattr(p, "_torch_grad", None)
-                    if prev is None:
+                    if getattr(gr, "is_sparse", False):
+                        if prev is None:
+                            object.__setattr__(p, "_torch_grad", gr)
+                        elif getattr(prev, "is_sparse", False):
+                            prev += gr
+                            object.__setattr__(p, "_torch_grad", prev)
+                        else:
+                            raise RuntimeError("Trying to accumulate a sparse gradient into a dense gradient")
+                    elif prev is None:
                         object.__setattr__(p, "_torch_grad", _initial_leaf_gradient(p, gr))
+                    elif getattr(prev, "is_sparse", False):
+                        raise RuntimeError("Trying to accumulate a dense gradient into a sparse gradient")
                     else:
                         if create_graph:
                             object.__setattr__(p, "_torch_grad", prev + gr)
                         else:
-                            # AccumulateGrad writes without recording another graph.
-                            # Besides accepting a trainable existing .grad, this lets
-                            # ordinary stopped gradients use ordered native writes.
                             with _owner.jt.no_grad():
                                 prev.add_(gr)
         # fill each optimizer's pg["grads"] so its step(loss=None) consumes them

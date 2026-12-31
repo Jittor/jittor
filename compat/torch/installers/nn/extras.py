@@ -850,6 +850,7 @@ def _install_nn_extras(nn, registry=None):
 
 
         embedding_cls.__init__ = embedding_init
+        embedding_cls.execute = _extra_api.embedding_execute
         embedding_cls.from_pretrained = classmethod(embedding_from_pretrained)
         embedding_cls.reset_parameters = _embedding_reset_parameters
         embedding_cls._torch_dtype_patched = True

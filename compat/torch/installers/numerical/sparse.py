@@ -418,8 +418,42 @@ def _coalesce_coo_pairs(indices, values):
         return out_idx, out_vals
 
 
+def _parse_sparse_to_args(current_dtype, current_device, args, kwargs):
+    """Parse ``Tensor.to(...)`` positional/keyword arguments for sparse wrappers."""
+    from . import jt
+    from ...tensor_state import compatibility_owner
+    owner = compatibility_owner(jt)
+    dtype = kwargs.get("dtype", None)
+    device = kwargs.get("device", None)
+    copy = bool(kwargs.get("copy", False))
+    for arg in args:
+        if arg is None or isinstance(arg, bool):
+            continue
+        if isinstance(arg, (jt.Var, _SparseCOO, _SparseCSR)):
+            if device is None:
+                device = arg.device
+            if dtype is None:
+                dtype = arg.dtype
+        elif isinstance(arg, owner.dtype):
+            dtype = arg
+        elif isinstance(arg, (str, int, owner.device)):
+            # Distinguish string dtype vs string device
+            if isinstance(arg, str) and hasattr(owner, arg) and isinstance(getattr(owner, arg), owner.dtype):
+                dtype = getattr(owner, arg)
+            else:
+                device = arg
+        elif hasattr(arg, "type") and hasattr(arg, "index"):
+            device = arg
+        else:
+            dtype = arg
+    target_dtype = current_dtype if dtype is None else dtype
+    target_device = current_device if device is None else device
+    return target_device, target_dtype, copy
+
+
 class _SparseCOO:
     is_sparse = True
+    is_sparse_csr = False
 
     def __init__(self, dense=None, *, coo=None, coalesced=False, indices=None, values=None,
                  raw_indices=None, raw_values=None, raw_size=None, validated=False):
@@ -517,6 +551,216 @@ class _SparseCOO:
             return self._values.device
         return self._dense.device
 
+    @property
+    def layout(self):
+        from . import jt
+        from ...tensor_state import compatibility_owner
+        return compatibility_owner(jt).sparse_coo
+
+    def _values_var(self):
+        if self._coo is not None:
+            return self._coo.values
+        if self._raw_values is not None:
+            return self._raw_values
+        if self._values is not None:
+            return self._values
+        return self._dense
+
+    @property
+    def requires_grad(self):
+        return bool(getattr(self._values_var(), "requires_grad", False))
+
+    @requires_grad.setter
+    def requires_grad(self, mode):
+        self.requires_grad_(mode)
+
+    def requires_grad_(self, mode=True):
+        self._values_var().requires_grad_(bool(mode))
+        return self
+
+    @property
+    def is_leaf(self):
+        return bool(getattr(self._values_var(), "is_leaf", True))
+
+    def sparse_dim(self):
+        pairs = self._coo_pairs()
+        if pairs is not None:
+            return int(pairs[0].shape[0])
+        return len(self.shape)
+
+    def dense_dim(self):
+        return len(self.shape) - self.sparse_dim()
+
+    def numel(self):
+        total = 1
+        for s in self.shape:
+            total *= int(s)
+        return total
+
+    def __len__(self):
+        if self.ndim == 0:
+            raise TypeError("len() of a 0-d tensor")
+        return int(self.shape[0])
+
+    def _ensure_coo_pairs(self):
+        pairs = self._coo_pairs()
+        if pairs is not None:
+            return pairs, tuple(int(s) for s in self.shape), bool(self._coalesced)
+        c = self.coalesce()
+        return (c._indices, c._values), tuple(int(s) for s in c.shape), True
+
+    def _from_transformed_vals(self, fn, *, preserve_coalesced=True):
+        (idx, vals), shp, coal = self._ensure_coo_pairs()
+        new_idx = idx.clone()
+        new_vals = fn(vals)
+        is_coal = coal if preserve_coalesced else False
+        return sparse_coo_tensor(
+            new_idx, new_vals, size=shp,
+            dtype=new_vals.dtype, device=new_vals.device,
+            is_coalesced=is_coal, check_invariants=False,
+        )
+
+    def clone(self):
+        (idx, vals), shp, coal = self._ensure_coo_pairs()
+        return sparse_coo_tensor(
+            idx.clone(), vals.clone(), size=shp,
+            dtype=vals.dtype, device=vals.device,
+            is_coalesced=coal, check_invariants=False,
+        )
+
+    def detach(self):
+        (idx, vals), shp, coal = self._ensure_coo_pairs()
+        return sparse_coo_tensor(
+            idx.detach(), vals.detach(), size=shp,
+            dtype=vals.dtype, device=vals.device,
+            is_coalesced=coal, check_invariants=False,
+        )
+
+    def to(self, *args, **kwargs):
+        target_device, target_dtype, copy = _parse_sparse_to_args(
+            self.dtype, self.device, args, kwargs
+        )
+        (idx, vals), shp, coal = self._ensure_coo_pairs()
+        new_vals = vals.to(device=target_device, dtype=target_dtype, copy=copy)
+        new_idx = idx.to(device=new_vals.device, copy=copy)
+        if not copy and new_vals is vals and new_idx is idx:
+            return self
+        return sparse_coo_tensor(
+            new_idx, new_vals, size=shp,
+            dtype=new_vals.dtype, device=new_vals.device,
+            is_coalesced=coal, check_invariants=False,
+        )
+
+    def cpu(self):
+        return self.to(device="cpu")
+
+    def cuda(self, device=None):
+        return self.to(device="cuda" if device is None else device)
+
+    def to_sparse_coo(self):
+        return self
+
+    def to_sparse_csr(self, dense_dim=None):
+        import numpy as _np
+        from . import jt
+        from jittor._core.var import device_scope_like
+        from ...frontend import tensor_frontend
+        from ...tensor_state import compatibility_owner
+        c = self.coalesce()
+        sdim = c.sparse_dim()
+        if sdim != 2 or (dense_dim is not None and int(dense_dim) != c.dense_dim()):
+            raise RuntimeError("to_sparse_csr expects a sparse tensor with sparse_dim == 2")
+        shp = tuple(int(s) for s in c.shape)
+        nrows = shp[0]
+        idx, vals = c.indices(), c.values()
+        nnz = int(idx.shape[1])
+        owner = compatibility_owner(jt)
+        dev = vals.device
+        with device_scope_like(vals, prefer_reference=True), tensor_frontend(owner.Var, device=dev):
+            if nnz == 0:
+                crow = jt.zeros((nrows + 1,), dtype="int64")
+                cols = jt.empty((0,), dtype="int64")
+                out_vals = vals.clone()
+            else:
+                rows_np = _np.asarray(idx[0].numpy(), dtype=_np.int64).reshape(nnz)
+                counts = _np.bincount(rows_np, minlength=nrows)
+                crow_np = _np.zeros(nrows + 1, dtype=_np.int64)
+                crow_np[1:] = _np.cumsum(counts, dtype=_np.int64)
+                crow = jt.array(crow_np).int64()
+                cols = idx[1].int64().clone()
+                out_vals = vals.clone()
+        return sparse_csr_tensor(crow, cols, out_vals, size=shp, dtype=out_vals.dtype, device=dev)
+
+    def __getitem__(self, key):
+        import numpy as _np
+        from . import jt
+        from jittor._core.var import device_scope_like
+        from ...frontend import tensor_frontend
+        from ...tensor_state import compatibility_owner
+        if isinstance(key, int) and not isinstance(key, bool):
+            norm_key = (key,)
+        elif isinstance(key, tuple) and all(isinstance(k, int) and not isinstance(k, bool) for k in key):
+            norm_key = key
+        else:
+            return self.to_dense()[key]
+        shp = tuple(int(s) for s in self.shape)
+        if len(norm_key) > len(shp):
+            raise IndexError(f"too many indices for tensor of dimension {len(shp)}")
+        checked = []
+        for axis, k in enumerate(norm_key):
+            dim_s = shp[axis]
+            nk = k + dim_s if k < 0 else k
+            if nk < 0 or nk >= dim_s:
+                raise IndexError(f"index {k} is out of bounds for dimension {axis} with size {dim_s}")
+            checked.append(nk)
+        (idx, vals), _, coal = self._ensure_coo_pairs()
+        if vals.ndim == 0:
+            vals = vals.reshape((1,))
+        sdim = int(idx.shape[0])
+        nnz = int(idx.shape[1])
+        tail_shape = list(shp[sdim:])
+        owner = compatibility_owner(jt)
+        dev = vals.device
+        idx_np = _np.asarray(idx.numpy(), dtype=_np.int64).reshape(sdim, nnz) if nnz > 0 else _np.empty((sdim, 0), dtype=_np.int64)
+        k_sp = min(len(checked), sdim)
+        if nnz > 0 and k_sp > 0:
+            mask = _np.ones(nnz, dtype=bool)
+            for ax in range(k_sp):
+                mask &= (idx_np[ax] == checked[ax])
+            pos = _np.flatnonzero(mask)
+        else:
+            pos = _np.arange(nnz, dtype=_np.int64)
+        with device_scope_like(vals, prefer_reference=True), tensor_frontend(owner.Var, device=dev):
+            if len(checked) < sdim:
+                rem_sdim = sdim - len(checked)
+                rem_shape = shp[len(checked):]
+                if len(pos) == 0:
+                    sub_idx = jt.empty((rem_sdim, 0), dtype="int64")
+                    sub_vals = jt.empty([0] + tail_shape, dtype=_jittor_dtype_name(vals.dtype))
+                else:
+                    pos_v = jt.array(pos).int64()
+                    sub_idx = jt.array(idx_np[len(checked):, pos]).int64().reshape((rem_sdim, len(pos)))
+                    sub_vals = vals[pos_v]
+                return sparse_coo_tensor(
+                    sub_idx, sub_vals, size=rem_shape,
+                    dtype=vals.dtype, device=dev,
+                    is_coalesced=coal, check_invariants=False,
+                )
+            if len(pos) == 0:
+                dense_item = owner.zeros(tail_shape, dtype=vals.dtype, device=dev)
+            elif len(pos) == 1:
+                dense_item = vals[int(pos[0])]
+                if not tail_shape:
+                    dense_item = dense_item.reshape(())
+            else:
+                pos_v = jt.array(pos).int64()
+                dense_item = vals[pos_v].sum(dim=0)
+                if not tail_shape:
+                    dense_item = dense_item.reshape(())
+            if len(checked) > sdim:
+                dense_item = dense_item[tuple(checked[sdim:])]
+            return dense_item
+
     def _scalar_coo(self):
         if self._coo is not None:
             return self._coo
@@ -613,19 +857,42 @@ class _SparseCOO:
             return self._coo.values
         return self._values
 
-    # Retain the existing dense arithmetic for consumers such as PEFT's SHiRA.
     def __mul__(self, other):
-        return _SparseCOO(self.to_dense() * _as_dense(other))
+        from . import jt
+        if isinstance(other, (int, float, bool, complex)) or (isinstance(other, jt.Var) and other.ndim == 0):
+            return self._from_transformed_vals(lambda v: v * other)
+        dense_prod = self.to_dense() * _as_dense(other)
+        return dense_prod.to_sparse()
     __rmul__ = __mul__
+
+    def __truediv__(self, other):
+        from . import jt
+        if isinstance(other, (int, float, bool, complex)) or (isinstance(other, jt.Var) and other.ndim == 0):
+            return self._from_transformed_vals(lambda v: v / other)
+        raise TypeError(f"unsupported operand type(s) for /: '_SparseCOO' and {type(other).__name__!r}")
+
     def __add__(self, other):
-        return self.to_dense() + _as_dense(other)
-    __radd__ = __add__
+        if isinstance(other, _SparseCOO):
+            out = self.clone()
+            out += other
+            return out
+        raise RuntimeError("add(sparse, dense) is not supported. Use add(dense, sparse) instead.")
+
+    def __radd__(self, other):
+        return _as_dense(other) + self.to_dense()
+
     def __sub__(self, other):
-        return self.to_dense() - _as_dense(other)
+        if isinstance(other, _SparseCOO):
+            out = self.clone()
+            out += (-other)
+            return out
+        raise RuntimeError("add(sparse, dense) is not supported. Use add(dense, sparse) instead.")
+
     def __rsub__(self, other):
         return _as_dense(other) - self.to_dense()
+
     def __neg__(self):
-        return _SparseCOO(-self.to_dense())
+        return self._from_transformed_vals(lambda v: -v)
     def __iadd__(self, other):
         if hasattr(other, "device"):
             self_dev = self.device
@@ -698,23 +965,114 @@ class _SparseCOO:
         self._raw_size = None
         self._validated_ver = None
         return self
+    def transpose(self, dim0, dim1):
+        import numpy as _np
+        from . import jt
+        from jittor._core.var import device_scope_like
+        from ...frontend import tensor_frontend
+        from ...tensor_state import compatibility_owner
+        ndim = self.ndim
+        d0 = dim0 + ndim if dim0 < 0 else dim0
+        d1 = dim1 + ndim if dim1 < 0 else dim1
+        if d0 < 0 or d0 >= ndim or d1 < 0 or d1 >= ndim:
+            raise IndexError("Dimension out of range")
+        if d0 == d1:
+            return self.clone()
+        (idx, vals), shp, _ = self._ensure_coo_pairs()
+        sdim = int(idx.shape[0])
+        if d0 < sdim and d1 < sdim:
+            perm = list(range(sdim))
+            perm[d0], perm[d1] = perm[d1], perm[d0]
+            new_shp = list(shp)
+            new_shp[d0], new_shp[d1] = new_shp[d1], new_shp[d0]
+            owner = compatibility_owner(jt)
+            dev = vals.device
+            with device_scope_like(vals, prefer_reference=True), tensor_frontend(owner.Var, device=dev):
+                perm_v = jt.array(_np.asarray(perm, dtype=_np.int64)).int64()
+                new_idx = idx[perm_v]
+            return sparse_coo_tensor(
+                new_idx, vals.clone(), size=tuple(new_shp),
+                dtype=vals.dtype, device=dev,
+                is_coalesced=False, check_invariants=False,
+            )
+        return self.to_dense().transpose(d0, d1).to_sparse()
+
     def t(self):
-        if self._coo is not None:
-            return _SparseCOO(coo=self._coo.t())
-        return _SparseCOO(self.to_dense().t())
+        if self.ndim != 2:
+            raise RuntimeError(f"t() expects a tensor with <= 2 dimensions, but self is {self.ndim}D")
+        return self.transpose(0, 1)
+
+    @property
+    def T(self):
+        if self.ndim == 2:
+            return self.transpose(0, 1)
+        t = self
+        for i in range(self.ndim // 2):
+            t = t.transpose(i, self.ndim - 1 - i)
+        return t
+
     def sum(self, dim=None, dtype=None):
+        import numpy as _np
+        from . import jt
+        from jittor._core.var import device_scope_like
+        from ...frontend import tensor_frontend
+        from ...tensor_state import compatibility_owner
         from ...types import _dtype_to_str
-        dense = self.to_dense()
-        if dtype is not None:
-            dense = dense.cast(_dtype_to_str(dtype))
-        if dim is None:
-            return dense.sum()
-        dims = (int(dim),) if isinstance(dim, int) else tuple(int(d) for d in dim)
-        norm_dims = tuple(d + dense.ndim if d < 0 else d for d in dims)
-        reduced = dense.sum(dim=norm_dims)
-        if len(set(norm_dims)) >= dense.ndim:
-            return reduced.reshape(())
-        return _SparseCOO(reduced)
+        (idx, vals), shp, _ = self._ensure_coo_pairs()
+        if vals.ndim == 0:
+            vals = vals.reshape((1,))
+        owner = compatibility_owner(jt)
+        dev = vals.device
+        with device_scope_like(vals, prefer_reference=True), tensor_frontend(owner.Var, device=dev):
+            if dtype is not None:
+                vals = vals.cast(_dtype_to_str(dtype))
+            elif _jittor_dtype_name(vals.dtype) in ("bool", "uint8", "int8", "int16", "int32"):
+                vals = vals.cast("int64")
+            ndim = len(shp)
+            sdim = int(idx.shape[0])
+            nnz = int(idx.shape[1])
+            if dim is None:
+                if nnz == 0:
+                    return owner.zeros((), dtype=vals.dtype, device=dev)
+                return vals.sum().reshape(())
+            dims = (int(dim),) if isinstance(dim, int) else tuple(int(d) for d in dim)
+            norm_set = set()
+            for d in dims:
+                nd = d + ndim if d < 0 else d
+                if nd < 0 or nd >= ndim:
+                    raise IndexError(f"Dimension out of range (got {d} for {ndim}D tensor)")
+                norm_set.add(nd)
+            if len(norm_set) == 0:
+                return self.coalesce()
+            # Reduce any dense tail dimensions first on vals (axes shifted by sdim - 1).
+            dense_reduce = sorted(nd - sdim + 1 for nd in norm_set if nd >= sdim)
+            cur_vals = vals
+            if dense_reduce:
+                if nnz == 0:
+                    rem_dense_shape = [shp[ax] for ax in range(sdim, ndim) if ax not in norm_set]
+                    cur_vals = jt.empty([0] + rem_dense_shape, dtype=_jittor_dtype_name(vals.dtype))
+                else:
+                    cur_vals = cur_vals.sum(dim=tuple(dense_reduce))
+            kept_sparse = [ax for ax in range(sdim) if ax not in norm_set]
+            rem_dense_shape = [shp[ax] for ax in range(sdim, ndim) if ax not in norm_set]
+            if not kept_sparse:
+                if nnz == 0:
+                    return owner.zeros(tuple(rem_dense_shape), dtype=cur_vals.dtype, device=dev)
+                out_dense = cur_vals.sum(dim=0)
+                return out_dense.reshape(tuple(rem_dense_shape))
+            out_shape = tuple(shp[ax] for ax in kept_sparse) + tuple(rem_dense_shape)
+            if nnz == 0:
+                out_idx = jt.empty((len(kept_sparse), 0), dtype="int64")
+                out_vals = jt.empty([0] + rem_dense_shape, dtype=_jittor_dtype_name(cur_vals.dtype))
+            else:
+                kept_v = jt.array(_np.asarray(kept_sparse, dtype=_np.int64)).int64()
+                rem_idx = idx[kept_v].reshape((len(kept_sparse), nnz))
+                out_idx, out_vals = _coalesce_coo_pairs(rem_idx, cur_vals)
+            return sparse_coo_tensor(
+                out_idx, out_vals, size=out_shape,
+                dtype=out_vals.dtype, device=dev,
+                is_coalesced=True, check_invariants=False,
+            )
 
 
 def _as_dense(value):
@@ -770,6 +1128,72 @@ class _SparseCSR:
 
     def _nnz(self):
         return int(self._col_indices.shape[-1]) if self._col_indices.ndim > 0 else 0
+
+    def numel(self):
+        total = 1
+        for s in self._size:
+            total *= int(s)
+        return total
+
+    @property
+    def requires_grad(self):
+        return bool(getattr(self._values, "requires_grad", False))
+
+    @property
+    def is_leaf(self):
+        return bool(getattr(self._values, "is_leaf", True))
+
+    def clone(self):
+        return sparse_csr_tensor(
+            self._crow_indices.clone(), self._col_indices.clone(), self._values.clone(),
+            size=self._size, check_invariants=False,
+        )
+
+    def detach(self):
+        return sparse_csr_tensor(
+            self._crow_indices.detach(), self._col_indices.detach(), self._values.detach(),
+            size=self._size, check_invariants=False,
+        )
+
+    def to(self, *args, **kwargs):
+        target_device, target_dtype, copy = _parse_sparse_to_args(
+            self.dtype, self.device, args, kwargs
+        )
+        new_vals = self._values.to(device=target_device, dtype=target_dtype, copy=copy)
+        new_crow = self._crow_indices.to(device=new_vals.device, copy=copy)
+        new_col = self._col_indices.to(device=new_vals.device, copy=copy)
+        if not copy and new_vals is self._values and new_crow is self._crow_indices and new_col is self._col_indices:
+            return self
+        return sparse_csr_tensor(new_crow, new_col, new_vals, size=self._size, check_invariants=False)
+
+    def to_sparse_csr(self):
+        return self
+
+    def to_sparse_coo(self):
+        from . import jt
+        from jittor._core.var import device_scope_like
+        from jittor.ops.search import searchsorted
+        from ...frontend import tensor_frontend
+        from ...tensor_state import compatibility_owner
+        if self._crow_indices.ndim != 1:
+            return self.to_dense().to_sparse()
+        owner = compatibility_owner(jt)
+        dev = self._values.device
+        nnz = self._nnz()
+        with device_scope_like(self._values, prefer_reference=True), tensor_frontend(owner.Var, device=dev):
+            if nnz == 0:
+                idx = jt.empty((2, 0), dtype="int64")
+            else:
+                positions = jt.arange(nnz, dtype="int64")
+                crow64 = self._crow_indices.int64()
+                col64 = self._col_indices.int64()
+                rows = searchsorted(crow64[1:], positions, right=True).int64()
+                idx = jt.stack([rows, col64], dim=0)
+            return sparse_coo_tensor(
+                idx, self._values.clone(), size=self._size,
+                dtype=self._values.dtype, device=dev,
+                is_coalesced=True, check_invariants=False,
+            )
 
     def _invariant_versions(self):
         return (
@@ -861,8 +1285,14 @@ def sparse_csr_tensor(crow_indices, col_indices, values, size=None, *, dtype=Non
 
 def sparse_coo_tensor(indices=None, values=None, size=None, dtype=None, device=None,
                       requires_grad=False, is_coalesced=None, check_invariants=None,
-                      **kwargs):
+                      pin_memory=False, **kwargs):
     """Construct a COO compatibility tensor, retaining scalar 2-D sparse storage."""
+    del pin_memory
+    if kwargs:
+        bad = next(iter(kwargs))
+        raise TypeError(
+            f"sparse_coo_tensor() received an invalid combination of arguments - unexpected keyword argument {bad!r}"
+        )
     from . import (
         _SparseCOO,
         jt,
@@ -958,6 +1388,73 @@ def sparse_coo_tensor(indices=None, values=None, size=None, dtype=None, device=N
     )
 
 
+def _sparse_coo_matmul_coo(left: _SparseCOO, right: _SparseCOO) -> _SparseCOO:
+    import numpy as _np
+    from . import jt
+    from jittor._core.var import device_scope_like
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+
+    if left.ndim != 2 or right.ndim != 2:
+        raise RuntimeError("torch.sparse.mm expects 2-D matrices")
+    m, k1 = int(left.shape[0]), int(left.shape[1])
+    k2, n = int(right.shape[0]), int(right.shape[1])
+    if k1 != k2:
+        raise RuntimeError(f"mat1 and mat2 shapes cannot be multiplied ({m}x{k1} and {k2}x{n})")
+    lc = left.coalesce()
+    rc = right.coalesce()
+    l_idx, l_vals = lc.indices(), lc.values()
+    r_idx, r_vals = rc.indices(), rc.values()
+    owner = compatibility_owner(jt)
+    dev = l_vals.device
+    l_nnz = int(l_idx.shape[1])
+    r_nnz = int(r_idx.shape[1])
+    with device_scope_like(l_vals, prefer_reference=True), tensor_frontend(owner.Var, device=dev):
+        if l_nnz == 0 or r_nnz == 0:
+            return sparse_coo_tensor(
+                jt.empty((2, 0), dtype="int64"),
+                jt.empty((0,), dtype=_jittor_dtype_name(l_vals.dtype)),
+                size=(m, n), dtype=l_vals.dtype, device=dev,
+                is_coalesced=True, check_invariants=False,
+            )
+        l_np = _np.asarray(l_idx.numpy(), dtype=_np.int64).reshape(2, l_nnz)
+        r_np = _np.asarray(r_idx.numpy(), dtype=_np.int64).reshape(2, r_nnz)
+        # Group right entries by row index k.
+        by_k = {}
+        for r_pos in range(r_nnz):
+            by_k.setdefault(int(r_np[0, r_pos]), []).append(r_pos)
+        out_i = []
+        out_j = []
+        l_sel = []
+        r_sel = []
+        for l_pos in range(l_nnz):
+            k_val = int(l_np[1, l_pos])
+            matches = by_k.get(k_val)
+            if not matches:
+                continue
+            row_i = int(l_np[0, l_pos])
+            for r_pos in matches:
+                out_i.append(row_i)
+                out_j.append(int(r_np[1, r_pos]))
+                l_sel.append(l_pos)
+                r_sel.append(r_pos)
+        if not l_sel:
+            return sparse_coo_tensor(
+                jt.empty((2, 0), dtype="int64"),
+                jt.empty((0,), dtype=_jittor_dtype_name(l_vals.dtype)),
+                size=(m, n), dtype=l_vals.dtype, device=dev,
+                is_coalesced=True, check_invariants=False,
+            )
+        pair_idx = jt.array(_np.asarray([out_i, out_j], dtype=_np.int64)).int64()
+        prod_vals = l_vals[jt.array(_np.asarray(l_sel, dtype=_np.int64)).int64()] * r_vals[jt.array(_np.asarray(r_sel, dtype=_np.int64)).int64()]
+        c_idx, c_vals = _coalesce_coo_pairs(pair_idx, prod_vals)
+        return sparse_coo_tensor(
+            c_idx, c_vals, size=(m, n),
+            dtype=l_vals.dtype, device=dev,
+            is_coalesced=True, check_invariants=False,
+        )
+
+
 def sparse_mm(left, right):
     from . import jt
     from jittor._core.var import device_scope_like
@@ -965,6 +1462,14 @@ def sparse_mm(left, right):
 
     if left.device != right.device or left.dtype != right.dtype:
         raise RuntimeError("torch.sparse.mm requires matching devices and dtypes")
+    if isinstance(left, _SparseCOO) and isinstance(right, _SparseCOO):
+        return _sparse_coo_matmul_coo(left, right)
+    if isinstance(left, _SparseCSR) and isinstance(right, _SparseCSR):
+        return _sparse_coo_matmul_coo(left.to_sparse_coo(), right.to_sparse_coo()).to_sparse_csr()
+    if isinstance(left, _SparseCOO) and isinstance(right, _SparseCSR):
+        return _sparse_coo_matmul_coo(left, right.to_sparse_coo())
+    if isinstance(left, _SparseCSR) and isinstance(right, _SparseCOO):
+        return _sparse_coo_matmul_coo(left.to_sparse_coo(), right)
     if isinstance(left, _SparseCSR):
         if len(left._size) != 2:
             raise RuntimeError("torch.sparse.mm expects 2-D sparse CSR matrix")
@@ -992,6 +1497,127 @@ def sparse_mm(left, right):
             # Preserve zero gradients for the empty operand and the dense input.
             output = output + coo.values.sum() + right[:0].sum()
         return output
+
+
+def sparse_addmm(input, mat1, mat2, *, beta=1, alpha=1):
+    mm_res = sparse_mm(mat1, mat2)
+    if isinstance(mm_res, (_SparseCOO, _SparseCSR)):
+        mm_res = mm_res.to_dense()
+    in_dense = _as_dense(input)
+    if beta == 0:
+        return (mm_res * alpha).broadcast(in_dense.shape) if tuple(in_dense.shape) != tuple(mm_res.shape) else mm_res * alpha
+    return in_dense * beta + mm_res * alpha
+
+
+def sparse_sampled_addmm(input, mat1, mat2, *, beta=1, alpha=1):
+    from . import jt
+    from jittor._core.var import device_scope_like
+    from jittor.ops.search import searchsorted
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+
+    if isinstance(input, _SparseCOO):
+        backend = "SparseCUDA" if str(input.device).startswith("cuda") else "SparseCPU"
+        raise NotImplementedError(
+            f"Could not run 'aten::sparse_sampled_addmm' with arguments from the '{backend}' backend."
+        )
+    if not isinstance(input, _SparseCSR):
+        raise TypeError("torch.sparse.sampled_addmm expects a sparse CSR input tensor")
+    if len(input._size) != 2 or mat1.ndim != 2 or mat2.ndim != 2:
+        raise RuntimeError("torch.sparse.sampled_addmm expects 2-D matrices")
+    m, n = input._size
+    if int(mat1.shape[0]) != m or int(mat2.shape[1]) != n or int(mat1.shape[1]) != int(mat2.shape[0]):
+        raise RuntimeError("torch.sparse.sampled_addmm shape mismatch")
+    owner = compatibility_owner(jt)
+    vals = input._values
+    dev = vals.device
+    nnz = input._nnz()
+    with device_scope_like(vals, prefer_reference=True), tensor_frontend(owner.Var, device=dev):
+        if nnz == 0:
+            new_vals = vals * beta
+        else:
+            crow64 = input._crow_indices.int64()
+            col64 = input._col_indices.int64()
+            positions = jt.arange(nnz, dtype="int64")
+            rows = searchsorted(crow64[1:], positions, right=True).int64()
+            dots = (mat1[rows] * mat2.transpose(0, 1)[col64]).sum(dim=-1)
+            new_vals = dots * alpha if beta == 0 else vals * beta + dots * alpha
+        return sparse_csr_tensor(
+            input._crow_indices.clone(), input._col_indices.clone(), new_vals,
+            size=input._size, check_invariants=False,
+        )
+
+
+def sparse_softmax(input, dim, *, dtype=None):
+    import numpy as _np
+    from . import jt
+    from jittor._core.var import device_scope_like
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+    from ...types import _dtype_to_str
+
+    if not isinstance(input, _SparseCOO):
+        raise TypeError("torch.sparse.softmax expects a sparse COO tensor")
+    c = input.coalesce()
+    ndim = c.ndim
+    sdim = c.sparse_dim()
+    d = int(dim)
+    if d < 0:
+        d += ndim
+    if d < 0 or d >= ndim:
+        raise IndexError(f"Dimension out of range (got {dim} for {ndim}D tensor)")
+    if d >= sdim:
+        raise RuntimeError(
+            f"torch.sparse.softmax: dim {d} must be a sparse dimension (< {sdim})"
+        )
+    idx, vals = c.indices(), c.values()
+    owner = compatibility_owner(jt)
+    dev = vals.device
+    nnz = int(idx.shape[1])
+    with device_scope_like(vals, prefer_reference=True), tensor_frontend(owner.Var, device=dev):
+        if dtype is not None:
+            vals = vals.cast(_dtype_to_str(dtype))
+        if nnz == 0:
+            return sparse_coo_tensor(
+                idx.clone(), vals.clone(), size=c.shape,
+                dtype=vals.dtype, device=dev,
+                is_coalesced=True, check_invariants=False,
+            )
+        other_axes = [ax for ax in range(sdim) if ax != d]
+        if not other_axes:
+            mx = vals.max(dim=0, keepdims=True)
+            ex = jt.exp(vals - mx)
+            sm = ex / ex.sum(dim=0, keepdims=True)
+        else:
+            idx_np = _np.asarray(idx.numpy(), dtype=_np.int64).reshape(sdim, nnz)
+            keys = idx_np[other_axes]
+            order = _np.lexsort(keys[::-1])
+            sorted_keys = keys[:, order]
+            diff = (sorted_keys[:, 1:] != sorted_keys[:, :-1]).any(axis=0)
+            starts = _np.concatenate((_np.array([0], dtype=_np.int64), _np.flatnonzero(diff) + 1))
+            num_groups = int(starts.shape[0])
+            sorted_gid = _np.zeros(nnz, dtype=_np.int64)
+            if num_groups > 1:
+                sorted_gid[starts[1:]] = 1
+                sorted_gid = _np.cumsum(sorted_gid)
+            gid_np = _np.empty(nnz, dtype=_np.int64)
+            gid_np[order] = sorted_gid
+            # Compute group-wise max in numpy/device safely, then differentiable exp / index_add sum.
+            vals_np = _np.asarray(vals.detach().numpy())
+            grp_max_np = _np.full((num_groups,) + vals_np.shape[1:], -_np.inf, dtype=vals_np.dtype)
+            _np.maximum.at(grp_max_np, gid_np, vals_np)
+            gid_v = jt.array(gid_np).int64()
+            max_per_entry = jt.array(grp_max_np)[gid_v].cast(_jittor_dtype_name(vals.dtype))
+            ex = jt.exp(vals - max_per_entry)
+            tail_shape = [int(s) for s in vals.shape[1:]]
+            grp_sum = jt.zeros([num_groups] + tail_shape, dtype=_jittor_dtype_name(vals.dtype))
+            grp_sum = grp_sum.index_add(0, gid_v, ex)
+            sm = ex / grp_sum[gid_v]
+        return sparse_coo_tensor(
+            idx.clone(), sm, size=c.shape,
+            dtype=sm.dtype, device=dev,
+            is_coalesced=True, check_invariants=False,
+        )
 
 
 class SparseFloatTensor:

@@ -134,30 +134,77 @@ def _hip_gcn_arch_name(device=None):
     return arch
 
 
-def _cuda_device_name(device=None):
-    """The marketing name of one device, queried per ordinal.
+def _validate_cuda_query_ordinal(device=None):
+    """Resolve and range-check a CUDA device ordinal for get_device_* queries.
 
-    The whole props family used to cache a single answer under one key and
-    hand it back for every index, so ``get_device_name(1)`` reported device
-    0's name -- indistinguishable on a uniform box and simply wrong on a
-    mixed one. Each entry is now keyed by the ordinal it was read from.
+    Matches PyTorch's ``_get_device_index`` + ``get_device_properties`` contract:
+    non-CUDA devices raise ``ValueError``; booleans, negative indices, and
+    ordinals >= ``device_count()`` raise ``AssertionError("Invalid device id")``.
     """
-    index = _cuda_device_index(device)
+    if isinstance(device, bool):
+        raise AssertionError("Invalid device id")
+    if isinstance(device, int):
+        if device < 0:
+            raise AssertionError("Invalid device id")
+        index = int(device)
+    elif device is None:
+        index = int(current_device())
+    elif isinstance(device, str):
+        if device in ("cuda", "npu"):
+            index = int(current_device())
+        else:
+            head, sep, tail = device.partition(":")
+            if head not in ("cuda", "npu"):
+                raise ValueError("Expected a cuda device, but got: %s" % (device,))
+            if sep == ":" and tail.isascii() and tail.isdigit():
+                index = int(tail)
+            else:
+                raise ValueError("Expected a cuda device, but got: %s" % (device,))
+    elif _device_is_cpu(device):
+        raise ValueError("Expected a cuda device, but got: %s" % (device,))
+    else:
+        dev_type = getattr(device, "type", None)
+        if dev_type in ("cuda", "npu"):
+            idx = getattr(device, "index", None)
+            if idx is None:
+                index = int(current_device())
+            elif isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+                raise AssertionError("Invalid device id")
+            else:
+                index = int(idx)
+        else:
+            parsed = _cuda_index_of(device)
+            if parsed is None:
+                raise ValueError("Expected a cuda device, but got: %s" % (device,))
+            if parsed < 0:
+                raise AssertionError("Invalid device id")
+            index = int(parsed)
+    count = int(device_count())
+    if index < 0 or (count > 0 and index >= count) or (count == 0 and index >= 1):
+        raise AssertionError("Invalid device id")
+    return index
+
+
+def _cuda_device_name(device=None):
+    """The marketing name of one device, queried per ordinal."""
+    index = _validate_cuda_query_ordinal(device)
     key = ("name", index)
     name = _cuda_props_cache.get(key)
     if name is not None:
         return name
     name = "CUDA"
+    dev_status = 0
     try:
         lib, ctypes = _cuda_driver()
         if lib is not None:
             dev = ctypes.c_int(0)
-            lib.cuDeviceGet(ctypes.byref(dev), index)
-            buf = ctypes.create_string_buffer(256)
-            lib.cuDeviceGetName(buf, len(buf), dev)
-            got = buf.value.decode("utf-8", "ignore")
-            if got:
-                name = got
+            dev_status = int(lib.cuDeviceGet(ctypes.byref(dev), index))
+            if dev_status == 0:
+                buf = ctypes.create_string_buffer(256)
+                if lib.cuDeviceGetName(buf, len(buf), dev) == 0:
+                    got = buf.value.decode("utf-8", "ignore")
+                    if got:
+                        name = got
         else:
             hlib, ctypes = _hip_driver()
             if hlib is not None:
@@ -168,32 +215,30 @@ def _cuda_device_name(device=None):
                         name = got
     except EXPECTED as exc:
         swallowed("torch/installers/cuda/api.py _cuda_device_name: lib, ctypes = _cuda_driver()", exc)
+    if dev_status != 0:
+        raise AssertionError("Invalid device id")
     _cuda_props_cache[key] = name
     return name
 
 
 def _cuda_capability(device=None):
-    """(major, minor) compute capability of one CUDA device.
-
-    Queried from the CUDA driver for the ordinal asked for -- it used to
-    always read device 0 and cache that one answer -- and falls back to
-    (8, 0) when the driver query is unavailable (e.g. Ascend NPU).
-    """
-    index = _cuda_device_index(device)
+    """(major, minor) compute capability of one CUDA device."""
+    index = _validate_cuda_query_ordinal(device)
     key = ("cap", index)
     cc = _cuda_props_cache.get(key)
     if cc is not None:
         return cc
     cc = (8, 0)
+    dev_status = 0
     try:
         lib, ctypes = _cuda_driver()
         if lib is not None:
             dev = ctypes.c_int(0)
-            lib.cuDeviceGet(ctypes.byref(dev), index)
-            maj = ctypes.c_int(0); mino = ctypes.c_int(0)
-            lib.cuDeviceComputeCapability(ctypes.byref(maj), ctypes.byref(mino), dev)
-            if maj.value > 0:
-                cc = (maj.value, mino.value)
+            dev_status = int(lib.cuDeviceGet(ctypes.byref(dev), index))
+            if dev_status == 0:
+                maj = ctypes.c_int(0); mino = ctypes.c_int(0)
+                if lib.cuDeviceComputeCapability(ctypes.byref(maj), ctypes.byref(mino), dev) == 0 and maj.value > 0:
+                    cc = (maj.value, mino.value)
         else:
             hlib, ctypes = _hip_driver()
             if hlib is not None:
@@ -202,6 +247,8 @@ def _cuda_capability(device=None):
                     cc = (maj.value, mino.value)
     except EXPECTED as exc:
         swallowed("torch/installers/cuda/api.py _cuda_capability: lib, ctypes = _cuda_driver()", exc)
+    if dev_status != 0:
+        raise AssertionError("Invalid device id")
     _cuda_props_cache[key] = cc
     return cc
 
@@ -367,14 +414,8 @@ class _DeviceProps:
     (alias ``multiprocessor_count``), ``warp_size``, ``max_threads_per_*``.
     """
     def __init__(self, device=None):
-        # The ordinal is resolved once and every field read from *it*: these
-        # used to be four independent device-0 queries, so
-        # `get_device_properties(1)` described device 0.
-        if isinstance(device, bool) or (
-            isinstance(device, int) and not (0 <= device < (1 << 31))
-        ):
-            raise ValueError("Invalid CUDA device ordinal: %r" % (device,))
-        index = _cuda_device_index(device)
+        # The ordinal is resolved and range-checked once before any driver query.
+        index = _validate_cuda_query_ordinal(device)
         cap = _cuda_capability(index)
         self.index = index
         self.name = "Ascend910B/NPU" if getattr(jt.compiler, "has_acl", 0) else _cuda_device_name(index)
@@ -418,6 +459,7 @@ class _DeviceProps:
             self.is_multi_gpu_board = 0
             self.regs_per_multiprocessor = 65536
             if not is_rocm and not getattr(jt.compiler, "has_acl", 0):
+                self.max_threads_per_multi_processor = _cuda_device_attribute(index, 39, 2048)
                 self.shared_memory_per_block = _cuda_device_attribute(index, 8, 49152)
                 self.shared_memory_per_multiprocessor = _cuda_device_attribute(index, 81, 102400)
                 self.shared_memory_per_block_optin = _cuda_max_shared_memory_per_block_optin(
@@ -800,11 +842,10 @@ def _empty_cache():
 
 
 def _device_name(device=None, *a, **k):
-    try:
-        return "Ascend910B/NPU" if getattr(jt.compiler, "has_acl", 0) else _cuda_device_name(device)
-    except EXPECTED as exc:
-        swallowed("torch/installers/cuda/api.py _device_name: return 'Ascend910B/NPU' if getattr(jt.compiler, 'has_ac...", exc)
-        return "CUDA"
+    index = _validate_cuda_query_ordinal(device)
+    if getattr(jt.compiler, "has_acl", 0):
+        return "Ascend910B/NPU"
+    return _cuda_device_name(index)
 
 
 class _CudaTypedTensorMeta(type):
@@ -872,14 +913,18 @@ class _Stream:
         self._owned = False
         if device is None:
             dev_idx = int(current_device())
+        elif isinstance(device, bool):
+            raise RuntimeError("invalid argument to exchangeDevice")
         elif isinstance(device, int):
-            dev_idx = int(device)
+            dev_idx = int(current_device()) if device < 0 else int(device)
         else:
             parsed = device_type(device)
-            if getattr(parsed, "type", "cuda") != "cuda":
-                raise ValueError(f"Expected a cuda device, got {parsed}")
+            if getattr(parsed, "type", "cuda") not in ("cuda", "npu"):
+                raise ValueError(f"Expected a cuda device, but got: {parsed}")
             raw_idx = getattr(parsed, "index", None)
             dev_idx = int(raw_idx) if (raw_idx is not None and raw_idx >= 0) else int(current_device())
+        if not _is_default and dev_idx >= max(1, int(device_count())):
+            raise RuntimeError("CUDA error: invalid device ordinal")
         self._device_idx = dev_idx
         self.device = device_type("cuda", dev_idx)
         self.priority = int(priority)
@@ -1957,7 +2002,14 @@ def _api_cuda_synchronize(device=None, *a, **k):
     stronger wait is performed. Reported as APPROXIMATE for that reason.
     """
     if device is not None:
-        _cuda_device_index(device)
+        if isinstance(device, bool):
+            raise RuntimeError("invalid argument to exchangeDevice")
+        if isinstance(device, int):
+            idx = int(current_device()) if device < 0 else int(device)
+        else:
+            idx = int(_cuda_device_index(device))
+        if idx >= max(1, int(device_count())):
+            raise RuntimeError("CUDA error: invalid device ordinal")
     return jt.sync_all(True)
 
 

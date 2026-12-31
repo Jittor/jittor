@@ -6521,6 +6521,61 @@ def _api_to_dense(self, dtype=None, *, masked_grad=None):
     return self
 
 
+def _api_to_sparse(self, sparse_dim=None, *, layout=None, blocksize=None, dense_dim=None):
+    del blocksize
+    target = get_install_context(_owner.jt).target_namespace
+    if layout is not None:
+        if layout == target.sparse_csr:
+            return _api_to_sparse_csr(self, dense_dim=dense_dim)
+        if layout != target.sparse_coo:
+            raise NotImplementedError(f"to_sparse does not support layout={layout}")
+    from ..numerical.sparse import sparse_coo_tensor
+    from jittor._core.var import device_scope_like
+    ndim = self.ndim
+    sdim = ndim if sparse_dim is None else int(sparse_dim)
+    if sdim < 0 or sdim > ndim:
+        raise RuntimeError(f"sparse_dim must be in [0, {ndim}], got {sdim}")
+    dev = self.device
+    shp = tuple(int(s) for s in self.shape)
+    tail_shape = list(shp[sdim:])
+    with device_scope_like(self, prefer_reference=True), _owner.tensor_frontend(target.Tensor, device=dev):
+        nz = self != 0
+        for ax in range(ndim - 1, sdim - 1, -1):
+            nz = nz.any(dim=ax)
+        if sdim == 0:
+            has_nz = bool(nz.item()) if int(self.numel()) > 0 else False
+            if has_nz:
+                idx = _owner.jt.empty((0, 1), dtype="int64")
+                vals = self.reshape([1] + tail_shape).clone()
+            else:
+                idx = _owner.jt.empty((0, 0), dtype="int64")
+                vals = _owner.jt.empty([0] + tail_shape, dtype=_jittor_dtype_name(self.dtype))
+        else:
+            coords = _owner.jt.where(nz)
+            if not isinstance(coords, tuple):
+                coords = (coords,)
+            nnz = int(coords[0].shape[0]) if len(coords) > 0 else 0
+            if nnz == 0:
+                idx = _owner.jt.empty((sdim, 0), dtype="int64")
+                vals = _owner.jt.empty([0] + tail_shape, dtype=_jittor_dtype_name(self.dtype))
+            else:
+                idx = _owner.jt.stack([c.int64() for c in coords], dim=0)
+                vals = self[coords]
+        return sparse_coo_tensor(
+            idx, vals, size=shp, dtype=self.dtype, device=dev,
+            is_coalesced=True, check_invariants=False,
+        )
+
+
+def _api_to_sparse_csr(self, dense_dim=None):
+    if self.ndim < 2:
+        raise RuntimeError(f"to_sparse_csr expects at least a 2D tensor, got {self.ndim}D")
+    ddim = 0 if dense_dim is None else int(dense_dim)
+    if self.ndim == 2 and ddim == 0:
+        return _api_to_sparse(self, sparse_dim=2).to_sparse_csr()
+    raise NotImplementedError("to_sparse_csr currently supports 2-D dense tensors with dense_dim=0")
+
+
 def _api_is_inference(self):
     return bool(self._is_inference() or getattr(self, "_jittor_is_inference", False))
 

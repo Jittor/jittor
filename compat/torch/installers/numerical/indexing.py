@@ -160,6 +160,18 @@ def equal(a, b):
         jt,
         swallowed,
     )
+    if (getattr(a, "is_sparse", False) or getattr(b, "is_sparse", False)
+            or getattr(a, "is_sparse_csr", False) or getattr(b, "is_sparse_csr", False)):
+        sp_obj = a if (getattr(a, "is_sparse", False) or getattr(a, "is_sparse_csr", False)) else b
+        dev_str = str(getattr(sp_obj, "device", "cpu"))
+        is_csr = bool(getattr(sp_obj, "is_sparse_csr", False))
+        if is_csr:
+            backend = "SparseCsrCUDA" if dev_str.startswith("cuda") else "SparseCsrCPU"
+        else:
+            backend = "SparseCUDA" if dev_str.startswith("cuda") else "SparseCPU"
+        raise NotImplementedError(
+            f"Could not run 'aten::equal' with arguments from the '{backend}' backend."
+        )
     try:
         if isinstance(a, _NestedTensor) or isinstance(b, _NestedTensor):
             return bool(a.equal(b)) if isinstance(a, _NestedTensor) else False
