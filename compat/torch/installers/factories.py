@@ -1545,7 +1545,11 @@ def randperm(*args, **kwargs):
     return _invoke_factory("randperm", args, kwargs)
 
 
-def tril(*args, **kwargs):
+def tril(*args, out=None, **kwargs):
+    if out is not None:
+        from .core import _write_tensor_out
+        result = tril(*args, **kwargs)
+        return _write_tensor_out(out, result, "tril", args or (kwargs.get("input"),), exact_dtype=True)
     if args and isinstance(args[0], jt.Var) and not getattr(args[0], "_is_meta", False):
         if len(args) <= 2 and (not kwargs or (len(kwargs) == 1 and "diagonal" in kwargs)):
             x = args[0]
@@ -1568,7 +1572,11 @@ def tril(*args, **kwargs):
     return _invoke_factory("tril", args, kwargs)
 
 
-def triu(*args, **kwargs):
+def triu(*args, out=None, **kwargs):
+    if out is not None:
+        from .core import _write_tensor_out
+        result = triu(*args, **kwargs)
+        return _write_tensor_out(out, result, "triu", args or (kwargs.get("input"),), exact_dtype=True)
     if args and isinstance(args[0], jt.Var) and not getattr(args[0], "_is_meta", False):
         if len(args) <= 2 and (not kwargs or (len(kwargs) == 1 and "diagonal" in kwargs)):
             x = args[0]

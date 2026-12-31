@@ -1814,6 +1814,16 @@ def masked_fill(x, mask, value):
         if res is not None:
             return res
     import jittor as jt
+    # Torch integer fills truncate before selection. Keep native promotion
+    # and the scalar fast path above unchanged.
+    if getattr(type(x), "_frontend_backend", None) is not None:
+        dtype = _jittor_dtype_name(x.dtype)
+        if dtype.startswith(("int", "uint")):
+            if isinstance(value, Var):
+                value = value.cast(dtype)
+            elif isinstance(value, ori_float):
+                with device_scope_like(x):
+                    value = jt.array(value, dtype=dtype)
     return jt.ternary(mask, value, x)
 
 Var.masked_fill = masked_fill

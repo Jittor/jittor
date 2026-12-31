@@ -85,7 +85,8 @@ def test_triu_tril_trace_cuda_cpu_parity():
             xg = torch.tensor(x_np, device="cuda", requires_grad=True)
             yg = fn(xg, diagonal=diag)
             (yg * torch.tensor(w_np, device="cuda")).sum().backward()
-            np.testing.assert_allclose(yg.cpu().numpy(), yc.numpy(), rtol=1e-6)
+            assert yg.is_cuda and not yc.is_cuda
+            np.testing.assert_allclose(yg.detach().cpu().numpy(), yc.detach().numpy(), rtol=1e-6)
             np.testing.assert_allclose(xg.grad.cpu().numpy(), xc.grad.numpy(), rtol=1e-6)
 
     m_np = rng.randn(17, 23).astype(np.float32)
@@ -93,7 +94,7 @@ def test_triu_tril_trace_cuda_cpu_parity():
     mg = torch.tensor(m_np, device="cuda", requires_grad=True)
     tc = torch.trace(mc); tc.backward()
     tg = torch.trace(mg); tg.backward()
-    np.testing.assert_allclose(tg.cpu().numpy(), tc.numpy(), rtol=1e-5)
+    np.testing.assert_allclose(tg.detach().cpu().numpy(), tc.detach().numpy(), rtol=1e-5)
     np.testing.assert_allclose(mg.grad.cpu().numpy(), mc.grad.numpy(), rtol=1e-5)
 
 

@@ -1615,7 +1615,9 @@ def install(ctx):
     _bind_missing(g, "hstack", hstack)
     _bind_missing(g, "dstack", dstack)
     _bind_missing(g, "column_stack", column_stack)
-    from .shape import broadcast_tensors, fliplr, flipud, rot90
+    from .shape import broadcast_tensors, flip, fliplr, flipud, roll, rot90
+    Var.flip = flip
+    Var.roll = roll
     _bind_missing(g, "broadcast_tensors", broadcast_tensors)
     _bind_missing(g, "flipud", flipud)
     _bind_missing(g, "rot90", rot90)
@@ -1923,6 +1925,7 @@ def install_parity(ctx):
         ("median", _Median),
         ("mode", _namedtuple("mode", ["values", "indices"])),
         ("kthvalue", _namedtuple("kthvalue", ["values", "indices"])),
+        ("kthvalue_out", _namedtuple("kthvalue_out", ["values", "indices"])),
         ("cummax", _namedtuple("cummax", ["values", "indices"])),
         ("cummin", _namedtuple("cummin", ["values", "indices"])),
         ("aminmax", _namedtuple("aminmax", ["min", "max"])),
