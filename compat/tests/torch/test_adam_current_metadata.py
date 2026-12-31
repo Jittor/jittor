@@ -284,6 +284,14 @@ def test_native_batch_preserves_capture_epochs_and_custom_counter_access(device,
     assert int(steps[0]) == expected
 
 
+def _publish_initial_moments(opt):
+    # A step without both moments is now a partial state. Expose the exact
+    # native buffers, including their initial placement and storage versions.
+    for group in opt.param_groups:
+        for param, m, v in zip(group["params"], group["m"], group["values"]):
+            opt.state[param].update(exp_avg=m, exp_avg_sq=v)
+
+
 @pytest.mark.parametrize("field", ["parameter", "exp_avg", "exp_avg_sq", "step"])
 def test_adamw_inference_target_rejects_the_whole_step(device, field):
     first = torch.nn.Parameter(torch.ones(4, device=device))
@@ -293,6 +301,7 @@ def test_adamw_inference_target_rejects_the_whole_step(device, field):
     else:
         last = torch.nn.Parameter(torch.ones(4, device=device))
     opt = torch.optim.AdamW([{"params": [first]}, {"params": [last]}], lr=.125)
+    _publish_initial_moments(opt)
     for i, param in enumerate((first, last), 1):
         param.grad = torch.ones_like(param)
         opt.state[param]["step"] = torch.tensor(float(i), device="cpu")
@@ -317,6 +326,7 @@ def test_adamw_inference_target_rejects_the_whole_step(device, field):
 def test_adamw_allows_inference_reads_and_in_mode_writes(device):
     p, q = [torch.nn.Parameter(torch.ones(4, device=device)) for _ in range(2)]
     opt = torch.optim.AdamW([p, q], lr=.125, fused=False, foreach=False)
+    _publish_initial_moments(opt)
     with torch.inference_mode():
         p.grad = torch.ones_like(p)
         counter = torch.tensor(2., device="cpu")
@@ -352,6 +362,7 @@ def test_adamw_rejects_before_moving_unplaced_moments():
 
     p, q = [torch.nn.Parameter(torch.ones(4, device="cpu")) for _ in range(2)]
     opt = torch.optim.AdamW([{"params": [p]}, {"params": [q]}])
+    _publish_initial_moments(opt)
     p.grad, q.grad = torch.ones_like(p), torch.ones_like(q)
     # An implicit native buffer needs alignment even on the same physical CPU.
     moment = jt.zeros(4).stop_grad()
@@ -363,3 +374,24 @@ def test_adamw_rejects_before_moving_unplaced_moments():
     with pytest.raises(RuntimeError, match="Inplace update to inference tensor"):
         opt.step()
     assert moment._saved_storage_version() == before
+
+
+def test_partial_state_rejects_before_moving_earlier_moments():
+    import jittor as jt
+
+    p, q = [torch.nn.Parameter(torch.ones(4, device="cpu")) for _ in range(2)]
+    opt = torch.optim.AdamW([{"params": [p]}, {"params": [q]}])
+    p.grad, q.grad = torch.ones_like(p), torch.ones_like(q)
+    moment = jt.zeros(4).stop_grad()
+    opt.state[p].update(exp_avg=moment, exp_avg_sq=opt.param_groups[0]["values"][0])
+    counter = torch.tensor(2., device="cpu")
+    opt.state[q]["step"] = counter
+    assert set(opt.state[q]) == {"step"}
+    assert moment.placement_backend != p.placement_backend
+    tensors = (p, q, moment, counter)
+    before = [t._saved_storage_version() for t in tensors]
+    step = opt.n_step
+    with pytest.raises(KeyError, match="exp_avg"):
+        opt.step()
+    assert opt.n_step == step and counter.item() == 2
+    assert [t._saved_storage_version() for t in tensors] == before

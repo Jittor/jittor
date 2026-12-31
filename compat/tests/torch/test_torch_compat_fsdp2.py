@@ -576,6 +576,33 @@ class TestFSDP2Compat(unittest.TestCase):
                     float(np.abs(entry.shard.numpy() - before).max()), 0.0)
             jt.sync_all(True)
 
+    def test_adamw_rejects_invalid_state_before_any_shard_write(self):
+        _, _, entries, _ = self._fake_fsdp_state(([1., 2.], [3., 4.]))
+        first, last = (entry.shard for entry in entries)
+        opt = torch.optim.AdamW([first, last], lr=.01)
+        first.grad, last.grad = torch.ones_like(first), torch.ones_like(last)
+        # A shard can carry the current gradient even when its group slot is empty.
+        group = opt.param_groups[0]
+        group["grads"][1] = None
+        counter = torch.tensor(2.)
+        opt.state[last]["step"] = counter
+        step = opt.n_step
+        tensors = (first, last, group["m"][0], group["values"][0], counter)
+        before = [t._saved_storage_version() for t in tensors]
+        with self.assertRaisesRegex(KeyError, "exp_avg"):
+            opt.step()
+        self.assertEqual(opt.n_step, step)
+        self.assertEqual([t._saved_storage_version() for t in tensors], before)
+
+        with torch.inference_mode():
+            read_only = torch.ones_like(last)
+        opt.state[last].update(exp_avg=read_only, exp_avg_sq=group["values"][1])
+        with self.assertRaisesRegex(RuntimeError, "Inplace update to inference tensor"):
+            opt.step()
+        self.assertEqual(opt.n_step, step)
+        self.assertEqual([t._saved_storage_version() for t in tensors], before)
+        self.assertEqual(counter.item(), 2.)
+
     def test_flat_fsdp_optimizer_materializes_before_refresh(self):
         _, state, entries, full = self._fake_flat_fsdp_state(
             ([1.0, 2.0], [3.0, 4.0]))

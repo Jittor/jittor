@@ -3414,7 +3414,10 @@ def _var_item(self):
         if scalar is not None:
             return scalar
     if _JT_HOST_TAGS and id(self) in _JT_HOST_TAGS:
-        ok, val = _read_host_scalar(self, allow_sync=True)
+        # Reading the cached parent for item() is an internal scalar transfer.
+        # Keep the public numpy() checks on CUDA and trainable tensors intact.
+        with _internal_numpy_export_scope():
+            ok, val = _read_host_scalar(self, allow_sync=True)
         if ok:
             return val
     return self._item_without_migration()

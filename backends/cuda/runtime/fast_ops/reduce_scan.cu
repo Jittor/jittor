@@ -3009,6 +3009,26 @@ __global__ __launch_bounds__(256) void k_count_nonzero_strided(
 
 // ---- Cosine Similarity ----
 template <int DTYPE>
+__device__ inline float cosine_from_sums(
+    const void* a, const void* b, int64_t base, int64_t size, int64_t stride,
+    float dot, float n1, float n2, float eps_sq
+) {
+    float d1 = ::sqrtf(n1 > eps_sq ? n1 : eps_sq);
+    float d2 = ::sqrtf(n2 > eps_sq ? n2 : eps_sq);
+    if (::isfinite(dot)) return dot / (d1 * d2);
+
+    // A finite row can overflow both the dot and a norm. Re-evaluate
+    // only exceptional rows in normalized order, preserving Inf/NaN inputs.
+    float sim = 0.0f;
+    for (int64_t k = 0; k < size; ++k) {
+        int64_t offset = base + k * stride;
+        sim = ::fmaf(load_elem_f32<DTYPE>(a, offset) / d1,
+                     load_elem_f32<DTYPE>(b, offset) / d2, sim);
+    }
+    return sim;
+}
+
+template <int DTYPE>
 __global__ __launch_bounds__(256) void k_cosine_sim_lastdim_warp(
     const void* __restrict__ x1p, const void* __restrict__ x2p, void* __restrict__ outp,
     int64_t rows, int64_t width, float eps_sq
@@ -3073,9 +3093,8 @@ __global__ __launch_bounds__(256) void k_cosine_sim_lastdim_warp(
         n1  = warp_allsum_f32(n1);
         n2  = warp_allsum_f32(n2);
         if (lane == 0) {
-            float d1 = ::sqrtf(n1 > eps_sq ? n1 : eps_sq);
-            float d2 = ::sqrtf(n2 > eps_sq ? n2 : eps_sq);
-            store_elem_f32<DTYPE>(outp, row, dot / (d1 * d2));
+            store_elem_f32<DTYPE>(outp, row, cosine_from_sums<DTYPE>(
+                x1p, x2p, base, width, 1, dot, n1, n2, eps_sq));
         }
     }
 }
@@ -3101,9 +3120,8 @@ __global__ void k_cosine_sim_strided(
             n1  = ::fmaf(a, a, n1);
             n2  = ::fmaf(b, b, n2);
         }
-        float d1 = ::sqrtf(n1 > eps_sq ? n1 : eps_sq);
-        float d2 = ::sqrtf(n2 > eps_sq ? n2 : eps_sq);
-        store_elem_f32<DTYPE>(outp, idx, dot / (d1 * d2));
+        store_elem_f32<DTYPE>(outp, idx, cosine_from_sums<DTYPE>(
+            x1p, x2p, base, dim_sz, inner, dot, n1, n2, eps_sq));
     }
 }
 

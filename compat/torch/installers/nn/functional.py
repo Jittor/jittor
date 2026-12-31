@@ -269,6 +269,43 @@ def _gumbel_softmax(logits, tau=1.0, hard=False, eps=1e-10, dim=-1):
             y = (y_hard - y).stop_grad() + y            # straight-through estimator
     return y
 
+
+def _bilinear(input1, input2, weight, bias=None):
+    if bias is not None:
+        if bias.ndim == 0:
+            raise IndexError("Dimension specified as 0 but tensor has no dimensions")
+        if bias.shape[0] != weight.shape[0]:
+            raise RuntimeError(
+                f"bilinear(): bias size does not match weight size: got {bias.shape[0]} "
+                f"but expected {weight.shape[0]}"
+            )
+        if bias.ndim != 1:
+            raise RuntimeError("bilinear(): bias must be a 1-D tensor")
+    return jt.nn.bilinear(input1, input2, weight, bias)
+
+
+def _normalize(input, p=2.0, dim=1, eps=1e-12, out=None):
+    result = jt.nn.normalize(input, p, dim, eps)
+    if out is None:
+        return result
+
+    from ..core import _check_elementwise_overlap, _write_tensor_out
+    old_shape = None
+    if isinstance(out, jt.Var):
+        if tuple(out.shape) == tuple(result.shape):
+            _check_elementwise_overlap(out, input, "div")
+        elif out.numel():
+            old_shape = tuple(out.shape)
+    buffer = _write_tensor_out(out, result, "div", inputs=(input,))
+    if old_shape is not None:
+        warnings.warn(
+            f"An output with one or more elements was resized since it had shape {old_shape}, "
+            f"which does not match the required output shape {tuple(result.shape)}.",
+            UserWarning, stacklevel=2,
+        )
+    return buffer
+
+
 def _rms_norm(input, normalized_shape, weight=None, eps=None):
     name = _dtype_to_str(input.dtype)
     if eps is None:
@@ -772,6 +809,12 @@ def _elu_(input, alpha=1.0):
         return _activation_result(input, out, True)
     out = jt.nn.elu(input, alpha=alpha)
     return _activation_result(input, out, True)
+
+
+def _rrelu(input, lower=1.0 / 8, upper=1.0 / 3, training=False, inplace=False):
+    if inplace:
+        return _rrelu_(input, lower, upper, training)
+    return jt.nn.rrelu(input, lower, upper, training)
 
 
 def _rrelu_(input, lower=1.0 / 8, upper=1.0 / 3, training=False):
@@ -2033,6 +2076,9 @@ def _install_functional(ctx):
         F.leaky_relu_ = _leaky_relu_
     if not hasattr(F, "elu_"):
         F.elu_ = _elu_
+    F.rrelu = _rrelu
+    F.normalize = _normalize
+    F.bilinear = _bilinear
     if not hasattr(F, "rrelu_"):
         F.rrelu_ = _rrelu_
     if not hasattr(F, "threshold"):

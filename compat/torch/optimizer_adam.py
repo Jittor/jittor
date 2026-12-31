@@ -357,9 +357,15 @@ def _get_step_capture():
         _CACHED_STEP_CAPTURE = _mod
     return _CACHED_STEP_CAPTURE
 
-def _check_adam_inference_writes(groups, *, live_grads=False):
-    """Check all active destinations before advancing any group or step."""
-    for group in groups:
+
+def _published_grad(grads, i, param):
+    return getattr(param, "_torch_grad", None)
+
+
+def _check_adam_writes(opt, *, grad_at=None):
+    """Check active state and destinations before moving buffers or advancing steps."""
+    _get_opt_api()._validate_active_state(opt, grad_at=grad_at)
+    for group in opt.param_groups:
         targets = group["params"], group["m"], group["values"]
         steps = group.get("_torch_steps")
         if not jt.core._optimizer_may_write_inference(targets, steps, _AdamStep):
@@ -374,10 +380,12 @@ def _check_adam_inference_writes(groups, *, live_grads=False):
             for target in (p, m, v, counter):
                 if not isinstance(target, jt.Var) or not jt.core.Var._is_inference(target):
                     continue
-                g = (getattr(p, "_torch_grad", None) if live_grads else
-                     grads[i] if i < len(grads) else None)
+                if grad_at is not None:
+                    g = grad_at(grads, i, p)
+                else:
+                    g = grads[i] if i < len(grads) else None
                 if isinstance(g, jt.Var) and p.requires_grad and g.shape == p.shape:
-                    if not live_grads:
+                    if grad_at is None:
                         jt.flags.node_order = 0
                     jt.core.Var._check_inplace_autograd(target)
                 break
@@ -428,7 +436,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
     check_before_move = (pre_step_loss is None and closure is None and _fsdp2_step is None
                          and type(pre_step) is MethodType and pre_step.__func__ is _ORIG_PRE_STEP)
     if check_before_move:
-        _check_adam_inference_writes(self.param_groups, live_grads=True)
+        _check_adam_writes(self, grad_at=_published_grad)
     pre_step(pre_step_loss, retain_graph)
     if loss is None or closure is not None:
         # ZeRO-3 sets a flat parameter's grad before temporarily rebinding its
@@ -469,7 +477,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                 self, "_torch_backward_advanced_n_step", False)
         return native_fsdp_loss if native_fsdp_loss is not None else loss
     if not check_before_move:
-        _check_adam_inference_writes(self.param_groups)
+        _check_adam_writes(self)
     step_capture = _get_step_capture()
     if not getattr(self, "_torch_backward_advanced_n_step", False):
         self.n_step = int(getattr(self, "n_step", 0)) + 1
@@ -728,11 +736,11 @@ def _validate_adam_execution_options(options):
 
 def _initialize_adam(self, params, lr, args, kwargs, name):
     from . import optimizer_api as _api
-    # Normalize Torch's positional signature (betas, eps, weight_decay) into
+    # Normalize Torch's positional signature (betas, eps, weight_decay, amsgrad) into
     # explicit keywords so native Jittor's (eps, betas, weight_decay) order
     # cannot swap betas and eps when passed positionally.
     if args:
-        positional_names = ("betas", "eps", "weight_decay")
+        positional_names = ("betas", "eps", "weight_decay", "amsgrad")
         if len(args) > len(positional_names):
             raise TypeError(
                 "%s() takes at most %d positional arguments (%d given)"

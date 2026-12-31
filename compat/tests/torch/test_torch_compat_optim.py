@@ -72,22 +72,22 @@ class TestSGD(Base):
             (w * w).sum().backward()
             published = w.grad
             self.assertIsNotNone(published, f"SGD publishes grad {dev}")
-            self.ac(published.numpy(), 2.0 * w0, msg=f"SGD initial grad {dev}")
+            self.ac(published.detach().cpu().numpy(), 2.0 * w0, msg=f"SGD initial grad {dev}")
 
             opt.step()
             self.assertIs(w.grad, published, f"SGD step preserves grad identity {dev}")
-            self.ac(w.grad.numpy(), 2.0 * w0, msg=f"SGD step preserves grad {dev}")
-            self.ac(w.numpy(), w0 - 0.1 * 2.0 * w0, msg=f"SGD first torch step {dev}")
+            self.ac(w.grad.detach().cpu().numpy(), 2.0 * w0, msg=f"SGD step preserves grad {dev}")
+            self.ac(w.detach().cpu().numpy(), w0 - 0.1 * 2.0 * w0, msg=f"SGD first torch step {dev}")
 
             # torch reuses an uncleared gradient on a second step.
             opt.step()
-            self.ac(w.numpy(), w0 - 0.2 * 2.0 * w0, msg=f"SGD repeated step {dev}")
+            self.ac(w.detach().cpu().numpy(), w0 - 0.2 * 2.0 * w0, msg=f"SGD repeated step {dev}")
 
             opt.zero_grad(set_to_none=True)
-            before_empty = w.numpy().copy()
+            before_empty = w.detach().cpu().numpy().copy()
             self.assertIsNone(w.grad, f"SGD set_to_none clears grad {dev}")
             opt.step()
-            self.ac(w.numpy(), before_empty, atol=0.0, rtol=0.0,
+            self.ac(w.detach().cpu().numpy(), before_empty, atol=0.0, rtol=0.0,
                     msg=f"SGD empty step is a no-op {dev}")
 
             calls = []
@@ -143,7 +143,7 @@ class TestSGD(Base):
                 split.step()
                 self.assertEqual(split.n_step, 1,
                                  f"{optimizer_type.__name__} split step counter {dev}")
-                self.ac(split_value.numpy(), direct_value.numpy(),
+                self.ac(split_value.detach().cpu().numpy(), direct_value.detach().cpu().numpy(),
                         atol=2e-5, rtol=2e-5,
                         msg=f"{optimizer_type.__name__} split step parity {dev}")
 
@@ -281,7 +281,7 @@ class TestAdam(Base):
                 assert_stays_on_device(value, name)
                 self.assertFalse(value.is_stop_grad(), f"{name} stays trainable {dev}")
                 grad = jt.grad((value * 3.0).sum(), [value])[0]
-                self.assertGreater(float(np.abs(grad.numpy()).max()), 0.0,
+                self.assertGreater(float(np.abs(grad.detach().cpu().numpy()).max()), 0.0,
                                    f"{name} gradient flows {dev}")
 
             # Torch factories default to requires_grad=False; this part checks
@@ -290,7 +290,7 @@ class TestAdam(Base):
             with torch.no_grad():
                 parent.data[0].zero_()
             assert_stays_on_device(parent, "data view zero_")
-            self.ac(parent.numpy()[0], np.zeros(3, dtype=np.float32),
+            self.ac(parent.detach().cpu().numpy()[0], np.zeros(3, dtype=np.float32),
                     atol=0.0, rtol=0.0, msg=f"view zero_ writes parent {dev}")
             self.assertFalse(parent.is_stop_grad(),
                              f"view zero_ keeps parent trainable {dev}")
@@ -305,27 +305,27 @@ class TestAdam(Base):
             assert_stays_on_device(setitem_parent, "data setitem")
             self.assertEqual(tuple(retained_data.shape), (2, 3),
                              f"data setitem keeps alias shape {dev}")
-            self.ac(setitem_parent.numpy()[1], np.full(3, 4.0, dtype=np.float32),
+            self.ac(setitem_parent.detach().cpu().numpy()[1], np.full(3, 4.0, dtype=np.float32),
                     atol=0.0, rtol=0.0,
                     msg=f"data setitem writes parent {dev}")
-            self.ac(retained_data.numpy(), setitem_parent.numpy(), atol=0.0, rtol=0.0,
+            self.ac(retained_data.detach().cpu().numpy(), setitem_parent.detach().cpu().numpy(), atol=0.0, rtol=0.0,
                     msg=f"retained data alias observes mutation {dev}")
 
             with torch.no_grad():
                 parent[1].add_(2.0)
-            self.ac(parent.numpy()[1], np.full(3, 3.0, dtype=np.float32),
+            self.ac(parent.detach().cpu().numpy()[1], np.full(3, 3.0, dtype=np.float32),
                     atol=0.0, rtol=0.0, msg=f"view add_ writes parent {dev}")
 
             chained = torch.zeros(2, 3, 4)
             chained[1][2].fill_(7.0)
-            self.ac(chained.numpy()[1, 2], np.full(4, 7.0, dtype=np.float32),
+            self.ac(chained.detach().cpu().numpy()[1, 2], np.full(4, 7.0, dtype=np.float32),
                     atol=0.0, rtol=0.0,
                     msg=f"chained view fill_ writes root parent {dev}")
 
             direct = torch.zeros(2, 3, 4)
             middle = direct[1]
             middle[1:] = 5.0
-            self.ac(direct.numpy()[1, 1:], np.full((2, 4), 5.0, dtype=np.float32),
+            self.ac(direct.detach().cpu().numpy()[1, 1:], np.full((2, 4), 5.0, dtype=np.float32),
                     atol=0.0, rtol=0.0,
                     msg=f"chained direct setitem writes root parent {dev}")
 
@@ -335,7 +335,7 @@ class TestAdam(Base):
             self.assertNotIn("_torch_index_parent", deep_view.__dict__)
             self.assertNotIn("_torch_index_slices", deep_view.__dict__)
             deep_view.fill_(9.0)
-            self.ac(deep.numpy()[1, 2, 3], np.full(5, 9.0, dtype=np.float32),
+            self.ac(deep.detach().cpu().numpy()[1, 2, 3], np.full(5, 9.0, dtype=np.float32),
                     atol=0.0, rtol=0.0,
                     msg=f"deep chained view writes root parent {dev}")
 
@@ -368,20 +368,20 @@ class TestAdam(Base):
     def test_adamw_step_without_gradients_is_noop(self):
         def body(dev):
             value = torch.tensor(np.array([1.0, 2.0], "float32"), requires_grad=True)
-            before = value.numpy().copy()
+            before = value.detach().cpu().numpy().copy()
             optimizer = torch.optim.AdamW([value], lr=0.1)
             optimizer.zero_grad(set_to_none=False)
             self.assertIsNone(value.grad,
                               f"AdamW zero_grad preserves absent grad {dev}")
             optimizer.step()
-            self.ac(value.numpy(), before, atol=0.0, rtol=0.0,
+            self.ac(value.detach().cpu().numpy(), before, atol=0.0, rtol=0.0,
                     msg=f"AdamW zero-filled empty step no-op {dev}")
             self.assertEqual(optimizer.n_step, 0,
                              f"AdamW zero-filled empty step counter {dev}")
 
             optimizer.zero_grad(set_to_none=True)
             optimizer.step()
-            self.ac(value.numpy(), before, atol=0.0, rtol=0.0,
+            self.ac(value.detach().cpu().numpy(), before, atol=0.0, rtol=0.0,
                     msg=f"AdamW no-gradient no-op {dev}")
             self.assertEqual(optimizer.n_step, 0,
                              f"AdamW empty step counter {dev}")
@@ -392,7 +392,7 @@ class TestAdam(Base):
             optimizer.zero_grad(set_to_none=False)
             self.assertIs(value.grad, published_grad,
                           f"AdamW zero_grad preserves grad identity {dev}")
-            self.ac(published_grad.numpy(), np.zeros_like(before),
+            self.ac(published_grad.detach().cpu().numpy(), np.zeros_like(before),
                     atol=0.0, rtol=0.0,
                     msg=f"AdamW zero_grad clears retained grad object {dev}")
             (value * value).sum().backward()
@@ -401,11 +401,11 @@ class TestAdam(Base):
             optimizer.step()
             self.assertEqual(optimizer.n_step, 1,
                              f"AdamW first real step counter {dev}")
-            after_first = value.numpy().copy()
+            after_first = value.detach().cpu().numpy().copy()
             optimizer.zero_grad(set_to_none=True)
             self.assertIsNone(value.grad, f"AdamW set_to_none clears grad {dev}")
             optimizer.step()
-            self.ac(value.numpy(), after_first, atol=0.0, rtol=0.0,
+            self.ac(value.detach().cpu().numpy(), after_first, atol=0.0, rtol=0.0,
                     msg=f"AdamW cleared gradient is not reused {dev}")
             self.assertEqual(optimizer.n_step, 1,
                              f"AdamW cleared empty step counter {dev}")
@@ -417,12 +417,12 @@ class TestAdam(Base):
             value = torch.tensor(np.array([1.0, 2.0], "float32"), requires_grad=True)
             optimizer = torch.optim.AdamW([value], lr=0.1, weight_decay=0.1)
             (value * value).sum().backward()
-            before = value.numpy().copy()
+            before = value.detach().cpu().numpy().copy()
 
             value.grad = None
             optimizer.step()
             self.assertIsNone(value.grad, f"manual None clears grad {dev}")
-            self.ac(value.numpy(), before, atol=0.0, rtol=0.0,
+            self.ac(value.detach().cpu().numpy(), before, atol=0.0, rtol=0.0,
                     msg=f"cleared manual grad makes step a no-op {dev}")
             self.assertEqual(optimizer.n_step, 0,
                              f"cleared manual grad keeps step counter {dev}")
@@ -433,12 +433,12 @@ class TestAdam(Base):
             (value * value).sum().backward()
             self.assertIs(value.grad, manual,
                           f"backward accumulates into manual grad object {dev}")
-            self.ac(value.grad.numpy(), np.ones_like(before) + 2.0 * before,
+            self.ac(value.grad.detach().cpu().numpy(), np.ones_like(before) + 2.0 * before,
                     msg=f"manual grad participates in accumulation {dev}")
             optimizer.step()
             self.assertEqual(optimizer.n_step, 1,
                              f"manual grad advances optimizer {dev}")
-            self.assertGreater(float(np.abs(value.numpy() - before).max()), 0.0,
+            self.assertGreater(float(np.abs(value.detach().cpu().numpy() - before).max()), 0.0,
                                f"manual grad updates parameter {dev}")
 
         both_devices(body)
@@ -473,7 +473,7 @@ class TestAdam(Base):
         def body(dev):
             used = torch.tensor(np.array([1.0, 2.0], "float32"), requires_grad=True)
             unused = torch.tensor(np.array([3.0, 4.0], "float32"), requires_grad=True)
-            unused_before = unused.numpy().copy()
+            unused_before = unused.detach().cpu().numpy().copy()
             optimizer = torch.optim.AdamW(
                 [used, unused], lr=0.1, weight_decay=0.2)
 
@@ -481,7 +481,7 @@ class TestAdam(Base):
             self.assertIsNotNone(used.grad, f"used parameter gets grad {dev}")
             self.assertIsNone(unused.grad, f"unused parameter keeps grad None {dev}")
             optimizer.step()
-            self.ac(unused.numpy(), unused_before, atol=0.0, rtol=0.0,
+            self.ac(unused.detach().cpu().numpy(), unused_before, atol=0.0, rtol=0.0,
                     msg=f"unused parameter skips AdamW weight decay {dev}")
             self.ac(optimizer.param_groups[0]["m"][1].numpy(),
                     np.zeros_like(unused_before), atol=0.0, rtol=0.0,
@@ -515,7 +515,7 @@ class TestAdam(Base):
             (fresh * fresh).sum().backward()
             fresh_optimizer.step()
 
-            self.ac(late.numpy(), fresh.numpy(), atol=1e-6, rtol=1e-6,
+            self.ac(late.detach().cpu().numpy(), fresh.detach().cpu().numpy(), atol=1e-6, rtol=1e-6,
                     msg=f"late AdamW parameter gets first-step correction {dev}")
             self.assertEqual(int(optimizer.state[late]["step"]), 1,
                              f"late AdamW per-parameter step {dev}")
@@ -624,13 +624,13 @@ class TestAdam(Base):
                     msg=f"deleted state does not mutate saved references {dev}")
 
             optimizer.zero_grad(set_to_none=True)
-            fresh_value = torch.tensor(value.numpy().copy(), requires_grad=True)
+            fresh_value = torch.tensor(value.detach().cpu().numpy().copy(), requires_grad=True)
             fresh = torch.optim.AdamW([fresh_value], lr=0.01)
             (value * value).sum().backward()
             (fresh_value * fresh_value).sum().backward()
             optimizer.step()
             fresh.step()
-            self.ac(value.numpy(), fresh_value.numpy(), atol=1e-6, rtol=1e-6,
+            self.ac(value.detach().cpu().numpy(), fresh_value.detach().cpu().numpy(), atol=1e-6, rtol=1e-6,
                     msg=f"deleted Adam state restarts from first step {dev}")
 
         both_devices(body)

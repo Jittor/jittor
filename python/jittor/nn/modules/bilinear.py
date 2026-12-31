@@ -30,7 +30,7 @@ class Bilinear(Module):
         self.weight = jt.init.uniform(
             [out_features, in1_features, in2_features], init_dtype, -bound, bound
         )
-        self.bias = bias
+        self.bias = None
         if bias:
             self.bias = jt.init.uniform([out_features], init_dtype, -bound, bound)
 

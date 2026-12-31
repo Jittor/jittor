@@ -74,6 +74,9 @@ def test_failed_conversion_in_last_group_is_non_mutating(kind, device, monkeypat
     opt, params, key = _make(kind, device)
     control, other, _ = _make(kind, device)
     before = _snapshot(opt)
+    view = opt.state
+    live = [view[p] for p in params]
+    buffers = [entry[key] for entry in live]
     # state_dict may expose the original per-parameter mappings.
     saved = opt.state_dict()
     bad = {"state": {i: dict(state) for i, state in saved["state"].items()},
@@ -96,6 +99,9 @@ def test_failed_conversion_in_last_group_is_non_mutating(kind, device, monkeypat
         with pytest.raises(RuntimeError, match="late parameter cast"):
             opt.load_state_dict(bad)
     _assert_snapshot(opt, before)
+    assert opt.state is view
+    for param, original, buffer in zip(params, live, buffers):
+        assert view[param] is original and original[key] is buffer
     _compare_next_step(opt, params, control, other)
 
 

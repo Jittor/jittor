@@ -91,7 +91,12 @@ class TestAdamLiveState:
             opt.load_state_dict(snapshot)
             assert q not in opt.state
             counter = opt.state[p]["step"]
-            assert counter is snapshot["state"][0]["step"]
+            # The shim restores both moments and counters into owned storage
+            # (#19138). The live optimizer and its own export still share one.
+            owned = hasattr(torch, "_torch_compat_install_context")
+            saved = snapshot["state"][0]["step"]
+            assert (counter is not saved) == owned
+            assert counter.item() == saved.item() == 1
             assert opt.state_dict()["state"][0]["step"] is counter
             counter.fill_(6)
             opt.param_groups[0]["params"] = [q, p]
@@ -100,7 +105,7 @@ class TestAdamLiveState:
             opt.step()
             assert opt.state[p]["step"] is counter and counter.item() == 7
             assert opt.state[q]["step"].item() == 1
-            assert snapshot["state"][0]["step"].item() == 7
+            assert saved.item() == (1 if owned else 7)
 
     def test_new_group_inherits_counter_device_policy(self, device):
         for algorithm, options in _cases():
