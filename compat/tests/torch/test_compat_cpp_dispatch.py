@@ -531,6 +531,30 @@ def test_exotic_kwargs_mixed_dtypes_and_errors():
         _sync(dev)
 
 
+def test_clamp_override_precedes_top_level_and_method_shortcuts():
+    import os
+    from jittor._runtime.dispatch import dispatch_context
+
+    device = os.environ.get("JITTOR_TEST_DEVICES", "cpu").split(",")[0]
+    calls = []
+
+    def sentinel(x, lo, hi):
+        calls.append((lo, hi))
+        return x
+
+    with torch.no_grad():
+        x = torch.tensor([-2., 0.5, 3.], device=device)
+        x.sync()
+        backend = dispatch_context(x).backend
+        assert torch.clamp(x, 0., 1.).tolist() == [0., 0.5, 1.]
+        with override_kernel("clamp", backend, sentinel):
+            results = (torch.clamp(x, 0., 1.), torch.clip(x, 0., 1.), x.clamp(0., 1.))
+            assert calls == [(0., 1.)] * 3
+        assert torch.clamp(x, 0., 1.).tolist() == [0., 0.5, 1.]
+        for result in results:
+            assert result.tolist() == [-2., 0.5, 3.]
+
+
 @pytest.mark.skipif(not _has_cuda(), reason="CUDA required for autocast & CUDA override_kernel")
 def test_cuda_autocast_and_override_kernel_respected():
     dev = torch.device("cuda")

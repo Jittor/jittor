@@ -64,6 +64,9 @@ bool kernel_cuda_candidates_subset(const char* op, PyObject* required_impl, PyOb
 // Same contract for the ACL candidate list for `op`.
 bool kernel_acl_has_no_candidates(const char* op);
 
+// True only for the built-in, unrestricted leading clamp provider.
+bool kernel_clamp_is_default(const char* backend);
+
 // True iff the candidate list for `op` on `backend` is empty (or `op` is unregistered).
 bool kernel_backend_has_no_candidates(const char* op, const char* backend);
 

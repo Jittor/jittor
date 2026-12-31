@@ -164,6 +164,24 @@ class TestPromoteTypesAPI(Base):
 # ------------------------------------------------------------------- torch.result_type API
 
 class TestResultTypeAPI(Base):
+    def test_complex_scalar_follows_default_and_respects_tensor_width(self):
+        previous = torch.get_default_dtype()
+        try:
+            for real, expected in ((torch.float32, torch.complex64),
+                                   (torch.float64, torch.complex128)):
+                torch.set_default_dtype(real)
+                self.assertEqual(torch.result_type(1j, 1), expected)
+                for dtype, want in ((torch.int64, expected),
+                                    (torch.float32, torch.complex64),
+                                    (torch.float64, torch.complex128),
+                                    (torch.complex64, torch.complex64)):
+                    for shape in ((), (2,)):
+                        value = torch.ones(shape, dtype=dtype)
+                        self.assertEqual(torch.result_type(value, 1j), want)
+                        self.assertEqual(torch.result_type(1j, value), want)
+        finally:
+            torch.set_default_dtype(previous)
+
     def test_result_type_two_tensors(self):
         def body(dev):
             for (a, b), want in _PROMO.items():

@@ -15,9 +15,8 @@ from ...amp import _autocast_state, _preserve_autocast_arithmetic, _cuda_autocas
 from ...types import _argument_type_name, _dtype_arg
 from ...types import _PYTHON_SCALAR_DTYPES, _make_cpu_resident, _make_cuda_resident, _normalize_device_arg, _var_is_cpu_resident
 from ....stub_policy import degraded as _degraded, unimplemented as _unimplemented
-from ..core import _has_wide_unsigned_operand, _promote_pair, _WIDE_UNSIGNED_DTYPES
-from . import interleaved_rope
-from .arithmetic import _half_scalar_product, _scaled_add_operands
+from ..core import _promote_pair, _write_tensor_out, _WIDE_UNSIGNED_DTYPES
+from . import arithmetic, interleaved_rope
 
 _owner = import_module(__package__)
 _NativeVar = _owner.jt.Var
@@ -2338,36 +2337,39 @@ def _dense_arithmetic_operand(other):
     return other.to_dense() if isinstance(other, _SparseCOO) else other
 
 
-def _add(input, other, *, alpha=1, out=None):
-    input = _dense_arithmetic_operand(input)
-    other = _dense_arithmetic_operand(other)
-    _check_meta_binary_devices(input, other)
-    _context = get_install_context(_owner.jt)
-    _native = _context.state["tensor_native_api"]
-    _native_add = _native['_native_add']
-    if alpha != 1:
-        input, other = _scaled_add_operands(input, other, alpha)
-    result = input + other if _has_wide_unsigned_operand(input, other) else _native_add(input, other)
+def _add_sub(input, other, alpha, *, subtract=False, inplace=False, out=None):
+    left = _dense_arithmetic_operand(input)
+    right = _dense_arithmetic_operand(other)
+    _check_meta_binary_devices(left, right)
+    left, right, alpha, common = arithmetic._prepare_add_sub(
+        left, right, alpha, subtract=subtract, inplace=inplace)
+    if (inplace and not subtract and _CUDA_FAST_INPLACE_ADD is not None
+            and isinstance(right, _NativeVar)
+            and isinstance(alpha, (int, float)) and not isinstance(alpha, bool)
+            and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
+            and _CUDA_FAST_INPLACE_ADD(left, right, float(alpha))):
+        return input
+    if inplace:
+        left = _inplace_view_input(left)
+    if _preserve_autocast_arithmetic():
+        with _owner.jt.flag_scope(amp_reg=_owner.jt.amp_flags.disabled):
+            result = arithmetic._scaled_add_sub(left, right, alpha, common, subtract)
+    else:
+        result = arithmetic._scaled_add_sub(left, right, alpha, common, subtract)
+    if inplace:
+        return _write_inplace_arithmetic_result(input, result, fresh_result=True)
     if out is not None:
-        return _owner._assign_out(out, result)
+        return _write_tensor_out(
+            out, result, "sub" if subtract else "add", (input, other), check_overlap=True)
     return result
+
+
+def _add(input, other, *, alpha=1, out=None):
+    return _add_sub(input, other, alpha, out=out)
 
 
 def _sub(input, other, *, alpha=1, out=None):
-    input = _dense_arithmetic_operand(input)
-    other = _dense_arithmetic_operand(other)
-    if _preserve_autocast_arithmetic():
-        with _owner.jt.flag_scope(amp_reg=_owner.jt.amp_flags.disabled):
-            if alpha != 1:
-                input, other = _scaled_add_operands(input, other, alpha)
-            result = input - other
-    else:
-        if alpha != 1:
-            input, other = _scaled_add_operands(input, other, alpha)
-        result = input - other
-    if out is not None:
-        return _owner._assign_out(out, result)
-    return result
+    return _add_sub(input, other, alpha, subtract=True, out=out)
 
 
 def _invert(self):
@@ -3528,18 +3530,18 @@ def _var_type(self, dst_type=None, non_blocking=False, **kw):
 
 
 def _complex_scalar_var(value, like=None):
-    # Python/NumPy complex scalars are not accepted by Jittor's automatic
-    # Var converter, so materialize one; the arithmetic remains a normal
-    # device op. It must be 0-dim: a one-element vector broadcast
-    # `1j * tensor(0.3)` to shape [1] and joined promotion as a dimensioned
-    # tensor. Torch treats the Python number as a weak scalar computed in the
-    # tensor's precision: double for float64/complex128 operands, otherwise
-    # the default complex64. Building the scalar in that dtype keeps its value
-    # exact (0.1j in complex64 would round 0.1 to float32 under a complex128
-    # result) while the 0-dim tier yields Torch's result dtype.
+    # Choose the weak complex scalar's precision before materializing it.
+    # A 0-D tensor cannot recover precision lost by an early complex64 cast.
     dtype = _owner.np.complex64
-    if like is not None and _jittor_dtype_name(like.dtype) in ("float64", "complex128"):
-        dtype = _owner.np.complex128
+    if like is not None:
+        name = _jittor_dtype_name(like.dtype)
+        if name in ("float64", "complex128"):
+            dtype = _owner.np.complex128
+        elif (isinstance(value, complex)
+              and (name == "bool" or name.startswith(("int", "uint")))):
+            namespace = get_install_context(_owner.jt).target_namespace
+            if namespace.result_type(like, 0j) == namespace.complex128:
+                dtype = _owner.np.complex128
     data = _owner.np.asarray(value, dtype=dtype)
     if like is None:
         return _owner.jt.array(data).stop_grad()
@@ -5253,15 +5255,23 @@ def _promoting_binary(self, other, opname, reflected):
                 if autocast_dtype() is None and _own_dtype_name(out, native_api) != da:
                     out = out.cast(da)
             return out
-        # The CPU reduced-float mul kernel reads a scalar RHS in FP32.
-        # Keep the tensor edge (including its gradient), and round only the
-        # product. A scalar LHS or a CUDA device scalar follows promotion.
-        if (opname == '__mul__' and not self_scalar and other_scalar
-                and da == "float16" and db == "float32"
-                and not self_cuda and not other_cuda and _device(self).type == "cpu"):
-            if not _owner.jt.flags.no_grad and not other.is_stop_grad():
-                return _half_scalar_product(self, other)
-            return _binary_native(opname, self.float32(), other, native_api).cast(da)
+        # Keep the original placement flags. After moving a CPU scalar to
+        # the device, its origin still determines how the product is rounded.
+        if opname == '__mul__' and self_scalar != other_scalar:
+            vector, scalar, dtype, coeff = ((other, self, db, da) if self_scalar
+                                            else (self, other, da, db))
+            if coeff == "float32" and dtype in ("float16", "bfloat16"):
+                host_scale = not (self_cuda if self_scalar else other_cuda)
+                # CUDA uses opmath precision for a host scale. Ascend uses
+                # it for a device scale. CPU Half does so only on the RHS.
+                if host_scale and vector.placement_backend == 1:
+                    return arithmetic._reduced_scalar_product(vector, scalar, dtype)
+                if (not host_scale and vector.placement_backend == 2
+                        and scalar.placement_backend == 2):
+                    return arithmetic._reduced_scalar_product(vector, scalar, dtype)
+                if (not self_scalar and dtype == "float16" and not self_cuda
+                        and not other_cuda and _device(self).type == "cpu"):
+                    return arithmetic._reduced_scalar_product(vector, scalar, dtype)
         # `result_type`, not `_promote_pair`: a 0-dim operand promotes only
         # from a higher category, so half_tensor * tensor(2.0) stays half.
         res = _owner._dtype_to_str(g.result_type(self, other))
@@ -5280,50 +5290,39 @@ def _promoting_binary(self, other, opname, reflected):
     # `_extend_tokens` list concatenation). Match torch: defer to the sequence.
     if isinstance(other, (list, tuple)):
         return NotImplemented
-    if reflected and isinstance(other, (bool, int, float)):
-        # For ``base ** tensor`` the Python base would be built on the host
-        # while the tensor may live on the accelerator; materialize it beside
-        # the tensor. Torch's weak-scalar rule then keeps a float/complex
-        # tensor's dtype (float16 ** 2 stays float16), while an integer tensor
-        # takes the promoted type (int32 * 1.5 is float32).
-        own = _own_dtype_name(self, native_api)
-        if own.startswith(("float", "bfloat", "complex")):
-            scalar_dtype = own
-        else:
-            scalar_dtype = _owner._dtype_to_str(g.result_type(self, other))
-        scalar = _owner.jt.array(other, dtype=scalar_dtype)
-        if bool(getattr(self, "is_cuda", False)):
-            scalar = _move_to_accel_like(scalar, self)
-        elif bool(getattr(self, "is_cpu", False)) or bool(getattr(self, "_is_meta", False)):
-            scalar = scalar.cpu()
-        # Python numbers are constants in Torch autograd. Placement conversion
-        # creates a new native Var, so stop gradients after that conversion.
-        scalar.stop_grad()
-        result = _promoting_binary(self, scalar, opname, reflected)
-        # CUDA native binary ops may mark an output trainable even when both
-        # inputs are stopped. The Python scalar contributes no autograd edge.
-        if not bool(self.requires_grad):
-            result.stop_grad()
-        return result
-    out = _binary_native(opname, self, other, native_api)
-    if isinstance(other, (bool, int, float)) and isinstance(out, _NativeVar):
-        # A Python number contributes no autograd edge (see the reflected
-        # branch above); the native op may still mark the result trainable.
-        if not bool(self.requires_grad):
-            out.stop_grad()
-        own = _own_dtype_name(self, native_api)
-        if own in _SCALAR_KEEPS_DTYPE.get(type(other), ()):
-            expected = own
-        else:
-            expected = _owner._dtype_to_str(g.result_type(self, other))
-        if expected is not None and _own_dtype_name(out, native_api) != expected:
+    if not isinstance(other, (bool, int, float)):
+        return _binary_native(opname, self, other, native_api)
+
+    own = _own_dtype_name(self, native_api)
+    if own in _SCALAR_KEEPS_DTYPE.get(type(other), ()):
+        expected = own
+    else:
+        expected = _owner._dtype_to_str(g.result_type(self, other))
+
+    if reflected or expected != own:
+        # Promote before arithmetic. An int64 and a Python float can otherwise
+        # round in a different precision, or require an unavailable FP64 op.
+        # Materializing the scalar on the operand's device also handles rpow.
+        scalar = g.tensor(other, dtype=expected, device=self.device)
+        # The tensor path owns the result dtype, including explicit AMP
+        # widening of a scalar base raised to a low-precision tensor.
+        out = _promoting_binary(self, scalar, opname, reflected)
+    else:
+        out = _binary_native(opname, self, other, native_api)
+        if isinstance(out, _NativeVar) and _own_dtype_name(out, native_api) != expected:
             out = out.cast(expected)
+    # The Python scalar never contributes an autograd edge.
+    if isinstance(out, _NativeVar) and not bool(self.requires_grad):
+        out.stop_grad()
     return out
 
 
 def _true_division(self, other, opname):
     _check_meta_binary_devices(self, other)
-    if isinstance(other, _owner.np.generic) and other.dtype.kind in "biuf":
+    # item() can turn a NumPy scalar into a Python float. Preserve its origin
+    # for the narrow ACL copy path without changing promotion below.
+    numpy_scalar = isinstance(other, _owner.np.generic)
+    if numpy_scalar and other.dtype.kind in "biuf":
         other = other.item()
     if isinstance(other, _owner.np.ndarray) and other.dtype.kind in "biufc":
         out = _true_division(self, _ndarray_operand_var(other, self), opname)
@@ -5377,9 +5376,9 @@ def _true_division(self, other, opname):
             get_install_context(_owner.jt).target_namespace.result_type(self, other))
         tgt = _truediv_target(rt, rt)
         src_dt = _jittor_dtype_name(self.dtype)
-        acl_active = bool(getattr(_owner.jt.compiler, "has_acl", 0)) and bool(_owner.jt.flags.use_cuda)
-        if (acl_active and opname == '__truediv__' and type(other) is float
-                and other == 1.0 and src_dt in ("float16", "float32")
+        if (opname == '__truediv__' and not numpy_scalar and type(other) is float and other == 1.0
+                and src_dt in ("float16", "float32")
+                and _owner.jt.flags.use_cuda and getattr(_owner.jt.compiler, "has_acl", False)
                 and self.is_contiguous()
                 and _owner.jt.core.dispatch_context([self])[0] in ("acl", "acl_legacy")):
             # A unit quotient is exact, including NaN/Inf and signed zero.
@@ -5678,8 +5677,8 @@ def _tensor_rsub(self, other):
     return _promoting_binary(self, other, '__rsub__', True)
 
 
-def _cuda_scalar_multiply(self, other):
-    """Torch CUDA half scalar opmath, without changing native arithmetic.
+def _accelerator_scalar_multiply(self, other):
+    """Apply the device's opmath rules for weak Python coefficients.
 
     A Python number keeps the Tensor's result dtype, but the CUDA coefficient
     is FP32. Native mixed-half codegen otherwise narrows that coefficient
@@ -5691,6 +5690,12 @@ def _cuda_scalar_multiply(self, other):
         if not -(1 << 63) <= other < (1 << 64):
             return None
         other = float(other)
+    if self.placement_backend == 2:
+        if _jittor_dtype_name(self.dtype) != "float16":
+            return None
+        with _owner.np.errstate(over="ignore"):
+            coeff = float(_owner.np.float16(other))
+        return _binary_native("__mul__", self, coeff).float16()
     if not self.__dict__:
         product = _owner.jt.core._cuda_half_scalar_product(self, other)
         if product is not None:
@@ -5854,7 +5859,7 @@ def _tensor_mul(self, other):
         if gated is not None:
             return gated
     if type(other) in (int, float):
-        scalar = _cuda_scalar_multiply(self, other)
+        scalar = _accelerator_scalar_multiply(self, other)
         if scalar is not None:
             return scalar
     if type(other) in (int, float) and _preserve_autocast_arithmetic():
@@ -5893,7 +5898,7 @@ def _tensor_rmul(self, other):
         if gated is not None:
             return gated
     if type(other) in (int, float):
-        scalar = _cuda_scalar_multiply(self, other)
+        scalar = _accelerator_scalar_multiply(self, other)
         if scalar is not None:
             return scalar
     if type(other) in (int, float) and _preserve_autocast_arithmetic():
@@ -6232,49 +6237,12 @@ def _write_inplace_arithmetic_result(self, value, *, fresh_result=False):
     return _ip(self, value, preserve_storage=True, fresh_result=fresh_result)
 
 
-def _inplace_add_sub(self, other, alpha, subtract=False):
-    if (not subtract and _CUDA_FAST_INPLACE_ADD is not None
-            and isinstance(other, _NativeVar)
-            and isinstance(alpha, (int, float)) and not isinstance(alpha, bool)
-            and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
-            and _CUDA_FAST_INPLACE_ADD(self, other, float(alpha))):
-        return self
-    other = _dense_arithmetic_operand(other)
-    if subtract and (
-            _jittor_dtype_name(self.dtype) == "bool"
-            or isinstance(other, bool)
-            or (isinstance(other, _NativeVar)
-                and _jittor_dtype_name(other.dtype) == "bool")):
-        if type(alpha) is int and not -(1 << 63) <= alpha < (1 << 64):
-            raise OverflowError("alpha is outside the integer scalar range")
-        self._check_inplace_autograd()
-        raise RuntimeError("Subtraction with bool tensors is not supported")
-    src = _inplace_view_input(self)
-    if type(alpha) is int and alpha == 1:
-        # The default does not need a scale operator or an intermediate
-        # tensor. In particular, multiplying a bool RHS by 1 promotes it.
-        value = src - other if subtract else src + other
-    elif (not subtract and type(alpha) in (int, bool)
-            and _jittor_dtype_name(self.dtype) == "bool"
-            and (isinstance(other, bool)
-                 or (isinstance(other, _NativeVar)
-                     and _jittor_dtype_name(other.dtype) == "bool"))):
-        # Boolean alpha is logical, after the scalar integer-range check.
-        if not -(1 << 63) <= alpha < (1 << 64):
-            raise OverflowError("alpha is outside the integer scalar range")
-        value = src + (other if alpha else False)
-    else:
-        left, scaled_other = _scaled_add_operands(src, other, alpha, inplace=True)
-        value = left - scaled_other if subtract else left + scaled_other
-    return _write_inplace_arithmetic_result(self, value, fresh_result=True)
-
-
 def _api_add(self, o, alpha=1):
-    return _inplace_add_sub(self, o, alpha)
+    return _add_sub(self, o, alpha, inplace=True)
 
 
 def _api_sub(self, o, alpha=1):
-    return _inplace_add_sub(self, o, alpha, subtract=True)
+    return _add_sub(self, o, alpha, subtract=True, inplace=True)
 
 
 def _inplace_saved_input(self, other):
@@ -6378,18 +6346,26 @@ def _api_cumsum_(self, dim, *, dtype=None):
     return _ip(self, res, preserve_storage=True)
 
 
-def _api_clamp_min(input, v):
-    return _clamp(input, min=v)
+def _required_clamp_bound(value):
+    if value is None:
+        raise TypeError("expected a number or Tensor as the clamp bound")
+    return value
 
 
-def _api_clamp_max(input, v):
-    return _clamp(input, max=v)
+def _api_clamp_min(input, min):
+    return _clamp(input, min=_required_clamp_bound(min))
 
 
-def _inplace_saved_cuda_self(self):
+def _api_clamp_max(input, max):
+    return _clamp(input, max=_required_clamp_bound(max))
+
+
+def _clamp_saved_input(self):
+    # Accelerator clamp kernels can retain the destination for backward.
+    # Validate before cloning so the snapshot cannot hide illegal view writes.
     src = _inplace_view_input(self) if isinstance(self, _NativeVar) else self
     if (not _owner.jt.flags.no_grad and isinstance(self, _NativeVar)
-            and self.requires_grad and self.device.type == "cuda"):
+            and self.requires_grad and self.device.type not in ("cpu", "meta")):
         self._check_inplace_autograd()
         if self._view_base_is_trainable_leaf():
             raise RuntimeError(
@@ -6399,21 +6375,19 @@ def _inplace_saved_cuda_self(self):
     return src
 
 
-def _api_clamp_min_(self, min):
-    return _ip(self, _clamp(_inplace_saved_cuda_self(self), min=min), preserve_storage=True)
+def _api_clamp_min_(input, min):
+    return _api_clamp_alias(input, min=_required_clamp_bound(min))
 
 
-def _api_clamp_max_(self, max):
-    return _ip(self, _clamp(_inplace_saved_cuda_self(self), max=max), preserve_storage=True)
+def _api_clamp_max_(input, max):
+    return _api_clamp_alias(input, max=_required_clamp_bound(max))
 
 
-def _api_clamp(self, min=None, max=None, min_v=None, max_v=None):
-    return _clamp(self, min, max, min_v, max_v)
-
-
-def _api_clamp_alias(self, min=None, max=None, min_v=None, max_v=None):
-    return _ip(self, _clamp(_inplace_saved_cuda_self(self), min, max, min_v, max_v),
-               preserve_storage=True)
+def _api_clamp_alias(input, min=None, max=None, min_v=None, max_v=None):
+    if min is max is min_v is max_v is None:
+        raise RuntimeError("At least one of 'min' or 'max' must not be None")
+    value = _clamp(_clamp_saved_input(input), min, max, min_v, max_v)
+    return _write_inplace_arithmetic_result(input, value)
 
 
 def _api_ne(self, other):

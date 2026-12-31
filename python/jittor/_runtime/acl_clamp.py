@@ -9,11 +9,21 @@ implementation.
 
 from __future__ import absolute_import
 
-from .dispatch import register_kernel, registered_kernel, try_dispatch, unregister_kernel
+from .dispatch import _candidates, register_kernel, registered_kernel, try_dispatch, unregister_kernel
 
 
 _OP = "clamp.scalar"
 _BACKEND = "acl"
+
+
+def _has_acl_clamp_override(default):
+    """Inspect the merged order without calling predicates on raw bounds."""
+    entries = _candidates(_OP, _BACKEND)
+    if not entries:
+        return False
+    first = entries[0]
+    return (first.implementation is not default or first.supports is not None
+            or first.dtypes is not None or first.runtime_modes is not None)
 
 
 def register_acl_clamp(handler):

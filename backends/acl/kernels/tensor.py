@@ -6,6 +6,7 @@ from numbers import Integral
 from typing import Union
 import numpy as np
 import jittor as jt
+from jittor._runtime.acl_clamp import _has_acl_clamp_override
 from .ops.multinomial_op import multinomial_acl
 from .ops.clamp_op import ClampACL
 from .ops.triu_op import (
@@ -923,6 +924,13 @@ def clamp_acl(x, min_v=None, max_v=None):
         isinstance(min_v, float) or isinstance(max_v, float)
     ):
         x = x.cast("float32")
+    elif dt not in _ACL_MATH_FLOATS:
+        # ClampScalar packs bounds as doubles before casting to the tensor
+        # type. Let the integer graph handle a lossy or out-of-range cast.
+        limits = np.iinfo(dt)
+        for bound in (min_v, max_v):
+            if bound is not None and (not limits.min <= bound <= limits.max or float(bound) != bound):
+                return None
     has_min = min_v is not None
     has_max = max_v is not None
     lo = float(min_v) if has_min else 0.0
@@ -930,6 +938,10 @@ def clamp_acl(x, min_v=None, max_v=None):
     if (has_min and lo != lo) or (has_max and hi != hi):
         return None
     if has_min and has_max and lo > hi:
+        return None
+    # The portable branch supplies two promoted Var bounds to clamp.scalar.
+    # Decline here too when the eager shortcut deferred to another provider.
+    if has_min and has_max and _has_acl_clamp_override(_clamp_acl):
         return None
     return _lazy_op('pointwise_op', 'clamp_scalar_fast')(x, lo, hi, has_min, has_max)
 

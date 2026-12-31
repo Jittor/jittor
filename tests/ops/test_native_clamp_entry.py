@@ -57,10 +57,43 @@ class _Clamp:
     def tearDown(self):
         self._scope.__exit__(None, None, None)
 
+    def test_scalar_provider_precedes_the_unary_shortcut(self):
+        from unittest.mock import patch
+        from jittor._core import var
+
+        x = jt.array([-1., 0.5, 3.]).stop_grad()
+        x.sync()
+        backend = "cuda" if self.use_cuda else "cpu"
+        for target in (backend, "*"):
+            with self.subTest(target=target), dispatch.override_kernel(
+                    "clamp.scalar", target, lambda value, lo, hi: value):
+                with patch.object(var, "_BACKEND_UNARY_EXT", wraps=var._BACKEND_UNARY_EXT) as unary:
+                    self.assertIs(x.clamp(0., 1.), x)
+                    unary.assert_not_called()
+        np.testing.assert_array_equal(x.clamp(0., 1.).numpy(), [0., 0.5, 1.])
+
     def test_native_entry_is_bound_and_taken(self):
         self.assertIsNotNone(getattr(dispatch.try_dispatch, "_native_clamp", None))
         x = jt.array(_data("float32"))
         self.assertIsNot(jt.core._fast_clamp(x, 0.0, 1.0), NotImplemented)
+
+    def test_declined_kernel_builds_the_broadcast_graph(self):
+        calls = []
+
+        def decline(x, lo, hi):
+            calls.append((tuple(lo.shape), hi))
+            return None
+
+        x = jt.array([-2., 1., 3.])
+        bound = jt.array([[0.], [2.]])
+        backend = "cuda" if self.use_cuda else "cpu"
+        with dispatch.override_kernel("clamp", backend, decline):
+            y = x.clamp(bound)
+        self.assertEqual(calls, [((2, 1), None)])
+        np.testing.assert_array_equal(y.numpy(), [[0., 1., 3.], [2., 2., 3.]])
+        dx, db = jt.grad(y.sum(), [x, bound])
+        np.testing.assert_array_equal(dx.numpy(), [0., 1., 2.])
+        np.testing.assert_array_equal(db.numpy(), [[1.], [2.]])
 
     def test_values_and_dtypes_match_the_python_path(self):
         for dtype in _FLOATS + _INTS:
@@ -106,6 +139,33 @@ class _Clamp:
         empty = jt.zeros((0,), "float32")
         self.assertIs(empty.clamp(0, 1), empty)
 
+    def test_empty_clamp_no_grad_does_not_return_a_trainable_input(self):
+        x = jt.zeros((0, 2), "float32").start_grad()
+        bound = jt.ones((1, 2), "float32").start_grad()
+        with jt.no_grad():
+            scalar = x.clamp(0., 1.)
+            tensor = x.clamp(bound, None)
+        self.assertTrue(x.requires_grad)
+        self.assertTrue(bound.requires_grad)
+        for y in (scalar, tensor):
+            self.assertFalse(y.requires_grad)
+            self.assertEqual(tuple(y.shape), (0, 2))
+            self.assertEqual(str(y.dtype), "float32")
+        self.assertIs(x.clamp(0., 1.), x)
+
+    def test_empty_broadcast_tracks_all_gradient_targets(self):
+        x = jt.zeros((0, 1)).start_grad()
+        lo = jt.ones((1, 3)).start_grad()
+        hi = jt.ones((1, 1)).start_grad()
+        y = x.clamp(lo, hi)
+        self.assertEqual(tuple(y.shape), (0, 3))
+        inputs = [x, lo, hi]
+        for g, v in zip(jt.grad(y.sum(), inputs), inputs):
+            self.assertEqual(tuple(g.shape), tuple(v.shape))
+            np.testing.assert_array_equal(g.numpy(), np.zeros(tuple(v.shape)))
+        with self.assertRaisesRegex(RuntimeError, "not broadcastable"):
+            x.clamp(lo, jt.ones((1, 2)))
+
     def test_a_registered_kernel_is_still_dispatched(self):
         calls = []
 
@@ -122,10 +182,66 @@ class _Clamp:
 class TestNativeClampCPU(_Clamp, unittest.TestCase):
     use_cuda = 0
 
+    def test_unary_shortcut_cannot_bypass_a_registered_kernel_or_empty_policy(self):
+        from unittest.mock import patch
+        from jittor._core import var
+
+        x = jt.array([0., 2.])
+        empty = jt.zeros((0,), "float32")
+        with patch.object(var, "_BACKEND_UNARY_EXT", side_effect=AssertionError("bypassed dispatch")):
+            with dispatch.override_kernel("clamp", "cpu", lambda value, lo, hi: value):
+                self.assertIs(x.clamp(0, 1), x)
+            self.assertEqual(tuple(empty.clamp(0, 1).shape), (0,))
+
+    def test_scalar_override_is_scoped_to_the_construction_backend(self):
+        def foreign(*args):
+            raise AssertionError("a foreign provider ran on a CPU tensor")
+
+        x = jt.array([-1., 0.5, 3.])
+        with dispatch.override_kernel("clamp.scalar", "acl", foreign):
+            result = jt.core._fast_clamp(x, 0., 1.)
+            self.assertIsNot(result, NotImplemented)
+            np.testing.assert_array_equal(result.numpy(), [0., 0.5, 1.])
+            for target in ("cpu", "*"):
+                with self.subTest(target=target), dispatch.override_kernel("clamp.scalar", target, foreign):
+                    self.assertIs(jt.core._fast_clamp(x, 0., 1.), NotImplemented)
+                self.assertIsNot(jt.core._fast_clamp(x, 0., 1.), NotImplemented)
+
 
 @unittest.skipIf(not _test_capability.check_accelerator('cuda', backend=jt).enabled, "No CUDA found")
 class TestNativeClampCUDA(_Clamp, unittest.TestCase):
     use_cuda = 1
+
+
+class TestACLClampSelection(unittest.TestCase):
+    @jt.flag_scope(use_cuda=0)
+    def test_acl_scalar_override_reaches_the_bound_provider(self):
+        from unittest.mock import patch
+        from jittor.backends.acl.kernels import tensor
+
+        x = jt.array([-2., 0.5, 3.]).stop_grad()
+        fast = jt.array([0., 0.5, 1.]).stop_grad()
+        calls = []
+
+        def replacement(value, lo, hi):
+            self.assertIsInstance(lo, jt.Var)
+            self.assertIsInstance(hi, jt.Var)
+            calls.append((lo, hi))
+            return value
+
+        context = dispatch.DispatchContext("acl", 0, ("float32",))
+        with patch.object(dispatch, "dispatch_context", return_value=context), \
+                patch.object(tensor, "_lazy_op", return_value=lambda *args: fast) as emit, \
+                dispatch.override_kernel("clamp", "acl", tensor.clamp_acl), \
+                dispatch.override_kernel("clamp.scalar", "acl", tensor._clamp_acl):
+            self.assertIs(x.clamp(0., 1.), fast)
+            with dispatch.override_kernel("clamp.scalar", "acl", replacement):
+                self.assertIs(x.clamp(0., 1.), x)
+            with dispatch.override_kernel("clamp.scalar", "*", replacement, priority=1):
+                self.assertIs(x.clamp(0., 1.), x)
+            self.assertIs(x.clamp(0., 1.), fast)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(emit.call_count, 2)
 
 
 class TestToSpellingCache(unittest.TestCase):

@@ -637,6 +637,37 @@ bool kernel_backend_sole_named_candidate(const char* op, const char* backend,
     return true;
 }
 
+bool kernel_clamp_is_default(const char* backend) {
+    // Candidate order includes wildcard providers. An unrestricted first
+    // provider wins, even when there are lower-priority fallbacks.
+    static uint64_t epoch = 0;
+    static string target;
+    static bool available = false;
+    if (epoch == registry_epoch && target == backend) return available;
+    if (!candidates_fn || !registered_ops) return false;
+    const auto before = registry_epoch;
+    const bool acl = std::strcmp(backend, "acl") == 0;
+    const char* module = acl ? "jittor.backends.acl.kernels.tensor" : "jittor._core.var";
+    auto is_builtin = [&](const char* op, const char* name) {
+        if (!kernel_op_registered(op)) return false;
+        const auto& entries = lookup(op, backend);
+        if (before != registry_epoch || entries.empty()) return false;
+        const auto& first = entries.front();
+        if (first.dtypes || first.supports || first.runtime_modes) return false;
+        // A replacement may have the same name as the original.
+        auto* owner = PyDict_GetItemString(PyImport_GetModuleDict(), module);
+        return owner && PyModule_Check(owner) &&
+            PyDict_GetItemString(PyModule_GetDict(owner), name) == first.implementation;
+    };
+    const bool ok = is_builtin("clamp", acl ? "clamp_acl" : "_clamp_cpu") &&
+        (!acl || is_builtin("clamp.scalar", "_clamp_acl"));
+    if (before != registry_epoch) return false;
+    target = backend;
+    available = ok;
+    epoch = before;
+    return ok;
+}
+
 bool kernel_backend_sole_unconditional_named_candidate(
     const char* op, const char* backend,
     const char* module_name, const char* func_name,

@@ -451,6 +451,11 @@ def try_dispatch(op, *args, **kwargs):
 _NATIVE_TRY_DISPATCH_OWNER = try_dispatch
 
 
+def _has_kernel_candidates(op, tensor):
+    """Check the construction backend and wildcard without invoking supports."""
+    return op in _registered_ops and bool(_candidates(op, dispatch_context(tensor).backend))
+
+
 def _is_registered(op):
     """Whether anything is registered under ``op`` on any backend."""
     return op in _registered_ops

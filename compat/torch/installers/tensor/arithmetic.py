@@ -7,40 +7,104 @@ import numpy as np
 
 from jittor._core.dtypes import var_dtype_name
 from ...context import get_install_context
+from ...frontend import tensor_frontend
+from ...tensor_state import compatibility_owner
 from ...types import _device_type_name, _dtype_to_str
 
 
-def _scaled_add_operands(left, right, alpha, *, inplace=False):
-    """Apply alpha after promotion, including the CPU Half range check."""
-    if isinstance(alpha, np.generic) and alpha.dtype.kind in "biuf":
-        alpha = alpha.item()
+def _add_sub_number(value, name):
+    if isinstance(value, jt.Var):
+        if value.ndim or value.requires_grad:
+            raise TypeError(f"{name} expects a number for alpha")
+        return value.item()
+    if isinstance(value, np.generic) and value.dtype.kind in "biufc":
+        value = value.item()
+    if not isinstance(value, (int, float, complex)):
+        raise TypeError(f"{name} expects numeric scalars")
+    return value
+
+
+def _boolean_operand(value):
+    if isinstance(value, jt.Var):
+        return var_dtype_name(value) == "bool"
+    return isinstance(value, (bool, np.bool_))
+
+
+def _prepare_add_sub(left, right, alpha, *, subtract, inplace):
+    """Check the original operands before scaling or entering an eager writer."""
+    name = "sub" if subtract else "add"
+    default_scale = type(alpha) is int and alpha == 1
+    if not default_scale:
+        alpha = _add_sub_number(alpha, name)
+        if isinstance(alpha, int) and not -(1 << 63) <= alpha < (1 << 64):
+            raise OverflowError("alpha is outside the integer scalar range")
+    if subtract and (_boolean_operand(left) or _boolean_operand(right)):
+        if inplace:
+            left._check_inplace_autograd()
+        raise RuntimeError("Subtraction with bool tensors is not supported")
+    has_tensor = isinstance(left, jt.Var) or isinstance(right, jt.Var)
+    if has_tensor and default_scale:
+        return left, right, alpha, None
+
+    # Check the scalar category before value shortcuts such as 1.0 == 1.
     if not isinstance(left, jt.Var):
-        return left, right * alpha
-    common = left_dtype = var_dtype_name(left)
-    if isinstance(right, jt.Var):
-        right_dtype = var_dtype_name(right)
-        has_half = "float16" in (left_dtype, right_dtype)
-        if left_dtype != right_dtype and (has_half or inplace):
-            namespace = get_install_context(jt).target_namespace
-            common = _dtype_to_str(namespace.result_type(left, right))
-            if common is not None:
-                if has_half and left_dtype != common:
-                    left = left.cast(common)
-                if right_dtype != common:
-                    right = right.cast(common)
-    if common == "float16" and isinstance(alpha, (int, float)) and _device_type_name(left.device) == "cpu":
-        if abs(alpha) > 65504 and math.isfinite(alpha):
-            raise RuntimeError("value cannot be converted to type c10::Half without overflow")
-        alpha = float(np.float16(alpha))
-    return left, right * alpha
+        left = _add_sub_number(left, name)
+    if not isinstance(right, jt.Var):
+        right = _add_sub_number(right, name)
+    namespace = get_install_context(jt).target_namespace
+    dtype = namespace.result_type(left, right)
+    if isinstance(alpha, bool) and dtype != namespace.bool:
+        raise RuntimeError("Boolean alpha only supported for Boolean results.")
+    if isinstance(alpha, float) and not (dtype.is_floating_point or dtype.is_complex):
+        raise RuntimeError("For integral input tensors, alpha must not be a floating point number.")
+    if isinstance(alpha, complex) and not dtype.is_complex:
+        raise RuntimeError("For non-complex input tensors, alpha must not be a complex number.")
+    if not has_tensor:
+        left = namespace.tensor(left, dtype=dtype)
+    if dtype == namespace.bool:
+        # Multiplication by an integer would promote the RHS. Keep even a
+        # zero contribution on its original device and in its original shape.
+        if not alpha:
+            right = right * False if isinstance(right, jt.Var) else False
+        alpha = 1
+    return left, right, alpha, _dtype_to_str(dtype)
 
 
-def _round_half_gradient(grad):
-    return grad.float16().float32()
+def _scaled_add_sub(left, right, alpha, common, subtract):
+    """Scale in the promoted dtype and round CUDA reduced floats only once."""
+    if alpha == 1:
+        return left - right if subtract else left + right
+    work = common
+    if common in ("float16", "bfloat16"):
+        ref = left if isinstance(left, jt.Var) else right
+        device = _device_type_name(ref.device)
+        # A CPU scalar tensor may accompany a device-resident RHS.
+        if device == "cpu" and ref.ndim == 0 and isinstance(right, jt.Var):
+            device = _device_type_name(right.device)
+        if device == "cuda":
+            work = "float32"
+        elif device == "cpu" and common == "float16":
+            if abs(alpha) > 65504 and math.isfinite(alpha):
+                raise RuntimeError("value cannot be converted to type c10::Half without overflow")
+            alpha = float(np.float16(alpha))
+    # A Python scalar can promote a narrow tensor even on the left.
+    if isinstance(left, jt.Var) and var_dtype_name(left) != work:
+        left = left.cast(work)
+    if isinstance(right, jt.Var) and var_dtype_name(right) != work:
+        right = right.cast(work)
+    scaled = right * alpha
+    result = left - scaled if subtract else left + scaled
+    return result.cast(common) if work != common else result
 
 
-def _half_scalar_product(x, scale):
-    """Keep the FP32 multiply differentiable, including its mixed derivatives."""
+def _reduced_scalar_product(x, scale, dtype):
+    """Multiply with a typed FP32 scale, retaining reduced-dtype gradients."""
+    if jt.flags.no_grad or scale.is_stop_grad():
+        return (x.float32() * scale).cast(dtype)
+
+    def round_gradient(grad):
+        return grad.cast(dtype).float32()
+
     # Round each product before the broadcast reduction and its sum after
     # reduction. Both hooks belong to this use only, never to the caller's
     # scalar, which may also feed unrelated FP32 expressions.
@@ -48,9 +112,72 @@ def _half_scalar_product(x, scale):
     # A broadcast can be cloned for a higher derivative. Give its
     # consumer a private view so the hook stays on the differentiated path.
     expanded = jt.ops.reshape(local.broadcast(x), x.shape)
-    local._set_grad_hook(_round_half_gradient)
-    expanded._set_grad_hook(_round_half_gradient)
-    return (x.float32() * expanded).float16()
+    local._set_grad_hook(round_gradient)
+    expanded._set_grad_hook(round_gradient)
+    return (x.float32() * expanded).cast(dtype)
+
+
+_EAGER_SHIFT = getattr(jt.core, "_cuda_eager_bitwise", None)
+
+
+def _bitwise_binary(fn, left, right, *, shift_out=None):
+    # Promotion must happen before broadcasting. Once a scalar has
+    # expanded, the kernel cannot distinguish its rank from the vector's.
+    if (shift_out is None and isinstance(left, jt.Var) and isinstance(right, jt.Var)
+            and left.dtype == right.dtype):
+        return fn(left, right)
+    from ..core import _result_type_many
+    dtype = _result_type_many(left, right)
+    if not dtype.startswith(("int", "uint", "bool")):
+        return fn(left, right)
+
+    def operand(value):
+        if isinstance(value, jt.Var):
+            return value if var_dtype_name(value) == dtype else jt.unary(value, dtype)
+        if isinstance(value, int):
+            return jt.array(value, dtype=dtype)
+        return value
+
+    left, right = operand(left), operand(right)
+    # CUDA left shift keeps high bits when writing a wider integer output.
+    # Wrap scalar operands to their common dtype first. Other backends
+    # truncate the shift result before the destination cast.
+    if (isinstance(shift_out, jt.Var) and shift_out.placement_backend == 1
+            and dtype != "bool" and isinstance(left, jt.Var) and isinstance(right, jt.Var)):
+        target = var_dtype_name(shift_out)
+        if target.startswith(("int", "uint")) and np.dtype(target).itemsize > np.dtype(dtype).itemsize:
+            left, right = jt.unary(left, target), jt.unary(right, target)
+    return fn(left, right)
+
+
+def _bitwise_shift(input, other, out, fn, opcode, name):
+    if out is None and _EAGER_SHIFT is not None:
+        result = _EAGER_SHIFT(input, other, opcode)
+        if result is not None:
+            return result
+    like = input if isinstance(input, jt.Var) else other
+    with tensor_frontend(compatibility_owner(jt).Var, like=like, default_placement=False):
+        result = _bitwise_binary(fn, input, other, shift_out=out if fn is jt.left_shift else None)
+    if out is None:
+        return result
+    from ..core import _write_tensor_out
+    return _write_tensor_out(out, result, name, (input, other), check_overlap=True)
+
+
+def bitwise_left_shift(input, other, *, out=None):
+    return _bitwise_shift(input, other, out, jt.left_shift, 3, "bitwise_left_shift")
+
+
+def bitwise_right_shift(input, other, *, out=None):
+    return _bitwise_shift(input, other, out, jt.right_shift, 4, "bitwise_right_shift")
+
+
+def tensor_bitwise_left_shift(self, other):
+    return bitwise_left_shift(self, other)
+
+
+def tensor_bitwise_right_shift(self, other):
+    return bitwise_right_shift(self, other)
 
 
 def foreach_zero_(tensors):

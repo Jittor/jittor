@@ -1627,6 +1627,9 @@ def _category(name):
 def _combine_tiers(strong, weak):
     if _category(weak) <= _category(strong):
         return strong
+    # A wrapped complex scalar changes category without widening a real tensor.
+    if weak.startswith("complex") and strong in ("float32", "float64"):
+        return "complex128" if strong == "float64" else "complex64"
     # A weaker complex scalar determines the result directly for integers.
     # Same-tier complex/unsigned pairs still go through _promote_pair.
     if weak.startswith("complex") and strong in _WIDE_UNSIGNED_DTYPES:
@@ -2581,7 +2584,7 @@ def _check_elementwise_overlap(dst, src, op_name):
             )
 
 
-def _write_tensor_out(out, result, op_name, inputs=(), *, exact_dtype=False):
+def _write_tensor_out(out, result, op_name, inputs=(), *, exact_dtype=False, check_overlap=False):
     """Validate and write a tensor result into an ``out=`` buffer with Torch rules."""
     ctx = _misc_context()
     jt = ctx.native_backend
@@ -2609,6 +2612,12 @@ def _write_tensor_out(out, result, op_name, inputs=(), *, exact_dtype=False):
         raise RuntimeError(
             f"result type {result.dtype} can't be cast to the desired output type {out.dtype}"
         )
+    if check_overlap:
+        # Promotion and scaling can hide aliases. Compare the original
+        # operands before resizing or copying the temporary result.
+        for source in inputs:
+            if isinstance(source, jt.Var):
+                _check_elementwise_overlap(out, source, op_name)
     if tuple(out.shape) != tuple(result.shape):
         out.resize_(result.shape)
     out.copy_(result)
@@ -2863,7 +2872,8 @@ def _result_type_info(x, operands):
     if isinstance(x, float):
         return (_dtype_to_str(get_default_dtype()) or "float32", 2)
     if isinstance(x, complex):
-        return ("complex64", 2)
+        default = _dtype_to_str(get_default_dtype())
+        return ("complex128" if default == "float64" else "complex64", 2)
     names = ", ".join(_argument_type_name(op) for op in operands)
     raise TypeError(
         f"result_type() received an invalid combination of arguments - got ({names}), "

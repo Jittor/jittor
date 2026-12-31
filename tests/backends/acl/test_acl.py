@@ -223,7 +223,24 @@ class TestACL(unittest.TestCase):
                             self.assertEqual(tuple(value.shape), reference.shape)
                             np.testing.assert_allclose(value.numpy(), reference, atol=tolerance, rtol=tolerance)
 
-    @jt.flag_scope(use_acl=1, use_cuda=1)
+    @jt.flag_scope(use_cuda=1)
+    def test_clamp_int64_keeps_adjacent_integer_bounds(self):
+        from jittor._runtime.fallback import forbid_backend_fallbacks
+
+        edge = 1 << 53
+        high = (1 << 63) - 1
+        raw = np.array([-high, -edge, 0, edge, edge + 2, high], dtype=np.int64)
+        with forbid_backend_fallbacks():
+            for lo, hi in ((edge, None), (edge + 1, None), (None, -edge - 1),
+                           (edge + 1, high), (high, None)):
+                with self.subTest(lo=lo, hi=hi):
+                    x = jt.array(raw.copy(), dtype="int64")
+                    out = x.clamp(lo, hi)
+                    _assert_acl_device(self, out)
+                    self.assertEqual(str(out.dtype), "int64")
+                    np.testing.assert_array_equal(out.numpy(), np.clip(raw, lo, hi))
+
+    @jt.flag_scope(use_cuda=1)
     def test_clamp_scalar_forward_backward_uses_cann(self):
         source_np = np.array(
             [-2.0, -1.0, -0.5, 0.0, 1.0, 2.0, np.nan],
@@ -245,6 +262,35 @@ class TestACL(unittest.TestCase):
         self.assertEqual(locations, ("device", "device"))
         np.testing.assert_allclose(actual, expected, equal_nan=True)
         np.testing.assert_array_equal(actual_grad, expected_grad)
+
+    @jt.flag_scope(use_cuda=1)
+    def test_clamp_scalar_provider_replacement_and_restoration(self):
+        from jittor._runtime import dispatch
+        from jittor._runtime.fallback import forbid_backend_fallbacks
+
+        calls = []
+
+        def replacement(value, lo, hi):
+            calls.append((lo, hi))
+            return value
+
+        with forbid_backend_fallbacks(), jt.no_grad():
+            x = jt.array([-2., 0.5, 3.], dtype="float32")
+            _assert_acl_device(self, x)
+            before = x.clamp(0., 1.)
+            _assert_acl_device(self, before)
+            with dispatch.override_kernel("clamp.scalar", "acl", replacement):
+                result = x.clamp(0., 1.)
+                self.assertIs(result, x)
+                _assert_acl_device(self, result)
+            after = x.clamp(0., 1.)
+            _assert_acl_device(self, after)
+            self.assertEqual(len(calls), 1)
+            for bound in calls[0]:
+                _assert_acl_device(self, bound)
+        np.testing.assert_array_equal(before.numpy(), [0., 0.5, 1.])
+        np.testing.assert_array_equal(result.numpy(), [-2., 0.5, 3.])
+        np.testing.assert_array_equal(after.numpy(), [0., 0.5, 1.])
 
     @jt.flag_scope(use_acl=1, use_cuda=1)
     def test_native_fused_adamw_bfloat16_two_steps(self):

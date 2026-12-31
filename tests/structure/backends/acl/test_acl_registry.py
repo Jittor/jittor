@@ -5,17 +5,22 @@ from pathlib import Path
 import re
 import subprocess
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[4]
 
 
-def test_registry_has_one_tu_owner_and_preserves_typed_query_arguments(tmp_path):
+@pytest.mark.parametrize("has_right_shift", [True, False])
+def test_registry_has_one_tu_owner_and_preserves_typed_query_arguments(tmp_path, has_right_shift):
     script = ROOT / "tools/build/acl/make_cann_stub.py"
     spec = importlib.util.spec_from_file_location("registry_sdk_stub", script)
     stubber = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(stubber)
     stub = tmp_path / "sdk"
     stubber.build(ROOT / "backends/acl", stub)
+    if not has_right_shift:
+        (stub / "aclnnop/aclnn_right_shift.h").unlink()
     declarations = (stub / "acl/aclnn_entry_points.h").read_text()
     definitions = re.findall(r"^aclnnStatus (aclnn\w*)\(([^\n]*)\);$", declarations, re.M)
     sdk = tmp_path / "sdk.cc"
@@ -60,7 +65,14 @@ aclnnStatus execute(void* workspace, uint64_t size, aclOpExecutor* exec, aclrtSt
 int main() {
     static_assert(sizeof(AclOpFunctions) <= 64, "registry entries must not regain per-op callable slots");
     assert(from_a() == from_b() && from_a() == &acl_op_registry());
-    assert(acl_op_registry().size() == 242); // +33 Batch 1 + CrossEntropyNLL/Backward + WeightQuantMatMulNz + GemmaRmsNorm + Cummax.
+#if __has_include(<aclnnop/aclnn_right_shift.h>)
+    assert(acl_op_registry().size() == 243);
+    assert(acl_op_registry().at("RightShift").launcher() == &aclnnRightShift);
+    assert(acl_op_registry().at("RightShift").supports(AclOpFunctions::QueryKind::Binary));
+#else
+    assert(acl_op_registry().size() == 242);
+    assert(!acl_op_registry().count("RightShift"));
+#endif
     assert(acl_op_registry().at("WeightQuantMatMulNz").launcher() == &aclnnWeightQuantBatchMatmulV2);
     assert(acl_op_registry().at("GemmaRmsNorm").launcher() == &aclnnGemmaRmsNorm);
     assert(acl_op_registry().at("Addmm").launcher() == &aclnnAddmm);

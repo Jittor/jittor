@@ -30,7 +30,6 @@ from .method_api import (
     _api_clamp_max,
     _api_clamp_min_,
     _api_clamp_max_,
-    _api_clamp,
     _api_clamp_alias,
     _torch_eq,
     _api_ne,
@@ -687,18 +686,14 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     # top-level op and the method so torch's keyword form works, while plain
     # positional calls (jittor's own usage) pass straight through unchanged.
     _native_clamp = _owner.jt.clamp
-    g.clamp = _clamp
-    g.clip = _clamp                      # torch.clip is an alias of torch.clamp
-    # torch.clamp_min / clamp_max free functions (3DGS gm:159 clamps distCUDA2)
-    g.clamp_min = _api_clamp_min
-    g.clamp_max = _api_clamp_max
-    Var.clamp = _api_clamp
-    Var.clip = Var.clamp
-    Var.clamp_ = _api_clamp_alias
-    g.clamp_ = _api_clamp_alias
-    Var.clip_ = Var.clamp_
-    Var.clamp_min_ = _api_clamp_min_
-    Var.clamp_max_ = _api_clamp_max_
+    g.clamp = g.clip = Var.clamp = Var.clip = _clamp
+    g.clamp_min = Var.clamp_min = _api_clamp_min
+    g.clamp_max = Var.clamp_max = _api_clamp_max
+    g.clamp_ = g.clip_ = Var.clamp_ = Var.clip_ = _api_clamp_alias
+    g.clamp_min_ = Var.clamp_min_ = _api_clamp_min_
+    g.clamp_max_ = Var.clamp_max_ = _api_clamp_max_
+    register_api_bindings(g, "torch", ("clamp_", "clip_", "clamp_min_", "clamp_max_"),
+        Fidelity.APPROXIMATE, "In-place bounds use the tensor write path and its dtype and device restrictions.")
     Var.gt_ = _api_gt_
     Var.lt_ = _api_lt_
     Var.ge_ = _api_ge_
@@ -809,7 +804,6 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     if not hasattr(Var, "is_contiguous"):
         Var.is_contiguous = _api_is_contiguous
 
-    _native_add = g.add
     g.add = _add
     g.sub = _sub
     g.subtract = _sub
@@ -1178,7 +1172,6 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
         'operators': MappingProxyType(_native_operators),
         '_DTYPE_OBJS': locals().get('_DTYPE_OBJS'),
         '_jt_var_where': locals().get('_jt_var_where'),
-        '_native_add': locals().get('_native_add'),
         '_native_clamp': locals().get('_native_clamp'),
         '_native_data_descriptor': locals().get('_native_data_descriptor'),
         '_native_desc': locals().get('_native_desc'),

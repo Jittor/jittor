@@ -8,6 +8,7 @@ import functools
 from typing import Any
 from .api_delegates import bind_delegates
 from .context import get_install_context
+from .native_arguments import BITWISE, BITWISE_BINARY, OUT_OPERANDS, bind_out_operands
 from .frontend import tensor_frontend, check_meta_binary_devices
 from . import frontend as _frontend
 from .fidelity import Fidelity, register_fidelity
@@ -118,7 +119,7 @@ class NativeOperation:
 
     _SPECIAL_OPS = frozenset((
         "pow", "prod", "rsqrt", "sqrt", "mul", "multiply", "sub", "subtract",
-        "matmul", "bmm", "baddbmm", "squeeze", "maximum", "minimum", "lgamma", "index_select",
+        "matmul", "bmm", "baddbmm", "squeeze", *OUT_OPERANDS, "lgamma", "index_select",
         "linalg.svd", "fft.fftfreq", "fft.rfftfreq", "unique", "unique_consecutive", "histc",
     ))
 
@@ -160,16 +161,7 @@ class NativeOperation:
         global _JITTOR_MOD, _CUDA_EAGER_UNARY, _CUDA_EAGER_BINARY, _BACKEND_UNARY_EXT_OP, _BACKEND_BINARY_EXT_OP, _CUDA_EAGER_PROBED
         out_target = None
         if self._is_atan2_hypot and kwargs:
-            kwargs = dict(kwargs)
-            out_target = kwargs.pop("out", None)
-            native_names = ("y", "x") if self._operation_key != "hypot" else ("a", "b")
-            for position, (torch_name, native_name) in enumerate(zip(("input", "other"), native_names)):
-                for kname in (torch_name, native_name):
-                    if kname in kwargs:
-                        if len(args) > position:
-                            raise TypeError("%s received %s more than once" % (self._operation_key, kname))
-                        if len(args) == position:
-                            args += (kwargs.pop(kname),)
+            args, kwargs, out_target = bind_out_operands(self._operation_key, args, kwargs)
         if not kwargs:
             if not _CUDA_EAGER_PROBED:
                 jittor_mod = _JITTOR_MOD
@@ -272,14 +264,8 @@ class NativeOperation:
                 self._operation_key, args, kwargs, out_target
             )
         if self._operation_key in ("mul", "multiply"):
-            kwargs = dict(kwargs)
-            out_target = kwargs.pop("out", None)
-            for position, name in enumerate(("input", "other")):
-                if name in kwargs:
-                    if len(args) > position:
-                        raise TypeError("%s received %s more than once" % (self._operation_key, name))
-                    if len(args) == position:
-                        args += (kwargs.pop(name),)
+            if kwargs:
+                args, kwargs, out_target = bind_out_operands(self._operation_key, args, kwargs)
             if len(args) == 2 and not kwargs:
                 from .installers.tensor.method_api import _tensor_mul
                 left, right = args
@@ -321,15 +307,8 @@ class NativeOperation:
         elif self._operation_key == "squeeze" and args and isinstance(args[0], context.state["Var"]):
             from .installers.tensor.method_api import _torch_squeeze
             return _torch_squeeze(*args, **kwargs)
-        elif self._operation_key in ("maximum", "minimum") and kwargs:
-            kwargs = dict(kwargs)
-            out_target = kwargs.pop("out", None)
-            for position, name in enumerate(("input", "other")):
-                if name in kwargs:
-                    if len(args) > position:
-                        raise TypeError("%s received %s more than once" % (self._operation_key, name))
-                    if len(args) == position:
-                        args += (kwargs.pop(name),)
+        elif kwargs and self._operation_key in OUT_OPERANDS:
+            args, kwargs, out_target = bind_out_operands(self._operation_key, args, kwargs)
         elif self._operation_key == "lgamma":
             if kwargs:
                 kwargs = dict(kwargs)
@@ -405,7 +384,11 @@ class NativeOperation:
                 if isinstance(result, tuple):
                     result = (result[0],) + tuple(value.int64() for value in result[1:])
                 return result
-            result = implementation(*args, **kwargs)
+            if len(args) == 2 and not kwargs and self._operation_key in BITWISE_BINARY:
+                from .installers.tensor.arithmetic import _bitwise_binary
+                result = _bitwise_binary(implementation, *args)
+            else:
+                result = implementation(*args, **kwargs)
             if self._operation_key == "histc" and isinstance(like, context.state["Var"]):
                 # Torch histc uses the input dtype, unlike native jt.histc's
                 # float count result. Preserve the old native contract.
@@ -427,9 +410,11 @@ class NativeOperation:
                         out_target, result.values, result.indices,
                         context.target_namespace.return_types.kthvalue_out, "kthvalue",
                     )
-                if self._operation_key in ("atan2", "arctan2", "hypot"):
+                if self._is_atan2_hypot or self._operation_key in BITWISE:
                     from .installers.core import _write_tensor_out
-                    return _write_tensor_out(out_target, result, self._operation_key, inputs=args)
+                    return _write_tensor_out(
+                        out_target, result, self._operation_key, inputs=args,
+                        check_overlap=self._operation_key in BITWISE)
                 if tuple(out_target.shape) != tuple(result.shape):
                     out_target.assign(result.cast(out_target.dtype))
                 else:
