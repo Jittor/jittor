@@ -143,10 +143,6 @@ class FunctionalTensor:
     """Annotation placeholder; no functionalization semantics."""
 
 
-class TorchDispatchMode:
-    """Annotation placeholder; native dispatch does not consult this mode."""
-
-
 class UnsupportedFakeTensorException(RuntimeError):
     """Exception raised when an op is unsupported under ``FakeTensorMode``."""
 
@@ -1639,11 +1635,6 @@ def _rebuild_from_type_v2(func, new_type, args, state):
     return ret
 
 
-def _api_python_dispatch__disable_current_modes():
-    import contextlib as _cl
-    return _cl.nullcontext()
-
-
 def _api_hub_get_dir():
     if _os_hub.getenv("TORCH_HUB"):
         warnings.warn(
@@ -1717,10 +1708,6 @@ def _api_fake_tensor_maybe_get_fake_mode(t):
     return getattr(t, "fake_mode", None)
 
 
-def _api_python_dispatch__get_current_dispatch_mode(*args, **kwargs):
-    return None
-
-
 _INTRA_OP_THREADS = None
 
 
@@ -1759,9 +1746,8 @@ def _api_g_set_num_interop_threads(*args, **kwargs):
 
 
 _UTILITY_PLACEHOLDERS = frozenset((
-    FakeTensor, FakeTensorMode, FunctionalTensor, TorchDispatchMode,
+    FakeTensor, FakeTensorMode, FunctionalTensor,
     _api_fake_tensor_unset_fake_temporarily, _api_fake_tensor_is_fake,
-    _api_python_dispatch__get_current_dispatch_mode,
     _api_g_set_num_threads, _api_g_set_num_interop_threads,
     load_url,
 ))
@@ -2209,11 +2195,15 @@ def install_parity(ctx):
     g.utils.model_zoo = model_zoo
 
     python_dispatch = module("torch.utils._python_dispatch")
-    python_dispatch.TorchDispatchMode = getattr(
-        python_dispatch, "TorchDispatchMode", TorchDispatchMode
-    )
-    python_dispatch._get_current_dispatch_mode = _api_python_dispatch__get_current_dispatch_mode
-    python_dispatch._disable_current_modes = _api_python_dispatch__disable_current_modes
+    from .. import _dispatch_mode
+    for name in (
+        "TorchDispatchMode", "BaseTorchDispatchMode", "_push_mode", "_pop_mode",
+        "_pop_mode_temporarily", "_get_current_dispatch_mode", "_disable_current_modes",
+        "_get_current_dispatch_mode_stack", "_len_torch_dispatch_stack",
+        "is_in_torch_dispatch_mode", "any_torch_dispatch_mode_on_stack",
+    ):
+        setattr(python_dispatch, name, getattr(_dispatch_mode, name))
+    python_dispatch._len_torch_dispatch_mode_stack = _dispatch_mode._len_torch_dispatch_stack
     python_dispatch.return_and_correct_aliasing = _return_and_correct_aliasing
     g.utils._python_dispatch = python_dispatch
     _register_utility_fidelity(ctx)

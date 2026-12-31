@@ -2,6 +2,7 @@
 
 import jittor as jt
 from jittor._core.dtypes import var_dtype_name
+from ..._dispatch_mode import _active_threads
 from ...amp import _autocast_fp32_call, _autocast_state
 
 _CE_UNARY = None
@@ -332,6 +333,11 @@ def log_softmax(input, dim=None, dtype=None, **kwargs):
 
 def relu(input, **kwargs):
     """Compute elementwise rectified linear activation."""
+    if _active_threads:
+        from ...wrapper_subclass import dispatch_public_op
+        handled, result = dispatch_public_op("relu", (input,), kwargs, relu)
+        if handled:
+            return result
     from . import jt
     if not kwargs and (jt.flags.no_grad or not getattr(input, "requires_grad", False)):
         if not _CE_PROBED:

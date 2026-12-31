@@ -17,6 +17,7 @@ _BACKEND_SHAPE = backend_op("shape")
 import functools
 import inspect
 import math
+from .._dispatch_mode import _active_threads
 from ..context import get_install_context, InstallContext
 from ..tensor_state import _CONTEXT_CACHE
 from ..api_delegates import bind_delegates
@@ -272,6 +273,32 @@ def _size_out(name, args, kwargs, context):
     return _write_factory_out(name, out, result, requires_grad)
 
 
+def _dispatch_factory(namespace, name, args, kwargs):
+    from ..wrapper_subclass import dispatch_public_op
+
+    # The dispatcher sees one IntList for sizes and no autograd-only flag.
+    options = {k: v for k, v in kwargs.items() if v is not None}
+    requires_grad = options.pop("requires_grad", False)
+    sized = name in _SIZE_FACTORIES or name in ("rand", "randn")
+    if sized:
+        shape = options.pop("size", args)
+        if len(shape) == 1 and isinstance(shape[0], (list, tuple)):
+            shape = shape[0]
+        args = (list(shape),)
+        if name == "full":
+            args += (options.pop("fill_value"),)
+    if "out" not in options and (sized or name.endswith("_like") or name == "arange"):
+        if "device" in options:
+            options["device"] = namespace.device(options["device"])
+        elif not name.endswith("_like"):
+            options["device"] = namespace.get_default_device()
+        options.setdefault("pin_memory", False)
+    handled, result = dispatch_public_op(name, args, options)
+    if handled and requires_grad:
+        result.requires_grad_(True)
+    return handled, result
+
+
 def _invoke_factory(name, args, kwargs, *, context=None, full_dtype=None):
     global _TENSOR_FRONTEND
     if context is None:
@@ -318,6 +345,12 @@ def _invoke_factory(name, args, kwargs, *, context=None, full_dtype=None):
                 public_api, args, kwargs, relevant_objects=(out_arg,))
             if handled:
                 return dispatched
+    if (_active_threads or (like is not None and type(like) is not context.target_namespace.Var
+                            and type(like) is not jt.Var)
+            or (out_arg is not None and type(out_arg) is not context.target_namespace.Var)):
+        handled, result = _dispatch_factory(context.target_namespace, name, args, kwargs)
+        if handled:
+            return result
     if kwargs.get("layout") is not None:
         from .tensor import _SPARSE_LAYOUTS
         if any(kwargs["layout"] is value for value in _SPARSE_LAYOUTS.values()):
@@ -942,6 +975,8 @@ def _range_out(name, args, *, out, dtype=None, device=None, layout=None,
 
 
 def arange(*args, **kwargs):
+    if _active_threads:
+        return _invoke_factory("arange", args, kwargs)
     if kwargs.get("out") is not None:
         return _range_out("arange", args, **kwargs)
     # Fast-path materialized CUDA int64 arange with integer bounds (e.g.
@@ -1006,6 +1041,8 @@ def bernoulli(*args, **kwargs):
 
 
 def empty(*args, **kwargs):
+    if _active_threads:
+        return _invoke_factory("empty", args, kwargs)
     if _ROCM_FACTORY is not None and args and kwargs:
         result = _fast_rocm_size("empty", args, kwargs)
         if result is not None:
@@ -1185,6 +1222,8 @@ def _try_cuda_fast_like(name, fast_fn, x, kwargs):
 
 
 def empty_like(*args, **kwargs):
+    if _active_threads:
+        return _invoke_factory("empty_like", args, kwargs)
     if len(args) == 1:
         if not kwargs:
             if _ROCM_FACTORY is not None:
@@ -1611,6 +1650,8 @@ _PY_ZEROS = zeros
 
 
 def zeros_like(*args, **kwargs):
+    if _active_threads:
+        return _invoke_factory("zeros_like", args, kwargs)
     if _ROCM_FACTORY is not None and not kwargs and len(args) == 1:
         result = _fast_rocm_like("zeros_like", args[0], 0)
         if result is not None:

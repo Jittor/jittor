@@ -66,7 +66,13 @@ _ATEN_SPECIAL_METHOD_MAP = {
 }
 
 
+def _lift_fresh(value):
+    return value
+
+
 def _resolve_aten_eager_locked(torch_module, name):
+    if name == "lift_fresh":
+        return ("func", torch_module, _lift_fresh)
     if name in _ATEN_SPECIAL_OPS:
         fn = None
         if name == "select":

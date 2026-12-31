@@ -19,6 +19,12 @@
 namespace jittor {
 using namespace compat_fast_detail;
 
+thread_local bool torch_dispatch_mode_active = false;
+
+void set_torch_dispatch_mode_active(bool active) {
+    torch_dispatch_mode_active = active;
+}
+
 namespace {
 auto make_prepared_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&,
     const string*, DataMap&&, string&&>("code");
@@ -531,6 +537,9 @@ PyObject* eager_rope_supports = nullptr;
 PyObject* eager_rope_source = nullptr;
 
 #if PY_VERSION_HEX >= 0x03090000
+inline PyObject* call_method_fallback(PyObject* fn, PyObject* self,
+                                      PyObject* const* args, Py_ssize_t n, PyObject* kwnames);
+
 PyObject* eager_autocast_order = nullptr;
 uint64 eager_binding_thread = 0;
 PyObject* eager_binary_fallback[6] = {};
@@ -2419,7 +2428,7 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
 
 template <int Code>
 PyObject* eager_binary_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
-    if (n == 1 && !keywords) return eager_binary_method<Code>(self, args[0]);
+    if (n == 1 && !keywords && !torch_dispatch_mode_active) return eager_binary_method<Code>(self, args[0]);
     // The explicit methods also accept other=, as do the Python handlers.
     try {
         PyObjHolder method(PyMethod_New(eager_binary_fallback[Code], self));
@@ -2431,6 +2440,8 @@ PyObject* eager_binary_call(PyObject* self, PyObject* const* args, Py_ssize_t n,
 }
 
 PyObject* eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
+    if (PREDICT_BRANCH_NOT_TAKEN(torch_dispatch_mode_active))
+        return PyObject_Vectorcall(PyTuple_GET_ITEM(state, 2), args, size_t(n), keywords);
     PyObject* fallback = PyTuple_GET_ITEM(state, 2);
     PyObject* dim = nullptr;
     if (!keywords && n == 2) dim = args[1];
@@ -3083,6 +3094,8 @@ static inline PyObject* try_acl_direct_reduce_method(
 #endif
 
 PyObject* eager_mean_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
+    if (PREDICT_BRANCH_NOT_TAKEN(torch_dispatch_mode_active))
+        return call_method_fallback(eager_mean_fallback, self, args, n, keywords);
 #if defined(IS_CUDA) && !defined(IS_COREX)
     try {
         if (PyObject* direct = try_direct_reduce_method(self, args, n, keywords, true)) {
@@ -3164,6 +3177,8 @@ PyObject* eager_mean_call(PyObject* self, PyObject* const* args, Py_ssize_t n, P
 }
 
 PyObject* eager_sum_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
+    if (PREDICT_BRANCH_NOT_TAKEN(torch_dispatch_mode_active))
+        return call_method_fallback(eager_sum_fallback, self, args, n, keywords);
 #if defined(IS_CUDA) && !defined(IS_COREX)
     try {
         if (PyObject* direct = try_direct_reduce_method(self, args, n, keywords, false)) {
@@ -3283,7 +3298,7 @@ template <bool Reflected>
 PyObject* eager_truediv_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
     if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked)) install_eager_mean_if_ready();
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (n == 1 && !keywords
+    if (!torch_dispatch_mode_active && n == 1 && !keywords
             && Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
             && Py_TYPE(self)->tp_getattro == PyObject_GenericGetAttr
             && eager_cuda_arithmetic(eager_autocast_order, eager_binding_thread)
@@ -4954,7 +4969,7 @@ inline bool is_fast_view_self(PyObject* self) {
 template <int Slot>
 PyObject* fast_tensor_view_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
     try {
-    if ((!kwnames && is_fast_view_self(self)
+    if ((!torch_dispatch_mode_active && !kwnames && is_fast_view_self(self)
             && !PREDICT_BRANCH_NOT_TAKEN(GET_RAW_PTR(VarHolder, self)->has_conj_in_view()))) {
         PyObject* out = nullptr;
             if (Slot == FV_VIEW || Slot == FV_RESHAPE) {
@@ -5064,6 +5079,8 @@ inline void ensure_op_kw_interns() {
 }
 
 PyObject* fast_add_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
+    if (PREDICT_BRANCH_NOT_TAKEN(torch_dispatch_mode_active))
+        return PyObject_Vectorcall(PyTuple_GET_ITEM(state, 0), args, size_t(n), kwnames);
     try {
         PyObject* fallback = PyTuple_GET_ITEM(state, 0);
         if (n == 2 && !kwnames) {
@@ -5086,6 +5103,8 @@ PyObject* fast_add_call(PyObject* state, PyObject* const* args, Py_ssize_t n, Py
 }
 
 PyObject* fast_clamp_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
+    if (PREDICT_BRANCH_NOT_TAKEN(torch_dispatch_mode_active))
+        return PyObject_Vectorcall(PyTuple_GET_ITEM(state, 0), args, size_t(n), kwnames);
     try {
         PyObject* fallback = PyTuple_GET_ITEM(state, 0);
         PyObject* ttype = PyTuple_GET_ITEM(state, 1);
@@ -5155,6 +5174,8 @@ PyObject* fast_clamp_call(PyObject* state, PyObject* const* args, Py_ssize_t n, 
 }
 
 PyObject* fast_where_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
+    if (PREDICT_BRANCH_NOT_TAKEN(torch_dispatch_mode_active))
+        return PyObject_Vectorcall(PyTuple_GET_ITEM(state, 0), args, size_t(n), kwnames);
     try {
         PyObject* fallback = PyTuple_GET_ITEM(state, 0);
         if (n == 3 && !kwnames) {
@@ -5220,6 +5241,8 @@ PyObject* fast_where_call(PyObject* state, PyObject* const* args, Py_ssize_t n, 
 }
 
 PyObject* fast_stack_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
+    if (PREDICT_BRANCH_NOT_TAKEN(torch_dispatch_mode_active))
+        return PyObject_Vectorcall(PyTuple_GET_ITEM(state, 0), args, size_t(n), kwnames);
     try {
     PyObject* fallback = PyTuple_GET_ITEM(state, 0);
     PyObject* ttype = PyTuple_GET_ITEM(state, 1);

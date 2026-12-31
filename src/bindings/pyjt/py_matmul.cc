@@ -413,7 +413,7 @@ inline void tmm_replace_ref(PyObject*& slot, PyObject* val) {
 PyObject* fast_tensor_matmul_method(PyObject* self, PyObject* const* args,
                                     Py_ssize_t n, PyObject* kwnames) {
     try {
-        if (n == 1 && !kwnames) {
+        if (!torch_dispatch_mode_active && n == 1 && !kwnames) {
             GraphEntryScope entry{true};
             PyObject* out = compat_fast_detail::fast_matmul_dispatch(
                 self, args[0], false, tmm_tensor_type, tmm_param_type,

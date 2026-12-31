@@ -1237,7 +1237,7 @@ PyObject* eager_alloc_call(PyObject* state, PyObject* const* args, Py_ssize_t n,
 #endif
     PyObject* fallback = PyTuple_GET_ITEM(state, 0);
 #if ((defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX)) || defined(IS_ACL)
-    if (n >= 1 && keywords && (!zero_fill || accelerator_backend_id() != BackendId::Rocm)) {
+    if (!torch_dispatch_mode_active && n >= 1 && keywords && (!zero_fill || accelerator_backend_id() != BackendId::Rocm)) {
         Py_ssize_t nkw = PyTuple_GET_SIZE(keywords);
         if (nkw >= 1 && nkw <= 3) {
             PyObject* tensor_type = PyTuple_GET_ITEM(state, 1);
@@ -1491,6 +1491,8 @@ inline void init_zeros_like_interns() {
 }
 
 static PyObject* eager_zeros_like_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
+    if (PREDICT_BRANCH_NOT_TAKEN(torch_dispatch_mode_active))
+        return PyObject_Vectorcall(PyTuple_GET_ITEM(state, 0), args, size_t(n), keywords);
     PyObject* fallback = PyTuple_GET_ITEM(state, 0);
 #if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)
     if (n == 1 && !keywords) {
@@ -7033,7 +7035,7 @@ PyObject* fast_native_op_call(PyObject* self, PyObject* const* args,
     PyObject** dict_ptr = _PyObject_GetDictPtr(self);
     PyObject* dict = dict_ptr ? *dict_ptr : nullptr;
     PyObject* kind_obj = (dict && nop_kind_key) ? PyDict_GetItem(dict, nop_kind_key) : nullptr;
-    if ((kind_obj && PyLong_CheckExact(kind_obj))) {
+    if (!torch_dispatch_mode_active && kind_obj && PyLong_CheckExact(kind_obj)) {
         const long kind = PyLong_AS_LONG(kind_obj);
         PyObject* res = nullptr;
             if (kind == 1 && n == 2 && !kwnames) {

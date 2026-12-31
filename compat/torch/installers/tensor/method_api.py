@@ -6,6 +6,7 @@ import contextlib
 import operator
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from ...frontend import check_meta_binary_devices as _check_meta_binary_devices
+from ..._dispatch_mode import _active_threads
 from ...context import get_install_context
 from ...tensor_object_state import TensorObjectState as _TensorObjectState
 from ...tensor_layout import (
@@ -2338,7 +2339,23 @@ def _dense_arithmetic_operand(other):
     return other.to_dense() if isinstance(other, _SparseCOO) else other
 
 
+def _dispatch_scaled_binary(name, fn, input, other, alpha, out):
+    if not (_active_threads or getattr(type(input), "_torch_wrapper_protocol_installed", False)
+            or getattr(type(other), "_torch_wrapper_protocol_installed", False)):
+        return False, None
+    from ...wrapper_subclass import dispatch_public_op
+    kwargs = {} if alpha == 1 else {"alpha": alpha}
+    if out is not None:
+        kwargs["out"] = out
+    return dispatch_public_op(name, (input, other), kwargs, fn)
+
+
 def _add(input, other, *, alpha=1, out=None):
+    if (_active_threads or type(input) is not _owner._DENSE_TYPE
+            or (type(other) is not _owner._DENSE_TYPE and type(other) not in (int, float))):
+        handled, result = _dispatch_scaled_binary("add", _add, input, other, alpha, out)
+        if handled:
+            return result
     input = _dense_arithmetic_operand(input)
     other = _dense_arithmetic_operand(other)
     _check_meta_binary_devices(input, other)
@@ -2354,6 +2371,11 @@ def _add(input, other, *, alpha=1, out=None):
 
 
 def _sub(input, other, *, alpha=1, out=None):
+    if (_active_threads or type(input) is not _owner._DENSE_TYPE
+            or (type(other) is not _owner._DENSE_TYPE and type(other) not in (int, float))):
+        handled, result = _dispatch_scaled_binary("sub", _sub, input, other, alpha, out)
+        if handled:
+            return result
     input = _dense_arithmetic_operand(input)
     other = _dense_arithmetic_operand(other)
     if _preserve_autocast_arithmetic():
@@ -5544,7 +5566,17 @@ def _try_rope_add(self, other, cos_term, sin_term, tag, reflected=False):
     return interleaved_rope.tag_sum(out, operands)
 
 
+def _mode_binary(name, left, right):
+    from ...wrapper_subclass import dispatch_public_op
+    public_fn = getattr(_owner.compatibility_owner(_owner.jt), name)
+    return dispatch_public_op(name, (left, right), {}, public_fn)
+
+
 def _tensor_add(self, other):
+    if _active_threads:
+        handled, result = _mode_binary("add", self, other)
+        if handled:
+            return result
     if getattr(type(other), "_is_dtensor_class", False):
         return NotImplemented
     host_tag_pair = bool(_JT_HOST_TAGS) and (id(self) in _JT_HOST_TAGS or id(other) in _JT_HOST_TAGS)
@@ -5602,6 +5634,10 @@ def _tensor_add(self, other):
 
 
 def _tensor_radd(self, other):
+    if _active_threads:
+        handled, result = _mode_binary("add", other, self)
+        if handled:
+            return result
     host_tag_pair = bool(_JT_HOST_TAGS) and (id(self) in _JT_HOST_TAGS or id(other) in _JT_HOST_TAGS)
     if host_tag_pair and not getattr(self, "_is_meta", False) and not getattr(other, "_is_meta", False):
         cached = _try_host_scalar_binary("add", other, self)
@@ -5657,6 +5693,10 @@ def _tensor_radd(self, other):
 
 
 def _tensor_sub(self, other):
+    if _active_threads:
+        handled, result = _mode_binary("sub", self, other)
+        if handled:
+            return result
     fast = _FAST_BINARY
     if fast is not None:
         if _autocast_state.order:
@@ -5668,6 +5708,10 @@ def _tensor_sub(self, other):
 
 
 def _tensor_rsub(self, other):
+    if _active_threads:
+        handled, result = _mode_binary("sub", other, self)
+        if handled:
+            return result
     fast = _FAST_BINARY
     if fast is not None:
         if _autocast_state.order:
@@ -5837,6 +5881,10 @@ def _silu_mul(left, right):
 
 
 def _tensor_mul(self, other):
+    if _active_threads:
+        handled, result = _mode_binary("mul", self, other)
+        if handled:
+            return result
     other_is_var = isinstance(other, _NativeVar)
     # The fusion offers and product tags below require two tensor operands.
     has_tags = other_is_var and (bool(self.__dict__) or bool(other.__dict__))
@@ -5877,6 +5925,10 @@ def _tensor_mul(self, other):
 
 
 def _tensor_rmul(self, other):
+    if _active_threads:
+        handled, result = _mode_binary("mul", other, self)
+        if handled:
+            return result
     other_is_var = isinstance(other, _NativeVar)
     has_tags = other_is_var and (bool(self.__dict__) or bool(other.__dict__))
     if has_tags:
@@ -6002,6 +6054,10 @@ def _tensor_rpow(self, other):
 
 
 def _tensor_truediv(self, other):
+    if _active_threads:
+        handled, result = _mode_binary("div", self, other)
+        if handled:
+            return result
     if not _autocast_state.order:
         if (self.ndim == 4 and not self.is_finished
                 and isinstance(other, _NativeVar) and other.ndim == 4
@@ -6021,6 +6077,10 @@ def _tensor_truediv(self, other):
 
 
 def _tensor_rtruediv(self, other):
+    if _active_threads:
+        handled, result = _mode_binary("div", other, self)
+        if handled:
+            return result
     fast = _FAST_BINARY
     if fast is not None and not _autocast_state.order:
         out = fast(self, other, 7)

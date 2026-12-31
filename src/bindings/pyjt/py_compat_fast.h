@@ -6,6 +6,11 @@
 
 namespace jittor {
 
+// Eager shortcuts must yield to Python only on threads with a visible mode.
+extern thread_local bool torch_dispatch_mode_active;
+// @pyjt(_set_torch_dispatch_mode_active)
+void set_torch_dispatch_mode_active(bool active);
+
 // @pyjt(_cuda_direct_launch_guard)
 PyObject* cuda_direct_launch_guard();
 

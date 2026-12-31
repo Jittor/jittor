@@ -6,6 +6,7 @@ autograd policy. Native-only utilities are not exposed through missing reads.
 """
 import functools
 from typing import Any
+from ._dispatch_mode import _active_threads
 from .api_delegates import bind_delegates
 from .context import get_install_context
 from .frontend import tensor_frontend, check_meta_binary_devices
@@ -165,6 +166,11 @@ class NativeOperation:
 
     def __call__(self, *args, **kwargs):
         global _JITTOR_MOD, _CUDA_EAGER_UNARY, _CUDA_EAGER_BINARY, _BACKEND_UNARY_EXT_OP, _BACKEND_BINARY_EXT_OP, _CUDA_EAGER_PROBED
+        if _active_threads and "." not in self._operation_key:
+            from .wrapper_subclass import dispatch_public_op
+            handled, res = dispatch_public_op(self._operation_key, args, kwargs, self)
+            if handled:
+                return res
         out_target = None
         if self._is_atan2_hypot and kwargs:
             kwargs = dict(kwargs)
@@ -243,13 +249,12 @@ class NativeOperation:
         if ((type(args[0]) not in plain_types and not _is_plain_arg(args[0])) if (not kwargs and n_args == 1) else
                 ((type(args[0]) not in plain_types and not _is_plain_arg(args[0])) or (type(args[1]) not in plain_types and not _is_plain_arg(args[1]))) if (not kwargs and n_args == 2) else
                 (any(type(a) not in plain_types and not _is_plain_arg(a) for a in args) or (bool(kwargs) and any(type(v) not in plain_types and not _is_plain_arg(v) for v in kwargs.values())))):
-            from .wrapper_subclass import dispatch_torch_function, dispatch_torch_dispatch
+            from .wrapper_subclass import dispatch_torch_function, dispatch_public_op
             handled, res = dispatch_torch_function(self, args, kwargs)
             if handled:
                 return res
             if "." not in self._operation_key:
-                aten_op = getattr(context.target_namespace.ops.aten, self._operation_key).default
-                handled, res = dispatch_torch_dispatch(aten_op, args, kwargs)
+                handled, res = dispatch_public_op(self._operation_key, args, kwargs)
                 if handled:
                     return res
         implementation = state["native_torch_operations"][self._operation_key]
@@ -584,12 +589,17 @@ def _install_cpp_fast_dispatch(context, target):
                         return True
         return False
 
-    def _wrap_fallback_with_tf(pub_ref, orig_fn):
+    def _wrap_fallback(pub_ref, orig_fn, name=None):
         @functools.wraps(orig_fn)
         def _tf_fallback(*args, **kwargs):
-            if _has_non_plain(args, kwargs):
-                from .wrapper_subclass import dispatch_torch_function
-                handled, res = dispatch_torch_function(pub_ref[0], args, kwargs)
+            if _active_threads or _has_non_plain(args, kwargs):
+                from .wrapper_subclass import dispatch_public_op, dispatch_torch_function
+                if name is None:
+                    # Functional adapters own the translation to ATen, e.g.
+                    # embedding swaps the weight and indices arguments.
+                    handled, res = dispatch_torch_function(pub_ref[0], args, kwargs)
+                else:
+                    handled, res = dispatch_public_op(name, args, kwargs, pub_ref[0])
                 if handled:
                     return res
             return orig_fn(*args, **kwargs)
@@ -615,7 +625,7 @@ def _install_cpp_fast_dispatch(context, target):
             if callable(_orig_v):
                 _ref = [_orig_v]
                 _view_pub_refs[_vname] = _ref
-                setattr(tensor_type, _vname, _wrap_fallback_with_tf(_ref, _orig_v))
+                setattr(tensor_type, _vname, _wrap_fallback(_ref, _orig_v, _vname))
         from jittor.ops.tensor_protocol import contiguous as native_contiguous
         install_views(tensor_type, param_type, vars(jt), native_contiguous)
         for _vname, _ref in _view_pub_refs.items():
@@ -645,7 +655,7 @@ def _install_cpp_fast_dispatch(context, target):
         from .installers.tensor.method_api import _wrap_matmul_fallback
         orig_tmm = _wrap_matmul_fallback(getattr(tensor_type, "__matmul__"))
         tmm_ref = [orig_tmm]
-        tmm_fb = _wrap_fallback_with_tf(tmm_ref, orig_tmm)
+        tmm_fb = _wrap_fallback(tmm_ref, orig_tmm, "matmul")
         wrapped_tmm = make_tmm(
             tmm_fb, tensor_type, param_type, autocast_order, cublas_mm, cublas_bmm
         )
@@ -667,7 +677,7 @@ def _install_cpp_fast_dispatch(context, target):
         if builder is not None and callable(orig):
             if need_tf:
                 pub_ref = [orig]
-                fb = _wrap_fallback_with_tf(pub_ref, orig)
+                fb = _wrap_fallback(pub_ref, orig, attr_name)
                 wrapped = builder(fb, tensor_type, param_type, autocast_order)
                 pub_ref[0] = wrapped
             else:
@@ -824,7 +834,7 @@ def _install_cpp_fast_dispatch(context, target):
                 orig_f = getattr(F, fname, None)
                 if callable(orig_f):
                     f_ref = [orig_f]
-                    f_fb = _wrap_fallback_with_tf(f_ref, orig_f)
+                    f_fb = _wrap_fallback(f_ref, orig_f)
                     wrapped_f = make_fn(fname, f_fb, tensor_type, param_type,
                                         autocast_order, extra)
                     f_ref[0] = wrapped_f
