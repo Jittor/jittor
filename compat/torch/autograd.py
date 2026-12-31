@@ -52,6 +52,14 @@ def _create_graph_scope(create_graph, hook_runner=None):
         _backward_create_graph.reset(token)
 
 
+def _backward_callback_scope():
+    """Honor the Torch create_graph request without changing native jt.grad."""
+    requested = _backward_create_graph.get()
+    if requested is None:
+        return contextlib.nullcontext()
+    return jt.enable_grad() if requested else jt.no_grad()
+
+
 def _state():
     return get_install_context(jt).state["autograd_api"]
 
@@ -282,10 +290,7 @@ def function_grad(self, *grad_outputs):
                         go[i] = jt.zeros(shp, dtype=_jittor_dtype_name(raw_dt))
                     go[i].stop_grad()
             grad_outputs = tuple(go)
-    requested = _backward_create_graph.get()
-    grad_scope = (contextlib.nullcontext() if requested is None else
-                  (jt.enable_grad() if requested else jt.no_grad()))
-    with grad_scope:
+    with _backward_callback_scope():
         ret = bw(self, *grad_outputs)
     is_tuple = isinstance(ret, tuple)
     grads = list(ret) if is_tuple else [ret]
