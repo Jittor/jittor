@@ -693,6 +693,14 @@ int64 acl_adamw_graph_desc_count_py() {
 #endif
 }
 
+vector<int64> acl_conv_bn_launch_counts_py() {
+#ifdef IS_ACL
+    return {acl_bn_inference_count(), acl_conv_dx_skipped_count()};
+#else
+    return {0, 0};
+#endif
+}
+
 vector<int64> acl_workspace_stats_py() {
 #ifdef IS_ACL
     auto s = acl_workspace_stats();

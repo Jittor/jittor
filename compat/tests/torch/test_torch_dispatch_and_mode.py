@@ -7,7 +7,11 @@ from torch.utils import _python_dispatch as pd
 
 
 aten = torch.ops.aten
-devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+devices = ["cpu"]
+if hasattr(torch, "npu") and torch.npu.is_available():
+    devices.append("npu")
+elif torch.cuda.is_available():
+    devices.append("cuda")
 
 
 def _unwrap(value):

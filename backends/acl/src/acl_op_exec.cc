@@ -1153,6 +1153,7 @@ namespace jittor
              attr->group = _op->groups;
              attr->is_transposed = false;
              runner.cube_math_type = _op->allow_reduced_precision ? 1 : 0;
+             runner.need_input_grad = _op->need_input_grad;
              runner.jt_name = "conv2dbackward";
              runner.op_attr.reset(attr);
              runner.add(_op->dout, true);

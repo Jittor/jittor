@@ -32,6 +32,7 @@ namespace jittor
         // and batched matmul already honour; torch_npu defaults its convolutions
         // to HF32, so without this the two frameworks ran different math.
         int cube_math_type = 0;
+        bool need_input_grad = true;
         Conv2dBackwardOpRunner();
     };
 

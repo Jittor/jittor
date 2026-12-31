@@ -1,4 +1,4 @@
-#pragma once
+#include <atomic>
 #include <acl/acl.h>
 #include <acl/acl_op_compiler.h>
 #include <aclnnop/aclnn_add_rms_norm.h>
@@ -16,6 +16,7 @@
 #include "core/op.h"
 #include "acl_jittor.h"
 #include "acl_runtime.h"
+#include "acl_fused_ascendc.h"
 #include "runtime/graph_capture.h"
 #include "ops/composite/random_op.h"
 #include "ops/reduce_op.h"
@@ -40,6 +41,13 @@
 
 namespace jittor
 {
+    static std::atomic<int64> bn_inference_launches{0};
+
+    int64 acl_bn_inference_count() noexcept
+    {
+        return bn_inference_launches.load(std::memory_order_relaxed);
+    }
+
     static void setupNormTensorDescs(
         const string &name,
         std::vector<aclTensor *> &pool,
@@ -83,9 +91,163 @@ namespace jittor
         setupNormTensorDescs(name, scratch->descriptors, out_, outputShapes, outputTensors, 1);
     }
 
+    namespace {
+    constexpr const char* bn_inference_source = R"ASCENDC(
+#include "kernel_operator.h"
+#include <cstdint>
+using namespace AscendC;
+
+extern "C" __global__ __aicore__ void jt_bn_eval_kernel(
+    GM_ADDR x, GM_ADDR w, GM_ADDR b, GM_ADDR m, GM_ADDR v, GM_ADDR y,
+    uint32_t n, uint32_t c, uint32_t spatial, uint32_t group, float eps, float inverse)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    // Two FP16 queues with two slots each and five FP32 arrays use
+    // 28 bytes per element. The four channel vectors use another 2 KiB.
+    constexpr uint32_t tile = 6400;
+    constexpr uint32_t channels = 128;
+    TPipe pipe;
+    TQue<QuePosition::VECIN, 2> in;
+    TQue<QuePosition::VECOUT, 2> out;
+    TBuf<TPosition::VECCALC> data, buf;
+    pipe.InitBuffer(in, 2, tile * sizeof(half));
+    pipe.InitBuffer(out, 2, tile * sizeof(half));
+    pipe.InitBuffer(data, 5 * tile * sizeof(float));
+    pipe.InitBuffer(buf, 4 * channels * sizeof(float));
+    GlobalTensor<half> gx, gw, gb, gm, gv, gy;
+    gx.SetGlobalBuffer((__gm__ half*)x);
+    gw.SetGlobalBuffer((__gm__ half*)w);
+    gb.SetGlobalBuffer((__gm__ half*)b);
+    gm.SetGlobalBuffer((__gm__ half*)m);
+    gv.SetGlobalBuffer((__gm__ half*)v);
+    gy.SetGlobalBuffer((__gm__ half*)y);
+
+    auto work = data.Get<float>();
+    auto mean = work[tile];
+    auto scale = work[2 * tile];
+    auto bias = work[3 * tile];
+    auto index = work[4 * tile].ReinterpretCast<int32_t>();
+    auto offsets = index.ReinterpretCast<uint32_t>();
+    const uint32_t len = group * spatial;
+    const uint32_t count = len > tile ? tile : len;
+    // Byte offsets of channel parameters for one contiguous NCHW tile.
+    // Use the centre of each unit interval so FP32 reciprocal rounding
+    // cannot move a boundary element into the preceding channel.
+    CreateVecIndex(work, 0.5f, count);
+    Muls(work, work, inverse, count);
+    Cast(index, work, RoundMode::CAST_FLOOR, count);
+    Muls(index, index, 4, count);
+
+    // A job reuses the expanded channel vectors for several samples.
+    // Split the batch when there are fewer channel groups than cores.
+    const uint32_t groups = c / group;
+    const uint32_t blocks = GetBlockNum();
+    const uint32_t splits = (blocks + groups - 1) / groups;
+    for (uint32_t job = GetBlockIdx(); job < groups * splits; job += blocks) {
+        const uint32_t start = (job % groups) * group;
+        const uint32_t base = start & ~15u;
+        const uint32_t width = group < 16 ? 16 : group;
+        auto p = in.AllocTensor<half>();
+        DataCopy(p, gw[base], width);
+        DataCopy(p[channels], gb[base], width);
+        DataCopy(p[2 * channels], gm[base], width);
+        DataCopy(p[3 * channels], gv[base], width);
+        in.EnQue(p);
+        p = in.DeQue<half>();
+        auto a = buf.Get<float>();
+        Cast(a, p, RoundMode::CAST_NONE, width);
+        Cast(a[channels], p[channels], RoundMode::CAST_NONE, width);
+        Cast(a[2 * channels], p[2 * channels], RoundMode::CAST_NONE, width);
+        Cast(a[3 * channels], p[3 * channels], RoundMode::CAST_NONE, width);
+        in.FreeTensor(p);
+        auto var = a[3 * channels];
+        Adds(var, var, eps, width);
+        Sqrt(var, var, width);
+        Div(a, a, var, width);
+        const uint32_t shift = (start - base) * sizeof(float);
+        Gather(scale, a, offsets, shift, count);
+        Gather(bias, a[channels], offsets, shift, count);
+        Gather(mean, a[2 * channels], offsets, shift, count);
+        for (uint32_t sample = job / groups; sample < n; sample += splits) {
+            for (uint32_t pos = 0; pos < len; pos += tile) {
+                const uint32_t offset = (sample * c + start) * spatial + pos;
+                const uint32_t size = len - pos < tile ? len - pos : tile;
+                auto input = in.AllocTensor<half>();
+                DataCopy(input, gx[offset], size);
+                in.EnQue(input);
+                input = in.DeQue<half>();
+                Cast(work, input, RoundMode::CAST_NONE, size);
+                in.FreeTensor(input);
+                Sub(work, work, mean, size);
+                Mul(work, work, scale, size);
+                Add(work, work, bias, size);
+                auto output = out.AllocTensor<half>();
+                Cast(output, work, RoundMode::CAST_RINT, size);
+                out.EnQue(output);
+                output = out.DeQue<half>();
+                DataCopy(gy[offset], output, size);
+                out.FreeTensor(output);
+            }
+        }
+    }
+}
+
+extern "C" void jt_bn_eval_launch(
+    void *x, void *w, void *b, void *m, void *v, void *y,
+    uint32_t n, uint32_t c, uint32_t spatial, uint32_t group, float eps,
+    uint32_t cores, void *stream)
+{
+    jt_bn_eval_kernel<<<cores, nullptr, stream>>>(
+        (uint8_t*)x, (uint8_t*)w, (uint8_t*)b, (uint8_t*)m, (uint8_t*)v, (uint8_t*)y,
+        n, c, spatial, group, eps, 1.0f / static_cast<float>(spatial));
+}
+)ASCENDC";
+
+    bool try_bn_inference(const vector<Var*>& inputs, Var* y, double eps)
+    {
+        Var* x = inputs[0];
+        if (std::strncmp(acl_soc_name(), "Ascend910B", 10) != 0 ||
+            x->shape.size() != 4 || x->num < 262144 || x->num > UINT32_MAX ||
+            y->shape != x->shape || y->dtype() != ns_float16 || !y->is_contiguous() ||
+            (reinterpret_cast<uintptr_t>(y->mem_ptr) & 31u) ||
+            !std::isfinite(eps) || eps <= 0 || graph_capture_active() || acl_graph_capture_active())
+            return false;
+        const uint32_t n = x->shape[0], c = x->shape[1];
+        if (n < 8 || !c || c % 16) return false;
+        for (Var* input : inputs) {
+            if (input->dtype() != ns_float16 || !input->is_contiguous() ||
+                (reinterpret_cast<uintptr_t>(input->mem_ptr) & 31u) ||
+                (input != x && (input->shape.size() != 1 || input->num != c)))
+                return false;
+        }
+        // Aligned, whole-channel tiles. Larger planes are streamed in
+        // aligned pieces, always using a single channel's coefficients.
+        const uint32_t spatial = x->num / n / c;
+        if (spatial < 32) return false;
+        uint32_t group = 1;
+        while (group < 128 && spatial <= 6400 / (2 * group) && c % (2 * group) == 0)
+            group *= 2;
+        if ((spatial * group) % 16) return false;
+        using Launch = void (*)(void*, void*, void*, void*, void*, void*,
+                                uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t, void*);
+        static auto launch = reinterpret_cast<Launch>(acl_compile_ascendc_kernel(
+            "acl_bn_eval", bn_inference_source, "jt_bn_eval_launch"));
+        const int cores = acl_ascendc_vector_cores();
+        if (!launch || cores <= 0) return false;
+        launch(x->mem_ptr, inputs[1]->mem_ptr, inputs[2]->mem_ptr, inputs[3]->mem_ptr,
+               inputs[4]->mem_ptr, y->mem_ptr, n, c, spatial, group, static_cast<float>(eps),
+               cores, aclstream);
+        acl_ascendc_maybe_sync();
+        bn_inference_launches.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    } // namespace
+
     void BatchNormOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto attr = dynamic_cast<BatchNormAttr *>(op_attr.get());
+        if (inference_only && !attr->is_train && try_bn_inference(in_, out_[0], attr->eps))
+            return;
         ret = aclnnBatchNormGetWorkspaceSize(inputTensors[0], inputTensors[1], inputTensors[2], inputTensors[3], inputTensors[4], attr->is_train, attr->momentum, attr->eps, outputTensors[0], outputTensors[1], outputTensors[2], &workspaceSize, &executor);
 
         launch(ret, aclnnBatchNorm, true);

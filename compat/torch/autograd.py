@@ -15,6 +15,7 @@ from jittor._runtime import step_capture as _step_capture
 from .context import get_install_context
 from ._autograd_graph import (
     Node,
+    _unrestricted_backward,
     disable_saved_tensors_hooks,
     has_active_saved_tensors_hooks,
     pack_custom_saved,
@@ -42,12 +43,14 @@ from ..diagnostics import EXPECTED, swallowed
 
 
 @contextlib.contextmanager
-def _create_graph_scope(create_graph, hook_runner=None):
+def _create_graph_scope(create_graph, hook_runner=None, *, unrestricted=False):
     token = _backward_create_graph.set(bool(create_graph))
     hook_token = _tensor_hook_runner.set(hook_runner)
+    backward_token = _unrestricted_backward.set(unrestricted)
     try:
         yield
     finally:
+        _unrestricted_backward.reset(backward_token)
         _tensor_hook_runner.reset(hook_token)
         _backward_create_graph.reset(token)
 

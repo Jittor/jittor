@@ -540,8 +540,9 @@ def test_conv_forward_uses_launcher_and_backward_remains_present():
     forward = source[source.index("void Conv2dOpRunner::executeOp"):source.index("void Conv2dBackwardOpRunner::executeOp")]
     assert "attr->group" in forward
     assert "launch(ret, aclnnConvolution, true);" in forward
-    assert "aclDestroyIntArray(strides);" in forward
-    assert "aclDestroyIntArray(dilations);" in forward
+    for field in ("convStrides", "convPads", "convOutPads", "convDilations"):
+        assert f"make_acl_int_array(attr->{field})" in forward
+    assert "aclDestroyIntArray(" not in forward
     assert "mallocWorkSpace(workspaceSize)" not in forward
     assert "syncRun();" not in forward
     assert "void Conv2dBackwardOpRunner::executeOp" in source

@@ -2,7 +2,7 @@ import math
 import os
 from pathlib import Path
 from ._code import acl_emit, acl_program, canonical_dtype_name, scalar_key, structured_program
-from ._attributes import code_program
+from ._attributes import attribute_program, code_program
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import jittor as jt
 import numpy as np
@@ -23,10 +23,16 @@ class BatchNormACL:
     def __call__(self, x, weight, bias, running_mean, running_var):
         channels = int(x.shape[1])
         stat_dtype = weight.dtype
-        program = _batchnorm_program(self.is_train, self.momentum, self.eps)
+        # CodeOp may materialize strided operands before the runner sees
+        # them. Check the original views here and the actual buffers there.
+        inputs = [x, weight, bias, running_mean, running_var]
+        inference_only = (not self.is_train and not self.return_stats
+                          and canonical_dtype_name(x.dtype) == "float16" and jt.flags.no_grad
+                          and all(t._storage_is_contiguous() for t in inputs))
+        program = _batchnorm_program(self.is_train, self.momentum, self.eps, inference_only)
         outputs = acl_emit(
             program,
-            [x, weight, bias, running_mean, running_var],
+            inputs,
             [x.dtype, stat_dtype, stat_dtype],
             [x.shape, (channels,), (channels,)],
         )
@@ -270,7 +276,18 @@ _RMSNORM_GRAD_SRC = (
 _NORM_PROGRAMS = {}
 
 
-def _batchnorm_program(is_train, momentum, eps):
+def _batchnorm_program(is_train, momentum, eps, inference_only=False):
+    if inference_only:
+        key = ("BatchNormInference", scalar_key(momentum), scalar_key(eps))
+        program = _NORM_PROGRAMS.get(key)
+        if program is None:
+            attributes = {"is_train": False, "momentum": momentum, "eps": eps}
+            program = acl_program("BatchNorm", 5, 3, attr_code=code_program([
+                attribute_program("BatchNorm", attributes),
+                "\nop.inference_only = true;",
+            ]))
+            _NORM_PROGRAMS[key] = program
+        return program
     key = ("BatchNorm", bool(is_train), scalar_key(momentum), scalar_key(eps))
     program = _NORM_PROGRAMS.get(key)
     if program is None:

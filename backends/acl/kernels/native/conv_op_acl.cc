@@ -1,13 +1,16 @@
+#include <atomic>
 #include <acl/acl.h>
 #include <acl/acl_op_compiler.h>
 #include <Python.h>
 #include <pystate.h>
 #include <algorithm>
+#include <cstring>
 #include <queue>
 #include <set>
 #include "core/common.h"
 #include "core/op.h"
 #include "acl_jittor.h"
+#include "acl_runtime.h"
 #include "ops/composite/random_op.h"
 #include "ops/reduce_op.h"
 #include "ops/binary_op.h"
@@ -30,6 +33,13 @@
 
 namespace jittor
 {
+    static std::atomic<int64> conv_dx_skipped_launches{0};
+
+    int64 acl_conv_dx_skipped_count() noexcept
+    {
+        return conv_dx_skipped_launches.load(std::memory_order_relaxed);
+    }
+
     namespace {
 
     void check_conv_attributes(const ConvAttr* attr, size_t rank)
@@ -53,17 +63,12 @@ namespace jittor
 
     void Conv2dOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
-        // for conv
-        aclIntArray *strides = nullptr;
-        aclIntArray *pads = nullptr;
-        aclIntArray *outPads = nullptr;
-        aclIntArray *dilations = nullptr;
         auto attr = dynamic_cast<ConvAttr *>(op_attr.get());
         check_conv_attributes(attr, in_[0]->shape.size());
-        strides = aclCreateIntArray(attr->convStrides.data(), attr->convStrides.size());
-        pads = aclCreateIntArray(attr->convPads.data(), attr->convPads.size());
-        outPads = aclCreateIntArray(attr->convOutPads.data(), attr->convOutPads.size());
-        dilations = aclCreateIntArray(attr->convDilations.data(), attr->convDilations.size());
+        auto strides = make_acl_int_array(attr->convStrides);
+        auto pads = make_acl_int_array(attr->convPads);
+        auto outPads = make_acl_int_array(attr->convOutPads);
+        auto dilations = make_acl_int_array(attr->convDilations);
 
         aclTensor *bias = nullptr;
 
@@ -73,15 +78,11 @@ namespace jittor
 
         acl_check_fp32_cube(cube_math_type, in_[0]->dtype(),
                             in_[0]->shape.size() == 5 ? "Conv3d" : "Conv2d");
-        ret = aclnnConvolutionGetWorkspaceSize(inputTensors[0], inputTensors[1], bias, strides, pads, dilations, attr->is_transposed, outPads, attr->group, outputTensors[0], cube_math_type, &workspaceSize, &executor);
-
+        ret = aclnnConvolutionGetWorkspaceSize(
+            inputTensors[0], inputTensors[1], bias, strides.get(), pads.get(), dilations.get(),
+            attr->is_transposed, outPads.get(), attr->group, outputTensors[0], cube_math_type,
+            &workspaceSize, &executor);
         launch(ret, aclnnConvolution, true);
-
-        aclDestroyIntArray(strides);
-        aclDestroyIntArray(pads);
-        aclDestroyIntArray(outPads);
-        aclDestroyIntArray(dilations);
-        return;
     }
 
 
@@ -120,41 +121,30 @@ namespace jittor
 
     void Conv2dBackwardOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
-        // for conv
-        aclIntArray *strides = nullptr;
-        aclIntArray *pads = nullptr;
-        aclIntArray *outPads = nullptr;
-        aclIntArray *dilations = nullptr;
         auto attr = dynamic_cast<ConvAttr *>(op_attr.get());
         check_conv_attributes(attr, in_[1]->shape.size());
-        strides = aclCreateIntArray(attr->convStrides.data(), attr->convStrides.size());
-        pads = aclCreateIntArray(attr->convPads.data(), attr->convPads.size());
-        outPads = aclCreateIntArray(attr->convOutPads.data(), attr->convOutPads.size());
-        dilations = aclCreateIntArray(attr->convDilations.data(), attr->convDilations.size());
-        // out_[0] is grad_input. A conv backward asked for the weight
-        // gradient alone (the common case for a first layer whose input
-        // nothing reads, e.g. ViT's patch-embedding conv on the raw image)
-        // still ran this merged op in full; is_result_needed() lets it skip
-        // the grad_input branch instead of computing and discarding it.
-        // grad_weight (out_[1]) is why the op runs at all, so it stays true.
-        bool outputMask[3] = {out_[0]->is_result_needed(), true, outputShapes.size() == 3};
-        aclBoolArray *outMask = aclCreateBoolArray(outputMask, 3);
-        auto &biasShape = outputShapes.size() == 3
-            ? outputShapes[2] : inputShapes[2];
-        auto biasSizes = aclCreateIntArray(&biasShape[0], 1);
+        auto strides = make_acl_int_array(attr->convStrides);
+        auto pads = make_acl_int_array(attr->convPads);
+        auto outPads = make_acl_int_array(attr->convOutPads);
+        auto dilations = make_acl_int_array(attr->convDilations);
+        const bool skip_dx = !need_input_grad && inputShapes[1].size() == 4
+            && std::strncmp(acl_soc_name(), "Ascend910B", 10) == 0;
+        bool outputMask[3] = {!skip_dx && out_[0]->is_result_needed(), true, outputShapes.size() == 3};
+        std::unique_ptr<aclBoolArray, decltype(&aclDestroyBoolArray)> outMask(
+            aclCreateBoolArray(outputMask, 3), aclDestroyBoolArray);
+        USER_CHECK(outMask != nullptr) << "ACL convolution output mask creation failed";
+        const auto &biasShape = outputShapes.size() == 3 ? outputShapes[2] : inputShapes[2];
+        auto biasSizes = make_acl_int_array({biasShape[0]});
         acl_check_fp32_cube(cube_math_type, in_[0]->dtype(),
                             in_[1]->shape.size() == 5 ? "Conv3dBackward" : "Conv2dBackward");
-        ret = aclnnConvolutionBackwardGetWorkspaceSize(inputTensors[0], inputTensors[1], inputTensors[2], biasSizes, strides, pads, dilations, attr->is_transposed, outPads, attr->group, outMask, cube_math_type, outputTensors[0], outputTensors[1], outputTensors[2], &workspaceSize, &executor);
-
+        ret = aclnnConvolutionBackwardGetWorkspaceSize(
+            inputTensors[0], inputTensors[1], inputTensors[2], biasSizes.get(),
+            strides.get(), pads.get(), dilations.get(), attr->is_transposed,
+            outPads.get(), attr->group, outMask.get(), cube_math_type,
+            outputTensors[0], outputTensors[1], outputTensors[2], &workspaceSize, &executor);
         launch(ret, aclnnConvolutionBackward, true);
-
-        aclDestroyIntArray(strides);
-        aclDestroyIntArray(pads);
-        aclDestroyIntArray(outPads);
-        aclDestroyIntArray(dilations);
-        aclDestroyIntArray(biasSizes);
-        aclDestroyBoolArray(outMask);
-        return;
+        if (!outputMask[0])
+            conv_dx_skipped_launches.fetch_add(1, std::memory_order_relaxed);
     }
 
     ConvTranspose2dBackwardOpRunner::ConvTranspose2dBackwardOpRunner()
