@@ -19,12 +19,12 @@ from ..library import _CustomOpDef
 from ..library import infer_schema as _api_library_infer_schema
 from ..library import install_torch_library
 from ..quantization_fusion import bind_activation_fusion
+from ..quantization_decomposed import install_quantized_decomposed
 from ..quantization import (
     MinMaxObserver,
     PerChannelMinMaxObserver,
     QSCHEMES,
     bind_quantization_protocols,
-    install_quantized_decomposed,
     qscheme,
 )
 from ..context import get_install_context
