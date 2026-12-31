@@ -39,6 +39,28 @@ namespace jittor
         return value;
     }
 
+    bool acl_soc_supports_scatter_add_name(const char* soc)
+    {
+        if (!soc || !*soc)
+            return false;
+        // CANN aclnnScatterAdd is supported on Atlas A2/A3/950 families
+        // (Ascend910B*, Ascend910_93*, Ascend950*), not legacy Ascend310P/310/910A.
+        return std::strncmp(soc, "Ascend910B", 10) == 0
+            || std::strncmp(soc, "Ascend910_93", 12) == 0
+            || std::strncmp(soc, "Ascend950", 9) == 0;
+    }
+
+    bool acl_soc_supports_scatter_add()
+    {
+        static const bool value = acl_soc_supports_scatter_add_name(acl_soc_name());
+        return value;
+    }
+
+    extern "C" __attribute__((visibility("default"))) bool jt_acl_soc_supports_scatter_add_name(const char* soc)
+    {
+        return acl_soc_supports_scatter_add_name(soc);
+    }
+
     void acl_check_fp32_cube(int cube_math_type, NanoString dtype, const char* op_name)
     {
         if (cube_math_type != 0 || dtype != ns_float32

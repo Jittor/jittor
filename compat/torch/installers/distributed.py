@@ -3,6 +3,7 @@
 This module contains source moved from the former monolithic installer without
 changing the compatibility semantics.
 """
+from __future__ import annotations
 
 import atexit
 import concurrent.futures

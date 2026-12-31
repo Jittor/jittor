@@ -1538,38 +1538,68 @@ namespace jittor
 
         string host_cxx_includes()
         {
+#if defined(__aarch64__) || defined(_M_ARM64)
             static const char *triples[] = {
-                "x86_64-linux-gnu", "aarch64-linux-gnu", nullptr};
+                "aarch64-linux-gnu", "aarch64-redhat-linux", nullptr};
+#else
+            static const char *triples[] = {
+                "x86_64-linux-gnu", "x86_64-redhat-linux", nullptr};
+#endif
+            auto parse_version = [](const char *s) -> std::vector<int> {
+                std::vector<int> parts;
+                const char *p = s;
+                while (*p) {
+                    if (*p < '0' || *p > '9') return {};
+                    int v = 0;
+                    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); ++p; }
+                    parts.push_back(v);
+                    if (*p == '.') { ++p; if (!*p) return {}; }
+                    else if (*p) return {};
+                }
+                return parts;
+            };
+            auto find_target_inc = [&](const string &best, const string &ver) -> string {
+                for (int i = 0; triples[i]; i++)
+                {
+                    string t_deb = "/usr/include/" + string(triples[i]) + "/c++/" + ver;
+                    if (access((t_deb + "/bits/c++config.h").c_str(), R_OK) == 0) return t_deb;
+                    string t_rpm = best + "/" + string(triples[i]);
+                    if (access((t_rpm + "/bits/c++config.h").c_str(), R_OK) == 0) return t_rpm;
+                }
+                return string();
+            };
             const string root = "/usr/include/c++";
             string chosen;
-            double chosen_v = -1;
-            if (DIR *d = opendir(root.c_str()))
+            string chosen_target;
+            std::vector<int> chosen_ver;
+            bool chosen_has_target = false;
+            DIR *dp = opendir(root.c_str());
+            if (!dp) return string();
+            while (struct dirent *ent = readdir(dp))
             {
-                while (struct dirent *e = readdir(d))
+                const char *n = ent->d_name;
+                auto ver = parse_version(n);
+                if (ver.empty()) continue;
+                string full = root + "/" + n;
+                if (access((full + "/cstdint").c_str(), R_OK) != 0) continue;
+                string target = find_target_inc(full, n);
+                bool has_target = !target.empty();
+                if (chosen.empty()
+                        || (has_target != chosen_has_target ? has_target : ver > chosen_ver))
                 {
-                    string name = e->d_name;
-                    if (name == "." || name == "..") continue;
-                    if (access((root + "/" + name + "/type_traits").c_str(), R_OK) != 0) continue;
-                    int major = 0, minor = 0;
-                    if (std::sscanf(name.c_str(), "%d.%d", &major, &minor) != 2)
-                        minor = 0;
-                    double v = major + minor / 1000.0;
-                    if (v > chosen_v) { chosen_v = v; chosen = name; }
+                    chosen = n;
+                    chosen_target = target;
+                    chosen_ver = std::move(ver);
+                    chosen_has_target = has_target;
                 }
-                closedir(d);
             }
+            closedir(dp);
             if (chosen.empty()) return string();
             string best = root + "/" + chosen;
-            string out = " -I" + best + " -I" + best + "/backward";
-            for (int i = 0; triples[i]; i++)
-            {
-                string t = "/usr/include/" + string(triples[i]) + "/c++/" + chosen;
-                if (access((t + "/bits/c++config.h").c_str(), R_OK) == 0)
-                    out += " -I" + t;
-            }
+            string out = " -I\"" + best + "\" -I\"" + best + "/backward\"";
+            if (!chosen_target.empty()) out += " -I\"" + chosen_target + "\"";
             return out;
         }
-
         string ccec_arch(const string &home, const string &devkit)
         {
             const char *soc = aclrtGetSocName();
@@ -1592,6 +1622,22 @@ namespace jittor
             return text.substr(pos, end == string::npos ? end : end - pos);
         }
 
+        string find_devkit(const string &home)
+        {
+#if defined(__aarch64__) || defined(_M_ARM64)
+            static const char *arch_dirs[] = {"/aarch64-linux", "/x86_64-linux", nullptr};
+#else
+            static const char *arch_dirs[] = {"/x86_64-linux", "/aarch64-linux", nullptr};
+#endif
+            for (int i = 0; arch_dirs[i]; i++)
+            {
+                string cand = home + arch_dirs[i];
+                if (dir_exists(cand + "/data/platform_config")) return cand;
+            }
+            if (dir_exists(home + "/data/platform_config")) return home;
+            return string();
+        }
+
         int vector_cores()
         {
             static const int cached = []() -> int {
@@ -1600,8 +1646,8 @@ namespace jittor
                 const char *soc = aclrtGetSocName();
                 if (!home.empty() && soc && *soc)
                 {
-                    string devkit = home + "/x86_64-linux";
-                    if (!dir_exists(devkit)) devkit = home + "/aarch64-linux";
+                    string devkit = find_devkit(home);
+                    if (devkit.empty()) return cores;
                     string text;
                     try { text = jit_compiler::read_all(devkit + "/data/platform_config/" + soc + ".ini"); }
                     catch (...) { text.clear(); }
@@ -1616,7 +1662,6 @@ namespace jittor
             }();
             return cached;
         }
-
         const Toolchain &toolchain()
         {
             static const Toolchain tc = []() -> Toolchain {
@@ -1628,14 +1673,14 @@ namespace jittor
                     LOGw << "AscendC fusion disabled: no ASCEND_TOOLKIT_HOME/ASCEND_HOME_PATH";
                     return out;
                 }
-                string devkit = home + "/x86_64-linux";
-                if (!dir_exists(devkit)) devkit = home + "/aarch64-linux";
-                if (!dir_exists(devkit))
+                string devkit = find_devkit(home);
+                if (devkit.empty())
                 {
                     LOGw << "AscendC fusion disabled: no <toolkit>/<arch>-linux devkit under" << home;
                     return out;
                 }
                 string ccec = home + "/bin/ccec";
+                if (access(ccec.c_str(), X_OK) != 0) ccec = devkit + "/bin/ccec";
                 if (access(ccec.c_str(), X_OK) != 0)
                 {
                     LOGw << "AscendC fusion disabled: no ccec at" << ccec;
@@ -1662,8 +1707,8 @@ namespace jittor
                     "/asc/include/basic_api/reg_compute", "/asc/include/simt_api",
                     "/asc/include/utils", "/tikcpp/tikcfw", "/tikcpp/tikcfw/interface",
                     "/tikcpp/tikcfw/impl", nullptr};
-                for (int i = 0; dirs[i]; i++) inc += " -I" + devkit + dirs[i];
-                inc += " -I" + home + "/include";
+                for (int i = 0; dirs[i]; i++) inc += " -I\"" + devkit + dirs[i] + "\"";
+                inc += " -I\"" + home + "/include\"";
 
                 string arch_define;
                 if (arch.compare(0, 8, "dav-c310") == 0) arch_define = " -D__DAV_C310__";
@@ -1673,7 +1718,7 @@ namespace jittor
                     + " --cce-aicore-arch=" + arch
                     + " --cce-auto-sync --cce-mask-opt -w -DTILING_KEY_VAR=0 -fPIC -shared"
                     + cxx + inc;
-                out.link = " -L" + home + "/lib64 -lascendcl -lruntime";
+                out.link = " -L\"" + home + "/lib64\" -lascendcl -lruntime";
                 out.ready = true;
                 LOGv << "AscendC fusion toolchain:" << ccec << "arch" << arch;
                 return out;
@@ -1688,10 +1733,10 @@ namespace jittor
                 out.probed = true;
                 string home = ascend_home();
                 if (home.empty()) return out;
-                string devkit = home + "/x86_64-linux";
-                if (!dir_exists(devkit)) devkit = home + "/aarch64-linux";
-                if (!dir_exists(devkit)) return out;
+                string devkit = find_devkit(home);
+                if (devkit.empty()) return out;
                 string bisheng = home + "/bin/bisheng";
+                if (access(bisheng.c_str(), X_OK) != 0) bisheng = devkit + "/bin/bisheng";
                 if (access(bisheng.c_str(), X_OK) != 0) return out;
                 string arch = ccec_arch(home, devkit);
                 if (arch.empty()) return out;
@@ -1711,12 +1756,12 @@ namespace jittor
                 const char *dirs[] = {
                     "/tikcpp/tikcfw", "/tikcpp/tikcfw/interface", "/tikcpp/tikcfw/impl",
                     "/asc", "/asc/include", nullptr};
-                for (int i = 0; dirs[i]; i++) inc += " -I" + devkit + dirs[i];
-                inc += " -I" + home + "/include";
+                for (int i = 0; dirs[i]; i++) inc += " -I\"" + devkit + dirs[i] + "\"";
+                inc += " -I\"" + home + "/include\"";
                 out.ccec = bisheng;
                 out.flags = " -xcce -O2 -std=c++17 --cce-aicore-arch=" + arch
                     + " -fPIC -shared -w" + cxx + inc;
-                out.link = " -L" + home + "/lib64 -lascendcl -lruntime";
+                out.link = " -L\"" + home + "/lib64\" -lascendcl -lruntime";
                 out.ready = true;
                 LOGv << "AscendC MIX toolchain:" << bisheng << "arch" << arch;
                 return out;
