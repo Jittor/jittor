@@ -476,6 +476,7 @@ bool can_fuse_lazy_unary_input(Var* x, int decomposed_ops) {
 namespace {
 std::atomic<CudaPackedBmmLaunchFn> g_cuda_packed_bmm_launcher{nullptr};
 std::atomic<CudaBmmDirectDispatchFn> g_cuda_bmm_direct_dispatch{nullptr};
+std::atomic<FastCat2NegADimQueryFn> g_fast_cat2_neg_a_dim_query{nullptr};
 } // namespace
 
 void register_cuda_packed_bmm_launcher(CudaPackedBmmLaunchFn fn) {
@@ -489,6 +490,14 @@ void register_cuda_bmm_direct_dispatch(CudaBmmDirectDispatchFn fn) {
 }
 CudaBmmDirectDispatchFn lookup_cuda_bmm_direct_dispatch() {
     return g_cuda_bmm_direct_dispatch.load(std::memory_order_acquire);
+}
+
+void register_fast_cat2_neg_a_dim_query(FastCat2NegADimQueryFn fn) {
+    g_fast_cat2_neg_a_dim_query.store(fn, std::memory_order_release);
+}
+bool is_fast_cat2_neg_a_dim(const Op* op, int dim) {
+    auto fn = g_fast_cat2_neg_a_dim_query.load(std::memory_order_acquire);
+    return fn && op && fn(op, dim);
 }
 
 bool py_can_fuse_lazy_unary_ext(PyObject* x, int op_code, int flags_arg) {

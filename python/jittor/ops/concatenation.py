@@ -304,9 +304,7 @@ def concat(arr, dim=0):
             out = native(arr, dim)
             if out is not NotImplemented:
                 if len(arr) == 2 and (dim == -1 or dim == len(first.shape) - 1):
-                    src = _detect_rotate_half_source(arr, len(first.shape) - 1)
-                    if src is not None:
-                        out._jt_rotate_half_src = src
+                    jt.core._try_tag_rotate_half(out, arr[0], arr[1], dim)
                 return out
     amp_reg = jt.flags.amp_reg
     keep_reduce = jt.amp_flags.keep_reduce
@@ -379,6 +377,11 @@ def _concat(jt, arr, dim):
                        for value in arr)
         result = kernel(inputs, dim)
         if result is not None:
+            if len(inputs) == 2 and dim == len(inputs[0].shape) - 1:
+                import sys as _sys
+                acl_mod = _sys.modules.get("jittor.backends.acl.kernels.tensor")
+                if acl_mod is not None and kernel is getattr(acl_mod, "_ORIG_CONCAT", None):
+                    jt.core._try_tag_rotate_half(result, inputs[0], inputs[1], dim)
             return result
     return _concat_after_kernel(arr, dim, dtype)
 
@@ -408,9 +411,7 @@ def _concat_after_kernel(arr, dim, dtype):
         fused = _concat_fused(arr, dim, dtype)
         if fused is not None:
             if len(arr) == 2 and dim == len(arr[0].shape) - 1:
-                src = _detect_rotate_half_source(arr, dim)
-                if src is not None:
-                    fused._jt_rotate_half_src = src
+                _jt().core._try_tag_rotate_half(fused, arr[0], arr[1], dim)
             return fused
     if (len(arr) >= 3
             and not select_kernel._is_registered("tensor.setitem")):
@@ -436,9 +437,7 @@ def _concat_after_kernel(arr, dim, dtype):
                     return fast
     out = _concat_bounded(arr, dim, dtype)
     if len(arr) == 2 and dim == len(arr[0].shape) - 1:
-        src = _detect_rotate_half_source(arr, dim)
-        if src is not None:
-            out._jt_rotate_half_src = src
+        _jt().core._try_tag_rotate_half(out, arr[0], arr[1], dim)
     return out
 
 

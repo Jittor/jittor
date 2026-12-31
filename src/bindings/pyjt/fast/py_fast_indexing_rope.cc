@@ -1038,28 +1038,26 @@ VarPtr collapse_eager_broadcast_factor(Var* factor) {
 } // namespace
 
 namespace compat_fast_detail {
-VarPtr matching_rotate_half_source_owned(Var* negative, Var* positive, int64 dim) {
+VarPtr matching_rotate_half_slices_owned(Var* upper_raw, Var* lower_raw, int64 dim,
+                                         Var* neg_outer, Op* neg_op) {
     constexpr int rank = 4;
-    if (!negative || !positive || dim != rank - 1
-            || negative->shape.size() != rank || positive->shape.size() != rank
-            || negative->shape != positive->shape)
+    if (!upper_raw || !lower_raw || dim != rank - 1
+            || upper_raw->shape.size() != rank || lower_raw->shape.size() != rank
+            || upper_raw->shape != lower_raw->shape)
         return nullptr;
-    const auto half = negative->shape[dim];
-    if (half <= 0 || positive->shape[dim] != half) return nullptr;
-    Var* neg_var = without_clones(negative);
-    Op* negation = pending_producer(neg_var);
-    if (!negation || !negation->is_op(op_ids::unary()) || negation->ns != ns_negative
-            || negation->inputs().size() != 1 || negation->input(0)->shape != negative->shape)
-        return nullptr;
-    Var* upper = without_clones(negation->input(0));
-    Var* lower = without_clones(positive);
+    const auto half = upper_raw->shape[dim];
+    if (half <= 0 || lower_raw->shape[dim] != half) return nullptr;
+    Var* upper = without_clones(upper_raw);
+    Var* lower = without_clones(lower_raw);
     Op* upper_slice = pending_producer(upper);
     Op* lower_slice = pending_producer(lower);
     auto grad_chain_broken = [&](Var* src) -> bool {
         if (runtime_flag_no_grad() || src->is_stop_grad())
             return false;
-        return negative->is_stop_grad() || positive->is_stop_grad()
-            || negation->is_stop_grad() || upper->is_stop_grad() || lower->is_stop_grad()
+        return (neg_outer && neg_outer->is_stop_grad())
+            || upper_raw->is_stop_grad() || lower_raw->is_stop_grad()
+            || (neg_op && neg_op->is_stop_grad())
+            || upper->is_stop_grad() || lower->is_stop_grad()
             || (upper_slice && upper_slice->is_stop_grad())
             || (lower_slice && lower_slice->is_stop_grad());
     };
@@ -1097,8 +1095,8 @@ VarPtr matching_rotate_half_source_owned(Var* negative, Var* positive, int64 dim
                     bool match = true;
                     for (int axis = 0; axis < rank; ++axis) {
                         if (axis != dim
-                                && (cand->shape[axis] != negative->shape[axis]
-                                    || cand->shape[axis] != positive->shape[axis])) {
+                                && (cand->shape[axis] != upper_raw->shape[axis]
+                                    || cand->shape[axis] != lower_raw->shape[axis])) {
                             match = false;
                             break;
                         }
@@ -1126,7 +1124,7 @@ VarPtr matching_rotate_half_source_owned(Var* negative, Var* positive, int64 dim
         if (grad_chain_broken(source))
             return nullptr;
         for (int axis = 0; axis < rank; ++axis) {
-            if (axis != dim && source->shape[axis] != negative->shape[axis]) return nullptr;
+            if (axis != dim && source->shape[axis] != upper_raw->shape[axis]) return nullptr;
             const auto stride = source->storage_stride(axis);
             if (lower->storage_stride(axis) != stride || upper->storage_stride(axis) != stride)
                 return nullptr;
@@ -1163,7 +1161,7 @@ VarPtr matching_rotate_half_source_owned(Var* negative, Var* positive, int64 dim
                 && (lower_code->input(0)->is_stop_grad() || upper_code->input(0)->is_stop_grad()))
             return nullptr;
         for (int axis = 0; axis < rank - 1; ++axis) {
-            if (source->shape[axis] != negative->shape[axis]) return nullptr;
+            if (source->shape[axis] != upper_raw->shape[axis]) return nullptr;
         }
         auto check_acl_slice = [&](const DataMap& d, int64 last_begin, int64 last_end) -> bool {
             auto eq = [&](const char* k, double expected) -> bool {
@@ -1224,6 +1222,20 @@ VarPtr matching_rotate_half_source_owned(Var* negative, Var* positive, int64 dim
             return source;
     }
     return nullptr;
+}
+
+VarPtr matching_rotate_half_source_owned(Var* negative, Var* positive, int64 dim) {
+    constexpr int rank = 4;
+    if (!negative || !positive || dim != rank - 1
+            || negative->shape.size() != rank || positive->shape.size() != rank
+            || negative->shape != positive->shape)
+        return nullptr;
+    Var* neg_var = without_clones(negative);
+    Op* negation = pending_producer(neg_var);
+    if (!negation || !negation->is_op(op_ids::unary()) || negation->ns != ns_negative
+            || negation->inputs().size() != 1 || negation->input(0)->shape != negative->shape)
+        return nullptr;
+    return matching_rotate_half_slices_owned(negation->input(0), positive, dim, negative, negation);
 }
 } // namespace compat_fast_detail
 

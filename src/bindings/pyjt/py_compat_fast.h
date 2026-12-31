@@ -137,6 +137,19 @@ PyObject* rotate_half_source(PyObject* negative, PyObject* positive, int64 dim);
 // @pyjt(_neox_rope_cosine)
 PyObject* neox_rope_cosine(PyObject* product, PyObject* source);
 
+// Unified C++ NeoX RoPE provenance validate-and-tag bindings shared across
+// CUDA, ROCm, ACL, and Python compatibility/native paths.
+// @pyjt(_try_tag_rotate_half)
+PyObject* try_tag_rotate_half_py(PyObject* result, PyObject* negative, PyObject* positive, int64 dim);
+
+// @pyjt(_try_tag_rope_sin_mul)
+PyObject* try_tag_rope_sin_mul_py(PyObject* left, PyObject* right, PyObject* result,
+                                  PyObject* concat_ok_cb=nullptr);
+
+// @pyjt(_try_neox_rope_operands)
+PyObject* try_neox_rope_operands_py(PyObject* cos_term, PyObject* sin_term,
+                                    PyObject* concat_ok_cb=nullptr);
+
 // Validate a fused NeoX rotation from live graph metadata. With a source
 // function, build the CodeOp in the same graph entry. A support query omits
 // that function and never creates new graph nodes.
