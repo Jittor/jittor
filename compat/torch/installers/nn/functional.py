@@ -109,9 +109,109 @@ def _embedding_compat(input, weight, padding_idx=None, max_norm=None,
         )
         if handled:
             return res
+    if sparse and not jt.flags.no_grad and isinstance(weight, jt.Var) and weight.requires_grad and weight.ndim == 2:
+        return _run_sparse_grad_embedding(
+            weight, input, padding_idx,
+            lambda w_proxy: nn.embedding(
+                input, w_proxy, padding_idx=padding_idx, max_norm=None,
+                norm_type=norm_type, scale_grad_by_freq=scale_grad_by_freq,
+                sparse=True,
+            ),
+            max_norm=max_norm, norm_type=norm_type,
+        )
     return nn.embedding(input, weight, padding_idx=padding_idx, max_norm=max_norm,
                         norm_type=norm_type, scale_grad_by_freq=scale_grad_by_freq,
                         sparse=sparse)
+
+
+def _run_sparse_grad_embedding(weight, input, padding_idx, forward_fn, *, max_norm=None, norm_type=2.0):
+    import numpy as _np
+    from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+    from jittor._core.hooks import grad_hooker
+    from jittor._core.var import device_scope_like
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+    from ..numerical.sparse import _SparseCOO
+
+    inp_var = input if isinstance(input, jt.Var) else jt.array(input)
+    num_emb = int(weight.shape[0])
+    emb_dim = int(weight.shape[1])
+    pad_i = None
+    if padding_idx is not None:
+        pad_i = int(padding_idx)
+        if pad_i < 0:
+            pad_i += num_emb
+    if max_norm is not None and int(inp_var.numel()) > 0 and emb_dim > 0:
+        from jittor.nn.functional.embedding import _renorm_rows
+        with jt.no_grad():
+            _renorm_rows(weight, inp_var.reshape((-1,)), max_norm, norm_type)
+    saved_inp = inp_var.detach()
+
+    def _capture_sparse_grad(grad_inputs):
+        g_w = grad_inputs[0]
+        if g_w is None:
+            return None
+        owner = compatibility_owner(jt)
+        dev = weight.device
+        w_dt = _jittor_dtype_name(weight.dtype)
+        with jt.no_grad(), device_scope_like(weight, prefer_reference=True), tensor_frontend(owner.Var, device=dev):
+            if int(saved_inp.numel()) == 0:
+                uniq_np = _np.empty((0,), dtype=_np.int64)
+            else:
+                idx_np = _np.asarray(saved_inp.numpy(), dtype=_np.int64).reshape(-1)
+                valid = (idx_np >= 0) & (idx_np < num_emb)
+                if pad_i is not None:
+                    valid &= (idx_np != pad_i)
+                uniq_np = _np.unique(idx_np[valid])
+            nnz = int(uniq_np.shape[0])
+            if nnz == 0:
+                coo_idx = jt.empty((1, 0), dtype="int64")
+                coo_vals = jt.empty((0, emb_dim), dtype=w_dt)
+            else:
+                uniq_v = jt.array(uniq_np).int64()
+                coo_idx = uniq_v.reshape((1, nnz))
+                coo_vals = g_w.detach().cast(w_dt)[uniq_v]
+            sp_grad = _SparseCOO(
+                None,
+                coalesced=False,
+                raw_indices=coo_idx,
+                raw_values=coo_vals,
+                raw_size=(num_emb, emb_dim),
+            )
+            weight.__dict__.setdefault("_torch_pending_sparse_grads", []).append(sp_grad)
+        return None
+
+    (w_proxy,) = grad_hooker((weight,), _capture_sparse_grad)
+    return forward_fn(w_proxy)
+
+
+def _embedding_bag_compat(
+    input, weight, offsets=None, max_norm=None, norm_type=2.0,
+    scale_grad_by_freq=False, mode="mean", sparse=False,
+    per_sample_weights=None, include_last_offset=False, padding_idx=None,
+):
+    if (sparse and mode != "max" and not jt.flags.no_grad
+            and isinstance(weight, jt.Var) and weight.requires_grad and weight.ndim == 2):
+        return _run_sparse_grad_embedding(
+            weight, input, padding_idx,
+            lambda w_proxy: nn.embedding_bag(
+                input, w_proxy, offsets=offsets, mode=mode,
+                per_sample_weights=per_sample_weights,
+                include_last_offset=include_last_offset,
+                padding_idx=padding_idx, max_norm=None,
+                norm_type=norm_type, scale_grad_by_freq=scale_grad_by_freq,
+                sparse=True,
+            ),
+            max_norm=max_norm, norm_type=norm_type,
+        )
+    return nn.embedding_bag(
+        input, weight, offsets=offsets, mode=mode,
+        per_sample_weights=per_sample_weights,
+        include_last_offset=include_last_offset,
+        padding_idx=padding_idx, max_norm=max_norm,
+        norm_type=norm_type, scale_grad_by_freq=scale_grad_by_freq,
+        sparse=sparse,
+    )
 
 
 def _pixel_shuffle(input, upscale_factor):
@@ -1993,6 +2093,7 @@ def _install_functional(ctx):
                 return _orig_ln(input, normalized_shape, weight, bias, eps, elementwise_affine)
             F.layer_norm = _torch_layer_norm
     if hasattr(nn, "embedding"): F.embedding = _embedding_compat
+    if hasattr(nn, "embedding_bag"): F.embedding_bag = _embedding_bag_compat
     if getattr(jt.compiler, "has_rocm", False):
         from .pooling import install as install_pooling
         install_pooling(nn, F)
@@ -2016,7 +2117,7 @@ def _install_functional(ctx):
     })
 
     register_api_bindings(F, 'torch.nn.functional',
-        ('adaptive_avg_pool1d', 'adaptive_avg_pool3d', 'avg_pool1d', 'celu', 'celu_', 'cross_entropy', 'ctc_loss', 'dropout1d', 'elu_', 'embedding', 'gelu', 'gumbel_softmax', 'hardtanh', 'hardtanh_', 'interpolate', 'layer_norm', 'leaky_relu_', 'linear', 'log_softmax', 'logsigmoid', 'max_pool1d', 'max_pool2d', 'max_pool3d', 'max_unpool2d', 'max_unpool3d', 'pixel_shuffle', 'pixel_unshuffle', 'poisson_nll_loss', 'relu', 'rms_norm', 'rrelu_', 'selu', 'selu_', 'softmax', 'softmin', 'tanhshrink', 'threshold', 'triplet_margin_loss') + tuple(()),
+        ('adaptive_avg_pool1d', 'adaptive_avg_pool3d', 'avg_pool1d', 'celu', 'celu_', 'cross_entropy', 'ctc_loss', 'dropout1d', 'elu_', 'embedding', 'embedding_bag', 'gelu', 'gumbel_softmax', 'hardtanh', 'hardtanh_', 'interpolate', 'layer_norm', 'leaky_relu_', 'linear', 'log_softmax', 'logsigmoid', 'max_pool1d', 'max_pool2d', 'max_pool3d', 'max_unpool2d', 'max_unpool3d', 'pixel_shuffle', 'pixel_unshuffle', 'poisson_nll_loss', 'relu', 'rms_norm', 'rrelu_', 'selu', 'selu_', 'softmax', 'softmin', 'tanhshrink', 'threshold', 'triplet_margin_loss') + tuple(()),
         Fidelity.APPROXIMATE, 'Native neural-network mathematics with Torch argument adaptation; dtype, backend, and optional parameter restrictions apply')
     register_api_bindings(F, "torch.nn.functional",
         ("binary_cross_entropy", "cosine_embedding_loss", "gaussian_nll_loss",

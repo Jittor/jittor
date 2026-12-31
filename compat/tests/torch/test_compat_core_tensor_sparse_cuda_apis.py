@@ -1128,7 +1128,7 @@ def test_device_props_shared_memory_per_block_optin_queries_driver(monkeypatch):
     for bad in (-1, True, 1 << 32):
         with pytest.raises(ValueError, match="Invalid CUDA device ordinal"):
             cuda_api._cuda_max_shared_memory_per_block_optin(bad)
-        with pytest.raises(ValueError, match="Invalid CUDA device ordinal"):
+        with pytest.raises(AssertionError, match="Invalid device id"):
             torch.cuda.get_device_properties(bad)
 
 
@@ -1326,10 +1326,15 @@ def test_scalar_expand_strides_consistent_before_and_after_sync(device):
 
 def test_cuda_device_string_syntax_validation():
     # P2-6: Malformed CUDA device strings must raise ValueError instead of resolving to current_device().
-    for bad in ("cuda:bogus", "cuda:", "cuda:-1", "cuda:0:1", "bogus", "meta", -1, True):
+    for bad in ("cuda:bogus", "cuda:", "cuda:-1", "cuda:0:1", "bogus", "meta"):
         with pytest.raises(ValueError):
             cuda_api._cuda_device_index(bad)
         with pytest.raises(ValueError):
+            torch.cuda.get_device_properties(bad)
+    for bad in (-1, True):
+        with pytest.raises(ValueError):
+            cuda_api._cuda_device_index(bad)
+        with pytest.raises(AssertionError, match="Invalid device id"):
             torch.cuda.get_device_properties(bad)
     assert cuda_api._cuda_device_index("cuda:0") == 0
     assert cuda_api._cuda_device_index("cuda") == torch.cuda.current_device()

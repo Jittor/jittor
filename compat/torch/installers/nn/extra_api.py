@@ -1840,6 +1840,25 @@ def linear_init(self, in_features, out_features, bias=True,
         self.reset_parameters()
 
 
+def embedding_execute(self, x):
+    dispatch = getattr(self.weight, "_jt_op_dispatch", None) or getattr(x, "_jt_op_dispatch", None)
+    if dispatch is not None:
+        return dispatch(
+            "embedding", self.weight, x, self.padding_idx, self.max_norm,
+            self.norm_type, self.scale_grad_by_freq, self.sparse,
+        )
+    if getattr(self, "sparse", False):
+        target = get_install_context(jt).target_namespace
+        return target.nn.functional.embedding(
+            x, self.weight, self.padding_idx, self.max_norm,
+            self.norm_type, self.scale_grad_by_freq, self.sparse,
+        )
+    return jt.nn.embedding(
+        x, self.weight, self.padding_idx, self.max_norm,
+        self.norm_type, self.scale_grad_by_freq, self.sparse,
+    )
+
+
 def embedding_from_pretrained(cls, embeddings, freeze=True, padding_idx=None,
                              max_norm=None, norm_type=2.0,
                              scale_grad_by_freq=False, sparse=False):

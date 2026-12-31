@@ -1712,8 +1712,14 @@ def install(ctx):
         SparseFloatTensor,
         SparseHalfTensor,
         check_sparse_tensor_invariants,
+        sparse_addmm,
+        sparse_sampled_addmm,
+        sparse_softmax,
     )
     sparse_namespace.mm = sparse_mm
+    sparse_namespace.addmm = sparse_addmm
+    sparse_namespace.sampled_addmm = sparse_sampled_addmm
+    sparse_namespace.softmax = sparse_softmax
     sparse_namespace.HalfTensor = SparseHalfTensor
     sparse_namespace.FloatTensor = SparseFloatTensor
     sparse_namespace.DoubleTensor = SparseDoubleTensor
@@ -1774,8 +1780,8 @@ def install(ctx):
         "Shares the numerical module's implementation; existing dtype, layout and fallback limitations remain")
     register_api_bindings(sparse_namespace, "torch.sparse", ("sum",),
         Fidelity.APPROXIMATE, "Existing dense-backed sparse reduction fallback")
-    register_api_bindings(sparse_namespace, "torch.sparse", ("mm",),
-        Fidelity.APPROXIMATE, "Native multiplication of scalar COO and dense 2-D matrices")
+    register_api_bindings(sparse_namespace, "torch.sparse", ("mm", "addmm", "sampled_addmm", "softmax"),
+        Fidelity.APPROXIMATE, "Sparse COO/CSR matrix multiplication, sampled addmm, and sparse softmax")
     register_api_bindings(sparse_namespace, "torch.sparse", ("check_sparse_tensor_invariants",),
         Fidelity.APPROXIMATE, "Process-global sparse COO/CSR invariant toggle and bounds validation")
 
