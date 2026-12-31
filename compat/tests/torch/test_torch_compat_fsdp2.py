@@ -1032,13 +1032,13 @@ class TestFSDP2Compat(unittest.TestCase):
 
         self.assertTrue(issubclass(AbstractFSDPModule, FSDPModule))
 
-    def test_module_to_empty_preserves_materialized_parameters(self):
+    def test_module_to_empty_reallocates_materialized_parameters(self):
         module = torch.nn.Linear(3, 2)
-        before = [parameter.numpy().copy() for parameter in module.parameters()]
+        before = [parameter.data_ptr() for parameter in module.parameters()]
         returned = module.to_empty(device="cpu")
         self.assertIs(returned, module)
-        for parameter, expected in zip(module.parameters(), before):
-            np.testing.assert_array_equal(parameter.numpy(), expected)
+        for parameter, address in zip(module.parameters(), before):
+            self.assertNotEqual(parameter.data_ptr(), address)
 
     def test_private_clip_grad_helpers(self):
         from torch.nn.utils.clip_grad import (

@@ -733,6 +733,11 @@ def _allclose_impl(a, b, rtol=1e-5, atol=1e-8, equal_nan=False, **kwargs):
     from . import (
         _isclose_impl,
     )
+    if getattr(a, "_is_meta", False) or getattr(b, "_is_meta", False):
+        from ...wrapper_subclass import dispatch_torch_dispatch
+        handled, result = dispatch_torch_dispatch("allclose", (a, b, rtol, atol, equal_nan))
+        if handled:
+            return result
     return bool(_isclose_impl(
         a, b, rtol=rtol, atol=atol, equal_nan=equal_nan, **kwargs
     ).all().item())

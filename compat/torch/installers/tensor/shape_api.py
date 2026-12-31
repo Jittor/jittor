@@ -627,6 +627,12 @@ def _plain_reduce(name, self, *a, **k):
     orig = get_install_context(jt).state["tensor_shape_api"]["reductions"][name]
     a, k = _norm_reduce_kw(a, k)
     if name == "mean":
+        # Native mean constructs a divisor and broadcasts it. Keep that
+        # helper storage-free even when CUDA is the ambient backend.
+        if self._is_meta:
+            from jittor._core.var import device_scope_like
+            with device_scope_like(self, prefer_reference=True):
+                return orig(self, *a, **k)
         # Preserve the dtype selected by mean (including explicit dtype/out).
         # Narrowing the divisor also rounds every incoming gradient.
         return _autocast_fp32_call(orig, self, *a, eligible=False, **k)

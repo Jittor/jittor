@@ -3,6 +3,7 @@
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 import jittor as jt
+from jittor._core.var import device_scope_like
 
 
 def _append_mask_column(mask):
@@ -10,7 +11,8 @@ def _append_mask_column(mask):
         return None
     shape = list(mask.shape)
     shape[-1] = 1
-    return jt.concat([mask, jt.zeros(shape, dtype=mask.dtype)], dim=-1)
+    with device_scope_like(mask):
+        return jt.concat([mask, jt.zeros(shape, dtype=mask.dtype)], dim=-1)
 
 
 _C10_DTYPE_NAMES = {
@@ -180,7 +182,7 @@ def multi_head_attention_forward(
                     causal_hint = False
                     if attn_mask is not None:
                         if _jittor_dtype_name(attn_mask.dtype) == "bool":
-                            zero = jt.zeros(attn_mask.shape, dtype=q.dtype)
+                            zero = jt.zeros_like(attn_mask, dtype=q.dtype)
                             attention_bias = jt.ternary(attn_mask, zero + float("-inf"), zero)
                         else:
                             attention_bias = attn_mask
@@ -192,7 +194,7 @@ def multi_head_attention_forward(
                             )
                     if key_padding_mask is not None:
                         if _jittor_dtype_name(key_padding_mask.dtype) == "bool":
-                            zero = jt.zeros(key_padding_mask.shape, dtype=q.dtype)
+                            zero = jt.zeros_like(key_padding_mask, dtype=q.dtype)
                             padding_bias = jt.ternary(key_padding_mask, zero + float("-inf"), zero)
                         else:
                             padding_bias = key_padding_mask
@@ -262,7 +264,8 @@ def multi_head_attention_forward(
         raise AssertionError("static key and value source lengths must match")
 
     if add_zero_attn:
-        zeros = jt.zeros((batch_size * num_heads, 1, head_dim), dtype=k.dtype)
+        with device_scope_like(k):
+            zeros = jt.zeros((batch_size * num_heads, 1, head_dim), dtype=k.dtype)
         k = jt.concat([k, zeros], dim=1)
         v = jt.concat([v, zeros.cast(v.dtype)], dim=1)
         attn_mask = _append_mask_column(attn_mask)
@@ -290,7 +293,7 @@ def multi_head_attention_forward(
             causal_hint = False
             if attn_mask is not None:
                 if _jittor_dtype_name(attn_mask.dtype) == "bool":
-                    zero = jt.zeros(attn_mask.shape, dtype=q.dtype)
+                    zero = jt.zeros_like(attn_mask, dtype=q.dtype)
                     attention_bias = jt.ternary(
                         attn_mask,
                         zero + float("-inf"),
@@ -309,7 +312,7 @@ def multi_head_attention_forward(
                     )
             if key_padding_mask is not None:
                 if _jittor_dtype_name(key_padding_mask.dtype) == "bool":
-                    zero = jt.zeros(key_padding_mask.shape, dtype=q.dtype)
+                    zero = jt.zeros_like(key_padding_mask, dtype=q.dtype)
                     padding_bias = jt.ternary(
                         key_padding_mask,
                         zero + float("-inf"),
@@ -338,7 +341,7 @@ def multi_head_attention_forward(
     merged_mask = None
     if attn_mask is not None:
         if _jittor_dtype_name(attn_mask.dtype) == "bool":
-            zero = jt.zeros(attn_mask.shape, dtype=q.dtype)
+            zero = jt.zeros_like(attn_mask, dtype=q.dtype)
             merged_mask = jt.ternary(attn_mask, zero + float("-inf"), zero)
         else:
             merged_mask = attn_mask
@@ -346,7 +349,7 @@ def multi_head_attention_forward(
             merged_mask = merged_mask.unsqueeze(0)
     if key_padding_mask is not None:
         if _jittor_dtype_name(key_padding_mask.dtype) == "bool":
-            zero = jt.zeros(key_padding_mask.shape, dtype=q.dtype)
+            zero = jt.zeros_like(key_padding_mask, dtype=q.dtype)
             kpm_bias = jt.ternary(key_padding_mask, zero + float("-inf"), zero)
         else:
             kpm_bias = key_padding_mask

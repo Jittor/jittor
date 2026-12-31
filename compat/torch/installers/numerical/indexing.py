@@ -96,6 +96,11 @@ def _masked_select_impl(input, mask, out=None):
         raise RuntimeError(
             f"masked_select: expected BoolTensor for mask (got {getattr(mask, 'dtype', type(mask).__name__)})"
         )
+    if mask._is_meta:
+        from ...wrapper_subclass import dispatch_torch_dispatch
+        handled, result = dispatch_torch_dispatch("masked_select", (input, mask))
+        if handled:
+            return result
     if isinstance(input, jt.Var) and _device_key(input) != _device_key(mask):
         raise RuntimeError(
             f"Expected all tensors to be on the same device, but found at least two devices, {input.device} and {mask.device}!"
@@ -180,6 +185,11 @@ def equal(a, b):
         raise TypeError(f"equal(): argument 'other' (position 2) must be Tensor, not {tb}")
     if isinstance(a, _NestedTensorBase) or isinstance(b, _NestedTensorBase):
         return bool(a.equal(b)) if isinstance(a, _NestedTensorBase) else False
+    if a._is_meta or b._is_meta:
+        from ...wrapper_subclass import dispatch_torch_dispatch
+        handled, result = dispatch_torch_dispatch("equal", (a, b))
+        if handled:
+            return result
     if a.device != b.device:
         raise RuntimeError(
             f"Expected all tensors to be on the same device, but got other is on {b.device}, "
