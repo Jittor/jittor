@@ -29,6 +29,7 @@ from ..quantization import (
     bind_quantization_protocols,
     qscheme,
 )
+from .._compile_replay import CompiledStep, compiled_call, compiling, disabled_scope, python_state
 from ..context import get_install_context
 from ..context import TransformGetItemToIndex as _TransformGetItemToIndex
 from ..fx import (
@@ -68,13 +69,41 @@ def _release_training_steps(module):
 _COMPILE_REPLAY_MODES = ("reduce-overhead", "max-autotune")
 
 
+_COMPILE_MODES = ("default", "lite", "reduce-overhead", "max-autotune-no-cudagraphs",
+                  "max-autotune")
+# The shim has no Inductor config registry. Accept the switches for the
+# supported presets and the tuning options exposed by its config facade.
+_COMPILE_OPTIONS = {
+    "triton.cudagraphs": bool, "max_autotune": bool, "coordinate_descent_tuning": bool,
+    "max_autotune_gemm_search_space": str, "shape_padding": bool, "epilogue_fusion": bool,
+    "trace.enabled": bool, "trace.graph_diagram": bool,
+}
+
+
 def _wants_replay(mode, options):
-    if mode in _COMPILE_REPLAY_MODES:
-        return True
-    return bool(options and options.get("triton.cudagraphs"))
+    if mode is not None:
+        if options is not None:
+            raise RuntimeError("Either mode or options can be specified, but both can't be "
+                               "specified at the same time.")
+        if mode not in _COMPILE_MODES:
+            raise RuntimeError(f"Unrecognized mode={mode}, should be one of: "
+                               + ", ".join(_COMPILE_MODES))
+        return mode in _COMPILE_REPLAY_MODES
+    if not options:
+        return False
+    for key, value in options.items():
+        expected = _COMPILE_OPTIONS.get(key.replace("-", "_"))
+        if expected is None:
+            raise RuntimeError(f"Unexpected optimization option {key}, known options are "
+                               f"{list(_COMPILE_OPTIONS)}")
+        if not isinstance(value, expected):
+            raise RuntimeError(f"Unexpected type of attr {key}, got {type(value).__name__} "
+                               f"should be {expected.__name__}")
+    return options.get("triton.cudagraphs", False)
 
 
-def compile(model=None, *args, **kwargs):
+def compile(model=None, *, fullgraph=False, dynamic=None, backend="inductor",
+            mode=None, options=None, disable=False):
     """`torch.compile`: graph replay for the CUDA-graph modes, else identity.
 
     ``mode="reduce-overhead"`` (or ``"max-autotune"``, or
@@ -90,31 +119,43 @@ def compile(model=None, *args, **kwargs):
     the call, with no differentiable caller inputs. Any other mode runs as written.
     """
     from ...stub_policy import unimplemented
-    if (model is None and kwargs.get("fullgraph")
-            and kwargs.get("backend") in _COMPILE_DEFAULT_BACKENDS):
-        # Decorating a function need not execute it. Keep an unused kernel
-        # importable, but enforce the single-graph contract before it can run.
-        from functools import wraps
-        from types import FunctionType
+    if model is None:
+        decorate = _functools.partial(compile, fullgraph=fullgraph, dynamic=dynamic,
+                                      backend=backend, mode=mode, options=options, disable=disable)
+        if not fullgraph or disable or backend not in _COMPILE_DEFAULT_BACKENDS:
+            return decorate
 
-        def decorate(fn):
-            if not isinstance(fn, FunctionType):
-                return compile(fn, *args, **kwargs)
+        # Permit importing unused decorated kernels. Enforce fullgraph when called.
+        def deferred(fn):
+            if not isinstance(fn, _types2.FunctionType):
+                return decorate(fn)
 
-            @wraps(fn)
-            def checked(*call_args, **call_kwargs):
-                return compile(fn, *args, **kwargs)(*call_args, **call_kwargs)
+            @_functools.wraps(fn)
+            def checked(*args, **kwargs):
+                return decorate(fn)(*args, **kwargs)
 
             return checked
 
-        return decorate
-    if kwargs.get("fullgraph"):
+        return deferred
+    if not callable(model):
+        raise AssertionError(f"A callable function is expected, but {type(model)} is provided.")
+    if dynamic is not None and not isinstance(dynamic, bool):
+        raise AssertionError
+    replay = _wants_replay(mode, options)
+    if disable:
+        # Returning the original object also has to opt it out of Jittor's
+        # automatic inference replay, which would otherwise skip Python.
+        owner = model if isinstance(model, jt.Module) else getattr(model, "__self__", None)
+        if isinstance(owner, jt.Module):
+            from jittor._runtime.graph_replay import release_auto_replay
+            release_auto_replay(owner)
+        return model
+    if fullgraph:
         unimplemented(
             "torch.compile(fullgraph=True)",
             "accept an unchecked single-graph assertion",
             "Drop fullgraph=True because Jittor runs each op through its own JIT.",
         )
-    backend = kwargs.get("backend")
     if backend not in _COMPILE_DEFAULT_BACKENDS:
         name = getattr(backend, "__name__", None) or repr(backend)
         unimplemented(
@@ -122,9 +163,7 @@ def compile(model=None, *args, **kwargs):
             "silently discard a custom compiler backend",
             "Jittor has no pluggable torch.compile backend.",
         )
-    if model is None:
-        return lambda value: compile(value, *args, **kwargs)
-    if not _wants_replay(kwargs.get("mode"), kwargs.get("options")):
+    if not replay:
         return model
     from jittor._runtime.graph_replay import release_auto_replay
     if isinstance(model, jt.nn.Module):
@@ -134,7 +173,7 @@ def compile(model=None, *args, **kwargs):
         cls = _compiler_context().state.get("nn_class_adapter", _identity)(OptimizedModule)
         return cls(model)
     from jittor._runtime.step_capture import StepCapture
-    if isinstance(model, StepCapture) or not callable(model):
+    if isinstance(model, StepCapture):
         return model
     owner = getattr(model, "__self__", None)
     if isinstance(owner, jt.nn.Module):
@@ -142,7 +181,7 @@ def compile(model=None, *args, **kwargs):
         release_auto_replay(owner)
     # A function -- typically a whole training step, forward, backward and
     # optimizer update -- is captured and replayed as one graph.
-    step = StepCapture(model, _guard_external_backward=True, _module_regions=True)
+    step = CompiledStep(model, _guard_external_backward=True, _module_regions=True)
     _compiled_steps.add(step)
     return step
 
@@ -334,7 +373,7 @@ class OptimizedModule(jt.nn.Module):
         from jittor._runtime.graph_replay import GraphReplay, _AutoState
         # Written through __dict__: Module.__setattr__ classifies assignments
         # into parameters and buffers, and neither of these is one.
-        self.__dict__["_replay"] = GraphReplay(mod)
+        self.__dict__["_replay"] = GraphReplay(mod, _python_state=python_state)
         from jittor._runtime.step_capture import StepCapture
         # Training without autograd still mutates buffers such as BatchNorm
         # moments. Replay the complete state transition, as a step function.
@@ -348,9 +387,10 @@ class OptimizedModule(jt.nn.Module):
     def execute(self, *args, **kwargs):
         if jt.flags.no_grad:
             if self._orig_mod.training:
-                return self.__dict__["_training_replay"](*args, **kwargs)
+                replay = self.__dict__["_training_replay"]
+                return compiled_call(self._orig_mod, replay, args, kwargs)
             replay = self.__dict__["_replay"]
-            result = replay(*args, **kwargs)
+            result = compiled_call(self._orig_mod, replay, args, kwargs)
             refused = getattr(replay, "refused", None)
             if refused and not self.__dict__.get("_promoted_eval_step"):
                 inplace_refused = "in-place storage update" in refused
@@ -366,7 +406,7 @@ class OptimizedModule(jt.nn.Module):
                             self._orig_mod, exact_random=inplace_refused,
                             _guard_external_backward=True, _module_regions=True)
             return result
-        return self._orig_mod(*args, **kwargs)
+        return compiled_call(self._orig_mod, None, args, kwargs)
 
     def forward(self, *args, **kwargs):
         return self.execute(*args, **kwargs)
@@ -719,17 +759,26 @@ def _api_cid(f=None, *a, **k):
     return f if f is not None and callable(f) else _identity
 
 
-from jittor._runtime.step_capture import tracing as _step_capture_tracing
-
-
 def _api_compiler_is_compiling():
-    # True while `torch.compile` -- a graph replay or a step capture -- traces
-    # the call, which is what libraries ask this to find out.
-    return _step_capture_tracing()
+    return compiling()
+
+
+def _api_compiler_wrap_numpy(fn):
+    import numpy as np
+    from .utilities import _tree_map_only
+    from .tensor import as_tensor
+
+    @_functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        with disabled_scope("NumPy executes on the host"):
+            inputs, keywords = _tree_map_only(jt.Var, lambda x: x.numpy(), (args, kwargs))
+            return _tree_map_only(np.ndarray, as_tensor, fn(*inputs, **keywords))
+
+    return wrapped
 
 
 def _api_compiler_is_dynamo_compiling():
-    return _api_compiler_is_compiling()
+    return compiling()
 
 
 def _api_compiler_is_exporting():
@@ -833,16 +882,35 @@ def _api_fx_dict_flatten_spec(d, spec):
     return [d[key] for key in spec.context]
 
 
-def _api_dynamo_disable(f=None, *args, **k):
-    return f if callable(f) else _identity
+def _api_dynamo_disable(fn=None, recursive=True, *, reason=None):
+    if fn is None:
+        return _functools.partial(_api_dynamo_disable, recursive=recursive, reason=reason)
+    if not callable(fn):
+        raise AssertionError
+
+    @_functools.wraps(fn)
+    def disabled(*args, **kwargs):
+        with disabled_scope(reason or "torch.compiler.disable", fn, recursive):
+            return fn(*args, **kwargs)
+
+    disabled._torchdynamo_disable = True
+    disabled._torchdynamo_disable_recursive = recursive
+    disabled._torchdynamo_disable_msg = reason
+    return disabled
 
 
-def _api_dynamo_allow_in_graph(f=None, **k):
-    return f if f is not None else _identity
+def _api_dynamo_allow_in_graph(fn):
+    if isinstance(fn, (list, tuple)):
+        return [_api_dynamo_allow_in_graph(item) for item in fn]
+    if not callable(fn):
+        raise AssertionError("allow_in_graph expects a callable")
+    return fn
 
 
-def _api_dynamo_nonstrict_trace(f=None, **k):
-    return f if f is not None else _identity
+def _api_dynamo_nonstrict_trace(traceable_fn):
+    if not callable(traceable_fn):
+        raise AssertionError("nonstrict_trace expects a callable")
+    return traceable_fn
 
 
 def _api_dynamo_disallow_in_graph(f=None, **k):
@@ -854,11 +922,11 @@ def _api_dynamo_assume_constant_result(f=None, **k):
 
 
 def _api_dynamo_is_compiling():
-    return _api_compiler_is_compiling()
+    return compiling()
 
 
 def _api_dynamo_is_dynamo_compiling():
-    return _api_compiler_is_compiling()
+    return compiling()
 
 
 def _api_dynamo_mark_static_address(*a, **k):
@@ -1515,10 +1583,10 @@ def install(ctx):
     _compiler.is_compiling = _api_compiler_is_compiling
     _compiler.is_dynamo_compiling = _api_compiler_is_dynamo_compiling
     _compiler.is_exporting = _api_compiler_is_exporting
-    _compiler.disable = _cid
-    _compiler.allow_in_graph = _cid
+    _compiler.disable = _api_dynamo_disable
+    _compiler.allow_in_graph = _api_dynamo_allow_in_graph
     _compiler.assume_constant_result = _cid
-    _compiler.wrap_numpy = _cid
+    _compiler.wrap_numpy = _api_compiler_wrap_numpy
     _compiler.reset = _api_compiler_reset
     _compiler.cudagraph_mark_step_begin = _api_compiler_cudagraph_mark_step_begin
     _modules["torch.compiler"] = _compiler
