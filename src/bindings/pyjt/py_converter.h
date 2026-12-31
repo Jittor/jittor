@@ -829,17 +829,25 @@ DEF_IS(VarHolder*, PyObject*) to_py_object(T a) {
 }
 
 
+// Refreshes conjugated views whose root storage was mutated (var_holder.cc).
+void refresh_conj_holder_if_stale(VarHolder* holder);
+
 DEF_IS(VarHolder*, T) from_py_object(PyObject* obj) {
     CHECK(PyObject_TypeCheck(obj, &PyjtVarHolder.ht_type));
-    return GET_RAW_PTR(VarHolder, obj);
+    auto* vh = GET_RAW_PTR(VarHolder, obj);
+    refresh_conj_holder_if_stale(vh);
+    return vh;
 }
 
 // Sets VarFlags::_python_number (var_holder.cc).
 void mark_python_number(VarHolder* holder);
 
 DEF_IS(VarHolder*, T) from_py_object(PyObject* obj, unique_ptr<VarHolder>& holder) {
-    if (PyObject_TypeCheck(obj, &PyjtVarHolder.ht_type))
-        return GET_RAW_PTR(VarHolder, obj);
+    if (PyObject_TypeCheck(obj, &PyjtVarHolder.ht_type)) {
+        auto* vh = GET_RAW_PTR(VarHolder, obj);
+        refresh_conj_holder_if_stale(vh);
+        return vh;
+    }
     holder.reset(jit_op_maker::array__(obj));
     if (PyFloat_CheckExact(obj) || PyLong_CheckExact(obj) || PyBool_Check(obj)
             || PyComplex_Check(obj))

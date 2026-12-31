@@ -22,6 +22,8 @@ namespace jittor
     const char* acl_soc_name();
     EXTERN_LIB bool acl_soc_supports_bfloat16();
     bool acl_soc_supports_fp32_cube();
+    EXTERN_LIB bool acl_soc_supports_scatter_add_name(const char* soc);
+    bool acl_soc_supports_scatter_add();
     // Fails unless FP32 cube math can run on this SoC or the caller opted
     // into down-conversion, so matmul/bmm/conv report the opt-in identically.
     void acl_check_fp32_cube(int cube_math_type, NanoString dtype, const char* op_name);

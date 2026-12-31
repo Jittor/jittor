@@ -16,7 +16,7 @@ def _is_stock_sequential_init(init):
         init is Sequential.__init__
         or (
             getattr(init, "__wrapped__", None) is Sequential.__init__
-            and getattr(init, "native", None) is Sequential
+            and getattr(init, "native", None) in (Sequential, ModuleList)
         )
     )
 
@@ -50,11 +50,11 @@ def _can_fast_slice_sequential(target_cls, sliced):
 
 def _slice_container_cls(cls):
     """Return the nearest Sequential class in MRO that accepts ``(OrderedDict,)``."""
-    if cls is Sequential or _is_stock_sequential_init(cls.__init__):
+    if cls is Sequential or cls is ModuleList or _is_stock_sequential_init(cls.__init__):
         return cls
     for candidate in cls.__mro__:
-        if candidate is Sequential:
-            return Sequential
+        if candidate is Sequential or candidate is ModuleList:
+            return candidate
         if not issubclass(candidate, Sequential):
             continue
         init = candidate.__init__
@@ -152,7 +152,7 @@ def _lookup_layers_attr(container):
 
 def _sequential_layers_map(container):
     cls = type(container)
-    if cls is Sequential:
+    if cls is Sequential or cls is ModuleList:
         layers = container.__dict__.get("layers")
     else:
         desc = _class_attr_descriptor(cls, "layers")
@@ -306,11 +306,15 @@ class Sequential(jt.Module):
         while str(idx) in self.layers:
             idx += 1
         key = str(idx)
-        if mod is None:
-            self.layers[key] = None
-            return self
-        assert callable(mod), f"Module <{type(mod)}> is not callable"
-        assert not isinstance(mod, type), "Module is not a type"
+        if mod is not None:
+            assert callable(mod), f"Module <{type(mod)}> is not callable"
+            assert not isinstance(mod, type), "Module is not a type"
+        reg_hook = _core_module._MODULE_REGISTRATION_HOOK
+        if reg_hook is not None:
+            mod = reg_hook(self, key, mod)
+            if mod is not None:
+                assert callable(mod), f"Module <{type(mod)}> is not callable"
+                assert not isinstance(mod, type), "Module is not a type"
         self.layers[key] = mod
         return self
 
@@ -337,13 +341,15 @@ class Sequential(jt.Module):
 
     def add_module(self, name, mod):
         key = str(name)
-        if mod is None:
-            layers = self.layers
-            layers[key] = None
-            _clear_shadowed_attr(self, key, layers)
-            return
-        assert callable(mod), f"Module <{type(mod)}> is not callable"
-        assert not isinstance(mod, type), "Module is not a type"
+        if mod is not None:
+            assert callable(mod), f"Module <{type(mod)}> is not callable"
+            assert not isinstance(mod, type), "Module is not a type"
+        reg_hook = _core_module._MODULE_REGISTRATION_HOOK
+        if reg_hook is not None:
+            mod = reg_hook(self, key, mod)
+            if mod is not None:
+                assert callable(mod), f"Module <{type(mod)}> is not callable"
+                assert not isinstance(mod, type), "Module is not a type"
         layers = self.layers
         layers[key] = mod
         _clear_shadowed_attr(self, key, layers)
@@ -452,3 +458,7 @@ __all__ = ["Sequential"]
 
 _WALK_CHILDREN[Sequential.dfs] = _layer_children
 _core_module._SEQ_DFS = Sequential.dfs
+
+
+class ModuleList(Sequential):
+    pass

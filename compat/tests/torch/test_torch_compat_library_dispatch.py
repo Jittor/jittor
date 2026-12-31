@@ -278,7 +278,7 @@ class TestIntegrationOverrides(unittest.TestCase):
         ns = _fresh_ns()
 
         @torch.library.custom_op("%s::mine" % ns, mutates_args=())
-        def mine(x):
+        def mine(x: torch.Tensor) -> torch.Tensor:
             return x + 5
 
         op = getattr(torch.ops, ns).mine
@@ -299,7 +299,7 @@ class TestIntegrationOverrides(unittest.TestCase):
 
         @torch.library.custom_op("transformers::grouped_mm_fallback",
                                  mutates_args=())
-        def caller_version(input, weight, offsets):
+        def caller_version(input: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
             raise AssertionError("must be replaced by the integration version")
 
         op = torch.ops.transformers.grouped_mm_fallback

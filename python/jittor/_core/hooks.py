@@ -8,6 +8,8 @@ import weakref
 # None preserves native jt.grad's ambient grad mode; False disables grad;
 # True enables grad (create_graph=True).
 _backward_grad_mode = ContextVar("torch_backward_create_graph", default=None)
+_legacy_bwd_hook_active = ContextVar("torch_legacy_bwd_hook_active", default=False)
+_LEGACY_BWD_SENTINEL = "__legacy_bwd_sentinel__"
 
 
 class _RemovableHandle:
@@ -84,8 +86,8 @@ class _ModuleBackwardHooks:
                 continue
             if len(replacement) != self.input_count:
                 raise RuntimeError(
-                    f"Backward hook expected {self.input_count} grad_input entries, "
-                    f"got {len(replacement)}")
+                    f"Backward hook returned an invalid number of grad_input, "
+                    f"got {len(replacement)}, but expected {self.input_count}")
             gradients = replacement
         return gradients
 
@@ -114,8 +116,13 @@ class _ModuleBackwardHooks:
             self.output_gradients = gradients
             return
 
-        warnings.warn("Full backward hook is firing on module outputs because no "
-                      "positional inputs require gradients.", stacklevel=3)
+        warnings.warn(
+            "Full backward hook is firing when gradients are computed with respect to module outputs "
+            "since no inputs require gradients. See "
+            "https://docs.pytorch.org/docs/main/generated/torch.nn.Module.html#torch.nn.Module.register_full_backward_hook "
+            "for more details.",
+            stacklevel=3,
+        )
         inputs = (None,) * self.input_count
         mode = _backward_grad_mode.get()
         if mode is None:
@@ -130,8 +137,11 @@ class _ModuleBackwardHooks:
             return self._attach((result,), self._differentiable((result,)), self._on_outputs)[0]
         if isinstance(result, tuple):
             return self._attach(result, self._differentiable(result), self._on_outputs)
-        warnings.warn("Full backward hooks require a Tensor or tuple of Tensors "
-                      "as module output.", stacklevel=3)
+        warnings.warn(
+            f"For backward hooks to be called, module output should be a Tensor or a tuple of Tensors "
+            f"but received {type(result)}",
+            stacklevel=3,
+        )
         return result
 
 
@@ -190,7 +200,7 @@ def register_hook(v, hook):
     if not v.requires_grad:
         raise RuntimeError("cannot register a hook on a tensor that does not require gradient")
     state = getattr(v, "_jittor_gradient_hooks", None)
-    if state is None:
+    if state is None or not v._has_grad_hook():
         state = _TensorGradientHooks()
         v._jittor_gradient_hooks = state
         v._set_grad_hook(state)
@@ -205,3 +215,216 @@ def register_hook(v, hook):
     return _RemovableHandle(remove, key)
 
 Var.register_hook = register_hook
+
+
+class _LegacyLinearAddmm:
+    def __call__(self, bias, x, wt):
+        from .function import Function
+        import jittor as jt
+
+        class _Op(Function):
+            def execute(self, b, a, w):
+                self.saved = (b, a, w)
+                return jt.matmul(a, w) + b
+
+            def grad(self, grad_out):
+                b, a, w = self.saved
+                gb = grad_out.sum(0) if b.requires_grad else None
+                ga = jt.matmul(grad_out, w.transpose(0, 1)) if a.requires_grad else None
+                gw = jt.matmul(a.transpose(0, 1), grad_out) if w.requires_grad else None
+                return gb, ga, gw
+
+        return _Op()(bias, x, wt)
+
+
+def _find_first_output_var(result):
+    var = result
+    while not isinstance(var, Var):
+        if isinstance(var, dict):
+            var = next((v for v in var.values() if isinstance(v, Var)), None)
+            if var is None:
+                return None
+        elif isinstance(var, (tuple, list)) and len(var) > 0:
+            var = var[0]
+        else:
+            return None
+    return var
+
+
+def _replace_target_var(result, target_var, replacement):
+    if result is target_var:
+        return replacement
+    if isinstance(result, tuple):
+        changed = False
+        items = []
+        for item in result:
+            new_item = _replace_target_var(item, target_var, replacement)
+            if new_item is not item:
+                changed = True
+            items.append(new_item)
+        if not changed:
+            return result
+        return tuple(items) if type(result) is tuple else type(result)(*items)
+    if isinstance(result, list):
+        changed = False
+        items = []
+        for item in result:
+            new_item = _replace_target_var(item, target_var, replacement)
+            if new_item is not item:
+                changed = True
+            items.append(new_item)
+        return items if changed else result
+    if isinstance(result, dict):
+        changed = False
+        out = {}
+        for k, item in result.items():
+            new_item = _replace_target_var(item, target_var, replacement)
+            if new_item is not item:
+                changed = True
+            out[k] = new_item
+        return out if changed else result
+    return result
+
+
+def _maybe_warn_non_full_backward_hook(inputs, result, target_var):
+    if not isinstance(result, Var):
+        if not (isinstance(result, tuple) and all(isinstance(r, Var) for r in result)):
+            warnings.warn(
+                "Using non-full backward hooks on a Module that does not return a "
+                "single Tensor or a tuple of Tensors is deprecated and will be removed "
+                "in future versions. This hook will be missing some of the grad_output. "
+                "Please use register_full_backward_hook to get the documented behavior.",
+                FutureWarning,
+                stacklevel=3,
+            )
+            return
+    else:
+        result = (result,)
+
+    if not isinstance(inputs, Var):
+        if not (isinstance(inputs, tuple) and all(isinstance(i, Var) for i in inputs)):
+            warnings.warn(
+                "Using non-full backward hooks on a Module that does not take as input a "
+                "single Tensor or a tuple of Tensors is deprecated and will be removed "
+                "in future versions. This hook will be missing some of the grad_input. "
+                "Please use register_full_backward_hook to get the documented behavior.",
+                FutureWarning,
+                stacklevel=3,
+            )
+            return
+    else:
+        inputs = (inputs,)
+
+    out_grad_fn = {int(r.grad_fn_node_id) for r in result if r.grad_fn is not None}
+    target_op = int(target_var.grad_fn_node_id) if target_var.grad_fn is not None else None
+    if len(out_grad_fn) == 0 or (len(out_grad_fn) == 1 and target_op not in out_grad_fn):
+        warnings.warn(
+            "Using a non-full backward hook when outputs are nested in python data structure "
+            "is deprecated and will be removed in future versions. This hook will be missing "
+            "some grad_output.",
+            FutureWarning,
+            stacklevel=3,
+        )
+    elif len(out_grad_fn) > 1:
+        warnings.warn(
+            "Using a non-full backward hook when outputs are generated by different autograd Nodes "
+            "is deprecated and will be removed in future versions. This hook will be missing "
+            "some grad_output. Please use register_full_backward_hook to get the documented behavior.",
+            FutureWarning,
+            stacklevel=3,
+        )
+    else:
+        inputs_grad_fn = {
+            ("op", int(i.grad_fn_node_id)) for i in inputs if i.grad_fn is not None
+        }
+        next_functions = set()
+        raw_op_inputs = getattr(target_var, "_legacy_op_inputs", None)
+        if raw_op_inputs is None:
+            raw_op_inputs = tuple(target_var._inputs())
+        for u in raw_op_inputs:
+            if not isinstance(u, Var) or not u.requires_grad:
+                next_functions.add(None)
+            elif u.grad_fn is not None:
+                next_functions.add(("op", int(u.grad_fn_node_id)))
+            else:
+                next_functions.add(("acc", id(u)))
+        if inputs_grad_fn != next_functions:
+            warnings.warn(
+                "Using a non-full backward hook when the forward contains multiple autograd Nodes "
+                "is deprecated and will be removed in future versions. This hook will be missing "
+                "some grad_input. Please use register_full_backward_hook to get the documented "
+                "behavior.",
+                FutureWarning,
+                stacklevel=3,
+            )
+
+
+def attach_legacy_backward_hooks(module, inputs, result, hooks):
+    target_var = _find_first_output_var(result)
+    if target_var is None or target_var.grad_fn is None:
+        return result
+    _maybe_warn_non_full_backward_hook(inputs, result, target_var)
+    op_inputs = getattr(target_var, "_legacy_op_inputs", None)
+    if op_inputs is None:
+        op_inputs = tuple(target_var._inputs())
+    diff_indices = [
+        idx for idx, u in enumerate(op_inputs)
+        if isinstance(u, Var) and u.requires_grad
+    ]
+    if not diff_indices:
+        return result
+    diff_vars = [op_inputs[idx] for idx in diff_indices]
+    from .function import Function
+
+    class _LegacyOpBackwardHook(Function):
+        def execute(self, *dvars):
+            return target_var.clone()
+
+        def grad(self, grad_out):
+            import jittor as jt
+            from .flags import enable_grad, no_grad
+            mode = _backward_grad_mode.get()
+            if grad_out is None:
+                raw_grads = [None] * len(diff_vars)
+            else:
+                with enable_grad():
+                    go = grad_out if mode else grad_out.detach()
+                    vjp_loss = (target_var * go).sum()
+                    raw_grads = jt.grad(
+                        vjp_loss,
+                        diff_vars,
+                        retain_graph=True,
+                    )
+                if not isinstance(raw_grads, (list, tuple)):
+                    raw_grads = [raw_grads]
+            slots = [None] * len(op_inputs)
+            for idx, g in zip(diff_indices, raw_grads):
+                slots[idx] = g
+            grad_input = tuple(slots)
+            grad_output = (grad_out,)
+            if mode is None:
+                grad_input = self._invoke(grad_input, grad_output)
+            else:
+                with (enable_grad() if mode else no_grad()):
+                    grad_input = self._invoke(grad_input, grad_output)
+            res_grads = tuple(grad_input[idx] for idx in diff_indices)
+            return res_grads[0] if len(res_grads) == 1 else res_grads
+
+        def _invoke(self, grad_input, grad_output):
+            for hook in hooks:
+                res = hook(module, grad_input, grad_output)
+                if res is not None:
+                    if not isinstance(res, tuple):
+                        raise RuntimeError(
+                            f"hook '{getattr(hook, '__name__', repr(hook))}' has changed the type "
+                            f"of value (was tuple got {type(res).__name__})"
+                        )
+                    if len(res) != len(grad_input):
+                        raise RuntimeError(
+                            f"hook '{getattr(hook, '__name__', repr(hook))}' has changed the size of value"
+                        )
+                    grad_input = res
+            return grad_input
+
+    wrapped = _LegacyOpBackwardHook()(*diff_vars)
+    return _replace_target_var(result, target_var, wrapped)

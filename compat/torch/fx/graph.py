@@ -6,6 +6,7 @@ and ``python_code`` turns the graph into an executable ``forward`` function.
 
 from __future__ import absolute_import
 
+import inspect
 import keyword
 from collections import OrderedDict, namedtuple
 
@@ -223,9 +224,14 @@ class Graph(object):
         return _InsertPoint(self, n.append)
 
     # -- construction helpers --------------------------------------------
-    def placeholder(self, name, type_expr=None, default_value=None):
-        node = self.create_node("placeholder", name, type_expr=type_expr)
-        node.meta["default_value"] = default_value
+    def placeholder(self, name, type_expr=None,
+                    default_value=inspect.Signature.empty):
+        args = (() if default_value is inspect.Signature.empty
+                else (default_value,))
+        node = self.create_node(
+            "placeholder", name, args=args, type_expr=type_expr)
+        node.meta["default_value"] = (
+            None if default_value is inspect.Signature.empty else default_value)
         return node
 
     def get_attr(self, qualified_name, type_expr=None):
@@ -435,6 +441,12 @@ class Graph(object):
                     expr = "%s(%s, %r)" % (global_name(getattr), expr, atom)
             return expr
 
+        arguments = [root_module]
+        for node in placeholders:
+            arg_decl = local_for[node]
+            if node.args:
+                arg_decl = "%s = %s" % (arg_decl, fmt(node.args[0]))
+            arguments.append(arg_decl)
         lines = ["def forward(%s):" % ", ".join(arguments)]
         emitted = 0
         for node in self.nodes:

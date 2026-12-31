@@ -211,6 +211,7 @@ def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
                     and isinstance(k, int) and not isinstance(k, bool)
                     and getattr(_select_topk_kernel, "__module__", None) == "jittor.ops.sorting"
                     and getattr(_select_topk_kernel, "__name__", None) == "_select_topk_kernel"
+                    and getattr(_select_topk_kernel, "__wrapped__", None) is None
                     and _try_backend_order is _ORIG_TRY_BACKEND_ORDER
                     and _dispatch.select_kernel is _ORIG_SELECT_KERNEL
                     and _dispatch.dispatch_context is _ORIG_DISPATCH_CONTEXT
@@ -285,21 +286,44 @@ def median(input, dim=None, keepdim=False, *, keepdims=None, out=None):
             raise IndexError(
                 f"Dimension out of range (expected to be in range of "
                 f"[-{input.ndim}, {input.ndim - 1}], but got {dim})")
-        from jittor._runtime.dispatch import try_dispatch
-        fast = try_dispatch("tensor.median", input, axis, bool(keepdim))
-        if fast is None:
-            fast = _try_backend_order(_owner.jt, input, axis, 0, False, 2, keepdim)
-        if fast is not None:
-            v, idx = fast
-            if input.ndim == 1 and not keepdim:
-                v, idx = v.reshape(()), idx.reshape(())
+        if int(input.shape[axis]) == 0:
+            raise IndexError(f"median(): Expected reduction dim {dim} to have non-zero size.")
+        if int(input.numel()) == 0:
+            from ...frontend import tensor_frontend
+            from ...tensor_state import compatibility_owner
+            from jittor._core.dtypes import dtype_name as _dtype_name
+            from jittor._core.var import device_scope_like
+            target = compatibility_owner(_owner.jt)
+            out_shape = tuple(
+                1 if i == axis else int(input.shape[i]) for i in range(input.ndim)
+            ) if keepdim else tuple(
+                int(input.shape[i]) for i in range(input.ndim) if i != axis
+            )
+            with device_scope_like(input, prefer_reference=True), tensor_frontend(target.Var, like=input):
+                v = _owner.jt.empty(out_shape, dtype=_dtype_name(input.dtype))
+                idx = _owner.jt.empty(out_shape, dtype="int64")
         else:
-            indices, values = _owner._NATIVE_ARGSORT(input, dim=axis)
-            lower = (input.shape[axis] - 1) // 2
-            window = [slice(None)] * input.ndim
-            window[axis] = slice(lower, lower + 1) if keepdim else lower
-            window = tuple(window)
-            v, idx = values[window], indices[window].int64()
+            from jittor._runtime.dispatch import try_dispatch
+            from jittor.ops.sorting import _propagate_dim_median_nan
+            from ...frontend import tensor_frontend
+            from ...tensor_state import compatibility_owner
+            target = compatibility_owner(_owner.jt)
+            fast = try_dispatch("tensor.median", input, axis, bool(keepdim))
+            if fast is None:
+                fast = _try_backend_order(_owner.jt, input, axis, 0, False, 2, keepdim)
+            if fast is not None:
+                v, idx = fast
+                if input.ndim == 1 and not keepdim:
+                    v, idx = v.reshape(()), idx.reshape(())
+            else:
+                indices, values = _owner._NATIVE_ARGSORT(input, dim=axis)
+                lower = (input.shape[axis] - 1) // 2
+                window = [slice(None)] * input.ndim
+                window[axis] = slice(lower, lower + 1) if keepdim else lower
+                window = tuple(window)
+                v, idx = values[window], indices[window].int64()
+            with tensor_frontend(target.Var, like=input):
+                v, idx = _propagate_dim_median_nan(input, v, idx, axis, bool(keepdim))
     if isinstance(v, _owner.jt.Var) and not v._storage_is_contiguous():
         v = v.contiguous()
     if isinstance(idx, _owner.jt.Var) and not idx._storage_is_contiguous():
@@ -309,75 +333,121 @@ def median(input, dim=None, keepdim=False, *, keepdims=None, out=None):
     return _owner._Median(v, idx)
 
 
-def nanmedian(input, dim=None, keepdim=False, *, keepdims=None, out=None):
+_KEEPDIM_UNSET = object()
+
+
+def nanmedian(input, dim=None, keepdim=_KEEPDIM_UNSET, *, keepdims=None, out=None):
     """Return Torch's lower median ignoring NaN values."""
     from importlib import import_module as _import_module
-    import numpy as np
     from jittor._core.dtypes import dtype_name
     from jittor._core.var import device_scope_like
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
     _owner = _import_module(__package__)
-    if keepdims is not None:
-        keepdim = bool(keepdims)
-    dt = dtype_name(input.dtype)
-    arr = np.asarray(input.numpy())
     if dim is None:
-        flat = arr.reshape(-1)
-        valid = flat[~np.isnan(flat)] if np.issubdtype(flat.dtype, np.floating) else flat
-        if valid.size == 0:
-            val = np.array(np.nan, dtype=flat.dtype)
-        else:
-            sorted_v = np.sort(valid)
-            val = np.array(sorted_v[(sorted_v.size - 1) // 2], dtype=flat.dtype)
-        with device_scope_like(input):
-            res = _owner.jt.array(val).cast(dt)
+        if keepdim is not _KEEPDIM_UNSET or keepdims is not None:
+            raise TypeError(
+                "nanmedian() received an invalid combination of arguments - "
+                "got (Tensor, keepdim=bool)"
+            )
         if out is not None:
-            if tuple(out.shape) != tuple(res.shape):
-                out.resize_(res.shape)
-            return out.copy_(res)
-        return res
+            raise TypeError(
+                "nanmedian() received an invalid combination of arguments - "
+                "got (Tensor, out=Tensor)"
+            )
+    keepdim = bool(keepdims) if keepdims is not None else (
+        False if keepdim is _KEEPDIM_UNSET else bool(keepdim)
+    )
+    dt = dtype_name(input.dtype)
+    is_float = bool(input.dtype.is_float())
+    target = compatibility_owner(_owner.jt)
+    if dim is None:
+        with device_scope_like(input, prefer_reference=True), tensor_frontend(target.Var, like=input):
+            if int(input.numel()) == 0:
+                if not is_float:
+                    raise IndexError("median(): Expected reduction dim to have non-zero size.")
+                return _owner.jt.full((), float("nan"), dtype=dt)
+            if input.ndim == 0:
+                return input.clone()
+            flat = input.reshape(-1)
+            if is_float:
+                nan_mask = _owner.jt.isnan(flat)
+                clean = _owner.jt.ternary(
+                    nan_mask,
+                    _owner.jt.full_like(flat, float("nan")),
+                    _owner.jt.ternary(flat == 0, _owner.jt.zeros_like(flat), flat),
+                )
+                valid_count = (~nan_mask).int64().sum()
+            else:
+                clean = flat
+                valid_count = _owner.jt.array(int(flat.numel()), dtype="int64")
+            indices, _ = _owner._NATIVE_ARGSORT(
+                clean, dim=0, descending=False, dtype="int64", stable=True
+            )
+            k = (_owner.jt.maximum(valid_count - 1, 0) // 2).int64().reshape((1,))
+            pick = _owner.jt.gather(indices, 0, k)
+            res = _owner.jt.gather(flat, 0, pick).reshape(())
+            if is_float:
+                res = _owner.jt.ternary(
+                    valid_count == 0, _owner.jt.full_like(res, float("nan")), res
+                )
+            return res
+
     rank = input.ndim
-    axis = dim if dim >= 0 else dim + rank
-    if axis < 0 or axis >= rank:
-        raise IndexError(
-            f"Dimension out of range (expected to be in range of "
-            f"[{-rank}, {rank - 1}], but got {dim})"
-        )
-    moved = np.moveaxis(arr, axis, -1)
-    lead_shape = moved.shape[:-1]
-    n = moved.shape[-1]
-    flat_rows = moved.reshape(-1, n)
-    out_vals = np.empty(flat_rows.shape[0], dtype=arr.dtype)
-    out_idxs = np.empty(flat_rows.shape[0], dtype=np.int64)
-    is_float = np.issubdtype(arr.dtype, np.floating)
-    for r in range(flat_rows.shape[0]):
-        row = flat_rows[r]
-        if is_float:
-            valid_idx = np.flatnonzero(~np.isnan(row))
-        else:
-            valid_idx = np.arange(n, dtype=np.int64)
-        if valid_idx.size == 0:
-            out_vals[r] = np.nan
-            out_idxs[r] = 0
-        else:
-            order = np.argsort(row[valid_idx], kind="mergesort")
-            pick = valid_idx[order[(valid_idx.size - 1) // 2]]
-            out_vals[r] = row[pick]
-            out_idxs[r] = int(pick)
-    v_np = out_vals.reshape(lead_shape)
-    i_np = out_idxs.reshape(lead_shape)
-    if keepdim:
-        v_np = np.expand_dims(v_np, axis=axis)
-        i_np = np.expand_dims(i_np, axis=axis)
-    with device_scope_like(input):
-        v = _owner.jt.array(v_np).cast(dt)
-        idx = _owner.jt.array(i_np).int64()
+    if rank == 0:
+        if int(dim) not in (0, -1):
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of "
+                f"[-1, 0], but got {dim})"
+            )
+        with device_scope_like(input, prefer_reference=True), tensor_frontend(target.Var, like=input):
+            v, idx = input.clone(), _scalar_zero_index(_owner.jt, input)
+    else:
+        axis = dim if dim >= 0 else dim + rank
+        if axis < 0 or axis >= rank:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of "
+                f"[{-rank}, {rank - 1}], but got {dim})"
+            )
+        if int(input.shape[axis]) == 0:
+            raise IndexError(f"median(): Expected reduction dim {dim} to have non-zero size.")
+        keep_shape = tuple(1 if i == axis else int(input.shape[i]) for i in range(rank))
+        squeezed_shape = tuple(int(input.shape[i]) for i in range(rank) if i != axis)
+        out_shape = keep_shape if keepdim else squeezed_shape
+        with device_scope_like(input, prefer_reference=True), tensor_frontend(target.Var, like=input):
+            if int(input.numel()) == 0:
+                v = _owner.jt.empty(out_shape, dtype=dt)
+                idx = _owner.jt.empty(out_shape, dtype="int64")
+            else:
+                if is_float:
+                    nan_mask = _owner.jt.isnan(input)
+                    clean = _owner.jt.ternary(
+                        nan_mask,
+                        _owner.jt.full_like(input, float("nan")),
+                        _owner.jt.ternary(input == 0, _owner.jt.zeros_like(input), input),
+                    )
+                    valid_count = (~nan_mask).int64().sum(dim=axis, keepdims=True)
+                else:
+                    clean = input
+                    valid_count = _owner.jt.full(
+                        keep_shape, int(input.shape[axis]), dtype="int64"
+                    )
+                indices, _ = _owner._NATIVE_ARGSORT(
+                    clean, dim=axis, descending=False, dtype="int64", stable=True
+                )
+                k = (_owner.jt.maximum(valid_count - 1, 0) // 2).int64()
+                idx_keep = _owner.jt.gather(indices, axis, k)
+                if is_float:
+                    idx_keep = _owner.jt.ternary(
+                        valid_count == 0, _owner.jt.zeros_like(idx_keep), idx_keep
+                    )
+                v_keep = _owner.jt.gather(input, axis, idx_keep)
+                v = v_keep if keepdim else v_keep.reshape(squeezed_shape)
+                idx = idx_keep if keepdim else idx_keep.reshape(squeezed_shape)
+    if isinstance(v, _owner.jt.Var) and not v._storage_is_contiguous():
+        v = v.contiguous()
+    if isinstance(idx, _owner.jt.Var) and not idx._storage_is_contiguous():
+        idx = idx.contiguous()
     if out is not None:
-        out_v, out_i = out
-        if tuple(out_v.shape) != tuple(v.shape):
-            out_v.resize_(v.shape)
-        out_v.copy_(v)
-        if tuple(out_i.shape) != tuple(idx.shape):
-            out_i.resize_(idx.shape)
-        out_i.copy_(idx)
-        return _owner._NanMedian(out_v, out_i)
+        return _write_ordering_out(out, v, idx, _owner._NanMedian, "nanmedian")
     return _owner._NanMedian(v, idx)

@@ -87,7 +87,7 @@ class TestTorchNumericalFidelity(unittest.TestCase):
             np.testing.assert_array_equal(torch.real(value).numpy(), real.numpy())
             np.testing.assert_array_equal(torch.imag(value).numpy(), imag.numpy())
             np.testing.assert_array_equal(
-                torch.view_as_real(torch.conj(value)).numpy()[..., 1],
+                torch.view_as_real(torch.resolve_conj(torch.conj(value))).numpy()[..., 1],
                 -imag.numpy())
             np.testing.assert_allclose(
                 torch.abs(value).numpy(), np.hypot(real.numpy(), imag.numpy()))

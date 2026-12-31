@@ -22,6 +22,16 @@ def view_as_real(input):
     from . import (
         jt,
     )
+    if isinstance(input, jt.Var):
+        if _tensor_is_conj(input):
+            raise RuntimeError(
+                "view_as_real doesn't work on unresolved conjugated tensors.  "
+                "To resolve the conjugate tensor so you can view it as real, use "
+                "self.resolve_conj(); however, be warned that the resulting tensor "
+                "will NOT alias the original."
+            )
+        if input._has_conj_in_view():
+            input._refresh_conj_if_stale()
     return jt.nn.view_as_real(input)
 
 
@@ -56,6 +66,102 @@ def _real_imag_types():
     return (jt.nn.ComplexNumber, jt.Var, BatchedVar)
 
 
+def _tensor_real_get(self):
+    from . import jt
+    if "complex" in _jittor_dtype_name(self.dtype):
+        if self._has_conj_in_view():
+            self._refresh_conj_if_stale()
+        return jt.nn.view_as_real(self)[..., 0]
+    return self
+
+
+def _tensor_real_set(self, value):
+    if "complex" in _jittor_dtype_name(self.dtype):
+        _tensor_real_get(self).copy_(value)
+        return
+    self.copy_(value)
+
+
+def _tensor_imag_get(self):
+    from . import jt
+    if "complex" in _jittor_dtype_name(self.dtype):
+        if self._has_conj_in_view():
+            self._refresh_conj_if_stale()
+        return jt.nn.view_as_real(self)[..., 1]
+    return jt.zeros_like(self)
+
+
+def _tensor_imag_set(self, value):
+    if "complex" in _jittor_dtype_name(self.dtype):
+        _tensor_imag_get(self).copy_(value)
+        return
+    raise RuntimeError("imag is not implemented for tensors with non-complex dtypes.")
+
+
+def _tensor_is_conj(self):
+    if "complex" not in _jittor_dtype_name(self.dtype):
+        return False
+    return bool(self._is_conj_view())
+
+
+def is_conj(input):
+    from . import jt
+    from jittor.vmap import BatchedVar
+    if isinstance(input, BatchedVar):
+        return is_conj(input.value)
+    if isinstance(input, jt.Var):
+        return _tensor_is_conj(input)
+    fn = getattr(input, "is_conj", None)
+    return bool(fn()) if callable(fn) else False
+
+
+def _tensor_is_neg(self):
+    return bool(self._is_neg_view())
+
+
+def is_neg(input):
+    from . import jt
+    from jittor.vmap import BatchedVar
+    if isinstance(input, BatchedVar):
+        return is_neg(input.value)
+    if isinstance(input, jt.Var):
+        return _tensor_is_neg(input)
+    fn = getattr(input, "is_neg", None)
+    return bool(fn()) if callable(fn) else False
+
+
+def _tensor_conj(self):
+    if "complex" not in _jittor_dtype_name(self.dtype):
+        return self
+    return self._conj_view()
+
+
+def resolve_conj(input):
+    """Materialize a conjugated tensor if its conjugate bit is set, else return input."""
+    from . import jt
+    from jittor.vmap import BatchedVar
+    if isinstance(input, BatchedVar):
+        inner = resolve_conj(input.value)
+        return input if inner is input.value else BatchedVar(inner, input.level)
+    if isinstance(input, jt.Var) and _tensor_is_conj(input):
+        input._refresh_conj_if_stale()
+        return input.clone()
+    return input
+
+
+def resolve_neg(input):
+    """Materialize a negated tensor if its negative bit is set, else return input."""
+    from . import jt
+    from jittor.vmap import BatchedVar
+    if isinstance(input, BatchedVar):
+        inner = resolve_neg(input.value)
+        return input if inner is input.value else BatchedVar(inner, input.level)
+    if isinstance(input, jt.Var) and _tensor_is_neg(input):
+        input._refresh_conj_if_stale()
+        return input.clone()
+    return input
+
+
 def real(input):
     return input.real if isinstance(input, _real_imag_types()) else input
 
@@ -68,10 +174,7 @@ def imag(input):
 
 
 def conj(input):
-    from . import (
-        jt,
-    )
-    return input.conj() if isinstance(input, (jt.nn.ComplexNumber, jt.Var)) else input
+    return input.conj() if isinstance(input, _real_imag_types()) else input
 
 
 def angle(input):

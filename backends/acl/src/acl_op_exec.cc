@@ -565,13 +565,42 @@ namespace jittor
         return matches_optional_op(op, op_id_reindex_reduce());
     }
 
+    bool acl_dtype_supported(NanoString dtype)
+    {
+        return acl_has_dtype(dtype);
+    }
+
+    string acl_single_op_unsupported(Op *op)
+    {
+        return single_acl_unsupported(op);
+    }
+
+    string acl_named_launcher_unsupported(
+        const char *cname,
+        AclOpFunctions::QueryKind expected_kind,
+        NanoString in_dtype,
+        NanoString out_dtype)
+    {
+        auto found = find_acl_registry_cstr(cname);
+        if (found == acl_op_registry().end())
+            return string("unregistered ACL launcher: ") + cname;
+        INTERNAL_ASSERT(found->second.launcher()) << "Empty registered ACL launcher:" << cname;
+        INTERNAL_ASSERT(found->second.supports(expected_kind))
+            << "Wrong registered ACL launcher signature:" << cname;
+        if (!acl_has_dtype(in_dtype))
+            return string(cname) + " does not support input dtype " + string(in_dtype.to_cstring());
+        if (!acl_has_dtype(out_dtype))
+            return string(cname) + " does not support output dtype " + string(out_dtype.to_cstring());
+        return {};
+    }
+
     void dispatch_acl_sequence_checked(
         Op *op,
-        const vector<Op *> &ops,
+        const string &unsupported_reason,
         const std::function<void()> &execute,
         const std::function<void()> &cleanup)
     {
-        dispatch_acl_checked(fused_acl_unsupported(ops),
+        dispatch_acl_checked(unsupported_reason,
             execute,
             [&](const string &reason) { fallback_cpu(op, reason); },
             cleanup);

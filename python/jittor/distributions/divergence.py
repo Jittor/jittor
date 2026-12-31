@@ -13,7 +13,7 @@ import math
 from .._core.function import Function
 from .continuous import Normal, Uniform
 from .discrete import Categorical, OneHotCategorical, Geometric, Bernoulli, _masked_log_failure
-from ._utils import _as_var, _logsigmoid
+from ._utils import _as_var, _logsigmoid, _softplus
 
 
 class _LogSoftplus(Function):
@@ -21,7 +21,7 @@ class _LogSoftplus(Function):
         import jittor as jt
         # Below log(eps), log(softplus(z)) = z to working precision.
         # Mask before log because softplus itself can underflow to zero.
-        eps = 2. ** -7 if str(z.dtype) == "bfloat16" else jt.finfo(z.dtype).eps
+        eps = float(jt.finfo(z.dtype).eps)
         tail = z < math.log(eps)
         cost = jt.ternary(tail, 1., -_logsigmoid(-z))
         self.z = z
@@ -90,12 +90,19 @@ def kl_divergence(cur_dist, old_dist):
     if isinstance(cur_dist, Normal):
         vr = (cur_dist.sigma / old_dist.sigma)**2
         t1 = ((cur_dist.mu - old_dist.mu) / old_dist.sigma)**2
-        return 0.5*(vr+t1-1-jt.safe_log(vr))
-    if isinstance(cur_dist, Categorical) or isinstance(cur_dist,OneHotCategorical):
-        t = cur_dist.probs * (cur_dist.logits-old_dist.logits)
+        log_vr = jt.log(vr) if isinstance(vr, jt.Var) else math.log(float(vr))
+        return 0.5 * (vr + t1 - 1 - log_vr)
+    if isinstance(cur_dist, (Categorical, OneHotCategorical)):
+        t = cur_dist.probs * (cur_dist.logits - old_dist.logits)
+        flag = (t == t).cast(t.dtype)
+        zero_t = flag - flag
+        inf_t = zero_t + math.inf
+        t = jt.ternary((old_dist.probs == 0).broadcast(t.shape), inf_t, t)
+        t = jt.ternary((cur_dist.probs == 0).broadcast(t.shape), zero_t, t)
         return t.sum(-1)
     if isinstance(cur_dist, Uniform):
-        res = jt.safe_log((old_dist.high - old_dist.low) / (cur_dist.high - cur_dist.low))
+        ratio = (old_dist.high - old_dist.low) / (cur_dist.high - cur_dist.low)
+        res = jt.log(ratio) if isinstance(ratio, jt.Var) else math.log(float(ratio))
         low_oob = old_dist.low > cur_dist.low
         high_oob = old_dist.high < cur_dist.high
         if isinstance(low_oob, jt.Var) or isinstance(high_oob, jt.Var):
@@ -112,9 +119,19 @@ def kl_divergence(cur_dist, old_dist):
     if isinstance(cur_dist, Geometric):
         return _geometric_kl(cur_dist, old_dist)
     if isinstance(cur_dist, Bernoulli):
-        # KL(p||q) = p*log(p/q) + (1-p)*log((1-p)/(1-q))
-        p, q = cur_dist.probs, old_dist.probs
-        return p * (jt.safe_log(p) - jt.safe_log(q)) + (1 - p) * (jt.safe_log(1 - p) - jt.safe_log(1 - q))
+        p_probs, q_probs = _as_var(cur_dist.probs), _as_var(old_dist.probs)
+        p_logits, q_logits = _as_var(cur_dist.logits), _as_var(old_dist.logits)
+        t1 = p_probs * (_softplus(-q_logits) - _softplus(-p_logits))
+        f1 = (t1 == t1).cast(t1.dtype)
+        z1 = f1 - f1
+        t1 = jt.ternary((q_probs == 0).broadcast(t1.shape), z1 + math.inf, t1)
+        t1 = jt.ternary((p_probs == 0).broadcast(t1.shape), z1, t1)
+        t2 = (1 - p_probs) * (_softplus(q_logits) - _softplus(p_logits))
+        f2 = (t2 == t2).cast(t2.dtype)
+        z2 = f2 - f2
+        t2 = jt.ternary((q_probs == 1).broadcast(t2.shape), z2 + math.inf, t2)
+        t2 = jt.ternary((p_probs == 1).broadcast(t2.shape), z2, t2)
+        return t1 + t2
     # No branch matched. Falling off the end returned None, which every caller
     # then fed into arithmetic; torch raises NotImplementedError for a pair it
     # has no registered formula for, and so do we.

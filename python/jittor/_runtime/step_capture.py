@@ -1062,7 +1062,7 @@ class _Capture:
                  "scalar_epoch", "scalar_guards",
                  "used_guarded_scalar", "short_attention", "mask_terms", "pure_unary",
                  "object_arguments", "pure_code", "constant_inputs", "start_readbacks",
-                 "mutated_inputs", "non_input_leaves",
+                 "mutated_inputs", "non_input_leaves", "output_aliases",
                  "post_stage_checks", "post_stage_check_keys",
                  "post_stage_watched_vars", "ignored_readbacks")
 
@@ -1101,6 +1101,175 @@ class _Capture:
         self.start_readbacks = None
         self.mutated_inputs = ()
         self.non_input_leaves = ()
+        self.output_aliases = {}
+
+
+def _view_storage_root_id(v):
+    """Walk pending zero-copy view ops to find the underlying base Var id."""
+    cur = v
+    seen = set()
+    while isinstance(cur, jt.Var) and not cur.is_finished:
+        cid = int(cur.id)
+        if cid in seen:
+            break
+        seen.add(cid)
+        if not cur._producer_is_view():
+            break
+        ins = cur._inputs()
+        if not ins:
+            break
+        cur = ins[0]
+    return int(cur.id) if isinstance(cur, jt.Var) else None
+
+
+def _output_span_elements(shape, strides, numel):
+    if numel <= 0:
+        return 0
+    return 1 + sum((sz - 1) * st for sz, st in zip(shape, strides) if sz > 0)
+
+
+def _plan_output_aliases(outputs):
+    """Group returned outputs that share storage and plan view reconstruction.
+
+    Returns ``(alias_map, refusal)`` where ``alias_map`` maps each dependent
+    output index ``j`` to ``(owner_idx, shape, strides, rel_offset,
+    requires_grad, otype)`` so ``outs[j]`` is rebuilt as a live strided view of
+    ``outs[owner_idx]`` on every call. If an aliased group has observable
+    overlap that cannot be reconstructed from one contiguous returned output,
+    returns ``(None, reason)`` so capture is declined instead of breaking
+    aliasing silently.
+    """
+    n = len(outputs)
+    if n < 2:
+        return {}, None
+    roots = [_view_storage_root_id(o) for o in outputs]
+    parent = list(range(n))
+
+    def _find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a, b):
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    has_edge = False
+    for i in range(n):
+        oi = outputs[i]
+        ri = roots[i]
+        for j in range(i + 1, n):
+            oj = outputs[j]
+            if (ri is not None and ri == roots[j]) or _vars_alias_storage(oi, oj):
+                _union(i, j)
+                has_edge = True
+    if not has_edge:
+        return {}, None
+
+    groups = {}
+    for i in range(n):
+        groups.setdefault(_find(i), []).append(i)
+
+    alias_map = {}
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        meta = {}
+        for idx in members:
+            o = outputs[idx]
+            shape = tuple(int(s) for s in o.shape)
+            strides = tuple(int(s) for s in o._storage_strides())
+            offset = int(o._storage_offset())
+            numel = int(o.numel())
+            conj = bool(o._is_conj()) if hasattr(o, "_is_conj") else False
+            meta[idx] = (
+                o, shape, strides, offset, numel,
+                bool(o._storage_is_contiguous()), o.dtype,
+                o.location(), int(o.device_id), conj,
+            )
+
+        best_owner = None
+        best_owner_key = None
+        best_rels = None
+        for cand in members:
+            (oc, _sc, _stc, off_c, numel_c, contig_c,
+             dt_c, loc_c, dev_c, conj_c) = meta[cand]
+            if not contig_c:
+                continue
+            elem_size = _element_size(dt_c)
+            ptr_c = oc._mem_ptr_now if oc.is_finished else 0
+            rels = {}
+            ok = True
+            for j in members:
+                if j == cand:
+                    continue
+                (oj, sh_j, st_j, off_j, numel_j, _contig_j,
+                 dt_j, loc_j, dev_j, conj_j) = meta[j]
+                if dt_j != dt_c or loc_j != loc_c or dev_j != dev_c or conj_j != conj_c:
+                    ok = False
+                    break
+                if any(st < 0 for st in st_j):
+                    ok = False
+                    break
+                rel = off_j - off_c
+                ptr_j = oj._mem_ptr_now if oj.is_finished else 0
+                if ptr_c and ptr_j:
+                    diff = ptr_j - ptr_c
+                    if diff < 0 or (elem_size and diff % elem_size != 0):
+                        ok = False
+                        break
+                    rel = diff // elem_size if elem_size else 0
+                span_j = _output_span_elements(sh_j, st_j, numel_j)
+                if rel < 0 or rel + span_j > numel_c:
+                    ok = False
+                    break
+                rels[j] = (sh_j, st_j, rel, bool(oj.requires_grad), type(oj))
+            if ok:
+                key = (-numel_c, cand)
+                if best_owner_key is None or key < best_owner_key:
+                    best_owner = cand
+                    best_owner_key = key
+                    best_rels = rels
+
+        if best_owner is not None:
+            for j, (sh_j, st_j, rel, req_j, otype_j) in best_rels.items():
+                alias_map[j] = (best_owner, sh_j, st_j, rel, req_j, otype_j)
+            continue
+
+        # No single returned output covers the group. Allow capture only if
+        # every pair in the group is provably disjoint in element offsets
+        # (for example, `chunk` / `split` slices); otherwise decline capture so
+        # overlapping aliases are preserved eagerly.
+        all_disjoint = True
+        for a_pos, ia in enumerate(members):
+            oa, sh_a, st_a, off_a, num_a, _, dt_a, loc_a, dev_a, _ = meta[ia]
+            if any(st < 0 for st in st_a):
+                all_disjoint = False
+                break
+            span_a = _output_span_elements(sh_a, st_a, num_a)
+            for ib in members[a_pos + 1:]:
+                ob, sh_b, st_b, off_b, num_b, _, dt_b, loc_b, dev_b, _ = meta[ib]
+                if (dt_a != dt_b or loc_a != loc_b or dev_a != dev_b
+                        or any(st < 0 for st in st_b)):
+                    all_disjoint = False
+                    break
+                span_b = _output_span_elements(sh_b, st_b, num_b)
+                if roots[ia] is None or roots[ia] != roots[ib]:
+                    all_disjoint = False
+                    break
+                if not (off_a + span_a <= off_b or off_b + span_b <= off_a):
+                    all_disjoint = False
+                    break
+            if not all_disjoint:
+                break
+        if not all_disjoint:
+            return None, (
+                "the step returned overlapping aliased outputs whose storage "
+                "relationship cannot be reconstructed from a single output"
+            )
+    return alias_map, None
 
 
 def _vars_alias_storage(a, b):
@@ -1727,7 +1896,15 @@ class StepCapture:
             # finishes; otherwise `jt.contiguous` on a non-contiguous output (such as
             # a channels-last conv2d view) triggers `Executor::auto_flush` with
             # `keep_graph=0` and truncates the captured graph mid-model.
-            outputs[:] = [_dense(o) for o in outputs]
+            alias_map, alias_refusal = _plan_output_aliases(outputs)
+            if alias_refusal is not None:
+                cap.refused = cap.refused or alias_refusal
+                alias_map = {}
+            cap.output_aliases = alias_map
+            outputs[:] = [
+                o if idx in alias_map else _dense(o)
+                for idx, o in enumerate(outputs)
+            ]
             # An indexed write can legitimately share a strided persistent cache.
             # Densifying it would turn that in-place write into a whole-cache copy
             # on each replay.
@@ -1740,8 +1917,12 @@ class StepCapture:
                     published[id(gradient)] = gradient
             gradient_sources = [(holder, _core._snapshot_step_gradient(holder))
                                 for holder in published.values()]
+            live_outputs = (
+                [o for idx, o in enumerate(outputs) if idx not in alias_map]
+                if alias_map else outputs
+            )
             roots = _unique([source for _, source in gradient_sources]
-                            + outputs + [new for _, _, new in records] + cap.shape_dependencies)
+                            + live_outputs + [new for _, _, new in records] + cap.shape_dependencies)
             mutated_arg_records = []
             mutated_non_input_leaves = ()
             mutated_arg_aliased = False
@@ -2023,17 +2204,34 @@ class StepCapture:
         return cap, self._results(cap, outputs, (args, kwargs))
 
     def _results(self, cap, sources, call_inputs, allow_direct=False):
+        alias_map = cap.output_aliases
         if self._cuda_graph and sources is self._graph_out:
-            outs = []
+            outs = [None] * len(cap.outputs)
             no_grad = bool(jt.flags.no_grad)
-            for value, source in zip(cap.outputs, sources):
+            use_direct = bool(allow_direct) and (not alias_map)
+            for idx, (value, source) in enumerate(zip(cap.outputs, sources)):
+                if idx in alias_map:
+                    continue
                 req = (not no_grad) and bool(value.requires_grad)
-                out = _core._try_snapshot_cuda_step_output(source, req, bool(allow_direct) and (not req))
+                out = _core._try_snapshot_cuda_step_output(source, req, use_direct and (not req))
                 if out is None:
                     out = _empty_like(value)
                     with jt.no_grad():
                         out._copy_into(source, False)
-                outs.append(out)
+                outs[idx] = out
+            if alias_map:
+                with jt.no_grad():
+                    for idx, (owner_idx, shape, strides, rel_offset, req_grad, otype) in alias_map.items():
+                        token = _core._set_tensor_frontend_type(otype)
+                        try:
+                            view = outs[owner_idx]._strided_view(shape, strides, rel_offset)
+                        finally:
+                            _core._reset_tensor_frontend_type(token)
+                        if (not no_grad) and req_grad:
+                            view.start_grad()
+                        else:
+                            view.stop_grad()
+                        outs[idx] = view
             if not no_grad:
                 guarded = [i for i, out in enumerate(outs) if bool(out.requires_grad)]
                 if guarded:
@@ -2044,7 +2242,8 @@ class StepCapture:
                             outs[i] = _replayed_result(outs[i], differentiable)
             return _rebuild(cap.template, outs)
 
-        outs = [_empty_like(o) for o in cap.outputs]
+        outs = [None if idx in alias_map else _empty_like(o)
+                for idx, o in enumerate(cap.outputs)]
         flags = jt.flags
         no_grad = flags.no_grad
         # Only the scalar no_grad flag is changed here; the generic flag_scope
@@ -2052,7 +2251,20 @@ class StepCapture:
         try:
             flags.no_grad = 1
             for out, src in zip(outs, sources):
-                out._copy_into(src, False)
+                if out is not None:
+                    out._copy_into(src, False)
+            if alias_map:
+                for idx, (owner_idx, shape, strides, rel_offset, req_grad, otype) in alias_map.items():
+                    token = _core._set_tensor_frontend_type(otype)
+                    try:
+                        view = outs[owner_idx]._strided_view(shape, strides, rel_offset)
+                    finally:
+                        _core._reset_tensor_frontend_type(token)
+                    if (not no_grad) and req_grad:
+                        view.start_grad()
+                    else:
+                        view.stop_grad()
+                    outs[idx] = view
         finally:
             flags.no_grad = no_grad
         if not no_grad:
@@ -2196,11 +2408,27 @@ class StepCapture:
             + ([h for h, _, _ in cap.folded_leaves] if cap.folded_leaves else [])
             + [r for r in cap.roots if id(r) not in out_ids]
         )
+        host_boundary_ids = (
+            frozenset(_core.graph_host_prefix_boundary_ids(cap.roots, True))
+            if host else ()
+        )
+        alias_map = cap.output_aliases
+        alias_owners = {entry[0] for entry in alias_map.values()} if alias_map else ()
         direct_ptrs = []
         outs = []
         for idx, o in enumerate(cap.outputs):
-            prot = protected_base + [other for j, other in enumerate(cap.outputs) if j != idx]
-            ptr = _core._cuda_graph_direct_output_ptr(o, prot)
+            if idx in alias_map:
+                direct_ptrs.append(-1)
+                outs.append(None)
+                continue
+            if int(o.id) in host_boundary_ids or idx in alias_owners:
+                ptr = 0
+            else:
+                prot = protected_base + [
+                    other for j, other in enumerate(cap.outputs)
+                    if j != idx and j not in alias_map
+                ]
+                ptr = _core._cuda_graph_direct_output_ptr(o, prot)
             direct_ptrs.append(ptr)
             outs.append(None if ptr else _empty_like(o))
         before = jt.flags.keep_graph
@@ -2222,7 +2450,9 @@ class StepCapture:
                     self._write_back(cap)
                     with jt.no_grad():
                         for out, src, ptr in zip(outs, cap.outputs, direct_ptrs):
-                            if ptr:
+                            if ptr < 0:
+                                continue
+                            if ptr > 0:
                                 if _core._cuda_graph_direct_output_ptr(src, None) != ptr:
                                     direct_moved = True
                                     break
@@ -2257,7 +2487,7 @@ class StepCapture:
             self._graph_refused = "direct graph output moved during recording"
             return
         for idx, (src, ptr) in enumerate(zip(cap.outputs, direct_ptrs)):
-            if ptr:
+            if ptr > 0:
                 ready = _core._make_ready_cuda_graph_output(src)
                 if ready is None:
                     _core.graph_release(handle)
@@ -2269,8 +2499,10 @@ class StepCapture:
         self._graph_has_dynamic_prefix = _core.graph_has_dynamic_prefix(handle)
         self._graph_host_prefix_bytes = prefix_bytes if host else 0
         self._graph_out = outs
-        self._direct_out_state = _core._create_cuda_step_direct_out_state(
-            outs, self._init_cudagraph_epoch)
+        self._direct_out_state = (
+            None if alias_map else _core._create_cuda_step_direct_out_state(
+                outs, self._init_cudagraph_epoch)
+        )
         _core.graph_bind_leaves(handle, cap.roots)
 
     def _replay(self, cap, args, kwargs):
@@ -2493,6 +2725,9 @@ class StepCapture:
         self._fast_rebuilder = None
         self._fast_has_state = False
         self._fast_has_constant_inputs = False
+        if cap.output_aliases:
+            self._direct_disabled = True
+            return
         if (not self._cuda_graph or self._graph_out is None
                 or self._graph_has_host_prefix or cap.host_inputs
                 or cap.dynamic_prefix is not None
@@ -2656,6 +2891,7 @@ class StepCapture:
                 or cap.state or cap.state_lists[0] or cap.prologue
                 or cap.constant_inputs or cap.random is not None or cap.frozen_random
                 or cap.differentiable_leaves or cap.scalar_guards
+                or cap.output_aliases
                 or not cap.inputs or self._multi_thread):
             return False
         io_bytes = sum(int(t.numel()) * _element_size(t.dtype) for t in cap.inputs)

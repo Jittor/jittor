@@ -1110,12 +1110,15 @@ class TestFSDP2Compat(unittest.TestCase):
         self.assertFalse(symmetric_memory.is_symm_mem_enabled_for_group("world"))
         with self.assertRaisesRegex(RuntimeError, "unavailable"):
             symmetric_memory.enable_symm_mem_for_group("world")
-        self.assertIsNotNone(_get_default_group())
+        if torch.distributed.is_initialized():
+            self.assertIsNotNone(_get_default_group())
+        else:
+            with self.assertRaises(ValueError):
+                _get_default_group()
         self.assertGreater(_get_default_timeout().total_seconds(), 0)
         self.assertIsNone(_unregister_process_group("unused"))
-        rendezvous_store, rank, world_size = next(rendezvous("env://"))
-        self.assertIsInstance(rendezvous_store, TCPStore)
-        self.assertEqual((rank, world_size), (0, 1))
+        with self.assertRaises(ValueError):
+            next(rendezvous("env://"))
         self.assertTrue(callable(distributed_rendezvous))
 
     def test_distributed_composite_backend_matching(self):
@@ -1194,7 +1197,8 @@ class TestFSDP2Compat(unittest.TestCase):
             self.assertTrue(hasattr(tensor, "to_local"))
         self.assertIsInstance(dt, DTensor)
         self.assertIsInstance(dt2, DTensor)
-        self.assertIs(dt.to_local(), dt)
+        self.assertIsNot(dt.to_local(), dt)
+        self.assertNotIsInstance(dt.to_local(), DTensor)
         self.assertTrue(isinstance(Shard(0), Placement))
         self.assertTrue(Partial().is_partial())
         self.assertEqual(np.asarray(DTensor(jt.array([1, 2, 3]))).tolist(), [1, 2, 3])

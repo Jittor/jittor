@@ -1,15 +1,18 @@
-"""PyTorch-compatible quantization schemes, observers, and quantized_decomposed ops."""
+"""PyTorch-compatible quantization schemes, protocols, and calibration observers."""
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections import namedtuple
 from functools import partial
 from typing import Any, cast
+import warnings
 
 import jittor as jt
 
 from .context import get_install_context
 from .fidelity import Fidelity, register_api_bindings
+
+_UNSET = object()
 
 
 class qscheme:
@@ -141,52 +144,84 @@ def _dtype_key(dtype) -> str:
     return text
 
 
-_DTYPE_QBOUNDS = {
-    "uint8": (0, 255),
-    "quint8": (0, 255),
-    "int8": (-128, 127),
-    "qint8": (-128, 127),
-    "int16": (-32768, 32767),
-    "uint16": (0, 65535),
-    "int32": (-2147483648, 2147483647),
-    "qint32": (-2147483648, 2147483647),
-}
+def _decomposed_dtype_bounds(torch):
+    return {
+        torch.uint8: (0, 255),
+        torch.int8: (-128, 127),
+        torch.uint16: (0, 65535),
+        torch.int16: (-32768, 32767),
+        torch.int32: (-2147483648, 2147483647),
+        torch.float8_e5m2: (-57344, 57344),
+        torch.float8_e4m3fn: (-448, 448),
+    }
 
 
-def _check_qmin_qmax(quant_min: int, quant_max: int, dtype=None):
+def _validate_qmin_qmax(quant_min: int, quant_max: int) -> None:
+    if not (quant_min <= 0 <= quant_max):
+        raise AssertionError("Used-specified quantization range must include 0.")
     if quant_min >= quant_max:
         raise AssertionError(
-            "quant_min must be < quant_max, got quant_min=%s quant_max=%s"
-            % (quant_min, quant_max)
+            "qmin must be strictly less than qmax for user-specified quantization range."
         )
-    if dtype is not None:
-        key = _dtype_key(dtype)
-        if key not in _DTYPE_QBOUNDS:
-            raise AssertionError("Unsupported quantized dtype: %r" % (dtype,))
-        lo, hi = _DTYPE_QBOUNDS[key]
-        if quant_min < lo or quant_max > hi:
-            raise AssertionError(
-                "quant_min=%s, quant_max=%s out of bounds [%s, %s] for dtype %s"
-                % (quant_min, quant_max, lo, hi, dtype)
-            )
+
+
+def _calculate_qmin_qmax(
+    quant_min,
+    quant_max,
+    has_customized_qrange: bool,
+    dtype,
+    reduce_range: bool,
+) -> tuple[int, int]:
+    torch = _torch_ns()
+    if has_customized_qrange:
+        qmin_i, qmax_i = int(quant_min), int(quant_max)
+        qrange_len = qmax_i - qmin_i + 1
+        if dtype in (torch.qint8, torch.int8):
+            if not (0 < qrange_len <= 256):
+                raise AssertionError(
+                    "quantization range should be positive and not exceed the maximum bit range (=256)."
+                )
+        elif dtype in (torch.qint32, torch.int32):
+            if not (0 < qrange_len <= 2**32):
+                raise AssertionError(
+                    "quantization range should be positive and not exceed the maximum bit range (=4294967296)."
+                )
+        if reduce_range:
+            return qmin_i // 2, qmax_i // 2
+        return qmin_i, qmax_i
+    if dtype in (torch.qint8, torch.int8):
+        return (-64, 63) if reduce_range else (-128, 127)
+    if dtype in (torch.quint8, torch.uint8):
+        return (0, 127) if reduce_range else (0, 255)
+    if dtype in (torch.qint32, torch.int32):
+        return (-2147483648, 2147483647)
+    if dtype == torch.uint16:
+        return (0, 65535)
+    if dtype == torch.int16:
+        return (-32768, 32767)
+    return (0, 15)
 
 
 def _check_min_max_valid(min_val, max_val) -> bool:
     if min_val.numel() == 0 or max_val.numel() == 0:
+        warnings.warn(
+            "must run observer before calling calculate_qparams. Returning default values.",
+            stacklevel=2,
+        )
         return False
-    return bool(int((min_val <= max_val).all().item()))
-
-
-def _default_qrange(dtype_name: str, reduce_range: bool):
-    if dtype_name in ("uint8", "quint8"):
-        return (0, 127) if reduce_range else (0, 255)
-    if dtype_name in ("int8", "qint8"):
-        return (-64, 63) if reduce_range else (-128, 127)
-    if dtype_name == "int16":
-        return (-32768, 32767)
-    if dtype_name in ("int32", "qint32"):
-        return (-2147483648, 2147483647)
-    raise ValueError("Unsupported observer dtype: %r" % (dtype_name,))
+    if min_val.dim() == 0 or max_val.dim() == 0:
+        if bool((min_val == float("inf")).item()) and bool((max_val == float("-inf")).item()):
+            warnings.warn(
+                "must run observer before calling calculate_qparams. Returning default values.",
+                stacklevel=2,
+            )
+            return False
+        if bool((min_val > max_val).item()):
+            raise AssertionError("min %s should be less than max %s" % (min_val, max_val))
+    else:
+        if bool(_torch_ns().any(min_val > max_val).item()):
+            raise AssertionError("min %s should be less than max %s" % (min_val, max_val))
+    return True
 
 
 def _determine_qparams(
@@ -199,10 +234,11 @@ def _determine_qparams(
     has_customized_qrange: bool,
     qscheme_val: qscheme = per_tensor_affine,
     output_float64: bool = False,
+    uint16_sym_midpoint: bool = False,
 ):
     torch = _torch_ns()
     if not _check_min_max_valid(min_val, max_val):
-        s_dtype = torch.float64 if output_float64 else min_val.dtype
+        s_dtype = torch.float64 if output_float64 else torch.float32
         return (
             torch.tensor([1.0], dtype=s_dtype, device=min_val.device),
             torch.tensor([0], dtype=torch.int64, device=min_val.device),
@@ -212,9 +248,9 @@ def _determine_qparams(
     max_val_pos = torch.maximum(max_val, torch.zeros_like(max_val))
     device = min_val_neg.device
     eps_t = (
-        cast(Any, eps).to(device=device, dtype=min_val_neg.dtype)
+        cast(Any, eps).to(device=device)
         if isinstance(eps, jt.Var)
-        else torch.tensor([float(eps)], dtype=min_val_neg.dtype, device=device)
+        else torch.tensor([float(eps)], dtype=torch.float32, device=device)
     )
     zero_point = torch.zeros(min_val_neg.shape, dtype=torch.int64, device=device)
     dtype_name = _dtype_key(dtype)
@@ -222,20 +258,20 @@ def _determine_qparams(
     if qscheme_val in (per_tensor_symmetric, per_channel_symmetric):
         max_abs = torch.maximum(-min_val_neg, max_val_pos)
         scale = (max_abs / (float(quant_max - quant_min) / 2.0)).to(min_val_neg.dtype)
-        scale = torch.maximum(scale, eps_t).to(min_val_neg.dtype)
+        scale = torch.maximum(scale, eps_t)
         if dtype_name in ("uint8", "quint8"):
             zp_fill = (quant_min + quant_max) // 2 if has_customized_qrange else 128
             zero_point = torch.full(min_val_neg.shape, zp_fill, dtype=torch.int64, device=device)
-        elif dtype_name == "uint16":
+        elif uint16_sym_midpoint and dtype_name == "uint16":
             zero_point = torch.full(min_val_neg.shape, 2**15, dtype=torch.int64, device=device)
     elif qscheme_val == per_channel_affine_float_qparams:
         scale = ((max_val - min_val) / float(quant_max - quant_min)).to(min_val_neg.dtype)
         scale = torch.where(scale > eps_t, scale, torch.ones_like(scale))
-        zero_point = (-1.0 * min_val / scale).to(min_val_neg.dtype)
+        zero_point = -1.0 * min_val / scale
     else:
         scale = ((max_val_pos - min_val_neg) / float(quant_max - quant_min)).to(min_val_neg.dtype)
-        scale = torch.maximum(scale, eps_t).to(min_val_neg.dtype)
-        zero_point = quant_min - torch.round(min_val_neg / scale).to(torch.int64)
+        scale = torch.maximum(scale, eps_t)
+        zero_point = quant_min - torch.round(min_val_neg / scale).to(torch.int32)
         zero_point = torch.clamp(zero_point, quant_min, quant_max)
 
     if len(scale.shape) == 0:
@@ -248,6 +284,22 @@ def _determine_qparams(
     return scale, zero_point
 
 
+def _observer_allowed_dtypes(torch):
+    return (
+        torch.qint8,
+        torch.quint8,
+        torch.quint4x2,
+        torch.qint32,
+        torch.int8,
+        torch.uint8,
+        torch.int16,
+        torch.int32,
+        torch.float8_e5m2,
+        torch.float8_e4m3fn,
+        torch.uint16,
+    )
+
+
 class _UniformQuantizationObserverBase(jt.nn.Module):
     """Shared min/max observer state and qparam calculation matching PyTorch AO."""
 
@@ -255,7 +307,7 @@ class _UniformQuantizationObserverBase(jt.nn.Module):
 
     def __init__(
         self,
-        dtype=None,
+        dtype=_UNSET,
         qscheme=per_tensor_affine,
         reduce_range: bool = False,
         quant_min=None,
@@ -266,22 +318,39 @@ class _UniformQuantizationObserverBase(jt.nn.Module):
     ):
         super().__init__()
         torch = _torch_ns()
-        self.dtype = torch.quint8 if dtype is None else dtype
+        self.dtype = torch.quint8 if dtype is _UNSET else dtype
         self.qscheme = qscheme
         self.reduce_range = bool(reduce_range)
         self.is_dynamic = bool(is_dynamic)
-        self.has_customized_qrange = quant_min is not None and quant_max is not None
-        default_min, default_max = _default_qrange(_dtype_key(self.dtype), self.reduce_range)
-        self.quant_min = default_min if quant_min is None else int(quant_min)
-        self.quant_max = default_max if quant_max is None else int(quant_max)
         fk = dict(factory_kwargs) if factory_kwargs else {}
         buf_dtype = fk.get("dtype", torch.float32)
         buf_device = fk.get("device", None)
         eps_val = float(torch.finfo(torch.float32).eps) if eps is None else float(eps)
-        self.min_val = torch.empty((0,), dtype=buf_dtype, device=buf_device)
-        self.max_val = torch.empty((0,), dtype=buf_dtype, device=buf_device)
-        self.eps = torch.tensor([eps_val], dtype=buf_dtype, device=buf_device)
-        self._buffer_names = {"min_val", "max_val", "eps"}
+        self.register_buffer("eps", torch.tensor([eps_val], dtype=buf_dtype, device=buf_device))
+        if self.qscheme not in (
+            per_tensor_affine,
+            per_tensor_symmetric,
+            per_channel_affine,
+            per_channel_symmetric,
+            per_channel_affine_float_qparams,
+        ):
+            raise AssertionError(
+                "Default Observer only works for per_tensor_affine, per_tensor_symmetric, "
+                "per_channel_affine, per_channel_symmetric and per_channel_float_qparams quantization scheme"
+            )
+        allowed_dtypes = _observer_allowed_dtypes(torch)
+        if self.dtype not in allowed_dtypes:
+            raise AssertionError("Default Observer only works for %s data type" % (allowed_dtypes,))
+        self.has_customized_qrange = (quant_min is not None) and (quant_max is not None)
+        if self.has_customized_qrange:
+            _validate_qmin_qmax(int(quant_min), int(quant_max))
+        self.quant_min, self.quant_max = _calculate_qmin_qmax(
+            quant_min,
+            quant_max,
+            self.has_customized_qrange,
+            self.dtype,
+            self.reduce_range,
+        )
 
     def _calculate_qparams(self, min_val, max_val):
         return _determine_qparams(
@@ -294,19 +363,53 @@ class _UniformQuantizationObserverBase(jt.nn.Module):
             self.has_customized_qrange,
             qscheme_val=self.qscheme,
             output_float64=False,
+            uint16_sym_midpoint=True,
         )
 
     def calculate_qparams(self):
         return self._calculate_qparams(self.min_val, self.max_val)
 
     def reset_min_max_vals(self):
-        torch = _torch_ns()
-        self.min_val = torch.empty((0,), dtype=self.min_val.dtype, device=self.min_val.device)
-        self.max_val = torch.empty((0,), dtype=self.max_val.dtype, device=self.max_val.device)
+        raise NotImplementedError("Cannot reset min/max values in the given observer.")
 
 
 class MinMaxObserver(_UniformQuantizationObserverBase):
     """Per-tensor min/max observer (``torch.ao.quantization.MinMaxObserver``)."""
+
+    def __init__(
+        self,
+        dtype=_UNSET,
+        qscheme=per_tensor_affine,
+        reduce_range: bool = False,
+        quant_min=None,
+        quant_max=None,
+        factory_kwargs=None,
+        eps=None,
+        is_dynamic: bool = False,
+    ):
+        if qscheme not in (per_tensor_affine, per_tensor_symmetric):
+            raise NotImplementedError(
+                "MinMaxObserver's qscheme only support torch.per_tensor_symmetric "
+                "and torch.per_tensor_affine."
+            )
+        super().__init__(
+            dtype=dtype,
+            qscheme=qscheme,
+            reduce_range=reduce_range,
+            quant_min=quant_min,
+            quant_max=quant_max,
+            factory_kwargs=factory_kwargs,
+            eps=eps,
+            is_dynamic=is_dynamic,
+        )
+        torch = _torch_ns()
+        fk = dict(factory_kwargs) if factory_kwargs else {}
+        buf_dtype = fk.get("dtype", torch.float32)
+        buf_device = fk.get("device", None)
+        self.register_buffer("min_val", torch.tensor(float("inf"), dtype=buf_dtype, device=buf_device))
+        self.register_buffer("max_val", torch.tensor(float("-inf"), dtype=buf_dtype, device=buf_device))
+        if self.qscheme == per_tensor_symmetric and self.reduce_range and self.dtype == torch.quint8:
+            raise NotImplementedError("Cannot reduce range for symmetric quantization for quint8")
 
     def execute(self, x_orig):
         if x_orig.numel() == 0:
@@ -325,6 +428,11 @@ class MinMaxObserver(_UniformQuantizationObserverBase):
     def forward(self, x_orig):
         return self.execute(x_orig)
 
+    def reset_min_max_vals(self):
+        torch = _torch_ns()
+        self.min_val = torch.tensor(float("inf"), dtype=self.min_val.dtype, device=self.min_val.device)
+        self.max_val = torch.tensor(float("-inf"), dtype=self.max_val.dtype, device=self.max_val.device)
+
 
 class PerChannelMinMaxObserver(_UniformQuantizationObserverBase):
     """Per-channel min/max observer (``torch.ao.quantization.PerChannelMinMaxObserver``)."""
@@ -332,7 +440,7 @@ class PerChannelMinMaxObserver(_UniformQuantizationObserverBase):
     def __init__(
         self,
         ch_axis: int = 0,
-        dtype=None,
+        dtype=_UNSET,
         qscheme=per_channel_affine,
         reduce_range: bool = False,
         quant_min=None,
@@ -341,6 +449,13 @@ class PerChannelMinMaxObserver(_UniformQuantizationObserverBase):
         eps=None,
         is_dynamic: bool = False,
     ):
+        if qscheme not in (per_channel_affine, per_channel_symmetric, per_channel_affine_float_qparams):
+            raise NotImplementedError(
+                "PerChannelMinMaxObserver's qscheme only support "
+                "torch.per_channel_symmetric, torch.per_channel_affine and torch.per_channel_affine_float_qparams."
+            )
+        if is_dynamic:
+            raise NotImplementedError("PerChannelMinMaxObserver doesn't support dynamic quantization")
         super().__init__(
             dtype=dtype,
             qscheme=qscheme,
@@ -351,7 +466,15 @@ class PerChannelMinMaxObserver(_UniformQuantizationObserverBase):
             eps=eps,
             is_dynamic=is_dynamic,
         )
+        torch = _torch_ns()
+        fk = dict(factory_kwargs) if factory_kwargs else {}
+        buf_dtype = fk.get("dtype", torch.float32)
+        buf_device = fk.get("device", None)
         self.ch_axis = int(ch_axis)
+        self.register_buffer("min_val", torch.empty((0,), dtype=buf_dtype, device=buf_device))
+        self.register_buffer("max_val", torch.empty((0,), dtype=buf_dtype, device=buf_device))
+        if self.qscheme == per_channel_symmetric and self.reduce_range and self.dtype == torch.quint8:
+            raise NotImplementedError("Cannot reduce range for symmetric quantization for quint8")
 
     def execute(self, x_orig):
         if x_orig.numel() == 0:
@@ -376,256 +499,16 @@ class PerChannelMinMaxObserver(_UniformQuantizationObserverBase):
     def forward(self, x_orig):
         return self.execute(x_orig)
 
-
-def _permute_to_axis_zero(x, axis: int):
-    ndim = x.dim()
-    if axis < 0:
-        axis += ndim
-    if axis < 0 or axis >= ndim:
-        raise AssertionError("Expecting axis to be in [0, %d), got %d" % (ndim, axis))
-    order = list(range(ndim))
-    order[axis], order[0] = 0, axis
-    return x.permute(tuple(order)), order
-
-
-def _scalar_or_tensor(value, device, dtype):
-    if isinstance(value, jt.Var):
-        return cast(Any, value).to(device=device, dtype=dtype)
-    return value
-
-
-def quantize_per_tensor(input, scale, zero_point, quant_min, quant_max, dtype):
-    torch = _torch_ns()
-    if input.dtype in (torch.float16, torch.bfloat16):
-        input = input.to(torch.float32)
-    if input.dtype != torch.float32:
-        raise AssertionError("Expecting input to have dtype torch.float32, got %s" % (input.dtype,))
-    _check_qmin_qmax(quant_min, quant_max, dtype)
-    scale_v = _scalar_or_tensor(scale, input.device, torch.float32)
-    zp_v = _scalar_or_tensor(zero_point, input.device, torch.float32)
-    inv_scale = 1.0 / scale_v
-    return torch.clamp(torch.round(input * inv_scale) + zp_v, quant_min, quant_max).to(dtype)
-
-
-def dequantize_per_tensor(input, scale, zero_point, quant_min, quant_max, dtype, *, out_dtype=None):
-    torch = _torch_ns()
-    if input.dtype != dtype:
-        raise AssertionError("Expecting input to have dtype %s, got %s" % (dtype, input.dtype))
-    if out_dtype is None:
-        out_dtype = torch.float32
-    _check_qmin_qmax(quant_min, quant_max, dtype)
-    scale_v = _scalar_or_tensor(scale, input.device, out_dtype)
-    zp_v = _scalar_or_tensor(zero_point, input.device, out_dtype)
-    return (input.to(out_dtype) - zp_v) * scale_v
-
-
-def quantize_per_channel(input, scales, zero_points, axis, quant_min, quant_max, dtype):
-    torch = _torch_ns()
-    if input.dtype in (torch.float16, torch.bfloat16):
-        input = input.to(torch.float32)
-    if input.dtype != torch.float32:
-        raise AssertionError("Expecting input to have dtype torch.float32, got %s" % (input.dtype,))
-    _check_qmin_qmax(quant_min, quant_max, dtype)
-    x, permute_back = _permute_to_axis_zero(input, int(axis))
-    new_shape = [1] * x.dim()
-    new_shape[0] = int(x.shape[0])
-    scales_v = scales.to(device=x.device, dtype=torch.float32).reshape(new_shape)
-    zp_v = zero_points.to(device=x.device, dtype=torch.float32).reshape(new_shape)
-    res = torch.clamp(torch.round(x * (1.0 / scales_v)) + zp_v, quant_min, quant_max)
-    return res.permute(tuple(permute_back)).to(dtype)
-
-
-def dequantize_per_channel(input, scales, zero_points, axis, quant_min, quant_max, dtype, *, out_dtype=None):
-    torch = _torch_ns()
-    if input.dtype != dtype:
-        raise AssertionError("Expecting input to have dtype %s, got %s" % (dtype, input.dtype))
-    if out_dtype is None:
-        out_dtype = torch.float32
-    _check_qmin_qmax(quant_min, quant_max, dtype)
-    x, permute_back = _permute_to_axis_zero(input, int(axis))
-    new_shape = [1] * x.dim()
-    new_shape[0] = int(x.shape[0])
-    scales_v = scales.to(device=x.device, dtype=out_dtype).reshape(new_shape)
-    if zero_points is not None:
-        zp_v = zero_points.to(device=x.device, dtype=out_dtype).reshape(new_shape)
-        res = (x.to(out_dtype) - zp_v) * scales_v
-    else:
-        res = x.to(out_dtype) * scales_v
-    return res.to(out_dtype).permute(tuple(permute_back))
-
-
-def quantize_per_channel_group(input, scales, zero_points, quant_min, quant_max, dtype, group_size=128):
-    torch = _torch_ns()
-    if group_size <= 1:
-        raise AssertionError("group_size must be > 1")
-    if group_size > input.shape[-1] and scales.shape[-1] == 1:
-        group_size = input.shape[-1]
-    if input.shape[-1] % group_size != 0:
-        raise AssertionError("input.shape[-1] must be divisible by group_size")
-    if input.dim() != 2:
-        raise AssertionError("input must be 2-dimensional")
-    to_quant = input.reshape(-1, group_size)
-    if int(torch.isnan(to_quant).sum().item()) != 0:
-        raise AssertionError("to_quant must not contain NaNs")
-    scales_v = scales.to(device=input.device).reshape(-1, 1)
-    zp_v = zero_points.to(device=input.device).reshape(-1, 1)
-    return (
-        torch.clamp(torch.round(to_quant * (1.0 / scales_v) + zp_v), quant_min, quant_max)
-        .to(dtype)
-        .reshape(input.shape)
-    )
-
-
-def dequantize_per_channel_group(
-    w_int8, scales, zero_points, quant_min, quant_max, dtype, group_size=128, output_dtype=None
-):
-    torch = _torch_ns()
-    if output_dtype is None:
-        output_dtype = torch.float32
-    if group_size <= 1:
-        raise AssertionError("group_size must be > 1")
-    if group_size > w_int8.shape[-1] and scales.shape[-1] == 1:
-        group_size = w_int8.shape[-1]
-    if w_int8.shape[-1] % group_size != 0:
-        raise AssertionError("w_int8.shape[-1] must be divisible by group_size")
-    if w_int8.dim() != 2:
-        raise AssertionError("w_int8 must be 2-dimensional")
-    w_grouped = w_int8.reshape(-1, group_size)
-    scales_v = scales.to(device=w_int8.device).reshape(-1, 1)
-    if zero_points is not None:
-        zp_v = zero_points.to(device=w_int8.device).reshape(-1, 1)
-        w_dq = (w_grouped.to(scales_v.dtype) - zp_v.to(scales_v.dtype)) * scales_v
-    else:
-        w_dq = w_grouped.to(scales_v.dtype) * scales_v
-    return w_dq.reshape(w_int8.shape).to(output_dtype)
-
-
-def choose_qparams_tensor(input, qmin, qmax, eps, dtype):
-    torch = _torch_ns()
-    if input.dtype not in (torch.float32, torch.float16, torch.bfloat16):
-        raise AssertionError("Expecting float32/16/b16 input, got %s" % (input.dtype,))
-    _check_qmin_qmax(qmin, qmax, dtype)
-    min_val, max_val = torch.aminmax(input)
-    return _determine_qparams(
-        min_val,
-        max_val,
-        int(qmin),
-        int(qmax),
-        dtype,
-        float(eps),
-        has_customized_qrange=False,
-        qscheme_val=per_tensor_affine,
-        output_float64=True,
-    )
-
-
-def choose_qparams_symmetric_tensor(input, qmin, qmax, eps, dtype):
-    torch = _torch_ns()
-    if input.dtype not in (torch.float32, torch.float16, torch.bfloat16):
-        raise AssertionError("Expecting float32/16/b16 input, got %s" % (input.dtype,))
-    _check_qmin_qmax(qmin, qmax, dtype)
-    min_val, max_val = torch.aminmax(input)
-    return _determine_qparams(
-        min_val,
-        max_val,
-        int(qmin),
-        int(qmax),
-        dtype,
-        float(eps),
-        has_customized_qrange=False,
-        qscheme_val=per_tensor_symmetric,
-        output_float64=True,
-    )
-
-
-def choose_qparams_per_token_asymmetric(input, dtype):
-    torch = _torch_ns()
-    qmin, qmax = -128, 127
-    min_val = torch.amin(input, dim=-1, keepdim=True)
-    max_val = torch.amax(input, dim=-1, keepdim=True)
-    min_val_neg = torch.minimum(min_val, torch.zeros_like(min_val))
-    max_val_pos = torch.maximum(max_val, torch.zeros_like(max_val))
-    eps = float(torch.finfo(torch.float32).eps)
-    scale = (max_val_pos - min_val_neg) / float(qmax - qmin)
-    scale = torch.clamp(scale, min=eps)
-    descaled_min = min_val_neg / scale
-    descaled_max = max_val_pos / scale
-    zero_point_from_min_error = qmin + descaled_min
-    zero_point_from_max_error = qmax + descaled_max
-    zero_point = torch.where(
-        zero_point_from_min_error + zero_point_from_max_error > 0,
-        qmin - descaled_min,
-        qmax - descaled_max,
-    )
-    zero_point = torch.round(torch.clamp(zero_point, qmin, qmax))
-    return scale.to(torch.float64), zero_point.to(torch.int64)
-
-
-_QUANTIZED_DECOMPOSED_OPS = (
-    ("quantize_per_tensor", quantize_per_tensor),
-    ("quantize_per_tensor.tensor", quantize_per_tensor),
-    ("dequantize_per_tensor", dequantize_per_tensor),
-    ("dequantize_per_tensor.tensor", dequantize_per_tensor),
-    ("quantize_per_channel", quantize_per_channel),
-    ("dequantize_per_channel", dequantize_per_channel),
-    ("quantize_per_channel_group", quantize_per_channel_group),
-    ("dequantize_per_channel_group", dequantize_per_channel_group),
-    ("choose_qparams", choose_qparams_tensor),
-    ("choose_qparams.tensor", choose_qparams_tensor),
-    ("choose_qparams_symmetric", choose_qparams_symmetric_tensor),
-    ("choose_qparams_symmetric.tensor", choose_qparams_symmetric_tensor),
-    ("choose_qparams_per_token_asymmetric", choose_qparams_per_token_asymmetric),
-)
-
-
-def install_quantized_decomposed(g, decomposed_mod=None):
-    """Register ``torch.ops.quantized_decomposed.*`` and populate ``torch.ao.quantization.fx._decomposed``."""
-    ops = getattr(g, "ops", None)
-    if ops is not None and hasattr(ops, "get_or_create"):
-        for op_name, impl in _QUANTIZED_DECOMPOSED_OPS:
-            reg = ops.get_or_create("quantized_decomposed", op_name)
-            reg.register_impl("CompositeExplicitAutograd", impl, allow_override=True)
-    if decomposed_mod is not None:
-        lib_cls = getattr(getattr(g, "library", None), "Library", None)
-        decomposed_mod.quantized_decomposed_lib = (
-            lib_cls("quantized_decomposed", "FRAGMENT") if lib_cls is not None else None
-        )
-        for fn_name, fn in (
-            ("quantize_per_tensor", quantize_per_tensor),
-            ("dequantize_per_tensor", dequantize_per_tensor),
-            ("quantize_per_channel", quantize_per_channel),
-            ("dequantize_per_channel", dequantize_per_channel),
-            ("quantize_per_channel_group", quantize_per_channel_group),
-            ("dequantize_per_channel_group", dequantize_per_channel_group),
-            ("choose_qparams_tensor", choose_qparams_tensor),
-            ("choose_qparams_symmetric_tensor", choose_qparams_symmetric_tensor),
-            ("choose_qparams_per_token_asymmetric", choose_qparams_per_token_asymmetric),
-        ):
-            setattr(decomposed_mod, fn_name, fn)
-        register_api_bindings(
-            decomposed_mod,
-            "torch.ao.quantization.fx._decomposed",
-            (
-                "quantize_per_tensor",
-                "dequantize_per_tensor",
-                "quantize_per_channel",
-                "dequantize_per_channel",
-                "quantize_per_channel_group",
-                "dequantize_per_channel_group",
-                "choose_qparams_tensor",
-                "choose_qparams_symmetric_tensor",
-                "choose_qparams_per_token_asymmetric",
-            ),
-            Fidelity.APPROXIMATE,
-            "Decomposed affine quantization ops executed over native Jittor tensor arithmetic.",
-        )
+    def reset_min_max_vals(self):
+        torch = _torch_ns()
+        self.min_val = torch.empty((0,), dtype=self.min_val.dtype, device=self.min_val.device)
+        self.max_val = torch.empty((0,), dtype=self.max_val.dtype, device=self.max_val.device)
 
 
 __all__ = [
     "MinMaxObserver",
     "PerChannelMinMaxObserver",
     "QSCHEMES",
-    "install_quantized_decomposed",
     "per_channel_affine",
     "per_channel_affine_float_qparams",
     "per_channel_symmetric",

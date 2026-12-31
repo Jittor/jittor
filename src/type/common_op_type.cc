@@ -69,7 +69,7 @@ unordered_map<string,string> common_op_type_cuda_map = {
     // sign-aware pow (see type/pow_compute.h): CUDA ::pow returns NaN for a
     // negative base even with an integer exponent (transformers' tanh-GELU
     // does pow(x, 3.0)); route through jittor::_signed_pow to match std::pow.
-    {"pow", "(($1)jittor::_signed_pow(($2),($4)))"},
+    {"pow", "jittor::_signed_pow_as<$1>(($2),($4))"},
     {"maximum", "jittor::_max($1($2), $1($4))"},
     {"minimum", "jittor::_min($1($2), $1($4))"},
     // See the CPU table.
@@ -143,7 +143,7 @@ struct CommonOpType : OpByType {
             {"erf", "@if(@strcmp($1,float32)==0,jittor::_fast_erff((float)($2)),(($1) std::erf(($2))))"},
             {"erfinv", "(jittor::_erfinv($2))"},
             {"cast", "(($1)($2))"},
-            {"pow", "std::pow(($2),($4))"},
+            {"pow", "jittor::_cpu_pow_as<$1>(($2),($4))"},
             {"maximum", "jittor::_max($1($2), $1($4))"},
             {"minimum", "jittor::_min($1($2), $1($4))"},
             // Floats go through NumPy's divmod (type/floor_divide_compute.h):
@@ -244,7 +244,8 @@ struct CommonOpType : OpByType {
              src.find("jittor::_fmod_") != string::npos) &&
             src.find("type/floor_divide_compute.h") == string::npos)
             includes += "#include \"type/floor_divide_compute.h\"\n";
-        if (src.find("_signed_pow") != string::npos &&
+        if ((src.find("_signed_pow") != string::npos ||
+             src.find("_cpu_pow_as") != string::npos) &&
             src.find("type/pow_compute.h") == string::npos)
             includes += "#include \"type/pow_compute.h\"\n";
         if ((src.find("jittor::_max") != string::npos ||
