@@ -89,7 +89,8 @@ _NATIVE_NAMES = (
 
 _NATIVE_MODULE_NAMES = {
     "fft": ("fft", "ifft", "fft2", "ifft2", "fftn", "ifftn", "rfft", "irfft",
-            "fftshift", "ifftshift", "fftfreq", "rfftfreq"),
+            "rfft2", "irfft2", "rfftn", "irfftn", "hfft", "ihfft", "hfft2", "ihfft2",
+            "hfftn", "ihfftn", "fftshift", "ifftshift", "fftfreq", "rfftfreq"),
     "linalg": ("svd", "svdvals", "eig", "eigh", "eigvalsh", "inv", "inv_ex", "pinv",
                "matrix_power", "matrix_rank", "matrix_norm", "vector_norm", "norm",
                "cond", "det", "slogdet", "cholesky", "solve", "qr", "matrix_exp", "eigvals"),
@@ -354,17 +355,18 @@ class NativeOperation:
             for name, value in defaults.items():
                 kwargs.setdefault(name, value)
         device = None
-        if self._operation_key in ("fft.fftfreq", "fft.rfftfreq"):
-            kwargs = dict(kwargs)
+        frequency_factory = self._operation_key in ("fft.fftfreq", "fft.rfftfreq")
+        if frequency_factory:
             device = kwargs.pop("device", None)
         if self._operation_key in ("sub", "subtract", "mul", "multiply") and len(args) >= 2:
             check_meta_binary_devices(args[0], args[1])
         unique_operation = self._operation_key in ("unique", "unique_consecutive")
-        like = _first_tensor(args, context.native_backend.Var)
+        # A scalar tensor specifying the frequency count does not select the device.
+        like = kwargs.get("out") if frequency_factory else _first_tensor(args, context.native_backend.Var)
         if like is None and isinstance(kwargs.get("input"), context.native_backend.Var):
             like = kwargs["input"]
         with tensor_frontend(context.state["Var"], device=device, like=like,
-                             default_placement=(device is not None or self._operation_key in ("fft.fftfreq", "fft.rfftfreq"))):
+                             default_placement=(device is not None or frequency_factory)):
             if isinstance(implementation, type) and issubclass(implementation, context.native_backend.Function):
                 implementation = implementation()
             if self._operation_key in ("pow", "rsqrt", "sqrt", "mul", "multiply", "sub", "subtract") and _preserve_autocast_arithmetic():
@@ -491,13 +493,18 @@ def install(context):
             raise RuntimeError("independent Torch module aliases native " + module_name)
         for name in names:
             implementation = getattr(native_module, name, None)
-            if not callable(implementation):
+            if module_name != "fft" and not callable(implementation):
                 continue
             key = module_name + "." + name
             api = _OPERATIONS[key]
             existing = vars(target_module).get(name)
             if existing is not None and existing is not implementation and existing is not api:
                 continue
+            if module_name == "fft":
+                from .installers.numerical.fft import fft_delegate
+                implementation = fft_delegate(name, native_module)
+                if name not in target_module.__all__:
+                    target_module.__all__ += (name,)
             delegates[key] = implementation
             setattr(target_module, name, api)
             register_fidelity("torch." + key, api, Fidelity.APPROXIMATE,
