@@ -43,6 +43,8 @@ the graph this layer does not capture.
 
 from __future__ import absolute_import
 
+import copy
+
 from ..diagnostics import EXPECTED, swallowed
 from ..stub_policy import unimplemented
 
@@ -336,11 +338,7 @@ def export(mod, args, kwargs=None, *, dynamic_shapes=None, strict=True,
         import torch as _torch
     except ImportError:
         _torch = None
-    if _torch is not None:
-        with _torch.no_grad():
-            mod(*args, **(kwargs or {}))
-    else:  # pragma: no cover - the shim always provides torch
-        mod(*args, **(kwargs or {}))
+    _validate_example_inputs(mod, args, kwargs or {}, _torch)
 
     return ExportedProgram(
         mod, (tuple(args), dict(kwargs or {})),
@@ -350,3 +348,60 @@ def export(mod, args, kwargs=None, *, dynamic_shapes=None, strict=True,
 
 def _is_sequence(value):
     return isinstance(value, (tuple, list))
+
+
+def _clone_validation_tree(value):
+    if hasattr(value, "detach") and hasattr(value, "clone"):
+        return value.detach().clone()
+    if isinstance(value, tuple):
+        return tuple(_clone_validation_tree(item) for item in value)
+    if isinstance(value, list):
+        return [_clone_validation_tree(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _clone_validation_tree(v) for k, v in value.items()}
+    return value
+
+
+def _run_under_no_grad(fn, _torch):
+    if _torch is not None:
+        with _torch.no_grad():
+            return fn()
+    return fn()
+
+
+def _validate_example_inputs(mod, args, kwargs, _torch):
+    val_args = _clone_validation_tree(args)
+    val_kwargs = _clone_validation_tree(kwargs)
+    val_mod = None
+    try:
+        val_mod = copy.deepcopy(mod)
+    except EXPECTED as exc:
+        swallowed("torch/export.py _validate_example_inputs: copy.deepcopy(mod)", exc)
+    if val_mod is not None:
+        _run_under_no_grad(lambda: val_mod(*val_args, **val_kwargs), _torch)
+        return
+
+    sub_dicts = [(sub, dict(sub.__dict__)) for _, sub in mod.named_modules()]
+    saved_buffers = [
+        (buf, buf.detach().clone())
+        for _, buf in mod.named_buffers()
+        if buf is not None and hasattr(buf, "detach") and hasattr(buf, "clone")
+    ]
+    saved_params = [
+        (par, par.detach().clone())
+        for _, par in mod.named_parameters()
+        if par is not None and hasattr(par, "detach") and hasattr(par, "clone")
+    ]
+    try:
+        _run_under_no_grad(lambda: mod(*val_args, **val_kwargs), _torch)
+    finally:
+        def _restore():
+            for tensor_obj, saved in saved_buffers + saved_params:
+                if hasattr(tensor_obj, "copy_"):
+                    tensor_obj.copy_(saved)
+            for sub, snap in sub_dicts:
+                extra = [k for k in sub.__dict__ if k not in snap]
+                for k in extra:
+                    del sub.__dict__[k]
+                sub.__dict__.update(snap)
+        _run_under_no_grad(_restore, _torch)

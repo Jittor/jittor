@@ -32,6 +32,14 @@ def _tuple(value, dims):
     return (value,) * dims if isinstance(value, int) else tuple(value)
 
 
+def _onnx_elem_type(helper, jt_dtype):
+    name = dtype_name(jt_dtype)
+    if name == "bfloat16":
+        import onnx as _onnx_mod
+        return _onnx_mod.TensorProto.BFLOAT16
+    return helper.np_dtype_to_tensor_dtype(np.dtype(name))
+
+
 def _shape_info(helper, name, tensor, dynamic_axes):
     shape = list(tensor.shape)
     axes = dynamic_axes.get(name, ())
@@ -43,7 +51,7 @@ def _shape_info(helper, name, tensor, dynamic_axes):
         if not isinstance(label, str) or not label:
             raise ValueError("Dynamic axis names must be nonempty strings")
         shape[axis] = label
-    dtype = helper.np_dtype_to_tensor_dtype(np.dtype(dtype_name(tensor.dtype)))
+    dtype = _onnx_elem_type(helper, tensor.dtype)
     return helper.make_tensor_value_info(name, dtype, shape)
 
 
@@ -62,6 +70,7 @@ class _ModelGraph:
         self.initializers = {}
         self.values = {}
         self.ranks = {}
+        self.dtypes = {}
         self.constants = {}
 
     def attribute(self, node):
@@ -265,29 +274,64 @@ class _ModelGraph:
             return False
         return True
 
+    def _scalar_constant(self, scalar, elem_type):
+        tp = self.onnx.TensorProto
+        if elem_type in (tp.FLOAT, tp.DOUBLE, tp.FLOAT16, tp.BFLOAT16):
+            vals = [float(scalar)]
+        elif elem_type == tp.BOOL:
+            vals = [bool(scalar)]
+        else:
+            vals = [int(scalar)]
+        tensor_proto = self.onnx.helper.make_tensor(
+            self.new_name(), elem_type, dims=(), vals=vals)
+        return self.emit("Constant", [], value=tensor_proto)
+
     def call_function(self, node, torch):
         binary = {operator.add: "Add", operator.sub: "Sub", operator.mul: "Mul", operator.truediv: "Div"}
-        if node.target in binary and not node.kwargs and all(isinstance(x, Node) for x in node.args):
-            self.ranks[node] = max(self.ranks[x] for x in node.args)
-            return self.emit(binary[node.target], [self.values[x] for x in node.args])
+        if (node.target in binary and not node.kwargs and len(node.args) == 2
+                and any(isinstance(x, Node) for x in node.args)
+                and all(isinstance(x, (Node, int, float, bool, np.number)) for x in node.args)):
+            node_operands = [x for x in node.args if isinstance(x, Node)]
+            elem_type = self.dtypes.get(node_operands[0], self.onnx.TensorProto.FLOAT)
+            inputs = [
+                self.values[x] if isinstance(x, Node) else self._scalar_constant(x, elem_type)
+                for x in node.args
+            ]
+            self.ranks[node] = max(self.ranks[x] for x in node_operands)
+            self.dtypes[node] = elem_type
+            return self.emit(binary[node.target], inputs)
         if node.target is torch.relu and len(node.args) == 1 and not node.kwargs:
             self.ranks[node] = self.ranks[node.args[0]]
+            if node.args[0] in self.dtypes:
+                self.dtypes[node] = self.dtypes[node.args[0]]
             return self.emit("Relu", [self.values[node.args[0]]])
         nn_functional = torch.nn.functional
         if node.target is getattr(nn_functional.batch_norm, "__wrapped__", nn_functional.batch_norm):
+            if node.args and isinstance(node.args[0], Node) and node.args[0] in self.dtypes:
+                self.dtypes[node] = self.dtypes[node.args[0]]
             return self.functional_normalization(node)
         if node.target is getattr(nn_functional.linear, "__wrapped__", nn_functional.linear):
+            first = node.args[0] if node.args else node.kwargs.get("input")
+            if isinstance(first, Node) and first in self.dtypes:
+                self.dtypes[node] = self.dtypes[first]
             return self.functional_linear(node, *node.args, **node.kwargs)
         raise NotImplementedError(f"ONNX export has no lowering for FX function {node.target}")
 
     def lower(self, graph, input_names, output_names, examples, torch):
+        helper = self.onnx.helper
         inputs = [node for node in graph.nodes if node.op == "placeholder"]
         self.values.update(zip(inputs, input_names))
         self.ranks.update((node, sample.ndim) for node, sample in zip(inputs, examples))
+        self.dtypes.update(
+            (node, _onnx_elem_type(helper, sample.dtype))
+            for node, sample in zip(inputs, examples)
+        )
         for node in graph.nodes:
             if node.op == "placeholder":
                 continue
             if node.op == "call_module":
+                if node.args and isinstance(node.args[0], Node) and node.args[0] in self.dtypes:
+                    self.dtypes[node] = self.dtypes[node.args[0]]
                 self.values[node] = self.call_module(node, torch.nn)
             elif node.op == "call_function":
                 if not self.lower_rank_guard(node, torch):
@@ -298,16 +342,35 @@ class _ModelGraph:
                     raise NotImplementedError("ONNX get_attr supports tensor attributes")
                 self.values[node] = self.initializer(("attr", node.target), value)
                 self.ranks[node] = value.ndim
+                self.dtypes[node] = _onnx_elem_type(helper, value.dtype)
             elif node.op == "call_method" and node.target == "mean":
+                if node.args and isinstance(node.args[0], Node) and node.args[0] in self.dtypes:
+                    self.dtypes[node] = self.dtypes[node.args[0]]
                 self.values[node] = self.tensor_mean(node, *node.args, **node.kwargs)
             elif node.op == "output":
                 results = _as_items(node.args[0])
                 if len(results) != len(output_names):
                     raise ValueError("ONNX traced and eager outputs have different lengths")
+                used_as_input = {inp for emitted in self.nodes for inp in emitted.input}
                 for result, name in zip(results, output_names):
                     if not isinstance(result, Node):
                         raise NotImplementedError("ONNX output values must be FX tensors")
-                    self.emit("Identity", [self.values[result]], output=name)
+                    val_name = self.values[result]
+                    dup_count = sum(
+                        1 for r in results
+                        if isinstance(r, Node) and self.values.get(r) == val_name
+                    )
+                    producer = next(
+                        (n for n in reversed(self.nodes)
+                         if len(n.output) == 1 and n.output[0] == val_name),
+                        None,
+                    )
+                    if (producer is not None and dup_count == 1
+                            and val_name not in used_as_input
+                            and val_name not in input_names):
+                        producer.output[0] = name
+                    else:
+                        self.emit("Identity", [val_name], output=name)
             else:
                 raise NotImplementedError(f"ONNX export has no lowering for FX {node.op} {node.target}")
 
