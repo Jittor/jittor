@@ -4,11 +4,33 @@ import contextlib
 from ...fidelity import Fidelity, register_fidelity
 from ..compiler import _func_resolve
 
-def _functional_call(target, parameters, args=(), kwargs=None):
-    return target(*args, **(kwargs or {}))
+
+def _functional_call(module, parameter_and_buffer_dicts, args=None, kwargs=None, *,
+                     tie_weights=True, strict=False):
+    if isinstance(parameter_and_buffer_dicts, (tuple, list)):
+        if not all(isinstance(part, dict) for part in parameter_and_buffer_dicts):
+            raise ValueError("Expected all elements of parameter_and_buffer_dicts to be dictionaries")
+        counts = collections.Counter(key for part in parameter_and_buffer_dicts for key in part)
+        duplicates = [key for key, count in counts.items() if count > 1]
+        if duplicates:
+            raise ValueError(f"{duplicates} appeared in multiple dictionaries; "
+                             "behavior of functional call is ambiguous")
+    elif not isinstance(parameter_and_buffer_dicts, dict):
+        raise ValueError("Expected parameter_and_buffer_dicts to be a dict, or a list/tuple "
+                         f"of dicts, but got {type(parameter_and_buffer_dicts)}")
+
+    if args is None:
+        args = ()
+    elif not isinstance(args, tuple):
+        args = (args,)
+    with _reparametrize_module(module, parameter_and_buffer_dicts,
+                               tie_weights=tie_weights, strict=strict):
+        return module(*args, **(kwargs or {}))
+
 
 register_fidelity("torch.nn.utils.stateless.functional_call", _functional_call,
-    Fidelity.UNIMPLEMENTED, "Calls the target with its existing parameters; supplied replacements are ignored")
+                  Fidelity.APPROXIMATE, "Temporarily swap registered tensors and restore module state")
+
 
 @contextlib.contextmanager
 def _reparametrize_module(
@@ -103,10 +125,20 @@ def _reparametrize_module(
             has_attr = hasattr(owner, attr)
             orig = getattr(owner, attr, None)
             key = (id(owner), attr)
+            # Functional replacements may be ordinary differentiable tensors.
+            # Remember the original registration even if forward rebinds it.
+            registry = None
+            if attr in owner._parameters:
+                registry = owner._parameters
+            elif attr in owner._buffers:
+                registry = owner._buffers
             if stack_weights or key not in seen_targets:
-                saved.append((owner, attr, orig, has_attr))
+                saved.append((owner, attr, orig, has_attr, registry))
                 seen_targets.add(key)
-            setattr(owner, attr, val)
+            if registry is not None:
+                registry[attr] = val
+            else:
+                setattr(owner, attr, val)
         yield
     finally:
         updated_entries = {}
@@ -118,8 +150,10 @@ def _reparametrize_module(
                     continue
                 if hasattr(owner, attr):
                     updated_entries[name] = getattr(owner, attr)
-        for owner, attr, orig, had_attr in reversed(saved):
-            if had_attr:
+        for owner, attr, orig, had_attr, registry in reversed(saved):
+            if registry is not None:
+                registry[attr] = orig
+            elif had_attr:
                 setattr(owner, attr, orig)
             elif hasattr(owner, attr):
                 delattr(owner, attr)
@@ -326,11 +360,8 @@ def install_parity(ctx):
     modules.loss = loss_mod
 
     stateless = registry.ensure("torch.nn.utils.stateless")
-    stateless.functional_call = getattr(
-        getattr(g, "func", None),
-        "functional_call",
-        _functional_call,
-    )
+    g.func.functional_call = stateless.functional_call = _functional_call
+    g.functional_call = _functional_call
     stateless._reparametrize_module = _reparametrize_module
     nn.utils.stateless = stateless
 

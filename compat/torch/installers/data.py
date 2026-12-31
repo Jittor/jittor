@@ -14,6 +14,9 @@ import random as _random_data
 import re as _re_data
 import threading as _threading_data
 import typing as _typing_data
+import warnings
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 _NP_STR_OBJ_ARRAY_PATTERN = _re_data.compile(r"[SaUO]")
 _COLLATE_FN_T = _typing_data.Callable[[_typing_data.List[_typing_data.Any]], _typing_data.Any]
@@ -1582,11 +1585,7 @@ def _checkpoint_without_reentrant_generator(
     **kwargs,
 ):
     """Scope the caller's forward graph for native activation rematerialization."""
-    if determinism_check not in ("default", "none"):
-        raise ValueError(f"unknown determinism_check: {determinism_check}")
-    if debug and context_fn is not noop_context_fn:
-        raise ValueError("debug=True is incompatible with a non-default context_fn")
-    forward_context, _ = context_fn()
+    forward_context, _ = _checkpoint_contexts(context_fn, determinism_check, debug)
     lease = jt.core._RematerializationLease(preserve_rng_state)
     try:
         with forward_context:
@@ -1620,28 +1619,102 @@ class CheckpointFunction:
         )
 
 
-def _checkpoint(fn, *args, use_reentrant=None, preserve_rng_state=True,
-                context_fn=None, determinism_check="default", debug=False, **kwargs):
-    """Adapt Torch's reentrant checkpoint to native activation replay.
+_checkpoint_debug = ContextVar("checkpoint_debug", default=None)
+_checkpoint_early_stop = ContextVar("checkpoint_early_stop", default=None)
 
-    Nested tensors and keyword arguments are supported. For the tensor replay
-    subset shared by both Torch checkpoint modes, either ``use_reentrant``
-    selection uses the same native rematerialization path. Custom context_fn and
-    debug tracing remain separate contracts.
-    """
-    if context_fn is not None or debug or determinism_check != "default":
-        raise NotImplementedError("checkpoint supports only default replay contexts and determinism checks")
+
+@contextmanager
+def set_checkpoint_debug_enabled(enabled):
+    token = _checkpoint_debug.set(enabled)
+    try:
+        yield
+    finally:
+        _checkpoint_debug.reset(token)
+
+
+@contextmanager
+def set_checkpoint_early_stop(enable):
+    """Scope the Torch option. Native replay always recomputes the full function."""
+    token = _checkpoint_early_stop.set(enable)
+    try:
+        yield
+    finally:
+        _checkpoint_early_stop.reset(token)
+
+
+def _checkpoint_contexts(context_fn, determinism_check, debug):
+    override = _checkpoint_debug.get()
+    if (debug if override is None else override) and context_fn is not noop_context_fn:
+        raise ValueError("debug=True is incompatible with non-default context_fn")
+    if determinism_check not in ("default", "none"):
+        raise ValueError(f"determinism_check should be one of ['default', 'none'], but got {determinism_check}")
+    return context_fn()
+
+
+def _resolve_reentrant(use_reentrant):
+    if use_reentrant is None:
+        warnings.warn(
+            "torch.utils.checkpoint: the use_reentrant parameter should be passed explicitly. "
+            "Starting in PyTorch 2.9, calling checkpoint without use_reentrant will raise "
+            "an exception. use_reentrant=False is recommended.",
+            UserWarning, stacklevel=3,
+        )
+        return True
+    return use_reentrant
+
+
+def _checkpoint(function, *args, use_reentrant=None, preserve_rng_state=True,
+                context_fn=noop_context_fn, determinism_check="default", debug=False,
+                early_stop=True, **kwargs):
+    """Use native first-order replay for both Torch calling conventions."""
+    if _resolve_reentrant(use_reentrant):
+        if kwargs:
+            raise ValueError("Unexpected keyword arguments: " + ",".join(kwargs))
+        if context_fn is not noop_context_fn or debug is not False:
+            raise ValueError("Passing `context_fn` or `debug` is only supported when use_reentrant=False.")
+        check_backward_validity(args)
+        forward, recompute = noop_context_fn()
+    else:
+        forward, recompute = _checkpoint_contexts(context_fn, determinism_check, debug)
+
     from ..amp import autocast, autocast_is_enabled, autocast_configured_dtype, autocast_cache_enabled
     device = "npu" if jt.flags.use_cuda and jt.compiler.has_acl else "cuda" if jt.flags.use_cuda else "cpu"
     enabled = autocast_is_enabled(device)
     dtype = autocast_configured_dtype(device)
     cache_enabled = autocast_cache_enabled()
 
+    @contextmanager
     def replay_context():
-        return autocast(device_type=device, enabled=enabled, dtype=dtype, cache_enabled=cache_enabled)
+        with autocast(device_type=device, enabled=enabled, dtype=dtype, cache_enabled=cache_enabled), recompute:
+            yield
 
-    return jt.autograd.checkpoint(fn, *args, preserve_rng_state=preserve_rng_state,
-                                  context_fn=replay_context, **kwargs)
+    with forward:
+        return jt.autograd.checkpoint(function, *args, preserve_rng_state=preserve_rng_state,
+                                      context_fn=replay_context, **kwargs)
+
+
+def checkpoint_sequential(functions, segments, input, use_reentrant=None, **kwargs):
+    use_reentrant = _resolve_reentrant(use_reentrant)
+    preserve = kwargs.pop("preserve_rng_state", True)
+    if kwargs:
+        raise ValueError("Unexpected keyword arguments: " + ",".join(kwargs))
+    if isinstance(functions, jt.nn.Sequential):
+        functions = list(functions.children())
+    size = len(functions) // segments
+
+    def segment(layers):
+        def run(value):
+            for layer in layers:
+                value = layer(value)
+            return value
+        return run
+
+    # The final segment, including any remainder, runs with gradients recorded.
+    end = size * (segments - 1)
+    for start in range(0, end, size):
+        input = _checkpoint(segment(functions[start:start + size]), input,
+                            use_reentrant=use_reentrant, preserve_rng_state=preserve)
+    return segment(functions[end:])(input)
 
 
 def _default_convert(value):
@@ -1959,7 +2032,7 @@ for _name, _implementation in _DATA_APIS.items():
 register_fidelity(
     "torch.utils.checkpoint.checkpoint", _checkpoint, Fidelity.APPROXIMATE,
     "native first-order reentrant activation replay with RNG and captured parameter gradients; "
-    "non-reentrant and debug/context_fn variants are not implemented",
+    "both modes replay the full function with native output checks and no debug trace",
 )
 register_fidelity(
     "torchdata.stateful_dataloader.StatefulDataLoader", StatefulDataLoader,
@@ -2081,6 +2154,9 @@ def install(ctx):
     _ckpt.contextlib = _ckpt_contextlib
     _ckpt.ContextManager = _CkptContextManager
     _ckpt.checkpoint = _checkpoint
+    _ckpt.checkpoint_sequential = checkpoint_sequential
+    _ckpt.set_checkpoint_debug_enabled = set_checkpoint_debug_enabled
+    _ckpt.set_checkpoint_early_stop = set_checkpoint_early_stop
     _ckpt.get_device_states = _get_device_states
     _ckpt.set_device_states = _set_device_states
     _ckpt.noop_context_fn = noop_context_fn
