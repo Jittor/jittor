@@ -51,6 +51,7 @@ CORE_SOURCES = (
     "kernels/native/getitem_op_acl.cc",
     "kernels/native/grid_sample_op_acl.cc",
     "kernels/native/index_op_acl.cc",
+    "kernels/native/linalg_op_acl.cc",
     "kernels/native/matmul_op_acl.cc",
     "kernels/native/multinomial_op_acl.cc",
     "kernels/native/nantonum_op_acl.cc",

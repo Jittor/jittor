@@ -11,11 +11,21 @@
 #include <aclnnop/aclnn_index_copy.h>
 #include <aclnnop/aclnn_upsample_bicubic_2d.h>
 #include <aclnnop/aclnn_prompt_flash_attention_v3.h>
-#include <aclnnop/level2/aclnn_sort.h>
-#include <aclnnop/level2/aclnn_multinomial.h>
+#include <aclnnop/aclnn_sort.h>
+#include <aclnnop/aclnn_multinomial.h>
 #include <aclnnop/aclnn_grid_sampler2d.h>
 #include <aclnnop/aclnn_topk.h>
 #include <aclnnop/aclnn_linalg_vector_norm.h>
+#include <aclnnop/aclnn_linalg_qr.h>
+#include <aclnnop/aclnn_slogdet.h>
+#include <aclnnop/aclnn_svd.h>
+#include <aclnnop/aclnn_triangular_solve.h>
+
+// Keep the legacy attention header (and its unconditional CANN #warning)
+// local to flashattention_op_acl.cc. The registry needs only the common
+// second-stage ABI, not the version-specific workspace query.
+extern "C" aclnnStatus aclnnFusedInferAttentionScoreV2(
+    void*, uint64_t, aclOpExecutor*, aclrtStream);
 
 namespace jittor {
 const AclOpRegistry& acl_op_registry() {
@@ -185,6 +195,10 @@ const AclOpRegistry& acl_op_registry() {
         {"GridSampler2D", AclOpFunctions::direct(aclnnGridSampler2D)},
         {"Topk", AclOpFunctions::direct(aclnnTopk)},
         {"LinalgVectorNorm", AclOpFunctions::direct(aclnnLinalgVectorNorm)},
+        {"LinalgQr", AclOpFunctions::direct(aclnnLinalgQr)},
+        {"Slogdet", AclOpFunctions::direct(aclnnSlogdet)},
+        {"Svd", AclOpFunctions::direct(aclnnSvd)},
+        {"TriangularSolve", AclOpFunctions::direct(aclnnTriangularSolve)},
         {"UpsampleNearest2dBackward", AclOpFunctions::direct(aclnnUpsampleNearest2dBackward)},
         {"UpsampleBilinear2dBackward", AclOpFunctions::direct(aclnnUpsampleBilinear2dBackward)},
         {"GridSampler2DBackward", AclOpFunctions::direct(aclnnGridSampler2DBackward)},

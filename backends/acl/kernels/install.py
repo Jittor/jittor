@@ -2,10 +2,18 @@
 
 from jittor._runtime.dispatch import register_kernel
 from . import neural, normalization, tensor
+from .ops import linalg_op
 from .ops.flashattention_op import fused_attention_gqa_acl, scaled_dot_product_attention_acl
 
 
-KERNELS = (
+_LINALG_KERNELS = (
+    ("linalg.svd_reduced", linalg_op.svd),
+    ("linalg.svd_full", linalg_op.svd_full),
+    ("linalg.svd_values", linalg_op.svd_values),
+    ("linalg_solve", linalg_op.solve),
+)
+
+KERNELS = _LINALG_KERNELS + (
     ("linalg.vector_norm", normalization.vector_norm_acl),
     ("linalg.trace", tensor.trace_acl),
     ("clamp", tensor.clamp_acl),
@@ -128,6 +136,10 @@ def _matching_matmul_dtype(a, b, trans_a=False, trans_b=False):
 
 def install():
     for operation, implementation in KERNELS:
+        if (operation, implementation) in _LINALG_KERNELS:
+            register_kernel(operation, "acl", implementation, dtypes={"float32"},
+                            supports=linalg_op.supported)
+            continue
         register_kernel(
             operation, "acl", implementation,
             supports=(_matching_matmul_dtype

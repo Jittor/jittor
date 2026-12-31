@@ -60,7 +60,7 @@ aclnnStatus execute(void* workspace, uint64_t size, aclOpExecutor* exec, aclrtSt
 int main() {
     static_assert(sizeof(AclOpFunctions) <= 64, "registry entries must not regain per-op callable slots");
     assert(from_a() == from_b() && from_a() == &acl_op_registry());
-    assert(acl_op_registry().size() == 242); // +33 Batch 1 + CrossEntropyNLL/Backward + WeightQuantMatMulNz + GemmaRmsNorm + Cummax.
+    assert(acl_op_registry().size() == 246);
     assert(acl_op_registry().at("WeightQuantMatMulNz").launcher() == &aclnnWeightQuantBatchMatmulV2);
     assert(acl_op_registry().at("GemmaRmsNorm").launcher() == &aclnnGemmaRmsNorm);
     assert(acl_op_registry().at("Addmm").launcher() == &aclnnAddmm);
@@ -81,6 +81,10 @@ int main() {
     assert(acl_op_registry().at("GridSampler2D").launcher() == &aclnnGridSampler2D);
     assert(acl_op_registry().at("Topk").launcher() == &aclnnTopk);
     assert(acl_op_registry().at("LinalgVectorNorm").launcher() == &aclnnLinalgVectorNorm);
+    assert(acl_op_registry().at("LinalgQr").launcher() == &aclnnLinalgQr);
+    assert(acl_op_registry().at("Slogdet").launcher() == &aclnnSlogdet);
+    assert(acl_op_registry().at("Svd").launcher() == &aclnnSvd);
+    assert(acl_op_registry().at("TriangularSolve").launcher() == &aclnnTriangularSolve);
     assert(acl_op_registry().at("Cast").supports(AclOpFunctions::QueryKind::Cast));
     assert(acl_op_registry().at("Add").supports(AclOpFunctions::QueryKind::Add));
     assert(acl_op_registry().at("Mul").supports(AclOpFunctions::QueryKind::Binary));

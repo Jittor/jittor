@@ -159,7 +159,15 @@ def test_no_execute_op_owner_keeps_a_hand_rolled_launch_tail():
     own execute call, or handles its own workspace-query failure.
     """
     owners, tails = acl_launch_tails.survey(ROOT)
-    assert not tails, tails
+    # SVD must validate the chunk query before branching on its workspace
+    # size. The common launcher still owns allocation and execution.
+    assert tails == {"linalg_op_acl.cc:SvdOpRunner": {"query_handler": ["checkRet"]}}
+    source = (BASE_SOURCE.parent / "linalg_op_acl.cc").read_text()
+    query = source.index("aclnnSvdGetWorkspaceSize(part.a")
+    end = source.index(";", query)
+    assert source[end + 1:].lstrip().startswith("checkRet(ret);")
+    assert end < source.index("if (!workspaceSize)", end) < source.index(
+        "aclrtCreateStream", end) < source.index("launch(ret, it->second.launcher()", end)
     # An empty scan passes every assertion above it, which is how a gate ends up
     # green while measuring nothing. Require the canonical backend root and
     # the operator survey to be populated.

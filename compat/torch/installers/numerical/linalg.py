@@ -75,6 +75,27 @@ def svd(x, some=True, compute_uv=True, **kwargs):
     from . import (
         jt,
     )
+    if not compute_uv:
+        m, n = x.shape[-2:]
+        batch = tuple(x.shape[:-2])
+        s = jt.linalg.svdvals(x)
+        if _is_native_complex(x):
+            s = s.real
+
+            def zero_basis(size):
+                # Construct zeros as real scalar pairs. ACL Expand cannot
+                # broadcast a complex scalar or a float64 component.
+                shape = batch + (size, size, 2)
+                from jittor._core.var import device_scope_like
+                with device_scope_like(x, prefer_reference=True):
+                    if x.element_size() == 16:
+                        words = jt.zeros(shape[:-1] + (4,), dtype="float32")
+                        pairs = jt.reinterpret_view(words, shape, "float64")
+                    else:
+                        pairs = jt.zeros(shape, dtype="float32")
+                    return jt.nn.view_as_complex(pairs)
+            return zero_basis(m), s, zero_basis(n)
+        return x.new_zeros(batch + (m, m)), s, x.new_zeros(batch + (n, n))
     u, s, vh = jt.linalg.svd(x, full_matrices=not bool(some))
     if _is_native_complex(x):
         s = s.real

@@ -91,7 +91,8 @@ namespace jittor
         // and the optional diagnostic synchronization policy.
         void launch(aclnnStatus workspace_ret,
                     AclExecuteLauncher launcher,
-                    bool synchronize = true);
+                    bool synchronize = true,
+                    aclrtStream independent_stream = nullptr);
 
         // Zero output tensor `out_idx` asynchronously on `aclstream`. Uses
         // aclnnInplaceZero for large non-complex buffers (>= 4096 B) and
