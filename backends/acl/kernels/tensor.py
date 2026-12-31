@@ -29,7 +29,7 @@ from .ops.truth_reduce_op import truth_reduce
 from .ops.cumsum_op import CumsumACL
 from .ops.index_op import IndexACL
 from .ops.arg_reduce_op import ArgReduceACL
-from .ops.where_op import WhereACL, NonzeroACL
+from .ops.where_op import WhereACL, NonzeroACL, where_acl_select
 from .ops.floor_op import FloorIntACL
 from .ops.getitem_op import ConstantPadNdACL, GetItemACL, basic_slice_acl, high_rank_slice_acl, single_axis_gather_acl
 from .ops.setitem_op import SetItemACL
@@ -235,7 +235,9 @@ def median_acl(x, dim=None, keepdim=False):
 
 
 def searchsorted_acl(sorted_seq, values, right, out_int32):
-    if (sorted_seq.ndim >= 1 and values.ndim >= 1
+    if (isinstance(sorted_seq, jt.Var) and isinstance(values, jt.Var)
+            and 1 <= sorted_seq.ndim <= 8 and 1 <= values.ndim <= 8
+            and (not _dt_in(sorted_seq, ("bfloat16",)) or supports_bfloat16())
             and sorted_seq.numel() > 0 and values.numel() > 0
             and _dt_in(sorted_seq, _ACL_FLOAT_AND_INT_DTYPES)
             and _jittor_dtype_name(sorted_seq.dtype) == _jittor_dtype_name(values.dtype)):
@@ -250,8 +252,27 @@ def unique_acl(x, sorted=True, return_inverse=False, return_counts=False, dim=No
     return None
 
 
+_ACL_PAYLOAD_DTYPES = _ACL_FLOAT_AND_INT_DTYPES + ("bool", "complex64")
+
+
+def _acl_payload_supported(x):
+    return (isinstance(x, jt.Var) and x.ndim <= 8
+            and _dt_in(x, _ACL_PAYLOAD_DTYPES)
+            and (not _dt_in(x, ("bfloat16",)) or supports_bfloat16()))
+
+
 def flip_acl(x, dim):
-    return FlipACL()(x, dim)
+    if not _acl_payload_supported(x):
+        return None
+    dims = dim if isinstance(dim, (tuple, list)) else (dim,)
+    if any(not isinstance(axis, Integral) for axis in dims):
+        return None
+    axes = [_normalize_acl_dim(axis, x.ndim) for axis in dims]
+    if None in axes or len(set(axes)) != len(axes):
+        return None
+    if not axes or x.numel() == 0:
+        return x.clone()
+    return FlipACL()(x, axes)
 
 
 def concat(x, dim=0):
@@ -301,9 +322,29 @@ def constant_pad_acl(x, amounts, value):
     return result
 
 
+def _acl_index_axis(input, dim, index):
+    if not (_acl_payload_supported(input) and isinstance(index, jt.Var)
+            and isinstance(dim, Integral) and index.ndim == input.ndim
+            and _dt_in(index, _SCATTER_INDEX_DTYPES)):
+        return None
+    axis = _normalize_acl_dim(dim, input.ndim)
+    if axis is None or any(int(n) < 0 or (i != axis and n > input.shape[i])
+                           for i, n in enumerate(index.shape)):
+        return None
+    if input.shape[axis] <= 0 and index.numel():
+        return None
+    return axis
+
+
 def gather_acl(input, dim, index):
+    dim = _acl_index_axis(input, dim, index)
+    if dim is None:
+        return None
     if getattr(jt.flags, "no_grad", 0) or input.is_stop_grad():
         return GatherACL._fast_infer(input, dim, index)
+    # Repeated indices need a numerical scatter-add in the adjoint.
+    if _dt_in(input, ("complex64",)):
+        return None
     return GatherACL()(input, dim, index)
 
 
@@ -385,6 +426,8 @@ def multinomial_single_draw_acl(weights, num_samples=1, replacement=False):
 
 
 def cumsum_acl(input, dim=-1):
+    if not _acl_payload_supported(input) or not isinstance(dim, Integral):
+        return None
     if input.ndim == 0:
         return input.clone() if int(dim) in (0, -1) else None
     d = _normalize_acl_dim(dim, input.ndim)
@@ -394,6 +437,9 @@ def cumsum_acl(input, dim=-1):
         return input.clone()
     if _dt_in(input, ("bool",)):
         raise NotImplementedError("cumsum is not implemented for Bool on ACL")
+    if _dt_in(input, ("complex64",)):
+        # An integer payload scan would add bit patterns instead of values.
+        return None
     out = _scan_acl(input, d, _SCAN_OP_SUM)
     if out is not None:
         return out
@@ -534,25 +580,42 @@ def index_add_acl(x, dim, index, source, alpha=1):
 
 
 def scatter_acl(input, dim, index, src, reduce="void"):
-    if not isinstance(src, jt.Var):
-        src = jt.full(index.shape, src, input.dtype)
-    norm_dim = int(dim)
-    if isinstance(input, jt.Var) and norm_dim < 0:
-        norm_dim += input.ndim
-    if (reduce == "add"
-            and isinstance(input, jt.Var) and isinstance(index, jt.Var)
-            and 0 <= norm_dim < input.ndim
-            and _jittor_dtype_name(input.dtype) == _jittor_dtype_name(src.dtype)
-            and tuple(int(s) for s in index.shape) == tuple(int(s) for s in src.shape)
+    dim = _acl_index_axis(input, dim, index)
+    if dim is None or reduce not in ("void", "add", "mul"):
+        return None
+    if _dt_in(input, ("complex64",)) and reduce != "void":
+        return None
+    if isinstance(src, jt.Var):
+        if _jittor_dtype_name(src.dtype) != _jittor_dtype_name(input.dtype):
+            return None
+        if tuple(src.shape) != tuple(index.shape):
+            if src.numel() == 1:
+                src = src.reshape(()).broadcast(index.shape)
+            elif src.ndim == index.ndim and all(a >= b for a, b in zip(src.shape, index.shape)):
+                src = src[tuple(slice(0, int(s)) for s in index.shape)]
+            else:
+                return None
+    else:
+        if not isinstance(src, (int, float, complex, np.number)):
+            return None
+        from jittor._core.var import device_scope_like
+        with device_scope_like(input, prefer_reference=True):
+            src = jt.full(index.shape, src, input.dtype).stop_grad()
+    if index.numel() == 0:
+        return input.clone()
+    inference = jt.flags.no_grad or (input.is_stop_grad() and src.is_stop_grad())
+    if not inference and (reduce == "mul" or _dt_in(input, ("complex64",))):
+        return None
+    if (inference and reduce == "add"
             and all(int(index.shape[a]) == int(input.shape[a])
-                    for a in range(input.ndim) if a != norm_dim)):
-        idx1d = _extract_broadcast_1d_index(index, norm_dim)
+                    for a in range(input.ndim) if a != dim)):
+        idx1d = _extract_broadcast_1d_index(index, dim)
         if idx1d is not None:
-            fast = index_add_acl(input, norm_dim, idx1d, src, 1)
+            fast = index_add_acl(input, dim, idx1d, src, 1)
             if fast is not None:
                 return fast
     if (
-        getattr(jt.flags, "no_grad", 0)
+        inference
         and ScatterACL is _ORIG_SCATTER_ACL
         and _SCATTER_FAST_INFER is not None
     ):
@@ -657,12 +720,11 @@ def arg_reduce_acl(input, op, dim, keepdims=False):
 
 
 def where_acl(condition, x=None, y=None):
-    fast = getattr(WhereACL, "_acl_fast_emit", None)
-    if y is not None and fast is not None:
-        x_stop = (not isinstance(x, jt.Var)) or x.is_stop_grad()
-        y_stop = (not isinstance(y, jt.Var)) or y.is_stop_grad()
-        if getattr(jt.flags, "no_grad", 0) or (x_stop and y_stop):
-            return fast(condition, x, y)
+    if y is not None:
+        if not _acl_payload_supported(condition) or any(
+                isinstance(v, jt.Var) and not _acl_payload_supported(v) for v in (x, y)):
+            return None
+        return where_acl_select(condition, x, y)
     return WhereACL()(condition, x, y)
 
 
@@ -730,8 +792,14 @@ def _partition_view(x, index):
     return selected and _jittor_dtype_name(x.dtype) in ("float16", "bfloat16", "float32")
 
 
+def _has_symbolic_slice(slices):
+    return isinstance(slices, str) or (
+        isinstance(slices, tuple) and any(isinstance(item, str) for item in slices)
+    )
+
+
 def getitem_acl(x, slices, return_x=None):
-    if return_x is not None:
+    if return_x is not None or _has_symbolic_slice(slices):
         return None
     if (jt.flags.no_grad or x.is_stop_grad()) and _static_basic_view_index(slices):
         # GetitemOp already carries positive strides and the storage offset.
@@ -846,7 +914,7 @@ def _get_insert_positions(x, slices):
 
 
 def setitem_acl(x, slices, value, reduce=None):
-    if reduce not in (None, "void"):
+    if reduce not in (None, "void") or _has_symbolic_slice(slices):
         return None
     # A scalar overwrite with two detached operands must not acquire
     # a gradient edge from the temporary slice-assignment output.

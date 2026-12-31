@@ -50,6 +50,8 @@ namespace jittor
         uint64_t workspaceSize = 0;
         aclOpExecutor *executor;
         bool is_group_op = false;
+        bool payload_copy = false;
+        void checkPayloadTypes(size_t first = 0) const;
 
         std::vector<std::vector<int64_t>> &inputShapes;
         std::vector<std::vector<int64_t>> &outputShapes;

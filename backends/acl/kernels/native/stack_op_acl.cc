@@ -33,10 +33,13 @@ namespace jittor
 {
     StackOpRunner::StackOpRunner() : BaseOpRunner("Stack")
     {
+        payload_copy = true;
     }
 
     void StackOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        checkPayloadTypes();
+        if (!out_[0]->num) return;
         auto input_num = in_.size();
         std::vector<aclTensor *> stackTensorList = {};
         for (int i = 0; i < input_num; i++)

@@ -1,19 +1,24 @@
 import jittor as jt
-from ._code import acl_code, canonical_dtype_name
+from ._code import apply_adjoint, acl_code, canonical_dtype_name
 
 
 class CumsumACL(jt.Function):
     def execute(self, input, dim=-1):
         if canonical_dtype_name(input.dtype) == "bool":
             raise NotImplementedError("CumsumACL is not implemented for Bool")
+        if not -input.ndim <= dim < input.ndim:
+            raise IndexError("cumsum dimension out of range")
         self.dim = dim
         return acl_code(
             "Cumsum", [input], output_dtypes=[input.dtype],
-            output_shapes=[input.shape], attributes={"dim": dim},
+            output_shapes=[input.shape], attributes={"dim": self.dim},
         )[0]
 
     def grad(self, grad_output):
-        kwargs = dict(output_dtypes=[grad_output.dtype], output_shapes=[grad_output.shape])
-        flipped = acl_code("Flip", [grad_output], attributes={"axes": [self.dim]}, **kwargs)[0]
-        cumulative = acl_code("Cumsum", [flipped], attributes={"dim": self.dim}, **kwargs)[0]
-        return acl_code("Flip", [cumulative], attributes={"axes": [self.dim]}, **kwargs)[0]
+        if grad_output is None:
+            return None
+        from .flip_op import FlipACL
+
+        flipped = apply_adjoint(FlipACL(), grad_output, [self.dim])
+        cumulative = apply_adjoint(CumsumACL(), flipped, self.dim)
+        return apply_adjoint(FlipACL(), cumulative, [self.dim])

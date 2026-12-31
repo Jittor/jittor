@@ -19,7 +19,7 @@ _AXIS_GATHER_PROGRAMS = {}
 def _single_axis_gather_spec(x, slices):
     """The verified 310P inference subset, before any new-axis removal."""
     if (not jt.flags.no_grad or not soc_name().startswith("Ascend310P")
-            or canonical_dtype_name(x.dtype) not in ("float16", "float32")):
+            or canonical_dtype_name(x.dtype) not in ("float16", "float32", "complex64")):
         return None
     items = expand_slices(slices, x.ndim)
     if items is None or len(items) != x.ndim:
@@ -79,7 +79,7 @@ def _single_axis_index_select_spec(x, slices):
     if not jt.flags.no_grad:
         if x_dtype not in ("float16", "bfloat16", "float32"):
             return None
-    elif x_dtype not in ("float16", "bfloat16", "float32", "int32", "int64", "uint8", "bool"):
+    elif x_dtype not in ("float16", "bfloat16", "float32", "int32", "int64", "uint8", "bool", "complex64"):
         return None
     items = expand_slices(slices, x.ndim)
     if items is None or len(items) != x.ndim:
@@ -137,7 +137,7 @@ def _leading_fancy_index_acl(x, slices):
     if x.ndim < 1 or x.ndim > 8 or any(int(s) <= 0 for s in x.shape):
         return None
     x_dt = canonical_dtype_name(x.dtype)
-    if x_dt not in ("float16", "bfloat16", "float32", "int32", "int64", "uint8", "bool"):
+    if x_dt not in ("float16", "bfloat16", "float32", "int32", "int64", "uint8", "bool", "complex64"):
         return None
     items = list(slices) if isinstance(slices, tuple) else [slices]
     if not items or len(items) > x.ndim:

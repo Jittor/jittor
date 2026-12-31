@@ -443,6 +443,10 @@ def _constant_scalar(value, dtype):
     dtype keeps the cast.
     """
     name = _jittor_dtype_name(dtype)
+    if name == "complex64" and not isinstance(value, Var):
+        # Construct both lanes directly, preserving even signed zeros and
+        # existing complex64 NaN payloads without a device cast.
+        return array(np.asarray(value, dtype=np.complex64))
     builder = _CONSTANT_PY_TYPES.get(name)
     if builder is None:
         scalar = unary(value, dtype)

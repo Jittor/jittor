@@ -5,12 +5,39 @@
 // ***************************************************************
 #include "bindings/pyjt/fast/py_fast_internal.h"
 #include "runtime/backend.h"
+#include <cstring>
 #if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)
 #include "bindings/pyjt/fast/py_cuda_decode_decl.h"
 #endif
 
 namespace jittor {
 using namespace compat_fast_detail;
+
+#ifdef IS_ACL
+bool acl_pending_complex_zero(Var* x) {
+    // A real-valued zero test would lose signed zeros or imaginary bits.
+    auto* expand = x->input();
+    if (!expand || !expand->is_op(op_ids::broadcast_to())
+            || expand->_inputs.size() != 1 || op_has_control_deps(expand))
+        return false;
+    auto* scalar = expand->input(0);
+    if (!scalar || scalar->is_finished() || scalar->num != 1
+            || scalar->dtype() != ns_complex64 || scalar->size != 8)
+        return false;
+    auto version = scalar->peek_storage_version();
+    if (version && (version->value.load(std::memory_order_relaxed)
+            || version->externally_visible.load(std::memory_order_relaxed)))
+        return false;
+    auto* op = scalar->input();
+    if (!op || !op->is_op(op_ids::array()) || op_has_control_deps(op))
+        return false;
+    auto* arr = static_cast<ArrayOp*>(op);
+    const uint64_t zero = 0;
+    if (!arr->host_value_known() || std::memcmp(arr->ptr<char>(), &zero, sizeof(zero)))
+        return false;
+    return true;
+}
+#endif
 
 PyObject* acl_eager_gather_py(PyObject* x_obj, int64 dim, PyObject* idx_obj) {
 #ifdef IS_ACL
@@ -39,6 +66,8 @@ PyObject* acl_eager_gather_py(PyObject* x_obj, int64 dim, PyObject* idx_obj) {
         if (a != d && iv->shape[a] > xv->shape[a]) Py_RETURN_NONE;
     }
     if (iv->dtype() != ns_int64 && iv->dtype() != ns_int32) Py_RETURN_NONE;
+    if (xv->dtype().is_complex() && (xv->dtype() != ns_complex64 || iv->num > INT64_MAX / 8))
+        Py_RETURN_NONE;
     VarPtr out;
     {
         FastEagerCudaScope scope(x_dev, true);

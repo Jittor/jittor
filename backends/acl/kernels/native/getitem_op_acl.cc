@@ -39,10 +39,13 @@ namespace jittor
 {
     MaskedSelectOpRunner::MaskedSelectOpRunner() : BaseOpRunner("MaskedSelect")
     {
+        payload_copy = true;
     }
 
     void MaskedSelectOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        USER_CHECK(in_[0]->dtype() == out_[0]->dtype()) << "ACL MaskedSelect payload dtype mismatch";
+        USER_CHECK(in_[1]->dtype() == ns_bool) << "Expected bool mask";
         ret = aclnnMaskedSelectGetWorkspaceSize(inputTensors[0], inputTensors[1], outputTensors[0], &workspaceSize, &executor);
 
         launch(ret, aclnnMaskedSelect, true);
@@ -51,14 +54,17 @@ namespace jittor
 
     IndexOpRunner::IndexOpRunner() : BaseOpRunner("Index")
     {
+        payload_copy = true;
     }
 
     void IndexOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
-        auto input_num = in_.size();
-        USER_CHECK(input_num > 1) << "ACL indexing requires at least one index";
-        auto indices = take_tensor_list(
-            aclCreateTensorList(inputTensors.data() + 1, input_num - 1), inputTensors, 1);
+        USER_CHECK(in_[0]->dtype() == out_[0]->dtype()) << "ACL Index payload dtype mismatch";
+        for (size_t i = 1; i < in_.size(); ++i) {
+            const auto dt = in_[i]->dtype();
+            USER_CHECK(dt == ns_int32 || dt == ns_int64 || dt == ns_bool) << "Invalid ACL Index dtype";
+        }
+        auto indices = take_index_list(inputTensors, 1);
         ret = aclnnIndexGetWorkspaceSize(inputTensors[0], indices.get(), outputTensors[0], &workspaceSize, &executor);
 
         launch(ret, aclnnIndex, true);
@@ -67,10 +73,13 @@ namespace jittor
 
     GatherV2OpRunner::GatherV2OpRunner() : BaseOpRunner("GatherV2")
     {
+        payload_copy = true;
     }
 
     void GatherV2OpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        USER_CHECK(in_[0]->dtype() == out_[0]->dtype()) << "ACL GatherV2 payload dtype mismatch";
+        USER_CHECK(in_[1]->dtype() == ns_int32 || in_[1]->dtype() == ns_int64) << "Expected integer index";
         auto attr = dynamic_cast<GatherAttr *>(op_attr.get());
         USER_CHECK(attr && in_.size() == 2 && inputShapes[1].size() == 1)
             << "ACL single-axis GatherV2 requires a one-dimensional index";
@@ -275,10 +284,12 @@ namespace jittor
 
     SliceV2OpRunner::SliceV2OpRunner() : BaseOpRunner("SliceV2")
     {
+        payload_copy = true;
     }
 
     void SliceV2OpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        USER_CHECK(in_[0]->dtype() == out_[0]->dtype()) << "ACL SliceV2 payload dtype mismatch";
         auto attr = dynamic_cast<StrideAttr *>(op_attr.get());
         USER_CHECK(attr && attr->begins.size() == attr->axes.size()
                    && attr->ends.size() == attr->axes.size()
@@ -308,12 +319,12 @@ namespace jittor
         // was a write-only `output` whose zero-fill Jittor did not track as a
         // dependency, so it could be ordered after this accumulate or reuse a
         // stale buffer -> wrong, run-order-dependent gradients.
-        auto input_num = in_.size();
+        USER_CHECK(in_[0]->dtype() != ns_complex64 && out_[0]->dtype() != ns_complex64)
+            << "Complex IndexPut accumulation requires float component addition";
+        auto indexTensorListInput = take_index_list(inputTensors, 1);
         zeroOutput(0);
-        USER_CHECK(input_num > 1) << "ACL indexing requires at least one index";
-        auto indexTensorListInput = take_tensor_list(
-            aclCreateTensorList(inputTensors.data() + 1, input_num - 1), inputTensors, 1);
-        ret = aclnnIndexPutImplGetWorkspaceSize(outputTensors[0], indexTensorListInput.get(), inputTensors[0], accumulate, true, &workspaceSize, &executor);
+        ret = aclnnIndexPutImplGetWorkspaceSize(outputTensors[0], indexTensorListInput.get(),
+            inputTensors[0], accumulate, /*unsafe=*/false, &workspaceSize, &executor);
 
         launch(ret, aclnnIndexPutImpl, true);
 
@@ -322,6 +333,7 @@ namespace jittor
 
     StridedSliceAssignV2OpRunner::StridedSliceAssignV2OpRunner() : BaseOpRunner("StridedSliceAssignV2")
     {
+        payload_copy = true;
     }
 
     SpatialPadOpRunner::SpatialPadOpRunner() : BaseOpRunner("ReflectionPad2d")
@@ -465,7 +477,9 @@ namespace jittor
 
     void StridedSliceAssignV2OpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        USER_CHECK(in_[0]->dtype() == out_[0]->dtype()) << "ACL StridedSliceAssignV2 payload dtype mismatch";
         auto attr = dynamic_cast<StrideAttr *>(op_attr.get());
+        if (!out_[0]->num) return;
         USER_CHECK(attr && attr->begins.size() == attr->axes.size()
                    && attr->ends.size() == attr->axes.size()
                    && attr->steps.size() == attr->axes.size())
@@ -478,6 +492,7 @@ namespace jittor
         {
             CHECK(in_.size() == 2);
             CHECK(inputShapes[1] == outputShapes[0]);
+            CHECK(in_[1]->dtype() == out_[0]->dtype());
             CHECK(in_[1]->is_contiguous());
             CHECK(in_[1]->size == out_[0]->size);
             // Forward partial assignment reads the full base as a tracked
@@ -499,7 +514,7 @@ namespace jittor
         bool can_strided_copy =
             out_[0]->is_contiguous()
             && in_[0]->dtype() == out_[0]->dtype()
-            && !out_[0]->dtype().is_complex()
+            && (!out_[0]->dtype().is_complex() || out_[0]->dtype() == ns_complex64)
             && rank >= 1 && rank <= 8
             && inputShapes[0].size() == rank;
         vector<int64_t> view_shape;
@@ -534,6 +549,10 @@ namespace jittor
                 if (e < 0) e = 0;
                 if (e > dim_sz) e = dim_sz;
                 int64_t len = (e > b) ? (1 + (e - b - 1) / step) : 0;
+                if (!len || step > INT64_MAX / out_strides[ax]) {
+                    can_strided_copy = false;
+                    break;
+                }
                 view_offset += b * out_strides[ax];
                 view_shape[ax] = len;
                 view_strides[ax] = out_strides[ax] * step;
@@ -547,7 +566,7 @@ namespace jittor
                 return;
             int64_t storage_len = out_[0]->num;
             std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)> dst_view(
-                aclCreateTensor(view_shape.data(), rank, get_dtype(out_[0]->dtype()),
+                aclCreateTensor(view_shape.data(), rank, acl_payload_dtype(out_[0]),
                                 view_strides.data(), view_offset, aclFormat::ACL_FORMAT_ND,
                                 &storage_len, 1, out_[0]->mem_ptr), aclDestroyTensor);
             if (dst_view)
