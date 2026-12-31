@@ -471,8 +471,11 @@ def _isinf_acl(x):
 
 def _isfinite_acl(x):
     import jittor as jt
+    from .._core.var import device_scope_like
     x = x if isinstance(x, Var) else jt.array(x)
-    if not x.dtype.is_float(): return jt.ones(x.shape, "bool")
+    if not x.dtype.is_float():
+        with device_scope_like(x, prefer_reference=True):
+            return jt.ones(x.shape, "bool")
     if not _ieee_acl():
         pos, neg = _inf_masks_acl(x)
         return jt.logical_not(jt.logical_or(pos, neg))
@@ -518,7 +521,9 @@ def _classify(x, predicate, acl_body, integral):
         imag = _classify(x.imag, predicate, acl_body, integral)
         return (real & imag) if predicate == "isfinite" else (real | imag)
     if not x.dtype.is_float():
-        return (jt.ones if integral else jt.zeros)(x.shape, "bool")
+        from .._core.var import device_scope_like
+        with device_scope_like(x, prefer_reference=True):
+            return (jt.ones if integral else jt.zeros)(x.shape, "bool")
     return select_kernel("misc.classify", x)(x, predicate, acl_body)
 
 

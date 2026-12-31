@@ -775,7 +775,7 @@ def _detached_values(data, Var, dtypes):
             return data
         return [_detached_values(d, Var, dtypes) for d in data]
     if isinstance(data, Var):
-        value = data.detach().numpy()
+        value = data._jt_host_numpy()
         dtypes.append(value.dtype)
         return value.reshape(()) if value.size == 1 else value
     return data
@@ -940,6 +940,12 @@ def _infer_meta_data_spec(data, np_mod, default_float_ds, need_dtype=True):
 def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False, **kw):
     if kw:
         raise TypeError(f"tensor() got an unexpected keyword argument '{next(iter(kw))}'")
+    _src_np_elem_strides = None
+    if isinstance(data, _numpy.ndarray):
+        _validate_numpy_array_for_torch(data, caller="tensor")
+        if (not data.flags.c_contiguous and data.ndim >= 2 and data.size > 0
+                and all(st % data.dtype.itemsize == 0 for st in data.strides)):
+            _src_np_elem_strides = tuple(int(st // data.dtype.itemsize) for st in data.strides)
     g = compatibility_owner(jt)
     Var = g.Var
     if (not requires_grad and not pin_memory and device is not None
@@ -1162,6 +1168,14 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
                         "torch/installers/tensor/__init__.py tensor: "
                         "setattr(v, '_jittor_torch_pinned', True)", exc,
                         "is_pinned() will report False for a tensor created with pin_memory=True")
+        if _src_np_elem_strides is not None and not meta and not pin_memory:
+            _shp = tuple(int(d) for d in v.shape)
+            if _is_non_overlapping_and_dense(_shp, _src_np_elem_strides):
+                _max_elem = sum((d - 1) * st for d, st in zip(_shp, _src_np_elem_strides) if d > 1)
+                _buf = g.empty((_max_elem + 1,), dtype=v.dtype, device=v.device)
+                _sv = _buf.as_strided(_shp, _src_np_elem_strides, 0)
+                _sv.copy_(v)
+                v = _sv.detach()
         if requires_grad and not (v.is_floating_point() or v.is_complex()):
             raise RuntimeError("Only Tensors of floating point and complex dtype can require gradients")
         v.requires_grad_(bool(requires_grad))
@@ -1200,6 +1214,13 @@ def as_tensor(data, dtype=None, device=None):
             if _device_is_cuda(device):
                 return _move_to_cuda_index(_make_cuda_resident(r, force=True, device=device), g.device(device))
             return r
+        if isinstance(data, _numpy.ndarray) and not meta:
+            _validate_numpy_array_for_torch(data, caller="as_tensor")
+            arr_ds = _NUMPY_TO_JT_DTYPE.get(data.dtype)
+            want_ds = _dtype_to_str(dtype) if dtype is not None else arr_ds
+            eff_dev = _default_device() if device is None else device
+            if arr_ds is not None and want_ds == arr_ds and (eff_dev is None or _device_is_cpu(eff_dev)):
+                return from_numpy(data)
         return tensor(data, dtype=dtype, device=device)
 
 
@@ -1260,25 +1281,121 @@ def asarray(obj, *, dtype=None, device=None, copy=None, requires_grad=False):
     return r
 
 
-def from_numpy(arr, *, device=None):
+_NUMPY_TO_JT_DTYPE = {
+    _numpy.dtype("bool"): "bool",
+    _numpy.dtype("uint8"): "uint8",
+    _numpy.dtype("int8"): "int8",
+    _numpy.dtype("uint16"): "uint16",
+    _numpy.dtype("int16"): "int16",
+    _numpy.dtype("uint32"): "uint32",
+    _numpy.dtype("int32"): "int32",
+    _numpy.dtype("uint64"): "uint64",
+    _numpy.dtype("int64"): "int64",
+    _numpy.dtype("float16"): "float16",
+    _numpy.dtype("float32"): "float32",
+    _numpy.dtype("float64"): "float64",
+    _numpy.dtype("complex64"): "complex64",
+    _numpy.dtype("complex128"): "complex128",
+}
+
+
+def _validate_numpy_array_for_torch(arr, *, caller="from_numpy"):
+    del caller
+    if not isinstance(arr, _numpy.ndarray):
+        raise TypeError(f"expected np.ndarray (got {type(arr).__name__})")
+    if arr.dtype.itemsize > 1 and not arr.dtype.isnative:
+        raise ValueError(
+            "given numpy array has byte order different from the native byte order. "
+            "Conversion between byte orders is currently not supported."
+        )
+    if arr.dtype not in _NUMPY_TO_JT_DTYPE:
+        raise TypeError(
+            f"can't convert np.ndarray of type {arr.dtype}. The only supported types are: "
+            "float64, float32, float16, complex64, complex128, int64, int32, int16, int8, uint8, and bool."
+        )
+    if any(s < 0 for s in arr.strides):
+        raise ValueError(
+            "At least one stride in the given numpy array is negative, and tensors with negative "
+            "strides are not currently supported. (You can probably work around this by making a "
+            "copy of your array  with array.copy().)"
+        )
+
+
+def _is_non_overlapping_and_dense(sizes, strides):
+    if len(sizes) <= 1:
+        return len(sizes) == 0 or sizes[0] <= 1 or strides[0] == 1
+    extent = 1
+    for axis in sorted(range(len(sizes)), key=lambda i: strides[i]):
+        if sizes[axis] > 1:
+            if strides[axis] != extent:
+                return False
+            extent *= sizes[axis]
+    return True
+
+
+def _import_numpy_zero_copy(arr, *, warn_readonly=True):
+    import ctypes as _ctypes
+    import warnings as _warnings
+
     g = compatibility_owner(jt)
     Var = g.Var
-    with tensor_frontend(Var, device=device if device is not None else "cpu"):
-        if (type(arr) is _numpy.ndarray and arr.dtype.kind in 'fiuc'
-                and arr.dtype.itemsize <= 8 and arr.dtype.isnative
-                and arr.flags.writeable and arr.flags.c_contiguous
-                and hasattr(arr, '__dlpack__')):
-            # A contiguous NumPy CPU array can supply its capsule directly.
-            # The native importer validates it and retains the storage owner.
-            v = jt.core.from_dlpack_capsule(arr.__dlpack__()).stop_grad()
-        else:
-            v = _array_keep_dtype(arr)
-        v.requires_grad_(False)
-        if _device_is_cpu(device):
+    base_arr = _numpy.asarray(arr) if type(arr) is not _numpy.ndarray else arr
+    if not base_arr.flags.writeable and warn_readonly:
+        _warnings.warn(
+            "The given NumPy array is not writable, and PyTorch does not support non-writable "
+            "tensors. This means writing to this tensor will result in undefined behavior. "
+            "You may want to copy the array to protect its data or make it writable before "
+            "converting it to a tensor.",
+            UserWarning,
+            stacklevel=3,
+        )
+    with tensor_frontend(Var, device="cpu"):
+        if (base_arr.flags.writeable and base_arr.flags.c_contiguous
+                and base_arr.dtype.kind in "fiuc" and base_arr.dtype.itemsize <= 8
+                and hasattr(base_arr, "__dlpack__")):
+            v = jt.core.from_dlpack_capsule(base_arr.__dlpack__()).stop_grad()
+            v.requires_grad_(False)
+            v.__dict__["_numpy_base_ref"] = arr
+            if base_arr.ndim == 0:
+                v._torch_0d = True
             return _make_cpu_resident(v)
-        if _device_is_cuda(device):
-            return _move_to_cuda_index(_make_cuda_resident(v, force=True, device=device), g.device(device))
-        return v
+
+        shape = tuple(int(d) for d in base_arr.shape)
+        itemsize = int(base_arr.dtype.itemsize)
+        ptr = int(base_arr.__array_interface__["data"][0])
+        if base_arr.size == 0 or ptr == 0:
+            v = g.empty(shape, dtype=getattr(g, _NUMPY_TO_JT_DTYPE[base_arr.dtype]), device="cpu")
+            v.requires_grad_(False)
+            return _make_cpu_resident(v)
+        elem_strides = tuple(int(st // itemsize) for st in base_arr.strides)
+        max_elem = sum((d - 1) * st for d, st in zip(shape, elem_strides) if d > 1)
+        span_elems = max_elem + 1
+        raw_buf = (_ctypes.c_char * (span_elems * itemsize)).from_address(ptr)
+        dl_np_dt = _numpy.dtype(_numpy.uint8) if base_arr.dtype == _numpy.bool_ else base_arr.dtype
+        flat_rw = _numpy.ndarray(shape=(span_elems,), dtype=dl_np_dt, buffer=raw_buf)
+        if dl_np_dt.itemsize <= 8 and dl_np_dt.kind in "fiuc" and hasattr(flat_rw, "__dlpack__"):
+            v_flat = jt.core.from_dlpack_capsule(flat_rw.__dlpack__()).stop_grad()
+        else:
+            # complex128 (16 bytes): import as 2*span_elems float64 zero-copy then reinterpret_view
+            f64_rw = _numpy.ndarray(shape=(span_elems, 2), dtype=_numpy.float64, buffer=raw_buf)
+            v_f64 = jt.core.from_dlpack_capsule(f64_rw.__dlpack__()).stop_grad()
+            v_flat = jt.reinterpret_view(v_f64, (span_elems,), "complex128")
+            flat_rw = (flat_rw, f64_rw, v_f64)
+        if base_arr.dtype == _numpy.bool_:
+            v_flat = jt.reinterpret_view(v_flat, (span_elems,), "bool")
+        if base_arr.ndim == 0:
+            v = v_flat.reshape(())
+            v._torch_0d = True
+        else:
+            v = v_flat.as_strided(shape, elem_strides, 0)
+        v.requires_grad_(False)
+        v.__dict__["_numpy_base_ref"] = (arr, base_arr, raw_buf, flat_rw, v_flat)
+        return _make_cpu_resident(v)
+
+
+def from_numpy(ndarray):
+    _validate_numpy_array_for_torch(ndarray, caller="from_numpy")
+    return _import_numpy_zero_copy(ndarray, warn_readonly=True)
 
 
 def frombuffer(buffer, *, dtype, count=-1, offset=0, requires_grad=False):

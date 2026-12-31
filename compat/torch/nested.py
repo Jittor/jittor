@@ -293,7 +293,7 @@ class _StridedNestedTensor(_NestedTensorBase):
     def __reduce__(self):
         return (
             _rebuild_strided_nested_tensor,
-            ([(t.detach().cpu().numpy(), _jittor_dtype_name(t.dtype)) for t in self._tensors],),
+            ([(t._jt_host_numpy(), _jittor_dtype_name(t.dtype)) for t in self._tensors],),
         )
 
     def __repr__(self):
@@ -396,7 +396,7 @@ class NestedTensor(_NestedTensorBase):
             stored_lengths = None if lengths is None else _as_meta_tensor(lengths)
 
         offs = [int(x) for x in np.asarray(
-            offsets.detach().cpu().numpy()).reshape(-1)]
+            offsets._jt_host_numpy()).reshape(-1)]
         result = cls.__new__(cls)
         result._ragged_idx = eff_jagged_dim
         result._values = values
@@ -465,9 +465,9 @@ class NestedTensor(_NestedTensorBase):
         offs = offsets_host
         if offs is None:
             offs = [int(x) for x in np.asarray(
-                self._offsets.detach().cpu().numpy()).reshape(-1)]
+                self._offsets._jt_host_numpy()).reshape(-1)]
         lens = None if lengths is None else [int(x) for x in
-            np.asarray(lengths.detach().cpu().numpy()).reshape(-1)]
+            np.asarray(lengths._jt_host_numpy()).reshape(-1)]
         if lens is not None and len(lens) != len(offs) - 1:
             raise ValueError("lengths must contain one entry per nested sample")
         tensors = []
@@ -565,7 +565,7 @@ class NestedTensor(_NestedTensorBase):
             return t[tail] if tail else t
 
         if isinstance(item, jt.Var):
-            arr = np.asarray(cast(Any, item).detach().cpu().numpy())
+            arr = np.asarray(cast(Any, item)._jt_host_numpy())
             if arr.ndim == 0:
                 return _tensor_item(self._tensors[int(arr)])
             indices = np.flatnonzero(arr).tolist() if arr.dtype == np.bool_ else [int(x) for x in arr.reshape(-1)]
@@ -642,10 +642,7 @@ class NestedTensor(_NestedTensorBase):
         return out
 
     def __reduce__(self):
-        return (
-            _rebuild_nested_tensor,
-            ([(t.detach().cpu().numpy(), _jittor_dtype_name(t.dtype)) for t in self._tensors], self._ragged_idx),
-        )
+        return (_rebuild_nested_tensor, ([(t._jt_host_numpy(), _jittor_dtype_name(t.dtype)) for t in self._tensors], self._ragged_idx))
 
     def __repr__(self):
         return f"NestedTensor(values={self._values}, offsets={self._offsets})"

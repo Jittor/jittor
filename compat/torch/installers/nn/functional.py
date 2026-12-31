@@ -158,7 +158,7 @@ def _run_sparse_grad_embedding(weight, input, padding_idx, forward_fn, *, max_no
             if int(saved_inp.numel()) == 0:
                 uniq_np = _np.empty((0,), dtype=_np.int64)
             else:
-                idx_np = _np.asarray(saved_inp.numpy(), dtype=_np.int64).reshape(-1)
+                idx_np = _np.asarray(saved_inp._jt_host_numpy(), dtype=_np.int64).reshape(-1)
                 valid = (idx_np >= 0) & (idx_np < num_emb)
                 if pad_i is not None:
                     valid &= (idx_np != pad_i)
@@ -1590,9 +1590,9 @@ def _ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0,
     from jittor._core.var import device_scope_like
     lp_dtype = _dtype_to_str(log_probs.dtype)
     def _ints(v):
-        return [int(x) for x in (v.numpy().reshape(-1) if isinstance(v, jt.Var) else _np_ctc.asarray(v).reshape(-1))]
+        return [int(x) for x in (v._jt_host_numpy().reshape(-1) if isinstance(v, jt.Var) else _np_ctc.asarray(v).reshape(-1))]
     in_lens, tgt_lens = _ints(input_lengths), _ints(target_lengths)
-    tnp = targets.numpy() if isinstance(targets, jt.Var) else _np_ctc.asarray(targets)
+    tnp = targets._jt_host_numpy() if isinstance(targets, jt.Var) else _np_ctc.asarray(targets)
     flat = (tnp.ndim == 1)
     def _shift(v, k):
         if k <= 0:

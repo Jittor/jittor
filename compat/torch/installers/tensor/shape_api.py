@@ -230,7 +230,7 @@ def _bitcast(self, dt):
     if reinterpret_view is not None and ds in _np_view_of:
         result = reinterpret_view(self, shape, ds)
         return result._set_dtype_view_of(self)
-    return jt.array(_np.ascontiguousarray(self.numpy()).view(npd))
+    return jt.array(_np.ascontiguousarray(self._jt_host_numpy()).view(npd))
 
 
 #: `src/bindings/pyjt/py_compat_fast.h`'s `_fast_view`, once the tensor

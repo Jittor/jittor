@@ -747,7 +747,7 @@ def _make_cuda_resident(v, force=False, inplace=False, device=None):
             return out
         except EXPECTED as exc:
             swallowed("torch/types.py _make_cuda_resident: if (not inplace) and loc == 'cpu':", exc)
-    arr = v.numpy()
+    arr = v._jt_host_numpy() if hasattr(v, '_jt_host_numpy') else v.numpy()
     with jt.flag_scope(use_cuda=1):
         out = jt.array(arr)
         out.sync()

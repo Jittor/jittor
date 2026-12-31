@@ -258,7 +258,7 @@ def _coo_pairs_to_dense(indices, values, size):
     with device_scope_like(values, prefer_reference=True), tensor_frontend(owner.Var, device=dev):
         flat = jt.zeros([prod] + tail_shape, dtype=_jittor_dtype_name(values.dtype))
         if nnz > 0:
-            idx_np = _np.asarray(indices.numpy(), dtype=_np.int64).reshape(rank, nnz)
+            idx_np = _np.asarray(indices._jt_host_numpy(), dtype=_np.int64).reshape(rank, nnz)
             linear = _np.zeros(nnz, dtype=_np.int64)
             stride = 1
             for s in range(rank - 1, -1, -1):
@@ -314,8 +314,8 @@ def _merge_add_coo_pairs(s_idx, s_vals, o_idx, o_vals, dst_dt):
     s_nnz = int(s_idx.shape[1])
     o_nnz = int(o_idx.shape[1])
     tail_shape = [int(d) for d in s_vals.shape[1:]]
-    s_np = _np.asarray(s_idx.numpy(), dtype=_np.int64).reshape(sparse_dim, s_nnz)
-    o_np = _np.asarray(o_idx.numpy(), dtype=_np.int64).reshape(sparse_dim, o_nnz)
+    s_np = _np.asarray(s_idx._jt_host_numpy(), dtype=_np.int64).reshape(sparse_dim, s_nnz)
+    o_np = _np.asarray(o_idx._jt_host_numpy(), dtype=_np.int64).reshape(sparse_dim, o_nnz)
     i = 0
     j = 0
     out_coords = []
@@ -397,7 +397,7 @@ def _coalesce_coo_pairs(indices, values):
             merged_idx = jt.empty((0, 1), dtype="int64")
             merged_vals = values.sum(dim=0).reshape([1] + tail_shape)
             return merged_idx, merged_vals
-        idx_np = _np.asarray(indices.numpy(), dtype=_np.int64).reshape(sparse_dim, nnz)
+        idx_np = _np.asarray(indices._jt_host_numpy(), dtype=_np.int64).reshape(sparse_dim, nnz)
         order = _np.lexsort(idx_np[::-1])
         sorted_idx = idx_np[:, order]
         diff = (sorted_idx[:, 1:] != sorted_idx[:, :-1]).any(axis=0)
@@ -682,7 +682,7 @@ class _SparseCOO:
                 cols = jt.empty((0,), dtype="int64")
                 out_vals = vals.clone()
             else:
-                rows_np = _np.asarray(idx[0].numpy(), dtype=_np.int64).reshape(nnz)
+                rows_np = _np.asarray(idx[0]._jt_host_numpy(), dtype=_np.int64).reshape(nnz)
                 counts = _np.bincount(rows_np, minlength=nrows)
                 crow_np = _np.zeros(nrows + 1, dtype=_np.int64)
                 crow_np[1:] = _np.cumsum(counts, dtype=_np.int64)
@@ -721,7 +721,7 @@ class _SparseCOO:
         tail_shape = list(shp[sdim:])
         owner = compatibility_owner(jt)
         dev = vals.device
-        idx_np = _np.asarray(idx.numpy(), dtype=_np.int64).reshape(sdim, nnz) if nnz > 0 else _np.empty((sdim, 0), dtype=_np.int64)
+        idx_np = _np.asarray(idx._jt_host_numpy(), dtype=_np.int64).reshape(sdim, nnz) if nnz > 0 else _np.empty((sdim, 0), dtype=_np.int64)
         k_sp = min(len(checked), sdim)
         if nnz > 0 and k_sp > 0:
             mask = _np.ones(nnz, dtype=bool)
@@ -1371,7 +1371,7 @@ def sparse_coo_tensor(indices=None, values=None, size=None, dtype=None, device=N
     if size is not None:
         full = [int(s) for s in size]
     else:
-        idx_np = indices.numpy().astype("int64").reshape(rank, nnz)
+        idx_np = indices._jt_host_numpy().astype("int64").reshape(rank, nnz)
         full = [int(idx_np[s].max()) + 1 if nnz > 0 else 0 for s in range(rank)] + tail
     coalesced = nnz < 2 if is_coalesced is None else bool(is_coalesced)
     if should_check:
@@ -1417,8 +1417,8 @@ def _sparse_coo_matmul_coo(left: _SparseCOO, right: _SparseCOO) -> _SparseCOO:
                 size=(m, n), dtype=l_vals.dtype, device=dev,
                 is_coalesced=True, check_invariants=False,
             )
-        l_np = _np.asarray(l_idx.numpy(), dtype=_np.int64).reshape(2, l_nnz)
-        r_np = _np.asarray(r_idx.numpy(), dtype=_np.int64).reshape(2, r_nnz)
+        l_np = _np.asarray(l_idx._jt_host_numpy(), dtype=_np.int64).reshape(2, l_nnz)
+        r_np = _np.asarray(r_idx._jt_host_numpy(), dtype=_np.int64).reshape(2, r_nnz)
         # Group right entries by row index k.
         by_k = {}
         for r_pos in range(r_nnz):
@@ -1589,7 +1589,7 @@ def sparse_softmax(input, dim, *, dtype=None):
             ex = jt.exp(vals - mx)
             sm = ex / ex.sum(dim=0, keepdims=True)
         else:
-            idx_np = _np.asarray(idx.numpy(), dtype=_np.int64).reshape(sdim, nnz)
+            idx_np = _np.asarray(idx._jt_host_numpy(), dtype=_np.int64).reshape(sdim, nnz)
             keys = idx_np[other_axes]
             order = _np.lexsort(keys[::-1])
             sorted_keys = keys[:, order]
@@ -1603,7 +1603,7 @@ def sparse_softmax(input, dim, *, dtype=None):
             gid_np = _np.empty(nnz, dtype=_np.int64)
             gid_np[order] = sorted_gid
             # Compute group-wise max in numpy/device safely, then differentiable exp / index_add sum.
-            vals_np = _np.asarray(vals.detach().numpy())
+            vals_np = _np.asarray(vals._jt_host_numpy())
             grp_max_np = _np.full((num_groups,) + vals_np.shape[1:], -_np.inf, dtype=vals_np.dtype)
             _np.maximum.at(grp_max_np, gid_np, vals_np)
             gid_v = jt.array(gid_np).int64()
