@@ -244,10 +244,11 @@ def test_fullgraph_decorator_preserves_metadata_and_refuses_before_execution():
 
 def test_aten_overload_queries_do_not_dispatch_or_register_probed_names():
     packet = torch.ops.aten.mm
-    assert packet.overloads() == ["default", "out"]
+    expected = ["default", "out", "dtype_out", "dtype"]
+    assert packet.overloads() == expected
     assert packet.out.overloadpacket is packet
     packet.overloads().append("extra")
-    assert packet.overloads() == ["default", "out"]
+    assert packet.overloads() == expected
     assert torch.ops.aten.no_such_matrix_op.overloads() == []
     left = torch.tensor([[2.0, 3.0]], device="cpu")
     right = torch.tensor([[4.0], [5.0]], device="cpu")

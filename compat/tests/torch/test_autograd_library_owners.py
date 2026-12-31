@@ -87,7 +87,8 @@ def test_library_real_cpu_dispatch_registered_backward_and_schema():
     # resident tensor would look for a kernel this test never registered.
     x = torch.tensor([2., 3.], requires_grad=True, device="cpu")
     out = torch.ops.owner_gradient.cube(x)
-    np.testing.assert_array_equal(out.numpy(), [8, 27])
+    assert out.requires_grad
+    np.testing.assert_array_equal(out.detach().numpy(), [8, 27])
     dx, = torch.autograd.grad(out.sum(), x)
     np.testing.assert_array_equal(dx.numpy(), [12, 27])
 
