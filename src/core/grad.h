@@ -45,6 +45,7 @@ int get_autograd_policy();
 EXTERN_LIB std::atomic<int> step_backward_probe_active_count;
 void note_step_backward_probe_no_grad_changed(bool enabled);
 void note_step_backward_probe_grad_enabled_work();
+void apply_tensor_hook(Var* var, VarPtr& gradient);
 // @pyjt(_begin_step_backward_probe)
 uint64 begin_step_backward_probe();
 // @pyjt(_step_backward_probe_is_internal_no_grad)
@@ -106,6 +107,23 @@ inline bool is_backward_leaf(Var* v) {
 }
 
 bool current_grad_retain_graph();
+EXTERN_LIB std::atomic<int32> saved_tensors_hooks_active_count;
+EXTERN_LIB std::atomic<int32> autograd_node_hooks_active_count;
+
+bool maybe_pack_op_saved_tensors(Op* op);
+void cleanup_op_autograd_hooks(int64 op_id) noexcept;
+
+// @pyjt(_set_saved_tensors_hook_callbacks)
+void set_saved_tensors_hook_callbacks(PyObject* pack_runner, PyObject* unpack_runner, PyObject* cleanup_runner);
+// @pyjt(_set_saved_tensors_hooks_active)
+void set_saved_tensors_hooks_active(int delta);
+// @pyjt(_set_autograd_node_hook_callbacks)
+void set_autograd_node_hook_callbacks(PyObject* prehook_runner, PyObject* posthook_runner, PyObject* has_hook_fn);
+// @pyjt(_set_autograd_node_hooks_active)
+void set_autograd_node_hooks_active(int delta);
+// @pyjt(_grad_fn_info)
+PyObject* grad_fn_info(VarHolder* vh);
+
 EXTERN_LIB void erase_released_var_targets(int64 var_id);
 
 vector<VarPtr> grad(

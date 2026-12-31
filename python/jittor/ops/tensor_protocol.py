@@ -30,7 +30,14 @@ def __iter__(x):
 
 
 def __contains__(x, key):
-    return bool((x == key).any())
+    if not isinstance(key, (Var, int, float, bool, complex, np.number, np.bool_)):
+        raise RuntimeError(
+            f"Tensor.__contains__ only supports Tensor or scalar, but you passed in a {type(key)}."
+        )
+    res = x == key
+    if isinstance(res, bool):
+        return res
+    return bool(res.any())
 
 
 def new(x, *args):
@@ -41,6 +48,8 @@ def new(x, *args):
 
 
 def __index__(x):
+    if int(x.numel()) != 1 or not (x.dtype.is_int() or x.dtype.is_bool()):
+        raise TypeError("only integer tensors of a single element can be converted to an index")
     return int(x.item())
 
 

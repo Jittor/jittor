@@ -172,15 +172,77 @@ __device__ __forceinline__ float t0_min_f32(float a, float b) { return ((a < b) 
 __device__ __forceinline__ double t0_max_f64(double a, double b) { return ((a > b) | (a != a)) ? a : b; }
 __device__ __forceinline__ double t0_min_f64(double a, double b) { return ((a < b) | (a != a)) ? a : b; }
 
+__device__ __forceinline__ int64_t t0_pow_int_i64(int64_t base, int64_t exp) {
+    if (exp == 0LL) return 1LL;
+    if (base == 1LL) return 1LL;
+    if (base == -1LL) return (exp & 1LL) ? -1LL : 1LL;
+    if (exp < 0LL) return 0LL;
+    if (base == 0LL) return 0LL;
+    uint64_t res = 1ULL;
+    uint64_t b = static_cast<uint64_t>(base);
+    uint64_t e = static_cast<uint64_t>(exp);
+    while (e > 0ULL) {
+        if (e & 1ULL) res *= b;
+        e >>= 1;
+        if (e > 0ULL) b *= b;
+    }
+    return static_cast<int64_t>(res);
+}
 __device__ __forceinline__ float t0_signed_pow_f32(float x, float y) {
+    if (y == 2.0f) return x * x;
+    if (y == 1.0f) return x;
+    if (y == 0.0f) return 1.0f;
+    if (y == 3.0f) return (x * x) * x;
+    if (y == -1.0f) return 1.0f / x;
     if (x < 0.0f && ::floorf(y) == y)
         return ::powf(-x, y) * (::fmodf(y, 2.0f) != 0.0f ? -1.0f : 1.0f);
     return ::powf(x, y);
 }
+__device__ __forceinline__ float t0_signed_pow_f32_i64(float x, int64_t y) {
+    if (y == 2LL) return x * x;
+    if (y == 1LL) return x;
+    if (y == 0LL) return 1.0f;
+    if (y == 3LL) return (x * x) * x;
+    if (y == -1LL) return 1.0f / x;
+    const bool odd = (y & 1LL) != 0LL;
+    if (x == 0.0f) {
+        const bool neg = (::signbit(x) != 0) && odd;
+        if (y < 0LL) return neg ? -CUDART_INF_F : CUDART_INF_F;
+        return neg ? -0.0f : 0.0f;
+    }
+    if (x < 0.0f) {
+        float r = ::powf(-x, static_cast<float>(y));
+        return odd ? -r : r;
+    }
+    return ::powf(x, static_cast<float>(y));
+}
 __device__ __forceinline__ double t0_signed_pow_f64(double x, double y) {
+    if (y == 2.0) return x * x;
+    if (y == 1.0) return x;
+    if (y == 0.0) return 1.0;
+    if (y == 3.0) return (x * x) * x;
+    if (y == -1.0) return 1.0 / x;
     if (x < 0.0 && ::floor(y) == y)
         return ::pow(-x, y) * (::fmod(y, 2.0) != 0.0 ? -1.0 : 1.0);
     return ::pow(x, y);
+}
+__device__ __forceinline__ double t0_signed_pow_f64_i64(double x, int64_t y) {
+    if (y == 2LL) return x * x;
+    if (y == 1LL) return x;
+    if (y == 0LL) return 1.0;
+    if (y == 3LL) return (x * x) * x;
+    if (y == -1LL) return 1.0 / x;
+    const bool odd = (y & 1LL) != 0LL;
+    if (x == 0.0) {
+        const bool neg = (::signbit(x) != 0) && odd;
+        if (y < 0LL) return neg ? -CUDART_INF : CUDART_INF;
+        return neg ? -0.0 : 0.0;
+    }
+    if (x < 0.0) {
+        double r = ::pow(-x, static_cast<double>(y));
+        return odd ? -r : r;
+    }
+    return ::pow(x, static_cast<double>(y));
 }
 
 __device__ __forceinline__ float t0_floor_div_f32(float x, float y) {
@@ -457,7 +519,7 @@ __global__ void k_binary_generic(T0BinaryOp op, T0DType tx, T0DType ty, T0DType 
                 case T0BinaryOp::FloorDivide: r = t0_floor_div_f64(a, b); break;
                 case T0BinaryOp::Mod:         r = t0_floor_mod_f64(a, b); break;
                 case T0BinaryOp::Fmod:        r = ::fmod(a, b); break;
-                case T0BinaryOp::Pow:         r = t0_signed_pow_f64(a, b); break;
+                case T0BinaryOp::Pow:         r = t0_is_float(ty) ? t0_signed_pow_f64(a, b) : t0_signed_pow_f64_i64(a, t0_load_i64(y, yi, ty)); break;
                 case T0BinaryOp::Maximum:     r = t0_max_f64(a, b); break;
                 case T0BinaryOp::Minimum:     r = t0_min_f64(a, b); break;
                 default: break;
@@ -473,7 +535,7 @@ __global__ void k_binary_generic(T0BinaryOp op, T0DType tx, T0DType ty, T0DType 
                 case T0BinaryOp::FloorDivide: r = t0_floor_div_f32(a, b); break;
                 case T0BinaryOp::Mod:         r = t0_floor_mod_f32(a, b); break;
                 case T0BinaryOp::Fmod:        r = ::fmodf(a, b); break;
-                case T0BinaryOp::Pow:         r = t0_signed_pow_f32(a, b); break;
+                case T0BinaryOp::Pow:         r = t0_is_float(ty) ? t0_signed_pow_f32(a, b) : t0_signed_pow_f32_i64(a, t0_load_i64(y, yi, ty)); break;
                 case T0BinaryOp::Maximum:     r = t0_max_f32(a, b); break;
                 case T0BinaryOp::Minimum:     r = t0_min_f32(a, b); break;
                 default: break;
@@ -490,7 +552,7 @@ __global__ void k_binary_generic(T0BinaryOp op, T0DType tx, T0DType ty, T0DType 
                 case T0BinaryOp::FloorDivide: r = t0_floor_div_signed<int32_t>(a, b); break;
                 case T0BinaryOp::Mod:         r = t0_floor_mod_signed<int32_t>(a, b); break;
                 case T0BinaryOp::Fmod:        r = (b == 0 || b == -1) ? 0 : (a % b); break;
-                case T0BinaryOp::Pow:         r = static_cast<int32_t>(t0_signed_pow_f64((double)a, (double)b)); break;
+                case T0BinaryOp::Pow:         r = static_cast<int32_t>(t0_pow_int_i64(t0_load_i64(x, xi, tx), t0_load_i64(y, yi, ty))); break;
                 case T0BinaryOp::Maximum:     r = a > b ? a : b; break;
                 case T0BinaryOp::Minimum:     r = a < b ? a : b; break;
                 case T0BinaryOp::BitwiseAnd:  r = a & b; break;
@@ -512,7 +574,7 @@ __global__ void k_binary_generic(T0BinaryOp op, T0DType tx, T0DType ty, T0DType 
                 case T0BinaryOp::FloorDivide: r = t0_floor_div_signed<int64_t>(a, b); break;
                 case T0BinaryOp::Mod:         r = t0_floor_mod_signed<int64_t>(a, b); break;
                 case T0BinaryOp::Fmod:        r = (b == 0 || b == -1) ? 0 : (a % b); break;
-                case T0BinaryOp::Pow:         r = static_cast<int64_t>(t0_signed_pow_f64((double)a, (double)b)); break;
+                case T0BinaryOp::Pow:         r = t0_pow_int_i64(a, b); break;
                 case T0BinaryOp::Maximum:     r = a > b ? a : b; break;
                 case T0BinaryOp::Minimum:     r = a < b ? a : b; break;
                 case T0BinaryOp::BitwiseAnd:  r = a & b; break;
@@ -560,7 +622,7 @@ __global__ void k_binary_generic(T0BinaryOp op, T0DType tx, T0DType ty, T0DType 
                     if (tz == T0DType::I8) r = (b == 0 || (int8_t)b == -1) ? 0 : ((int8_t)a % (int8_t)b);
                     else r = (b == 0) ? 0 : ((uint8_t)a % (uint8_t)b);
                     break;
-                case T0BinaryOp::Pow:         r = static_cast<int32_t>(t0_signed_pow_f64((double)a, (double)b)); break;
+                case T0BinaryOp::Pow:         r = static_cast<int32_t>(t0_pow_int_i64(t0_load_i64(x, xi, tx), t0_load_i64(y, yi, ty))); break;
                 case T0BinaryOp::Maximum:     r = a > b ? a : b; break;
                 case T0BinaryOp::Minimum:     r = a < b ? a : b; break;
                 case T0BinaryOp::BitwiseAnd:  r = a & b; break;

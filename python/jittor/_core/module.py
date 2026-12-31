@@ -11,7 +11,14 @@ import jittor_core as _jittor_core
 from jittor_core import Var, ops
 _TRY_COLLECT_MODULE_PARAMS = getattr(_jittor_core, "_try_collect_module_params", None)
 _FLUSH_AT_MODULE_BOUNDARY = getattr(_jittor_core, "_flush_at_module_boundary", None)
-from .hooks import _ModuleBackwardHooks, _RemovableHandle, grad_hooker
+from .hooks import (
+    _LEGACY_BWD_SENTINEL,
+    _ModuleBackwardHooks,
+    _RemovableHandle,
+    _legacy_bwd_hook_active,
+    attach_legacy_backward_hooks,
+    grad_hooker,
+)
 
 #: jittor's flags object and the automatic-replay policy, bound on first use.
 #: This module is imported while jittor is still being built up, so neither
@@ -241,6 +248,7 @@ _GLOBAL_FORWARD_PRE_HOOKS = OrderedDict()
 _GLOBAL_FORWARD_HOOKS = OrderedDict()
 _GLOBAL_HOOK_META = {}
 _GLOBAL_HOOK_LISTENERS = []
+_MODULE_REGISTRATION_HOOK = None
 
 
 def _notify_global_hook_listeners():
@@ -1152,6 +1160,7 @@ class Module:
         # missing or empty, which is all `__call__` asks.
         d = self.__dict__
         return (d.get("_forward_pre_hooks") or d.get("_forward_hooks")
+                or d.get("_backward_hooks")
                 or d.get("_input_backward_hooks")
                 or d.get("_output_backward_hooks")
                 or d.get("_full_backward_hooks"))
@@ -1174,6 +1183,18 @@ class Module:
         self.__dict__["_forward_pre_hooks"] = value
         self.__dict__["_hook_table_created"] = True
 
+    _is_full_backward_hook = None
+
+    def _sync_legacy_backward_sentinel(self):
+        bwd = self.__dict__.get("_backward_hooks")
+        out = self.__dict__.get("_output_backward_hooks")
+        if bwd:
+            if out is None:
+                out = self._hooks("_output_backward_hooks", create=True)
+            out[_LEGACY_BWD_SENTINEL] = None
+        elif out is not None and _LEGACY_BWD_SENTINEL in out:
+            out.pop(_LEGACY_BWD_SENTINEL, None)
+
     @property
     def _backward_hooks(self):
         return self._hooks("_backward_hooks", create=True)
@@ -1182,6 +1203,7 @@ class Module:
     def _backward_hooks(self, value):
         self.__dict__["_backward_hooks"] = value
         self.__dict__["_hook_table_created"] = True
+        self._sync_legacy_backward_sentinel()
 
     @property
     def _backward_pre_hooks(self):
@@ -1317,26 +1339,39 @@ class Module:
                     func, _info = self._unpack_hook(key, entry, meta)
                     args = grad_hooker(args, func)
             full_hooks = self._hooks("_full_backward_hooks")
-            if full_hooks:
-                from .flags import flags
-                if not flags.no_grad:
-                    full = _ModuleBackwardHooks(
-                        self,
-                        tuple(self._unpack_hook(k, e, meta)[0] for k, e in full_hooks.items()),
-                    )
-                    args = full.wrap_inputs(args)
+            legacy_bwd_hooks = self._hooks("_backward_hooks")
+            from .flags import flags
+            grad_enabled = not flags.no_grad
+            if full_hooks and grad_enabled:
+                full = _ModuleBackwardHooks(
+                    self,
+                    tuple(self._unpack_hook(k, e, meta)[0] for k, e in full_hooks.items()),
+                )
+                args = full.wrap_inputs(args)
             # NB: do NOT wrap the forward in no_grad when `_requires_grad` is False.
             # torch's requires_grad_(False) freezes parameters, it does not stop the
             # forward from building the autograd graph; gating here severs grad for
             # re-enabled sub-params (LoRA adapters) and upstream trainables. Freezing is
             # enforced at the parameter level (see Module.requires_grad_).
-            ret = self._dispatch_call(*args, **kw)
+            if legacy_bwd_hooks and grad_enabled:
+                token = _legacy_bwd_hook_active.set(True)
+                try:
+                    ret = self._dispatch_call(*args, **kw)
+                finally:
+                    _legacy_bwd_hook_active.reset(token)
+            else:
+                ret = self._dispatch_call(*args, **kw)
             meta = self.__dict__.get("_hook_meta") or _EMPTY_HOOK_INFO
             bohooks = self._hooks("_output_backward_hooks")
-            if bohooks:
+            real_bohooks = (
+                [(k, e) for k, e in bohooks.items() if k != _LEGACY_BWD_SENTINEL]
+                if bohooks
+                else ()
+            )
+            if real_bohooks:
                 if len(kw):
                     LOG.w("backward hook not support kw")
-                for key, entry in list(bohooks.items()):
+                for key, entry in real_bohooks:
                     func, _info = self._unpack_hook(key, entry, meta)
                     if isinstance(ret, Var):
                         ret = grad_hooker((ret,), func)[0]
@@ -1371,7 +1406,17 @@ class Module:
             if always:
                 self._run_always_call_forward_hooks(always, args, kw, exc, ret)
             raise
-        return full.wrap_outputs(ret) if full is not None else ret
+        if full is not None:
+            ret = full.wrap_outputs(ret)
+        if legacy_bwd_hooks and grad_enabled:
+            meta = self.__dict__.get("_hook_meta") or _EMPTY_HOOK_INFO
+            legacy_funcs = tuple(
+                self._unpack_hook(k, e, meta)[0]
+                for k, e in list(legacy_bwd_hooks.items())
+            )
+            if legacy_funcs:
+                ret = attach_legacy_backward_hooks(self, args, ret, legacy_funcs)
+        return ret
 
     def register_forward_hook(self, func, *, prepend=False, with_kwargs=False, always_call=False):
         ''' Register a forward function hook that will be called after Module.execute.
@@ -1464,22 +1509,25 @@ Arguments of hook are defined as::
 
 Returns a handle that removes both halves.
         '''
-        _grad_output = None
-        def bohook(grad_output):
-            nonlocal _grad_output
-            _grad_output = grad_output
-        def bihook(grad_input):
-            return func(self, grad_input, _grad_output)
-        bi = self.register_input_backward_hook(bihook)
-        bo = self.register_output_backward_hook(bohook)
-        def _remove_both():
-            bi.remove()
-            bo.remove()
-        return _RemovableHandle(_remove_both, bi.id)
+        if self._is_full_backward_hook is True:
+            raise RuntimeError(
+                "Cannot use both regular backward hooks and full backward hooks on a single Module. "
+                "Please use only one of them."
+            )
+        self.__dict__["_is_full_backward_hook"] = False
+        raw_handle = self._add_hook("_backward_hooks", func)
+        self._sync_legacy_backward_sentinel()
+
+        def _remove_legacy():
+            raw_handle.remove()
+            self._sync_legacy_backward_sentinel()
+
+        return _RemovableHandle(_remove_legacy, raw_handle.id)
 
     def remove_backward_hook(self):
         ''' Removes the backward input and output hooks.
         '''
+        self.__dict__.pop("_backward_hooks", None)
         self.remove_input_backward_hook()
         self.remove_output_backward_hook()
 

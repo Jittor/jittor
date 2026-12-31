@@ -48,7 +48,7 @@ def _torch_norm_impl(input, p="fro", dim=None, keepdim=False, dtype=None):
     elif p == "nuc":
         # nuclear norm (sum of singular values) -- rare; fall back to numpy.
         import numpy as _np
-        arr = input.numpy()
+        arr = input._jt_host_numpy()
         return jt.array(_np.linalg.norm(arr, ord="nuc", axis=dim))
     else:
         pv = float(p)

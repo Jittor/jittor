@@ -3,6 +3,7 @@
 import math
 
 import jittor as jt
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 
 def _zero_state(input, hidden_size):
@@ -37,19 +38,20 @@ class LSTMCell(jt.Module):
             output.append(hx)
     >>> output = jt.stack(output, dim=0)
     '''
-    def __init__(self, input_size, hidden_size, bias=True):
+    def __init__(self, input_size, hidden_size, bias=True, device=None, dtype=None):
         super().__init__()
 
         self.hidden_size = hidden_size
         self.bias = bias
 
         k = math.sqrt(1 / hidden_size)
-        self.weight_ih = jt.nn.init.uniform((4 * hidden_size, input_size), 'float32', -k, k)
-        self.weight_hh = jt.nn.init.uniform((4 * hidden_size, hidden_size), 'float32', -k, k)
+        init_dtype = _jittor_dtype_name(dtype) if dtype is not None else 'float32'
+        self.weight_ih = jt.nn.init.uniform((4 * hidden_size, input_size), init_dtype, -k, k)
+        self.weight_hh = jt.nn.init.uniform((4 * hidden_size, hidden_size), init_dtype, -k, k)
 
         if bias:
-            self.bias_ih = jt.nn.init.uniform((4 * hidden_size,), 'float32', -k, k)
-            self.bias_hh = jt.nn.init.uniform((4 * hidden_size,), 'float32', -k, k)
+            self.bias_ih = jt.nn.init.uniform((4 * hidden_size,), init_dtype, -k, k)
+            self.bias_hh = jt.nn.init.uniform((4 * hidden_size,), init_dtype, -k, k)
 
     def execute(self, input, hx = None):
         if hx is None:
@@ -99,7 +101,8 @@ class RNNCell(jt.Module):
             hx = rnn(input[i], hx)
             output.append(hx)
     '''
-    def __init__(self, input_size, hidden_size, bias=True, nonlinearity = "tanh"):
+    def __init__(self, input_size, hidden_size, bias=True, nonlinearity = "tanh",
+                 device=None, dtype=None):
         super().__init__()
 
         self.hidden_size = hidden_size
@@ -107,12 +110,13 @@ class RNNCell(jt.Module):
         self.nonlinearity = nonlinearity
 
         k = math.sqrt(1 / hidden_size)
-        self.weight_ih = jt.nn.init.uniform((hidden_size, input_size), 'float32', -k, k)
-        self.weight_hh = jt.nn.init.uniform((hidden_size, hidden_size), 'float32', -k, k)
+        init_dtype = _jittor_dtype_name(dtype) if dtype is not None else 'float32'
+        self.weight_ih = jt.nn.init.uniform((hidden_size, input_size), init_dtype, -k, k)
+        self.weight_hh = jt.nn.init.uniform((hidden_size, hidden_size), init_dtype, -k, k)
 
         if bias:
-            self.bias_ih = jt.nn.init.uniform((hidden_size,), 'float32', -k, k)
-            self.bias_hh = jt.nn.init.uniform((hidden_size,), 'float32', -k, k)
+            self.bias_ih = jt.nn.init.uniform((hidden_size,), init_dtype, -k, k)
+            self.bias_hh = jt.nn.init.uniform((hidden_size,), init_dtype, -k, k)
 
     def execute(self, input, hx = None):
         if hx is None:
@@ -155,19 +159,20 @@ class GRUCell(jt.Module):
             hx = rnn(input[i], hx)
             output.append(hx)
     '''
-    def __init__(self, input_size, hidden_size, bias=True):
+    def __init__(self, input_size, hidden_size, bias=True, device=None, dtype=None):
         super().__init__()
 
         self.hidden_size = hidden_size
         self.bias = bias
 
         k = math.sqrt(1 / hidden_size)
-        self.weight_ih = jt.nn.init.uniform((3*hidden_size, input_size), 'float32', -k, k)
-        self.weight_hh = jt.nn.init.uniform((3*hidden_size, hidden_size), 'float32', -k, k)
+        init_dtype = _jittor_dtype_name(dtype) if dtype is not None else 'float32'
+        self.weight_ih = jt.nn.init.uniform((3*hidden_size, input_size), init_dtype, -k, k)
+        self.weight_hh = jt.nn.init.uniform((3*hidden_size, hidden_size), init_dtype, -k, k)
 
         if bias:
-            self.bias_ih = jt.nn.init.uniform((3*hidden_size,), 'float32', -k, k)
-            self.bias_hh = jt.nn.init.uniform((3*hidden_size,), 'float32', -k, k)
+            self.bias_ih = jt.nn.init.uniform((3*hidden_size,), init_dtype, -k, k)
+            self.bias_hh = jt.nn.init.uniform((3*hidden_size,), init_dtype, -k, k)
 
     def execute(self, input, hx = None):
         if hx is None:

@@ -425,11 +425,20 @@ def _get_device_module(device_type):
     return getattr(_utilities_context().target_namespace, str(device_type), None)
 
 
+import re as _re_hub_top
 _HUB_DIR_OVERRIDE = None
+_HUB_HASH_REGEX = _re_hub_top.compile(r"-([a-f0-9]*)\.")
+
+
+def _api_hub_get_torch_home():
+    default_home = _os_hub.path.join(
+        _os_hub.getenv("XDG_CACHE_HOME", "~/.cache"), "torch"
+    )
+    return _os_hub.path.expanduser(_os_hub.getenv("TORCH_HOME", default_home))
 
 
 def _hub_dir():
-    return _os_hub.path.expanduser(_os_hub.environ.get("TORCH_HOME", "~/.cache/torch"))
+    return _api_hub_get_torch_home()
 
 
 def _hub_checkpoints_dir():
@@ -467,25 +476,46 @@ def _hub_lock(path):
         yield
 
 
-def _hub_check_trust(root, owner, repo, trust_repo):
-    import sys
-
-    if trust_repo is False:
-        raise RuntimeError("GitHub loading disabled by trust_repo=False")
-    if trust_repo is not True and trust_repo is not None and trust_repo != "check":
+def _hub_check_trust(root, owner, repo, cache_dir_name, legacy_dir_name, trust_repo):
+    if (
+        trust_repo is not True
+        and trust_repo is not False
+        and trust_repo is not None
+        and trust_repo != "check"
+    ):
         raise ValueError('trust_repo must be True, False, "check" or None')
-    name = f"{owner}_{repo}"
+    owner_name = f"{owner}_{repo}"
     path = root / "trusted_list"
     with _hub_lock(root / ".trusted_list.lock"):
-        if owner.lower() in _HUB_OWNERS or (path.exists() and name in path.read_text().splitlines()):
-            return
-        # Treat legacy None as check. Cached code alone is not a trust decision.
-        if trust_repo is not True:
-            if not (sys.stdin and sys.stdin.isatty() and
-                    input(f"Trust code from {owner}/{repo}? [y/N] ").lower() in ("y", "yes")):
-                raise RuntimeError(f"Untrusted repository {owner}/{repo}. Review it before using trust_repo=True")
-        with path.open("a", encoding="utf-8") as stream:
-            stream.write(name + "\n")
+        if not path.exists():
+            path.touch()
+        trusted_repos = tuple(
+            line.strip() for line in path.read_text(encoding="utf-8").splitlines()
+        )
+        trusted_repos_legacy = set(next(_os_hub.walk(str(root)))[1])
+        is_trusted = (
+            owner_name in trusted_repos
+            or cache_dir_name in trusted_repos_legacy
+            or legacy_dir_name in trusted_repos_legacy
+            or owner.lower() in _HUB_OWNERS
+        )
+        if (trust_repo is False) or (trust_repo in ("check", None) and not is_trusted):
+            response = input(
+                f"The repository {owner_name} does not belong to the list of "
+                "trusted repositories and as such cannot be downloaded. Do you "
+                "trust this repository and wish to add it to the trusted list "
+                "of repositories (y/N)?"
+            )
+            if response.lower() in ("y", "yes"):
+                if is_trusted:
+                    print("The repository is already trusted.")
+            elif response.lower() in ("n", "no", ""):
+                raise Exception("Untrusted repository.")
+            else:
+                raise ValueError(f"Unrecognized response {response}.")
+        if not is_trusted:
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(owner_name + "\n")
 
 
 def _hub_github_api(owner, repo, suffix=""):
@@ -559,7 +589,6 @@ def _hub_repo(repo_or_dir, source, force_reload, verbose, trust_repo, skip_valid
         raise ValueError("Invalid GitHub owner or repository")
     root = Path(_api_hub_get_dir()).resolve()
     root.mkdir(parents=True, exist_ok=True)
-    _hub_check_trust(root, owner, repo, trust_repo)
     if ref is None:
         ref = next((b for b in ("main", "master")
                     if not force_reload and (root / f"{owner}_{repo}_{b}" / "hubconf.py").is_file()), None)
@@ -570,6 +599,8 @@ def _hub_repo(repo_or_dir, source, force_reload, verbose, trust_repo, skip_valid
     # Escape separators so a repo/ref pair cannot alias a different cache key.
     cache_ref = quote(ref, safe="").replace("_", "%5F")
     cached = root / f"{owner}_{repo}_{cache_ref}"
+    legacy_name = f"{owner}_{repo}_{ref.replace('/', '_')}"
+    _hub_check_trust(root, owner, repo, cached.name, legacy_name, trust_repo)
     with _hub_lock(root / f".{cached.name}.lock"):
         verified = None if skip_validation else _hub_validate_ref(owner, repo, ref)
         marker = cached / ".hub-verified-sha"
@@ -661,30 +692,56 @@ def _api_hub_load(repo_or_dir, model, *args, source="github", trust_repo="check"
 
 
 def _download_url_to_file(url, dst, hash_prefix=None, progress=True):
-    dst = Path(dst).absolute()
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
-        partial = Path(tmp) / "download.partial"
-        _urlreq_hub.urlretrieve(url, str(partial))
-        if not partial.is_file() or not partial.stat().st_size:
-            raise RuntimeError(f"downloaded empty checkpoint from {url}")
-        partial.replace(dst)
+    import hashlib as _hashlib_hub
+    import shutil as _shutil_hub
+
+    dst_expanded = _os_hub.path.expanduser(str(dst))
+    dst_dir = _os_hub.path.dirname(_os_hub.path.abspath(dst_expanded))
+    req = _urlreq_hub.Request(url, headers={"User-Agent": "torch.hub"})
+    u = _urlreq_hub.urlopen(req)
+    f = tempfile.NamedTemporaryFile(delete=False, dir=dst_dir)
+    sha256 = _hashlib_hub.sha256() if hash_prefix is not None else None
+    try:
+        while True:
+            buffer = u.read(8192)
+            if len(buffer) == 0:
+                break
+            f.write(buffer)
+            if sha256 is not None:
+                sha256.update(buffer)
+        f.close()
+        u.close()
+        if sha256 is not None:
+            digest = sha256.hexdigest()
+            if digest[:len(hash_prefix)] != hash_prefix:
+                raise RuntimeError(
+                    f'invalid hash value (expected "{hash_prefix}", got "{digest}")'
+                )
+        _shutil_hub.move(f.name, dst_expanded)
+    finally:
+        f.close()
+        u.close()
+        if _os_hub.path.exists(f.name):
+            _os_hub.remove(f.name)
 
 
 def _load_state_dict_from_url(url, model_dir=None, map_location=None, progress=True,
                               check_hash=False, file_name=None, weights_only=False):
+    import sys as _sys_dl
+
     if model_dir is None:
         model_dir = _hub_checkpoints_dir()
     _os_hub.makedirs(model_dir, exist_ok=True)
-    filename = file_name or _os_hub.path.basename(_urlparse_hub(url).path)
+    parts = _urlparse_hub(url)
+    filename = file_name or _os_hub.path.basename(parts.path)
     cached_file = _os_hub.path.join(model_dir, filename)
-    if (not _os_hub.path.isfile(cached_file)) or _os_hub.path.getsize(cached_file) == 0:
-        if _os_hub.path.exists(cached_file):
-            try:
-                _os_hub.remove(cached_file)
-            except OSError as exc:
-                swallowed("torch/installers/utilities.py _load_state_dict_from_url: _os_hub.remove(cached_file)", exc)
-        _download_url_to_file(url, cached_file, progress=progress)
+    if not _os_hub.path.exists(cached_file):
+        _sys_dl.stdout.write(f'Downloading: "{url}" to {cached_file}\n')
+        hash_prefix = None
+        if check_hash:
+            r = _HUB_HASH_REGEX.search(filename)
+            hash_prefix = r.group(1) if r else None
+        _download_url_to_file(url, cached_file, hash_prefix, progress=progress)
     return _utilities_context().target_namespace.load(cached_file, map_location=map_location, weights_only=weights_only)
 
 
@@ -1192,7 +1249,10 @@ class RemovableHandle:
         return False
 
 
-class DLDeviceType:
+import enum as _enum_dl
+
+
+class DLDeviceType(_enum_dl.IntEnum):
     """DLPack device type enum matching ``torch.utils.dlpack.DLDeviceType``."""
     kDLCPU = 1
     kDLCUDA = 2
@@ -1217,18 +1277,47 @@ def to_dlpack(tensor):
 
 def from_dlpack(ext_tensor, *, device=None, copy=None):
     """Import a tensor from a DLPack capsule or ``__dlpack__`` producer."""
+    import numpy as _np
     from ..frontend import tensor_frontend
     from ..types import _make_cpu_resident
+    from .tensor import _import_numpy_zero_copy, _is_non_overlapping_and_dense, _validate_numpy_array_for_torch
+
     target = get_install_context(jt).target_namespace
+    if isinstance(ext_tensor, _np.ndarray) and not ext_tensor.flags.writeable and copy in (None, False):
+        _validate_numpy_array_for_torch(ext_tensor, caller="from_dlpack")
+        result = _import_numpy_zero_copy(ext_tensor, warn_readonly=False)
+        if device is not None:
+            result = result.to(device=device)
+        result.requires_grad_(False)
+        return result
+
+    src_strides = None
+    if copy is True and isinstance(ext_tensor, jt.Var) and not ext_tensor._storage_is_contiguous() and int(ext_tensor.numel()) > 0:
+        src_strides = tuple(int(s) for s in ext_tensor.stride())
+    elif copy is True and isinstance(ext_tensor, _np.ndarray) and not ext_tensor.flags.c_contiguous and ext_tensor.size > 0:
+        itemsize = int(ext_tensor.dtype.itemsize)
+        if all(st >= 0 and st % itemsize == 0 for st in ext_tensor.strides):
+            src_strides = tuple(int(st // itemsize) for st in ext_tensor.strides)
+
     with tensor_frontend(target.Tensor, default_placement=False):
         result = jt.from_dlpack(ext_tensor, copy=copy)
         if not isinstance(result, target.Tensor):
             result = target.Tensor(result)
-            result.stop_grad()
+        result.stop_grad()
+        result.requires_grad_(False)
     if result.dlpack_device()[0] == DLDeviceType.kDLCPU:
         result = _make_cpu_resident(result, inplace=True)
     if device is not None:
         result = result.to(device=device)
+    if src_strides is not None and _is_non_overlapping_and_dense(tuple(int(d) for d in result.shape), src_strides):
+        shp = tuple(int(d) for d in result.shape)
+        max_elem = sum((d - 1) * st for d, st in zip(shp, src_strides) if d > 1)
+        buf = target.empty((max_elem + 1,), dtype=result.dtype, device=result.device)
+        strided = buf.as_strided(shp, src_strides, 0)
+        strided.copy_(result)
+        strided.requires_grad_(False)
+        return strided
+    result.requires_grad_(False)
     return result
 
 
@@ -1255,10 +1344,10 @@ def _to_numpy_for_compare(value):
     if isinstance(value, jt.Var):
         name = str(value.dtype)
         if "bfloat16" in name:
-            return value.float().numpy()
-        return value.numpy()
+            return value.float()._jt_host_numpy()
+        return value._jt_host_numpy() if hasattr(value, '_jt_host_numpy') else value.numpy()
     if hasattr(value, "numpy") and callable(value.numpy):
-        return value.numpy()
+        return value._jt_host_numpy() if hasattr(value, '_jt_host_numpy') else value.numpy()
     return np.asarray(value)
 
 
@@ -1556,9 +1645,14 @@ def _api_python_dispatch__disable_current_modes():
 
 
 def _api_hub_get_dir():
+    if _os_hub.getenv("TORCH_HUB"):
+        warnings.warn(
+            "TORCH_HUB is deprecated, please use env TORCH_HOME instead",
+            stacklevel=2,
+        )
     if _HUB_DIR_OVERRIDE is not None:
         return _HUB_DIR_OVERRIDE
-    return _os_hub.path.join(_hub_dir(), 'hub')
+    return _os_hub.path.join(_api_hub_get_torch_home(), "hub")
 
 
 def _api_g_compiled_with_cxx11_abi():
@@ -1666,7 +1760,6 @@ def _api_g_set_num_interop_threads(*args, **kwargs):
 
 _UTILITY_PLACEHOLDERS = frozenset((
     FakeTensor, FakeTensorMode, FunctionalTensor, TorchDispatchMode,
-    FlopCounterMode,
     _api_fake_tensor_unset_fake_temporarily, _api_fake_tensor_is_fake,
     _api_python_dispatch__get_current_dispatch_mode,
     _api_g_set_num_threads, _api_g_set_num_interop_threads,
@@ -1688,7 +1781,7 @@ def _register_utility_fidelity(ctx):
                       if placeholder else
                       "Existing utility behavior retained; restricted arguments and external dependency behavior may differ from PyTorch.")
             if implementation in (_download_url_to_file, _load_state_dict_from_url):
-                detail = "Download/cache facade; hash-prefix/check_hash verification is not implemented."
+                detail = "Download/cache facade with SHA-256 hash_prefix/check_hash verification."
             register_fidelity(namespace + "." + name, implementation,
                               Fidelity.UNIMPLEMENTED if placeholder else Fidelity.APPROXIMATE, detail)
 
@@ -1816,13 +1909,12 @@ def install(ctx):
     hub.list = _api_hub_list
     hub.help = _api_hub_help
     hub.load = _api_hub_load
-    import re as _re_hub
-    hub.HASH_REGEX = _re_hub.compile(r"-([a-f0-9]*)\\.")
+    hub.HASH_REGEX = _HUB_HASH_REGEX
     hub.tqdm = _tqdm_hub
     hub.urlparse = _urlparse_hub
     hub.urlopen = _urlreq_hub.urlopen
     hub.Request = _urlreq_hub.Request
-    hub._get_torch_home = hub.get_dir
+    hub._get_torch_home = _api_hub_get_torch_home
     g.hub = hub
     _modules.setdefault("torch.hub", hub)
 
@@ -2000,9 +2092,19 @@ def install(ctx):
         _modules["torch._subclasses.functional_tensor"] = _functional_tensor
         setattr(g, "_subclasses", _subclasses)
     if "torch.utils.flop_counter" not in _modules:
+        from jittor.compat.torch import flop_counter as _torch_flop_counter
+        _torch_flop_counter.ensure_default_formulas(g)
         _flop_counter = _types2.ModuleType("torch.utils.flop_counter")
-        _flop_counter.FlopCounterMode = FlopCounterMode
+        for _fc_name in _torch_flop_counter.__all__:
+            setattr(_flop_counter, _fc_name, getattr(_torch_flop_counter, _fc_name))
         _modules["torch.utils.flop_counter"] = _flop_counter
+        register_api_bindings(
+            _flop_counter,
+            "torch.utils.flop_counter",
+            ("FlopCounterMode", "register_flop_formula"),
+            Fidelity.APPROXIMATE,
+            "Operator FLOP counting for matmul/mm/bmm/addmm/baddbmm/linear/conv/CUDA-SDPA and registered torch.ops formulas.",
+        )
     g.utils.flop_counter = _modules["torch.utils.flop_counter"]
     if "torch.utils.benchmark" not in _modules:
         _bench = _types2.ModuleType("torch.utils.benchmark")
@@ -2016,10 +2118,20 @@ def install(ctx):
         _bench.Measurement = _torch_benchmark.Measurement
         _bench.TaskSpec = _torch_benchmark.TaskSpec
         _bench.Compare = _torch_benchmark.Compare
+        _bench.Language = _torch_benchmark.Language
+        _bench.Colorize = _torch_benchmark.Colorize
+        _bench.select_unit = _torch_benchmark.select_unit
+        _bench.trim_sigfig = _torch_benchmark.trim_sigfig
+        _bench.ordered_unique = _torch_benchmark.ordered_unique
         _bench_common.Measurement = _torch_benchmark.Measurement
         _bench_common.TaskSpec = _torch_benchmark.TaskSpec
+        _bench_common.select_unit = _torch_benchmark.select_unit
+        _bench_common.trim_sigfig = _torch_benchmark.trim_sigfig
+        _bench_common.ordered_unique = _torch_benchmark.ordered_unique
         _bench_timer.Timer = _torch_benchmark.Timer
+        _bench_timer.Language = _torch_benchmark.Language
         _bench_compare.Compare = _torch_benchmark.Compare
+        _bench_compare.Colorize = _torch_benchmark.Colorize
         _bench_utils.common = _bench_common
         _bench_utils.timer = _bench_timer
         _bench_utils.compare = _bench_compare

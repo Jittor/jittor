@@ -126,7 +126,7 @@ struct FP16OpType : OpByType {
             {"erf", "(($1) std::erf(($2)))"},
             {"erfinv", "(jittor::_erfinv($2))"},
             {"cast", "(($1)($2))"},
-            {"pow", "std::pow(($2),($4))"},
+            {"pow", "jittor::_cpu_pow_as<$1>(($2),($4))"},
             // `jittor::_max`/`_min`, not `std::max`/`std::min`: the same
             // NumPy/torch NaN rule the float32 table uses. `std::max(a, b)` is
             // `a < b ? b : a`, so every comparison against a NaN is false and
@@ -212,7 +212,9 @@ struct FP16OpType : OpByType {
         else
             ret = lookup(cpu_map, args.at(0));
         if (is_cuda) {
-            if (args[1] == "float32" && !both_map.count(args.at(0))) {
+            if ((args[1] == "float32"
+                    || (args[0] == "pow" && args[1] == "float64"))
+                    && !both_map.count(args.at(0))) {
                 ret = lookup(common_op_type_cuda_map, args.at(0));
             }
             if (rocm_bf16) {
@@ -245,12 +247,22 @@ struct FP16OpType : OpByType {
                 args[1] == "bool" && (args.at(0) == "logical_and" ||
                                       args.at(0) == "logical_or" ||
                                       args.at(0) == "logical_xor");
+            auto is_integral_dtype = [](const string& dt) {
+                return dt == "int8" || dt == "int16" || dt == "int32" || dt == "int64"
+                    || dt == "uint8" || dt == "uint16" || dt == "uint32" || dt == "uint64";
+            };
+            const bool pow_preserve_int_exp =
+                args[0] == "pow" && args.size() >= 6 && is_integral_dtype(args[5])
+                && (args[1] == "float16" || args[1] == "bfloat16"
+                    || args[1] == "float32" || args[1] == "float64");
             if (!logical_result) {
                 if (args[1] == "float16" ||
                     args[1] == "bfloat16" ||
-                    args[1] == "float32")
+                    args[1] == "float32" ||
+                    (args[0] == "pow" && args[1] == "float64"))
                 {
                     for (int i=3; i<args.size(); i+=2) {
+                        if (pow_preserve_int_exp && i == 5) continue;
                         if (args[i] != args[1]) {
                             ret = replace(ret, "$"+S(i-1),
                                 cast_arg(args[1], i));

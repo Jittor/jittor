@@ -258,7 +258,7 @@ class tensor_frontend:
                 from .types import active_device_context
                 _active_device_context = active_device_context
             requested = active_device_context()
-            if requested is None and default_device() == "meta":
+            if requested is None and str(default_device()).split(":", 1)[0] == "meta":
                 requested = "meta"
             if requested is not None:
                 meta = (getattr(requested, "type", None) or str(requested).split(":", 1)[0]) == "meta"
@@ -352,13 +352,6 @@ class _TensorMeta(_TensorIdentityMeta):
             from .installers.tensor.subclass_support import ensure_subclass_tf_protocol
             ensure_subclass_tf_protocol(cls)
         return cls
-
-    def __getattribute__(cls, name):
-        val = super().__getattribute__(name)
-        if name != "__dict__" and type.__getattribute__(cls, "__dict__").get("_torch_unbound_tf_enabled", False):
-            from .installers.tensor.subclass_support import get_unbound_tensor_attr
-            return get_unbound_tensor_attr(cls, name, val)
-        return val
 
     def __call__(cls, *args, **kwargs):
         backend = vars(cls).get("_frontend_backend")
@@ -500,8 +493,7 @@ def tensor_as_subclass(self, cls):
 
 
 class _ParameterMeta(_TensorMeta):
-    """Keep static hook lookup for native linear and PyTorch's Parameter instance check."""
-    __getattribute__ = type.__getattribute__
+    """Metaclass matching PyTorch's Parameter isinstance check for tensor subclasses."""
 
     def __instancecheck__(cls, instance):
         if cls.__dict__.get("_torch_is_base_parameter", False):
@@ -517,7 +509,8 @@ def parameter_new(cls, data=None, requires_grad=True):
     tensor_type = cls._frontend_result_type
     if (data is not None and isinstance(data, tensor_type)
             and type(data) not in (backend.Var, tensor_type, cls)):
-        # Preserve custom tensor subclasses such as TorchAO Int8Tensor through detach().
+        # Custom Tensor subclass (e.g. TorchAO Int8Tensor): preserve subclass
+        # identity through detach().requires_grad_() and mark _is_param = True.
         t = data.detach()
         t.requires_grad_(bool(requires_grad))
         if type(t) is not type(data):
@@ -636,12 +629,13 @@ def reduce_tensor(value):
         raise NotImplementedError(
             "multiprocessing shared-memory views are not supported; "
             "send the shared base tensor and create the view in the child")
-    return (
-        rebuild_tensor,
-        (type(value), value.numpy(), _jittor_dtype_name(value.dtype), value.requires_grad,
-         str(value.device)),
-        _python_state(value),
-    )
+    is_meta = bool(getattr(value, "_is_meta", False))
+    return (rebuild_tensor, (
+        type(value), tuple(int(d) for d in value.shape) if is_meta else value.numpy(),
+        _jittor_dtype_name(value.dtype), value.requires_grad,
+        "meta" if is_meta else str(value.device),
+        tuple(int(s) for s in value.stride()) if is_meta else None,
+    ), _python_state(value))
 
 
 def _shared_numpy_dtype(dtype):
@@ -749,15 +743,14 @@ def rebuild_shared_tensor(tensor_type, name, shape, dtype, requires_grad):
     return value
 
 
-def rebuild_tensor(tensor_type, array, dtype, requires_grad, device=None):
-    # Rebuild the holder without rerunning an application subclass's __init__;
-    # pickle restores its Python state after this object has entered the memo.
+def rebuild_tensor(tensor_type, array, dtype, requires_grad, device=None, strides=None):
+    # Rebuild the holder without rerunning an application subclass's __init__.
     backend = tensor_type._frontend_backend
     with tensor_frontend(tensor_type, device=device):
-        value = backend.array(array, dtype=dtype)
-        # Freshly reconstructed tensors (e.g. bfloat16 cast from float32) may
-        # record a producer under enabled gradients; deepcopy/unpickle must
-        # yield a leaf, so cut any construction edge before restoring requires_grad.
+        value = (backend.core.meta_empty(list(array), dtype, list(strides))
+                 if device == "meta" and strides is not None
+                 else backend.array(array, dtype=dtype))
+        # Cut any construction edge (e.g. bfloat16 cast) before restoring requires_grad.
         value = backend.Var.stop_grad(value)
         set_requires_grad_raw(backend, value, requires_grad)
     return value
@@ -768,8 +761,12 @@ def deepcopy_tensor(value, memo):
         raise RuntimeError("Only Tensors created explicitly by the user (graph leaves) support the deepcopy protocol at the moment")
     from copy import deepcopy
     from .tensor_object_state import TensorObjectState, get_tensor_object_state
-    result = rebuild_tensor(type(value), value.numpy(), _jittor_dtype_name(value.dtype),
-                            value.requires_grad, str(value.device))
+    is_meta = bool(getattr(value, "_is_meta", False))
+    result = rebuild_tensor(
+        type(value), tuple(int(d) for d in value.shape) if is_meta else value.numpy(),
+        _jittor_dtype_name(value.dtype), value.requires_grad,
+        "meta" if is_meta else str(value.device),
+        tuple(int(s) for s in value.stride()) if is_meta else None)
     memo[id(value)] = result
     state = _python_state(value)
     original_state = get_tensor_object_state(value)
@@ -777,12 +774,7 @@ def deepcopy_tensor(value, memo):
     result.__dict__.update(deepcopy(state, memo))
     if original_state is None:
         return result
-    # The copy owns new storage, as torch's does. A `.data` alias must not
-    # survive pointing at the *original* holder -- `weight = deepcopy(
-    # base.weight.data); weight += delta` then wrote through `base` and dropped
-    # delta's gradient edge, which is how PEFT's SHiRA adapter builds its
-    # dense weight -- while an alias that named this tensor itself follows into
-    # the copy, which is the state contract the frontend publishes.
+    # The copy owns new storage; a `.data` alias must not point back to `value`.
     copied = TensorObjectState()
     self_owner = original_state.data_owner is value
     copied.data_owner = result if self_owner else None

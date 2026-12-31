@@ -66,8 +66,12 @@ void scan_cpu(ScanOp& op, int64 outer, int64 length, int64 inner) {
                 const int64 i = (row * length + t) * inner + d;
                 T before = acc;
                 if (b) {
-                    T a = op.reverse ? (k ? T(x[i + inner]) : T(0)) : T(x[i]);
-                    acc = a * acc + T(b[i]);
+                    if (k == 0) {
+                        acc = T(b[i]);
+                    } else {
+                        T a = op.reverse ? T(x[i + inner]) : T(x[i]);
+                        acc = a * acc + T(b[i]);
+                    }
                 } else {
                     acc = (!op.exclusive && k == 0) ? T(x[i]) : combine(acc, T(x[i]), op.kind);
                 }
@@ -137,26 +141,85 @@ void ScanOp::run() {
     }
 }
 
+static VarPtr scan_slice_axis(Var* v, int dim, int64 start, int64 stop) {
+    NanoVector sh;
+    for (size_t i = 0; i < v->shape.size(); ++i)
+        sh.push_back(static_cast<int>(i) == dim ? (stop - start) : v->shape[i]);
+    vector<string> indices;
+    indices.reserve(sh.size());
+    for (size_t i = 0; i < sh.size(); ++i)
+        indices.push_back("i" + std::to_string(i));
+    if (start != 0) indices[dim] += "+" + std::to_string(start);
+    return reindex(v, sh, move(indices), 0.0, {}, {});
+}
+
+static VarPtr scan_pad_axis(Var* v, int dim, int64 left_pad, int64 out_len) {
+    NanoVector sh;
+    for (size_t i = 0; i < v->shape.size(); ++i)
+        sh.push_back(static_cast<int>(i) == dim ? out_len : v->shape[i]);
+    vector<string> indices;
+    indices.reserve(sh.size());
+    for (size_t i = 0; i < sh.size(); ++i)
+        indices.push_back("i" + std::to_string(i));
+    if (left_pad != 0) indices[dim] += "-" + std::to_string(left_pad);
+    return reindex(v, sh, move(indices), 0.0, {}, {});
+}
+
+static VarPtr scan_zero_like(Var* v) {
+    vector<string> indices;
+    indices.reserve(v->shape.size());
+    for (size_t i = 0; i < v->shape.size(); ++i)
+        indices.push_back("i" + std::to_string(i));
+    vector<string> ofd = {"1"};
+    return reindex(v, v->shape, move(indices), 0.0, move(ofd), {});
+}
+
 void ScanOp::grads(Var** douts, VarPtr* dins) {
     if (!douts[0]) return;
     // Reverse mode reads a[t+1], so the transpose of either recurrence
-    // needs just the opposite direction. In both cases a[t] joins t-1 to t.
+    // needs just the opposite direction. In both cases a[t] joins t-1 to t,
+    // so a[0] is structurally unused and padded with 0 after multiplication
+    // to avoid 0 * Inf/NaN artifacts.
     auto dh = affine(x, douts[0], dim, !reverse);
-    dins[0] = reverse ? binary(y, previous(dh, dim, false), ns_multiply)
-                      : binary(dh, previous(y, dim, false), ns_multiply);
+    const int64 L = x->shape[dim];
+    if (L <= 1) {
+        dins[0] = scan_zero_like(x);
+    } else {
+        auto lhs = scan_slice_axis(reverse ? y : dh.ptr, dim, 1, L);
+        auto rhs = scan_slice_axis(reverse ? dh.ptr : y, dim, 0, L - 1);
+        auto prod = binary(lhs.ptr, rhs.ptr, ns_multiply);
+        dins[0] = scan_pad_axis(prod.ptr, dim, 1, L);
+    }
     dins[1] = move(dh);
 }
 
 VarPtr ScanOp::grad(Var*, Var* dout, Var*, int) {
     if (kind == Add) return scan(dout, dim, Add, !reverse, exclusive);
-    VarPtr dy = exclusive ? previous(dout, dim, !reverse) : VarPtr(dout);
     if (kind == Mul) {
         // Differentiate h[t] = x[t]*h[t-1] without division, even at zeros.
+        // For exclusive forward mul, x[L-1] is structurally unused; slice to
+        // L-1 before affine/multiply and pad trailing 0 afterward to avoid 0*Inf.
+        const int64 L = x->shape[dim];
+        if (exclusive && !reverse) {
+            if (L <= 1) return scan_zero_like(x);
+            auto x_head = scan_slice_axis(x, dim, 0, L - 1);
+            auto dy_tail = scan_slice_axis(dout, dim, 1, L);
+            auto dh_head = affine(x_head.ptr, dy_tail.ptr, dim, true);
+            auto p_head = scan_slice_axis(y, dim, 0, L - 1);
+            auto dx_head = binary(p_head.ptr, dh_head.ptr, ns_multiply);
+            return scan_pad_axis(dx_head.ptr, dim, 0, L);
+        }
+        if (!reverse) {
+            auto prefix = scan(x, dim, Mul, false, true);
+            auto dh = affine(x, dout, dim, true);
+            return binary(prefix.ptr, dh.ptr, ns_multiply);
+        }
+        VarPtr dy = exclusive ? previous(dout, dim, !reverse) : VarPtr(dout);
         auto prefix = exclusive ? VarPtr(y) : previous(y, dim, reverse, 1);
-        auto dh = reverse ? affine(previous(x, dim, false), dy, dim, false)
-                          : affine(x, dy, dim, true);
+        auto dh = affine(previous(x, dim, false), dy, dim, false);
         return binary(prefix, dh, ns_multiply);
     }
+    VarPtr dy = exclusive ? previous(dout, dim, !reverse) : VarPtr(dout);
     // The latest equal value (including a new NaN) owns the prefix.
     // Sum adjoints back to each winner, stopping at the next winner.
     auto inclusive = exclusive ? scan(x, dim, kind, reverse, false) : VarPtr(y);

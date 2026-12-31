@@ -4426,20 +4426,48 @@ struct Monoid {
         return (kind == 2 ? r.v >= l.v : r.v <= l.v) ? r : l;
     }
 
-    __device__ __forceinline__ S warp(S s, int lane) const {
+    __device__ __forceinline__ bool step_unsafe(S l, S r, S out) const {
+        if constexpr (!std::is_floating_point<T>::value) return false;
+        constexpr T min_normal = sizeof(T) == 8 ? T(2.2250738585072014e-308) : T(1.17549435e-38f);
+        if constexpr (Affine) {
+            if (!isfinite(out.a) || !isfinite(out.v)) return true;
+            if (l.a != T(0) && r.a != T(0) && fabs(out.a) < min_normal) return true;
+            if (r.a != T(0) && l.v != T(0) && fabs(r.a * l.v) < min_normal) return true;
+            return false;
+        } else {
+            if (kind != 1) return false;
+            if (!isfinite(out.v)) return true;
+            if (l.v != T(0) && r.v != T(0) && fabs(out.v) < min_normal) return true;
+            return false;
+        }
+    }
+
+    __device__ __forceinline__ S join_checked(S l, S r, bool& unsafe) const {
+        S out = join(l, r);
+        if constexpr (std::is_floating_point<T>::value) {
+            if (step_unsafe(l, r, out)) unsafe = true;
+        }
+        return out;
+    }
+
+    __device__ __forceinline__ S warp(S s, int lane, bool* unsafe_out = nullptr) const {
+        bool unsafe = false;
         #pragma unroll
         for (int delta = 1; delta < 32; delta *= 2) {
             S left = {__shfl_up_sync(~0u, s.a, delta), __shfl_up_sync(~0u, s.v, delta)};
-            if (lane >= delta) s = join(left, s);
+            if (lane >= delta) s = join_checked(left, s, unsafe);
         }
+        if (unsafe_out && unsafe) *unsafe_out = true;
         return s;
     }
 
     // Publish immutable aggregates before looking back. Readers can pass
     // multiple unfinished predecessors and stop at the first ready prefix.
     // The status word synchronizes both payloads at device scope.
-    __device__ __forceinline__ S lookback(Tile<T>* p, int tile, int64_t stride, S total) const {
+    __device__ __forceinline__ S lookback(Tile<T>* p, int tile, int64_t stride, S total,
+                                          bool* unsafe_out = nullptr) const {
         S carry = identity();
+        bool unsafe = false;
         if (tile) {
             p->aggregate = total;
             __threadfence();
@@ -4450,14 +4478,15 @@ struct Monoid {
                 do { status = atomicAdd(&q->status, 0u); } while (status == Invalid);
                 __threadfence();
                 S prev = status == Prefix ? q->prefix : q->aggregate;
-                carry = has_carry ? join(prev, carry) : prev;
+                carry = has_carry ? join_checked(prev, carry, unsafe) : prev;
                 has_carry = true;
                 if (status == Prefix) break;
             }
         }
-        p->prefix = tile ? join(carry, total) : total;
+        p->prefix = tile ? join_checked(carry, total, unsafe) : total;
         __threadfence();
         atomicExch(&p->status, Prefix);
+        if (unsafe_out && unsafe) *unsafe_out = true;
         return carry;
     }
 };
@@ -4478,6 +4507,32 @@ struct Codec {
 };
 
 template<class V, class T, bool Affine>
+__device__ __forceinline__ void scan_row_sequential(
+    const V* x, const V* b, V* y, int64_t row, int64_t n, int64_t inner, int64_t col,
+    Codec<V,T> cv, bool rev, bool excl
+) {
+    T acc = Affine ? T(0) : T(1);
+    for (int64_t k = 0; k < n; ++k) {
+        int64_t t = rev ? (n - 1 - k) : k;
+        int64_t pos = (row * n + t) * inner + col;
+        T before = acc;
+        if constexpr (Affine) {
+            T bv = cv.read(b[pos]);
+            if (k == 0) {
+                acc = bv;
+            } else {
+                T a = rev ? cv.read(x[pos + inner]) : cv.read(x[pos]);
+                acc = a * acc + bv;
+            }
+        } else {
+            T xv = cv.read(x[pos]);
+            acc = (!excl && k == 0) ? xv : (acc * xv);
+        }
+        y[pos] = cv.write(excl ? before : acc);
+    }
+}
+
+template<class V, class T, bool Affine>
 __global__ void scan_warp(const V* x, const V* b, V* y, int64_t rows, int n,
                           Monoid<T, Affine> op, Codec<V,T> cv, bool rev, bool excl) {
     int lane = threadIdx.x & 31;
@@ -4485,12 +4540,23 @@ __global__ void scan_warp(const V* x, const V* b, V* y, int64_t rows, int n,
     if (row >= rows) return;
     int64_t i = row * n + (rev ? n - 1 - lane : lane);
     State<T> s = op.identity();
+    bool unsafe = false;
     if (lane < n) {
         if constexpr (Affine)
             s = {rev && !lane ? T(0) : cv.read(x[i + int(rev)]), cv.read(b[i])};
         else s.v = cv.read(x[i]);
+        if constexpr (std::is_floating_point<T>::value) {
+            if ((Affine || op.kind == 1) && (!isfinite(s.a) || !isfinite(s.v)))
+                unsafe = true;
+        }
     }
-    s = op.warp(s, lane);
+    s = op.warp(s, lane, &unsafe);
+    if constexpr (std::is_floating_point<T>::value) {
+        if ((Affine || op.kind == 1) && __any_sync(~0u, lane < n && unsafe)) {
+            if (lane == 0) scan_row_sequential<V,T,Affine>(x, b, y, row, n, 1, 0, cv, rev, excl);
+            return;
+        }
+    }
     T prev = __shfl_up_sync(~0u, s.v, 1);
     if (lane < n) y[i] = cv.write(excl ? (lane ? prev : op.identity().v) : s.v);
 }
@@ -4528,11 +4594,14 @@ __global__ void scan_tile(V* x, V* b, V* y, unsigned* counter, int64_t rows,
     using S = State<T>;
     __shared__ __align__(16) V input[2048], bias[Affine ? 2048 : 1];
     __shared__ S sums[Strided ? 256 : 8], carry[Strided ? 32 : 1];
-    __shared__ unsigned task;
+    __shared__ unsigned task, tile_unsafe;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     // Assign tickets to resident blocks, so waiting on an earlier tile
     // can never depend on scheduling a block that has not started.
-    if (!tid) task = counter ? atomicAdd(counter, 1u) : blockIdx.x;
+    if (!tid) {
+        task = counter ? atomicAdd(counter, 1u) : blockIdx.x;
+        tile_unsafe = 0u;
+    }
     __syncthreads();
     const int64_t groups = Strided ? (inner + 31) / 32 : 1;
     const int64_t tasks = (rows / inner) * groups;
@@ -4550,6 +4619,7 @@ __global__ void scan_tile(V* x, V* b, V* y, unsigned* counter, int64_t rows,
     __syncthreads();
 
     S values[8], total = op.identity();
+    bool unsafe = false;
     const int first = (Strided ? warp : tid) * 8;
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -4561,9 +4631,14 @@ __global__ void scan_tile(V* x, V* b, V* y, unsigned* counter, int64_t rows,
             if constexpr (Affine)
                 v = {k < a_valid ? cv.read(input[k]) : T(0), cv.read(bias[k])};
             else v.v = cv.read(input[k]);
+            if constexpr (std::is_floating_point<T>::value) {
+                if ((Affine || op.kind == 1) && (!isfinite(v.a) || !isfinite(v.v)))
+                    unsafe = true;
+            }
         }
         values[j] = total;
-        total = (!Affine && !excl && j == 0 && t < count && lane < cols) ? v : op.join(total, v);
+        total = (!Affine && !excl && j == 0 && t < count && lane < cols)
+                    ? v : op.join_checked(total, v, unsafe);
         if (!excl) values[j] = total;
     }
 
@@ -4575,24 +4650,24 @@ __global__ void scan_tile(V* x, V* b, V* y, unsigned* counter, int64_t rows,
         __syncthreads();
         #pragma unroll
         for (int delta = 1; delta < 8; delta *= 2) {
-            if (warp >= delta) total = op.join(sums[tid - delta*32], total);
+            if (warp >= delta) total = op.join_checked(sums[tid - delta*32], total, unsafe);
             __syncthreads();
             sums[tid] = total;
             __syncthreads();
         }
         if (warp) before = sums[tid - 32];
     } else {
-        S w = op.warp(total, lane);
+        S w = op.warp(total, lane, &unsafe);
         if (lane == 31) sums[warp] = w;
         before = {__shfl_up_sync(~0u, w.a, 1), __shfl_up_sync(~0u, w.v, 1)};
         if (!lane) before = op.identity();
         __syncthreads();
         if (!warp) {
-            S z = op.warp(lane < 8 ? sums[lane] : op.identity(), lane);
+            S z = op.warp(lane < 8 ? sums[lane] : op.identity(), lane, &unsafe);
             if (lane < 8) sums[lane] = z;
         }
         __syncthreads();
-        if (warp) before = lane ? op.join(sums[warp - 1], before) : sums[warp - 1];
+        if (warp) before = lane ? op.join_checked(sums[warp - 1], before, unsafe) : sums[warp - 1];
     }
     const bool has_local_before = Strided ? (warp > 0) : (tid > 0);
     if (counter) {
@@ -4600,12 +4675,12 @@ __global__ void scan_tile(V* x, V* b, V* y, unsigned* counter, int64_t rows,
             auto* desc = reinterpret_cast<Tile<T>*>(counter + 4);
             int64_t row = batch * inner + d + lane;
             carry[lane] = op.lookback(desc + tile * rows + row, tile, rows,
-                                      sums[Strided ? 224 + lane : 7]);
+                                      sums[Strided ? 224 + lane : 7], &unsafe);
         }
         __syncthreads();
         if (tile) {
             S c = carry[Strided && lane < cols ? lane : 0];
-            before = has_local_before ? op.join(c, before) : c;
+            before = has_local_before ? op.join_checked(c, before, unsafe) : c;
         }
     }
     const bool has_before = has_local_before || (counter && tile);
@@ -4615,12 +4690,52 @@ __global__ void scan_tile(V* x, V* b, V* y, unsigned* counter, int64_t rows,
         int k = rev ? count - 1 - t : t;
         if constexpr (Strided) k = k * 32 + lane;
         if (t < count && lane < cols) {
-            S out_v = (!Affine && !excl && !has_before) ? values[j] : op.join(before, values[j]);
+            S out_v = (!Affine && !excl && !has_before)
+                          ? values[j] : op.join_checked(before, values[j], unsafe);
             input[k] = cv.write(out_v.v);
+        }
+    }
+    if constexpr (std::is_floating_point<T>::value) {
+        if (Affine || op.kind == 1) {
+            if (unsafe) atomicOr(&tile_unsafe, 1u);
+            __syncthreads();
+            if (tile_unsafe) {
+                if (!counter) {
+                    if constexpr (Strided) {
+                        if (warp == 0 && lane < cols) {
+                            scan_row_sequential<V,T,Affine>(
+                                x, b, y, batch, n, inner, d + lane, cv, rev, excl);
+                        }
+                    } else {
+                        if (tid == 0) {
+                            scan_row_sequential<V,T,Affine>(
+                                x, b, y, batch, n, 1, 0, cv, rev, excl);
+                        }
+                    }
+                    return;
+                }
+                if (tid == 0) atomicOr(&counter[1], 1u);
+            }
         }
     }
     __syncthreads();
     transfer<true, width>(y + base, input, inner, valid, cols);
+}
+
+template<class V, class T, bool Affine>
+__global__ void scan_sequential_if_flagged(
+    const V* x, const V* b, V* y, const unsigned* flag,
+    int64_t outer, int64_t n, int64_t inner, Codec<V,T> cv, bool rev, bool excl
+) {
+    if (!*flag) return;
+    int64_t total = outer * inner;
+    for (int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += int64_t(gridDim.x) * blockDim.x) {
+        int64_t row = idx / inner;
+        int64_t col = idx - row * inner;
+        scan_row_sequential<V,T,Affine>(x, b, y, row, n, inner, col, cv, rev, excl);
+    }
 }
 
 template<class V, class T, bool Affine>
@@ -4637,10 +4752,28 @@ void launch(V* x, V* b, V* y, void* scratch, int64_t outer, int64_t n,
         int64_t blocks = rows * ((n + 2047) / 2048);
         scan_tile<V,T,Affine,false><<<blocks, 256, 0, stream>>>(
             x, b, y, ticket, rows, n, inner, op, cv, rev, excl);
+        if constexpr (std::is_floating_point<T>::value) {
+            if (ticket && (Affine || kind == 1)) {
+                int64_t fb_blocks = (rows + 255) / 256;
+                if (fb_blocks > 65535) fb_blocks = 65535;
+                if (fb_blocks < 1) fb_blocks = 1;
+                scan_sequential_if_flagged<V,T,Affine><<<fb_blocks, 256, 0, stream>>>(
+                    x, b, y, ticket + 1, outer, n, inner, cv, rev, excl);
+            }
+        }
     } else {
         int64_t blocks = outer * ((inner + 31)/32) * ((n + 63)/64);
         scan_tile<V,T,Affine,true><<<blocks, 256, 0, stream>>>(
             x, b, y, ticket, rows, n, inner, op, cv, rev, excl);
+        if constexpr (std::is_floating_point<T>::value) {
+            if (ticket && (Affine || kind == 1)) {
+                int64_t fb_blocks = (rows + 255) / 256;
+                if (fb_blocks > 65535) fb_blocks = 65535;
+                if (fb_blocks < 1) fb_blocks = 1;
+                scan_sequential_if_flagged<V,T,Affine><<<fb_blocks, 256, 0, stream>>>(
+                    x, b, y, ticket + 1, outer, n, inner, cv, rev, excl);
+            }
+        }
     }
 }
 

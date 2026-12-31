@@ -21,23 +21,6 @@ from .nn.functional.softmax import logsumexp as logsumexp
 from .nn.functional.tensor import kron as kron, tensordot as tensordot
 from .optim import legacy_schedulers as lr_scheduler
 from .ops.numerical import sinc as sinc
-from .ops.scan_ops import (
-    affine_scan as affine_scan,
-    associative_scan as associative_scan,
-    selective_scan_affine as selective_scan_affine,
-)
-from .ops.segmented_ops import (
-    segmented_max as segmented_max,
-    segmented_mean as segmented_mean,
-    segmented_min as segmented_min,
-    segmented_softmax as segmented_softmax,
-    segmented_sum as segmented_sum,
-)
-from .ops.tile_contraction_ops import (
-    grouped_gemm as grouped_gemm,
-    tiled_matmul as tiled_matmul,
-)
-from ._core.code_compile import compile_code as compile_code, compile_cuda_kernel as compile_cuda_kernel
 from ._core.var import from_dlpack as from_dlpack, submit_pending as submit_pending
 from .vmap import vmap as vmap
 from ._core.code_compile import compile_code as compile_code, compile_cuda_kernel as compile_cuda_kernel

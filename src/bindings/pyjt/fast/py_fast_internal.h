@@ -206,8 +206,16 @@ inline PyObject* wrap_like(PyObject* self, VarHolder* holder) {
 }
 
 inline bool basic_item(PyObject* item) {
-    return PyLong_CheckExact(item) || PySlice_Check(item) || item == Py_None
-        || item == Py_Ellipsis;
+    if (PyLong_CheckExact(item) || item == Py_None || item == Py_Ellipsis)
+        return true;
+    if (!PySlice_Check(item))
+        return false;
+    auto* slice = reinterpret_cast<PySliceObject*>(item);
+    for (PyObject* bound : {slice->start, slice->stop, slice->step}) {
+        if (bound != Py_None && !PyLong_CheckExact(bound) && !PyBool_Check(bound))
+            return false;
+    }
+    return true;
 }
 
 inline bool exact_int(PyObject* value, int64& out) {
@@ -223,6 +231,8 @@ inline bool can_read_original_storage(Var* value) {
         && !version->externally_visible.load(std::memory_order_relaxed));
 }
 
+VarPtr matching_rotate_half_slices_owned(Var* upper_raw, Var* lower_raw, int64 dim,
+                                         Var* neg_outer = nullptr, Op* neg_op = nullptr);
 VarPtr matching_rotate_half_source_owned(Var* negative, Var* positive, int64 dim);
 bool is_exact_canonical_frontend_var(PyObject* obj);
 
@@ -484,6 +494,7 @@ VarPtr try_eager_cuda_code(const NanoVector& shape, NanoString dtype, Var* const
                            size_t count, NativeCudaCode kernel, const char* name);
 void run_cat_pair(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
 void run_eager_binary(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
+void run_eager_silu_mul(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
 void run_eager_gelu(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
 void run_eager_layer_norm(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
 void run_eager_row_product(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
@@ -493,7 +504,6 @@ void run_eager_gemv_16f_bias(Var* const* inputs, Var* out, const NativeCudaCode&
 #if !defined(_WIN32)
 Var* unwrap_ready_cuda_view(Var* v);
 void run_eager_sgemm_nt(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
-void run_eager_swiglu_f32(Var* const* inputs, Var* out, const NativeCudaCode&);
 void run_eager_gather_rows_2d_f32(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
 void run_eager_gather_pairs_2d_f32(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
 bool fast_mean_nvrtc_available();

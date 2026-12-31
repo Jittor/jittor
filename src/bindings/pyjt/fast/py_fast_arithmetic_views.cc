@@ -1,4 +1,5 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
+#include "ops/composite/code_op.h"
 #include "mem/allocator/foreign_allocator.h"
 #ifdef IS_ACL
 #include "acl_runtime.h"
@@ -8,6 +9,9 @@
 #include "ops/unary_op.h"
 #include "ops/backend_dispatch.h"
 #include "ops/composite/array_op.h"
+#include "ops/composite/index_op.h"
+#include "ops/composite/setitem_op.h"
+#include "ops/reindex_op.h"
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -220,8 +224,12 @@ PyObject* cuda_half_scalar_product(PyObject* self, PyObject* scalar) {
 PyObject* autocast_tensor_binary(PyObject* self, PyObject* other, int code) {
     if (code < B_ADD || code > B_RMUL || !is_var(self) || !is_var(other))
         return none();
-    Var* a = GET_RAW_PTR(VarHolder, self)->var;
-    Var* b = GET_RAW_PTR(VarHolder, other)->var;
+    auto* ah = GET_RAW_PTR(VarHolder, self);
+    auto* bh = GET_RAW_PTR(VarHolder, other);
+    if (PREDICT_BRANCH_NOT_TAKEN(ah->has_conj_in_view())) ah->refresh_conj_if_stale();
+    if (PREDICT_BRANCH_NOT_TAKEN(bh->has_conj_in_view())) bh->refresh_conj_if_stale();
+    Var* a = ah->var;
+    Var* b = bh->var;
     if (a->is_meta || b->is_meta || !is_floating(a->dtype()) || a->dtype() != b->dtype()
             || construction_target_backend(a) != construction_target_backend(b)
             || !a->shape.size() || !b->shape.size())
@@ -370,7 +378,10 @@ PyObject* fast_binary(PyObject* self, PyObject* other, int code) {
     if (code < 0 || code >= B_COUNT || !binary_slots[code] || !mark_cpu_like_fn
             || !is_var(self))
         return none();
-    Var* self_var = GET_RAW_PTR(VarHolder, self)->var;
+    auto* self_holder = GET_RAW_PTR(VarHolder, self);
+    if (PREDICT_BRANCH_NOT_TAKEN(self_holder->has_conj_in_view()))
+        self_holder->refresh_conj_if_stale();
+    Var* self_var = self_holder->var;
     if (self_var->is_meta) return none();
     NanoString own = self_var->dtype();
     bool division = (code == B_TRUEDIV || code == B_RTRUEDIV);
@@ -379,8 +390,11 @@ PyObject* fast_binary(PyObject* self, PyObject* other, int code) {
         return none();
     bool scalar = false;
     if (is_var(other)) {
+        auto* other_holder = GET_RAW_PTR(VarHolder, other);
+        if (PREDICT_BRANCH_NOT_TAKEN(other_holder->has_conj_in_view()))
+            other_holder->refresh_conj_if_stale();
         Var* sv = self_var;
-        Var* ov = GET_RAW_PTR(VarHolder, other)->var;
+        Var* ov = other_holder->var;
         if (ov->is_meta || ov->dtype() != own) return none();
         if (is_mod) {
             if (is_uint(own) || own == ns_bool || own.is_complex()) return none();
@@ -718,38 +732,626 @@ bool rope_rms_or_tag_declines(const Var* xv) {
     return true;
 }
 
-PyObject* eager_rope_add(PyObject* product, PyObject* tag, const Var* like) {
+inline PyObject* k_rotate_half_src() {
+    static PyObject* k = PyUnicode_InternFromString("_jt_rotate_half_src");
+    return k;
+}
+inline PyObject* k_rotate_half_stamp() {
+    static PyObject* k = PyUnicode_InternFromString("_jt_rotate_half_stamp");
+    return k;
+}
+inline PyObject* k_rotate_half_no_grad() {
+    static PyObject* k = PyUnicode_InternFromString("_jt_rotate_half_no_grad");
+    return k;
+}
+inline PyObject* k_rope_sin() {
+    static PyObject* k = PyUnicode_InternFromString("_jt_rope_sin");
+    return k;
+}
+inline PyObject* k_rope_sin_stamp() {
+    static PyObject* k = PyUnicode_InternFromString("_jt_rope_sin_stamp");
+    return k;
+}
+
+bool rope_check_u64_item(PyObject* item, uint64 expected) {
+    if (!PyLong_CheckExact(item)) return false;
+    unsigned long long val = PyLong_AsUnsignedLongLong(item);
+    if (val == static_cast<unsigned long long>(-1) && PyErr_Occurred()) {
+        PyErr_Clear();
+        return false;
+    }
+    return static_cast<uint64>(val) == expected;
+}
+
+inline Var* rope_strip_broadcast(Var* v) {
+    while (v && !v->is_finished()) {
+        Op* op = v->input();
+        if (!op || !op->is_op(op_ids::broadcast_to()) || op->_inputs.empty())
+            break;
+        auto* bcast = static_cast<BroadcastToOp*>(op);
+        Var* src = op->input(0);
+        if (!src || src->shape.size() > v->shape.size())
+            break;
+        const uint32 inserted = bcast->bcast_mask & ~bcast->keepdims_mask;
+        const uint32 pad = static_cast<uint32>(v->shape.size() - src->shape.size());
+        if ((inserted >> pad) != 0)
+            break;
+        v = src;
+    }
+    return v;
+}
+
+bool rope_var_matches_sin(Var* v, Var* sin_v, const NanoVector& out_shape) {
+    if (!v || !sin_v) return false;
+    if (v == sin_v) return true;
+    if (!v->is_finished() || !sin_v->is_finished()
+            || v->dtype() != sin_v->dtype()
+            || !v->mem_ptr || v->mem_ptr != sin_v->mem_ptr
+            || !v->shares_allocation_with(sin_v))
+        return false;
+    const size_t on = out_shape.size();
+    const size_t vn = v->shape.size();
+    const size_t sn = sin_v->shape.size();
+    if (vn > on || sn > on) return false;
+    const size_t v_pad = on - vn;
+    const size_t s_pad = on - sn;
+    for (size_t d = 0; d < on; ++d) {
+        const int64 od = out_shape[d];
+        const int64 vd = (d < v_pad) ? 1 : v->shape[d - v_pad];
+        const int64 sd = (d < s_pad) ? 1 : sin_v->shape[d - s_pad];
+        if ((vd != 1 && vd != od) || (sd != 1 && sd != od))
+            return false;
+        if (od <= 1) continue;
+        const int64 vs = (vd <= 1) ? 0 : v->storage_stride(d - v_pad);
+        const int64 ss = (sd <= 1) ? 0 : sin_v->storage_stride(d - s_pad);
+        if (vs != ss) return false;
+    }
+    return true;
+}
+
+bool set_rotate_half_tags(PyObject* rotated_obj, PyObject* source_obj, bool mark_no_grad) {
+    PyObject* k_src = k_rotate_half_src();
+    PyObject* k_stamp = k_rotate_half_stamp();
+    if (!k_src || !k_stamp) {
+        if (!PyErr_Occurred()) PyErr_NoMemory();
+        return false;
+    }
+    if (PyObject_SetAttr(rotated_obj, k_src, source_obj) < 0) return false;
+    auto* rot_h = GET_RAW_PTR(VarHolder, rotated_obj);
+    auto* src_h = GET_RAW_PTR(VarHolder, source_obj);
+    PyObjHolder stamp(Py_BuildValue(
+        "(KKKK)",
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(rot_h->var)),
+        static_cast<unsigned long long>(rot_h->autograd_version()),
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(src_h->var)),
+        static_cast<unsigned long long>(src_h->autograd_version())));
+    if (!stamp.obj) return false;
+    if (PyObject_SetAttr(rotated_obj, k_stamp, stamp.obj) < 0) return false;
+    if (mark_no_grad) {
+        PyObject* k_ng = k_rotate_half_no_grad();
+        if (!k_ng) {
+            if (!PyErr_Occurred()) PyErr_NoMemory();
+            return false;
+        }
+        if (PyObject_SetAttr(rotated_obj, k_ng, Py_True) < 0) return false;
+    }
+    return true;
+}
+
+bool set_rope_sin_tags(PyObject* result_obj, PyObject* src_obj,
+                       PyObject* sin_obj, PyObject* rot_obj) {
+    PyObject* k_sin = k_rope_sin();
+    PyObject* k_stamp = k_rope_sin_stamp();
+    if (!k_sin || !k_stamp) {
+        if (!PyErr_Occurred()) PyErr_NoMemory();
+        return false;
+    }
+    PyObjHolder offer(PyTuple_Pack(2, src_obj, sin_obj));
+    if (!offer.obj) return false;
+    if (PyObject_SetAttr(result_obj, k_sin, offer.obj) < 0) return false;
+    auto* res_h = GET_RAW_PTR(VarHolder, result_obj);
+    auto* src_h = GET_RAW_PTR(VarHolder, src_obj);
+    auto* sin_h = GET_RAW_PTR(VarHolder, sin_obj);
+    auto* rot_h = GET_RAW_PTR(VarHolder, rot_obj);
+    PyObjHolder stamp(Py_BuildValue(
+        "(KKKKKKKK)",
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(res_h->var)),
+        static_cast<unsigned long long>(res_h->autograd_version()),
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(src_h->var)),
+        static_cast<unsigned long long>(src_h->autograd_version()),
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(sin_h->var)),
+        static_cast<unsigned long long>(sin_h->autograd_version()),
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(rot_h->var)),
+        static_cast<unsigned long long>(rot_h->autograd_version())));
+    if (!stamp.obj) return false;
+    return PyObject_SetAttr(result_obj, k_stamp, stamp.obj) >= 0;
+}
+
+bool check_rotate_half_stamp_4(PyObject* rot_obj, PyObject* src_obj, Var* rot_v, Var* src_v,
+                               bool& has_stamp_out) {
+    has_stamp_out = false;
+    PyObject* k_stamp = k_rotate_half_stamp();
+    PyObject* raw_st = (rot_obj && k_stamp) ? arithmetic_offer(rot_obj, k_stamp) : nullptr;
+    if (!raw_st) return true;
+    has_stamp_out = true;
+    if (!src_obj || !PyTuple_CheckExact(raw_st) || PyTuple_GET_SIZE(raw_st) != 4)
+        return false;
+    auto* rot_h = GET_RAW_PTR(VarHolder, rot_obj);
+    auto* src_h = GET_RAW_PTR(VarHolder, src_obj);
+    return rope_check_u64_item(PyTuple_GET_ITEM(raw_st, 0), reinterpret_cast<uintptr_t>(rot_v))
+        && rope_check_u64_item(PyTuple_GET_ITEM(raw_st, 1), rot_h->autograd_version())
+        && rope_check_u64_item(PyTuple_GET_ITEM(raw_st, 2), reinterpret_cast<uintptr_t>(src_v))
+        && rope_check_u64_item(PyTuple_GET_ITEM(raw_st, 3), src_h->autograd_version());
+}
+
+bool check_rope_sin_stamp_8(PyObject* sin_term_obj, PyObject* src_obj, PyObject* sin_obj,
+                            Var* st_v, Var* src_v, Var* sin_v, Var* rot_in,
+                            bool require_stamp, bool& has_stamp_out) {
+    has_stamp_out = false;
+    PyObject* k_stamp = k_rope_sin_stamp();
+    PyObject* raw_st = (sin_term_obj && k_stamp) ? arithmetic_offer(sin_term_obj, k_stamp) : nullptr;
+    if (!raw_st) return !require_stamp;
+    has_stamp_out = true;
+    if (!PyTuple_CheckExact(raw_st) || PyTuple_GET_SIZE(raw_st) != 8)
+        return false;
+    auto* st_h = GET_RAW_PTR(VarHolder, sin_term_obj);
+    auto* src_h = GET_RAW_PTR(VarHolder, src_obj);
+    auto* sin_h = GET_RAW_PTR(VarHolder, sin_obj);
+    const uint64 rot_ver = rot_in->autograd_alias ? *rot_in->autograd_alias->version : 0;
+    return rope_check_u64_item(PyTuple_GET_ITEM(raw_st, 0), reinterpret_cast<uintptr_t>(st_v))
+        && rope_check_u64_item(PyTuple_GET_ITEM(raw_st, 1), st_h->autograd_version())
+        && rope_check_u64_item(PyTuple_GET_ITEM(raw_st, 2), reinterpret_cast<uintptr_t>(src_v))
+        && rope_check_u64_item(PyTuple_GET_ITEM(raw_st, 3), src_h->autograd_version())
+        && rope_check_u64_item(PyTuple_GET_ITEM(raw_st, 4), reinterpret_cast<uintptr_t>(sin_v))
+        && rope_check_u64_item(PyTuple_GET_ITEM(raw_st, 5), sin_h->autograd_version())
+        && rope_check_u64_item(PyTuple_GET_ITEM(raw_st, 6), reinterpret_cast<uintptr_t>(rot_in))
+        && rope_check_u64_item(PyTuple_GET_ITEM(raw_st, 7), rot_ver);
+}
+
+bool invoke_concat_ok_callback(PyObject* concat_ok_cb, PyObject* rot_obj,
+                               Var* rot_v, PyObject* src_obj) {
+    if (!concat_ok_cb || concat_ok_cb == Py_None || !src_obj) return false;
+    PyObjHolder rot_tmp;
+    PyObject* rot_arg = rot_obj;
+    if (!rot_arg) {
+        PyTensorFrontendScope scope(src_obj);
+        rot_tmp.assign(to_py_object<VarHolder*>(new VarHolder(rot_v)));
+        if (!rot_tmp.obj) return false;
+        rot_arg = rot_tmp.obj;
+    }
+    PyObjHolder pair(PyTuple_Pack(2, rot_arg, src_obj));
+    if (!pair.obj) return false;
+    Py_INCREF(concat_ok_cb);
+    PyObjHolder cb_hold(concat_ok_cb);
+    PyObjHolder res(PyObject_CallFunctionObjArgs(cb_hold.obj, pair.obj, nullptr));
+    if (!res.obj) return false;
+    const int truth = PyObject_IsTrue(res.obj);
+    return truth > 0;
+}
+
+inline Op* rope_pending_producer(Var* v) {
+    return (v && !v->is_finished()) ? v->input() : nullptr;
+}
+
+bool rope_read_int_scalar(Var* v, int64& out) {
+    v = rope_strip_broadcast(v);
+    if (!v || v->num != 1 || v->flag(VarFlags::_execution_failed) || !v->is_contiguous())
+        return false;
+    auto ver = v->peek_storage_version();
+    if (ver && ver->externally_visible.load(std::memory_order_relaxed))
+        return false;
+    const void* raw = nullptr;
+    if (Op* prod = rope_pending_producer(v)) {
+        if (!prod->is_op(op_ids::array())) return false;
+        auto* arr = static_cast<ArrayOp*>(prod);
+        if (!arr->host_value_known()) return false;
+        raw = arr->ptr<void>();
+    } else if (v->is_finished() && v->mem_ptr && v->allocator && !v->allocator->is_cuda()
+               && dynamic_cast<const ForeignAllocator*>(v->allocator) == nullptr) {
+        raw = v->mem_ptr;
+    } else {
+        return false;
+    }
+    if (!raw) return false;
+    if (v->dtype() == ns_int32) {
+        int32_t val = 0;
+        std::memcpy(&val, raw, sizeof(val));
+        out = static_cast<int64>(val);
+        return true;
+    }
+    if (v->dtype() == ns_int64) {
+        int64_t val = 0;
+        std::memcpy(&val, raw, sizeof(val));
+        out = static_cast<int64>(val);
+        return true;
+    }
+    return false;
+}
+
+bool rope_read_int32_pair(Var* v, int32_t& a, int32_t& b) {
+    if (!v || v->shape.size() != 1 || v->shape[0] != 2 || v->dtype() != ns_int32
+            || v->flag(VarFlags::_execution_failed) || !v->is_contiguous())
+        return false;
+    auto ver = v->peek_storage_version();
+    if (ver && ver->externally_visible.load(std::memory_order_relaxed))
+        return false;
+    const void* raw = nullptr;
+    if (Op* prod = rope_pending_producer(v)) {
+        if (!prod->is_op(op_ids::array())) return false;
+        auto* arr = static_cast<ArrayOp*>(prod);
+        if (!arr->host_value_known()) return false;
+        raw = arr->ptr<void>();
+    } else if (v->is_finished() && v->mem_ptr && v->allocator && !v->allocator->is_cuda()
+               && dynamic_cast<const ForeignAllocator*>(v->allocator) == nullptr) {
+        raw = v->mem_ptr;
+    } else {
+        return false;
+    }
+    if (!raw) return false;
+    int32_t pair[2] = {0, 0};
+    std::memcpy(pair, raw, sizeof(pair));
+    a = pair[0];
+    b = pair[1];
+    return true;
+}
+
+bool rope_setitem_covers_half_slice(const SetitemOp* sop, const NanoVector& full_shape,
+                                    int64 expected_start, int64 expected_stop) {
+    if (!sop || sop->op != ns_void || sop->has_const_val || sop->_inputs.size() != 2)
+        return false;
+    const VarSlices& vs = sop->vs;
+    if (vs.n != 4 || full_shape.size() != 4) return false;
+    for (int d = 0; d < 4; ++d) {
+        const VarSlice& item = vs.slices[d];
+        if (!item.is_slice()) return false;
+        const Slice& sl = item.slice;
+        const int64 step = (sl.mask & 4) ? 1 : sl.step;
+        if (step != 1) return false;
+        const int64 dim_len = full_shape[d];
+        int64 b = (sl.mask & 1) ? 0 : sl.start;
+        int64 e = (sl.mask & 2) ? dim_len : sl.stop;
+        if (b < 0) b += dim_len;
+        if (e < 0) e += dim_len;
+        if (b < 0) b = 0;
+        if (e > dim_len) e = dim_len;
+        if (d < 3) {
+            if (b != 0 || e != dim_len) return false;
+        } else {
+            if (b != expected_start || e != expected_stop) return false;
+        }
+    }
+    return true;
+}
+
+bool validate_setitem_rotate_half(Op* rot_op, Var* src_v,
+                                  Var* neg_v_opt = nullptr, Var* pos_v_opt = nullptr) {
+    static const OpId setitem_id = has_op("setitem") ? get_op_id("setitem") : OpId{};
+    if (!has_op("setitem") || !rot_op || !rot_op->is_op(setitem_id)
+            || !src_v || src_v->shape.size() != 4)
+        return false;
+    const int64 half = src_v->shape[3] / 2;
+    if (half <= 0 || half * 2 != src_v->shape[3]) return false;
+    const auto* outer = static_cast<const SetitemOp*>(rot_op);
+    if (!rope_setitem_covers_half_slice(outer, src_v->shape, half, 2 * half))
+        return false;
+    Var* prev_v = rot_op->input(0);
+    Var* val_pos = rot_op->input(1);
+    Op* prev_op = rope_pending_producer(prev_v);
+    if (!prev_op || !prev_op->is_op(setitem_id)) return false;
+    const auto* inner = static_cast<const SetitemOp*>(prev_op);
+    if (!rope_setitem_covers_half_slice(inner, src_v->shape, 0, half))
+        return false;
+    Var* base_v = prev_op->input(0);
+    Var* val_neg = prev_op->input(1);
+    if (!base_v || !val_neg || !val_pos || base_v->shape != src_v->shape
+            || base_v->dtype() != src_v->dtype()
+            || val_neg->dtype() != src_v->dtype()
+            || val_pos->dtype() != src_v->dtype())
+        return false;
+    auto strip_contig = [](Var* v) -> Var* {
+        if (v && !v->is_finished()) {
+            static const OpId contiguous_id = has_op("contiguous") ? get_op_id("contiguous") : OpId{};
+            Op* op = v->input();
+            if (has_op("contiguous") && op && op->is_op(contiguous_id)
+                    && op->_inputs.size() == 1
+                    && (runtime_flag_no_grad() || (!v->is_stop_grad() && !op->is_stop_grad())))
+                return op->input(0);
+        }
+        return v;
+    };
+    if (!runtime_flag_no_grad() && !src_v->is_stop_grad()) {
+        if (rot_op->is_stop_grad() || prev_op->is_stop_grad() || prev_v->is_stop_grad()
+                || val_neg->is_stop_grad() || val_pos->is_stop_grad())
+            return false;
+    }
+    Var* src_neg = strip_contig(val_neg);
+    Var* src_pos = strip_contig(val_pos);
+    if (!src_neg || !src_pos
+            || src_neg->dtype() != src_v->dtype()
+            || src_pos->dtype() != src_v->dtype())
+        return false;
+    if (!runtime_flag_no_grad() && !src_v->is_stop_grad()) {
+        if (src_neg->is_stop_grad() || src_pos->is_stop_grad())
+            return false;
+    }
+    if (neg_v_opt && pos_v_opt && src_neg == neg_v_opt && src_pos == pos_v_opt)
+        return true;
+    VarPtr matched = matching_rotate_half_source_owned(src_neg, src_pos, 3);
+    return matched && matched.ptr == src_v;
+}
+
+bool rope_check_fused_reindex(const ReindexOp* re, const NanoVector& full_shape,
+                              int32_t expected_lo, int32_t expected_hi) {
+    if (!re || !re->x || re->wrap_neg || re->shape != full_shape) return false;
+    if (re->indexes.size() != 4
+            || re->indexes[0] != "i0" || re->indexes[1] != "i1"
+            || re->indexes[2] != "i2" || re->indexes[3] != "i3-@e0(0)")
+        return false;
+    if (re->overflow_conditions.size() != 2
+            || re->overflow_conditions[0] != "i3<@e0(0)"
+            || re->overflow_conditions[1] != "i3>=@e0(1)")
+        return false;
+    if (re->extras.size() != 1) return false;
+    int32_t b0 = 0, b1 = 0;
+    return rope_read_int32_pair(re->extras[0], b0, b1)
+        && b0 == expected_lo && b1 == expected_hi;
+}
+
+bool validate_ternary_rotate_half(Op* ternary_op, Var* src_v,
+                                  Var* neg_v_opt = nullptr, Var* pos_v_opt = nullptr) {
+    static const OpId ternary_id = has_op("ternary") ? get_op_id("ternary") : OpId{};
+    if (!has_op("ternary") || !ternary_op || !ternary_op->is_op(ternary_id)
+            || ternary_op->_inputs.size() != 3 || !src_v || src_v->shape.size() != 4)
+        return false;
+    const int64 half = src_v->shape[3] / 2;
+    if (half <= 0 || half * 2 != src_v->shape[3] || 2 * half > INT32_MAX) return false;
+    // 1) Condition must be `jt.index(out_shape, 3) < half`
+    Op* cond_op = rope_pending_producer(ternary_op->input(0));
+    if (!cond_op || !cond_op->is_op(op_ids::binary()) || cond_op->ns != ns_less
+            || cond_op->_inputs.size() != 2)
+        return false;
+    Var* cl = rope_strip_broadcast(cond_op->input(0));
+    Op* idx_op = rope_pending_producer(cl);
+    if (!idx_op || !idx_op->is_op(op_ids::index())
+            || static_cast<IndexOp*>(idx_op)->dim != 3
+            || (cl->dtype() != ns_int32 && cl->dtype() != ns_int64)
+            || cl->shape != src_v->shape)
+        return false;
+    int64 bound_val = 0;
+    if (!rope_read_int_scalar(cond_op->input(1), bound_val) || bound_val != half)
+        return false;
+    // 2) True branch: unary(negative, reindex(upper, [0, half)))
+    Op* p0_op = rope_pending_producer(ternary_op->input(1));
+    if (!p0_op || !p0_op->is_op(op_ids::unary()) || p0_op->ns != ns_negative
+            || p0_op->_inputs.size() != 1)
+        return false;
+    Op* p0_re_base = rope_pending_producer(p0_op->input(0));
+    if (!p0_re_base || !p0_re_base->is_op(op_ids::reindex()) || p0_re_base->_inputs.empty())
+        return false;
+    const auto* p0_re = static_cast<const ReindexOp*>(p0_re_base);
+    if (!rope_check_fused_reindex(p0_re, src_v->shape, 0, static_cast<int32_t>(half)))
+        return false;
+    // 3) False branch: reindex(lower, [half, 2 * half))
+    Op* p1_re_base = rope_pending_producer(ternary_op->input(2));
+    if (!p1_re_base || !p1_re_base->is_op(op_ids::reindex()) || p1_re_base->_inputs.empty())
+        return false;
+    const auto* p1_re = static_cast<const ReindexOp*>(p1_re_base);
+    if (!rope_check_fused_reindex(p1_re, src_v->shape,
+                                  static_cast<int32_t>(half), static_cast<int32_t>(2 * half)))
+        return false;
+    if (ternary_op->input(1)->dtype() != src_v->dtype()
+            || ternary_op->input(2)->dtype() != src_v->dtype()
+            || p0_op->input(0)->dtype() != src_v->dtype()
+            || p0_re->x->dtype() != src_v->dtype()
+            || p1_re->x->dtype() != src_v->dtype())
+        return false;
+    if (!runtime_flag_no_grad() && !src_v->is_stop_grad()) {
+        if (ternary_op->is_stop_grad()
+                || ternary_op->input(1)->is_stop_grad()
+                || ternary_op->input(2)->is_stop_grad()
+                || p0_op->is_stop_grad()
+                || p0_op->input(0)->is_stop_grad()
+                || p0_re_base->is_stop_grad()
+                || p1_re_base->is_stop_grad()
+                || p0_re->x->is_stop_grad()
+                || p1_re->x->is_stop_grad())
+            return false;
+    }
+    // 4) Slice inputs match the caller operands (when supplied) and src_v
+    if (neg_v_opt && pos_v_opt) {
+        Op* neg_op = rope_pending_producer(neg_v_opt);
+        if (!neg_op || !neg_op->is_op(op_ids::unary()) || neg_op->ns != ns_negative
+                || neg_op->_inputs.empty())
+            return false;
+        if (p0_re->x != neg_op->input(0) || p1_re->x != pos_v_opt)
+            return false;
+        return true;
+    }
+    VarPtr matched = matching_rotate_half_slices_owned(p0_re->x, p1_re->x, 3);
+    return matched && matched.ptr == src_v;
+}
+
+bool validate_rotate_half_producer(Var* rot_v, Var* src_v, PyObject* rot_obj,
+                                   PyObject* src_obj, bool require_stamp_for_opaque,
+                                   bool allow_python_opaque_producers = false,
+                                   PyObject* concat_ok_cb = nullptr) {
+    if (!rot_v || !src_v || rot_v->is_finished() || rot_v->shape != src_v->shape)
+        return false;
+    Op* rot_op = rot_v->input();
+    if (!rot_op) return false;
+    bool has_stamp = false;
+    if (!check_rotate_half_stamp_4(rot_obj, src_obj, rot_v, src_v, has_stamp))
+        return false;
+    static const OpId concat_id = has_op("concat") ? get_op_id("concat") : OpId{};
+    static const OpId mapped_concat_id = has_op("mapped_concat") ? get_op_id("mapped_concat") : OpId{};
+    static const OpId fast_cat2_id = has_op("fast_cat2") ? get_op_id("fast_cat2") : OpId{};
+    const bool is_fast_cat2_op = has_op("fast_cat2") && rot_op->is_op(fast_cat2_id);
+    if (rot_op->_inputs.size() == 2
+            && ((has_op("concat") && rot_op->is_op(concat_id))
+                || (has_op("mapped_concat") && rot_op->is_op(mapped_concat_id))
+                || is_fast_cat2_op)) {
+        Var* r_neg = rot_op->input(0);
+        Var* r_pos = rot_op->input(1);
+        if (!r_neg || !r_pos || r_neg->shape != r_pos->shape
+                || r_neg->shape.size() != 4 || r_neg->shape[3] * 2 != src_v->shape[3])
+            return false;
+        if (!runtime_flag_no_grad() && !src_v->is_stop_grad()
+                && (rot_v->is_stop_grad() || rot_op->is_stop_grad()))
+            return false;
+        VarPtr matched = (is_fast_cat2_op && is_fast_cat2_neg_a_dim(rot_op, 3))
+            ? matching_rotate_half_slices_owned(r_neg, r_pos, 3)
+            : matching_rotate_half_source_owned(r_neg, r_pos, 3);
+        return matched && matched.ptr == src_v;
+    }
+    if (rot_op->is_op(op_ids::code())) {
+        if (require_stamp_for_opaque && !has_stamp) return false;
+        auto* code_op = static_cast<CodeOp*>(rot_op);
+        if (code_op->prepared_cuda_source != &rotate_half_code_token()
+                || !concat_selector_unchanged() || rot_op->_inputs.size() != 1
+                || rot_op->input(0) != src_v)
+            return false;
+        if (concat_ok_cb && concat_ok_cb != Py_None) {
+            VarPtr rot_pin(rot_v);
+            VarPtr src_pin(src_v);
+            if (!invoke_concat_ok_callback(concat_ok_cb, rot_obj, rot_v, src_obj))
+                return false;
+            if (rot_obj && GET_RAW_PTR(VarHolder, rot_obj)->var != rot_v) return false;
+            if (src_obj && GET_RAW_PTR(VarHolder, src_obj)->var != src_v) return false;
+            bool has_st2 = false;
+            return !rot_v->is_finished() && rot_v->input() == rot_op
+                && rot_v->shape == src_v->shape
+                && check_rotate_half_stamp_4(rot_obj, src_obj, rot_v, src_v, has_st2)
+                && (!require_stamp_for_opaque || has_st2);
+        }
+        if (accelerator_backend_id() == BackendId::Rocm)
+            return rocm_rope_owners_match();
+        return !kernel_op_registered("tensor.concat");
+    }
+    if (allow_python_opaque_producers) {
+        static const OpId setitem_id = has_op("setitem") ? get_op_id("setitem") : OpId{};
+        static const OpId ternary_id = has_op("ternary") ? get_op_id("ternary") : OpId{};
+        const bool is_setitem_cat = has_op("setitem") && rot_op->is_op(setitem_id);
+        const bool is_ternary_cat = has_op("ternary") && rot_op->is_op(ternary_id);
+        if (is_setitem_cat || is_ternary_cat) {
+            if (require_stamp_for_opaque && !has_stamp) return false;
+            if (!concat_selector_unchanged()) return false;
+            if (is_setitem_cat) {
+                if (!validate_setitem_rotate_half(rot_op, src_v))
+                    return false;
+            } else if (!validate_ternary_rotate_half(rot_op, src_v)) {
+                return false;
+            }
+            if (concat_ok_cb && concat_ok_cb != Py_None) {
+                VarPtr rot_pin(rot_v);
+                VarPtr src_pin(src_v);
+                if (!invoke_concat_ok_callback(concat_ok_cb, rot_obj, rot_v, src_obj))
+                    return false;
+                if (rot_obj && GET_RAW_PTR(VarHolder, rot_obj)->var != rot_v) return false;
+                if (src_obj && GET_RAW_PTR(VarHolder, src_obj)->var != src_v) return false;
+                bool has_st2 = false;
+                return !rot_v->is_finished() && rot_v->input() == rot_op
+                    && rot_v->shape == src_v->shape
+                    && check_rotate_half_stamp_4(rot_obj, src_obj, rot_v, src_v, has_st2)
+                    && (!require_stamp_for_opaque || has_st2);
+            }
+            if (accelerator_backend_id() == BackendId::Rocm)
+                return rocm_rope_owners_match();
+            return !kernel_op_registered("tensor.concat");
+        }
+    }
+    return false;
+}
+
+bool validate_rope_sin_term(PyObject* sin_term_obj, PyObject* src_obj, PyObject* sin_obj,
+                            bool require_stamp, bool allow_python_opaque_producers = false,
+                            PyObject* concat_ok_cb = nullptr) {
+    if (!is_var(sin_term_obj) || !is_var(src_obj) || !is_var(sin_obj))
+        return false;
+    Var* st_v = GET_RAW_PTR(VarHolder, sin_term_obj)->var;
+    Var* src_v = GET_RAW_PTR(VarHolder, src_obj)->var;
+    Var* sin_v = GET_RAW_PTR(VarHolder, sin_obj)->var;
+    if (!st_v || !src_v || !sin_v || st_v->is_finished() || st_v->shape != src_v->shape)
+        return false;
+    Op* st_mul = st_v->input();
+    if (!st_mul || !st_mul->is_op(op_ids::binary()) || st_mul->ns != ns_multiply
+            || st_mul->inputs().size() < 2)
+        return false;
+    Var* st_l = rope_strip_broadcast(st_mul->input(0));
+    Var* st_r = rope_strip_broadcast(st_mul->input(1));
+    Var* rot_in = rope_var_matches_sin(st_l, sin_v, st_v->shape) ? st_r
+        : (rope_var_matches_sin(st_r, sin_v, st_v->shape) ? st_l : nullptr);
+    if (!rot_in || rot_in->is_finished() || rot_in->shape != src_v->shape)
+        return false;
+    bool has_sin_stamp = false;
+    if (!check_rope_sin_stamp_8(sin_term_obj, src_obj, sin_obj,
+                                st_v, src_v, sin_v, rot_in,
+                                require_stamp, has_sin_stamp))
+        return false;
+    const bool has_cb = (concat_ok_cb && concat_ok_cb != Py_None);
+    VarPtr st_pin = has_cb ? VarPtr(st_v) : VarPtr();
+    VarPtr src_pin = has_cb ? VarPtr(src_v) : VarPtr();
+    VarPtr sin_pin = has_cb ? VarPtr(sin_v) : VarPtr();
+    VarPtr rot_pin = has_cb ? VarPtr(rot_in) : VarPtr();
+    if (!validate_rotate_half_producer(
+            rot_in, src_v, nullptr, src_obj,
+            /*require_stamp_for_opaque=*/!has_sin_stamp,
+            allow_python_opaque_producers, concat_ok_cb))
+        return false;
+    if (has_cb) {
+        if (GET_RAW_PTR(VarHolder, sin_term_obj)->var != st_v
+                || GET_RAW_PTR(VarHolder, src_obj)->var != src_v
+                || GET_RAW_PTR(VarHolder, sin_obj)->var != sin_v
+                || st_v->is_finished() || st_v->input() != st_mul)
+            return false;
+        bool has_st2 = false;
+        if (!check_rope_sin_stamp_8(sin_term_obj, src_obj, sin_obj,
+                                    st_v, src_v, sin_v, rot_in,
+                                    require_stamp, has_st2))
+            return false;
+    }
+    return true;
+}
+
+PyObject* eager_rope_add(PyObject* product, PyObject* sin_term_obj, PyObject* tag, const Var* like) {
     if (!eager_rope_provider || !PyTuple_CheckExact(tag) || PyTuple_GET_SIZE(tag) != 2)
         return none();
+    Py_INCREF(tag);
+    PyObjHolder hold_tag(tag);
     PyObject* source = PyTuple_GET_ITEM(tag, 0);
     PyObject* sine = PyTuple_GET_ITEM(tag, 1);
-    // Factor recovery strips pending broadcasts. Check both products before
-    // replacing the addition with a kernel whose output has the source shape.
-    if (!is_var(source) || !is_var(sine)
-            || like->shape != GET_RAW_PTR(VarHolder, source)->var->shape
-            || !same_accelerator_placement(like, GET_RAW_PTR(VarHolder, source)->var)
-            || !same_accelerator_placement(like, GET_RAW_PTR(VarHolder, sine)->var))
+    if (!is_var(source) || !is_var(sine) || !is_var(sin_term_obj) || !is_var(product))
         return none();
-    Py_INCREF(tag);
-    PyObjHolder hold(tag);
-    PyObject* cosine = neox_rope_cosine(product, source);
-    if (!cosine || cosine == Py_None) return cosine;
-    PyObjHolder factor(cosine);
-    if (!same_accelerator_placement(like, GET_RAW_PTR(VarHolder, cosine)->var)) return none();
     if (accelerator_backend_id() == BackendId::Rocm) {
         if (!rocm_rope_owners_match() || !kernel_is_sole_provider("nn.neox_rope.inference", "rocm",
                 eager_rope_provider, Py_None, like->dtype())) return none();
     } else {
         // `eager_cuda_arithmetic` already guards `!keep_graph`, so capture
         // tracing (`keep_graph != 0`) falls back to `_neox_rope_cuda`.
+        // Refresh the provider epoch before validating operands so any Python
+        // reentry in probe_rope_companion() cannot swap operands post-check.
         const uint64_t cur_epoch = kernel_registry_epoch();
         if (eager_rope_epoch != cur_epoch) {
+            auto* prod_h = GET_RAW_PTR(VarHolder, product);
+            auto* st_h = GET_RAW_PTR(VarHolder, sin_term_obj);
+            auto* src_h = GET_RAW_PTR(VarHolder, source);
+            auto* sin_h = GET_RAW_PTR(VarHolder, sine);
+            VarPtr prod_pin(prod_h->var);
+            VarPtr st_pin(st_h->var);
+            VarPtr src_pin(src_h->var);
+            VarPtr sin_pin(sin_h->var);
+            VarPtr like_pin(const_cast<Var*>(like));
+            const uint64 prod_ver = prod_h->autograd_version();
+            const uint64 st_ver = st_h->autograd_version();
+            const uint64 src_ver = src_h->autograd_version();
+            const uint64 sin_ver = sin_h->autograd_version();
             eager_rope_epoch = cur_epoch;
             eager_rope_mode = 0;
+            bool ran_probe = false;
             if (kernel_is_sole_cuda_provider("nn.neox_rope.inference",
                                              eager_rope_provider, eager_rope_supports)) {
                 eager_rope_mode = 1;
             } else {
+                ran_probe = true;
                 eager_rope_companion_probed = false;
                 probe_rope_companion();
                 if (eager_rope_rms_tag_impl) {
@@ -761,12 +1363,34 @@ PyObject* eager_rope_add(PyObject* product, PyObject* tag, const Var* like) {
                     }
                 }
             }
+            if (ran_probe) {
+                if (prod_h->var != prod_pin.ptr || prod_h->autograd_version() != prod_ver
+                        || st_h->var != st_pin.ptr || st_h->autograd_version() != st_ver
+                        || src_h->var != src_pin.ptr || src_h->autograd_version() != src_ver
+                        || sin_h->var != sin_pin.ptr || sin_h->autograd_version() != sin_ver
+                        || arithmetic_offer(sin_term_obj, k_rope_sin()) != tag)
+                    return none();
+            }
         }
         if (eager_rope_mode == 0) return none();
-        if (eager_rope_mode == 2
-                && !rope_rms_or_tag_declines(GET_RAW_PTR(VarHolder, source)->var))
-            return none();
     }
+    Var* src_v = GET_RAW_PTR(VarHolder, source)->var;
+    Var* sin_v = GET_RAW_PTR(VarHolder, sine)->var;
+    if (!src_v || !sin_v || like->shape != src_v->shape
+            || !same_accelerator_placement(like, src_v)
+            || !same_accelerator_placement(like, sin_v))
+        return none();
+    if (accelerator_backend_id() != BackendId::Rocm
+            && eager_rope_mode == 2 && !rope_rms_or_tag_declines(src_v))
+        return none();
+    if (!validate_rope_sin_term(sin_term_obj, source, sine,
+                                /*require_stamp=*/true,
+                                /*allow_python_opaque_producers=*/false))
+        return none();
+    PyObject* cosine = neox_rope_cosine(product, source);
+    if (!cosine || cosine == Py_None) return cosine;
+    PyObjHolder factor(cosine);
+    if (!same_accelerator_placement(like, GET_RAW_PTR(VarHolder, cosine)->var)) return none();
     return neox_rope(source, cosine, sine, eager_rope_source);
 }
 
@@ -787,10 +1411,10 @@ PyObject* eager_rotate_half(PyObject* like, Var* source) {
     PyObjHolder rotated(to_py_object<VarHolder*>(new VarHolder(
         make_strided_code(source->shape, dtype, {source}, &code, {},
             accelerator_backend_id() == BackendId::Rocm ? "rocm" : "cuda", true))));
-    if (PyObject_SetAttr(rotated.obj, rotate_half_key, original.obj) < 0) return nullptr;
+    if (!set_rotate_half_tags(rotated.obj, original.obj, /*mark_no_grad=*/false))
+        return nullptr;
     return rotated.release();
 }
-
 #ifdef IS_ROCM
 // The ordinary ROCm native binary operator already handles broadcasting,
 // storage history, placement and low-precision opmath. Skip the Python fusion
@@ -1031,91 +1655,10 @@ static PyObject* try_acl_eager_rope_add_pair(PyObject* product_obj, PyObject* si
     if (!prod_v || !st_v || prod_v->is_finished() || st_v->is_finished()
             || prod_v->shape != src_v->shape || st_v->shape != src_v->shape)
         return none();
-    Op* st_mul = st_v->input();
-    if (!st_mul || !st_mul->is_op(op_ids::binary()) || st_mul->ns != ns_multiply
-            || st_mul->inputs().size() < 2)
+    if (!validate_rope_sin_term(sin_term_obj, src_obj, sin_obj,
+                                /*require_stamp=*/true,
+                                /*allow_python_opaque_producers=*/false))
         return none();
-    auto strip_bcast = [](Var* v) -> Var* {
-        while (v && !v->is_finished()) {
-            Op* op = v->input();
-            if (!op || !op->is_op(op_ids::broadcast_to()) || op->_inputs.empty())
-                break;
-            v = op->input(0);
-        }
-        return v;
-    };
-    auto matches_sin = [&](Var* v) -> bool {
-        if (v == sin_v) return true;
-        if (!v || !v->is_finished() || v->dtype() != sin_v->dtype()
-                || v->mem_ptr != sin_v->mem_ptr
-                || !v->shares_allocation_with(sin_v))
-            return false;
-        const size_t vn = v->shape.size();
-        const size_t sn = sin_v->shape.size();
-        if (sn > vn) return false;
-        const size_t pad = vn - sn;
-        for (size_t idx = 0; idx < vn; ++idx) {
-            if (v->shape[idx] <= 1) continue;
-            if (idx < pad) {
-                if (v->storage_stride(idx) != 0) return false;
-            } else {
-                const int64 sd = sin_v->shape[idx - pad];
-                if (sd == 1) {
-                    if (v->storage_stride(idx) != 0) return false;
-                } else if (v->shape[idx] != sd
-                        || v->storage_stride(idx) != sin_v->storage_stride(idx - pad)) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    };
-    Var* st_l = strip_bcast(st_mul->input(0));
-    Var* st_r = strip_bcast(st_mul->input(1));
-    Var* rot_in = matches_sin(st_l) ? st_r : (matches_sin(st_r) ? st_l : nullptr);
-    if (!rot_in || rot_in->is_finished() || rot_in->shape != src_v->shape)
-        return none();
-    // P1-1: Validate that rot_in is genuinely an unmodified rotate_half(src_v)
-    // concat expression, never a custom concat override or mutated intermediate.
-    Op* rot_op = rot_in->input();
-    static const OpId mapped_concat_id = get_op_id("mapped_concat");
-    if (!rot_op || rot_op->_inputs.size() != 2 || !rot_op->is_op(mapped_concat_id))
-        return none();
-    Var* r_neg = rot_op->input(0);
-    Var* r_pos = rot_op->input(1);
-    if (!r_neg || !r_pos || r_neg->shape != r_pos->shape
-            || r_neg->shape.size() != 4 || r_neg->shape[3] * 2 != src_v->shape[3])
-        return none();
-    VarPtr matched_src = matching_rotate_half_source_owned(r_neg, r_pos, 3);
-    if (!matched_src || matched_src.ptr != src_v)
-        return none();
-    static PyObject* k_rope_sin_stamp = PyUnicode_InternFromString("_jt_rope_sin_stamp");
-    if (PyObject* raw_stamp = k_rope_sin_stamp ? arithmetic_offer(sin_term_obj, k_rope_sin_stamp) : nullptr) {
-        if (!PyTuple_CheckExact(raw_stamp) || PyTuple_GET_SIZE(raw_stamp) != 8)
-            return none();
-        auto check_u64 = [](PyObject* item, uint64 expected) -> bool {
-            if (!PyLong_CheckExact(item)) return false;
-            unsigned long long val = PyLong_AsUnsignedLongLong(item);
-            if (val == static_cast<unsigned long long>(-1) && PyErr_Occurred()) {
-                PyErr_Clear();
-                return false;
-            }
-            return static_cast<uint64>(val) == expected;
-        };
-        auto* st_h = GET_RAW_PTR(VarHolder, sin_term_obj);
-        auto* src_h = GET_RAW_PTR(VarHolder, src_obj);
-        auto* sin_h = GET_RAW_PTR(VarHolder, sin_obj);
-        if (!check_u64(PyTuple_GET_ITEM(raw_stamp, 0), reinterpret_cast<uintptr_t>(st_v))
-                || !check_u64(PyTuple_GET_ITEM(raw_stamp, 1), st_h->autograd_version())
-                || !check_u64(PyTuple_GET_ITEM(raw_stamp, 2), reinterpret_cast<uintptr_t>(src_v))
-                || !check_u64(PyTuple_GET_ITEM(raw_stamp, 3), src_h->autograd_version())
-                || !check_u64(PyTuple_GET_ITEM(raw_stamp, 4), reinterpret_cast<uintptr_t>(sin_v))
-                || !check_u64(PyTuple_GET_ITEM(raw_stamp, 5), sin_h->autograd_version())
-                || !check_u64(PyTuple_GET_ITEM(raw_stamp, 6), reinterpret_cast<uintptr_t>(rot_in))
-                || !check_u64(PyTuple_GET_ITEM(raw_stamp, 7),
-                              rot_in->autograd_alias ? *rot_in->autograd_alias->version : 0))
-            return none();
-    }
     if (!acl_eager_var_placement_ok(src_v)
             || !acl_eager_var_placement_ok(cos_v)
             || !acl_eager_var_placement_ok(sin_v))
@@ -1273,69 +1816,14 @@ PyObject* acl_lazy_rope_mul(PyObject* self, PyObject* other) {
         PyObject* rot_obj = rot_self ? self : other;
         PyObject* factor = rot_self ? other : self;
         Var* rot_v = rot_self ? a : b;
-        Var* fac_v = rot_self ? b : a;
-        bool rot_valid = false;
         if (is_exact_canonical_frontend_var(hold_rot_src.obj)
-                && rot_v && !rot_v->is_finished()) {
-            Var* src_v = GET_RAW_PTR(VarHolder, hold_rot_src.obj)->var;
-            Op* rot_op = rot_v->input();
-            static const OpId mapped_concat_id = get_op_id("mapped_concat");
-            if (src_v && rot_op && rot_op->_inputs.size() == 2
-                    && rot_op->is_op(mapped_concat_id)) {
-                Var* r_neg = rot_op->input(0);
-                Var* r_pos = rot_op->input(1);
-                if (r_neg && r_pos && r_neg->shape == r_pos->shape
-                        && r_neg->shape.size() == 4
-                        && r_neg->shape[3] * 2 == src_v->shape[3]) {
-                    VarPtr matched = matching_rotate_half_source_owned(r_neg, r_pos, 3);
-                    rot_valid = (matched && matched.ptr == src_v);
-                }
-            }
-            if (rot_valid && rotate_half_stamp_key) {
-                if (PyObject* raw_st = arithmetic_offer(rot_obj, rotate_half_stamp_key)) {
-                    auto check_u64 = [](PyObject* item, uint64 expected) -> bool {
-                        if (!PyLong_CheckExact(item)) return false;
-                        unsigned long long val = PyLong_AsUnsignedLongLong(item);
-                        if (val == static_cast<unsigned long long>(-1) && PyErr_Occurred()) {
-                            PyErr_Clear();
-                            return false;
-                        }
-                        return static_cast<uint64>(val) == expected;
-                    };
-                    auto* rot_h = GET_RAW_PTR(VarHolder, rot_obj);
-                    auto* src_h = GET_RAW_PTR(VarHolder, hold_rot_src.obj);
-                    if (!PyTuple_CheckExact(raw_st) || PyTuple_GET_SIZE(raw_st) != 4
-                            || !check_u64(PyTuple_GET_ITEM(raw_st, 0), reinterpret_cast<uintptr_t>(rot_v))
-                            || !check_u64(PyTuple_GET_ITEM(raw_st, 1), rot_h->autograd_version())
-                            || !check_u64(PyTuple_GET_ITEM(raw_st, 2), reinterpret_cast<uintptr_t>(src_v))
-                            || !check_u64(PyTuple_GET_ITEM(raw_st, 3), src_h->autograd_version()))
-                        rot_valid = false;
-                }
-            }
-        }
-        if (rot_valid) {
-            PyObjHolder offer(PyTuple_Pack(2, hold_rot_src.obj, factor));
-            if (!offer.obj) return nullptr;
-            if (PyObject_SetAttr(result.obj, rope_sin_key, offer.obj) < 0) return nullptr;
-            static PyObject* k_rope_sin_stamp = PyUnicode_InternFromString("_jt_rope_sin_stamp");
-            if (k_rope_sin_stamp) {
-                auto* res_h = GET_RAW_PTR(VarHolder, result.obj);
-                auto* src_h = GET_RAW_PTR(VarHolder, hold_rot_src.obj);
-                auto* fac_h = GET_RAW_PTR(VarHolder, factor);
-                auto* rot_h = GET_RAW_PTR(VarHolder, rot_obj);
-                PyObjHolder stamp(Py_BuildValue(
-                    "(KKKKKKKK)",
-                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(res_h->var)),
-                    static_cast<unsigned long long>(res_h->autograd_version()),
-                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(src_h->var)),
-                    static_cast<unsigned long long>(src_h->autograd_version()),
-                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(fac_v)),
-                    static_cast<unsigned long long>(fac_h->autograd_version()),
-                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(rot_v)),
-                    static_cast<unsigned long long>(rot_h->autograd_version())));
-                if (!stamp.obj) return nullptr;
-                if (PyObject_SetAttr(result.obj, k_rope_sin_stamp, stamp.obj) < 0) return nullptr;
-            }
+                && validate_rotate_half_producer(
+                    rot_v, GET_RAW_PTR(VarHolder, hold_rot_src.obj)->var,
+                    rot_obj, hold_rot_src.obj,
+                    /*require_stamp_for_opaque=*/true,
+                    /*allow_python_opaque_producers=*/false)) {
+            if (!set_rope_sin_tags(result.obj, hold_rot_src.obj, factor, rot_obj))
+                return nullptr;
         }
     }
     return result.release();
@@ -1419,8 +1907,12 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                 }
 #endif
                 GraphEntryScope entry{true};
-                Var* a = GET_RAW_PTR(VarHolder, self)->var;
-                Var* b = GET_RAW_PTR(VarHolder, other)->var;
+                auto* sh0 = GET_RAW_PTR(VarHolder, self);
+                auto* oh0 = GET_RAW_PTR(VarHolder, other);
+                if (PREDICT_BRANCH_NOT_TAKEN(sh0->has_conj_in_view())) sh0->refresh_conj_if_stale();
+                if (PREDICT_BRANCH_NOT_TAKEN(oh0->has_conj_in_view())) oh0->refresh_conj_if_stale();
+                Var* a = sh0->var;
+                Var* b = oh0->var;
                 const auto dtype = a->dtype();
                 bool plain = dtype == b->dtype() && is_floating(dtype)
                     && same_accelerator_placement(a, b);
@@ -1428,11 +1920,24 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                     // Only extend the existing plain ROCm route to the two
                     // recognized RoPE offers; all other tagged operands still
                     // belong to the Python fusion handlers.
+                    static PyObject* k_rot_stamp = PyUnicode_InternFromString("_jt_rotate_half_stamp");
+                    static PyObject* k_sin_stamp = PyUnicode_InternFromString("_jt_rope_sin_stamp");
                     auto admitted = [](PyObject* obj) {
                         auto** dict = _PyObject_GetDictPtr(obj);
-                        if (!dict || !*dict || !PyDict_GET_SIZE(*dict)) return true;
-                        return PyDict_GET_SIZE(*dict) == 1 &&
-                            (PyDict_GetItem(*dict, rotate_half_key) || PyDict_GetItem(*dict, rope_sin_key));
+                        if (!dict || !*dict) return true;
+                        PyObject* d = *dict;
+                        const Py_ssize_t sz = PyDict_GET_SIZE(d);
+                        if (sz == 0) return true;
+                        Py_ssize_t allowed = 0;
+                        if (PyDict_GetItem(d, rotate_half_key)) {
+                            ++allowed;
+                            if (k_rot_stamp && PyDict_GetItem(d, k_rot_stamp)) ++allowed;
+                        }
+                        if (PyDict_GetItem(d, rope_sin_key)) {
+                            ++allowed;
+                            if (k_sin_stamp && PyDict_GetItem(d, k_sin_stamp)) ++allowed;
+                        }
+                        return allowed == sz;
                     };
                     if (!admitted(self) || !admitted(other)) plain = false;
                     for (auto* key : add_offers) if (_PyType_Lookup(Py_TYPE(self), key)) plain = false;
@@ -1441,28 +1946,41 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                     if (_PyType_Lookup(Py_TYPE(self), rotate_half_key)
                             || _PyType_Lookup(Py_TYPE(self), nhwc_key)) plain = false;
                 }
-                if (Code == B_ADD || Code == B_RADD) {
-                    PyObject* left = arithmetic_offer(self, rope_sin_key);
-                    PyObject* right = arithmetic_offer(other, rope_sin_key);
-                    if (plain && a->shape == b->shape && bool(left) != bool(right)) {
-                        PyObject* fused = left ? eager_rope_add(other, left, a)
-                                               : eager_rope_add(self, right, a);
-                        if (!fused || fused != Py_None) return fused;
-                        Py_DECREF(fused);
-                        // Fall back to Python RoPE handlers (interleaved RoPE or
-                        // registered overrides) when the narrow C++ builder declines.
-                        if (accelerator_backend_id() == BackendId::Rocm) plain = false;
+                bool self_has_dict = false;
+                bool other_has_dict = false;
+                if (Code == B_ADD || Code == B_RADD || Code == B_MUL || Code == B_RMUL) {
+                    PyObject** self_dp = _PyObject_GetDictPtr(self);
+                    PyObject** other_dp = _PyObject_GetDictPtr(other);
+                    self_has_dict = self_dp && *self_dp && PyDict_GET_SIZE(*self_dp) > 0;
+                    other_has_dict = other_dp && *other_dp && PyDict_GET_SIZE(*other_dp) > 0;
+                    if (Code == B_ADD || Code == B_RADD) {
+                        if (PREDICT_BRANCH_NOT_TAKEN(self_has_dict || other_has_dict)) {
+                            PyObject* left = self_has_dict ? PyDict_GetItem(*self_dp, rope_sin_key) : nullptr;
+                            PyObject* right = other_has_dict ? PyDict_GetItem(*other_dp, rope_sin_key) : nullptr;
+                            if (plain && a->shape == b->shape && bool(left) != bool(right)) {
+                                PyObject* fused = left ? eager_rope_add(other, self, left, a)
+                                                       : eager_rope_add(self, other, right, a);
+                                if (!fused || fused != Py_None) return fused;
+                                Py_DECREF(fused);
+                                // Fall back to Python RoPE handlers (interleaved RoPE,
+                                // registered overrides, or reentrant probe declines) so
+                                // stale pre-probe Var* pointers are never reused below.
+                                plain = false;
+                            }
+                            if (plain && self_has_dict && has_any_offer(self, add_offers, 2)) plain = false;
+                            if (plain && other_has_dict && has_any_offer(other, add_offers, 2)) plain = false;
+                        }
                     }
-                    plain = plain && !has_any_offer(self, add_offers, 2)
-                        && !has_any_offer(other, add_offers, 2);
-                }
-                if (Code == B_MUL || Code == B_RMUL) {
-                    // The fallback can distribute multiplication over a pending
-                    // addition behind a rank-three FP32 slice.
-                    if (dtype == ns_float32 && ((a->shape.size() == 3 && !a->is_contiguous())
-                            || (b->shape.size() == 3 && !b->is_contiguous()))) plain = false;
-                    plain = plain && !has_any_offer(self, mul_offers, 5)
-                        && !has_any_offer(other, mul_offers, 5);
+                    if (Code == B_MUL || Code == B_RMUL) {
+                        // The fallback can distribute multiplication over a pending
+                        // addition behind a rank-three FP32 slice.
+                        if (dtype == ns_float32 && ((a->shape.size() == 3 && !a->is_contiguous())
+                                || (b->shape.size() == 3 && !b->is_contiguous()))) plain = false;
+                        if (PREDICT_BRANCH_NOT_TAKEN(plain && self_has_dict)
+                                && has_any_offer(self, mul_offers, 5)) plain = false;
+                        if (PREDICT_BRANCH_NOT_TAKEN(plain && other_has_dict)
+                                && has_any_offer(other, mul_offers, 5)) plain = false;
+                    }
                 }
                 if (plain) {
                     const NanoString op = Code < B_SUB ? ns_add
@@ -1472,6 +1990,77 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                     if (Code % 2) std::swap(a, b);
                     const bool no_outer_placement = !frontend_placement_request().explicit_backend;
 #if defined(IS_CUDA) && !defined(IS_COREX)
+                    // Fuse `FastSiluOp(gate) * up` (or `up * FastSiluOp(gate)`) into a
+                    // single `cuda_fast_silu_mul` launch (eager when both operands are
+                    // ready, or deferred 2-input `FastSiluOp(gate, up)` otherwise) across
+                    // FP32/FP16/BF16 and all tensor sizes (no kMaxEagerElementwiseNumel cap).
+                    if ((Code == B_MUL || Code == B_RMUL)
+                            && accelerator_backend_id() == BackendId::Cuda
+                            && (dtype == ns_float32 || dtype == ns_float16 || dtype == ns_bfloat16)
+                            && a->num > 0 && a->shape == b->shape
+                            && (!a->is_finished() || !b->is_finished())
+                            && !arithmetic_offer(self, rotate_half_key)
+                            && !arithmetic_offer(other, rotate_half_key)
+                            && has_op("fast_silu")) {
+                        static const auto fast_silu_id = get_op_id("fast_silu");
+                        auto match_silu_mul = [&](Var* cand_s, Var* cand_u, Var*& gate_out, Var*& up_out) -> bool {
+                            if (cand_s->is_finished() || cand_s->flag(VarFlags::_execution_failed))
+                                return false;
+                            Op* sop = cand_s->input();
+                            if (!sop || !sop->is_op(fast_silu_id) || sop->_inputs.size() != 1
+                                    || op_has_control_deps(sop))
+                                return false;
+                            Var* gv = sop->input(0);
+                            if (!gv || gv->is_meta || cand_u->is_meta
+                                    || gv->dtype() != dtype || gv->shape != cand_u->shape
+                                    || !same_accelerator_placement(gv, cand_u))
+                                return false;
+                            gate_out = gv;
+                            up_out = cand_u;
+                            return true;
+                        };
+                        Var* gate_v = nullptr;
+                        Var* up_v = nullptr;
+                        if (match_silu_mul(a, b, gate_v, up_v) || match_silu_mul(b, a, gate_v, up_v)) {
+                            if (gate_v->is_finished() && up_v->is_finished()) {
+                                Var* sg_in[] = {gate_v, up_v};
+                                if (auto out = try_eager_cuda_code(a->shape, dtype, sg_in, 2,
+                                        {run_eager_silu_mul, 0, 0}, "cuda_eager_silu_mul")) {
+                                    if (no_outer_placement)
+                                        return make_py_var_typed(Py_TYPE(self), move(out), false);
+                                    PyObject* operands[] = {self, other};
+                                    PyTensorFrontendScope scope(nullptr, operands, 2, false);
+                                    return to_py_object<VarHolder*>(new VarHolder(move(out)));
+                                }
+                            }
+                            const auto ambient = frontend_placement_request();
+                            const int cur_dev = current_device();
+                            if (runtime_flag_no_grad()
+                                    && gate_v->placement.explicit_backend
+                                    && gate_v->placement.device.backend == BackendId::Cuda
+                                    && gate_v->placement.device.index == cur_dev
+                                    && (gate_v->device_id < 0 || gate_v->device_id == cur_dev)
+                                    && (up_v->device_id < 0 || up_v->device_id == cur_dev)
+                                    && (!ambient.explicit_backend || ambient == gate_v->placement)
+                                    && !gate_v->flag(VarFlags::_execution_failed)
+                                    && !up_v->flag(VarFlags::_execution_failed)) {
+                                static auto silu_mul_rounded_ctor = op_constructor<VarPtr, Var*, Var*, int>("fast_silu");
+                                if (no_outer_placement) {
+                                    TensorPlacementScope placement_scope(gate_v->placement);
+                                    FrontendPrecisionGuard precision_scope(Py_TYPE(self));
+                                    if (VarPtr fused = silu_mul_rounded_ctor(gate_v, up_v, 4)) {
+                                        return make_py_var_typed(Py_TYPE(self), move(fused), true);
+                                    }
+                                } else {
+                                    PyObject* operands[] = {self, other};
+                                    PyTensorFrontendScope scope(nullptr, operands, 2, false);
+                                    if (VarPtr fused = silu_mul_rounded_ctor(gate_v, up_v, 4)) {
+                                        return to_py_object<VarHolder*>(new VarHolder(move(fused)));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     const bool same_or_scalar1 = (a->shape == b->shape)
                         || (a->num == 1 && b->num == 1);
                     if ((dtype == ns_float32 || dtype == ns_float16 || dtype == ns_bfloat16)
@@ -1481,33 +2070,6 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                             : Code < B_MUL ? FastBinaryOp::Sub : FastBinaryOp::Mul;
                         const NanoVector& out_shape = (a->shape.size() >= b->shape.size())
                             ? a->shape : b->shape;
-#if !defined(_WIN32)
-                        if (dtype == ns_float32 && (Code == B_MUL || Code == B_RMUL)
-                                && a->shape == b->shape
-                                && (a->is_finished() != b->is_finished())
-                                && fast_mean_nvrtc_available()) {
-                            Var* pending_s = a->is_finished() ? b : a;
-                            Var* ready_u = a->is_finished() ? a : b;
-                            Op* sop = pending_s->input();
-                            static const auto fast_silu_id = get_op_id("fast_silu");
-                            if (sop && sop->is_op(fast_silu_id) && sop->_inputs.size() == 1) {
-                                Var* gate_v = sop->input(0);
-                                if (gate_v && gate_v->is_finished() && gate_v->dtype() == ns_float32
-                                        && gate_v->shape == ready_u->shape
-                                        && same_accelerator_placement(gate_v, ready_u)) {
-                                    Var* sg_in[] = {gate_v, ready_u};
-                                    if (auto out = try_eager_cuda_code(out_shape, dtype, sg_in, 2,
-                                            {run_eager_swiglu_f32, 0, 0}, "cuda_eager_swiglu")) {
-                                        if (no_outer_placement)
-                                            return make_py_var_typed(Py_TYPE(self), move(out), false);
-                                        PyObject* operands[] = {self, other};
-                                        PyTensorFrontendScope scope(nullptr, operands, 2, false);
-                                        return to_py_object<VarHolder*>(new VarHolder(move(out)));
-                                    }
-                                }
-                            }
-                        }
-#endif
                         // If both are 1-element scalars and one side is a pending
                         // host constant (e.g. `torch.zeros((1,))`), materialize the
                         // 4-byte constant eagerly on GPU so accumulator chains run
@@ -1576,17 +2138,28 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                             new VarHolder(make_eager_binary(a, b, op))));
                     }
                     if (!result.obj) return nullptr;
-                    if (Code == B_MUL || Code == B_RMUL) {
+                    if ((Code == B_MUL || Code == B_RMUL)
+                            && PREDICT_BRANCH_NOT_TAKEN(self_has_dict || other_has_dict)) {
                         PyObject* first = Code % 2 ? other : self;
                         PyObject* second = Code % 2 ? self : other;
+                        PyObject* rot_obj = first;
+                        PyObject* sin_obj = second;
                         PyObject* src = arithmetic_offer(first, rotate_half_key);
                         if (!src) {
                             src = arithmetic_offer(second, rotate_half_key);
-                            second = first;
+                            rot_obj = second;
+                            sin_obj = first;
                         }
-                        if (src) {
-                            PyObjHolder offer(PyTuple_Pack(2, src, second));
-                            if (PyObject_SetAttr(result.obj, rope_sin_key, offer.obj) < 0) return nullptr;
+                        if (src && is_var(src) && is_var(rot_obj) && is_var(sin_obj)) {
+                            auto* rot_h = GET_RAW_PTR(VarHolder, rot_obj);
+                            auto* src_h = GET_RAW_PTR(VarHolder, src);
+                            if (validate_rotate_half_producer(
+                                    rot_h->var, src_h->var, rot_obj, src,
+                                    /*require_stamp_for_opaque=*/true,
+                                    /*allow_python_opaque_producers=*/false)) {
+                                if (!set_rope_sin_tags(result.obj, src, sin_obj, rot_obj))
+                                    return nullptr;
+                            }
                         }
                     }
                     return result.release();
@@ -1604,7 +2177,9 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
             } else if (!((Code == B_ADD || Code == B_RADD) && val == 1.0)) {
                 try {
                     GraphEntryScope entry{true};
-                    Var* a = GET_RAW_PTR(VarHolder, self)->var;
+                    auto* shs = GET_RAW_PTR(VarHolder, self);
+                    if (PREDICT_BRANCH_NOT_TAKEN(shs->has_conj_in_view())) shs->refresh_conj_if_stale();
+                    Var* a = shs->var;
                     const auto dtype = a->dtype();
                     bool plain = (dtype == ns_float32 || dtype == ns_float64)
                         && a->placement.explicit_backend
@@ -1689,6 +2264,8 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
             GraphEntryScope entry{true};
             auto* sh = GET_RAW_PTR(VarHolder, self);
             auto* oh = GET_RAW_PTR(VarHolder, other);
+            if (PREDICT_BRANCH_NOT_TAKEN(sh->has_conj_in_view())) sh->refresh_conj_if_stale();
+            if (PREDICT_BRANCH_NOT_TAKEN(oh->has_conj_in_view())) oh->refresh_conj_if_stale();
             Var* a = sh->var;
             Var* b = oh->var;
             const auto dtype = a->dtype();
@@ -1879,7 +2456,7 @@ PyObject* eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObje
                                     PyObjHolder out(make_py_var_typed(
                                         type, make_mapped_concat({neg_v, pos_v}, 3), true));
                                     if (!out.obj) return nullptr;
-                                    if (PyObject_SetAttr(out.obj, rotate_half_key, original.obj) < 0)
+                                    if (!set_rotate_half_tags(out.obj, original.obj, /*mark_no_grad=*/false))
                                         return nullptr;
                                     return out.release();
                                 }
@@ -1972,8 +2549,9 @@ PyObject* eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObje
                                         PyObjHolder original;
                                         original.obj = rotate_half_source(items[0], items[1], 3);
                                         if (!original.obj) return nullptr;
-                                        if (original.obj != Py_None && PyObject_SetAttr(out.obj,
-                                                rotate_half_key, original.obj) < 0) return nullptr;
+                                        if (original.obj != Py_None
+                                                && !set_rotate_half_tags(out.obj, original.obj, /*mark_no_grad=*/false))
+                                            return nullptr;
                                     }
                                     return out.release();
                                 }
@@ -2980,7 +3558,10 @@ PyObject* fast_gelu(PyObject* x) {
     if (!is_var(x) || !binary_slots[B_MUL] || !binary_slots[B_RMUL] || !binary_slots[B_RADD]
             || !mark_cpu_like_fn || kernel_op_registered("nn.gelu"))
         return none();
-    Var* var = GET_RAW_PTR(VarHolder, x)->var;
+    auto* xh = GET_RAW_PTR(VarHolder, x);
+    if (PREDICT_BRANCH_NOT_TAKEN(xh->has_conj_in_view()))
+        xh->refresh_conj_if_stale();
+    Var* var = xh->var;
     NanoString own = var->dtype();
     if (!is_floating(own)) return none();
     bool low = own == ns_float16 || own == ns_bfloat16;
@@ -3162,6 +3743,7 @@ PyObject* storage_view(PyObject* self, const NanoVector& shape) {
 
 PyObject* fast_view(PyObject* self, PyObject* shape) {
     if (!is_var(self) || !PyTuple_Check(shape)) return none();
+    if (PREDICT_BRANCH_NOT_TAKEN(GET_RAW_PTR(VarHolder, self)->has_conj_in_view())) return none();
     NanoVector target;
     int inferred = 0;
     if (PyTuple_GET_SIZE(shape) == 1 && Py_TYPE(PyTuple_GET_ITEM(shape, 0)) == &PyjtNanoVector) {
@@ -3221,8 +3803,11 @@ bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value) {
     // Stay under the generated binding's graph lock, as assign does. This
     // builds new dependencies; it neither enters nor drains the executor.
     auto* target = GET_RAW_PTR(VarHolder, self);
+    auto* val_holder = GET_RAW_PTR(VarHolder, value);
+    if (PREDICT_BRANCH_NOT_TAKEN(target->has_conj_in_view() || val_holder->has_conj_in_view()))
+        return false;
     Var* a = target->var;
-    Var* b = GET_RAW_PTR(VarHolder, value)->var;
+    Var* b = val_holder->var;
     NanoString dtype = a->dtype();
     // WriteBack orders and copies storage without floating-point arithmetic.
     // Integer updates need the same alias/version guards, not a global drain.
@@ -3297,6 +3882,8 @@ bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_res
     // that graph lock and allow queued work to allocate the pending result.
     auto* target = GET_RAW_PTR(VarHolder, self);
     auto* replacement = GET_RAW_PTR(VarHolder, value);
+    if (PREDICT_BRANCH_NOT_TAKEN(target->has_conj_in_view() || replacement->has_conj_in_view()))
+        return false;
     Var* a = target->var;
     Var* b = replacement->var;
     NanoString dtype = a->dtype();
@@ -3435,6 +4022,7 @@ PyObject* fast_contiguous(PyObject* self, PyObject* tensor_type) {
     auto* out_type = reinterpret_cast<PyTypeObject*>(tensor_type);
     if (!PyType_IsSubtype(out_type, &PyjtVarHolder.ht_type)) return none();
     auto* holder = GET_RAW_PTR(VarHolder, self);
+    if (PREDICT_BRANCH_NOT_TAKEN(holder->has_conj_in_view())) return none();
     Var* v = holder->var;
 #ifdef IS_ACL
     if (v && accelerator_backend_id() == BackendId::Acl
@@ -3483,7 +4071,10 @@ PyObject* fast_contiguous(PyObject* self, PyObject* tensor_type) {
 
 PyObject* fast_unsqueeze(PyObject* self, int64 dim) {
     if (!is_var(self)) return none();
-    Var* var = GET_RAW_PTR(VarHolder, self)->var;
+    auto* holder = GET_RAW_PTR(VarHolder, self);
+    if (PREDICT_BRANCH_NOT_TAKEN(holder->has_conj_in_view()))
+        holder->refresh_conj_if_stale();
+    Var* var = holder->var;
     int ndim = var->shape.size();
     if (dim < 0) dim += ndim + 1;
     if (dim < 0 || dim > ndim || ndim >= 10 || var->has_dynamic_shape()
@@ -3507,6 +4098,8 @@ PyObject* fast_unsqueeze(PyObject* self, int64 dim) {
 
 namespace {
 PyObject* storage_permute_by(PyObject* self, VarHolder* holder, const NanoVector& axes) {
+    if (PREDICT_BRANCH_NOT_TAKEN(holder->has_conj_in_view()))
+        holder->refresh_conj_if_stale();
     Var* src = holder->var;
     const bool detached_or_ng = runtime_flag_no_grad()
         || (src->is_stop_grad()
@@ -3626,6 +4219,8 @@ PyObject* fast_storage_permute(PyObject* self, PyObject* axes) {
 namespace {
 // `jittor.transpose(self, axes)` for a valid permutation.
 PyObject* transpose_by(PyObject* self, VarHolder* holder, NanoVector axes) {
+    if (PREDICT_BRANCH_NOT_TAKEN(holder->has_conj_in_view()))
+        holder->refresh_conj_if_stale();
     int ndim = holder->var->shape.size();
     if (kernel_op_registered("tensor.transpose")) return none();
     PyTensorFrontendScope scope(self, nullptr, 0, false);
@@ -3892,6 +4487,7 @@ PyObject* try_cuda_strided_materialize(PyObject* self, VarHolder* holder,
 PyObject* fast_view_from_vec(PyObject* self, PyObject* const* args, Py_ssize_t n,
                              bool allow_copy, bool native_contig_ok) {
     if (!is_var(self) || n <= 0) return nullptr;
+    if (PREDICT_BRANCH_NOT_TAKEN(GET_RAW_PTR(VarHolder, self)->has_conj_in_view())) return nullptr;
     NanoVector target;
     int inferred = 0;
     if (n == 1 && Py_TYPE(args[0]) == &PyjtNanoVector) {
@@ -4268,7 +4864,8 @@ inline bool is_fast_view_self(PyObject* self) {
 template <int Slot>
 PyObject* fast_tensor_view_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
     try {
-    if ((!kwnames && is_fast_view_self(self))) {
+    if ((!kwnames && is_fast_view_self(self)
+            && !PREDICT_BRANCH_NOT_TAKEN(GET_RAW_PTR(VarHolder, self)->has_conj_in_view()))) {
         PyObject* out = nullptr;
             if (Slot == FV_VIEW || Slot == FV_RESHAPE) {
                 if (n >= 1) {
@@ -4498,6 +5095,9 @@ PyObject* fast_where_call(PyObject* state, PyObject* const* args, Py_ssize_t n, 
                 auto* ch = GET_RAW_PTR(VarHolder, c_obj);
                 auto* ah = GET_RAW_PTR(VarHolder, a_obj);
                 auto* bh = GET_RAW_PTR(VarHolder, b_obj);
+                if (PREDICT_BRANCH_NOT_TAKEN(ch->has_conj_in_view())) ch->refresh_conj_if_stale();
+                if (PREDICT_BRANCH_NOT_TAKEN(ah->has_conj_in_view())) ah->refresh_conj_if_stale();
+                if (PREDICT_BRANCH_NOT_TAKEN(bh->has_conj_in_view())) bh->refresh_conj_if_stale();
                 Var* cv = ch->var;
                 Var* av = ah->var;
                 Var* bv = bh->var;
@@ -4577,6 +5177,11 @@ PyObject* fast_stack_call(PyObject* state, PyObject* const* args, Py_ssize_t n, 
                     }
                 }
                 if (all_plain) {
+                    for (Py_ssize_t i = 0; i < count; ++i) {
+                        auto* ih = GET_RAW_PTR(VarHolder, items[i]);
+                        if (PREDICT_BRANCH_NOT_TAKEN(ih->has_conj_in_view()))
+                            ih->refresh_conj_if_stale();
+                    }
                     Var* v0 = GET_RAW_PTR(VarHolder, items[0])->var;
                     int nd = static_cast<int>(v0->shape.size());
                     int64 d = dim < 0 ? dim + nd + 1 : dim;
@@ -4783,4 +5388,252 @@ PyObject* make_fast_stack(PyObject* fallback, PyObject* tensor_type,
     return make_op_cfunc(&def, fallback, tensor_type, param_type, autocast_order);
 }
 
+
+PyObject* try_tag_rotate_half_py(PyObject* result, PyObject* negative, PyObject* positive, int64 dim) {
+    if ((dim != -1 && dim != 3)
+            || !is_var(result) || !is_var(negative) || !is_var(positive))
+        Py_RETURN_FALSE;
+    try {
+        GraphEntryScope entry{true};
+        Var* res_v = GET_RAW_PTR(VarHolder, result)->var;
+        Var* neg_v = GET_RAW_PTR(VarHolder, negative)->var;
+        Var* pos_v = GET_RAW_PTR(VarHolder, positive)->var;
+        if (!res_v || !neg_v || !pos_v || res_v->is_finished()
+                || res_v->shape.size() != 4 || neg_v->shape.size() != 4 || pos_v->shape.size() != 4)
+            Py_RETURN_FALSE;
+        Op* res_op = res_v->input();
+        if (!res_op) Py_RETURN_FALSE;
+        static const OpId concat_id = has_op("concat") ? get_op_id("concat") : OpId{};
+        static const OpId mapped_concat_id = has_op("mapped_concat") ? get_op_id("mapped_concat") : OpId{};
+        static const OpId fast_cat2_id = has_op("fast_cat2") ? get_op_id("fast_cat2") : OpId{};
+        static const OpId setitem_id = has_op("setitem") ? get_op_id("setitem") : OpId{};
+        static const OpId ternary_id = has_op("ternary") ? get_op_id("ternary") : OpId{};
+        const bool is_cat_op = (has_op("concat") && res_op->is_op(concat_id))
+            || (has_op("mapped_concat") && res_op->is_op(mapped_concat_id))
+            || (has_op("fast_cat2") && res_op->is_op(fast_cat2_id));
+        const bool is_code_op = res_op->is_op(op_ids::code());
+        const bool is_setitem_op = has_op("setitem") && res_op->is_op(setitem_id);
+        const bool is_ternary_op = has_op("ternary") && res_op->is_op(ternary_id);
+        if (!is_cat_op && !is_code_op && !is_setitem_op && !is_ternary_op) Py_RETURN_FALSE;
+        if (res_v->dtype() != neg_v->dtype() || neg_v->dtype() != pos_v->dtype())
+            Py_RETURN_FALSE;
+        VarPtr src = matching_rotate_half_source_owned(neg_v, pos_v, 3);
+        if (!src || src->shape != res_v->shape || src->dtype() != res_v->dtype())
+            Py_RETURN_FALSE;
+        if (is_cat_op) {
+            if (res_op->_inputs.size() != 2) Py_RETURN_FALSE;
+            Var* r0 = res_op->input(0);
+            Var* r1 = res_op->input(1);
+            if (!r0 || !r1) Py_RETURN_FALSE;
+            const bool is_fast_cat2_neg = has_op("fast_cat2") && res_op->is_op(fast_cat2_id)
+                && is_fast_cat2_neg_a_dim(res_op, 3);
+            if (is_fast_cat2_neg) {
+                VarPtr op_src = matching_rotate_half_slices_owned(r0, r1, 3);
+                if (!op_src || op_src.ptr != src.ptr)
+                    Py_RETURN_FALSE;
+            } else if (r0 != neg_v || r1 != pos_v) {
+                VarPtr op_src = matching_rotate_half_source_owned(r0, r1, 3);
+                if (!op_src || op_src.ptr != src.ptr)
+                    Py_RETURN_FALSE;
+            }
+        } else if (is_code_op) {
+            auto* code_op = static_cast<CodeOp*>(res_op);
+            if (code_op->prepared_cuda_source != &rotate_half_code_token()
+                    || res_op->_inputs.size() != 1
+                    || res_op->input(0) != src.ptr)
+                Py_RETURN_FALSE;
+        } else if (is_setitem_op) {
+            if (!validate_setitem_rotate_half(res_op, src.ptr, neg_v, pos_v))
+                Py_RETURN_FALSE;
+        } else if (is_ternary_op) {
+            if (!validate_ternary_rotate_half(res_op, src.ptr, neg_v, pos_v))
+                Py_RETURN_FALSE;
+        }
+        const bool mark_no_grad = !src->is_stop_grad()
+            && (res_v->is_stop_grad() || neg_v->is_stop_grad() || pos_v->is_stop_grad());
+        PyObjHolder orig;
+        {
+            PyTensorFrontendScope scope(positive);
+            orig.assign(to_py_object<VarHolder*>(new VarHolder(std::move(src))));
+        }
+        if (!orig.obj) return nullptr;
+        if (!set_rotate_half_tags(result, orig.obj, mark_no_grad)) return nullptr;
+        Py_RETURN_TRUE;
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    }
+}
+
+PyObject* try_tag_rope_sin_mul_py(PyObject* left, PyObject* right, PyObject* result,
+                                  PyObject* concat_ok_cb) {
+    if (!is_var(left) || !is_var(right) || !is_var(result))
+        Py_RETURN_FALSE;
+    try {
+        GraphEntryScope entry{true};
+        PyObject* k_src = k_rotate_half_src();
+        if (!k_src) {
+            if (!PyErr_Occurred()) PyErr_NoMemory();
+            return nullptr;
+        }
+        auto try_side = [&](PyObject* rot_obj, PyObject* sin_obj) -> int {
+            PyObject* raw_src = arithmetic_offer(rot_obj, k_src);
+            if (!raw_src || !is_var(raw_src)) return 0;
+            Py_INCREF(raw_src);
+            PyObjHolder src_hold(raw_src);
+            Var* rot_v = GET_RAW_PTR(VarHolder, rot_obj)->var;
+            Var* src_v = GET_RAW_PTR(VarHolder, src_hold.obj)->var;
+            Var* sin_v0 = GET_RAW_PTR(VarHolder, sin_obj)->var;
+            Var* res_v0 = GET_RAW_PTR(VarHolder, result)->var;
+            if (!rot_v || !src_v || !sin_v0 || !res_v0 || res_v0->is_finished()
+                    || res_v0->shape != src_v->shape)
+                return 0;
+            VarPtr rot_pin(rot_v);
+            VarPtr src_pin(src_v);
+            VarPtr sin_pin(sin_v0);
+            VarPtr res_pin(res_v0);
+            if (!validate_rotate_half_producer(
+                    rot_v, src_v, rot_obj, src_hold.obj,
+                    /*require_stamp_for_opaque=*/true,
+                    /*allow_python_opaque_producers=*/true,
+                    concat_ok_cb)) {
+                return PyErr_Occurred() ? -1 : 0;
+            }
+            bool had_stamp_before = false;
+            Op* rot_op_before = rot_v->input();
+            if (!check_rotate_half_stamp_4(rot_obj, src_hold.obj, rot_v, src_v, had_stamp_before))
+                return 0;
+            bool ran_bool = false;
+            if (!runtime_flag_no_grad()) {
+                PyObject* k_ng = k_rotate_half_no_grad();
+                PyObject* rh_ng = k_ng ? arithmetic_offer(rot_obj, k_ng) : nullptr;
+                if (rh_ng) {
+                    ran_bool = true;
+                    Py_INCREF(rh_ng);
+                    const int truth = PyObject_IsTrue(rh_ng);
+                    Py_DECREF(rh_ng);
+                    if (truth < 0) return -1;
+                    if (truth > 0) return 0;
+                }
+            }
+            Var* rv = GET_RAW_PTR(VarHolder, rot_obj)->var;
+            Var* sv = GET_RAW_PTR(VarHolder, src_hold.obj)->var;
+            Var* fv = GET_RAW_PTR(VarHolder, sin_obj)->var;
+            Var* ov = GET_RAW_PTR(VarHolder, result)->var;
+            if (!rv || !sv || !fv || !ov
+                    || rv != rot_v || sv != src_v || fv != sin_v0 || ov != res_v0
+                    || rv->is_finished() || ov->is_finished()
+                    || rv->input() != rot_op_before
+                    || rv->shape != sv->shape || ov->shape != sv->shape)
+                return 0;
+            if (ran_bool) {
+                if (arithmetic_offer(rot_obj, k_src) != src_hold.obj)
+                    return 0;
+                bool has_st_after = false;
+                if (!check_rotate_half_stamp_4(rot_obj, src_hold.obj, rv, sv, has_st_after))
+                    return 0;
+                if (had_stamp_before && !has_st_after)
+                    return 0;
+            }
+            Op* out_op = ov->input();
+            if (!out_op || !out_op->is_op(op_ids::binary()) || out_op->ns != ns_multiply
+                    || out_op->inputs().size() < 2)
+                return 0;
+            Var* mul_l = rope_strip_broadcast(out_op->input(0));
+            Var* mul_r = rope_strip_broadcast(out_op->input(1));
+            const bool operands_match =
+                (mul_l == rv && rope_var_matches_sin(mul_r, fv, ov->shape))
+                || (mul_r == rv && rope_var_matches_sin(mul_l, fv, ov->shape));
+            if (!operands_match) return 0;
+            if (!runtime_flag_no_grad()) {
+                if ((!sv->is_stop_grad() && (rv->is_stop_grad() || ov->is_stop_grad()))
+                        || (!fv->is_stop_grad() && ov->is_stop_grad()))
+                    return 0;
+            }
+            if (!set_rope_sin_tags(result, src_hold.obj, sin_obj, rot_obj))
+                return -1;
+            return 1;
+        };
+        int r = try_side(left, right);
+        if (r < 0) return nullptr;
+        if (r > 0) Py_RETURN_TRUE;
+        r = try_side(right, left);
+        if (r < 0) return nullptr;
+        if (r > 0) Py_RETURN_TRUE;
+        Py_RETURN_FALSE;
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    }
+}
+
+PyObject* try_neox_rope_operands_py(PyObject* cos_term, PyObject* sin_term,
+                                    PyObject* concat_ok_cb) {
+    if (!is_var(cos_term) || !is_var(sin_term))
+        Py_RETURN_NONE;
+    try {
+        GraphEntryScope entry{true};
+        PyObject* k_sin = k_rope_sin();
+        if (!k_sin) {
+            if (!PyErr_Occurred()) PyErr_NoMemory();
+            return nullptr;
+        }
+        PyObject* raw_tag = arithmetic_offer(sin_term, k_sin);
+        if (!raw_tag || !PyTuple_CheckExact(raw_tag) || PyTuple_GET_SIZE(raw_tag) != 2)
+            Py_RETURN_NONE;
+        PyObject* src_obj = PyTuple_GET_ITEM(raw_tag, 0);
+        PyObject* sin_obj = PyTuple_GET_ITEM(raw_tag, 1);
+        Py_INCREF(src_obj);
+        PyObjHolder hold_src(src_obj);
+        Py_INCREF(sin_obj);
+        PyObjHolder hold_sin(sin_obj);
+        if (!is_var(src_obj) || !is_var(sin_obj))
+            Py_RETURN_NONE;
+        Var* cos_v = GET_RAW_PTR(VarHolder, cos_term)->var;
+        Var* src_v = GET_RAW_PTR(VarHolder, src_obj)->var;
+        Var* sin_v0 = GET_RAW_PTR(VarHolder, sin_obj)->var;
+        if (!cos_v || !src_v || !sin_v0 || cos_v->is_finished()
+                || cos_v->shape != src_v->shape)
+            Py_RETURN_NONE;
+        VarPtr cos_pin(cos_v);
+        VarPtr src_pin(src_v);
+        VarPtr sin_pin(sin_v0);
+        if (!validate_rope_sin_term(sin_term, src_obj, sin_obj,
+                                    /*require_stamp=*/true,
+                                    /*allow_python_opaque_producers=*/true,
+                                    concat_ok_cb)) {
+            if (PyErr_Occurred()) return nullptr;
+            Py_RETURN_NONE;
+        }
+        Var* cv = GET_RAW_PTR(VarHolder, cos_term)->var;
+        Var* sv = GET_RAW_PTR(VarHolder, src_obj)->var;
+        Var* stv = GET_RAW_PTR(VarHolder, sin_term)->var;
+        Var* sinv = GET_RAW_PTR(VarHolder, sin_obj)->var;
+        if (!cv || !sv || !stv || !sinv
+                || cv != cos_v || sv != src_v || sinv != sin_v0
+                || cv->is_finished() || cv->shape != sv->shape)
+            Py_RETURN_NONE;
+        if (!runtime_flag_no_grad()) {
+            if (!sv->is_stop_grad() && (cv->is_stop_grad() || stv->is_stop_grad()))
+                Py_RETURN_NONE;
+            if (!sinv->is_stop_grad() && stv->is_stop_grad())
+                Py_RETURN_NONE;
+        }
+        PyObject* cos_tensor = neox_rope_cosine(cos_term, src_obj);
+        if (!cos_tensor) return nullptr;
+        PyObjHolder hold_cos(cos_tensor);
+        if (cos_tensor == Py_None || !is_var(cos_tensor))
+            Py_RETURN_NONE;
+        if (!runtime_flag_no_grad()) {
+            Var* ct_v = GET_RAW_PTR(VarHolder, cos_tensor)->var;
+            Var* cv = GET_RAW_PTR(VarHolder, cos_term)->var;
+            if (!ct_v || !cv || (!ct_v->is_stop_grad() && cv->is_stop_grad()))
+                Py_RETURN_NONE;
+        }
+        return PyTuple_Pack(3, src_obj, cos_tensor, sin_obj);
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    }
+}
 } // namespace jittor

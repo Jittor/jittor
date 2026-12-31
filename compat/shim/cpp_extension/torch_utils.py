@@ -8,6 +8,7 @@ This module is shared by both entry points:
 Keeping the facade here avoids two subtly different BuildExtension/load
 implementations for PyTorch-style CUDA extensions such as 3DGS' rasterizer.
 """
+from __future__ import annotations
 import importlib.util
 import os
 import subprocess
@@ -55,42 +56,75 @@ def _write_if_changed(path, data):
         f.write(data)
 
 
-class _JtTorchExtension:
-    """setuptools.Extension subclass carrying metadata BuildExtension needs."""
+_SYNTHETIC_TORCH_LIBS = frozenset({
+    "c10",
+    "torch",
+    "torch_cpu",
+    "torch_python",
+    "c10_cuda",
+    "torch_cuda",
+    "c10_hip",
+    "torch_hip",
+})
 
-    def __new__(cls, name, sources, include_dirs=None, define_macros=None,
-                extra_compile_args=None, extra_link_args=None, **kw):
-        from setuptools import Extension
-        ext = Extension(
-            name, list(sources),
-            include_dirs=list(include_dirs or []),
-            define_macros=list(define_macros or []),
-            language="c++",
+
+def _validate_extension_sources(sources):
+    if isinstance(sources, (str, bytes)) or not hasattr(sources, "__iter__"):
+        raise TypeError(
+            "'sources' must be an iterable of strings or PathLike objects, not a string"
         )
-        ext.extra_compile_args = extra_compile_args if extra_compile_args is not None else {}
-        ext.extra_link_args = list(extra_link_args or [])
-        ext._jt_is_cuda = (cls is not _CppExtensionCPU)
-        return ext
+    return [os.fspath(s) if isinstance(s, os.PathLike) else s for s in sources]
 
 
-class _CppExtensionCPU(_JtTorchExtension):
-    pass
+def CppExtension(name, sources, *args, **kwargs):
+    from setuptools import Extension
+
+    sources = _validate_extension_sources(sources)
+    include_dirs = list(kwargs.get("include_dirs", []) or [])
+    include_dirs += include_paths()
+    kwargs["include_dirs"] = include_dirs
+
+    library_dirs = list(kwargs.get("library_dirs", []) or [])
+    library_dirs += library_paths()
+    kwargs["library_dirs"] = library_dirs
+
+    libraries = list(kwargs.get("libraries", []) or [])
+    libraries.extend(["c10", "torch", "torch_cpu"])
+    if not kwargs.get("py_limited_api", False):
+        libraries.append("torch_python")
+    if sys.platform == "win32":
+        libraries.append("sleef")
+    kwargs["libraries"] = libraries
+    kwargs["language"] = "c++"
+
+    ext = Extension(name, sources, *args, **kwargs)
+    ext._jt_is_cuda = False
+    return ext
 
 
-def CUDAExtension(name, sources, include_dirs=None, define_macros=None,
-                  extra_compile_args=None, extra_link_args=None, **kw):
-    return _JtTorchExtension(name, sources, include_dirs=include_dirs,
-                             define_macros=define_macros,
-                             extra_compile_args=extra_compile_args,
-                             extra_link_args=extra_link_args, **kw)
+def CUDAExtension(name, sources, *args, **kwargs):
+    from setuptools import Extension
 
+    sources = _validate_extension_sources(sources)
+    library_dirs = list(kwargs.get("library_dirs", []) or [])
+    library_dirs += library_paths(device_type="cuda")
+    kwargs["library_dirs"] = library_dirs
 
-def CppExtension(name, sources, include_dirs=None, define_macros=None,
-                 extra_compile_args=None, extra_link_args=None, **kw):
-    return _CppExtensionCPU(name, sources, include_dirs=include_dirs,
-                            define_macros=define_macros,
-                            extra_compile_args=extra_compile_args,
-                            extra_link_args=extra_link_args, **kw)
+    libraries = list(kwargs.get("libraries", []) or [])
+    libraries.extend(["c10", "torch", "torch_cpu"])
+    if not kwargs.get("py_limited_api", False):
+        libraries.append("torch_python")
+    libraries.extend(["cudart", "c10_cuda", "torch_cuda"])
+    kwargs["libraries"] = libraries
+
+    include_dirs = list(kwargs.get("include_dirs", []) or [])
+    include_dirs += include_paths(device_type="cuda")
+    kwargs["include_dirs"] = include_dirs
+    kwargs["language"] = "c++"
+
+    ext = Extension(name, sources, *args, **kwargs)
+    ext._jt_is_cuda = True
+    return ext
 
 
 def _with_host_release_cflags(extra_cflags, *, debug=False):
@@ -110,11 +144,29 @@ def _make_build_extension():
 
         @classmethod
         def with_options(cls, **options):
-            return cls
+            class cls_with_options(cls):
+                def __init__(self, *args, **kwargs):
+                    kwargs.update(options)
+                    super().__init__(*args, **kwargs)
+
+            return cls_with_options
+
+        def __init__(self, *args, **kwargs):
+            no_abi = kwargs.pop("no_python_abi_suffix", False)
+            use_ninja = kwargs.pop("use_ninja", True)
+            extra_opts = {}
+            for k in list(kwargs.keys()):
+                if not hasattr(_setuptools_build_ext, k) and k not in ("dist",):
+                    extra_opts[k] = kwargs.pop(k)
+            super().__init__(*args, **kwargs)
+            self.no_python_abi_suffix = no_abi
+            self.use_ninja = bool(use_ninja) and is_ninja_available()
+            for k, v in extra_opts.items():
+                setattr(self, k, v)
 
         def build_extension(self, ext):
             from jittor.compat.shim import cpp_extension as _b
-            eca = getattr(ext, "extra_compile_args", {}) or {}
+            eca = getattr(ext, "extra_compile_args", None) or []
             if isinstance(eca, dict):
                 extra_cflags = eca.get("cxx")
                 extra_cuda_cflags = eca.get("nvcc")
@@ -133,6 +185,26 @@ def _make_build_extension():
                 else:
                     define_macros.append(m)
 
+            ldflags = []
+            lib_dirs = list(getattr(ext, "library_dirs", []) or [])
+            for d in lib_dirs:
+                ldflags.append(f"-L{d}")
+            for obj in (getattr(ext, "extra_objects", []) or []):
+                ldflags.append(os.fspath(obj))
+            for lib in (getattr(ext, "libraries", []) or []):
+                if lib in _SYNTHETIC_TORCH_LIBS:
+                    has_physical = any(
+                        os.path.exists(os.path.join(d, f"lib{lib}.so"))
+                        or os.path.exists(os.path.join(d, f"lib{lib}.a"))
+                        for d in lib_dirs
+                    )
+                    if not has_physical:
+                        continue
+                ldflags.append(f"-l{lib}")
+            for rdir in (getattr(ext, "runtime_library_dirs", []) or []):
+                ldflags.extend(["-Xcompiler", f"-Wl,-rpath,{rdir}"])
+            ldflags.extend(list(getattr(ext, "extra_link_args", []) or []))
+
             out_path = self.get_ext_fullpath(ext.name)
             os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
             build_dir = _external_build_dir("build_ext", ext.name, out_path)
@@ -145,8 +217,8 @@ def _make_build_extension():
                 define_macros=define_macros,
                 extra_cflags=extra_cflags,
                 extra_cuda_cflags=extra_cuda_cflags,
-                extra_ldflags=list(getattr(ext, "extra_link_args", []) or []),
-                verbose=True,
+                extra_ldflags=ldflags,
+                verbose=bool(getattr(self, "verbose", True)),
             )
 
         def get_ext_filename(self, ext_name):
@@ -194,11 +266,12 @@ def _extension_import_name(name, import_identity=None):
     return import_name
 
 
-def load(name, sources, extra_include_paths=None, extra_cflags=None,
-         extra_cuda_cflags=None, extra_ldflags=None, build_directory=None,
-         verbose=False, define_macros=None, force=False,
-         import_identity=None, object_cache_dir=None,
-         cache_path_aliases=None, **kw):
+def load(name, sources, extra_cflags=None, extra_cuda_cflags=None,
+         extra_sycl_cflags=None, extra_ldflags=None, extra_include_paths=None,
+         build_directory=None, verbose=False, with_cuda=None, with_sycl=None,
+         is_python_module=True, is_standalone=False, keep_intermediates=True,
+         define_macros=None, force=False, import_identity=None,
+         object_cache_dir=None, cache_path_aliases=None):
     """Compile sources against Jittor's libtorch ABI shim and import the module.
 
     ``import_identity`` isolates Python's extension-module cache.  It does not
@@ -244,30 +317,53 @@ def load(name, sources, extra_include_paths=None, extra_cflags=None,
     return mod
 
 
-def load_inline(name, cpp_sources=None, cuda_sources=None, functions=None,
-                extra_include_paths=None, extra_cflags=None,
-                extra_cuda_cflags=None, extra_ldflags=None, build_directory=None,
-                verbose=False, with_cuda=None, import_identity=None, **kw):
+def load_inline(name, cpp_sources, cuda_sources=None, sycl_sources=None,
+                functions=None, extra_cflags=None, extra_cuda_cflags=None,
+                extra_sycl_cflags=None, extra_ldflags=None,
+                extra_include_paths=None, build_directory=None, verbose=False,
+                with_cuda=None, with_sycl=None, is_python_module=True,
+                with_pytorch_error_handling=True, keep_intermediates=True,
+                use_pch=False, no_implicit_headers=False,
+                import_identity=None):
     """Write inline sources to files and defer to :func:`load`."""
+    if cpp_sources is None:
+        raise TypeError("load_inline() requires 'cpp_sources' (str or sequence of str), got None")
     if isinstance(cpp_sources, str):
         cpp_sources = [cpp_sources]
+    else:
+        cpp_sources = list(cpp_sources)
     if isinstance(cuda_sources, str):
         cuda_sources = [cuda_sources]
+    elif cuda_sources is not None:
+        cuda_sources = list(cuda_sources)
+
+    names = None
+    if functions is not None:
+        if isinstance(functions, str):
+            names = {functions: functions}
+        elif isinstance(functions, list):
+            names = {fn: fn for fn in functions}
+        elif isinstance(functions, dict):
+            names = dict(functions)
+        else:
+            raise ValueError(
+                f"Expected 'functions' to be a list or dict, but was {type(functions)}"
+            )
+
     build_directory = build_directory or _default_build_root("inline", name)
     os.makedirs(build_directory, exist_ok=True)
     srcs = []
-    cpp_body = "\n".join(cpp_sources or [])
-    if functions:
-        if isinstance(functions, dict):
-            names = list(functions.keys())
-        elif isinstance(functions, str):
-            names = [functions]
-        else:
-            names = list(functions)
-        binds = "\n".join(f'  m.def("{fn}", &{fn});' for fn in names)
+    cpp_body = "\n".join(cpp_sources)
+    if names:
+        binds = "\n".join(
+            f'  m.def("{fn}", &{fn}, "{doc}");' for fn, doc in names.items()
+        )
+        header = "" if no_implicit_headers else "\n#include <torch/extension.h>\n"
         cpp_body += (
-            '\n#include <torch/extension.h>\n'
-            'PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {\n' + binds + '\n}\n'
+            header
+            + "PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {\n"
+            + binds
+            + "\n}\n"
         )
     if cpp_body.strip():
         p = os.path.join(build_directory, name + "_inline.cpp")
@@ -277,32 +373,79 @@ def load_inline(name, cpp_sources=None, cuda_sources=None, functions=None,
         p = os.path.join(build_directory, f"{name}_inline_{i}.cu")
         _write_if_changed(p, cu)
         srcs.append(p)
-    return load(name, srcs, extra_include_paths=extra_include_paths,
-                extra_cflags=extra_cflags, extra_cuda_cflags=extra_cuda_cflags,
-                extra_ldflags=extra_ldflags, build_directory=build_directory,
-                verbose=verbose, import_identity=import_identity)
+    return load(
+        name,
+        srcs,
+        extra_cflags=extra_cflags,
+        extra_cuda_cflags=extra_cuda_cflags,
+        extra_sycl_cflags=extra_sycl_cflags,
+        extra_ldflags=extra_ldflags,
+        extra_include_paths=extra_include_paths,
+        build_directory=build_directory,
+        verbose=verbose,
+        with_cuda=with_cuda,
+        with_sycl=with_sycl,
+        is_python_module=is_python_module,
+        keep_intermediates=keep_intermediates,
+        import_identity=import_identity,
+    )
 
 
-def include_paths(cuda=False):
+def include_paths(device_type: str = "cpu", torch_include_dirs=True) -> list[str]:
     from jittor.compat.shim import cpp_extension as _b
     c = _b.cfg()
-    inc = [_b.SHIM_INCLUDE, c["src_inc"], c["extern_inc"], c["extern_cuda_inc"],
-           c["py_inc"]]
-    if c["pybind_inc"]:
-        inc.append(c["pybind_inc"])
-    inc += list(c["core_dirs"])
-    if cuda:
-        inc += list(c.get("cuda_includes", (c["cuda_inc"],)))
+    inc: list[str] = []
+    if torch_include_dirs:
+        inc.extend([
+            _b.SHIM_INCLUDE, c["src_inc"], c["extern_inc"], c["extern_cuda_inc"],
+            c["py_inc"],
+        ])
+        if c["pybind_inc"]:
+            inc.append(c["pybind_inc"])
+        inc.extend(list(c["core_dirs"]))
+    if device_type == "cuda":
+        env_cuda = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
+        if env_cuda:
+            cuda_inc = os.path.join(env_cuda, "include")
+            if cuda_inc != "/usr/include":
+                inc.append(cuda_inc)
+        else:
+            inc.extend(list(c.get("cuda_includes", (c["cuda_inc"],))))
+        cuda_inc_path = os.environ.get("CUDA_INC_PATH")
+        if cuda_inc_path and cuda_inc_path != "/usr/include":
+            inc.append(cuda_inc_path)
     return [p for p in inc if p]
 
 
-def library_paths(cuda=False):
+def library_paths(
+    device_type: str = "cpu",
+    torch_include_dirs: bool = True,
+    cross_target_platform: str | None = None,
+) -> list[str]:
     from jittor.compat.shim import cpp_extension as _b
     c = _b.cfg()
-    libs = list(c["core_dirs"])
-    if cuda:
-        libs += list(c.get("cuda_libs", (c["cuda_lib"],)))
-    return libs
+    libs: list[str] = []
+    if torch_include_dirs:
+        libs.extend(list(c["core_dirs"]))
+    if device_type == "cuda":
+        if cross_target_platform == "windows":
+            win_cuda = os.environ.get("WINDOWS_CUDA_HOME")
+            if win_cuda is None:
+                raise RuntimeError("Need to set WINDOWS_CUDA_HOME for windows cross-compilation")
+            libs.append(os.path.join(win_cuda, "lib", "x64"))
+        else:
+            env_cuda = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
+            if env_cuda:
+                lib_dir = "lib64"
+                if (
+                    not os.path.exists(os.path.join(env_cuda, lib_dir))
+                    and os.path.exists(os.path.join(env_cuda, "lib"))
+                ):
+                    lib_dir = "lib"
+                libs.append(os.path.join(env_cuda, lib_dir))
+            else:
+                libs.extend(list(c.get("cuda_libs", (c["cuda_lib"],))))
+    return [p for p in libs if p]
 
 
 def _jt_cuda_home():

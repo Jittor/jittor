@@ -123,7 +123,7 @@ class TestLibraryDeviceTypes(unittest.TestCase):
         called = []
 
         @torch.library.custom_op(ns + '::route', mutates_args=())
-        def route(x):
+        def route(x: torch.Tensor) -> torch.Tensor:
             called.append('default')
             return x + 1
 
@@ -140,7 +140,7 @@ class TestLibraryDeviceTypes(unittest.TestCase):
         ns = self.namespace()
 
         @torch.library.custom_op(ns + '::scale', mutates_args=())
-        def scale(x, factor=2.0):
+        def scale(x: torch.Tensor, factor: float = 2.0) -> torch.Tensor:
             return x.detach() * factor
 
         def setup(ctx, inputs, output):
@@ -171,7 +171,7 @@ class TestLibraryDeviceTypes(unittest.TestCase):
         ns = self.namespace()
 
         @torch.library.custom_op(ns + '::kw_mul', mutates_args=())
-        def kw_mul(a, *, b, factor=2.0):
+        def kw_mul(a: torch.Tensor, *, b: torch.Tensor, factor: float = 2.0) -> torch.Tensor:
             return (a.detach() * b.detach()) * factor
 
         def setup(ctx, inputs, output):

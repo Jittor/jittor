@@ -55,15 +55,55 @@ from ..stub_policy import record_unimplemented
 __all__ = (
     "Pipe",
     "PipeInfo",
+    "PipeliningShapeError",
     "PipelineStage",
+    "Schedule1F1B",
+    "ScheduleDualPipeV",
     "ScheduleGPipe",
     "SplitPoint",
     "TensorChunkSpec",
+    "build_stage",
     "merge_chunks",
     "pipe_split",
     "pipeline",
     "split_args_kwargs_into_chunks",
 )
+
+
+class PipeliningShapeError(RuntimeError):
+    """Raised when runtime microbatch tensor shapes differ from mb_args/mb_kwargs."""
+
+
+def _build_stage_graph_module(module, forward_fn):
+    import torch.fx as _fx
+    try:
+        return _fx.symbolic_trace(module)
+    except EXPECTED as exc:
+        swallowed("pipelining: fx.symbolic_trace fallback to wrapper GraphModule", exc)
+    graph = _fx.Graph()
+    x = graph.placeholder("args")
+    out = graph.call_function(forward_fn, (x,))
+    graph.output(out)
+    gm = _fx.GraphModule(module, graph)
+    gm.forward = forward_fn
+    return gm
+
+
+def _validate_stage_chunk_inputs(stage_index, expected_args, expected_kwargs, actual_args, actual_kwargs):
+    exp_leaves, _ = _flatten((expected_args, expected_kwargs))
+    act_leaves, _ = _flatten((actual_args, actual_kwargs or {}))
+    tensor_idx = 0
+    for exp_val, act_val in zip(exp_leaves, act_leaves):
+        if _is_tensor(exp_val) and _is_tensor(act_val):
+            exp_shape = tuple(int(d) for d in exp_val.shape)
+            act_shape = tuple(int(d) for d in act_val.shape)
+            if exp_shape != act_shape:
+                raise PipeliningShapeError(
+                    "Stage %d forward inputs: value %d has a shape mismatch: "
+                    "expected torch.Size(%s) actual torch.Size(%s)"
+                    % (stage_index, tensor_idx, list(exp_shape), list(act_shape))
+                )
+            tensor_idx += 1
 
 
 DEFAULT_CHUNK_DIM = 0
@@ -165,7 +205,7 @@ class PipelineStage(object):
     """
 
     def __init__(self, submod, stage_index, num_stages, device, group=None,
-                 forward_fn=None):
+                 forward_fn=None, expected_args=None, expected_kwargs=None):
         if stage_index < 0 or stage_index >= num_stages:
             raise ValueError("Invalid stage index %d!" % stage_index)
         if num_stages != 1:
@@ -189,6 +229,8 @@ class PipelineStage(object):
         self.group = group
         self.output_chunks = []
         self._loss_fn = None
+        self._expected_args = expected_args
+        self._expected_kwargs = expected_kwargs
         if device is not None:
             self.submod.to(device)
 
@@ -217,12 +259,11 @@ class PipelineStage(object):
         self.output_chunks.clear()
 
     def forward_one_chunk(self, fwd_chunk_id, args, kwargs=None):
-        """Run one microbatch through this stage.
-
-        Returns ``None`` like upstream; the output is kept in
-        ``output_chunks`` for the schedule to merge.
-        """
-
+        if self.is_first and self._expected_args is not None:
+            _validate_stage_chunk_inputs(
+                self.stage_index, self._expected_args, self._expected_kwargs or {},
+                args, kwargs or {},
+            )
         output = self._forward(*args, **(kwargs or {}))
         self.output_chunks.append(output)
         return None
@@ -246,42 +287,36 @@ class Pipe(object):
         self._mb_args = tuple(mb_args)
         self._mb_kwargs = dict(mb_kwargs or {})
         self.split_spec = dict(split_spec or {})
-        # Capture the forward this pipe was built from.  Upstream captures a
-        # traced graph, so later changes to ``module.forward`` (accelerate
-        # installs its pipeline wrapper there) do not affect execution.
         self._forward = module.forward
+        self._stage_gm = _build_stage_graph_module(module, self._forward)
 
-    # -- local execution ---------------------------------------------------
+    @classmethod
+    def from_tracing(cls, mod, example_inputs, split_spec=None, split_policy=None):
+        mb_args = example_inputs if isinstance(example_inputs, tuple) else (example_inputs,)
+        return pipeline(mod, mb_args=mb_args, split_spec=split_spec, split_policy=split_policy)
+
     def forward(self, *args, **kwargs):
-        """Run the whole pipeline in this process (all stages, in order).
-
-        Upstream's ``Pipe`` executes its split graph locally through an FX
-        interpreter.  With one stage that execution is the module call.
-        """
-
         return self._forward(*args, **kwargs)
 
     __call__ = forward
 
-    # -- stage construction ------------------------------------------------
     def get_stage_module(self, stage_idx):
         if stage_idx < 0 or stage_idx >= self.num_stages:
             raise ValueError("Invalid stage index %d!" % stage_idx)
-        return self.module
+        return self._stage_gm
 
     def info(self):
-        return PipeInfo(graph=None, num_stages=self.num_stages,
+        return PipeInfo(graph=self._stage_gm.graph, num_stages=self.num_stages,
                         has_loss_and_backward=False)
 
     def build_stage(self, stage_index, device, group=None):
-        """Return the executable :class:`PipelineStage` for ``stage_index``."""
-
         _check_single_rank("Pipe.build_stage")
         if stage_index < 0 or stage_index >= self.num_stages:
             raise ValueError("Invalid stage index %d!" % stage_index)
         return PipelineStage(
             self.get_stage_module(stage_index), stage_index,
-            self.num_stages, device, group, forward_fn=self._forward)
+            self.num_stages, device, group, forward_fn=self._forward,
+            expected_args=self._mb_args, expected_kwargs=self._mb_kwargs)
 
     def __repr__(self):
         name = type(self.module).__name__
@@ -595,7 +630,7 @@ def _merge_leaf_chunks(chunks, dim):
     return module.cat(list(chunks), dim=dim)
 
 
-def merge_chunks(chunks, chunk_spec=None):
+def merge_chunks(chunks, chunk_spec):
     """Merge microbatch outputs back into a whole-batch value.
 
     Tensor leaves are concatenated along dimension 0 (or the dimension named
@@ -707,3 +742,27 @@ class ScheduleGPipe(object):
     def __repr__(self):
         return ("ScheduleGPipe(n_microbatches=%d, stage=%r)"
                 % (self._n_microbatches, self._stage))
+
+
+def build_stage(stage_module, stage_index, pipe_info, device, group=None):
+    _check_single_rank("build_stage")
+    return PipelineStage(stage_module, stage_index, pipe_info.num_stages, device, group)
+
+
+class Schedule1F1B(ScheduleGPipe):
+    """Single-stage 1F1B schedule (equivalent to sequential execution on 1 stage)."""
+
+    def __repr__(self):
+        return "Schedule1F1B(n_microbatches=%d, stage=%r)" % (self._n_microbatches, self._stage)
+
+
+class ScheduleDualPipeV(object):
+    """DualPipeV schedule surface (requires 2 stages per rank; refused in single-stage)."""
+
+    def __init__(self, stages, n_microbatches, *args, **kwargs):
+        del stages, n_microbatches, args, kwargs
+        _refuse(
+            "torch.distributed.pipelining.ScheduleDualPipeV",
+            "run a bidirectional two-stage V-schedule without multi-stage partitioning",
+            "Only single-stage schedules (ScheduleGPipe, Schedule1F1B) are executable.",
+        )

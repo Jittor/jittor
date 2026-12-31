@@ -25,7 +25,7 @@ def single_rank_world():
     if dist.is_initialized():
         yield
         return
-    dist.init_process_group(rank=0, world_size=1)
+    dist.init_process_group(store=dist.HashStore(), rank=0, world_size=1)
     try:
         yield
     finally:

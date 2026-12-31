@@ -3,12 +3,14 @@
 import math
 
 import jittor as jt
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from ..functional.convolution_transpose import _compute_output_padding
 
 
 class ConvTranspose(jt.Module):
     def __init__(self, in_channels, out_channels, kernel_size, stride=1, \
-                 padding=0, output_padding=0, groups=1, bias=True, dilation=1):
+                 padding=0, output_padding=0, groups=1, bias=True, dilation=1, \
+                 device=None, dtype=None):
         self.in_channels = in_channels
         self.out_channels = out_channels
 
@@ -32,13 +34,14 @@ class ConvTranspose(jt.Module):
         assert in_channels % groups == 0, 'in_channels must be divisible by groups'
         assert out_channels % groups == 0, 'out_channels must be divisible by groups'
 
-        self.weight = jt.nn.init.invariant_uniform((in_channels, out_channels//groups) + self.kernel_size, dtype="float")
+        init_dtype = _jittor_dtype_name(dtype) if dtype is not None else "float"
+        self.weight = jt.nn.init.invariant_uniform((in_channels, out_channels//groups) + self.kernel_size, dtype=init_dtype)
         if bias:
             fan=1
             for i in self.weight.shape[1:]:
                 fan *= i
             bound = 1 / math.sqrt(fan)
-            self.bias = jt.nn.init.uniform([out_channels], dtype="float", low=-bound, high=bound)
+            self.bias = jt.nn.init.uniform([out_channels], dtype=init_dtype, low=-bound, high=bound)
         else:
             self.bias = None
 
@@ -63,7 +66,8 @@ class ConvTranspose(jt.Module):
 
 class ConvTranspose3d(jt.Module):
     def __init__(self, in_channels, out_channels, kernel_size, stride=1, \
-                 padding=0, output_padding=0, groups=1, bias=True, dilation=1):
+                 padding=0, output_padding=0, groups=1, bias=True, dilation=1, \
+                 device=None, dtype=None):
         self.in_channels = in_channels
         self.out_channels = out_channels
 
@@ -90,13 +94,14 @@ class ConvTranspose3d(jt.Module):
             self.output_padding[2] < max(self.stride[2], self.dilation[2]), \
             "output padding must be smaller than max(stride, dilation)"
 
-        self.weight = jt.nn.init.invariant_uniform((in_channels, out_channels // groups) + self.kernel_size, dtype="float")
+        init_dtype = _jittor_dtype_name(dtype) if dtype is not None else "float"
+        self.weight = jt.nn.init.invariant_uniform((in_channels, out_channels // groups) + self.kernel_size, dtype=init_dtype)
         if bias:
             fan=1
             for i in self.weight.shape[1:]:
                 fan *= i
             bound = 1 / math.sqrt(fan)
-            self.bias = jt.nn.init.uniform([out_channels], dtype="float", low=-bound, high=bound)
+            self.bias = jt.nn.init.uniform([out_channels], dtype=init_dtype, low=-bound, high=bound)
         else:
             self.bias = None
 

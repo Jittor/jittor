@@ -47,15 +47,24 @@ from .api import (
     _api_c_nn_avg_pool3d,
     _api_cpu_get_cpu_capability,
     _api_cuda__is_in_bad_fork,
+    SDPAParams,
+    SDPBackend as _SDPBackend,
+    _api_c_get_sdp_priority_order,
+    _api_c_set_sdp_priority_order,
     _api_cuda_backend_enable_cudnn_sdp,
+    _api_cuda_backend_enable_overrideable_sdp,
     _api_cuda_backend_flash_sdp_enabled,
     _api_cuda_backend_mem_efficient_sdp_enabled,
     _api_cuda_backend_math_sdp_enabled,
     _api_cuda_backend_cudnn_sdp_enabled,
+    _api_cuda_backend_overrideable_sdp_enabled,
     _api_cuda_backend_enable_flash_sdp,
     _api_cuda_backend_enable_math_sdp,
     _api_cuda_backend_enable_mem_efficient_sdp,
     _api_cuda_backend_sdp_kernel,
+    can_use_efficient_attention,
+    can_use_flash_attention,
+    is_flash_attention_available,
     _api_cuda_can_device_access_peer,
     _api_cuda_default_stream,
     _api_cuda_get_device_capability,
@@ -117,6 +126,8 @@ from .api import (
     _get_float32_matmul_precision,
     _handle_torch_function,
     _has_torch_function,
+    _has_torch_function_unary,
+    _has_torch_function_variadic,
     _mem_get_info,
     _mem_max,
     _mem_max_reserved,
@@ -353,8 +364,8 @@ def _install_cuda(g, registry=None):
         overrides.BaseTorchFunctionMode = TorchFunctionMode
         overrides.get_default_nowrap_functions = _api_overrides_get_default_nowrap_functions
         overrides.has_torch_function = _has_torch_function
-        overrides.has_torch_function_unary = _has_torch_function
-        overrides.has_torch_function_variadic = _has_torch_function
+        overrides.has_torch_function_unary = _has_torch_function_unary
+        overrides.has_torch_function_variadic = _has_torch_function_variadic
         overrides.handle_torch_function = _handle_torch_function
         _modules["torch.overrides"] = overrides
     g.overrides = _modules["torch.overrides"]
@@ -445,6 +456,19 @@ def _install_cuda(g, registry=None):
     g._C._autograd._push_saved_tensors_default_hooks = _api_g__C__autograd__push_saved_tensors_default_hooks
     g._C._autograd._pop_saved_tensors_default_hooks = _api_g__C__autograd__pop_saved_tensors_default_hooks
     _modules["torch._C._autograd"] = g._C._autograd
+    g._C._get_sdp_priority_order = _api_c_get_sdp_priority_order
+    g._C._set_sdp_priority_order = _api_c_set_sdp_priority_order
+    g._C._get_flash_sdp_enabled = _api_cuda_backend_flash_sdp_enabled
+    g._C._set_sdp_use_flash = _api_cuda_backend_enable_flash_sdp
+    g._C._get_mem_efficient_sdp_enabled = _api_cuda_backend_mem_efficient_sdp_enabled
+    g._C._set_sdp_use_mem_efficient = _api_cuda_backend_enable_mem_efficient_sdp
+    g._C._get_math_sdp_enabled = _api_cuda_backend_math_sdp_enabled
+    g._C._set_sdp_use_math = _api_cuda_backend_enable_math_sdp
+    g._C._get_cudnn_sdp_enabled = _api_cuda_backend_cudnn_sdp_enabled
+    g._C._set_sdp_use_cudnn = _api_cuda_backend_enable_cudnn_sdp
+    g._C._get_overrideable_sdp_enabled = _api_cuda_backend_overrideable_sdp_enabled
+    g._C._set_sdp_use_overrideable = _api_cuda_backend_enable_overrideable_sdp
+    g._C._SDPBackend = _SDPBackend
 
     backends = _modules.get("torch.backends")
     if backends is None:
@@ -491,6 +515,13 @@ def _install_cuda(g, registry=None):
     cuda_backend.mem_efficient_sdp_enabled = getattr(cuda_backend, "mem_efficient_sdp_enabled", _api_cuda_backend_mem_efficient_sdp_enabled)
     cuda_backend.math_sdp_enabled = getattr(cuda_backend, "math_sdp_enabled", _api_cuda_backend_math_sdp_enabled)
     cuda_backend.cudnn_sdp_enabled = getattr(cuda_backend, "cudnn_sdp_enabled", _api_cuda_backend_cudnn_sdp_enabled)
+    cuda_backend.enable_overrideable_sdp = getattr(cuda_backend, "enable_overrideable_sdp", _api_cuda_backend_enable_overrideable_sdp)
+    cuda_backend.overrideable_sdp_enabled = getattr(cuda_backend, "overrideable_sdp_enabled", _api_cuda_backend_overrideable_sdp_enabled)
+    cuda_backend.SDPBackend = getattr(cuda_backend, "SDPBackend", _SDPBackend)
+    cuda_backend.SDPAParams = getattr(cuda_backend, "SDPAParams", SDPAParams)
+    cuda_backend.is_flash_attention_available = getattr(cuda_backend, "is_flash_attention_available", is_flash_attention_available)
+    cuda_backend.can_use_flash_attention = getattr(cuda_backend, "can_use_flash_attention", can_use_flash_attention)
+    cuda_backend.can_use_efficient_attention = getattr(cuda_backend, "can_use_efficient_attention", can_use_efficient_attention)
     if not hasattr(cuda_backend, "matmul") or not isinstance(cuda_backend.matmul, _MatmulBackend):
         cuda_backend.matmul = _MatmulBackend()
     cuda_backend._preferred_blas_library = getattr(

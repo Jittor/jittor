@@ -44,7 +44,7 @@ from .activation import (
     Tanh,
 )
 from .bilinear import Bilinear
-from .container import Sequential
+from .container import ModuleList, Sequential
 from .convolution import Conv, Conv1d
 from .convolution3d import Conv3d
 from .convolution_transpose import ConvTranspose, ConvTranspose3d
@@ -89,7 +89,6 @@ from .upsampling import Resize, Upsample, UpsamplingBilinear2d, UpsamplingNeares
 
 Conv2d = Conv
 ConvTranspose2d = ConvTranspose
-ModuleList = Sequential
 ParameterDict = ParameterList
 
 

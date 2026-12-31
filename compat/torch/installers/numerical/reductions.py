@@ -149,8 +149,8 @@ def _quantile_impl(input, q, dim=None, keepdim=False,
         jt,
         np,
     )
-    values = input.numpy()
-    quantile = q.numpy() if isinstance(q, jt.Var) else q
+    values = input._jt_host_numpy()
+    quantile = q._jt_host_numpy() if isinstance(q, jt.Var) else q
     from jittor._core.dtypes import dtype_name
     from jittor._core.var import device_scope_like
     out = kwargs.get("out", None)
@@ -201,8 +201,8 @@ def _nanquantile_impl(input, q, dim=None, keepdim=False,
     from jittor._core.dtypes import dtype_name
     from jittor._core.var import device_scope_like
     out = kwargs.get("out", None)
-    values = input.numpy()
-    quantile = q.numpy() if isinstance(q, jt.Var) else q
+    values = input._jt_host_numpy()
+    quantile = q._jt_host_numpy() if isinstance(q, jt.Var) else q
     dt = dtype_name(input.dtype)
     axis = dim
     if values.ndim == 0 and axis is not None:

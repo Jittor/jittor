@@ -1,4 +1,5 @@
 """Write parameter slots and route attribute assignment for the Torch module type."""
+from jittor.nn.modules.container import _is_data_descriptor
 from .nn_adoption import (
     sequential_module_setattr_step, sync_sequential_modules_attr,
     validate_module_setattr_overwrite,
@@ -63,6 +64,15 @@ def module_setattr(module, name, value):
     is_buffer_wrapper = getattr(tv, "_torch_is_buffer", False)
     is_mod = isinstance(value, owner.native_module)
     is_var = is_param or tv is owner.tensor_type or isinstance(value, owner.var_type)
+    if (
+        not is_param
+        and not is_mod
+        and not is_buffer_wrapper
+        and name not in attributes
+        and _is_data_descriptor(type(module), name)
+    ):
+        object.__setattr__(module, name, value)
+        return
     validate_module_setattr_overwrite(owner, attributes, name, tv, is_param, is_var, is_mod, is_buffer_wrapper)
     if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
         object.__setattr__(module, name, value)

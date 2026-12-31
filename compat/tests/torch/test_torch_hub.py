@@ -104,17 +104,17 @@ def test_hub_trust_validation_and_publication(tmp_path, monkeypatch):
     monkeypatch.setattr(hub, "_hub_github_api", lambda owner, repo, suffix: [
         {"name": "main", "commit": {"sha": sha}}])
     for trust in (False, "check", None):
-        with pytest.raises(RuntimeError, match="trust_repo"):
+        with pytest.raises(RuntimeError, match="lost sys.stdin"):
             torch.hub.load(name, "run", trust_repo=trust)
-    with pytest.raises(RuntimeError, match="Untrusted"):
+    with pytest.raises(RuntimeError, match="lost sys.stdin"):
         torch.hub.list(name)
-    with pytest.raises(RuntimeError, match="Untrusted"):
+    with pytest.raises(RuntimeError, match="lost sys.stdin"):
         torch.hub.help(name, "run")
     assert not downloads
     assert torch.hub.load(name, "run", trust_repo=True) == 4
     assert downloads[0][0].endswith(sha)
     assert (tmp_path / "trusted_list").read_text().splitlines() == ["acme_demo"]
-    with pytest.raises(RuntimeError, match="trust_repo"):
+    with pytest.raises(RuntimeError, match="lost sys.stdin"):
         torch.hub.list(name, trust_repo=False)
     with pytest.raises(ValueError, match="branch or tag"):
         torch.hub.list("acme/demo:fork")

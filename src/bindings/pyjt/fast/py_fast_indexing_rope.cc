@@ -42,7 +42,10 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     vector<Var*> vars(n);
     for (Py_ssize_t i = 0; i < n; i++) {
         if (!PyObject_TypeCheck(items[i], &PyjtVarHolder.ht_type)) return not_implemented();
-        vars[i] = GET_RAW_PTR(VarHolder, items[i])->var;
+        auto* vh = GET_RAW_PTR(VarHolder, items[i]);
+        if (PREDICT_BRANCH_NOT_TAKEN(vh->has_conj_in_view()))
+            vh->refresh_conj_if_stale();
+        vars[i] = vh->var;
     }
     Var* first = vars[0];
     if (first->placement.explicit_backend) {
@@ -175,7 +178,9 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
                 || dtype.dsize() == 4 || dtype.dsize() == 8)
             && query_dispatch_context(vars).backend == "cuda") {
         if (n == 2
-                && !(state_capture_active() && runtime_flag_no_grad())
+                && !(state_capture_active() && runtime_flag_no_grad()
+                     && (!(vars[0]->is_contiguous() && vars[1]->is_contiguous())
+                         || compat_fast_detail::matching_rotate_half_source_owned(vars[0], vars[1], dim)))
                 && ((vars[0]->is_contiguous() && vars[1]->is_contiguous()) || ndim <= 4)) {
             const BackendOpEntry& entry = lookup_backend_op(BackendId::Cuda, BackendOpSlot::Cat2);
             if (entry.py_fn && (entry.allow_amp || amp_reg == 0)) {
@@ -244,9 +249,7 @@ static inline bool has_blocking_fancy_wrapper_state(PyObject* obj) {
         return true;
     }
     PyTypeObject* tp = Py_TYPE(obj);
-    if (!is_canonical_plain_torch_type(tp, /*allow_param_and_buffer=*/true)
-            || !is_canonical_disabled_torch_function(tp)
-            || tp->tp_getattro != PyObject_GenericGetAttr) {
+    if (!tensor_type_dispatch_info(tp).is_canonical_plain_no_protocol(/*allow_param_and_buffer=*/true)) {
         return true;
     }
     static PyObject* k_wrapper_meta = PyUnicode_InternFromString("_torch_wrapper_meta");
@@ -268,11 +271,6 @@ static inline bool has_blocking_fancy_wrapper_state(PyObject* obj) {
             || !k_attr_force_cpu) {
         PyErr_Clear();
         return true;
-    }
-    if (tp != &PyjtVarHolder.ht_type) {
-        if (PyObject* attr = _PyType_Lookup(tp, k_wrapper_meta)) { if (attr != Py_None) return true; }
-        if (PyObject* attr = _PyType_Lookup(tp, k_jt_op_dispatch)) { if (attr != Py_None) return true; }
-        if (PyObject* attr = _PyType_Lookup(tp, k_torch_dispatch)) { if (attr != Py_None) return true; }
     }
     PyObject** dict_ptr = _PyObject_GetDictPtr(obj);
     if (!dict_ptr || !*dict_ptr) return false;
@@ -390,7 +388,10 @@ static PyObject* try_fast_fancy_getitem_cuda(PyObject* self, PyObject* index) {
     if (has_blocking_fancy_wrapper_state(idx_a)) return nullptr;
     if (idx_b && has_blocking_fancy_wrapper_state(idx_b)) return nullptr;
 
-    Var* var = GET_RAW_PTR(VarHolder, self)->var;
+    auto* self_holder = GET_RAW_PTR(VarHolder, self);
+    if (PREDICT_BRANCH_NOT_TAKEN(self_holder->has_conj_in_view()))
+        self_holder->refresh_conj_if_stale();
+    Var* var = self_holder->var;
     if (!var || var->is_meta || var->shape.size() < min_rank) return nullptr;
     if (var->placement.explicit_backend && var->placement.device.backend != BackendId::Cuda)
         return nullptr;
@@ -440,6 +441,8 @@ static PyObject* try_fast_fancy_getitem_cuda(PyObject* self, PyObject* index) {
 static PyObject* fast_getitem_impl(PyObject* self, PyObject* index, bool allow_fancy) {
     if (!PyObject_TypeCheck(self, &PyjtVarHolder.ht_type)) return not_implemented();
     auto* holder = GET_RAW_PTR(VarHolder, self);
+    if (PREDICT_BRANCH_NOT_TAKEN(holder->has_conj_in_view()))
+        holder->refresh_conj_if_stale();
     Var* var = holder->var;
     if (PyTuple_CheckExact(index)) {
         Py_ssize_t n = PyTuple_GET_SIZE(index);
@@ -812,18 +815,21 @@ static PyObject* fast_getitem_impl(PyObject* self, PyObject* index, bool allow_f
 }
 
 PyObject* fast_split_slices(PyObject* self, PyObject* sizes, int64 dim, int gopt_disable) {
+    (void)gopt_disable;
     if (!PyObject_TypeCheck(self, &PyjtVarHolder.ht_type)
             || has_blocking_torch_wrapper_state(self)
             || !(PyList_CheckExact(sizes) || PyTuple_CheckExact(sizes))
-            || kernel_op_registered("tensor.getitem"))
+            || kernel_op_registered("tensor.getitem")
+            || kernel_op_registered("tensor.split"))
         Py_RETURN_NONE;
     auto** attributes = _PyObject_GetDictPtr(self);
     if (attributes && *attributes && PyDict_GetItemString(*attributes, "getitem"))
         Py_RETURN_NONE;
     auto* holder = GET_RAW_PTR(VarHolder, self);
+    if (PREDICT_BRANCH_NOT_TAKEN(holder->has_conj_in_view()))
+        holder->refresh_conj_if_stale();
     auto* var = holder->var;
-    if (dim < 0 || dim >= var->shape.size() || var->num < 0
-            || (dim == 0 && !gopt_disable && var->is_contiguous()))
+    if (dim < 0 || dim >= var->shape.size() || var->num < 0)
         Py_RETURN_NONE;
     const auto count = Py_SIZE(sizes);
     if (count <= 0 || count > 64) Py_RETURN_NONE;
@@ -854,6 +860,8 @@ PyObject* fast_split_slices(PyObject* self, PyObject* sizes, int64 dim, int gopt
         VarSlices recorded(slices);
         auto* out = new VarHolder(make_getitem(input_var, move(slices)));
         out->set_view_of(holder, move(recorded));
+        if (!runtime_flag_no_grad() && holder->get_requires_grad())
+            out->mark_multi_output_view();
         auto* result = to_py_object<VarHolder*>(out);
         if (!result) return nullptr;
         PyTuple_SET_ITEM(outputs.obj, i, result);
@@ -971,31 +979,87 @@ VarPtr recover_eager_transposed_factor(Var* transposed, const NanoVector& axes) 
     return vp;
 }
 
+// Compute the 4D-padded extents of a rotation factor, collapsing any
+// finished stride-0 broadcast dimensions (created by Phase 1 eager storage
+// views on `Broadcast(finished_cos)`) without allocating until CodeOp build.
+bool compute_rope_factor_extents(Var* factor, const NanoVector& q_shape,
+                                 int64 out_extents[4], bool& needs_collapse) {
+    needs_collapse = false;
+    if (!factor || q_shape.size() != 4) return false;
+    const int rank = static_cast<int>(factor->shape.size());
+    if (rank <= 0 || rank > 4) return false;
+    const bool is_fin = factor->is_finished();
+    const bool can_collapse = is_fin && factor->mem_ptr
+        && factor->allocator && !factor->borrowed_storage
+        && !factor->flag(VarFlags::_is_swapped) && factor->num > 0;
+    for (int i = 0; i < 4; ++i) out_extents[i] = 1;
+    const int pad = 4 - rank;
+    for (int i = 0; i < rank; ++i) {
+        int64 ext = factor->shape[i];
+        if (ext <= 0) return false;
+        // Validate broadcast compatibility of the factor's actual shape against
+        // q_shape before collapsing any stride-0 broadcast dimension.
+        if (ext != 1 && ext != q_shape[pad + i]) return false;
+        if (is_fin) {
+            const int64 st = factor->storage_stride(i);
+            // Reject negative strides and expanded stride-0 last axes upfront
+            // so recover_eager_transposed_factor can never shrink the head dim.
+            if (st < 0) return false;
+            if (pad + i == 3 && ext > 1 && st == 0) return false;
+            if (pad + i < 3 && can_collapse && ext > 1 && st == 0) {
+                ext = 1;
+                needs_collapse = true;
+            }
+        }
+        out_extents[pad + i] = ext;
+    }
+    return true;
+}
+
+bool matches_validated_rope_extents(Var* v, const int64 expected[4]) {
+    if (!v) return false;
+    const int r = static_cast<int>(v->shape.size());
+    if (r <= 0 || r > 4) return false;
+    const int pad = 4 - r;
+    for (int i = 0; i < pad; ++i)
+        if (expected[i] != 1) return false;
+    for (int i = 0; i < r; ++i)
+        if (v->shape[i] != expected[pad + i]) return false;
+    return true;
+}
+
+VarPtr collapse_eager_broadcast_factor(Var* factor) {
+    if (!factor) return {};
+    const int rank = static_cast<int>(factor->shape.size());
+    if (rank <= 0 || rank > 4) return {};
+    NanoVector identity;
+    for (int i = 0; i < rank; ++i) identity.push_back(i);
+    return recover_eager_transposed_factor(factor, identity);
+}
+
 } // namespace
 
 namespace compat_fast_detail {
-VarPtr matching_rotate_half_source_owned(Var* negative, Var* positive, int64 dim) {
+VarPtr matching_rotate_half_slices_owned(Var* upper_raw, Var* lower_raw, int64 dim,
+                                         Var* neg_outer, Op* neg_op) {
     constexpr int rank = 4;
-    if (!negative || !positive || dim != rank - 1
-            || negative->shape.size() != rank || positive->shape.size() != rank
-            || negative->shape != positive->shape)
+    if (!upper_raw || !lower_raw || dim != rank - 1
+            || upper_raw->shape.size() != rank || lower_raw->shape.size() != rank
+            || upper_raw->shape != lower_raw->shape)
         return nullptr;
-    const auto half = negative->shape[dim];
-    if (half <= 0 || positive->shape[dim] != half) return nullptr;
-    Var* neg_var = without_clones(negative);
-    Op* negation = pending_producer(neg_var);
-    if (!negation || !negation->is_op(op_ids::unary()) || negation->ns != ns_negative
-            || negation->inputs().size() != 1 || negation->input(0)->shape != negative->shape)
-        return nullptr;
-    Var* upper = without_clones(negation->input(0));
-    Var* lower = without_clones(positive);
+    const auto half = upper_raw->shape[dim];
+    if (half <= 0 || lower_raw->shape[dim] != half) return nullptr;
+    Var* upper = without_clones(upper_raw);
+    Var* lower = without_clones(lower_raw);
     Op* upper_slice = pending_producer(upper);
     Op* lower_slice = pending_producer(lower);
     auto grad_chain_broken = [&](Var* src) -> bool {
         if (runtime_flag_no_grad() || src->is_stop_grad())
             return false;
-        return negative->is_stop_grad() || positive->is_stop_grad()
-            || negation->is_stop_grad() || upper->is_stop_grad() || lower->is_stop_grad()
+        return (neg_outer && neg_outer->is_stop_grad())
+            || upper_raw->is_stop_grad() || lower_raw->is_stop_grad()
+            || (neg_op && neg_op->is_stop_grad())
+            || upper->is_stop_grad() || lower->is_stop_grad()
             || (upper_slice && upper_slice->is_stop_grad())
             || (lower_slice && lower_slice->is_stop_grad());
     };
@@ -1033,8 +1097,8 @@ VarPtr matching_rotate_half_source_owned(Var* negative, Var* positive, int64 dim
                     bool match = true;
                     for (int axis = 0; axis < rank; ++axis) {
                         if (axis != dim
-                                && (cand->shape[axis] != negative->shape[axis]
-                                    || cand->shape[axis] != positive->shape[axis])) {
+                                && (cand->shape[axis] != upper_raw->shape[axis]
+                                    || cand->shape[axis] != lower_raw->shape[axis])) {
                             match = false;
                             break;
                         }
@@ -1062,7 +1126,7 @@ VarPtr matching_rotate_half_source_owned(Var* negative, Var* positive, int64 dim
         if (grad_chain_broken(source))
             return nullptr;
         for (int axis = 0; axis < rank; ++axis) {
-            if (axis != dim && source->shape[axis] != negative->shape[axis]) return nullptr;
+            if (axis != dim && source->shape[axis] != upper_raw->shape[axis]) return nullptr;
             const auto stride = source->storage_stride(axis);
             if (lower->storage_stride(axis) != stride || upper->storage_stride(axis) != stride)
                 return nullptr;
@@ -1099,7 +1163,7 @@ VarPtr matching_rotate_half_source_owned(Var* negative, Var* positive, int64 dim
                 && (lower_code->input(0)->is_stop_grad() || upper_code->input(0)->is_stop_grad()))
             return nullptr;
         for (int axis = 0; axis < rank - 1; ++axis) {
-            if (source->shape[axis] != negative->shape[axis]) return nullptr;
+            if (source->shape[axis] != upper_raw->shape[axis]) return nullptr;
         }
         auto check_acl_slice = [&](const DataMap& d, int64 last_begin, int64 last_end) -> bool {
             auto eq = [&](const char* k, double expected) -> bool {
@@ -1160,6 +1224,20 @@ VarPtr matching_rotate_half_source_owned(Var* negative, Var* positive, int64 dim
             return source;
     }
     return nullptr;
+}
+
+VarPtr matching_rotate_half_source_owned(Var* negative, Var* positive, int64 dim) {
+    constexpr int rank = 4;
+    if (!negative || !positive || dim != rank - 1
+            || negative->shape.size() != rank || positive->shape.size() != rank
+            || negative->shape != positive->shape)
+        return nullptr;
+    Var* neg_var = without_clones(negative);
+    Op* negation = pending_producer(neg_var);
+    if (!negation || !negation->is_op(op_ids::unary()) || negation->ns != ns_negative
+            || negation->inputs().size() != 1 || negation->input(0)->shape != negative->shape)
+        return nullptr;
+    return matching_rotate_half_slices_owned(negation->input(0), positive, dim, negative, negation);
 }
 } // namespace compat_fast_detail
 
@@ -1265,16 +1343,41 @@ PyObject* neox_rope(PyObject* x, PyObject* cos, PyObject* sin, PyObject* source_
     // clones and broadcasts to get the original, smaller rotation factors.
     auto* c = rope_factor_source(cosine->var, nullptr);
     auto* s = rope_factor_source(sine->var, nullptr);
-    if (c->dtype() != dtype || s->dtype() != dtype || c->shape.size() > 4
-            || c->shape.size() != s->shape.size())
+    if (c->dtype() != dtype || s->dtype() != dtype
+            || c->shape.size() == 0 || c->shape.size() > 4
+            || s->shape.size() == 0 || s->shape.size() > 4)
+        Py_RETURN_NONE;
+    int64 c_ext[4] = {1, 1, 1, 1};
+    int64 s_ext[4] = {1, 1, 1, 1};
+    bool collapse_c = false;
+    bool collapse_s = false;
+    if (!compute_rope_factor_extents(c, shape, c_ext, collapse_c)
+            || !compute_rope_factor_extents(s, shape, s_ext, collapse_s))
         Py_RETURN_NONE;
     int64 factors[4] = {1, 1, 1, 1};
-    auto padding = 4 - c->shape.size();
-    for (uint axis = 0; axis < c->shape.size(); ++axis) {
-        auto extent = c->shape[axis];
-        if (extent != s->shape[axis] || (extent != 1 && extent != shape[padding + axis]))
-            Py_RETURN_NONE;
-        factors[padding + axis] = extent;
+    bool collapsed_match = true;
+    for (int axis = 0; axis < 4; ++axis) {
+        if (c_ext[axis] != s_ext[axis]
+                || (c_ext[axis] != 1 && c_ext[axis] != shape[axis])) {
+            collapsed_match = false;
+            break;
+        }
+        factors[axis] = c_ext[axis];
+    }
+    if (!collapsed_match) {
+        // Fall back to exact uncollapsed shapes when only one factor has
+        // stride-0 dims while the other is materialized at full shape.
+        if (c->shape.size() != s->shape.size()) Py_RETURN_NONE;
+        collapse_c = false;
+        collapse_s = false;
+        for (int axis = 0; axis < 4; ++axis) factors[axis] = 1;
+        const auto padding = 4 - c->shape.size();
+        for (uint axis = 0; axis < c->shape.size(); ++axis) {
+            const auto extent = c->shape[axis];
+            if (extent != s->shape[axis] || (extent != 1 && extent != shape[padding + axis]))
+                Py_RETURN_NONE;
+            factors[padding + axis] = extent;
+        }
     }
     if (factors[3] != width) Py_RETURN_NONE;
 
@@ -1304,8 +1407,22 @@ PyObject* neox_rope(PyObject* x, PyObject* cos, PyObject* sin, PyObject* source_
 
     // The view construction may submit a batch, so keep the live sources
     // while constructing the kernel rather than creating Python wrappers.
-    VarPtr c_owner(c == cosine->var ? nullptr : c);
-    VarPtr s_owner(s == sine->var ? nullptr : s);
+    VarPtr c_owner;
+    if (collapse_c) {
+        c_owner = collapse_eager_broadcast_factor(c);
+        if (!c_owner || !matches_validated_rope_extents(c_owner.ptr, factors)) Py_RETURN_NONE;
+        c = c_owner.ptr;
+    } else if (c != cosine->var) {
+        c_owner = VarPtr(c);
+    }
+    VarPtr s_owner;
+    if (collapse_s) {
+        s_owner = collapse_eager_broadcast_factor(s);
+        if (!s_owner || !matches_validated_rope_extents(s_owner.ptr, factors)) Py_RETURN_NONE;
+        s = s_owner.ptr;
+    } else if (s != sine->var) {
+        s_owner = VarPtr(s);
+    }
     PyTensorFrontendScope scope(x);
     unique_ptr<VarHolder> dense;
     if (transpose_view)
@@ -1913,10 +2030,16 @@ bool plain_index_var(PyObject* item) {
 // getitem -- or, for a mask, a where -- kernel registered.
 PyObject* var_index_getitem(PyObject* self, PyObject* index) {
     if (kernel_op_registered("tensor.getitem")) return not_implemented();
-    Var* x = GET_RAW_PTR(VarHolder, self)->var;
+    auto* self_holder = GET_RAW_PTR(VarHolder, self);
+    if (PREDICT_BRANCH_NOT_TAKEN(self_holder->has_conj_in_view()))
+        self_holder->refresh_conj_if_stale();
+    Var* x = self_holder->var;
     if (PyObject_TypeCheck(index, &PyjtVarHolder.ht_type)) {
         if (Py_TYPE(index) != &PyjtVarHolder.ht_type) return not_implemented();
-        Var* cond = GET_RAW_PTR(VarHolder, index)->var;
+        auto* idx_holder = GET_RAW_PTR(VarHolder, index);
+        if (PREDICT_BRANCH_NOT_TAKEN(idx_holder->has_conj_in_view()))
+            idx_holder->refresh_conj_if_stale();
+        Var* cond = idx_holder->var;
         NanoString dtype = cond->dtype();
         if (dtype == ns_uint8) return not_implemented();
         if (dtype != ns_bool) {
@@ -2047,6 +2170,13 @@ PyObject* jt_setitem(PyObject* self, PyObject* index, PyObject* value) {
     if (!value_var && !exact_number(value)) return not_implemented();
     if (kernel_op_registered("tensor.setitem")) return not_implemented();
     auto* holder = GET_RAW_PTR(VarHolder, self);
+    if (PREDICT_BRANCH_NOT_TAKEN(holder->has_conj_in_view()))
+        holder->refresh_conj_if_stale();
+    if (value_var) {
+        auto* vh = GET_RAW_PTR(VarHolder, value);
+        if (PREDICT_BRANCH_NOT_TAKEN(vh->has_conj_in_view()))
+            vh->refresh_conj_if_stale();
+    }
     if (holder->var->dtype() == ns_complex64) return not_implemented();
     // `_acl_assignment_value` converts the value for an ACL target.
     {
@@ -2392,12 +2522,15 @@ bool acl_sole_builtin_var_std() {
 template <bool Unbind = false>
 PyObject* build_split_views_by_extents(PyObject* self, int64 dim,
                                        const int64* extents, Py_ssize_t count,
-                                       const SplitViewWrapper& wrap) {
+                                       const SplitViewWrapper& wrap,
+                                       bool mark_multi_output = false) {
     if (count <= 0 || count > 4096)
         return nullptr;
     bool acl_builtin_getitem_only = false;
     if (kernel_op_registered("tensor.getitem")) {
         auto* h0 = GET_RAW_PTR(VarHolder, self);
+        if (PREDICT_BRANCH_NOT_TAKEN(h0->has_conj_in_view()))
+            h0->refresh_conj_if_stale();
         Var* v0 = h0 ? h0->var : nullptr;
         const bool is_acl_var = v0 && (
             (v0->placement.explicit_backend && v0->placement.device.backend == BackendId::Acl)
@@ -2411,6 +2544,8 @@ PyObject* build_split_views_by_extents(PyObject* self, int64 dim,
     if (attrs && *attrs && PyDict_GetItemString(*attrs, "getitem"))
         return nullptr;
     auto* holder = GET_RAW_PTR(VarHolder, self);
+    if (PREDICT_BRANCH_NOT_TAKEN(holder->has_conj_in_view()))
+        holder->refresh_conj_if_stale();
     Var* var = holder->var;
     const bool allow_phys_data = var->allocator && var->allocator->is_cuda();
     if (!Unbind && has_blocking_torch_wrapper_state(self, allow_phys_data))
@@ -2522,6 +2657,8 @@ PyObject* build_split_views_by_extents(PyObject* self, int64 dim,
             PyObjHolder part(wrap(make_getitem(input_var, move(slices))));
             auto* out = GET_RAW_PTR(VarHolder, part.obj);
             out->set_view_of(holder, move(recorded));
+            if (mark_multi_output && !runtime_flag_no_grad() && holder->get_requires_grad())
+                out->mark_multi_output_view();
             schedule_pending_from_python(out);
             PyTuple_SET_ITEM(outputs.obj, i, part.release());
             offset += ext;
@@ -2642,6 +2779,8 @@ PyObject* fast_unbind_impl(PyObject* state, PyObject* self, int64 dim) {
         SplitViewWrapper wrap(type);
         GraphEntryScope entry{true};
         auto* holder = GET_RAW_PTR(VarHolder, self);
+        if (PREDICT_BRANCH_NOT_TAKEN(holder->has_conj_in_view()))
+            holder->refresh_conj_if_stale();
         Var* var = holder->var;
         if (!var || var->is_meta || var->borrowed_storage || var->has_dynamic_shape()
                 || var->has_unresolved_storage_layout()) return nullptr;
@@ -2803,11 +2942,14 @@ PyObject* fast_chunk_impl(PyObject* self, int64 chunks, int64 dim,
         }
     }
     return build_split_views_by_extents(self, dim, extents, count,
-        SplitViewWrapper(reinterpret_cast<PyTypeObject*>(tensor_type)));
+        SplitViewWrapper(reinterpret_cast<PyTypeObject*>(tensor_type)),
+        /*mark_multi_output=*/true);
 }
 
 PyObject* fast_split_impl(PyObject* self, PyObject* split_size_or_sections, int64 dim,
                           PyObject* tensor_type, PyObject* param_type) {
+    if (kernel_op_registered("tensor.split"))
+        return nullptr;
     PyTypeObject* tp = Py_TYPE(self);
     if (tp != reinterpret_cast<PyTypeObject*>(tensor_type)
             && !(param_type && param_type != Py_None && tp == reinterpret_cast<PyTypeObject*>(param_type)))
@@ -2866,7 +3008,8 @@ PyObject* fast_split_impl(PyObject* self, PyObject* split_size_or_sections, int6
         if (remaining != 0) return nullptr;
     }
     return build_split_views_by_extents(self, dim, extents_ptr, count,
-        SplitViewWrapper(reinterpret_cast<PyTypeObject*>(tensor_type)));
+        SplitViewWrapper(reinterpret_cast<PyTypeObject*>(tensor_type)),
+        /*mark_multi_output=*/true);
 }
 
 } // namespace compat_fast_detail

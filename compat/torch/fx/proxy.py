@@ -9,7 +9,9 @@ of the trace and restoring them afterwards.
 from __future__ import absolute_import
 
 import functools
+import dis
 import inspect
+import sys
 import math
 import operator
 import threading
@@ -89,9 +91,28 @@ class Proxy(object):
         return proxy.tracer.create_proxy("call_function", function, args, kwargs or {})
 
     def __iter__(self):
+        frame = inspect.currentframe()
+        calling_frame = frame.f_back if frame is not None else None
+        if calling_frame is not None:
+            inst_list = list(dis.get_instructions(calling_frame.f_code))
+            if sys.version_info >= (3, 11):
+                from bisect import bisect_left
+                inst_idx = bisect_left(
+                    inst_list, calling_frame.f_lasti, key=lambda x: x.offset)
+            else:
+                inst_idx = calling_frame.f_lasti // 2
+            if (0 <= inst_idx < len(inst_list)
+                    and inst_list[inst_idx].opname == "UNPACK_SEQUENCE"):
+                return (self[i] for i in range(inst_list[inst_idx].argval))
         raise TraceError(
             "Proxy object cannot be iterated. A traced value's contents are "
             "not known at trace time; unroll the loop or use concrete_args.")
+
+    def __len__(self):
+        raise RuntimeError(
+            "'len' is not supported in symbolic tracing by default. If you want "
+            "this call to be recorded, please call torch.fx.wrap('len') at "
+            "module scope")
 
     def __bool__(self):
         raise TraceError(
@@ -190,7 +211,7 @@ def _proxy_magic(method):
 # underscore of names like ``and_``.  Methods are installed after class
 # creation so defining ``__eq__`` does not clear ``Proxy.__hash__``.
 for _method in (
-        "eq", "ne", "lt", "gt", "le", "ge", "pos", "neg", "invert",
+        "eq", "ne", "lt", "gt", "le", "ge", "pos", "neg", "invert", "abs",
         "add", "sub", "mul", "floordiv", "truediv", "mod", "pow",
         "lshift", "rshift", "and_", "or_", "xor", "getitem", "matmul"):
     setattr(Proxy, "__%s__" % _method.rstrip("_"), _proxy_magic(_method))
@@ -538,8 +559,12 @@ class Tracer(object):
             if parameter.name in concrete_args:
                 proxy_args.append(concrete_args[parameter.name])
             else:
+                default_args = (
+                    () if parameter.default is inspect.Parameter.empty
+                    else (parameter.default,)
+                )
                 proxy_args.append(self.create_proxy(
-                    "placeholder", parameter.name, (), {}))
+                    "placeholder", parameter.name, default_args, {}))
 
         call_args = ([self.root] if is_module else []) + proxy_args
         with _trace_hooks.active(self):

@@ -1,9 +1,10 @@
+from __future__ import annotations
 import contextlib
 import enum
 
 from ...fidelity import Fidelity, register_api_bindings
 import jittor as jt
-from ...context import registry_for
+from ...context import get_install_context, registry_for
 from ..nn_init import _install_init_aliases
 from ...grad import _clip_grad_norm_device
 from ...nn_modules import install_module_namespace
@@ -17,35 +18,80 @@ from .module_methods import _install_module_methods
 from .rnn import _rnn_pad_sequence, PackedSequence, pack_padded_sequence, pad_packed_sequence
 from .norm_utils import _get_total_norm, _clip_grads_with_norm_
 
-class SDPBackend(enum.Enum):
-    ERROR = -1
-    MATH = 0
-    FLASH_ATTENTION = 1
-    EFFICIENT_ATTENTION = 2
-    CUDNN_ATTENTION = 3
-    OVERRIDEABLE = 4
+from ..cuda.api import (
+    SDPBackend,
+    SDPAParams as _SDPAParams,
+    can_use_efficient_attention as _can_use_efficient_attention,
+    can_use_flash_attention as _can_use_flash_attention,
+)
+
+
+_SDPA_BACKEND_NAMES = (
+    ("cudnn", "CUDNN_ATTENTION"),
+    ("flash", "FLASH_ATTENTION"),
+    ("mem_efficient", "EFFICIENT_ATTENTION"),
+    ("math", "MATH"),
+    ("overrideable", "OVERRIDEABLE"),
+)
+
 
 @contextlib.contextmanager
-def sdpa_kernel(backends, set_priority=False):
-    if isinstance(backends, (SDPBackend, str)):
+def sdpa_kernel(backends: list[SDPBackend] | SDPBackend, set_priority: bool = False):
+    if not isinstance(backends, (list, SDPBackend)):
+        raise AssertionError(
+            f"Backend must be an instance of SDPBackend or a list of SDPBackend instances, got {type(backends).__name__}"
+        )
+    if isinstance(backends, SDPBackend):
         backends = [backends]
-    invalid = [backend for backend in backends if not isinstance(backend, SDPBackend)]
-    if invalid:
-        raise ValueError(
-            "sdpa_kernel expects torch.nn.attention.SDPBackend values, got {!r}".format(invalid))
-    from ...context import get_install_context
-    cuda = get_install_context(jt).target_namespace.backends.cuda
-    names = ('flash', 'mem_efficient', 'math', 'cudnn')
-    choices = (SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION,
-               SDPBackend.MATH, SDPBackend.CUDNN_ATTENTION)
-    previous = [getattr(cuda, name+'_sdp_enabled')() for name in names]
+    backends = list(dict.fromkeys(backends))
+
+    from ..cuda.api import _api_c_get_sdp_priority_order, _api_c_set_sdp_priority_order
+
+    target = get_install_context(jt).target_namespace
+    cuda = target.backends.cuda
+    c_mod = getattr(target, "_C", None)
+    get_prio = getattr(c_mod, "_get_sdp_priority_order", _api_c_get_sdp_priority_order)
+    set_prio = getattr(c_mod, "_set_sdp_priority_order", _api_c_set_sdp_priority_order)
+
+    previous_flags = [
+        (name, bool(getattr(cuda, f"{name}_sdp_enabled")()))
+        for name, _ in _SDPA_BACKEND_NAMES
+    ]
+    previous_priority = list(get_prio()) if set_priority else None
     try:
-        for name, choice in zip(names, choices):
-            getattr(cuda, 'enable_'+name+'_sdp')(choice in backends)
-        yield
+        for name, enum_attr in _SDPA_BACKEND_NAMES:
+            enabled = getattr(SDPBackend, enum_attr) in backends
+            getattr(cuda, f"enable_{name}_sdp")(enabled)
+        if set_priority:
+            user_priority = [int(backend) for backend in backends]
+            for backend in previous_priority:
+                if backend not in user_priority:
+                    user_priority.append(int(backend))
+            set_prio(user_priority)
+        yield {}
     finally:
-        for name, enabled in zip(names, previous):
-            getattr(cuda, 'enable_'+name+'_sdp')(enabled)
+        for name, enabled in previous_flags:
+            getattr(cuda, f"enable_{name}_sdp")(enabled)
+        if set_priority and previous_priority is not None:
+            set_prio(previous_priority)
+
+
+sdpa_kernel.__module__ = "torch.nn.attention"
+
+
+def _raise_kernel_warnings(params):
+    attn_mod = get_install_context(jt).target_namespace.nn.attention
+    if getattr(attn_mod, "WARN_FOR_UNFUSED_KERNELS", False):
+        from warnings import warn as _warn
+        if not _can_use_efficient_attention(params):
+            _warn("Efficient attention can't be used because:", stacklevel=2)
+            _can_use_efficient_attention(params, True)
+        if not _can_use_flash_attention(params):
+            _warn("Flash attention can't be used because:", stacklevel=2)
+            _can_use_flash_attention(params, True)
+
+
+_raise_kernel_warnings.__module__ = "torch.nn.attention"
 
 
 def _api_fuse_conv_bn_weights(conv_w, conv_b, bn_rm, bn_rv, bn_eps, bn_w, bn_b):
@@ -128,7 +174,6 @@ from .extra_api import (
     swap_tensor,
     weight_norm,
 )
-from ...context import get_install_context
 from types import MappingProxyType
 
 def _mk_nn_submod(_modules, modules_pkg, _name, **_attrs):
@@ -210,6 +255,14 @@ def _consume_prefix_in_state_dict_if_present(state_dict, prefix):
                 renamed_metadata.append((key, key[len(prefix):]))
         for key, renamed in renamed_metadata:
             metadata[renamed] = metadata.pop(key)
+
+
+import types as _types_parallel_pkg
+
+
+class _CallableDataParallelModule(_types_parallel_pkg.ModuleType):
+    def __call__(self, *args, **kwargs):
+        return _extra_api._parallel_data_parallel(*args, **kwargs)
 
 
 def _install_nn_extras(nn, registry=None):
@@ -353,12 +406,15 @@ def _install_nn_extras(nn, registry=None):
     parallel_mod.DataParallel = getattr(parallel_mod, "DataParallel", _DataParallel)
     parallel_dp_mod = _modules.get("torch.nn.parallel.data_parallel")
     if parallel_dp_mod is None:
-        parallel_dp_mod = _types_nn_private.ModuleType("torch.nn.parallel.data_parallel")
+        parallel_dp_mod = _CallableDataParallelModule("torch.nn.parallel.data_parallel")
         _modules["torch.nn.parallel.data_parallel"] = parallel_dp_mod
+    elif not isinstance(parallel_dp_mod, _CallableDataParallelModule):
+        parallel_dp_mod.__class__ = _CallableDataParallelModule
     dp = parallel_mod.DataParallel
     dp.__module__ = parallel_dp_mod.__name__
     dp.__name__ = dp.__qualname__ = "DataParallel"
     parallel_dp_mod.DataParallel = dp
+    parallel_dp_mod.data_parallel = _extra_api._parallel_data_parallel
     parallel_mod.data_parallel = parallel_dp_mod
     parallel_mod.DistributedDataParallel = getattr(
         parallel_mod, "DistributedDataParallel", _DistributedDataParallel)
@@ -406,32 +462,41 @@ def _install_nn_extras(nn, registry=None):
     # lazy model imports such as DINOv3ViTModel.
     # torch.nn is the physical jittor.nn package, so keep its real attention
     # capability module intact and register the torch path as an alias.
-    from jittor.nn import attention as attn_mod
-    _modules["torch.nn.attention"] = attn_mod
-    flex_mod = _modules.get("torch.nn.attention.flex_attention")
-    if flex_mod is None:
-        flex_mod = _types_nn_private.ModuleType("torch.nn.attention.flex_attention")
-        flex_mod.flex_attention = _flex_attention
-        flex_mod.create_block_mask = _api_flex_mod_create_block_mask
-        flex_mod.BlockMask = type("BlockMask", (), {})
-        flex_mod._DEFAULT_SPARSE_BLOCK_SIZE = 128
-        flex_mod.and_masks = _api_flex_mod_and_masks
-        flex_mod.or_masks = _api_flex_mod_or_masks
-        flex_mod.AuxRequest = type("AuxRequest", (), {})
-        flex_mod.AuxOutput = type("AuxOutput", (), {})
-        flex_mod.flex_attention_hop = None
-        flex_mod.noop_mask = _api_flex_mod_noop_mask
-        _modules["torch.nn.attention.flex_attention"] = flex_mod
-    attn_mod.flex_attention = flex_mod
-    # PyTorch's scaled-dot-product-attention backend selection API. Jittor
-    # dispatches every SDPA request to its single native implementation, so the
-    # backend choice is accepted for API compatibility but never changes the
-    # computation. transformers imports SDPBackend and sdpa_kernel from
-    # torch.nn.attention while collecting its generation tests.
-    if not hasattr(attn_mod, "SDPBackend"):
-        attn_mod.SDPBackend = SDPBackend
-        attn_mod.sdpa_kernel = sdpa_kernel
+    from jittor.nn import attention as _native_attn_mod
+    from .bias import install_attention_bias as _install_attention_bias
+    from .flex_attention import install_flex_attention as _install_flex_attention
+
+    attn_mod = _modules.get("torch.nn.attention")
+    if attn_mod is None or attn_mod is _native_attn_mod or getattr(attn_mod, "__name__", None) != "torch.nn.attention":
+        attn_mod = _types_nn_private.ModuleType("torch.nn.attention")
+    attn_mod.__path__ = getattr(attn_mod, "__path__", [])
+    for _aname, _aval in vars(_native_attn_mod).items():
+        if not _aname.startswith("__"):
+            setattr(attn_mod, _aname, _aval)
+    attn_mod.WARN_FOR_UNFUSED_KERNELS = getattr(attn_mod, "WARN_FOR_UNFUSED_KERNELS", False)
+    attn_mod._raise_kernel_warnings = _raise_kernel_warnings
+    attn_mod.SDPBackend = SDPBackend
+    attn_mod.sdpa_kernel = sdpa_kernel
+    attn_mod.SDPAParams = _SDPAParams
+    attn_mod.can_use_flash_attention = _can_use_flash_attention
+    attn_mod.can_use_efficient_attention = _can_use_efficient_attention
+    attn_mod.__all__ = [
+        "SDPBackend",
+        "sdpa_kernel",
+        "WARN_FOR_UNFUSED_KERNELS",
+    ]
+    active_registry.publish("torch.nn.attention", attn_mod, replace=True)
     nn.attention = attn_mod
+
+    if hasattr(_torch_target, "_C"):
+        _torch_target._C._SDPBackend = SDPBackend
+    if hasattr(_torch_target, "backends") and hasattr(_torch_target.backends, "cuda"):
+        _torch_target.backends.cuda.SDPBackend = SDPBackend
+
+    bias_mod = _install_attention_bias(active_registry)
+    flex_mod = _install_flex_attention(active_registry)
+    attn_mod.bias = bias_mod
+    attn_mod.flex_attention = flex_mod
 
     # nn.utils.clip_grad_norm_/clip_grad_value_ (also provided by torch_shim,
     # but needed for the bare `import jittor as torch` path too).
@@ -853,6 +918,7 @@ def _install_nn_extras(nn, registry=None):
 
 
         embedding_cls.__init__ = embedding_init
+        embedding_cls.execute = _extra_api.embedding_execute
         embedding_cls.from_pretrained = classmethod(embedding_from_pretrained)
         embedding_cls.reset_parameters = _embedding_reset_parameters
         embedding_cls._torch_dtype_patched = True
@@ -908,12 +974,20 @@ def _install_nn_extras(nn, registry=None):
         Fidelity.APPROXIMATE, "Native module wrapper and registered collectives; "
         "the complete Torch process-group and bucket interface is not supported")
     register_api_bindings(
-        attn_mod, "torch.nn.attention", ("SDPBackend", "sdpa_kernel"),
-        Fidelity.APPROXIMATE, "Scopes constrain available SDPA engines; source, dtype, "
-        "device and priority-ordering restrictions apply")
+        attn_mod, "torch.nn.attention",
+        ("SDPBackend", "sdpa_kernel", "SDPAParams", "can_use_flash_attention", "can_use_efficient_attention"),
+        Fidelity.APPROXIMATE, "Scopes constrain available SDPA engines and priority order")
+    register_api_bindings(
+        bias_mod, "torch.nn.attention.bias",
+        ("CausalVariant", "CausalBias", "causal_upper_left", "causal_lower_right",
+         "SDPAParams", "can_use_flash_attention", "can_use_efficient_attention", "is_flash_attention_available"),
+        Fidelity.APPROXIMATE, "Upper-left and lower-right causal attention bias subclasses for SDPA")
+    register_api_bindings(
+        flex_mod, "torch.nn.attention.flex_attention",
+        ("BlockMask", "flex_attention", "AuxOutput", "AuxRequest", "create_block_mask",
+         "create_mask", "or_masks", "and_masks", "noop_mask"),
+        Fidelity.APPROXIMATE, "Eager block-mask construction and unfused flex_attention math execution")
     for _path, _names in (
-        ("torch.nn.attention.flex_attention", ("flex_attention", "create_block_mask",
-         "and_masks", "or_masks", "noop_mask")),
         ("torch.nn.utils.parametrize", ("register_parametrization",)),
         ("torch.nn.utils.prune", ("is_pruned",)),
     ):

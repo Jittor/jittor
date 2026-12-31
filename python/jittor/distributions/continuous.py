@@ -45,8 +45,8 @@ class Normal(Distribution):
     def log_prob(self, x):
         import jittor as jt
         var = self.sigma**2
-        log_scale = jt.safe_log(self.sigma)
-        return -((x-self.mu)**2) / (2*var) - log_scale-np.log(np.sqrt(2*np.pi))
+        log_scale = jt.log(self.sigma) if isinstance(self.sigma, jt.Var) else math.log(float(self.sigma))
+        return -((x-self.mu)**2) / (2*var) - log_scale - 0.5 * _LOG2PI
 
     def cdf(self, x):
         import jittor as jt
@@ -63,7 +63,9 @@ class Normal(Distribution):
 
     def entropy(self):
         import jittor as jt
-        ent = 0.5 + 0.5 * np.log(2 * np.pi) + jt.safe_log(self._broadcast_param(self.sigma))
+        sig = self._broadcast_param(self.sigma)
+        log_sig = jt.log(sig) if isinstance(sig, jt.Var) else math.log(float(sig))
+        ent = 0.5 + 0.5 * _LOG2PI + log_sig
         if isinstance(ent, jt.Var) and tuple(ent.shape) != tuple(self.batch_shape):
             ent = _broadcast_var(ent, self.batch_shape)
         return ent
@@ -117,18 +119,21 @@ class Uniform(Distribution):
         # Elementwise (torch semantics) so it works for batched x / params; a
         # scalar python x still reduces to a scalar.
         import jittor as jt
+        span = self.high - self.low
+        log_span = jt.log(span) if isinstance(span, jt.Var) else math.log(float(span))
         if isinstance(x, jt.Var) or isinstance(self.low, jt.Var) or isinstance(self.high, jt.Var):
             x = x if isinstance(x, jt.Var) else jt.array(x)
-            lb = -jt.safe_log(self.high - self.low) + jt.zeros_like(x)
+            lb = -log_span + jt.zeros_like(x)
             inside = jt.logical_and(x >= self.low, x < self.high)
             return jt.ternary(inside, lb, jt.full_like(x, -math.inf))
         if x < self.low or x >= self.high:
             return -math.inf
-        return -jt.safe_log(self.high - self.low)
+        return -log_span
 
     def entropy(self):
         import jittor as jt
-        return jt.safe_log(self.high - self.low)
+        span = self.high - self.low
+        return jt.log(span) if isinstance(span, jt.Var) else math.log(float(span))
 
     @property
     def mean(self):
@@ -222,11 +227,13 @@ class Exponential(Distribution):
 
     def log_prob(self, x):
         import jittor as jt
-        return jt.safe_log(self.rate) - self.rate * x
+        log_r = jt.log(self.rate) if isinstance(self.rate, jt.Var) else math.log(float(self.rate))
+        return log_r - self.rate * x
 
     def entropy(self):
         import jittor as jt
-        return 1 - jt.safe_log(self.rate)
+        log_r = jt.log(self.rate) if isinstance(self.rate, jt.Var) else math.log(float(self.rate))
+        return 1 - log_r
 
     @property
     def mean(self):
