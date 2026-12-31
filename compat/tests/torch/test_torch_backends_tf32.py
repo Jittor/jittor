@@ -171,10 +171,21 @@ class TestFloat32MatmulPrecision(Base):
         self.assertEqual(torch.get_float32_matmul_precision(), "medium")
 
     def test_it_still_rejects_what_torch_rejects(self):
-        with self.assertRaises(TypeError):
+        import warnings
+        torch.set_float32_matmul_precision("highest")
+        with self.assertRaisesRegex(RuntimeError, "expects a str, but got int"):
             torch.set_float32_matmul_precision(1)
-        with self.assertRaises(ValueError):
-            torch.set_float32_matmul_precision("turbo")
+        for bad in ("turbo", "HIGH"):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                torch.set_float32_matmul_precision(bad)
+            self.assertEqual(torch.get_float32_matmul_precision(), "highest")
+            self.assertFalse(torch.backends.cuda.matmul.allow_tf32)
+            self.assertTrue(any(
+                issubclass(w.category, UserWarning)
+                and f"{bad} is not one of 'highest', 'high', or 'medium'" in str(w.message)
+                for w in caught
+            ))
 
 
 class TestFp32PrecisionRefusesWhatItCannotDeliver(Base):

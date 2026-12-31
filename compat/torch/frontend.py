@@ -258,7 +258,7 @@ class tensor_frontend:
                 from .types import active_device_context
                 _active_device_context = active_device_context
             requested = active_device_context()
-            if requested is None and default_device() == "meta":
+            if requested is None and str(default_device()).split(":", 1)[0] == "meta":
                 requested = "meta"
             if requested is not None:
                 meta = (getattr(requested, "type", None) or str(requested).split(":", 1)[0]) == "meta"

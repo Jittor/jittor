@@ -871,8 +871,9 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
 
     Var.backward = _backward
 
-    Var.grad = property(_grad_get, _grad_set)
-    Var._grad = Var.grad
+    from .subclass_support import _NamedTensorProperty
+    Var.grad = _NamedTensorProperty(_grad_get, _grad_set, name="grad")
+    Var._grad = _NamedTensorProperty(_grad_get, _grad_set, name="_grad")
 
     # The core query is the source of truth for torch's backward-graph view.
     # Keep the compatibility spelling on Var so it follows the graph instead

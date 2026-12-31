@@ -2275,8 +2275,9 @@ def get_default_device():
         return g.device(g.empty((0,), device=active).device)
     from ..frontend import default_device as _recorded_default
     spelling = _recorded_default()
-    if str(spelling).split(":")[0] == "cpu":
-        return g.device("cpu")
+    prefix = str(spelling).split(":", 1)[0]
+    if prefix in ("cpu", "meta"):
+        return g.device(spelling)
     if not jt.flags.use_cuda:
         return g.device("cpu")
     try:
@@ -2382,24 +2383,15 @@ def set_default_device(device=None):
         _restore_default_device_index(ctx)
         _record_default_device(None)
         return None
-    if isinstance(device, str):
-        name, _, raw_index = device.partition(":")
-        index = int(raw_index) if raw_index.isdigit() else None
-    else:
-        name = getattr(device, "type", None) or str(device)
-        index = getattr(device, "index", None)
-        if not isinstance(index, int) or isinstance(index, bool):
-            index = None
-        if index is None and ":" in str(name):
-            name, _, raw_index = str(name).partition(":")
-            index = int(raw_index) if raw_index.isdigit() else None
-    name = str(name).split(":")[0]
-    if name == "cpu":
+    from ..types import device as _torch_device
+    parsed = _torch_device(device)
+    name, index = parsed.type, parsed.index
+    if name in ("cpu", "meta"):
         _set_install_flag(ctx, "use_cuda", 0)
         _restore_default_device_index(ctx)
-        _record_default_device('cpu')
+        _record_default_device(str(parsed))
         return None
-    if name in ("cuda", "gpu", "npu"):
+    if name in ("cuda", "npu"):
         if not jt.has_cuda:
             raise RuntimeError(
                 "torch.set_default_device(%r): this build has no CUDA/NPU device available."
@@ -2433,9 +2425,9 @@ def set_default_device(device=None):
     from ...stub_policy import unimplemented
 
     return unimplemented(
-        "torch.set_default_device(%r)" % (name,),
+        "torch.set_default_device(%r)" % (str(parsed),),
         "silently keep the previous default device",
-        "Only 'cpu' and 'cuda' defaults are supported.",
+        "Only 'cpu', 'cuda', and 'meta' defaults are supported.",
     )
 
 

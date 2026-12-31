@@ -9,6 +9,7 @@ import sys
 import contextlib
 import itertools
 import threading
+import warnings
 import types as _types
 
 import jittor as jt
@@ -1660,29 +1661,88 @@ def _torch_function_override(tp):
     return override
 
 
-def _has_torch_function(*relevant_args):
-    """Truthfully report whether any argument overrides __torch_function__.
-
-    Was `lambda *a, **k: False`, so every torch-function protocol check
-    in downstream code took the "plain tensor" branch and a tensor
-    subclass's override was silently skipped.
-    """
-    for group in relevant_args:
-        items = group if isinstance(group, (tuple, list, set)) else (group,)
-        for item in items:
-            if _torch_function_override(type(item)) is not None:
-                return True
+def _has_torch_function(relevant_args):
+    """Truthfully report whether any element of ``relevant_args`` overrides ``__torch_function__``."""
+    try:
+        items = tuple(relevant_args)
+    except TypeError:
+        raise TypeError("expected a sequence") from None
+    if getattr(_TORCH_FUNCTION_STATE, "depth", 0):
+        return False
+    for item in items:
+        if _torch_function_override(type(item)) is not None:
+            return True
     return False
 
 
-def _handle_torch_function(public_api, relevant_args, *args, **kwargs):
-    for item in (relevant_args or ()):
-        override = _torch_function_override(type(item))
-        if override is None:
+def _has_torch_function_unary(arg):
+    return _torch_function_override(type(arg)) is not None
+
+
+def _has_torch_function_variadic(*args):
+    if getattr(_TORCH_FUNCTION_STATE, "depth", 0):
+        return False
+    for item in args:
+        if _torch_function_override(type(item)) is not None:
+            return True
+    return False
+
+
+def _get_overloaded_args(relevant_args):
+    if getattr(_TORCH_FUNCTION_STATE, "depth", 0):
+        return []
+    overloaded_types = set()
+    overloaded_args = []
+    for arg in relevant_args:
+        arg_type = type(arg)
+        if (
+            arg_type in overloaded_types
+            or arg_type.__dict__.get("_torch_is_base_parameter", False)
+        ):
             continue
-        types_tuple = tuple(type(a) for a in relevant_args)
-        return override(public_api, types_tuple, args, kwargs)
-    return public_api(*args, **kwargs)
+        override = getattr(arg_type, "__torch_function__", None)
+        if override is None or override is _api_c_mod__disabled_torch_function_impl:
+            continue
+        if overloaded_types:
+            overloaded_types.add(arg_type)
+            index = len(overloaded_args)
+            for i, old_arg in enumerate(overloaded_args):
+                if issubclass(arg_type, type(old_arg)):
+                    index = i
+                    break
+            overloaded_args.insert(index, arg)
+        else:
+            overloaded_types = {arg_type}
+            overloaded_args = [arg]
+    return overloaded_args
+
+
+def _handle_torch_function(public_api, relevant_args, *args, **kwargs):
+    overloaded_args = _get_overloaded_args(relevant_args)
+    types = tuple(type(a) for a in overloaded_args)
+    for overloaded_arg in overloaded_args:
+        torch_func_method = overloaded_arg.__torch_function__
+        if (
+            hasattr(torch_func_method, "__self__")
+            and torch_func_method.__self__ is overloaded_arg
+            and torch_func_method is not _api_c_mod__disabled_torch_function_impl
+        ):
+            warnings.warn(
+                "Defining your `__torch_function__ as a plain method is deprecated and "
+                "will be an error in future, please define it as a classmethod.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        result = torch_func_method(public_api, types, args, kwargs)
+        if result is not NotImplemented:
+            return result
+    mod_name = getattr(public_api, "__module__", None)
+    fn_name = getattr(public_api, "__name__", repr(public_api))
+    func_name = "%s.%s" % (mod_name, fn_name) if mod_name else fn_name
+    raise TypeError(
+        "no implementation found for '%s' on types that implement "
+        "__torch_function__: %s" % (func_name, [type(arg) for arg in overloaded_args])
+    )
 
 
 def _parse_to(*args, **kwargs):
@@ -1838,10 +1898,18 @@ def _get_float32_matmul_precision():
 
 def _set_float32_matmul_precision(precision):
     if not isinstance(precision, str):
-        raise TypeError("precision must be a string")
-    precision = precision.lower()
+        raise RuntimeError(
+            "set_float32_matmul_precision expects a str, but got %s"
+            % type(precision).__name__
+        )
     if precision not in ("highest", "high", "medium"):
-        raise ValueError("precision must be one of 'highest', 'high', or 'medium'")
+        warnings.warn(
+            "%s is not one of 'highest', 'high', or 'medium'; the "
+            "currentsetFloat32MatmulPrecision call has no effect." % precision,
+            UserWarning,
+            stacklevel=2,
+        )
+        return None
     _set_precision_tier("matmul", precision)
 
 
@@ -2659,7 +2727,8 @@ def _api_mod_max_memory_allocated(*a, **k):
 
 
 def _api_overrides_get_default_nowrap_functions():
-    return set()
+    from ..tensor.subclass_support import _get_default_nowrap_functions
+    return _get_default_nowrap_functions(_cuda_target())
 
 
 def _api_c_mod__get_tracing_state():
