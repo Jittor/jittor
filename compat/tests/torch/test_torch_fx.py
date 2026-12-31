@@ -149,8 +149,7 @@ class TestSymbolicTrace(unittest.TestCase):
         traced.graph.lint()
 
         value = torch.ones(3, 4)
-        self.assertEqual(traced(value).numpy().tolist(),
-                         block(value).numpy().tolist())
+        self.assertEqual(traced(value).tolist(), block(value).tolist())
         # torch's FX shares the traced module's state rather than copying it.
         self.assertIs(traced.linear.weight, block.linear.weight)
 
@@ -180,8 +179,7 @@ class TestSymbolicTrace(unittest.TestCase):
                       [n.target for n in traced.graph.nodes
                        if n.op == "get_attr"])
         value = torch.ones(3)
-        self.assertEqual(traced(value).numpy().tolist(),
-                         model(value).numpy().tolist())
+        self.assertEqual(traced(value).tolist(), model(value).tolist())
 
     def test_execute_style_module_is_traced_through_execute(self):
         # Native Jittor modules define ``execute`` rather than ``forward``;
@@ -200,8 +198,7 @@ class TestSymbolicTrace(unittest.TestCase):
                       [n.target for n in traced.graph.nodes
                        if n.op == "get_attr"])
         value = torch.ones(2)
-        self.assertEqual(traced(value).numpy().tolist(),
-                         model(value).numpy().tolist())
+        self.assertEqual(traced(value).tolist(), model(value).tolist())
 
     def test_control_flow_over_a_proxy_is_refused(self):
         def fn(x):

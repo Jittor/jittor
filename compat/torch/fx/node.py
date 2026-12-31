@@ -8,6 +8,7 @@ is the refusal raised when traced values meet Python control flow.
 from __future__ import absolute_import
 
 import keyword
+import operator
 import typing
 from collections import OrderedDict
 
@@ -28,9 +29,9 @@ class TraceError(ValueError):
 
 
 #: Functions whose call cannot be reordered or removed by graph transforms.
-#: Matches torch's registry: in-place random ops and side-effecting library
-#: calls.  DeepSpeed adds overloads to this set at runtime.
-_side_effectful_functions = set()
+#: DeepSpeed adds overloads to this set at runtime.
+_side_effectful_functions = {operator.setitem}
+_random_functions = set()
 
 
 def _get_qualified_name(func):
@@ -46,12 +47,10 @@ def _get_qualified_name(func):
     return repr(func)
 
 
-def has_side_effect(gm, node=None):
-    """Whether a ``call_function`` node must survive dead-code elimination."""
-    if node is None:
-        node = gm
-    return (node.op == "call_function"
-            and node.target in _side_effectful_functions)
+def has_side_effect(fn):
+    """Register a side-effectful callable, also usable as a decorator."""
+    _side_effectful_functions.add(fn)
+    return fn
 
 
 # ---------------------------------------------------------------------------
@@ -62,8 +61,7 @@ def has_side_effect(gm, node=None):
 def map_arg(a, fn):
     """Apply ``fn`` to every :class:`Node` inside ``a``, preserving structure.
 
-    ``a`` may be a tuple, list, dict with string keys, slice or range.  The
-    containers are rebuilt; every other leaf is returned unchanged.
+    Dictionary keys are preserved. Only values are traversed.
     """
     if not callable(fn):
         raise AssertionError("torch.fx.map_arg(a, fn): fn must be a callable")
@@ -76,9 +74,6 @@ def map_arg(a, fn):
     if isinstance(a, list):
         return [map_arg(x, fn) for x in a]
     if isinstance(a, dict):
-        for k in a:
-            if not isinstance(k, str):
-                raise TypeError("dict keys must be strings, got %r" % (k,))
         return {k: map_arg(v, fn) for k, v in a.items()}
     if isinstance(a, slice):
         return slice(map_arg(a.start, fn), map_arg(a.stop, fn),
@@ -341,13 +336,17 @@ class Node(object):
         if self.op == "call_module":
             module = self.graph.owning_module
             if module is None:
-                return False
-            target = module
-            for atom in str(self.target).split("."):
-                target = getattr(target, atom)
+                raise AssertionError("self.graph.owning_module not set for purity check")
+            target = module.get_submodule(self.target)
             return bool(getattr(target, "_is_impure", False))
         if self.op == "call_function":
-            return self.target in _side_effectful_functions
+            schema = getattr(self.target, "_schema", None)
+            if getattr(schema, "is_mutable", False):
+                return True
+            if impure_random and getattr(self.target, "_nondeterministic_seeded", False):
+                return True
+            return (self.target in _side_effectful_functions
+                    or self.target in _random_functions)
         return False
 
     # -- printing ---------------------------------------------------------
