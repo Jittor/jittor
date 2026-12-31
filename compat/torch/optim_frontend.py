@@ -152,10 +152,23 @@ def _ordered_adamw_update(p, grad, m, v, steps, i, lr, beta1, beta2, decay, eps,
         p.addcdiv_(m, denom, value=-lr / (1 - beta1 ** step))
 
 
-def _group_parameters(params):
+def _group_parameters(params, differentiable=False):
+    if isinstance(params, (set, frozenset)):
+        raise TypeError(
+            "optimizer parameters need to be organized in ordered collections, "
+            "but the ordering of tensors in sets will change between runs. "
+            "Please use a list instead.")
     # A Tensor is iterable along its first dimension, but as a group's
     # "params" value it represents one parameter, including for scalars.
-    return _TrackedParamList((params,)) if isinstance(params, jt.Var) else _TrackedParamList(params)
+    params = _TrackedParamList((params,) if isinstance(params, jt.Var) else params)
+    for param in params:
+        if not isinstance(param, jt.Var):
+            raise TypeError("optimizer can only optimize Tensors, but one of the "
+                            f"params is {type(param).__name__}")
+        if not differentiable and not (getattr(param, "is_leaf", True)
+                                       or getattr(param, "retains_grad", False)):
+            raise ValueError("can't optimize a non-leaf Tensor")
+    return params
 
 
 def _ensure_tracked_param_lists(groups):
@@ -182,7 +195,8 @@ def _adopt_published_gradients(self, groups):
 def add_param_group(self, param_group):
     if not isinstance(param_group, dict):
         raise TypeError("param_group must be a dict")
-    param_group["params"] = _group_parameters(param_group["params"])
+    param_group["params"] = _group_parameters(
+        param_group["params"], getattr(self, "differentiable", False))
     state = get_install_context(jt).state["optimizer_frontend_native"]
     with tensor_frontend(state["tensor_type"]):
         self._native_add_param_group(param_group)
@@ -200,8 +214,11 @@ def initialize_base(self, params, lr, *args, **kwargs):
     if isinstance(params, tensor_type._frontend_backend.Var):
         raise TypeError("optimizer params must be an iterable of tensors or parameter groups")
     params = list(params)
-    params = [dict(group, params=_group_parameters(group["params"]))
-              if isinstance(group, Mapping) else group for group in params]
+    if params and not isinstance(params[0], Mapping):
+        params = _group_parameters(params)
+    else:
+        params = [dict(group, params=_group_parameters(group["params"]))
+                  if isinstance(group, Mapping) else group for group in params]
     with tensor_frontend(tensor_type):
         state["base_init"](self, params, lr, *args, **kwargs)
     _ensure_tracked_param_lists(self.param_groups)
@@ -223,10 +240,11 @@ def initialize_sgd(self, params, lr, momentum=0, weight_decay=0, dampening=0, ne
         (params, lr, momentum, weight_decay, dampening, nesterov),
         {"torch_math": True, "fused": fused, "maximize": maximize})
     self.foreach = foreach
+    self.differentiable = False
     for group in self.param_groups:
-        group.setdefault("maximize", maximize)
-        group.setdefault("foreach", foreach)
-        group.setdefault("fused", fused)
+        for key in ("momentum", "dampening", "weight_decay", "nesterov",
+                    "differentiable", "maximize", "foreach", "fused"):
+            group.setdefault(key, getattr(self, key))
     return result
 
 

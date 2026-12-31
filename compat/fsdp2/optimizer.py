@@ -68,6 +68,10 @@ def refresh_optimizer_fsdp_params(opt, state_ids=None):
         # A new shard view represents the same parameter, not a fresh Adam
         # slot. Reuse ordinary reordering logic while releasing the old views.
         _sync_adam_group_params(pg, replacements=replacements)
+        if replacements:
+            view = getattr(opt, "_torch_state_view", None)
+            if view is not None:
+                view._rebind(replacements)
 
 
 def _refresh_all_optimizer_fsdp_params(states, current=None):

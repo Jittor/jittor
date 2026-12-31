@@ -91,7 +91,9 @@ def test_toggled_view_requires_grad_preserves_rms_norm_and_layer_norm_grad():
 
     base_rg.grad = None
     y_ln2 = F.layer_norm(v_rg, (8,), w, b)
-    y_ln2.sum().backward()
+    # With uniform affine weights the sum of a normalized row is constant.
+    # Select one component so the gradient check doesn't rely on roundoff.
+    y_ln2[:, 0].sum().backward()
     assert base_rg.grad is not None and float(base_rg.grad.abs().sum().cpu().item()) > 0.0
 
 
