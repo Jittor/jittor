@@ -142,18 +142,15 @@ class TestFSDP2InsideMpi(unittest.TestCase):
         self.assertEqual(tuple(module.weight.size()), (8, 8))
         local = distribute_tensor(full, mesh, (Shard(0),))
         self.assertEqual(tuple(local.size()), (8, 8))
-        self.assertEqual(tuple(local.shape), (4, 8))
+        self.assertEqual(tuple(local.to_local().shape), (4, 8))
         local_bias = distribute_tensor(full_bias, mesh, (Shard(0),))
         module.load_state_dict(
             {"weight": local, "bias": local_bias}, assign=True)
 
-        expected_flat = np.concatenate((full.numpy().reshape(-1), full_bias.numpy()))
-        shard_size = (len(expected_flat) + _RANKS - 1) // _RANKS
-        expected_flat = np.pad(
-            expected_flat, (0, shard_size * _RANKS - len(expected_flat)))
-        expected = expected_flat[jt.rank * shard_size:(jt.rank + 1) * shard_size]
+        rows = slice(jt.rank * 4, (jt.rank + 1) * 4)
+        expected = np.concatenate((full.numpy()[rows].reshape(-1), full_bias.numpy()[rows]))
         np.testing.assert_array_equal(
-            module._fsdp_state.true_fsdp_flat_shard.numpy(), expected)
+            module._fsdp_state.true_fsdp_flat_shard.detach().numpy(), expected)
 
     # ---- clip_grad_norm_ ---------------------------------------------------
 

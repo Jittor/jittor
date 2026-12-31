@@ -115,7 +115,7 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
     """
     import math as _math
 
-    grads = [g for g in grads if isinstance(g, jt.Var)]
+    grads = [getattr(g, "_fsdp_local_grad", g) for g in grads if isinstance(g, jt.Var)]
     if not grads:
         return jt.array(0.0)
 
@@ -296,7 +296,7 @@ def _portable_total_norm(grads, p, _across, acc_dtype):
 
 def _clip_grads_with_norm_device(grads, max_norm, total_norm):
     """Scale gradient Vars using an already-computed total norm."""
-    grads = [g for g in grads if isinstance(g, jt.Var)]
+    grads = [getattr(g, "_fsdp_local_grad", g) for g in grads if isinstance(g, jt.Var)]
     if not grads:
         return
 
@@ -445,7 +445,7 @@ def _clip_grad_norm_device(grads, max_norm, norm_type=2.0,
         if fast is not None:
             return fast
     global _CLIP_STEP_CAPTURE, _CLIP_CTX_FN
-    grads = [g for g in grads if isinstance(g, jt.Var)]
+    grads = [getattr(g, "_fsdp_local_grad", g) for g in grads if isinstance(g, jt.Var)]
     order = float(norm_type) if grads else None
     if (not shard_reduce and not error_if_nonfinite
             and order in (1.0, 2.0, float("inf"))):

@@ -17,8 +17,8 @@ two_ranks = pytest.mark.skipif(os.getenv("JT_NCCL_WORLD_SIZE") != "2",
 
 
 def test_cpu_offload_defaults_to_parameters():
-    assert CPUOffloadPolicy().offload_params
-    assert not CPUOffloadPolicy(offload_params=False).offload_params
+    model = fully_shard(torch.nn.Linear(2, 2), offload_policy=CPUOffloadPolicy())
+    assert model._get_fsdp_state().offload_params
 
 
 @two_ranks
@@ -85,7 +85,7 @@ def test_assign_dtensors_consumes_one_gather_at_a_time(monkeypatch):
     model.load_state_dict(state, assign=True)
     assert all(v.location() != "device" for v in state.values())
     for i, parameter in enumerate(model.parameters()):
-        np.testing.assert_array_equal(parameter.full_tensor().numpy(), i + 1)
+        np.testing.assert_array_equal(parameter.full_tensor().detach().numpy(), i + 1)
 
 
 @two_ranks
@@ -105,7 +105,8 @@ def test_direct_descendant_conv3d_and_functional_weight():
     with torch.no_grad():
         for call in (block, block.proj, block.forward):
             np.testing.assert_array_equal(call(x).numpy(), np.full((1, 2, 1, 1, 1), 8.))
-            assert block.proj.weight.ndim == 1
+            assert tuple(block.proj.weight.shape) == (2, 1, 2, 2, 2)
+            assert tuple(block.proj.weight.to_local().shape) == (1, 1, 2, 2, 2)
 
 
 @two_ranks

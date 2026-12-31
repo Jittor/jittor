@@ -1,6 +1,7 @@
 """FSDP2 policy, state-dict, and sharding configuration types."""
 
 import enum
+from dataclasses import dataclass, field
 
 
 # torch's FSDP public enums carry integer values (1, 2, ...). Accelerate and
@@ -112,12 +113,11 @@ class ShardedOptimStateDictConfig(LocalOptimStateDictConfig):
         self._use_dtensor = bool(_use_dtensor)
 
 
+@dataclass
 class StateDictSettings:
-    def __init__(self, state_dict_type=StateDictType.FULL_STATE_DICT,
-                 state_dict_config=None, optim_state_dict_config=None):
-        self.state_dict_type = state_dict_type
-        self.state_dict_config = state_dict_config
-        self.optim_state_dict_config = optim_state_dict_config
+    state_dict_type: StateDictType
+    state_dict_config: StateDictConfig
+    optim_state_dict_config: OptimStateDictConfig
 
 
 class OptimStateKeyType(enum.Enum):
@@ -137,30 +137,41 @@ class FlatParameter:
         self.requires_grad = requires_grad
 
 
+@dataclass(frozen=True)
 class MixedPrecisionPolicy:
-    def __init__(self, param_dtype=None, reduce_dtype=None, output_dtype=None,
-                 cast_forward_inputs=True, **kwargs):
-        self.param_dtype = param_dtype
-        self.reduce_dtype = reduce_dtype
-        self.output_dtype = output_dtype
-        self.cast_forward_inputs = cast_forward_inputs
-        for k, v in kwargs.items():
-            setattr(self, k, v)
+    param_dtype: object = None
+    reduce_dtype: object = None
+    output_dtype: object = None
+    cast_forward_inputs: bool = True
 
 
-class MixedPrecision(MixedPrecisionPolicy):
+def _ignored_modules():
+    # The frontend publishes its BatchNorm class after importing this module.
+    import jittor as jt
+    from ..torch.tensor_state import compatibility_owner
+
+    return (compatibility_owner(jt).nn.BatchNorm,)
+
+
+@dataclass
+class MixedPrecision:
+    param_dtype: object = None
+    reduce_dtype: object = None
+    buffer_dtype: object = None
+    keep_low_precision_grads: bool = False
+    cast_forward_inputs: bool = False
+    cast_root_forward_inputs: bool = True
+    _module_classes_to_ignore: tuple = field(default_factory=_ignored_modules)
+
+
+@dataclass
+class OffloadPolicy:
     pass
 
 
-class OffloadPolicy:
-    def __init__(self, **kwargs):
-        for k, v in kwargs.items():
-            setattr(self, k, v)
-
-
+@dataclass
 class CPUOffloadPolicy(OffloadPolicy):
-    def __init__(self, pin_memory=True, **kwargs):
-        super().__init__(pin_memory=pin_memory, offload_params=bool(kwargs.pop("offload_params", True)), **kwargs)
+    pin_memory: bool = True
 
 
 class NoOffloadPolicy(OffloadPolicy):

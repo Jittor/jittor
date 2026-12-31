@@ -41,7 +41,7 @@ def test_unshard_casts_collective_input_without_changing_master_shard(flat):
     assert entry.shard is master
     assert entry.full_param.dtype == torch.bfloat16
     assert owner.weight is entry.full_param
-    np.testing.assert_array_equal(owner.weight.float().numpy(), [1.25, 2.5])
+    np.testing.assert_array_equal(owner.weight.detach().float().numpy(), [1.25, 2.5])
     shard._reshard_module_params(module)
     assert owner.weight is master
 
@@ -113,4 +113,4 @@ def test_cast_frozen_forward_input_keeps_gradient_graph():
             shard, "_reshard_module_params"):
         output = shard._execute_with_true_fsdp(module, forward, values)
     gradient = jt.grad(output, values)
-    np.testing.assert_allclose(gradient.numpy(), [2.0, 4.0])
+    np.testing.assert_allclose(gradient.detach().numpy(), [2.0, 4.0])

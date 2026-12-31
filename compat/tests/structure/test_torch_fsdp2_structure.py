@@ -446,9 +446,11 @@ assert second is jittor.torch_fsdp2_compat
         # BackwardPrefetch switched from string-valued Enum members to the
         # integer member numbers torch publishes; only the enum `members`
         # entries differ, and the counts are still unchanged.
+        # PyTorch 2.11 policy dataclasses, required StateDictSettings fields
+        # and share_comm_ctx(modules) now have strict signatures.
         self.assertEqual(
             hashlib.sha256(encoded).hexdigest(),
-            "9e814b471cae22214bb70343b1d8d883089fb73a3b82e43ebac090b61fa5f34d",
+            "8536370eb3cd6ee13473955888bdde9a652e803893baa4206f4726637acd97fd",
         )
 
     def test_protocol_2_legacy_pickle_fixtures_load_canonical_objects(self):

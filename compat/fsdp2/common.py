@@ -6,6 +6,7 @@ from functools import wraps
 
 import jittor as jt
 # Device-local factories and shape calculations are shared with native FSDP.
+from jittor.distributed.fsdp.storage import _unpack_flat_param
 from jittor.distributed.fsdp.common import (  # noqa: F401 -- internal reexports
     StateRecord, _flatten_var, _ceil_div, _pad_flat, _zeros_like_shape,
     _param_numel, _value_requires_grad, _primary_input_requires_grad,
@@ -46,6 +47,11 @@ def _state_frontend(function):
     return invoke
 
 def _all_gather_shards(value, group=None):
+    # FSDP differentiates the gathered leaves and explicitly reduce-scatters
+    # their gradients. Gloo transports the payload through host arrays.
+    if group is not None and group._get_backend_name() == "gloo":
+        from jittor import distributed
+        return distributed.all_gather(value.detach(), group=group)
     if (getattr(value, "placement_backend", None) == 0 and group is not None
             and group.size() > 1 and group._get_backend_name() in ("nccl", "hccl")):
         value = value.cuda(jt.current_device())
@@ -63,6 +69,9 @@ def _all_gather_shards(value, group=None):
     return gather(value, group._backend_handle)
 
 def _reduce_scatter_padded(value, group=None):
+    if group is not None and group._get_backend_name() == "gloo":
+        from jittor import distributed
+        return distributed.reduce_scatter(value.detach(), group=group)
     if group is None or group.ranks is None:
         return _world_reduce_scatter_padded(value)
     if group.rank() < 0:
@@ -119,8 +128,7 @@ def _full_gradient_from_shard(gradient, state, entry):
         else:
             local_flat = state.true_fsdp_last_flat_grad
         full_flat = _all_gather_shards(local_flat, group)
-        return _slice_flat(
-            full_flat, entry.flat_offset, entry.numel).reshape(entry.shape)
+        return _unpack_flat_param(state, full_flat, entry)
     gathered = _all_gather_shards(_flatten_var(gradient), group)
     return _slice_flat(gathered, 0, entry.numel).reshape(entry.shape)
 

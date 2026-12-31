@@ -112,7 +112,8 @@ def _rg_set(self, v):
                 _native_requires_grad.__set__(peer, v)
             else:
                 peer._set_requires_grad_mirrored(v)
-            if v:
+            # The gathered leaf and packed buffer already cover this view.
+            if v and not (peer is fsdp_entry.shard and getattr(fsdp_state, "true_fsdp_flat", False)):
                 _register_leaf(peer)
         if getattr(fsdp_state, "true_fsdp_flat", False):
             flat = getattr(fsdp_state, "true_fsdp_flat_shard", None)
@@ -476,7 +477,9 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
     _fsdp2_backward = _owner._fsdp_hooks.provider()
     fsdp_opts = [o for o in opts if _optimizer_maybe_has_fsdp_params(o)] \
         if _fsdp2_backward is not None else []
-    if not fsdp_opts:
+    fsdp_leaves = (_fsdp2_backward.collect_fsdp_full_params_for_backward(fsdp_opts)
+                   if _fsdp2_backward is not None else ())
+    if not fsdp_opts and not fsdp_leaves:
         _fsdp2_backward = None
     fsdp_opt_ids = {id(o) for o in fsdp_opts} if _fsdp2_backward is not None else set()
     leaf_map = {}
@@ -500,8 +503,8 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
                 if pid not in leaf_map:
                     leaf_map[pid] = p
                 opt_ids.add(pid)
-    if _fsdp2_backward is not None and fsdp_opts:
-        for p in _fsdp2_backward.collect_fsdp_full_params_for_backward(fsdp_opts):
+    if fsdp_leaves:
+        for p in fsdp_leaves:
             if isinstance(p, _NativeVar) and p.requires_grad:
                 pid = id(p)
                 if pid not in leaf_map:
@@ -658,7 +661,7 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
                             with _owner.jt.no_grad():
                                 prev.add_(gr)
         # fill each optimizer's pg["grads"] so its step(loss=None) consumes them
-        if _fsdp2_backward is not None and fsdp_opts:
+        if _fsdp2_backward is not None:
             _fsdp2_backward.fill_fsdp_optimizer_grads_from_grad_map(fsdp_opts, grad_by_id)
         multi_opt = len(opts) > 1
         for o in opts:

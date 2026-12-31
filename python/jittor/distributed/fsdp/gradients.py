@@ -87,22 +87,17 @@ def _sync_sharded_grads_from_full_grads(state, full_grads, *, divide_by_world_si
             for grad in full_grads
         ]
     if getattr(state, "true_fsdp_flat", False):
-        flat_grad = common._pad_flat(
-            jt.concat(
-                [
-                    common._flatten_var(
-                        grad
-                        if grad is not None
-                        else common._zeros_like_shape(
-                            entry.shard, entry.shape, dtype=reduce_dtype or entry.dtype
-                        )
-                    )
-                    for entry, grad in zip(state.true_fsdp_params, full_grads)
-                ],
-                dim=0,
-            ),
-            state.true_fsdp_flat_padded_numel,
-        )
+        # A reduce-scatter chunk contains this rank's rows from every
+        # parameter, in the same order as the packed master shard.
+        ws = state.true_fsdp_world_size
+        parts = []
+        for entry, grad in zip(state.true_fsdp_params, full_grads):
+            if grad is None:
+                grad = common._zeros_like_shape(
+                    entry.shard, entry.shape, dtype=reduce_dtype or entry.dtype)
+            padded = common._pad_flat(common._flatten_var(grad), entry.padded_numel)
+            parts.append(padded.reshape((ws, -1)))
+        flat_grad = jt.concat(parts, dim=1).reshape((-1,))
         flat_shard_grad = common._reduce_scatter_padded(
             flat_grad, getattr(state, "shard_group", None)
         )

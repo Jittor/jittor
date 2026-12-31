@@ -367,22 +367,20 @@ class TestFSDP2Nccl(unittest.TestCase):
         self.assertEqual(state.true_fsdp_world_size, world_size)
         self.assertEqual(state.true_fsdp_rank, rank)
         self.assertEqual(state.true_fsdp_flat_total_numel, 15)
-        self.assertEqual(
-            state.true_fsdp_flat_shard_numel,
-            (state.true_fsdp_flat_total_numel + world_size - 1) // world_size,
-        )
+        rows = (3 + world_size - 1) // world_size
+        self.assertEqual(state.true_fsdp_flat_shard_numel, rows * (4 + 1))
+
+        def packed(values):
+            parts = []
+            for entry in state.true_fsdp_params:
+                value = values[entry.name].reshape(3, -1)
+                padded = np.pad(value, ((0, rows * world_size - 3), (0, 0)))
+                parts.append(padded.reshape(world_size, -1))
+            return np.concatenate(parts, axis=1).reshape(-1)
 
         local_before = np.asarray(state.true_fsdp_flat_shard.float32().numpy()).copy()
-        gathered_before = (
-            fsdp2._common._all_gather_shards(state.true_fsdp_flat_shard).float32().numpy()
-        )
-        gathered_before = np.asarray(gathered_before).reshape(-1)[
-            : state.true_fsdp_flat_total_numel
-        ]
-        expected_before = np.concatenate(
-            [initial[entry.name].reshape(-1) for entry in state.true_fsdp_params]
-        )
-        np.testing.assert_allclose(gathered_before, expected_before, rtol=0, atol=0)
+        gathered_before = fsdp2._common._all_gather_shards(state.true_fsdp_flat_shard)
+        np.testing.assert_array_equal(gathered_before.float32().numpy().reshape(-1), packed(initial))
 
         host_inputs, host_target = _rank_data(rank)
         inputs = jt.array(host_inputs)
@@ -395,7 +393,7 @@ class TestFSDP2Nccl(unittest.TestCase):
         gathered_after = (
             fsdp2._common._all_gather_shards(state.true_fsdp_flat_shard).float32().numpy()
         )
-        gathered_after = np.asarray(gathered_after).reshape(-1)[: state.true_fsdp_flat_total_numel]
+        gathered_after = np.asarray(gathered_after).reshape(-1)
         weight_grads = []
         bias_grads = []
         for data_rank in range(world_size):
@@ -418,9 +416,7 @@ class TestFSDP2Nccl(unittest.TestCase):
             np.testing.assert_allclose(
                 grad.full_tensor().float32().numpy(), expected_grads[entry.name],
                 rtol=2e-5, atol=2e-5)
-        expected_after = np.concatenate(
-            [expected[entry.name].reshape(-1) for entry in state.true_fsdp_params]
-        )
+        expected_after = packed(expected)
         np.testing.assert_allclose(gathered_after, expected_after, rtol=2e-5, atol=2e-5)
 
         local_after = np.asarray(state.true_fsdp_flat_shard.float32().numpy()).copy()

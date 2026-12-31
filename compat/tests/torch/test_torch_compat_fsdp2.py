@@ -483,7 +483,7 @@ class TestFSDP2Compat(unittest.TestCase):
             ([1.0, 2.0], [3.0, 4.0]))
         optimizer = torch.optim.AdamW(
             [entry.shard for entry in entries], lr=0.01, weight_decay=0.2)
-        unused_before = entries[1].shard.numpy().copy()
+        unused_before = entries[1].shard.detach().numpy().copy()
 
         def local_sync(state, grads, **kwargs):
             return [grad.stop_grad() for grad in grads]
@@ -497,16 +497,16 @@ class TestFSDP2Compat(unittest.TestCase):
         self.assertIsNotNone(entries[0].shard.grad)
         self.assertIsNone(entries[1].shard.grad)
         optimizer.step()
-        np.testing.assert_array_equal(entries[1].shard.numpy(), unused_before)
+        np.testing.assert_array_equal(entries[1].shard.detach().numpy(), unused_before)
         self.assertNotIn(entries[1].shard, optimizer.state)
         self.assertIsNotNone(entries[0].shard.grad)
 
         optimizer.zero_grad(set_to_none=True)
         self.assertIsNone(entries[0].shard.grad)
         self.assertIsNone(entries[0].last_grad)
-        used_before_empty = entries[0].shard.numpy().copy()
+        used_before_empty = entries[0].shard.detach().numpy().copy()
         optimizer.step()
-        np.testing.assert_array_equal(entries[0].shard.numpy(), used_before_empty)
+        np.testing.assert_array_equal(entries[0].shard.detach().numpy(), used_before_empty)
         self.assertEqual(optimizer.n_step, 1)
         jt.sync_all(True)
 
@@ -559,7 +559,7 @@ class TestFSDP2Compat(unittest.TestCase):
                 self.assertFalse(state.true_fsdp_flat_shard.is_stop_grad())
 
             optimizer.zero_grad(set_to_none=True)
-            before_second = [entry.shard.numpy().copy() for entry in entries]
+            before_second = [entry.shard.detach().numpy().copy() for entry in entries]
             for entry in entries:
                 entry.full_param = entry.shard.reshape(entry.shape) * 1.0
             with mock.patch.object(
@@ -573,7 +573,7 @@ class TestFSDP2Compat(unittest.TestCase):
                                 for entry in entries))
             for before, entry in zip(before_second, entries):
                 self.assertGreater(
-                    float(np.abs(entry.shard.numpy() - before).max()), 0.0)
+                    float(np.abs(entry.shard.detach().numpy() - before).max()), 0.0)
             jt.sync_all(True)
 
     def test_flat_fsdp_optimizer_materializes_before_refresh(self):
@@ -623,7 +623,7 @@ class TestFSDP2Compat(unittest.TestCase):
                         for entry in entries]
 
             for _ in range(2):
-                before = [entry.shard.numpy().copy() for entry in entries]
+                before = [entry.shard.detach().numpy().copy() for entry in entries]
                 with mock.patch.object(
                         fsdp_grad_sync, "sync_sharded_grads", side_effect=fake_sync):
                     fsdp.sharded_sgd_step(module, jt.array(0.0), lr=0.1)
@@ -631,7 +631,7 @@ class TestFSDP2Compat(unittest.TestCase):
                                     for entry in entries))
                 for old, entry in zip(before, entries):
                     self.assertGreater(
-                        float(np.abs(entry.shard.numpy() - old).max()), 0.0)
+                        float(np.abs(entry.shard.detach().numpy() - old).max()), 0.0)
             jt.sync_all(True)
 
     def test_fsdp_sgd_momentum_state_is_serialized(self):
@@ -663,7 +663,7 @@ class TestFSDP2Compat(unittest.TestCase):
         fsdp._refresh_flat_entry_shards(state)
         self.assertFalse(entries[0].shard.is_stop_grad())
         self.assertTrue(entries[1].shard.is_stop_grad())
-        frozen_before = entries[1].shard.numpy().copy()
+        frozen_before = entries[1].shard.detach().numpy().copy()
         optimizer = torch.optim.AdamW(
             [entry.shard for entry in entries], lr=0.01, weight_decay=0.2)
 
@@ -678,7 +678,7 @@ class TestFSDP2Compat(unittest.TestCase):
                 [optimizer], {id(full[0]): jt.ones_like(full[0])})
             optimizer.step()
         self.assertTrue(entries[1].shard.is_stop_grad())
-        np.testing.assert_array_equal(entries[1].shard.numpy(), frozen_before)
+        np.testing.assert_array_equal(entries[1].shard.detach().numpy(), frozen_before)
         self.assertNotIn(entries[1].shard, optimizer.state)
         self.assertEqual(optimizer.param_groups[0]["_torch_steps"], [1, 0])
         jt.sync_all(True)
@@ -714,7 +714,7 @@ class TestFSDP2Compat(unittest.TestCase):
         full[0].grad.mul_(0.5)
         optimizer.step()
         np.testing.assert_allclose(
-            entries[0].shard.numpy(), np.array([0.95, 1.95], dtype="float32"),
+            entries[0].shard.detach().numpy(), np.array([0.95, 1.95], dtype="float32"),
             atol=1e-6, rtol=1e-6)
         jt.sync_all(True)
 
@@ -730,7 +730,7 @@ class TestFSDP2Compat(unittest.TestCase):
         self.assertNotIn("grads", optimizer.param_groups[0])
         optimizer.step()
         np.testing.assert_allclose(
-            entries[0].shard.numpy(), np.array([0.9, 1.9], dtype="float32"),
+            entries[0].shard.detach().numpy(), np.array([0.9, 1.9], dtype="float32"),
             atol=1e-6, rtol=1e-6)
         self.assertIs(full[0].grad, manual)
         jt.sync_all(True)
@@ -877,11 +877,11 @@ class TestFSDP2Compat(unittest.TestCase):
         self.assertIsNotNone(entries[0].shard.grad)
         self.assertIsNotNone(plain.grad)
         optimizer.zero_grad(set_to_none=True)
-        fsdp_before = entries[0].shard.numpy().copy()
-        plain_before = plain.numpy().copy()
+        fsdp_before = entries[0].shard.detach().numpy().copy()
+        plain_before = plain.detach().numpy().copy()
         optimizer.step()
-        np.testing.assert_array_equal(entries[0].shard.numpy(), fsdp_before)
-        np.testing.assert_array_equal(plain.numpy(), plain_before)
+        np.testing.assert_array_equal(entries[0].shard.detach().numpy(), fsdp_before)
+        np.testing.assert_array_equal(plain.detach().numpy(), plain_before)
         self.assertEqual(optimizer.n_step, 1)
 
         fsdp, _, entries, full = self._fake_fsdp_state(([1.0, 2.0],))
@@ -937,7 +937,7 @@ class TestFSDP2Compat(unittest.TestCase):
 
         module = torch.nn.Linear(3, 2)
         x = torch.tensor(np.random.RandomState(11).randn(4, 3).astype("float32"), device="cpu")
-        ref = module(x).numpy()
+        ref = module(x).detach().numpy()
         param_ids = [id(p) for p in module.parameters()]
 
         returned = fully_shard(
@@ -952,7 +952,7 @@ class TestFSDP2Compat(unittest.TestCase):
         self.assertIsInstance(module, FSDPModule)
         self.assertNotIsInstance(module, FullyShardedDataParallel)
         self.assertEqual([id(p) for p in module.parameters()], param_ids)
-        np.testing.assert_allclose(module(x).numpy(), ref, atol=1e-6)
+        np.testing.assert_allclose(module(x).detach().numpy(), ref, atol=1e-6)
         self.assertEqual(sorted(module.state_dict().keys()), ["bias", "weight"])
 
         grads = jt.grad((module(x) ** 2).sum(), list(module.parameters()))
@@ -975,8 +975,7 @@ class TestFSDP2Compat(unittest.TestCase):
         module.set_symm_mem_for_comm("NCCL")
         module.set_post_optim_event(None)
         module.reset_iter_state()
-        with share_comm_ctx([module]):
-            pass
+        self.assertIsNone(share_comm_ctx([module]))
         state = module._get_fsdp_state()
         self.assertTrue(callable(state.all_reduce_hook))
         self.assertTrue(state.allocate_memory_from_process_group_for_comm)
@@ -986,7 +985,7 @@ class TestFSDP2Compat(unittest.TestCase):
         self.assertEqual(state.reduce_scatter_max_input_buffers, 2)
         self.assertIsNone(state.separate_reduce_scatter_group)
         self.assertTrue(state.iter_state_reset)
-        self.assertTrue(state.share_comm_ctx)
+        self.assertIsNotNone(state._comm_ctx)
         self.assertEqual(state.symm_mem_for_comm, "NCCL")
         self.assertIs(module._get_fsdp_state(), getattr(module, "_fsdp_state", None))
 

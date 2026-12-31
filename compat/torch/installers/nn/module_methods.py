@@ -777,7 +777,7 @@ def _checkpoint_local_loader(module):
 
 def _load_state_dict(self, state_dict, strict=True, assign=False):
     """Torch's ``load_state_dict``: honours ``strict`` and returns the keys."""
-    if assign:
+    if assign or getattr(self, "_is_fsdp_module", False):
         fsdp_result = _load_fsdp_assigned_dtensor_state(
             self, state_dict, strict)
         if fsdp_result is not None:
