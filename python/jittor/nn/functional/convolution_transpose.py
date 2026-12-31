@@ -3,6 +3,72 @@
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._runtime.dispatch import dispatch_context, select_kernel
+from jittor._runtime import dispatch as _jt_dispatch
+
+_ORIG_SELECT_KERNEL = select_kernel
+_ORIG_DISPATCH_CONTEXT = dispatch_context
+_ORIG_BACKEND_OF = dispatch_context._backend_of
+_ACL_EAGER_CONV_TRANSPOSE2D = getattr(jt.core, "_acl_eager_conv_transpose2d", None)
+
+
+from numbers import Integral as _Integral
+
+
+def _exact_int32(value):
+    if type(value) is int:
+        return value if -2147483648 <= value <= 2147483647 else None
+    if not isinstance(value, _Integral) or isinstance(value, bool):
+        return None
+    iv = int(value)
+    if iv < -2147483648 or iv > 2147483647:
+        return None
+    return iv
+
+
+def _exact_int32_pair(value):
+    if not isinstance(value, (tuple, list)) or len(value) != 2:
+        return None
+    a = _exact_int32(value[0])
+    b = _exact_int32(value[1])
+    return None if (a is None or b is None) else (a, b)
+
+
+def _try_acl_eager_conv_transpose2d(x, weight, bias, stride, padding, output_padding, dilation, groups):
+    if (
+        _ACL_EAGER_CONV_TRANSPOSE2D is None
+        or select_kernel is not _ORIG_SELECT_KERNEL
+        or _jt_dispatch.select_kernel is not _ORIG_SELECT_KERNEL
+        or dispatch_context is not _ORIG_DISPATCH_CONTEXT
+        or _jt_dispatch.dispatch_context is not _ORIG_DISPATCH_CONTEXT
+        or _jt_dispatch.dispatch_context._backend_of is not _ORIG_BACKEND_OF
+        or _jt_dispatch.try_dispatch is not _jt_dispatch._NATIVE_TRY_DISPATCH_OWNER
+        or _jt_dispatch._NATIVE_SELECT is False
+        or (_jt_dispatch._NATIVE_SELECT is not None
+            and _jt_dispatch._NATIVE_SELECT is not _jt_dispatch._NATIVE_SELECT_FN)
+        or not isinstance(x, jt.Var)
+        or not isinstance(weight, jt.Var)
+        or (bias is not None and not isinstance(bias, jt.Var))
+        or getattr(x, "_jt_op_dispatch", None) is not None
+        or getattr(weight, "_jt_op_dispatch", None) is not None
+        or (bias is not None and getattr(bias, "_jt_op_dispatch", None) is not None)
+    ):
+        return None
+    s_pair = _exact_int32_pair(stride)
+    p_pair = _exact_int32_pair(padding)
+    op_pair = _exact_int32_pair(output_padding)
+    d_pair = _exact_int32_pair(dilation)
+    g_val = _exact_int32(groups)
+    if s_pair is None or p_pair is None or op_pair is None or d_pair is None or g_val is None or g_val <= 0:
+        return None
+    allow_hf32 = bool(getattr(jt.flags, "acl_allow_hf32", 0) or getattr(jt, "acl_allow_hf32", False))
+    return _ACL_EAGER_CONV_TRANSPOSE2D(
+        x, weight, bias,
+        s_pair[0], s_pair[1],
+        p_pair[0], p_pair[1],
+        op_pair[0], op_pair[1],
+        d_pair[0], d_pair[1],
+        g_val, allow_hf32,
+    )
 
 from ._amp import align_mixed_float_operands, bias_for_compute_dtype
 from . import _convolution_reference
@@ -155,6 +221,10 @@ def conv_transpose(input, weight, bias=None, stride=1, padding=0, output_padding
                 return y
         if x.dtype != weight.dtype:
             x, weight, _ = align_mixed_float_operands(x, weight)
+        fast = _try_acl_eager_conv_transpose2d(
+            x, weight, bias, stride, padding, output_padding, dilation, 1)
+        if fast is not None:
+            return fast
         kernel = select_kernel("conv_transpose2d", x, weight, bias, stride,
                                padding, output_padding, dilation, 1)
         if kernel is not None:
@@ -219,6 +289,10 @@ def conv_transpose(input, weight, bias=None, stride=1, padding=0, output_padding
         # torch's. That single call is why.
         if input.dtype != weight.dtype:
             input, weight, _ = align_mixed_float_operands(input, weight)
+        fast = _try_acl_eager_conv_transpose2d(
+            input, weight, bias, stride, padding, output_padding, dilation, groups)
+        if fast is not None:
+            return fast
         kernel = select_kernel("conv_transpose2d", input, weight, bias, stride,
                                padding, output_padding, dilation, groups)
         if kernel is not None:

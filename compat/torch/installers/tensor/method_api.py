@@ -4504,10 +4504,68 @@ def _try_fused_neox_rope_add(cos_term, src, sin_tensor, sin_term=None):
     """Fuse ``(x * cos) + (rotate_half(x) * sin)`` into one CUDA/ACL RoPE kernel."""
     if not isinstance(cos_term, _owner.jt.Var) or cos_term.shape != src.shape:
         return None
-    if sin_term is not None and (
-        not isinstance(sin_term, _owner.jt.Var) or sin_term.shape != src.shape
-    ):
-        return None
+    if sin_term is not None:
+        if (not isinstance(sin_term, _owner.jt.Var) or sin_term.is_finished
+                or sin_term.shape != src.shape or sin_term._producer_op() != "binary.multiply"):
+            return None
+        s_ins = sin_term._inputs()
+        if len(s_ins) < 2:
+            return None
+        def _strip_bc(v):
+            while isinstance(v, _owner.jt.Var) and not v.is_finished and v._producer_name() == "broadcast_to":
+                bi = v._inputs()
+                if not bi:
+                    break
+                v = bi[0]
+            return v
+        def _matches_sin(v):
+            if v.var_ptr == sin_tensor.var_ptr:
+                return True
+            if (not v.is_finished or not sin_tensor.is_finished
+                    or v.dtype != sin_tensor.dtype
+                    or v.data_ptr() == 0 or v.data_ptr() != sin_tensor.data_ptr()):
+                return False
+            if hasattr(v, "_saved_storage_version") and hasattr(sin_tensor, "_saved_storage_version"):
+                v_sv = v._saved_storage_version()
+                s_sv = sin_tensor._saved_storage_version()
+                if len(v_sv) < 2 or len(s_sv) < 2 or int(v_sv[1]) != int(s_sv[1]):
+                    return False
+            vs, ss = tuple(v.shape), tuple(sin_tensor.shape)
+            if len(ss) > len(vs):
+                return False
+            pad = len(vs) - len(ss)
+            v_strides = tuple(v._storage_strides())
+            s_strides = tuple(sin_tensor._storage_strides())
+            for idx in range(len(vs)):
+                if vs[idx] <= 1:
+                    continue
+                if idx < pad:
+                    if v_strides[idx] != 0:
+                        return False
+                else:
+                    sd = ss[idx - pad]
+                    if sd == 1:
+                        if v_strides[idx] != 0:
+                            return False
+                    elif vs[idx] != sd or v_strides[idx] != s_strides[idx - pad]:
+                        return False
+            return True
+        l_in, r_in = _strip_bc(s_ins[0]), _strip_bc(s_ins[1])
+        rot_cand = r_in if _matches_sin(l_in) else (l_in if _matches_sin(r_in) else None)
+        if rot_cand is None:
+            return None
+        sin_stamp = getattr(sin_term, "_jt_rope_sin_stamp", None)
+        if sin_stamp is not None:
+            expected_sin_stamp = (
+                sin_term.var_ptr, sin_term._autograd_version(),
+                src.var_ptr, src._autograd_version(),
+                sin_tensor.var_ptr, sin_tensor._autograd_version(),
+                rot_cand.var_ptr, rot_cand._autograd_version(),
+            )
+            if sin_stamp != expected_sin_stamp:
+                return None
+        if not _valid_rotate_half_expr(rot_cand, src, has_sin_stamp=(sin_stamp is not None)):
+            return None
     if not _owner.jt.flags.no_grad:
         if not src.is_stop_grad() and (
             cos_term.is_stop_grad()
@@ -4771,24 +4829,64 @@ def _cuda_scalar_multiply(self, other):
     return _owner._mark_cpu_like(result, self)
 
 
+def _valid_rotate_half_expr(rot, src, *, has_sin_stamp=False):
+    if not isinstance(rot, _owner.jt.Var) or rot.is_finished:
+        return False
+    stamp = getattr(rot, "_jt_rotate_half_stamp", None)
+    if stamp is not None:
+        if stamp != (rot.var_ptr, rot._autograd_version(), src.var_ptr, src._autograd_version()):
+            return False
+    pname = rot._producer_name()
+    if pname in ("concat", "mapped_concat"):
+        ins = rot._inputs()
+        if len(ins) == 2:
+            matched = _owner.jt.core._rotate_half_source(ins[0], ins[1], 3)
+            return matched is not None and matched.var_ptr == src.var_ptr
+        return False
+    if pname in ("code", "setitem", "ternary"):
+        # Require either the original rotate_half stamp or a validated sin_stamp
+        # (from _tag_rope_sin_mul, which already verified the rotate_half stamp
+        # when _inputs() later materializes a fresh holder for `rot`), plus an
+        # unoverridden canonical tensor.concat dispatcher.
+        if stamp is None and not has_sin_stamp:
+            return False
+        from . import _canonical_concat_unoverridden
+        if not _canonical_concat_unoverridden((rot, src)):
+            return False
+        return True
+    return False
+
+
 def _tag_rope_sin_mul(left, right, out):
     rh_src = getattr(left, "_jt_rotate_half_src", None)
-    if rh_src is not None and isinstance(right, _owner.jt.Var):
+    if rh_src is not None and isinstance(right, _owner.jt.Var) and _valid_rotate_half_expr(left, rh_src):
         if _owner.jt.flags.no_grad or not (
             getattr(left, "_jt_rotate_half_no_grad", False)
             or (not rh_src.is_stop_grad() and (left.is_stop_grad() or out.is_stop_grad()))
             or (not right.is_stop_grad() and out.is_stop_grad())
         ):
             out._jt_rope_sin = (rh_src, right)
+            out._jt_rope_sin_stamp = (
+                out.var_ptr, out._autograd_version(),
+                rh_src.var_ptr, rh_src._autograd_version(),
+                right.var_ptr, right._autograd_version(),
+                left.var_ptr, left._autograd_version(),
+            )
     elif isinstance(right, _owner.jt.Var):
         rh_src = getattr(right, "_jt_rotate_half_src", None)
-        if rh_src is not None:
+        if rh_src is not None and _valid_rotate_half_expr(right, rh_src):
             if _owner.jt.flags.no_grad or not (
                 getattr(right, "_jt_rotate_half_no_grad", False)
                 or (not rh_src.is_stop_grad() and (right.is_stop_grad() or out.is_stop_grad()))
                 or (not left.is_stop_grad() and out.is_stop_grad())
             ):
                 out._jt_rope_sin = (rh_src, left)
+                out._jt_rope_sin_stamp = (
+                    out.var_ptr, out._autograd_version(),
+                    rh_src.var_ptr, rh_src._autograd_version(),
+                    left.var_ptr, left._autograd_version(),
+                    right.var_ptr, right._autograd_version(),
+                )
     plain_ln = getattr(left, "_jt_plain_ln", None)
     if (isinstance(plain_ln, tuple) and len(plain_ln) >= 2
             and isinstance(right, _owner.jt.Var)):

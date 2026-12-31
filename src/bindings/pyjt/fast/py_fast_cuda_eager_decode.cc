@@ -165,21 +165,26 @@ PyObject* cuda_eager_unary(PyObject* x, int op_id, double p0, double p1, int fla
     }
     return none();
 #elif defined(IS_ACL)
-    if (amp_reg || save_mem || profiler_enable || step_trace_active()
-            || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Acl)
+    if (!runtime_flag_no_grad() || !eager_16f_autocast_clear()
+            || keep_graph || amp_reg || save_mem || profiler_enable
+            || step_trace_active() || graph_capture_active() || state_capture_active()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || accelerator_backend_id() != BackendId::Acl)
         return none();
     Var* xv = nullptr;
     int dev_id = -1;
     if (!can_eager_cuda_var(x, xv, dev_id)) return none();
+    if (!acl_eager_var_placement_ok(xv)) return none();
     const NanoString dt = xv->dtype();
     if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16) return none();
     if (dt == ns_bfloat16 && !acl_soc_supports_bfloat16()) return none();
-    if (xv->placement.explicit_backend && xv->placement.device.backend != BackendId::Acl)
-        return none();
+    const bool keep_implicit = !xv->placement.explicit_backend;
     VarPtr out;
     {
         FastEagerCudaScope scope(dev_id, true);
+        if (!scope.try_entry.owns) return none();
         out = alloc_cuda_var(xv->shape, dt, dev_id, xv->shape.size() == 0);
+        if (keep_implicit) out->placement = TensorPlacement{};
         if (!acl_eager_unary(xv, op_id, p0, p1, flags, out.ptr))
             return none();
     }
@@ -6186,6 +6191,105 @@ PyObject* acl_eager_sdpa_py(PyObject* q_obj, PyObject* k_obj, PyObject* v_obj,
 #endif
 }
 
+PyObject* acl_eager_conv_transpose2d_py(
+    PyObject* x_obj, PyObject* w_obj, PyObject* bias_obj,
+    int64 sh, int64 sw, int64 ph, int64 pw, int64 oph, int64 opw,
+    int64 dh, int64 dw, int64 groups, bool allow_hf32) {
+#ifdef IS_ACL
+    const BackendId accel_backend = accelerator_backend_id();
+    if (!runtime_flag_no_grad() || !eager_16f_autocast_clear() || keep_graph || amp_reg
+            || save_mem || profiler_enable || step_trace_active()
+            || graph_capture_active() || state_capture_active()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || accel_backend != BackendId::Acl)
+        Py_RETURN_NONE;
+    static uint64_t cached_epoch = 0;
+    static bool cached_sole = false;
+    const uint64_t cur_epoch = kernel_registry_epoch();
+    if (cached_epoch != cur_epoch) {
+        cached_sole = kernel_backend_sole_unconditional_named_candidate(
+            "conv_transpose2d", "acl",
+            "jittor.backends.acl.kernels.neural", "conv_transpose2d_acl",
+            "conv_transpose2d_supported");
+        cached_epoch = cur_epoch;
+    }
+    if (!cached_sole || !acl_dispatch_owners_unchanged()) Py_RETURN_NONE;
+    if (!is_exact_canonical_frontend_var(x_obj) || !is_exact_canonical_frontend_var(w_obj))
+        Py_RETURN_NONE;
+    const bool has_bias = (bias_obj != nullptr && bias_obj != Py_None);
+    if (has_bias && !is_exact_canonical_frontend_var(bias_obj))
+        Py_RETURN_NONE;
+    Var* xv = nullptr;
+    Var* wv = nullptr;
+    Var* bv = nullptr;
+    int x_dev = -1, w_dev = -1, b_dev = -1;
+    if (!can_eager_cuda_var(x_obj, xv, x_dev, true)
+            || !can_eager_cuda_var(w_obj, wv, w_dev, true)
+            || x_dev != w_dev || x_dev < 0 || x_dev >= 64)
+        Py_RETURN_NONE;
+    if (!acl_eager_var_placement_ok(xv) || !acl_eager_var_placement_ok(wv))
+        Py_RETURN_NONE;
+    if (has_bias) {
+        if (!can_eager_cuda_var(bias_obj, bv, b_dev, true)
+                || b_dev != x_dev || !acl_eager_var_placement_ok(bv))
+            Py_RETURN_NONE;
+    }
+    const NanoString dt = xv->dtype();
+    if (wv->dtype() != dt || (bv && bv->dtype() != dt)) Py_RETURN_NONE;
+    if (dt != ns_float16 && dt != ns_float32
+            && !(dt == ns_bfloat16 && acl_soc_supports_bfloat16()))
+        Py_RETURN_NONE;
+    if (dt == ns_float32 && !allow_hf32 && !acl_soc_supports_fp32_cube())
+        Py_RETURN_NONE;
+    const char* soc = acl_soc_name();
+    if (!soc || (std::strncmp(soc, "Ascend910B", 10) != 0
+            && std::strncmp(soc, "Ascend310P", 10) != 0))
+        Py_RETURN_NONE;
+    if (xv->shape.size() != 4 || wv->shape.size() != 4)
+        Py_RETURN_NONE;
+    const int64_t N = xv->shape[0], C = xv->shape[1], H = xv->shape[2], W = xv->shape[3];
+    const int64_t wi = wv->shape[0], wo = wv->shape[1], kh = wv->shape[2], kw = wv->shape[3];
+    int64_t oc = 0, oh = 0, ow = 0;
+    if (!acl_conv_transpose2d_checked_geometry(
+            N, C, H, W, wi, wo, kh, kw,
+            sh, sw, ph, pw, oph, opw, dh, dw,
+            groups, xv->dsize(), oc, oh, ow))
+        Py_RETURN_NONE;
+    if (bv && (bv->shape.size() != 1 || bv->shape[0] != oc)) Py_RETURN_NONE;
+
+    NanoVector out_shape;
+    out_shape.push_back_check_overflow(N);
+    out_shape.push_back_check_overflow(oc);
+    out_shape.push_back_check_overflow(oh);
+    out_shape.push_back_check_overflow(ow);
+    const bool keep_implicit = !xv->placement.explicit_backend
+        && !wv->placement.explicit_backend
+        && (!bv || !bv->placement.explicit_backend);
+    VarPtr out;
+    {
+        FastEagerCudaScope scope(x_dev, true);
+        if (!scope.try_entry.owns) Py_RETURN_NONE;
+        out = alloc_cuda_var(out_shape, xv->dtype(), x_dev, false);
+        if (keep_implicit) out->placement = TensorPlacement{};
+        StepTraceDirectOpScope trace("acl_eager_conv_transpose2d", x_dev, out->size);
+        if (!acl_eager_conv_transpose2d(
+                xv, wv, bv, out.ptr,
+                static_cast<int>(sh), static_cast<int>(sw),
+                static_cast<int>(ph), static_cast<int>(pw),
+                static_cast<int>(oph), static_cast<int>(opw),
+                static_cast<int>(dh), static_cast<int>(dw),
+                static_cast<int>(groups), allow_hf32))
+            Py_RETURN_NONE;
+    }
+    return wrap_like(x_obj, new VarHolder(std::move(out)));
+#else
+    (void)x_obj; (void)w_obj; (void)bias_obj;
+    (void)sh; (void)sw; (void)ph; (void)pw; (void)oph; (void)opw;
+    (void)dh; (void)dw; (void)groups; (void)allow_hf32;
+    Py_RETURN_NONE;
+#endif
+}
+
 
 PyObject* cuda_eager_clone(PyObject* x_obj, PyObject* result_type) {
 #if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)
@@ -7180,14 +7284,24 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
 #ifdef IS_ACL
                 if (ok && !inplace && !amp_reg && runtime_flag_no_grad()
                         && !graph_capture_active() && !state_capture_active()
-                        && runtime_use_cuda() && accelerator_backend_id() == BackendId::Acl
+                        && accelerator_backend_id() == BackendId::Acl
                         && PyThreadState_GetID(PyThreadState_Get()) == tid
                         && PyList_GET_SIZE(ac) == 0
                         && !has_activation_fusion_offer(args[0], silu_offers)) {
-                    PyObject* eager = cuda_eager_silu(args[0]);
-                    if (!eager) return nullptr;
-                    if (eager != Py_None) return eager;
-                    Py_DECREF(eager);
+                    static uint64_t acl_silu_epoch = 0;
+                    static bool acl_silu_sole = false;
+                    if (acl_silu_epoch != cur_epoch) {
+                        acl_silu_sole = kernel_backend_sole_unconditional_named_candidate(
+                            "nn.silu", "acl",
+                            "jittor.backends.acl.kernels.neural", "_silu_acl");
+                        acl_silu_epoch = cur_epoch;
+                    }
+                    if (acl_silu_sole && acl_dispatch_owners_unchanged()) {
+                        PyObject* eager = cuda_eager_silu(args[0]);
+                        if (!eager) return nullptr;
+                        if (eager != Py_None) return eager;
+                        Py_DECREF(eager);
+                    }
                 }
 #endif
                 if (ok && !inplace && !amp_reg && !graph_capture_active()
@@ -8074,5 +8188,69 @@ PyObject* make_fast_functional_dispatch(PyObject* name_obj, PyObject* fallback,
     PyObjHolder owner_hold(owner);
     return PyCFunction_NewEx(&defs[idx], state.obj, owner_hold.obj);
 }
+
+namespace compat_fast_detail {
+bool is_exact_canonical_frontend_var(PyObject* obj) {
+    if (!obj) return false;
+    PyTypeObject* tp = Py_TYPE(obj);
+    const bool canonical = (tp == &PyjtVarHolder.ht_type)
+        || (eager_tensor_type && tp == reinterpret_cast<PyTypeObject*>(eager_tensor_type))
+        || (eager_param_type && tp == reinterpret_cast<PyTypeObject*>(eager_param_type));
+    if (!canonical) return false;
+    return GET_INITED_FLAG(VarHolder, 1, obj) != 0;
+}
+} // namespace compat_fast_detail
+#ifdef IS_ACL
+bool acl_eager_autocast_clear() {
+    return eager_16f_autocast_clear();
+}
+bool acl_dispatch_owners_unchanged() {
+    PyObject* mods = PyImport_GetModuleDict();
+    if (!mods) return false;
+    static PyObject* k_mod = PyUnicode_InternFromString("jittor._runtime.dispatch");
+    PyObject* mod = PyDict_GetItem(mods, k_mod);
+    if (!mod) return false;
+    PyObject* md = PyModule_GetDict(mod);
+    if (!md) return false;
+    static PyObject* k_select = PyUnicode_InternFromString("select_kernel");
+    static PyObject* k_select_owner = PyUnicode_InternFromString("_NATIVE_SELECT_OWNER");
+    static PyObject* k_dc = PyUnicode_InternFromString("dispatch_context");
+    static PyObject* k_dc_owner = PyUnicode_InternFromString("_NATIVE_DISPATCH_CONTEXT");
+    static PyObject* k_td = PyUnicode_InternFromString("try_dispatch");
+    static PyObject* k_td_owner = PyUnicode_InternFromString("_NATIVE_TRY_DISPATCH_OWNER");
+    static PyObject* k_native_sel = PyUnicode_InternFromString("_NATIVE_SELECT");
+    static PyObject* k_native_sel_fn = PyUnicode_InternFromString("_NATIVE_SELECT_FN");
+    static PyObject* k_bo = PyUnicode_InternFromString("_backend_of");
+    PyObject* sel = PyDict_GetItem(md, k_select);
+    PyObject* sel_own = PyDict_GetItem(md, k_select_owner);
+    PyObject* dc = PyDict_GetItem(md, k_dc);
+    PyObject* dc_own = PyDict_GetItem(md, k_dc_owner);
+    PyObject* td = PyDict_GetItem(md, k_td);
+    PyObject* td_own = PyDict_GetItem(md, k_td_owner);
+    PyObject* nsel = PyDict_GetItem(md, k_native_sel);
+    PyObject* nsel_fn = PyDict_GetItem(md, k_native_sel_fn);
+    if (!sel || !sel_own || sel != sel_own
+            || !dc || !dc_own || dc != dc_own
+            || !td || !td_own || td != td_own
+            || nsel == Py_False)
+        return false;
+    if (nsel && nsel != Py_None && (!nsel_fn || nsel_fn == Py_None || nsel != nsel_fn))
+        return false;
+    PyObject* orig_bo = PyDict_GetItem(md, k_bo);
+    PyObject** dc_dict_ptr = _PyObject_GetDictPtr(dc);
+    if (orig_bo && dc_dict_ptr && *dc_dict_ptr) {
+        PyObject* cur_bo = PyDict_GetItem(*dc_dict_ptr, k_bo);
+        if (cur_bo != orig_bo) return false;
+    }
+    return true;
+}
+#else
+bool acl_eager_autocast_clear() {
+    return true;
+}
+bool acl_dispatch_owners_unchanged() {
+    return true;
+}
+#endif
 
 } // namespace jittor
