@@ -42,7 +42,9 @@ def _try_acl_eager_conv_transpose2d(x, weight, bias, stride, padding, output_pad
         or _jt_dispatch.dispatch_context is not _ORIG_DISPATCH_CONTEXT
         or _jt_dispatch.dispatch_context._backend_of is not _ORIG_BACKEND_OF
         or _jt_dispatch.try_dispatch is not _jt_dispatch._NATIVE_TRY_DISPATCH_OWNER
-        or not _jt_dispatch._NATIVE_SELECT
+        or _jt_dispatch._NATIVE_SELECT is False
+        or (_jt_dispatch._NATIVE_SELECT is not None
+            and _jt_dispatch._NATIVE_SELECT is not _jt_dispatch._NATIVE_SELECT_FN)
         or not isinstance(x, jt.Var)
         or not isinstance(weight, jt.Var)
         or (bias is not None and not isinstance(bias, jt.Var))

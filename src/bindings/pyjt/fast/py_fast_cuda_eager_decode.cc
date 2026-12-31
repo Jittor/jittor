@@ -6245,40 +6245,17 @@ PyObject* acl_eager_conv_transpose2d_py(
     if (!soc || (std::strncmp(soc, "Ascend910B", 10) != 0
             && std::strncmp(soc, "Ascend310P", 10) != 0))
         Py_RETURN_NONE;
-    constexpr int64 kMaxI32 = std::numeric_limits<int>::max();
-    if (xv->shape.size() != 4 || wv->shape.size() != 4
-            || sh <= 0 || sw <= 0 || dh <= 0 || dw <= 0
-            || ph < 0 || pw < 0 || oph < 0 || opw < 0 || groups <= 0
-            || sh > kMaxI32 || sw > kMaxI32 || dh > kMaxI32 || dw > kMaxI32
-            || ph > kMaxI32 || pw > kMaxI32 || oph > kMaxI32 || opw > kMaxI32
-            || groups > kMaxI32)
+    if (xv->shape.size() != 4 || wv->shape.size() != 4)
         Py_RETURN_NONE;
-    if (oph >= std::max(sh, dh) || opw >= std::max(sw, dw))
+    const int64_t N = xv->shape[0], C = xv->shape[1], H = xv->shape[2], W = xv->shape[3];
+    const int64_t wi = wv->shape[0], wo = wv->shape[1], kh = wv->shape[2], kw = wv->shape[3];
+    int64_t oc = 0, oh = 0, ow = 0;
+    if (!acl_conv_transpose2d_checked_geometry(
+            N, C, H, W, wi, wo, kh, kw,
+            sh, sw, ph, pw, oph, opw, dh, dw,
+            groups, xv->dsize(), oc, oh, ow))
         Py_RETURN_NONE;
-    const int64 N = xv->shape[0], C = xv->shape[1], H = xv->shape[2], W = xv->shape[3];
-    const int64 wi = wv->shape[0], wo = wv->shape[1], kh = wv->shape[2], kw = wv->shape[3];
-    if (N <= 0 || C <= 0 || H <= 0 || W <= 0 || wi <= 0 || wo <= 0 || kh <= 0 || kw <= 0)
-        Py_RETURN_NONE;
-    if (C != wi || (C % groups) != 0) Py_RETURN_NONE;
-    const __int128 oc128 = static_cast<__int128>(wo) * static_cast<__int128>(groups);
-    const __int128 oh128 = static_cast<__int128>(H - 1) * sh
-        - static_cast<__int128>(2) * ph
-        + static_cast<__int128>(dh) * (kh - 1) + oph + 1;
-    const __int128 ow128 = static_cast<__int128>(W - 1) * sw
-        - static_cast<__int128>(2) * pw
-        + static_cast<__int128>(dw) * (kw - 1) + opw + 1;
-    constexpr __int128 kMaxI64 = std::numeric_limits<int64_t>::max();
-    if (oc128 <= 0 || oh128 <= 0 || ow128 <= 0
-            || oc128 > kMaxI64 || oh128 > kMaxI64 || ow128 > kMaxI64)
-        Py_RETURN_NONE;
-    const int64 oc = static_cast<int64>(oc128);
-    const int64 oh = static_cast<int64>(oh128);
-    const int64 ow = static_cast<int64>(ow128);
     if (bv && (bv->shape.size() != 1 || bv->shape[0] != oc)) Py_RETURN_NONE;
-    const int64 dsize = xv->dsize();
-    if (dsize <= 0) Py_RETURN_NONE;
-    const __int128 numel128 = static_cast<__int128>(N) * oc128 * oh128 * ow128;
-    if (numel128 <= 0 || numel128 > kMaxI64 / dsize) Py_RETURN_NONE;
 
     NanoVector out_shape;
     out_shape.push_back_check_overflow(N);
@@ -8212,16 +8189,18 @@ PyObject* make_fast_functional_dispatch(PyObject* name_obj, PyObject* fallback,
     return PyCFunction_NewEx(&defs[idx], state.obj, owner_hold.obj);
 }
 
-#ifdef IS_ACL
 namespace compat_fast_detail {
 bool is_exact_canonical_frontend_var(PyObject* obj) {
-    if (!obj || !GET_INITED_FLAG(VarHolder, 1, obj)) return false;
+    if (!obj) return false;
     PyTypeObject* tp = Py_TYPE(obj);
-    return (eager_tensor_type && tp == reinterpret_cast<PyTypeObject*>(eager_tensor_type))
-        || (eager_param_type && tp == reinterpret_cast<PyTypeObject*>(eager_param_type))
-        || tp == &PyjtVarHolder.ht_type;
+    const bool canonical = (tp == &PyjtVarHolder.ht_type)
+        || (eager_tensor_type && tp == reinterpret_cast<PyTypeObject*>(eager_tensor_type))
+        || (eager_param_type && tp == reinterpret_cast<PyTypeObject*>(eager_param_type));
+    if (!canonical) return false;
+    return GET_INITED_FLAG(VarHolder, 1, obj) != 0;
 }
 } // namespace compat_fast_detail
+#ifdef IS_ACL
 bool acl_eager_autocast_clear() {
     return eager_16f_autocast_clear();
 }
@@ -8240,6 +8219,7 @@ bool acl_dispatch_owners_unchanged() {
     static PyObject* k_td = PyUnicode_InternFromString("try_dispatch");
     static PyObject* k_td_owner = PyUnicode_InternFromString("_NATIVE_TRY_DISPATCH_OWNER");
     static PyObject* k_native_sel = PyUnicode_InternFromString("_NATIVE_SELECT");
+    static PyObject* k_native_sel_fn = PyUnicode_InternFromString("_NATIVE_SELECT_FN");
     static PyObject* k_bo = PyUnicode_InternFromString("_backend_of");
     PyObject* sel = PyDict_GetItem(md, k_select);
     PyObject* sel_own = PyDict_GetItem(md, k_select_owner);
@@ -8248,10 +8228,13 @@ bool acl_dispatch_owners_unchanged() {
     PyObject* td = PyDict_GetItem(md, k_td);
     PyObject* td_own = PyDict_GetItem(md, k_td_owner);
     PyObject* nsel = PyDict_GetItem(md, k_native_sel);
+    PyObject* nsel_fn = PyDict_GetItem(md, k_native_sel_fn);
     if (!sel || !sel_own || sel != sel_own
             || !dc || !dc_own || dc != dc_own
             || !td || !td_own || td != td_own
             || nsel == Py_False)
+        return false;
+    if (nsel && nsel != Py_None && (!nsel_fn || nsel_fn == Py_None || nsel != nsel_fn))
         return false;
     PyObject* orig_bo = PyDict_GetItem(md, k_bo);
     PyObject** dc_dict_ptr = _PyObject_GetDictPtr(dc);
@@ -8262,15 +8245,6 @@ bool acl_dispatch_owners_unchanged() {
     return true;
 }
 #else
-namespace compat_fast_detail {
-bool is_exact_canonical_frontend_var(PyObject* obj) {
-    if (!obj || !GET_INITED_FLAG(VarHolder, 1, obj)) return false;
-    PyTypeObject* tp = Py_TYPE(obj);
-    return (eager_tensor_type && tp == reinterpret_cast<PyTypeObject*>(eager_tensor_type))
-        || (eager_param_type && tp == reinterpret_cast<PyTypeObject*>(eager_param_type))
-        || tp == &PyjtVarHolder.ht_type;
-}
-} // namespace compat_fast_detail
 bool acl_eager_autocast_clear() {
     return true;
 }

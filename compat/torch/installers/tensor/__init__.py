@@ -1697,6 +1697,41 @@ def _cat_grad_result(value, tensors):
     return value
 
 
+def _canonical_concat_unoverridden(tensors):
+    from jittor._runtime import dispatch as _d
+    if (_d.dispatch_context is not _d._NATIVE_DISPATCH_CONTEXT
+            or _d.select_kernel is not _d._NATIVE_SELECT_OWNER
+            or _d.try_dispatch is not _d._NATIVE_TRY_DISPATCH_OWNER
+            or _d._NATIVE_SELECT is False
+            or (_d._NATIVE_SELECT is not None and _d._NATIVE_SELECT is not _d._NATIVE_SELECT_FN)):
+        return False
+    backend = _d.dispatch_context(tensors).backend
+    cands = _d._kernels.get(("tensor.concat", backend), ())
+    if backend in ("cuda", "cpu"):
+        return not cands
+    if backend == "acl":
+        if len(cands) != 1:
+            return False
+        c = cands[0]
+        fn = c.implementation
+        return (
+            getattr(fn, "__module__", None) == "jittor.backends.acl.kernels.tensor"
+            and getattr(fn, "__name__", None) == "concat"
+            and c.supports is None
+            and c.dtypes is None
+            and c.runtime_modes is None
+            and not _d._kernels.get(("tensor.cat_exclusive_cumprod", "acl"), ())
+        )
+    if backend == "rocm":
+        if not cands:
+            return True
+        if len(cands) != 1:
+            return False
+        fn = cands[0].implementation
+        return getattr(fn, "__module__", "").startswith("jittor.backends.rocm.")
+    return False
+
+
 def _maybe_tag_rotate_half(result, tensors, dim):
     if (
         (dim == -1 or dim == 3)
@@ -1706,6 +1741,7 @@ def _maybe_tag_rotate_half(result, tensors, dim):
         and result.ndim == 4
         and isinstance(tensors, (list, tuple))
         and len(tensors) == 2
+        and _canonical_concat_unoverridden(tensors)
     ):
         from jittor.ops.concatenation import _detect_rotate_half_source
         src = _detect_rotate_half_source(tensors, 3)

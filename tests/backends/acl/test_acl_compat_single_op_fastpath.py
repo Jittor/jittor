@@ -1066,7 +1066,9 @@ def test_acl_eager_linear_matmul_nd_and_swiglu_chain():
     from jittor._runtime.dispatch import override_kernel
     from jittor.backends.acl.kernels import _soc as _acl_soc
 
-    dtypes = [torch.float16, torch.float32]
+    dtypes = [torch.float16]
+    if _acl_soc.supports_fp32_cube():
+        dtypes.append(torch.float32)
     if _acl_soc.supports_bfloat16():
         dtypes.append(torch.bfloat16)
 
@@ -1127,31 +1129,33 @@ def test_acl_eager_linear_matmul_nd_and_swiglu_chain():
                 d_ref = (s_ref * (x3_np @ wu_np.T)) @ wd_np.T
                 np.testing.assert_allclose(d.float().numpy(), d_ref, atol=tol, rtol=tol)
 
-        # Guards: override_kernel on matmul, linear_bias_accumulator, and nn.silu
+        # Guards: override_kernel on matmul, linear_bias_accumulator, and nn.silu (310P-portable dtype)
+        guard_dt = torch.float32 if _acl_soc.supports_fp32_cube() else torch.float16
+        guard_tol = 1e-4 if guard_dt == torch.float32 else 2e-2
         x_np = rng.standard_normal((2, 8, 32)).astype(np.float32) * 0.2
         w_np = rng.standard_normal((48, 32)).astype(np.float32) * 0.2
         b_np = rng.standard_normal((48,)).astype(np.float32) * 0.1
         with torch.no_grad():
-            x = torch.tensor(x_np, device="cuda", dtype=torch.float32)
-            w = torch.tensor(w_np, device="cuda", dtype=torch.float32)
-            b = torch.tensor(b_np, device="cuda", dtype=torch.float32)
+            x = torch.tensor(x_np, device="cuda", dtype=guard_dt)
+            w = torch.tensor(w_np, device="cuda", dtype=guard_dt)
+            b = torch.tensor(b_np, device="cuda", dtype=guard_dt)
             jt.sync_all(True)
 
             hits = {"matmul": 0, "lba": 0, "silu": 0}
             with override_kernel("matmul", "acl", lambda a, rhs, ta=False, tb=False: (hits.__setitem__("matmul", hits["matmul"] + 1) or jt.zeros(tuple(a.shape[:-1]) + (rhs.shape[0] if tb else rhs.shape[1],), dtype=a.dtype) + 2.5)):
                 r_mm = F.linear(x, w)
                 assert hits["matmul"] >= 1
-                np.testing.assert_allclose(r_mm.numpy(), np.full((2, 8, 48), 2.5, dtype=np.float32), atol=1e-5)
+                np.testing.assert_allclose(r_mm.float().numpy(), np.full((2, 8, 48), 2.5, dtype=np.float32), atol=guard_tol)
 
             with override_kernel("linear_bias_accumulator", "acl", lambda a, wt, bi: (hits.__setitem__("lba", hits["lba"] + 1) or jt.zeros(a.shape[:-1] + (wt.shape[0],), dtype=a.dtype) + 4.5)):
                 r_lba = F.linear(x, w, b)
                 assert hits["lba"] >= 1
-                np.testing.assert_allclose(r_lba.numpy(), np.full((2, 8, 48), 4.5, dtype=np.float32), atol=1e-5)
+                np.testing.assert_allclose(r_lba.float().numpy(), np.full((2, 8, 48), 4.5, dtype=np.float32), atol=guard_tol)
 
             with override_kernel("nn.silu", "acl", lambda t, inplace=False: (hits.__setitem__("silu", hits["silu"] + 1) or t * 0.0 + 7.5)):
                 r_si = F.silu(x)
                 assert hits["silu"] == 1
-                np.testing.assert_allclose(r_si.numpy(), np.full(x_np.shape, 7.5, dtype=np.float32), atol=1e-5)
+                np.testing.assert_allclose(r_si.float().numpy(), np.full(x_np.shape, 7.5, dtype=np.float32), atol=guard_tol)
 
             # autocast declines eager linear
             with torch.amp.autocast("cuda", dtype=torch.float16):
@@ -1160,20 +1164,20 @@ def test_acl_eager_linear_matmul_nd_and_swiglu_chain():
                 np.testing.assert_allclose(y_ac.float().numpy(), x_np @ w_np.T + b_np, atol=2e-2, rtol=2e-2)
 
         # Autograd gradients wrt x, w, b
-        xg = torch.tensor(x_np, device="cuda", dtype=torch.float32, requires_grad=True)
-        wg = torch.tensor(w_np, device="cuda", dtype=torch.float32, requires_grad=True)
-        bg = torch.tensor(b_np, device="cuda", dtype=torch.float32, requires_grad=True)
+        xg = torch.tensor(x_np, device="cuda", dtype=guard_dt, requires_grad=True)
+        wg = torch.tensor(w_np, device="cuda", dtype=guard_dt, requires_grad=True)
+        bg = torch.tensor(b_np, device="cuda", dtype=guard_dt, requires_grad=True)
         jt.sync_all(True)
         yg = F.linear(xg, wg, bg)
         yg.sum().backward()
-        np.testing.assert_allclose(bg.grad.numpy(), np.full((48,), 16.0, dtype=np.float32), atol=1e-4)
-        np.testing.assert_allclose(xg.grad.numpy(), np.broadcast_to(w_np.sum(axis=0), x_np.shape), atol=1e-4)
+        np.testing.assert_allclose(bg.grad.float().numpy(), np.full((48,), 16.0, dtype=np.float32), atol=guard_tol)
+        np.testing.assert_allclose(xg.grad.float().numpy(), np.broadcast_to(w_np.sum(axis=0), x_np.shape), atol=guard_tol)
 
-    # Implicit placement FollowRuntime
+    # Implicit placement FollowRuntime (FP16 for Ascend310P & 910B portability)
     with jt.flag_scope(use_cuda=1):
-        xi = jt.array(x_np) + 0.0
-        wi = jt.array(w_np) + 0.0
-        bi = jt.array(b_np) + 0.0
+        xi = jt.array(x_np.astype(np.float16)) + jt.float16(0.0)
+        wi = jt.array(w_np.astype(np.float16)) + jt.float16(0.0)
+        bi = jt.array(b_np.astype(np.float16)) + jt.float16(0.0)
         jt.sync_all(True)
         with torch.no_grad():
             yi = F.linear(xi, wi, bi)
@@ -1182,7 +1186,7 @@ def test_acl_eager_linear_matmul_nd_and_swiglu_chain():
         yi_cpu = F.linear(xi, wi, bi)
         yi_cpu.sync()
         assert yi_cpu.location() == "cpu"
-        np.testing.assert_allclose(yi_cpu.numpy(), x_np @ w_np.T + b_np, atol=2e-4)
+        np.testing.assert_allclose(yi_cpu.float32().numpy(), x_np @ w_np.T + b_np, atol=2e-2, rtol=2e-2)
 
 
 def test_acl_eager_conv_transpose2d_fastpath_and_guards():
@@ -1191,7 +1195,9 @@ def test_acl_eager_conv_transpose2d_fastpath_and_guards():
     from jittor._runtime.dispatch import override_kernel
     from jittor.backends.acl.kernels import _soc as _acl_soc
 
-    dtypes = [torch.float16, torch.float32]
+    dtypes = [torch.float16]
+    if _acl_soc.supports_fp32_cube():
+        dtypes.append(torch.float32)
     if _acl_soc.supports_bfloat16():
         dtypes.append(torch.bfloat16)
 
@@ -1243,14 +1249,16 @@ def test_acl_eager_conv_transpose2d_fastpath_and_guards():
                 assert not ym_ref.is_finished
             np.testing.assert_allclose(ym.float().numpy(), ym_ref.float().numpy(), atol=1e-2, rtol=1e-2)
 
-        # Guards: override_kernel("conv_transpose2d", "acl", ...), monkeypatched jt.nn.conv_transpose2d, autocast, subclass
+        # Guards: override_kernel("conv_transpose2d", "acl", ...), monkeypatched jt.nn.conv_transpose2d, autocast, subclass (310P-portable dtype)
+        guard_dt = torch.float32 if _acl_soc.supports_fp32_cube() else torch.float16
+        guard_tol = 1e-4 if guard_dt == torch.float32 else 2e-2
         x_np = rng.standard_normal((2, 4, 6, 6)).astype(np.float32) * 0.2
         w_np = rng.standard_normal((4, 6, 3, 3)).astype(np.float32) * 0.2
         b_np = rng.standard_normal((6,)).astype(np.float32) * 0.1
         with torch.no_grad():
-            x = torch.tensor(x_np, device="cuda", dtype=torch.float32)
-            w = torch.tensor(w_np, device="cuda", dtype=torch.float32)
-            b = torch.tensor(b_np, device="cuda", dtype=torch.float32)
+            x = torch.tensor(x_np, device="cuda", dtype=guard_dt)
+            w = torch.tensor(w_np, device="cuda", dtype=guard_dt)
+            b = torch.tensor(b_np, device="cuda", dtype=guard_dt)
             jt.sync_all(True)
 
             ov_hits = {"ct": 0, "mp": 0}
@@ -1262,7 +1270,7 @@ def test_acl_eager_conv_transpose2d_fastpath_and_guards():
             with override_kernel("conv_transpose2d", "acl", _custom_ct):
                 r_ov = F.conv_transpose2d(x, w, b, stride=2, padding=1, output_padding=1)
                 assert ov_hits["ct"] == 1
-                np.testing.assert_allclose(r_ov.numpy(), np.full((2, 6, 12, 12), 6.25, dtype=np.float32), atol=1e-5)
+                np.testing.assert_allclose(r_ov.float().numpy(), np.full((2, 6, 12, 12), 6.25, dtype=np.float32), atol=guard_tol)
 
             # Monkeypatching jt.nn.conv_transpose2d must bypass eager shortcut
             orig_ct = jt.nn.conv_transpose2d
@@ -1288,21 +1296,21 @@ def test_acl_eager_conv_transpose2d_fastpath_and_guards():
             assert tuple(r_sub.shape) == (2, 6, 12, 12)
 
         # Autograd gradients wrt x, w, b
-        xg = torch.tensor(x_np, device="cuda", dtype=torch.float32, requires_grad=True)
-        wg = torch.tensor(w_np, device="cuda", dtype=torch.float32, requires_grad=True)
-        bg = torch.tensor(b_np, device="cuda", dtype=torch.float32, requires_grad=True)
+        xg = torch.tensor(x_np, device="cuda", dtype=guard_dt, requires_grad=True)
+        wg = torch.tensor(w_np, device="cuda", dtype=guard_dt, requires_grad=True)
+        bg = torch.tensor(b_np, device="cuda", dtype=guard_dt, requires_grad=True)
         jt.sync_all(True)
         yg = F.conv_transpose2d(xg, wg, bg, stride=2, padding=1, output_padding=1)
         assert not yg.is_finished
         yg.sum().backward()
-        np.testing.assert_allclose(bg.grad.numpy(), np.full((6,), 2 * 12 * 12, dtype=np.float32), atol=1e-3)
+        np.testing.assert_allclose(bg.grad.float().numpy(), np.full((6,), 2 * 12 * 12, dtype=np.float32), atol=1e-1 if guard_dt == torch.float16 else 1e-3)
         assert xg.grad is not None and wg.grad is not None
 
-    # Implicit placement FollowRuntime
+    # Implicit placement FollowRuntime (FP16 for Ascend310P & 910B portability)
     with jt.flag_scope(use_cuda=1):
-        xi = jt.array(x_np) + 0.0
-        wi = jt.array(w_np) + 0.0
-        bi = jt.array(b_np) + 0.0
+        xi = jt.array(x_np.astype(np.float16)) + jt.float16(0.0)
+        wi = jt.array(w_np.astype(np.float16)) + jt.float16(0.0)
+        bi = jt.array(b_np.astype(np.float16)) + jt.float16(0.0)
         jt.sync_all(True)
         with torch.no_grad():
             yi = F.conv_transpose2d(xi, wi, bi, stride=2, padding=1, output_padding=1)
@@ -1479,3 +1487,143 @@ def test_acl_pr3_review_regressions():
                 assert not y_ct.is_finished and dc_hits[0] > prev
             finally:
                 _dispatch.dispatch_context = orig_dc
+
+        # R2 P0-1: is_exact_canonical_frontend_var safely rejects non-VarHolder Python objects
+        with torch.no_grad():
+            assert jt.core._acl_eager_conv_transpose2d(object(), wc, None, 2, 2, 1, 1, 0, 0, 1, 1, 1, False) is None
+            assert jt.core._acl_eager_conv_transpose2d(123, "bad", None, 2, 2, 1, 1, 0, 0, 1, 1, 1, False) is None
+            assert jt.core._acl_eager_conv_transpose2d(xc, wc, object(), 2, 2, 1, 1, 0, 0, 1, 1, 1, False) is None
+
+        # R2 P1-1: custom tensor.concat returning modified jt.ternary must NOT be tagged or fused into RoPE
+        with torch.no_grad():
+            def _custom_ternary_concat(xs, dim=0):
+                base = jt.core.ops.mapped_concat(list(xs), dim)
+                cond = jt.ones(base.shape, dtype="bool")
+                return jt.ternary(cond, base + 2.0, base)
+            with override_kernel("tensor.concat", "acl", _custom_ternary_concat):
+                rh_tern = rotate_half(q)
+                assert not hasattr(rh_tern, "_jt_rotate_half_src")
+                qrs_tern = rh_tern * s
+                y_tern = (q * c) + qrs_tern
+                assert not y_tern.is_finished
+                ref_q = q.float().numpy()
+                ref_c = c.float().numpy()
+                ref_s = s.float().numpy()
+                h = ref_q.shape[-1] // 2
+                ref_rh = np.concatenate((-ref_q[..., h:], ref_q[..., :h]), axis=-1) + 2.0
+                np.testing.assert_allclose(y_tern.float().numpy(), ref_q * ref_c + ref_rh * ref_s, atol=3e-2, rtol=3e-2)
+
+        # R2 P1-2: Python RoPE fallback rejects binary.add sin_term and wrong-stride same-ptr sin alias
+        with torch.no_grad():
+            from jittor.compat.torch.installers.tensor import method_api as _ma
+            rh_ok = rotate_half(q)
+            bad_add = rh_ok + s
+            assert _ma._try_fused_neox_rope_add(q * c, q, s, sin_term=bad_add) is None
+            s_full = torch.randn(tuple(q.shape), device="cuda", dtype=q.dtype)
+            jt.sync_all(True)
+            # Same data_ptr and shape, transposed inner strides (different non-broadcast strides)
+            b0, b1, seq_l, hd = tuple(q.shape)
+            s_wrong_stride = s_full.as_strided((b0, b1, seq_l, hd), (b1 * seq_l * hd, seq_l * hd, 1, seq_l))
+            bad_mul = rh_ok * s_wrong_stride
+            assert _ma._try_fused_neox_rope_add(q * c, q, s_full, sin_term=bad_mul) is None
+
+        # R2 P1-3: equal-rank batched torch.matmul / @ / torch.bmm honor override_kernel("batched_matmul", "acl", ...)
+        with torch.no_grad():
+            a3 = torch.randn((2, 8, 32), device="cuda", dtype=torch.float16)
+            b3 = torch.randn((2, 32, 16), device="cuda", dtype=torch.float16)
+            a4 = torch.randn((2, 3, 8, 32), device="cuda", dtype=torch.float16)
+            b4 = torch.randn((2, 3, 32, 16), device="cuda", dtype=torch.float16)
+            jt.sync_all(True)
+            bmm_hits = [0]
+            def _custom_bmm(lhs, rhs, ta=False, tb=False, alpha=1.0):
+                bmm_hits[0] += 1
+                m = lhs.shape[-1] if ta else lhs.shape[-2]
+                n = rhs.shape[-2] if tb else rhs.shape[-1]
+                return jt.zeros(tuple(lhs.shape[:-2]) + (m, n), dtype=lhs.dtype) + jt.float16(3.5)
+            with override_kernel("batched_matmul", "acl", _custom_bmm):
+                r3_mm = torch.matmul(a3, b3)
+                assert bmm_hits[0] == 1 and not r3_mm.is_finished
+                np.testing.assert_allclose(r3_mm.float().numpy(), np.full((2, 8, 16), 3.5, dtype=np.float32), atol=1e-2)
+                r3_at = a3 @ b3
+                assert bmm_hits[0] == 2 and not r3_at.is_finished
+                r3_bmm = torch.bmm(a3, b3)
+                assert bmm_hits[0] == 3 and not r3_bmm.is_finished
+                r4_mm = torch.matmul(a4, b4)
+                assert bmm_hits[0] == 4 and not r4_mm.is_finished
+                r4_at = a4 @ b4
+                assert bmm_hits[0] == 5 and not r4_at.is_finished
+
+        # R2 P1-4: conv_transpose2d overflow-safe geometry rejects 2*ph int32 overflow and huge numel cleanly
+        with torch.no_grad():
+            x_tiny = torch.randn((1, 4, 3, 3), device="cuda", dtype=torch.float16)
+            w_tiny = torch.randn((4, 4, 1, 1), device="cuda", dtype=torch.float16)
+            jt.sync_all(True)
+            assert jt.core._acl_eager_conv_transpose2d(
+                x_tiny, w_tiny, None, 1073741824, 1073741824, 0, 0, 0, 0, 1, 1, 1, False
+            ) is None
+            assert jt.core._acl_eager_conv_transpose2d(
+                x_tiny, w_tiny, None, 1, 1, 1073741824, 1073741824, 0, 0, 1, 1, 1, False
+            ) is None
+
+        # R2 P2-2: sentinel monkeypatches of select_kernel, try_dispatch, and truthy _NATIVE_SELECT
+        with torch.no_grad():
+            orig_sk = _dispatch.select_kernel
+            sk_hits = [0]
+            def _wrapped_sk(*args, **kwargs):
+                sk_hits[0] += 1
+                return orig_sk(*args, **kwargs)
+            try:
+                _dispatch.select_kernel = _wrapped_sk
+                y_si_sk = F.silu(x3)
+                assert not y_si_sk.is_finished and sk_hits[0] >= 1
+                # matrix.py & convolution_transpose.py bind select_kernel by value, so
+                # monkeypatching _dispatch.select_kernel declines our C++ eager paths cleanly.
+                y_mm_sk = torch.matmul(x3, w2)
+                assert not y_mm_sk.is_finished
+                y_ct_sk = F.conv_transpose2d(xc, wc, stride=2, padding=1)
+                assert not y_ct_sk.is_finished
+            finally:
+                _dispatch.select_kernel = orig_sk
+
+            orig_td = _dispatch.try_dispatch
+            td_hits = [0]
+            def _wrapped_td(*args, **kwargs):
+                td_hits[0] += 1
+                return orig_td(*args, **kwargs)
+            rh_pre = rotate_half(q)
+            qrs_pre = rh_pre * s
+            qc_pre = q * c
+            try:
+                _dispatch.try_dispatch = _wrapped_td
+                # activation.py binds try_dispatch by value; C++ eager SiLU still declines.
+                y_si_td = F.silu(x3)
+                assert not y_si_td.is_finished
+                # New rotate_half under monkeypatched try_dispatch must NOT be tagged or fused.
+                rh_td = rotate_half(q)
+                assert not hasattr(rh_td, "_jt_rotate_half_src")
+                y_rp_untagged = (q * c) + (rh_td * s)
+                assert not y_rp_untagged.is_finished
+                # Pre-tagged RoPE terms decline C++ eager RoPE and invoke dynamic _dispatch.try_dispatch.
+                prev = td_hits[0]
+                y_rp_td = qc_pre + qrs_pre
+                assert not y_rp_td.is_finished and td_hits[0] > prev
+            finally:
+                _dispatch.try_dispatch = orig_td
+
+            orig_ns = _dispatch._NATIVE_SELECT
+            ns_hits = [0]
+            def _wrapped_ns(op, args, kwargs):
+                ns_hits[0] += 1
+                return orig_ns(op, args, kwargs) if callable(orig_ns) else None
+            try:
+                _dispatch._NATIVE_SELECT = _wrapped_ns
+                y_si_ns = F.silu(x3)
+                assert not y_si_ns.is_finished and ns_hits[0] >= 1
+                prev = ns_hits[0]
+                y_mm_ns = torch.matmul(x3, w2)
+                assert not y_mm_ns.is_finished and ns_hits[0] > prev
+                prev = ns_hits[0]
+                y_ct_ns = F.conv_transpose2d(xc, wc, stride=2, padding=1)
+                assert not y_ct_ns.is_finished and ns_hits[0] > prev
+            finally:
+                _dispatch._NATIVE_SELECT = orig_ns

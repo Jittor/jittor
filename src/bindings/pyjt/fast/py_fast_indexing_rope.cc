@@ -1163,11 +1163,6 @@ VarPtr matching_rotate_half_source_owned(Var* negative, Var* positive, int64 dim
 }
 } // namespace compat_fast_detail
 
-Var* matching_rotate_half_source(Var* negative, Var* positive, int64 dim) {
-    VarPtr owned = matching_rotate_half_source_owned(negative, positive, dim);
-    return owned.ptr;
-}
-
 PyObject* rotate_half_source(PyObject* negative, PyObject* positive, int64 dim) {
     if (PyObject_TypeCheck(negative, &PyjtVarHolder.ht_type)
             && PyObject_TypeCheck(positive, &PyjtVarHolder.ht_type)) {

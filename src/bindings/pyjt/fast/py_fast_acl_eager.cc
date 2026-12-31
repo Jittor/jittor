@@ -210,8 +210,6 @@ PyObject* acl_eager_matmul_fast(PyObject* a_obj, PyObject* b_obj,
         return nullptr;
     if (!acl_eager_var_placement_ok(a) || !acl_eager_var_placement_ok(b))
         return nullptr;
-    if (!acl_eager_autocast_clear() || !acl_eager_matmul_sole_ok(is_bmm))
-        return nullptr;
     const NanoString dt = a->dtype();
     if ((dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16) || b->dtype() != dt)
         return nullptr;
@@ -220,6 +218,9 @@ PyObject* acl_eager_matmul_fast(PyObject* a_obj, PyObject* b_obj,
     const bool nd_x_2d = (!is_bmm && rank >= 3 && b_rank == 2 && !ta);
     if (!nd_x_2d && b_rank != rank) return nullptr;
     if (is_bmm ? (rank != 3) : (rank < 2)) return nullptr;
+    const bool use_batched_provider = (rank >= 3 && !nd_x_2d);
+    if (!acl_eager_autocast_clear() || !acl_eager_matmul_sole_ok(use_batched_provider))
+        return nullptr;
 
     NanoVector out_shape;
     for (size_t i = 0; i + 2 < rank; ++i) {

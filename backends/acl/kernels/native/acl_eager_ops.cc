@@ -1414,20 +1414,14 @@ bool acl_eager_conv_transpose2d(
     if (x->shape.size() != 4 || w->shape.size() != 4 || out->shape.size() != 4) return false;
     if (!x->is_contiguous() || !w->is_contiguous() || !out->is_contiguous()) return false;
     if (bias && (bias->shape.size() != 1 || !bias->is_contiguous())) return false;
-    if (groups <= 0 || sh <= 0 || sw <= 0 || dh <= 0 || dw <= 0
-            || ph < 0 || pw < 0 || oph < 0 || opw < 0)
-        return false;
-    if (oph >= std::max(sh, dh) || opw >= std::max(sw, dw)) return false;
-
     const int64_t N = x->shape[0], C = x->shape[1], H = x->shape[2], W = x->shape[3];
     const int64_t wi = w->shape[0], wo = w->shape[1], kh = w->shape[2], kw = w->shape[3];
-    if (N <= 0 || C <= 0 || H <= 0 || W <= 0 || wi <= 0 || wo <= 0 || kh <= 0 || kw <= 0)
+    int64_t oc = 0, oh = 0, ow = 0;
+    if (!acl_conv_transpose2d_checked_geometry(
+            N, C, H, W, wi, wo, kh, kw,
+            sh, sw, ph, pw, oph, opw, dh, dw,
+            groups, x->dsize(), oc, oh, ow))
         return false;
-    if (C != wi || (C % groups) != 0) return false;
-    const int64_t oc = wo * groups;
-    const int64_t oh = (H - 1) * sh - 2 * ph + dh * (kh - 1) + oph + 1;
-    const int64_t ow = (W - 1) * sw - 2 * pw + dw * (kw - 1) + opw + 1;
-    if (oh <= 0 || ow <= 0) return false;
     if (out->shape[0] != N || out->shape[1] != oc || out->shape[2] != oh || out->shape[3] != ow)
         return false;
     if (bias && bias->shape[0] != oc) return false;

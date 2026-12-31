@@ -173,7 +173,6 @@ inline bool can_read_original_storage(Var* value) {
         && !version->externally_visible.load(std::memory_order_relaxed));
 }
 
-Var* matching_rotate_half_source(Var* negative, Var* positive, int64 dim);
 VarPtr matching_rotate_half_source_owned(Var* negative, Var* positive, int64 dim);
 bool is_exact_canonical_frontend_var(PyObject* obj);
 
