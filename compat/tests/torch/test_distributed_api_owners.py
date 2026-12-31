@@ -184,7 +184,8 @@ def test_collective_group_identity_reduction_and_work(distributed_state):
     work = owner._all_reduce(tensor, owner._ReduceOp.MAX, group, async_op=True)
     assert group.reductions == [(tensor, "max")]
     assert isinstance(work, owner._JittorWork)
-    assert work.wait() is tensor
+    assert work.wait() is True
+    assert work.result()[0] is tensor
     np.testing.assert_array_equal(tensor.values, [101, 102])
     absent = Group((0, 1), rank=3)
     groups[absent] = ("nccl",)
@@ -209,7 +210,9 @@ def test_gather_and_broadcast_argument_routes(distributed_state, monkeypatch):
     owner._all_gather_into_tensor(combined, source, group)
     np.testing.assert_array_equal(combined.values, np.arange(8).reshape(4, 2))
     assert calls == [(source, group), (source, group)]
-    owner._broadcast(source, src=3, group=group, group_src=1)
+    with pytest.raises(ValueError, match="both"):
+        owner._broadcast(source, src=3, group=group, group_src=1)
+    owner._broadcast(source, group=group, group_src=1)
     assert source.roots == [1]
     with pytest.raises(ValueError, match="shorter"):
         owner._all_gather([], source, group)

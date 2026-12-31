@@ -319,21 +319,92 @@ def get_backend(group=None):
 
 
 class Work:
-    """Synchronous completion handle; asynchronous launch is not implemented.
+    """Completion handle shared by native and Torch collectives.
 
-    ``async_op=True`` currently wraps an already completed value. Its ``wait``
-    arguments are accepted for API compatibility, but timeout and cancellation
-    are not supported.
+    Native synchronous calls retain their value and remain pickleable.
+    An asynchronous caller can supply a transport future or an already
+    launched device operation, independently of the value returned by wait.
     """
 
-    def __init__(self, value=None):
+    def __init__(self, value=None, *, result=None, pending=None, native=None,
+                 source=None, future=None):
         self._value = value
+        self._result = result
+        self._source = source
+        self._native = native
+        self._pending = pending
+        self._future = future
+        if future is not None:
+            if pending is not None:
+                pending.add_done_callback(self._complete)
+            elif native is None or native.is_completed():
+                future.set_result(result)
 
-    def wait(self, *args, **kwargs):
+    def _complete(self, pending):
+        if pending.cancelled():
+            self._future.set_exception(RuntimeError("Work was cancelled"))
+        elif pending.exception() is not None:
+            self._future.set_exception(pending.exception())
+        else:
+            self._future.set_result(self._result)
+
+    def wait(self, timeout=None):
+        if self._pending is not None:
+            seconds = timeout.total_seconds() if timeout is not None else None
+            self._pending.result(timeout=seconds or None)
+        elif self._native is not None and not self._native.is_completed():
+            self._native.wait()
+            self._future.set_result(self._result)
         return self._value
 
     def is_completed(self):
-        return True
+        if self._native is not None:
+            return self._native.is_completed()
+        return self._pending is None or self._pending.done()
+
+    def is_success(self):
+        return self.is_completed() and self.exception() is None
+
+    def exception(self):
+        if self._pending is not None and self._pending.done():
+            if self._pending.cancelled():
+                return RuntimeError("Work was cancelled")
+            return self._pending.exception()
+        return None
+
+    def result(self):
+        self.wait()
+        return list(self._result) if self._result is not None else self._value
+
+    def get_future(self):
+        if self._future is None:
+            raise NotImplementedError("This work has no future")
+        if self._native is not None:
+            self.wait()
+        return self._future
+
+    def synchronize(self):
+        self.wait()
+
+    def source_rank(self):
+        self.wait()
+        if self._pending is not None and self._source is None:
+            self._source = self._pending.result()
+        if self._source is None:
+            raise RuntimeError("sourceRank() requires a receive operation")
+        return self._source
+
+    _source_rank = source_rank
+
+    def block_current_stream(self):
+        raise NotImplementedError("Work does not expose a CUDA stream event")
+
+    def boxed(self):
+        raise NotImplementedError("TorchScript Work boxing is unavailable")
+
+    @staticmethod
+    def unbox(boxed):
+        raise NotImplementedError("TorchScript Work unboxing is unavailable")
 
 
 class P2PWork(Work):
@@ -461,7 +532,8 @@ class ProcessGroup:
         operation = str(op).lower()
         if operation == "avg":
             operation = "mean"
-        if operation not in ("sum", "mean", "max", "min", "product", "prod"):
+        bitwise = operation in ("band", "bor", "bxor")
+        if not bitwise and operation not in ("sum", "mean", "max", "min", "product", "prod"):
             raise ValueError("unsupported all_reduce operation {!r}".format(op))
         if operation == "prod":
             operation = "product"
@@ -485,6 +557,8 @@ class ProcessGroup:
                 reduced = gloo_all_reduce(tensor.cast("int32"), self._gloo_comm, "sum")
                 return (reduced // self.size()).cast("uint8")
             return gloo_all_reduce(tensor, self._gloo_comm, operation)
+        if bitwise:
+            raise NotImplementedError("bitwise all_reduce requires Gloo")
         if backend == "nccl":
             ops = getattr(jt.compile_extern, "nccl_ops", None)
             if ops is None:
@@ -657,14 +731,19 @@ class ProcessGroup:
             "{} process-group all_gather is unavailable".format(
                 backend or "active backend"))
 
-    def reduce_scatter(self, tensor):
-        """Sum and scatter equal leading-axis chunks across this group."""
+    def reduce_scatter(self, tensor, op="sum"):
+        """Reduce and scatter equal leading-axis chunks across this group."""
         if self.rank() < 0 or self.size() <= 1:
             return tensor
         shape = tuple(int(dim) for dim in tensor.shape)
         if not shape or shape[0] % self.size():
             raise ValueError(
                 "reduce_scatter expects dim0 divisible by process-group size")
+        if op != "sum":
+            reduced = self.all_reduce(tensor, op)
+            chunk = shape[0] // self.size()
+            start = self.rank() * chunk
+            return reduced[start:start + chunk]
         backend = self._collective_backend()
         handle = self._collective_handle()
         if backend == "gloo":

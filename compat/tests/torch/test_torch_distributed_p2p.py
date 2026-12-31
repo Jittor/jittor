@@ -35,7 +35,7 @@ def test_blocking_send_recv_matches_the_upstream_example():
         value = torch.tensor(_payload(0)).to(_device())
         assert dist.send(tensor=value, dst=1) is None
     else:
-        assert dist.recv(tensor=tensor, src=0) is None
+        assert dist.recv(tensor=tensor, src=0) == 0
         np.testing.assert_array_equal(tensor.cpu().numpy(), _payload(0))
     dist.barrier()
 
@@ -43,7 +43,7 @@ def test_blocking_send_recv_matches_the_upstream_example():
         value = torch.tensor(_payload(1)).to(_device())
         assert dist.send(tensor=value, dst=0) is None
     else:
-        assert dist.recv(tensor=tensor, src=1) is None
+        assert dist.recv(tensor=tensor, src=1) == 1
         np.testing.assert_array_equal(tensor.cpu().numpy(), _payload(1))
     dist.barrier()
 

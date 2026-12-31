@@ -5,10 +5,14 @@ persistent full-mesh TCP sockets for collectives and point-to-point transfers.
 No ``mpicc`` or OpenMPI installation is required.
 """
 
+from concurrent.futures import Future, ThreadPoolExecutor
 import os
+import selectors
 import socket
 import struct
 import threading
+import time
+from typing import NamedTuple, Optional
 
 import numpy as np
 
@@ -18,7 +22,7 @@ from . import process_group as _process_group
 
 _HEADER_STRUCT = struct.Struct("!QQ")
 _RANK_STRUCT = struct.Struct("!I")
-_COLLECTIVE_TAG = 0x4A54474C  # "JTGL"
+_COLLECTIVE_TAG = 1 << 63  # Outside the user tag range.
 
 
 def _resolve_advertise_host():
@@ -99,6 +103,9 @@ def _reduce_numpy(acc, other, operation):
             return np.logical_or(acc, other)
         np.add(acc, other, out=acc)
         return acc
+    if operation in ("band", "bor", "bxor"):
+        op = {"band": np.bitwise_and, "bor": np.bitwise_or, "bxor": np.bitwise_xor}
+        return op[operation](acc, other, out=acc)
     if operation == "max":
         np.maximum(acc, other, out=acc)
         return acc
@@ -134,6 +141,120 @@ def _host_numpy_to_var(arr, dtype_str, was_cuda):
     return out
 
 
+class _Receive(NamedTuple):
+    sock: Optional[socket.socket]  # None matches any peer.
+    tag: int
+    size: int
+    dst: Optional[np.ndarray]
+    future: Future
+    deadline: float
+
+    def matches(self, key, tag):
+        return self.tag == tag and (self.sock is None or self.sock is key.fileobj)
+
+    def finish(self, peer, raw):
+        if len(raw) != self.size:
+            self.future.set_exception(RuntimeError(
+                f"Gloo frame size mismatch: expected {self.size} bytes, got {len(raw)} bytes"))
+        elif self.dst is None:
+            self.future.set_result(raw)
+        else:
+            try:
+                data = np.frombuffer(raw, dtype=self.dst.dtype).reshape(self.dst.shape)
+                np.copyto(self.dst, data)
+            except (TypeError, ValueError) as error:
+                self.future.set_exception(error)
+            else:
+                self.future.set_result(peer)
+
+
+class _FrameReceiver:
+    """One reader per mesh matches frames to posted receives in FIFO order.
+
+    Collectives share the sockets with tagged traffic. Route both through
+    this reader so neither steals the other's header. Only poll while there
+    is outstanding work.
+    """
+
+    def __init__(self, peers, timeout):
+        self._selector = selectors.DefaultSelector()
+        for rank, sock in peers.items():
+            self._selector.register(sock, selectors.EVENT_READ, rank)
+        self._timeout = timeout
+        self._disconnected = {}
+        self._pending = []
+        self._buffered = []
+        self._lock = threading.Lock()
+        self._executor = ThreadPoolExecutor(max_workers=1)
+
+    def close(self):
+        self._executor.shutdown(wait=True)
+        self._disconnected.clear()
+        self._selector.close()
+        self._buffered.clear()
+
+    def post(self, sock, tag, nbytes, dst=None):
+        req = _Receive(sock, tag, nbytes, dst, Future(), time.monotonic() + self._timeout)
+        with self._lock:
+            # The matching frame may have arrived while waiting for a
+            # different tag. No further network activity is needed in that case.
+            for i, (key, frame_tag, raw) in enumerate(self._buffered):
+                if req.matches(key, frame_tag):
+                    self._buffered.pop(i)
+                    break
+            else:
+                self._pending.append(req)
+                if len(self._pending) == 1:
+                    self._executor.submit(self._progress)
+                return req.future
+        req.finish(key.data, raw)
+        return req.future
+
+    def _dispatch(self, key, tag, raw):
+        with self._lock:
+            for i, req in enumerate(self._pending):
+                if req.matches(key, tag):
+                    self._pending.pop(i)
+                    break
+            else:
+                self._buffered.append((key, tag, raw))
+                return
+        # Run callbacks outside the lock: they may post another receive.
+        req.finish(key.data, raw)
+
+    def _progress(self):
+        while True:
+            with self._lock:
+                if not self._pending:
+                    return
+                req = self._pending[0]
+            remaining = req.deadline - time.monotonic()
+            error = self._disconnected.get(req.sock)
+            if not self._selector.get_map():
+                error = ConnectionError("All Gloo peers have disconnected")
+            elif remaining <= 0:
+                error = TimeoutError("Gloo receive timed out")
+            if error is not None:
+                with self._lock:
+                    self._pending.pop(0)
+                req.future.set_exception(error)
+                continue
+
+            ready = self._selector.select(remaining)
+            if not ready:
+                continue
+            key, _ = ready[0]
+            sock = key.fileobj
+            try:
+                header = _recv_exact(sock, _HEADER_STRUCT.size)
+                tag, size = _HEADER_STRUCT.unpack(header)
+                self._dispatch(key, tag, _recv_exact(sock, size))
+            except (OSError, ValueError, OverflowError) as exc:
+                # Other peers can still satisfy any-source requests.
+                self._selector.unregister(sock)
+                self._disconnected[sock] = exc
+
+
 class GlooCommunicator:
     """Full-mesh TCP communicator for one WORLD or subgroup process group."""
 
@@ -146,6 +267,11 @@ class GlooCommunicator:
         self._closed = False
         self._lock = threading.Lock()
         self._peers = {}
+        self._senders = {}
+        self._receiver = None
+        self._collectives = None
+        self._collective_thread = None
+        self._last_collective = None
         self._listen_sock = None
 
         if self.world_size <= 1:
@@ -194,6 +320,7 @@ class GlooCommunicator:
                     _recv_exact(conn, _RANK_STRUCT.size)
                 )
                 self._peers[int(peer_rank)] = conn
+            self._write_locks = {sock: threading.Lock() for sock in self._peers.values()}
         except BaseException:
             self.close()
             raise
@@ -215,6 +342,18 @@ class GlooCommunicator:
             except OSError:
                 pass
             self._listen_sock = None
+        # Wake blocked select/recv/send before joining any progress workers.
+        for sock in self._peers.values():
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        if self._receiver is not None:
+            self._receiver.close()
+        for executor in self._senders.values():
+            executor.shutdown(wait=True, cancel_futures=True)
+        if self._collectives is not None:
+            self._collectives.shutdown(wait=True, cancel_futures=True)
         for sock in list(self._peers.values()):
             try:
                 sock.close()
@@ -226,19 +365,70 @@ class GlooCommunicator:
         if self._closed:
             raise RuntimeError("Gloo communicator has been closed")
 
+    def submit_collective(self, fn, *args):
+        """Serialize asynchronous collectives in issue order on this mesh."""
+        self._require_open()
+        if self._receiver is None:
+            self._receiver = _FrameReceiver(self._peers, self.timeout)
+        if self._collectives is None:
+            self._collectives = ThreadPoolExecutor(
+                max_workers=1, initializer=self._mark_collective_thread)
+        self._last_collective = self._collectives.submit(fn, *args)
+        return self._last_collective
+
+    def _mark_collective_thread(self):
+        self._collective_thread = threading.current_thread()
+
+    def _wait_collectives(self):
+        # A later synchronous collective must not overtake queued operations.
+        if (self._last_collective is not None
+                and threading.current_thread() is not self._collective_thread):
+            self._last_collective.result()
+
+    def _send(self, sock, tag, payload):
+        # A collective and a tagged send may progress at the same time.
+        with self._write_locks[sock]:
+            _send_frame(sock, tag, payload)
+
+    def _recv(self, sock, expected_tag, expected_nbytes):
+        if self._receiver is None:
+            return _recv_frame(sock, expected_tag, expected_nbytes)
+        request = self._receiver.post(sock, expected_tag, expected_nbytes)
+        return request.result(self.timeout)
+
+    def isend_array(self, arr, peer, tag):
+        self._require_open()
+        if not 0 <= tag < _COLLECTIVE_TAG:
+            raise RuntimeError("invalid Gloo tag")
+        sock = self._peers[peer]
+        # Each peer has one ordered writer, independent of receive progress.
+        if sock not in self._senders:
+            self._senders[sock] = ThreadPoolExecutor(max_workers=1)
+        return self._senders[sock].submit(self._send, sock, tag, arr.tobytes())
+
+    def irecv_array(self, arr, peer, tag):
+        self._require_open()
+        if not 0 <= tag < _COLLECTIVE_TAG:
+            raise RuntimeError("invalid Gloo tag")
+        if self._receiver is None:
+            self._receiver = _FrameReceiver(self._peers, self.timeout)
+        sock = None if peer is None else self._peers[peer]
+        return self._receiver.post(sock, tag, arr.nbytes, arr)
+
     def barrier(self):
         if self.world_size <= 1:
             return
         self._require_open()
+        self._wait_collectives()
         with self._lock:
             if self.rank == 0:
                 for peer in range(1, self.world_size):
-                    _recv_frame(self._peers[peer], expected_tag=_COLLECTIVE_TAG, expected_nbytes=1)
+                    self._recv(self._peers[peer], expected_tag=_COLLECTIVE_TAG, expected_nbytes=1)
                 for peer in range(1, self.world_size):
-                    _send_frame(self._peers[peer], _COLLECTIVE_TAG, b"\x01")
+                    self._send(self._peers[peer], _COLLECTIVE_TAG, b"\x01")
             else:
-                _send_frame(self._peers[0], _COLLECTIVE_TAG, b"\x01")
-                _recv_frame(self._peers[0], expected_tag=_COLLECTIVE_TAG, expected_nbytes=1)
+                self._send(self._peers[0], _COLLECTIVE_TAG, b"\x01")
+                self._recv(self._peers[0], expected_tag=_COLLECTIVE_TAG, expected_nbytes=1)
 
     def _broadcast_bytes_locked(self, buf, root=0):
         # Binomial tree broadcast rooted at `root` (relabeled so root == 0).
@@ -254,11 +444,11 @@ class GlooCommunicator:
                 dst_rel = rel + step
                 if dst_rel < n:
                     dst = (dst_rel + root) % n
-                    _send_frame(self._peers[dst], _COLLECTIVE_TAG, buf)
+                    self._send(self._peers[dst], _COLLECTIVE_TAG, buf)
             elif rel % (2 * step) == step:
                 src_rel = rel - step
                 src = (src_rel + root) % n
-                buf = _recv_frame(self._peers[src], expected_tag=_COLLECTIVE_TAG, expected_nbytes=nbytes)
+                buf = self._recv(self._peers[src], expected_tag=_COLLECTIVE_TAG, expected_nbytes=nbytes)
             step >>= 1
         return buf
 
@@ -270,6 +460,7 @@ class GlooCommunicator:
         if _process_group._COMM_OBSERVER_DEPTH:
             _process_group._notify_comm_observer(self)
         raw = memoryview(arr).cast("B")
+        self._wait_collectives()
         with self._lock:
             out_buf = self._broadcast_bytes_locked(
                 bytearray(raw) if self.rank == root else bytearray(len(raw)),
@@ -287,6 +478,7 @@ class GlooCommunicator:
             _process_group._notify_comm_observer(self, raw_bytes=raw)
         nbytes = buf.nbytes
         n = self.world_size
+        self._wait_collectives()
         with self._lock:
             # Binomial tree reduce onto rank 0.
             step = 1
@@ -294,7 +486,7 @@ class GlooCommunicator:
                 if self.rank % (2 * step) == 0:
                     src = self.rank + step
                     if src < n:
-                        raw = _recv_frame(
+                        raw = self._recv(
                             self._peers[src],
                             expected_tag=_COLLECTIVE_TAG,
                             expected_nbytes=nbytes,
@@ -303,7 +495,7 @@ class GlooCommunicator:
                         buf = _reduce_numpy(buf, peer_arr, operation)
                 elif self.rank % step == 0:
                     dst = self.rank - step
-                    _send_frame(self._peers[dst], _COLLECTIVE_TAG, memoryview(buf).cast("B"))
+                    self._send(self._peers[dst], _COLLECTIVE_TAG, memoryview(buf).cast("B"))
                     break
                 step <<= 1
 
@@ -327,27 +519,28 @@ class GlooCommunicator:
         nbytes = local.nbytes
         full_shape = (local.shape[0] * self.world_size,) + local.shape[1:]
         total_bytes = nbytes * self.world_size
+        self._wait_collectives()
         with self._lock:
             if self.rank == 0:
                 gathered = bytearray(total_bytes)
                 gathered[0:nbytes] = memoryview(local).cast("B")
                 for peer in range(1, self.world_size):
-                    chunk = _recv_frame(
+                    chunk = self._recv(
                         self._peers[peer],
                         expected_tag=_COLLECTIVE_TAG,
                         expected_nbytes=nbytes,
                     )
                     gathered[peer * nbytes:(peer + 1) * nbytes] = chunk
             else:
-                _send_frame(self._peers[0], _COLLECTIVE_TAG, memoryview(local).cast("B"))
+                self._send(self._peers[0], _COLLECTIVE_TAG, memoryview(local).cast("B"))
                 gathered = bytearray(total_bytes)
             out_raw = self._broadcast_bytes_locked(gathered, root=0)
         return np.frombuffer(out_raw, dtype=local.dtype).reshape(full_shape).copy()
 
-    def reduce_scatter_array(self, arr):
+    def reduce_scatter_array(self, arr, operation="sum"):
         if self.world_size <= 1:
             return arr
-        reduced = self.all_reduce_array(arr, "sum")
+        reduced = self.all_reduce_array(arr, operation)
         chunk = reduced.shape[0] // self.world_size
         start = self.rank * chunk
         return np.ascontiguousarray(reduced[start:start + chunk])
@@ -356,14 +549,14 @@ class GlooCommunicator:
         self._require_open()
         sock = self._peers[int(peer_local_rank)]
         local = np.ascontiguousarray(arr)
-        _send_frame(sock, int(tag), memoryview(local).cast("B"))
+        self._send(sock, int(tag), memoryview(local).cast("B"))
 
     def recv_array(self, shape, np_dtype, peer_local_rank, tag=0):
         self._require_open()
         sock = self._peers[int(peer_local_rank)]
         dtype = np.dtype(np_dtype)
         expected = int(np.prod(shape)) * dtype.itemsize if shape else dtype.itemsize
-        raw = _recv_frame(sock, expected_tag=int(tag), expected_nbytes=expected)
+        raw = self._recv(sock, expected_tag=int(tag), expected_nbytes=expected)
         return np.frombuffer(raw, dtype=dtype).reshape(shape).copy()
 
     # -- Jittor Var helpers (raw, without autograd wrapper) ----------------

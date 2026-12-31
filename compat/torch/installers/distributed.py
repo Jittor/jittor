@@ -484,7 +484,7 @@ def _distributed_world_size():
 def _resolve_barrier_device_index(device_ids=None):
     if device_ids is None:
         return None
-    dev = (device_ids[0] if device_ids else None) if isinstance(device_ids, (list, tuple)) else device_ids
+    dev = device_ids[0] if isinstance(device_ids, (list, tuple)) else device_ids
     if isinstance(dev, int):
         return dev
     if dev is not None:
@@ -645,6 +645,39 @@ def _sync_collective(value):
             sync()
 
 
+def _work(value=None, *, pending=None, native=None, source=None):
+    """Keep the native Work owner, with Torch's boolean wait and list result."""
+    result = [] if value is None else [value]
+    if isinstance(value, (list, tuple)):
+        result = list(value)
+    return _JittorWork(True, result=result, pending=pending, native=native,
+                       source=source, future=Future())
+
+
+def _gloo_comm(group):
+    active = _require_default_group() if group is None else group
+    return getattr(active, "_gloo_comm", None)
+
+
+def _async_gloo(comm, output, operation, tensor, *args):
+    # Materialize the buffers on the caller thread. Worker threads only touch
+    # the CPU ndarray views and sockets, never Jittor's lazy graph.
+    jt.sync_all()
+    src = tensor.detach().numpy()
+    if args == ("mean",) and src.dtype == np.uint8:
+        # Match the synchronous Gloo path: widen before summing uint8.
+        src = src.astype(np.int32)
+    targets = output if isinstance(output, (list, tuple)) else [output]
+    views = [dst.detach().numpy() for dst in targets]
+
+    def run():
+        result = operation(src, *args).reshape(len(views), -1)
+        for view, chunk in zip(views, result):
+            np.copyto(view, chunk.reshape(view.shape), casting="unsafe")
+
+    return _work(output, pending=comm.submit_collective(run))
+
+
 def _collective_result(value, async_op, issued=False):
     """`issued` says a collective was actually expressed and must be flushed.
 
@@ -652,14 +685,16 @@ def _collective_result(value, async_op, issued=False):
     out-of-group rank -- so those keep costing nothing.
     """
     if async_op:
-        return _JittorWork(value)
+        return _work(value)
     if issued:
         _sync_collective(value)
     return None
 
 
 def _reduce_name(op, reduce_op):
-    if op is None or op == reduce_op.SUM:
+    if type(op) is not int:
+        raise TypeError("Expected op to be a torch.distributed.ReduceOp")
+    if op == reduce_op.SUM:
         return "sum"
     if op in (reduce_op.MEAN, reduce_op.AVG):
         return "mean"
@@ -675,11 +710,13 @@ def _reduce_name(op, reduce_op):
         return "bor"
     if op == reduce_op.BXOR:
         return "bxor"
-    if op == reduce_op.PREMUL_SUM:
-        return "sum"
-    raise NotImplementedError(
-        "unsupported Jittor torch.distributed all_reduce operation"
-    )
+    raise TypeError("Expected op to be a supported torch.distributed.ReduceOp")
+
+
+def _check_bitwise_dtype(operation, dtype):
+    if operation in ("band", "bor", "bxor") and not (
+            dtype == "bool" or dtype.startswith(("int", "uint"))):
+        raise RuntimeError(f"Cannot use ReduceOp.{operation.upper()} with non-integral dtype")
 
 
 def _native_all_gather_flat(tensor, group=None):
@@ -709,9 +746,6 @@ def _native_all_gather_object(object_list, obj, group=None):
     size = _require_supported_group(group, allow_subgroup=True)
     if group is not None and _get_rank(group) < 0:
         return None
-    if len(object_list) < size:
-        raise ValueError(
-            "all_gather_object output list is shorter than group size")
     if size == 1:
         object_list[0] = obj
         return None
@@ -1121,7 +1155,7 @@ def _nccl_direct_target(group):
     return (nccl, int(handle or 0)) if handle is not None else (None, 0)
 
 
-def _all_reduce(tensor, op=None, group=None, async_op=False):
+def _all_reduce(tensor, op=_ReduceOp.SUM, group=None, async_op=False):
 
     _opaque_for_graph_replay("torch.distributed.all_reduce")
     size = _require_supported_group(group, allow_subgroup=True, allow_nonmember=True)
@@ -1131,15 +1165,18 @@ def _all_reduce(tensor, op=None, group=None, async_op=False):
         # on -- work it is not part of.
         return _collective_result(tensor, async_op, issued=False)
     reduce_name = _reduce_name(op, _ReduceOp)
+    if not hasattr(tensor, "shape"):
+        raise TypeError("Expected tensor to be a torch.Tensor")
     raw_dtype = getattr(tensor, "dtype", None)
     dtype_str = ""
     if raw_dtype is not None:
         from jittor._core.dtypes import dtype_name as _dtype_name
         dtype_str = _dtype_name(raw_dtype)
+    _check_bitwise_dtype(reduce_name, dtype_str)
     if reduce_name == "mean" and dtype_str == "bool":
         raise TypeError("Cannot use ReduceOp.AVG with boolean inputs")
     if (size == 1
-            and (op is None or (type(op) is int and op in _IDENTITY_SINGLE_RANK_OPS))
+            and op in _IDENTITY_SINGLE_RANK_OPS
             and (group is None or (
                 type(group) is _JittorProcessGroup
                 and "_all_reduce" not in group.__dict__
@@ -1150,6 +1187,8 @@ def _all_reduce(tensor, op=None, group=None, async_op=False):
                 and getattr(_JittorProcessGroup, "_all_reduce_async", None) is _ORIG_PG_ALL_REDUCE_ASYNC
             ))):
         return _collective_result(tensor, async_op, issued=False)
+    if async_op and size > 1 and (comm := _gloo_comm(group)) is not None:
+        return _async_gloo(comm, tensor, comm.all_reduce_array, tensor, reduce_name)
     if size > 1 and reduce_name == "mean" and dtype_str == "uint8":
         backend = None
         if group is not None and callable(getattr(group, "_collective_backend", None)):
@@ -1171,7 +1210,7 @@ def _all_reduce(tensor, op=None, group=None, async_op=False):
         nccl, handle = _nccl_direct_target(group)
         direct = getattr(nccl, "nccl_direct_all_reduce", None) if nccl is not None else None
         if callable(direct) and direct(tensor, handle, reduce_name, True):
-            return _JittorWork(tensor) if async_op else None
+            return _work(tensor) if async_op else None
     if group is not None and hasattr(group, "_all_reduce"):
         result = group._all_reduce(tensor, reduce_name)
         _copy_tensor(tensor, result)
@@ -1214,6 +1253,8 @@ def _all_gather(tensor_list, tensor, group=None, async_op=False):
         return _collective_result(tensor_list, async_op, issued=False)
     if len(tensor_list) < size:
         raise ValueError("all_gather output list is shorter than group size")
+    if async_op and size > 1 and (comm := _gloo_comm(group)) is not None:
+        return _async_gloo(comm, tensor_list, comm.all_gather_array, tensor.reshape((-1,)))
     # A materialized second slice at offset zero cannot follow a nonempty
     # first slice in the same allocation. Avoid Python metadata lookups and
     # native argument conversion for ordinary lists of independent buffers.
@@ -1227,7 +1268,7 @@ def _all_gather(tensor_list, tensor, group=None, async_op=False):
             dsts = list(tensor_list[:size])
             if (all(isinstance(dst, jt.Var) and getattr(dst, "_torch_wrapper_meta", None) is None
                     for dst in dsts) and direct(dsts, tensor, handle, True)):
-                return _JittorWork(tensor_list) if async_op else None
+                return _work(tensor_list) if async_op else None
     if size == 1:
         _copy_tensor(tensor_list[0], tensor)
     else:
@@ -1245,13 +1286,15 @@ def _all_gather_into_tensor(output_tensor, input_tensor, group=None,
     size = _require_supported_group(group, allow_subgroup=True)
     if group is not None and _get_rank(group) < 0:
         return _collective_result(output_tensor, async_op, issued=False)
+    if async_op and size > 1 and (comm := _gloo_comm(group)) is not None:
+        return _async_gloo(comm, output_tensor, comm.all_gather_array, input_tensor.reshape((-1,)))
     if (size > 1 and isinstance(output_tensor, jt.Var) and isinstance(input_tensor, jt.Var)
             and getattr(output_tensor, "_torch_wrapper_meta", None) is None
             and getattr(input_tensor, "_torch_wrapper_meta", None) is None):
         nccl, handle = _nccl_direct_target(group)
         direct = getattr(nccl, "nccl_direct_all_gather", None) if nccl is not None else None
         if callable(direct) and direct(output_tensor, input_tensor, handle, True):
-            return _JittorWork(output_tensor) if async_op else None
+            return _work(output_tensor) if async_op else None
     gathered = (
         input_tensor.reshape((-1,)) if size == 1
         else _native_all_gather_flat(input_tensor, group=group)
@@ -1260,30 +1303,38 @@ def _all_gather_into_tensor(output_tensor, input_tensor, group=None,
     return _collective_result(output_tensor, async_op, issued=size > 1)
 
 
-def _reduce_scatter_tensor(output, input, op=None, group=None, async_op=False):
+def _reduce_scatter_tensor(output, input, op=_ReduceOp.SUM, group=None, async_op=False):
     size = _require_supported_group(group, allow_subgroup=True)
     if group is not None and _get_rank(group) < 0:
         return _collective_result(output, async_op, issued=False)
-    if _reduce_name(op, _ReduceOp) != "sum":
-        raise NotImplementedError("reduce_scatter supports SUM only")
+    operation = _reduce_name(op, _ReduceOp)
+    from jittor._core.dtypes import dtype_name
+    dtype = dtype_name(input.dtype)
+    _check_bitwise_dtype(operation, dtype)
+    if (operation == "mean" and _api_dist_get_backend(group) == "gloo"
+            and dtype.startswith(("bool", "int", "uint"))):
+        raise RuntimeError(f"result type Float can't be cast to the desired output type {dtype}")
     if int(input.numel()) != int(output.numel()) * size:
         raise ValueError("reduce_scatter input size must match the output and group")
-    if (size > 1 and isinstance(output, jt.Var) and isinstance(input, jt.Var)
+    if async_op and size > 1 and (comm := _gloo_comm(group)) is not None:
+        return _async_gloo(comm, output, comm.reduce_scatter_array,
+                           input.reshape((-1,)), operation)
+    if (size > 1 and operation == "sum" and isinstance(output, jt.Var) and isinstance(input, jt.Var)
             and getattr(output, "_torch_wrapper_meta", None) is None
             and getattr(input, "_torch_wrapper_meta", None) is None):
         nccl, handle = _nccl_direct_target(group)
         direct = getattr(nccl, "nccl_direct_reduce_scatter", None) if nccl is not None else None
         if callable(direct) and direct(output, input, handle, "sum", True):
-            return _JittorWork(output) if async_op else None
+            return _work(output) if async_op else None
     world = get_install_context(jt).state["distributed_api"]["world_group"]
     active_group = world if group is None else group
     flat = input.reshape((-1,))
-    result = (flat if size == 1 else active_group.reduce_scatter(flat))
+    result = (flat if size == 1 else active_group.reduce_scatter(flat, operation))
     _copy_tensor(output, result.reshape(output.shape))
     return _collective_result(output, async_op, issued=size > 1)
 
 
-def _reduce_scatter(output, input_list, op=None, group=None, async_op=False):
+def _reduce_scatter(output, input_list, op=_ReduceOp.SUM, group=None, async_op=False):
 
     _opaque_for_graph_replay("torch.distributed.reduce_scatter")
     size = _require_supported_group(group, allow_subgroup=True)
@@ -1297,26 +1348,49 @@ def _reduce_scatter(output, input_list, op=None, group=None, async_op=False):
     return _reduce_scatter_tensor(output, flattened, op, group, async_op)
 
 
-def _broadcast(tensor, src=0, group=None, async_op=False, group_src=None):
+def _group_rank(group, global_rank, group_rank):
+    """Resolve one rank spelling, leaving local root checks to the backend."""
+    if group_rank is not None:
+        if global_rank is not None:
+            raise ValueError("Can't specify both group_rank and global_rank")
+        return int(group_rank)
+    if global_rank is None:
+        raise ValueError("Must specify global_rank or group_rank")
+    if getattr(group, "ranks", None) is None:
+        return int(global_rank)
+    return _api_dist_get_group_rank(group, global_rank)
+
+
+def _world_rank(group, local):
+    if getattr(group, "ranks", None) is None:
+        return local
+    return _api_dist_get_global_rank(group, local)
+
+
+def _check_root(root, size, operation, group):
+    if not 0 <= root < size:
+        if _api_dist_get_backend(group) == "gloo":
+            raise RuntimeError(f"ProcessGroupGloo::{operation}: invalid root rank: {root}")
+        raise ValueError(f"{operation} root rank is outside the process group")
+
+
+def _broadcast(tensor, src=None, group=None, async_op=False, group_src=None):
 
     _opaque_for_graph_replay("torch.distributed.broadcast")
     size = _require_supported_group(group, allow_subgroup=True)
     if group is not None and _get_rank(group) < 0:
         return _collective_result(tensor, async_op, issued=False)
-    root = int(src if group_src is None else
-               _api_dist_get_global_rank(_require_default_group() if group is None else group, group_src))
+    local_root = _group_rank(group, src, group_src)
+    _check_root(local_root, size, "broadcast", group)
+    root = _world_rank(group, local_root)
+    if async_op and size > 1 and (comm := _gloo_comm(group)) is not None:
+        return _async_gloo(comm, tensor, comm.broadcast_array, tensor, local_root)
     if (size > 1 and isinstance(tensor, jt.Var)
             and getattr(tensor, "_torch_wrapper_meta", None) is None):
         nccl, handle = _nccl_direct_target(group)
         direct = getattr(nccl, "nccl_direct_broadcast", None)
-        if callable(direct):
-            ranks = getattr(group, "ranks", None)
-            try:
-                local_root = root if ranks is None else ranks.index(root)
-            except ValueError as error:
-                raise ValueError("broadcast source rank is outside the process group") from error
-            if direct(tensor, local_root, handle, True):
-                return _JittorWork(tensor) if async_op else None
+        if callable(direct) and direct(tensor, local_root, handle, True):
+            return _work(tensor) if async_op else None
     if size > 1:
         use_pg = (
             group is not None
@@ -1348,7 +1422,11 @@ def _barrier(group=None, async_op=False, device_ids=None):
     size = _require_supported_group(group, allow_subgroup=True)
     if group is not None and _get_rank(group) < 0:
         return _collective_result(None, async_op, issued=False)
+    device_index = _resolve_barrier_device_index(device_ids)
     if size > 1 and _process_group.is_initialized() and _process_group.get_backend(group) == "gloo":
+        if async_op:
+            comm = _gloo_comm(group)
+            return _work(pending=comm.submit_collective(comm.barrier))
         _process_group.barrier(group=group)
         return _collective_result(None, async_op, issued=False)
     marker = None
@@ -1358,31 +1436,22 @@ def _barrier(group=None, async_op=False, device_ids=None):
             return _collective_result(None, async_op, issued=False)
         if group is None and not async_op and _api_dist_get_backend() == "nccl":
             _wait_for_nccl_barrier_members(size)
-        with _process_group._nccl_comm_device_scope(_resolve_barrier_device_index(device_ids)):
+        with _process_group._nccl_comm_device_scope(device_index):
             marker = jt.array(np.asarray([_distributed_rank()], dtype=np.int32))
             marker = marker.mpi_all_reduce("sum")
             marker.sync(device_sync=not async_op)
     return _collective_result(marker, async_op, issued=False)
 
 
-def _broadcast_object_list(object_list, src=0, group=None, device=None,
+def _broadcast_object_list(object_list, src=None, group=None, device=None,
                            group_src=None):
     size = _require_supported_group(group, allow_subgroup=True)
     if group is not None and _get_rank(group) < 0:
         return None
-    if group_src is not None:
-        source = int(group_src)
-    elif group is not None and getattr(group, "ranks", None) is not None:
-        try:
-            source = group.ranks.index(int(src))
-        except ValueError as error:
-            raise ValueError(
-                "broadcast_object_list source rank is outside the group"
-            ) from error
-    else:
-        source = int(src)
-    if not 0 <= source < size:
-        raise ValueError("broadcast_object_list source rank is outside the group")
+    if src is None and group_src is None:
+        src = 0
+    source = _group_rank(group, src, group_src)
+    _check_root(source, size, "broadcast", group)
     gathered = [None] * size
     local = object_list if _get_rank(group) == source else None
     _native_all_gather_object(gathered, local, group)
@@ -1390,24 +1459,14 @@ def _broadcast_object_list(object_list, src=0, group=None, device=None,
     return None
 
 
-def _gather_object(obj, object_gather_list=None, dst=0, group=None,
+def _gather_object(obj, object_gather_list=None, dst=None, group=None,
                    group_dst=None):
     size = _require_supported_group(group, allow_subgroup=True)
     if group is not None and _get_rank(group) < 0:
         return None
-    if group_dst is not None:
-        destination = int(group_dst)
-    elif group is not None and getattr(group, "ranks", None) is not None:
-        try:
-            destination = group.ranks.index(int(dst))
-        except ValueError as error:
-            raise ValueError(
-                "gather_object destination rank is outside the group"
-            ) from error
-    else:
-        destination = int(dst)
-    if not 0 <= destination < size:
-        raise ValueError("gather_object destination rank is outside the group")
+    if dst is None and group_dst is None:
+        dst = 0
+    destination = _group_rank(group, dst, group_dst)
     is_destination = _get_rank(group) == destination
     if is_destination:
         if object_gather_list is None:
@@ -1420,6 +1479,7 @@ def _gather_object(obj, object_gather_list=None, dst=0, group=None,
         raise ValueError(
             "gather_object output list must be None on non-destination ranks")
 
+    _check_root(destination, size, "gather", group)
     gathered = [None] * size
     _native_all_gather_object(gathered, obj, group)
     if is_destination:
@@ -1506,94 +1566,79 @@ class HashStore(Store):
 
 
 class P2POp:
-    def __init__(self, op, tensor, peer, group=None, tag=0):
+    def __init__(self, op, tensor, peer=None, group=None, tag=0, group_peer=None):
+        if op is not _isend and op is not _irecv:
+            raise ValueError(
+                "Invalid ``op``. Expected ``op`` to be of type "
+                "``torch.distributed.isend`` or ``torch.distributed.irecv``.")
+        if not isinstance(tensor, jt.Var):
+            raise TypeError("Invalid function argument. Expected parameter `tensor` of type torch.Tensor")
         self.op = op
         self.tensor = tensor
-        self.peer = int(peer)
-        self.group = group
+        self.group = _require_default_group() if group is None else group
+        self.group_peer = _group_rank(self.group, peer, group_peer)
+        self.peer = _world_rank(self.group, self.group_peer)
         self.tag = int(tag)
 
 
-def _p2p_group(group):
-    return _require_default_group() if group is None else group
-
-
-def _p2p_peer_argument(rank, group_rank, group, role):
-    """Resolve torch's WORLD-rank-or-group-rank argument to a WORLD rank.
-
-    torch documents ``dst``/``src`` as a WORLD rank "regardless of group
-    argument", and added ``group_dst``/``group_src`` for the group-local
-    spelling. Passing both is an error there, so it is here too.
-    """
-    if group_rank is not None:
-        if rank is not None:
-            raise ValueError(
-                "{} and group_{} cannot both be specified".format(role, role))
-        return _api_dist_get_global_rank(group, group_rank)
-    if rank is None:
-        raise ValueError("{} must be specified".format(role))
-    return int(rank)
-
-
 def _send(tensor, dst=None, group=None, tag=0, group_dst=None):
-    """torch.distributed.send -- blocking point-to-point send."""
-    active_group = _p2p_group(group)
-    peer = _p2p_peer_argument(dst, group_dst, active_group, "dst")
-    return active_group.send(tensor, peer, tag)
+    _isend(tensor, dst, group, tag, group_dst).wait()
 
 
 def _recv(tensor, src=None, group=None, tag=0, group_src=None):
-    """torch.distributed.recv -- blocking point-to-point receive."""
-    active_group = _p2p_group(group)
-    peer = _p2p_peer_argument(src, group_src, active_group, "src")
-    return active_group.recv(tensor, peer, tag)
+    work = _irecv(tensor, src, group, tag, group_src)
+    if work is None:
+        return -1
+    return _world_rank(group, work.source_rank())
 
 
 def _isend(tensor, dst=None, group=None, tag=0, group_dst=None):
-    """torch.distributed.isend -- send, returning a work handle."""
-    active_group = _p2p_group(group)
-    peer = _p2p_peer_argument(dst, group_dst, active_group, "dst")
-    return active_group.isend(tensor, peer, tag)
+    entry = P2POp(_isend, tensor, dst, group, tag, group_dst)
+    if _get_rank(entry.group) < 0:
+        raise ValueError("calling rank is not a member of this process group")
+    comm = _gloo_comm(entry.group)
+    if comm is not None:
+        peer = entry.group._p2p_peer(entry.peer)
+        pending = comm.isend_array(tensor.detach().numpy(), peer, entry.tag)
+        return _work(pending=pending)
+    return _work(native=entry.group.isend(tensor, entry.peer, entry.tag))
 
 
 def _irecv(tensor, src=None, group=None, tag=0, group_src=None):
-    """torch.distributed.irecv -- receive, returning a work handle."""
-    active_group = _p2p_group(group)
-    peer = _p2p_peer_argument(src, group_src, active_group, "src")
-    return active_group.irecv(tensor, peer, tag)
+    active = _require_default_group() if group is None else group
+    if _get_rank(active) < 0:
+        return None
+    if not isinstance(tensor, jt.Var):
+        raise TypeError("Expected tensor to be a torch.Tensor")
+    peer = local = None
+    if src is not None or group_src is not None:
+        local = _group_rank(active, src, group_src)
+        peer = _world_rank(active, local)
+        active._p2p_peer(peer)
+    comm = _gloo_comm(active)
+    if comm is not None:
+        jt.sync_all()
+        pending = comm.irecv_array(tensor.detach().numpy(), local, int(tag))
+        return _work(pending=pending)
+    if peer is None:
+        raise RuntimeError("any-source receive requires a multi-rank Gloo group")
+    return _work(native=active.irecv(tensor, peer, tag), source=local)
 
 
-def _batch_isend_irecv(p2p_ops):
-    """Issue every P2POp in one NCCL group (torch's documented exchange form)."""
-    ops = list(p2p_ops)
-    if not ops:
-        return []
-    _context = get_install_context(jt).state["distributed_api"]
-    dist = _context['dist']
-    isend_fn = getattr(dist, "isend", None)
-    irecv_fn = getattr(dist, "irecv", None)
-    group = None
-    entries = []
-    for item in ops:
-        op = getattr(item, "op", item)
-        if op is isend_fn or op is _isend:
-            is_send = True
-        elif op is irecv_fn or op is _irecv:
-            is_send = False
-        else:
-            raise ValueError(
-                "batch_isend_irecv accepts only torch.distributed.isend/irecv "
-                "P2POp entries, got {!r}".format(op))
-        # `None` and `dist.group.WORLD` name the same group; compare the
-        # resolved owner rather than the spelling the caller used.
-        item_group = _p2p_group(getattr(item, "group", None))
-        if group is None:
-            group = item_group
-        elif item_group is not group:
-            raise ValueError(
-                "batch_isend_irecv entries must all use the same process group")
-        entries.append((is_send, item.tensor, int(item.peer), int(item.tag)))
-    return group.batch_isend_irecv(entries)
+def _batch_isend_irecv(p2p_op_list):
+    if not isinstance(p2p_op_list, list) or not all(
+            isinstance(op, P2POp) for op in p2p_op_list):
+        raise ValueError(
+            "Invalid ``p2p_op_list``. Each op is expected to be of type "
+            "``torch.distributed.P2POp``.")
+    group = p2p_op_list[0].group
+    if any(op.group is not group for op in p2p_op_list):
+        raise ValueError("All ops need to use the same group.")
+    if _gloo_comm(group) is not None:
+        return [op.op(op.tensor, op.peer, group, op.tag) for op in p2p_op_list]
+    entries = [(op.op is _isend, op.tensor, op.peer, op.tag) for op in p2p_op_list]
+    return [_work(native=handle, source=op.group_peer if op.op is _irecv else None)
+            for handle, op in zip(group.batch_isend_irecv(entries), p2p_op_list)]
 
 
 def _new_subgroups_by_enumeration(ranks_per_subgroup_list=None, *args, **kwargs):
@@ -1697,7 +1742,7 @@ def _init_device_mesh(device_type=None, mesh_shape=None, *, mesh_dim_names=None,
                        mesh_dim_names=mesh_dim_names)
 
 
-def _autograd_all_reduce(input, op=None, group=None, *a, **k):
+def _autograd_all_reduce(input, op=_ReduceOp.SUM, group=None, *a, **k):
     """Differentiable all-reduce -- real on >1 rank, identity on 1 rank.
 
     Was `lambda input, *a, **k: input`: on N ranks both the value AND the
@@ -2684,18 +2729,16 @@ def _install_distributed(g, registry=None):
          "Store", "HashStore", "TCPStore", "FileStore", "PrefixStore"),
         Fidelity.APPROXIMATE,
         "Reuses native ProcessGroup, store and collective owners; group, reduction "
-        "and backend capability limits and existing Work semantics apply")
+        "and backend capability limits apply. Gloo CPU work progresses "
+        "asynchronously. Work boxing and stream events are unavailable.")
     register_api_bindings(dist, "torch.distributed", ("GradBucket",),
         Fidelity.UNIMPLEMENTED, "Importable type; construction refuses unavailable native DDP buckets")
     register_api_bindings(dist, "torch.distributed",
         ("send", "recv", "isend", "irecv", "batch_isend_irecv"),
         Fidelity.APPROXIMATE,
-        "NCCL point-to-point on contiguous CUDA tensors: blocking send/recv "
-        "fill or read the caller's tensor, isend/irecv return a work handle "
-        "whose wait blocks, and batch_isend_irecv issues all entries in one "
-        "NCCL group; NCCL has no message tags, so tag is accepted and, as in "
-        "torch's NCCL backend, matching is by peer and per-direction issue "
-        "order")
+        "Gloo supports tagged CPU transfers and any-source receive. NCCL "
+        "requires contiguous CUDA tensors, matches by peer and issue order "
+        "and submits batched transfers in one NCCL group.")
     register_api_bindings(dist.nn, "torch.distributed.nn", ("all_reduce",),
         Fidelity.APPROXIMATE, "Native differentiable sum/mean or selected group's native reduction")
     register_api_bindings(futures, "torch.futures", ("Future",),
