@@ -2767,35 +2767,42 @@ torch.utils.checkpoint.set_device_states	states	由 get_device_states 收集的�
 torch.utils.cpp_extension.BuildExtension	@return	返回 setuptools 的 build_ext 命令实例。构建扩展时通过 Jittor 的 libtorch ABI 兼容层编译和链接。	Returns a setuptools build_ext command instance. It builds and links extensions through Jittor’s libtorch ABI compatibility layer.
 torch.utils.cpp_extension.BuildExtension	dist	包含扩展配置的 setuptools Distribution 对象。	setuptools Distribution object containing the extension configuration.
 torch.utils.cpp_extension.CUDAExtension	@return	返回带有 CUDA 构建配置的 setuptools.Extension 对象，供 ext_modules 使用。实际编译由 BuildExtension 执行。	Returns a setuptools.Extension object with CUDA build metadata for ext_modules. BuildExtension performs the compilation.
-torch.utils.cpp_extension.CUDAExtension torch.utils.cpp_extension.CppExtension torch.utils.cpp_extension.load	define_macros	预处理宏列表，可包含宏名和 (名称, 值) 二元组。	Preprocessor definitions as macro names or (name, value) pairs.
-torch.utils.cpp_extension.CUDAExtension torch.utils.cpp_extension.CppExtension	extra_compile_args	编译选项列表，或分别以 cxx 和 nvcc 为键的选项字典。	List of compiler options or a dictionary keyed by cxx and nvcc.
-torch.utils.cpp_extension.CUDAExtension torch.utils.cpp_extension.CppExtension	extra_link_args	额外的链接器选项列表。	List of additional linker options.
-torch.utils.cpp_extension.CUDAExtension torch.utils.cpp_extension.CppExtension	include_dirs	额外的头文件搜索目录列表。	List of additional header search directories.
 torch.utils.cpp_extension.CUDAExtension torch.utils.cpp_extension.CppExtension torch.utils.cpp_extension.load torch.utils.cpp_extension.load_inline	name	扩展的 Python 模块名。	Python module name of the extension.
 torch.utils.cpp_extension.CUDAExtension torch.utils.cpp_extension.CppExtension	sources	源文件路径序列，每项对应一个编译单元。	Sequence of source paths, one per translation unit.
 torch.utils.cpp_extension.CppExtension	@return	返回带有 C++ 构建配置的 setuptools.Extension 对象，供 ext_modules 使用。实际编译由 BuildExtension 执行。	Returns a setuptools.Extension object with C++ build metadata for ext_modules. BuildExtension performs the compilation.
 torch.utils.cpp_extension.include_paths	@return	返回扩展编译所需的头文件目录列表，包含兼容层、Jittor 和 Python 的头文件路径。	Returns a list of header search directories for the compatibility layer, Jittor and Python.
-torch.utils.cpp_extension.include_paths	cuda	是否追加配置中的 CUDA 工具包头文件目录。	Whether to append configured CUDA toolkit include directories.
+torch.utils.cpp_extension.include_paths torch.utils.cpp_extension.library_paths	device_type	目标设备类型，默认为 cpu，设为 cuda 时追加 CUDA 工具包目录。	Target device type, defaulting to cpu; cuda appends CUDA toolkit directories.
+torch.utils.cpp_extension.include_paths torch.utils.cpp_extension.library_paths	torch_include_dirs	是否包含兼容层与 Jittor 核心的头或库目录。	Whether to include compatibility-layer and Jittor core header or library directories.
 torch.utils.cpp_extension.is_ninja_available	@return	成功执行 ninja --version 时返回 True，命令不存在或执行失败时返回 False。	Returns True if ninja --version succeeds and False if the command is missing or fails.
 torch.utils.cpp_extension.library_paths	@return	返回 Jittor 核心库目录列表，可供扩展链接时搜索库文件。	Returns a list of Jittor core library directories for the extension linker.
-torch.utils.cpp_extension.library_paths	cuda	是否追加配置中的 CUDA 库目录。	Whether to append configured CUDA library directories.
+torch.utils.cpp_extension.library_paths	cross_target_platform	交叉编译目标平台名称，如 windows，默认 None 表示当前主机平台。	Cross-compilation target platform name such as windows, or None for the host platform.
 torch.utils.cpp_extension.load	@return	使用 Jittor 兼容层构建并返回导入的扩展模块。同名模块已从另一文件导入时拒绝覆盖。	Builds with the Jittor compatibility layer and returns the imported extension module. Refuses to replace a module loaded under the same name from another file.
 torch.utils.cpp_extension.load torch.utils.cpp_extension.load_inline	build_directory	存放构建产物的目录，省略时使用按扩展名划分的缓存目录。	Build output directory. Defaults to an extension-specific cache directory.
 torch.utils.cpp_extension.load	cache_path_aliases	路径前缀到稳定标识的字典或二元组序列，用于统一缓存键中的路径。	Mapping or sequence of pairs from path prefixes to stable tokens for normalizing cache keys.
+torch.utils.cpp_extension.load	define_macros	预处理宏列表，可包含宏名和 (名称, 值) 二元组。	Preprocessor definitions as macro names or (name, value) pairs.
 torch.utils.cpp_extension.load torch.utils.cpp_extension.load_inline	extra_cflags	额外的 C++ 编译器选项列表。	List of additional C++ compiler flags.
 torch.utils.cpp_extension.load torch.utils.cpp_extension.load_inline	extra_cuda_cflags	额外的 CUDA 编译器选项列表。	List of additional CUDA compiler flags.
 torch.utils.cpp_extension.load torch.utils.cpp_extension.load_inline	extra_include_paths	额外的头文件搜索目录列表。	List of additional header search directories.
 torch.utils.cpp_extension.load torch.utils.cpp_extension.load_inline	extra_ldflags	额外的链接器选项列表。	List of additional linker options.
+torch.utils.cpp_extension.load torch.utils.cpp_extension.load_inline	extra_sycl_cflags	SYCL 编译器选项兼容参数。	Compatibility option for additional SYCL compiler flags.
 torch.utils.cpp_extension.load	force	是否强制构建并跳过已加载模块的直接复用。	Whether to force a build and bypass direct reuse of an already loaded module.
 torch.utils.cpp_extension.load torch.utils.cpp_extension.load_inline	import_identity	隔离 Python 导入缓存的可选点分模块名，至少包含两段且末段必须为 name。	Optional dotted module name for isolating the Python import cache. It must have at least two components and end in name.
+torch.utils.cpp_extension.load torch.utils.cpp_extension.load_inline	is_python_module	是否将产物作为 Python 扩展模块编译导入。	Whether to build and import the target as a Python extension module.
+torch.utils.cpp_extension.load	is_standalone	独立可执行文件构建兼容标志。	Compatibility flag for standalone executable builds.
+torch.utils.cpp_extension.load torch.utils.cpp_extension.load_inline	keep_intermediates	是否保留中间构建产物。	Whether to keep intermediate build artifacts.
 torch.utils.cpp_extension.load	object_cache_dir	独立存放编译目标文件的可选缓存目录。	Optional separate cache directory for compiled object files.
 torch.utils.cpp_extension.load	sources	单个源文件路径字符串或 C++、CUDA 源文件路径序列。	A single source path string or sequence of C++ and CUDA source paths.
 torch.utils.cpp_extension.load torch.utils.cpp_extension.load_inline	verbose	是否输出详细的构建信息。	Whether to print detailed build information.
+torch.utils.cpp_extension.load torch.utils.cpp_extension.load_inline	with_cuda	兼容选项，指定是否启用 CUDA 构建路径。	Compatibility option controlling whether CUDA build paths are enabled.
+torch.utils.cpp_extension.load torch.utils.cpp_extension.load_inline	with_sycl	SYCL 构建兼容选项。	Compatibility option for SYCL builds.
 torch.utils.cpp_extension.load_inline	@return	将内联源码写入构建目录，调用 load 编译并返回导入的扩展模块。	Writes inline sources to the build directory, compiles them with load and returns the imported extension module.
 torch.utils.cpp_extension.load_inline	cpp_sources	C++ 源码字符串或序列，多段源码合并到一个文件。	C++ source string or sequence joined into a single file.
 torch.utils.cpp_extension.load_inline	cuda_sources	CUDA 源码字符串或序列，每段写入独立的 cu 文件。	CUDA source string or sequence, with each fragment written to a separate cu file.
 torch.utils.cpp_extension.load_inline	functions	需要自动生成绑定的函数名、名称序列或以名称为键的字典。	Function name, sequence of names or dictionary keyed by function name for automatic bindings.
-torch.utils.cpp_extension.load_inline	with_cuda	兼容选项，当前忽略。是否写出 CUDA 文件由 cuda_sources 决定。	Ignored compatibility option. cuda_sources determines whether CUDA files are written.
+torch.utils.cpp_extension.load_inline	no_implicit_headers	为真时不自动追加默认扩展头文件。	When True, skips automatically inserting default extension headers.
+torch.utils.cpp_extension.load_inline	sycl_sources	SYCL 源码兼容参数。	Compatibility option for inline SYCL source strings.
+torch.utils.cpp_extension.load_inline	use_pch	预编译头兼容选项。	Compatibility option for precompiled headers.
+torch.utils.cpp_extension.load_inline	with_pytorch_error_handling	自动绑定函数的异常包装兼容选项。	Compatibility option for PyTorch error handling in generated bindings.
 torch.utils.cpp_extension.verify_ninja_availability	@return	Ninja 版本查询成功时返回 None，找不到命令或命令失败时抛出 RuntimeError。	Returns None if the Ninja version query succeeds. A missing or failing command raises RuntimeError.
 torch.utils.data.ConcatDataset	@return	返回长度为各数据集长度之和的可索引数据集。按累计长度定位子集及局部索引，支持从末尾计数的负索引。	Returns an indexable dataset whose length is the sum of the input lengths. Cumulative sizes map each index to its source and local offset. Negative indices count from the end.
 torch.utils.data.ConcatDataset	datasets	按拼接顺序给出的可迭代对象，各数据集需支持长度查询和索引访问。	Iterable of datasets in concatenation order, each supporting length and indexing.

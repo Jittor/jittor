@@ -306,9 +306,44 @@ class EventList(list):
                             top_level_events_only=top_level_events_only, time_unit=time_unit)
 
     def export_chrome_trace(self, path):
-        if self._profiler is None:
-            raise RuntimeError("this EventList has no profile to export")
-        return self._profiler.export_chrome_trace(path)
+        import json
+
+        device_name = "cuda" if not self._use_device else self._use_device
+        entries = []
+        next_id = 0
+        for evt in self:
+            trace_name = getattr(evt, "trace_name", getattr(evt, "name", None))
+            if trace_name is None:
+                continue
+            tid = (
+                evt.thread
+                if not getattr(evt, "is_remote", False)
+                else f" node_id:{evt.node_id}, thread_id:{evt.thread} "
+            )
+            entries.append({
+                "name": trace_name,
+                "ph": "X",
+                "ts": evt.time_range.start,
+                "dur": evt.time_range.elapsed_us(),
+                "tid": tid,
+                "pid": "CPU functions",
+                "args": {},
+            })
+            for _ in getattr(evt, "kernels", ()):
+                entries.append({
+                    "name": trace_name,
+                    "ph": "s",
+                    "ts": evt.time_range.start,
+                    "tid": evt.thread,
+                    "pid": "CPU functions",
+                    "id": next_id,
+                    "cat": f"cpu_to_{device_name}",
+                    "args": {},
+                })
+                next_id += 1
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(entries, f)
+        return None
 
     def supported_export_stacks_metrics(self):
         return ["self_cpu_time_total", "self_cuda_time_total", "self_xpu_time_total",
