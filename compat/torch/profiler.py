@@ -254,7 +254,7 @@ class profile:
         else:
             with open(path, "w") as f:
                 json.dump(trace, f)
-        return path
+        return None
 
     def export_stacks(self, path, metric="self_cpu_time_total"):
         parent = os.path.dirname(os.path.abspath(path))
