@@ -9,6 +9,7 @@ from jittor._core.dtypes import dtype_name
 from jittor._runtime.graph_replay import _module_regions
 from .frontend import _default_tensor_dtype, make_parameter_type, tensor_frontend
 from .parameter_containers import make_parameter_containers
+from jittor.nn.modules.container import _is_data_descriptor
 from .nn_adoption import (
     _init_group_norm, _init_instance_norm, _instance_norm_execute,
     _reset_multihead_parameters, _recurrent_all_weights,
@@ -61,6 +62,15 @@ def module_setattr(module, name, value):
     is_buffer_wrapper = getattr(tv, "_torch_is_buffer", False)
     is_mod = isinstance(value, owner.native_module)
     is_var = is_param or tv is owner.tensor_type or isinstance(value, owner.var_type)
+    if (
+        not is_param
+        and not is_mod
+        and not is_buffer_wrapper
+        and name not in attributes
+        and _is_data_descriptor(type(module), name)
+    ):
+        object.__setattr__(module, name, value)
+        return
     validate_module_setattr_overwrite(owner, attributes, name, tv, is_param, is_var, is_mod, is_buffer_wrapper)
     if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
         object.__setattr__(module, name, value)
@@ -187,6 +197,12 @@ def module_init(module, *args, **kwargs):
 
 def register_full_backward_hook(module, hook, prepend=False):
     """Register a hook receiving this call's positional input and output gradients."""
+    if module._is_full_backward_hook is False:
+        raise RuntimeError(
+            "Cannot use both regular backward hooks and full backward hooks on a single Module. "
+            "Please use only one of them."
+        )
+    module.__dict__["_is_full_backward_hook"] = True
     return module._add_hook("_full_backward_hooks", hook, prepend=prepend)
 
 
@@ -251,7 +267,10 @@ class LayerInitializer:
         self.owner = owner
         self.native = native
         nn_mod = owner.backend.nn
-        self._sequential = native is getattr(nn_mod, "Sequential", None)
+        self._sequential = native in (
+            getattr(nn_mod, "Sequential", None),
+            getattr(nn_mod, "ModuleList", None),
+        )
         self._group_norm = native is getattr(nn_mod, "GroupNorm", None)
         self._conv1d = native is getattr(nn_mod, "Conv1d", None)
         self._is_embedding = native.__name__ == "Embedding"
@@ -521,7 +540,9 @@ class NNFrontendOwner:
         self.native_module = backend.nn.Module
         self.var_type = getattr(backend, "Var", ())
         self.sequential_type = getattr(backend.nn, "Sequential", ())
+        self.modulelist_type = getattr(backend.nn, "ModuleList", ())
         self._adapted_sequential_type = None
+        self._adapted_modulelist_type = None
         self.module_or_var = (
             (self.native_module, self.var_type)
             if isinstance(self.var_type, type)
@@ -625,6 +646,8 @@ class NNFrontendOwner:
         self.adapters[native] = adapted
         if native is self.sequential_type:
             self._adapted_sequential_type = adapted
+        elif native is self.modulelist_type:
+            self._adapted_modulelist_type = adapted
         return adapted
 
     def copy_module(self, source, name):

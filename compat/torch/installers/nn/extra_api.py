@@ -96,8 +96,13 @@ def fuse_linear_bn_weights(linear_w, linear_b, bn_rm, bn_rv, bn_eps, bn_w, bn_b)
 def fuse_linear_bn_eval(linear, bn):
     if linear.training or bn.training:
         raise AssertionError("Fusion only for eval!")
+    if linear.out_features != bn.num_features and bn.num_features != 1:
+        raise AssertionError(
+            f"To fuse, linear.out_features == bn.num_features or bn.num_features == 1, "
+            f"got linear.out_features={linear.out_features} and bn.num_features={bn.num_features}"
+        )
     if bn.running_mean is None or bn.running_var is None:
-        raise AssertionError("BatchNorm running statistics are required")
+        raise AssertionError("bn.running_mean and bn.running_var must not be None")
     fused = _copy.deepcopy(linear)
     fused.weight, fused.bias = fuse_linear_bn_weights(
         fused.weight, fused.bias, bn.running_mean, bn.running_var,
@@ -1804,6 +1809,16 @@ def _linear(input, weight, bias=None):
     if hasattr(weight, "ndim") and weight.ndim == 1:
         out = (input * weight).sum(-1)
         return out if bias is None else out + bias
+    from jittor._core.hooks import _LegacyLinearAddmm, _legacy_bwd_hook_active
+    if (
+        _legacy_bwd_hook_active.get()
+        and getattr(input, "ndim", 0) == 2
+        and getattr(weight, "ndim", 0) == 2
+    ):
+        wt = weight.transpose(0, 1)
+        if bias is not None:
+            return _LegacyLinearAddmm()(bias, input, wt)
+        return jt.matmul(input, wt)
     return _jt_linear(input, weight, bias)
 
 
@@ -2386,6 +2401,9 @@ def _api_flex_mod_noop_mask(*args, **kwargs):
     return None
 
 
+_NOT_INVERTIBLE = object()
+
+
 def _validate_parametrization_module(parametrization, reference, *, is_first=True):
     ref_shape = tuple(reference.shape)
     ref_dtype = _dtype_to_str(reference.dtype)
@@ -2407,22 +2425,33 @@ def _validate_parametrization_module(parametrization, reference, *, is_first=Tru
                     f"expected {ref_dtype}, got {_dtype_to_str(fwd.dtype)}"
                 )
             if hasattr(parametrization, "right_inverse"):
-                inv = parametrization.right_inverse(fwd)
-                if not isinstance(inv, jt.Var):
-                    raise TypeError("right_inverse of an appended parametrization must return a single Tensor")
-                if tuple(inv.shape) != ref_shape:
-                    raise ValueError(
-                        f"right_inverse of an appended parametrization must preserve shape: "
-                        f"expected {ref_shape}, got {tuple(inv.shape)}"
-                    )
-                if _dtype_to_str(inv.dtype) != ref_dtype:
-                    raise ValueError(
-                        f"right_inverse of an appended parametrization must preserve dtype: "
-                        f"expected {ref_dtype}, got {_dtype_to_str(inv.dtype)}"
-                    )
+                try:
+                    inv = parametrization.right_inverse(fwd)
+                except NotImplementedError:
+                    inv = _NOT_INVERTIBLE
+                if inv is not _NOT_INVERTIBLE:
+                    if not isinstance(inv, jt.Var):
+                        raise TypeError("right_inverse of an appended parametrization must return a single Tensor")
+                    if tuple(inv.shape) != ref_shape:
+                        raise ValueError(
+                            f"right_inverse of an appended parametrization must preserve shape: "
+                            f"expected {ref_shape}, got {tuple(inv.shape)}"
+                        )
+                    if _dtype_to_str(inv.dtype) != ref_dtype:
+                        raise ValueError(
+                            f"right_inverse of an appended parametrization must preserve dtype: "
+                            f"expected {ref_dtype}, got {_dtype_to_str(inv.dtype)}"
+                        )
             return None
+        has_inv = False
+        origs = _NOT_INVERTIBLE
         if hasattr(parametrization, "right_inverse"):
-            origs = parametrization.right_inverse(reference)
+            try:
+                origs = parametrization.right_inverse(reference)
+                has_inv = True
+            except NotImplementedError:
+                origs = _NOT_INVERTIBLE
+        if has_inv:
             if isinstance(origs, jt.Var):
                 if _dtype_to_str(origs.dtype) != ref_dtype:
                     raise ValueError(
@@ -2439,7 +2468,6 @@ def _validate_parametrization_module(parametrization, reference, *, is_first=Tru
             else:
                 raise TypeError("right_inverse must return a Tensor or a non-empty sequence of Tensors")
         else:
-            origs = None
             fwd = parametrization(reference)
         if not isinstance(fwd, jt.Var):
             raise ValueError(
@@ -2478,12 +2506,20 @@ class _ParametrizationList(nn.Module):
             self.add_module(str(idx), mod)
         first = modules[0]
         parameter = get_install_context(jt).target_namespace.nn.Parameter
-        if hasattr(first, "right_inverse"):
+        has_inv = False
+        origs = _NOT_INVERTIBLE
+        if hasattr(first, "right_inverse") and precomputed_origs is not _NOT_INVERTIBLE:
             if precomputed_origs is not None:
                 origs = precomputed_origs
+                has_inv = True
             else:
-                with jt.no_grad():
-                    origs = first.right_inverse(original)
+                try:
+                    with jt.no_grad():
+                        origs = first.right_inverse(original)
+                    has_inv = True
+                except NotImplementedError:
+                    origs = _NOT_INVERTIBLE
+        if has_inv:
             if isinstance(origs, jt.Var):
                 self.is_tensor = True
                 if isinstance(original, jt.Var):
@@ -2560,10 +2596,11 @@ class _ParametrizationList(nn.Module):
             cur = value
             for idx in range(len(self._modules) - 1, -1, -1):
                 mod = getattr(self, str(idx))
-                if hasattr(mod, "right_inverse"):
-                    cur = mod.right_inverse(cur)
-                elif idx == 0 and not self.is_tensor:
-                    raise NotImplementedError(f"{type(mod).__name__} does not implement right_inverse")
+                if not hasattr(mod, "right_inverse"):
+                    raise RuntimeError(
+                        f"parametrization {type(mod).__name__} does not implement right_inverse."
+                    )
+                cur = mod.right_inverse(cur)
             if self.is_tensor:
                 self.original.copy_(cur)
             else:
@@ -2653,6 +2690,11 @@ def _api_parametrize_register_parametrization(module, tensor_name, parametrizati
         owner.parametrizations[tensor_name].right_inverse(value)
 
     delattr(module, tensor_name)
+    mod_attrs = module.__dict__
+    mod_attrs.get("_parameter_names", set()).discard(tensor_name)
+    mod_attrs.get("_non_parameter_names", set()).discard(tensor_name)
+    mod_attrs.get("_buffer_names", set()).discard(tensor_name)
+    mod_attrs.get("_non_persistent_buffer_names", set()).discard(tensor_name)
     setattr(type(module), tensor_name, property(get_tensor, set_tensor))
     module.parametrizations[tensor_name] = plist
     return module
@@ -2668,7 +2710,10 @@ def _api_parametrize_remove_parametrizations(module, tensor_name, leave_parametr
     is_persistent = bool(getattr(parameters, "_is_persistent", True))
     if not leave_parametrized:
         if not getattr(parameters, "is_tensor", False) or not hasattr(parameters, "original"):
-            raise ValueError("Weight normalization requires leave_parametrized=True")
+            raise ValueError(
+                "Cannot leave unparametrized (`leave_parametrized=False`) a tensor "
+                "that is parametrized in terms of a sequence of tensors."
+            )
         restored = parameters.original
     else:
         with jt.no_grad():
@@ -2689,11 +2734,12 @@ def _api_parametrize_remove_parametrizations(module, tensor_name, leave_parametr
                     orig.requires_grad_(req_grad)
             restored = orig
         else:
-            req_grad = (
-                parameters.original.requires_grad
-                if hasattr(parameters, "original")
-                else parameters.original1.requires_grad
+            ref_orig = getattr(
+                parameters,
+                "original",
+                getattr(parameters, "original1", getattr(parameters, "original0", computed)),
             )
+            req_grad = ref_orig.requires_grad
             with jt.no_grad():
                 restored = computed.detach().clone() if is_buffer else parameter(computed, requires_grad=req_grad)
     load_hook = getattr(parameters, "load_hook", None)
@@ -2792,29 +2838,11 @@ class _WeightNormParameters(nn.Module):
 def _api_parametrizations_weight_norm(module, name="weight", dim=0):
     if _api_parametrize_is_parametrized(module, name):
         raise ValueError(f"Weight normalization already exists on {name}")
-    weight = module._parameters.get(name)
-    if not isinstance(weight, jt.Var):
-        raise ValueError(f"Module does not have a parameter named {name}")
-    already_parametrized = _api_parametrize_is_parametrized(module)
-    if not already_parametrized and hasattr(module, "parametrizations"):
-        raise ValueError("Module already has an attribute named parametrizations")
     context = get_install_context(jt)
     adapt = context.state["nn_class_adapter"]
-    parameters = adapt(_WeightNormParameters)(weight, adapt(_WeightNorm)(dim))
-    if not already_parametrized:
-        base = type(module)
-        parametrized = type(f"Parametrized{base.__name__}", (base,), {
-            "__slots__": (),
-            "_jittor_weight_norm_base": base,
-        })
-        module.parametrizations = context.target_namespace.nn.ModuleDict()
-        object.__setattr__(module, "__class__", parametrized)
-
-    def get_weight(owner):
-        return owner.parametrizations[name]()
-
-    def set_weight(owner, value):
-        owner.parametrizations[name].right_inverse(value)
+    _api_parametrize_register_parametrization(
+        module, name, adapt(_WeightNorm)(dim), unsafe=True
+    )
 
     def load_legacy_state(state, prefix, *_):
         gain, direction = prefix + name + "_g", prefix + name + "_v"
@@ -2823,10 +2851,9 @@ def _api_parametrizations_weight_norm(module, name="weight", dim=0):
             state[stem + ".original0"] = state.pop(gain)
             state[stem + ".original1"] = state.pop(direction)
 
-    delattr(module, name)
-    setattr(type(module), name, property(get_weight, set_weight))
-    module.parametrizations[name] = parameters
-    parameters.load_hook = module._register_load_state_dict_pre_hook(load_legacy_state)
+    module.parametrizations[name].load_hook = module._register_load_state_dict_pre_hook(
+        load_legacy_state
+    )
     return module
 
 

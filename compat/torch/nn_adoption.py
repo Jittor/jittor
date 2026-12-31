@@ -259,9 +259,11 @@ def sequential_module_setattr_step(module, owner, attributes, name, value, tv):
         object.__setattr__(module, name, value)
         return True, False
     mod_cls = type(module)
-    is_stock_seq = (
-        mod_cls is owner._adapted_sequential_type
-        or mod_cls is owner.sequential_type
+    is_stock_seq = mod_cls in (
+        owner._adapted_sequential_type,
+        owner.sequential_type,
+        owner._adapted_modulelist_type,
+        owner.modulelist_type,
     )
     if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
         if is_stock_seq:

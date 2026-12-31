@@ -258,6 +258,10 @@ can also be None)::
         tape_together(taped_inputs, taped_outputs, self._grad)
         if taped_inputs:
             self._rebind_saved_inputs(taped_inputs, input_sources)
+        from .hooks import _legacy_bwd_hook_active
+        if _legacy_bwd_hook_active.get() and taped_outputs:
+            for _out_var in taped_outputs:
+                _out_var._legacy_op_inputs = args
         return result
 
     def _rebind_saved_inputs(self, taped_inputs, input_sources=None):
