@@ -1,4 +1,6 @@
 #pragma once
+#include <algorithm>
+#include <memory>
 #include <unordered_map>
 #include <string>
 #include <acl/acl.h>
@@ -31,6 +33,27 @@ namespace jittor
 
     aclError CreateFakeTransAclTensor(std::vector<int64_t> &shape, void *deviceAddr, int64_t size,
                                       aclDataType dataType, aclTensor **tensor, bool use_nchw = false, const Var* storage = nullptr);
+
+    // CANN takes ownership of each member on successful list creation.
+    // Detach exactly those slots before cleanupDesc can recycle them. On
+    // failure the runner still owns every descriptor.
+    using AclTensorListPtr = std::unique_ptr<aclTensorList, decltype(&aclDestroyTensorList)>;
+    inline AclTensorListPtr take_tensor_list(aclTensorList *list,
+                                            std::vector<aclTensor *> &slots,
+                                            size_t first = 0)
+    {
+        USER_CHECK(list != nullptr) << "ACL tensor list creation failed";
+        std::fill(slots.begin() + first, slots.end(), nullptr);
+        return AclTensorListPtr(list, aclDestroyTensorList);
+    }
+
+    using AclIntArrayPtr = std::unique_ptr<aclIntArray, decltype(&aclDestroyIntArray)>;
+    inline AclIntArrayPtr make_acl_int_array(const std::vector<int64_t> &values)
+    {
+        AclIntArrayPtr array(aclCreateIntArray(values.data(), values.size()), aclDestroyIntArray);
+        USER_CHECK(array != nullptr) << "ACL integer array creation failed";
+        return array;
+    }
 
     // Descriptor recycling for the per-operator launch path.
     //

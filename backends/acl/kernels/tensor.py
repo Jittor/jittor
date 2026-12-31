@@ -693,14 +693,46 @@ def _static_basic_view_index(index):
     return True
 
 
+def _partition_view(x, index):
+    """Keep single-axis training slices visible to core partition backward."""
+    if not isinstance(index, tuple) or not 1 < x.ndim <= 8 or len(index) > x.ndim:
+        return False
+    selected = False
+    for axis, item in enumerate(index):
+        if type(item) is slice:
+            if item.step is not None and (type(item.step) is not int or item.step != 1):
+                return False
+            if item.start is None and item.stop is None:
+                continue
+            # split/chunk use aligned bounds. Classify the actual interval
+            # after clipping, leaving empty selections to basic slicing.
+            if type(item.start) is not int or type(item.stop) is not int:
+                return False
+            extent = int(x.shape[axis])
+            if extent <= 0:
+                return False
+            start, stop, _ = item.indices(extent)
+            width = stop - start
+            if width <= 0 or start % width or extent % width:
+                return False
+        elif type(item) is not int:
+            return False
+        if selected:
+            return False
+        selected = True
+    return selected and _jittor_dtype_name(x.dtype) in ("float16", "bfloat16", "float32")
+
+
 def getitem_acl(x, slices, return_x=None):
     if return_x is not None:
         return None
     if (jt.flags.no_grad or x.is_stop_grad()) and _static_basic_view_index(slices):
         # GetitemOp already carries positive strides and the storage offset.
         # The public indexing owner records writeback to the base afterwards.
-        # Inference needs neither a SliceV2 copy nor a generated gradient;
-        # training keeps the existing Concat gradient for last-axis slices.
+        return jt.core.ops.getitem(x, slices)
+    if _partition_view(x, slices):
+        # SliceV2's per-output padding hides sibling slices from autograd.
+        # Native views retain offsets/strides, including for x[:, :, i].
         return jt.core.ops.getitem(x, slices)
     selected = single_axis_gather_acl(x, slices)
     if selected is not None:

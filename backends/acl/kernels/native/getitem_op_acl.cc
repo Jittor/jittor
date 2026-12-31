@@ -1,4 +1,3 @@
-#pragma once
 #include <acl/acl.h>
 #include <acl/acl_op_compiler.h>
 #include <Python.h>
@@ -57,23 +56,10 @@ namespace jittor
     void IndexOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto input_num = in_.size();
-        struct TensorListGuard {
-            aclTensorList *list = nullptr;
-            std::vector<aclTensor *> *owned = nullptr;
-            ~TensorListGuard() {
-                if (list) {
-                    if (owned && owned->size() > 1) {
-                        std::fill(owned->begin() + 1, owned->end(), nullptr);
-                    }
-                    aclDestroyTensorList(list);
-                }
-            }
-        } indexTensorListGuard{
-            aclCreateTensorList(&inputTensors[1], input_num - 1),
-            &inputTensors,
-        };
-        USER_CHECK(indexTensorListGuard.list != nullptr) << "ACL Index tensor list creation failed";
-        ret = aclnnIndexGetWorkspaceSize(inputTensors[0], indexTensorListGuard.list, outputTensors[0], &workspaceSize, &executor);
+        USER_CHECK(input_num > 1) << "ACL indexing requires at least one index";
+        auto indices = take_tensor_list(
+            aclCreateTensorList(inputTensors.data() + 1, input_num - 1), inputTensors, 1);
+        ret = aclnnIndexGetWorkspaceSize(inputTensors[0], indices.get(), outputTensors[0], &workspaceSize, &executor);
 
         launch(ret, aclnnIndex, true);
         return;
@@ -294,11 +280,15 @@ namespace jittor
     void SliceV2OpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto attr = dynamic_cast<StrideAttr *>(op_attr.get());
-        auto begins = aclCreateIntArray(attr->begins.data(), attr->begins.size());
-        auto ends = aclCreateIntArray(attr->ends.data(), attr->ends.size());
-        auto steps = aclCreateIntArray(attr->steps.data(), attr->steps.size());
-        auto axes = aclCreateIntArray(attr->axes.data(), attr->axes.size());
-        ret = aclnnSliceV2GetWorkspaceSize(inputTensors[0], begins, ends, axes, steps, outputTensors[0], &workspaceSize, &executor);
+        USER_CHECK(attr && attr->begins.size() == attr->axes.size()
+                   && attr->ends.size() == attr->axes.size()
+                   && attr->steps.size() == attr->axes.size())
+            << "ACL slice requires one begin, end and step per axis";
+        auto begins = make_acl_int_array(attr->begins);
+        auto ends = make_acl_int_array(attr->ends);
+        auto steps = make_acl_int_array(attr->steps);
+        auto axes = make_acl_int_array(attr->axes);
+        ret = aclnnSliceV2GetWorkspaceSize(inputTensors[0], begins.get(), ends.get(), axes.get(), steps.get(), outputTensors[0], &workspaceSize, &executor);
 
         launch(ret, aclnnSliceV2, true);
 
@@ -320,13 +310,10 @@ namespace jittor
         // stale buffer -> wrong, run-order-dependent gradients.
         auto input_num = in_.size();
         zeroOutput(0);
-        std::vector<aclTensor *> indexTensorList = {};
-        for (int i = 1; i < input_num; i++)
-        {
-            indexTensorList.push_back(inputTensors[i]);
-        }
-        auto indexTensorListInput = aclCreateTensorList(&indexTensorList[0], input_num - 1);
-        ret = aclnnIndexPutImplGetWorkspaceSize(outputTensors[0], indexTensorListInput, inputTensors[0], accumulate, true, &workspaceSize, &executor);
+        USER_CHECK(input_num > 1) << "ACL indexing requires at least one index";
+        auto indexTensorListInput = take_tensor_list(
+            aclCreateTensorList(inputTensors.data() + 1, input_num - 1), inputTensors, 1);
+        ret = aclnnIndexPutImplGetWorkspaceSize(outputTensors[0], indexTensorListInput.get(), inputTensors[0], accumulate, true, &workspaceSize, &executor);
 
         launch(ret, aclnnIndexPutImpl, true);
 
@@ -479,6 +466,10 @@ namespace jittor
     void StridedSliceAssignV2OpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto attr = dynamic_cast<StrideAttr *>(op_attr.get());
+        USER_CHECK(attr && attr->begins.size() == attr->axes.size()
+                   && attr->ends.size() == attr->axes.size()
+                   && attr->steps.size() == attr->axes.size())
+            << "ACL slice requires one begin, end and step per axis";
         if (jt_name == "stridedsliceassignv2_grad")
         {
             zeroOutput(0);
@@ -555,43 +546,26 @@ namespace jittor
             if (in_[0]->num == 0)
                 return;
             int64_t storage_len = out_[0]->num;
-            aclTensor *dst_view = aclCreateTensor(
-                view_shape.data(), rank, get_dtype(out_[0]->dtype()),
-                view_strides.data(), view_offset, aclFormat::ACL_FORMAT_ND,
-                &storage_len, 1, out_[0]->mem_ptr);
+            std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)> dst_view(
+                aclCreateTensor(view_shape.data(), rank, get_dtype(out_[0]->dtype()),
+                                view_strides.data(), view_offset, aclFormat::ACL_FORMAT_ND,
+                                &storage_len, 1, out_[0]->mem_ptr), aclDestroyTensor);
             if (dst_view)
             {
                 ret = aclnnInplaceCopyGetWorkspaceSize(
-                    dst_view, inputTensors[0], &workspaceSize, &executor);
-                try {
-                    launch(ret, aclnnInplaceCopy, true);
-                } catch (...) {
-                    aclDestroyTensor(dst_view);
-                    throw;
-                }
-                aclDestroyTensor(dst_view);
+                    dst_view.get(), inputTensors[0], &workspaceSize, &executor);
+                launch(ret, aclnnInplaceCopy, true);
                 return;
             }
         }
-        auto begins = aclCreateIntArray(attr->begins.data(), attr->begins.size());
-        auto ends = aclCreateIntArray(attr->ends.data(), attr->ends.size());
-        auto steps = aclCreateIntArray(attr->steps.data(), attr->steps.size());
-        auto axes = aclCreateIntArray(attr->axes.data(), attr->axes.size());
-        ret = aclnnStridedSliceAssignV2GetWorkspaceSize(outputTensors[0], inputTensors[0], begins, ends, steps, axes, &workspaceSize, &executor);
-        try {
-            launch(ret, aclnnStridedSliceAssignV2, true);
-        } catch (...) {
-            if (begins) aclDestroyIntArray(begins);
-            if (ends) aclDestroyIntArray(ends);
-            if (steps) aclDestroyIntArray(steps);
-            if (axes) aclDestroyIntArray(axes);
-            throw;
-        }
-        if (begins) aclDestroyIntArray(begins);
-        if (ends) aclDestroyIntArray(ends);
-        if (steps) aclDestroyIntArray(steps);
-        if (axes) aclDestroyIntArray(axes);
-
+        auto begins = make_acl_int_array(attr->begins);
+        auto ends = make_acl_int_array(attr->ends);
+        auto steps = make_acl_int_array(attr->steps);
+        auto axes = make_acl_int_array(attr->axes);
+        ret = aclnnStridedSliceAssignV2GetWorkspaceSize(
+            outputTensors[0], inputTensors[0], begins.get(), ends.get(), steps.get(), axes.get(),
+            &workspaceSize, &executor);
+        launch(ret, aclnnStridedSliceAssignV2, true);
         return;
     }
 }

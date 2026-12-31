@@ -1,6 +1,7 @@
 #include "native_indexing_op_acl.h"
 #include <limits>
 #include "acl_jittor.h"
+#include "base_op.h"
 #include "ops/composite/getitem_op.h"
 #include "ops/composite/setitem_op.h"
 #include "runtime/async_exec.h"
@@ -17,6 +18,7 @@ using acl_indexing::SliceSpec;
 
 struct PreparedIndex {
     CopyPlan copies;
+    std::vector<int64_t> view_strides;
     bool skip_selection = false;
     bool skip_base = false;
 };
@@ -294,8 +296,48 @@ string prepare_setitem(SetitemOp* op, PreparedIndex& prepared, bool check_storag
     if (acl_indexing::overlaps(address(value), plan.source_offset, plan.source_end,
                                address(output), target_begin, target_end))
         return "setitem output would overwrite unread assignment values";
+    // make_set_plan has proved the byte interval in bounds. Keep the
+    // uncollapsed strides only for exact, non-broadcast dense writes with
+    // enough disjoint runs to amortize a kernel launch.
+    const auto dtype = value->dtype();
+    if (value_shape == selection.shape && value_shape.size() <= 8 &&
+        (dtype == ns_float32 || dtype == ns_float16 || dtype == ns_bfloat16) &&
+        static_cast<size_t>(value->size) / plan.block_bytes >= 32) {
+        for (auto stride : selection.strides) {
+            if (!stride || stride > static_cast<size_t>(std::numeric_limits<int64_t>::max()))
+                return {};
+        }
+        for (auto stride : selection.strides)
+            prepared.view_strides.push_back(stride / selection.element_bytes);
+    }
     return {};
 }
+
+// The base (including a gradient's zero producer) is already ordered on
+// aclstream. Write just the selected region, preserving every other element.
+struct StridedSetitemCopy final : BaseOpRunner {
+    const PreparedIndex& index;
+
+    explicit StridedSetitemCopy(const PreparedIndex& index)
+        : BaseOpRunner("InplaceCopy"), index(index) {}
+
+    void setupOutputDesc() override {
+        auto* dst = out_[0];
+        const auto& shape = inputShapes[0];
+        const int64_t storage = dst->num;
+        outputTensors.resize(1, nullptr);
+        outputTensors[0] = aclCreateTensor(
+            shape.data(), shape.size(), get_dtype(dst->dtype()), index.view_strides.data(),
+            index.copies.target_offset / dst->dsize(), ACL_FORMAT_ND, &storage, 1, dst->mem_ptr);
+        USER_CHECK(outputTensors[0]) << "ACL setitem view creation failed";
+    }
+
+    void executeOp(AclOpRegistry::const_iterator&) override {
+        ret = aclnnInplaceCopyGetWorkspaceSize(outputTensors[0], inputTensors[0],
+                                               &workspaceSize, &executor);
+        launch(ret, aclnnInplaceCopy, false);
+    }
+};
 
 void copy_region(Var* source, Var* target, size_t source_offset, size_t target_offset, size_t bytes) {
     if (!bytes) return;
@@ -353,7 +395,13 @@ void exec_native_acl_setitem(Op* base) {
         copy_region(op->input(0), op->output(0), 0, 0, op->input(0)->size);
         copied = true;
     }
-    if (!prepared.skip_selection)
+    if (!prepared.view_strides.empty()) {
+        StridedSetitemCopy runner(prepared);
+        runner.add(op->input(1), true);
+        runner.add(op->output(0), false);
+        runner.run();
+        copied = true;
+    } else if (!prepared.skip_selection)
         acl_indexing::for_each_copy(prepared.copies, [&](size_t source, size_t target, size_t bytes) {
             copy_region(op->input(1), op->output(0), source, target, bytes);
             copied = true;

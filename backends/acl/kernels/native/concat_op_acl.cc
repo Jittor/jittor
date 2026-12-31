@@ -1,4 +1,3 @@
-#pragma once
 #include <acl/acl.h>
 #include <acl/acl_op_compiler.h>
 #include <Python.h>
@@ -39,31 +38,12 @@ namespace jittor
     {
         auto input_num = in_.size();
         USER_CHECK(input_num > 0) << "ACL Concat requires at least one input tensor";
-        std::vector<aclTensor *> concatTensorList;
-        concatTensorList.reserve(input_num);
-        for (size_t i = 0; i < input_num; i++)
-        {
-            concatTensorList.push_back(inputTensors[i]);
-        }
-        // aclDestroyTensorList also destroys every aclTensor* inside the list;
-        // detach inputTensors before destruction so BaseOpRunner::cleanupDesc
-        // never recycles or double-destroys already-freed descriptors.
-        struct TensorListGuard {
-            aclTensorList *list = nullptr;
-            std::vector<aclTensor *> *owned = nullptr;
-            ~TensorListGuard() {
-                if (list) {
-                    if (owned) std::fill(owned->begin(), owned->end(), nullptr);
-                    aclDestroyTensorList(list);
-                }
-            }
-        } concatTensorListGuard{
-            aclCreateTensorList(concatTensorList.data(), input_num),
-            &inputTensors,
-        };
-        USER_CHECK(concatTensorListGuard.list != nullptr) << "ACL Concat tensor list creation failed";
+        auto tensors = take_tensor_list(
+            aclCreateTensorList(inputTensors.data(), input_num), inputTensors);
         auto attr = dynamic_cast<ConcatAttr *>(op_attr.get());
-        ret = aclnnCatGetWorkspaceSize(concatTensorListGuard.list, attr->dim, outputTensors[0], &workspaceSize, &executor);
+        USER_CHECK(attr && attr->tensorNum == static_cast<int64_t>(input_num))
+            << "ACL Concat requires matching tensor count";
+        ret = aclnnCatGetWorkspaceSize(tensors.get(), attr->dim, outputTensors[0], &workspaceSize, &executor);
         launch(ret, aclnnCat, true);
         return;
     }
@@ -76,10 +56,13 @@ namespace jittor
     {
         auto output_num = out_.size();
         auto attr = dynamic_cast<SplitWithSizeAttr *>(op_attr.get());
-        auto splitSize = aclCreateIntArray(attr->splitSize.data(), attr->splitSize.size());
-        auto tensorList = aclCreateTensorList(&outputTensors[0], output_num);
-        ret = aclnnSplitWithSizeGetWorkspaceSize(inputTensors[0], splitSize, attr->dim, tensorList, &workspaceSize, &executor);
-
+        USER_CHECK(attr && output_num && attr->splitSize.size() == output_num)
+            << "ACL SplitWithSize requires one size per output";
+        auto splitSize = make_acl_int_array(attr->splitSize);
+        auto tensors = take_tensor_list(
+            aclCreateTensorList(outputTensors.data(), output_num), outputTensors);
+        ret = aclnnSplitWithSizeGetWorkspaceSize(
+            inputTensors[0], splitSize.get(), attr->dim, tensors.get(), &workspaceSize, &executor);
         launch(ret, aclnnSplitWithSize, true);
         return;
     }
