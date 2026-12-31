@@ -113,12 +113,15 @@ class TestFsdpOptimizerRebinding:
             optimizer.step()
             group = optimizer.param_groups[0]
             moment, variance = group["m"][0], group["values"][0]
+            live = optimizer.state[old]
+            live["tag"] = 7
             new, state, lifetime = _rotation(old)
             refresh_optimizer_fsdp_params(optimizer, {id(state)})
             del old
             assert lifetime() is None, "the optimizer retained a superseded shard"
             assert group["params"][0] is new
             assert group["_torch_adam_params"][0] is new
+            assert optimizer.state[new] is live and live["tag"] == 7
             assert group["m"][0] is moment
             assert group["values"][0] is variance
             assert group["_torch_steps"] == [1]

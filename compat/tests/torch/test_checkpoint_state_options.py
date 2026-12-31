@@ -335,6 +335,7 @@ class TestCheckpointStateOptions(unittest.TestCase):
 
         stale = model.weight
         optim = torch.optim.AdamW([stale], lr=.025)
+        live_state = optim.state
         state = model._fsdp_state
         entry, = state.true_fsdp_params
         current = stale.detach().clone().requires_grad_(True)
@@ -342,11 +343,18 @@ class TestCheckpointStateOptions(unittest.TestCase):
         object.__setattr__(model, "weight", current)
         set_state_dict(model, optim, model_state_dict={},
                        optim_state_dict={"param_groups.weight.lr": .5, "state.weight.step": 2,
+                                         "state.weight.metadata.tag": 7,
                                          "state.weight.exp_avg": torch.ones_like(current),
                                          "state.weight.exp_avg_sq": torch.ones_like(current)},
                        options=StateDictOptions(flatten_optimizer_state_dict=True, strict=False))
         self.assertIs(optim.param_groups[0]["params"][0], current)
         self.assertEqual(optim.param_groups[0]["lr"], .5)
+        self.assertIs(optim.param_groups[0]["_torch_adam_params"][0], current)
+        self.assertIs(optim.state, live_state)
+        self.assertNotIn(stale, live_state)
+        self.assertIn(current, live_state)
+        self.assertEqual(live_state[current]["metadata"], {"tag": 7})
+        self.assertIs(live_state[current]["exp_avg"], optim.param_groups[0]["m"][0])
         restored = get_optimizer_state_dict(model, optim)["state"]["weight"]
         self.assertEqual(restored["step"].item(), 2)
         self.assert_tree(restored["exp_avg"], torch.ones_like(current))
