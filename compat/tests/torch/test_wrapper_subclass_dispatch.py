@@ -116,7 +116,9 @@ class TestWrapperSubclassAndDispatch(unittest.TestCase):
         aten = torch.ops.aten
         self.assertIs(aten.linear.default, aten.linear.default)
         self.assertIs(aten.slice.Tensor, aten.slice.Tensor)
-        self.assertIsNot(aten.slice.Tensor, aten.slice.default)
+        self.assertIsNot(aten.slice.Tensor, aten.slice.str)
+        with self.assertRaises(AttributeError):
+            _ = aten.slice.default
         table = {aten.linear.default: "lin", aten.slice.Tensor: "slice"}
         self.assertEqual(table[torch.ops.aten.linear.default], "lin")
         self.assertEqual(table[torch.ops.aten.slice.Tensor], "slice")

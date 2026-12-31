@@ -310,7 +310,7 @@ class TestIntegrationOverrides(unittest.TestCase):
         offsets = jt.array(np.array([2, 4], dtype="int32"))
         out = op(x, w, offsets)
         self.assertEqual(tuple(out.shape), (4, 3))
-        np.testing.assert_allclose(out.numpy(), np.full((4, 3), 2.0), rtol=1e-5)
+        np.testing.assert_allclose(out.detach().numpy(), np.full((4, 3), 2.0), rtol=1e-5)
 
 
 if __name__ == "__main__":

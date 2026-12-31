@@ -14,6 +14,7 @@ from ..transaction import (
     InstallTransaction, TransactionConflict, _call_locked,
     current_transaction, _MISSING,
 )
+from ._aten_signatures import SIGNATURES
 from ._library_aten_dispatch import _AtenOpOverloadProxy, _AtenOpProxy
 from ._library_dispatch import (
     _AutogradContext, _FAKE_ONLY_KEYS,
@@ -227,10 +228,24 @@ class _OpNamespace:
             packets[name] = packet
         return packet
 
+    def __dir__(self):
+        names = set(super().__dir__())
+        if self._namespace == "aten":
+            def collect():
+                names.update(SIGNATURES.keys() & self._aten_proxies.keys())
+                names.update(key.partition(".")[0] for key in self._ops)
+            _call_locked(InstallTransaction._lock, collect)
+        return sorted(names)
+
     def _getattr_locked(self, name):
-        if object.__getattribute__(self, "_namespace") == "aten":
-            return self._get_aten_proxy_locked(name)
         ops = object.__getattribute__(self, "_ops")
+        if object.__getattribute__(self, "_namespace") == "aten":
+            # Retain lazy empty packets for unknown probes, but a Python
+            # frontend helper is never an ATen operator by virtue of its name.
+            if (name not in SIGNATURES and name in vars(_library_state()["torch_module"])
+                    and name not in ops and not any(k.startswith(name + ".") for k in ops)):
+                return _MISSING
+            return self._get_aten_proxy_locked(name)
         if name in ops:
             return ops[name]
         prefix = name + "."

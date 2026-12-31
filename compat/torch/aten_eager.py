@@ -1,5 +1,6 @@
 """Eager execution helpers for unregistered ``torch.ops.aten.<name>`` proxies."""
 import operator
+from numbers import Number
 
 import jittor as jt
 
@@ -345,20 +346,197 @@ def _invoke_captured_method(first, meth_name, captured, *call_args, **call_kwarg
     return getattr(first, meth_name)(*call_args, **call_kwargs)
 
 
-_SPECIAL_OUT_WRITEBACK_OPS = frozenset((
-    "linear", "convolution", "embedding", "index",
-    "_to_copy", "clone", "_unsafe_view", "_pin_memory",
+_EXACT_OUT_DTYPE = frozenset((
+    "relu", "gelu", "silu", "softmax", "log_softmax", "norm", "where",
+    "amax", "amin", "argmax", "argmin", "index_select", "gather", "fill",
+    "masked_fill", "clamp", "scatter", "addmm", "lerp",
 ))
+# These generated out kernels use ATen's autograd fallback. A trainable
+# destination is invalid, but a trainable input fails only on backward.
+_DEFERRED_OUT_GRAD = frozenset((
+    "relu", "softmax", "log_softmax", "fill", "masked_fill", "_to_copy", "clone", "zero",
+))
+_NATIVE_OUTPUTS = {
+    "native_layer_norm": ("out0", "out1", "out2"),
+    "native_batch_norm": ("out", "save_mean", "save_invstd"),
+    "native_dropout": ("out0", "out1"),
+}
+_SCALAR_OPS = {
+    "add": operator.add, "sub": operator.sub, "mul": operator.mul,
+    "div": operator.truediv, "remainder": operator.mod, "pow": operator.pow,
+    "eq": operator.eq, "ne": operator.ne, "lt": operator.lt, "le": operator.le,
+    "gt": operator.gt, "ge": operator.ge,
+}
+
+
+def _saved_stats(x, dims, eps, keepdim):
+    # Saved normalization statistics are auxiliary outputs, outside autograd.
+    x = x.detach()
+    mean = x.mean(dim=dims, keepdim=True)
+    deviation = x - mean
+    rstd = jt.rsqrt((deviation * deviation).mean(dim=dims, keepdim=True) + eps)
+    if keepdim:
+        return mean, rstd
+    return mean.reshape(-1), rstd.reshape(-1)
+
+
+def _embedding_bag(torch, fn, weight, indices, offsets, scale_grad_by_freq=False,
+                   mode=0, sparse=False, per_sample_weights=None,
+                   include_last_offset=False, padding_idx=None):
+    if mode not in (0, 1, 2):
+        raise RuntimeError("embedding_bag: expected mode 0, 1 or 2")
+    output = fn(indices, weight, offsets, mode=("sum", "mean", "max")[mode],
+                scale_grad_by_freq=scale_grad_by_freq, sparse=sparse,
+                per_sample_weights=per_sample_weights, include_last_offset=include_last_offset,
+                padding_idx=padding_idx)
+    bags = output.shape[0]
+    options = dict(dtype=indices.dtype, device=indices.device)
+    if mode == 0 and padding_idx is None:
+        return output, torch.empty(0, **options), torch.zeros(bags, **options), torch.zeros(bags, **options)
+    # Keep the auxiliary tensors on the input device, including empty bags.
+    positions = torch.arange(indices.numel(), **options)
+    mapping = torch.searchsorted(offsets[:bags], positions, right=True) - 1
+    valid = torch.ones_like(indices)
+    if padding_idx is not None:
+        valid = (indices != padding_idx % weight.shape[0]).to(indices.dtype)
+    sizes = torch.zeros(bags, **options).scatter_add_(0, mapping, valid)
+    if mode == 0:
+        sizes.zero_()
+    if mode != 2:
+        return output, mapping, sizes, sizes.clone()
+    # The max reduction saves the first winning row index for every feature.
+    if not indices.numel():
+        return output, mapping, sizes, torch.zeros(output.shape, **options)
+    rows = weight.detach()[indices]
+    winners = (rows == output.detach()[mapping]) & valid.bool().unsqueeze(1)
+    candidates = torch.where(winners, positions.unsqueeze(1), indices.numel())
+    first = torch.full(output.shape, indices.numel(), **options)
+    first = torch.scatter_reduce(first, 0, mapping.unsqueeze(1).expand_as(rows), candidates, "amin")
+    maxima = torch.where(first < indices.numel(), indices[first.clamp_max(indices.numel() - 1)], 0)
+    return output, mapping, sizes, maxima
+
+
+def _aten_to(torch, name, function, x, kwargs):
+    options = dict(kwargs)
+    options.pop("layout", None)
+    options.pop("pin_memory", None)
+    other = options.pop("other", None)
+    if name == "_to_copy":
+        options["copy"] = True
+    if isinstance(options.get("dtype"), int):
+        # prim_dtype and prim_Device accept c10 ScalarType numbers.
+        types = {0: "uint8", 1: "int8", 2: "int16", 3: "int32", 4: "int64",
+                 5: "float16", 6: "float32", 7: "float64", 9: "complex64",
+                 10: "complex128", 11: "bool", 15: "bfloat16"}
+        code = options["dtype"]
+        if code not in types:
+            raise RuntimeError(f"unsupported ScalarType {code}")
+        options["dtype"] = getattr(torch, types[code])
+    if isinstance(other, Number):
+        other = torch.tensor(other)
+    args = () if other is None else (other,)
+    return _invoke_captured_method(x, "to", function, *args, **options)
+
+
+def _out_without_derivative(torch_mod, name, result, inputs):
+    class UnsupportedDerivative(torch_mod.autograd.Function):
+        @staticmethod
+        def forward(ctx, value, *sources):
+            return value
+
+        @staticmethod
+        def backward(ctx, grad):
+            raise RuntimeError(f"derivative for aten::{name} is not implemented")
+
+    return UnsupportedDerivative.apply(result, *inputs)
 
 
 def aten_eager_call(torch_mod, name, function, args, kwargs, overload="default"):
-    """Execute a standard unregistered ``torch.ops.aten.<name>`` on plain tensors."""
-    if kwargs and kwargs.get("out") is not None and name in _SPECIAL_OUT_WRITEBACK_OPS:
-        out_dest = kwargs["out"]
-        inner_kw = {k: v for k, v in kwargs.items() if k != "out"}
-        res = aten_eager_call(torch_mod, name, function, args, inner_kw, overload=overload)
+    """Execute an eager ATen overload, writing to its caller-owned destinations."""
+    if overload == "out" and name in _NATIVE_OUTPUTS:
         from .installers.core import _write_tensor_out
-        return _write_tensor_out(out_dest, res, name, inputs=args)
+        inner_kw = dict(kwargs)
+        buffers = tuple(inner_kw.pop(key) for key in _NATIVE_OUTPUTS[name])
+        results = _aten_result(torch_mod, name, function, args, inner_kw, overload)
+        return tuple(_write_tensor_out(dest, value, name, inputs=args, exact_dtype=True)
+                     for dest, value in zip(buffers, results))
+    if kwargs.get("out") is not None:
+        from .installers.core import _write_tensor_out
+        inner_kw = dict(kwargs)
+        out = inner_kw.pop("out")
+        if name in ("ones", "zeros", "full", "empty", "arange",
+                    "ones_like", "zeros_like", "full_like", "empty_like", "_to_copy"):
+            inner_kw.update(dtype=out.dtype, device=out.device)
+        # Native scalar temporaries can require grad even when their sources
+        # do not. Validate the actual caller inputs outside the no-grad scope.
+        with torch_mod.no_grad():
+            result = _aten_result(torch_mod, name, function, args, inner_kw, overload)
+        inputs = tuple(t for arg in (*args, *inner_kw.values())
+                       for t in (arg if isinstance(arg, (list, tuple)) else (arg,)))
+        if name in ("ones_like", "zeros_like", "empty_like", "full_like", "argmax", "argmin"):
+            inputs = ()
+        if name in _DEFERRED_OUT_GRAD and not jt.flags.no_grad and not out.requires_grad:
+            sources = [v for v in inputs if isinstance(v, jt.Var) and v.requires_grad]
+            if sources and out.dtype == result.dtype and out.device == result.device:
+                if tuple(out.shape) != tuple(result.shape):
+                    out.resize_(result.shape)
+                return out.copy_(_out_without_derivative(torch_mod, name, result, sources))
+        return _write_tensor_out(out, result, name, inputs=inputs,
+                                 exact_dtype=name in _EXACT_OUT_DTYPE)
+    return _aten_result(torch_mod, name, function, args, kwargs, overload)
+
+
+def _aten_result(torch_mod, name, function, args, kwargs, overload):
+    if name == "save":
+        raise RuntimeError("aten::save() cannot convert a Python value to type 't'")
+    if name == "tensor":
+        cast = {"int": int, "float": float, "bool": bool, "complex": complex}[overload]
+        return function(cast(args[0]), **kwargs)
+    if name in ("add", "sub", "mul", "div") and overload in ("Tensor", "Scalar", "out", "Scalar_out"):
+        if isinstance(args[0], Number):
+            args = (torch_mod.tensor(args[0]), *args[1:])
+    if name in _SCALAR_OPS and not any(isinstance(arg, jt.Var) for arg in args):
+        result = _SCALAR_OPS[name](*args)
+        if name == "pow" and overload != "int_to_int" and not isinstance(result, complex):
+            return float(result)
+        return result
+    if name in ("any", "all", "sum") and overload in ("int", "float", "bool", "complex", "str"):
+        return {"any": any, "all": all, "sum": sum}[name](args[0])
+    if name == "split":
+        if overload == "str":
+            return args[0].split(*args[1:], **kwargs)
+        return list(function(*args, **kwargs))
+    if name == "zero":
+        return torch_mod.zeros_like(args[0])
+    if name == "embedding_bag":
+        return _embedding_bag(torch_mod, function, *args, **kwargs)
+    if name in ("layer_norm", "group_norm"):
+        options = {k: v for k, v in kwargs.items() if k not in ("cudnn_enable", "cudnn_enabled")}
+        return function(*args[:5], **options)
+    if name == "native_layer_norm":
+        x, shape, weight, bias, eps = args
+        result = function(x, shape, weight, bias, eps)
+        dims = tuple(range(x.ndim - len(shape), x.ndim))
+        return result, *_saved_stats(x, dims, eps, True)
+    if name in ("batch_norm", "native_batch_norm"):
+        x, weight, bias, mean, var, training, momentum, eps = args[:8]
+        result = function(x, mean, var, weight, bias, training, momentum, eps)
+        if name == "batch_norm":
+            return result
+        if not training:
+            return result, x.new_empty((0,)), x.new_empty((0,))
+        return result, *_saved_stats(x, (0, *range(2, x.ndim)), eps, False)
+    if name == "native_dropout":
+        x, p, train = args
+        if train is False or p == 0:
+            return x.clone(), torch_mod.ones_like(x, dtype=torch_mod.bool)
+        mask = torch_mod.rand_like(x) >= p
+        return x * mask * (0 if p == 1 else 1 / (1 - p)), mask
+    if name == "dropout_":
+        return function(*args, inplace=True)
+    if name in ("add", "sub", "add_", "sub_") and len(args) == 3:
+        kwargs = dict(kwargs, alpha=args[2])
+        args = args[:2]
     if name == "linear":
         inp = args[0] if len(args) > 0 else kwargs["input"]
         weight = args[1] if len(args) > 1 else kwargs["weight"]
@@ -436,15 +614,15 @@ def aten_eager_call(torch_mod, name, function, args, kwargs, overload="default")
     if name == "alias":
         return _invoke_captured_method(args[0], "view", function, tuple(args[0].shape))
     if name in ("_to_copy", "to"):
-        clean_kw = {k: v for k, v in kwargs.items()
-                    if k not in ("layout", "memory_format", "pin_memory")}
-        return _invoke_captured_method(args[0], "to", function, *args[1:], **clean_kw)
+        return _aten_to(torch_mod, name, function, args[0], kwargs)
     if name == "detach":
         return _invoke_captured_method(args[0], "detach", function)
     if name == "clone":
         return _invoke_captured_method(args[0], "clone", function, **kwargs)
     if name == "contiguous":
         return _invoke_captured_method(args[0], "contiguous", function)
+    if name == "copy_" and isinstance(args[1], Number):
+        return args[0].fill_(args[1])
     if name == "copy_":
         return _invoke_captured_method(args[0], "copy_", function, *args[1:], **kwargs)
     if name == "view" and overload == "dtype":
@@ -483,19 +661,7 @@ def aten_eager_call(torch_mod, name, function, args, kwargs, overload="default")
             return fn(cond)
         x = args[1] if len(args) > 1 else (kwargs["self"] if "self" in kwargs else kwargs["input"])
         y = args[2] if len(args) > 2 else kwargs["other"]
-        res = fn(cond, x, y)
-        out_dest = kwargs.get("out") if kwargs else None
-        if out_dest is not None:
-            from jittor._core.dtypes import dtype_name as _dtype_name
-            from .installers.core import _write_tensor_out
-            if not isinstance(out_dest, jt.Var):
-                raise TypeError(f"where(): argument 'out' must be Tensor, not {type(out_dest).__name__}")
-            if _dtype_name(out_dest.dtype) != _dtype_name(res.dtype):
-                raise RuntimeError(
-                    f"where(): expected out dtype {res.dtype}, got {out_dest.dtype}"
-                )
-            return _write_tensor_out(out_dest, res, "where", inputs=(cond, x, y))
-        return res
+        return fn(cond, x, y)
     if kwargs and "self" in kwargs:
         args = (kwargs["self"],) + tuple(args)
         kwargs = {k: v for k, v in kwargs.items() if k != "self"}
