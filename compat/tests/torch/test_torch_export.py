@@ -43,7 +43,7 @@ class TupleOutputModel(torch.nn.Module):
 
 
 def _numpy(value):
-    return value.numpy() if hasattr(value, "numpy") else np.asarray(value)
+    return value.detach().numpy() if isinstance(value, torch.Tensor) else np.asarray(value)
 
 
 def test_public_surface_is_published_under_torch():

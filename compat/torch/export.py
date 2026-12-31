@@ -21,7 +21,7 @@ What this module provides
   was built from.  ``state_dict``, ``parameters``, ``buffers`` and
   ``module()`` delegate to that module, so callers that only need a callable
   plus its weights (the common inference case) behave the same.
-* :func:`Dim`, :func:`dims` and the ``Dim.AUTO`` / ``Dim.STATIC`` /
+* :class:`Dim`, :func:`dims` and the ``Dim.AUTO`` / ``Dim.STATIC`` /
   ``Dim.DYNAMIC`` hints.  They are accepted and recorded; because no graph is
   captured there is no shape environment in which they could constrain
   anything.
@@ -44,6 +44,7 @@ the graph this layer does not capture.
 from __future__ import absolute_import
 
 import copy
+import sys
 
 from ..diagnostics import EXPECTED, swallowed
 from ..stub_policy import unimplemented
@@ -53,7 +54,7 @@ __all__ = ("export", "ExportedProgram", "Constraint", "Dim", "dims")
 
 
 class _DimHint(object):
-    """Shape-hint enum values attached to :func:`Dim`."""
+    """Shape-hint enum values attached to :class:`Dim`."""
 
     AUTO = "auto"
     STATIC = "static"
@@ -63,7 +64,7 @@ class _DimHint(object):
         self.name = name
 
     def __repr__(self):
-        return "_DimHint." + self.name
+        return f"DimHint({self.name})"
 
     def __eq__(self, other):
         return isinstance(other, _DimHint) and other.name == self.name
@@ -100,39 +101,94 @@ class _IntInfinity(object):
 int_oo = _IntInfinity()
 
 
-class _DimFactory(object):
-    """Callable ``Dim`` namespace, mirroring upstream's function-plus-hints."""
+class Dim:
+    """A named dynamic dimension with optional bounds."""
 
     AUTO = _DimHint("AUTO")
     STATIC = _DimHint("STATIC")
     DYNAMIC = _DimHint("DYNAMIC")
 
-    def __call__(self, name, *, min=None, max=None):
-        if not isinstance(name, str) or not name.isidentifier():
-            raise ValueError(
-                "Dim name must be a valid identifier, got %r" % (name,))
-        minimum = 0 if min is None else int(min)
-        maximum = int_oo if max is None else int(max)
-        if maximum is not int_oo and maximum <= minimum:
-            raise AssertionError(
-                "Cannot create Dim with inconsistent min=%r, max=%r"
-                % (min, max))
-        namespace = {
-            "min": minimum,
-            "max": maximum,
-            "__module__": __name__ + ".dynamic_shapes",
-        }
-        return type(name, (object,), namespace)
+    def __init__(self, name, *, min=None, max=None):
+        self.min = 0 if min is None else min
+        self.max = int_oo if max is None else max
+        if self.max <= self.min:
+            raise AssertionError(f"Cannot create Dim with inconsistent min={min}, max={max}")
+        if not name.isidentifier():
+            raise AssertionError(f"Dim name must be a valid identifier, got {name}")
+        self.__name__ = name
 
     def __repr__(self):
-        return "<Dim>"
+        parts = [repr(self.__name__)]
+        if self.min != 2:
+            parts.append(f"min={self.min}")
+        if self.max is not int_oo:
+            parts.append(f"max={self.max}")
+        return f"Dim({', '.join(parts)})"
+
+    def __add__(self, other):
+        if type(other) is not int:
+            raise NotImplementedError("Dim addition requires an integer")
+        return _DerivedDim(self, 1, other)
+
+    __radd__ = __add__
+
+    def __sub__(self, other):
+        if type(other) is not int:
+            raise NotImplementedError("Dim subtraction requires an integer")
+        return _DerivedDim(self, 1, -other)
+
+    def __rsub__(self, other):
+        raise NotImplementedError("Only increasing linear operations on Dim are supported")
+
+    def __mul__(self, other):
+        if type(other) is not int or other <= 0:
+            raise NotImplementedError("Dim multiplication requires a positive integer")
+        return _DerivedDim(self, other, 0)
+
+    __rmul__ = __mul__
 
 
-Dim = _DimFactory()
+class _DerivedDim(Dim):
+    """An increasing affine expression of a single named dimension."""
+
+    def __init__(self, dim, scale, offset):
+        if isinstance(dim, _DerivedDim):
+            offset += scale * dim._offset
+            scale *= dim._scale
+            dim = dim.root
+        self.root = dim
+        self._scale = scale
+        self._offset = offset
+        name = dim.__name__ if scale == 1 else f"{scale}*{dim.__name__}"
+        if offset:
+            name += f" {'+' if offset > 0 else '-'} {abs(offset)}"
+        self.__name__ = name
+
+    def fn(self, value):
+        return self._scale * value + self._offset
+
+    @property
+    def min(self):
+        lower = self.fn(self.root.min)
+        if lower < 0:
+            raise AssertionError(f"Expected derived min value of {self} to be >= 0")
+        return lower
+
+    @property
+    def max(self):
+        if self.root.max is int_oo:
+            return int_oo
+        upper = self.fn(self.root.max)
+        if upper > sys.maxsize - 1:
+            raise AssertionError(f"Expected derived max value of {self} to be <= {sys.maxsize - 1}")
+        return upper
+
+    def __repr__(self):
+        return self.__name__
 
 
 def dims(*names, min=None, max=None):
-    """Create several :class:`Dim` types with the same bounds."""
+    """Create several :class:`Dim` instances with the same bounds."""
 
     return tuple(Dim(name, min=min, max=max) for name in names)
 

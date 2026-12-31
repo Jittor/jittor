@@ -2050,8 +2050,8 @@ def install_parity(ctx):
     onnx_constants = module("torch.onnx._constants")
     onnx_constants.ONNX_ARCHIVE_MODEL_PROTO_NAME = "__MODEL_PROTO"
     onnx_constants.ONNX_MIN_OPSET = 7
-    onnx_constants.ONNX_MAX_OPSET = 20
-    onnx_constants.ONNX_DEFAULT_OPSET = 18
+    onnx_constants.ONNX_MAX_OPSET = 23
+    onnx_constants.ONNX_DEFAULT_OPSET = 20
     onnx_constants.ONNX_CONSTANT_FOLDING_MIN_OPSET = 9
     onnx_constants.ONNX_BASE_OPSET = 9
     onnx_constants.ONNX_TORCHSCRIPT_EXPORTER_MAX_OPSET = 20
