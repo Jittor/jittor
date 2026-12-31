@@ -6,6 +6,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <pthread.h>
 #endif
 #endif
 #include <atomic>
@@ -363,6 +364,16 @@ static std::atomic<int> g_test_primary_ctx_fail_mode{0};
 static thread_local int tl_ctx_restore_failed_rc = 0;
 static thread_local int tl_last_primary_dev = -1;
 static thread_local int tl_verified_primary_dev = -2;
+// Set only in the single surviving thread, before the child can start workers.
+// Invalidate the inherited fast path here so verified scopes need no PID checks.
+static bool cuda_bad_fork = false;
+
+#ifndef _WIN32
+void invalidate_cuda_after_fork() {
+    tl_verified_primary_dev = -2;
+    cuda_bad_fork = true;
+}
+#endif
 
 struct CudaPrimaryCtxApi {
     static constexpr int kCudaSuccess = 0;
@@ -393,6 +404,9 @@ struct CudaPrimaryCtxApi {
             return reinterpret_cast<void*>(GetProcAddress(h, name));
         };
 #else
+        // Arm the guard on the first CUDA context access, never on CPU import.
+        USER_CHECK(pthread_atfork(nullptr, nullptr, invalidate_cuda_after_fork) == 0)
+            << "Cannot register CUDA fork guard";
         void* h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
         if (!h) h = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
         if (!h) return;
@@ -486,7 +500,7 @@ struct CudaPrimaryCtxApi {
             if (out_err) *out_err = tl_ctx_restore_failed_rc;
             return false;
         }
-        if (!ctx_get_current) {
+        if (cuda_bad_fork || !ctx_get_current) {
             if (out_err) *out_err = -1;
             return false;
         }
@@ -539,7 +553,7 @@ bool cuda_primary_ctx_cleanup_enter(
     switched = false;
     pushed = false;
     retained = false;
-    if (dev < 0) return false;
+    if (dev < 0 || cuda_bad_fork) return false;
     const auto& api = CudaPrimaryCtxApi::instance();
     if (!api.ctx_get_current) {
         try {
@@ -743,6 +757,8 @@ bool cuda_test_primary_ctx_is_cached(int device) {
     return CudaPrimaryCtxApi::instance().primary_ctxs[device].load(std::memory_order_acquire) != nullptr;
 }
 
+bool cuda_is_in_bad_fork() { return cuda_bad_fork; }
+
 bool cuda_is_primary_context(int device) {
     return CudaPrimaryCtxApi::instance().is_current_ctx_primary(device);
 }
@@ -756,6 +772,10 @@ void cuda_assert_primary_context(int device) {
     }
     int err = 0;
     const bool ok = CudaPrimaryCtxApi::instance().is_current_ctx_primary(device, &err);
+    if (!ok && cuda_bad_fork)
+        throw std::runtime_error(
+            "Cannot re-initialize CUDA in forked subprocess. To use CUDA with "
+            "multiprocessing, you must use the 'spawn' start method");
     USER_CHECK(ok)
         << "Jittor CUDA operations only support the device primary CUDA context; "
            "secondary CUcontext or failed CUDA driver context query (status="
@@ -818,6 +838,7 @@ void cuda_primary_ctx_cleanup_leave(
 }
 void cuda_test_set_primary_ctx_fail_mode(int mode) { (void)mode; }
 bool cuda_test_primary_ctx_is_cached(int device) { (void)device; return false; }
+bool cuda_is_in_bad_fork() { return false; }
 bool cuda_is_primary_context(int device) { (void)device; return true; }
 void cuda_assert_primary_context(int device) { (void)device; }
 void cuda_assert_primary_stream(int device, uint64 stream_handle) {

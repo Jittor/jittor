@@ -9,6 +9,7 @@ from types import MethodType
 import weakref
 from typing import Any, Callable, Optional
 
+from . import _cuda_state
 from ._dispatch_mode import _active_threads
 from .nested import _TensorIdentityMeta
 from .tensor_state import get_requires_grad_raw, set_requires_grad_raw
@@ -123,6 +124,8 @@ def _placement_request(backend, device, like=None, default_placement=True):
         if like is not None and isinstance(like, backend.Var):
             pb = like.placement_backend
             if pb >= 0:
+                if pb == 1 and _cuda_state.error:
+                    raise RuntimeError(_cuda_state.error)
                 did = like.device_id
                 return int(pb), did if did > 0 else 0
         # `with torch.device(d):` -- torch builds new tensors on `d`. `like`
@@ -182,6 +185,8 @@ def _placement_request(backend, device, like=None, default_placement=True):
         return 0, 0
     if name not in ("cuda", "npu"):
         raise NotImplementedError("native Tensor placement does not support device %r" % str(device))
+    if _cuda_state.error and name == "cuda":
+        raise RuntimeError(_cuda_state.error)
     core = backend.core
     registered, default_accel, counts = _backend_accel_info(core)
     selected = "acl" if name == "npu" else default_accel

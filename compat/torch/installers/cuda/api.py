@@ -8,12 +8,14 @@ existing behavior and have explicit fidelity records.
 import sys
 import contextlib
 import itertools
+import operator
 import threading
 import warnings
 import types as _types
 
 import jittor as jt
 
+from ... import _cuda_state
 from ..._device_memory import driver_mem_info
 from ...context import get_install_context
 from ...fidelity import Fidelity, register_fidelity
@@ -141,6 +143,7 @@ def _validate_cuda_query_ordinal(device=None):
     non-CUDA devices raise ``ValueError``; booleans, negative indices, and
     ordinals >= ``device_count()`` raise ``AssertionError("Invalid device id")``.
     """
+    _cuda_state.check()
     if isinstance(device, bool):
         raise AssertionError("Invalid device id")
     if isinstance(device, int):
@@ -730,6 +733,8 @@ def device_count():
 
 
 def current_device():
+    if _cuda_state.error:
+        raise RuntimeError(_cuda_state.error)
     try:
         d = int(jt.current_device())
     except EXPECTED as exc:
@@ -740,28 +745,32 @@ def current_device():
     return d if d >= 0 else 0
 
 
-def set_device(device=None, *a, **k):
-    """torch.cuda.set_device: make a device current, in place.
-
-    A device that is not a CUDA one is refused, as in torch
-    (``ValueError: Expected a cuda device, but got: cpu``). It used to return
-    ``None`` for it: ``torch.cuda.set_device("cpu")`` reported success and
-    changed nothing, so a caller that meant to leave CUDA carried on issuing
-    work to whatever device was current.
-    """
+def set_device(device):
+    """Select a CUDA device. Explicit None and unspecified indices are no-ops."""
     if device is None:
-        # torch resolves an omitted index to the current device, i.e. a no-op.
         return None
-    if _device_is_cpu(device) or (
-            getattr(device, "type", None) not in (None, "cuda", "npu")
-            and not isinstance(device, str)):
-        raise ValueError("Expected a cuda device, but got: %s" % (device,))
-    if isinstance(device, str) and device.split(":")[0] not in ("cuda", "npu"):
-        raise ValueError("Expected a cuda device, but got: %s" % (device,))
-    index = _cuda_index_of(device)
-    if index is None:
-        # A bare "cuda"/torch.device("cuda") names no particular device.
-        return None
+    if isinstance(device, bool):
+        raise RuntimeError("invalid argument to setDevice")
+    if isinstance(device, int):
+        if device < 0:
+            return None
+        index = device
+    elif isinstance(device, (str, device_type)):
+        if isinstance(device, str):
+            _, sep, suffix = device.partition(":")
+            if sep and (not suffix.isascii() or not suffix.isdigit()
+                        or (len(suffix) > 1 and suffix.startswith("0"))):
+                raise RuntimeError(f"Invalid device string: {device!r}")
+        parsed = device_type(device)
+        if parsed.type not in ("cuda", "npu"):
+            raise ValueError(f"Expected a cuda device, but got: {device}")
+        index = parsed.index
+        if index is None:
+            return None
+    else:
+        raise ValueError("Expected a torch.device with a specified index or an integer, "
+                         f"but got:{device}")
+    _cuda_state.check()
     # An ordinal beyond the visible devices is refused rather than delegated:
     # `jt.set_device` accepts one without a word on a build without an
     # accelerator (the core's own refusal is only asserted where a device
@@ -880,6 +889,7 @@ device_type = device
 
 
 def _has_native_cuda_device(index):
+    _cuda_state.check()
     if index is None or index < 0:
         return False
     try:
@@ -907,10 +917,30 @@ def _sync_native_active_stream(index, stream):
     _CUDA_USER_STREAM_SET_CURRENT(int(index), handle)
 
 
+def _stream_priority_range(index):
+    key = ("stream_priority", index)
+    if key not in _cuda_props_cache:
+        driver, ctypes = _cuda_driver()
+        if driver is None:
+            raise RuntimeError("Cannot query CUDA stream priority range")
+        least, greatest = ctypes.c_int(), ctypes.c_int()
+        with _CudaDeviceContext(index):
+            status = driver.cuCtxGetStreamPriorityRange(
+                ctypes.byref(least), ctypes.byref(greatest))
+        if status:
+            raise RuntimeError(f"cuCtxGetStreamPriorityRange failed with status {status}")
+        # PyTorch 2.11's c10::cuda::CUDAStream pool exposes at most four
+        # priority levels, even on drivers advertising a wider range.
+        _cuda_props_cache[key] = (least.value, max(-3, greatest.value))
+    return _cuda_props_cache[key]
+
+
 class _Stream:
     def __init__(self, device=None, priority=0, _is_default=False, *a, **k):
         self.cuda_stream = 0
         self._owned = False
+        self.priority = operator.index(priority)
+        _cuda_state.check()
         if device is None:
             dev_idx = int(current_device())
         elif isinstance(device, bool):
@@ -927,12 +957,14 @@ class _Stream:
             raise RuntimeError("CUDA error: invalid device ordinal")
         self._device_idx = dev_idx
         self.device = device_type("cuda", dev_idx)
-        self.priority = int(priority)
         if not _is_default and _has_native_cuda_device(dev_idx):
             create_fn = getattr(jt.core, "_cuda_user_stream_create", None)
             if callable(create_fn):
                 self.cuda_stream = int(create_fn(dev_idx))
                 self._owned = self.cuda_stream != 0
+                if self.priority and self._owned and "cuda" in jt.core.registered_backends():
+                    least, greatest = _stream_priority_range(dev_idx)
+                    self.priority = max(greatest, min(least, self.priority))
 
     def _device_index(self):
         idx = getattr(self, "_device_idx", None)
@@ -942,7 +974,7 @@ class _Stream:
         return int(dev_idx) if (dev_idx is not None and dev_idx >= 0) else int(current_device())
 
     def __del__(self):
-        if getattr(self, "_owned", False) and getattr(self, "cuda_stream", 0):
+        if not _cuda_state.error and getattr(self, "_owned", False) and getattr(self, "cuda_stream", 0):
             handle = self.cuda_stream
             self.cuda_stream = 0
             self._owned = False
@@ -953,8 +985,18 @@ class _Stream:
             except EXPECTED as exc:
                 swallowed("torch/installers/cuda/api.py _Stream.__del__", exc)
 
-    def __enter__(self): return self
-    def __exit__(self, *a): return False
+    def __enter__(self):
+        # A stream can be re-entered and shared by multiple threads.
+        state = _cuda_runtime().stream_state
+        if not hasattr(state, "contexts"):
+            state.contexts = []
+        ctx = _StreamContext(self)
+        ctx.__enter__()
+        state.contexts.append(ctx)
+        return self
+
+    def __exit__(self, *exc):
+        return _cuda_runtime().stream_state.contexts.pop().__exit__(*exc)
 
     def synchronize(self):
         dev_idx = self._device_index()
@@ -968,10 +1010,8 @@ class _Stream:
         return None
 
     def wait_stream(self, stream):
-        if stream is None:
-            return None
         if not isinstance(stream, _Stream):
-            raise TypeError("wait_stream expects a torch.cuda.Stream")
+            return self.wait_event(stream.record_event())
         dst_dev = self._device_index()
         src_dev = stream._device_index()
         dst_handle = int(self.cuda_stream)
@@ -986,10 +1026,8 @@ class _Stream:
         return None
 
     def wait_event(self, event, _flush=True):
-        if event is None:
-            return None
         if not isinstance(event, _Event):
-            raise TypeError("wait_event expects a torch.cuda.Event")
+            return event.wait(self)
         handle = int(getattr(event, "_handle", 0) or 0)
         ev_dev = getattr(event, "_device_index", None)
         dev_idx = self._device_index()
@@ -1001,11 +1039,14 @@ class _Stream:
                 wait_fn(dev_idx, int(self.cuda_stream), int(ev_dev), handle)
         return None
 
-    def record_event(self, event=None, *a, **k):
+    def record_event(self, event=None):
         if event is None:
             event = _Event()
-        if hasattr(event, "record"):
-            event.record(self)
+        elif not isinstance(event, _Event):
+            if not hasattr(event, "record"):
+                raise AttributeError(f"'{type(event).__name__}' object has no attribute 'record'")
+            raise TypeError("record_event expects a torch.cuda.Event or None")
+        event.record(self)
         return event
 
     def query(self):
@@ -1029,7 +1070,7 @@ class _ExternalStream(_Stream):
         # Core uses zero to clear the user stream and resume compute on PTDS.
         if not 0 < stream_ptr < 1 << 64:
             raise ValueError("stream_ptr must be a nonzero unsigned 64-bit handle")
-        if kwargs.pop("priority", 0) != 0:
+        if operator.index(kwargs.pop("priority", 0)) != 0:
             raise ValueError("Cannot set priority on an external CUDA stream")
         if kwargs:
             raise TypeError(f"Unexpected ExternalStream argument: {next(iter(kwargs))}")
@@ -1037,6 +1078,7 @@ class _ExternalStream(_Stream):
             device = device_type(device)
             if device.type != "cuda":
                 raise ValueError(f"Expected a cuda device, got {device}")
+        _cuda_state.check()
         if "cuda" not in jt.core.registered_backends() or not is_available():
             raise RuntimeError("ExternalStream requires a CUDA backend")
         index = _cuda_device_index(device)
@@ -1069,14 +1111,22 @@ class _ExternalStream(_Stream):
         return (0, self.cuda_stream)
 
 
+def _event_flag(value):
+    value = operator.index(value)
+    if not 0 <= value <= 255:
+        raise OverflowError("unsigned byte integer out of range")
+    return bool(value)
+
+
 class _Event:
     """torch.cuda.Event backed by native CUDA events when CUDA is available."""
 
     def __init__(self, enable_timing=False, blocking=False,
-                 interprocess=False, *a, **k):
-        self.enable_timing = bool(enable_timing)
-        self.blocking = bool(blocking)
-        self.interprocess = bool(interprocess)
+                 interprocess=False, external=False):
+        self.enable_timing = _event_flag(enable_timing)
+        self.blocking = _event_flag(blocking)
+        self.interprocess = _event_flag(interprocess)
+        self.external = _event_flag(external)
         self._handle = 0
         self._device_index = None
         self._recorded = False
@@ -1089,7 +1139,7 @@ class _Event:
     def __del__(self):
         handle = getattr(self, "_handle", 0)
         dev_idx = getattr(self, "_device_index", None)
-        if handle and dev_idx is not None:
+        if not _cuda_state.error and handle and dev_idx is not None:
             self._handle = 0
             try:
                 destroy_fn = getattr(jt.core, "_cuda_user_event_destroy", None)
@@ -1098,11 +1148,11 @@ class _Event:
             except EXPECTED as exc:
                 swallowed("torch/installers/cuda/api.py _Event.__del__", exc)
 
-    def record(self, stream=None, *a, **k):
+    def record(self, stream=None):
         if stream is None:
             stream = _current_stream()
         elif not isinstance(stream, _Stream):
-            raise TypeError("record expects a torch.cuda.Stream or None")
+            raise RuntimeError("expected stream to be a torch.Stream or torch.cuda.Stream object")
         dev_idx = stream._device_index()
         if _has_native_cuda_device(dev_idx) and not (jt.compiler.has_acl and int(stream.cuda_stream) == 0):
             create_fn = getattr(jt.core, "_cuda_user_event_create", None)
@@ -1130,6 +1180,7 @@ class _Event:
     def synchronize(self):
         if not self._recorded:
             return None
+        _cuda_state.check()
         if self._handle and self._device_index is not None:
             sync_fn = getattr(jt.core, "_cuda_user_event_synchronize", None)
             if callable(sync_fn):
@@ -1141,6 +1192,7 @@ class _Event:
     def query(self):
         if not self._recorded:
             return True
+        _cuda_state.check()
         if self._handle and self._device_index is not None:
             query_fn = getattr(jt.core, "_cuda_user_event_query", None)
             if callable(query_fn):
@@ -1151,7 +1203,7 @@ class _Event:
         if stream is None:
             stream = _current_stream()
         elif not isinstance(stream, _Stream):
-            raise TypeError("wait expects a torch.cuda.Stream or None")
+            raise RuntimeError("expected stream to be a torch.Stream or torch.cuda.Stream object")
         stream.wait_event(self)
         return None
 
@@ -1163,6 +1215,7 @@ class _Event:
         if not self._recorded or not getattr(end_event, "_recorded", False):
             raise RuntimeError(
                 "elapsed_time() needs both events to have been recorded")
+        _cuda_state.check()
         end_handle = int(getattr(end_event, "_handle", 0) or 0)
         end_dev = getattr(end_event, "_device_index", None)
         if self._handle and end_handle and self._device_index is not None and end_dev is not None:
@@ -1195,8 +1248,12 @@ def _thread_stream_map():
     return by_device
 
 
-def _current_stream(device=None, *a, **k):
-    index = _cuda_device_index(device)
+def _current_stream(device=None):
+    if device is None:
+        index = current_device()
+    else:
+        _cuda_state.check()
+        index = _cuda_device_index(device)
     rt = _cuda_runtime()
     by_device = getattr(rt.stream_state, "by_device", None)
     if by_device is not None:
@@ -1396,12 +1453,23 @@ _NVTX_RANGE_PUSH_FAST = getattr(jt.core, "_nvtx_range_push_fast", None)
 _NVTX_RANGE_POP_FAST = getattr(jt.core, "_nvtx_range_pop_fast", None)
 
 
-def _nvtx_range_push(message):
+def _nvtx_message(msg):
+    # The NVTX char* binding accepts strings, byte strings and a null pointer.
+    if isinstance(msg, str):
+        return msg
+    if msg is None:
+        return ""
+    if isinstance(msg, bytes):
+        return msg.decode("utf-8", "replace")
+    raise TypeError("NVTX message must be a string")
+
+
+def _nvtx_range_push(msg):
+    msg = _nvtx_message(msg)
     if _NVTX_RANGE_PUSH_FAST is not None:
-        return int(_NVTX_RANGE_PUSH_FAST(message))
+        return int(_NVTX_RANGE_PUSH_FAST(msg))
     rt = _cuda_runtime()
     stack = _nvtx_stack(rt)
-    msg = str(message)
     stack.append(msg)
     native_nvtx = _load_native_nvtx(rt)
     if native_nvtx is not None:
@@ -1423,24 +1491,25 @@ def _nvtx_range_pop():
     return depth
 
 
-def _nvtx_mark(message):
-    str(message)
+def _nvtx_mark(msg):
+    _nvtx_message(msg)
     return None
 
 
-def _nvtx_range_start(message):
-    str(message)
+def _nvtx_range_start(msg):
+    _nvtx_message(msg)
     return next(_cuda_runtime().nvtx_handles)
 
 
 def _nvtx_range_end(range_id):
-    int(range_id)
+    if not 0 <= operator.index(range_id) < 1 << 64:
+        raise TypeError("NVTX range_id must be an unsigned 64-bit integer")
     return None
 
 
 @contextlib.contextmanager
-def _nvtx_range(message, *args, **kwargs):
-    _nvtx_range_push(str(message).format(*args, **kwargs))
+def _nvtx_range(msg, *args, **kwargs):
+    _nvtx_range_push(msg.format(*args, **kwargs))
     try:
         yield
     finally:
@@ -1985,12 +2054,12 @@ def _api_cuda_can_device_access_peer(device, peer_device):
     return bool(out.value)
 
 
-def _api_cuda_is_initialized(*a, **k):
-    return bool(is_available() and getattr(jt.flags, 'use_cuda', 0))
+def _api_cuda_is_initialized():
+    return bool(not _cuda_state.error and is_available() and jt.flags.use_cuda)
 
 
-def _api_cuda__is_in_bad_fork(*a, **k):
-    return False
+def _api_cuda__is_in_bad_fork():
+    return jt.core._cuda_is_in_bad_fork()
 
 
 def _api_cuda_synchronize(device=None, *a, **k):
@@ -2001,6 +2070,7 @@ def _api_cuda_synchronize(device=None, *a, **k):
     is validated (a non-CUDA device is refused, as in torch) and then the
     stronger wait is performed. Reported as APPROXIMATE for that reason.
     """
+    _cuda_state.check()
     if device is not None:
         if isinstance(device, bool):
             raise RuntimeError("invalid argument to exchangeDevice")
@@ -2044,7 +2114,7 @@ def _api_cuda_manual_seed_all(s):
         backend.curand_restore_state(index, seed, 0)
 
 
-def _api_cuda_is_bf16_supported():
+def _api_cuda_is_bf16_supported(including_emulation=True):
     return True
 
 
@@ -2056,7 +2126,8 @@ def _api_cuda_get_device_properties(device=None, *a, **k):
     return _DeviceProps(device)
 
 
-def _api_cuda_default_stream(device=None, *a, **k):
+def _api_cuda_default_stream(device=None):
+    _cuda_state.check()
     return _device_stream(device, "device_default_streams")
 
 
@@ -2092,22 +2163,22 @@ def _api_cuda_memory__record_memory_history(enabled="all", *args, **kwargs):
     return _memory_history.record_memory_history(enabled, *args, **kwargs)
 
 
-def _api_cuda_memory__snapshot(device=None):
+def _api_cuda_memory__snapshot(device=None, augment_with_fx_traces=False):
     """torch.cuda.memory._snapshot: segments, per-device traces, allocator settings."""
     from jittor.profiling import memory_snapshot
     return memory_snapshot()
 
 
-def _api_cuda_memory__dump_snapshot(filename="dump_snapshot.pickle"):
+def _api_cuda_memory__dump_snapshot(filename="dump_snapshot.pickle", augment_with_fx_traces=False):
     """torch.cuda.memory._dump_snapshot: the pickle https://pytorch.org/memory_viz opens."""
     from jittor.profiling import dump_memory_snapshot
     return dump_memory_snapshot(filename)
 
 
-def _api_cuda_memory_snapshot(mempool_id=None):
+def _api_cuda_memory_snapshot(mempool_id=None, include_traces=True):
     """torch.cuda.memory_snapshot: the segments of ``_snapshot()``."""
     from jittor.profiling import memory_snapshot
-    return memory_snapshot()["segments"]
+    return memory_snapshot(include_traces=include_traces)["segments"]
 
 
 def _api_cuda_ipc_collect(*a, **k):
@@ -3173,12 +3244,12 @@ def _api_accelerator_current_accelerator(check_available: bool = False):
 _CUDA_FIDELITY_DETAILS = {
     _ExternalStream: "Non-owning CUDA stream view. Requires a live nonzero handle on the supplied device. "
                      "Priority is reported as zero. Jittor compute uses event relays, without capture support.",
-    _Stream: "Logical streams share native execution; no independent CUDA stream handle.",
-    _StreamContext: "Thread-local logical stream selection; native execution remains serialized.",
-    _current_stream: "Thread-local logical stream identity, one logical stream per device; native execution remains serialized.",
-    _set_stream: "Selects a logical stream; does not rebind the native backend stream.",
-    _api_cuda_default_stream: "One logical default stream per device ordinal; native execution remains serialized.",
-    _Event: "Host timestamps after synchronization; not native CUDA event timing.",
+    _Stream: "Switches the active native stream on context entry. Priority is clamped but does not affect native scheduling.",
+    _StreamContext: "Thread-local stream selection with native CUDA handoff and restoration.",
+    _current_stream: "Thread-local current stream identity, one stream per device.",
+    _set_stream: "Selects a stream and updates the native CUDA stream where available.",
+    _api_cuda_default_stream: "One logical default stream per device ordinal.",
+    _Event: "Native CUDA event timing where available. Blocking, IPC and graph flags are validated only.",
     _mem_used: "Per-device live bytes from jittor's own pools; excludes the CUDA context and other processes.",
     _mem_reserved: "Per-device bytes held by jittor's pools (live plus cached); not the driver's view of the card.",
     _mem_max: "Per-device high-water mark the pools record at every allocation; sampled at memory queries only when the caching pools are disabled.",
