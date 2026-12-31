@@ -1,6 +1,7 @@
 """Ordinary torch.Tensor subclass construction, private-state filtering, and __torch_function__."""
 import functools
 import weakref
+from types import MethodDescriptorType
 
 import jittor as jt
 from ...tensor_state import compatibility_owner
@@ -218,6 +219,10 @@ def get_unbound_tensor_attr(cls, name, raw_val):
     if isinstance(raw_val, (property, type, staticmethod, classmethod)) or not callable(raw_val):
         return raw_val
     if type(raw_val).__name__ == "getset_descriptor":
+        return raw_val
+    # The native copy_ fallback already dispatches with this descriptor.
+    # Keep it visible for unbound calls and descriptor pickle round trips.
+    if name == "copy_" and isinstance(raw_val, MethodDescriptorType) and raw_val.__objclass__ is cls:
         return raw_val
     cls_dict = type.__getattribute__(cls, "__dict__")
     cache = cls_dict.get("_torch_unbound_dispatch_cache")

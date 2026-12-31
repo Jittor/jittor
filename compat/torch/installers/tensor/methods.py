@@ -90,6 +90,7 @@ from .method_api import (
     _api_get_device,
     _api_storage_offset,
     _api_reduce_ex,
+    _api_tensor_reduce,
     _api_reduce,
     _api_is_nested,
 
@@ -124,7 +125,7 @@ from .method_api import (
     _data_owner_uses_device,
     _data_set,
     _device,
-    _dtype_get,
+    _dtype_get as _dtype_get,  # Keep the legacy private import path.
     _element_size,
     _fill_opt_grads,
     _grad_fn,
@@ -603,11 +604,10 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
         try:
             _native_desc = _type_attribute(Var, "dtype")  # C getset_descriptor
             if _native_desc is not None:
-                # What `_dtype_get` needs, kept on the type it serves: the
-                # native descriptor and this installation's dtype objects.
+                # The Python accessor uses the saved descriptor. The native
+                # property reads canonical dtype objects from the same table.
                 Var._frontend_native_dtype = _native_desc
                 Var._frontend_dtype_objects = _DTYPE_OBJS
-                # `_dtype_get`, natively: every operator reads it.
                 Var.dtype = property(_owner.jt.core._frontend_dtype)
                 Var._dtype_wrapped = True
         except _owner.EXPECTED as exc:
@@ -855,7 +855,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     if not getattr(Var, "_reduce_wrapped", False):
         if Var is not _NativeVar:
             from .printing import format_torch_tensor
-            Var.__reduce__ = lambda self: _api_reduce_ex(self, 2)
+            Var.__reduce__ = _api_tensor_reduce
             Var.__reduce_ex__ = _api_reduce_ex
             Var.__repr__ = format_torch_tensor
             Var.__str__ = format_torch_tensor

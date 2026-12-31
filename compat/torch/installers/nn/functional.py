@@ -1902,6 +1902,57 @@ def _smooth_l1_loss(input, target, size_average=None, reduce=None, reduction="me
     return _native_smooth_l1(input, target, reduction=reduction, beta=beta)
 
 
+def _dropout(input, p=0.5, training=True, inplace=False):
+    if p < 0.0 or p > 1.0:
+        raise ValueError(
+            "dropout probability has to be between 0 and 1, but got %s" % (p,)
+        )
+    inplace = bool(inplace)
+    if not isinstance(training, bool):
+        raise TypeError(
+            "dropout(): argument 'train' (position 3) must be bool, not %s"
+            % (type(training).__name__,)
+        )
+    p_val = float(p)
+    if math.isnan(p_val):
+        raise RuntimeError(
+            "dropout probability has to be between 0 and 1, but got %s" % (p,)
+        )
+    if not training or p_val == 0.0 or input.numel() == 0:
+        return input
+    dtype_name = _dtype_to_str(input.dtype)
+    is_float = dtype_name in ("float16", "bfloat16", "float32", "float64")
+    if p_val < 1.0 and not is_float:
+        if getattr(getattr(input, "device", None), "type", None) == "cuda" and not inplace:
+            raise NotImplementedError(
+                '"dropout" not implemented for \'%s\'' % (dtype_name,)
+            )
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type %s"
+            % (dtype_name,)
+        )
+    if inplace:
+        _check_inplace_trainable(input)
+    src = _inplace_view_src(input, inplace)
+    if not input.requires_grad and not jt.flags.no_grad:
+        with jt.no_grad():
+            out = nn.dropout(src, p=p_val, is_train=True)
+    else:
+        out = nn.dropout(src, p=p_val, is_train=True)
+    if inplace:
+        input.copy_(out)
+        return input
+    return out
+
+
+def _torch_gelu(input, approximate="none"):
+    return nn.gelu(input, approximate=approximate)
+
+
+def _torch_layer_norm(input, normalized_shape, weight=1, bias=0, eps=1e-5, elementwise_affine=True):
+    return nn.layer_norm(input, normalized_shape, weight, bias, eps, elementwise_affine)
+
+
 def _install_functional(ctx):
     nn = ctx.target_namespace.nn
     _modules = ctx.registry.module_map
@@ -1921,47 +1972,6 @@ def _install_functional(ctx):
         from ...fx.proxy import wrap
         F.batch_norm = wrap(F.batch_norm)
     if hasattr(nn, "dropout"):
-        def _dropout(input, p=0.5, training=True, inplace=False):
-            if p < 0.0 or p > 1.0:
-                raise ValueError(
-                    "dropout probability has to be between 0 and 1, but got %s" % (p,)
-                )
-            inplace = bool(inplace)
-            if not isinstance(training, bool):
-                raise TypeError(
-                    "dropout(): argument 'train' (position 3) must be bool, not %s"
-                    % (type(training).__name__,)
-                )
-            p_val = float(p)
-            if math.isnan(p_val):
-                raise RuntimeError(
-                    "dropout probability has to be between 0 and 1, but got %s" % (p,)
-                )
-            if not training or p_val == 0.0 or input.numel() == 0:
-                return input
-            dtype_name = _dtype_to_str(input.dtype)
-            is_float = dtype_name in ("float16", "bfloat16", "float32", "float64")
-            if p_val < 1.0 and not is_float:
-                if getattr(getattr(input, "device", None), "type", None) == "cuda" and not inplace:
-                    raise NotImplementedError(
-                        '"dropout" not implemented for \'%s\'' % (dtype_name,)
-                    )
-                raise RuntimeError(
-                    "result type Float can't be cast to the desired output type %s"
-                    % (dtype_name,)
-                )
-            if inplace:
-                _check_inplace_trainable(input)
-            src = _inplace_view_src(input, inplace)
-            if not input.requires_grad and not jt.flags.no_grad:
-                with jt.no_grad():
-                    out = nn.dropout(src, p=p_val, is_train=True)
-            else:
-                out = nn.dropout(src, p=p_val, is_train=True)
-            if inplace:
-                input.copy_(out)
-                return input
-            return out
         F.dropout = _dropout
     if hasattr(nn, "relu"): F.relu = _api_F_relu
     if hasattr(nn, "gelu"): F.gelu = nn.gelu
@@ -2143,14 +2153,8 @@ def _install_functional(ctx):
             Var, ctx.state["Parameter"], _DTYPE_OBJS, F.gelu, F.layer_norm, F.softmax)
     else:
         if hasattr(F, "gelu"):
-            _orig_gelu = F.gelu
-            def _torch_gelu(input, approximate="none"):
-                return _orig_gelu(input, approximate=approximate)
             F.gelu = _torch_gelu
         if hasattr(F, "layer_norm"):
-            _orig_ln = F.layer_norm
-            def _torch_layer_norm(input, normalized_shape, weight=1, bias=0, eps=1e-5, elementwise_affine=True):
-                return _orig_ln(input, normalized_shape, weight, bias, eps, elementwise_affine)
             F.layer_norm = _torch_layer_norm
     if hasattr(nn, "embedding"): F.embedding = _embedding_compat
     if hasattr(nn, "embedding_bag"): F.embedding_bag = _embedding_bag_compat

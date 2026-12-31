@@ -91,10 +91,8 @@ _TYPENAME_TO_DTYPE.update({v.replace("torch.", "torch.cuda."): k
 
 
 def _dtype_get(self):
-    # Every `.dtype` read on a frontend tensor lands here -- kernel selection,
-    # promotion and each `supports` check ask it, about 5000 times in one SD1.5
-    # UNet step -- so it reads what it needs from the tensor's own type, where
-    # the installer put it, instead of resolving the install context each time.
+    # Legacy Python accessor for direct callers. The installer binds
+    # Tensor.dtype to the native _frontend_dtype function.
     cls = type(self)
     name = str(cls._frontend_native_dtype.__get__(self, cls))
     return cls._frontend_dtype_objects.get(name, name)
@@ -6925,6 +6923,10 @@ def _api_reduce_ex(self, protocol):
     from ...frontend import reduce_tensor
     with _internal_numpy_export_scope():
         return reduce_tensor(self)
+
+
+def _api_tensor_reduce(self):
+    return _api_reduce_ex(self, 2)
 
 
 def _api_reduce(self):

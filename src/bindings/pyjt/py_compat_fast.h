@@ -30,7 +30,7 @@ PyObject* sfrl_cached_block_owner_tag_py(int device, uint64 ptr);
 
 // `Tensor.dtype` on a frontend tensor: the frontend's dtype object for the
 // native dtype, from the `_frontend_dtype_objects` table its type carries, or
-// the native name where the table has none (`method_api._dtype_get`).
+// the native name if this installation has no matching table entry.
 // @pyjt(_frontend_dtype)
 PyObject* frontend_dtype(PyObject* self);
 
@@ -634,7 +634,7 @@ PyObject* make_fast_linear(PyObject* fallback, PyObject* tensor_type,
                            PyObject* param_type, PyObject* autocast_order,
                            PyObject* cublas_matmul_provider,
                            PyObject* lt_linear_header,
-                           PyObject* lt_linear_source);
+                           PyObject* lt_linear_source, PyObject* native_linear=nullptr);
 // @pyjt(_make_fast_functional_dispatch)
 PyObject* make_fast_functional_dispatch(PyObject* name, PyObject* fallback,
                                         PyObject* tensor_type, PyObject* param_type,

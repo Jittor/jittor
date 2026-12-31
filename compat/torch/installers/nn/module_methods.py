@@ -469,14 +469,8 @@ def _call(self, *args, **kwargs):
 def _named_parameters(self, prefix="", recurse=True, remove_duplicate=True):
     """Torch's ``named_parameters``: an iterator, with prefix/dedup."""
     reg = get_tensor_state(jt).leaf_params
-    seen = set()
-    for name, v in self._iter_named_vars(
-            "parameters", recurse, remove_duplicate=False):
+    for name, v in self._iter_named_vars("parameters", recurse, remove_duplicate):
         vid = id(v)
-        if remove_duplicate:
-            if vid in seen:
-                continue
-            seen.add(vid)
         # register trainable params as autograd leaves so the no-optimizer
         # loss.backward() path can populate their .grad (see parameters()).
         try:
@@ -489,17 +483,24 @@ def _named_parameters(self, prefix="", recurse=True, remove_duplicate=True):
 
 def _named_buffers(self, prefix="", recurse=True, remove_duplicate=True):
     """Torch's ``named_buffers``, which defaults ``recurse=True``."""
-    seen = set()
-    native_named_vars = getattr(self, "_named_vars", None)
-    if callable(native_named_vars):
-        items = native_named_vars("buffers", recurse=recurse, remove_duplicate=False)
+    # Use the same lazy traversal as parameters. Keep explicit custom
+    # enumeration hooks in charge of modules that supply them.
+    base = prefix + "." if prefix else ""
+    if type(self)._named_vars is jt.Module._named_vars and "_named_vars" not in vars(self):
+        for name, v in self._iter_named_vars("buffers", recurse, remove_duplicate):
+            yield base + name, v
+        return
+    custom = getattr(self, "_named_vars", None)
+    if callable(custom):
+        items = custom("buffers", recurse=recurse, remove_duplicate=False)
     else:
         items = _ORIG_MODULE_NAMED_BUFFERS(self, recurse=recurse)
+    seen = set()
     for name, v in items:
         if remove_duplicate and id(v) in seen:
             continue
         seen.add(id(v))
-        yield (prefix + ("." if prefix else "") + name, v)
+        yield base + name, v
 
 
 def _has_custom_named_modules(mod):
@@ -551,20 +552,24 @@ def _named_modules(self, memo=None, prefix="", remove_duplicate=True):
                 name, mod = "", item
             yield (prefix + ("." if prefix and name else "") + name, mod)
         return
-    todo = [(prefix, self, True)]
+    # Retain only the parent and slot for pending siblings. A paused
+    # iterator may resume after an assignment or a Sequential reindex.
+    leave = object()
+    todo = [(prefix, None, None)]
     ancestors = set()
     walk_children = _WALK_CHILDREN
     while todo:
-        cur_prefix, current, is_root_step = todo.pop()
-        if is_root_step is None:
-            ancestors.remove(id(current))
+        cur_prefix, parent, key = todo.pop()
+        if key is leave:
+            ancestors.remove(id(parent))
             continue
+        current = self if parent is None else parent._modules.get(key)
         if not isinstance(current, jt.Module):
             continue
         cid = id(current)
         if cid in ancestors:
             continue
-        if not is_root_step and _has_custom_named_modules(current):
+        if parent is not None and _has_custom_named_modules(current):
             yield from _delegate_custom_named_modules(
                 current, seen, cur_prefix, remove_duplicate
             )
@@ -585,13 +590,13 @@ def _named_modules(self, memo=None, prefix="", remove_duplicate=True):
                 yield (sub_prefix, mod)
             continue
         yield (cur_prefix, current)
-        child_pairs = children_fn(current)
-        if child_pairs:
+        keys = [key for key, _ in children_fn(current)]
+        if keys:
             dot = cur_prefix + "." if cur_prefix else ""
             ancestors.add(cid)
-            todo.append(("", current, None))
-            for key, child in reversed(child_pairs):
-                todo.append((dot + str(key), child, False))
+            todo.append(("", current, leave))
+            for key in reversed(keys):
+                todo.append((dot + str(key), current, key))
 
 
 # torch's Module.load_state_dict(state, strict=True, assign=False) accepts a
@@ -1119,8 +1124,8 @@ class _ParamList:
     def __iter__(self):
         if self._cursor > 0:
             return self._iter_from_cursor()
-        if self._owner is not None and self._try_fast_materialize():
-            return iter(self._items)
+        # Iteration alone does not request a snapshot. len(), indexing and
+        # list()'s length hint still use the bulk collector through _all().
         if self._source is None and self._owner is None:
             return iter(self._items)
         return self._iter_lazy()
@@ -1133,6 +1138,9 @@ class _ParamList:
                 return
 
     def _iter_lazy(self):
+        if self._source is None and self._owner is None:
+            yield from self._items
+            return
         index = 0
         items = self._items
         while True:
@@ -2058,35 +2066,6 @@ def _get_buffer(self, target):
     raise AttributeError(f"`{target}` is not a buffer")
 
 
-def _register_parameter(self, name, param):
-    """Torch's ``register_parameter``: an explicit "this is a parameter"."""
-    # This is torch's explicit "this attribute is a parameter" call, so
-    # it carries the same weight as wrapping the value in nn.Parameter --
-    # a torch-authored class otherwise only registers by that wrapper, and
-    # the value handed here need not have gone through it (vLLM builds its
-    # typed ModelWeightParameter through its own metaclass __call__).
-    if not self.__dict__.get("_native_parameter_construction", False):
-        if not isinstance(name, str):
-            raise TypeError(
-                f"parameter name should be a string. Got {type(name).__name__}"
-            )
-        if "." in name:
-            raise KeyError('parameter name can\'t contain "."')
-        if name == "":
-            raise KeyError('parameter name can\'t be empty string ""')
-        if (hasattr(self, name)
-                and name not in self.__dict__.get("_parameter_names", ())
-                and name not in self._parameters):
-            raise KeyError(f"attribute '{name}' already exists")
-    if param is not None and not isinstance(param, jt.Var):
-        raise TypeError("registered parameter must be a tensor or None")
-    self.__dict__.setdefault("_parameter_names", set()).add(name)
-    self.__dict__.setdefault("_non_parameter_names", set()).discard(name)
-    self.__dict__.setdefault("_buffer_names", set()).discard(name)
-    self.__dict__.setdefault("_non_persistent_buffer_names", set()).discard(name)
-    object.__setattr__(self, name, param)
-
-
 def _register_buffer(self, name, tensor=None, persistent=True, **kwargs):
     """Torch's ``register_buffer`` with PyTorch name/collision validation."""
     if tensor is None and "value" in kwargs:
@@ -2643,8 +2622,6 @@ def _install_module_methods(nn, registry=None):
         M.get_parameter = _get_parameter
     if not hasattr(M, "get_buffer"):
         M.get_buffer = _get_buffer
-    if not hasattr(M, "register_parameter"):
-        M.register_parameter = _register_parameter
     M.register_buffer = _register_buffer
     M.add_module = _add_module
     if not hasattr(M, "type"):

@@ -899,40 +899,28 @@ def _save_image(tensor, fp, format=None, **kwargs):
     _jt.save_image(grid, fp, format=format)
 
 
-def _model_features(model):
-    return getattr(model, "features", model)
+def _build_classifier(name, pretrained, weights, kwargs):
+    # Keep model imports lazy. Each wrapper owns its fresh keyword dictionary.
+    from jittor import models
 
-
-def _drop_classifier_kwargs(kwargs):
-    kwargs = dict(kwargs)
-    kwargs.pop("weights", None)
-    kwargs.pop("progress", None)
     kwargs.pop("init_weights", None)
-    return kwargs
+    return getattr(models, name)(pretrained=bool(weights is not None or pretrained), **kwargs)
 
 
 def _vgg16(pretrained=False, weights=None, progress=True, **kwargs):
-    from jittor.models import vgg16
-    return vgg16(pretrained=bool(weights is not None or pretrained),
-                 **_drop_classifier_kwargs(kwargs))
+    return _build_classifier("vgg16", pretrained, weights, kwargs)
 
 
 def _alexnet(pretrained=False, weights=None, progress=True, **kwargs):
-    from jittor.models import alexnet
-    return alexnet(pretrained=bool(weights is not None or pretrained),
-                   **_drop_classifier_kwargs(kwargs))
+    return _build_classifier("alexnet", pretrained, weights, kwargs)
 
 
 def _squeezenet1_1(pretrained=False, weights=None, progress=True, **kwargs):
-    from jittor.models import squeezenet1_1
-    return squeezenet1_1(pretrained=bool(weights is not None or pretrained),
-                         **_drop_classifier_kwargs(kwargs))
+    return _build_classifier("squeezenet1_1", pretrained, weights, kwargs)
 
 
 def _resnet50(pretrained=False, weights=None, progress=True, **kwargs):
-    from jittor.models import resnet50
-    return resnet50(pretrained=bool(weights is not None or pretrained),
-                    **_drop_classifier_kwargs(kwargs))
+    return _build_classifier("resnet50", pretrained, weights, kwargs)
 
 
 class _WeightEnum(metaclass=_IRMMeta):

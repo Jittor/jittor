@@ -613,16 +613,38 @@ PyObject* first_var(PyObject* args, PyObject* kwargs) {
     return nullptr;
 }
 
+bool is_var(PyObject* value) {
+    return PyObject_TypeCheck(value, &PyjtVarHolder.ht_type);
+}
+
+// A positional tensor prefix over the budget rules out starting a recording.
+// Leave containers, meta tensors and exact-budget calls to the replay policy.
+inline bool exceeds_replay_budget(PyObject* const* args, Py_ssize_t n) {
+    int64 remaining = auto_graph_replay_bytes;
+    if (remaining < 0) return false;
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        if (!is_var(args[i])) return false;
+        Var* input = GET_RAW_PTR(VarHolder, args[i])->var;
+        if (!input || input->is_meta || input->size < 0) return false;
+        if (input->size > remaining) return true;
+        remaining -= input->size;
+    }
+    return false;
+}
+
 // Whether `module` takes the frontend's own dispatch with nothing to do on
 // the way there.
-bool shortcut(PyObject* module, const TypeInfo& info) {
+// Only the descriptor can own an outer call's depth transition. The Python
+// tuple entry must delegate depth zero to its normal module call.
+inline bool shortcut(PyObject* module, const TypeInfo& info, PyObject** outer_depth = nullptr,
+                     PyObject* const* args = nullptr, Py_ssize_t n = 0) {
     if (!info.frontend_dispatch) return false;
     PyObject** dict_ptr = _PyObject_GetDictPtr(module);
     PyObject* dict = dict_ptr ? *dict_ptr : nullptr;
     if (!dict) return false;
     const char* hooks[] = {"_forward_pre_hooks", "_forward_hooks",
-                          "_input_backward_hooks", "_output_backward_hooks",
-                          "_full_backward_hooks"};
+                           "_input_backward_hooks", "_output_backward_hooks",
+                           "_full_backward_hooks"};
     for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); ++i) {
         PyObject* table = PyDict_GetItem(dict, interned(hook_keys[i], hooks[i]));
         if (!table) continue;
@@ -653,14 +675,28 @@ bool shortcut(PyObject* module, const TypeInfo& info) {
         PyObject* raw_d = PyObject_GetAttr(
             depth_borrowed, interned(call_depth_slot_key, "depth"));
         if (!raw_d) { PyErr_Clear(); return false; }
-        PyObjHolder d(raw_d);
-        if (!PyObject_IsTrue(d.obj)) return false;
+        int nz = PyObject_IsTrue(raw_d);
+        Py_DECREF(raw_d);
+        if (nz < 0) { PyErr_Clear(); return false; }
+        if (nz == 0) {
+            if (!outer_depth) return false;
+            // The outer call owns replay policy on every backend. An ordinary
+            // grad-enabled call also retires any earlier inference recording.
+            if (auto_graph_replay) {
+                if (PyDict_GetItem(dict, interned(auto_replay_key, "_auto_graph_replay")))
+                    return false;
+                if (runtime_flag_no_grad() && !exceeds_replay_budget(args, n))
+                    return false;
+            }
+            *outer_depth = depth_borrowed;
+        }
     } else {
         PyObject* raw_depth = PyObject_GetAttr(
             module_cls, interned(call_depth_key, "_call_depth"));
         if (!raw_depth) { PyErr_Clear(); return false; }
-        PyObjHolder depth(raw_depth);
-        if (!PyObject_IsTrue(depth.obj)) return false;
+        int nz = PyObject_IsTrue(raw_depth);
+        Py_DECREF(raw_depth);
+        if (nz <= 0) { PyErr_Clear(); return false; }
     }
     PyObjHolder id(PyLong_FromVoidPtr(module));
     int done = PySet_Contains(published, id.obj);
@@ -703,10 +739,6 @@ PyObject* call_with(PyObject* fn, PyObject* module, PyObject* args, PyObject* kw
     GraphLockSuspend python_call;
     return PyObject_Call(fn, full.obj, kwargs);
 #endif
-}
-
-bool is_var(PyObject* value) {
-    return PyObject_TypeCheck(value, &PyjtVarHolder.ht_type);
 }
 
 // The first Var this module owns that carries an explicit placement, or
@@ -3465,72 +3497,129 @@ PyObject* grn_module_inference(PyObject* module, TypeInfo& info, PyObject* dict,
 
 // `_dispatch_module_call`, for a call `shortcut` cleared: an instance-level
 // forward, a standard RMS norm, the class's forward, or `execute`.
-PyObject* dispatch_native(PyObject* module, TypeInfo& info, PyObject* args, PyObject* kwargs) {
+inline PyObject* call_with_vec(PyObject* fn, PyObject* module,
+                               PyObject* const* args, Py_ssize_t n) {
+    PyObject* local[9];
+    vector<PyObject*> large;
+    PyObject** values = local;
+    if (n + 1 > 9) {
+        large.resize(n + 1);
+        values = large.data();
+    }
+    values[0] = module;
+    for (Py_ssize_t i = 0; i < n; ++i) values[i + 1] = args[i];
+    GraphLockSuspend python_call;
+    return PyObject_Vectorcall(fn, values, static_cast<size_t>(n + 1), nullptr);
+}
+
+// The Python wrapper owns a tuple and optional keywords. The descriptor
+// lends a vector for the duration of the call. Keep both representations
+// borrowed, including on the fast paths that never call Python.
+struct ModuleArguments {
+    PyObject* tuple;
+    PyObject* kwargs;
+    PyObject* const* values;
+    Py_ssize_t count;
+
+    ModuleArguments(PyObject* args, PyObject* kw)
+        : tuple(args), kwargs(kw), values(nullptr), count(PyTuple_GET_SIZE(args)) {}
+    ModuleArguments(PyObject* const* args, Py_ssize_t n)
+        : tuple(nullptr), kwargs(nullptr), values(args), count(n) {}
+
+    PyObject* single() const {
+        if (kwargs || count != 1) return nullptr;
+        return tuple ? PyTuple_GET_ITEM(tuple, 0) : values[0];
+    }
+
+    PyObject* call(PyObject* callable) const {
+        GraphLockSuspend python_call;
+        if (tuple) return PyObject_Call(callable, tuple, kwargs);
+        return PyObject_Vectorcall(callable, values, static_cast<size_t>(count), nullptr);
+    }
+
+    PyObject* call_forward(PyObject* forward, PyObject* module) const {
+        if (tuple) return call_with(forward, module, tuple, kwargs);
+        return call_with_vec(forward, module, values, count);
+    }
+
+    PyObject* call_standard_rms(PyObject* module) const {
+        // Only the Python selector requires a tuple for vector arguments.
+        PyObjHolder packed;
+        if (!tuple) {
+            packed.obj = PyTuple_New(count);
+            if (!packed.obj) return nullptr;
+            for (Py_ssize_t i = 0; i < count; ++i) {
+                Py_INCREF(values[i]);
+                PyTuple_SET_ITEM(packed.obj, i, values[i]);
+            }
+        }
+        PyObject* standard = standard_rms_norm;
+        if (rms_selector_state) {
+            PyObject* current = PyDict_GetItemString(
+                PyTuple_GET_ITEM(rms_selector_state, 0), "_standard_rms_norm");
+            if (current) standard = current;
+        }
+        return PyObject_CallFunctionObjArgs(standard, module, tuple ? tuple : packed.obj,
+                                            kwargs ? kwargs : empty_kwargs, nullptr);
+    }
+};
+
+PyObject* dispatch_native(PyObject* module, TypeInfo& info, const ModuleArguments& args) {
     PyObject** dict_ptr = _PyObject_GetDictPtr(module);
     PyObject* dict = dict_ptr ? *dict_ptr : nullptr;
     if (dict) {
         PyObject* own = PyDict_GetItem(dict, name_forward());
-        if (own && PyCallable_Check(own)) {
-            GraphLockSuspend python_call;
-            return PyObject_Call(own, args, kwargs);
-        }
+        if (own && PyCallable_Check(own)) return args.call(own);
     }
-    const bool rocm_rms_contract = rocm_rms_contract_match(module, dict, args, kwargs, info.rms_named);
+    PyObject* x = args.single();
+    const bool rocm_rms_contract = args.tuple
+        ? rocm_rms_contract_match(module, dict, args.tuple, args.kwargs, info.rms_named)
+        : rocm_rms_contract_match_vec(module, dict, args.count, info.rms_named);
     if (info.rms_named || rocm_rms_contract) {
         bool providers_declined = false;
-        if (info.rms_named && !rocm_rms_contract && !kwargs && PyTuple_GET_SIZE(args) == 1) {
-            PyObject* fast = rms_norm_inference(module, info, dict, PyTuple_GET_ITEM(args, 0));
+        if (info.rms_named && !rocm_rms_contract && x) {
+            PyObject* fast = rms_norm_inference(module, info, dict, x);
             if (fast == Py_None) {
                 Py_DECREF(fast);
                 providers_declined = true;
             } else if (fast || PyErr_Occurred()) return fast;
         }
         if (!providers_declined) {
-            PyObject* standard = standard_rms_norm;
-            if (rms_selector_state) {
-                PyObject* current = PyDict_GetItemString(
-                    PyTuple_GET_ITEM(rms_selector_state, 0), "_standard_rms_norm");
-                if (current) standard = current;
-            }
-            PyObject* fused = PyObject_CallFunctionObjArgs(standard, module, args,
-                                                           kwargs ? kwargs : empty_kwargs, nullptr);
-            if (!fused || fused != Py_None) return fused;
+            PyObject* fused = args.call_standard_rms(module);
+            if (fused != Py_None) return fused;
             Py_DECREF(fused);
         }
     }
-    if (!kwargs && PyTuple_GET_SIZE(args) == 1) {
-        PyObject* fast = rocm_torch_conv2d_inference(module, dict, PyTuple_GET_ITEM(args, 0));
+    if (x) {
+        PyObject* fast = rocm_torch_conv2d_inference(module, dict, x);
         if (fast || PyErr_Occurred()) return fast;
         if (info.fast_execute == FastExecuteKind::ConvTranspose2d
                 && (!info.prefer_forward || info.cached_forward == ct2d_forward_fn)
                 && !(dict && (PyDict_GetItem(dict, name_execute()) || PyDict_GetItem(dict, name_forward())))) {
-            PyObject* ct2d_out = conv_transpose2d_inference(module, info, dict, PyTuple_GET_ITEM(args, 0));
+            PyObject* ct2d_out = conv_transpose2d_inference(module, info, dict, x);
             if (ct2d_out || PyErr_Occurred()) return ct2d_out;
             dict_ptr = _PyObject_GetDictPtr(module);
             dict = dict_ptr ? *dict_ptr : nullptr;
         }
     }
     if (info.prefer_forward) {
-        if (!kwargs && PyTuple_GET_SIZE(args) == 1) {
-            PyObject* x0 = PyTuple_GET_ITEM(args, 0);
-            PyObject* gelu_out = fused_gelu_module_inference(module, info, dict, x0);
+        if (x) {
+            PyObject* gelu_out = fused_gelu_module_inference(module, info, dict, x);
             if (gelu_out || PyErr_Occurred()) return gelu_out;
-            PyObject* grn_out = grn_module_inference(module, info, dict, x0);
+            PyObject* grn_out = grn_module_inference(module, info, dict, x);
             if (grn_out || PyErr_Occurred()) return grn_out;
-            PyObject* mlp_out = gated_mlp_inference(module, info, dict, x0);
+            PyObject* mlp_out = gated_mlp_inference(module, info, dict, x);
             if (mlp_out || PyErr_Occurred()) return mlp_out;
         }
         PyObject* forward = info.cached_forward;
         if (forward) {
             Py_INCREF(forward);
             PyObjHolder hold(forward);
-            return call_with(forward, module, args, kwargs);
+            return args.call_forward(forward, module);
         }
     }
-    if (!kwargs && PyTuple_GET_SIZE(args) == 1
-            && info.fast_execute != FastExecuteKind::None
+    if (x && info.fast_execute != FastExecuteKind::None
             && !(dict && PyDict_GetItem(dict, name_execute()))) {
-        PyObject* x = PyTuple_GET_ITEM(args, 0);
         PyObject* fast = nullptr;
         switch (info.fast_execute) {
             case FastExecuteKind::Linear:
@@ -3583,14 +3672,16 @@ PyObject* dispatch_native(PyObject* module, TypeInfo& info, PyObject* args, PyOb
                 if (fast || PyErr_Occurred()) return fast;
                 fast = group_norm_inference(dict, x);
                 break;
+            case FastExecuteKind::ConvTranspose2d:  // Checked before the forward fallback.
             case FastExecuteKind::None:
                 break;
         }
         if (fast || PyErr_Occurred()) return fast;
     }
-    PyObjHolder execute(PyObject_GetAttr(module, name_execute()));
-    GraphLockSuspend python_call;
-    return PyObject_Call(execute.obj, args, kwargs);
+    PyObjHolder execute;
+    execute.obj = PyObject_GetAttr(module, name_execute());
+    if (!execute.obj) return nullptr;
+    return args.call(execute.obj);
 }
 
 } // namespace
@@ -3994,6 +4085,116 @@ PyObject* try_cuda_linear_epilogue_consumer_py(PyObject* x, const string& act) {
     return Py_None;
 }
 
+// The C++ test probe arms only the calling thread and never enters the Python API.
+static thread_local bool fail_next_module_flush = false;
+EXTERN_LIB void test_arm_module_flush_failure(bool armed) {
+    fail_next_module_flush = armed;
+}
+
+static inline void flush_module_boundary() {
+    if (PREDICT_BRANCH_NOT_TAKEN(fail_next_module_flush)) {
+        fail_next_module_flush = false;
+        throw std::runtime_error("injected module boundary flush failure");
+    }
+    runtime_executor().flush_at_module_boundary();
+}
+
+namespace {
+
+bool fast_module_call_bypass = false;
+PyObject* fast_module_call_fallback = nullptr;
+PyObject* py_int_zero = nullptr;
+PyObject* py_int_one = nullptr;
+
+inline PyObject* first_var_vec(PyObject* const* args, Py_ssize_t n) {
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        if (is_var(args[i])) return args[i];
+    }
+    return nullptr;
+}
+
+struct FastModuleCallScopeGuard {
+    PyObject* type_token = nullptr;
+    PyObject* placement_token = nullptr;
+    Float32PrecisionPolicy previous_precision{};
+    bool precision_changed = false;
+    int previous_policy = -1;
+    bool depth_bumped = false;
+    PyObject* depth_holder = nullptr;
+
+    PyObjHolder result;
+
+    bool enter(TypeInfo& info, Var* like_var) {
+        previous_precision = current_float32_precision_policy();
+        type_token = enter_module_tensor_type(info.tensor_type);
+        if (!type_token) return false;
+
+        int matmul, cudnn;
+        if (!frontend_precision_tiers(info.tensor_type, matmul, cudnn)) {
+            PyObject* raw_tiers = PyObject_CallMethod(info.tensor_type, "_frontend_precision_policy", nullptr);
+            if (!raw_tiers) return false;
+            PyObjHolder tiers(raw_tiers);
+            matmul = int(PyLong_AsLong(PyTuple_GET_ITEM(tiers.obj, 0)));
+            cudnn = int(PyLong_AsLong(PyTuple_GET_ITEM(tiers.obj, 1)));
+            if (PyErr_Occurred()) return false;
+        }
+        if (previous_precision.matmul != matmul || previous_precision.cudnn != cudnn) {
+            set_float32_precision_policy({matmul, cudnn});
+            precision_changed = true;
+        }
+        if (like_var && like_var->placement.explicit_backend) {
+            placement_token = enter_module_tensor_placement(
+                int(like_var->placement.device.backend), std::max(like_var->device_id, 0));
+            if (!placement_token) return false;
+        }
+        int cur_policy = get_autograd_policy();
+        if (cur_policy != 3) {
+            previous_policy = cur_policy;
+            set_autograd_policy(true, true);
+        }
+        return true;
+    }
+
+    void restore_call_state() {
+        if (depth_bumped && depth_holder && py_int_zero) {
+            if (PyObject_SetAttr(depth_holder, interned(call_depth_slot_key, "depth"), py_int_zero) < 0)
+                PyErr_Clear();
+            depth_bumped = false;
+        }
+        if (previous_policy >= 0) {
+            set_autograd_policy(previous_policy & 1, previous_policy & 2);
+            previous_policy = -1;
+        }
+    }
+
+    PyObject* finish() {
+        if (!result.obj || PyErr_Occurred()) return nullptr;
+        // End call depth and autograd before the executor cuts a batch.
+        // Keep placement, precision, type and the result alive through flush.
+        restore_call_state();
+        flush_module_boundary();
+        return result.release();
+    }
+
+    ~FastModuleCallScopeGuard() {
+        PyObject *et = nullptr, *ev = nullptr, *etb = nullptr;
+        PyErr_Fetch(&et, &ev, &etb);
+        restore_call_state();
+        if (precision_changed) set_float32_precision_policy(previous_precision);
+        if (placement_token) {
+            leave_module_tensor_placement(placement_token);
+            Py_DECREF(placement_token);
+        }
+        if (type_token) {
+            leave_module_tensor_type(type_token);
+            Py_DECREF(type_token);
+        }
+        PyErr_Restore(et, ev, etb);
+    }
+};
+
+} // namespace
+
 PyObject* module_call_native(PyObject* module, PyObject* args, PyObject* kwargs) {
     if (!slow) throw std::runtime_error("the native module call is not bound");
     if (kwargs == Py_None || (kwargs && !PyDict_GET_SIZE(kwargs))) kwargs = nullptr;
@@ -4014,354 +4215,20 @@ PyObject* module_call_native(PyObject* module, PyObject* args, PyObject* kwargs)
         // (the portable convolution under autocast).
         if (Var* placed = first_placed_module_var(module)) like_var = placed;
     }
-    PyObject* type_token = enter_module_tensor_type(info.tensor_type);
-    PyObject* placement_token = nullptr;
-    auto previous_precision = current_float32_precision_policy();
-    bool precision_changed = false;
-    int previous_policy = -1;
-    PyObject* result = nullptr;
-    try {
-        int matmul, cudnn;
-        if (!frontend_precision_tiers(info.tensor_type, matmul, cudnn)) {
-            PyObjHolder tiers(PyObject_CallMethod(info.tensor_type, "_frontend_precision_policy", nullptr));
-            matmul = int(PyLong_AsLong(PyTuple_GET_ITEM(tiers.obj, 0)));
-            cudnn = int(PyLong_AsLong(PyTuple_GET_ITEM(tiers.obj, 1)));
-        }
-        if (previous_precision.matmul != matmul || previous_precision.cudnn != cudnn) {
-            set_float32_precision_policy({matmul, cudnn});
-            precision_changed = true;
-        }
-        if (like_var && like_var->placement.explicit_backend)
-            placement_token = enter_module_tensor_placement(
-                int(like_var->placement.device.backend), std::max(like_var->device_id, 0));
-        int cur_policy = get_autograd_policy();
-        if (cur_policy != 3) {
-            previous_policy = cur_policy;
-            set_autograd_policy(true, true);
-        }
-        if (!shortcut(module, info)) {
-            result = call_with(info.native_call, module, args, kwargs);
-            if (result && parallel_linear_scope && !kwargs && PyTuple_GET_SIZE(args) == 1)
-                maybe_record_gated_mlp_discovery(module, PyTuple_GET_ITEM(args, 0));
-        } else if (prefer_forward_fn && standard_rms_norm)
-            result = dispatch_native(module, info, args, kwargs);
-        else
-            result = call_with(dispatch_module_call, module, args, kwargs);
-    } catch (...) {
-        if (previous_policy >= 0) set_autograd_policy(previous_policy & 1, previous_policy & 2);
-        if (precision_changed) set_float32_precision_policy(previous_precision);
-        if (placement_token) { leave_module_tensor_placement(placement_token); Py_DECREF(placement_token); }
-        leave_module_tensor_type(type_token);
-        Py_DECREF(type_token);
-        throw;
-    }
-    PyObject *error_type, *error_value, *error_tb;
-    PyErr_Fetch(&error_type, &error_value, &error_tb);
-    if (previous_policy >= 0) set_autograd_policy(previous_policy & 1, previous_policy & 2);
-    // A module boundary: where a batch is cut for the worker thread.
-    if (result && !error_type) runtime_executor().flush_at_module_boundary();
-    if (precision_changed) set_float32_precision_policy(previous_precision);
-    if (placement_token) { leave_module_tensor_placement(placement_token); Py_DECREF(placement_token); }
-    leave_module_tensor_type(type_token);
-    Py_DECREF(type_token);
-    PyErr_Restore(error_type, error_value, error_tb);
-    return result;
+    FastModuleCallScopeGuard scope;
+    if (!scope.enter(info, like_var)) return nullptr;
+    if (!shortcut(module, info)) {
+        scope.result.obj = call_with(info.native_call, module, args, kwargs);
+        if (scope.result.obj && parallel_linear_scope && !kwargs && PyTuple_GET_SIZE(args) == 1)
+            maybe_record_gated_mlp_discovery(module, PyTuple_GET_ITEM(args, 0));
+    } else if (prefer_forward_fn && standard_rms_norm)
+        scope.result.obj = dispatch_native(module, info, ModuleArguments(args, kwargs));
+    else
+        scope.result.obj = call_with(dispatch_module_call, module, args, kwargs);
+    return scope.finish();
 }
 
 namespace {
-
-bool fast_module_call_bypass = false;
-PyObject* fast_module_call_fallback = nullptr;
-PyObject* py_int_zero = nullptr;
-PyObject* py_int_one = nullptr;
-
-// Fast check of module shortcut prerequisites; sets `is_depth_zero` when the
-// call is outermost so the caller can manage depth=1 without Python frames.
-inline bool shortcut_vec(PyObject* module, const TypeInfo& info,
-                         PyObject* const* args, Py_ssize_t n,
-                         bool& is_depth_zero, PyObject*& depth_holder_out) {
-    is_depth_zero = false;
-    depth_holder_out = nullptr;
-    if (!info.frontend_dispatch) return false;
-    PyObject** dict_ptr = _PyObject_GetDictPtr(module);
-    PyObject* dict = dict_ptr ? *dict_ptr : nullptr;
-    if (!dict) return false;
-    const char* hooks[] = {"_forward_pre_hooks", "_forward_hooks",
-                           "_input_backward_hooks", "_output_backward_hooks",
-                           "_full_backward_hooks"};
-    for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); ++i) {
-        PyObject* table = PyDict_GetItem(dict, interned(hook_keys[i], hooks[i]));
-        if (!table) continue;
-        if (PyDict_CheckExact(table)
-                || (ordered_dict_type && (PyObject*)Py_TYPE(table) == ordered_dict_type)) {
-            if (PyDict_GET_SIZE(table) != 0) return false;
-        } else {
-            Py_INCREF(dict);
-            PyObjHolder dict_holder(dict);
-            if (PyObject_IsTrue(table)) return false;
-        }
-    }
-    if (PyDict_GetItem(dict, interned(fsdp_state_key, "_fsdp_state"))) return false;
-    PyObject* depth_borrowed = nullptr;
-    if (call_depth_state_cached && module_cls_depth_version && PyType_Check(module_cls)
-            && PyType_HasFeature((PyTypeObject*)module_cls, Py_TPFLAGS_VALID_VERSION_TAG)
-            && ((PyTypeObject*)module_cls)->tp_version_tag == module_cls_depth_version) {
-        depth_borrowed = call_depth_state_cached;
-    } else if (PyType_Check(module_cls)) {
-        depth_borrowed = _PyType_Lookup(
-            (PyTypeObject*)module_cls, interned(call_depth_key, "_call_depth"));
-        if (depth_borrowed && depth_borrowed == call_depth_state_cached
-                && PyType_HasFeature((PyTypeObject*)module_cls, Py_TPFLAGS_VALID_VERSION_TAG)) {
-            module_cls_depth_version = ((PyTypeObject*)module_cls)->tp_version_tag;
-        }
-    }
-    if (depth_borrowed && depth_borrowed == call_depth_state_cached) {
-        PyObject* raw_d = PyObject_GetAttr(
-            depth_borrowed, interned(call_depth_slot_key, "depth"));
-        if (!raw_d) { PyErr_Clear(); return false; }
-        int nz = PyObject_IsTrue(raw_d);
-        Py_DECREF(raw_d);
-        if (nz < 0) { PyErr_Clear(); return false; }
-        if (nz == 0) {
-            // The outer call owns replay policy on every backend. An ordinary
-            // grad-enabled call also retires any earlier inference recording.
-            // When no replay state exists yet and every positional argument is a
-            // plain Var whose total size already exceeds `auto_graph_replay_bytes`,
-            // `_auto_replay_for` leaves the module untouched and returns None, so
-            // stay on the C++ shortcut instead of bouncing through Python.
-            if (auto_graph_replay) {
-                if (PyDict_GetItem(dict, interned(auto_replay_key, "_auto_graph_replay")))
-                    return false;
-                if (runtime_flag_no_grad()) {
-                    const int64 limit = auto_graph_replay_bytes;
-                    bool exceeds_limit = (n > 0 && limit >= 0);
-                    int64 total_bytes = 0;
-                    for (Py_ssize_t i = 0; i < n && exceeds_limit; ++i) {
-                        if (!is_var(args[i])) {
-                            exceeds_limit = false;
-                            break;
-                        }
-                        Var* av = GET_RAW_PTR(VarHolder, args[i])->var;
-                        if (!av || av->is_meta || av->size < 0) {
-                            exceeds_limit = false;
-                            break;
-                        }
-                        const int64 sz = av->size;
-                        if (sz > limit - total_bytes) {
-                            total_bytes = limit + 1;
-                            break;
-                        }
-                        total_bytes += sz;
-                    }
-                    if (!(exceeds_limit && total_bytes > limit))
-                        return false;
-                }
-            }
-            is_depth_zero = true;
-            depth_holder_out = depth_borrowed;
-        }
-    } else {
-        PyObject* raw_depth = PyObject_GetAttr(
-            module_cls, interned(call_depth_key, "_call_depth"));
-        if (!raw_depth) { PyErr_Clear(); return false; }
-        int nz = PyObject_IsTrue(raw_depth);
-        Py_DECREF(raw_depth);
-        if (nz <= 0) { PyErr_Clear(); return false; }
-    }
-    PyObjHolder id(PyLong_FromVoidPtr(module));
-    int done = PySet_Contains(published, id.obj);
-    if (done <= 0) { PyErr_Clear(); return false; }
-    PyObject* threshold = PyDict_GetItem(pipeline, interned(threshold_key, "threshold"));
-    if (!threshold || !PyLong_Check(threshold) || PyLong_AsLong(threshold) > 0) return false;
-    return true;
-}
-
-inline PyObject* call_with_vec(PyObject* fn, PyObject* module,
-                               PyObject* const* args, Py_ssize_t n) {
-    PyObject* local[9];
-    vector<PyObject*> large;
-    PyObject** values = local;
-    if (n + 1 > 9) {
-        large.resize(n + 1);
-        values = large.data();
-    }
-    values[0] = module;
-    for (Py_ssize_t i = 0; i < n; ++i) values[i + 1] = args[i];
-    GraphLockSuspend python_call;
-    return PyObject_Vectorcall(fn, values, static_cast<size_t>(n + 1), nullptr);
-}
-
-inline PyObject* first_var_vec(PyObject* const* args, Py_ssize_t n) {
-    for (Py_ssize_t i = 0; i < n; ++i) {
-        if (is_var(args[i])) return args[i];
-    }
-    return nullptr;
-}
-
-PyObject* dispatch_native_vec(PyObject* module, TypeInfo& info,
-                              PyObject* const* args, Py_ssize_t n) {
-    PyObject** dict_ptr = _PyObject_GetDictPtr(module);
-    PyObject* dict = dict_ptr ? *dict_ptr : nullptr;
-    if (dict) {
-        PyObject* own = PyDict_GetItem(dict, name_forward());
-        if (own && PyCallable_Check(own)) {
-            GraphLockSuspend python_call;
-            return PyObject_Vectorcall(own, args, static_cast<size_t>(n), nullptr);
-        }
-    }
-    const bool rocm_rms_contract = rocm_rms_contract_match_vec(module, dict, n, info.rms_named);
-    if (info.rms_named || rocm_rms_contract) {
-        bool providers_declined = false;
-        if (info.rms_named && !rocm_rms_contract && n == 1) {
-            PyObject* fast = rms_norm_inference(module, info, dict, args[0]);
-            if (fast == Py_None) {
-                Py_DECREF(fast);
-                providers_declined = true;
-            } else if (fast || PyErr_Occurred()) return fast;
-        }
-        if (!providers_declined) {
-            PyObjHolder args_tup(PyTuple_New(n));
-            if (!args_tup.obj) return nullptr;
-            for (Py_ssize_t i = 0; i < n; ++i) {
-                Py_INCREF(args[i]);
-                PyTuple_SET_ITEM(args_tup.obj, i, args[i]);
-            }
-            PyObject* standard = standard_rms_norm;
-            if (rms_selector_state) {
-                PyObject* current = PyDict_GetItemString(
-                    PyTuple_GET_ITEM(rms_selector_state, 0), "_standard_rms_norm");
-                if (current) standard = current;
-            }
-            PyObject* fused = PyObject_CallFunctionObjArgs(standard, module, args_tup.obj,
-                                                           empty_kwargs, nullptr);
-            if (!fused || fused != Py_None) return fused;
-            Py_DECREF(fused);
-        }
-    }
-    if (n == 1) {
-        PyObject* fast = rocm_torch_conv2d_inference(module, dict, args[0]);
-        if (fast || PyErr_Occurred()) return fast;
-        if (info.fast_execute == FastExecuteKind::ConvTranspose2d
-                && (!info.prefer_forward || info.cached_forward == ct2d_forward_fn)
-                && !(dict && (PyDict_GetItem(dict, name_execute()) || PyDict_GetItem(dict, name_forward())))) {
-            PyObject* ct2d_out = conv_transpose2d_inference(module, info, dict, args[0]);
-            if (ct2d_out || PyErr_Occurred()) return ct2d_out;
-            dict_ptr = _PyObject_GetDictPtr(module);
-            dict = dict_ptr ? *dict_ptr : nullptr;
-        }
-    }
-    if (info.prefer_forward) {
-        if (n == 1) {
-            PyObject* x0 = args[0];
-            PyObject* gelu_out = fused_gelu_module_inference(module, info, dict, x0);
-            if (gelu_out || PyErr_Occurred()) return gelu_out;
-            PyObject* grn_out = grn_module_inference(module, info, dict, x0);
-            if (grn_out || PyErr_Occurred()) return grn_out;
-            PyObject* mlp_out = gated_mlp_inference(module, info, dict, x0);
-            if (mlp_out || PyErr_Occurred()) return mlp_out;
-        }
-        PyObject* forward = info.cached_forward;
-        if (forward) {
-            Py_INCREF(forward);
-            PyObjHolder hold(forward);
-            return call_with_vec(forward, module, args, n);
-        }
-    }
-    if (n == 1 && info.fast_execute != FastExecuteKind::None
-            && !(dict && PyDict_GetItem(dict, name_execute()))) {
-        PyObject* x = args[0];
-        PyObject* fast = nullptr;
-        switch (info.fast_execute) {
-            case FastExecuteKind::Linear:
-                if (is_var(x)) {
-                    maybe_fuse_post_norm_residual(x);
-                    if (PyErr_Occurred()) return nullptr;
-                }
-                if (!parallel_linear_scope) {
-                    fast = acl_linear_module_fast(dict, x);
-                    if (fast || PyErr_Occurred()) return fast;
-                    fast = rocm_linear_module_inference(module, dict, x);
-                    if (fast || PyErr_Occurred()) return fast;
-                    fast = linear_without_bias(module, dict, x);
-                    if (fast || PyErr_Occurred()) return fast;
-                    fast = linear_with_bias_inference(module, dict, x);
-                    if (fast || PyErr_Occurred()) return fast;
-                    fast = linear_with_bias_training(module, dict, x);
-                }
-                break;
-            case FastExecuteKind::Conv:
-                fast = acl_conv2d_module_fast(dict, x);
-                if (!fast && !PyErr_Occurred())
-                    fast = rocm_conv_module_inference(module, dict, x);
-                if (!fast && !PyErr_Occurred())
-                    fast = conv2d_inference(module, dict, x);
-                if (!fast && !PyErr_Occurred())
-                    fast = conv2d_training(module, dict, x);
-                break;
-            case FastExecuteKind::Conv1d:
-                fast = conv1d_dispatch(module, dict, x);
-                break;
-            case FastExecuteKind::BatchNorm:
-                fast = batch_norm_eval_channels_last(dict, x);
-                break;
-            case FastExecuteKind::LayerNorm:
-                fast = acl_layer_norm_module_fast(dict, x);
-                if (fast || PyErr_Occurred()) return fast;
-                fast = rocm_norm_module_inference(module, dict, x, false);
-                if (fast || PyErr_Occurred()) return fast;
-                fast = layer_norm_inference(dict, x);
-                break;
-            case FastExecuteKind::Dropout:
-                fast = dropout_passthrough(dict, x);
-                break;
-            case FastExecuteKind::FunctionModule:
-                fast = activation_module(info, dict, x);
-                break;
-            case FastExecuteKind::GroupNorm:
-                fast = rocm_norm_module_inference(module, dict, x, true);
-                if (fast || PyErr_Occurred()) return fast;
-                fast = group_norm_inference(dict, x);
-                break;
-            case FastExecuteKind::None:
-                break;
-        }
-        if (fast || PyErr_Occurred()) return fast;
-    }
-    PyObjHolder execute(PyObject_GetAttr(module, name_execute()));
-    if (!execute.obj) return nullptr;
-    GraphLockSuspend python_call;
-    return PyObject_Vectorcall(execute.obj, args, static_cast<size_t>(n), nullptr);
-}
-
-struct FastModuleCallScopeGuard {
-    PyObject* type_token = nullptr;
-    PyObject* placement_token = nullptr;
-    Float32PrecisionPolicy previous_precision{};
-    bool precision_changed = false;
-    int previous_policy = -1;
-    bool depth_bumped = false;
-    PyObject* depth_holder = nullptr;
-
-    ~FastModuleCallScopeGuard() {
-        PyObject *et = nullptr, *ev = nullptr, *etb = nullptr;
-        PyErr_Fetch(&et, &ev, &etb);
-        if (depth_bumped && depth_holder && py_int_zero) {
-            if (PyObject_SetAttr(depth_holder, interned(call_depth_slot_key, "depth"), py_int_zero) < 0)
-                PyErr_Clear();
-        }
-        if (previous_policy >= 0) set_autograd_policy(previous_policy & 1, previous_policy & 2);
-        if (precision_changed) set_float32_precision_policy(previous_precision);
-        if (placement_token) {
-            leave_module_tensor_placement(placement_token);
-            Py_DECREF(placement_token);
-        }
-        if (type_token) {
-            leave_module_tensor_type(type_token);
-            Py_DECREF(type_token);
-        }
-        PyErr_Restore(et, ev, etb);
-    }
-};
 
 PyObject* fast_module_call_method(PyObject* module, PyObject* const* args,
                                   Py_ssize_t n, PyObject* kwnames) {
@@ -4415,41 +4282,14 @@ PyObject* fast_module_call_method(PyObject* module, PyObject* const* args,
         }
 
         FastModuleCallScopeGuard scope;
-        scope.previous_precision = current_float32_precision_policy();
-        scope.type_token = enter_module_tensor_type(info.tensor_type);
-        if (!scope.type_token) return nullptr;
-
-        int matmul, cudnn;
-        if (!frontend_precision_tiers(info.tensor_type, matmul, cudnn)) {
-            PyObject* raw_tiers = PyObject_CallMethod(info.tensor_type, "_frontend_precision_policy", nullptr);
-            if (!raw_tiers) return nullptr;
-            PyObjHolder tiers(raw_tiers);
-            matmul = int(PyLong_AsLong(PyTuple_GET_ITEM(tiers.obj, 0)));
-            cudnn = int(PyLong_AsLong(PyTuple_GET_ITEM(tiers.obj, 1)));
-            if (PyErr_Occurred()) return nullptr;
-        }
-        if (scope.previous_precision.matmul != matmul || scope.previous_precision.cudnn != cudnn) {
-            set_float32_precision_policy({matmul, cudnn});
-            scope.precision_changed = true;
-        }
-        if (like_var && like_var->placement.explicit_backend) {
-            scope.placement_token = enter_module_tensor_placement(
-                int(like_var->placement.device.backend), std::max(like_var->device_id, 0));
-            if (!scope.placement_token) return nullptr;
-        }
-        int cur_policy = get_autograd_policy();
-        if (cur_policy != 3) {
-            scope.previous_policy = cur_policy;
-            set_autograd_policy(true, true);
-        }
-        PyObject* result = nullptr;
-        bool is_d0 = false;
-        if (!shortcut_vec(module, info, args, n, is_d0, scope.depth_holder)) {
+        if (!scope.enter(info, like_var)) return nullptr;
+        auto& result = scope.result.obj;
+        if (!shortcut(module, info, &scope.depth_holder, args, n)) {
             result = call_with_vec(info.native_call, module, args, n);
             if (result && parallel_linear_scope && n == 1)
                 maybe_record_gated_mlp_discovery(module, args[0]);
         } else {
-            if (is_d0 && scope.depth_holder) {
+            if (scope.depth_holder) {
                 if (!py_int_one) { py_int_one = PyLong_FromLong(1); py_int_zero = PyLong_FromLong(0); }
                 if (PyObject_SetAttr(scope.depth_holder, interned(call_depth_slot_key, "depth"), py_int_one) == 0) {
                     scope.depth_bumped = true;
@@ -4458,30 +4298,11 @@ PyObject* fast_module_call_method(PyObject* module, PyObject* const* args,
                 }
             }
             if (prefer_forward_fn && standard_rms_norm)
-                result = dispatch_native_vec(module, info, args, n);
+                result = dispatch_native(module, info, ModuleArguments(args, n));
             else
                 result = call_with_vec(dispatch_module_call, module, args, n);
         }
-        if (result && !PyErr_Occurred()) {
-            // Restore depth & autograd policy before flushing at module boundary,
-            // matching module_call_native ordering while keeping precision/placement/type active.
-            if (scope.depth_bumped && scope.depth_holder && py_int_zero) {
-                if (PyObject_SetAttr(scope.depth_holder, interned(call_depth_slot_key, "depth"), py_int_zero) < 0)
-                    PyErr_Clear();
-                scope.depth_bumped = false;
-            }
-            if (scope.previous_policy >= 0) {
-                set_autograd_policy(scope.previous_policy & 1, scope.previous_policy & 2);
-                scope.previous_policy = -1;
-            }
-            try {
-                runtime_executor().flush_at_module_boundary();
-            } catch (...) {
-                Py_CLEAR(result);
-                throw;
-            }
-        }
-        return result;
+        return scope.finish();
     } catch (const std::exception& error) {
         if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
         return nullptr;

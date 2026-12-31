@@ -4,7 +4,7 @@ import enum
 
 from ...fidelity import Fidelity, register_api_bindings
 import jittor as jt
-from ...context import registry_for
+from ...context import get_install_context, registry_for
 from ..nn_init import _install_init_aliases
 from ...grad import _clip_grad_norm_device
 from ...nn_modules import install_module_namespace
@@ -18,7 +18,12 @@ from .module_methods import _install_module_methods
 from .rnn import _rnn_pad_sequence, PackedSequence, pack_padded_sequence, pad_packed_sequence
 from .norm_utils import _get_total_norm, _clip_grads_with_norm_
 
-from ..cuda.api import SDPBackend
+from ..cuda.api import (
+    SDPBackend,
+    SDPAParams as _SDPAParams,
+    can_use_efficient_attention as _can_use_efficient_attention,
+    can_use_flash_attention as _can_use_flash_attention,
+)
 
 
 _SDPA_BACKEND_NAMES = (
@@ -40,7 +45,6 @@ def sdpa_kernel(backends: list[SDPBackend] | SDPBackend, set_priority: bool = Fa
         backends = [backends]
     backends = list(dict.fromkeys(backends))
 
-    from ...context import get_install_context
     from ..cuda.api import _api_c_get_sdp_priority_order, _api_c_set_sdp_priority_order
 
     target = get_install_context(jt).target_namespace
@@ -73,6 +77,21 @@ def sdpa_kernel(backends: list[SDPBackend] | SDPBackend, set_priority: bool = Fa
 
 
 sdpa_kernel.__module__ = "torch.nn.attention"
+
+
+def _raise_kernel_warnings(params):
+    attn_mod = get_install_context(jt).target_namespace.nn.attention
+    if getattr(attn_mod, "WARN_FOR_UNFUSED_KERNELS", False):
+        from warnings import warn as _warn
+        if not _can_use_efficient_attention(params):
+            _warn("Efficient attention can't be used because:", stacklevel=2)
+            _can_use_efficient_attention(params, True)
+        if not _can_use_flash_attention(params):
+            _warn("Flash attention can't be used because:", stacklevel=2)
+            _can_use_flash_attention(params, True)
+
+
+_raise_kernel_warnings.__module__ = "torch.nn.attention"
 
 
 def _api_fuse_conv_bn_weights(conv_w, conv_b, bn_rm, bn_rv, bn_eps, bn_w, bn_b):
@@ -155,7 +174,6 @@ from .extra_api import (
     swap_tensor,
     weight_norm,
 )
-from ...context import get_install_context
 from types import MappingProxyType
 
 def _mk_nn_submod(_modules, modules_pkg, _name, **_attrs):
@@ -445,11 +463,6 @@ def _install_nn_extras(nn, registry=None):
     # torch.nn is the physical jittor.nn package, so keep its real attention
     # capability module intact and register the torch path as an alias.
     from jittor.nn import attention as _native_attn_mod
-    from ..cuda.api import (
-        SDPAParams as _SDPAParams,
-        can_use_efficient_attention as _can_use_efficient_attention,
-        can_use_flash_attention as _can_use_flash_attention,
-    )
     from .bias import install_attention_bias as _install_attention_bias
     from .flex_attention import install_flex_attention as _install_flex_attention
 
@@ -461,18 +474,6 @@ def _install_nn_extras(nn, registry=None):
         if not _aname.startswith("__"):
             setattr(attn_mod, _aname, _aval)
     attn_mod.WARN_FOR_UNFUSED_KERNELS = getattr(attn_mod, "WARN_FOR_UNFUSED_KERNELS", False)
-
-    def _raise_kernel_warnings(params):
-        if getattr(attn_mod, "WARN_FOR_UNFUSED_KERNELS", False):
-            from warnings import warn as _warn
-            if not _can_use_efficient_attention(params):
-                _warn("Efficient attention can't be used because:", stacklevel=2)
-                _can_use_efficient_attention(params, True)
-            if not _can_use_flash_attention(params):
-                _warn("Flash attention can't be used because:", stacklevel=2)
-                _can_use_flash_attention(params, True)
-
-    _raise_kernel_warnings.__module__ = "torch.nn.attention"
     attn_mod._raise_kernel_warnings = _raise_kernel_warnings
     attn_mod.SDPBackend = SDPBackend
     attn_mod.sdpa_kernel = sdpa_kernel
@@ -729,10 +730,13 @@ def _install_nn_extras(nn, registry=None):
     # ModuleList/Sequential/ModuleDict usually exist; alias ParameterList if not
     if not hasattr(nn, "ParameterList"):
         nn.ParameterList = nn.ModuleList if hasattr(nn, "ModuleList") else list
-    # ModuleDict (peft LoRA layers need it); jittor lacks it.
     if not hasattr(nn, "ModuleDict"):
-        ModuleDict = _adapt_extra(_extra_api.ModuleDict, active_registry)
-        nn.ModuleDict = ModuleDict
+        # ModuleDict borrows its values. Native layer adoption cannot discover
+        # children inside a one-shot iterable before its constructor runs.
+        nn.ModuleDict = type(
+            "ModuleDict", (_extra_api._ModuleDictMixin, nn.Module),
+            {"__module__": "torch.nn", "__slots__": ()},
+        )
 
     # Layer classes torch has that jittor.nn may lack -- needed at least for
     # isinstance() checks in model init. Provide a distinct empty subclass so

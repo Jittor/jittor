@@ -564,6 +564,12 @@ def _meta_parse_randint(args, kwargs, owner):
     return shape, dt
 
 
+def _validate_meta_generator(owner, generator):
+    # Meta operations check the public type without reserving a random stream.
+    if generator is not None and not isinstance(generator, owner.Generator):
+        raise TypeError("generator must be a torch.Generator")
+
+
 def _meta_factory(name, args, kwargs, owner):
     """Allocate a genuine native metadata-only Var, never a CPU substitute."""
     from ..tensor_layout import make_meta_tensor, resolve_meta_strides
@@ -575,11 +581,7 @@ def _meta_factory(name, args, kwargs, owner):
         raise NotImplementedError("meta construction currently supports strided tensors")
     if kwargs.get("pin_memory"):
         raise RuntimeError("meta tensors cannot use pinned host memory")
-    generator = kwargs.get("generator")
-    if generator is not None:
-        from ...generator import Generator
-        if not isinstance(generator, Generator):
-            raise TypeError("generator must be a torch.Generator")
+    _validate_meta_generator(owner, kwargs.get("generator"))
     like = args[0] if args and name.endswith("_like") else None
     src_strides = None
     dt = kwargs.get("dtype")
