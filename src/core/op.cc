@@ -312,11 +312,15 @@ Op::Op() {
     notify_node_created(this);
 }
 
+static constexpr uint8_t kTrackedPackedSaved = 1u << 3;
+
 Op::~Op() {
     if (PREDICT_BRANCH_NOT_TAKEN(has_spilled_disabled_edges()))
         requires_grad_disabled_edges().erase(id);
     if (PREDICT_BRANCH_NOT_TAKEN(init_tracking_flags & kTrackedUnresolvedLayout))
         g_unresolved_layout_ops.fetch_sub(1, std::memory_order_acq_rel);
+    if (PREDICT_BRANCH_NOT_TAKEN(init_tracking_flags & kTrackedPackedSaved))
+        cleanup_op_autograd_hooks(id);
     number_of_lived_ops.fetch_sub(1, std::memory_order_relaxed);
 }
 
@@ -1060,6 +1064,13 @@ void Op::init() {
         }
     }
     cached_meta_state = output_meta ? 1 : 0;
+    if (PREDICT_BRANCH_NOT_TAKEN(
+            saved_tensors_hooks_active_count.load(std::memory_order_relaxed) != 0)
+            && first_init && !no_grad && !all_inputs_stopped && !metadata_only
+            && !is_storage_view() && !flag(OpFlags::_grads)) {
+        if (maybe_pack_op_saved_tensors(this))
+            init_tracking_flags |= kTrackedPackedSaved;
+    }
     if (first_init && is_storage_view() && !_inputs.empty() && !_inputs[0].is_control()
             && _inputs[0].node->is_var()) {
         const int inf = _inputs[0].node->var()->flag(VarFlags::_inference_tensor);

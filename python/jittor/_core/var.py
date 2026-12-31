@@ -1829,9 +1829,14 @@ def pow(x, y):
     :type y: a python number or jt.Var.
     '''
     if isinstance(x,Var) and isinstance(y, (ori_int, ori_float, ori_complex)):
-        if y == 2:
+        _can_mul_shortcut = (
+            _runtime_flags.no_grad
+            or not x.requires_grad
+            or getattr(type(x), "_frontend_backend", None) is None
+        )
+        if y == 2 and _can_mul_shortcut:
             return x.sqr()
-        if y == 3 and _jittor_dtype_name(x.dtype) == "float32":
+        if y == 3 and _can_mul_shortcut and _jittor_dtype_name(x.dtype) == "float32":
             return x*x*x
         if (y == 0 or y == 1) and _jittor_dtype_name(x.dtype).startswith("complex"):
             # torch special-cases these two Python-scalar exponents of a

@@ -1701,16 +1701,26 @@ class _TorchReLU(jt.Function):
         # Layout: [out_version_handle, pre_version_handle_or_None]
         self._version_box = version_box
         self._res_val = None
+        self._packed_res = None
 
     def execute(self, x):
+        from ... import _autograd_graph
         xd = x.detach()
         res = nn.relu(xd, inplace=False).detach()
-        self._res_val = res.detach()
         res.start_grad()
+        if _autograd_graph.has_active_saved_tensors_hooks():
+            is_packed, payload = _autograd_graph.pack_single_tensor(res)
+            if is_packed:
+                self._packed_res = payload
+            else:
+                self._res_val = res.detach()
+        else:
+            self._res_val = res.detach()
         self._version_box[0] = res._storage_version_handle()
         return res
 
     def grad(self, grad_out):
+        from ... import _autograd_graph
         from ...autograd import _backward_create_graph
         out_handle, pre_handle = self._version_box
         unchanged = jt.core._storage_version_unchanged
@@ -1722,7 +1732,11 @@ class _TorchReLU(jt.Function):
             )
         # After verifying neither output nor pre-commit alias storage was mutated,
         # read the detached forward value (no cycle and no false-positive tape read).
-        dx = jt.ternary(self._res_val <= 0, jt.zeros_like(grad_out), grad_out)
+        res_val = (
+            _autograd_graph.unpack_single_tensor(self._packed_res)
+            if self._packed_res is not None else self._res_val
+        )
+        dx = jt.ternary(res_val <= 0, jt.zeros_like(grad_out), grad_out)
         if _backward_create_graph.get() and self._tap is not None:
             dx = dx + self._tap
         return dx
