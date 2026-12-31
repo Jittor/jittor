@@ -958,7 +958,7 @@ class GraphReplay:
     """A callable that re-runs `module`'s captured graph. See the module docstring."""
 
     def __init__(self, module, *example_inputs, measure=False, weak=False,
-                 max_retained_bytes=None):
+                 max_retained_bytes=None, _python_state=None):
         """`measure=True` times replay against eager once and refuses if it loses.
 
         Off by default, because the measurement does not leave the process as
@@ -986,6 +986,7 @@ class GraphReplay:
         self._capture = None
         self._refused = None
         self._worth_it = None if measure else True
+        self._python_state = _python_state
         # What a device recording may keep allocated; None for no bound. The
         # automatic policy sets one (`auto_graph_replay_retain_bytes`): it
         # engages on its own, and a recording holds every intermediate.
@@ -1648,11 +1649,19 @@ class GraphReplay:
             given_inputs = _input_vars((args, kwargs), [])
             input_versions = [(v.var_ptr, v._saved_storage_version()) for v in given_inputs]
             mod_bindings, _mod_holders_before = _module_var_bindings(self._module)
+            if self._python_state is not None:
+                python_before = self._python_state(self._module)
             with _capture_barriers() as barriers, _no_auto(), jt.no_grad():
                 result = self._module(*args, **kwargs)
                 _sync_result(result)
             if barriers:
                 self._refused = "the warm-up contains an opaque operation: " + barriers[0]
+                self.stats["rebuilt"] += 1
+                return result
+            # Capture runs the forward again. Keep the warmup result if
+            # the frontend saw a Python write that would be applied twice.
+            if self._python_state is not None and python_before != self._python_state(self._module):
+                self._refused = "the warm-up modified Python state"
                 self.stats["rebuilt"] += 1
                 return result
             if argument_state != (_signature(args, kwargs), _host_state((args, kwargs))):

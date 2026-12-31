@@ -3472,6 +3472,12 @@ class StepCapture:
         be undone again from a snapshot of all the state. Waiting for the
         device is enough to keep earlier work out of the recording.
         """
+        # A CUDA build can expose graph APIs with no visible device. Keep
+        # replaying the executor graph without a device wait in that case.
+        if not jt.flags.use_cuda or not _core.graph_capture_supported() or _core.current_device() < 0:
+            self._graph_refused = "no active device for graph recording"
+            self._pool = None
+            return
         _core.graph_wait()
         self._record_cuda_graph(cap)
         if self._cuda_graph:
