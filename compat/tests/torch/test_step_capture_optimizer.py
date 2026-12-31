@@ -190,7 +190,7 @@ def _trajectory(kind, device, captured, steps=4):
     runner = step_capture.StepCapture(step) if captured else step
     losses, params = [], []
     for _ in range(steps):
-        losses.append(float(runner().numpy()))
+        losses.append(runner().item())
         params.append(model.weight.detach().cpu().numpy().copy())
     return losses, params, getattr(runner, "refused", None), getattr(runner, "stats", None)
 

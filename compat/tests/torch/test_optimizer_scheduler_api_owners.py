@@ -78,11 +78,11 @@ def test_update_scheduler_and_restore_trajectory(name):
                 np.sqrt(variance / (1 - 0.9 ** step)) + 1e-6)
         optimizer.step()
         assert parameter.grad is published
-        np.testing.assert_allclose(parameter.numpy(), expected, rtol=4e-6, atol=4e-6)
+        np.testing.assert_allclose(parameter.detach().cpu().numpy(), expected, rtol=4e-6, atol=4e-6)
         schedule.step()
     assert schedule.get_last_lr() == [0.025]
     saved = optimizer.state_dict()
-    restored_parameter = torch.tensor(parameter.numpy(), requires_grad=True)
+    restored_parameter = torch.tensor(parameter.detach().cpu().numpy(), requires_grad=True)
     restored = getattr(torch.optim, name)([restored_parameter], **options)
     restored.load_state_dict(saved)
     assert restored_parameter.requires_grad
