@@ -178,7 +178,9 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
                 || dtype.dsize() == 4 || dtype.dsize() == 8)
             && query_dispatch_context(vars).backend == "cuda") {
         if (n == 2
-                && !(state_capture_active() && runtime_flag_no_grad())
+                && !(state_capture_active() && runtime_flag_no_grad()
+                     && (!(vars[0]->is_contiguous() && vars[1]->is_contiguous())
+                         || compat_fast_detail::matching_rotate_half_source_owned(vars[0], vars[1], dim)))
                 && ((vars[0]->is_contiguous() && vars[1]->is_contiguous()) || ndim <= 4)) {
             const BackendOpEntry& entry = lookup_backend_op(BackendId::Cuda, BackendOpSlot::Cat2);
             if (entry.py_fn && (entry.allow_amp || amp_reg == 0)) {

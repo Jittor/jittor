@@ -4,6 +4,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include <climits>
+#include <cstring>
 #include "ops/reduce_scan/fast_scan_op.h"
 #include "core/var.h"
 #include "ops/op_register.h"
@@ -28,10 +29,17 @@ FastScanOp::FastScanOp(Var* x, int d, bool is_prod)
     USER_CHECK(ndim > 0) << "fast_scan requires rank >= 1";
     if (dim < 0) dim += ndim;
     USER_CHECK(dim >= 0 && dim < ndim) << "fast_scan dim out of range";
+    bool grad_off = runtime_flag_no_grad() || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
     if (!x->is_contiguous()) {
         VarPtr xc = contiguous_storage(x);
         static auto ctor = op_constructor<VarPtr, Var*, int, bool>("fast_scan");
-        forward(ctor(xc.ptr, dim, is_prod));
+        VarPtr res = ctor(xc.ptr, dim, is_prod);
+        if (!grad_off && is_prod && res && res->input()
+                && std::strcmp(res->input()->name(), "fast_scan") == 0) {
+            auto* inner_op = static_cast<FastScanOp*>(res->input());
+            collect_fast_scan_saved_watches(x, "input", inner_op->input_watches);
+        }
+        forward(move(res));
         return;
     }
     int dt = fast_scan_dtype_id(x->dtype());
@@ -40,9 +48,10 @@ FastScanOp::FastScanOp(Var* x, int d, bool is_prod)
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);
     out = create_output(nullptr, x->dtype());
-    bool grad_off = runtime_flag_no_grad() || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
     if (!grad_off && is_prod) {
         x->set_flag(VarFlags::_needed_by_backward);
+        collect_fast_scan_saved_watches(x, "input", input_watches);
+        collect_fast_scan_saved_watches(out, "forward output", output_watches);
     }
 }
 
@@ -87,8 +96,22 @@ VarPtr FastScanOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
         dy = dy_cast.ptr;
     }
     if (is_prod) {
+        check_fast_scan_saved_watches(output_watches);
+        check_fast_scan_saved_watches(input_watches);
         static auto make_cp_bwd = op_constructor<VarPtr, Var*, Var*, int>("fast_cumprod_bwd");
-        return make_cp_bwd(x, dy, dim);
+        VarPtr bwd = make_cp_bwd(x, dy, dim);
+        const bool track_bwd = !runtime_flag_no_grad()
+            && ((!x->is_stop_grad() && !x->flag(VarFlags::_requires_grad_disabled))
+                || (!dy->is_stop_grad() && !dy->flag(VarFlags::_requires_grad_disabled)));
+        if (track_bwd && bwd && !bwd->is_stop_grad() && bwd->input()
+                && std::strcmp(bwd->input()->name(), "fast_cumprod_bwd") == 0) {
+            auto* bwd_op = static_cast<FastCumprodBwdOp*>(bwd->input());
+            append_fast_scan_saved_watches(input_watches, bwd_op->saved_watches);
+            if (dout != dy) {
+                collect_fast_scan_saved_watches(dout, "grad_output", bwd_op->saved_watches);
+            }
+        }
+        return bwd;
     }
     const int ndim = static_cast<int>(x->shape.size());
     const int64 L = x->shape[dim];

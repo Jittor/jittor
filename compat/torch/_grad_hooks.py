@@ -243,9 +243,7 @@ def _vjp_term(out, weight, *, create_graph, allow_non_scalar_none=False):
             "output[0] has a shape of %s." % (tuple(w.shape), tuple(out.shape)))
     if w.dtype != out.dtype:
         w = w.cast(out.dtype)
-    if create_graph and getattr(w, "requires_grad", False):
-        return _VJPSeed()(out, w)
-    if not create_graph and not out_complex:
+    if not out_complex:
         out_meta = bool(getattr(out, "_is_meta", False) or getattr(out, "_jittor_torch_meta", False))
         w_meta = bool(getattr(w, "_is_meta", False) or getattr(w, "_jittor_torch_meta", False))
         if out_meta or w_meta:
@@ -258,15 +256,19 @@ def _vjp_term(out, weight, *, create_graph, allow_non_scalar_none=False):
             w_eff = (0, -1) if (w_pb == 0 or (w_pb < 0 and not jt.flags.use_cuda)) else (w_pb if w_pb > 0 else 1, int(w.device_id) if int(w.device_id) >= 0 else cur_dev)
             if out_eff != w_eff:
                 raise RuntimeError("Expected all tensors to be on the same device, but grad_outputs and outputs are on different devices")
-        w_det = w.detach() if (getattr(w, "requires_grad", False) or w._has_gradient_edge()) else w
-        if w_det is not w: w_det.stop_grad()
-        fn = _VJPSeedDirect(); fn._seed = w_det
+        if create_graph and getattr(w, "requires_grad", False):
+            seed = w
+        else:
+            seed = w.detach() if (getattr(w, "requires_grad", False) or w._has_gradient_edge()) else w
+            if seed is not w:
+                seed.stop_grad()
+        fn = _VJPSeedDirect(); fn._seed = seed
         return fn(out)
+    if create_graph and getattr(w, "requires_grad", False):
+        return _VJPSeed()(out, w)
     w_det = w.detach()
     w_det.stop_grad()
-    if out_complex:
-        return (out * w_det.conj()).real.sum()
-    return (out * w_det).sum()
+    return (out * w_det.conj()).real.sum()
 
 
 def _build_vjp_loss(outs, gos, *, create_graph, allow_non_scalar_none=False):
