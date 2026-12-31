@@ -236,6 +236,315 @@ bool is_canonical_disabled_torch_function(PyTypeObject* type) {
     return false;
 }
 
+namespace {
+
+PyTypeObject PyjtTensorMetaBase = {};
+bool tensor_meta_base_ready = false;
+
+PyObject* pyjt_tensor_meta_getattro(PyObject* obj, PyObject* name);
+
+// Must stay in exact sync with self-named entries in
+// python/jittor/compat/torch/installers/tensor/subclass_support.py:_DUNDER_TF_MAP.
+// Returns 1 on match, 0 on mismatch, -1 on Python exception.
+int is_self_named_tf_dunder(PyObject* name) {
+    static PyObject* const k_dunders[] = {
+        PyUnicode_InternFromString("__bool__"),
+        PyUnicode_InternFromString("__complex__"),
+        PyUnicode_InternFromString("__contains__"),
+        PyUnicode_InternFromString("__float__"),
+        PyUnicode_InternFromString("__format__"),
+        PyUnicode_InternFromString("__getitem__"),
+        PyUnicode_InternFromString("__index__"),
+        PyUnicode_InternFromString("__int__"),
+        PyUnicode_InternFromString("__len__"),
+        PyUnicode_InternFromString("__matmul__"),
+        PyUnicode_InternFromString("__repr__"),
+        PyUnicode_InternFromString("__reversed__"),
+        PyUnicode_InternFromString("__setitem__"),
+    };
+    for (PyObject* k : k_dunders) {
+        if (!k) {
+            if (!PyErr_Occurred()) PyErr_NoMemory();
+            return -1;
+        }
+        if (name == k) return 1;
+        int cmp = PyUnicode_Compare(name, k);
+        if (cmp == -1 && PyErr_Occurred()) return -1;
+        if (cmp == 0) return 1;
+    }
+    return 0;
+}
+
+// True iff `meta`'s entire MRO uses ordinary lookup (either plain `type` or a
+// single-chain canonical subclass of `PyjtTensorMetaBase` with `type`
+// immediately following `PyjtTensorMetaBase` in the MRO, and no cooperative
+// sibling metaclass introducing custom lookup).
+bool is_standard_meta_hierarchy(PyTypeObject* meta) {
+    if (!meta) return false;
+    if (meta->tp_getattro == PyType_Type.tp_getattro) {
+        if (!meta->tp_mro || !PyTuple_CheckExact(meta->tp_mro)) return false;
+        const Py_ssize_t n = PyTuple_GET_SIZE(meta->tp_mro);
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            PyObject* item = PyTuple_GET_ITEM(meta->tp_mro, i);
+            if (!PyType_Check(item)) return false;
+            auto* b = reinterpret_cast<PyTypeObject*>(item);
+            if (b == &PyBaseObject_Type) continue;
+            if (b->tp_getattro != PyType_Type.tp_getattro) return false;
+        }
+        return true;
+    }
+    if (meta->tp_getattro != pyjt_tensor_meta_getattro) return false;
+    if (!meta->tp_mro || !PyTuple_CheckExact(meta->tp_mro)) return false;
+    const Py_ssize_t n = PyTuple_GET_SIZE(meta->tp_mro);
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* item = PyTuple_GET_ITEM(meta->tp_mro, i);
+        if (!PyType_Check(item)) return false;
+        auto* b = reinterpret_cast<PyTypeObject*>(item);
+        if (b == &PyjtTensorMetaBase) {
+            // Require `type` immediately after `PyjtTensorMetaBase` so no
+            // cooperative MI metaclass sits between them.
+            return (i + 1 < n)
+                && PyTuple_GET_ITEM(meta->tp_mro, i + 1) == reinterpret_cast<PyObject*>(&PyType_Type);
+        }
+        if (b->tp_getattro != pyjt_tensor_meta_getattro) return false;
+    }
+    return false;
+}
+
+// True when another metaclass follows `PyjtTensorMetaBase` before `type` in
+// `meta->tp_mro` (cooperative multiple inheritance).
+bool has_cooperative_next_meta(PyTypeObject* meta) {
+    if (!meta || !meta->tp_mro || !PyTuple_CheckExact(meta->tp_mro)) return false;
+    const Py_ssize_t n = PyTuple_GET_SIZE(meta->tp_mro);
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        if (PyTuple_GET_ITEM(meta->tp_mro, i) == reinterpret_cast<PyObject*>(&PyjtTensorMetaBase)) {
+            return !(i + 1 < n
+                && PyTuple_GET_ITEM(meta->tp_mro, i + 1) == reinterpret_cast<PyObject*>(&PyType_Type));
+        }
+    }
+    return false;
+}
+
+PyObject* call_python_get_unbound(PyObject* obj, PyObject* name, PyObject* val) {
+    // Pure CPython C-API (no throwing wrappers): this runs inside tp_getattro.
+    static PyObject* k_sub_mod = PyUnicode_InternFromString(
+        "jittor.compat.torch.installers.tensor.subclass_support");
+    static PyObject* k_get_unbound = PyUnicode_InternFromString(
+        "get_unbound_tensor_attr");
+    if (!k_sub_mod || !k_get_unbound) {
+        if (!PyErr_Occurred()) PyErr_NoMemory();
+        Py_DECREF(val);
+        return nullptr;
+    }
+    PyObject* mods = PyImport_GetModuleDict();
+    PyObject* sub_mod = nullptr;
+    if (mods) {
+        sub_mod = PyDict_GetItemWithError(mods, k_sub_mod);
+        if (!sub_mod && PyErr_Occurred()) {
+            Py_DECREF(val);
+            return nullptr;
+        }
+    }
+    PyObject* owned_mod = nullptr;
+    if (!sub_mod || sub_mod == Py_None) {
+        owned_mod = PyImport_Import(k_sub_mod);
+        if (!owned_mod) {
+            Py_DECREF(val);
+            return nullptr;
+        }
+        sub_mod = owned_mod;
+    } else {
+        Py_INCREF(sub_mod);
+        owned_mod = sub_mod;
+    }
+    PyObject* fn = PyObject_GetAttr(sub_mod, k_get_unbound);
+    Py_DECREF(owned_mod);
+    if (!fn) {
+        Py_DECREF(val);
+        return nullptr;
+    }
+    PyObject* wrapped = PyObject_CallFunctionObjArgs(fn, obj, name, val, nullptr);
+    Py_DECREF(fn);
+    Py_DECREF(val);
+    return wrapped;
+}
+
+PyObject* pyjt_tensor_meta_getattro(PyObject* obj, PyObject* name) {
+    // Pure CPython C-API: never let a C++ exception cross a tp_getattro slot.
+    PyObject* val = nullptr;
+    if (PREDICT_BRANCH_NOT_TAKEN(has_cooperative_next_meta(Py_TYPE(obj)))) {
+        static PyObject* k_getattribute = PyUnicode_InternFromString("__getattribute__");
+        if (!k_getattribute) {
+            if (!PyErr_Occurred()) PyErr_NoMemory();
+            return nullptr;
+        }
+        PyObject* sup = PyObject_CallFunctionObjArgs(
+            reinterpret_cast<PyObject*>(&PySuper_Type),
+            reinterpret_cast<PyObject*>(&PyjtTensorMetaBase),
+            obj, nullptr);
+        if (!sup) return nullptr;
+        val = PyObject_CallMethodObjArgs(sup, k_getattribute, name, nullptr);
+        Py_DECREF(sup);
+    } else {
+        val = PyType_Type.tp_getattro(obj, name);
+    }
+    if (!val) return nullptr;
+
+    // Preserve explicit `__dict__` exemption BEFORE reading `_torch_unbound_tf_enabled`.
+    static PyObject* k_dict = PyUnicode_InternFromString("__dict__");
+    if (!k_dict) {
+        if (!PyErr_Occurred()) PyErr_NoMemory();
+        Py_DECREF(val);
+        return nullptr;
+    }
+    const bool exact_str = PyUnicode_CheckExact(name) != 0;
+    if (exact_str) {
+        if (name == k_dict) return val;
+        int cmp = PyUnicode_Compare(name, k_dict);
+        if (cmp == -1 && PyErr_Occurred()) {
+            Py_DECREF(val);
+            return nullptr;
+        }
+        if (cmp == 0) return val;
+    } else {
+        // Match Python `name != "__dict__"` so custom str subclass __ne__ runs
+        // and propagates exceptions identically to the Python metaclass.
+        int ne = PyObject_RichCompareBool(name, k_dict, Py_NE);
+        if (ne < 0) {
+            Py_DECREF(val);
+            return nullptr;
+        }
+        if (ne == 0) return val;
+    }
+
+    auto* cls = reinterpret_cast<PyTypeObject*>(obj);
+    PyObject* cls_dict = cls->tp_dict;
+    if (!cls_dict || !PyDict_CheckExact(cls_dict)) return val;
+
+    static PyObject* k_unbound_tf_enabled =
+        PyUnicode_InternFromString("_torch_unbound_tf_enabled");
+    if (!k_unbound_tf_enabled) {
+        if (!PyErr_Occurred()) PyErr_NoMemory();
+        Py_DECREF(val);
+        return nullptr;
+    }
+
+    PyObject* enabled = PyDict_GetItemWithError(cls_dict, k_unbound_tf_enabled);
+    if (!enabled) {
+        if (PyErr_Occurred()) {
+            Py_DECREF(val);
+            return nullptr;
+        }
+        return val;
+    }
+    if (enabled == Py_False || enabled == Py_None) return val;
+    if (enabled != Py_True) {
+        Py_INCREF(enabled);
+        int truth = PyObject_IsTrue(enabled);
+        Py_DECREF(enabled);
+        if (truth < 0) {
+            Py_DECREF(val);
+            return nullptr;
+        }
+        if (truth == 0) return val;
+    }
+
+    // Non-exact str subclasses may override __hash__/__eq__/startswith;
+    // delegate directly to Python get_unbound_tensor_attr for exact parity.
+    if (!exact_str) {
+        return call_python_get_unbound(obj, name, val);
+    }
+
+    const Py_ssize_t len = PyUnicode_GetLength(name);
+    if (len < 0) {
+        Py_DECREF(val);
+        return nullptr;
+    }
+    if (len > 0 && PyUnicode_ReadChar(name, 0) == '_') {
+        if (len < 2 || PyUnicode_ReadChar(name, 1) != '_') {
+            return val;
+        }
+        int dunder = is_self_named_tf_dunder(name);
+        if (dunder < 0) {
+            Py_DECREF(val);
+            return nullptr;
+        }
+        if (dunder == 0) return val;
+    }
+
+    if (PyObject_TypeCheck(val, &PyProperty_Type)
+            || PyType_Check(val)
+            || PyObject_TypeCheck(val, &PyStaticMethod_Type)
+            || PyObject_TypeCheck(val, &PyClassMethod_Type)
+            || Py_TYPE(val) == &PyGetSetDescr_Type
+            || !PyCallable_Check(val)) {
+        return val;
+    }
+
+    static PyObject* k_cache =
+        PyUnicode_InternFromString("_torch_unbound_dispatch_cache");
+    if (!k_cache) {
+        if (!PyErr_Occurred()) PyErr_NoMemory();
+        Py_DECREF(val);
+        return nullptr;
+    }
+    PyObject* cache = PyDict_GetItemWithError(cls_dict, k_cache);
+    if (!cache && PyErr_Occurred()) {
+        Py_DECREF(val);
+        return nullptr;
+    }
+    if (cache && PyDict_CheckExact(cache)) {
+        // Hold strong reference to cache across lookup in case a colliding key
+        // invokes Python __eq__ and mutates or deletes the class cache.
+        Py_INCREF(cache);
+        PyObject* entry = PyDict_GetItemWithError(cache, name);
+        if (!entry && PyErr_Occurred()) {
+            Py_DECREF(cache);
+            Py_DECREF(val);
+            return nullptr;
+        }
+        if (entry && PyTuple_CheckExact(entry) && PyTuple_GET_SIZE(entry) == 2
+                && PyTuple_GET_ITEM(entry, 0) == val) {
+            PyObject* wrapped = PyTuple_GET_ITEM(entry, 1);
+            Py_INCREF(wrapped);
+            Py_DECREF(cache);
+            Py_DECREF(val);
+            return wrapped;
+        }
+        Py_DECREF(cache);
+    }
+
+    return call_python_get_unbound(obj, name, val);
+}
+
+} // namespace
+
+PyObject* tensor_meta_base() {
+    if (!tensor_meta_base_ready) {
+        PyjtTensorMetaBase.ob_base = {PyObject_HEAD_INIT(nullptr) 0};
+        PyjtTensorMetaBase.tp_name = "jittor_core._TensorMetaBase";
+        PyjtTensorMetaBase.tp_basicsize = 0;
+        PyjtTensorMetaBase.tp_itemsize = 0;
+        PyjtTensorMetaBase.tp_getattro = pyjt_tensor_meta_getattro;
+        PyjtTensorMetaBase.tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE;
+        PyjtTensorMetaBase.tp_doc = "C metaclass base for Torch Tensor types";
+        PyjtTensorMetaBase.tp_base = &PyType_Type;
+        if (PyType_Ready(&PyjtTensorMetaBase) < 0)
+            return nullptr;
+        tensor_meta_base_ready = true;
+    }
+    Py_INCREF(&PyjtTensorMetaBase);
+    return reinterpret_cast<PyObject*>(&PyjtTensorMetaBase);
+}
+
+bool is_canonical_tensor_meta_getattro(getattrofunc fn) {
+    return fn == pyjt_tensor_meta_getattro;
+}
+
+bool is_standard_meta_getattro(PyTypeObject* meta) {
+    return is_standard_meta_hierarchy(meta);
+}
+
 bool is_canonical_object_state_type(PyObject* raw_state) {
     if (!raw_state || raw_state == Py_None || !canonical_object_state_type
             || !canonical_state_scalar_descr || !canonical_state_owner_descr

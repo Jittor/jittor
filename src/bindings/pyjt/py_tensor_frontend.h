@@ -116,6 +116,19 @@ EXTERN_LIB bool is_canonical_plain_torch_type(PyTypeObject* type, bool allow_par
 // sentinel. Never invokes user descriptors or properties.
 EXTERN_LIB bool is_canonical_disabled_torch_function(PyTypeObject* type);
 
+// C-level metaclass base for Torch Tensor/Parameter/Buffer types so class
+// attribute lookups stay in C (zero Python frames on the common path) and C++
+// fast paths can recognize canonical Tensor metaclasses via tp_getattro.
+// @pyjt(_tensor_meta_base)
+PyObject* tensor_meta_base();
+
+// True when `fn` is the C tp_getattro of the canonical Tensor metaclass base.
+EXTERN_LIB bool is_canonical_tensor_meta_getattro(getattrofunc fn);
+
+// True when `meta` uses standard type attribute lookup (plain `type` or the
+// canonical C Tensor metaclass base without Python __getattribute__/__getattr__).
+EXTERN_LIB bool is_standard_meta_getattro(PyTypeObject* meta);
+
 // True when `raw_state` is an exact instance of the installed canonical
 // `TensorObjectState` with unmodified C slot descriptors for `scalar_marker`,
 // `data_owner`, and `force_cpu`.

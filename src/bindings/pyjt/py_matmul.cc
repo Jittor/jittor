@@ -239,7 +239,7 @@ static PyObject* resolve_dispatch_linear_fallback() {
 
 static bool has_standard_type_lookup(PyTypeObject* tp, PyObject* k_tf, PyObject* k_td) {
     PyTypeObject* meta = Py_TYPE(tp);
-    if (!meta || meta->tp_getattro != PyType_Type.tp_getattro) return false;
+    if (!is_standard_meta_getattro(meta)) return false;
     static PyObject* k_getattr = PyUnicode_InternFromString("__getattr__");
     if (_PyType_Lookup(meta, k_getattr) != nullptr) return false;
     if (_PyType_Lookup(meta, k_tf) != nullptr) return false;

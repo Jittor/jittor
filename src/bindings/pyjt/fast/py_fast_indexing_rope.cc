@@ -984,6 +984,64 @@ VarPtr recover_eager_transposed_factor(Var* transposed, const NanoVector& axes) 
     return vp;
 }
 
+// Compute the 4D-padded extents of a rotation factor, collapsing any
+// finished stride-0 broadcast dimensions (created by Phase 1 eager storage
+// views on `Broadcast(finished_cos)`) without allocating until CodeOp build.
+bool compute_rope_factor_extents(Var* factor, const NanoVector& q_shape,
+                                 int64 out_extents[4], bool& needs_collapse) {
+    needs_collapse = false;
+    if (!factor || q_shape.size() != 4) return false;
+    const int rank = static_cast<int>(factor->shape.size());
+    if (rank <= 0 || rank > 4) return false;
+    const bool is_fin = factor->is_finished();
+    const bool can_collapse = is_fin && factor->mem_ptr
+        && factor->allocator && !factor->borrowed_storage
+        && !factor->flag(VarFlags::_is_swapped) && factor->num > 0;
+    for (int i = 0; i < 4; ++i) out_extents[i] = 1;
+    const int pad = 4 - rank;
+    for (int i = 0; i < rank; ++i) {
+        int64 ext = factor->shape[i];
+        if (ext <= 0) return false;
+        // Validate broadcast compatibility of the factor's actual shape against
+        // q_shape before collapsing any stride-0 broadcast dimension.
+        if (ext != 1 && ext != q_shape[pad + i]) return false;
+        if (is_fin) {
+            const int64 st = factor->storage_stride(i);
+            // Reject negative strides and expanded stride-0 last axes upfront
+            // so recover_eager_transposed_factor can never shrink the head dim.
+            if (st < 0) return false;
+            if (pad + i == 3 && ext > 1 && st == 0) return false;
+            if (pad + i < 3 && can_collapse && ext > 1 && st == 0) {
+                ext = 1;
+                needs_collapse = true;
+            }
+        }
+        out_extents[pad + i] = ext;
+    }
+    return true;
+}
+
+bool matches_validated_rope_extents(Var* v, const int64 expected[4]) {
+    if (!v) return false;
+    const int r = static_cast<int>(v->shape.size());
+    if (r <= 0 || r > 4) return false;
+    const int pad = 4 - r;
+    for (int i = 0; i < pad; ++i)
+        if (expected[i] != 1) return false;
+    for (int i = 0; i < r; ++i)
+        if (v->shape[i] != expected[pad + i]) return false;
+    return true;
+}
+
+VarPtr collapse_eager_broadcast_factor(Var* factor) {
+    if (!factor) return {};
+    const int rank = static_cast<int>(factor->shape.size());
+    if (rank <= 0 || rank > 4) return {};
+    NanoVector identity;
+    for (int i = 0; i < rank; ++i) identity.push_back(i);
+    return recover_eager_transposed_factor(factor, identity);
+}
+
 } // namespace
 
 namespace compat_fast_detail {
@@ -1278,16 +1336,41 @@ PyObject* neox_rope(PyObject* x, PyObject* cos, PyObject* sin, PyObject* source_
     // clones and broadcasts to get the original, smaller rotation factors.
     auto* c = rope_factor_source(cosine->var, nullptr);
     auto* s = rope_factor_source(sine->var, nullptr);
-    if (c->dtype() != dtype || s->dtype() != dtype || c->shape.size() > 4
-            || c->shape.size() != s->shape.size())
+    if (c->dtype() != dtype || s->dtype() != dtype
+            || c->shape.size() == 0 || c->shape.size() > 4
+            || s->shape.size() == 0 || s->shape.size() > 4)
+        Py_RETURN_NONE;
+    int64 c_ext[4] = {1, 1, 1, 1};
+    int64 s_ext[4] = {1, 1, 1, 1};
+    bool collapse_c = false;
+    bool collapse_s = false;
+    if (!compute_rope_factor_extents(c, shape, c_ext, collapse_c)
+            || !compute_rope_factor_extents(s, shape, s_ext, collapse_s))
         Py_RETURN_NONE;
     int64 factors[4] = {1, 1, 1, 1};
-    auto padding = 4 - c->shape.size();
-    for (uint axis = 0; axis < c->shape.size(); ++axis) {
-        auto extent = c->shape[axis];
-        if (extent != s->shape[axis] || (extent != 1 && extent != shape[padding + axis]))
-            Py_RETURN_NONE;
-        factors[padding + axis] = extent;
+    bool collapsed_match = true;
+    for (int axis = 0; axis < 4; ++axis) {
+        if (c_ext[axis] != s_ext[axis]
+                || (c_ext[axis] != 1 && c_ext[axis] != shape[axis])) {
+            collapsed_match = false;
+            break;
+        }
+        factors[axis] = c_ext[axis];
+    }
+    if (!collapsed_match) {
+        // Fall back to exact uncollapsed shapes when only one factor has
+        // stride-0 dims while the other is materialized at full shape.
+        if (c->shape.size() != s->shape.size()) Py_RETURN_NONE;
+        collapse_c = false;
+        collapse_s = false;
+        for (int axis = 0; axis < 4; ++axis) factors[axis] = 1;
+        const auto padding = 4 - c->shape.size();
+        for (uint axis = 0; axis < c->shape.size(); ++axis) {
+            const auto extent = c->shape[axis];
+            if (extent != s->shape[axis] || (extent != 1 && extent != shape[padding + axis]))
+                Py_RETURN_NONE;
+            factors[padding + axis] = extent;
+        }
     }
     if (factors[3] != width) Py_RETURN_NONE;
 
@@ -1317,8 +1400,22 @@ PyObject* neox_rope(PyObject* x, PyObject* cos, PyObject* sin, PyObject* source_
 
     // The view construction may submit a batch, so keep the live sources
     // while constructing the kernel rather than creating Python wrappers.
-    VarPtr c_owner(c == cosine->var ? nullptr : c);
-    VarPtr s_owner(s == sine->var ? nullptr : s);
+    VarPtr c_owner;
+    if (collapse_c) {
+        c_owner = collapse_eager_broadcast_factor(c);
+        if (!c_owner || !matches_validated_rope_extents(c_owner.ptr, factors)) Py_RETURN_NONE;
+        c = c_owner.ptr;
+    } else if (c != cosine->var) {
+        c_owner = VarPtr(c);
+    }
+    VarPtr s_owner;
+    if (collapse_s) {
+        s_owner = collapse_eager_broadcast_factor(s);
+        if (!s_owner || !matches_validated_rope_extents(s_owner.ptr, factors)) Py_RETURN_NONE;
+        s = s_owner.ptr;
+    } else if (s != sine->var) {
+        s_owner = VarPtr(s);
+    }
     PyTensorFrontendScope scope(x);
     unique_ptr<VarHolder> dense;
     if (transpose_view)

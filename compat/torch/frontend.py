@@ -353,13 +353,6 @@ class _TensorMeta(_TensorIdentityMeta):
             ensure_subclass_tf_protocol(cls)
         return cls
 
-    def __getattribute__(cls, name):
-        val = super().__getattribute__(name)
-        if name != "__dict__" and type.__getattribute__(cls, "__dict__").get("_torch_unbound_tf_enabled", False):
-            from .installers.tensor.subclass_support import get_unbound_tensor_attr
-            return get_unbound_tensor_attr(cls, name, val)
-        return val
-
     def __call__(cls, *args, **kwargs):
         backend = vars(cls).get("_frontend_backend")
         if backend is None:
