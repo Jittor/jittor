@@ -2,6 +2,7 @@
 
 import abc
 from collections import OrderedDict
+from contextvars import ContextVar
 import itertools
 import threading
 import weakref
@@ -60,6 +61,7 @@ _NODE_SUBCLASSES = {}
 _LIVE_NODES = weakref.WeakValueDictionary()
 _NODE_PREHOOKS = {}
 _NODE_POSTHOOKS = {}
+_unrestricted_backward = ContextVar("unrestricted_backward", default=False)
 _CPP_CALLBACKS_INSTALLED = False
 _POST_ACCUM_INSTALLER = None
 
@@ -153,8 +155,10 @@ def _torch_grad_fn_name(raw_name):
     return stem if stem.endswith(("Backward", "Backward0")) else f"{stem}Backward0"
 
 
-def _has_node_hook_cpp(node_id):
+def _has_node_hook_cpp(node_id, forward_inputs=False):
     nid = int(node_id)
+    if forward_inputs:
+        return _unrestricted_backward.get() and bool(_NODE_POSTHOOKS.get(nid))
     return bool(_NODE_PREHOOKS.get(nid) or _NODE_POSTHOOKS.get(nid))
 
 
@@ -187,7 +191,14 @@ def _run_node_posthooks_cpp(node_id, grad_inputs, grad_outputs):
         for fn in list(hooks.values()):
             rep = fn(cur, grad_outputs)
             if rep is not None:
-                cur = rep if isinstance(rep, tuple) else (rep,)
+                replacement = rep if isinstance(rep, tuple) else (rep,)
+                if len(replacement) != len(cur):
+                    raise RuntimeError("node hook must return a tuple matching grad_inputs length")
+                # Validate each link in the chain, including slots cleared by
+                # an earlier hook, before exposing the result to the next one.
+                if any(old is None and new is not None for old, new in zip(cur, replacement)):
+                    raise RuntimeError("can't replace a None gradient with a non-None value")
+                cur = replacement
                 changed = True
     return cur if changed else None
 

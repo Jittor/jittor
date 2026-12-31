@@ -575,7 +575,7 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
 
     def _run_backward_body():
         # Nested backward must not inherit an outer autograd.grad hook registry.
-        with _owner.jt.enable_grad(), _ag_mod._create_graph_scope(_cg):
+        with _owner.jt.enable_grad(), _ag_mod._create_graph_scope(_cg, unrestricted=inputs is None):
             if _capturing_step:
                 grads = _owner.jt.core.grad_optional(self, leaves, retain_graph)
                 prepared = False

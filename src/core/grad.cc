@@ -479,10 +479,12 @@ string effective_grad_op_raw_name(Op* op) {
     return op->name_ex();
 }
 
-bool op_has_registered_node_hook(int64 op_id) {
+bool op_has_registered_node_hook(int64 op_id, bool forward_inputs = false) {
     if (!g_node_has_hook_fn) return false;
     ScopedPyObj py_id(PyLong_FromLongLong(static_cast<long long>(op_id)));
-    ScopedPyObj res(PyObject_CallOneArg(g_node_has_hook_fn, py_id.obj));
+    ScopedPyObj res(forward_inputs
+        ? PyObject_CallFunctionObjArgs(g_node_has_hook_fn, py_id.obj, Py_True, nullptr)
+        : PyObject_CallOneArg(g_node_has_hook_fn, py_id.obj));
     if (!res.obj) {
         throw std::runtime_error("node hook query failed");
     }
@@ -1077,6 +1079,11 @@ bool is_precomputed_grad(Var* edge, Var* gradient) {
     for (const auto& entry : *active_precomputed_grads)
         if (entry.first == edge->id && entry.second == gradient->id) return true;
     return false;
+}
+
+bool posthook_needs_forward_inputs(int64 op_id) {
+    return autograd_node_hooks_active_count.load(std::memory_order_relaxed) != 0
+        && op_has_registered_node_hook(op_id, true);
 }
 
 bool grad_input_reachable(Var* input) {
@@ -2072,6 +2079,8 @@ vector<VarPtr> grad(
                         for (size_t k_idx = 0; k_idx < exposed_slots.size(); ++k_idx) {
                             PyObject* item = PyTuple_GET_ITEM(post_res.obj, static_cast<Py_ssize_t>(k_idx));
                             int target_slot = exposed_slots[k_idx];
+                            require_hook_contract(exposed_ptrs[k_idx] || item == Py_None,
+                                "can't replace a None gradient with a non-None value");
                             if (item == Py_None) {
                                 all_dins[target_slot] = nullptr;
                             } else {
@@ -2571,17 +2580,24 @@ vector<VarPtr> grad(
                         saved_state_ops.push_back(op);
                 }
                 if (PREDICT_BRANCH_NOT_TAKEN(tapes_has_hook) && g_node_posthook_runner) {
-                    vector<Var*> raw_din_ptrs(n_i);
+                    // Torch exposes the optional bias slot even when the
+                    // native convolution has only two input edges.
+                    const bool no_bias = n_i == 2 && std::strcmp(op->name(), "mapped_conv2d") == 0;
+                    const int hook_arity = no_bias ? 3 : n_i;
+                    vector<Var*> raw_din_ptrs(hook_arity, nullptr);
                     for (int j = 0; j < n_i; ++j) raw_din_ptrs[j] = dins[j].ptr;
-                    ScopedPyObj py_gi(wrap_grad_var_tuple(raw_din_ptrs.data(), n_i));
+                    ScopedPyObj py_gi(wrap_grad_var_tuple(raw_din_ptrs.data(), hook_arity));
                     ScopedPyObj py_id(PyLong_FromLongLong(static_cast<long long>(op->id)));
                     ScopedPyObj post_res(PyObject_CallFunctionObjArgs(
                         g_node_posthook_runner, py_id.obj, py_gi.obj, py_tapes_go.obj, nullptr));
                     if (!post_res.obj) throw std::runtime_error("node hook failed");
                     if (post_res.obj != Py_None) {
-                        require_hook_contract(PyTuple_Check(post_res.obj) && PyTuple_GET_SIZE(post_res.obj) == n_i, "node hook must return a tuple matching grad_inputs length");
-                        for (int j = 0; j < n_i; ++j) {
+                        require_hook_contract(PyTuple_Check(post_res.obj) && PyTuple_GET_SIZE(post_res.obj) == hook_arity, "node hook must return a tuple matching grad_inputs length");
+                        for (int j = 0; j < hook_arity; ++j) {
                             PyObject* item = PyTuple_GET_ITEM(post_res.obj, j);
+                            require_hook_contract(raw_din_ptrs[j] || item == Py_None,
+                                "can't replace a None gradient with a non-None value");
+                            if (j >= n_i) continue; // Absent optional bias.
                             if (item == Py_None) dins[j] = nullptr;
                             else {
                                 require_hook_contract(PyObject_TypeCheck(item, &PyjtVarHolder.ht_type), "node hook grad_input must be Tensor or None");

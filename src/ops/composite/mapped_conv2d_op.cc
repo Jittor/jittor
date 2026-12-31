@@ -4,6 +4,9 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include "ops/composite/mapped_conv2d_op.h"
+#include "ops/composite/mapped_conv2d_bwd_op.h"
+#include "core/grad.h"
+#include "core/graph.h"
 #include "core/var.h"
 #include "ops/op_register.h"
 #include "runtime/device.h"
@@ -56,9 +59,25 @@ void MappedConv2dOp::grads(Var** douts, VarPtr* dins) {
     auto res = make_mapped_conv2d_bwd(
         douts[0], x, weight, move(bvec),
         stride, padding, dilation, groups, allow_reduced_precision);
-    dins[0] = move(res[0]);
-    dins[1] = move(res[1]);
-    if (!bias.empty())
+    // Demand belongs to this backward traversal. A retained graph can
+    // request a different subset on the next call, and executor storage
+    // holds are not gradient consumers.
+    auto needed = [&](Var* value) {
+        if (value->is_stop_grad() || is_requires_grad_disabled_edge(value, this))
+            return false;
+        // Freezing an upstream leaf can cut off a still-differentiable
+        // activation. An unrestricted posthook observes its recorded edge.
+        return grad_input_reachable(value) || posthook_needs_forward_inputs(id);
+    };
+    if (needed(x)) {
+        dins[0] = move(res[0]);
+    } else {
+        if (auto* bwd = dynamic_cast<MappedConv2dBwdOp*>(res[0]->input()))
+            bwd->need_input_grad = false;
+    }
+    if (needed(weight))
+        dins[1] = move(res[1]);
+    if (!bias.empty() && needed(bias[0]))
         dins[2] = move(res[2]);
 }
 

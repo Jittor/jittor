@@ -120,6 +120,8 @@ EXTERN_LIB bool current_grad_create_graph();
 // Whether the current reverse traversal reaches this input (including
 // intermediate nodes between the loss and a requested leaf).
 EXTERN_LIB bool grad_input_reachable(Var* input);
+// Only unrestricted backward exposes a subsequently frozen edge to a node posthook.
+EXTERN_LIB bool posthook_needs_forward_inputs(int64 op_id);
 // A grouped VJP may already include a private input edge's derivative.
 // Identity is scoped to this reverse traversal, even across nested hooks.
 EXTERN_LIB void mark_precomputed_grad(Var* edge, Var* gradient);

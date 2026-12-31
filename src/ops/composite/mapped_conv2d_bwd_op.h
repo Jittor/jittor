@@ -19,6 +19,8 @@ struct MappedConv2dBwdOp : Op {
     NanoVector dilation;
     int groups;
     bool allow_reduced_precision;
+    // Direct callers of the joint backward always receive the full tuple.
+    bool need_input_grad = true;
 
     // @attrs(multiple_outputs)
     MappedConv2dBwdOp(Var* dout, Var* x, Var* weight, vector<Var*>&& bias, NanoVector stride, NanoVector padding, NanoVector dilation, int groups=1, bool allow_reduced_precision=false);

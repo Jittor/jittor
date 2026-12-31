@@ -12,6 +12,7 @@ namespace jittor
         void setupOutputDesc() override;
         void executeOp(AclOpRegistry::const_iterator &it) override;
     public:
+        bool inference_only = false;
         BatchNormOpRunner();
     };
 

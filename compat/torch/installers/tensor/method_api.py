@@ -2674,6 +2674,7 @@ def _torch_getitem(self, slices):
         if _owner._var_has_cpu_residency_hint(self):
             out = _owner._mark_cpu_like(out, self)
         return out
+    plain_select = False
     if type(slices) is tuple:
         dim_idx = 0
         none_positions = None
@@ -2692,6 +2693,10 @@ def _torch_getitem(self, slices):
                     pure_unsqueeze = False
                     break
             else:
+                # Leading full slices followed by one built-in integer need
+                # neither custom-index coercion nor advanced-mask alignment.
+                plain_select = (type(item) is int and none_positions is None
+                                and dim_idx + 1 == len(slices) <= ndim)
                 pure_unsqueeze = False
                 break
         if pure_unsqueeze and none_positions is not None:
@@ -2701,11 +2706,25 @@ def _torch_getitem(self, slices):
             if _owner._var_has_cpu_residency_hint(self):
                 out = _owner._mark_cpu_like(out, self)
             return out
+    if plain_select and _active_threads:
+        from ...wrapper_subclass import dispatch_torch_dispatch
+        index = slices[-1]
+        if not -(1 << 63) <= index < (1 << 63):
+            raise ValueError("Overflow when unpacking long long")
+        size = self.shape[dim_idx]
+        if not -size <= index < size:
+            raise IndexError(f"index {index} is out of bounds for dimension {dim_idx} with size {size}")
+        aten = _owner.compatibility_owner(_owner.jt).ops.aten
+        handled, result = dispatch_torch_dispatch(aten.select.int, (self, dim_idx, index))
+        if handled:
+            return result
     fast_getitem = _owner.jt.core._fast_getitem
-    if not (type(slices) is tuple and _has_custom_index(slices)):
+    if plain_select or not (type(slices) is tuple and _has_custom_index(slices)):
         fast = fast_getitem(self, slices)
         if fast is not NotImplemented:
             return fast
+    if plain_select:
+        return _native_index_with_view(self, slices, basic=True)
     if (self.ndim == 2 and self.placement_backend == 1
             and _owner.jt.flags.no_grad and not _owner.jt.flags.amp_reg):
         fast = _try_fast_advanced_getitem_cuda(self, slices)
@@ -2781,6 +2800,10 @@ def _torch_getitem(self, slices):
         fast = fast_getitem(self, slices)
         if fast is not NotImplemented:
             return fast
+    return _native_index_with_view(self, slices)
+
+
+def _native_index_with_view(self, slices, basic=False):
     _context = get_install_context(_owner.jt)
     _native = _context.state["tensor_native_api"]
     _orig_getitem = _native['_orig_getitem']
@@ -2790,7 +2813,7 @@ def _torch_getitem(self, slices):
     # The core owns basic-index views and flattens them to their root.
     # Complete that record for Torch-only slice spellings; advanced
     # indexing stays a copy. No Python parent chain is needed.
-    if isinstance(out, _NativeVar) and _is_basic_index(slices):
+    if isinstance(out, _NativeVar) and (basic or _is_basic_index(slices)):
         if not out._is_view():
             out._set_view_of(self, slices)
         try:

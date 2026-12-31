@@ -524,6 +524,9 @@ bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1
 // Read-only count of retained ACL AdamW graph-capture descriptor allocations.
 // @pyjt(_acl_adamw_graph_desc_count)
 int64 acl_adamw_graph_desc_count_py();
+// Successful launches: AscendC BatchNorm inference, convolution backward without dx.
+// @pyjt(_acl_conv_bn_launch_counts)
+vector<int64> acl_conv_bn_launch_counts_py();
 // Read-only ACL workspace byte/count telemetry:
 // [eager_bytes, capture_bytes, retired_bytes, retired_count].
 // @pyjt(_acl_workspace_stats)
