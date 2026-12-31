@@ -1,6 +1,13 @@
 #include "native_indexing_op_acl.h"
 #include <limits>
+#include <memory>
+#include <utility>
+#include "acl_workspace.h"
+#include "aclops/utils.h"
 #include "acl_jittor.h"
+#include <aclnnop/aclnn_fill_scalar.h>
+#include "aclops/acl_execution_runner.h"
+#include "aclops/gather_scatter_op_acl.h"
 #include "ops/composite/getitem_op.h"
 #include "ops/composite/setitem_op.h"
 #include "runtime/async_exec.h"
@@ -17,8 +24,10 @@ using acl_indexing::SliceSpec;
 
 struct PreparedIndex {
     CopyPlan copies;
+    Var* offsets = nullptr;
     bool skip_selection = false;
     bool skip_base = false;
+    Selection update;
 };
 
 string shape_of(const Var* value, std::vector<size_t>& shape) {
@@ -144,8 +153,71 @@ bool planned_full_share(const Var* input, const Var* output) {
         && same_planned_allocation(ri, ro) && oi == oo;
 }
 
+// A storage offset vector is produced only after the view span was
+// checked. User-provided advanced indices (including negatives) still go
+// through ordinary index normalization and bounds checks.
+string prepare_offsets(Op* op, Var* offsets, bool accumulate,
+                       PreparedIndex& prepared, bool check_storage) {
+    const int index_slot = accumulate ? 2 : 1;
+    if (!acl_indexing::has_operands(op->_inputs, index_slot + 1) || op->outputs().size() != 1 ||
+        op->input(index_slot) != offsets)
+        return "unexpected storage indexing operands";
+
+    auto* base = op->input(0);
+    auto* output = op->output(0);
+    auto* values = accumulate ? op->input(1) : output;
+    // Half and bfloat16 adjoints accumulate in FP32. Preserve the wider
+    // accumulation required by large multiplicity counts on other paths.
+    if (base->dtype() != ns_float32 || values->dtype() != ns_float32 ||
+        output->dtype() != ns_float32 || offsets->dtype() != ns_int64)
+        return "ACL storage indexing requires FP32 values and int64 offsets";
+    if (base->shape.size() != 1 || !base->num || offsets->shape.size() != 1 ||
+        !offsets->num || values->shape != offsets->shape ||
+        (accumulate && output->shape != base->shape))
+        return "inconsistent storage indexing shapes";
+
+    int device = -1;
+    std::vector<size_t> shape;
+    for (auto* tensor : {base, offsets, values, output}) {
+        auto reason = shape_of(tensor, shape);
+        if (!reason.empty()) return reason;
+        if (check_storage || (tensor->mem_ptr && tensor->allocator)) {
+            reason = acl_storage(tensor, device);
+            if (!reason.empty()) return reason;
+        }
+    }
+    auto overlaps = [&](Var* input) {
+        if (!check_storage) return may_alias_pending(input, output);
+        return acl_indexing::overlaps(address(input), 0, input->size, address(output), 0, output->size);
+    };
+    if (overlaps(offsets) || (accumulate && overlaps(values)))
+        return "storage index output aliases its offsets or updates";
+    if (overlaps(base) && !(accumulate && (check_storage ?
+            shared_full_storage(base, output) : planned_full_share(base, output))))
+        return "unsupported storage index base overlap";
+    prepared.offsets = offsets;
+    return {};
+}
+
+template<class Runner>
+void execute_offsets(Op* op, Var* offsets, Var* updates = nullptr) {
+    AclExecutionRunner<Runner> runner;
+    auto attr = std::make_unique<GatherAttr>();
+    attr->dim = 0;
+    runner.op_attr = std::move(attr);
+    runner.jt_name = op->name();
+    runner.add(op->input(0), true);
+    runner.add(offsets, true);
+    if (updates) runner.add(updates, true);
+    runner.add(op->output(0), false);
+    runner.run();
+}
+
 string prepare_getitem(GetitemOp* op, PreparedIndex& prepared, bool check_storage = true) {
-    if (op->inputs().size() != 1 || op->outputs().size() == 0 || op->outputs().size() > 2)
+    if (op->vs.n == 1 && op->vs.slices[0].is_storage_offsets())
+        return prepare_offsets(op, op->vs.slices[0].var, false, prepared, check_storage);
+    if (!acl_indexing::has_operands(op->_inputs, 1) ||
+        op->outputs().size() == 0 || op->outputs().size() > 2)
         return "advanced or invalid getitem arity";
     auto* input = op->input(0);
     auto* output = op->output(0);
@@ -230,30 +302,52 @@ string prepare_getitem(GetitemOp* op, PreparedIndex& prepared, bool check_storag
 }
 
 string prepare_setitem(SetitemOp* op, PreparedIndex& prepared, bool check_storage = true) {
-    if (op->inputs().size() != 2 || op->outputs().size() != 1)
+    if (op->op == ns_add && !op->has_const_val && op->vs.n == 1 &&
+        op->vs.slices[0].is_storage_offsets())
+        return prepare_offsets(op, op->vs.slices[0].var, true, prepared, check_storage);
+    // Folded assignments have only a base tensor. A control edge at slot 1
+    // is never a value, even when its shape happens to match the selection.
+    const bool constant = op->has_const_val;
+    if (!acl_indexing::has_operands(op->_inputs, constant ? 1 : 2) ||
+        op->outputs().size() != 1)
         return "advanced or invalid setitem arity";
-    if (op->op != ns_void) return "native ACL setitem reduction is not implemented";
+    if (op->op != ns_void && op->op != ns_add)
+        return "unsupported native ACL setitem reduction";
     auto* input = op->input(0);
-    auto* value = op->input(1);
+    if (constant && (op->op != ns_void || op->const_dtype != ns_float32 ||
+                     input->dtype() != ns_float32))
+        return "native ACL constant slice assignment requires an FP32 fill";
+    auto* value = constant ? nullptr : op->input(1);
     auto* output = op->output(0);
     if (input->dtype() != output->dtype() || input->shape != output->shape)
         return "setitem output metadata differs from its input";
     Selection selection;
     auto reason = selection_of(input, op->vs, selection);
     if (!reason.empty()) return reason;
-    if (selection.elements && value->dtype() != input->dtype())
+    if (selection.elements && value && value->dtype() != input->dtype())
         return "native ACL setitem requires an explicit value cast";
     std::vector<size_t> value_shape, output_shape;
-    reason = shape_of(value, value_shape);
-    if (!reason.empty()) return reason;
+    if (value) {
+        reason = shape_of(value, value_shape);
+        if (!reason.empty()) return reason;
+    }
     reason = shape_of(output, output_shape);
     if (!reason.empty()) return reason;
     reason = acl_indexing::make_set_plan(selection, value_shape, prepared.copies);
     if (!reason.empty()) return reason;
+    if ((constant || op->op == ns_add) && selection.elements) {
+        const auto dtype = input->dtype();
+        if (dtype != ns_float32 && dtype != ns_float16 &&
+                !(dtype == ns_bfloat16 && acl_soc_supports_bfloat16()))
+            return "unsupported native ACL slice addition dtype";
+        if (selection.shape.size() > 8)
+            return "ACL slice update requires at most eight dimensions";
+        prepared.update = std::move(selection);
+    }
     int device = -1;
     if (!check_storage) {
         for (auto* tensor : {input, value, output}) {
-            if (tensor->mem_ptr && tensor->allocator) {
+            if (tensor && tensor->mem_ptr && tensor->allocator) {
                 reason = acl_storage(tensor, device);
                 if (!reason.empty()) return reason;
             }
@@ -261,10 +355,10 @@ string prepare_setitem(SetitemOp* op, PreparedIndex& prepared, bool check_storag
         const bool full_share = planned_full_share(input, output);
         if (!full_share && (output->share_src || output->share_next || may_alias_pending(input, output)))
             return "pending aliased setitem output storage requires runtime address check";
-        if (prepared.copies.elements) {
+        if (value && prepared.copies.elements) {
             const Var *ri = nullptr, *rv = nullptr;
             size_t oi = 0, ov = 0;
-            const bool inplace_ok = op->ns.get(GetitemOp::_inplace)
+            const bool inplace_ok = op->op == ns_void && op->ns.get(GetitemOp::_inplace)
                 && planned_share_info(input, ri, oi) && planned_share_info(value, rv, ov)
                 && same_planned_allocation(ri, rv)
                 && acl_indexing::identical_mapping(prepared.copies, ov, oi);
@@ -282,10 +376,10 @@ string prepare_setitem(SetitemOp* op, PreparedIndex& prepared, bool check_storag
             address(input), 0, input->size, address(output), 0, output->size))
         return "setitem base copy has overlapping storage";
     const auto& plan = prepared.copies;
-    if (!plan.elements) return {};
+    if (!plan.elements || !value) return {};
     reason = acl_storage(value, device);
     if (!reason.empty()) return reason;
-    prepared.skip_selection = op->ns.get(GetitemOp::_inplace) &&
+    prepared.skip_selection = op->op == ns_void && op->ns.get(GetitemOp::_inplace) &&
         input->shares_allocation_with(value) &&
         acl_indexing::identical_mapping(plan, address(value), address(input));
     if (prepared.skip_selection) return {};
@@ -306,6 +400,64 @@ void copy_region(Var* source, Var* target, size_t source_offset, size_t target_o
                        device, static_cast<const char*>(source->mem_ptr) + source_offset,
                        allocation_device(source->allocator), bytes,
                        BackendStream{device, reinterpret_cast<void*>(aclstream)});
+}
+
+// Both fills and split backward can update a pitched selection. Keep
+// descriptors alive until the shared runner has drained a failed stream.
+class SliceUpdateRunner : public BaseOpRunner {
+    Var *base, *output, *value;
+    int64 bits;
+    const Selection& selection;
+    std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)> target{nullptr, aclDestroyTensor};
+    std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)> rhs{nullptr, aclDestroyTensor};
+    std::unique_ptr<aclScalar, decltype(&aclDestroyScalar)> alpha{nullptr, aclDestroyScalar};
+
+public:
+    SliceUpdateRunner(SetitemOp* op, const PreparedIndex& plan)
+        : BaseOpRunner(op->has_const_val ? "InplaceFillScalar" : "InplaceAdd"),
+          base(plan.skip_base ? nullptr : op->input(0)), output(op->output(0)),
+          value(op->has_const_val ? nullptr : op->input(1)),
+          bits(op->has_const_val ? op->const_bits : 0), selection(plan.update) {}
+
+    void setupInputDesc() override {}
+    void setupOutputDesc() override {}
+    void executeOp(AclOpRegistry::const_iterator& it) override;
+};
+
+void SliceUpdateRunner::executeOp(AclOpRegistry::const_iterator& /*it*/) {
+    const auto dtype = get_dtype(output->dtype());
+    std::vector<int64_t> shape(selection.shape.begin(), selection.shape.end());
+    std::vector<int64_t> strides;
+    for (size_t i = 0; i < shape.size(); ++i) {
+        // Singleton axes do not advance the address, even for a huge step.
+        strides.push_back(shape[i] == 1 ? 1 : selection.strides[i] / selection.element_bytes);
+    }
+    const int64_t storage = output->num;
+    target.reset(aclCreateTensor(shape.data(), shape.size(), dtype, strides.data(),
+        selection.offset / selection.element_bytes, ACL_FORMAT_ND, &storage, 1,
+        output->mem_ptr));
+    if (!value) {
+        alpha.reset(aclCreateScalar(&bits, dtype));
+        USER_CHECK(target && alpha) << "Cannot describe ACL slice fill";
+        if (base) copy_region(base, output, 0, 0, base->size);
+        auto status = aclnnInplaceFillScalarGetWorkspaceSize(target.get(), alpha.get(),
+                                                            &workspaceSize, &executor);
+        launch(status, aclnnInplaceFillScalar, true);
+        return;
+    }
+    std::vector<int64_t> dims;
+    for (int i = 0; i < value->shape.size(); ++i) dims.push_back(value->shape[i]);
+    aclTensor* source = nullptr;
+    const auto created = CreateAclTensor(dims, value->mem_ptr, value->size, dtype, &source);
+    rhs.reset(source);
+    float one = 1.0f;
+    alpha.reset(aclCreateScalar(&one, ACL_FLOAT));
+    USER_CHECK(created == ACL_SUCCESS && target && rhs && alpha)
+        << "Cannot describe ACL slice addition";
+    if (base) copy_region(base, output, 0, 0, base->size);
+    auto status = aclnnInplaceAddGetWorkspaceSize(target.get(), rhs.get(), alpha.get(),
+                                                 &workspaceSize, &executor);
+    launch(status, aclnnInplaceAdd, true);
 }
 
 void finish_copies(Var* output, bool copied) {
@@ -330,6 +482,8 @@ void exec_native_acl_getitem(Op* base) {
     PreparedIndex prepared;
     auto reason = prepare_getitem(op, prepared);
     USER_CHECK(reason.empty()) << "Unsupported native ACL getitem:" << reason;
+    if (prepared.offsets)
+        return execute_offsets<IndexSelectOpRunner>(op, prepared.offsets);
     bool copied = false;
     if (!prepared.skip_selection)
         acl_indexing::for_each_copy(prepared.copies, [&](size_t source, size_t target, size_t bytes) {
@@ -348,6 +502,13 @@ void exec_native_acl_setitem(Op* base) {
     PreparedIndex prepared;
     auto reason = prepare_setitem(op, prepared);
     USER_CHECK(reason.empty()) << "Unsupported native ACL setitem:" << reason;
+    if (prepared.offsets)
+        return execute_offsets<IndexSelectBackwardOpRunner>(op, prepared.offsets, op->input(1));
+    if (prepared.update.elements) {
+        AclExecutionRunner<SliceUpdateRunner, false> runner(op, prepared);
+        runner.run();
+        return;
+    }
     bool copied = false;
     if (!prepared.skip_base && op->input(0)->size) {
         copy_region(op->input(0), op->output(0), 0, 0, op->input(0)->size);

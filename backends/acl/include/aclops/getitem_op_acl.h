@@ -16,6 +16,7 @@ namespace jittor
 
     class IndexOpRunner : public BaseOpRunner
     {
+        AclIndexList indices;
 
     protected:
         void executeOp(AclOpRegistry::const_iterator &it) override;
@@ -57,6 +58,7 @@ namespace jittor
 
     class IndexPutImplAccumulateOpRunner : public BaseOpRunner
     {
+        AclIndexList indices;
 
     protected:
         void executeOp(AclOpRegistry::const_iterator &it) override;

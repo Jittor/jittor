@@ -1887,8 +1887,30 @@ static VarPtr flat_typed_view(Var* value, NanoString target_dtype) {
     return make_dtype_view(prefix.ptr, NanoVector({typed_elems}), target_dtype);
 }
 
+static bool inserted_axes_fit(Var* value, const NanoVector& axes) {
+    for (size_t i = 0; i < axes.size(); ++i) {
+        auto dim = axes[i];
+        if (dim < 0 || dim >= int64(value->shape.size()) || value->shape[dim] != 1)
+            return false;
+    }
+    return true;
+}
+
 static VarPtr apply_view_step(Var* value, const VarViewStep& step,
                              bool physical = false) {
+    if (step.kind == VarViewStep::InsertedAxes) {
+        // The preceding slice owns the selection. A new root may have a
+        // different pitch, permutation or dtype even when its shape agrees.
+        USER_CHECK(inserted_axes_fit(value, step.axes)) << "Expected singleton axes";
+        NanoVector strides;
+        for (size_t d = 0; d < value->shape.size(); ++d) {
+            int64 stride = value->storage_stride(d);
+            for (size_t i = 0; i < step.axes.size(); ++i)
+                if (step.axes[i] == int64(d)) stride = 0;
+            strides.push_back(stride);
+        }
+        return make_strided_view(value, NanoVector(value->shape), move(strides), 0, -1);
+    }
     if (step.kind == VarViewStep::Strided) {
         if (step.dtype != ns_void && step.dtype != value->dtype()) {
             auto reinterp = flat_typed_view(value, step.dtype);
@@ -3049,6 +3071,8 @@ static bool view_step_fits(Var* value, const VarViewStep& step) {
         for (int i=0; i<(int)step.axes.size(); ++i) target *= step.axes[i];
         return target * step.dtype.dsize() == value->num * value->dsize();
     }
+    if (step.kind == VarViewStep::InsertedAxes)
+        return inserted_axes_fit(value, step.axes);
     if (step.kind == VarViewStep::Slice) return true;
     // A transpose step stores the axes permutation, not a shape: it applies to
     // any value of the same rank.
@@ -3424,6 +3448,10 @@ static VarPtr view_assignment_value(Var* base, const vector<VarViewStep>& steps,
             for (int j=0; j<axes.size(); ++j) inverse_values[axes[j]] = j;
             NanoVector inverse = NanoVector::make(inverse_values.data(), inverse_values.size());
             updated = make_transpose_view(value, move(inverse));
+        } else if (steps[i].kind == VarViewStep::InsertedAxes) {
+            // No coordinates change. Write these values via the preceding
+            // slice instead of scattering physical offsets into a dense copy.
+            updated = VarPtr(value);
         } else if (steps[i].kind == VarViewStep::Strided) {
             const auto& step = steps[i];
             USER_CHECK(step.axes.size() == step.strides.size() && step.storage_offset >= 0)
@@ -4257,6 +4285,13 @@ VarHolder* VarHolder::storage_data_alias() {
     token->externally_visible.store(true, std::memory_order_relaxed);
     alias->var->set_storage_version(move(token));
     return alias;
+}
+
+VarHolder* VarHolder::inserted_axis_layout(NanoVector axes) {
+    VarViewStep step(VarViewStep::InsertedAxes, move(axes));
+    auto* out = new VarHolder(apply_view_step(grad_input(), step));
+    out->attach_view(this, move(step));
+    return out;
 }
 
 VarHolder* VarHolder::strided_view(

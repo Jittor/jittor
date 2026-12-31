@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstring>
 #include <unordered_map>
 #include <string>
@@ -267,6 +268,15 @@ namespace jittor
         *tensor = aclCreateTensor(shape.data(), shape.size(), dataType, layout.strides, 0,
                                   layout.format, layout.storage_dims, layout.storage_rank, deviceAddr);
         return *tensor == nullptr ? ACL_ERROR_FAILURE : ACL_SUCCESS;
+    }
+
+    aclTensorList *AclIndexList::take(std::vector<aclTensor *>& inputs, size_t first)
+    {
+        USER_CHECK(first < inputs.size()) << "ACL indexing requires coordinates";
+        list.reset(aclCreateTensorList(inputs.data() + first, inputs.size() - first));
+        USER_CHECK(list) << "ACL index tensor list creation failed";
+        std::fill(inputs.begin() + first, inputs.end(), nullptr);
+        return list.get();
     }
 
     void RecycleAclTensor(std::vector<aclTensor *> &pool, aclTensor *tensor)

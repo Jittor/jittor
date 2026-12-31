@@ -5,6 +5,7 @@ from types import MappingProxyType
 from typing import Any, ContextManager, cast
 import jittor as jt
 from jittor import nn
+from jittor._core.shapes import broadcast_shape as _broadcast_shape
 from ..diagnostics import EXPECTED, swallowed
 from .context import get_install_context
 from .frontend import tensor_frontend
@@ -254,19 +255,9 @@ class Transform:
 
 
 def _broadcast_shapes(*shapes):
-    out = ()
-    for s in shapes:
-        res = []
-        for i in range(1, max(len(out), len(s)) + 1):
-            d1 = out[-i] if i <= len(out) else 1
-            d2 = s[-i] if i <= len(s) else 1
-            if d1 == d2 or d2 == 1:
-                res.append(d1)
-            elif d1 == 1:
-                res.append(d2)
-            else:
-                raise RuntimeError(f"Shapes {shapes} cannot be broadcast")
-        out = tuple(reversed(res))
+    out = _broadcast_shape(*shapes)
+    if out is None:
+        raise RuntimeError(f"Shapes {shapes} cannot be broadcast")
     return out
 
 

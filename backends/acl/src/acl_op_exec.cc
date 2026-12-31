@@ -65,6 +65,7 @@
 #include "utils/str_utils.h"
 #include "aclnn/aclnn.h"
 #include "aclops/aclops.h"
+#include "aclops/acl_execution_runner.h"
 #include "aclops/native_indexing_op_acl.h"
 #include "aclops/tile_contraction_op_acl.h"
 #include "aclops/reindex_op_acl.h"
@@ -330,42 +331,6 @@ namespace jittor
         }
     }
 
-    template<class Runner, bool UsesRegistry = true>
-    class AclExecutionRunner : public Runner
-    {
-    public:
-        using Runner::Runner;
-
-        void run()
-        {
-            auto entry = acl_op_registry().end();
-            if (UsesRegistry)
-            {
-                entry = acl_op_registry().find(this->name);
-                INTERNAL_ASSERT(entry != acl_op_registry().end())
-                    << "ACL launcher disappeared after preflight:" << this->name;
-            }
-            try
-            {
-                this->setupInputDesc();
-                this->setupOutputDesc();
-                this->executeOp(entry);
-                this->cleanupDesc();
-            }
-            catch (...)
-            {
-                // setup may have constructed only some descriptors; cleanupDesc
-                // assumes complete vectors, so use the actual constructed set.
-                aclrtSynchronizeStream(aclstream);
-                for (auto *tensor : this->inputTensors)
-                    if (tensor) aclDestroyTensor(tensor);
-                for (auto *tensor : this->outputTensors)
-                    if (tensor) aclDestroyTensor(tensor);
-                throw;
-            }
-        }
-    };
-
     void fallback_cpu(Op *op, const string &reason)
     {
         check_backend_fallback(op->name(), accelerator_backend_id(), BackendId::Cpu, reason);
@@ -463,6 +428,16 @@ namespace jittor
 
     static const char *fused_acl_cstr(Op *op)
     {
+        if (op->is_op(op_ids::index()))
+        {
+            // Rank-one native index generators also occur in graphs built
+            // directly in C++, outside the Python index dispatcher.
+            if (op->outputs().size() != 1) return nullptr;
+            auto *out = op->output(0);
+            if (out->shape.size() == 1 && (out->dtype() == ns_int32 || out->dtype() == ns_int64))
+                return "Range";
+            return nullptr;
+        }
         if (op->is_op(op_ids::contiguous())) return "Cast";
         if (op->is_op(op_ids::unary()))
         {
@@ -570,33 +545,6 @@ namespace jittor
         return {};
     }
 
-    template<class Runner>
-    class AclResolvedRunner : public Runner
-    {
-    public:
-        using Runner::Runner;
-
-        void run_entry(AclOpRegistry::const_iterator entry)
-        {
-            try
-            {
-                this->setupInputDesc();
-                this->setupOutputDesc();
-                this->executeOp(entry);
-                this->cleanupDesc();
-            }
-            catch (...)
-            {
-                aclrtSynchronizeStream(aclstream);
-                for (auto *tensor : this->inputTensors)
-                    if (tensor) aclDestroyTensor(tensor);
-                for (auto *tensor : this->outputTensors)
-                    if (tensor) aclDestroyTensor(tensor);
-                throw;
-            }
-        }
-    };
-
     bool acl_matches_ternary(const Op *op)
     {
         return matches_optional_op(op, op_id_ternary());
@@ -668,6 +616,21 @@ namespace jittor
         exec_acl_sequence(op, fused->ops);
     }
 
+    void exec_acl_index_range(Op *op)
+    {
+        auto *out = op->output(0);
+        if (out->num == 0) return;
+        AclExecutionRunner<RangeOpRunner> runner;
+        auto attr = std::make_unique<RangeAttr>();
+        attr->start = 0;
+        attr->end = out->num;
+        attr->step = 1;
+        runner.op_attr = std::move(attr);
+        runner.jt_name = "index";
+        runner.add(out, false);
+        runner.run();
+    }
+
     static void exec_single_acl(Op *op)
     {
         AclOpRegistry::const_iterator entry = acl_op_registry().end();
@@ -687,10 +650,14 @@ namespace jittor
                     INTERNAL_ASSERT(out->alloc(runtime_executor().allocator))
                         << "ACL output allocation returned no storage";
             }
-            if (op->is_op(op_ids::binary()))
+            if (op->is_op(op_ids::index()))
+            {
+                exec_acl_index_range(op);
+            }
+            else if (op->is_op(op_ids::binary()))
             {
                 auto *bop = static_cast<BinaryOp *>(op);
-                AclResolvedRunner<BinaryOpRunner> runner;
+                AclExecutionRunner<BinaryOpRunner> runner;
                 runner.add(bop->x, true);
                 runner.add(bop->y, true);
                 runner.add(bop->z, false);
@@ -701,7 +668,7 @@ namespace jittor
             else if (op->is_op(op_ids::unary()))
             {
                 auto *uop = static_cast<UnaryOp *>(op);
-                AclResolvedRunner<UnaryOpRunner> runner;
+                AclExecutionRunner<UnaryOpRunner> runner;
                 runner.add(uop->x, true);
                 runner.add(uop->y, false);
                 runner.name = acl_name;
@@ -710,7 +677,7 @@ namespace jittor
             }
             else if (op->is_op(op_ids::contiguous()))
             {
-                AclResolvedRunner<UnaryOpRunner> runner;
+                AclExecutionRunner<UnaryOpRunner> runner;
                 runner.add(op->inputs().front(), true);
                 runner.add(op->outputs().front(), false);
                 runner.name = "Cast";
@@ -720,7 +687,7 @@ namespace jittor
             else if (op->is_op(op_ids::reduce()))
             {
                 auto *rop = static_cast<ReduceOp *>(op);
-                AclResolvedRunner<ReduceOpRunner> runner;
+                AclExecutionRunner<ReduceOpRunner> runner;
                 runner.name = acl_name;
                 if (rop->ns == ns_add) runner.op_idx = 9;
                 else if (rop->ns == ns_multiply) runner.op_idx = 13;
@@ -741,7 +708,7 @@ namespace jittor
             else if (op->is_op(op_ids::broadcast_to()))
             {
                 auto *bop = static_cast<BroadcastToOp *>(op);
-                AclResolvedRunner<ExpandOpRunner> runner;
+                AclExecutionRunner<ExpandOpRunner> runner;
                 runner.name = acl_name;
                 runner.jt_name = "expand";
                 NanoVector xshape;
@@ -756,7 +723,7 @@ namespace jittor
             else if (matches_optional_op(op, op_id_ternary()))
             {
                 auto *top = static_cast<TernaryOp *>(op);
-                AclResolvedRunner<TernaryOpRunner> runner;
+                AclExecutionRunner<TernaryOpRunner> runner;
                 runner.name = acl_name;
                 runner.add(top->cond, true);
                 runner.add(top->x, true);
@@ -767,7 +734,7 @@ namespace jittor
             else if (matches_optional_op(op, op_id_fuse_transpose()))
             {
                 auto *top = static_cast<TransposeOp *>(op);
-                AclResolvedRunner<TransposeOpRunner> runner;
+                AclExecutionRunner<TransposeOpRunner> runner;
                 runner.name = acl_name;
                 runner.add(top->x, true);
                 runner.add(top->y, false);
@@ -1441,9 +1408,13 @@ namespace jittor
         INTERNAL_ASSERT(*fn) << "Empty ACL implementation for" << op->name();
         if (out_fn) *out_fn = fn;
         string unsupported;
-        for (auto *input : op->inputs())
+        for (const auto &edge : op->_inputs)
+        {
+            if (edge.is_control()) continue;
+            auto *input = edge.node->var();
             if (!acl_has_dtype(input->dtype()))
                 unsupported = string(op->name()) + " does not support input dtype " + string(input->dtype().to_cstring());
+        }
         for (auto *output : op->outputs())
             if (!acl_has_dtype(output->dtype()))
                 unsupported = string(op->name()) + " does not support output dtype " + string(output->dtype().to_cstring());
@@ -1616,7 +1587,7 @@ namespace jittor
         // primitive. Unsupported implementations stay explicit fallback entries;
         // other backends' OpDefs and constructors are never removed.
         static const set<string> primitives = {
-            "unary", "binary", "ternary", "broadcast_to", "fuse_transpose", "reduce", "contiguous"};
+            "unary", "binary", "ternary", "broadcast_to", "fuse_transpose", "reduce", "contiguous", "index"};
         auto implementation = original;
         const auto &name = definition.name;
         // Backend-native extensions such as HCCL declare their own compiler

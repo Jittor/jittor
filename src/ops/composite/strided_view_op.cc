@@ -21,9 +21,9 @@ static auto make_broadcast_shape = op_constructor<VarPtr, Var*, NanoVector, Nano
 static auto make_getitem = op_constructor<VarPtr, Var*, VarSlices&&>("getitem");
 static auto make_setitem = op_constructor<VarPtr, Var*, VarSlices&&, Var*, NanoString>("setitem");
 
-bool strides_are_non_overlapping(
+static bool non_overlapping_layout(
         const NanoVector& shape, const vector<int64>& strides,
-        int64 numel, bool& target_dense) {
+        bool& target_dense, bool exhaustive) {
     vector<std::pair<int64, int64>> dims;
     for (size_t d = 0; d < shape.size(); ++d) {
         if (shape[d] > 1) {
@@ -111,6 +111,8 @@ bool strides_are_non_overlapping(
         active_numel *= dimension.second;
     }
     if (active_numel > active_span) return false;
+    // A gradient can fall back to counting, without an exhaustive host walk.
+    if (!exhaustive) return false;
     // General 3-D+ exact uniqueness verification (no arbitrary size cap).
     const int rank = static_cast<int>(dims.size());
     if (active_span <= (1ll << 24)) {
@@ -144,6 +146,12 @@ bool strides_are_non_overlapping(
     return true;
 }
 
+bool strides_are_non_overlapping(
+        const NanoVector& shape, const vector<int64>& strides,
+        int64 /*numel*/, bool& target_dense) {
+    return non_overlapping_layout(shape, strides, target_dense, true);
+}
+
 VarPtr strided_flat_offsets(
         const NanoVector& shape, const NanoVector& strides,
         int64 storage_offset, Var* device_ref) {
@@ -155,9 +163,13 @@ VarPtr strided_flat_offsets(
         int64 off = storage_offset;
         return make_array(&off, NanoVector({1}), ns_int64);
     }
+    if (numel == 0)
+        return make_index(NanoVector({numel}), 0, ns_int64);
+    // Scale a 1-D coordinate vector before broadcasting. A decomposed
+    // backend can now use Range and only the final sum needs the full grid.
     VarPtr pos;
     for (size_t d = 0; d < shape.size(); ++d) {
-        auto idx_d = make_index(shape, static_cast<int64>(d), ns_int64);
+        auto idx_d = make_index(NanoVector({shape[d]}), 0, ns_int64);
         int64 st = strides[d];
         VarPtr term;
         if (st == 1) {
@@ -165,6 +177,12 @@ VarPtr strided_flat_offsets(
         } else {
             auto st_var = make_array(&st, NanoVector(), ns_int64);
             term = make_binary(idx_d.ptr, st_var.ptr, ns_multiply);
+        }
+        if (d + 1 < shape.size()) {
+            NanoVector axis_shape({shape[d]});
+            for (size_t j = d + 1; j < shape.size(); ++j)
+                axis_shape.push_back(1);
+            term = make_reshape(term.ptr, move(axis_shape));
         }
         pos = pos.ptr ? make_binary(pos.ptr, term.ptr, ns_add) : move(term);
     }
@@ -293,18 +311,51 @@ static VarPtr strided_view_physical_grad(
     auto zero_scalar = make_array(zero_bytes, NanoVector(), accum_dtype);
     auto buf_zeros = make_broadcast_shape(zero_scalar.ptr, NanoVector({buf_len}), NanoVector());
     VarSlices vs_out(1);
-    vs_out.slices[0].set_var(out_idx.ptr);
+    vs_out.slices[0].set_storage_offsets(out_idx.ptr);
     auto buf = make_setitem(buf_zeros.ptr, move(vs_out), flat_dout.ptr, ns_add);
 
-    // Deduplicate overlapping input positions (e.g., expanded views where the
-    // same physical offset appears multiple times in `target`) so downstream
-    // reductions recover each physical gradient exactly once. Promote counts to
-    // FP64 whenever `target->num > 2^24` so repeated +1 additions do not saturate
-    // at FP32's 24-bit integer mantissa ceiling.
-    NanoString count_dtype = (accum_dtype == ns_float64
-                              || accum_dtype == ns_complex128
-                              || target->num > (int64(1) << 24))
-        ? ns_float64 : ns_float32;
+    VarSlices vs_g1(1);
+    vs_g1.slices[0].set_storage_offsets(self_idx.ptr);
+    auto gathered_buf = make_getitem(buf.ptr, move(vs_g1));
+    auto finish = [&](VarPtr grad) {
+        if (grad->dtype() != target->dtype())
+            grad = make_unary(grad.ptr, target->dtype());
+        return make_reshape(grad.ptr, target->shape);
+    };
+
+    // For expansions, count zero-stride repetitions in integers. When the
+    // remaining axes are injective no count scatter or gather is necessary,
+    // even for a pitched tensor with more than 2^24 elements.
+    int64 repeats = 1, longest_line = 1;
+    NanoVector trimmed;
+    vector<int64> strides;
+    for (size_t i = 0; i < target_strides.size(); ++i) {
+        const int64 extent = target->shape[i];
+        if (target_strides[i] == 0) {
+            repeats *= extent;
+        } else {
+            trimmed.push_back(extent);
+            strides.push_back(target_strides[i]);
+            longest_line = std::max(longest_line, extent);
+        }
+    }
+    bool dense = false;
+    bool wide = accum_dtype == ns_float64 || accum_dtype == ns_complex128;
+    if (non_overlapping_layout(trimmed, strides, dense, false)) {
+        if (repeats == 1) return finish(move(gathered_buf));
+        float64 r64 = static_cast<float64>(repeats);
+        float32 r32 = static_cast<float32>(repeats);
+        auto divisor = wide ? make_array(&r64, NanoVector(), ns_float64)
+                            : make_array(&r32, NanoVector(), ns_float32);
+        return finish(make_binary(gathered_buf.ptr, divisor.ptr, ns_divide));
+    }
+
+    // Each line along a nonzero-stride axis contains an offset at most
+    // once. Only the maximum multiplicity, not numel, limits FP32 counts.
+    bool needs_fp64 = target->num / longest_line > (int64(1) << 24);
+    USER_CHECK(!needs_fp64 || construction_target_backend(dout) != BackendId::Acl)
+        << "ACL cannot count irregular strided overlaps with multiplicity potentially above 2^24";
+    NanoString count_dtype = (wide || needs_fp64) ? ns_float64 : ns_float32;
     VarPtr cnt_zero_scalar, cnt_one_scalar;
     if (count_dtype == ns_float64) {
         float64 z64 = 0.0, o64 = 1.0;
@@ -318,21 +369,15 @@ static VarPtr strided_view_physical_grad(
     auto counts_zeros = make_broadcast_shape(cnt_zero_scalar.ptr, NanoVector({buf_len}), NanoVector());
     auto ones = make_broadcast_shape(cnt_one_scalar.ptr, NanoVector({target->num}), NanoVector());
     VarSlices vs_cnt(1);
-    vs_cnt.slices[0].set_var(self_idx.ptr);
+    vs_cnt.slices[0].set_storage_offsets(self_idx.ptr);
     auto counts = make_setitem(counts_zeros.ptr, move(vs_cnt), ones.ptr, ns_add);
 
-    VarSlices vs_g1(1);
-    vs_g1.slices[0].set_var(self_idx.ptr);
-    auto gathered_buf = make_getitem(buf.ptr, move(vs_g1));
     VarSlices vs_g2(1);
-    vs_g2.slices[0].set_var(self_idx.ptr);
+    vs_g2.slices[0].set_storage_offsets(self_idx.ptr);
     auto gathered_cnt = make_getitem(counts.ptr, move(vs_g2));
     if (!accum_dtype.is_complex() && gathered_cnt->dtype() != accum_dtype)
         gathered_cnt = make_unary(gathered_cnt.ptr, accum_dtype);
-    auto dedup = make_binary(gathered_buf.ptr, gathered_cnt.ptr, ns_divide);
-    if (dedup->dtype() != target->dtype())
-        dedup = make_unary(dedup.ptr, target->dtype());
-    return make_reshape(dedup.ptr, target->shape);
+    return finish(make_binary(gathered_buf.ptr, gathered_cnt.ptr, ns_divide));
 }
 
 VarPtr StridedViewOp::grad(Var* out, Var* dout, Var* v, int v_index) {
@@ -372,7 +417,7 @@ VarPtr StridedViewOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         auto flat_zeros = make_broadcast_shape(zero_scalar.ptr, NanoVector({x->num}), NanoVector());
         auto out_pos = strided_flat_offsets(shape, strides, storage_offset, dout);
         VarSlices vs(1);
-        vs.slices[0].set_var(out_pos.ptr);
+        vs.slices[0].set_storage_offsets(out_pos.ptr);
         auto scattered = make_setitem(flat_zeros.ptr, move(vs), flat_dout.ptr, ns_add);
         if (scattered->dtype() != x->dtype())
             scattered = make_unary(scattered.ptr, x->dtype());

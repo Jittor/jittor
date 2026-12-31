@@ -29,7 +29,8 @@ from .ops.truth_reduce_op import truth_reduce
 from .ops.cumsum_op import CumsumACL
 from .ops.index_op import IndexACL
 from .ops.arg_reduce_op import ArgReduceACL
-from .ops.where_op import WhereACL, NonzeroACL
+from .ops.where_op import WhereACL, where_acl_emit
+from .ops._nonzero import nonzero_coordinates
 from .ops.floor_op import FloorIntACL
 from .ops.getitem_op import ConstantPadNdACL, GetItemACL, basic_slice_acl, high_rank_slice_acl, single_axis_gather_acl
 from .ops.setitem_op import SetItemACL
@@ -529,6 +530,23 @@ def index_add_acl(x, dim, index, source, alpha=1):
 def scatter_acl(input, dim, index, src, reduce="void"):
     if not isinstance(src, jt.Var):
         src = jt.full(index.shape, src, input.dtype)
+    elif src.numel() == 1 and tuple(src.shape) != tuple(index.shape):
+        # A scalar tensor has the same fill semantics as a Python scalar.
+        # CANN requires a source element for each index, even for scatter_.
+        src = src.reshape(()).broadcast(index.shape).contiguous()
+    if reduce == "multiply":
+        reduce = "mul"
+    extremum = reduce in ("max", "min", "amax", "amin", "maximum", "minimum")
+    if (extremum or reduce == "mul") and tuple(index.shape) != tuple(src.shape):
+        # Slice before entering the Function so its gradient reaches exactly
+        # the consumed source region, including when src is larger than index.
+        if src.ndim != index.ndim or any(n < m for n, m in zip(src.shape, index.shape)):
+            raise ValueError("scatter source is smaller than its index")
+        src = src[tuple(slice(0, n) for n in index.shape)]
+    if extremum:
+        # Plain Scatter only distinguishes overwrite, add and multiply.
+        # Reuse the collision-aware extremum and its existing tie gradient.
+        return scatter_reduce_acl(input, dim, index, src, reduce, include_self=True)
     norm_dim = int(dim)
     if isinstance(input, jt.Var) and norm_dim < 0:
         norm_dim += input.ndim
@@ -650,31 +668,35 @@ def arg_reduce_acl(input, op, dim, keepdims=False):
 
 
 def where_acl(condition, x=None, y=None):
-    fast = getattr(WhereACL, "_acl_fast_emit", None)
-    if y is not None and fast is not None:
-        x_stop = (not isinstance(x, jt.Var)) or x.is_stop_grad()
-        y_stop = (not isinstance(y, jt.Var)) or y.is_stop_grad()
-        if getattr(jt.flags, "no_grad", 0) or (x_stop and y_stop):
-            return fast(condition, x, y)
+    if y is None:
+        result = nonzero_acl(condition)
+        return [result[:, dim] for dim in range(condition.ndim)]
+    x_stop = not isinstance(x, jt.Var) or x.is_stop_grad()
+    y_stop = not isinstance(y, jt.Var) or y.is_stop_grad()
+    if jt.flags.no_grad or (x_stop and y_stop):
+        return where_acl_emit(condition, x, y)
     return WhereACL()(condition, x, y)
 
 
 def nonzero_acl(x):
-    return NonzeroACL()(x)
+    return nonzero_coordinates(x)
 
 
 def floor_int_acl(x):
     return FloorIntACL()(x)
 
 
-#: The numpy integer scalar types that reach an index, resolved once. Asking
-#: `hasattr(np, "int128")` per call goes through numpy's module `__getattr__`
-#: and raises -- twice an index, 5710 times a Qwen3 decode step -- to learn
-#: something that is fixed for the process.
-_NUMPY_INTS = tuple(
-    getattr(np, name) for name in
-    ("int8", "int16", "int32", "int64", "int128", "int256")
-    if hasattr(np, name))
+_HOST_COORDINATES = (list, tuple, range, np.ndarray, np.integer, np.bool_)
+
+
+def _host_key(x, key):
+    from .ops._indexing import host_index
+
+    if isinstance(key, tuple):
+        if not any(isinstance(i, _HOST_COORDINATES) for i in key):
+            return key
+        return tuple(host_index(x, i) for i in key)
+    return host_index(x, key) if isinstance(key, _HOST_COORDINATES) else key
 
 
 def _static_basic_view_index(index):
@@ -693,33 +715,90 @@ def _static_basic_view_index(index):
     return True
 
 
+def _reverse_basic_slice(x, slices):
+    """Map negative steps to forward coordinates on the reversed input."""
+    items = slices if type(slices) is tuple else (slices,)
+    if not any(isinstance(i, slice) and type(i.step) is int and i.step < 0
+               for i in items):
+        return None
+    consumed = sum(i is not None and i is not Ellipsis for i in items)
+    if consumed > x.ndim or sum(i is Ellipsis for i in items) > 1:
+        return None
+    axes, forward = [], list(items)
+    axis = 0
+    for pos, item in enumerate(items):
+        if item is None:
+            continue
+        if item is Ellipsis:
+            axis += x.ndim - consumed
+            continue
+        if isinstance(item, slice):
+            if any(v is not None and type(v) is not int
+                   for v in (item.start, item.stop, item.step)):
+                return None
+            if item.step is not None and item.step < 0:
+                size = x.shape[axis]
+                start, stop, step = item.indices(size)
+                # Each source position i becomes size - 1 - i. Normalize
+                # before reflecting so an omitted stop stays exclusive.
+                forward[pos] = slice(size - 1 - start, size - 1 - stop, -step)
+                axes.append(axis)
+        elif type(item) is not int:
+            return None
+        axis += 1
+    return jt.core.ops.getitem(flip_acl(x, axes), tuple(forward))
+
+
+def _integer_prefix(items):
+    return (type(items) is tuple and bool(items)
+            and all(type(i) is int for i in items))
+
+
 def getitem_acl(x, slices, return_x=None):
     if return_x is not None:
         return None
-    if (jt.flags.no_grad or x.is_stop_grad()) and _static_basic_view_index(slices):
-        # GetitemOp already carries positive strides and the storage offset.
-        # The public indexing owner records writeback to the base afterwards.
-        # Inference needs neither a SliceV2 copy nor a generated gradient;
-        # training keeps the existing Concat gradient for last-axis slices.
-        return jt.core.ops.getitem(x, slices)
+    slices = _host_key(x, slices)
+    inserts_axis = slices is None or (
+        type(slices) is tuple and any(item is None for item in slices))
+    if _static_basic_view_index(slices):
+        training = not jt.flags.no_grad and not x.is_stop_grad()
+        if training and x.ndim >= 8:
+            # The staged adjoint handles >8-D inputs and stepped/integer
+            # 8-D tails. It declines ordinary slices that can remain views.
+            items = slices if isinstance(slices, tuple) else (slices,)
+            staged = high_rank_slice_acl(x, tuple(i for i in items if i is not None))
+            if staged is not None:
+                return _insert_axes(x, items, staged)
+        # Preserve a writable view even when the input requires gradients.
+        if not inserts_axis and training:
+            # Preserve the unit-slice adjoint. Batching all-integer scalar
+            # reads would require an advanced scatter in Core's backward.
+            if _integer_prefix(slices) or type(slices) is int:
+                return _getitem_without_none(x, slices)
+            if x.ndim > 1:
+                view = basic_slice_acl(x, slices, as_view=True)
+                if view is not None:
+                    return view
+        # Keep GetitemOp's offset and positive slice strides. Only native
+        # Var indexing follows NumPy's zero stride for inserted axes. Tensor
+        # frontends retain the core unsqueeze layout.
+        result = jt.core.ops.getitem(x, slices)
+        if type(x) is jt.Var and inserts_axis:
+            items = (None,) if slices is None else slices
+            result._set_view_of(x, slices)
+            return result._inserted_axis_layout(_get_insert_positions(x, items))
+        return result
+    # A reflected view can insert axes in the same operation. Leave other
+    # negative strides to the staged planner, including high-rank flips.
+    if inserts_axis and x.ndim < 8:
+        reverse = _reverse_basic_slice(x, slices)
+        if reverse is not None:
+            return reverse
     selected = single_axis_gather_acl(x, slices)
     if selected is not None:
         return selected
-    # A tuple of plain slices and ellipses -- `q[..., :64]` in a rotary
-    # embedding, `cache[:, :, :n]` in an attention -- is what the decode
-    # loop indexes with, and none of the shapes below apply to it.
-    if type(slices) is tuple and x.ndim > 1:
-        for item in slices:
-            if item is not Ellipsis and item.__class__ is not slice:
-                break
-        else:
-            return _getitem_without_none(x, slices)
-    # ZeRO unflattens one dense 1-D parameter buffer with unit-stride slices.
-    # The native getitem represents those slices as storage views, while the
-    # ACL SliceV2 lowering materializes every result.  Materializing hundreds
-    # of views multiplies the full flat-buffer footprint and can OOM before the
-    # first training step.  Leave this exact view-safe case to native getitem;
-    # ACL still handles tensor indices, masks and multi-dimensional slices.
+    # Non-Python bounds can still reach this path. Leave flat ZeRO
+    # parameter windows as native storage views as well.
     flat_slice = None
     if x.ndim == 1 and isinstance(slices, slice):
         flat_slice = slices
@@ -729,30 +808,17 @@ def getitem_acl(x, slices, return_x=None):
         return None
     if isinstance(slices, jt.Var):
         return GetItemACL()(x, slices, return_x)
-    if isinstance(slices, list):
-        return GetItemACL()(x, jt.array(slices), return_x)
-    if isinstance(slices, np.integer) and not isinstance(slices, np.bool_):
-        slices = int(slices)
-
-    if slices is not None and (not isinstance(slices, Iterable) or isinstance(slices, str)):
+    if not isinstance(slices, Iterable) or isinstance(slices, str):
         return _getitem_without_none(x, slices)
-    # `x[None]` is a bare None, which is neither Iterable nor a tuple; without
-    # this it reached the TypeError below instead of adding an axis.
-    if slices is None or isinstance(slices, (int, slice)):
-        slices = (slices,)
     if not isinstance(slices, tuple):
         raise TypeError("ACL getitem slices must be a tuple, integer, slice, or tensor")
 
-    if any(isinstance(s, np.integer) and not isinstance(s, np.bool_) for s in slices):
-        slices = tuple(
-            int(s) if isinstance(s, np.integer) and not isinstance(s, np.bool_) else s
-            for s in slices
-        )
+    slices_without_none = tuple(s for s in slices if s is not None)
+    return _insert_axes(x, slices, _getitem_without_none(x, slices_without_none))
 
-    insert_positions = _get_insert_positions(x, slices)
-    slices_without_none = tuple((s for s in slices if s is not None))
-    result = _getitem_without_none(x, slices_without_none)
-    for i in insert_positions:
+
+def _insert_axes(x, slices, result):
+    for i in _get_insert_positions(x, slices):
         result = result.unsqueeze(i)
     return result
 
@@ -761,10 +827,21 @@ def _getitem_without_none(x, items):
     result = high_rank_slice_acl(x, items)
     if result is not None:
         return result
+    # Static integer prefixes remove axes. Keep them as unit slices until
+    # after SliceV2 so backward uses the ordinary slice adjoint. ACL's
+    # advanced scatter does not accept rank-zero coordinate tensors.
+    if type(items) is int:
+        items = (items,)
+    removed = 0
+    if _integer_prefix(items):
+        from .ops._slices import normalize_indices
+
+        removed = len(items)
+        items = tuple(slice(i, i + 1) for i in normalize_indices(items, x.shape))
     result = basic_slice_acl(x, items)
-    if result is not None:
-        return result
-    return GetItemACL()(x, items)
+    if result is None:
+        result = GetItemACL()(x, items)
+    return result.reshape(tuple(x.shape[removed:])) if removed else result
 
 
 def _get_insert_positions(x, slices):
@@ -809,6 +886,15 @@ def _get_insert_positions(x, slices):
 def setitem_acl(x, slices, value, reduce=None):
     if reduce not in (None, "void"):
         return None
+    slices = _host_key(x, slices)
+    # A single-axis boolean selection has a one-dimensional result. Allow
+    # a length-one RHS to broadcast along that axis. Keep the reshape in the
+    # graph so its gradient returns to the original vector. Full masks on
+    # higher-rank inputs still require an exact-length vector or a scalar.
+    if (x.ndim == 1 and isinstance(slices, jt.Var) and slices.ndim == 1
+            and _jittor_dtype_name(slices.dtype) == "bool"
+            and isinstance(value, jt.Var) and tuple(value.shape) == (1,)):
+        value = value.reshape(())
     return SetItemACL()(x, slices, value)
 
 

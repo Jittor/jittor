@@ -56,24 +56,8 @@ namespace jittor
 
     void IndexOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
-        auto input_num = in_.size();
-        struct TensorListGuard {
-            aclTensorList *list = nullptr;
-            std::vector<aclTensor *> *owned = nullptr;
-            ~TensorListGuard() {
-                if (list) {
-                    if (owned && owned->size() > 1) {
-                        std::fill(owned->begin() + 1, owned->end(), nullptr);
-                    }
-                    aclDestroyTensorList(list);
-                }
-            }
-        } indexTensorListGuard{
-            aclCreateTensorList(&inputTensors[1], input_num - 1),
-            &inputTensors,
-        };
-        USER_CHECK(indexTensorListGuard.list != nullptr) << "ACL Index tensor list creation failed";
-        ret = aclnnIndexGetWorkspaceSize(inputTensors[0], indexTensorListGuard.list, outputTensors[0], &workspaceSize, &executor);
+        auto indexTensorListInput = indices.take(inputTensors, 1);
+        ret = aclnnIndexGetWorkspaceSize(inputTensors[0], indexTensorListInput, outputTensors[0], &workspaceSize, &executor);
 
         launch(ret, aclnnIndex, true);
         return;
@@ -318,14 +302,8 @@ namespace jittor
         // was a write-only `output` whose zero-fill Jittor did not track as a
         // dependency, so it could be ordered after this accumulate or reuse a
         // stale buffer -> wrong, run-order-dependent gradients.
-        auto input_num = in_.size();
+        auto indexTensorListInput = indices.take(inputTensors, 1);
         zeroOutput(0);
-        std::vector<aclTensor *> indexTensorList = {};
-        for (int i = 1; i < input_num; i++)
-        {
-            indexTensorList.push_back(inputTensors[i]);
-        }
-        auto indexTensorListInput = aclCreateTensorList(&indexTensorList[0], input_num - 1);
         ret = aclnnIndexPutImplGetWorkspaceSize(outputTensors[0], indexTensorListInput, inputTensors[0], accumulate, true, &workspaceSize, &executor);
 
         launch(ret, aclnnIndexPutImpl, true);

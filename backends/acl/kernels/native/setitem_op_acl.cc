@@ -42,9 +42,10 @@ namespace jittor
         // Previously the base (x.clone()) was a write-only output whose copy was
         // an untracked dependency -> non-masked elements could read a stale
         // buffer (wrong, run-order-dependent results).
-        aclrtMemcpyAsync(out_[0]->mem_ptr, out_[0]->size,
-                         in_[0]->mem_ptr, in_[0]->size,
-                         ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
+        const auto copied = aclrtMemcpyAsync(
+            out_[0]->mem_ptr, out_[0]->size, in_[0]->mem_ptr, in_[0]->size,
+            ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
+        USER_CHECK(copied == ACL_SUCCESS) << "ACL masked scatter base copy failed" << copied;
         ret = aclnnInplaceMaskedScatterGetWorkspaceSize(outputTensors[0], inputTensors[1], inputTensors[2], &workspaceSize, &executor);
 
         launch(ret, aclnnInplaceMaskedScatter, true);
@@ -70,17 +71,12 @@ namespace jittor
         CHECK(in_[0]->size == out_[0]->size);
         if (out_[0]->mem_ptr != in_[0]->mem_ptr)
         {
-            aclrtMemcpyAsync(out_[0]->mem_ptr, out_[0]->size,
-                             in_[0]->mem_ptr, in_[0]->size,
-                             ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
+            const auto copied = aclrtMemcpyAsync(
+                out_[0]->mem_ptr, out_[0]->size, in_[0]->mem_ptr, in_[0]->size,
+                ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
+            USER_CHECK(copied == ACL_SUCCESS) << "ACL index put base copy failed" << copied;
         }
-        auto input_num = in_.size();
-        std::vector<aclTensor *> indexTensorList = {};
-        for (int i = 2; i < input_num; i++)
-        {
-            indexTensorList.push_back(inputTensors[i]);
-        }
-        auto indexTensorListInput = aclCreateTensorList(indexTensorList.data(), input_num - 2);
+        auto indexTensorListInput = indices.take(inputTensors, 2);
         ret = aclnnIndexPutImplGetWorkspaceSize(outputTensors[0], indexTensorListInput, inputTensors[1], false, true, &workspaceSize, &executor);
 
         launch(ret, aclnnIndexPutImpl, true);

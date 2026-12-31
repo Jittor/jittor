@@ -1,5 +1,6 @@
 from collections import OrderedDict
 
+from ._indexing import broadcast_indices, indexed_shape
 from ._attributes import attribute_program
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.var import device_scope_like
@@ -18,66 +19,62 @@ from ._slices import normalize_indices
 from .._soc import kernel_available, soc_name
 
 
-def caculate_shape(tensors):
-    if isinstance(tensors, jt.Var):
-        # tensors = tensors[0]
-        return tensors.shape
-    elif isinstance(tensors, (int, float)):
-        return []
-    elif isinstance(tensors, (list, tuple)):
-        # return [caculate_shape(tensor) for tensor in tensors]
-        sub_shape = caculate_shape(tensors[0])
-        return [len(tensors)] + sub_shape
-    else:
-        raise TypeError("setitem does not support shape metadata for {}".format(type(tensors)))
-
-
-def can_broadcast_and_shape(shape1, shape2):
-    """
-    检查两个张量是否可以广播，并返回广播后的形状。
-
-    参数:
-    - shape1: 第一个张量的形状（tuple 或 list）
-    - shape2: 第二个张量的形状（tuple 或 list）
-
-    返回:
-    - can_broadcast: 布尔值，表示是否可以广播
-    - broadcast_shape: 如果可以广播，返回广播后的形状；否则返回 None
-    """
-    # 将形状转换为元组，以防输入是列表
-    shape1 = tuple(shape1)
-    shape2 = tuple(shape2)
-
-    # 使两个形状的长度一致，通过在前面补1
-    len1, len2 = len(shape1), len(shape2)
-    if len1 < len2:
-        shape1 = (1,) * (len2 - len1) + shape1
-    elif len2 < len1:
-        shape2 = (1,) * (len1 - len2) + shape2
-
-    broadcast_shape = []
-
-    # 从最后一维开始检查每一维度
-    for dim1, dim2 in zip(shape1, shape2):
-        if dim1 == dim2:
-            broadcast_shape.append(dim1)
-        elif dim1 == 1:
-            broadcast_shape.append(dim2)
-        elif dim2 == 1:
-            broadcast_shape.append(dim1)
-        else:
-            # 如果在某一维度上不兼容，则不能广播
-            return False, None
-
-    return True, tuple(broadcast_shape)
-
-
 _SINGLE_AXIS_NORM_CACHE = OrderedDict()
 _SINGLE_AXIS_NORM_CACHE_MAX = 16
 
 
-def normalize_acl_single_axis_index(index, dim_size):
-    """Normalize negative 1-D indices for ACL single-axis index_copy/storage writes.
+def _validate_index_bounds(index, dim_size):
+    with device_scope_like(index, prefer_reference=True), jt.no_grad():
+        # Some ACL runtimes silently wrap out-of-range indices, even in
+        # checked mode. Compare at the original coordinate width and read
+        # just the reduced status. A bool reduction is unreliable on ACL.
+        size = jt.array(dim_size, dtype=index.dtype)
+        lower = jt.array(-dim_size, dtype=index.dtype)
+        invalid = (index < lower) | (index >= size)
+        if invalid.int32().max().item():
+            raise IndexError(f"Index out of range for axis of size {dim_size}")
+        return size
+
+
+def _normalize_checked_index(index, dim_size, operation="write"):
+    """Validate eager coordinates or register checks on the staged replay input."""
+    if not index.numel():
+        return index
+    if jt.core.graph_capture_active():
+        raise RuntimeError(f"ACL indexed {operation}s require bounds checks before graph recording")
+    if jt.core._state_capture_active():
+        from jittor._runtime import step_capture
+
+        if not step_capture.active():
+            raise RuntimeError(f"ACL indexed {operation}s require staged step validation")
+
+        def validate():
+            _validate_index_bounds(index, dim_size)
+
+        if index.is_finished:
+            # Validate once per unique leaf and axis during tracing, then
+            # again after input staging, before each replay submits an indexed operation.
+            key = ("acl_checked_index", id(index), index.var_ptr,
+                   tuple(index._step_guarded_storage_version()), dim_size)
+            step_capture.validate_capture_leaves(key, validate, watched_vars=(index,))
+        else:
+            # A derived index cannot be checked before its producer executes.
+            step_capture.validate_refused_now(f"dynamic ACL {operation} indices require eager validation",
+                                              validate)
+        size = None
+    else:
+        if jt.flags.keep_graph:
+            jt.graph_replay_barrier(f"ACL indexed {operation}s require bounds validation on replay")
+        size = _validate_index_bounds(index, dim_size)
+    with device_scope_like(index, prefer_reference=True), jt.no_grad():
+        if size is None:
+            size = jt.array(dim_size, dtype=index.dtype)
+        zero = jt.array(0, dtype=index.dtype)
+        return jt.ternary(index < zero, index + size, index).stop_grad()
+
+
+def normalize_acl_single_axis_index(index, dim_size, *, operation="write"):
+    """Check and normalize a single axis before an ACL gather or indexed write.
 
     Uses a bounded LRU cache keyed by object identity, storage version, dtype,
     device, and axis length. Storing a strong reference to ``index`` in the
@@ -85,19 +82,29 @@ def normalize_acl_single_axis_index(index, dim_size):
     from aliasing a live cache entry.
     """
     dim_size = int(dim_size)
-    ver = tuple(index._saved_storage_version())
+    # A replay overwrites staged input bytes without changing the holder.
+    # Never reuse an eager normalization or cache a captured expression.
+    if jt.flags.keep_graph or jt.core._state_capture_active() or jt.core.graph_capture_active():
+        return _normalize_checked_index(index, dim_size, operation)
+    # A host-visible alias can change without bumping the storage version.
+    ver = tuple(index._host_cache_version())
+    if not ver:
+        return _normalize_checked_index(index, dim_size, operation)
     dt = _jittor_dtype_name(index.dtype)
     dev_id = int(getattr(index, "device_id", -1))
     key = (id(index), ver, dt, dev_id, dim_size)
     cached = _SINGLE_AXIS_NORM_CACHE.get(key)
-    if cached is not None and cached[0] is index:
+    if (cached is not None and cached[0] is index
+            and cached[2] == tuple(cached[1]._host_cache_version())):
         _SINGLE_AXIS_NORM_CACHE.move_to_end(key)
         return cached[1]
-    with device_scope_like(index), jt.no_grad():
-        norm = (index + (index < 0).cast(index.dtype) * dim_size).stop_grad()
+    norm = _normalize_checked_index(index, dim_size, operation)
+    norm_ver = tuple(norm._host_cache_version())
+    if not norm_ver or ver != tuple(index._host_cache_version()):
+        return norm
     if len(_SINGLE_AXIS_NORM_CACHE) >= _SINGLE_AXIS_NORM_CACHE_MAX:
         _SINGLE_AXIS_NORM_CACHE.popitem(last=False)
-    _SINGLE_AXIS_NORM_CACHE[key] = (index, norm)
+    _SINGLE_AXIS_NORM_CACHE[key] = (index, norm, norm_ver)
     return norm
 
 
@@ -107,7 +114,7 @@ def _single_axis_index_copy(x, slices, value):
     One 1-D index and full slices on the remaining axes describe index_copy.
     Building a coordinate tensor for every axis makes IndexPut materialize a
     grid as large as the source. IndexCopy consumes the one index directly,
-    with the same independent output and without reading indices on the host.
+    with the same independent output and a scalar bounds check on cache miss.
     """
     if not (
         getattr(jt.flags, "no_grad", 0)
@@ -144,6 +151,16 @@ def _single_axis_index_copy(x, slices, value):
     dim_size = int(x.shape[indexed_axis])
     norm_idx = normalize_acl_single_axis_index(index, dim_size)
     return IndexCopyACL()(x, indexed_axis, norm_idx, value)
+
+
+def _masked_scatter(x, mask, value):
+    """Scatter a validated source into a copy of x, tracking the base read."""
+    return setitem_cmd(
+        "InplaceMaskedScatter",
+        inputs=[x.contiguous(), mask, value.contiguous()],
+        outputs=[jt.empty(x.shape, x.dtype)],
+        attr_code='op.jt_name = "inplacemaskedscatter";',
+    )[0]
 
 
 def _positive_slice_index_copy(x, slices, value):
@@ -184,6 +201,48 @@ def _positive_slice_index_copy(x, slices, value):
         return None
     index = jt.array(np.arange(*bounds, dtype=np.int32))
     return IndexCopyACL()(x, axis, index, value)
+
+
+def _broadcast_slice_value(value, logical_shape, storage_shape):
+    """Validate assignment against the public slice, before adding CANN axes."""
+    shape = tuple(value.shape)
+    if len(shape) > len(logical_shape):
+        raise RuntimeError("Data dimension not match")
+    for size, extent in zip(reversed(shape), reversed(logical_shape)):
+        if size >= 0 and extent >= 0 and size not in (1, extent):
+            # Retain SetitemOp's shape diagnostics for both ACL writers.
+            def display(dims):
+                return "[" + "".join(f"{dim}," for dim in dims) + "]"
+
+            raise RuntimeError(
+                f"cannot assign a value of shape {display(shape)} "
+                f"to a slice of shape {display(logical_shape)}"
+            )
+    return value.broadcast(logical_shape).reshape(storage_shape).contiguous()
+
+
+def _is_basic_slice(index):
+    indices = index if isinstance(index, tuple) else (index,)
+    return all(isinstance(s, (slice, int)) or s is Ellipsis for s in indices)
+
+
+def _slice_value(x, value, logical_shape, sizes, bool_payload):
+    """Build a dense RHS in the strided writer's shape and storage dtype."""
+    with device_scope_like(x, prefer_reference=True):
+        if isinstance(value, (int, float)):
+            # StridedSliceAssignV2 supports int8, but not bool. Cast to
+            # truth *before* narrowing so both 256 and 0.5 stay true.
+            if bool_payload:
+                return (), jt.full(sizes, int(bool(value)), dtype="int8")
+            return (), jt.full(sizes, value, dtype=x.dtype)
+        if not isinstance(value, jt.Var):
+            value = jt.array(value, dtype=x.dtype)
+        shape = tuple(value.shape)
+        if bool_payload:
+            value = value.cast("bool").cast("int8")
+        elif value.dtype != x.dtype:
+            value = value.cast(x.dtype)
+        return shape, _broadcast_slice_value(value, logical_shape, sizes)
 
 
 class SetItemACL(jt.Function):
@@ -247,26 +306,21 @@ class SetItemACL(jt.Function):
                         raise ValueError("setitem value length must equal selected elements")
                 self.type_ = "mask"
                 self.value_shape = () if scalar_value else value.shape
-                # base x is an explicit input so its data is materialized before
-                # the in-place masked-scatter (the runner copies base->out first).
-                inputs = [x.contiguous(), slices, value]
-                outputs = [jt.empty(x.shape, x.dtype)]
-                attr_code = f"""
-                op.jt_name = "inplacemaskedscatter";
-                """
-                result = setitem_cmd(
-                    "InplaceMaskedScatter", inputs=inputs, outputs=outputs, attr_code=attr_code
-                )[0]
-                return result
+                return _masked_scatter(x, slices, value)
 
-        if _jittor_dtype_name(x.dtype) == "bool":
-            # CANN StridedSliceAssignV2 has no bool signature. Use its int32
-            # signature, then restore the public bool result on the device.
-            cast_value = value.int32() if isinstance(value, jt.Var) else value
-            return SetItemACL()(x.int32(), slices, cast_value).cast("bool")
+        bool_payload = _jittor_dtype_name(x.dtype) == "bool"
+        if bool_payload and not (
+            _is_basic_slice(slices)
+            and kernel_available("StridedSliceAssignV2")
+        ):
+            # IndexPut and SoCs without the strided writer still need int32.
+            # Normalize before narrowing, including fractional tensor values.
+            if isinstance(value, jt.Var):
+                value = value.cast("bool").int32()
+            elif isinstance(value, (int, float)):
+                value = int(bool(value))
+            return SetItemACL()(x.int32(), slices, value).cast("bool")
 
-        # assert isinstance(value,jt.Var), "value must be jt.Var"
-        # self.value_shape = value.shape
         if not isinstance(slices, tuple):
             slices = (slices,)
         slices_list = normalize_indices(slices, x.shape)
@@ -306,10 +360,20 @@ class SetItemACL(jt.Function):
         def _is_int_var(s):
             return isinstance(s, jt.Var) and _jittor_dtype_name(s.dtype) in _INT_INDEX_DTYPES
 
-        for s in slices_list:
+        for axis, s in enumerate(slices_list):
             if isinstance(s, jt.Var):
                 dt_name = _jittor_dtype_name(s.dtype)
-                if dt_name not in _INT_INDEX_DTYPES and dt_name != "bool":
+                if dt_name == "bool":
+                    # A vector consumes one input axis. Use its nonzero
+                    # positions in the same broadcast subspace as other
+                    # advanced indices, including an empty selection.
+                    if s.ndim != 1 or any(item is None for item in slices_list):
+                        raise NotImplementedError("mixed ACL writes require vector masks and no new axes")
+                    if s.shape[0] != x.shape[axis]:
+                        raise IndexError("boolean index length does not match indexed dimension")
+                    positions = s.nonzero()
+                    slices_list[axis] = positions.reshape((positions.shape[0],))
+                elif dt_name not in _INT_INDEX_DTYPES:
                     raise IndexError(
                         f"tensors used as indices must be integer or boolean tensors, got {dt_name}"
                     )
@@ -349,13 +413,7 @@ class SetItemACL(jt.Function):
                         raise IndexError(
                             f"index is out of bounds for dimension {dim} with size {dim_size}"
                         )
-            adv_shape = ()
-            for dim in adv_dims:
-                s = active_slices[dim]
-                s_shape = tuple(int(d) for d in s.shape) if isinstance(s, jt.Var) else ()
-                can, adv_shape = can_broadcast_and_shape(adv_shape, s_shape)
-                if not can:
-                    raise ValueError("setitem indices cannot be broadcast")
+            adv_shape = broadcast_indices((active_slices[d] for d in adv_dims), "setitem")
 
             non_scalar_var_dims = [
                 dim for dim, s in enumerate(active_slices)
@@ -420,15 +478,8 @@ class SetItemACL(jt.Function):
                     idx = jt.array([s], dtype=index_dtype).reshape(target).contiguous()
                 else:
                     idx = s.cast(index_dtype)
-                    dim_size = int(x.shape[dim])
-                    # Normalize only valid negative indices [-dim_size, -1] to [0, dim_size - 1];
-                    # map invalid indices < -dim_size to dim_size so CANN IndexCheckKernel
-                    # rejects them deterministically instead of double-wrapping them.
-                    dim_size_var = jt.array(dim_size, dtype=index_dtype)
-                    neg_bound_var = jt.array(-dim_size, dtype=index_dtype)
-                    zero_var = jt.array(0, dtype=index_dtype)
-                    idx = jt.ternary(idx < neg_bound_var, dim_size_var, idx)
-                    idx = jt.ternary(idx < zero_var, idx + dim_size_var, idx)
+                    if 0 not in logical_shape:
+                        idx = _normalize_checked_index(idx, int(x.shape[dim]))
                     s_shape = tuple(int(d) for d in idx.shape)
                     if total_ndim == 0:
                         target = (1,)
@@ -498,19 +549,7 @@ class SetItemACL(jt.Function):
             contains_slice = True
         if not contains_slice:
             indices = []
-            value_shape = []
-            slices_len = len(slices)
-            boardcast_shape = caculate_shape(slices_list[0])
-            for ii in range(1, len(slices)):
-                dd, boardcast_shape = can_broadcast_and_shape(
-                    boardcast_shape, caculate_shape(slices_list[ii])
-                )
-                if dd is not True:
-                    raise ValueError("setitem indices cannot be broadcast")
-            value_shape = boardcast_shape
-            value_shape += x.shape[slices_len:]
-            if value_shape == []:
-                value_shape = [1]
+            value_shape = indexed_shape(x.shape, slices, "setitem")
             if isinstance(value, int) or isinstance(value, float):
                 value = jt.full(value_shape, value)
                 self.value_shape = value_shape
@@ -579,7 +618,7 @@ class SetItemACL(jt.Function):
                 if isinstance(s, jt.Var):
                     raise NotImplementedError("ACL setitem does not support Var slice indices")
                 start, stop, step = s.indices(x_shape[dim])
-                size = (stop - start - 1) // step + 1
+                size = len(range(start, stop, step))
                 sizes.append(size)
                 begins.append(start)
                 ends.append(stop)
@@ -588,15 +627,15 @@ class SetItemACL(jt.Function):
         else:
             sizes = [1]
             steps = [1]
-        if not isinstance(value, jt.Var):
-            value = jt.array(value, dtype=x.dtype)
-        self.value_shape = tuple(value.shape)
-        # Broadcast in the public (integer-index axes removed) slice shape,
-        # then restore singleton axes required by the CANN assignment ABI.
+        self.type_ = "slicev2"
+        # Integer indices drop an axis in the public result. CANN keeps it
+        # and may add a final unit-stride axis. Broadcast before restoring both.
         logical_shape = tuple(size for dim, size in enumerate(sizes)
                               if dim not in squeeze_dims and not (expand_dim and dim == len(sizes) - 1))
-        value = value.broadcast(logical_shape).reshape(sizes).contiguous()
-        self.type_ = "slicev2"
+        self.value_shape, value = _slice_value(x, value, logical_shape, sizes, bool_payload)
+        if 0 in sizes:
+            self._empty_index = True
+            return x.squeeze(-1).clone() if expand_dim else x.clone()
         attr_code = attribute_program(
             "StridedSliceAssignV2",
             {
@@ -608,14 +647,7 @@ class SetItemACL(jt.Function):
         )
         # A partial writer must depend on the entire initialized base. A
         # write-only clone output loses this dependency and may be zero-strided.
-        # CANN's StridedSliceAssignV2 takes int8 but refuses bool, so a boolean
-        # assignment goes through int8 and comes back. The value is normalized
-        # to bool first: narrowing 256 straight to int8 would store a 0.
-        bool_payload = _jittor_dtype_name(x.dtype) == "bool"
-        base = x
-        if bool_payload:
-            base = x.cast("int8")
-            value = value.cast("bool").cast("int8")
+        base = x.cast("int8") if bool_payload else x
         inputs = [value, base.contiguous()]
         outputs = [jt.empty(base.shape, base.dtype)]
         result = setitem_forward(
@@ -674,7 +706,7 @@ class SetItemACL(jt.Function):
             # axes; [rows] -> [rows, 1] must not expand into [rows, rows].
             logical_shape = tuple(size for dim, size in enumerate(value_shape)
                                   if not isinstance(slices[dim], int))
-            value = value.broadcast(logical_shape).reshape(value_shape).contiguous()
+            value = _broadcast_slice_value(value, logical_shape, value_shape)
         self.type_ = "index"
         self.indices = indices
         if not indices:

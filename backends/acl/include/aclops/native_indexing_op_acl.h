@@ -16,6 +16,16 @@ void exec_native_acl_setitem(Op* op);
 
 namespace acl_indexing {
 
+// Graph optimizations may append ordering dependencies to an operation.
+// Only the leading data operands have tensor semantics and stable slot numbers.
+template<class Inputs>
+inline bool has_operands(const Inputs& inputs, size_t count) {
+    if (inputs.size() < count) return false;
+    for (size_t i = 0; i < inputs.size(); ++i)
+        if (inputs[i].is_control() != (i >= count)) return false;
+    return true;
+}
+
 // Byte-copy plans for typed native basic indexing. Tensor/expression indices,
 // negative steps and reductions remain explicit unsupported variants. Scalar
 // broadcasts retain correctness through repeated device copies, not a tuned kernel.

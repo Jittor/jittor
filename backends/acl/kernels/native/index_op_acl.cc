@@ -37,26 +37,20 @@ namespace jittor
 
     void RangeOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
-        aclScalar *start = nullptr;
-        aclScalar *end = nullptr;
-        aclScalar *step = nullptr;
-
-        auto attr = dynamic_cast<RangeAttr *>(op_attr.get());
-        int64_t startValue = attr->start;
-        int64_t endValue = attr->end;
-        int64_t stepValue = attr->step;
-        start = aclCreateScalar(&startValue, aclDataType::ACL_INT64);
-        end = aclCreateScalar(&endValue, aclDataType::ACL_INT64);
-        step = aclCreateScalar(&stepValue, aclDataType::ACL_INT64);
-
-        ret = aclnnRangeGetWorkspaceSize(start, end, step, outputTensors[0], &workspaceSize, &executor);
-
+        auto *attr = dynamic_cast<RangeAttr *>(op_attr.get());
+        INTERNAL_ASSERT(attr) << "Range requires start, end and step";
+        using Scalar = std::unique_ptr<aclScalar, decltype(&aclDestroyScalar)>;
+        auto scalar = [](int64_t &value) {
+            Scalar result(aclCreateScalar(&value, ACL_INT64), &aclDestroyScalar);
+            INTERNAL_ASSERT(result.get()) << "Unable to allocate Range scalar";
+            return result;
+        };
+        auto start = scalar(attr->start);
+        auto end = scalar(attr->end);
+        auto step = scalar(attr->step);
+        ret = aclnnRangeGetWorkspaceSize(start.get(), end.get(), step.get(),
+                                         outputTensors[0], &workspaceSize, &executor);
         launch(ret, aclnnRange, true);
-
-        aclDestroyScalar(start);
-        aclDestroyScalar(end);
-        aclDestroyScalar(step);
-        return;
     }
 
 }

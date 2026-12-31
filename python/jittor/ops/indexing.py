@@ -1,5 +1,6 @@
 """Public Var indexing behavior and its installation boundary."""
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.shapes import broadcast_shape
 
 import numpy as np
 from jittor_core import Var
@@ -180,18 +181,29 @@ def _acl_assignment_value(x, value, reduce=None):
     return value
 
 
-def _dispatch_slices(slices):
+def _dispatch_slices(x, slices):
     jt = _jt if _jt is not None else _jittor()
-    if isinstance(slices, range):
-        return jt.array(list(slices))
+
+    def prepare(item):
+        if isinstance(item, jt.Var) and _jittor_dtype_name(item.dtype) == "uint8":
+            return item != 0
+        if isinstance(item, range):
+            # Let ACL normalize the host coordinates before creating a Var.
+            # With auto_convert_64_to_32, array(list(...)) can wrap them.
+            return item if _assignment_backend(x) == "acl" else jt.array(list(item))
+        if isinstance(item, np.bool_) or (
+                isinstance(item, np.ndarray) and item.ndim == 0 and item.dtype.kind == "b"):
+            if _assignment_backend(x) == "acl":
+                from .._core.var import device_scope_like
+                with device_scope_like(x, prefer_reference=True):
+                    return jt.array(np.asarray(item), dtype="bool")
+        if isinstance(item, np.unsignedinteger) and int(item) >= (1 << 63):
+            raise IndexError("Index out of range for int64")
+        return item
+
     if isinstance(slices, tuple):
-        return tuple(
-            (item != 0) if isinstance(item, jt.Var) and _jittor_dtype_name(item.dtype) == "uint8"
-            else jt.array(list(item)) if isinstance(item, range)
-            else item
-            for item in slices
-        )
-    return slices
+        return tuple(prepare(item) for item in slices)
+    return prepare(slices)
 
 
 def _maybe_constant_index_gather(x, slices):
@@ -339,7 +351,7 @@ def _getitem_result(x, slices):
         return _native_var_getitem(x.unsqueeze(0), indices)
     if isinstance(slices, jt.Var) and _jittor_dtype_name(slices.dtype) == "uint8":
         slices = slices != 0
-    slices = _dispatch_slices(slices)
+    slices = _dispatch_slices(x, slices)
     if not _is_cascade_index(slices) and not _has_0d_bool_mask(slices):
         result = try_dispatch("tensor.getitem", x, slices, None)
         if result is not None:
@@ -429,9 +441,33 @@ def _bool_mask_fill(x, slices, value):
         fill = jt.array(value, dtype=x.dtype).broadcast(list(x.shape))
         return x.assign(jt.ternary(mask, fill, x))
     if isinstance(value, Var):
+        # A full mask selects a vector. Defer higher-rank values to the
+        # backend's shape check before flattening can erase the mismatch.
+        # Prefix masks can select rows, including legal matrix assignments.
+        if len(items) == 1 and value.ndim > 1:
+            return None
+        # A mask contributes one coordinate axis. Integers remove an axis,
+        # while explicit and implicit full slices retain their extents.
+        logical = []
+        axis = 0
+        for kind, item, width in items:
+            if kind == "mask":
+                logical.append(int(item.int32().sum().item()) if item.numel() else 0)
+            elif kind == "full":
+                logical.append(int(x.shape[axis]))
+            axis += width
+        target, source = tuple(logical), tuple(value.shape)
+        if source != target:
+            # Leave legal broadcasting, including redundant leading ones
+            # in mixed assignments, to the normal differentiable writer.
+            trimmed = source
+            while len(trimmed) > len(target) and trimmed[0] == 1:
+                trimmed = trimmed[1:]
+            if broadcast_shape(trimmed, target) != target:
+                raise ValueError(f"cannot broadcast value of shape {source} to {target}")
+            return None
         elements = int(value.numel())
-        true_count = int(mask.sum().item())
-        if elements != true_count or elements == 0:
+        if elements == 0:
             return None
         picked = mask.reshape(-1).int32().cumsum(0) - 1
         picked = picked.maximum(0).minimum(elements - 1)
@@ -478,7 +514,7 @@ def setitem(x, slices, value):
 
     if isinstance(slices, jt.Var) and _jittor_dtype_name(slices.dtype) == "uint8":
         slices = slices != 0
-    slices = _dispatch_slices(slices)
+    slices = _dispatch_slices(x, slices)
     if not _has_0d_bool_mask(slices):
         result = try_dispatch("tensor.setitem", x, slices, value, None)
         if result is not None:
