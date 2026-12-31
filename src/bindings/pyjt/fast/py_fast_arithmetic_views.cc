@@ -1978,6 +1978,77 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                     if (Code % 2) std::swap(a, b);
                     const bool no_outer_placement = !frontend_placement_request().explicit_backend;
 #if defined(IS_CUDA) && !defined(IS_COREX)
+                    // Fuse `FastSiluOp(gate) * up` (or `up * FastSiluOp(gate)`) into a
+                    // single `cuda_fast_silu_mul` launch (eager when both operands are
+                    // ready, or deferred 2-input `FastSiluOp(gate, up)` otherwise) across
+                    // FP32/FP16/BF16 and all tensor sizes (no kMaxEagerElementwiseNumel cap).
+                    if ((Code == B_MUL || Code == B_RMUL)
+                            && accelerator_backend_id() == BackendId::Cuda
+                            && (dtype == ns_float32 || dtype == ns_float16 || dtype == ns_bfloat16)
+                            && a->num > 0 && a->shape == b->shape
+                            && (!a->is_finished() || !b->is_finished())
+                            && !arithmetic_offer(self, rotate_half_key)
+                            && !arithmetic_offer(other, rotate_half_key)
+                            && has_op("fast_silu")) {
+                        static const auto fast_silu_id = get_op_id("fast_silu");
+                        auto match_silu_mul = [&](Var* cand_s, Var* cand_u, Var*& gate_out, Var*& up_out) -> bool {
+                            if (cand_s->is_finished() || cand_s->flag(VarFlags::_execution_failed))
+                                return false;
+                            Op* sop = cand_s->input();
+                            if (!sop || !sop->is_op(fast_silu_id) || sop->_inputs.size() != 1
+                                    || op_has_control_deps(sop))
+                                return false;
+                            Var* gv = sop->input(0);
+                            if (!gv || gv->is_meta || cand_u->is_meta
+                                    || gv->dtype() != dtype || gv->shape != cand_u->shape
+                                    || !same_accelerator_placement(gv, cand_u))
+                                return false;
+                            gate_out = gv;
+                            up_out = cand_u;
+                            return true;
+                        };
+                        Var* gate_v = nullptr;
+                        Var* up_v = nullptr;
+                        if (match_silu_mul(a, b, gate_v, up_v) || match_silu_mul(b, a, gate_v, up_v)) {
+                            if (gate_v->is_finished() && up_v->is_finished()) {
+                                Var* sg_in[] = {gate_v, up_v};
+                                if (auto out = try_eager_cuda_code(a->shape, dtype, sg_in, 2,
+                                        {run_eager_silu_mul, 0, 0}, "cuda_eager_silu_mul")) {
+                                    if (no_outer_placement)
+                                        return make_py_var_typed(Py_TYPE(self), move(out), false);
+                                    PyObject* operands[] = {self, other};
+                                    PyTensorFrontendScope scope(nullptr, operands, 2, false);
+                                    return to_py_object<VarHolder*>(new VarHolder(move(out)));
+                                }
+                            }
+                            const auto ambient = frontend_placement_request();
+                            const int cur_dev = current_device();
+                            if (runtime_flag_no_grad()
+                                    && gate_v->placement.explicit_backend
+                                    && gate_v->placement.device.backend == BackendId::Cuda
+                                    && gate_v->placement.device.index == cur_dev
+                                    && (gate_v->device_id < 0 || gate_v->device_id == cur_dev)
+                                    && (up_v->device_id < 0 || up_v->device_id == cur_dev)
+                                    && (!ambient.explicit_backend || ambient == gate_v->placement)
+                                    && !gate_v->flag(VarFlags::_execution_failed)
+                                    && !up_v->flag(VarFlags::_execution_failed)) {
+                                static auto silu_mul_rounded_ctor = op_constructor<VarPtr, Var*, Var*, int>("fast_silu");
+                                if (no_outer_placement) {
+                                    TensorPlacementScope placement_scope(gate_v->placement);
+                                    FrontendPrecisionGuard precision_scope(Py_TYPE(self));
+                                    if (VarPtr fused = silu_mul_rounded_ctor(gate_v, up_v, 4)) {
+                                        return make_py_var_typed(Py_TYPE(self), move(fused), true);
+                                    }
+                                } else {
+                                    PyObject* operands[] = {self, other};
+                                    PyTensorFrontendScope scope(nullptr, operands, 2, false);
+                                    if (VarPtr fused = silu_mul_rounded_ctor(gate_v, up_v, 4)) {
+                                        return to_py_object<VarHolder*>(new VarHolder(move(fused)));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     const bool same_or_scalar1 = (a->shape == b->shape)
                         || (a->num == 1 && b->num == 1);
                     if ((dtype == ns_float32 || dtype == ns_float16 || dtype == ns_bfloat16)
@@ -1987,33 +2058,6 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                             : Code < B_MUL ? FastBinaryOp::Sub : FastBinaryOp::Mul;
                         const NanoVector& out_shape = (a->shape.size() >= b->shape.size())
                             ? a->shape : b->shape;
-#if !defined(_WIN32)
-                        if (dtype == ns_float32 && (Code == B_MUL || Code == B_RMUL)
-                                && a->shape == b->shape
-                                && (a->is_finished() != b->is_finished())
-                                && fast_mean_nvrtc_available()) {
-                            Var* pending_s = a->is_finished() ? b : a;
-                            Var* ready_u = a->is_finished() ? a : b;
-                            Op* sop = pending_s->input();
-                            static const auto fast_silu_id = get_op_id("fast_silu");
-                            if (sop && sop->is_op(fast_silu_id) && sop->_inputs.size() == 1) {
-                                Var* gate_v = sop->input(0);
-                                if (gate_v && gate_v->is_finished() && gate_v->dtype() == ns_float32
-                                        && gate_v->shape == ready_u->shape
-                                        && same_accelerator_placement(gate_v, ready_u)) {
-                                    Var* sg_in[] = {gate_v, ready_u};
-                                    if (auto out = try_eager_cuda_code(out_shape, dtype, sg_in, 2,
-                                            {run_eager_swiglu_f32, 0, 0}, "cuda_eager_swiglu")) {
-                                        if (no_outer_placement)
-                                            return make_py_var_typed(Py_TYPE(self), move(out), false);
-                                        PyObject* operands[] = {self, other};
-                                        PyTensorFrontendScope scope(nullptr, operands, 2, false);
-                                        return to_py_object<VarHolder*>(new VarHolder(move(out)));
-                                    }
-                                }
-                            }
-                        }
-#endif
                         // If both are 1-element scalars and one side is a pending
                         // host constant (e.g. `torch.zeros((1,))`), materialize the
                         // 4-byte constant eagerly on GPU so accumulator chains run

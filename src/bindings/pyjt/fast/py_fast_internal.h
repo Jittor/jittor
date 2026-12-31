@@ -444,6 +444,7 @@ VarPtr try_eager_cuda_code(const NanoVector& shape, NanoString dtype, Var* const
                            size_t count, NativeCudaCode kernel, const char* name);
 void run_cat_pair(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
 void run_eager_binary(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
+void run_eager_silu_mul(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
 void run_eager_gelu(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
 void run_eager_layer_norm(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
 void run_eager_row_product(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
@@ -453,7 +454,6 @@ void run_eager_gemv_16f_bias(Var* const* inputs, Var* out, const NativeCudaCode&
 #if !defined(_WIN32)
 Var* unwrap_ready_cuda_view(Var* v);
 void run_eager_sgemm_nt(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
-void run_eager_swiglu_f32(Var* const* inputs, Var* out, const NativeCudaCode&);
 void run_eager_gather_rows_2d_f32(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
 void run_eager_gather_pairs_2d_f32(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
 bool fast_mean_nvrtc_available();

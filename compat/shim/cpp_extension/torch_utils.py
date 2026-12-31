@@ -8,6 +8,7 @@ This module is shared by both entry points:
 Keeping the facade here avoids two subtly different BuildExtension/load
 implementations for PyTorch-style CUDA extensions such as 3DGS' rasterizer.
 """
+from __future__ import annotations
 import importlib.util
 import os
 import subprocess
