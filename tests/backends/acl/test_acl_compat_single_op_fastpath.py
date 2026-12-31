@@ -1400,10 +1400,12 @@ def test_acl_pr3_review_regressions():
                 ref_mod = q_np * c_np + (ref_rh + 1.0) * s_np
                 np.testing.assert_allclose(y_mod.numpy(), ref_mod, atol=1e-4, rtol=1e-4)
 
-        # P1-3: ND x 2D torch.matmul(x3, w2) and x3 @ w2 MUST honor override_kernel("matmul", "acl", ...)
+        # P1-3: ND x 2D torch.matmul(x3, w2) and x3 @ w2 MUST honor override_kernel("matmul", "acl", ...) (310P-portable)
+        cube_dt = torch.float32 if _acl_soc.supports_fp32_cube() else torch.float16
+        cube_tol = 1e-4 if cube_dt == torch.float32 else 2e-2
         with torch.no_grad():
-            x3 = torch.randn((2, 8, 32), device="cuda", dtype=torch.float32)
-            w2 = torch.randn((32, 48), device="cuda", dtype=torch.float32)
+            x3 = torch.randn((2, 8, 32), device="cuda", dtype=cube_dt)
+            w2 = torch.randn((32, 48), device="cuda", dtype=cube_dt)
             jt.sync_all(True)
             mm_hits = [0]
             def _ov_mm(a, b, ta=False, tb=False):
@@ -1414,8 +1416,8 @@ def test_acl_pr3_review_regressions():
                 r1 = torch.matmul(x3, w2)
                 r2 = x3 @ w2
                 assert mm_hits[0] >= 2
-                np.testing.assert_allclose(r1.numpy(), np.full((2, 8, 48), 5.25, dtype=np.float32), atol=1e-5)
-                np.testing.assert_allclose(r2.numpy(), np.full((2, 8, 48), 5.25, dtype=np.float32), atol=1e-5)
+                np.testing.assert_allclose(r1.float().numpy(), np.full((2, 8, 48), 5.25, dtype=np.float32), atol=cube_tol)
+                np.testing.assert_allclose(r2.float().numpy(), np.full((2, 8, 48), 5.25, dtype=np.float32), atol=cube_tol)
 
         # P1-4: nn.ConvTranspose2d module call honors __torch_function__ hook
         with torch.no_grad():
@@ -1453,7 +1455,7 @@ def test_acl_pr3_review_regressions():
                 dc_hits[0] += 1
                 return orig_dc(*args, **kwargs)
             _wrapped_dc._backend_of = orig_dc._backend_of
-            b_lin = torch.randn((48,), device="cuda", dtype=torch.float16)
+            b_lin = torch.randn((48,), device="cuda", dtype=cube_dt)
             w2t = w2.t().contiguous()
             jt.sync_all(True)
             try:
@@ -1513,19 +1515,54 @@ def test_acl_pr3_review_regressions():
                 ref_rh = np.concatenate((-ref_q[..., h:], ref_q[..., :h]), axis=-1) + 2.0
                 np.testing.assert_allclose(y_tern.float().numpy(), ref_q * ref_c + ref_rh * ref_s, atol=3e-2, rtol=3e-2)
 
-        # R2 P1-2: Python RoPE fallback rejects binary.add sin_term and wrong-stride same-ptr sin alias
+        # R3 P1-1: decorated @functools.wraps(acl_tensor.concat) & wildcard ("tensor.concat", "*") overrides
+        with torch.no_grad():
+            import functools as _ft
+            from jittor.backends.acl.kernels import tensor as _acl_tensor
+            @_ft.wraps(_acl_tensor.concat)
+            def _wrapped_ternary_concat(xs, dim=0):
+                base = jt.core.ops.mapped_concat(list(xs), dim)
+                cond = jt.ones(base.shape, dtype="bool")
+                return jt.ternary(cond, base + 3.0, base)
+            with override_kernel("tensor.concat", "acl", _wrapped_ternary_concat):
+                rh_w = rotate_half(q)
+                assert not hasattr(rh_w, "_jt_rotate_half_src")
+                y_w = (q * c) + (rh_w * s)
+                assert not y_w.is_finished
+                ref_q, ref_c, ref_s = q.float().numpy(), c.float().numpy(), s.float().numpy()
+                h = ref_q.shape[-1] // 2
+                ref_rh_w = np.concatenate((-ref_q[..., h:], ref_q[..., :h]), axis=-1) + 3.0
+                np.testing.assert_allclose(y_w.float().numpy(), ref_q * ref_c + ref_rh_w * ref_s, atol=3e-2, rtol=3e-2)
+            with override_kernel("tensor.concat", "*", _wrapped_ternary_concat):
+                rh_wc = rotate_half(q)
+                assert not hasattr(rh_wc, "_jt_rotate_half_src")
+                y_wc = (q * c) + (rh_wc * s)
+                assert not y_wc.is_finished
+
+        # R2/R3 P1-2 & P2-1: reject binary.add, wrong-stride same-ptr sin alias (pending rh_ok), and stale rot_in version (index 7)
         with torch.no_grad():
             from jittor.compat.torch.installers.tensor import method_api as _ma
-            rh_ok = rotate_half(q)
-            bad_add = rh_ok + s
-            assert _ma._try_fused_neox_rope_add(q * c, q, s, sin_term=bad_add) is None
             s_full = torch.randn(tuple(q.shape), device="cuda", dtype=q.dtype)
             jt.sync_all(True)
-            # Same data_ptr and shape, transposed inner strides (different non-broadcast strides)
+            rh_ok = rotate_half(q)
+            assert not rh_ok.is_finished
+            bad_add = rh_ok + s
+            assert _ma._try_fused_neox_rope_add(q * c, q, s, sin_term=bad_add) is None
             b0, b1, seq_l, hd = tuple(q.shape)
             s_wrong_stride = s_full.as_strided((b0, b1, seq_l, hd), (b1 * seq_l * hd, seq_l * hd, 1, seq_l))
             bad_mul = rh_ok * s_wrong_stride
+            assert not bad_mul.is_finished
             assert _ma._try_fused_neox_rope_add(q * c, q, s_full, sin_term=bad_mul) is None
+            # Rotation-version invalidation (stamp index 7 mismatch while sin_term stays pending):
+            rh_v = rotate_half(q)
+            qrs_v = rh_v * s
+            qc_v = q * c
+            assert hasattr(qrs_v, "_jt_rope_sin_stamp") and len(qrs_v._jt_rope_sin_stamp) == 8
+            st = qrs_v._jt_rope_sin_stamp
+            qrs_v._jt_rope_sin_stamp = st[:7] + (st[7] + 1,)
+            assert _ma._try_fused_neox_rope_add(qc_v, q, s, sin_term=qrs_v) is None
+            y_stale_rot = qc_v + qrs_v
+            assert not y_stale_rot.is_finished
 
         # R2 P1-3: equal-rank batched torch.matmul / @ / torch.bmm honor override_kernel("batched_matmul", "acl", ...)
         with torch.no_grad():

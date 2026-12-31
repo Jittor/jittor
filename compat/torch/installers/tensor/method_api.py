@@ -4525,8 +4525,10 @@ def _try_fused_neox_rope_add(cos_term, src, sin_tensor, sin_term=None):
                     or v.dtype != sin_tensor.dtype
                     or v.data_ptr() == 0 or v.data_ptr() != sin_tensor.data_ptr()):
                 return False
-            if hasattr(v, "_storage_token") and hasattr(sin_tensor, "_storage_token"):
-                if v._storage_token() != sin_tensor._storage_token():
+            if hasattr(v, "_saved_storage_version") and hasattr(sin_tensor, "_saved_storage_version"):
+                v_sv = v._saved_storage_version()
+                s_sv = sin_tensor._saved_storage_version()
+                if len(v_sv) < 2 or len(s_sv) < 2 or int(v_sv[1]) != int(s_sv[1]):
                     return False
             vs, ss = tuple(v.shape), tuple(sin_tensor.shape)
             if len(ss) > len(vs):

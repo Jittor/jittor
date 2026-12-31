@@ -258,6 +258,9 @@ def concat(x, dim=0):
     return ConcatACL()(x, dim)
 
 
+_ORIG_CONCAT = concat
+
+
 def constant_pad_acl(x, amounts, value):
     if not all((isinstance(width, (int, np.integer)) for width in amounts)) or any(
         (int(width) < 0 for width in amounts)

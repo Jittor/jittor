@@ -1111,7 +1111,9 @@ static PyObject* try_acl_eager_rope_add_pair(PyObject* product_obj, PyObject* si
                 || !check_u64(PyTuple_GET_ITEM(raw_stamp, 3), src_h->autograd_version())
                 || !check_u64(PyTuple_GET_ITEM(raw_stamp, 4), reinterpret_cast<uintptr_t>(sin_v))
                 || !check_u64(PyTuple_GET_ITEM(raw_stamp, 5), sin_h->autograd_version())
-                || !check_u64(PyTuple_GET_ITEM(raw_stamp, 6), reinterpret_cast<uintptr_t>(rot_in)))
+                || !check_u64(PyTuple_GET_ITEM(raw_stamp, 6), reinterpret_cast<uintptr_t>(rot_in))
+                || !check_u64(PyTuple_GET_ITEM(raw_stamp, 7),
+                              rot_in->autograd_alias ? *rot_in->autograd_alias->version : 0))
             return none();
     }
     if (!acl_eager_var_placement_ok(src_v)

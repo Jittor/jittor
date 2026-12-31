@@ -1698,6 +1698,7 @@ def _cat_grad_result(value, tensors):
 
 
 def _canonical_concat_unoverridden(tensors):
+    import sys as _sys
     from jittor._runtime import dispatch as _d
     if (_d.dispatch_context is not _d._NATIVE_DISPATCH_CONTEXT
             or _d.select_kernel is not _d._NATIVE_SELECT_OWNER
@@ -1706,29 +1707,59 @@ def _canonical_concat_unoverridden(tensors):
             or (_d._NATIVE_SELECT is not None and _d._NATIVE_SELECT is not _d._NATIVE_SELECT_FN)):
         return False
     backend = _d.dispatch_context(tensors).backend
-    cands = _d._kernels.get(("tensor.concat", backend), ())
-    if backend in ("cuda", "cpu"):
+    cands = _d._candidates("tensor.concat", backend)
+    cum_cands = _d._candidates("tensor.cat_exclusive_cumprod", backend)
+    if cum_cands and (backend == "acl" or any(getattr(t, "ndim", 0) >= 4 and int(t.shape[3]) == 1 for t in tensors)):
+        return False
+    if backend == "cpu":
         return not cands
+    if backend == "cuda":
+        if cands:
+            return False
+        scands = _d._candidates("tensor.concat.strided_inference", "cuda")
+        if not scands:
+            return True
+        if len(scands) != 1:
+            return False
+        sc = scands[0]
+        sfn = sc.implementation
+        smod = _sys.modules.get("jittor.backends.cuda.kernels.misc.concat_cuda")
+        orig_strided = getattr(smod, "concat_strided_inference", None) if smod is not None else None
+        orig_strided_impl = getattr(orig_strided, "__wrapped__", orig_strided)
+        return (
+            orig_strided_impl is not None
+            and sfn is orig_strided_impl
+            and not hasattr(sfn, "__wrapped__")
+        )
     if backend == "acl":
         if len(cands) != 1:
             return False
         c = cands[0]
         fn = c.implementation
+        acl_mod = _sys.modules.get("jittor.backends.acl.kernels.tensor")
+        orig_concat = getattr(acl_mod, "_ORIG_CONCAT", None) if acl_mod is not None else None
         return (
-            getattr(fn, "__module__", None) == "jittor.backends.acl.kernels.tensor"
-            and getattr(fn, "__name__", None) == "concat"
+            orig_concat is not None
+            and fn is orig_concat
+            and not hasattr(fn, "__wrapped__")
             and c.supports is None
             and c.dtypes is None
             and c.runtime_modes is None
-            and not _d._kernels.get(("tensor.cat_exclusive_cumprod", "acl"), ())
         )
     if backend == "rocm":
         if not cands:
             return True
         if len(cands) != 1:
             return False
-        fn = cands[0].implementation
-        return getattr(fn, "__module__", "").startswith("jittor.backends.rocm.")
+        c = cands[0]
+        fn = c.implementation
+        rocm_mod = _sys.modules.get("jittor.backends.rocm.kernels")
+        orig_rocm = getattr(rocm_mod, "_concat", None) if rocm_mod is not None else None
+        return (
+            orig_rocm is not None
+            and fn is orig_rocm
+            and not hasattr(fn, "__wrapped__")
+        )
     return False
 
 
