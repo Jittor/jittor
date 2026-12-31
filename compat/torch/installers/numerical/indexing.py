@@ -156,7 +156,7 @@ def equal(a, b):
     """Return a Python bool for Torch's same-shape, elementwise equality."""
     from . import (
         EXPECTED,
-        _NestedTensor,
+        _NestedTensorBase,
         jt,
         swallowed,
     )
@@ -173,8 +173,8 @@ def equal(a, b):
             f"Could not run 'aten::equal' with arguments from the '{backend}' backend."
         )
     try:
-        if isinstance(a, _NestedTensor) or isinstance(b, _NestedTensor):
-            return bool(a.equal(b)) if isinstance(a, _NestedTensor) else False
+        if isinstance(a, _NestedTensorBase) or isinstance(b, _NestedTensorBase):
+            return bool(a.equal(b)) if isinstance(a, _NestedTensorBase) else False
         if not isinstance(a, jt.Var) or not isinstance(b, jt.Var):
             return bool(a == b)
         if tuple(a.shape) != tuple(b.shape):

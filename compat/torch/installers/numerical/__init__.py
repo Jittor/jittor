@@ -19,7 +19,7 @@ from ...functional import _diff, _isin, _repeat_interleave, _trapz
 
 from ...amp import autocast as _autocast
 
-from ...nested import _NestedTensor
+from ...nested import _NestedTensor, _NestedTensorBase
 
 from ...types import _dtype_to_str
 

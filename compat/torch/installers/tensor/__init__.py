@@ -23,7 +23,7 @@ from ...context import get_install_context
 
 from ...grad import _GradDecoratorCtx
 
-from ...nested import _NestedTensor, _rebuild_var_from_numpy, _TorchSize, _torch_prune_leaf_registry, _torch_register_leaf
+from ...nested import _NestedTensor, _NestedTensorBase, _StridedNestedTensor, _bind_nested_layouts, _rebuild_var_from_numpy, _TorchSize, _torch_prune_leaf_registry, _torch_register_leaf
 
 from ...tensor_state import get_tensor_state
 from ...tensor_layout import CHANNELS_LAST_3D
@@ -1415,32 +1415,65 @@ _SPARSE_LAYOUTS = {
     "sparse_bsc": _SPARSE_BSC_LAYOUT,
 }
 _JAGGED_LAYOUT = layout("jagged")
+_bind_nested_layouts(_STRIDED_LAYOUT, _JAGGED_LAYOUT, layout)
 
 
 class memory_format:
     pass
 
 
-def _nested_from_tensors(tensors, *, dtype, device, layout, ragged_idx=1):
-    # The packed representation currently supports only jagged layout.
+def _resolve_nested_layout(req_layout):
+    if req_layout is None:
+        return _STRIDED_LAYOUT
+    if isinstance(req_layout, layout) and req_layout == _STRIDED_LAYOUT:
+        return _STRIDED_LAYOUT
+    if isinstance(req_layout, layout) and req_layout == _JAGGED_LAYOUT:
+        return _JAGGED_LAYOUT
+    raise RuntimeError(f"Specified layout is unsupported for nested tensors: {req_layout}")
+
+
+def _nested_from_tensors(tensors, *, dtype, device, req_layout, ragged_idx=1):
+    eff_layout = _resolve_nested_layout(req_layout)
+    if eff_layout == _STRIDED_LAYOUT:
+        return _StridedNestedTensor.from_tensors(tensors, dtype=dtype, device=device)
     return _NestedTensor.from_tensors(
         tensors, ragged_idx=ragged_idx, dtype=dtype, device=device)
 
 
 def as_nested_tensor(ts, dtype=None, device=None, layout=None):
-    return _nested_from_tensors(ts, dtype=dtype, device=device, layout=layout)
+    if isinstance(ts, _NestedTensorBase):
+        if layout == _JAGGED_LAYOUT and ts.layout == _JAGGED_LAYOUT:
+            if dtype is not None or device is not None:
+                return ts.to(dtype=dtype, device=device)
+            return ts
+        raise RuntimeError(
+            "as_nested_tensor(): Converting between nested tensor layouts is not supported"
+        )
+    return _nested_from_tensors(ts, dtype=dtype, device=device, req_layout=layout)
 
 
-def nested_tensor(tensor_list, *, dtype=None, layout=None, device=None, **kwargs):
+def nested_tensor(tensor_list, *, dtype=None, layout=None, device=None, pin_memory=False):
+    del pin_memory
     return _nested_from_tensors(
-        tensor_list, dtype=dtype, device=device, layout=layout,
-        ragged_idx=kwargs.get("ragged_idx", 1))
+        tensor_list, dtype=dtype, device=device, req_layout=layout)
 
 
-def _nested_from_jagged(values, offsets, *a, **k):
+def nested_tensor_from_jagged(
+    values,
+    offsets=None,
+    lengths=None,
+    jagged_dim=None,
+    min_seqlen=None,
+    max_seqlen=None,
+):
     return _NestedTensor.from_jagged(
-        values, offsets, ragged_idx=k.pop("ragged_idx", None),
-        lengths=k.pop("lengths", None))
+        values,
+        offsets=offsets,
+        lengths=lengths,
+        jagged_dim=jagged_dim,
+        min_seqlen=min_seqlen,
+        max_seqlen=max_seqlen,
+    )
 
 
 def _check_to_pybool(cond):
@@ -1603,19 +1636,25 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
     except TypeError:
         _seq = None
     if _seq is not None:
-        if any(isinstance(_t, _NestedTensor) for _t in _seq):
-            assert all(isinstance(_t, _NestedTensor) for _t in _seq), "cannot cat nested and dense tensors together"
+        if any(isinstance(_t, _NestedTensorBase) for _t in _seq):
+            assert all(isinstance(_t, _NestedTensorBase) for _t in _seq), "cannot cat nested and dense tensors together"
+            is_strided_cat = isinstance(_seq[0], _StridedNestedTensor)
             if dim == 0:
                 parts = []
                 for _t in _seq:
                     parts.extend(list(_t.unbind(0)))
+                if is_strided_cat:
+                    return _StridedNestedTensor.from_tensors(parts)
                 return _NestedTensor.from_tensors(
                     parts,
                     ragged_idx=getattr(_seq[0], "_ragged_idx", _seq[0].dim() - 1),
                 )
             assert all(len(_t) == len(_seq[0]) for _t in _seq), "nested cat with dim!=0 requires same batch size"
+            joined = [_jt_concat([_t.unbind(0)[i] for _t in _seq], dim=dim - 1) for i in range(len(_seq[0]))]
+            if is_strided_cat:
+                return _StridedNestedTensor.from_tensors(joined)
             return _NestedTensor.from_tensors(
-                [_jt_concat([_t.unbind(0)[i] for _t in _seq], dim=dim - 1) for i in range(len(_seq[0]))],
+                joined,
                 ragged_idx=getattr(_seq[0], "_ragged_idx", _seq[0].dim() - 1),
             )
         overrides = {}
@@ -2182,7 +2221,7 @@ def install(ctx):
     nested_mod.__path__ = []
     nested_mod.as_nested_tensor = as_nested_tensor
     nested_mod.nested_tensor = nested_tensor
-    nested_mod.nested_tensor_from_jagged = _nested_from_jagged
+    nested_mod.nested_tensor_from_jagged = nested_tensor_from_jagged
     g.nested = nested_mod
     _modules["torch.nested"] = nested_mod
     nested_internal_mod = _types_nested.ModuleType("torch.nested._internal")
