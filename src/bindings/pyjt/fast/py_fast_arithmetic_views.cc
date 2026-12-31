@@ -1946,29 +1946,41 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                     if (_PyType_Lookup(Py_TYPE(self), rotate_half_key)
                             || _PyType_Lookup(Py_TYPE(self), nhwc_key)) plain = false;
                 }
-                if (Code == B_ADD || Code == B_RADD) {
-                    PyObject* left = arithmetic_offer(self, rope_sin_key);
-                    PyObject* right = arithmetic_offer(other, rope_sin_key);
-                    if (plain && a->shape == b->shape && bool(left) != bool(right)) {
-                        PyObject* fused = left ? eager_rope_add(other, self, left, a)
-                                               : eager_rope_add(self, other, right, a);
-                        if (!fused || fused != Py_None) return fused;
-                        Py_DECREF(fused);
-                        // Fall back to Python RoPE handlers (interleaved RoPE,
-                        // registered overrides, or reentrant probe declines) so
-                        // stale pre-probe Var* pointers are never reused below.
-                        plain = false;
+                bool self_has_dict = false;
+                bool other_has_dict = false;
+                if (Code == B_ADD || Code == B_RADD || Code == B_MUL || Code == B_RMUL) {
+                    PyObject** self_dp = _PyObject_GetDictPtr(self);
+                    PyObject** other_dp = _PyObject_GetDictPtr(other);
+                    self_has_dict = self_dp && *self_dp && PyDict_GET_SIZE(*self_dp) > 0;
+                    other_has_dict = other_dp && *other_dp && PyDict_GET_SIZE(*other_dp) > 0;
+                    if (Code == B_ADD || Code == B_RADD) {
+                        if (PREDICT_BRANCH_NOT_TAKEN(self_has_dict || other_has_dict)) {
+                            PyObject* left = self_has_dict ? PyDict_GetItem(*self_dp, rope_sin_key) : nullptr;
+                            PyObject* right = other_has_dict ? PyDict_GetItem(*other_dp, rope_sin_key) : nullptr;
+                            if (plain && a->shape == b->shape && bool(left) != bool(right)) {
+                                PyObject* fused = left ? eager_rope_add(other, self, left, a)
+                                                       : eager_rope_add(self, other, right, a);
+                                if (!fused || fused != Py_None) return fused;
+                                Py_DECREF(fused);
+                                // Fall back to Python RoPE handlers (interleaved RoPE,
+                                // registered overrides, or reentrant probe declines) so
+                                // stale pre-probe Var* pointers are never reused below.
+                                plain = false;
+                            }
+                            if (plain && self_has_dict && has_any_offer(self, add_offers, 2)) plain = false;
+                            if (plain && other_has_dict && has_any_offer(other, add_offers, 2)) plain = false;
+                        }
                     }
-                    plain = plain && !has_any_offer(self, add_offers, 2)
-                        && !has_any_offer(other, add_offers, 2);
-                }
-                if (Code == B_MUL || Code == B_RMUL) {
-                    // The fallback can distribute multiplication over a pending
-                    // addition behind a rank-three FP32 slice.
-                    if (dtype == ns_float32 && ((a->shape.size() == 3 && !a->is_contiguous())
-                            || (b->shape.size() == 3 && !b->is_contiguous()))) plain = false;
-                    plain = plain && !has_any_offer(self, mul_offers, 5)
-                        && !has_any_offer(other, mul_offers, 5);
+                    if (Code == B_MUL || Code == B_RMUL) {
+                        // The fallback can distribute multiplication over a pending
+                        // addition behind a rank-three FP32 slice.
+                        if (dtype == ns_float32 && ((a->shape.size() == 3 && !a->is_contiguous())
+                                || (b->shape.size() == 3 && !b->is_contiguous()))) plain = false;
+                        if (PREDICT_BRANCH_NOT_TAKEN(plain && self_has_dict)
+                                && has_any_offer(self, mul_offers, 5)) plain = false;
+                        if (PREDICT_BRANCH_NOT_TAKEN(plain && other_has_dict)
+                                && has_any_offer(other, mul_offers, 5)) plain = false;
+                    }
                 }
                 if (plain) {
                     const NanoString op = Code < B_SUB ? ns_add
@@ -2126,7 +2138,8 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                             new VarHolder(make_eager_binary(a, b, op))));
                     }
                     if (!result.obj) return nullptr;
-                    if (Code == B_MUL || Code == B_RMUL) {
+                    if ((Code == B_MUL || Code == B_RMUL)
+                            && PREDICT_BRANCH_NOT_TAKEN(self_has_dict || other_has_dict)) {
                         PyObject* first = Code % 2 ? other : self;
                         PyObject* second = Code % 2 ? self : other;
                         PyObject* rot_obj = first;

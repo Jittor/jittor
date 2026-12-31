@@ -88,11 +88,54 @@ inline __host__ __device__ T max(T a, T b) { return a < b ? b : a; }
 // sign-aware pow: CUDA ::pow returns NaN for a negative base even when the
 // exponent is integer-valued (and fast-math makes it worse). Match std::pow.
 inline __device__ float32 _signed_powf(float32 x, float32 y) {
+    if (y == 2.0f) return x * x;
+    if (y == 1.0f) return x;
+    if (y == 0.0f) return 1.0f;
+    if (y == 3.0f) return (x * x) * x;
+    if (y == -1.0f) return 1.0f / x;
     if (x < 0 && ::floorf(y) == y)
         return ::powf(-x, y) * (::fmodf(y, 2.0f) != 0.0f ? -1.0f : 1.0f);
     return ::powf(x, y);
 }
+inline __device__ float32 _signed_powf_i64(float32 x, int64 y) {
+    if (y == 2) return x * x;
+    if (y == 1) return x;
+    if (y == 0) return 1.0f;
+    if (y == 3) return (x * x) * x;
+    if (y == -1) return 1.0f / x;
+    const bool odd = (y & 1) != 0;
+    if (x == 0.0f) {
+        const bool neg = ::signbit(x) && odd;
+        if (y < 0) return neg ? -INFINITY : INFINITY;
+        return neg ? -0.0f : 0.0f;
+    }
+    if (x < 0.0f) {
+        float32 r = ::powf(-x, static_cast<float32>(y));
+        return odd ? -r : r;
+    }
+    return ::powf(x, static_cast<float32>(y));
+}
+inline __device__ float32 _signed_powf_u64(float32 x, uint64 y) {
+    if (y == 2u) return x * x;
+    if (y == 1u) return x;
+    if (y == 0u) return 1.0f;
+    if (y == 3u) return (x * x) * x;
+    const bool odd = (y & 1u) != 0u;
+    if (x == 0.0f)
+        return (::signbit(x) && odd) ? -0.0f : 0.0f;
+    if (x < 0.0f) {
+        float32 r = ::powf(-x, static_cast<float32>(y));
+        return odd ? -r : r;
+    }
+    return ::powf(x, static_cast<float32>(y));
+}
 inline __device__ float16 pow(float16 a, float16 b) { return float16(_signed_powf(float32(a), float32(b))); }
+inline __device__ float32 pow(float16 a, float32 b) { return _signed_powf(float32(a), b); }
+inline __device__ float32 pow(float32 a, float16 b) { return _signed_powf(a, float32(b)); }
+template <typename Ty, typename std::enable_if<std::is_integral<Ty>::value && std::is_signed<Ty>::value, int>::type = 0>
+inline __device__ float16 pow(float16 a, Ty b) { return float16(_signed_powf_i64(float32(a), static_cast<int64>(b))); }
+template <typename Ty, typename std::enable_if<std::is_integral<Ty>::value && std::is_unsigned<Ty>::value, int>::type = 0>
+inline __device__ float16 pow(float16 a, Ty b) { return float16(_signed_powf_u64(float32(a), static_cast<uint64>(b))); }
 
 
 // See the float16 pair above: same dead `CUDA_ARCH` ladder, same NaN bug,
@@ -105,6 +148,12 @@ inline __device__ bfloat16 min(bfloat16 a, bfloat16 b) {
 }
 
 inline __device__ bfloat16 pow(bfloat16 a, bfloat16 b) { return bfloat16(_signed_powf(float32(a), float32(b))); }
+inline __device__ float32 pow(bfloat16 a, float32 b) { return _signed_powf(float32(a), b); }
+inline __device__ float32 pow(float32 a, bfloat16 b) { return _signed_powf(a, float32(b)); }
+template <typename Ty, typename std::enable_if<std::is_integral<Ty>::value && std::is_signed<Ty>::value, int>::type = 0>
+inline __device__ bfloat16 pow(bfloat16 a, Ty b) { return bfloat16(_signed_powf_i64(float32(a), static_cast<int64>(b))); }
+template <typename Ty, typename std::enable_if<std::is_integral<Ty>::value && std::is_unsigned<Ty>::value, int>::type = 0>
+inline __device__ bfloat16 pow(bfloat16 a, Ty b) { return bfloat16(_signed_powf_u64(float32(a), static_cast<uint64>(b))); }
 template<int nbyte, class T>
 __device__ inline
 typename std::enable_if<nbyte<=0,void>::type
