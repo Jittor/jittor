@@ -33,6 +33,12 @@
 #include <aclnnop/aclnn_index_select.h>
 #include <aclnnop/aclnn_index_add.h>
 #include <aclnnop/aclnn_zero.h>
+#if defined(__has_include)
+#if __has_include(<aclnnop/aclnn_scatter_add.h>)
+#include <aclnnop/aclnn_scatter_add.h>
+#define JT_ACL_HAS_SCATTER_ADD 1
+#endif
+#endif
 #include <aclnnop/aclnn_scatter.h>
 #include "gather_scatter_op_acl.h"
 
@@ -151,6 +157,41 @@ namespace jittor
                 return;
             }
         }
+#if defined(JT_ACL_HAS_SCATTER_ADD)
+        if (attr->reduction == 1 && acl_soc_supports_scatter_add())
+        {
+            const auto dt = in_[0]->dtype();
+            const auto idx_dt = in_[1]->dtype();
+            if ((dt == ns_float32 || dt == ns_float16 || dt == ns_int32
+                    || dt == ns_int8 || dt == ns_uint8)
+                    && in_[2]->dtype() == dt && out_[0]->dtype() == dt
+                    && (idx_dt == ns_int64 || idx_dt == ns_int32))
+            {
+                ret = aclnnScatterAddGetWorkspaceSize(
+                    inputTensors[0], attr->axis, inputTensors[1], inputTensors[2],
+                    outputTensors[0], &workspaceSize, &executor);
+                if (ret == ACL_SUCCESS)
+                {
+                    launch(ret, aclnnScatterAdd, true);
+                    return;
+                }
+                // Only fall back to generic aclnnScatter for recognized
+                // unsupported-op / parameter-rejection workspace-query codes;
+                // propagate unexpected runtime or internal errors unchanged.
+                const bool scatter_add_unsupported =
+                    (ret == 161002 /* ACLNN_ERR_PARAM_INVALID */)
+                    || (ret == 561003 /* ACLNN_ERR_INNER_FIND_KERNEL_ERROR */)
+                    || (ret == 561112 /* ACLNN_ERR_INNER_OPP_KERNEL_PKG_NOT_FOUND */);
+                if (!scatter_add_unsupported)
+                {
+                    launch(ret, aclnnScatterAdd, true);
+                    return;
+                }
+                workspaceSize = 0;
+                executor = nullptr;
+            }
+        }
+#endif
         ret = aclnnScatterGetWorkspaceSize(inputTensors[0], attr->axis, inputTensors[1], inputTensors[2], attr->reduction, outputTensors[0], &workspaceSize, &executor);
 
         launch(ret, aclnnScatter, true);

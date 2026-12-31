@@ -230,17 +230,10 @@ PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
             && strcmp(md->d_method->ml_name, "update") == 0;
     };
     auto is_canonical_clip_type = [&](PyTypeObject* tp) -> bool {
-        if (!tp || !is_canonical_plain_torch_type(tp, /*allow_param_and_buffer=*/false))
-            return false;
-        if (tp->tp_getattro != PyObject_GenericGetAttr
-                || !is_canonical_var_update(_PyType_Lookup(tp, update_key))
-                || !is_canonical_disabled_torch_function(tp))
-            return false;
-        for (PyObject* hook_key : {wrapper_key, jtd_key, td_key}) {
-            auto* hook = _PyType_Lookup(tp, hook_key);
-            if (hook && hook != Py_None) return false;
-        }
-        return true;
+        if (!tp) return false;
+        const auto info = tensor_type_dispatch_info(tp);
+        return info.is_canonical_plain_no_protocol(/*allow_param_and_buffer=*/false)
+            && is_canonical_var_update(_PyType_Lookup(tp, update_key));
     };
     auto has_blocking_instance_marker = [&](PyObject* dict) -> bool {
         if (PyDict_GetItem(dict, update_key)) return true;

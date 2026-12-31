@@ -1,58 +1,47 @@
-"""Minimal filesystem ``torch.distributed.checkpoint`` save/load.
-
-The job this serves is the official 3D-parallel example, which ends with
-``dcp.save({"app": AppState(model, optimizer)})``.  Before this module those
-entry points were explicit no-ops: ``save`` returned success without writing a
-byte, so a completed training run silently lost its checkpoint.
-
-What is implemented, and what each rank writes
-----------------------------------------------
-Each rank resolves its own ``Stateful`` objects, flattens the resulting nested
-mapping to dotted keys (the same key space torch's planner uses), and writes
-one file per key under ``<checkpoint_id>/<rank>/``.  Rank 0 writes the global
-``<checkpoint_id>/.metadata`` index.  That is the shape of torch's default
-filesystem checkpoint: a ``.metadata`` file plus one numeric directory per
-rank.  The payload codec is ``torch.save``/``torch.load``; the metadata codec
-is :mod:`pickle`.
-
-DTensor values are stored as their rank-local shard together with the mesh and
-placement metadata, so a load can rebuild them instead of pretending a shard
-is a full tensor.  FSDP-managed parameter views are stored as plain tensors:
-their local bytes are the complete state that rank owns.
-
-Deliberately not implemented
-----------------------------
-Planner objects, caller-supplied storage readers/writers, asynchronous
-staging, and deduplication are refused with ``NotImplementedError`` before any
-file is touched.  Publishing an empty checkpoint is worse than failing, which
-is exactly the behaviour this module replaces.
-"""
+"""PyTorch-compatible ``torch.distributed.checkpoint`` save/load and resharding."""
 
 from collections.abc import Mapping
+import io
+import json
 import os
+from pathlib import Path
 import pickle
 import sys
+import traceback
 
 import jittor as jt
 
+from .checkpoint_metadata import (
+    BytesStorageMetadata,
+    CheckpointException,
+    ChunkStorageMetadata,
+    DefaultLoadPlanner,
+    DefaultSavePlanner,
+    FileSystemReader,
+    FileSystemWriter,
+    Metadata,
+    MetadataIndex,
+    StorageMeta,
+    TensorProperties,
+    TensorStorageMetadata,
+    _StorageInfo,
+    dump_torch_metadata,
+    serialize_bytes_to_torch_zip,
+    serialize_tensor_to_torch_zip,
+)
 from .context import get_install_context
 from .. import fsdp_hooks
 
-_FORMAT = "jittor-dcp"
-_VERSION = 1
 _METADATA_NAME = ".metadata"
 _SUFFIX = ".distcp"
-_SAVE_KWARGS = frozenset(("async_staging", "dedup_save"))
+_DTENSOR_HINT_PREFIX = "__jt_dtensor_v2__:"
+_SAVE_KWARGS = frozenset(("async_staging", "dedup_save", "no_dist", "use_collectives"))
 _LOAD_KWARGS = frozenset(("dedup_load",))
+_PLAN_ERRORS = (ValueError, KeyError, RuntimeError, OSError, AssertionError, pickle.UnpicklingError)
 
 
 class Stateful:
-    """Protocol for objects that checkpoint themselves.
-
-    Mirrors ``torch.distributed.checkpoint.stateful.Stateful``: ``dcp.save``
-    calls ``state_dict()`` on any nested instance and ``load`` hands the
-    reconstructed nested mapping to ``load_state_dict``.
-    """
+    """Protocol for objects that checkpoint themselves."""
 
     def state_dict(self):
         raise NotImplementedError
@@ -70,53 +59,60 @@ def _dist():
 
 
 def _context(no_dist, process_group):
-    """Return ``(world_size, rank)`` for this rank.
-
-    Only the default process group is supported: the on-disk layout is
-    per-global-rank, so an arbitrary subgroup would need its own rank mapping
-    that the default torch planner also does not provide.
-    """
     if process_group is not None:
         raise NotImplementedError(
             "torch.distributed.checkpoint only supports the default process "
-            "group; process_group= would need a subgroup-to-global-rank "
-            "mapping that this implementation does not define")
+            "group; subgroup rank mapping is not implemented"
+        )
     dist = _dist()
     if no_dist or not dist.is_initialized():
         return 1, 0
     return dist.get_world_size(), dist.get_rank()
 
 
-def _reject(kwargs, storage, planner, operation, allowed):
-    if planner is not None:
+def _validate_options(kwargs, storage, planner, operation, allowed,
+                      allowed_storage_cls, allowed_planner_cls):
+    if planner is not None and not isinstance(planner, allowed_planner_cls):
         raise NotImplementedError(
-            "torch.distributed.checkpoint.%s: planner= is not implemented; "
-            "this compat implements the default per-rank filesystem plan" % operation)
-    if storage is not None:
+            "torch.distributed.checkpoint.%s: custom planner= is not implemented; "
+            "use None or %s" % (operation, allowed_planner_cls.__name__)
+        )
+    if storage is not None and not isinstance(storage, allowed_storage_cls):
         raise NotImplementedError(
-            "torch.distributed.checkpoint.%s: caller-supplied storage is not "
-            "implemented; use checkpoint_id= and the built-in filesystem "
-            "layout" % operation)
+            "torch.distributed.checkpoint.%s: caller-supplied storage %s is not "
+            "implemented; use checkpoint_id= or %s"
+            % (operation, type(storage).__name__, allowed_storage_cls.__name__)
+        )
     unknown = set(kwargs) - allowed
     if unknown:
-        raise TypeError("torch.distributed.checkpoint.%s() got unexpected "
-                        "keyword argument(s): %s"
-                        % (operation, ", ".join(sorted(unknown))))
-    unsupported = sorted(name for name, value in kwargs.items()
-                         if value not in (None, False))
+        raise TypeError(
+            "torch.distributed.checkpoint.%s() got unexpected keyword argument(s): %s"
+            % (operation, ", ".join(sorted(unknown)))
+        )
+    unsupported = sorted(
+        name for name in ("async_staging", "dedup_save", "dedup_load")
+        if kwargs.get(name) not in (None, False)
+    )
     if unsupported:
         raise NotImplementedError(
             "torch.distributed.checkpoint.%s: unsupported option(s): %s"
-            % (operation, ", ".join(unsupported)))
+            % (operation, ", ".join(unsupported))
+        )
+
+
+def _resolve_checkpoint_dir(checkpoint_id, storage, operation):
+    if checkpoint_id is None and storage is None:
+        raise RuntimeError(
+            f"torch.distributed.checkpoint.{operation}: Missing checkpoint_id and storage"
+        )
+    if storage is not None:
+        if checkpoint_id is not None:
+            storage.reset(checkpoint_id)
+        return os.fspath(storage.checkpoint_id)
+    return os.fspath(checkpoint_id)
 
 
 def _is_stateful(value):
-    """True for the deployed torch protocol *and* this module's fallback.
-
-    The shim deploys torch's real ``checkpoint/stateful.py`` (a runtime
-    ``Protocol``), so application classes subclass that one, not the class
-    defined here.  Check both rather than changing what users import.
-    """
     if isinstance(value, Stateful):
         return True
     module = sys.modules.get("torch.distributed.checkpoint.stateful")
@@ -124,306 +120,582 @@ def _is_stateful(value):
     return protocol is not None and isinstance(value, protocol)
 
 
-def _placements(value):
-    return getattr(value, "_dtensor_placements", None)
+def _stateful_to_state_dict(state_dict):
+    """Convert top-level Stateful entries; calls ``.items()`` like PyTorch."""
+    converted = {}
+    for key, elem in state_dict.items():
+        converted[key] = elem.state_dict() if _is_stateful(elem) else elem
+    return converted
 
 
-def _encode_placements(placements):
-    encoded = []
-    for placement in placements or ():
-        if getattr(placement, "is_shard", None) and placement.is_shard():
-            encoded.append({"type": "shard", "dim": int(placement.dim)})
-        elif getattr(placement, "is_replicate", None) and placement.is_replicate():
-            encoded.append({"type": "replicate"})
+def _flatten_with_paths(state_dict):
+    """Flatten nested mappings into ``(flat_dict, path_dict)`` rejecting duplicate keys."""
+    flat = {}
+    paths = {}
+
+    def visit(value, prefix, key_path):
+        if _is_stateful(value):
+            value = value.state_dict()
+        if isinstance(value, Mapping):
+            for key, item in value.items():
+                new_fqn = f"{prefix}.{key}" if prefix else str(key)
+                visit(item, new_fqn, key_path + (key,))
         else:
-            raise NotImplementedError(
-                "torch.distributed.checkpoint cannot store DTensor placement %r"
-                % (placement,))
-    return encoded
+            if not prefix:
+                raise ValueError("checkpoint state_dict must be a mapping")
+            if prefix in flat:
+                raise ValueError(f"duplicated flatten key {prefix}")
+            flat[prefix] = value
+            paths[prefix] = key_path
+
+    for top_k, top_v in state_dict.items():
+        visit(top_v, str(top_k), (top_k,))
+    return flat, paths
 
 
 def _dtensor_api():
     provider = fsdp_hooks.provider()
     if provider is None:
         raise RuntimeError(
-            "torch.distributed.checkpoint: this checkpoint stores DTensor "
-            "mesh/placement metadata, which needs jittor.compat.fsdp2; import "
-            "torch with the distributed compatibility surface enabled")
+            "torch.distributed.checkpoint: DTensor operations require jittor.compat.fsdp2"
+        )
     return provider
 
 
-def _decode_placements(encoded):
+def _is_dtensor_leaf(value):
+    if getattr(value, "_jittor_fsdp2_entry", None) is not None:
+        return False
+    return (
+        getattr(type(value), "_is_dtensor_class", False)
+        or getattr(value, "_dtensor_placements", None) is not None
+    )
+
+
+def _dtensor_local_box(dt_val):
     fsdp2 = _dtensor_api()
-    decoded = []
-    for item in encoded:
-        if item["type"] == "shard":
-            decoded.append(fsdp2.Shard(int(item["dim"])))
-        elif item["type"] == "replicate":
-            decoded.append(fsdp2.Replicate())
+    mesh = getattr(dt_val, "device_mesh", None) or getattr(dt_val, "_dtensor_device_mesh", None)
+    pls = tuple(getattr(dt_val, "placements", None) or getattr(dt_val, "_dtensor_placements", ()))
+    global_shape = tuple(int(s) for s in dt_val.size())
+    local = getattr(dt_val, "_local_tensor", None)
+    if local is None:
+        local = dt_val.to_local() if hasattr(dt_val, "to_local") else dt_val
+    local_shape, global_offset = fsdp2.compute_local_shape_and_global_offset(global_shape, mesh, pls)
+    # Use actual local shard dimensions in case of explicit custom shapes
+    actual_local = tuple(int(s) for s in local.shape)
+    return local, global_shape, global_offset, actual_local, mesh, pls
+
+
+def _encode_dtensor_hint(mesh, placements, global_shape):
+    pls = []
+    for p in placements:
+        if getattr(p, "is_shard", None) and p.is_shard():
+            pls.append({"type": "shard", "dim": int(p.dim)})
+        elif getattr(p, "is_replicate", None) and p.is_replicate():
+            pls.append({"type": "replicate"})
         else:
-            raise NotImplementedError(
-                "unknown DTensor placement in checkpoint metadata: %r" % (item,))
-    return tuple(decoded)
-
-
-def _encode_mesh(mesh):
-    if mesh is None:
-        return None
+            raise NotImplementedError(f"Unsupported DTensor placement in checkpoint: {p!r}")
     ranks = getattr(mesh, "mesh", None)
-    if ranks is None:
-        return None
-    flat = [int(rank) for rank in list(ranks)]
-    return {
-        "device_type": getattr(mesh, "device_type", "cuda"),
-        "ranks": flat,
-        "mesh_dim_names": list(getattr(mesh, "mesh_dim_names", None) or ()),
-    }
+    mesh_info = None
+    if ranks is not None:
+        mesh_info = {
+            "device_type": getattr(mesh, "device_type", "cpu"),
+            "ranks": [int(r) for r in list(ranks.reshape(-1)) if hasattr(ranks, "reshape")]
+            if hasattr(ranks, "reshape")
+            else [int(r) for r in list(ranks)],
+            "shape": [int(s) for s in getattr(mesh, "shape", ())],
+            "mesh_dim_names": list(getattr(mesh, "mesh_dim_names", None) or ()),
+        }
+    return {"placements": pls, "mesh": mesh_info, "global_shape": list(global_shape)}
 
 
-def _decode_mesh(encoded):
-    if not encoded:
-        return None
+def _decode_dtensor_from_hint(full_tensor, hint):
     fsdp2 = _dtensor_api()
-    return fsdp2.DeviceMesh(
-        encoded.get("device_type", "cuda"), encoded.get("ranks"),
-        mesh_dim_names=tuple(encoded.get("mesh_dim_names") or ()) or None)
-
-
-def _leaf_metadata(value):
-    """Describe one flat state-dict leaf and return the object to save."""
-    placements = _placements(value)
-    if placements is not None and not isinstance(value, jt.Var):
-        # A wrapper-style DTensor, not the marked-Var representation.
-        local = value.to_local()
-        return local, {
-            "kind": "dtensor",
-            "placements": _encode_placements(placements),
-            "mesh": _encode_mesh(getattr(value, "device_mesh", None)),
-            "global_shape": [int(size) for size in value.size()],
-        }
-    if isinstance(value, jt.Var):
-        if getattr(value, "_jittor_fsdp2_entry", None) is not None:
-            # FSDP2 hands out the shard view that this rank actually owns.
-            # Recording it as a DTensor would claim a placement the bytes do
-            # not have, so the local tensor is the honest representation.
-            return value, {
-                "kind": "tensor",
-                "dtype": str(value.dtype),
-                "shape": [int(size) for size in value.shape],
-            }
-        if placements is not None:
-            global_shape = getattr(value, "_dtensor_global_shape", None)
-            if global_shape is None:
-                global_shape = tuple(value.shape)
-            return value, {
-                "kind": "dtensor",
-                "dtype": str(value.dtype),
-                "shape": [int(size) for size in global_shape],
-                "global_shape": [int(size) for size in global_shape],
-                "placements": _encode_placements(placements),
-                "mesh": _encode_mesh(getattr(value, "device_mesh", None)),
-            }
-        return value, {
-            "kind": "tensor",
-            "dtype": str(value.dtype),
-            "shape": [int(size) for size in value.shape],
-        }
-    return value, {"kind": "value"}
-
-
-def _flatten(state_dict):
-    """Resolve ``Stateful`` objects and flatten nested mappings to dotted keys."""
-    flat = {}
-
-    def visit(value, prefix):
-        if _is_stateful(value):
-            value = value.state_dict()
-        if isinstance(value, Mapping):
-            for key, item in value.items():
-                visit(item, prefix + str(key) + ".")
+    mesh_info = hint.get("mesh") or {}
+    ranks = mesh_info.get("ranks") or [0]
+    world = fsdp2.common._world_size()
+    if any(r >= world for r in ranks):
+        ranks = list(range(world))
+    dim_names = tuple(mesh_info.get("mesh_dim_names") or ()) or None
+    mesh = fsdp2.DeviceMesh(mesh_info.get("device_type", "cpu"), ranks, mesh_dim_names=dim_names)
+    pls = []
+    for item in hint.get("placements") or ():
+        if item["type"] == "shard":
+            pls.append(fsdp2.Shard(int(item["dim"])))
         else:
-            if not prefix:
-                raise TypeError("checkpoint state_dict must be a mapping")
-            flat[prefix[:-1]] = value
-
-    visit(state_dict, "")
-    return flat
+            pls.append(fsdp2.Replicate())
+    return fsdp2.distribute_tensor(full_tensor, mesh, tuple(pls), src_data_rank=None)
 
 
-def _check_key_sets(flat, world, rank):
-    if world <= 1:
-        return
-    dist = _dist()
-    known = set(flat)
-    gathered = [None] * world
-    dist.all_gather_object(gathered, sorted(known))
-    reference = set(gathered[0] or ())
-    for other_rank, keys in enumerate(gathered):
-        if keys is None or set(keys) != reference:
-            missing = sorted(reference - set(keys or ()))
-            extra = sorted(set(keys or ()) - reference)
+def _describe_local_items(flat, paths):
+    """Build per-rank item specs and local payload map."""
+    t = _torch()
+    sz_cls = t.Size
+    specs = []
+    payloads = {}
+    dtensor_hints = {}
+    for fqn, value in flat.items():
+        if _is_dtensor_leaf(value):
+            local, global_shape, offset, sizes, mesh, pls = _dtensor_local_box(value)
+            props = TensorProperties.create_from_tensor(local)
+            nbytes = int(local.numel()) * int(props.dtype.itemsize)
+            specs.append({
+                "fqn": fqn,
+                "kind": "tensor",
+                "is_dtensor": True,
+                "path": paths[fqn],
+                "global_size": global_shape,
+                "chunk_offset": offset,
+                "chunk_size": sizes,
+                "props": props,
+                "nbytes": max(1, nbytes),
+            })
+            payloads[(fqn, offset)] = ("tensor", local)
+            dtensor_hints[fqn] = _encode_dtensor_hint(mesh, pls, global_shape)
+        elif isinstance(value, jt.Var):
+            shape = tuple(int(s) for s in value.shape)
+            offset = tuple(0 for _ in shape)
+            props = TensorProperties.create_from_tensor(value)
+            nbytes = int(value.numel()) * int(props.dtype.itemsize)
+            specs.append({
+                "fqn": fqn,
+                "kind": "tensor",
+                "is_dtensor": False,
+                "path": paths[fqn],
+                "global_size": shape,
+                "chunk_offset": offset,
+                "chunk_size": shape,
+                "props": props,
+                "nbytes": max(1, nbytes),
+            })
+            payloads[(fqn, offset)] = ("tensor", value)
+        else:
+            specs.append({
+                "fqn": fqn,
+                "kind": "bytes",
+                "is_dtensor": False,
+                "path": paths[fqn],
+                "nbytes": 1,
+            })
+            payloads[(fqn, None)] = ("bytes", value)
+    return specs, payloads, dtensor_hints, sz_cls
+
+
+def _build_global_plan(all_specs, save_to_lowest_rank=False):
+    """Deduplicate replicated items across ranks with PyTorch's size-balanced rule."""
+    world = len(all_specs)
+    ref_keys = {item["fqn"] for item in all_specs[0]}
+    for r, r_specs in enumerate(all_specs):
+        r_keys = {item["fqn"] for item in r_specs}
+        if r_keys != ref_keys:
+            missing = sorted(ref_keys - r_keys)
+            extra = sorted(r_keys - ref_keys)
             raise RuntimeError(
-                "torch.distributed.checkpoint.save: rank %d has a different "
-                "state-dict key set (missing=%s, extra=%s); a sharded "
-                "checkpoint needs the same keys on every rank"
-                % (other_rank, missing[:5], extra[:5]))
+                f"rank {r} has a different state-dict key set (missing={missing[:5]}, extra={extra[:5]})"
+            )
+
+    item_to_ranks = {}
+    item_spec_map = {}
+    for r, r_specs in enumerate(all_specs):
+        for sp in r_specs:
+            item_key = (sp["fqn"], sp.get("chunk_offset") if sp["kind"] == "tensor" else None)
+            item_to_ranks.setdefault(item_key, []).append(r)
+            if item_key not in item_spec_map:
+                item_spec_map[item_key] = sp
+
+    rank_bytes = [0] * world
+    assigned_by_rank = [[] for _ in range(world)]
+    for item_key, candidate_ranks in item_to_ranks.items():
+        sp = item_spec_map[item_key]
+        if save_to_lowest_rank:
+            chosen = min(candidate_ranks)
+        else:
+            chosen = min(candidate_ranks, key=lambda r: rank_bytes[r])
+        rank_bytes[chosen] += int(sp["nbytes"])
+        assigned_by_rank[chosen].append(item_key)
+
+    return assigned_by_rank, item_spec_map
+
+
+def _raise_failures(failures):
+    raise CheckpointException(
+        f"CheckpointException ranks:{dict.fromkeys(sorted(failures)).keys()}",
+        failures,
+    )
+
+
+def _gather_and_check_failures(local_exc, world, rank):
+    local_pair = (
+        (local_exc, traceback.extract_tb(local_exc.__traceback__))
+        if local_exc is not None
+        else None
+    )
+    if world <= 1:
+        if local_pair is not None:
+            _raise_failures({0: local_pair})
+        return
+    gathered = [None] * world
+    _dist().all_gather_object(gathered, local_pair)
+    failures = {r: pair for r, pair in enumerate(gathered) if pair is not None}
+    if failures:
+        _raise_failures(failures)
 
 
 def save(state_dict, *, checkpoint_id=None, storage_writer=None, planner=None,
-         process_group=None, **kwargs):
-    _reject(kwargs, storage_writer, planner, "save", _SAVE_KWARGS)
-    if checkpoint_id is None:
-        raise ValueError(
-            "torch.distributed.checkpoint.save requires checkpoint_id= when "
-            "no storage_writer is supplied")
-    world, rank = _context(False, process_group)
-    flat = _flatten(state_dict)
-    _check_key_sets(flat, world, rank)
+         process_group=None, no_dist=False, use_collectives=True, **kwargs):
+    _validate_options(
+        kwargs, storage_writer, planner, "save", _SAVE_KWARGS,
+        FileSystemWriter, DefaultSavePlanner,
+    )
+    checkpoint_dir = _resolve_checkpoint_dir(checkpoint_id, storage_writer, "save")
+    # Match PyTorch: non-mapping state_dict fails on `.items()` with AttributeError
+    root_sd = _stateful_to_state_dict(state_dict)
+    world, rank = _context(no_dist or not use_collectives, process_group)
+    writer = storage_writer if storage_writer is not None else FileSystemWriter(checkpoint_dir)
+    if checkpoint_id is not None:
+        writer.reset(checkpoint_id)
+    save_to_lowest = bool(getattr(planner, "dedup_save_to_lowest_rank", False))
 
-    checkpoint_dir = os.fspath(checkpoint_id)
-    os.makedirs(checkpoint_dir, exist_ok=True)
-    rank_dir = os.path.join(checkpoint_dir, str(rank))
-    os.makedirs(rank_dir, exist_ok=True)
-    torch = _torch()
+    local_exc = None
+    specs = []
+    payloads = {}
+    dtensor_hints = {}
+    sz_cls = _torch().Size
+    try:
+        flat, paths = _flatten_with_paths(root_sd)
+        specs, payloads, dtensor_hints, sz_cls = _describe_local_items(flat, paths)
+    except _PLAN_ERRORS as exc:
+        local_exc = exc
+    _gather_and_check_failures(local_exc, world, rank)
 
-    entries = {}
-    for index, key in enumerate(sorted(flat)):
-        filename = "__%d_0%s" % (index, _SUFFIX)
-        payload, metadata = _leaf_metadata(flat[key])
-        metadata["file"] = filename
-        torch.save(payload, os.path.join(rank_dir, filename))
-        entries[key] = metadata
+    if world > 1:
+        all_specs = [None] * world
+        _dist().all_gather_object(all_specs, specs)
+    else:
+        all_specs = [specs]
+
+    plan_exc = None
+    assigned_by_rank = [[] for _ in range(world)]
+    item_spec_map = {}
+    try:
+        assigned_by_rank, item_spec_map = _build_global_plan(all_specs, save_to_lowest_rank=save_to_lowest)
+        os.makedirs(checkpoint_dir, exist_ok=True)
+    except _PLAN_ERRORS as exc:
+        plan_exc = exc
+    _gather_and_check_failures(plan_exc, world, rank)
 
     if world > 1:
         _dist().barrier()
+
+    write_exc = None
+    local_written = []
+    try:
+        my_items = assigned_by_rank[rank]
+        if my_items or (world == 1 and rank == 0):
+            rel_name = f"__{rank}_0{_SUFFIX}"
+            abs_file = os.path.join(checkpoint_dir, rel_name)
+            cursor = 0
+            with open(abs_file, "wb") as stream:
+                for item_key in my_items:
+                    kind, obj = payloads[item_key]
+                    blob = (
+                        serialize_tensor_to_torch_zip(obj)
+                        if kind == "tensor"
+                        else serialize_bytes_to_torch_zip(obj)
+                    )
+                    stream.write(blob)
+                    local_written.append((
+                        item_key,
+                        _StorageInfo(relative_path=rel_name, offset=cursor, length=len(blob)),
+                    ))
+                    cursor += len(blob)
+    except _PLAN_ERRORS as exc:
+        write_exc = exc
+    _gather_and_check_failures(write_exc, world, rank)
+
+    if world > 1:
+        all_written = [None] * world
+        _dist().all_gather_object(all_written, local_written)
+    else:
+        all_written = [local_written]
+
+    # Assemble global Metadata identically across ranks
+    state_dict_metadata = {}
+    planner_data = {}
+    storage_data = {}
+    chunks_by_fqn = {}
+    chunk_idx_by_fqn = {}
+    for item_key, sp in item_spec_map.items():
+        fqn = sp["fqn"]
+        planner_data[fqn] = sp["path"]
+        if sp["kind"] == "tensor":
+            chunks_list = chunks_by_fqn.setdefault(fqn, [])
+            c_idx = len(chunks_list)
+            chunk_idx_by_fqn[item_key] = c_idx
+            chunks_list.append(
+                ChunkStorageMetadata(
+                    offsets=sz_cls(sp["chunk_offset"]),
+                    sizes=sz_cls(sp["chunk_size"]),
+                )
+            )
+            if fqn not in state_dict_metadata:
+                state_dict_metadata[fqn] = TensorStorageMetadata(
+                    properties=sp["props"],
+                    size=sz_cls(sp["global_size"]),
+                    chunks=chunks_list,
+                )
+        else:
+            state_dict_metadata[fqn] = BytesStorageMetadata()
+
+    for r_written in all_written:
+        for item_key, sinfo in r_written:
+            fqn, chunk_off = item_key
+            if chunk_off is None:
+                md_idx = MetadataIndex(fqn=fqn, offset=None, index=None)
+            else:
+                md_idx = MetadataIndex(
+                    fqn=fqn,
+                    offset=sz_cls(chunk_off),
+                    index=chunk_idx_by_fqn[item_key],
+                )
+            storage_data[md_idx] = sinfo
+
+    modules_list = []
+    if dtensor_hints:
+        modules_list.append(_DTENSOR_HINT_PREFIX + json.dumps(dtensor_hints, sort_keys=True))
+    smeta = StorageMeta(
+        checkpoint_id=Path(checkpoint_dir),
+        save_id=writer.save_id,
+        load_id=None,
+        modules=modules_list,
+    )
+    global_meta = Metadata(
+        state_dict_metadata=state_dict_metadata,
+        planner_data=planner_data,
+        storage_data=storage_data,
+        storage_meta=smeta,
+        version="1.0.0",
+    )
+
+    meta_exc = None
     if rank == 0:
-        metadata = {
-            "format": _FORMAT,
-            "version": _VERSION,
-            "world_size": world,
-            "keys": entries,
-        }
-        with open(os.path.join(checkpoint_dir, _METADATA_NAME), "wb") as handle:
-            pickle.dump(metadata, handle, protocol=pickle.HIGHEST_PROTOCOL)
+        try:
+            dump_torch_metadata(global_meta, os.path.join(checkpoint_dir, _METADATA_NAME))
+        except _PLAN_ERRORS as exc:
+            meta_exc = exc
+    _gather_and_check_failures(meta_exc, world, rank)
     if world > 1:
         _dist().barrier()
-    return None
+    return global_meta
 
 
-def _read_metadata(checkpoint_dir):
-    path = os.path.join(os.fspath(checkpoint_dir), _METADATA_NAME)
-    if not os.path.isfile(path):
-        raise FileNotFoundError(
-            "torch.distributed.checkpoint: %s is not a checkpoint directory "
-            "written by this compat (missing %s)"
-            % (os.fspath(checkpoint_dir), _METADATA_NAME))
-    with open(path, "rb") as handle:
-        metadata = pickle.load(handle)
-    if metadata.get("format") != _FORMAT or metadata.get("version") != _VERSION:
+def _extract_dtensor_hints(metadata: Metadata) -> dict:
+    smeta = getattr(metadata, "storage_meta", None)
+    for entry in getattr(smeta, "modules", None) or ():
+        if isinstance(entry, str) and entry.startswith(_DTENSOR_HINT_PREFIX):
+            return json.loads(entry[len(_DTENSOR_HINT_PREFIX):])
+    return {}
+
+
+def _lookup_chunk_storage(storage_data: dict, fqn: str, chunk_offsets, chunk_idx: int):
+    exact = MetadataIndex(fqn=fqn, offset=tuple(int(x) for x in chunk_offsets), index=chunk_idx)
+    info = storage_data.get(exact)
+    if info is not None:
+        return info
+    target_off = tuple(int(x) for x in chunk_offsets)
+    for md_idx, sinfo in storage_data.items():
+        if md_idx.fqn == fqn and md_idx.offset is not None and tuple(int(x) for x in md_idx.offset) == target_off:
+            return sinfo
+    raise KeyError(f"Missing storage entry for chunk {fqn} at offset {target_off}")
+
+
+def _read_slice_object(checkpoint_dir: str, sinfo: _StorageInfo, *, is_tensor: bool, file_cache: dict):
+    raw_file = file_cache.get(sinfo.relative_path)
+    if raw_file is None:
+        full_path = os.path.join(checkpoint_dir, sinfo.relative_path)
+        with open(full_path, "rb") as handle:
+            raw_file = handle.read()
+        file_cache[sinfo.relative_path] = raw_file
+    blob = raw_file[sinfo.offset : sinfo.offset + sinfo.length]
+    stream = io.BytesIO(blob)
+    if is_tensor:
+        return _torch().load(stream, map_location="cpu", weights_only=True)
+    return _torch().load(stream, weights_only=False)
+
+
+def _assemble_tensor_box(checkpoint_dir: str, fqn: str, ts_meta: TensorStorageMetadata,
+                         storage_data: dict, dest_offset, dest_sizes, file_cache: dict):
+    t = _torch()
+    global_size = tuple(int(s) for s in ts_meta.size)
+    dest_offset = tuple(int(o) for o in dest_offset)
+    dest_sizes = tuple(int(s) for s in dest_sizes)
+    ndim = len(global_size)
+
+    # Fast path: single exact chunk match
+    if len(ts_meta.chunks) == 1:
+        ch0 = ts_meta.chunks[0]
+        c_off = tuple(int(o) for o in ch0.offsets)
+        c_sz = tuple(int(s) for s in ch0.sizes)
+        sinfo = _lookup_chunk_storage(storage_data, fqn, c_off, 0)
+        chunk_tensor = _read_slice_object(checkpoint_dir, sinfo, is_tensor=True, file_cache=file_cache)
+        if c_off == dest_offset and c_sz == dest_sizes:
+            return chunk_tensor
+        sl = tuple(slice(dest_offset[d] - c_off[d], dest_offset[d] - c_off[d] + dest_sizes[d]) for d in range(ndim))
+        return chunk_tensor[sl].clone()
+
+    out = t.empty(dest_sizes, dtype=ts_meta.properties.dtype, device="cpu")
+    covered = 0
+    for c_idx, ch in enumerate(ts_meta.chunks):
+        c_off = tuple(int(o) for o in ch.offsets)
+        c_sz = tuple(int(s) for s in ch.sizes)
+        lo = [max(dest_offset[d], c_off[d]) for d in range(ndim)]
+        hi = [min(dest_offset[d] + dest_sizes[d], c_off[d] + c_sz[d]) for d in range(ndim)]
+        if any(lo[d] >= hi[d] for d in range(ndim)):
+            continue
+        sinfo = _lookup_chunk_storage(storage_data, fqn, c_off, c_idx)
+        chunk_tensor = _read_slice_object(checkpoint_dir, sinfo, is_tensor=True, file_cache=file_cache)
+        src_sl = tuple(slice(lo[d] - c_off[d], hi[d] - c_off[d]) for d in range(ndim))
+        dst_sl = tuple(slice(lo[d] - dest_offset[d], hi[d] - dest_offset[d]) for d in range(ndim))
+        out[dst_sl] = chunk_tensor[src_sl]
+        vol = 1
+        for d in range(ndim):
+            vol *= (hi[d] - lo[d])
+        covered += vol
+    expected_vol = 1
+    for s in dest_sizes:
+        expected_vol *= s
+    if covered != expected_vol:
+        raise RuntimeError(f"Incomplete chunk coverage when loading {fqn}: {covered} != {expected_vol}")
+    return out
+
+
+def _copy_into_var(target, loaded):
+    if tuple(int(s) for s in target.shape) != tuple(int(s) for s in loaded.shape):
         raise RuntimeError(
-            "torch.distributed.checkpoint: unsupported checkpoint metadata "
-            "format/version %r/%r"
-            % (metadata.get("format"), metadata.get("version")))
-    return metadata
-
-
-def _copy_into(target, loaded):
-    if tuple(target.shape) != tuple(loaded.shape):
-        raise RuntimeError(
-            "torch.distributed.checkpoint: loaded tensor shape %s does not "
-            "match the state-dict placeholder shape %s"
-            % (tuple(loaded.shape), tuple(target.shape)))
-    target.update(loaded)
+            f"Size mismatch between saved tensor {tuple(int(s) for s in loaded.shape)} "
+            f"and placeholder {tuple(int(s) for s in target.shape)}"
+        )
+    if str(getattr(target, "device", "cpu")) != str(getattr(loaded, "device", "cpu")) and hasattr(loaded, "to"):
+        loaded = loaded.to(device=target.device)
+    if hasattr(target, "dtype") and hasattr(loaded, "to") and target.dtype != loaded.dtype:
+        loaded = loaded.to(dtype=target.dtype)
+    with jt.no_grad():
+        target.update(loaded)
     return target
 
 
-def _assign_leaf(target, loaded, metadata):
-    kind = metadata.get("kind")
-    if kind == "dtensor":
-        placements = metadata.get("placements") or ()
-        if _placements(target) is not None:
-            # The skeleton already owns a DTensor shard; copy this rank's bytes
-            # through the same view so its mesh and placement stay untouched.
-            local = (target.to_local()
-                     if not isinstance(target, jt.Var) else target)
-            if not isinstance(local, jt.Var):
-                raise TypeError(
-                    "torch.distributed.checkpoint: DTensor placeholder has no "
-                    "tensor shard to load into")
-            return _copy_into(local, loaded)
-        mesh = _decode_mesh(metadata.get("mesh"))
-        if mesh is None:
+def _load_leaf_value(fqn: str, placeholder, metadata: Metadata, dtensor_hints: dict,
+                     checkpoint_dir: str, file_cache: dict, allow_partial: bool):
+    sd_meta = metadata.state_dict_metadata
+    if fqn not in sd_meta:
+        if allow_partial:
+            return placeholder
+        raise KeyError(f"Missing key in checkpoint state_dict: {fqn}.")
+    item_meta = sd_meta[fqn]
+    storage_data = metadata.storage_data or {}
+
+    if isinstance(item_meta, BytesStorageMetadata):
+        md_idx = MetadataIndex(fqn=fqn, offset=None, index=None)
+        sinfo = storage_data.get(md_idx)
+        if sinfo is None:
+            sinfo = next((v for k, v in storage_data.items() if k.fqn == fqn), None)
+        if sinfo is None:
+            raise KeyError(f"Missing bytes storage entry for {fqn}")
+        return _read_slice_object(checkpoint_dir, sinfo, is_tensor=False, file_cache=file_cache)
+
+    global_size = tuple(int(s) for s in item_meta.size)
+    if _is_dtensor_leaf(placeholder):
+        local, target_global, dest_off, dest_sz, _, _ = _dtensor_local_box(placeholder)
+        if target_global != global_size:
             raise RuntimeError(
-                "torch.distributed.checkpoint: DTensor checkpoint has no "
-                "device-mesh metadata")
-        fsdp2 = _dtensor_api()
-        rebuilt = fsdp2.DTensor.from_local(
-            loaded, mesh, _decode_placements(placements),
-            shape=tuple(metadata.get("global_shape") or ()))
-        if isinstance(target, jt.Var):
-            if all(item["type"] == "replicate" for item in placements):
-                return _copy_into(target, loaded)
+                f"Size mismatch for {fqn}: saved global size {global_size} vs target {target_global}"
+            )
+        piece = _assemble_tensor_box(
+            checkpoint_dir, fqn, item_meta, storage_data, dest_off, dest_sz, file_cache
+        )
+        _copy_into_var(local, piece)
+        return placeholder
+
+    if isinstance(placeholder, jt.Var):
+        target_shape = tuple(int(s) for s in placeholder.shape)
+        if target_shape != global_size:
             raise RuntimeError(
-                "torch.distributed.checkpoint: cannot load a sharded DTensor "
-                "entry into a plain tensor placeholder without a device mesh")
-        return rebuilt
-    if kind == "tensor":
-        if isinstance(target, jt.Var):
-            return _copy_into(target, loaded)
-        if target is not None:
-            raise TypeError(
-                "torch.distributed.checkpoint: tensor entry cannot be loaded "
-                "into %s" % type(target).__name__)
-        return loaded
-    return loaded
+                f"Size mismatch for {fqn}: saved size {global_size} vs target {target_shape}"
+            )
+        full = _assemble_tensor_box(
+            checkpoint_dir, fqn, item_meta, storage_data,
+            tuple(0 for _ in global_size), global_size, file_cache,
+        )
+        return _copy_into_var(placeholder, full)
+
+    if placeholder is None:
+        full = _assemble_tensor_box(
+            checkpoint_dir, fqn, item_meta, storage_data,
+            tuple(0 for _ in global_size), global_size, file_cache,
+        )
+        if fqn in dtensor_hints:
+            return _decode_dtensor_from_hint(full, dtensor_hints[fqn])
+        return full
+
+    raise TypeError(f"Cannot load tensor checkpoint entry {fqn!r} into {type(placeholder).__name__}")
 
 
-def _load_tree(value, prefix, entries, rank_dir):
-    if _is_stateful(value):
-        nested = value.state_dict()
-        loaded = _load_tree(nested, prefix, entries, rank_dir)
-        value.load_state_dict(loaded)
-        return value
-    if isinstance(value, Mapping):
-        loaded = {}
-        for key, item in value.items():
-            loaded[key] = _load_tree(item, prefix + str(key) + ".", entries, rank_dir)
-        if isinstance(value, dict):
-            value.clear()
-            value.update(loaded)
-            return value
-        return loaded
-    key = prefix[:-1] if prefix else ""
-    metadata = entries.get(key)
-    if metadata is None:
-        raise KeyError(
-            "torch.distributed.checkpoint: key %r is in the load skeleton but "
-            "not in the checkpoint" % key)
-    path = os.path.join(rank_dir, metadata["file"])
-    loaded = _torch().load(path)
-    return _assign_leaf(value, loaded, metadata)
+def _populate_tree(tree, prefix: str, metadata: Metadata, dtensor_hints: dict,
+                   checkpoint_dir: str, file_cache: dict, allow_partial: bool):
+    if _is_stateful(tree):
+        nested = tree.state_dict()
+        restored = _populate_tree(
+            nested, prefix, metadata, dtensor_hints, checkpoint_dir, file_cache, allow_partial
+        )
+        tree.load_state_dict(restored)
+        return tree
+    if isinstance(tree, Mapping):
+        updated = {}
+        for key, item in tree.items():
+            child_fqn = f"{prefix}.{key}" if prefix else str(key)
+            updated[key] = _populate_tree(
+                item, child_fqn, metadata, dtensor_hints, checkpoint_dir, file_cache, allow_partial
+            )
+        if isinstance(tree, dict):
+            tree.clear()
+            tree.update(updated)
+            return tree
+        return updated
+    return _load_leaf_value(
+        prefix, tree, metadata, dtensor_hints, checkpoint_dir, file_cache, allow_partial
+    )
 
 
 def load(state_dict, *, checkpoint_id=None, storage_reader=None, planner=None,
          process_group=None, no_dist=False, **kwargs):
-    _reject(kwargs, storage_reader, planner, "load", _LOAD_KWARGS)
-    if checkpoint_id is None:
-        raise ValueError(
-            "torch.distributed.checkpoint.load requires checkpoint_id= when "
-            "no storage_reader is supplied")
+    _validate_options(
+        kwargs, storage_reader, planner, "load", _LOAD_KWARGS,
+        FileSystemReader, DefaultLoadPlanner,
+    )
+    checkpoint_dir = _resolve_checkpoint_dir(checkpoint_id, storage_reader, "load")
+    if not isinstance(state_dict, Mapping):
+        raise AttributeError(f"'{type(state_dict).__name__}' object has no attribute 'items'")
     world, rank = _context(no_dist, process_group)
-    metadata = _read_metadata(checkpoint_id)
-    stored_world = metadata.get("world_size")
-    if stored_world != world:
-        raise RuntimeError(
-            "torch.distributed.checkpoint: checkpoint was written by %s ranks "
-            "but is being loaded by %d; resharding is not implemented"
-            % (stored_world, world))
-    rank_dir = os.path.join(os.fspath(checkpoint_id), str(rank))
-    return _load_tree(state_dict, "", metadata.get("keys") or {}, rank_dir)
+    reader = storage_reader if storage_reader is not None else FileSystemReader(checkpoint_dir)
+    if checkpoint_id is not None:
+        reader.reset(checkpoint_id)
+    allow_partial = bool(getattr(planner, "allow_partial_load", False))
+
+    load_exc = None
+    try:
+        metadata = reader.read_metadata()
+        if not isinstance(metadata, Metadata):
+            raise RuntimeError(f"Unsupported checkpoint metadata object: {type(metadata).__name__}")
+        dtensor_hints = _extract_dtensor_hints(metadata)
+        file_cache = {}
+        _populate_tree(
+            state_dict, "", metadata, dtensor_hints, checkpoint_dir, file_cache, allow_partial
+        )
+    except _PLAN_ERRORS as exc:
+        load_exc = exc
+    _gather_and_check_failures(load_exc, world, rank)
+    return None
 
 
-#: Deprecated torch spellings keep working; they take the same arguments.
 save_state_dict = save
 load_state_dict = load
 

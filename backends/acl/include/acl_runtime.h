@@ -53,6 +53,67 @@ EXTERN_LIB bool acl_eager_arg_reduce(
     Var* x, int dim, bool keepdim, bool is_min, Var* out);
 EXTERN_LIB bool acl_eager_sdpa(
     Var* q, Var* k, Var* v, double scale, bool is_causal, Var* out);
+EXTERN_LIB bool acl_eager_linear(
+    Var* x, Var* w, Var* bias, Var* out, bool allow_hf32);
+EXTERN_LIB bool acl_eager_rope(
+    Var* x, Var* cos, Var* sin, Var* out);
+EXTERN_LIB bool acl_eager_contiguous(Var* src, Var* out);
+EXTERN_LIB inline bool acl_conv_transpose2d_checked_geometry(
+    int64_t N, int64_t C, int64_t H, int64_t W,
+    int64_t wi, int64_t wo, int64_t kh, int64_t kw,
+    int64_t sh, int64_t sw, int64_t ph, int64_t pw,
+    int64_t oph, int64_t opw, int64_t dh, int64_t dw,
+    int64_t groups, int64_t dsize,
+    int64_t& out_oc, int64_t& out_oh, int64_t& out_ow) {
+    constexpr int64_t kMaxI32 = std::numeric_limits<int>::max();
+    constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
+    if (N <= 0 || C <= 0 || H <= 0 || W <= 0
+            || wi <= 0 || wo <= 0 || kh <= 0 || kw <= 0 || dsize <= 0)
+        return false;
+    if (groups <= 0 || sh <= 0 || sw <= 0 || dh <= 0 || dw <= 0
+            || ph < 0 || pw < 0 || oph < 0 || opw < 0)
+        return false;
+    if (groups > kMaxI32 || sh > kMaxI32 || sw > kMaxI32 || dh > kMaxI32 || dw > kMaxI32
+            || ph > kMaxI32 || pw > kMaxI32 || oph > kMaxI32 || opw > kMaxI32)
+        return false;
+    if (oph >= std::max(sh, dh) || opw >= std::max(sw, dw))
+        return false;
+    if (C != wi || (C % groups) != 0)
+        return false;
+    const __int128 oc128 = static_cast<__int128>(wo) * static_cast<__int128>(groups);
+    const __int128 oh128 = static_cast<__int128>(H - 1) * static_cast<__int128>(sh)
+        - static_cast<__int128>(2) * static_cast<__int128>(ph)
+        + static_cast<__int128>(dh) * static_cast<__int128>(kh - 1)
+        + static_cast<__int128>(oph) + 1;
+    const __int128 ow128 = static_cast<__int128>(W - 1) * static_cast<__int128>(sw)
+        - static_cast<__int128>(2) * static_cast<__int128>(pw)
+        + static_cast<__int128>(dw) * static_cast<__int128>(kw - 1)
+        + static_cast<__int128>(opw) + 1;
+    if (oc128 <= 0 || oh128 <= 0 || ow128 <= 0
+            || oc128 > kMaxI64 || oh128 > kMaxI64 || ow128 > kMaxI64)
+        return false;
+    const int64_t oc = static_cast<int64_t>(oc128);
+    const int64_t oh = static_cast<int64_t>(oh128);
+    const int64_t ow = static_cast<int64_t>(ow128);
+    const int64_t max_numel = kMaxI64 / dsize;
+    if (N > max_numel) return false;
+    if (oc > max_numel / N) return false;
+    const int64_t n_oc = N * oc;
+    if (oh > max_numel / n_oc) return false;
+    const int64_t n_oc_oh = n_oc * oh;
+    if (ow > max_numel / n_oc_oh) return false;
+    out_oc = oc;
+    out_oh = oh;
+    out_ow = ow;
+    return true;
+}
+
+bool acl_eager_conv_transpose2d(
+    Var* x, Var* w, Var* bias, Var* out,
+    int sh, int sw, int ph, int pw, int oph, int opw, int dh, int dw,
+    int groups, bool allow_hf32);
 EXTERN_LIB bool acl_soc_supports_bfloat16();
+const char* acl_soc_name();
+bool acl_soc_supports_fp32_cube();
 
 } // namespace jittor

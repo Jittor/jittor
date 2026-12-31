@@ -150,7 +150,12 @@ namespace jittor
             int src[3];         // >=0 value index, <0 -(group input index + 1)
             int out_mat;        // materialized output index, or -1
             NanoString dtype;   // dtype of this node's output in the graph
-            double cval = 0.0;  // value of a kConst node (one-element array)
+            double cval = 0.0;  // float value of a folded constant node
+            uint64_t const_raw_bits = 0; // exact raw bit pattern for kConst validation
+            bool is_const_folded = false;   // compile-time host constant node
+            bool is_nonfloat_const = false; // unmaterialized non-float scalar/bcast constant
+            bool is_scalar_one = false;     // unmaterialized 1-element constant intermediate
+            bool is_exact_two = false;      // exact mathematical 2 prior to lossy rounding
             bool round;         // the graph rounds here: re-round through the
                                 // 2-byte scratch after the float computation
         };
@@ -233,6 +238,7 @@ namespace jittor
         {
             if (std::isnan(v)) return "__builtin_nanf(\"\")";
             if (std::isinf(v)) return std::signbit(v) ? "-__builtin_inff()" : "__builtin_inff()";
+            if (v == 0.0 && std::signbit(v)) return "-0.0f";
             char cbuf[48];
             std::snprintf(cbuf, sizeof(cbuf), "%.17g", v);
             return string(cbuf);
@@ -369,41 +375,307 @@ namespace jittor
                 && (reinterpret_cast<uintptr_t>(v->mem_ptr) % 32) == 0;
         }
 
-        // The value of a one-element array op, in the dtype it was stored.
-        double array_scalar_value(ArrayOp *aop)
+        float fp16_bits_to_float(uint16_t bits)
         {
-            if (aop->has_python_float) return aop->python_float;
-            Var *out = aop->output;
-            if (out->dtype() == ns_float32)
-                return (double)*(const float *)aop->ptr<float>();
-            if (out->dtype() == ns_float16 || out->dtype() == ns_bfloat16)
+            uint32_t s = (bits >> 15) & 1u, e = (bits >> 10) & 0x1fu, m = bits & 0x3ffu;
+            uint32_t wide = 0;
+            if (e == 0)
             {
-                uint16_t bits = *(const uint16_t *)aop->ptr<uint16_t>();
-                uint32_t wide;
-                if (out->dtype() == ns_bfloat16)
-                    wide = (uint32_t)bits << 16;
+                if (m == 0) wide = s << 31;
                 else
                 {
-                    uint32_t s = (bits >> 15) & 1u, e = (bits >> 10) & 0x1fu, m = bits & 0x3ffu;
-                    if (e == 0)
-                    {
-                        if (m == 0) wide = s << 31;
-                        else
-                        {
-                            e = 1;
-                            while ((m & 0x400u) == 0) { m <<= 1; e--; }
-                            m &= 0x3ffu;
-                            wide = (s << 31) | ((e + 127 - 15) << 23) | (m << 13);
-                        }
-                    }
-                    else if (e == 31) wide = (s << 31) | 0x7f800000u | (m << 13);
-                    else wide = (s << 31) | ((e - 15 + 127) << 23) | (m << 13);
+                    e = 1;
+                    while ((m & 0x400u) == 0) { m <<= 1; e--; }
+                    m &= 0x3ffu;
+                    wide = (s << 31) | ((e + 127 - 15) << 23) | (m << 13);
                 }
-                float f;
-                std::memcpy(&f, &wide, sizeof(f));
-                return (double)f;
             }
-            return 0.0;
+            else if (e == 31) wide = (s << 31) | 0x7f800000u | (m << 13);
+            else wide = (s << 31) | ((e - 15 + 127) << 23) | (m << 13);
+            float f = 0.0f;
+            std::memcpy(&f, &wide, sizeof(f));
+            return f;
+        }
+
+        uint16_t float32_to_fp16_bits(float f)
+        {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, sizeof(u));
+            uint16_t sign = static_cast<uint16_t>((u >> 16) & 0x8000u);
+            int32_t exp = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
+            uint32_t mant = u & 0x007FFFFFu;
+            if ((u & 0x7F800000u) == 0x7F800000u)
+                return static_cast<uint16_t>(sign | 0x7C00u | (mant ? ((mant >> 13) | 1u) : 0u));
+            if (exp <= 0)
+            {
+                if (exp < -10) return sign;
+                mant |= 0x00800000u;
+                int shift = 14 - exp;
+                uint32_t half_m = mant >> shift;
+                uint32_t rem = mant & ((1u << shift) - 1u);
+                uint32_t halfway = 1u << (shift - 1);
+                if (rem > halfway || (rem == halfway && (half_m & 1u))) half_m++;
+                return static_cast<uint16_t>(sign | half_m);
+            }
+            if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+            uint32_t round_bit = (mant >> 12) & 1u;
+            uint32_t sticky = mant & 0x0FFFu;
+            uint32_t half_m = mant >> 13;
+            if (round_bit && (sticky || (half_m & 1u)))
+            {
+                half_m++;
+                if (half_m == 0x0400u)
+                {
+                    half_m = 0;
+                    exp++;
+                    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+                }
+            }
+            return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | half_m);
+        }
+
+        float bf16_bits_to_float(uint16_t bits)
+        {
+            uint32_t wide = static_cast<uint32_t>(bits) << 16;
+            float f = 0.0f;
+            std::memcpy(&f, &wide, sizeof(f));
+            return f;
+        }
+
+        uint16_t float32_to_bf16_bits(float f)
+        {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, sizeof(u));
+            if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0)
+                return static_cast<uint16_t>((u >> 16) | 0x0040u);
+            return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+        }
+
+        float round_to_float_dtype(float f, NanoString dt)
+        {
+            if (dt == ns_float16) return fp16_bits_to_float(float32_to_fp16_bits(f));
+            if (dt == ns_bfloat16) return bf16_bits_to_float(float32_to_bf16_bits(f));
+            return f;
+        }
+
+        struct HostScalarVal
+        {
+            bool valid = false;
+            bool is_int = false;
+            bool is_unsigned = false;
+            bool is_exact_two = false;
+            int64_t ival = 0;
+            uint64_t uval = 0;
+            double fval = 0.0;
+            NanoString dtype = ns_float32;
+            uint64_t raw_bits = 0;
+        };
+
+        // Extract exact scalar value and bit pattern from a host-known 1-element ArrayOp.
+        HostScalarVal extract_host_scalar(ArrayOp *aop)
+        {
+            HostScalarVal hs;
+            if (!aop || !aop->output || aop->output->num != 1 || !aop->host_value_known())
+                return hs;
+            const void *ptr = aop->ptr<void>();
+            if (!ptr) return hs;
+            NanoString dt = aop->output->dtype();
+            hs.dtype = dt;
+            if (dt == ns_float32)
+            {
+                float v = 0.0f;
+                uint32_t u = 0;
+                std::memcpy(&v, ptr, 4);
+                std::memcpy(&u, ptr, 4);
+                hs.valid = true;
+                hs.fval = static_cast<double>(v);
+                hs.raw_bits = u;
+                hs.is_exact_two = (v == 2.0f);
+                return hs;
+            }
+            if (dt == ns_float16)
+            {
+                uint16_t bits = 0;
+                std::memcpy(&bits, ptr, 2);
+                hs.valid = true;
+                hs.fval = static_cast<double>(fp16_bits_to_float(bits));
+                hs.raw_bits = bits;
+                hs.is_exact_two = (bits == 0x4000u);
+                return hs;
+            }
+            if (dt == ns_bfloat16)
+            {
+                uint16_t bits = 0;
+                std::memcpy(&bits, ptr, 2);
+                hs.valid = true;
+                hs.fval = static_cast<double>(bf16_bits_to_float(bits));
+                hs.raw_bits = bits;
+                hs.is_exact_two = (bits == 0x4000u);
+                return hs;
+            }
+            if (dt == ns_float64)
+            {
+                double v = 0.0;
+                if (aop->has_python_float) v = aop->python_float;
+                else std::memcpy(&v, ptr, 8);
+                uint64_t u = 0;
+                std::memcpy(&u, &v, 8);
+                hs.valid = true;
+                hs.fval = v;
+                hs.raw_bits = u;
+                hs.is_exact_two = (v == 2.0);
+                return hs;
+            }
+            if (dt == ns_int8)
+            {
+                int8_t v = 0;
+                std::memcpy(&v, ptr, 1);
+                hs.valid = true; hs.is_int = true; hs.ival = v;
+                hs.fval = static_cast<double>(v);
+                hs.raw_bits = static_cast<uint8_t>(v);
+                hs.is_exact_two = (v == 2);
+                return hs;
+            }
+            if (dt == ns_int16)
+            {
+                int16_t v = 0;
+                std::memcpy(&v, ptr, 2);
+                hs.valid = true; hs.is_int = true; hs.ival = v;
+                hs.fval = static_cast<double>(v);
+                hs.raw_bits = static_cast<uint16_t>(v);
+                hs.is_exact_two = (v == 2);
+                return hs;
+            }
+            if (dt == ns_int32)
+            {
+                int32_t v = 0;
+                std::memcpy(&v, ptr, 4);
+                hs.valid = true; hs.is_int = true; hs.ival = v;
+                hs.fval = static_cast<double>(v);
+                hs.raw_bits = static_cast<uint32_t>(v);
+                hs.is_exact_two = (v == 2);
+                return hs;
+            }
+            if (dt == ns_int64)
+            {
+                int64_t v = 0;
+                std::memcpy(&v, ptr, 8);
+                hs.valid = true; hs.is_int = true; hs.ival = v;
+                hs.fval = static_cast<double>(v);
+                hs.raw_bits = static_cast<uint64_t>(v);
+                hs.is_exact_two = (v == 2);
+                return hs;
+            }
+            if (dt == ns_uint8)
+            {
+                uint8_t v = 0;
+                std::memcpy(&v, ptr, 1);
+                hs.valid = true; hs.is_unsigned = true; hs.uval = v;
+                hs.fval = static_cast<double>(v);
+                hs.raw_bits = v;
+                hs.is_exact_two = (v == 2u);
+                return hs;
+            }
+            if (dt == ns_uint16)
+            {
+                uint16_t v = 0;
+                std::memcpy(&v, ptr, 2);
+                hs.valid = true; hs.is_unsigned = true; hs.uval = v;
+                hs.fval = static_cast<double>(v);
+                hs.raw_bits = v;
+                hs.is_exact_two = (v == 2u);
+                return hs;
+            }
+            if (dt == ns_uint32)
+            {
+                uint32_t v = 0;
+                std::memcpy(&v, ptr, 4);
+                hs.valid = true; hs.is_unsigned = true; hs.uval = v;
+                hs.fval = static_cast<double>(v);
+                hs.raw_bits = v;
+                hs.is_exact_two = (v == 2u);
+                return hs;
+            }
+            if (dt == ns_uint64)
+            {
+                uint64_t v = 0;
+                std::memcpy(&v, ptr, 8);
+                hs.valid = true; hs.is_unsigned = true; hs.uval = v;
+                hs.fval = static_cast<double>(v);
+                hs.raw_bits = v;
+                hs.is_exact_two = (v == 2ull);
+                return hs;
+            }
+            if (dt == ns_bool)
+            {
+                uint8_t v = 0;
+                std::memcpy(&v, ptr, 1);
+                hs.valid = true; hs.is_int = true; hs.ival = v ? 1 : 0;
+                hs.fval = v ? 1.0 : 0.0;
+                hs.raw_bits = static_cast<uint64_t>(hs.ival);
+                hs.is_exact_two = false;
+                return hs;
+            }
+            return hs;
+        }
+
+        // Convert a host scalar to a supported float dtype (fp32/fp16/bf16)
+        // with zero double-rounding risk.
+        bool cast_host_scalar_to_float_dtype(const HostScalarVal &s, NanoString dst_dt, double &out_val)
+        {
+            if (!s.valid) return false;
+            if (dst_dt == ns_float32)
+            {
+                if (s.is_int) out_val = static_cast<double>(static_cast<float>(s.ival));
+                else if (s.is_unsigned) out_val = static_cast<double>(static_cast<float>(s.uval));
+                else out_val = static_cast<double>(static_cast<float>(s.fval));
+                return true;
+            }
+            if (dst_dt == ns_float16)
+            {
+                if (s.is_int)
+                {
+                    if (s.ival < -65504 || s.ival > 65504) return false;
+                    out_val = static_cast<double>(round_to_float_dtype(static_cast<float>(s.ival), ns_float16));
+                    return true;
+                }
+                if (s.is_unsigned)
+                {
+                    if (s.uval > 65504ull) return false;
+                    out_val = static_cast<double>(round_to_float_dtype(static_cast<float>(s.uval), ns_float16));
+                    return true;
+                }
+                if (!std::isfinite(s.fval)) return false;
+                if (s.dtype == ns_float64 && static_cast<double>(static_cast<float>(s.fval)) != s.fval)
+                    return false;
+                float r = round_to_float_dtype(static_cast<float>(s.fval), ns_float16);
+                if (!std::isfinite(r)) return false;
+                out_val = static_cast<double>(r);
+                return true;
+            }
+            if (dst_dt == ns_bfloat16)
+            {
+                if (s.is_int)
+                {
+                    if (s.ival < -(1LL << 24) || s.ival > (1LL << 24)) return false;
+                    out_val = static_cast<double>(round_to_float_dtype(static_cast<float>(s.ival), ns_bfloat16));
+                    return true;
+                }
+                if (s.is_unsigned)
+                {
+                    if (s.uval > (1ULL << 24)) return false;
+                    out_val = static_cast<double>(round_to_float_dtype(static_cast<float>(s.uval), ns_bfloat16));
+                    return true;
+                }
+                if (!std::isfinite(s.fval)) return false;
+                if (s.dtype == ns_float64 && static_cast<double>(static_cast<float>(s.fval)) != s.fval)
+                    return false;
+                float r = round_to_float_dtype(static_cast<float>(s.fval), ns_bfloat16);
+                if (!std::isfinite(r)) return false;
+                out_val = static_cast<double>(r);
+                return true;
+            }
+            return false;
         }
 
         NodeKind classify(Op *op)
@@ -421,9 +693,16 @@ namespace jittor
         // ---- source generation -------------------------------------------
         int64 gcd64(int64 a, int64 b) { while (b) { int64 t = a % b; a = b; b = t; } return a; }
 
-        bool can_inline_const_binary(const Node &nd, int const_port)
+        bool can_inline_const_binary(const vector<Node> &nodes, const Node &nd, int const_port)
         {
             if (nd.kind != kBinary) return false;
+            if (nd.ns == ns_pow)
+            {
+                if (const_port != 1 || nd.src[1] < 0) return false;
+                return nodes[nd.src[1]].is_exact_two;
+            }
+            if (nd.src[const_port] >= 0 && nodes[nd.src[const_port]].is_nonfloat_const)
+                return false;
             if (nd.ns == ns_add || nd.ns == ns_multiply
                 || nd.ns == ns_maximum || nd.ns == ns_minimum)
                 return true;
@@ -466,25 +745,19 @@ namespace jittor
                 return period[i] == 1 ? kInScalar : kInTrailingBcast;
             };
 
-            // Determine whether a kConst node (or a kCopy broadcast of a kConst)
-            // can be folded directly into scalar vector ops (Adds/Muls/Maxs/Mins)
-            // instead of materializing a full JT_TILE temp buffer via Duplicate.
+            // Determine whether a compile-time constant node (kConst, broadcast/copy,
+            // cast/negation, or constant-only binary expression) can be folded directly
+            // into scalar vector ops (Adds/Muls/Maxs/Mins or pow(x,2)->Mul) instead of
+            // materializing a full JT_TILE temp buffer via Duplicate.
             vector<bool> const_inlined(nn, false);
             vector<double> const_val_of(nn, 0.0);
             vector<bool> is_const_like(nn, false);
             for (int i = 0; i < nn; i++)
             {
-                if (nodes[i].kind == kConst)
+                if (nodes[i].is_const_folded)
                 {
                     is_const_like[i] = true;
                     const_val_of[i] = nodes[i].cval;
-                }
-                else if (nodes[i].kind == kCopy && nodes[i].nin == 1
-                         && nodes[i].src[0] >= 0 && is_const_like[nodes[i].src[0]]
-                         && nodes[i].out_mat < 0 && !nodes[i].round)
-                {
-                    is_const_like[i] = true;
-                    const_val_of[i] = const_val_of[nodes[i].src[0]];
                 }
             }
             for (int i = nn - 1; i >= 0; i--)
@@ -498,13 +771,10 @@ namespace jittor
                     {
                         if (nodes[u].src[j] != i) continue;
                         has_user = true;
-                        if (const_inlined[u]) continue;
-                        // Non-inlined const-like kCopy emits Duplicate(const_val_of[u])
-                        // directly without reading src[0].
-                        if (is_const_like[u] && nodes[u].kind == kCopy) continue;
-                        if (!can_inline_const_binary(nodes[u], j))
+                        if (const_inlined[u] || is_const_like[u]) continue;
+                        if (!can_inline_const_binary(nodes, nodes[u], j))
                             all_foldable = false;
-                        // If both operands of a binary op are constants, keep one materialized.
+                        // If both operands of a non-folded binary op are constants, keep one materialized.
                         if (nodes[u].kind == kBinary
                             && nodes[u].src[1 - j] >= 0
                             && is_const_like[nodes[u].src[1 - j]])
@@ -513,6 +783,16 @@ namespace jittor
                 }
                 if (has_user && all_foldable)
                     const_inlined[i] = true;
+            }
+            for (int i = 0; i < nn; i++)
+            {
+                // Non-float scalar/broadcast constants must be completely folded away.
+                if (nodes[i].is_nonfloat_const && !const_inlined[i])
+                    return string();
+                if (nodes[i].kind == kBinary && nodes[i].ns == ns_pow
+                    && !(nodes[i].src[1] >= 0 && const_inlined[nodes[i].src[1]]
+                         && nodes[nodes[i].src[1]].is_exact_two))
+                    return string();
             }
 
             // Temporary-slot allocation: float values live in bt<slot>,
@@ -589,11 +869,15 @@ namespace jittor
                     for (int j = 0; j < nodes[i].nin; j++)
                     {
                         int v = nodes[i].src[j];
-                        if (v >= 0 && last_use[v] == i)
+                        if (v < 0 || last_use[v] != i) continue;
+                        bool seen = false;
+                        for (int k = 0; k < j; k++)
                         {
-                            if (slot_of[v] >= 0) pool.push_back(slot_of[v]);
-                            if (mask_slot_of[v] >= 0) mpool.push_back(mask_slot_of[v]);
+                            if (nodes[i].src[k] == v) { seen = true; break; }
                         }
+                        if (seen) continue;
+                        if (slot_of[v] >= 0) pool.push_back(slot_of[v]);
+                        if (mask_slot_of[v] >= 0) mpool.push_back(mask_slot_of[v]);
                     }
                 }
             }
@@ -608,7 +892,7 @@ namespace jittor
                     if (v < 0) continue;
                     if (const_inlined[v])
                     {
-                        if (nodes[i].kind == kBinary && can_inline_const_binary(nodes[i], j))
+                        if (nodes[i].kind == kBinary && can_inline_const_binary(nodes, nodes[i], j))
                             continue;
                         return string();
                     }
@@ -723,10 +1007,10 @@ namespace jittor
                     const Node &nd = nodes[i];
                     if (const_inlined[i] || nd.kind == kReduce) continue;
                     string dst = value_name(i);
-                    if (nd.kind == kConst)
+                    if (is_const_like[i])
                     {
                         s << indent << "Duplicate(" << dst << ", (float)("
-                          << format_ascendc_float(nd.cval) << "), cur);\n";
+                          << format_ascendc_float(const_val_of[i]) << "), cur);\n";
                         continue;
                     }
                     if (nd.kind == kCompare)
@@ -755,11 +1039,15 @@ namespace jittor
                         int cport = -1;
                         if (nd.src[0] >= 0 && const_inlined[nd.src[0]]) cport = 0;
                         else if (nd.src[1] >= 0 && const_inlined[nd.src[1]]) cport = 1;
-                        if (cport >= 0 && can_inline_const_binary(nd, cport))
+                        if (cport >= 0 && can_inline_const_binary(nodes, nd, cport))
                         {
                             double cv = const_val_of[nd.src[cport]];
                             string other = operand(nd, 1 - cport);
-                            if (nd.ns == ns_maximum && cv == 0.0)
+                            if (nd.ns == ns_pow)
+                            {
+                                s << indent << "Mul(" << dst << ", " << other << ", " << other << ", cur);\n";
+                            }
+                            else if (nd.ns == ns_maximum && cv == 0.0 && !std::signbit(cv))
                             {
                                 s << indent << "Relu(" << dst << ", " << other << ", cur);\n";
                             }
@@ -1538,38 +1826,68 @@ namespace jittor
 
         string host_cxx_includes()
         {
+#if defined(__aarch64__) || defined(_M_ARM64)
             static const char *triples[] = {
-                "x86_64-linux-gnu", "aarch64-linux-gnu", nullptr};
+                "aarch64-linux-gnu", "aarch64-redhat-linux", nullptr};
+#else
+            static const char *triples[] = {
+                "x86_64-linux-gnu", "x86_64-redhat-linux", nullptr};
+#endif
+            auto parse_version = [](const char *s) -> std::vector<int> {
+                std::vector<int> parts;
+                const char *p = s;
+                while (*p) {
+                    if (*p < '0' || *p > '9') return {};
+                    int v = 0;
+                    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); ++p; }
+                    parts.push_back(v);
+                    if (*p == '.') { ++p; if (!*p) return {}; }
+                    else if (*p) return {};
+                }
+                return parts;
+            };
+            auto find_target_inc = [&](const string &best, const string &ver) -> string {
+                for (int i = 0; triples[i]; i++)
+                {
+                    string t_deb = "/usr/include/" + string(triples[i]) + "/c++/" + ver;
+                    if (access((t_deb + "/bits/c++config.h").c_str(), R_OK) == 0) return t_deb;
+                    string t_rpm = best + "/" + string(triples[i]);
+                    if (access((t_rpm + "/bits/c++config.h").c_str(), R_OK) == 0) return t_rpm;
+                }
+                return string();
+            };
             const string root = "/usr/include/c++";
             string chosen;
-            double chosen_v = -1;
-            if (DIR *d = opendir(root.c_str()))
+            string chosen_target;
+            std::vector<int> chosen_ver;
+            bool chosen_has_target = false;
+            DIR *dp = opendir(root.c_str());
+            if (!dp) return string();
+            while (struct dirent *ent = readdir(dp))
             {
-                while (struct dirent *e = readdir(d))
+                const char *n = ent->d_name;
+                auto ver = parse_version(n);
+                if (ver.empty()) continue;
+                string full = root + "/" + n;
+                if (access((full + "/cstdint").c_str(), R_OK) != 0) continue;
+                string target = find_target_inc(full, n);
+                bool has_target = !target.empty();
+                if (chosen.empty()
+                        || (has_target != chosen_has_target ? has_target : ver > chosen_ver))
                 {
-                    string name = e->d_name;
-                    if (name == "." || name == "..") continue;
-                    if (access((root + "/" + name + "/type_traits").c_str(), R_OK) != 0) continue;
-                    int major = 0, minor = 0;
-                    if (std::sscanf(name.c_str(), "%d.%d", &major, &minor) != 2)
-                        minor = 0;
-                    double v = major + minor / 1000.0;
-                    if (v > chosen_v) { chosen_v = v; chosen = name; }
+                    chosen = n;
+                    chosen_target = target;
+                    chosen_ver = std::move(ver);
+                    chosen_has_target = has_target;
                 }
-                closedir(d);
             }
+            closedir(dp);
             if (chosen.empty()) return string();
             string best = root + "/" + chosen;
-            string out = " -I" + best + " -I" + best + "/backward";
-            for (int i = 0; triples[i]; i++)
-            {
-                string t = "/usr/include/" + string(triples[i]) + "/c++/" + chosen;
-                if (access((t + "/bits/c++config.h").c_str(), R_OK) == 0)
-                    out += " -I" + t;
-            }
+            string out = " -I\"" + best + "\" -I\"" + best + "/backward\"";
+            if (!chosen_target.empty()) out += " -I\"" + chosen_target + "\"";
             return out;
         }
-
         string ccec_arch(const string &home, const string &devkit)
         {
             const char *soc = aclrtGetSocName();
@@ -1592,6 +1910,22 @@ namespace jittor
             return text.substr(pos, end == string::npos ? end : end - pos);
         }
 
+        string find_devkit(const string &home)
+        {
+#if defined(__aarch64__) || defined(_M_ARM64)
+            static const char *arch_dirs[] = {"/aarch64-linux", "/x86_64-linux", nullptr};
+#else
+            static const char *arch_dirs[] = {"/x86_64-linux", "/aarch64-linux", nullptr};
+#endif
+            for (int i = 0; arch_dirs[i]; i++)
+            {
+                string cand = home + arch_dirs[i];
+                if (dir_exists(cand + "/data/platform_config")) return cand;
+            }
+            if (dir_exists(home + "/data/platform_config")) return home;
+            return string();
+        }
+
         int vector_cores()
         {
             static const int cached = []() -> int {
@@ -1600,8 +1934,8 @@ namespace jittor
                 const char *soc = aclrtGetSocName();
                 if (!home.empty() && soc && *soc)
                 {
-                    string devkit = home + "/x86_64-linux";
-                    if (!dir_exists(devkit)) devkit = home + "/aarch64-linux";
+                    string devkit = find_devkit(home);
+                    if (devkit.empty()) return cores;
                     string text;
                     try { text = jit_compiler::read_all(devkit + "/data/platform_config/" + soc + ".ini"); }
                     catch (...) { text.clear(); }
@@ -1616,7 +1950,6 @@ namespace jittor
             }();
             return cached;
         }
-
         const Toolchain &toolchain()
         {
             static const Toolchain tc = []() -> Toolchain {
@@ -1628,14 +1961,14 @@ namespace jittor
                     LOGw << "AscendC fusion disabled: no ASCEND_TOOLKIT_HOME/ASCEND_HOME_PATH";
                     return out;
                 }
-                string devkit = home + "/x86_64-linux";
-                if (!dir_exists(devkit)) devkit = home + "/aarch64-linux";
-                if (!dir_exists(devkit))
+                string devkit = find_devkit(home);
+                if (devkit.empty())
                 {
                     LOGw << "AscendC fusion disabled: no <toolkit>/<arch>-linux devkit under" << home;
                     return out;
                 }
                 string ccec = home + "/bin/ccec";
+                if (access(ccec.c_str(), X_OK) != 0) ccec = devkit + "/bin/ccec";
                 if (access(ccec.c_str(), X_OK) != 0)
                 {
                     LOGw << "AscendC fusion disabled: no ccec at" << ccec;
@@ -1662,8 +1995,8 @@ namespace jittor
                     "/asc/include/basic_api/reg_compute", "/asc/include/simt_api",
                     "/asc/include/utils", "/tikcpp/tikcfw", "/tikcpp/tikcfw/interface",
                     "/tikcpp/tikcfw/impl", nullptr};
-                for (int i = 0; dirs[i]; i++) inc += " -I" + devkit + dirs[i];
-                inc += " -I" + home + "/include";
+                for (int i = 0; dirs[i]; i++) inc += " -I\"" + devkit + dirs[i] + "\"";
+                inc += " -I\"" + home + "/include\"";
 
                 string arch_define;
                 if (arch.compare(0, 8, "dav-c310") == 0) arch_define = " -D__DAV_C310__";
@@ -1673,7 +2006,7 @@ namespace jittor
                     + " --cce-aicore-arch=" + arch
                     + " --cce-auto-sync --cce-mask-opt -w -DTILING_KEY_VAR=0 -fPIC -shared"
                     + cxx + inc;
-                out.link = " -L" + home + "/lib64 -lascendcl -lruntime";
+                out.link = " -L\"" + home + "/lib64\" -lascendcl -lruntime";
                 out.ready = true;
                 LOGv << "AscendC fusion toolchain:" << ccec << "arch" << arch;
                 return out;
@@ -1688,10 +2021,10 @@ namespace jittor
                 out.probed = true;
                 string home = ascend_home();
                 if (home.empty()) return out;
-                string devkit = home + "/x86_64-linux";
-                if (!dir_exists(devkit)) devkit = home + "/aarch64-linux";
-                if (!dir_exists(devkit)) return out;
+                string devkit = find_devkit(home);
+                if (devkit.empty()) return out;
                 string bisheng = home + "/bin/bisheng";
+                if (access(bisheng.c_str(), X_OK) != 0) bisheng = devkit + "/bin/bisheng";
                 if (access(bisheng.c_str(), X_OK) != 0) return out;
                 string arch = ccec_arch(home, devkit);
                 if (arch.empty()) return out;
@@ -1711,12 +2044,12 @@ namespace jittor
                 const char *dirs[] = {
                     "/tikcpp/tikcfw", "/tikcpp/tikcfw/interface", "/tikcpp/tikcfw/impl",
                     "/asc", "/asc/include", nullptr};
-                for (int i = 0; dirs[i]; i++) inc += " -I" + devkit + dirs[i];
-                inc += " -I" + home + "/include";
+                for (int i = 0; dirs[i]; i++) inc += " -I\"" + devkit + dirs[i] + "\"";
+                inc += " -I\"" + home + "/include\"";
                 out.ccec = bisheng;
                 out.flags = " -xcce -O2 -std=c++17 --cce-aicore-arch=" + arch
                     + " -fPIC -shared -w" + cxx + inc;
-                out.link = " -L" + home + "/lib64 -lascendcl -lruntime";
+                out.link = " -L\"" + home + "/lib64\" -lascendcl -lruntime";
                 out.ready = true;
                 LOGv << "AscendC MIX toolchain:" << bisheng << "arch" << arch;
                 return out;
@@ -1993,6 +2326,196 @@ namespace jittor
             if (reduce_op_idx >= 0 && nn < 2)
                 return reject("standalone reduce without prologue");
 
+            for (Op *op : ops)
+                if (op->outputs().size() != 1) return reject("multi-output node");
+
+            // Topological order over the group (computed early so scalar constant
+            // propagation can recognize non-float scalar constants feeding float casts
+            // or exact pow(x, 2) and collapse constant-only binary trees).
+            std::unordered_map<Var *, int> producer;
+            for (int i = 0; i < nn; i++) producer[ops[i]->output(0)] = i;
+
+            vector<int> indeg(nn, 0);
+            vector<vector<int>> succ(nn);
+            for (int i = 0; i < nn; i++)
+                for (Var *v : ops[i]->inputs())
+                {
+                    auto f = producer.find(v);
+                    if (f == producer.end()) continue;
+                    succ[f->second].push_back(i);
+                    indeg[i]++;
+                }
+            // Every reduce node must be terminal (no in-group consumer).
+            for (int ri : reduce_op_idxs)
+                if (!succ[ri].empty())
+                    return reject("non-terminal reduce node");
+
+            vector<int> order;
+            order.reserve(nn);
+            std::queue<int> q;
+            for (int i = 0; i < nn; i++) if (indeg[i] == 0) q.push(i);
+            while (!q.empty())
+            {
+                int i = q.front(); q.pop();
+                order.push_back(i);
+                for (int j : succ[i]) if (--indeg[j] == 0) q.push(j);
+            }
+            if ((int)order.size() != nn) return reject("cyclic group");
+
+            vector<int> pos(nn, -1);
+            for (int k = 0; k < nn; k++) pos[order[k]] = k;
+
+            auto is_supported_float = [](NanoString d) -> bool
+            {
+                int es = 0; string ct;
+                return supported_dtype(d, es, ct);
+            };
+
+            // Propagate host-known scalar constants in topological order.
+            vector<HostScalarVal> const_info(nn);
+            vector<bool> is_nonfloat_const(nn, false);
+            vector<bool> is_scalar_one(nn, false);
+            for (int k = 0; k < nn; k++)
+            {
+                int i = order[k];
+                Op *op = ops[i];
+                const char *name = op->name();
+                Var *out = op->output(0);
+                if (std::strcmp(name, "array") == 0)
+                {
+                    ArrayOp *aop = static_cast<ArrayOp *>(op);
+                    if (out->num != 1) return reject("non-scalar constant");
+                    if (!aop->host_value_known()) return reject("constant not on host");
+                    if (out->mem_ptr) return reject("materialized constant");
+                    HostScalarVal hs = extract_host_scalar(aop);
+                    if (!hs.valid)
+                        return reject((string("constant dtype ") + out->dtype().to_cstring()).c_str());
+                    const_info[i] = hs;
+                    is_nonfloat_const[i] = !is_supported_float(out->dtype());
+                    is_scalar_one[i] = true;
+                    continue;
+                }
+                if (out->mem_ptr) continue;
+                if ((std::strcmp(name, "broadcast_to") == 0 || std::strcmp(name, "contiguous") == 0)
+                    && op->inputs().size() == 1)
+                {
+                    auto f = producer.find(op->input(0));
+                    if (f != producer.end() && const_info[f->second].valid
+                        && op->input(0)->dtype() == out->dtype())
+                    {
+                        const_info[i] = const_info[f->second];
+                        is_nonfloat_const[i] = is_nonfloat_const[f->second];
+                        is_scalar_one[i] = (out->num == 1);
+                    }
+                    continue;
+                }
+                if (std::strcmp(name, "unary") == 0 && op->inputs().size() == 1)
+                {
+                    auto f = producer.find(op->input(0));
+                    if (f == producer.end() || !const_info[f->second].valid)
+                        continue;
+                    int p = f->second;
+                    if (op->ns == ns_cast && is_supported_float(out->dtype()))
+                    {
+                        double fval = 0.0;
+                        if (cast_host_scalar_to_float_dtype(const_info[p], out->dtype(), fval))
+                        {
+                            HostScalarVal hs;
+                            hs.valid = true;
+                            hs.fval = fval;
+                            hs.dtype = out->dtype();
+                            hs.is_exact_two = const_info[p].is_exact_two;
+                            const_info[i] = hs;
+                            is_nonfloat_const[i] = false;
+                            is_scalar_one[i] = (out->num == 1);
+                        }
+                    }
+                    else if (op->ns == ns_negative && !is_nonfloat_const[p]
+                             && is_supported_float(out->dtype())
+                             && op->input(0)->dtype() == out->dtype())
+                    {
+                        float r = round_to_float_dtype(-static_cast<float>(const_info[p].fval), out->dtype());
+                        if (std::isfinite(r))
+                        {
+                            HostScalarVal hs;
+                            hs.valid = true;
+                            hs.fval = static_cast<double>(r);
+                            hs.dtype = out->dtype();
+                            hs.is_exact_two = false;
+                            const_info[i] = hs;
+                            is_nonfloat_const[i] = false;
+                            is_scalar_one[i] = (out->num == 1);
+                        }
+                    }
+                    continue;
+                }
+                if (std::strcmp(name, "binary") == 0 && op->inputs().size() == 2
+                    && is_supported_float(out->dtype())
+                    && op->input(0)->dtype() == out->dtype()
+                    && op->input(1)->dtype() == out->dtype())
+                {
+                    auto f0 = producer.find(op->input(0));
+                    auto f1 = producer.find(op->input(1));
+                    if (f0 == producer.end() || f1 == producer.end()) continue;
+                    int p0 = f0->second, p1 = f1->second;
+                    if (!const_info[p0].valid || !const_info[p1].valid
+                        || is_nonfloat_const[p0] || is_nonfloat_const[p1])
+                        continue;
+                    float a = static_cast<float>(const_info[p0].fval);
+                    float b = static_cast<float>(const_info[p1].fval);
+                    if (!std::isfinite(a) || !std::isfinite(b)) continue;
+                    float r = 0.0f;
+                    bool ok = true;
+                    if (op->ns == ns_add) r = a + b;
+                    else if (op->ns == ns_subtract) r = a - b;
+                    else if (op->ns == ns_multiply) r = a * b;
+                    else if (op->ns == ns_divide) { if (b == 0.0f) ok = false; else r = a / b; }
+                    else if (op->ns == ns_maximum) r = std::fmax(a, b);
+                    else if (op->ns == ns_minimum) r = std::fmin(a, b);
+                    else ok = false;
+                    if (ok)
+                    {
+                        r = round_to_float_dtype(r, out->dtype());
+                        if (std::isfinite(r))
+                        {
+                            HostScalarVal hs;
+                            hs.valid = true;
+                            hs.fval = static_cast<double>(r);
+                            hs.dtype = out->dtype();
+                            hs.is_exact_two = false;
+                            const_info[i] = hs;
+                            is_nonfloat_const[i] = false;
+                            is_scalar_one[i] = (out->num == 1);
+                        }
+                    }
+                }
+            }
+
+            // Validate that every non-float constant node only feeds another
+            // non-float constant (broadcast/copy), a folded float cast, or pow(x, 2).
+            for (int i = 0; i < nn; i++)
+            {
+                if (!is_nonfloat_const[i]) continue;
+                Var *out = ops[i]->output(0);
+                if (out->mem_ptr) return reject("materialized nonfloat constant");
+                if (succ[i].empty()) return reject("dead nonfloat constant");
+                for (int c : succ[i])
+                {
+                    if (is_nonfloat_const[c]) continue;
+                    Op *cop = ops[c];
+                    const char *cname = cop->name();
+                    if (std::strcmp(cname, "unary") == 0 && cop->ns == ns_cast
+                        && const_info[c].valid && !is_nonfloat_const[c])
+                        continue;
+                    if (std::strcmp(cname, "binary") == 0 && cop->ns == ns_pow
+                        && cop->inputs().size() == 2
+                        && cop->input(1) == out && cop->input(0) != out
+                        && const_info[i].is_exact_two)
+                        continue;
+                    return reject((string("constant dtype ") + out->dtype().to_cstring()).c_str());
+                }
+            }
+
             bool any_f16 = false, any_bf16 = false;
             auto note_float_dtype = [&](NanoString d) -> bool
             {
@@ -2002,26 +2525,20 @@ namespace jittor
                 if (d == ns_bfloat16) any_bf16 = true;
                 return true;
             };
-            for (Op *op : ops)
+            for (int i = 0; i < nn; i++)
             {
+                Op *op = ops[i];
                 const char *name = op->name();
-                if (std::strcmp(name, "array") == 0)
-                {
-                    ArrayOp *aop = static_cast<ArrayOp *>(op);
-                    Var *cst = op->output(0);
-                    if (cst->num != 1) return reject("non-scalar constant");
-                    int cbytes = 4; string ctype_name;
-                    if (!supported_dtype(cst->dtype(), cbytes, ctype_name))
-                        return reject((string("constant dtype ") + cst->dtype().to_cstring()).c_str());
-                    if (!aop->host_value_known()) return reject("constant not on host");
-                    continue;
-                }
-                if (op->outputs().size() != 1) return reject("multi-output node");
+                if (is_nonfloat_const[i]) continue;
+                if (std::strcmp(name, "array") == 0) continue;
                 const bool is_cmp = std::strcmp(name, "binary") == 0 && compare_cmpmode(op->ns) != nullptr;
                 const bool is_tern = std::strcmp(name, "ternary") == 0;
                 for (size_t j = 0; j < op->inputs().size(); j++)
                 {
                     Var *v = op->input(j);
+                    auto pf = producer.find(v);
+                    if (pf != producer.end() && is_nonfloat_const[pf->second])
+                        continue;
                     if (is_tern && j == 0)
                     {
                         if (v->dtype() != ns_bool) return reject("ternary cond not bool");
@@ -2062,7 +2579,18 @@ namespace jittor
                 const char *name = op->name();
                 if (std::strcmp(name, "binary") == 0)
                 {
-                    if (!binary_intrinsic(op->ns) && !compare_cmpmode(op->ns))
+                    if (op->ns == ns_pow)
+                    {
+                        if (op->inputs().size() != 2 || op->input(0) == op->input(1)
+                            || op->input(0)->dtype() != op->output(0)->dtype()
+                            || !is_supported_float(op->output(0)->dtype()))
+                            return reject("binary pow");
+                        auto pf1 = producer.find(op->input(1));
+                        if (pf1 == producer.end() || !const_info[pf1->second].valid
+                            || !const_info[pf1->second].is_exact_two)
+                            return reject("binary pow");
+                    }
+                    else if (!binary_intrinsic(op->ns) && !compare_cmpmode(op->ns))
                         return reject((string("binary ") + op->ns.to_cstring()).c_str());
                 }
                 else if (std::strcmp(name, "unary") == 0)
@@ -2103,15 +2631,11 @@ namespace jittor
                         return reject("output is a strided view");
             }
 
-            // Topological order over the group.
-            std::unordered_map<Var *, int> producer;
-            for (int i = 0; i < nn; i++) producer[ops[i]->output(0)] = i;
-
             int64 numel = (reduce_op_idx >= 0) ? (red_rows * red_width) : -1;
             for (int i = 0; i < nn; i++)
             {
                 Op *op = ops[i];
-                if (std::strcmp(op->name(), "array") == 0) continue;
+                if (std::strcmp(op->name(), "array") == 0 || is_scalar_one[i]) continue;
                 if (is_reduce_op[i])
                 {
                     Var *rx = op->input(0);
@@ -2141,36 +2665,6 @@ namespace jittor
             }
             if (numel <= 0 || numel > (int64)0x7fffffff) return reject("element count out of range");
 
-            vector<int> indeg(nn, 0);
-            vector<vector<int>> succ(nn);
-            for (int i = 0; i < nn; i++)
-                for (Var *v : ops[i]->inputs())
-                {
-                    auto f = producer.find(v);
-                    if (f == producer.end()) continue;
-                    succ[f->second].push_back(i);
-                    indeg[i]++;
-                }
-            // Every reduce node must be terminal (no in-group consumer).
-            for (int ri : reduce_op_idxs)
-                if (!succ[ri].empty())
-                    return reject("non-terminal reduce node");
-
-            vector<int> order;
-            order.reserve(nn);
-            std::queue<int> q;
-            for (int i = 0; i < nn; i++) if (indeg[i] == 0) q.push(i);
-            while (!q.empty())
-            {
-                int i = q.front(); q.pop();
-                order.push_back(i);
-                for (int j : succ[i]) if (--indeg[j] == 0) q.push(j);
-            }
-            if ((int)order.size() != nn) return reject("cyclic group");
-
-            vector<int> pos(nn, -1);
-            for (int k = 0; k < nn; k++) pos[order[k]] = k;
-
             plan.nodes.assign(nn, Node());
             plan.inputs.clear();
             plan.input_period.clear();
@@ -2192,22 +2686,27 @@ namespace jittor
             int n_out = 0;
             for (int k = 0; k < nn; k++)
             {
-                Op *op = ops[order[k]];
+                const int orig_i = order[k];
+                Op *op = ops[orig_i];
                 Node &nd = plan.nodes[k];
                 nd.kind = classify(op);
                 nd.ns = op->ns;
-                nd.op_idx = order[k];
+                nd.op_idx = orig_i;
                 nd.nin = (int)op->inputs().size();
                 nd.src[0] = nd.src[1] = nd.src[2] = 0;
+                nd.is_const_folded = const_info[orig_i].valid;
+                nd.is_nonfloat_const = is_nonfloat_const[orig_i];
+                nd.is_scalar_one = is_scalar_one[orig_i];
+                nd.is_exact_two = const_info[orig_i].is_exact_two;
+                nd.cval = const_info[orig_i].fval;
+                nd.const_raw_bits = const_info[orig_i].raw_bits;
                 Var *out = op->output(0);
                 if (nd.kind == kConst)
                 {
-                    ArrayOp *aop = static_cast<ArrayOp *>(op);
                     if (nd.nin != 0) return reject("constant arity");
                     if (out->mem_ptr) return reject("materialized constant");
                     nd.dtype = out->dtype();
                     nd.round = false;
-                    nd.cval = array_scalar_value(aop);
                     nd.out_mat = -1;
                     continue;
                 }
@@ -2219,7 +2718,7 @@ namespace jittor
                 {
                     auto f = producer.find(op->input(0));
                     if (f != producer.end()) {
-                        if (plan.nodes[pos[f->second]].kind != kConst)
+                        if (!plan.nodes[pos[f->second]].is_const_folded)
                             return reject("broadcast of a non-constant");
                     } else if (op->input(0)->num != 1) {
                         if (broadcast_op_trailing_period(
@@ -2230,7 +2729,7 @@ namespace jittor
                     }
                 }
                 nd.dtype = out->dtype();
-                nd.round = plan.widen && is_2byte(nd.dtype)
+                nd.round = !nd.is_const_folded && plan.widen && is_2byte(nd.dtype)
                     && nd.kind != kCopy && nd.kind != kCompare && nd.kind != kReduce;
                 if (std::strcmp(op->name(), "unary") == 0 && op->ns == ns_cast
                         && op->input(0)->dtype() == out->dtype())
@@ -2437,13 +2936,18 @@ namespace jittor
                 if (nd.kind == kConst)
                 {
                     ArrayOp *aop = static_cast<ArrayOp *>(op);
-                    if (out->num != 1 || out->dtype() != nd.dtype) return false;
-                    if (!aop->host_value_known()) return false;
-                    if (array_scalar_value(aop) != nd.cval) return false;
+                    if (out->num != 1 || out->dtype() != nd.dtype || out->mem_ptr || out->allocator)
+                        return false;
+                    HostScalarVal hs = extract_host_scalar(aop);
+                    if (!hs.valid || hs.raw_bits != nd.const_raw_bits) return false;
                     continue;
                 }
                 if (out->dtype() != nd.dtype) return false;
-                if (nd.kind != kReduce)
+                if (nd.is_scalar_one)
+                {
+                    if (out->num != 1 || out->mem_ptr || out->allocator) return false;
+                }
+                else if (nd.kind != kReduce)
                 {
                     if (out->num != numel && numel >= 0) return false;
                     if (numel < 0) numel = out->num;
@@ -2593,6 +3097,7 @@ namespace jittor
                 Var *ov = op->output(0);
                 mix((uint64)ov->dtype().index());
                 mix((uint64)(ov->mem_ptr ? 1u : 0u));
+                mix((uint64)(ov->num == 1 ? 1u : 0u));
                 if (std::strcmp(op->name(), "reduce") == 0)
                 {
                     auto *rop = static_cast<ReduceOp *>(op);
@@ -2602,13 +3107,9 @@ namespace jittor
                 if (std::strcmp(op->name(), "array") == 0)
                 {
                     auto *aop = static_cast<ArrayOp *>(op);
-                    if (ov->num == 1 && (ov->dtype() == ns_float32 || ov->dtype() == ns_float16 || ov->dtype() == ns_bfloat16))
-                    {
-                        double val = array_scalar_value(aop);
-                        uint64 bits = 0;
-                        std::memcpy(&bits, &val, sizeof(bits));
-                        mix(bits);
-                    }
+                    HostScalarVal hs = extract_host_scalar(aop);
+                    if (hs.valid)
+                        mix(hs.raw_bits);
                 }
             }
             return h;

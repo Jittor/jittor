@@ -69,14 +69,17 @@ def apply_post(root, state, prefix, recurse):
         return state
     for name, module in _postorder(root, recurse):
         path = prefix + name + ("." if name else "")
+        local_state = state
         for hook, options in _hooks(module, "_state_dict_hooks"):
-            result = hook(module, state, path, _metadata(state, path, module))
+            result = hook(module, local_state, path, _metadata(local_state, path, module))
             if result is not None:
                 if not options.get("allow_return", True):
                     raise RuntimeError("state_dict post-hook must return None")
                 if not isinstance(result, Mapping):
                     raise TypeError("state_dict hook must return a mapping or None")
-                state = result
+                local_state = result
+        if module is root and not name:
+            state = local_state
     return state
 
 
@@ -114,10 +117,16 @@ def has_load_post_hooks(root):
     return any(bool(module.__dict__.get("_load_state_dict_post_hooks")) for _, module in _walk(root))
 
 
+def apply_module_load_post(module, incompatible_keys):
+    if not _enabled.get():
+        return
+    for hook, _options in _hooks(module, "_load_state_dict_post_hooks"):
+        hook(module, incompatible_keys)
+
+
 def apply_load_post(root, incompatible_keys):
     if not _enabled.get():
         return
-    from .module import _walk
-    for _, module in _walk(root):
+    for _, module in _postorder(root, True):
         for hook, _options in _hooks(module, "_load_state_dict_post_hooks"):
             hook(module, incompatible_keys)

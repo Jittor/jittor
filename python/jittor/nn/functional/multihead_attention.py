@@ -13,6 +13,19 @@ def _append_mask_column(mask):
     return jt.concat([mask, jt.zeros(shape, dtype=mask.dtype)], dim=-1)
 
 
+_C10_DTYPE_NAMES = {
+    "float16": "c10::Half",
+    "bfloat16": "c10::BFloat16",
+    "float32": "float",
+    "float64": "double",
+}
+
+
+def _c10_dtype_name(dtype):
+    name = _jittor_dtype_name(dtype)
+    return _C10_DTYPE_NAMES.get(name, name)
+
+
 def _validate_mask_dtype(mask, name):
     if mask is None:
         return
@@ -322,32 +335,41 @@ def multi_head_attention_forward(
             output = output.squeeze(1)
         return output, None
 
-    q = q * (float(head_dim) ** -0.5)
-    scores = jt.nn.matmul(q, k.transpose(1, 2))
-    negative = jt.array(float("-inf")).cast(scores.dtype)
+    merged_mask = None
     if attn_mask is not None:
         if _jittor_dtype_name(attn_mask.dtype) == "bool":
-            scores = jt.ternary(
-                attn_mask,
-                negative.broadcast(scores.shape),
-                scores,
-            )
+            zero = jt.zeros(attn_mask.shape, dtype=q.dtype)
+            merged_mask = jt.ternary(attn_mask, zero + float("-inf"), zero)
         else:
-            scores = scores + attn_mask
+            merged_mask = attn_mask
+        if merged_mask.ndim == 2:
+            merged_mask = merged_mask.unsqueeze(0)
     if key_padding_mask is not None:
-        scores = scores.reshape(batch_size, num_heads, target_length, source_length)
-        padding = key_padding_mask.reshape(batch_size, 1, 1, source_length).broadcast(
-            [batch_size, num_heads, target_length, source_length]
-        )
         if _jittor_dtype_name(key_padding_mask.dtype) == "bool":
-            scores = jt.ternary(
-                padding,
-                negative.broadcast(scores.shape),
-                scores,
-            )
+            zero = jt.zeros(key_padding_mask.shape, dtype=q.dtype)
+            kpm_bias = jt.ternary(key_padding_mask, zero + float("-inf"), zero)
         else:
-            scores = scores + padding
-        scores = scores.reshape(batch_size * num_heads, target_length, source_length)
+            kpm_bias = key_padding_mask
+        kpm_bias = (
+            kpm_bias.reshape(batch_size, 1, 1, source_length)
+            .broadcast([batch_size, num_heads, 1, source_length])
+            .reshape(batch_size * num_heads, 1, source_length)
+        )
+        merged_mask = kpm_bias if merged_mask is None else merged_mask + kpm_bias
+    if merged_mask is not None:
+        m_dt = _jittor_dtype_name(merged_mask.dtype)
+        q_dt = _jittor_dtype_name(q.dtype)
+        k_dt = _jittor_dtype_name(k.dtype)
+        if m_dt != q_dt or m_dt != k_dt:
+            raise RuntimeError(
+                "Input dtypes must be the same, got: input {}, batch1: {}, batch2: {}".format(
+                    _c10_dtype_name(m_dt), _c10_dtype_name(q_dt), _c10_dtype_name(k_dt)
+                )
+            )
+    q = q * (float(head_dim) ** -0.5)
+    scores = jt.nn.matmul(q, k.transpose(1, 2))
+    if merged_mask is not None:
+        scores = scores + merged_mask
 
     weights = jt.nn.softmax(scores, dim=-1)
     if dropout_probability > 0.0 and training:

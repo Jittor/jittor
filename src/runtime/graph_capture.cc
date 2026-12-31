@@ -292,6 +292,48 @@ int64 graph_host_prefix_bytes(const vector<VarHolder*>& roots, bool dynamic) {
     return prefix ? prefix->bytes : -1;
 }
 
+vector<int64> graph_host_prefix_boundary_ids(const vector<VarHolder*>& roots, bool dynamic) {
+    auto prefix = find_host_prefix(roots, dynamic);
+    if (!prefix) return {};
+    std::unordered_set<Var*> boundary_set(prefix->roots.begin(), prefix->roots.end());
+    vector<int64> ids;
+    std::unordered_set<int64> emitted;
+    auto record = [&](Var* v) {
+        if (v && emitted.insert(v->id).second) ids.push_back(v->id);
+    };
+    for (Var* r : prefix->roots) record(r);
+    // Also include any root that only reaches prefix boundaries/finished leaves
+    // through zero-launch ops (e.g. view/reshape of a host-prefix DeviceCopyOp
+    // output), so step capture copies into a dedicated graph output buffer
+    // instead of aliasing prefix staging with zero recorded device work.
+    for (auto* holder : roots) {
+        Var* v = holder ? holder->var : nullptr;
+        if (!v || emitted.count(v->id)) continue;
+        vector<Var*> stack{v};
+        std::unordered_set<Var*> visited;
+        bool hits_boundary = false;
+        bool has_device_launch = false;
+        while (!stack.empty()) {
+            Var* cur = stack.back();
+            stack.pop_back();
+            if (!visited.insert(cur).second) continue;
+            if (boundary_set.count(cur)) {
+                hits_boundary = true;
+                continue;
+            }
+            Op* op = cur->input();
+            if (cur->is_finished() || !op) continue;
+            if (!graph_capture_launches_nothing(op)) {
+                has_device_launch = true;
+                break;
+            }
+            for (Var* inp : op->inputs()) stack.push_back(inp);
+        }
+        if (hits_boundary && !has_device_launch) record(v);
+    }
+    return ids;
+}
+
 bool graph_dynamic_condition_supported(Var* condition) {
     HostPrefix prefix;
     std::unordered_set<Var*> seen;

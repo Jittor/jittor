@@ -160,7 +160,47 @@ def _tuple(value, ndim):
     return (value,) * ndim if isinstance(value, int) else tuple(value)
 
 
+_ORIG_JT_CONV_TRANSPOSE2D = None
+_ACL_TRY_EAGER_CONV_TRANSPOSE2D = None
+_ORIG_TENSOR_TF = None
+_ORIG_PARAM_TF = None
+
+
 def _transpose_forward(self, input, output_size=None):
+    if (output_size is None
+            and self._torch_conv_name == 'conv_transpose2d'
+            and _ACL_TRY_EAGER_CONV_TRANSPOSE2D is not None
+            and _cuda_api._torch_function_override is _original_override
+            and _with_batch is _original_with_batch
+            and getattr(self._torch_conv_namespace, 'conv_transpose2d', None) is conv_transpose2d
+            and jt.nn.conv_transpose2d is _ORIG_JT_CONV_TRANSPOSE2D):
+        weight = self.weight
+        bias = self.bias
+        tensor, parameter = _tensor_type, _parameter_type
+        x_t, w_t = type(input), type(weight)
+        b_t = type(bias) if bias is not None else w_t
+        if ((x_t is tensor or x_t is parameter)
+                and (w_t is tensor or w_t is parameter)
+                and (b_t is tensor or b_t is parameter)
+                and getattr(tensor, '__torch_dispatch__', None) is None
+                and getattr(parameter, '__torch_dispatch__', None) is None
+                and tensor.__dict__.get('__torch_function__') is _ORIG_TENSOR_TF
+                and parameter.__dict__.get('__torch_function__') is _ORIG_PARAM_TF):
+            s = self.stride
+            p = self.padding
+            op = self.output_padding
+            d = self.dilation
+            groups = self.groups if hasattr(self, 'groups') else self.group
+            fast = _ACL_TRY_EAGER_CONV_TRANSPOSE2D(
+                input, weight, bias,
+                (s, s) if type(s) is int else s,
+                (p, p) if type(p) is int else p,
+                (op, op) if type(op) is int else op,
+                (d, d) if type(d) is int else d,
+                groups,
+            )
+            if fast is not None:
+                return fast
     ndim = self.weight.ndim - 2
     padding = self.output_padding
     if output_size is not None:
@@ -212,9 +252,25 @@ def _publish(target, name, fn, *, replacing=None):
 
 
 def install(ctx):
-    global _tensor_type, _parameter_type
+    global _tensor_type, _parameter_type, _ORIG_JT_CONV_TRANSPOSE2D, _ACL_TRY_EAGER_CONV_TRANSPOSE2D, _ORIG_TENSOR_TF, _ORIG_PARAM_TF
+    _ORIG_JT_CONV_TRANSPOSE2D = jt.nn.conv_transpose2d
+    from jittor.nn.functional.convolution_transpose import _try_eager_conv_transpose2d
     nn = ctx.target_namespace.nn
     _tensor_type, _parameter_type = nn.Module._frontend_tensor_type, nn.Parameter
+    _ORIG_TENSOR_TF = _tensor_type.__dict__.get('__torch_function__')
+    _ORIG_PARAM_TF = _parameter_type.__dict__.get('__torch_function__')
+    _has_eager_ct2d = (
+        getattr(jt.core, '_acl_eager_conv_transpose2d', None) is not None
+        or (getattr(jt.compiler, 'has_cuda', False) and not getattr(jt.compiler, 'has_rocm', False))
+    )
+    _ACL_TRY_EAGER_CONV_TRANSPOSE2D = (
+        _try_eager_conv_transpose2d
+        if (_has_eager_ct2d
+            and _ORIG_TENSOR_TF is not None
+            and _original_override(_tensor_type) is None
+            and _original_override(_parameter_type) is None)
+        else None
+    )
     for name, fn, transposed in (
         ('Conv1d', conv1d, False), ('Conv2d', conv2d, False), ('Conv3d', conv3d, False),
         ('ConvTranspose1d', conv_transpose1d, True), ('ConvTranspose2d', conv_transpose2d, True),
@@ -227,3 +283,22 @@ def install(ctx):
         if not transposed:
             cls._conv_forward = _conv_forward
         cls.forward = cls.execute = _transpose_forward if transposed else _forward
+    cfg_ct2d = getattr(jt.core, '_configure_compat_conv_transpose2d_fast', None)
+    if cfg_ct2d is not None:
+        if (getattr(jt.compiler, 'has_cuda', False)
+                and not getattr(jt.compiler, 'has_rocm', False)
+                and _ACL_TRY_EAGER_CONV_TRANSPOSE2D is not None):
+            from jittor.nn.functional import convolution_transpose as _ct_mod
+            from jittor._runtime import dispatch as _disp_mod
+            from jittor._runtime.backend_libraries import get_library as _get_lib
+            cfg_ct2d((
+                _transpose_forward, conv_transpose2d, _ORIG_JT_CONV_TRANSPOSE2D,
+                nn.functional, jt.nn, _tensor_type, _parameter_type,
+                _ORIG_TENSOR_TF, _ORIG_PARAM_TF, _cuda_api, _original_override,
+                globals(), _original_with_batch, _disp_mod,
+                _ct_mod._ORIG_SELECT_KERNEL, _ct_mod._ORIG_DISPATCH_CONTEXT,
+                _ct_mod._ORIG_BACKEND_OF, _get_lib, _ct_mod,
+                _ct_mod._cuda_conv_transpose2d_sole_stock,
+            ))
+        else:
+            cfg_ct2d(None)

@@ -184,9 +184,9 @@ VarPtr FastLossOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
             if (v_index == 0) {
                 return finish(make_unary(make_binary(g, tf, ns_multiply).ptr, ns_negative));
             }
-            VarPtr st = make_binary(tf, num(1e-12f).ptr, ns_maximum);
-            VarPtr lt = make_unary(st.ptr, ns_log);
-            VarPtr d = make_binary(make_binary(lt.ptr, num(1.0f).ptr, ns_add).ptr, xf, ns_subtract);
+            VarPtr lt = make_unary(tf, ns_log);
+            VarPtr one_or_nan = make_binary(tf, tf, ns_divide);
+            VarPtr d = make_binary(make_binary(lt.ptr, one_or_nan.ptr, ns_add).ptr, xf, ns_subtract);
             return finish(make_binary(g, d.ptr, ns_multiply));
         }
         case 6: { // kl_div (log_target = True)

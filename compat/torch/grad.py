@@ -685,8 +685,8 @@ def _clip_grad_norm_device(grads, max_norm, norm_type=2.0,
     return total
 
 
-# Keep earlier import and pickle paths bound to the same implementation.
-from .gradcheck import (  # noqa: E402, F401
+from ._grad_hooks import (  # noqa: E402, F401
+    GradcheckError,
     _gradcheck_evaluate,
     _gradcheck_numpy,
     _gradcheck_outputs,
@@ -695,8 +695,8 @@ from .gradcheck import (  # noqa: E402, F401
     _gradcheck_unit_weights,
     _gradcheck_var,
     gradcheck,
+    gradgradcheck,
 )
-
 
 #: The automatic-mixed-precision family moved to :mod:`jittor.compat.torch.amp`
 #: when its stubs were replaced by real implementations (this module has an

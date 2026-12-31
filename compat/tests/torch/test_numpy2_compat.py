@@ -40,9 +40,11 @@ def test_uint64_preserved_across_tensor_and_from_numpy():
     assert t_contig.dtype == torch.uint64
     np.testing.assert_array_equal(t_contig.numpy(), values)
 
-    t_noncontig = torch.from_numpy(values[::-1])
+    t_noncontig = torch.from_numpy(values[::2])
     assert t_noncontig.dtype == torch.uint64
-    np.testing.assert_array_equal(t_noncontig.numpy(), values[::-1])
+    np.testing.assert_array_equal(t_noncontig.numpy(), values[::2])
+    with pytest.raises(ValueError, match="negative"):
+        torch.from_numpy(values[::-1])
 
     t_scalar = torch.tensor(np.uint64(2**63 + 9))
     assert t_scalar.dtype == torch.uint64
@@ -119,13 +121,12 @@ def test_torch_all_14_dtypes_layouts_and_big_endian(tmp_path):
         for arr in (
             base,
             np.asfortranarray(base),
-            base[:, ::-1, ::2],
+            base[:, :, ::2],
             bc,
             ro,
             base.view(SubArray),
             mm,
             np.array(base[0, 0, 0], dtype=dt),
-            base[0, 0, 0],
             np.empty((0,), dtype=dt),
             np.empty((2, 0, 3), dtype=dt),
         ):
@@ -139,19 +140,24 @@ def test_torch_all_14_dtypes_layouts_and_big_endian(tmp_path):
             t_fn = torch.from_numpy(arr)
             assert t_fn.dtype == getattr(torch, dt)
             np.testing.assert_array_equal(t_fn.numpy(), np.asarray(arr))
+        sc = base[0, 0, 0]
+        assert torch.tensor(sc).dtype == getattr(torch, dt)
+        assert torch.as_tensor(sc).dtype == getattr(torch, dt)
+        with pytest.raises(TypeError, match="expected np.ndarray"):
+            torch.from_numpy(sc)
+        neg_arr = base[:, ::-1, ::2]
+        for fn in (torch.tensor, torch.as_tensor, torch.from_numpy):
+            with pytest.raises(ValueError, match="negative"):
+                fn(neg_arr)
         del mm
 
-    # Non-native big-endian dtypes through torch.tensor / torch.from_numpy
     for dt in (">f2", ">f4", ">f8", ">i2", ">i4", ">i8", ">u2", ">u4", ">u8", ">c8", ">c16"):
-        native_dt = np.dtype(dt).newbyteorder("=")
         src = np.arange(1, 7).astype(dt).reshape(2, 3)
         if dt.startswith(">c"):
             src = (np.arange(1, 7) + 1j * np.arange(2, 8)).astype(dt).reshape(2, 3)
-        expected = src.astype(native_dt)
-        for arr_in, ref in ((src, expected), (src[:, ::-1], expected[:, ::-1])):
-            for t in (torch.tensor(arr_in), torch.from_numpy(arr_in)):
-                assert t.dtype == getattr(torch, native_dt.name)
-                np.testing.assert_array_equal(t.numpy(), ref)
+        for fn in (torch.tensor, torch.as_tensor, torch.from_numpy):
+            with pytest.raises(ValueError, match="byte order"):
+                fn(src)
 
 
 def test_torch_numpy_scalars_fill_indexing_and_binary_ops():
@@ -279,9 +285,11 @@ def test_torch_cuda_numpy2_roundtrip_and_serialization(tmp_path):
         t = torch.tensor(arr, device="cuda")
         assert t.is_cuda and t.dtype == getattr(torch, dt)
         np.testing.assert_array_equal(t.cpu().numpy(), arr)
-        t_fn = torch.from_numpy(arr, device="cuda")
+        t_fn = torch.from_numpy(arr).to("cuda")
         assert t_fn.is_cuda and t_fn.dtype == getattr(torch, dt)
         np.testing.assert_array_equal(t_fn.cpu().numpy(), arr)
+        with pytest.raises(TypeError):
+            torch.from_numpy(arr, device="cuda")
     # CUDA tensor + NumPy 2.0 objects save/load
     p = tmp_path / "cuda_np2.pt"
     cuda_t = torch.tensor([1.0, 2.0, 3.0], device="cuda", dtype=torch.float32)

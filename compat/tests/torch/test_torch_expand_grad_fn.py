@@ -29,7 +29,7 @@ class TestExpandGradFn(unittest.TestCase):
         view = self.param.expand_as(self.param)
         self.assertFalse(view.is_leaf)
         self.assertIsNotNone(view.grad_fn)
-        self.assertEqual(repr(view.grad_fn), "ExpandBackward")
+        self.assertEqual(repr(view.grad_fn), "ExpandBackward0")
         accumulator = view.grad_fn.next_functions[0][0]
         self.assertEqual(repr(accumulator), "AccumulateGrad")
         self.assertIs(accumulator.variable, self.param)
@@ -40,7 +40,7 @@ class TestExpandGradFn(unittest.TestCase):
     def test_expand_same_shape_and_negative_dims_are_views(self):
         for view in (self.param.expand(3), self.param.expand(-1)):
             self.assertFalse(view.is_leaf)
-            self.assertEqual(repr(view.grad_fn), "ExpandBackward")
+            self.assertEqual(repr(view.grad_fn), "ExpandBackward0")
 
     def test_widening_expand_keeps_its_native_grad_fn(self):
         base = torch.nn.Parameter(torch.ones(1, 3))
@@ -48,7 +48,7 @@ class TestExpandGradFn(unittest.TestCase):
         self.assertFalse(view.is_leaf)
         self.assertIsNotNone(view.grad_fn)
         # torch's own op name for a real broadcast; no synthetic view needed.
-        self.assertNotEqual(repr(view.grad_fn), "ExpandBackward")
+        self.assertNotEqual(repr(view.grad_fn), "ExpandBackward0")
 
     def test_accumulate_grad_hook_runs_when_grad_is_published(self):
         observed = []

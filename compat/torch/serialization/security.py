@@ -84,6 +84,8 @@ _SAFE_GLOBALS = frozenset((
     ("_codecs", "encode"),
     ("jittor.compat.torch.nested", "_rebuild_var_from_numpy"),
     ("jittor.compat.torch.nested", "_rebuild_nested_tensor"),
+    ("jittor.compat.torch.nested", "_rebuild_strided_nested_tensor"),
+    ("jittor.compat.torch.nested", "_RaggedSymInt"),
     # ``torch.Size`` is implemented by the immutable tuple subclass
     # ``_TorchSize``. Portable checkpoints pickle the concrete class name,
     # so permit that exact value type as well as its public alias below.

@@ -4466,9 +4466,10 @@ uint64_t cuda_fast_ops_test_slice_write_vec16_count() {
 }
 
 // ============================================================================
-// Fused SwiGLU silu(x) * y (FP32 opmath for f32/f16/bf16)
+// Fused SwiGLU silu(x) * y (FP32 opmath for f32/f16/bf16; optional intermediate
+// FP16/BF16 SiLU boundary rounding for inference F.silu(x) * y fusion)
 // ============================================================================
-template <int DTYPE>
+template <int DTYPE, bool ROUND_SILU>
 __global__ void k_silu_mul_scalar(
     const void* __restrict__ xp, const void* __restrict__ yp, void* __restrict__ out, int64_t n
 ) {
@@ -4477,7 +4478,12 @@ __global__ void k_silu_mul_scalar(
          i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
         float vx = load_elem_f32<DTYPE>(xp, i);
         float vy = load_elem_f32<DTYPE>(yp, i);
-        float s = vx / (1.0f + ::expf(-vx));
+        float s = silu_f32(vx);
+        if constexpr (ROUND_SILU && DTYPE == 1) {
+            s = fp16_bits_to_f32(f32_to_fp16_bits(s));
+        } else if constexpr (ROUND_SILU && DTYPE == 2) {
+            s = bf16_bits_to_f32(f32_to_bf16_bits(s));
+        }
         store_elem_f32<DTYPE>(out, i, s * vy);
     }
 }
@@ -4491,15 +4497,15 @@ __global__ void k_silu_mul_f32_vec4(
         float4 a = xp[i];
         float4 b = yp[i];
         float4 r;
-        r.x = (a.x / (1.0f + ::expf(-a.x))) * b.x;
-        r.y = (a.y / (1.0f + ::expf(-a.y))) * b.y;
-        r.z = (a.z / (1.0f + ::expf(-a.z))) * b.z;
-        r.w = (a.w / (1.0f + ::expf(-a.w))) * b.w;
+        r.x = silu_f32(a.x) * b.x;
+        r.y = silu_f32(a.y) * b.y;
+        r.z = silu_f32(a.z) * b.z;
+        r.w = silu_f32(a.w) * b.w;
         out[i] = r;
     }
 }
 
-template <int IS_BF16>
+template <int IS_BF16, bool ROUND_SILU>
 __global__ void k_silu_mul_16f_vec8(
     const int4* __restrict__ xp, const int4* __restrict__ yp, int4* __restrict__ out, int64_t n8
 ) {
@@ -4515,8 +4521,12 @@ __global__ void k_silu_mul_16f_vec8(
         for (int j = 0; j < 8; ++j) {
             float vx = IS_BF16 ? bf16_bits_to_f32(ux[j]) : fp16_bits_to_f32(ux[j]);
             float vy = IS_BF16 ? bf16_bits_to_f32(uy[j]) : fp16_bits_to_f32(uy[j]);
-            float r = (vx / (1.0f + ::expf(-vx))) * vy;
-            uo[j] = IS_BF16 ? f32_to_bf16_bits(r) : f32_to_fp16_bits(r);
+            float s = silu_f32(vx);
+            if constexpr (ROUND_SILU) {
+                s = IS_BF16 ? bf16_bits_to_f32(f32_to_bf16_bits(s))
+                            : fp16_bits_to_f32(f32_to_fp16_bits(s));
+            }
+            uo[j] = IS_BF16 ? f32_to_bf16_bits(s * vy) : f32_to_fp16_bits(s * vy);
         }
         int4 res;
         memcpy(&res, uo, 16);
@@ -4524,7 +4534,20 @@ __global__ void k_silu_mul_16f_vec8(
     }
 }
 
-void cuda_fast_silu_mul(const void* x, const void* y, void* out, int64_t n, int dtype_id) {
+template <int DTYPE, bool ROUND_SILU>
+static void dispatch_silu_mul_16f(const void* x, const void* y, void* out, int64_t n, uintptr_t align) {
+    constexpr int IS_BF16 = (DTYPE == 2) ? 1 : 0;
+    if ((n & 7) == 0 && (align & 15u) == 0) {
+        int64_t n8 = n >> 3;
+        k_silu_mul_16f_vec8<IS_BF16, ROUND_SILU><<<grid_blocks(n8), 256, 0, fast_ops_stream()>>>(
+            static_cast<const int4*>(x), static_cast<const int4*>(y),
+            static_cast<int4*>(out), n8);
+    } else {
+        k_silu_mul_scalar<DTYPE, ROUND_SILU><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(x, y, out, n);
+    }
+}
+
+void cuda_fast_silu_mul(const void* x, const void* y, void* out, int64_t n, int dtype_id, int round_silu) {
     if (n <= 0) return;
     const uintptr_t align = reinterpret_cast<uintptr_t>(x)
                           | reinterpret_cast<uintptr_t>(y)
@@ -4536,30 +4559,17 @@ void cuda_fast_silu_mul(const void* x, const void* y, void* out, int64_t n, int 
                 static_cast<const float4*>(x), static_cast<const float4*>(y),
                 static_cast<float4*>(out), n4);
         } else {
-            k_silu_mul_scalar<0><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(x, y, out, n);
+            k_silu_mul_scalar<0, false><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(x, y, out, n);
         }
     } else if (dtype_id == 1) {
-        if ((n & 7) == 0 && (align & 15u) == 0) {
-            int64_t n8 = n >> 3;
-            k_silu_mul_16f_vec8<0><<<grid_blocks(n8), 256, 0, fast_ops_stream()>>>(
-                static_cast<const int4*>(x), static_cast<const int4*>(y),
-                static_cast<int4*>(out), n8);
-        } else {
-            k_silu_mul_scalar<1><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(x, y, out, n);
-        }
+        if (round_silu) dispatch_silu_mul_16f<1, true>(x, y, out, n, align);
+        else dispatch_silu_mul_16f<1, false>(x, y, out, n, align);
     } else if (dtype_id == 2) {
-        if ((n & 7) == 0 && (align & 15u) == 0) {
-            int64_t n8 = n >> 3;
-            k_silu_mul_16f_vec8<1><<<grid_blocks(n8), 256, 0, fast_ops_stream()>>>(
-                static_cast<const int4*>(x), static_cast<const int4*>(y),
-                static_cast<int4*>(out), n8);
-        } else {
-            k_silu_mul_scalar<2><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(x, y, out, n);
-        }
+        if (round_silu) dispatch_silu_mul_16f<2, true>(x, y, out, n, align);
+        else dispatch_silu_mul_16f<2, false>(x, y, out, n, align);
     }
     checkCudaErrors(cudaGetLastError());
 }
-
 namespace {
 
 __global__ void k_sum_lastdim_warp_f32(

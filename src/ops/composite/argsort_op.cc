@@ -16,6 +16,7 @@
 #include "runtime/tensor_placement.h"
 #include "ops/op_register.h"
 #include "ops/composite/op_capability.h"
+#include "type/fp_class_compute.h"
 namespace jittor {
 
 #ifndef JIT
@@ -163,6 +164,8 @@ void ArgsortOp::jit_prepare(JK& jk) {
     jk << "«XDIM=" << JK::hex(x->shape.size());
     jk << "«DIM=" << JK::hex(dim);
     jk << "«CMP:" << (descending ? '>' : '<');
+    jk << "«DESC:" << (descending ? '1' : '0');
+    jk << "«IS_FLOAT:" << (x->dtype().is_float() ? '1' : '0');
     jk << "«STABLE:" << (stable ? '1' : '0');
 }
 
@@ -189,7 +192,21 @@ void ArgsortOp::jit_run() {
             tempx[i@DIM] = xp[xid];
             tempy[i@DIM] = i@DIM;
         }
-        @if(STABLE,std::stable_sort,std::sort)(tempy.begin(), tempy.end(), [&](Ty i, Ty j) -> bool { return tempx[i]@CMP@@tempx[j]; });
+        @if(STABLE,std::stable_sort,std::sort)(tempy.begin(), tempy.end(), [&](Ty i, Ty j) -> bool {
+            @if(IS_FLOAT,
+                const Tx a = tempx[i];
+                const Tx b = tempx[j];
+                const bool a_nan = _fp_isnan(a);
+                const bool b_nan = _fp_isnan(b);
+                if (a_nan || b_nan) {
+                    if (a_nan && b_nan) return false;
+                    @if(DESC, return a_nan;, return b_nan;)
+                }
+                return a@CMP@@b;
+            ,
+                return tempx[i]@CMP@@tempx[j];
+            )
+        });
 
         for (index_t i@DIM=0; i@DIM < xshape@DIM; i@DIM++){
             auto xid = @for(d, 0, XDIM, + i@d * xstride@d);
