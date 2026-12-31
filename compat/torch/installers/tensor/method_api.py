@@ -99,9 +99,42 @@ def _dtype_get(self):
     return cls._frontend_dtype_objects.get(name, name)
 
 
+_INTERNAL_NUMPY_EXPORT_DEPTH = [0]
+
+
+@contextlib.contextmanager
+def _internal_numpy_export_scope():
+    _INTERNAL_NUMPY_EXPORT_DEPTH[0] += 1
+    try:
+        yield
+    finally:
+        _INTERNAL_NUMPY_EXPORT_DEPTH[0] -= 1
+
+
+def _internal_host_numpy(self):
+    _context = get_install_context(_owner.jt)
+    _native = _context.state["tensor_native_api"]
+    _native_numpy = _native["_native_numpy"]
+    src = self
+    if (not getattr(src, "is_finished", True)
+            and getattr(src, "_pending_host_copy", False)
+            and not src._is_view()
+            and src._producer_op() == "device_copy"):
+        inputs = src._inputs()
+        if len(inputs) == 1:
+            orig = inputs[0]
+            if (orig._storage_is_contiguous() and tuple(orig.shape) == tuple(src.shape)
+                    and orig.dtype == src.dtype):
+                src = orig
+    out = _native_numpy(src.detach())
+    if (self.ndim == 0 or getattr(self, "_torch_0d", False)) and getattr(out, "size", 0) == 1:
+        return out.reshape(())
+    return out
+
+
 def _numpy_data_value(value):
     if isinstance(value, _NativeVar):
-        return value.numpy()
+        return _internal_host_numpy(value)
     if isinstance(value, tuple):
         return tuple(_numpy_data_value(item) for item in value)
     if isinstance(value, list):
@@ -390,6 +423,11 @@ def _basic_assignment_rank(index, ndim):
 
 
 def _torch_setitem(self, slices, value):
+    _torch_setitem_impl(self, slices, value)
+    return None
+
+
+def _torch_setitem_impl(self, slices, value):
     if slices is False:
         return self
     if _try_captured_indexed_store(self, slices, value):
@@ -3292,29 +3330,73 @@ def _var_detach_inplace(self):
     return self
 
 
+_NUMPY_EXPORT_DTYPES = {
+    "bool": "bool",
+    "uint8": "uint8",
+    "int8": "int8",
+    "uint16": "uint16",
+    "int16": "int16",
+    "uint32": "uint32",
+    "int32": "int32",
+    "uint64": "uint64",
+    "int64": "int64",
+    "float16": "float16",
+    "float32": "float32",
+    "float64": "float64",
+    "complex64": "complex64",
+    "complex128": "complex128",
+}
+
+
 def _var_numpy(self, *, force=False):
-    _context = get_install_context(_owner.jt)
-    _native = _context.state["tensor_native_api"]
-    _native_numpy = _native['_native_numpy']
-    src = self
-    if (not getattr(src, "is_finished", True)
-            and getattr(src, "_pending_host_copy", False)
-            and not src._is_view()
-            and src._producer_op() == "device_copy"):
-        inputs = src._inputs()
-        if len(inputs) == 1:
-            orig = inputs[0]
-            # A strided source needs packing. Let the pending host copy do
-            # that in bulk instead of indexing each element in the converter.
-            if (orig._storage_is_contiguous() and tuple(orig.shape) == tuple(src.shape)
-                    and orig.dtype == src.dtype):
-                src = orig
-    if force:
-        src = src.detach()
-    out = _native_numpy(src)
-    if getattr(self, "_torch_0d", False) and getattr(out, "size", 0) == 1:
-        return out.reshape(())
-    return out
+    if _INTERNAL_NUMPY_EXPORT_DEPTH[0] > 0:
+        return _internal_host_numpy(self)
+    import ctypes as _ctypes
+    np = _owner.np
+    dt_name = _jittor_dtype_name(self.dtype)
+    if getattr(self, "_is_meta", False):
+        raise TypeError(
+            "can't convert meta device type tensor to numpy. Use Tensor.cpu() to copy the tensor to host memory first."
+        )
+    if not force:
+        if _is_cuda(self):
+            raise TypeError(
+                f"can't convert {self.device} device type tensor to numpy. "
+                "Use Tensor.cpu() to copy the tensor to host memory first."
+            )
+        if bool(getattr(self, "requires_grad", False)):
+            raise RuntimeError(
+                "Can't call numpy() on Tensor that requires grad. Use tensor.detach().numpy() instead."
+            )
+    if dt_name not in _NUMPY_EXPORT_DTYPES:
+        pretty = "BFloat16" if dt_name == "bfloat16" else dt_name
+        raise TypeError(f"Got unsupported ScalarType {pretty}")
+    np_dt = np.dtype(_NUMPY_EXPORT_DTYPES[dt_name])
+    src = self.detach() if force else self
+    if force and _is_cuda(src):
+        src = src.cpu()
+        return _internal_host_numpy(src).astype(np_dt, copy=False)
+    # Materialize host memory and build a zero-copy strided ndarray view.
+    src.sync()
+    is_0d = src.ndim == 0 or (getattr(self, "_torch_0d", False) and int(src.numel()) == 1 and len(src.shape) <= 1)
+    shape = () if is_0d else tuple(int(s) for s in src.shape)
+    if int(src.numel()) == 0:
+        return np.empty(shape, dtype=np_dt)
+    ptr = int(src._storage_address)
+    if ptr == 0:
+        return np.empty(shape, dtype=np_dt)
+    itemsize = int(np_dt.itemsize)
+    if is_0d:
+        byte_strides = ()
+        max_byte = itemsize
+    else:
+        elem_strides = tuple(int(st) for st in src.stride())
+        byte_strides = tuple(st * itemsize for st in elem_strides)
+        max_elem = sum((d - 1) * max(0, st) for d, st in zip(shape, elem_strides) if d > 1)
+        max_byte = (max_elem + 1) * itemsize
+    raw_buf = (_ctypes.c_char * max(1, max_byte)).from_address(ptr)
+    raw_buf._keepalive_tensor = src
+    return np.ndarray(shape=shape, dtype=np_dt, buffer=raw_buf, offset=0, strides=byte_strides)
 
 
 def _var_item(self):
@@ -3735,7 +3817,7 @@ def _strided_index(size, stride, base):
     return idx.reshape(-1)
 
 
-def _set_(self, source, storage_offset=0, size=None, stride=None):
+def _set_(self, source=None, storage_offset=0, size=None, stride=None):
     """torch.Tensor.set_ -- re-point this tensor at `source`'s storage.
 
     `source` is a tensor or an untyped-storage carrier. jittor has no
@@ -3751,6 +3833,13 @@ def _set_(self, source, storage_offset=0, size=None, stride=None):
     the rest of a shared allocation does not, which is why each group is
     materialized from the tensor that owns its storage.
     """
+    if source is None:
+        target = get_install_context(_owner.jt).target_namespace
+        empty = target.empty((0,), dtype=self.dtype, device=self.device)
+        self._update(empty)
+        return self
+    if hasattr(source, "_untyped_storage") and getattr(source, "_untyped_storage", None) is not None:
+        source = source._untyped_storage
     base = getattr(source, "_var", source)
     if not isinstance(base, _NativeVar):
         raise TypeError("Tensor.set_ expects a Tensor or a storage, got %s"
@@ -6668,7 +6757,7 @@ def _api_tolist(self):
         array = guarded_array(self)
         if array is not None:
             return array.tolist()
-    return self.numpy().tolist()
+    return _internal_host_numpy(self).tolist()
 
 
 _FAST_CONTIGUOUS = None
@@ -6785,15 +6874,32 @@ def _api_is_signed(self):
 
 
 def _api_storage(self):
-    return _Storage(self)
+    from ..core import TypedStorage
+    return TypedStorage(_var=self, dtype=self.dtype)
 
 
 def _api_untyped_storage(self):
-    return _Storage(self)
+    from ..core import UntypedStorage
+    return UntypedStorage(_var=self)
+
+
+def _api_storage_type(self):
+    from ..core import _DTYPE_TO_STORAGE_CLS, FloatStorage
+    return _DTYPE_TO_STORAGE_CLS.get(_jittor_dtype_name(self.dtype), FloatStorage)
+
+
+def _api_resize_as_(self, the_template, memory_format=None):
+    if not isinstance(the_template, _NativeVar):
+        raise TypeError(
+            f"resize_as_(): argument 'the_template' (position 1) must be Tensor, not {type(the_template).__name__}"
+        )
+    return self.resize_(tuple(int(d) for d in the_template.shape), memory_format=memory_format)
 
 
 def _api_data_ptr(self):
     if getattr(self, "_is_meta", False):
+        return 0
+    if int(self._physical_storage_nbytes()) == 0:
         return 0
     _owner.jt.graph_replay_barrier("Tensor.data_ptr exposes storage to an external consumer")
     return int(self._storage_address)
@@ -6801,7 +6907,8 @@ def _api_data_ptr(self):
 
 def _api_share_memory(self):
     from ...frontend import share_tensor_memory
-    return share_tensor_memory(self)
+    with _internal_numpy_export_scope():
+        return share_tensor_memory(self)
 
 
 def _api_is_shared(self):
@@ -6900,12 +7007,159 @@ def _api_storage_offset(self):
 
 
 def _api_reduce_ex(self, protocol):
+    del protocol
     from ...frontend import reduce_tensor
-    return reduce_tensor(self)
+    with _internal_numpy_export_scope():
+        return reduce_tensor(self)
 
 
 def _api_reduce(self):
-    return (_owner._rebuild_var_from_numpy, (self.numpy(), _jittor_dtype_name(self.dtype)))
+    return (_owner._rebuild_var_from_numpy, (_internal_host_numpy(self), _jittor_dtype_name(self.dtype)))
+
+
+def _api_format(self, format_spec):
+    if self.ndim == 0 or (getattr(self, "_torch_0d", False) and int(self.numel()) == 1):
+        return self.item().__format__(format_spec)
+    if format_spec == "":
+        return str(self)
+    raise TypeError("unsupported format string passed to Tensor.__format__")
+
+
+def _api_int(self):
+    if int(self.numel()) != 1:
+        raise ValueError("only one element tensors can be converted to Python scalars")
+    if _jittor_dtype_name(self.dtype).startswith("complex"):
+        raise RuntimeError("value cannot be converted to type int64_t without overflow")
+    return int(self.item())
+
+
+def _api_float(self):
+    if int(self.numel()) != 1:
+        raise ValueError("only one element tensors can be converted to Python scalars")
+    if _jittor_dtype_name(self.dtype).startswith("complex"):
+        raise RuntimeError("value cannot be converted to type double without overflow")
+    return float(self.item())
+
+
+def _api_complex(self):
+    if int(self.numel()) != 1:
+        raise ValueError("only one element tensors can be converted to Python scalars")
+    return complex(self.item())
+
+
+def _api_copy(self):
+    if getattr(self, "_is_meta", False):
+        target = get_install_context(_owner.jt).target_namespace
+        res = _owner.jt.core.meta_empty(
+            list(self.shape), _jittor_dtype_name(self.dtype), list(self.stride())
+        )
+        out = target.Tensor(res) if not isinstance(res, target.Tensor) else res
+        if self.requires_grad:
+            out.requires_grad_(True)
+        return out
+    shp = tuple(int(s) for s in self.shape)
+    st = tuple(int(s) for s in self.stride())
+    off = int(self.storage_offset())
+    res = self.as_strided(shp, st, off)
+    if getattr(self, "_torch_0d", False):
+        res._torch_0d = True
+    return res
+
+
+def _api_deepcopy(self, memo):
+    if id(self) in memo:
+        return memo[id(self)]
+    if not self.is_leaf:
+        raise RuntimeError(
+            "Only Tensors created explicitly by the user (graph leaves) support the deepcopy protocol at the moment"
+        )
+    if getattr(self, "_is_meta", False):
+        from ...frontend import deepcopy_tensor
+        with _internal_numpy_export_scope():
+            return deepcopy_tensor(self, memo)
+    import copy as _pycopy
+    from ...frontend import set_requires_grad_raw
+    from ...tensor_object_state import TensorObjectState, get_tensor_object_state
+
+    target = get_install_context(_owner.jt).target_namespace
+    st_obj = _Storage(self)
+    phys_nbytes = st_obj.nbytes()
+    dsize = _storage_dsize(self)
+    dt_name = _jittor_dtype_name(self.dtype)
+    shp = tuple(int(s) for s in self.shape)
+    strides = tuple(int(s) for s in self.stride())
+    off = int(self.storage_offset())
+
+    with _owner.tensor_frontend(type(self), device=self.device, like=self):
+        if phys_nbytes == 0 or int(self.numel()) == 0 and off == 0:
+            new_flat = target.empty((0,), dtype=self.dtype, device=self.device)
+            if shp == (0,):
+                result = new_flat
+            else:
+                result = target.empty(shp, dtype=self.dtype, device=self.device)
+        else:
+            skey = ("_jt_deepcopy_storage", st_obj.data_ptr(), str(self.device), dt_name, phys_nbytes)
+            new_flat = memo.get(skey)
+            if new_flat is None:
+                flat_src = st_obj._flat_var()
+                if _jittor_dtype_name(flat_src.dtype) != dt_name:
+                    flat_cnt = phys_nbytes // dsize
+                    flat_src = _owner.jt.reinterpret_view(flat_src, (flat_cnt,), dt_name)
+                new_flat = flat_src.detach().clone()
+                new_flat = _NativeVar.stop_grad(new_flat)
+                memo[skey] = new_flat
+            if off == 0 and len(shp) == 1 and strides == (1,) and shp[0] == int(new_flat.numel()) and id(self) == id(st_obj._root_var()):
+                result = new_flat
+            else:
+                result = new_flat.as_strided(shp, strides, off).detach()
+                result = _NativeVar.stop_grad(result)
+        if type(result) is not type(self):
+            result = type(self)(result)
+            result = _NativeVar.stop_grad(result)
+        set_requires_grad_raw(_owner.jt, result, bool(self.requires_grad))
+        if result.requires_grad:
+            _register_leaf(result)
+
+    memo[id(self)] = result
+    raw_dict = dict(getattr(self, "__dict__", {}))
+    raw_dict.pop("_jittor_conv_filter", None)
+    raw_dict.pop("_torch_object_state", None)
+    raw_dict.pop("_numpy_base_ref", None)
+    if raw_dict:
+        result.__dict__.update(_pycopy.deepcopy(raw_dict, memo))
+    orig_state = get_tensor_object_state(self)
+    if orig_state is not None:
+        copied = TensorObjectState()
+        copied.scalar_marker = orig_state.scalar_marker
+        copied.force_cpu = orig_state.force_cpu
+        copied.force_cuda = orig_state.force_cuda
+        copied.retains_grad = orig_state.retains_grad
+        if orig_state.grad is not None:
+            copied.grad = _pycopy.deepcopy(orig_state.grad, memo)
+        result.__dict__["_torch_object_state"] = copied
+    return result
+
+
+def _api_dlpack_device(self):
+    from ..utilities import DLDeviceType
+    dev_t, dev_id = self.dlpack_device()
+    return (DLDeviceType(int(dev_t)), int(dev_id))
+
+
+def _api_dlpack(self, *, stream=None, max_version=None, dl_device=None, copy=None):
+    src = self
+    if dl_device is not None:
+        req_t, req_id = int(dl_device[0]), int(dl_device[1])
+        cur_t, cur_id = self.dlpack_device()
+        if (req_t, req_id) != (int(cur_t), int(cur_id)):
+            if req_t == 1:
+                src = self.detach().cpu()
+            elif req_t == 2:
+                src = self.detach().to(f"cuda:{req_id}")
+            else:
+                raise BufferError(f"Unsupported dl_device={dl_device} for __dlpack__")
+            return src.dlpack(stream=stream, max_version=max_version, dl_device=dl_device, copy=False if copy is True else copy)
+    return src.dlpack(stream=stream, max_version=max_version, dl_device=dl_device, copy=copy)
 
 
 def _api_is_nested(self):

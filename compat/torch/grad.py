@@ -586,11 +586,11 @@ def _gradcheck_outputs(value):
 
 
 def _gradcheck_numpy(tensor):
-    return np.array(tensor.detach().numpy(), dtype=np.float64, copy=True)
+    return np.array(tensor._jt_host_numpy(), dtype=np.float64, copy=True)
 
 
 def _gradcheck_real_vector(tensor):
-    arr = np.asarray(tensor.detach().numpy())
+    arr = np.asarray(tensor._jt_host_numpy())
     if np.iscomplexobj(arr):
         return np.concatenate([
             np.array(arr.real, dtype=np.float64, copy=True).reshape(-1),

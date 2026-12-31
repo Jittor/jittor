@@ -62,7 +62,18 @@ from .method_api import (
     _api_is_signed,
     _api_storage,
     _api_untyped_storage,
+    _api_storage_type,
+    _api_resize_as_,
     _api_data_ptr,
+    _api_format,
+    _api_int,
+    _api_float,
+    _api_complex,
+    _api_copy,
+    _api_deepcopy,
+    _api_dlpack,
+    _api_dlpack_device,
+    _internal_host_numpy,
     _api_share_memory,
     _api_is_shared,
     _api_is_contiguous,
@@ -776,10 +787,14 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     # .data_ptr() / .untyped_storage().nbytes() to detect shared/tied weights.
     # Expose the native allocation address so detached aliases and offset
     # views retain their shared storage identity.
-    if not hasattr(Var, "storage"):
-        Var.storage = _api_storage
-    if not hasattr(Var, "untyped_storage"):
-        Var.untyped_storage = _api_untyped_storage
+    Var.storage = _api_storage
+    Var.untyped_storage = _api_untyped_storage
+    Var.storage_type = _api_storage_type
+    Var.resize_as_ = _api_resize_as_
+    register_api_bindings(
+        Var, "torch.Tensor", ("storage_type", "resize_as_"),
+        Fidelity.APPROXIMATE, "Typed storage class query and template-shaped in-place resize.",
+    )
     Var.record_stream = _record_stream
     register_fidelity(
         "torch.Tensor.record_stream", _record_stream, Fidelity.APPROXIMATE,
@@ -835,12 +850,23 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     # so the stock reduce recurses forever (pickle re-reduces the Var arg). Make
     # Vars picklable by serializing through numpy + dtype (needed for Ray to
     # ship token tensors to reward actors, torch.multiprocessing, etc.).
+    Var._jt_host_numpy = _internal_host_numpy
     if not getattr(Var, "_reduce_wrapped", False):
         if Var is not _NativeVar:
-            from ...frontend import deepcopy_tensor, reduce_tensor
-            Var.__reduce__ = reduce_tensor
+            from .printing import format_torch_tensor
+            Var.__reduce__ = lambda self: _api_reduce_ex(self, 2)
             Var.__reduce_ex__ = _api_reduce_ex
-            Var.__deepcopy__ = deepcopy_tensor
+            Var.__repr__ = format_torch_tensor
+            Var.__str__ = format_torch_tensor
+            Var.__format__ = _api_format
+            Var.__int__ = _api_int
+            Var.__float__ = _api_float
+            Var.__complex__ = _api_complex
+            Var.__array_priority__ = 1000
+            Var.__copy__ = _api_copy
+            Var.__deepcopy__ = _api_deepcopy
+            Var.__dlpack__ = _api_dlpack
+            Var.__dlpack_device__ = _api_dlpack_device
         else:
             Var.__reduce__ = _api_reduce
         Var._reduce_wrapped = True

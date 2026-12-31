@@ -36,7 +36,7 @@ def _probe_eager_red():
 def corrcoef(x, *args, **kwargs):
     """Return a CPU NumPy correlation matrix as a Jittor tensor."""
     _owner = _get_owner()
-    result = _owner.np.corrcoef(x.float32().numpy())
+    result = _owner.np.corrcoef(x.float32()._jt_host_numpy())
     return _owner.jt.array(_owner.np.ascontiguousarray(result))
 
 

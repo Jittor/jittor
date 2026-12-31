@@ -1249,7 +1249,10 @@ class RemovableHandle:
         return False
 
 
-class DLDeviceType:
+import enum as _enum_dl
+
+
+class DLDeviceType(_enum_dl.IntEnum):
     """DLPack device type enum matching ``torch.utils.dlpack.DLDeviceType``."""
     kDLCPU = 1
     kDLCUDA = 2
@@ -1274,18 +1277,47 @@ def to_dlpack(tensor):
 
 def from_dlpack(ext_tensor, *, device=None, copy=None):
     """Import a tensor from a DLPack capsule or ``__dlpack__`` producer."""
+    import numpy as _np
     from ..frontend import tensor_frontend
     from ..types import _make_cpu_resident
+    from .tensor import _import_numpy_zero_copy, _is_non_overlapping_and_dense, _validate_numpy_array_for_torch
+
     target = get_install_context(jt).target_namespace
+    if isinstance(ext_tensor, _np.ndarray) and not ext_tensor.flags.writeable and copy in (None, False):
+        _validate_numpy_array_for_torch(ext_tensor, caller="from_dlpack")
+        result = _import_numpy_zero_copy(ext_tensor, warn_readonly=False)
+        if device is not None:
+            result = result.to(device=device)
+        result.requires_grad_(False)
+        return result
+
+    src_strides = None
+    if copy is True and isinstance(ext_tensor, jt.Var) and not ext_tensor._storage_is_contiguous() and int(ext_tensor.numel()) > 0:
+        src_strides = tuple(int(s) for s in ext_tensor.stride())
+    elif copy is True and isinstance(ext_tensor, _np.ndarray) and not ext_tensor.flags.c_contiguous and ext_tensor.size > 0:
+        itemsize = int(ext_tensor.dtype.itemsize)
+        if all(st >= 0 and st % itemsize == 0 for st in ext_tensor.strides):
+            src_strides = tuple(int(st // itemsize) for st in ext_tensor.strides)
+
     with tensor_frontend(target.Tensor, default_placement=False):
         result = jt.from_dlpack(ext_tensor, copy=copy)
         if not isinstance(result, target.Tensor):
             result = target.Tensor(result)
-            result.stop_grad()
+        result.stop_grad()
+        result.requires_grad_(False)
     if result.dlpack_device()[0] == DLDeviceType.kDLCPU:
         result = _make_cpu_resident(result, inplace=True)
     if device is not None:
         result = result.to(device=device)
+    if src_strides is not None and _is_non_overlapping_and_dense(tuple(int(d) for d in result.shape), src_strides):
+        shp = tuple(int(d) for d in result.shape)
+        max_elem = sum((d - 1) * st for d, st in zip(shp, src_strides) if d > 1)
+        buf = target.empty((max_elem + 1,), dtype=result.dtype, device=result.device)
+        strided = buf.as_strided(shp, src_strides, 0)
+        strided.copy_(result)
+        strided.requires_grad_(False)
+        return strided
+    result.requires_grad_(False)
     return result
 
 
@@ -1312,10 +1344,10 @@ def _to_numpy_for_compare(value):
     if isinstance(value, jt.Var):
         name = str(value.dtype)
         if "bfloat16" in name:
-            return value.float().numpy()
-        return value.numpy()
+            return value.float()._jt_host_numpy()
+        return value._jt_host_numpy() if hasattr(value, '_jt_host_numpy') else value.numpy()
     if hasattr(value, "numpy") and callable(value.numpy):
-        return value.numpy()
+        return value._jt_host_numpy() if hasattr(value, '_jt_host_numpy') else value.numpy()
     return np.asarray(value)
 
 

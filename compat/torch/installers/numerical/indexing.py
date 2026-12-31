@@ -172,11 +172,20 @@ def equal(a, b):
         raise NotImplementedError(
             f"Could not run 'aten::equal' with arguments from the '{backend}' backend."
         )
+    if not isinstance(a, (jt.Var, _NestedTensorBase)):
+        ta = type(a).__name__ if type(a).__module__ == "builtins" else f"{type(a).__module__}.{type(a).__qualname__}"
+        raise TypeError(f"equal(): argument 'input' (position 1) must be Tensor, not {ta}")
+    if not isinstance(b, (jt.Var, _NestedTensorBase)):
+        tb = type(b).__name__ if type(b).__module__ == "builtins" else f"{type(b).__module__}.{type(b).__qualname__}"
+        raise TypeError(f"equal(): argument 'other' (position 2) must be Tensor, not {tb}")
+    if isinstance(a, _NestedTensorBase) or isinstance(b, _NestedTensorBase):
+        return bool(a.equal(b)) if isinstance(a, _NestedTensorBase) else False
+    if a.device != b.device:
+        raise RuntimeError(
+            f"Expected all tensors to be on the same device, but got other is on {b.device}, "
+            f"different from other tensors on {a.device} (when checking argument in method wrapper_CUDA__equal)"
+        )
     try:
-        if isinstance(a, _NestedTensorBase) or isinstance(b, _NestedTensorBase):
-            return bool(a.equal(b)) if isinstance(a, _NestedTensorBase) else False
-        if not isinstance(a, jt.Var) or not isinstance(b, jt.Var):
-            return bool(a == b)
         if tuple(a.shape) != tuple(b.shape):
             return False
         if a.numel() == 0:
