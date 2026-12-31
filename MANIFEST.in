@@ -2046,6 +2046,7 @@ include src/runtime/rocm_precompiled_ops.h
 include src/runtime/runtime.cc
 include src/runtime/runtime.h
 include src/runtime/submission_pipeline.h
+include src/runtime/tensor_access.h
 include src/runtime/tensor_placement.cc
 include src/runtime/tensor_placement.h
 include src/runtime/tier0_ops.cc

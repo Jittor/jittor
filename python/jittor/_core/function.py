@@ -537,6 +537,29 @@ can also be None)::
         return cls()(*args, **kw)
 
 
+class _ZeroGradEdge(Function):
+    """Pass the value gradient through and emit zeros for an unused input."""
+
+    def execute(self, value, dependency):
+        self.dep_shape = tuple(dependency.shape)
+        self.dep_dtype = dependency.dtype
+        return Var.copy(value).start_grad()
+
+    def grad(self, dout):
+        import jittor as jt
+        from .var import device_scope_like
+
+        with device_scope_like(dout, prefer_reference=True):
+            return dout, jt.zeros(self.dep_shape, dtype=self.dep_dtype)
+
+
+def _with_zero_grad(value, dependency):
+    """Record a zero Jacobian without reading the possibly nonfinite input."""
+    if flags.no_grad or dependency.is_stop_grad():
+        return value
+    return _ZeroGradEdge.apply(value, dependency)
+
+
 class GradHooker(Function):
     def __init__(self, hook):
         self.hook = hook

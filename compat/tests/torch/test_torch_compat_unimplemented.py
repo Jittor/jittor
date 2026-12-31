@@ -617,6 +617,19 @@ class TestBackwardGradient(StubPolicyBase):
         np.testing.assert_allclose(x.grad.numpy(),
                                    2 * np.arange(4, dtype="float32"), rtol=1e-5)
 
+    def test_scalar_square_implicit_gradient(self):
+        x = torch.tensor(np.array(3.0, dtype="float32"), requires_grad=True)
+        (x * x).backward()
+        self.assertEqual(x.grad.shape, x.shape)
+        np.testing.assert_allclose(x.grad.numpy(), np.float32(6), rtol=1e-5)
+
+    def test_vector_square_explicit_unit_gradient(self):
+        values = np.arange(4, dtype="float32")
+        x = torch.tensor(values, requires_grad=True)
+        y = x * x
+        y.backward(gradient=torch.ones_like(y))
+        np.testing.assert_allclose(x.grad.numpy(), 2 * values, rtol=1e-5)
+
     def test_gradient_of_the_wrong_shape_is_rejected(self):
         x = torch.tensor(np.arange(4, dtype="float32"))
         x.requires_grad = True

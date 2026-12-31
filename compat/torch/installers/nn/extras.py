@@ -6,17 +6,20 @@ from ...fidelity import Fidelity, register_api_bindings
 import jittor as jt
 from ...context import registry_for
 from ..nn_init import _install_init_aliases
-from ...grad import _clip_grad_norm_device
 from ...nn_modules import install_module_namespace
 from ...types import _dtype_to_str
-from ...tensor_state import latest_optimizer
 from ....diagnostics import EXPECTED, swallowed
-from .... import fsdp_hooks as _fsdp_hooks
 from .... import collectives as _collectives
 
 from .module_methods import _install_module_methods
 from .rnn import _rnn_pad_sequence, PackedSequence, pack_padded_sequence, pad_packed_sequence
-from .norm_utils import _get_total_norm, _clip_grads_with_norm_
+from .norm_utils import (
+    _clip_grads_with_norm_,
+    _get_total_norm,
+    clip_grad_norm_,
+    clip_grad_value_,
+)
+
 
 from ..cuda.api import SDPBackend
 
@@ -133,19 +136,15 @@ from .extra_api import (
     _conv_reset_parameters,
     _embedding_reset_parameters,
     _flex_attention,
-    _grads_of,
     _l2_normalize,
     _layer_norm_reset_parameters,
     _lazy_batch_norm_init,
     _linear,
     _linear_reset_parameters,
-    _parameters_are_sharded,
     _resolve_parent,
     _unsupported_prune,
     _upsample,
     _upsample_bilinear,
-    clip_grad_norm_,
-    clip_grad_value_,
     embedding_init,
     embedding_from_pretrained,
     linear_init,

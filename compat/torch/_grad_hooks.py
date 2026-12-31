@@ -68,6 +68,7 @@ def _rebind_save_for_backward_tensors(ctx, tensors, var_type):
         return tensors
     out = []
     rebinds = None
+    aliases = None
     for t in tensors:
         if t is not None and (type(t) is var_type or isinstance(t, var_type)):
             c = origins.get(id(t)) if origins else None
@@ -83,7 +84,14 @@ def _rebind_save_for_backward_tensors(ctx, tensors, var_type):
                     if rebinds is None:
                         rebinds = {}
                     rebinds[t.id] = c.id
-                    out.append(c._alias())
+                    # Repeated saves of one holder must share its replacement.
+                    # Distinct holders can share a Var id, so key by Python identity.
+                    if aliases is None:
+                        aliases = {}
+                    key = id(t)
+                    if key not in aliases:
+                        aliases[key] = c._alias()
+                    out.append(aliases[key])
                     continue
         out.append(t)
     ctx._saved_tensors_rebound = True

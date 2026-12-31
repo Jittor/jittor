@@ -2520,12 +2520,7 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
                     total_norm->mem_ptr, scratch.ptr, out_is_f64 ? 1 : 0, order == 2 ? 1 : 0, order);
             }
         }
-        PyObjHolder norm_py(make_py_var_typed(
-            reinterpret_cast<PyTypeObject*>(result_type), move(total_norm), false));
-        if (!norm_py.obj) return nullptr;
-        PyObjHolder kind_py(PyLong_FromLong(out_kind));
-        if (!kind_py.obj) return nullptr;
-        return PyTuple_Pack(2, norm_py.obj, kind_py.obj);
+        return pack_clip_norm(result_type, move(total_norm), out_kind);
     }
 
     PyObjHolder grads_tuple(PyList_AsTuple(grads_obj));
@@ -2542,15 +2537,9 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
         PyObject* g_obj = PyTuple_GET_ITEM(grads_tuple.obj, i);
         if (!is_plain_frontend_var(g_obj) || has_blocking_torch_wrapper_state(g_obj, true)) Py_RETURN_NONE;
         auto* gh = GET_RAW_PTR(VarHolder, g_obj);
+        if (!can_write_clip_gradient(gh, no_grad_mode)) Py_RETURN_NONE;
         Var* gv = gh->var;
-        if (!gv || gv->is_meta) Py_RETURN_NONE;
-        if (!no_grad_mode
-                && (gh->get_requires_grad()
-                    || (!gv->is_stop_grad() && !gv->flag(VarFlags::_requires_grad_disabled))))
-            Py_RETURN_NONE;
-        if (gv->flag(VarFlags::_kept) || gv->flag(VarFlags::_execution_failed)
-                || !gv->is_contiguous() || gv->capture_owners
-                || (!gv->_outputs.empty() && var_outputs_block_inplace_write(gv)))
+        if (!gv->_outputs.empty() && var_outputs_block_inplace_write(gv))
             Py_RETURN_NONE;
         const NanoString dt = gv->dtype();
         if (dt == ns_float32) pre_f32 = true;
@@ -2594,12 +2583,10 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject* g_obj = PyTuple_GET_ITEM(grads_tuple.obj, i);
         auto* gh = GET_RAW_PTR(VarHolder, g_obj);
-        Var* gv = gh->var;
-        if (!gv || !holder_views_are_physical(gh)) Py_RETURN_NONE;
-        if (!gv->is_finished() || gv->flag(VarFlags::_kept)
-                || gv->flag(VarFlags::_execution_failed)
-                || !gv->is_contiguous())
+        if (!can_write_clip_gradient(gh, no_grad_mode) || !holder_views_are_physical(gh))
             Py_RETURN_NONE;
+        Var* gv = gh->var;
+        if (!gv->is_finished()) Py_RETURN_NONE;
         if (!check_var_self_writable_fast(gv)) Py_RETURN_NONE;
         if (PREDICT_BRANCH_NOT_TAKEN(gv->share_next != nullptr)) {
             if (!gv->mem_ptr || !gv->allocator) Py_RETURN_NONE;
@@ -2680,16 +2667,9 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
             mut_ptrs.data(), numels.data(), dtypes.data(), static_cast<int>(mut_ptrs.size()),
             total_norm->mem_ptr, out_is_f64 ? 3 : 0, max_norm, eps);
     }
-    for (VarHolder* gh : holders) {
-        gh->record_inplace_write();
-    }
+    record_clip_writes(holders);
     invalidate_collected_peer_versions(peer_versions_to_invalidate);
-    PyObjHolder norm_py(make_py_var_typed(
-        reinterpret_cast<PyTypeObject*>(result_type), move(total_norm), false));
-    if (!norm_py.obj) return nullptr;
-    PyObjHolder kind_py(PyLong_FromLong(out_kind));
-    if (!kind_py.obj) return nullptr;
-    return PyTuple_Pack(2, norm_py.obj, kind_py.obj);
+    return pack_clip_norm(result_type, move(total_norm), out_kind);
 #else
     (void)grads_obj; (void)max_norm; (void)eps; (void)result_type; (void)order;
     Py_RETURN_NONE;

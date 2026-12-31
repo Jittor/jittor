@@ -3,6 +3,24 @@
 import jittor as jt
 
 
+def _mark_norm_group(grad, state, entry, *, replicated=False):
+    """Attach only the mesh and extents, without retaining a parameter holder."""
+    group = None if replicated else getattr(state, "shard_group", None)
+    # Replicas and local-only units can omit the shard layout.
+    valid = None
+    if group is not None:
+        width = entry.shard_numel
+        if getattr(state, "true_fsdp_flat", False):
+            # Flat entry slices are already restricted to the local overlap.
+            valid = width
+        else:
+            remaining = entry.numel - int(getattr(state, "true_fsdp_rank", 0)) * width
+            valid = max(0, min(width, remaining))
+    object.__setattr__(grad, "_fsdp_norm_group", group)
+    object.__setattr__(grad, "_fsdp_norm_numel", getattr(entry, "numel", 0))
+    object.__setattr__(grad, "_fsdp_norm_local_numel", valid)
+
+
 def _effective_gradient_divisor(state, divide_by_world_size):
     factor = getattr(state, "reduce_scatter_divide_factor", None)
     if factor is None:
@@ -124,8 +142,8 @@ def _sync_sharded_grads_from_full_grads(state, full_grads, *, divide_by_world_si
                 state.true_fsdp_params, shard._flat_entry_slices(state, flat_shard_grad)
             )
         ]
-        for grad in sharded:
-            object.__setattr__(grad, "_fsdp_norm_group", getattr(state, "shard_group", None))
+        for entry, grad in zip(state.true_fsdp_params, sharded):
+            _mark_norm_group(grad, state, entry)
         state.true_fsdp_last_grads = sharded
         return sharded
     sharded = []
@@ -146,9 +164,7 @@ def _sync_sharded_grads_from_full_grads(state, full_grads, *, divide_by_world_si
         if shard_grad.dtype != entry.shard.dtype:
             shard_grad = shard_grad.cast(entry.shard.dtype)
         shard_grad = shard._mark_fsdp_param_var(shard_grad.stop_grad(), state, entry, "grad_shard")
+        _mark_norm_group(shard_grad, state, entry)
         sharded.append(shard_grad)
-    for grad in sharded:
-        if grad is not None:
-            object.__setattr__(grad, "_fsdp_norm_group", getattr(state, "shard_group", None))
     state.true_fsdp_last_grads = sharded
     return sharded

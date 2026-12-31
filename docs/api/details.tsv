@@ -2607,6 +2607,7 @@ torch.nn.utils.WeightNorm	@return	返回可调用的钩子对象。以模块为�
 torch.nn.utils.WeightNorm torch.nn.utils.weight_norm	dim	计算二范数时保留的轴。0 表示按首轴的各切片分别归一化，None 或 -1 表示对整个张量归一化。	Axis to retain when computing the L2 norm. Use 0 to normalize slices along the first axis independently, or None or -1 for a single norm over the entire tensor.
 torch.nn.utils.WeightNorm torch.nn.utils.remove_weight_norm torch.nn.utils.spectral_norm torch.nn.utils.weight_norm	name	权重在模块上的属性名，例如 weight。	Attribute name of the weight on the module, such as weight.
 torch.nn.utils.clip_grad_norm_ torch.nn.utils.clip_grad_value_	@note	额外关键字参数会被忽略。	Additional keyword arguments are ignored.
+torch.nn.utils.clip_grad_norm_ torch.nn.utils.clip_grad_value_	foreach	兼容参数，当前实现忽略此选项。	Accepted for compatibility. The implementation ignores this option.
 torch.nn.utils.clip_grad_norm_	@return	返回包含裁剪前总范数的张量。所有梯度原地乘以相同的系数 min(1, max_norm / (总范数 + 1e-6))。无梯度时返回值为零的张量。	Returns the pre-clipping total norm as a tensor. All gradients are scaled in place by min(1, max_norm / (total norm + 1e-6)). With no gradients the result is a zero-valued tensor.
 torch.nn.utils.clip_grad_norm_	error_if_nonfinite	设为 True 时，若总范数为 NaN 或无穷大，在裁剪前抛出 RuntimeError。	When True, a NaN or infinite total norm raises RuntimeError before clipping.
 torch.nn.utils.clip_grad_norm_	max_norm	总梯度范数的非负上限。	Nonnegative upper bound for the total gradient norm.

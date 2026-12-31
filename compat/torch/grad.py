@@ -8,6 +8,7 @@ resolving to the same objects.
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.var import device_scope_like as _device_scope_like
 from jittor._runtime.dispatch import backend_op as _backend_op
+from jittor.optim.base import _update_preserve_dtype
 
 _BACKEND_MT_L2_NORM = _backend_op("multi_tensor_l2_norm")
 _BACKEND_MT_CLIP_SCALE = _backend_op("multi_tensor_clip_scale")
@@ -171,6 +172,79 @@ class _GradDecoratorCtx:
 
 
 
+def _empty_shard_has_peers(grad):
+    """A flat parameter may be nonempty globally but absent on this rank."""
+    group = getattr(grad, "_fsdp_norm_group", None)
+    entry = getattr(grad, "_jittor_fsdp2_entry", None)
+    size = getattr(grad, "_fsdp_norm_numel", getattr(entry, "numel", 0))
+    return size > 0 and group is not None and group.size() > 1
+
+
+def _logical_norm_input(grad, order):
+    """Exclude the padding of an equal-width non-flat FSDP shard."""
+    valid = getattr(grad, "_fsdp_norm_local_numel", None)
+    if valid is None or valid >= grad.numel():
+        return grad
+    logical = grad.reshape(-1)[:valid]
+    if not valid and order < 0 and _empty_shard_has_peers(grad):
+        # The empty rank must still submit a scalar to min / sum of powers.
+        return (logical.abs().sum() + float("inf")).reshape((1,))
+    return logical
+
+
+def _finish_shard_norm(total, inputs, error_if_nonfinite):
+    dtypes = {_jittor_dtype_name(t.dtype) for t in inputs}
+    if dtypes in ({"float16"}, {"bfloat16"}):
+        total = total.cast(next(iter(dtypes)))
+    if error_if_nonfinite and not np.isfinite(float(total.item())):
+        raise RuntimeError("The total norm for gradients is non-finite")
+    return total
+
+
+_MT_NORM_DTYPES = frozenset(("float32", "float16", "bfloat16", "float64"))
+
+_FOREACH_NORM_SAFE_CONVERT = {
+    ("float16", "float16"), ("float16", "float32"), ("float16", "float64"),
+    ("bfloat16", "bfloat16"), ("bfloat16", "float32"), ("bfloat16", "float64"),
+    ("float32", "float32"), ("float32", "float64"),
+    ("float64", "float64"),
+}
+
+
+def _prepare_foreach_norm(items, ord, req_dt, keep_wide):
+    # Slicing or casting drops Python metadata. Keep the original tensors
+    # for mesh participation, and reduce only their logical contents.
+    local, wide = [], {}
+    for index, t in enumerate(items):
+        if not isinstance(t, jt.Var):
+            raise TypeError("_foreach_norm expects a list of Tensors")
+        src_dt = _jittor_dtype_name(t.dtype)
+        if src_dt not in _MT_NORM_DTYPES and not src_dt.startswith("complex"):
+            raise RuntimeError("_foreach_norm expects floating point or complex tensors")
+        if req_dt is not None and src_dt in _MT_NORM_DTYPES and req_dt not in _MT_NORM_DTYPES:
+            raise RuntimeError("_foreach_norm expects a real floating point dtype for real inputs")
+        if t.numel() == 0 and (ord < 0 or ord == float("inf")):
+            if not _empty_shard_has_peers(t):
+                raise RuntimeError(
+                    f"_foreach_norm cannot compute the {ord} norm on an empty tensor "
+                    "because the operation does not have an identity"
+                )
+        if req_dt is not None:
+            if src_dt in _MT_NORM_DTYPES and req_dt in _MT_NORM_DTYPES:
+                if (src_dt, req_dt) not in _FOREACH_NORM_SAFE_CONVERT:
+                    raise RuntimeError(
+                        f"_foreach_norm: the dtype of the input ({src_dt}) should be "
+                        f"convertible without narrowing to the specified dtype ({req_dt})"
+                    )
+        tagged = getattr(t, "_fsdp_norm_group", None) is not None
+        local.append(_logical_norm_input(t, ord) if tagged else t)
+        if tagged or keep_wide:
+            target = req_dt or src_dt
+            if target in ("float16", "bfloat16"):
+                wide[index] = target
+    return local, wide
+
+
 def _reduce_norm_group(value, how, group):
     if group is None or group.size() == 1:
         return value
@@ -196,7 +270,7 @@ def _norm_to_placement(value, source, target):
 
 
 def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
-                           shard_reduce=False):
+                           shard_reduce=False, *, keep_wide=False):
     """Compute the total norm for a list of gradient Vars on device.
 
     ``shard_reduce`` says these gradients are *shards*: each rank holds a
@@ -223,22 +297,14 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
         for grad in grads:
             group = getattr(grad, "_fsdp_norm_group", None)
             groups.setdefault(group, []).append(grad)
-        norms = [_get_total_norm_device(values, norm_type, False,
+        norms = [_get_total_norm_device(values, norm_type, False, keep_wide=True,
                                        shard_reduce=group if group is not None else False)
                  for group, values in groups.items()]
-        values = jt.concat([norm.reshape((1,)) for norm in norms])
-        p = float(norm_type)
-        if p == float("inf"):
-            total = values.max()
-        elif p == float("-inf"):
-            total = values.min()
-        elif p == 0:
-            total = values.sum()
-        else:
-            total = (values ** p).sum() ** (1 / p)
-        if error_if_nonfinite and not _math.isfinite(float(total.item())):
-            raise RuntimeError("The total norm for gradients is non-finite")
-        return total
+        # Zero-order results are counts to add. All meshes retain their
+        # accumulation dtype until the final norm has been assembled.
+        order = 1.0 if float(norm_type) == 0.0 else norm_type
+        total = norms[0] if len(norms) == 1 else _get_total_norm_device(norms, order)
+        return _finish_shard_norm(total, grads, error_if_nonfinite)
 
     def _across(value, how):
         if not shard_reduce:
@@ -247,17 +313,25 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
             return _reduce_norm_group(value, how, shard_reduce)
         return _collectives._reduce_scalar(value, how)
     p = float(norm_type)
+    if shard_reduce:
+        grads = [_logical_norm_input(g, p) for g in grads]
     if p < 0.0 and any(int(g.numel()) == 0 for g in grads):
-        raise RuntimeError(
-            "linalg.vector_norm cannot compute the %s norm on an empty tensor "
-            "because the operation does not have an identity" % norm_type
-        )
+        if not shard_reduce or any(not g.numel() and not _empty_shard_has_peers(g) for g in grads):
+            raise RuntimeError(
+                "linalg.vector_norm cannot compute the %s norm on an empty tensor "
+                "because the operation does not have an identity" % norm_type
+            )
+        # Infinity contributes zero to a negative power sum and is neutral
+        # for a minimum. All ranks must participate in the same collective.
+        grads = [g if g.numel() else (g.abs().sum() + float("inf")).reshape((1,)) for g in grads]
     real_dtypes = {
         "float64" if name == "complex128" else "float32" if name == "complex64" else name
         for name in (_jittor_dtype_name(g.dtype) for g in grads)
     }
     acc_dtype = "float64" if "float64" in real_dtypes else "float32"
-    out_dtype = next(iter(real_dtypes)) if real_dtypes in ({"float16"}, {"bfloat16"}) else acc_dtype
+    out_dtype = acc_dtype
+    if not keep_wide and real_dtypes in ({"float16"}, {"bfloat16"}):
+        out_dtype = next(iter(real_dtypes))
 
     device_groups = {}
     for g in grads:
@@ -281,7 +355,7 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
             per_dev_norms = []
             for placement, dev_grads in device_groups.items():
                 n_d = _get_total_norm_device(
-                    dev_grads, norm_type, error_if_nonfinite=False, shard_reduce=False)
+                    dev_grads, norm_type, error_if_nonfinite=False, keep_wide=keep_wide)
                 n_d = _norm_to_placement(n_d, placement, target)
                 per_dev_norms.append(n_d.cast(acc_dtype).reshape((1,)))
             with _device_scope_like(anchor):
@@ -356,38 +430,66 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
 
 
 def _portable_total_norm(grads, p, _across, acc_dtype):
-    if p == 0.0:
-        # torch first computes each tensor's zero-norm, then the zero-norm of
-        # those scalars: this counts tensors containing at least one nonzero.
-        nonempty = []
-        for g in grads:
-            x = g.abs() if "complex" in _jittor_dtype_name(g.dtype) else g
-            nonempty.append((_across((x != 0).sum(), "max") != 0).reshape((1,)))
-        total = jt.concat(nonempty).sum().cast(acc_dtype)
-    else:
-        parts = []
-        for g in grads:
-            x = g.abs() if "complex" in _jittor_dtype_name(g.dtype) else g
-            parts.append(x.cast(acc_dtype).reshape((-1,)))
-        flat = jt.concat(parts)
-        ax = flat.abs()
-        if p == float("inf"):
-            local = ax.max() if int(flat.numel()) else jt.array(0.0).cast(acc_dtype)
-            total = _across(local, "max")
-        elif p == float("-inf"):
-            local = ax.min() if int(flat.numel()) else jt.array(float("inf")).cast(acc_dtype)
-            total = _across(local, "min")
+    # Reduce each tensor first. This avoids materializing a flat copy of the
+    # entire model in the accumulation dtype when a fused kernel declines.
+    parts = []
+    for grad in grads:
+        x = grad.abs() if "complex" in _jittor_dtype_name(grad.dtype) else grad
+        if p == 0.0:
+            # Count tensors with any nonzero shard, once per logical tensor.
+            present = _across((x != 0).sum(), "max") != 0
+            parts.append(present.cast(acc_dtype))
+            continue
+        x = x.cast(acc_dtype)
+        if p == 2.0:
+            parts.append((x * x).sum())
         elif p == 1.0:
-            total = _across(ax.sum(), "sum")
-        elif p == 2.0:
-            # The cross-rank sum has to happen on the sum of squares, before
-            # the square root -- combining per-rank norms afterwards would be
-            # a different (and wrong) quantity.
-            total = jt.sqrt(_across((flat * flat).sum(), "sum"))
+            parts.append(x.abs().sum())
+        elif p == float("inf"):
+            parts.append(x.abs().max() if x.numel() else x.sum())
+        elif p == float("-inf"):
+            # Negative orders reject empty tensors at the public boundary.
+            parts.append(x.abs().min())
         else:
-            total = _across((ax ** p).sum(), "sum") ** (1.0 / p)
+            parts.append((x.abs() ** p).sum())
 
+    # Pairwise reduction bounds graph depth. A shard collective must see
+    # the sum of powers before applying the final root.
+    if p == float("inf"):
+        how, combine = "max", jt.maximum
+    elif p == float("-inf"):
+        how, combine = "min", jt.minimum
+    else:
+        how, combine = "sum", jt.add
+    while len(parts) > 1:
+        partial = [combine(parts[i], parts[i + 1]) for i in range(0, len(parts) - 1, 2)]
+        if len(parts) % 2:
+            partial.append(parts[-1])
+        parts = partial
+    total = parts[0] if p == 0.0 else _across(parts[0], how)
+    if p == 2.0:
+        total = jt.sqrt(total)
+    elif p not in (0.0, 1.0, float("inf"), float("-inf")):
+        total = total ** (1.0 / p)
     return total
+
+
+def _check_clip_writes(grads):
+    # no_grad does not permit writing an inference tensor outside inference
+    # mode. Check the whole batch before a fused launch or the first store.
+    for grad in grads:
+        if isinstance(grad, jt.Var) and grad._is_inference():
+            grad._check_inplace_autograd()
+
+
+def _preserve_grad_readers(grads):
+    # Independent DLPack imports may overlap even when they have unrelated
+    # storage tokens. Resolve pending readers across the entire batch before
+    # the first write, then apply the writes in parameter order.
+    if len(grads) > 1:
+        from jittor._runtime import step_capture
+        if not step_capture.active() and not step_capture.tracing():
+            jt.core._preserve_step_readers(grads)
 
 
 def _clip_grads_with_norm_device(grads, max_norm, total_norm):
@@ -396,25 +498,31 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
     if not grads:
         return
 
+    _check_clip_writes(grads)
     device_groups = {}
     for g in grads:
         placement = tuple(jt.core.dispatch_context([g]))
         device_groups.setdefault(placement, []).append(g)
+    source = tuple(jt.core.dispatch_context([total_norm]))
     if len(device_groups) > 1:
-        source = tuple(jt.core.dispatch_context([total_norm]))
         for placement, dev_grads in device_groups.items():
             tn = _norm_to_placement(total_norm, source, placement)
             _clip_grads_with_norm_device(dev_grads, max_norm, tn)
         return
 
+    # A precomputed norm may be on the accelerator while all gradients
+    # are offloaded. Only move the scalar, using the actual gradient device.
+    total_norm = _norm_to_placement(total_norm, source, next(iter(device_groups)))
     with _device_scope_like(grads[0]):
         scaled = (_BACKEND_MT_CLIP_SCALE(grads, total_norm, float(max_norm), 1e-6)
                   if _use_clip_slot(1) else None)
         if scaled is not None:
             for g, ng in zip(grads, scaled):
+                # The fused writer already aliases the destination storage.
                 g.update(ng)
             return
 
+        _preserve_grad_readers(grads)
         if len(grads) > 1 and getattr(grads[0], "is_cuda", False):
             # Keep the original write order for aliases. Batch contiguous
             # runs and let view writeback handle strided destinations.
@@ -462,7 +570,7 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
             if c is None:
                 c = target_coef if _jittor_dtype_name(target_coef.dtype) == scale_dtype else target_coef.cast(scale_dtype)
                 cast_cache[scale_dtype] = c
-            g.update(g * c)
+            _update_preserve_dtype(g, g * c)
 
 
 _ROCM_CLIP_OPS = ('nn.grad_norm.l2_squared', 'nn.clip_grad.scale')
@@ -516,6 +624,7 @@ def _try_rocm_clip_l2(grads, max_norm):
 
     context = get_install_context(jt, required=False)
     tensor_type = context.target_namespace.Tensor if context is not None else jt.core.Var
+    _check_clip_writes(grads)
     return jt.core._try_rocm_clip_grad_l2(grads, tensor_type, max_norm, _clip_l2_source(len(grads)))
 
 

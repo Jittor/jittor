@@ -11,6 +11,7 @@ from itertools import repeat as _repeat
 
 import jittor as jt
 from .tensor_state import compatibility_owner
+from .. import fsdp_hooks as _fsdp_hooks
 
 
 def _validate_tensor_list(tensors, op_name):
@@ -602,17 +603,24 @@ def _foreach_addcdiv_(self, tensor1, tensor2, value=1):
 
 _MT_NORM_OP = None
 _EAGER_CUDA_NORM = None
-_MT_NORM_DTYPES = frozenset(("float32", "float16", "bfloat16", "float64"))
 
-_FOREACH_NORM_SAFE_CONVERT = {
-    ("float16", "float16"), ("float16", "float32"), ("float16", "float64"),
-    ("bfloat16", "bfloat16"), ("bfloat16", "float32"), ("bfloat16", "float64"),
-    ("float32", "float32"), ("float32", "float64"),
-    ("float64", "float64"),
-}
+
+def _finish_foreach_norm(items, norms, order, cast_back):
+    # Both the eager CUDA path and the portable loop produce local scalars.
+    fsdp = _fsdp_hooks.provider()
+    if fsdp is not None:
+        fsdp._reduce_foreach_norms(items, norms, order)
+    for index, dtype in cast_back.items():
+        norms[index] = norms[index].cast(dtype)
+    return tuple(norms)
 
 
 def _foreach_norm(self, ord=2, dtype=None):
+    return _foreach_norm_impl(self, ord, dtype)
+
+
+def _foreach_norm_impl(self, ord, dtype=None, *, keep_wide=False):
+    from .grad import _MT_NORM_DTYPES, _prepare_foreach_norm
     items = _validate_tensor_list(self, "_foreach_norm")
     if not items:
         raise RuntimeError("Tensor list must have at least one tensor.")
@@ -623,26 +631,8 @@ def _foreach_norm(self, ord=2, dtype=None):
         req_dt = dtype.name if hasattr(dtype, "name") else _dtype_name(dtype)
     if isinstance(ord, bool) or not isinstance(ord, _numbers.Real):
         raise RuntimeError("_foreach_norm expects ord to be integer or float")
-    for t in items:
-        if not isinstance(t, jt.Var):
-            raise TypeError("_foreach_norm expects a list of Tensors")
-        src_dt = _dtype_name(t.dtype)
-        if src_dt not in _MT_NORM_DTYPES and not src_dt.startswith("complex"):
-            raise RuntimeError("_foreach_norm expects floating point or complex tensors")
-        if req_dt is not None and src_dt in _MT_NORM_DTYPES and req_dt not in _MT_NORM_DTYPES:
-            raise RuntimeError("_foreach_norm expects a real floating point dtype for real inputs")
-        if t.numel() == 0 and (ord < 0 or ord == float("inf")):
-            raise RuntimeError(
-                f"_foreach_norm cannot compute the {ord} norm on an empty tensor "
-                "because the operation does not have an identity"
-            )
-        if req_dt is not None:
-            if src_dt in _MT_NORM_DTYPES and req_dt in _MT_NORM_DTYPES:
-                if (src_dt, req_dt) not in _FOREACH_NORM_SAFE_CONVERT:
-                    raise RuntimeError(
-                        f"_foreach_norm: the dtype of the input ({src_dt}) should be "
-                        f"convertible without narrowing to the specified dtype ({req_dt})"
-                    )
+    local, wide = _prepare_foreach_norm(items, ord, req_dt, keep_wide)
+    cast_back = {} if keep_wide else wide
     if (not isinstance(ord, bool) and ord in (1, 2, float("inf"))
             and jt.flags.use_cuda
             and (jt.flags.no_grad or all(not t.requires_grad for t in items))):
@@ -663,7 +653,7 @@ def _foreach_norm(self, ord=2, dtype=None):
             take_sqrt = (ord == 2)
             order = float(ord)
             fast_ok = True
-            for t in items:
+            for index, t in enumerate(local):
                 if (not isinstance(t, jt.Var) or t.placement_backend == 0
                         or getattr(t, "_is_meta", False)):
                     fast_ok = False
@@ -672,19 +662,22 @@ def _foreach_norm(self, ord=2, dtype=None):
                 if src_dt not in _MT_NORM_DTYPES:
                     fast_ok = False
                     break
-                res_dt = req_dt if req_dt is not None else src_dt
+                res_dt = "float32" if index in wide else req_dt or src_dt
                 if t.numel() == 0:
-                    res = torch_mod.zeros((), dtype=dtype if dtype is not None else t.dtype, device=t.device)
+                    zero_dtype = dtype if dtype is not None else t.dtype
+                    if index in wide:
+                        zero_dtype = torch_mod.float32
+                    res = torch_mod.zeros((), dtype=zero_dtype, device=t.device)
                     out.append(res)
                     continue
                 x = t
                 if req_dt is None and res_dt == "float64":
                     x = resolve_widen_f64_source(x)
-                elif is_rocm and req_dt is not None and req_dt != src_dt:
+                elif is_rocm and res_dt != src_dt:
                     # ROCm multi_tensor_l2_norm enables narrow FP16/BF16 rounding
                     # whenever an input tensor is FP16/BF16; upcast first so
                     # explicit float32/float64 requests keep full precision.
-                    x = x.cast(req_dt)
+                    x = x.cast(res_dt)
                 if not x._storage_is_contiguous():
                     x = x.contiguous()
                 res = None
@@ -701,15 +694,21 @@ def _foreach_norm(self, ord=2, dtype=None):
                     res = res.cast(res_dt)
                 out.append(res)
             if fast_ok:
-                return tuple(out)
+                return _finish_foreach_norm(items, out, ord, cast_back)
     out = []
-    for t in items:
+    for index, t in enumerate(local):
         x = t.to(dtype) if dtype is not None else t
-        if hasattr(torch_mod, "linalg") and hasattr(torch_mod.linalg, "vector_norm"):
+        if index in wide:
+            x = x.cast("float32")
+        if (ord < 0 or ord == float("inf")) and not x.numel():
+            # Validation above established a nonempty global parameter.
+            zero = x.abs().sum()
+            out.append(zero + float("inf") if ord < 0 else zero)
+        elif hasattr(torch_mod, "linalg") and hasattr(torch_mod.linalg, "vector_norm"):
             out.append(torch_mod.linalg.vector_norm(x.reshape(-1), ord=ord))
         else:
             out.append(torch_mod.norm(x, p=ord))
-    return tuple(out)
+    return _finish_foreach_norm(items, out, ord, cast_back)
 
 
 def _foreach_copy_(self, src, non_blocking=False):

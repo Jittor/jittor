@@ -854,6 +854,10 @@ def _grad_set(self, value):
     fsdp_entry = sd.get("_jittor_fsdp2_entry") if sd else None
     if fsdp_entry is not None:
         fsdp_role = sd.get("_jittor_fsdp2_role")
+        if isinstance(value, _NativeVar):
+            fsdp = _owner._fsdp_hooks.provider()
+            if fsdp is not None:
+                fsdp._mark_parameter_grad(self, value)
         try:
             if value is None:
                 fsdp_entry.last_grad = None

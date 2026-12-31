@@ -51,6 +51,7 @@ REQUIRED = (
     # which full params the backward must treat as leaves, and how the
     # resulting grad map is handed back to the sharded optimizers.
     "is_fsdp_managed_param",
+    "_mark_parameter_grad",
     "collect_fsdp_full_params_for_backward",
     "fill_fsdp_optimizer_grads_from_grad_map",
     # optimizers.py, from step() and zero_grad().
@@ -59,6 +60,8 @@ REQUIRED = (
     "optimizer_step",
     "clear_fsdp_optimizer_grads",
     "refresh_visible_full_grads",
+    # torch/foreach.py combines only entries carrying shard metadata.
+    "_reduce_foreach_norms",
     # installers/nn.py, from Module.__call__: run one forward with this
     # module's parameters unsharded.
     "_execute_with_true_fsdp",
