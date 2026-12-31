@@ -10,19 +10,6 @@ from jittor.backends.cuda.kernels.indexing.index_add_cuda import (
     try_index_add_inplace_cuda as _try_index_add_inplace_cuda,
 )
 
-from importlib import import_module
-from jittor.ops.shape_ops import diagonal
-from ...fidelity import Fidelity, register_fidelity
-
-# _install_reductions publishes the same module-level owner for both spellings.
-# Resolve it before installation so Tensor and module calls share the native view.
-import_module(__package__).diagonal = diagonal
-for _api in ("torch.diagonal", "torch.Tensor.diagonal"):
-    register_fidelity(
-        _api, diagonal, Fidelity.APPROXIMATE,
-        "Torch re-exports the native shared-storage diagonal view for non-negative strides.",
-    )
-
 
 def _torch_view_base(self):
     return self._view_base_object()
@@ -529,32 +516,8 @@ def _index_add_inplace(self, dim, index, source, *, alpha=1):
         fast = _try_index_add_inplace_cuda(self, dim, index, source, alpha=alpha)
         if fast is not None:
             return fast
-    _dt = str(self.dtype).replace("torch.", "")
-    if (jt.compiler.has_acl and jt.flags.use_cuda
-            and isinstance(index, jt.Var) and isinstance(source, jt.Var)
-            and bool(getattr(self, "is_cuda", False))
-            and bool(getattr(index, "is_cuda", False))
-            and bool(getattr(source, "is_cuda", False))
-            and not jt.flags.amp_reg
-            and index.ndim == 1 and self.ndim == source.ndim
-            and self.dtype == source.dtype
-            and _dt in ("float32", "float16", "bfloat16", "int32", "int64")):
-        d = int(dim) + self.ndim if int(dim) < 0 else int(dim)
-        if (0 <= d < self.ndim and int(source.shape[d]) == int(index.shape[0])
-                and all(int(source.shape[a]) == int(self.shape[a]) for a in range(self.ndim) if a != d)):
-            if int(index.shape[0]) == 0:
-                return self
-            src = source if alpha == 1 else (source * alpha).cast(self.dtype)
-            idx = index if _jittor_dtype_name(index.dtype) in ("int32", "int64") else index.cast("int32")
-            from jittor.backends.acl.kernels.ops.gather_scatter_op import IndexAddACL
-            if jt.flags.no_grad or (self.is_stop_grad() and src.is_stop_grad()):
-                res = IndexAddACL._emit(self.contiguous(), d, idx.contiguous(), src.contiguous())
-            else:
-                res = IndexAddACL()(self.contiguous(), d, idx.contiguous(), src.contiguous())
-            return _ip(self, res)
-    # Through the Tensor in-place owner, not the native `index_add_`: that one
-    # assigns without the requires-grad bookkeeping, so the written sources
-    # dropped out of the graph whenever the target did not already require grad.
+    # The functional op owns backend selection, dtype checks and packing.
+    # _ip preserves the source's autograd edge when self starts out stopped.
     from .method_api import _inplace_view_input
     return _ip(self, _inplace_view_input(self).index_add(dim, index, source, alpha=alpha))
 

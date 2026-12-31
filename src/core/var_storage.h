@@ -32,6 +32,9 @@ struct VarStorage final {
     JT_DECLARE_NODE_POOL()
 
     std::atomic<uint32_t> refs{1};
+    // A detached alias may be the only handle left for copy_wait after
+    // the destination holder is rebound. Count both full and prefix copies.
+    std::atomic<uint32_t> pending_copy_writes{0};
     Allocator* const allocator;
     void* const base_ptr;
     const size_t allocation;

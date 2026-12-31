@@ -234,6 +234,12 @@ static string origin_key(const string& s) {
     return s;
 }
 
+static string profile_source(const string& key) {
+    string origin = origin_key(key);
+    if (startswith(origin, "native:")) return "<precompiled>";
+    return Op::get_filename_from_jit_key(origin, ".cc");
+}
+
 void Profiler::record_and_run(
     jit_op_entry_t jit_entry,
     Op* op,
@@ -407,7 +413,7 @@ vector<vector<string>> Profiler::report(const string& sort_key) {
     for (auto& kv : profiler.records) {
         auto& kinfo = kv.second;
         names.push_back(kv.first);
-        fnames.push_back(Op::get_filename_from_jit_key(origin_key(kv.first), ".cc"));
+        fnames.push_back(profile_source(kv.first));
         if (kv.second.stack_info.size()) {
             fnames.back() += '\n';
             fnames.back() += kv.second.stack_info.c_str();
@@ -572,7 +578,7 @@ vector<vector<string>> Profiler::report_cache(const string& sort_key) {
         if (!kv.second.cache_info)
             continue;
         names.push_back(kv.first);
-        fnames.push_back(Op::get_filename_from_jit_key(origin_key(kv.first), ".cc"));
+        fnames.push_back(profile_source(kv.first));
         CacheInfo& kinfo = *kv.second.cache_info;
         order.push_back(order.size());
         double checks = kinfo.check_times > 0 ? (double)kinfo.check_times : 1.0;

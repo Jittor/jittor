@@ -1,5 +1,6 @@
 """ACL tensor adapters selected by the shared runtime dispatch table."""
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.flags import _output_requires_grad
 
 from collections.abc import Iterable
 from numbers import Integral
@@ -521,8 +522,10 @@ def index_add_acl(x, dim, index, source, alpha=1):
     x_c = _contiguous_if_needed(x)
     idx_c = _contiguous_if_needed(index)
     src_c = _contiguous_if_needed(src)
-    if getattr(jt.flags, "no_grad", 0):
-        return IndexAddACL._emit(x_c, dim, idx_c, src_c)
+    # Native scalar multiplication can create a grad-enabled temporary
+    # even when the original source is stopped. Inspect the actual inputs.
+    if not _output_requires_grad(x, source, alpha):
+        return IndexAddACL._emit(x_c, dim, idx_c, src_c).stop_grad()
     return IndexAddACL()(x_c, dim, idx_c, src_c)
 
 

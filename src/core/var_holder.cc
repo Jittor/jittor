@@ -35,6 +35,7 @@
 #include "ops/composite/fuse_transpose_op.h"
 #include "ops/composite/reshape_op.h"
 #include "ops/composite/clone_op.h"
+#include "ops/composite/tape_op.h"
 #include "ops/composite/strided_view_op.h"
 #include "ops/composite/getitem_op.h"
 #include "ops/composite/setitem_op.h"
@@ -1901,6 +1902,8 @@ static VarPtr apply_view_step(Var* value, const VarViewStep& step,
         return make_strided_view(value, NanoVector(step.axes), NanoVector(step.strides),
                                  step.storage_offset, -1);
     }
+    if (step.kind == VarViewStep::Detach)
+        return jittor::detach(value);
     if (step.kind == VarViewStep::Expand)
         return make_storage_broadcast(value, NanoVector(step.axes), NanoVector());
     if (step.kind == VarViewStep::Reshape)
@@ -1939,6 +1942,8 @@ static void unlink_view_owner(VarView* view) {
     view->base = nullptr;
     Py_CLEAR(view->base_weakref);
     view->prev = view->next = nullptr;
+    // A data replacement keeps this record for provenance only.
+    view->writeback_anchor.reset();
 }
 
 VarView::~VarView() {
@@ -2637,16 +2642,51 @@ bool VarHolder::view_base_is_trainable_leaf() {
         && jittor::is_backward_leaf(base);
 }
 
+static bool has_detach_step(const vector<VarViewStep>& steps) {
+    return std::any_of(steps.begin(), steps.end(), [](const VarViewStep& step) {
+        return step.kind == VarViewStep::Detach;
+    });
+}
+
 void VarHolder::orphan_views() {
+    // A lone detach of the entire tensor has no geometry to preserve.
+    // Once the source dies, clone().detach() is an independent leaf. Keep
+    // actual view steps and shared records for their storage checks below.
+    if (!view && views && !views->next && views->steps.size() == 1
+            && views->ends_in_detach()) {
+        views->owner->drop_view();
+        return;
+    }
+    // No one sibling necessarily spans the entire allocation. Retain the
+    // original geometry without keeping a Python owner or a sync_all sink.
+    std::shared_ptr<VarHolder> anchor;
+    if (views && views->next && var) {
+        for (auto* w = views; w; w = w->next) {
+            if (!has_detach_step(w->steps)) continue;
+            try {
+                // A data rebind can replace storage on the same Var. Pin
+                // materialized bytes independently, without its old graph.
+                auto source = var->is_finished() && var->allocator && var->mem_ptr
+                    ? ready_storage_alias(this) : VarPtr(var);
+                auto root = std::make_shared<VarHolder>(move(source));
+                root->release_from_holders();
+                root->views = views;
+                anchor = move(root);
+            } catch (const std::exception& e) {
+                // This path also runs in ~VarHolder. Always unlink the old base.
+                LOGe << "could not retain detached view storage during teardown:" << e.what();
+            }
+            break;
+        }
+    }
     for (auto* w = views; w; ) {
         auto* next = w->next;
-        // The record belongs to the holder that is the view, not to us; all we
-        // may do is tell it that its base is gone.
         w->physical_storage = w->physical_storage
             && shares_physical_storage(w->owner->var, var);
-        w->base = nullptr;
+        w->base = anchor.get();
+        w->writeback_anchor = anchor;
         Py_CLEAR(w->base_weakref);
-        w->prev = w->next = nullptr;
+        if (!anchor) w->prev = w->next = nullptr;
         w = next;
     }
     views = nullptr;
@@ -2728,7 +2768,12 @@ void VarHolder::attach_view(VarHolder* base, VarViewStep final_step,
             var->refresh_alias_requires_grad();
         }
     }
-    steps.push_back(move(final_step));
+    // Consecutive detaches preserve geometry and cut the same edge.
+    // Keep one boundary so repeated detach() does not copy a growing
+    // chain or replay redundant writeback steps.
+    if (final_step.kind != VarViewStep::Detach || steps.empty()
+            || steps.back().kind != VarViewStep::Detach)
+        steps.push_back(move(final_step));
     size_t phys_step_off = 0;
     int64 phys_root_bytes = -1;
     if (!physical) {
@@ -2776,6 +2821,24 @@ void VarHolder::attach_view(VarHolder* base, VarViewStep final_step,
             var->set_storage_version(root_tok);
         record_conj_sync_version();
     }
+}
+
+VarHolder* VarHolder::detach() {
+    if (PREDICT_BRANCH_NOT_TAKEN(has_conj_in_view()))
+        return detach_conj_view();
+    const bool native_writeback = !autograd_policy.stop_outputs_when_inputs_stopped
+        && !autograd_policy.preserve_requires_grad_on_assignment;
+    if (!native_writeback) return new VarHolder(jittor::detach(var));
+    if (view && view->base)
+        ensure_autograd_alias()->version = view->base->ensure_autograd_alias()->version;
+    unique_ptr<VarHolder> out(new VarHolder(jittor::detach(var)));
+    // Native lazy assignment replaces a holder's graph node. Share the weak
+    // writeback chain so live aliases see its replacement, while prior readers
+    // keep their original input. Explicit-grad frontends mutate physical
+    // storage directly and must not acquire differentiable view provenance.
+    out->attach_view(this, VarViewStep(
+        VarViewStep::Detach, NanoVector(var->shape), var->dtype()));
+    return out.release();
 }
 
 VarHolder* VarHolder::set_transpose_view_of(VarHolder* base, NanoVector axes) {
@@ -3023,6 +3086,8 @@ VarHolder* VarHolder::transpose_view_source() {
 // size [x_items(0) == y_items(1152)]"). Slices are left alone: they were
 // already only ever recorded against a compatible shape.
 static bool view_step_fits(Var* value, const VarViewStep& step) {
+    if (step.kind == VarViewStep::Detach)
+        return value->shape == step.axes && value->dtype() == step.dtype;
     if (step.kind == VarViewStep::Strided) {
         if (step.axes.size() != step.strides.size() || step.storage_offset < 0)
             return false;
@@ -3205,6 +3270,8 @@ void VarHolder::refresh_transpose_views(bool preserve_grad_policy, VarView* only
         // Rebuilding a view after an unrecorded store is graph bookkeeping,
         // not a new user operation under that store's no-grad scope. Views
         // originally created with recording enabled keep a recorded producer.
+        const bool keep_detached_leaf = runtime_flag_no_grad()
+            && record->ends_in_detach() && !record->owner->var->is_stop_grad();
         struct RecordingScope {
             bool previous;
             Var* source;
@@ -3219,7 +3286,7 @@ void VarHolder::refresh_transpose_views(bool preserve_grad_policy, VarView* only
                 source->set_flag(VarFlags::_requires_grad_disabled, disabled);
                 runtime_flag_no_grad() = previous;
             }
-        } recording(record_grad, replay_root->var, freeze_edge);
+        } recording(record_grad || keep_detached_leaf, replay_root->var, freeze_edge);
         VarPtr value(replay_root->var);
         bool fits = true;
         bool physical = !replay_root->view || replay_root->view->physical_storage;
@@ -3403,8 +3470,29 @@ void VarHolder::refresh_transpose_views(bool preserve_grad_policy, VarView* only
     }
 }
 
+// A store through detach is invisible to backward. Use the new storage
+// for forward, and keep the original edge (even under no_grad). A fresh
+// detached input lets Tapes stop its producer without modifying the RHS.
+static VarPtr detached_writeback(Var* target, Var* value) {
+    auto data = jittor::detach(value);
+    if (target->is_stop_grad() || target->flag(VarFlags::_requires_grad_disabled))
+        return data;
+    static auto make_tape = op_constructor<VarPtr, Var*>("tape");
+    ScopedNoGrad record(false);
+    VarHolder result(make_tape(data.ptr));
+    GradCallback identity([](int, Var** grads, int, VarPtr* inputs) {
+        if (grads[0]) inputs[0] = VarPtr(grads[0]);
+    }, [] {});
+    new Tapes(vector<Var*>{target}, &result, move(identity));
+    return VarPtr(result.var);
+}
+
 static VarPtr view_assignment_value(Var* base, const vector<VarViewStep>& steps, Var* value) {
     const int n = steps.size();
+    // Detach has no geometry. Rebuild and invert the whole chain without
+    // recording mutation edges, then restore only the original root edge.
+    const bool detached = has_detach_step(steps);
+    ScopedNoGrad mutation(detached || runtime_flag_no_grad());
     // What each step is applied to. The first is the base itself; the rest are
     // the intermediates, rebuilt rather than remembered.
     vector<VarPtr> targets(n);
@@ -3418,6 +3506,7 @@ static VarPtr view_assignment_value(Var* base, const vector<VarViewStep>& steps,
     VarPtr updated;
     for (int i=n-1; i>=0; i--) {
         Var* target = i ? targets[i-1].ptr : base;
+        if (steps[i].kind == VarViewStep::Detach) continue;
         if (steps[i].kind == VarViewStep::Transpose) {
             const auto& axes = steps[i].axes;
             vector<int64> inverse_values(axes.size());
@@ -3521,7 +3610,15 @@ static VarPtr view_assignment_value(Var* base, const vector<VarViewStep>& steps,
         }
         value = updated.ptr;
     }
+    if (detached) return detached_writeback(base, value);
     return updated;
+}
+
+static bool replaces_copy_destination(Var* current, Var* replacement) {
+    std::lock_guard<std::mutex> guard(share_ring_mutex());
+    auto* storage = current->storage;
+    return storage && storage != replacement->storage
+        && storage->pending_copy_writes.load(std::memory_order_acquire);
 }
 
 VarHolder* VarHolder::resolve_detached_grad_root() {
@@ -3580,6 +3677,14 @@ bool VarHolder::write_through_view(Var* value, bool preserve_grad_policy,
     if (!view || !view->base) return false;
     if (PREDICT_BRANCH_NOT_TAKEN(has_conj_in_view()))
         refresh_conj_if_stale();
+    if (replaces_copy_destination(view->base->var, value)
+            || (view->ends_in_detach() && !view_step_fits(value, view->steps.back()))) {
+        // Rebind only the writer. The submitted transfer and its other waiters
+        // must keep their original storage, even for a reshaped alias.
+        drop_view();
+        return false;
+    }
+    auto anchor = view->writeback_anchor;
     VarHolder* base = view->base;
     VarHolder* direct_owner = defer_self_rebase ? nullptr : this;
     auto needs_detached_autograd_isolation = [&]() -> bool {
@@ -3598,9 +3703,11 @@ bool VarHolder::write_through_view(Var* value, bool preserve_grad_policy,
         }
         return false;
     };
-    const bool linked_to_base = (!view->detached_base
-        && !view->has_detached_grad_base
-        && autograd_alias_reaches(this, base))
+    // Native detach steps restore the root edge in view_assignment_value.
+    // Frontend detach aliases use the separate autograd root below.
+    const bool linked_to_base = (!view->detached_base && !view->has_detached_grad_base
+            && autograd_alias_reaches(this, base))
+        || has_detach_step(view->steps)
         || !needs_detached_autograd_isolation();
     if (linked_to_base) {
         auto updated = view_assignment_value(base->var, view->steps, value);
@@ -3623,7 +3730,8 @@ bool VarHolder::write_through_view(Var* value, bool preserve_grad_policy,
     // differentiable mutation history on the detached owner (or `this`).
     ExecutorEntryScope entry;
     PyObjHolder owners(PyList_New(0));
-    CHECKop(PyList_Append(owners.obj, GET_OBJ_FROM_RAW_PTR(base)), ==, 0);
+    if (base->python_owner)
+        CHECKop(PyList_Append(owners.obj, base->python_owner), ==, 0);
     for (auto* record = base->views; record; record = record->next)
         CHECKop(PyList_Append(owners.obj, GET_OBJ_FROM_RAW_PTR(record->owner)), ==, 0);
 
@@ -3729,8 +3837,10 @@ bool VarHolder::copy_view_into_impl(VarHolder* src, bool check_autograd,
     if (!materialized) return false;
     // Backend copies may release the GIL. Pin the original Python holders
     // and copy the weak view records before any synchronization can do so.
+    auto anchor = base->views ? base->views->writeback_anchor : nullptr;
     PyObjHolder owners(PyList_New(0));
-    CHECKop(PyList_Append(owners.obj, GET_OBJ_FROM_RAW_PTR(base)), ==, 0);
+    if (base->python_owner)
+        CHECKop(PyList_Append(owners.obj, base->python_owner), ==, 0);
     vector<std::pair<VarHolder*, vector<VarViewStep>>> records;
     for (auto* record=base->views; record; record=record->next) {
         CHECKop(PyList_Append(owners.obj, GET_OBJ_FROM_RAW_PTR(record->owner)), ==, 0);
@@ -3960,6 +4070,8 @@ void VarHolder::rebind_view_result(VarPtr&& v, bool preserve_grad_policy,
     hook_origin.reset();
     deferred_hook_origin.reset();
     if (preserve_copy_storage) jittor::preserve_copy_storage(v, this);
+    if (views && replaces_copy_destination(var, v.ptr))
+        orphan_views();
     if (preserve_grad_policy && autograd_policy.preserve_requires_grad_on_assignment) {
         if (var->is_stop_grad() != v->is_stop_grad())
             v.set_stop_grad(var->is_stop_grad());
@@ -4266,7 +4378,6 @@ VarHolder* VarHolder::strided_view(
     out->attach_view(this, VarViewStep(move(shape), move(strides), storage_offset, var->dtype()));
     return out;
 }
-
 
 VarHolder* VarHolder::strided_view_from(
         VarHolder* grad_src, NanoVector shape, NanoVector strides, int64 storage_offset,
@@ -5668,6 +5779,10 @@ VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy, bool 
         // Validate and build the view writeback BEFORE advancing the version
         // counter so a rejected overlapping write does not poison saved tensors.
         if (write_through_view(replacement.ptr, preserve_grad_policy, defer_self_rebase)) return this;
+        // A submitted transfer writes to the original allocation. Keep its
+        // aliases there so they can wait on the event even after a rebind.
+        if (views && replaces_copy_destination(var, replacement.ptr))
+            orphan_views();
         record_inplace_write();
     }
     nograd_root_origin.reset();
@@ -5719,7 +5834,18 @@ struct PendingStorageCopy {
     BackendStream stream;
     BackendEvent done;
     bool recorded = false;
-    ~PendingStorageCopy() { backend_ops(done.device.backend).event_destroy(done); }
+    void pin(Var* dst, Var* src) {
+        source = pin_var_storage(src);
+        USER_CHECK(source) << "copy_into_async requires backed storage";
+        destination = pin_var_storage(dst);
+        USER_CHECK(destination) << "copy_into_async requires backed storage";
+        destination->pending_copy_writes.fetch_add(1, std::memory_order_release);
+    }
+    ~PendingStorageCopy() {
+        if (destination)
+            destination->pending_copy_writes.fetch_sub(1, std::memory_order_release);
+        backend_ops(done.device.backend).event_destroy(done);
+    }
 };
 std::list<unique_ptr<PendingStorageCopy>> pending_storage_copies;
 
@@ -5735,10 +5861,6 @@ void cleanup_storage_copies() {
     pending_storage_copies.clear();
 }
 
-void retain_copy_storage(VarStoragePtr& held, Var* var) {
-    held = pin_var_storage(var);
-    USER_CHECK(held) << "copy_into_async requires backed storage";
-}
 }
 
 void copy_into_async(VarHolder* dst, VarHolder* src) {
@@ -5786,8 +5908,7 @@ void copy_into_async(VarHolder* dst, VarHolder* src) {
     auto copy = std::make_unique<PendingStorageCopy>();
     copy->stream = stream;
     copy->done = backend_event(device);
-    retain_copy_storage(copy->destination, d);
-    retain_copy_storage(copy->source, s);
+    copy->pin(d, s);
     static const bool registered = [] {
         register_cleanup_callback(cleanup_storage_copies);
         return true;
@@ -5865,8 +5986,7 @@ void copy_prefix_async(VarHolder* dst, VarHolder* src) {
     auto copy = std::make_unique<PendingStorageCopy>();
     copy->stream = stream;
     copy->done = backend_event(device);
-    retain_copy_storage(copy->destination, d);
-    retain_copy_storage(copy->source, s);
+    copy->pin(d, s);
     static const bool registered = [] {
         register_cleanup_callback(cleanup_storage_copies);
         return true;
@@ -6020,8 +6140,10 @@ VarHolder* VarHolder::update_copy_result(VarHolder* value) {
     auto* base = view->base;
     // Pin actual holders before sync/copies can release the GIL. Reuse the
     // current recorded view chain, not the Function's tape/data-alias input.
+    auto anchor = base->views ? base->views->writeback_anchor : nullptr;
     PyObjHolder owners(PyList_New(0));
-    CHECKop(PyList_Append(owners.obj, GET_OBJ_FROM_RAW_PTR(base)), ==, 0);
+    if (base->python_owner)
+        CHECKop(PyList_Append(owners.obj, base->python_owner), ==, 0);
     for (auto* record=base->views; record; record=record->next)
         CHECKop(PyList_Append(owners.obj, GET_OBJ_FROM_RAW_PTR(record->owner)), ==, 0);
     const bool preserve_policy = !(autograd_policy.preserve_requires_grad_on_assignment
@@ -6663,6 +6785,8 @@ VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
         return assign(v);
     }
     check_inplace_autograd();
+    if (views && replaces_copy_destination(var, v->var))
+        orphan_views();
     record_inplace_write();
     v->var->autograd_alias = var->autograd_alias;
     if (var->grad_hook && jittor::is_backward_leaf(var)) v->var->grad_hook = var->grad_hook;

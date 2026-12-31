@@ -2418,13 +2418,17 @@ vector<VarPtr> grad(
                         }
                         if (all_cuda_pieces) {
                             static auto make_fast_cat_n =
-                                op_constructor<VarPtr, vector<Var*>&&, int>("fast_cat_n");
+                                op_constructor<VarPtr, vector<Var*>&&, int, bool>("fast_cat_n");
+                            // Integer selections remove the partition axis. Stack
+                            // their gradients directly: inserting singleton axes
+                            // with reshape can materialize each strided piece.
+                            const bool stack = std::all_of(group.begin(), group.end(),
+                                [](const PartitionPiece& p) { return p.sl.is_int; });
                             vector<VarPtr> reshaped;
-                            reshaped.reserve(group.size());
                             vector<Var*> raw_pieces;
                             raw_pieces.reserve(group.size());
                             for (size_t j = 0; j < group.size(); ++j) {
-                                if (group[j].sl.is_int) {
+                                if (!stack && group[j].sl.is_int) {
                                     NanoVector pshape;
                                     for (int d = 0; d < nd; ++d)
                                         pshape.push_back(d == axis ? 1 : tshape[d]);
@@ -2434,7 +2438,7 @@ vector<VarPtr> grad(
                                     raw_pieces.push_back(owned[j].ptr);
                                 }
                             }
-                            combined = make_fast_cat_n(move(raw_pieces), axis);
+                            combined = make_fast_cat_n(move(raw_pieces), axis, stack);
                         }
                     }
 

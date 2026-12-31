@@ -24,21 +24,7 @@ __device__ __forceinline__ int64 indexed_storage_index(
         return ::jittor::bounded_index(v, size, dim, fault);
     if (v >= 0 && v < size)
         return v;
-    if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
-        fault->index = v;
-        fault->size = size;
-        __threadfence_system();
-        fault->dim = dim;
-        __threadfence_system();
-    } else {
-        printf("[jittor] index %lld is out of bounds for dimension %d "
-               "with size %lld\n", (long long)v, dim, (long long)size);
-    }
-#if defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
-    __builtin_trap();
-#else
-    __trap();
-#endif
+    trap_index_fault(v, size, dim, fault);
     return 0;
 }
 

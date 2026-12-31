@@ -15,6 +15,10 @@ void infer_index_slices(Var* input, VarSlices& slices, int& first_var_axis, int&
                         StackVector<>& input_to_slice, StackVector<>& input_to_output,
                         StackVector<>& output_shape);
 
+void append_index_slice_key(JK& jk, NanoString dtype, const VarSlices& slices,
+                            int first_var_axis, int var_rank, const NanoVector& input_to_slice,
+                            const NanoVector& input_to_output, const NanoVector& output_shape);
+
 struct GetitemOp : Op {
     static constexpr bool accepts_storage_strides = true;
     bool is_storage_view() const override { return storage_view; }

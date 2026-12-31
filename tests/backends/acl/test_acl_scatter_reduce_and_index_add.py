@@ -272,6 +272,20 @@ def test_acl_index_add_alpha_negative_dim_and_noncontiguous(dtype, alpha, tol):
     np.testing.assert_allclose(x_nc.float32().numpy(), x_np, rtol=tol, atol=tol)
 
 
+@pytest.mark.parametrize("alpha", [1, 2])
+def test_acl_stopped_index_add_skips_the_autograd_wrapper(monkeypatch, alpha):
+    def unexpected(*args):
+        pytest.fail("stopped inputs should use the same emitter without a tape")
+
+    monkeypatch.setattr(acl_tensor.IndexAddACL, "execute", unexpected)
+    x = jt.ones((2, 3)).stop_grad()
+    src = jt.ones((2, 2)).stop_grad()
+    index = jt.array([2, 2], "int64")
+    out = jt.index_add(x, -1, index, src, alpha=alpha)
+    assert out.is_stop_grad()
+    np.testing.assert_array_equal(out.numpy(), [[1, 1, 1 + 2 * alpha]] * 2)
+
+
 def test_acl_index_add_alpha_autograd():
     rng = np.random.RandomState(77)
     x_np = rng.randn(6, 4).astype(np.float32)

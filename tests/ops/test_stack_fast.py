@@ -32,6 +32,29 @@ class TestStackFast(unittest.TestCase):
                     ref = np.stack(arrays, axis=dim)
                     np.testing.assert_array_equal(out.numpy(), ref)
 
+    def test_cat_n_materializes_only_incompatible_rows(self):
+        from jittor._runtime.dispatch import backend_op
+
+        with jt.flag_scope(use_cuda=1):
+            data = np.arange(27, dtype=np.float32).reshape(3, 9)
+            source = jt.array(data).start_grad()
+            rows = source._strided_view((3, 4), (9, 1), 1)
+            columns = source._strided_view((3, 4), (9, 2), 1)
+            self.assertFalse(rows._storage_is_contiguous())
+            self.assertFalse(columns._storage_is_contiguous())
+            # Cover both the by-value and device-staged descriptor paths.
+            for count in (3, 33):
+                for stack in (False, True):
+                    with self.subTest(count=count, stack=stack):
+                        inputs = [rows] * (count - 1) + [columns]
+                        result = backend_op("cat_n")(inputs, 1, stack)
+                        self.assertEqual(result._producer_name(), "fast_cat_n")
+                        packed = [x._storage_is_contiguous() for x in result._inputs()]
+                        self.assertEqual(packed, [False] * (count - 1) + [True])
+                        combine = np.stack if stack else np.concatenate
+                        arrays = [data[:, 1:5]] * (count - 1) + [data[:, 1::2]]
+                        np.testing.assert_array_equal(result.numpy(), combine(arrays, axis=1))
+
     def test_no_grad_cuda_unbind_matches_numpy(self):
         rng = np.random.RandomState(242)
 

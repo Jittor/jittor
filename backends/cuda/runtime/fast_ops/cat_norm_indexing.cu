@@ -1047,27 +1047,6 @@ void cuda_fast_cat_n_contig(
 
 namespace {
 
-__device__ __forceinline__ int64_t gather_check_row(
-    int64_t raw, int64_t num_in_rows, IndexFault* fault
-) {
-    int64_t r = raw < 0 ? raw + num_in_rows : raw;
-    if ((uint64_t)r >= (uint64_t)num_in_rows) {
-        if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
-            fault->index = raw;
-            fault->size = num_in_rows;
-            __threadfence_system();
-            fault->dim = 0;
-            __threadfence_system();
-        } else {
-            printf("[jittor] index %lld is out of bounds for dimension 0 with size %lld\n",
-                   (long long)raw, (long long)num_in_rows);
-        }
-        __trap();
-        return 0;
-    }
-    return r;
-}
-
 template <typename IdxT, typename ElemT, int VecN>
 __global__ void k_gather_rows_1t(
     const ElemT* __restrict__ src, const IdxT* __restrict__ idx,
@@ -1077,7 +1056,7 @@ __global__ void k_gather_rows_1t(
     int64_t r = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     int64_t stride = (int64_t)gridDim.x * blockDim.x;
     for (; r < num_idx; r += stride) {
-        int64_t sr = gather_check_row((int64_t)__ldg(idx + r), num_in_rows, fault);
+        int64_t sr = bounded_index((int64_t)__ldg(idx + r), num_in_rows, 0, fault);
         const ElemT* sp = src + sr * VecN;
         ElemT* dp = dst + r * VecN;
         #pragma unroll
@@ -1102,7 +1081,7 @@ __global__ void k_gather_rows_subwarp(
     for (int64_t r = group_id; r < num_idx; r += group_stride) {
         int64_t sr = 0;
         if (lane == 0) {
-            sr = gather_check_row((int64_t)__ldg(idx + r), num_in_rows, fault);
+            sr = bounded_index((int64_t)__ldg(idx + r), num_in_rows, 0, fault);
         }
         int lo = __shfl_sync(sub_mask, (int)(sr & 0xffffffffLL), 0, SubWarp);
         int hi = __shfl_sync(sub_mask, (int)((uint64_t)sr >> 32), 0, SubWarp);

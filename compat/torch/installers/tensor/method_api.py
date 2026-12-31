@@ -25,6 +25,7 @@ from jittor._runtime.graph_replay import (
     _capture_state as _GRAPH_REPLAY_STATE,
     capture_barrier_entry_id as _CAPTURE_BARRIER_ENTRY_ID,
 )
+from jittor.ops.tensor_protocol import _cached_tolist
 from jittor._runtime.host_cache import (
     _HOST_TAGS as _JT_HOST_TAGS,
     _capture_allows_host_eval as _capture_allows_host_eval,
@@ -607,7 +608,9 @@ def _torch_setitem_impl(self, slices, value):
                         rhs = _owner._move_to_cuda_index(rhs, self.device)
                 rhs = rhs.cast(self.dtype).broadcast(self.shape)
             else:
-                rhs = _owner.jt.full(self.shape, value, dtype=self.dtype)
+                # Native full creates a trainable leaf. A Python literal
+                # contributes no autograd edge to the in-place blend.
+                rhs = _owner.jt.full_like(self, value).stop_grad()
             _ip(self, _owner.jt.ternary(mask, rhs, _inplace_view_input(self)), preserve_storage=True)
         return self
     # A lower-rank boolean mask with a per-selected-row source (for example
@@ -2789,6 +2792,22 @@ _FAST_DATA_OWNER_PROP = None
 _FAST_DATA_0D_PROP = None
 
 
+def _inherit_shared_memory(source, alias):
+    # An alias can drop the native view chain. Keep the mapping alive, but
+    # only a whole allocation may be reopened by multiprocessing reduction.
+    if _PLAIN_DATA_METADATA is not None and _PLAIN_DATA_METADATA(source):
+        return
+    from ...frontend import shared_memory_owner
+    shared = shared_memory_owner(source)
+    if shared is source:
+        for name in ("_torch_shared_memory_handle", "_torch_shared_memory_spec"):
+            marker = getattr(source, name, None)
+            if marker is not None:
+                setattr(alias, name, marker)
+    elif shared is not None:
+        alias._torch_shared_memory_view_owner = shared
+
+
 def _data_get(self):
     # Only when this interpreter is actually serving the torch
     # namespace. Composition runs either way, and a plain
@@ -2820,6 +2839,9 @@ def _data_get(self):
         st = sd.get("_torch_object_state")
         if type(st) is _TensorObjectState:
             is_0d = st.scalar_marker
+        elif st is not None:
+            # A state subclass can publish the shared mapping during this read.
+            is_0d = bool(getattr(self, "_torch_0d", False))
         else:
             is_0d = bool(sd.get("_torch_0d", False))
     else:
@@ -2849,20 +2871,7 @@ def _data_get(self):
         if is_0d:
             view._torch_0d = True
         view._torch_data_owner = self
-    # Scalar-state and owner callbacks run first, as on the generic path.
-    # Only the subsequent shared-memory metadata scan may be elided.
-    if _PLAIN_DATA_METADATA is not None and _PLAIN_DATA_METADATA(self):
-        return view
-    # A fresh .data alias must retain the shared-memory descriptor so its
-    # multiprocessing reduction reopens the same allocation in the child.
-    for name in ("_torch_shared_memory_handle", "_torch_shared_memory_spec"):
-        marker = getattr(self, name, None)
-        if marker is not None:
-            setattr(view, name, marker)
-    from ...frontend import shared_memory_owner
-    shared = shared_memory_owner(self)
-    if shared is not None and shared is not self:
-        view._torch_shared_memory_view_owner = shared
+    _inherit_shared_memory(self, view)
     return view
 
 
@@ -3259,9 +3268,6 @@ def _type_as(self, other):
     # CUDA constants created by Transformers on the host.
     return _to(self, other)
 
-from ...frontend import shared_memory_owner as _shared_memory_owner
-
-
 _DETACH_CACHE_JT = None
 _DETACH_CACHE_NATIVE = None
 _DETACH_CACHE_STOP_ALWAYS = False
@@ -3314,13 +3320,7 @@ def _var_detach(self):
                     out._saved_storage_version(),
                     out._producer_name(),
                 )
-        if "_torch_shared_memory_handle" in sd or "_torch_shared_memory_view_owner" in sd:
-            shared = _shared_memory_owner(self)
-            if shared is self:
-                out._torch_shared_memory_handle = sd["_torch_shared_memory_handle"]
-                out._torch_shared_memory_spec = sd["_torch_shared_memory_spec"]
-            elif shared is not None:
-                out._torch_shared_memory_view_owner = shared
+    _inherit_shared_memory(self, out)
     return out
 
 
@@ -6671,6 +6671,9 @@ def _api_tolist(self):
         array = guarded_array(self)
         if array is not None:
             return array.tolist()
+    cached = _cached_tolist(self)
+    if cached is not None:
+        return cached
     return _internal_host_numpy(self).tolist()
 
 

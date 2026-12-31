@@ -12,6 +12,7 @@
 #include "ops/backend_dispatch.h"
 #include "runtime/cuda_fast_ops.h"
 #include "runtime/device.h"
+#include "runtime/profiler/profiler.h"
 #include <cstring>
 
 namespace jittor {
@@ -255,6 +256,10 @@ static void fill_strides_4d(const Var* x, int nd, int64_t out_s[4]) {
 }
 
 void FastCat2Op::run() {
+    run_profiled_native(this);
+}
+
+void FastCat2Op::run_kernel() {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     if (!out->num) return;
     int nd = (int)out->shape.size();

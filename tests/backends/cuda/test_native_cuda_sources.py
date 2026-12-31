@@ -100,11 +100,24 @@ class NativeCudaSources(unittest.TestCase):
         kernels = load_definitions(
             KERNELS / "misc" / "tensor_ops.py", jt=SimpleNamespace(Var=Var, code=code),
             _output_requires_grad=lambda value: False, _stop_grad_outputs=lambda value: value)
-        kernels._stack_no_grad_cuda_fast(
-            [Var((8, 2)), Var((8, 2))], 0,
-            cpu_source=lambda suffix, n, writes: "caller_owned_cpu_source")
-        self.assertEqual(calls[0]["cpu_src"], "caller_owned_cpu_source")
-        self.assertIn("stack_kernel<<<grid, block>>>", calls[0]["cuda_src"])
+        builds = []
+
+        def cpu_source(n, writes):
+            builds.append((n, writes))
+            return "caller_owned_cpu_source"
+
+        for width in (2, 7):
+            result = kernels._stack_no_grad_cuda_fast(
+                [Var((8, width)), Var((8, width))], 0, cpu_source=cpu_source)
+            self.assertEqual(result.shape, [2, 8, width])
+        self.assertEqual(len(builds), 1)
+        self.assertEqual(builds[0][0], 2)
+        self.assertIn("@in1(iid)", builds[0][1])
+        self.assertEqual([c["data"]["suffix"] for c in calls], [16, 56])
+        for sources in calls:
+            self.assertEqual(sources["cpu_src"], "caller_owned_cpu_source")
+            self.assertIn("stack_kernel<<<grid, block>>>", sources["cuda_src"])
+        self.assertEqual(calls[0]["cuda_src"], calls[1]["cuda_src"])
 
     def test_polygamma_injects_shared_math_only_once(self):
         kernels = load_definitions(KERNELS / "math" / "gamma.py", {"polygamma_cuda_header"})

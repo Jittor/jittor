@@ -50,11 +50,28 @@ def new(x, *args):
 def __index__(x):
     if int(x.numel()) != 1 or not (x.dtype.is_int() or x.dtype.is_bool()):
         raise TypeError("only integer tensors of a single element can be converted to an index")
+    if x.placement_backend in (1, 2):
+        from jittor._runtime.host_cache import try_index_from_view
+
+        index = try_index_from_view(x)
+        if index is not None:
+            return index
     return int(x.item())
 
 
+def _cached_tolist(x):
+    # Floating point lists never use the integer iteration cache. Keep
+    # this common case off the lazy import and storage validation path.
+    if not x.dtype.is_float() and x.ndim == 1 and x.placement_backend in (1, 2):
+        from jittor._runtime.host_cache import try_small_tolist
+
+        return try_small_tolist(x)
+    return None
+
+
 def tolist(x):
-    return x.numpy().tolist()
+    cached = _cached_tolist(x)
+    return cached if cached is not None else x.numpy().tolist()
 
 
 def contiguous(x): return _native_ops.contiguous(x)

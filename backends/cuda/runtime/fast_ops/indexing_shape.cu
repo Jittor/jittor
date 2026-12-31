@@ -143,13 +143,7 @@ __global__ __launch_bounds__(256) void k_emb_validate_bounds(
         int64_t r = static_cast<int64_t>(idx[i]);
         if (r < 0 || r >= V) {
             if (fault) {
-                if (atomicCAS(&fault->claimed, 0, 1) == 0) {
-                    fault->index = r;
-                    fault->size = V;
-                    __threadfence_system();
-                    fault->dim = 0;
-                    __threadfence_system();
-                }
+                try_record_index_fault(fault, r, V, 0);
             } else {
                 printf("index %lld is out of bounds for dimension 0 with size %lld\n",
                        (long long)r, (long long)V);
@@ -174,13 +168,7 @@ __global__ __launch_bounds__(256) void k_emb_validate_and_collect_unique(
         int64_t r = static_cast<int64_t>(idx[i]);
         if (r < 0 || r >= V) {
             if (fault) {
-                if (atomicCAS(&fault->claimed, 0, 1) == 0) {
-                    fault->index = r;
-                    fault->size = V;
-                    __threadfence_system();
-                    fault->dim = 0;
-                    __threadfence_system();
-                }
+                try_record_index_fault(fault, r, V, 0);
             } else {
                 printf("index %lld is out of bounds for dimension 0 with size %lld\n",
                        (long long)r, (long long)V);
@@ -398,13 +386,7 @@ __global__ __launch_bounds__(256) void k_emb_gather(
             uint32_t row = fast_divmod_u32(pos, d_dm, col);
             int64_t r = static_cast<int64_t>(idx[row]);
             if (r < 0 || r >= V) {
-                if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
-                    fault->index = r;
-                    fault->size = V;
-                    __threadfence_system();
-                    fault->dim = 0;
-                    __threadfence_system();
-                }
+                try_record_index_fault(fault, r, V, 0);
                 __trap();
                 return;
             }
@@ -419,13 +401,7 @@ __global__ __launch_bounds__(256) void k_emb_gather(
         int64_t col = pos - row * D;
         int64_t r = static_cast<int64_t>(idx[row]);
         if (r < 0 || r >= V) {
-            if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
-                fault->index = r;
-                fault->size = V;
-                __threadfence_system();
-                fault->dim = 0;
-                __threadfence_system();
-            }
+            try_record_index_fault(fault, r, V, 0);
             __trap();
             return;
         }
@@ -449,13 +425,7 @@ __global__ __launch_bounds__(256) void k_emb_gather_vec16(
             uint32_t row = fast_divmod_u32(pos, d16_dm, col);
             int64_t r = static_cast<int64_t>(idx[row]);
             if (r < 0 || r >= V) {
-                if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
-                    fault->index = r;
-                    fault->size = V;
-                    __threadfence_system();
-                    fault->dim = 0;
-                    __threadfence_system();
-                }
+                try_record_index_fault(fault, r, V, 0);
                 __trap();
                 return;
             }
@@ -470,13 +440,7 @@ __global__ __launch_bounds__(256) void k_emb_gather_vec16(
         int64_t col = pos - row * D16;
         int64_t r = static_cast<int64_t>(idx[row]);
         if (r < 0 || r >= V) {
-            if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
-                fault->index = r;
-                fault->size = V;
-                __threadfence_system();
-                fault->dim = 0;
-                __threadfence_system();
-            }
+            try_record_index_fault(fault, r, V, 0);
             __trap();
             return;
         }

@@ -75,4 +75,18 @@ EXTERN_LIB Profiler profiler;
 
 DECLARE_FLAG(int, profiler_enable);
 
+// Opt in only for precompiled kernels that can safely run more than once.
+// In particular, never replay arbitrary stateful native callbacks as warmup.
+template <class Kernel>
+inline void run_profiled_native(Kernel* op) {
+    if (!profiler_enable) {
+        op->run_kernel();
+        return;
+    }
+    const string key = string("native:") + op->name();
+    Profiler::record_and_run([](Op* value) {
+        static_cast<Kernel*>(value)->run_kernel();
+    }, op, key.c_str());
+}
+
 } // jittor

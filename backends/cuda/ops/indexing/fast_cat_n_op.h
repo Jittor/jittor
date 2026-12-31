@@ -16,6 +16,9 @@ namespace jittor {
 bool fast_cat_n_row_stride_bytes(const Var* v, int dim, int64_t& row_stride_bytes);
 struct FastCatNOp : Op {
     JT_DECLARE_NODE_POOL()
+    // The constructor checks row geometry and materializes only inputs the
+    // kernel cannot address. A dense-only binding would copy every plane first.
+    static constexpr bool accepts_storage_strides = true;
     vector<Var*> tensors;
     vector<int64> grad_offsets;
     Var* out;
@@ -29,6 +32,7 @@ struct FastCatNOp : Op {
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     void infer_shape() override;
     void run() override;
+    void run_kernel();
 };
 
 } // namespace jittor

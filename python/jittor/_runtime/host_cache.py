@@ -29,6 +29,9 @@ _NP_DTYPES = {
 _MAX_ITER_ELEMS_CUDA = 512
 _MAX_ITER_ELEMS_ACL = 1024
 _MAX_WHERE_BASE_ELEMS = 8192
+_LIST_DTYPES = frozenset((
+    "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "bool",
+))
 
 _INT32_MIN = -(1 << 31)
 _INT32_MAX = (1 << 31) - 1
@@ -318,21 +321,40 @@ def tag_iter_elements(parent, elems):
     return elems
 
 
-def _get_parent_snap_list(parent, allow_sync):
-    snap = getattr(parent, "_jt_host_snap_list", None)
-    cur_ptr = parent.var_ptr
-    cur_ver = parent._host_cache_version()
+def _get_parent_snap_list(parent, allow_sync, *, materialized=False):
+    # Lazy iteration tags can precede allocation. Direct tolist snapshots
+    # require owned, materialized storage even when a previous snapshot exists.
+    guard = (parent._step_guarded_storage_version if materialized
+             else parent._host_cache_version)
+    cur_ver = guard()
     if not cur_ver:
         return None
+    cur_ptr = parent.var_ptr
+    snap = getattr(parent, "_jt_host_snap_list", None)
     if snap is not None and snap[0] == cur_ptr and snap[1] == cur_ver:
         return snap[2]
     if not allow_sync or not parent._storage_is_contiguous():
         return None
-    arr = parent.numpy().reshape(-1).tolist()
-    ver = parent._host_cache_version()
-    if ver:
-        parent._jt_host_snap_list = (parent.var_ptr, ver, arr)
+    # A scalar or list snapshot is a private copy. The public Tensor.numpy()
+    # export boundary rejects accelerator storage even for integer tensors.
+    array = jt.Var.numpy(parent) if isinstance(parent, jt.Var) else parent.numpy()
+    arr = array.reshape(-1).tolist()
+    ver = guard()
+    if cur_ver == ver and cur_ptr == parent.var_ptr:
+        parent._jt_host_snap_list = (cur_ptr, ver, arr)
     return arr
+
+
+def try_small_tolist(var):
+    """Return a fresh list while sharing the readback with scalar iteration."""
+    if (var.ndim != 1 or var.placement_backend not in (1, 2)
+            or jt.flags.keep_graph == 2 or jt.core._state_capture_active()):
+        return None
+    limit = _MAX_ITER_ELEMS_ACL if var.placement_backend == 2 else _MAX_ITER_ELEMS_CUDA
+    if not 0 < var.numel() <= limit or _dtype_name(var.dtype) not in _LIST_DTYPES:
+        return None
+    values = _get_parent_snap_list(var, allow_sync=True, materialized=True)
+    return values.copy() if values is not None else None
 
 
 def read_host_scalar(var, *, allow_sync=True):
@@ -812,3 +834,31 @@ def try_host_nonzero_1d_bool(t):
     if out_ver:
         out._jt_host_snap_list = (out.var_ptr, out_ver, nz.reshape(-1).tolist())
     return out
+
+
+def try_index_from_view(var):
+    """Read a scalar index from a small, contiguous integer storage owner.
+
+    Only actual views with the same storage version can borrow the owner's
+    snapshot. In particular, a scalar copy or an externally writable storage
+    must still go through the ordinary item path.
+    """
+    if (var.ndim or var.placement_backend not in (1, 2) or not var._is_view()
+            or jt.flags.keep_graph == 2 or jt.core._state_capture_active()):
+        return None
+    parent = var._storage_view_base_object()
+    if (parent is None or parent.ndim != 1 or parent.dtype != var.dtype
+            or _dtype_name(var.dtype) not in ("int32", "int64")
+            or not parent._storage_is_contiguous()):
+        return None
+    limit = _MAX_ITER_ELEMS_ACL if var.placement_backend == 2 else _MAX_ITER_ELEMS_CUDA
+    if not 0 < parent.numel() <= limit:
+        return None
+    owner = parent._step_guarded_storage_version()
+    if not owner or var._host_cache_version()[1:] != owner[1:]:
+        return None
+    index = var._storage_offset() - parent._storage_offset()
+    if not 0 <= index < parent.numel():
+        return None
+    values = _get_parent_snap_list(parent, allow_sync=True)
+    return values[index] if values is not None else None

@@ -734,56 +734,56 @@ void GetitemOp::run() {
 #endif
 }
 
-void GetitemOp::jit_prepare(JK& jk) {
-    if (execution_backend() == BackendId::Cuda && can_fast_cuda_gather())
-        return;
-    auto in = inputs().front();
-    int idim = i_to_vs.size();
-    jk << "«Ti:" << in->dtype();
-    jk << "«IDIM=" << JK::hex(i_to_vs.size());
-    jk << "«ODIM=" << JK::hex(o_shape.size());
-    if (first_oid_of_var>=0) {
-        jk << "«FOV=" << JK::hex(first_oid_of_var);
-        jk << "«VD=" << JK::hex(var_dim);
-    }
-    for (int i=0; i<idim; i++) {
-        auto iv = i_to_vs[i];
-        auto io = i_to_o[i];
+// The two generated kernels consume the same axis map. Keep the key fields
+// and their order identical, after any operation-specific prefix.
+void append_index_slice_key(JK& jk, NanoString dtype, const VarSlices& slices,
+                            int first_var_axis, int var_rank, const NanoVector& input_to_slice,
+                            const NanoVector& input_to_output, const NanoVector& output_shape) {
+    const int rank = input_to_slice.size();
+    jk << "«Ti:" << dtype << "«IDIM=" << JK::hex(rank)
+       << "«ODIM=" << JK::hex(output_shape.size());
+    if (first_var_axis >= 0)
+        jk << "«FOV=" << JK::hex(first_var_axis) << "«VD=" << JK::hex(var_rank);
+    for (int i = 0; i < rank; ++i) {
+        const auto iv = input_to_slice[i];
+        const auto io = input_to_output[i];
         jk << "«IV" << JK::dec(i) << ':' << JK::sdec(iv);
         jk << "«IO" << JK::dec(i) << ':' << JK::sdec(io);
         if (iv < 0) continue;
-        auto& v = vs.slices[iv];
-        if (io==-1) {
+        auto& v = slices.slices[iv];
+        if (io >= 0) {
+            ASSERT(v.is_slice());
+            const auto step = v.slice.step;
+            // Non-unit steps are runtime inputs to the generated kernel.
+            jk << "«VS" << JK::dec(i) << ':' << JK::sdec(step >= -1 && step <= 1 ? step : 0);
+        } else if (io == -1) {
             if (v.is_int()) {
                 jk << "«VS" << JK::dec(i) << ":-1";
-            } else
-            if (v.is_str()) {
+            } else if (v.is_str()) {
                 jk << "«VS" << JK::dec(i) << ":-5";
-                jk << "«VSS" << JK::dec(i) << ":" << v.get_str();
+                jk << "«VSS" << JK::dec(i) << ':' << v.get_str();
             } else {
                 ASSERT(v.is_var());
-                auto var = v.var;
-                auto vshape = var->shape;
-                auto vdim = vshape.size();
-                int vsmask = 0;
-                for (int j=0; j<vdim; j++) {
-                    int k = first_oid_of_var+j+var_dim-vdim;
-                    if (vshape[j] == o_shape[k])
-                        vsmask |= (int)(1u<<(j+var_dim-vdim));
+                const auto& shape = v.var->shape;
+                const int offset = var_rank - shape.size();
+                uint mask = 0;
+                for (int j = 0; j < shape.size(); ++j) {
+                    const int axis = offset + j;
+                    if (shape[j] == output_shape[first_var_axis + axis])
+                        mask |= 1u << axis;
                 }
-                jk << "«VS" << JK::dec(i) << '=' << JK::hex((uint)vsmask);
-                jk << "«VST" << JK::dec(i) << ':' << var->dtype();
+                jk << "«VS" << JK::dec(i) << '=' << JK::hex(mask);
+                jk << "«VST" << JK::dec(i) << ':' << v.var->dtype();
             }
-        } else
-        if (io>=0) {
-            ASSERT(v.is_slice());
-            jk << "«VS" << JK::dec(i) << ':';
-            if (std::abs(v.slice.step) <= 1)
-                jk << JK::sdec(v.slice.step);
-            else
-                jk << '0';
         }
     }
+}
+
+void GetitemOp::jit_prepare(JK& jk) {
+    if (execution_backend() == BackendId::Cuda && can_fast_cuda_gather())
+        return;
+    append_index_slice_key(jk, inputs().front()->dtype(), vs, first_oid_of_var, var_dim,
+                           i_to_vs, i_to_o, o_shape);
 }
 
 #else // JIT

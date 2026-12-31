@@ -10,12 +10,6 @@
 
 namespace jittor {
 
-#if defined(JIT_cuda) && !defined(IS_ACL)
-#define JT_INDEX_BOUNDS_HD __host__ __device__
-#else
-#define JT_INDEX_BOUNDS_HD
-#endif
-
 // Where an out-of-range index was seen, so the host can name it after the loop.
 //
 // The gather and scatter kernels cannot throw from inside their loop: on CPU it
@@ -51,6 +45,41 @@ EXTERN_LIB void set_device_index_fault_allocator(DeviceIndexFaultAllocator alloc
 // `take_device_index_fault` (runtime/launch_diagnostics.h).
 EXTERN_LIB IndexFault* device_index_fault();
 
+#if (defined(__CUDACC__) || defined(__HIPCC__) || defined(JIT_cuda)) && !defined(IS_ACL)
+#define JT_INDEX_BOUNDS_HD __host__ __device__
+
+// Only one thread owns the mapped record. Publish dim last so a host
+// inspecting the fault after a trap cannot observe a partial payload.
+__device__ __forceinline__ bool try_record_index_fault(
+        IndexFault* fault, int64 index, int64 size, int dim) {
+    if (!fault || atomicCAS(&fault->claimed, 0, 1) != 0)
+        return false;
+    fault->index = index;
+    fault->size = size;
+    __threadfence_system();
+    fault->dim = dim;
+    __threadfence_system();
+    return true;
+}
+
+// A losing thread must still trap. The record may already belong to a
+// failed operation on another device.
+__device__ __forceinline__ void trap_index_fault(
+        int64 index, int64 size, int dim, IndexFault* fault) {
+    if (!try_record_index_fault(fault, index, size, dim)) {
+        printf("[jittor] index %lld is out of bounds for dimension %d "
+               "with size %lld\n", (long long)index, dim, (long long)size);
+    }
+#if defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
+    __builtin_trap();
+#else
+    __trap();
+#endif
+}
+#else
+#define JT_INDEX_BOUNDS_HD
+#endif
+
 // Normalise one index against the size of the dimension it addresses.
 //
 // A negative index counts from the end, which is Python's convention and is
@@ -67,32 +96,12 @@ EXTERN_LIB IndexFault* device_index_fault();
 // never issued; the backend reports a failed launch or invalidates the queue.
 // As with other device-side assertions, callers cannot assume the context
 // survives. This is preferable to a silently clamped, incorrect answer.
-//
-// Only the first offending thread writes the record. `dim` goes last, behind a
-// system fence, so the host never reads a half-written one. Every other thread
-// prints and traps exactly as before: one of them may trap first, and a thread
-// that merely returned would leave a record already claimed by an earlier
-// fault on another device to silently clamp this one.
 JT_INDEX_BOUNDS_HD inline int64 bounded_index(int64 v, int64 size, int dim,
                                               IndexFault* fault) {
     int64 w = v < 0 ? v + size : v;
     if (w < 0 || w >= size) {
 #if defined(__CUDA_ARCH__) || (defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__)
-        if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
-            fault->index = v;
-            fault->size = size;
-            __threadfence_system();
-            fault->dim = dim;
-            __threadfence_system();
-        } else {
-            printf("[jittor] index %lld is out of bounds for dimension %d "
-                   "with size %lld\n", (long long)v, dim, (long long)size);
-        }
-#if defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
-        __builtin_trap();
-#else
-        __trap();
-#endif
+        trap_index_fault(v, size, dim, fault);
 #else
         if (fault) {
             fault->index = v;
@@ -104,5 +113,7 @@ JT_INDEX_BOUNDS_HD inline int64 bounded_index(int64 v, int64 size, int dim,
     }
     return w;
 }
+
+#undef JT_INDEX_BOUNDS_HD
 
 } // jittor

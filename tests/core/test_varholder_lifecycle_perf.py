@@ -8,7 +8,9 @@ import jittor as jt
 
 
 class _TrackedVar(jt.Var):
-    __slots__ = ("__weakref__",)
+    # Var already provides the weak-reference slot. Redeclaring it
+    # prevents Python from constructing this subclass during collection.
+    __slots__ = ()
 
 
 class _Box:

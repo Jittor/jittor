@@ -10,6 +10,7 @@
 #include "ops/op_register.h"
 #include "runtime/cuda_fast_ops.h"
 #include "runtime/device.h"
+#include "runtime/profiler/profiler.h"
 
 namespace jittor {
 
@@ -218,6 +219,10 @@ void FastCatNOp::infer_shape() {
 }
 
 void FastCatNOp::run() {
+    run_profiled_native(this);
+}
+
+void FastCatNOp::run_kernel() {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     if (!out->num) return;
     int nd = (int)out->shape.size();
