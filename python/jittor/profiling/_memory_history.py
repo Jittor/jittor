@@ -160,7 +160,7 @@ def _allocator_settings():
     }
 
 
-def memory_snapshot():
+def memory_snapshot(*, include_traces=True):
     """The device pools now, and the recorded trace, as PyTorch's
     ``torch.cuda.memory._snapshot()`` dict."""
     layout = _layout()
@@ -171,7 +171,7 @@ def memory_snapshot():
     # Read the trace before the segments: reading the segments appends the
     # "snapshot" entry, which belongs to the next snapshot's trace.
     count = max([0] + [d + 1 for d in _core.memory_history_devices()])
-    raw_traces = [_core.memory_history_trace(d) for d in range(count)]
+    raw_traces = [_core.memory_history_trace(d) for d in range(count)] if include_traces else []
     segments = []
     for device in range(count):
         flat = _core.memory_history_segments(device)

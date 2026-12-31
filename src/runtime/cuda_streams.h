@@ -47,6 +47,8 @@ bool cuda_user_stream_wait_stream(int dst_device, uint64 dst_handle, int src_dev
 void cuda_user_stream_set_current(int device, uint64 handle);
 // @pyjt(_cuda_user_stream_get_current)
 uint64 cuda_user_stream_get_current(int device);
+// @pyjt(_cuda_is_in_bad_fork)
+bool cuda_is_in_bad_fork();
 // @pyjt(_cuda_assert_primary_stream)
 void cuda_assert_primary_stream(int device, uint64 stream_handle);
 // @pyjt(_cuda_test_set_primary_ctx_fail_mode)
