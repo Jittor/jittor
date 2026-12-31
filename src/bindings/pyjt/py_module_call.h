@@ -136,4 +136,8 @@ bool module_call_in_parallel_linear_scope();
 void configure_compat_conv_fast(PyObject* conv1d_exec, PyObject* conv2d_allowed,
                                 PyObject* conv1d_width_impl);
 
+// Configures ConvTranspose2d C++ inference fast-path metadata from compat install.
+// @pyjt(_configure_compat_conv_transpose2d_fast)
+void configure_compat_conv_transpose2d_fast(PyObject* state);
+
 } // namespace jittor

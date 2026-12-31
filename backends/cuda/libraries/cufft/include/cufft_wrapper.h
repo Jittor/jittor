@@ -88,6 +88,8 @@ uint64 cufft_plan_destroy_failures(int device=-1);
 
 void cufft_scale_inplace_f32(float* p, int64_t n, float s, cudaStream_t stream);
 void cufft_scale_inplace_f64(double* p, int64_t n, double s, cudaStream_t stream);
+void cufft_copy_scale_f32(const float* src, float* dst, int64_t n, float s, cudaStream_t stream);
+void cufft_copy_scale_f64(const double* src, double* dst, int64_t n, double s, cudaStream_t stream);
 void cufft_expand_hermitian_f32(
     const float* half, float* full,
     int64_t batch, int64_t keep, int64_t L, float scale, int conj_all, cudaStream_t stream);
@@ -105,5 +107,11 @@ PyObject* cufft_eager_irfft_1d(PyObject* x, int64 length, double scale=1.0);
 PyObject* cufft_eager_c2c_1d(PyObject* x, bool inverse, double scale=1.0);
 // @pyjt(cufft_eager_fft_real_1d)
 PyObject* cufft_eager_fft_real_1d(PyObject* x, bool inverse, double scale=1.0);
+
+// C++ METH_FASTCALL | METH_KEYWORDS fast dispatchers for torch.fft.rfft / irfft.
+// @pyjt(make_fast_rfft)
+PyObject* make_fast_rfft(PyObject* fallback, PyObject* tensor_type, PyObject* param_type, PyObject* ctx_state, PyObject* orig_impl, PyObject* dispatch_mod, PyObject* fft_mod, PyObject* orig_tensor_tf, PyObject* orig_param_tf);
+// @pyjt(make_fast_irfft)
+PyObject* make_fast_irfft(PyObject* fallback, PyObject* tensor_type, PyObject* param_type, PyObject* ctx_state, PyObject* orig_impl, PyObject* dispatch_mod, PyObject* fft_mod, PyObject* orig_tensor_tf, PyObject* orig_param_tf);
 
 } // jittor

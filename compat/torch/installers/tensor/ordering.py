@@ -211,6 +211,7 @@ def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
                     and isinstance(k, int) and not isinstance(k, bool)
                     and getattr(_select_topk_kernel, "__module__", None) == "jittor.ops.sorting"
                     and getattr(_select_topk_kernel, "__name__", None) == "_select_topk_kernel"
+                    and getattr(_select_topk_kernel, "__wrapped__", None) is None
                     and _try_backend_order is _ORIG_TRY_BACKEND_ORDER
                     and _dispatch.select_kernel is _ORIG_SELECT_KERNEL
                     and _dispatch.dispatch_context is _ORIG_DISPATCH_CONTEXT

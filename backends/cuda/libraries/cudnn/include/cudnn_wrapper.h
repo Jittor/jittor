@@ -5,6 +5,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include <Python.h>
 #include <algorithm>
 #include <atomic>
 #include <cuda_runtime.h>
@@ -97,6 +98,12 @@ int cudnn_plan_cache_size(int device=-1);
 uint64 cudnn_plan_destroy_count(int device=-1);
 // @pyjt(cudnn_clear_plan_cache)
 void cudnn_clear_plan_cache(int device=-1);
+
+// Direct eager CUDA ConvTranspose2d (bwd_data) for finished contiguous 4D
+// tensors under no_grad / stop_grad when no bias and groups == 1.
+// Returns None on decline so the caller falls back to the lazy path.
+// @pyjt(cudnn_eager_conv_transpose2d)
+PyObject* cudnn_eager_conv_transpose2d(PyObject* x, PyObject* weight, PyObject* bias, int stride_h, int stride_w, int pad_h, int pad_w, int out_pad_h, int out_pad_w, int dilation_h, int dilation_w, int groups);
 
 
 template <typename T_ELEM> __inline__  cudnnDataType_t getDataType();

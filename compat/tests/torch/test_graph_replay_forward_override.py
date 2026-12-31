@@ -59,3 +59,22 @@ def test_grad_enabled_call_retires_the_existing_capture_without_train():
         np.testing.assert_array_equal(value.grad.numpy(), [1., 1., 1.])
         assert state.replay is None and state.seen == 0
         assert old._capture is None
+
+
+def test_replay_budget_counts_all_positional_inputs_and_includes_exact_limit():
+    class PairSum(torch.nn.Module):
+        def forward(self, left, right):
+            return left + right
+
+    with jt.flag_scope(use_cuda=0, auto_graph_replay=1), torch.no_grad():
+        module = PairSum().eval()
+        left = torch.tensor([1., 2.], dtype=torch.float32)
+        right = torch.tensor([3., 4.], dtype=torch.float32)
+        with jt.flag_scope(auto_graph_replay_bytes=15):
+            for _ in range(3):
+                assert module(left, right).tolist() == [4., 6.]
+            assert "_auto_graph_replay" not in module.__dict__
+        with jt.flag_scope(auto_graph_replay_bytes=16):
+            for _ in range(3):
+                assert module(left, right).tolist() == [4., 6.]
+            assert module.__dict__["_auto_graph_replay"].replay is not None

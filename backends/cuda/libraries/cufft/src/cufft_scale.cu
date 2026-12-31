@@ -42,6 +42,48 @@ __global__ void k_cufft_scale_f32(float* __restrict__ p, int64_t n, float s) {
     }
 }
 
+__global__ void k_cufft_copy_scale_f32_vec4(
+    const float* __restrict__ src, float* __restrict__ dst,
+    int64_t n4, int64_t n, float s
+) {
+    const float4* s4 = reinterpret_cast<const float4*>(src);
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n4;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        float4 v = s4[i];
+        v.x *= s; v.y *= s; v.z *= s; v.w *= s;
+        d4[i] = v;
+    }
+    int64_t tail = n4 * 4;
+    if (blockIdx.x == 0 && threadIdx.x < 4) {
+        int64_t idx = tail + threadIdx.x;
+        if (idx < n) dst[idx] = src[idx] * s;
+    }
+}
+
+__global__ void k_cufft_copy_scale_f32(
+    const float* __restrict__ src, float* __restrict__ dst,
+    int64_t n, float s
+) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        dst[i] = src[i] * s;
+    }
+}
+
+__global__ void k_cufft_copy_scale_f64(
+    const double* __restrict__ src, double* __restrict__ dst,
+    int64_t n, double s
+) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        dst[i] = src[i] * s;
+    }
+}
+
 __global__ void k_cufft_scale_f64(double* __restrict__ p, int64_t n, double s) {
     for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
          i < n;
@@ -88,6 +130,23 @@ void cufft_scale_inplace_f32(float* p, int64_t n, float s, cudaStream_t stream) 
     } else {
         k_cufft_scale_f32<<<cufft_grid(n), 256, 0, stream>>>(p, n, s);
     }
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cufft_copy_scale_f32(const float* src, float* dst, int64_t n, float s, cudaStream_t stream) {
+    if (n <= 0) return;
+    if (n >= 4 && (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0)) {
+        int64_t n4 = n >> 2;
+        k_cufft_copy_scale_f32_vec4<<<cufft_grid(n4), 256, 0, stream>>>(src, dst, n4, n, s);
+    } else {
+        k_cufft_copy_scale_f32<<<cufft_grid(n), 256, 0, stream>>>(src, dst, n, s);
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cufft_copy_scale_f64(const double* src, double* dst, int64_t n, double s, cudaStream_t stream) {
+    if (n <= 0) return;
+    k_cufft_copy_scale_f64<<<cufft_grid(n), 256, 0, stream>>>(src, dst, n, s);
     checkCudaErrors(cudaGetLastError());
 }
 

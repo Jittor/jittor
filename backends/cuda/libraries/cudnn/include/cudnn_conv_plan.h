@@ -107,6 +107,7 @@ struct ConvPlanEntry {
 using ConvPlanCache = std::unordered_map<ConvPlanRequest, ConvPlanEntry,
     ConvPlanRequestHash, ConvPlanRequestEq>;
 ConvPlanCache& conv_plan_cache();
+extern std::atomic<uint64> cudnn_plan_cache_epoch;
 void initialize_conv_plan_owner(ConvPlanEntry& entry);
 
 // Strides of a KCRS filter stored as oihw (NCHW) or ohwi (NHWC).
@@ -363,7 +364,7 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
         for (size_t i = 0; i < candidates.size(); i++) {
             const auto& candidate = candidates[i];
             try {
-                CudnnWorkspace ws(candidate.ws);
+                CudnnWorkspace ws(candidate.ws, get_allocator(Device{BackendId::Cuda, current_device()}, true));
                 auto run = [&] { return execute(candidate.plan.get(), x, w, y, ws.ptr); };
                 if (!run()) continue;
                 checkCudaErrors(cudaEventRecord(start.event, stream));
@@ -485,6 +486,19 @@ inline ConvPlanRequest conv_plan_request_3d(
 inline ConvPlanEntry* cudnn_conv_backend_entry(const ConvPlanRequest& r, void* x, void* w, void* y) {
     if (r.dtype_x == CUDNN_DATA_DOUBLE || (((uintptr_t)x | (uintptr_t)w | (uintptr_t)y) & 15))
         return nullptr;
+    struct LastPlanSlot {
+        uint64 epoch = 0;
+        cudnnHandle_t handle = nullptr;
+        ConvPlanRequest req{};
+        ConvPlanEntry* entry = nullptr;
+        bool valid = false;
+    };
+    thread_local LastPlanSlot last;
+    const uint64 cur_epoch = cudnn_plan_cache_epoch.load(std::memory_order_acquire);
+    if (last.valid && last.epoch == cur_epoch && last.handle == cudnn_handle
+            && std::memcmp(&last.req, &r, sizeof(ConvPlanRequest)) == 0) {
+        return last.entry;
+    }
     auto& cache = conv_plan_cache();
     auto it = cache.find(r);
     if (it == cache.end()) {
@@ -500,6 +514,11 @@ inline ConvPlanEntry* cudnn_conv_backend_entry(const ConvPlanRequest& r, void* x
     }
     auto& e = it->second;
     if (!e.valid) return nullptr;
+    last.epoch = cur_epoch;
+    last.handle = cudnn_handle;
+    last.req = r;
+    last.entry = &e;
+    last.valid = true;
     return &e;
 }
 

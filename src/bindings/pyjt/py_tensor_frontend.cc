@@ -379,6 +379,18 @@ PyObject* current_tensor_frontend_type() {
     return value;
 }
 
+bool is_canonical_frontend_type(PyTypeObject* t) {
+    if (!t) return false;
+    if (t == &PyjtVarHolder.ht_type) return true;
+    PyObject* obj = reinterpret_cast<PyObject*>(t);
+    if ((canonical_tensor_type && obj == canonical_tensor_type)
+            || (canonical_param_type && obj == canonical_param_type)
+            || (canonical_buffer_type && obj == canonical_buffer_type))
+        return true;
+    static PyObject* k_frontend_backend = PyUnicode_InternFromString("_frontend_backend");
+    return t->tp_dict && k_frontend_backend && PyDict_GetItem(t->tp_dict, k_frontend_backend) != nullptr;
+}
+
 PyObject* fast_wrap_plain_frontend_type(PyObject* self) {
     if (PyObject* selected = selected_type()) return selected;
     PyObject* value = reinterpret_cast<PyObject*>(Py_TYPE(self));

@@ -223,7 +223,8 @@ inline bool can_read_original_storage(Var* value) {
         && !version->externally_visible.load(std::memory_order_relaxed));
 }
 
-Var* matching_rotate_half_source(Var* negative, Var* positive, int64 dim);
+VarPtr matching_rotate_half_source_owned(Var* negative, Var* positive, int64 dim);
+bool is_exact_canonical_frontend_var(PyObject* obj);
 
 inline int positive_basic_item(PyObject* item) {
     if (PyLong_CheckExact(item) || item == Py_None || item == Py_Ellipsis) return 1;
@@ -381,6 +382,7 @@ inline VarPtr alloc_cuda_var(const NanoVector& shape, NanoString dtype, int dev_
 constexpr int64 kMaxEagerElementwiseNumel = 2LL << 20;
 
 #ifdef IS_ACL
+
 inline bool acl_eager_var_placement_ok(const Var* v) {
     if (!v || !v->allocator) return false;
     const Device alloc_dev = allocation_device(v->allocator);

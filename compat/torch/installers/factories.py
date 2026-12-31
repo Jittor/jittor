@@ -667,6 +667,7 @@ _CUDA_FAST_EMPTY = (None if jt.compiler.has_rocm else getattr(jt.core, "_cuda_fa
 _CUDA_FAST_ZEROS = (None if jt.compiler.has_rocm else getattr(jt.core, "_cuda_fast_zeros", None))
 _MAKE_FAST_EMPTY = getattr(jt.core, "_make_fast_empty", None)
 _MAKE_FAST_ZEROS = getattr(jt.core, "_make_fast_zeros", None)
+_MAKE_FAST_ZEROS_LIKE = getattr(jt.core, "_make_fast_zeros_like", None)
 _EMPTY_FAST_KWARGS = frozenset(("dtype", "device", "requires_grad"))
 _EMPTY_LIKE_FAST_KWARGS = frozenset(("dtype", "device", "requires_grad", "pin_memory", "memory_format"))
 _NANO_STRING_TYPE = type(jt.core.NanoString("float32"))
@@ -1615,6 +1616,9 @@ def zeros_like(*args, **kwargs):
     return _invoke_factory("zeros_like", args, kwargs)
 
 
+_PY_ZEROS_LIKE = zeros_like
+
+
 FACTORY_APIS = {name: globals()[name] for name in _FACTORY_NAMES}
 for _name, _api in FACTORY_APIS.items():
     register_fidelity(
@@ -1693,6 +1697,17 @@ def _publish_factory(root, name, implementation):
                 globals()["zeros"] = published
                 FACTORY_APIS["zeros"] = published
                 register_fidelity("torch.zeros", published, Fidelity.APPROXIMATE,
+                                  _FACTORY_FIDELITY_DETAIL)
+    elif name == "zeros_like" and globals().get("_MAKE_FAST_ZEROS_LIKE") is not None:
+        if _is_stock_constructor_partial("zeros_like", implementation):
+            tensor_type = getattr(root, "Var", None)
+            if getattr(tensor_type, "_frontend_backend", None) is jt and _MAKE_FAST_ZEROS_LIKE is not None:
+                published = _MAKE_FAST_ZEROS_LIKE(
+                    _PY_ZEROS_LIKE, tensor_type, root.__dict__, implementation, context.state,
+                )
+                globals()["zeros_like"] = published
+                FACTORY_APIS["zeros_like"] = published
+                register_fidelity("torch.zeros_like", published, Fidelity.APPROXIMATE,
                                   _FACTORY_FIDELITY_DETAIL)
     setattr(root, name, published)
 

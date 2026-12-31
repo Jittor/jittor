@@ -70,3 +70,24 @@ def test_nested_rms_fallback_preserves_arguments(packed, count):
         assert args == values and list(kwargs) == ["first", "second"]
         assert kwargs["first"] is marker and kwargs["second"] is values
         assert Module._call_depth == 0
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_nested_transpose_convolution_respects_output_size(device, packed):
+    require_rng_device(device)
+    with preserve_random_streams(), torch.no_grad(), jt.flag_scope(auto_graph_replay=0):
+        layer = torch.nn.ConvTranspose2d(2, 1, 2, stride=2, bias=False).to(device)
+        layer.weight.fill_(1)
+        outer = Nested(layer, packed).eval()
+        x = torch.ones((1, 2, 3, 3), device=device)
+        for _ in range(2):
+            assert tuple(outer(x).shape) == (1, 1, 6, 6)
+        padded = outer(x, output_size=[7, 7])
+        assert padded.device.type == device
+        expected = [[2.] * 6 + [0.] for _ in range(6)] + [[0.] * 7]
+        assert padded.cpu().tolist() == [[expected]]
+        with pytest.raises(ValueError):
+            outer(x, output_size=[9, 9])
+        assert Module._call_depth == 0
+        assert tuple(outer(x).shape) == (1, 1, 6, 6)

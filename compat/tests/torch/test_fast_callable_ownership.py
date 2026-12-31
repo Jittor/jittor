@@ -10,7 +10,7 @@ from jittor.compat.torch.tensor_state import compatibility_owner
 def test_published_fast_functions_round_trip_through_public_modules():
     torch = compatibility_owner(jt)
     for namespace, names in (
-        (torch, "cat stack add clamp where no_grad enable_grad inference_mode unbind empty zeros"),
+        (torch, "cat stack add clamp where no_grad enable_grad inference_mode unbind empty zeros zeros_like"),
         (torch.nn.functional,
          "linear dropout relu silu gelu softmax log_softmax rms_norm layer_norm conv1d conv2d embedding"),
     ):
