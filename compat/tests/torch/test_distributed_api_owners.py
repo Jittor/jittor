@@ -256,7 +256,7 @@ def test_checkpoint_apis_have_importable_owner_and_require_location(monkeypatch)
         assert "<locals>" not in function.__qualname__
         assert pickle.loads(pickle.dumps(function)) is function
         assert not hasattr(function, "_jittor_unimplemented")
-        with pytest.raises(ValueError, match="checkpoint_id"):
+        with pytest.raises(RuntimeError, match="checkpoint_id"):
             function({})
 
 

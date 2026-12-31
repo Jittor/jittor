@@ -1033,27 +1033,34 @@ class TestDistributedStubs(StubPolicyBase):
 
     def test_whole_world_subgroup_enumeration_is_allowed(self):
         dist = self._dist()
-        cur, groups = dist.new_subgroups_by_enumeration([[0]])
-        self.assertIs(cur, dist.group.WORLD)
-        self.assertEqual(groups, [dist.group.WORLD])
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+        try:
+            cur, groups = dist.new_subgroups_by_enumeration([[0]])
+            self.assertIsNotNone(cur)
+            self.assertEqual(groups, [cur])
+            self.assertEqual(dist.get_process_group_ranks(cur), [0])
+        finally:
+            dist.destroy_process_group()
 
     def test_partitioning_subgroup_enumeration_is_refused(self):
         dist = self._dist()
-        saved = getattr(jt, "world_size", 1)
-        jt.world_size = 4
-        os.environ.setdefault("JT_NCCL_WORLD_SIZE", "4")
+        with self.assertRaisesRegex(ValueError, "Default process group has not been initialized"):
+            dist.new_subgroups_by_enumeration([[0, 1], [2, 3]])
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
         try:
-            self.assertRefuses(
-                lambda: dist.new_subgroups_by_enumeration([[0, 1], [2, 3]]),
-                "new_subgroups_by_enumeration")
+            with self.assertRaises(ValueError):
+                dist.new_subgroups_by_enumeration([[0, 1], [2, 3]])
         finally:
-            jt.world_size = saved
-            os.environ.pop("JT_NCCL_WORLD_SIZE", None)
+            dist.destroy_process_group()
 
     def test_single_rank_autograd_all_reduce_is_the_identity(self):
         dist = self._dist()
-        x = jt.ones((3,))
-        np.testing.assert_allclose(dist.nn.all_reduce(x).numpy(), x.numpy())
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+        try:
+            x = jt.ones((3,))
+            np.testing.assert_allclose(dist.nn.all_reduce(x).detach().numpy(), x.detach().numpy())
+        finally:
+            dist.destroy_process_group()
 
 
 class TestDeviceMeshAndDTensor(StubPolicyBase):
@@ -1141,8 +1148,8 @@ class TestDeviceMeshAndDTensor(StubPolicyBase):
             dt = dtensor.DTensor(jt.ones((2, 2)),
                                  dtensor.DeviceMesh("cpu", (0, 1, 2, 3)),
                                  (dtensor.Shard(0),))
-            self.assertRefuses(lambda: dt.full_tensor(),
-                               "DTensor.full_tensor", "LOCAL SHARD")
+            with self.assertRaisesRegex(NotImplementedError, "initialized process group"):
+                dt.full_tensor()
         finally:
             jt.world_size = saved
 
