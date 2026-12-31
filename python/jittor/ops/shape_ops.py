@@ -447,15 +447,8 @@ def meshgrid(*tensors, indexing=None):
 
 
 def _split_slice(d, selection, is_last, gopt_disable):
-    # The multi-output getitem hands the caller a piece that reads the source's
-    # storage linearly. That is only the same thing as the requested slice when
-    # the source is dense and the slice names a single axis: on a strided source
-    # -- anything that came out of a slicing view, a transpose or an expand --
-    # it silently returns the wrong elements. `jt.split(jt.array(a)[:, 1:], 2)`
-    # returned rows [[1,2],[3,4]] where numpy gives [[1,2],[4,5]].
-    if (not gopt_disable and len(selection) == 1
-            and d._storage_is_contiguous()):
-        return d.getitem(selection, int(is_last))
+    # Always build a 1-arg getitem view so pending and materialized splits along
+    # any axis (including dim=0) share the source's storage offset and data_ptr.
     return d.getitem(selection), d
 
 
@@ -491,7 +484,10 @@ def split(d, split_size, dim=0):
         if split_size < 0:
             raise ValueError("split: split_size must be non-negative, got {}".format(split_size))
         if shape == 0:
-            return (d[(slice(None),) * dim + (slice(0, 0),)],)
+            out0 = d[(slice(None),) * dim + (slice(0, 0),)]
+            if isinstance(d, Var) and not jt.flags.no_grad and d.requires_grad:
+                out0._mark_multi_output_view()
+            return (out0,)
         if split_size == 0:
             raise ValueError("split: split_size can only be 0 when dimension size is 0")
         if shape % split_size == 0:
@@ -499,12 +495,25 @@ def split(d, split_size, dim=0):
         else:
             split_size = [split_size]*(shape//split_size)+[shape%split_size]
     if isinstance(split_size, Iterable):
-        if sum(split_size) != d.shape[dim]:
+        import operator as _operator
+        sections = []
+        for s in split_size:
+            if isinstance(s, bool):
+                raise ValueError("split: split sizes must be non-negative integers, got {}".format(s))
+            try:
+                idx = _operator.index(s)
+            except TypeError as exc:
+                raise ValueError("split: split sizes must be non-negative integers, got {}".format(s)) from exc
+            if idx < 0:
+                raise ValueError("split: split sizes must be non-negative integers, got {}".format(idx))
+            sections.append(idx)
+        if sum(sections) != d.shape[dim]:
             raise ValueError(
                 "split: split sizes must sum to dimension {}, got {}".format(
-                    d.shape[dim], sum(split_size)
+                    d.shape[dim], sum(sections)
                 )
             )
+        split_size = sections
 
     orig_d = d
     ans = []
@@ -532,19 +541,28 @@ def split(d, split_size, dim=0):
                             parts.append(part)
                             offset += i
                         if parts is not None:
+                            if not jt.flags.no_grad and orig_d.requires_grad:
+                                for part in parts:
+                                    part._mark_multi_output_view()
                             return tuple(parts)
         result = jt.core._fast_split_slices(d, split_size, dim, gopt_disable)
         if result is not None:
             return result
+    mark_multi = isinstance(orig_d, Var) and not jt.flags.no_grad and orig_d.requires_grad
     for j, i in enumerate(split_size):
         if i==0:
-            ans.append(orig_d[(slice(None),) * dim + (slice(last, last),)])
+            z = orig_d[(slice(None),) * dim + (slice(last, last),)]
+            if mark_multi and isinstance(z, Var):
+                z._mark_multi_output_view()
+            ans.append(z)
             continue
 
         ss = (slice(None),)*dim+(slice(last,last+i),)
         new_d, d = slice_kernel(d, ss, j == s_last, gopt_disable)
         if isinstance(orig_d, Var) and isinstance(new_d, Var) and not new_d._is_view():
             new_d._set_view_of(orig_d, ss)
+        if mark_multi and isinstance(new_d, Var):
+            new_d._mark_multi_output_view()
 
         last +=i
         ans.append(new_d)

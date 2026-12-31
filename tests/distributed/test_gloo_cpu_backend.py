@@ -171,8 +171,8 @@ assert unclosed._gloo_comm is None
 assert not dist.is_initialized() and not native.is_initialized()
 try:
     dist.all_reduce(t)
-except RuntimeError as error:
-    assert "destroyed" in str(error)
+except ValueError as error:
+    assert "Default process group has not been initialized" in str(error)
 else:
     raise AssertionError("a destroyed WORLD still accepted a reduction")
 print(f"TORCH_GLOO_RANK_{rank}_OK", flush=True)

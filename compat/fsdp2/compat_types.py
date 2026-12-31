@@ -71,23 +71,102 @@ def _get_post_forward_mesh_info(*args, **kwargs):
 
 
 def compute_local_shape_and_global_offset(global_shape, mesh, placements):
-    shape = tuple(int(x) for x in global_shape)
-    offset = tuple(0 for _ in shape)
-    return shape, offset
+    from .dtensor import Shard, _split_ranges
+    import numpy as _np
+
+    shape = [int(x) for x in global_shape]
+    offset = [0 for _ in shape]
+    if mesh is not None and placements:
+        coord = mesh.get_coordinate()
+        mesh_arr = _np.asarray(mesh.mesh)
+        if coord is not None:
+            for axis, p in enumerate(placements):
+                if isinstance(p, Shard) and axis < mesh_arr.ndim:
+                    dim = int(p.dim)
+                    if dim < 0:
+                        dim += len(shape)
+                    if 0 <= dim < len(shape):
+                        rs, re = _split_ranges(shape[dim], int(mesh_arr.shape[axis]))[int(coord[axis])]
+                        offset[dim] += rs
+                        shape[dim] = max(0, re - rs)
+    return tuple(shape), tuple(offset)
 
 
 class ParallelStyle:
+    src_data_rank = 0
+
     def __init__(self, *args, **kwargs):
         self.args = args
         for k, v in kwargs.items():
             setattr(self, k, v)
 
+    def _apply(self, module, device_mesh):
+        raise NotImplementedError(f"{type(self).__name__}._apply is not implemented")
+
+
+def _resolve_plan_targets(root_module, module_path):
+    import fnmatch
+
+    atoms = [a for a in str(module_path).split(".") if a]
+    if not atoms:
+        return [root_module]
+    current = [root_module]
+    for atom in atoms:
+        next_mods = []
+        has_wild = any(ch in atom for ch in ("*", "?", "["))
+        for mod in current:
+            for child_name, child_mod in mod.named_children():
+                if (fnmatch.fnmatchcase(child_name, atom) if has_wild else child_name == atom):
+                    next_mods.append(child_mod)
+        if not next_mods:
+            return []
+        current = next_mods
+    return current
+
 
 def parallelize_module(module, device_mesh=None, parallelize_plan=None,
                        src_data_rank=0, **kwargs):
-    object.__setattr__(module, "_parallelize_module_applied", True)
-    object.__setattr__(module, "_parallelize_plan", parallelize_plan)
-    return module
+    import warnings
+    from .dtensor import DeviceMesh
+    import jittor as _jt
+
+    if parallelize_plan is None:
+        warnings.warn(
+            "No parallelize_plan is provided and auto-parallel is not supported "
+            "at the moment, so this parallelize_module call will be a no-op.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return module
+    mesh = device_mesh or DeviceMesh(
+        "cuda" if getattr(_jt, "has_cuda", 0) else "cpu", (0,)
+    )
+    if isinstance(parallelize_plan, ParallelStyle):
+        parallelize_plan.src_data_rank = src_data_rank
+        return parallelize_plan._apply(module, mesh)
+    if isinstance(parallelize_plan, dict):
+        for module_path, style in parallelize_plan.items():
+            if not isinstance(style, (ParallelStyle, dict)):
+                raise TypeError(
+                    f"Expect Union[ParallelStyle, Dict[str, ParallelStyle]] for "
+                    f"parallelize_plan value at {module_path!r}, {type(style)} found!"
+                )
+            targets = _resolve_plan_targets(module, module_path)
+            if not targets:
+                warnings.warn(
+                    f"Parallelize plan key '{module_path}' could not be resolved: "
+                    f"no matching module found.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                continue
+            for submod in targets:
+                parallelize_module(submod, mesh, style, src_data_rank=src_data_rank)
+        return module
+    raise TypeError(
+        f"Expect Union[ParallelStyle, Dict[str, ParallelStyle]] for "
+        f"parallelize_plan, {type(parallelize_plan)} found!"
+    )
 
 
 @contextlib.contextmanager

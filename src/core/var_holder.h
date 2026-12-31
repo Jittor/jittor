@@ -91,20 +91,24 @@ VarPtr device_copy(Var* x, int device);
  * this record would outlive.
  */
 struct VarViewStep {
-    enum Kind { Slice, Transpose, Expand, Reshape, Reinterpret, Strided } kind;
+    enum Kind { Slice, Transpose, Expand, Reshape, Reinterpret, Strided, Conj } kind;
     VarSlices slices;
     NanoVector axes;
     NanoVector strides;
     int64 storage_offset = 0;
     NanoString dtype = ns_void;
+    bool preserve_grad = false;
+    explicit VarViewStep(Kind kind)
+        : kind(kind), slices(0) {}
     explicit VarViewStep(VarSlices&& value)
         : kind(Slice), slices(move(value)) {}
     explicit VarViewStep(NanoVector value)
         : kind(Transpose), slices(0), axes(move(value)) {}
     VarViewStep(Kind kind, NanoVector value)
         : kind(kind), slices(0), axes(move(value)) {}
-    VarViewStep(NanoVector shape, NanoString dtype)
-        : kind(Reinterpret), slices(0), axes(move(shape)), dtype(dtype) {}
+    VarViewStep(NanoVector shape, NanoString dtype, bool preserve_grad = false)
+        : kind(Reinterpret), slices(0), axes(move(shape)), dtype(dtype),
+          preserve_grad(preserve_grad) {}
     VarViewStep(NanoVector shape, NanoVector strides, int64 storage_offset,
                 NanoString dtype = ns_void)
         : kind(Strided), slices(0), axes(move(shape)), strides(move(strides)),
@@ -135,6 +139,33 @@ struct VarView {
     // CPython weakref mirroring `base_owner` so cyclic GC weakref callbacks
     // also observe expiry before `tp_clear` drops the strong `base_owner`.
     PyObject* base_owner_weakref = nullptr;
+    // Detached storage aliases (e.g. x.conj().detach()) keep writeback &
+    // coherence against `base` without exposing it via public `_base`.
+    bool detached_base = false;
+    // Views derived from a detached storage alias preserve that detached leaf
+    // in `base_owner` / `base_owner_weakref` and record how many leading steps
+    // belong to the detached alias itself so refresh/autograd never cross detach().
+    bool has_detached_grad_base = false;
+    size_t grad_step_offset = 0;
+    // Cached conjugation flags over `steps` so hot paths are O(1).
+    bool has_conj = false;
+    bool conj_parity = false;
+    // Last base storage/alias versions reflected by a conjugated view's Var.
+    StorageVersionPtr conj_base_token;
+    uint64 conj_sync_version = 0;
+    uint64 conj_alias_version = 0;
+    inline void recompute_conj_flags() {
+        bool found = false;
+        bool parity = false;
+        for (const auto& step : steps) {
+            if (step.kind == VarViewStep::Conj) {
+                found = true;
+                parity = !parity;
+            }
+        }
+        has_conj = found;
+        conj_parity = parity;
+    }
     ~VarView();
 };
 
@@ -238,6 +269,25 @@ struct VarHolder {
     // Head of the list of views onto this holder, so that destruction can tell
     // them their base is gone.
     VarView* views = nullptr;
+    // Pre-mutation leaf Vars kept alive only while external forward graph ops
+    // still consume them after a legal no_grad() in-place metadata mutation.
+    vector<unique_ptr<VarHolder>> prior_leaf_vars;
+    void prune_prior_leaf_vars();
+    // Original pre-mutation producer Var preserved across chained no_grad()
+    // metadata mutations on a non-leaf root (e.g. h.t_(); h.t_()), so backward
+    // validates the final shape directly against the original producer.
+    unique_ptr<VarHolder> nograd_root_origin;
+    // Original hook-bearing Var preserved across grad-mode metadata-only view
+    // mutations (e.g. h.t_()) when a hook already existed prior to the mutation,
+    // kept distinct from `nograd_root_origin` so subsequent no_grad() ops never
+    // bypass the intermediate differentiable view edge.
+    unique_ptr<VarHolder> hook_origin;
+    // Pre-rebase hook-bearing Var retained lazily when a hooked view is
+    // refreshed by a base, sibling, or indexed-subview mutation rather than
+    // a direct whole-tensor mutation. Cleared on the next history query or
+    // grad-mode read (`observe_alias_history`), matching PyTorch's lazy
+    // DifferentiableViewMeta rebase timing.
+    unique_ptr<VarHolder> deferred_hook_origin;
     // This holder is a step capture's record of `var` as state, counted in
     // `var->capture_owners` until it lets go of the Var.
     bool capture_record = false;
@@ -303,12 +353,22 @@ struct VarHolder {
     // @pyjt(assign)
     // @attrs(return_self)
     VarHolder* assign(VarHolder* v);
-    VarHolder* assign_impl(VarHolder* v, bool preserve_grad_policy, bool detached = false);
+    // @pyjt(_assign_indexed_view)
+    // @attrs(return_self)
+    VarHolder* assign_indexed_view(VarHolder* v);
+    VarHolder* assign_impl(VarHolder* v, bool preserve_grad_policy, bool detached = false,
+        bool defer_self_rebase = false);
     // Detach any view relationship and rebind this holder in place without
     // writing through to a former view's base (used by Module.to/cpu/cuda).
     // @pyjt(_rebind_detached)
     // @attrs(return_self)
     VarHolder* rebind_detached(VarHolder* v);
+    // Rebind this holder in place to a storage-sharing view result of itself
+    // (t_, transpose_, squeeze_, unsqueeze_) without copying storage or
+    // writing through to a base tensor.
+    // @pyjt(_apply_inplace_view)
+    // @attrs(return_self)
+    VarHolder* apply_inplace_view(VarHolder* v);
 
     /**
      * update parameter and global variable,
@@ -346,6 +406,9 @@ struct VarHolder {
             if (v->view) v->view->physical_root_bytes = -1;
         }
         std::swap(var, v->var);
+        std::swap(nograd_root_origin, v->nograd_root_origin);
+        std::swap(hook_origin, v->hook_origin);
+        std::swap(deferred_hook_origin, v->deferred_hook_origin);
         if (this_owned) own_holder();
         if (v_owned) v->own_holder();
         track_pending(); v->track_pending();
@@ -446,7 +509,8 @@ struct VarHolder {
     }
     
     void operator=(VarPtr&& v);
-    void rebind_view_result(VarPtr&& v, bool preserve_grad_policy, bool preserve_copy_storage=false);
+    void rebind_view_result(VarPtr&& v, bool preserve_grad_policy, bool preserve_copy_storage=false,
+        VarHolder* direct_mutated_owner = nullptr);
 
 
     /** 
@@ -571,8 +635,30 @@ struct VarHolder {
     /* detach the grad */
     // @pyjt(detach)
     inline VarHolder* detach() {
+        if (PREDICT_BRANCH_NOT_TAKEN(has_conj_in_view()))
+            return detach_conj_view();
         return new VarHolder(jittor::detach(var));
     }
+    VarHolder* detach_conj_view();
+    // @pyjt(_has_conj_in_view)
+    inline bool has_conj_in_view() const {
+        return PREDICT_BRANCH_NOT_TAKEN(view != nullptr) && view->has_conj;
+    }
+    void record_conj_sync_version();
+    // @pyjt(_refresh_conj_if_stale)
+    void refresh_conj_if_stale();
+    uint64 conj_storage_address();
+    int64 conj_storage_offset();
+    NanoVector conj_storage_strides();
+    bool conj_storage_is_contiguous();
+    // @pyjt(_conj_view)
+    VarHolder* conj_view();
+    // @pyjt(_is_conj_view)
+    inline bool is_conj_view() const {
+        return PREDICT_BRANCH_NOT_TAKEN(view != nullptr) && view->conj_parity && var->dtype().is_complex();
+    }
+    // @pyjt(_is_neg_view)
+    bool is_neg_view() const;
 
 
     /**
@@ -670,6 +756,8 @@ struct VarHolder {
     VarHolder* check_inplace_autograd();
     // @pyjt(_mark_custom_backward_view)
     void mark_custom_backward_view(VarHolder* base);
+    // @pyjt(_mark_multi_output_view)
+    void mark_multi_output_view();
     void record_inplace_write();
     // Capture a supported indexed store as a mutation of its root storage.
     // False asks the frontend to use its ordinary indexed assignment.
@@ -686,11 +774,29 @@ private:
     // One logical user copy may update several retained physical view buffers.
     // The ledger is local to that transaction, never shared by reentrant calls.
     void record_inplace_write_impl(
-        std::unordered_set<std::shared_ptr<uint64>>* logical_versions);
+        std::unordered_set<std::shared_ptr<uint64>>* logical_versions,
+        std::unordered_set<StorageMutationVersion*>* storage_versions = nullptr);
     void copy_into_impl(VarHolder* src, bool sync_src,
         std::unordered_set<std::shared_ptr<uint64>>* logical_versions,
-        bool check_autograd = true);
-    bool copy_view_into_impl(VarHolder* src, bool check_autograd = true);
+        bool check_autograd = true,
+        bool refresh_conj = true,
+        std::unordered_set<StorageMutationVersion*>* storage_versions = nullptr);
+    static bool metadata_write(VarHolder* target, VarHolder* source,
+        bool check_autograd = true,
+        std::unordered_set<std::shared_ptr<uint64>>* logical_versions = nullptr,
+        std::unordered_set<StorageMutationVersion*>* storage_versions = nullptr);
+    bool copy_view_into_impl(VarHolder* src, bool check_autograd = true,
+        std::unordered_set<std::shared_ptr<uint64>>* logical_versions = nullptr,
+        std::unordered_set<StorageMutationVersion*>* storage_versions = nullptr);
+    VarHolder* resolve_detached_grad_root();
+    void refresh_detached_derived_views(VarHolder* base, bool policy, bool preserve_storage,
+        VarHolder* direct_mutated_owner = nullptr);
+    void commit_detached_diff_result(
+        VarHolder* base, VarPtr&& result, Var* extra_value,
+        bool preserve_policy, bool preserve_storage,
+        std::unordered_set<std::shared_ptr<uint64>>& logical_versions,
+        std::unordered_set<StorageMutationVersion*>& storage_versions,
+        VarHolder* direct_mutated_owner = nullptr);
 public:
     void observe_alias_history();
     Var* grad_input();
@@ -745,11 +851,22 @@ public:
     void set_grad_hook(GradCallback&& callback);
     // @pyjt(_clear_grad_hook)
     void clear_grad_hook();
+    // @pyjt(_has_grad_hook)
+    bool has_grad_hook() const;
+    // @pyjt(_inplace_view_receiver)
+    PyObject* inplace_view_receiver();
     // GC may follow the native callback only when its single holder is also
     // its sole graph owner. An active consumer must keep its callback alive.
     PyObject* collectable_grad_hook_slow();
     inline PyObject* collectable_grad_hook() {
-        if (PREDICT_BRANCH_NOT_TAKEN(var && var->grad_hook))
+        if (PREDICT_BRANCH_NOT_TAKEN(
+                (var && var->grad_hook)
+                || (deferred_hook_origin && deferred_hook_origin->var
+                    && deferred_hook_origin->var->grad_hook)
+                || (hook_origin && hook_origin->var
+                    && hook_origin->var->grad_hook)
+                || (nograd_root_origin && nograd_root_origin->var
+                    && nograd_root_origin->var->grad_hook)))
             return collectable_grad_hook_slow();
         return nullptr;
     }
@@ -843,6 +960,8 @@ public:
     // @pyjt(__get___storage_address)
     inline uint64 storage_address() {
         if (var->is_meta) return 0;
+        if (PREDICT_BRANCH_NOT_TAKEN(has_conj_in_view()))
+            return conj_storage_address();
         // Materialize the tensor in its current placement without migrating
         // it or stalling unrelated streams with a device-wide synchronize
         // merely to observe the first element's address.
@@ -1200,7 +1319,11 @@ public:
     // @attrs(return_self)
     VarHolder* set_dtype_view_of(VarHolder* base, bool preserve_grad=false);
     // @pyjt(_storage_is_contiguous)
-    bool storage_is_contiguous() { return var->is_contiguous(); }
+    bool storage_is_contiguous() {
+        if (PREDICT_BRANCH_NOT_TAKEN(has_conj_in_view()))
+            return conj_storage_is_contiguous();
+        return var->is_contiguous();
+    }
     // Whether a step capture holds this Var as the state it replays; an
     // in-place update then writes into it rather than beside it.
     // @pyjt(_capture_owned)
@@ -1215,12 +1338,16 @@ public:
 
     // @pyjt(_storage_offset)
     int64 storage_offset() {
+        if (PREDICT_BRANCH_NOT_TAKEN(has_conj_in_view()))
+            return conj_storage_offset();
         if (PREDICT_BRANCH_NOT_TAKEN(var->has_dynamic_shape() || var->has_unresolved_storage_layout()))
             resolve_dynamic_layout();
         return var->storage_offset_bytes / var->dsize();
     }
     // @pyjt(_storage_strides)
     NanoVector get_storage_strides() {
+        if (PREDICT_BRANCH_NOT_TAKEN(has_conj_in_view()))
+            return conj_storage_strides();
         if (PREDICT_BRANCH_NOT_TAKEN(var->has_dynamic_shape() || var->has_unresolved_storage_layout()))
             resolve_dynamic_layout();
         NanoVector strides;
@@ -1351,14 +1478,16 @@ public:
     // Rebind the root this view was taken from to itself with `value` written
     // into the recorded slice. Returns false when there is nothing to write
     // through -- not a view, or a base that has since been destroyed.
-    bool write_through_view(Var* value, bool preserve_grad_policy = true);
+    bool write_through_view(Var* value, bool preserve_grad_policy = true,
+        bool defer_self_rebase = false);
     // Stop being a view; stop being a base. Both are needed at destruction, and
     // the first one alone when a holder is re-pointed.
     void drop_view();
     void orphan_views();
     void detach_for_dealloc();
     void attach_view(VarHolder* base, VarViewStep step, VarHolder* grad_source = nullptr);
-    void refresh_transpose_views(bool preserve_grad_policy = true, VarView* only = nullptr, bool preserve_copy_storage=false);
+    void refresh_transpose_views(bool preserve_grad_policy = true, VarView* only = nullptr,
+        bool preserve_copy_storage=false, VarHolder* direct_mutated_owner = nullptr);
 };
 
 /**
@@ -1618,5 +1747,13 @@ inline vector<int64> _var_storage_stats() {
         var_storage_final_releases(),
     };
 }
+
+EXTERN_LIB vector<VarPtr> grad_with_prior_leaves(
+    VarHolder* loss,
+    const vector<VarHolder*>& targets,
+    bool retain_graph,
+    bool keep_unused_null,
+    bool preserve_hook_results
+);
 
 } // jittor

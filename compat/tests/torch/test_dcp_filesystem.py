@@ -49,16 +49,12 @@ class _AppState(Stateful):
 
 
 class TestFilesystemLayout(unittest.TestCase):
-    def test_save_writes_metadata_and_one_directory_per_rank(self):
+    def test_save_writes_metadata_and_top_level_rank_distcp(self):
         with tempfile.TemporaryDirectory() as directory:
-            dcp.save({"app": _AppState()}, checkpoint_id=directory)
+            meta = dcp.save({"app": _AppState()}, checkpoint_id=directory)
+            self.assertIsInstance(meta, dcp.Metadata)
             names = sorted(os.listdir(directory))
-            self.assertEqual(names, [".metadata", "0"])
-
-            entries = sorted(os.listdir(os.path.join(directory, "0")))
-            self.assertTrue(entries)
-            for name in entries:
-                self.assertTrue(name.endswith(".distcp"), name)
+            self.assertEqual(names, [".metadata", "__0_0.distcp"])
 
     def test_round_trip_restores_nested_state_and_optimizer(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -66,17 +62,18 @@ class TestFilesystemLayout(unittest.TestCase):
             dcp.save({"app": original}, checkpoint_id=directory)
 
             fresh = _AppState(value=0.0)
-            result = dcp.load({"app": fresh}, checkpoint_id=directory)
+            target_sd = {"app": fresh}
+            self.assertIsNone(dcp.load(target_sd, checkpoint_id=directory))
 
-            self.assertIs(result["app"], fresh)
+            self.assertIs(target_sd["app"], fresh)
             self.assertIsNotNone(fresh.loaded)
             restored = fresh.loaded
             np.testing.assert_allclose(
-                restored["model"]["weight"].numpy(), np.full((4,), 3.0))
+                restored["model"]["weight"].detach().numpy(), np.full((4,), 3.0))
             np.testing.assert_allclose(
-                restored["model"]["bias"].numpy(), np.zeros((2,)))
+                restored["model"]["bias"].detach().numpy(), np.zeros((2,)))
             np.testing.assert_allclose(
-                restored["optim"]["state"]["weight"]["exp_avg"].numpy(),
+                restored["optim"]["state"]["weight"]["exp_avg"].detach().numpy(),
                 np.full((4,), 3.0))
             self.assertEqual(
                 restored["optim"]["param_groups"][0]["params"], ["weight", "bias"])
@@ -90,24 +87,22 @@ class TestFilesystemLayout(unittest.TestCase):
             dcp.load(target, checkpoint_id=directory)
             np.testing.assert_allclose(target["alpha"].numpy(), np.arange(3))
 
-    def test_load_refuses_a_rank_count_mismatch(self):
+    def test_load_wraps_corrupt_metadata_in_checkpoint_exception(self):
         with tempfile.TemporaryDirectory() as directory:
             dcp.save({"alpha": torch.arange(3)}, checkpoint_id=directory)
             import pickle
             path = os.path.join(directory, ".metadata")
-            with open(path, "rb") as handle:
-                metadata = pickle.load(handle)
-            metadata["world_size"] = 2
             with open(path, "wb") as handle:
-                pickle.dump(metadata, handle)
-            with self.assertRaisesRegex(RuntimeError, "resharding"):
+                pickle.dump({"unexpected": 1}, handle)
+            with self.assertRaises(dcp.CheckpointException):
                 dcp.load({"alpha": torch.zeros(3)}, checkpoint_id=directory)
 
     def test_load_refuses_an_unknown_skeleton_key(self):
         with tempfile.TemporaryDirectory() as directory:
             dcp.save({"alpha": torch.arange(3)}, checkpoint_id=directory)
-            with self.assertRaisesRegex(KeyError, "beta"):
+            with self.assertRaises(dcp.CheckpointException) as caught:
                 dcp.load({"beta": torch.zeros(3)}, checkpoint_id=directory)
+            self.assertIn("beta", str(caught.exception))
 
 
 class TestDTensors(unittest.TestCase):
@@ -134,7 +129,9 @@ class TestDTensors(unittest.TestCase):
         value = distribute_tensor(torch.arange(4) + 5, mesh, (Replicate(),))
         with tempfile.TemporaryDirectory() as directory:
             dcp.save({"w": value}, checkpoint_id=directory)
-            loaded = dcp.load({"w": None}, checkpoint_id=directory)["w"]
+            target_sd = {"w": None}
+            self.assertIsNone(dcp.load(target_sd, checkpoint_id=directory))
+            loaded = target_sd["w"]
 
             self.assertIsInstance(loaded, DTensor)
             np.testing.assert_allclose(loaded.to_local().numpy(), np.arange(4) + 5)
@@ -171,7 +168,7 @@ class TestUnsupportedOptions(unittest.TestCase):
                 dcp.save({"w": torch.ones(2)}, checkpoint_id=directory,
                          unexpected_option=True)
 
-    def test_filesystem_types_are_path_holders_only(self):
+    def test_filesystem_storage_owners_and_lazy_construction(self):
         from jittor.compat.torch.fidelity import Fidelity, fidelity_of
 
         filesystem = sys.modules["torch.distributed.checkpoint.filesystem"]
@@ -180,12 +177,15 @@ class TestUnsupportedOptions(unittest.TestCase):
             for name in ("FileSystemReader", "FileSystemWriter"):
                 owner = getattr(dcp, name)
                 self.assertIs(getattr(filesystem, name), owner)
-                self.assertEqual(owner(path).path, path)
+                storage = owner(path)
+                self.assertEqual(os.fspath(storage.path), path)
+                self.assertEqual(storage.checkpoint_id, storage.path)
                 for module in (dcp, filesystem):
                     record = fidelity_of(module.__name__ + "." + name)
                     self.assertIs(record.implementation, owner)
                     self.assertIs(record.level, Fidelity.APPROXIMATE)
-                    self.assertIn("Path holders only", record.detail)
+                    self.assertIn("storage_reader=", record.detail)
+                    self.assertIn("storage_writer=", record.detail)
                     self.assertIn("checkpoint_id=", record.detail)
             self.assertFalse(os.path.exists(path))
 
@@ -200,9 +200,9 @@ class TestUnsupportedOptions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             target = os.path.join(directory, "uncreated")
             state = {"app": Untouched()}
-            save_options = dict(storage_writer=dcp.FileSystemWriter(target),
+            save_options = dict(storage_writer=object(),
                                 planner=object(), async_staging=True, dedup_save=True)
-            load_options = dict(storage_reader=dcp.FileSystemReader(target),
+            load_options = dict(storage_reader=object(),
                                 planner=object(), dedup_load=True)
             for call, options in ((dcp.save, save_options), (dcp.save_state_dict, save_options),
                                   (dcp.load, load_options), (dcp.load_state_dict, load_options)):
@@ -213,10 +213,22 @@ class TestUnsupportedOptions(unittest.TestCase):
                             call(state, checkpoint_id=target, **{key: value})
                         self.assertFalse(os.path.exists(target))
 
-    def test_default_planner_still_refuses_construction(self):
+    def test_default_planners_and_filesystem_storage_are_usable(self):
         planner = sys.modules["torch.distributed.checkpoint.default_planner"]
-        with self.assertRaisesRegex(NotImplementedError, "planning"):
-            planner.DefaultSavePlanner()
+        with tempfile.TemporaryDirectory() as directory:
+            meta = dcp.save(
+                {"w": torch.arange(3.0)},
+                storage_writer=dcp.FileSystemWriter(directory),
+                planner=planner.DefaultSavePlanner(),
+            )
+            self.assertIsInstance(meta, dcp.Metadata)
+            target = {"w": torch.zeros(3)}
+            dcp.load(
+                target,
+                storage_reader=dcp.FileSystemReader(directory),
+                planner=planner.DefaultLoadPlanner(),
+            )
+            np.testing.assert_allclose(target["w"].numpy(), np.arange(3.0))
 
 
 class TestStatefulModule(unittest.TestCase):

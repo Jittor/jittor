@@ -27,6 +27,12 @@ class Linear(Module):
         # call. Transcribing it here is what kept the amp-register bias
         # handling added to ``linear`` from reaching ``nn.Linear`` -- which is
         # what the H3 decoder uses.
+        from jittor._core.hooks import _LegacyLinearAddmm, _legacy_bwd_hook_active
+        if _legacy_bwd_hook_active.get() and x.ndim == 2 and self.weight.ndim == 2:
+            wt = self.weight.transpose(0, 1)
+            if self.bias is not None:
+                return _LegacyLinearAddmm()(self.bias, x, wt)
+            return jt.matmul(x, wt)
         return linear(x, self.weight, self.bias)
 
     def reset_parameters(self):

@@ -48,26 +48,85 @@ def logits_to_probs(logits, is_binary=False):
     return jt.nn.softmax(logits, dim=-1)
 
 
-def probs_to_logits(probs, is_binary=False):
+euler_constant = 0.5772156649015329
+
+
+def is_tensor_like(inp):
     import jittor as jt
-    import numpy as np
-    from jittor._core.dtypes import dtype_name
-    dt = dtype_name(probs.dtype)
-    eps = float(np.finfo(np.float64 if dt == "float64" else np.float32).eps)
-    ps_clamped = jt.clamp(probs, min_v=eps, max_v=1.0 - eps)
-    if is_binary:
-        return jt.log(ps_clamped) - jt.log1p(-ps_clamped)
-    return jt.log(ps_clamped)
+    return isinstance(inp, jt.Var) or hasattr(inp, "__torch_function__")
+
+
+def _finfo_eps(target, dt):
+    if not getattr(dt, "is_floating_point", False):
+        raise TypeError(
+            "torch.finfo() requires a floating point input type. "
+            "Use torch.iinfo to handle 'torch.finfo'"
+        )
+    return float(target.finfo(dt).eps)
 
 
 def clamp_probs(probs):
     """Clamp probability tensor away from 0 and 1 using dtype machine epsilon."""
     import jittor as jt
-    import numpy as np
-    from jittor._core.dtypes import dtype_name
-    dt = dtype_name(probs.dtype)
-    eps = float(np.finfo(np.float64 if dt == "float64" else np.float32).eps)
-    return jt.clamp(probs, min_v=eps, max_v=1.0 - eps)
+    from ..context import get_install_context
+    target = get_install_context(jt).target_namespace
+    eps = _finfo_eps(target, probs.dtype)
+    lo = target.full_like(probs, eps)
+    hi = target.ones_like(probs) - lo
+    return target.minimum(target.maximum(probs, lo), hi)
+
+
+def probs_to_logits(probs, is_binary=False):
+    import jittor as jt
+    from ..context import get_install_context
+    target = get_install_context(jt).target_namespace
+    ps_clamped = clamp_probs(probs)
+    if is_binary:
+        return target.log(ps_clamped) - target.log1p(-ps_clamped)
+    return target.log(ps_clamped)
+
+
+def vec_to_tril_matrix(vec, diag=0):
+    import jittor as jt
+    from ..context import get_install_context
+    target = get_install_context(jt).target_namespace
+    diag = int(diag)
+    last_dim = int(vec.shape[-1])
+    n = (
+        -(1 + 2 * diag)
+        + ((1 + 2 * diag) ** 2 + 8 * last_dim + 4 * abs(diag) * (diag + 1)) ** 0.5
+    ) / 2
+    eps = _finfo_eps(target, vec.dtype)
+    if round(n) - n > eps:
+        raise ValueError(
+            f"The size of last dimension is {last_dim} which cannot be expressed as "
+            "the lower triangular part of a square D x D matrix."
+        )
+    n_i = int(round(n))
+    mat = target.zeros(tuple(int(s) for s in vec.shape[:-1]) + (n_i, n_i), dtype=vec.dtype, device=vec.device)
+    arange = target.arange(n_i, device=vec.device)
+    tril_mask = arange < arange.view(-1, 1) + (diag + 1)
+    expected = int(tril_mask.sum().item())
+    if last_dim != expected:
+        raise RuntimeError(
+            f"shape mismatch: value tensor of shape {list(int(s) for s in vec.shape)} "
+            f"cannot be broadcast to indexing result of shape {list(int(s) for s in vec.shape[:-1]) + [expected]}"
+        )
+    mat[..., tril_mask] = vec
+    return mat
+
+
+def tril_matrix_to_vec(mat, diag=0):
+    import jittor as jt
+    from ..context import get_install_context
+    target = get_install_context(jt).target_namespace
+    diag = int(diag)
+    n = int(mat.shape[-1])
+    if diag < -n or diag >= n:
+        raise ValueError(f"diag ({diag}) provided is outside [{-n}, {n - 1}].")
+    arange = target.arange(n, device=mat.device)
+    tril_mask = arange < arange.view(-1, 1) + (diag + 1)
+    return mat[..., tril_mask]
 
 
 class TanhTransform(Transform):
@@ -485,6 +544,10 @@ def _install_distribution_surface(ctx):
     _dist_utils.logits_to_probs = logits_to_probs
     _dist_utils.probs_to_logits = probs_to_logits
     _dist_utils.clamp_probs = clamp_probs
+    _dist_utils.vec_to_tril_matrix = vec_to_tril_matrix
+    _dist_utils.tril_matrix_to_vec = tril_matrix_to_vec
+    _dist_utils.euler_constant = euler_constant
+    _dist_utils.is_tensor_like = is_tensor_like
     _modules["torch.distributions.utils"] = _dist_utils
     _dist.utils = _dist_utils
     for _cls_name, _mod_suffix in (
@@ -673,7 +736,8 @@ def _install_distribution_surface(ctx):
         "Native distribution mathematics under the active Tensor frontend scope; "
         "native argument and distribution-pair restrictions remain")
     register_api_bindings(_dist_utils, "torch.distributions.utils",
-        ("broadcast_all", "lazy_property", "logits_to_probs", "probs_to_logits"),
+        ("broadcast_all", "clamp_probs", "is_tensor_like", "lazy_property",
+         "logits_to_probs", "probs_to_logits", "tril_matrix_to_vec", "vec_to_tril_matrix"),
         Fidelity.APPROXIMATE, "Shared native distribution utilities with frontend Tensor results")
     if hasattr(_dist, "kl"):
         register_api_bindings(_dist.kl, "torch.distributions.kl",

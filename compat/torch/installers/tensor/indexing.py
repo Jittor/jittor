@@ -140,10 +140,10 @@ def masked_scatter_(input, mask, source):
     """In-place ``masked_scatter``, preserving ``input`` identity and autograd guards."""
     from importlib import import_module as _import_module
     _owner = _import_module(__package__)
-    from .method_api import _ip
+    from .method_api import _inplace_view_input, _ip
     # Validate dtypes and in-place broadcast restrictions before graph/mask readback.
     _validate_masked_scatter(input, mask, source, "masked_scatter_", inplace=True)
-    res = _owner.masked_scatter(input, mask, source)
+    res = _owner.masked_scatter(_inplace_view_input(input), mask, source)
     return _ip(input, res, preserve_storage=True)
 
 

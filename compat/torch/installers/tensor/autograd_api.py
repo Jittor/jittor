@@ -206,7 +206,8 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
     # parameters, accumulation, create_graph and custom Python protocols keep
     # the loop below.
     param_groups = opt.param_groups
-    if not create_graph:
+    has_sparse_grad = any(getattr(gv, "is_sparse", False) for gv in grad_by_id.values())
+    if not create_graph and not has_sparse_grad:
         frontend = get_install_context(_owner.jt).target_namespace
         published = _owner.jt.core._try_publish_fresh_gradients(
             param_groups, grad_by_id, filled_param_ids,
@@ -266,11 +267,24 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
                     continue
                 stored = existing
             else:
-                if not create_graph and not g.is_stop_grad():
-                    g = g.stop_grad()
-                if not isinstance(existing, _NativeVar):
-                    existing = getattr(p, "_torch_grad", None)
-                if isinstance(existing, _NativeVar) and existing.shape == g.shape:
+                if getattr(g, "is_sparse", False):
+                    if existing is None:
+                        existing = getattr(p, "_torch_grad", None)
+                    if existing is None:
+                        stored = g
+                    elif getattr(existing, "is_sparse", False):
+                        existing += g
+                        stored = existing
+                    else:
+                        raise RuntimeError("Trying to accumulate a sparse gradient into a dense gradient")
+                else:
+                    if not create_graph and not g.is_stop_grad():
+                        g = g.stop_grad()
+                    if not isinstance(existing, _NativeVar):
+                        existing = getattr(p, "_torch_grad", None)
+                    if getattr(existing, "is_sparse", False):
+                        raise RuntimeError("Trying to accumulate a dense gradient into a sparse gradient")
+                if not getattr(g, "is_sparse", False) and isinstance(existing, _NativeVar) and existing.shape == g.shape:
                     if create_graph:
                         stored = existing + g
                     else:
@@ -283,7 +297,7 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
                             g = existing + g
                             existing.update(g)
                             stored = existing
-                else:
+                elif not getattr(g, "is_sparse", False):
                     stored = g
             if i >= g_len:
                 while g_len <= i:
@@ -581,48 +595,60 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
                 pending_grads.append(self)
             if len(pending_grads) >= 2 or (_defer_fwd_sync and pending_grads):
                 _owner.jt.sync(pending_grads, False, False)
-        if prepared and _fsdp2_backward is None and len(opt_ids) == len(leaves):
+        has_pending_sparse = any(
+            p.__dict__.get("_torch_pending_sparse_grads") for p in leaves
+        )
+        if prepared and not has_pending_sparse and _fsdp2_backward is None and len(opt_ids) == len(leaves):
             grad_by_id = {id(p): gr for p, gr in zip(leaves, grads) if gr is not None}
         else:
             grad_by_id = {}
             for p, gr in zip(leaves, grads):
+                pending_sp = p.__dict__.pop("_torch_pending_sparse_grads", None) if has_pending_sparse else None
                 if gr is None:
                     if (id(p) not in opt_ids and id(p) not in retained_ids
                             and not tensor_state.leaf_params.is_weak(id(p))):
                         tensor_state.leaf_params.pop(id(p), None)
                     continue
-                # torch's AccumulateGrad gives a leaf a grad of the leaf's own dtype.
-                # jt.grad does not: under autocast a float32 weight read by a
-                # float16 op comes back with a float16 grad, and AdamW's
-                # (1 - beta2) * g * g then underflows in float16 -- an lr / eps step,
-                # NaN on the next forward (test_torch_amp_training_loop.py).
-                if not prepared:
+                if pending_sp:
+                    if len(pending_sp) == 1:
+                        gr = pending_sp[0]
+                    else:
+                        acc_sp = pending_sp[0].clone()
+                        for extra_sp in pending_sp[1:]:
+                            acc_sp += extra_sp
+                        gr = acc_sp
+                elif not prepared:
                     if gr.dtype != p.dtype:
+                        if (_DTYPE_NAME(gr.dtype).startswith("complex")
+                                and not _DTYPE_NAME(p.dtype).startswith("complex")):
+                            raise RuntimeError(
+                                "Expected isFloatingType(grad.scalar_type()) || "
+                                "(input_is_complex == grad_is_complex) to be true, but got false.  "
+                                "(Could this error message be improved?  "
+                                "If so, please report an enhancement request to PyTorch.)"
+                            )
                         gr = gr.cast(p.dtype)
                     if not create_graph:
                         gr = gr.detach()
                 grad_by_id[id(p)] = gr
                 if id(p) not in opt_ids:
-                    # non-optimizer leaf (retain_grad screenspace etc.): accumulate
-                    # onto .grad like torch (zeroed externally / per render).
-                    #
-                    # In place, the way torch's AccumulateGrad does it: when .grad
-                    # already exists, torch adds into that very tensor. Rebuilding it
-                    # with ``prev + gr`` is numerically identical but hands back a new
-                    # object, and a caller that already holds the previous ``.grad``
-                    # (a training loop keeping ``[p.grad for p in model.parameters()]``,
-                    # for instance) then keeps a full gradient set alive per step. That
-                    # is a memory regression against torch, not a rounding detail.
                     prev = getattr(p, "_torch_grad", None)
-                    if prev is None:
+                    if getattr(gr, "is_sparse", False):
+                        if prev is None:
+                            object.__setattr__(p, "_torch_grad", gr)
+                        elif getattr(prev, "is_sparse", False):
+                            prev += gr
+                            object.__setattr__(p, "_torch_grad", prev)
+                        else:
+                            raise RuntimeError("Trying to accumulate a sparse gradient into a dense gradient")
+                    elif prev is None:
                         object.__setattr__(p, "_torch_grad", _initial_leaf_gradient(p, gr))
+                    elif getattr(prev, "is_sparse", False):
+                        raise RuntimeError("Trying to accumulate a dense gradient into a sparse gradient")
                     else:
                         if create_graph:
                             object.__setattr__(p, "_torch_grad", prev + gr)
                         else:
-                            # AccumulateGrad writes without recording another graph.
-                            # Besides accepting a trainable existing .grad, this lets
-                            # ordinary stopped gradients use ordered native writes.
                             with _owner.jt.no_grad():
                                 prev.add_(gr)
         # fill each optimizer's pg["grads"] so its step(loss=None) consumes them
@@ -953,137 +979,18 @@ def _grad_set(self, value):
         active[:] = [r for r in active if not callable(r) or r() is not None]
 
 
-class _TorchGradFn:
-    __slots__ = ("node_id", "op_id", "name")
+from ..._autograd_graph import (
+    AccumulateGrad as _AccumulateGrad,
+    _SyntheticExpandBackward0 as _ExpandBackward,
+    _TorchGradNodeBase as _TorchGradFn,
+    _set_post_accumulate_installer,
+    accumulate_grad_node as _accumulate_grad_node,
+    attach_expand_grad_fn as _attach_expand_grad_fn,
+    get_grad_fn_or_grad_acc as _get_grad_fn_or_grad_acc,
+    get_tensor_grad_fn as _grad_fn,
+)
 
-    def __init__(self, node_id, op_id, name):
-        self.node_id = int(node_id)
-        self.op_id = int(op_id)
-        self.name = str(name)
-
-    def __repr__(self):
-        return self.name or "<grad_fn>"
-
-    def __eq__(self, other):
-        return (isinstance(other, _TorchGradFn)
-                and self.node_id == other.node_id)
-
-    def __hash__(self):
-        return hash(self.node_id)
-
-
-class _ExpandBackward:
-    """``torch``'s ExpandBackward for a shape-preserving expand.
-
-    Jittor forwards a broadcast that does not change the shape, so the result
-    shares its source's Var and reports the source's leaf identity. torch's
-    expand is a view instead: a non-leaf whose ``grad_fn`` is ExpandBackward
-    and whose first next function is the source parameter's AccumulateGrad.
-    DeepSpeed's ZeRO-1/2 hook registration (its torch < 2.1 branch) reads
-    exactly ``grad_fn.next_functions[0][0]`` to attach a per-parameter
-    gradient hook, so the distinction is kept on the Python tensor object the
-    call returned. The source Var is untouched and stays a leaf.
-    """
-
-    __slots__ = ("source", "next_functions", "name")
-
-    def __init__(self, source):
-        self.source = source
-        self.next_functions = ((_accumulate_grad_node(source), 0),)
-        self.name = "ExpandBackward"
-
-    def __repr__(self):
-        return self.name
-
-
-class _AccumulateGrad:
-    """The leaf accumulator torch exposes through ``next_functions``.
-
-    torch runs these hooks as a gradient reaches the leaf and lets a returned
-    tensor replace it before accumulation. The shim's post-accumulate hook is
-    the matching seam: it runs once the parameter's gradient is published, so
-    a returned tensor is written back to ``parameter.grad``. With one
-    accumulation slot per step that is the same result as torch's ordering.
-    """
-
-    __slots__ = ("variable",)
-
-    def __init__(self, variable):
-        self.variable = variable
-
-    def __repr__(self):
-        return "AccumulateGrad"
-
-    def register_hook(self, hook):
-        if not callable(hook):
-            raise TypeError("gradient hook must be callable")
-        variable = self.variable
-
-        def fire(parameter):
-            replacement = hook(parameter.grad)
-            if replacement is not None:
-                parameter.grad = replacement
-
-        return _register_post_accumulate_grad_hook(variable, fire)
-
-
-def _accumulate_grad_node(variable):
-    """The one AccumulateGrad object torch code sees for a leaf variable.
-
-    torch keeps one per leaf; callers compare and set-membership it. Cache it
-    on the tensor object so repeated lookups answer the same node.
-    """
-    state = getattr(variable, "__dict__", None)
-    node = state.get("_torch_accumulate_grad_node") if state is not None else None
-    if node is None:
-        node = _AccumulateGrad(variable)
-        if state is not None:
-            state["_torch_accumulate_grad_node"] = node
-    return node
-
-
-def _get_grad_fn_or_grad_acc(t):
-    """``torch.autograd.graph._get_grad_fn_or_grad_acc`` for the shim.
-
-    DeepSpeed's ``count_used_parameters_in_backward`` calls this for model
-    parameters, which are leaves here: answer with their accumulator. Non-leaf
-    tensors answer with the producer identity ``.grad_fn`` already reports.
-    """
-    if t.requires_grad and t.grad_fn is None:
-        return _accumulate_grad_node(t)
-    node = t.grad_fn
-    if node is None:
-        raise AssertionError("Expected gradient function to be set")
-    return node
-
-
-def _attach_expand_grad_fn(source, result):
-    """Mark a forwarded, shape-preserving expand with torch's view identity.
-
-    Only the identity case needs it: an expand that actually widens shapes
-    creates a native ``broadcast_to`` producer and reports its own grad_fn.
-    """
-    if not isinstance(source, _NativeVar) or not source.requires_grad:
-        return result
-    if int(result.grad_fn_node_id) != -1:
-        return result
-    state = getattr(result, "__dict__", None)
-    if state is None:
-        return result
-    if state.get("_torch_synthetic_grad_fn") is None:
-        state["_torch_synthetic_grad_fn"] = _ExpandBackward(source)
-    return result
-
-
-def _grad_fn(self):
-    state = getattr(self, "__dict__", None)
-    synthetic = state.get("_torch_synthetic_grad_fn") if state is not None else None
-    if synthetic is not None:
-        return synthetic
-    node_id = int(self.grad_fn_node_id)
-    if node_id == -1:
-        return None
-    return _TorchGradFn(node_id, self.grad_fn_op_id, self.grad_fn_name)
+_set_post_accumulate_installer(_register_post_accumulate_grad_hook)
 
 
 def _retain_grad(self):

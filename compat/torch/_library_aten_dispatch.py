@@ -773,5 +773,8 @@ class _AtenOpProxy:
             overload, _AtenOpOverloadProxy(name, overload, None, self)
         )
 
+    def __str__(self):
+        return "aten.%s" % object.__getattribute__(self, "_name")
+
     def __repr__(self):
         return "torch.ops.aten.%s" % object.__getattribute__(self, "_name")

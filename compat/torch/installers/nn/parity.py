@@ -1,4 +1,5 @@
 import abc
+import collections.abc
 import contextlib
 from ...fidelity import Fidelity, register_fidelity
 from ..compiler import _func_resolve
@@ -18,59 +19,112 @@ def _reparametrize_module(
     stack_weights=False,
 ):
     """Temporarily rebind parameters and buffers on ``module`` and restore on exit."""
+    orig_mapping = (
+        parameters_and_buffers
+        if isinstance(parameters_and_buffers, collections.abc.MutableMapping)
+        else None
+    )
     if isinstance(parameters_and_buffers, (list, tuple)):
-        merged = {}
+        params_map = {}
         for mapping in parameters_and_buffers:
-            merged.update(mapping)
-        parameters_and_buffers = merged
+            params_map.update(mapping)
     else:
-        parameters_and_buffers = dict(parameters_and_buffers)
+        params_map = dict(parameters_and_buffers)
 
-    tied_aliases = {}
+    all_named_tensors = {}
+    for attr_map_name in ("named_parameters", "named_buffers"):
+        finder = getattr(module, attr_map_name, None)
+        if finder is None:
+            continue
+        try:
+            pairs = list(finder(remove_duplicate=False))
+        except TypeError:
+            pairs = list(finder())
+        for full_name, tensor in pairs:
+            all_named_tensors[full_name] = tensor
+
     if tie_weights:
-        for attr_map_name in ("named_parameters", "named_buffers"):
-            finder = getattr(module, attr_map_name, None)
-            if finder is None:
-                continue
-            try:
-                pairs = list(finder(remove_duplicate=False))
-            except TypeError:
-                pairs = list(finder())
-            for full_name, tensor in pairs:
-                if tensor is not None:
-                    tied_aliases.setdefault(id(tensor), []).append(full_name)
+        tensor_to_names = {}
+        for full_name, tensor in all_named_tensors.items():
+            if tensor is not None:
+                tensor_to_names.setdefault(id(tensor), set()).add(full_name)
+        tied_names_map = {}
+        for tied_names in tensor_to_names.values():
+            if len(tied_names) > 1:
+                for tname in tied_names:
+                    tied_names_map[tname] = tied_names
+        given_tied = {name for name in params_map if name in tied_names_map}
+        for given_name in given_tied:
+            tied_names = tied_names_map[given_name]
+            present = [tname for tname in tied_names if tname in given_tied]
+            if len(present) > 1 and len({id(params_map[tname]) for tname in present}) != 1:
+                raise ValueError(
+                    f"functional_call got multiple values for keys {sorted(tied_names)}, "
+                    f"which are tied. Consider using tie_weights=False"
+                )
+        untied = dict(params_map)
+        for given_name in given_tied:
+            for tied_name in tied_names_map[given_name]:
+                untied[tied_name] = params_map[given_name]
+    else:
+        untied = params_map
+
+    if strict:
+        valid_keys = set(all_named_tensors.keys())
+        supplied_keys = set(untied.keys())
+        missing_keys = [k for k in all_named_tensors if k not in supplied_keys]
+        unexpected_keys = [k for k in untied if k not in valid_keys]
+        error_msgs = []
+        if unexpected_keys:
+            error_msgs.append(
+                f"Unexpected key(s): {', '.join(map(repr, unexpected_keys))}."
+            )
+        if missing_keys:
+            error_msgs.append(
+                f"Missing key(s): {', '.join(map(repr, missing_keys))}."
+            )
+        if error_msgs:
+            mod_name = (
+                module._get_name()
+                if hasattr(module, "_get_name")
+                else type(module).__name__
+            )
+            raise RuntimeError(
+                "Error(s) in reparametrizing for {}:\n\t{}".format(
+                    mod_name, "\n\t".join(error_msgs)
+                )
+            )
 
     saved = []
     seen_targets = set()
     try:
-        for name, val in parameters_and_buffers.items():
+        for name, val in untied.items():
             owner, attr = _func_resolve(module, name)
             has_attr = hasattr(owner, attr)
-            if strict and not has_attr:
-                raise RuntimeError(
-                    f"Unexpected key {name!r} in parameters_and_buffers for {type(module).__name__}"
-                )
             orig = getattr(owner, attr, None)
             key = (id(owner), attr)
-            if key not in seen_targets:
+            if stack_weights or key not in seen_targets:
                 saved.append((owner, attr, orig, has_attr))
                 seen_targets.add(key)
             setattr(owner, attr, val)
-            if tie_weights and orig is not None:
-                for alias_name in tied_aliases.get(id(orig), ()):
-                    alias_owner, alias_attr = _func_resolve(module, alias_name)
-                    alias_key = (id(alias_owner), alias_attr)
-                    if alias_key not in seen_targets:
-                        saved.append((alias_owner, alias_attr, getattr(alias_owner, alias_attr, None), True))
-                        seen_targets.add(alias_key)
-                        setattr(alias_owner, alias_attr, val)
         yield
     finally:
+        updated_entries = {}
+        if orig_mapping is not None:
+            for name in orig_mapping:
+                try:
+                    owner, attr = _func_resolve(module, name)
+                except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+                    continue
+                if hasattr(owner, attr):
+                    updated_entries[name] = getattr(owner, attr)
         for owner, attr, orig, had_attr in reversed(saved):
             if had_attr:
                 setattr(owner, attr, orig)
             elif hasattr(owner, attr):
                 delattr(owner, attr)
+        if updated_entries:
+            orig_mapping.update(updated_entries)
 
 
 def abc_base(name, *concrete):

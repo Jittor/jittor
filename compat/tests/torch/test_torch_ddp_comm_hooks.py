@@ -28,6 +28,19 @@ class TestDDPCommHooks(unittest.TestCase):
                 hook(None, None)
 
 
+def test_ddp_preserves_registered_default_hook_on_invalid_replacement():
+    from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
+
+    model = torch.nn.parallel.DistributedDataParallel(torch.nn.Linear(2, 1))
+    assert model.register_comm_hook(None, default_hooks.allreduce_hook) is None
+    with pytest.raises(TypeError, match="callable"):
+        model.register_comm_hook(object(), None)
+    with pytest.raises(NotImplementedError, match="communication hooks"):
+        model.register_comm_hook(object(), default_hooks.fp16_compress_hook)
+    assert model._comm_hook is default_hooks.allreduce_hook
+    assert model._comm_hook_state is None
+
+
 def test_ddp_rejects_custom_comm_hook_at_registration():
     model = torch.nn.parallel.DistributedDataParallel(torch.nn.Linear(2, 1))
     with pytest.raises(NotImplementedError, match="communication hooks"):

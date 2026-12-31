@@ -94,7 +94,12 @@ def test_installer_and_bootstrap_bind_stable_implementations():
         assert pickle.loads(pickle.dumps(implementation)) is implementation
     assert dist.ProcessGroup is owner._JittorProcessGroup
     assert dist.distributed_c10d.Work is owner._JittorWork
-    assert dist.distributed_c10d._get_default_group() is dist.group.WORLD
+    if dist.is_initialized():
+        assert dist.distributed_c10d._get_default_group() is dist.group.WORLD
+    else:
+        assert dist.group.WORLD is None
+        with pytest.raises(ValueError, match="Default process group has not been initialized"):
+            dist.distributed_c10d._get_default_group()
 
 
 @pytest.mark.parametrize("ranks, local_rank", [([0, 2], 1), ([0, 1], -1)])
@@ -113,7 +118,19 @@ def test_gloo_subgroup_registration_and_cleanup(distributed_state, monkeypatch, 
     create = Mock()
     monkeypatch.setattr(gloo, "GlooCommunicator", create)
 
-    group = owner._new_group(ranks, backend="gloo")
+    monkeypatch.setattr(owner, "_GLOO_SUBGROUP_SEQ", 0)
+    if local_rank < 0:
+        # Public new_group returns a token, but subgroup enumeration keeps
+        # a group object on every rank for ordered cleanup and rollback.
+        token = owner._new_group(ranks, backend="gloo")
+        assert token == owner._NON_GROUP_MEMBER
+        assert groups == {world: ("nccl",)}
+        assert shared["pg_map"] == {}
+        assert owner._GLOO_SUBGROUP_SEQ == 1
+        create.assert_not_called()
+        group = owner._new_group(ranks, backend="gloo", _return_nonmember_token=False)
+    else:
+        group = owner._new_group(ranks, backend="gloo")
     assert group.rank() == local_rank
     assert groups[group] == shared["pg_map"][group] == ("gloo",)
     if local_rank >= 0:
@@ -287,7 +304,7 @@ def test_checkpoint_apis_have_importable_owner_and_require_location(monkeypatch)
         assert "<locals>" not in function.__qualname__
         assert pickle.loads(pickle.dumps(function)) is function
         assert not hasattr(function, "_jittor_unimplemented")
-        with pytest.raises(ValueError, match="checkpoint_id"):
+        with pytest.raises(RuntimeError, match="checkpoint_id"):
             function({})
 
 

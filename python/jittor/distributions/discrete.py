@@ -12,13 +12,12 @@
 import numpy as np
 from .base import Distribution
 from ._utils import (_norm_sample_shape, simple_presum, _bshape, _full_shape,
-                     _logsigmoid, _as_var, _lgamma)
+                     _logsigmoid, _as_var, _lgamma, _clamp_probs)
 
 
 def _binary_logits(probs):
     import jittor as jt
-    eps = float(jt.finfo(probs.dtype).eps)
-    p = jt.clamp(probs, min_v=eps, max_v=1.0 - eps)
+    p = _clamp_probs(probs)
     return jt.log(p) - jt.log1p(-p)
 
 
@@ -48,10 +47,11 @@ class OneHotCategorical(Distribution):
         # one-hot draw event_shape = (num_categories,). The cum_probs comparison
         # already produces the one-hot over the last (category) axis.
         import jittor as jt
+        from jittor._core.var import device_scope_like
         shape = _norm_sample_shape(sample_shape) + tuple(self.probs.shape[:-1]) + (1,)
-        rand = jt.rand(shape)
-        one_hot = jt.logical_and(self.cum_probs_l < rand, rand <= self.cum_probs_r).float()
-        return one_hot
+        with device_scope_like(self.probs, prefer_reference=True):
+            rand = jt.rand(shape, dtype=self.probs.dtype)
+        return jt.logical_and(self.cum_probs_l < rand, rand <= self.cum_probs_r).cast(self.probs.dtype)
 
     def log_prob(self, x):
         # recover the category index from the one-hot, then defer to Categorical.
@@ -100,7 +100,7 @@ class Categorical(Distribution):
             probs = jt.exp(logits)
         else:
             probs = probs / probs.sum(-1, True)
-            logits = jt.safe_log(probs)
+            logits = jt.log(_clamp_probs(probs))
         self._probs = probs
         self._logits = logits
         self._batch_shape = tuple(self._probs.shape[:-1])
@@ -192,9 +192,14 @@ class Geometric(Distribution):
         # torch parity: sample_shape + batch_shape. inverse-CDF: floor(log(U)/log(1-p))
         # with U of the FULL shape so prob broadcasts in (was self.probs typo + drop).
         import jittor as jt
+        from jittor._core.var import device_scope_like
         shape = _full_shape(sample_shape, self.batch_shape)
-        u = jt.rand(shape)
-        return (jt.safe_log(u) / jt.safe_log(-self.prob + 1)).floor_int()
+        prob = _as_var(self.prob)
+        tiny = float(jt.finfo(prob.dtype).tiny)
+        with device_scope_like(prob, prefer_reference=True):
+            u = jt.rand(shape, dtype=prob.dtype)
+            u = jt.maximum(u, jt.full_like(u, tiny))
+        return (jt.log(u) / jt.log1p(-prob)).floor().cast(prob.dtype)
 
     def log_prob(self, x):
         import jittor as jt
@@ -248,8 +253,11 @@ class Bernoulli(Distribution):
         # probs broadcasts in (was: sample_shape used as the whole output shape,
         # which dropped batch dims and raised a broadcast error for batched probs).
         import jittor as jt
+        from jittor._core.var import device_scope_like
         shape = _full_shape(sample_shape, self.batch_shape)
-        return (jt.rand(shape) < self.probs).float32()
+        with device_scope_like(self.probs, prefer_reference=True):
+            u = jt.rand(shape, dtype=self.probs.dtype)
+        return (u < self.probs).cast(self.probs.dtype)
 
     def log_prob(self, x):
         # x*log(p) + (1-x)*log(1-p), stable via logsigmoid of +/- logits
@@ -286,11 +294,16 @@ class Poisson(Distribution):
         # shape before drawing (was: np.broadcast_to(lam, sample_shape), which dropped
         # the batch dims and raised a numpy broadcast error for batched rate).
         import jittor as jt
+        from jittor._core.dtypes import dtype_name
+        from jittor._core.var import device_scope_like
         shape = _full_shape(sample_shape, self.batch_shape)
+        dt_name = dtype_name(self.rate.dtype)
+        np_dt = "float32" if dt_name == "bfloat16" else dt_name
         lam = np.broadcast_to(self.rate.numpy(), shape)
-        # ``np.random.poisson`` answers a 0-d draw with a plain int, which
-        # has no ``astype``; ``asarray`` keeps every shape an array.
-        return jt.array(np.asarray(np.random.poisson(lam)).astype("float32"))
+        sampled = np.asarray(np.random.poisson(lam)).astype(np_dt)
+        with device_scope_like(self.rate, prefer_reference=True):
+            out = jt.array(sampled, dtype=np_dt)
+            return out.cast(self.rate.dtype) if dt_name != np_dt else out
 
     def log_prob(self, value):
         import jittor as jt

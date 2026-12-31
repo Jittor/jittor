@@ -371,10 +371,11 @@ def test_torch_sequential_and_modulelist_setattr_registers_new_named_child():
         lambda mod, name, child: seen.append((mod, name, child)) or (replaced if name == "hooked" else None)
     )
     try:
-        seq = nn.Sequential(nn.ReLU())
+        relu = nn.ReLU()
+        seq = nn.Sequential(relu)
         orig = nn.Linear(2, 2)
         seq.hooked = orig
-        assert seen == [(seq, "hooked", orig)]
+        assert seen == [(seq, "0", relu), (seq, "hooked", orig)]
         assert seq.hooked is replaced
         assert seq._modules["hooked"] is replaced
     finally:

@@ -3831,7 +3831,8 @@ VarPtr try_eager_rocm_clone(Var* value) {
             || !value->placement.explicit_backend || !value->is_contiguous()
             || value->storage_offset_bytes
             || (value->autograd_alias && (value->autograd_alias->inherit_requires_grad
-                                          || value->autograd_alias->custom_backward_view))
+                                          || value->autograd_alias->custom_backward_view
+                                          || value->autograd_alias->multi_output_view))
             || (!runtime_flag_no_grad() && !value->is_stop_grad())) return {};
     const Device device = value->placement.device;
     if (device.backend != BackendId::Rocm || device.index < 0 || device.index >= 64

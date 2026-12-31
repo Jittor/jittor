@@ -96,8 +96,13 @@ def fuse_linear_bn_weights(linear_w, linear_b, bn_rm, bn_rv, bn_eps, bn_w, bn_b)
 def fuse_linear_bn_eval(linear, bn):
     if linear.training or bn.training:
         raise AssertionError("Fusion only for eval!")
+    if linear.out_features != bn.num_features and bn.num_features != 1:
+        raise AssertionError(
+            f"To fuse, linear.out_features == bn.num_features or bn.num_features == 1, "
+            f"got linear.out_features={linear.out_features} and bn.num_features={bn.num_features}"
+        )
     if bn.running_mean is None or bn.running_var is None:
-        raise AssertionError("BatchNorm running statistics are required")
+        raise AssertionError("bn.running_mean and bn.running_var must not be None")
     fused = _copy.deepcopy(linear)
     fused.weight, fused.bias = fuse_linear_bn_weights(
         fused.weight, fused.bias, bn.running_mean, bn.running_var,
@@ -105,16 +110,130 @@ def fuse_linear_bn_eval(linear, bn):
     return fused
 
 
+def _parallel_device_index(dev, target):
+    if isinstance(dev, int):
+        return dev
+    dev_obj = target.device(dev)
+    if dev_obj.type == "cpu":
+        return -1
+    return 0 if dev_obj.index is None else int(dev_obj.index)
+
+
+def _validate_cuda_device_ids(device_ids, target):
+    count = int(target.cuda.device_count())
+    for idx in device_ids:
+        if idx < 0 or idx >= count:
+            raise AssertionError("Invalid device id")
+
+
 class _DataParallel(nn.Module):
-    def __init__(self, module, *args, **kwargs):
+    def __init__(self, module, device_ids=None, output_device=None, dim=0):
         super().__init__()
+        target = get_install_context(_jt).target_namespace
+        if not bool(target.cuda.is_available()):
+            self.module = module
+            self.device_ids = []
+            return
+        if device_ids is None:
+            resolved_ids = list(range(int(target.cuda.device_count())))
+        else:
+            resolved_ids = [_parallel_device_index(x, target) for x in device_ids]
+        if output_device is None:
+            resolved_out = resolved_ids[0]
+        else:
+            resolved_out = _parallel_device_index(output_device, target)
+        self.dim = int(dim)
         self.module = module
+        self.device_ids = resolved_ids
+        self.output_device = resolved_out
+        self.src_device_obj = target.device("cuda", self.device_ids[0])
+        _validate_cuda_device_ids(self.device_ids, target)
+        if len(self.device_ids) == 1:
+            self.module.to(self.src_device_obj)
 
-    def execute(self, *args, **kwargs):
-        return self.module(*args, **kwargs)
+    def execute(self, *inputs, **kwargs):
+        if not self.device_ids:
+            return self.module(*inputs, **kwargs)
+        target = get_install_context(_jt).target_namespace
+        for t in _itertools.chain(self.module.parameters(), self.module.buffers()):
+            if isinstance(t, _jt.Var) and t.device != self.src_device_obj:
+                raise RuntimeError(
+                    f"module must have its parameters and buffers on device "
+                    f"{self.src_device_obj} (device_ids[0]) but found one of "
+                    f"them on device: {t.device}"
+                )
+        scattered_inputs, scattered_kwargs = _parallel_scatter_kwargs(
+            inputs, kwargs, self.device_ids, self.dim
+        )
+        if not scattered_inputs and not scattered_kwargs:
+            scattered_inputs = ((),)
+            scattered_kwargs = ({},)
+        if len(self.device_ids) == 1:
+            with target.cuda.device(self.src_device_obj):
+                out = self.module(*scattered_inputs[0], **scattered_kwargs[0])
+            if self.output_device == self.device_ids[0]:
+                return out
+            return _parallel_gather([out], self.output_device, self.dim)
+        import copy as _copy_dp
+        used_devs = self.device_ids[:len(scattered_inputs)]
+        outputs = []
+        for idx, dev_id in enumerate(used_devs):
+            dev_obj = target.device("cuda", dev_id)
+            replica = self.module if idx == 0 else _copy_dp.deepcopy(self.module).to(dev_obj)
+            with target.cuda.device(dev_obj):
+                outputs.append(replica(*scattered_inputs[idx], **scattered_kwargs[idx]))
+        return _parallel_gather(outputs, self.output_device, self.dim)
 
-    def forward(self, *args, **kwargs):
-        return self.module(*args, **kwargs)
+    forward = execute
+
+
+def _parallel_data_parallel(module, inputs, device_ids=None, output_device=None,
+                            dim=0, module_kwargs=None):
+    target = get_install_context(_jt).target_namespace
+    if not bool(target.cuda.is_available()):
+        raise RuntimeError("device type could not be determined")
+    if not isinstance(inputs, tuple):
+        inputs = (inputs,) if inputs is not None else ()
+    module_kwargs = {} if module_kwargs is None else dict(module_kwargs)
+    if device_ids is None:
+        resolved_ids = list(range(int(target.cuda.device_count())))
+    else:
+        resolved_ids = [_parallel_device_index(x, target) for x in device_ids]
+    if not resolved_ids:
+        return module(*inputs, **module_kwargs)
+    if output_device is None:
+        resolved_out = resolved_ids[0]
+    else:
+        resolved_out = _parallel_device_index(output_device, target)
+    _validate_cuda_device_ids(resolved_ids, target)
+    src_dev = target.device("cuda", resolved_ids[0])
+    for t in _itertools.chain(module.parameters(), module.buffers()):
+        if isinstance(t, _jt.Var) and t.device != src_dev:
+            raise RuntimeError(
+                f"module must have its parameters and buffers on device "
+                f"{src_dev} (device_ids[0]) but found one of them on device: {t.device}"
+            )
+    scattered_inputs, scattered_kwargs = _parallel_scatter_kwargs(
+        inputs, module_kwargs, resolved_ids, dim
+    )
+    if not scattered_inputs and not scattered_kwargs:
+        scattered_inputs = ((),)
+        scattered_kwargs = ({},)
+    if len(resolved_ids) == 1:
+        with target.cuda.device(src_dev):
+            out = module(*scattered_inputs[0], **scattered_kwargs[0])
+        if resolved_out == resolved_ids[0]:
+            return out
+        return _parallel_gather([out], resolved_out, dim)
+    import copy as _copy_dp
+    used_devs = resolved_ids[:len(scattered_inputs)]
+    outputs = []
+    for idx, dev_id in enumerate(used_devs):
+        dev_obj = target.device("cuda", dev_id)
+        replica = module if idx == 0 else _copy_dp.deepcopy(module).to(dev_obj)
+        with target.cuda.device(dev_obj):
+            outputs.append(replica(*scattered_inputs[idx], **scattered_kwargs[idx]))
+    return _parallel_gather(outputs, resolved_out, dim)
 
 
 def _ddp_input_to(value, device, tree_map):
@@ -131,102 +250,136 @@ _DDP_INSTANCE_ORDINAL = _itertools.count(0)
 
 
 class _DistributedDataParallel(_DataParallel):
-    """DDP that really synchronises: broadcast at construction, all-reduce
-    at the backward completion point.
-
-    Before 7.02 this was a plain forwarding wrapper -- no bucket, no hook,
-    no initial broadcast, ``no_sync()`` a nullcontext. Jittor only ever
-    all-reduced inside ``opt.step(loss)``, while the torch-idiomatic
-    ``loss.backward(); opt.step()`` fills gradients through ``Var.backward``
-    and never touched MPI. On N ranks that trained N different models from
-    N different random initialisations and reported nothing, so 7.01 made
-    it refuse instead. It no longer has to.
-
-    Two things have to be true for the ranks to stay identical:
-
-    * **they must start identical** -- every parameter and buffer is
-      broadcast from rank 0 here, because each rank ran its own random
-      init;
-    * **they must apply the same update** -- gradients are averaged across
-      ranks at the point ``backward()`` finishes, before anything reads
-      ``.grad``. torch does this in autograd hooks for the same reason:
-      gradient clipping and logging between ``backward()`` and ``step()``
-      have to see the synchronised gradient, not this rank's own.
-
-    The all-reduce itself lives in ``installers/tensor.py`` (the backward
-    is there, and it sits *below* this file), reached through the
-    ``_jittor_ddp_state`` marker each parameter carries -- the same
-    inversion FSDP2 uses. ``_jittor_ddp_order`` is assigned here, in
-    ``module.parameters()`` order, so every rank issues its collectives in
-    the same sequence: that order is identical across ranks, whereas the
-    backward's own leaf collection is keyed by ``id()`` and is not.
-    """
+    """DDP with parameter broadcast, gradient all-reduce, comm hooks, and logging."""
 
     require_backward_grad_sync = True
 
     def __init__(self, module, *args, **kwargs):
-        super().__init__(module, *args, **kwargs)
-        device_ids = kwargs.get("device_ids", args[0] if args else None)
-        self._jittor_ddp_input_device = None
-        if device_ids:
-            if len(device_ids) != 1:
-                raise ValueError("DistributedDataParallel expects at most one device id")
-            torch = get_install_context(_jt).target_namespace
-            device = device_ids[0]
-            if isinstance(device, int):
-                exemplar = next(iter(module.parameters()), None)
-                if exemplar is None:
-                    buffers = getattr(module, "buffers", None)
-                    if callable(buffers):
-                        exemplar = next(iter(buffers()), None)
-                        if isinstance(exemplar, tuple):
-                            exemplar = exemplar[1]
-                device_type = exemplar.device.type if exemplar is not None and hasattr(exemplar, "device") else "cuda"
-                device = torch.device(device_type, device)
-            self._jittor_ddp_input_device = torch.device(device)
-        self.broadcast_buffers = bool(kwargs.get(
+        nn.Module.__init__(self)
+        self.module = module
+        torch = get_install_context(_jt).target_namespace
+
+        raw_device_ids = kwargs.get("device_ids", args[0] if len(args) > 0 else None)
+        raw_output_device = kwargs.get("output_device", args[1] if len(args) > 1 else None)
+        dim = int(kwargs.get("dim", args[2] if len(args) > 2 else 0))
+        broadcast_buffers = bool(kwargs.get(
             "broadcast_buffers", args[3] if len(args) > 3 else True))
-        process_group = kwargs.get(
+        process_group_arg = kwargs.get(
             "process_group", args[4] if len(args) > 4 else None)
-        bucket_mb = kwargs.get('bucket_cap_mb', args[5] if len(args) > 5 else None)
+        bucket_mb_raw = kwargs.get("bucket_cap_mb", args[5] if len(args) > 5 else None)
         find_unused_parameters = bool(kwargs.get(
             "find_unused_parameters", args[6] if len(args) > 6 else False))
-        # Submit early-ready gradients while the remaining buckets grow.
-        first_bucket_bytes = 1 << 20 if bucket_mb is None else None
-        eager_first_bucket_bytes = 256 << 10 if bucket_mb is None else None
-        # Native eager NCCL groups consume the original gradient buffers.
-        # A larger group amortizes launches without growing a packing buffer.
-        eager_bucket_mb = 96 if bucket_mb is None else float(bucket_mb)
-        bucket_mb = 25 if bucket_mb is None else eager_bucket_mb
-        if not _math.isfinite(bucket_mb) or bucket_mb <= 0:
-            raise ValueError('bucket_cap_mb must be finite and positive')
-        if process_group is not None:
+        gradient_as_bucket_view = bool(kwargs.get(
+            "gradient_as_bucket_view", args[8] if len(args) > 8 else False))
+        static_graph = bool(kwargs.get(
+            "static_graph", args[9] if len(args) > 9 else False))
+        mixed_precision = kwargs.get(
+            "mixed_precision", args[12] if len(args) > 12 else None)
+
+        self._jittor_ddp_input_device = None
+        if raw_device_ids is not None:
+            dev_list = list(raw_device_ids)
+            if len(dev_list) > 1:
+                raise ValueError(
+                    "device_ids can only be None or contain a single element."
+                )
+            if len(dev_list) == 1:
+                device = dev_list[0]
+                if isinstance(device, int):
+                    exemplar = next(iter(module.parameters()), None)
+                    if exemplar is None:
+                        buffers = getattr(module, "buffers", None)
+                        if callable(buffers):
+                            exemplar = next(iter(buffers()), None)
+                            if isinstance(exemplar, tuple):
+                                exemplar = exemplar[1]
+                    device_type = (
+                        exemplar.device.type
+                        if exemplar is not None and hasattr(exemplar, "device")
+                        else "cuda"
+                    )
+                    dev_obj = torch.device(device_type, device)
+                    norm_id = int(device)
+                else:
+                    dev_obj = torch.device(device)
+                    norm_id = 0 if dev_obj.index is None else int(dev_obj.index)
+                self._jittor_ddp_input_device = dev_obj
+                self.device_ids = [norm_id]
+            else:
+                self.device_ids = []
+        else:
+            self.device_ids = None
+
+        if raw_output_device is not None:
+            self.output_device = _parallel_device_index(raw_output_device, torch)
+        elif self.device_ids:
+            self.output_device = self.device_ids[0]
+        else:
+            self.output_device = None
+
+        if bucket_mb_raw is not None and float(bucket_mb_raw) == 0.0:
+            raise AssertionError("bucket_cap_mb should be set by now")
+        first_bucket_bytes = 1 << 20 if bucket_mb_raw is None else None
+        eager_first_bucket_bytes = 256 << 10 if bucket_mb_raw is None else None
+        eager_bucket_mb = 96.0 if bucket_mb_raw is None else float(bucket_mb_raw)
+        bucket_mb = 25.0 if bucket_mb_raw is None else float(bucket_mb_raw)
+        if not _math.isfinite(bucket_mb):
+            raise ValueError("bucket_cap_mb must be finite")
+
+        dist_ns = getattr(torch, "distributed", None)
+        if process_group_arg is not None:
+            resolved_pg = process_group_arg
             from jittor import distributed as _dist
-            world_size = int(_dist.get_world_size(process_group))
-            ranks = getattr(process_group, "ranks", None)
+            world_size = int(_dist.get_world_size(process_group_arg))
+            ranks = getattr(process_group_arg, "ranks", None)
             src_rank = int(ranks[0]) if ranks else 0
         else:
+            resolved_pg = (
+                getattr(dist_ns.group, "WORLD", None)
+                if dist_ns is not None and hasattr(dist_ns, "group")
+                else None
+            )
+            if resolved_pg is None:
+                dist_api = get_install_context(_jt).state.get("distributed_api")
+                if dist_api is not None:
+                    resolved_pg = dist_api.get("world_group")
             world_size = _ddp_world_size()
             src_rank = 0
+
+        self.dim = dim
+        self.broadcast_buffers = broadcast_buffers
+        self.process_group = resolved_pg
+        self.bucket_bytes_cap = int(bucket_mb * 1024 * 1024)
+        self.find_unused_parameters = find_unused_parameters
+        self.require_backward_grad_sync = True
+        self.require_forward_param_sync = True
+        self.gradient_as_bucket_view = gradient_as_bucket_view
+        self.static_graph = False
+        self.mixed_precision = mixed_precision
+        self.is_multi_device_module = False
+        self._comm_hook = None
+        self._comm_hook_state = None
+        self._runtime_logging_sample_rate = 1
+        self._iteration = 0
+
         params = tuple(p for p in self._jittor_ddp_named_parameters() if isinstance(p, _jt.Var))
         state = _types_nn_private.SimpleNamespace(
             instance_ordinal=next(_DDP_INSTANCE_ORDINAL),
-            sync_enabled=True, world_size=world_size,
-            process_group=process_group, src_rank=src_rank,
+            sync_enabled=True,
+            world_size=world_size,
+            process_group=process_group_arg,
+            src_rank=src_rank,
             find_unused_parameters=find_unused_parameters,
             parameters=params,
-            bucket_cap_bytes=max(1, int(bucket_mb * 1024**2)),
+            bucket_cap_bytes=max(1, self.bucket_bytes_cap),
             first_bucket_bytes=first_bucket_bytes,
             eager_bucket_cap_bytes=max(1, int(eager_bucket_mb * 1024**2)),
             eager_first_bucket_bytes=eager_first_bucket_bytes,
-            # The native optimizer's step guard (_assert_ddp_step_ready in
-            # jittor/nn/parallel/distributed_data_parallel.py) reads this field
-            # whenever world_size > 1. Compat DDP synchronises gradients at
-            # backward completion, so the marker starts and stays False here;
-            # without the attribute, every two-rank optimizer.step() raised
-            # AttributeError before updating anything.
-            has_unsynced_grads=False)
+            has_unsynced_grads=False,
+        )
         object.__setattr__(self, "_jittor_ddp_state", state)
+        if static_graph:
+            self._set_static_graph()
         with self._jittor_ddp_device_context():
             self._jittor_ddp_broadcast_parameters()
         self._jittor_ddp_mark_parameters()
@@ -239,12 +392,13 @@ class _DistributedDataParallel(_DataParallel):
         return _contextlib.nullcontext()
 
     def execute(self, *args, **kwargs):
+        self._iteration += 1
         with self._jittor_ddp_device_context():
-            self._jittor_ddp_broadcast_buffers()
+            if self.require_forward_param_sync:
+                self._jittor_ddp_broadcast_buffers()
             device = self._jittor_ddp_input_device
             if device is not None:
                 from torch.utils._pytree import tree_map
-
                 args, kwargs = tree_map(
                     lambda value: _ddp_input_to(value, device, tree_map), (args, kwargs))
             return self.module(*args, **kwargs)
@@ -288,7 +442,6 @@ class _DistributedDataParallel(_DataParallel):
             yield p
 
     def _jittor_ddp_broadcast_parameters(self):
-        """Make every rank start from rank 0's weights."""
         if self._jittor_ddp_state.world_size <= 1:
             return
         values = [p for p in self._jittor_ddp_named_parameters() if isinstance(p, _jt.Var)]
@@ -302,8 +455,6 @@ class _DistributedDataParallel(_DataParallel):
         _jt.sync_all()
 
     def _jittor_ddp_mark_parameters(self):
-        """Tag the parameters the backward has to all-reduce, in rank-stable
-        order."""
         state = self._jittor_ddp_state
         for index, p in enumerate(self._jittor_ddp_named_parameters()):
             if not isinstance(p, _jt.Var):
@@ -318,42 +469,134 @@ class _DistributedDataParallel(_DataParallel):
                     "that parameter's gradient will NOT be synchronised, "
                     "so this rank's copy of it will diverge")
 
-    def register_comm_hook(self, state, hook):
-        # Importing the hook modules is supported, installing a hook is not.
-        from ...ddp_comm_hooks import _unsupported
-        _unsupported()
-
     def no_sync(self):
-        """Skip the gradient all-reduce inside the block.
-
-        Used for gradient accumulation: the local gradients add up over
-        several micro-batches and only the final backward pays for one
-        collective. It used to be ``nullcontext()``, which was accidentally
-        correct only because nothing was ever synchronised.
-        """
+        """Context manager to skip gradient synchronization during accumulation."""
         return _DDPNoSync(self)
 
+    @_contextlib.contextmanager
+    def join(self, divide_by_initial_world_size=True, enable=True,
+             throw_on_early_termination=False):
+        del divide_by_initial_world_size, enable, throw_on_early_termination
+        yield
 
-class _DDPNoSync:
+    def register_comm_hook(self, state, hook):
+        if not callable(hook):
+            raise TypeError("Communication hook must be callable.")
+        # The native reducer implements the default all-reduce. Storing
+        # an arbitrary callback here would silently skip its bucket work.
+        from ...ddp_comm_hooks import allreduce_hook
+        if hook is not allreduce_hook:
+            raise NotImplementedError(
+                "Custom DDP communication hooks are not implemented. "
+                "Use default_hooks.allreduce_hook."
+            )
+        self._comm_hook_state = state
+        self._comm_hook = hook
+        return None
+
+    def _set_ddp_runtime_logging_sample_rate(self, sample_rate):
+        rate = int(sample_rate)
+        if rate < 1:
+            raise ValueError(
+                "DDP runtime logging sample rate should be equal or greater than 1"
+            )
+        self._runtime_logging_sample_rate = rate
+
+    def _check_global_requires_backward_grad_sync(self, is_joined_rank=False):
+        del is_joined_rank
+        return bool(self.require_backward_grad_sync)
+
+    def _set_static_graph(self):
+        self.static_graph = True
+
+    def _get_ddp_logging_data(self):
+        import os as _os_ddp
+        torch = get_install_context(_jt).target_namespace
+        dist_ns = getattr(torch, "distributed", None)
+        backend_name = "undefined"
+        rank = 0
+        world_size = self._jittor_ddp_state.world_size
+        if dist_ns is not None and dist_ns.is_initialized():
+            backend_name = str(dist_ns.get_backend(self.process_group))
+            rank = int(dist_ns.get_rank(self.process_group))
+            world_size = int(dist_ns.get_world_size(self.process_group))
+        elif self.process_group is not None and hasattr(self.process_group, "_get_backend_name"):
+            backend_name = str(self.process_group._get_backend_name())
+        params = list(self._jittor_ddp_state.parameters)
+        total_bytes = sum(int(p.numel()) * int(p.element_size()) for p in params)
+        dtypes = sorted({str(p.dtype) for p in params})
+        has_sync_bn = any(
+            type(sub).__name__ == "SyncBatchNorm"
+            for _, sub in self.module.named_modules()
+        )
+        comm_hook_name = (
+            getattr(self._comm_hook, "__qualname__", getattr(self._comm_hook, "__name__", ""))
+            if self._comm_hook is not None else ""
+        )
+        data = {
+            "backend_name": backend_name,
+            "broadcast_buffers": int(self.broadcast_buffers),
+            "bucket_cap_bytes": int(self.bucket_bytes_cap),
+            "bucket_sizes": str([total_bytes]) if total_bytes else "[]",
+            "comm_hook": comm_hook_name,
+            "cuda_visible_devices": _os_ddp.environ.get("CUDA_VISIBLE_DEVICES", ""),
+            "device_ids": "" if self.device_ids is None else ", ".join(str(d) for d in self.device_ids),
+            "dtypes": ", ".join(dtypes),
+            "find_unused_parameters": int(self.find_unused_parameters),
+            "gradient_as_bucket_view": int(self.gradient_as_bucket_view),
+            "has_sync_bn": int(has_sync_bn),
+            "is_multi_device_module": int(self.is_multi_device_module),
+            "iteration": int(self._iteration),
+            "master_addr": _os_ddp.environ.get("MASTER_ADDR", ""),
+            "master_port": _os_ddp.environ.get("MASTER_PORT", ""),
+            "module_name": type(self.module).__name__,
+            "num_parameter_tensors": len(params),
+            "output_device": -1 if self.output_device is None else int(self.output_device),
+            "rank": rank,
+            "torch_distributed_debug": _os_ddp.environ.get("TORCH_DISTRIBUTED_DEBUG", ""),
+            "total_parameter_size_bytes": total_bytes,
+            "world_size": world_size,
+        }
+        if "nccl" in backend_name:
+            data.update({
+                "nccl_async_error_handling": _os_ddp.environ.get("TORCH_NCCL_ASYNC_ERROR_HANDLING", ""),
+                "nccl_blocking_wait": _os_ddp.environ.get("TORCH_NCCL_BLOCKING_WAIT", ""),
+                "nccl_debug": _os_ddp.environ.get("NCCL_DEBUG", ""),
+                "nccl_ib_timeout": _os_ddp.environ.get("NCCL_IB_TIMEOUT", ""),
+                "nccl_nthreads": _os_ddp.environ.get("NCCL_NTHREADS", ""),
+                "nccl_socket_ifname": _os_ddp.environ.get("NCCL_SOCKET_IFNAME", ""),
+            })
+        else:
+            data.update({
+                "gloo_device_transport": "",
+                "gloo_num_threads": "",
+                "gloo_socket_ifname": _os_ddp.environ.get("GLOO_SOCKET_IFNAME", ""),
+            })
+        return data
+
+
+class _DDPNoSync(_contextlib.ContextDecorator):
     def __init__(self, ddp):
         self._ddp = ddp
         self._previous = []
 
     def __enter__(self):
         state = self._ddp._jittor_ddp_state
-        self._previous.append((state.sync_enabled, self._ddp.require_backward_grad_sync))
+        self._previous.append((state, state.sync_enabled, self._ddp.require_backward_grad_sync))
         state.sync_enabled = False
         self._ddp.require_backward_grad_sync = False
-        return self._ddp
+        return None
 
     def __exit__(self, *exc_info):
-        state = self._ddp._jittor_ddp_state
-        state.sync_enabled, self._ddp.require_backward_grad_sync = self._previous.pop()
+        state, sync, backward_sync = self._previous.pop()
+        state.sync_enabled = sync
+        self._ddp.require_backward_grad_sync = backward_sync
         return False
 
 
 def _flex_attention(*args, **kwargs):
-    raise NotImplementedError("flex_attention is not supported on jittor backend")
+    from .flex_attention import flex_attention as _impl
+    return _impl(*args, **kwargs)
 
 
 _GRADS_OF_STATE_CLS = None
@@ -857,13 +1100,14 @@ class ConvTranspose1d(nn.Module):
     # rides the cuDNN memory-efficient path.
     def __init__(self, in_channels, out_channels, kernel_size, stride=1,
                  padding=0, output_padding=0, groups=1, bias=True,
-                 dilation=1, **k):
+                 dilation=1, device=None, dtype=None):
         super().__init__()
         import math as _math
         import jittor as _jt2
         def single(value):
             return tuple(value) if isinstance(value, (tuple, list)) else (value,)
 
+        init_dtype = _dtype_to_str(dtype) if dtype is not None else "float"
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.kernel_size = tuple(int(v) for v in single(kernel_size))
@@ -873,11 +1117,11 @@ class ConvTranspose1d(nn.Module):
         self.dilation = tuple(int(v) for v in single(dilation))
         self.groups = groups
         self.weight = _jt2.init.invariant_uniform(
-            [in_channels, out_channels // groups, self.kernel_size[0]], dtype="float")
+            [in_channels, out_channels // groups, self.kernel_size[0]], dtype=init_dtype)
         if bias:
             fan = (in_channels // groups) * self.kernel_size[0]
             bound = 1.0 / _math.sqrt(fan) if fan > 0 else 0.0
-            self.bias = _jt2.init.uniform([out_channels], "float", -bound, bound)
+            self.bias = _jt2.init.uniform([out_channels], init_dtype, -bound, bound)
         else:
             self.bias = None
 
@@ -1082,7 +1326,12 @@ def _alpha_dropout_fn(input, p=0.5, training=False, inplace=False):
             noise = target.rand(tuple(input.shape), dtype="float32", device=input.device) < keep_prob
         dtype = _dtype_to_str(input.dtype)
         alpha_v = jt.array(alpha, dtype=dtype)
-        out = jt.where(noise, input, alpha_v) * a + b
+        src = input
+        if inplace:
+            recv = input._inplace_view_receiver()
+            if recv is not None:
+                src = recv
+        out = jt.where(noise, src, alpha_v) * a + b
         if _dtype_to_str(out.dtype) != dtype:
             out = out.cast(dtype)
     if inplace:
@@ -1135,7 +1384,12 @@ def _dropout3d_fn(input, p=0.5, training=True, inplace=False):
     with device_scope_like(input):
         with jt.no_grad():
             mask = (target.rand(mask_shape, dtype="float32", device=input.device) < keep_prob).cast(input.dtype)
-        out = input * mask * (1.0 / keep_prob)
+        src = input
+        if inplace:
+            recv = input._inplace_view_receiver()
+            if recv is not None:
+                src = recv
+        out = src * mask * (1.0 / keep_prob)
     if inplace:
         from ..tensor.method_api import _ip
         return _ip(input, out, preserve_storage=True)
@@ -1168,7 +1422,12 @@ def _dropout1d_fn(input, p=0.5, training=True, inplace=False):
     with device_scope_like(input):
         with jt.no_grad():
             mask = (target.rand(mask_shape, dtype="float32", device=input.device) < keep_prob).cast(input.dtype)
-        out = input * mask * (1.0 / keep_prob)
+        src = input
+        if inplace:
+            recv = input._inplace_view_receiver()
+            if recv is not None:
+                src = recv
+        out = src * mask * (1.0 / keep_prob)
     if inplace:
         from ..tensor.method_api import _ip
         return _ip(input, out, preserve_storage=True)
@@ -1439,14 +1698,17 @@ def _try_single_round_rms_norm(x, normalized_shape, weight, eps):
 
 
 class RMSNorm(nn.Module):
-    def __init__(self, normalized_shape, eps=None, elementwise_affine=True, **k):
+    def __init__(self, normalized_shape, eps=None, elementwise_affine=True,
+                 device=None, dtype=None):
         super().__init__()
         import jittor as _jt2
         if isinstance(normalized_shape, int):
             normalized_shape = (normalized_shape,)
         self.normalized_shape = tuple(normalized_shape)
         self.eps = eps
-        self.weight = _jt2.ones(normalized_shape) if elementwise_affine else None
+        init_dtype = _dtype_to_str(dtype) if dtype is not None else "float32"
+        self.weight = (_jt2.ones(self.normalized_shape, dtype=init_dtype)
+                       if elementwise_affine else None)
 
     @jt.no_grad()
     def reset_parameters(self):
@@ -1489,6 +1751,26 @@ def _act_fn(activation):
     return {"relu": nn.relu, "gelu": nn.gelu}.get(activation, nn.relu)
 
 
+def _transformer_seq_len(x, batch_first):
+    if x.ndim == 2:
+        return int(x.shape[0])
+    return int(x.shape[1] if batch_first else x.shape[0])
+
+
+def _detect_is_causal_mask(mask, is_causal=None, size=None):
+    make_causal = is_causal is True
+    if is_causal is None and mask is not None and mask.ndim >= 2:
+        sz = size if size is not None else int(mask.shape[-2])
+        causal_comparison = Transformer.generate_square_subsequent_mask(
+            sz, device=mask.device, dtype=mask.dtype
+        )
+        if tuple(int(s) for s in mask.shape) == tuple(int(s) for s in causal_comparison.shape):
+            make_causal = bool((mask == causal_comparison).all())
+        else:
+            make_causal = False
+    return make_causal
+
+
 class TransformerEncoderLayer(nn.Module):
     def __init__(self, d_model, nhead, dim_feedforward=2048, dropout=0.1,
                  activation="relu", layer_norm_eps=1e-5, batch_first=False,
@@ -1499,13 +1781,15 @@ class TransformerEncoderLayer(nn.Module):
         if dtype is not None:
             dtype_for_compute(dtype)
         super().__init__()
+        factory_kwargs = {"device": device, "dtype": dtype}
         self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout,
-                                               batch_first=batch_first, bias=bias)
-        self.linear1 = nn.Linear(d_model, dim_feedforward, bias=bias)
+                                               batch_first=batch_first, bias=bias,
+                                               **factory_kwargs)
+        self.linear1 = nn.Linear(d_model, dim_feedforward, bias=bias, **factory_kwargs)
         self.dropout = nn.Dropout(dropout)
-        self.linear2 = nn.Linear(dim_feedforward, d_model, bias=bias)
-        self.norm1 = nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias)
-        self.norm2 = nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias)
+        self.linear2 = nn.Linear(dim_feedforward, d_model, bias=bias, **factory_kwargs)
+        self.norm1 = nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias, **factory_kwargs)
+        self.norm2 = nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias, **factory_kwargs)
         self.dropout1 = nn.Dropout(dropout)
         self.dropout2 = nn.Dropout(dropout)
         self.norm_first = norm_first
@@ -1539,9 +1823,15 @@ class TransformerEncoder(nn.Module):
         self.norm = norm
 
     def execute(self, src, mask=None, src_key_padding_mask=None, is_causal=None):
+        batch_first = (
+            getattr(getattr(self.layers[0], "self_attn", None), "batch_first", False)
+            if len(self.layers) > 0 else False
+        )
+        is_causal = _detect_is_causal_mask(mask, is_causal, _transformer_seq_len(src, batch_first))
         out = src
         for layer in self.layers:
-            out = layer(out, src_mask=mask, src_key_padding_mask=src_key_padding_mask)
+            out = layer(out, src_mask=mask, src_key_padding_mask=src_key_padding_mask,
+                        is_causal=is_causal)
         if self.norm is not None:
             out = self.norm(out)
         return out
@@ -1557,16 +1847,19 @@ class TransformerDecoderLayer(nn.Module):
         if dtype is not None:
             dtype_for_compute(dtype)
         super().__init__()
+        factory_kwargs = {"device": device, "dtype": dtype}
         self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout,
-                                               batch_first=batch_first, bias=bias)
+                                               batch_first=batch_first, bias=bias,
+                                               **factory_kwargs)
         self.multihead_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout,
-                                                    batch_first=batch_first, bias=bias)
-        self.linear1 = nn.Linear(d_model, dim_feedforward, bias=bias)
+                                                    batch_first=batch_first, bias=bias,
+                                                    **factory_kwargs)
+        self.linear1 = nn.Linear(d_model, dim_feedforward, bias=bias, **factory_kwargs)
         self.dropout = nn.Dropout(dropout)
-        self.linear2 = nn.Linear(dim_feedforward, d_model, bias=bias)
-        self.norm1 = nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias)
-        self.norm2 = nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias)
-        self.norm3 = nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias)
+        self.linear2 = nn.Linear(dim_feedforward, d_model, bias=bias, **factory_kwargs)
+        self.norm1 = nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias, **factory_kwargs)
+        self.norm2 = nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias, **factory_kwargs)
+        self.norm3 = nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias, **factory_kwargs)
         self.dropout1 = nn.Dropout(dropout)
         self.dropout2 = nn.Dropout(dropout)
         self.dropout3 = nn.Dropout(dropout)
@@ -1611,11 +1904,17 @@ class TransformerDecoder(nn.Module):
     def execute(self, tgt, memory, tgt_mask=None, memory_mask=None,
                 tgt_key_padding_mask=None, memory_key_padding_mask=None,
                 tgt_is_causal=None, memory_is_causal=False):
+        batch_first = (
+            getattr(getattr(self.layers[0], "self_attn", None), "batch_first", False)
+            if len(self.layers) > 0 else False
+        )
+        tgt_is_causal = _detect_is_causal_mask(tgt_mask, tgt_is_causal, _transformer_seq_len(tgt, batch_first))
         out = tgt
         for layer in self.layers:
             out = layer(out, memory, tgt_mask=tgt_mask, memory_mask=memory_mask,
                         tgt_key_padding_mask=tgt_key_padding_mask,
                         memory_key_padding_mask=memory_key_padding_mask,
+                        tgt_is_causal=tgt_is_causal,
                         memory_is_causal=memory_is_causal)
         if self.norm is not None:
             out = self.norm(out)
@@ -1634,33 +1933,44 @@ class Transformer(nn.Module):
         if dtype is not None:
             dtype_for_compute(dtype)
         super().__init__()
+        factory_kwargs = {"device": device, "dtype": dtype}
         self.batch_first = batch_first
         self.d_model = d_model
         self.nhead = nhead
         if custom_encoder is not None:
             self.encoder = custom_encoder
         else:
-            el = nn.TransformerEncoderLayer(d_model, nhead, dim_feedforward, dropout,
-                                            activation, layer_norm_eps, batch_first, norm_first, bias)
-            self.encoder = nn.TransformerEncoder(el, num_encoder_layers,
-                                                 nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias))
+            el = nn.TransformerEncoderLayer(
+                d_model, nhead, dim_feedforward, dropout,
+                activation, layer_norm_eps, batch_first, norm_first, bias,
+                **factory_kwargs)
+            self.encoder = nn.TransformerEncoder(
+                el, num_encoder_layers,
+                nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias, **factory_kwargs))
         if custom_decoder is not None:
             self.decoder = custom_decoder
         else:
-            dl = nn.TransformerDecoderLayer(d_model, nhead, dim_feedforward, dropout,
-                                            activation, layer_norm_eps, batch_first, norm_first, bias)
-            self.decoder = nn.TransformerDecoder(dl, num_decoder_layers,
-                                                 nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias))
+            dl = nn.TransformerDecoderLayer(
+                d_model, nhead, dim_feedforward, dropout,
+                activation, layer_norm_eps, batch_first, norm_first, bias,
+                **factory_kwargs)
+            self.decoder = nn.TransformerDecoder(
+                dl, num_decoder_layers,
+                nn.LayerNorm(d_model, eps=layer_norm_eps, bias=bias, **factory_kwargs))
 
     def execute(self, src, tgt, src_mask=None, tgt_mask=None, memory_mask=None,
                 src_key_padding_mask=None, tgt_key_padding_mask=None,
                 memory_key_padding_mask=None, src_is_causal=None,
                 tgt_is_causal=None, memory_is_causal=False):
-        memory = self.encoder(src, mask=src_mask, src_key_padding_mask=src_key_padding_mask)
-        return self.decoder(tgt, memory, tgt_mask=tgt_mask, memory_mask=memory_mask,
-                            tgt_key_padding_mask=tgt_key_padding_mask,
-                            memory_key_padding_mask=memory_key_padding_mask,
-                            memory_is_causal=memory_is_causal)
+        memory = self.encoder(
+            src, mask=src_mask, src_key_padding_mask=src_key_padding_mask,
+            is_causal=src_is_causal)
+        return self.decoder(
+            tgt, memory, tgt_mask=tgt_mask, memory_mask=memory_mask,
+            tgt_key_padding_mask=tgt_key_padding_mask,
+            memory_key_padding_mask=memory_key_padding_mask,
+            tgt_is_causal=tgt_is_causal,
+            memory_is_causal=memory_is_causal)
 
     @staticmethod
     def generate_square_subsequent_mask(sz, device=None, dtype=None):
@@ -1675,9 +1985,11 @@ class Transformer(nn.Module):
 
 class SyncBatchNorm(nn.BatchNorm):
     def __init__(self, num_features, eps=1e-5, momentum=0.1, affine=True,
-                 track_running_stats=True, process_group=None, **kw):
+                 track_running_stats=True, process_group=None,
+                 device=None, dtype=None):
         super().__init__(num_features, eps=eps, momentum=momentum, affine=affine,
-                         sync=True, track_running_stats=track_running_stats, **kw)
+                         sync=True, track_running_stats=track_running_stats,
+                         device=device, dtype=dtype)
         object.__setattr__(self, "process_group", process_group)
     @classmethod
     def convert_sync_batchnorm(cls, module, process_group=None):
@@ -1739,6 +2051,16 @@ def _linear(input, weight, bias=None):
     if hasattr(weight, "ndim") and weight.ndim == 1:
         out = (input * weight).sum(-1)
         return out if bias is None else out + bias
+    from jittor._core.hooks import _LegacyLinearAddmm, _legacy_bwd_hook_active
+    if (
+        _legacy_bwd_hook_active.get()
+        and getattr(input, "ndim", 0) == 2
+        and getattr(weight, "ndim", 0) == 2
+    ):
+        wt = weight.transpose(0, 1)
+        if bias is not None:
+            return _LegacyLinearAddmm()(bias, input, wt)
+        return jt.matmul(input, wt)
     return _jt_linear(input, weight, bias)
 
 
@@ -1773,6 +2095,25 @@ def linear_init(self, in_features, out_features, bias=True,
         self.bias = (target.nn.Parameter(target.empty(
             (out_features,), device=device, dtype=target_dtype)) if bias else None)
         self.reset_parameters()
+
+
+def embedding_execute(self, x):
+    dispatch = getattr(self.weight, "_jt_op_dispatch", None) or getattr(x, "_jt_op_dispatch", None)
+    if dispatch is not None:
+        return dispatch(
+            "embedding", self.weight, x, self.padding_idx, self.max_norm,
+            self.norm_type, self.scale_grad_by_freq, self.sparse,
+        )
+    if getattr(self, "sparse", False):
+        target = get_install_context(jt).target_namespace
+        return target.nn.functional.embedding(
+            x, self.weight, self.padding_idx, self.max_norm,
+            self.norm_type, self.scale_grad_by_freq, self.sparse,
+        )
+    return jt.nn.embedding(
+        x, self.weight, self.padding_idx, self.max_norm,
+        self.norm_type, self.scale_grad_by_freq, self.sparse,
+    )
 
 
 def embedding_from_pretrained(cls, embeddings, freeze=True, padding_idx=None,
@@ -2122,19 +2463,34 @@ def _resolve_parallel_device(dev, target):
     return target.device(dev)
 
 
+def _is_namedtuple_instance(obj):
+    return (
+        isinstance(obj, tuple)
+        and hasattr(type(obj), "_asdict")
+        and hasattr(type(obj), "_fields")
+    )
+
+
 def _parallel_scatter(inputs, target_gpus, dim=0):
     """Scatter tensors across ``target_gpus`` along ``dim``."""
     target = get_install_context(jt).target_namespace
     devices = [_resolve_parallel_device(d, target) for d in target_gpus]
-    if not devices:
-        raise ValueError("target_gpus must be non-empty")
 
     def scatter_map(obj):
         if isinstance(obj, jt.Var):
+            if not devices:
+                raise RuntimeError("Expected at least one device to scatter to")
+            for dev in devices:
+                if dev.type == "cpu":
+                    raise ValueError(f"Expected a non cpu device, but got: {dev}")
             if len(devices) == 1:
                 return [obj.to(devices[0])]
             chunks = target.chunk(obj, len(devices), dim=dim)
             return [chunk.to(dev) for chunk, dev in zip(chunks, devices)]
+        if _is_namedtuple_instance(obj):
+            if len(obj) == 0:
+                return [type(obj)() for _ in devices]
+            return [type(obj)(*args) for args in zip(*map(scatter_map, obj))]
         if isinstance(obj, tuple) and len(obj) > 0:
             return list(zip(*map(scatter_map, obj)))
         if isinstance(obj, list) and len(obj) > 0:
@@ -2143,35 +2499,48 @@ def _parallel_scatter(inputs, target_gpus, dim=0):
             return [type(obj)(i) for i in zip(*map(scatter_map, obj.items()))]
         return [obj for _ in devices]
 
-    return tuple(scatter_map(inputs))
+    res = scatter_map(inputs)
+    return res if isinstance(res, list) else list(res)
 
 
 def _parallel_scatter_kwargs(inputs, kwargs, target_gpus, dim=0):
-    inputs = _parallel_scatter(inputs, target_gpus, dim) if inputs else ()
-    kwargs = _parallel_scatter(kwargs, target_gpus, dim) if kwargs else ()
-    if len(inputs) < len(kwargs):
-        inputs = tuple(inputs) + tuple(() for _ in range(len(kwargs) - len(inputs)))
-    elif len(kwargs) < len(inputs):
-        kwargs = tuple(kwargs) + tuple({} for _ in range(len(inputs) - len(kwargs)))
-    return tuple(inputs), tuple(kwargs)
+    scattered_in = _parallel_scatter(inputs, target_gpus, dim) if inputs else []
+    scattered_kw = _parallel_scatter(kwargs, target_gpus, dim) if kwargs else []
+    if len(scattered_in) < len(scattered_kw):
+        scattered_in.extend(() for _ in range(len(scattered_kw) - len(scattered_in)))
+    elif len(scattered_kw) < len(scattered_in):
+        scattered_kw.extend({} for _ in range(len(scattered_in) - len(scattered_kw)))
+    return tuple(scattered_in), tuple(scattered_kw)
 
 
 def _parallel_gather(outputs, target_device, dim=0):
     """Gather scattered tensors onto ``target_device`` along ``dim``."""
+    import warnings as _warnings_sg
     target = get_install_context(jt).target_namespace
     dev = _resolve_parallel_device(target_device, target)
 
     def gather_map(items):
         out = items[0]
         if isinstance(out, jt.Var):
+            if any(getattr(o, "device", None) is not None and o.device.type == "cpu" for o in items):
+                raise AssertionError("Gather function not implemented for CPU tensors")
             moved = [o.to(dev) for o in items]
-            if out.ndim == 0:
+            if dim == 0 and all(o.ndim == 0 for o in moved):
+                _warnings_sg.warn(
+                    "Was asked to gather along dimension 0, but all input tensors "
+                    "were scalars; will instead unsqueeze and return a vector.",
+                    UserWarning,
+                )
                 return target.stack(moved, dim=0)
             return target.cat(moved, dim=dim)
         if out is None:
             return None
         if isinstance(out, dict):
+            if not all(len(out) == len(d) for d in items):
+                raise ValueError("All dicts must have the same number of keys")
             return type(out)((k, gather_map([d[k] for d in items])) for k in out)
+        if _is_namedtuple_instance(out):
+            return type(out)._make(map(gather_map, zip(*items)))
         if isinstance(out, (tuple, list)):
             return type(out)(map(gather_map, zip(*items)))
         return items
@@ -2270,30 +2639,43 @@ def _dropout_execute(self, input):
     from ..tensor.method_api import _ip
     is_train = bool(self.is_training())
     is_2d = isinstance(self, jt.nn.Dropout2d)
+    is_ip = getattr(self, "inplace", False) and is_train and self.p > 0
+    src = input
+    if is_ip:
+        recv = input._inplace_view_receiver()
+        if recv is not None:
+            src = recv
     out = (
-        jt.nn.dropout2d(input, self.p, is_train)
+        jt.nn.dropout2d(src, self.p, is_train)
         if is_2d
-        else jt.nn.dropout(input, self.p, is_train)
+        else jt.nn.dropout(src, self.p, is_train)
     )
-    if getattr(self, "inplace", False) and is_train and self.p > 0:
+    if is_ip:
         return _ip(input, out, preserve_storage=True)
     return out
 
 
 def _api_flex_mod_create_block_mask(*args, **kwargs):
-    return None
+    from .flex_attention import create_block_mask as _impl
+    return _impl(*args, **kwargs)
 
 
 def _api_flex_mod_and_masks(*args, **kwargs):
-    return None
+    from .flex_attention import and_masks as _impl
+    return _impl(*args, **kwargs)
 
 
 def _api_flex_mod_or_masks(*args, **kwargs):
-    return None
+    from .flex_attention import or_masks as _impl
+    return _impl(*args, **kwargs)
 
 
 def _api_flex_mod_noop_mask(*args, **kwargs):
-    return None
+    from .flex_attention import noop_mask as _impl
+    return _impl(*args, **kwargs)
+
+
+_NOT_INVERTIBLE = object()
 
 
 def _validate_parametrization_module(parametrization, reference, *, is_first=True):
@@ -2317,22 +2699,33 @@ def _validate_parametrization_module(parametrization, reference, *, is_first=Tru
                     f"expected {ref_dtype}, got {_dtype_to_str(fwd.dtype)}"
                 )
             if hasattr(parametrization, "right_inverse"):
-                inv = parametrization.right_inverse(fwd)
-                if not isinstance(inv, jt.Var):
-                    raise TypeError("right_inverse of an appended parametrization must return a single Tensor")
-                if tuple(inv.shape) != ref_shape:
-                    raise ValueError(
-                        f"right_inverse of an appended parametrization must preserve shape: "
-                        f"expected {ref_shape}, got {tuple(inv.shape)}"
-                    )
-                if _dtype_to_str(inv.dtype) != ref_dtype:
-                    raise ValueError(
-                        f"right_inverse of an appended parametrization must preserve dtype: "
-                        f"expected {ref_dtype}, got {_dtype_to_str(inv.dtype)}"
-                    )
+                try:
+                    inv = parametrization.right_inverse(fwd)
+                except NotImplementedError:
+                    inv = _NOT_INVERTIBLE
+                if inv is not _NOT_INVERTIBLE:
+                    if not isinstance(inv, jt.Var):
+                        raise TypeError("right_inverse of an appended parametrization must return a single Tensor")
+                    if tuple(inv.shape) != ref_shape:
+                        raise ValueError(
+                            f"right_inverse of an appended parametrization must preserve shape: "
+                            f"expected {ref_shape}, got {tuple(inv.shape)}"
+                        )
+                    if _dtype_to_str(inv.dtype) != ref_dtype:
+                        raise ValueError(
+                            f"right_inverse of an appended parametrization must preserve dtype: "
+                            f"expected {ref_dtype}, got {_dtype_to_str(inv.dtype)}"
+                        )
             return None
+        has_inv = False
+        origs = _NOT_INVERTIBLE
         if hasattr(parametrization, "right_inverse"):
-            origs = parametrization.right_inverse(reference)
+            try:
+                origs = parametrization.right_inverse(reference)
+                has_inv = True
+            except NotImplementedError:
+                origs = _NOT_INVERTIBLE
+        if has_inv:
             if isinstance(origs, jt.Var):
                 if _dtype_to_str(origs.dtype) != ref_dtype:
                     raise ValueError(
@@ -2349,7 +2742,6 @@ def _validate_parametrization_module(parametrization, reference, *, is_first=Tru
             else:
                 raise TypeError("right_inverse must return a Tensor or a non-empty sequence of Tensors")
         else:
-            origs = None
             fwd = parametrization(reference)
         if not isinstance(fwd, jt.Var):
             raise ValueError(
@@ -2388,12 +2780,20 @@ class _ParametrizationList(nn.Module):
             self.add_module(str(idx), mod)
         first = modules[0]
         parameter = get_install_context(jt).target_namespace.nn.Parameter
-        if hasattr(first, "right_inverse"):
+        has_inv = False
+        origs = _NOT_INVERTIBLE
+        if hasattr(first, "right_inverse") and precomputed_origs is not _NOT_INVERTIBLE:
             if precomputed_origs is not None:
                 origs = precomputed_origs
+                has_inv = True
             else:
-                with jt.no_grad():
-                    origs = first.right_inverse(original)
+                try:
+                    with jt.no_grad():
+                        origs = first.right_inverse(original)
+                    has_inv = True
+                except NotImplementedError:
+                    origs = _NOT_INVERTIBLE
+        if has_inv:
             if isinstance(origs, jt.Var):
                 self.is_tensor = True
                 if isinstance(original, jt.Var):
@@ -2470,10 +2870,11 @@ class _ParametrizationList(nn.Module):
             cur = value
             for idx in range(len(self._modules) - 1, -1, -1):
                 mod = getattr(self, str(idx))
-                if hasattr(mod, "right_inverse"):
-                    cur = mod.right_inverse(cur)
-                elif idx == 0 and not self.is_tensor:
-                    raise NotImplementedError(f"{type(mod).__name__} does not implement right_inverse")
+                if not hasattr(mod, "right_inverse"):
+                    raise RuntimeError(
+                        f"parametrization {type(mod).__name__} does not implement right_inverse."
+                    )
+                cur = mod.right_inverse(cur)
             if self.is_tensor:
                 self.original.copy_(cur)
             else:
@@ -2563,6 +2964,11 @@ def _api_parametrize_register_parametrization(module, tensor_name, parametrizati
         owner.parametrizations[tensor_name].right_inverse(value)
 
     delattr(module, tensor_name)
+    mod_attrs = module.__dict__
+    mod_attrs.get("_parameter_names", set()).discard(tensor_name)
+    mod_attrs.get("_non_parameter_names", set()).discard(tensor_name)
+    mod_attrs.get("_buffer_names", set()).discard(tensor_name)
+    mod_attrs.get("_non_persistent_buffer_names", set()).discard(tensor_name)
     setattr(type(module), tensor_name, property(get_tensor, set_tensor))
     module.parametrizations[tensor_name] = plist
     return module
@@ -2578,7 +2984,10 @@ def _api_parametrize_remove_parametrizations(module, tensor_name, leave_parametr
     is_persistent = bool(getattr(parameters, "_is_persistent", True))
     if not leave_parametrized:
         if not getattr(parameters, "is_tensor", False) or not hasattr(parameters, "original"):
-            raise ValueError("Weight normalization requires leave_parametrized=True")
+            raise ValueError(
+                "Cannot leave unparametrized (`leave_parametrized=False`) a tensor "
+                "that is parametrized in terms of a sequence of tensors."
+            )
         restored = parameters.original
     else:
         with jt.no_grad():
@@ -2599,11 +3008,12 @@ def _api_parametrize_remove_parametrizations(module, tensor_name, leave_parametr
                     orig.requires_grad_(req_grad)
             restored = orig
         else:
-            req_grad = (
-                parameters.original.requires_grad
-                if hasattr(parameters, "original")
-                else parameters.original1.requires_grad
+            ref_orig = getattr(
+                parameters,
+                "original",
+                getattr(parameters, "original1", getattr(parameters, "original0", computed)),
             )
+            req_grad = ref_orig.requires_grad
             with jt.no_grad():
                 restored = computed.detach().clone() if is_buffer else parameter(computed, requires_grad=req_grad)
     load_hook = getattr(parameters, "load_hook", None)
@@ -2702,29 +3112,11 @@ class _WeightNormParameters(nn.Module):
 def _api_parametrizations_weight_norm(module, name="weight", dim=0):
     if _api_parametrize_is_parametrized(module, name):
         raise ValueError(f"Weight normalization already exists on {name}")
-    weight = module._parameters.get(name)
-    if not isinstance(weight, jt.Var):
-        raise ValueError(f"Module does not have a parameter named {name}")
-    already_parametrized = _api_parametrize_is_parametrized(module)
-    if not already_parametrized and hasattr(module, "parametrizations"):
-        raise ValueError("Module already has an attribute named parametrizations")
     context = get_install_context(jt)
     adapt = context.state["nn_class_adapter"]
-    parameters = adapt(_WeightNormParameters)(weight, adapt(_WeightNorm)(dim))
-    if not already_parametrized:
-        base = type(module)
-        parametrized = type(f"Parametrized{base.__name__}", (base,), {
-            "__slots__": (),
-            "_jittor_weight_norm_base": base,
-        })
-        module.parametrizations = context.target_namespace.nn.ModuleDict()
-        object.__setattr__(module, "__class__", parametrized)
-
-    def get_weight(owner):
-        return owner.parametrizations[name]()
-
-    def set_weight(owner, value):
-        owner.parametrizations[name].right_inverse(value)
+    _api_parametrize_register_parametrization(
+        module, name, adapt(_WeightNorm)(dim), unsafe=True
+    )
 
     def load_legacy_state(state, prefix, *_):
         gain, direction = prefix + name + "_g", prefix + name + "_v"
@@ -2733,10 +3125,9 @@ def _api_parametrizations_weight_norm(module, name="weight", dim=0):
             state[stem + ".original0"] = state.pop(gain)
             state[stem + ".original1"] = state.pop(direction)
 
-    delattr(module, name)
-    setattr(type(module), name, property(get_weight, set_weight))
-    module.parametrizations[name] = parameters
-    parameters.load_hook = module._register_load_state_dict_pre_hook(load_legacy_state)
+    module.parametrizations[name].load_hook = module._register_load_state_dict_pre_hook(
+        load_legacy_state
+    )
     return module
 
 
