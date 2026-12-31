@@ -148,6 +148,7 @@ namespace jittor
             bool active = false;
             bool reverse_scalar = false;
             bool is_identity = false;
+            bool is_square = false;
             int tensor_port = 0;
             int cast_op = -1;
             int bcast_op = -1;
@@ -213,6 +214,12 @@ namespace jittor
             {
                 if (scalar_port != 1 || out_dtype != dtype || dtype == ns_bfloat16) return false;
                 eff = ns_mod;
+                return true;
+            }
+            if (ns == ns_pow)
+            {
+                if (scalar_port != 1 || !is_float_dt || out_dtype != dtype) return false;
+                eff = ns_pow;
                 return true;
             }
             if (out_dtype != ns_bool) return false;
@@ -420,6 +427,33 @@ namespace jittor
         };
 
 
+        auto is_exact_two_ptr = [](const void *ptr, NanoString src_dt) -> bool {
+            if (!ptr) return false;
+            if (src_dt == ns_int32) {
+                int32_t v = 0; std::memcpy(&v, ptr, 4); return v == 2;
+            }
+            if (src_dt == ns_int64) {
+                int64_t v = 0; std::memcpy(&v, ptr, 8); return v == 2;
+            }
+            if (src_dt == ns_float32) {
+                float v = 0.0f; std::memcpy(&v, ptr, 4); return v == 2.0f;
+            }
+            if (src_dt == ns_float64) {
+                double v = 0.0; std::memcpy(&v, ptr, 8); return v == 2.0;
+            }
+            if (src_dt == ns_float16 || src_dt == ns_bfloat16) {
+                uint16_t bits = 0; std::memcpy(&bits, ptr, 2); return bits == 0x4000u;
+            }
+            return false;
+        };
+        auto is_exact_two_array = [&](ArrayOp *aop) -> bool {
+            if (!aop || !aop->output || aop->output->num != 1 || !aop->host_value_known())
+                return false;
+            if (aop->has_python_float && aop->output->dtype() == ns_float64)
+                return aop->python_float == 2.0;
+            return is_exact_two_ptr(aop->ptr<void>(), aop->output->dtype());
+        };
+
         auto is_fused_output = [&](Var *v) -> bool {
             for (auto *o : op->outputs())
                 if (o == v) return true;
@@ -436,7 +470,9 @@ namespace jittor
             {
                 Var *sv = sp == 1 ? bop->y : bop->x;
                 Var *tv = sp == 1 ? bop->x : bop->y;
-                if (tv == sv || tv->shape != bop->z->shape || tv->dtype() != sv->dtype())
+                const bool allow_mixed_pow_scalar = (bop->ns == ns_pow && sp == 1);
+                if (tv == sv || tv->shape != bop->z->shape
+                    || (!allow_mixed_pow_scalar && tv->dtype() != sv->dtype()))
                     continue;
                 NanoString eff = ns_add;
                 bool rev_scalar = false;
@@ -521,7 +557,23 @@ namespace jittor
                 }
                 ScalarBinaryFold fold;
                 bool converted = false;
-                if (arr_idx >= 0)
+                if (eff == ns_pow)
+                {
+                    // Check exact source scalar == 2 BEFORE any cast/half rounding:
+                    // integer/float 2 converts losslessly through ACL's dtype-normalization
+                    // Cast(int32->float32), while near-two floats like 2.005f fail here
+                    // and never collapse to Mul(x, x).
+                    bool exact_two = false;
+                    if (arr_idx >= 0)
+                        exact_two = is_exact_two_array(static_cast<ArrayOp *>(ops[arr_idx]));
+                    else if (ext_aop)
+                        exact_two = is_exact_two_array(ext_aop);
+                    else if (ext_host_var)
+                        exact_two = is_exact_two_ptr(ext_host_var->mem_ptr, ext_host_var->dtype());
+                    if (!exact_two) continue;
+                    converted = true;
+                }
+                else if (arr_idx >= 0)
                     converted = convert_host_scalar(static_cast<ArrayOp *>(ops[arr_idx]), tv->dtype(), fold.scalar_bytes);
                 else if (ext_aop)
                     converted = convert_host_scalar(ext_aop, tv->dtype(), fold.scalar_bytes);
@@ -531,9 +583,16 @@ namespace jittor
                         tv->dtype(), fold.scalar_bytes);
                 if (converted)
                 {
+                    if (eff == ns_pow)
+                    {
+                        fold.is_square = true;
+                    }
+                    else
+                    {
+                        fold.is_identity = is_identity_scalar(eff, rev_scalar, tv->dtype(), fold.scalar_bytes);
+                    }
                     fold.active = true;
                     fold.reverse_scalar = rev_scalar;
-                    fold.is_identity = is_identity_scalar(eff, rev_scalar, tv->dtype(), fold.scalar_bytes);
                     fold.tensor_port = 1 - sp;
                     fold.cast_op = cast_idx;
                     fold.bcast_op = bc_idx;
@@ -884,6 +943,20 @@ namespace jittor
                         << "current fused scalar-binary input is not allocated:"
                         << current_op->name() << tv;
                     alloc_outputs(current_op);
+                    if (sf.is_square)
+                    {
+                        LOGvv << "ACL ScalarBinaryFold pow(x,2)->Mul dtype=" << tv->dtype();
+                        AclExecutionRunner<BinaryOpRunner> runner;
+                        runner.add(tv, true);
+                        runner.add(tv, true);
+                        runner.add(bop->z, false);
+                        runner.name = "Mul";
+                        runner.jt_name = "multiply";
+                        runner.run();
+                        for (auto *in : current_op->inputs())
+                            release_consumed_var(in);
+                        continue;
+                    }
                     if (sf.is_identity && tv->dtype() == bop->z->dtype()
                         && tv->shape == bop->z->shape
                         && tv->is_contiguous() && bop->z->is_contiguous()

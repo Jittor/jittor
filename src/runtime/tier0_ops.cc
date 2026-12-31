@@ -533,6 +533,61 @@ static inline double cpu_load_f64(const void* p, int32_t idx, T0DType dt) {
     }
 }
 
+static inline int64_t cpu_pow_int_i64(int64_t base, int64_t exp) {
+    if (exp == 0LL) return 1LL;
+    if (base == 1LL) return 1LL;
+    if (base == -1LL) return (exp & 1LL) ? -1LL : 1LL;
+    if (exp < 0LL) return 0LL;
+    if (base == 0LL) return 0LL;
+    uint64_t res = 1ULL;
+    uint64_t b = static_cast<uint64_t>(base);
+    uint64_t e = static_cast<uint64_t>(exp);
+    while (e > 0ULL) {
+        if (e & 1ULL) res *= b;
+        e >>= 1;
+        if (e > 0ULL) b *= b;
+    }
+    return static_cast<int64_t>(res);
+}
+
+static inline float cpu_signed_pow_f32_i64(float x, int64_t y) {
+    if (y == 2LL) return x * x;
+    if (y == 1LL) return x;
+    if (y == 0LL) return 1.0f;
+    if (y == 3LL) return (x * x) * x;
+    if (y == -1LL) return 1.0f / x;
+    const bool odd = (y & 1LL) != 0LL;
+    if (x == 0.0f) {
+        const bool neg = std::signbit(x) && odd;
+        if (y < 0LL) return neg ? -std::numeric_limits<float>::infinity() : std::numeric_limits<float>::infinity();
+        return neg ? -0.0f : 0.0f;
+    }
+    if (x < 0.0f) {
+        float r = std::pow(-x, static_cast<float>(y));
+        return odd ? -r : r;
+    }
+    return std::pow(x, static_cast<float>(y));
+}
+
+static inline double cpu_signed_pow_f64_i64(double x, int64_t y) {
+    if (y == 2LL) return x * x;
+    if (y == 1LL) return x;
+    if (y == 0LL) return 1.0;
+    if (y == 3LL) return (x * x) * x;
+    if (y == -1LL) return 1.0 / x;
+    const bool odd = (y & 1LL) != 0LL;
+    if (x == 0.0) {
+        const bool neg = std::signbit(x) && odd;
+        if (y < 0LL) return neg ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity();
+        return neg ? -0.0 : 0.0;
+    }
+    if (x < 0.0) {
+        double r = std::pow(-x, static_cast<double>(y));
+        return odd ? -r : r;
+    }
+    return std::pow(x, static_cast<double>(y));
+}
+
 static inline int64_t cpu_load_i64(const void* p, int32_t idx, T0DType dt) {
     switch (dt) {
         case T0DType::I64:  return static_cast<const int64_t*>(p)[idx];
@@ -802,7 +857,7 @@ static void cpu_tier0_binary(T0BinaryOp op, T0DType tx, T0DType ty, T0DType tz,
                 case T0BinaryOp::FloorDivide: r = _floor_divide_float(a, b); break;
                 case T0BinaryOp::Mod:         r = _floor_mod_float(a, b); break;
                 case T0BinaryOp::Fmod:        r = _fmod_ieee(a, b); break;
-                case T0BinaryOp::Pow:         r = std::pow(a, b); break;
+                case T0BinaryOp::Pow:         r = t0_is_float(ty) ? std::pow(a, b) : cpu_signed_pow_f64_i64(a, cpu_load_i64(y, yi, ty)); break;
                 case T0BinaryOp::Maximum:     r = _max(a, b); break;
                 case T0BinaryOp::Minimum:     r = _min(a, b); break;
                 default: break;
@@ -818,7 +873,7 @@ static void cpu_tier0_binary(T0BinaryOp op, T0DType tx, T0DType ty, T0DType tz,
                 case T0BinaryOp::FloorDivide: r = _floor_divide_float(a, b); break;
                 case T0BinaryOp::Mod:         r = _floor_mod_float(a, b); break;
                 case T0BinaryOp::Fmod:        r = _fmod_ieee(a, b); break;
-                case T0BinaryOp::Pow:         r = std::pow(a, b); break;
+                case T0BinaryOp::Pow:         r = t0_is_float(ty) ? std::pow(a, b) : cpu_signed_pow_f32_i64(a, cpu_load_i64(y, yi, ty)); break;
                 case T0BinaryOp::Maximum:     r = _max(a, b); break;
                 case T0BinaryOp::Minimum:     r = _min(a, b); break;
                 default: break;
@@ -835,7 +890,7 @@ static void cpu_tier0_binary(T0BinaryOp op, T0DType tx, T0DType ty, T0DType tz,
                 case T0BinaryOp::FloorDivide: r = _floor_divide<int32_t>(a, b); break;
                 case T0BinaryOp::Mod:         r = _floor_mod<int32_t>(a, b); break;
                 case T0BinaryOp::Fmod:        r = _fmod_int<int32_t>(a, b); break;
-                case T0BinaryOp::Pow:         r = static_cast<int32_t>(std::pow((double)a, (double)b)); break;
+                case T0BinaryOp::Pow:         r = static_cast<int32_t>(cpu_pow_int_i64(cpu_load_i64(x, xi, tx), cpu_load_i64(y, yi, ty))); break;
                 case T0BinaryOp::Maximum:     r = _max(a, b); break;
                 case T0BinaryOp::Minimum:     r = _min(a, b); break;
                 case T0BinaryOp::BitwiseAnd:  r = a & b; break;
@@ -857,7 +912,7 @@ static void cpu_tier0_binary(T0BinaryOp op, T0DType tx, T0DType ty, T0DType tz,
                 case T0BinaryOp::FloorDivide: r = _floor_divide<int64_t>(a, b); break;
                 case T0BinaryOp::Mod:         r = _floor_mod<int64_t>(a, b); break;
                 case T0BinaryOp::Fmod:        r = _fmod_int<int64_t>(a, b); break;
-                case T0BinaryOp::Pow:         r = static_cast<int64_t>(std::pow((double)a, (double)b)); break;
+                case T0BinaryOp::Pow:         r = cpu_pow_int_i64(a, b); break;
                 case T0BinaryOp::Maximum:     r = _max(a, b); break;
                 case T0BinaryOp::Minimum:     r = _min(a, b); break;
                 case T0BinaryOp::BitwiseAnd:  r = a & b; break;
@@ -905,7 +960,7 @@ static void cpu_tier0_binary(T0BinaryOp op, T0DType tx, T0DType ty, T0DType tz,
                     if (tz == T0DType::I8) r = _fmod_int<int8_t>((int8_t)a, (int8_t)b);
                     else r = _fmod_int<uint8_t>((uint8_t)a, (uint8_t)b);
                     break;
-                case T0BinaryOp::Pow:         r = static_cast<int32_t>(std::pow((double)a, (double)b)); break;
+                case T0BinaryOp::Pow:         r = static_cast<int32_t>(cpu_pow_int_i64(cpu_load_i64(x, xi, tx), cpu_load_i64(y, yi, ty))); break;
                 case T0BinaryOp::Maximum:     r = a > b ? a : b; break;
                 case T0BinaryOp::Minimum:     r = a < b ? a : b; break;
                 case T0BinaryOp::BitwiseAnd:  r = a & b; break;
