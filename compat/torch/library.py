@@ -14,8 +14,9 @@ from ..transaction import (
     InstallTransaction, TransactionConflict, _call_locked,
     current_transaction, _MISSING,
 )
+from ._library_aten_dispatch import _AtenOpOverloadProxy, _AtenOpProxy
 from ._library_dispatch import (
-    _AtenOpOverloadProxy, _AtenOpProxy, _AutogradContext, _FAKE_ONLY_KEYS,
+    _AutogradContext, _FAKE_ONLY_KEYS,
     _LibraryAutograd, _argument_residency, _call_custom_op,
     _call_with_registered_autograd, _device_type_to_dispatch_key,
     _format_recorded_schema, _integration_custom_op_overrides, _library_state,

@@ -114,9 +114,11 @@ can also be None)::
         return self._new_call_context()._run_call(*args, **kw)
 
     _SKIP_REBIND_KEYS = frozenset((
-        "input_mask", "output_mask", "_fwd_input_shapes", "needs_input_grad",
-        "_torch_caller_inputs", "_fwd_outputs", "_non_differentiable_slots",
-        "_saved_versions", "_taped_input_rebinds", "_materialize_grads",
+        "input_mask", "output_mask", "_fwd_input_shapes", "_fwd_input_complex",
+        "needs_input_grad", "_torch_caller_inputs", "_fwd_outputs",
+        "_non_differentiable_slots", "_saved_versions", "_packed_saved_tensors",
+        "_packed_res", "_taped_input_rebinds", "_materialize_grads",
+        "_is_torch_autograd_function",
     ))
 
     def _run_call(self, *args, **kw):
@@ -234,6 +236,28 @@ can also be None)::
             result = ori_res.tape()
             taped_outputs = [result]
             output_mask = (0,)
+        elif self.__dict__.get("_is_torch_autograd_function", False):
+            taped_outputs = []
+            if isinstance(ori_res, tuple):
+                res_list = list(ori_res)
+                output_mask = []
+                for i, value in enumerate(res_list):
+                    if isinstance(value, Var):
+                        res_list[i] = value.tape()
+                        output_mask.append(len(taped_outputs))
+                        taped_outputs.append(res_list[i])
+                    else:
+                        output_mask.append(-1)
+                result = tuple(res_list)
+            else:
+                if isinstance(ori_res, list):
+                    for i, value in enumerate(ori_res):
+                        if isinstance(value, Var) and value.requires_grad:
+                            dv = value.detach()
+                            dv.stop_grad()
+                            ori_res[i] = dv
+                result = ori_res
+                output_mask = (-1,)
         else:
             # Keep the ABC check off the common tuple/list path.
             taped_outputs = []
@@ -255,13 +279,17 @@ can also be None)::
         self.output_mask = output_mask
         # Even without taped inputs this releases the output tapes from
         # their pending state and cuts off the forward's own gradient path.
-        tape_together(taped_inputs, taped_outputs, self._grad)
-        if taped_inputs:
-            self._rebind_saved_inputs(taped_inputs, input_sources)
-        from .hooks import _legacy_bwd_hook_active
-        if _legacy_bwd_hook_active.get() and taped_outputs:
-            for _out_var in taped_outputs:
-                _out_var._legacy_op_inputs = args
+        if taped_outputs:
+            tape_together(taped_inputs, taped_outputs, self._grad)
+            if taped_inputs:
+                self._rebind_saved_inputs(taped_inputs, input_sources)
+            from .hooks import _legacy_bwd_hook_active
+            if _legacy_bwd_hook_active.get():
+                for _out_var in taped_outputs:
+                    _out_var._legacy_op_inputs = args
+        else:
+            for ti in taped_inputs:
+                ti.stop_grad()
         return result
 
     def _rebind_saved_inputs(self, taped_inputs, input_sources=None):
@@ -444,11 +472,16 @@ can also be None)::
             ret = self.grad(args[0])
         else:
             ret = self.grad(*(args[i] if i >= 0 else None for i in omask))
-        ret_t = type(ret)
-        exact_seq = ret_t is tuple or ret_t is list
-        if not exact_seq and not isinstance(ret, Sequence):
-            ret = (ret,)
+        if self.__dict__.get("_is_torch_autograd_function", False):
+            if not isinstance(ret, tuple):
+                ret = (ret,)
             exact_seq = True
+        else:
+            ret_t = type(ret)
+            exact_seq = ret_t is tuple or ret_t is list
+            if not exact_seq and not isinstance(ret, Sequence):
+                ret = (ret,)
+                exact_seq = True
         imask = self.input_mask
         if exact_seq:
             if imask == (0, 1) and len(ret) == 2:

@@ -5949,13 +5949,14 @@ def _tensor_pow(self, other):
         and not isinstance(other, bool)
         and other == 2
     )
+    can_square_shortcut = bool(_owner.jt.flags.no_grad or not self.requires_grad)
     if _preserve_autocast_arithmetic():
         self, other = _cuda_autocast_fp32_input(self), _cuda_autocast_fp32_input(other)
         with _owner.jt.flag_scope(amp_reg=0):
-            if is_square and _jittor_dtype_name(self.dtype) in ('float16', 'bfloat16', 'float32', 'float64'):
+            if can_square_shortcut and is_square and _jittor_dtype_name(self.dtype) in ('float16', 'bfloat16', 'float32', 'float64'):
                 return self * self
             return _promoting_binary(self, other, '__pow__', False)
-    if is_square and _jittor_dtype_name(self.dtype) in ('float16', 'bfloat16', 'float32', 'float64'):
+    if can_square_shortcut and is_square and _jittor_dtype_name(self.dtype) in ('float16', 'bfloat16', 'float32', 'float64'):
         return self * self
     if isinstance(other, (int, float, _owner.np.integer, _owner.np.floating)) and other == 3:
         dtype = _jittor_dtype_name(self.dtype)

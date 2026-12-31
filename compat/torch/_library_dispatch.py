@@ -677,26 +677,3 @@ def _integration_custom_op_overrides():
 def _library_state():
     from .context import get_install_context
     return get_install_context(jt).state["library_api"]
-
-
-from ._library_aten_dispatch import (  # noqa: E402,F401
-    _ATEN_CONV_NAMES,
-    _ATEN_EAGER_DISPATCH_KEYS,
-    _ATEN_EAGER_OVERLOADS,
-    _ATEN_FUNCTIONAL_OPS,
-    _ATEN_INT4_MM_OPS,
-    _ATEN_SPECIAL_METHOD_MAP,
-    _ATEN_SPECIAL_OPS,
-    _AtenOpOverloadProxy,
-    _AtenOpProxy,
-    _aten_autograd_forward,
-    _aten_eager_overloads_locked,
-    _aten_has_kernel_locked,
-    _is_aten_eager_overload,
-    _lookup_aten_registered,
-    _resolve_aten_eager_locked,
-    _resolve_aten_eager_overload_locked,
-    _resolve_aten_function,
-    _select_aten_impl,
-    _snapshot_aten_call,
-)
