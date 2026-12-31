@@ -22,7 +22,7 @@ from ...generator import Generator
 from ..._dispatch_mode import _active_threads, any_torch_dispatch_mode_on_stack
 from ...context import get_install_context
 
-from ...grad import _GradDecoratorCtx
+from ...grad import enable_grad, inference_mode, no_grad
 
 from ...nested import _NestedTensor, _NestedTensorBase, _StridedNestedTensor, _bind_nested_layouts, _rebuild_var_from_numpy, _TorchSize, _torch_prune_leaf_registry, _torch_register_leaf
 
@@ -501,67 +501,11 @@ _native_grad = jt.grad
 _native_index_select = jt.index_select
 _jt_concat = jt.concat
 _jt_stack = jt.stack
-_orig_no_grad = jt.no_grad
-_orig_enable_grad = jt.enable_grad
-
-
-_NO_GRAD_SINGLETON = _GradDecoratorCtx(_orig_no_grad, None, _no_grad_target=1)
-_ENABLE_GRAD_SINGLETON = _GradDecoratorCtx(_orig_enable_grad, None, _no_grad_target=0)
-
-
-def no_grad(func=None):
-    if func is None:
-        return _NO_GRAD_SINGLETON
-    return _GradDecoratorCtx(_orig_no_grad, func, _no_grad_target=1)
-
-
-def enable_grad(func=None):
-    if func is None:
-        return _ENABLE_GRAD_SINGLETON
-    return _GradDecoratorCtx(_orig_enable_grad, func, _no_grad_target=0)
 
 
 # Tensor writers use the grad decorators at definition time.
 from .methods import _install_tensor_methods
 
-
-class _InferenceModeScope:
-    """Context manager updating both thread-local no_grad and inference_mode."""
-
-    def __init__(self, enabled):
-        self._enabled = bool(enabled)
-        self._prev_no_grad = False
-        self._prev_inference = False
-
-    def __enter__(self):
-        from ..core import _set_no_grad_flag
-        self._prev_no_grad = bool(getattr(jt.flags, "no_grad", 0))
-        setter = getattr(jt.core, "_set_inference_mode_enabled", None)
-        self._prev_inference = bool(setter(self._enabled)) if setter is not None else False
-        try:
-            _set_no_grad_flag(self._enabled)
-        except BaseException:
-            if setter is not None:
-                setter(self._prev_inference)
-            raise
-        return None
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        from ..core import _set_no_grad_flag
-        try:
-            _set_no_grad_flag(self._prev_no_grad)
-        finally:
-            setter = getattr(jt.core, "_set_inference_mode_enabled", None)
-            if setter is not None:
-                setter(self._prev_inference)
-        return False
-
-
-def inference_mode(mode=True):
-    if callable(mode):
-        return _GradDecoratorCtx(lambda: _InferenceModeScope(True), mode)
-    enabled = bool(mode)
-    return _GradDecoratorCtx(lambda: _InferenceModeScope(enabled), None)
 
 def _grad_compat(loss, targets, *a, **k):
     # A lone Var target must return a lone grad (native jt.grad unwraps it via
@@ -2252,7 +2196,6 @@ def install(ctx):
 
     # torch.no_grad / enable_grad work as bare decorator (@torch.no_grad),
     # called decorator (@torch.no_grad()), and context manager.
-    # NB: g IS the jittor module, so capture the originals before overwriting.
     g.no_grad = no_grad
     g.enable_grad = enable_grad
     g.inference_mode = inference_mode

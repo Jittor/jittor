@@ -32,10 +32,7 @@ from .amp import (
     is_autocast_available,
     _AutocastContext,
 )
-from .grad import (
-    _clip_grad_norm_device,
-    _GradDecoratorCtx,
-)
+from .grad import _clip_grad_norm_device
 from .grad_scaler import (
     GradScaler,
     OptState,
@@ -107,7 +104,6 @@ _COMPAT_PUBLIC_SYMBOLS = (
     OptState,
     _AutocastContext,
     _clip_grad_norm_device,
-    _GradDecoratorCtx,
     _GradScaler,
     _install_lr_scheduler,
     _NestedTensor,

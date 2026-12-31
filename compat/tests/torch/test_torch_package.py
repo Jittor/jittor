@@ -81,7 +81,8 @@ def test_pickle_loads_a_module_state_dict(tmp_path):
         loaded = importer.load_pickle("model", "state_dict", map_location="cpu")
         assert set(loaded) == set(state)
         for name, value in state.items():
-            np.testing.assert_array_equal(loaded[name].numpy(), value.numpy())
+            assert loaded[name].requires_grad == value.requires_grad
+            np.testing.assert_array_equal(loaded[name].detach().numpy(), value.detach().numpy())
 
 
 def test_map_location_is_accepted_and_dtype_is_preserved():
@@ -149,12 +150,12 @@ def test_invalid_resource_names_are_refused(resource):
     exporter.close()
 
 
-def test_missing_resource_raises_key_error():
+def test_missing_resource_raises_reader_error():
     buffer = io.BytesIO()
     with package.PackageExporter(buffer) as exporter:
         exporter.save_text("pkg", "present", "text")
     with _roundtrip(buffer) as importer:
-        with pytest.raises(KeyError, match="not present"):
+        with pytest.raises(RuntimeError, match="failed locating file pkg/absent"):
             importer.load_text("pkg", "absent")
 
 

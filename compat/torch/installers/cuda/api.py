@@ -3050,7 +3050,8 @@ def _api_c_mod__get_tracing_state():
 
 
 def _api_c_mod__is_tracing():
-    return False
+    from ..compiler import _api_jit_is_tracing
+    return _api_jit_is_tracing()
 
 
 def _api_c_mod__cpu_is_amx_tile_supported():

@@ -73,7 +73,7 @@ class TestTorchCompilerFidelity(unittest.TestCase):
         self.assertIs(torch.jit.script, compiler.script)
         self.assertIs(torch.jit.trace, compiler.trace)
         self.assertIs(torch.jit.script_method, compiler.script_method)
-        self.assertIs(torch.jit.trace_module, compiler.trace)
+        self.assertIs(torch.jit.trace_module, compiler.trace_module)
 
     def test_fidelity_report_names_exactly_this_family(self):
         compiler = importlib.import_module(

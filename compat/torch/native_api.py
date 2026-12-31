@@ -688,19 +688,7 @@ def _install_cpp_fast_dispatch(context, target):
             if attr_name == "clamp" and hasattr(target, "clip"):
                 setattr(target, "clip", wrapped)
 
-    # 6. C++ grad-mode context managers (no_grad / enable_grad / inference_mode)
-    make_gm = getattr(core, "_make_fast_grad_mode", None)
-    if make_gm is not None:
-        for attr_name, mode_id in (("no_grad", 0), ("enable_grad", 1), ("inference_mode", 2)):
-            orig = getattr(target, attr_name, None)
-            if callable(orig):
-                fast_gm = make_gm(orig, mode_id)
-                setattr(target, attr_name, fast_gm)
-                if attr_name in ("no_grad", "enable_grad") and hasattr(target, "autograd"):
-                    # The autograd installer publishes both aliases again on rebind.
-                    setattr(target.autograd, attr_name, fast_gm)
-
-    # 7. Direct C++ METH_FASTCALL Module.__call__ descriptor on torch.nn.Module
+    # 6. Direct C++ METH_FASTCALL Module.__call__ descriptor on torch.nn.Module
     nn_mod = getattr(target, "nn", None)
     nn_module_cls = getattr(nn_mod, "Module", None) if nn_mod is not None else None
     make_mc = getattr(core, "_make_fast_module_call", None)
@@ -711,7 +699,7 @@ def _install_cpp_fast_dispatch(context, target):
         _nn_frontend._sync_module_call_bypass()
         nn_module_cls.__call__ = make_mc(nn_module_cls, _nn_frontend.module_call)
 
-    # 8. Hot torch.nn.functional C++ METH_FASTCALL wrappers
+    # 7. Hot torch.nn.functional C++ METH_FASTCALL wrappers
     F = getattr(nn_mod, "functional", None) if nn_mod is not None else None
     if F is not None:
         # F.linear
