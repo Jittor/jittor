@@ -2,7 +2,7 @@
 import collections.abc as _collections_abc
 import operator as _operator
 import weakref as _weakref
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict, defaultdict, deque, namedtuple
 import json
 import tempfile
 import threading
@@ -245,6 +245,16 @@ class WeakIdRef(_weakref.ref):
         return self is other
 
 
+class TensorWeakRef:
+    def __init__(self, tensor):
+        if not isinstance(tensor, jt.Var):
+            raise AssertionError(f"expected torch.Tensor, got {type(tensor)}.")
+        self.ref = _weakref.ref(tensor)
+
+    def __call__(self):
+        return self.ref()
+
+
 class WeakIdKeyDictionary(_collections_abc.MutableMapping):
     """Weak key dictionary keyed by object identity, matching ``torch.utils.weak.WeakIdKeyDictionary``."""
 
@@ -254,6 +264,14 @@ class WeakIdKeyDictionary(_collections_abc.MutableMapping):
         self._remove = self._make_remove()
         if dict is not None:
             self.update(dict)
+
+    def __repr__(self):
+        return f"<{type(self).__name__} at {id(self):#x}>"
+
+    def __eq__(self, other):
+        if not isinstance(other, _collections_abc.Mapping):
+            return NotImplemented
+        return {id(k): v for k, v in self.items()} == {id(k): v for k, v in other.items()}
 
     def _make_remove(self):
         self_ref = _weakref.ref(self)
@@ -883,6 +901,9 @@ class _UtilsNS(_types2.ModuleType):
 class LeafSpec:
     num_leaves = 1
 
+    def flatten_up_to(self, tree):
+        return [tree]
+
     def __eq__(self, other):
         return type(self) is type(other)
 
@@ -903,6 +924,38 @@ class TreeSpec:
         return (type(self) is type(other) and self.type is other.type
                 and self.context == other.context
                 and self.children_specs == other.children_specs)
+
+    def flatten_up_to(self, tree):
+        """Match this prefix, preserving whole subtrees at leaf positions."""
+        kind = _get_node_type(tree)
+        mappings = (dict, OrderedDict, defaultdict)
+        mapping = self.type in mappings and kind in mappings
+        if not mapping and kind is not self.type:
+            raise ValueError(f"Node type mismatch; expected {self.type}, but got {kind}.")
+
+        if mapping:
+            keys = self.context[1] if self.type is defaultdict else self.context
+            size = len(tree)
+        else:
+            node = _utilities_context().state["pytree_nodes"][kind]
+            children, context = node.flatten_fn(tree)
+            size = len(children)
+        arity = len(self.children_specs)
+        if size != arity:
+            raise ValueError(f"Node arity mismatch; expected {arity}, but got {size}.")
+        if mapping:
+            missing = set(keys) - tree.keys()
+            if missing:
+                extra = tree.keys() - set(keys)
+                raise ValueError(f"Node keys mismatch; missing key(s): {missing}; extra key(s): {extra}.")
+            children = [tree[key] for key in keys]
+        elif kind is not deque and context != self.context:
+            raise ValueError(f"Node context mismatch for node type {kind}; "
+                             f"expected {self.context}, but got {context}.")
+        leaves = []
+        for spec, child in zip(self.children_specs, children):
+            leaves.extend(spec.flatten_up_to(child))
+        return leaves
 
     def __hash__(self):
         if self.type is defaultdict:
@@ -927,6 +980,8 @@ class MappingKey:
     def __eq__(self, other):
         return isinstance(other, MappingKey) and self.key == other.key
     def __repr__(self):
+        return f"MappingKey(key={self.key!r})"
+    def __str__(self):
         return f"[{self.key!r}]"
     def get(self, parent):
         return parent[self.key]
@@ -940,6 +995,8 @@ class SequenceKey:
     def __eq__(self, other):
         return isinstance(other, SequenceKey) and self.idx == other.idx
     def __repr__(self):
+        return f"SequenceKey(idx={self.idx!r})"
+    def __str__(self):
         return f"[{self.idx}]"
     def get(self, parent):
         return parent[self.idx]
@@ -953,6 +1010,8 @@ class GetAttrKey:
     def __eq__(self, other):
         return isinstance(other, GetAttrKey) and self.name == other.name
     def __repr__(self):
+        return f"GetAttrKey(name={self.name!r})"
+    def __str__(self):
         return "." + str(self.name)
     def get(self, parent):
         return getattr(parent, self.name)
@@ -1008,8 +1067,35 @@ def _defaultdict_unflatten(values, context):
     return defaultdict(factory, zip(keys, values))
 
 
+def _namedtuple_flatten(x):
+    return list(x), type(x)
+
+
+def _namedtuple_flatten_with_keys(x):
+    return [(GetAttrKey(name), value) for name, value in zip(x._fields, x)], type(x)
+
+
+def _namedtuple_unflatten(values, context):
+    return context(*values)
+
+
+def _deque_flatten(x):
+    return list(x), x.maxlen
+
+
+def _deque_flatten_with_keys(x):
+    return [(SequenceKey(i), value) for i, value in enumerate(x)], x.maxlen
+
+
+def _deque_unflatten(values, context):
+    return deque(values, maxlen=context)
+
+
 def _get_node_type(x):
-    return type(x)
+    cls = type(x)
+    if isinstance(x, tuple) and hasattr(cls, "_fields") and hasattr(cls, "_make"):
+        return namedtuple
+    return cls
 
 
 def _tree_is_leaf(tree, is_leaf=None):
@@ -1026,7 +1112,7 @@ def _treespec_dumps(treespec, protocol=None):
     nodes = _utilities_context().state["pytree_nodes"]
     builtin_names = {list: "builtins.list", tuple: "builtins.tuple",
                      dict: "builtins.dict", OrderedDict: "collections.OrderedDict",
-                     defaultdict: "collections.defaultdict"}
+                     defaultdict: "collections.defaultdict", deque: "collections.deque"}
 
     def encode(spec):
         if isinstance(spec, LeafSpec):
@@ -1065,6 +1151,7 @@ def _treespec_loads(serialized):
         "builtins.dict": dict,
         "collections.OrderedDict": OrderedDict,
         "collections.defaultdict": defaultdict,
+        "collections.deque": deque,
     }
     by_name = dict(builtin_types)
     for node_cls, node_def in nodes.items():
@@ -1098,9 +1185,9 @@ def _treespec_loads(serialized):
     return decode(raw[1])
 
 
-def _broadcast_to_and_flatten(tree, treespec):
+def _broadcast_to_and_flatten(tree, treespec, is_leaf=None):
     """Prefix-broadcast ``tree`` to match ``treespec`` and return flattened leaves, or ``None``."""
-    if _tree_is_leaf(tree):
+    if _tree_is_leaf(tree, is_leaf):
         return [tree] * getattr(treespec, "num_leaves", 1)
     if isinstance(treespec, LeafSpec):
         return None
@@ -1116,27 +1203,35 @@ def _broadcast_to_and_flatten(tree, treespec):
         return None
     out = []
     for child, child_spec in zip(children, treespec.children_specs):
-        sub = _broadcast_to_and_flatten(child, child_spec)
+        sub = _broadcast_to_and_flatten(child, child_spec, is_leaf)
         if sub is None:
             return None
         out.extend(sub)
     return out
 
 
-def _tree_flatten(x):
+def _tree_flatten(tree, is_leaf=None):
+    nodes = _utilities_context().state["pytree_nodes"]
     leaves = []
-    def rec(o):
-        node_type = _get_node_type(o)
-        if node_type not in _utilities_context().state["pytree_nodes"]:
-            leaves.append(o)
+
+    def rec(value):
+        node_type = _get_node_type(value)
+        if (is_leaf is not None and is_leaf(value)) or node_type not in nodes:
+            leaves.append(value)
             return LeafSpec()
-        child_pytrees, context = _utilities_context().state["pytree_nodes"][node_type].flatten_fn(o)
-        child_specs = [rec(c) for c in child_pytrees]
-        return TreeSpec(node_type, context, child_specs)
-    return leaves, rec(x)
+        children, context = nodes[node_type].flatten_fn(value)
+        return TreeSpec(node_type, context, [rec(child) for child in children])
+
+    return leaves, rec(tree)
 
 
-def _tree_unflatten(leaves, spec):
+def _tree_unflatten(leaves, treespec):
+    spec = treespec
+    if not isinstance(spec, (TreeSpec, LeafSpec)):
+        if not isinstance(leaves, (TreeSpec, LeafSpec)):
+            raise TypeError("Expected `treespec` to be an instance of PyTreeSpec "
+                            f"but got item of type {type(spec)}.")
+        leaves, spec = spec, leaves
     values = list(leaves)
     position = 0
     nodes = _utilities_context().state["pytree_nodes"]
@@ -1158,13 +1253,13 @@ def _tree_unflatten(leaves, spec):
     return result
 
 
-def _tree_flatten_with_path(tree):
+def _tree_flatten_with_path(tree, is_leaf=None):
     nodes = _utilities_context().state["pytree_nodes"]
     leaves = []
 
     def rec(value, path):
         node_type = _get_node_type(value)
-        if node_type not in nodes:
+        if (is_leaf is not None and is_leaf(value)) or node_type not in nodes:
             leaves.append((path, value))
             return LeafSpec()
         node = nodes[node_type]
@@ -1178,24 +1273,25 @@ def _tree_flatten_with_path(tree):
     return leaves, spec
 
 
-def _tree_map(f, x, *rests):
-    # This used to be `lambda f, x: f(x)` -- no recursion at all, right
-    # next to a real recursive _tree_flatten. So the standard
-    # `tree_map_only(Tensor, lambda t: t.to(dev), batch)` returned the
-    # batch unchanged: nothing moved to the device, and nothing failed.
-    leaves, spec = _tree_flatten(x)
-    if not rests:
-        return _tree_unflatten([f(leaf) for leaf in leaves], spec)
-    rest_leaves = [_tree_flatten(r)[0] for r in rests]
-    mapped = [f(leaf, *[rl[i] for rl in rest_leaves])
-              for i, leaf in enumerate(leaves)]
-    return _tree_unflatten(mapped, spec)
+def _tree_map(f, tree, *rests, is_leaf=None):
+    leaves, spec = _tree_flatten(tree, is_leaf)
+    others = [spec.flatten_up_to(rest) for rest in rests]
+    return _tree_unflatten(map(f, leaves, *others), spec)
 
 
-def _tree_map_only(typ, f, x, *rests):
-    def _apply(leaf, *others):
-        return f(leaf, *others) if isinstance(leaf, typ) else leaf
-    return _tree_map(_apply, x, *rests)
+def _tree_map_(f, tree, *rests, is_leaf=None):
+    leaves, spec = _tree_flatten(tree, is_leaf)
+    others = [spec.flatten_up_to(rest) for rest in rests]
+    for args in zip(leaves, *others):
+        f(*args)
+    return tree
+
+
+def _tree_map_only(typ, func, tree, is_leaf=None):
+    def apply(leaf):
+        matches = typ(leaf) if callable(typ) and not isinstance(typ, type) else isinstance(leaf, typ)
+        return func(leaf) if matches else leaf
+    return _tree_map(apply, tree, is_leaf=is_leaf)
 
 
 class _DecoratorContextManager(_ctxlib_utils.ContextDecorator):
@@ -1328,65 +1424,97 @@ def _to_numpy_for_compare(value):
     return np.asarray(value)
 
 
-def _default_close_tolerances(dtype, legacy=False):
-    import numpy as np
-    dt = np.dtype(dtype)
-    if dt == np.float16:
-        return (1e-3, 1e-3) if legacy else (1e-3, 1e-5)
-    if dt in (np.float32, np.complex64):
-        return (1e-4, 1e-5) if legacy else (1.3e-6, 1e-5)
-    if dt in (np.float64, np.complex128):
-        return (1e-5, 1e-8) if legacy else (1e-7, 1e-7)
-    return (0.0, 0.0)
+_CLOSE_TOLERANCES = {
+    "float16": (1e-3, 1e-5), "bfloat16": (1.6e-2, 1e-5),
+    "float32": (1.3e-6, 1e-5), "float64": (1e-7, 1e-7),
+    "complex32": (1e-3, 1e-5), "complex64": (1.3e-6, 1e-5), "complex128": (1e-7, 1e-7),
+}
+_LEGACY_TOLERANCES = {
+    "float16": (1e-3, 1e-3), "float32": (1e-4, 1e-5), "float64": (1e-5, 1e-8),
+}
 
 
-def assert_close(actual, expected, *, rtol=None, atol=None, equal_nan=False,
-                 check_device=True, check_dtype=True, check_layout=True,
-                 check_stride=False, msg=None, **kwargs):
-    import numpy as np
+def _close_tolerances(actual, expected, rtol, atol, table=_CLOSE_TOLERANCES):
     if (rtol is None) != (atol is None):
-        raise ValueError("Both rtol and atol must be specified or both omitted")
-    if isinstance(actual, jt.Var) and isinstance(expected, jt.Var):
-        if check_dtype and actual.dtype != expected.dtype:
-            detail = f"Tensor dtype mismatch: {actual.dtype} != {expected.dtype}"
-            raise ErrorMeta(AssertionError, detail).to_error(msg)
-    a = _to_numpy_for_compare(actual)
-    b = _to_numpy_for_compare(expected)
-    if rtol is None:
-        is_bf16 = (
-            (isinstance(actual, jt.Var) and "bfloat16" in str(actual.dtype))
-            or (isinstance(expected, jt.Var) and "bfloat16" in str(expected.dtype))
-        )
-        if is_bf16:
-            rtol, atol = 1.6e-2, 1e-5
-        else:
-            rtol, atol = _default_close_tolerances(np.result_type(a.dtype, b.dtype), legacy=False)
-    try:
-        np.testing.assert_allclose(a, b, rtol=rtol, atol=atol, equal_nan=equal_nan)
-    except AssertionError as error:
-        if msg is None:
-            raise
-        raise ErrorMeta(AssertionError, str(error)).to_error(msg) from None
+        missing = "rtol" if rtol is None else "atol"
+        raise ValueError("Both 'rtol' and 'atol' must be either specified or omitted, "
+                         f"but got no {missing}.")
+    if rtol is not None:
+        return rtol, atol
+    left = table.get(_jittor_dtype_name(actual.dtype), (0., 0.))
+    right = table.get(_jittor_dtype_name(expected.dtype), (0., 0.))
+    return max(left[0], right[0]), max(left[1], right[1])
+
+
+def assert_close(actual, expected, *, allow_subclasses=True, rtol=None, atol=None, equal_nan=False,
+                 check_device=True, check_dtype=True, check_layout=True,
+                 check_stride=False, msg=None):
+    metas = not_close_error_metas(
+        actual, expected, pair_types=(NonePair, BooleanPair, NumberPair, TensorLikePair),
+        allow_subclasses=allow_subclasses, rtol=rtol, atol=atol, equal_nan=equal_nan,
+        check_device=check_device, check_dtype=check_dtype, check_layout=check_layout,
+        check_stride=check_stride,
+    )
+    if metas:
+        raise metas[0].to_error(msg)
 
 
 def assert_allclose(actual, expected, rtol=None, atol=None, equal_nan=True, msg=""):
-    import numpy as np
-    a = _to_numpy_for_compare(actual)
-    b = _to_numpy_for_compare(expected)
-    if rtol is None and atol is None:
-        is_bf16 = (
-            (isinstance(actual, jt.Var) and "bfloat16" in str(actual.dtype))
-            or (isinstance(expected, jt.Var) and "bfloat16" in str(expected.dtype))
-        )
-        if is_bf16:
-            rtol, atol = 1.6e-2, 1e-5
-        else:
-            rtol, atol = _default_close_tolerances(np.result_type(a.dtype, b.dtype), legacy=True)
-    elif rtol is None:
-        rtol = 1e-5
-    elif atol is None:
-        atol = 1e-8
-    np.testing.assert_allclose(a, b, rtol=rtol, atol=atol, equal_nan=equal_nan, err_msg=msg or "")
+    import warnings
+    warnings.warn("torch.testing.assert_allclose() is deprecated. Use torch.testing.assert_close() instead.",
+                  FutureWarning, stacklevel=2)
+    torch = _utilities_context().target_namespace
+    if not isinstance(actual, jt.Var):
+        actual = torch.tensor(actual)
+    if not isinstance(expected, jt.Var):
+        expected = torch.tensor(expected, dtype=actual.dtype)
+    rtol, atol = _close_tolerances(actual, expected, rtol, atol, _LEGACY_TOLERANCES)
+    assert_close(actual, expected, rtol=rtol, atol=atol, equal_nan=equal_nan,
+                 check_dtype=False, msg=msg or None)
+
+
+def make_tensor(*shape, dtype, device, low=None, high=None, requires_grad=False,
+                noncontiguous=False, exclude_zero=False, memory_format=None):
+    """Sample a test tensor on the requested device."""
+    import math
+    torch = _utilities_context().target_namespace
+    if len(shape) == 1 and isinstance(shape[0], _collections_abc.Sequence):
+        shape = tuple(shape[0])
+    if noncontiguous and memory_format is not None:
+        raise ValueError("The parameters `noncontiguous` and `memory_format` are mutually exclusive")
+    noncontiguous = noncontiguous and math.prod(shape) > 1
+    if noncontiguous:
+        shape = (*shape[:-1], shape[-1] * 2)
+    integral = not (dtype.is_floating_point or dtype.is_complex)
+    if requires_grad and integral:
+        raise ValueError("`requires_grad=True` is not supported for boolean and integral dtypes")
+    if dtype == torch.bool:
+        lower, upper = 0, 2
+    else:
+        info = torch.iinfo(dtype) if integral else torch.finfo(dtype)
+        lower, upper = info.min, info.max + int(integral)
+    low = max(lower, -9 if low is None else low)
+    high = min(upper, (10 if integral else 9) if high is None else high)
+    if low >= high:
+        raise ValueError(f"`low` must be less than `high`, but got {low} >= {high}")
+    if integral:
+        result = torch.randint(math.ceil(low), math.ceil(high), shape, dtype=dtype, device=device)
+    elif dtype.is_complex:
+        real_dtype = torch.float64 if dtype == torch.complex128 else torch.float32
+        real = torch.empty(shape, device=device, dtype=real_dtype).uniform_(low, high)
+        imag = torch.empty(shape, device=device, dtype=real_dtype).uniform_(low, high)
+        result = torch.complex(real, imag).to(dtype=dtype)
+    else:
+        result = torch.empty(shape, device=device, dtype=dtype).uniform_(low, high)
+    if noncontiguous:
+        result = result[..., 1::2]
+    elif memory_format is not None:
+        result = result.clone(memory_format=memory_format)
+    if exclude_zero:
+        result[result == 0] = 1 if integral else torch.finfo(dtype).tiny
+    if requires_grad:
+        result.requires_grad_(True)
+    return result
 
 
 def assert_equal(actual, expected, *, msg=None, **kwargs):
@@ -1402,7 +1530,11 @@ class ErrorMeta:
         self.id = tuple(id) if isinstance(id, (list, tuple)) else (id,)
 
     def to_error(self, msg=None):
-        text = self.msg if msg is None else (msg(self.msg) if callable(msg) else str(msg))
+        detail = self.msg
+        if self.id:
+            path = "".join(f"[{key!r}]" for key in self.id)
+            detail += f"\n\nThe failure occurred for item {path}"
+        text = detail if msg is None else (msg(detail) if callable(msg) else str(msg))
         return self.type(text)
 
 
@@ -1448,14 +1580,12 @@ class NumberPair(Pair):
         self.check_dtype = check_dtype
 
     def compare(self):
-        assert_close(
-            self.actual,
-            self.expected,
-            rtol=self.rtol,
-            atol=self.atol,
-            equal_nan=self.equal_nan,
-            check_dtype=self.check_dtype,
-        )
+        import numpy as np
+        a, b = np.asarray(self.actual), np.asarray(self.expected)
+        rtol, atol = _close_tolerances(a, b, self.rtol, self.atol)
+        if self.check_dtype and type(self.actual) is not type(self.expected):
+            self._fail(AssertionError, f"The (d)types do not match: {type(self.actual)} != {type(self.expected)}.")
+        np.testing.assert_allclose(a, b, rtol=rtol, atol=atol, equal_nan=self.equal_nan)
 
 
 class TensorLikePair(Pair):
@@ -1485,51 +1615,79 @@ class TensorLikePair(Pair):
         self.check_stride = check_stride
 
     def compare(self):
-        if self.check_device and isinstance(self.actual, jt.Var) and isinstance(self.expected, jt.Var):
-            if getattr(self.actual, "device", None) != getattr(self.expected, "device", None):
-                self._fail(
-                    AssertionError,
-                    f"Tensor device mismatch: {self.actual.device} != {self.expected.device}",
-                )
-        assert_close(
-            self.actual,
-            self.expected,
-            rtol=self.rtol,
-            atol=self.atol,
-            equal_nan=self.equal_nan,
-            check_device=self.check_device,
-            check_dtype=self.check_dtype,
-            check_layout=self.check_layout,
-            check_stride=self.check_stride,
-        )
+        import numpy as np
+        a, b = self.actual, self.expected
+        rtol, atol = _close_tolerances(a, b, self.rtol, self.atol)
+
+        def check(name, left, right):
+            if left != right:
+                self._fail(AssertionError, f"The values for attribute '{name}' do not match: {left} != {right}.")
+
+        check("shape", tuple(a.shape), tuple(b.shape))
+        if self.check_device and not isinstance(a, np.ndarray):
+            check("device", a.device, b.device)
+        if self.check_dtype:
+            check("dtype", a.dtype, b.dtype)
+        if not isinstance(a, np.ndarray):
+            if self.check_layout:
+                check("layout", a.layout, b.layout)
+            if self.check_stride and a.layout == b.layout == _utilities_context().target_namespace.strided:
+                check("stride()", a.stride(), b.stride())
+            if a.device.type == "meta" or b.device.type == "meta":
+                return
+            if a.layout != _utilities_context().target_namespace.strided or a.layout != b.layout:
+                from .numerical.sparse import _as_dense
+                a, b = _as_dense(a), _as_dense(b)
+        elif self.check_stride:
+            check("stride()", tuple(x // a.itemsize for x in a.strides),
+                  tuple(x // b.itemsize for x in b.strides))
+        np.testing.assert_allclose(_to_numpy_for_compare(a), _to_numpy_for_compare(b),
+                                   rtol=rtol, atol=atol, equal_nan=self.equal_nan)
 
 
 TensorOrArrayPair = TensorLikePair
 
 
 def _make_comparison_pair(actual, expected, pair_types, **kwargs):
-    import numpy as _np
-    if actual is None and expected is None:
+    import numpy as np
+    if actual is None or expected is None:
         return NonePair(actual, expected, **kwargs)
+    if isinstance(actual, np.generic):
+        actual = actual.item()
+    if isinstance(expected, np.generic):
+        expected = expected.item()
     if isinstance(actual, bool) and isinstance(expected, bool):
         return BooleanPair(actual, expected, **kwargs)
     if isinstance(actual, (int, float, complex)) and isinstance(expected, (int, float, complex)):
         return NumberPair(actual, expected, **kwargs)
-    if isinstance(actual, (jt.Var, _np.ndarray)) or isinstance(expected, (jt.Var, _np.ndarray)):
+    # Sparse layouts are represented by wrappers rather than Var subclasses.
+    from .numerical.sparse import _SparseCOO, _SparseCSR
+
+    def public_type(value):
+        if isinstance(value, (_SparseCOO, _SparseCSR)):
+            return _utilities_context().target_namespace.Tensor
+        return type(value)
+
+    left, right = public_type(actual), public_type(expected)
+    related = issubclass(left, right) or issubclass(right, left)
+    if (issubclass(left, (jt.Var, np.ndarray)) and issubclass(right, (jt.Var, np.ndarray))
+            and related and (kwargs.get("allow_subclasses", True) or left is right)):
         for cls in pair_types:
             if issubclass(cls, TensorLikePair):
                 return cls(actual, expected, **kwargs)
-        return TensorLikePair(actual, expected, **kwargs)
-    return ObjectPair(actual, expected, **kwargs)
+    if ObjectPair in pair_types:
+        return ObjectPair(actual, expected, **kwargs)
+    raise TypeError("No comparison pair was able to handle inputs of type "
+                    f"{type(actual)} and {type(expected)}.")
 
 
 def not_close_error_metas(
     actual,
     expected,
     *,
-    pair_types=(TensorLikePair,),
-    sequence_types=(tuple, list),
-    mapping_types=(dict,),
+    pair_types=(TensorLikePair, ObjectPair),
+    sequence_types=(_collections_abc.Sequence,),
+    mapping_types=(_collections_abc.Mapping,),
     rtol=None,
     atol=None,
     equal_nan=False,
@@ -1543,17 +1701,21 @@ def not_close_error_metas(
     metas = []
 
     def _walk(a, e, path):
-        if isinstance(a, sequence_types) and isinstance(e, sequence_types):
+        if (isinstance(a, sequence_types) and not isinstance(a, str)
+                and isinstance(e, sequence_types) and not isinstance(e, str)):
             if len(a) != len(e):
-                metas.append(ErrorMeta(AssertionError, f"Sequence length mismatch: {len(a)} != {len(e)}", id=path))
-                return
+                raise ErrorMeta(AssertionError, f"The length of the sequences mismatch: {len(a)} != {len(e)}",
+                                id=path).to_error()
             for idx, (ai, ei) in enumerate(zip(a, e)):
                 _walk(ai, ei, path + (idx,))
             return
         if isinstance(a, mapping_types) and isinstance(e, mapping_types):
-            if set(a.keys()) != set(e.keys()):
-                metas.append(ErrorMeta(AssertionError, f"Mapping keys mismatch: {set(a.keys())} != {set(e.keys())}", id=path))
-                return
+            missing, extra = set(e) - set(a), set(a) - set(e)
+            if missing or extra:
+                detail = ("The keys of the mappings do not match:\n"
+                          f"Missing keys in the actual mapping: {sorted(missing, key=repr)}\n"
+                          f"Additional keys in the actual mapping: {sorted(extra, key=repr)}")
+                raise ErrorMeta(AssertionError, detail, id=path).to_error()
             for key in a:
                 _walk(a[key], e[key], path + (key,))
             return
@@ -1561,7 +1723,6 @@ def not_close_error_metas(
             a,
             e,
             pair_types,
-            id=path,
             rtol=rtol,
             atol=atol,
             equal_nan=equal_nan,
@@ -1632,16 +1793,16 @@ def _api_g_compiled_with_cxx11_abi():
     return bool(_cpp_extension.CXX11_ABI)
 
 
-def _api_pytree_tree_all(pred, x):
-    return all((pred(leaf) for leaf in _tree_flatten(x)[0]))
+def _api_pytree_tree_all(pred, x, is_leaf=None):
+    return all(pred(leaf) for leaf in _tree_flatten(x, is_leaf)[0])
 
 
-def _api_pytree_tree_any(pred, x):
-    return any((pred(leaf) for leaf in _tree_flatten(x)[0]))
+def _api_pytree_tree_any(pred, x, is_leaf=None):
+    return any(pred(leaf) for leaf in _tree_flatten(x, is_leaf)[0])
 
 
-def _api_pytree_tree_leaves(x):
-    return _tree_flatten(x)[0]
+def _api_pytree_tree_leaves(x, is_leaf=None):
+    return _tree_flatten(x, is_leaf)[0]
 
 
 def _api_pytree_register_pytree_node(
@@ -1940,6 +2101,8 @@ def install(ctx):
         _weak_mod = _types2.ModuleType("torch.utils.weak")
         _weak_mod.WeakIdRef = WeakIdRef
         _weak_mod.WeakIdKeyDictionary = WeakIdKeyDictionary
+        _weak_mod.WeakTensorKeyDictionary = WeakIdKeyDictionary
+        _weak_mod.TensorWeakRef = TensorWeakRef
         _modules["torch.utils.weak"] = _weak_mod
     g.utils.weak = _modules["torch.utils.weak"]
     if "torch.utils._thunk" not in _modules:
@@ -1957,6 +2120,8 @@ def install(ctx):
         SUPPORTED_NODES = {
             list: _NodeDef(_list_flatten, _list_unflatten, _list_flatten_with_keys),
             tuple: _NodeDef(_tuple_flatten, _tuple_unflatten, _list_flatten_with_keys),
+            namedtuple: _NodeDef(_namedtuple_flatten, _namedtuple_unflatten, _namedtuple_flatten_with_keys),
+            deque: _NodeDef(_deque_flatten, _deque_unflatten, _deque_flatten_with_keys),
             dict: _NodeDef(_dict_flatten, _dict_unflatten, _dict_flatten_with_keys),
             OrderedDict: _NodeDef(_dict_flatten, _ordereddict_unflatten, _dict_flatten_with_keys),
             defaultdict: _NodeDef(_defaultdict_flatten, _defaultdict_unflatten, _defaultdict_flatten_with_keys),
@@ -1992,7 +2157,7 @@ def install(ctx):
 
         _pytree.tree_map = _tree_map
         _pytree.tree_map_only = _tree_map_only
-        _pytree.tree_map_ = _tree_map
+        _pytree.tree_map_ = _tree_map_
         _pytree.tree_all = _api_pytree_tree_all
         _pytree.tree_any = _api_pytree_tree_any
         _pytree.tree_leaves = _api_pytree_tree_leaves
@@ -2147,6 +2312,7 @@ def install_parity(ctx):
     testing = module("torch.testing")
     testing.__path__ = []
     testing.__package__ = "torch.testing"
+    testing.make_tensor = make_tensor
     if not hasattr(testing, "assert_close"):
         testing.assert_close = assert_close
     if not hasattr(testing, "assert_allclose"):

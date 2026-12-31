@@ -136,7 +136,12 @@ def python_state(fn):
                 for name, item in vars(cls).items():
                     if not name.startswith("__") or name == "__call__":
                         state.append(name)
-                        visit(item, depth + 1)
+                        # Slotted pytree output classes expose immutable descriptors.
+                        # Guard the binding without treating it as instance state.
+                        if isinstance(item, types.MemberDescriptorType) and item.__objclass__ is cls:
+                            state.append((type(item), id(item)))
+                        else:
+                            visit(item, depth + 1)
         elif not kind.__module__.startswith(("torch.", "jittor.")):
             raise _OpaqueState
 

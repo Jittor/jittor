@@ -85,7 +85,7 @@ def test_captured_module_aliases_nested_outputs_kwargs_and_hooks(native_device, 
     original = checked.weight
     hooks = []
     handle = original.register_hook(lambda grad: hooks.append(snapshot(grad)))
-    actual = checkpoint(checked.__call__, y, scale=0.7)
+    actual = torch.utils.checkpoint.checkpoint(checked.__call__, y, use_reentrant=False, scale=0.7)
     assert checked.calls == 1
     np.testing.assert_allclose(snapshot(actual["values"][0]), snapshot(expected["values"][0]), rtol=1e-6, atol=1e-7)
     assert actual["tag"] == 7 and actual["values"][1][1] is None
@@ -105,7 +105,8 @@ def test_closure_tensor_captures_and_nested_keyword_inputs(native_device):
     x = torch.tensor([4., 5.], device=native_device, requires_grad=True)
     def fn(*, inputs):
         return inputs["x"] * weight + inputs["again"] * weight
-    output = checkpoint(functools.partial(fn), inputs={"x": x, "again": x})
+    output = torch.utils.checkpoint.checkpoint(
+        functools.partial(fn), use_reentrant=False, inputs={"x": x, "again": x})
     output.sum().backward()
     np.testing.assert_allclose(snapshot(x.grad), [4., 6.], rtol=0, atol=0)
     np.testing.assert_allclose(snapshot(weight.grad), [8., 10.], rtol=0, atol=0)
