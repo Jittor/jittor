@@ -190,9 +190,10 @@ class TestResultTypeAPI(Base):
         both_devices(body)
 
     def test_result_type_tensor_and_dtype(self):
-        # torch.result_type also accepts a dtype as either argument.
-        self.assertEqual(dtn(torch.result_type(mk("int32"), torch.float32)), "float32")
-        self.assertEqual(dtn(torch.result_type(torch.int64, mk("int32"))), "int64")
+        with self.assertRaises(TypeError):
+            torch.result_type(mk("int32"), torch.float32)
+        with self.assertRaises(TypeError):
+            torch.result_type(torch.int64, mk("int32"))
 
     def test_result_type_with_python_scalar(self):
         # torch "wrapped number" rule: a scalar only bumps the result if it is a
@@ -235,7 +236,7 @@ class TestResultTypeAPI(Base):
                                  f"{op} {dev}")
             self.assertEqual(dts(zero_f32 * half), "float16", dev)
             self.assertEqual(dts(zero_f32 / half), "float16", dev)
-            self.ae((half * zero_f32).float().numpy(),
+            self.ae((half * zero_f32).float().cpu().numpy(),
                     np.array([2.0, 4.0], "float32"), dev)
         both_devices(body)
 
@@ -302,11 +303,11 @@ class TestBinaryOpPromotion(Base):
                                   dtype=_NPDT[dtype])
                 for divisor in (3, -3):
                     result = torch.tensor(values, device=dev) % divisor
-                    self.ae(result.numpy(), np.mod(values, divisor),
+                    self.ae(result.cpu().numpy(), np.mod(values, divisor),
                             f"{dtype} % {divisor} {dev}")
                     self.assertEqual(dts(result), dtype)
             large = np.array([2**40 + 7, -(2**40 + 7)], dtype="int64")
-            self.ae((torch.tensor(large, device=dev) % 151936).numpy(),
+            self.ae((torch.tensor(large, device=dev) % 151936).cpu().numpy(),
                     np.mod(large, 151936), f"large int64 modulo {dev}")
         both_devices(body)
 
@@ -332,7 +333,7 @@ class TestBinaryOpPromotion(Base):
                              "float32", dev)
             # value sanity: 12/2 == 6.0 in float32
             r = mk("int64", (4, 8, 12)) / mk("int32", (2, 2, 2))
-            self.ae(r.numpy(), np.array([2.0, 4.0, 6.0], "float32"), dev)
+            self.ae(r.cpu().numpy(), np.array([2.0, 4.0, 6.0], "float32"), dev)
             # reflected: scalar / int-tensor -> float32
             self.assertEqual(dts(8.0 / mk("int32", (2, 4, 8))), "float32", dev)
         both_devices(body)
@@ -353,7 +354,7 @@ class TestBinaryOpPromotion(Base):
                 in_place = t.clone()
                 in_place /= 2.0
                 self.assertEqual(dts(in_place), name, f"{name} /= 2.0 {dev}")
-                self.ae((t / 2.0).float().numpy(),
+                self.ae((t / 2.0).float().cpu().numpy(),
                         np.array([0.5, 1.0, 2.0], "float32"), f"{name} {dev}")
             # The integral case still lands on the default float.
             self.assertEqual(dts(mk("int64", (2, 4)) / 2.0), "float32", dev)
@@ -378,7 +379,7 @@ class TestBinaryOpPromotion(Base):
                     slow = method_api._true_division(t, scale, "__truediv__")
                     self.assertEqual(dts(fast), name, f"{name} {dev}")
                     np.testing.assert_array_equal(
-                        fast.double().numpy(), slow.double().numpy(),
+                        fast.double().cpu().numpy(), slow.double().cpu().numpy(),
                         err_msg=f"{name} / {scale} {dev}")
         both_devices(body)
 
@@ -410,7 +411,7 @@ class TestBinaryOpPromotion(Base):
         # widened arithmetic (numpy is the independent reference).
         def body(dev):
             a = mk("int32", (10, 20, 30)); b = mk("int64", (1, 2, 3))
-            self.ae((a + b).numpy(),
+            self.ae((a + b).cpu().numpy(),
                     np.array([10, 20, 30], "int32").astype("int64")
                     + np.array([1, 2, 3], "int64"), dev)
             # float promotion keeps the float arithmetic (ACL does not execute float64 on NPU)
@@ -418,14 +419,14 @@ class TestBinaryOpPromotion(Base):
                 f = mk("float32", (1, 2, 3)); d = mk("float64", (1, 1, 1))
                 r = f + d
                 self.assertEqual(dts(r), "float64", dev)
-                self.ae(r.numpy(), np.array([2.0, 3.0, 4.0], "float64"), dev)
+                self.ae(r.cpu().numpy(), np.array([2.0, 3.0, 4.0], "float64"), dev)
             # int64 * int32 needs int64 range (old jittor overflowed to int32)
             big = (jt.arange(3, dtype="int64") + 1000000)        # [1e6, 1e6+1, 1e6+2]
             m = mk("int32", (1000000, 1000000, 1000000))
             prod = big * m
             self.assertEqual(dts(prod), "int64", dev)
             ref = (np.arange(3, dtype=np.int64) + 1000000) * np.array([1000000] * 3, np.int32)
-            self.ae(prod.numpy(), ref, dev)
+            self.ae(prod.cpu().numpy(), ref, dev)
         both_devices(body)
 
     def test_reflected_ops_value_and_dtype(self):
@@ -433,14 +434,14 @@ class TestBinaryOpPromotion(Base):
         # the right dtype.
         def body(dev):
             xi = mk("int32", (10, 20, 30))
-            self.ae((100 - xi).numpy(), np.array([90, 80, 70], "int32"), dev)
+            self.ae((100 - xi).cpu().numpy(), np.array([90, 80, 70], "int32"), dev)
             self.assertEqual(dts(100 - xi), "int32", dev)
             a = mk("int32", (10, 20, 30)); b = mk("int64", (1, 2, 3))
             self.assertEqual(dts(b - a), "int64", dev)
-            self.ae((b - a).numpy(), np.array([-9, -18, -27], "int64"), dev)
+            self.ae((b - a).cpu().numpy(), np.array([-9, -18, -27], "int64"), dev)
             xf = mk("float32", (2, 3, 4))
             self.assertEqual(dts(2 ** xf), "float32", dev)
-            self.ae((2 ** xf).numpy(), np.array([4.0, 8.0, 16.0], "float32"), dev)
+            self.ae((2 ** xf).cpu().numpy(), np.array([4.0, 8.0, 16.0], "float32"), dev)
         both_devices(body)
 
     def test_scalar_promotion_matches_torch(self):
@@ -494,14 +495,14 @@ class TestCastMethods(Base):
             x = mk("float32", (1.9, 2.1, -3.7))
             r = x.long()
             self.assertEqual(dts(r), "int64", dev)
-            self.ae(r.numpy(), np.array([1.9, 2.1, -3.7], "float32").astype("int64"), dev)
+            self.ae(r.cpu().numpy(), np.array([1.9, 2.1, -3.7], "float32").astype("int64"), dev)
         both_devices(body)
 
     def test_bool_method(self):
         def body(dev):
             b = mk("float32", (0.0, 1.0, 2.0)).bool()
             self.assertEqual(dts(b), "bool", dev)
-            self.ae(b.numpy(), np.array([False, True, True]), dev)
+            self.ae(b.cpu().numpy(), np.array([False, True, True]), dev)
         both_devices(body)
 
     def test_dtype_constants(self):
@@ -526,7 +527,7 @@ class TestToAndType(Base):
             self.assertEqual(dts(x.to("float64")), "float64", dev)
             self.assertEqual(dts(x.to("torch.int64")), "int64", dev)
             # value: float->int truncates toward zero
-            self.ae(x.to(torch.int32).numpy(),
+            self.ae(x.to(torch.int32).cpu().numpy(),
                     np.array([1.5, 2.5, 3.5], "float32").astype("int32"), dev)
         both_devices(body)
 

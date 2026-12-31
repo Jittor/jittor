@@ -3,7 +3,7 @@
 This module contains source moved from the former monolithic installer without
 changing the compatibility semantics.
 """
-from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name, var_dtype_name
 
 from functools import lru_cache
 from importlib import import_module as _import_module
@@ -30,8 +30,9 @@ from ..amp import (
     set_autocast_dtype_state as _set_autocast_dtype,
     set_autocast_enabled_state as _set_autocast_enabled,
 )
+from ..dtype_metadata import _torch_scalar_type_name
 from ..types import (
-    _dtype_to_str,
+    _argument_type_name, _dtype_arg, _dtype_to_str,
     _make_dtypes, device, dtype, make_torch_types_module,
     SymBool, SymFloat, SymInt,
 )
@@ -1513,12 +1514,19 @@ def _numpy_finfo_fields(dtype_name):
             float(info.tiny), float(info.resolution), info.bits)
 
 
+_FINFO_DEFAULT = object()
+_COMPLEX_COMPONENT = {"complex32": "float16", "complex64": "float32", "complex128": "float64"}
+
+
 class finfo:
-    def __init__(self, dt):
+    def __init__(self, dt=_FINFO_DEFAULT):
         # A range query computes nothing: resolve the name without demanding
         # compute support, or the float8/float4 entries in _FINFO_SPECIAL are
         # unreachable and `torch.finfo(torch.float8_e4m3fn)` raises.
-        ds = _dtype_to_str(dt, require_compute=False) or "float32"
+        if dt is _FINFO_DEFAULT:
+            dt = get_default_dtype()
+        ds = _dtype_arg(dt, "finfo", "type", 1, require_compute=False)
+        ds = _COMPLEX_COMPONENT.get(ds, ds)
         if ds in _FINFO_SPECIAL:
             mn, mx, eps, tiny, bits = _FINFO_SPECIAL[ds]
             self.min, self.max, self.eps, self.tiny, self.smallest_normal = (
@@ -1531,6 +1539,10 @@ class finfo:
             self.bits, self.dtype = (bits, ds)
             self.resolution = eps
             return
+        if ds not in ("float16", "float32", "float64"):
+            raise TypeError(
+                "torch.finfo() requires a floating point input type. Use torch.iinfo to handle 'torch.finfo'"
+            )
         self.min, self.max, self.eps, self.tiny, self.resolution, self.bits = _numpy_finfo_fields(ds)
         self.smallest_normal = self.tiny
         self.dtype = ds
@@ -1539,11 +1551,28 @@ class finfo:
 class iinfo:
     def __init__(self, dt):
         # Same as finfo: an integer range query computes nothing.
-        ds = _dtype_to_str(dt, require_compute=False) or "int64"
+        ds = _dtype_arg(dt, "iinfo", "type", 1, require_compute=False)
+        if ds == "bool":
+            raise TypeError("torch.bool is not supported by torch.iinfo")
+        if ds not in dtype._supported or not ds.startswith(("int", "uint")):
+            raise TypeError(
+                "torch.iinfo() requires an integer input type. Use torch.finfo to handle 'torch.iinfo'"
+            )
         info = _np.iinfo(_np.dtype(ds))
         self.min = int(info.min)
         self.max = int(info.max)
         self.bits = info.bits
+
+
+_WIDE_UNSIGNED_DTYPES = frozenset(("uint16", "uint32", "uint64"))
+
+
+def _has_wide_unsigned_operand(left, right):
+    # Some method forms dispatch straight to native operators, bypassing
+    # the Torch binary operators and their ResultTypeState rules.
+    return (isinstance(right, jt.Var) and isinstance(left, jt.Var)
+            and (var_dtype_name(left) in _WIDE_UNSIGNED_DTYPES
+                 or var_dtype_name(right) in _WIDE_UNSIGNED_DTYPES))
 
 
 def _promote_pair(a, b):
@@ -1552,6 +1581,16 @@ def _promote_pair(a, b):
     ia, ib = (_PROMO_IDX.get(a), _PROMO_IDX.get(b))
     if ia is not None and ib is not None:
         return _PROMO_ROWS[a][ib]
+    # Wide unsigned types are outside the ordinary integer lattice. Only
+    # their own dtype (above) and real floating types admit pair promotion.
+    if a in _WIDE_UNSIGNED_DTYPES or b in _WIDE_UNSIGNED_DTYPES:
+        other = b if a in _WIDE_UNSIGNED_DTYPES else a
+        if other in ("float16", "bfloat16", "float32", "float64"):
+            return other
+        raise RuntimeError(
+            "Promotion for uint16, uint32, uint64 types is not supported, "
+            f"attempted to promote {_torch_scalar_type_name(a)} and {_torch_scalar_type_name(b)}"
+        )
     if a.startswith("complex") or b.startswith("complex"):
         wide = "complex128" if "128" in a or "128" in b or "float64" in (a, b) else "complex64"
         return wide
@@ -1561,10 +1600,11 @@ def _promote_pair(a, b):
 def promote_types(t1, t2):
     ctx = _misc_context()
     _DTYPE_OBJS = ctx.state["dtypes"]
-    return _DTYPE_OBJS.get(
-        _promote_pair(_dtype_to_str(t1), _dtype_to_str(t2)),
-        _promote_pair(_dtype_to_str(t1), _dtype_to_str(t2)),
+    result = _promote_pair(
+        _dtype_arg(t1, "promote_types", "type1", 1),
+        _dtype_arg(t2, "promote_types", "type2", 2),
     )
+    return _DTYPE_OBJS.get(result, result)
 
 
 def _category(name):
@@ -1577,12 +1617,16 @@ def _category(name):
     return 2
 
 
-def _join_weaker_dtype(strong, weak):
-    """A wrapped complex scalar changes category without widening a real tensor."""
+def _combine_tiers(strong, weak):
     if _category(weak) <= _category(strong):
         return strong
+    # A wrapped complex scalar changes category without widening a real tensor.
     if weak.startswith("complex") and strong in ("float32", "float64"):
         return "complex128" if strong == "float64" else "complex64"
+    # A weaker complex scalar determines the result directly for integers.
+    # Same-tier complex/unsigned pairs still go through _promote_pair.
+    if weak.startswith("complex") and strong in _WIDE_UNSIGNED_DTYPES:
+        return weak
     return _promote_pair(strong, weak)
 
 
@@ -1590,7 +1634,7 @@ def _result_type_many(*operands):
     """Torch c10 ResultTypeState across 1+ tensors/scalars; returns dtype name string."""
     tiers = [None, None, None]
     for op in operands:
-        name, tier = _result_type_info(op)
+        name, tier = _result_type_info(op, operands)
         tiers[tier] = name if tiers[tier] is None else _promote_pair(tiers[tier], name)
     res = None
     for name in tiers:
@@ -1599,7 +1643,7 @@ def _result_type_many(*operands):
         if res is None:
             res = name
         else:
-            res = _join_weaker_dtype(res, name)
+            res = _combine_tiers(res, name)
     return res or "float32"
 
 
@@ -1626,11 +1670,12 @@ def result_type(a, b):
     """
     ctx = _misc_context()
     _DTYPE_OBJS = ctx.state["dtypes"]
-    (na, la), (nb, lb) = (_result_type_info(a), _result_type_info(b))
+    operands = (a, b)
+    (na, la), (nb, lb) = _result_type_info(a, operands), _result_type_info(b, operands)
     if la > lb:
-        res = _join_weaker_dtype(nb, na)
+        res = _combine_tiers(nb, na)
     elif lb > la:
-        res = _join_weaker_dtype(na, nb)
+        res = _combine_tiers(na, nb)
     else:
         res = _promote_pair(na, nb)
     return _DTYPE_OBJS.get(res, res)
@@ -1645,7 +1690,13 @@ def can_cast(from_dtype, to_dtype):
     and was False here, and so was every other narrowing pair. Verified
     against torch 2.13 over the whole 10x10 table.
     """
-    f, t = (_dtype_to_str(from_dtype), _dtype_to_str(to_dtype))
+    return _can_cast_names(
+        _dtype_arg(from_dtype, "can_cast", "from_", 1),
+        _dtype_arg(to_dtype, "can_cast", "to", 2),
+    )
+
+
+def _can_cast_names(f, t):
     source, target = _category(f), _category(t)
     if source == 3 and target != 3:
         return False
@@ -2795,32 +2846,32 @@ def set_printoptions(
 
 
 
-def _result_type_info(x):
-    ctx = _misc_context()
-    g = ctx.jittor_module
-    Var = ctx.state["Var"]
-    _DTYPE_OBJS = ctx.state["dtypes"]
-    # (dtype name, tier): 0 a tensor with dimensions (or a bare dtype),
+def _result_type_info(x, operands):
+    # (dtype name, tier): 0 a tensor with dimensions,
     # 1 a 0-dim tensor, 2 a Python scalar. See `result_type`.
     # Any Var, not only the frontend's Tensor type: the binary operators pass
     # native Vars through here too, and one that fell to the fallback below
     # lost its dtype.
-    if isinstance(x, (Var, jt.Var)):
+    if isinstance(x, jt.Var):
         return (_dtype_to_str(x.dtype), 1 if len(x.shape) == 0 else 0)
-    if isinstance(x, dtype) or (
-        isinstance(x, str) and _dtype_to_str(x) in _jittor_dtype_name(_DTYPE_OBJS)
-    ):
-        return (_dtype_to_str(x), 0)
+    if isinstance(x, _np.generic) and x.dtype.kind in "biufc":
+        x = x.item()
     if isinstance(x, bool):
         return ("bool", 2)
     if isinstance(x, int):
         return ("int64", 2)
     if isinstance(x, float):
-        return (_dtype_to_str(g.get_default_dtype()) or "float32", 2)
+        return (_dtype_to_str(get_default_dtype()) or "float32", 2)
     if isinstance(x, complex):
-        default = _dtype_to_str(g.get_default_dtype())
+        default = _dtype_to_str(get_default_dtype())
         return ("complex128" if default == "float64" else "complex64", 2)
-    return (_dtype_to_str(x) or "float32", 0)
+    names = ", ".join(_argument_type_name(op) for op in operands)
+    raise TypeError(
+        f"result_type() received an invalid combination of arguments - got ({names}), "
+        "but expected one of:\n"
+        " * (Tensor tensor, Tensor other)\n * (Number scalar, Tensor tensor)\n"
+        " * (Tensor tensor, Number other)\n * (Number scalar1, Number scalar2)"
+    )
 
 
 def initial_seed():

@@ -223,7 +223,7 @@ def batched_nms(boxes, scores, idxs, iou_threshold):
         raise ValueError("batched_nms expects integer categories with shape [N]")
     with tensor_frontend(type(boxes), like=boxes), jt.no_grad():
         if not boxes.shape[0]:
-            return boxes.new_empty((0,), dtype="int64")
+            return boxes.new_empty((0,), dtype=compatibility_owner(jt).int64)
         if idxs is None:
             idxs = jt.zeros_like(scores, dtype="int32")
         threshold = float(iou_threshold)

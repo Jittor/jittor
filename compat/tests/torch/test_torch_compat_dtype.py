@@ -449,17 +449,17 @@ class TestInfo(Base):
         ref64 = np.finfo("float64")
         self.assertAlmostEqual(fi64.tiny, float(ref64.tiny))
 
-    def test_finfo_from_str_and_tensor_dtype(self):
-        # finfo must accept both the dtype object and a Var's .dtype.
+    def test_finfo_accepts_tensor_dtype_but_rejects_string(self):
         x = torch.ones(2, dtype=torch.float32)
         self.assertAlmostEqual(torch.finfo(x.dtype).eps, float(np.finfo("float32").eps))
-        self.assertAlmostEqual(torch.finfo("float32").eps, float(np.finfo("float32").eps))
+        with self.assertRaises(TypeError):
+            torch.finfo("float32")
 
     def test_finfo_range_metadata_is_reused_with_independent_instances(self):
         from unittest import mock
 
         expected = torch.finfo(torch.float32)
-        first = torch.finfo("float32")
+        first = torch.finfo(torch.float32)
         first.min = 0.0
         with mock.patch.object(np, "finfo", side_effect=AssertionError("repeated range query")):
             another = torch.finfo(torch.float32)

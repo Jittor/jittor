@@ -1,9 +1,11 @@
 """Functional activation implementations exposed through :mod:`jittor.nn`."""
-from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+
+import math
 
 import numpy as np
 
 import jittor as jt
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._runtime import dispatch as _jt_dispatch
 from jittor._runtime.dispatch import _is_registered, backend_op, dispatch_context, try_dispatch
 from jittor.nn.functional._layout import channels_last_source
@@ -740,11 +742,17 @@ def rrelu(x, lower=1./8, upper=1./3, training=False):
     :param upper: upper bound of the uniform slope. Default: 1/3
     :param training: whether to sample the slope (train) or use its mean (eval).
     '''
+    if not math.isfinite(lower):
+        raise RuntimeError(f"rrelu: lower bound must be finite, got {lower}")
+    if not math.isfinite(upper):
+        raise RuntimeError(f"rrelu: upper bound must be finite, got {upper}")
+    if lower > upper:
+        raise RuntimeError("Lower bound should be less than or equal to the upper bound")
     if training:
         a = jt.random(x.shape, x.dtype) * (upper - lower) + lower
     else:
         a = (lower + upper) / 2
-    return jt.ternary(x >= 0, x, a * x)
+    return jt.ternary(x > 0, x, a * x)
 
 
 def get_init_var_rand(shape, dtype):

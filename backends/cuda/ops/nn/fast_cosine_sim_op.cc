@@ -147,8 +147,11 @@ VarPtr FastCosineSimOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     VarPtr post_b = make_broadcast(post.ptr, x1->shape, NanoVector());
     VarPtr a_scaled = make_binary(a, a_pre_b.ptr, ns_divide);
     VarPtr b_scaled = make_binary(b, pre_b.ptr, ns_divide);
+    // An overflowing norm makes the corresponding normalized finite row
+    // zero. Drop its dot before projection to avoid inf / inf in either grad.
+    VarPtr dot = make_ternary(make_unary(denom.ptr, ns_isfinite).ptr, w12.ptr, z.ptr);
     VarPtr proj_raw = make_binary(
-        w12.ptr, make_binary(wa_c.ptr, proj_pre.ptr, ns_multiply).ptr, ns_divide);
+        dot.ptr, make_binary(wa_c.ptr, proj_pre.ptr, ns_multiply).ptr, ns_divide);
     VarPtr proj = make_ternary(
         make_binary(wa.ptr, eps2.ptr, ns_greater).ptr, proj_raw.ptr, z.ptr);
     VarPtr proj_b = make_broadcast(proj.ptr, x1->shape, NanoVector());

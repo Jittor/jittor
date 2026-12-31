@@ -3,6 +3,7 @@ import functools as _functools
 import math as _math
 
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from ...dtype_metadata import _torch_scalar_type_name
 
 
 _CHECK_SPARSE_TENSOR_INVARIANTS = False
@@ -268,31 +269,11 @@ def _coo_pairs_to_dense(indices, values, size):
         return flat.reshape(sparse_shape + tail_shape)
 
 
-_TORCH_SCALAR_TYPE_NAMES = {
-    "bool": "Bool",
-    "uint8": "Byte",
-    "int8": "Char",
-    "int16": "Short",
-    "int32": "Int",
-    "int64": "Long",
-    "float16": "Half",
-    "bfloat16": "BFloat16",
-    "float32": "Float",
-    "float64": "Double",
-    "complex64": "ComplexFloat",
-    "complex128": "ComplexDouble",
-}
-
-
-def _torch_scalar_type_name(dt):
-    return _TORCH_SCALAR_TYPE_NAMES.get(dt, dt)
-
-
 def _check_sparse_inplace_dtype(dst_dt, src_dt):
-    from ..core import _promote_pair, can_cast
+    from ..core import _promote_pair, _can_cast_names
 
     calc_dt = _promote_pair(dst_dt, src_dt)
-    if not can_cast(calc_dt, dst_dt):
+    if not _can_cast_names(calc_dt, dst_dt):
         raise RuntimeError(
             f"Can't convert result type {_torch_scalar_type_name(calc_dt)} to output {_torch_scalar_type_name(dst_dt)} in add operation"
         )

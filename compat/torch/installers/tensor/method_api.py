@@ -12,9 +12,10 @@ from ...tensor_layout import (
     CHANNELS_LAST_3D, copy_channels_last_3d, is_channels_last_3d, suggests_channels_last_3d,
 )
 from ...amp import _autocast_state, _preserve_autocast_arithmetic, _cuda_autocast_fp32_input
+from ...types import _argument_type_name, _dtype_arg
 from ...types import _PYTHON_SCALAR_DTYPES, _make_cpu_resident, _make_cuda_resident, _normalize_device_arg, _var_is_cpu_resident
 from ....stub_policy import degraded as _degraded, unimplemented as _unimplemented
-from ..core import _promote_pair, _write_tensor_out
+from ..core import _promote_pair, _write_tensor_out, _WIDE_UNSIGNED_DTYPES
 from . import arithmetic, interleaved_rope
 
 _owner = import_module(__package__)
@@ -1975,7 +1976,7 @@ def _new(self, *args, device=None):
 
 
 def _new_ones(self, *size, dtype=None, device=None, requires_grad=False, **kw):
-    dt = _owner._dtype_to_str(dtype) if dtype is not None else _jittor_dtype_name(self.dtype)
+    dt = _dtype_arg(dtype, "new_ones") if dtype is not None else _jittor_dtype_name(self.dtype)
     with _new_scope(self, device):
         return _new_finish(_owner.jt.ones(_norm_size(_resolve_size(size, kw)), dt), device, requires_grad)
 
@@ -2001,7 +2002,7 @@ def _resolve_new_cuda_dev_id(self, device):
 
 
 def _new_zeros(self, *size, dtype=None, device=None, requires_grad=False, **kw):
-    dt = _owner._dtype_to_str(dtype) if dtype is not None else _jittor_dtype_name(self.dtype)
+    dt = _dtype_arg(dtype, "new_zeros") if dtype is not None else _jittor_dtype_name(self.dtype)
     if (_CUDA_FAST_ZEROS is not None and _owner.jt.flags.use_cuda and not requires_grad
             and (not kw or (len(kw) == 1 and "size" in kw))
             and not getattr(self, "_is_meta", False)
@@ -2023,7 +2024,7 @@ def _new_zeros(self, *size, dtype=None, device=None, requires_grad=False, **kw):
 
 
 def _new_full(self, size, fill_value, dtype=None, device=None, requires_grad=False, **kw):
-    dt = _owner._dtype_to_str(dtype) if dtype is not None else _jittor_dtype_name(self.dtype)
+    dt = _dtype_arg(dtype, "new_full") if dtype is not None else _jittor_dtype_name(self.dtype)
     # size may be a tuple/list/torch.Size OR a jittor NanoVector (e.g. from
     # x.new_full(x.shape, v)); both are iterable with __len__.
     shp = tuple(int(s) for s in size) if hasattr(size, "__len__") else (int(size),)
@@ -2032,7 +2033,7 @@ def _new_full(self, size, fill_value, dtype=None, device=None, requires_grad=Fal
 
 
 def _new_empty(self, *size, dtype=None, device=None, requires_grad=False, **kw):
-    dt = _owner._dtype_to_str(dtype) if dtype is not None else _jittor_dtype_name(self.dtype)
+    dt = _dtype_arg(dtype, "new_empty") if dtype is not None else _jittor_dtype_name(self.dtype)
     if (_CUDA_FAST_EMPTY is not None and _owner.jt.flags.use_cuda and not requires_grad
             and (not kw or (len(kw) == 1 and "size" in kw))
             and not getattr(self, "_is_meta", False)
@@ -2062,7 +2063,7 @@ def _coerce_new_tensor_data(v):
 
 
 def _new_tensor(self, data, dtype=None, device=None, requires_grad=False, **kw):
-    dt = _owner._dtype_to_str(dtype) if dtype is not None else _jittor_dtype_name(self.dtype)
+    dt = _dtype_arg(dtype, "new_tensor") if dtype is not None else _jittor_dtype_name(self.dtype)
     # torch's new_tensor accepts a python list whose elements are 0-d tensors
     # (e.g. centernet_update_head builds start_coord_pre_level by accumulating
     # `_start = _start + batch * area_per_level[level]`, where the indexed term
@@ -2863,11 +2864,16 @@ def _data_get(self):
     return view
 
 
+def _data_delete(self):
+    raise RuntimeError("Deleting tensor data is not allowed. Delete tensor instead!")
+
+
 def _data_set(self, value):
+    if not isinstance(value, _NativeVar):
+        raise TypeError(f"Variable data has to be a tensor, but got {_argument_type_name(value)}")
     # A storage swap inside a module call is a Python side effect: replaying
     # the captured device graph would skip the swap on later calls.
     _owner.jt.graph_replay_barrier("Tensor.data replaces storage during a module call")
-    src = value if isinstance(value, _NativeVar) else _owner.jt.array(value)
     # torch's `x.data = y` *replaces* x's data, shape and dtype; it does not
     # copy elements into x's existing buffer. `assign` is the in-place
     # primitive used by `x.foo_()`: it writes x's values into y's storage and
@@ -2878,8 +2884,8 @@ def _data_set(self, value):
     # "reshape shape is invalid for input of size [x_items(0) == y_items(1152)]".
     # Native storage replacement preserves the Var, producer and gradient
     # policy; .data neither activates an accumulator nor writes old views.
-    self._update(src, logical_write=False)
-    self._torch_0d = getattr(src, "_torch_0d", False)
+    self._update(value, logical_write=False)
+    self._torch_0d = getattr(value, "_torch_0d", False)
 
 
 
@@ -3411,7 +3417,10 @@ def _var_item(self):
         if scalar is not None:
             return scalar
     if _JT_HOST_TAGS and id(self) in _JT_HOST_TAGS:
-        ok, val = _read_host_scalar(self, allow_sync=True)
+        # Reading the cached parent for item() is an internal scalar transfer.
+        # Keep the public numpy() checks on CUDA and trainable tensors intact.
+        with _internal_numpy_export_scope():
+            ok, val = _read_host_scalar(self, allow_sync=True)
         if ok:
             return val
     return self._item_without_migration()
@@ -4767,7 +4776,6 @@ _SIGNED_TO_UNSIGNED = {
     "int32": "uint32",
     "int64": "uint64",
 }
-_WIDE_UNSIGNED_DTYPES = frozenset(("uint16", "uint32", "uint64"))
 
 
 def _shape_broadcasts_into(target_shape, other_shape):
@@ -4783,7 +4791,7 @@ def _shape_broadcasts_into(target_shape, other_shape):
 def _inplace_bitwise(self, other, op_name):
     import numpy as _np
     from jittor._core.var import device_scope_like
-    from ..core import _check_elementwise_overlap, _promote_pair, can_cast
+    from ..core import _check_elementwise_overlap, _promote_pair, _can_cast_names
 
     is_shift = op_name in _BITWISE_SHIFT_OPS
     self_dt = _jittor_dtype_name(self.dtype)
@@ -4830,7 +4838,7 @@ def _inplace_bitwise(self, other, op_name):
                 )
         else:
             promoted = _promote_pair(self_dt, other_dt)
-        if not can_cast(promoted, self_dt):
+        if not _can_cast_names(promoted, self_dt):
             raise RuntimeError(
                 f"result type {promoted} can't be cast to the desired output type {self.dtype}"
             )
