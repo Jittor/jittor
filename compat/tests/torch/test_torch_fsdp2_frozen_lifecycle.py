@@ -62,10 +62,10 @@ def test_nonflat_frozen_entry_never_reduce_scatters():
 def test_mixed_precision_collective_dtype_and_master_shards(flat, explicit_reduce):
     frozen = SimpleNamespace(requires_grad=False, shard=jt.array([7., 8.]),
                              shape=(2,), dtype="float32", numel=2,
-                             padded_numel=2, flat_offset=0)
+                             padded_numel=2, shard_numel=2, flat_offset=0)
     trainable = SimpleNamespace(requires_grad=True, shard=jt.array([3., 4.]),
                                 shape=(2,), dtype="float32", numel=2,
-                                padded_numel=2, flat_offset=2)
+                                padded_numel=2, shard_numel=2, flat_offset=2)
     state = SimpleNamespace(
         true_fsdp_params=(frozen, trainable), true_fsdp_flat=flat,
         true_fsdp_world_size=1, true_fsdp_rank=0,

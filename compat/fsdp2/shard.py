@@ -10,6 +10,7 @@ import jittor as jt
 from jittor import nn
 
 from . import common, dtensor
+from .compat_types import FSDPState
 from ..torch.parameter_containers import ParameterDictAdapter, ParameterListAdapter
 from ..diagnostics import EXPECTED, swallowed
 
@@ -37,6 +38,10 @@ _EXPORTS = (
 )
 
 
+# Remember the order of taped gathers without keeping a module or graph alive.
+_pending_states = weakref.WeakValueDictionary()
+
+
 def _materialize_initial_shard(shard):
     return _storage._materialize_initial_shard(shard)
 
@@ -61,9 +66,32 @@ def _bind_entry_aliases(entry, value):
         object.__setattr__(owner, attr, value)
 
 
+def _public_shard(state, entry):
+    """Publish a logical DTensor while the optimizer owns padded flat storage."""
+    if not getattr(state, "frontend_type", None) or not hasattr(entry, "local_shape"):
+        return entry.shard
+    public = getattr(entry, "public_param", None)
+    if public is None or entry.public_storage is not entry.shard:
+        local = entry.shard
+        if common._prod(entry.local_shape) != entry.shard_numel:
+            local = local[:common._prod(entry.local_shape)]
+        local = local.reshape(entry.local_shape)
+        if public is None:
+            public = dtensor.DTensor(local, state.mesh, (dtensor.Shard(0),), shape=entry.shape)
+            entry.public_param = public
+            object.__setattr__(public, "is_leaf", entry.shard.is_backward_leaf)
+            object.__setattr__(public, "_jittor_fsdp2_state", state)
+            object.__setattr__(public, "_jittor_fsdp2_entry", entry)
+            object.__setattr__(public, "_jittor_fsdp2_role", "shard")
+        else:
+            object.__setattr__(public, "_local_tensor", local)
+        entry.public_storage = entry.shard
+    return public
+
+
 def _bind_parameter_aliases(state, role):
     for entry in getattr(state, "true_fsdp_params", ()):
-        value = entry.full_param if role == "full" else entry.shard
+        value = entry.full_param if role == "full" else _public_shard(state, entry)
         _bind_entry_aliases(entry, value)
 
 
@@ -214,7 +242,7 @@ def _fsdp_var_full_tensor(self, *args, **kwargs):
         full_flat = common._all_gather_shards(
             state.true_fsdp_flat_shard, getattr(state, "shard_group", None)
         )
-        return common._slice_flat(full_flat, entry.flat_offset, entry.numel).reshape(entry.shape)
+        return common._unpack_flat_param(state, full_flat, entry)
     gathered = common._all_gather_shards(entry.shard, getattr(state, "shard_group", None))
     full_flat = (
         gathered
@@ -336,7 +364,6 @@ def _apply_fsdp_attr(module, name, value, recurse=True):
             st = common.StateRecord()
             object.__setattr__(m, "_fsdp_state", st)
         setattr(st, name, value)
-    return module
 
 
 def _init_true_fsdp_state(module, state):
@@ -382,11 +409,16 @@ def _init_true_fsdp_state_impl(module, state):
         params,
         world_size=ws,
         rank=rank,
+        shard_dim0=True,
         flat=common._fsdp2_flat_enabled(ws, total_numel, offload=state.offload_params),
         api=sys.modules[__name__],
     )
     for entry, (_, owner, attr, param) in zip(state.true_fsdp_params, params):
         entry.aliases = aliases.get(id(param), ((owner, attr),))
+        if entry.shape:
+            rows = common._ceil_div(entry.shape[0], ws)
+            count = max(0, min(rows, entry.shape[0] - rank * rows))
+            entry.local_shape = (count,) + entry.shape[1:]
     _bind_parameter_aliases(state, "shard")
     return initialized
 
@@ -426,6 +458,9 @@ def _unshard_module_params_impl(module):
             entry.full_param = full
     if state is not None and getattr(state, "true_fsdp_unsharded", False):
         _bind_parameter_aliases(state, "full")
+        if isinstance(state, FSDPState) and not jt.flags.no_grad and any(
+                e.requires_grad for e in entries):
+            _pending_states[id(state)] = state
     return result
 
 
@@ -449,6 +484,8 @@ _EXECUTE_DEPTH_ATTR = "true_fsdp_execute_depth"
 
 
 def _release_full_params(state):
+    if not getattr(state, "true_fsdp_unsharded", False):
+        _pending_states.pop(id(state), None)
     return _storage._release_full_params(state)
 
 
@@ -459,7 +496,9 @@ def _execute_with_true_fsdp(module, orig_execute, *args, **kwargs):
         entries = getattr(state, "true_fsdp_params", ())
         # A checkpoint taken inside an unsharded unit has already rebound
         # the full leaves. Replacing them would disconnect its VJP.
-        if any(tuple(getattr(e.owner, e.attr).shape) != tuple(e.shard.shape) for e in entries):
+        if any(getattr(e.owner, e.attr) is not getattr(e, "public_param", e.shard)
+               and tuple(getattr(e.owner, e.attr).shape) != tuple(e.shard.shape)
+               for e in entries):
             if (getattr(state, "reshard_after_forward", False) and not state.true_fsdp_execute_depth
                     and _replay_accumulator.get() is None):
                 for entry in entries:

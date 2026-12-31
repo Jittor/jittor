@@ -674,6 +674,33 @@ class DTensor(jt.Var, metaclass=_DTensorMeta):
             global_shape=shape, global_stride=stride, copy=False,
         )
 
+    @property
+    def grad(self):
+        entry = vars(self).get("_jittor_fsdp2_entry")
+        if entry is None:
+            return getattr(self._local_tensor, "grad", None)
+        raw = getattr(entry.shard, "_torch_grad", None)
+        if raw is None:
+            return None
+        local = raw[:common._prod(entry.local_shape)].reshape(entry.local_shape)
+        grad = DTensor(local, self.device_mesh, self.placements, shape=self.shape)
+        object.__setattr__(grad, "_fsdp_local_grad", raw)
+        return grad
+
+    @grad.setter
+    def grad(self, value):
+        entry = vars(self).get("_jittor_fsdp2_entry")
+        if entry is None:
+            self._local_tensor.grad = value
+            return
+        if getattr(type(value), "_is_dtensor_class", False):
+            value = common._pad_flat(value.to_local().reshape((-1,)), entry.shard_numel)
+        object.__setattr__(entry.shard, "_torch_grad", value)
+        object.__setattr__(self, "_torch_grad", value)
+
+    def __float__(self):
+        return float(self.full_tensor())
+
     def to_local(self, *, grad_placements=None, **kwargs):
         return _as_local_tensor(self._local_tensor, copy=False)
 
@@ -743,7 +770,11 @@ class DTensor(jt.Var, metaclass=_DTensorMeta):
 
     def requires_grad_(self, requires_grad=True):
         flag = bool(requires_grad)
-        if hasattr(self._local_tensor, "requires_grad_"):
+        entry = vars(self).get("_jittor_fsdp2_entry")
+        if entry is not None:
+            entry.shard.requires_grad_(flag)
+            self._local_tensor._set_requires_grad_mirrored(flag)
+        elif hasattr(self._local_tensor, "requires_grad_"):
             self._local_tensor.requires_grad_(flag)
         elif flag:
             self._local_tensor.start_grad()

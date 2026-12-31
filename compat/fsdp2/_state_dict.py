@@ -31,6 +31,8 @@ def _optimizer_checkpoint_parameter_names(module):
     for name, state, entry in _checkpoint_entries(module):
         if entry.full_param is not None:
             names[id(entry.full_param)] = name
+        if getattr(entry, "public_param", None) is not None:
+            names[id(entry.public_param)] = name
         if entry.shard is not None:
             names[id(entry.shard)] = name
     return names
@@ -61,7 +63,7 @@ def _get_full_state_dict(module):
                     if id(state) not in flat_cache:
                         flat_cache[id(state)] = common._all_gather_shards(
                             state.true_fsdp_flat_shard, getattr(state, "shard_group", None))
-                    value = common._slice_flat(flat_cache[id(state)], entry.flat_offset, entry.numel).reshape(entry.shape)
+                    value = common._unpack_flat_param(state, flat_cache[id(state)], entry)
                 else:
                     value = common._all_gather_shards(entry.shard, getattr(state, "shard_group", None))
                     value = common._slice_flat(value, 0, entry.numel).reshape(entry.shape)
@@ -117,7 +119,7 @@ def _gather_optimizer_state_dict(module, state_dict, rank_metadata):
                     full = common._all_gather_shards(local, getattr(state, "shard_group", None))
                     for name, entry in named_entries:
                         if field in metadata.get(name, {}):
-                            result[name][field] = common._slice_flat(full, entry.flat_offset, entry.numel).reshape(entry.shape).detach().clone()
+                            result[name][field] = common._unpack_flat_param(state, full, entry).detach().clone()
                 else:
                     for (name, entry), local in zip(named_entries, local_values):
                         if field in metadata.get(name, {}):
@@ -143,13 +145,9 @@ def _shard_optimizer_state_dict(module, state_dict):
                 if tuple(value.shape) != tuple(entry.shape):
                     raise ValueError("FULL FSDP optimizer tensor has wrong shape: {}.{}".format(name, field))
                 full = common._flatten_var(_checkpoint_tensor(value, entry.shard, preserve_dtype=True))
-                if getattr(state, "true_fsdp_flat", False):
-                    start = min(max(int(state.true_fsdp_rank) * int(state.true_fsdp_flat_shard_numel)
-                                    - int(entry.flat_offset), 0), int(entry.numel))
-                    local = common._slice_flat(full, start, entry.shard_numel)
-                else:
-                    full = common._pad_flat(full, entry.padded_numel)
-                    local = common._slice_flat(full, int(state.true_fsdp_rank) * entry.shard_numel, entry.shard_numel)
+                full = common._pad_flat(full, entry.padded_numel)
+                local = common._slice_flat(
+                    full, int(state.true_fsdp_rank) * entry.shard_numel, entry.shard_numel)
                 result[name][field] = local.detach().clone()
     return {"state": result, "param_groups": state_dict["param_groups"]}
 
@@ -160,9 +158,11 @@ def _checkpoint_value(value, reference):
         return _checkpoint_tensor(value, reference)
     local = value.to_local()
     mesh = value._dtensor_device_mesh
+    if shape and shape[0] % mesh.size():
+        return _checkpoint_tensor(value.full_tensor().detach(), reference)
     if mesh.size() > 1 and tuple(local.shape) != tuple(shape):
         from jittor.distributed import all_gather
-        local = all_gather(local, group=mesh.get_group())
+        local = all_gather(local.detach(), group=mesh.get_group())
         # Every rank must finish the gather, including ranks with no local
         # overlap in a flat group. Otherwise lazy execution reorders NCCL.
         local.sync()
@@ -175,20 +175,16 @@ def _checkpoint_value(value, reference):
 
 def _write_local_parameter(state, entry, full, *, from_host=False):
     flat = common._flatten_var(full)
-    if state.true_fsdp_flat:
-        start, length = shard._flat_local_overlap(state, entry)
-        if not length:
-            return
-        offset = state.true_fsdp_rank * state.true_fsdp_flat_shard_numel + start - entry.flat_offset
-        target = common._slice_flat(state.true_fsdp_flat_shard, start, length)
-        source = common._slice_flat(flat, offset, length)
-    else:
-        target = entry.shard
-        padded = common._pad_flat(flat, entry.padded_numel)
-        source = common._slice_flat(padded, state.true_fsdp_rank * entry.shard_numel,
-                                    entry.shard_numel)
+    target = entry.shard
+    padded = common._pad_flat(flat, entry.padded_numel)
+    source = common._slice_flat(padded, state.true_fsdp_rank * entry.shard_numel,
+                                entry.shard_numel)
     if from_host:
-        source = _checkpoint_tensor(source, target)
+        if state.true_fsdp_flat:
+            count = max(0, min(entry.shard_numel,
+                               entry.numel - state.true_fsdp_rank * entry.shard_numel))
+            source = common._slice_flat(source, 0, count)
+        source = common._pad_flat(_checkpoint_tensor(source, target), entry.shard_numel)
     target.sync()
     source.sync()
     target._copy_into(source)
@@ -224,6 +220,20 @@ def _load_full_state_dict(module, state_dict, strict=True, *, already_replicated
             if key not in state_dict:
                 continue
             value = state_dict[key]
+            source_state, source_entry = shard._fsdp_param_entry(value)
+            if (already_replicated and source_entry is not None
+                    and source_entry.shape == entry.shape
+                    and source_state.true_fsdp_rank == state.true_fsdp_rank
+                    and source_state.true_fsdp_world_size == state.true_fsdp_world_size):
+                # Matching FSDP layouts can copy a local shard directly,
+                # including its padding, without reconstructing full tensors.
+                with common._frontend_scope(state), jt.no_grad():
+                    source = _checkpoint_tensor(source_entry.shard.detach(), entry.shard)
+                    entry.shard.sync()
+                    source.sync()
+                    entry.shard._copy_into(source)
+                consumed.add(key)
+                continue
             # A replicated host tensor can be partitioned before transfer.
             # DTensor inputs and rank-zero-only loads still need collective
             # reconstruction in the original order on every rank.

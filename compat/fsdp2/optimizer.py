@@ -62,9 +62,10 @@ def refresh_optimizer_fsdp_params(opt, state_ids=None):
             state, entry = shard._fsdp_param_entry(param)
             if state is None or state_ids is not None and id(state) not in state_ids:
                 continue
-            if param is not entry.shard:
-                replacements.append((param, entry.shard))
-                params[i] = entry.shard
+            current = getattr(entry, "public_param", entry.shard)
+            if param is not current:
+                replacements.append((param, current))
+                params[i] = current
         # A new shard view represents the same parameter, not a fresh Adam
         # slot. Reuse ordinary reordering logic while releasing the old views.
         _sync_adam_group_params(pg, replacements=replacements)
@@ -476,11 +477,12 @@ def optimizer_step(opt, loss=None, retain_graph=False, *, native_kind=None):
                 else:
                     flat_updates[key] = new_param
             else:
+                entry.public_storage = None
                 _assign_preserve_trainability(
                     entry.shard, new_param,
                     entry_trainable[(id(state), id(entry))])
                 object.__setattr__(entry.shard, "_torch_grad", grad)
-                object.__setattr__(entry.owner, entry.attr, entry.shard)
+                shard._bind_entry_aliases(entry, shard._public_shard(state, entry))
                 entry.full_param = None
     _flush_pending_flat_writes()
 
@@ -526,7 +528,7 @@ def optimizer_step(opt, loss=None, retain_graph=False, *, native_kind=None):
             grad = flat_public_grads.get(key)
             if isinstance(grad, jt.Var):
                 object.__setattr__(entry.shard, "_torch_grad", grad)
-            object.__setattr__(entry.owner, entry.attr, entry.shard)
+            shard._bind_entry_aliases(entry, shard._public_shard(state, entry))
             entry.full_param = None
         state.true_fsdp_unsharded = False
 
@@ -565,14 +567,15 @@ def sharded_sgd_step(module, loss, lr=1e-4, *, divide_by_world_size=True):
         for entry, was_trainable in zip(state.true_fsdp_params, entry_trainable):
             if was_trainable and entry.shard.is_stop_grad():
                 entry.shard.start_grad()
-            object.__setattr__(entry.owner, entry.attr, entry.shard)
+            shard._bind_entry_aliases(entry, shard._public_shard(state, entry))
             entry.full_param = None
         state.true_fsdp_unsharded = False
         return grads
     for entry, grad in zip(state.true_fsdp_params, grads):
+        entry.public_storage = None
         _assign_preserve_trainability(
             entry.shard, (entry.shard - grad * lr).stop_grad())
-        object.__setattr__(entry.owner, entry.attr, entry.shard)
+        shard._bind_entry_aliases(entry, shard._public_shard(state, entry))
         entry.full_param = None
     state.true_fsdp_unsharded = False
     return grads

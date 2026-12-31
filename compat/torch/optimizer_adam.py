@@ -144,6 +144,9 @@ def _adam_state_shape_changes(params, moments, variances):
         if index >= len(moments) or index >= len(variances):
             continue
         moment, variance = moments[index], variances[index]
+        # FSDP exposes global DTensor shapes, but Adam updates local buffers.
+        if (entry := getattr(param, "_jittor_fsdp2_entry", None)) is not None:
+            param = entry.shard
         if (type(param) in native_types and type(moment) in native_types
                 and type(variance) in native_types):
             moment_shape = _NATIVE_SHAPE.__get__(moment)

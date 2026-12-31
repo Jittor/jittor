@@ -18,6 +18,8 @@ class TestDeviceMeshGroups(unittest.TestCase):
         runtime.rank, runtime.world_size, runtime.in_mpi = 2, 4, True
         runtime.flags = types.SimpleNamespace(use_cuda=1)
         runtime.has_cuda = True
+        runtime.core = types.SimpleNamespace()
+        runtime.Var = object
         def create(ranks):
             self.calls.append(tuple(ranks))
             return len(self.calls)

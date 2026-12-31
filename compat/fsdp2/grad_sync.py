@@ -1,5 +1,7 @@
 """FSDP2 gradient synchronization and optimizer gradient publication."""
 
+import weakref
+
 import numpy as np
 
 from jittor.distributed.fsdp.gradients import (
@@ -130,7 +132,7 @@ def _visible_full_grads_from_shards(state):
         local_flat = parts[0] if len(parts) == 1 else jt.concat(parts, dim=0)
         full_flat = local_flat if state.true_fsdp_world_size <= 1 else common._all_gather_shards(local_flat, getattr(state, "shard_group", None))
         return [
-            common._slice_flat(full_flat, entry.flat_offset, entry.numel).reshape(entry.shape)
+            common._unpack_flat_param(state, full_flat, entry)
             if used else None
             for entry, used in zip(state.true_fsdp_params, visible)
         ]
@@ -148,16 +150,6 @@ def _visible_full_grads_from_shards(state):
 
 def _local_grad_from_visible_full(state, entry, full_grad):
     flat = common._flatten_var(full_grad)
-    if getattr(state, "true_fsdp_flat", False):
-        rank_start = int(state.true_fsdp_rank) * int(state.true_fsdp_flat_shard_numel)
-        param_start = int(entry.flat_offset)
-        param_end = param_start + int(entry.numel)
-        overlap_start = max(rank_start, param_start)
-        overlap_end = min(
-            rank_start + int(state.true_fsdp_flat_shard_numel), param_end)
-        start_in_param = max(overlap_start - param_start, 0)
-        return jt.Var.copy(common._slice_flat(
-            flat, start_in_param, max(overlap_end - overlap_start, 0)))
     padded = common._pad_flat(flat, entry.padded_numel)
     return jt.Var.copy(common._slice_flat(
         padded, int(state.true_fsdp_rank) * int(entry.shard_numel),
@@ -234,24 +226,28 @@ def refresh_visible_full_grads(opt):
                         cached[index] = None
             if cached is not None and all(grad is None for grad in cached):
                 state.true_fsdp_last_flat_grad = None
-        for entry, full_grad in zip(
-                state.true_fsdp_params,
-                _visible_full_grads_from_shards(state)):
-            full = getattr(entry, "full_param", None)
-            if full is not None and isinstance(full_grad, jt.Var):
-                full_grad = full_grad.stop_grad()
-                existing = getattr(entry, "full_public_grad", None)
-                if not isinstance(existing, jt.Var):
-                    existing = getattr(full, "_torch_grad", None)
-                if isinstance(existing, jt.Var) \
-                        and list(existing.shape) == list(full_grad.shape):
-                    existing.update(full_grad)
-                    full_grad = existing.stop_grad()
-                # A visible full gradient is already replicated, even though
-                # its parameter is FSDP-managed. Do not reduce its norm again.
-                object.__setattr__(full_grad, "_fsdp_norm_group", None)
-                object.__setattr__(full, "_torch_grad", full_grad)
-                entry.full_public_grad = full_grad
+        _refresh_full_grads(state)
+
+
+def _refresh_full_grads(state):
+    for entry, full_grad in zip(
+            state.true_fsdp_params,
+            _visible_full_grads_from_shards(state)):
+        full = getattr(entry, "full_param", None)
+        if full is not None and isinstance(full_grad, jt.Var):
+            full_grad = full_grad.stop_grad()
+            existing = getattr(entry, "full_public_grad", None)
+            if not isinstance(existing, jt.Var):
+                existing = getattr(full, "_torch_grad", None)
+            if isinstance(existing, jt.Var) \
+                    and list(existing.shape) == list(full_grad.shape):
+                existing.update(full_grad)
+                full_grad = existing.stop_grad()
+            # A visible full gradient is already replicated, even though
+            # its parameter is FSDP-managed. Do not reduce its norm again.
+            object.__setattr__(full_grad, "_fsdp_norm_group", None)
+            object.__setattr__(full, "_torch_grad", full_grad)
+            entry.full_public_grad = full_grad
 
 
 def _fsdp_states_from_optimizers(optimizers):
@@ -303,9 +299,20 @@ class _OffloadReplay:
                 value.migrate_to_cpu()
 
 
+def _backward_states(optimizers):
+    # One state may be visible through several optimizers and the forward
+    # registry. It must participate in collectives and accumulation only once.
+    states = dict(shard._pending_states)
+    for state in _fsdp_states_from_optimizers(optimizers):
+        states[id(state)] = state
+    return list(states.values())
+
+
 def collect_fsdp_full_params_for_backward(optimizers):
+    if not optimizers and not shard._pending_states:
+        return []
     from jittor.autograd.checkpoint import _replay_accumulator
-    states = _fsdp_states_from_optimizers(optimizers)
+    states = _backward_states(optimizers)
     accumulate = _replay_accumulator.get()
     if (accumulate is not None and not isinstance(accumulate, _OffloadReplay)
             and any(getattr(state, "reshard_after_forward", False) for state in states)):
@@ -318,16 +325,8 @@ def collect_fsdp_full_params_for_backward(optimizers):
             targets.extend(e.shard for e in state.true_fsdp_params if e.requires_grad)
             if not any(getattr(e, "pending_full_params", None) for e in state.true_fsdp_params):
                 continue
-        has_forward_params = all(
-            (getattr(entry, "full_param", None) is not None
-             or bool(getattr(entry, "pending_full_params", None)))
-            for entry in state.true_fsdp_params
-            if getattr(entry, "requires_grad", True)
-        )
-        if not has_forward_params:
-            module = getattr(state, "true_fsdp_module", None)
-            if module is not None:
-                shard._unshard_module_params(module)
+        # Only leaves used by a forward can be connected to the loss.
+        # Gathering an idle optimizer's module here creates unrelated leaves.
         for entry in state.true_fsdp_params:
             if not getattr(entry, "requires_grad", True):
                 continue
@@ -344,9 +343,37 @@ def collect_fsdp_full_params_for_backward(optimizers):
     return targets
 
 
+def _full_param_ids(entry):
+    # Explicit callers may reuse the same gradient map while the original
+    # leaves are alive. Never match a recycled Python id from a later graph.
+    pending = getattr(entry, "pending_full_params", None) or ()
+    leaves = {id(item): item for item in pending if item is not None}
+    full = getattr(entry, "full_param", None)
+    if full is not None:
+        leaves[id(full)] = full
+    if leaves:
+        entry._full_param_refs = tuple(
+            weakref.ref(item) for item in leaves.values() if type(item).__weakrefoffset__)
+        return tuple(leaves)
+    return tuple(id(item) for ref in getattr(entry, "_full_param_refs", ())
+                 if (item := ref()) is not None)
+
+
 def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
                                             divide_by_world_size=True):
-    states = _fsdp_states_from_optimizers(optimizers)
+    # An unrelated forward may still be live on just one rank. Only
+    # schedule its collectives if this backward reached its gathered leaves.
+    states = []
+    full_ids_by_entry = {}
+    for state in _backward_states(optimizers):
+        reached = getattr(state, "checkpoint_backward", False)
+        for entry in state.true_fsdp_params:
+            ids = _full_param_ids(entry)
+            full_ids_by_entry[id(entry)] = ids
+            if not reached and any(key in grad_by_id for key in ids):
+                reached = True
+        if reached:
+            states.append(state)
     if not states:
         return False
     entry_grad = {}
@@ -359,7 +386,9 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
             for group in opt.param_groups:
                 for param, grad in zip(group["params"], group.get("grads") or ()):
                     if isinstance(grad, jt.Var):
-                        accumulating[id(param)] = grad
+                        _, entry = shard._fsdp_param_entry(param)
+                        if entry is not None:
+                            accumulating[id(entry.shard)] = grad
     # Pre-compute boolean-only local_used flags across peer-synced states sharing
     # the same collective groups so we execute ONE all_reduce + ONE .numpy()
     # instead of 1 per FSDP unit (saves 36 blocking syncs with ZERO extra HBM).
@@ -380,20 +409,7 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
             if not getattr(entry, "requires_grad", True):
                 local_flags.append(False)
                 continue
-            full = getattr(entry, "full_param", None)
-            pending_fulls = getattr(entry, "pending_full_params", None)
-            full_ids = []
-            if pending_fulls:
-                full_ids = [id(item) for item in pending_fulls if item is not None]
-            if full is not None and id(full) not in full_ids:
-                full_ids.append(id(full))
-            if not full_ids:
-                saved_ids = getattr(entry, "_jittor_fsdp_full_param_ids", None)
-                if saved_ids:
-                    full_ids = list(saved_ids)
-                else:
-                    saved_one = getattr(entry, "_jittor_fsdp_full_param_id", None)
-                    full_ids = [saved_one] if saved_one is not None else []
+            full_ids = full_ids_by_entry[id(entry)]
             has_local = bool(staged_peek and vars(entry).get("backward_contribution") is not None)
             if not has_local:
                 has_local = any(grad_by_id.get(fid) is not None for fid in full_ids)
@@ -432,10 +448,6 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
                 if getattr(opt, "_Optimizer__zero_grad", True):
                     _clear_pending_full_grads_for_optimizer(state, opt)
             pending = getattr(state, "true_fsdp_pending_full_grads", None)
-        # ``_release_full_params`` drops the gathered Var after the first
-        # reduce-scatter.  Keep only its identity-to-entry association so a
-        # repeated call with the same grad map can still recognize a shared
-        # parameter without retaining the full-size parameter itself.
         full_grads = []
         local_used = []
         for entry in state.true_fsdp_params:
@@ -447,27 +459,8 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
                 full_grads.append(common._zeros_like_shape(
                     entry.shard, entry.shape, dtype=entry.dtype))
                 continue
-            pending_fulls = list(getattr(entry, "pending_full_params", None) or ())
             full = getattr(entry, "full_param", None)
-            if full is not None and all(item is not full for item in pending_fulls):
-                pending_fulls.append(full)
-            if pending_fulls:
-                full_ids = []
-                seen_ids = set()
-                for item in pending_fulls:
-                    item_id = id(item)
-                    if item_id not in seen_ids:
-                        seen_ids.add(item_id)
-                        full_ids.append(item_id)
-                object.__setattr__(entry, "_jittor_fsdp_full_param_ids", tuple(full_ids))
-                object.__setattr__(entry, "_jittor_fsdp_full_param_id", full_ids[-1])
-            else:
-                saved_ids = getattr(entry, "_jittor_fsdp_full_param_ids", None)
-                if saved_ids:
-                    full_ids = list(saved_ids)
-                else:
-                    saved_one = getattr(entry, "_jittor_fsdp_full_param_id", None)
-                    full_ids = [saved_one] if saved_one is not None else []
+            full_ids = full_ids_by_entry[id(entry)]
             grad = vars(entry).pop("backward_contribution", None) if staged else None
             for full_id in full_ids:
                 part = grad_by_id.get(full_id)
@@ -494,6 +487,8 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
             # gradients a previous pass left in the state.
             continue
         globally_used = batched_globally_used.get(id(state)) or _globally_used_grads(local_used, state)
+        if not any(globally_used):
+            continue
         sharded = _sync_sharded_grads_from_full_grads(
             state, full_grads, divide_by_world_size=divide_by_world_size)
         if staged and not state.true_fsdp_flat:
@@ -508,18 +503,28 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
             # the host. Only the reduced shards should survive this loop.
             jt.sync([g for g in sharded if g is not None], False, False)
         for entry, grad, used in zip(state.true_fsdp_params, sharded, globally_used):
-            entry.last_grad = grad if used else None
-            if used:
-                entry_grad[(id(state), id(entry))] = grad
+            if not used:
+                continue
+            existing = getattr(entry.shard, "_torch_grad", None)
+            if isinstance(existing, jt.Var) and tuple(existing.shape) == tuple(grad.shape):
+                if id(entry.shard) not in accumulated_shards:
+                    existing.update((existing + grad).stop_grad())
+                stored = existing
+            else:
+                stored = grad.stop_grad()
+            object.__setattr__(stored, "_fsdp_norm_group", getattr(state, "shard_group", None))
+            object.__setattr__(entry.shard, "_torch_grad", stored)
+            if hasattr(entry, "public_param"):
+                object.__setattr__(entry.public_param, "_torch_grad", stored)
+            entry.last_grad = stored
+            entry_grad[(id(state), id(entry))] = stored
         # Same here: once this state's gradients are reduce-scattered onto the
         # shards, the full parameters and the full-size gradients hung off them
         # are dead weight until the next forward gathers them again. See
         # shard._release_full_params for the three buffers this frees.
         shard._release_full_params(state)
 
-    filled_entries = set()
     for opt in optimizers or ():
-        zero = getattr(opt, "_Optimizer__zero_grad", True)
         for pg in getattr(opt, "param_groups", []):
             grads_list = pg.get("grads")
             if grads_list is None:
@@ -530,48 +535,24 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
                 state, entry = shard._fsdp_param_entry(param)
                 if state is None:
                     continue
-                entry_key = (id(state), id(entry))
-                if entry_key in filled_entries:
-                    stored = getattr(entry.shard, "_torch_grad", None)
+                stored = entry_grad.get((id(state), id(entry)))
+                if stored is not None:
                     grads_list[i] = stored
                     object.__setattr__(param, "_torch_grad", stored)
-                    continue
-                grad = entry_grad.get((id(state), id(entry)))
-                if grad is None:
-                    continue
-                existing = grads_list[i]
-                if not isinstance(existing, jt.Var):
-                    existing = getattr(param, "_torch_grad", None)
-                # Identity alone does not imply accumulation. Two backward
-                # calls may return the same gradient object (e.g. a constant).
-                if existing is grad and id(entry.shard) in accumulated_shards:
-                    stored = existing
-                elif isinstance(existing, jt.Var) \
-                        and list(existing.shape) == list(grad.shape):
-                    if not zero:
-                        grad = grad + existing
-                    existing.update(grad)
-                    stored = existing.stop_grad()
-                else:
-                    stored = grad.stop_grad()
-                object.__setattr__(stored, "_fsdp_norm_group", getattr(state, "shard_group", None))
-                grads_list[i] = stored
-                object.__setattr__(param, "_torch_grad", stored)
-                object.__setattr__(entry.shard, "_torch_grad", stored)
-                filled_entries.add(entry_key)
         object.__setattr__(opt, "_Optimizer__zero_grad", False)
         try:
             opt._build_grad_map()
         except EXPECTED as exc:
             swallowed("fsdp2/grad_sync.py fill_fsdp_optimizer_grads_from_grad_map: opt._build_grad_map()", exc)
-    for opt in optimizers or ():
-        refresh_visible_full_grads(opt)
+    for state in states:
+        _refresh_full_grads(state)
     return True
 
 
 def _foreach_norm(self, ord=2, dtype=None):
     """Combine per-rank powers before returning an offloaded DTensor norm."""
     from ..torch.foreach import _foreach_norm as local_norm
+    self = [getattr(g, "_fsdp_local_grad", g) for g in self]
     norms = list(local_norm(self, ord, dtype))
     groups = {}
     for index, grad in enumerate(self):

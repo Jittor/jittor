@@ -2,7 +2,7 @@
 
 import abc
 import contextlib
-import types
+from functools import wraps
 
 import numpy as np
 
@@ -11,19 +11,21 @@ from jittor import nn
 
 from ..torch.grad_scaler import GradScaler as _TorchGradScaler
 
+from .compat_types import FSDPState
 from . import common, config, dtensor, grad_sync, optimizer, shard
 from ..diagnostics import EXPECTED, swallowed
 
 
 class _FSDPModuleMeta(abc.ABCMeta):
-    def __instancecheck__(cls, obj):
-        marker = globals().get("FSDPModule")
-        if cls is marker and bool(getattr(obj, "_is_fsdp_module", False)):
-            return True
-        return super().__instancecheck__(obj)
+    """Metaclass shared by the FSDP mixin and its dynamic subclasses."""
 
 
 class FSDPModule(metaclass=_FSDPModuleMeta):
+    _jittor_class_cache = {}
+
+    def __deepcopy__(self, memo):
+        raise AssertionError("FSDP does not support deepcopy. Please use state dict for serialization.")
+
     def unshard(self, async_op=False):
         shard._unshard_module_params(self)
         return config.UnshardHandle(self) if async_op else None
@@ -33,17 +35,20 @@ class FSDPModule(metaclass=_FSDPModuleMeta):
         return None
 
     def reset_iter_state(self):
-        return shard._apply_fsdp_attr(self, "iter_state_reset", True, False)
+        shard._apply_fsdp_attr(self, "iter_state_reset", True, False)
 
-    def set_reshard_after_forward(self, value, recurse=True):
-        return shard._apply_fsdp_attr(self, "reshard_after_forward", value, recurse)
+    def set_reshard_after_forward(self, reshard_after_forward, recurse=True):
+        if not isinstance(reshard_after_forward, bool):
+            raise ValueError(
+                f"reshard_after_forward should be a bool, got {type(reshard_after_forward)}")
+        shard._apply_fsdp_attr(self, "reshard_after_forward", reshard_after_forward, recurse)
 
-    def set_requires_gradient_sync(self, value, recurse=True):
-        shard._apply_fsdp_attr(self, "requires_all_reduce", bool(value), recurse)
-        return shard._apply_fsdp_attr(self, "requires_gradient_sync", bool(value), recurse)
+    def set_requires_gradient_sync(self, requires_gradient_sync, *, recurse=True):
+        shard._apply_fsdp_attr(self, "requires_all_reduce", bool(requires_gradient_sync), recurse)
+        shard._apply_fsdp_attr(self, "requires_gradient_sync", bool(requires_gradient_sync), recurse)
 
-    def set_requires_all_reduce(self, value, recurse=True):
-        if not value:
+    def set_requires_all_reduce(self, requires_all_reduce, *, recurse=True):
+        if not requires_all_reduce:
             for module in shard._iter_fsdp_modules(self, recurse):
                 state = getattr(module, "_fsdp_state", None)
                 replicate = getattr(state, "replicate_group", None)
@@ -52,70 +57,71 @@ class FSDPModule(metaclass=_FSDPModuleMeta):
                         "FSDP2 set_requires_all_reduce(False) with a replicate "
                         "mesh requires partial-gradient accumulation; silently "
                         "omitting all-reduce would update replica weights differently")
-        return shard._apply_fsdp_attr(self, "requires_all_reduce", bool(value), recurse)
+        shard._apply_fsdp_attr(self, "requires_all_reduce", bool(requires_all_reduce), recurse)
 
     def set_all_reduce_hook(self, hook, *, stream=None):
         shard._apply_fsdp_attr(self, "all_reduce_hook", hook, False)
-        return shard._apply_fsdp_attr(self, "all_reduce_hook_stream", stream, False)
+        shard._apply_fsdp_attr(self, "all_reduce_hook_stream", stream, False)
 
     def set_allocate_memory_from_process_group_for_comm(self, enable):
-        return shard._apply_fsdp_attr(
+        shard._apply_fsdp_attr(
             self, "allocate_memory_from_process_group_for_comm", bool(enable), False)
 
     def set_custom_all_gather(self, comm):
-        return shard._apply_fsdp_attr(self, "custom_all_gather", comm, False)
+        shard._apply_fsdp_attr(self, "custom_all_gather", comm, False)
 
     def set_custom_reduce_scatter(self, comm):
-        return shard._apply_fsdp_attr(self, "custom_reduce_scatter", comm, False)
+        shard._apply_fsdp_attr(self, "custom_reduce_scatter", comm, False)
 
     def set_reduce_scatter_unused_params(self, value=True):
-        return shard._apply_fsdp_attr(
+        shard._apply_fsdp_attr(
             self, "reduce_scatter_unused_params", bool(value), False)
 
     def set_reduce_scatter_max_input_buffers(self, value):
-        return shard._apply_fsdp_attr(
+        shard._apply_fsdp_attr(
             self, "reduce_scatter_max_input_buffers", value, False)
 
     def set_separate_reduce_scatter_group(self, group):
-        return shard._apply_fsdp_attr(
+        shard._apply_fsdp_attr(
             self, "separate_reduce_scatter_group", group, False)
 
     def set_is_last_backward(self, value, recurse=True):
-        return shard._apply_fsdp_attr(self, "is_last_backward", bool(value), recurse)
+        shard._apply_fsdp_attr(self, "is_last_backward", bool(value), recurse)
 
-    def set_reshard_after_backward(self, value, recurse=True):
-        return shard._apply_fsdp_attr(self, "reshard_after_backward", value, recurse)
+    def set_reshard_after_backward(self, reshard_after_backward, *, recurse=True):
+        shard._apply_fsdp_attr(self, "reshard_after_backward", reshard_after_backward, recurse)
 
     def set_unshard_in_backward(self, value, recurse=True):
-        return shard._apply_fsdp_attr(self, "unshard_in_backward", bool(value), recurse)
+        shard._apply_fsdp_attr(self, "unshard_in_backward", bool(value), recurse)
 
     def set_modules_to_forward_prefetch(self, modules):
-        return shard._apply_fsdp_attr(
-            self, "modules_to_forward_prefetch", list(modules or ()), False)
+        self._get_fsdp_state()._states_to_forward_prefetch = _prefetch_states(modules)
 
     def set_modules_to_backward_prefetch(self, modules):
-        return shard._apply_fsdp_attr(
-            self, "modules_to_backward_prefetch", list(modules or ()), False)
+        self._get_fsdp_state()._states_to_backward_prefetch = _prefetch_states(modules)
 
     def set_gradient_divide_factor(self, factor, recurse=True):
-        return shard._apply_fsdp_attr(self, "gradient_divide_factor", factor, recurse)
+        shard._apply_fsdp_attr(self, "gradient_divide_factor", factor, recurse)
 
     def set_reduce_scatter_divide_factor(self, factor, recurse=True):
-        return shard._apply_fsdp_attr(
+        shard._apply_fsdp_attr(
             self, "reduce_scatter_divide_factor", factor, recurse)
 
     def set_force_sum_reduction_for_comms(self, value, recurse=True):
-        return shard._apply_fsdp_attr(
+        shard._apply_fsdp_attr(
             self, "force_sum_reduction_for_comms", bool(value), recurse)
 
     def set_symm_mem_for_comm(self, backend="NCCL", recurse=True):
-        return shard._apply_fsdp_attr(self, "symm_mem_for_comm", backend, recurse)
+        shard._apply_fsdp_attr(self, "symm_mem_for_comm", backend, recurse)
 
     def set_post_optim_event(self, event, recurse=True):
-        return shard._apply_fsdp_attr(self, "post_optim_event", event, recurse)
+        shard._apply_fsdp_attr(self, "post_optim_event", event, recurse)
 
     def _get_fsdp_state(self):
-        return getattr(self, "_fsdp_state", None)
+        state = getattr(self, "_fsdp_state", None)
+        if state is None:
+            raise AssertionError(f"No FSDP state found on {self}")
+        return state
 
     def sync_sharded_grads(self, loss, *, divide_by_world_size=True):
         return grad_sync.sync_sharded_grads(
@@ -145,34 +151,24 @@ _FSDP_METHODS = (
 )
 
 
+def _prefetch_states(modules):
+    states = []
+    for module in modules:
+        if not isinstance(module, FSDPModule):
+            raise ValueError(f"Expects FSDPModule but got {type(module)}: {module}")
+        states.append(module._get_fsdp_state())
+    return states
+
+
 def _inject_fsdp_methods(module):
-    for name in _FSDP_METHODS:
-        if not callable(getattr(module, name, None)):
-            object.__setattr__(
-                module,
-                name,
-                types.MethodType(getattr(FSDPModule, name), module),
-            )
     if isinstance(module, FSDPModule):
         return module
-    cache = getattr(FSDPModule, "_jittor_class_cache", None)
-    if cache is None:
-        cache = FSDPModule._jittor_class_cache = {}
     cls = type(module)
-    fsdp_cls = cache.get(cls)
-    if fsdp_cls is None:
-        try:
-            fsdp_cls = type(cls.__name__ + "FSDP2Compat", (cls, FSDPModule),
-                            {"__module__": cls.__module__})
-            cache[cls] = fsdp_cls
-        except EXPECTED as exc:
-            swallowed("fsdp2/api.py _inject_fsdp_methods: fsdp_cls = type(cls.__name__ + 'FSDP2Compat', (cls, FSD...", exc)
-            fsdp_cls = None
-    if fsdp_cls is not None:
-        try:
-            module.__class__ = fsdp_cls
-        except (AttributeError, TypeError) as exc:
-            swallowed("fsdp2/api.py _inject_fsdp_methods: module.__class__ = fsdp_cls", exc)
+    cache = FSDPModule._jittor_class_cache
+    if cls not in cache:
+        cache[cls] = type("FSDP" + cls.__name__, (FSDPModule, cls),
+                          {"__module__": cls.__module__})
+    object.__setattr__(module, "__class__", cache[cls])
     return module
 
 
@@ -226,7 +222,8 @@ def fully_shard(module, *, mesh=None, reshard_after_forward=True,
         if previous.shape != mesh.shape or previous.mesh.tolist() != mesh.mesh.tolist():
             raise ValueError("fully_shard cannot change an initialized parameter mesh")
     if st is None:
-        st = common.StateRecord()
+        st = FSDPState()
+        st._comm_ctx = common.StateRecord()
         object.__setattr__(module, "_fsdp_state", st)
     st.mesh = mesh or getattr(st, "mesh", None) or dtensor.init_device_mesh(
         "cuda" if getattr(jt, "has_cuda", 0) else "cpu", (common._world_size(),))
@@ -244,7 +241,7 @@ def fully_shard(module, *, mesh=None, reshard_after_forward=True,
         mp_policy if mp_policy is not None else config.MixedPrecisionPolicy())
     st.offload_policy = (
         offload_policy if offload_policy is not None else config.NoOffloadPolicy())
-    st.offload_params = bool(getattr(st.offload_policy, "offload_params", False))
+    st.offload_params = isinstance(st.offload_policy, config.CPUOffloadPolicy)
     if st.offload_params:
         from ..torch.context import get_install_context
         from ..torch.installers.nn.norm_utils import _get_total_norm
@@ -302,30 +299,38 @@ def fully_shard(module, *, mesh=None, reshard_after_forward=True,
                 visited_vars.add(identity)
                 move_managed(buffer)
             pending.extend(child for _, child in current.named_children())
-    object.__setattr__(module, "_is_fsdp_module", True)
-    object.__setattr__(module, "_is_fsdp_managed_module", True)
-    object.__setattr__(module, "_fsdp_use_orig_params", True)
     _inject_fsdp_methods(module)
+    object.__setattr__(module, "_is_fsdp_module", True)
+    for managed in module.modules():
+        object.__setattr__(managed, "_is_fsdp_managed_module", True)
+        object.__setattr__(managed, "_fsdp_use_orig_params", True)
     shard._init_true_fsdp_state(module, st)
     shard._install_true_fsdp_execute(module)
     return module
 
 
 def register_fsdp_forward_method(module, method_name):
-    methods = getattr(module, "_fsdp_forward_methods", None)
-    if methods is None:
-        methods = set()
-        object.__setattr__(module, "_fsdp_forward_methods", methods)
-    methods.add(method_name)
-    return module
+    if not isinstance(module, FSDPModule):
+        return
+    method = getattr(module, method_name, None)
+    if not callable(method):
+        raise ValueError(f"{type(module)} does not have a method {method_name}")
+
+    @wraps(method)
+    def wrapped(*args, **kwargs):
+        return shard._execute_with_true_fsdp(module, method, *args, **kwargs)
+
+    object.__setattr__(module, method_name, wrapped)
 
 
-@contextlib.contextmanager
-def share_comm_ctx(modules=None):
-    if modules is not None:
+def share_comm_ctx(modules):
+    for module in modules:
+        if not isinstance(module, FSDPModule):
+            raise ValueError(f"Expects list of FSDPModules but got {module}")
+    if modules:
+        context = modules[0]._get_fsdp_state()._comm_ctx
         for module in modules:
-            shard._apply_fsdp_attr(module, "share_comm_ctx", True, False)
-    yield
+            module._get_fsdp_state()._comm_ctx = context
 
 
 # FSDP1 arguments that this wrapper accepts but cannot change the FSDP2 plan.

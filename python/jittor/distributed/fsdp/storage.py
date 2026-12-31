@@ -27,15 +27,18 @@ def _materialize_initial_shard(shard):
 
 
 def _flat_local_overlap(state, entry):
-    rank_start = int(state.true_fsdp_rank) * int(state.true_fsdp_flat_shard_numel)
-    rank_end = rank_start + int(state.true_fsdp_flat_shard_numel)
-    param_start = int(entry.flat_offset)
-    param_end = param_start + int(entry.numel)
-    overlap_start = max(rank_start, param_start)
-    overlap_end = min(rank_end, param_end)
-    if overlap_end <= overlap_start:
-        return 0, 0
-    return overlap_start - rank_start, overlap_end - overlap_start
+    """Return this parameter's span within one packed rank buffer."""
+    return entry.flat_offset, entry.shard_numel
+
+
+def _unpack_flat_param(state, gathered, entry):
+    """Undo rank-major packing, removing padding only after joining rows."""
+    if getattr(state, "true_fsdp_world_size", 1) == 1:
+        return gathered[entry.flat_offset:entry.flat_offset + entry.numel].reshape(entry.shape)
+    rows = gathered.reshape((state.true_fsdp_world_size, state.true_fsdp_flat_shard_numel))
+    start, length = _flat_local_overlap(state, entry)
+    flat = rows[:, start:start + length].reshape((-1,))
+    return flat[:entry.numel].reshape(entry.shape)
 
 
 def _compute_shard(state, master_shard):
@@ -153,8 +156,9 @@ def _refresh_flat_entry_shards(state, *, api):
     for entry, shard in zip(
         state.true_fsdp_params, api._flat_entry_slices(state, state.true_fsdp_flat_shard)
     ):
+        # A parameter is an optimizer leaf even when it aliases a packed buffer.
+        shard = shard.detach()
         entry.shard = shard
-        entry.shard_numel = int(shard.shape[0]) if len(shard.shape) else int(entry.numel)
         api._mark_fsdp_param_var(shard, state, entry, "shard")
         if getattr(entry, "requires_grad", True):
             if shard.is_stop_grad():
@@ -176,9 +180,7 @@ def _unshard_module_params_impl(module, *, api):
         )
         state.true_fsdp_flat_full_param = full_flat
         for entry in state.true_fsdp_params:
-            full = common._slice_flat(full_flat, entry.flat_offset, entry.numel).reshape(
-                entry.shape
-            )
+            full = _unpack_flat_param(state, full_flat, entry)
             entry.full_param = full
             if not jt.flags.no_grad and entry.requires_grad:
                 entry.pending_full_params = getattr(entry, "pending_full_params", [])
@@ -297,100 +299,60 @@ def _execute_with_true_fsdp(module, orig_execute, *args, api, **kwargs):
         setattr(state, "true_fsdp_execute_depth", depth)
 
 
-def _init_true_fsdp_state_impl(module, state, params, *, world_size, rank, flat, api):
+def _init_true_fsdp_state_impl(module, state, params, *, world_size, rank, flat, api, shard_dim0=False):
     common = api.common
     if getattr(state, "true_fsdp_initialized", False):
         return state
     state.true_fsdp_module = module
     ws = world_size
     entries = []
-    total_numel = sum(common._param_numel(param) for _, _, _, param in params)
-    if flat and params and len({_jittor_dtype_name(param.dtype) for _, _, _, param in params}) == 1:
-        flat_shard_numel = common._ceil_div(total_numel, ws)
-        flat_padded_numel = flat_shard_numel * ws
-        flat_full = common._pad_flat(
-            jt.concat([common._flatten_var(param) for _, _, _, param in params], dim=0),
-            flat_padded_numel,
-        )
-        # A basic slice is a view: sync alone does not shrink its allocation
-        # or release the full parameter. Own only this rank's storage.
-        flat_shard = _materialize_initial_shard(
-            common._slice_flat(flat_full, rank * flat_shard_numel, flat_shard_numel)
-        )
-        offset = 0
-        for name, owner, attr, param in params:
-            numel = common._param_numel(param)
-            entries.append(
-                common.StateRecord(
-                    name=name,
-                    owner=owner,
-                    attr=attr,
-                    shape=tuple(int(x) for x in param.shape),
-                    dtype=param.dtype,
-                    numel=numel,
-                    padded_numel=numel,
-                    shard_numel=0,
-                    shard=None,
-                    full_param=None,
-                    flat_offset=offset,
-                    requires_grad=_parameter_requires_grad(param),
-                )
-            )
-            offset += numel
-        state.true_fsdp_initialized = True
-        state.true_fsdp_rank = rank
-        state.true_fsdp_world_size = ws
-        state.true_fsdp_params = entries
-        state.true_fsdp_flat = True
-        state.true_fsdp_flat_total_numel = total_numel
-        state.true_fsdp_flat_padded_numel = flat_padded_numel
-        state.true_fsdp_flat_shard_numel = flat_shard_numel
-        state.true_fsdp_flat_shard = api._mark_fsdp_param_var(flat_shard, state, None, "flat_shard")
-        if any(entry.requires_grad for entry in entries):
-            if state.true_fsdp_flat_shard.is_stop_grad():
-                state.true_fsdp_flat_shard.start_grad()
-        elif not state.true_fsdp_flat_shard.is_stop_grad():
-            state.true_fsdp_flat_shard.stop_grad()
-        api._refresh_flat_entry_shards(state)
-        for entry in entries:
-            object.__setattr__(entry.owner, entry.attr, entry.shard)
-        state.true_fsdp_unsharded = False
-        return state
-
-    state.true_fsdp_flat = False
+    flat = bool(flat and params and len({
+        _jittor_dtype_name(param.dtype) for _, _, _, param in params}) == 1)
+    local_parts = []
+    offset = 0
     for name, owner, attr, param in params:
+        shape = tuple(int(x) for x in param.shape)
         numel = common._param_numel(param)
-        shard_numel = common._ceil_div(numel, ws)
+        if (shard_dim0 or flat) and shape and shape[0]:
+            # Keep complete rows together. Padding belongs to each parameter,
+            # so every rank can pack the same local offsets into one collective.
+            shard_numel = common._ceil_div(shape[0], ws) * (numel // shape[0])
+        else:
+            shard_numel = common._ceil_div(numel, ws)
         padded_numel = shard_numel * ws
-        flat_full = common._pad_flat(common._flatten_var(param), padded_numel)
-        local = _materialize_initial_shard(
-            common._slice_flat(flat_full, rank * shard_numel, shard_numel)
+        padded = common._pad_flat(common._flatten_var(param), padded_numel)
+        local = common._slice_flat(padded, rank * shard_numel, shard_numel)
+        entry = common.StateRecord(
+            name=name, owner=owner, attr=attr, shape=shape, dtype=param.dtype,
+            numel=numel, padded_numel=padded_numel, shard_numel=shard_numel,
+            shard=None, full_param=None, requires_grad=_parameter_requires_grad(param),
         )
-        entries.append(
-            common.StateRecord(
-                name=name,
-                owner=owner,
-                attr=attr,
-                shape=tuple(int(x) for x in param.shape),
-                dtype=param.dtype,
-                numel=numel,
-                padded_numel=padded_numel,
-                shard_numel=shard_numel,
-                shard=local,
-                full_param=None,
-                requires_grad=_parameter_requires_grad(param),
-            )
-        )
-        api._mark_fsdp_param_var(local, state, entries[-1], "shard")
-        if entries[-1].requires_grad:
-            if local.is_stop_grad():
+        entries.append(entry)
+        if flat:
+            entry.flat_offset = offset
+            offset += shard_numel
+            local_parts.append(local)
+        else:
+            local = _materialize_initial_shard(local)
+            entry.shard = api._mark_fsdp_param_var(local, state, entry, "shard")
+            if entry.requires_grad:
                 local.start_grad()
-        elif not local.is_stop_grad():
-            local.stop_grad()
-        object.__setattr__(owner, attr, local)
+            object.__setattr__(owner, attr, local)
     state.true_fsdp_initialized = True
     state.true_fsdp_rank = rank
     state.true_fsdp_world_size = ws
     state.true_fsdp_params = entries
     state.true_fsdp_unsharded = False
+    state.true_fsdp_flat = flat
+    if flat:
+        flat_shard = _materialize_initial_shard(jt.concat(local_parts, dim=0))
+        state.true_fsdp_flat_total_numel = sum(e.numel for e in entries)
+        state.true_fsdp_flat_padded_numel = offset * ws
+        state.true_fsdp_flat_shard_numel = offset
+        state.true_fsdp_flat_shard = api._mark_fsdp_param_var(flat_shard, state, None, "flat_shard")
+        if any(entry.requires_grad for entry in entries):
+            flat_shard.start_grad()
+        api._refresh_flat_entry_shards(state)
+        for entry in entries:
+            object.__setattr__(entry.owner, entry.attr, entry.shard)
     return state
