@@ -48,7 +48,9 @@ def _values(x):
 def _check_work(work, async_op, value):
     if async_op:
         assert isinstance(work, dist.Work)
-        assert work.wait() is value
+        assert work.wait() is True
+        expected = value if isinstance(value, list) else [value]
+        assert all(a is b for a, b in zip(work.result(), expected, strict=True))
     else:
         assert work is None
 

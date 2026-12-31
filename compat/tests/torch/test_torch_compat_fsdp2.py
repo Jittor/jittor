@@ -1105,8 +1105,10 @@ class TestFSDP2Compat(unittest.TestCase):
             _test_capability.library_enabled("mpi", backend=jt),
         )
         self.assertFalse(is_backend_available("unknown"))
-        self.assertEqual(batch_isend_irecv([]), [])
-        self.assertEqual(P2POp(lambda: None, jt.ones(1), 0).peer, 0)
+        with self.assertRaises(IndexError):
+            batch_isend_irecv([])
+        with self.assertRaisesRegex(ValueError, "Invalid"):
+            P2POp(lambda: None, jt.ones(1), 0)
         self.assertFalse(symmetric_memory.is_symm_mem_enabled_for_group("world"))
         with self.assertRaisesRegex(RuntimeError, "unavailable"):
             symmetric_memory.enable_symm_mem_for_group("world")
