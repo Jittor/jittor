@@ -247,9 +247,7 @@ static inline bool has_blocking_fancy_wrapper_state(PyObject* obj) {
         return true;
     }
     PyTypeObject* tp = Py_TYPE(obj);
-    if (!is_canonical_plain_torch_type(tp, /*allow_param_and_buffer=*/true)
-            || !is_canonical_disabled_torch_function(tp)
-            || tp->tp_getattro != PyObject_GenericGetAttr) {
+    if (!tensor_type_dispatch_info(tp).is_canonical_plain_no_protocol(/*allow_param_and_buffer=*/true)) {
         return true;
     }
     static PyObject* k_wrapper_meta = PyUnicode_InternFromString("_torch_wrapper_meta");
@@ -271,11 +269,6 @@ static inline bool has_blocking_fancy_wrapper_state(PyObject* obj) {
             || !k_attr_force_cpu) {
         PyErr_Clear();
         return true;
-    }
-    if (tp != &PyjtVarHolder.ht_type) {
-        if (PyObject* attr = _PyType_Lookup(tp, k_wrapper_meta)) { if (attr != Py_None) return true; }
-        if (PyObject* attr = _PyType_Lookup(tp, k_jt_op_dispatch)) { if (attr != Py_None) return true; }
-        if (PyObject* attr = _PyType_Lookup(tp, k_torch_dispatch)) { if (attr != Py_None) return true; }
     }
     PyObject** dict_ptr = _PyObject_GetDictPtr(obj);
     if (!dict_ptr || !*dict_ptr) return false;
