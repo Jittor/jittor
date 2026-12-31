@@ -105,23 +105,33 @@ class GradScaler(_NativeGradScaler):
             dtype = var_dtype_name(outputs)
             if outputs.ndim == 0 and dtype in ("float16", "bfloat16"):
                 outputs = outputs.float32()
-            elif dtype == "float16":
-                # A device scale is a typed scalar, unlike a weak Python
-                # number. Keep captured scale updates connected to the graph.
-                device = _device_type_name(outputs.device)
-                if self._on_device():
-                    scale = self._device_state(outputs)[0].reshape(())
-                elif device == "cuda":
-                    from jittor._core.var import placement_scope_like
-                    with placement_scope_like(outputs), jt.flag_scope(amp_reg=0):
-                        scale = jt.array(np.array(self._scale, np.float32)).reshape(()).stop_grad()
-                else:
-                    scale = self._scale
-                # CUDA promotes the 0-D coefficient to the vector dtype.
-                # Native Vars otherwise promote the entire product to FP32.
-                if device == "cuda":
-                    scale = scale.float16()
+                dtype = "float32"
+            if self._on_device():
+                # Reshaping a native state Var can create a trainable leaf.
+                # Expose a stopped Tensor view so replay reads the same storage
+                # without turning a constant scale into a gradient source.
+                from .context import get_install_context
+                from .frontend import tensor_as_subclass
+                value = self._device_state(outputs)[0].reshape(()).stop_grad()
+                tensor = get_install_context(jt).target_namespace.Tensor
+                scale = tensor_as_subclass(value, tensor)
+                if dtype == "float16" and _device_type_name(outputs.device) == "cuda":
+                    scale = scale.float16().stop_grad()
                 return outputs * scale
+            if dtype in ("float16", "bfloat16"):
+                device = _device_type_name(outputs.device)
+                if device == "npu":
+                    from .context import get_install_context
+                    torch = get_install_context(jt).target_namespace
+                    return outputs * torch.tensor(self._scale, dtype=torch.float32, device=outputs.device)
+                if dtype == "float16":
+                    if device == "cuda":
+                        from jittor._core.var import placement_scope_like
+                        with placement_scope_like(outputs), jt.flag_scope(amp_reg=0):
+                            value = jt.array(np.array(self._scale, np.float32)).reshape(())
+                            scale = value.float16().stop_grad()
+                        return outputs * scale
+                    return outputs * self._scale
             return super().scale(outputs)
         if isinstance(outputs, (list, tuple)):
             return type(outputs)(self.scale(item) for item in outputs)

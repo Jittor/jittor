@@ -1475,6 +1475,7 @@ bool commit_shared_updates(const vector<VarHolder*>& targets,
                 || target->dtype() != source->dtype()
                 || !target->is_contiguous() || !source->is_contiguous())
             return false;
+        targets[i]->check_inplace_autograd();
     }
     for (size_t i=0; i<targets.size(); ++i)
         targets[i]->copy_into(sources[i], false);
@@ -1543,12 +1544,9 @@ bool VarHolder::try_fill_bool_cuda(bool value) {
             || !var->placement.explicit_backend || var->placement.device.backend != byte_fill_backend)
         return false;
     ExecutorEntryScope entry;
-    if (var->device_id != current_device() || (view && !storage_view_is_physical())
+    if (var->device_id != current_device() || !storage_views_are_physical()
             || (var->allocator && !var->allocator->is_cuda()))
         return false;
-    auto* base = view && view->base ? view->base : this;
-    for (auto* record = base->views; record; record = record->next)
-        if (!record->owner->storage_view_is_physical()) return false;
 
     // A self-copy preserves prior readers, materializes the destination and
     // records one mutation. It never copies bytes or rebinds the storage.
@@ -1580,12 +1578,9 @@ bool VarHolder::try_fill_zero_cuda() {
             && dt != ns_uint8 && dt != ns_bool && dt != ns_complex64 && dt != ns_complex128)
         return false;
     ExecutorEntryScope entry;
-    if (var->device_id != current_device() || (view && !storage_view_is_physical())
+    if (var->device_id != current_device() || !storage_views_are_physical()
             || (var->allocator && !var->allocator->is_cuda()))
         return false;
-    auto* base = view && view->base ? view->base : this;
-    for (auto* record = base->views; record; record = record->next)
-        if (!record->owner->storage_view_is_physical()) return false;
 
     // A self-copy preserves prior readers, materializes the destination and
     // records one mutation; the zero memset is stream-ordered with no sync_all.
@@ -2565,6 +2560,15 @@ bool VarHolder::same_step_storage(VarHolder* other) {
 bool VarHolder::storage_view_is_physical() {
     if (!view || !view->physical_storage) return false;
     return !view->base || shares_physical_storage(var, view->base->var);
+}
+
+bool VarHolder::storage_views_are_physical() {
+    if (!PREDICT_BRANCH_NOT_TAKEN(view || views)) return true;
+    if (view && !storage_view_is_physical()) return false;
+    auto* base = view && view->base ? view->base : this;
+    for (auto* record = base->views; record; record = record->next)
+        if (!record->owner->storage_view_is_physical()) return false;
+    return true;
 }
 
 static bool autograd_alias_reaches(VarHolder* holder, VarHolder* base) {

@@ -720,6 +720,19 @@ def test_incremental_flash_attention_uses_launcher_and_keeps_cache_cleanup():
     assert "syncRun();" not in forward
 
 
+def test_adamw_list_does_not_retry_the_declined_ascendc_launch():
+    native = (ROOT / "backends/acl/kernels/native/adamw_op_acl.cc").read_text()
+    direct = native.index("bool acl_try_fused_adamw_op(")
+    runner = native.index("void AdamWListOpRunner::executeOp(")
+    eager = native.index("bool acl_fast_fused_adamw(")
+    dispatch = native[direct:runner]
+    assert dispatch.count("requires_ordered_updates()") == 1
+    assert dispatch.index("requires_ordered_updates()") < dispatch.index("ascendc_adamw_enabled()")
+    assert native[direct:runner].count("launch_ascendc_adamw_locked(") == 1
+    assert "launch_ascendc_adamw_locked(" not in native[runner:eager]
+    assert "aclnnApplyAdamWV2GetWorkspaceSize" in native[runner:eager]
+
+
 def test_adamw_list_uses_async_launcher_and_keeps_loop_sync_point():
     source = (ROOT / "backends/acl/kernels/native/adamw_op_acl.cc").read_text()
     assert "aclnnApplyAdamWV2GetWorkspaceSize" in source
@@ -999,3 +1012,80 @@ int main() {
     assert result.returncode == 0, result.stderr
     result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
+
+
+def test_adamw_single_tensor_preparation_failure_cannot_retry_partial_step(tmp_path):
+    """Inject ACL errors into the real single-tensor loop without a device."""
+    import os
+    import shlex
+    import subprocess
+
+    native = (ROOT / "backends/acl/kernels/native/adamw_op_acl.cc").read_text()
+    begin = native.index("auto ensure_adamw_ws =")
+    workspace = native[begin:native.index("if (!small_f32.empty())", begin)]
+    begin = native.index("for (int i : single_idx)", begin)
+    loop = native[begin:native.index("int acl_fast_clip_grad_norm(", begin)]
+    code = r"""
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+struct aclTensor {};
+struct aclOpExecutor {};
+struct Pool { void* workspace = nullptr; uint64_t workspace_cap = 0; };
+constexpr int ACL_SUCCESS = 0, ACL_FORMAT_ND = 0, ACL_MEM_MALLOC_HUGE_FIRST = 0;
+enum Fault { Descriptor, Query, Allocation, Launch };
+int launches, fail_row;
+Fault fault;
+bool fail(Fault point) { return fault == point && launches == fail_row; }
+
+aclTensor* aclCreateTensor(...) { return fail(Descriptor) ? nullptr : new aclTensor; }
+int aclDestroyTensor(aclTensor* tensor) { delete tensor; return 0; }
+int aclnnApplyAdamWV2GetWorkspaceSize(
+    aclTensor*, aclTensor*, aclTensor*, void*, aclTensor*, aclTensor*,
+    float, float, float, float, float, bool, bool, uint64_t* size, aclOpExecutor**) {
+    *size = launches + 1;
+    return fail(Query);
+}
+int aclrtMalloc(void** ptr, uint64_t, int) { *ptr = &launches; return fail(Allocation); }
+int aclrtFree(void*) { return 0; }
+int aclrtSynchronizeStream(int) { return 0; }
+int aclnnApplyAdamWV2(...) {
+    if (fail(Launch)) return 1;
+    ++launches;
+    return 0;
+}
+bool submit(std::vector<uint8_t>& attempted) {
+    Pool pool, *st = &pool;
+    const int stream = 0, acl_dt = 0, count = 2;
+    float lr_f = 0, b1_f = 0, b2_f = 0, wd_f = 0, eps_f = 0;
+    int64_t numels[] = {16, 32};
+    void *p_ptrs[2]{}, *m_ptrs[2]{}, *v_ptrs[2]{}, *g_ptrs[2]{};
+    std::unique_ptr<aclTensor> stepTensor(new aclTensor);
+    std::vector<int> single_idx{0, 1}, small_f32;
+""" + workspace + loop + r"""
+int main() {
+    for (auto f : {Descriptor, Query, Allocation, Launch}) {
+        for (int row : {0, 1}) {
+            launches = 0;
+            fault = f;
+            fail_row = row;
+            std::vector<uint8_t> attempted(2);
+            bool threw = false;
+            try { bool accepted = submit(attempted); assert(!accepted); }
+            catch (const std::runtime_error&) { threw = true; }
+            assert(launches == row);
+            assert(threw == (row == 1 || f == Launch));
+            assert(attempted[0] == (row == 1 || f == Launch));
+            assert(attempted[1] == (row == 1 && f == Launch));
+        }
+    }
+}
+"""
+    exe = tmp_path / "adamw_fault"
+    subprocess.run([*shlex.split(os.environ.get("CXX", "c++")), "-std=c++17",
+                    "-x", "c++", "-", "-o", str(exe)], input=code, text=True, check=True)
+    subprocess.run([str(exe)], check=True)

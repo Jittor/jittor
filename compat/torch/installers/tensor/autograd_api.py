@@ -199,12 +199,22 @@ def _get_autograd_mod():
     return _CACHED_AUTOGRAD_MOD
 
 
+def _accumulate_existing_grad(previous, grad, create_graph):
+    # Higher derivatives need a new edge. First-order accumulation writes
+    # through the original storage so external aliases observe the update.
+    if create_graph:
+        return previous + grad
+    with _owner.jt.no_grad():
+        previous.add_(grad)
+    return previous
+
+
 def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
     # Replicate the grad-storage half of jittor's Optimizer.backward() but
     # from an already-computed {id(param): grad} map (so a SINGLE jt.grad
     # pass feeds every optimizer + every leaf — no N-times-repeated backward).
     # Tolerates a param whose shape changed (3DGS densify replaces params) by
-    # replacing — not .update()-ing — the stored grad Var.
+    # replacing the stored grad Var.
     if filled_param_ids is None:
         filled_param_ids = set()
     # The common zero_grad()/backward() cycle publishes into empty slots.
@@ -221,7 +231,10 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
             _get_adam_metadata_protocol(), _FRESH_GRAD_PROTOCOL,
         )
         if published:
-            _finish_opt_gradient_publication(opt)
+            # The native batch only accepts an initially empty set and
+            # can succeed with zero rows when all groups are empty.
+            if filled_param_ids:
+                _finish_opt_gradient_publication(opt)
             return
     can_fast_add = (
         not create_graph
@@ -241,11 +254,12 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
     default_grad_slot = _FRESH_GRAD_PROTOCOL[2]
     default_state_cls = _FRESH_GRAD_PROTOCOL[0]
     default_tensor_prop = _FRESH_GRAD_PROTOCOL[3]
+    # An idle group must not acquire slots. A shared parameter still
+    # needs a slot in each participating optimizer, even on a repeat visit.
+    changed = False
     for pg in param_groups:
         grads_list = pg.get("grads")
-        if grads_list is None:
-            grads_list = pg["grads"] = [None] * len(pg["params"])
-        g_len = len(grads_list)
+        g_len = 0 if grads_list is None else len(grads_list)
         for i, p in enumerate(pg["params"]):
             pid = id(p)
             g = grad_get(pid)
@@ -253,6 +267,10 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
                 continue
             if not isinstance(p, _NativeVar) or not p.requires_grad:
                 continue
+            changed = True
+            if grads_list is None:
+                g_len = len(pg["params"])
+                grads_list = pg["grads"] = [None] * g_len
             if pid in filled_param_ids:
                 while g_len <= i:
                     grads_list.append(None)
@@ -260,7 +278,17 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
                 grads_list[i] = getattr(p, "_torch_grad", None)
                 continue
             existing = grads_list[i] if i < g_len else None
-            if (can_fast_add and type(existing) is not type(None)
+            if has_sparse_grad and getattr(g, "is_sparse", False):
+                if existing is None:
+                    existing = getattr(p, "_torch_grad", None)
+                if existing is None:
+                    stored = g
+                elif getattr(existing, "is_sparse", False):
+                    existing += g
+                    stored = existing
+                else:
+                    raise RuntimeError("Trying to accumulate a sparse gradient into a dense gradient")
+            elif (can_fast_add and type(existing) is not type(None)
                     and isinstance(existing, _NativeVar)
                     and existing.shape == g.shape
                     and fast_add(existing, g, 1.0)):
@@ -273,37 +301,15 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
                     continue
                 stored = existing
             else:
-                if getattr(g, "is_sparse", False):
-                    if existing is None:
-                        existing = getattr(p, "_torch_grad", None)
-                    if existing is None:
-                        stored = g
-                    elif getattr(existing, "is_sparse", False):
-                        existing += g
-                        stored = existing
-                    else:
-                        raise RuntimeError("Trying to accumulate a sparse gradient into a dense gradient")
+                if not create_graph and not g.is_stop_grad():
+                    g = g.stop_grad()
+                if not isinstance(existing, _NativeVar):
+                    existing = getattr(p, "_torch_grad", None)
+                if getattr(existing, "is_sparse", False):
+                    raise RuntimeError("Trying to accumulate a dense gradient into a sparse gradient")
+                if isinstance(existing, _NativeVar) and existing.shape == g.shape:
+                    stored = _accumulate_existing_grad(existing, g, create_graph)
                 else:
-                    if not create_graph and not g.is_stop_grad():
-                        g = g.stop_grad()
-                    if not isinstance(existing, _NativeVar):
-                        existing = getattr(p, "_torch_grad", None)
-                    if getattr(existing, "is_sparse", False):
-                        raise RuntimeError("Trying to accumulate a dense gradient into a sparse gradient")
-                if not getattr(g, "is_sparse", False) and isinstance(existing, _NativeVar) and existing.shape == g.shape:
-                    if create_graph:
-                        stored = existing + g
-                    else:
-                        # zero_grad(set_to_none=False) already zeroes existing in
-                        # place; accumulating here preserves any manual .grad edits
-                        # performed after zero_grad(set_to_none=False).
-                        if can_fast_add and fast_add(existing, g, 1.0):
-                            stored = existing
-                        else:
-                            g = existing + g
-                            existing.update(g)
-                            stored = existing
-                elif not getattr(g, "is_sparse", False):
                     stored = g
             if i >= g_len:
                 while g_len <= i:
@@ -317,7 +323,8 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
                 if getattr(p, "_torch_grad", None) is not stored:
                     object.__setattr__(p, "_torch_grad", stored)
             filled_add(pid)
-    _finish_opt_gradient_publication(opt)
+    if changed:
+        _finish_opt_gradient_publication(opt)
 
 
 def _finish_opt_gradient_publication(opt):
@@ -652,24 +659,15 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
                     elif getattr(prev, "is_sparse", False):
                         raise RuntimeError("Trying to accumulate a dense gradient into a sparse gradient")
                     else:
-                        if create_graph:
-                            object.__setattr__(p, "_torch_grad", prev + gr)
-                        else:
-                            with _owner.jt.no_grad():
-                                prev.add_(gr)
+                        stored = _accumulate_existing_grad(prev, gr, create_graph)
+                        if stored is not prev:
+                            object.__setattr__(p, "_torch_grad", stored)
         # fill each optimizer's pg["grads"] so its step(loss=None) consumes them
         if _fsdp2_backward is not None and fsdp_opts:
             _fsdp2_backward.fill_fsdp_optimizer_grads_from_grad_map(fsdp_opts, grad_by_id)
-        multi_opt = len(opts) > 1
         for o in opts:
             if _fsdp2_backward is not None and id(o) in fsdp_opt_ids \
                     and not _fsdp2_backward.optimizer_has_non_fsdp_params(o):
-                continue
-            if (inputs is not None or multi_opt) and not any(
-                id(p) in grad_by_id
-                for pg in getattr(o, "param_groups", ())
-                for p in pg.get("params", ())
-            ):
                 continue
             _fill_opt_grads(o, grad_by_id, filled_param_ids, create_graph=_cg)
         # DDP's synchronisation point, deliberately here rather than next to
@@ -901,21 +899,12 @@ def _grad_set(self, value):
                         if isinstance(grad_map, dict) and grad_map:
                             grad_map.pop(pid, None)
                         continue
-                    grads = pg0.get("grads")
-                    if grads is None:
-                        grads = [None] * len(pl0)
-                        pg0["grads"] = grads
+                    # Clear through the same slot writer as plain groups so
+                    # p.grad = None never allocates or extends a gradient list.
                     if type(slot) is int:
-                        while len(grads) <= slot:
-                            grads.append(None)
-                        grads[slot] = value
+                        slots = ((pg0, slot),)
                     else:
-                        for i in slot:
-                            while len(grads) <= i:
-                                grads.append(None)
-                            grads[i] = value
-                    changed = True
-                    slots = ()
+                        slots = ((pg0, i) for i in slot)
                 elif type(pl0) is list and len(pl0) <= 8:
                     if len(pl0) == 1:
                         if pl0[0] is self:

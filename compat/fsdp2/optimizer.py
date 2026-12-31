@@ -10,6 +10,7 @@ from . import common, grad_sync, shard
 from .. import optimizer_kinds
 from ..diagnostics import EXPECTED, swallowed
 from ..torch.tensor_state import get_tensor_state
+from ..torch.optimizer_adam import _check_adam_writes
 from ..torch.optimizer_api import (
     _sync_adam_group_params,
     _torch_param_steps as _optimizer_param_steps,
@@ -226,6 +227,11 @@ def _optimizer_kind(opt):
     return optimizer_kinds.kind_of(opt, require_unmodified_step=True)
 
 
+def _shard_gradient(grads, i, param):
+    grad = grads[i] if i < len(grads) else None
+    return grad if isinstance(grad, jt.Var) else getattr(param, "_torch_grad", None)
+
+
 def optimizer_step(opt, loss=None, retain_graph=False, *, native_kind=None):
     """Apply one torch-style optimizer step for FSDP-managed parameters.
 
@@ -257,6 +263,10 @@ def optimizer_step(opt, loss=None, retain_graph=False, *, native_kind=None):
         raise ValueError("FSDP native optimizer adapter does not match its base algorithm")
     if kind not in _SHARDED_KINDS:
         raise NotImplementedError(_unsupported_optimizer_message(opt, kind))
+    if kind in ("adam", "adamw"):
+        # This path can update a shard before the ordinary step sees another
+        # group's missing state or a read-only moment.
+        _check_adam_writes(opt, grad_at=_shard_gradient)
     # FSDP takes the native optimizer step path directly, so it bypasses the
     # regular Optimizer.pre_step() hook that realigns lazily-created state
     # buffers after a parameter moves between CPU and CUDA. Keep moment and
@@ -269,10 +279,7 @@ def optimizer_step(opt, loss=None, retain_graph=False, *, native_kind=None):
         for i, param in enumerate(pg.get("params", [])):
             if not shard.is_fsdp_managed_param(param):
                 continue
-            grad = grads[i] if i < len(grads) else None
-            if not isinstance(grad, jt.Var):
-                grad = getattr(param, "_torch_grad", None)
-            if isinstance(grad, jt.Var):
+            if isinstance(_shard_gradient(grads, i, param), jt.Var):
                 has_fsdp_grad = True
                 break
         if has_fsdp_grad:
@@ -362,9 +369,7 @@ def optimizer_step(opt, loss=None, retain_graph=False, *, native_kind=None):
                     st_c, en_c = shard._fsdp_param_entry(p_cand)
                     if st_c is None:
                         continue
-                    g_c = grads[idx_i] if idx_i < len(grads) else None
-                    if not isinstance(g_c, jt.Var):
-                        g_c = getattr(p_cand, "_torch_grad", None)
+                    g_c = _shard_gradient(grads, idx_i, p_cand)
                     if not isinstance(g_c, jt.Var):
                         continue
                     p_s = en_c.shard
@@ -437,9 +442,7 @@ def optimizer_step(opt, loss=None, retain_graph=False, *, native_kind=None):
             state, entry = shard._fsdp_param_entry(param)
             if state is None:
                 continue
-            grad = grads[i] if i < len(grads) else None
-            if not isinstance(grad, jt.Var):
-                grad = getattr(param, "_torch_grad", None)
+            grad = _shard_gradient(grads, i, param)
             if not isinstance(grad, jt.Var):
                 continue
             param_steps[i] = int(param_steps[i]) + 1

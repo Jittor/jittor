@@ -4,19 +4,19 @@ through a call-time import of that module: ``optimizer_api`` imports this one,
 and an import at module level here would put both on an import-time cycle.
 """
 from contextlib import nullcontext
+from functools import partial
 import jittor as jt
-from types import GetSetDescriptorType
-from weakref import getweakrefcount
+from types import GetSetDescriptorType, MethodType
 from jittor.optim.algorithms.adam import adam_update, _cuda_adam_updates, _supports_cuda_adam
 from jittor.optim.base import _effective_device, _update_preserve_dtype
 from jittor._runtime import dispatch as _dispatch
+from jittor.optim.algorithms.adam import apply_adam_update
 from .context import get_install_context
 from . import tensor_object_state as _tensor_object_state
 from .installers.tensor.method_api import (
     _optimizer_write_scope, _optimizer_update, _optimizer_update_many,
 )
 from .installers.tensor.autograd_api import _grad_set, _rg_get
-from .tensor_state import get_tensor_state
 from ..diagnostics import EXPECTED, swallowed
 _TENSOR_OBJECT_STATE = _tensor_object_state.TensorObjectState
 _ORIG_GRAD_SLOT = _tensor_object_state._GRAD_PUBLICATION_PROTOCOL[1]
@@ -24,6 +24,7 @@ _ORIG_GRAD_FGET_CODE = _tensor_object_state._GRAD_PUBLICATION_PROTOCOL[2]
 _ORIG_GRAD_FGET_CLOSURE = _tensor_object_state._GRAD_PUBLICATION_PROTOCOL[3]
 _ORIG_GRAD_FSET_CODE = _tensor_object_state._GRAD_PUBLICATION_PROTOCOL[4]
 _ORIG_GET_STATE = _tensor_object_state._GRAD_PUBLICATION_PROTOCOL[6]
+_ORIG_PRE_STEP = jt.optim.Optimizer.pre_step
 _ORIG_OPTIMIZER_UPDATE = _optimizer_update
 _ORIG_OPTIMIZER_UPDATE_MANY = _optimizer_update_many
 def _grad_slot_protocol_intact(frontend, *, check_grad_setter=False):
@@ -47,70 +48,6 @@ def _grad_slot_protocol_intact(frontend, *, check_grad_setter=False):
             if not isinstance(gprop, property) or gprop.fset is not _grad_set:
                 return False
     return True
-def _can_fast_clear_grads(opt, frontend):
-    if _grad_slot_protocol_intact(frontend, check_grad_setter=True):
-        return (frontend.Tensor, frontend.nn.Parameter)
-    return ()
-def _clear_module_grad_slots(params, canonical_types):
-    """Clear stock gradient slots only for parameters in this module."""
-    states = {}
-    for p in params:
-        if type(p) not in canonical_types:
-            return False
-        attrs = p.__dict__
-        if "_jittor_fsdp2_entry" in attrs:
-            return False
-        state = attrs.get("_torch_object_state")
-        if state is None and "_torch_grad" not in attrs:
-            continue
-        if type(state) is not _TENSOR_OBJECT_STATE:
-            return False
-        grad = state.grad
-        if grad is not None:
-            # A finalizer can replace a child before its turn in the walk.
-            if type(grad) not in canonical_types or getweakrefcount(grad):
-                return False
-            states[id(p)] = state
-    if not states:
-        return True
-    # Re-read groups on every call so parameter replacements, aliases and
-    # multiple optimizers are all reflected. Invalidate each index just once.
-    for ref in get_tensor_state(jt).active_optimizers:
-        opt = ref() if callable(ref) else ref
-        if opt is None:
-            continue
-        changed = False
-        for group in opt.param_groups:
-            grads = group.get("grads")
-            for i, p in enumerate(group["params"]):
-                if id(p) in states:
-                    if grads is not None and i < len(grads):
-                        grads[i] = None
-                    changed = True
-        if changed:
-            object.__setattr__(opt, "_grad_map", {})
-            object.__setattr__(opt, "_torch_backward_advanced_n_step", False)
-    for state in states.values():
-        state.grad = None
-    return True
-def _fast_clear_param_grads(params, canonical_types):
-    for param in params:
-        if type(param) in canonical_types:
-            pdict = param.__dict__
-            if "_jittor_fsdp2_entry" not in pdict:
-                state = pdict.get("_torch_object_state")
-                if type(state) is _TENSOR_OBJECT_STATE:
-                    state.grad = None
-                    continue
-                if state is None and "_torch_grad" not in pdict:
-                    continue
-        if not isinstance(param, jt.Var):
-            continue
-        try:
-            param.grad = None
-        except (AttributeError, TypeError) as exc:
-            swallowed("torch/optimizers.py _zero_grad_compat: _p.grad = _value", exc)
-            object.__setattr__(param, "_torch_grad", None)
 _NATIVE_SHAPE = jt.core.Var.__dict__["shape"]
 _NATIVE_GETATTRIBUTE = jt.core.Var.__getattribute__
 _NATIVE_REQUIRES_GRAD = jt.core.Var.__dict__["requires_grad"]
@@ -220,13 +157,13 @@ class _AdamStep:
         return int(self) == int(other)
 
     def set(self, value):
-        self.value = value
         if self.counter is not None:
             with jt.no_grad():
                 if type(self.counter) is jt.Var:
                     self.counter._copy_into(jt.full_like(self.counter, value))
                 else:
                     self.counter.fill_(value)
+        self.value = value
 
 class _AdamSteps(list):
     """Native step bookkeeping backed by Torch's mutable scalar state.
@@ -347,8 +284,6 @@ def _adam_metadata_batch(group, grads, steps, advance=False):
         (jt.core.Var, frontend.Tensor, frontend.nn.Parameter),
         _ADAM_METADATA_PROTOCOL, advance)
 
-_update_in_target_dtype = _update_preserve_dtype
-
 def _cuda_adamw_fe_false(pg, grads, steps, lr, b0, b1, wd, eps, group_decoupled=True):
     from jittor.backends.cuda.kernels.optim import fused_adamw_cuda as _f
     return _f._try_cuda_adamw_foreach_false(
@@ -422,6 +357,40 @@ def _get_step_capture():
         _CACHED_STEP_CAPTURE = _mod
     return _CACHED_STEP_CAPTURE
 
+
+def _published_grad(grads, i, param):
+    return getattr(param, "_torch_grad", None)
+
+
+def _check_adam_writes(opt, *, grad_at=None):
+    """Check active state and destinations before moving buffers or advancing steps."""
+    _get_opt_api()._validate_active_state(opt, grad_at=grad_at)
+    for group in opt.param_groups:
+        targets = group["params"], group["m"], group["values"]
+        steps = group.get("_torch_steps")
+        if not jt.core._optimizer_may_write_inference(targets, steps, _AdamStep):
+            continue
+        steps = steps or ()
+        # Only tagged destinations or noncanonical metadata need Python.
+        # Gradients are read-only and inactive rows have no writes.
+        grads = group.get("grads") or ()
+        for i, (p, m, v) in enumerate(zip(*targets)):
+            step = steps[i] if i < len(steps) else None
+            counter = step.counter if isinstance(step, _AdamStep) else step
+            for target in (p, m, v, counter):
+                if not isinstance(target, jt.Var) or not jt.core.Var._is_inference(target):
+                    continue
+                if grad_at is not None:
+                    g = grad_at(grads, i, p)
+                else:
+                    g = grads[i] if i < len(grads) else None
+                if isinstance(g, jt.Var) and p.requires_grad and g.shape == p.shape:
+                    if grad_at is None:
+                        jt.flags.node_order = 0
+                    jt.core.Var._check_inplace_autograd(target)
+                break
+
+
 def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay):
     _api = _get_opt_api()
     for group in self.param_groups:
@@ -461,7 +430,14 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
             return native_fsdp_loss if native_fsdp_loss is not None else loss
         _fsdp2_step.clear_fsdp_optimizer_grads(self)
     pre_step_loss = None if closure is not None and _api._optimizer_has_ready_grads(self) else loss
-    self.pre_step(pre_step_loss, retain_graph)
+    # Native pre_step can move state in place, changing its storage identity.
+    # Without a backward or custom hook the live grad already decides eligibility.
+    pre_step = self.pre_step
+    check_before_move = (pre_step_loss is None and closure is None and _fsdp2_step is None
+                         and type(pre_step) is MethodType and pre_step.__func__ is _ORIG_PRE_STEP)
+    if check_before_move:
+        _check_adam_writes(self, grad_at=_published_grad)
+    pre_step(pre_step_loss, retain_graph)
     if loss is None or closure is not None:
         # ZeRO-3 sets a flat parameter's grad before temporarily rebinding its
         # optimizer group. The tensor owns the current grad; an old group slot
@@ -500,7 +476,8 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
             object.__setattr__(
                 self, "_torch_backward_advanced_n_step", False)
         return native_fsdp_loss if native_fsdp_loss is not None else loss
-    _api._validate_active_state(self)
+    if not check_before_move:
+        _check_adam_writes(self)
     step_capture = _get_step_capture()
     if not getattr(self, "_torch_backward_advanced_n_step", False):
         self.n_step = int(getattr(self, "n_step", 0)) + 1
@@ -705,8 +682,9 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
             continue
         scalar_adamw = (group_decoupled and fused is not True
                         and (foreach is False or (foreach is None and fused is False)))
-        single = (len(pg["params"]) == 1 and not step_capture.active()
-                  and not step_capture.tracing())
+        single = len(pg["params"]) == 1 and not step_capture.active() and not step_capture.tracing()
+        write_variance = (_api._write_adamw_variance if group_decoupled and fused is not True
+                          and foreach is not True else None)
         with nullcontext() if single else _optimizer_write_scope():
             for i, (p, g, v, m) in enumerate(zip(
                     pg["params"], grads, pg["values"], pg["m"])):
@@ -722,16 +700,19 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                     _ordered_adamw_update(p, g, m, v, param_steps, i, lr, b0, b1, weight_decay, eps, maximize)
                     continue
                 param_steps[i] = int(param_steps[i]) + 1
-                _api._update_in_target_dtype(p, adam_update(
-                    p, -g if pg.get("maximize", False) else g, v, m,
-                    lr=lr, eps=eps, weight_decay=weight_decay,
-                    betas=(b0, b1), step=param_steps[i],
-                    decoupled_weight_decay=group_decoupled,
-                    torch_math=True, scalar_adamw=scalar_adamw,
-                    variance_writer=(_api._write_adamw_variance
-                                     if group_decoupled and fused is not True
-                                     and foreach is not True else None),
-                ), count_decay)
+                grad = -g if pg.get("maximize", False) else g
+                if (_api._jittor_dtype_name(p.dtype) == "bfloat16" and all(
+                        _class_descriptor(type(t), "_optimizer_update") is _ORIG_OPTIMIZER_UPDATE for t in (p, v, m))):
+                    apply_adam_update(p, grad, v, m, lr=lr, eps=eps, weight_decay=weight_decay, betas=(b0, b1),
+                                      step=param_steps[i], torch_math=True, scalar_adamw=scalar_adamw,
+                                      decoupled_weight_decay=group_decoupled, variance_writer=write_variance,
+                                      parameter_writer=partial(_api._update_in_target_dtype, count_decay=count_decay))
+                else:
+                    _api._update_in_target_dtype(p, adam_update(
+                        p, grad, v, m, lr=lr, eps=eps, weight_decay=weight_decay,
+                        betas=(b0, b1), step=param_steps[i], decoupled_weight_decay=group_decoupled,
+                        torch_math=True, scalar_adamw=scalar_adamw, variance_writer=write_variance,
+                    ), count_decay)
                 try:
                     if was_trainable and p.is_stop_grad():
                         p.start_grad()

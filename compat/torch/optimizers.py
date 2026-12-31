@@ -188,11 +188,7 @@ def _install_optimizers(g, registry=None):
         Base.state_dict = _state_dict_torch
         Base.load_state_dict = _load_state_dict_torch
         Base._torch_state_dict_wrapped = True
-    # torch's Optimizer.zero_grad accepts set_to_none=; jittor's rejects the kwarg.
-    if not getattr(Base, "_torch_zero_grad_wrapped", False):
-        _orig_zero = Base.zero_grad
-        Base.zero_grad = _zero_grad_compat
-        Base._torch_zero_grad_wrapped = True
+    Base.zero_grad = _zero_grad_compat
     # Native Optimizer.backward() advances n_step; tensor.backward() below does
     # not. Record which spelling produced the ready gradient so a subsequent
     # torch-style step() advances the counter exactly once in either case.
@@ -279,7 +275,6 @@ def _install_optimizers(g, registry=None):
         '_orig_backward': locals().get('_orig_backward'),
         '_orig_init': locals().get('_orig_init'),
         '_orig_lsd': locals().get('_orig_lsd'),
-        '_orig_zero': locals().get('_orig_zero'),
     })
     register_api_bindings(_optim, "torch.optim",
         ("Optimizer", "SGD", "Adam", "AdamW", "RMSprop", "Adan"),

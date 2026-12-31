@@ -1,5 +1,8 @@
 #include "ops/composite/fused_adamw_op.h"
 #include "core/var.h"
+#ifndef JIT
+#include "runtime/tensor_access.h"
+#endif
 #ifdef JIT_cuda
 #include "ops/composite/adamw_lerp.h"
 #endif
@@ -75,6 +78,40 @@ void FusedAdamwOp::infer_shape() {
         written.insert(written.end(), variances.begin(), variances.end());
         order_after_readers(this, written);
     }
+}
+
+bool FusedAdamwOp::requires_ordered_updates() const {
+    // DLPack imports can alias even when every Var and starting pointer is
+    // distinct. Inspect the actual buffers after allocation, including live
+    // step metadata and any output that was not bound in place.
+    vector<TensorAccess> spans;
+    spans.reserve(1 + 4 * parameters.size());
+    auto read = [&](Var* v) { spans.emplace_back(v->mem_ptr, v->size, 1, false); };
+    auto update = [&](Var* input, Var* output) {
+        if (input->mem_ptr != output->mem_ptr) read(input);
+        spans.emplace_back(output->mem_ptr, output->size, 1, true);
+    };
+    auto row = [&](size_t i) {
+        update(parameters[i], new_parameters[i]);
+        update(moments[i], new_moments[i]);
+        update(variances[i], new_variances[i]);
+        read(gradients[i]);
+    };
+    read(step);
+    for (size_t i = 0; i < parameters.size(); ++i) row(i);
+    if (!has_overlapping_writes(spans.data(), spans.size())) return false;
+
+    // Ordering rows cannot resolve a conflict inside one update. Validate
+    // every row before the first launch so a later error cannot partially
+    // update an earlier parameter.
+    for (size_t i = 0; i < parameters.size(); ++i) {
+        spans.clear();
+        read(step);
+        row(i);
+        USER_CHECK(!has_overlapping_writes(spans.data(), spans.size()))
+            << "overlapping storage within fused_adamw update" << i;
+    }
+    return true;
 }
 
 void FusedAdamwOp::jit_prepare(JK& jk) {
@@ -637,6 +674,7 @@ __global__ void __launch_bounds__(Threads) fused_adamw_kernel(
 } // namespace
 
 void FusedAdamwOp::jit_run() {
+    const bool serial = requires_ordered_updates();
     const StepT* step_ptr = step->ptr<StepT>();
 #if !defined(IS_ROCM) || !defined(BF16_STAGED)
     const bool lr_in_step = step->num >= 2;
@@ -738,7 +776,7 @@ void FusedAdamwOp::jit_run() {
         if (!numel) continue;
         const int64 need = (numel + elements_per_block - 1) / elements_per_block;
         // One launch's grid stays within int range and the table stays full.
-        if (launch.count == kTensors || blocks + need > (int64)(1 << 30)) flush();
+        if (serial || launch.count == kTensors || blocks + need > (int64)(1 << 30)) flush();
         int c = launch.count++;
         launch.p[c] = new_parameters[i]->ptr<T>();
         launch.m[c] = new_moments[i]->ptr<T>();

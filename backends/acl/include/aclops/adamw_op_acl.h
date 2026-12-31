@@ -2,6 +2,7 @@
 
 #include "base_op.h"
 #include "utils.h"
+#include <vector>
 
 namespace jittor
 {
@@ -27,7 +28,8 @@ namespace jittor
         double beta1,
         double beta2,
         double weight_decay,
-        double eps);
+        double eps,
+        std::vector<uint8_t>& attempted);
 
     EXTERN_LIB int acl_fast_clip_grad_norm(
         void* const* ptrs,

@@ -186,6 +186,49 @@ def _adagrad_step_tensor(value):
     return torch_owner.tensor(float(value), dtype=torch_owner.float32, device="cpu").stop_grad()
 
 
+def _prepare_loaded_group(current, saved, slots, kind, entries):
+    """Complete all conversions in new slots, keeping the live buffers untouched."""
+    group = dict(saved, params=current["params"])
+    for key in _NATIVE_TO_TORCH_STATE.get(kind, ()):
+        if isinstance(current.get(key), list):
+            group[key] = list(current[key])
+    if kind == "sgd":
+        group[_MOMENTUM_INITIALIZED] = [False] * len(slots)
+    if kind == "adagrad":
+        group["_adagrad_steps"] = [_adagrad_step_tensor(step) for _, step in slots]
+    steps = _param_steps(group)
+    for i, (state, step) in enumerate(slots):
+        param = group["params"][i]
+        for field, native in _TORCH_TO_NATIVE_STATE.get(kind, {}).items():
+            if i >= len(group.get(native, ())):
+                continue
+            old = group[native][i]
+            if field not in state or (field == "momentum_buffer" and state[field] is None):
+                group[native][i] = _empty_buffer(old, kind)
+                continue
+            group[native][i] = _restore_state_buffer(state[field], param, old, kind)
+            entries[i][field] = group[native][i]
+            if kind == "sgd" and field == "momentum_buffer":
+                group[_MOMENTUM_INITIALIZED][i] = True
+        if kind in ("adam", "adamw") and isinstance(state.get("step"), jt.Var):
+            steps[i] = _restore_adam_step(state["step"], param, group)
+        elif (kind in ("adam", "adamw") and step == 0
+              and "exp_avg" in state and "exp_avg_sq" in state):
+            g = get_install_context(jt).target_namespace
+            fused = group.get("fused") or group.get("capturable")
+            device = param.device if fused else "cpu"
+            dtype = g.float64 if not fused and g.get_default_dtype() == g.float64 else g.float32
+            steps[i] = g.tensor(0., dtype=dtype, device=device)
+        elif kind != "adagrad":
+            steps[i] = step
+        if "step" in state:
+            entries[i]["step"] = steps[i].tensor() if isinstance(steps[i], _AdamStep) else steps[i]
+    # A checkpoint restore can rotate shard views between planning and commit.
+    del group["params"]
+    group.pop("_torch_adam_params", None)
+    return group
+
+
 def _step_count(value):
     return int(value.item()) if isinstance(value, jt.Var) else int(value)
 
@@ -643,16 +686,24 @@ class _OptState(_StateDict):
         return self._find(param)
 
 
-def _validate_active_state(opt):
+def _validate_active_state(opt, *, grad_at=None):
     # Native buffers remain allocated when a public key is deleted. Check
     # incomplete entries before dispatch, only for parameters with gradients.
     view = opt.__dict__.get("_torch_state_view")
     if view is None or not view._incomplete:
         return
     for pg in opt.param_groups:
-        for param, grad in zip(pg["params"], pg.get("grads") or ()):
-            if grad is not None and id(param) in view._incomplete:
-                raise KeyError(view._incomplete[id(param)])
+        grads = pg.get("grads") or ()
+        for i, param in enumerate(pg["params"]):
+            missing = view._incomplete.get(id(param))
+            if missing is None:
+                continue
+            if grad_at is not None:
+                grad = grad_at(grads, i, param)
+            else:
+                grad = grads[i] if i < len(grads) else None
+            if grad is not None:
+                raise KeyError(missing)
 
 
 def _state_setter(self, value):

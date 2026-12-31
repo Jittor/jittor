@@ -202,7 +202,8 @@ template<class T> struct AdamBatch {
 
 template<class T>
 __global__ static void coupled_adam(const AdamBatch<T> batch, AdamScalars s,
-                                    const float* live, bool maximize, bool torch_math) {
+                                    const float* live, bool maximize, bool torch_math,
+                                    bool backend_math) {
     if (live) s = *reinterpret_cast<const AdamScalars*>(live);
     int k = 0;
     while (k+1 < batch.count && batch.rows[k+1].first <= blockIdx.x) ++k;
@@ -214,12 +215,20 @@ __global__ static void coupled_adam(const AdamBatch<T> batch, AdamScalars s,
     if (!torch_math || s.wd != 0) g = g + T(float(p) * s.wd);
     T m = T(float(row.m[i]) * s.b0) + T(float(g) * s.a0);
     T v = T(float(row.v[i]) * s.b1) + T(float(g * g) * s.a1);
+    row.m[i] = m;
+    row.v[i] = v;
+    // Under the backend policy scalar pointwise NVRTC kernels use rounded
+    // sqrt and division, but the NVCC code op can inherit --use_fast_math.
+    // Keep the same moment contractions and round only the native FP32 step.
+    if (std::is_same<T, float>::value && !torch_math && backend_math) {
+        float denom = __fsqrt_rn(float(v)) + s.eps;
+        row.p[i] = T(float(p) - __fdiv_rn(float(m) * s.scale, denom));
+        return;
+    }
     T root = T(sqrtf(float(v)));
     if (torch_math) root = root / T(s.correction);
     // Native scalar addition promotes to float before rounding back.
     T denom = torch_math ? root + T(s.eps) : T(float(root) + s.eps);
-    row.m[i] = m;
-    row.v[i] = v;
     if (torch_math && std::is_same<T, jittor::float16>::value) {
         row.p[i] = T(float(p) - (float(m) * s.scale) / float(denom));
         return;
@@ -244,7 +253,8 @@ _ADAM_SRC = r"""
     if (data["live"]) live = _inputs.back()->ptr<float>();
     else s = {float(data["b0"]), float(data["b1"]), float(data["a0"]), float(data["a1"]),
               float(data["wd"]), float(data["eps"]), float(data["scale"]), float(data["correction"])};
-    if (blocks) coupled_adam<<<blocks, 256>>>(batch, s, live, data["maximize"], data["torch_math"]);
+    if (blocks) coupled_adam<<<blocks, 256>>>(
+        batch, s, live, data["maximize"], data["torch_math"], data["backend_math"]);
 """
 
 
@@ -398,7 +408,8 @@ def _cuda_adam_updates(entries, lr, b0, b1, weight_decay, eps, *, torch_math=Fal
     with jt.no_grad(), device_scope_like(entries[0][0]):
         for (_, step), indices in buckets.items():
             data = dict(_order_prepared_storage_writes=1, live=int(live),
-                        maximize=int(maximize), torch_math=int(torch_math))
+                        maximize=int(maximize), torch_math=int(torch_math),
+                        backend_math=int(jt.flags.cuda_kernel_math == "backend"))
             if not live:
                 scalars = _adam_scalars(step + 1, lr, (b0, b1), weight_decay, eps, torch_math)
                 data.update(zip(("b0", "b1", "a0", "a1", "wd", "eps", "scale", "correction"), scalars))
@@ -425,6 +436,45 @@ def _cuda_adam_updates(entries, lr, b0, b1, weight_decay, eps, *, torch_math=Fal
 _cuda_adam_updates.accepts_live_step = True
 _cuda_adam_updates.pack_live_adam_hyperparameters = _adam_scalars
 register_kernel("optim.adam_fused", "cuda", _cuda_adam_updates, supports=_supports_cuda_adam)
+
+
+def _try_acl_adam_update(*args, **options):
+    from jittor.backends.acl.kernels.ops.adam_update import try_tiled_adam_update
+    return try_tiled_adam_update(*args, **options)
+
+
+register_kernel("optim.adam_update_", "acl", _try_acl_adam_update, dtypes=("bfloat16",))
+
+
+def apply_adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
+                      betas, step, decoupled_weight_decay=False, torch_math=False,
+                      variance_writer=None, parameter_writer=None, scalar_adamw=False):
+    """Apply one step, retrying the full expression only on an explicit decline."""
+    write_param = parameter_writer or _update_preserve_dtype
+    if torch_math:
+        kernel = select_kernel("optim.adam_update_", param, grad, value, momentum)
+        if kernel is not None:
+            applied = kernel(
+                param, grad, value, momentum, lr=lr, eps=eps, weight_decay=weight_decay,
+                betas=betas, step=step, decoupled_weight_decay=decoupled_weight_decay,
+                torch_math=True, variance_writer=variance_writer,
+                parameter_writer=write_param)
+            if applied is True:
+                return
+            if applied is not False:
+                raise TypeError("an in-place Adam kernel must return True or False")
+
+    updated = adam_update(
+        param, grad, value, momentum, lr=lr, eps=eps, weight_decay=weight_decay,
+        betas=betas, step=step, decoupled_weight_decay=decoupled_weight_decay,
+        torch_math=torch_math, scalar_adamw=scalar_adamw, variance_writer=variance_writer)
+    write_param(param, updated)
+
+
+def _torch_bias_correction(value, correction):
+    # Form BF16 scalars through FP32 to avoid narrowing in the constructor.
+    dtype = "float32" if dtype_name(value.dtype) == "bfloat16" else value.dtype
+    return jt.array(correction, dtype=dtype).cast(value.dtype).stop_grad()
 
 
 def _dense_cpu_moments(grad, value, momentum, b0, b1, variance_writer=None):
@@ -538,9 +588,7 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
                 return _fused_adamw_cuda.scalar_addcdiv(param, momentum, value, inv_correction, eps, scale)
             denom = jt.sqrt(v_for_sqrt) * inv_correction + eps
         else:
-            scalar = (jt.array(correction, dtype="float32" if dtype_name(v_for_sqrt.dtype) == "bfloat16"
-                               else v_for_sqrt.dtype).cast(v_for_sqrt.dtype).stop_grad()
-                      if torch_math else correction)
+            scalar = _torch_bias_correction(v_for_sqrt, correction) if torch_math else correction
             denom = jt.sqrt(v_for_sqrt) / scalar + eps
         if backend == "cuda" and dtype_name(param.dtype) == "float16":
             # CUDA addcdiv computes the scaled quotient in opmath precision.

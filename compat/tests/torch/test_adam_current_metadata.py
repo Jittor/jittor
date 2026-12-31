@@ -282,3 +282,116 @@ def test_native_batch_preserves_capture_epochs_and_custom_counter_access(device,
     assert adam._adam_metadata_batch(group, gradients, steps) is None
     assert adam._adam_metadata_batch(group, gradients, steps, advance=True) is None
     assert int(steps[0]) == expected
+
+
+def _publish_initial_moments(opt):
+    # A step without both moments is now a partial state. Expose the exact
+    # native buffers, including their initial placement and storage versions.
+    for group in opt.param_groups:
+        for param, m, v in zip(group["params"], group["m"], group["values"]):
+            opt.state[param].update(exp_avg=m, exp_avg_sq=v)
+
+
+@pytest.mark.parametrize("field", ["parameter", "exp_avg", "exp_avg_sq", "step"])
+def test_adamw_inference_target_rejects_the_whole_step(device, field):
+    first = torch.nn.Parameter(torch.ones(4, device=device))
+    if field == "parameter":
+        with torch.inference_mode():
+            last = torch.nn.Parameter(torch.ones(4, device=device))
+    else:
+        last = torch.nn.Parameter(torch.ones(4, device=device))
+    opt = torch.optim.AdamW([{"params": [first]}, {"params": [last]}], lr=.125)
+    _publish_initial_moments(opt)
+    for i, param in enumerate((first, last), 1):
+        param.grad = torch.ones_like(param)
+        opt.state[param]["step"] = torch.tensor(float(i), device="cpu")
+    if field != "parameter":
+        state = opt.state[last]
+        with torch.inference_mode():
+            state[field] = torch.full_like(state[field], 2.)
+    target = last if field == "parameter" else opt.state[last][field]
+    assert target.is_inference()
+    tensors = [first, last, *opt.state[first].values(), *opt.state[last].values()]
+    before = [t.detach().cpu().numpy().copy() for t in tensors]
+    versions = [t._saved_storage_version() for t in tensors]
+    step = opt.n_step
+    with torch.no_grad(), pytest.raises(RuntimeError, match="Inplace update to inference tensor"):
+        opt.step()
+    assert opt.n_step == step
+    assert [t._saved_storage_version() for t in tensors] == versions
+    for t, original in zip(tensors, before):
+        np.testing.assert_array_equal(t.detach().cpu().numpy(), original)
+
+
+def test_adamw_allows_inference_reads_and_in_mode_writes(device):
+    p, q = [torch.nn.Parameter(torch.ones(4, device=device)) for _ in range(2)]
+    opt = torch.optim.AdamW([p, q], lr=.125, fused=False, foreach=False)
+    _publish_initial_moments(opt)
+    with torch.inference_mode():
+        p.grad = torch.ones_like(p)
+        counter = torch.tensor(2., device="cpu")
+    opt.state[q]["step"] = counter
+    stored = opt.param_groups[0]["_torch_steps"][1]
+    previous = stored.value
+    with pytest.raises(RuntimeError, match="Inplace update to inference tensor"):
+        opt.state[q]["step"] = 7
+    assert stored.value == previous and counter.item() == 2
+    opt.step()
+    assert opt.state[p]["step"].item() == 1 and counter.item() == 2
+    q.grad = torch.ones_like(q)
+    with torch.inference_mode():
+        opt.step()
+    assert opt.state[p]["step"].item() == 2 and counter.item() == 3
+
+
+def test_adam_scan_keeps_private_counters_on_the_native_path():
+    import jittor as jt
+    p, opt, group = _initialized("cpu")
+    targets = group["params"], group["m"], group["values"]
+    steps = group["_torch_steps"]
+    scan = jt.core._optimizer_may_write_inference
+    assert not scan(targets, steps, adam._AdamStep)
+    assert not scan(([p], [None], [object()]))
+    with torch.inference_mode():
+        counter = opt.state[p]["step"]
+    assert counter.is_inference() and scan(targets, steps, adam._AdamStep)
+
+
+def test_adamw_rejects_before_moving_unplaced_moments():
+    import jittor as jt
+
+    p, q = [torch.nn.Parameter(torch.ones(4, device="cpu")) for _ in range(2)]
+    opt = torch.optim.AdamW([{"params": [p]}, {"params": [q]}])
+    _publish_initial_moments(opt)
+    p.grad, q.grad = torch.ones_like(p), torch.ones_like(q)
+    # An implicit native buffer needs alignment even on the same physical CPU.
+    moment = jt.zeros(4).stop_grad()
+    opt.state[p]["exp_avg"] = moment
+    with torch.inference_mode():
+        opt.state[q]["step"] = torch.tensor(2., device="cpu")
+    assert moment.placement_backend != p.placement_backend
+    before = moment._saved_storage_version()
+    with pytest.raises(RuntimeError, match="Inplace update to inference tensor"):
+        opt.step()
+    assert moment._saved_storage_version() == before
+
+
+def test_partial_state_rejects_before_moving_earlier_moments():
+    import jittor as jt
+
+    p, q = [torch.nn.Parameter(torch.ones(4, device="cpu")) for _ in range(2)]
+    opt = torch.optim.AdamW([{"params": [p]}, {"params": [q]}])
+    p.grad, q.grad = torch.ones_like(p), torch.ones_like(q)
+    moment = jt.zeros(4).stop_grad()
+    opt.state[p].update(exp_avg=moment, exp_avg_sq=opt.param_groups[0]["values"][0])
+    counter = torch.tensor(2., device="cpu")
+    opt.state[q]["step"] = counter
+    assert set(opt.state[q]) == {"step"}
+    assert moment.placement_backend != p.placement_backend
+    tensors = (p, q, moment, counter)
+    before = [t._saved_storage_version() for t in tensors]
+    step = opt.n_step
+    with pytest.raises(KeyError, match="exp_avg"):
+        opt.step()
+    assert opt.n_step == step and counter.item() == 2
+    assert [t._saved_storage_version() for t in tensors] == before

@@ -120,14 +120,23 @@ def _cuda_unscale_extension():
     directory = Path(compiler.cache_path) / "custom_ops/amp_unscale"
     header = directory / "amp_unscale_op.h"
     host = directory / "amp_unscale_op.cc"
+    allow_build = compiler.build_is_allowed()
     with lock.lock_scope():
-        directory.mkdir(parents=True, exist_ok=True)
+        if allow_build:
+            directory.mkdir(parents=True, exist_ok=True)
         for path, text in ((header, _AMP_HEADER), (host, '#include "runtime/fast_ops/amp_unscale.cu"\n')):
             if not path.exists() or path.read_text() != text:
+                if not allow_build:
+                    return None
                 path.write_text(text)
-    return jt.compile_custom_ops(
-        [str(header), str(host), str(source)], return_module=True, backend="accelerator",
-        extra_flags=compiler.cuda_sdk_flags + compiler.cuda_link_flags).try_amp_unscale
+    # The custom-op loader verifies the library, source and configuration
+    # stamps before import. A cold or stale cache still declines without a build.
+    try:
+        return jt.compile_custom_ops(
+            [str(header), str(host), str(source)], return_module=True, backend="accelerator",
+            extra_flags=compiler.cuda_sdk_flags + compiler.cuda_link_flags).try_amp_unscale
+    except compiler.BuildNotAllowed:
+        return None
 
 
 _cuda_unscale = None
@@ -136,13 +145,15 @@ _cuda_unscale = None
 def _try_unscale(grads, scale, inv, allow_half):
     global _cuda_unscale
     jt = _jittor()
-    if not grads or not jt.compiler.is_cuda or not jt.compiler.build_is_allowed():
+    if not grads or not jt.compiler.is_cuda:
         return None
     backend = int(grads[0].placement_backend)
     if backend != 1 and (backend >= 0 or not jt.flags.use_cuda):
         return None
     if _cuda_unscale is None:
         _cuda_unscale = _cuda_unscale_extension()
+        if _cuda_unscale is None:
+            return None
     return _cuda_unscale(grads, scale, float(inv), allow_half)
 
 

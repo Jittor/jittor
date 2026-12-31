@@ -1,13 +1,11 @@
 """Stochastic gradient descent optimizer."""
 
-from functools import lru_cache
-from operator import attrgetter
-
 import jittor as jt
 
 from ..._core.dtypes import dtype_name
 from ..._runtime.dispatch import dispatch_context, register_kernel, select_kernel
 
+from ...ops._fused_sgd import fused_sgd as _fused_sgd_cpu, supports_layout as _supports_sgd_storage
 from ..base import (
     Optimizer,
     _EFFECTIVE_DEVICE_FAST,
@@ -188,55 +186,6 @@ def _acl_fused_sgd_updates(entries, lr, momentum, weight_decay, dampening, neste
 register_kernel("optim.sgd_fused", "acl", _acl_fused_sgd_updates, dtypes=("float32",))
 
 
-_sgd_address = attrgetter("_mem_ptr_now")
-_sgd_nbytes = attrgetter("nbytes")
-
-
-def _supports_sgd_storage(tensors):
-    """Check the flat (parameter, gradient, velocity) list without materializing it."""
-    if not tensors or len(tensors) % 3 or not all(map(jt.core.Var._storage_is_contiguous, tensors)):
-        return False
-    addresses = tuple(map(_sgd_address, tensors))
-    if 0 in addresses:
-        pending = {}
-        for i, start in enumerate(addresses):
-            if start:
-                continue
-            # Pending views may acquire aliases on execution. Never sync to find out.
-            value = tensors[i]
-            if value._producer_is_view() or value._has_view_provenance():
-                return False
-            node = value.var_ptr
-            writable = i % 3 != 1
-            if node in pending and (writable or pending[node]):
-                return False
-            pending[node] = writable
-        sizes = tuple(t.nbytes if start else 0 for start, t in zip(addresses, tensors))
-    else:
-        sizes = tuple(map(_sgd_nbytes, tensors))
-    return _sgd_regions_disjoint(addresses, sizes)
-
-
-@lru_cache(maxsize=8)
-def _sgd_regions_disjoint(addresses, sizes):
-    # Recheck addresses and byte lengths every step. Only the sort is reused,
-    # without retaining any Var or relying on holder identities across updates.
-    regions = [(start, start + sizes[i], i % 3 != 1)
-               for i, start in enumerate(addresses) if start and sizes[i]]
-    # Multiple gradients can share bytes. A writer must be disjoint from both
-    # other writers and all readers, including those in another launch chunk.
-    read_end = write_end = 0
-    regions.sort()
-    for start, end, writable in regions:
-        if start < write_end or (writable and start < read_end):
-            return False
-        if writable:
-            write_end = end
-        elif end > read_end:
-            read_end = end
-    return True
-
-
 def _supports_fused_sgd_cpu(tensors, *args, **kwargs):
     cls = jt.core.Var
     if not tensors or len(tensors) % 3 or not all(isinstance(t, cls) for t in tensors):
@@ -287,30 +236,6 @@ def _sgd_rate_key(rate):
     return (id(rate), rate.var_ptr) if isinstance(rate, jt.Var) else rate
 
 
-def _fused_sgd_cpu(entries, lr, momentum, weight_decay, dampening, nesterov, step=1, maximize=False):
-    live = [lr] if isinstance(lr, jt.Var) else []
-    params = [e[0] for e in entries]
-    grads = [e[1] for e in entries]
-    vels = [e[2] for e in entries]
-    outs = jt.fused_sgd(
-        params,
-        vels,
-        grads,
-        0.0 if live else float(lr),
-        float(momentum),
-        float(weight_decay),
-        float(dampening),
-        bool(nesterov),
-        bool(maximize),
-        bool(step <= 1),
-        live,
-    )
-    plain = momentum == 0
-    return list(zip(outs[: len(entries)], vels if plain else outs[len(entries) :]))
-
-
-_fused_sgd_cpu.accepts_live_lr = True
-_fused_sgd_cpu.supports_maximize = True
 register_kernel(
     "optim.sgd_fused",
     "cpu",
