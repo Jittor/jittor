@@ -451,7 +451,7 @@ inline static void assign_attrs(Var* a, Var* b) {
         a->set_flag(VarFlags::_stop_fuse);
 }
 
-static void apply_tensor_hook(Var* var, VarPtr& gradient) {
+void apply_tensor_hook(Var* var, VarPtr& gradient) {
     // Keep the callback alive if its Python hook removes itself or rebinds
     // the parameter while running. A missing gradient never fires a hook.
     auto callback = var->grad_hook;

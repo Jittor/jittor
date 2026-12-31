@@ -141,6 +141,36 @@ def _torch_t(input):
     axes = (1, 0) if input.ndim == 2 else tuple(range(input.ndim))
     return _permutation_view(input, axes)
 
+
+def _torch_t_(self):
+    if self.ndim > 2:
+        raise RuntimeError(
+            f"t_() expects a tensor with <= 2 dimensions, but self is {self.ndim}D"
+        )
+    view = self if self.ndim < 2 else _torch_t(self)
+    return self._apply_inplace_view(view)
+
+
+def _torch_transpose_(self, dim0, dim1):
+    view = _torch_transpose(self, dim0, dim1)
+    return self._apply_inplace_view(view)
+
+
+def _torch_squeeze_(self, dim=None):
+    view = self.squeeze() if dim is None else self.squeeze(dim)
+    is_0d = bool(getattr(view, "_torch_0d", False))
+    self._apply_inplace_view(view)
+    self._torch_0d = is_0d
+    return self
+
+
+def _torch_unsqueeze_(self, dim):
+    view = self.unsqueeze(dim)
+    is_0d = bool(getattr(view, "_torch_0d", False))
+    self._apply_inplace_view(view)
+    self._torch_0d = is_0d
+    return self
+
 _SIZE_CLS = None
 
 
@@ -325,11 +355,18 @@ def _reshape_or_view(self, shape, _kw, *, allow_copy):
         return _bitcast(self, shape[0])
     if len(shape) == 1 and isinstance(shape[0], tuple) and type(shape[0]) is not tuple:
         shape = (tuple(int(s) for s in shape[0]),)
-    if shape and allow_copy and not self._storage_is_contiguous():
+    if shape and not self._storage_is_contiguous():
         resolved = _resolve_reshape_target(self, shape)
         if resolved is not None and int(self.numel()) > 0:
             if not _can_view_strides(tuple(self.shape), tuple(self._storage_strides()), resolved):
-                return jt.ops.reshape(self.contiguous(), resolved)
+                if allow_copy:
+                    return jt.ops.reshape(self.contiguous(), resolved)
+                if hasattr(self, "_has_conj_in_view") and self._has_conj_in_view():
+                    raise RuntimeError(
+                        "view size is not compatible with input tensor's size and stride "
+                        "(at least in one dimension spans across two contiguous subspaces). "
+                        "Use .reshape(...) instead."
+                    )
     try:
         return _orig_reshape(self, *shape)
     except RuntimeError as error:
@@ -518,7 +555,8 @@ def _index_add_inplace(self, dim, index, source, *, alpha=1):
     # Through the Tensor in-place owner, not the native `index_add_`: that one
     # assigns without the requires-grad bookkeeping, so the written sources
     # dropped out of the graph whenever the target did not already require grad.
-    return _ip(self, self.index_add(dim, index, source, alpha=alpha))
+    from .method_api import _inplace_view_input
+    return _ip(self, _inplace_view_input(self).index_add(dim, index, source, alpha=alpha))
 
 
 def _scatter_inplace(self, dim, index, src=None, reduce=None, *, value=None):
@@ -540,7 +578,8 @@ def _scatter_inplace(self, dim, index, src=None, reduce=None, *, value=None):
             res = cuda_eager(self, dim, index, src, reduce == "add")
             if res is not None:
                 return res
-    return _ip(self, self.scatter(dim, index, src, reduce=reduce))
+    from .method_api import _inplace_view_input
+    return _ip(self, _inplace_view_input(self).scatter(dim, index, src, reduce=reduce))
 
 
 def _scatter_add_inplace(self, dim, index, src):
@@ -555,7 +594,8 @@ def _scatter_add_inplace(self, dim, index, src):
             res = cuda_eager(self, dim, index, src, True)
             if res is not None:
                 return res
-    return _ip(self, self.scatter(dim, index, src, reduce="add"))
+    from .method_api import _inplace_view_input
+    return _ip(self, _inplace_view_input(self).scatter(dim, index, src, reduce="add"))
 
 
 
@@ -805,7 +845,8 @@ def _shape_absolute(self):
 
 
 def _shape_absolute_(self):
-    return _ip(self, self.abs())
+    from .method_api import _inplace_view_input
+    return _ip(self, _inplace_view_input(self).abs())
 
 
 def _shape_resize_(self, *size, memory_format=None):

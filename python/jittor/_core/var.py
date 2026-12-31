@@ -1744,7 +1744,8 @@ Var.sigmoid = sigmoid
 def erfinv_(x):
     ''' In-place version of erfinv().
     '''
-    return x.assign(x.erfinv())
+    recv = x._inplace_view_receiver()
+    return x.assign((x if recv is None else recv).erfinv())
 
 Var.erfinv_ = erfinv_
 

@@ -1143,14 +1143,16 @@ VarPtr BinaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     }
     if (ns == ns_pow) {
         if (v_index == 0) {
-            // dout * y * x^(y-1)
+            // dout * y * x^(y-1), with derivative 0 at y == 0 (avoiding 0 * 0^-1 = NaN).
             auto d = make_binary(dout, y, ns_multiply);
-            // auto ones = make_number(1, dout);
             int number = 1;
             auto ones = make_array(&number, {}, ns_int32);
             auto y_1 = make_binary(y, ones, ns_subtract);
-            auto x_y_1 = make_binary(x, y_1, ns_pow);
-            return make_binary(d, x_y_1, ns_multiply);
+            auto y_is_0 = make_binary(y, make_number(0, y), ns_equal);
+            auto safe_x = make_ternary(y_is_0, make_number(1, x), x);
+            auto x_y_1 = make_binary(safe_x, y_1, ns_pow);
+            auto grad_x = make_binary(d, x_y_1, ns_multiply);
+            return make_ternary(y_is_0, make_number(0, grad_x), grad_x);
         } else {
             // dout * x^y * log(x), with derivative 0 at x == 0, y >= 0 (avoiding 0 * -inf = NaN).
             auto zeros = make_number(0, dout);

@@ -1078,7 +1078,12 @@ def _alpha_dropout_fn(input, p=0.5, training=False, inplace=False):
             noise = target.rand(tuple(input.shape), dtype="float32", device=input.device) < keep_prob
         dtype = _dtype_to_str(input.dtype)
         alpha_v = jt.array(alpha, dtype=dtype)
-        out = jt.where(noise, input, alpha_v) * a + b
+        src = input
+        if inplace:
+            recv = input._inplace_view_receiver()
+            if recv is not None:
+                src = recv
+        out = jt.where(noise, src, alpha_v) * a + b
         if _dtype_to_str(out.dtype) != dtype:
             out = out.cast(dtype)
     if inplace:
@@ -1131,7 +1136,12 @@ def _dropout3d_fn(input, p=0.5, training=True, inplace=False):
     with device_scope_like(input):
         with jt.no_grad():
             mask = (target.rand(mask_shape, dtype="float32", device=input.device) < keep_prob).cast(input.dtype)
-        out = input * mask * (1.0 / keep_prob)
+        src = input
+        if inplace:
+            recv = input._inplace_view_receiver()
+            if recv is not None:
+                src = recv
+        out = src * mask * (1.0 / keep_prob)
     if inplace:
         from ..tensor.method_api import _ip
         return _ip(input, out, preserve_storage=True)
@@ -1164,7 +1174,12 @@ def _dropout1d_fn(input, p=0.5, training=True, inplace=False):
     with device_scope_like(input):
         with jt.no_grad():
             mask = (target.rand(mask_shape, dtype="float32", device=input.device) < keep_prob).cast(input.dtype)
-        out = input * mask * (1.0 / keep_prob)
+        src = input
+        if inplace:
+            recv = input._inplace_view_receiver()
+            if recv is not None:
+                src = recv
+        out = src * mask * (1.0 / keep_prob)
     if inplace:
         from ..tensor.method_api import _ip
         return _ip(input, out, preserve_storage=True)
@@ -2266,12 +2281,18 @@ def _dropout_execute(self, input):
     from ..tensor.method_api import _ip
     is_train = bool(self.is_training())
     is_2d = isinstance(self, jt.nn.Dropout2d)
+    is_ip = getattr(self, "inplace", False) and is_train and self.p > 0
+    src = input
+    if is_ip:
+        recv = input._inplace_view_receiver()
+        if recv is not None:
+            src = recv
     out = (
-        jt.nn.dropout2d(input, self.p, is_train)
+        jt.nn.dropout2d(src, self.p, is_train)
         if is_2d
-        else jt.nn.dropout(input, self.p, is_train)
+        else jt.nn.dropout(src, self.p, is_train)
     )
-    if getattr(self, "inplace", False) and is_train and self.p > 0:
+    if is_ip:
         return _ip(input, out, preserve_storage=True)
     return out
 

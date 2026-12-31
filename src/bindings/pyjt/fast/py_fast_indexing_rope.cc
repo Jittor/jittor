@@ -42,7 +42,10 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     vector<Var*> vars(n);
     for (Py_ssize_t i = 0; i < n; i++) {
         if (!PyObject_TypeCheck(items[i], &PyjtVarHolder.ht_type)) return not_implemented();
-        vars[i] = GET_RAW_PTR(VarHolder, items[i])->var;
+        auto* vh = GET_RAW_PTR(VarHolder, items[i]);
+        if (PREDICT_BRANCH_NOT_TAKEN(vh->has_conj_in_view()))
+            vh->refresh_conj_if_stale();
+        vars[i] = vh->var;
     }
     Var* first = vars[0];
     if (first->placement.explicit_backend) {
@@ -390,7 +393,10 @@ static PyObject* try_fast_fancy_getitem_cuda(PyObject* self, PyObject* index) {
     if (has_blocking_fancy_wrapper_state(idx_a)) return nullptr;
     if (idx_b && has_blocking_fancy_wrapper_state(idx_b)) return nullptr;
 
-    Var* var = GET_RAW_PTR(VarHolder, self)->var;
+    auto* self_holder = GET_RAW_PTR(VarHolder, self);
+    if (PREDICT_BRANCH_NOT_TAKEN(self_holder->has_conj_in_view()))
+        self_holder->refresh_conj_if_stale();
+    Var* var = self_holder->var;
     if (!var || var->is_meta || var->shape.size() < min_rank) return nullptr;
     if (var->placement.explicit_backend && var->placement.device.backend != BackendId::Cuda)
         return nullptr;
@@ -440,6 +446,8 @@ static PyObject* try_fast_fancy_getitem_cuda(PyObject* self, PyObject* index) {
 static PyObject* fast_getitem_impl(PyObject* self, PyObject* index, bool allow_fancy) {
     if (!PyObject_TypeCheck(self, &PyjtVarHolder.ht_type)) return not_implemented();
     auto* holder = GET_RAW_PTR(VarHolder, self);
+    if (PREDICT_BRANCH_NOT_TAKEN(holder->has_conj_in_view()))
+        holder->refresh_conj_if_stale();
     Var* var = holder->var;
     if (PyTuple_CheckExact(index)) {
         Py_ssize_t n = PyTuple_GET_SIZE(index);
@@ -812,18 +820,21 @@ static PyObject* fast_getitem_impl(PyObject* self, PyObject* index, bool allow_f
 }
 
 PyObject* fast_split_slices(PyObject* self, PyObject* sizes, int64 dim, int gopt_disable) {
+    (void)gopt_disable;
     if (!PyObject_TypeCheck(self, &PyjtVarHolder.ht_type)
             || has_blocking_torch_wrapper_state(self)
             || !(PyList_CheckExact(sizes) || PyTuple_CheckExact(sizes))
-            || kernel_op_registered("tensor.getitem"))
+            || kernel_op_registered("tensor.getitem")
+            || kernel_op_registered("tensor.split"))
         Py_RETURN_NONE;
     auto** attributes = _PyObject_GetDictPtr(self);
     if (attributes && *attributes && PyDict_GetItemString(*attributes, "getitem"))
         Py_RETURN_NONE;
     auto* holder = GET_RAW_PTR(VarHolder, self);
+    if (PREDICT_BRANCH_NOT_TAKEN(holder->has_conj_in_view()))
+        holder->refresh_conj_if_stale();
     auto* var = holder->var;
-    if (dim < 0 || dim >= var->shape.size() || var->num < 0
-            || (dim == 0 && !gopt_disable && var->is_contiguous()))
+    if (dim < 0 || dim >= var->shape.size() || var->num < 0)
         Py_RETURN_NONE;
     const auto count = Py_SIZE(sizes);
     if (count <= 0 || count > 64) Py_RETURN_NONE;
@@ -854,6 +865,8 @@ PyObject* fast_split_slices(PyObject* self, PyObject* sizes, int64 dim, int gopt
         VarSlices recorded(slices);
         auto* out = new VarHolder(make_getitem(input_var, move(slices)));
         out->set_view_of(holder, move(recorded));
+        if (!runtime_flag_no_grad() && holder->get_requires_grad())
+            out->mark_multi_output_view();
         auto* result = to_py_object<VarHolder*>(out);
         if (!result) return nullptr;
         PyTuple_SET_ITEM(outputs.obj, i, result);
@@ -1913,10 +1926,16 @@ bool plain_index_var(PyObject* item) {
 // getitem -- or, for a mask, a where -- kernel registered.
 PyObject* var_index_getitem(PyObject* self, PyObject* index) {
     if (kernel_op_registered("tensor.getitem")) return not_implemented();
-    Var* x = GET_RAW_PTR(VarHolder, self)->var;
+    auto* self_holder = GET_RAW_PTR(VarHolder, self);
+    if (PREDICT_BRANCH_NOT_TAKEN(self_holder->has_conj_in_view()))
+        self_holder->refresh_conj_if_stale();
+    Var* x = self_holder->var;
     if (PyObject_TypeCheck(index, &PyjtVarHolder.ht_type)) {
         if (Py_TYPE(index) != &PyjtVarHolder.ht_type) return not_implemented();
-        Var* cond = GET_RAW_PTR(VarHolder, index)->var;
+        auto* idx_holder = GET_RAW_PTR(VarHolder, index);
+        if (PREDICT_BRANCH_NOT_TAKEN(idx_holder->has_conj_in_view()))
+            idx_holder->refresh_conj_if_stale();
+        Var* cond = idx_holder->var;
         NanoString dtype = cond->dtype();
         if (dtype == ns_uint8) return not_implemented();
         if (dtype != ns_bool) {
@@ -2047,6 +2066,13 @@ PyObject* jt_setitem(PyObject* self, PyObject* index, PyObject* value) {
     if (!value_var && !exact_number(value)) return not_implemented();
     if (kernel_op_registered("tensor.setitem")) return not_implemented();
     auto* holder = GET_RAW_PTR(VarHolder, self);
+    if (PREDICT_BRANCH_NOT_TAKEN(holder->has_conj_in_view()))
+        holder->refresh_conj_if_stale();
+    if (value_var) {
+        auto* vh = GET_RAW_PTR(VarHolder, value);
+        if (PREDICT_BRANCH_NOT_TAKEN(vh->has_conj_in_view()))
+            vh->refresh_conj_if_stale();
+    }
     if (holder->var->dtype() == ns_complex64) return not_implemented();
     // `_acl_assignment_value` converts the value for an ACL target.
     {
@@ -2392,12 +2418,15 @@ bool acl_sole_builtin_var_std() {
 template <bool Unbind = false>
 PyObject* build_split_views_by_extents(PyObject* self, int64 dim,
                                        const int64* extents, Py_ssize_t count,
-                                       const SplitViewWrapper& wrap) {
+                                       const SplitViewWrapper& wrap,
+                                       bool mark_multi_output = false) {
     if (count <= 0 || count > 4096)
         return nullptr;
     bool acl_builtin_getitem_only = false;
     if (kernel_op_registered("tensor.getitem")) {
         auto* h0 = GET_RAW_PTR(VarHolder, self);
+        if (PREDICT_BRANCH_NOT_TAKEN(h0->has_conj_in_view()))
+            h0->refresh_conj_if_stale();
         Var* v0 = h0 ? h0->var : nullptr;
         const bool is_acl_var = v0 && (
             (v0->placement.explicit_backend && v0->placement.device.backend == BackendId::Acl)
@@ -2411,6 +2440,8 @@ PyObject* build_split_views_by_extents(PyObject* self, int64 dim,
     if (attrs && *attrs && PyDict_GetItemString(*attrs, "getitem"))
         return nullptr;
     auto* holder = GET_RAW_PTR(VarHolder, self);
+    if (PREDICT_BRANCH_NOT_TAKEN(holder->has_conj_in_view()))
+        holder->refresh_conj_if_stale();
     Var* var = holder->var;
     const bool allow_phys_data = var->allocator && var->allocator->is_cuda();
     if (!Unbind && has_blocking_torch_wrapper_state(self, allow_phys_data))
@@ -2522,6 +2553,8 @@ PyObject* build_split_views_by_extents(PyObject* self, int64 dim,
             PyObjHolder part(wrap(make_getitem(input_var, move(slices))));
             auto* out = GET_RAW_PTR(VarHolder, part.obj);
             out->set_view_of(holder, move(recorded));
+            if (mark_multi_output && !runtime_flag_no_grad() && holder->get_requires_grad())
+                out->mark_multi_output_view();
             schedule_pending_from_python(out);
             PyTuple_SET_ITEM(outputs.obj, i, part.release());
             offset += ext;
@@ -2642,6 +2675,8 @@ PyObject* fast_unbind_impl(PyObject* state, PyObject* self, int64 dim) {
         SplitViewWrapper wrap(type);
         GraphEntryScope entry{true};
         auto* holder = GET_RAW_PTR(VarHolder, self);
+        if (PREDICT_BRANCH_NOT_TAKEN(holder->has_conj_in_view()))
+            holder->refresh_conj_if_stale();
         Var* var = holder->var;
         if (!var || var->is_meta || var->borrowed_storage || var->has_dynamic_shape()
                 || var->has_unresolved_storage_layout()) return nullptr;
@@ -2803,11 +2838,14 @@ PyObject* fast_chunk_impl(PyObject* self, int64 chunks, int64 dim,
         }
     }
     return build_split_views_by_extents(self, dim, extents, count,
-        SplitViewWrapper(reinterpret_cast<PyTypeObject*>(tensor_type)));
+        SplitViewWrapper(reinterpret_cast<PyTypeObject*>(tensor_type)),
+        /*mark_multi_output=*/true);
 }
 
 PyObject* fast_split_impl(PyObject* self, PyObject* split_size_or_sections, int64 dim,
                           PyObject* tensor_type, PyObject* param_type) {
+    if (kernel_op_registered("tensor.split"))
+        return nullptr;
     PyTypeObject* tp = Py_TYPE(self);
     if (tp != reinterpret_cast<PyTypeObject*>(tensor_type)
             && !(param_type && param_type != Py_None && tp == reinterpret_cast<PyTypeObject*>(param_type)))
@@ -2866,7 +2904,8 @@ PyObject* fast_split_impl(PyObject* self, PyObject* split_size_or_sections, int6
         if (remaining != 0) return nullptr;
     }
     return build_split_views_by_extents(self, dim, extents_ptr, count,
-        SplitViewWrapper(reinterpret_cast<PyTypeObject*>(tensor_type)));
+        SplitViewWrapper(reinterpret_cast<PyTypeObject*>(tensor_type)),
+        /*mark_multi_output=*/true);
 }
 
 } // namespace compat_fast_detail

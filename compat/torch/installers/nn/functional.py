@@ -335,25 +335,33 @@ class _InplaceLeakyReluCPU(jt.Function):
         return dx
 
 
+def _inplace_view_src(tensor, inplace):
+    if not inplace:
+        return tensor
+    recv = tensor._inplace_view_receiver()
+    return tensor if recv is None else recv
+
+
 def _selu(input, inplace=False):
     _check_activation_input(input, "selu")
     trainable_ip = inplace and not jt.flags.no_grad and input.requires_grad
     if trainable_ip:
         _check_inplace_trainable(input)
+    src = _inplace_view_src(input, trainable_ip)
     flags = _FAST_UNARY_USE_OUTPUT_GRAD if trainable_ip else 0
-    res = _BACKEND_UNARY_EXT(input, 33, 0.0, 0.0, flags)
+    res = _BACKEND_UNARY_EXT(src, 33, 0.0, 0.0, flags)
     if res is not None:
         return _activation_result(input, res, inplace)
     from jittor._runtime.dispatch import try_dispatch
-    fast = try_dispatch("nn.selu", input)
+    fast = try_dispatch("nn.selu", src)
     if fast is not None:
         return _activation_result(input, fast, inplace)
     a = 1.6732632423543772848170429916717
     s = 1.0507009873554804934193349852946
-    le_zero = input <= 0
-    negative_input = jt.ternary(le_zero, input, 0.0)
+    le_zero = src <= 0
+    negative_input = jt.ternary(le_zero, src, 0.0)
     negative = a * jt.expm1(negative_input)
-    output = jt.ternary(le_zero, s * negative, s * input)
+    output = jt.ternary(le_zero, s * negative, s * src)
     return _activation_result(input, output, inplace)
 
 
@@ -387,8 +395,9 @@ def _hardtanh(input, min_val=-1.0, max_val=1.0, inplace=False):
     else:
         if inplace:
             _check_inplace_trainable(input)
-        tap = _ZeroGradTap.apply(input)
-        output = _MaskedHardtanh(tap, min_val, max_val)(input)
+        src = _inplace_view_src(input, inplace)
+        tap = _ZeroGradTap.apply(src)
+        output = _MaskedHardtanh(tap, min_val, max_val)(src)
     return _activation_result(input, output, inplace)
 
 
@@ -625,18 +634,19 @@ def _leaky_relu_(input, negative_slope=0.01):
     trainable_ip = not jt.flags.no_grad and input.requires_grad
     if trainable_ip:
         _check_inplace_trainable(input)
-        res = _BACKEND_UNARY_EXT(input, 39, float(negative_slope), 0.0, _FAST_UNARY_USE_OUTPUT_GRAD)
+        src = _inplace_view_src(input, True)
+        res = _BACKEND_UNARY_EXT(src, 39, float(negative_slope), 0.0, _FAST_UNARY_USE_OUTPUT_GRAD)
         if res is not None:
             return _activation_result(input, res, True)
         if math.isnan(float(negative_slope)) or negative_slope < 0:
-            out = jt.nn.leaky_relu(input, scale=negative_slope)
+            out = jt.nn.leaky_relu(src, scale=negative_slope)
             out = _RejectInplaceBackward(
                 "In-place leakyReLu backward calculation is triggered with a negative slope which is not supported.",
                 out,
-            )(input)
+            )(src)
         else:
-            tap = _ZeroGradTap.apply(input)
-            out = _InplaceLeakyReluCPU(tap, negative_slope)(input)
+            tap = _ZeroGradTap.apply(src)
+            out = _InplaceLeakyReluCPU(tap, negative_slope)(src)
         return _activation_result(input, out, True)
     out = jt.nn.leaky_relu(input, scale=negative_slope)
     return _activation_result(input, out, True)
@@ -647,17 +657,18 @@ def _elu_(input, alpha=1.0):
     trainable_ip = not jt.flags.no_grad and input.requires_grad
     if trainable_ip:
         _check_inplace_trainable(input)
-        res = _BACKEND_UNARY_EXT(input, 31, float(alpha), 0.0, _FAST_UNARY_USE_OUTPUT_GRAD)
+        src = _inplace_view_src(input, True)
+        res = _BACKEND_UNARY_EXT(src, 31, float(alpha), 0.0, _FAST_UNARY_USE_OUTPUT_GRAD)
         if res is not None:
             return _activation_result(input, res, True)
-        le_zero = input <= 0
-        negative_x = jt.ternary(le_zero, input, 0.0)
-        out = jt.ternary(le_zero, alpha * jt.expm1(negative_x), input)
+        le_zero = src <= 0
+        negative_x = jt.ternary(le_zero, src, 0.0)
+        out = jt.ternary(le_zero, alpha * jt.expm1(negative_x), src)
         if math.isnan(float(alpha)) or alpha < 0:
             out = _RejectInplaceBackward(
                 "In-place elu backward calculation is triggered with a negative slope which is not supported.",
                 out,
-            )(input)
+            )(src)
         return _activation_result(input, out, True)
     out = jt.nn.elu(input, alpha=alpha)
     return _activation_result(input, out, True)
@@ -665,12 +676,14 @@ def _elu_(input, alpha=1.0):
 
 def _rrelu_(input, lower=1.0 / 8, upper=1.0 / 3, training=False):
     _check_activation_input(input, "rrelu_")
-    out = jt.nn.rrelu(input, lower=lower, upper=upper, training=training)
+    src = _inplace_view_src(input, True)
+    out = jt.nn.rrelu(src, lower=lower, upper=upper, training=training)
     return _activation_result(input, out, True)
 
 
 def _threshold(input, threshold, value, inplace=False):
-    out = jt.ternary(input > threshold, input, jt.full_like(input, value))
+    src = _inplace_view_src(input, inplace)
+    out = jt.ternary(src > threshold, src, jt.full_like(src, value))
     return _activation_result(input, out, inplace)
 
 def _triplet(anchor, positive, negative, margin=1.0, p=2.0, eps=1e-6,
@@ -1640,9 +1653,10 @@ def _api_F_relu(input, inplace=False):
     if not jt.flags.no_grad and input.requires_grad:
         _check_inplace_trainable(input)
         pre_alias = input._alias()
-        tap = _ZeroGradTap.apply(input)
+        src = _inplace_view_src(input, True)
+        tap = _ZeroGradTap.apply(src)
         version_box = [None, None]
-        res = _TorchReLU(tap, version_box)(input)
+        res = _TorchReLU(tap, version_box)(src)
         out = _activation_result(input, res, True)
         _bind_relu_saved_output(version_box, out, pre_alias=pre_alias)
         return out
@@ -1703,25 +1717,26 @@ def _api_F_celu(input, alpha=1.0, inplace=False):
     trainable_ip = inplace and not jt.flags.no_grad and input.requires_grad
     if trainable_ip:
         _check_inplace_trainable(input)
+    src = _inplace_view_src(input, trainable_ip)
     flags = _FAST_UNARY_USE_OUTPUT_GRAD if trainable_ip else 0
-    res = _BACKEND_UNARY_EXT(input, 32, float(alpha), 0.0, flags)
+    res = _BACKEND_UNARY_EXT(src, 32, float(alpha), 0.0, flags)
     if res is not None:
         return _activation_result(input, res, inplace)
     from jittor._runtime.dispatch import try_dispatch
     from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
-    fast = try_dispatch("nn.celu", input, alpha=alpha)
+    fast = try_dispatch("nn.celu", src, alpha=alpha)
     if fast is not None:
         output = fast
     else:
-        le_zero = input <= 0
-        negative_input = jt.ternary(le_zero, input, 0.0)
+        le_zero = src <= 0
+        negative_input = jt.ternary(le_zero, src, 0.0)
         negative = alpha * jt.expm1(negative_input / alpha)
-        output = jt.ternary(le_zero, negative, input)
+        output = jt.ternary(le_zero, negative, src)
     if trainable_ip and (math.isnan(float(alpha)) or alpha < 0):
         output = _RejectInplaceBackward(
             "In-place elu backward calculation is triggered with a negative slope which is not supported.",
             output,
-        )(input)
+        )(src)
     return _activation_result(input, output, inplace)
 
 
@@ -1780,11 +1795,12 @@ def _install_functional(ctx):
                 )
             if inplace:
                 _check_inplace_trainable(input)
+            src = _inplace_view_src(input, inplace)
             if not input.requires_grad and not jt.flags.no_grad:
                 with jt.no_grad():
-                    out = nn.dropout(input, p=p_val, is_train=True)
+                    out = nn.dropout(src, p=p_val, is_train=True)
             else:
-                out = nn.dropout(input, p=p_val, is_train=True)
+                out = nn.dropout(src, p=p_val, is_train=True)
             if inplace:
                 input.copy_(out)
                 return input

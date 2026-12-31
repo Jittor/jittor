@@ -190,7 +190,7 @@ def register_hook(v, hook):
     if not v.requires_grad:
         raise RuntimeError("cannot register a hook on a tensor that does not require gradient")
     state = getattr(v, "_jittor_gradient_hooks", None)
-    if state is None:
+    if state is None or not v._has_grad_hook():
         state = _TensorGradientHooks()
         v._jittor_gradient_hooks = state
         v._set_grad_hook(state)

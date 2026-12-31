@@ -45,6 +45,7 @@ int get_autograd_policy();
 EXTERN_LIB std::atomic<int> step_backward_probe_active_count;
 void note_step_backward_probe_no_grad_changed(bool enabled);
 void note_step_backward_probe_grad_enabled_work();
+void apply_tensor_hook(Var* var, VarPtr& gradient);
 // @pyjt(_begin_step_backward_probe)
 uint64 begin_step_backward_probe();
 // @pyjt(_step_backward_probe_is_internal_no_grad)

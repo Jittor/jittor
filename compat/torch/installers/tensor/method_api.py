@@ -3,6 +3,7 @@ from importlib import import_module
 from collections.abc import Sequence
 import warnings
 import contextlib
+import operator
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from ...frontend import check_meta_binary_devices as _check_meta_binary_devices
 from ...context import get_install_context
@@ -375,7 +376,13 @@ def _basic_assignment_rank(index, ndim):
             rank -= 1
         elif part is Ellipsis and not ellipsis:
             ellipsis = True
-        elif type(part) is not slice:
+        elif type(part) is slice:
+            if any(
+                _is_custom_index_atom(b) or (isinstance(b, _NativeVar) and getattr(b, "_is_meta", False))
+                for b in (part.step, part.start, part.stop)
+            ):
+                return -1
+        else:
             return -1
     if len(index) - ellipsis > ndim:
         return -1
@@ -383,6 +390,8 @@ def _basic_assignment_rank(index, ndim):
 
 
 def _torch_setitem(self, slices, value):
+    if slices is False:
+        return self
     if _try_captured_indexed_store(self, slices, value):
         return self
     if _try_scalar_slice_fill(self, slices, value):
@@ -397,15 +406,76 @@ def _torch_setitem(self, slices, value):
             and self.placement_backend == value.placement_backend
             and _basic_assignment_rank(slices, self.ndim) == value.ndim):
         self._check_inplace_autograd()
-        return self.assign(self.setitem(slices, value))
+        return _commit_grad_indexed_assignment(self, slices, value)
     slices = _normalize_index_sequence(slices)
+    raw_parts = slices if isinstance(slices, tuple) else (slices,)
+    raw_meta_mask_ids = ()
+    if getattr(self, "_is_meta", False):
+        raw_meta_mask_ids = frozenset(
+            id(p)
+            for p in raw_parts
+            if isinstance(p, _NativeVar)
+            and getattr(p, "_is_meta", False)
+            and _jittor_dtype_name(p.dtype) in ("bool", "uint8")
+        )
     slices = _normalize_getitem_index(self, slices)
     _context = get_install_context(_owner.jt)
     _native = _context.state["tensor_native_api"]
     _orig_setitem = _native['_orig_setitem']
     slices = _drop_trailing_full_slices(self, slices)
+    saved_meta_indices = ()
+    if getattr(self, "_is_meta", False):
+        # Snapshot non-scalar index operands AFTER forward index conversion
+        # (so custom __index__ side effects have completed and consumed 0-D
+        # scalars are excluded) and BEFORE _align_advanced_index moves them.
+        post_parts = slices if isinstance(slices, tuple) else (slices,)
+        saved_meta_indices = tuple(
+            (
+                p,
+                int(p._version),
+                id(p) in raw_meta_mask_ids,
+                _jittor_dtype_name(p.dtype) in ("bool", "uint8"),
+            )
+            for p in post_parts
+            if isinstance(p, _NativeVar) and p.ndim >= 1
+        )
     slices = _align_advanced_index(self, slices)
+    _validate_tuple_advanced_index_shapes(self, slices)
+    _check_uint8_masked_fill_rejection(slices, value)
     self._check_inplace_autograd()
+    if getattr(self, "_is_meta", False):
+        parts = slices if isinstance(slices, tuple) else (slices,)
+        if any(isinstance(p, _NativeVar) and _jittor_dtype_name(p.dtype) in ("bool", "uint8")
+               for p in parts):
+            val_is_var = isinstance(value, _NativeVar)
+            val_rg = val_is_var and bool(value.requires_grad)
+            if not _owner.jt.flags.no_grad and (self.requires_grad or val_rg):
+                if self.requires_grad:
+                    if self.is_leaf:
+                        raise RuntimeError(
+                            "a leaf Variable that requires grad is being used in an in-place operation."
+                        )
+                    if self._view_base_is_trainable_leaf():
+                        raise RuntimeError(
+                            "a view of a leaf Variable that requires grad is being used in an in-place operation."
+                        )
+                for idx_var, _, _, _ in saved_meta_indices:
+                    if idx_var._is_inference():
+                        raise RuntimeError(
+                            "Inference tensors cannot be saved for backward. "
+                            "Please do not use Tensors created in inference mode in computation tracked by autograd."
+                        )
+                if self.requires_grad and val_rg:
+                    dst_term = _MetaMaskedDstEdge(saved_meta_indices)(self)
+                    rhs_term = _MetaMaskedRhsEdge(self.shape, self.dtype, saved_meta_indices)(value)
+                    proxy = dst_term + rhs_term
+                elif val_rg:
+                    proxy = _MetaMaskedRhsEdge(self.shape, self.dtype, saved_meta_indices)(value)
+                else:
+                    proxy = _MetaMaskedDstEdge(saved_meta_indices)(self)
+                return _ip(self, proxy, preserve_storage=True)
+            self._copy_into(self)
+            return self
     # A scalar mask adds a selection axis even for a scalar destination.
     if (isinstance(slices, _NativeVar)
             and slices.ndim == 0
@@ -450,8 +520,8 @@ def _torch_setitem(self, slices, value):
             # Keep both gradient edges on device without dispatching a
             # zero-dimensional mask to backend setitem kernels.
             mask = slices != 0 if _jittor_dtype_name(slices.dtype) == "uint8" else slices
-            updated = _owner.jt.ternary(mask, updated, self)
-        return _ip(self, updated, preserve_storage=True)
+            updated = _owner.jt.ternary(mask, updated, _inplace_view_input(self))
+        return _ip(self, updated, preserve_storage=True, defer_self_rebase=track_grad)
     # Jittor's indexed-assignment backward exposes one gradient row per
     # selected position when a rank-1 parameter is assigned through a lower
     # rank boolean mask (for example Wav2Vec2 SpecAugment's
@@ -467,7 +537,7 @@ def _torch_setitem(self, slices, value):
         mask = slices.unsqueeze(-1).broadcast(self.shape)
         rhs_shape = (1,) * len(slices.shape) + (int(self.shape[-1]),)
         expanded = value.reshape(rhs_shape).broadcast(self.shape)
-        _ip(self, _owner.jt.ternary(mask, expanded, self), preserve_storage=True)
+        _ip(self, _owner.jt.ternary(mask, expanded, _inplace_view_input(self)), preserve_storage=True)
         return self
     # A prefix/full boolean mask assigned a scalar (for example vLLM GDN's
     # ``initial_state[~prefill_has_initial_state, ...] = 0``) is a pure
@@ -499,7 +569,7 @@ def _torch_setitem(self, slices, value):
                 rhs = rhs.cast(self.dtype).broadcast(self.shape)
             else:
                 rhs = _owner.jt.full(self.shape, value, dtype=self.dtype)
-            _ip(self, _owner.jt.ternary(mask, rhs, self), preserve_storage=True)
+            _ip(self, _owner.jt.ternary(mask, rhs, _inplace_view_input(self)), preserve_storage=True)
         return self
     # A lower-rank boolean mask with a per-selected-row source (for example
     # SmolVLM's ``image_embeds[image_mask] = image_hidden_states[...]``) must
@@ -522,7 +592,7 @@ def _torch_setitem(self, slices, value):
                 expanded_mask = slices.reshape(
                     tuple(slices.shape) + (1,) * (len(self.shape) - len(slices.shape))
                 ).broadcast(self.shape)
-                _ip(self, _owner.masked_scatter(self, expanded_mask, value), preserve_storage=True)
+                _ip(self, _owner.masked_scatter(_inplace_view_input(self), expanded_mask, value), preserve_storage=True)
                 return self
         except _owner.EXPECTED as exc:
             _owner.swallowed(
@@ -597,8 +667,7 @@ def _torch_setitem(self, slices, value):
         return result
     if getattr(self, "_torch_unsafe_view_owner", None) is not None:
         return _ip(self, self.setitem(slices, value), preserve_storage=True)
-    result = _orig_setitem(self, slices, value)
-    return result
+    return _commit_grad_indexed_assignment(self, slices, value, orig_setitem=_orig_setitem)
 
 
 #: Depth of `_optimizer_write_scope`: readers resolved for a whole group.
@@ -718,7 +787,676 @@ def _copy_detached_storage(self, value, *, fresh_result=False, fresh_basic_resul
     return True
 
 
-def _ip(self, value, preserve_storage=False, *, fresh_result=False, fresh_basic_result=False):
+_SCALAR_INT_INDEX_DTYPES = ("int8", "int16", "int32", "int64", "uint16", "uint32", "uint64")
+_SLICE_BOUND_VAR_DTYPES = ("bool", "uint8", "int8", "int16", "int32", "int64", "uint16", "uint32", "uint64")
+_INT_POW_RECEIVER_DTYPES = ("bool", "uint8", "int8", "int16", "int32", "int64")
+
+
+def _is_custom_index_atom(obj):
+    """Type-level check (no instance attribute lookup) for custom ``__index__`` objects."""
+    if (obj is None or obj is Ellipsis or type(obj) is int
+            or isinstance(obj, (bool, _owner.np.bool_, _NativeVar, _owner.np.ndarray, list, tuple))):
+        return False
+    return getattr(type(obj), "__index__", None) is not None
+
+
+def _has_custom_index(index):
+    """Pure type check (no ``__index__`` or ``.item()`` calls) for custom index objects in ``index``."""
+    if isinstance(index, slice):
+        return (_is_custom_index_atom(index.step)
+                or _is_custom_index_atom(index.start)
+                or _is_custom_index_atom(index.stop))
+    if isinstance(index, tuple):
+        for part in index:
+            if isinstance(part, slice):
+                if (_is_custom_index_atom(part.step)
+                        or _is_custom_index_atom(part.start)
+                        or _is_custom_index_atom(part.stop)):
+                    return True
+            elif _is_custom_index_atom(part):
+                return True
+        return False
+    return _is_custom_index_atom(index)
+
+
+def _normalize_slice_bound_once(bound):
+    """Normalize a single slice bound once using Python integer-index semantics."""
+    if bound is None:
+        return None
+    if type(bound) is int:
+        return bound
+    if isinstance(bound, _owner.np.bool_):
+        return int(bound)
+    if (isinstance(bound, _NativeVar) and bound.ndim == 0
+            and _jittor_dtype_name(bound.dtype) in _SLICE_BOUND_VAR_DTYPES):
+        if getattr(bound, "_is_meta", False):
+            raise RuntimeError("Tensor.item() cannot be called on meta tensors")
+        return int(bound.item())
+    return operator.index(bound)
+
+
+def _normalize_scalar_index_once(part):
+    """Normalize a non-bool integer-like index element once via type-level ``operator.index``."""
+    if (part is None or part is Ellipsis or type(part) is int
+            or isinstance(part, (bool, _owner.np.bool_, slice, _NativeVar, _owner.np.ndarray, list, tuple))):
+        return part
+    if getattr(type(part), "__index__", None) is not None:
+        return operator.index(part)
+    return part
+
+
+def _normalize_slice_bounds_once(slices):
+    """Evaluate custom ``__index__`` / 0-D tensor bounds once in left-to-right tuple and ``step -> start -> stop`` order."""
+    if isinstance(slices, slice):
+        step = _normalize_slice_bound_once(slices.step)
+        if step == 0:
+            raise ValueError("slice step cannot be zero")
+        start = _normalize_slice_bound_once(slices.start)
+        stop = _normalize_slice_bound_once(slices.stop)
+        if start is slices.start and stop is slices.stop and step is slices.step:
+            return slices
+        return slice(start, stop, step)
+    if isinstance(slices, tuple):
+        out = None
+        for idx, part in enumerate(slices):
+            if isinstance(part, slice):
+                norm = _normalize_slice_bounds_once(part)
+            else:
+                norm = _normalize_scalar_index_once(part)
+            if norm is not part:
+                if out is None:
+                    out = list(slices)
+                out[idx] = norm
+        return tuple(out) if out is not None else slices
+    return _normalize_scalar_index_once(slices)
+
+
+def _is_noop_full_slice(part, dim_size):
+    step = part.step
+    if step is not None and step != 1:
+        return False
+    start = part.start
+    if start is not None and start != 0:
+        return False
+    stop = part.stop
+    if stop is not None and stop < dim_size:
+        return False
+    return True
+
+
+def _is_bool_scalar_leaf(node):
+    return (isinstance(node, (bool, _owner.np.bool_))
+            or (isinstance(node, _NativeVar) and node.ndim == 0
+                and _jittor_dtype_name(node.dtype) == "bool"))
+
+
+def _check_uint8_masked_fill_rejection(slices, value):
+    """Match PyTorch's ``masked_fill_`` Byte-mask rejection for single non-scalar uint8 mask + 1-element RHS."""
+    is_single_elem = (
+        isinstance(value, (int, float, complex, bool, _owner.np.generic))
+        or (isinstance(value, _NativeVar) and value.numel() == 1)
+    )
+    if not is_single_elem:
+        return
+    parts = slices if isinstance(slices, tuple) else (slices,)
+    u8_masks = 0
+    for part in parts:
+        if isinstance(part, _NativeVar):
+            dt = _jittor_dtype_name(part.dtype)
+            if part.ndim == 0:
+                if dt in ("bool", "uint8"):
+                    return
+                continue
+            if dt == "uint8":
+                u8_masks += 1
+            else:
+                return
+        elif isinstance(part, (bool, _owner.np.bool_)):
+            return
+        elif (part is None or part is Ellipsis or isinstance(part, slice)
+              or isinstance(part, _owner.numbers.Integral)):
+            continue
+        else:
+            return
+    if u8_masks == 1:
+        raise RuntimeError(
+            "masked_fill_ only supports boolean masks, but got mask with dtype Byte"
+        )
+
+
+def _validate_tuple_advanced_index_shapes(self, slices):
+    """Validate mask shapes and multi-advanced-index broadcast compatibility eagerly.
+
+    Runs before in-place mutation commits (and tuple reads) so incompatible
+    mixed mask / integer tensor shapes raise ``IndexError`` immediately without
+    mutating storage, replacing the destination graph, or incrementing ``_version``.
+    """
+    self_is_meta = bool(getattr(self, "_is_meta", False))
+    if isinstance(slices, _NativeVar):
+        dt = _jittor_dtype_name(slices.dtype)
+        if dt in ("bool", "uint8") and slices.ndim >= 1:
+            if slices.ndim > self.ndim:
+                raise IndexError(f"too many indices for tensor of dimension {self.ndim}")
+            if (not self_is_meta
+                    and tuple(int(d) for d in slices.shape) != tuple(int(d) for d in self.shape[:slices.ndim])):
+                raise IndexError(
+                    f"The shape of the mask {list(slices.shape)} at index 0 does not match "
+                    f"the shape of the indexed tensor {list(self.shape)} at index 0"
+                )
+        return
+    if not isinstance(slices, tuple):
+        return
+    adv_items = []
+    has_mask = False
+    for part in slices:
+        if isinstance(part, _NativeVar):
+            dt = _jittor_dtype_name(part.dtype)
+            if dt in ("bool", "uint8"):
+                has_mask = True
+                adv_items.append(part)
+            elif part.ndim >= 1:
+                adv_items.append(part)
+        elif isinstance(part, list):
+            adv_items.append(part)
+    if not has_mask and len(adv_items) < 2:
+        return
+
+    widths = []
+    ellipsis_count = 0
+    for part in slices:
+        if part is None:
+            widths.append(0)
+        elif part is Ellipsis:
+            ellipsis_count += 1
+            widths.append(0)
+        elif isinstance(part, _NativeVar) and _jittor_dtype_name(part.dtype) in ("bool", "uint8"):
+            widths.append(int(part.ndim))
+        else:
+            widths.append(1)
+    if ellipsis_count > 1:
+        return
+    remaining = self.ndim - sum(widths)
+    if remaining < 0:
+        raise IndexError(f"too many indices for tensor of dimension {self.ndim}")
+
+    def _rect_seq_shape(node):
+        if isinstance(node, (list, tuple)):
+            if not node:
+                return (0,)
+            first = _rect_seq_shape(node[0])
+            if first is None:
+                return None
+            for elem in node[1:]:
+                if _rect_seq_shape(elem) != first:
+                    return None
+            return (len(node),) + first
+        if isinstance(node, _NativeVar):
+            return tuple(int(d) for d in node.shape)
+        if isinstance(node, _owner.np.ndarray):
+            return tuple(int(d) for d in node.shape)
+        return ()
+
+    if self_is_meta:
+        # PyTorch meta index_put_ validates rank (above) but skips mask-shape
+        # and data-dependent broadcast checks on meta destinations.
+        return
+    capturing = _owner.jt.core._state_capture_active() or _owner.jt.core.graph_capture_active()
+    adv_shapes = []
+    axis = 0
+    for part, width in zip(slices, widths):
+        if part is Ellipsis:
+            axis += remaining
+            continue
+        if part is None:
+            continue
+        if isinstance(part, _NativeVar):
+            dt = _jittor_dtype_name(part.dtype)
+            if dt in ("bool", "uint8"):
+                if width > 0:
+                    if tuple(int(d) for d in part.shape) != tuple(int(d) for d in self.shape[axis:axis + width]):
+                        raise IndexError(
+                            f"The shape of the mask {list(part.shape)} at index 0 does not match "
+                            f"the shape of the indexed tensor {list(self.shape)} at index {axis}"
+                        )
+                if len(adv_items) >= 2 and not capturing and not self_is_meta and not getattr(part, "_is_meta", False):
+                    if width == 0:
+                        selected = 1 if bool(part.item()) else 0
+                    elif dt == "uint8":
+                        selected = int((part != 0).sum().item())
+                    else:
+                        selected = int(part.sum().item())
+                    adv_shapes.append((selected,))
+                axis += width
+                continue
+            if part.ndim >= 1:
+                adv_shapes.append(tuple(int(d) for d in part.shape))
+            axis += width
+            continue
+        if isinstance(part, list):
+            seq_shape = _rect_seq_shape(part)
+            if seq_shape is not None:
+                adv_shapes.append(seq_shape)
+        axis += width
+
+    if len(adv_shapes) < 2:
+        return
+    max_rank = max(len(s) for s in adv_shapes)
+    for k in range(1, max_rank + 1):
+        dim_size = 1
+        for s in adv_shapes:
+            if k <= len(s):
+                d = s[-k]
+                if d != 1:
+                    if dim_size == 1:
+                        dim_size = d
+                    elif dim_size != d:
+                        shapes_str = ", ".join(str(list(sh)) for sh in adv_shapes)
+                        raise IndexError(
+                            f"shape mismatch: indexing tensors could not be broadcast together "
+                            f"with shapes {shapes_str}"
+                        )
+
+
+def _bool_seq_ndim(obj):
+    """Return ndim >= 1 if ``obj`` is a non-empty rectangular nested list/tuple of booleans (including 0-D bool Vars), else 0."""
+    if not isinstance(obj, (list, tuple)) or not obj:
+        return 0
+    cur = obj
+    while isinstance(cur, (list, tuple)):
+        if not cur:
+            return 0
+        cur = cur[0]
+    if not _is_bool_scalar_leaf(cur):
+        return 0
+
+    def _shape(node):
+        if isinstance(node, (list, tuple)):
+            if not node:
+                return None
+            first = _shape(node[0])
+            if first is None:
+                return None
+            for elem in node[1:]:
+                if _shape(elem) != first:
+                    return None
+            return (len(node),) + first
+        if _is_bool_scalar_leaf(node):
+            return ()
+        return None
+
+    shape = _shape(obj)
+    return len(shape) if shape is not None else 0
+
+
+def _materialize_sequence_index(data, seq):
+    """Convert a Python ``list``/``tuple`` index into a fresh Tensor at its tuple position.
+
+    Matches PyTorch's ``sequenceToVariable()``:
+    - Rectangular nested boolean lists/tuples become ``torch.bool`` tensors.
+    - Numeric sequences (including floats such as ``[1.]`` / ``[1.5]``) become
+      ``torch.int64`` tensors so subsequent custom ``__index__`` mutations of
+      the Python list cannot alter already-consumed indices.
+    - Invalid leaf types such as ``str``/``bytes`` raise ``TypeError`` immediately.
+    """
+    torch = get_install_context(_owner.jt).target_namespace
+    if _bool_seq_ndim(seq) > 0:
+        def _to_bool_list(node):
+            if isinstance(node, (list, tuple)):
+                return [_to_bool_list(elem) for elem in node]
+            if isinstance(node, _NativeVar):
+                return bool(node.item())
+            return bool(node)
+        return torch.tensor(_to_bool_list(seq), dtype=torch.bool, device=data.device)
+    as_list = list(seq) if isinstance(seq, tuple) else seq
+    if len(as_list) == 0:
+        return torch.tensor([], dtype=torch.int64, device=data.device)
+
+    def _convert_node(node):
+        if isinstance(node, (list, tuple)):
+            return [_convert_node(elem) for elem in node]
+        if isinstance(node, (str, bytes)):
+            raise TypeError(f"new(): invalid data type '{type(node).__name__}'")
+        if isinstance(node, (complex, _owner.np.complexfloating)):
+            raise TypeError(f"can't convert complex to int")
+        if isinstance(node, _NativeVar):
+            if node.ndim == 0:
+                return int(node.item())
+            return node
+        if isinstance(node, _owner.np.ndarray):
+            if node.dtype.kind not in ("b", "i", "u", "f"):
+                raise TypeError(f"new(): invalid data type '{node.dtype}'")
+            if node.ndim == 0:
+                return int(node.item())
+            return node.astype(_owner.np.int64).tolist()
+        if isinstance(node, (bool, _owner.np.bool_, int, float, _owner.np.integer, _owner.np.floating)):
+            return int(node)
+        if getattr(type(node), "__index__", None) is not None:
+            return operator.index(node)
+        raise TypeError(f"new(): invalid data type '{type(node).__name__}'")
+
+    converted = _convert_node(as_list)
+    arr = _owner.np.asarray(converted, dtype=_owner.np.int64)
+    return torch.tensor(arr, dtype=torch.int64, device=data.device)
+
+
+def _prepare_tuple_index_ltr(data, index):
+    """Unified left-to-right tuple validation and normalization matching PyTorch's ``applySlicing``.
+
+    Activated only when ``index`` contains a non-Tensor multi-dim boolean mask
+    (NumPy ndarray / nested bool list) or a custom ``__index__`` element/bound,
+    avoiding extra tensor synchronization on ordinary tuples:
+
+    - Validates ``count_specified_dimensions <= data.ndim`` before running any
+      user-defined ``__index__`` conversion.
+    - Expands ``Ellipsis`` using PyTorch's ``count_specified_dimensions`` rules
+      (Tensor bool masks count as ``mask.ndim``; ndarray/list masks count as 1).
+    - Walks the tuple strictly left-to-right:
+      - Normalizes slices in ``step -> start -> stop`` order (including 0-D
+        tensor bounds so later ``__index__`` side effects cannot mutate earlier
+        bounds), validates ``step > 0``, and validates overflowing slices.
+      - Snapshots 0-D bool/uint8 tensor masks, 0-D integer tensor indices, and
+        Python ``list``/``tuple`` sequences at their tuple position when a
+        custom ``__index__`` is present, while preserving Tensor/ndarray alias
+        semantics and deferring advanced Tensor dtype checks until after basic
+        slicing completes.
+      - Rejects ``str``/``bytes`` with ``TypeError`` and invalid basic scalars
+        with ``IndexError`` at their tuple position.
+    """
+    if not isinstance(index, tuple):
+        return index
+    has_custom = _has_custom_index(index)
+    dst_is_meta = bool(getattr(data, "_is_meta", False))
+    has_np_0d_mask = False
+    has_meta_0d = False
+    non_tensor_mask_ndims = None
+    for idx, item in enumerate(index):
+        m_ndim = 0
+        if isinstance(item, _NativeVar):
+            if (item.ndim == 0 and getattr(item, "_is_meta", False)
+                    and _jittor_dtype_name(item.dtype) in _VALID_INDEX_VAR_DTYPES):
+                has_meta_0d = True
+        elif isinstance(item, slice):
+            if any(
+                isinstance(b, _NativeVar) and b.ndim == 0 and getattr(b, "_is_meta", False)
+                and _jittor_dtype_name(b.dtype) in _SLICE_BOUND_VAR_DTYPES
+                for b in (item.step, item.start, item.stop)
+            ):
+                has_meta_0d = True
+        elif isinstance(item, _owner.np.ndarray):
+            if item.ndim == 0 and dst_is_meta:
+                has_meta_0d = True
+            elif item.ndim == 0 and (item.dtype.kind == "b" or item.dtype == _owner.np.uint8):
+                has_np_0d_mask = True
+            elif (item.dtype.kind == "b" or item.dtype == _owner.np.uint8) and item.ndim >= 2:
+                m_ndim = int(item.ndim)
+        elif isinstance(item, (list, tuple)):
+            bl_ndim = _bool_seq_ndim(item)
+            if bl_ndim >= 2:
+                m_ndim = bl_ndim
+        if m_ndim >= 2:
+            if non_tensor_mask_ndims is None:
+                non_tensor_mask_ndims = {}
+            non_tensor_mask_ndims[idx] = m_ndim
+    if not non_tensor_mask_ndims and not has_np_0d_mask and not has_custom and not has_meta_0d:
+        return index
+
+    shape = data.shape
+    ndim = len(shape)
+    specified = 0
+    ellipsis_count = 0
+    for item in index:
+        if item is Ellipsis:
+            ellipsis_count += 1
+        elif item is None or isinstance(item, (bool, _owner.np.bool_)):
+            continue
+        elif isinstance(item, _NativeVar) and _jittor_dtype_name(item.dtype) in ("bool", "uint8"):
+            specified += int(item.ndim)
+        else:
+            specified += 1
+    if specified > ndim:
+        if has_custom or has_np_0d_mask or has_meta_0d:
+            raise IndexError(f"too many indices for tensor of dimension {ndim}")
+        return index
+    if ellipsis_count > 1 and not has_meta_0d:
+        return index
+
+    expanded = []
+    expanded_mask_ndims = []
+    ellipsis_fill = max(0, ndim - specified)
+    for idx, item in enumerate(index):
+        if item is Ellipsis:
+            if non_tensor_mask_ndims or has_np_0d_mask:
+                for _ in range(ellipsis_fill):
+                    expanded.append(slice(None))
+                    expanded_mask_ndims.append(0)
+            else:
+                expanded.append(Ellipsis)
+                expanded_mask_ndims.append(0)
+        else:
+            expanded.append(item)
+            expanded_mask_ndims.append(non_tensor_mask_ndims.get(idx, 0) if non_tensor_mask_ndims else 0)
+
+    result = []
+    dim = 0
+    ellipsis_expanded = False
+    for item, non_tensor_ndim in zip(expanded, expanded_mask_ndims):
+        if item is Ellipsis:
+            result.append(Ellipsis)
+            if not ellipsis_expanded:
+                dim += ellipsis_fill
+                ellipsis_expanded = True
+            continue
+        if isinstance(item, slice):
+            norm = _normalize_slice_bounds_once(item)
+            if norm.step is not None and norm.step <= 0:
+                raise ValueError("step must be greater than zero")
+            if dim < ndim:
+                result.append(norm)
+                dim += 1
+                continue
+            if _is_noop_full_slice(norm, 0):
+                continue
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [{-ndim}, {ndim - 1}], but got {dim})"
+            )
+        if item is None or isinstance(item, (bool, _owner.np.bool_)):
+            result.append(item)
+            continue
+        if isinstance(item, (str, bytes)):
+            raise TypeError(f"new(): invalid data type '{type(item).__name__}'")
+        if isinstance(item, _NativeVar):
+            dt = _jittor_dtype_name(item.dtype)
+            if dt in ("bool", "uint8"):
+                if item.ndim == 0 and getattr(item, "_is_meta", False):
+                    raise RuntimeError("Tensor.item() cannot be called on meta tensors")
+                if has_custom and item.ndim == 0:
+                    result.append(bool(item.item()))
+                else:
+                    result.append(item)
+                    dim += int(item.ndim)
+                continue
+            if (has_custom or has_meta_0d) and item.ndim == 0 and dt in _SCALAR_INT_INDEX_DTYPES:
+                if getattr(item, "_is_meta", False):
+                    raise RuntimeError("Tensor.item() cannot be called on meta tensors")
+                val = int(item.item())
+                if val > (1 << 63) - 1:
+                    raise RuntimeError("value cannot be converted to type int64_t without overflow")
+                if dim >= ndim:
+                    raise IndexError(f"too many indices for tensor of dimension {ndim}")
+                dim_size = int(shape[dim])
+                if val < -dim_size or val >= dim_size:
+                    raise IndexError(f"index {val} is out of bounds for dimension {dim} with size {dim_size}")
+                result.append(val)
+                dim += 1
+                continue
+            # Leave non-0D / non-integer Tensor validation until after basic slicing,
+            # matching PyTorch (and preserving 1D/ND Tensor alias semantics).
+            result.append(item)
+            dim += 1
+            continue
+        if isinstance(item, _owner.np.ndarray):
+            if dst_is_meta and item.ndim == 0:
+                if item.dtype.kind not in ("b", "i", "u", "f", "c"):
+                    raise TypeError(
+                        f"can't convert np.ndarray of type {item.dtype.type}. "
+                        "The only supported types are: float64, float32, float16, "
+                        "complex64, complex128, int64, int32, int16, int8, uint8, and bool."
+                    )
+                raise RuntimeError("Tensor.item() cannot be called on meta tensors")
+            if item.ndim == 0 and (item.dtype.kind == "b" or item.dtype == _owner.np.uint8):
+                result.append(bool(item.item()) if has_custom else item)
+                continue
+            if has_custom or has_meta_0d:
+                if item.ndim == 0:
+                    if item.dtype.kind in ("i", "u", "f"):
+                        val = int(item.item())
+                        if dim >= ndim:
+                            raise IndexError(f"too many indices for tensor of dimension {ndim}")
+                        dim_size = int(shape[dim])
+                        if val < -dim_size or val >= dim_size:
+                            raise IndexError(f"index {val} is out of bounds for dimension {dim} with size {dim_size}")
+                        result.append(val)
+                        dim += 1
+                        continue
+                elif item.dtype not in (_owner.np.int64, _owner.np.bool_, _owner.np.uint8):
+                    if item.dtype.kind in ("i", "u", "f"):
+                        torch = get_install_context(_owner.jt).target_namespace
+                        result.append(torch.tensor(item.astype(_owner.np.int64), dtype=torch.int64, device=data.device))
+                        dim += 1
+                        continue
+            result.append(item)
+            dim += non_tensor_ndim if non_tensor_ndim else 1
+            continue
+        if isinstance(item, (list, tuple)):
+            if has_custom:
+                mat = _materialize_sequence_index(data, item)
+                result.append(mat)
+                if _jittor_dtype_name(mat.dtype) == "bool":
+                    dim += int(mat.ndim)
+                else:
+                    dim += 1
+            else:
+                result.append(item)
+                dim += non_tensor_ndim if non_tensor_ndim else 1
+            continue
+        if type(item) is int or getattr(type(item), "__index__", None) is not None:
+            norm_scalar = _normalize_scalar_index_once(item)
+            if has_custom or has_meta_0d:
+                if dim >= ndim:
+                    raise IndexError(f"too many indices for tensor of dimension {ndim}")
+                dim_size = int(shape[dim])
+                if norm_scalar < -dim_size or norm_scalar >= dim_size:
+                    raise IndexError(f"index {norm_scalar} is out of bounds for dimension {dim} with size {dim_size}")
+            result.append(norm_scalar)
+            dim += 1
+            continue
+        raise IndexError(
+            f"only integers, slices (`:`), ellipsis (`...`), None and long or byte "
+            f"Variables are valid indices (got {type(item).__name__})"
+        )
+    return tuple(result)
+
+
+def _advanced_index_consumed_dims(part):
+    if isinstance(part, _NativeVar):
+        if _jittor_dtype_name(part.dtype) in ("bool", "uint8"):
+            return int(part.ndim)
+        return 1
+    if isinstance(part, _owner.np.ndarray):
+        if part.dtype.kind == "b" or part.dtype == _owner.np.uint8:
+            return int(part.ndim)
+        return 1
+    if isinstance(part, (list, tuple)):
+        bl_ndim = _bool_seq_ndim(part)
+        if bl_ndim > 0:
+            return bl_ndim
+    return 1
+
+
+def _classify_indexed_assignment(self, slices):
+    """Classify already-normalized indexed assignment timing to match PyTorch.
+
+    - ``"subview"``: any component creates a distinct intermediate view
+      (``None``, scalar int/0D-int selection, scalar bool/0D-bool unsqueeze, or
+      any slice that is not a no-op full-range unit-stride slice).
+    - ``"full_range"``: empty tuple or only no-op full slices / ``Ellipsis``.
+    - ``"advanced"``: advanced / boolean-mask indices combined exclusively with
+      no-op full slices / ``Ellipsis``.
+    """
+    parts = slices if isinstance(slices, tuple) else (slices,)
+    if not parts:
+        return "full_range"
+    shape = self.shape
+    ndim = len(shape)
+    ellipsis_count = 0
+    consumed_total = 0
+    has_advanced = False
+    consumed_per_part = []
+    for part in parts:
+        if part is Ellipsis:
+            ellipsis_count += 1
+            consumed_per_part.append(0)
+        elif part is None:
+            return "subview"
+        elif isinstance(part, (bool, _owner.np.bool_)):
+            return "subview"
+        elif isinstance(part, _owner.numbers.Integral):
+            return "subview"
+        elif isinstance(part, slice):
+            consumed_total += 1
+            consumed_per_part.append(1)
+        elif isinstance(part, _NativeVar) and part.ndim == 0:
+            return "subview"
+        elif isinstance(part, _owner.np.ndarray) and part.ndim == 0:
+            return "subview"
+        else:
+            has_advanced = True
+            c = _advanced_index_consumed_dims(part)
+            consumed_total += c
+            consumed_per_part.append(c)
+
+    if ellipsis_count > 1:
+        return "subview"
+
+    axis = 0
+    expanded = max(0, ndim - consumed_total)
+    for part, c in zip(parts, consumed_per_part):
+        if part is Ellipsis:
+            axis += expanded
+        elif isinstance(part, slice):
+            if axis < ndim and not _is_noop_full_slice(part, int(shape[axis])):
+                return "subview"
+            axis += 1
+        else:
+            axis += c
+    return "advanced" if has_advanced else "full_range"
+
+
+def _commit_grad_indexed_assignment(self, slices, value, *, orig_setitem=None):
+    recv = _inplace_view_input(self)
+    if recv is not self:
+        slices = _normalize_slice_bounds_once(slices)
+        kind = _classify_indexed_assignment(self, slices)
+        return _ip(
+            self,
+            recv.setitem(slices, value),
+            preserve_storage=True,
+            defer_self_rebase=(kind == "subview"),
+        )
+    if orig_setitem is not None:
+        return orig_setitem(self, slices, value)
+    return self.assign(self.setitem(slices, value))
+
+
+def _inplace_view_input(self):
+    if _owner.jt.flags.no_grad:
+        return self
+    rebased = self._inplace_view_receiver()
+    return self if rebased is None else rebased
+
+
+def _ip(self, value, preserve_storage=False, *, fresh_result=False,
+        fresh_basic_result=False, defer_self_rebase=False):
     _sd_ip = getattr(self, "__dict__", None)
     if _sd_ip and "_jt_widen_f64_src" in _sd_ip:
         _sd_ip.pop("_jt_widen_f64_src", None)
@@ -816,6 +1554,8 @@ def _ip(self, value, preserve_storage=False, *, fresh_result=False, fresh_basic_
         # base and sibling refresh, including reversible requires_grad_(False).
         # _update selects that existing native writeback path explicitly.
         target._update(value)
+    elif defer_self_rebase:
+        target._assign_indexed_view(value)
     else:
         target.assign(value)
     if was_trainable and target.is_stop_grad():
@@ -867,6 +1607,67 @@ class _CopyGradAnchor(_owner.jt.Function):
         if getattr(gradient, "_is_meta", False):
             return gradient * 0.0, gradient
         return _owner.jt.zeros_like(gradient), gradient
+
+
+def _check_saved_meta_index_versions(saved_indices):
+    for idx_var, saved_ver, _, _ in saved_indices:
+        cur_ver = int(idx_var._version)
+        if cur_ver != saved_ver:
+            raise RuntimeError(
+                "one of the variables needed for gradient computation has been modified "
+                f"by an inplace operation: tensor at version {cur_ver}; expected version {saved_ver} instead."
+            )
+
+
+class _MetaMaskedDstEdge(_owner.jt.Function):
+    """Destination backward edge for meta masked assignment."""
+
+    def __init__(self, saved_indices=()):
+        super().__init__()
+        self._saved_indices = saved_indices or ()
+
+    def execute(self, destination):
+        out = destination.clone()
+        out.start_grad()
+        return out
+
+    def grad(self, gradient):
+        _check_saved_meta_index_versions(self._saved_indices)
+        return gradient * 1.0
+
+
+class _MetaMaskedRhsEdge(_owner.jt.Function):
+    """RHS backward edge for meta masked assignment (evaluated only when RHS grad is demanded)."""
+
+    def __init__(self, dst_shape, dst_dtype, saved_indices=()):
+        super().__init__()
+        self._dst_shape = tuple(int(d) for d in dst_shape)
+        self._dst_dtype = dst_dtype
+        self._saved_indices = saved_indices or ()
+
+    def execute(self, source):
+        self._src_shape = tuple(int(d) for d in source.shape)
+        self._src_dtype = source.dtype
+        self._src_is_meta = bool(getattr(source, "_is_meta", False))
+        torch = get_install_context(_owner.jt).target_namespace
+        out = torch.empty(
+            self._dst_shape,
+            dtype=getattr(torch, _jittor_dtype_name(self._dst_dtype), torch.float32),
+            device="meta",
+        )
+        out.start_grad()
+        return out
+
+    def grad(self, gradient):
+        _check_saved_meta_index_versions(self._saved_indices)
+        if any(is_meta and is_mask for _, _, is_meta, is_mask in self._saved_indices):
+            raise NotImplementedError(
+                "The register_meta function for torch.nonzero() raises unimplemented by default, "
+                "as a correct data-independent meta output shape cannot be determined."
+            )
+        if not self._src_is_meta:
+            raise NotImplementedError("Cannot copy out of meta tensor; no data!")
+        return (gradient.sum() * 0.0).cast(self._src_dtype).broadcast(self._src_shape)
 
 
 class _DataAliasCopy(_owner.jt.Function):
@@ -1016,7 +1817,8 @@ def _copy_(self, other, non_blocking=False):
                 )
         if getattr(self, "_is_meta", False):
             src_meta = src if getattr(src, "_is_meta", False) else src.to("meta")
-            staged = _CopyGradAnchor()(self, src_meta.clone()) if self.requires_grad else src_meta.clone()
+            anchor_src = _inplace_view_input(self)
+            staged = _CopyGradAnchor()(anchor_src, src_meta.clone()) if self.requires_grad else src_meta.clone()
             return _ip(self, staged, preserve_storage=True)
         if unsafe_owner is not None:
             unsafe_owner.sync(False, False)
@@ -1024,7 +1826,8 @@ def _copy_(self, other, non_blocking=False):
             _owner.jt.core._preserve_step_readers([unsafe_owner, self])
         self._validate_copy_from(src)
         if self._is_view():
-            staged = _CopyGradAnchor()(self, src.clone()) if (self.requires_grad and not src.requires_grad) else src.clone()
+            anchor_src = _inplace_view_input(self)
+            staged = _CopyGradAnchor()(anchor_src, src.clone()) if self.requires_grad else src.clone()
             self._update_copy_result(staged)
         else:
             result = _DataAliasCopy()(self, src.clone())
@@ -1693,7 +2496,9 @@ def _list_has_non_int_index(seq):
     return False
 
 
-def _normalize_getitem_index(data, index, *, scalar_views=False):
+def _normalize_getitem_index(data, index, *, scalar_views=False, _nested=False):
+    if isinstance(index, (str, bytes)):
+        raise TypeError(f"new(): invalid data type '{type(index).__name__}'")
     if isinstance(index, (float, complex, _owner.np.floating, _owner.np.complexfloating)):
         raise IndexError(
             f"only integers, slices (`:`), ellipsis (`...`), None and long or byte "
@@ -1705,14 +2510,39 @@ def _normalize_getitem_index(data, index, *, scalar_views=False):
             raise IndexError(
                 "tensors used as indices must be long, int, byte or bool tensors"
             )
-    if isinstance(index, _owner.np.ndarray) and index.dtype.kind not in ("b", "i", "u"):
-        raise IndexError(
-            "tensors used as indices must be long, int, byte or bool tensors"
-        )
-    if isinstance(index, list) and _list_has_non_int_index(index):
-        raise IndexError(
-            "tensors used as indices must be long, int, byte or bool tensors"
-        )
+        if index.ndim == 0 and getattr(index, "_is_meta", False):
+            if idx_dt in _SCALAR_INT_INDEX_DTYPES and not _nested and data.ndim == 0:
+                raise IndexError("too many indices for tensor of dimension 0")
+            raise RuntimeError("Tensor.item() cannot be called on meta tensors")
+    if isinstance(index, _owner.np.ndarray):
+        if index.ndim == 0 and getattr(data, "_is_meta", False):
+            if index.dtype.kind not in ("b", "i", "u", "f", "c"):
+                raise TypeError(
+                    f"can't convert np.ndarray of type {index.dtype.type}. "
+                    "The only supported types are: float64, float32, float16, "
+                    "complex64, complex128, int64, int32, int16, int8, uint8, and bool."
+                )
+            if not _nested and data.ndim == 0:
+                raise IndexError("too many indices for tensor of dimension 0")
+            raise RuntimeError("Tensor.item() cannot be called on meta tensors")
+        if index.dtype.kind not in ("b", "i", "u", "f"):
+            raise IndexError(
+                "tensors used as indices must be long, int, byte or bool tensors"
+            )
+        if index.ndim == 0:
+            if index.dtype.kind == "b" or index.dtype == _owner.np.uint8:
+                torch = get_install_context(_owner.jt).target_namespace
+                return torch.tensor(bool(index.item()), dtype=torch.bool, device=data.device)
+            return int(index.item())
+        torch = get_install_context(_owner.jt).target_namespace
+        if index.dtype.kind == "f":
+            return torch.tensor(index.astype(_owner.np.int64), dtype=torch.int64, device=data.device)
+        return torch.as_tensor(index, device=data.device)
+    if isinstance(index, list) or (_nested and isinstance(index, tuple)):
+        if _bool_seq_ndim(index) > 0:
+            return _materialize_sequence_index(data, index)
+        if isinstance(index, tuple) or _list_has_non_int_index(index):
+            return _materialize_sequence_index(data, index)
     if (scalar_views and isinstance(index, _NativeVar) and index.ndim == 0
             and _jittor_dtype_name(index.dtype) in (
                 "int8", "int16", "int32", "int64", "uint16", "uint32", "uint64")):
@@ -1727,24 +2557,19 @@ def _normalize_getitem_index(data, index, *, scalar_views=False):
     if isinstance(index, (bool, _owner.np.bool_)):
         torch = get_install_context(_owner.jt).target_namespace
         return torch.tensor(bool(index), dtype=torch.bool, device=data.device)
-    if isinstance(index, _owner.np.ndarray) and index.ndim == 0:
-        if index.dtype.kind == "b":
-            torch = get_install_context(_owner.jt).target_namespace
-            return torch.tensor(bool(index.item()), dtype=torch.bool, device=data.device)
-        if index.dtype.kind in ("i", "u"):
-            return int(index.item())
-    if isinstance(index, list) and index and all(isinstance(item, (bool, _owner.np.bool_)) for item in index):
-        torch = get_install_context(_owner.jt).target_namespace
-        return torch.tensor([bool(item) for item in index], dtype=torch.bool, device=data.device)
-    if isinstance(index, _owner.np.ndarray) and index.ndim:
-        if index.dtype.kind not in ("b", "i", "u"):
-            return index
-        torch = get_install_context(_owner.jt).target_namespace
-        return torch.as_tensor(index, device=data.device)
+    if isinstance(index, slice):
+        if any(
+            b is not None and type(b) is not int
+            and (not isinstance(b, _NativeVar) or getattr(b, "_is_meta", False))
+            for b in (index.step, index.start, index.stop)
+        ):
+            return _normalize_slice_bounds_once(index)
+        return index
     if isinstance(index, tuple):
-        return tuple(_normalize_getitem_index(data, item, scalar_views=scalar_views)
+        index = _prepare_tuple_index_ltr(data, index)
+        return tuple(_normalize_getitem_index(data, item, scalar_views=scalar_views, _nested=True)
                      for item in index)
-    return index
+    return _normalize_scalar_index_once(index)
 
 
 def _torch_getitem(self, slices):
@@ -1812,9 +2637,10 @@ def _torch_getitem(self, slices):
                 out = _owner._mark_cpu_like(out, self)
             return out
     fast_getitem = _owner.jt.core._fast_getitem
-    fast = fast_getitem(self, slices)
-    if fast is not NotImplemented:
-        return fast
+    if not (type(slices) is tuple and _has_custom_index(slices)):
+        fast = fast_getitem(self, slices)
+        if fast is not NotImplemented:
+            return fast
     if (self.ndim == 2 and self.placement_backend == 1
             and _owner.jt.flags.no_grad and not _owner.jt.flags.amp_reg):
         fast = _try_fast_advanced_getitem_cuda(self, slices)
@@ -1826,6 +2652,7 @@ def _torch_getitem(self, slices):
     slices = _normalize_getitem_index(self, slices, scalar_views=True)
     slices = _drop_trailing_full_slices(self, slices)
     slices = _align_advanced_index(self, slices)
+    _validate_tuple_advanced_index_shapes(self, slices)
     if (isinstance(slices, _NativeVar) and slices.ndim == 0
             and _jittor_dtype_name(slices.dtype) == "bool"):
         # A scalar boolean index adds a leading selection axis in Torch.
@@ -1840,24 +2667,24 @@ def _torch_getitem(self, slices):
         return out
     if (isinstance(slices, tuple)
             and any(isinstance(item, _NativeVar) and item.ndim == 0
-                    and _jittor_dtype_name(item.dtype) == "bool"
+                    and _jittor_dtype_name(item.dtype) in ("bool", "uint8")
                     for item in slices)):
-        # In PyTorch, a 0-D bool tensor inside a tuple index consumes 0 dims
+        # In PyTorch, a 0-D bool/uint8 tensor inside a tuple index consumes 0 dims
         # of `self` and inserts a selection axis of size 1 (True) or 0 (False)
-        # at its position. Expand `self` with a size-1 axis at each 0-D bool
-        # position and replace the scalar bool with its 1-D nonzero index.
+        # at its position. Expand `self` with a size-1 axis at each 0-D mask
+        # position and replace the scalar mask with its 1-D nonzero index.
         expanded = self
         new_slices = []
         axis = 0
         # Count explicit non-None, non-0D-bool, non-Ellipsis dim consumers for Ellipsis expansion
         def _is_0d_bool(obj):
             return (isinstance(obj, _NativeVar) and obj.ndim == 0
-                    and _jittor_dtype_name(obj.dtype) == "bool")
+                    and _jittor_dtype_name(obj.dtype) in ("bool", "uint8"))
         non_ellipsis_consumed = 0
         for item in slices:
             if item is None or item is Ellipsis or _is_0d_bool(item):
                 continue
-            if isinstance(item, _NativeVar) and _jittor_dtype_name(item.dtype) == "bool":
+            if isinstance(item, _NativeVar) and _jittor_dtype_name(item.dtype) in ("bool", "uint8"):
                 non_ellipsis_consumed += item.ndim
             else:
                 non_ellipsis_consumed += 1
@@ -1872,7 +2699,7 @@ def _torch_getitem(self, slices):
                 axis += ellipsis_dims
             elif item is None:
                 new_slices.append(None)
-            elif isinstance(item, _NativeVar) and _jittor_dtype_name(item.dtype) == "bool":
+            elif isinstance(item, _NativeVar) and _jittor_dtype_name(item.dtype) in ("bool", "uint8"):
                 new_slices.append(item)
                 axis += item.ndim
             else:
@@ -3759,7 +4586,8 @@ def _baddbmm_(self, batch1, batch2, *, beta=1, alpha=1):
             or (batch1.requires_grad and alias_b2)
         )
     )
-    saved_self = self.clone() if (has_grad and (self.requires_grad or beta_val != 0)) else self
+    recv_self = _inplace_view_input(self)
+    saved_self = recv_self.clone() if (has_grad and (self.requires_grad or beta_val != 0)) else recv_self
     # Only snapshot operands that genuinely alias the destination so independent
     # operands retain native saved-tensor version tracking across post-forward writes.
     saved_b1 = batch1.clone() if (has_grad and alias_b1) else batch1
@@ -4153,7 +4981,7 @@ def _api_true_divide_(self, other):
         raise RuntimeError(
             f"result type Float can't be cast to the desired output type {self.dtype}"
         )
-    res = self / other
+    res = _inplace_view_input(self) / other
     res_dt = _jittor_dtype_name(res.dtype)
     if res_dt.startswith("complex") and not self_dt.startswith("complex"):
         raise RuntimeError(
@@ -5125,7 +5953,16 @@ class _ScalarCube(_owner.jt.Function):
         return upstream * (3 * self.base.pow(2))
 
 
+def _check_int_negative_pow_scalar(self, exponent):
+    if (_jittor_dtype_name(self.dtype) in _INT_POW_RECEIVER_DTYPES
+            and isinstance(exponent, _owner.numbers.Integral)
+            and not isinstance(exponent, bool)
+            and int(exponent) < 0):
+        raise RuntimeError("Integers to negative integer powers are not allowed.")
+
+
 def _tensor_pow(self, other):
+    _check_int_negative_pow_scalar(self, other)
     is_square = (
         isinstance(other, (int, float, _owner.np.integer, _owner.np.floating))
         and not isinstance(other, bool)
@@ -5347,7 +6184,7 @@ def _api_zero(self):
     if self.requires_grad and not jt.flags.no_grad and not self.is_leaf:
         # Select rather than multiply by zero: NaN/Inf values must clear to
         # exact zero while the old non-leaf graph receives a zero derivative.
-        zeros = jt.ternary(zeros.cast("bool"), self, zeros)
+        zeros = jt.ternary(zeros.cast("bool"), _inplace_view_input(self), zeros)
     return _ip(self, zeros, preserve_storage=True)
 
 
@@ -5414,10 +6251,11 @@ def _inplace_add_sub(self, other, alpha, subtract=False):
             raise OverflowError("alpha is outside the integer scalar range")
         self._check_inplace_autograd()
         raise RuntimeError("Subtraction with bool tensors is not supported")
+    src = _inplace_view_input(self)
     if type(alpha) is int and alpha == 1:
         # The default does not need a scale operator or an intermediate
         # tensor. In particular, multiplying a bool RHS by 1 promotes it.
-        value = self - other if subtract else self + other
+        value = src - other if subtract else src + other
     elif (not subtract and type(alpha) in (int, bool)
             and _jittor_dtype_name(self.dtype) == "bool"
             and (isinstance(other, bool)
@@ -5426,9 +6264,9 @@ def _inplace_add_sub(self, other, alpha, subtract=False):
         # Boolean alpha is logical, after the scalar integer-range check.
         if not -(1 << 63) <= alpha < (1 << 64):
             raise OverflowError("alpha is outside the integer scalar range")
-        value = self + (other if alpha else False)
+        value = src + (other if alpha else False)
     else:
-        left, scaled_other = _scaled_add_operands(self, other, alpha, inplace=True)
+        left, scaled_other = _scaled_add_operands(src, other, alpha, inplace=True)
         value = left - scaled_other if subtract else left + scaled_other
     return _write_inplace_arithmetic_result(self, value, fresh_result=True)
 
@@ -5445,10 +6283,11 @@ def _inplace_saved_input(self, other):
     # Multiplication/division backward needs the pre-write destination when
     # differentiating the RHS. Save independent storage before its version
     # changes, just as an eager in-place operator saves its old input.
+    src = _inplace_view_input(self)
     if (not _owner.jt.flags.no_grad and isinstance(other, _NativeVar)
             and other.requires_grad):
-        return self.clone()
-    return self
+        return src.clone()
+    return src
 
 
 def _api_mul(self, o):
@@ -5470,6 +6309,20 @@ def _api_div(self, o):
             and _CUDA_FAST_INPLACE_DIV_SCALAR(self, o)):
         return self
     value = _inplace_saved_input(self, o) / o
+    return _write_inplace_arithmetic_result(self, value, fresh_result=True)
+
+
+def _api_pow_(self, exponent):
+    self._check_inplace_autograd()
+    _check_int_negative_pow_scalar(self, exponent)
+    src = _inplace_view_input(self)
+    if (not _owner.jt.flags.no_grad
+            and (self.requires_grad
+                 or (isinstance(exponent, _NativeVar) and exponent.requires_grad))):
+        # pow backward reads the pre-write base tensor; snapshot independent
+        # storage for the receiver while keeping exponent's version checks.
+        src = src.clone()
+    value = src.pow(exponent)
     return _write_inplace_arithmetic_result(self, value, fresh_result=True)
 
 
@@ -5511,19 +6364,19 @@ def _unpack_addc_args(op_name, args, value, kwargs):
 def _api_addcmul_(self, *args, value=1, **kwargs):
     tensor1, tensor2, value = _unpack_addc_args("addcmul_", args, value, kwargs)
     return _ip(
-        self, self + value * (tensor1 * tensor2), preserve_storage=True
+        self, _inplace_view_input(self) + value * (tensor1 * tensor2), preserve_storage=True
     )
 
 
 def _api_addcdiv_(self, *args, value=1, **kwargs):
     tensor1, tensor2, value = _unpack_addc_args("addcdiv_", args, value, kwargs)
     return _ip(
-        self, self + value * (tensor1 / tensor2), preserve_storage=True
+        self, _inplace_view_input(self) + value * (tensor1 / tensor2), preserve_storage=True
     )
 
 
 def _api_cumsum_(self, dim, *, dtype=None):
-    res = _owner.cumsum(self, dim, dtype=dtype)
+    res = _owner.cumsum(_inplace_view_input(self), dim, dtype=dtype)
     return _ip(self, res, preserve_storage=True)
 
 
@@ -5536,6 +6389,7 @@ def _api_clamp_max(input, v):
 
 
 def _inplace_saved_cuda_self(self):
+    src = _inplace_view_input(self) if isinstance(self, _NativeVar) else self
     if (not _owner.jt.flags.no_grad and isinstance(self, _NativeVar)
             and self.requires_grad and self.device.type == "cuda"):
         self._check_inplace_autograd()
@@ -5543,8 +6397,8 @@ def _inplace_saved_cuda_self(self):
             raise RuntimeError(
                 "a view of a leaf Variable that requires grad is being used in an in-place operation."
             )
-        return self.clone()
-    return self
+        return src.clone()
+    return src
 
 
 def _api_clamp_min_(self, min):
@@ -5592,7 +6446,7 @@ def _random_inplace(self, draw, *parameters, generator=None):
         # As in zero_(), selection clears even NaN/Inf without multiplying by 0.
         with _new_scope(self, None), _owner.jt.no_grad():
             mask = _owner.jt.zeros(self.shape, "bool")
-        value = _owner.jt.ternary(mask, self, value)
+        value = _owner.jt.ternary(mask, _inplace_view_input(self), value)
     return _ip(self, value, preserve_storage=True)
 
 
@@ -5792,6 +6646,8 @@ def _api_contiguous(self, memory_format="contiguous_format"):
         raise NotImplementedError("contiguous supports contiguous_format and channels_last_3d")
     if self._storage_is_contiguous():
         return self
+    if hasattr(self, "_has_conj_in_view") and self._has_conj_in_view():
+        return self.clone(memory_format="contiguous_format")
     fast = _FAST_CONTIGUOUS
     if fast is not None and _owner.jt.contiguous is _NATIVE_CONTIGUOUS:
         if self.ndim == 4 and _owner.jt.flags.no_grad and self.placement_backend == 1:
@@ -6055,7 +6911,7 @@ _CAST_APIS = {
 }
 
 def _api_neg_(self):
-    return _ip(self, -self)
+    return _ip(self, -_inplace_view_input(self))
 
 
 class _InplaceHardsigmoidMask(_owner.jt.Function):
@@ -6085,7 +6941,8 @@ class _InplaceHardsigmoidMask(_owner.jt.Function):
 def _api_reciprocal_(self):
     from jittor._runtime.dispatch import backend_op
     self._check_inplace_autograd()
-    res = backend_op("unary_ext")(self, 8, 0.0, 0.0, 0)
+    src = _inplace_view_input(self)
+    res = backend_op("unary_ext")(src, 8, 0.0, 0.0, 0)
     if res is not None:
         return _ip(self, res, preserve_storage=True)
     return _ip(self, 1.0 / _inplace_saved_input(self, self), preserve_storage=True)
@@ -6093,7 +6950,7 @@ def _api_reciprocal_(self):
 
 def _api_rsqrt_(self):
     self._check_inplace_autograd()
-    return _ip(self, _owner.jt.rsqrt(self), preserve_storage=True)
+    return _ip(self, _owner.jt.rsqrt(_inplace_view_input(self)), preserve_storage=True)
 
 
 def _api_hardsigmoid_(self):
@@ -6103,8 +6960,8 @@ def _api_hardsigmoid_(self):
             raise RuntimeError(
                 "a view of a leaf Variable that requires grad is being used in an in-place operation."
             )
-        return _ip(self, _InplaceHardsigmoidMask.apply(self), preserve_storage=True)
-    return _ip(self, _owner.jt.nn.hardsigmoid(self), preserve_storage=True)
+        return _ip(self, _InplaceHardsigmoidMask.apply(_inplace_view_input(self)), preserve_storage=True)
+    return _ip(self, _owner.jt.nn.hardsigmoid(_inplace_view_input(self)), preserve_storage=True)
 
 
 def _api_hardswish_(self):
@@ -6149,10 +7006,10 @@ def _api_log_(self):
     return _ip(self, _owner.jt.log(_inplace_saved_input(self, self)))
 
 def _api_exp_(self):
-    return _ip(self, _owner.jt.exp(self))
+    return _ip(self, _owner.jt.exp(_inplace_view_input(self)))
 
 def _api_sqrt_(self):
-    return _ip(self, _owner.jt.sqrt(self))
+    return _ip(self, _owner.jt.sqrt(_inplace_view_input(self)))
 
 def _api_erf_(self):
     return _ip(self, _owner.jt.erf(_inplace_saved_input(self, self)))
@@ -6161,22 +7018,22 @@ def _api_abs_(self):
     return _ip(self, _owner.jt.abs(_inplace_saved_input(self, self)))
 
 def _api_round_(self):
-    return _ip(self, _owner.jt.round(self))
+    return _ip(self, _owner.jt.round(_inplace_view_input(self)))
 
 
 def _api_floor_(self):
-    return _ip(self, _owner.jt.floor(self))
+    return _ip(self, _owner.jt.floor(_inplace_view_input(self)))
 
 
 def _api_ceil_(self):
-    return _ip(self, _owner.jt.ceil(self))
+    return _ip(self, _owner.jt.ceil(_inplace_view_input(self)))
 
 
 def _api_sigmoid_(self):
-    return _ip(self, _owner.jt.sigmoid(self))
+    return _ip(self, _owner.jt.sigmoid(_inplace_view_input(self)))
 
 def _api_tanh_(self):
-    return _ip(self, _owner.jt.tanh(self))
+    return _ip(self, _owner.jt.tanh(_inplace_view_input(self)))
 
 _UNARY_INPLACE_APIS.update({
     'log_': _api_log_,
