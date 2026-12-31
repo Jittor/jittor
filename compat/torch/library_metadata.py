@@ -202,12 +202,12 @@ def _infer_schema(function, mutates_args, op_name, torch_module):
         raise ValueError("infer_schema(func): %s Got func with signature %s)" % (what, signature))
 
     if isinstance(mutates_args, str) and mutates_args != _UNKNOWN_MUTATES:
-        raise ValueError("mutates_args must be a sequence of argument names or 'unknown'.")
+        raise ValueError("mutates_args must either be a sequence of the names of the arguments that are mutated or the string 'unknown'.")
     if not isinstance(mutates_args, str):
         try:
             mutable_names = set(mutates_args)
         except TypeError:
-            raise ValueError("mutates_args must be a sequence of argument names or 'unknown'.")
+            raise ValueError("mutates_args must either be a sequence of the names of the arguments that are mutated or the string 'unknown'.")
     else:
         mutable_names = None
 
@@ -358,7 +358,7 @@ _RESERVED_OVERLOADS = frozenset((
     "_schema", "_tags", "_schema_layers", "_schema_refs",
     "_implementations", "_impl_layers", "_fake_impl", "_fake_layers",
     "_backward", "_setup_context", "_autograd_layers",
-    "_overridden_by_integration", "_schema_owner_released",
+    "_overridden_by_integration", "_schema_owner_released", "_is_custom_op",
 ))
 _VALID_DISPATCH_KEYS = frozenset((
     "", "CPU", "CUDA", "PrivateUse1", "XPU", "HIP", "HPU", "MPS", "XLA", "IPU",
@@ -368,7 +368,7 @@ _VALID_DISPATCH_KEYS = frozenset((
     "CompositeExplicitAutograd", "CompositeExplicitAutogradNonFunctional",
     "CompositeImplicitAutograd", "BackendSelect", "Python", "CatchAll",
     "FuncTorchBatched", "SparseCPU", "SparseCUDA",
-    "NestedTensorCPU", "NestedTensorCUDA",
+    "NestedTensorCPU", "NestedTensorCUDA", "AutogradMeta", "ADInplaceOrView", "Functionalize", "PreDispatch", "PythonDispatcher", "PythonTLSSnapshot", "QuantizedCPU", "QuantizedCUDA",
 ))
 _RET_ELEM_RE = re.compile(
     r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"

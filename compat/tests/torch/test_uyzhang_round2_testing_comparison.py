@@ -54,7 +54,9 @@ def test_18193_all_ecosystem_import_surfaces():
     assert torch.utils.data.Dataset[int] is not None
     from torch.distributions.wishart import Wishart
     assert Wishart is not None
-    op = torch.library.custom_op("jittor_probe_18193::id", mutates_args=())(lambda x: x)
+    def _probe_inc(x: torch.Tensor) -> torch.Tensor:
+        return x + 1
+    op = torch.library.custom_op("jittor_probe_18193::id", mutates_args=())(_probe_inc)
     assert hasattr(op, "register_fake") and hasattr(op, "register_autograd")
     assert hasattr(torch.ops.aten, "detach")
     assert hasattr(torch._C, "DispatchKeySet")
