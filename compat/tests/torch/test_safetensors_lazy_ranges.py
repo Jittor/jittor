@@ -80,6 +80,21 @@ def test_slice_values_match_numpy(tmp_path, index):
     np.testing.assert_array_equal(got.numpy(), expected)
 
 
+@pytest.mark.parametrize("index, span", [
+    ((1, 2), (30, 5, (5,))),
+    ((1, -1, 4), (39, 1, ())),
+    ((1, -1, slice(2, 4)), (37, 2, (2,))),
+    ((1, slice(1, 3), Ellipsis), (25, 10, (2, 5))),
+    ((1, slice(3, 1)), (35, 0, (0, 5))),
+    ((slice(None), slice(None), Ellipsis, slice(None)), (0, 60, (3, 4, 5))),
+    ((1, 2, 3, slice(None)), None),
+    ((1, slice(None), 3), None),
+    ((1, 2, np.array([0, 2])), None),
+])
+def test_lazy_range_requires_a_contiguous_selection(index, span):
+    assert codec._contiguous_span((3, 4, 5), index) == span
+
+
 def test_bf16_payload_is_bit_exact_and_not_float32(tmp_path):
     from safetensors.torch import load, load_file
 

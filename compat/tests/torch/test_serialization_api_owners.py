@@ -64,13 +64,13 @@ def _fragment(value):
     return pickletools.optimize(pickle.dumps(value, protocol=2))[2:-1]
 
 
-def _torch_archive(stride=(1, 3), offset=0):
+def _torch_archive(stride=(1, 3), offset=0, size=(3, 2)):
     # Build the documented persistent-storage pickle without importing a
     # second tensor framework or invoking any reconstruction while writing.
     persistent = (b"(" + _fragment("storage") + b"ctorch\nDoubleStorage\n" +
                   _fragment("0") + _fragment("cpu") + _fragment(6) + b"tQ")
     data = (b"\x80\x02ctorch._utils\n_rebuild_tensor_v2\n(" + persistent +
-            _fragment(offset) + _fragment((3, 2)) + _fragment(stride) + b"\x89NtR.")
+            _fragment(offset) + _fragment(size) + _fragment(stride) + b"\x89NtR.")
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, "w") as archive:
         archive.writestr("fixture/data.pkl", data)
@@ -296,6 +296,22 @@ def test_torch_zip_storage_strides_and_invalid_bounds():
                           (_torch_archive(offset=5), "reaches")):
         with pytest.raises(pickle.UnpicklingError, match=message):
             torch.load(io.BytesIO(data))
+
+
+@pytest.mark.parametrize("location", ["cpu", "meta"])
+def test_torch_zip_validates_empty_layouts_before_constructing_views(location):
+    torch = compatibility_owner(jt)
+    for stride, offset, size, message in [
+        ((3, -1), 1, (0, 3), "negative stride"),
+        ((3, 1), -1, (0, 3), "negative storage offset"),
+        ((1, 1), 0, (-1, 0), "negative dimension"),
+        ((1,), 0, (0, 3), "strides"),
+    ]:
+        with pytest.raises(pickle.UnpicklingError, match=message):
+            torch.load(io.BytesIO(_torch_archive(stride, offset, size)), map_location=location)
+    value = torch.load(io.BytesIO(_torch_archive(None, 0, (3, 0, 4))), map_location=location)
+    assert tuple(value.shape) == (3, 0, 4)
+    assert tuple(value.stride()) == (4, 4, 1)
 
 
 def test_safetensors_dtype_bytes_reader_and_numpy_delegate(tmp_path):

@@ -2343,6 +2343,21 @@ DefaultSavePlanner = _checkpoint_meta.DefaultSavePlanner
 DefaultLoadPlanner = _checkpoint_meta.DefaultLoadPlanner
 
 
+class _HuggingFaceStorage:
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError(
+            f"torch.distributed.checkpoint.hf_storage.{type(self).__name__} "
+            "requires Hugging Face distributed checkpoint storage")
+
+
+class HuggingFaceStorageReader(_HuggingFaceStorage):
+    """Importable reader type for optional distributed checkpoint integrations."""
+
+
+class HuggingFaceStorageWriter(_HuggingFaceStorage):
+    """Importable writer type for optional distributed checkpoint integrations."""
+
+
 def _api_checkpoint_fs_write_item(*args, **kwargs):
     return _stub_unimplemented('torch.distributed.checkpoint.filesystem._write_item', _dcp_save_effect, _dcp_hint, stub_result=None)
 
@@ -2598,6 +2613,15 @@ def _install_distributed(g, registry=None):
     checkpoint_planner = _types.ModuleType("torch.distributed.checkpoint.default_planner")
     checkpoint_planner.DefaultSavePlanner = DefaultSavePlanner
     checkpoint_planner.DefaultLoadPlanner = DefaultLoadPlanner
+    checkpoint_hf = _types.ModuleType("torch.distributed.checkpoint.hf_storage")
+    checkpoint_hf.HuggingFaceStorageReader = HuggingFaceStorageReader
+    checkpoint_hf.HuggingFaceStorageWriter = HuggingFaceStorageWriter
+    hf_types = ("HuggingFaceStorageReader", "HuggingFaceStorageWriter")
+    for name in hf_types:
+        _record_unimplemented(checkpoint_hf.__name__ + "." + name,
+                              "read or write Hugging Face distributed checkpoints", _dcp_hint)
+    register_api_bindings(checkpoint_hf, checkpoint_hf.__name__, hf_types, Fidelity.UNIMPLEMENTED,
+                          "Import only. Hugging Face checkpoint storage is unavailable.")
     checkpoint_fs = _types.ModuleType("torch.distributed.checkpoint.filesystem")
     checkpoint_fs.FileSystemReader = FileSystemReader
     checkpoint_fs.FileSystemWriter = FileSystemWriter
@@ -2618,6 +2642,8 @@ def _install_distributed(g, registry=None):
     checkpoint.state_dict = checkpoint_sd
     checkpoint.stateful = checkpoint_stateful
     checkpoint.filesystem = checkpoint_fs
+    _modules[checkpoint_hf.__name__] = checkpoint_hf
+    checkpoint.hf_storage = checkpoint_hf
 
     shard = dist._shard
     shard.__path__ = getattr(shard, "__path__", [])

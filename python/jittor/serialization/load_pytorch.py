@@ -1,50 +1,67 @@
 """PyTorch checkpoint reader owned by the tensor runtime."""
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor.serialization._torch_layout import (
+    checked_integer as _checked_integer, checked_layout as _checked_layout,
+    checked_storage_size as _checked_storage_size, expected_stride,
+)
 
 import pickle
 import os
 import io
-import shutil
+from contextlib import nullcontext as _nullcontext
+from functools import partial as _partial
 from zipfile import ZipFile
 import jittor as jt
 import numpy as np
-from typing import Any, BinaryIO, cast, Dict, Optional, Type, Tuple, Union, IO, List
+from typing import NamedTuple as _NamedTuple, Union
 
+# Compatibility state for callers of the original low-level callbacks.
+# File loads always bind a private storage table to each unpickler.
 loaded_storages = {}
 deserialized_objects = {}
+contents = None
+prefix = ""
+
 
 def _maybe_decode_ascii(bytes_str: Union[bytes, str]) -> str:
     if isinstance(bytes_str, bytes):
-        return bytes_str.decode('ascii')
+        return bytes_str.decode("ascii")
     return bytes_str
 
+
+def _logical_dtype(dtype):
+    # Torch BFloat16Storage uses uint16 only as a carrier for the raw bits.
+    return "bfloat16" if dtype == np.uint16 else dtype
+
+
+def _read_tensor(archive, folder, dtype, key):
+    return archive.read_var(f"{folder}data/{key}", _logical_dtype(dtype))
+
+
 def load_tensor(contents, dtype, numel, key, location):
-    if dtype == np.uint16: dtype = "bfloat16"
-    name = os.path.join(prefix, "data", str(key))
-    name = name.replace("\\", "/")
-    loaded_storages[key] = contents.read_var(name, dtype)
+    loaded_storages[key] = _read_tensor(contents, prefix, dtype, key)
+
 
 def get_dtype_size(dtype):
     return jt.NanoString(dtype).dsize()
 
-def persistent_load(saved_id):
-    global contents
+
+def _zip_storage(archive, folder, storages, saved_id):
     if not isinstance(saved_id, tuple):
         raise TypeError("persistent_load: saved id must be a tuple")
     typename = _maybe_decode_ascii(saved_id[0])
-    data = saved_id[1:]
     if typename != "storage":
-        raise ValueError(
-            "Unknown typename for persistent_load, expected 'storage' but got '{}'".format(
-                typename
-            )
-        )
-    storage_type, key, location, numel = data
-    dtype = storage_type.dtype
-    if key not in loaded_storages:
-        nbytes = numel
-        load_tensor(contents, dtype, nbytes, key, _maybe_decode_ascii(location))
-    return loaded_storages[key]
+        raise ValueError(f"Expected storage for persistent_load, got {typename!r}")
+    storage_type, key, _location, numel = saved_id[1:]
+    _checked_storage_size(numel)
+    if key not in storages:
+        storages[key] = _read_tensor(archive, folder, storage_type.dtype, key)
+    return storages[key]
+
+
+def persistent_load(saved_id):
+    return _zip_storage(contents, prefix, loaded_storages, saved_id)
+
 
 def _dtype_to_storage_type_map():
     return {
@@ -79,14 +96,6 @@ class StorageType():
     def __str__(self):
         return f'StorageType(dtype={_jittor_dtype_name(self.dtype)})'
 
-def expected_stride(size):
-    """The stride torch gives a freshly allocated (contiguous) tensor of this size."""
-    stride = [1] * len(size)
-    for i in range(len(size) - 2, -1, -1):
-        stride[i] = stride[i + 1] * max(size[i + 1], 1)
-    return tuple(stride)
-
-
 def rebuild_strided(storage, storage_offset, size, stride):
     """Read one tensor out of its storage exactly as torch described it.
 
@@ -103,37 +112,8 @@ def rebuild_strided(storage, storage_offset, size, stride):
     therefore loaded with the right shape, no warning, and zeros (or plain
     wrong values) in place of most of its weights.
     """
-    size = tuple(int(s) for s in size)
-    storage_offset = int(storage_offset)
-    stride = expected_stride(size) if stride is None else tuple(int(s) for s in stride)
-    if len(stride) != len(size):
-        raise ValueError(
-            f"checkpoint describes a tensor of shape {size} with {len(stride)} "
-            f"strides; the two must agree")
-    numel = 1
-    for s in size:
-        numel *= s
-    # The zip format hands over a jt.Var, the legacy one a numpy array; both
-    # are 1-D storages. Slice before converting so a contiguous tensor never
-    # materializes the whole storage twice.
     total = int(storage.numel()) if isinstance(storage, jt.Var) else int(storage.size)
-    if numel > 0:
-        # Every element the description reaches has to exist in the storage.
-        last = storage_offset
-        for extent, step in zip(size, stride):
-            if step < 0:
-                raise ValueError(
-                    f"checkpoint describes shape {size} with negative stride "
-                    f"{stride}; torch does not produce negative strides, so "
-                    f"this is not a tensor this loader can reconstruct")
-            last += (extent - 1) * step
-        if storage_offset < 0 or last >= total:
-            raise ValueError(
-                f"checkpoint storage holds {total} elements, but the tensor "
-                f"saved from it (shape {size}, stride {stride}, offset "
-                f"{storage_offset}) reaches element {last}; the file is "
-                f"truncated or does not match this loader, and loading it "
-                f"would silently produce wrong weights")
+    storage_offset, size, stride, numel = _checked_layout(total, storage_offset, size, stride)
     if len(size) == 0:
         return jt.array(storage[storage_offset:storage_offset + 1]).reshape(())
     if stride == expected_stride(size):
@@ -188,6 +168,12 @@ class ArrayWrapper:
         self.stride = stride
         self.storage_offset = storage_offset
 
+    @property
+    def logical_dtype(self):
+        if isinstance(self.storage, np.ndarray):
+            return _logical_dtype(self.storage.dtype)
+        return None
+
     def __str__(self):
         return self.storage.__str__()
 
@@ -218,7 +204,6 @@ class DirectUnpicklerWrapper(pickle.Unpickler):  # type: ignore[name-defined]
             try:
                 return StorageType(name)
             except KeyError:
-                print("wrong type: ", name)
                 pass
         if type(name) is str and '_rebuild_tensor_v2' in name:
             return jittor_rebuild_direct
@@ -228,68 +213,57 @@ class DirectUnpicklerWrapper(pickle.Unpickler):  # type: ignore[name-defined]
             return jittor_rebuild_var_direct
         return super().find_class(mod_name, name)
 
-def _check_seekable(f) -> bool:
-    def raise_err_msg(patterns, e):
-        for p in patterns:
-            if p in str(e):
-                msg = (str(e) + ". You can only load from a file that is seekable."
-                                + " Please pre-load the data into a buffer like io.BytesIO and"
-                                + " try to load from it instead.")
-                raise type(e)(msg)
-        raise e
-
-    try:
-        f.seek(f.tell())
-        return True
-    except (io.UnsupportedOperation, AttributeError) as e:
-        raise_err_msg(["seek", "tell"], e)
-    return False
-
 def extract_zip(input_zip):
-    input_zip = ZipFile(input_zip)
-    return {name: input_zip.read(name) for name in input_zip.namelist()}
+    with ZipFile(input_zip) as archive:
+        return {name: archive.read(name) for name in archive.namelist()}
 
-def _is_compressed_file(f):
-    compress_modules = ['gzip']
-    try:
-        return f.__module__ in compress_modules
-    except AttributeError:
-        return False
 
-def _should_read_directly(f):
-    if _is_compressed_file(f):
-        return False
-    try:
-        return f.fileno() >= 0
-    except io.UnsupportedOperation:
-        return False
-    except AttributeError:
-        return False
+class _LegacyStorage(_NamedTuple):
+    data: np.ndarray
+    root_key: object
+    location: object
+    offset: int
 
-def persistent_load_direct(saved_id):
-    global deserialized_objects
+
+def _direct_storage(storages, saved_id):
     if not isinstance(saved_id, tuple):
         raise TypeError("persistent_load_direct: saved id must be a tuple")
     typename = _maybe_decode_ascii(saved_id[0])
-    data = saved_id[1:]
-    if typename == 'module':
-        # Ignore containers that don't have any sources saved
-        return data[0]
-    elif typename == 'storage':
-        data_type, root_key, location, size, view_metadata = data
-        location = _maybe_decode_ascii(location)
-        if root_key not in deserialized_objects:
-            deserialized_objects[root_key] = np.zeros(size, dtype=data_type)
-        storage = deserialized_objects[root_key]
-        if view_metadata is not None:
-            view_key, offset, view_size = view_metadata
-            if view_key not in deserialized_objects:
-                deserialized_objects[view_key] = storage[offset:offset + view_size]
-            return deserialized_objects[view_key]
-        else:
-            return storage
-    else:
-        raise RuntimeError("Unknown saved id type: %s" % saved_id[0])
+    if typename == "module":
+        return saved_id[1]
+    if typename != "storage":
+        raise RuntimeError(f"Unknown saved id type: {saved_id[0]}")
+    storage_type, root_key, location, size, view = saved_id[1:]
+    dtype = np.dtype(storage_type.dtype if isinstance(storage_type, StorageType) else storage_type)
+    size = _checked_storage_size(size)
+    root = storages.get(root_key)
+    if root is None:
+        root = _LegacyStorage(np.zeros(size, dtype=dtype), root_key, location, 0)
+        storages[root_key] = root
+    elif (root.root_key != root_key or root.location != location
+          or root.data.dtype != dtype or root.data.size != size):
+        raise ValueError(f"Conflicting checkpoint storage declaration for {root_key!r}")
+    if view is None:
+        return root.data
+
+    view_key, offset, length = view
+    offset = _checked_integer(offset, "view offset")
+    length = _checked_integer(length, "view size")
+    if offset < 0 or length < 0 or offset + length > size:
+        raise ValueError(f"Checkpoint view {view_key!r} exceeds storage {root_key!r}")
+    saved = storages.get(view_key)
+    if saved is None:
+        saved = _LegacyStorage(root.data[offset:offset + length], root_key, location, offset)
+        storages[view_key] = saved
+    elif (view_key == root_key or saved.root_key != root_key
+          or saved.offset != offset or saved.data.size != length):
+        raise ValueError(f"Conflicting checkpoint view declaration for {view_key!r}")
+    return saved.data
+
+
+def persistent_load_direct(saved_id):
+    return _direct_storage(deserialized_objects, saved_id)
+
 
 def clean_globals():
     global contents, deserialized_objects, loaded_storages, prefix
@@ -304,95 +278,77 @@ def materialize_wrappers(result):
     Runs after the legacy format's storage bytes have been read, which is the
     earliest moment a tensor can be built.
     """
-    if not isinstance(result, dict):
-        return result
-    for key, params in result.items():
-        if isinstance(params, dict): # recursive
-            result[key] = materialize_wrappers(params)
-        elif isinstance(params, ArrayWrapper): # process data
-            requires_grad = params.requires_grad
-            if params.size is None:
-                result[key] = jt.array(params.storage)
-            else:
-                # Same reconstruction as the zip path: honour offset and
-                # stride, or say why the description cannot be honoured.
-                result[key] = rebuild_strided(
-                    params.storage, params.storage_offset,
-                    params.size, params.stride)
-            if requires_grad is not None:
-                result[key].requires_grad = requires_grad
+    if isinstance(result, dict):
+        for key, value in result.items():
+            result[key] = materialize_wrappers(value)
+    elif isinstance(result, ArrayWrapper):
+        if result.size is None:
+            value = jt.array(result.storage)
+        else:
+            value = rebuild_strided(result.storage, result.storage_offset,
+                                    result.size, result.stride)
+        if result.logical_dtype == "bfloat16":
+            value = jt.reinterpret_view(value, tuple(value.shape), "bfloat16")
+        if result.requires_grad is not None:
+            value.requires_grad = result.requires_grad
+        return value
     return result
 
 
-def load_pytorch(fn_name):
-    import jittor as jt
+def _load_zip(archive, fn_name):
+    for name in archive.list():
+        if name == "data.pkl" or name.endswith("/data.pkl"):
+            prefix = name[:-8]
+            break
+    else:
+        raise RuntimeError(f"zipfile <{fn_name}> format error, data.pkl not found")
+
+    data = archive.read_var(prefix + "data.pkl")
+    raw = data.numpy() if _jittor_dtype_name(data.dtype) == "uint8" else data.data
+    unpickler = UnpicklerWrapper(io.BytesIO(raw.tobytes()), encoding="utf-8")
+    unpickler.persistent_load = _partial(_zip_storage, archive, prefix, {})
+    return materialize_wrappers(unpickler.load())
+
+
+def _load_direct(f):
+    if pickle.load(f) != 0x1950a86a20f9469cfc6c:
+        raise RuntimeError("Invalid magic number; corrupt file?")
+    if pickle.load(f) != 1001:
+        raise RuntimeError("Invalid protocol version.")
+    pickle.load(f, encoding="utf-8")  # system info
+    unpickler = DirectUnpicklerWrapper(f, encoding="utf-8")
+    storages = {}
+    unpickler.persistent_load = _partial(_direct_storage, storages)
+    result = unpickler.load()
+    # A view references its root's bytes. Only roots have records on disk.
+    roots = {entry.root_key for entry in storages.values()}
+    keys = pickle.load(f, encoding="utf-8")
+    if not isinstance(keys, (tuple, list)) or len(keys) != len(roots) or set(keys) != roots:
+        raise RuntimeError("Invalid checkpoint storage keys: expected every root exactly once")
+    for key in keys:
+        storage = storages[key].data
+        count = f.read(8)
+        if len(count) != 8 or int.from_bytes(count, "little") != storage.size:
+            raise RuntimeError(f"Invalid checkpoint storage length for {key!r}")
+        data = f.read(storage.nbytes)
+        if len(data) != storage.nbytes:
+            raise RuntimeError(f"Truncated checkpoint storage {key!r}")
+        storage[:] = np.frombuffer(data, storage.dtype)
+    return materialize_wrappers(result)
+
+
+def _load_pytorch(fn_name, *, zip_on_cpu):
     fn_name = os.fsdecode(os.fspath(fn_name))
-    global contents, deserialized_objects, loaded_storages, prefix
-    loaded_storages = {}
-    deserialized_objects = {}
-    if not (fn_name.endswith(".pth") or fn_name.endswith(".pt") or fn_name.endswith(".bin")):
+    if not fn_name.endswith((".pth", ".pt", ".bin")):
         print("This function is designed to load pytorch pth format files.")
         return None
-    else:
-        contents = jt.ZipFile(fn_name)
-        if contents.valid():
-            loaded_storages = {}
-            deserialized_objects = {}
-            for name in contents.list():
-                if "data.pkl" in name:
-                    prefix = name[:-8]
-                    break
-            else:
-                raise RuntimeError(f"zipfile <{fn_name}> format error, data.pkl not found")
+    archive = jt.ZipFile(fn_name)
+    if archive.valid():
+        with jt.flag_scope(use_cuda=0) if zip_on_cpu else _nullcontext():
+            return _load_zip(archive, fn_name)
+    with open(fn_name, "rb") as f:
+        return _load_direct(f)
 
-            data_file = contents.read_var(prefix+"data.pkl")
-           #import pdb; pdb.set_trace();
-           #print(data_file)
-            if _jittor_dtype_name(data_file.dtype) == "uint8":
-                data_file = data_file.numpy().tobytes()
-            else:
-                data_file = data_file.data.tobytes()
-            data_file = io.BytesIO(data_file)
-            pickle_load_args = {'encoding': 'utf-8'}
-            unpickler = UnpicklerWrapper(data_file,  **pickle_load_args)
-            unpickler.persistent_load = persistent_load
-            result = unpickler.load()
-            result = materialize_wrappers(result)
-        else:
-            deserialized_objects = {}
-            f = open(fn_name, "rb")
-            f_should_read_directly = _should_read_directly(f)
-            MAGIC_NUMBER = 0x1950a86a20f9469cfc6c
-            PROTOCOL_VERSION = 1001
-            pickle_load_args = {'encoding': 'utf-8'}
-            magic_number = pickle.load(f, **pickle_load_args)
-            if magic_number != MAGIC_NUMBER:
-                raise RuntimeError("Invalid magic number; corrupt file?")
-            protocol_version = pickle.load(f, **pickle_load_args)
-            if PROTOCOL_VERSION != protocol_version:
-                raise RuntimeError("Invalid protocal version.")
-            _sys_info = pickle.load(f, **pickle_load_args)
-            unpickler = DirectUnpicklerWrapper(f, **pickle_load_args)
-            unpickler.persistent_load = persistent_load_direct
-            result = unpickler.load()
-            offset = f.tell() if f_should_read_directly else None
-            deserialized_storage_keys = pickle.load(f, **pickle_load_args)
-            f.read(8)
-            for key in deserialized_storage_keys:
-                assert key in deserialized_objects
-                dtype = deserialized_objects[key].dtype
-                size = deserialized_objects[key].size * get_dtype_size(dtype)
-                byte_data = f.read(size)
-                deserialized_objects[key][:] = np.frombuffer(byte_data, dtype).copy()
-                f.read(8)
-                if offset is not None:
-                    offset = f.tell()
 
-            result = materialize_wrappers(result)
-        clean_globals()
-        return result
-
-if __name__ == "__main__":
-    result = load_pytorch("van_base.pth")
-    for key, val in result.items():
-        print(key, val.shape)
+def load_pytorch(fn_name):
+    return _load_pytorch(fn_name, zip_on_cpu=False)

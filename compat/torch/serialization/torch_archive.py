@@ -4,6 +4,9 @@ import pickle as _pickle
 import zipfile as _zipfile
 import numpy as _np_pt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor.serialization._torch_layout import (
+    checked_layout as _checked_layout, checked_storage_size as _checked_storage_size,
+)
 import jittor as jt
 from ..context import get_install_context
 from .security import _resolve_global
@@ -28,48 +31,6 @@ def _np_from_storage(raw, dtype_str, numel, byteorder):
     if is_bf16:
         return (data.astype(_np_pt.uint32) << 16).view(_np_pt.float32)
     return data.astype(dtype, copy=False)
-
-
-def _contiguous_stride(size):
-    """The stride torch gives a freshly allocated tensor of this size."""
-    stride = [1] * len(size)
-    for i in range(len(size) - 2, -1, -1):
-        stride[i] = stride[i + 1] * max(size[i + 1], 1)
-    return tuple(stride)
-
-
-def _checked_layout(offset, size, stride, storage_size, key):
-    """Validate the indices addressed by a checkpoint's storage view."""
-    numel = 1
-    for s in size:
-        numel *= s
-    if stride is None:
-        stride = _contiguous_stride(size)
-    if len(stride) != len(size):
-        raise _pickle.UnpicklingError(
-            "checkpoint storage %s describes a tensor of shape %s with "
-            "%d strides; the two must agree."
-            % (key, size, len(stride)))
-    if numel == 0:
-        return numel, stride
-    # Every element the description reaches must exist in the storage.
-    last = offset
-    for extent, step in zip(size, stride):
-        if step < 0:
-            raise _pickle.UnpicklingError(
-                "checkpoint storage %s describes shape %s with negative "
-                "stride %s; torch does not produce negative strides, so "
-                "this file is not a tensor this loader can reconstruct."
-                % (key, size, tuple(stride)))
-        last += (extent - 1) * step
-    if offset < 0 or last >= storage_size:
-        raise _pickle.UnpicklingError(
-            "checkpoint storage %s holds %d elements, but the tensor "
-            "saved from it (shape %s, stride %s, offset %d) reaches "
-            "element %d. The file is truncated or does not match this "
-            "reader; loading it would silently produce wrong weights."
-            % (key, storage_size, size, tuple(stride), offset, last))
-    return numel, stride
 
 
 def _cpu_device(*args, **kwargs):
@@ -107,7 +68,11 @@ class _ArchiveUnpickler(_pickle.Unpickler):
 
     def persistent_load(self, pid):
         assert pid[0] == "storage", pid
-        marker, key, numel = pid[1], str(pid[2]), int(pid[4])
+        marker, key = pid[1], str(pid[2])
+        try:
+            numel = _checked_storage_size(pid[4])
+        except ValueError as exc:
+            raise _pickle.UnpicklingError(f"invalid storage {key}: {exc}") from exc
         if key not in self.storage_cache:
             source = str(pid[3])
             target = self.map_location
@@ -127,14 +92,13 @@ class _ArchiveUnpickler(_pickle.Unpickler):
                            requires_grad=False, backward_hooks=None, metadata=None):
         g = get_install_context(jt).target_namespace
         raw, dtype_str, numel, key, source_device = storage
-        size = tuple(int(s) for s in size)
-        stride = None if stride is None else tuple(int(s) for s in stride)
-        offset = int(storage_offset)
+        try:
+            offset, size, stride, _ = _checked_layout(numel, storage_offset, size, stride)
+        except ValueError as exc:
+            raise _pickle.UnpicklingError(f"invalid storage {key}: {exc}") from exc
         if raw is None:
-            _, stride = _checked_layout(offset, size, stride, numel, key)
             value = _meta_tensor(size, dtype_str, stride, offset, bool(requires_grad))
         else:
-            _, stride = _checked_layout(offset, size, stride, numel, key)
             base = self.base_tensors.get(key)
             if base is None:
                 arr = _np_from_storage(raw, dtype_str, numel, self.byteorder)

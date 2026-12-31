@@ -3,12 +3,13 @@ import json
 import os
 import struct
 import threading
+from math import prod
 from types import MappingProxyType
-import mmap as _mmap
 
 import numpy as np
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from ._range_reader import RangeReader
 from ..context import get_install_context, registry_for
 from ..fidelity import Fidelity, register_api_bindings
 from ...diagnostics import EXPECTED, swallowed
@@ -18,7 +19,7 @@ _TENSOR_CREATE_LOCK = threading.Lock()
 
 _ST = {
     "F64": (np.float64, 8), "F32": (np.float32, 4), "F16": (np.float16, 2),
-    "BF16": (None, 2), "I64": (np.int64, 8), "I32": (np.int32, 4),
+    "BF16": (np.uint16, 2), "I64": (np.int64, 8), "I32": (np.int32, 4),
     "I16": (np.int16, 2), "I8": (np.int8, 1), "U8": (np.uint8, 1),
     "U16": (np.uint16, 2), "U32": (np.uint32, 4), "U64": (np.uint64, 8),
     "BOOL": (np.bool_, 1), "C64": (np.dtype("<c8"), 8), "C128": (np.dtype("<c16"), 16),
@@ -43,11 +44,9 @@ def _bytes_to_np(raw, st_dtype, shape):
         raise NotImplementedError(
             "safetensors dtype %s has no supported Jittor decoder" % _jittor_dtype_name(st_dtype))
     npd, _itemsize = _ST[st_dtype]
-    shape = tuple(shape)
-    if _jittor_dtype_name(st_dtype) == "BF16":
-        u16 = np.frombuffer(raw, dtype=np.uint16).astype(np.uint32)
-        return (u16 << 16).view(np.float32).reshape(shape)
-    arr = np.frombuffer(raw, dtype=npd).reshape(shape)
+    # Use the exact storage words for BF16, including signed zero and NaN
+    # payloads. Only reinterpret their dtype after constructing the tensor.
+    arr = np.frombuffer(raw, dtype=npd).reshape(tuple(shape))
     return arr.astype(arr.dtype.newbyteorder("="), copy=False)
 
 
@@ -58,14 +57,21 @@ def _is_cpu_target(target_device):
     return label == "cpu" or label.startswith("cpu:")
 
 
-def _to_tensor(array, st_dtype, device):
+def _to_tensor(array, st_dtype, device, *, owned=False):
     g = get_install_context(jt).target_namespace
     array = np.asarray(array)
     if not array.flags.c_contiguous or not array.flags.writeable:
         array = np.array(array, copy=True, order="C")
-    dtype = "bfloat16" if _jittor_dtype_name(st_dtype) == "BF16" else array.dtype.name
+        owned = True
     with _TENSOR_CREATE_LOCK:
-        tensor = g.tensor(array, dtype=dtype, device="cpu", requires_grad=False)
+        # The frontend's NumPy importer retains the buffer. Only transfer
+        # private storage, never bytes owned by the caller or a cached slice.
+        if owned and array.ndim and array.size and array.dtype.kind in "fiu":
+            tensor = g.from_numpy(array)
+        else:
+            tensor = g.tensor(array, dtype=array.dtype.name, device="cpu", requires_grad=False)
+        if st_dtype == "BF16":
+            tensor = tensor.reinterpret_view(tuple(array.shape), "bfloat16")
     target_device = "cpu" if device is None else device
     if isinstance(target_device, (int, np.integer)) and not isinstance(target_device, bool):
         target_device = "cuda:%d" % int(target_device)
@@ -74,14 +80,8 @@ def _to_tensor(array, st_dtype, device):
     return tensor.to(device=target_device)
 
 
-def _read_range(filename, offset, length):
-    with open(filename, "rb") as fh:
-        fh.seek(offset)
-        raw = fh.read(length)
-    if len(raw) != length:
-        raise EOFError("short safetensors payload: expected %d bytes, got %d"
-                       % (length, len(raw)))
-    return raw
+def _read_range(source, offset, length):
+    return source.read(offset, length)
 
 
 def _contiguous_span(shape, idx):
@@ -90,59 +90,70 @@ def _contiguous_span(shape, idx):
     ``None`` means the selection cannot be served by one contiguous byte
     range, so the caller must decode the whole tensor and let NumPy index it.
     """
-    shape = tuple(int(value) for value in shape)
+    shape = tuple(shape)
     if not shape:
         return None
-    if idx is Ellipsis:
-        return 0, int(np.prod(shape)), shape
     if not isinstance(idx, tuple):
         idx = (idx,)
-    if Ellipsis in idx:
-        position = idx.index(Ellipsis)
-        fill = len(shape) - (len(idx) - 1)
-        idx = idx[:position] + (slice(None),) * fill + idx[position + 1:]
-    idx = idx + (slice(None),) * (len(shape) - len(idx))
-    if any(item != slice(None) for item in idx[1:]):
+    # Identity checks avoid evaluating an element-wise comparison on an
+    # advanced index. Leave invalid ranks and mixed selectors to NumPy.
+    ellipses = [axis for axis, item in enumerate(idx) if item is Ellipsis]
+    missing = len(shape) - len(idx) + len(ellipses)
+    if missing < 0 or len(ellipses) > 1:
         return None
-    rows = shape[0]
-    row = int(np.prod(shape[1:])) if len(shape) > 1 else 1
-    first = idx[0]
-    if isinstance(first, slice):
-        if first.step not in (None, 1):
+    if ellipses:
+        pos = ellipses[0]
+        idx = idx[:pos] + (slice(None),) * missing + idx[pos + 1:]
+
+    # Integer prefixes remove dimensions. The first remaining slice can
+    # cover a single span only when all following axes are taken in full.
+    prefix = 0
+    for axis, item in enumerate(idx):
+        size = shape[axis]
+        if isinstance(item, (int, np.integer)) and not isinstance(item, bool):
+            value = int(item)
+            if not -size <= value < size:
+                return None
+            prefix = prefix * size + (value if value >= 0 else value + size)
+            continue
+        if not isinstance(item, slice) or any(
+            not isinstance(tail, slice) or tail != slice(None) for tail in idx[axis + 1:]
+        ):
             return None
-        start, stop, _ = first.indices(rows)
-        if stop < start:
+        start, stop, step = item.indices(size)
+        if step != 1:
             return None
-        return start * row, (stop - start) * row, (stop - start,) + shape[1:]
-    if isinstance(first, (int, np.integer)) and not isinstance(first, bool):
-        index = int(first)
-        if index < 0:
-            index += rows
-        if not 0 <= index < rows:
-            return None
-        return index * row, row, shape[1:]
-    return None
+        count = max(0, stop - start)
+        tail = shape[axis + 1:]
+        stride = prod(tail)
+        return (prefix * size + start) * stride, count * stride, (count,) + tail
+    tail = shape[len(idx):]
+    stride = prod(tail)
+    return prefix * stride, stride, tail
 
 
-def _raw_to_tensor(raw, st_dtype, shape, device):
-    """Build a tensor from file bytes; BF16 keeps its 16-bit payload."""
-    if _jittor_dtype_name(st_dtype) != "BF16":
-        return _to_tensor(_bytes_to_np(raw, st_dtype, shape), st_dtype, device)
-    g = get_install_context(jt).target_namespace
-    # Materialize/copy non-writeable mmap slices outside the Jittor lock so
-    # multi-threaded shard loaders never contend on Jittor runtime locks.
-    array = np.frombuffer(raw, dtype=np.uint16).reshape(tuple(shape))
-    if not array.flags.writeable:
-        array = array.copy()
-    with _TENSOR_CREATE_LOCK:
-        tensor = g.tensor(array, dtype="uint16", device="cpu", requires_grad=False)
-        tensor = tensor.reinterpret_view(tuple(shape), "bfloat16")
-    target_device = "cpu" if device is None else device
-    if isinstance(target_device, (int, np.integer)) and not isinstance(target_device, bool):
-        target_device = "cuda:%d" % int(target_device)
-    if _is_cpu_target(target_device):
-        return tensor
-    return tensor.to(device=target_device)
+def _validate_basic_index(shape, idx):
+    # Basic indexing on a zero-stride view checks rank, bounds and slice
+    # steps without allocating tensor-sized storage. Advanced indexing can
+    # allocate a full result, so leave it to the actual array below.
+    items = idx if isinstance(idx, tuple) else (idx,)
+    if all(item is None or item is Ellipsis or isinstance(item, slice)
+           or (isinstance(item, (int, np.integer)) and not isinstance(item, bool))
+           for item in items):
+        np.broadcast_to(np.empty((), dtype=np.uint8), shape)[idx]
+
+
+def _raw_to_tensor(raw, st_dtype, shape, device, *, owned=False):
+    array = _bytes_to_np(raw, st_dtype, shape)
+    return _to_tensor(array, st_dtype, device, owned=owned)
+
+
+def _read_payload(key, reader, offset, length):
+    # Only the checkpoint codec knows the name of the affected tensor.
+    try:
+        return _read_range(reader, offset, length)
+    except EOFError as error:
+        raise EOFError("%s for %r" % (error, key)) from error
 
 
 class _PySafeSlice:
@@ -151,7 +162,7 @@ class _PySafeSlice:
         self._dtype = st_dtype
         self._shape = shape
         self._device = device
-        # ``source`` is (filename, byte offset, byte length). Bytes stay on
+        # ``source`` is (tensor key, reader, byte offset, byte length). Bytes stay on
         # disk until a selection needs them, matching the native reader.
         self._source = source
 
@@ -163,8 +174,7 @@ class _PySafeSlice:
 
     def _read_all(self):
         if self._raw is None:
-            filename, offset, length = self._source
-            self._raw = _read_range(filename, offset, length)
+            self._raw = _read_payload(*self._source)
         return self._raw
 
     def __getitem__(self, idx):
@@ -172,15 +182,14 @@ class _PySafeSlice:
         if span is not None:
             start, count, out_shape = span
             itemsize = _ST[self._dtype][1]
-            filename, offset, _length = self._source
-            raw = _read_range(filename, offset + start * itemsize, count * itemsize)
-            return _raw_to_tensor(raw, self._dtype, out_shape, self._device)
+            key, reader, offset, _length = self._source
+            raw = _read_payload(key, reader, offset + start * itemsize, count * itemsize)
+            return _raw_to_tensor(raw, self._dtype, out_shape, self._device, owned=True)
+        if self._raw is None:
+            _validate_basic_index(self._shape, idx)
         raw = self._read_all()
         if idx is Ellipsis:
             return _raw_to_tensor(raw, self._dtype, self._shape, self._device)
-        if self._dtype == "BF16":
-            words = np.frombuffer(raw, dtype=np.uint16).reshape(tuple(self._shape))[idx]
-            return _raw_to_tensor(words.tobytes(), self._dtype, words.shape, self._device)
         arr = _bytes_to_np(raw, self._dtype, self._shape)[idx]
         return _to_tensor(arr, self._dtype, self._device)
 
@@ -258,12 +267,10 @@ def _parse_header(prefix, read_header, total_size):
 
 class _PySafeOpen:
     def __init__(self, filename, framework="pt", device="cpu", backend="mmap", mmap_handle=None):
-        self._filename = filename
+        self._reader = RangeReader(filename)
         self._device = device
         self._mmap = mmap_handle
         self._backend = backend
-        self._owned_fh = None
-        self._fh_lock = threading.Lock()
         with open(filename, "rb") as fh:
             size = os.fstat(fh.fileno()).st_size
             self._header, n = _parse_header(fh.read(8), fh.read, size)
@@ -280,41 +287,9 @@ class _PySafeOpen:
     def metadata(self):
         return self._meta
 
-    def _read_range(self, fh, absolute, length):
-        if length == 0:
-            return bytearray()
-        buf = bytearray(length)
-        if hasattr(os, "preadv"):
-            fd = fh.fileno()
-            with memoryview(buf) as view:
-                got = 0
-                while got < length:
-                    n = os.preadv(fd, [view[got:]], absolute + got)
-                    if not n:
-                        break
-                    got += n
-            return buf if got == length else buf[:got]
-        if hasattr(os, "pread"):
-            fd = fh.fileno()
-            with memoryview(buf) as view:
-                got = 0
-                while got < length:
-                    chunk = os.pread(fd, length - got, absolute + got)
-                    if not chunk:
-                        break
-                    view[got:got + len(chunk)] = chunk
-                    got += len(chunk)
-            return buf if got == length else buf[:got]
-        with self._fh_lock:
-            fh.seek(absolute)
-            with memoryview(buf) as view:
-                got = 0
-                while got < length:
-                    n = fh.readinto(view[got:])
-                    if not n:
-                        break
-                    got += n
-        return buf if got == length else buf[:got]
+    @property
+    def _owned_fh(self):
+        return self._reader.file
 
     def _entry(self, key):
         entry = self._header[key]
@@ -323,11 +298,8 @@ class _PySafeOpen:
         length = end - start
         if self._mmap is not None:
             raw = memoryview(self._mmap)[absolute:absolute + length]
-        elif self._owned_fh is not None:
-            raw = self._read_range(self._owned_fh, absolute, length)
         else:
-            with open(self._filename, "rb") as fh:
-                raw = self._read_range(fh, absolute, length)
+            raw = _read_payload(key, self._reader, absolute, length)
         if len(raw) != length:
             # The header was checked against the file at open; it shrank since.
             raise EOFError("short safetensors payload for %r: expected %d bytes, got %d"
@@ -338,25 +310,23 @@ class _PySafeOpen:
         entry = self._header[key]
         start, end = entry["data_offsets"]
         return _PySafeSlice(None, entry["dtype"], entry["shape"], self._device,
-                            source=(self._filename, self._data_offset + start, end - start))
+                            source=(key, self._reader, self._data_offset + start, end - start))
 
     def get_tensor(self, key):
         st_dtype, shape, raw = self._entry(key)
-        return _raw_to_tensor(raw, st_dtype, shape, self._device)
+        return _raw_to_tensor(raw, st_dtype, shape, self._device, owned=self._mmap is None)
 
     def get_dtype(self, key):
         return self._header[key]["dtype"]
 
     def __enter__(self):
-        if self._mmap is None and self._owned_fh is None:
-            self._owned_fh = open(self._filename, "rb", buffering=0)
+        if self._mmap is None:
+            self._reader.__enter__()
         return self
 
     def __exit__(self, *args):
-        if self._owned_fh is not None:
-            self._owned_fh.close()
-            self._owned_fh = None
-        return False
+        if self._mmap is None:
+            self._reader.__exit__(*args)
 
 
 def _load_bytes(data):
@@ -373,10 +343,7 @@ def _load_bytes(data):
 def _load_file(filename, device="cpu", *, backend="mmap"):
     # ``safetensors.torch.load_model`` calls ``load_file`` with ``backend=``;
     # accepting only ``device`` raised TypeError before any weight loaded.
-    # Read sequentially via a single kept-open file handle into writeable
-    # bytearrays rather than mmap: on network filesystems (NFSv4/FUSE),
-    # multi-threaded mmap page-faults stall at ~40 MB/s whereas sequential
-    # readinto() sustains full link bandwidth (>1.5 GB/s) without extra copies.
+    # Walk tensors in file order. Large spans can fill one buffer in parallel.
     with _PySafeOpen(filename, device=device, backend=backend) as safe:
         ordered = sorted(safe._header.keys(), key=lambda k: safe._header[k]["data_offsets"][0])
         return {key: safe.get_tensor(key) for key in ordered}
@@ -479,9 +446,7 @@ def _snapshot_array(value, snapshots, shared_storages, tensor_groups):
     if st_dtype is None:
         raise NotImplementedError("safetensors cannot snapshot dtype %s" % dtype_name)
     np_dtype, itemsize = _ST[st_dtype]
-    if st_dtype == "BF16":
-        np_dtype = np.uint16
-    elif np_dtype is None:
+    if np_dtype is None:
         raise NotImplementedError("safetensors cannot materialize dtype %s" % dtype_name)
 
     storage_data = np.asarray(storage["data"])

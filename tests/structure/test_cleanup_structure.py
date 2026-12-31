@@ -278,20 +278,6 @@ class TestCleanupStructure(unittest.TestCase):
                 ("backends/acl/kernels/ops/setitem_op.py", "setitem_forward"),
             }
         )
-        legacy_loader_names = {
-            "_maybe_decode_ascii",
-            "persistent_load",
-            "_storage_type_to_dtype_map",
-            "_get_dtype_from_pickle_storage_type",
-            "StorageType",
-            "jittor_rebuild_var",
-            "ArrayWrapper",
-            "jittor_rebuild_direct",
-            "_check_seekable",
-            "_is_compressed_file",
-            "_should_read_directly",
-            "persistent_load_direct",
-        }
 
         def reviewed(group):
             if group in (
@@ -303,16 +289,6 @@ class TestCleanupStructure(unittest.TestCase):
             if group in model_local_groups or group in acl_shared_helpers:
                 return True
             paths = {path for path, _name in group}
-            names = {name for _path, name in group}
-            if (
-                paths
-                == {
-                    "python/jittor/serialization/load_pytorch.py",
-                    "python/jittor/serialization/load_pytorch_old.py",
-                }
-                and names <= legacy_loader_names
-            ):
-                return True
             if all(path.startswith("backends/acl/kernels/ops/") for path in paths):
                 return len(group) > 10 and all(name.endswith("_cmd") for _path, name in group)
             return False
