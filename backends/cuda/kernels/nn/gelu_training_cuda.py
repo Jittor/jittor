@@ -76,7 +76,7 @@ _GELU_FP16_INFERENCE_FWD = _GELU_EXACT + _GELU_FWD.replace("GELU_VECTOR_THREADS"
 _GELU_TANH_INFERENCE_FWD = r"""
 __device__ __forceinline__ float jt_gelu_fwd(float v) {
     float cubic = v * v * v;
-    float inner = 0.7978845608028654f * (v + 0.044715f * cubic);
+    float inner = 0.7978845608028654f * fmaf(0.044715f, cubic, v);
     return (0.5f * v) * (1.0f + tanhf(inner));
 }
 """ + _GELU_FWD.replace("GELU_VECTOR_THREADS", "256")
@@ -85,8 +85,9 @@ _GELU_EXACT_DERIVATIVE = r"""
 __device__ __forceinline__ float jt_gelu_exact_bwd(float dy, float v) {
     float cdf = 0.5f * (1.0f + erff(v * 0.7071067811865476f));
     float pdf = 0.3989422804014327f
-        * ((sizeof(in0_type) == 2) ? __expf(-0.5f * v * v) : expf(-0.5f * v * v));
-    return dy * fmaf(v, pdf, cdf);
+        * expf(-0.5f * v * v);
+    // The exact CUDA derivative rounds the product before adding the CDF.
+    return dy * __fadd_rn(__fmul_rn(v, pdf), cdf);
 }
 """
 
@@ -238,23 +239,13 @@ _GELU_BIAS_BACKWARD = (_GELU_EXACT_DERIVATIVE
                        + _GELU_BIAS_BACKWARD_BODY.replace("GELU_BWD_FN", "jt_gelu_exact_bwd"))
 
 _GELU_TANH_DERIVATIVE = r"""
-__device__ __forceinline__ float jt_fast_tanhf(float x) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && !defined(IS_ROCM)
-    if constexpr (sizeof(in0_type) == 2) {
-        float y;
-        asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
-        return y;
-    }
-#endif
-    return tanhf(x);
-}
 __device__ __forceinline__ float jt_gelu_tanh_bwd(float dy, float v) {
-    float v2 = v * v;
-    float inner = 0.7978845608028654f * fmaf(0.044715f * v2, v, v);
-    float t = jt_fast_tanhf(inner);
+    float cubic = v * v * v;
+    float inner = 0.7978845608028654f * fmaf(0.044715f, cubic, v);
+    float t = tanhf(inner);
     float sech2 = fmaf(-t, t, 1.0f);
-    float d_inner = fmaf(0.10703222430381376f, v2, 0.7978845608028654f);
-    return dy * fmaf(0.5f * v * sech2, d_inner, 0.5f * (1.0f + t));
+    float d_inner = 0.7978845608028654f * fmaf(3.0f * 0.044715f, v * v, 1.0f);
+    return dy * (0.5f * v * sech2 * d_inner + 0.5f * (1.0f + t));
 }
 """
 
@@ -288,22 +279,7 @@ def _gelu_backward_bias_cuda(grad):
         db = db.cast(dt)
     return dx, db
 
-_GELU_TANH_FWD = r"""
-__device__ __forceinline__ float jt_fast_tanhf(float x) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && !defined(IS_ROCM)
-    if constexpr (sizeof(in0_type) == 2) {
-        float y;
-        asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
-        return y;
-    }
-#endif
-    return tanhf(x);
-}
-__device__ __forceinline__ float jt_gelu_fwd(float v) {
-    float inner = 0.7978845608028654f * fmaf(0.044715f * v * v, v, v);
-    return 0.5f * v * (1.0f + jt_fast_tanhf(inner));
-}
-""" + _GELU_FWD.replace("GELU_VECTOR_THREADS", "256")
+_GELU_TANH_FWD = _GELU_TANH_INFERENCE_FWD
 
 _GELU_TANH_BWD = _GELU_TANH_DERIVATIVE + r"""
 __global__ static void __launch_bounds__(256) gelu_tanh_backward_vec16(

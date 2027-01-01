@@ -2150,6 +2150,7 @@ void cuda_fast_binary_f32(
         case FastBinaryOp::FloorDiv:  launch_binary<(int)FastBinaryOp::FloorDiv>(x, y, z, n); break;
         case FastBinaryOp::Fmod:      launch_binary<(int)FastBinaryOp::Fmod>(x, y, z, n); break;
         case FastBinaryOp::Remainder: launch_binary<(int)FastBinaryOp::Remainder>(x, y, z, n); break;
+        case FastBinaryOp::GeluTanhBackward: launch_binary<(int)FastBinaryOp::GeluTanhBackward>(x, y, z, n); break;
     }
     checkCudaErrors(cudaGetLastError());
 }

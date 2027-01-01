@@ -105,7 +105,12 @@ __device__ __forceinline__ float f_trigamma_f32(float x) {
     return result + inv * poly;
 }
 
-template <int OP, bool APPROX_TANH = false>
+__device__ __forceinline__ float gelu_tanh_value(float x) {
+    const float cubic = x * x * x;
+    return ::tanhf(0.7978845608028654f * ::fmaf(0.044715f, cubic, x));
+}
+
+template <int OP>
 __device__ __forceinline__ float apply_unary_f32(float x, float p0, float p1, int flags) {
     switch (OP) {
         case (int)FastUnaryOp::Exp:         return ::expf(x);
@@ -181,16 +186,7 @@ __device__ __forceinline__ float apply_unary_f32(float x, float p0, float p1, in
         }
         case (int)FastUnaryOp::Gelu:        return 0.5f * x * (1.0f + ::erff(x * 0.7071067811865476f));
         case (int)FastUnaryOp::GeluTanh: {
-            const float cubic = x * x * x;
-            const float inner = 0.7978845608028654f * __fadd_rn(x, __fmul_rn(0.044715f, cubic));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-            if constexpr (APPROX_TANH) {
-                float t;
-                asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(inner));
-                return (0.5f * x) * (1.0f + t);
-            }
-#endif
-            return (0.5f * x) * (1.0f + ::tanhf(inner));
+            return (0.5f * x) * (1.0f + gelu_tanh_value(x));
         }
         case (int)FastUnaryOp::Silu:        return x / (1.0f + ::expf(-x));
         case (int)FastUnaryOp::LeakyRelu:   return x >= 0.0f ? x : p0 * x;
@@ -214,6 +210,12 @@ __device__ __forceinline__ float apply_unary_f32(float x, float p0, float p1, in
 template <int OP>
 __device__ __forceinline__ float apply_binary_f32(float a, float b) {
     switch (OP) {
+        case (int)FastBinaryOp::GeluTanhBackward: {
+            const float t = gelu_tanh_value(a);
+            const float sech2 = ::fmaf(-t, t, 1.0f);
+            const float d_inner = 0.7978845608028654f * ::fmaf(3.0f * 0.044715f, a * a, 1.0f);
+            return b * (0.5f * a * sech2 * d_inner + 0.5f * (1.0f + t));
+        }
         case (int)FastBinaryOp::Pow:       return f_signed_powf(a, b);
         case (int)FastBinaryOp::Atan2:     return ::atan2f(a, b);
         case (int)FastBinaryOp::Add:       return a + b;

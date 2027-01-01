@@ -2208,6 +2208,13 @@ def _capture_tuning(dtype):
     return dtype in ("float32", "bfloat16", "float16") and _capture_active()
 
 
+@functools.lru_cache(maxsize=256)
+def _training_gemm(source):
+    # Cache the compiled program, never its tensors, stream or workspace.
+    # _gemm_source already distinguishes capture, layout and epilogue policy.
+    return jt.compile_code(cuda_header=_WGRAD_HEADER, cuda_src=source)
+
+
 def lt_linear_gemm_cuda(kind, a, b, rows, cin, cout, *, transposed_weight=False, bias=None):
     """One product of a linear layer through cuBLASLt, the algorithm picked by
     timing once per shape; see `_GEMMS` for `kind` and its operands. Returns
@@ -2224,11 +2231,11 @@ def lt_linear_gemm_cuda(kind, a, b, rows, cin, cout, *, transposed_weight=False,
     else:
         raise KeyError(kind)
     inputs = [a, b] if bias is None else [a, b, bias]
-    return jt.code(shape, dtype, inputs, cuda_header=_WGRAD_HEADER,
-                   cuda_src=_gemm_source(kind, rows, cin, cout, dtype,
-                                         capture_tuning=_capture_tuning(dtype),
-                                         transposed_weight=transposed_weight,
-                                         forward_bias=bias is not None))
+    source = _gemm_source(kind, rows, cin, cout, dtype,
+                          capture_tuning=_capture_tuning(dtype),
+                          transposed_weight=transposed_weight,
+                          forward_bias=bias is not None)
+    return _training_gemm(source)(shape, dtype, inputs)
 
 
 def lt_linear_wgrad_cuda(x, grad, fold_bias=True, *, transposed_weight=False):
@@ -2247,10 +2254,10 @@ def lt_linear_wgrad_cuda(x, grad, fold_bias=True, *, transposed_weight=False):
     get_library_ops("cublas")
     dtype = _jittor_dtype_name(x.dtype)
     shape = (cin, cout) if transposed_weight else (cout, cin)
-    return jt.code([shape, (cout,)], [dtype, dtype], [x, grad], cuda_header=_WGRAD_HEADER,
-                   cuda_src=_gemm_source("dw", rows, cin, cout, dtype, True,
-                                         capture_tuning=_capture_tuning(dtype),
-                                         transposed_weight=transposed_weight))
+    source = _gemm_source("dw", rows, cin, cout, dtype, True,
+                          capture_tuning=_capture_tuning(dtype),
+                          transposed_weight=transposed_weight)
+    return _training_gemm(source)([shape, (cout,)], [dtype, dtype], [x, grad])
 
 
 class _LtLinearProduct(jt.Function):

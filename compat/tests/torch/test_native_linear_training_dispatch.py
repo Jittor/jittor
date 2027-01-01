@@ -1,5 +1,6 @@
 """Ordinary linear training keeps live dispatch owners, operands and gradients."""
 import cProfile
+from contextlib import contextmanager
 import importlib
 import weakref
 from unittest import mock
@@ -371,3 +372,368 @@ def test_linear_owner_stored_keys_keep_python_comparisons_on_every_call(device):
         assert calls == [1, 1, 1, 1]
     finally:
         bind(*original)
+
+
+def test_large_frozen_linear_rechecks_weights_and_dispatch(device):
+    if device != "cuda":
+        pytest.skip("CUDA training policy")
+    layer = torch.nn.Linear(512, 512, bias=False, device=device, dtype=torch.bfloat16)
+    with torch.no_grad():
+        layer.weight.fill_(1 / 512)
+    layer.weight.requires_grad_(False)
+    x = torch.ones((1024, 512), dtype=torch.bfloat16, device=device, requires_grad=True)
+    layer(x).sum().item()
+    hook = x.register_hook(lambda grad: grad * 2)
+    try:
+        result, frames = _linear_frames(layer, x)
+        assert frames == 0
+        result.sum().backward()
+    finally:
+        hook.remove()
+    assert layer.weight.grad is None
+    np.testing.assert_array_equal(x.grad.float().cpu().numpy(), 2.)
+
+    calls = []
+    pre = layer.register_forward_pre_hook(lambda module, args: calls.append("pre"))
+    post = layer.register_forward_hook(lambda module, args, out: calls.append("post"))
+    try:
+        layer(x)
+    finally:
+        post.remove()
+        pre.remove()
+    assert calls == ["pre", "post"]
+
+    layer.weight.requires_grad_(True)
+    result, frames = _linear_frames(layer, x)
+    assert frames == 1
+    result.sum().backward()
+    np.testing.assert_array_equal(layer.weight.grad.float().cpu().numpy(), 1024.)
+    layer.weight.requires_grad_(False)
+    _, frames = _linear_frames(layer, x)
+    assert frames == 0
+    layer.weight = torch.nn.Parameter(torch.full_like(layer.weight, 1 / 256), requires_grad=False)
+    result, frames = _linear_frames(layer, x)
+    assert frames == 0
+    np.testing.assert_array_equal(result.detach().float().cpu().numpy(), 2.)
+
+
+@pytest.mark.parametrize("bias,training", [(False, True), (True, True), (True, False)])
+def test_linear_reentrant_owner_replaces_parameters(device, bias, training):
+    if device != "cuda":
+        pytest.skip("CUDA owner validation")
+    rows, width = (1024, 512) if not bias else (128, 128)
+    dtype = torch.bfloat16 if not training or not bias else torch.float32
+    layer = torch.nn.Linear(width, width, bias=bias, dtype=dtype, device=device)
+    layer.weight.requires_grad_(bias)
+    x = torch.ones((rows, width), device=device, dtype=dtype, requires_grad=True)
+    layer(x).sum().item()
+    old = weakref.ref(layer.weight)
+    new = torch.nn.Parameter(torch.full_like(layer.weight, 2 / width), requires_grad=bias)
+    offset = torch.nn.Parameter(torch.full_like(layer.bias, 3.)) if bias else None
+    bind, original = _native_module_binding()
+    name = "reentrant_linear_owner"
+    mutations = []
+
+    class CollidingKey:
+        def __hash__(self):
+            return hash(name)
+
+        def __eq__(self, other):
+            if other == name and not mutations:
+                layer.weight = new
+                if bias:
+                    layer.bias = offset
+                mutations.append(old() is not None)
+            return other == name
+
+    marker = object()
+    parts = dict(original[-1])
+    state = list(parts["linear_training_state"])
+    state[0] = (*state[0], ({CollidingKey(): marker}, name, marker))
+    parts["linear_training_state"] = tuple(state)
+    try:
+        bind(*original[:-1], parts)
+        with torch.set_grad_enabled(training):
+            result = layer(x)
+    finally:
+        bind(*original)
+    assert mutations == [True]
+    assert layer.weight is new
+    np.testing.assert_array_equal(result.detach().float().cpu().numpy(), 5. if bias else 2.)
+    if training:
+        result.sum().backward()
+        np.testing.assert_array_equal(x.grad.float().cpu().numpy(), 2.)
+        if bias:
+            np.testing.assert_array_equal(new.grad.float().cpu().numpy(), rows)
+            np.testing.assert_array_equal(offset.grad.float().cpu().numpy(), rows)
+
+
+@pytest.mark.parametrize("functional", [False, True])
+@pytest.mark.parametrize("operand", ["input", "weight", "bias"])
+def test_linear_source_miss_rechecks_swapped_holders(device, operand, functional):
+    if device != "cuda":
+        pytest.skip("cuBLASLt source generation requires CUDA")
+    layer = torch.nn.Linear(128, 128, device=device).eval()
+    with torch.no_grad():
+        layer.weight.fill_(1 / 128)
+        layer.bias.fill_(1.)
+        x = torch.ones((32, 128), device=device)
+        layer(x).sync()  # Publish module leaves before forcing a native cache miss.
+        target = {"input": x, "weight": layer.weight, "bias": layer.bias}[operand]
+        # Retain the displaced Var so stale reads fail deterministically.
+        replacement = torch.full_like(target, 2 / 128 if operand == "weight" else 2.)
+        bind, original = _native_module_binding()
+        parts = dict(original[-1])
+        generate = parts["lt_linear_source"]
+        calls = []
+
+        def source(*args):
+            calls.append(args)
+            if len(calls) == 1:
+                target.swap(replacement)
+            return generate(*args)
+
+        # Rebinding clears the native source cache, even for a warmed shape.
+        parts["lt_linear_source"] = source
+        try:
+            bind(*original[:-1], parts)
+            if functional:
+                result = torch.nn.functional.linear(x, layer.weight, layer.bias)
+            else:
+                result, frames = _linear_frames(layer, x)
+                assert frames == 1
+        finally:
+            bind(*original)
+        assert len(calls) == 1
+        np.testing.assert_array_equal(result.cpu().numpy(), 3.)
+
+
+@pytest.mark.parametrize("rows,width,train_weight,inference,accept_first", [
+    (1024, 512, False, False, False),
+    (16, 32, False, False, True),
+    (16, 32, True, False, True),
+    (16, 32, True, True, True),
+    (1024, 512, False, True, True),
+])
+def test_biasless_linear_stateful_matmul_predicate(device, rows, width, train_weight,
+                                                   inference, accept_first):
+    if device != "cuda":
+        pytest.skip("CUDA matmul selection")
+    from jittor._runtime import dispatch
+
+    layer = torch.nn.Linear(width, width, bias=False, device=device, dtype=torch.bfloat16)
+    layer.weight.requires_grad_(train_weight)
+    with torch.no_grad():
+        layer.weight.fill_(1 / width)
+    x = torch.ones((rows, width), device=device, dtype=torch.bfloat16, requires_grad=True)
+    layer(x).sum().item()
+    calls = []
+
+    def supports(*args):
+        calls.append("supports")
+        return accept_first if len(calls) == 1 else not accept_first
+
+    def provider(value, weight, trans_a, trans_b):
+        calls.append("provider")
+        return value * 7
+
+    dispatch.register_kernel("matmul", device, provider, supports=supports, priority=100)
+    try:
+        with torch.set_grad_enabled(not inference):
+            result = layer(x)
+    finally:
+        dispatch.unregister_kernel("matmul", device, provider)
+    assert calls == (["supports", "provider"] if accept_first else ["supports"])
+    expected = 7. if accept_first else 1.
+    np.testing.assert_array_equal(result.detach().float().cpu().numpy(), expected)
+    if not inference:
+        result.sum().backward()
+        np.testing.assert_array_equal(x.grad.float().cpu().numpy(), expected)
+        assert layer.weight.grad is None
+
+
+@pytest.mark.parametrize("functional", [False, True])
+@pytest.mark.parametrize("bias", [False, True])
+def test_linear_replacement_mode(device, functional, bias):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    layer = torch.nn.Linear(512, 512, bias=bias, device=device, dtype=torch.bfloat16)
+    layer.weight.requires_grad_(False)
+    x = torch.ones((1024, 512), device=device, dtype=torch.bfloat16, requires_grad=True)
+    layer(x).sum().item()
+    replacement = torch.full_like(x, 7.)
+    intercepted = []
+
+    class ReplaceLinear(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            intercepted.append(func)
+            if func is torch.ops.aten.linear.default:
+                assert args[0] is x and args[1] is layer.weight
+                assert len(args) == (3 if bias else 2)
+                if bias:
+                    assert args[2] is layer.bias
+                return replacement
+            return func(*args, **(kwargs or {}))
+
+    with ReplaceLinear():
+        result = torch.nn.functional.linear(x, layer.weight, layer.bias) if functional else layer(x)
+    assert intercepted == [torch.ops.aten.linear.default]
+    assert result is replacement
+
+
+@contextmanager
+def _during_linear_owner_validation(callback):
+    bind, original = _native_module_binding()
+    name = "reentrant_linear_owner"
+    pending = True
+
+    class CollidingKey:
+        def __hash__(self):
+            return hash(name)
+
+        def __eq__(self, other):
+            nonlocal pending
+            if other == name and pending:
+                pending = False
+                callback()
+            return other == name
+
+    marker = object()
+    parts = dict(original[-1])
+    state = list(parts["linear_training_state"])
+    state[0] = (*state[0], ({CollidingKey(): marker}, name, marker))
+    parts["linear_training_state"] = tuple(state)
+    try:
+        bind(*original[:-1], parts)
+        yield
+    finally:
+        bind(*original)
+
+
+def test_linear_owner_registry_change(device):
+    if device != "cuda":
+        pytest.skip("CUDA owner validation")
+    from jittor._runtime import dispatch
+
+    layer = torch.nn.Linear(512, 512, bias=False, device=device, dtype=torch.bfloat16)
+    layer.weight.requires_grad_(False)
+    x = torch.ones((1024, 512), device=device, dtype=torch.bfloat16, requires_grad=True)
+    layer(x).sum().item()
+    calls = []
+
+    def provider(value, weight, trans_a, trans_b):
+        calls.append("provider")
+        return value * 7
+
+    def register():
+        dispatch.register_kernel("matmul", device, provider, priority=100)
+        calls.append("registered")
+
+    try:
+        with _during_linear_owner_validation(register):
+            result = layer(x)
+    finally:
+        if calls:
+            dispatch.unregister_kernel("matmul", device, provider)
+    assert calls == ["registered", "provider"]
+    np.testing.assert_array_equal(result.detach().float().cpu().numpy(), 7.)
+
+
+@pytest.mark.parametrize("bias", [False, True])
+def test_linear_owner_installs_dispatch(device, bias):
+    if device != "cuda":
+        pytest.skip("CUDA owner validation")
+    layer = torch.nn.Linear(128, 128, device=device, bias=bias)
+    x = torch.ones((32, 128), device=device, requires_grad=True)
+    layer(x).sum().item()
+    replacement = torch.full_like(x, 7.)
+    calls = []
+
+    def custom(op, value, weight, offset):
+        assert value is x and weight is layer.weight and offset is layer.bias
+        calls.append(op)
+        return replacement
+
+    def install():
+        calls.append("owner")
+        x._jt_op_dispatch = custom
+
+    with _during_linear_owner_validation(install):
+        result = layer(x)
+    assert calls == ["owner", "linear"]
+    assert result is replacement
+
+
+@pytest.mark.parametrize("rows,dtype", [(32, torch.float32), (1, torch.float16)])
+@pytest.mark.parametrize("operand", ["input", "weight"])
+def test_linear_warm_inference_dispatch(device, rows, dtype, operand):
+    if device != "cuda":
+        pytest.skip("CUDA inference shortcuts")
+    layer = torch.nn.Linear(128, 128, device=device, dtype=dtype).eval()
+    with torch.no_grad():
+        x = torch.ones((rows, 128), device=device, dtype=dtype)
+        replacement = torch.full_like(x, 9.)
+        calls = []
+
+        def custom(op, value, weight, offset):
+            assert value is x and weight is layer.weight and offset is layer.bias
+            calls.append(op)
+            return replacement
+
+        # Publish the module, then warm the source cache or ready row GEMV.
+        layer(x).sync()
+        warm, frames = _linear_frames(layer, x)
+        warm.sync()
+        assert frames == 0
+        target = x if operand == "input" else layer.weight
+        target._jt_op_dispatch = custom
+        result = layer(x)
+        assert calls == ["linear"]
+        assert result is replacement
+
+
+@pytest.mark.parametrize("functional", [False, True])
+@pytest.mark.parametrize("install_mode", [False, True])
+def test_linear_source_installs_dispatch(device, functional, install_mode):
+    if device != "cuda":
+        pytest.skip("cuBLASLt source generation requires CUDA")
+    from contextlib import ExitStack
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    layer = torch.nn.Linear(128, 128, device=device).eval()
+    x = torch.ones((32, 128), device=device)
+    replacement = torch.full_like(x, 9.)
+    calls = []
+
+    def custom(op, value, weight, bias):
+        assert op == "linear" and value is x
+        calls.append("dispatch")
+        return replacement
+
+    class ReplaceLinear(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten.linear.default:
+                calls.append("dispatch")
+                return replacement
+            return func(*args, **(kwargs or {}))
+
+    with torch.no_grad(), ExitStack() as stack:
+        layer(x).sync()
+        bind, original = _native_module_binding()
+        parts = dict(original[-1])
+        generate = parts["lt_linear_source"]
+
+        def source(*args):
+            calls.append("source")
+            if install_mode:
+                stack.enter_context(ReplaceLinear())
+            else:
+                x._jt_op_dispatch = custom
+            return generate(*args)
+
+        parts["lt_linear_source"] = source
+        stack.callback(bind, *original)
+        bind(*original[:-1], parts)
+        result = torch.nn.functional.linear(x, layer.weight, layer.bias) if functional else layer(x)
+    assert calls == ["source", "dispatch"]
+    assert result is replacement

@@ -444,6 +444,8 @@ PyObject* fast_linear_call(PyObject* state, PyObject* const* args,
                            Py_ssize_t n, PyObject* kwnames) {
     try {
     PyObject* fallback = PyTuple_GET_ITEM(state, 0);
+    if (PREDICT_BRANCH_NOT_TAKEN(torch_dispatch_mode_active))
+        return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
     PyObject* ttype = PyTuple_GET_ITEM(state, 1);
     PyObject* ptype = PyTuple_GET_ITEM(state, 2);
     PyObject* ac = PyTuple_GET_ITEM(state, 3);
@@ -614,6 +616,12 @@ PyObject* fast_linear_call(PyObject* state, PyObject* const* args,
                     if (ng && xv->is_contiguous() && wv->is_contiguous() && bv->is_contiguous()) {
                         PyObject* out = compat_fast_detail::build_lt_linear_inference_shared(
                             x_obj, w_obj, b_obj, lt_header, lt_source);
+                        // None signals invalidated operands after a Python source
+                        // callback. A plain decline can still use the generic GEMM.
+                        if (out == Py_None) {
+                            Py_DECREF(out);
+                            return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
+                        }
                         if (out || PyErr_Occurred()) return out;
                         // A declined BF16 inference shortcut may have a custom provider.
                         if (dt == ns_bfloat16)
