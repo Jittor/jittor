@@ -248,6 +248,52 @@ def _check_interval(val, param, dist_name, lo, hi, *, lo_closed=True, hi_closed=
         )
 
 
+def _check_greater_than(val, param, dist_name, lower_bound):
+    _check_interval(val, param, dist_name, lower_bound, float("inf"), lo_closed=False)
+
+
+def _check_positive_definite(val, param, dist_name):
+    if val is None or getattr(val, "_is_meta", False):
+        return
+    t = _as_validation_var(val)
+    if t is None:
+        return
+    if int(t.ndim) < 2 or int(t.shape[-1]) != int(t.shape[-2]):
+        raise ValueError(
+            f"Expected parameter {param} of distribution {dist_name} to satisfy positive_definite"
+        )
+    import jittor as jt
+    symmetric = t == t.transpose(-2, -1)
+    if bool((~symmetric).any().item()):
+        raise ValueError(
+            f"Expected parameter {param} of distribution {dist_name} to satisfy positive_definite"
+        )
+    eigenvalues = jt.linalg.eigvalsh(t)
+    if bool((~(eigenvalues > 0.0)).any().item()):
+        raise ValueError(
+            f"Expected parameter {param} of distribution {dist_name} to satisfy positive_definite"
+        )
+
+
+def _check_lower_cholesky(val, param, dist_name):
+    if val is None or getattr(val, "_is_meta", False):
+        return
+    t = _as_validation_var(val)
+    if t is None:
+        return
+    if int(t.ndim) < 2 or int(t.shape[-1]) != int(t.shape[-2]):
+        raise ValueError(
+            f"Expected parameter {param} of distribution {dist_name} to satisfy lower_cholesky"
+        )
+    import jittor as jt
+    diagonal = jt.diagonal(t, dim1=-2, dim2=-1)
+    lower = (t == jt.tril(t)).all(dim=-1).all(dim=-1)
+    if bool((~(lower & (diagonal > 0.0).all(dim=-1))).any().item()):
+        raise ValueError(
+            f"Expected parameter {param} of distribution {dist_name} to satisfy lower_cholesky"
+        )
+
+
 def _as_validation_var(value):
     import jittor as jt
     import numpy as _np
@@ -305,8 +351,12 @@ def _check_categorical_logits(logits, dist_name):
 
 
 def _validated_ctor_set(native):
-    from .distribution_api import Binomial, NegativeBinomial, StudentT
-    from .distribution_extra import Chi2, FisherSnedecor
+    from .distribution_api import Binomial, Gumbel, NegativeBinomial, StudentT
+    from .distribution_extra import (
+        Cauchy, Chi2, FisherSnedecor, HalfCauchy, HalfNormal, InverseGamma,
+        Kumaraswamy, Laplace,
+    )
+    from .distribution_extra_mv import LowRankMultivariateNormal, Pareto, VonMises, Weibull, Multinomial
     ctors = [
         native.Normal.__init__,
         native.Uniform.__init__,
@@ -326,6 +376,21 @@ def _validated_ctor_set(native):
         StudentT.__init__,
         Chi2.__init__,
         FisherSnedecor.__init__,
+        Cauchy.__init__,
+        HalfCauchy.__init__,
+        HalfNormal.__init__,
+        InverseGamma.__init__,
+        Kumaraswamy.__init__,
+        Laplace.__init__,
+        LowRankMultivariateNormal.__init__,
+        Pareto.__init__,
+        VonMises.__init__,
+        Weibull.__init__,
+        Gumbel.__init__,
+        native.LogNormal.__init__,
+        native.LogisticNormal.__init__,
+        native.Wishart.__init__,
+        Multinomial.__init__,
     ]
     if hasattr(native, "GammaDistribution"):
         ctors.append(native.GammaDistribution.__init__)
@@ -333,8 +398,12 @@ def _validated_ctor_set(native):
 
 
 def _validate_distribution_params(native, original, arguments):
-    from .distribution_api import Binomial, NegativeBinomial, StudentT
-    from .distribution_extra import Chi2, FisherSnedecor
+    from .distribution_api import Binomial, Gumbel, NegativeBinomial, StudentT
+    from .distribution_extra import (
+        Cauchy, Chi2, FisherSnedecor, HalfCauchy, HalfNormal, InverseGamma,
+        Kumaraswamy, Laplace,
+    )
+    from .distribution_extra_mv import LowRankMultivariateNormal, Pareto, VonMises, Weibull, Multinomial
     if original is native.Normal.__init__:
         _check_real(arguments.get("mu"), "loc", "Normal")
         _check_positive(arguments.get("sigma"), "scale", "Normal")
@@ -404,6 +473,61 @@ def _validate_distribution_params(native, original, arguments):
         _check_positive(arguments.get("df2"), "df2", "FisherSnedecor")
     elif original is Chi2.__init__:
         _check_positive(arguments.get("df"), "df", "Chi2")
+    elif original is Cauchy.__init__:
+        _check_real(arguments.get("loc"), "loc", "Cauchy")
+        _check_positive(arguments.get("scale"), "scale", "Cauchy")
+    elif original is HalfCauchy.__init__:
+        _check_positive(arguments.get("scale"), "scale", "HalfCauchy")
+    elif original is HalfNormal.__init__:
+        _check_positive(arguments.get("scale"), "scale", "HalfNormal")
+    elif original is InverseGamma.__init__:
+        _check_positive(arguments.get("concentration"), "concentration", "InverseGamma")
+        _check_positive(arguments.get("rate"), "rate", "InverseGamma")
+    elif original is Kumaraswamy.__init__:
+        _check_positive(arguments.get("concentration1"), "concentration1", "Kumaraswamy")
+        _check_positive(arguments.get("concentration0"), "concentration0", "Kumaraswamy")
+    elif original is Laplace.__init__:
+        _check_real(arguments.get("loc"), "loc", "Laplace")
+        _check_positive(arguments.get("scale"), "scale", "Laplace")
+    elif original is Pareto.__init__:
+        _check_positive(arguments.get("scale"), "scale", "Pareto")
+        _check_positive(arguments.get("alpha"), "alpha", "Pareto")
+    elif original is VonMises.__init__:
+        _check_real(arguments.get("loc"), "loc", "VonMises")
+        _check_positive(arguments.get("concentration"), "concentration", "VonMises")
+    elif original is Weibull.__init__:
+        _check_positive(arguments.get("scale"), "scale", "Weibull")
+        _check_positive(arguments.get("concentration"), "concentration", "Weibull")
+    elif original is native.LogNormal.__init__:
+        _check_real(arguments.get("loc"), "loc", "LogNormal")
+        _check_positive(arguments.get("scale"), "scale", "LogNormal")
+    elif original is native.LogisticNormal.__init__:
+        _check_real(arguments.get("loc"), "loc", "LogisticNormal")
+        _check_positive(arguments.get("scale"), "scale", "LogisticNormal")
+    elif original is Gumbel.__init__:
+        _check_real(arguments.get("loc"), "loc", "Gumbel")
+        _check_positive(arguments.get("scale"), "scale", "Gumbel")
+    elif original is LowRankMultivariateNormal.__init__:
+        _check_real(arguments.get("loc"), "loc", "LowRankMultivariateNormal")
+        _check_real(arguments.get("cov_factor"), "cov_factor", "LowRankMultivariateNormal")
+        _check_positive(arguments.get("cov_diag"), "cov_diag", "LowRankMultivariateNormal")
+    elif original is Multinomial.__init__:
+        _check_nonnegative(arguments.get("total_count"), "total_count", "Multinomial")
+        _check_categorical_probs(arguments.get("probs"), "Multinomial")
+        _check_categorical_logits(arguments.get("logits"), "Multinomial")
+    elif original is native.Wishart.__init__:
+        matrices = (
+            ("covariance_matrix", arguments.get("covariance_matrix")),
+            ("precision_matrix", arguments.get("precision_matrix")),
+            ("scale_tril", arguments.get("scale_tril")),
+        )
+        matrix_name, matrix = next((name, value) for name, value in matrices if value is not None)
+        rank = int(matrix.shape[-1])
+        _check_greater_than(arguments.get("df"), "df", "Wishart", rank - 1)
+        if matrix_name == "scale_tril":
+            _check_lower_cholesky(matrix, matrix_name, "Wishart")
+        else:
+            _check_positive_definite(matrix, matrix_name, "Wishart")
 
 
 _REFERENCE_PARAMS = TENSOR_PARAMETERS | frozenset({"df", "df1", "df2", "total_count"})
@@ -482,6 +606,9 @@ class DistributionConstructor(DistributionMethod):
             if original in (state.native.Categorical.__init__, state.native.OneHotCategorical.__init__):
                 if (bound.arguments.get("probs") is None) == (bound.arguments.get("logits") is None):
                     raise ValueError("Either `probs` or `logits` must be specified, but not both.")
+            if (bound.arguments.get("probs") is not None
+                    and bound.arguments.get("logits") is not None):
+                raise ValueError("Either `probs` or `logits` must be specified, but not both.")
             if original in validated_ctors and should_validate:
                 _validate_distribution_params(state.native, original, bound.arguments)
             result = original(*bound.args, **bound.kwargs)

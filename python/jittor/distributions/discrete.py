@@ -328,7 +328,12 @@ class Poisson(Distribution):
         dt_name = dtype_name(self.rate.dtype)
         np_dt = "float32" if dt_name == "bfloat16" else dt_name
         lam = np.broadcast_to(self.rate.numpy(), shape)
-        sampled = np.asarray(np.random.poisson(lam)).astype(np_dt)
+        # Seed a local NumPy generator from Jittor's RNG. This keeps Poisson
+        # draws under torch.manual_seed without mutating NumPy's global state.
+        seed_hi = int(jt.randint(0, 2 ** 31, (1,), dtype=jt.int64).item())
+        seed_lo = int(jt.randint(0, 2 ** 31, (1,), dtype=jt.int64).item())
+        seed = (seed_hi << 31) | seed_lo
+        sampled = np.asarray(np.random.default_rng(seed).poisson(lam)).astype(np_dt)
         with device_scope_like(self.rate, prefer_reference=True):
             out = jt.array(sampled, dtype=np_dt)
             return out.cast(self.rate.dtype) if dt_name != np_dt else out

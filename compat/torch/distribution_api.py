@@ -466,6 +466,8 @@ class RelaxedBernoulli(RelaxedDistribution):
     support = constraints.unit_interval
 
     def __init__(self, temperature, probs=None, logits=None, validate_args=None):
+        if probs is not None and logits is not None:
+            raise ValueError("Either `probs` or `logits` must be specified, but not both.")
         d = self._distributions
         base = d.LogitRelaxedBernoulli(temperature, probs, logits)
         super().__init__(base, d.SigmoidTransform(), validate_args=validate_args)
@@ -611,8 +613,16 @@ class NegativeBinomial(jt.distributions.Distribution):
 
     @_sampling_scope
     def sample(self, sample_shape=()):
-        shape = Gumbel._sample_shape(sample_shape, self.batch_shape)
-        return jt.floor(jt.clamp(self.mean + jt.randn(shape) * self.variance.sqrt(), min_v=0.0)).stop_grad()
+        target_dtype = self.logits.dtype
+        rate = jt.exp(-self.logits)
+        gamma = jt.distributions.Gamma(self.total_count, rate)
+        gamma_sample = gamma.sample(sample_shape)
+        if gamma_sample.dtype != target_dtype:
+            gamma_sample = gamma_sample.cast(target_dtype)
+        out = jt.distributions.Poisson(gamma_sample).sample().stop_grad()
+        if out.dtype != target_dtype:
+            out = out.cast(target_dtype)
+        return out
 
 def _scope_like(target, reference):
     return nullcontext() if target is None else tensor_frontend(target, like=reference)

@@ -53,6 +53,9 @@ class Wishart(Distribution):
         if scale_tril is None:
             cov = matrix if covariance_matrix is not None else jt.linalg.inv(matrix)
             scale_tril = jt.linalg.cholesky(cov)
+            # PyTorch materializes covariance/precision factorization in the
+            # constructor, even when validate_args=False.
+            scale_tril.sync()
         elif validate_args and not bool(((matrix == jt.tril(matrix)).all() &
                                         (_diagonal(matrix) > 0).all()).item()):
             raise ValueError("Wishart scale_tril must be lower triangular with a positive diagonal")
