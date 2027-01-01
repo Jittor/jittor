@@ -758,6 +758,7 @@ def _validate_adam_execution_options(options):
 
 def _initialize_adam(self, params, lr, args, kwargs, name):
     from . import optimizer_api as _api
+    from .optim_frontend import _validate_fused_options
     # Normalize Torch's positional signature (betas, eps, weight_decay, amsgrad) into
     # explicit keywords so native Jittor's (eps, betas, weight_decay) order
     # cannot swap betas and eps when passed positionally.
@@ -783,11 +784,12 @@ def _initialize_adam(self, params, lr, args, kwargs, name):
         "capturable": kwargs.pop("capturable", False),
         "differentiable": kwargs.pop("differentiable", False),
     }
-    _validate_adam_execution_options(options)
     fused = kwargs.pop("fused", None) if name == "Adam" else kwargs.get("fused", None)
+    options.update(foreach=foreach, fused=fused, decoupled_weight_decay=decoupled_weight_decay)
+    _validate_fused_options(foreach, fused, options["differentiable"])
+    _validate_adam_execution_options(options)
     result = _api._initialize_default(self, params, lr, args, kwargs, name)
     self._on_state_realign = _api._adam_state_realigned
-    options.update(foreach=foreach, fused=fused, decoupled_weight_decay=decoupled_weight_decay)
     for key, value in options.items():
         setattr(self, key, value)
     defaults = {"lr": self.lr, "betas": self.betas, "eps": self.eps,

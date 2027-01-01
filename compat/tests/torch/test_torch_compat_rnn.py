@@ -96,10 +96,13 @@ class TestLSTMCell(Base):
 
         def body(dev):
             m = nn.LSTM(I, H)
-            m.weight_ih_l0 = jt.array(wih); m.weight_hh_l0 = jt.array(whh)
-            m.bias_ih_l0 = jt.array(bih); m.bias_hh_l0 = jt.array(bhh)
+            with torch.no_grad():
+                m.weight_ih_l0.copy_(torch.tensor(wih, device=dev))
+                m.weight_hh_l0.copy_(torch.tensor(whh, device=dev))
+                m.bias_ih_l0.copy_(torch.tensor(bih, device=dev))
+                m.bias_hh_l0.copy_(torch.tensor(bhh, device=dev))
             out, _ = m(jt.array(x))
-            np.testing.assert_allclose(np.asarray(out.numpy())[0, 0], ref(),
+            np.testing.assert_allclose(out.detach().cpu().numpy()[0, 0], ref(),
                                        atol=1e-4, rtol=1e-4, err_msg=f"lstm cell {dev}")
         both_devices(body)
 

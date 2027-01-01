@@ -466,7 +466,9 @@ class SGD(Optimizer):
             fused = None
             requested_fused = pg.get("fused", getattr(self, "fused", None))
             requested_foreach = pg.get("foreach", getattr(self, "foreach", None))
-            if requested_fused and requested_foreach:
+            # Torch checks the constructor defaults, but a per-group override
+            # may request both. In that case the fused path takes precedence.
+            if requested_fused and requested_foreach and not self.torch_math:
                 raise RuntimeError("`fused` and `foreach` cannot be `True` together.")
             if requested_fused is not False and (
                 requested_fused is True or requested_foreach is not False

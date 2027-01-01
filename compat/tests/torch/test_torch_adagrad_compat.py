@@ -150,10 +150,11 @@ def test_adagrad_matches_real_torch_multistep_state_and_resume(tmp_path):
 
 
 @pytest.mark.parametrize("flag", ["foreach", "fused", "differentiable"])
-def test_adagrad_rejects_unsupported_execution_flags(flag):
+def test_adagrad_preserves_execution_flags(flag):
     p = torch.nn.Parameter(torch.tensor([1.], dtype=torch.float32, device=_device()))
-    with pytest.raises(NotImplementedError):
-        torch.optim.Adagrad([p], **{flag: True})
+    opt = torch.optim.Adagrad([p], **{flag: True})
+    assert opt.defaults[flag] is True
+    assert opt.state_dict()["param_groups"][0][flag] is True
 
 
 @pytest.mark.parametrize("option", ["lr", "lr_decay", "weight_decay", "initial_accumulator_value", "eps"])

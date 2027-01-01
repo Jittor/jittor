@@ -304,8 +304,7 @@ def _load_state_dict_torch(self, state_dict):
                 "loaded state dict contains a parameter group that "
                 "doesn't match the size of optimizer's group")
         if kind == "adagrad":
-            from jittor.optim.algorithms.adagrad import validate_adagrad_options
-            validate_adagrad_options(dict(current_pg, **saved_pg))
+            self._validate_options(dict(current_pg, **saved_pg))
         slots = []
         for param_index, pid in enumerate(saved_params):
             try:
@@ -572,6 +571,24 @@ def _lbfgs_type(base):
     return type("LBFGS", (LBFGS, base), {"__module__": "torch.optim"})
 
 
+def _check_step_modes(optimizer, has_loss):
+    for group in optimizer.param_groups:
+        if not (group.get("capturable") or group.get("differentiable")):
+            continue
+        for param in group["params"]:
+            if not has_loss and param.grad is None:
+                continue
+            if group.get("capturable"):
+                if param.device.type == "cpu":
+                    raise AssertionError("If capturable=True, params and state_steps "
+                                         "must be on supported devices")
+                raise NotImplementedError("Capturable optimizer updates are not supported")
+            if param.is_leaf and param.requires_grad:
+                raise RuntimeError("a leaf Variable that requires grad is being used "
+                                   "in an in-place operation.")
+            raise NotImplementedError("Differentiable optimizer updates are not supported")
+
+
 def _step_with_closure(self, loss, retain_graph, closure, kwargs, native_kind):
     from jittor._runtime import step_capture   # only SGD hands its books to a capture
     if native_kind != "sgd": step_capture.refuse(f"a captured step cannot replay {native_kind}")
@@ -585,6 +602,7 @@ def _step_with_closure(self, loss, retain_graph, closure, kwargs, native_kind):
         with jt.enable_grad():
             loss = closure()
         called_closure = True
+    _check_step_modes(self, loss is not None and not called_closure)
     _fsdp2_step = _load_fsdp2_for_optimizer(self)
     if _fsdp2_step is not None and _fsdp2_step.optimizer_has_fsdp_params(self):
         if loss is not None and not called_closure:
@@ -703,9 +721,9 @@ def adagrad_step(self, loss=None, retain_graph=False, closure=None, **kwargs):
         raise TypeError("unexpected Adagrad.step options: %s" % sorted(kwargs))
     if _optimizer_maybe_has_fsdp_params(self):
         raise NotImplementedError("Adagrad FSDP updates are not supported")
-    from jittor.optim.algorithms.adagrad import _validate_tensor, validate_adagrad_options
+    from jittor.optim.algorithms.adagrad import _validate_tensor
     for group in self.param_groups:
-        validate_adagrad_options(group)
+        self._validate_options(group)
         for grad in group.get("grads", ()):
             if grad is not None:
                 _validate_tensor(grad, "gradients")
@@ -732,15 +750,23 @@ def adamw_init(self, params, lr=1e-3, *args, **kwargs):
 
 
 def rmsprop_init(self, params, lr=1e-2, alpha=0.99, eps=1e-8,
-                 weight_decay=0, momentum=0, centered=False, **kwargs):
+                 weight_decay=0, momentum=0, centered=False, capturable=False,
+                 foreach=None, maximize=False, differentiable=False):
     # Torch RMSprop defaults to lr=1e-2 and orders positional args (alpha, eps).
     if momentum < 0.0:
         raise ValueError("Invalid momentum value: {}".format(momentum))
-    res = _initialize_default(self, params, lr, (), dict(kwargs, alpha=alpha, eps=eps, weight_decay=weight_decay), 'RMSprop')
-    self.momentum = momentum; self.centered = bool(centered)
-    for pg in getattr(self, "param_groups", ()):
-        for k, v in (("alpha", alpha), ("eps", eps), ("weight_decay", weight_decay), ("momentum", momentum), ("centered", bool(centered))):
-            pg.setdefault(k, v)
+    self.differentiable = differentiable
+    res = _initialize_default(self, params, lr, (), dict(
+        alpha=alpha, eps=eps, weight_decay=weight_decay), 'RMSprop')
+    self.momentum = momentum
+    self.centered = bool(centered)
+    self.maximize = maximize
+    self.capturable = capturable
+    self.foreach = foreach
+    for pg in self.param_groups:
+        for key in ("alpha", "eps", "weight_decay", "momentum", "centered",
+                    "maximize", "capturable", "foreach", "differentiable"):
+            pg.setdefault(key, getattr(self, key))
     return res
 
 

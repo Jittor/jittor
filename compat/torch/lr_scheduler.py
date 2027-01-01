@@ -7,6 +7,10 @@ from .fidelity import Fidelity, register_api_bindings
 from ..diagnostics import EXPECTED, swallowed
 
 import math as _math
+import warnings
+import weakref
+from functools import wraps
+from bisect import bisect_right
 from collections import Counter
 from typing import Any, cast
 
@@ -36,11 +40,41 @@ class _enable_get_lr_call:
         self.o._get_lr_called_within_step = False
         return False
 
+def _track_optimizer_step(optimizer):
+    if getattr(optimizer.step, "_wrapped_by_lr_sched", False):
+        return
+    # Keep a weak reference so attaching the wrapper does not keep the
+    # optimizer (and all of its parameters) alive.
+    owner = weakref.ref(optimizer)
+    step = optimizer.step.__func__
+
+    @wraps(step)
+    def tracked_step(*args, **kwargs):
+        opt = owner()
+        opt._opt_called = True
+        return step(opt, *args, **kwargs)
+
+    tracked_step._wrapped_by_lr_sched = True
+    optimizer.step = tracked_step
+
+
+def _warn_get_lr_called_within_step(scheduler):
+    if not scheduler._get_lr_called_within_step:
+        warnings.warn("To get the last learning rate computed by the scheduler, "
+                      "please use `get_last_lr()`.", UserWarning, stacklevel=3)
+
+
+def _check_optimizer(optimizer):
+    if not isinstance(optimizer, registry_for(jt).target_namespace.optim.Optimizer):
+        raise TypeError(f"{type(optimizer).__name__} is not an Optimizer")
+
+
 class LRScheduler:
     _get_lr_called_within_step = False
     _is_initial = False
 
     def __init__(self, optimizer, last_epoch=-1, verbose=False):
+        _check_optimizer(optimizer)
         self.optimizer = optimizer
         self.verbose = verbose
         for index, group in enumerate(optimizer.param_groups):
@@ -59,6 +93,7 @@ class LRScheduler:
             else group["initial_lr"] for group in optimizer.param_groups
         ]
         self.last_epoch = last_epoch
+        _track_optimizer_step(optimizer)
         self._initial_step()
 
     def _initial_step(self):
@@ -70,6 +105,7 @@ class LRScheduler:
             del self._is_initial
 
     def get_lr(self):
+        _warn_get_lr_called_within_step(self)
         return list(self.base_lrs)
     def get_last_lr(self):
         last = getattr(self, "_last_lr", None)
@@ -82,7 +118,21 @@ class LRScheduler:
         if "_last_lr" not in sd or getattr(self, "_last_lr", None) is None:
             self._last_lr = _base_lrs(self.optimizer)
     def step(self, epoch=None):
+        if self._step_count == 1:
+            if not hasattr(self.optimizer.step, "_wrapped_by_lr_sched"):
+                warnings.warn("Seems like `optimizer.step()` has been overridden after "
+                              "learning rate scheduler initialization.", UserWarning, stacklevel=2)
+            elif not getattr(self.optimizer, "_opt_called", False):
+                warnings.warn("Detected call of `lr_scheduler.step()` before `optimizer.step()`. "
+                              "Call `optimizer.step()` first to avoid skipping the first "
+                              "learning rate.", UserWarning, stacklevel=2)
         self._step_count += 1
+        if epoch is not None:
+            warnings.warn("The epoch parameter in `scheduler.step()` was not necessary and is "
+                          "being deprecated where possible.", UserWarning, stacklevel=2)
+        self._update_lr(epoch)
+
+    def _update_lr(self, epoch=None):
         with _enable_get_lr_call(self):
             if epoch is None:
                 self.last_epoch += 1
@@ -133,6 +183,7 @@ class LambdaLR(LRScheduler):
     def load_state_dict(self, sd):
         _load_lambda_state_dict(self, sd)
     def get_lr(self):
+        _warn_get_lr_called_within_step(self)
         return [b * fn(self.last_epoch) for b, fn in zip(self.base_lrs, self.lr_lambdas)]
 
 class MultiplicativeLR(LRScheduler):
@@ -147,6 +198,7 @@ class MultiplicativeLR(LRScheduler):
     def load_state_dict(self, sd):
         _load_lambda_state_dict(self, sd)
     def get_lr(self):
+        _warn_get_lr_called_within_step(self)
         current_lrs = _base_lrs(self.optimizer)
         if self._is_initial or self.last_epoch == 0:
             return current_lrs
@@ -158,6 +210,7 @@ class ConstantLR(LRScheduler):
         self.base_lrs = _base_lrs(optimizer)
         super().__init__(optimizer, last_epoch, verbose)
     def get_lr(self):
+        _warn_get_lr_called_within_step(self)
         cur = _base_lrs(self.optimizer)
         if self.last_epoch == 0: return [lr * self.factor for lr in cur]
         if self.last_epoch != self.total_iters: return cur
@@ -173,9 +226,10 @@ class LinearLR(LRScheduler):
         self.total_iters = total_iters; self.base_lrs = _base_lrs(optimizer)
         super().__init__(optimizer, last_epoch, verbose)
     def get_lr(self):
+        _warn_get_lr_called_within_step(self)
         cur = _base_lrs(self.optimizer)
         if self.last_epoch == 0: return [lr * self.start_factor for lr in cur]
-        if self.last_epoch > self.total_iters or not self.total_iters: return cur
+        if self._is_initial or self.last_epoch > self.total_iters or not self.total_iters: return cur
         d = self.end_factor - self.start_factor
         prev_f = self.start_factor + d * (self.last_epoch - 1) / self.total_iters
         cur_f = self.start_factor + d * self.last_epoch / self.total_iters
@@ -191,6 +245,7 @@ class StepLR(LRScheduler):
         self.base_lrs = _base_lrs(optimizer)
         super().__init__(optimizer, last_epoch, verbose)
     def get_lr(self):
+        _warn_get_lr_called_within_step(self)
         if self.last_epoch == 0 or self.last_epoch % self.step_size: return _base_lrs(self.optimizer)
         return [lr * self.gamma for lr in _base_lrs(self.optimizer)]
     def _get_closed_form_lr(self):
@@ -204,6 +259,7 @@ class MultiStepLR(LRScheduler):
         super().load_state_dict(sd)
         self.milestones = Counter(self.milestones)  # Torch counts or legacy Jittor list
     def get_lr(self):
+        _warn_get_lr_called_within_step(self)
         count = self.milestones[self.last_epoch]
         return [lr * self.gamma ** count for lr in _base_lrs(self.optimizer)] if count else _base_lrs(self.optimizer)
     def _get_closed_form_lr(self):
@@ -215,7 +271,8 @@ class ExponentialLR(LRScheduler):
         self.gamma = gamma; self.base_lrs = _base_lrs(optimizer)
         super().__init__(optimizer, last_epoch, verbose)
     def get_lr(self):
-        return _base_lrs(self.optimizer) if self.last_epoch == 0 else [lr * self.gamma for lr in _base_lrs(self.optimizer)]
+        _warn_get_lr_called_within_step(self)
+        return _base_lrs(self.optimizer) if self._is_initial else [lr * self.gamma for lr in _base_lrs(self.optimizer)]
     def _get_closed_form_lr(self):
         return [b * self.gamma ** max(self.last_epoch, 0) for b in self.base_lrs]
 
@@ -225,8 +282,9 @@ class CosineAnnealingLR(LRScheduler):
         self.base_lrs = _base_lrs(optimizer)
         super().__init__(optimizer, last_epoch, verbose)
     def get_lr(self):
+        _warn_get_lr_called_within_step(self)
         cur = _base_lrs(self.optimizer)
-        if self.last_epoch == 0:
+        if self._is_initial:
             return cur
         if self._step_count == 1 and self.last_epoch > 0:
             return self._get_closed_form_lr()
@@ -256,6 +314,7 @@ class CosineAnnealingWarmRestarts(LRScheduler):
         super().__init__(optimizer, last_epoch, verbose)
 
     def get_lr(self):
+        _warn_get_lr_called_within_step(self)
         return [
             self.eta_min + (b - self.eta_min) * (1.0 + _math.cos(_math.pi * self.T_cur / self.T_i)) / 2.0
             for b in self.base_lrs
@@ -285,7 +344,8 @@ class CosineAnnealingWarmRestarts(LRScheduler):
                 self.T_i = self.T_0
                 self.T_cur = epoch
         self.last_epoch = _math.floor(epoch)
-        self._last_lr = self.get_lr()
+        with _enable_get_lr_call(self):
+            self._last_lr = self.get_lr()
         _set_lrs(self.optimizer, self._last_lr)
 
 class PolynomialLR(LRScheduler):
@@ -294,8 +354,9 @@ class PolynomialLR(LRScheduler):
         self.base_lrs = _base_lrs(optimizer)
         super().__init__(optimizer, last_epoch, verbose)
     def get_lr(self):
+        _warn_get_lr_called_within_step(self)
         cur = _base_lrs(self.optimizer)
-        if self.last_epoch == 0 or self.last_epoch > self.total_iters or not self.total_iters:
+        if self._is_initial or self.last_epoch > self.total_iters or not self.total_iters:
             return cur
         decay = ((1.0 - self.last_epoch / self.total_iters) / (
             1.0 - (self.last_epoch - 1) / self.total_iters)) ** self.power
@@ -317,6 +378,7 @@ class OneCycleLR(LRScheduler):
                  pct_start=0.3, anneal_strategy="cos", cycle_momentum=True,
                  base_momentum=0.85, max_momentum=0.95, div_factor=25.0,
                  final_div_factor=1e4, three_phase=False, last_epoch=-1, verbose=False):
+        _check_optimizer(optimizer)
         if total_steps is None:
             if epochs is None or steps_per_epoch is None:
                 raise ValueError("OneCycleLR requires total_steps or both epochs and steps_per_epoch")
@@ -326,157 +388,128 @@ class OneCycleLR(LRScheduler):
             raise ValueError("OneCycleLR total_steps must be positive")
         if anneal_strategy not in ("cos", "linear"):
             raise ValueError("OneCycleLR anneal_strategy must be 'cos' or 'linear'")
-        self.pct_start = float(pct_start)
-        self.anneal_strategy = anneal_strategy
-        self.cycle_momentum = bool(cycle_momentum)
-        self.three_phase = bool(three_phase)
-        self.div_factor = float(div_factor)
-        self.final_div_factor = float(final_div_factor)
-        pgs = getattr(optimizer, "param_groups", []) or []
-        n = len(pgs or [None])
+        self._schedule_phases = self._phases(self.total_steps, pct_start, three_phase)
+        self._anneal_func_type = anneal_strategy
+        self.cycle_momentum = cycle_momentum
+        groups = optimizer.param_groups
+        n = len(groups)
+        if cycle_momentum:
+            self.use_beta1 = "betas" in optimizer.defaults
+            if not self.use_beta1 and "momentum" not in optimizer.defaults:
+                raise ValueError("optimizer must support momentum or beta1 with "
+                                 "`cycle_momentum` option enabled")
         if last_epoch == -1:
-            self.max_lrs = _list_for_groups(max_lr, n, "max_lr")
-            self.base_lrs = [lr / self.div_factor for lr in self.max_lrs]
-            self.min_lrs = [lr / self.final_div_factor for lr in self.base_lrs]
-            self.base_momentums = _list_for_groups(base_momentum, n, "base_momentum")
-            self.max_momentums = _list_for_groups(max_momentum, n, "max_momentum")
-            for pg, lr, max_lr_v, min_lr, base_m, max_m in zip(
-                pgs, self.base_lrs, self.max_lrs, self.min_lrs,
-                self.base_momentums, self.max_momentums,
-            ):
-                pg["initial_lr"] = lr
-                pg["max_lr"] = max_lr_v
-                pg["min_lr"] = min_lr
-                if self.cycle_momentum:
-                    pg["base_momentum"] = base_m
-                    pg["max_momentum"] = max_m
-        else:
-            required = ("initial_lr", "max_lr", "min_lr")
-            if self.cycle_momentum:
-                required = required + ("base_momentum", "max_momentum")
-            for idx, pg in enumerate(pgs):
-                for key in required:
-                    if key not in pg:
-                        raise KeyError(
-                            f"param '{key}' is not specified in param_groups[{idx}] "
-                            "when resuming an optimizer"
-                        )
-            self.max_lrs = [float(pg["max_lr"]) for pg in pgs] if pgs else _list_for_groups(max_lr, n, "max_lr")
-            self.base_lrs = [float(pg["initial_lr"]) for pg in pgs] if pgs else [m / self.div_factor for m in self.max_lrs]
-            self.min_lrs = [float(pg["min_lr"]) for pg in pgs] if pgs else [b / self.final_div_factor for b in self.base_lrs]
-            if self.cycle_momentum:
-                self.base_momentums = [float(pg["base_momentum"]) for pg in pgs] if pgs else _list_for_groups(base_momentum, n, "base_momentum")
-                self.max_momentums = [float(pg["max_momentum"]) for pg in pgs] if pgs else _list_for_groups(max_momentum, n, "max_momentum")
-            else:
-                self.base_momentums = _list_for_groups(base_momentum, n, "base_momentum")
-                self.max_momentums = _list_for_groups(max_momentum, n, "max_momentum")
+            maxima = _list_for_groups(max_lr, n, "max_lr")
+            if cycle_momentum:
+                bases = _list_for_groups(base_momentum, n, "base_momentum")
+                peaks = _list_for_groups(max_momentum, n, "max_momentum")
+            for i, group in enumerate(groups):
+                group["max_lr"] = maxima[i]
+                group["initial_lr"] = maxima[i] / div_factor
+                group["min_lr"] = group["initial_lr"] / final_div_factor
+                if cycle_momentum:
+                    group["base_momentum"] = bases[i]
+                    group["max_momentum"] = peaks[i]
         super().__init__(optimizer, last_epoch, verbose)
 
-    def _anneal(self, start, end, pct):
-        pct = float(pct)
-        if self.anneal_strategy == "linear":
-            return start + (end - start) * pct
-        return end + (start - end) / 2.0 * (1.0 + _math.cos(_math.pi * pct))
-
-    def _phases(self):
-        first_end = self.pct_start * self.total_steps - 1
-        last_end = self.total_steps - 1
-        if self.three_phase:
-            second_end = first_end * 2
-            return [
-                (first_end, self.base_lrs, self.max_lrs, self.max_momentums, self.base_momentums),
-                (second_end, self.max_lrs, self.base_lrs, self.base_momentums, self.max_momentums),
-                (last_end, self.base_lrs, self.min_lrs, self.max_momentums, self.max_momentums),
-            ]
-        return [
-            (first_end, self.base_lrs, self.max_lrs, self.max_momentums, self.base_momentums),
-            (last_end, self.max_lrs, self.min_lrs, self.base_momentums, self.max_momentums),
-        ]
-
-    def get_lr(self):
-        step_num = self.last_epoch
-        if step_num > self.total_steps:
-            raise ValueError(
-                f"Tried to step {step_num} times. The specified number of total steps is {self.total_steps}"
-            )
-        start_step = 0.0
-        phases = self._phases()
-        for index, phase in enumerate(phases):
-            # Torch permits the final call at total_steps and extrapolates
-            # the last phase; the next call exceeds the schedule's budget.
-            if step_num <= phase[0] or index == len(phases) - 1:
-                selected = phase
-                break
-            start_step = phase[0]
-        end_step, start_lrs, end_lrs, start_moms, end_moms = selected
-        denom = end_step - start_step
-        pct = (step_num - start_step) / denom
-        lrs = [self._anneal(s, e, pct) for s, e in zip(start_lrs, end_lrs)]
-        if self.cycle_momentum:
-            moms = [self._anneal(s, e, pct) for s, e in zip(start_moms, end_moms)]
-            for pg, mom in zip(getattr(self.optimizer, "param_groups", []) or [], moms):
-                if "betas" in pg:
-                    b0, b1 = pg.get("betas", (mom, 0.999))
-                    pg["betas"] = (mom, b1)
-                elif hasattr(self.optimizer, "betas"):
-                    b0, b1 = getattr(self.optimizer, "betas", (mom, 0.999))
-                    pg["betas"] = (mom, b1)
-                else:
-                    pg["momentum"] = mom
-        return lrs
-
-class SequentialLR(LRScheduler):
-    def __init__(self, optimizer, schedulers, milestones, last_epoch=-1, verbose=False):
-        self.optimizer = optimizer
-        self._scheds = list(schedulers)
-        self._milestones = list(milestones)
-        self.last_epoch = last_epoch + 1
-        # Restore optimizer LRs to initial_lr, undo each child scheduler's
-        # initial step (preserving any resumed last_epoch progress), and
-        # re-activate the first child scheduler, matching PyTorch's SequentialLR.
-        initial_lrs = []
-        for group in getattr(optimizer, "param_groups", []) or []:
-            if "initial_lr" in group:
-                init_lr = group["initial_lr"]
-                group["lr"] = init_lr.clone() if isinstance(init_lr, jt.Var) else init_lr
-            initial_lrs.append(group.get("lr", getattr(optimizer, "lr", 0.0)))
-        if initial_lrs:
-            _set_lrs(optimizer, initial_lrs)
-
-        def _undo_initial_step(sched):
-            subs = getattr(sched, "_scheds", None)
-            if subs is not None:
-                for sub in subs:
-                    _undo_initial_step(sub)
-            else:
-                if hasattr(sched, "last_epoch"):
-                    sched.last_epoch -= 1
-                if hasattr(sched, "_step_count"):
-                    sched._step_count = max(0, int(sched._step_count) - 1)
-
-        for scheduler in self._scheds:
-            _undo_initial_step(scheduler)
-        if hasattr(self._scheds[0], "_initial_step"):
-            self._scheds[0]._initial_step()
-        else:
-            self._scheds[0].step(0)
-        self._last_lr = list(self._scheds[0].get_last_lr())
-    def step(self, epoch=None):
-        self.last_epoch += 1
-        idx = sum(1 for m in self._milestones if m <= self.last_epoch)
-        sch = self._scheds[idx]
-        if idx > 0 and self._milestones[idx - 1] == self.last_epoch:
-            sch.step(0)
-        else:
-            sch.step()
-        self._last_lr = sch.get_last_lr()
-    def get_last_lr(self):
-        return list(getattr(self, "_last_lr", _base_lrs(self.optimizer)))
+    @staticmethod
+    def _phases(total_steps, pct_start, three_phase):
+        # Phase endpoints name optimizer fields so checkpointed group values
+        # remain authoritative even when the constructor arguments change.
+        first_end = pct_start * total_steps - 1
+        phases = [dict(end_step=first_end, start_lr="initial_lr", end_lr="max_lr",
+                       start_momentum="max_momentum", end_momentum="base_momentum")]
+        if three_phase:
+            phases.append(dict(end_step=2 * first_end, start_lr="max_lr", end_lr="initial_lr",
+                               start_momentum="base_momentum", end_momentum="max_momentum"))
+        phases.append(dict(end_step=total_steps - 1, start_lr=phases[-1]["end_lr"],
+                           end_lr="min_lr", start_momentum=phases[-1]["end_momentum"],
+                           end_momentum="max_momentum"))
+        return phases
 
     def state_dict(self):
         state = super().state_dict()
-        state.pop("_scheds")
-        state["_schedulers"] = [scheduler.state_dict() for scheduler in self._scheds]
+        state.pop("verbose", None)
+        state["_is_initial"] = self._is_initial
+        return state
+
+    def load_state_dict(self, sd):
+        state = dict(sd)
+        if "_schedule_phases" not in state and "pct_start" in state:
+            # Earlier Jittor checkpoints stored constructor options and
+            # parallel arrays instead of phases and optimizer group fields.
+            state["_schedule_phases"] = self._phases(
+                state["total_steps"], state.pop("pct_start"), state.pop("three_phase"))
+            state["_anneal_func_type"] = state.pop("anneal_strategy")
+            for key in ("max_lr", "min_lr", "base_momentum", "max_momentum"):
+                values = state.pop(key + "s")
+                if state["cycle_momentum"] or key.endswith("_lr"):
+                    for group, value in zip(self.optimizer.param_groups, values):
+                        group[key] = value
+            state.pop("div_factor", None)
+            state.pop("final_div_factor", None)
+        super().load_state_dict(state)
+        if not self.cycle_momentum:
+            self.__dict__.pop("use_beta1", None)
+        elif "use_beta1" not in state:
+            self.use_beta1 = "betas" in self.optimizer.defaults
+
+    def _anneal(self, start, end, pct):
+        if self._anneal_func_type == "linear":
+            return start + (end - start) * pct
+        return end + (start - end) / 2.0 * (1.0 + _math.cos(_math.pi * pct))
+
+    def get_lr(self):
+        _warn_get_lr_called_within_step(self)
+        step = self.last_epoch
+        if step > self.total_steps:
+            raise ValueError(
+                f"Tried to step {step} times. The specified number of total steps is {self.total_steps}"
+            )
+        start = 0.0
+        for index, phase in enumerate(self._schedule_phases):
+            # Torch permits a call at total_steps, extrapolating the last phase.
+            if step <= phase["end_step"] or index == len(self._schedule_phases) - 1:
+                break
+            start = phase["end_step"]
+        pct = (step - start) / (phase["end_step"] - start)
+        lrs = []
+        for group in self.optimizer.param_groups:
+            lrs.append(self._anneal(group[phase["start_lr"]], group[phase["end_lr"]], pct))
+            if self.cycle_momentum:
+                momentum = self._anneal(group[phase["start_momentum"]],
+                                        group[phase["end_momentum"]], pct)
+                if self.use_beta1:
+                    group["betas"] = (momentum, group["betas"][1])
+                else:
+                    group["momentum"] = momentum
+        return lrs
+
+
+class _CompositeScheduler(LRScheduler):
+    def __init__(self, schedulers, optimizer):
+        self._schedulers = list(schedulers)
+        name = type(self).__name__
+        if not self._schedulers:
+            raise ValueError(f"{name} expects at least one scheduler")
+        for index, scheduler in enumerate(self._schedulers):
+            if not hasattr(scheduler, "optimizer"):
+                raise TypeError(f"{name} at index {index} should have `optimizer` as its attribute.")
+            if isinstance(scheduler, ReduceLROnPlateau):
+                raise ValueError(f"{name} does not support `ReduceLROnPlateau` scheduler as it "
+                                 "requires additional kwargs to be specified when calling "
+                                 f"`step`, but got one at index {index}.")
+            if optimizer is None:
+                optimizer = scheduler.optimizer
+            if scheduler.optimizer is not optimizer:
+                raise ValueError(f"{name} expects all schedulers to belong to the same optimizer, "
+                                 f"but got scheduler {type(scheduler).__name__} at index {index} "
+                                 f"has {scheduler.optimizer}, which is different from {type(optimizer).__name__}.")
+        self.optimizer = optimizer
+
+    def state_dict(self):
+        state = super().state_dict()
+        state["_schedulers"] = [scheduler.state_dict() for scheduler in self._schedulers]
         return state
 
     def load_state_dict(self, sd):
@@ -484,31 +517,57 @@ class SequentialLR(LRScheduler):
         legacy = state.pop("_scheds", None)
         children = state.pop("_schedulers", legacy)
         if children is not None:
-            if len(children) != len(self._scheds):
-                raise ValueError("SequentialLR checkpoint has a different number of schedulers")
-            # Legacy Jittor checkpoints stored the child objects themselves.
-            # Restore their metadata into the current optimizer's schedulers.
-            for scheduler, child in zip(self._scheds, children):
+            if len(children) != len(self._schedulers):
+                raise ValueError(f"{type(self).__name__} checkpoint has a different number of schedulers")
+            # Legacy Jittor checkpoints stored child objects. Keep the current
+            # optimizer and restore only the metadata into its schedulers.
+            for scheduler, child in zip(self._schedulers, children):
                 scheduler.load_state_dict(child if isinstance(child, dict) else child.state_dict())
         super().load_state_dict(state)
 
-class ChainedScheduler:
-    def __init__(self, schedulers, optimizer=None):
-        self._scheds = list(schedulers)
-        self.optimizer = optimizer or self._scheds[0].optimizer
+
+class SequentialLR(_CompositeScheduler):
+    def __init__(self, optimizer, schedulers, milestones, last_epoch=-1, verbose=False):
+        super().__init__(schedulers, optimizer)
+        self._milestones = list(milestones)
+        if len(self._milestones) != len(self._schedulers) - 1:
+            raise ValueError("SequentialLR expects one more scheduler than the number of milestones")
+        self.last_epoch = last_epoch + 1
+        initial = [group["initial_lr"] for group in optimizer.param_groups]
+        _set_lrs(optimizer, [lr.clone() if isinstance(lr, jt.Var) else lr for lr in initial])
+        self.recursive_undo()
+        self._schedulers[0]._initial_step()
+        self._last_lr = self._schedulers[0].get_last_lr()
+
+    def recursive_undo(self, sched=None):
+        scheduler = self if sched is None else sched
+        if hasattr(scheduler, "_schedulers"):
+            for child in scheduler._schedulers:
+                self.recursive_undo(child)
+        elif hasattr(scheduler, "last_epoch"):
+            scheduler.last_epoch -= 1
+
     def step(self):
-        for s in self._scheds: s.step()
-    def get_last_lr(self):
-        return self._scheds[-1].get_last_lr()
-    def state_dict(self):
-        return {"_schedulers": [s.state_dict() for s in self._scheds]}
-    def load_state_dict(self, sd):
-        children = sd.get("_schedulers")
-        if children is not None:
-            if len(children) != len(self._scheds):
-                raise ValueError("ChainedScheduler checkpoint has a different number of schedulers")
-            for scheduler, child in zip(self._scheds, children):
-                scheduler.load_state_dict(child if isinstance(child, dict) else child.state_dict())
+        self.last_epoch += 1
+        idx = bisect_right(self._milestones, self.last_epoch)
+        scheduler = self._schedulers[idx]
+        if idx > 0 and self._milestones[idx - 1] == self.last_epoch:
+            scheduler._update_lr(0)
+        else:
+            scheduler.step()
+        self._last_lr = scheduler.get_last_lr()
+
+
+class ChainedScheduler(_CompositeScheduler):
+    def __init__(self, schedulers, optimizer=None):
+        super().__init__(schedulers, optimizer)
+        self._last_lr = _base_lrs(self.optimizer)
+
+    def step(self):
+        for scheduler in self._schedulers:
+            scheduler.step()
+        self._last_lr = _base_lrs(self.optimizer)
+
 
 class ReduceLROnPlateau:
     def __init__(self, optimizer, mode="min", factor=0.1, patience=10, threshold=1e-4,
@@ -621,6 +680,7 @@ class SWALR(LRScheduler):
         self.base_lrs = base
         super().__init__(optimizer, last_epoch, verbose)
     def get_lr(self):
+        _warn_get_lr_called_within_step(self)
         if self.anneal_epochs <= 0:
             return list(self.swa_lrs)
         t = min(max(self.last_epoch, 0), self.anneal_epochs) / self.anneal_epochs
