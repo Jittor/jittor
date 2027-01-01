@@ -132,7 +132,7 @@ def test_sdpa_kernel_validation_yield_and_priority():
             assert _sdp_flags() == (False, False, True, True)
             assert list(torch._C._get_sdp_priority_order()) == [3, 0, 1, 2, 4]
         assert _sdp_flags() == (True, False, True, False)
-        assert list(torch._C._get_sdp_priority_order()) == [0, 1, 2, 3, 4]
+        assert list(torch._C._get_sdp_priority_order()) == [0, 1, 3, 2, 4]
     assert _sdp_flags() == (True, True, True, True)
     assert list(torch._C._get_sdp_priority_order()) == [1, 2, 0, 3, 4]
 

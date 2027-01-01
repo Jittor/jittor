@@ -41,35 +41,31 @@ def sdpa_kernel(backends: list[SDPBackend] | SDPBackend, set_priority: bool = Fa
     backends = list(dict.fromkeys(backends))
 
     from ...context import get_install_context
-    from ..cuda.api import _api_c_get_sdp_priority_order, _api_c_set_sdp_priority_order
 
-    target = get_install_context(jt).target_namespace
-    cuda = target.backends.cuda
-    c_mod = getattr(target, "_C", None)
-    get_prio = getattr(c_mod, "_get_sdp_priority_order", _api_c_get_sdp_priority_order)
-    set_prio = getattr(c_mod, "_set_sdp_priority_order", _api_c_set_sdp_priority_order)
-
-    previous_flags = [
-        (name, bool(getattr(cuda, f"{name}_sdp_enabled")()))
-        for name, _ in _SDPA_BACKEND_NAMES
+    c = get_install_context(jt).target_namespace._C
+    previous = [
+        getattr(SDPBackend, attr) for name, attr in _SDPA_BACKEND_NAMES
+        if getattr(c, f"_get_{name}_sdp_enabled")()
     ]
-    previous_priority = list(get_prio()) if set_priority else None
-    try:
-        for name, enum_attr in _SDPA_BACKEND_NAMES:
-            enabled = getattr(SDPBackend, enum_attr) in backends
-            getattr(cuda, f"enable_{name}_sdp")(enabled)
+    if set_priority:
+        order = c._get_sdp_priority_order()
+        previous.sort(key=lambda backend: order.index(int(backend)))
+
+    def apply(selected):
+        for name, attr in _SDPA_BACKEND_NAMES:
+            getattr(c, f"_set_sdp_use_{name}")(getattr(SDPBackend, attr) in selected)
         if set_priority:
-            user_priority = [int(backend) for backend in backends]
-            for backend in previous_priority:
-                if backend not in user_priority:
-                    user_priority.append(int(backend))
-            set_prio(user_priority)
+            # Promote enabled backends, keeping the current relative order
+            # of the disabled tail even when unwinding a nested context.
+            priority = [int(backend) for backend in selected]
+            tail = [b for b in c._get_sdp_priority_order() if b not in priority]
+            c._set_sdp_priority_order(priority + tail)
+
+    try:
+        apply(backends)
         yield {}
     finally:
-        for name, enabled in previous_flags:
-            getattr(cuda, f"enable_{name}_sdp")(enabled)
-        if set_priority and previous_priority is not None:
-            set_prio(previous_priority)
+        apply(previous)
 
 
 sdpa_kernel.__module__ = "torch.nn.attention"

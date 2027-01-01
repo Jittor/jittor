@@ -662,6 +662,7 @@ class CudaRuntimeState:
         self.nvtx_state = threading.local()
         self.nvtx_handles = itertools.count(1)
         self.native_nvtx = [None]
+        self.math_sdp_allow_fp16_bf16_reduction = False
         self.matmul_precision = "highest"
         self.cudnn_precision = "high"
         self.matmul_refinement = "high"
@@ -1960,22 +1961,6 @@ class _CudnnBackendModule(_types.ModuleType):
         return super().__setattr__(name, value)
 
 
-class _SDPKernel:
-    def __init__(self, enable_flash=True, enable_math=True,
-                 enable_mem_efficient=True, enable_cudnn=True):
-        self.requested = dict(flash=bool(enable_flash), math=bool(enable_math),
-                              mem_efficient=bool(enable_mem_efficient), cudnn=bool(enable_cudnn))
-
-    def __enter__(self):
-        self.previous = _SDP_BACKEND_FLAGS.copy()
-        _SDP_BACKEND_FLAGS.update(self.requested)
-        return self
-
-    def __exit__(self, *args):
-        _SDP_BACKEND_FLAGS.update(self.previous)
-        return False
-
-
 class _MatmulBackend:
     def __init__(self):
         self.allow_fp16_reduced_precision_reduction = True
@@ -2704,7 +2689,29 @@ def _api_cudnn_version():
 
 def _api_cuda_backend_sdp_kernel(enable_flash=True, enable_math=True,
                                   enable_mem_efficient=True, enable_cudnn=True):
-    return _SDPKernel(enable_flash, enable_math, enable_mem_efficient, enable_cudnn)
+    warnings.warn(
+        "`torch.backends.cuda.sdp_kernel()` is deprecated. In the future, this context "
+        "manager will be removed. Please see `torch.nn.attention.sdpa_kernel()` for the "
+        "new context manager, with updated signature.",
+        FutureWarning, stacklevel=2,
+    )
+    options = (
+        (enable_flash, SDPBackend.FLASH_ATTENTION),
+        (enable_mem_efficient, SDPBackend.EFFICIENT_ATTENTION),
+        (enable_math, SDPBackend.MATH),
+        (enable_cudnn, SDPBackend.CUDNN_ATTENTION),
+    )
+    return _cuda_target().nn.attention.sdpa_kernel([b for enabled, b in options if enabled])
+
+
+def allow_fp16_bf16_reduction_math_sdp(enabled):
+    if not isinstance(enabled, bool):
+        raise RuntimeError(f"set_sdp_use_math expects a bool, but got {type(enabled).__name__}")
+    _cuda_runtime().math_sdp_allow_fp16_bf16_reduction = enabled
+
+
+def fp16_bf16_reduction_math_sdp_allowed():
+    return _cuda_runtime().math_sdp_allow_fp16_bf16_reduction
 
 
 #: The attention frontend honors explicit policies before its automatic route
@@ -2876,23 +2883,38 @@ _Pybind11ClassMeta.__qualname__ = "pybind11_type"
 class SDPAParams(metaclass=_Pybind11ClassMeta):
     """Parameter bundle matching ``torch.backends.cuda.SDPAParams``."""
 
-    def __init__(
-        self,
-        query,
-        key,
-        value,
-        attn_mask,
-        dropout,
-        is_causal,
-        enable_gqa=False,
-    ):
-        self.query = query
-        self.key = key
-        self.value = value
-        self.attn_mask = attn_mask
-        self.dropout = float(dropout)
-        self.is_causal = bool(is_causal)
-        self.enable_gqa = bool(enable_gqa)
+    __module__ = "torch.backends.cuda"
+    __slots__ = ("query", "key", "value", "attn_mask", "dropout", "is_causal", "enable_gqa")
+
+    def __init__(self, *args, **kwargs):
+        error = (
+            "__init__(): incompatible constructor arguments. The following argument types are supported:\n"
+            "    1. torch._C._SDPAParams(arg0: torch.Tensor, arg1: torch.Tensor, arg2: torch.Tensor, "
+            "arg3: torch.Tensor | None, arg4: typing.SupportsFloat, arg5: bool, arg6: bool)"
+        )
+        if kwargs or len(args) != 7:
+            raise TypeError(error)
+        query, key, value, mask, dropout, causal, gqa = args
+        tensor = _cuda_target().Tensor
+        if (not all(isinstance(t, tensor) for t in (query, key, value))
+                or (mask is not None and not isinstance(mask, tensor))
+                or not hasattr(type(dropout), "__float__")
+                or any(x is not None and not hasattr(type(x), "__bool__") for x in (causal, gqa))):
+            raise TypeError(error)
+        try:
+            values = (query, key, value, mask, float(dropout), bool(causal), bool(gqa))
+        except (TypeError, ValueError, RuntimeError) as exc:
+            raise TypeError(error) from exc
+        for name, val in zip(self.__slots__, values):
+            object.__setattr__(self, name, val)
+
+    def __setattr__(self, name, value):
+        if name in self.__slots__:
+            raise AttributeError("property of '_SDPAParams' object has no setter")
+        raise AttributeError(f"'SDPAParams' object has no attribute '{name}'")
+
+    def __delattr__(self, name):
+        raise AttributeError(f"'SDPAParams' object attribute '{name}' is read-only")
 
 
 def is_flash_attention_available():
@@ -2989,6 +3011,28 @@ def can_use_flash_attention(params, debug=False):
             warnings.warn("Flash attention requires head_dim <= 256 and matching value head_dim.", UserWarning, stacklevel=2)
         return False
     return True
+
+
+def can_use_cudnn_attention(params, debug=False):
+    if not isinstance(params, SDPAParams):
+        raise TypeError("_can_use_cudnn_attention(): incompatible function arguments. "
+                        "The following argument types are supported:")
+    if not _SDP_BACKEND_FLAGS["cudnn"] or not _sdp_check_common(params, debug):
+        return False
+    q, k, v = params.query, params.key, params.value
+    mask = params.attn_mask
+    if params.dropout or k.shape != v.shape or _sdp_dtype_str(q) not in ("float16", "bfloat16"):
+        return False
+    if mask is not None and (mask.device != q.device or mask.requires_grad):
+        return False
+    if not _api_cudnn_is_available():
+        return False
+    from jittor._runtime.dispatch import select_kernel
+    return select_kernel(
+        "nn.cudnn_attention", q, k, v, attn_mask=mask, dropout_p=params.dropout,
+        is_causal=params.is_causal, enable_gqa=params.enable_gqa,
+        allow_reduced_precision=_sdp_dtype_str(q) == "bfloat16",
+    ) is not None
 
 
 def can_use_efficient_attention(params, debug=False):
