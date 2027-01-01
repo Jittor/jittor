@@ -439,6 +439,79 @@ bool is_stream_capturing(int device, void* stream_handle) {
     return capturing_stream_by_device[device].load(std::memory_order_acquire) == stream_handle;
 }
 
+// All aclmdlRI launches for a device use its compute stream. Serialize their
+// submission with observing/resetting the sticky flags at a sync boundary.
+// Each allocation holds a 64-byte status followed by its dense index buffer.
+constexpr size_t status_bytes = 64;
+struct FreeEmbeddingBlock {
+    void operator()(void* p) const noexcept { report_acl(aclrtFree(p), "free embedding scratch"); }
+};
+using EmbeddingBlock = std::unique_ptr<void, FreeEmbeddingBlock>;
+struct IndexErrorRecord {
+    int64_t invalid, index, rows;
+};
+struct GraphChecks {
+    std::vector<EmbeddingBlock> blocks;
+    bool pending = false;
+    bool resetting = false;
+
+    void inspect(aclrtStream stream, IndexErrorRecord& first) {
+        resetting = false;
+        if (!pending) return;
+        for (const auto& block : blocks) {
+            IndexErrorRecord result{};
+            check_acl(aclrtMemcpy(&result, sizeof(result), block.get(), sizeof(result),
+                                  ACL_MEMCPY_DEVICE_TO_HOST), "read embedding status");
+            if (!result.invalid) continue;
+            if (!first.invalid) first = result;
+            // A retiring graph will never be launched again.
+            if (stream) {
+                check_acl(aclrtMemsetAsync(block.get(), status_bytes, 0, status_bytes, stream),
+                          "clear embedding status");
+                resetting = true;
+            }
+        }
+        pending = false;
+    }
+};
+struct DeviceChecks {
+    std::mutex mutex;
+    GraphChecks recording;
+    std::unordered_map<void*, GraphChecks> graphs;
+    std::vector<EmbeddingBlock> retired;
+    IndexErrorRecord deferred{};
+};
+DeviceChecks embedding_checks[kMaxCaptureDevices];
+
+void sync_checked(int device, aclrtStream stream) {
+    auto wait = [&] {
+        if (stream) check_acl(aclrtSynchronizeStream(stream), "aclrtSynchronizeStream");
+        else check_acl(aclrtSynchronizeDevice(), "aclrtSynchronizeDevice");
+    };
+    if (unsigned(device) >= kMaxCaptureDevices) return wait();
+    auto compute = static_cast<aclrtStream>(fast_compute_stream[device].load(std::memory_order_acquire));
+    if (stream && stream != compute) return wait();
+    auto& checks = embedding_checks[device];
+    IndexErrorRecord error{};
+    {
+        std::unique_lock<std::mutex> lock(checks.mutex);
+        if (checks.graphs.empty() && !checks.deferred.invalid
+                && (stream != nullptr || checks.retired.empty())) {
+            lock.unlock();
+            return wait();
+        }
+        wait();
+        if (stream == nullptr && !checks.retired.empty())
+            checks.retired.clear();
+        for (auto& entry : checks.graphs)
+            entry.second.inspect(compute, checks.deferred);
+        error = checks.deferred;
+        checks.deferred = {};
+    }
+    USER_CHECK(!error.invalid) << "embedding index out of range:" << error.index
+                               << "for" << error.rows << "rows";
+}
+
 // The last graph gone: what was kept for the recordings can go too.
 void graph_gone() {
     if (live_graphs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
@@ -488,6 +561,13 @@ void* graph_capture_end(int device) {
             LOGvv << "ACL graph capture did not close:" << acl_error_to_string(status);
             if (model) report_acl(aclmdlRIDestroy(model), "aclmdlRIDestroy");
             model = nullptr;
+        }
+        if (unsigned(device) < kMaxCaptureDevices) {
+            auto& checks = embedding_checks[device];
+            std::lock_guard<std::mutex> lock(checks.mutex);
+            if (model && !checks.recording.blocks.empty())
+                checks.graphs.emplace(reinterpret_cast<void*>(model), std::move(checks.recording));
+            checks.recording = {};
         }
     });
     std::vector<StagedH2D> staged_host;
@@ -544,20 +624,46 @@ void graph_launch(void* graph, int device) {
                 }
                 if (std::memcmp(item.pinned, sv->mem_ptr, item.size) != 0) {
                     if (!synced) {
-                        check_acl(aclrtSynchronizeStream(stream), "aclrtSynchronizeStream");
+                        sync_checked(device, stream);
                         synced = true;
                     }
                     std::memcpy(item.pinned, sv->mem_ptr, item.size);
                 }
             }
         }
-        check_acl(aclmdlRIExecuteAsync(reinterpret_cast<aclmdlRI>(graph), stream),
-                  "aclmdlRIExecuteAsync");
+        auto launch = [&] {
+            check_acl(aclmdlRIExecuteAsync(reinterpret_cast<aclmdlRI>(graph), stream),
+                      "aclmdlRIExecuteAsync");
+        };
+        if (unsigned(device) >= kMaxCaptureDevices) return launch();
+        auto& checks = embedding_checks[device];
+        std::lock_guard<std::mutex> lock(checks.mutex);
+        launch();
+        auto it = checks.graphs.find(graph);
+        if (it != checks.graphs.end()) it->second.pending = true;
     });
 }
 
 void graph_release(void* graph, int device) {
     on_device(device, [&] {
+        GraphChecks retiring;
+        if (unsigned(device) < kMaxCaptureDevices) {
+            auto& checks = embedding_checks[device];
+            std::lock_guard<std::mutex> lock(checks.mutex);
+            auto it = checks.graphs.find(graph);
+            if (it != checks.graphs.end()) {
+                auto& entry = it->second;
+                if (entry.pending || entry.resetting) {
+                    auto stream = static_cast<aclrtStream>(compute_stream(device));
+                    check_acl(aclrtSynchronizeStream(stream), "drain embedding graph");
+                    // Release may run from a destructor. Preserve any unobserved
+                    // error for the next explicit synchronization on this device.
+                    entry.inspect(nullptr, checks.deferred);
+                }
+                retiring = std::move(entry);
+                checks.graphs.erase(it);
+            }
+        }
         report_acl(aclmdlRIDestroy(reinterpret_cast<aclmdlRI>(graph)), "aclmdlRIDestroy");
     });
     std::vector<StagedH2D> staged_host;
@@ -576,7 +682,7 @@ void graph_release(void* graph, int device) {
 void synchronize_stream(BackendStream stream) {
     validate_stream(stream);
     on_device(stream.device.index, [&] {
-        check_acl(aclrtSynchronizeStream(static_cast<aclrtStream>(stream.handle)), "aclrtSynchronizeStream");
+        sync_checked(stream.device.index, static_cast<aclrtStream>(stream.handle));
     });
     check_callback_failure();
 }
@@ -700,7 +806,7 @@ float elapsed_event(BackendEvent start, BackendEvent end) {
     }
     float milliseconds = 0;
     on_device(start.device.index, [&] {
-        check_acl(aclrtSynchronizeStream(stream), "synchronize ACL timing stream");
+        sync_checked(start.device.index, stream);
         check_acl(aclrtEventElapsedTime(&milliseconds, static_cast<aclrtEvent>(start.handle),
                                       static_cast<aclrtEvent>(end.handle)), "aclrtEventElapsedTime");
     });
@@ -724,11 +830,11 @@ void synchronize(uint64 devices) {
     if (!devices) {
         int device = acl_runtime_current_device();
         USER_CHECK(device >= 0) << "No ACL device is available";
-        on_device(device, [] { check_acl(aclrtSynchronizeDevice(), "aclrtSynchronizeDevice"); });
+        on_device(device, [device] { sync_checked(device, nullptr); });
     } else {
         for (int device = 0; device < 64; ++device)
             if (devices & (1ull << device))
-                on_device(device, [] { check_acl(aclrtSynchronizeDevice(), "aclrtSynchronizeDevice"); });
+                on_device(device, [device] { sync_checked(device, nullptr); });
     }
     check_callback_failure();
 }
@@ -1200,6 +1306,53 @@ aclrtStream acl_current_stream() {
 
 bool acl_backend_is_alive() noexcept {
     return backend_ready.load(std::memory_order_acquire);
+}
+
+AclEmbeddingScratch acl_capture_embedding_scratch(size_t bytes) {
+    int device = acl_runtime_current_device();
+    USER_CHECK(is_stream_capturing(device, aclstream)) << "Expected ACL capture on embedding stream";
+    USER_CHECK(bytes && bytes <= SIZE_MAX - status_bytes) << "Invalid embedding scratch size";
+    void* ptr = nullptr;
+    check_acl(aclrtMalloc(&ptr, status_bytes + bytes, ACL_MEM_MALLOC_HUGE_FIRST),
+              "allocate embedding scratch");
+    EmbeddingBlock block(ptr);
+    // The compute stream is being captured here. Initialize the fresh status
+    // on a private helper stream so this memset is neither recorded nor a
+    // synchronous operation on the captured stream. It is paid once per
+    // capture and never repeated by graph replay.
+    aclrtStream helper = nullptr;
+    bool memset_submitted = false;
+    bool helper_synced = false;
+    try {
+        check_acl(aclrtCreateStream(&helper), "create embedding status stream");
+        check_acl(aclrtMemsetAsync(ptr, status_bytes, 0, status_bytes, helper),
+                  "initialize embedding status");
+        memset_submitted = true;
+        check_acl(aclrtSynchronizeStream(helper), "initialize embedding status stream");
+        helper_synced = true;
+        check_acl(aclrtDestroyStream(helper), "destroy embedding status stream");
+        helper = nullptr;
+    } catch (...) {
+        if (helper) {
+            if (memset_submitted && !helper_synced) {
+                if (aclrtSynchronizeStream(helper) == ACL_SUCCESS)
+                    helper_synced = true;
+            }
+            report_acl(aclrtDestroyStream(helper), "destroy embedding status stream");
+        }
+        // Defer freeing device storage until a later full device sync confirms
+        // the async memset on the failed helper stream is no longer in flight.
+        if (memset_submitted && !helper_synced && unsigned(device) < kMaxCaptureDevices) {
+            auto& checks = embedding_checks[device];
+            std::lock_guard<std::mutex> lock(checks.mutex);
+            checks.retired.emplace_back(std::move(block));
+        }
+        throw;
+    }
+    auto& checks = embedding_checks[device];
+    std::lock_guard<std::mutex> lock(checks.mutex);
+    checks.recording.blocks.emplace_back(std::move(block));
+    return {static_cast<char*>(ptr) + status_bytes, ptr};
 }
 
 int acl_live_graphs() { return live_graphs.load(std::memory_order_acquire); }

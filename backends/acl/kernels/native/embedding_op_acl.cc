@@ -1,4 +1,4 @@
-#include <stdexcept>
+#include "acl_fused_ascendc.h"
 #include <acl/acl.h>
 #include <acl/acl_op_compiler.h>
 #include <Python.h>
@@ -54,18 +54,121 @@ namespace jittor
         }
     }
 
-    void validate_indices(Var* ids, int64 rows) {
+    // One AIV owns the status and scans bounded UB tiles. In particular there
+    // are no racing stores of a 64-bit diagnostic from different blocks.
+    constexpr const char* bounds_source = R"ASCENDC(
+#include "kernel_operator.h"
+using namespace AscendC;
+
+template<HardEvent event>
+__aicore__ inline void fence(TPipe& pipe) {
+    auto id = static_cast<event_t>(pipe.FetchEventID(event));
+    SetFlag<event>(id);
+    WaitFlag<event>(id);
+}
+
+template<class T>
+__aicore__ inline void clamp_ids(GM_ADDR src, GM_ADDR dst, GM_ADDR status,
+                                 uint64_t count, int64_t rows) {
+    constexpr uint32_t tile = 512;
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> buf;
+    pipe.InitBuffer(buf, tile * sizeof(T));
+    auto ids = buf.Get<T>();
+    GlobalTensor<T> input, output;
+    input.SetGlobalBuffer((__gm__ T*)src);
+    output.SetGlobalBuffer((__gm__ T*)dst);
+    bool invalid = false;
+    int64_t bad = 0;
+    for (uint64_t offset = 0; offset < count; offset += tile) {
+        uint32_t n = count - offset < tile ? count - offset : tile;
+        DataCopyExtParams copy{1, n * (uint32_t)sizeof(T), 0, 0, 0};
+        DataCopyPad(ids, input[offset], copy, DataCopyPadExtParams<T>{});
+        fence<HardEvent::MTE2_S>(pipe);
+        for (uint32_t i = 0; i < n; ++i) {
+            int64_t value = ids.GetValue(i);
+            if (value < 0 || value >= rows) {
+                invalid = true;
+                bad = value;
+                ids.SetValue(i, 0);
+            }
+        }
+        fence<HardEvent::S_MTE3>(pipe);
+        DataCopyPad(output[offset], ids, copy);
+        // Finish reading this tile before reusing UB for input or status.
+        PipeBarrier<PIPE_ALL>();
+    }
+    // A valid launch must not erase a prior error in an unsynchronized batch.
+    if (invalid) {
+        GlobalTensor<int64_t> flag;
+        flag.SetGlobalBuffer((__gm__ int64_t*)status);
+        auto record = buf.Get<int64_t>();
+        record.SetValue(0, 1);
+        record.SetValue(1, bad);
+        record.SetValue(2, rows);
+        fence<HardEvent::S_MTE3>(pipe);
+        DataCopyPad(flag, record, DataCopyExtParams{1, 24, 0, 0, 0});
+        PipeBarrier<PIPE_ALL>();
+    }
+}
+
+extern "C" __global__ __aicore__ void jt_embedding_kernel(
+    GM_ADDR src, GM_ADDR dst, GM_ADDR status, uint64_t n, int64_t rows, uint32_t width) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    if (width == 4) clamp_ids<int32_t>(src, dst, status, n, rows);
+    else clamp_ids<int64_t>(src, dst, status, n, rows);
+}
+
+extern "C" void jt_embedding_bounds(void* src, void* dst, void* status, uint64_t n,
+                                    int64_t rows, uint32_t width, void* stream) {
+    jt_embedding_kernel<<<1, nullptr, stream>>>(
+        (uint8_t*)src, (uint8_t*)dst, (uint8_t*)status, n, rows, width);
+}
+)ASCENDC";
+
+    void capture_indices(BaseOpRunner& runner, uint64_t& bytes, aclOpExecutor*& exec,
+                         Var* ids, int64 rows,
+                         const std::vector<int64_t>& shape, aclTensor*& desc) {
+        using Launch = void (*)(void*, void*, void*, uint64_t, int64_t, uint32_t, void*);
+        static auto launch = reinterpret_cast<Launch>(acl_compile_ascendc_kernel(
+            "acl_embedding_bounds", bounds_source, "jt_embedding_bounds"));
+        USER_CHECK(launch) << "Cannot compile ACL embedding bounds check";
+        auto scratch = acl_capture_embedding_scratch(ids->size);
+        aclTensor* dense = nullptr;
+        auto ret = CreateAclTensor(shape, scratch.ids, ids->size, get_dtype(ids->dtype()), &dense);
+        USER_CHECK(ret == ACL_SUCCESS && dense) << "Cannot create safe embedding descriptor" << ret;
+        std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)> guard(dense, aclDestroyTensor);
+        void* input = ids->mem_ptr;
+        if (!ids->is_contiguous()) {
+            // Pack into the scratch descriptor, then clamp each tile in place.
+            ret = aclnnInplaceCopyGetWorkspaceSize(dense, desc, &bytes, &exec);
+            USER_CHECK(ret == ACL_SUCCESS && exec)
+                << "ACL embedding index pack workspace query failed" << ret;
+            auto checked_copy = [](void* ws, uint64_t ws_size, aclOpExecutor* e, aclrtStream s) -> aclnnStatus {
+                const auto st = aclnnInplaceCopy(ws, ws_size, e, s);
+                USER_CHECK(st == ACL_SUCCESS)
+                    << "ACL embedding index pack launch failed" << st;
+                return st;
+            };
+            runner.launch(ret, checked_copy, false);
+            input = scratch.ids;
+        }
+        launch(input, scratch.ids, scratch.status, ids->num, rows, ids->dsize(), aclstream);
+        const auto error = aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+        USER_CHECK(error == ACL_SUCCESS) << "ACL embedding bounds launch failed" << error;
+        aclDestroyTensor(desc);
+        desc = guard.release();
+    }
+
+    void validate_indices(Var* ids, int64 rows, BaseOpRunner& runner,
+                          uint64_t& bytes, aclOpExecutor*& exec,
+                          const std::vector<int64_t>& shape, aclTensor*& desc) {
         if (!ids->num) return;
         USER_CHECK(rows > 0) << "embedding index out of range for empty weight";
         USER_CHECK(ids->dtype() == ns_int32 || ids->dtype() == ns_int64)
             << "embedding requires int32 or int64 indices";
-        // A host check made while recording would not be replayed when
-        // dynamic ids change. Never record an unchecked lookup.
-        if (graph_capture_active() || acl_graph_capture_active()) {
-            const char* reason = "ACL embedding bounds validation requires execution outside graph capture";
-            graph_capture_refuse(reason, false);
-            throw std::runtime_error(reason);
-        }
+        if (graph_capture_active() || acl_graph_capture_active())
+            return capture_indices(runner, bytes, exec, ids, rows, shape, desc);
         const bool dense = ids->is_contiguous();
         auto token = ids->storage_version_token();
         const auto start = reinterpret_cast<uintptr_t>(ids->mem_ptr);
@@ -119,7 +222,8 @@ namespace jittor
 
     void EmbeddingOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
-        validate_indices(in_[1], in_[0]->shape[0]);
+        validate_indices(in_[1], in_[0]->shape[0], *this, workspaceSize, executor,
+                         inputShapes[1], inputTensors[1]);
         ret = aclnnEmbeddingGetWorkspaceSize(inputTensors[0], inputTensors[1], outputTensors[0], &workspaceSize, &executor);
 
         launch(ret, aclnnEmbedding, true);
@@ -137,7 +241,8 @@ namespace jittor
         auto numEmbeddings = attr->numEmbeddings;
         auto paddingIdx = attr->paddingIdx;
         auto scaleGradByFreq = attr->scaleGradByFreq;
-        validate_indices(in_[1], numEmbeddings);
+        validate_indices(in_[1], numEmbeddings, *this, workspaceSize, executor,
+                         inputShapes[1], inputTensors[1]);
         ret = aclnnEmbeddingDenseBackwardGetWorkspaceSize(
             inputTensors[0], inputTensors[1], numEmbeddings, paddingIdx,
             scaleGradByFreq, outputTensors[0], &workspaceSize, &executor);
