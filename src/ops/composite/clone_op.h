@@ -18,6 +18,7 @@ struct CloneOp : Op {
     bool input_layout_unresolved = false;
     bool preserve_storage_version = false;
     bool separate_history = false;
+    bool guard_output_version = false;
     bool has_unresolved_storage_layout() const override {
         return needs_shape_reinfer() && input_layout_unresolved;
     }

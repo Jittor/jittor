@@ -67,6 +67,9 @@ PyObject* make_fast_module_call(PyObject* module_cls, PyObject* fallback);
 // @pyjt(_set_module_call_bypass)
 void set_module_call_bypass(bool bypass);
 
+// @pyjt(_try_inplace_activation)
+PyObject* try_inplace_activation(PyObject* x, bool relu);
+
 // Shared internal helpers for fast functional linear dispatch.
 bool is_parallel_linear_scope_active();
 

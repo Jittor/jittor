@@ -57,6 +57,10 @@ def silu(input, inplace=False):
         handled, result = _dispatch_activation(input, "silu", inplace)
         if handled:
             return result
+    if inplace:
+        fast = jt.core._try_inplace_activation(input, False)
+        if fast is not None:
+            return fast
     return _unary(input, inplace, jt.nn.silu)
 
 
