@@ -235,7 +235,7 @@ void Executor::flush_at_module_boundary() {
     int64 threshold = async_flush_ops;
 #ifdef HAS_ACCELERATOR
     if (auto_flush_ops > 0 && is_non_fusing_async_train())
-        threshold = std::max<int64>(threshold, 4LL * auto_flush_ops);
+        threshold = std::max<int64>(threshold, 2LL * auto_flush_ops);
 #endif
     if (async_flush_ops > 0
             && Op::number_of_created_ops - pipeline.last_run_ops >= threshold
@@ -433,7 +433,7 @@ void Executor::submit_pending(Var* target, bool force) {
 #ifdef HAS_ACCELERATOR
     if (auto_flush_ops > 0) {
         const int64 threshold = is_non_fusing_async_train()
-            ? 4LL * auto_flush_ops : int64(auto_flush_ops);
+            ? 2LL * auto_flush_ops : int64(auto_flush_ops);
         if (Op::number_of_created_ops - pipeline.last_run_ops >= threshold)
             auto_flush();
     }

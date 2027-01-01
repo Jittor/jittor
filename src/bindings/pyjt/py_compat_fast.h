@@ -512,6 +512,7 @@ PyObject* acl_eager_linear_dispatch(PyObject* x_obj, PyObject* w_obj,
                                     PyObject* bias_obj, bool allow_hf32);
 bool acl_eager_autocast_clear();
 bool acl_dispatch_owners_unchanged();
+bool acl_matmul_runner_unchanged();
 // Direct eager precompiled CUDA multi-tensor in-place AdamW step.
 // Returns true if the entire active batch was executed in-place on CUDA.
 // @pyjt(_try_cuda_eager_fused_adamw)
@@ -527,6 +528,9 @@ int64 acl_adamw_graph_desc_count_py();
 // Successful launches: AscendC BatchNorm inference, convolution backward without dx.
 // @pyjt(_acl_conv_bn_launch_counts)
 vector<int64> acl_conv_bn_launch_counts_py();
+// Successful fast BatchNorm backward and 2x bilinear launches.
+// @pyjt(_acl_training_resize_launch_counts)
+vector<int64> acl_training_resize_launch_counts_py();
 // Read-only ACL workspace byte/count telemetry:
 // [eager_bytes, capture_bytes, retired_bytes, retired_count].
 // @pyjt(_acl_workspace_stats)

@@ -91,16 +91,13 @@ _JT_MOD = None
 
 
 def allow_reduced_precision():
-    """The FP32 cube opt-in, readable as a flag or the legacy module attr."""
+    """Prefer the live runtime flag, including zero, over the legacy attribute."""
     global _JT_MOD
     jt = _JT_MOD
     if jt is None:
         import jittor as jt
         _JT_MOD = jt
-    d = jt.__dict__
-    if "acl_allow_hf32" in d and d["acl_allow_hf32"]:
-        return True
-    return bool(getattr(jt.flags, "acl_allow_hf32", 0))
+    return bool(getattr(jt.flags, "acl_allow_hf32", jt.__dict__.get("acl_allow_hf32", False)))
 
 
 _optional_aclnn_cache = {}

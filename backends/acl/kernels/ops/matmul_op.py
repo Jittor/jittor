@@ -28,7 +28,7 @@ from .._soc import allow_reduced_precision
 
 
 def _allow_reduced_precision():
-    """`jt.acl_allow_hf32` / the `acl_allow_hf32` flag, read per call.
+    """Read the live `acl_allow_hf32` flag once per call.
 
     A caller may flip it between two products, so it is never captured: the
     answer rides on the node, which is also what makes a gradient use the
@@ -41,8 +41,8 @@ def mapped_matmul(x1, x2, trans_a=False, trans_b=False, bias=None):
     # MappedMatmulOp accepts strided layouts up to rank 4 directly via
     # aclnnMatmul / aclnnBatchMatMul / aclnnAddmm, materializing only
     # unsupported layouts inside the C++ op constructor.
+    allow_hf32 = _allow_reduced_precision()
     if bias is None:
-        allow_hf32 = _allow_reduced_precision()
         eager_mm = getattr(jt.core, "_acl_eager_matmul", None)
         if eager_mm is not None:
             eager_out = eager_mm(x1, x2, bool(trans_a), bool(trans_b), bool(allow_hf32))
@@ -51,7 +51,7 @@ def mapped_matmul(x1, x2, trans_a=False, trans_b=False, bias=None):
         return jt.core.ops.mapped_matmul(x1, x2, trans_a, trans_b,
                                          allow_hf32)
     return jt.core.ops.mapped_matmul(x1, x2, trans_a, trans_b,
-                                     _allow_reduced_precision(), [bias])
+                                     allow_hf32, [bias])
 
 
 def align_operands(x1, x2):

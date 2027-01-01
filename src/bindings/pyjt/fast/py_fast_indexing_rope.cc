@@ -491,7 +491,16 @@ static PyObject* fast_getitem_impl(PyObject* self, PyObject* index, bool allow_f
     if ((registered || getitem_selector_state) && !getitem_selector_unchanged())
         return not_implemented();
     if (registered) {
-        if (!runtime_flag_no_grad()) return not_implemented();
+        // A single integer is a cascade index. The indexing frontend calls
+        // x.getitem directly for it even with a registered provider. Keep
+        // that call (including custom methods and grad_input) and only skip
+        // Python's advanced-index normalization for the ordinary ACL case.
+        if (!runtime_flag_no_grad() &&
+                (!PyLong_CheckExact(index) || !is_exact_canonical_frontend_var(self)
+                 || !var->placement.explicit_backend || var->placement.device.backend != BackendId::Acl
+                 || torch_dispatch_mode_active || has_blocking_torch_wrapper_state(self)
+                 || keep_graph || graph_capture_active() || state_capture_active()))
+            return not_implemented();
         if (PyTuple_CheckExact(index)) {
             for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(index); ++i) {
                 int accepted = positive_basic_item(PyTuple_GET_ITEM(index, i));
@@ -549,6 +558,18 @@ static PyObject* fast_getitem_impl(PyObject* self, PyObject* index, bool allow_f
                 if (forced != 0) { PyErr_Clear(); return not_implemented(); }
             }
         }
+    }
+    if (registered && !runtime_flag_no_grad()) {
+        PyObjHolder result(PyObject_CallMethod(self, "getitem", "O", index));
+        if (!result.obj) return nullptr;
+        if (PyObject_TypeCheck(result.obj, &PyjtVarHolder.ht_type)) {
+            auto* out = GET_RAW_PTR(VarHolder, result.obj);
+            if (!out->is_view()) {
+                vector<unique_ptr<VarHolder>> holders;
+                out->set_view_of(holder, from_py_object<VarSlices>(index, holders));
+            }
+        }
+        return result.release();
     }
     // Zero-op shared-storage view fast path for basic static indexing on
     // finished Vars under no_grad/detached: avoids creating any graph node.
@@ -2504,6 +2525,7 @@ bool acl_sole_builtin_getitem() {
     return cached_ok;
 }
 
+#ifdef IS_ACL
 bool acl_sole_builtin_var_std() {
     static uint64_t cached_epoch = 0;
     static bool cached_ok = false;
@@ -2517,6 +2539,7 @@ bool acl_sole_builtin_var_std() {
     }
     return cached_ok;
 }
+#endif
 
 // Unbind uses unit extents and integer indices, so its views lose one axis.
 template <bool Unbind = false>

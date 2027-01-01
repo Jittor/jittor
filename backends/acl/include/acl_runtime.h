@@ -26,6 +26,8 @@ EXTERN_LIB void acl_scalar_cache_release_retired();
 EXTERN_LIB void acl_adamw_descs_release_retired() noexcept;
 EXTERN_LIB int64 acl_adamw_graph_desc_count() noexcept;
 EXTERN_LIB int64 acl_bn_inference_count() noexcept;
+EXTERN_LIB int64 acl_fast_bn_backward_count() noexcept;
+EXTERN_LIB int64 acl_bilinear_double_count() noexcept;
 EXTERN_LIB int64 acl_conv_dx_skipped_count() noexcept;
 EXTERN_LIB bool acl_eager_memset_zero(void* ptr, size_t size, int dev_id);
 EXTERN_LIB bool acl_eager_gather(Var* x, int dim, Var* idx, Var* out);
