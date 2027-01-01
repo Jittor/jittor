@@ -7109,17 +7109,28 @@ def _api_format(self, format_spec):
 def _api_int(self):
     if int(self.numel()) != 1:
         raise ValueError("only one element tensors can be converted to Python scalars")
-    if _jittor_dtype_name(self.dtype).startswith("complex"):
+    dt_name = _jittor_dtype_name(self.dtype)
+    value = self.item()
+    if dt_name.startswith("complex"):
+        value = complex(value)
+        if value.imag != 0.0 or not (-2 ** 63 <= value.real < 2 ** 63) or value.real != value.real:
+            raise RuntimeError("value cannot be converted to type int64_t without overflow")
+        return int(value.real)
+    if dt_name == "uint64" and int(value) > 2 ** 63 - 1:
         raise RuntimeError("value cannot be converted to type int64_t without overflow")
-    return int(self.item())
+    return int(value)
 
 
 def _api_float(self):
     if int(self.numel()) != 1:
         raise ValueError("only one element tensors can be converted to Python scalars")
+    value = self.item()
     if _jittor_dtype_name(self.dtype).startswith("complex"):
-        raise RuntimeError("value cannot be converted to type double without overflow")
-    return float(self.item())
+        value = complex(value)
+        if value.imag != 0.0:
+            raise RuntimeError("value cannot be converted to type double without overflow")
+        value = value.real
+    return float(value)
 
 
 def _api_complex(self):
@@ -7129,22 +7140,16 @@ def _api_complex(self):
 
 
 def _api_copy(self):
-    if getattr(self, "_is_meta", False):
-        target = get_install_context(_owner.jt).target_namespace
-        res = _owner.jt.core.meta_empty(
-            list(self.shape), _jittor_dtype_name(self.dtype), list(self.stride())
-        )
-        out = target.Tensor(res) if not isinstance(res, target.Tensor) else res
-        if self.requires_grad:
-            out.requires_grad_(True)
-        return out
-    shp = tuple(int(s) for s in self.shape)
-    st = tuple(int(s) for s in self.stride())
-    off = int(self.storage_offset())
-    res = self.as_strided(shp, st, off)
+    detached = self.detach()
+    if getattr(self, "requires_grad", False):
+        detached.requires_grad_(True)
     if getattr(self, "_torch_0d", False):
-        res._torch_0d = True
-    return res
+        detached._torch_0d = True
+    parameter_type = type(self)
+    if (getattr(parameter_type, "_torch_is_base_parameter", False)
+            or getattr(self, "_is_param", False)):
+        return parameter_type(detached, requires_grad=bool(self.requires_grad))
+    return detached
 
 
 def _api_deepcopy(self, memo):

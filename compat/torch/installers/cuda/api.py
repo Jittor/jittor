@@ -540,9 +540,20 @@ def _tf32_get(domain):
     return getattr(_cuda_runtime(), _PRECISION_FIELDS[domain]) != "highest"
 
 
+def _require_bool(name, value):
+    if not isinstance(value, bool):
+        raise RuntimeError("%s expects a bool, but got %s" % (name, type(value).__name__))
+    return value
+
+
 def _tf32_set(domain, value):
     """Point every spelling of ``domain``'s switch at ``value``."""
-    enabled = bool(value)
+    if not isinstance(value, bool):
+        raise RuntimeError(
+            "set_allow_tf32_cublas expects a bool, but got %s"
+            % type(value).__name__
+        )
+    enabled = value
     tier = _cuda_runtime().matmul_refinement if domain == "matmul" else "high"
     _set_precision_tier(domain, tier if enabled else "highest")
     return enabled
@@ -1523,7 +1534,10 @@ def _mem_device_key(device=None):
         return -1
     if device is not None and _device_is_cpu(device):
         return -1
-    return _cuda_device_index(device)
+    try:
+        return _validate_cuda_query_ordinal(device)
+    except AssertionError as exc:
+        raise RuntimeError(str(exc)) from None
 
 
 def _mem_bytes(index, reserved=False):
@@ -1534,6 +1548,8 @@ def _mem_bytes(index, reserved=False):
     with 256 MiB allocated on cuda:1, ``memory_allocated(0)`` also said
     256 MiB. ``jt.core.device_memory_used``/``_reserved`` are per ordinal.
     """
+    if not jt.flags.use_cuda and index < 0:
+        return 0
     try:
         reader = jt.core.device_memory_reserved if reserved else jt.core.device_memory_used
         return int(reader(int(index)))
@@ -1943,7 +1959,8 @@ class _CudnnBackendModule(_types.ModuleType):
         # update both the fallback attribute (for CPU-only builds without
         # jt.cudnn) and jt.cudnn.set_benchmark.
         if name == "benchmark":
-            flag = bool(value)
+            _require_bool("set_benchmark_cudnn", value)
+            flag = value
             super().__setattr__("_jittor_benchmark", flag)
             if not getattr(self, "_jittor_cudnn_init", False):
                 try:
@@ -1958,13 +1975,65 @@ class _CudnnBackendModule(_types.ModuleType):
         if name == "allow_tf32":
             _tf32_set("cudnn", value)
             return None
+        if name == "enabled":
+            _require_bool("set_enabled_cudnn", value)
+        if name == "deterministic":
+            _require_bool("set_deterministic_cudnn", value)
+        if name == "fp32_precision":
+            if not isinstance(value, str):
+                raise TypeError("fp32_precision must be a string")
+            if value not in ("ieee", "tf32", "none"):
+                raise RuntimeError("Unknown precision: %s" % value)
         return super().__setattr__(name, value)
 
 
 class _MatmulBackend:
     def __init__(self):
-        self.allow_fp16_reduced_precision_reduction = True
-        self.allow_bf16_reduced_precision_reduction = True
+        self._allow_fp16_reduced_precision_reduction = True
+        self._allow_bf16_reduced_precision_reduction = True
+
+    @staticmethod
+    def _reduced_precision_value(name, value):
+        if isinstance(value, bool):
+            return value
+        if not isinstance(value, (tuple, list)):
+            raise TypeError(
+                "%s expects a bool or a tuple/list of bools, but got %s"
+                % (name, type(value)))
+        if not value:
+            raise TypeError("%s expects at least one boolean argument" % name)
+        if len(value) > 2:
+            raise TypeError("%s expects at most two boolean arguments" % name)
+        if not isinstance(value[0], bool):
+            raise TypeError(
+                "%s expects a bool for allow_reduced_precision, but got %s"
+                % (name, type(value[0])))
+        if len(value) > 1 and not isinstance(value[1], bool):
+            raise TypeError(
+                "%s expects a bool for allow_splitk, but got %s"
+                % (name, type(value[1])))
+        if len(value) > 1 and value[0] and not value[1]:
+            raise RuntimeError(
+                "allow_splitk=False is not supported when reduced precision reductions are enabled")
+        return value[0]
+
+    @property
+    def allow_fp16_reduced_precision_reduction(self):
+        return self._allow_fp16_reduced_precision_reduction
+
+    @allow_fp16_reduced_precision_reduction.setter
+    def allow_fp16_reduced_precision_reduction(self, value):
+        self._allow_fp16_reduced_precision_reduction = self._reduced_precision_value(
+            "allow_fp16_reduced_precision_reduction", value)
+
+    @property
+    def allow_bf16_reduced_precision_reduction(self):
+        return self._allow_bf16_reduced_precision_reduction
+
+    @allow_bf16_reduced_precision_reduction.setter
+    def allow_bf16_reduced_precision_reduction(self, value):
+        self._allow_bf16_reduced_precision_reduction = self._reduced_precision_value(
+            "allow_bf16_reduced_precision_reduction", value)
 
     @property
     def allow_tf32(self):
@@ -1984,10 +2053,45 @@ class _MatmulBackend:
             value, "torch.backends.cuda.matmul"))
 
 
+class _BlasBackend:
+    __slots__ = ("_name", "_value")
+
+    def __init__(self, name, value):
+        self._name = name
+        self._value = value
+
+    def __repr__(self):
+        return "<_BlasBackend.%s: %d>" % (self._name, self._value)
+
+
+_BlasBackend.Default = _BlasBackend("Default", 0)
+_BlasBackend.Cublas = _BlasBackend("Cublas", 1)
+_BlasBackend.Cublaslt = _BlasBackend("Cublaslt", 2)
+_BlasBackend.Hipblas = _BlasBackend("Hipblas", 3)
+_BlasBackend.Hipblaslt = _BlasBackend("Hipblaslt", 4)
+_BlasBackend.Ck = _BlasBackend("Ck", 5)
+
+
 def _preferred_blas_library(backend=None):
-    previous = _cuda_target().backends.cuda._preferred_blas_library
+    module = _cuda_target().backends.cuda
+    previous = module._preferred_blas_library
     if backend is not None:
-        _cuda_target().backends.cuda._preferred_blas_library = str(backend)
+        if not isinstance(backend, str):
+            raise RuntimeError("Unknown input value type.")
+        choices = {
+            "default": _BlasBackend.Cublas,
+            "cublas": _BlasBackend.Cublas,
+            "hipblas": _BlasBackend.Hipblas,
+            "cublaslt": _BlasBackend.Cublaslt,
+            "hipblaslt": _BlasBackend.Hipblaslt,
+            "ck": _BlasBackend.Ck,
+        }
+        try:
+            module._preferred_blas_library = choices[backend]
+        except KeyError:
+            raise RuntimeError(
+                "Unknown input value. Choose from: default, cublas, hipblas, "
+                "cublaslt, hipblaslt, ck.") from None
     return previous
 
 
@@ -2640,7 +2744,8 @@ class _CudnnFlags:
     on `__enter__`, not when the object is built.
     """
 
-    _NAMES = ("enabled", "benchmark", "deterministic", "allow_tf32")
+    _NAMES = ("enabled", "benchmark", "benchmark_limit", "deterministic",
+              "allow_tf32", "fp32_precision")
 
     def __init__(self, module, values):
         self._module = module
@@ -2652,7 +2757,7 @@ class _CudnnFlags:
             if name in self._values:
                 self._saved[name] = getattr(self._module, name, None)
                 setattr(self._module, name, self._values[name])
-        return self
+        return None
 
     def __exit__(self, exc_type, exc, traceback):
         for name, previous in self._saved.items():
@@ -2661,7 +2766,7 @@ class _CudnnFlags:
 
 
 def _api_cudnn_flags(module, enabled=False, benchmark=False, benchmark_limit=10,
-                     deterministic=False, allow_tf32=True):
+                     deterministic=False, allow_tf32=True, fp32_precision="none"):
     """The module comes in bound, it is not looked up.
 
     `bindings.py` binds this to the cudnn module it just built. An installer
@@ -2670,10 +2775,11 @@ def _api_cudnn_flags(module, enabled=False, benchmark=False, benchmark_limit=10,
     -- "it fails on growth, not on a boundary violation" -- and the first
     version of this did exactly that.
     """
-    del benchmark_limit          # accepted for signature parity; nothing reads it
     return _CudnnFlags(module, {"enabled": enabled, "benchmark": benchmark,
+                                "benchmark_limit": benchmark_limit,
                                 "deterministic": deterministic,
-                                "allow_tf32": allow_tf32})
+                                "allow_tf32": allow_tf32,
+                                "fp32_precision": fp32_precision})
 
 
 def _api_cudnn_is_available():
@@ -2729,12 +2835,22 @@ _DEFAULT_SDP_PRIORITY_ORDER = [1, 2, 0, 3, 4]
 _SDP_PRIORITY_ORDER = [1, 2, 0, 3, 4]
 
 
-def _enable_sdp_backend(name, enabled=True):
-    _SDP_BACKEND_FLAGS[name] = bool(enabled)
+def _enable_sdp_backend(name, enabled):
+    if not isinstance(enabled, bool):
+        setter = {
+            "flash": "set_sdp_use_math",
+            "mem_efficient": "set_sdp_use_mem_efficient",
+            "math": "set_sdp_use_math",
+            "cudnn": "set_sdp_use_cudnn",
+            "overrideable": "set_sdp_use_overrideable",
+        }[name]
+        raise RuntimeError(
+            "%s expects a bool, but got %s" % (setter, type(enabled).__name__))
+    _SDP_BACKEND_FLAGS[name] = enabled
     return None
 
 
-def _api_cuda_backend_enable_flash_sdp(enabled=True):
+def _api_cuda_backend_enable_flash_sdp(enabled):
     return _enable_sdp_backend("flash", enabled)
 
 
@@ -2742,7 +2858,7 @@ def _api_cuda_backend_flash_sdp_enabled():
     return _SDP_BACKEND_FLAGS["flash"]
 
 
-def _api_cuda_backend_enable_mem_efficient_sdp(enabled=True):
+def _api_cuda_backend_enable_mem_efficient_sdp(enabled):
     return _enable_sdp_backend("mem_efficient", enabled)
 
 
@@ -2750,7 +2866,7 @@ def _api_cuda_backend_mem_efficient_sdp_enabled():
     return _SDP_BACKEND_FLAGS["mem_efficient"]
 
 
-def _api_cuda_backend_enable_math_sdp(enabled=True):
+def _api_cuda_backend_enable_math_sdp(enabled):
     return _enable_sdp_backend("math", enabled)
 
 
@@ -2758,7 +2874,7 @@ def _api_cuda_backend_math_sdp_enabled():
     return _SDP_BACKEND_FLAGS["math"]
 
 
-def _api_cuda_backend_enable_cudnn_sdp(enabled=True):
+def _api_cuda_backend_enable_cudnn_sdp(enabled):
     return _enable_sdp_backend("cudnn", enabled)
 
 
@@ -2766,12 +2882,23 @@ def _api_cuda_backend_cudnn_sdp_enabled():
     return _SDP_BACKEND_FLAGS["cudnn"]
 
 
-def _api_cuda_backend_enable_overrideable_sdp(enabled=True):
+def _api_cuda_backend_enable_overrideable_sdp(enabled):
     return _enable_sdp_backend("overrideable", enabled)
 
 
 def _api_cuda_backend_overrideable_sdp_enabled():
     return _SDP_BACKEND_FLAGS["overrideable"]
+
+
+for _sdp_setter, _sdp_name in (
+        (_api_cuda_backend_enable_flash_sdp, "enable_flash_sdp"),
+        (_api_cuda_backend_enable_mem_efficient_sdp, "enable_mem_efficient_sdp"),
+        (_api_cuda_backend_enable_math_sdp, "enable_math_sdp"),
+        (_api_cuda_backend_enable_cudnn_sdp, "enable_cudnn_sdp"),
+        (_api_cuda_backend_enable_overrideable_sdp, "enable_overrideable_sdp")):
+    _sdp_setter.__name__ = _sdp_name
+    _sdp_setter.__qualname__ = _sdp_name
+del _sdp_setter, _sdp_name
 
 
 def _api_c_get_sdp_priority_order():

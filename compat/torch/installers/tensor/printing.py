@@ -22,16 +22,16 @@ class _FloatElemFormatter:
         f"{0.0:.{precision}f}"
         self.precision = precision
         finite_vals = [float(v) for v in values if math.isfinite(float(v))]
+        nonzero_finite = [v for v in finite_vals if v != 0.0]
         self.int_mode = True
-        for v in finite_vals:
-            av = abs(v)
-            if math.ceil(av) != av or av >= 1e16:
+        for v in nonzero_finite:
+            if math.ceil(abs(v)) != abs(v):
                 self.int_mode = False
                 break
         if sci_mode is not None:
             self.sci_mode = bool(sci_mode)
         else:
-            nz = [abs(v) for v in finite_vals if v != 0.0]
+            nz = [abs(v) for v in nonzero_finite]
             if not nz:
                 self.sci_mode = False
             else:
@@ -44,11 +44,14 @@ class _FloatElemFormatter:
                     self.sci_mode = False
         if self.sci_mode:
             self.int_mode = False
-        self.max_width = 0
-        for v in values:
+        self.max_width = 1
+        width_values = nonzero_finite
+        for v in width_values:
             s = self._raw_format(float(v))
-            if len(s) > self.max_width:
-                self.max_width = len(s)
+            width = (len(f"{float(v):.0f}") + 1
+                     if self.int_mode and not self.sci_mode else len(s))
+            if width > self.max_width:
+                self.max_width = width
 
     def _raw_format(self, fv: float) -> str:
         if math.isnan(fv):
@@ -58,8 +61,6 @@ class _FloatElemFormatter:
         if self.sci_mode:
             return f"{fv:.{self.precision}e}"
         if self.int_mode:
-            if self.precision == 0:
-                return f"{fv:.0f}"
             return f"{fv:.0f}."
         return f"{fv:.{self.precision}f}"
 
@@ -97,9 +98,8 @@ class _ComplexFormatter:
         imags = [complex(v).imag for v in values]
         self.rf = _FloatElemFormatter(reals, precision, sci_mode)
         self.imf = _FloatElemFormatter(imags, precision, sci_mode)
-        self.imf.max_width = 0
-        max_im = max((len(self.imf._raw_format(abs(im))) for im in imags), default=0)
-        self.max_width = self.rf.max_width + 1 + max_im + 1
+        max_im = self.imf.max_width
+        self.max_width = self.rf.max_width + max_im + 1
 
     def format(self, v) -> str:
         cv = complex(v)
@@ -232,20 +232,8 @@ def format_torch_tensor(self, indent: int = 0) -> str:
         if self.ndim == 0:
             val = arr.reshape(()).item()
             if is_float:
-                f"{0.0:.{precision}f}"
-                fv = float(val)
-                if math.isnan(fv):
-                    data_str = "nan"
-                elif math.isinf(fv):
-                    data_str = "inf" if fv > 0 else "-inf"
-                else:
-                    use_sci = bool(sci_mode) if sci_mode is not None else (
-                        fv != 0.0 and (abs(fv) > 1e8 or abs(fv) < 1e-4)
-                    )
-                    if use_sci:
-                        data_str = f"{fv:.{precision}e}"
-                    else:
-                        data_str = f"{fv:.{precision}f}"
+                formatter = _FloatElemFormatter([val], precision, sci_mode)
+                data_str = formatter.format(val)
             elif is_complex:
                 fmt = _ComplexFormatter([val], precision, sci_mode)
                 data_str = fmt.format(val)
@@ -274,20 +262,39 @@ def format_torch_tensor(self, indent: int = 0) -> str:
     elif dev_type != "cpu":
         suffixes.append(f"device='{dev}'")
 
-    if is_meta or (numel == 0 and shape != (0,)):
+    if is_meta:
         suffixes.append(f"size={shape}")
-
-    if _needs_dtype_suffix(dt_name, default_dt):
-        suffixes.append(f"dtype=torch.{dt_name}")
+        if dt_name != default_dt:
+            suffixes.append(f"dtype=torch.{dt_name}")
+    elif numel == 0:
+        if shape != (0,):
+            suffixes.append(f"size={shape}")
+        if dt_name != default_dt:
+            suffixes.append(f"dtype=torch.{dt_name}")
+    else:
+        if edgeitems == 0:
+            suffixes.append(f"size={shape}")
+        if _needs_dtype_suffix(dt_name, default_dt):
+            suffixes.append(f"dtype=torch.{dt_name}")
 
     if grad_fn is not None and not is_leaf:
-        gname = getattr(grad_fn, "name", None) or repr(grad_fn)
+        gname = getattr(grad_fn, "name", None)
+        if callable(gname):
+            gname = gname()
+        gname = gname or repr(grad_fn)
         if not gname.startswith("<"):
             gname = f"<{gname}>"
         suffixes.append(f"grad_fn={gname}")
     elif req_grad:
         suffixes.append("requires_grad=True")
 
-    if suffixes:
-        return prefix + data_str + ", " + ", ".join(suffixes) + ")"
-    return prefix + data_str + ")"
+    result = prefix + data_str
+    last_line_len = len(result) - result.rfind("\n") + 1
+    for suffix in suffixes:
+        if last_line_len + len(suffix) + 2 > linewidth:
+            result += ",\n" + " " * base_indent + suffix
+            last_line_len = base_indent + len(suffix)
+        else:
+            result += ", " + suffix
+            last_line_len += len(suffix) + 2
+    return result + ")"
