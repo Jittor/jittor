@@ -964,7 +964,20 @@ class _UtilsNS(_types2.ModuleType):
 import dataclasses as _dataclasses
 
 
-@_dataclasses.dataclass(init=False, frozen=True, eq=True, repr=False, slots=True)
+_TREESPEC_DATACLASS_KW = {
+    "init": False,
+    "frozen": True,
+    "eq": True,
+    "repr": False,
+}
+if hasattr(_dataclasses, "KW_ONLY"):
+    # ``slots`` was added to dataclasses.dataclass in Python 3.10.  The
+    # supported Jittor NPU environment is Python 3.9, where the same
+    # immutable record remains valid without the optional storage layout.
+    _TREESPEC_DATACLASS_KW["slots"] = True
+
+
+@_dataclasses.dataclass(**_TREESPEC_DATACLASS_KW)
 class TreeSpec:
     type: object
     _context: object

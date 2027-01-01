@@ -19,6 +19,7 @@
 #include "runtime/profiler/profiler.h"
 #include "runtime/profiler/step_trace.h"
 #include "runtime/runtime.h"
+#include "acl_runtime.h"
 #endif
 
 namespace jittor {
@@ -269,10 +270,13 @@ static VarPtr try_acl_host_copy(Var* x, int device) {
     result->set_flag(VarFlags::_is_constant, x->flag(VarFlags::_is_constant));
     if (x->name.ptr) result->name = x->name;
     result->set_stop_grad();
-    // The source may have been produced on an external or non-default ACL
-    // stream. Synchronize the device before issuing the direct D2H so this
-    // shortcut remains correct for every stream topology.
-    if (to_host) backend_synchronize(src);
+    // backend_copy synchronizes the ACL compute stream after a D2H enqueue.
+    // A full device wait is needed only after an auxiliary or user stream has
+    // existed, because that stream is not ordered by the compute-stream wait.
+    // Keeping this state in the ACL backend preserves the safe fallback while
+    // avoiding a duplicate device+stream synchronization on the common path.
+    if (to_host && acl_has_external_streams(src.index))
+        backend_synchronize(src);
     backend_copy(result->mem_ptr, dst, source->mem_ptr, src, result->size, !to_host);
     result->finish_pending_liveness();
     return result;
