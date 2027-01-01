@@ -1,5 +1,6 @@
 """Numerical contracts shared by the ACL eager paths and the CPU reference."""
 
+import gc
 import numpy as np
 import pytest
 
@@ -581,8 +582,19 @@ def test_embedding_kept_computed_indices(device, keep):
             y._release_kept()
 
 
-def test_embedding_executor_replay_revalidates(device):
-    x, w = _lookup_leaves(device)
+def _warm_embedding_graph(run, *inputs):
+    for _ in range(5):
+        output = run(*inputs)
+        output.sync(True, False)
+    assert run._cuda_graph, run._graph_refused
+    assert run.stats["graph"] > 0
+    return output
+
+
+@pytest.mark.parametrize("width", [np.int32, np.int64])
+def test_embedding_executor_replay_revalidates(device, width):
+    _, w = _lookup_leaves(device)
+    x = torch.tensor(np.array([0, 1], dtype=width), device=device)
 
     class Lookup(jt.nn.Module):
         def execute(self, leaf, weight):
@@ -591,32 +603,158 @@ def test_embedding_executor_replay_revalidates(device):
     with torch.no_grad(), jt.flag_scope(auto_graph_replay=0):
         run = jt.graph_replay(Lookup())
         try:
-            run(x, w).sync(True, False)
-            assert run.stats["replayed"] == 1
-            x._write_inplace(np.array([0, 3], dtype=np.int32))
+            _warm_embedding_graph(run, x, w)
+            handle = run._cuda_graph
+            hits = run.stats["graph"]
+            x._write_inplace(np.array([0, 3], dtype=width))
             with pytest.raises(RuntimeError, match="embedding index out of range"):
                 run(x, w).sync(True, False)
+            x._write_inplace(np.array([1, 2], dtype=width))
+            np.testing.assert_array_equal(host(run(x, w), device),
+                                          np.arange(16, 32, dtype="f").reshape(2, 8))
+            assert run._cuda_graph == handle and run.stats["graph"] == hits + 2
         finally:
             run.invalidate()
+            jt.sync_all(True)
+            gc.collect()
 
 
-def test_embedding_capture_refusal_and_recovery(device):
-    x, w = _lookup_leaves(device)
-    reason = "ACL embedding bounds validation requires execution outside graph capture"
-    with torch.no_grad():
-        F.embedding(x, w).sync(True, False)
-        assert jt.core.graph_capture_begin()
+@pytest.mark.parametrize("width", [np.int32, np.int64])
+@pytest.mark.parametrize("count", [1, 7, 128, 1025])
+@pytest.mark.parametrize("multiple", [False, True])
+def test_embedding_graph_bounds_and_recovery(device, width, count, multiple):
+    if device != "npu":
+        pytest.skip("ACL graph replay requires an NPU")
+
+    class Lookup(jt.nn.Module):
+        def execute(self, *args):
+            result = F.embedding(args[0], args[1])
+            if multiple:
+                result = result + F.embedding(args[2], args[3]) + F.embedding(args[4], args[5])
+            return result
+
+    with torch.no_grad(), jt.flag_scope(auto_graph_replay=0):
+        inputs = []
+        expected = np.zeros((count, 8), dtype="f")
+        for i in range(3 if multiple else 1):
+            data = np.arange((4 + i) * 8, dtype="f").reshape(-1, 8) + i
+            ids = (np.arange(count, dtype=width) + i) % (4 + i)
+            expected += data[ids]
+            inputs.extend([torch.tensor(ids, device=device), torch.tensor(data, device=device)])
+        # Pre-materialize both sources. Only device-to-device copies between
+        # launches, since a host write can itself synchronize the ACL stream.
+        good = torch.tensor(ids, device=device)
+        bad_ids = ids.copy()
+        bad_ids[-1] = np.iinfo(width).max if multiple else -1
+        bad = torch.tensor(bad_ids, device=device)
+        jt.sync_all(True)
+        run = jt.graph_replay(Lookup())
         try:
-            with pytest.raises(RuntimeError, match=reason):
-                F.embedding(x, w).sync(False, False)
+            output = _warm_embedding_graph(run, *inputs)
+            np.testing.assert_array_equal(host(output, device), expected)
+            handle = run._cuda_graph
+            hits = run.stats["graph"]
+            for source in (good, bad, good, good, good):
+                inputs[-2]._copy_into(source)
+                output = run(*inputs)
+            assert run.stats["graph"] == hits + 5
+            with pytest.raises(RuntimeError, match="embedding index out of range"):
+                output.sync(True, False)
+            np.testing.assert_array_equal(host(run(*inputs), device), expected)
+            assert run._cuda_graph == handle and run.stats["graph"] == hits + 6
         finally:
-            handle = jt.core.graph_capture_end()
-            if handle:
+            run.invalidate()
+            jt.sync_all(True)
+            gc.collect()
+
+
+def test_embedding_capture_clamps_and_drains_on_release(device):
+    x, w = _lookup_leaves(device)
+    handle = None
+    try:
+        with torch.no_grad():
+            F.embedding(x, w).sync(True, False)
+            assert jt.core.graph_capture_begin()
+            try:
+                out = F.embedding(x, w)
+                out.sync(False, False)
+            finally:
+                handle = jt.core.graph_capture_end()
+            assert handle, jt.core.graph_capture_refusal()
+            try:
+                x._write_inplace(np.array([2, -1], dtype=np.int32))
+                jt.core.graph_launch(handle)
+                with pytest.raises(RuntimeError, match="embedding index out of range"):
+                    jt.sync_all(True)
+                np.testing.assert_array_equal(host(out, device),
+                                              np.arange(32, dtype="f").reshape(4, 8)[[2, 0]])
+                jt.core.graph_launch(handle)
+            finally:
                 jt.core.graph_release(handle)
-        assert not handle
-        assert jt.core.graph_capture_refusal() == reason
-        np.testing.assert_array_equal(host(F.embedding(x, w), device),
-                                      np.arange(16, dtype="f").reshape(2, 8))
+                handle = None
+            with pytest.raises(RuntimeError, match="embedding index out of range"):
+                jt.sync_all(True)
+            x._write_inplace(np.array([0, 1], dtype=np.int32))
+            np.testing.assert_array_equal(host(F.embedding(x, w), device),
+                                          np.arange(16, dtype="f").reshape(2, 8))
+    finally:
+        if handle:
+            jt.core.graph_release(handle)
+        jt.sync_all(True)
+        gc.collect()
+
+
+@pytest.mark.parametrize("dtype,bad", [
+    (np.int32, np.iinfo(np.int32).min),
+    (np.int32, np.iinfo(np.int32).max),
+    (np.int64, np.iinfo(np.int64).min),
+])
+@pytest.mark.parametrize("count", [31, 32, 33])
+def test_embedding_graph_boundary_indices(device, dtype, bad, count):
+    if device != "npu":
+        pytest.skip("ACL graph replay requires an NPU")
+    x = torch.tensor(np.zeros(count, dtype=dtype), device=device)
+    w = torch.tensor(np.arange(32, dtype="f").reshape(4, 8), device=device)
+    run = jt.graph_replay(lambda ids, weight: F.embedding(ids, weight))
+    try:
+        _warm_embedding_graph(run, x, w)
+        values = np.zeros(count, dtype=dtype)
+        values[-1] = bad
+        x._write_inplace(values)
+        with pytest.raises(RuntimeError, match="embedding index out of range"):
+            run(x, w).sync(True, False)
+        x._write_inplace(np.ones(count, dtype=dtype))
+        np.testing.assert_array_equal(host(run(x, w), device),
+                                      np.tile(np.arange(8, 16, dtype="f"), (count, 1)))
+    finally:
+        run.invalidate()
+        jt.sync_all(True)
+        gc.collect()
+
+
+def test_embedding_graph_noncontiguous_indices(device):
+    if device != "npu":
+        pytest.skip("ACL graph replay requires an NPU")
+    base = torch.tensor(np.zeros((2, 66), dtype=np.int32), device=device)
+    ids = base[:, ::2]
+    w = torch.tensor(np.arange(32, dtype="f").reshape(4, 8), device=device)
+    run = jt.graph_replay(lambda values, weight: F.embedding(values, weight))
+    try:
+        _warm_embedding_graph(run, ids, w)
+        changed = np.zeros((2, 66), dtype=np.int32)
+        changed[1, 64] = -1
+        base._write_inplace(changed)
+        with pytest.raises(RuntimeError, match="embedding index out of range"):
+            run(ids, w).sync(True, False)
+        changed[1, 64] = 1
+        base._write_inplace(changed)
+        expected = np.tile(np.arange(8, dtype="f"), (2, 33, 1))
+        expected[1, 32] = np.arange(8, 16, dtype="f")
+        np.testing.assert_array_equal(host(run(ids, w), device), expected)
+    finally:
+        run.invalidate()
+        jt.sync_all(True)
+        gc.collect()
 
 
 def test_to_current_accelerator_resolves_implicit_index(device):
