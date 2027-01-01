@@ -196,6 +196,8 @@ def abs(input):
     )
     if isinstance(input, jt.nn.ComplexNumber):
         return input.abs()
+    if _jittor_dtype_name(input.dtype) == "bool" and getattr(input.device, "type", "cpu") == "cpu":
+        raise NotImplementedError("abs_cpu is not implemented for Bool")
     if not _CE_COMPLEX_PROBED:
         _CE_UNARY_COMPLEX = getattr(jt.core, "_cuda_eager_unary", None)
         _CE_COMPLEX_PROBED = True

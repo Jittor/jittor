@@ -111,7 +111,7 @@ def _transform(name, native):
 
     def apply(input, size, dim, norm, out):
         if norm not in (None, "backward", "forward", "ortho"):
-            raise RuntimeError(f"Invalid normalization mode: {norm}")
+            raise RuntimeError(f'Invalid normalization mode: "{norm}"')
         if out is not None:
             _check_out(name, out)
             dt = dtype_name(out.dtype)

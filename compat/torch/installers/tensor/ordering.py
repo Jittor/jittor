@@ -322,6 +322,13 @@ def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
 @_ordering_op(_median_call, _owner._Median)
 def median(input, dim=None, keepdim=False, *, keepdims=None, out=None):
     """Return Torch's lower median, with indices when ``dim`` is given."""
+    input_name = _owner._jittor_dtype_name(input.dtype)
+    if input_name.startswith("complex"):
+        if getattr(input.device, "type", "cpu") == "cpu":
+            raise NotImplementedError('"median_cpu" not implemented for complex input')
+        raise RuntimeError("Sort does not support complex dtypes on CPU")
+    if input_name == "bool" and getattr(input.device, "type", "cpu") == "cpu":
+        raise NotImplementedError('"median_cpu" not implemented for Bool')
     if keepdims is not None:
         keepdim = bool(keepdims)
     if dim is None:

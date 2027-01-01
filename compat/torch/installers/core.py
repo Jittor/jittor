@@ -1241,11 +1241,11 @@ def _segment_reduce_fallback_1d(data, op_name, meta, use_offsets, unsafe, initia
     tail = list(data.shape[1:])
     need_grad = (not jt.flags.no_grad) and bool(data.requires_grad)
     with device_scope_like(data, prefer_reference=True):
-        zero_tail = (
-            data[:0].sum(dim=0).cast(data.dtype)
-            if need_grad
-            else jt.zeros(tail, dtype=data.dtype)
-        )
+        # Derive the identity from the frontend tensor even in no-grad mode.
+        # A raw jt.zeros leaks jittor_core.Var through the Torch shim.
+        zero_tail = data[:0].sum(dim=0).cast(data.dtype)
+        if not need_grad:
+            zero_tail = zero_tail.stop_grad()
         init_is_nan = False
         init_scalar = None
         if initial is not None:

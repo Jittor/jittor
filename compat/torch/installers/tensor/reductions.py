@@ -63,9 +63,20 @@ def _value_reduce(input, dim, keepdim, keepdims, axis, out, name):
                     "%s(): argument 'dim' must be tuple of ints, not %s"
                     % (name, type(value).__name__)
                 )
+        if isinstance(selected, (tuple, list)):
+            normalized = tuple(value % input.ndim for value in values)
+            if len(set(normalized)) != len(normalized):
+                raise RuntimeError("dim appears multiple times in the list of dims")
     _owner = _get_owner()
     fn = _owner._NATIVE_AMAX if name == "amax" else _owner._NATIVE_AMIN
+    input_name = _owner._jittor_dtype_name(input.dtype)
+    if input_name.startswith("complex"):
+        raise NotImplementedError(f"{name} does not support complex input")
+    if out is not None and _owner._jittor_dtype_name(out.dtype) != input_name:
+        raise RuntimeError("Expected the dtype for input and out to match")
     result = fn(input, selected, keepdim=keepdim, keepdims=keepdims)
+    if input_name == "bool" and _owner._jittor_dtype_name(result.dtype) != "bool":
+        result = result.cast("bool")
     if out is not None:
         if tuple(out.shape) != tuple(result.shape):
             out.assign(result.cast(out.dtype))
@@ -308,6 +319,11 @@ def _try_fast_var_std_cuda(jt, x, dim, corr_val, kept, take_sqrt):
 def argmax(input, dim=None, keepdim=False, keepdims=None, axis=None):
     """Return the indices of the maxima, as Torch's ``argmax`` does."""
     _owner = _get_owner()
+    input_name = _owner._jittor_dtype_name(input.dtype)
+    if input_name == "bool":
+        raise RuntimeError("argmax(): does not support bool input")
+    if input_name.startswith("complex"):
+        raise RuntimeError("argmax(): does not support complex input")
     if axis is not None:
         dim = axis
     if keepdims is not None:
@@ -348,6 +364,11 @@ def argmax(input, dim=None, keepdim=False, keepdims=None, axis=None):
 def argmin(input, dim=None, keepdim=False, keepdims=None, axis=None):
     """Return the indices of the minima, as Torch's ``argmin`` does."""
     _owner = _get_owner()
+    input_name = _owner._jittor_dtype_name(input.dtype)
+    if input_name == "bool":
+        raise RuntimeError("argmin(): does not support bool input")
+    if input_name.startswith("complex"):
+        raise RuntimeError("argmin(): does not support complex input")
     if axis is not None:
         dim = axis
     if keepdims is not None:
@@ -388,6 +409,9 @@ def argmin(input, dim=None, keepdim=False, keepdims=None, axis=None):
 def _maxmin(which, x, *args, **kwargs):
     """Shared body of Torch's ``max``/``min``, which have three shapes."""
     _owner = _get_owner()
+    input_name = _owner._jittor_dtype_name(x.dtype)
+    if input_name.startswith("complex"):
+        raise NotImplementedError(f"{which} does not support complex input")
     # jittor-internal callers use the `keepdims` kwarg (with an 's') and
     # expect values-only semantics; delegate straight to the native op so
     # we don't break jittor's own softmax/layernorm/etc.
@@ -414,9 +438,17 @@ def _maxmin(which, x, *args, **kwargs):
     if dim is None:
         # native scalar reduction via the captured METHOD (0-dim scalar);
         # NOT x.max(), which now routes back into this wrapper (recursion).
-        if which == "max":
-            return _owner._NATIVE_MAX_METHOD(x)
-        return _owner._NATIVE_MIN_METHOD(x)
+        result = (_owner._NATIVE_MAX_METHOD(x) if which == "max"
+                  else _owner._NATIVE_MIN_METHOD(x))
+        result = result.cast("bool") if input_name == "bool" else result
+        out = kwargs.get("out")
+        if out is not None:
+            out_name = _owner._jittor_dtype_name(out.dtype)
+            if (input_name.startswith("float") and not out_name.startswith("float")) or (out_name == "bool" and input_name != "bool"):
+                raise RuntimeError("Expected canCast input dtype to out dtype to be true")
+            out.copy_(result.cast(out.dtype))
+            return out
+        return result
     if x.ndim == 0:
         if int(dim) not in (0, -1):
             raise IndexError(f"Dimension out of range (expected [-1, 0], got {dim})")

@@ -1,3 +1,4 @@
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 """Torch numerical reductions operations."""
 
 import operator
@@ -351,8 +352,13 @@ def _aminmax_impl(input, dim=None, keepdim=False):
     from . import (
         _AminMax,
     )
+    input_name = _jittor_dtype_name(input.dtype)
+    if input_name.startswith("complex"):
+        raise NotImplementedError("aminmax does not support complex input")
     if dim is None:
         lo, hi = input.min(), input.max()
+        if input_name == "bool":
+            lo, hi = lo.cast("bool"), hi.cast("bool")
         if keepdim and input.ndim > 0:
             sh = (1,) * input.ndim
             lo, hi = lo.reshape(sh), hi.reshape(sh)
@@ -365,10 +371,11 @@ def _aminmax_impl(input, dim=None, keepdim=False):
                 f"Dimension out of range (expected to be in range of [-1, 0], but got {dim})"
             )
         return _AminMax(input.clone(), input.clone())
-    return _AminMax(
-        input.min(dim, keepdims=keepdim),
-        input.max(dim, keepdims=keepdim),
-    )
+    lo = input.min(dim, keepdims=keepdim)
+    hi = input.max(dim, keepdims=keepdim)
+    if input_name == "bool":
+        lo, hi = lo.cast("bool"), hi.cast("bool")
+    return _AminMax(lo, hi)
 
 
 def aminmax(input, dim=None, keepdim=False, *, out=None):

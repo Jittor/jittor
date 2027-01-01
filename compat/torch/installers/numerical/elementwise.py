@@ -51,6 +51,7 @@ def exp(input):
 
 def pow(input, exponent, *, out=None):
     """Use the Tensor power's weak-scalar and result-type semantics."""
+    from .batch43 import validate_pow_bool_operands; validate_pow_bool_operands(input, exponent)
     if out is None:
         if not _CE_PROBED:
             _probe_cuda_eager()
@@ -285,6 +286,7 @@ def remainder(input, other):
     the functional form raised AttributeError -- PEFT's CPT prompt encoder
     calls it while building its prompt mask.
     """
+    from .batch43 import validate_bool_operation; validate_bool_operation("remainder", (input, other))
     if not _CE_PROBED:
         _probe_cuda_eager()
     if _CE_BINARY is not None:
@@ -309,7 +311,6 @@ def lerp(input, end, weight):
 
 
 _MISSING_DIM = object()
-
 def softmax(input, dim=_MISSING_DIM, dtype=None, **kwargs):
     """Compute softmax values through Jittor's native nn owner.
 
@@ -322,12 +323,11 @@ def softmax(input, dim=_MISSING_DIM, dtype=None, **kwargs):
         raise TypeError("softmax() received an invalid combination of arguments - dim is required")
     if dim is None:
         raise RuntimeError("Please look up dimensions by name, got: name = None.")
+    from .batch43 import cast_softmax_input; input = cast_softmax_input(input, dtype, "softmax")
     from . import (
         _dtype_to_str,
         jt,
     )
-    if dtype is not None:
-        input = input.cast(_dtype_to_str(dtype))
     return jt.nn.softmax(input, dim=dim)
 
 
@@ -341,12 +341,11 @@ def log_softmax(input, dim=_MISSING_DIM, dtype=None, **kwargs):
         raise TypeError("log_softmax() received an invalid combination of arguments - dim is required")
     if dim is None:
         raise RuntimeError("Please look up dimensions by name, got: name = None.")
+    from .batch43 import cast_softmax_input; input = cast_softmax_input(input, dtype, "log_softmax")
     from . import (
         _dtype_to_str,
         jt,
     )
-    if dtype is not None:
-        input = input.cast(_dtype_to_str(dtype))
     return jt.nn.log_softmax(input, dim=dim)
 
 
@@ -893,7 +892,7 @@ def _div_result(input, other, rounding_mode):
         if other.dtype != promoted:
             other = other.cast(promoted)
     if rounding_mode is None:
-        return _native_div(input, other)
+        return input / other
     floored = jt.floor_divide(input, other)
     if rounding_mode == "floor":
         return floored

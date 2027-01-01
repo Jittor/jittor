@@ -24,9 +24,9 @@ Compute the discrete Fourier transform along one axis and keep the complete spec
 
 ## Returns, bin order and memory use
 
-Returns a complex tensor with length N along the transform axis. Other dimensions stay unchanged. Inputs of dtype `float32` or `complex64` yield `complex64`. Inputs of dtype `float64` or `complex128` yield `complex128`. Read the components through `.real` and `.imag`.
+Returns a complex tensor with length N along the transform axis. Other dimensions stay unchanged. Inputs of dtype `float32` or `complex64` yield `complex64`. Inputs of dtype `float64` or `complex128` yield `complex128`. CPU `float16` and all `bfloat16` inputs are rejected. CUDA `float16` would require PyTorch `complex32`, which Jittor does not provide and therefore raises `NotImplementedError`. Read the components through `.real` and `.imag`.
 
-Bin zero is the DC component. By default it equals the sum of the N samples after resizing. For length four the frequency indices are `[0, 1, -2, -1]`. Use [`fftshift`](torch-fft-fftshift.en.md) to center a display. To reconstruct the signal, pass the original spectrum to [`ifft`](torch-fft-ifft.en.md) with the same `norm`. Check spelling because the current scaling logic treats unknown strings as the default.
+Bin zero is the DC component. By default it equals the sum of the N samples after resizing. For length four the frequency indices are `[0, 1, -2, -1]`. Use [`fftshift`](torch-fft-fftshift.en.md) to center a display. To reconstruct the signal, pass the original spectrum to [`ifft`](torch-fft-ifft.en.md) with the same `norm`. `norm` accepts only `None`, `"backward"`, `"forward"`, or `"ortho"`. Other values raise `RuntimeError`.
 
 The CPU implementation uses sine and cosine matrices with an entry count proportional to N squared. Account for this memory use with long sequences.
 

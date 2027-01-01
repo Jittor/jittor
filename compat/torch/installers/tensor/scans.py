@@ -8,6 +8,7 @@ from jittor_core import Var as _JT_VAR
 from .reductions import _get_owner
 
 _BACKEND_SCAN = _backend_op("scan")
+_MISSING_DIM = object()
 
 
 def _assign_out(out, value):
@@ -39,7 +40,7 @@ def _scan_dtype(name, input, dtype, out):
     # Scalar and empty scans return before dispatching a scan kernel.
     # For nonempty tensors reject explicit/out-implied bool on CPU and NPU
     # (CANN aclnnCumsum does not safely accept ACL_BOOL).
-    if target == "bool" and input.ndim and input.numel() and input.device.type in ("cpu", "npu"):
+    if target == "bool" and input.ndim and input.numel():
         raise NotImplementedError(
             f"{name} is not implemented for Bool on {input.device.type.upper()}"
         )
@@ -58,8 +59,10 @@ def _cumulative(native, input, dim, dtype, out):
     return _ensure_contiguous(result)
 
 
-def cumsum(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
+def cumsum(input, dim=_MISSING_DIM, dtype=None, out=None, axis=None, **kwargs):
     """Return a cumulative sum along ``dim`` with Torch's dtype promotion."""
+    if dim is _MISSING_DIM and axis is None:
+        raise TypeError("cumsum() received an invalid combination of arguments - dim is required")
     d = dim if axis is None else axis
     if (dtype is None and out is None and type(d) is int
             and isinstance(input, _JT_VAR)
@@ -76,8 +79,10 @@ def cumsum(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
     return _owner._cumulative(_owner._NATIVE_CUMSUM, input, d, dtype, out)
 
 
-def cumprod(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
+def cumprod(input, dim=_MISSING_DIM, dtype=None, out=None, axis=None, **kwargs):
     """Return a cumulative product along ``dim`` with Torch's dtype promotion."""
+    if dim is _MISSING_DIM and axis is None:
+        raise TypeError("cumprod() received an invalid combination of arguments - dim is required")
     dim = dim if axis is None else axis
     if (dtype is None and out is None and type(dim) is int
             and isinstance(input, _JT_VAR)

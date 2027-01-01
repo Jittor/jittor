@@ -1212,9 +1212,9 @@ def _probe_linalg_eager():
         _CE_BITWISE_LINALG = getattr(jt.core, "_cuda_eager_bitwise", None)
         _CE_LINALG_PROBED = True
 
-
 def neg(input, *, out=None):
     """torch.neg: alias for torch.negative with optional ``out=``."""
+    from .batch43 import validate_bool_operation; validate_bool_operation("neg", (input,))
     if out is None:
         if not _CE_LINALG_PROBED:
             _probe_linalg_eager()
