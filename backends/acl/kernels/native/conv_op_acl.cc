@@ -108,12 +108,16 @@ namespace jittor
         for (int idx = 0; idx < 2; idx++)
         {
             outputTensors[idx] = nullptr;
+            const bool needed = (idx == 0 ? need_input_grad : need_weight_grad)
+                && out_[idx]->is_result_needed();
+            if (!needed)
+                continue;
             auto ret = AcquireAclTensor(scratch->descriptors, outputShapes[idx], out_[idx]->mem_ptr, out_[idx]->size, get_dtype(out_[idx]->dtype()), &outputTensors[idx], use_nchw, out_[idx]);
             if (ret != ACL_SUCCESS) LOGf << name << ": convolution gradient tensor creation failed. ERROR:" << ret;
         }
         // biasgrad nd format; no-bias joint gradients only request dx and dw.
         outputTensors[2] = nullptr;
-        if (output_num == 2)
+        if (output_num == 2 || !need_bias_grad || !out_[2]->is_result_needed())
             return;
         auto ret = AcquireAclTensor(scratch->descriptors, outputShapes[2], out_[2]->mem_ptr, out_[2]->size, get_dtype(out_[2]->dtype()), &outputTensors[2], false);
         if (ret != ACL_SUCCESS) LOGf << name << ": bias gradient tensor creation failed. ERROR:" << ret;
@@ -129,7 +133,12 @@ namespace jittor
         auto dilations = make_acl_int_array(attr->convDilations);
         const bool skip_dx = !need_input_grad && inputShapes[1].size() == 4
             && std::strncmp(acl_soc_name(), "Ascend910B", 10) == 0;
-        bool outputMask[3] = {!skip_dx && out_[0]->is_result_needed(), true, outputShapes.size() == 3};
+        const bool has_bias = outputShapes.size() == 3;
+        bool outputMask[3] = {
+            !skip_dx && need_input_grad && out_[0]->is_result_needed(),
+            need_weight_grad && out_[1]->is_result_needed(),
+            has_bias && need_bias_grad && out_[2]->is_result_needed(),
+        };
         std::unique_ptr<aclBoolArray, decltype(&aclDestroyBoolArray)> outMask(
             aclCreateBoolArray(outputMask, 3), aclDestroyBoolArray);
         USER_CHECK(outMask != nullptr) << "ACL convolution output mask creation failed";

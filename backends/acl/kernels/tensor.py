@@ -949,21 +949,38 @@ def _is_scalar_bound(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
-def clamp_acl(x, min_v=None, max_v=None):
+def clamp_supported(x, min_v=None, max_v=None):
     if not isinstance(x, jt.Var) or x.numel() == 0:
-        return None
+        return False
     if min_v is None and max_v is None:
-        return x
+        return True
     if (min_v is not None and not _is_scalar_bound(min_v)) or (
         max_v is not None and not _is_scalar_bound(max_v)
     ):
-        return None
+        return False
     dt = _jittor_dtype_name(x.dtype)
     if dt not in _ACL_FLOAT_AND_INT_DTYPES:
-        return None
+        return False
     if dt == "bfloat16" and not supports_bfloat16():
+        return False
+    has_min = min_v is not None
+    has_max = max_v is not None
+    lo = float(min_v) if has_min else 0.0
+    hi = float(max_v) if has_max else 0.0
+    if (has_min and lo != lo) or (has_max and hi != hi):
+        return False
+    if has_min and has_max and lo > hi:
+        return False
+    return True
+
+
+def clamp_acl(x, min_v=None, max_v=None):
+    if not clamp_supported(x, min_v, max_v):
         return None
+    if min_v is None and max_v is None:
+        return x
     # Match Jittor promotion when int tensor receives float bound.
+    dt = _jittor_dtype_name(x.dtype)
     if dt not in _ACL_MATH_FLOATS and (
         isinstance(min_v, float) or isinstance(max_v, float)
     ):
@@ -972,10 +989,6 @@ def clamp_acl(x, min_v=None, max_v=None):
     has_max = max_v is not None
     lo = float(min_v) if has_min else 0.0
     hi = float(max_v) if has_max else 0.0
-    if (has_min and lo != lo) or (has_max and hi != hi):
-        return None
-    if has_min and has_max and lo > hi:
-        return None
     return _lazy_op('pointwise_op', 'clamp_scalar_fast')(x, lo, hi, has_min, has_max)
 
 

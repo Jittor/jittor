@@ -24,6 +24,8 @@ def randint_like(input, low=None, high=None, dtype=None, device=None,
     from ...context import get_install_context
     from ...frontend import tensor_frontend
     from ...nested import _torch_register_leaf
+    context = get_install_context(jt)
+    owner = context.target_namespace
     if low is None:
         if high is None:
             raise TypeError("randint_like() missing required argument 'high'")
@@ -36,9 +38,14 @@ def randint_like(input, low=None, high=None, dtype=None, device=None,
         raise RuntimeError(
             "random_ expects 'from' to be less than 'to', but got from=%d >= to=%d"
             % (low, high))
-    target_dtype = dtype if dtype is not None else input.dtype
-    if isinstance(target_dtype, str):
+    if type(dtype) is type:
+        dtype = {
+            bool: owner.bool, int: owner.int64, float: owner.float64,
+            complex: owner.complex128,
+        }.get(dtype, dtype)
+    if dtype is not None and not isinstance(dtype, owner.dtype):
         raise TypeError("randint_like(): dtype must be torch.dtype")
+    target_dtype = dtype if dtype is not None else input.dtype
     target_name = _dtype_to_str(target_dtype, require_compute=False)
     bounds = {
         "int8": (-128, 127), "uint8": (0, 255), "int16": (-32768, 32767),
@@ -46,16 +53,16 @@ def randint_like(input, low=None, high=None, dtype=None, device=None,
         "uint32": (0, (1 << 32) - 1), "int64": (-(1 << 63), (1 << 63) - 1),
         "uint64": (0, (1 << 64) - 1), "bool": (0, 1),
     }
-    if target_name == "bool":
-        raise RuntimeError("to - 1 is out of bounds for bool")
-    if target_name in bounds:
+    if target_name.startswith("complex"):
+        raise RuntimeError("check_random_bounds handles only integral, floating-point and boolean types")
+    if target_name in bounds and target_name != "bool":
         lo, hi = bounds[target_name]
         if low < lo:
             raise RuntimeError("from is out of bounds for %s" % target_name)
         if high - 1 > hi:
             raise RuntimeError("to - 1 is out of bounds for %s" % target_name)
-    context = get_install_context(jt)
-    owner = context.target_namespace
+    if target_name == "bool" and (low < 0 or high > 2):
+        raise RuntimeError("to - 1 is out of bounds for bool")
     dev_type = (
         getattr(device, "type", str(device).split(":", 1)[0])
         if device is not None else None

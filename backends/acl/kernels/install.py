@@ -159,5 +159,7 @@ def install():
                       neural.addmm_supported
                       if implementation is neural.addmm_acl else
                       tensor.topk_supported
-                      if implementation is tensor.topk_acl else None),
+                      if implementation is tensor.topk_acl else
+                      tensor.clamp_supported
+                      if implementation is tensor.clamp_acl else None),
         )

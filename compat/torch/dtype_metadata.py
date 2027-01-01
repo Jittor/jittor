@@ -4,7 +4,9 @@
 #: What torch reads a Python scalar type as where it takes a dtype
 #: (``torch.zeros(3, dtype=int)``, ``x.to(float)``): the 64-bit types, not
 #: jittor's default ``int``/``float``, which are 32-bit.
-_PYTHON_SCALAR_DTYPES = {bool: "bool", int: "int64", float: "float64"}
+_PYTHON_SCALAR_DTYPES = {
+    bool: "bool", int: "int64", float: "float64", complex: "complex128",
+}
 
 
 _TORCH_SCALAR_TYPE_NAMES = {

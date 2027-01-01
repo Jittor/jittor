@@ -60,6 +60,13 @@ def eye(n, m=None, dtype=None, device=None, requires_grad=False, out=None, **kwa
     from ...nested import _torch_register_leaf
     from ...tensor_state import compatibility_owner
     target = compatibility_owner(jt)
+    if type(dtype) is type:
+        dtype = {
+            bool: target.bool, int: target.int64, float: target.float64,
+            complex: target.complex128,
+        }.get(dtype, dtype)
+    if dtype is not None and not isinstance(dtype, target.dtype):
+        raise TypeError("eye(): dtype must be torch.dtype")
     if out is not None:
         if dtype is not None and _dtype_to_str(dtype) != _dtype_to_str(out.dtype):
             raise RuntimeError("eye: dtype must match out dtype")

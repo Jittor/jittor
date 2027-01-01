@@ -302,17 +302,29 @@ def _dispatch_factory(namespace, name, args, kwargs):
 
 
 
+def _normalize_public_dtype(dtype, owner):
+    if type(dtype) is type:
+        scalar_dtypes = {
+            bool: owner.bool, int: owner.int64, float: owner.float64,
+            complex: owner.complex128,
+        }
+        dtype = scalar_dtypes.get(dtype, dtype)
+    return dtype
+
+
 def _validate_public_dtype(name, dtype, owner):
-    if name == "arange" and isinstance(dtype, str):
-        return
+    dtype = _normalize_public_dtype(dtype, owner)
     if dtype is not None and not isinstance(dtype, getattr(owner, "dtype")):
         raise TypeError("%s() received an invalid dtype argument" % name)
+    return dtype
 
 
 def _validate_factory_contract(name, args, kwargs, owner):
     """Validate cheap public metadata before entering a native factory."""
     dtype = kwargs.get("dtype")
-    _validate_public_dtype(name, dtype, owner)
+    dtype = _validate_public_dtype(name, dtype, owner)
+    if dtype is not kwargs.get("dtype"):
+        kwargs["dtype"] = dtype
     if name == "arange":
         if any(isinstance(value, float) and not math.isfinite(value)
                for value in args[:3]):
@@ -1021,6 +1033,7 @@ def _range_out(name, args, *, out, dtype=None, device=None, layout=None,
     g = get_install_context(jt).target_namespace
     if not isinstance(out, jt.Var):
         raise TypeError(f"{name}(): out must be a Tensor")
+    dtype = _normalize_public_dtype(dtype, g)
     if dtype is not None and not isinstance(dtype, g.dtype):
         raise TypeError(f"{name}(): dtype must be a torch.dtype")
     if dtype is not None and dtype != out.dtype:
@@ -1068,9 +1081,13 @@ def _range_out(name, args, *, out, dtype=None, device=None, layout=None,
 
 
 def arange(*args, **kwargs):
+    owner = get_install_context(jt).target_namespace
     if "dtype" in kwargs and kwargs["dtype"] is not None:
-        owner = get_install_context(jt).target_namespace
-        if not isinstance(kwargs["dtype"], getattr(owner, "dtype")):
+        dtype = _normalize_public_dtype(kwargs["dtype"], owner)
+        if dtype is not kwargs["dtype"]:
+            kwargs = dict(kwargs)
+            kwargs["dtype"] = dtype
+        if not isinstance(dtype, getattr(owner, "dtype")):
             raise TypeError("arange() received an invalid dtype argument")
     if _active_threads:
         return _invoke_factory("arange", args, kwargs)
@@ -1124,12 +1141,12 @@ def arange(*args, **kwargs):
         if (args and len(args) <= 3 and all(type(v) is int for v in args)
                 and "start" not in kwargs and "end" not in kwargs and "step" not in kwargs):
             kwargs = dict(kwargs)
-            kwargs["dtype"] = "int64"
+            kwargs["dtype"] = owner.int64
         else:
             bounds = tuple(args[:3]) + tuple(kwargs[k] for k in ("start", "end", "step") if k in kwargs)
             kwargs = dict(kwargs)
-            kwargs["dtype"] = (get_install_context(jt).target_namespace.get_default_dtype()
-                               if any(_is_floating_bound(value) for value in bounds) else "int64")
+            kwargs["dtype"] = (owner.get_default_dtype()
+                               if any(_is_floating_bound(value) for value in bounds) else owner.int64)
     return _invoke_factory("arange", args, kwargs)
 
 
