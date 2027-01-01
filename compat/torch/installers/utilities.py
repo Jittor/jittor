@@ -1500,6 +1500,8 @@ class DLDeviceType(_enum_dl.IntEnum):
 
 def to_dlpack(tensor):
     """Export a tensor to a DLPack capsule via Jittor's native C++ DLPack owner."""
+    if bool(getattr(tensor, "requires_grad", False)):
+        raise BufferError("Can't export tensors that require gradient, use tensor.detach()")
     return jt.to_dlpack(tensor)
 
 
@@ -1511,6 +1513,8 @@ def from_dlpack(ext_tensor, *, device=None, copy=None):
     from .tensor import _import_numpy_zero_copy, _is_non_overlapping_and_dense, _validate_numpy_array_for_torch
 
     target = get_install_context(jt).target_namespace
+    if bool(getattr(ext_tensor, "requires_grad", False)):
+        raise BufferError("Can't export tensors that require gradient, use tensor.detach()")
     if isinstance(ext_tensor, _np.ndarray) and not ext_tensor.flags.writeable and copy in (None, False):
         _validate_numpy_array_for_torch(ext_tensor, caller="from_dlpack")
         result = _import_numpy_zero_copy(ext_tensor, warn_readonly=False)

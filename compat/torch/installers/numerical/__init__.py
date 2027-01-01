@@ -221,7 +221,7 @@ register_fidelity(
     _PCA_LOWRANK_FIDELITY_DETAIL,
 )
 
-from .sparse import _SparseCOO
+from .sparse import _SparseCOO, _SparseCSR
 
 from .sparse import sparse_coo_tensor, sparse_csr_tensor, sparse_mm
 
@@ -1181,10 +1181,14 @@ def _tensor_abs(value):
 def _sparse_sum(x, dim=None, dtype=None):
     if isinstance(x, _SparseCOO):
         return x.sum(dim=dim, dtype=dtype)
-    from ...types import _dtype_to_str
-    if dtype is not None:
-        x = x.cast(_dtype_to_str(dtype))
-    return x.sum() if dim is None else x.sum(dim=dim)
+    layout_name = "SparseCsr" if isinstance(x, _SparseCSR) else "Strided"
+    if dim is None:
+        raise RuntimeError(
+            f"coalesce expected sparse coordinate tensor layout but got {layout_name}"
+        )
+    raise NotImplementedError(
+        f"Could not run 'aten::_indices' with arguments from the '{layout_name + 'CPU' if layout_name == 'SparseCsr' else 'CPU'}' backend."
+    )
 
 
 def _vdet(self):

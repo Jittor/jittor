@@ -1368,17 +1368,18 @@ def frombuffer(buffer, *, dtype, count=-1, offset=0, requires_grad=False):
             "uint32": _np.uint32, "int32": _np.int32,
             "uint64": _np.uint64, "int64": _np.int64,
             "float16": _np.float16, "float32": _np.float32,
-            "float64": _np.float64,
+            "float64": _np.float64, "complex64": _np.complex64,
+            "complex128": _np.complex128,
         }.get(ds)
         if ds == "bfloat16":
             raw = _np.frombuffer(buffer, dtype=_np.uint16, count=count, offset=offset)
-            arr = (raw.astype(_np.uint32) << 16).view(_np.float32)
-            v = from_numpy(_np.ascontiguousarray(arr))
+            v = jt.reinterpret_view(_import_numpy_zero_copy(raw, warn_readonly=not isinstance(buffer, memoryview)), raw.shape, "bfloat16")
+            v.__dict__["_numpy_base_ref"] = raw
         else:
             if np_dtype is None:
                 raise TypeError(f"torch.frombuffer unsupported dtype: {_jittor_dtype_name(dtype)}")
-            arr = _np.frombuffer(buffer, dtype=_jittor_dtype_name(np_dtype), count=count, offset=offset)
-            v = from_numpy(_np.ascontiguousarray(arr))
+            arr = _np.frombuffer(buffer, dtype=np_dtype, count=count, offset=offset)
+            v = _import_numpy_zero_copy(arr, warn_readonly=not isinstance(buffer, memoryview))
         if requires_grad:
             v.requires_grad_(True)
             _torch_register_leaf(v)
