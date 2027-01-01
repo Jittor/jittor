@@ -45,10 +45,19 @@ MappedConv2dOp::MappedConv2dOp(
     set_flag(OpFlags::_manual_set_vnbb);
     set_flag(OpFlags::_grads);
     if (!runtime_flag_no_grad()) {
-        if (!weight->is_stop_grad())
+        // ACL convolution backward consumes both forward operands even when
+        // only one gradient is requested. Keep both device buffers alive for
+        // the whole backward traversal whenever any convolution edge can
+        // contribute a gradient.
+        const bool backward_needs_inputs =
+            !x->is_stop_grad() || !weight->is_stop_grad()
+            || (!bias.empty() && !bias[0]->is_stop_grad());
+        if (backward_needs_inputs) {
             x->set_flag(VarFlags::_needed_by_backward);
-        if (!x->is_stop_grad())
             weight->set_flag(VarFlags::_needed_by_backward);
+        }
+        if (!bias.empty() && !bias[0]->is_stop_grad())
+            bias[0]->set_flag(VarFlags::_needed_by_backward);
     }
     y = create_output(nullptr, x->dtype());
 }
@@ -69,16 +78,22 @@ void MappedConv2dOp::grads(Var** douts, VarPtr* dins) {
         // activation. An unrestricted posthook observes its recorded edge.
         return grad_input_reachable(value) || posthook_needs_forward_inputs(id);
     };
+    auto* bwd = dynamic_cast<MappedConv2dBwdOp*>(res[0]->input());
     if (needed(x)) {
         dins[0] = move(res[0]);
-    } else {
-        if (auto* bwd = dynamic_cast<MappedConv2dBwdOp*>(res[0]->input()))
-            bwd->need_input_grad = false;
+    } else if (bwd) {
+        bwd->need_input_grad = false;
     }
-    if (needed(weight))
+    if (needed(weight)) {
         dins[1] = move(res[1]);
-    if (!bias.empty() && needed(bias[0]))
+    } else if (bwd) {
+        bwd->need_weight_grad = false;
+    }
+    if (!bias.empty() && needed(bias[0])) {
         dins[2] = move(res[2]);
+    } else if (bwd) {
+        bwd->need_bias_grad = false;
+    }
 }
 
 void MappedConv2dOp::infer_shape() {

@@ -335,6 +335,9 @@ namespace jittor
     {
     public:
         using Runner::Runner;
+        bool need_input_grad = true;
+        bool need_weight_grad = true;
+        bool need_bias_grad = true;
 
         void run()
         {
@@ -347,6 +350,7 @@ namespace jittor
             }
             try
             {
+                this->set_gradient_mask(need_input_grad, need_weight_grad, need_bias_grad);
                 this->setupInputDesc();
                 this->setupOutputDesc();
                 this->executeOp(entry);
@@ -1123,7 +1127,7 @@ namespace jittor
              auto *_op = static_cast<MappedConv2dBwdOp *>(op);
              auto zero_var = [](Var *v, const char *ctx)
              {
-                 if (!v || v->size <= 0)
+                 if (!v || !v->mem_ptr || v->size <= 0)
                      return;
                  auto ret = aclrtMemsetAsync(v->mem_ptr, v->size, 0, v->size, aclstream);
                  if (ret != ACL_SUCCESS)
@@ -1132,9 +1136,12 @@ namespace jittor
              };
              if (!_op->dout->num || !_op->x->num)
              {
-                 zero_var(_op->dx, "mapped_conv2d_bwd(dx)");
-                 zero_var(_op->dw, "mapped_conv2d_bwd(dw)");
-                 zero_var(_op->db, "mapped_conv2d_bwd(db)");
+                 if (_op->need_input_grad)
+                     zero_var(_op->dx, "mapped_conv2d_bwd(dx)");
+                 if (_op->need_weight_grad)
+                     zero_var(_op->dw, "mapped_conv2d_bwd(dw)");
+                 if (_op->need_bias_grad)
+                     zero_var(_op->db, "mapped_conv2d_bwd(db)");
                  return;
              }
              AclExecutionRunner<Conv2dBackwardOpRunner, false> runner;
@@ -1154,6 +1161,8 @@ namespace jittor
              attr->is_transposed = false;
              runner.cube_math_type = _op->allow_reduced_precision ? 1 : 0;
              runner.need_input_grad = _op->need_input_grad;
+             runner.need_weight_grad = _op->need_weight_grad;
+             runner.need_bias_grad = _op->need_bias_grad;
              runner.jt_name = "conv2dbackward";
              runner.op_attr.reset(attr);
              runner.add(_op->dout, true);

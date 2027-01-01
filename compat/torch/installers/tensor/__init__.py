@@ -928,6 +928,12 @@ def _validate_tensor_constructor(data, dtype, Var):
 def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False, **kw):
     if kw:
         raise TypeError(f"tensor() got an unexpected keyword argument '{next(iter(kw))}'")
+    g = compatibility_owner(jt)
+    scalar_dtypes = {
+        bool: g.bool, int: g.int64, float: g.float64, complex: g.complex128,
+    }
+    if type(dtype) is type and dtype in scalar_dtypes:
+        dtype = scalar_dtypes[dtype]
     if _active_threads and any_torch_dispatch_mode_on_stack():
         from ..._dispatch_mode import _disable_current_modes
         from ...fake_tensor import active_fake_mode
@@ -950,7 +956,6 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
         if (not data.flags.c_contiguous and data.ndim >= 2 and data.size > 0
                 and all(st % data.dtype.itemsize == 0 for st in data.strides)):
             _src_np_elem_strides = tuple(int(st // data.dtype.itemsize) for st in data.strides)
-    g = compatibility_owner(jt)
     Var = g.Var
     if dtype is not None and not isinstance(dtype, getattr(g, "dtype")):
         raise TypeError("tensor(): argument 'dtype' must be torch.dtype, not %s" % type(dtype).__name__)
@@ -1200,6 +1205,13 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
 def as_tensor(data, dtype=None, device=None):
     g = compatibility_owner(jt)
     Var = g.Var
+    scalar_dtypes = {
+        bool: g.bool, int: g.int64, float: g.float64, complex: g.complex128,
+    }
+    if type(dtype) is type and dtype in scalar_dtypes:
+        dtype = scalar_dtypes[dtype]
+    if dtype is not None and not isinstance(dtype, g.dtype):
+        raise TypeError("as_tensor(): argument 'dtype' must be torch.dtype, not %s" % type(dtype).__name__)
     from ...types import _DEFAULT_DEVICE_CONTEXT
     _all_stk = getattr(_DEFAULT_DEVICE_CONTEXT, "all_stack", None)
     meta = _is_meta_device_request(device) or (

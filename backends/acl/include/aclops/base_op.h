@@ -82,6 +82,8 @@ namespace jittor
 
         virtual void setupOutputDesc();
 
+        virtual void set_gradient_mask(bool, bool, bool) {}
+
         virtual void syncRun();
 
         void checkRet(aclnnStatus ret);

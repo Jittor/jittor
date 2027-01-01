@@ -33,6 +33,14 @@ namespace jittor
         // to HF32, so without this the two frameworks ran different math.
         int cube_math_type = 0;
         bool need_input_grad = true;
+        bool need_weight_grad = true;
+        bool need_bias_grad = true;
+        void set_gradient_mask(bool input, bool weight, bool bias) override
+        {
+            need_input_grad = input;
+            need_weight_grad = weight;
+            need_bias_grad = bias;
+        }
         Conv2dBackwardOpRunner();
     };
 
