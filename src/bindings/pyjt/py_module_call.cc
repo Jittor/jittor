@@ -1712,7 +1712,7 @@ PyObject* build_activation(FastActKind kind, PyObject* name, PyObject* dict, PyO
         }
         if (keep_graph) return nullptr;
         refresh_gelu_override_cache();
-        if (gelu_inf_fast_ok && v->dtype() == ns_float32 && v->is_contiguous()
+        if (gelu_inf_fast_ok && v->is_contiguous()
                 && v->num >= 1024 && has_gelu_input_boundary(v)) {
             PyObject* out = cuda_inference_gelu(x, is_tanh);
             if (!out) return nullptr;

@@ -96,7 +96,7 @@ static void launch_unary_16f(
 ) {
     // Limit the number of live FP32 intermediates for the full tanhf path.
     if constexpr (OP == (int)FastUnaryOp::Lgamma || OP == (int)FastUnaryOp::Digamma
-            || OP == (int)FastUnaryOp::Erfinv || (IS_BF16 && OP == (int)FastUnaryOp::GeluTanh)) {
+            || OP == (int)FastUnaryOp::Erfinv) {
         bool aligned8 = ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y)) & 7u) == 0;
         if (n >= 4 && (n & 3) == 0 && aligned8) {
             int64_t n4 = n >> 2;

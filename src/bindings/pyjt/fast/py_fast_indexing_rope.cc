@@ -1720,6 +1720,7 @@ PyObject* cuda_inference_gelu(PyObject* input, bool tanh) {
         const NanoString dt = value->dtype();
         if ((dt == ns_float32 || dt == ns_float16 || dt == ns_bfloat16)
                 && value->num > 0 && value->is_contiguous()
+                && value->storage_offset_bytes == 0
                 && value->placement.explicit_backend
                 && value->placement.device.backend == BackendId::Cuda) {
             const auto op = tanh ? FastUnaryOp::GeluTanh : FastUnaryOp::Gelu;
