@@ -56,7 +56,7 @@ VarPtr try_eager_cuda_code(const NanoVector& shape, NanoString dtype, Var* const
                 || input->flag(VarFlags::_execution_failed) || !input->mem_ptr
                 || !input->allocator || !input->allocator->is_cuda()
                 || input->placement != placement || input->device_id != placement.device.index
-                || !input->is_contiguous())
+                || !input->is_contiguous() || input->storage_offset_bytes != 0)
             return {};
     }
     TryExecutorEntryScope entry;
