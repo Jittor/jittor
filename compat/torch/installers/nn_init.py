@@ -13,17 +13,17 @@ from ..fidelity import Fidelity, register_api_bindings
 from ...diagnostics import EXPECTED, swallowed
 
 
+import math
 import types as _types_init
 import jittor as _jt2
-from jittor.init.scaling import _kaiming_uniform_
+from jittor.init._fan import _calculate_fan_in_and_fan_out, calculate_gain
 from ..context import get_install_context
 from types import MappingProxyType
 import jittor.init as _native_init
 
 _NATIVE_INITIALIZERS = MappingProxyType({
     name: getattr(_native_init, name)
-    for name in ("kaiming_normal_", "gauss_", "xavier_uniform_", "xavier_gauss_",
-                 "xavier_normal_", "relu_invariant_gauss_", "invariant_uniform_")
+    for name in ("gauss_", "xavier_gauss_", "relu_invariant_gauss_", "invariant_uniform_")
     if hasattr(_native_init, name)
 })
 
@@ -57,20 +57,37 @@ def _not_var(t):
     return not isinstance(t, _jt2.Var)
 
 
-def _initialization_dtype(tensor):
+def _expanded_axes(tensor):
+    return [i for i, (size, stride) in enumerate(zip(tensor.shape, tensor.stride()))
+            if size > 1 and stride == 0]
+
+
+def _initialization_dtype(tensor, distribution):
     dtype = _jittor_dtype_name(tensor.dtype)
     if dtype not in ("float16", "bfloat16", "float32", "float64"):
-        raise RuntimeError("random initialization requires a supported floating dtype")
+        names = {"int8": "Char", "uint8": "Byte", "int16": "Short", "int32": "Int",
+                 "int64": "Long", "bool": "Bool"}
+        kernel = ("check_uniform_bounds" if distribution == "uniform"
+                  else f"{distribution}_kernel_{tensor.device.type}")
+        raise NotImplementedError(f'"{kernel}" not implemented for {names.get(dtype, dtype)!r}')
+    if _expanded_axes(tensor):
+        raise RuntimeError("unsupported operation: more than one element of the written-to "
+                           "tensor refers to a single memory location. Please clone() "
+                           "the tensor before performing the operation.")
     # Apply the distribution's scale/offset before rounding to low precision.
     return dtype, "float32" if dtype in ("float16", "bfloat16") else dtype
+
+
+def _check_std(std):
+    if not std >= 0:
+        raise RuntimeError(f"normal expects std >= 0.0, but found std {std:g}")
 
 
 def _normal_values(tensor, mean=0.0, std=1.0, generator=None):
     """Shared draw/validation owner; callers retain their in-place policy."""
     mean, std = float(mean), float(std)
-    if not std >= 0:
-        raise RuntimeError("normal expects std >= 0.0")
-    dtype, compute_dtype = _initialization_dtype(tensor)
+    _check_std(std)
+    dtype, compute_dtype = _initialization_dtype(tensor, "normal")
     target = get_install_context(jt).target_namespace
     # Factories own generator validation, device placement and native draws.
     with jt.no_grad():
@@ -85,16 +102,26 @@ def normal_(tensor, mean=0.0, std=1.0, generator=None):
     return _assign(tensor, _normal_values(tensor, mean, std, generator))
 
 
+def _check_bounds(tensor, a, b):
+    limits = get_install_context(jt).target_namespace.finfo(tensor.dtype)
+    for name, value in (("from", a), ("to", b)):
+        if not limits.min <= value <= limits.max:
+            dtype = {"float32": "float", "float64": "double", "float16": "Half",
+                     "bfloat16": "BFloat16"}[_jittor_dtype_name(tensor.dtype)]
+            raise RuntimeError(f"{name} is out of bounds for {dtype}")
+    if a > b:
+        raise RuntimeError("uniform_ expects to return a [from, to) range, "
+                           f"but found from={a:g} > to={b:g}")
+    if b - a > limits.max:
+        raise RuntimeError("uniform_ requires an ordered range within the tensor dtype limit")
+
+
 def _uniform_values(tensor, a=0.0, b=1.0, generator=None):
     """Sample with target dtype/device, before the caller writes any storage."""
     a, b = float(a), float(b)
-    dtype, compute_dtype = _initialization_dtype(tensor)
+    dtype, compute_dtype = _initialization_dtype(tensor, "uniform")
+    _check_bounds(tensor, a, b)
     target = get_install_context(jt).target_namespace
-    limits = target.finfo(tensor.dtype)
-    if not (limits.min <= a <= limits.max and limits.min <= b <= limits.max):
-        raise RuntimeError("uniform_ bounds are out of range for the tensor dtype")
-    if a > b or b - a > limits.max:
-        raise RuntimeError("uniform_ requires an ordered range within the tensor dtype limit")
     with jt.no_grad():
         draw = target.rand(tuple(tensor.shape), dtype=compute_dtype,
                            device=tensor.device, generator=generator)
@@ -112,7 +139,7 @@ def _exponential_values(tensor, lambd=1.0, generator=None):
     rate = float(lambd)
     if not rate > 0:
         raise RuntimeError("exponential_ requires lambd > 0")
-    dtype, _ = _initialization_dtype(tensor)
+    dtype, _ = _initialization_dtype(tensor, "exponential")
     draw_dtype = "float64" if dtype == "float64" else "float32"
     target = get_install_context(jt).target_namespace
     with jt.no_grad():
@@ -138,31 +165,36 @@ def uniform_(tensor, a=0.0, b=1.0, generator=None, *, low=None, high=None):
     return _assign(tensor, _uniform_values(tensor, a, b, generator))
 
 
+def _fill(tensor, value):
+    if _not_var(tensor):
+        return tensor
+    # A constant needs only one write per storage location on expanded views.
+    with jt.no_grad(), device_scope_like(tensor):
+        axes = _expanded_axes(tensor)
+        dest = tensor
+        if axes:
+            dest = tensor[tuple(slice(1) if i in axes else slice(None)
+                                for i in range(tensor.ndim))]
+        _assign(dest, jt.full(dest.shape, value, dtype=dest.dtype))
+    return tensor
+
+
 def zeros_(tensor):
-    if _not_var(tensor): return tensor
-    return _assign(tensor, _jt2.zeros(tensor.shape, tensor.dtype))
+    return _fill(tensor, 0)
 
 
 def kaiming_uniform_(tensor, a=0, mode='fan_in',
                      nonlinearity='leaky_relu', generator=None):
-    if generator is None:
-        return _kaiming_uniform_(tensor, uniform_, a, mode, nonlinearity)
-    # The native helper refuses an explicit generator: it cannot advance a
-    # per-generator stream. `uniform_` can -- it draws from the shim Generator
-    # through the factory RNG owner -- so the same Kaiming bound is computed
-    # here and the draw goes through that path. RandLoRA initialises its
-    # projections this way.
-    if _not_var(tensor):
+    if _not_var(tensor) or 0 in tensor.shape:
         return tensor
-    import math
-    from jittor.init._fan import calculate_std
-    bound = math.sqrt(3.0) * calculate_std(tensor, mode, nonlinearity, a)
+    fan = _calculate_correct_fan(tensor, mode)
+    std = calculate_gain(nonlinearity, a) / math.sqrt(fan)
+    bound = math.sqrt(3.0) * std
     return uniform_(tensor, -bound, bound, generator)
 
 
 def ones_(tensor):
-    if _not_var(tensor): return tensor
-    return _assign(tensor, _jt2.ones(tensor.shape, tensor.dtype))
+    return _fill(tensor, 1)
 
 
 def constant_(tensor, val=0.0, *, value=None):
@@ -170,8 +202,7 @@ def constant_(tensor, val=0.0, *, value=None):
         if val != 0.0 and val != value:
             raise TypeError("constant_ received conflicting values for val and value")
         val = value
-    if _not_var(tensor): return tensor
-    return _assign(tensor, _jt2.ones(tensor.shape, tensor.dtype) * val)
+    return _fill(tensor, val)
 
 
 def _cody_erf_or_erfc(x, complementary=False):
@@ -290,14 +321,14 @@ def _erfinv_np(x):
 
 def trunc_normal_(tensor, mean=0.0, std=1.0, a=-2.0, b=2.0, generator=None):
     if _not_var(tensor): return tensor
-    if a > b:
-        raise ValueError("trunc_normal_: lower bound a must be <= upper bound b")
+    _initialization_dtype(tensor, "uniform")
     import math as _math
     import numpy as _np
     # Exact inverse-CDF sampling on absolute interval [a, b], matching PyTorch.
     sqrt2 = _math.sqrt(2.0)
     low_u = _math.erf((float(a) - float(mean)) / (float(std) * sqrt2))
     high_u = _math.erf((float(b) - float(mean)) / (float(std) * sqrt2))
+    _check_bounds(tensor, low_u, high_u)
     if generator is not None and hasattr(generator, "_rng"):
         u = generator._rng.uniform(low_u, high_u, size=tuple(int(d) for d in tensor.shape))
     elif generator is not None and hasattr(generator, "initial_seed"):
@@ -317,16 +348,12 @@ def _fan(t):
     # and compare fans while building the model.
     sh = tuple(int(dim) for dim in t.shape)
     if len(sh) < 2:
-        return sh[0], sh[0]
-    num_input_fmaps, num_output_fmaps = sh[1], sh[0]
-    rf = 1
-    for s in sh[2:]:
-        rf *= s
-    return num_input_fmaps * rf, num_output_fmaps * rf
+        raise ValueError("Fan in and fan out can not be computed for tensor with fewer than 2 dimensions")
+    return _calculate_fan_in_and_fan_out(sh)
 
 
 def _calculate_correct_fan(tensor, mode):
-    mode = str(mode).lower()
+    mode = mode.lower()
     if mode not in ("fan_in", "fan_out"):
         raise ValueError("Mode %s not supported, please use fan_in or fan_out" % mode)
     fan_in, fan_out = get_install_context(jt).target_namespace.nn.init._calculate_fan_in_and_fan_out(tensor)
@@ -362,13 +389,19 @@ def _dirac(tensor, groups=1):
 
 def _orth(t, gain=1.0):
     import numpy as _np
-    from jittor._core.var import device_scope_like
+    if t.ndim < 2:
+        raise ValueError("Only tensors with 2 or more dimensions are supported")
     if int(t.numel()) == 0:
         return t
     sh = t.shape
     rows = int(sh[0])
-    cols = int(t.numel() // rows) if len(sh) > 1 else 1
-    dt = _jittor_dtype_name(t.dtype)
+    cols = int(t.numel() // rows)
+    dt, _ = _initialization_dtype(t, "normal")
+    if t.device.type == "cpu" and dt in ("float16", "bfloat16"):
+        name = "Half" if dt == "float16" else "BFloat16"
+        raise NotImplementedError(f'"geqrf_cpu" not implemented for {name!r}')
+    if not isinstance(gain, (int, float, jt.Var)):
+        raise TypeError(f"mul_(): argument 'other' (position 1) must be Tensor, not {type(gain).__name__}")
     flattened = _np.random.randn(rows, cols)
     if rows < cols:
         flattened = flattened.T
@@ -380,8 +413,7 @@ def _orth(t, gain=1.0):
         q = q.T
     with device_scope_like(t):
         arr = jt.array((float(gain) * q).reshape(sh), dtype=dt)
-        t.assign(arr if _jittor_dtype_name(arr.dtype) == dt else arr.cast(dt))
-    return t
+        return _assign(t, arr.cast(dt))
 
 
 def _sparse(tensor, sparsity, std=0.01, generator=None):
@@ -390,6 +422,8 @@ def _sparse(tensor, sparsity, std=0.01, generator=None):
     shape = [int(d) for d in tensor.shape]
     if len(shape) != 2:
         raise ValueError("Only tensors with 2 dimensions are supported")
+    _check_std(float(std))
+    dtype, _ = _initialization_dtype(tensor, "normal")
     rows, cols = shape
     num_zeros = int(_np.ceil(float(sparsity) * rows))
     rng = _np.random.default_rng()
@@ -397,8 +431,8 @@ def _sparse(tensor, sparsity, std=0.01, generator=None):
     for col in range(cols):
         zero_rows = rng.permutation(rows)[:num_zeros]
         arr[zero_rows, col] = 0.0
-    tensor.assign(jt.array(arr).cast(_jittor_dtype_name(tensor.dtype)))
-    return tensor
+    with device_scope_like(tensor):
+        return _assign(tensor, jt.array(arr).cast(dtype))
 
 
 class _GuardedInit(_types_init.ModuleType):
@@ -419,8 +453,12 @@ class _GuardedInit(_types_init.ModuleType):
         object.__setattr__(self, key, value)
 
 
-def kaiming_normal_(tensor, *args, **kwargs):
-    return _native_initializer('kaiming_normal_', tensor, *args, **kwargs)
+def kaiming_normal_(tensor, a=0, mode="fan_in", nonlinearity="leaky_relu", generator=None):
+    if _not_var(tensor) or 0 in tensor.shape:
+        return tensor
+    fan = _calculate_correct_fan(tensor, mode)
+    std = calculate_gain(nonlinearity, a) / math.sqrt(fan)
+    return normal_(tensor, 0.0, std, generator)
 
 
 def gauss_(tensor, *args, **kwargs):
@@ -428,16 +466,9 @@ def gauss_(tensor, *args, **kwargs):
 
 
 def xavier_uniform_(tensor, gain=1.0, generator=None):
-    if generator is None:
-        return _native_initializer('xavier_uniform_', tensor, gain)
-    # Native xavier_uniform_ has no generator parameter. Its distribution is
-    # uniform(-bound, bound) with bound = gain * sqrt(6 / (fan_in + fan_out));
-    # route the draw through uniform_, which advances the shim Generator.
     if _not_var(tensor):
         return tensor
-    import math
-    from jittor.init._fan import _calculate_fan_in_and_fan_out
-    fan_in, fan_out = _calculate_fan_in_and_fan_out(tuple(tensor.shape))
+    fan_in, fan_out = _fan(tensor)
     bound = gain * math.sqrt(6.0 / (fan_in + fan_out))
     return uniform_(tensor, -bound, bound, generator)
 
@@ -447,15 +478,9 @@ def xavier_gauss_(tensor, *args, **kwargs):
 
 
 def xavier_normal_(tensor, gain=1.0, generator=None):
-    if generator is None:
-        # jittor's xavier_normal implementation is named xavier_gauss_; native
-        # jittor.init has no xavier_normal_ symbol.
-        return _native_initializer('xavier_gauss_', tensor, gain)
     if _not_var(tensor):
         return tensor
-    import math
-    from jittor.init._fan import _calculate_fan_in_and_fan_out
-    fan_in, fan_out = _calculate_fan_in_and_fan_out(tuple(tensor.shape))
+    fan_in, fan_out = _fan(tensor)
     std = gain * math.sqrt(2.0 / (fan_in + fan_out))
     return normal_(tensor, 0.0, std, generator)
 
@@ -492,7 +517,6 @@ def _install_init_aliases(registry=None):
     for _name, _value in vars(_native_init).items():
         if not _name.startswith("__"):
             setattr(_init, _name, _value)
-    from jittor.init.scaling import _kaiming_uniform_
     # Torch-style in-place initializers. uniform_/normal_ use the factory RNG
     # owner; remaining initializer limitations are registered below.
 
@@ -506,8 +530,7 @@ def _install_init_aliases(registry=None):
                      ("zeros_", zeros_), ("ones_", ones_), ("constant_", constant_),
                      ("trunc_normal_", trunc_normal_)]:
         setattr(_init, name, fn)
-    # Reuse native kaiming/xavier/gauss mathematics, then the same no-grad
-    # destination writeback as the Torch-style initializers above.
+    # All scaled initializers share the same no-grad destination writeback.
     for _nm in ("kaiming_normal_", "kaiming_uniform_", "gauss_",
                 "xavier_uniform_", "xavier_gauss_", "xavier_normal_",
                 "relu_invariant_gauss_", "invariant_uniform_"):

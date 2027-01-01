@@ -152,7 +152,8 @@ def _ordered_adamw_update(p, grad, m, v, steps, i, lr, beta1, beta2, decay, eps,
         p.addcdiv_(m, denom, value=-lr / (1 - beta1 ** step))
 
 
-def _group_parameters(params, differentiable=False):
+def _prepare_group(group, existing, differentiable=False):
+    params = group["params"]
     if isinstance(params, (set, frozenset)):
         raise TypeError(
             "optimizer parameters need to be organized in ordered collections, "
@@ -161,6 +162,21 @@ def _group_parameters(params, differentiable=False):
     # A Tensor is iterable along its first dimension, but as a group's
     # "params" value it represents one parameter, including for scalars.
     params = _TrackedParamList((params,) if isinstance(params, jt.Var) else params)
+    if any(isinstance(p, tuple) for p in params):
+        if not all(isinstance(p, tuple) for p in params):
+            raise ValueError("all optimizer params should be with/without names. "
+                             "Some param names are missing")
+        names, tensors = [], []
+        for name, tensor in params:
+            names.append(name)
+            tensors.append(tensor)
+        group["param_names"] = names
+        params = _TrackedParamList(tensors)
+    named = "param_names" in group
+    if existing and named != ("param_names" in existing[0]):
+        how = "with" if named else "without"
+        raise ValueError("all optimizer param groups should be with/without names. "
+                         f"cannot add param group {how} names to the optimizer")
     for param in params:
         if not isinstance(param, jt.Var):
             raise TypeError("optimizer can only optimize Tensors, but one of the "
@@ -168,7 +184,7 @@ def _group_parameters(params, differentiable=False):
         if not differentiable and not (getattr(param, "is_leaf", True)
                                        or getattr(param, "retains_grad", False)):
             raise ValueError("can't optimize a non-leaf Tensor")
-    return params
+    group["params"] = params
 
 
 def _ensure_tracked_param_lists(groups):
@@ -195,8 +211,7 @@ def _adopt_published_gradients(self, groups):
 def add_param_group(self, param_group):
     if not isinstance(param_group, dict):
         raise TypeError("param_group must be a dict")
-    param_group["params"] = _group_parameters(
-        param_group["params"], getattr(self, "differentiable", False))
+    _prepare_group(param_group, self.param_groups, getattr(self, "differentiable", False))
     state = get_install_context(jt).state["optimizer_frontend_native"]
     with tensor_frontend(state["tensor_type"]):
         self._native_add_param_group(param_group)
@@ -215,12 +230,16 @@ def initialize_base(self, params, lr, *args, **kwargs):
         raise TypeError("optimizer params must be an iterable of tensors or parameter groups")
     params = list(params)
     if params and not isinstance(params[0], Mapping):
-        params = _group_parameters(params)
-    else:
-        params = [dict(group, params=_group_parameters(group["params"]))
-                  if isinstance(group, Mapping) else group for group in params]
+        params = [{"params": params}]
+    groups = []
+    for group in params:
+        if not isinstance(group, Mapping):
+            raise TypeError("optimizer parameter groups must be dictionaries")
+        group = dict(group)
+        _prepare_group(group, groups, getattr(self, "differentiable", False))
+        groups.append(group)
     with tensor_frontend(tensor_type):
-        state["base_init"](self, params, lr, *args, **kwargs)
+        state["base_init"](self, groups, lr, *args, **kwargs)
     _ensure_tracked_param_lists(self.param_groups)
     _adopt_published_gradients(self, self.param_groups)
 
@@ -231,16 +250,24 @@ def _initialize_algorithm(name, instance, args, kwargs):
         state["algorithms"][name](instance, *args, **kwargs)
 
 
-def initialize_sgd(self, params, lr, momentum=0, weight_decay=0, dampening=0, nesterov=False,
-                   *, maximize=False, foreach=None, fused=None):
+def _validate_fused_options(foreach, fused, differentiable):
+    # Torch 2.11 checks constructor keywords, not per-group overrides or
+    # restored checkpoint metadata.
     if foreach and fused:
         raise RuntimeError("`fused` and `foreach` cannot be `True` together.")
+    if fused and differentiable:
+        raise RuntimeError("`fused` does not support `differentiable`")
+
+
+def initialize_sgd(self, params, lr, momentum=0, weight_decay=0, dampening=0, nesterov=False,
+                   *, maximize=False, foreach=None, differentiable=False, fused=None):
+    _validate_fused_options(foreach, fused, differentiable)
+    self.differentiable = differentiable
     maximize = bool(maximize)
     result = _initialize_algorithm("SGD", self,
         (params, lr, momentum, weight_decay, dampening, nesterov),
         {"torch_math": True, "fused": fused, "maximize": maximize})
     self.foreach = foreach
-    self.differentiable = False
     for group in self.param_groups:
         for key in ("momentum", "dampening", "weight_decay", "nesterov",
                     "differentiable", "maximize", "foreach", "fused"):
@@ -272,6 +299,8 @@ def adagrad_defaults(self):
 def initialize_adagrad(self, params, lr=1e-2, lr_decay=0, weight_decay=0,
                        initial_accumulator_value=0, eps=1e-10, foreach=None, *,
                        maximize=False, differentiable=False, fused=None):
+    _validate_fused_options(foreach, fused, differentiable)
+    self.differentiable = differentiable
     return _initialize_algorithm("Adagrad", self,
         (params, lr, lr_decay, weight_decay, initial_accumulator_value, eps, foreach),
         dict(maximize=maximize, differentiable=differentiable, fused=fused))
@@ -318,6 +347,9 @@ def make_optimizer_frontend(native, tensor_type):
         }
         if name == "Adagrad":
             attributes["defaults"] = property(adagrad_defaults)
+            # Torch execution hints share the native dense arithmetic.
+            from jittor.optim.algorithms.adagrad import validate_adagrad_hyperparameters
+            attributes["_validate_options"] = staticmethod(validate_adagrad_hyperparameters)
         setattr(module, name, type(name, (algorithm, base), attributes))
     for name in ("opt_grad", "LRScheduler", "LambdaLR"):
         if hasattr(native, name):

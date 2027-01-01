@@ -5,14 +5,18 @@ from jittor._core.dtypes import dtype_name
 from ..base import Optimizer, _state_buffer, _update_preserve_dtype
 
 
-def validate_adagrad_options(options):
-    """Reject unsupported execution modes before changing parameters/state."""
+def validate_adagrad_hyperparameters(options):
     for name in ("lr", "lr_decay", "weight_decay", "initial_accumulator_value", "eps"):
         value = options[name]
         if isinstance(value, jt.Var):
             raise NotImplementedError("Adagrad tensor-valued hyperparameters are not supported")
         if not isinstance(value, Real) or not 0 <= value:
             raise ValueError("Invalid Adagrad %s: %r" % (name, value))
+
+
+def validate_adagrad_options(options):
+    """Reject unsupported native execution modes before changing state."""
+    validate_adagrad_hyperparameters(options)
     for name in ("foreach", "differentiable", "fused"):
         if options.get(name):
             raise NotImplementedError("Adagrad %s=True is not supported" % name)
@@ -59,6 +63,8 @@ class Adagrad(Optimizer):
     Sparse/complex tensors, tensor hyperparameters, foreach, differentiable and
     fused updates are explicitly unsupported.
     """
+    _validate_options = staticmethod(validate_adagrad_options)
+
     def __init__(self, params, lr=1e-2, lr_decay=0, weight_decay=0,
                  initial_accumulator_value=0, eps=1e-10, foreach=None, *,
                  maximize=False, differentiable=False, fused=None):
@@ -67,7 +73,7 @@ class Adagrad(Optimizer):
             initial_accumulator_value=initial_accumulator_value, eps=eps,
             foreach=foreach, maximize=maximize, differentiable=differentiable,
             fused=fused)
-        validate_adagrad_options(self._adagrad_defaults)
+        self._validate_options(self._adagrad_defaults)
         super().__init__(params, lr)
         for key, value in self._adagrad_defaults.items():
             setattr(self, key, value)
@@ -77,7 +83,7 @@ class Adagrad(Optimizer):
     def _initialize_group(self, group):
         for key, value in self._adagrad_defaults.items():
             group.setdefault(key, value)
-        validate_adagrad_options(group)
+        self._validate_options(group)
         group["params"] = list(group["params"])
         for param in group["params"]:
             _validate_tensor(param, "parameters")
@@ -107,7 +113,7 @@ class Adagrad(Optimizer):
             absent = getattr(self, "_absent_grads", ())
             # Reject every bad input before the first state/parameter write.
             for group in self.param_groups:
-                validate_adagrad_options(group)
+                self._validate_options(group)
                 for param, grad in zip(group["params"], group.get("grads", ())):
                     if grad is None or id(param) in absent:
                         continue

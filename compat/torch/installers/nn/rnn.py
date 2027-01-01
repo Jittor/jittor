@@ -35,11 +35,14 @@ def _rnn_pad_sequence(sequences, batch_first=False, padding_value=0.0):
     from jittor._core.var import device_scope_like
     seqs = list(sequences)
     if not seqs:
-        raise ValueError("pad_sequence expects a non-empty sequence list")
+        raise RuntimeError("received an empty list of sequences")
     max_len = _builtins_rnn.max(_builtins_rnn.int(s.shape[0]) for s in seqs)
     trailing = tuple(seqs[0].shape[1:])
     padded = []
     for s in seqs:
+        # PyTorch allocates the destination from the first sequence.
+        if s.dtype != seqs[0].dtype:
+            s = s.to(dtype=seqs[0].dtype)
         pad_len = max_len - _builtins_rnn.int(s.shape[0])
         if pad_len > 0:
             with device_scope_like(s, prefer_reference=True):
@@ -93,7 +96,41 @@ def pack_padded_sequence(input, lengths, batch_first=False, enforce_sorted=True)
     from jittor.compat.torch.frontend import tensor_frontend
     from jittor.compat.torch.tensor_state import compatibility_owner
     input_device = getattr(input, "device", "cpu")
+    if input.numel() == 0:
+        raise RuntimeError("Cannot pack empty tensors.")
+    if input.ndim < 2:
+        raise IndexError("Dimension out of range (expected to be in range of [-1, 0], but got 1)")
+    if isinstance(lengths, _jt.Var):
+        if lengths.ndim != 1 or lengths.device.type != "cpu":
+            raise RuntimeError("'lengths' argument should be a 1D CPU int64 tensor, "
+                               f"but got {lengths.ndim}D {lengths.device.type} Long tensor")
+    else:
+        lengths = list(lengths)
+        if lengths and isinstance(lengths[0], (list, tuple)):
+            raise RuntimeError("'lengths' argument should be a 1D CPU int64 tensor")
     lengths_list = _rnn_lengths_to_list(lengths)
+    batch_size = input.shape[0 if batch_first else 1]
+    count = len(lengths_list)
+    # With sorting disabled PyTorch first selects the batches indexed by
+    # the permutation. A shorter lengths vector selects just that prefix.
+    if not enforce_sorted and not count:
+        raise RuntimeError("Cannot pack empty tensors.")
+    if not enforce_sorted and count > batch_size:
+        if batch_first:
+            raise IndexError("index out of range in self")
+        raise RuntimeError("INDICES element is out of DATA bounds, "
+                           f"id={batch_size} axis_dim={batch_size}")
+    if enforce_sorted and count != batch_size:
+        raise RuntimeError("Expected `len(lengths)` to be equal to batch_size, "
+                           f"but got {count} (batch_size={batch_size})")
+    if lengths_list[-1] <= 0 or (not enforce_sorted and min(lengths_list) <= 0):
+        raise RuntimeError("Length of all samples has to be greater than 0, "
+                           "but found an element in 'lengths' that is <= 0")
+    if enforce_sorted and any(a < b for a, b in zip(lengths_list, lengths_list[1:])):
+        raise RuntimeError("`lengths` array must be sorted in decreasing order when "
+                           "`enforce_sorted` is True. You can pass `enforce_sorted=False` "
+                           "to pack_padded_sequence and/or pack_sequence to sidestep this "
+                           "requirement if you do not need ONNX exportability.")
     if not enforce_sorted:
         order = sorted(range(len(lengths_list)), key=lambda i: lengths_list[i], reverse=True)
         unsorted = [0] * len(order)
@@ -110,26 +147,15 @@ def pack_padded_sequence(input, lengths, batch_first=False, enforce_sorted=True)
         sorted_indices = None
         unsorted_indices = None
 
-    max_len = lengths_list[0] if lengths_list else 0
     pieces = []
     batch_sizes = []
-    for t in range(max_len):
-        active = _builtins_rnn.sum(1 for n in lengths_list if n > t)
-        if active <= 0:
-            break
+    active = count
+    for t in range(lengths_list[0]):
+        while lengths_list[active - 1] <= t:
+            active -= 1
         batch_sizes.append(active)
-        if batch_first:
-            pieces.append(input[:active, t])
-        else:
-            pieces.append(input[t, :active])
-    if pieces:
-        data = _jt.concat(pieces, dim=0)
-    else:
-        trailing = tuple(input.shape[2:])
-        with device_scope_like(input, prefer_reference=True), tensor_frontend(
-            compatibility_owner(_jt).Var, device=input_device
-        ):
-            data = _jt.ones((0,) + trailing, dtype=input.dtype)
+        pieces.append(input[:active, t] if batch_first else input[t, :active])
+    data = _jt.concat(pieces, dim=0)
     # PyTorch keeps PackedSequence.batch_sizes on CPU regardless of data device.
     batch_sizes_t = _rnn_int64_tensor(batch_sizes, device="cpu")
     return PackedSequence(data, batch_sizes_t, sorted_indices, unsorted_indices)
@@ -138,8 +164,6 @@ def pad_packed_sequence(sequence, batch_first=False, padding_value=0.0, total_le
     from jittor._core.var import device_scope_like
     from jittor.compat.torch.frontend import tensor_frontend
     from jittor.compat.torch.tensor_state import compatibility_owner
-    if not isinstance(sequence, PackedSequence):
-        return sequence, None
     batch_sizes = _rnn_lengths_to_list(sequence.batch_sizes)
     max_len = len(batch_sizes)
     batch_size = _builtins_rnn.max(batch_sizes) if batch_sizes else 0
@@ -155,7 +179,7 @@ def pad_packed_sequence(sequence, batch_first=False, padding_value=0.0, total_le
             with device_scope_like(data, prefer_reference=True), tensor_frontend(
                 compatibility_owner(_jt).Var, device=data_device
             ):
-                pad = _jt.ones((batch_size - active,) + trailing, dtype=data.dtype) * padding_value
+                pad = _jt.full((batch_size - active,) + trailing, padding_value, dtype=data.dtype)
             step = _jt.concat([step, pad], dim=0)
         steps.append(step)
     if steps:
@@ -168,12 +192,14 @@ def pad_packed_sequence(sequence, batch_first=False, padding_value=0.0, total_le
     if total_length is not None:
         total_length = _builtins_rnn.int(total_length)
         if total_length < max_len:
-            raise ValueError("total_length must be at least the packed sequence length")
+            raise ValueError("Expected total_length to be at least the length of the longest "
+                             f"sequence in input, but got total_length={total_length} and "
+                             f"max sequence length being {max_len}")
         if total_length > max_len:
             with device_scope_like(data, prefer_reference=True), tensor_frontend(
                 compatibility_owner(_jt).Var, device=data_device
             ):
-                pad = _jt.ones((total_length - max_len, batch_size) + trailing, dtype=data.dtype) * padding_value
+                pad = _jt.full((total_length - max_len, batch_size) + trailing, padding_value, dtype=data.dtype)
             out = _jt.concat([out, pad], dim=0)
     lengths_list = [_builtins_rnn.sum(1 for n in batch_sizes if n > i) for i in range(batch_size)]
     if sequence.unsorted_indices is not None:
