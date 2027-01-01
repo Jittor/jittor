@@ -1,7 +1,9 @@
 """Public Torch save/load and portable tensor payload conversion."""
 import os as _os_pickle
 import pickle as _pickle
-from collections import OrderedDict as _OrderedDict
+from collections import deque
+from copy import copy
+from types import BuiltinFunctionType, FunctionType, MethodType, ModuleType, MemberDescriptorType
 from functools import partial
 from threading import Event as _Event
 import numpy as np
@@ -53,6 +55,59 @@ def _storage_root(tensor):
             break
         cur = base
     return cur
+
+
+def _state_items(obj):
+    """Fields that can hold tensors outside ordinary container entries."""
+    if isinstance(obj, (type, ModuleType, FunctionType, BuiltinFunctionType, MethodType)):
+        return
+    yield from getattr(obj, "__dict__", {}).items()
+    for cls in type(obj).__mro__:
+        if "__slots__" in vars(cls):
+            for name, field in vars(cls).items():
+                if isinstance(field, MemberDescriptorType) and hasattr(obj, name):
+                    yield name, getattr(obj, name)
+
+
+def _map_children(obj, visit, memo, *, saving=False):
+    """Keep container state and shared references through all three passes."""
+    oid = id(obj)
+    if oid in memo:
+        return memo[oid]
+    if isinstance(obj, tuple):
+        items = [visit(v) for v in obj]
+        if hasattr(obj, "_fields"):
+            out = type(obj)(*items)
+        else:
+            out = tuple(items) if saving or type(obj) is tuple else type(obj)(items)
+        memo[oid] = out
+        return out
+    fields = tuple(_state_items(obj))
+    if not fields and not isinstance(obj, (dict, list, deque)):
+        return obj
+    # Shallow copies retain defaultdict factories, deque bounds and custom
+    # constructors. Never mutate the caller's object during save.
+    if saving and isinstance(obj, list) and "<locals>" in type(obj).__qualname__:
+        out = list(obj)  # local optimizer parameter lists are not picklable
+        fields = ()
+    else:
+        out = copy(obj) if saving else obj
+    memo[oid] = out
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            out[key] = visit(value)
+    elif isinstance(obj, deque):
+        items = [visit(item) for item in obj]
+        out.clear()
+        out.extend(items)
+    elif isinstance(obj, list):
+        for index, item in enumerate(obj):
+            out[index] = visit(item)
+    for name, item in fields:
+        mapped = visit(item)
+        if mapped is not item:
+            object.__setattr__(out, name, mapped)
+    return out
 
 
 def _to_portable(obj, snapshots, shared_storages=None, _obj_memo=None, _tensor_groups=None):
@@ -118,30 +173,11 @@ def _to_portable(obj, snapshots, shared_storages=None, _obj_memo=None, _tensor_g
     # Drop non-picklable callables (e.g. an LR scheduler's local lr_lambda
     # closure in an extra/scheduler state_dict). torch's LambdaLR.state_dict
     # does the same -- the lambda is rebuilt on load, not restored.
-    import types as _t
-    if isinstance(obj, (_t.FunctionType, _t.LambdaType, _t.MethodType, _t.BuiltinFunctionType)):
+    if isinstance(obj, (FunctionType, MethodType, BuiltinFunctionType)):
         return None
-    if isinstance(obj, dict):
-        cls = _OrderedDict if isinstance(obj, _OrderedDict) else dict
-        out = cls((k, _to_portable(v, snapshots, shared_storages, _obj_memo, _tensor_groups)) for k, v in obj.items())
-        if isinstance(out, _OrderedDict) and hasattr(obj, "_metadata"):
-            out._metadata = _to_portable(obj._metadata, snapshots, shared_storages, _obj_memo, _tensor_groups)
-        return out
-    if isinstance(obj, (list, tuple)):
-        items = [_to_portable(v, snapshots, shared_storages, _obj_memo, _tensor_groups) for v in obj]
-        # Coerce list/tuple SUBCLASSES (e.g. the shim's local _ParamList in
-        # an optimizer state_dict) to plain list/tuple -- local classes are
-        # not picklable. Preserve namedtuples.
-        if isinstance(obj, tuple):
-            if hasattr(obj, "_fields"):
-                try:
-                    return type(obj)(*items)
-                except EXPECTED as exc:
-                    swallowed("torch/serialization.py _to_portable: return type(obj)(*items)", exc)
-                    return tuple(items)
-            return tuple(items)
-        return list(items)
-    return obj
+    return _map_children(
+        obj, lambda v: _to_portable(v, snapshots, shared_storages, _obj_memo, _tensor_groups),
+        _obj_memo, saving=True)
 
 
 def _from_portable(obj, source_devices, _storage_memo=None, _view_specs=None, _obj_memo=None):
@@ -214,16 +250,9 @@ def _from_portable(obj, source_devices, _storage_memo=None, _view_specs=None, _o
             source_devices[id(value)] = obj.get("device", "cpu")
             _obj_memo[oid] = value
             return value
-        cls = _OrderedDict if isinstance(obj, _OrderedDict) else dict
-        out = cls((k, _from_portable(v, source_devices, _storage_memo, _view_specs, _obj_memo)) for k, v in obj.items())
-        if isinstance(out, _OrderedDict) and hasattr(obj, "_metadata"):
-            out._metadata = _from_portable(obj._metadata, source_devices, _storage_memo, _view_specs, _obj_memo)
-        return out
-    if isinstance(obj, (list, tuple)):
-        t = type(obj)
-        values = [_from_portable(v, source_devices, _storage_memo, _view_specs, _obj_memo) for v in obj]
-        return t(*values) if hasattr(obj, "_fields") else t(values)
-    return obj
+    return _map_children(
+        obj, lambda v: _from_portable(v, source_devices, _storage_memo, _view_specs, _obj_memo),
+        _obj_memo)
 
 
 class _TensorSnapshots:
@@ -248,11 +277,14 @@ class _TensorSnapshots:
         elif isinstance(value, jt.Var):
             self.tensors.append(value)
             self.roots[id(value)] = _storage_root(value)
-        elif isinstance(value, dict):
-            for item in value.values():
-                self.collect(item)
-        elif isinstance(value, (list, tuple)):
-            for item in value:
+        else:
+            if isinstance(value, dict):
+                for item in value.values():
+                    self.collect(item)
+            elif isinstance(value, (list, tuple, deque)):
+                for item in value:
+                    self.collect(item)
+            for _, item in _state_items(value):
                 self.collect(item)
 
 
@@ -555,27 +587,6 @@ def _apply_map_location(obj, map_location, _depth=0, source_devices=None,
         _object_memo = {}
     if map_location is None and not source_devices:
         return obj
-    if isinstance(obj, dict):
-        cls = _OrderedDict if isinstance(obj, _OrderedDict) else dict
-        out = cls(
-            (k, _apply_map_location(v, map_location, _depth + 1, source_devices,
-                                    _view_specs, _moved_storages, _object_memo))
-            for k, v in obj.items()
-        )
-        if isinstance(out, _OrderedDict) and hasattr(obj, "_metadata"):
-            out._metadata = _apply_map_location(
-                obj._metadata, map_location, _depth + 1, source_devices,
-                _view_specs, _moved_storages, _object_memo,
-            )
-        return out
-    if isinstance(obj, (list, tuple)):
-        built = [_apply_map_location(v, map_location, _depth + 1, source_devices,
-                                     _view_specs, _moved_storages, _object_memo) for v in obj]
-        if isinstance(obj, tuple):
-            if hasattr(obj, "_fields"):
-                return type(obj)(*built)
-            return tuple(built) if type(obj) is tuple else type(obj)(built)
-        return type(obj)(built) if type(obj) is not list else built
     if is_wrapper_subclass(obj):
         if id(obj) in _object_memo:
             return _object_memo[id(obj)]
@@ -634,9 +645,18 @@ def _apply_map_location(obj, map_location, _depth=0, source_devices=None,
             rebuilt = g.nn.Parameter(rebuilt, requires_grad=req_grad)
         _object_memo[id(obj)] = rebuilt
         return rebuilt
+    if not isinstance(obj, jt.Var):
+        # The archive reader already moved sparse components before wrapping
+        # them. Their internal tensors are not new checkpoint entries.
+        if getattr(type(obj), "is_sparse", False) is True or getattr(type(obj), "is_sparse_csr", False) is True:
+            return obj
+        return _map_children(
+            obj, lambda v: _apply_map_location(v, map_location, _depth + 1, source_devices,
+                                               _view_specs, _moved_storages, _object_memo),
+            _object_memo)
     # Storage-less meta tensors have no location to remap. Storage-backed
     # tensors requested on meta were already constructed there by the reader.
-    if not isinstance(obj, jt.Var) or getattr(obj, "_is_meta", False):
+    if getattr(obj, "_is_meta", False):
         return obj
     if id(obj) in _object_memo:
         return _object_memo[id(obj)]

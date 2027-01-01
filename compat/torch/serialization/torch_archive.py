@@ -14,6 +14,7 @@ _TORCH_STORAGE_DTYPE = {
     "BFloat16Storage": "bfloat16", "LongStorage": "int64", "IntStorage": "int32",
     "ShortStorage": "int16", "CharStorage": "int8", "ByteStorage": "uint8",
     "BoolStorage": "bool",
+    "ComplexFloatStorage": "complex64", "ComplexDoubleStorage": "complex128",
 }
 
 
@@ -139,10 +140,26 @@ class _ArchiveUnpickler(_pickle.Unpickler):
             self.storage_cache[key] = (raw, marker.dtype_str, numel, key, source)
         return self.storage_cache[key]
 
+    def _rebuild_tensor_v3(self, storage, storage_offset, size, stride,
+                           requires_grad, backward_hooks, dtype, metadata=None):
+        # UntypedStorage counts bytes. Layout offsets and strides count elements.
+        raw, marker, nbytes, key, source = storage
+        if (marker is not None or not isinstance(dtype, _dtype)
+                or dtype.name not in ("uint16", "uint32", "uint64")):
+            raise _pickle.UnpicklingError("unsupported v3 checkpoint storage or dtype")
+        itemsize = _np_pt.dtype(dtype.name).itemsize
+        if nbytes < 0 or nbytes % itemsize or (raw is not None and len(raw) != nbytes):
+            raise _pickle.UnpicklingError(f"invalid checkpoint storage byte count for {key}")
+        typed = (raw, dtype.name, nbytes // itemsize, key, source)
+        return self._rebuild_tensor_v2(typed, storage_offset, size, stride,
+                                       requires_grad, backward_hooks, metadata)
+
     def _rebuild_tensor_v2(self, storage, storage_offset, size, stride,
                            requires_grad=False, backward_hooks=None, metadata=None):
         g = get_install_context(jt).target_namespace
         raw, dtype_str, numel, key, source_device = storage
+        if dtype_str is None:
+            raise _pickle.UnpicklingError("untyped storage requires a v3 tensor dtype")
         size = tuple(int(s) for s in size)
         stride = None if stride is None else tuple(int(s) for s in stride)
         offset = int(storage_offset)
@@ -152,6 +169,8 @@ class _ArchiveUnpickler(_pickle.Unpickler):
         else:
             _, stride = _checked_layout(offset, size, stride, numel, key)
             base = self.base_tensors.get(key)
+            if base is not None and _jittor_dtype_name(base.dtype) != dtype_str:
+                raise _pickle.UnpicklingError(f"inconsistent checkpoint dtype for storage {key}")
             if base is None:
                 arr = _np_from_storage(raw, dtype_str, numel, self.byteorder)
                 base = g.tensor(arr, dtype=dtype_str, device="cpu", requires_grad=False).reshape((-1,))
@@ -198,6 +217,12 @@ class _ArchiveUnpickler(_pickle.Unpickler):
         raise _pickle.UnpicklingError("unsupported sparse checkpoint layout or data: %r" % (layout,))
 
     def find_class(self, module, name):
+        if not self.weights_only and module == "__builtin__" and name == "list":
+            return list  # protocol 2 defaultdict(list) factory
+        if module == "torch.storage" and name == "UntypedStorage":
+            return _StorageMarker(None)
+        if module == "torch._utils" and name == "_rebuild_tensor_v3":
+            return self._rebuild_tensor_v3
         if module == "torch._utils" and name == "_rebuild_meta_tensor_no_storage":
             return _rebuild_meta_tensor_no_storage
         if module == "torch._utils" and name == "_rebuild_sparse_tensor":

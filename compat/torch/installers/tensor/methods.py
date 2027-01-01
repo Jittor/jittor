@@ -9,6 +9,7 @@ from . import interleaved_rope
 from .method_api import (
     _CAST_APIS, _UNARY_INPLACE_APIS,
     _api_fill,
+    _api_masked_fill,
     _api_fill_diagonal,
     _api_zero,
     _api_add,
@@ -653,6 +654,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     # inside @torch.no_grad(); Jittor's native bound initializers adopt the
     # constant source's stop-grad flag and permanently freeze the parameter.
     Var.fill_ = _api_fill
+    Var.masked_fill_ = _api_masked_fill
     Var.fill_diagonal_ = _api_fill_diagonal
     Var.zero_ = _api_zero
     Var.add = _add

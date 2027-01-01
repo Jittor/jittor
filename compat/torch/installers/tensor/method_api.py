@@ -424,6 +424,67 @@ def _basic_assignment_rank(index, ndim):
     return rank
 
 
+def _overlapping_view(tensor):
+    if (tensor._storage_is_contiguous() or not tensor._storage_view_is_physical()
+            or getattr(tensor, "_is_meta", False)):
+        return False
+    from ..core import _has_internal_overlap
+    return _has_internal_overlap(tuple(tensor.shape), tensor.stride())
+
+
+def _expanded_write_error():
+    raise RuntimeError(
+        "unsupported operation: more than one element of the written-to tensor "
+        "refers to a single memory location. Please clone() the tensor before "
+        "performing the operation.")
+
+
+def _write_overlapping_view(self, value, *, mask=None, fill=False, accumulate=False):
+    """Index the allocation directly so untouched aliases cannot undo a write."""
+    self._check_inplace_autograd()
+    jt = _owner.jt
+    shape, strides = tuple(self.shape), self.stride()
+    if any(n > 1 and st == 0 for n, st in zip(shape, strides)):
+        if not fill:
+            _expanded_write_error()
+        if mask is None:
+            # A scalar fill needs only one representative of each broadcast axis.
+            unique = tuple(1 if st == 0 else n for n, st in zip(shape, strides))
+            self.as_strided(unique, strides).fill_(value)
+            return self
+    from jittor._core.var import device_scope_like
+    with device_scope_like(self, prefer_reference=True):
+        # Rebase to a non-overlapping span, keeping the version and autograd
+        # edge to the original view. Offsets are relative to its first element.
+        span = 1 + sum((n - 1) * st for n, st in zip(shape, strides))
+        flat = self.as_strided((span,), (1,))
+        offsets = _strided_index(shape, strides, 0)
+        if mask is not None:
+            offsets = offsets[mask.broadcast(shape).reshape(-1)]
+        if accumulate:
+            if isinstance(value, _NativeVar):
+                value = value.broadcast(shape).cast(self.dtype)
+            else:
+                value = jt.full(shape, value, dtype=self.dtype).stop_grad()
+            updated = flat.index_add(0, offsets, value.reshape(-1))
+            if not flat.requires_grad and not value.requires_grad:
+                updated = updated.stop_grad()
+            flat.copy_(updated)
+        else:
+            if isinstance(value, _NativeVar) and value.ndim:
+                value = value.reshape(-1)
+            flat[offsets] = value
+    return self
+
+
+def _api_masked_fill(self, mask, value):
+    if not _overlapping_view(self):
+        return _NativeVar.masked_fill_(self, mask, value)
+    if _jittor_dtype_name(mask.dtype) != "bool":
+        raise RuntimeError("masked_fill_ only supports boolean masks")
+    return _write_overlapping_view(self, value, mask=mask, fill=True)
+
+
 def _torch_setitem(self, slices, value):
     _torch_setitem_impl(self, slices, value)
     return None
@@ -444,7 +505,8 @@ def _torch_setitem_impl(self, slices, value):
             and not _owner.jt.flags.no_grad and self.requires_grad
             and self.placement_backend >= 0
             and self.placement_backend == value.placement_backend
-            and _basic_assignment_rank(slices, self.ndim) == value.ndim):
+            and _basic_assignment_rank(slices, self.ndim) == value.ndim
+            and not _overlapping_view(self)):
         self._check_inplace_autograd()
         return _commit_grad_indexed_assignment(self, slices, value)
     slices = _normalize_index_sequence(slices)
@@ -515,6 +577,22 @@ def _torch_setitem_impl(self, slices, value):
                     proxy = _MetaMaskedDstEdge(saved_meta_indices)(self)
                 return _ip(self, proxy, preserve_storage=True)
             self._copy_into(self)
+            return self
+    overlap = _overlapping_view(self)
+    if overlap:
+        parts = slices if isinstance(slices, tuple) else (slices,)
+        if _basic_assignment_rank(parts, self.ndim) >= 0:
+            # Validate overlap on the selected region, not its enclosing view.
+            target = self[slices]
+            if not _owner.jt.flags.no_grad and self.requires_grad:
+                target = self.as_strided(target.shape, target.stride(), target.storage_offset())
+            if isinstance(value, _NativeVar):
+                target.copy_(_strip_assignment_leading_axes(value, target.ndim))
+            else:
+                if not self.is_cuda and any(n > 1 and st == 0
+                                            for n, st in zip(target.shape, target.stride())):
+                    _expanded_write_error()
+                target.fill_(value)
             return self
     # A scalar mask adds a selection axis even for a scalar destination.
     if (isinstance(slices, _NativeVar)
@@ -596,6 +674,8 @@ def _torch_setitem_impl(self, slices, value):
             mask = slices != 0 if _jittor_dtype_name(slices.dtype) == "uint8" else slices
             if mask.ndim < self.ndim:
                 mask = mask.reshape(tuple(mask.shape) + (1,) * (self.ndim - mask.ndim))
+            if overlap:
+                return _write_overlapping_view(self, value, mask=mask, fill=True)
             mask = mask.broadcast(self.shape)
             if isinstance(value, _NativeVar):
                 rhs = value
@@ -1843,6 +1923,12 @@ def _copy_(self, other, non_blocking=False):
                 for source, target in zip(reversed(src.shape), reversed(self.shape))):
             raise RuntimeError("copy_ source shape cannot broadcast to destination shape")
         src = src.broadcast(self.shape)
+    if _overlapping_view(self):
+        if self is other:
+            return self
+        if isinstance(other, _NativeVar) and _tensors_share_storage(self, other):
+            raise RuntimeError("unsupported operation: input and output tensors overlap")
+        return _write_overlapping_view(self, src)
     # Use the shared graph's existing Function/tape and actual destination
     # allocation. The overwritten destination receives a zero derivative;
     # the source receives the real incoming gradient, including broadcasting.
@@ -6206,6 +6292,8 @@ def _api_fill(self, val):
     own_dtype = _jittor_dtype_name(self.dtype)
     if own_dtype == "bool":
         val = bool(val)
+    if _overlapping_view(self):
+        return _write_overlapping_view(self, val, fill=True)
     can_direct_cuda = (
         getattr(self, "_torch_data_owner", None) is None
         and not _in_replay_or_capture()
@@ -6259,6 +6347,8 @@ def _api_fill_diagonal(self, fill_value, wrap=False):
 def _api_zero(self):
     if _fill_captured_state(self, 0):
         return self
+    if _overlapping_view(self):
+        return _write_overlapping_view(self, 0, fill=True)
     jt = _owner.jt
     if (getattr(self, "_torch_data_owner", None) is None
             and (jt.flags.no_grad or not self.requires_grad)
@@ -6308,7 +6398,7 @@ def _api_zero_batch(tensors):
                 tensor._copy_into(zeros)
 
 
-def _write_inplace_arithmetic_result(self, value, *, fresh_result=False):
+def _write_inplace_arithmetic_result(self, value, *, fresh_result=False, addend=None):
     if tuple(value.shape) != tuple(self.shape):
         raise RuntimeError("in-place result shape does not match destination shape")
     result_dtype, target_dtype = value.dtype, self.dtype
@@ -6317,6 +6407,12 @@ def _write_inplace_arithmetic_result(self, value, *, fresh_result=False):
         if not namespace.can_cast(result_dtype, target_dtype):
             raise RuntimeError("result type can't be cast to the destination type")
         value = value.cast(_jittor_dtype_name(target_dtype))
+    if addend is not None and _overlapping_view(self):
+        # CPU visits repeated destinations in order. CUDA updates aliases
+        # from the same pre-write values.
+        if not self.is_cuda and _jittor_dtype_name(self.dtype) != "bool":
+            return _write_overlapping_view(self, addend, accumulate=True)
+        return _write_overlapping_view(self, value)
     return _ip(self, value, preserve_storage=True, fresh_result=fresh_result)
 
 
@@ -6341,6 +6437,7 @@ def _inplace_add_sub(self, other, alpha, subtract=False):
     if type(alpha) is int and alpha == 1:
         # The default does not need a scale operator or an intermediate
         # tensor. In particular, multiplying a bool RHS by 1 promotes it.
+        scaled_other = other
         value = src - other if subtract else src + other
     elif (not subtract and type(alpha) in (int, bool)
             and _jittor_dtype_name(self.dtype) == "bool"
@@ -6350,11 +6447,13 @@ def _inplace_add_sub(self, other, alpha, subtract=False):
         # Boolean alpha is logical, after the scalar integer-range check.
         if not -(1 << 63) <= alpha < (1 << 64):
             raise OverflowError("alpha is outside the integer scalar range")
-        value = src + (other if alpha else False)
+        scaled_other = other if alpha else False
+        value = src + scaled_other
     else:
         left, scaled_other = _scaled_add_operands(src, other, alpha, inplace=True)
         value = left - scaled_other if subtract else left + scaled_other
-    return _write_inplace_arithmetic_result(self, value, fresh_result=True)
+    return _write_inplace_arithmetic_result(
+        self, value, fresh_result=True, addend=None if subtract else scaled_other)
 
 
 def _api_add(self, o, alpha=1):

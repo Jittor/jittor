@@ -148,26 +148,33 @@ def masked_scatter_(input, mask, source):
 
 
 def unfold(input, dimension, size, step):
-    """Return sliding windows along ``dimension`` as a new trailing dim.
-
-    ``out[..., i, ..., j] == input[..., i * step + j, ...]``. This is a
-    materialized reindex, not the stride view Torch returns.
-    """
+    """Expose sliding windows by appending the within-window stride."""
+    from operator import index
     from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
+
+    for pos, (name, arg) in enumerate(zip(("dimension", "size", "step"),
+                                          (dimension, size, step)), 1):
+        if isinstance(arg, bool):
+            raise TypeError(f"unfold(): argument '{name}' (position {pos}) must be int, not bool")
+    dimension, size, step = map(index, (dimension, size, step))
     rank = input.ndim
-    if rank == 0:
-        if int(dimension) not in (0, -1):
-            raise IndexError(f"Dimension out of range (expected to be in range of [-1, 0], but got {dimension})")
-        if int(step) <= 0:
-            raise ValueError(f"step is {step} but must be > 0")
-        if int(size) < 0 or int(size) > 1:
-            raise RuntimeError(f"maximum size for tensor at dimension 0 is 1 but size is {size}")
-        if int(size) == 0:
-            return input.reshape((1,))[:0]
-        return input.reshape((1,))
-    axis = dimension if dimension >= 0 else dimension + rank
-    count = (input.shape[axis] - size) // step + 1
+    ndim = max(rank, 1)
+    if not -ndim <= dimension < ndim:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of "
+            f"[{-ndim}, {ndim - 1}], but got {dimension})")
+    axis = dimension % ndim
+    extent = int(input.shape[axis]) if rank else 1
+    if size < 0:
+        raise RuntimeError(f"size is {size} but must be >= 0")
+    if size > extent:
+        raise RuntimeError(f"maximum size for tensor at dimension {axis} is {extent} but size is {size}")
+    if step <= 0:
+        raise RuntimeError(f"step is {step} but must be > 0")
+    if not rank:
+        return input.as_strided((size,), (1,))
+    _owner = _import_module(__package__)
+    count = (extent - size) // step + 1
     out_shape = list(input.shape)
     out_shape[axis] = count
     out_shape.append(size)
@@ -194,9 +201,10 @@ def unfold(input, dimension, size, step):
             perm = list(range(axis + 1)) + list(range(axis + 2, rank + 1)) + [axis + 1]
             out = out.permute(*perm)
         return out
-    source = [f"i{k}" for k in range(rank)]
-    source[axis] = f"i{axis}*{step}+i{rank}"   # window pos + within-window
-    return input.reindex(out_shape, source)
+    strides = list(input.stride())
+    strides.append(strides[axis])
+    strides[axis] *= step
+    return input.as_strided(out_shape, strides)
 
 
 def addcmul(input, tensor1, tensor2, *, value=1, out=None):
