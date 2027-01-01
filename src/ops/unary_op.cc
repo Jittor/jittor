@@ -11,6 +11,7 @@
 #include "type/cpu_math.h"
 #include "type/fp16_compute.h"
 #include "core/var.h"
+#include "core/grad.h"
 #include "ops/unary_op.h"
 #include "ops/layout_propagation.h"
 #include "ops/op_register.h"
@@ -1269,7 +1270,14 @@ VarPtr UnaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     if (ns == ns_relu) {
         auto zero = make_number(0, y);
         auto le_zero = make_binary(y, zero, ns_less_equal);
-        return make_ternary(le_zero, make_number(0, dout), dout);
+        auto masked = make_number(0, dout);
+        if (autograd_policy.preserve_requires_grad_on_assignment && current_grad_create_graph()) {
+            // A comparison has no VJP. Keep a zero edge to the saved output
+            // for double backward, without multiplying NaN or infinity by 0.
+            auto never = make_binary(y, y, ns_less);
+            masked = make_ternary(never, y, masked);
+        }
+        return make_ternary(le_zero, masked, dout);
     }
     // dsigmoid(x) = sigmoid(x) - sigmoid(x)^2
     if (ns == ns_sigmoid) {

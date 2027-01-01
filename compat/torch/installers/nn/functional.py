@@ -2100,6 +2100,9 @@ def _api_F_relu(input, inplace=False):
         out = _TorchReLU(tap, version_box)(input)
         _bind_relu_saved_output(version_box, out)
         return out
+    fast = jt.core._try_inplace_activation(input, True)
+    if fast is not None:
+        return fast
     if not jt.flags.no_grad and input.requires_grad:
         _check_inplace_trainable(input)
         return _inplace_relu(input, _inplace_view_src(input, True))

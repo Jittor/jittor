@@ -1,4 +1,5 @@
 #include "bindings/pyjt/py_module_call.h"
+#include "bindings/pyjt/fast/py_fast_internal.h"
 #include "mem/swap.h"
 #include "runtime/profiler/step_trace.h"
 #include "bindings/pyjt/py_module_call_rocm.h"
@@ -11,6 +12,7 @@
 #include "ops/op_register.h"
 #include "ops/binary_op.h"
 #include "ops/composite/array_op.h"
+#include "ops/composite/clone_op.h"
 #include "ops/composite/code_op.h"
 #include "ops/composite/code_source.h"
 #include <algorithm>
@@ -19,7 +21,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include "core/grad.h"
 #include "core/var_holder.h"
 #include "runtime/float32_precision.h"
 #include "bindings/pyjt/py_compat_fast.h"
@@ -357,6 +358,7 @@ PyObject* dropout_execute = nullptr;
 // makes the input may have left (`_RESIDUAL_OFFERS`); and the warnings
 // `_arg_policy` has given. See `relu_module`.
 PyObject* function_module_execute = nullptr;
+PyObject* torch_activation_execute = nullptr;
 PyObject* nn_namespace = nullptr;
 PyObject* relu_function = nullptr;
 PyObject* silu_function = nullptr;
@@ -459,6 +461,7 @@ struct TypeInfo {
     FastExecuteKind fast_execute = FastExecuteKind::None;
     FastActKind fast_act = FastActKind::None;
     uint8_t bn_rank_mask = 0;  // zero for the rank-independent native module
+    bool torch_act = false;
     PyObject* cached_forward = nullptr;  // borrowed from type dict while dispatch_version holds
     PyObject* act_name = nullptr;        // borrowed from type dict while dispatch_version holds
     // Cached RMSNorm attribute-lookup state, invalidated on tp_version_tag change.
@@ -546,6 +549,7 @@ void refresh_frontend_dispatch(PyTypeObject* type, TypeInfo& info) {
     info.fast_execute = FastExecuteKind::None;
     info.bn_rank_mask = 0;
     info.fast_act = FastActKind::None;
+    info.torch_act = execute && execute == torch_activation_execute;
     info.act_name = nullptr;
     info.gated_mlp_kind = 0;
     info.gelu_module_kind = 0;
@@ -561,7 +565,7 @@ void refresh_frontend_dispatch(PyTypeObject* type, TypeInfo& info) {
         }
         else if (execute == layer_norm_execute) info.fast_execute = FastExecuteKind::LayerNorm;
         else if (execute == dropout_execute) info.fast_execute = FastExecuteKind::Dropout;
-        else if (execute == function_module_execute) {
+        else if (execute == function_module_execute || info.torch_act) {
             info.fast_execute = FastExecuteKind::FunctionModule;
             if (!function_name_key) function_name_key = PyUnicode_InternFromString("_function_name");
             PyObject* aname = _PyType_Lookup(type, function_name_key);
@@ -1633,22 +1637,22 @@ void refresh_gelu_override_cache() {
         && (kernel_cuda_has_no_candidates("nn.gelu.inference") || inf_sole);
 }
 
-PyObject* activation_module(const TypeInfo& info, PyObject* dict, PyObject* x) {
-    if (!nn_namespace || !residual_offers || !arg_policy_warned || !dict || !is_var(x))
-        return nullptr;
-    if (info.fast_act == FastActKind::None || !info.act_name) return nullptr;
-    PyObject* name = info.act_name;
-    bool relu = info.fast_act == FastActKind::ReLU;
-    bool gelu = info.fast_act == FastActKind::GELU;
+PyObject* build_activation(FastActKind kind, PyObject* name, PyObject* dict, PyObject* x) {
+    if (!nn_namespace || !residual_offers || !arg_policy_warned || !is_var(x)
+            || kind == FastActKind::None || !name) return nullptr;
+    const bool relu = kind == FastActKind::ReLU;
+    const bool gelu = kind == FastActKind::GELU;
+    // Native _FunctionModule passes args/kw. The Torch caller handles its
+    // own inplace flag and asks only for a fresh activation value.
     static PyObject* args_key = nullptr;
     static PyObject* kw_key = nullptr;
     static PyObject* inplace_key = nullptr;
     static PyObject* approx_key = nullptr;
     static PyObject* gelu_tanh_str = nullptr;
-    PyObject* extra = PyDict_GetItem(dict, interned(args_key, "args"));
-    PyObject* kw = PyDict_GetItem(dict, interned(kw_key, "kw"));
-    if (!extra || !PyTuple_Check(extra) || PyTuple_GET_SIZE(extra) || !kw || !PyDict_Check(kw))
-        return nullptr;
+    PyObject* extra = dict ? PyDict_GetItem(dict, interned(args_key, "args")) : nullptr;
+    PyObject* kw = dict ? PyDict_GetItem(dict, interned(kw_key, "kw")) : nullptr;
+    if (dict && (!extra || !PyTuple_Check(extra) || PyTuple_GET_SIZE(extra)
+            || !kw || !PyDict_Check(kw))) return nullptr;
 
     if (gelu) {
         if (!gelu_function_cached) {
@@ -1726,8 +1730,8 @@ PyObject* activation_module(const TypeInfo& info, PyObject* dict, PyObject* x) {
 
     PyObject* function = relu ? relu_function : silu_function;
     if (!function) return nullptr;
-    PyObject* inplace = PyDict_GetItem(kw, interned(inplace_key, "inplace"));
-    if (PyDict_GET_SIZE(kw) != (inplace ? 1 : 0)) return nullptr;
+    PyObject* inplace = kw ? PyDict_GetItem(kw, interned(inplace_key, "inplace")) : nullptr;
+    if (kw && PyDict_GET_SIZE(kw) != (inplace ? 1 : 0)) return nullptr;
     bool inplace_on = false;
     if (inplace) {
         int on = PyObject_IsTrue(inplace);
@@ -1745,7 +1749,8 @@ PyObject* activation_module(const TypeInfo& info, PyObject* dict, PyObject* x) {
     PyObject* current = PyObject_GetAttr(nn_namespace, name);
     Py_XDECREF(current);
     if (current != function) { PyErr_Clear(); return nullptr; }
-    if (PyDict_GET_SIZE(residual_offers)) return nullptr;
+    if (PyDict_GET_SIZE(residual_offers))
+        return dict ? nullptr : PyObject_CallOneArg(function, x);
     Var* v = GET_RAW_PTR(VarHolder, x)->var;
     if (!fuse_activation_key) fuse_activation_key = PyUnicode_InternFromString("_fuse_activation");
     PyObject** xdict = _PyObject_GetDictPtr(x);
@@ -1799,6 +1804,7 @@ PyObject* activation_module(const TypeInfo& info, PyObject* dict, PyObject* x) {
             }
         }
     }
+    if (!dict) return PyObject_CallOneArg(function, x);
     if (kernel_op_registered("nn.silu")) return nullptr;
     static auto make_unary_mc = op_constructor<VarPtr, Var*, NanoString>("unary");
     // Preserve the functional owner's FP32 intermediates on warmed calls.
@@ -1810,6 +1816,119 @@ PyObject* activation_module(const TypeInfo& info, PyObject* dict, PyObject* x) {
     if (out != Py_None) return out;
     Py_DECREF(out);
     return PyNumber_Multiply(x, gate.obj);
+}
+
+// A logical write may replace a private pending value. Materialized storage,
+// public views, captures and readers of the old value keep Torch writeback.
+bool private_activation_input(VarHolder* target) {
+    Var* v = target->var;
+    if (target->view || target->views || v->holder != target
+            || target->var_holder_next != target || target->var_holder_prev != target
+            || !v->_outputs.empty() || v->grad_hook || graph_capture_active()
+            || state_capture_active() || (runtime_flag_no_grad() && target->get_requires_grad()))
+        return false;
+    if (v->autograd_alias && (v->autograd_alias.use_count() != 1
+            || v->autograd_alias->version.use_count() != 1 || v->autograd_alias->source))
+        return false;
+    if (!v->input() || v->liveness.forward.count() !=
+            1 + (!v->input()->is_stop_grad() && v->input()->liveness.forward.active()))
+        return false;
+    auto token = v->peek_storage_version();
+    if (token && token->externally_visible.load(std::memory_order_relaxed)) return false;
+    uint32_t owners = 1;  // local token, then each Var and its producer's snapshots
+    // Walk only private layout and tape edges. An ordinary user view has
+    // a holder on its base, a second reader, or explicit view provenance.
+    if (!v->is_contiguous()) {
+        const auto& st = v->storage_strides;
+        if (v->shape.size() != 4 || st.size() != 4 || st[1] != 1 || st[3] != v->shape[1]
+                || st[2] != st[3] * v->shape[3] || st[0] != st[2] * v->shape[2]) return false;
+    }
+    for (Var* a = v; ; a = a->share_src) {
+        Op* op = a->input();
+        if (!op || a->mem_ptr || a->is_finished() || a->share_next || a->capture_owners
+                || a->storage_offset_bytes || a->flag(VarFlags::_kept)
+                || a->flag(VarFlags::_execution_failed)) return false;
+        if (token) {
+            if (a != v && a->peek_storage_version() != token) return false;
+            ++owners;
+            for (const auto& saved : op->saved_storage_versions)
+                if (saved.token == token) ++owners;
+        }
+        Var* base = a->share_src;
+        if (!base) return a->is_contiguous() && !op->is_storage_view()
+            && (!token || token.use_count() == owners);
+        if (!token || !(op->is_op(op_ids::transpose()) || op->is_op(op_ids::binary())
+                || op->is_op(op_ids::unary()) || dynamic_cast<TapeOp*>(op))) return false;
+        if (base->holder || base->num != a->num || base->_outputs.size() != 1
+                || base->outputs().front() != op) return false;
+    }
+}
+
+PyObject* torch_activation_result(FastActKind kind, PyObject* name, PyObject* x, bool inplace) {
+    if (!is_var(x) || torch_dispatch_mode_active
+            || !compat_fast_detail::is_plain_frontend_var(x)
+            || compat_fast_detail::has_blocking_torch_wrapper_state(x)
+            || saved_tensors_hooks_active_count.load(std::memory_order_relaxed)) return nullptr;
+    const bool relu = kind == FastActKind::ReLU;
+    if (!relu && kind != FastActKind::SiLU) return nullptr;
+    PyTensorFrontendScope frontend(x, nullptr, 0, false);
+    GraphEntryScope entry{true};
+    auto* target = GET_RAW_PTR(VarHolder, x);
+    auto* v = target->var;
+    auto dtype = v->dtype();
+    if (v->is_meta || target->has_conj_in_view() || dtype.is_bool()
+            || !(dtype.is_float() || (relu && dtype.is_int()))) return nullptr;
+    if (inplace) {
+        PyObject** attrs = _PyObject_GetDictPtr(x);
+        if (attrs && *attrs && (PyDict_GetItemString(*attrs, "_torch_unsafe_view_owner")
+                || PyDict_GetItemString(*attrs, "_jt_widen_f64_src"))) return nullptr;
+        if (!private_activation_input(target)) return nullptr;
+        target->check_inplace_autograd();
+    }
+    static auto make_clone = op_constructor<VarPtr, Var*>("clone");
+    PyObjHolder original;
+    if (inplace && !relu && target->get_requires_grad()) {
+        // SiLU backward reads the original input. Keep the private pending
+        // value with its own version, without copying the underlying bytes.
+        auto alias = make_clone(v);
+        auto* clone = dynamic_cast<CloneOp*>(alias->input());
+        if (!clone) return nullptr;
+        clone->preserve_storage_version = true;
+        alias->set_storage_version(StorageVersionPtr::make(alias->id));
+        original.obj = wrap_like_input(x, move(alias));
+        if (!original.obj) return nullptr;
+    }
+    PyObjHolder out(build_activation(kind, name, nullptr, original.obj ? original.obj : x));
+    if (!out.obj || !is_var(out.obj)) return nullptr;
+    auto* result = GET_RAW_PTR(VarHolder, out.obj);
+    if (result->var == v || target->var != v || result->var->dtype() != dtype
+            || result->var->shape != v->shape) return nullptr;
+    PyObjHolder guarded;
+    if (relu && !runtime_flag_no_grad() && target->get_requires_grad()
+            && result->var->input() && !result->var->input()->is_op(op_ids::unary())) {
+        // A fused producer can recompute the mask and never read its output.
+        // Its public ReLU result still has Torch's saved-output contract.
+        auto alias = make_clone(result->var);
+        auto* clone = dynamic_cast<CloneOp*>(alias->input());
+        if (!clone) return nullptr;
+        clone->guard_output_version = true;
+        guarded.obj = wrap_like_input(x, move(alias));
+        if (!guarded.obj) return nullptr;
+        result = GET_RAW_PTR(VarHolder, guarded.obj);
+    }
+    if (inplace) target->_update(result);
+    PyObject* ret = inplace ? x : (guarded.obj ? guarded.obj : out.obj);
+    Py_INCREF(ret);
+    return ret;
+}
+
+PyObject* activation_module(const TypeInfo& info, PyObject* dict, PyObject* x) {
+    if (!dict) return nullptr;
+    if (!info.torch_act) return build_activation(info.fast_act, info.act_name, dict, x);
+    static PyObject* key = nullptr;
+    PyObject* flag = PyDict_GetItem(dict, interned(key, "inplace"));
+    if (!flag || !PyBool_Check(flag) || PyDict_GetItem(dict, function_name_key)) return nullptr;
+    return torch_activation_result(info.fast_act, info.act_name, x, flag == Py_True);
 }
 
 // The group norm of a dense [N, H, W, C] `source` with the activation `act`
@@ -3953,6 +4072,15 @@ PyObject* try_build_lt_linear_epilogue_consumer(PyObject* x, const char* act,
 }
 } // namespace compat_fast_detail
 
+PyObject* try_inplace_activation(PyObject* x, bool relu) {
+    static PyObject* relu_name = nullptr;
+    static PyObject* silu_name = nullptr;
+    PyObject* result = torch_activation_result(relu ? FastActKind::ReLU : FastActKind::SiLU,
+        relu ? interned(relu_name, "relu") : interned(silu_name, "silu"), x, true);
+    if (result || PyErr_Occurred()) return result;
+    Py_RETURN_NONE;
+}
+
 void module_call_bind(PyObject* module_cls_, PyObject* dispatch_call_,
                       PyObject* dispatch_module_call_, PyObject* published_,
                       PyObject* pipeline_, PyObject* device_context_, PyObject* slow_,
@@ -4031,6 +4159,7 @@ void module_call_bind(PyObject* module_cls_, PyObject* dispatch_call_,
     gated_mlp_lookup_tried = false;
     part(dropout_execute, "dropout_execute");
     part(function_module_execute, "function_module_execute");
+    part(torch_activation_execute, "torch_activation_execute");
     part(nn_namespace, "nn_namespace");
     part(relu_function, "relu_function");
     part(silu_function, "silu_function");

@@ -43,6 +43,7 @@ CloneOp::CloneOp(Var* x, Var* history) : CloneOp(x, false) {
 
 VarPtr CloneOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     if (separate_history && v_index != 1) return nullptr;
+    if (guard_output_version) check_backward_storage_read(out);
     return make_clone(dout);
 }
 

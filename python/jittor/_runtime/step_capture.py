@@ -254,6 +254,15 @@ class _GraphPool:
         self._release = weakref.finalize(self, _core._graph_pool_release, self.handle)
 
 
+def _accelerator_active():
+    flags = jt.flags
+    # Native Flags exposes one accelerator switch. Its legacy ACL and ROCm
+    # properties are deprecated aliases. Other flag providers may split them.
+    if isinstance(flags, _core.Flags):
+        return bool(flags.use_cuda)
+    return bool(flags.use_cuda or getattr(flags, "use_acl", 0) or getattr(flags, "use_rocm", 0))
+
+
 def _cuda_free_and_total_bytes():
     """Return ``(available_bytes, total_bytes)`` for the active CUDA device,
     or ``(None, None)`` when CUDA is disabled or driver telemetry is unavailable.
@@ -1696,7 +1705,7 @@ class StepCapture:
         with _no_auto():
             if (not self._guard_external_backward or self._refused is not None
                     or (not jt.flags.no_grad and self._grad_refused is not None)):
-                if (self._regions is not None and jt.flags.no_grad and jt.flags.use_cuda
+                if (self._regions is not None and jt.flags.no_grad and _accelerator_active()
                         and not _core._state_capture_active() and not _core.graph_capture_active()):
                     launches = self.stats["region_graph"]
                     self._regions.begin_step()
@@ -1881,7 +1890,7 @@ class StepCapture:
                     cap.pure_unary.clear()
             if (_core._host_readback_count() - cap.ignored_readbacks) != readbacks:
                 if (self._module_regions and (jt.flags.no_grad or cap_internal_no_grad)
-                        and jt.flags.use_cuda and _core.graph_capture_supported()):
+                        and _accelerator_active() and _core.graph_capture_supported()):
                     from .module_replay import ModuleRegions
                     self._regions = ModuleRegions(self.stats)
                 cap.refused = cap.refused or (
@@ -2509,7 +2518,7 @@ class StepCapture:
         if (self._refuse_if_over_budget(cap) or cap.frozen_random
                 or self._graph_refused is not None):
             self._pool = None
-        elif (self._pool is None and jt.flags.use_cuda
+        elif (self._pool is None and _accelerator_active()
                 and _core.graph_capture_supported()):
             # Eager warmup and capture allocated scratch in the default device
             # pool; reclaim its idle cached segments before entering a private
@@ -3474,7 +3483,7 @@ class StepCapture:
         """
         # A CUDA build can expose graph APIs with no visible device. Keep
         # replaying the executor graph without a device wait in that case.
-        if not jt.flags.use_cuda or not _core.graph_capture_supported() or _core.current_device() < 0:
+        if not _accelerator_active() or not _core.graph_capture_supported() or _core.current_device() < 0:
             self._graph_refused = "no active device for graph recording"
             self._pool = None
             return
