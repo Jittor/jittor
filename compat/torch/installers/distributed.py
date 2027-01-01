@@ -77,6 +77,11 @@ def _backend_matches_active(requested_backend, active_backend):
             return False
         device_backends[device.strip()] = backend.strip()
 
+    if active == "hccl" and getattr(getattr(jt, "compiler", None), "has_acl", 0):
+        if "npu" in device_backends:
+            return device_backends["npu"] == "hccl"
+        if device_backends.get("cuda") == "nccl":
+            return True
     active_device = {
         "nccl": "cuda",
         "hccl": "npu",
@@ -1547,7 +1552,14 @@ def _new_group(ranks=None, *args, **kwargs):
         return _NON_GROUP_MEMBER
     group = _process_group.new_group(ranks)
     if validated_sub_backend is not None and hasattr(group, "_backend_kind"):
-        group._backend_kind = validated_sub_backend
+        current_kind = getattr(group, "_backend_kind", None)
+        active_default = _process_group._default_backend_name()
+        if current_kind:
+            if not _backend_matches_active(validated_sub_backend, current_kind):
+                group._backend_kind = validated_sub_backend
+        elif not (active_default and active_default != "undefined"
+                  and _backend_matches_active(validated_sub_backend, active_default)):
+            group._backend_kind = validated_sub_backend
     pg_map[group] = (group._get_backend_name(),)
     return group
 

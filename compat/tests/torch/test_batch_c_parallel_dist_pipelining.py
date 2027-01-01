@@ -375,6 +375,56 @@ def test_two_rank_new_group_nonmember_semantics():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_new_group_preserves_active_hccl_backend_for_nccl_alias(monkeypatch):
+    import types
+    jt = pytest.importorskip("jittor")
+    from jittor.compat.torch.installers import distributed as dist_installer
+    from jittor.distributed import process_group as pg
+
+    _clean_dist()
+    fake_compiler = types.SimpleNamespace(has_acl=True)
+    monkeypatch.setattr(jt, "compiler", fake_compiler, raising=False)
+    monkeypatch.setattr(dist_installer, "_native_distributed_active", lambda: True)
+    monkeypatch.setattr(dist_installer, "_distributed_world_size", lambda: 2)
+    monkeypatch.setattr(dist_installer, "_distributed_rank", lambda: 0)
+    monkeypatch.setattr(pg, "_default_backend_name", lambda: "hccl")
+
+    def fake_new_group(ranks=None):
+        grp = pg.ProcessGroup(ranks=tuple(ranks) if ranks is not None else None, name="sub")
+        grp._backend_kind = "hccl"
+        return grp
+
+    def fake_new_group_unset(ranks=None):
+        grp = pg.ProcessGroup(ranks=tuple(ranks) if ranks is not None else None, name="sub_unset")
+        grp._backend_kind = None
+        return grp
+
+    dist.init_process_group("nccl", store=dist.HashStore(), rank=0, world_size=2)
+    try:
+        assert dist.get_backend() == "hccl"
+
+        monkeypatch.setattr(pg, "new_group", fake_new_group)
+        sub = dist.new_group([0, 1], backend="nccl")
+        assert sub._backend_kind == "hccl"
+        assert sub._collective_backend() == "hccl"
+        assert dist.get_backend(sub) == "hccl"
+
+        sub_mapped = dist.new_group([0, 1], backend="cuda:nccl,cpu:gloo")
+        assert sub_mapped._backend_kind == "hccl"
+        assert dist.get_backend(sub_mapped) == "hccl"
+
+        assert dist_installer._backend_matches_active("npu:hccl,cpu:gloo", "hccl") is True
+        assert dist_installer._backend_matches_active("npu:gloo,cuda:nccl", "hccl") is False
+
+        monkeypatch.setattr(pg, "new_group", fake_new_group_unset)
+        sub_unset = dist.new_group([0, 1], backend="nccl")
+        assert sub_unset._backend_kind is None
+        assert sub_unset._collective_backend() == "hccl"
+        assert dist.get_backend(sub_unset) == "hccl"
+    finally:
+        _clean_dist()
+
+
 # ---------------------------------------------------------------------------
 # #19350: torch.distributed.pipelining microbatch shape validation & surface
 # ---------------------------------------------------------------------------
