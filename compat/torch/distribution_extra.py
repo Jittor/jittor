@@ -164,14 +164,31 @@ class ContinuousBernoulli(jt.distributions.Distribution):
         if (probs is None) == (logits is None):
             raise ValueError("Either `probs` or `logits` must be specified, but not both.")
         self._lims = tuple(lims)
+        should_validate = (
+            bool(getattr(type(self), "_validate_args", True))
+            if validate_args is None else bool(validate_args)
+        )
         if probs is not None:
-            (self.probs,) = _broadcast_vars(probs)
-            p = _clamp_probs(self.probs)
-            self.logits = jt.log(p) - jt.log1p(-p)
+            (raw_probs,) = _broadcast_vars(probs)
+            if validate_args is not None:
+                invalid = ~(jt.isfinite(raw_probs) & (raw_probs >= 0.0) & (raw_probs <= 1.0))
+                if bool(invalid.any().item()):
+                    raise ValueError("The parameter probs has invalid values")
+            self.probs = _clamp_probs(raw_probs)
+            if should_validate:
+                invalid = ~(jt.isfinite(self.probs) & (self.probs >= 0.0) & (self.probs <= 1.0))
+                if bool(invalid.any().item()):
+                    raise ValueError("Expected parameter probs to satisfy the constraint Interval(lower_bound=0.0, upper_bound=1.0)")
+            self.logits = jt.log(self.probs) - jt.log1p(-self.probs)
             self._param = self.probs
         else:
             (self.logits,) = _broadcast_vars(logits)
-            self.probs = jt.sigmoid(self.logits)
+            if should_validate:
+                # PyTorch's Real constraint rejects NaN and accepts infinities.
+                invalid = jt.isnan(self.logits)
+                if bool(invalid.any().item()):
+                    raise ValueError("Expected parameter logits to satisfy the constraint Real()")
+            self.probs = _clamp_probs(jt.sigmoid(self.logits))
             self._param = self.logits
         batch_shape = tuple(self._param.shape)
         super().__init__(batch_shape=batch_shape, validate_args=validate_args)
@@ -187,7 +204,7 @@ class ContinuousBernoulli(jt.distributions.Distribution):
         return new
 
     def _outside_unstable_region(self):
-        return jt.maximum(self.probs <= self._lims[0], self.probs >= self._lims[1])
+        return jt.maximum(self.probs <= self._lims[0], self.probs > self._lims[1])
 
     def _cut_probs(self):
         outside = self._outside_unstable_region()
@@ -206,7 +223,7 @@ class ContinuousBernoulli(jt.distributions.Distribution):
         cut = self._cut_probs()
         t = self.probs - 0.5
         taylor = 0.5 + (1.0 / 3.0) * t + (16.0 / 45.0) * (t ** 3)
-        exact = cut / (2.0 * cut - 1.0) + 1.0 / (2.0 * (jt.log(cut) - jt.log1p(-cut)))
+        exact = cut / (2.0 * cut - 1.0) + 1.0 / (jt.log1p(-cut) - jt.log(cut))
         return jt.ternary(self._outside_unstable_region(), exact, taylor)
 
     @property
@@ -237,7 +254,9 @@ class ContinuousBernoulli(jt.distributions.Distribution):
         cut = self._cut_probs()
         outside = self._outside_unstable_region()
         c = ((cut ** v) * ((1.0 - cut) ** (1.0 - v)) + cut - 1.0) / (2.0 * cut - 1.0)
-        return jt.ternary(outside, c, v)
+        unbounded = jt.ternary(outside, c, v)
+        return jt.ternary(v <= 0.0, jt.zeros_like(v),
+                          jt.ternary(v >= 1.0, jt.ones_like(v), unbounded))
 
     def entropy(self):
         log_unnorm = self.mean * self.logits + jt.log1p(-_clamp_probs(self.probs))
