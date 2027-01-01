@@ -51,21 +51,35 @@ def broadcast_shapes(*shapes):
     return _owner._TorchSize(_owner.np.broadcast_shapes(*norm)) if norm else _owner._TorchSize(())
 
 
-def amax(input, dim=None, keepdim=False, keepdims=None, axis=None):
-    """Return a values-only maximum reduction through the native owner."""
+def _value_reduce(input, dim, keepdim, keepdims, axis, out, name):
+    if type(keepdim) is not bool or (keepdims is not None and type(keepdims) is not bool):
+        raise TypeError("%s() keepdim must be a bool" % name)
+    selected = dim if axis is None else axis
+    if selected is not None:
+        values = selected if isinstance(selected, (tuple, list)) else (selected,)
+        for value in values:
+            if isinstance(value, bool) or type(value) is not int:
+                raise TypeError(
+                    "%s(): argument 'dim' must be tuple of ints, not %s"
+                    % (name, type(value).__name__)
+                )
     _owner = _get_owner()
-    return _owner._NATIVE_AMAX(
-        input, dim if axis is None else axis,
-        keepdim=keepdim, keepdims=keepdims)
+    fn = _owner._NATIVE_AMAX if name == "amax" else _owner._NATIVE_AMIN
+    result = fn(input, selected, keepdim=keepdim, keepdims=keepdims)
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.assign(result.cast(out.dtype))
+            return out
+        return out.copy_(result)
+    return result
 
 
-def amin(input, dim=None, keepdim=False, keepdims=None, axis=None):
-    """Return a values-only minimum reduction through the native owner."""
-    _owner = _get_owner()
-    return _owner._NATIVE_AMIN(
-        input, dim if axis is None else axis,
-        keepdim=keepdim, keepdims=keepdims)
+def amax(input, dim=None, keepdim=False, keepdims=None, axis=None, out=None):
+    return _value_reduce(input, dim, keepdim, keepdims, axis, out, "amax")
 
+
+def amin(input, dim=None, keepdim=False, keepdims=None, axis=None, out=None):
+    return _value_reduce(input, dim, keepdim, keepdims, axis, out, "amin")
 
 def count_nonzero(input, dim=None):
     """Count non-zero entries through the native owner."""

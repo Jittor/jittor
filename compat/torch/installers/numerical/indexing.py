@@ -113,6 +113,10 @@ def _masked_fill_value(input, mask, value):
             "masked_fill_ only supports boolean masks, but got mask with dtype "
             + _torch_cpp_type_name(mask_dtype)
         )
+    try:
+        _broadcast_pair_shape(tuple(int(s) for s in input.shape), tuple(int(s) for s in mask.shape))
+    except RuntimeError as exc:
+        raise RuntimeError(str(exc))
     tensor = isinstance(value, jt.Var)
     if tensor and value.ndim:
         raise RuntimeError(
@@ -561,6 +565,32 @@ def index_put_(input, indices, values, accumulate=False):
             else ind
             for ind in idx
         )
+        # Validate broadcasting before assigning so the public operation raises
+        # the torch contract instead of a backend-specific setitem error.
+        if isinstance(values, jt.Var):
+            vshape = tuple(int(s) for s in values.shape)
+        else:
+            vshape = tuple(int(s) for s in jt.array(values).shape)
+        if norm_idx and all(hasattr(ind, "shape") for ind in norm_idx):
+            target_parts = []
+            consumed = 0
+            for ind in norm_idx:
+                dtype = _canonical_dtype(ind.dtype)
+                if dtype in ("bool", "uint8"):
+                    count = int(ind.sum().item())
+                    target_parts.append(count)
+                    consumed += ind.ndim
+                else:
+                    target_parts.extend(int(s) for s in ind.shape)
+                    consumed += 1
+            target_parts.extend(int(s) for s in input.shape[consumed:])
+            ishape = tuple(target_parts)
+            try:
+                _broadcast_pair_shape(vshape, ishape)
+            except RuntimeError:
+                raise RuntimeError(
+                    "shape mismatch: value tensor of shape %s cannot be broadcast to indexing result of shape %s"
+                    % (list(vshape), list(ishape)))
         input[norm_idx if len(norm_idx) > 1 else norm_idx[0]] = values
         return input
     if len(idx) == 0:

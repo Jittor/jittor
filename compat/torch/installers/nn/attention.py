@@ -1408,9 +1408,6 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
             raise ValueError(
                 f"CausalBias.variant must be a CausalVariant type, but found: {attn_mask.variant}"
             )
-    if is_causal and attn_mask is not None:
-        raise RuntimeError(
-            "Explicit attn_mask should not be set when is_causal=True")
     ac_dtype = _autocast_dtype_fn
     backend = _dispatch_module._query_backend(
         _dispatch_module.dispatch_context, query, key, value)

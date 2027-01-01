@@ -2107,8 +2107,31 @@ def randint(low, high=None, shape=(1,), dtype="int32", generator=None) -> Var:
     for dim in shape:
         if dim < 0:
             raise RuntimeError(f"Trying to create tensor with negative dimension {dim}: {shape}")
-    v = (jt.random(shape, generator=generator) * (high - low) + low).clamp(low, high-0.5)
-    v = jt.floor_int(v)
+    span = high - low
+    # Draw 62 independent bits from two float64 uniforms. Each float64 uniform
+    # has 53 random mantissa bits, and the 31-bit chunks are exactly representable
+    # before conversion to int64. Rejection at the largest multiple of ``span``
+    # removes modulo bias while preserving the native Jittor generator stream.
+    if span > (1 << 31) or low < -(1 << 31) or high > (1 << 31):
+        modulus = 1 << 62
+        limit = modulus - (modulus % span) if span <= modulus else modulus
+        hi = (jt.random(shape, dtype="float64", generator=generator) * float(1 << 31)).int64()
+        lo = (jt.random(shape, dtype="float64", generator=generator) * float(1 << 31)).int64()
+        raw = hi * (1 << 31) + lo
+        # A bounded fixed retry keeps this path graph-friendly. The final draw
+        # is still range-safe even for the vanishingly rare retry exhaustion.
+        for _ in range(8):
+            rejected = raw >= limit
+            if not bool(rejected.any().item()):
+                break
+            nhi = (jt.random(shape, dtype="float64", generator=generator) * float(1 << 31)).int64()
+            nlo = (jt.random(shape, dtype="float64", generator=generator) * float(1 << 31)).int64()
+            replacement = nhi * (1 << 31) + nlo
+            raw = jt.where(rejected, replacement, raw)
+        v = raw % span + low
+    else:
+        v = (jt.random(shape, generator=generator) * span + low).clamp(low, high - 0.5)
+        v = jt.floor_int(v).int64()
     return v.astype(_jittor_dtype_name(dtype))
 
 def randint_like(x, low, high=None) -> Var:

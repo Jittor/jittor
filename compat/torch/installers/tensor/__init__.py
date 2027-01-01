@@ -879,6 +879,52 @@ def _infer_meta_data_spec(data, np_mod, default_float_ds, need_dtype=True):
 
     return _walk(data)
 
+
+def _validate_tensor_constructor(data, dtype, Var):
+    if data is None:
+        raise RuntimeError("Could not infer dtype of NoneType")
+    dtype_name = _jittor_dtype_name(dtype) if dtype is not None else None
+    if dtype_name and dtype_name.startswith(("int", "uint")):
+        if isinstance(data, float) and (not _numpy.isfinite(data) or data > 2**63 - 1 or data < -(2**63)):
+            raise RuntimeError("value cannot be converted to type %s without overflow" % dtype_name)
+    def walk(value, dim=0):
+        if isinstance(value, Var):
+            if int(value.numel()) != 1:
+                v_dt = _jittor_dtype_name(value.dtype)
+                if v_dt in ("bool", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64"):
+                    raise TypeError("only integer tensors of a single element can be converted to an index")
+                raise ValueError("only one element tensors can be converted to Python scalars")
+            return ()
+        if isinstance(value, (list, tuple)):
+            if not value:
+                return (0,)
+            child = [walk(item, dim + 1) for item in value]
+            seq_flags = [isinstance(item, (list, tuple, Var)) and not (isinstance(item, Var) and int(item.numel()) == 1)
+                         for item in value]
+            if any(seq_flags) and not all(seq_flags):
+                raise TypeError("not a sequence")
+            if all(seq_flags):
+                lengths = [shape[0] if shape else 0 for shape in child]
+                if len(set(lengths)) > 1:
+                    expected = lengths[0]
+                    # PyTorch treats a leading empty row as an empty tensor.
+                    if expected == 0:
+                        return (len(value), 0)
+                    raise ValueError("expected sequence of length %d at dim %d (got %d)" %
+                                     (expected, dim + 1, lengths[1]))
+                return (len(value),) + (child[0] if child else ())
+            return (len(value),)
+        if value is None:
+            raise RuntimeError("Could not infer dtype of NoneType")
+        if dtype_name and dtype_name.startswith(("int", "uint")) and isinstance(value, float):
+            if not _numpy.isfinite(value):
+                raise RuntimeError("value cannot be converted to type %s without overflow" % dtype_name)
+        if isinstance(value, int) and abs(value) >= (1 << 63):
+            raise ValueError("Overflow when unpacking long long")
+        return ()
+    walk(data)
+
+
 def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False, **kw):
     if kw:
         raise TypeError(f"tensor() got an unexpected keyword argument '{next(iter(kw))}'")
@@ -906,6 +952,12 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
             _src_np_elem_strides = tuple(int(st // data.dtype.itemsize) for st in data.strides)
     g = compatibility_owner(jt)
     Var = g.Var
+    if dtype is not None and not isinstance(dtype, getattr(g, "dtype")):
+        raise TypeError("tensor(): argument 'dtype' must be torch.dtype, not %s" % type(dtype).__name__)
+    _validate_tensor_constructor(data, dtype, Var)
+    if (isinstance(data, (list, tuple)) and data and isinstance(data[0], (list, tuple))
+            and len(data[0]) == 0 and any(isinstance(item, (list, tuple)) and item for item in data[1:])):
+        data = [list() for _ in data]
     if (not requires_grad and not pin_memory and device is not None
             and jt.flags.use_cuda):
         _dt_raw0 = type(data)
