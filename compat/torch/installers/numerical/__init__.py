@@ -1188,7 +1188,7 @@ def _bind_missing(target, name, implementation):
 def _tensor_abs(value):
     # Native module-level C functions do not implement Python's descriptor
     # binding protocol; a Tensor method must supply its argument explicitly.
-    return _native_abs(value)
+    from .batch43 import validate_bool_abs; return validate_bool_abs(value, _native_abs)
 
 
 def _sparse_sum(x, dim=None, dtype=None):

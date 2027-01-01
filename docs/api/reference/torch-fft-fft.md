@@ -24,9 +24,9 @@
 
 ## 返回值、频率顺序与开销
 
-返回复数张量，变换轴长度为 N，其他轴不变。`float32` 或 `complex64` 输入得到 `complex64`，`float64` 或 `complex128` 输入得到 `complex128`。用 `.real` 和 `.imag` 分别读取实部和虚部。
+返回复数张量，变换轴长度为 N，其他轴不变。`float32` 或 `complex64` 输入得到 `complex64`，`float64` 或 `complex128` 输入得到 `complex128`。 CPU `float16` 和所有 `bfloat16` 输入会被拒绝。CUDA `float16` 需要 PyTorch `complex32`，Jittor 尚未提供该 dtype，因此抛出 `NotImplementedError`。用 `.real` 和 `.imag` 分别读取实部和虚部。
 
-索引 0 为直流分量，默认等于变换前 N 项的总和。长度为 4 时，频点依次对应频率编号 `[0, 1, -2, -1]`。显示频谱可用 [`fftshift`](torch-fft-fftshift.md) 居中。直接重建时将原始频谱交给 [`ifft`](torch-fft-ifft.md)，沿用相同的 `norm`。当前缩放逻辑把未识别的字符串按默认方式处理，请检查拼写。
+索引 0 为直流分量，默认等于变换前 N 项的总和。长度为 4 时，频点依次对应频率编号 `[0, 1, -2, -1]`。显示频谱可用 [`fftshift`](torch-fft-fftshift.md) 居中。直接重建时将原始频谱交给 [`ifft`](torch-fft-ifft.md)，沿用相同的 `norm`。`norm` 只接受 `None`、`"backward"`、`"forward"` 或 `"ortho"`，其他值会抛出 `RuntimeError`。
 
 CPU 使用正弦和余弦矩阵计算变换，矩阵元素数随 N 的平方增长。较长的序列需要留意内存用量。
 

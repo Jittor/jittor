@@ -2471,13 +2471,13 @@ def install_methods(ctx):
     _install_tensor_methods(g, Var, _DTYPE_OBJS)
     from ...amp import _autocast_state
     from .method_api import _BINARY_APIS, _FAST_BINARY_OPERATORS
-
     if jt.compiler.has_rocm:
         from jittor.backends.rocm.kernels.rope import bind_eager
         bind_eager(Var)
     g.cat = g.concat = g.concatenate = jt.core._compat_eager_arithmetic(
         Var, tuple(_BINARY_APIS[name] for name in _FAST_BINARY_OPERATORS[:6]),
         _autocast_state.order, cat)
+    from ..numerical.batch43 import install_bool_operator_guards; install_bool_operator_guards(Var)
     # torch's Tensor.size() returns a torch.Size (tuple subclass) when called with
     # no arg, and an int for size(dim); jittor's native size() returns a NanoVector,
     # which breaks torch idioms like `(n,) + data.size()[1:]` (mmdet's unmap()).

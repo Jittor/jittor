@@ -5370,6 +5370,7 @@ def _promoting_binary(self, other, opname, reflected):
     if getattr(type(other), "_is_dtensor_class", False):
         return NotImplemented
     _check_meta_binary_devices(self, other)
+    from ..numerical.batch43 import validate_promoting_binary; validate_promoting_binary(self, other, opname)
     context = get_install_context(_owner.jt)
     native_api = context.state["tensor_native_api"]
     g = context.target_namespace
@@ -5491,7 +5492,6 @@ def _promoting_binary(self, other, opname, reflected):
         if expected is not None and _own_dtype_name(out, native_api) != expected:
             out = out.cast(expected)
     return out
-
 
 def _true_division(self, other, opname):
     _check_meta_binary_devices(self, other)

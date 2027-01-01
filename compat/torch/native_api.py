@@ -168,6 +168,7 @@ class NativeOperation:
         _early_result = _validate_native_contract(self._operation_key, args, kwargs)
         if _early_result is not None:
             return _early_result
+        from .installers.numerical.batch43 import validate_bool_operation; validate_bool_operation(self._operation_key, args)
         if self._operation_key in ("linalg.svd", "linalg.svdvals"):
             if self._operation_key == "linalg.svd" and "compute_uv" in kwargs:
                 raise TypeError("linalg_svd() got an unexpected keyword argument 'compute_uv'")
@@ -796,5 +797,4 @@ def _install_cpp_fast_dispatch(context, target):
                         setattr(F, fname, wrapped_f)
     from .installers.tensor.subclass_support import enable_unbound_tensor_tf
     enable_unbound_tensor_tf(tensor_type)
-
 __all__ = [*_NATIVE_NAMES, "NativeOperation", "operation", "install"]

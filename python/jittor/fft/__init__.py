@@ -122,7 +122,26 @@ def _ensure_cufft_eager():
             _cufft_eager_fft_real = getattr(lib, "cufft_eager_fft_real_1d", None)
 
 
+def _validate_fft_norm(norm):
+    if norm not in (None, "backward", "forward", "ortho"):
+        raise RuntimeError(f'Invalid normalization mode: "{norm}"')
+
+
+def _validate_fft_dtype(value):
+    probe = value.real if isinstance(value, _ComplexNumber) else value
+    name = _jittor_dtype_name(probe.dtype)
+    if name == "float16":
+        if getattr(getattr(probe, "device", None), "type", "cpu") == "cuda":
+            raise NotImplementedError("CUDA float16 FFT requires PyTorch complex32, which Jittor does not provide")
+        raise RuntimeError("Unsupported dtype Half")
+    if name == "bfloat16":
+        raise RuntimeError("Unsupported dtype BFloat16")
+
+
 def _fft_norm_scale(length, inverse, norm):
+    _validate_fft_norm(norm)
+    if int(length) <= 0:
+        raise RuntimeError(f"Invalid number of data points ({int(length)}) specified")
     if norm == "ortho":
         return 1.0 / (length ** 0.5)
     if norm == "forward":
@@ -423,6 +442,8 @@ def _cufft_2d(value, sizes, dims, inverse, norm=None):
 
 
 def _dft_mats(size, inverse, like):
+    if int(size) <= 0:
+        raise RuntimeError(f"Invalid number of data points ({int(size)}) specified")
     context = dispatch_context(like)
     real_dtype = "float64" if _jittor_dtype_name(like.dtype) in ("float64", "complex128") else "float32"
     key = (int(size), bool(inverse), real_dtype, context.backend, context.device_id)
@@ -621,6 +642,8 @@ def _fft_core_impl(value, size, dim, inverse, norm=None):
 
 
 def fft(input, n=None, dim=-1, norm=None):
+    _validate_fft_norm(norm)
+    _validate_fft_dtype(input)
     n = _validate_1d_fft_n(n)
     if (n is None or (isinstance(input, jt.Var) and input.ndim > 0 and n == input.shape[-1])) and (
         dim == -1 or (isinstance(input, jt.Var) and dim == input.ndim - 1)
@@ -642,6 +665,8 @@ def fft(input, n=None, dim=-1, norm=None):
 
 
 def ifft(input, n=None, dim=-1, norm=None):
+    _validate_fft_norm(norm)
+    _validate_fft_dtype(input)
     n = _validate_1d_fft_n(n)
     if (n is None or (isinstance(input, jt.Var) and input.ndim > 0 and n == input.shape[-1])) and (
         dim == -1 or (isinstance(input, jt.Var) and dim == input.ndim - 1)
@@ -687,6 +712,12 @@ def _fftn(input, sizes=None, dims=(-2, -1), norm=None, inverse=False):
         fast = _cufft_2d(input, lengths, dimensions, inverse, norm=norm)
         if fast is not None:
             return fast
+    if not dimensions:
+        probe_name = _jittor_dtype_name(probe.dtype)
+        if probe_name.startswith("complex"):
+            return input
+        zeros = jt.zeros_like(input)
+        return _make_complex(input, zeros)
     output = input
     for dim, size in zip(dimensions, lengths):
         output = _fft_core(output, size, dim, inverse, norm)
@@ -694,18 +725,26 @@ def _fftn(input, sizes=None, dims=(-2, -1), norm=None, inverse=False):
 
 
 def fft2(input, s=None, dim=(-2, -1), norm=None):
+    _validate_fft_norm(norm)
+    _validate_fft_dtype(input)
     return _fftn(input, s, dim, norm, False)
 
 
 def ifft2(input, s=None, dim=(-2, -1), norm=None):
+    _validate_fft_norm(norm)
+    _validate_fft_dtype(input)
     return _fftn(input, s, dim, norm, True)
 
 
 def fftn(input, s=None, dim=None, norm=None):
+    _validate_fft_norm(norm)
+    _validate_fft_dtype(input)
     return _fftn(input, s, dim, norm, False)
 
 
 def ifftn(input, s=None, dim=None, norm=None):
+    _validate_fft_norm(norm)
+    _validate_fft_dtype(input)
     return _fftn(input, s, dim, norm, True)
 
 
@@ -715,6 +754,8 @@ def _require_real_fft_input(api, input):
 
 
 def rfft(input, n=None, dim=-1, norm=None):
+    _validate_fft_norm(norm)
+    _validate_fft_dtype(input)
     _require_real_fft_input("rfft", input)
     with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
         return _rfft_impl(input, n, dim, norm)
@@ -877,6 +918,8 @@ def _cufft_irfft_1d(value, length, dim, norm=None):
 
 
 def irfft(input, n=None, dim=-1, norm=None):
+    _validate_fft_norm(norm)
+    _validate_fft_dtype(input)
     with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
         return _irfft_impl(input, n, dim, norm)
 
@@ -1007,6 +1050,8 @@ def _resolve_nd_dims(ndim, s, dim):
 
 
 def rfftn(input, s=None, dim=None, norm=None):
+    _validate_fft_norm(norm)
+    _validate_fft_dtype(input)
     _require_real_fft_input("rfftn", input)
     dims, sizes = _resolve_nd_dims(input.ndim, s, dim)
     if not dims:
@@ -1018,6 +1063,8 @@ def rfftn(input, s=None, dim=None, norm=None):
 
 
 def irfftn(input, s=None, dim=None, norm=None):
+    _validate_fft_norm(norm)
+    _validate_fft_dtype(input)
     dims, sizes = _resolve_nd_dims(input.ndim, s, dim)
     if not dims:
         return input.real if hasattr(input, "real") else input
@@ -1028,10 +1075,14 @@ def irfftn(input, s=None, dim=None, norm=None):
 
 
 def rfft2(input, s=None, dim=(-2, -1), norm=None):
+    _validate_fft_norm(norm)
+    _validate_fft_dtype(input)
     return rfftn(input, s=s, dim=dim, norm=norm)
 
 
 def irfft2(input, s=None, dim=(-2, -1), norm=None):
+    _validate_fft_norm(norm)
+    _validate_fft_dtype(input)
     return irfftn(input, s=s, dim=dim, norm=norm)
 
 

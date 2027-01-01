@@ -40,8 +40,8 @@ def _torch_norm_impl(input, p="fro", dim=None, keepdim=False, dtype=None):
     #   * p='fro' or None -> 2-norm (Frobenius == Euclidean over the flattened
     #     reduced elements); p may be an int/float (1, 2, inf) or 'fro'/'nuc'.
     #   * dim may be an int or a tuple of ints.
-    if dtype is not None:
-        input = input.cast(_dtype_to_str(dtype))
+    from .installers.numerical.batch43 import cast_norm_input
+    input = cast_norm_input(input, dtype)
     # normalize the order p
     if p is None or p == "fro":
         pv = 2.0
@@ -53,9 +53,7 @@ def _torch_norm_impl(input, p="fro", dim=None, keepdim=False, dtype=None):
     else:
         pv = float(p)
     if pv == 2.0:
-        result = jt.linalg._try_vector_norm(input, pv, dim, keepdim)
-        if result is not None:
-            return result
+        return jt.linalg.vector_norm(input, ord=2, dim=dim, keepdim=keepdim)
     elif pv == 0.0 and not isinstance(dim, (tuple, list)):
         return _zero_order_norm(input, dim, keepdim)
     if dim is None:
@@ -68,9 +66,7 @@ def _torch_norm_impl(input, p="fro", dim=None, keepdim=False, dtype=None):
         elif pv == 1.0:
             r = x.abs().sum()
         elif pv == 2.0:
-            if _jittor_dtype_name(x.dtype) not in ("float32", "float64"):
-                x = x.cast("float32")
-            r = _sqrt_norm(x.sqr().sum())
+            r = jt.linalg.vector_norm(x, ord=2, dim=0, keepdim=False)
         else:
             r = (x.abs() ** pv).sum() ** (1.0 / pv)
         return r.reshape((1,) * input.ndim) if (keepdim and input.ndim > 0) else r
@@ -86,7 +82,7 @@ def _torch_norm_impl(input, p="fro", dim=None, keepdim=False, dtype=None):
             if len(axes) != len(dim):
                 raise RuntimeError("norm: a dimension appears multiple times in dim")
         if pv == 2.0:
-            return _sqrt_norm(input.sqr().sum(dim=tuple(dim), keepdims=keepdim))
+            return jt.linalg.vector_norm(input, ord=2, dim=tuple(dim), keepdim=keepdim)
         if input.ndim == 0:
             dim = None
         if pv == 0.0:
@@ -99,7 +95,7 @@ def _torch_norm_impl(input, p="fro", dim=None, keepdim=False, dtype=None):
     if pv == 1.0:
         return input.abs().sum(dim=dim, keepdims=keepdim)
     if pv == 2.0:
-        return _sqrt_norm(input.sqr().sum(dim=dim, keepdims=keepdim))
+        return jt.linalg.vector_norm(input, ord=2, dim=dim, keepdim=keepdim)
     return (input.abs() ** pv).sum(dim=dim, keepdims=keepdim) ** (1.0 / pv)
 
 
