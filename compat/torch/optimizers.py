@@ -307,6 +307,8 @@ def _install_optimizers(g, registry=None):
         "updates explicitly unsupported")
     register_api_bindings(_optim.LBFGS, "torch.optim.LBFGS", ("step",),
         Fidelity.UNIMPLEMENTED, "LBFGS updates explicitly raise NotImplementedError")
+    from .installers.optim_batch42 import install_optimizer_batch42
+    install_optimizer_batch42(_optim, Base)
 
 
 def install_module_keys(ctx):

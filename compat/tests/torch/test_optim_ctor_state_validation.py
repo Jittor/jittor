@@ -36,8 +36,8 @@ def test_adam_positional_amsgrad(p, cls, decay):
         cls(*args, False, amsgrad=False)
     with pytest.raises(TypeError):
         cls(*args, False, False)
-    with pytest.raises(NotImplementedError, match="amsgrad"):
-        cls(*args, True)
+    amsgrad_group = cls(*args, True).param_groups[0]
+    assert amsgrad_group["amsgrad"] is True
 
 
 def test_sgd_live_options_and_group_override(p):

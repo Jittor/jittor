@@ -674,6 +674,10 @@ def _grads_of(params):
     global _GRADS_OF_STATE_CLS, _GRADS_OF_PROTOCOL_FN
     _context = get_install_context(jt)
     _torch_target = _context.target_namespace
+    tensor_types = (getattr(_torch_target, "Tensor"), getattr(_torch_target.nn, "Parameter"))
+    for parameter in params:
+        if not isinstance(parameter, (jt.Var,) + tensor_types):
+            raise AttributeError("'%s' object has no attribute 'grad'" % type(parameter).__name__)
     opt = latest_optimizer(_torch_target)
     if opt is not None and isinstance(params, (list, tuple)) and len(params) > 1:
         batch = _single_optimizer_grads(opt, _torch_target, params)
@@ -753,6 +757,8 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2.0,
         parameters = [parameters]
     parameters = list(parameters)
     grads = _grads_of(parameters)
+    max_norm = float(max_norm)
+    norm_type = float(norm_type)
     # Run device reduction and frontend wrapping under no_grad so the returned
     # norm is always a detached leaf torch.Tensor (matching PyTorch), even for
     # empty or native-Var gradient lists.
@@ -766,6 +772,8 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2.0,
 def clip_grad_value_(parameters, clip_value, **k):
     if isinstance(parameters, _jt.Var):
         parameters = [parameters]
+    parameters = list(parameters)
+    clip_value = float(clip_value)
     for g in _grads_of(parameters):
         g.update(g.clamp(-clip_value, clip_value))
 

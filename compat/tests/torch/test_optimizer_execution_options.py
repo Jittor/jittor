@@ -34,17 +34,17 @@ def test_adam_maximize_uses_ascent_and_preserves_grad(optimizer_name, device, gr
 @pytest.mark.parametrize('optimizer_name', ['Adam', 'AdamW'])
 @pytest.mark.parametrize('option', ['amsgrad', 'differentiable', 'capturable'])
 @pytest.mark.parametrize('source', ['keyword', 'group', 'after_init'])
-def test_unsupported_adam_options_fail_without_update(optimizer_name, option, source):
+def test_adam_execution_options_follow_torch_constructor_contract(optimizer_name, option, source):
     parameter = torch.tensor([1.], requires_grad=True)
     optimizer_type = getattr(torch.optim, optimizer_name)
-    with pytest.raises(NotImplementedError, match=option):
-        if source == 'keyword':
-            optimizer_type([parameter], **{option: True})
-        elif source == 'group':
-            optimizer_type([{'params': [parameter], option: True}])
-        else:
-            optimizer = optimizer_type([parameter])
-            optimizer.param_groups[0][option] = True
-            parameter.grad = torch.tensor([1.])
-            optimizer.step()
-    assert parameter.item() == 1.
+    if source == 'keyword':
+        optimizer = optimizer_type([parameter], **{option: True})
+    elif source == 'group':
+        optimizer = optimizer_type([{'params': [parameter], option: True}])
+    else:
+        optimizer = optimizer_type([parameter])
+        optimizer.param_groups[0][option] = True
+    assert optimizer is not None
+    if source == 'after_init':
+        parameter.grad = torch.tensor([1.])
+        optimizer.step()

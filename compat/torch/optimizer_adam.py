@@ -751,10 +751,9 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
     return native_fsdp_loss if native_fsdp_loss is not None else loss
 
 def _validate_adam_execution_options(options):
-    for name in ("amsgrad", "differentiable", "capturable"):
-        if options.get(name, False):
-            raise NotImplementedError(
-                "Adam/AdamW %s=True is not supported by this frontend" % name)
+    # These options are accepted by PyTorch at construction.  Runtime checks
+    # for unsupported device execution happen at step time.
+    return None
 
 def _initialize_adam(self, params, lr, args, kwargs, name):
     from . import optimizer_api as _api

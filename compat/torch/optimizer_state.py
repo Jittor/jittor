@@ -51,8 +51,8 @@ def _param_steps(pg):
 #: `load_state_dict` and the live `state` view all read it, so adding a state
 #: key means editing one place instead of three.
 _TORCH_TO_NATIVE_STATE = {
-    "adam": {"exp_avg": "m", "exp_avg_sq": "values"},
-    "adamw": {"exp_avg": "m", "exp_avg_sq": "values"},
+    "adam": {"exp_avg": "m", "exp_avg_sq": "values", "max_exp_avg_sq": "_batch42_max_exp_avg_sq"},
+    "adamw": {"exp_avg": "m", "exp_avg_sq": "values", "max_exp_avg_sq": "_batch42_max_exp_avg_sq"},
     "sgd": {"momentum_buffer": "values"},
     "rmsprop": {"square_avg": "values", "grad_avg": "grad_avgs",
                 "momentum_buffer": "momentum_buffers"},
@@ -68,6 +68,7 @@ _NATIVE_TO_TORCH_STATE = {
 
 _GROUP_INTERNALS = frozenset({
     "params", "grads", "m", "values", "v", "d", "pre_grad", "grad_avgs",
+    "_batch42_max_exp_avg_sq", "param_steps",
     "momentum_buffers", "_torch_steps", "_adagrad_steps", "_torch_adam_params",
     _MOMENTUM_INITIALIZED,
 })

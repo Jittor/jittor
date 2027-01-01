@@ -271,9 +271,8 @@ class TestTorchAutocastState(_AutocastStateCase):
         self.assertEqual(str(torch.get_autocast_dtype("cpu")), "torch.float16")
 
     def test_set_autocast_dtype_refuses_a_dtype_it_cannot_express(self):
-        with self.assertRaises(NotImplementedError) as caught:
+        with self.assertRaises(TypeError):
             torch.set_autocast_dtype("cuda", "float8_e4m3fn")
-        self.assertIn("float8_e4m3fn", str(caught.exception))
 
     def test_legacy_device_specific_spellings_share_the_same_record(self):
         torch.set_autocast_gpu_dtype(torch.bfloat16)
@@ -637,10 +636,12 @@ class TestTorchAutocastNumerics(cu.JittorTestCase):
             self.assertEqual(dtype_name(a.sum()), "float32")
             self.assertEqual(dtype_name(jt.exp(a)), "float32")
 
-    def test_a_float32_region_forces_float32(self, device):
+    def test_a_float32_region_warns_and_disables(self, device):
         a = jt.random((8, 8), dtype="float32").cast("float16")
-        with torch.autocast(region_device(device), dtype=torch.float32):
-            self.assertEqual(dtype_name(a + a), "float32")
+        with self.assertWarns(UserWarning):
+            with torch.autocast(region_device(device), dtype=torch.float32):
+                self.assertFalse(torch.is_autocast_enabled(region_device(device)))
+                self.assertEqual(dtype_name(a + a), "float16")
 
     def test_an_enabled_false_region_changes_nothing(self, device):
         a = jt.random((8, 8), dtype="float32")
