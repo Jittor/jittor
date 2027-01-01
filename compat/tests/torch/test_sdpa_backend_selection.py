@@ -48,7 +48,7 @@ def test_math_policy_bypasses_fused_routes_and_preserves_gradients():
 
 def test_empty_selection_cannot_silently_use_math():
     value = torch.ones((1, 2, 3, 8), device='cpu')
-    with sdpa_kernel([]), pytest.raises(RuntimeError, match='No available kernel'):
+    with sdpa_kernel([]), pytest.raises(RuntimeError, match='No viable backend for scaled_dot_product_attention'):
         torch.nn.functional.scaled_dot_product_attention(value, value, value)
 
 

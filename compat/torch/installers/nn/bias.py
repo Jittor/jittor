@@ -1,6 +1,7 @@
 """Torch-compatible ``torch.nn.attention.bias`` implementation."""
 
 from enum import IntEnum, auto
+import operator
 import types as _types
 from warnings import warn
 
@@ -51,6 +52,16 @@ def _validate_sdpa_tensors(query, key, value):
         )
 
 
+def _size_index(size, position):
+    try:
+        return operator.index(size)
+    except TypeError:
+        raise TypeError(
+            f"new(): argument 'size' failed to unpack the object at pos {position} "
+            f'with error "type must be tuple of ints,but got {type(size).__name__}"'
+        ) from None
+
+
 def _make_causal_bias_class(tensor_cls):
     cached = _CAUSAL_BIAS_CLASS_CACHE.get(tensor_cls)
     if cached is not None:
@@ -67,8 +78,12 @@ def _make_causal_bias_class(tensor_cls):
                     f"variant must be a CausalVariant, got {type(variant).__name__}"
                 )
             target = _target_ns()
+            shape = (int(variant), _size_index(seq_len_q, 2), _size_index(seq_len_kv, 3))
+            for dim in shape:
+                if dim < 0:
+                    raise RuntimeError(f"Trying to create tensor with negative dimension {dim}: {list(shape)}")
             inst = target.empty(
-                (int(variant), int(seq_len_q), int(seq_len_kv)),
+                shape,
                 dtype=target.get_default_dtype(),
                 device="cpu",
             )
@@ -76,14 +91,12 @@ def _make_causal_bias_class(tensor_cls):
             return inst
 
         def __init__(self, variant, seq_len_q, seq_len_kv):
-            if not isinstance(variant, CausalVariant):
-                raise AssertionError(
-                    f"variant must be a CausalVariant, got {type(variant).__name__}"
-                )
             self.variant = variant
-            self.seq_len_q = seq_len_q
-            self.seq_len_kv = seq_len_kv
-            if seq_len_q > seq_len_kv and variant == CausalVariant.LOWER_RIGHT:
+            # Tensor construction accepts bool sizes. Preserve them for the
+            # stricter positional overload of ones() used by _materialize.
+            self.seq_len_q = seq_len_q if isinstance(seq_len_q, bool) else self.shape[1]
+            self.seq_len_kv = seq_len_kv if isinstance(seq_len_kv, bool) else self.shape[2]
+            if self.seq_len_q > self.seq_len_kv and variant == CausalVariant.LOWER_RIGHT:
                 warn(
                     "Lower right causal bias will produce NaNs in the output when seq_len_q > seq_len_kv!",
                     stacklevel=2,
@@ -109,6 +122,12 @@ def _make_causal_bias_class(tensor_cls):
             target = _target_ns()
             if device is None:
                 device = target.device("cpu")
+            if isinstance(self.seq_len_q, bool):
+                raise TypeError(
+                    "ones() received an invalid combination of arguments - got "
+                    f"(bool, {type(self.seq_len_kv).__name__}, dtype=torch.dtype, "
+                    "device=torch.device), but expected one of:"
+                )
             if self.variant == CausalVariant.UPPER_LEFT:
                 return self._upper_left(device)
             if self.variant == CausalVariant.LOWER_RIGHT:

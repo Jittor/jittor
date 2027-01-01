@@ -2579,7 +2579,7 @@ class TestMultiheadAttention(Base):
             out, w = mha(q, q, q)
             self.assertEqual(tuple(out.shape), (L, B, E), f"mha out shape {dev}")
             # attention weights rows sum to 1 (softmax)
-            wsum = np.asarray(w.numpy()).sum(-1)
+            wsum = w.detach().cpu().numpy().sum(-1)
             self.ac(wsum, np.ones_like(wsum), atol=1e-4, msg=f"mha attn rows sum 1 {dev}")
             # backward produces finite gradients
             g = jt.grad(out.sum(), [p for p in mha.parameters() if not p.is_stop_grad()])

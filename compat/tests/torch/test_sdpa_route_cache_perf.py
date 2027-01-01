@@ -120,7 +120,7 @@ def test_decode_respects_explicit_policy_and_registered_hook(cached_routes):
             out = sdpa(q, kv, kv)
             np.testing.assert_array_equal(out.float().cpu().numpy(), 1.)
         assert routes.call_count == 0
-        with sdpa_kernel([]), pytest.raises(RuntimeError, match="No available kernel"):
+        with sdpa_kernel([]), pytest.raises(RuntimeError, match="No viable backend for scaled_dot_product_attention"):
             sdpa(q, kv, kv)
         sdpa(q, q, q).sync()
         with sdpa_kernel(SDPBackend.MATH):
@@ -197,7 +197,7 @@ def test_cpu_policy_is_live_and_never_uses_cuda_route(monkeypatch):
             out = sdpa(q, q, q)
             assert out.device.type == "cpu"
             np.testing.assert_array_equal(out.numpy(), 1.)
-        with sdpa_kernel([]), pytest.raises(RuntimeError, match="No available kernel"):
+        with sdpa_kernel([]), pytest.raises(RuntimeError, match="No viable backend for scaled_dot_product_attention"):
             sdpa(q, q, q)
         assert not attention._ROUTES
 

@@ -704,18 +704,24 @@ def _default_flex_device(target):
     return "cpu"
 
 
+def _check_mod_result(mod, out, tensor_type):
+    if not isinstance(out, tensor_type):
+        name = getattr(mod, "__name__", None) or repr(mod)
+        raise ValueError(
+            f"vmap({name}, ...): `{name}` must only return Tensors, got type {type(out)}. "
+            "Did you mean to set out_dims= to None for output?"
+        )
+
+
 def _eval_mask_mod(mask_mod, B, H, Q_LEN, KV_LEN, device):
     target = _target_ns()
-    if B == 0 or H == 0 or Q_LEN == 0 or KV_LEN == 0:
-        return target.zeros((B, H, Q_LEN, KV_LEN), dtype=target.bool, device=device)
     b = target.arange(0, B, dtype=target.int32, device=device).reshape(B, 1, 1, 1)
     h = target.arange(0, H, dtype=target.int32, device=device).reshape(1, H, 1, 1)
     m = target.arange(0, Q_LEN, dtype=target.int32, device=device).reshape(1, 1, Q_LEN, 1)
     n = target.arange(0, KV_LEN, dtype=target.int32, device=device).reshape(1, 1, 1, KV_LEN)
     out = mask_mod(b, h, m, n)
-    if isinstance(out, bool):
-        return target.full((B, H, Q_LEN, KV_LEN), out, dtype=target.bool, device=device)
-    return out.to(dtype=target.bool).expand(B, H, Q_LEN, KV_LEN).contiguous()
+    _check_mod_result(mask_mod, out, target.Tensor)
+    return out.expand(B, H, Q_LEN, KV_LEN).contiguous()
 
 
 def _eval_score_mod(score_mod, scores, device):
@@ -723,15 +729,12 @@ def _eval_score_mod(score_mod, scores, device):
         return scores
     target = _target_ns()
     B, H, Q_LEN, KV_LEN = (int(s) for s in scores.shape)
-    if B == 0 or H == 0 or Q_LEN == 0 or KV_LEN == 0:
-        return scores
     b = target.arange(0, B, dtype=target.int32, device=device).reshape(B, 1, 1, 1)
     h = target.arange(0, H, dtype=target.int32, device=device).reshape(1, H, 1, 1)
     m = target.arange(0, Q_LEN, dtype=target.int32, device=device).reshape(1, 1, Q_LEN, 1)
     n = target.arange(0, KV_LEN, dtype=target.int32, device=device).reshape(1, 1, 1, KV_LEN)
     out = score_mod(scores, b, h, m, n)
-    if not isinstance(out, target.Tensor):
-        out = target.full((B, H, Q_LEN, KV_LEN), float(out), dtype=scores.dtype, device=device)
+    _check_mod_result(score_mod, out, target.Tensor)
     return out.to(dtype=scores.dtype).expand(B, H, Q_LEN, KV_LEN)
 
 
@@ -966,6 +969,12 @@ def _math_flex_attention(query, key, value, score_mod, block_mask_obj, scale):
             active_mask = dense_blocks[:, :, q_b_idx, :][:, :, :, kv_b_idx].expand(Bq, Hq, Q_LEN, KV_LEN)
         if block_mask_obj.mask_mod is not None and block_mask_obj.mask_mod is not noop_mask:
             mod_mask = _eval_mask_mod(block_mask_obj.mask_mod, Bq, Hq, Q_LEN, KV_LEN, query.device)
+            if mod_mask.dtype != target.bool:
+                from ...dtype_metadata import _torch_scalar_type_name
+                raise RuntimeError(
+                    "where expected condition to be a boolean tensor, but got a tensor "
+                    f"with dtype {_torch_scalar_type_name(mod_mask.dtype.name)}"
+                )
             active_mask = mod_mask if active_mask is None else (active_mask & mod_mask)
 
     if active_mask is not None:

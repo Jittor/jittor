@@ -754,10 +754,42 @@ def _get_cuda_backends():
     return cuda
 
 
+_NO_VIABLE_SDPA = (
+    "No viable backend for scaled_dot_product_attention was found. This is likely "
+    "due to turning off both the math kernel and the fused kernels."
+)
+
+
+def _cpu_flash_eligible(q, k, v, mask, dropout, gqa):
+    if dropout or any(t.dim() != 4 or not t.shape[2] or t.stride(-1) != 1 for t in (q, k, v)):
+        return False
+    if not (q.shape[0] == k.shape[0] == v.shape[0] and q.shape[-1] == k.shape[-1] == v.shape[-1]):
+        return False
+    hq, hk, hv = q.shape[1], k.shape[1], v.shape[1]
+    if hk != hv or (hq != hk and not (gqa and hk and hq % hk == 0)):
+        return False
+    return mask is None or (mask.dim() in (2, 4) and not mask.requires_grad)
+
+
 def _requested_attention(query, key, value, mask, dropout, causal, scale, gqa, precision,
-                         policy, q_shape, causal_alignment="top_left"):
+                         policy, q_shape, backend, causal_alignment="top_left"):
     """Honor explicit backend policies before consulting cached automatic routes."""
     flash, efficient, math, cudnn = policy
+    if not any(policy):
+        raise RuntimeError(_NO_VIABLE_SDPA)
+    if backend == "cpu":
+        # CPU Flash and math share Jittor's native CPU implementation. Only
+        # enforce Flash limitations when the caller has disabled math.
+        if not math:
+            if not flash:
+                raise RuntimeError(_NO_VIABLE_SDPA)
+            if not _cpu_flash_eligible(query, key, value, mask, dropout, gqa):
+                raise RuntimeError("No available kernel.  Aborting execution.")
+        if causal_alignment == "bottom_right" and causal and mask is None and q_shape[-2] != key.shape[-2]:
+            mask = _bottom_right_causal_mask(query, q_shape[-2], key.shape[-2])
+            causal = False
+        return _native_attention_dispatch(
+            query, key, value, mask, dropout, causal, scale, gqa, use_fused=False, **precision)
     sf = 1./_math.sqrt(int(q_shape[-1])) if scale is None else scale
     if _SDP_PRIORITY_ORDER != _DEFAULT_SDP_PRIORITY_ORDER:
         eff_mask = mask
@@ -910,7 +942,7 @@ def _scaled_dot_product_attention_body(query, key, value, attn_mask,
         return _requested_attention(query, key, value, attn_mask, dropout_p,
                                     is_causal, scale, enable_gqa, precision_options,
                                     (flash_enabled, efficient, math, cudnn),
-                                    q_shape, causal_alignment)
+                                    q_shape, backend, causal_alignment)
     q_shape = tuple(q_shape)
     k_shape = tuple(key.shape if k_shape is None else k_shape)
     v_shape = tuple(value.shape)

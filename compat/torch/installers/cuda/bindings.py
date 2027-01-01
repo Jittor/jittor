@@ -62,6 +62,9 @@ from .api import (
     _api_cuda_backend_enable_math_sdp,
     _api_cuda_backend_enable_mem_efficient_sdp,
     _api_cuda_backend_sdp_kernel,
+    allow_fp16_bf16_reduction_math_sdp,
+    fp16_bf16_reduction_math_sdp_allowed,
+    can_use_cudnn_attention,
     can_use_efficient_attention,
     can_use_flash_attention,
     is_flash_attention_available,
@@ -469,6 +472,10 @@ def _install_cuda(g, registry=None):
     g._C._get_overrideable_sdp_enabled = _api_cuda_backend_overrideable_sdp_enabled
     g._C._set_sdp_use_overrideable = _api_cuda_backend_enable_overrideable_sdp
     g._C._SDPBackend = _SDPBackend
+    g._C._SDPAParams = SDPAParams
+    g._C._can_use_cudnn_attention = can_use_cudnn_attention
+    g._C._set_math_sdp_allow_fp16_bf16_reduction = allow_fp16_bf16_reduction_math_sdp
+    g._C._get_math_sdp_allow_fp16_bf16_reduction = fp16_bf16_reduction_math_sdp_allowed
 
     backends = _modules.get("torch.backends")
     if backends is None:
@@ -506,17 +513,14 @@ def _install_cuda(g, registry=None):
     cuda_backend.enable_flash_sdp = getattr(cuda_backend, "enable_flash_sdp", _api_cuda_backend_enable_flash_sdp)
     cuda_backend.enable_mem_efficient_sdp = getattr(cuda_backend, "enable_mem_efficient_sdp", _api_cuda_backend_enable_mem_efficient_sdp)
     cuda_backend.enable_math_sdp = getattr(cuda_backend, "enable_math_sdp", _api_cuda_backend_enable_math_sdp)
-    # The fourth of torch's attention-backend switches. Attention here picks
-    # its own path, so all four are settings nothing acts on -- but a serving
-    # stack turns cuDNN's off during platform detection, and an AttributeError
-    # there is swallowed into "no platform detected" rather than reported.
     cuda_backend.enable_cudnn_sdp = getattr(cuda_backend, "enable_cudnn_sdp", _api_cuda_backend_enable_cudnn_sdp)
     cuda_backend.flash_sdp_enabled = getattr(cuda_backend, "flash_sdp_enabled", _api_cuda_backend_flash_sdp_enabled)
     cuda_backend.mem_efficient_sdp_enabled = getattr(cuda_backend, "mem_efficient_sdp_enabled", _api_cuda_backend_mem_efficient_sdp_enabled)
     cuda_backend.math_sdp_enabled = getattr(cuda_backend, "math_sdp_enabled", _api_cuda_backend_math_sdp_enabled)
     cuda_backend.cudnn_sdp_enabled = getattr(cuda_backend, "cudnn_sdp_enabled", _api_cuda_backend_cudnn_sdp_enabled)
-    cuda_backend.enable_overrideable_sdp = getattr(cuda_backend, "enable_overrideable_sdp", _api_cuda_backend_enable_overrideable_sdp)
-    cuda_backend.overrideable_sdp_enabled = getattr(cuda_backend, "overrideable_sdp_enabled", _api_cuda_backend_overrideable_sdp_enabled)
+    cuda_backend.allow_fp16_bf16_reduction_math_sdp = allow_fp16_bf16_reduction_math_sdp
+    cuda_backend.fp16_bf16_reduction_math_sdp_allowed = fp16_bf16_reduction_math_sdp_allowed
+    cuda_backend.can_use_cudnn_attention = can_use_cudnn_attention
     cuda_backend.SDPBackend = getattr(cuda_backend, "SDPBackend", _SDPBackend)
     cuda_backend.SDPAParams = getattr(cuda_backend, "SDPAParams", SDPAParams)
     cuda_backend.is_flash_attention_available = getattr(cuda_backend, "is_flash_attention_available", is_flash_attention_available)
@@ -527,6 +531,8 @@ def _install_cuda(g, registry=None):
     cuda_backend._preferred_blas_library = getattr(
         cuda_backend, "_preferred_blas_library", "cublas")
     cuda_backend.preferred_blas_library = _preferred_blas_library
+    from .backend_exports import install_cuda_exports
+    install_cuda_exports(cuda_backend)
     mps = _modules.get("torch.backends.mps")
     if mps is None:
         mps = _types.ModuleType("torch.backends.mps")
