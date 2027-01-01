@@ -432,6 +432,29 @@ def _norm_reduce_kw(a, k):
 _PROMOTE_TO_INT64 = ("bool", "uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64")
 
 
+def _invalid_reduction_out(name, args, kwargs, *, module=False):
+    # NumPy calls tensor methods with out=None even for implicit outputs.
+    from ...types import _argument_type_name
+    parts = [_argument_type_name(v) for v in args]
+    keys = list(reversed(kwargs))
+    # Torch's parser reports NumPy mean's three keywords in this order.
+    if keys == ["out", "dtype", "axis"]:
+        keys = ["dtype", "out", "axis"]
+    parts.extend(f"{key}={_argument_type_name(kwargs[key])}" for key in keys)
+    got = ", ".join(parts) + ("" if args else ", ")
+    dims = ("int", "name") if name == "prod" else ("tuple of ints", "tuple of names")
+    prefix = "Tensor input, " if module else ""
+    extra = ", Tensor out = None" if module else ""
+    detail = ""
+    if not args and len(keys) == 2:
+        detail = f"      didn't match because some of the keywords were incorrect: {', '.join(keys)}\n"
+    raise TypeError(
+        f"{name}() received an invalid combination of arguments - got ({got}), but expected one of:\n"
+        f" * ({prefix}*, torch.dtype dtype = None)\n{detail}"
+        + "".join(f" * ({prefix}{dim} dim, bool keepdim = False, *, torch.dtype dtype = None{extra})\n"
+                  for dim in dims))
+
+
 def _torch_var_sum(self, *a, **k):
     if _active_threads or (type(self) is not _TENSOR_TYPE
                            and getattr(type(self), "_torch_wrapper_protocol_installed", False)):
@@ -470,12 +493,17 @@ def _torch_var_sum(self, *a, **k):
         # Preserve the no-argument fast path, including integer accumulation.
         if _jittor_dtype_name(self.dtype) not in _PROMOTE_TO_INT64:
             return _autocast_fp32_call(_NATIVE_SUM, self)
-        dt, out = "int64", None
+        dt = "int64"
     else:
-        out = k.pop("out", None)
+        if "out" in k:
+            _invalid_reduction_out("sum", a, k)
         dt = k.pop("dtype", None)
         a, k = _norm_reduce_kw(a, k)
-        dt = _reduction_target("sum", self, a, dt, out)
+        dt = _reduction_target("sum", self, a, dt, None)
+    return _sum_impl(self, a, k, dt, None)
+
+
+def _sum_impl(self, a, k, dt, out):
     if dt is not None:
         self = self.cast(dt)
     ndim = self.ndim
@@ -509,6 +537,13 @@ def _torch_var_sum(self, *a, **k):
 
 
 def _torch_sum(input, *a, **k):
+    if "out" in k and isinstance(input, jt.Var):
+        if not a and "dim" not in k and "axis" not in k:
+            _invalid_reduction_out("sum", (input,), k, module=True)
+        out = k.pop("out")
+        dt = k.pop("dtype", None)
+        a, k = _norm_reduce_kw(a, k)
+        return _sum_impl(input, a, k, _reduction_target("sum", input, a, dt, out), out)
     # Only a native holder can use the dense reduction descriptor.
     if type(input) is _TENSOR_TYPE:
         return _TENSOR_TYPE.sum(input, *a, **k)
@@ -526,6 +561,9 @@ def _torch_mean(input, *a, **k):
     """torch.mean with torch's dim, dtype, out, and 0-D scalar semantics."""
     _context = get_install_context(jt)
     Var = _context.state["Var"]
+    if "out" in k and isinstance(input, jt.Var):
+        out = k.pop("out")
+        return _mean_impl(input, a, k, out)
     if type(input) is Var:
         return Var.mean(input, *a, **k)
     _orig_module_mean = _context.state["tensor_shape_api"]['_orig_module_mean']
@@ -699,9 +737,14 @@ def _method_mean(self, *a, **k):
         handled, result = dispatch_public_op("mean", (self,) + a, k, get_install_context(jt).target_namespace.mean)
         if handled:
             return result
+    if "out" in k:
+        _invalid_reduction_out("mean", a, k)
+    return _mean_impl(self, a, k, None)
+
+
+def _mean_impl(self, a, k, out):
     # torch casts the input before reducing when dtype is supplied. The native
     # reduction has no dtype keyword, and passing it through raises TypeError.
-    out = k.pop('out', None)
     target = _reduction_target("mean", self, a, k.pop("dtype", None), out)
     if target is not None:
         self = self.cast(target)
@@ -738,7 +781,19 @@ def _method_mean(self, *a, **k):
 
 
 def _method_prod(self, *a, **k):
-    out = k.pop('out', None)
+    if "out" in k:
+        _invalid_reduction_out("prod", a, k)
+    return _prod_impl(self, a, k, None)
+
+
+def _torch_prod(input, *a, **k):
+    if "out" in k and not a and "dim" not in k and "axis" not in k:
+        _invalid_reduction_out("prod", (input,), k, module=True)
+    out = k.pop("out", None)
+    return _prod_impl(input, a, k, out)
+
+
+def _prod_impl(self, a, k, out):
     reduce_dtype = _reduction_target("prod", self, a, k.pop("dtype", None), out)
     if reduce_dtype is not None:
         self = self.cast(reduce_dtype)

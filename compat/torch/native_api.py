@@ -314,9 +314,9 @@ class NativeOperation:
             kwargs = dict(kwargs)
             args = (kwargs.pop("input"),)
         if self._operation_key == "prod" and args and isinstance(args[0], context.state["Var"]):
-            from .installers.tensor.shape_api import _method_prod
+            from .installers.tensor.shape_api import _torch_prod
             with tensor_frontend(context.state["Var"], like=args[0], default_placement=False):
-                return _method_prod(args[0], *args[1:], **kwargs)
+                return _torch_prod(args[0], *args[1:], **kwargs)
         if self._operation_key == "kthvalue" and "out" in kwargs:
             out_target = kwargs.pop("out")
         elif self._operation_key == "gather" and kwargs:

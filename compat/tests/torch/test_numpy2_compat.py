@@ -74,7 +74,7 @@ def test_torch_einsum_fft_and_array_emit_no_numpy_core_deprecation_warning():
 
 def test_torch_tensor_array_protocol_copy_and_dtypes():
     t = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
-    with pytest.raises(ValueError, match="Unable to avoid copy"):
+    with pytest.raises(TypeError, match="unexpected keyword argument 'copy'"):
         t.__array__(copy=False)
     if int(np.__version__.split(".")[0]) >= 2:
         with pytest.raises(ValueError, match="Unable to avoid copy"):

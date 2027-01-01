@@ -1074,7 +1074,10 @@ class DTensor(jt.Var, metaclass=_DTensorMeta):
         raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
     def __array__(self, dtype=None, copy=None):
-        return self._local_tensor.__array__(dtype=dtype, copy=copy)
+        if copy is False:
+            raise ValueError("Unable to avoid copy while creating an array as requested.")
+        array = self._local_tensor.__array__(dtype=dtype)
+        return array.copy() if copy else array
 
 
 def _dtensor_linear(raw_linear, input_arg, weight_arg, bias_arg=None):

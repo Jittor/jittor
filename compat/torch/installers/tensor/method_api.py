@@ -4,6 +4,7 @@ from collections.abc import Sequence
 import warnings
 import contextlib
 import operator
+from jittor.ops.tensor_protocol import __contains__ as _native_contains
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from ...frontend import check_meta_binary_devices as _check_meta_binary_devices
 from ..._dispatch_mode import _active_threads
@@ -18,10 +19,12 @@ from ...types import _PYTHON_SCALAR_DTYPES, _make_cpu_resident, _make_cuda_resid
 from ....stub_policy import degraded as _degraded, unimplemented as _unimplemented
 from ..core import _has_wide_unsigned_operand, _promote_pair, _WIDE_UNSIGNED_DTYPES
 from . import interleaved_rope
+from .overlap import _assign_overlap_indices, _ordered_view_update
 from .arithmetic import _half_scalar_product, _scaled_add_operands
 
 _owner = import_module(__package__)
 _NativeVar = _owner.jt.Var
+_ASSIGNMENT_TYPES = (_NativeVar, int, float, complex)
 from jittor._runtime.graph_replay import (
     _capture_state as _GRAPH_REPLAY_STATE,
     capture_barrier_entry_id as _CAPTURE_BARRIER_ENTRY_ID,
@@ -432,11 +435,24 @@ def _overlapping_view(tensor):
     return _has_internal_overlap(tuple(tensor.shape), tensor.stride())
 
 
+def _maybe_overlapping_view(tensor):
+    """Avoid the layout walk for ordinary contiguous in-place destinations."""
+    if tensor.is_contiguous():
+        return False
+    return _overlapping_view(tensor)
+
+
 def _expanded_write_error():
     raise RuntimeError(
         "unsupported operation: more than one element of the written-to tensor "
         "refers to a single memory location. Please clone() the tensor before "
         "performing the operation.")
+
+
+def _overlap_span(self):
+    shape, strides = tuple(self.shape), self.stride()
+    span = 1 + sum((n - 1) * st for n, st in zip(shape, strides))
+    return self.as_strided((span,), (1,)), _strided_index(shape, strides, 0)
 
 
 def _write_overlapping_view(self, value, *, mask=None, fill=False, accumulate=False):
@@ -456,9 +472,7 @@ def _write_overlapping_view(self, value, *, mask=None, fill=False, accumulate=Fa
     with device_scope_like(self, prefer_reference=True):
         # Rebase to a non-overlapping span, keeping the version and autograd
         # edge to the original view. Offsets are relative to its first element.
-        span = 1 + sum((n - 1) * st for n, st in zip(shape, strides))
-        flat = self.as_strided((span,), (1,))
-        offsets = _strided_index(shape, strides, 0)
+        flat, offsets = _overlap_span(self)
         if mask is not None:
             offsets = offsets[mask.broadcast(shape).reshape(-1)]
         if accumulate:
@@ -480,7 +494,7 @@ def _write_overlapping_view(self, value, *, mask=None, fill=False, accumulate=Fa
 def _api_masked_fill(self, mask, value):
     from ..numerical.indexing import _masked_fill_value
     value = _masked_fill_value(self, mask, value)
-    if not _overlapping_view(self):
+    if not _maybe_overlapping_view(self):
         if isinstance(value, _NativeVar) and value.requires_grad and not _owner.jt.flags.no_grad:
             result = _owner.jt.masked_fill(_inplace_view_input(self), mask, value)
             return _ip(self, result, preserve_storage=True)
@@ -488,12 +502,63 @@ def _api_masked_fill(self, mask, value):
     return _write_overlapping_view(self, value, mask=mask, fill=True)
 
 
+def _torch_contains(self, key):
+    try:
+        return _native_contains(self, key)
+    except _owner.jt.JittorShapeError:
+        if not isinstance(key, _NativeVar):
+            raise
+        rank = max(key.ndim, self.ndim)
+        for i, (a, b) in enumerate(zip(reversed(key.shape), reversed(self.shape)), 1):
+            if a != b and a != 1 and b != 1:
+                raise RuntimeError(
+                    f"The size of tensor a ({a}) must match the size of tensor b ({b}) "
+                    f"at non-singleton dimension {rank - i}") from None
+        raise
+
+
+def _index_error(exc):
+    # Native USER_INDEX_CHECK appends the C++ source location.
+    return IndexError(str(exc).split(" (getitem_op.cc:", 1)[0].split(" (setitem_op.cc:", 1)[0])
+
+
+def _assignment_shape_error(self, slices, value):
+    # Recover the selected shape only on a failed native assignment.
+    shape = list(self[slices].shape)
+    value = _strip_assignment_leading_axes(value, len(shape))
+    src = list(value.shape)
+    if len(src) > len(shape):
+        return RuntimeError(
+            f"expand({_var_type(value)}{{{src}}}, size={shape}): the number of sizes provided "
+            f"({len(shape)}) must be greater or equal to the number of dimensions in the tensor ({len(src)})")
+    for i, (a, b) in enumerate(zip(reversed(shape), reversed(src)), 1):
+        if a != b and b != 1:
+            return RuntimeError(
+                f"The expanded size of the tensor ({a}) must match the existing size ({b}) at "
+                f"non-singleton dimension {len(shape) - i}.  Target sizes: {shape}.  Tensor sizes: {src}")
+    return RuntimeError(f"shape mismatch: value tensor of shape {src} cannot be broadcast "
+                        f"to indexing result of shape {shape}")
+
+
 def _torch_setitem(self, slices, value):
-    _torch_setitem_impl(self, slices, value)
-    return None
+    try:
+        _torch_setitem_impl(self, slices, value)
+    except _owner.jt.JittorIndexError as exc:
+        raise _index_error(exc) from None
+    except _owner.jt.JittorError as exc:
+        if isinstance(value, _NativeVar) and str(exc).startswith(
+                ("Data dimension not match", "cannot assign a value of shape")):
+            raise _assignment_shape_error(self, slices, value) from None
+        raise
 
 
 def _torch_setitem_impl(self, slices, value):
+    if not isinstance(value, _ASSIGNMENT_TYPES):
+        if isinstance(value, _owner.np.integer):
+            value = int(value)
+        else:
+            from ..core import _storage_argument_name
+            raise TypeError(f"can't assign a {_storage_argument_name(value)} to a {_var_type(self)}")
     if slices is False:
         return self
     if _try_captured_indexed_store(self, slices, value):
@@ -509,7 +574,7 @@ def _torch_setitem_impl(self, slices, value):
             and self.placement_backend >= 0
             and self.placement_backend == value.placement_backend
             and _basic_assignment_rank(slices, self.ndim) == value.ndim
-            and not _overlapping_view(self)):
+            and not _maybe_overlapping_view(self)):
         self._check_inplace_autograd()
         return _commit_grad_indexed_assignment(self, slices, value)
     slices = _normalize_index_sequence(slices)
@@ -581,7 +646,7 @@ def _torch_setitem_impl(self, slices, value):
                 return _ip(self, proxy, preserve_storage=True)
             self._copy_into(self)
             return self
-    overlap = _overlapping_view(self)
+    overlap = _maybe_overlapping_view(self)
     if overlap:
         parts = slices if isinstance(slices, tuple) else (slices,)
         if _basic_assignment_rank(parts, self.ndim) >= 0:
@@ -597,6 +662,8 @@ def _torch_setitem_impl(self, slices, value):
                     _expanded_write_error()
                 target.fill_(value)
             return self
+        if self.device.type == "cpu":
+            return _assign_overlap_indices(self, slices, value)
     # A scalar mask adds a selection axis even for a scalar destination.
     if (isinstance(slices, _NativeVar)
             and slices.ndim == 0
@@ -1930,7 +1997,7 @@ def _copy_(self, other, non_blocking=False):
                 for source, target in zip(reversed(src.shape), reversed(self.shape))):
             raise RuntimeError("copy_ source shape cannot broadcast to destination shape")
         src = src.broadcast(self.shape)
-    if _overlapping_view(self):
+    if _maybe_overlapping_view(self):
         if self is other:
             return self
         if isinstance(other, _NativeVar) and _tensors_share_storage(self, other):
@@ -2818,7 +2885,10 @@ def _torch_getitem(self, slices):
             return result
     fast_getitem = _owner.jt.core._fast_getitem
     if plain_select or not (type(slices) is tuple and _has_custom_index(slices)):
-        fast = fast_getitem(self, slices)
+        try:
+            fast = fast_getitem(self, slices)
+        except _owner.jt.JittorIndexError as exc:
+            raise _index_error(exc) from None
         if fast is not NotImplemented:
             return fast
     if plain_select:
@@ -2895,7 +2965,10 @@ def _torch_getitem(self, slices):
         return out
     # A legacy indexing sequence can normalize to a basic tuple.
     if slices is not original:
-        fast = fast_getitem(self, slices)
+        try:
+            fast = fast_getitem(self, slices)
+        except _owner.jt.JittorIndexError as exc:
+            raise _index_error(exc) from None
         if fast is not NotImplemented:
             return fast
     return _native_index_with_view(self, slices)
@@ -2905,7 +2978,10 @@ def _native_index_with_view(self, slices, basic=False):
     _context = get_install_context(_owner.jt)
     _native = _context.state["tensor_native_api"]
     _orig_getitem = _native['_orig_getitem']
-    out = _orig_getitem(self, slices)
+    try:
+        out = _orig_getitem(self, slices)
+    except _owner.jt.JittorIndexError as exc:
+        raise _index_error(exc) from None
     if isinstance(out, _NativeVar) and _owner._var_has_cpu_residency_hint(self):
         out = _owner._mark_cpu_like(out, self)
     # The core owns basic-index views and flattens them to their root.
@@ -3568,6 +3644,8 @@ def _var_numpy(self, *, force=False):
     np = _owner.np
     dt_name = _jittor_dtype_name(self.dtype)
     if getattr(self, "_is_meta", False):
+        if force:
+            raise NotImplementedError("Cannot copy out of meta tensor; no data!")
         raise TypeError(
             "can't convert meta device type tensor to numpy. Use Tensor.cpu() to copy the tensor to host memory first."
         )
@@ -4058,8 +4136,13 @@ def _set_(self, source=None, storage_offset=0, size=None, stride=None):
         source = source._untyped_storage
     base = getattr(source, "_var", source)
     if not isinstance(base, _NativeVar):
-        raise TypeError("Tensor.set_ expects a Tensor or a storage, got %s"
-                        % type(source).__name__)
+        name = _argument_type_name(source)
+        detail = f"      didn't match because some of the arguments have invalid types: (!{name}!)\n"
+        layout = "int storage_offset, tuple of ints size, tuple of ints stride = None"
+        raise TypeError(
+            f"set_() received an invalid combination of arguments - got ({name}), but expected one of:\n"
+            f" * ()\n{detail} * (torch.Storage source)\n{detail} * (torch.Storage source, {layout})\n"
+            f" * (Tensor source)\n{detail} * (Tensor source, {layout})\n")
     # A storage exposes `nbytes` as a method, a Tensor as a property: the
     # native VarHolder binds it with @pyjt(__get__nbytes). Calling it
     # unconditionally made `set_` raise "'int' object is not callable" for
@@ -4167,206 +4250,6 @@ def _dense_strides(size):
     return strides
 
 
-def _positive_divisors(n, lo=1, hi=None):
-    if hi is None or hi > n:
-        hi = n
-    if n <= 0 or lo > hi:
-        return []
-    factors = []
-    rem = int(n)
-    exp = 0
-    while (rem & 1) == 0:
-        rem >>= 1
-        exp += 1
-    if exp:
-        factors.append((2, exp))
-    f = 3
-    while f * f <= rem:
-        if rem % f == 0:
-            exp = 0
-            while rem % f == 0:
-                rem //= f
-                exp += 1
-            factors.append((f, exp))
-        f += 2
-    if rem > 1:
-        factors.append((rem, 1))
-    divs = [1]
-    for p, exp in factors:
-        cur = []
-        mul = 1
-        for _ in range(exp + 1):
-            for d in divs:
-                val = d * mul
-                if val <= hi:
-                    cur.append(val)
-            mul *= p
-        divs = cur
-    return sorted((d for d in divs if d >= lo), reverse=True)
-
-
-def _find_view_grid(permuted, p_strides, storage_offset, flat_len):
-    import math as _math
-    rank = len(permuted)
-    suffix_span = [0] * (rank + 1)
-    for k in range(rank - 1, -1, -1):
-        suffix_span[k] = suffix_span[k + 1] + (permuted[k] - 1) * p_strides[k]
-    suffix_gcd = [0] * (rank + 1)
-    suffix_gcd[rank - 1] = p_strides[rank - 1]
-    for k in range(rank - 2, -1, -1):
-        suffix_gcd[k] = _math.gcd(p_strides[k], suffix_gcd[k + 1])
-    span0_stride = (permuted[0] - 1) * p_strides[0]
-
-    def _build_result(g):
-        steps = [p_strides[k] // g[k] for k in range(rank)]
-        spans = [(permuted[k] - 1) * steps[k] + 1 for k in range(rank)]
-        grid_dims = [spans[0]] + [g[k - 1] // g[k] for k in range(1, rank)]
-        outer_step = g[-1]
-        base_offset = storage_offset
-        starts = [0] * rank
-        stop = base_offset + span0_stride + g[0] - outer_step + 1
-        if stop > flat_len:
-            for k in range(1, rank):
-                slack = grid_dims[k] - spans[k]
-                if slack <= 0:
-                    continue
-                pull = min(slack, base_offset // g[k])
-                if pull > 0:
-                    starts[k] = pull
-                    base_offset -= pull * g[k]
-            stop = base_offset + span0_stride + g[0] - outer_step + 1
-            if stop > flat_len:
-                return None
-        return base_offset, stop, outer_step, grid_dims, starts, steps
-
-    min_g0 = suffix_span[1] + 1
-    max_g0 = flat_len - span0_stride + p_strides[-1] - 1
-    for g0 in _positive_divisors(p_strides[0], lo=min_g0, hi=max_g0):
-        min_outer = max(1, span0_stride + g0 + 1 - flat_len)
-        if _math.gcd(g0, suffix_gcd[1]) < min_outer:
-            continue
-        failed = set()
-        chosen = [g0]
-
-        def _search(k, prev, rem_offset):
-            state = (k, prev, rem_offset)
-            if state in failed:
-                return None
-            d = _math.gcd(prev, p_strides[k])
-            min_gk = max(suffix_span[k + 1] + 1, min_outer)
-            max_gk = prev - (permuted[k] - 1) * p_strides[k]
-            cands = _positive_divisors(d, lo=min_gk, hi=max_gk)
-            if k == rank - 1:
-                if 1 in cands:
-                    cands.remove(1)
-                    cands.insert(0, 1)
-                for cand in cands:
-                    slack = (prev // cand) - ((permuted[k] - 1) * (p_strides[k] // cand) + 1)
-                    pull = min(slack, rem_offset // cand) if slack > 0 else 0
-                    final_base = rem_offset - pull * cand
-                    if final_base + span0_stride + g0 - cand + 1 <= flat_len:
-                        chosen.append(cand)
-                        res = _build_result(chosen)
-                        chosen.pop()
-                        if res is not None:
-                            return res
-                failed.add(state)
-                return None
-            common = _math.gcd(prev, suffix_gcd[k])
-            if common in cands:
-                cands.remove(common)
-                cands.insert(0, common)
-            for cand in cands:
-                if _math.gcd(cand, suffix_gcd[k + 1]) < min_outer:
-                    continue
-                slack = (prev // cand) - ((permuted[k] - 1) * (p_strides[k] // cand) + 1)
-                pull = min(slack, rem_offset // cand) if slack > 0 else 0
-                chosen.append(cand)
-                found = _search(k + 1, cand, rem_offset - pull * cand)
-                chosen.pop()
-                if found is not None:
-                    return found
-            failed.add(state)
-            return None
-
-        found = _search(1, g0, storage_offset)
-        if found is not None:
-            return found
-    return None
-
-
-def _as_strided_as_view(flat, size, stride, storage_offset):
-    """`as_strided` as a real view, or None when it cannot be expressed as one.
-
-    The gather below this returns the right *numbers* and a tensor that shares
-    nothing: writing to it does not reach the base, which is the half of
-    `as_strided` that torch callers rely on -- an optimizer updating a slice,
-    tied weights that are meant to be one buffer, a shard written in place.
-
-    Nothing new is needed to fix that. Slicing, reshaping and transposing
-    already produce views that write through (`VarHolder::attach_view`), so a
-    request that *is* one of those compositions is served by composing them:
-
-      * strides equal to the dense strides of `size` -- a contiguous window --
-        is a flat slice reshaped;
-      * strides that are a permutation of the dense strides of the permuted
-        shape is that window reshaped and permuted back.
-
-    Anything else (overlapping windows, zero or negative strides, a stride that
-    no permutation makes dense) falls back to the gather, which is honest about
-    being a copy rather than pretending to alias.
-    """
-    rank = len(size)
-    if rank == 0:
-        return flat[storage_offset : storage_offset + 1].reshape(())
-    if any(st < 0 for st in stride):
-        return None
-    zero_axes = [d for d in range(rank) if stride[d] == 0]
-    if zero_axes:
-        nz = [d for d in range(rank) if stride[d] > 0]
-        if not nz:
-            sub = flat[storage_offset : storage_offset + 1].reshape([1] * rank)
-        else:
-            sub = _as_strided_as_view(
-                flat, [size[d] for d in nz], [stride[d] for d in nz], storage_offset
-            )
-            if sub is None:
-                return None
-            for d in zero_axes:
-                sub = sub.unsqueeze(d)
-        return sub.expand(*size)
-    numel = 1
-    for s in size:
-        numel *= s
-    order = sorted(range(rank), key=lambda d: -stride[d])
-    permuted = [size[d] for d in order]
-    p_strides = [stride[d] for d in order]
-    if p_strides == _dense_strides(permuted):
-        window = flat[storage_offset:storage_offset + numel]
-        if int(window.shape[0]) != numel:
-            return None
-        view = window.reshape(permuted)
-    elif rank == 1:
-        stop = storage_offset + (permuted[0] - 1) * p_strides[0] + 1
-        return flat[storage_offset:stop:p_strides[0]]
-    else:
-        found = _find_view_grid(permuted, p_strides, storage_offset, int(flat.shape[0]))
-        if found is None:
-            return None
-        base_offset, stop, outer_step, grid_dims, starts, steps = found
-        window = flat[base_offset:stop:outer_step].reshape(grid_dims)
-        view = window[tuple(
-            slice(starts[k], starts[k] + (permuted[k] - 1) * steps[k] + 1, steps[k])
-            for k in range(rank)
-        )]
-    if order == list(range(rank)):
-        return view
-    inverse = [0] * rank
-    for position, axis in enumerate(order):
-        inverse[axis] = position
-    return view.permute(*inverse)
-
-
 def _as_strided_storage_base(tensor):
     cur = tensor
     seen = set()
@@ -4383,28 +4266,12 @@ def _as_strided_storage_base(tensor):
     return cur
 
 
-def _as_strided_from_flat(flat, size, stride, offset):
-    if len(size) == 0:
-        return flat[offset : offset + 1].reshape(())
-    view = _as_strided_as_view(flat, size, stride, offset)
-    if view is not None:
-        return view
-    g = get_install_context(_owner.jt).target_namespace
-    idx = None
-    for d in range(len(size)):
-        ar = g.arange(size[d], dtype=g.int64, device=flat.device) * stride[d]
-        shp = [1] * len(size)
-        shp[d] = size[d]
-        ar = ar.reshape(shp)
-        idx = ar if idx is None else idx + ar
-    if offset:
-        idx = idx + offset
-    return flat[idx.reshape(-1)].reshape(size)
-
-
 def _as_strided(self, size, stride, storage_offset=None):
     size = [int(s) for s in size]
     stride = [int(s) for s in stride]
+    if any(st < 0 for st in stride):
+        raise RuntimeError(
+            f"as_strided: Negative strides are not supported at the moment, got strides: {stride}")
     base = _as_strided_storage_base(self)
     phys_numel = int(self._physical_storage_numel())
     use_base = (
@@ -4419,16 +4286,9 @@ def _as_strided(self, size, stride, storage_offset=None):
     storage_offset = self_offset if storage_offset is None else int(storage_offset)
     n = int(base.numel()) if use_base else phys_numel
     empty = any(s == 0 for s in size)
-    lo = hi = storage_offset
-    for s, st in zip(size, stride):
-        if s <= 0:
-            continue
-        span = (s - 1) * st
-        if span >= 0:
-            hi += span
-        else:
-            lo += span
-    if storage_offset < 0 or (not empty and (lo < 0 or hi >= n)):
+    lo = storage_offset
+    hi = lo + sum((s - 1) * st for s, st in zip(size, stride) if s > 0)
+    if lo < 0 or (not empty and hi >= n):
         raise ValueError(
             "as_strided: sizes %s, strides %s, storage_offset %d are too large "
             "for the %d element(s) this tensor can address (the view would span "
@@ -4436,40 +4296,33 @@ def _as_strided(self, size, stride, storage_offset=None):
     # Native zero-copy strided storage view over the underlying physical
     # allocation for all non-negative strides (both empty and non-empty),
     # preserving caller grad history, shared version counters, and write-through.
-    if all(st >= 0 for st in stride):
-        if use_base:
-            view = base._strided_view_from(
-                self,
-                size,
-                stride,
-                storage_offset,
-                [int(st) for st in self.stride()],
-                self_offset,
-            )
-        elif (
-            int(self._storage_offset()) == 0
-            and self._storage_is_contiguous()
-            and int(self.numel()) == phys_numel
-        ):
-            view = self._strided_view(size, stride, storage_offset)
-        else:
-            view = self._strided_view_in_allocation(
-                size,
-                stride,
-                storage_offset,
-                [int(st) for st in self.stride()],
-                self_offset,
-                phys_numel,
-            )
-        if empty:
-            view._jittor_torch_meta_layout = (tuple(stride), int(storage_offset))
-        return view
+    if use_base:
+        view = base._strided_view_from(
+            self,
+            size,
+            stride,
+            storage_offset,
+            [int(st) for st in self.stride()],
+            self_offset,
+        )
+    elif (
+        int(self._storage_offset()) == 0
+        and self._storage_is_contiguous()
+        and int(self.numel()) == phys_numel
+    ):
+        view = self._strided_view(size, stride, storage_offset)
+    else:
+        view = self._strided_view_in_allocation(
+            size,
+            stride,
+            storage_offset,
+            [int(st) for st in self.stride()],
+            self_offset,
+            phys_numel,
+        )
     if empty:
-        view = self.reshape(-1)[:0].reshape(size)
         view._jittor_torch_meta_layout = (tuple(stride), int(storage_offset))
-        return view
-    flat = self.reshape(-1)
-    return _as_strided_from_flat(flat, size, stride, storage_offset - self_offset)
+    return view
 
 
 def _torch_where(self, *args):
@@ -4994,6 +4847,8 @@ def _shape_broadcasts_into(target_shape, other_shape):
 
 
 def _inplace_bitwise(self, other, op_name):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _inplace_bitwise, other, op_name)
     import numpy as _np
     from jittor._core.var import device_scope_like
     from ..core import _check_elementwise_overlap, _promote_pair, _can_cast_names
@@ -5243,6 +5098,8 @@ def _api_ne_(self, other):
 
 
 def _api_bitwise_not_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_bitwise_not_)
     dtype = _jittor_dtype_name(self.dtype)
     if dtype == "bool":
         return _api_logical_not_(self)
@@ -5251,9 +5108,32 @@ def _api_bitwise_not_(self):
     return _ip(self, _owner.jt.bitwise_not(self), preserve_storage=True)
 
 
+def _logical_ordered(current, other, op):
+    return op(current.cast("bool"), other.cast("bool")).cast(current.dtype)
+
+
+def _logical_not_ordered(current):
+    return _owner.jt.logical_not(current.cast("bool")).cast(current.dtype)
+
+
+def _lerp_ordered(current, end, weight):
+    from ..numerical.elementwise import lerp
+    return lerp(current, end, weight)
+
+
+def _addcmul_ordered(current, tensor1, tensor2, value):
+    return current + value * (tensor1 * tensor2)
+
+
+def _addcdiv_ordered(current, tensor1, tensor2, value):
+    return current + value * (tensor1 / tensor2)
+
+
 def _logical_inplace(self, other, op):
     if not isinstance(other, _NativeVar):
         raise TypeError(f"{op.__name__}_(): argument 'other' must be Tensor")
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _logical_ordered, other, op)
     result = op(self.cast("bool"), other.cast("bool"))
     if tuple(result.shape) != tuple(self.shape):
         raise RuntimeError(
@@ -5275,11 +5155,15 @@ def _api_logical_xor_(self, other):
 
 
 def _api_logical_not_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _logical_not_ordered)
     result = _owner.jt.logical_not(self.cast("bool"))
     return _ip(self, result.cast(self.dtype), preserve_storage=True)
 
 
 def _api_true_divide_(self, other):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_true_divide_, other)
     self_dt = _jittor_dtype_name(self.dtype)
     if self_dt not in ("float16", "bfloat16", "float32", "float64", "complex64", "complex128"):
         raise RuntimeError(
@@ -5295,6 +5179,8 @@ def _api_true_divide_(self, other):
 
 
 def _api_log1p_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_log1p_)
     self._check_inplace_autograd()
     return _ip(self, _owner.jt.log1p(_inplace_saved_input(self, self)).cast(self.dtype),
                preserve_storage=True)
@@ -6359,7 +6245,7 @@ def _api_fill(self, val):
     own_dtype = _jittor_dtype_name(self.dtype)
     if own_dtype == "bool":
         val = bool(val)
-    if _overlapping_view(self):
+    if _maybe_overlapping_view(self):
         return _write_overlapping_view(self, val, fill=True)
     can_direct_cuda = (
         getattr(self, "_torch_data_owner", None) is None
@@ -6414,7 +6300,7 @@ def _api_fill_diagonal(self, fill_value, wrap=False):
 def _api_zero(self):
     if _fill_captured_state(self, 0):
         return self
-    if _overlapping_view(self):
+    if _maybe_overlapping_view(self):
         return _write_overlapping_view(self, 0, fill=True)
     jt = _owner.jt
     if (getattr(self, "_torch_data_owner", None) is None
@@ -6474,7 +6360,7 @@ def _write_inplace_arithmetic_result(self, value, *, fresh_result=False, addend=
         if not namespace.can_cast(result_dtype, target_dtype):
             raise RuntimeError("result type can't be cast to the destination type")
         value = value.cast(_jittor_dtype_name(target_dtype))
-    if addend is not None and _overlapping_view(self):
+    if addend is not None and _maybe_overlapping_view(self):
         # CPU visits repeated destinations in order. CUDA updates aliases
         # from the same pre-write values.
         if not self.is_cuda and _jittor_dtype_name(self.dtype) != "bool":
@@ -6528,6 +6414,8 @@ def _api_add(self, o, alpha=1):
 
 
 def _api_sub(self, o, alpha=1):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_sub, o, alpha)
     return _inplace_add_sub(self, o, alpha, subtract=True)
 
 
@@ -6550,6 +6438,8 @@ def _api_mul(self, o):
             and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
             and _CUDA_FAST_INPLACE_MUL_SCALAR(self, o)):
         return self
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_mul, o)
     value = _inplace_saved_input(self, o) * o
     return _write_inplace_arithmetic_result(self, value, fresh_result=True)
 
@@ -6560,11 +6450,15 @@ def _api_div(self, o):
             and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
             and _CUDA_FAST_INPLACE_DIV_SCALAR(self, o)):
         return self
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_div, o)
     value = _inplace_saved_input(self, o) / o
     return _write_inplace_arithmetic_result(self, value, fresh_result=True)
 
 
 def _api_pow_(self, exponent):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_pow_, exponent)
     self._check_inplace_autograd()
     _check_int_negative_pow_scalar(self, exponent)
     src = _inplace_view_input(self)
@@ -6584,6 +6478,8 @@ def _api_lerp(self, end, weight):
 
 
 def _api_lerp_(self, end, weight):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _lerp_ordered, end, weight)
     from ..numerical.elementwise import lerp
     source = _inplace_saved_input(self, end)
     res = lerp(source, end, weight)
@@ -6615,6 +6511,8 @@ def _unpack_addc_args(op_name, args, value, kwargs):
 
 def _api_addcmul_(self, *args, value=1, **kwargs):
     tensor1, tensor2, value = _unpack_addc_args("addcmul_", args, value, kwargs)
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _addcmul_ordered, tensor1, tensor2, value)
     return _ip(
         self, _inplace_view_input(self) + value * (tensor1 * tensor2), preserve_storage=True
     )
@@ -6622,6 +6520,8 @@ def _api_addcmul_(self, *args, value=1, **kwargs):
 
 def _api_addcdiv_(self, *args, value=1, **kwargs):
     tensor1, tensor2, value = _unpack_addc_args("addcdiv_", args, value, kwargs)
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _addcdiv_ordered, tensor1, tensor2, value)
     return _ip(
         self, _inplace_view_input(self) + value * (tensor1 / tensor2), preserve_storage=True
     )
@@ -6654,10 +6554,14 @@ def _inplace_saved_cuda_self(self):
 
 
 def _api_clamp_min_(self, min):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_clamp_min_, min)
     return _ip(self, _clamp(_inplace_saved_cuda_self(self), min=min), preserve_storage=True)
 
 
 def _api_clamp_max_(self, max):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_clamp_max_, max)
     return _ip(self, _clamp(_inplace_saved_cuda_self(self), max=max), preserve_storage=True)
 
 
@@ -6666,6 +6570,8 @@ def _api_clamp(self, min=None, max=None, min_v=None, max_v=None):
 
 
 def _api_clamp_alias(self, min=None, max=None, min_v=None, max_v=None):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_clamp_alias, min, max, min_v, max_v)
     return _ip(self, _clamp(_inplace_saved_cuda_self(self), min, max, min_v, max_v),
                preserve_storage=True)
 
@@ -6840,6 +6746,8 @@ def _api_is_inference(self):
 def _api_array_wrap(self, array, context=None):
     target = get_install_context(_owner.jt).target_namespace
     arr = _owner.np.asarray(array)
+    if arr.dtype == _owner.np.bool_:
+        arr = arr.astype(_owner.np.uint8)
     return target.from_numpy(arr.copy() if not arr.flags["C_CONTIGUOUS"] else arr)
 
 
@@ -7000,7 +6908,7 @@ def _api_nelement(self):
     return int(self.numel())
 
 
-def _api_array(self, dtype=None, copy=None):
+def _api_array(self, dtype=None):
     # The NumPy protocol (``np.asarray(t)``, ``np.einsum`` on tensors) refuses
     # a tensor that requires grad, as torch does. Converting it silently
     # detached the value: callers that rely on the refusal to fall back from a
@@ -7011,7 +6919,10 @@ def _api_array(self, dtype=None, copy=None):
         raise RuntimeError(
             "Can't call numpy() on Tensor that requires grad. Use tensor.detach().numpy() instead.")
     _native_array = get_install_context(_owner.jt).state["tensor_native_api"]["_native_array"]
-    return _native_array(self, dtype, copy)
+    return _native_array(self, dtype)
+
+
+_api_array.__qualname__ = "Tensor.__array__"
 
 
 def _api_bool(self):
@@ -7390,6 +7301,8 @@ _CAST_APIS = {
 }
 
 def _api_neg_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_neg_)
     return _ip(self, -_inplace_view_input(self))
 
 
@@ -7418,6 +7331,8 @@ class _InplaceHardsigmoidMask(_owner.jt.Function):
 
 
 def _api_reciprocal_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_reciprocal_)
     from jittor._runtime.dispatch import backend_op
     self._check_inplace_autograd()
     src = _inplace_view_input(self)
@@ -7428,11 +7343,15 @@ def _api_reciprocal_(self):
 
 
 def _api_rsqrt_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_rsqrt_)
     self._check_inplace_autograd()
     return _ip(self, _owner.jt.rsqrt(_inplace_view_input(self)), preserve_storage=True)
 
 
 def _api_hardsigmoid_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_hardsigmoid_)
     if not _owner.jt.flags.no_grad and self.requires_grad:
         self._check_inplace_autograd()
         if self._view_base_is_trainable_leaf():
@@ -7444,12 +7363,16 @@ def _api_hardsigmoid_(self):
 
 
 def _api_hardswish_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_hardswish_)
     self._check_inplace_autograd()
     return _ip(self, _owner.jt.nn.hardswish(_inplace_saved_input(self, self)),
                preserve_storage=True)
 
 
 def _api_log2_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_log2_)
     self._check_inplace_autograd()
     return _ip(self, _owner.jt.log2(_inplace_saved_input(self, self)),
                preserve_storage=True)
@@ -7482,36 +7405,56 @@ from .autograd_api import (
 )
 
 def _api_log_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_log_)
     return _ip(self, _owner.jt.log(_inplace_saved_input(self, self)))
 
 def _api_exp_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_exp_)
     return _ip(self, _owner.jt.exp(_inplace_view_input(self)))
 
 def _api_sqrt_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_sqrt_)
     return _ip(self, _owner.jt.sqrt(_inplace_view_input(self)))
 
 def _api_erf_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_erf_)
     return _ip(self, _owner.jt.erf(_inplace_saved_input(self, self)))
 
 def _api_abs_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_abs_)
     return _ip(self, _owner.jt.abs(_inplace_saved_input(self, self)))
 
 def _api_round_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_round_)
     return _ip(self, _owner.jt.round(_inplace_view_input(self)))
 
 
 def _api_floor_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_floor_)
     return _ip(self, _owner.jt.floor(_inplace_view_input(self)))
 
 
 def _api_ceil_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_ceil_)
     return _ip(self, _owner.jt.ceil(_inplace_view_input(self)))
 
 
 def _api_sigmoid_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_sigmoid_)
     return _ip(self, _owner.jt.sigmoid(_inplace_view_input(self)))
 
 def _api_tanh_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_tanh_)
     return _ip(self, _owner.jt.tanh(_inplace_view_input(self)))
 
 _UNARY_INPLACE_APIS.update({

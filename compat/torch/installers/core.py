@@ -438,6 +438,18 @@ def _storage_flat_var(v):
     return cur
 
 
+def _storage_argument_name(value):
+    if isinstance(value, (TypedStorage, UntypedStorage)):
+        return "torch.storage." + type(value).__name__
+    return _argument_type_name(value)
+
+
+def _check_storage_source(source):
+    if not isinstance(source, (TypedStorage, UntypedStorage)):
+        raise TypeError("copy_(): argument 'src' (position 1) must be torch.Storage, "
+                        f"not {_argument_type_name(source)}")
+
+
 class UntypedStorage:
     def __init__(self, *args, _var=None, device=None, **kwargs):
         self.args = args
@@ -522,8 +534,10 @@ class UntypedStorage:
         return UntypedStorage(_var=res.clone())
 
     def __setitem__(self, idx, value):
-        bv = self._byte_view()
-        bv[idx] = value
+        if not isinstance(value, int):
+            raise RuntimeError("can only set storage content with a int types, "
+                               f"but got {_storage_argument_name(value)} instead")
+        self._byte_view()[idx] = value
 
     def fill_(self, value):
         bv = self._byte_view()
@@ -533,6 +547,7 @@ class UntypedStorage:
 
     def copy_(self, source, non_blocking=False):
         del non_blocking
+        _check_storage_source(source)
         src_bv = source._byte_view() if isinstance(source, UntypedStorage) else source.untyped()._byte_view()
         self._byte_view().copy_(src_bv)
         return self
@@ -545,7 +560,9 @@ class UntypedStorage:
         target = ctx.target_namespace
         new_n = int(size)
         if new_n < 0:
-            raise RuntimeError(f"Trying to create tensor with negative dimension {new_n}")
+            raise RuntimeError("[enforce fail at alloc_cpu.cpp:98] ((ptrdiff_t)nbytes) >= 0. "
+                               "alloc_cpu() seems to have been called with negative number: "
+                               f"{new_n % (1 << 64)}")
         old_bv = self._byte_view()
         new_bv = target.zeros((new_n,), dtype=target.uint8, device=self.device)
         keep = min(int(old_bv.numel()), new_n)
@@ -696,8 +713,9 @@ class TypedStorage:
         return TypedStorage(_var=res.clone(), dtype=self.dtype)
 
     def __setitem__(self, idx, value):
-        tv = self._typed_view()
-        tv[idx] = value
+        if isinstance(value, (TypedStorage, UntypedStorage)):
+            raise RuntimeError(f"cannot set item with value type <class '{_storage_argument_name(value)}'>")
+        self._typed_view()[idx] = value
 
     def fill_(self, value):
         tv = self._typed_view()
@@ -707,6 +725,7 @@ class TypedStorage:
 
     def copy_(self, source, non_blocking=False):
         del non_blocking
+        _check_storage_source(source)
         src_tv = source._typed_view() if isinstance(source, TypedStorage) else TypedStorage(wrap_storage=source, dtype=self.dtype)._typed_view()
         self._typed_view().copy_(src_tv)
         return self
@@ -2701,20 +2720,7 @@ def get_device_module(device=None):
 
 
 def as_strided(input, size, stride, storage_offset=None):
-    """torch.as_strided -- a tensor with the requested size and strides.
-
-    vLLM-Omni's CPU offload rebuilds a possibly strided parameter from its
-    packed host buffer through this entry point. ``Tensor.as_strided``
-    materializes the window with a gather, so reads are exact; the result does
-    not alias ``input`` the way a real strided view does.
-
-    The default offset is 0, not ``input.storage_offset()`` as in torch: jittor
-    materializes slices, so ``input``'s own data already starts at its first
-    element. Torch's default would apply the parent-relative storage offset a
-    second time -- the offload passes ``gpu_weight[offset:offset+numel]`` and
-    then indexed past the end of it ("index 10751 is out of bounds for
-    dimension 0 with size 5376").
-    """
+    """Return a shared storage view, defaulting to the input storage offset."""
     return input.as_strided(size, stride, storage_offset)
 
 

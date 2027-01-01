@@ -3283,6 +3283,15 @@ PyObject* eager_getitem_call(PyObject* self, PyObject* index) {
             PyObject* fast = fast_getitem(self, index);
             if (fast != Py_NotImplemented) return fast;
             Py_DECREF(fast);
+        } catch (const UserIndexError& error) {
+            // This Torch-only slot bypasses the Python indexing adapter.
+            if (!PyErr_Occurred()) {
+                string message = error.what();
+                auto location = message.rfind(" (getitem_op.cc:");
+                if (location != string::npos) message.resize(location);
+                PyErr_SetString(PyExc_IndexError, message.c_str());
+            }
+            return nullptr;
         } catch (const std::exception& error) {
             if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
             return nullptr;

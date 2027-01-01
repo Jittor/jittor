@@ -178,6 +178,7 @@ from .method_api import (
     _tile,
     _to,
     _type_as,
+    _torch_contains,
     _torch_getitem,
     _torch_ne,
     _torch_setitem,
@@ -833,6 +834,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     # torch's Tensor.get_device(): the device index, -1 for a CPU tensor.
     Var.get_device = _var_get_device
 
+    Var.__contains__ = _torch_contains
     _orig_getitem = getattr(Var, "__getitem__", None)
     if _orig_getitem is not None and not getattr(_orig_getitem, "_torch_cpu_residency", False):
 
