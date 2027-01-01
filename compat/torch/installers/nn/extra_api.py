@@ -2166,7 +2166,8 @@ class CosineSimilarity(nn.Module):
         self.eps = float(eps)
 
     def execute(self, x1, x2):
-        return jt.nn.cosine_similarity(x1, x2, dim=self.dim, eps=self.eps)
+        from ..numerical.linalg import cosine_similarity
+        return cosine_similarity(x1, x2, dim=self.dim, eps=self.eps)
 
 
 class Unflatten(nn.Module):

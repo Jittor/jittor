@@ -18,12 +18,12 @@ def _get_cuda_eager_bool_reduce():
     return _CUDA_EAGER_BOOL_REDUCE
 
 
-def _reduction_dims(ndim, d):
+def _reduction_dims(ndim, d, *, allow_trailing_bool=False):
     requested = d if isinstance(d, (tuple, list)) else (d,)
     rank = max(ndim, 1)
     dims = []
     for value in requested:
-        if isinstance(value, bool):
+        if isinstance(value, bool) and not (allow_trailing_bool and dims):
             raise TypeError("expected an integer dimension, got bool")
         value = operator.index(value)
         if not -rank <= value < rank:

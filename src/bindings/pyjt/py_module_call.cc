@@ -348,6 +348,7 @@ PyObject* depthwise_kwargs = nullptr;
 // inference scale and shift under. See `batch_norm_eval_channels_last`.
 PyObject* batch_norm_execute = nullptr;
 PyObject* bn_coefficients_key = nullptr;
+PyObject* expected_input_ranks_key = nullptr;
 // `jittor.nn.Dropout.execute`, which hands its input back when it is not
 // training (or p is 0): see `dropout_passthrough`.
 PyObject* dropout_execute = nullptr;
@@ -457,6 +458,7 @@ struct TypeInfo {
     // Cached class-level dispatch targets, valid while tp_version_tag == dispatch_version.
     FastExecuteKind fast_execute = FastExecuteKind::None;
     FastActKind fast_act = FastActKind::None;
+    uint8_t bn_rank_mask = 0;  // zero for the rank-independent native module
     PyObject* cached_forward = nullptr;  // borrowed from type dict while dispatch_version holds
     PyObject* act_name = nullptr;        // borrowed from type dict while dispatch_version holds
     // Cached RMSNorm attribute-lookup state, invalidated on tp_version_tag change.
@@ -504,6 +506,31 @@ PyObject* execute_key = nullptr;
 PyObject* name_forward() { return interned(forward_key, "forward"); }
 PyObject* name_execute() { return interned(execute_key, "execute"); }
 
+// Cache only immutable, representable ranks. Leave malformed subclass
+// declarations to Python instead of using a partially parsed mask.
+bool batch_norm_ranks(PyTypeObject* type, uint8_t& mask) {
+    PyObject* key = interned(expected_input_ranks_key, "_expected_input_ranks");
+    if (!key) {
+        // Skip classification on allocation failure and let Python dispatch.
+        PyErr_Clear();
+        return false;
+    }
+    PyObject* ranks = _PyType_Lookup(type, key);
+    if (!ranks || ranks == Py_None) return true;
+    if (!PyTuple_CheckExact(ranks) || !PyTuple_GET_SIZE(ranks)) return false;
+    uint8_t bits = 0;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(ranks); ++i) {
+        PyObject* value = PyTuple_GET_ITEM(ranks, i);
+        if (!PyLong_CheckExact(value)) return false;
+        int overflow = 0;
+        long rank = PyLong_AsLongAndOverflow(value, &overflow);
+        if (overflow || rank < 0 || rank >= 8) return false;
+        bits |= 1u << rank;
+    }
+    mask = bits;
+    return true;
+}
+
 void refresh_frontend_dispatch(PyTypeObject* type, TypeInfo& info) {
     if (info.dispatch_version && PyType_HasFeature(type, Py_TPFLAGS_VALID_VERSION_TAG)
             && info.dispatch_version == type->tp_version_tag) return;
@@ -517,6 +544,7 @@ void refresh_frontend_dispatch(PyTypeObject* type, TypeInfo& info) {
     info.cached_forward = info.prefer_forward ? _PyType_Lookup(type, name_forward()) : nullptr;
     PyObject* execute = _PyType_Lookup(type, name_execute());
     info.fast_execute = FastExecuteKind::None;
+    info.bn_rank_mask = 0;
     info.fast_act = FastActKind::None;
     info.act_name = nullptr;
     info.gated_mlp_kind = 0;
@@ -527,7 +555,10 @@ void refresh_frontend_dispatch(PyTypeObject* type, TypeInfo& info) {
         else if (execute == conv_execute) info.fast_execute = FastExecuteKind::Conv;
         else if (conv1d_execute && execute == conv1d_execute) info.fast_execute = FastExecuteKind::Conv1d;
         else if (ct2d_forward_fn && execute == ct2d_forward_fn) info.fast_execute = FastExecuteKind::ConvTranspose2d;
-        else if (execute == batch_norm_execute) info.fast_execute = FastExecuteKind::BatchNorm;
+        else if (execute == batch_norm_execute) {
+            if (batch_norm_ranks(type, info.bn_rank_mask))
+                info.fast_execute = FastExecuteKind::BatchNorm;
+        }
         else if (execute == layer_norm_execute) info.fast_execute = FastExecuteKind::LayerNorm;
         else if (execute == dropout_execute) info.fast_execute = FastExecuteKind::Dropout;
         else if (execute == function_module_execute) {
@@ -1476,16 +1507,29 @@ PyObject* conv1d_dispatch(PyObject* module, PyObject* dict, PyObject* x) {
     return wrap_like_input(x, move(y3));
 }
 
-PyObject* batch_norm_eval_channels_last(PyObject* dict, PyObject* x) {
+PyObject* batch_norm_eval_channels_last(PyObject* dict, PyObject* x, uint8_t rank_mask) {
     if (!bn_coefficients_key || !dict || !is_var(x) || acl_possible) return nullptr;
-    PyObject* train = PyDict_GetItemString(dict, "is_train");
-    if (!train || PyObject_IsTrue(train) != 0) { PyErr_Clear(); return nullptr; }
+    // Training needs Python counter updates. In eval, the buffers checked
+    // below determine whether cached coefficients are usable, even when
+    // track_running_stats was toggled after construction.
+    static PyObject* train_key = nullptr;
+    PyObject* key_train = interned(train_key, "is_train");
+    if (!key_train) return nullptr;  // Dispatch propagates the allocation error.
+    if (PyDict_GetItem(dict, key_train) != Py_False) return nullptr;
     Var* a = GET_RAW_PTR(VarHolder, x)->var;
-    if (a->shape.size() != 4 || a->is_contiguous()) return nullptr;
-    static PyObject* conv_affine_key = PyUnicode_InternFromString("_jt_conv_affine");
+    const auto ndim = a->shape.size();
+    if (rank_mask && (ndim >= 8 || !(rank_mask & (1u << ndim)))) return nullptr;
+    if (ndim != 4 || a->is_contiguous()) return nullptr;
+    static PyObject* conv_affine_key = nullptr;
+    PyObject* affine = interned(conv_affine_key, "_jt_conv_affine");
+    if (!affine) return nullptr;
     PyObject** xdict = _PyObject_GetDictPtr(x);
-    if (xdict && *xdict && PyDict_GetItem(*xdict, conv_affine_key)) return nullptr;
-    PyObject* names[4] = {PyDict_GetItem(dict, name_weight()), PyDict_GetItem(dict, name_bias()),
+    if (xdict && *xdict && PyDict_GetItem(*xdict, affine)) return nullptr;
+    PyObject* weight = name_weight();
+    if (!weight) return nullptr;
+    PyObject* bias = name_bias();
+    if (!bias) return nullptr;
+    PyObject* names[4] = {PyDict_GetItem(dict, weight), PyDict_GetItem(dict, bias),
                           PyDict_GetItemString(dict, "running_mean"),
                           PyDict_GetItemString(dict, "running_var")};
     for (auto* v : names) if (!v || !is_var(v)) return nullptr;
@@ -3693,7 +3737,7 @@ PyObject* dispatch_native(PyObject* module, TypeInfo& info, PyObject* args, PyOb
                 fast = conv1d_dispatch(module, dict, x);
                 break;
             case FastExecuteKind::BatchNorm:
-                fast = batch_norm_eval_channels_last(dict, x);
+                fast = batch_norm_eval_channels_last(dict, x, info.bn_rank_mask);
                 break;
             case FastExecuteKind::LayerNorm:
                 fast = acl_layer_norm_module_fast(dict, x);
@@ -4434,7 +4478,7 @@ PyObject* dispatch_native_vec(PyObject* module, TypeInfo& info,
                 fast = conv1d_dispatch(module, dict, x);
                 break;
             case FastExecuteKind::BatchNorm:
-                fast = batch_norm_eval_channels_last(dict, x);
+                fast = batch_norm_eval_channels_last(dict, x, info.bn_rank_mask);
                 break;
             case FastExecuteKind::LayerNorm:
                 fast = acl_layer_norm_module_fast(dict, x);

@@ -1,8 +1,14 @@
 """Torch numerical indexing operations."""
 
+import math
 from operator import index as _index_dim
+
+import numpy as np
 import jittor as jt
-from jittor._core.dtypes import dtype_name
+from jittor._core.dtypes import dtype_name, var_dtype_name
+from ...dtype_metadata import _torch_cpp_type_name
+from ..factories import (_FLOAT_FILL_MAX, _SINT_FILL_BOUNDS, _UINT_FILL_BITS,
+                         _check_scalar_int64_or_uint64_range)
 
 # Capture the native entry points at install time. A dispatch override can
 # already be active on the first call, including during backend simulation.
@@ -87,6 +93,88 @@ def _broadcast_pair_shape(shape_a, shape_b):
                 f"The size of tensor a ({da}) must match the size of tensor b ({db}) at non-singleton dimension {k}"
             )
     return tuple(out)
+
+
+_COMPLEX_COMPONENT = {"complex64": "float32", "complex128": "float64"}
+_FILL_BOUNDS = {
+    "bool": (0, 1),
+    **_SINT_FILL_BOUNDS,
+    **{name: (0, (1 << bits) - 1) for name, bits in _UINT_FILL_BITS.items()},
+    **{name: (-limit, limit) for name, limit in _FLOAT_FILL_MAX.items()},
+}
+
+
+def _masked_fill_value(input, mask, value):
+    if not isinstance(mask, jt.Var):
+        raise TypeError(f"masked_fill(): argument 'mask' must be Tensor, not {type(mask).__name__}")
+    mask_dtype = var_dtype_name(mask)
+    if mask_dtype != "bool":
+        raise RuntimeError(
+            "masked_fill_ only supports boolean masks, but got mask with dtype "
+            + _torch_cpp_type_name(mask_dtype)
+        )
+    tensor = isinstance(value, jt.Var)
+    if tensor and value.ndim:
+        raise RuntimeError(
+            "masked_fill_ only supports a 0-dimensional value tensor, "
+            f"but got tensor with {value.ndim} dimension(s)."
+        )
+    dtype = var_dtype_name(input)
+    if not tensor:
+        if not isinstance(value, (bool, int, float, complex, np.bool_, np.number)):
+            raise TypeError(
+                f"masked_fill(): argument 'value' must be Number or Tensor, not {type(value).__name__}"
+            )
+        if isinstance(value, np.generic):
+            value = value.item()
+        if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
+            value = int(value)
+            _check_scalar_int64_or_uint64_range(value)
+        elif isinstance(value, np.complexfloating):
+            value = complex(value)
+        elif isinstance(value, np.floating):
+            value = float(value)
+    if dtype == "bool":
+        return value.cast(dtype) if tensor else bool(value)
+    if tensor:
+        source = var_dtype_name(value)
+        if source == dtype:
+            return value
+        if value._is_meta or input._is_meta:
+            return value.cast(dtype)
+        target = _COMPLEX_COMPONENT.get(dtype, dtype)
+        source_for_bounds = _COMPLEX_COMPONENT.get(source, source) if dtype in _COMPLEX_COMPONENT else source
+        if source_for_bounds in _FILL_BOUNDS and target in _FILL_BOUNDS:
+            low, high = _FILL_BOUNDS[target]
+            src_low, src_high = _FILL_BOUNDS[source_for_bounds]
+            if low <= src_low and src_high <= high:
+                return value.cast(dtype)
+        scalar = value.item()
+    else:
+        scalar = value
+    if dtype in _COMPLEX_COMPONENT:
+        limit = _FLOAT_FILL_MAX[_COMPLEX_COMPONENT[dtype]]
+        parts = (scalar.real, scalar.imag) if isinstance(scalar, complex) else (scalar, 0)
+        overflow = any(abs(part) > limit and math.isfinite(part) for part in parts)
+    else:
+        imaginary = isinstance(scalar, complex) and scalar.imag != 0
+        if isinstance(scalar, complex):
+            scalar = scalar.real
+        if dtype in _FLOAT_FILL_MAX:
+            overflow = imaginary or (abs(scalar) > _FLOAT_FILL_MAX[dtype] and math.isfinite(scalar))
+        else:
+            low, high = _FILL_BOUNDS[dtype]
+            if low == 0 and isinstance(scalar, int):
+                low = -high
+            overflow = imaginary or not low <= scalar <= high
+    if overflow:
+        label = f"{dtype}_t" if "int" in dtype and dtype != "int32" else _torch_cpp_type_name(dtype)
+        raise RuntimeError(f"value cannot be converted to type {label} without overflow")
+    return value.cast(dtype) if tensor else scalar
+
+
+def masked_fill(input, mask, value):
+    return jt.masked_fill(input, mask, _masked_fill_value(input, mask, value))
 
 
 def _masked_select_impl(input, mask, out=None):

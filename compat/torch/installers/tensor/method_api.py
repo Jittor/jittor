@@ -478,10 +478,13 @@ def _write_overlapping_view(self, value, *, mask=None, fill=False, accumulate=Fa
 
 
 def _api_masked_fill(self, mask, value):
+    from ..numerical.indexing import _masked_fill_value
+    value = _masked_fill_value(self, mask, value)
     if not _overlapping_view(self):
+        if isinstance(value, _NativeVar) and value.requires_grad and not _owner.jt.flags.no_grad:
+            result = _owner.jt.masked_fill(_inplace_view_input(self), mask, value)
+            return _ip(self, result, preserve_storage=True)
         return _NativeVar.masked_fill_(self, mask, value)
-    if _jittor_dtype_name(mask.dtype) != "bool":
-        raise RuntimeError("masked_fill_ only supports boolean masks")
     return _write_overlapping_view(self, value, mask=mask, fill=True)
 
 

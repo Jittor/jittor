@@ -101,23 +101,68 @@ class BatchNorm(Module):
             # channel count only in its parameters or running statistics.
             reference = self.weight if self.weight is not None else self.running_mean
             channels = reference.shape[0] if reference is not None else None
-        _check_batch_norm_input(x, channels, type(self).__name__)
+        torch_bn = getattr(type(self), "_torch_batch_norm", False)
+        if torch_bn:
+            ranks = getattr(type(self), "_expected_input_ranks", None)
+            if ranks is not None and x.ndim not in ranks:
+                expected = " or ".join(f"{rank}D" for rank in ranks)
+                raise ValueError(f"expected {expected} input (got {x.ndim}D input)")
+            instance_sync = vars(self).get("sync", self._sync)
+            sync = False
+            if self._sync:
+                if x.ndim < 2:
+                    raise ValueError(f"expected at least 2D input (got {x.ndim}D input)")
+                if x.shape[1] == 0:
+                    raise ValueError("SyncBatchNorm number of input channels should be non-zero")
+                if self.is_train:
+                    from jittor import distributed as dist
+                    sync = instance_sync and dist.is_initialized() and dist.get_world_size(
+                        getattr(self, "process_group", None)) > 1
+            elif instance_sync and self.is_train:
+                from jittor import distributed as dist
+                sync = dist.is_initialized() and dist.get_world_size(
+                    getattr(self, "process_group", None)) > 1
+            # Torch counts the batch before functional validation, even on error.
+            if self.is_train and self.track_running_stats and self.num_batches_tracked is not None:
+                self.num_batches_tracked.update(self.num_batches_tracked + 1)
+            batch_stats = self.is_train or (self.running_mean is None and self.running_var is None)
+            if not batch_stats:
+                if self.running_mean is None:
+                    raise RuntimeError("running_mean must be defined in evaluation mode")
+                if self.running_var is None:
+                    raise RuntimeError("running_var must be defined in evaluation mode")
+            # Synchronized statistics cover all ranks, so a local singleton is valid.
+            shape = x.shape
+            if batch_stats and not sync and shape[0] == 1 and all(size == 1 for size in shape[2:]):
+                raise ValueError(
+                    "Expected more than 1 value per channel when training, "
+                    f"got input size torch.Size({list(shape)})"
+                )
+            if x.numel() == 0:
+                empty = None
+                for parameter in (self.weight, self.bias):
+                    if parameter is not None:
+                        term = parameter.sum() * 0
+                        empty = term if empty is None else empty + term
+                return x.clone() if empty is None else x + empty.cast(x.dtype)
+            if channels is not None and shape[1] != channels:
+                for name in ("running_mean", "running_var", "weight", "bias"):
+                    if getattr(self, name) is not None:
+                        raise RuntimeError(f"{name} should contain {shape[1]} elements not {channels}")
+        else:
+            _check_batch_norm_input(x, channels, type(self).__name__)
+            batch_stats = (self.is_train or not self.track_running_stats
+                           or self.running_mean is None or self.running_var is None)
         dims = [0] + list(range(2, x.ndim))
-        if (
-            not self.is_train
-            and self.track_running_stats
-            and self.running_mean is not None
-            and self.running_var is not None
-        ):
+        if not batch_stats:
             return _batch_norm_eval(
                 x, dims, self.running_mean, self.running_var, self.weight, self.bias, self.eps
             )
-        from jittor import distributed as dist
-
+        if not torch_bn:
+            from jittor import distributed as dist
+            sync = vars(self).get("sync", self._sync) and dist.is_initialized()
         weight = self.weight if self.weight is not None else 1.0
         bias = self.bias if self.bias is not None else 0.0
-        sync = vars(self).get("sync", self._sync) and dist.is_initialized()
-        process_group = getattr(self, "process_group", None)
         total_count = None
         if sync:
             from ..functional.normalization import (
@@ -127,7 +172,7 @@ class BatchNorm(Module):
             )
             x_stats = x.float32() if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16") else x
             xmean, xvar, total_count = _batch_statistics_with_count(
-                x_stats, dims, True, process_group=process_group
+                x_stats, dims, True, process_group=getattr(self, "process_group", None)
             )
             xhat = _bn_normalize(x_stats, xmean, xvar, dims, self.eps)
             norm_x = _cast_half_output(_affine(xhat, weight, bias, x.shape[1], x.ndim), x)
@@ -136,7 +181,7 @@ class BatchNorm(Module):
                 x, dims, weight, bias, self.eps, sync=False
             )
         if self.is_train and self.track_running_stats:
-            if self.num_batches_tracked is not None:
+            if not torch_bn and self.num_batches_tracked is not None:
                 self.num_batches_tracked.update(self.num_batches_tracked + 1)
             if self.momentum is None:
                 exp_avg_factor = (

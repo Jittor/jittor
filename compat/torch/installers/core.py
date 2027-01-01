@@ -2493,7 +2493,7 @@ def _strided_spans_proven_disjoint_exact(d_base, d_shape, d_strides, d_elem,
     return True
 
 
-def _check_elementwise_overlap(dst, src, op_name):
+def _check_elementwise_overlap(dst, src, op_name, *, dense_only=False):
     """Reject internal destination overlap and partial input/output overlap."""
     ctx = _misc_context()
     jt = ctx.native_backend
@@ -2512,7 +2512,8 @@ def _check_elementwise_overlap(dst, src, op_name):
     if dst_strides is not None and len(dst_strides) == len(dst_shape):
         if _has_internal_overlap(dst_shape, dst_strides):
             raise RuntimeError(
-                f"{op_name}(): unsupported operation: more than one element of the "
+                (f"{op_name}(): " if op_name else "")
+                + "unsupported operation: more than one element of the "
                 "written-to tensor refers to a single memory location. "
                 "Please clone() the tensor before performing the operation."
             )
@@ -2533,6 +2534,13 @@ def _check_elementwise_overlap(dst, src, op_name):
     if (dst_strides is None or src_strides is None
             or len(dst_strides) != len(dst_shape) or len(src_strides) != len(src_shape)):
         return
+    if dense_only:
+        # TensorIterator treats partial overlap as unknown for non-dense
+        # views. The internal destination overlap check still applies.
+        from .factories import _is_non_overlapping_and_dense
+        if not (_is_non_overlapping_and_dense(dst_shape, dst_strides)
+                and _is_non_overlapping_and_dense(src_shape, src_strides)):
+            return
     dst_elem = int(dst.element_size())
     src_elem = int(src.element_size())
     dst_root = _storage_root_tensor(dst)
@@ -2575,13 +2583,14 @@ def _check_elementwise_overlap(dst, src, op_name):
         )
         if not exact_alias:
             raise RuntimeError(
-                f"{op_name}(): unsupported operation: some elements of the input tensor "
+                (f"{op_name}(): " if op_name else "")
+                + "unsupported operation: some elements of the input tensor "
                 "and the written-to tensor refer to a single memory location. "
                 "Please clone() the tensor before performing the operation."
             )
 
 
-def _write_tensor_out(out, result, op_name, inputs=(), *, exact_dtype=False):
+def _write_tensor_out(out, result, op_name, inputs=(), *, exact_dtype=False, check_dense_overlap=False):
     """Validate and write a tensor result into an ``out=`` buffer with Torch rules."""
     ctx = _misc_context()
     jt = ctx.native_backend
@@ -2594,6 +2603,9 @@ def _write_tensor_out(out, result, op_name, inputs=(), *, exact_dtype=False):
             f"{op_name}(): functions with out=... arguments don't support "
             "automatic differentiation, but one of the arguments requires grad."
         )
+    if check_dense_overlap:
+        for src in inputs:
+            _check_elementwise_overlap(out, src, None, dense_only=True)
     check_inplace = getattr(out, "_check_inplace_autograd", None)
     if callable(check_inplace):
         check_inplace()
