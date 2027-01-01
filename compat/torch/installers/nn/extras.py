@@ -107,7 +107,7 @@ def _ddp_world_size():
 
 from . import extra_api as _extra_api
 from .lazy import (
-    LazyModuleMixin, UninitializedBuffer, UninitializedTensorMixin, is_lazy,
+    LazyModuleMixin, UninitializedTensorMixin, is_lazy, make_uninitialized_buffer,
     make_lazy_linear, make_non_dynamically_quantizable_linear,
     make_uninitialized_parameter,
 )
@@ -136,7 +136,6 @@ from .extra_api import (
     _grads_of,
     _l2_normalize,
     _layer_norm_reset_parameters,
-    _lazy_batch_norm_init,
     _linear,
     _linear_reset_parameters,
     _parameters_are_sharded,
@@ -287,6 +286,9 @@ def _install_nn_extras(nn, registry=None):
     if getattr(UninitializedParameter, "cls_to_become", None) is not nn.Parameter:
         UninitializedParameter = make_uninitialized_parameter(_torch_target)
     nn.UninitializedParameter = UninitializedParameter
+    UninitializedBuffer = getattr(nn, "UninitializedBuffer", None)
+    if getattr(UninitializedBuffer, "cls_to_become", None) is not _torch_target.Tensor:
+        UninitializedBuffer = make_uninitialized_buffer(_torch_target)
     nn.UninitializedBuffer = UninitializedBuffer
     if param_mod is not None:
         for _name, _value in (("_ParameterMeta", _ParameterMeta),
@@ -308,14 +310,8 @@ def _install_nn_extras(nn, registry=None):
                   _list_with_default=_list_with_default,
                   consume_prefix_in_state_dict_if_present=(
                       _consume_prefix_in_state_dict_if_present))
-    _mk_nn_submod(_modules, modules_pkg, "batchnorm",
-                  _NormBase=getattr(nn, "BatchNorm", None),
-                  _BatchNorm=getattr(nn, "BatchNorm", None),
-                  BatchNorm=getattr(nn, "BatchNorm", None),
-                  BatchNorm1d=getattr(nn, "BatchNorm1d", getattr(nn, "BatchNorm", None)),
-                  BatchNorm2d=getattr(nn, "BatchNorm2d", getattr(nn, "BatchNorm", None)),
-                  BatchNorm3d=getattr(nn, "BatchNorm3d", getattr(nn, "BatchNorm", None)),
-                  SyncBatchNorm=getattr(nn, "SyncBatchNorm", getattr(nn, "BatchNorm", None)))
+    from .batchnorm import install_batch_norm
+    install_batch_norm(_torch_target, _mk_nn_submod(_modules, modules_pkg, "batchnorm"))
     _mk_nn_submod(_modules, modules_pkg, "lazy", LazyModuleMixin=LazyModuleMixin)
     if not hasattr(nn, "AlphaDropout"):
         nn.AlphaDropout = _adapt_extra(_extra_api.AlphaDropout, active_registry)
@@ -768,30 +764,6 @@ def _install_nn_extras(nn, registry=None):
     if not hasattr(nn, "Transformer"):
         Transformer = _adapt_extra(_extra_api.Transformer, active_registry)
         nn.Transformer = Transformer
-
-    # ---- nn.SyncBatchNorm (single-device: behaves exactly like BatchNorm) ----
-    # mmdetection's rtmdet calls `torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)`;
-    # with no real process group there is nothing to synchronise, so the convert
-    # entry returns the model unchanged (BN already pools over the whole batch here).
-    if not hasattr(nn, "SyncBatchNorm"):
-        SyncBatchNorm = _adapt_extra(_extra_api.SyncBatchNorm, active_registry)
-        nn.SyncBatchNorm = SyncBatchNorm
-    for lazy_batch_norm_name in (
-        "LazyBatchNorm1d", "LazyBatchNorm2d", "LazyBatchNorm3d"
-    ):
-        if hasattr(nn, lazy_batch_norm_name):
-            continue
-
-
-        lazy_batch_norm = type(
-            lazy_batch_norm_name,
-            (nn.Module,),
-            {
-                "__init__": _lazy_batch_norm_init,
-                "__module__": "torch.nn.modules.batchnorm",
-            },
-        )
-        setattr(nn, lazy_batch_norm_name, lazy_batch_norm)
 
     # ---- nn.functional extras used by mmdetection (not auto-copied from jittor.nn) ----
     F = nn.functional

@@ -167,8 +167,9 @@ def test_sync_batch_norm_and_distributed_sampler_and_fsdp2_divisor_and_repeated_
     sbn = torch.nn.SyncBatchNorm(4, process_group=sentinel_pg)
     assert sbn.process_group is sentinel_pg
     bn = torch.nn.BatchNorm2d(4)
-    torch.nn.SyncBatchNorm.convert_sync_batchnorm(bn, process_group=sentinel_pg)
-    assert bn.sync is True and bn.process_group is sentinel_pg
+    converted = torch.nn.SyncBatchNorm.convert_sync_batchnorm(bn, process_group=sentinel_pg)
+    assert converted is not bn and converted.process_group is sentinel_pg
+    assert not hasattr(bn, "process_group")
 
     # 2. DistributedSampler reads default world_size and rank from jittor.distributed
     import jittor.distributed as _dist

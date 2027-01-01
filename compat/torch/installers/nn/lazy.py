@@ -8,8 +8,34 @@ class UninitializedTensorMixin:
     _torch_uninitialized = True
 
 
-class UninitializedBuffer(UninitializedTensorMixin):
-    pass
+def make_uninitialized_buffer(torch):
+    buffer = torch.nn.Buffer
+
+    class UninitializedBuffer(UninitializedTensorMixin, buffer):
+        __slots__ = ()
+        cls_to_become = torch.Tensor
+
+        def __new__(cls, requires_grad=False, device=None, dtype=None, persistent=True):
+            data = torch.empty(0, device=device, dtype=dtype, requires_grad=requires_grad)
+            return buffer.__new__(cls, data, persistent=persistent)
+
+        @property
+        def shape(self):
+            raise RuntimeError("Cannot access the shape of an uninitialized buffer")
+
+        def materialize(self, shape, device=None, dtype=None):
+            self.data = torch.empty(
+                shape, device=self.device if device is None else device,
+                dtype=self.dtype if dtype is None else dtype,
+            )
+            self.__class__ = self.cls_to_become
+
+        def __repr__(self):
+            return "<UninitializedBuffer>"
+
+    UninitializedBuffer.__module__ = "torch.nn.parameter"
+    UninitializedBuffer.__qualname__ = "UninitializedBuffer"
+    return UninitializedBuffer
 
 
 def is_lazy(parameter):

@@ -41,6 +41,7 @@ class LSTMCell(jt.Module):
     def __init__(self, input_size, hidden_size, bias=True, device=None, dtype=None):
         super().__init__()
 
+        self.input_size = input_size
         self.hidden_size = hidden_size
         self.bias = bias
 
@@ -105,6 +106,7 @@ class RNNCell(jt.Module):
                  device=None, dtype=None):
         super().__init__()
 
+        self.input_size = input_size
         self.hidden_size = hidden_size
         self.bias = bias
         self.nonlinearity = nonlinearity
@@ -162,6 +164,7 @@ class GRUCell(jt.Module):
     def __init__(self, input_size, hidden_size, bias=True, device=None, dtype=None):
         super().__init__()
 
+        self.input_size = input_size
         self.hidden_size = hidden_size
         self.bias = bias
 

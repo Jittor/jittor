@@ -118,6 +118,7 @@ class MaxPool1d(Module):
     """
     def __init__(self, kernel_size, stride=None, padding=0, dilation=1, return_indices=None, ceil_mode=False):
         parameters = _max_pool1d_parameters(kernel_size, stride, padding, dilation, return_indices, ceil_mode)
+        self.dilation = dilation
         self.ceil_mode = parameters["ceil_mode"]
         self.kernel_size = parameters["kernel_size"]
         self.padding = parameters["padding"]
