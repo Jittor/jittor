@@ -22,7 +22,13 @@ def _register_leaf(v):
 def _initial_leaf_gradient(parameter, gradient):
     """Apply AccumulateGrad's dense layout contract without changing AD edges."""
     sizes, strides = tuple(parameter.shape), parameter.stride()
-    if sizes != tuple(gradient.shape):
+    grad_shape = tuple(gradient.shape)
+    # The overwhelmingly common leaf contract is a dense contiguous parameter
+    # receiving an identically shaped dense gradient. Avoid the stride sorting,
+    # layout checks, and temporary allocation probes in that case.
+    if sizes == grad_shape and parameter._storage_is_contiguous() and gradient._storage_is_contiguous():
+        return gradient
+    if sizes != grad_shape:
         # An integration may temporarily release a parameter's visible data
         # after forward. It must opt in only for its own managed leaves; an
         # ordinary .data shape change still follows Torch's error path.

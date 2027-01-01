@@ -7,7 +7,7 @@ import operator
 from jittor.ops.tensor_protocol import __contains__ as _native_contains
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from ...frontend import check_meta_binary_devices as _check_meta_binary_devices
-from ..._dispatch_mode import _active_threads
+from ..._dispatch_mode import _active_threads, any_torch_dispatch_mode_on_stack
 from ...context import get_install_context
 from ...tensor_object_state import TensorObjectState as _TensorObjectState
 from ...tensor_layout import (
@@ -2871,6 +2871,49 @@ def _torch_getitem(self, slices):
             if _owner._var_has_cpu_residency_hint(self):
                 out = _owner._mark_cpu_like(out, self)
             return out
+    # Plain unit-step slices are metadata-only views. Resolve their Python
+    # bounds once and construct the strided view directly for CPU and CUDA,
+    # avoiding the generic getitem op and its executor launch. ACL keeps the
+    # native getitem path because its strided-view index helpers can be fused
+    # into an unregistered ``index/void`` ACL variant during Qwen training.
+    if (type(slices) is tuple and 0 < len(slices) <= self.ndim
+            and type(self) is _owner._DENSE_TYPE
+            and not _active_threads and not any_torch_dispatch_mode_on_stack()
+            and self.placement_backend != 2
+            and all(type(item) is slice for item in slices)
+            and all(item.step in (None, 1) for item in slices)
+            and all(item.start is None or type(item.start) is int for item in slices)
+            and all(item.stop is None or type(item.stop) is int for item in slices)):
+        full = slices + (slice(None),) * (self.ndim - len(slices))
+        sizes = tuple(int(size) for size in self.shape)
+        strides = tuple(int(stride) for stride in self.stride())
+        shape = []
+        offset = int(self.storage_offset())
+        for axis, item in enumerate(full):
+            start, stop, step = item.indices(sizes[axis])
+            if step != 1:
+                break
+            shape.append(max(0, stop - start))
+            offset += start * strides[axis]
+        else:
+            return _as_strided(self, tuple(shape), strides, offset)
+
+    # A finished contiguous CPU vector is already resident in host memory.
+    # Build a zero-dimensional storage view directly for integer indexing so a
+    # following ``.item()`` does not launch a getitem graph node. This keeps
+    # the normal native path for device, non-contiguous, and subclass cases.
+    if (type(slices) is int and type(self) is _owner._DENSE_TYPE
+            and not _active_threads and not any_torch_dispatch_mode_on_stack()
+            and self.ndim == 1 and self.placement_backend == 0
+            and self.is_finished and self._storage_is_contiguous()
+            and not getattr(self, "_is_meta", False)):
+        index = slices
+        size = int(self.shape[0])
+        if index < 0:
+            index += size
+        if index < 0 or index >= size:
+            raise IndexError(f"index {slices} is out of bounds for dimension 0 with size {size}")
+        return _as_strided(self, (), (), int(self.storage_offset()) + index)
     if plain_select and _active_threads:
         from ...wrapper_subclass import dispatch_torch_dispatch
         index = slices[-1]
@@ -2963,8 +3006,19 @@ def _torch_getitem(self, slices):
         if isinstance(out, _NativeVar) and _owner._var_has_cpu_residency_hint(self):
             out = _owner._mark_cpu_like(out, self)
         return out
-    # A legacy indexing sequence can normalize to a basic tuple.
-    if slices is not original:
+    # A legacy indexing sequence can normalize to a basic tuple. ACL tensor
+    # indices must stay on the native reindex path. The generic fused fast
+    # getter emits an ``index/void`` fused variant for patterns such as
+    # ``hidden_states[:, slice_indices, :]``, which has no ACL registration.
+    acl_tensor_index = (
+        self.placement_backend == 2
+        and isinstance(slices, tuple)
+        and any(isinstance(item, _NativeVar)
+                and getattr(item, "placement_backend", 0) == 2
+                and _jittor_dtype_name(item.dtype) not in ("bool", "uint8")
+                for item in slices)
+    )
+    if slices is not original and not acl_tensor_index:
         try:
             fast = fast_getitem(self, slices)
         except _owner.jt.JittorIndexError as exc:
@@ -5658,6 +5712,37 @@ def _mode_binary(name, left, right):
     return dispatch_public_op(name, (left, right), {}, public_fn)
 
 
+def _plain_dense_fast_tensor(value):
+    return (type(value) is _owner._DENSE_TYPE
+            and not _active_threads
+            and not any_torch_dispatch_mode_on_stack()
+            and not getattr(value, "__dict__", {}).get("_torch_hooks"))
+
+
+def _acl_plain_binary(self, other, opname):
+    """Use the native ACL binary for an already-compatible dense pair."""
+    if (not getattr(_owner.jt.compiler, "has_acl", False)
+            or not _plain_dense_fast_tensor(self)
+            or not _plain_dense_fast_tensor(other)
+            or getattr(self, "placement_backend", 0) != 2
+            or getattr(other, "placement_backend", 0) != 2
+            or _autocast_state.order
+            or _jittor_dtype_name(self.dtype) != _jittor_dtype_name(other.dtype)):
+        return None
+    return _binary_native(opname, self, other)
+
+
+def _acl_plain_scalar_mul(self, other):
+    if (type(other) not in (int, float)
+            or not getattr(_owner.jt.compiler, "has_acl", False)
+            or not _plain_dense_fast_tensor(self)
+            or getattr(self, "placement_backend", 0) != 2
+            or _autocast_state.order
+            or _jittor_dtype_name(self.dtype) != "float32"):
+        return None
+    return _binary_native("__mul__", self, other)
+
+
 def _tensor_add(self, other):
     if _active_threads:
         handled, result = _mode_binary("add", self, other)
@@ -5665,6 +5750,9 @@ def _tensor_add(self, other):
             return result
     if getattr(type(other), "_is_dtensor_class", False):
         return NotImplemented
+    fast_acl = _acl_plain_binary(self, other, "__add__")
+    if fast_acl is not None:
+        return fast_acl
     host_tag_pair = bool(_JT_HOST_TAGS) and (id(self) in _JT_HOST_TAGS or id(other) in _JT_HOST_TAGS)
     if host_tag_pair and not getattr(self, "_is_meta", False) and not getattr(other, "_is_meta", False):
         cached = _try_host_scalar_binary("add", self, other)
@@ -5783,6 +5871,9 @@ def _tensor_sub(self, other):
         handled, result = _mode_binary("sub", self, other)
         if handled:
             return result
+    fast_acl = _acl_plain_binary(self, other, "__sub__")
+    if fast_acl is not None:
+        return fast_acl
     fast = _FAST_BINARY
     if fast is not None:
         if _autocast_state.order:
@@ -5988,9 +6079,15 @@ def _tensor_mul(self, other):
         if gated is not None:
             return gated
     if type(other) in (int, float):
+        scalar = _acl_plain_scalar_mul(self, other)
+        if scalar is not None:
+            return scalar
         scalar = _cuda_scalar_multiply(self, other)
         if scalar is not None:
             return scalar
+    fast_acl = _acl_plain_binary(self, other, "__mul__")
+    if fast_acl is not None:
+        return fast_acl
     if type(other) in (int, float) and _preserve_autocast_arithmetic():
         with _owner.jt.flag_scope(amp_reg=0):
             return _promoting_binary(self, other, '__mul__', False)
@@ -6097,13 +6194,22 @@ def _check_int_negative_pow_scalar(self, exponent):
 
 
 def _tensor_pow(self, other):
+    if _active_threads:
+        handled, result = _mode_binary("pow", self, other)
+        if handled:
+            return result
     _check_int_negative_pow_scalar(self, other)
     is_square = (
         isinstance(other, (int, float, _owner.np.integer, _owner.np.floating))
         and not isinstance(other, bool)
         and other == 2
     )
-    can_square_shortcut = bool(_owner.jt.flags.no_grad or not self.requires_grad)
+    # For real floating tensors, x**2 and x*x have the same forward values and
+    # the same autograd rule. Keep this shortcut in training graphs too. The
+    # old guard restricted it to inference and made the common
+    # ``loss = y.float().pow(2).mean()`` path launch the heavier generic power
+    # operator on every training step.
+    can_square_shortcut = _plain_dense_fast_tensor(self)
     if _preserve_autocast_arithmetic():
         self, other = _cuda_autocast_fp32_input(self), _cuda_autocast_fp32_input(other)
         with _owner.jt.flag_scope(amp_reg=0):

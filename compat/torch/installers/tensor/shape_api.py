@@ -671,6 +671,14 @@ def _plain_reduce(name, self, *a, **k):
             from jittor._core.var import device_scope_like
             with device_scope_like(self, prefer_reference=True):
                 return orig(self, *a, **k)
+        # The common full-tensor reduction has no dtype, dimension, out or
+        # autocast policy to resolve. Calling the native reduction directly
+        # avoids the adapter's policy probe and keyword reconstruction while
+        # retaining the general path for every other overload.
+        if not a and not k and self.ndim > 0:
+            dt = _jittor_dtype_name(self.dtype)
+            if dt.startswith(("float", "bfloat", "complex")):
+                return orig(self)
         # Preserve the dtype selected by mean (including explicit dtype/out).
         # Narrowing the divisor also rounds every incoming gradient.
         return _autocast_fp32_call(orig, self, *a, eligible=False, **k)

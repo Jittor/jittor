@@ -173,6 +173,25 @@ void DeviceCopyOp::run() {
     auto source = allocation_device(x->allocator);
     if (device < 0) {
         if (!y->allocator->is_cuda()) {
+            // ACL DMA benefits from page-locked host storage. The ordinary
+            // output allocator is intentionally pageable, so replace it before
+            // the copy when the shared pinned allocator is available. This
+            // covers lazy DeviceCopyOp results as well as the direct fast path.
+            if (source.backend == BackendId::Acl) {
+                Allocator* pinned = get_pinned_host_allocator();
+                if (pinned && !is_explicit_pinned_host_allocator(y->allocator)) {
+                    Allocation host(pinned, y->size);
+                    copy_to_host(host.ptr, x, source);
+                    if (save_mem) {
+                        free_with_swap(y);
+                        adopt_var_allocation(y, host);
+                        registe_swap(y);
+                    } else {
+                        replace_var_allocation(y, host);
+                    }
+                    return;
+                }
+            }
             copy_to_host(y->mem_ptr, x, source);
             return;
         }
@@ -211,24 +230,33 @@ static VarPtr try_acl_host_copy(Var* x, int device) {
             profiler_enable || step_trace_active() || graph_capture_active() ||
             state_capture_active() || async_exec_inflight.load(std::memory_order_acquire) ||
             accelerator_backend_id() != BackendId::Acl || device < -1 ||
-            !x->placement.explicit_backend || !x->is_finished() || !x->mem_ptr ||
-            !x->allocator || x->num <= 0 || !x->is_contiguous() || x->is_meta ||
+            !x->is_finished() || !x->mem_ptr || !x->allocator || x->num <= 0 ||
+            !x->is_contiguous() || x->is_meta ||
             x->flag(VarFlags::_execution_failed) || x->borrowed_storage)
         return {};
     const bool to_host = device == -1;
     const auto src = allocation_device(x->allocator);
     const auto dst = to_host ? Device{BackendId::Cpu, 0} : Device{BackendId::Acl, device};
-    if (src.backend != (to_host ? BackendId::Acl : BackendId::Cpu) ||
-            x->placement.device.backend != src.backend ||
-            (to_host && x->placement.device.index != src.index) ||
-            (to_host ? src.index : device) != current_device())
+    if (src.backend != (to_host ? BackendId::Acl : BackendId::Cpu)
+            || (to_host && (!x->placement.explicit_backend
+                || x->placement.device.backend != src.backend
+                || x->placement.device.index != src.index))
+            || (!to_host && x->placement.explicit_backend
+                && x->placement.device.backend != src.backend)
+            || (to_host ? src.index : device) != current_device())
         return {};
     ExecutorEntryScope entry{ExecutorEntryScope::NonBlocking{}};
     if (!entry.owns) return {};
 
     VarPtr source(x);  // The blocking backend copy may release the GIL.
     VarPtr result(x->shape, x->dtype());
-    Allocation buf(to_host ? cpu_allocator : get_allocator(dst, false), x->size);
+    // Device-to-host reads are often followed by scalar inspection or a host
+    // consumer. Use page-locked storage when available so ACL can complete the
+    // DMA directly into the returned tensor. Keep pageable memory as a fallback
+    // for builds where the pinned allocator is unavailable.
+    Allocator* host_allocator = to_host ? get_pinned_host_allocator() : nullptr;
+    if (to_host && !host_allocator) host_allocator = cpu_allocator;
+    Allocation buf(to_host ? host_allocator : get_allocator(dst, false), x->size);
     adopt_var_allocation(result.ptr, buf);
     result->placement = TensorPlacement(dst);
     const auto scoped = current_tensor_placement();
@@ -241,6 +269,9 @@ static VarPtr try_acl_host_copy(Var* x, int device) {
     result->set_flag(VarFlags::_is_constant, x->flag(VarFlags::_is_constant));
     if (x->name.ptr) result->name = x->name;
     result->set_stop_grad();
+    // The source may have been produced on an external or non-default ACL
+    // stream. Synchronize the device before issuing the direct D2H so this
+    // shortcut remains correct for every stream topology.
     if (to_host) backend_synchronize(src);
     backend_copy(result->mem_ptr, dst, source->mem_ptr, src, result->size, !to_host);
     result->finish_pending_liveness();
