@@ -493,6 +493,8 @@ def _install_cuda(g, registry=None):
         cudnn.__dict__.pop("benchmark", getattr(cudnn, "_jittor_benchmark", False))
     )
     cudnn.deterministic = getattr(cudnn, "deterministic", False)
+    cudnn.benchmark_limit = getattr(cudnn, "benchmark_limit", 10)
+    cudnn.fp32_precision = getattr(cudnn, "fp32_precision", "none")
     cudnn.is_available = _api_cudnn_is_available
     cudnn.version = getattr(cudnn, "version", _api_cudnn_version)
     if not hasattr(cudnn, "flags"):
@@ -528,8 +530,13 @@ def _install_cuda(g, registry=None):
     cuda_backend.can_use_efficient_attention = getattr(cuda_backend, "can_use_efficient_attention", can_use_efficient_attention)
     if not hasattr(cuda_backend, "matmul") or not isinstance(cuda_backend.matmul, _MatmulBackend):
         cuda_backend.matmul = _MatmulBackend()
-    cuda_backend._preferred_blas_library = getattr(
-        cuda_backend, "_preferred_blas_library", "cublas")
+    from .api import _BlasBackend
+    previous_blas = getattr(cuda_backend, "_preferred_blas_library", _BlasBackend.Cublas)
+    if isinstance(previous_blas, str):
+        previous_blas = {"cublas": _BlasBackend.Cublas,
+                         "cublaslt": _BlasBackend.Cublaslt}.get(
+                             previous_blas, _BlasBackend.Cublas)
+    cuda_backend._preferred_blas_library = previous_blas
     cuda_backend.preferred_blas_library = _preferred_blas_library
     from .backend_exports import install_cuda_exports
     install_cuda_exports(cuda_backend)

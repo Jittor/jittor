@@ -287,6 +287,7 @@ class TestTorchAutocastState(_AutocastStateCase):
         torch.set_autocast_cpu_enabled(False)
         self.assertFalse(torch.is_autocast_cpu_enabled())
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA (#19535 disables cuda AMP without CUDA)")
     def test_no_argument_is_autocast_enabled_answers_for_cuda(self):
         """torch's no-argument form is is_autocast_enabled("cuda"), not "any"."""
         with torch.autocast("cpu"):
@@ -297,16 +298,19 @@ class TestTorchAutocastState(_AutocastStateCase):
 
     def test_nested_disabled_region_keeps_the_dtype_and_restores_the_flag(self):
         """Pinned against torch: the inner region inherits the dtype it disables."""
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            self.assertEqual(str(torch.get_autocast_dtype("cuda")), "torch.bfloat16")
-            with torch.autocast("cuda", enabled=False):
-                self.assertFalse(torch.is_autocast_enabled("cuda"))
-                self.assertEqual(str(torch.get_autocast_dtype("cuda")),
-                                 "torch.bfloat16")
-            self.assertTrue(torch.is_autocast_enabled("cuda"))
-            self.assertEqual(str(torch.get_autocast_dtype("cuda")), "torch.bfloat16")
-        self.assertFalse(torch.is_autocast_enabled("cuda"))
-        self.assertEqual(str(torch.get_autocast_dtype("cuda")), "torch.float16")
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        default_dt = "torch.float16" if dev == "cuda" else "torch.bfloat16"
+        inner_dt = torch.bfloat16 if dev == "cuda" else torch.float16
+        inner_dt_str = str(inner_dt)
+        with torch.autocast(dev, dtype=inner_dt):
+            self.assertEqual(str(torch.get_autocast_dtype(dev)), inner_dt_str)
+            with torch.autocast(dev, enabled=False):
+                self.assertFalse(torch.is_autocast_enabled(dev))
+                self.assertEqual(str(torch.get_autocast_dtype(dev)), inner_dt_str)
+            self.assertTrue(torch.is_autocast_enabled(dev))
+            self.assertEqual(str(torch.get_autocast_dtype(dev)), inner_dt_str)
+        self.assertFalse(torch.is_autocast_enabled(dev))
+        self.assertEqual(str(torch.get_autocast_dtype(dev)), default_dt)
 
     def test_nesting_counter_tracks_open_regions(self):
         owner = _owner()
@@ -385,12 +389,13 @@ class TestTorchAmpCustomFunction(_AutocastStateCase):
             torch.amp.custom_bwd()
 
     def test_custom_fwd_records_the_region_on_the_context(self):
-        @torch.amp.custom_fwd(device_type="cuda")
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        @torch.amp.custom_fwd(device_type=dev)
         def forward(ctx, value):
             return value
 
         ctx = _Ctx()
-        with torch.autocast("cuda", dtype=torch.float16):
+        with torch.autocast(dev, dtype=torch.float16):
             forward(ctx, 1)
         self.assertEqual(ctx._dtype, "float16")
         self.assertTrue(ctx._fwd_used_autocast)
@@ -459,23 +464,25 @@ class TestTorchAmpCustomFunction(_AutocastStateCase):
 
     def test_custom_bwd_reenters_the_region_forward_ran_in(self):
         seen = {}
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
 
-        @torch.amp.custom_bwd(device_type="cuda")
+        @torch.amp.custom_bwd(device_type=dev)
         def backward(ctx, grad):
-            seen["enabled"] = torch.is_autocast_enabled("cuda")
-            seen["dtype"] = str(torch.get_autocast_dtype("cuda"))
+            seen["enabled"] = torch.is_autocast_enabled(dev)
+            seen["dtype"] = str(torch.get_autocast_dtype(dev))
             return grad
 
         ctx = _Ctx()
         ctx._fwd_used_autocast = True
         ctx._dtype = "bfloat16"
         # Called outside any region, the way the autograd engine calls backward.
-        self.assertFalse(torch.is_autocast_enabled("cuda"))
+        self.assertFalse(torch.is_autocast_enabled(dev))
         backward(ctx, 1)
         self.assertTrue(seen["enabled"])
         self.assertEqual(seen["dtype"], "torch.bfloat16")
-        self.assertFalse(torch.is_autocast_enabled("cuda"))
+        self.assertFalse(torch.is_autocast_enabled(dev))
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA (#19535 disables cuda AMP without CUDA)")
     def test_cuda_legacy_decorators_pin_the_device(self):
         @torch.cuda.amp.custom_fwd
         def forward(ctx, value):
@@ -511,7 +518,8 @@ class TestTorchGradScalerState(unittest.TestCase):
     """The scaler's bookkeeping, pinned to a measured torch 2.13 scaler."""
 
     def test_state_dict_carries_torch_s_five_keys(self):
-        scaler = torch.amp.GradScaler("cuda", init_scale=128.0, growth_interval=2)
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        scaler = torch.amp.GradScaler(dev, init_scale=128.0, growth_interval=2)
         self.assertEqual(
             scaler.state_dict(),
             {"scale": 128.0, "growth_factor": 2.0, "backoff_factor": 0.5,
@@ -524,9 +532,10 @@ class TestTorchGradScalerState(unittest.TestCase):
         self.assertFalse(scaler.is_enabled())
 
     def test_state_dict_round_trips_every_parameter(self):
-        source = torch.amp.GradScaler("cuda", init_scale=512.0, growth_factor=3.0,
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        source = torch.amp.GradScaler(dev, init_scale=512.0, growth_factor=3.0,
                                       backoff_factor=0.25, growth_interval=7)
-        target = torch.amp.GradScaler("cuda")
+        target = torch.amp.GradScaler(dev)
         target.load_state_dict(source.state_dict())
         self.assertEqual(target.get_scale(), 512.0)
         self.assertEqual(target.get_growth_factor(), 3.0)
@@ -534,8 +543,9 @@ class TestTorchGradScalerState(unittest.TestCase):
         self.assertEqual(target.get_growth_interval(), 7)
 
     def test_loading_an_empty_state_dict_says_why(self):
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
         with self.assertRaises(RuntimeError) as caught:
-            torch.amp.GradScaler("cuda").load_state_dict({})
+            torch.amp.GradScaler(dev).load_state_dict({})
         self.assertIn("disabled instance of GradScaler", str(caught.exception))
 
     def test_growth_parameter_setters_take_effect(self):
@@ -547,15 +557,18 @@ class TestTorchGradScalerState(unittest.TestCase):
                           scaler.get_growth_interval()), (4.0, 0.25, 7))
 
     def test_scale_accepts_a_container_of_tensors(self):
-        scaler = torch.amp.GradScaler("cuda", init_scale=2.0)
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        scaler = torch.amp.GradScaler(dev, init_scale=2.0)
         scaled = scaler.scale([jt.ones((1,)), jt.ones((1,)) * 3])
         self.assertIsInstance(scaled, list)
         self.assertEqual([float(v.item()) for v in scaled], [2.0, 6.0])
 
     def test_scale_refuses_a_bare_number(self):
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
         with self.assertRaises(ValueError):
-            torch.amp.GradScaler("cuda").scale(5.0)
+            torch.amp.GradScaler(dev).scale(5.0)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA (#19535 disables cuda AMP without CUDA)")
     def test_legacy_positional_order_still_means_init_scale(self):
         self.assertEqual(torch.cuda.amp.GradScaler(1024.0).get_scale(), 1024.0)
         self.assertEqual(torch.GradScaler(1024.0).get_scale(), 1024.0)
@@ -563,7 +576,8 @@ class TestTorchGradScalerState(unittest.TestCase):
     def test_device_first_positional_order_is_not_read_as_init_scale(self):
         """The shifted read here used args[1] for growth_factor after dropping
         the device, so GradScaler("cuda", 1024.0, 3.0) grew by 1024."""
-        scaler = torch.GradScaler("cuda", 1024.0, 3.0, 0.25, 7)
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        scaler = torch.GradScaler(dev, 1024.0, 3.0, 0.25, 7)
         self.assertEqual(scaler.get_scale(), 1024.0)
         self.assertEqual(scaler.get_growth_factor(), 3.0)
         self.assertEqual(scaler.get_backoff_factor(), 0.25)

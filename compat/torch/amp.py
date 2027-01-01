@@ -14,6 +14,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 import collections.abc as _collections_abc
 import functools as _functools
+import warnings as _warnings
 
 import numpy as np
 import jittor as jt
@@ -384,6 +385,12 @@ class autocast:
                 % device_type)
         self.device = base
         self._enabled = bool(enabled)
+        if self._enabled and base == "cuda" and amp_definitely_not_available():
+            _warnings.warn(
+                "CUDA is not available or torch_xla is imported. Disabling autocast.",
+                UserWarning, stacklevel=2,
+            )
+            self._enabled = False
         name = (autocast_configured_dtype(base) if dtype is None
                 else _autocast_dtype_name(dtype))
         self.fast_dtype = name
@@ -474,6 +481,12 @@ class _DeviceAutocast(autocast):
     _device_default_dtype = "float16"
 
     def __init__(self, enabled=True, dtype=None, cache_enabled=True):
+        if self._device == "cuda":
+            _warnings.warn(
+                "`torch.cuda.amp.autocast(args...)` is deprecated. Please use "
+                "`torch.amp.autocast('cuda', args...)` instead.",
+                FutureWarning, stacklevel=2,
+            )
         super().__init__(
             self._device,
             dtype=self._device_default_dtype if dtype is None else dtype,

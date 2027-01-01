@@ -566,6 +566,11 @@ def buffer_new(cls, data=None, *, persistent=True):
     return value
 
 
+def _parameter_repr(self):
+    from .installers.tensor.printing import format_torch_tensor
+    return "Parameter containing:\n" + format_torch_tensor(self)
+
+
 def make_parameter_type(backend, tensor_type):
     """Bind the native backend and Tensor subtype to stable parameter methods."""
     from .installers.cuda.api import _api_c_mod__disabled_torch_function_impl
@@ -575,6 +580,7 @@ def make_parameter_type(backend, tensor_type):
         "_torch_compat_type": True, "_torch_is_base_parameter": True,
         "__torch_function__": staticmethod(_api_c_mod__disabled_torch_function_impl),
         "__new__": parameter_new, "__init__": parameter_init,
+        "__repr__": _parameter_repr,
     })
 
 

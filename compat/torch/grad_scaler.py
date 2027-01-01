@@ -7,6 +7,7 @@ itself puts the class in (``torch.amp.grad_scaler``).
 
 import collections.abc as _collections_abc
 import enum as _enum
+import warnings as _warnings
 
 import numpy as np
 
@@ -61,6 +62,13 @@ class GradScaler(_NativeGradScaler):
                 device, init_scale, growth_factor, backoff_factor, growth_interval = (
                     "cuda", device, init_scale, growth_factor, backoff_factor)
         self._device_type = getattr(device, "type", None) or str(device)
+        if (enabled and self._device_type == "cuda"
+                and not bool(getattr(jt, "has_cuda", False))):
+            _warnings.warn(
+                "torch.cuda.amp.GradScaler is enabled, but CUDA is not available.  Disabling.",
+                UserWarning, stacklevel=2,
+            )
+            enabled = False
         if enabled:
             if growth_factor <= 1.0:
                 raise AssertionError("The growth factor must be > 1.0.")
@@ -228,6 +236,12 @@ class _LegacyDeviceGradScaler(GradScaler):
 
     def __init__(self, init_scale=2.0 ** 16, growth_factor=2.0,
                  backoff_factor=0.5, growth_interval=2000, enabled=True):
+        if self._device_name == "cuda":
+            _warnings.warn(
+                "`torch.cuda.amp.GradScaler(args...)` is deprecated. Please use "
+                "`torch.amp.GradScaler('cuda', args...)` instead.",
+                FutureWarning, stacklevel=2,
+            )
         super().__init__(self._device_name, init_scale=init_scale,
                          growth_factor=growth_factor,
                          backoff_factor=backoff_factor,

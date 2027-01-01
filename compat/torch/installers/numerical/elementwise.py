@@ -682,7 +682,7 @@ _ISCLOSE_SCALAR_NAMES = {
 }
 
 
-def _isclose_impl(a, b, rtol=1e-5, atol=1e-8, equal_nan=False, **kwargs):
+def _isclose_impl(a, b, rtol=1e-5, atol=1e-8, equal_nan=False, *, _op_name="isclose"):
     from jittor._core.dtypes import dtype_name as _jittor_dtype_name
     from jittor._core.var import device_scope_like
     from ...frontend import tensor_frontend
@@ -690,9 +690,11 @@ def _isclose_impl(a, b, rtol=1e-5, atol=1e-8, equal_nan=False, **kwargs):
     from . import jt
 
     if not isinstance(a, jt.Var):
-        raise TypeError(f"isclose(): argument 'input' (position 1) must be Tensor, not {type(a).__name__}")
+        type_name = "numpy.ndarray" if type(a).__module__ == "numpy" and type(a).__name__ == "ndarray" else type(a).__name__
+        raise TypeError(f"{_op_name}(): argument 'input' (position 1) must be Tensor, not {type_name}")
     if not isinstance(b, jt.Var):
-        raise TypeError(f"isclose(): argument 'other' (position 2) must be Tensor, not {type(b).__name__}")
+        type_name = "numpy.ndarray" if type(b).__module__ == "numpy" and type(b).__name__ == "ndarray" else type(b).__name__
+        raise TypeError(f"{_op_name}(): argument 'other' (position 2) must be Tensor, not {type_name}")
     dt_a = _jittor_dtype_name(a.dtype)
     dt_b = _jittor_dtype_name(b.dtype)
     if dt_a != dt_b:
@@ -720,16 +722,15 @@ def _isclose_impl(a, b, rtol=1e-5, atol=1e-8, equal_nan=False, **kwargs):
         return out
 
 
-def isclose(a, b, rtol=1e-5, atol=1e-8, equal_nan=False, **kwargs):
+def isclose(a, b, rtol=1e-5, atol=1e-8, equal_nan=False):
     """Return an elementwise tensor indicating whether values are close."""
     from . import (
         _isclose_impl,
     )
-    return _isclose_impl(
-        a, b, rtol=rtol, atol=atol, equal_nan=equal_nan, **kwargs)
+    return _isclose_impl(a, b, rtol=rtol, atol=atol, equal_nan=equal_nan)
 
 
-def _allclose_impl(a, b, rtol=1e-5, atol=1e-8, equal_nan=False, **kwargs):
+def _allclose_impl(a, b, rtol=1e-5, atol=1e-8, equal_nan=False):
     from . import (
         _isclose_impl,
     )
@@ -739,17 +740,16 @@ def _allclose_impl(a, b, rtol=1e-5, atol=1e-8, equal_nan=False, **kwargs):
         if handled:
             return result
     return bool(_isclose_impl(
-        a, b, rtol=rtol, atol=atol, equal_nan=equal_nan, **kwargs
+        a, b, rtol=rtol, atol=atol, equal_nan=equal_nan, _op_name="allclose"
     ).all().item())
 
 
-def allclose(a, b, rtol=1e-5, atol=1e-8, equal_nan=False, **kwargs):
+def allclose(a, b, rtol=1e-5, atol=1e-8, equal_nan=False):
     """Return a Python bool indicating whether all values are close."""
     from . import (
         _allclose_impl,
     )
-    return _allclose_impl(
-        a, b, rtol=rtol, atol=atol, equal_nan=equal_nan, **kwargs)
+    return _allclose_impl(a, b, rtol=rtol, atol=atol, equal_nan=equal_nan)
 
 
 def _diff_impl(x, n=1, dim=-1, prepend=None, append=None):
