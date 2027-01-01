@@ -8285,7 +8285,8 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                         }
                     }
                 }
-            } else if (Kind == FOP_EMBEDDING) {
+            } else if (Kind == FOP_EMBEDDING && !torch_dispatch_mode_active) {
+                // The Python adapter translates active modes to ATen weight-first order.
                 // F.embedding(input, weight, padding_idx=None, max_norm=None,
                 //             norm_type=2.0, scale_grad_by_freq=False, sparse=False)
                 PyObject* w_obj = (n >= 2) ? args[1] : nullptr;

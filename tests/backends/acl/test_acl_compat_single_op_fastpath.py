@@ -61,14 +61,14 @@ def test_cross_entropy_nll_fwd_bwd_ignore_index(reduction, weighted):
             loss = F.cross_entropy(x, t, weight=w, ignore_index=-100, reduction=reduction)
             (loss.sum() if reduction == "none" else loss).backward()
             jt.sync_all(True)
-            np.testing.assert_allclose(loss.numpy(), ref_l, atol=1e-5, rtol=1e-5)
-            np.testing.assert_allclose(x.grad.numpy(), ref_g, atol=1e-5, rtol=1e-5)
+            np.testing.assert_allclose(loss.numpy(force=True), ref_l, atol=1e-5, rtol=1e-5)
+            np.testing.assert_allclose(x.grad.numpy(force=True), ref_g, atol=1e-5, rtol=1e-5)
 
             # Inference path (stop_grad outside no_grad and inside no_grad)
             x_inf = torch.tensor(np_x, device="cuda")
             l_inf = F.cross_entropy(x_inf, t, weight=w, ignore_index=-100, reduction=reduction)
             jt.sync_all(True)
-            np.testing.assert_allclose(l_inf.numpy(), ref_l, atol=1e-5, rtol=1e-5)
+            np.testing.assert_allclose(l_inf.numpy(force=True), ref_l, atol=1e-5, rtol=1e-5)
 
 
 def test_cross_entropy_nll_all_ignored_and_bf16():
@@ -81,24 +81,24 @@ def test_cross_entropy_nll_all_ignored_and_bf16():
             l_sum = F.cross_entropy(x_sum, t_all, ignore_index=-100, reduction="sum")
             l_sum.backward()
             jt.sync_all(True)
-            assert float(l_sum.numpy()) == 0.0
-            assert float(np.max(np.abs(x_sum.grad.numpy()))) == 0.0
+            assert float(l_sum.numpy(force=True)) == 0.0
+            assert float(np.max(np.abs(x_sum.grad.numpy(force=True)))) == 0.0
 
             x_mean = torch.tensor(np_x, device="cuda", requires_grad=True)
             l_mean = F.cross_entropy(x_mean, t_all, ignore_index=-100, reduction="mean")
             l_mean.backward()
             jt.sync_all(True)
-            assert math.isnan(float(l_mean.numpy()))
-            assert np.isfinite(x_mean.grad.numpy()).all()
-            assert float(np.max(np.abs(x_mean.grad.numpy()))) == 0.0
+            assert math.isnan(float(l_mean.numpy(force=True)))
+            assert np.isfinite(x_mean.grad.numpy(force=True)).all()
+            assert float(np.max(np.abs(x_mean.grad.numpy(force=True)))) == 0.0
 
             x_bf = torch.tensor(np_x, dtype=torch.bfloat16, device="cuda", requires_grad=True)
             t_v = torch.tensor(np.array([0, 3, -100, 5, 7, 1, 16, 2], dtype=np.int64), device="cuda")
             l_bf = F.cross_entropy(x_bf, t_v, ignore_index=-100, reduction="mean")
             l_bf.backward()
             jt.sync_all(True)
-            assert np.isfinite(float(l_bf.numpy()))
-            assert np.isfinite(x_bf.grad.numpy()).all()
+            assert np.isfinite(float(l_bf.float().numpy(force=True)))
+            assert np.isfinite(x_bf.grad.float().numpy(force=True)).all()
 
 
 def test_nll_loss_without_weight_fwd_bwd():
@@ -438,21 +438,21 @@ def test_acl_eager_topk_and_sort_fastpath():
 
             exp_sort_idx = np.argsort(-x_np, axis=-1)
             exp_sort_val = np.take_along_axis(x_np, exp_sort_idx, axis=-1)
-            np.testing.assert_allclose(sv.numpy(), exp_sort_val, atol=1e-6)
-            np.testing.assert_array_equal(si.numpy(), exp_sort_idx)
-            np.testing.assert_allclose(tv.numpy(), exp_sort_val[:, :8], atol=1e-6)
-            np.testing.assert_array_equal(ti.numpy(), exp_sort_idx[:, :8])
+            np.testing.assert_allclose(sv.numpy(force=True), exp_sort_val, atol=1e-6)
+            np.testing.assert_array_equal(si.numpy(force=True), exp_sort_idx)
+            np.testing.assert_allclose(tv.numpy(force=True), exp_sort_val[:, :8], atol=1e-6)
+            np.testing.assert_array_equal(ti.numpy(force=True), exp_sort_idx[:, :8])
             exp_lo_idx = np.argsort(x_np, axis=0)[:5]
             exp_lo_val = np.take_along_axis(x_np, exp_lo_idx, axis=0)
-            np.testing.assert_allclose(tv_lo.numpy(), exp_lo_val, atol=1e-6)
-            np.testing.assert_array_equal(ti_lo.numpy(), exp_lo_idx)
+            np.testing.assert_allclose(tv_lo.numpy(force=True), exp_lo_val, atol=1e-6)
+            np.testing.assert_array_equal(ti_lo.numpy(force=True), exp_lo_idx)
 
             # Stable sort tie-breaking must preserve input order for equal keys.
             tie = torch.tensor([[2.0, 1.0, 2.0, 1.0, 2.0, 0.0, 1.0, 0.0]], device="cuda")
             jt.sync_all(True)
             tsv, tsi = torch.sort(tie, dim=-1, descending=False, stable=True)
             assert tsv.is_finished and tsi.is_finished
-            np.testing.assert_array_equal(tsi.numpy(), np.array([[5, 7, 1, 3, 6, 0, 2, 4]], dtype=np.int64))
+            np.testing.assert_array_equal(tsi.numpy(force=True), np.array([[5, 7, 1, 3, 6, 0, 2, 4]], dtype=np.int64))
 
 
 def test_acl_eager_gather_and_scatter_inplace_fastpath():
@@ -473,7 +473,7 @@ def test_acl_eager_gather_and_scatter_inplace_fastpath():
 
             g = torch.gather(x, 1, gidx)
             assert g.is_finished
-            np.testing.assert_allclose(g.numpy(), np.take_along_axis(x_np, gidx_np, axis=1), atol=1e-6)
+            np.testing.assert_allclose(g.numpy(force=True), np.take_along_axis(x_np, gidx_np, axis=1), atol=1e-6)
 
             z = torch.zeros_like(x)
             z.scatter_add_(1, gidx, src)
@@ -481,12 +481,12 @@ def test_acl_eager_gather_and_scatter_inplace_fastpath():
             ref_add = np.zeros_like(x_np)
             for r in range(16):
                 np.add.at(ref_add[r], gidx_np[r], src_np[r])
-            np.testing.assert_allclose(z.numpy(), ref_add, atol=1e-5, rtol=1e-5)
+            np.testing.assert_allclose(z.numpy(force=True), ref_add, atol=1e-5, rtol=1e-5)
 
             z32 = torch.zeros_like(x)
             z32.scatter_add_(1, gidx32, src)
             assert z32.is_finished
-            np.testing.assert_allclose(z32.numpy(), ref_add, atol=1e-5, rtol=1e-5)
+            np.testing.assert_allclose(z32.numpy(force=True), ref_add, atol=1e-5, rtol=1e-5)
 
             d = x.clone()
             jt.sync_all(True)
@@ -495,7 +495,7 @@ def test_acl_eager_gather_and_scatter_inplace_fastpath():
             ref_sc = x_np.copy()
             for r in range(16):
                 ref_sc[r, sidx_np[r]] = src_np[r]
-            np.testing.assert_allclose(d.numpy(), ref_sc, atol=1e-6)
+            np.testing.assert_allclose(d.numpy(force=True), ref_sc, atol=1e-6)
 
         # Mutating an inference_mode tensor outside inference_mode must raise (decline eager).
         with torch.inference_mode():
@@ -700,7 +700,7 @@ def test_acl_eager_pending_zero_scatter_and_edges():
                 declined = jt.core._cuda_eager_scatter_inplace(pending_z, 1, idx, src, True)
                 assert declined is None
                 assert not pending_z.is_finished
-                np.testing.assert_array_equal(pending_z.numpy(), np.zeros((8, 16), dtype=np.float32))
+                np.testing.assert_array_equal(pending_z.numpy(force=True), np.zeros((8, 16), dtype=np.float32))
             # And under stock registry, pending-zero scatter_add_ takes eager zero_first path cleanly
             with jt.flag_scope(keep_graph=1):
                 pending_z2 = torch.zeros((8, 16), device="cuda", dtype=torch.float32)
@@ -710,14 +710,14 @@ def test_acl_eager_pending_zero_scatter_and_edges():
             ref_pz = np.zeros((8, 16), dtype=np.float32)
             for r in range(8):
                 np.add.at(ref_pz[r], idx_np[r], src_np[r])
-            np.testing.assert_allclose(pending_z2.numpy(), ref_pz, atol=1e-5)
+            np.testing.assert_allclose(pending_z2.numpy(force=True), ref_pz, atol=1e-5)
 
             # Expanded zero-stride reduction
             row = torch.tensor(x_np[:1, :], device="cuda", dtype=torch.float32)
             jt.sync_all(True)
             exp_x = row.expand(8, 16)
-            np.testing.assert_allclose(exp_x.mean(dim=0).numpy(), x_np[0], atol=1e-5)
-            np.testing.assert_allclose(exp_x.sum(dim=0).numpy(), x_np[0] * 8.0, atol=1e-4)
+            np.testing.assert_allclose(exp_x.mean(dim=0).numpy(force=True), x_np[0], atol=1e-5)
+            np.testing.assert_allclose(exp_x.sum(dim=0).numpy(force=True), x_np[0] * 8.0, atol=1e-4)
 
             # Reflected subtraction (__rsub__)
             m1 = x.mean()
@@ -737,7 +737,7 @@ def test_acl_eager_pending_zero_scatter_and_edges():
             sub = x.as_subclass(_TrackSub)
             sub_z = torch.zeros_like(sub)
             assert isinstance(sub_z, torch.Tensor)
-            np.testing.assert_allclose((sub + x).numpy(), x_np * 2.0, atol=1e-5)
+            np.testing.assert_allclose((sub + x).numpy(force=True), x_np * 2.0, atol=1e-5)
 
 
 def test_acl_eager_sdpa_diagnostics_and_toggles():

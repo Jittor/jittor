@@ -2,6 +2,8 @@ import math
 import operator
 import warnings
 
+from ..._dispatch_mode import _active_threads, any_torch_dispatch_mode_on_stack
+
 from jittor.nn.functional.interpolation import _interpolate_antialiased
 from jittor.nn.functional.loss import (
     _ce_cast_candidate, _ce_cast_input, _checked_class_target, _check_reduction,
@@ -80,6 +82,13 @@ def _rms_norm_inference_overridden(has_weight):
         _RMS_OVERRIDE_CACHE = (res_no_w, res_w)
     return res_w if has_weight else res_no_w
 
+def _normalize_padding_idx(padding_idx, rows):
+    index = int(padding_idx)
+    if not -rows <= index < rows:
+        raise AssertionError("Padding_idx must be within num_embeddings")
+    return index + rows if index < 0 else index
+
+
 def _embedding_compat(input, weight, padding_idx=None, max_norm=None,
                       norm_type=2.0, scale_grad_by_freq=False, sparse=False):
     from ...context import get_install_context
@@ -87,8 +96,10 @@ def _embedding_compat(input, weight, padding_idx=None, max_norm=None,
     target = ctx.target_namespace
     tensor_type = ctx.state["Var"]
     param_type = ctx.state.get("Parameter")
-    if (type(weight) not in (jt.Var, tensor_type, param_type)
-            or type(input) not in (jt.Var, tensor_type, param_type)):
+    dispatch = ((_active_threads and any_torch_dispatch_mode_on_stack())
+                or type(weight) not in (jt.Var, tensor_type, param_type)
+                or type(input) not in (jt.Var, tensor_type, param_type))
+    if dispatch:
         from ...wrapper_subclass import dispatch_torch_function, dispatch_torch_dispatch
         kw = {}
         if padding_idx is not None:
@@ -106,7 +117,19 @@ def _embedding_compat(input, weight, padding_idx=None, max_norm=None,
         )
         if handled:
             return res
-        aten_pad = -1 if padding_idx is None else int(padding_idx)
+    if padding_idx is not None:
+        padding_idx = _normalize_padding_idx(padding_idx, int(weight.shape[0]))
+    if dispatch:
+        if max_norm is not None:
+            # ATen embedding itself has no norm arguments. Renormalize the
+            # detached alias first so writes share the weight's version.
+            if not input.is_contiguous():
+                input = input.contiguous()
+            aten = target.ops.aten
+            aten.embedding_renorm_.default(
+                aten.detach.default(weight), input, float(max_norm), float(norm_type))
+            max_norm = None
+        aten_pad = -1 if padding_idx is None else padding_idx
         handled, res = dispatch_torch_dispatch(
             target.ops.aten.embedding.default,
             (weight, input, aten_pad, bool(scale_grad_by_freq), bool(sparse)),

@@ -31,6 +31,7 @@ EXTERN_LIB void init_acl_ops();
 void acl_eager_adamw_clear() noexcept;
 void acl_binary_scalar_pool_clear() noexcept;
 void acl_eager_sdpa_cache_clear() noexcept;
+void acl_eager_plans_clear() noexcept;
 
 namespace {
 
@@ -65,6 +66,7 @@ struct AclState {
     bool initialized = false;
     bool owns_acl_runtime = false;
     bool shutdown = false;
+    std::thread::id draining_thread;
     bool drained = false;
     bool resources_closed = false;
     bool finalized = false;
@@ -152,6 +154,13 @@ void initialize_locked() {
     auto& owner = state();
     std::lock_guard<std::recursive_mutex> guard(owner.mutex);
     USER_CHECK(!owner.shutdown) << "ACL backend has been shut down";
+    if (owner.draining_thread != std::thread::id{}) {
+        // Workspace deallocation can query the current device. Only the
+        // draining thread may do so, without republishing the fast path.
+        USER_CHECK(owner.draining_thread == std::this_thread::get_id())
+            << "ACL backend is shutting down";
+        return;
+    }
     if (owner.initialized) { publish_fast_state(true, owner.count); return; }
     bool owned_init = false;
     {
@@ -939,7 +948,7 @@ void free_memory(int device, BackendMemoryKind kind, void* pointer) {
         auto found = owner.memory.find(pointer);
         USER_CHECK(found != owner.memory.end() && found->second.device == device && found->second.kind == kind)
             << "ACL allocation does not belong to this device and memory kind";
-        if (owner.shutdown && !owner.drained) return;
+        if (owner.draining_thread != std::thread::id{} && !owner.drained) return;
         // Pinned host storage can be the endpoint of copies on any device,
         // independently of which device owned its allocation request.
         if (kind == BackendMemoryKind::Pinned)
@@ -1203,11 +1212,12 @@ void shutdown_acl_backend() noexcept {
     if (!owner) return;
     {
         std::lock_guard<std::recursive_mutex> guard(owner->mutex);
-        if (!owner->initialized || owner->shutdown) return;
-        owner->shutdown = true;
-        // Retire the lock-free answers first: from here every hot-path caller
-        // takes the locked path again and raises on the shut-down check.
-        publish_fast_state(false, 0);
+        if (!owner->initialized || owner->shutdown ||
+                owner->draining_thread != std::thread::id{}) return;
+        owner->draining_thread = std::this_thread::get_id();
+        // Gate new entrants, but keep the count available to the draining
+        // thread for the device checks performed by the allocator.
+        publish_fast_state(false, owner->count);
         forget_fast_compute_streams();
         touched_device_mask.store(0, std::memory_order_release);
         // Retires every thread's cached device, so a post-shutdown query goes
@@ -1222,20 +1232,33 @@ void shutdown_acl_backend() noexcept {
         report_acl(status, "drain ACL stream");
         if (status != ACL_SUCCESS) drained = false;
     }
+    if (drained) {
+        {
+            std::lock_guard<std::recursive_mutex> guard(owner->mutex);
+            owner->drained = true;
+        }
+        // Allocator callbacks may query ACL state. Do not hold the state
+        // mutex across workspace release, or publish shutdown before it.
+        release_all_acl_workspaces();
+    }
+    {
+        std::lock_guard<std::recursive_mutex> guard(owner->mutex);
+        owner->shutdown = true;
+        publish_fast_state(false, 0);
+        forget_fast_compute_streams();
+        device_epoch.fetch_add(1, std::memory_order_acq_rel);
+    }
     if (!drained) {
         acl_async_transfer_shutdown(false);
         std::fprintf(stderr, "ACL shutdown retained resources because stream drain failed\n");
         return;
     }
-    // Workspace cleanup may return raw cached blocks to the provider. Let
-    // those frees run, but defer finalization until all stream resources close.
-    owner->drained = true;
-    release_all_acl_workspaces();
     release_all_acl_foreach_coefficients();
     acl_async_transfer_shutdown();
     acl_eager_adamw_clear();
     acl_binary_scalar_pool_clear();
     acl_eager_sdpa_cache_clear();
+    acl_eager_plans_clear();
     for (const auto& stream : owner->streams) {
         report_acl(aclrtSetDevice(stream.second.device), "select ACL unsubscribe device");
         if (stream.second.subscribed)
@@ -1255,7 +1278,6 @@ void shutdown_acl_backend() noexcept {
     owner->events.clear();
     owner->streams.clear();
     owner->compute.clear();
-    owner->drained = true;
     owner->resources_closed = true;
     finalize_if_unused();
     } catch (const std::exception& error) {

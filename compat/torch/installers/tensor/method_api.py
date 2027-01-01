@@ -10,7 +10,7 @@ from ..._dispatch_mode import _active_threads
 from ...context import get_install_context
 from ...tensor_object_state import TensorObjectState as _TensorObjectState
 from ...tensor_layout import (
-    CHANNELS_LAST_3D, copy_channels_last_3d, is_channels_last_3d, suggests_channels_last_3d,
+    CHANNELS_LAST_3D, copy_channels_last_3d, is_channels_last_3d, suggests_channels_last,
 )
 from ...amp import _autocast_state, _preserve_autocast_arithmetic, _cuda_autocast_fp32_input
 from ...types import _argument_type_name, _dtype_arg
@@ -3050,11 +3050,14 @@ def _data_set(self, value):
 
 
 
-def _to_channels_last_3d(source, result, copy):
-    if result is source and not copy and suggests_channels_last_3d(result):
+def _to_channels_last(source, result, copy, fmt):
+    if result is source and not copy and suggests_channels_last(result, fmt):
         return result
     with _new_scope(result, None):
-        return copy_channels_last_3d(result)
+        if fmt == CHANNELS_LAST_3D:
+            return copy_channels_last_3d(result)
+        physical = result._storage_permute((0, 2, 3, 1))
+        return _NativeVar.copy(physical, False)._storage_permute((0, 3, 1, 2))
 
 
 _FAST_REAL_DTYPES = frozenset((
@@ -3063,7 +3066,90 @@ _FAST_REAL_DTYPES = frozenset((
 ))
 
 
+def _parse_tensor_to(args, kwargs):
+    """Bind Tensor.to's other, dtype and device/dtype overloads before dispatch."""
+    options = dict(kwargs)
+    if args:
+        first = args[0]
+        if isinstance(first, _NativeVar):
+            fields = ("other", "non_blocking", "copy")
+        elif (isinstance(first, _owner.dtype)
+              or (type(first) is type and first in _PYTHON_SCALAR_DTYPES)
+              or (isinstance(first, str) and first.replace("torch.", "") in _owner.dtype._registry)):
+            fields = ("dtype", "non_blocking", "copy")
+        else:
+            fields = ("device", "dtype", "non_blocking", "copy")
+        if len(args) > len(fields):
+            raise TypeError("to() received too many positional arguments")
+        for name, value in zip(fields, args):
+            if name in options:
+                raise TypeError(f"to() got multiple values for argument '{name}'")
+            options[name] = value
+
+    other = options.pop("other", None)
+    if other is not None:
+        if not isinstance(other, _NativeVar) or "device" in options or "dtype" in options:
+            raise TypeError("to(other) requires a tensor and no device or dtype")
+        dev, dt = other.device, other.dtype
+    else:
+        dev, dt = options.pop("device", None), options.pop("dtype", None)
+    non_blocking = options.pop("non_blocking", False)
+    copy = options.pop("copy", False)
+    fmt = options.pop("memory_format", None)
+    if options:
+        raise TypeError("to() got an unexpected keyword argument %r" % sorted(options)[0])
+    if not isinstance(non_blocking, bool) or not isinstance(copy, bool):
+        raise TypeError("to() requires boolean non_blocking and copy arguments")
+    if dt is not None and not isinstance(dt, _owner.dtype):
+        if type(dt) is type and dt in _PYTHON_SCALAR_DTYPES:
+            dt = _PYTHON_SCALAR_DTYPES[dt]
+        if isinstance(dt, str):
+            dt = _owner.dtype._registry.get(dt.replace("torch.", ""))
+        if not isinstance(dt, _owner.dtype):
+            raise TypeError("to() expected dtype to be a torch.dtype")
+    if dev is not None:
+        if _owner._is_index(dev):
+            dev = _owner.device(dev)
+        else:
+            dev = _normalize_device_arg(dev, "torch.Tensor.to")
+            if not isinstance(dev, _owner.device):
+                dev = (_owner.device(dev) if isinstance(dev, str)
+                       else _owner.device(dev.type, getattr(dev, "index", None)))
+        if dev.type in ("cuda", "npu") and dev.index is None:
+            dev = _owner.device(dev.type, max(int(_owner.jt.core.current_device()), 0))
+    return dev, dt, non_blocking, copy, fmt
+
+
+def _dispatch_to_copy(self, parsed):
+    from ...wrapper_subclass import dispatch_public_op
+    dev, dt, non_blocking, copy, fmt = parsed
+    if (not copy and (dt is None or dt == self.dtype)
+            and (dev is None or dev == self.device)):
+        if (fmt in (None, "preserve_format")
+                or (fmt == "contiguous_format" and _api_is_contiguous(self))
+                or (fmt in ("channels_last", CHANNELS_LAST_3D)
+                    and suggests_channels_last(self, fmt))):
+            return False, None
+    options = {}
+    if dev is not None:
+        options["device"] = dev
+    if dt is not None:
+        options["dtype"] = dt
+    if non_blocking:
+        options["non_blocking"] = True
+    if fmt is not None:
+        options["memory_format"] = fmt
+    return dispatch_public_op("_to_copy", (self,), options)
+
+
 def _to(self, *args, **kwargs):
+    parsed = None
+    if _active_threads or (type(self) is not _owner._DENSE_TYPE
+                           and getattr(type(self), "__torch_dispatch__", None) is not None):
+        parsed = _parse_tensor_to(args, kwargs)
+        handled, result = _dispatch_to_copy(self, parsed)
+        if handled:
+            return result
     d = getattr(self, "__dict__", None)
     is_meta = getattr(self, "_is_meta", False)
     plain_dict = not d
@@ -3106,6 +3192,13 @@ def _to(self, *args, **kwargs):
                 placement = self.placement_backend
                 if arg0 == "cpu" and placement == 0:
                     return self
+                # Plain ACL transfers need neither dtype conversion nor
+                # layout parsing. Keep the regular device-copy graph nodes.
+                if placement == 2 and arg0 == "cpu":
+                    return _owner._make_cpu_resident(self)
+                if (placement == 0 and arg0 == "npu"
+                        and _owner.jt.compiler.has_acl):
+                    return _owner._make_cuda_resident(self, force=True, device=arg0)
                 if placement > 0 and self.location() != "cpu":
                     if arg0 == "cuda":
                         if int(self.device_id) == max(int(_owner.jt.core.current_device()), 0):
@@ -3257,67 +3350,8 @@ def _to(self, *args, **kwargs):
                 and not getattr(other, "_is_meta", False)
                 and (placement == 0 or self.location() != "cpu")):
             return self
-    ds = None
-    dev = None
-    copy = bool(kwargs.get("copy", False))
-    memory_format = kwargs.get("memory_format")
-    # The keyword form accepts accelerator indices, strings, and device objects.
-    if "device" in kwargs and kwargs["device"] is not None:
-        dev = _normalize_device_arg(kwargs["device"], "torch.Tensor.to")
-    # Only the two keywords that can *carry* a device or a dtype join the
-    # positional scan. Sweeping every keyword value into it dragged
-    # `memory_format="contiguous_format"` through the string branch below,
-    # where an unrecognised string is now an error rather than a silent drop.
-    _KNOWN_TO_KEYWORDS = ("device", "dtype", "non_blocking", "copy",
-                          "memory_format")
-    unknown = [name for name in kwargs if name not in _KNOWN_TO_KEYWORDS]
-    if unknown:
-        raise TypeError("to() got an unexpected keyword argument %r"
-                        % (sorted(unknown)[0],))
-    if "dtype" in kwargs and kwargs["dtype"] is not None:
-        raw_dt = kwargs["dtype"]
-        if isinstance(raw_dt, _owner.dtype):
-            ds = raw_dt.name
-        elif type(raw_dt) is type and raw_dt in _PYTHON_SCALAR_DTYPES:
-            ds = _PYTHON_SCALAR_DTYPES[raw_dt]
-        elif isinstance(raw_dt, str) and raw_dt.replace("torch.", "") in _owner.dtype._registry:
-            ds = raw_dt.replace("torch.", "")
-        else:
-            raise TypeError("to() expected dtype to be a torch.dtype, got %r" % (raw_dt,))
-    for a in args:
-        if isinstance(a, _owner.dtype):
-            ds = a.name
-        elif isinstance(a, _owner.device):
-            dev = _normalize_device_arg(a, "torch.Tensor.to")
-        elif isinstance(a, _NativeVar):
-            # .to(other) copies other's dtype AND device.
-            ds = _jittor_dtype_name(a.dtype)
-            dev = a.device
-        elif type(a) is type and a in _PYTHON_SCALAR_DTYPES:
-            # `.to(int)` is torch's int64; it used to match no branch and be dropped.
-            ds = _PYTHON_SCALAR_DTYPES[a]
-        elif _owner._is_index(a):
-            # A bare int can only mean a device index, and it used to match none
-            # of these branches and be **dropped**: `.to(1)` returned the tensor
-            # unchanged, so a fresh tensor stayed wherever it was built -- the
-            # ambient device -- and a caller that asked for cuda:1 got cuda:0
-            # with no error. That is the same silent misplacement this shim has
-            # been fixing one entry point at a time (`*_like`, `new_*`,
-            # `torch.arange(..., device=...)`), and on a rank whose ambient
-            # device is not the tensor's it is an illegal address waiting for a
-            # consumer that indexes with it. torch raises on an int here; being
-            # more useful than the reference is fine, silently ignoring the
-            # argument is not.
-            # `numbers.Integral` rather than `int`, so a numpy integer -- what
-            # `np.arange(world_size)[rank]` or a parsed config gives you -- is
-            # read the same way instead of falling off the end of the chain.
-            dev = "cuda:%d" % int(a)
-        elif isinstance(a, str):
-            bare = a.replace("torch.", "")
-            if bare in _owner.dtype._registry:
-                ds = bare
-            else:
-                dev = _normalize_device_arg(a, "torch.Tensor.to")
+    dev, dt, _, copy, memory_format = parsed or _parse_tensor_to(args, kwargs)
+    ds = dt.name if dt is not None else None
     if dev is None:
         dev = self.device
     is_meta = getattr(self, "_is_meta", False)
@@ -3328,8 +3362,10 @@ def _to(self, *args, **kwargs):
             raise NotImplementedError(
                 "to supports preserve_format, contiguous_format, channels_last and channels_last_3d"
             )
-    elif memory_format not in (None, "preserve_format", "contiguous_format", CHANNELS_LAST_3D):
-        raise NotImplementedError("to supports preserve_format, contiguous_format and channels_last_3d")
+    elif (memory_format not in (None, "preserve_format", "contiguous_format", CHANNELS_LAST_3D)
+          and not (memory_format == "channels_last" and self.ndim == 4)):
+        raise NotImplementedError("to supports preserve_format, contiguous_format, "
+                                  "channels_last (4D) and channels_last_3d")
     if is_meta and not target_meta:
         raise NotImplementedError("Cannot copy out of meta tensor; no data!")
     if target_meta:
@@ -3354,7 +3390,7 @@ def _to(self, *args, **kwargs):
         if getattr(self, "_torch_0d", False):
             out._torch_0d = True
         return out
-    channels_last = memory_format == CHANNELS_LAST_3D
+    channels_last = memory_format in ("channels_last", CHANNELS_LAST_3D)
     contiguous_fmt = memory_format == "contiguous_format"
     skip_clone = channels_last or (contiguous_fmt and not is_meta and not self.is_contiguous())
     out = self.clone() if copy and not skip_clone else self
@@ -3374,7 +3410,7 @@ def _to(self, *args, **kwargs):
             out = _owner._make_cuda_resident(out, force=True, device=dev)
             if contiguous_fmt and not is_meta and not out.is_contiguous():
                 out = out.contiguous()
-            return _to_channels_last_3d(self, out, copy) if channels_last else out
+            return _to_channels_last(self, out, copy, memory_format) if channels_last else out
         out = _owner._make_cuda_resident(out, force=True, device=dev)
         if contiguous_fmt and not is_meta and not out.is_contiguous():
             out = out.contiguous()
@@ -3382,7 +3418,7 @@ def _to(self, *args, **kwargs):
             out._torch_0d = True
     if getattr(self, "_torch_0d", False):
         out._torch_0d = True
-    return _to_channels_last_3d(self, out, copy) if channels_last else out
+    return _to_channels_last(self, out, copy, memory_format) if channels_last else out
 
 
 

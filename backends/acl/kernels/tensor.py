@@ -342,9 +342,16 @@ def embedding_acl(
             return None
         if padding_idx >= num_embeddings:
             return None
+    if num_embeddings == 0 and input.numel():
+        raise IndexError("embedding index out of range for empty weight")
     fast = getattr(EmbeddingACL, "_acl_fast_emit", None)
     if fast is not None and (getattr(jt.flags, "no_grad", 0) or weight.is_stop_grad()):
         return fast(input, weight)
+    if fast is not None and input._storage_is_contiguous() and weight._storage_is_contiguous():
+        from .ops.embedding_op import embedding_training_acl
+        result = embedding_training_acl(input, weight, padding_idx)
+        if result is not None:
+            return result
     return EmbeddingACL(padding_idx, scale_grad_by_freq)(input, weight)
 
 

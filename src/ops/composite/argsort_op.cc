@@ -114,6 +114,22 @@ ArgsortOp::ArgsortOp(Var* x, int dim, bool descending, NanoString dtype, bool st
 VarPtr ArgsortOp::get_grad(Var* out, Var* dout, Var* v, int v_index, int dim, Var* y) {
     // Do not have grad to extras input
     if (v_index) return nullptr;
+#ifdef IS_ACL
+    if (construction_target_backend(v) == BackendId::Acl) {
+        // The permutation is the only indirect axis. Express all other
+        // coordinates directly so ACL can lower this to a single scatter
+        // without materializing index grids or a multi-extra reduction.
+        vector<string> mapping;
+        string permutation = "@e0(";
+        for (int i = 0; i < v->shape.size(); ++i) {
+            mapping.emplace_back("i" + S(i));
+            if (i) permutation += ',';
+            permutation += mapping.back();
+        }
+        mapping[dim] = permutation + ')';
+        return make_reindex_reduce(dout, ns_add, v->shape, move(mapping), {}, {y});
+    }
+#endif
     vector<VarPtr> indexes;
     vector<Var*> indexes_;
     vector<string> indexes__;
@@ -149,10 +165,10 @@ VarPtr ArgsortOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 
 void ArgsortOp::infer_shape() {
     USER_CHECKop(dim,>=,0) << "Invalid dim for argsort op: dim out of range, expected dim in ["
-        >> -(int)x->shape.size() >> ", " >> (int)x->shape.size()-1
+        >> -(int)x->shape.size() >> ", " >> ((int)x->shape.size()-1)
         >> "] for input with shape" << x->shape >> ".";
     USER_CHECKop(dim,<,(int)x->shape.size()) << "Invalid dim for argsort op: dim out of range, expected dim in ["
-        >> -(int)x->shape.size() >> ", " >> (int)x->shape.size()-1
+        >> -(int)x->shape.size() >> ", " >> ((int)x->shape.size()-1)
         >> "] for input with shape" << x->shape >> ".";
     y->set_shape(x->shape);
     y_key->set_shape(x->shape);

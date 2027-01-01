@@ -607,7 +607,8 @@ def cross_entropy_loss_acl(output, target, weight=None, ignore_index=None,
     classes = int(output.shape[1])
     if classes <= 0 or int(output.shape[0]) <= 0:
         return None
-    target = target.reshape((-1,))
+    if target.ndim != 1:
+        target = target.reshape((-1,))
     if int(target.shape[0]) != int(output.shape[0]):
         return None
 
@@ -643,7 +644,10 @@ def cross_entropy_loss_acl(output, target, weight=None, ignore_index=None,
     # [0, C), ignoreIndex included, so the label reaching it is masked to 0 and
     # the weighting is applied to the per-sample loss it returns.
     valid = jt.logical_and(target >= 0, target < classes)
-    if ignore_index is not None:
+    # Out-of-range integer sentinels are already excluded. In particular,
+    # comparing an int64 target to a negative scalar also stages a cast.
+    if ignore_index is not None and (
+            not isinstance(ignore_index, int) or 0 <= ignore_index < classes):
         valid = jt.logical_and(valid, target != ignore_index)
     # jittor's frontend accepts either label width, but aclnn's
     # CrossEntropyLoss takes DT_INT64 only: CANN 9.0.0 rejects a DT_INT32

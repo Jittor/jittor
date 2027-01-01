@@ -75,7 +75,22 @@ def _lift_fresh(value):
     return value
 
 
+def _embedding_renorm_(weight, indices, max_norm, norm_type):
+    from jittor._runtime.dispatch import select_kernel
+    from jittor.nn.functional.embedding import _renorm_rows
+
+    if not indices.numel() or not weight.shape[1]:
+        weight._bump_inplace_version()
+        return weight
+    with jt.no_grad():
+        rows = select_kernel("nn.embedding_renorm_indices", indices)(indices)
+        _renorm_rows(weight, rows, max_norm, norm_type)
+    return weight
+
+
 def _resolve_aten_eager_locked(torch_module, name):
+    if name == "embedding_renorm_":
+        return ("func", torch_module, _embedding_renorm_)
     if name == "lift_fresh":
         return ("func", torch_module, _lift_fresh)
     if name not in SIGNATURES:

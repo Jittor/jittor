@@ -12,6 +12,14 @@
 #include "runtime/device.h"
 #include "runtime/backend.h"
 #include "mem/swap.h"
+#ifdef IS_ACL
+#include "core/var_holder.h"
+#include "runtime/async_exec.h"
+#include "runtime/executor_entry.h"
+#include "runtime/profiler/profiler.h"
+#include "runtime/profiler/step_trace.h"
+#include "runtime/runtime.h"
+#endif
 
 namespace jittor {
 
@@ -191,7 +199,59 @@ void DeviceCopyOp::run() {
     backend_copy(y->mem_ptr, target, x->mem_ptr, source, x->size, true);
 }
 
+#ifdef IS_ACL
+DECLARE_RUNTIME_FLAG(bool, no_grad);
+DECLARE_FLAG(int, keep_graph);
+
+// Finished, explicitly placed inputs need no graph traversal to perform a
+// blocking host transfer. Allocate the final destination directly, especially
+// for D2H where DeviceCopyOp may otherwise replace a temporary device buffer.
+static VarPtr try_acl_host_copy(Var* x, int device) {
+    if (!runtime_flag_no_grad() || !runtime_use_cuda() || keep_graph || save_mem ||
+            profiler_enable || step_trace_active() || graph_capture_active() ||
+            state_capture_active() || async_exec_inflight.load(std::memory_order_acquire) ||
+            accelerator_backend_id() != BackendId::Acl || device < -1 ||
+            !x->placement.explicit_backend || !x->is_finished() || !x->mem_ptr ||
+            !x->allocator || x->num <= 0 || !x->is_contiguous() || x->is_meta ||
+            x->flag(VarFlags::_execution_failed) || x->borrowed_storage)
+        return {};
+    const bool to_host = device == -1;
+    const auto src = allocation_device(x->allocator);
+    const auto dst = to_host ? Device{BackendId::Cpu, 0} : Device{BackendId::Acl, device};
+    if (src.backend != (to_host ? BackendId::Acl : BackendId::Cpu) ||
+            x->placement.device.backend != src.backend ||
+            (to_host && x->placement.device.index != src.index) ||
+            (to_host ? src.index : device) != current_device())
+        return {};
+    ExecutorEntryScope entry{ExecutorEntryScope::NonBlocking{}};
+    if (!entry.owns) return {};
+
+    VarPtr source(x);  // The blocking backend copy may release the GIL.
+    VarPtr result(x->shape, x->dtype());
+    Allocation buf(to_host ? cpu_allocator : get_allocator(dst, false), x->size);
+    adopt_var_allocation(result.ptr, buf);
+    result->placement = TensorPlacement(dst);
+    const auto scoped = current_tensor_placement();
+    result->device_id = to_host
+        ? (scoped.explicit_backend && scoped.device.backend == BackendId::Cpu ? -1 : src.index)
+        : device;
+    result->set_flag(VarFlags::_host_resident, to_host);
+    result->set_flag(VarFlags::_placement_published);
+    result->set_flag(VarFlags::_is_scalar, x->flag(VarFlags::_is_scalar));
+    result->set_flag(VarFlags::_is_constant, x->flag(VarFlags::_is_constant));
+    if (x->name.ptr) result->name = x->name;
+    result->set_stop_grad();
+    if (to_host) backend_synchronize(src);
+    backend_copy(result->mem_ptr, dst, source->mem_ptr, src, result->size, !to_host);
+    result->finish_pending_liveness();
+    return result;
+}
+#endif
+
 VarPtr device_copy(Var* x, int device) {
+#ifdef IS_ACL
+    if (auto result = try_acl_host_copy(x, device)) return result;
+#endif
     return make_device_copy(x, device);
 }
 

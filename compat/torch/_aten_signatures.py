@@ -355,6 +355,9 @@ _ops("embedding", "",
      default='Tensor weight, Tensor indices, SymInt padding_idx=-1, bool scale_grad_by_freq=False, bool sparse=False',
      out='Tensor weight, Tensor indices, SymInt padding_idx=-1, bool scale_grad_by_freq=False, bool sparse=False, *, Tensor out',
 )
+_ops("embedding_renorm_", "default",
+     default='Tensor self, Tensor indices, float max_norm, float norm_type',
+)
 _ops("embedding_bag", "",
      default='Tensor weight, Tensor indices, Tensor offsets, bool scale_grad_by_freq=False, int mode=0, bool sparse=False, Tensor? per_sample_weights=None, bool include_last_offset=False',
      padding_idx='Tensor weight, Tensor indices, Tensor offsets, bool scale_grad_by_freq, int mode, bool sparse, Tensor? per_sample_weights, bool include_last_offset, int? padding_idx',

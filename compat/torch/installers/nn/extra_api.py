@@ -2087,7 +2087,7 @@ def embedding_execute(self, x):
             "embedding", self.weight, x, self.padding_idx, self.max_norm,
             self.norm_type, self.scale_grad_by_freq, self.sparse,
         )
-    if getattr(self, "sparse", False):
+    if (_active_threads and any_torch_dispatch_mode_on_stack()) or getattr(self, "sparse", False):
         target = get_install_context(jt).target_namespace
         return target.nn.functional.embedding(
             x, self.weight, self.padding_idx, self.max_norm,
@@ -2119,6 +2119,9 @@ def embedding_init(self, num_embeddings, embedding_dim, padding_idx=None,
 
     _context = get_install_context(jt)
     _torch_target = _context.target_namespace
+    if padding_idx is not None:
+        from .functional import _normalize_padding_idx
+        padding_idx = _normalize_padding_idx(padding_idx, num_embeddings)
     native_embedding_init = _context.state["nn_extra_native"]['native_embedding_init']
     needs_initialization = _weight is None
     if dtype is not None:

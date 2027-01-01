@@ -19,8 +19,19 @@
 #include <aclnnop/aclnn_flash_attention_score.h>
 #include <aclnnop/aclnn_group_norm.h>
 #include <aclnnop/aclnn_scatter.h>
+#if defined(__has_include)
+#if __has_include(<aclnnop/aclnn_scatter_add.h>)
+#include <aclnnop/aclnn_scatter_add.h>
+#define JT_ACL_HAS_SCATTER_ADD 1
+#endif
+#endif
 #include <aclnnop/aclnn_topk.h>
+#if __has_include(<aclnnop/aclnn_sort.h>)
+#include <aclnnop/aclnn_sort.h>
+#else
 #include <aclnnop/level2/aclnn_sort.h>
+#endif
+#include <memory>
 #include <cmath>
 #include <cstdio>
 #include <algorithm>
@@ -158,14 +169,29 @@ inline const AclOpFunctions* cached_binary_entry(int op_id) {
     return table[op_id];
 }
 
+struct ExecutorDeleter {
+    void operator()(aclOpExecutor* executor) const noexcept {
+        auto status = aclDestroyAclOpExecutor(executor);
+        if (status != ACL_SUCCESS)
+            std::fprintf(stderr, "ACL executor destruction failed (%d)\n", int(status));
+    }
+};
+using ExecutorOwner = std::unique_ptr<aclOpExecutor, ExecutorDeleter>;
+
+// A one-shot executor transfers to CANN at phase two. Until then it belongs
+// to the caller, including when workspace allocation or stream lookup throws.
 inline bool launch_acl_checked(
     aclnnStatus ws_ret,
     uint64_t ws_size,
     aclOpExecutor* executor,
-    AclOpFunctions::Execute launcher) {
+    AclOpFunctions::Execute launcher, bool repeatable = false) {
+    ExecutorOwner pending(repeatable ? nullptr : executor);
     if (ws_ret != ACL_SUCCESS) return false;
     if (ws_size > 0) mallocWorkSpace(ws_size);
-    aclnnStatus launch_ret = launcher(ws_size > 0 ? workspaceAddr : nullptr, ws_size, executor, aclstream);
+    auto* workspace = ws_size > 0 ? workspaceAddr : nullptr;
+    auto stream = aclstream;
+    pending.release();
+    aclnnStatus launch_ret = launcher(workspace, ws_size, executor, stream);
     if (launch_ret != ACL_SUCCESS) {
         LOGf << "ACL eager op launch failed, return code " << launch_ret
              << " " << acl_error_to_string(launch_ret);
@@ -643,6 +669,10 @@ inline bool is_acl_order_dtype(NanoString dt) {
     return false;
 }
 
+inline bool is_acl_capability_rejection(aclnnStatus status) {
+    return status == 161002 || status == 561003 || status == 561112;
+}
+
 inline bool is_acl_scatter_dtype(NanoString dt) {
     if (dt == ns_float32 || dt == ns_float16 || dt == ns_int32 || dt == ns_int64)
         return true;
@@ -748,7 +778,144 @@ CausalMaskCache& sdpa_causal_mask_cache() {
     return *cache;
 }
 
+// One last-dimension FP32 plan per launcher on 910B. Only metadata and CANN
+// descriptors survive a call. Rebind all three addresses before each launch.
+// The caller validated contiguous ND storage and the output shapes, so the
+// input shape, k (zero for sort) and two options determine all descriptors.
+struct OrderPlan {
+    aclOpExecutor* executor = nullptr;
+    aclTensor* tensors[3] = {};
+    uint64_t bytes = 0;
+    int device = -1;
+    aclrtStream stream = nullptr;
+    NanoVector shape;
+    int64_t k = 0;
+    bool descending = false;
+    bool sorted_or_stable = false;
+
+    OrderPlan() = default;
+    OrderPlan(const OrderPlan&) = delete;
+    OrderPlan& operator=(const OrderPlan&) = delete;
+    ~OrderPlan() {
+        if (executor) {
+            auto status = aclDestroyAclOpExecutor(executor);
+            if (status != ACL_SUCCESS)
+                std::fprintf(stderr, "ACL order executor destruction failed (%d)\n", int(status));
+        }
+        for (auto* tensor : tensors) {
+            if (!tensor) continue;
+            auto status = aclDestroyTensor(tensor);
+            if (status != ACL_SUCCESS)
+                std::fprintf(stderr, "ACL order tensor destruction failed (%d)\n", int(status));
+        }
+    }
+};
+
+// Backend teardown owns the slots. In particular, do not run a static
+// executor destructor after the ACL runtime has gone away.
+struct OrderPlans {
+    std::unique_ptr<OrderPlan> sort, topk;
+};
+std::mutex order_mutex;
+OrderPlans* order_plans = nullptr;
+
+bool launch_order(Var* x, Var* values, Var* indices, int dim, int64_t k,
+                  bool descending, bool sorted_or_stable) {
+    auto launch = k ? aclnnTopk : aclnnSort;
+    static const bool is_910b = std::strncmp(acl_soc_name(), "Ascend910B", 10) == 0;
+    // CANN uses a copy for singleton axes. That executor cannot be made
+    // repeatable (561000 on CANN 9.1.1), so launch it once as usual.
+    // A detached contiguous slice can still start inside an allocation.
+    // CANN's repeatable address setters require all bindings aligned to 32 B.
+    const auto addresses = reinterpret_cast<uintptr_t>(x->mem_ptr) |
+                           reinterpret_cast<uintptr_t>(values->mem_ptr) |
+                           reinterpret_cast<uintptr_t>(indices->mem_ptr);
+    const bool cache = is_910b && x->dtype() == ns_float32 && x->shape[dim] > 1 &&
+                       dim + 1 == static_cast<int>(x->shape.size()) && !(addresses & 31);
+    const char* op = k ? "aclnnTopk" : "aclnnSort";
+    std::unique_lock<std::mutex> lock(order_mutex, std::defer_lock);
+    std::unique_ptr<OrderPlan>* slot = nullptr;
+    if (cache) {
+        lock.lock();
+        if (!order_plans) order_plans = new OrderPlans;
+        slot = k ? &order_plans->topk : &order_plans->sort;
+        auto* p = slot->get();
+        if (p && p->device == acl_runtime_current_device() && p->stream == aclstream &&
+                p->shape == x->shape && p->k == k && p->descending == descending &&
+                p->sorted_or_stable == sorted_or_stable) {
+            // Unpublish before mutation. Any exception destroys the plan
+            // rather than exposing partially rebound or failed state.
+            auto active = std::move(*slot);
+            auto status = aclSetInputTensorAddr(p->executor, 0, p->tensors[0], x->mem_ptr);
+            if (status == ACL_SUCCESS)
+                status = aclSetOutputTensorAddr(p->executor, 0, p->tensors[1], values->mem_ptr);
+            if (status == ACL_SUCCESS)
+                status = aclSetOutputTensorAddr(p->executor, 1, p->tensors[2], indices->mem_ptr);
+            USER_CHECK(status == ACL_SUCCESS) << op << "address update failed" << status;
+            if (!launch_acl_checked(status, p->bytes, p->executor, launch, true)) return false;
+            *slot = std::move(active);
+            return true;
+        }
+    }
+
+    AclScratchGuard guard{acl_scratch_acquire()};
+    auto& pool = guard.s->descriptors;
+    ScopedRecycledTensor input{&pool, nullptr}, output{&pool, nullptr}, index{&pool, nullptr};
+    auto acquire = [&](Var* var, ScopedRecycledTensor& desc) {
+        std::vector<int64_t> shape(var->shape.size());
+        for (size_t i = 0; i < shape.size(); ++i) shape[i] = var->shape[i];
+        auto status = AcquireAclTensor(pool, shape, var->mem_ptr, var->size,
+                                       get_dtype(var->dtype()), &desc.tensor);
+        USER_CHECK(status == ACL_SUCCESS) << "ACL order descriptor creation failed" << status;
+    };
+    acquire(x, input);
+    acquire(values, output);
+    acquire(indices, index);
+
+    std::unique_ptr<OrderPlan> plan;
+    if (cache) {
+        plan.reset(new OrderPlan);
+        plan->device = acl_runtime_current_device();
+        plan->stream = aclstream;
+        plan->shape = x->shape;
+        plan->k = k;
+        plan->descending = descending;
+        plan->sorted_or_stable = sorted_or_stable;
+    }
+    uint64_t bytes = 0;
+    aclOpExecutor* executor = nullptr;
+    auto status = k
+        ? aclnnTopkGetWorkspaceSize(input.tensor, k, dim, descending, sorted_or_stable,
+                                    output.tensor, index.tensor, &bytes, &executor)
+        : aclnnSortGetWorkspaceSize(input.tensor, sorted_or_stable, dim, descending,
+                                    output.tensor, index.tensor, &bytes, &executor);
+    ExecutorOwner pending(executor);
+    if (status != ACL_SUCCESS) {
+        // Decline only known parameter/kernel capability rejections.
+        if (is_acl_capability_rejection(status)) return false;
+        USER_CHECK(false) << op << "workspace query failed" << status;
+    }
+    if (!cache) return launch_acl_checked(status, bytes, pending.release(), launch);
+    status = aclSetAclOpExecutorRepeatable(executor);
+    USER_CHECK(status == ACL_SUCCESS) << op << "repeatable setup failed" << status;
+    plan->executor = pending.release();
+    plan->bytes = bytes;
+    plan->tensors[0] = input.tensor;
+    plan->tensors[1] = output.tensor;
+    plan->tensors[2] = index.tensor;
+    input.tensor = output.tensor = index.tensor = nullptr;
+    if (!launch_acl_checked(status, bytes, executor, launch, true)) return false;
+    *slot = std::move(plan);
+    return true;
+}
+
 } // namespace
+
+void acl_eager_plans_clear() noexcept {
+    std::lock_guard<std::mutex> lock(order_mutex);
+    delete order_plans;
+    order_plans = nullptr;
+}
 
 void acl_eager_sdpa_cache_clear() noexcept {
     if (!g_sdpa_mask_cache_created.load(std::memory_order_acquire)) return;
@@ -796,19 +963,62 @@ bool acl_eager_scatter_inplace(
     if (AcquireAclTensor(pool, idx_sh, src->mem_ptr, src->size, acl_dt, &src_t.tensor, false, nullptr) != ACL_SUCCESS)
         return false;
 
+#if defined(JT_ACL_HAS_SCATTER_ADD)
+    // Keep sparse updates on InplaceScatter. The extra destination buffer
+    // for the dense kernel should never be larger than the source.
+    if (is_add && dt == ns_float32 && src->num >= dst->num && acl_soc_supports_scatter_add()) {
+        // ScatterAdd has a dedicated reduction kernel. Its self and output
+        // must not alias. For a pending zero, initialize the temporary as
+        // self and write straight to dst. For a materialized tensor preserve
+        // its storage (including any views) by copying back on the same stream.
+        const int dev = acl_runtime_current_device();
+        auto* allocator = get_allocator(Device{BackendId::Acl, dev}, false);
+        USER_CHECK(allocator != nullptr) << "ACL scatter_add allocator unavailable";
+        ScopedDeviceScratch tmp;
+        tmp.init(allocator, dst->size, "AclScatterAdd");
+        ScopedRecycledTensor tmp_t{&pool, nullptr};
+        USER_CHECK(AcquireAclTensor(pool, dst_sh, tmp.ptr, dst->size, acl_dt,
+                                   &tmp_t.tensor, false, nullptr) == ACL_SUCCESS)
+            << "ACL scatter_add scratch descriptor creation failed";
+        uint64_t bytes = 0;
+        aclOpExecutor* executor = nullptr;
+        auto status = aclnnScatterAddGetWorkspaceSize(
+            zero_first ? tmp_t.tensor : dst_t.tensor, dim, idx_t.tensor, src_t.tensor,
+            zero_first ? dst_t.tensor : tmp_t.tensor, &bytes, &executor);
+        ExecutorOwner pending(executor);
+        if (status == ACL_SUCCESS) {
+            if (zero_first) {
+                USER_CHECK(acl_eager_memset_zero(tmp.ptr, dst->size, dev))
+                    << "ACL scatter_add initialization failed";
+            }
+            launch_acl_checked(status, bytes, pending.release(), aclnnScatterAdd);
+            if (!zero_first) {
+                auto copied = aclrtMemcpyAsync(dst->mem_ptr, dst->size, tmp.ptr, dst->size,
+                                               ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
+                USER_CHECK(copied == ACL_SUCCESS) << "ACL scatter_add writeback failed" << copied;
+            }
+            return true;
+        }
+        // Only a rejected query can retry. Scope exit releases its executor
+        // and scratch before InplaceScatter sees the untouched destination.
+        USER_CHECK(is_acl_capability_rejection(status))
+            << "ACL scatter_add workspace query failed" << status;
+    }
+#endif
     // Query workspace BEFORE zeroing dst so any decline leaves dst untouched.
     uint64_t ws_size = 0;
     aclOpExecutor* executor = nullptr;
     aclnnStatus ws_ret = aclnnInplaceScatterGetWorkspaceSize(
         dst_t.tensor, static_cast<int64_t>(dim), idx_t.tensor, src_t.tensor,
         is_add ? 1LL : 0LL, &ws_size, &executor);
+    ExecutorOwner pending(executor);
     if (ws_ret != ACL_SUCCESS) return false;
     if (zero_first) {
         if (!acl_eager_memset_zero(dst->mem_ptr, static_cast<size_t>(dst->size),
                                    acl_runtime_current_device()))
             return false;
     }
-    return launch_acl_checked(ws_ret, ws_size, executor, aclnnInplaceScatter);
+    return launch_acl_checked(ws_ret, ws_size, pending.release(), aclnnInplaceScatter);
 }
 
 bool acl_eager_topk(
@@ -824,37 +1034,11 @@ bool acl_eager_topk(
     if (!is_acl_order_dtype(dt) || out_vals->dtype() != dt || out_idxs->dtype() != ns_int64)
         return false;
     if (out_vals->shape.size() != nd || out_idxs->shape != out_vals->shape) return false;
-    std::vector<int64_t> x_sh(nd), o_sh(nd);
     for (size_t i = 0; i < nd; ++i) {
-        x_sh[i] = x->shape[i];
-        o_sh[i] = out_vals->shape[i];
-        if (static_cast<int>(i) == dim) {
-            if (o_sh[i] != k) return false;
-        } else if (o_sh[i] != x_sh[i]) {
+        if (out_vals->shape[i] != (static_cast<int>(i) == dim ? k : x->shape[i]))
             return false;
-        }
     }
-
-    AclScratchGuard guard{acl_scratch_acquire()};
-    auto& pool = guard.s->descriptors;
-    const aclDataType acl_dt = get_dtype(dt);
-
-    ScopedRecycledTensor x_t{&pool, nullptr};
-    ScopedRecycledTensor v_t{&pool, nullptr};
-    ScopedRecycledTensor i_t{&pool, nullptr};
-    if (AcquireAclTensor(pool, x_sh, x->mem_ptr, x->size, acl_dt, &x_t.tensor, false, nullptr) != ACL_SUCCESS)
-        return false;
-    if (AcquireAclTensor(pool, o_sh, out_vals->mem_ptr, out_vals->size, acl_dt, &v_t.tensor, false, nullptr) != ACL_SUCCESS)
-        return false;
-    if (AcquireAclTensor(pool, o_sh, out_idxs->mem_ptr, out_idxs->size, ACL_INT64, &i_t.tensor, false, nullptr) != ACL_SUCCESS)
-        return false;
-
-    uint64_t ws_size = 0;
-    aclOpExecutor* executor = nullptr;
-    aclnnStatus ws_ret = aclnnTopkGetWorkspaceSize(
-        x_t.tensor, k, static_cast<int64_t>(dim), largest, sorted,
-        v_t.tensor, i_t.tensor, &ws_size, &executor);
-    return launch_acl_checked(ws_ret, ws_size, executor, aclnnTopk);
+    return launch_order(x, out_vals, out_idxs, dim, k, largest, sorted);
 }
 
 bool acl_eager_sort(
@@ -870,29 +1054,7 @@ bool acl_eager_sort(
         return false;
     if (out_vals->shape != x->shape || out_idxs->shape != x->shape) return false;
 
-    std::vector<int64_t> sh(nd);
-    for (size_t i = 0; i < nd; ++i) sh[i] = x->shape[i];
-
-    AclScratchGuard guard{acl_scratch_acquire()};
-    auto& pool = guard.s->descriptors;
-    const aclDataType acl_dt = get_dtype(dt);
-
-    ScopedRecycledTensor x_t{&pool, nullptr};
-    ScopedRecycledTensor v_t{&pool, nullptr};
-    ScopedRecycledTensor i_t{&pool, nullptr};
-    if (AcquireAclTensor(pool, sh, x->mem_ptr, x->size, acl_dt, &x_t.tensor, false, nullptr) != ACL_SUCCESS)
-        return false;
-    if (AcquireAclTensor(pool, sh, out_vals->mem_ptr, out_vals->size, acl_dt, &v_t.tensor, false, nullptr) != ACL_SUCCESS)
-        return false;
-    if (AcquireAclTensor(pool, sh, out_idxs->mem_ptr, out_idxs->size, ACL_INT64, &i_t.tensor, false, nullptr) != ACL_SUCCESS)
-        return false;
-
-    uint64_t ws_size = 0;
-    aclOpExecutor* executor = nullptr;
-    aclnnStatus ws_ret = aclnnSortGetWorkspaceSize(
-        x_t.tensor, stable, static_cast<int64_t>(dim), descending,
-        v_t.tensor, i_t.tensor, &ws_size, &executor);
-    return launch_acl_checked(ws_ret, ws_size, executor, aclnnSort);
+    return launch_order(x, out_vals, out_idxs, dim, 0, descending, stable);
 }
 
 bool acl_eager_group_norm(

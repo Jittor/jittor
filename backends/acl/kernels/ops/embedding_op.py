@@ -1,3 +1,5 @@
+from functools import lru_cache
+
 import jittor as jt
 import numpy as np
 
@@ -41,6 +43,42 @@ def _embedding_bwd_program(num_embeddings, padding_idx, scale_grad_by_freq):
 def embedding_acl_emit(indices, weight):
     output_shape = tuple(int(s) for s in indices.shape) + tuple(int(s) for s in weight.shape[1:])
     return acl_emit(_embedding_program(), [weight, indices], [weight.dtype], [output_shape])[0]
+
+
+@lru_cache(maxsize=_EMBEDDING_BWD_PROGRAM_LIMIT)
+def _embedding_training_program(num_embeddings, padding_idx):
+    """Keep the dense gradient in the CodeOp graph, saving only the indices."""
+    return acl_program(
+        "Embedding", 2, 1, attr_code='op.jt_name = "embedding";',
+        multi_grad_input_count=1,
+        multi_grad_src="""
+            // aclop
+            EmbeddingBackwardOpRunner op;
+            op.add(dout, true);
+            op.add(pin1, true);
+            op.add(out0, false);
+            op.run();
+        """,
+        multi_grad_attributes={
+            "numEmbeddings": num_embeddings,
+            "paddingIdx": padding_idx,
+            "scaleGradByFreq": False,
+        },
+        extra_data={
+            "multi_grad_read_inputs_mask": 2,
+            "multi_grad_read_outputs_mask": 0,
+        },
+    )
+
+
+def embedding_training_acl(indices, weight, padding_idx):
+    if not kernel_available("EmbeddingBackward") or indices.numel() == 0:
+        return None
+    program = _embedding_training_program(
+        int(weight.shape[0]), -1 if padding_idx is None else int(padding_idx)
+    )
+    shape = tuple(indices.shape) + (int(weight.shape[1]),)
+    return acl_emit(program, [weight, indices], [weight.dtype], [shape])[0]
 
 
 class EmbeddingACL(jt.Function):
