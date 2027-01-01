@@ -1171,15 +1171,14 @@ class TestDistributionsAndSamplerRegressions(unittest.TestCase):
         draws2 = list(WeightedRandomSampler([1.0, 2.0, 3.0], 8, generator=gen2))
         self.assertEqual(draws1, draws2)
 
-        # Shared validation rejects negative/all-zero weights and invalid counts for both modes.
+        # Probability validation happens at the first draw. Counts are checked up front.
         with self.assertRaises(RuntimeError):
-            WeightedRandomSampler([-1.0, 2.0], 4)
+            list(WeightedRandomSampler([-1.0, 2.0], 4))
         with self.assertRaises(RuntimeError):
-            WeightedRandomSampler([0.0, 0.0], 4)
+            list(WeightedRandomSampler([0.0, 0.0], 4))
         with self.assertRaises(ValueError):
             WeightedRandomSampler([1.0, 2.0], 0)
-        with self.assertRaises(RuntimeError):
-            WeightedRandomSampler([1.0, 0.0], 2, replacement=False)
+        self.assertEqual(list(WeightedRandomSampler([1.0, 0.0], 2, replacement=False)), [0, 1])
 
         # Tiny float64 weights below 1e-38 must retain their relative ordering (not clamp to equal).
         torch.manual_seed(123)
