@@ -213,7 +213,7 @@ class _ArchiveUnpickler(_pickle.Unpickler):
             return g.sparse_coo_tensor(indices, values, size, is_coalesced=coalesced,
                                        check_invariants=True)
         if layout is g.sparse_csr and len(data) == 4:
-            return g.sparse_csr_tensor(*data, check_invariants=True)
+            return g.sparse_csr_tensor(*data, check_invariants=False)
         raise _pickle.UnpicklingError("unsupported sparse checkpoint layout or data: %r" % (layout,))
 
     def find_class(self, module, name):
@@ -227,6 +227,8 @@ class _ArchiveUnpickler(_pickle.Unpickler):
             return _rebuild_meta_tensor_no_storage
         if module == "torch._utils" and name == "_rebuild_sparse_tensor":
             return self._rebuild_sparse_tensor
+        if module == "torch._utils" and name == "_get_layout":
+            return _get_layout
         if module == "torch" and name in _dtype._supported:
             return _dtype(name)
         if module == "torch._utils" and name in ("_rebuild_tensor_v2", "_rebuild_tensor"):

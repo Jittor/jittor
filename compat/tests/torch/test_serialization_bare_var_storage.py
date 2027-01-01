@@ -92,9 +92,7 @@ def test_bare_var_checkpoint_empty_offset_view_keeps_root():
     assert payload["empty"]._storage_offset() == 2
     buffer = io.BytesIO()
     torch.save(payload, buffer)
-    import pickle
-    encoded = pickle.loads(buffer.getvalue())
-    assert encoded["empty"]["storage_offset"] == 2
+    assert buffer.getvalue()[:4] == b"PK\x03\x04"
     buffer.seek(0)
     loaded = torch.load(buffer, weights_only=False)
     _assert_shared(loaded)

@@ -482,15 +482,32 @@ class UntypedStorage:
             return target.empty((0,), dtype=target.uint8, device=self.device)
         flat = self._flat_var()
         dt_name = _dtype_to_str(flat.dtype)
-        if dt_name == "uint8" and int(flat.numel()) == nb:
-            return flat
+        if dt_name == "uint8" and int(flat.numel()) >= nb:
+            view = flat
+            if hasattr(self, "_slice_offset"):
+                view = view.as_strided((int(self._slice_length),),
+                                       (int(self._slice_step),), int(self._slice_offset))
+            return view
         from ..frontend import tensor_frontend
         with tensor_frontend(target.Tensor, like=flat):
-            return jt.reinterpret_view(flat, (nb,), "uint8")
+            # Complex storage must expose real/imaginary lanes before the
+            # reinterpret kernel can legally produce raw bytes.
+            dt_name = _dtype_to_str(flat.dtype)
+            if dt_name == "complex64":
+                flat = jt.reinterpret_view(flat, (int(flat.numel()), 2), "float32")
+            elif dt_name == "complex128":
+                flat = jt.reinterpret_view(flat, (int(flat.numel()), 2), "float64")
+            view = jt.reinterpret_view(flat, (nb,), "uint8")
+            if hasattr(self, "_slice_offset"):
+                view = view.as_strided((int(self._slice_length),),
+                                       (int(self._slice_step),), int(self._slice_offset))
+            return view
 
     def nbytes(self):
         if getattr(self._var, "_is_meta", False):
-            return 0
+            return int(self._var.numel()) * _STORAGE_ITEMSIZE.get(_dtype_to_str(self._var.dtype), 1)
+        if hasattr(self, "_slice_length"):
+            return int(self._slice_length)
         return int(self._var._physical_storage_nbytes())
 
     def size(self):
@@ -508,7 +525,10 @@ class UntypedStorage:
         jt.graph_replay_barrier("UntypedStorage.data_ptr exposes storage to an external consumer")
         root = self._root_var()
         dsize = _STORAGE_ITEMSIZE.get(_dtype_to_str(root.dtype), 4)
-        return int(root._storage_address) - int(root._storage_offset()) * dsize
+        pointer = int(root._storage_address) - int(root._storage_offset()) * dsize
+        if hasattr(self, "_slice_offset"):
+            pointer += int(self._slice_offset)
+        return pointer
 
     @property
     def device(self):
@@ -528,10 +548,18 @@ class UntypedStorage:
 
     def __getitem__(self, idx):
         bv = self._byte_view()
+        if isinstance(idx, slice):
+            start, stop, step = idx.indices(int(bv.numel()))
+            length = max(0, (stop - start + (step - 1)) // step) if step > 0 else 0
+            out = UntypedStorage(_var=self._var)
+            out._slice_offset = int(getattr(self, "_slice_offset", 0)) + start * int(getattr(self, "_slice_step", 1))
+            out._slice_step = int(getattr(self, "_slice_step", 1)) * step
+            out._slice_length = length
+            return out
         res = bv[idx]
         if isinstance(idx, int) and not isinstance(idx, bool):
             return int(res.item())
-        return UntypedStorage(_var=res.clone())
+        return UntypedStorage(_var=res)
 
     def __setitem__(self, idx, value):
         if not isinstance(value, int):
@@ -572,6 +600,8 @@ class UntypedStorage:
         return self
 
     def is_shared(self):
+        if getattr(self, "_file_shared", False):
+            return True
         return bool(self._root_var().is_shared())
 
     def share_memory_(self):
@@ -597,7 +627,13 @@ class UntypedStorage:
         import numpy as _np
         ctx = _misc_context()
         target = ctx.target_namespace
-        dt_str = _dtype_to_str(dtype) if dtype is not None else "uint8"
+        if dtype is None:
+            raise RuntimeError("argument 'dtype' cannot be None")
+        if byte_order not in ("native", "little", "big"):
+            raise ValueError(
+                "invalid byte_order %r (expected 'big', 'little', or 'native')" % byte_order
+            )
+        dt_str = _dtype_to_str(dtype)
         itemsize = _STORAGE_ITEMSIZE.get(dt_str, 1)
         byte_cnt = -1 if int(count) < 0 else int(count) * itemsize
         raw = _np.frombuffer(buffer, dtype=_np.uint8, count=byte_cnt, offset=int(offset)).copy()
@@ -608,20 +644,39 @@ class UntypedStorage:
 
     @classmethod
     def from_file(cls, filename, shared=False, nbytes=0):
-        del shared
         import os as _os
         import numpy as _np
         ctx = _misc_context()
         target = ctx.target_namespace
+        path = _os.fspath(filename)
         nb = int(nbytes)
-        if _os.path.exists(filename):
-            raw = _np.fromfile(filename, dtype=_np.uint8, count=nb if nb > 0 else -1)
-            if nb > raw.size:
-                pad = _np.zeros(nb - raw.size, dtype=_np.uint8)
-                raw = _np.concatenate([raw, pad])
-        else:
-            raw = _np.zeros(max(0, nb), dtype=_np.uint8)
-        return cls(_var=target.tensor(raw, dtype=target.uint8))
+        if nb < 0:
+            raise RuntimeError("from_file: size must be non-negative")
+        if nb == 0:
+            value = cls(_var=target.empty((0,), dtype=target.uint8, device="cpu"))
+            value.filename = path if shared else None
+            value._file_shared = bool(shared)
+            return value
+        flags = _os.O_RDWR | _os.O_CREAT if shared else _os.O_RDONLY
+        mode = "r+" if shared else "c"
+        try:
+            with _os.fdopen(_os.open(path, flags, 0o666), "r+b" if shared else "rb") as fh:
+                file_bytes = _os.fstat(fh.fileno()).st_size
+                if file_bytes < nb:
+                    if not shared:
+                        raise RuntimeError(
+                            "file %s size %d is smaller than the required mapping size %d"
+                            % (path, file_bytes, nb)
+                        )
+                    fh.truncate(nb)
+                mapped = _np.memmap(fh, dtype=_np.uint8, mode=mode, shape=(nb,))
+        except OSError as exc:
+            raise RuntimeError("unable to map file %s: %s" % (path, exc)) from exc
+        value = cls(_var=target.from_numpy(_np.asarray(mapped)))
+        value.filename = path if shared else None
+        value._file_shared = bool(shared)
+        value._file_memmap = mapped
+        return value
 
 
 class TypedStorage:
@@ -659,6 +714,14 @@ class TypedStorage:
     @property
     def device(self):
         return self._untyped_storage.device
+
+    @property
+    def filename(self):
+        return getattr(self._untyped_storage, "filename", None)
+
+    @filename.setter
+    def filename(self, value):
+        self._untyped_storage.filename = value
 
     def untyped(self):
         return self._untyped_storage
@@ -706,6 +769,8 @@ class TypedStorage:
         return tv._jt_host_numpy().reshape(-1).tolist()
 
     def __getitem__(self, idx):
+        if isinstance(idx, slice):
+            raise RuntimeError("slices are only supported in UntypedStorage.__getitem__")
         tv = self._typed_view()
         res = tv[idx]
         if isinstance(idx, int) and not isinstance(idx, bool):
