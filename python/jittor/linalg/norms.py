@@ -16,6 +16,17 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor_core import ops as _native_ops
 
 
+def _require_norm_input(x, op_name):
+    """Validate the dtypes accepted by torch.linalg norm-family APIs."""
+    name = _jittor_dtype_name(x.dtype)
+    if name in ("bool", "int8", "uint8", "int16", "int32", "int64", "uint16", "uint32", "uint64"):
+        raise RuntimeError(
+            f"linalg.{op_name}: Expected a floating point or complex tensor as input. "
+            f"Got {name.replace('int32', 'Int').replace('int64', 'Long')}"
+        )
+
+
+
 def matrix_rank(x, tol=None, hermitian=False):
     r"""
     Return the numerical rank of a (batch of) matrix.
@@ -37,6 +48,13 @@ def matrix_rank(x, tol=None, hermitian=False):
     """
     import jittor as jt
     from .decompositions import eigh
+    if x.ndim < 2:
+        raise RuntimeError("linalg.matrix_rank: The input tensor A must have at least 2 dimensions.")
+    _require_norm_input(x, "matrix_rank")
+    if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
+        raise RuntimeError("This function doesn't handle low precision dtypes")
+    if x.shape[-2] == 0 or x.shape[-1] == 0:
+        return jt.zeros(tuple(x.shape[:-2]), dtype="int64")
     if hermitian:
         if x.shape[-2] != x.shape[-1]:
             raise ValueError("matrix_rank(hermitian=True) expects square matrices")
@@ -94,12 +112,22 @@ def matrix_norm(x, ord='fro', dim=(-2, -1), keepdim=False):
     """
     import jittor as jt
     import math
+    if x.ndim < 2:
+        raise RuntimeError("linalg.matrix_norm: The input tensor A must have at least 2 dimensions.")
+    _require_norm_input(x, "matrix_norm")
     d0, d1 = dim
     nd = len(x.shape)
     d0 = d0 % nd
     d1 = d1 % nd
     if d0 == d1:
         raise ValueError("matrix_norm: dim must reference two distinct axes")
+    if x.shape[d0] == 0 or x.shape[d1] == 0:
+        out_shape = tuple(size if axis not in (d0, d1) else (1 if keepdim else None)
+                         for axis, size in enumerate(x.shape))
+        out_shape = tuple(size for size in out_shape if size is not None)
+        dtype_name = _jittor_dtype_name(x.dtype)
+        out_dtype = "float64" if dtype_name in ("float64", "complex128") else "float32"
+        return jt.zeros(out_shape, dtype=out_dtype)
 
     def _restore(res, reduced_axes):
         # re-insert size-1 axes so keepdim=True lines up with the input rank
@@ -404,6 +432,7 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, *, dtype=None):
     """
     if dtype is not None:
         x = _vector_norm_input_dtype(x, dtype)
+    _require_norm_input(x, "vector_norm")
     if isinstance(dim, int):
         dims = [dim]
     elif dim is None or (isinstance(dim, (tuple, list)) and not dim):
@@ -510,6 +539,11 @@ def norm(x, ord=None, dim=None, keepdim=False):
         if ord is None:
             # flatten and take the 2-norm (== Frobenius for matrices)
             return vector_norm(x, ord=2, dim=None, keepdim=keepdim)
+        if len(x.shape) > 2:
+            raise RuntimeError(
+                "linalg.norm: If dim is not specified but ord is, the input must be 1D or 2D. "
+                f"Got {len(x.shape)}D."
+            )
         if len(x.shape) == 2:
             # ord given, 2-D input, dim=None -> matrix norm (torch/numpy rule)
             return matrix_norm(x, ord=ord, dim=(-2, -1), keepdim=keepdim)
@@ -543,6 +577,14 @@ def cond(x, p=None):
     """
     from .solving import inv
     import math
+    if x.ndim < 2:
+        raise RuntimeError("linalg.cond: The input tensor A must have at least 2 dimensions.")
+    _require_norm_input(x, "cond")
+    if x.shape[-2] == 0 or x.shape[-1] == 0:
+        import jittor as jt
+        dtype_name = _jittor_dtype_name(x.dtype)
+        out_dtype = "float64" if dtype_name in ("float64", "complex128") else "float32"
+        return jt.zeros(tuple(x.shape[:-2]), dtype=out_dtype)
     if p is None or p == 2 or p == -2:
         # reduced form -> differentiable singular values
         s = _real_singular_values(x)

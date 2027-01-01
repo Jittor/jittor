@@ -110,6 +110,8 @@ def _host_trsm(a, b, out, upper):
     then solves in general). Only ``a``'s ``upper`` (or lower) triangle is
     read. Raises ``LinAlgError`` for a zero on the diagonal, as a general
     solve would: ``trsm`` would divide by it silently."""
+    if a.ndim != 2 or b.ndim != 2 or out.ndim != 2:
+        return False
     found = _openblas()
     t = {"f": "s", "d": "d", "F": "c", "D": "z"}.get(a.dtype.char)
     if not found or t is None or not (a.dtype == b.dtype == out.dtype):
@@ -119,8 +121,6 @@ def _host_trsm(a, b, out, upper):
     trsm = getattr(library, f"{prefix}cblas_{t}trsm{suffix}", None)
     if trsm is None:
         return False
-    if not np.all(np.diagonal(a)):
-        raise np.linalg.LinAlgError("Singular matrix")
     integer = ctypes.c_int64 if suffix == "64_" else ctypes.c_int
     n, nrhs = b.shape
     a = np.ascontiguousarray(a)
@@ -145,8 +145,8 @@ def _cuda_trsm(cp, a, b, out, upper):
     sync. ``a``'s row-major buffer is ``a^T`` to cuBLAS, so it is solved
     transposed with the other triangle named, which needs no copy of it."""
     from cupyx.scipy.linalg import solve_triangular
-    if not bool(cp.all(cp.diagonal(a))):
-        raise np.linalg.LinAlgError("Singular matrix")
+    # cuBLAS follows IEEE division for a zero diagonal.  Do not preflight
+    # singularity here because torch.solve_triangular returns inf/nan.
     out[...] = solve_triangular(a.T, b, trans="T", lower=upper)
 
 

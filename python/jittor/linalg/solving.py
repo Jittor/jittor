@@ -27,6 +27,17 @@ from jittor._runtime.dispatch import dispatch_context, select_kernel
 _CUSOLVER_PATH_REGISTERED = False
 
 
+def _validate_linalg_input(x, op_name, *, low_precision="not_implemented"):
+    name = _jittor_dtype_name(x.dtype)
+    if name in ("bool", "int8", "uint8", "int16", "int32", "int64", "uint16", "uint32", "uint64"):
+        raise RuntimeError(f"linalg.{op_name}: Expected a floating point or complex tensor as input. Got {name}")
+    if name in ("float16", "bfloat16"):
+        if low_precision == "runtime":
+            raise RuntimeError(f"linalg.{op_name}: Low precision dtypes not supported")
+        if low_precision == "not_implemented":
+            raise NotImplementedError(f"linalg.{op_name}: low precision dtype {name} is not implemented")
+
+
 def _ensure_cusolver_path(jt):
     global _CUSOLVER_PATH_REGISTERED
     if _CUSOLVER_PATH_REGISTERED:
@@ -125,8 +136,11 @@ def inv(x):
     if isinstance(x, ComplexNumber):
         return complex_inv(x)
     import jittor as jt
-    if x.ndim < 2 or x.shape[-1] != x.shape[-2]:
-        raise np.linalg.LinAlgError("inv expects square matrices")
+    if x.ndim < 2:
+        raise RuntimeError("linalg.inv: The input tensor A must have at least 2 dimensions.")
+    if x.shape[-1] != x.shape[-2]:
+        raise RuntimeError("linalg.inv: A must be batches of square matrices")
+    _validate_linalg_input(x, "inv", low_precision="runtime")
     eager = _try_cuda_eager_f32(jt, "_cuda_eager_inv_f32", x)
     if eager is not None:
         return eager
@@ -193,38 +207,78 @@ class _Inv(Function):
         return -jt.matmul(jt.matmul(mxH, dout), mxH)
 
 
-def inv_ex(x, *, check_errors=False, out=None):
-    r"""
-    Compute a matrix inverse and return ``(inverse, info)`` like
-    ``torch.linalg.inv_ex``.
+def _inv_ex_forward(np, data):
+    """Partial-pivot Gauss-Jordan inverse with LAPACK-style ``info``.
 
-    .. warning::
-        ``info`` is **always zero**. torch reports a singular input by returning
-        ``info > 0`` for the offending matrix and leaving ``check_errors=False``
-        callers to build a validity mask from ``info == 0``; Jittor's :func:`inv`
-        raises instead, so a singular input never reaches the ``info`` tensor and
-        a mask built from it marks every matrix valid. Detect singular inputs by
-        catching the exception until non-raising reporting is implemented.
+    Unlike ``np.linalg.inv``, this deliberately keeps going through a zero
+    pivot.  The resulting IEEE ``inf``/``nan`` values are part of
+    ``torch.linalg.inv_ex(check_errors=False)``'s contract.
     """
+    source = data["inputs"][0]
+    inverse = data["outputs"][0]
+    info = data["outputs"][1]
+    flat_source = source.reshape((-1, source.shape[-2], source.shape[-1]))
+    flat_inverse = inverse.reshape(flat_source.shape)
+    flat_info = info.reshape((-1,))
+    for index, matrix in enumerate(flat_source):
+        n = matrix.shape[0]
+        augmented = np.concatenate((matrix.copy(), np.eye(n, dtype=matrix.dtype)), axis=1)
+        first_zero = 0
+        with np.errstate(all="ignore"):
+            for column in range(n):
+                pivot = column + int(np.argmax(np.abs(augmented[column:, column])))
+                if augmented[pivot, column] == 0 and first_zero == 0:
+                    first_zero = column + 1
+                if pivot != column:
+                    augmented[[column, pivot]] = augmented[[pivot, column]]
+                augmented[column] /= augmented[column, column]
+                for row in range(n):
+                    if row != column:
+                        augmented[row] -= augmented[row, column] * augmented[column]
+        flat_inverse[index] = augmented[:, n:]
+        flat_info[index] = first_zero
+
+
+class _InvEx(Function):
+    def __init__(self, x):
+        self.x = x
+
+    def execute(self, xt):
+        import jittor as jt
+        shape = tuple(int(value) for value in xt.shape)
+        info_shape = tuple(shape[:-2])
+        self.inverse, self.info = jt.numpy_code(
+            [shape, info_shape], [xt.dtype, "int32"], [xt], _inv_ex_forward)
+        return self.inverse, self.info
+
+    def grad(self, dinverse, dinfo):
+        import jittor as jt
+        # ``info`` is integer and has no gradient.  The inverse derivative is
+        # the same as ``inv`` for nonsingular inputs.
+        if dinverse is None:
+            return jt.zeros_like(self.x)
+        mx = _reconnect(self.inverse, inv(self.x))
+        mx_h = mx.transpose(-1, -2).conj()
+        return -jt.matmul(jt.matmul(mx_h, dinverse), mx_h)
+
+
+def inv_ex(x, *, check_errors=False, out=None):
+    """Compute an inverse and LAPACK-style ``info`` without masking failures."""
     import jittor as jt
-    from .. import _arg_policy
-    if not check_errors:
-        # check_errors=True happens to be honoured -- jt.linalg.inv raises on a
-        # singular input, which is what torch does for that flag.  It is the
-        # *default* that is broken: torch promises the caller can keep going and
-        # read the failure out of `info`, and here `info` never reports anything.
-        _arg_policy.ignored(
-            "jittor.linalg.inv_ex", "check_errors", check_errors,
-            "info is always 0 -- a singular input raises out of jt.linalg.inv "
-            "instead of being reported through info, so an `info == 0` validity "
-            "mask is unconditionally all-true (check_errors=True *is* honoured)")
-    inverse = inv(x)
-    info_shape = tuple(int(s) for s in x.shape[:-2])
-    from jittor._core.var import device_scope_like
-    from ..nn import ComplexNumber
-    reference = x.value if isinstance(x, ComplexNumber) else x
-    with device_scope_like(reference, prefer_reference=True):
-        info = jt.zeros(info_shape, dtype="int32")
+    if x.ndim < 2 or x.shape[-2] != x.shape[-1]:
+        raise RuntimeError("linalg.inv_ex: A must be batches of square matrices")
+    _validate_linalg_input(x, "inv_ex", low_precision="runtime")
+    inverse, info = _InvEx(x)(x)
+    if check_errors:
+        info.sync(False, False)
+        values = info.numpy().reshape(-1)
+        bad = next((int(value) for value in values if int(value) != 0), 0)
+        if bad:
+            from jittor.compat.torch.installers.cuda.bindings import _LinAlgError
+            raise _LinAlgError(
+                "linalg.inv_ex: The diagonal element %d is zero, the inversion "
+                "could not be completed because the input matrix is singular." % bad
+            )
     if out is not None:
         out_inverse, out_info = out
         out_inverse.assign(inverse)
@@ -298,9 +352,16 @@ def matrix_power(x, n):
     :return: ``x ** n`` (...,M,M).
     """
     import jittor as jt
-    if not isinstance(n, int):
-        # mirror numpy/torch: only integer exponents are supported
-        if hasattr(n, "__index__"):
+    original_dtype = x.dtype
+    if x.ndim < 2:
+        raise RuntimeError("linalg.matrix_power: The input tensor A must have at least 2 dimensions.")
+    if getattr(getattr(x, "device", None), "type", "cpu") == "cuda" and _jittor_dtype_name(original_dtype) in ("bool", "int8", "uint8", "int16", "int32", "int64"):
+        raise NotImplementedError("addmm_cuda not implemented for integer dtype")
+    if _jittor_dtype_name(original_dtype) == "bool":
+        raise NotImplementedError("matrix_power does not support Bool")
+    if type(n) is not int:
+        # bool is an int subclass in Python but torch rejects it here.
+        if hasattr(n, "__index__") and not isinstance(n, bool):
             n = n.__index__()
         else:
             raise TypeError("matrix_power: exponent 'n' must be an integer")
@@ -343,6 +404,8 @@ def matrix_power(x, n):
         e >>= 1
         if e > 0:
             base = jt.matmul(base, base)
+    if _jittor_dtype_name(result.dtype) != _jittor_dtype_name(original_dtype):
+        result = result.cast(original_dtype)
     return result
 
 
@@ -353,6 +416,11 @@ def det(x):
     :return:|x| (...,1)
     """
     import jittor as jt
+    if x.ndim < 2:
+        raise RuntimeError("linalg.det: The input tensor A must have at least 2 dimensions.")
+    if x.shape[-2] != x.shape[-1]:
+        raise RuntimeError("linalg.det: A must be batches of square matrices")
+    _validate_linalg_input(x, "det", low_precision="not_implemented")
     eager = _try_cuda_eager_f32(jt, "_cuda_eager_det_f32", x, True)
     if eager is not None:
         return eager
@@ -405,6 +473,9 @@ class _Det(Function):
             return dout.reshape(x.shape)
         d_arr = self.d.numpy()
         if np.any(d_arr == 0) or not np.all(np.isfinite(d_arr)):
+            # At an exactly singular point torch returns the zero subgradient.
+            if np.any(d_arr == 0):
+                return jt.zeros_like(x)
             # Singular (or underflowing-det) inputs cannot be inverted, but
             # det(A) is a smooth polynomial with gradient adj(A)^H. Compute
             # adj(A)^H = conj(det(U @ Vh)) * U @ diag(prod_{j != i} s_j) @ Vh
@@ -446,6 +517,11 @@ def slogdet(x):
     sign array decides the sign of determinant and their values can be -1,0,1.Only Real number now.0 means det is 0 and logdet is -inf.
     logdet in shape (...,1).
     """
+    if x.ndim < 2:
+        raise RuntimeError("linalg.slogdet: The input tensor A must have at least 2 dimensions.")
+    if x.shape[-2] != x.shape[-1]:
+        raise RuntimeError("linalg.slogdet: A must be batches of square matrices")
+    _validate_linalg_input(x, "slogdet", low_precision="runtime")
     import jittor as jt
     eager = _try_cuda_eager_f32(jt, "_cuda_eager_slogdet_f32", x, True)
     if eager is not None:
@@ -538,6 +614,19 @@ def solve(a,b):
     :return:solution of Ax = b formula, in the broadcast shape of b
     """
     import jittor as jt
+    if a.ndim < 2:
+        raise RuntimeError("linalg.solve: The input tensor A must have at least 2 dimensions.")
+    _validate_linalg_input(a, "solve", low_precision="not_implemented")
+    if a.shape[-2] != a.shape[-1]:
+        raise RuntimeError(
+            "linalg.solve: A must be batches of square matrices, "
+            f"but they are {a.shape[-2]} by {a.shape[-1]} matrices"
+        )
+    if _jittor_dtype_name(a.dtype) != _jittor_dtype_name(b.dtype):
+        raise RuntimeError(
+            "linalg.solve: Expected A and B to have the same dtype, but found "
+            f"A of type {_jittor_dtype_name(a.dtype).title()} and B of type {_jittor_dtype_name(b.dtype).title()} instead"
+        )
     vector = _solve_rhs_is_vector(a.shape, b.shape)
     b_mat = b.unsqueeze(-1) if vector else b
     # Broadcast the batch dimensions explicitly, so the core below only ever
@@ -750,7 +839,7 @@ class _Solve(Function):
         return dA, db
 
 
-def _solve_triangular(a, b, upper):
+def _solve_triangular(a, b, upper, grad_a=None):
     """``solve(a, b)`` for an ``a`` that is triangular -- ``upper`` or lower,
     the other triangle zero -- as the backward of QR and Cholesky has it.
 
@@ -762,10 +851,9 @@ def _solve_triangular(a, b, upper):
     host without a CBLAS ``trsm``, takes the general solve.
     """
     import jittor as jt
-    if _is_batched(a) or _is_batched(b) or a.ndim != 2 or b.ndim != 2:
-        return jt.linalg.solve(a, b)
-
-    return _SolveTriangular(a, b, upper)(a, b)
+    if grad_a is None:
+        return _SolveTriangular(a, b, upper)(a, b)
+    return _SolveTriangular(a, b, upper, grad_a=grad_a)(a, b, grad_a)
 
 
 def _solve_triangular_forward(upper):
@@ -779,8 +867,19 @@ def _solve_triangular_forward(upper):
                 return
         elif _host_trsm(a, b, x, upper):
             return
-        with _linalg_errors_raise(np):
-            np.copyto(x, np.linalg.solve(a, b))
+        # Triangular solves intentionally follow IEEE division.  PyTorch
+        # returns inf/nan for a zero diagonal instead of raising LinAlgError.
+        with np.errstate(all="ignore"):
+            result = np.zeros_like(b)
+            if upper:
+                for i in range(a.shape[-1] - 1, -1, -1):
+                    rhs = b[..., i, :] - np.sum(a[..., i, i + 1:, None] * result[..., i + 1:, :], axis=-2)
+                    result[..., i, :] = rhs / a[..., i, i, None]
+            else:
+                for i in range(a.shape[-1]):
+                    rhs = b[..., i, :] - np.sum(a[..., i, :i, None] * result[..., :i, :], axis=-2)
+                    result[..., i, :] = rhs / a[..., i, i, None]
+        np.copyto(x, result)
     return forward
 
 
@@ -792,15 +891,18 @@ _SOLVE_TRIANGULAR_FORWARD = {
 
 class _SolveTriangular(Function):
     # `_Solve`'s backward; A^H is triangular the other way up.
-    def __init__(self, a, b, upper):
-        self.a, self.b, self.upper = a, b, upper
+    def __init__(self, a, b, upper, grad_a=None):
+        self.a_solve, self.a, self.b, self.upper = a, (a if grad_a is None else grad_a), b, upper
 
-    def execute(self, at, bt):
+    def execute(self, at, bt, grad_at=None):
         import jittor as jt
-        eager = _try_cuda_eager_solve_f32(jt, at, bt, materialize=True)
-        if eager is not None:
-            self.x = eager
-            return self.x
+        self.has_grad_input = grad_at is not None
+        if grad_at is not None:
+            self.a = grad_at
+        self.a_solve = at
+        # The masked triangular operand must reach TRSM unchanged.  The eager
+        # general-LU path performs singularity checks and can also read the
+        # inactive triangle, both of which violate torch's IEEE semantics.
         kernel = select_kernel("linalg_solve_triangular", at, bt, self.upper)
         if kernel is not None:
             self.x = kernel(at, bt, self.upper)
@@ -812,9 +914,12 @@ class _SolveTriangular(Function):
     def grad(self, dout):
         import jittor as jt
         a, b, upper = self.a, self.b, self.upper
-        db = _solve_triangular(_T(a), dout, not upper)
-        x = _reconnect(self.x, _solve_triangular(a, b, upper))
+        solve_a = self.a_solve
+        db = _solve_triangular(_T(solve_a), dout, not upper)
+        x = _reconnect(self.x, _solve_triangular(solve_a, b, upper))
         dA = -jt.matmul(db, _T(x))
+        if self.has_grad_input:
+            return jt.zeros_like(self.a_solve), db, dA
         return dA, db
 
 
@@ -827,7 +932,7 @@ def _validate_solve_triangular_dtype(dtype):
         )
 
 
-def solve_triangular(a, b, *, upper, left=True, unitriangular=False):
+def solve_triangular(a, b, *, upper, left=True, unitriangular=False, _mask_grad=True):
     r"""Solve a triangular linear system ``A @ X = B`` (``left=True``) or
     ``X @ A = B`` (``left=False``).
 
@@ -867,11 +972,9 @@ def solve_triangular(a, b, *, upper, left=True, unitriangular=False):
                 f"linalg.solve_triangular: A has shape {tuple(a.shape)} and B has incompatible shape {tuple(b.shape)} for left=False"
             )
 
-    common_dtype = jt.binary_dtype_infer("add", a.dtype, b.dtype)
+    common_dtype = a.dtype
     common_dname = _jittor_dtype_name(common_dtype)
     _validate_solve_triangular_dtype(common_dtype)
-    if _jittor_dtype_name(a.dtype) != common_dname:
-        a = a.cast(common_dtype)
     if _jittor_dtype_name(b.dtype) != common_dname:
         b = b.cast(common_dtype)
 
@@ -918,7 +1021,8 @@ def solve_triangular(a, b, *, upper, left=True, unitriangular=False):
     else:
         a_eff = jt.triu(a, 0) if upper else jt.tril(a, 0)
 
-    x = _solve_triangular(a_eff, b, upper)
+    grad_target = a if (not _mask_grad and bool(a.requires_grad)) else None
+    x = _solve_triangular(a_eff, b, upper, grad_a=grad_target)
     if not left:
         x = x.transpose(-2, -1)
     return x
