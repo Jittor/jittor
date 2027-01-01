@@ -58,10 +58,46 @@ class check_sparse_tensor_invariants:
         _CHECK_SPARSE_TENSOR_INVARIANTS = False
 
 
+def _validate_coo_structure(indices, values, size):
+    """Validate the always-on shape contract for a COO tensor."""
+    size = tuple(int(s) for s in size)
+    if any(s < 0 for s in size):
+        raise RuntimeError("numel: integer multiplication overflow")
+    if indices.ndim != 2:
+        raise RuntimeError(
+            f"indices must be sparse_dim x nnz, but got: {list(indices.shape)}"
+        )
+    sparse_dim = int(indices.shape[0])
+    nnz = int(indices.shape[1])
+    dense_dim = max(int(values.ndim) - 1, 0)
+    if len(size) != sparse_dim + dense_dim:
+        raise RuntimeError(
+            f"'len(size) == sparse_dim + dense_dim' is not satisfied: len(size) = {len(size)}, sparse_dim = {sparse_dim}, dense_dim = {dense_dim}"
+        )
+    if values.ndim == 0:
+        if nnz != 1:
+            raise RuntimeError(
+                f"indices and values must have same nnz, but got nnz from indices: {nnz}, nnz from values: 1"
+            )
+    elif int(values.shape[0]) != nnz:
+        raise RuntimeError(
+            f"indices and values must have same nnz, but got nnz from indices: {nnz}, "
+            f"nnz from values: {int(values.shape[0])}"
+        )
+    expected_tail = size[sparse_dim:]
+    actual_tail = tuple(int(s) for s in values.shape[1:])
+    if actual_tail != expected_tail:
+        expected_values = (nnz,) + expected_tail
+        raise RuntimeError(
+            f"values has incorrect size, expected {list(expected_values)}, got {list(values.shape)}"
+        )
+
+
 def _validate_coo_invariants(indices, values, size, *, is_coalesced=False):
     import numpy as _np
 
     size = tuple(int(s) for s in size)
+    _validate_coo_structure(indices, values, size)
     if any(s < 0 for s in size):
         raise RuntimeError(f"size is inconsistent with indices: negative size {size}")
     if indices.ndim != 2:
@@ -131,6 +167,58 @@ def _validate_coo_invariants(indices, values, size, *, is_coalesced=False):
                     raise RuntimeError(
                         "coalesced COO indices must be sorted in strictly increasing lexicographical order"
                     )
+
+
+def _validate_csr_size(size):
+    if any(int(s) < 0 for s in size):
+        raise RuntimeError("numel: integer multiplication overflow")
+
+
+def _validate_csr_structure(crow_indices, col_indices, values, size):
+    """Validate the always-on shape and dtype contract for CSR."""
+    size = tuple(int(s) for s in size)
+    if any(s < 0 for s in size):
+        raise RuntimeError("numel: integer multiplication overflow")
+    crow_dt = _jittor_dtype_name(crow_indices.dtype)
+    col_dt = _jittor_dtype_name(col_indices.dtype)
+    if crow_dt not in ("int32", "int64") or col_dt not in ("int32", "int64"):
+        raise RuntimeError(
+            f"CSR crow_indices and col_indices must have int32 or int64 dtype, "
+            f"got {crow_indices.dtype} and {col_indices.dtype}"
+        )
+    if crow_dt != col_dt:
+        raise RuntimeError(
+            f"crow_indices and col_indices must have the same dtype, "
+            f"got {crow_indices.dtype} and {col_indices.dtype}"
+        )
+    if crow_indices.ndim < 1:
+        raise RuntimeError(f"crow_indices must be at least 1D, got {crow_indices.ndim}D")
+    batch_ndim = crow_indices.ndim - 1
+    if len(size) < batch_ndim + 2:
+        raise RuntimeError(
+            f"size {size} has fewer dimensions than required {batch_ndim + 2} for CSR"
+        )
+    batch = size[:batch_ndim]
+    nrows, ncols = size[batch_ndim], size[batch_ndim + 1]
+    dense_tail = size[batch_ndim + 2:]
+    if col_indices.ndim != crow_indices.ndim:
+        raise RuntimeError(
+            f"expected {crow_indices.ndim}D col_indices tensor, got {col_indices.ndim}D"
+        )
+    if tuple(int(s) for s in crow_indices.shape) != batch + (nrows + 1,):
+        raise RuntimeError(
+            f"crow_indices shape {tuple(crow_indices.shape)} is inconsistent with size {size}"
+        )
+    nnz = int(col_indices.shape[-1])
+    if tuple(int(s) for s in col_indices.shape) != batch + (nnz,):
+        raise RuntimeError(
+            f"col_indices shape {tuple(col_indices.shape)} is inconsistent with size {size}"
+        )
+    expected_val_shape = batch + (nnz,) + dense_tail
+    if tuple(int(s) for s in values.shape) != expected_val_shape:
+        raise RuntimeError(
+            f"values shape {tuple(values.shape)} does not match expected CSR values shape {expected_val_shape}"
+        )
 
 
 def _validate_csr_invariants(crow_indices, col_indices, values, size):
@@ -237,6 +325,12 @@ def _validate_csr_invariants(crow_indices, col_indices, values, size):
                     "col_indices within each CSR row must be strictly increasing without duplicates"
                 )
 
+def _sparse_detach_if_static(result, source):
+    if not bool(getattr(source, "requires_grad", False)):
+        return result.stop_grad()
+    return result
+
+
 def _coo_pairs_to_dense(indices, values, size):
     """Materialize dense tensor from COO ``(indices, values, size)``."""
     import numpy as _np
@@ -266,7 +360,7 @@ def _coo_pairs_to_dense(indices, values, size):
                 linear = linear + idx_np[s] * stride
                 stride *= int(sparse_shape[s])
             flat = flat.index_add(0, jt.array(linear).int64(), values.reshape([nnz] + tail_shape))
-        return flat.reshape(sparse_shape + tail_shape)
+        return _sparse_detach_if_static(flat.reshape(sparse_shape + tail_shape), values)
 
 
 def _check_sparse_inplace_dtype(dst_dt, src_dt):
@@ -353,6 +447,9 @@ def _merge_add_coo_pairs(s_idx, s_vals, o_idx, o_vals, dst_dt):
         out_vals = out_vals.index_add(0, jt.array(o_pos).int64(), o_vals.cast(calc_dt))
         if calc_dt != dst_dt:
             out_vals = out_vals.cast(dst_dt)
+        if not (bool(getattr(s_vals, "requires_grad", False))
+                or bool(getattr(o_vals, "requires_grad", False))):
+            out_vals = out_vals.stop_grad()
         return out_idx, out_vals
 
 
@@ -369,14 +466,20 @@ def _coalesce_coo_pairs(indices, values):
     sparse_dim = int(indices.shape[0])
     nnz = int(indices.shape[1])
     tail_shape = [int(d) for d in values.shape[1:]]
+    source_requires_grad = bool(getattr(values, "requires_grad", False))
     owner = compatibility_owner(jt)
     dev = getattr(values, "device", "cpu")
     with device_scope_like(values, prefer_reference=True), tensor_frontend(owner.Var, device=dev):
         if nnz <= 1:
-            return indices.int64().clone(), values.clone()
+            result = values.clone()
+            if not source_requires_grad:
+                result = result.stop_grad()
+            return indices.int64().clone(), result
         if sparse_dim == 0:
             merged_idx = jt.empty((0, 1), dtype="int64")
             merged_vals = values.sum(dim=0).reshape([1] + tail_shape)
+            if not source_requires_grad:
+                merged_vals = merged_vals.stop_grad()
             return merged_idx, merged_vals
         idx_np = _np.asarray(indices._jt_host_numpy(), dtype=_np.int64).reshape(sparse_dim, nnz)
         order = _np.lexsort(idx_np[::-1])
@@ -386,7 +489,10 @@ def _coalesce_coo_pairs(indices, values):
         unique_idx_np = sorted_idx[:, group_starts]
         num_unique = int(unique_idx_np.shape[1])
         if num_unique == nnz and bool(_np.array_equal(order, _np.arange(nnz, dtype=_np.int64))):
-            return indices.int64().clone(), values.clone()
+            result = values.clone()
+            if not source_requires_grad:
+                result = result.stop_grad()
+            return indices.int64().clone(), result
         sorted_group_ids = _np.zeros(nnz, dtype=_np.int64)
         if num_unique > 1:
             sorted_group_ids[group_starts[1:]] = 1
@@ -396,6 +502,8 @@ def _coalesce_coo_pairs(indices, values):
         out_idx = jt.array(unique_idx_np).int64()
         out_vals = jt.zeros([num_unique] + tail_shape, dtype=_jittor_dtype_name(values.dtype))
         out_vals = out_vals.index_add(0, jt.array(inv_group_ids).int64(), values)
+        if not source_requires_grad:
+            out_vals = out_vals.stop_grad()
         return out_idx, out_vals
 
 
@@ -475,7 +583,7 @@ class _SparseCOO:
                         is_coalesced=self._coalesced,
                     )
                     self._validated_ver = ver
-            return self._coo.to_dense()
+            return _sparse_detach_if_static(self._coo.to_dense(), self._coo.values)
         if (self._raw_indices is not None
                 and self._raw_values is not None
                 and self._raw_size is not None):
@@ -875,6 +983,10 @@ class _SparseCOO:
     def __neg__(self):
         return self._from_transformed_vals(lambda v: -v)
     def __iadd__(self, other):
+        if not isinstance(other, _SparseCOO):
+            raise RuntimeError(
+                "add(sparse, dense) is not supported. Use add(dense, sparse) instead."
+            )
         if hasattr(other, "device"):
             self_dev = self.device
             other_dev = other.device
@@ -1203,15 +1315,15 @@ class _SparseCSR:
         with device_scope_like(values):
             dense = jt.zeros(batch + (nrows * ncols,) + dense_tail, dtype=values.dtype)
             if values.numel() == 0:
-                return (dense + values.sum()).reshape(self._size)
+                return _sparse_detach_if_static((dense + values.sum()).reshape(self._size), values)
             nnz = int(self._col_indices.shape[-1])
             positions = jt.arange(nnz, dtype="int64").broadcast(self._col_indices.shape)
             rows = searchsorted(self._crow_indices[..., 1:], positions, right=True)
             indices = rows.cast("int64") * ncols + self._col_indices.cast("int64")
             if dense_tail:
                 expanded = indices.reshape(batch + (nnz,) + (1,) * len(dense_tail)).broadcast(values.shape)
-                return dense.scatter_add(batch_ndim, expanded, values).reshape(self._size)
-            return dense.scatter_add(-1, indices, values).reshape(self._size)
+                return _sparse_detach_if_static(dense.scatter_add(batch_ndim, expanded, values).reshape(self._size), values)
+            return _sparse_detach_if_static(dense.scatter_add(-1, indices, values).reshape(self._size), values)
 
 
 def sparse_csr_tensor(crow_indices, col_indices, values, size=None, *, dtype=None,
@@ -1256,7 +1368,9 @@ def sparse_csr_tensor(crow_indices, col_indices, values, size=None, *, dtype=Non
         size = tuple(int(s) for s in crow_t.shape[:-1]) + (nrows, ncols) + dense_tail
     else:
         size = tuple(int(s) for s in size)
+    _validate_csr_size(size)
     if should_check:
+        _validate_csr_structure(crow_t, col_t, val_t, size)
         _validate_csr_invariants(crow_t, col_t, val_t, size)
     csr = _SparseCSR(crow_t, col_t, val_t, size)
     if should_check:
@@ -1325,10 +1439,12 @@ def sparse_coo_tensor(indices=None, values=None, size=None, dtype=None, device=N
         if check_invariants is None
         else bool(check_invariants)
     )
-    if should_check and indices.ndim != 2:
-        raise RuntimeError(f"expected 2D indices tensor, got {indices.ndim}D")
+    if indices.ndim != 2:
+        raise RuntimeError(
+            f"indices must be sparse_dim x nnz, but got: {list(indices.shape)}"
+        )
     rank = int(indices.shape[0])
-    nnz = int(indices.shape[1]) if indices.ndim == 2 else int(indices.shape[0])
+    nnz = int(indices.shape[1])
     if values.ndim == 0 and nnz == 1:
         values = values.reshape((1,))
     tail = [int(d) for d in values.shape[1:]]
@@ -1341,6 +1457,7 @@ def sparse_coo_tensor(indices=None, values=None, size=None, dtype=None, device=N
             else:
                 size = tuple(int(s) for s in size)
             coalesced = nnz < 2 if is_coalesced is None else bool(is_coalesced)
+            _validate_coo_structure(indices, values, size)
             if should_check:
                 _validate_coo_invariants(indices, values, size, is_coalesced=coalesced)
             return _SparseCOO(
@@ -1355,6 +1472,7 @@ def sparse_coo_tensor(indices=None, values=None, size=None, dtype=None, device=N
         idx_np = indices._jt_host_numpy().astype("int64").reshape(rank, nnz)
         full = [int(idx_np[s].max()) + 1 if nnz > 0 else 0 for s in range(rank)] + tail
     coalesced = nnz < 2 if is_coalesced is None else bool(is_coalesced)
+    _validate_coo_structure(indices, values, full)
     if should_check:
         _validate_coo_invariants(indices, values, full, is_coalesced=coalesced)
     return _SparseCOO(
@@ -1436,24 +1554,100 @@ def _sparse_coo_matmul_coo(left: _SparseCOO, right: _SparseCOO) -> _SparseCOO:
         )
 
 
+def _validate_sparse_mm_dense(value, *, argument, csr=False):
+    ndim = int(value.ndim)
+    if argument == "mat1" and ndim == 1:
+        raise IndexError(
+            "Dimension out of range (expected to be in range of [-1, 0], but got -2)"
+        )
+    if argument == "mat1" and ndim == 0:
+        raise IndexError("Dimension specified as -2 but tensor has no dimensions")
+    if csr and ndim >= 3:
+        raise RuntimeError(f"mat2 must be a matrix, got {ndim}-D tensor")
+    if csr and argument == "mat2" and ndim == 1:
+        raise RuntimeError("mat2 must be a matrix, got 1-D tensor")
+    if ndim == 0:
+        raise IndexError("Dimension specified as -2 but tensor has no dimensions")
+    if ndim == 1:
+        raise IndexError(
+            "Dimension out of range (expected to be in range of [-1, 0], but got 1)"
+        )
+    if ndim != 2:
+        raise RuntimeError(f"addmm: matrices expected, got {ndim}D tensor")
+    return argument
+
+
+class _RejectSparseCSRBackward:
+    """Attach a backward edge that matches CPU dense-by-CSR autograd failure."""
+
+    def __init__(self, value):
+        self._value = value
+
+    def __call__(self):
+        from . import jt
+        class Reject(jt.Function):
+            def execute(inner, x):
+                out = jt.zeros_like(x)
+                out.start_grad()
+                return out
+            def grad(inner, grad_out):
+                raise RuntimeError(
+                    "sparse_addmm_sparse_backward: unsupported combination of layouts, "
+                    "grad: Strided, mat1: SparseCsc, mat2: Strided"
+                )
+        return Reject()(self._value)
+
+
 def sparse_mm(left, right):
     from . import jt
     from jittor._core.var import device_scope_like
     from jittor.sparse import sparse_array, spmm
 
-    if left.device != right.device or left.dtype != right.dtype:
-        raise RuntimeError("torch.sparse.mm requires matching devices and dtypes")
+    sparse_left = isinstance(left, (_SparseCOO, _SparseCSR))
+    sparse_right = isinstance(right, (_SparseCOO, _SparseCSR))
+    if not sparse_left and sparse_right:
+        _validate_sparse_mm_dense(left, argument="mat1", csr=isinstance(right, _SparseCSR))
+        if int(right.ndim) != 2:
+            raise RuntimeError(f"addmm: matrices expected, got {right.ndim}D tensor")
+        if int(left.shape[1]) != int(right.shape[0]):
+            raise RuntimeError(
+                f"addmm: Argument #3 (dense): Expected dim 0 size {right.shape[0]}, got {left.shape[1]}"
+            )
+        if left.device != right.device or left.dtype != right.dtype:
+            raise RuntimeError("torch.sparse.mm requires matching devices and dtypes")
+        right_dense = right.to_dense()
+        if isinstance(right, _SparseCSR):
+            right_dense = right_dense.detach()
+        result = left.matmul(right_dense)
+        if isinstance(right, _SparseCSR) and bool(getattr(right._values, "requires_grad", False)):
+            anchor = _RejectSparseCSRBackward(right._values)().sum() * 0
+            result = result + anchor
+        return result
+    if not sparse_left:
+        raise TypeError("torch.sparse.mm expects a sparse input tensor")
+    if not sparse_right:
+        _validate_sparse_mm_dense(right, argument="mat2", csr=isinstance(left, _SparseCSR))
+        if int(left.shape[1]) != int(right.shape[0]):
+            raise RuntimeError(
+                f"addmm: Argument #3 (dense): Expected dim 0 size {left.shape[1]}, got {right.shape[0]}"
+            )
+        if left.device != right.device or left.dtype != right.dtype:
+            raise RuntimeError("torch.sparse.mm requires matching devices and dtypes")
+    else:
+        if left.device != right.device or left.dtype != right.dtype:
+            raise RuntimeError("torch.sparse.mm requires matching devices and dtypes")
+        if isinstance(left, _SparseCOO) != isinstance(right, _SparseCOO):
+            if isinstance(left, _SparseCOO):
+                message = "addmm: computation on CPU is not implemented for SparseCsr + Sparse @ SparseCsr"
+            else:
+                message = "addmm: computation on CPU is not implemented for Sparse + SparseCsr @ Sparse"
+            raise RuntimeError(message)
+
     if isinstance(left, _SparseCOO) and isinstance(right, _SparseCOO):
         return _sparse_coo_matmul_coo(left, right)
     if isinstance(left, _SparseCSR) and isinstance(right, _SparseCSR):
         return _sparse_coo_matmul_coo(left.to_sparse_coo(), right.to_sparse_coo()).to_sparse_csr()
-    if isinstance(left, _SparseCOO) and isinstance(right, _SparseCSR):
-        return _sparse_coo_matmul_coo(left, right.to_sparse_coo())
-    if isinstance(left, _SparseCSR) and isinstance(right, _SparseCOO):
-        return _sparse_coo_matmul_coo(left.to_sparse_coo(), right)
     if isinstance(left, _SparseCSR):
-        if len(left._size) != 2:
-            raise RuntimeError("torch.sparse.mm expects 2-D sparse CSR matrix")
         with device_scope_like(right, prefer_reference=True):
             values = left._values
             nnz = int(values.shape[-1])
@@ -1475,10 +1669,8 @@ def sparse_mm(left, right):
     with device_scope_like(right):
         output = spmm(coo, right)
         if not coo.nnz:
-            # Preserve zero gradients for the empty operand and the dense input.
             output = output + coo.values.sum() + right[:0].sum()
         return output
-
 
 def sparse_addmm(input, mat1, mat2, *, beta=1, alpha=1):
     mm_res = sparse_mm(mat1, mat2)

@@ -3655,7 +3655,8 @@ def _var_numpy(self, *, force=False):
                 f"can't convert {self.device} device type tensor to numpy. "
                 "Use Tensor.cpu() to copy the tensor to host memory first."
             )
-        if bool(getattr(self, "requires_grad", False)):
+        if (bool(getattr(self, "requires_grad", False))
+                and not bool(getattr(_owner.jt.flags, "no_grad", False))):
             raise RuntimeError(
                 "Can't call numpy() on Tensor that requires grad. Use tensor.detach().numpy() instead."
             )
@@ -7233,6 +7234,8 @@ def _api_dlpack_device(self):
 
 
 def _api_dlpack(self, *, stream=None, max_version=None, dl_device=None, copy=None):
+    if bool(getattr(self, "requires_grad", False)):
+        raise BufferError("Can't export tensors that require gradient, use tensor.detach()")
     src = self
     if dl_device is not None:
         req_t, req_id = int(dl_device[0]), int(dl_device[1])
