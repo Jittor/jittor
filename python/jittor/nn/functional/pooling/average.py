@@ -267,6 +267,15 @@ def adaptive_avg_pool2d(input, output_size):
     if in_ndim != 4 and in_ndim != 3:
         raise ValueError("adaptive_avg_pool2d expects a 3-D or 4-D input")
     in_shape = input.shape
+    if isinstance(output_size, int):
+        out_pair = (output_size, output_size)
+    elif isinstance(output_size, (tuple, list)) and len(output_size) == 2:
+        out_pair = tuple(in_shape[-2+i] if v is None else int(v) for i, v in enumerate(output_size))
+    else:
+        out_pair = None
+    if out_pair is not None and any(v == 0 for v in out_pair):
+        empty = jt.zeros(tuple(int(v) for v in in_shape[:-2]) + out_pair, dtype=input.dtype)
+        return empty + input.sum() * 0 if input.requires_grad else empty
     if type(output_size) is int:
         if output_size <= 0:
             raise ValueError("adaptive_avg_pool2d output dimensions must be positive integers")

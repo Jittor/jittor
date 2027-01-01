@@ -118,17 +118,48 @@ class PoissonNLLLoss(_FunctionalLoss):
 
 
 class PixelShuffle(Module):
-    def __init__(self, factor):
+    def __init__(self, upscale_factor):
         super().__init__()
-        self._f = factor
+        self.upscale_factor = upscale_factor
 
     def execute(self, value):
-        return get_install_context(jt).target_namespace.nn.functional.pixel_shuffle(value, self._f)
+        return get_install_context(jt).target_namespace.nn.functional.pixel_shuffle(value, self.upscale_factor)
 
 
-class PixelUnshuffle(PixelShuffle):
+class PixelUnshuffle(Module):
+    def __init__(self, downscale_factor):
+        super().__init__()
+        self.downscale_factor = downscale_factor
+
     def execute(self, value):
-        return get_install_context(jt).target_namespace.nn.functional.pixel_unshuffle(value, self._f)
+        return get_install_context(jt).target_namespace.nn.functional.pixel_unshuffle(value, self.downscale_factor)
+
+
+class UpsamplingNearest2d(Module):
+    def __init__(self, size=None, scale_factor=None):
+        super().__init__()
+        if size is not None and scale_factor is not None:
+            raise ValueError("only one of size or scale_factor should be defined")
+        self.size = size
+        self.scale_factor = scale_factor
+
+    def execute(self, value):
+        functional = get_install_context(jt).target_namespace.nn.functional
+        return functional.interpolate(value, size=self.size, scale_factor=self.scale_factor, mode="nearest")
+
+
+class UpsamplingBilinear2d(Module):
+    def __init__(self, size=None, scale_factor=None):
+        super().__init__()
+        if size is not None and scale_factor is not None:
+            raise ValueError("only one of size or scale_factor should be defined")
+        self.size = size
+        self.scale_factor = scale_factor
+
+    def execute(self, value):
+        functional = get_install_context(jt).target_namespace.nn.functional
+        return functional.interpolate(value, size=self.size, scale_factor=self.scale_factor,
+                                      mode="bilinear", align_corners=True)
 
 
 LOSS_CLASSES = (HuberLoss, SmoothL1Loss, MarginRankingLoss, CosineEmbeddingLoss,

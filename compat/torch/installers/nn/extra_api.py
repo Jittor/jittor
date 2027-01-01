@@ -12,6 +12,7 @@ import copy as _copy
 import copy as _copy2
 import types as _types_nn_private
 import warnings
+import operator
 from ...context import get_install_context
 from ..._dispatch_mode import _active_threads, any_torch_dispatch_mode_on_stack
 from ...types import (
@@ -1988,6 +1989,16 @@ class _Reduction:
 
 
 def _adaptive_max_pool2d(input, output_size, return_indices=False):
+    if isinstance(output_size, int):
+        out_size = (output_size, output_size)
+    else:
+        out_size = tuple(output_size)
+    if any(int(v) == 0 for v in out_size):
+        shape = tuple(int(v) for v in input.shape[:-2]) + tuple(int(v) for v in out_size)
+        empty = jt.zeros(shape, dtype=input.dtype)
+        if input.requires_grad:
+            empty = empty + input.sum() * 0
+        return (empty, jt.zeros(shape, dtype="int64")) if return_indices else empty
     _context = get_install_context(jt)
     nn = _context.target_namespace.nn
     return nn.AdaptiveMaxPool2d(output_size, return_indices=return_indices)(input)
@@ -2187,7 +2198,12 @@ class Unflatten(nn.Module):
 
 
 def _channel_shuffle_fn(input, groups):
-    groups = int(groups)
+    if isinstance(groups, bool):
+        raise TypeError("channel_shuffle(): argument 'groups' (position 2) must be int, not bool")
+    try:
+        groups = operator.index(groups)
+    except TypeError:
+        raise TypeError("channel_shuffle(): argument 'groups' (position 2) must be int") from None
     if groups <= 0:
         raise ValueError(f"Number of groups to divide channels in must be positive, got {groups}")
     if input.ndim < 3:
@@ -2206,7 +2222,12 @@ class ChannelShuffle(nn.Module):
 
     def __init__(self, groups):
         super().__init__()
-        self.groups = int(groups)
+        if isinstance(groups, bool):
+            raise TypeError("ChannelShuffle(): argument 'groups' must be int, not bool")
+        try:
+            self.groups = operator.index(groups)
+        except TypeError:
+            raise TypeError("ChannelShuffle(): argument 'groups' must be int") from None
 
     def execute(self, input):
         return _channel_shuffle_fn(input, self.groups)
@@ -2283,6 +2304,10 @@ def _adaptive_avg_pool1d_fn(input, output_size):
     else:
         out_l = int(output_size)
     with device_scope_like(input):
+        if out_l == 0:
+            shape = tuple(int(v) for v in input.shape[:-1]) + (0,)
+            empty = jt.zeros(shape, dtype=input.dtype)
+            return empty + input.sum() * 0 if input.requires_grad else empty
         if input.ndim == 2:
             x4 = input.unsqueeze(0).unsqueeze(2)
             return nn.AdaptiveAvgPool2d((1, out_l))(x4).squeeze(2).squeeze(0)

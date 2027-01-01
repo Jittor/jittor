@@ -37,6 +37,13 @@ def unfold(X, kernel_size, dilation=1, padding=0, stride=1):
             // stride[i - 2]
             + 1
         )
+    if block_nums[0] <= 0 or block_nums[1] <= 0:
+        raise RuntimeError(
+            "Given input with spatial size (%d, %d), kernel_size=%s, dilation=%s, "
+            "padding=%s, calculated shape of the array of sliding blocks as (%d, %d), "
+            "but its components must be at least 1"
+            % (h, w, kernel_size, dilation, padding, block_nums[0], block_nums[1])
+        )
     if padding[0] != 0 or padding[1] != 0:
         X = X.reindex(
             [n, c, h + padding[0] * 2, w + padding[1] * 2],
@@ -89,6 +96,26 @@ def fold(X, output_size, kernel_size, dilation=1, padding=0, stride=1):
             )
             // stride[i - 2]
             + 1
+        )
+    if block_nums[0] <= 0 or block_nums[1] <= 0:
+        raise RuntimeError(
+            "Given output_size=%s, kernel_size=%s, dilation=%s, padding=%s, stride=%s, "
+            "calculated sliding blocks as (%d, %d), but the components must be at least 1"
+            % (output_size, kernel_size, dilation, padding, stride, block_nums[0], block_nums[1])
+        )
+    expected_num = block_nums[0] * block_nums[1]
+    if num != expected_num:
+        raise RuntimeError(
+            "Given output_size=%s, kernel_size=%s, dilation=%s, padding=%s, stride=%s, "
+            "expected size of input's dimension 2 to match the calculated number of "
+            "sliding blocks %d, but got input.size(2)=%d"
+            % (output_size, kernel_size, dilation, padding, stride, expected_num, num)
+        )
+    if cl % area != 0:
+        raise RuntimeError(
+            "Expected size of input's dimension 1 to be divisible by the product of "
+            "kernel_size, but got input.size(1)=%d and kernel_size=%s"
+            % (cl, kernel_size)
         )
     is_bool = _jittor_dtype_name(X.dtype) == "bool"
     src = X.int32() if is_bool else X

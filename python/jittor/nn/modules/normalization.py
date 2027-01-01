@@ -322,6 +322,12 @@ LayerNorm3d = LayerNorm
 
 class GroupNorm(Module):
     def __init__(self, num_groups, num_channels, eps=1e-5, affine=True, is_train=True):
+        if num_groups == 0:
+            raise ZeroDivisionError("integer modulo by zero")
+        if num_groups < 0:
+            raise ValueError("num_groups must be greater than 0")
+        if num_channels % num_groups != 0:
+            raise ValueError(f"num_channels ({num_channels}) must be divisible by num_groups ({num_groups})")
         self.num_groups = num_groups
         self.num_channels = num_channels
         self.eps = eps

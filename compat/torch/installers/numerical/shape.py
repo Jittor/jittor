@@ -125,6 +125,9 @@ def _movedim_impl(x, source, destination):
             if int(d) not in (0, -1):
                 raise IndexError(f"Dimension out of range for 0-D tensor: {d}")
         return x
+    for value in (*src_in, *dst_in):
+        if int(value) < -nd or int(value) >= nd:
+            raise IndexError(f"Dimension out of range (expected to be in range of [{-nd}, {nd - 1}], but got {value})")
     src = [s % nd for s in src_in]
     dst = [d % nd for d in dst_in]
     order = [d for d in range(nd) if d not in src]

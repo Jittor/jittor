@@ -92,9 +92,25 @@ def pad(x, padding=None, mode="constant", value=0, pad=None):
             f"got padding={padding} for input shape {list(x.shape)}"
         )
 
-    if mode in ("reflect", "replicate") and x_ndim in (plen // 2 + 1, plen // 2 + 2):
-        if x.shape[-(plen // 2 + 1)] == 0:
-            raise RuntimeError(f"Expected non-zero channel dimension for {mode} padding, got {list(x.shape)}")
+    if mode != "constant":
+        supported = 1 if x_ndim <= 3 else x_ndim - 2
+        if plen // 2 != supported:
+            raise NotImplementedError(
+                f"Padding size {plen} is not supported for {x_ndim}D input tensor"
+            )
+        if (x_ndim == 2 and int(x.shape[0]) == 0) or (x_ndim >= 3 and int(x.shape[1]) == 0):
+            raise RuntimeError(f"Expected non-zero batch/channel dimensions for {mode} padding, got {list(x.shape)}")
+        spatial = tuple(int(v) for v in x.shape[-supported:])
+        pairs = tuple(zip(padding[::2], padding[1::2]))
+        if any(v == 0 for v in spatial):
+            raise RuntimeError(
+                f"Expected non-empty spatial dimensions for {mode} padding, got {list(x.shape)}"
+            )
+        for dim, (left, right) in zip(reversed(spatial), pairs):
+            if mode == "reflect" and (left >= dim or right >= dim):
+                raise RuntimeError("Padding size should be less than the corresponding input dimension")
+            if mode == "circular" and (left > dim or right > dim):
+                raise RuntimeError("Padding value causes wrapping around more than once.")
 
     # Fast exact-int normalization for common 2/4/6-element pad tuples/lists.
     if plen == 2 and type(padding[0]) is int and type(padding[1]) is int:

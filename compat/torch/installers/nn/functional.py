@@ -127,6 +127,11 @@ def _public_embedding_op(fn):
 
 @_public_embedding_op
 def embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=False):
+    if _jittor_dtype_name(weight.dtype) not in ("float16", "bfloat16", "float32", "float64") or weight.ndim != 2:
+        raise RuntimeError("'weight' must be 2-D")
+    if _jittor_dtype_name(indices.dtype) not in ("int32", "int64"):
+        raise RuntimeError("Expected tensor for argument #1 'indices' to have one of the following scalar types: Long, Int")
+    _normalize_padding_idx(_embedding_index(padding_idx), int(weight.shape[0]))
     target = get_install_context(jt).target_namespace
     args = _embedding_args(weight, indices, _embedding_index(padding_idx),
                            scale_grad_by_freq, sparse)
@@ -141,6 +146,12 @@ def embedding_renorm_(input, indices, max_norm, norm_type):
 
 def _embedding_compat(input, weight, padding_idx=None, max_norm=None,
                       norm_type=2.0, scale_grad_by_freq=False, sparse=False):
+    if weight.ndim != 2:
+        raise RuntimeError("'weight' must be 2-D")
+    if _jittor_dtype_name(input.dtype) not in ("int32", "int64"):
+        raise RuntimeError("Expected tensor for argument #1 'indices' to have one of the following scalar types: Long, Int")
+    if padding_idx is not None:
+        _normalize_padding_idx(_embedding_index(padding_idx), int(weight.shape[0]))
     ctx = get_install_context(jt)
     target = ctx.target_namespace
     tensor_type = ctx.state["Var"]
@@ -259,6 +270,14 @@ def _embedding_bag_compat(
     scale_grad_by_freq=False, mode="mean", sparse=False,
     per_sample_weights=None, include_last_offset=False, padding_idx=None,
 ):
+    if weight.ndim != 2 or _jittor_dtype_name(input.dtype) not in ("int32", "int64"):
+        raise RuntimeError("embedding_bag expects a 2-D weight and integer indices")
+    if offsets is not None:
+        if getattr(input, "is_cuda", False) is False and (offsets.numel() == 0 or int(offsets[0].item()) != 0):
+            raise RuntimeError("offsets[0] has to be 0")
+        limit = int(input.shape[0])
+        if getattr(input, "is_cuda", False) is False and int(offsets[-1].item()) > limit:
+            raise RuntimeError(f"offsets[-1] can not be greater than input's length {limit} but got offsets[-1] of {int(offsets[-1].item())}")
     if (sparse and mode != "max" and not jt.flags.no_grad
             and isinstance(weight, jt.Var) and weight.requires_grad and weight.ndim == 2):
         return _run_sparse_grad_embedding(
@@ -284,13 +303,20 @@ def _embedding_bag_compat(
 
 
 def _pixel_shuffle(input, upscale_factor):
-    r = int(upscale_factor)
+    if isinstance(upscale_factor, bool):
+        raise TypeError("pixel_shuffle(): argument 'upscale_factor' (position 2) must be int, not bool")
+    try:
+        r = operator.index(upscale_factor)
+    except TypeError:
+        raise TypeError("pixel_shuffle(): argument 'upscale_factor' (position 2) must be int") from None
     if input.ndim < 3:
         raise RuntimeError(
             "pixel_shuffle expects input to have at least 3 dimensions, but got %d" % input.ndim)
     lead = tuple(int(d) for d in input.shape[:-3])
     Cr2, H, W = (int(d) for d in input.shape[-3:])
-    if r <= 0 or Cr2 % (r * r) != 0:
+    if r <= 0:
+        raise RuntimeError("pixel_shuffle expects a positive upscale_factor, but got %s" % r)
+    if Cr2 % (r * r) != 0:
         raise RuntimeError(
             "pixel_shuffle expects channel dim (%d) divisible by upscale_factor^2 (%d)" % (Cr2, r * r))
     C = Cr2 // (r * r)
@@ -300,7 +326,12 @@ def _pixel_shuffle(input, upscale_factor):
     return input.reshape(lead + (C, r, r, H, W)).permute(*perm).reshape(lead + (C, H * r, W * r))
 
 def _pixel_unshuffle(input, downscale_factor):
-    r = int(downscale_factor)
+    if isinstance(downscale_factor, bool):
+        raise TypeError("pixel_unshuffle(): argument 'downscale_factor' (position 2) must be int, not bool")
+    try:
+        r = operator.index(downscale_factor)
+    except TypeError:
+        raise TypeError("pixel_unshuffle(): argument 'downscale_factor' (position 2) must be int") from None
     if input.ndim < 3:
         raise RuntimeError(
             "pixel_unshuffle expects input to have at least 3 dimensions, but got %d" % input.ndim)
@@ -376,6 +407,8 @@ def _bilinear(input1, input2, weight, *args, bias=_MISSING_BIAS):
 
 
 def _normalize(input, p=2.0, dim=1, eps=1e-12, out=None):
+    if "int" in _jittor_dtype_name(input.dtype) or _jittor_dtype_name(input.dtype) == "bool":
+        raise RuntimeError("linalg.vector_norm: Expected a floating point or complex tensor as input")
     result = jt.nn.normalize(input, p, dim, eps)
     if out is None:
         return result
@@ -395,6 +428,8 @@ def _normalize(input, p=2.0, dim=1, eps=1e-12, out=None):
 
 
 def _rms_norm(input, normalized_shape, weight=None, eps=None):
+    if isinstance(normalized_shape, int):
+        raise TypeError("rms_norm(): argument 'normalized_shape' (position 2) must be tuple of ints, not int")
     name = _dtype_to_str(input.dtype)
     if eps is None:
         eps = 2.220446049250313e-16 if name == "float64" else 1.1920929e-07
@@ -829,19 +864,24 @@ def _max_unpool2d(input, indices, kernel_size, stride=None, padding=0, output_si
     st = _norm_pool_tuple(stride, 2, "stride") if stride is not None else ks
     pd = _norm_pool_tuple(padding, 2, "padding")
     params = _max_unpool2d_parameters(ks, st)
+    if _jittor_dtype_name(idx.dtype) != "int64":
+        raise RuntimeError("elements in indices should be type int64 but got: %s" % _jittor_dtype_name(idx.dtype).title())
     b, c, ph, pw = (int(d) for d in x.shape)
+    default_h = (ph - 1) * st[0] - 2 * pd[0] + ks[0]
+    default_w = (pw - 1) * st[1] - 2 * pd[1] + ks[1]
     if output_size is not None:
         out_h, out_w = int(output_size[-2]), int(output_size[-1])
     else:
-        out_h = (ph - 1) * st[0] - 2 * pd[0] + ks[0]
-        out_w = (pw - 1) * st[1] - 2 * pd[1] + ks[1]
+        out_h, out_w = default_h, default_w
+    lower_h, lower_w = default_h - st[0], default_w - st[1]
+    max_h, max_w = default_h + st[0], default_w + st[1]
+    if output_size is not None and not (lower_h <= out_h <= max_h and lower_w <= out_w <= max_w):
+        raise ValueError(f'invalid output_size "{tuple(output_size[-2:])}"')
+    total = out_h * out_w
+    if getattr(input, "is_cuda", False) is False and (bool((idx < 0).any()) or bool((idx >= total).any())):
+        raise RuntimeError(f"Found an invalid max index (output volumes are of size {out_h}x{out_w})")
     with device_scope_like(input):
-        if pd == (0, 0):
-            out = _native_max_unpool2d(
-                x, idx, output_size=(b, c, out_h, out_w), **params
-            )
-        else:
-            out = x.reindex_reduce(
+        out = x.reindex_reduce(
                 op="add",
                 shape=[b, c, out_h, out_w],
                 indexes=[
@@ -867,20 +907,25 @@ def _max_unpool3d(input, indices, kernel_size, stride=None, padding=0, output_si
     st = _norm_pool_tuple(stride, 3, "stride") if stride is not None else ks
     pd = _norm_pool_tuple(padding, 3, "padding")
     params = _max_unpool3d_parameters(ks, st)
+    if _jittor_dtype_name(idx.dtype) != "int64":
+        raise RuntimeError("elements in indices should be type int64 but got: %s" % _jittor_dtype_name(idx.dtype).title())
     b, c, pd_in, ph, pw = (int(d) for d in x.shape)
+    default = ((pd_in - 1) * st[0] - 2 * pd[0] + ks[0],
+               (ph - 1) * st[1] - 2 * pd[1] + ks[1],
+               (pw - 1) * st[2] - 2 * pd[2] + ks[2])
     if output_size is not None:
         out_d, out_h, out_w = int(output_size[-3]), int(output_size[-2]), int(output_size[-1])
     else:
-        out_d = (pd_in - 1) * st[0] - 2 * pd[0] + ks[0]
-        out_h = (ph - 1) * st[1] - 2 * pd[1] + ks[1]
-        out_w = (pw - 1) * st[2] - 2 * pd[2] + ks[2]
+        out_d, out_h, out_w = default
+    lower = tuple(default[i] - st[i] for i in range(3))
+    upper = tuple(default[i] + st[i] for i in range(3))
+    if output_size is not None and not all(lower[i] <= (out_d, out_h, out_w)[i] <= upper[i] for i in range(3)):
+        raise ValueError(f'invalid output_size "{tuple(output_size[-3:])}"')
+    total = out_d * out_h * out_w
+    if getattr(input, "is_cuda", False) is False and (bool((idx < 0).any()) or bool((idx >= total).any())):
+        raise RuntimeError(f"Found an invalid max index (output volumes are of size {out_d}x{out_h}x{out_w})")
     with device_scope_like(input):
-        if pd == (0, 0, 0):
-            out = _native_max_unpool3d(
-                x, idx, output_size=(b, c, out_d, out_h, out_w), **params
-            )
-        else:
-            out = x.reindex_reduce(
+        out = x.reindex_reduce(
                 op="add",
                 shape=[b, c, out_d, out_h, out_w],
                 indexes=[
@@ -1054,6 +1099,8 @@ def _triplet(anchor, positive, negative, margin=1.0, p=2.0, eps=1e-6,
              swap=False, size_average=None, reduce=None, reduction="mean"):
     reduction = _legacy_reduction(reduction, size_average, reduce)
     _check_reduction(reduction)
+    if margin <= 0:
+        raise ValueError(f"margin must be greater than 0, got {margin}")
 
     def _d(a, b):
         diff = a - b + eps
@@ -1082,7 +1129,7 @@ def _poisson_nll(input, target, log_input=True, full=False, size_average=None,
     return _reduce(loss, reduction)
 
 from types import MappingProxyType
-from .loss_modules import BCEWithLogitsLoss, CTCLoss, CrossEntropyLoss, LOSS_CLASSES, PixelShuffle, PixelUnshuffle
+from .loss_modules import (BCEWithLogitsLoss, CTCLoss, CrossEntropyLoss, LOSS_CLASSES, PixelShuffle, PixelUnshuffle, UpsamplingNearest2d, UpsamplingBilinear2d)
 from .extra_api import _adapt_extra, _rms_norm_portable_fp32, _try_acl_rms_norm, _try_single_round_rms_norm
 
 _JT_SOFTMAX = None
@@ -1436,7 +1483,10 @@ def _interpolate_2d_scale_factor(input, scale_factor, mode, align_corners,
         raise RuntimeError(f"Output size ({out_h}, {out_w}) must be positive")
     exact_size = (h * sf_h == float(out_h) and w * sf_w == float(out_w))
     if mode in ("bilinear", "bicubic") and out_h == h and out_w == w:
-        return input.clone()
+        # PyTorch CPU keeps bicubic scale-factor sampling when the rounded
+        # output happens to equal the input. CUDA has an identity fast path.
+        if not (mode == "bicubic" and getattr(input, "is_cuda", False) is False):
+            return input.clone()
     if align_corners or recompute_scale_factor or exact_size:
         return _jt_interpolate(input, size=(out_h, out_w), scale_factor=None,
                                mode=mode, align_corners=align_corners)
@@ -1448,8 +1498,9 @@ def _interpolate_2d_scale_factor(input, scale_factor, mode, align_corners,
     in_dtype = _jittor_dtype_name(input.dtype)
     if in_dtype == "float64":
         hid, wid = hid.float64(), wid.float64()
-    scale_h = 1.0 if (mode == "nearest" and out_h == h) else (1.0 / sf_h)
-    scale_w = 1.0 if (mode == "nearest" and out_w == w) else (1.0 / sf_w)
+    cpu_input = getattr(input, "is_cuda", False) is False
+    scale_h = 1.0 if (mode == "nearest" and out_h == h) or (cpu_input and mode == "bilinear" and out_h == h) else (1.0 / sf_h)
+    scale_w = 1.0 if (mode == "nearest" and out_w == w) or (cpu_input and mode == "bilinear" and out_w == w) else (1.0 / sf_w)
     if mode == "nearest":
         x = jt.floor(hid * scale_h).clamp(0, h - 1)
         y = jt.floor(wid * scale_w).clamp(0, w - 1)
@@ -1512,11 +1563,9 @@ def _trilinear_interpolate_3d(input, size, scale_factor, align_corners, recomput
     if any(t < 0 for t in targets):
         raise RuntimeError(f"Output sizes must be non-negative, got {targets}")
     if any(t == 0 for t in targets):
-        out_shape = tuple(int(d) for d in input.shape[:2]) + targets
-        empty = jt.zeros(out_shape, dtype=input.dtype)
-        if input.requires_grad:
-            empty = empty + (input.sum() * 0).cast(input.dtype)
-        return empty
+        raise RuntimeError(
+            f"Input and output sizes should be greater than 0, but got input {in_spatial} output {targets}"
+        )
     if targets == in_spatial:
         return input.clone()
 
@@ -1531,7 +1580,8 @@ def _trilinear_interpolate_3d(input, size, scale_factor, align_corners, recomput
             positions = jt.arange(target, dtype=compute_dtype) * ratio
         else:
             scale = None if (size is not None or recompute_scale_factor) else (1.0 / factor)
-            if length == target and (scale is None or scale == 1.0):
+            cpu_input = getattr(input, "is_cuda", False) is False
+            if length == target and (scale is None or scale == 1.0 or (cpu_input and size is None)):
                 continue
             ratio = (length / target) if scale is None else scale
             positions = (jt.arange(target, dtype=compute_dtype) + 0.5) * ratio - 0.5
@@ -1593,6 +1643,8 @@ def _interpolate(input=None, size=None, scale_factor=None,
     # Give interpolation the same spatial tuple as Tensor.size()[2:].
     if isinstance(size, jt.NanoVector):
         size = tuple(size)
+    if size is not None and scale_factor is not None:
+        raise ValueError("only one of size or scale_factor should be defined")
     if size is not None and recompute_scale_factor:
         raise ValueError(
             "recompute_scale_factor is not meaningful with an explicit size."
@@ -1697,6 +1749,14 @@ def _cross_entropy(input, target, weight=None, size_average=None,
     from jittor.nn.functional._amp import prefers_half
     if ignore_index is None:
         raise TypeError("cross_entropy_loss(): argument 'ignore_index' must be int, not NoneType")
+    if label_smoothing < 0:
+        label_smoothing = 0.0
+    if label_smoothing > 1:
+        raise RuntimeError(f"label_smoothing must be between 0.0 and 1.0. Got: {label_smoothing}")
+    if "int" in _jittor_dtype_name(input.dtype):
+        raise NotImplementedError("log_softmax_lastdim_kernel_impl not implemented for integer input")
+    if _jittor_dtype_name(target.dtype) not in ("int64",) and target.ndim != input.ndim:
+        raise RuntimeError("expected scalar type Long but found %s" % _jittor_dtype_name(target.dtype).title())
     # Cross entropy is a float32 autocast operation, including its reduction
     # and log-softmax. Merely casting the input leaves the AMP register able
     # to lower the intermediates again.
@@ -2339,9 +2399,8 @@ def _install_functional(ctx):
     if not hasattr(F, "pixel_unshuffle"):
         F.pixel_unshuffle = _pixel_unshuffle
         g.pixel_unshuffle = _pixel_unshuffle
-    for template in (PixelShuffle, PixelUnshuffle):
-        if not hasattr(nn, template.__name__):
-            setattr(nn, template.__name__, _adapt_extra(template, ctx.registry))
+    for template in (PixelShuffle, PixelUnshuffle, UpsamplingNearest2d, UpsamplingBilinear2d):
+        setattr(nn, template.__name__, _adapt_extra(template, ctx.registry))
     # F.logsigmoid (DPO/preference losses), F.gumbel_softmax (discrete/MoE sampling).
     if not hasattr(F, "tanh"):
         F.tanh = _api_F_tanh

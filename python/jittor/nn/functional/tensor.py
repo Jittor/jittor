@@ -235,6 +235,8 @@ def one_hot(x: jt.Var, num_classes: int = -1) -> jt.Var:
 
     from jittor._core.dtypes import dtype_name
 
+    if dtype_name(x.dtype) != "int64":
+        raise RuntimeError("one_hot is only applicable to index tensor of type LongTensor.")
     assert dtype_name(x.dtype) in (
         "bool",
         "int8",
@@ -250,6 +252,12 @@ def one_hot(x: jt.Var, num_classes: int = -1) -> jt.Var:
         num_classes = int(num_classes.item())
     else:
         num_classes = int(num_classes)
+    if num_classes == -1 and x.numel() == 0:
+        raise RuntimeError("Can not infer total number of classes from empty tensor.")
+    if num_classes == 0:
+        raise RuntimeError("Can not infer total number of classes from empty tensor." if x.numel() == 0 else "Class values must be smaller than num_classes.")
+    if num_classes < 0 and x.numel() > 0:
+        raise RuntimeError("Class values must be smaller than num_classes.")
     if num_classes == -1:
         num_classes = int(x.max().item()) + 1
 

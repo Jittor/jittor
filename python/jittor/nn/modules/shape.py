@@ -1,6 +1,7 @@
 """Stateful shape modules exposed through :mod:`jittor.nn`."""
 
 import jittor as jt
+import operator
 
 
 class Identity(jt.Module):
@@ -22,9 +23,6 @@ class Flatten(jt.Module):
 
 class PixelShuffle(jt.Module):
     def __init__(self, upscale_factor):
-        assert upscale_factor > 0, "upscale_factor must be greater than zero,got {}".format(
-            upscale_factor
-        )
         self.upscale_factor = upscale_factor
 
     def execute(self, x):
@@ -35,13 +33,17 @@ class PixelShuffle(jt.Module):
         lead = tuple(x.shape[:-3])
         c, h, w = x.shape[-3], x.shape[-2], x.shape[-1]
         r = self.upscale_factor
+        if isinstance(r, bool):
+            raise TypeError("pixel_shuffle(): argument 'upscale_factor' (position 2) must be int, not bool")
+        try:
+            r = operator.index(r)
+        except TypeError:
+            raise TypeError("pixel_shuffle(): argument 'upscale_factor' (position 2) must be int") from None
+        if r <= 0:
+            raise RuntimeError("pixel_shuffle expects a positive upscale_factor, but got {}".format(r))
         assert c % (r * r) == 0, (
             "input channel needs to be divided by upscale_factor's square in PixelShuffle"
         )
-        if r <= 0:
-            raise RuntimeError(
-                "pixel_shuffle expects a positive upscale_factor, but got {}".format(r)
-            )
         n = 1
         for d in lead:
             n *= int(d)

@@ -231,6 +231,13 @@ def _pool2d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
             w -= 1
         use_code_op = op in ['maximum', 'minimum']
 
+    if return_indices and dtype_name(x.dtype) in ("float16", "bfloat16") and dispatch_context(x).backend == "cpu":
+        result = _pool2d(x.float32(), ceil_mode=ceil_mode, count_include_pad=count_include_pad,
+                          kernel_size=kernel_size, op=op, padding=padding,
+                          return_indices=return_indices, stride=stride)
+        values, indices = result
+        return values.cast(x.dtype), indices
+
     may_be_nhwc = (
         use_code_op and _state.pool_use_code_op and not return_indices
         and (not x._storage_is_contiguous() or C == 1 or (H == 1 and W == 1))
