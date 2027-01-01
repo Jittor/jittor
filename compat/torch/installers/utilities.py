@@ -151,6 +151,12 @@ class OrderedSet(_collections_abc.MutableSet):
     def __init__(self, iterable=None):
         self._dict = dict.fromkeys(iterable) if iterable is not None else {}
 
+    @staticmethod
+    def _from_dict(dict_inp):
+        result = OrderedSet()
+        result._dict = dict_inp
+        return result
+
     def __contains__(self, elem):
         return elem in self._dict
 
@@ -172,8 +178,19 @@ class OrderedSet(_collections_abc.MutableSet):
     def clear(self):
         self._dict.clear()
 
+    @classmethod
+    def _wrap_iter_in_set(cls, other):
+        if not isinstance(other, _collections_abc.Set) and isinstance(other, _collections_abc.Iterable):
+            return cls(other)
+        return other
+
+    def pop(self):
+        if not self:
+            raise KeyError("pop from an empty set")
+        return self._dict.popitem()[0]
+
     def copy(self):
-        return OrderedSet(self._dict)
+        return OrderedSet._from_dict(self._dict.copy())
 
     def update(self, *others):
         for other in others:
@@ -182,8 +199,7 @@ class OrderedSet(_collections_abc.MutableSet):
 
     def difference_update(self, *others):
         for other in others:
-            for elem in other:
-                self._dict.pop(elem, None)
+            self -= other
 
     def intersection_update(self, *others):
         for other in others:
@@ -204,6 +220,18 @@ class OrderedSet(_collections_abc.MutableSet):
         res = self.copy()
         res.difference_update(*others)
         return res
+
+    def issubset(self, other):
+        return self <= self._wrap_iter_in_set(other)
+
+    def issuperset(self, other):
+        return self >= self._wrap_iter_in_set(other)
+
+    def symmetric_difference(self, other):
+        return self ^ other
+
+    def symmetric_difference_update(self, other):
+        self ^= other
 
     def __repr__(self):
         if not self._dict:
@@ -313,6 +341,41 @@ class WeakIdKeyDictionary(_collections_abc.MutableMapping):
         for key, value in self.items():
             new[key] = value
         return new
+
+    __copy__ = copy
+
+    def __deepcopy__(self, memo):
+        from copy import deepcopy
+        new = type(self)(ref_type=self.ref_type)
+        for key, value in self.items():
+            new[key] = deepcopy(value, memo)
+        return new
+
+    def popitem(self):
+        while True:
+            ref, value = self.data.popitem()
+            key = ref()
+            if key is not None:
+                return key, value
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+    def __or__(self, other):
+        if isinstance(other, _collections_abc.Mapping):
+            result = self.copy()
+            result.update(other)
+            return result
+        return NotImplemented
+
+    def __ror__(self, other):
+        if isinstance(other, _collections_abc.Mapping):
+            result = type(self)()
+            result.update(other)
+            result.update(self)
+            return result
+        return NotImplemented
 
     def keyrefs(self):
         return list(self.data.keys())
@@ -898,35 +961,97 @@ class _UtilsNS(_types2.ModuleType):
         raise AttributeError(name)
 
 
-class LeafSpec:
-    num_leaves = 1
-
-    def flatten_up_to(self, tree):
-        return [tree]
-
-    def __eq__(self, other):
-        return type(self) is type(other)
-
-    def __hash__(self):
-        return hash((None, None, ()))
+import dataclasses as _dataclasses
 
 
+@_dataclasses.dataclass(init=False, frozen=True, eq=True, repr=False, slots=True)
 class TreeSpec:
+    type: object
+    _context: object
+    _children: list
+    num_nodes: int = _dataclasses.field(init=False)
+    num_leaves: int = _dataclasses.field(init=False)
+    num_children: int = _dataclasses.field(init=False)
+
     def __init__(self, type, context, children_specs):
-        self.type = type
-        self.context = context
-        self.children_specs = list(children_specs)
-        self.num_leaves = sum(getattr(c, "num_leaves", 1) for c in self.children_specs)
+        object.__setattr__(self, "type", type)
+        object.__setattr__(self, "_context", context)
+        object.__setattr__(self, "_children", list(children_specs))
+        if type is None:
+            if context is not None or children_specs:
+                raise AssertionError("leaf node should not have a context or children")
+            num_nodes, num_leaves, num_children = 1, 1, 0
+        else:
+            num_nodes = 1 + sum(child.num_nodes for child in self._children)
+            num_leaves = sum(child.num_leaves for child in self._children)
+            num_children = len(self._children)
+        object.__setattr__(self, "num_nodes", num_nodes)
+        object.__setattr__(self, "num_leaves", num_leaves)
+        object.__setattr__(self, "num_children", num_children)
+
+    @property
+    def context(self):
+        return self._context
+
+    @property
+    def children_specs(self):
+        return self._children
+
+    def __repr__(self, indent=0):
+        if self.is_leaf():
+            return "*"
+        prefix = f"TreeSpec({self.type.__name__}, {self.context}, ["
+        if self.num_children == 0:
+            return prefix + "])"
+        child_indent = indent + 2
+        first = self._children[0].__repr__(child_indent)
+        if self.num_children == 1:
+            return prefix + first + "])"
+        rest = ",\n" + " " * child_indent
+        return prefix + first + rest + rest.join(
+            child.__repr__(child_indent) for child in self._children[1:]
+        ) + "])"
 
     def __eq__(self, other):
         if self is other:
             return True
-        return (type(self) is type(other) and self.type is other.type
-                and self.context == other.context
+        if type(self) is not type(other):
+            return NotImplemented
+        return (self.type is other.type and self.context == other.context
                 and self.children_specs == other.children_specs)
+
+    def is_leaf(self):
+        return self.num_nodes == 1 and self.num_leaves == 1
+
+    def children(self):
+        return self._children.copy()
+
+    def child(self, index):
+        return self._children[index]
+
+    def unflatten(self, leaves):
+        if not isinstance(leaves, (list, tuple)):
+            leaves = list(leaves)
+        if len(leaves) != self.num_leaves:
+            raise ValueError(
+                f"treespec.unflatten(leaves): `leaves` has length {len(leaves)} "
+                f"but the spec refers to a pytree that holds {self.num_leaves} items ({self})."
+            )
+        if self.is_leaf():
+            return leaves[0]
+        nodes = _utilities_context().state["pytree_nodes"]
+        children = []
+        start = 0
+        for child in self._children:
+            end = start + child.num_leaves
+            children.append(child.unflatten(leaves[start:end]))
+            start = end
+        return nodes[self.type].unflatten_fn(children, self.context)
 
     def flatten_up_to(self, tree):
         """Match this prefix, preserving whole subtrees at leaf positions."""
+        if self.is_leaf():
+            return [tree]
         kind = _get_node_type(tree)
         mappings = (dict, OrderedDict, defaultdict)
         mapping = self.type in mappings and kind in mappings
@@ -970,6 +1095,19 @@ class TreeSpec:
             # equal hashes when their context is omitted from the hash.
             context = None
         return hash((self.type, context, tuple(self.children_specs)))
+
+
+class LeafSpec(TreeSpec):
+    __slots__ = ()
+
+    def __init__(self):
+        super().__init__(None, None, [])
+
+    def __repr__(self, indent=0):
+        return "*"
+
+
+_LEAF_SPEC = LeafSpec()
 
 
 class MappingKey:
@@ -1108,7 +1246,7 @@ def _treespec_dumps(treespec, protocol=None):
     if not isinstance(treespec, (TreeSpec, LeafSpec)):
         raise TypeError("treespec must be a TreeSpec")
     if protocol is not None and protocol != 1:
-        raise ValueError("Only TreeSpec serialization protocol 1 is supported")
+        raise ValueError(f"Unknown protocol {protocol}. Available protocols: [1]")
     nodes = _utilities_context().state["pytree_nodes"]
     builtin_names = {list: "builtins.list", tuple: "builtins.tuple",
                      dict: "builtins.dict", OrderedDict: "collections.OrderedDict",
@@ -1162,7 +1300,7 @@ def _treespec_loads(serialized):
     def decode(data):
         tname = data["type"]
         if tname is None:
-            return LeafSpec()
+            return _LEAF_SPEC
         node_cls = by_name.get(tname)
         if node_cls is None:
             raise NotImplementedError(f"Unknown serialized TreeSpec type: {tname!r}")
@@ -1218,7 +1356,7 @@ def _tree_flatten(tree, is_leaf=None):
         node_type = _get_node_type(value)
         if (is_leaf is not None and is_leaf(value)) or node_type not in nodes:
             leaves.append(value)
-            return LeafSpec()
+            return _LEAF_SPEC
         children, context = nodes[node_type].flatten_fn(value)
         return TreeSpec(node_type, context, [rec(child) for child in children])
 
@@ -1261,7 +1399,7 @@ def _tree_flatten_with_path(tree, is_leaf=None):
         node_type = _get_node_type(value)
         if (is_leaf is not None and is_leaf(value)) or node_type not in nodes:
             leaves.append((path, value))
-            return LeafSpec()
+            return _LEAF_SPEC
         node = nodes[node_type]
         if node.flatten_with_keys_fn is None:
             raise ValueError("No flatten_with_keys_fn registered for " + str(node_type))
@@ -1318,11 +1456,25 @@ class RemovableHandle:
             if table is not None:
                 table.pop(self.id, None)
 
+    def __getstate__(self):
+        return (
+            self.hooks_dict_ref(),
+            self.id,
+            tuple(ref() for ref in self.extra_dict_ref),
+        )
+
+    def __setstate__(self, state):
+        hooks_dict = state[0]
+        self.hooks_dict_ref = _weakref.ref(hooks_dict if hooks_dict is not None else OrderedDict())
+        self.id = state[1]
+        RemovableHandle.next_id = max(RemovableHandle.next_id, self.id + 1)
+        extras = state[2] if len(state) >= 3 else None
+        self.extra_dict_ref = () if extras is None else tuple(_weakref.ref(table) for table in extras)
+
     def __enter__(self):
         return self
     def __exit__(self, *exc):
         self.remove()
-        return False
 
 
 import enum as _enum_dl
@@ -2133,6 +2285,9 @@ def install(ctx):
         _pytree.SUPPORTED_NODES = SUPPORTED_NODES
         _pytree.LeafSpec = LeafSpec
         _pytree.TreeSpec = TreeSpec
+        _pytree.PyTreeSpec = TreeSpec
+        _pytree._LEAF_SPEC = _LEAF_SPEC
+        _pytree.treespec_leaf = lambda: _LEAF_SPEC
         _pytree.PyTree = object
         _pytree.Context = object
         _pytree.MappingKey = MappingKey

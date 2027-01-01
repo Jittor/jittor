@@ -2715,6 +2715,8 @@ def get_device_module(device=None):
         return g.npu
     if name == "cpu":
         return g.cpu
+    if name == "meta":
+        return g.device("meta")
     raise NotImplementedError(
         "torch.get_device_module(%r): unsupported device type %r" % (device, name))
 

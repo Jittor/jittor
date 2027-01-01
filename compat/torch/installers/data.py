@@ -1496,31 +1496,40 @@ class _MapDatasetFetcher(_BaseDatasetFetcher):
 
 
 def _get_device_states(*args):
-    """Collect unique CUDA device indices and their RNG states from ``args``."""
-    from ..context import get_install_context
-    g = get_install_context(jt).target_namespace
-    cuda = getattr(g, "cuda", None)
+    """Collect unique accelerator device indices and their RNG states from ``args``."""
+    from .utilities import _tree_map
+
+    device_type = _infer_device_type(*args)
+    device_module = _get_device_module(device_type)
     seen = set()
     devices = []
 
     def _collect(item):
         if isinstance(item, jt.Var):
             dev = getattr(item, "device", None)
-            if getattr(dev, "type", None) == "cuda":
-                idx = dev.index if getattr(dev, "index", None) is not None else cuda.current_device()
-                if idx not in seen:
-                    seen.add(idx)
-                    devices.append(int(idx))
-        elif isinstance(item, (tuple, list)):
-            for sub in item:
-                _collect(sub)
-        elif isinstance(item, dict):
-            for sub in item.values():
-                _collect(sub)
+            dev_type = getattr(dev, "type", str(dev).split(":")[0] if dev is not None else "cpu")
+            if dev_type not in ("cpu", "meta") and dev_type == device_type:
+                idx = getattr(dev, "index", None)
+                if idx is None and hasattr(device_module, "current_device"):
+                    idx = device_module.current_device()
+                if idx is not None:
+                    idx = int(idx)
+                    if idx not in seen:
+                        seen.add(idx)
+                        devices.append(idx)
 
-    for arg in args:
-        _collect(arg)
-    states = [cuda.get_rng_state(dev) for dev in devices] if (devices and cuda is not None) else []
+    _tree_map(_collect, args)
+    states = []
+    if devices:
+        get_rng = getattr(device_module, "get_rng_state", None)
+        if get_rng is not None:
+            for dev in devices:
+                ctx = getattr(device_module, "device", None)
+                if callable(ctx):
+                    with ctx(dev):
+                        states.append(get_rng())
+                else:
+                    states.append(get_rng(dev))
     return devices, states
 
 
@@ -1528,11 +1537,14 @@ def _set_device_states(devices, states, *, device_type=None):
     """Restore per-device RNG states captured by ``get_device_states``."""
     from ..context import get_install_context
     g = get_install_context(jt).target_namespace
-    cuda = getattr(g, "cuda", None)
-    if cuda is None:
+    if device_type is None:
+        device_type = DefaultDeviceType.get_device_type()
+    if device_type == "meta":
         return
+    device_module = getattr(g, device_type)
     for dev, state in zip(devices, states):
-        cuda.set_rng_state(state, dev)
+        with device_module.device(dev):
+            device_module.set_rng_state(state)
 
 
 def _generate_state(base_seed, worker_id):
@@ -1584,7 +1596,10 @@ def check_backward_validity(inputs):
 def detach_variable(inputs):
     """Detach tensors in ``inputs`` while keeping leaf ``requires_grad`` flags."""
     if not isinstance(inputs, tuple):
-        raise RuntimeError(f"Only tuple of tensors is supported. Got Unsupported input type: {type(inputs).__name__}")
+        raise RuntimeError(
+            "Only tuple of tensors is supported. Got Unsupported input type: ",
+            type(inputs).__name__,
+        )
     out = []
     for inp in inputs:
         if not isinstance(inp, jt.Var):
@@ -1598,7 +1613,7 @@ def detach_variable(inputs):
 
 class DefaultDeviceType:
     """Default accelerator device type used by ``torch.utils.checkpoint``."""
-    _default_device_type = "cuda"
+    _default_device_type = None
 
     @staticmethod
     def set_device_type(device="cuda"):
@@ -1606,50 +1621,81 @@ class DefaultDeviceType:
 
     @staticmethod
     def get_device_type():
+        if not DefaultDeviceType._default_device_type:
+            from ..context import get_install_context
+            g = get_install_context(jt).target_namespace
+            accelerator = getattr(g, "accelerator", None)
+            current = (accelerator.current_accelerator(True)
+                       if accelerator is not None else None)
+            DefaultDeviceType._default_device_type = (
+                getattr(current, "type", None) if current is not None else "cpu"
+            )
         return DefaultDeviceType._default_device_type
 
 
 def _infer_device_type(*args):
-    """Infer non-CPU accelerator device type from ``args`` tensors."""
+    """Infer the non-CPU device type from tensors anywhere in ``args``."""
     device_types = []
-    for arg in args:
-        if isinstance(arg, jt.Var):
-            dev = getattr(arg, "device", None)
+
+    def add_device_types(value):
+        if isinstance(value, jt.Var):
+            dev = getattr(value, "device", None)
             dev_type = getattr(dev, "type", str(dev).split(":")[0] if dev is not None else "cpu")
-            if dev_type not in ("cpu", "meta") and dev_type not in device_types:
+            if dev_type != "cpu":
                 device_types.append(dev_type)
-    if len(device_types) == 1:
-        return device_types[0]
-    if len(device_types) > 1:
+
+    from .utilities import _tree_map
+    _tree_map(add_device_types, args)
+    device_types_set = set(device_types)
+    if len(device_types_set) > 1:
         import warnings
         warnings.warn(
-            f"Tensor arguments, providing different devices: {device_types}. "
-            f"Using {DefaultDeviceType.get_device_type()} as default.",
+            "Tensor arguments, excluding CPU tensors, are detected on at least two types "
+            "of devices. Device state will only be saved for devices of a single device type, "
+            "and the remaining devices will be ignored. Consequently, if any checkpointed "
+            "functions involve randomness, this may result in incorrect gradients. "
+            "(Note that if CUDA devices are among the devices detected, it will be "
+            "prioritized; otherwise, the first device encountered will be selected.)"
+            f"\nDevice types: {sorted(device_types_set)} first device type: {device_types[0]}",
             UserWarning,
             stacklevel=2,
         )
-    return DefaultDeviceType.get_device_type()
+    if not device_types:
+        return DefaultDeviceType.get_device_type()
+    if "cuda" in device_types_set:
+        return "cuda"
+    return device_types[0]
 
 
 def _get_device_module(device="cuda"):
-    """Return the device module for ``device`` (delegating to ``torch.get_device_module``)."""
+    """Return the device module for ``device``."""
     from ..context import get_install_context
-    return get_install_context(jt).target_namespace.get_device_module(device)
+    g = get_install_context(jt).target_namespace
+    if device == "meta":
+        return g.device("meta")
+    return getattr(g, device)
 
 
 def _get_autocast_kwargs(device="cuda"):
     """Return ``(device_autocast_kwargs, cpu_autocast_kwargs)`` matching ``torch.utils.checkpoint``."""
-    from ..amp import autocast_is_enabled, autocast_configured_dtype, autocast_cache_enabled
+    from ..amp import (autocast_is_enabled, autocast_configured_dtype,
+                      autocast_cache_enabled, is_autocast_available)
     cache_enabled = autocast_cache_enabled()
     dev_type = str(device).split(":")[0]
-    gpu_autocast_kwargs = {
-        "enabled": autocast_is_enabled(dev_type),
-        "dtype": autocast_configured_dtype(dev_type),
-        "cache_enabled": cache_enabled,
-    }
+    from ..context import get_install_context
+    target = get_install_context(jt).target_namespace
+    gpu_autocast_kwargs = None
+    if is_autocast_available(dev_type):
+        dtype_name = autocast_configured_dtype(dev_type)
+        gpu_autocast_kwargs = {
+            "enabled": autocast_is_enabled(dev_type),
+            "dtype": getattr(target, dtype_name, dtype_name),
+            "cache_enabled": cache_enabled,
+        }
+    cpu_dtype_name = autocast_configured_dtype("cpu")
     cpu_autocast_kwargs = {
         "enabled": autocast_is_enabled("cpu"),
-        "dtype": autocast_configured_dtype("cpu"),
+        "dtype": getattr(target, cpu_dtype_name, cpu_dtype_name),
         "cache_enabled": cache_enabled,
     }
     return gpu_autocast_kwargs, cpu_autocast_kwargs
