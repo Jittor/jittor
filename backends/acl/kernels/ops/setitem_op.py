@@ -552,7 +552,12 @@ class SetItemACL(jt.Function):
         sizes = []
         # 适配华为奇怪的要求，最后一个维度的step必须是1
         expand_dim = False
-        if isinstance(slices[-1], slice):
+        if not slices:
+            # Ellipsis on a scalar expands to zero axes. Give CANN a
+            # singleton axis, then squeeze it like an integer selection.
+            slices = (slice(None),)
+            expand_dim = True
+        elif isinstance(slices[-1], slice):
             if slices[-1].step is not None and slices[-1].step != 1:
                 slices = slices + (slice(None, None, None),)
                 expand_dim = True

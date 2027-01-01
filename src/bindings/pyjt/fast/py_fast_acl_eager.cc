@@ -24,23 +24,6 @@ using namespace compat_fast_detail;
 namespace {
 
 #ifdef IS_ACL
-static bool effective_acl_allow_hf32() {
-    if (acl_allow_hf32 != 0) return true;
-    PyObject* mods = PyImport_GetModuleDict();
-    if (!mods) return false;
-    static PyObject* k_jt = PyUnicode_InternFromString("jittor");
-    static PyObject* k_hf32 = PyUnicode_InternFromString("acl_allow_hf32");
-    PyObject* jt_mod = PyDict_GetItem(mods, k_jt);
-    if (!jt_mod) return false;
-    PyObject* d = PyModule_GetDict(jt_mod);
-    if (!d) return false;
-    PyObject* v = PyDict_GetItem(d, k_hf32);
-    if (!v || v == Py_False || v == Py_None) return false;
-    const int truth = PyObject_IsTrue(v);
-    if (truth < 0) { PyErr_Clear(); return false; }
-    return truth != 0;
-}
-
 static bool acl_eager_matmul_sole_ok(bool is_bmm) {
     if (!acl_dispatch_owners_unchanged()) return false;
     const uint64_t cur_epoch = kernel_registry_epoch();
@@ -132,7 +115,7 @@ PyObject* acl_eager_matmul_py(PyObject* a_obj, PyObject* b_obj,
         FastEagerCudaScope scope(a_dev, true);
         out = alloc_cuda_var(out_shape, dt, a_dev, false);
         StepTraceDirectOpScope trace("acl_fast_matmul", a_dev, out->size);
-        if (!acl_eager_matmul(a, b, out.ptr, trans_a, trans_b, allow_hf32))
+        if (!acl_eager_matmul(a, b, out.ptr, trans_a, trans_b, allow_hf32 && acl_allow_hf32 != 0))
             Py_RETURN_NONE;
     }
     return wrap_like(a_obj, new VarHolder(std::move(out)));
@@ -156,8 +139,35 @@ PyObject* acl_eager_matmul_fast(PyObject* a_obj, PyObject* b_obj,
     if (left->view) left->var->refresh_alias_requires_grad();
     if (right->view) right->var->refresh_alias_requires_grad();
     const bool ng = runtime_flag_no_grad();
-    if (!ng && (left->get_requires_grad() || right->get_requires_grad()))
-        return nullptr;
+    if (!ng && (left->get_requires_grad() || right->get_requires_grad())) {
+        // A pending product needs a graph node even when its inputs already
+        // have storage. Keep the same mapped op and gradient edges as matmul_acl.
+        auto* a = left->var;
+        auto* b = right->var;
+        const auto ambient = frontend_placement_request();
+        if (is_bmm || a->shape.size() != 2 || b->shape.size() != 2 ||
+            a->shape[1] != b->shape[0] || a->num <= 0 || b->num <= 0 ||
+            a->is_meta || b->is_meta || !a->is_contiguous() || !b->is_contiguous() ||
+            left->is_last2_transpose_view() || right->is_last2_transpose_view() ||
+            !a->placement.explicit_backend || a->placement.device.backend != BackendId::Acl ||
+            a->placement != b->placement || a->device_id != b->device_id ||
+            (ambient.explicit_backend && ambient != a->placement) ||
+            !is_exact_canonical_frontend_var(a_obj) || !is_exact_canonical_frontend_var(b_obj) ||
+            a->dtype() != b->dtype() ||
+            (a->dtype() != ns_float16 && !(a->dtype() == ns_bfloat16 && acl_soc_supports_bfloat16())) ||
+            !acl_eager_autocast_clear() || !acl_eager_matmul_sole_ok(false) ||
+            !acl_matmul_runner_unchanged())
+            return nullptr;
+        static auto mapped = op_constructor<VarPtr, Var*, Var*, bool, bool, bool,
+                                             vector<Var*>&&>("mapped_matmul");
+        PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(tensor_type));
+        TensorPlacementScope place(a->placement);
+        ConcatAmpScope precision;
+        auto* lhs = left->grad_input();
+        auto* rhs = right->grad_input();
+        return to_py_object<VarHolder*>(new VarHolder(
+            mapped(lhs, rhs, false, false, (acl_allow_hf32 != 0), {})));
+    }
 
     bool ta = false, tb = false;
     VarHolder* lhs_h = left;
@@ -235,7 +245,7 @@ PyObject* acl_eager_matmul_fast(PyObject* a_obj, PyObject* b_obj,
     out_shape.push_back_check_overflow(M);
     out_shape.push_back_check_overflow(N);
 
-    const bool allow_hf32 = (dt == ns_float32) ? effective_acl_allow_hf32() : false;
+    const bool allow_hf32 = dt == ns_float32 && acl_allow_hf32 != 0;
     const bool keep_implicit = !a->placement.explicit_backend && !b->placement.explicit_backend;
     VarPtr out;
     {
@@ -701,6 +711,14 @@ vector<int64> acl_conv_bn_launch_counts_py() {
 #endif
 }
 
+vector<int64> acl_training_resize_launch_counts_py() {
+#ifdef IS_ACL
+    return {acl_fast_bn_backward_count(), acl_bilinear_double_count()};
+#else
+    return {0, 0};
+#endif
+}
+
 vector<int64> acl_workspace_stats_py() {
 #ifdef IS_ACL
     auto s = acl_workspace_stats();
@@ -754,7 +772,7 @@ PyObject* try_extract_acl_linear_ce_inputs(PyObject* logits_obj) {
         if (auto* mm = dynamic_cast<MappedMatmulOp*>(op)) {
             if (!mm->bias.empty() || mm->trans_a || !mm->a || !mm->b || mm->constructed_no_grad)
                 Py_RETURN_NONE;
-            if (mm->a->dtype() == ns_float32 && mm->allow_reduced_precision != effective_acl_allow_hf32())
+            if (mm->a->dtype() == ns_float32 && mm->allow_reduced_precision != (acl_allow_hf32 != 0))
                 Py_RETURN_NONE;
             if (mm->a->shape.size() != 2 || mm->b->shape.size() != 2)
                 Py_RETURN_NONE;

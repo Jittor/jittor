@@ -1,3 +1,4 @@
+#include "bindings/pyjt/fast/py_fast_internal.h"
 #include "bindings/pyjt/py_module_call.h"
 #include "bindings/pyjt/py_type_lifetime.h"
 #include "bindings/pyjt/py_tensor_frontend.h"
@@ -7,7 +8,6 @@
 #include "ops/backend_dispatch.h"
 #include "ops/op_register.h"
 #include "ops/binary_op.h"
-#include "core/grad.h"
 #include "core/var_holder.h"
 #include "runtime/backend.h"
 #include "runtime/device_state.h"
@@ -119,20 +119,6 @@ inline PyObject* sys_module_dict(PyObject*& key_cache, const char* name) {
     if (!key_cache) key_cache = PyUnicode_InternFromString(name);
     PyObject* mod = PyDict_GetItem(modules, key_cache);
     return (mod && PyModule_Check(mod)) ? PyModule_GetDict(mod) : nullptr;
-}
-
-inline bool acl_live_allow_hf32() {
-    if (acl_allow_hf32 != 0) return true;
-    static PyObject* k_jt_mod = nullptr;
-    static PyObject* k_hf32 = nullptr;
-    PyObject* jt_dict = sys_module_dict(k_jt_mod, "jittor");
-    if (!jt_dict) return false;
-    if (!k_hf32) k_hf32 = PyUnicode_InternFromString("acl_allow_hf32");
-    PyObject* v = PyDict_GetItem(jt_dict, k_hf32);
-    if (!v || v == Py_False || v == Py_None) return false;
-    int t = PyObject_IsTrue(v);
-    if (t < 0) { PyErr_Clear(); return false; }
-    return t != 0;
 }
 
 inline bool acl_dtype_allowed(NanoString dt, bool is_cube, bool arp) {
@@ -270,8 +256,26 @@ PyObject* acl_fast_linear_impl(PyObject* x, PyObject* weight, PyObject* bias) {
     Var* xv = GET_RAW_PTR(VarHolder, x)->var;
     Var* wv = GET_RAW_PTR(VarHolder, weight)->var;
     Var* bv = has_bias ? GET_RAW_PTR(VarHolder, bias)->var : nullptr;
-    if (acl_has_autograd_alias(xv) || acl_has_autograd_alias(wv) || acl_has_autograd_alias(bv))
+    if (acl_has_autograd_alias(xv) || acl_has_autograd_alias(wv) || acl_has_autograd_alias(bv)) {
+#ifdef IS_ACL
+        // Device conversion and parameter assignment can leave alias metadata
+        // even on a dense leaf. Observe the history as the generated mapped
+        // operator binding does before inspecting the actual operands.
+        using namespace compat_fast_detail;
+        if (torch_dispatch_mode_active || keep_graph || graph_capture_active() ||
+            state_capture_active() || !is_exact_canonical_frontend_var(x) ||
+            !is_exact_canonical_frontend_var(weight) ||
+            (has_bias && !is_exact_canonical_frontend_var(bias)) ||
+            has_blocking_torch_wrapper_state(x) || has_blocking_torch_wrapper_state(weight) ||
+            (has_bias && has_blocking_torch_wrapper_state(bias)))
+            return nullptr;
+        xv = GET_RAW_PTR(VarHolder, x)->grad_input();
+        wv = GET_RAW_PTR(VarHolder, weight)->grad_input();
+        if (has_bias) bv = GET_RAW_PTR(VarHolder, bias)->grad_input();
+#else
         return nullptr;
+#endif
+    }
     if (!var_on_acl_or_ambient(xv) || wv->placement != xv->placement
             || (bv && bv->placement != xv->placement))
         return nullptr;
@@ -280,7 +284,7 @@ PyObject* acl_fast_linear_impl(PyObject* x, PyObject* weight, PyObject* bias) {
     const NanoString dt = xv->dtype();
     if (wv->dtype() != dt || (bv && bv->dtype() != dt))
         return nullptr;
-    const bool arp = acl_live_allow_hf32();
+    const bool arp = (acl_allow_hf32 != 0);
     if (!acl_dtype_allowed(dt, /*is_cube=*/true, arp))
         return nullptr;
     const int xdim = static_cast<int>(xv->shape.size());
@@ -308,13 +312,11 @@ PyObject* acl_fast_linear_impl(PyObject* x, PyObject* weight, PyObject* bias) {
             return nullptr;
     } else {
         static PyObject* k_impl = nullptr;
-        static PyObject* k_cls = nullptr;
-        static PyObject* k_orig = nullptr;
         if (!k_impl) k_impl = PyUnicode_InternFromString("matmul_acl");
         PyObject* impl = PyDict_GetItem(neural_dict, k_impl);
         if (!acl_matmul_sole_cache.check("matmul", impl))
             return nullptr;
-        if (!acl_runner_unchanged(neural_dict, k_cls, "MatmulACL", k_orig, "_ORIG_MATMUL_ACL"))
+        if (!acl_matmul_runner_unchanged())
             return nullptr;
     }
 
@@ -381,7 +383,7 @@ PyObject* acl_fast_conv2d_impl(PyObject* x, PyObject* weight, PyObject* bias,
     const NanoString dt = xv->dtype();
     if (wv->dtype() != dt || (bv && bv->dtype() != dt))
         return nullptr;
-    const bool arp = acl_live_allow_hf32();
+    const bool arp = (acl_allow_hf32 != 0);
     if (!acl_dtype_allowed(dt, /*is_cube=*/true, arp))
         return nullptr;
     if (xv->shape.size() != 4 || wv->shape.size() != 4)
@@ -499,6 +501,15 @@ PyObject* acl_fast_layer_norm_impl(PyObject* x, int64 hidden,
 
 
 } // namespace
+
+bool acl_matmul_runner_unchanged() {
+    // Replacing a runner does not advance the kernel registry epoch.
+    static PyObject* mod = nullptr;
+    static PyObject* cls = nullptr;
+    static PyObject* orig = nullptr;
+    return acl_runner_unchanged(sys_module_dict(mod, "jittor.backends.acl.kernels.neural"),
+                                cls, "MatmulACL", orig, "_ORIG_MATMUL_ACL");
+}
 
 PyObject* acl_linear_module_fast(PyObject* dict, PyObject* x) {
     if (!dict || accelerator_backend_id() != BackendId::Acl) return nullptr;

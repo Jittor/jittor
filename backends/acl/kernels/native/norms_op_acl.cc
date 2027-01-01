@@ -3,6 +3,10 @@
 #include <acl/acl_op_compiler.h>
 #include <aclnnop/aclnn_add_rms_norm.h>
 #include <aclnnop/aclnn_add.h>
+#if __has_include(<aclnnop/aclnn_fast_batch_norm_backward.h>)
+#include <aclnnop/aclnn_fast_batch_norm_backward.h>
+#define JT_ACL_HAS_FAST_BN_BACKWARD 1
+#endif
 #include <Python.h>
 #include <pystate.h>
 #include <algorithm>
@@ -42,6 +46,12 @@
 namespace jittor
 {
     static std::atomic<int64> bn_inference_launches{0};
+    static std::atomic<int64> fast_bn_backward_launches{0};
+
+    int64 acl_fast_bn_backward_count() noexcept
+    {
+        return fast_bn_backward_launches.load(std::memory_order_relaxed);
+    }
 
     int64 acl_bn_inference_count() noexcept
     {
@@ -274,6 +284,31 @@ extern "C" void jt_bn_eval_launch(
         auto attr = dynamic_cast<BatchNormAttr *>(op_attr.get());
         bool outputMask[3] = {true, true, true};
         aclBoolArray *outMask = aclCreateBoolArray(outputMask, 3);
+        CHECK(outMask);
+#ifdef JT_ACL_HAS_FAST_BN_BACKWARD
+        // For dense FP32 training the 910B fast kernel consumes the same saved
+        // statistics and emits all three gradients in the original layout.
+        const auto dense_f32 = [](const Var *v) {
+            return v->dtype() == ns_float32 && v->num > 0 && v->is_contiguous();
+        };
+        if (attr->is_train && inputShapes[1].size() == 4 &&
+            std::strncmp(acl_soc_name(), "Ascend910B", 10) == 0 &&
+            !graph_capture_active() && !acl_graph_capture_active() &&
+            std::all_of(in_.begin(), in_.end(), dense_f32) &&
+            std::all_of(out_.begin(), out_.end(), dense_f32))
+        {
+            std::unique_ptr<aclBoolArray, decltype(&aclDestroyBoolArray)> mask(
+                outMask, aclDestroyBoolArray);
+            ret = aclnnFastBatchNormBackwardGetWorkspaceSize(
+                inputTensors[0], inputTensors[1], inputTensors[2], inputTensors[3],
+                inputTensors[4], inputTensors[5], inputTensors[6], true, attr->eps,
+                mask.get(), /*version=*/0, outputTensors[0], outputTensors[1],
+                outputTensors[2], &workspaceSize, &executor);
+            launch(ret, aclnnFastBatchNormBackward, true);
+            fast_bn_backward_launches.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+#endif
         ret = aclnnBatchNormBackwardGetWorkspaceSize(inputTensors[0], inputTensors[1], inputTensors[2], inputTensors[3], inputTensors[4], inputTensors[5], inputTensors[6], attr->is_train, attr->eps, outMask, outputTensors[0], outputTensors[1], outputTensors[2], &workspaceSize, &executor);
 
         launch(ret, aclnnBatchNormBackward, true);

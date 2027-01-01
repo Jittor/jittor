@@ -848,6 +848,12 @@ def _get_insert_positions(x, slices):
 def setitem_acl(x, slices, value, reduce=None):
     if reduce not in (None, "void"):
         return None
+    # A scalar overwrite with two detached operands must not acquire
+    # a gradient edge from the temporary slice-assignment output.
+    if (x.ndim == 0 and not x.requires_grad
+            and (not isinstance(value, jt.Var) or not value.requires_grad)):
+        with jt.no_grad():
+            return SetItemACL()(x, slices, value)
     return SetItemACL()(x, slices, value)
 
 

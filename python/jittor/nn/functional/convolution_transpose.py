@@ -100,7 +100,8 @@ def _try_eager_conv_transpose2d(x, weight, bias, stride, padding, output_padding
     if s_pair is None or p_pair is None or op_pair is None or d_pair is None or g_val is None or g_val <= 0:
         return None
     if _ACL_EAGER_CONV_TRANSPOSE2D is not None:
-        allow_hf32 = bool(getattr(jt.flags, "acl_allow_hf32", 0) or getattr(jt, "acl_allow_hf32", False))
+        from jittor.backends.acl.kernels._soc import allow_reduced_precision
+        allow_hf32 = allow_reduced_precision()
         res = _ACL_EAGER_CONV_TRANSPOSE2D(
             x, weight, bias,
             s_pair[0], s_pair[1],
