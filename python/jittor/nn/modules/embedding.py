@@ -5,7 +5,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import jittor as jt
 
 
-class Embedding(jt.Module):
+class _EmbeddingBase(jt.Module):
     def __init__(
         self,
         num_embeddings,
@@ -41,12 +41,23 @@ class Embedding(jt.Module):
         else:
             self.weight = jt.init.gauss([self.num_embeddings, self.embedding_dim], dtype)
             if padding_idx is not None:
-                self.weight[padding_idx] = 0
+                with jt.no_grad():
+                    self.weight[padding_idx] = 0
         if _freeze:
             self.weight = self.weight.stop_grad()
         elif _weight is not None:
             self.weight.start_grad()
 
+    def reset_parameters(self):
+        with jt.no_grad():
+            weight = jt.init.gauss([self.num_embeddings, self.embedding_dim], self.weight.dtype)
+            if self.padding_idx is not None:
+                weight[self.padding_idx] = 0
+            # Resetting must preserve the existing parameter dtype.
+            self.weight.update(weight.cast(self.weight.dtype))
+
+
+class Embedding(_EmbeddingBase):
     def execute(self, x):
         dispatch = getattr(self.weight, "_jt_op_dispatch", None) or getattr(x, "_jt_op_dispatch", None)
         if dispatch is not None:
@@ -63,14 +74,6 @@ class Embedding(jt.Module):
             self.scale_grad_by_freq,
             self.sparse,
         )
-
-    def reset_parameters(self):
-        with jt.no_grad():
-            weight = jt.init.gauss([self.num_embeddings, self.embedding_dim], self.weight.dtype)
-            if self.padding_idx is not None:
-                weight[self.padding_idx] = 0
-            # Resetting must preserve the existing parameter dtype.
-            self.weight.update(weight.cast(self.weight.dtype))
 
     @classmethod
     def from_pretrained(
@@ -100,12 +103,28 @@ class Embedding(jt.Module):
         )
 
 
-class EmbeddingBag(jt.Module):
-    def __init__(self, num_embeddings, embedding_dim, mode="mean", dtype="float32"):
-        self.num_embeddings = num_embeddings
-        self.embedding_dim = embedding_dim
+class EmbeddingBag(_EmbeddingBase):
+    def __init__(
+        self, num_embeddings, embedding_dim, max_norm=None, norm_type=2.0,
+        scale_grad_by_freq=False, mode="mean", sparse=False, _weight=None,
+        include_last_offset=False, padding_idx=None, device=None, dtype=None,
+    ):
+        # Older native calls supplied (mode, dtype) immediately after the sizes.
+        if isinstance(max_norm, str):
+            mode, max_norm = max_norm, None
+            if isinstance(norm_type, str) or callable(norm_type):
+                dtype, norm_type = norm_type, 2.0
+        if _weight is not None:
+            if tuple(_weight.shape) != (num_embeddings, embedding_dim):
+                raise AssertionError("Shape of weight does not match num_embeddings and embedding_dim")
+            _weight = _weight.detach()
+        super().__init__(
+            num_embeddings, embedding_dim, padding_idx=padding_idx, dtype=dtype,
+            max_norm=max_norm, norm_type=norm_type, scale_grad_by_freq=scale_grad_by_freq,
+            sparse=sparse, _weight=_weight, device=device,
+        )
         self.mode = mode
-        self.weight = jt.init.gauss([num_embeddings, embedding_dim], dtype)
+        self.include_last_offset = include_last_offset
 
     def execute(self, input, offsets=None, per_sample_weights=None):
         return jt.nn.embedding_bag(
@@ -114,6 +133,12 @@ class EmbeddingBag(jt.Module):
             offsets,
             self.mode,
             per_sample_weights,
+            include_last_offset=self.include_last_offset,
+            padding_idx=self.padding_idx,
+            max_norm=self.max_norm,
+            norm_type=self.norm_type,
+            scale_grad_by_freq=self.scale_grad_by_freq,
+            sparse=self.sparse,
         )
 
 

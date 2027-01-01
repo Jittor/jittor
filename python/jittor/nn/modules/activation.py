@@ -35,15 +35,16 @@ class ELU(jt.Module):
 
 
 class PReLU(jt.Module):
-    def __init__(self, num_parameters=1, init_=0.25, device=None, dtype=None):
+    def __init__(self, num_parameters=1, init=0.25, device=None, dtype=None, *, init_=None):
         from jittor._core.dtypes import dtype_name as _jittor_dtype_name
         self.num_parameters = num_parameters
+        self.init = init if init_ is None else init_
         init_dtype = _jittor_dtype_name(dtype) if dtype is not None else "float32"
         # `contiguous()` because `init.constant` hands back a storage-less
         # broadcast, which a parameter read on every forward has to
         # materialise again each time. Same reason as
         # `nn.modules.normalization._constant_parameter`.
-        self.weight = jt.init.constant((num_parameters,), init_dtype, init_).contiguous()
+        self.weight = jt.init.constant((num_parameters,), init_dtype, self.init).contiguous()
 
     def execute(self, x):
         return jt.nn.prelu(x, self.weight)
@@ -145,16 +146,46 @@ class ReLU6(_FunctionModule):
     _function_name = "relu6"
 
 
-class Softmax(_FunctionModule):
+class _SoftmaxBase(_FunctionModule):
+    def __init__(self, dim=None):
+        super().__init__(dim=dim)
+
+    @property
+    def dim(self):
+        return self.kw["dim"]
+
+    @dim.setter
+    def dim(self, value):
+        self.kw["dim"] = value
+
+
+class Softmax(_SoftmaxBase):
     _function_name = "softmax"
 
+    def __init__(self, dim=None, log=False):
+        super().__init__(dim)
+        if log:
+            self.kw["log"] = log
 
-class LogSoftmax(_FunctionModule):
+
+class LogSoftmax(_SoftmaxBase):
     _function_name = "log_softmax"
 
 
 class GELU(_FunctionModule):
     _function_name = "gelu"
+
+    def __init__(self, approximate="none"):
+        super().__init__(approximate=approximate)
+
+    # Keep the native activation fast path and public attribute in sync.
+    @property
+    def approximate(self):
+        return self.kw["approximate"]
+
+    @approximate.setter
+    def approximate(self, value):
+        self.kw["approximate"] = value
 
 
 class SiLU(_FunctionModule):

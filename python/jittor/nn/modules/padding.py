@@ -84,16 +84,12 @@ class ZeroPad2d(jt.Module):
 
 class ConstantPad2d(jt.Module):
     def __init__(self, padding, value):
-        self.padding = padding
-        if isinstance(self.padding, int):
-            self.pl = self.padding
-            self.pr = self.padding
-            self.pt = self.padding
-            self.pb = self.padding
-        elif isinstance(self.padding, (tuple, list)):
-            self.pl, self.pr, self.pt, self.pb = self.padding
-        else:
+        if isinstance(padding, int):
+            padding = (padding,) * 4
+        elif not isinstance(padding, (tuple, list)):
             raise TypeError(f"ConstantPad2d padding just support int or tuple, but found {type(padding)}")
+        self.padding = tuple(padding)
+        self.pl, self.pr, self.pt, self.pb = self.padding
         self.value = value
         if self.pl < 0 or self.pr < 0 or self.pt < 0 or self.pb < 0:
             raise ValueError(f"padding must be non-negative")
@@ -120,6 +116,7 @@ class ConstantPad1d(jt.Module):
             self.pl, self.pr = padding
         else:
             raise TypeError(f"ConstantPad1d padding just support int or tuple, but found {type(padding)}")
+        self.padding = self.pl, self.pr
         self.value = value
         if self.pl < 0 or self.pr < 0:
             raise ValueError("padding must be non-negative")
@@ -144,6 +141,7 @@ class ConstantPad3d(jt.Module):
             self.pl, self.pr, self.pt, self.pb, self.pf, self.pba = padding
         else:
             raise TypeError(f"ConstantPad3d padding just support int or tuple, but found {type(padding)}")
+        self.padding = self.pl, self.pr, self.pt, self.pb, self.pf, self.pba
         self.value = value
         if min(self.pl, self.pr, self.pt, self.pb, self.pf, self.pba) < 0:
             raise ValueError("padding must be non-negative")

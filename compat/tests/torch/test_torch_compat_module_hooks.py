@@ -7,13 +7,12 @@ from torch.nn.modules.module import register_module_module_registration_hook
 
 
 class TestModuleRegistrationHooks(unittest.TestCase):
-    def test_lazy_batch_norm_types_are_distinct_and_fail_closed(self):
+    def test_lazy_batch_norm_types_are_distinct_and_defer_initialization(self):
         regular = torch.nn.BatchNorm1d(3)
         for name in ("LazyBatchNorm1d", "LazyBatchNorm2d", "LazyBatchNorm3d"):
             lazy_type = getattr(torch.nn, name)
             self.assertFalse(isinstance(regular, lazy_type))
-            with self.assertRaisesRegex(NotImplementedError, name):
-                lazy_type()
+            self.assertTrue(lazy_type().has_uninitialized_params())
 
     def test_empty_plain_tensor_registration_never_reads_tensor_truthiness(self):
         parent = torch.nn.Module()

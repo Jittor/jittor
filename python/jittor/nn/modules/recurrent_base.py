@@ -26,13 +26,14 @@ class RNNBase(jt.Module):
         self.dropout = dropout
         self.bidirectional = bidirectional
         self.proj_size = proj_size
-        self.nonlinearity = nonlinearity
 
         if mode == 'LSTM':
             gate_size = 4 * hidden_size
         elif mode == 'GRU':
             gate_size = 3 * hidden_size
         elif mode == 'RNN':
+            self.nonlinearity = nonlinearity or 'tanh'
+            self.mode = 'RNN_' + self.nonlinearity.upper()
             gate_size = hidden_size
         else:
             raise ValueError("Unrecognized RNN mode: " + mode)
@@ -41,33 +42,28 @@ class RNNBase(jt.Module):
         k = math.sqrt(1 / hidden_size)
         init_dtype = _jittor_dtype_name(dtype) if dtype is not None else 'float32'
 
-        def build_unit(name, in_channels, out_channels=None):
-            if out_channels is not None:
-                shape = (in_channels, out_channels)
-            else:
-                shape = (in_channels,)
-            setattr(self, name, jt.nn.init.uniform(shape, init_dtype, -k, k))
-            if self.bidirectional:
-                setattr(self, name + '_reverse', jt.nn.init.uniform(shape, init_dtype, -k, k))
-
+        self._flat_weights_names = []
+        recurrent_size = proj_size or hidden_size
         for layer in range(num_layers):
-            if layer == 0:
-                build_unit(f'weight_ih_l{layer}', gate_size, input_size)
-            else:
-                if proj_size > 0:
-                    build_unit(f'weight_ih_l{layer}', gate_size, num_directions * proj_size)
-                else:
-                    build_unit(f'weight_ih_l{layer}', gate_size, num_directions * hidden_size)
-
-            if proj_size > 0:
-                build_unit(f'weight_hh_l{layer}', gate_size, proj_size)
-                build_unit(f'weight_hr_l{layer}', proj_size, hidden_size)
-            else:
-                build_unit(f'weight_hh_l{layer}', gate_size, hidden_size)
-
+            layer_input = input_size if layer == 0 else num_directions * recurrent_size
+            shapes = {
+                'weight_ih': (gate_size, layer_input),
+                'weight_hh': (gate_size, recurrent_size),
+            }
             if bias:
-                build_unit(f'bias_ih_l{layer}', gate_size)
-                build_unit(f'bias_hh_l{layer}', gate_size)
+                shapes['bias_ih'] = shapes['bias_hh'] = (gate_size,)
+            if proj_size:
+                shapes['weight_hr'] = (proj_size, hidden_size)
+            for direction in ('', '_reverse') if bidirectional else ('',):
+                for prefix, shape in shapes.items():
+                    name = f'{prefix}_l{layer}{direction}'
+                    setattr(self, name, jt.nn.init.uniform(shape, init_dtype, -k, k))
+                    self._flat_weights_names.append(name)
+
+    @property
+    def _flat_weights(self):
+        # Resolve after parameter replacement, dtype conversion or checkpoint load.
+        return [getattr(self, name) for name in self._flat_weights_names]
 
     def flatten_parameters(self):
         """Compact parameter layout for cuDNN; Jittor packs weights on demand."""
@@ -122,7 +118,7 @@ class RNNBase(jt.Module):
             self._cudnn_weight_dtype = dtype
             self._cudnn_weight_precision = precision
 
-        num_gates = {"RNN": 1, "LSTM": 4, "GRU": 3}[self.mode]
+        num_gates = {"tanh": 1, "relu": 1, "lstm": 4, "gru": 3}[cudnn_mode]
         ft_weight = jt.zeros(self._cudnn_weight_size, dtype=dtype)
         # Functional writes retain the parameter-copy graph under both
         # autograd policies, without mutating a fresh trainable leaf.
@@ -155,12 +151,7 @@ class RNNBase(jt.Module):
         return output, hidden
 
     def _execute_cudnn_rnn(self, input, hx):
-        cudnn_mode = {
-            ('RNN', 'tanh'): 'tanh',
-            ('RNN', 'relu'): 'relu',
-            ('LSTM', None): 'lstm',
-            ('GRU', None): 'gru'
-        }[(self.mode, self.nonlinearity)]
+        cudnn_mode = self.mode.split('_')[-1].lower()
         ft_weight = self._cudnn_flatten_weights(cudnn_mode)
 
         if self.mode == 'LSTM':
@@ -270,12 +261,12 @@ class RNNBase(jt.Module):
 
         if hx is None:
             with device_scope_like(data, prefer_reference=True):
-                if self.mode in ['RNN', 'GRU']:
+                if self.mode != 'LSTM':
                     hx = jt.zeros(
                         (num_directions * self.num_layers, max_batch, self.hidden_size),
                         dtype=data.dtype,
                     )
-                elif self.mode == 'LSTM':
+                else:
                     h_size = self.proj_size if self.proj_size > 0 else self.hidden_size
                     hx = (
                         jt.zeros((num_directions * self.num_layers, max_batch, h_size), dtype=data.dtype),
@@ -380,9 +371,9 @@ class RNNBase(jt.Module):
         if hx is None:
             from jittor._core.var import device_scope_like
             with device_scope_like(input, prefer_reference=True):
-                if self.mode in ['RNN', 'GRU']:
+                if self.mode != 'LSTM':
                     hx = jt.zeros((num_directions * self.num_layers, input.shape[1], self.hidden_size), dtype=input.dtype)
-                elif self.mode == 'LSTM':
+                else:
                     h_size = self.proj_size if self.proj_size > 0 else self.hidden_size
                     hx = (jt.zeros((num_directions * self.num_layers, input.shape[1], h_size), dtype=input.dtype),
                           jt.zeros((num_directions * self.num_layers, input.shape[1], self.hidden_size), dtype=input.dtype))

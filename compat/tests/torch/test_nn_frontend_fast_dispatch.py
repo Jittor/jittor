@@ -49,7 +49,7 @@ def test_layer_initializer_fast_bind_parity_and_errors():
 
     # BatchNorm sync default vs explicit sync=True
     bn_default = nn.BatchNorm2d(4)
-    assert bn_default.sync is False
+    assert not hasattr(bn_default, "sync") and not bn_default._sync
     assert bn_default.num_batches_tracked is not None
     assert bn_default.num_batches_tracked.dtype == torch.int64
     bn_sync = nn.BatchNorm2d(4, sync=True)

@@ -454,9 +454,8 @@ class LayerInitializer:
                     getattr(module, _view_attr, None)
                 if self._is_batch_norm:
                     if self._is_standard_batch_norm and not sync_supplied:
-                        # Torch BatchNorm keeps rank-local statistics. Global
-                        # statistics belong to the explicit SyncBatchNorm API.
-                        object.__setattr__(module, "sync", False)
+                        # Only explicit native sync= requests expose this flag.
+                        vars(module).pop("sync", None)
                     # Native Jittor keeps a non-persistent int32 vector for its
                     # checkpoint format. Torch owns a persistent scalar int64
                     # counter instead; change only this frontend instance.
@@ -468,6 +467,12 @@ class LayerInitializer:
                 # explicit float32 spelling, ignoring Torch's default dtype
                 # and even a public dtype= argument. Checkpoint loaders infer
                 # their destination dtype from these freshly built tensors.
+                if external and self.native.__name__ == "EmbeddingBag":
+                    # Supplied weights own their dtype even when a factory dtype is given.
+                    pos = self._pos_by_name["_weight"]
+                    supplied = args[pos] if len(args) > pos else kwargs.get("_weight")
+                    if supplied is not None:
+                        requested_dtype = supplied.dtype
                 if self._needs_dtype_cast:
                     target_dtype = (_default_tensor_dtype(owner.backend)
                                     if requested_dtype is None else dtype_name(requested_dtype))

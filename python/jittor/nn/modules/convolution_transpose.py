@@ -17,6 +17,7 @@ class ConvTranspose(jt.Module):
         # added
         self.dilation = dilation
         self.groups = groups
+        self.padding_mode = "zeros"
 
         self.kernel_size = kernel_size if isinstance(kernel_size, tuple) else (kernel_size, kernel_size)
         self.stride = stride if isinstance(stride, tuple) else (stride, stride)
@@ -74,6 +75,7 @@ class ConvTranspose3d(jt.Module):
         # added
         self.dilation = dilation
         self.groups = groups
+        self.padding_mode = "zeros"
         self.group = groups
         assert groups > 0, f"groups must be a positive integer, got {groups}"
         assert in_channels % groups == 0, "in_channels must be divisible by groups"

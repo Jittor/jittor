@@ -75,7 +75,7 @@ class TestBatchNorm(Base):
         ref = (x - mu) / np.sqrt(var + 1e-5)
         def body(dev):
             bn = nn.BatchNorm1d(4); bn.train()
-            self.ac(bn(t(x)).numpy(), ref, atol=1e-4, msg=f"bn1d train out {dev}")
+            self.ac(bn(t(x)).detach().numpy(), ref, atol=1e-4, msg=f"bn1d train out {dev}")
         both_devices(body)
 
     def test_bn1d_running_stats(self):
@@ -106,7 +106,7 @@ class TestBatchNorm(Base):
             rm = bn.running_mean.numpy(); rv = bn.running_var.numpy()
             bn.eval()
             ref = (x_eval - rm) / np.sqrt(rv + 1e-5)
-            self.ac(bn(t(x_eval)).numpy(), ref, atol=1e-4, msg=f"bn1d eval {dev}")
+            self.ac(bn(t(x_eval)).detach().numpy(), ref, atol=1e-4, msg=f"bn1d eval {dev}")
         both_devices(body)
 
     def test_bn2d_train(self):
@@ -116,7 +116,7 @@ class TestBatchNorm(Base):
         ref = (x - mu) / np.sqrt(var + 1e-5)
         def body(dev):
             bn = nn.BatchNorm2d(3); bn.train()
-            self.ac(bn(t(x)).numpy(), ref, atol=1e-4, msg=f"bn2d train {dev}")
+            self.ac(bn(t(x)).detach().numpy(), ref, atol=1e-4, msg=f"bn2d train {dev}")
         both_devices(body)
 
     def test_bn2d_affine(self):
@@ -128,7 +128,7 @@ class TestBatchNorm(Base):
         def body(dev):
             bn = nn.BatchNorm2d(3); bn.train()
             bn.weight.update(t(w)); bn.bias.update(t(b))
-            self.ac(bn(t(x)).numpy(), ref, atol=1e-4, msg=f"bn2d affine {dev}")
+            self.ac(bn(t(x)).detach().numpy(), ref, atol=1e-4, msg=f"bn2d affine {dev}")
         both_devices(body)
 
     def test_bn1d_no_affine(self):
@@ -148,7 +148,7 @@ class TestBatchNorm(Base):
         ref = (x - mu) / np.sqrt(var + 1e-5)
         def body(dev):
             bn = nn.BatchNorm3d(3); bn.train()
-            self.ac(bn(t(x)).numpy(), ref, atol=1e-4, msg=f"bn3d train {dev}")
+            self.ac(bn(t(x)).detach().numpy(), ref, atol=1e-4, msg=f"bn3d train {dev}")
         both_devices(body)
 
     def test_functional_batch_norm_eval(self):
@@ -577,7 +577,7 @@ class TestGroupNorm(Base):
         def body(dev):
             gn = nn.GroupNorm(groups, 6)
             gn.weight.update(t(w)); gn.bias.update(t(b))
-            self.ac(gn(t(x)).numpy(), ref, atol=1e-4, msg=f"gn affine {dev}")
+            self.ac(gn(t(x)).detach().numpy(), ref, atol=1e-4, msg=f"gn affine {dev}")
         both_devices(body)
 
     def test_gn_groups_limits(self):
@@ -589,7 +589,7 @@ class TestGroupNorm(Base):
             ref = ((xg - m) / np.sqrt(v + 1e-5)).reshape(2, 6, 4, 4)
             def body(dev, groups=groups, ref=ref):
                 gn = nn.GroupNorm(groups, 6)
-                self.ac(gn(t(x)).numpy(), ref, atol=1e-4, msg=f"gn groups={groups} {dev}")
+                self.ac(gn(t(x)).detach().numpy(), ref, atol=1e-4, msg=f"gn groups={groups} {dev}")
             both_devices(body)
 
     def test_gn_custom_eps(self):
@@ -601,7 +601,7 @@ class TestGroupNorm(Base):
         ref = ((xg - m) / np.sqrt(v + eps)).reshape(2, 4, 6)
         def body(dev):
             gn = nn.GroupNorm(2, 4, eps=eps)
-            self.ac(gn(t(x)).numpy(), ref, atol=1e-4, msg=f"gn eps {dev}")
+            self.ac(gn(t(x)).detach().numpy(), ref, atol=1e-4, msg=f"gn eps {dev}")
         both_devices(body)
 
     def test_functional_group_norm(self):

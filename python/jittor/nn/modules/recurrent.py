@@ -41,13 +41,11 @@ class RNN(RNNBase):
         nonlinearity: str = 'tanh', bias: bool = True, batch_first: bool = False,
         dropout: float = 0, bidirectional: bool = False,
         device=None, dtype=None) -> None:
-        super().__init__('RNN', input_size, hidden_size, num_layers=num_layers,
-            bias=bias, batch_first=batch_first, dropout=dropout,
-            bidirectional=bidirectional, device=device, dtype=dtype)
-
-        if not nonlinearity in ['tanh', 'relu']:
+        if nonlinearity not in ('tanh', 'relu'):
             raise ValueError('Unrecognized nonlinearity: ' + nonlinearity)
-        self.nonlinearity = nonlinearity
+        super().__init__('RNN', input_size, hidden_size, num_layers=num_layers,
+            bias=bias, batch_first=batch_first, dropout=dropout, nonlinearity=nonlinearity,
+            bidirectional=bidirectional, device=device, dtype=dtype)
 
     def call_rnn_cell(self, input, hidden, suffix):
         y = jt.nn.matmul_transpose(input, getattr(self, f'weight_ih_{suffix}'))

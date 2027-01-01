@@ -120,9 +120,9 @@ def test_rank0_broadcast_preserves_existing_storage_aliases(monkeypatch):
 
 def test_standard_batchnorm_is_local_and_explicit_sync_remains_available():
     for name in ('BatchNorm1d', 'BatchNorm2d', 'BatchNorm3d'):
-        assert not getattr(torch.nn, name)(3).sync
+        assert not hasattr(getattr(torch.nn, name)(3), 'sync')
     assert jt.nn.BatchNorm(3).sync
-    assert torch.nn.SyncBatchNorm(3).sync
+    assert torch.nn.SyncBatchNorm(3)._sync
     model = torch.nn.Sequential(torch.nn.BatchNorm2d(3))
     converted = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
-    assert converted[0].sync
+    assert isinstance(converted[0], torch.nn.SyncBatchNorm) and converted[0]._sync

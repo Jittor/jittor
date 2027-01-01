@@ -26,6 +26,9 @@ class Bilinear(Module):
             if callable(device) or dev_name in {"bfloat16", "float16", "float32", "float64", "float", "double", "half"}:
                 dtype, device = device, None
         init_dtype = _jittor_dtype_name(dtype) if dtype is not None else "float32"
+        self.in1_features = in1_features
+        self.in2_features = in2_features
+        self.out_features = out_features
         bound = 1 / math.sqrt(in1_features)
         self.weight = jt.init.uniform(
             [out_features, in1_features, in2_features], init_dtype, -bound, bound

@@ -34,6 +34,8 @@ def _constant_parameter(shape, dtype, value):
 
 
 class BatchNorm(Module):
+    _sync = False
+
     def __init__(
         self,
         num_features,
@@ -54,8 +56,12 @@ class BatchNorm(Module):
         self.affine = affine
         self.track_running_stats = track_running_stats
         init_dtype = _jittor_dtype_name(dtype) if dtype is not None else "float32"
-        self.weight = _constant_parameter((num_features,), init_dtype, 1.0) if affine else 1.0
-        self.bias = _constant_parameter((num_features,), init_dtype, 0.0) if affine else 0.0
+        self.weight = _constant_parameter((num_features,), init_dtype, 1.0) if affine else None
+        self.bias = _constant_parameter((num_features,), init_dtype, 0.0) if affine else None
+        if not track_running_stats:
+            for name in ("running_mean", "running_var", "num_batches_tracked"):
+                self.register_buffer(name, None)
+            return
         # register_buffer, not a tagged assignment. Tagging the Var
         # (`object.__setattr__(buf, "is_buffer", True)`) records the classification
         # on the OBJECT, and the object does not survive being replaced: after
@@ -77,7 +83,7 @@ class BatchNorm(Module):
         self.register_buffer(
             "num_batches_tracked",
             _constant_parameter((1,), "int32", 0.0).stop_grad(),
-            persistent=(momentum is None and bool(track_running_stats)),
+            persistent=momentum is None,
         )
 
     def execute(self, x):
@@ -89,7 +95,13 @@ class BatchNorm(Module):
         # differentiated by composite autodiff, without sync they came from the
         # two-pass formula and went through the stable closed-form backward.
         # Whether the job was distributed decided the numbers and the gradient.
-        _check_batch_norm_input(x, self.num_features, type(self).__name__)
+        channels = self.num_features
+        if channels == 0:
+            # A lazy module loaded from a checkpoint can have an inferred
+            # channel count only in its parameters or running statistics.
+            reference = self.weight if self.weight is not None else self.running_mean
+            channels = reference.shape[0] if reference is not None else None
+        _check_batch_norm_input(x, channels, type(self).__name__)
         dims = [0] + list(range(2, x.ndim))
         if (
             not self.is_train
@@ -102,7 +114,9 @@ class BatchNorm(Module):
             )
         from jittor import distributed as dist
 
-        sync = self.sync and dist.is_initialized()
+        weight = self.weight if self.weight is not None else 1.0
+        bias = self.bias if self.bias is not None else 0.0
+        sync = vars(self).get("sync", self._sync) and dist.is_initialized()
         process_group = getattr(self, "process_group", None)
         total_count = None
         if sync:
@@ -116,10 +130,10 @@ class BatchNorm(Module):
                 x_stats, dims, True, process_group=process_group
             )
             xhat = _bn_normalize(x_stats, xmean, xvar, dims, self.eps)
-            norm_x = _cast_half_output(_affine(xhat, self.weight, self.bias, x.shape[1], x.ndim), x)
+            norm_x = _cast_half_output(_affine(xhat, weight, bias, x.shape[1], x.ndim), x)
         else:
             norm_x, xmean, xvar = _batch_norm_train(
-                x, dims, self.weight, self.bias, self.eps, sync=False
+                x, dims, weight, bias, self.eps, sync=False
             )
         if self.is_train and self.track_running_stats:
             if self.num_batches_tracked is not None:
@@ -267,8 +281,8 @@ class GroupNorm(Module):
         self.num_channels = num_channels
         self.eps = eps
         self.affine = affine
-        self.weight = _constant_parameter((num_channels,), "float32", 1.0) if affine else 1.0
-        self.bias = _constant_parameter((num_channels,), "float32", 0.0) if affine else 0.0
+        self.weight = _constant_parameter((num_channels,), "float32", 1.0) if affine else None
+        self.bias = _constant_parameter((num_channels,), "float32", 0.0) if affine else None
 
     def execute(self, x):
         if x.shape[1] != self.num_channels:

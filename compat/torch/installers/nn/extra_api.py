@@ -1118,6 +1118,7 @@ class ConvTranspose1d(nn.Module):
         self.kernel_size = tuple(int(v) for v in single(kernel_size))
         self.stride = tuple(int(v) for v in single(stride))
         self.padding = tuple(int(v) for v in single(padding))
+        self.padding_mode = "zeros"
         self.output_padding = tuple(int(v) for v in single(output_padding))
         self.dilation = tuple(int(v) for v in single(dilation))
         self.groups = groups
@@ -1710,6 +1711,7 @@ class RMSNorm(nn.Module):
         if isinstance(normalized_shape, int):
             normalized_shape = (normalized_shape,)
         self.normalized_shape = tuple(normalized_shape)
+        self.elementwise_affine = elementwise_affine
         self.eps = eps
         init_dtype = _dtype_to_str(dtype) if dtype is not None else "float32"
         self.weight = (_jt2.ones(self.normalized_shape, dtype=init_dtype)
@@ -1986,31 +1988,6 @@ class Transformer(nn.Module):
             target.full((sz, sz), float("-inf"), dtype=dt, device=device),
             diagonal=1,
         )
-
-
-class SyncBatchNorm(nn.BatchNorm):
-    def __init__(self, num_features, eps=1e-5, momentum=0.1, affine=True,
-                 track_running_stats=True, process_group=None,
-                 device=None, dtype=None):
-        super().__init__(num_features, eps=eps, momentum=momentum, affine=affine,
-                         sync=True, track_running_stats=track_running_stats,
-                         device=device, dtype=dtype)
-        object.__setattr__(self, "process_group", process_group)
-    @classmethod
-    def convert_sync_batchnorm(cls, module, process_group=None):
-        # Retain this adapter's existing module identities and shared buffers,
-        # while opting every BatchNorm instance into synchronized statistics.
-        for child in module.modules():
-            if isinstance(child, nn.BatchNorm):
-                object.__setattr__(child, "sync", True)
-                object.__setattr__(child, "process_group", process_group)
-        return module
-
-
-def _lazy_batch_norm_init(self, *args, _name=None, **kwargs):
-    raise NotImplementedError(
-        "%s is not implemented by Jittor Torch compatibility" % (_name or type(self).__name__)
-    )
 
 
 class _Reduction:
