@@ -2,9 +2,9 @@
 
 import jittor as jt
 
-from .context import registry_for
+from .context import get_install_context, registry_for
 from .fidelity import Fidelity, register_api_bindings
-from ..diagnostics import EXPECTED, swallowed
+from ..diagnostics import swallowed
 
 import math as _math
 import warnings
@@ -668,129 +668,162 @@ class ReduceLROnPlateau:
 
 class SWALR(LRScheduler):
     def __init__(self, optimizer, swa_lr, anneal_epochs=10, anneal_strategy="cos",
-                 last_epoch=-1, verbose=False):
-        self.swa_lr = swa_lr
+                 last_epoch=-1):
+        groups = optimizer.param_groups
+        rates = swa_lr if isinstance(swa_lr, (list, tuple)) else [swa_lr] * len(groups)
+        if len(rates) != len(groups):
+            raise ValueError(
+                "swa_lr must have the same length as optimizer.param_groups. "
+                f"swa_lr has {len(rates)} values, param_groups has {len(groups)}."
+            )
+        for group, rate in zip(groups, rates):
+            group["swa_lr"] = rate.clone() if isinstance(rate, jt.Var) else rate
+        if anneal_strategy not in ("cos", "linear"):
+            raise ValueError("anneal_strategy must by one of 'cos' or 'linear', "
+                             f"instead got {anneal_strategy}")
+        self._set_anneal_func(anneal_strategy)
+        if not isinstance(anneal_epochs, int) or anneal_epochs < 0:
+            raise ValueError(f"anneal_epochs must be equal or greater than 0, got {anneal_epochs}")
         self.anneal_epochs = anneal_epochs
-        self.anneal_strategy = anneal_strategy
-        base = _base_lrs(optimizer)
-        if isinstance(swa_lr, (list, tuple)):
-            self.swa_lrs = list(swa_lr)
-        else:
-            self.swa_lrs = [swa_lr] * len(base)
-        self.base_lrs = base
-        super().__init__(optimizer, last_epoch, verbose)
+        super().__init__(optimizer, last_epoch)
+
+    @staticmethod
+    def _linear_anneal(t):
+        return t
+
+    @staticmethod
+    def _cosine_anneal(t):
+        return (1 - _math.cos(_math.pi * t)) / 2
+
+    def _set_anneal_func(self, strategy):
+        self._anneal_strategy = strategy
+        self.anneal_func = self._cosine_anneal if strategy == "cos" else self._linear_anneal
+
     def get_lr(self):
         _warn_get_lr_called_within_step(self)
-        if self.anneal_epochs <= 0:
-            return list(self.swa_lrs)
-        t = min(max(self.last_epoch, 0), self.anneal_epochs) / self.anneal_epochs
-        if self.anneal_strategy == "linear":
-            alpha = t
-        else:
-            alpha = (1 - _math.cos(_math.pi * t)) / 2
-        return [b + (s - b) * alpha for b, s in zip(self.base_lrs, self.swa_lrs)]
+        step = self._step_count - 1
+        if self.anneal_epochs == 0:
+            step = max(1, step)
+        duration = max(1, self.anneal_epochs)
+        prev = self.anneal_func(min(1, max(0, (step - 1) / duration)))
+        alpha = self.anneal_func(min(1, max(0, step / duration)))
+        # Recover the start from the live rate so external LR changes and
+        # restored optimizer groups take effect even mid-anneal.
+        rates = []
+        for group in self.optimizer.param_groups:
+            target = group["swa_lr"]
+            start = target if prev == 1 else (group["lr"] - prev * target) / (1 - prev)
+            rates.append(alpha * target + (1 - alpha) * start)
+        return rates
+
+    def state_dict(self):
+        state = super().state_dict()
+        state.pop("anneal_func")
+        state.pop("verbose", None)
+        state["_is_initial"] = self._is_initial
+        return state
+
+    def load_state_dict(self, state_dict):
+        super().load_state_dict(state_dict)
+        self._set_anneal_func(self._anneal_strategy)
+
 
 def _swa_average(averaged_param, current_param, num_averaged):
-    return averaged_param + (current_param - averaged_param) / (num_averaged + 1)
+    with jt.no_grad():
+        return averaged_param + (current_param - averaged_param) / (num_averaged + 1)
+
 
 def get_swa_avg_fn():
     return _swa_average
 
+
 class _EMAAverage:
     def __init__(self, decay):
+        if not 0 <= decay <= 1:
+            raise ValueError(f"Invalid decay value {decay} provided. "
+                             "Please provide a value in [0,1] range.")
         self.decay = decay
 
     def __call__(self, averaged_param, current_param, num_averaged):
-        return self.decay * averaged_param + (1.0 - self.decay) * current_param
+        with jt.no_grad():
+            return self.decay * averaged_param + (1.0 - self.decay) * current_param
+
 
 def get_ema_avg_fn(decay=0.999):
     return _EMAAverage(decay)
 
+
 class AveragedModel(jt.nn.Module):
     def __init__(self, model, device=None, avg_fn=None, multi_avg_fn=None, use_buffers=False):
         super().__init__()
-        import copy as _copy
-        self.module = _copy.deepcopy(model)
-        self.n_averaged = jt.array(0).int64()
-        self.avg_fn = avg_fn or get_swa_avg_fn()
+        import copy
+        if avg_fn is not None and multi_avg_fn is not None:
+            raise AssertionError("Only one of avg_fn and multi_avg_fn should be provided")
+        self.module = copy.deepcopy(model)
+        if device is not None:
+            self.module.to(device)
+        g = get_install_context(jt).target_namespace
+        self.register_buffer("n_averaged", g.tensor(0, dtype=g.long, device=device))
+        self.avg_fn = avg_fn
         self.multi_avg_fn = multi_avg_fn
         self.use_buffers = use_buffers
-        if device is not None and hasattr(self.module, "to"):
-            try:
-                self.module.to(device)
-            except EXPECTED as exc:
-                swallowed("torch/lr_scheduler.py __init__: self.module.to(device)", exc)
+
     def execute(self, *args, **kwargs):
         return self.module(*args, **kwargs)
+
     def update_parameters(self, model):
-        avg_params = list(self.module.parameters())
-        model_params = list(model.parameters())
-        try:
-            n = int(self.n_averaged.item())
-        except EXPECTED as exc:
-            swallowed("torch/lr_scheduler.py update_parameters: n = int(self.n_averaged.item())", exc)
-            n = 0
-        if n == 0:
-            for ap, mp in zip(avg_params, model_params):
-                try: ap.update(mp)
-                except EXPECTED as exc: swallowed("torch/lr_scheduler.py update_parameters: ap.update(mp)", exc)
-        elif self.multi_avg_fn is not None:
-            self.multi_avg_fn(avg_params, model_params, self.n_averaged)
-        else:
-            for ap, mp in zip(avg_params, model_params):
-                try:
-                    ap.update(self.avg_fn(ap, mp, self.n_averaged))
-                except EXPECTED as exc:
-                    swallowed("torch/lr_scheduler.py update_parameters: ap.update(self.avg_fn(ap, mp, self.n_averaged))", exc)
-        try:
-            self.n_averaged.update(self.n_averaged + 1)
-        except EXPECTED as exc:
-            swallowed("torch/lr_scheduler.py update_parameters: self.n_averaged.update(self.n_averaged + 1)", exc)
-            self.n_averaged = jt.array(n + 1).int64()
+        with jt.no_grad():
+            pairs = list(zip(self.module.parameters(), model.parameters()))
+            buffers = zip(self.module.buffers(), model.buffers())
+            if self.use_buffers:
+                pairs.extend(buffers)
+            average = self.avg_fn if self.avg_fn is not None else _swa_average
+            first = self.n_averaged.item() == 0
+            groups = {}
+            for dest, src in pairs:
+                current = src.detach().to(dest.device)
+                if first:
+                    dest.copy_(current)
+                elif self.multi_avg_fn is not None:
+                    averaged, sources = groups.setdefault((dest.device, dest.dtype), ([], []))
+                    averaged.append(dest.detach())
+                    sources.append(current)
+                else:
+                    dest.copy_(average(dest.detach(), current, self.n_averaged.to(dest.device)))
+            for (device, _), (averaged, sources) in groups.items():
+                self.multi_avg_fn(averaged, sources, self.n_averaged.to(device))
+            if not self.use_buffers:
+                for dest, src in buffers:
+                    dest.copy_(src)
+            self.n_averaged.add_(1)
+
 
 def _update_bn(loader, model, device=None):
-    """Recompute BatchNorm running statistics over `loader`.
-
-    Was `lambda *a, **k: None`. SWA averages weights across checkpoints,
-    which leaves every BatchNorm holding statistics for weights that no
-    longer exist; update_bn exists precisely to fix that. Skipping it costs
-    accuracy silently -- the model still runs and still reports a number.
-    """
-    bn_modules = [m for m in model.modules()
-                  if hasattr(m, "running_mean") and hasattr(m, "running_var")]
-    if not bn_modules:
+    """Recompute cumulative BatchNorm statistics while preserving training mode."""
+    batch_norm = get_install_context(jt).target_namespace.nn.modules.batchnorm._BatchNorm
+    momenta = {bn: bn.momentum for bn in model.modules() if isinstance(bn, batch_norm)}
+    if not momenta:
         return
-    saved_momentum = []
-    for bn in bn_modules:
-        saved_momentum.append(getattr(bn, "momentum", None))
-        # reset to a cumulative moving average over the whole loader
-        if isinstance(getattr(bn, "running_mean", None), jt.Var):
-            bn.running_mean.assign(jt.zeros_like(bn.running_mean))
-        if isinstance(getattr(bn, "running_var", None), jt.Var):
-            bn.running_var.assign(jt.ones_like(bn.running_var))
-    was_training = getattr(model, "is_training", lambda: True)()
-    model.train()
-    n = 0
-    try:
-        for batch in loader:
-            inputs = batch[0] if isinstance(batch, (list, tuple)) else batch
-            n += 1
-            for bn in bn_modules:
-                # cumulative average: momentum = 1/n
-                try:
-                    bn.momentum = 1.0 / n
-                except (AttributeError, TypeError) as exc:
-                    swallowed("torch/lr_scheduler.py _update_bn: bn.momentum = 1.0 / n", exc)
-            model(inputs)
-    finally:
-        for bn, mom in zip(bn_modules, saved_momentum):
-            if mom is not None:
-                try:
-                    bn.momentum = mom
-                except (AttributeError, TypeError) as exc:
-                    swallowed("torch/lr_scheduler.py _update_bn: bn.momentum = mom", exc)
-        if not was_training:
-            model.eval()
+    was_training = model.training
+    with jt.no_grad():
+        try:
+            model.train()
+            for bn in momenta:
+                if bn.track_running_stats:
+                    bn.running_mean.zero_()
+                    bn.running_var.fill_(1)
+                    bn.num_batches_tracked.zero_()
+                bn.momentum = None
+            for batch in loader:
+                inputs = batch[0] if isinstance(batch, (list, tuple)) else batch
+                if device is not None:
+                    inputs = inputs.to(device)
+                model(inputs)
+        finally:
+            for bn, momentum in momenta.items():
+                bn.momentum = momentum
+            model.train(was_training)
+
 
 def _install_lr_scheduler(g, registry=None):
     """Torch-compatible schedulers over independent native-backed optimizers. Jittor reads
@@ -838,7 +871,8 @@ def _install_lr_scheduler(g, registry=None):
     _modules.setdefault("jittor.optim.lr_scheduler", ns)
     swa_utils = _types.ModuleType("torch.optim.swa_utils")
     setattr(swa_utils, "SWALR", SWALR)
-    setattr(swa_utils, "AveragedModel", AveragedModel)
+    adapt = get_install_context(g).state["nn_class_adapter"]
+    setattr(swa_utils, "AveragedModel", adapt(AveragedModel))
     setattr(swa_utils, "get_swa_avg_fn", get_swa_avg_fn)
     setattr(swa_utils, "get_ema_avg_fn", get_ema_avg_fn)
     setattr(swa_utils, "update_bn", _update_bn)
@@ -847,4 +881,4 @@ def _install_lr_scheduler(g, registry=None):
     register_api_bindings(swa_utils, "torch.optim.swa_utils",
         ("SWALR", "AveragedModel", "get_swa_avg_fn", "get_ema_avg_fn", "update_bn"),
         Fidelity.APPROXIMATE, "Native module averaging and BatchNorm statistics; "
-        "AveragedModel retains its native Module base and use_buffers behavior is limited")
+        "averaging uses per-tensor updates unless a custom multi_avg_fn is supplied")

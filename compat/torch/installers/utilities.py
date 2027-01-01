@@ -1302,19 +1302,22 @@ class _DecoratorContextManager(_ctxlib_utils.ContextDecorator):
 
 
 class RemovableHandle:
-    def __init__(self, hooks_dict=None, *args, **kwargs):
-        self.hooks_dict = hooks_dict
-        try:
-            self.id = max(hooks_dict.keys(), default=0) + 1 if hooks_dict is not None else 0
-        except EXPECTED as exc:
-            swallowed("torch/installers/utilities.py __init__: self.id = max(hooks_dict.keys(), default=0) + 1 if hook...", exc)
-            self.id = 0
+    next_id = 0
+
+    def __init__(self, hooks_dict, *, extra_dict=None):
+        self.hooks_dict_ref = _weakref.ref(hooks_dict)
+        extras = [extra_dict] if isinstance(extra_dict, dict) else extra_dict or ()
+        self.extra_dict_ref = tuple(_weakref.ref(table) for table in extras)
+        # A removed handle must never acquire the id of a later registration.
+        self.id = RemovableHandle.next_id
+        RemovableHandle.next_id += 1
+
     def remove(self):
-        try:
-            if self.hooks_dict is not None:
-                self.hooks_dict.pop(self.id, None)
-        except EXPECTED as exc:
-            swallowed("torch/installers/utilities.py remove: if self.hooks_dict is not None:", exc)
+        for ref in (self.hooks_dict_ref, *self.extra_dict_ref):
+            table = ref()
+            if table is not None:
+                table.pop(self.id, None)
+
     def __enter__(self):
         return self
     def __exit__(self, *exc):

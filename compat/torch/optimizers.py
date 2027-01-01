@@ -34,6 +34,7 @@ from .. import optimizer_kinds as _optimizer_kinds
 from .tensor_state import get_tensor_state
 
 
+from . import optimizer_hooks
 from .optimizer_state import _state_setter
 from .optimizer_api import (
     adam_step, adamw_step, _STEP_APIS, _INITIALIZER_APIS,
@@ -132,6 +133,23 @@ def _adamw_skips_step_on_device(self):
     return True
 
 
+def _publish_optimizer_api(module, base):
+    from .installers.utilities import RemovableHandle
+
+    module.Optimizer = base
+    module.ParamsT = object
+    module.StateDict = StateDict
+    module.required = _OPTIMIZER_REQUIRED
+    module.RemovableHandle = RemovableHandle
+    for name in ("register_optimizer_step_pre_hook", "register_optimizer_step_post_hook",
+                 "_global_optimizer_pre_hooks", "_global_optimizer_post_hooks"):
+        setattr(module, name, getattr(optimizer_hooks, name))
+    for name in ("DeviceDict", "_default_to_fused_or_foreach",
+                 "_disable_dynamo_if_unsupported", "_get_capturable_supported_devices",
+                 "_get_value", "_stack_if_compiling", "_view_as_real"):
+        setattr(module, name, globals()[name])
+
+
 def _install_optimizers(g, registry=None):
     """Register optimizer instances weakly on construction and mirror lr into
     each param_group. This makes the
@@ -159,15 +177,7 @@ def _install_optimizers(g, registry=None):
         if _optim_sub is None:
             _optim_sub = _types_optim.ModuleType("torch.optim.optimizer")
             _modules["torch.optim.optimizer"] = _optim_sub
-        _optim_sub.Optimizer = Base
-        _optim_sub.ParamsT = object
-        _optim_sub.StateDict = StateDict
-        _optim_sub.required = _OPTIMIZER_REQUIRED
-        for _name in ("DeviceDict", "_default_to_fused_or_foreach",
-                      "_disable_dynamo_if_unsupported",
-                      "_get_capturable_supported_devices", "_get_value",
-                      "_stack_if_compiling", "_view_as_real"):
-            _optim_sub.__dict__[_name] = globals()[_name]
+        _publish_optimizer_api(_optim_sub, Base)
         return
     import weakref as _weakref
     _native_steps = {}
@@ -254,15 +264,7 @@ def _install_optimizers(g, registry=None):
     if _optim_sub is None:
         _optim_sub = _types_optim.ModuleType("torch.optim.optimizer")
         _modules["torch.optim.optimizer"] = _optim_sub
-    _optim_sub.Optimizer = Base
-    _optim_sub.ParamsT = object
-    _optim_sub.StateDict = StateDict
-    _optim_sub.required = _OPTIMIZER_REQUIRED
-    for _name in ("DeviceDict", "_default_to_fused_or_foreach",
-                  "_disable_dynamo_if_unsupported",
-                  "_get_capturable_supported_devices", "_get_value",
-                  "_stack_if_compiling", "_view_as_real"):
-        _optim_sub.__dict__[_name] = globals()[_name]
+    _publish_optimizer_api(_optim_sub, Base)
 
     # jittor's load_state_dict runs a dfs that calls .stop_grad() on every Var
     # it meets -- including params nested under param_groups -- freezing all

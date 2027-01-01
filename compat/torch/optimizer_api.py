@@ -66,6 +66,7 @@ def _get_capturable_supported_devices(supports_xla=True):
 
 
 def _init(self, *a, **k):
+    self._init_optimizer_hooks()
     params = a[0] if a else k.get('params')
     defaults = k.get('defaults')
     if len(a) >= 2 and isinstance(a[1], Mapping):
@@ -195,6 +196,8 @@ def _sync_adam_group_params(pg, *, replacements=(), validate_shapes=False):
 
 
 def _state_dict_torch(self):
+    for hook in self._optimizer_state_dict_pre_hooks.values():
+        hook(self)
     _context = get_install_context(jt)
     g = _context.target_namespace
     kind = _torch_optimizer_kind(self)
@@ -262,7 +265,12 @@ def _state_dict_torch(self):
             if kind in ("rmsprop", "adan") and "step" in entry:
                 entry["step"] = g.tensor(entry["step"], dtype=g.float32)
         state[pid] = entry
-    return {"state": state, "param_groups": param_groups}
+    result = {"state": state, "param_groups": param_groups}
+    for hook in self._optimizer_state_dict_post_hooks.values():
+        replacement = hook(self, result)
+        if replacement is not None:
+            result = replacement
+    return result
 
 
 def _load_state_dict_torch(self, state_dict):
@@ -540,7 +548,14 @@ class LBFGS(jt.optim.Optimizer):
         raise NotImplementedError("torch.optim.LBFGS is not implemented by the jittor torch shim")
 
 
-def _lsd(self, state):
+def _lsd(self, state_dict):
+    if not isinstance(state_dict, Mapping):
+        raise TypeError("loaded optimizer state_dict must be a mapping")
+    state = dict(state_dict)
+    for hook in self._optimizer_load_state_dict_pre_hooks.values():
+        replacement = hook(self, state)
+        if replacement is not None:
+            state = replacement
     _context = get_install_context(jt)
     _orig_lsd = _context.state["optimizer_native_api"]['_orig_lsd']
     trainable = []
@@ -555,6 +570,8 @@ def _lsd(self, state):
     for p in trainable:
         try: p.start_grad()
         except EXPECTED as exc: swallowed("torch/optimizers.py _lsd: p.start_grad()", exc)
+    for hook in self._optimizer_load_state_dict_post_hooks.values():
+        hook(self)
     return r
 
 

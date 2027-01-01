@@ -3,6 +3,7 @@
 from types import ModuleType, MappingProxyType
 from collections.abc import Mapping
 from .frontend import tensor_frontend
+from .optimizer_hooks import OptimizerHooks
 from .context import get_install_context
 import itertools
 import jittor as jt
@@ -313,6 +314,12 @@ _ALGORITHM_INITIALIZERS = {
 }
 
 
+def load_algorithm_state_dict(self, state_dict):
+    # Native overrides accept "state" and delegate to the frontend base.
+    # Keep their legacy checkpoint migrations while exposing Torch's keyword.
+    return self._native_load_state_dict(state_dict)
+
+
 def make_optimizer_frontend(native, tensor_type):
     module = ModuleType("torch.optim")
     module.__package__ = "torch.optim"
@@ -325,7 +332,7 @@ def make_optimizer_frontend(native, tensor_type):
                                        for name in _ALGORITHM_INITIALIZERS if hasattr(native, name)}),
     })
 
-    base = type("Optimizer", (native.Optimizer,), {
+    base = type("Optimizer", (OptimizerHooks, native.Optimizer), {
         "__module__": "torch.optim",
         "__init__": initialize_base,
         "add_param_group": add_param_group,
@@ -345,6 +352,9 @@ def make_optimizer_frontend(native, tensor_type):
             "add_param_group": add_param_group,
             "_native_add_param_group": algorithm.add_param_group,
         }
+        if "load_state_dict" in vars(algorithm):
+            attributes["load_state_dict"] = load_algorithm_state_dict
+            attributes["_native_load_state_dict"] = algorithm.load_state_dict
         if name == "Adagrad":
             attributes["defaults"] = property(adagrad_defaults)
             # Torch execution hints share the native dense arithmetic.
