@@ -91,7 +91,7 @@ def _normal_values(tensor, mean=0.0, std=1.0, generator=None):
     target = get_install_context(jt).target_namespace
     # Factories own generator validation, device placement and native draws.
     with jt.no_grad():
-        draw = target.randn(tuple(tensor.shape), dtype=compute_dtype,
+        draw = target.randn(tuple(tensor.shape), dtype=getattr(target, compute_dtype),
                             device=tensor.device, generator=generator)
         value = (draw * std + mean).cast(dtype)
     return value
@@ -123,7 +123,7 @@ def _uniform_values(tensor, a=0.0, b=1.0, generator=None):
     _check_bounds(tensor, a, b)
     target = get_install_context(jt).target_namespace
     with jt.no_grad():
-        draw = target.rand(tuple(tensor.shape), dtype=compute_dtype,
+        draw = target.rand(tuple(tensor.shape), dtype=getattr(target, compute_dtype),
                            device=tensor.device, generator=generator)
         value = (draw * (b - a) + a).cast(dtype)
     return value
@@ -143,7 +143,7 @@ def _exponential_values(tensor, lambd=1.0, generator=None):
     draw_dtype = "float64" if dtype == "float64" else "float32"
     target = get_install_context(jt).target_namespace
     with jt.no_grad():
-        uniform = target.rand(tuple(tensor.shape), dtype=draw_dtype,
+        uniform = target.rand(tuple(tensor.shape), dtype=getattr(target, draw_dtype),
                               device=tensor.device, generator=generator)
     tiny = 2.0 ** (-1022 if draw_dtype == "float64" else -126)
     upper = 1.0 - 2.0 ** (-53 if draw_dtype == "float64" else -24)
@@ -323,24 +323,14 @@ def trunc_normal_(tensor, mean=0.0, std=1.0, a=-2.0, b=2.0, generator=None):
     if _not_var(tensor): return tensor
     _initialization_dtype(tensor, "uniform")
     import math as _math
-    import numpy as _np
     # Exact inverse-CDF sampling on absolute interval [a, b], matching PyTorch.
     sqrt2 = _math.sqrt(2.0)
     low_u = _math.erf((float(a) - float(mean)) / (float(std) * sqrt2))
     high_u = _math.erf((float(b) - float(mean)) / (float(std) * sqrt2))
-    _check_bounds(tensor, low_u, high_u)
-    if generator is not None and hasattr(generator, "_rng"):
-        u = generator._rng.uniform(low_u, high_u, size=tuple(int(d) for d in tensor.shape))
-    elif generator is not None and hasattr(generator, "initial_seed"):
-        rng = _np.random.RandomState(int(generator.initial_seed()) & 0xFFFFFFFF)
-        u = rng.uniform(low_u, high_u, size=tuple(int(d) for d in tensor.shape))
-    else:
-        u = _np.random.uniform(low_u, high_u, size=tuple(int(d) for d in tensor.shape))
-    z = _erfinv_np(u) * sqrt2
-    x = _np.clip(z * float(std) + float(mean), float(a), float(b))
-    with device_scope_like(tensor):
-        src = _jt2.array(x, dtype="float64").cast(_jittor_dtype_name(tensor.dtype))
-    return _assign(tensor, src)
+    with jt.no_grad(), device_scope_like(tensor):
+        u = _uniform_values(tensor, low_u, high_u, generator)
+        values = jt.erfinv(u) * (sqrt2 * float(std)) + float(mean)
+        return _assign(tensor, jt.clamp(values, min_v=float(a), max_v=float(b)).cast(tensor.dtype))
 
 
 def _fan(t):
@@ -387,52 +377,42 @@ def _dirac(tensor, groups=1):
     return tensor
 
 
-def _orth(t, gain=1.0):
-    import numpy as _np
-    if t.ndim < 2:
+def _orth(tensor, gain=1.0, generator=None):
+    if tensor.ndim < 2:
         raise ValueError("Only tensors with 2 or more dimensions are supported")
-    if int(t.numel()) == 0:
-        return t
-    sh = t.shape
-    rows = int(sh[0])
-    cols = int(t.numel() // rows)
-    dt, _ = _initialization_dtype(t, "normal")
-    if t.device.type == "cpu" and dt in ("float16", "bfloat16"):
-        name = "Half" if dt == "float16" else "BFloat16"
+    if not tensor.numel():
+        return tensor
+    rows = int(tensor.shape[0])
+    cols = int(tensor.numel() // rows)
+    dtype, compute_dtype = _initialization_dtype(tensor, "normal")
+    if tensor.device.type == "cpu" and dtype in ("float16", "bfloat16"):
+        name = "Half" if dtype == "float16" else "BFloat16"
         raise NotImplementedError(f'"geqrf_cpu" not implemented for {name!r}')
     if not isinstance(gain, (int, float, jt.Var)):
         raise TypeError(f"mul_(): argument 'other' (position 1) must be Tensor, not {type(gain).__name__}")
-    flattened = _np.random.randn(rows, cols)
-    if rows < cols:
-        flattened = flattened.T
-    q, r = _np.linalg.qr(flattened)
-    ph = _np.sign(_np.diag(r))
-    ph = _np.where(ph == 0, 1.0, ph)
-    q = q * ph
-    if rows < cols:
-        q = q.T
-    with device_scope_like(t):
-        arr = jt.array((float(gain) * q).reshape(sh), dtype=dt)
-        return _assign(t, arr.cast(dt))
+    with jt.no_grad(), device_scope_like(tensor):
+        flat = _normal_values(tensor, generator=generator).cast(compute_dtype).reshape(rows, cols)
+        q, r = jt.linalg.qr(flat.t() if rows < cols else flat)
+        # Correct the arbitrary signs of the columns before undoing the transpose.
+        q = q * jt.where(r.diagonal() < 0, -1., 1.)
+        if rows < cols:
+            q = q.t()
+        return _assign(tensor, (q.reshape(tuple(tensor.shape)) * gain).cast(dtype))
 
 
 def _sparse(tensor, sparsity, std=0.01, generator=None):
-    """Sparse init for a 2-D weight: was a no-op, now really sparse."""
-    import numpy as _np
-    shape = [int(d) for d in tensor.shape]
-    if len(shape) != 2:
+    """The explicit stream supplies values, the global CPU stream selects rows."""
+    if tensor.ndim != 2:
         raise ValueError("Only tensors with 2 dimensions are supported")
-    _check_std(float(std))
-    dtype, _ = _initialization_dtype(tensor, "normal")
-    rows, cols = shape
-    num_zeros = int(_np.ceil(float(sparsity) * rows))
-    rng = _np.random.default_rng()
-    arr = rng.normal(0.0, float(std), size=(rows, cols))
-    for col in range(cols):
-        zero_rows = rng.permutation(rows)[:num_zeros]
-        arr[zero_rows, col] = 0.0
-    with device_scope_like(tensor):
-        return _assign(tensor, jt.array(arr).cast(dtype))
+    rows, cols = map(int, tensor.shape)
+    num_zeros = math.ceil(float(sparsity) * rows)
+    target = get_install_context(jt).target_namespace
+    with jt.no_grad():
+        values = _normal_values(tensor, std=std, generator=generator)
+        for col in range(cols):
+            indices = target.randperm(rows, device="cpu")[:num_zeros]
+            values[indices.to(tensor.device), col] = 0
+        return _assign(tensor, values)
 
 
 class _GuardedInit(_types_init.ModuleType):
@@ -590,7 +570,6 @@ def _install_init_aliases(registry=None):
          "invariant_uniform_", "_calculate_fan_in_and_fan_out",
          "_calculate_correct_fan", "dirac_", "orthogonal_", "sparse_"),
         Fidelity.APPROXIMATE,
-        "Native initialization with retained trainability; generator arguments "
-        "are not fully honored, truncated normal clamps samples, and some "
-        "initializers use NumPy host sampling",
+        "Native random streams with retained trainability. Sparse initialization "
+        "samples row indices from the global CPU stream.",
     )

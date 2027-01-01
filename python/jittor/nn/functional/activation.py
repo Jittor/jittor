@@ -674,12 +674,18 @@ def prelu(x, weight):
     return jt.ternary(x > 0, x, w * x)
 
 
+def _hard_activation_gate(x):
+    # The saturated branches include both endpoints. Clamp's gradient at
+    # equality would incorrectly propagate through x + 3 at -3 and 3.
+    if not jt.flags.no_grad and x.requires_grad:
+        return jt.ternary(x <= -3, 0., jt.ternary(x >= 3, 6., x + 3.))
+    return jt.clamp(x + 3.0, min_v=0.0, max_v=6.0)
+
+
 def _hard_activation_low_precision(x, swish):
     with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
         wide = x.float32()
-        # Scalar min/max keep the storage order and can fuse with neighbors.
-        # The right operand receives the gradient on ties, as in clamp.
-        clipped = jt.minimum(6, jt.maximum(0, wide + 3))
+        clipped = _hard_activation_gate(wide)
         result = (wide * clipped if swish else clipped) * (1.0 / 6.0)
         return result.cast(x.dtype)
 
@@ -702,7 +708,7 @@ def hardswish(x):
         return fast
     if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
         return _hard_activation_low_precision(x, swish=True)
-    return x * jt.clamp(x + 3, min_v=0, max_v=6) / 6
+    return x * _hard_activation_gate(x) / 6
 
 
 def hardsigmoid(x):
@@ -725,7 +731,7 @@ def hardsigmoid(x):
         return _hard_activation_low_precision(x, swish=False)
     # Match fast_unary_ext's `(x + 3.0f) * (1.0f / 6.0f)` order to avoid
     # catastrophic cancellation near x = -3 (e.g. nextafter(-3, 0)).
-    return jt.clamp(x + 3.0, min_v=0.0, max_v=6.0) * (1.0 / 6.0)
+    return _hard_activation_gate(x) * (1.0 / 6.0)
 
 
 def rrelu(x, lower=1./8, upper=1./3, training=False):

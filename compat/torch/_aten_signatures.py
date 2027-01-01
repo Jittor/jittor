@@ -44,7 +44,7 @@ _ops("_has_compatible_shallow_copy_type", "", default='Tensor self, Tensor from'
 _ops("_int_mm", "default", default='Tensor self, Tensor mat2')
 _ops("_local_scalar_dense acosh angle asinh atanh bitwise_not_ ceil_ digamma erf_ erfinv exp_ "
      "floor_ frac hardsigmoid_ hardswish_ i0 isneginf isposinf lgamma log1p_ log2_ log_ median "
-     "nanmedian neg_ reciprocal_ relu_ round_ rsqrt_ set_ sigmoid_ signbit sinc sqrt_ tanh_ "
+     "nanmedian neg_ reciprocal_ relu_ round_ rsqrt_ set_ sigmoid_ signbit silu_ sinc sqrt_ tanh_ "
      "trace view_as_complex view_as_real zero_", "default",
      default='Tensor self',
 )
@@ -754,7 +754,7 @@ _ops("prod", "default dim_int int_out",
 _ops("promote_types", "", default='ScalarType type1, ScalarType type2')
 _ops("rand randn", "",
      default='SymInt[] size, *, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None',
-)
+     generator='SymInt[] size, *, Generator? generator, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None')
 _ops("rand_like randn_like", "",
      default='Tensor self, *, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None, MemoryFormat? memory_format=None',
 )

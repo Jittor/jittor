@@ -912,11 +912,6 @@ def swap_tensor(module, name, tensor):
     return old
 
 
-class Hardswish(nn.Module):
-    def execute(self, x):
-        return x * _jt.clamp(x + 3, 0, 6) / 6
-
-
 class CELU(nn.Module):
     def __init__(self, alpha=1.0, inplace=False):
         super().__init__()
@@ -961,11 +956,6 @@ class Softshrink(nn.Module):
     def execute(self, x):
         lambd = self.lambd
         return _jt.maximum(x - lambd, 0.0) - _jt.maximum(-x - lambd, 0.0)
-
-
-class Hardsigmoid(nn.Module):
-    def execute(self, x):
-        return _jt.clamp(x + 3, 0, 6) / 6
 
 
 class Hardtanh(nn.Module):
@@ -1306,14 +1296,40 @@ class PairwiseDistance(nn.Module):
 _ALPHA_DROPOUT_ALPHA = -1.7580993408473766
 
 
-def _alpha_dropout_fn(input, p=0.5, training=False, inplace=False):
-    """Self-normalizing alpha dropout (Klambauer et al. 2017) on CPU & CUDA."""
-    import math
-    from jittor._core.var import device_scope_like
-    p = float(p)
+def _dropout_probability(p, *, initializing=False):
     if p < 0.0 or p > 1.0:
         raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
-    if not training or p == 0.0:
+    # Modules accept NaN at construction. The operator rejects it even in eval.
+    if not initializing and _math.isnan(p):
+        raise RuntimeError(f"dropout probability has to be between 0 and 1, but got {p}")
+    return float(p)
+
+
+def _dropout_init(self, p=0.5, inplace=False, *, is_train=True):
+    nn.Module.__init__(self)
+    self.p = _dropout_probability(p, initializing=True)
+    self.inplace = bool(inplace)
+    self.is_train = is_train
+
+
+def _check_dropout_input(input, p, training, inplace):
+    if not isinstance(training, bool):
+        raise TypeError("dropout(): argument 'train' must be bool")
+    if not training or p == 0.0 or input.numel() == 0:
+        return False
+    if p < 1.0 and not input.is_floating_point():
+        raise RuntimeError(f"result type Float can't be cast to the desired output type {input.dtype}")
+    if inplace:
+        from .functional import _check_inplace_trainable
+        _check_inplace_trainable(input)
+    return True
+
+
+def _alpha_dropout_fn(input, p=0.5, training=False, inplace=False):
+    """Self-normalizing alpha dropout (Klambauer et al. 2017) on CPU & CUDA."""
+    from jittor._core.var import device_scope_like
+    p = _dropout_probability(p)
+    if not _check_dropout_input(input, p, training, inplace):
         return input
     target = get_install_context(jt).target_namespace
     if p == 1.0:
@@ -1325,11 +1341,11 @@ def _alpha_dropout_fn(input, p=0.5, training=False, inplace=False):
         return out
     keep_prob = 1.0 - p
     alpha = _ALPHA_DROPOUT_ALPHA
-    a = math.pow(keep_prob + alpha * alpha * keep_prob * (1.0 - keep_prob), -0.5)
+    a = _math.pow(keep_prob + alpha * alpha * keep_prob * (1.0 - keep_prob), -0.5)
     b = -a * (1.0 - keep_prob) * alpha
     with device_scope_like(input):
         with jt.no_grad():
-            noise = target.rand(tuple(input.shape), dtype="float32", device=input.device) < keep_prob
+            noise = target.rand(tuple(input.shape), dtype=target.float32, device=input.device) < keep_prob
         dtype = _dtype_to_str(input.dtype)
         alpha_v = jt.array(alpha, dtype=dtype)
         src = input
@@ -1349,13 +1365,7 @@ def _alpha_dropout_fn(input, p=0.5, training=False, inplace=False):
 class AlphaDropout(nn.Dropout):
     """Applies Alpha Dropout over the input (``torch.nn.AlphaDropout``)."""
 
-    def __init__(self, p=0.5, inplace=False):
-        nn.Module.__init__(self)
-        p = float(p)
-        if p < 0.0 or p > 1.0:
-            raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
-        self.p = p
-        self.inplace = bool(inplace)
+    __init__ = _dropout_init
 
     def execute(self, input):
         return _alpha_dropout_fn(input, self.p, self.is_training(), self.inplace)
@@ -1364,80 +1374,52 @@ class AlphaDropout(nn.Dropout):
         return f"p={self.p}, inplace={self.inplace}"
 
 
-def _dropout3d_fn(input, p=0.5, training=True, inplace=False):
-    """Channel-wise 3D feature-map dropout (``torch.nn.functional.dropout3d``)."""
-    p = float(p)
-    if p < 0.0 or p > 1.0:
-        raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
-    if input.ndim not in (4, 5):
-        raise RuntimeError(
-            f"Expected 4D (unbatched) or 5D (batched) input to dropout3d, but got {input.ndim}D"
-        )
-    if not training or p == 0.0:
-        return input
-    if p == 1.0:
-        from jittor._core.var import device_scope_like
-        with device_scope_like(input):
-            out = (input * jt.array(0.0, dtype=input.dtype)).cast(input.dtype)
-        if inplace:
-            from ..tensor.method_api import _ip
-            return _ip(input, out, preserve_storage=True)
-        return out
+def _channel_dropout(input, p, training, inplace, dims):
     from jittor._core.var import device_scope_like
-    target = get_install_context(jt).target_namespace
-    keep_prob = 1.0 - p
-    mask_shape = tuple(input.shape[:-3]) + (1, 1, 1)
+    from .functional import _activation_result, _inplace_view_src
+
+    p = _dropout_probability(p)
+    rank = input.ndim
+    if dims == 1 and rank not in (2, 3):
+        raise RuntimeError(f"dropout1d: Expected 2D or 3D input, but received a {rank}D input")
+    if dims == 2 and rank == 3:
+        warnings.warn("dropout2d: Treating 3D input as (N, C, L). Use dropout1d for this behavior.",
+                      UserWarning, stacklevel=3)
+    elif rank not in (dims + 1, dims + 2):
+        warnings.warn(f"dropout{dims}d: Received a {rank}-D input, which is deprecated.",
+                      UserWarning, stacklevel=3)
+    # dropout2d always interprets the first two axes as (N, C), including
+    # its historical 3D overload. The other operators add a singleton batch.
+    batched = dims == 2 or rank == dims + 2
+    if not _check_dropout_input(input, p, training, inplace):
+        return input if batched or inplace else input.unsqueeze(0).squeeze(0)
+    axes = 2 if batched else 1
+    if rank < axes:
+        raise RuntimeError("Feature dropout requires at least 2 dimensions in the input")
+    src = _inplace_view_src(input, inplace)
     with device_scope_like(input):
-        with jt.no_grad():
-            mask = (target.rand(mask_shape, dtype="float32", device=input.device) < keep_prob).cast(input.dtype)
-        src = input
-        if inplace:
-            recv = input._inplace_view_receiver()
-            if recv is not None:
-                src = recv
-        out = src * mask * (1.0 / keep_prob)
-    if inplace:
-        from ..tensor.method_api import _ip
-        return _ip(input, out, preserve_storage=True)
-    return out
+        if p == 1.0:
+            out = src * 0
+        else:
+            target = get_install_context(jt).target_namespace
+            shape = tuple(input.shape[:axes]) + (1,) * (rank - axes)
+            with jt.no_grad():
+                mask = target.rand(shape, dtype=target.float32, device=input.device) >= p
+                scale = (mask.cast(input.dtype) * (1.0 / (1.0 - p))).cast(input.dtype)
+            out = src * scale
+        return _activation_result(input, out.cast(input.dtype), inplace)
 
 
 def _dropout1d_fn(input, p=0.5, training=True, inplace=False):
-    """Channel-wise 1D feature-map dropout (``torch.nn.functional.dropout1d``)."""
-    p = float(p)
-    if p < 0.0 or p > 1.0:
-        raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
-    if input.ndim not in (2, 3):
-        raise RuntimeError(
-            f"Expected 2D (unbatched) or 3D (batched) input to dropout1d, but got {input.ndim}D"
-        )
-    if not training or p == 0.0:
-        return input
-    if p == 1.0:
-        from jittor._core.var import device_scope_like
-        with device_scope_like(input):
-            out = (input * jt.array(0.0, dtype=input.dtype)).cast(input.dtype)
-        if inplace:
-            from ..tensor.method_api import _ip
-            return _ip(input, out, preserve_storage=True)
-        return out
-    from jittor._core.var import device_scope_like
-    target = get_install_context(jt).target_namespace
-    keep_prob = 1.0 - p
-    mask_shape = tuple(input.shape[:-1]) + (1,)
-    with device_scope_like(input):
-        with jt.no_grad():
-            mask = (target.rand(mask_shape, dtype="float32", device=input.device) < keep_prob).cast(input.dtype)
-        src = input
-        if inplace:
-            recv = input._inplace_view_receiver()
-            if recv is not None:
-                src = recv
-        out = src * mask * (1.0 / keep_prob)
-    if inplace:
-        from ..tensor.method_api import _ip
-        return _ip(input, out, preserve_storage=True)
-    return out
+    return _channel_dropout(input, p, training, inplace, 1)
+
+
+def _dropout2d_fn(input, p=0.5, training=True, inplace=False):
+    return _channel_dropout(input, p, training, inplace, 2)
+
+
+def _dropout3d_fn(input, p=0.5, training=True, inplace=False):
+    return _channel_dropout(input, p, training, inplace, 3)
 
 
 class Dropout1d(nn.Dropout):
@@ -1445,13 +1427,7 @@ class Dropout1d(nn.Dropout):
 
     _torch_inplace_patched = True
 
-    def __init__(self, p=0.5, inplace=False):
-        nn.Module.__init__(self)
-        p = float(p)
-        if p < 0.0 or p > 1.0:
-            raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
-        self.p = p
-        self.inplace = bool(inplace)
+    __init__ = _dropout_init
 
     def execute(self, input):
         return _dropout1d_fn(input, self.p, self.is_training(), self.inplace)
@@ -1473,13 +1449,7 @@ class Dropout3d(nn.Dropout):
 
     _torch_inplace_patched = True
 
-    def __init__(self, p=0.5, inplace=False):
-        nn.Module.__init__(self)
-        p = float(p)
-        if p < 0.0 or p > 1.0:
-            raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
-        self.p = p
-        self.inplace = bool(inplace)
+    __init__ = _dropout_init
 
     def execute(self, input):
         return _dropout3d_fn(input, self.p, self.is_training(), self.inplace)
@@ -2609,36 +2579,10 @@ def conv3d_weight(input, weight_size, grad_output, stride=1, padding=0, dilation
 
 
 
-def _dropout_init(self, p=0.5, inplace=False, *a, **k):
-    initializers = get_install_context(jt).state["nn_extra_native"]["dropout_initializers"]
-    for base in type(self).__mro__:
-        if base in initializers:
-            if not a and "is_train" not in k:
-                k["is_train"] = True
-            res = initializers[base](self, p, *a, **k)
-            self.inplace = bool(inplace)
-            return res
-    raise RuntimeError("Dropout initializer has no native owner")
-
-
 def _dropout_execute(self, input):
-    from ..tensor.method_api import _ip
-    is_train = bool(self.is_training())
-    is_2d = isinstance(self, jt.nn.Dropout2d)
-    is_ip = getattr(self, "inplace", False) and is_train and self.p > 0
-    src = input
-    if is_ip:
-        recv = input._inplace_view_receiver()
-        if recv is not None:
-            src = recv
-    out = (
-        jt.nn.dropout2d(src, self.p, is_train)
-        if is_2d
-        else jt.nn.dropout(src, self.p, is_train)
-    )
-    if is_ip:
-        return _ip(input, out, preserve_storage=True)
-    return out
+    functional = get_install_context(jt).target_namespace.nn.functional
+    apply = functional.dropout2d if isinstance(self, jt.nn.Dropout2d) else functional.dropout
+    return apply(input, self.p, self.is_training(), self.inplace)
 
 
 def _api_flex_mod_create_block_mask(*args, **kwargs):

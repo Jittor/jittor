@@ -544,8 +544,6 @@ def _hardtanh(input, min_val=-1.0, max_val=1.0, inplace=False):
         fast = try_dispatch("nn.hardtanh", input, min_val=min_val, max_val=max_val)
         if fast is not None:
             return _activation_result(input, fast, inplace)
-    if dtype == "bool" or dtype.startswith("complex"):
-        raise NotImplementedError(f"hardtanh does not support {dtype} inputs")
     if "int" in dtype:
         info = jt.iinfo(dtype)
         min_val, max_val = int(min_val), int(max_val)
@@ -566,14 +564,92 @@ def _hardtanh(input, min_val=-1.0, max_val=1.0, inplace=False):
     return _activation_result(input, output, inplace)
 
 
+class _DispatchedSiLU(jt.Function):
+    """Use the dispatched forward value and differentiate the pre-write input."""
+
+    def execute(self, original, value):
+        self.original = original
+        return value.detach().start_grad()
+
+    def grad(self, grad_out):
+        x = self.original
+        if _dtype_to_str(x.dtype) in ("float16", "bfloat16"):
+            x = x.float32()
+        sigmoid = jt.sigmoid(x)
+        dx = grad_out * sigmoid * (1 + x * (1 - sigmoid))
+        return dx.cast(grad_out.dtype), None
+
+
+def _dispatch_trainable_activation(input, name, op):
+    from ..._dispatch_mode import _disable_current_modes
+    from ...wrapper_subclass import dispatch_torch_dispatch
+
+    # Run the handler below autograd. Its in-place redispatch may write or
+    # skip the kernel, but only the final writeback owns the public version.
+    with _disable_current_modes():
+        src = _inplace_view_src(input, True)
+        value = src.detach().clone()
+        if name == "silu":
+            original = src.clone()
+    # An in-place operator exposes the destination even if a mode returns
+    # another Tensor. Its contents, not the handler's return, define ReLU's mask.
+    handled, result = dispatch_torch_dispatch(op, (value,), {})
+    if not handled:
+        return False, result
+    with _disable_current_modes():
+        if name == "silu":
+            output = _DispatchedSiLU.apply(original, value)
+            return True, _activation_result(input, output, True)
+        return True, _inplace_relu(input, src, value)
+
+
+def _dispatch_activation(input, name, inplace):
+    from ...wrapper_subclass import dispatch_torch_dispatch
+    aten = get_install_context(jt).target_namespace.ops.aten
+    packet = getattr(aten, name + "_" if inplace else name)
+    if inplace:
+        input._check_inplace_autograd()
+        if not jt.flags.no_grad and input.requires_grad:
+            return _dispatch_trainable_activation(input, name, packet.default)
+        # Establish the shared counter even on a fresh, unaliased result.
+        version = input.inplace_version
+    handled, result = dispatch_torch_dispatch(packet.default, (input,), {})
+    if handled and inplace and input.inplace_version == version:
+        # Transparent redispatch already recorded the store. A replacement
+        # must invalidate both the shared counter and saved storage readers.
+        input._record_inplace_write()
+    return handled, result
+
+
 def _check_activation_input(input, name):
     if not isinstance(input, jt.Var):
         raise TypeError("{}(): argument 'input' must be Tensor".format(name))
+    dtype = _dtype_to_str(input.dtype)
+    if dtype in ("float16", "bfloat16", "float32", "float64"):
+        return dtype
+    name = name.rstrip("_")
+    if "int" in dtype and name in ("relu", "hardtanh", "threshold"):
+        return dtype
+    if name in ("relu", "hardtanh"):
+        if dtype == "bool":
+            kind = "Boolean" if name == "relu" else "Bool"
+            raise RuntimeError(f"{kind} inputs not supported for {name}")
+        raise NotImplementedError("clamp is not supported for complex types")
+    if name == "silu" and dtype.startswith("complex"):
+        return dtype
+    kernel = {"celu": "elu", "selu": "elu", "rrelu": "leaky_relu"}.get(name, name)
+    kind = {"bool": "Bool", "complex64": "ComplexFloat", "complex128": "ComplexDouble",
+            "uint8": "Byte", "int8": "Char", "int16": "Short", "int32": "Int", "int64": "Long"}
+    raise NotImplementedError(f'"{kernel}_{input.device.type}" not implemented for {kind.get(dtype, dtype)!r}')
 
 
 def _activation_result(input, output, inplace):
     if inplace:
         from ..tensor.method_api import _ip
+        # Scalar factors in decomposed ELU variants promote half intermediates.
+        # Restore the destination dtype before the alias-preserving store.
+        if output.dtype != input.dtype:
+            output = output.cast(input.dtype)
         return _ip(input, output, preserve_storage=True)
     return output
 
@@ -849,17 +925,22 @@ def _elu_(input, alpha=1.0):
 def _rrelu(input, lower=1.0 / 8, upper=1.0 / 3, training=False, inplace=False):
     if inplace:
         return _rrelu_(input, lower, upper, training)
+    _check_activation_input(input, "rrelu_with_noise_out" if training else "rrelu")
     return jt.nn.rrelu(input, lower, upper, training)
 
 
 def _rrelu_(input, lower=1.0 / 8, upper=1.0 / 3, training=False):
-    _check_activation_input(input, "rrelu_")
+    _check_activation_input(input, "rrelu_with_noise_out" if training else "rrelu_")
+    _check_inplace_trainable(input)
     src = _inplace_view_src(input, True)
     out = jt.nn.rrelu(src, lower=lower, upper=upper, training=training)
     return _activation_result(input, out, True)
 
 
 def _threshold(input, threshold, value, inplace=False):
+    _check_activation_input(input, "threshold")
+    if inplace:
+        _check_inplace_trainable(input)
     src = _inplace_view_src(input, inplace)
     out = jt.ternary(src > threshold, src, jt.full_like(src, value))
     return _activation_result(input, out, inplace)
@@ -942,7 +1023,7 @@ def _poisson_nll(input, target, log_input=True, full=False, size_average=None,
 
 from ...context import get_install_context
 from types import MappingProxyType
-from .loss_modules import CTCLoss, CrossEntropyLoss, LOSS_CLASSES, PixelShuffle, PixelUnshuffle
+from .loss_modules import BCEWithLogitsLoss, CTCLoss, CrossEntropyLoss, LOSS_CLASSES, PixelShuffle, PixelUnshuffle
 from .extra_api import _adapt_extra, _rms_norm_portable_fp32, _try_acl_rms_norm, _try_single_round_rms_norm
 
 _JT_SOFTMAX = None
@@ -1885,10 +1966,11 @@ class _TorchReLU(jt.Function):
         self._res_val = None
         self._packed_res = None
 
-    def execute(self, x):
+    def execute(self, x, value=None):
         from ... import _autograd_graph
-        xd = x.detach()
-        res = nn.relu(xd, inplace=False).detach()
+        if value is None:
+            value = nn.relu(x.detach(), inplace=False)
+        res = value.detach()
         res.start_grad()
         if _autograd_graph.has_active_saved_tensors_hooks():
             is_packed, payload = _autograd_graph.pack_single_tensor(res)
@@ -1935,27 +2017,34 @@ def _bind_relu_saved_output(version_box, target, pre_alias=None):
             version_box[1] = pre_handle
 
 
+def _inplace_relu(input, src, dispatched_value=None):
+    pre_alias = input._alias()
+    version_box = [None, None]
+    relu = _TorchReLU(_ZeroGradTap.apply(src), version_box)
+    res = relu(src) if dispatched_value is None else relu(src, dispatched_value)
+    out = _activation_result(input, res, True)
+    _bind_relu_saved_output(version_box, out, pre_alias=pre_alias)
+    return out
+
+
 def _api_F_relu(input, inplace=False):
     is_inplace = bool(inplace)
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        handled, result = _dispatch_activation(input, "relu", is_inplace)
+        if handled:
+            return result
+    _check_activation_input(input, "relu")
     if not is_inplace:
-        if not isinstance(input, jt.Var) or jt.flags.no_grad or not input.requires_grad:
+        if jt.flags.no_grad or not input.requires_grad:
             return nn.relu(input, inplace=False)
         tap = _ZeroGradTap.apply(input)
         version_box = [None, None]
         out = _TorchReLU(tap, version_box)(input)
         _bind_relu_saved_output(version_box, out)
         return out
-    _check_activation_input(input, "relu")
     if not jt.flags.no_grad and input.requires_grad:
         _check_inplace_trainable(input)
-        pre_alias = input._alias()
-        src = _inplace_view_src(input, True)
-        tap = _ZeroGradTap.apply(src)
-        version_box = [None, None]
-        res = _TorchReLU(tap, version_box)(src)
-        out = _activation_result(input, res, True)
-        _bind_relu_saved_output(version_box, out, pre_alias=pre_alias)
-        return out
+        return _inplace_relu(input, _inplace_view_src(input, True))
     return _activation_result(input, nn.relu(input, inplace=False), True)
 
 
@@ -2165,6 +2254,9 @@ def _install_functional(ctx):
     if not hasattr(F, "poisson_nll_loss"):
         F.poisson_nll_loss = _poisson_nll
     # Override native modules whose Torch semantics require the functional adapters.
+    nn.BCEWithLogitsLoss = _adapt_extra(BCEWithLogitsLoss, ctx.registry)
+    nn.modules.loss.BCEWithLogitsLoss = nn.BCEWithLogitsLoss
+    nn.modules.BCEWithLogitsLoss = nn.BCEWithLogitsLoss
     nn.CTCLoss = _adapt_extra(CTCLoss, ctx.registry)
     nn.modules.loss.CTCLoss = nn.CTCLoss
     nn.CrossEntropyLoss = _adapt_extra(CrossEntropyLoss, ctx.registry)
@@ -2222,6 +2314,14 @@ def _install_functional(ctx):
         F.leaky_relu_ = _leaky_relu_
     if not hasattr(F, "elu_"):
         F.elu_ = _elu_
+    from . import activation
+    F.relu6 = activation.relu6
+    F.elu = activation.elu
+    F.leaky_relu = activation.leaky_relu
+    F.silu = activation.silu
+    F.mish = activation.mish
+    F.hardsigmoid = activation.hardsigmoid
+    F.hardswish = activation.hardswish
     F.rrelu = _rrelu
     F.normalize = _normalize
     F.bilinear = _bilinear
@@ -2256,15 +2356,11 @@ def _install_functional(ctx):
     if not hasattr(F, "channel_shuffle"):
         from .extra_api import _channel_shuffle_fn
         F.channel_shuffle = _channel_shuffle_fn
-    if not hasattr(F, "alpha_dropout"):
-        from .extra_api import _alpha_dropout_fn
-        F.alpha_dropout = _alpha_dropout_fn
-    if not hasattr(F, "dropout1d"):
-        from .extra_api import _dropout1d_fn
-        F.dropout1d = _dropout1d_fn
-    if not hasattr(F, "dropout3d"):
-        from .extra_api import _dropout3d_fn
-        F.dropout3d = _dropout3d_fn
+    from .extra_api import _alpha_dropout_fn, _dropout1d_fn, _dropout2d_fn, _dropout3d_fn
+    F.alpha_dropout = _alpha_dropout_fn
+    F.dropout1d = _dropout1d_fn
+    F.dropout2d = _dropout2d_fn
+    F.dropout3d = _dropout3d_fn
     if not hasattr(F, "pdist"):
         F.pdist = _pdist
     for _conv_name in ("conv1d", "conv2d", "conv3d"):

@@ -9,6 +9,16 @@ from jittor._runtime.dispatch import register_kernel, select_kernel
 from jittor._runtime.backend_libraries import get_library, get_library_ops
 
 
+class _CudnnEvalBoundary(jt.Function):
+    """Reject traversal into recurrence while allowing gradients at its outputs."""
+
+    def execute(self, value):
+        return value
+
+    def grad(self, grad_output):
+        raise RuntimeError("cudnn RNN backward can only be called in training mode")
+
+
 class RNNBase(jt.Module):
     def __init__(self, mode: str, input_size: int, hidden_size: int,
             num_layers: int = 1, bias: bool = True, batch_first: bool = False,
@@ -247,6 +257,19 @@ class RNNBase(jt.Module):
             prev_bs = bs
         return jt.concat(out_pieces, dim=0), cur_h
 
+    def _guard_cuda_eval_outputs(self, output, hidden):
+        # Packed sequences and projections use the cell loop even on cuDNN
+        # systems. Keep the same backward contract as the fused CUDA path.
+        if (self.is_training() or jt.flags.no_grad or not str(output.device).startswith("cuda")
+                or get_library("cudnn") is None):
+            return output, hidden
+
+        def guard(value):
+            return _CudnnEvalBoundary.apply(value) if value.requires_grad else value
+
+        states = tuple(map(guard, hidden)) if isinstance(hidden, tuple) else guard(hidden)
+        return guard(output), states
+
     def _execute_packed(self, packed, hx=None):
         from jittor._core.var import device_scope_like
 
@@ -337,6 +360,7 @@ class RNNBase(jt.Module):
         # autograd node so its hooks only see gradients from output consumers.
         if gather_last and layer_data.requires_grad:
             layer_data = layer_data.view(*layer_data.shape)
+        layer_data, hidden_n = self._guard_cuda_eval_outputs(layer_data, hidden_n)
         packed_out = type(packed)(
             layer_data,
             packed.batch_sizes,
@@ -433,6 +457,8 @@ class RNNBase(jt.Module):
                     hidden_n = tuple(h.squeeze(1) for h in hidden_n)
                 else:
                     hidden_n = hidden_n.squeeze(1)
+            if self.proj_size:
+                output, hidden_n = self._guard_cuda_eval_outputs(output, hidden_n)
             return output, hidden_n
 
 

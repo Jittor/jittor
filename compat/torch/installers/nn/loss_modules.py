@@ -1,23 +1,29 @@
 """Stable loss and pixel-rearrangement layer implementations."""
 import jittor as jt
 from jittor import Module
+from jittor.nn.functional.loss import _legacy_reduction
 from ...context import get_install_context
 
 
 class _FunctionalLoss(Module):
-    defaults = ()
-    argument_order = ()
-
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *, reduction="mean", size_average=None, reduce=None, **options):
         super().__init__()
-        self._kw = dict(self.defaults)
-        self._kw.update(kwargs)
-        for name, value in zip(self.argument_order, args):
-            self._kw[name] = value
+        self.reduction = _legacy_reduction(reduction, size_average, reduce)
+        self._option_names = tuple(options)
+        for key, value in options.items():
+            setattr(self, key, value)
 
     def execute(self, *inputs):
         functions = get_install_context(jt).state["nn_functional_native"]["loss_functions"]
-        return functions[self.functional_name](*inputs, **self._kw)
+        options = {key: getattr(self, key) for key in self._option_names}
+        return functions[self.functional_name](*inputs, reduction=self.reduction, **options)
+
+
+class BCEWithLogitsLoss(jt.nn.BCEWithLogitsLoss):
+    def __init__(self, weight=None, size_average=None, reduce=None,
+                 reduction="mean", pos_weight=None):
+        super().__init__(weight=weight, pos_weight=pos_weight, size_average=size_average,
+                         reduce=reduce, reduction=reduction)
 
 
 class CrossEntropyLoss(Module):
@@ -57,20 +63,23 @@ class CTCLoss(Module):
 
 class HuberLoss(_FunctionalLoss):
     functional_name = "huber_loss"
-    defaults = (("reduction", "mean"), ("delta", 1.0))
-    argument_order = ("reduction", "delta")
+
+    def __init__(self, reduction="mean", delta=1.0):
+        super().__init__(reduction=reduction, delta=delta)
 
 
 class SmoothL1Loss(_FunctionalLoss):
     functional_name = "smooth_l1_loss"
-    defaults = (("reduction", "mean"),)
-    argument_order = ("reduction",)
+
+    def __init__(self, size_average=None, reduce=None, reduction="mean", beta=1.0):
+        super().__init__(size_average=size_average, reduce=reduce, reduction=reduction, beta=beta)
 
 
 class MarginRankingLoss(_FunctionalLoss):
     functional_name = "margin_ranking_loss"
-    defaults = (("margin", 0.0), ("reduction", "mean"))
-    argument_order = ("margin", "reduction")
+
+    def __init__(self, margin=0.0, size_average=None, reduce=None, reduction="mean"):
+        super().__init__(margin=margin, size_average=size_average, reduce=reduce, reduction=reduction)
 
 
 class CosineEmbeddingLoss(MarginRankingLoss):
@@ -79,27 +88,33 @@ class CosineEmbeddingLoss(MarginRankingLoss):
 
 class GaussianNLLLoss(_FunctionalLoss):
     functional_name = "gaussian_nll_loss"
-    defaults = (("full", False), ("eps", 1e-6), ("reduction", "mean"))
-    argument_order = ("full", "eps", "reduction")
+
+    def __init__(self, *, full=False, eps=1e-6, reduction="mean"):
+        super().__init__(full=full, eps=eps, reduction=reduction)
 
 
-class NLLLoss(_FunctionalLoss):
+class NLLLoss(Module):
     functional_name = "nll_loss"
-    defaults = (("reduction", "mean"),)
-    argument_order = ("weight", "size_average", "ignore_index", "reduce", "reduction")
+
+    def __init__(self, weight=None, size_average=None, ignore_index=-100, reduce=None, reduction="mean"):
+        super().__init__()
+        self.register_buffer("weight", weight)
+        self.ignore_index = ignore_index
+        self.reduction = _legacy_reduction(reduction, size_average, reduce)
+
+    def execute(self, input, target):
+        functional = get_install_context(jt).target_namespace.nn.functional
+        return functional.nll_loss(input, target, weight=self.weight,
+                                   ignore_index=self.ignore_index, reduction=self.reduction)
 
 
 class PoissonNLLLoss(_FunctionalLoss):
     functional_name = "poisson_nll_loss"
-    defaults = (
-        ("log_input", True),
-        ("full", False),
-        ("size_average", None),
-        ("eps", 1e-8),
-        ("reduce", None),
-        ("reduction", "mean"),
-    )
-    argument_order = ("log_input", "full", "size_average", "eps", "reduce", "reduction")
+
+    def __init__(self, log_input=True, full=False, size_average=None,
+                 eps=1e-8, reduce=None, reduction="mean"):
+        super().__init__(log_input=log_input, full=full, eps=eps,
+                         size_average=size_average, reduce=reduce, reduction=reduction)
 
 
 class PixelShuffle(Module):

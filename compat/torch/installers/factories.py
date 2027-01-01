@@ -386,6 +386,8 @@ def _invoke_factory(name, args, kwargs, *, context=None, full_dtype=None):
                 output._jittor_torch_ext_mutable = True
                 return output
     requested = kwargs.get("device")
+    if requested is None and isinstance(out_arg, jt.Var) and kwargs.get("generator") is not None:
+        requested = out_arg.device
     # ``torch.arange(tensor_bound)`` inherits the bound tensor's device when no
     # explicit device is supplied. This matters for CUDA scalar bounds used by
     # multimodal position-grid construction. Keep the general factory default
@@ -1516,7 +1518,9 @@ def _write_factory_out(name, out, result, requires_grad):
     # Native full(out=...) writes before rejecting integral gradients.
     if requires_grad:
         _validate_size_grad(out)
-    out.requires_grad_(requires_grad)
+    # A no-grad write resets a leaf's flag, but keeps a non-leaf's history.
+    if out.is_leaf:
+        out.requires_grad_(requires_grad)
     return out
 
 
@@ -2484,11 +2488,17 @@ def _native_generator(generator):
 
 def _draw_from_generator(name, generator, args, kwargs):
     """Adapt signatures to existing native samplers, retaining their PRNG owner."""
+    out = kwargs.get("out")
+    if out is not None:
+        namespace = get_install_context(jt).target_namespace
+        _validate_factory_out(namespace, name, out, kwargs.get("dtype"), kwargs.get("device"))
+        # The generator overload resizes the destination even at equal shape.
+        # A trainable destination is invalid even when grad recording is off.
+        if name in ("rand", "randn") and out.requires_grad:
+            raise RuntimeError("cannot resize variables that require grad")
     native = _native_generator(generator)
     if native is None:
         return None
-    if kwargs.get("out") is not None:
-        raise NotImplementedError("explicit-generator factories do not support out yet")
     src = None
     values_args = ()
     if name.endswith("_like"):
@@ -2524,7 +2534,7 @@ def _draw_from_generator(name, generator, args, kwargs):
             shape = _shape_tuple(kwargs.get("size"))
     if shape is None:
         raise TypeError("%s requires a valid size for an explicit generator" % name)
-    dtype = kwargs.get("dtype")
+    dtype = out.dtype if out is not None else kwargs.get("dtype")
     if dtype is not None:
         cast_to = _dtype_to_str(dtype)
     elif src is not None:
@@ -2573,6 +2583,8 @@ def _draw_from_generator(name, generator, args, kwargs):
         t = jt.bernoulli(src, generator=native)
     else:
         raise NotImplementedError("%s does not support an explicit native generator" % name)
+    if out is not None:
+        return _write_factory_out(name, out, t, kwargs.get("requires_grad", False))
     if _creates_fresh_leaf(name, args, kwargs):
         t = t.detach()
     t._jittor_torch_ext_mutable = True
