@@ -2249,6 +2249,15 @@ def _clamp(input, min=None, max=None, min_v=None, max_v=None):
     global _CE_UNARY_METHOD, _CE_UNARY_METHOD_PROBED
     lo = min if min is not None else min_v
     hi = max if max is not None else max_v
+    from jittor._core.hooks import _backward_grad_mode
+    if (_backward_grad_mode.get() and isinstance(input, _NativeVar)
+            and (lo is not None or hi is not None)):
+        result = input
+        if lo is not None:
+            result = _owner.jt.maximum(result, lo)
+        if hi is not None:
+            result = _owner.jt.minimum(result, hi)
+        return result
     if (isinstance(input, _NativeVar)
             and (lo is not None or hi is not None)
             and (lo is None or type(lo) in (int, float))
@@ -2281,7 +2290,8 @@ def _clamp(input, min=None, max=None, min_v=None, max_v=None):
             lo = lo.cast(target_dn)
         if isinstance(hi, _NativeVar) and _jittor_dtype_name(hi.dtype) != target_dn:
             hi = hi.cast(target_dn)
-    return _native_clamp(input, lo, hi)
+    result = _native_clamp(input, lo, hi)
+    return result
 
 
 def _comparison_operand(other):

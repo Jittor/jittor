@@ -3,6 +3,7 @@
 import jittor as jt
 from jittor._core.dtypes import dtype_name
 from jittor._runtime.dispatch import backend_op, dispatch_context, try_dispatch
+from jittor._core.hooks import _backward_grad_mode
 
 _BACKEND_MAX_POOL = backend_op("max_pool")
 from jittor.backends.cuda.kernels.pooling.pool2d import pool2d_cuda_options
@@ -218,7 +219,7 @@ def _pool2d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
     if ceil_mode == False:
         h = (H+padding[0]*2-kernel_size[0])//stride[0]+1
         w = (W+padding[1]*2-kernel_size[1])//stride[1]+1
-        use_code_op = op in ['maximum', 'minimum']
+        use_code_op = op in ['maximum', 'minimum'] and not _backward_grad_mode.get()
     else:
         h = (H+padding[0]*2-kernel_size[0] + stride[0] - 1)//stride[0]+1
         w = (W+padding[1]*2-kernel_size[1] + stride[1] - 1)//stride[1]+1
@@ -229,7 +230,7 @@ def _pool2d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
             h -= 1
         if (w - 1) * stride[1] >= W + padding[1]:
             w -= 1
-        use_code_op = op in ['maximum', 'minimum']
+        use_code_op = op in ['maximum', 'minimum'] and not _backward_grad_mode.get()
 
     if return_indices and dtype_name(x.dtype) in ("float16", "bfloat16") and dispatch_context(x).backend == "cpu":
         result = _pool2d(x.float32(), ceil_mode=ceil_mode, count_include_pad=count_include_pad,
@@ -245,6 +246,7 @@ def _pool2d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
     backend_max_tried = False
     if (
         not may_be_nhwc
+        and not _backward_grad_mode.get()
         and op == "maximum"
         and _state.pool_use_code_op
         and h > 0 and w > 0
@@ -369,6 +371,7 @@ def _pool2d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
             return_dtypes = x.dtype
         out = jt.code(return_shapes, return_dtypes, [x],
             **pool2d_cuda_options(forward_body, backward_body),
+            data={"higher_order_zero": 1},
             cpu_header='',
             cpu_src=f'''
                     using namespace std;

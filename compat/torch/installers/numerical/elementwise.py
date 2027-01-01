@@ -308,7 +308,9 @@ def lerp(input, end, weight):
     return end - (end - input) * (1.0 - weight)
 
 
-def softmax(input, dim=None, dtype=None, **kwargs):
+_MISSING_DIM = object()
+
+def softmax(input, dim=_MISSING_DIM, dtype=None, **kwargs):
     """Compute softmax values through Jittor's native nn owner.
 
     ``dtype=`` casts the input before the op, as Torch's does. It used to be
@@ -316,6 +318,10 @@ def softmax(input, dim=None, dtype=None, **kwargs):
     it, so ``torch.softmax(logits, -1, dtype=torch.float32)`` -- vLLM's sampler
     written in functional form -- silently computed in the input's narrow dtype.
     """
+    if dim is _MISSING_DIM:
+        raise TypeError("softmax() received an invalid combination of arguments - dim is required")
+    if dim is None:
+        raise RuntimeError("Please look up dimensions by name, got: name = None.")
     from . import (
         _dtype_to_str,
         jt,
@@ -325,12 +331,16 @@ def softmax(input, dim=None, dtype=None, **kwargs):
     return jt.nn.softmax(input, dim=dim)
 
 
-def log_softmax(input, dim=None, dtype=None, **kwargs):
+def log_softmax(input, dim=_MISSING_DIM, dtype=None, **kwargs):
     """Compute log-softmax values through Jittor's native nn owner.
 
     ``dtype=`` casts the input before the op; see ``softmax`` for why the
     functional spelling used to drop it.
     """
+    if dim is _MISSING_DIM:
+        raise TypeError("log_softmax() received an invalid combination of arguments - dim is required")
+    if dim is None:
+        raise RuntimeError("Please look up dimensions by name, got: name = None.")
     from . import (
         _dtype_to_str,
         jt,

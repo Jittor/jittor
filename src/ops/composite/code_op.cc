@@ -34,6 +34,9 @@ bool state_capture_active();
 
 static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
 static auto make_contiguous = op_constructor<VarPtr, Var*>("contiguous");
+static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
+static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
+static auto make_number = op_constructor<VarPtr, float, Var*>("number");
 
 JT_DEFINE_NODE_POOL(CodeOp)
 
@@ -479,6 +482,17 @@ static bool lookup_or_build_grad_tokens(
 
 VarPtr CodeOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     const DataMap& d = effective_data();
+    if (d.count(code_backward_key) && d.count("higher_order_zero")) {
+        // The generated backward is zero with respect to the original input,
+        // but linear in its incoming dout. Preserve auxiliary dout edges for
+        // mixed derivatives through trainable upstream multipliers.
+        auto it_dout = d.find("code_backward_dout_index");
+        const int dout_index = it_dout == d.end() ? -1 : int(it_dout->second);
+        if (v_index == dout_index && dout->shape == v->shape) return dout;
+        if (v_index != 0) return make_number(0, v).ptr;
+        auto never = make_binary(v, v, ns_less);
+        return make_ternary(never.ptr, v, make_number(0, v).ptr);
+    }
     reject_second_derivative(d);
     int out_index = -1;
     for (int i = 0; i < (int)_outputs.size(); ++i) {
@@ -522,6 +536,7 @@ VarPtr CodeOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     } else {
         gradient_data = d;
         gradient_data[code_backward_key] = 1;
+        gradient_data["code_backward_dout_index"] = double(_inputs.size());
     }
     CodeScalars grad_scalars = scalar_args;
     std::shared_ptr<CodeEntrySlot> slot;

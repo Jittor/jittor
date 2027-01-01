@@ -18,6 +18,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.var import device_scope_like
 from jittor.misc import _pair, _triple
 from jittor._runtime.dispatch import backend_op, try_dispatch
+from jittor._core.hooks import _backward_grad_mode
 from .._layout import channels_last_source, channels_last_view, records_no_grad
 
 _BACKEND_AVG_POOL = backend_op("avg_pool")
@@ -138,7 +139,7 @@ def _avg_pool_nd(x, rank, kernel_size, stride, padding, ceil_mode,
                 "{}: output size is non-positive ({}): input {} is too small for "
                 "kernel {}, stride {}, padding {}.".format(
                     api, (o0, o1), tuple(x_shape), kernel, strides, pads))
-        if div_override is None:
+        if div_override is None and not _backward_grad_mode.get():
             res = _BACKEND_AVG_POOL(x, kernel, strides, pads, (o0, o1), bool(count_include_pad), 0)
             if res is not None:
                 return res
@@ -177,7 +178,7 @@ def _avg_pool_nd(x, rank, kernel_size, stride, padding, ceil_mode,
                 "{}: output size is non-positive ({}): input {} is too small for "
                 "kernel {}, stride {}, padding {}.".format(
                     api, (o0, o1, o2), tuple(x_shape), kernel, strides, pads))
-        if div_override is None:
+        if div_override is None and not _backward_grad_mode.get():
             res = _BACKEND_AVG_POOL(x, kernel, strides, pads, (o0, o1, o2), bool(count_include_pad), 1)
             if res is not None:
                 return res
@@ -261,6 +262,9 @@ def _adaptive_axis(size, output_size):
     return start, end, max_window
 
 
+from .higher_order import seed_requires_grad
+
+
 def adaptive_avg_pool2d(input, output_size):
     """Apply two-dimensional adaptive average pooling with overlapping bins."""
     in_ndim = input.ndim
@@ -322,18 +326,28 @@ def adaptive_avg_pool2d(input, output_size):
             not input._storage_is_contiguous() or channels == 1 or (height == 1 and width == 1)
     ) and records_no_grad(input):
         source = channels_last_source(input)
-        if source is not None:
+        if source is not None and not _backward_grad_mode.get():
             res = _BACKEND_AVG_POOL(source, (), (), (), output_size, True, 3)
             if res is not None:
                 return channels_last_view(res).stop_grad()
-    res = _BACKEND_AVG_POOL(input, (), (), (), output_size, True, 2)
+    res = None if _backward_grad_mode.get() else _BACKEND_AVG_POOL(input, (), (), (), output_size, True, 2)
     if res is not None:
         return res
-    dispatched = try_dispatch("nn.adaptive_avg_pool2d", input, output_size)
+    dispatched = (None if _backward_grad_mode.get()
+                 else try_dispatch("nn.adaptive_avg_pool2d", input, output_size))
     if dispatched is not None:
         return dispatched
     if out_height == 1 and out_width == 1:
-        return jt.mean(input, [2, 3], keepdims=True)
+        class _AdaptiveMean(jt.Function):
+            def execute(self, x):
+                self._shape = tuple(x.shape)
+                return jt.mean(x, [2, 3], keepdims=True)
+            def grad(self, g):
+                result = g.broadcast(self._shape)
+                if not seed_requires_grad(g):
+                    return result.detach().stop_grad()
+                return result
+        return _AdaptiveMean.apply(input)
 
     with device_scope_like(input, prefer_reference=True):
         start_height, end_height, max_height = _adaptive_axis(height, out_height)

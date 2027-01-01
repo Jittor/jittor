@@ -45,6 +45,8 @@ from ..diagnostics import EXPECTED, swallowed
 @contextlib.contextmanager
 def _create_graph_scope(create_graph, hook_runner=None, *, unrestricted=False):
     token = _backward_create_graph.set(bool(create_graph))
+    native_setter = getattr(getattr(jt, "core", None), "_set_current_grad_create_graph", None)
+    native_previous = native_setter(bool(create_graph)) if native_setter is not None else None
     hook_token = _tensor_hook_runner.set(hook_runner)
     backward_token = _unrestricted_backward.set(unrestricted)
     try:
@@ -52,6 +54,8 @@ def _create_graph_scope(create_graph, hook_runner=None, *, unrestricted=False):
     finally:
         _unrestricted_backward.reset(backward_token)
         _tensor_hook_runner.reset(hook_token)
+        if native_setter is not None:
+            native_setter(bool(native_previous))
         _backward_create_graph.reset(token)
 
 

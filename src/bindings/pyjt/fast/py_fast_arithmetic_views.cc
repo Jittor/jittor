@@ -5164,6 +5164,12 @@ PyObject* fast_clamp_call(PyObject* state, PyObject* const* args, Py_ssize_t n, 
                 bool is_fl = is_floating(dt);
                 bool is_si = dt == ns_int8 || dt == ns_int16 || dt == ns_int32 || dt == ns_int64;
                 if ((is_fl || is_si) && scalar_bound_ok(min_v, is_fl) && scalar_bound_ok(max_v, is_fl)) {
+                    // Keep the Torch compatibility wrapper in the loop for
+                    // trainable inputs. It records the piecewise-constant
+                    // first-gradient contract before native autograd runs.
+                    // The wrapper still selects the CUDA eager/fast kernel.
+                    if (GET_RAW_PTR(VarHolder, x_obj)->get_requires_grad())
+                        return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
                     GraphEntryScope entry{true};
                     PyObject* res = fast_clamp(x_obj, min_v, max_v);
                     if (!res) return nullptr;

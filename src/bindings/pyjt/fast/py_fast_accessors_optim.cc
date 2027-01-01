@@ -699,11 +699,8 @@ PyObject* grad_optional_prepare(VarHolder* loss,
     // Use the same differentiation and alias observation as grad_optional,
     // including any live pre-mutation leaf aliases from no_grad metadata views.
     const int64 before_backward = total_node.load(std::memory_order_relaxed);
-    auto grads = [&] {
-        GradPreparationScope scope(loss, create_graph);
-        return grad_with_prior_leaves(
-            loss, targets, retain_graph, false, hook_results && PyDict_Check(hook_results));
-    }();
+    auto grads = grad_with_prior_leaves(
+        loss, targets, retain_graph, false, hook_results && PyDict_Check(hook_results));
     vector<Var*> inputs;
     inputs.reserve(targets.size());
     for (auto* target : targets) inputs.push_back(target->var);
@@ -3372,6 +3369,12 @@ static PyObject* new_grad_ctx(PyTypeObject* type, PyObject* args, PyObject* kwar
 
 bool torch_grad_enabled() {
     return is_inference_mode_enabled() ? inference_grad_enabled : !runtime_flag_no_grad();
+}
+
+bool set_current_grad_create_graph(bool enabled) {
+    const bool previous = current_grad_create_graph();
+    set_grad_create_graph(enabled);
+    return previous;
 }
 
 void set_inference_grad_enabled(bool enabled) {

@@ -6,11 +6,38 @@
 // ***************************************************************
 #include "core/var.h"
 #include "ops/ternary_op.h"
+#include "ops/unary_op.h"
 #include "ops/broadcast_to_op.h"
 #include "ops/layout_propagation.h"
 #include "ops/op_register.h"
 
 namespace jittor {
+
+bool current_grad_create_graph();
+Op* backward_grad_fn(Var*);
+static inline bool direct_backward_leaf(Var* v) {
+    return !backward_grad_fn(v)
+        && !(v->flag(VarFlags::_had_backward_producer) && !v->is_stop_grad()
+             && !v->flag(VarFlags::_requires_grad_disabled));
+}
+static inline bool grad_seed_requires_grad(Var* v) {
+    if (!v || v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled)) return false;
+    if (v->autograd_alias && v->autograd_alias->requires_grad()) return true;
+    if (!v->input() && !v->flag(VarFlags::_explicit_requires_grad)) return false;
+    if (!v->input()) return false;
+    for (auto& edge : v->input()->_inputs) {
+        if (edge.reverse().index >= 0 && grad_seed_requires_grad(edge.node->var())) return true;
+    }
+    return false;
+}
+static inline bool nondiff_leaf_branch(Var* v) {
+    if (direct_backward_leaf(v)) return true;
+    if (v->input() && v->input()->is_op(op_ids::unary())) {
+        auto* op = static_cast<UnaryOp*>(v->input());
+        return op->ns == ns_negative && direct_backward_leaf(op->x);
+    }
+    return false;
+}
 
 // Kernel template: ternary_op.jit.cc
 static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
@@ -115,10 +142,12 @@ VarPtr TernaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     if (grad->dtype() != v->dtype())
         grad = make_unary(grad, v->dtype());
     auto zeros = make_number(0, v);
-    if (v_index==1)
-        return make_ternary(cond, grad, zeros);
-    else
-        return make_ternary(cond, zeros, grad);
+    VarPtr result = v_index==1
+        ? make_ternary(cond, grad, zeros)
+        : make_ternary(cond, zeros, grad);
+    if (current_grad_create_graph() && !grad_seed_requires_grad(dout))
+        result->set_stop_grad();
+    return result;
 }
 
 void TernaryOp::infer_shape() {

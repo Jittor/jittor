@@ -12,6 +12,8 @@
 
 namespace jittor {
 
+bool current_grad_create_graph();
+
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 static inline int fast_mp_dtype_id(NanoString dt) {
@@ -128,7 +130,14 @@ VarPtr FastMaxPoolOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
         df_h = make_unary(dout, x->dtype());
         df = df_h.ptr;
     }
-    return make_bwd(df, idxs, x->shape);
+    VarPtr result = make_bwd(df, idxs, x->shape);
+    if (current_grad_create_graph()) {
+        auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
+        auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
+        auto never = make_binary(x, x, ns_less);
+        result = make_ternary(never.ptr, x, result.ptr);
+    }
+    return result;
 }
 
 } // namespace jittor

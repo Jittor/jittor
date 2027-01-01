@@ -17,6 +17,18 @@ JT_DEFINE_NODE_POOL(FastUnaryExtOp)
 
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 
+bool current_grad_create_graph();
+static inline bool grad_seed_requires_grad(Var* v) {
+    if (!v || v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled)) return false;
+    if (!v->input() && !v->flag(VarFlags::_explicit_requires_grad)) return false;
+    if (v->autograd_alias && v->autograd_alias->requires_grad()) return true;
+    if (!v->input()) return false;
+    for (auto& edge : v->input()->_inputs) {
+        if (edge.reverse().index >= 0 && grad_seed_requires_grad(edge.node->var())) return true;
+    }
+    return false;
+}
+
 // Bit 2 of flags_arg (bits 0..1 are Clamp has_min/has_max) opts into
 // PyTorch's in-place output-based backward (`is_result=true`) for
 // LeakyRelu / Elu / Celu / Selu. Out-of-place callers pass 0 so grad()
@@ -250,6 +262,14 @@ VarPtr FastUnaryExtOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
                 VarPtr in_hi = make_binary(xf, num(p1).ptr, ns_less_equal);
                 cur = make_ternary(in_hi.ptr, cur.ptr, z.ptr);
             }
+            // A first-order seed that does not require grad must keep the
+            // piecewise-constant clamp VJP non-differentiable even when the
+            // forward used the CUDA fast-unary path. The ordinary maximum /
+            // minimum path gets this from BinaryOp::grad. FastUnaryExtOp
+            // builds the equivalent ternaries here, so apply the same
+            // contract at this dispatch boundary.
+            if (current_grad_create_graph() && !grad_seed_requires_grad(dout))
+                cur->set_stop_grad();
             return finish(cur);
         }
         case FastUnaryOp::Hardswish: {

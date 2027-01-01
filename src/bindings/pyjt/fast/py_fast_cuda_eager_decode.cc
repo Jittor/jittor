@@ -7773,19 +7773,14 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                     int64 dim = -1;
                     bool dim_ok = false;
                     if (dt_ok) {
-                        if (!dim_obj) {
-                            if (Kind == FOP_SOFTMAX) {
-                                dim = nd - 1;
-                                dim_ok = (nd > 0);
-                            } else {
-                                dim = (nd == 0 || nd == 1 || nd == 3) ? 0 : 1;
-                                dim_ok = (nd > 0);
-                            }
-                        } else if (dim_obj == Py_None) {
-                            if (Kind == FOP_LOG_SOFTMAX) {
-                                dim = (nd == 0 || nd == 1 || nd == 3) ? 0 : 1;
-                                dim_ok = (nd > 0);
-                            }
+                        // Omitted/None dimensions belong to the Python
+                        // compatibility wrapper. It emits Torch's legacy
+                        // rank-based dimension and deprecation warning.
+                        // Letting this fast dispatcher choose a dimension
+                        // would bypass that contract, especially for CUDA
+                        // softmax where the old path defaulted to -1.
+                        if (!dim_obj || dim_obj == Py_None) {
+                            dim_ok = false;
                         } else if (exact_int_arg(dim_obj, dim)) {
                             if (dim < 0) dim += nd;
                             dim_ok = (nd > 0 && dim >= 0 && dim < nd);
