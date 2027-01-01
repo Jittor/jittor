@@ -175,7 +175,7 @@ def chunk(x, chunks, dim=0):
             res[1]._saved_storage_version(),
             dim,
         )
-    return res
+    return tuple(res)
 
 
 def expand(x, *shape):

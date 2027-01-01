@@ -525,6 +525,17 @@ def binary_cross_entropy(input, target, weight=None, size_average=None, reduce=N
     """Binary cross entropy for probabilities in ``[0, 1]``."""
     reduction = _legacy_reduction(reduction, size_average, reduce)
     _check_reduction(reduction)
+    if _jittor_dtype_name(input.dtype) not in ("float16", "bfloat16", "float32", "float64"):
+        raise RuntimeError("binary_cross_entropy only supports floating point input")
+    if _jittor_dtype_name(target.dtype) != _jittor_dtype_name(input.dtype):
+        raise RuntimeError("Found dtype %s but expected %s" % (_jittor_dtype_name(target.dtype).title(), _jittor_dtype_name(input.dtype).title()))
+    # PyTorch 2.11 CUDA uses a device-side assert for BCE range violations,
+    # so retain the eager host check only on CPU.
+    if getattr(input, "is_cuda", False) is False:
+        if bool((input < 0).any()) or bool((input > 1).any()):
+            raise RuntimeError("all elements of input should be between 0 and 1")
+        if bool((target < 0).any()) or bool((target > 1).any()):
+            raise RuntimeError("all elements of target should be between 0 and 1")
     if weight is None:
         res = _try_backend_loss(input, target, 2, 1.0, _RED_MODE[reduction])
         if res is not None:
@@ -614,6 +625,9 @@ def cosine_embedding_loss(input1, input2, target, margin=0.0,
 
 
 def gaussian_nll_loss(input, target, var, full=False, eps=1e-6, reduction="mean"):
+    # PyTorch 2.11 raises ValueError synchronously for negative variance on CPU and CUDA.
+    if isinstance(var, jt.Var) and bool((var < 0).any()):
+        raise ValueError("var has negative entry/entries")
     if isinstance(var, jt.Var) and var.shape != input.shape:
         if tuple(var.shape) == tuple(input.shape[:-1]):
             var = var.unsqueeze(-1)
@@ -632,6 +646,8 @@ def gaussian_nll_loss(input, target, var, full=False, eps=1e-6, reduction="mean"
 
 def nll_loss(output,target,weight=None,ignore_index=-100,reduction='mean'):
     _check_reduction(reduction)
+    if _jittor_dtype_name(target.dtype) not in ("int64",):
+        raise RuntimeError("expected scalar type Long but found %s" % _jittor_dtype_name(target.dtype).title())
     if output.ndim >= 3:
         expected_target = (int(output.shape[0]),) + tuple(int(s) for s in output.shape[2:])
         if tuple(int(s) for s in target.shape) != expected_target:

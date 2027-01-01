@@ -1,5 +1,4 @@
 """Explicit native mathematical delegates for the independent Torch frontend.
-
 Each exported operation is a stable module object. Its implementation remains
 the native backend's function, executed under the frontend's result-type and
 autograd policy. Native-only utilities are not exposed through missing reads.
@@ -13,13 +12,11 @@ from . import frontend as _frontend
 from .fidelity import Fidelity, register_fidelity
 from ..diagnostics import swallowed
 from .amp import _preserve_autocast_arithmetic, _cuda_autocast_fp32_input
-
 _JITTOR_MOD: Any = None
 _GATHER_FRONTEND = tensor_frontend
 _GATHER_PLACEMENT = _frontend._placement_request
 _GATHER_DEFAULT_DEVICE = _frontend.default_device
 _GATHER_DEVICE_CONTEXT = None
-
 from .installers.op_contracts import (
     _validate_native_contract, _cast_bmm_integer_result,
     _normalize_sigmoid_kwargs,
@@ -265,6 +262,9 @@ class NativeOperation:
                 if handled:
                     return res
         implementation = state["native_torch_operations"][self._operation_key]
+        if self._operation_key == "chunk":
+            result = implementation(*args, **kwargs) if kwargs else implementation(*args)
+            return tuple(result)
         if self._fast_op_kind in (13, 14) and not getattr(self, "_fast_fft_bound", False):
             from .installers.numerical.signal import _bind_fast_fft_call
             _bind_fast_fft_call(self, jittor_mod, tensor_type, context, state, implementation)

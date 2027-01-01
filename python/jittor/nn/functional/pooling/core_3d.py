@@ -1,6 +1,7 @@
 """Stateless core 3d pooling implementation."""
 
 import jittor as jt
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._runtime.dispatch import backend_op
 
 _BACKEND_MAX_POOL = backend_op("max_pool")
@@ -91,6 +92,12 @@ def _pool3d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
             f"max_pool3d: output size is non-positive ({(d, h, w)}): input {tuple(x.shape)} "
             f"is too small for kernel {kernel_size}, stride {stride}, padding {padding}."
         )
+    if return_indices and _jittor_dtype_name(x.dtype) in ("float16", "bfloat16") and getattr(x, "is_cuda", False) is False:
+        result = _pool3d(x.float32(), ceil_mode=ceil_mode, count_include_pad=count_include_pad,
+                         kernel_size=kernel_size, op=op, padding=padding,
+                         return_indices=return_indices, stride=stride)
+        values, indices = result
+        return values.cast(x.dtype), indices
     use_code_op = op in ['maximum', 'minimum']
 
     if op == "maximum" and d > 0 and h > 0 and w > 0:

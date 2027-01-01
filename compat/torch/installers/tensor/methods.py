@@ -309,7 +309,7 @@ def _install_chunk_adapter(Var, jt):
             return native(x, chunks, dim)
         parts = dispatch(x, chunks, dim)
         # The C++ function produces a tuple. Tensor.chunk historically returns a list.
-        return list(parts) if type(parts) is tuple else parts
+        return tuple(parts) if type(parts) is tuple else parts
 
     Var.chunk = chunk
 

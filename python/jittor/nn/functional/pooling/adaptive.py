@@ -36,8 +36,8 @@ def _normalize_adaptive_output_size(x, output_size, spatial_rank, api):
                 size = operator.index(size)
             except TypeError:
                 raise ValueError(f"{api} output dimensions must be positive integers") from None
-        if size <= 0:
-            raise ValueError(f"{api} output dimensions must be positive integers, got {size}")
+        if size < 0:
+            raise ValueError(f"{api} output dimensions must be non-negative integers, got {size}")
         out.append(size)
     return tuple(out)
 
@@ -77,6 +77,14 @@ def _adaptive_max_pool_nd(x, output_size, spatial_rank, return_indices, api):
     if unbatched:
         x = x.unsqueeze(0)
     out_sizes = _normalize_adaptive_output_size(x, output_size, spatial_rank, api)
+    if any(size == 0 for size in out_sizes):
+        shape = (int(x.shape[0]), int(x.shape[1])) + tuple(out_sizes)
+        empty = jt.zeros(shape, dtype=x.dtype)
+        if x.requires_grad:
+            empty = empty + x.sum() * 0
+        if return_indices:
+            return empty, jt.zeros(shape, dtype="int64")
+        return empty.squeeze(0) if unbatched else empty
     if x.shape[1] == 0:
         raise RuntimeError(f"{api}(): Expected input to have non-zero size for non-batch dimensions")
     in_sizes = tuple(int(s) for s in x.shape[2:])
@@ -192,6 +200,12 @@ def _adaptive_avg_pool3d_general(x, output_size):
     if unbatched:
         x = x.unsqueeze(0)
     od, oh, ow = _normalize_adaptive_output_size(x, output_size, 3, "adaptive_avg_pool3d")
+    if od == 0 or oh == 0 or ow == 0:
+        shape = (int(x.shape[0]), int(x.shape[1]), od, oh, ow)
+        empty = jt.zeros(shape, dtype=x.dtype)
+        if x.requires_grad:
+            empty = empty + x.sum() * 0
+        return empty.squeeze(0) if unbatched else empty
     N, C, D, H, W = x.shape
     if C == 0:
         raise RuntimeError("adaptive_avg_pool3d(): Expected input to have non-zero size for non-batch dimensions")

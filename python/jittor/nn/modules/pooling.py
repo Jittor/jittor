@@ -132,6 +132,7 @@ class MaxPool1d(Module):
             padding=self.padding,
             return_indices=self.return_indices,
             stride=self.stride,
+            dilation=self.dilation,
         )
 
 
@@ -184,15 +185,17 @@ class MaxUnpool2d(Module):
                 [   0., 14.,   0.,  16.,   0.],
                 [   0.,  0.,   0.,   0.,   0.]]]])
     '''
-    def __init__(self, kernel_size, stride=None):
+    def __init__(self, kernel_size, stride=None, padding=0):
         parameters = _max_unpool2d_parameters(kernel_size, stride)
         self.kernel_size = parameters["kernel_size"]
         self.stride = parameters["stride"]
+        self.padding = (padding, padding) if isinstance(padding, int) else tuple(padding)
 
     def execute(self, x, id, output_size=None):
         return _max_unpool2d(x, id, output_size,
             kernel_size=self.kernel_size,
             stride=self.stride,
+            padding=self.padding,
         )
 
 
@@ -201,15 +204,17 @@ class MaxUnpool3d(Module):
     It takes the output index of MaxPool3d as input.
     The element will be zero if it is not the max pooled value.
     '''
-    def __init__(self, kernel_size, stride=None):
+    def __init__(self, kernel_size, stride=None, padding=0):
         parameters = _max_unpool3d_parameters(kernel_size, stride)
         self.kernel_size = parameters["kernel_size"]
         self.stride = parameters["stride"]
+        self.padding = (padding, padding, padding) if isinstance(padding, int) else tuple(padding)
 
     def execute(self, x, id, output_size=None):
         return _max_unpool3d(x, id, output_size,
             kernel_size=self.kernel_size,
             stride=self.stride,
+            padding=self.padding,
         )
 
 

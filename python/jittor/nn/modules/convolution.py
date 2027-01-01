@@ -85,44 +85,7 @@ class Conv(jt.Module):
         # device/dtype accepted for torch.nn.Conv2d compatibility.
         _check_padding_options(padding, padding_mode, _pair(stride))
         self.padding_mode = padding_mode
-        if in_channels <= 0:
-            raise ValueError(f"in_channels must be greater than zero, got {in_channels}")
-        if out_channels <= 0:
-            raise ValueError(f"out_channels must be greater than zero, got {out_channels}")
-        if groups <= 0:
-            raise ValueError(f"groups must must be greater than zero, got {groups}")
-        assert in_channels % groups == 0, 'in_channels must be divisible by groups'
-        assert out_channels % groups == 0, 'out_channels must be divisible by groups'
-        if isinstance(kernel_size, (tuple, list)):
-            for size in kernel_size:
-                if size <= 0:
-                    raise ValueError(f"kernel_size must be greater than zero, got {kernel_size}")
-        else:
-            if kernel_size <= 0:
-                raise ValueError(f"kernel_size must be greater than zero, got {kernel_size}")
-        if isinstance(stride, (tuple, list)):
-            for size in stride:
-                if size <= 0:
-                    raise ValueError(f"stride must be greater than zero, got {stride}")
-        else:
-            if stride <= 0:
-                raise ValueError(f"stride must be greater than zero, got {stride}")
-        if isinstance(padding, str):
-            pass                      # validated above
-        elif isinstance(padding, (tuple, list)):
-            for size in padding:
-                if size < 0:
-                    raise ValueError(f"padding must be nonnegative, got {padding}")
-        else:
-            if padding < 0:
-                raise ValueError(f"padding must be nonnegative, got {padding}")
-        if isinstance(dilation, (tuple, list)):
-            for size in dilation:
-                if size <= 0:
-                    raise ValueError(f"dilation must be greater than zero, got {dilation}")
-        else:
-            if dilation <= 0:
-                raise ValueError(f"dilation must be greater than zero, got {dilation}")
+        # PyTorch defers parameter validity checks until forward.
         self.in_channels = in_channels
         self.out_channels = out_channels
         # torch accepts int OR sequence (list/tuple); _pair normalizes int->2-tuple
@@ -145,13 +108,16 @@ class Conv(jt.Module):
 
     def _init_conv2d_parameters(self, bias, device, dtype):
         shape = [self.out_channels, self.in_channels // self.groups, *self.kernel_size]
-        self.weight = jt.nn.init.invariant_uniform(shape, dtype="float")
+        self.weight = jt.zeros(shape, dtype="float") if any(int(v) == 0 for v in shape) else jt.nn.init.invariant_uniform(shape, dtype="float")
         if bias:
             fan=1
             for i in self.weight.shape[1:]:
                 fan *= i
-            bound = 1 / math.sqrt(fan)
-            self.bias = jt.nn.init.uniform([self.out_channels], dtype="float", low=-bound, high=bound)
+            if fan == 0:
+                self.bias = jt.zeros([self.out_channels], dtype="float")
+            else:
+                bound = 1 / math.sqrt(fan)
+                self.bias = jt.nn.init.uniform([self.out_channels], dtype="float", low=-bound, high=bound)
         else:
             self.bias = None
 

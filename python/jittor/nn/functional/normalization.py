@@ -428,8 +428,14 @@ def batch_norm(x, running_mean, running_var, weight=1, bias=0, training=False,
     were separate transcriptions and this one never reached the fused CUDA
     kernel in training mode.
     """
+    if training and x.ndim >= 2 and int(x.numel() // x.shape[1]) <= 1:
+        raise ValueError(f"Expected more than 1 value per channel when training, got input size {tuple(x.shape)}")
     weight = 1.0 if weight is None else weight
     bias = 0.0 if bias is None else bias
+    channels = int(x.shape[1]) if x.ndim >= 2 else None
+    for name, value in (("weight", weight), ("bias", bias), ("running_mean", running_mean), ("running_var", running_var)):
+        if isinstance(value, jt.Var) and channels is not None and value.ndim == 1 and int(value.shape[0]) != channels:
+            raise RuntimeError(f"{name} should contain {channels} elements not {int(value.shape[0])}")
     if isinstance(running_mean, jt.Var):
         num_features = int(running_mean.shape[0])
     else:
@@ -479,11 +485,13 @@ def instance_norm(x,
             "the running statistics are neither updated nor used, so the buffers "
             "stay at their initial values and eval-mode normalisation silently "
             "uses per-sample statistics instead of the tracked ones")
+    if x.ndim < 3:
+        raise ValueError(f"Expected more than 1 spatial element when training, got input size {tuple(x.shape)}")
     dims = list(range(2,x.ndim))
     xhat = _ln_normalize(x, dims, eps)   # stable custom backward, see _ln_normalize
     weight = 1.0 if weight is None else weight
     bias = 0.0 if bias is None else bias
-    return _affine(xhat, weight, bias, x.shape[1], x.ndim)
+    return _restore_half_dtype(_affine(xhat, weight, bias, x.shape[1], x.ndim), x)
 
 
 def _ln_statistics(x, dims, eps):

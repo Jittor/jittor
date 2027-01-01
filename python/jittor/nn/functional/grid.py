@@ -229,6 +229,24 @@ def reflect_coordinates(x, twice_low, twice_high):
 
 
 def grid_sampler_compute_source_index(coord, size, padding_mode, align_corners):
+    # ATen treats NaN grid coordinates as the -1 normalized coordinate.  The
+    # explicit finite mapping is required before clamp/reflect because those
+    # operations otherwise propagate NaN and backend-specific integer casts of
+    # infinities can select arbitrary elements.
+    if padding_mode in ("border", "reflection"):
+        coord = jt.ternary(coord != coord, -1.0, coord)
+        # Fold infinities to the first finite point of the reflection period.
+        # This keeps the mapping bounded for every spatial size and avoids the
+        # backend-dependent integer overflow of large sentinels.
+        if padding_mode == "reflection":
+            # A whole number of reflection periods is finite and preserves the
+            # same folded boundary as the ATen CPU kernel for every size.
+            periods = float(2 * size * (1 << 24))
+            low, high = -periods, periods
+        else:
+            low, high = -1.0, 1.0
+        coord = jt.ternary(coord == float("inf"), high, coord)
+        coord = jt.ternary(coord == float("-inf"), low, coord)
     coord = jt.nn.grid_sampler_unnormalize(coord, size, align_corners)
     if padding_mode == "border":
         # clip coordinates to image borders

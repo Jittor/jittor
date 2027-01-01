@@ -499,13 +499,13 @@ def split(d, split_size, dim=0):
         sections = []
         for s in split_size:
             if isinstance(s, bool):
-                raise ValueError("split: split sizes must be non-negative integers, got {}".format(s))
+                raise RuntimeError("split: split sizes must be non-negative integers, got {}".format(s))
             try:
                 idx = _operator.index(s)
             except TypeError as exc:
-                raise ValueError("split: split sizes must be non-negative integers, got {}".format(s)) from exc
+                raise RuntimeError("split: split sizes must be non-negative integers, got {}".format(s)) from exc
             if idx < 0:
-                raise ValueError("split: split sizes must be non-negative integers, got {}".format(idx))
+                raise RuntimeError("split: split sizes must be non-negative integers, got {}".format(idx))
             sections.append(idx)
         if sum(sections) != d.shape[dim]:
             raise ValueError(

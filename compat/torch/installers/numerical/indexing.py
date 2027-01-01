@@ -246,7 +246,9 @@ def masked_select(input, mask, out=None):
 
 def split_with_sizes(input, split_sizes, dim=0):
     """Split a tensor into chunks with the requested sizes."""
-    return input.split(split_sizes, dim)
+    if any(isinstance(size, bool) or int(size) < 0 for size in split_sizes):
+        raise RuntimeError(f"split_with_sizes expects split_sizes have only non-negative entries, but got split_sizes={split_sizes}")
+    return tuple(input.split(split_sizes, dim))
 
 
 def equal(a, b):
@@ -353,7 +355,7 @@ def tensor_split(input, indices_or_sections, dim=0):
         for size in sizes:
             result.append(_slice(start, start + size))
             start += size
-        return result
+        return tuple(result)
     if not isinstance(indices_or_sections, (list, tuple)):
         raise TypeError(
             "tensor_split(): argument 'indices_or_sections' must be int, tuple of ints, or Tensor, "
@@ -374,7 +376,7 @@ def tensor_split(input, indices_or_sections, dim=0):
         result.append(_slice(previous, max(previous, clamped)))
         previous = clamped
     result.append(_slice(previous, length))
-    return result
+    return tuple(result)
 
 
 def take(input, index, *, out=None):

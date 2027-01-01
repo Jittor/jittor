@@ -250,6 +250,9 @@ _FAST_STORAGE_PERMUTE = None
 
 
 def _torch_reshape(self, *shape, **_kw):
+    flat_shape = shape[0] if len(shape) == 1 and isinstance(shape[0], (tuple, list)) else shape
+    if -1 in flat_shape and self.numel() == 0:
+        raise RuntimeError(f"cannot reshape tensor of 0 elements into shape {list(flat_shape)} because the unspecified dimension size -1 can be any value and is ambiguous")
     if not _kw:
         d = getattr(self, "__dict__", None)
         if not d or "_torch_wrapper_meta" not in d:

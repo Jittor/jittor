@@ -64,7 +64,6 @@ def _adaptive_avg_pool1d_batched(x, *, output_size):
 
 
 def _max_pool1d_parameters(kernel_size, stride=None, padding=0, dilation=1, return_indices=None, ceil_mode=False):
-    assert dilation == 1, "MaxPool1d: dilation>1 not supported"
     p_kernel_size = kernel_size
     p_stride = stride if stride else kernel_size
     p_padding = padding
@@ -76,22 +75,26 @@ def _max_pool1d_parameters(kernel_size, stride=None, padding=0, dilation=1, retu
         "padding": p_padding,
         "return_indices": p_return_indices,
         "stride": p_stride,
+        "dilation": dilation,
     }
 
 
-def _max_pool1d(x, *, ceil_mode, kernel_size, padding, return_indices, stride):
+def _max_pool1d(x, *, ceil_mode, kernel_size, padding, return_indices, stride, dilation=1):
     if x.ndim == 3:
         return _max_pool1d_batched(
             x, ceil_mode=ceil_mode, kernel_size=kernel_size,
-            padding=padding, return_indices=return_indices, stride=stride)
+            padding=padding, return_indices=return_indices, stride=stride, dilation=dilation)
     return _with_batch_dim(
         x, lambda batched: _max_pool1d_batched(
             batched, ceil_mode=ceil_mode, kernel_size=kernel_size,
-            padding=padding, return_indices=return_indices, stride=stride))
+            padding=padding, return_indices=return_indices, stride=stride, dilation=dilation))
 
 
-def _max_pool1d_batched(x, *, ceil_mode, kernel_size, padding, return_indices, stride):
+def _max_pool1d_batched(x, *, ceil_mode, kernel_size, padding, return_indices, stride, dilation=1):
     N, C, L = x.shape
+    if dilation != 1:
+        from .entrypoints import _dilated_max_pool1d
+        return _dilated_max_pool1d(x, int(kernel_size), int(stride), int(padding), int(dilation), bool(return_indices), bool(ceil_mode))
     if C == 0:
         raise RuntimeError(f"Expected non-zero channel dimension for 1D pooling, got {list(x.shape)}")
     k, s, p = int(kernel_size), int(stride), int(padding)
