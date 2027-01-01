@@ -77,7 +77,7 @@ _SAFE_NUMPY_NAMES = frozenset((
 _SAFE_GLOBALS = frozenset((
     ("collections", "OrderedDict"), ("collections", "defaultdict"),
     ("collections", "Counter"), ("collections", "deque"),
-    ("builtins", "set"), ("builtins", "frozenset"), ("builtins", "list"),
+    ("builtins", "set"), ("builtins", "list"),
     ("builtins", "dict"), ("builtins", "tuple"), ("builtins", "int"),
     ("builtins", "float"), ("builtins", "complex"), ("builtins", "bool"),
     ("builtins", "str"), ("builtins", "bytes"), ("builtins", "bytearray"),
@@ -100,6 +100,15 @@ _SAFE_GLOBALS = frozenset((
 ))
 
 
+_TORCH_DTYPE_GLOBALS = frozenset((
+    "float16", "float32", "float64", "bfloat16", "float8_e4m3fn", "float8_e5m2",
+    "complex32", "complex64", "complex128", "uint1", "uint2", "uint3", "uint4",
+    "uint5", "uint6", "uint7", "uint8", "uint16", "uint32", "uint64",
+    "int1", "int2", "int3", "int4", "int5", "int6", "int7", "int8",
+    "int16", "int32", "int64", "bool", "quint4x2", "quint2x4",
+))
+
+
 _SAFE_NUMPY_DTYPE_CLASSES = frozenset((
     "BoolDType",
     "Int8DType", "ByteDType", "UInt8DType", "UByteDType",
@@ -118,15 +127,17 @@ def _is_safe_global(module, name):
     if (module, name) in _SAFE_GLOBALS:
         return True
     if module in ("numpy", "numpy.core.multiarray", "numpy._core.multiarray",
-                  "numpy.core.numeric", "numpy._core.numeric"):
-        return name in _SAFE_NUMPY_NAMES
-    if module == "numpy.dtypes":
-        return name in _SAFE_NUMPY_DTYPE_CLASSES
+                  "numpy.core.numeric", "numpy._core.numeric", "numpy.dtypes"):
+        return False
+    if module == "torch" and name in _TORCH_DTYPE_GLOBALS:
+        return True
     return False
 
 
 def _resolve_global(module, name, weights_only):
     """Import module.name, or refuse -- never fabricate an empty class."""
+    if module == "__builtin__":
+        module = "builtins"
     registered = _registered_global(module, name) if weights_only else None
     if registered is not None:
         return registered

@@ -1444,7 +1444,7 @@ def from_file(filename, shared=False, size=0, *, dtype=None, layout=None,
         with tensor_frontend(Var, device=device if device is not None else "cpu"):
             v = from_numpy(_np.ascontiguousarray(f32)).to(dtype=target_dtype)
     else:
-        v = from_numpy(_np.asarray(arr), device="cpu")
+        v = from_numpy(_np.asarray(arr))
         if shared and _device_is_cpu(device if device is not None else "cpu"):
             object.__setattr__(v, "_torch_from_file_memmap", arr)
     return v

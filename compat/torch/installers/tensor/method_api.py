@@ -4115,9 +4115,10 @@ def _strided_index(size, stride, base):
 def _set_(self, source=None, storage_offset=0, size=None, stride=None):
     """torch.Tensor.set_ -- re-point this tensor at `source`'s storage.
 
-    `source` is a tensor or an untyped-storage carrier. jittor has no
-    user-visible byte storage, so `set_` materializes the bytes it is asked for
-    and the two tensors do not share memory. Values are exact either way.
+    `source` may be a tensor or storage. Tensor sources alias the source
+    allocation and preserve its view offset and stride. Tensor sources must
+    have the same dtype as the destination, matching PyTorch's dtype check.
+    Storage sources use byte-addressed offsets and retain the requested layout.
 
     A *storage* is byte-addressed from the allocation's origin, exactly as in
     torch: `storage_offset` and `stride` count elements of `self.dtype` and the
@@ -4133,8 +4134,10 @@ def _set_(self, source=None, storage_offset=0, size=None, stride=None):
         empty = target.empty((0,), dtype=self.dtype, device=self.device)
         self._update(empty)
         return self
+    source_tensor = isinstance(source, _NativeVar)
     if hasattr(source, "_untyped_storage") and getattr(source, "_untyped_storage", None) is not None:
         source = source._untyped_storage
+        source_tensor = False
     base = getattr(source, "_var", source)
     if not isinstance(base, _NativeVar):
         name = _argument_type_name(source)
@@ -4153,6 +4156,18 @@ def _set_(self, source=None, storage_offset=0, size=None, stride=None):
     if is_storage:
         raw_nbytes = raw_nbytes()
     nbytes = int(raw_nbytes) if raw_nbytes is not None else None
+    if source_tensor and _jittor_dtype_name(base.dtype) != _jittor_dtype_name(self.dtype):
+        names = {
+            "float32": "float", "float64": "double", "float16": "Half",
+            "int64": "long int", "int32": "int", "uint8": "unsigned char",
+            "int8": "signed char", "bool": "bool",
+        }
+        source_name = names.get(_jittor_dtype_name(base.dtype), _jittor_dtype_name(base.dtype))
+        target_name = names.get(_jittor_dtype_name(self.dtype), _jittor_dtype_name(self.dtype))
+        raise RuntimeError(
+            "Could not set tensor of type %s to a tensor of type %s"
+            % (source_name, target_name)
+        )
     if size is None:
         size = tuple(int(s) for s in base.shape)
     else:
@@ -4161,6 +4176,9 @@ def _set_(self, source=None, storage_offset=0, size=None, stride=None):
         stride = tuple(int(s) for s in base.stride())
     else:
         stride = tuple(int(s) for s in stride)
+    if source_tensor and storage_offset == 0 and size == tuple(int(s) for s in base.shape) \
+            and stride == tuple(int(s) for s in base.stride()):
+        storage_offset = int(base._storage_offset())
     whole_storage = is_storage and size == (nbytes,) and stride == (1,) \
         and not int(storage_offset)
     if whole_storage:

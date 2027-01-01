@@ -53,6 +53,11 @@ def _dtype_to_storage_type_map():
         np.uint16: 'BFloat16Storage',
         np.float32: 'FloatStorage',
         np.float64: 'DoubleStorage',
+        np.complex64: 'ComplexFloatStorage',
+        np.complex128: 'ComplexDoubleStorage',
+        np.uint8: 'ByteStorage',
+        np.uint32: 'UIntStorage',
+        np.uint64: 'ULongStorage',
         np.int64: 'LongStorage',
         np.int32: 'IntStorage',
         np.int16: 'ShortStorage',
@@ -191,7 +196,7 @@ class ArrayWrapper:
     def __str__(self):
         return self.storage.__str__()
 
-def jittor_rebuild_direct(storage, storage_offset, size, stride, requires_grad, backward_hooks):
+def jittor_rebuild_direct(storage, storage_offset, size, stride, requires_grad, backward_hooks, metadata=None):
     return ArrayWrapper(storage, stride=stride, size=size,
                         storage_offset=storage_offset)
 
@@ -209,7 +214,18 @@ def jittor_rebuild_direct_v0(storage, storage_offset, size, stride):
     return ArrayWrapper(storage, stride=stride, size=size,
                         storage_offset=storage_offset)
 
+
+class _LegacySparse:
+    def __init__(self, layout, data):
+        self.layout = layout
+        self.data = data
+
+
 class DirectUnpicklerWrapper(pickle.Unpickler):  # type: ignore[name-defined]
+    def __init__(self, *args, weights_only=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.weights_only = bool(weights_only)
+
     def find_class(self, mod_name, name):
         if mod_name.startswith("transformers"):
             return super().find_class("collections", "OrderedDict")
@@ -226,6 +242,16 @@ class DirectUnpicklerWrapper(pickle.Unpickler):  # type: ignore[name-defined]
             return jittor_rebuild_direct_v0
         elif type(name) is str and '_rebuild_parameter' in name:
             return jittor_rebuild_var_direct
+        if mod_name == "torch._utils" and name == "_rebuild_meta_tensor_no_storage":
+            def rebuild_meta(dtype, size, stride, requires_grad=False):
+                from jittor.compat.torch.serialization.torch_archive import _meta_tensor
+                return _meta_tensor(size, dtype, stride, 0, requires_grad)
+            return rebuild_meta
+        if mod_name == "torch._utils" and name in ("_rebuild_sparse_tensor", "_rebuild_sparse_compressed_tensor"):
+            return _LegacySparse
+        if self.weights_only:
+            from jittor.compat.torch.serialization.security import _resolve_global
+            return _resolve_global(mod_name, name, True)
         return super().find_class(mod_name, name)
 
 def _check_seekable(f) -> bool:
@@ -279,7 +305,8 @@ def persistent_load_direct(saved_id):
         data_type, root_key, location, size, view_metadata = data
         location = _maybe_decode_ascii(location)
         if root_key not in deserialized_objects:
-            deserialized_objects[root_key] = np.zeros(size, dtype=data_type)
+            dtype = getattr(data_type, "dtype", data_type)
+            deserialized_objects[root_key] = np.zeros(size, dtype=dtype)
         storage = deserialized_objects[root_key]
         if view_metadata is not None:
             view_key, offset, view_size = view_metadata
@@ -299,98 +326,109 @@ def clean_globals():
     prefix = ""
 
 def materialize_wrappers(result):
-    """Turn every deferred ArrayWrapper into a Var, recursing into sub-dicts.
+    """Materialize deferred legacy tensors and sparse containers recursively."""
+    from jittor.compat.torch.tensor_state import compatibility_owner
+    g = compatibility_owner(jt)
 
-    Runs after the legacy format's storage bytes have been read, which is the
-    earliest moment a tensor can be built.
-    """
-    if not isinstance(result, dict):
-        return result
-    for key, params in result.items():
-        if isinstance(params, dict): # recursive
-            result[key] = materialize_wrappers(params)
-        elif isinstance(params, ArrayWrapper): # process data
-            requires_grad = params.requires_grad
-            if params.size is None:
-                result[key] = jt.array(params.storage)
-            else:
-                # Same reconstruction as the zip path: honour offset and
-                # stride, or say why the description cannot be honoured.
-                result[key] = rebuild_strided(
-                    params.storage, params.storage_offset,
-                    params.size, params.stride)
-            if requires_grad is not None:
-                result[key].requires_grad = requires_grad
-    return result
+    def materialize(value):
+        if isinstance(value, ArrayWrapper):
+            if value.size is None:
+                return jt.array(value.storage)
+            out = rebuild_strided(value.storage, value.storage_offset,
+                                  value.size, value.stride)
+            if value.requires_grad is not None:
+                out.requires_grad = value.requires_grad
+            return out
+        if isinstance(value, _LegacySparse):
+            data = materialize(value.data)
+            layout = str(value.layout)
+            if "csr" in layout:
+                return g.sparse_csr_tensor(*data, check_invariants=False)
+            if "csc" in layout:
+                return g.sparse_csc_tensor(*data, check_invariants=False)
+            if "bsr" in layout:
+                return g.sparse_bsr_tensor(*data, check_invariants=False)
+            if "bsc" in layout:
+                return g.sparse_bsc_tensor(*data, check_invariants=False)
+            if len(data) == 4:
+                return g.sparse_coo_tensor(data[0], data[1], data[2],
+                                          is_coalesced=bool(data[3]),
+                                          check_invariants=False)
+            return g.sparse_coo_tensor(*data, check_invariants=False)
+        if isinstance(value, dict):
+            return {key: materialize(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [materialize(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(materialize(item) for item in value)
+        return value
+
+    return materialize(result)
 
 
-def load_pytorch(fn_name):
+def load_pytorch(fn_name, weights_only=False):
     import jittor as jt
     fn_name = os.fsdecode(os.fspath(fn_name))
     global contents, deserialized_objects, loaded_storages, prefix
     loaded_storages = {}
     deserialized_objects = {}
-    if not (fn_name.endswith(".pth") or fn_name.endswith(".pt") or fn_name.endswith(".bin")):
-        print("This function is designed to load pytorch pth format files.")
-        return None
-    else:
-        contents = jt.ZipFile(fn_name)
-        if contents.valid():
-            loaded_storages = {}
-            deserialized_objects = {}
-            for name in contents.list():
-                if "data.pkl" in name:
-                    prefix = name[:-8]
-                    break
-            else:
-                raise RuntimeError(f"zipfile <{fn_name}> format error, data.pkl not found")
-
-            data_file = contents.read_var(prefix+"data.pkl")
-           #import pdb; pdb.set_trace();
-           #print(data_file)
-            if _jittor_dtype_name(data_file.dtype) == "uint8":
-                data_file = data_file.numpy().tobytes()
-            else:
-                data_file = data_file.data.tobytes()
-            data_file = io.BytesIO(data_file)
-            pickle_load_args = {'encoding': 'utf-8'}
-            unpickler = UnpicklerWrapper(data_file,  **pickle_load_args)
-            unpickler.persistent_load = persistent_load
-            result = unpickler.load()
-            result = materialize_wrappers(result)
+    contents = jt.ZipFile(fn_name)
+    if contents.valid():
+        loaded_storages = {}
+        deserialized_objects = {}
+        for name in contents.list():
+            if "data.pkl" in name:
+                prefix = name[:-8]
+                break
         else:
-            deserialized_objects = {}
-            f = open(fn_name, "rb")
-            f_should_read_directly = _should_read_directly(f)
-            MAGIC_NUMBER = 0x1950a86a20f9469cfc6c
-            PROTOCOL_VERSION = 1001
-            pickle_load_args = {'encoding': 'utf-8'}
-            magic_number = pickle.load(f, **pickle_load_args)
-            if magic_number != MAGIC_NUMBER:
-                raise RuntimeError("Invalid magic number; corrupt file?")
-            protocol_version = pickle.load(f, **pickle_load_args)
-            if PROTOCOL_VERSION != protocol_version:
-                raise RuntimeError("Invalid protocal version.")
-            _sys_info = pickle.load(f, **pickle_load_args)
-            unpickler = DirectUnpicklerWrapper(f, **pickle_load_args)
-            unpickler.persistent_load = persistent_load_direct
-            result = unpickler.load()
-            offset = f.tell() if f_should_read_directly else None
-            deserialized_storage_keys = pickle.load(f, **pickle_load_args)
-            f.read(8)
-            for key in deserialized_storage_keys:
-                assert key in deserialized_objects
-                dtype = deserialized_objects[key].dtype
-                size = deserialized_objects[key].size * get_dtype_size(dtype)
-                byte_data = f.read(size)
-                deserialized_objects[key][:] = np.frombuffer(byte_data, dtype).copy()
-                f.read(8)
-                if offset is not None:
-                    offset = f.tell()
+            raise RuntimeError(f"zipfile <{fn_name}> format error, data.pkl not found")
 
-            result = materialize_wrappers(result)
-        clean_globals()
-        return result
+        data_file = contents.read_var(prefix+"data.pkl")
+       #import pdb; pdb.set_trace();
+       #print(data_file)
+        if _jittor_dtype_name(data_file.dtype) == "uint8":
+            data_file = data_file.numpy().tobytes()
+        else:
+            data_file = data_file.data.tobytes()
+        data_file = io.BytesIO(data_file)
+        pickle_load_args = {'encoding': 'utf-8'}
+        unpickler = UnpicklerWrapper(data_file,  **pickle_load_args)
+        unpickler.persistent_load = persistent_load
+        result = unpickler.load()
+        result = materialize_wrappers(result)
+    else:
+        deserialized_objects = {}
+        f = open(fn_name, "rb")
+        f_should_read_directly = _should_read_directly(f)
+        MAGIC_NUMBER = 0x1950a86a20f9469cfc6c
+        PROTOCOL_VERSION = 1001
+        pickle_load_args = {'encoding': 'utf-8'}
+        magic_number = pickle.load(f, **pickle_load_args)
+        if magic_number != MAGIC_NUMBER:
+            raise RuntimeError("Invalid magic number; corrupt file?")
+        protocol_version = pickle.load(f, **pickle_load_args)
+        if PROTOCOL_VERSION != protocol_version:
+            raise RuntimeError("Invalid protocal version.")
+        _sys_info = pickle.load(f, **pickle_load_args)
+        unpickler = DirectUnpicklerWrapper(f, weights_only=weights_only, **pickle_load_args)
+        unpickler.persistent_load = persistent_load_direct
+        result = unpickler.load()
+        offset = f.tell() if f_should_read_directly else None
+        deserialized_storage_keys = pickle.load(f, **pickle_load_args)
+        f.read(8)
+        for key in deserialized_storage_keys:
+            assert key in deserialized_objects
+            dtype = deserialized_objects[key].dtype
+            size = deserialized_objects[key].size * get_dtype_size(dtype)
+            byte_data = f.read(size)
+            deserialized_objects[key][:] = np.frombuffer(byte_data, dtype).copy()
+            f.read(8)
+            if offset is not None:
+                offset = f.tell()
+
+        result = materialize_wrappers(result)
+    clean_globals()
+    return result
 
 if __name__ == "__main__":
     result = load_pytorch("van_base.pth")
