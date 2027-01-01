@@ -242,6 +242,10 @@ def _effective_autocast_device():
     running = _running_device_type()
     if _autocast_state.enabled.get(running):
         return running
+    # Torch's dispatch keys are independent.  A CPU operation must not inherit
+    # a CUDA region merely because CUDA was enabled earlier in the process.
+    if running in ("cpu", "cuda"):
+        return None
     for base in reversed(_autocast_state.order):
         if _autocast_state.enabled.get(base):
             return base
@@ -270,7 +274,8 @@ def set_autocast_enabled_state(device_type, enabled):
 
 
 def _set_enabled(base, enabled):
-    enabled = bool(enabled)
+    if type(enabled) is not bool:
+        raise TypeError("enabled must be a bool (got %s)" % type(enabled).__name__)
     _autocast_state.enabled[base] = enabled
     order = _autocast_state.order
     if base in order:
@@ -283,6 +288,8 @@ def _set_enabled(base, enabled):
 
 def set_autocast_dtype_state(device_type, dtype):
     """Set the fast dtype for one device type (torch.set_autocast_dtype)."""
+    if isinstance(dtype, str):
+        raise TypeError("set_autocast_dtype(): argument 'dtype' must be torch.dtype, not str")
     base = _autocast_device_type(device_type)
     _set_dtype(base, dtype)
     _refresh_amp_register()
@@ -317,7 +324,9 @@ def set_autocast_cache_enabled_state(enabled):
     operator.  Turning it off is therefore exactly honoured; turning it on asks
     for an optimisation that is absent, and the numbers are the same either way.
     """
-    _autocast_state.cache_enabled = bool(enabled)
+    if type(enabled) is not bool:
+        raise TypeError("enabled must be a bool (got %s)" % type(enabled).__name__)
+    _autocast_state.cache_enabled = enabled
     return None
 
 
@@ -384,18 +393,23 @@ class autocast:
                 "User specified an unsupported autocast device_type '%s'"
                 % device_type)
         self.device = base
-        self._enabled = bool(enabled)
+        if type(enabled) is not bool:
+            raise TypeError("enabled must be a bool (got %s)" % type(enabled).__name__)
+        self._enabled = enabled
         if self._enabled and base == "cuda" and amp_definitely_not_available():
             _warnings.warn(
                 "CUDA is not available or torch_xla is imported. Disabling autocast.",
                 UserWarning, stacklevel=2,
             )
             self._enabled = False
+        self._dtype_was_string = isinstance(dtype, str)
         name = (autocast_configured_dtype(base) if dtype is None
                 else _autocast_dtype_name(dtype))
         self.fast_dtype = name
+        if cache_enabled is not None and type(cache_enabled) is not bool:
+            raise TypeError("enabled must be a bool (got %s)" % type(cache_enabled).__name__)
         self._cache_enabled = (autocast_cache_enabled() if cache_enabled is None
-                               else bool(cache_enabled))
+                               else cache_enabled)
         # A list, not a single slot: the same instance is legitimately re-entered
         # (``with scaler_ctx:`` inside a recursive module), and one slot would
         # make the inner exit restore the outer entry's state.
@@ -407,6 +421,13 @@ class autocast:
                 "accept an autocast dtype jittor cannot express and silently "
                 "keep computing in the tensors' original dtype",
                 "Use torch.float16, torch.bfloat16 or torch.float32.")
+        if self._enabled and base == "cpu" and name in ("float32", "float64"):
+            _warnings.warn(
+                "In CPU autocast, but the target dtype is not supported. "
+                "Disabling autocast.\nCPU Autocast only supports dtypes of "
+                "torch.bfloat16, torch.float16 currently.",
+                UserWarning, stacklevel=2)
+            self._enabled = False
 
     # Names the pre-2.0 context object exposed; kept so nothing that reached
     # into the instance breaks on the rename to torch's own attribute names.
@@ -426,6 +447,8 @@ class autocast:
         self._saved.append((autocast_is_enabled(self.device),
                             autocast_configured_dtype(self.device),
                             autocast_cache_enabled()))
+        if getattr(self, "_dtype_was_string", False):
+            raise TypeError("autocast(): argument 'dtype' must be torch.dtype, not str")
         _set_dtype(self.device, self.fast_dtype)
         _set_enabled(self.device, self._enabled)
         autocast_increment_nesting()
@@ -487,10 +510,12 @@ class _DeviceAutocast(autocast):
                 "`torch.amp.autocast('cuda', args...)` instead.",
                 FutureWarning, stacklevel=2,
             )
-        super().__init__(
-            self._device,
-            dtype=self._device_default_dtype if dtype is None else dtype,
-            enabled=enabled, cache_enabled=cache_enabled)
+        configured = autocast_configured_dtype(self._device) if dtype is None else dtype
+        super().__init__(self._device, dtype=None if dtype is None else configured,
+                         enabled=enabled, cache_enabled=cache_enabled)
+        if dtype is None:
+            self.fast_dtype = configured
+            self._dtype_was_string = False
 
     def _fresh(self):
         return type(self)(enabled=self._enabled, dtype=self.fast_dtype,
@@ -559,6 +584,8 @@ def custom_fwd(fwd=None, *, device_type, cast_inputs=None):
 
     @_functools.wraps(fwd)
     def decorate_fwd(*args, **kwargs):
+        if isinstance(cast_inputs, str):
+            raise TypeError("custom_fwd(): argument 'cast_inputs' must be torch.dtype, not str")
         args[0]._dtype = autocast_configured_dtype(device_type)
         if cast_inputs is None:
             args[0]._fwd_used_autocast = autocast_is_enabled(device_type)
@@ -584,9 +611,13 @@ def custom_bwd(bwd=None, *, device_type):
 
     @_functools.wraps(bwd)
     def decorate_bwd(*args, **kwargs):
-        with autocast(device_type,
-                      enabled=getattr(args[0], "_fwd_used_autocast", False),
-                      dtype=getattr(args[0], "_dtype", None)):
+        dtype = args[0]._dtype
+        if isinstance(dtype, str):
+            ctx = autocast(device_type, enabled=args[0]._fwd_used_autocast)
+            ctx.fast_dtype = dtype
+            with ctx:
+                return bwd(*args, **kwargs)
+        with autocast(device_type, enabled=args[0]._fwd_used_autocast, dtype=dtype):
             return bwd(*args, **kwargs)
 
     return decorate_bwd
@@ -599,6 +630,8 @@ def cuda_custom_fwd(fwd=None, *, cast_inputs=None):
 
 def cuda_custom_bwd(bwd=None):
     """torch.cuda.amp.custom_bwd: custom_bwd with device_type pinned to cuda."""
+    if bwd is None:
+        raise TypeError("custom_bwd() missing 1 required positional argument: 'bwd'")
     return custom_bwd(bwd, device_type="cuda")
 
 

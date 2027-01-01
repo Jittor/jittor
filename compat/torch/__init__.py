@@ -133,6 +133,8 @@ def _install_optim_and_schedulers(context):
     module = context.jittor_module
     _install_optimizers(module, context.registry)
     _install_lr_scheduler(module, context.registry)
+    from .installers.optim_batch42 import install_scheduler_batch42
+    install_scheduler_batch42(module.optim.lr_scheduler)
 
 
 def _install_serialization(context):

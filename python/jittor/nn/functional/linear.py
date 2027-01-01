@@ -130,6 +130,8 @@ def _supports_cpu_bias_accumulator(x, weight, bias):
         and x.dtype.is_float()
         and weight.dtype.is_float()
         and compute_dtype_name(x, weight) == "bfloat16"
+        and bias.ndim == 1
+        and int(bias.shape[0]) == int(weight.shape[0])
         and (dtype_name(bias.dtype) == "bfloat16" or jt.flags.amp_reg)
     )
 
