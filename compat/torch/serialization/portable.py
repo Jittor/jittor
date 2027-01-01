@@ -10,6 +10,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from ..context import get_install_context
 from ..types import _make_cpu_resident, _make_cuda_resident, _move_to_cuda_index
 from ...diagnostics import EXPECTED, swallowed
+from .functional_refs import PortablePickler, _functional_name
 from .security import _portable_pickle_load
 from .torch_archive import _load_parameter, _load_torch_pt, _meta_tensor
 from ..wrapper_subclass import is_wrapper_subclass
@@ -115,6 +116,8 @@ def _to_portable(obj, snapshots, shared_storages=None, _obj_memo=None, _tensor_g
                      "device": str(getattr(obj, "device", "cpu"))}
         _obj_memo[oid] = entry
         return entry
+    if _functional_name(obj) is not None:
+        return obj
     # Drop non-picklable callables (e.g. an LR scheduler's local lr_lambda
     # closure in an extra/scheduler state_dict). torch's LambdaLR.state_dict
     # does the same -- the lambda is rebuilt on load, not restored.
@@ -451,10 +454,10 @@ def save(obj, f, pickle_module=_pickle, pickle_protocol=None, *a, **k):
     snapshots, shared_storages, tensor_groups = _snapshot_storages(obj)
     portable = _to_portable(obj, snapshots, shared_storages, _tensor_groups=tensor_groups)
     if hasattr(f, "write"):
-        _pickle.dump(portable, f, protocol=pickle_protocol)
+        PortablePickler(f, protocol=pickle_protocol).dump(portable)
         return
     with open(f, "wb") as fh:
-        _pickle.dump(portable, fh, protocol=pickle_protocol)
+        PortablePickler(fh, protocol=pickle_protocol).dump(portable)
 
 
 def _as_typed_storage_flat(backing, target_dtype, g):
