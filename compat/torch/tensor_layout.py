@@ -1,4 +1,4 @@
-"""Storage order for Torch's five-dimensional channels-last format."""
+"""Storage order for Torch memory formats."""
 
 import jittor as jt
 
@@ -27,17 +27,18 @@ def is_channels_last_3d(tensor):
     return True
 
 
-def suggests_channels_last_3d(tensor):
+def suggests_channels_last(tensor, memory_format):
     """Whether a layout-aware conversion can retain this tensor's strides."""
     shape = tuple(tensor.shape)
-    if len(shape) != 5 or 0 in shape:
+    order = _TO_NDHWC if memory_format == CHANNELS_LAST_3D else (0, 2, 3, 1)
+    if len(shape) != len(order) or 0 in shape:
         return False
     strides = tensor._storage_strides()
     channel_stride = strides[1]
     if channel_stride == 0:
         return False
     minimum = 0
-    for axis in reversed(_TO_NDHWC):
+    for axis in reversed(order):
         if strides[axis] < minimum or (axis == 0 and minimum == channel_stride):
             return False
         minimum = strides[axis] * shape[axis]

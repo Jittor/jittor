@@ -1,6 +1,7 @@
 """Torch tensor ordering ownership."""
 from jittor._runtime import dispatch as _dispatch
 from jittor._runtime.dispatch import backend_op
+from ..._dispatch_mode import _active_threads
 
 _ORIG_SELECT_KERNEL = _dispatch.select_kernel
 _ORIG_DISPATCH_CONTEXT = _dispatch.dispatch_context
@@ -54,11 +55,35 @@ def _write_ordering_out(out, vals, idxs, wrapper_cls, op_name):
     return wrapper_cls(out_v, out_i)
 
 
+def _dispatch_order(name, args, options, public_fn, result_type):
+    from ...wrapper_subclass import dispatch_torch_function, dispatch_torch_dispatch
+
+    handled, result = dispatch_torch_function(public_fn, args, options)
+    if handled:
+        return True, result
+    handled, result = dispatch_torch_dispatch(name, args, options)
+    if handled and isinstance(result, (tuple, list)) and len(result) == 2:
+        result = result_type(*result)
+    return handled, result
+
+
 def sort(input, dim=-1, descending=False, **kwargs):
     """Return Torch's ``(values, indices)`` pair for a sort along ``dim``."""
     from importlib import import_module as _import_module
     _owner = _import_module(__package__)
     out = kwargs.get("out")
+    if (_active_threads or type(input) is not _owner._DENSE_TYPE or out is not None):
+        options = {}
+        if out is not None:
+            options["values"], options["indices"] = out
+        if "stable" in kwargs:
+            args = (input,)
+            options.update(stable=kwargs["stable"], dim=dim, descending=descending)
+        else:
+            args = (input, dim, descending)
+        handled, result = _dispatch_order("sort", args, options, sort, _owner._Sort)
+        if handled:
+            return result
     if isinstance(input, _owner.jt.Var) and input.ndim == 0:
         if int(dim) not in (0, -1):
             raise IndexError(
@@ -93,6 +118,9 @@ def sort(input, dim=-1, descending=False, **kwargs):
                 else None
             )
             if acl_res is not None:
+                # The eager launcher allocates both outputs contiguously.
+                if out is None:
+                    return _owner._Sort(*acl_res)
                 res = _owner._Sort(acl_res[0], acl_res[1])
             elif not stable:
                 fast = _try_backend_order(_owner.jt, input, axis, 0, descending, 3, False)
@@ -170,6 +198,14 @@ def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
     from importlib import import_module as _import_module
     from jittor.ops.sorting import _select_topk_kernel, _validate_int_arg
     _owner = _import_module(__package__)
+    if (_active_threads or type(input) is not _owner._DENSE_TYPE or out is not None):
+        options = {}
+        if out is not None:
+            options["values"], options["indices"] = out
+        handled, result = _dispatch_order(
+            "topk", (input, k, dim, largest, sorted), options, topk, _owner._TopK)
+        if handled:
+            return result
     k = _validate_int_arg(k, "k")
     dim = _validate_int_arg(dim, "dim")
     rank = input.ndim
@@ -218,6 +254,8 @@ def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
                     and _dispatch.dispatch_context._backend_of is _ORIG_BACKEND_OF)
                 else None
             )
+            if fast is not None and out is None:
+                return _owner._TopK(*fast)
             if fast is None:
                 fast = _try_backend_order(_owner.jt, input, axis, k, largest, 0, False)
             if fast is not None:

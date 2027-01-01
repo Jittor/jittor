@@ -456,3 +456,92 @@ int main() {
     subprocess.run([*shlex.split(os.environ.get("CXX", "g++")), "-std=c++14",
                     str(unit), "-o", str(binary)], check=True, timeout=60)
     subprocess.run([str(binary)], check=True, timeout=10)
+
+
+def test_dense_scatter_add_query_retry(tmp_path):
+    """Drive both destination states through the production query and launch code."""
+    import os
+    import shlex
+    import subprocess
+
+    source = (ACLOPS / "acl_eager_ops.cc").read_text()
+    scatter = _block_body(source, "bool acl_eager_scatter_inplace(")
+    # Replace only device setup and CANN calls. Keep the scope that destroys
+    # the dense executor before querying the in-place implementation.
+    tail = scatter[scatter.index("uint64_t bytes = 0;"):].replace("#endif", "")
+    owner = source[source.index("struct ExecutorDeleter"):source.index("// A one-shot executor")]
+    rejection = _block_body(source, "bool is_acl_capability_rejection(")
+    unit = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <stdexcept>
+using aclnnStatus = int;
+constexpr int ACL_SUCCESS = 0, ACL_MEMCPY_DEVICE_TO_DEVICE = 0, aclstream = 0;
+struct aclOpExecutor {};
+int status, live, retries, value, scratch;
+bool launch_error;
+int aclDestroyAclOpExecutor(aclOpExecutor* p) { delete p; --live; return 0; }
+struct Check {
+    template<class T> Check& operator<<(T) { return *this; }
+};
+#define USER_CHECK(ok) if (!(ok)) throw std::runtime_error("query"); else Check()
+''' + owner + "bool is_acl_capability_rejection(int status) {" + rejection + r'''}
+struct Descriptor { int* tensor; };
+struct Destination { int* mem_ptr; size_t size; };
+struct Scratch { int* ptr; };
+int acl_runtime_current_device() { return 0; }
+bool acl_eager_memset_zero(int* p, size_t, int) { *p = 0; return true; }
+int aclrtMemcpyAsync(int* out, size_t, int* src, size_t, int, int) { *out = *src; return 0; }
+int aclnnScatterAddGetWorkspaceSize(int*, int, int*, int*, int*, uint64_t*, aclOpExecutor** p) {
+    ++live; *p = new aclOpExecutor;
+    return status;
+}
+int aclnnInplaceScatterGetWorkspaceSize(int* dst, int64_t, int*, int*, int64_t reduce,
+                                         uint64_t*, aclOpExecutor** p) {
+    assert(live == 0 && *dst == 9 && reduce == 1);
+    ++retries; ++live; *p = new aclOpExecutor;
+    return ACL_SUCCESS;
+}
+enum Kernel { aclnnScatterAdd, aclnnInplaceScatter };
+bool launch_acl_checked(int ret, uint64_t, aclOpExecutor* p, Kernel op) {
+    assert(ret == 0 && op == (retries ? aclnnInplaceScatter : aclnnScatterAdd));
+    aclDestroyAclOpExecutor(p);
+    if (launch_error) throw std::runtime_error("execution");
+    assert(op == aclnnInplaceScatter);
+    value += 3;
+    return true;
+}
+bool attempt(bool zero_first) {
+    int dim = 0, dev = 0;
+    bool is_add = true;
+    Destination storage{&value, sizeof(value)}, *dst = &storage;
+    Descriptor dst_t{&value}, idx_t{}, src_t{};
+    {
+        Scratch tmp{&scratch};
+        Descriptor tmp_t{&scratch};
+''' + tail + r'''
+}
+int main() {
+    for (bool zero_first : {false, true}) {
+        for (int code : {161002, 561003, 561112, 999999, 0}) {
+            status = code;
+            value = 9;
+            retries = 0;
+            launch_error = code == 0;
+            bool threw = false;
+            try { assert(attempt(zero_first)); }
+            catch (const std::runtime_error&) { threw = true; }
+            assert(live == 0 && threw == (code == 999999 || launch_error));
+            assert(retries == (threw ? 0 : 1));
+            assert(value == (threw ? 9 : (zero_first ? 3 : 12)));
+        }
+    }
+}
+'''
+    binary = tmp_path / "scatter_retry"
+    subprocess.run([*shlex.split(os.environ.get("CXX", "g++")), "-std=c++14",
+                    "-Wall", "-Werror", "-x", "c++", "-", "-o", str(binary)],
+                   input=unit, text=True, check=True, timeout=60)
+    subprocess.run([str(binary)], check=True, timeout=10)
