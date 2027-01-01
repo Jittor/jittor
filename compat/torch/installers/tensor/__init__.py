@@ -348,11 +348,8 @@ _MASKED_SCATTER_FIDELITY_DETAIL = (
 )
 
 _UNFOLD_FIDELITY_DETAIL = (
-    "matches Torch's sliding-window shape and values for a positive size and "
-    "step on supported real tensors, and CPU and CUDA agree bit for bit; the "
-    "result is a materialized reindex rather than a stride view, so writes to "
-    "it do not reach the source, and device, layout, and dtype keyword "
-    "semantics are not implemented"
+    "validates dimension, size and step and returns a shared stride view on "
+    "CPU and CUDA. The ACL device path gathers the windows into a copy."
 )
 
 _ADDC_FIDELITY_DETAIL = (

@@ -580,6 +580,7 @@ class LKJCholesky(jt.distributions.Distribution):
     """LKJ distribution over Cholesky factors of correlation matrices."""
 
     has_rsample = False
+    support = CONSTRAINTS["corr_cholesky"]
     arg_constraints = {"concentration": CONSTRAINTS["positive"]}
 
     def __init__(self, dim, concentration=1.0, validate_args=None):
@@ -601,18 +602,13 @@ class LKJCholesky(jt.distributions.Distribution):
                               validate_args=False)
 
     def _sample_impl(self, sample_shape=()):
-        import numpy as np
         shape = self._extended_shape(sample_shape)
-        prefix = shape[:-2]
         with _scope_like(self._frontend_type, self.concentration):
-            conc_np = np.broadcast_to(self.concentration.numpy().astype(np.float64), prefix)
-            marginal_conc = conc_np[..., None] + 0.5 * (self.dim - 2)
-            offset = 0.5 * np.arange(self.dim, dtype=np.float64)
-            beta_conc0 = np.maximum(marginal_conc - offset, 1e-6)
-            beta_conc1 = np.where(offset == 0.0, 1.0, offset)
-            y_np = np.random.beta(beta_conc1, beta_conc0)
-            y_np[..., 0] = 0.0
-            y = jt.array(y_np).cast(self.concentration.dtype).unsqueeze(-1)
+            # Row zero is fixed. The first active row starts at offset zero.
+            offset = jt.maximum(jt.arange(self.dim, dtype=self.concentration.dtype) - 1, 0)
+            marginal = self.concentration.unsqueeze(-1) + 0.5 * (self.dim - 2)
+            beta = jt.distributions.Beta(offset + 0.5, marginal - 0.5 * offset)
+            y = beta.rsample(sample_shape).cast(self.concentration.dtype).unsqueeze(-1)
             u_normal = jt.randn(shape, dtype=self.concentration.dtype)
             rows = jt.arange(self.dim).unsqueeze(1)
             cols = jt.arange(self.dim).unsqueeze(0)
