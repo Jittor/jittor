@@ -33,7 +33,7 @@ def _to_var(val, device=None, dtype="float32"):
     from .frontend import tensor_frontend
     if target is not None:
         with tensor_frontend(target, device=device):
-            return jt.array(val).cast(dt_name)
+            return jt.array(val).cast(dt_name).stop_grad()
     return jt.array(val).cast(dt_name)
 
 

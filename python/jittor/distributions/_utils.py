@@ -158,6 +158,13 @@ kernel(in0->num/in0->shape[in0->shape.size()-1], 0, in0_p, out0_p, in0->shape[in
     return jt.code(x.shape[:-1]+(x.shape[-1]+1,), x.dtype, [x],
         cpu_src=src, cuda_src=src)
 
+def _logsumexp_last(value, keepdims=False):
+    import jittor as jt
+    result = jt.logsumexp(value, dim=-1, keepdims=keepdims)
+    # The native reduction can create differentiable zero buffers internally.
+    return result.stop_grad() if value.is_stop_grad() else result
+
+
 def _logsigmoid(z):
     # Delegate to stable log_sigmoid so grad at z == 0 is 0.5 (not 0 from min/abs).
     import jittor as jt

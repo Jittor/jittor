@@ -7,7 +7,9 @@ from typing import Any, cast
 from .distribution_adapters import DistributionAdapterState
 from .api_delegates import bind_delegates
 from .context import get_install_context
-from .distribution_api import DISTRIBUTION_FUNCTIONS
+from .distribution_api import (
+    DISTRIBUTION_FUNCTIONS, RelaxedBernoulli, RelaxedOneHotCategorical, TransformedDistribution,
+)
 
 
 from jittor.distributions._constraints import _Constraint, _DependentProperty
@@ -44,34 +46,6 @@ def is_dependent(constraint):
     return isinstance(constraint, (_Dependent, _DependentProperty))
 
 
-class _IndependentConstraint(_Constraint):
-    """Reduce the rightmost batch dimensions of a constraint to one event."""
-
-    def __init__(self, base_constraint, reinterpreted_batch_ndims):
-        if not isinstance(base_constraint, _Constraint):
-            raise AssertionError("expected a Constraint instance")
-        if not isinstance(reinterpreted_batch_ndims, int) or reinterpreted_batch_ndims < 0:
-            raise AssertionError("expected a nonnegative number of batch dimensions")
-        self.base_constraint = base_constraint
-        self.reinterpreted_batch_ndims = reinterpreted_batch_ndims
-
-    @property
-    def event_dim(self):
-        return self.base_constraint.event_dim + self.reinterpreted_batch_ndims
-
-    @property
-    def is_discrete(self):
-        return self.base_constraint.is_discrete
-
-    def check(self, value):
-        valid = self.base_constraint.check(value)
-        if valid.ndim < self.reinterpreted_batch_ndims:
-            raise ValueError(f"Expected value.dim() >= {self.event_dim} but got {value.ndim}")
-        for _ in range(self.reinterpreted_batch_ndims):
-            valid = valid.all(dim=-1)
-        return valid
-
-
 class _OneHot(_Constraint):
     is_discrete = True
     event_dim = 1
@@ -106,6 +80,8 @@ def make_distribution_frontend(native, target):
     })
 
     for name in native.__all__:
+        if name in ("RelaxedBernoulli", "RelaxedOneHotCategorical"):
+            continue
         value = getattr(native, name)
         if isinstance(value, type) and issubclass(value, native.Distribution):
             value = state.adapt(value)
@@ -119,7 +95,6 @@ def make_distribution_frontend(native, target):
             if name == "constraints":
                 child.dependent = _Dependent()
                 child.is_dependent = is_dependent
-                child.independent = _IndependentConstraint
                 child.one_hot = _OneHot()
                 child.multinomial = _Multinomial
             value = child
@@ -127,10 +102,14 @@ def make_distribution_frontend(native, target):
             value = DISTRIBUTION_FUNCTIONS[name]
         setattr(module, name, value)
     facade.ExponentialFamily = state.exponential_family
-    from .distribution_api import TransformedDistribution
     facade.TransformedDistribution = type("TransformedDistribution", (
         TransformedDistribution, facade.Distribution,
     ), {"__module__": "torch.distributions.transformed_distribution",
-        "__doc__": TransformedDistribution.__doc__})
+        "__doc__": TransformedDistribution.__doc__, "_distributions": facade})
+    for implementation, suffix in ((RelaxedBernoulli, "relaxed_bernoulli"),
+                                   (RelaxedOneHotCategorical, "relaxed_categorical")):
+        public = type(implementation.__name__, (implementation, facade.TransformedDistribution),
+                      {"__module__": "torch.distributions." + suffix, "__doc__": implementation.__doc__})
+        setattr(module, implementation.__name__, public)
     facade.__all__ = [*native.__all__, "ExponentialFamily", "TransformedDistribution"]
     return module

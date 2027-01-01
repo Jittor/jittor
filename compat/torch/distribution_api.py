@@ -4,8 +4,7 @@ from functools import wraps
 from types import MappingProxyType
 from typing import Any, ContextManager, cast
 import jittor as jt
-from jittor import nn
-from ..diagnostics import EXPECTED, swallowed
+from jittor.distributions._constraints import constraints, _Constraint
 from .context import get_install_context
 from .frontend import tensor_frontend
 
@@ -67,28 +66,21 @@ def unsupported_register_kl(*args, **kwargs):
     raise NotImplementedError("this distribution backend has no KL registration support")
 
 
-class _Constraint:
-    def __init__(self, event_dim=0, is_discrete=False):
-        self.event_dim, self.is_discrete = int(event_dim), bool(is_discrete)
-    def check(self, x):
-        try:
-            return jt.ones_like(x).bool()
-        except EXPECTED as exc:
-            swallowed("torch/installers/distributions.py check: return jt.ones_like(x).bool()", exc)
-            return True
-
-
-_ED1 = ("simplex", "real_vector")
-_ED2 = ("lower_triangular", "lower_cholesky", "corr_cholesky",
-        "positive_definite", "positive_semidefinite", "square", "symmetric")
-_DISC = ("nonnegative_integer", "positive_integer", "boolean")
 CONSTRAINTS = MappingProxyType({
-    n: _Constraint(2 if n in _ED2 else (1 if n in _ED1 else 0), n in _DISC) for n in (
-    "positive", "real", "nonnegative", "nonnegative_integer", "positive_integer",
-    "unit_interval", "simplex", "lower_triangular", "lower_cholesky", "corr_cholesky",
-    "positive_definite", "positive_semidefinite", "square", "symmetric", "boolean",
-    "real_vector", "dependent", "independent",
-)})
+    name: getattr(constraints, name) for name in dir(type(constraints))
+    if isinstance(getattr(constraints, name), _Constraint)
+})
+
+
+def _constant_like(x, value):
+    # Native scalar factories may round through float32 and create trainable leaves.
+    target = get_install_context(jt).target_namespace
+    return target.tensor(value, dtype=x.dtype, device=x.device)
+
+
+def _with_event_dim(constraint, event_dim):
+    extra = event_dim - constraint.event_dim
+    return constraints.independent(constraint, extra) if extra else constraint
 
 
 class Gumbel(jt.distributions.Distribution):
@@ -152,82 +144,6 @@ class Gumbel(jt.distributions.Distribution):
         return self.rsample(sample_shape).stop_grad()
 
 
-class RelaxedBernoulli(jt.distributions.Distribution):
-    has_rsample = True
-
-    def __init__(self, temperature, probs=None, logits=None, validate_args=None):
-        self._frontend_type = _tensor_type()
-        if probs is None and logits is None:
-            raise ValueError("Either probs or logits must be specified")
-        self.temperature = temperature
-        if logits is None:
-            probs_v = cast(Any, probs if isinstance(probs, jt.Var) else jt.array(probs))
-            self.probs = probs_v
-            self.logits = cast(Any, jt.log(probs_v) - cast(Any, jt.log(1.0 - cast(Any, probs_v))))
-        else:
-            self.logits = cast(Any, logits if isinstance(logits, jt.Var) else jt.array(logits))
-            self.probs = jt.sigmoid(self.logits)
-        super().__init__(batch_shape=tuple(self.logits.shape), event_shape=(),
-                         validate_args=validate_args)
-    @_sampling_scope
-    def rsample(self, sample_shape=None):
-        shape = tuple(self.logits.shape)
-        if sample_shape is None:
-            sample_shape = ()
-        elif isinstance(sample_shape, int):
-            sample_shape = (sample_shape,)
-        else:
-            sample_shape = tuple(int(s) for s in sample_shape)
-        u = cast(Any, jt.random(sample_shape + shape))
-        eps = 1e-6
-        u = jt.clamp(u, eps, 1.0 - eps)
-        temp = self.temperature if isinstance(self.temperature, jt.Var) else jt.array(self.temperature)
-        return jt.sigmoid((self.logits + jt.log(u) - jt.log(1.0 - u)) / temp)
-    @_sampling_scope
-    def sample(self, sample_shape=None):
-        return self.rsample(sample_shape).stop_grad()
-
-
-class RelaxedOneHotCategorical(jt.distributions.Distribution):
-    has_rsample = True
-
-    def __init__(self, temperature, probs=None, logits=None, validate_args=None):
-        self._frontend_type = _tensor_type()
-        if probs is None and logits is None:
-            raise ValueError("Either probs or logits must be specified")
-        self.temperature = temperature
-        if logits is None:
-            probs_v = cast(Any, probs if isinstance(probs, jt.Var) else jt.array(probs))
-            self.probs = probs_v / probs_v.sum(-1, keepdims=True)
-            self.logits = jt.log(self.probs)
-        else:
-            self.logits = logits if isinstance(logits, jt.Var) else jt.array(logits)
-            self.probs = nn.softmax(self.logits, dim=-1)
-        super().__init__(
-            batch_shape=tuple(self.logits.shape[:-1]),
-            event_shape=(int(self.logits.shape[-1]),),
-            validate_args=validate_args,
-        )
-    @_sampling_scope
-    def rsample(self, sample_shape=None):
-        shape = tuple(self.logits.shape)
-        if sample_shape is None:
-            sample_shape = ()
-        elif isinstance(sample_shape, int):
-            sample_shape = (sample_shape,)
-        else:
-            sample_shape = tuple(int(s) for s in sample_shape)
-        u = cast(Any, jt.random(sample_shape + shape))
-        eps = 1e-6
-        u = jt.clamp(u, eps, 1.0 - eps)
-        gumbels = cast(Any, -cast(Any, jt.log(-cast(Any, jt.log(u)))))
-        temp = self.temperature if isinstance(self.temperature, jt.Var) else jt.array(self.temperature)
-        return nn.softmax((self.logits + gumbels) / temp, dim=-1)
-    @_sampling_scope
-    def sample(self, sample_shape=None):
-        return self.rsample(sample_shape).stop_grad()
-
-
 class Transform:
     """Minimal torch.distributions.transforms.Transform base class."""
     bijective = False
@@ -237,8 +153,19 @@ class Transform:
     def __init__(self, cache_size=0):
         self._cache_size = cache_size
 
+    @property
+    def event_dim(self):
+        if self.domain.event_dim != self.codomain.event_dim:
+            raise ValueError("Please use domain.event_dim or codomain.event_dim")
+        return self.domain.event_dim
+
+    @property
+    def sign(self):
+        raise NotImplementedError
+
     def __call__(self, x):
-        return self._call(x)
+        with _scope_like(_tensor_type(), x):
+            return self._call(x)
 
     def _call(self, x):
         raise NotImplementedError
@@ -288,18 +215,7 @@ def _sum_rightmost(value, dim):
 
 
 def _transform_event_dims(transform):
-    in_dim = getattr(transform, "_in_event_dim", None)
-    out_dim = getattr(transform, "_out_event_dim", None)
-    if in_dim is not None and out_dim is not None:
-        return int(in_dim), int(out_dim)
-    ed = getattr(transform, "_event_dim", None)
-    if ed is None:
-        ed = getattr(transform, "event_dim", None)
-    if ed is not None:
-        return int(ed), int(ed)
-    dom = getattr(transform, "domain", None)
-    cod = getattr(transform, "codomain", None)
-    return int(getattr(dom, "event_dim", 0)), int(getattr(cod, "event_dim", 0))
+    return transform.domain.event_dim, transform.codomain.event_dim
 
 
 class _InverseTransform(Transform):
@@ -311,16 +227,8 @@ class _InverseTransform(Transform):
         self.codomain = transform.domain
 
     @property
-    def _in_event_dim(self):
-        return _transform_event_dims(self._inv)[1]
-
-    @property
-    def _out_event_dim(self):
-        return _transform_event_dims(self._inv)[0]
-
-    @property
-    def event_dim(self):
-        return self._out_event_dim
+    def sign(self):
+        return self._inv.sign
 
     def _call(self, x):
         return self._inv._inverse(x)
@@ -343,16 +251,12 @@ class AffineTransform(Transform):
         super().__init__(cache_size=cache_size)
         self.loc = loc
         self.scale = scale
-        self._event_dim = int(event_dim)
-
-    @property
-    def event_dim(self):
-        return self._event_dim
+        self.domain = self.codomain = _with_event_dim(constraints.real, int(event_dim))
 
     @property
     def sign(self):
         if isinstance(self.scale, jt.Var):
-            return jt.sign(self.scale)
+            return self.scale.sign()
         return 1 if self.scale >= 0 else -1
 
     def _call(self, x):
@@ -366,12 +270,11 @@ class AffineTransform(Transform):
     def forward_shape(self, shape): return _broadcast_shapes(tuple(shape), self._param_shape())
     def inverse_shape(self, shape): return _broadcast_shapes(tuple(shape), self._param_shape())
     def log_abs_det_jacobian(self, x, y):
-        from jittor._core.var import device_scope_like
-        with device_scope_like(x):
-            scale = self.scale if isinstance(self.scale, jt.Var) else jt.array(self.scale, dtype=x.dtype)
+        with _scope_like(_tensor_type(), x):
+            scale = self.scale if isinstance(self.scale, jt.Var) else _constant_like(x, self.scale)
             shape = _broadcast_shapes(tuple(int(d) for d in x.shape), tuple(int(d) for d in scale.shape))
             result = _broadcast_var(jt.log(jt.abs(scale)), shape)
-            return _sum_rightmost(result, self._event_dim)
+            return _sum_rightmost(result, self.event_dim)
 
 
 class ComposeTransform(Transform):
@@ -399,8 +302,23 @@ class ComposeTransform(Transform):
         return ed
 
     @property
-    def event_dim(self):
-        return self._out_event_dim
+    def domain(self):
+        if not self.parts:
+            return constraints.real
+        return _with_event_dim(self.parts[0].domain, self._in_event_dim)
+
+    @property
+    def codomain(self):
+        if not self.parts:
+            return constraints.real
+        return _with_event_dim(self.parts[-1].codomain, self._out_event_dim)
+
+    @property
+    def sign(self):
+        result = 1
+        for part in self.parts:
+            result = result * part.sign
+        return result
 
     def _call(self, x):
         for part in self.parts:
@@ -419,7 +337,8 @@ class ComposeTransform(Transform):
         return tuple(shape)
     def log_abs_det_jacobian(self, x, y):
         if not self.parts:
-            return jt.zeros_like(x)
+            with _scope_like(_tensor_type(), x):
+                return jt.zeros_like(x).stop_grad()
         total = None
         cur = x
         ed = self._in_event_dim
@@ -440,82 +359,127 @@ class TransformedDistribution:
     """Distribution obtained by applying one or more transforms to a base distribution."""
 
     def __init__(self, base_distribution, transforms, validate_args=None):
-        self.transforms = [transforms] if isinstance(transforms, Transform) else list(transforms)
-        base_batch = tuple(getattr(base_distribution, "batch_shape", ()))
-        base_event = tuple(getattr(base_distribution, "event_shape", ()))
-        base_shape = base_batch + base_event
-        req_in = 0
-        for t in reversed(self.transforms):
-            in_d, out_d = _transform_event_dims(t)
-            req_in = in_d + max(req_in - out_d, 0)
-        in_event_dim = max(len(base_event), req_in)
-        if in_event_dim > len(base_shape):
-            raise ValueError(f"base_distribution shape {base_shape} has fewer dims than transform event_dim={in_event_dim}")
-        out_event_dim, out_shape = in_event_dim, base_shape
-        for t in self.transforms:
-            in_d, out_d = _transform_event_dims(t)
-            out_event_dim = out_d + max(out_event_dim - in_d, 0)
-            out_shape = t.forward_shape(out_shape)
-        in_shape = out_shape
-        for t in reversed(self.transforms): in_shape = t.inverse_shape(in_shape)
-        exp_batch = in_shape[: len(in_shape) - len(base_event)]
-        if exp_batch != base_batch:
-            if not hasattr(base_distribution, "expand"):
-                raise NotImplementedError(f"{type(base_distribution).__name__} does not support expand() to {exp_batch}")
-            base_distribution = base_distribution.expand(exp_batch)
+        if isinstance(transforms, Transform):
+            transforms = [transforms]
+        if not isinstance(transforms, list) or not all(isinstance(t, Transform) for t in transforms):
+            raise ValueError("transforms must be a Transform or a list of Transforms")
+        self.transforms = transforms
+        chain = ComposeTransform(transforms)
+        shape = tuple(base_distribution.batch_shape) + tuple(base_distribution.event_shape)
+        base_dim = len(base_distribution.event_shape)
+        in_dim, out_dim = _transform_event_dims(chain)
+        if len(shape) < in_dim:
+            raise ValueError(f"base_distribution shape {shape} has fewer dims than transform event_dim={in_dim}")
+        output = chain.forward_shape(shape)
+        expanded = chain.inverse_shape(output)
+        if expanded != shape:
+            base_distribution = base_distribution.expand(expanded[:len(expanded) - base_dim])
+        if in_dim > base_dim:
+            base_distribution = self._distributions.Independent(base_distribution, in_dim - base_dim)
         self.base_dist = base_distribution
-        self._event_dim = out_event_dim
-        self._extra_event_dim = in_event_dim - len(base_event)
-        self.batch_shape = out_shape[: len(out_shape) - out_event_dim]
-        self.event_shape = out_shape[len(out_shape) - out_event_dim :]
+        split = len(output) - (out_dim + max(0, base_dim - in_dim))
+        super().__init__(output[:split], output[split:], validate_args=validate_args)
+
+    @property
+    def has_rsample(self):
+        return self.base_dist.has_rsample
+
+    @property
+    def support(self):
+        if not self.transforms:
+            return self.base_dist.support
+        return _with_event_dim(self.transforms[-1].codomain, len(self.event_shape))
+
+    def expand(self, batch_shape, _instance=None):
+        new = self._get_checked_instance(TransformedDistribution, _instance)
+        shape = tuple(batch_shape) + self.event_shape
+        for transform in reversed(self.transforms):
+            shape = transform.inverse_shape(shape)
+        new.base_dist = self.base_dist.expand(shape[:len(shape) - len(self.base_dist.event_shape)])
+        new.transforms = self.transforms
+        super(TransformedDistribution, new).__init__(batch_shape, self.event_shape, self._validate_args)
+        return new
+
+    def _forward(self, x):
+        for transform in self.transforms:
+            x = transform(x)
+        return x
 
     def sample(self, sample_shape=()):
-        x = self.base_dist.sample(sample_shape)
-        for transform in self.transforms:
-            x = transform(x)
-        return x
+        with jt.no_grad():
+            return self._forward(self.base_dist.sample(sample_shape))
 
     def rsample(self, sample_shape=()):
-        x = self.base_dist.rsample(sample_shape)
-        for transform in self.transforms:
-            x = transform(x)
-        return x
+        return self._forward(self.base_dist.rsample(sample_shape))
 
     def log_prob(self, value):
-        y = value
-        ed = self._event_dim
-        log_det = None
+        if self._validate_args:
+            self._validate_sample(value)
+        event_dim = len(self.event_shape)
+        log_prob = 0
         for transform in reversed(self.transforms):
-            x = transform._inverse(y)
-            in_d, out_d = _transform_event_dims(transform)
-            ed = ed + in_d - out_d
-            term = transform.log_abs_det_jacobian(x, y)
-            base_shape = tuple(int(d) for d in x.shape[: x.ndim - in_d]) if in_d > 0 else tuple(int(d) for d in x.shape)
-            term = _broadcast_var(term, _broadcast_shapes(tuple(int(d) for d in term.shape), base_shape))
-            term = _sum_rightmost(term, ed - in_d)
-            log_det = term if log_det is None else log_det + term
-            y = x
-        lp = _sum_rightmost(self.base_dist.log_prob(y), self._extra_event_dim)
-        return lp if log_det is None else lp - log_det
+            x = transform.inv(value)
+            in_dim, out_dim = _transform_event_dims(transform)
+            jacobian = transform.log_abs_det_jacobian(x, value)
+            log_prob = log_prob - _sum_rightmost(jacobian, event_dim - out_dim)
+            event_dim += in_dim - out_dim
+            value = x
+        return log_prob + self.base_dist.log_prob(value)
+
+    def _monotonize_cdf(self, value):
+        sign = ComposeTransform(self.transforms).sign
+        if isinstance(sign, int) and sign == 1:
+            return value
+        return sign * (value - 0.5) + 0.5
+
+    def cdf(self, value):
+        for transform in reversed(self.transforms):
+            value = transform.inv(value)
+        if self._validate_args:
+            self.base_dist._validate_sample(value)
+        return self._monotonize_cdf(self.base_dist.cdf(value))
+
+    def icdf(self, value):
+        return self._forward(self.base_dist.icdf(self._monotonize_cdf(value)))
+
+
+class RelaxedDistribution:
+    """Expose the parameters of the continuous base law without discrete moments."""
+    has_rsample = True
 
     @property
-    def mean(self):
-        x = self.base_dist.mean
-        for transform in self.transforms:
-            x = transform(x)
-        return x
+    def temperature(self):
+        return self.base_dist.temperature
 
     @property
-    def stddev(self):
-        return self.variance.sqrt()
+    def probs(self):
+        return self.base_dist.probs
 
     @property
-    def variance(self):
-        var = self.base_dist.variance
-        for transform in self.transforms:
-            if isinstance(transform, AffineTransform):
-                var = var * (transform.scale * transform.scale)
-        return var
+    def logits(self):
+        return self.base_dist.logits
+
+
+class RelaxedBernoulli(RelaxedDistribution):
+    """Sigmoid transform of a logit-relaxed Bernoulli variable."""
+    arg_constraints = {"probs": constraints.unit_interval, "logits": constraints.real}
+    support = constraints.unit_interval
+
+    def __init__(self, temperature, probs=None, logits=None, validate_args=None):
+        d = self._distributions
+        base = d.LogitRelaxedBernoulli(temperature, probs, logits)
+        super().__init__(base, d.SigmoidTransform(), validate_args=validate_args)
+
+
+class RelaxedOneHotCategorical(RelaxedDistribution):
+    """Exponential transform of a log-relaxed categorical variable."""
+    arg_constraints = {"probs": constraints.simplex, "logits": constraints.real_vector}
+    support = constraints.simplex
+
+    def __init__(self, temperature, probs=None, logits=None, validate_args=None):
+        d = self._distributions
+        base = d.ExpRelaxedCategorical(temperature, probs, logits, validate_args=validate_args)
+        super().__init__(base, d.ExpTransform(), validate_args=validate_args)
 
 
 class StudentT(jt.distributions.Distribution):
@@ -547,7 +511,7 @@ class StudentT(jt.distributions.Distribution):
         cur = tuple(self.batch_shape)
         if len(bs) < len(cur) or any(c != 1 and c != t for c, t in zip(cur, bs[len(bs) - len(cur):])):
             raise ValueError(f"Cannot expand StudentT batch_shape {cur} to {bs}")
-        new = self._get_checked_instance(StudentT, _instance) if hasattr(self, "_get_checked_instance") else StudentT.__new__(StudentT)
+        new = self._get_checked_instance(StudentT, _instance)
         new._frontend_type, new._sample_dtype = self._frontend_type, self._sample_dtype
         new.df, new.loc, new.scale = _broadcast_var(self.df, bs), _broadcast_var(self.loc, bs), _broadcast_var(self.scale, bs)
         jt.distributions.Distribution.__init__(new, batch_shape=bs, event_shape=(), validate_args=False)

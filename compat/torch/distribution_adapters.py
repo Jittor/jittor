@@ -151,6 +151,7 @@ class DistributionMethod:
                     result = result.stop_grad()
                 if is_expand and prev_val is not None and isinstance(result, native.Distribution):
                     result.__dict__["_torch_validate_args"] = prev_val
+                    result._validate_args = prev_val
                 return result
         finally:
             if is_expand:
@@ -310,6 +311,8 @@ def _validated_ctor_set(native):
         native.Normal.__init__,
         native.Uniform.__init__,
         native.Bernoulli.__init__,
+        native.LogitRelaxedBernoulli.__init__,
+        native.ExpRelaxedCategorical.__init__,
         native.Exponential.__init__,
         native.Categorical.__init__,
         native.OneHotCategorical.__init__,
@@ -345,13 +348,15 @@ def _validate_distribution_params(native, original, arguments):
                 bad = ~(high > low)
                 if hasattr(bad, "numel") and int(bad.numel()) > 0 and bool(bad.any().item()):
                     raise ValueError("Uniform requires high > low")
-    elif original is native.Bernoulli.__init__:
-        _check_interval(arguments.get("probs"), "probs", "Bernoulli", 0.0, 1.0)
-        _check_real(arguments.get("logits"), "logits", "Bernoulli")
+    elif original in (native.Bernoulli.__init__, native.LogitRelaxedBernoulli.__init__):
+        name = "Bernoulli" if original is native.Bernoulli.__init__ else "LogitRelaxedBernoulli"
+        _check_interval(arguments.get("probs"), "probs", name, 0.0, 1.0)
+        _check_real(arguments.get("logits"), "logits", name)
     elif original is native.Exponential.__init__:
         _check_positive(arguments.get("rate"), "rate", "Exponential")
-    elif original in (native.Categorical.__init__, native.OneHotCategorical.__init__):
-        name = "Categorical" if original is native.Categorical.__init__ else "OneHotCategorical"
+    elif original in (native.Categorical.__init__, native.OneHotCategorical.__init__,
+                      native.ExpRelaxedCategorical.__init__):
+        name = original.__qualname__.split(".")[-2]
         probs, logits = arguments.get("probs"), arguments.get("logits")
         if (probs is None) == (logits is None):
             raise ValueError("Either `probs` or `logits` must be specified, but not both.")
@@ -470,7 +475,10 @@ class DistributionConstructor(DistributionMethod):
                 else:
                     dev = None
                     dtype = state.target.get_default_dtype() if isinstance(value, (int, float)) else None
-                bound.arguments[name] = state.target.as_tensor(value, dtype=dtype, device=dev)
+                if dev is None:
+                    bound.arguments[name] = state.target.as_tensor(value, dtype=dtype)
+                else:
+                    bound.arguments[name] = state.target.as_tensor(value, dtype=dtype, device=dev)
             if original in (state.native.Categorical.__init__, state.native.OneHotCategorical.__init__):
                 if (bound.arguments.get("probs") is None) == (bound.arguments.get("logits") is None):
                     raise ValueError("Either `probs` or `logits` must be specified, but not both.")
@@ -479,6 +487,7 @@ class DistributionConstructor(DistributionMethod):
             result = original(*bound.args, **bound.kwargs)
         if not expanding:
             instance.__dict__["_torch_validate_args"] = should_validate
+            instance._validate_args = should_validate
         if reference is None and scalar_param_names:
             instance.__dict__["_torch_scalar_params"] = tuple(scalar_param_names)
         return result

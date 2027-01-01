@@ -12,10 +12,14 @@
 import math
 import numpy as np
 from .base import Distribution
+from ._constraints import constraints
 from ._utils import (_bshape, _full_shape, _broadcast_var, _as_var, _lgamma, _digamma, _LOG2PI)
 
 
 class Normal(Distribution):
+    has_rsample = True
+    support = constraints.real
+
     def __init__(self, mu, sigma):
         self.mu = mu
         self.sigma = sigma
@@ -44,12 +48,16 @@ class Normal(Distribution):
 
     def log_prob(self, x):
         import jittor as jt
+        if self._validate_args:
+            self._validate_sample(x)
         var = self.sigma**2
         log_scale = jt.log(self.sigma) if isinstance(self.sigma, jt.Var) else math.log(float(self.sigma))
         return -((x-self.mu)**2) / (2*var) - log_scale - 0.5 * _LOG2PI
 
     def cdf(self, x):
         import jittor as jt
+        if self._validate_args:
+            self._validate_sample(x)
         return 0.5 * (1 + jt.erf((x - self.mu) / (self.sigma * np.sqrt(2.0))))
 
     def icdf(self, value):
