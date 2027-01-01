@@ -71,3 +71,18 @@ def test_wait_workers_booted_reports_exited_worker_immediately():
     prefetch = _fake_prefetch(_EmptyQueue(), [(None, _ExitedProcess())])
     with pytest.raises(RuntimeError, match="DataLoader worker processes exited"):
         prefetch._wait_workers_booted(deadline=None)
+
+
+@pytest.mark.parametrize("in_order,expected", [(True, [0, 1]), (False, [1, 0])])
+def test_pending_process_batches_follow_requested_order(in_order, expected):
+    pool = _fake_prefetch(queue.Queue(), [])
+    pool._iterable_dataset = False
+    pool.in_order = in_order
+    pool.persistent = True
+    pool.active = pool.maximum = 2
+    pool.current = 0
+    pool.indices = iter(())
+    pool._primed = True
+    for i in (1, 0):
+        pool.pending[i] = SimpleNamespace(kind="batch", decode=lambda i=i: ("value", i))
+    assert list(pool) == expected

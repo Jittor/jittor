@@ -374,7 +374,7 @@ def test_batch7c_checkpoint_serialization_fx_pytree_and_runtime_surfaces():
     iq.put((0, [0, 2]))
     iq.put(None)
     worker_mod._worker_loop(
-        1, [10, 20, 30], iq, dq, done, True, lambda b: sum(b), False,
+        torch.utils.data.dataloader._DatasetKind.Map, [10, 20, 30], iq, dq, done, True, lambda b: sum(b), False,
         0, None, 0, 1, False, None,
     )
     assert dq.get_nowait() == (0, 40)

@@ -2808,7 +2808,7 @@ torch.utils.cpp_extension.load_inline	use_pch	预编译头兼容选项。	Compat
 torch.utils.cpp_extension.load_inline	with_pytorch_error_handling	自动绑定函数的异常包装兼容选项。	Compatibility option for PyTorch error handling in generated bindings.
 torch.utils.cpp_extension.verify_ninja_availability	@return	Ninja 版本查询成功时返回 None，找不到命令或命令失败时抛出 RuntimeError。	Returns None if the Ninja version query succeeds. A missing or failing command raises RuntimeError.
 torch.utils.data.ConcatDataset	@return	返回长度为各数据集长度之和的可索引数据集。按累计长度定位子集及局部索引，支持从末尾计数的负索引。	Returns an indexable dataset whose length is the sum of the input lengths. Cumulative sizes map each index to its source and local offset. Negative indices count from the end.
-torch.utils.data.ConcatDataset	datasets	按拼接顺序给出的可迭代对象，各数据集需支持长度查询和索引访问。	Iterable of datasets in concatenation order, each supporting length and indexing.
+torch.utils.data.ConcatDataset	datasets	按拼接顺序给出至少一个可索引数据集。不能包含 IterableDataset。	Provide at least one indexable dataset in concatenation order. IterableDataset inputs are unsupported.
 torch.utils.data.DistributedSampler	@note	打乱顺序时，每轮迭代前调用 set_epoch 设置轮次。随机种子为 seed 与轮次之和。	When shuffling, call set_epoch before iterating each epoch. The shuffle seed is seed plus the epoch number.
 torch.utils.data.DistributedSampler	@return	从全局索引序列中按 rank 选择起点，以 num_replicas 为步长取样。长度为当前副本的样本数。	Yields indices from the global sequence starting at rank with stride num_replicas. Its length is the per-replica sample count.
 torch.utils.data.DistributedSampler	dataset	各副本共享相同长度和索引顺序的数据集。	Dataset with consistent length and index order across replicas.
@@ -2825,14 +2825,14 @@ torch.utils.data.RandomSampler torch.utils.data.SubsetRandomSampler torch.utils.
 torch.utils.data.Sampler	@return	返回保存 data_source 的采样器基类实例。子类需实现 __iter__ 来定义索引产生顺序。	Returns a sampler base instance storing data_source. Subclasses implement __iter__ to define the index order.
 torch.utils.data.Sampler	data_source	供子类使用的可选数据源。	Optional data source available to the subclass.
 torch.utils.data.SequentialSampler	@return	迭代得到从 0 到数据源长度减 1 的连续索引，采样器长度等于数据源长度。	Yields consecutive indices from zero through the source length minus one. Its length equals the source length.
-torch.utils.data.StackDataset	@note	至少传入一个数据集，所有数据集长度须一致，位置参数和关键字参数不能混用。	Supply at least one dataset. All lengths must agree. Use either positional or keyword arguments exclusively.
+torch.utils.data.StackDataset	@note	各数据集须等长，至少传入一个，位置参数和关键字参数不能混用。批量读取优先调用各数据集的 __getitems__，返回的样本数须与索引数一致。	Use either positional or keyword arguments for one or more equal-length datasets. Batched reads prefer each dataset's __getitems__ and require one result per index.
 torch.utils.data.StackDataset	@return	返回按相同索引组合样本的数据集。位置参数传入的数据集生成元组样本，关键字传入的数据集生成以参数名为键的字典样本。	Returns a dataset combining items at matching indices. Positional datasets produce tuple samples and keyword datasets produce dictionaries keyed by argument name.
 torch.utils.data.SubsetRandomSampler	@return	每次迭代打乱索引的副本并逐项返回，保留原序列中的重复项。	Shuffles a copy of the supplied indices on each iteration and yields each entry, retaining duplicates.
 torch.utils.data.SubsetRandomSampler	indices	明确列出各样本索引的可迭代对象。	Iterable listing the individual sample indices.
 torch.utils.data.WeightedRandomSampler	@return	按权重抽取并逐个产生整数索引，长度为 num_samples。	Draws integer indices according to the weights and yields them one at a time. The length is num_samples.
-torch.utils.data.WeightedRandomSampler	num_samples	抽取的索引数，须为正整数。无放回时不能超过正权重的数量。	Positive integer count of indices to draw. Without replacement it cannot exceed the number of positive weights.
-torch.utils.data.WeightedRandomSampler	weights	一维有限非负权重序列或张量，和须为正，无需归一化。	One-dimensional sequence or tensor of finite nonnegative weights with positive sum. Normalization is optional.
-torch.utils.data.default_convert	@return	当前兼容实现直接返回同一个对象，NumPy 数组及嵌套容器中的元素均保持原样。	The current compatibility implementation returns the same object, leaving NumPy arrays and nested container elements unchanged.
+torch.utils.data.WeightedRandomSampler	num_samples	抽取的索引数，须为正整数。无放回时不能超过权重总数，正权重不足时会抽到零权重项。	Positive integer number of draws. Without replacement the limit is the total number of weights. Draws beyond the positive entries include zero-weight entries.
+torch.utils.data.WeightedRandomSampler	weights	一维序列或张量，保存为 float64 张量。抽样时校验权重有限、非负且和为正。	One-dimensional sequence or tensor stored as a float64 tensor. Sampling checks that weights are finite and nonnegative with a positive sum.
+torch.utils.data.default_convert	@return	递归将 NumPy 数值数组及标量转为张量，保留字符串数组和对象数组。普通元组转为列表，具名元组保留类型。	Recursively converts numeric NumPy arrays and scalars to tensors. String and object arrays pass through. Ordinary tuples become lists and named tuples retain their type.
 torch.utils.data.default_convert	value	单个样本，可为数组、标量或嵌套容器。	Individual sample, such as an array, scalar or nested container.
 torch.utils.data.get_worker_info	@return	返回当前数据加载器的 worker 信息对象，含 id、num_workers、seed 和 dataset 属性。当前上下文未设置工作信息时返回 None。	Returns the current loader worker information with id, num_workers, seed and dataset attributes, or None when no worker information is set in this context.
 jittor.BenchmarkResult	samples	浮点数元组，每项是一次计时的耗时，单位为秒。	Tuple of floats containing one elapsed time in seconds per measured run.

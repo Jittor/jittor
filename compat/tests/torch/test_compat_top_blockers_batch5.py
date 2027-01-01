@@ -261,7 +261,7 @@ def test_batch5bc_surface_data_dist_optim_dynamo_and_jit():
     assert int(StackDataset(d1, d2)[1][1][0].item()) == 11
     assert int(StackDataset(a=d1, b=d2)[2]["b"][0].item()) == 12
     assert isinstance(DataLoader.multiprocessing_context, property)
-    dl = DataLoader(d1, batch_size=2, multiprocessing_context="spawn")
+    dl = DataLoader(d1, batch_size=2, num_workers=1, multiprocessing_context="spawn")
     assert dl.multiprocessing_context is multiprocessing.get_context("spawn")
     dl.multiprocessing_context = None
     assert dl.multiprocessing_context is None

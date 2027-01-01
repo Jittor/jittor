@@ -5,10 +5,9 @@ changing the compatibility semantics.
 """
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
-import collections as _collections_data
+from collections.abc import Mapping, MutableMapping, MutableSequence, Sequence
 import concurrent.futures as _futures_data
 import copy as _copy_data
-import itertools as _itertools_data
 import numbers as _numbers_data
 import random as _random_data
 import re as _re_data
@@ -184,13 +183,24 @@ def _tensor_dataset_batch(loader, batch_indices):
 class _ConcatDataset(_TorchDataset[_T_co_data]):
     def __init__(self, datasets):
         self.datasets = list(datasets)
+        if not self.datasets:
+            raise AssertionError("datasets should not be an empty iterable")
+        if any(isinstance(dataset, _IterableDataset) for dataset in self.datasets):
+            raise AssertionError("ConcatDataset does not support IterableDataset")
         self.cumulative_sizes = []
         total = 0
         for dataset in self.datasets:
             total += len(dataset)
             self.cumulative_sizes.append(total)
+
+    @property
+    def cummulative_sizes(self):
+        warnings.warn("`cummulative_sizes` attribute is renamed to `cumulative_sizes`",
+                      FutureWarning, stacklevel=2)
+        return self.cumulative_sizes
+
     def __len__(self):
-        return self.cumulative_sizes[-1] if self.cumulative_sizes else 0
+        return self.cumulative_sizes[-1]
     def __getitem__(self, idx):
         import bisect as _bisect
         if idx < 0:
@@ -204,6 +214,15 @@ class _ConcatDataset(_TorchDataset[_T_co_data]):
 
 class _Subset(_TorchDataset[_T_co_data]):
     def __init__(self, dataset, indices):
+        if (type(self).__getitem__ is not _Subset.__getitem__
+                and type(self).__getitems__ is _Subset.__getitems__):
+            raise NotImplementedError(
+                f"{type(self).__name__} overrides __getitem__ but not __getitems__. "
+                "When subclassing Subset and overriding __getitem__, you must also override "
+                "__getitems__ to ensure DataLoader works correctly with your custom logic. "
+                "A simple implementation:\n\ndef __getitems__(self, indices):\n"
+                "    return [self.__getitem__(idx) for idx in indices]"
+            )
         self.dataset = dataset
         self.indices = list(indices)
     def __len__(self):
@@ -319,6 +338,21 @@ class _StackDataset(_TorchDataset):
         if isinstance(self.datasets, dict):
             return {k: d[idx] for k, d in self.datasets.items()}
         return tuple(d[idx] for d in self.datasets)
+
+    def __getitems__(self, indices):
+        named = isinstance(self.datasets, dict)
+        parents = self.datasets.values() if named else self.datasets
+        columns = []
+        for dataset in parents:
+            fetch = getattr(dataset, "__getitems__", None)
+            items = fetch(indices) if callable(fetch) else [dataset[i] for i in indices]
+            if len(items) != len(indices):
+                raise ValueError(
+                    f"Nested dataset's output size mismatch. Expected {len(indices)}, got {len(items)}"
+                )
+            columns.append(items)
+        rows = zip(*columns)
+        return [dict(zip(self.datasets, row)) for row in rows] if named else list(rows)
 
 
 _SamplerT = _typing_data.TypeVar("_SamplerT", covariant=True)
@@ -448,7 +482,6 @@ class _SubsetRandomSampler(_Sampler):
 
 class _WeightedRandomSampler(_Sampler):
     def __init__(self, weights, num_samples, replacement=True, generator=None):
-        import numpy as _np
         if not isinstance(num_samples, int) or isinstance(num_samples, bool) or num_samples <= 0:
             raise ValueError(
                 f"num_samples should be a positive integer value, but got num_samples={num_samples}"
@@ -457,34 +490,43 @@ class _WeightedRandomSampler(_Sampler):
             raise ValueError(
                 f"replacement should be a boolean value, but got replacement={replacement}"
             )
-        if hasattr(weights, "numpy"):
-            w = _np.asarray(weights.detach().cpu().numpy() if hasattr(weights, "detach") else weights.numpy(), dtype=_np.float64)
-        else:
-            w = _np.asarray(list(weights), dtype=_np.float64)
-        if w.ndim != 1:
-            raise ValueError("weights should be a 1d sequence")
-        if w.size == 0 or not _np.all(_np.isfinite(w)) or _np.any(w < 0) or float(w.sum()) <= 0.0:
-            raise RuntimeError(
-                "invalid multinomial distribution (weights must be non-negative, finite, and have positive sum)"
+        if isinstance(weights, str):
+            raise TypeError("new(): invalid data type 'str'")
+        if weights is None:
+            raise TypeError("must be real number, not NoneType")
+        torch = _torch_ns()
+        self.weights = torch.as_tensor(weights, dtype=torch.float64)
+        if self.weights.ndim != 1:
+            raise ValueError(
+                f"weights should be a 1d sequence but given weights have shape {tuple(self.weights.shape)}"
             )
-        if not replacement and num_samples > int(_np.count_nonzero(w > 0)):
-            raise RuntimeError(
-                "cannot sample more elements without replacement than positive weights"
-            )
-        self.weights = w
-        self.num_samples = int(num_samples)
-        self.replacement = bool(replacement)
+        self.num_samples = num_samples
+        self.replacement = replacement
         self.generator = generator
 
     def __iter__(self):
-        torch_ns = _torch_ns()
-        w_tensor = torch_ns.tensor(self.weights, dtype=torch_ns.float64, device="cpu")
-        idx = torch_ns.multinomial(
-            w_tensor, self.num_samples,
-            replacement=self.replacement,
-            generator=self.generator,
-        )
-        return iter(int(i) for i in idx.tolist())
+        # Native multinomial does not validate probability values. Check the
+        # current Tensor here so edits made after construction are respected.
+        import numpy as np
+        if not self.replacement and self.num_samples > len(self.weights):
+            raise RuntimeError("cannot sample n_sample > prob_dist.size(-1) samples without replacement")
+        weights = self.weights.detach().cpu().numpy()
+        single_or_unique = self.num_samples == 1 or not self.replacement
+        if not weights.size and single_or_unique:
+            raise RuntimeError(
+                "min(): Expected reduction dim to be specified for input.numel() == 0. "
+                "Specify the reduction dim with the 'dim' argument."
+            )
+        if not np.isfinite(weights).all() or (weights < 0).any():
+            if single_or_unique:
+                raise RuntimeError("probability tensor contains either `inf`, `nan` or element < 0")
+            reason = "< 0" if (weights < 0).any() else "= infinity or NaN"
+            raise RuntimeError(f"invalid multinomial distribution (encountering probability entry {reason})")
+        if not weights.any():
+            raise RuntimeError("invalid multinomial distribution (sum of probabilities <= 0)")
+        indices = _torch_ns().multinomial(
+            self.weights, self.num_samples, replacement=self.replacement, generator=self.generator)
+        yield from indices.tolist()
 
     def __len__(self):
         return self.num_samples
@@ -626,7 +668,7 @@ def _collate_cpu_tensors(batch, g):
         return None
     dtype = first.dtype
     name = _jittor_dtype_name(dtype)
-    if name not in _COLLATE_DTYPES:
+    if name != "bool" and name not in _COLLATE_DTYPES:
         return None
     # Parallel concat wins for large samples in smaller batches.
     large = first.numel() * np.dtype(name).itemsize > 256 * 1024
@@ -651,6 +693,10 @@ def _collate_cpu_tensors(batch, g):
     if large:
         out = view(g.empty((len(batch), *shape), device="cpu", dtype=name))
     values = np.stack([view(value) for value in batch], out=out)
+    if name == "bool":
+        # Own the completed rows before their NumPy backing arrays can be
+        # recycled. NumPy does not consistently export bool via DLPack.
+        return g.from_numpy(values)
     return g.Tensor(jt.from_dlpack(values, copy=False).stop_grad())
 
 
@@ -663,7 +709,15 @@ def _collate_tensor_fn(batch, *, collate_fn_map=None):
             return result
     from ..frontend import tensor_frontend
     with tensor_frontend(g.Var, default_placement=False):
-        result = jt.stack(list(batch), dim=0)
+        dtype = batch[0].dtype
+        for index, value in enumerate(batch[1:], 1):
+            if not isinstance(value, jt.Var):
+                raise TypeError(
+                    f"expected Tensor as element {index} in argument 0, but got {type(value).__name__}"
+                )
+            if value.dtype != dtype:
+                dtype = g.promote_types(dtype, value.dtype)
+        result = jt.stack([v if v.dtype == dtype else v.to(dtype=dtype) for v in batch], dim=0)
         if not any(value.requires_grad for value in batch):
             result.requires_grad_(False)
         return result
@@ -692,6 +746,57 @@ def _signal_set_SIGCHLD_handler():
     _SIGCHLD_HANDLER_SET = True
 
 
+def _rebuild_mapping(source, values):
+    try:
+        if isinstance(source, MutableMapping):
+            result = _copy_data.copy(source)
+            result.update(values)
+            return result
+        return type(source)(values)
+    except TypeError:
+        # Some read-only containers have no constructor accepting a dict.
+        return values
+
+
+def _rebuild_sequence(source, values):
+    if isinstance(source, tuple):
+        return type(source)(*values) if hasattr(source, "_fields") else values
+    try:
+        if isinstance(source, MutableSequence):
+            result = _copy_data.copy(source)
+            for i, value in enumerate(values):
+                result[i] = value
+            return result
+        return type(source)(values)
+    except TypeError:
+        # For example, range cannot be reconstructed from a list.
+        return values
+
+
+def _default_convert(value):
+    import numpy as np
+    if isinstance(value, (jt.Var, str)):
+        return value
+    if isinstance(value, np.ndarray) and value.dtype.kind in "SUO":
+        return value
+    if isinstance(value, np.bytes_):
+        raise TypeError("new(): invalid data type 'numpy.bytes_'")
+    if isinstance(value, (np.ndarray, np.generic)):
+        return _torch_ns().as_tensor(value)
+    if isinstance(value, Mapping):
+        return _rebuild_mapping(value, {key: _default_convert(value[key]) for key in value})
+    if isinstance(value, Sequence) and not isinstance(value, bytes):
+        return _rebuild_sequence(value, [_default_convert(item) for item in value])
+    return value
+
+
+def _collate_error(found):
+    return TypeError(
+        "default_collate: batch must contain tensors, numpy arrays, numbers, "
+        f"dicts or lists; found {found}"
+    )
+
+
 def _default_collate(batch):
     from ..tensor_state import compatibility_owner
     g = compatibility_owner(jt)
@@ -712,7 +817,14 @@ def _default_collate(batch):
                 return collate_map[cls](batch, collate_fn_map=collate_map)
     if isinstance(elem, jt.Var):
         return _collate_tensor_fn(batch)
+    if isinstance(elem, (str, bytes)):
+        return batch
     if isinstance(elem, (_np.ndarray, _np.generic)):
+        if elem.dtype.kind in "SUO":
+            raise _collate_error(elem.dtype)
+        if any(not isinstance(v, (_np.ndarray, _np.generic))
+               or v.dtype != elem.dtype or v.shape != elem.shape for v in batch):
+            return _collate_tensor_fn([g.as_tensor(v) for v in batch])
         values = _np.stack(batch)
         if (_cpu_collate_allowed(g) and type(values) is _np.ndarray
                 and values.dtype.name in _COLLATE_DTYPES and values.dtype.isnative
@@ -723,27 +835,23 @@ def _default_collate(batch):
             # Only transfer the fresh stack allocation, never a sample's storage.
             return g.Tensor(jt.from_dlpack(values, copy=False).stop_grad())
         return g.as_tensor(values, dtype=_jittor_dtype_name(values.dtype)).requires_grad_(False)
-    if isinstance(elem, bool):
-        return g.as_tensor(batch, dtype=g.bool).requires_grad_(False)
-    if isinstance(elem, type(0)):
-        return g.as_tensor(batch, dtype=g.int64).requires_grad_(False)
-    if isinstance(elem, type(0.0)):
+    if isinstance(elem, int):
+        return g.as_tensor(batch).requires_grad_(False)
+    if isinstance(elem, float):
         return g.as_tensor(batch, dtype=g.float64).requires_grad_(False)
-    if isinstance(elem, (tuple, list)):
-        it = iter(batch)
-        elem_size = len(next(it))
-        if not all(len(item) == elem_size for item in it):
+    if isinstance(elem, Mapping):
+        return _rebuild_mapping(elem, {k: _default_collate([d[k] for d in batch]) for k in elem})
+    if isinstance(elem, Sequence):
+        if not all(len(item) == len(elem) for item in batch):
             raise RuntimeError("each element in list of batch should be of equal size")
-        transposed = list(zip(*batch))
-        if isinstance(elem, tuple) and hasattr(elem, "_fields"):
-            return type(elem)(*(_default_collate(list(items)) for items in transposed))
-        return [_default_collate(list(items)) for items in transposed]
-    if isinstance(elem, dict):
-        return {key: _default_collate([d[key] for d in batch]) for key in elem}
-    return batch
+        return _rebuild_sequence(elem, [_default_collate(items) for items in zip(*batch)])
+    raise _collate_error(type(elem))
 
 
 class _BaseDataLoaderIter:
+    def __len__(self):
+        return len(self._loader._index_sampler)
+
     def __iter__(self):
         return self
 
@@ -904,56 +1012,62 @@ def _should_use_process_workers(loader):
     return True
 
 
-class _SerialIterableWorkerPool:
-    """Per-worker isolated iterators for serial multi-worker IterableDataset fallback."""
+# These three default streams belong to the process. Keep a snapshot for
+# each logical worker and switch only while the caller is waiting for a batch.
+_fallback_rng_lock = _threading_data.RLock()
 
-    def __init__(self, loader, num_workers, base_seed):
-        self._loader = loader
-        self._workers = []
-        self._rr = 0
-        for wid in range(num_workers):
-            ds = _copy_worker_dataset(loader.dataset)
-            info = _WorkerInfo(wid, num_workers, base_seed + wid, ds)
-            self._workers.append([info, None, False])  # [info, dataset_iter, inited]
 
-    def next_batch(self):
-        while self._workers:
-            idx = self._rr % len(self._workers)
-            entry = self._workers[idx]
-            info = entry[0]
-            prev = getattr(_worker_state, "info", None)
-            _worker_state.info = info
+def _rng_snapshot():
+    import numpy as np
+    return jt.core.rng_state("cpu"), _random_data.getstate(), np.random.get_state()
+
+
+def _restore_rng(snapshot):
+    import numpy as np
+    cpu, python, numpy = snapshot
+    jt.core.set_rng_state("cpu", cpu)
+    _random_data.setstate(python)
+    np.random.set_state(numpy)
+
+
+class _FallbackWorker:
+    def __init__(self, loader, worker_id, base_seed):
+        self.info = _WorkerInfo(worker_id, loader.num_workers, base_seed + worker_id,
+                                _copy_worker_dataset(loader.dataset))
+        self.rng = None
+        self.fetcher = None
+
+    @contextmanager
+    def activate(self):
+        import numpy as np
+        with _fallback_rng_lock:
+            caller = _rng_snapshot()
+            previous = _get_worker_info()
+            _worker_state.info = self.info
             try:
-                if not entry[2]:
-                    entry[2] = True
-                    if self._loader.worker_init_fn is not None:
-                        self._loader.worker_init_fn(info.id)
-                    entry[1] = iter(info.dataset)
-                ds_iter = entry[1]
-                if self._loader.batch_size is None:
-                    try:
-                        sample = next(ds_iter)
-                    except StopIteration:
-                        self._workers.pop(idx)
-                        continue
-                    batch = self._loader.collate_fn(sample)
+                if self.rng is None:
+                    seed = self.info.seed
+                    jt.core.rng_manual_seed("cpu", seed)
+                    _random_data.seed(seed)
+                    np.random.seed(seed % (2 ** 32))
                 else:
-                    bs = int(self._loader.batch_size)
-                    values = []
-                    for _ in range(bs):
-                        try:
-                            values.append(next(ds_iter))
-                        except StopIteration:
-                            break
-                    if not values or (self._loader.drop_last and len(values) < bs):
-                        self._workers.pop(idx)
-                        continue
-                    batch = self._loader.collate_fn(values)
-                self._rr = (idx + 1) % max(1, len(self._workers))
-                return batch
+                    _restore_rng(self.rng)
+                try:
+                    yield
+                finally:
+                    self.rng = _rng_snapshot()
             finally:
-                _worker_state.info = prev
-        raise StopIteration
+                _worker_state.info = previous
+                _restore_rng(caller)
+
+    def fetch(self, loader, indices):
+        with self.activate():
+            if not loader._iterable_dataset:
+                return _fetch_batch(loader, indices)
+            if self.fetcher is None:
+                self.fetcher = _IterableDatasetFetcher(
+                    self.info.dataset, loader._auto_collation, loader.collate_fn, loader.drop_last)
+            return self.fetcher.fetch(indices)
 
 
 class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
@@ -969,62 +1083,50 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
     def __init__(self, loader):
         self._loader = loader
         self._batch_iter = iter(loader.batch_sampler) if not loader._iterable_dataset else None
-        self._num_workers = max(1, int(loader.num_workers or 0))
-        prefetch = loader.prefetch_factor
-        self._prefetch = max(1, int(prefetch if prefetch else 2))
-        self._timeout = float(loader.timeout or 0) or None
-        self._pending = _collections_data.deque()
+        self._num_workers = loader.num_workers
+        self._timeout = float(loader.timeout) or None
         self._pool = None
         self._process_pool = None
-        self._iterable_workers = None
-        # None until the first batch decides between process, thread, and serial.
+        self._workers = []
         self._serial = None
-        self._base_seed = 0
-        self._worker0_info = None
-        self._worker0_inited = False
-        try:
-            self._base_seed = int(jt.get_seed())
-        except EXPECTED as exc:
-            swallowed("torch/installers/data.py __init__: base_seed = int(jt.get_seed())", exc)
-            self._base_seed = 0
+        # Build a positive 63-bit seed from draws within randint's exact
+        # integer range. An explicit generator owns these draws as in Torch.
+        torch = _torch_ns()
+        high, middle, low = torch.randint(
+            0, 1 << 21, (3,), generator=loader.generator, dtype=torch.int64, device="cpu"
+        ).tolist()
+        self._base_seed = (high << 42) | (middle << 21) | low
 
-    def _with_worker0(self, fn, *args, run_init=False):
-        prev_worker = getattr(_worker_state, "info", None)
-        if self._worker0_info is None:
-            ds = _copy_worker_dataset(self._loader.dataset)
-            self._worker0_info = _WorkerInfo(
-                0, self._num_workers, self._base_seed, ds)
-        _worker_state.info = self._worker0_info
-        try:
-            if run_init and not self._worker0_inited:
-                self._worker0_inited = True
-                if self._loader.worker_init_fn is not None:
-                    self._loader.worker_init_fn(0)
-            return fn(*args)
-        finally:
-            _worker_state.info = prev_worker
+    def _reset_fallback(self):
+        self._active = list(self._workers)
+        self._next_worker = 0
+        for worker in self._active:
+            worker.fetcher = None
 
-    def _start_pool(self, fill=True):
-        worker_id_counter = _itertools_data.count()
-        self._pool = _futures_data.ThreadPoolExecutor(
-            max_workers=self._num_workers,
-            thread_name_prefix="jt-dataloader",
-            initializer=_init_worker,
-            initargs=(self._loader, self._base_seed, worker_id_counter))
-        _stub_policy_data.degraded(
-            "torch.utils.data.DataLoader(num_workers>0)",
-            "batches are prefetched by %d worker THREADS rather than "
-            "worker processes" % self._num_workers,
-            "Datasets holding jittor Vars cannot be forked; "
-            "pass num_workers=0 for strictly serial fetching.")
-        if fill:
-            self._fill()
-
-    def _fetch(self, batch_indices):
-        return _fetch_batch(self._loader, batch_indices)
-
-    def _fetch_with_worker_info(self, batch_indices):
-        return _fetch_batch(self._loader, batch_indices), _get_worker_info()
+    def _fallback_batch(self, indices):
+        while self._active:
+            index = self._next_worker % len(self._active)
+            worker = self._active[index]
+            try:
+                if self._pool is None:
+                    batch = worker.fetch(self._loader, indices)
+                else:
+                    future = self._pool.submit(worker.fetch, self._loader, indices)
+                    batch = future.result(timeout=self._timeout)
+            except _futures_data.TimeoutError:
+                self._shutdown()
+                raise RuntimeError(
+                    f"DataLoader timed out after {self._timeout} seconds waiting for a worker batch"
+                ) from None
+            except StopIteration:
+                if not self._loader._iterable_dataset:
+                    raise
+                self._active.pop(index)
+                self._next_worker = index
+                continue
+            self._next_worker = index + 1
+            return batch
+        raise StopIteration
 
     def _decide(self):
         """Select process, thread, or serial mode and produce the first batch."""
@@ -1038,9 +1140,16 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
                 except StopIteration:
                     self._serial = True
                     raise
+            indices = self._batch_iter
+            if indices is not None and not self._loader.in_order:
+                # Relaxed ordering can dispatch several batches before we know
+                # whether the first result can be transported. Keep a replay
+                # cursor until we can commit to the process path.
+                from itertools import tee
+                indices, self._batch_iter = tee(indices)
             try:
                 self._process_pool = ProcessPrefetch(
-                    self._loader, self._batch_iter, self._base_seed,
+                    self._loader, indices, self._base_seed,
                     first_indices=first_indices)
             except (TypeError, _pickle.PicklingError, AttributeError):
                 if self._process_pool is not None:
@@ -1049,6 +1158,7 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
             else:
                 try:
                     batch = next(self._process_pool)
+                    self._batch_iter = indices
                     self._serial = False
                     return batch
                 except StopIteration:
@@ -1061,104 +1171,45 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
                         self._process_pool.close()
                         self._process_pool = None
 
-        if self._loader._iterable_dataset:
-            self._iterable_workers = _SerialIterableWorkerPool(
-                self._loader, self._num_workers, self._base_seed)
-            batch = self._iterable_workers.next_batch()
-            self._serial = True
-            if _contains_jittor_var(batch):
-                _stub_policy_data.degraded(
-                    "torch.utils.data.DataLoader(num_workers>0)",
-                    "background fetching is disabled because the pipeline builds "
-                    "jittor Vars, and jittor's graph is single-threaded",
-                    "fetch and collate on the training thread; jittor does not "
-                    "support building its graph on more than one Python thread.")
-            return batch
-
-        if first_indices is None:
-            try:
-                first_indices = next(self._batch_iter)
-            except StopIteration:
-                self._serial = True
-                raise
-
-        # When process workers were not selected and default_collate is active,
-        # default_collate materializes jittor Vars for numbers/arrays/tensors.
-        # Route directly to serial mode BEFORE calling worker_init_fn so the
-        # user initializer runs once on the same worker state used for every batch.
-        if self._loader.collate_fn is _default_collate:
-            batch = self._with_worker0(self._fetch, first_indices, run_init=True)
-            if _contains_jittor_var(batch):
-                self._serial = True
-                _stub_policy_data.degraded(
-                    "torch.utils.data.DataLoader(num_workers>0)",
-                    "background fetching is disabled because the pipeline builds "
-                    "jittor Vars, and jittor's graph is single-threaded",
-                    "fetch and collate on the training thread; jittor does not "
-                    "support building its graph on more than one Python thread.")
-                return batch
-            # Pure non-Var batch (e.g. strings) with default_collate: stay serial
-            # if worker_init_fn already ran so worker 0 is not re-initialized.
-            if self._loader.worker_init_fn is not None:
-                self._serial = True
-                return batch
-            self._serial = False
-            self._start_pool()
-            return batch
-
+        self._workers = [
+            _FallbackWorker(self._loader, wid, self._base_seed) for wid in range(self._num_workers)
+        ]
+        self._reset_fallback()
         if self._loader.worker_init_fn is not None:
-            self._start_pool(fill=False)
-            future = self._pool.submit(self._fetch_with_worker_info, first_indices)
-            try:
-                batch, worker_info = future.result(timeout=self._timeout)
-            except _futures_data.TimeoutError:
-                self._shutdown()
-                raise RuntimeError(
-                    "DataLoader timed out after %s seconds waiting for a "
-                    "worker batch" % self._timeout)
-            if _contains_jittor_var(batch):
-                pool = self._pool
-                self._pool = None
-                pool.shutdown(wait=True)
-                # Preserve the initialized worker state so subsequent serial
-                # batches reuse it without re-running worker_init_fn.
-                if worker_info is not None:
-                    self._worker0_info = worker_info
-                    self._worker0_inited = True
-                self._serial = True
-                _stub_policy_data.degraded(
-                    "torch.utils.data.DataLoader(num_workers>0)",
-                    "background fetching is disabled because the pipeline builds "
-                    "jittor Vars, and jittor's graph is single-threaded",
-                    "fetch and collate on the training thread; jittor does not "
-                    "support building its graph on more than one Python thread.")
-                return batch
-            self._serial = False
-            self._fill()
-            return batch
+            # Initialize even those workers that receive no indices in a short epoch.
+            for worker in self._workers:
+                with worker.activate():
+                    self._loader.worker_init_fn(worker.info.id)
 
-        batch = self._with_worker0(self._fetch, first_indices)
+        # Probe on the caller thread because a custom collator may build Vars.
+        self._serial = True
+        if self._loader._iterable_dataset:
+            return self._next_iterable()
+        if first_indices is None:
+            first_indices = next(self._batch_iter)
+        batch = self._fallback_batch(first_indices)
         if _contains_jittor_var(batch):
-            self._serial = True
             _stub_policy_data.degraded(
                 "torch.utils.data.DataLoader(num_workers>0)",
                 "background fetching is disabled because the pipeline builds "
                 "jittor Vars, and jittor's graph is single-threaded",
                 "fetch and collate on the training thread; jittor does not "
                 "support building its graph on more than one Python thread.")
-            return batch
-        self._serial = False
-        self._start_pool()
+        else:
+            # Prefetching across a yield would expose the worker RNG to the
+            # training loop. Only isolated processes can prefetch safely.
+            self._serial = False
+            self._pool = _futures_data.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="jt-dataloader")
+            _stub_policy_data.degraded(
+                "torch.utils.data.DataLoader(num_workers>0)",
+                "worker THREADS share process RNGs, so fallback batches run one at a time",
+                "use process-compatible data and the default context for parallel prefetch.")
         return batch
 
-    def _fill(self):
-        want = self._num_workers * self._prefetch
-        while len(self._pending) < want:
-            try:
-                batch_indices = next(self._batch_iter)
-            except StopIteration:
-                return
-            self._pending.append(self._pool.submit(self._fetch, batch_indices))
+    def _next_iterable(self):
+        size = self._loader.batch_size
+        return self._fallback_batch(None if size is None else range(size))
 
     def __next__(self):
         if self._serial is None:
@@ -1173,26 +1224,21 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
             except BaseException:
                 self._shutdown()
                 raise
-        if self._serial:
-            if self._iterable_workers is not None:
-                return self._iterable_workers.next_batch()
-            batch_indices = next(self._batch_iter)
-            return self._with_worker0(self._fetch, batch_indices, run_init=True)
-        if not self._pending:
-            self._shutdown()
-            raise StopIteration
-        future = self._pending.popleft()
+        if self._loader._iterable_dataset:
+            return self._next_iterable()
         try:
-            batch = future.result(timeout=self._timeout)
-        except _futures_data.TimeoutError:
+            indices = next(self._batch_iter)
+        except StopIteration:
             self._shutdown()
-            raise RuntimeError(
-                "DataLoader timed out after %s seconds waiting for a "
-                "worker batch" % self._timeout)
-        self._fill()
-        return batch
+            raise
+        return self._fallback_batch(indices)
 
-    def _reset_process_epoch(self):
+    def _reset_epoch(self):
+        if self._workers:
+            if not self._loader._iterable_dataset:
+                self._batch_iter = iter(self._loader.batch_sampler)
+            self._reset_fallback()
+            return True
         pool = self._process_pool
         if pool is None or not pool.persistent:
             return False
@@ -1230,24 +1276,12 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
             swallowed("torch/installers/data.py __del__: pool = getattr(self, '_pool', None)", exc)
 
 
-_worker_ids = _itertools_data.count()
+class _DatasetKind:
+    Map = 0
+    Iterable = 1
 
 
-def _init_worker(loader, base_seed, worker_id_counter=None):
-    worker_id = (
-        next(worker_id_counter)
-        if worker_id_counter is not None
-        else next(_worker_ids)
-    ) % max(1, int(loader.num_workers or 1))
-    worker_dataset = _copy_worker_dataset(loader.dataset)
-    _worker_state.info = _WorkerInfo(
-        worker_id, int(loader.num_workers or 0),
-        base_seed + worker_id, worker_dataset)
-    if loader.worker_init_fn is not None:
-        loader.worker_init_fn(worker_id)
-
-
-class _DataLoader:
+class DataLoader:
     @classmethod
     def __class_getitem__(cls, item):
         return cls
@@ -1262,21 +1296,57 @@ class _DataLoader:
         from multiprocessing.context import BaseContext
         if multiprocessing_context is None:
             self._multiprocessing_context = None
+        elif self.num_workers == 0:
+            raise ValueError(
+                "multiprocessing_context can only be used with multi-process loading "
+                "(num_workers > 0), but got num_workers=0"
+            )
         elif isinstance(multiprocessing_context, str):
+            methods = _mp.get_all_start_methods()
+            if multiprocessing_context not in methods:
+                raise ValueError(
+                    f"multiprocessing_context option should specify a valid start method in {methods}, "
+                    f"but got multiprocessing_context={multiprocessing_context!r}"
+                )
             self._multiprocessing_context = _mp.get_context(multiprocessing_context)
         elif isinstance(multiprocessing_context, BaseContext):
             self._multiprocessing_context = multiprocessing_context
         else:
             raise TypeError(
-                "multiprocessing_context option should be a string, a multiprocessing "
-                f"context, or None, got {type(multiprocessing_context).__name__}"
+                "multiprocessing_context option should be a valid context object or a string "
+                f"specifying the start method, but got multiprocessing_context={multiprocessing_context}"
             )
 
-    def __init__(self, dataset, batch_size=1, shuffle=False, sampler=None,
+    @property
+    def _index_sampler(self):
+        return self.batch_sampler if self._auto_collation else self.sampler
+
+    def __init__(self, dataset, batch_size=1, shuffle=None, sampler=None,
                  batch_sampler=None, num_workers=0, collate_fn=None,
                  pin_memory=False, drop_last=False, timeout=0,
-                 worker_init_fn=None, generator=None, prefetch_factor=None,
-                 persistent_workers=False, **kwargs):
+                 worker_init_fn=None, multiprocessing_context=None, generator=None, *,
+                 prefetch_factor=None, persistent_workers=False, pin_memory_device="",
+                 in_order=True):
+        if num_workers < 0:
+            raise ValueError(
+                "num_workers option should be non-negative; use num_workers=0 to disable multiprocessing."
+            )
+        if timeout < 0:
+            raise ValueError("timeout option should be non-negative")
+        if num_workers == 0 and prefetch_factor is not None:
+            raise ValueError(
+                "prefetch_factor option could only be specified in multiprocessing."
+                "let num_workers > 0 to enable multiprocessing, otherwise set prefetch_factor to None."
+            )
+        if num_workers > 0 and prefetch_factor is None:
+            prefetch_factor = 2
+        elif prefetch_factor is not None and prefetch_factor < 0:
+            raise ValueError("prefetch_factor option should be non-negative")
+        if persistent_workers and num_workers == 0:
+            raise ValueError("persistent_workers option needs num_workers > 0")
+
+        self.num_workers = num_workers
+        self.multiprocessing_context = multiprocessing_context
         self.dataset = dataset
         self._iterable_dataset = (
             isinstance(dataset, _IterableDataset)
@@ -1318,14 +1388,13 @@ class _DataLoader:
         self._auto_collation = (batch_sampler is not None) or (batch_size is not None)
         self.batch_size = batch_size
         self.drop_last = drop_last
-        self.num_workers = num_workers
+        self._dataset_kind = _DatasetKind.Iterable if self._iterable_dataset else _DatasetKind.Map
+        self.in_order = in_order
+        self.pin_memory_device = pin_memory_device
         self.pin_memory = pin_memory
         self.timeout = timeout
         self.prefetch_factor = prefetch_factor
         self.persistent_workers = persistent_workers
-        self._multiprocessing_context = None
-        self.multiprocessing_context = kwargs.get("multiprocessing_context", None)
-        self.shuffle = shuffle
         self.collate_fn = (collate_fn if collate_fn is not None else
                            (_default_collate if self._auto_collation else _default_convert))
         self.worker_init_fn = worker_init_fn
@@ -1344,13 +1413,23 @@ class _DataLoader:
             self.batch_sampler = (_UnbatchedSampler(self.sampler) if batch_size is None
                                   else _BatchSampler(self.sampler, batch_size, drop_last))
         self._iterator = None
+
     def __iter__(self):
-        if int(self.num_workers or 0) > 0:
+        if self.pin_memory and self.pin_memory_device:
+            warnings.warn(
+                "pin_memory_device is deprecated, the current accelerator will be used as the device,"
+                f"ignore pin_memory_device='{self.pin_memory_device}'.", stacklevel=2,
+            )
+        if self.num_workers > 0:
+            if self.prefetch_factor <= 0:
+                raise AssertionError("prefetch_factor must be greater than 0 for MultiProcessingDataLoaderIter")
             if (self.persistent_workers and isinstance(self._iterator, _MultiProcessingDataLoaderIter)
-                    and self._iterator._reset_process_epoch()):
+                    and self._iterator._reset_epoch()):
                 return self._iterator
             self._iterator = _MultiProcessingDataLoaderIter(self)
         else:
+            if self.timeout != 0:
+                raise AssertionError("timeout must be 0 for single-process loading")
             self._iterator = _SingleProcessDataLoaderIter(self)
         return self._iterator
     def __len__(self):
@@ -1360,6 +1439,11 @@ class _DataLoader:
 
     def check_worker_number_rationality(self):
         return None
+
+
+# Keep the installer alias while exposing the public constructor name in
+# Python's signature and unexpected-keyword errors.
+_DataLoader = DataLoader
 
 
 class _BaseDatasetFetcher:
@@ -1464,7 +1548,7 @@ def _worker_loop(dataset_kind, dataset, index_queue, data_queue, done_event,
     import queue as _queue
     if init_fn is not None:
         init_fn(worker_id)
-    fetcher_cls = _MapDatasetFetcher if dataset_kind == 1 else _IterableDatasetFetcher
+    fetcher_cls = _MapDatasetFetcher if dataset_kind == _DatasetKind.Map else _IterableDatasetFetcher
     fetcher = fetcher_cls(dataset, auto_collation, collate_fn, drop_last)
     while True:
         try:
@@ -1715,10 +1799,6 @@ def checkpoint_sequential(functions, segments, input, use_reentrant=None, **kwar
         input = _checkpoint(segment(functions[start:start + size]), input,
                             use_reentrant=use_reentrant, preserve_rng_state=preserve)
     return segment(functions[end:])(input)
-
-
-def _default_convert(value):
-    return value
 
 
 def _is_stateful_component(value):
@@ -2024,10 +2104,9 @@ for _name, _implementation in _DATA_APIS.items():
     register_fidelity(
         "torch.utils.data." + _name, _implementation, Fidelity.APPROXIMATE,
         "Ordered batching; on Linux CPU/CUDA builds detached contiguous CPU Tensor batches use isolated "
-        "CPU processes with default/spawn context, after a caller-thread first batch. "
-        "Pure Python batches use threads; other Tensor batches stay serial. "
-        "default_convert preserves its input; pinned memory, persistent process workers "
-        "and complete Torch worker semantics are not provided",
+        "CPU processes with default/spawn context. Fallback workers share process RNGs "
+        "and fetch one batch at a time. Pinned memory and complete Torch worker "
+        "semantics are not provided",
     )
 register_fidelity(
     "torch.utils.checkpoint.checkpoint", _checkpoint, Fidelity.APPROXIMATE,
@@ -2067,6 +2146,7 @@ def install(ctx):
         _duw = _types2.ModuleType("torch.utils.data._utils.worker")
         _duf = _types2.ModuleType("torch.utils.data._utils.fetch")
         _duc.default_collate = _default_collate
+        _duc.default_convert = _default_convert
         _duc.collate_tensor_fn = _collate_tensor_fn
         _collate_map = dict(_DEFAULT_COLLATE_FN_MAP)
         if hasattr(g, "Tensor"):
@@ -2117,8 +2197,9 @@ def install(ctx):
         _dataloader_mod.DataLoader = _DataLoader
         _dataloader_mod.IterableDataset = _data.IterableDataset
         _dataloader_mod.default_collate = _default_collate
+        _dataloader_mod.default_convert = _default_convert
         _dataloader_mod._collate_fn_t = _COLLATE_FN_T
-        _dataloader_mod._DatasetKind = type("_DatasetKind", (), {"Iterable": 0, "Map": 1})
+        _dataloader_mod._DatasetKind = _DatasetKind
         _dataloader_mod._InfiniteConstantSampler = _InfiniteConstantSampler
         _dataloader_mod._BaseDataLoaderIter = _BaseDataLoaderIter
         _dataloader_mod._SingleProcessDataLoaderIter = _SingleProcessDataLoaderIter

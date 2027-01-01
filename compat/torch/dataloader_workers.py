@@ -1,4 +1,4 @@
-"""Ordered CPU process prefetch for batches that contain frontend tensors."""
+"""CPU process prefetch for batches that contain frontend tensors."""
 import importlib
 import os
 import queue
@@ -65,6 +65,7 @@ class ProcessPrefetch:
         self.maximum = self._num_workers * max(1, int(loader.prefetch_factor or 2))
         self.timeout = float(loader.timeout or 0)
         self.persistent = bool(loader.persistent_workers)
+        self.in_order = loader.in_order
         self.results = queue.Queue()
         self.pending = {}
         self.current = self.sent = self.active = 0
@@ -116,6 +117,8 @@ class ProcessPrefetch:
                 self.active = 1
             else:
                 self._primed = True
+                self._fill()
+            if not self.in_order and not self._primed:
                 self._fill()
         except BaseException:
             self.close()
@@ -270,7 +273,7 @@ class ProcessPrefetch:
                     raise StopIteration
                 if deadline is None and self.timeout:
                     deadline = time.monotonic() + self.timeout
-                while self.current not in self.pending:
+                while (self.current not in self.pending if self.in_order else not self.pending):
                     remaining = .25 if deadline is None else min(.25, deadline - time.monotonic())
                     if remaining <= 0:
                         raise RuntimeError('DataLoader timed out after %s seconds' % self.timeout)
@@ -297,8 +300,11 @@ class ProcessPrefetch:
                         if wid is not None:
                             self._exhausted_workers.add(wid)
                     self.pending[frame.index] = frame
-                frame = self.pending.pop(self.current)
-                self._worker_of_req.pop(self.current, None)
+                # Dict insertion order records completion order, including
+                # responses collected during worker initialization.
+                request = self.current if self.in_order else next(iter(self.pending))
+                frame = self.pending.pop(request)
+                self._worker_of_req.pop(request, None)
                 self.current += 1
                 self.active -= 1
                 if not self._primed:

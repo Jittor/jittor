@@ -16,12 +16,13 @@ Combine samples field by field into one batch. [`DataLoader`](torch-data-loader.
 
 | One sample or field | Default result |
 |---|---|
-| Tensor of shape `S` | Stacks along a new axis zero to form a tensor of shape `(B, *S)`. If no input requires gradients, the output also has gradients disabled. |
-| Numeric NumPy array or scalar | Applies `numpy.stack` and converts to a tensor matching the resulting NumPy dtype, with gradients disabled. |
-| Python `bool`, `int` or `float` | A tensor of shape `(B,)` with dtype `torch.bool`, `torch.int64` or `torch.float64`, respectively. |
-| Dictionary | Returns a dictionary by recursively batching the first sample's keys. Missing keys in later samples raise `KeyError`. Additional keys are ignored. |
-| List or ordinary tuple | Returns a list of fields batched recursively by position. Unequal lengths raise `RuntimeError`. Named tuples retain their type. |
-| Strings, bytes or objects with no matching rule | Returns the group of values unchanged. Custom objects may remain in a list. Provide a custom `collate_fn` if needed. |
+| Tensor of shape `S` | Stacks along a new leading axis to form `(B, *S)`. Mixed dtypes follow Torch promotion rules. |
+| Numeric NumPy array or scalar | Forms a tensor with the corresponding dtype. Mixed numeric arrays follow tensor promotion rules. |
+| Python `bool`, `int` or `float` | Homogeneous batches yield `torch.bool`, `torch.int64` and `torch.float64` respectively. For an integer or boolean first value, the whole batch determines the dtype. For example, `[1, 2.5]` uses the default floating dtype. |
+| Mapping | Batches the first sample’s keys recursively and preserves the mapping type when possible. Missing keys raise `KeyError`. |
+| Sequence | Batches each position recursively. Unequal lengths raise `RuntimeError`. Ordinary tuples and ranges become lists. Named tuples and reconstructible sequences keep their type. |
+| Strings or bytes | Returns the group unchanged. |
+| Unsupported objects or NumPy string and object arrays | Raises `TypeError`. Provide a custom `collate_fn` to handle these samples. |
 
 Native [`jittor.dataset.Dataset`](dataset.en.md) typically batches small Python integers and Python floats as `int32` and `float32`, respectively. Here both default to 64 bits. For `float32` features, return each feature vector as a tensor with that dtype.
 
