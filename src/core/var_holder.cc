@@ -6829,6 +6829,20 @@ ItemData VarHolder::item_without_migration() {
         refresh_conj_if_stale();
     var->require_storage("item");
     note_readback();
+    // A finished host scalar is already the public value. Avoid entering the
+    // executor/read-snapshot path for this common case, while retaining the
+    // full path whenever graph work, dynamic shape, or device storage remains.
+    if (!check_graph && !async_exec_inflight.load(std::memory_order_acquire)
+            && var->is_finished() && var->num == 1 && !var->has_dynamic_shape()
+            && var->mem_ptr && var->allocator && !var->allocator->is_cuda()
+            && !var->flag(VarFlags::_execution_failed)) {
+        ItemData data{};
+        data.dtype = var->dtype();
+        std::memcpy(&data.data, var->mem_ptr, data.dtype.dsize());
+        if (data.dtype == ns_float16 || data.dtype == ns_bfloat16)
+            cast_item_data(data);
+        return data;
+    }
     return read_item(false);
 }
 
@@ -7185,7 +7199,8 @@ bool use_scalar_read_cache(const Var* value, bool migrate) {
     return !migrate && runtime_flag_no_grad() && !keep_graph && !save_mem
         && value->placement.explicit_backend
         && (value->placement.device.backend == BackendId::Cuda
-            || value->placement.device.backend == BackendId::Rocm)
+            || value->placement.device.backend == BackendId::Rocm
+            || value->placement.device.backend == BackendId::Acl)
         && !graph_capture_active() && runtime_jit_policy().cuda_kernel_math == "strict";
 }
 

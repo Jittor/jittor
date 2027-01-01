@@ -1959,9 +1959,9 @@ def _zero_grad(self, set_to_none=True):
         from ...context import get_install_context
         frontend = get_install_context(jt).target_namespace
         if _grad_slot_protocol_intact(frontend, check_grad_setter=True):
-            view = parameters()
-            if view._try_fast_materialize():
-                params = view._items
+            # The native collector avoids constructing a Python ParameterList
+            # and its materialization wrapper on every training step.
+            params = _zero_grad_fast_params(self)
             canonical = (frontend.Tensor, frontend.nn.Parameter)
             if params is not None and _clear_module_grad_slots(params, canonical):
                 return None

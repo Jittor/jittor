@@ -273,7 +273,7 @@ bool extract_pending_host_f32(Var* v, float& out_f32) {
 #endif
 
 
-#if defined(IS_CUDA) && !defined(IS_COREX)
+#if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)
 namespace {
 
 PyObject* resolve_authentic_jittor_backend_module(PyObject* mod_name_obj, const char* mstr) {
@@ -466,9 +466,11 @@ bool is_vjp_seed_direct_tapes_fn(Op* op) {
 
 }  // namespace
 
-static bool forward_graph_is_pure_native_cuda(Var* root) {
+static bool forward_graph_is_pure_native_accelerator(Var* root) {
     if (!root || root->is_finished()) return true;
-    if (!runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
+    const BackendId expected_backend = accelerator_backend_id();
+    if (!runtime_use_cuda()
+            || (expected_backend != BackendId::Cuda && expected_backend != BackendId::Acl)
             || keep_graph || graph_capture_active() || state_capture_active()
             || save_mem || profiler_enable || step_trace_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0)
@@ -479,7 +481,7 @@ static bool forward_graph_is_pure_native_cuda(Var* root) {
     stack.reserve(64);
     // Vars and Ops are distinct Nodes. One epoch deduplicates both,
     // retaining the original bounds on each kind of graph node.
-    TraversalEpoch seen("grad_optional_prepare.cuda");
+    TraversalEpoch seen("grad_optional_prepare.accelerator");
     int var_count = 1, op_count = 0;
     auto first_op = [&](Op* op) {
         if (seen.marked(op)) return false;
@@ -534,6 +536,25 @@ static bool forward_graph_is_pure_native_cuda(Var* root) {
             return true;
         if (match_op(op, id_array, "array") && out_v && out_v->num == 1)
             return true;
+        if (expected_backend == BackendId::Acl) {
+            // ACL backend dispatch keeps these operations as named graph nodes.
+            // Admission remains guarded by placement, callback, meta, and
+            // control-dependency checks in the traversal above.
+            const char* name = op->name();
+            static constexpr const char* kAclPureNames[] = {
+                "embedding", "linear", "softmax", "layer_norm", "rms_norm",
+                "mapped_relu", "mapped_relu_bwd", "mapped_softmax",
+                "mapped_softmax_bwd", "mapped_layer_norm", "mapped_layer_norm_bwd",
+                "mapped_rms_norm", "mapped_matmul", "mapped_packed_matmul",
+                "mapped_gelu", "mapped_gelu_bwd", "mapped_concat", "mapped_conv2d",
+                "mapped_conv2d_bwd", "mapped_max_pool2d", "mapped_max_pool2d_bwd",
+                "acl_embedding", "acl_linear", "acl_softmax",
+                "acl_layer_norm", "acl_rms_norm", "acl_matmul", "acl_bmm",
+                "acl_convolution", "acl_conv2d", "acl_gather", "acl_reduce",
+            };
+            for (const char* allowed : kAclPureNames)
+                if (name && std::strcmp(name, allowed) == 0) return true;
+        }
         return false;
     };
     while (!stack.empty()) {
@@ -563,10 +584,11 @@ static bool forward_graph_is_pure_native_cuda(Var* root) {
                             || iv->grad_hook)
                         return false;
                     if (iv->is_finished()) {
-                        if (iv->num > 1 && (!iv->allocator || !iv->allocator->is_cuda()))
+                        if (iv->num > 1 && (!iv->allocator
+                                || allocation_device(iv->allocator).backend != expected_backend))
                             return false;
                     } else if (iv->placement.explicit_backend
-                               && iv->placement.device.backend != BackendId::Cuda) {
+                               && iv->placement.device.backend != expected_backend) {
                         return false;
                     }
                 }
@@ -576,12 +598,12 @@ static bool forward_graph_is_pure_native_cuda(Var* root) {
             }
             if (!is_builtin_backend_tapes_fn(op)) return false;
         } else if (match_op(op, id_code, "code")) {
-            if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Cuda)
+            if (v->placement.explicit_backend && v->placement.device.backend != expected_backend)
                 return false;
             if (builtin_code_vars.count(v) == 0)
                 return false;
         } else if (dynamic_cast<TapeOp*>(op) != nullptr) {
-            if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Cuda)
+            if (v->placement.explicit_backend && v->placement.device.backend != expected_backend)
                 return false;
             if (op->_inputs.size() >= 2) {
                 Var* body_v = nullptr;
@@ -598,7 +620,7 @@ static bool forward_graph_is_pure_native_cuda(Var* root) {
                 }
             }
         } else {
-            if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Cuda)
+            if (v->placement.explicit_backend && v->placement.device.backend != expected_backend)
                 return false;
             if (!op_allowed(op, v))
                 return false;
@@ -609,7 +631,9 @@ static bool forward_graph_is_pure_native_cuda(Var* root) {
                 if (!iv) continue;
                 if (iv->is_finished()) {
                     if (iv->is_meta || iv->flag(VarFlags::_execution_failed)) return false;
-                    if (iv->num > 1 && (!iv->allocator || !iv->allocator->is_cuda())) return false;
+                    if (iv->num > 1 && (!iv->allocator
+                            || allocation_device(iv->allocator).backend != expected_backend))
+                        return false;
                     continue;
                 }
                 if (!seen.marked(iv)) {
@@ -661,9 +685,9 @@ PyObject* grad_optional_prepare(VarHolder* loss,
     if (!has_meta && loss && loss->var && !loss->var->is_finished()
             && !graph_capture_active() && !state_capture_active()) {
         bool need_fwd_sync = retain_graph || create_graph;
-#if defined(IS_CUDA) && !defined(IS_COREX)
+#if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)
         if (!need_fwd_sync) {
-            need_fwd_sync = !forward_graph_is_pure_native_cuda(loss->var);
+            need_fwd_sync = !forward_graph_is_pure_native_accelerator(loss->var);
         }
 #else
         need_fwd_sync = true;

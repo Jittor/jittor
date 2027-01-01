@@ -227,18 +227,31 @@ bool is_explicit_pinned_host_allocator(const Allocator* allocator) {
 
 Allocator* get_pinned_host_allocator() {
 #ifdef HAS_ACCELERATOR
-    if (use_cuda_host_allocator && runtime_use_cuda()
-            && accelerator_backend_id() == BackendId::Cuda
-            && backend_ops(BackendId::Cuda).device_count() > 0) {
-        Allocator* raw = backend_raw_allocator(
-            {BackendId::Cpu, 0}, BackendMemoryKind::Pinned);
-        Allocator* pageable = backend_raw_allocator(
-            {BackendId::Cpu, 0}, BackendMemoryKind::Device);
-        if (raw && raw != pageable) {
-            Allocator* alloc = layered_allocator(raw, false, "explicit_pinned_host:");
-            record_explicit_pinned_host_allocator(alloc);
-            return alloc;
-        }
+    const BackendId accelerator = accelerator_backend_id();
+    if (!use_cuda_host_allocator || !runtime_use_cuda()
+            || (accelerator != BackendId::Cuda && accelerator != BackendId::Acl)
+            || backend_ops(accelerator).device_count() <= 0)
+        return nullptr;
+    static std::mutex pinned_allocator_mutex;
+    static Allocator* pinned_allocator = nullptr;
+    static BackendId cached_backend = BackendId::Cpu;
+    std::lock_guard<std::mutex> guard(pinned_allocator_mutex);
+    if (pinned_allocator && cached_backend == accelerator)
+        return pinned_allocator;
+    // ACL uses the same page-locked host allocation contract as CUDA. Keep
+    // this allocator opt-in, but make it available to every accelerator that
+    // can issue asynchronous host transfers. Previously ACL always returned
+    // pageable storage and paid an extra runtime staging copy.
+    Allocator* raw = backend_raw_allocator(
+        {BackendId::Cpu, 0}, BackendMemoryKind::Pinned);
+    Allocator* pageable = backend_raw_allocator(
+        {BackendId::Cpu, 0}, BackendMemoryKind::Device);
+    if (raw && raw != pageable) {
+        Allocator* alloc = layered_allocator(raw, false, "explicit_pinned_host:");
+        record_explicit_pinned_host_allocator(alloc);
+        pinned_allocator = alloc;
+        cached_backend = accelerator;
+        return pinned_allocator;
     }
 #endif
     return nullptr;

@@ -49,26 +49,35 @@ def exp(input):
         return result
 
 
-def pow(input, exponent):
+def pow(input, exponent, *, out=None):
     """Use the Tensor power's weak-scalar and result-type semantics."""
-    if not _CE_PROBED:
-        _probe_cuda_eager()
-    if _CE_BINARY is not None:
-        out = _CE_BINARY(input, exponent, 0)
-        if out is not None:
-            return out
+    if out is None:
+        if not _CE_PROBED:
+            _probe_cuda_eager()
+        if _CE_BINARY is not None:
+            res = _CE_BINARY(input, exponent, 0)
+            if res is not None:
+                return res
     import jittor as jt
     from ...context import get_install_context
     from ...frontend import tensor_frontend
     from ..tensor.method_api import _tensor_pow, _tensor_rpow
+    if out is not None and not isinstance(out, jt.Var):
+        raise TypeError(f"pow(): argument 'out' must be Tensor, not {type(out).__name__}")
     context = get_install_context(jt)
     like = input if isinstance(input, jt.Var) else exponent
     with tensor_frontend(context.state['Var'], like=like):
         if isinstance(input, jt.Var):
-            return _tensor_pow(input, exponent)
-        if isinstance(exponent, jt.Var):
-            return _tensor_rpow(exponent, input)
-        raise TypeError('pow expects at least one Tensor argument')
+            res = _tensor_pow(input, exponent)
+        elif isinstance(exponent, jt.Var):
+            res = _tensor_rpow(exponent, input)
+        else:
+            raise TypeError('pow expects at least one Tensor argument')
+    if out is not None:
+        from ..core import _write_tensor_out
+        tensor_inputs = tuple(arg for arg in (input, exponent) if isinstance(arg, jt.Var))
+        return _write_tensor_out(out, res, "pow", inputs=tensor_inputs, check_dense_overlap=True)
+    return res
 
 
 def tensor_sqrt(self):
