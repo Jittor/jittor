@@ -83,11 +83,11 @@ _COMPLEX_SRC = """
 @lru_cache(maxsize=8)
 def _full_sum_cuda_cls(dtype, is_mean):
     header = f"#include <{library_resource('cub', 'home')}cub/cub.cuh>"
-    # Pass divisor at runtime via CodeOp::data so varying shapes share a single
+    # Pass divisor at runtime as a launch scalar so varying shapes share a single
     # compiled CUB kernel instead of triggering a per-shape nvcc compile.
     finish_param = ", float divisor" if is_mean else ""
     scale = " / divisor" if is_mean else ""
-    finish_arg = ", static_cast<float>(data.at(\"divisor\"))" if is_mean else ""
+    finish_arg = ", static_cast<float>(scale_divisor)" if is_mean else ""
     is_complex = dtype == "complex64"
     parts = 2 if is_complex else 1
     kernels = (
@@ -130,6 +130,9 @@ def _full_sum_cuda_cls(dtype, is_mean):
                 CHECK(0 == cudaGetLastError());
                 """
 
+    kernel = jt.compile_code(cuda_src=cuda_src, cuda_header=header,
+                             scalar_names=("scale_divisor",) if is_mean else ())
+
     class FullSumCUDA(jt.Function):
         # Each apply saves only reduction metadata. Leave the three Module
         # registration views lazy instead of allocating them on every call.
@@ -141,14 +144,11 @@ def _full_sum_cuda_cls(dtype, is_mean):
             self.divisor = divisor
             # The partials are a second output rather than scratch memory: an
             # op's outputs are the only buffers it may allocate through.
-            code_data = {"divisor": float(divisor)} if is_mean else {}
-            out, _partial = jt.code(
+            out, _partial = kernel(
                 [(1,), (_BLOCKS * parts,)],
                 [dtype, "float32"],
                 [x],
-                cuda_header=header,
-                cuda_src=cuda_src,
-                data=code_data,
+                scalars=(float(divisor),) if is_mean else (),
             )
             return out.reshape(())
 

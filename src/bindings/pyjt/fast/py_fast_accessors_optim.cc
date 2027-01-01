@@ -4,6 +4,7 @@
 #endif
 #include "mem/allocator/sfrl_allocator.h"
 #include "ops/composite/tape_op.h"
+#include "runtime/traversal_epoch.h"
 #include <algorithm>
 #ifdef IS_ROCM
 #include <hip/hip_runtime.h>
@@ -476,11 +477,19 @@ static bool forward_graph_is_pure_native_cuda(Var* root) {
     static constexpr int kMaxOps = 256;
     vector<Var*> stack;
     stack.reserve(64);
-    std::unordered_set<const Var*> seen_vars;
-    std::unordered_set<const Op*> seen_ops;
+    // Vars and Ops are distinct Nodes. One epoch deduplicates both,
+    // retaining the original bounds on each kind of graph node.
+    TraversalEpoch seen("grad_optional_prepare.cuda");
+    int var_count = 1, op_count = 0;
+    auto first_op = [&](Op* op) {
+        if (seen.marked(op)) return false;
+        seen.mark(op);
+        ++op_count;
+        return true;
+    };
     std::unordered_set<const Var*> builtin_code_vars;
     stack.push_back(root);
-    seen_vars.insert(root);
+    seen.mark(root);
 
     auto match_op = [](Op* op, OpId& slot, const char* key) -> bool {
         if (!slot && has_op(key)) slot = get_op_id(key);
@@ -539,7 +548,7 @@ static bool forward_graph_is_pure_native_cuda(Var* root) {
         // 1-element scalar ArrayOp constants (e.g. loss / accum_steps) are host-placed
         // and fused on GPU; they have no graph inputs.
         if (match_op(op, id_array, "array") && v->num == 1) {
-            seen_ops.insert(op);
+            first_op(op);
             continue;
         }
         // Built-in jittor.backends.* jt.Function wrappers (e.g. GeluTrainingCUDA)
@@ -561,8 +570,7 @@ static bool forward_graph_is_pure_native_cuda(Var* root) {
                         return false;
                     }
                 }
-                if (seen_ops.insert(op).second
-                        && static_cast<int>(seen_ops.size()) > kMaxOps)
+                if (first_op(op) && op_count > kMaxOps)
                     return false;
                 continue;
             }
@@ -595,8 +603,8 @@ static bool forward_graph_is_pure_native_cuda(Var* root) {
             if (!op_allowed(op, v))
                 return false;
         }
-        if (seen_ops.insert(op).second) {
-            if (static_cast<int>(seen_ops.size()) > kMaxOps) return false;
+        if (first_op(op)) {
+            if (op_count > kMaxOps) return false;
             for (Var* iv : op->inputs()) {
                 if (!iv) continue;
                 if (iv->is_finished()) {
@@ -604,8 +612,9 @@ static bool forward_graph_is_pure_native_cuda(Var* root) {
                     if (iv->num > 1 && (!iv->allocator || !iv->allocator->is_cuda())) return false;
                     continue;
                 }
-                if (seen_vars.insert(iv).second) {
-                    if (static_cast<int>(seen_vars.size()) > kMaxVars) return false;
+                if (!seen.marked(iv)) {
+                    seen.mark(iv);
+                    if (++var_count > kMaxVars) return false;
                     stack.push_back(iv);
                 }
             }
@@ -629,13 +638,14 @@ PyObject* grad_optional_prepare(VarHolder* loss,
     }
     if (!has_meta && loss && loss->var && !loss->var->is_finished()) {
         // Also detect meta inputs beneath a non-meta scalar wrapper (e.g. _VJPSeedDirect).
-        std::unordered_set<Var*> mvis;
+        TraversalEpoch mvis("grad_optional_prepare.meta");
         std::vector<Var*> mstack;
         mstack.push_back(loss->var);
         while (!mstack.empty() && !has_meta) {
             Var* cur = mstack.back();
             mstack.pop_back();
-            if (!cur || !mvis.insert(cur).second) continue;
+            if (!cur || mvis.marked(cur)) continue;
+            mvis.mark(cur);
             if (cur->is_meta) { has_meta = true; break; }
             if (cur->is_finished()) continue;
             Op* op = cur->input();

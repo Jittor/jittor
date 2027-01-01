@@ -142,7 +142,6 @@ struct LinearOwnerEpochs {
 #endif
 PyObject* matmul_kernel = nullptr;
 PyObject* empty_kwargs = nullptr;
-PyObject* matmul_name = nullptr;
 auto make_cublas_matmul = op_constructor<VarPtr, Var*, Var*, bool, bool, bool>("cublas_matmul");
 auto make_linear_bias_add = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
 auto make_fast_layer_norm_0 = op_constructor<VarPtr, Var*, float64>("fast_layer_norm");
@@ -165,7 +164,6 @@ struct CudaSoleCache {
         return ok;
     }
 };
-CudaSoleCache matmul_sole_cache;
 CudaSoleCache rms_inf_sole_cache;
 CudaSoleCache ln_inf_sole_cache;
 uint64_t rms_train_epoch = 0;
@@ -726,16 +724,53 @@ Var* first_placed_module_var(PyObject* module) {
     return nullptr;
 }
 
-// `nn.Linear` without a bias, as `jittor.nn.Linear.execute` computes it --
 void maybe_fuse_post_norm_residual(PyObject* x);
+bool standard_linear_bindings(PyObject* module, PyObject* x, PyObject* weight, PyObject* bias);
 
-// `matmul_transpose` straight into the cuBLAS relay -- when the dispatcher
-// would pick that relay. nullptr when anything else would happen.
-PyObject* linear_without_bias(PyObject* module, PyObject* dict, PyObject* x) {
-    if (!matmul_kernel || !dict || !is_var(x)) return nullptr;
-    PyObject* weight = PyDict_GetItem(dict, name_weight());
-    PyObject* bias = PyDict_GetItem(dict, name_bias());
-    if (!weight || !is_var(weight) || (bias && bias != Py_None)) return nullptr;
+// Owner validation and source generation can install dispatch on a live
+// operand. Recheck without calling Python equality on a colliding dict key.
+bool linear_dispatch_active(PyObject* x, PyObject* weight, PyObject* bias) {
+    if (torch_dispatch_mode_active) return true;
+    for (PyObject* operand : {x, weight, bias}) {
+        if (!operand) continue;
+        PyObject** slot = _PyObject_GetDictPtr(operand);
+        if (!slot || !*slot) continue;
+        Py_ssize_t pos = 0;
+        PyObject *key, *value;
+        while (PyDict_Next(*slot, &pos, &key, &value)) {
+            if (!PyUnicode_CheckExact(key)) return true;
+            if (value != Py_None && PyUnicode_CompareWithASCIIString(key, "_jt_op_dispatch") == 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+// Do not invoke a colliding key's __eq__ while checking the result of a
+// potentially reentrant lookup. Only ordinary module attributes qualify.
+bool linear_operands_current(PyObject* module, PyObject* weight, PyObject* bias) {
+    if (!module) return true;  // functional call owns its arguments
+    PyObject** slot = _PyObject_GetDictPtr(module);
+    if (!slot || !*slot) return false;
+    Py_ssize_t pos = 0;
+    PyObject *key, *value;
+    bool found_weight = false, found_bias = false;
+    while (PyDict_Next(*slot, &pos, &key, &value)) {
+        if (!PyUnicode_CheckExact(key)) return false;
+        if (key == name_weight() || PyUnicode_CompareWithASCIIString(key, "weight") == 0)
+            found_weight = value == weight;
+        if (key == name_bias() || PyUnicode_CompareWithASCIIString(key, "bias") == 0)
+            found_bias = value == bias;
+        if (found_weight && found_bias) return true;
+    }
+    return false;
+}
+
+PyObject* linear_without_bias(PyObject* module, PyObject* weight, PyObject* x) {
+    if (!matmul_kernel) return nullptr;
+    auto* xh = GET_RAW_PTR(VarHolder, x);
+    auto* wh = GET_RAW_PTR(VarHolder, weight);
+    bool frozen = false;
     Var* a = GET_RAW_PTR(VarHolder, x)->var;
     Var* w = GET_RAW_PTR(VarHolder, weight)->var;
     int rank = a->shape.size();
@@ -752,7 +787,15 @@ PyObject* linear_without_bias(PyObject* module, PyObject* dict, PyObject* x) {
         int64 rows = cin ? a->num / cin : 0;
         if (!runtime_flag_no_grad() && !w->is_stop_grad()) {
             int64 min_product = int64(1) << (a->dtype() == ns_float32 ? 30 : 28);
-            if (rows >= 1024 && rows * cout * cin >= min_product) return nullptr;
+            if (rows >= 1024 && rows * cout * cin >= min_product) {
+                // requires_grad_(false) is reversible and does not set stop_grad.
+                // The training tuner declines frozen weights. Keep the ordinary
+                // differentiable matmul for dX when the Python owners are intact.
+                if (wh->get_requires_grad() || keep_graph || graph_capture_active()
+                        || state_capture_active() || wh->view || xh->view)
+                    return nullptr;
+                frozen = true;
+            }
             if (keep_graph == 2 && rows >= 64
                     && (rows * cout * cin >= (int64(1) << 26)
                         || ((a->dtype() == ns_bfloat16 || a->dtype() == ns_float16)
@@ -771,25 +814,33 @@ PyObject* linear_without_bias(PyObject* module, PyObject* dict, PyObject* x) {
     // `matmul_transpose` hands a batched input over flattened in place only
     // when its buffer is dense.
     if (rank > 2 && !a->is_contiguous()) return nullptr;
-    const bool native_provider = runtime_flag_no_grad() && a->placement.explicit_backend
-        && a->placement.device.backend == BackendId::Cuda && a->placement == w->placement
-        && cublas_select_cache.check(matmul_kernel, a->dtype());
-    if (PyErr_Occurred()) return nullptr;
-    bool fast_cuda_ok = native_provider || (
-        accelerator_backend_id() == BackendId::Cuda
-        && var_on_cuda_or_ambient(a) && var_on_cuda_or_ambient(w)
-        && a->placement == w->placement && a->device_id == w->device_id
-        && !(a->dtype() == ns_float32 && (amp_reg & (amp_prefer16 | amp_prefer_bfloat16)))
-        && has_op("cublas_matmul")
-        && matmul_sole_cache.check("matmul", matmul_kernel));
-    if (!fast_cuda_ok) {
-        PyObjHolder zero(PyLong_FromLong(0)), one(PyLong_FromLong(1));
-        PyObjHolder call_args(PyTuple_Pack(4, x, weight, zero.obj, one.obj));
-        PyObjHolder kernel(kernel_select(matmul_name, call_args.obj, nullptr));
-        if (kernel.obj != matmul_kernel) return nullptr;
-    }
+    // Never probe a custom predicate here: on a decline the Python owner
+    // would run it a second time. Only the canonical CUDA relay qualifies.
+    if (!var_on_cuda_or_ambient(a) || !var_on_cuda_or_ambient(w)
+            || a->placement != w->placement || a->device_id != w->device_id
+            || (a->dtype() == ns_float32 && (amp_reg & (amp_prefer16 | amp_prefer_bfloat16))))
+        return nullptr;
+    const auto input_id = a->id, weight_id = w->id;
+    const auto epoch = kernel_registry_epoch();
+    if (!cublas_select_cache.check(matmul_kernel, a->dtype())
+            || !standard_linear_bindings(module, x, weight, nullptr)
+            || epoch != kernel_registry_epoch())
+        return nullptr;
+    // The provider and owner lookups can rebind a live holder.
+    if (!linear_operands_current(module, weight, Py_None)) return nullptr;
+    a = xh->var;
+    w = wh->var;
+    if (a->id != input_id || w->id != weight_id || torch_dispatch_mode_active) return nullptr;
+    if (frozen && (runtime_flag_no_grad() || amp_reg || keep_graph || graph_capture_active()
+            || state_capture_active() || wh->get_requires_grad() || wh->view || xh->view
+            || !var_on_cuda_or_ambient(a) || !var_on_cuda_or_ambient(w)
+            || a->storage_offset_bytes || w->storage_offset_bytes
+            || !a->is_contiguous() || !w->is_contiguous()
+            || a->placement != w->placement || a->device_id != w->device_id
+            || a->dtype() != w->dtype() || a->shape.size() != rank || w->shape.size() != 2
+            || a->shape[rank - 1] != w->shape[1])) return nullptr;
     PyTensorFrontendScope scope(x, nullptr, 0, false);
-    if (native_provider) {
+    if (runtime_flag_no_grad() && a->placement.explicit_backend) {
         if (auto output = cuda_inference_row_linear(a, w))
             return to_py_object<VarHolder*>(new VarHolder(move(output)));
     }
@@ -800,28 +851,34 @@ PyObject* linear_without_bias(PyObject* module, PyObject* dict, PyObject* x) {
 // predicate and the CUDA registry. Functional calls have no module owner.
 bool standard_linear_bindings(PyObject* module, PyObject* x, PyObject* weight, PyObject* bias) {
     if (!linear_training_state) return false;
-    PyObject* checks = PyTuple_GET_ITEM(linear_training_state, 0);
-    PyObject* type_checks = PyTuple_GET_ITEM(linear_training_state, 1);
-    PyObject* types = PyTuple_GET_ITEM(linear_training_state, 2);
-    PyObject* missing = PyTuple_GET_ITEM(linear_training_state, 4);
+    const auto epoch = kernel_registry_epoch();
+    Py_INCREF(linear_training_state);
+    PyObjHolder state(linear_training_state);
+    PyObject* checks = PyTuple_GET_ITEM(state.obj, 0);
+    PyObject* type_checks = PyTuple_GET_ITEM(state.obj, 1);
+    PyObject* types = PyTuple_GET_ITEM(state.obj, 2);
+    PyObject* missing = PyTuple_GET_ITEM(state.obj, 4);
     PyTypeObject* module_type = module ? Py_TYPE(module) : nullptr;
     if (module_type && (_PyType_Lookup(module_type, interned(getattribute_key, "__getattribute__"))
-                != PyTuple_GET_ITEM(linear_training_state, 3)
+                != PyTuple_GET_ITEM(state.obj, 3)
             || _PyType_Lookup(module_type, name_weight())
             || _PyType_Lookup(module_type, name_bias())))
         return false;
     for (PyObject* operand : {x, weight, bias}) {
+        if (!operand) continue;
         bool canonical = false;
         for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(types); ++i)
             canonical |= (PyObject*)Py_TYPE(operand) == PyTuple_GET_ITEM(types, i);
         if (!canonical) return false;
         PyObject** attributes = _PyObject_GetDictPtr(operand);
         if (attributes && *attributes) {
+            Py_INCREF(*attributes);
+            PyObjHolder attrs(*attributes);
             const char* names[] = {"_storage_is_contiguous", "dtype", "shape",
                                    "requires_grad", "placement_backend",
                                    "_jittor_fsdp2_entry", "_jt_op_dispatch", "_jt_batched_slice"};
             for (int i = 0; i < 8; ++i)
-                if (PyDict_GetItem(*attributes, interned(linear_input_keys[i], names[i])))
+                if (PyDict_GetItem(attrs.obj, interned(linear_input_keys[i], names[i])))
                     return false;
         }
     }
@@ -859,24 +916,24 @@ bool standard_linear_bindings(PyObject* module, PyObject* x, PyObject* weight, P
             if (expected == missing ? value != nullptr : value != expected) return false;
         }
 #if PY_VERSION_HEX < 0x030C0000
+        // A later key's hash/equality can replace an already checked
+        // registration. Never cache the resulting unvalidated dictionary.
+        if (state.obj != linear_training_state || epoch != kernel_registry_epoch()) return false;
         linear_owner_epochs.remember(checks, type_checks);
 #endif
     }
-    return true;
+    return state.obj == linear_training_state && epoch == kernel_registry_epoch()
+        && !linear_dispatch_active(x, weight, bias);
 }
 
 // The ordinary FP32 training path is the same cuBLAS product and bias add
 // that linear() builds. Its Python eligibility/shape/dispatch frames cost more
 // than these small products. Only code and immutable registration identities
 // are remembered; every call reads live operands and creates fresh operators.
-PyObject* linear_with_bias_training(PyObject* module, PyObject* dict, PyObject* x) {
-    if (runtime_flag_no_grad() || amp_reg || keep_graph
-            || graph_capture_active() || !runtime_flag_use_cuda()
-            || accelerator_backend_id() != BackendId::Cuda || !dict || !is_var(x))
+PyObject* linear_with_bias_training(PyObject* module, PyObject* x, PyObject* weight, PyObject* bias) {
+    if (amp_reg || keep_graph || graph_capture_active() || !runtime_flag_use_cuda()
+            || accelerator_backend_id() != BackendId::Cuda)
         return nullptr;
-    PyObject* weight = PyDict_GetItem(dict, name_weight());
-    PyObject* bias = PyDict_GetItem(dict, name_bias());
-    if (!weight || !bias || !is_var(weight) || !is_var(bias)) return nullptr;
     if (!standard_linear_bindings(module, x, weight, bias)) return nullptr;
     if (!has_op("cublas_matmul")) return nullptr;
     auto* xh = GET_RAW_PTR(VarHolder, x);
@@ -886,7 +943,10 @@ PyObject* linear_with_bias_training(PyObject* module, PyObject* dict, PyObject* 
         // A dense input view uses the same matmul/VJP as its Python owner.
         // Its live alias history is observed below before building the Ops.
         // Parameter views retain the Python owner's more general handling.
-        if (wh->view || bh->view) return false;
+        if (!linear_operands_current(module, weight, bias) || torch_dispatch_mode_active
+                || runtime_flag_no_grad() || amp_reg || keep_graph || graph_capture_active()
+                || !runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Cuda
+                || wh->view || bh->view) return false;
         NanoString dt = xh->var->dtype();
         if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16) return false;
         for (auto* holder : {xh, wh, bh}) {
@@ -913,9 +973,6 @@ PyObject* linear_with_bias_training(PyObject* module, PyObject* dict, PyObject* 
             || double(rows) * w->shape[0] * w->shape[1] < double(int64(1) << 28);
     };
     if (!eligible()) return nullptr;
-    // The constructor may release the GIL. Keep this call's old operands alive
-    // even if another thread replaces the module's parameters meanwhile.
-    PyObjHolder owners(PyTuple_Pack(3, x, weight, bias));
     for (auto* holder : {xh, wh, bh}) holder->observe_alias_history();
     if (!eligible()) return nullptr;
     PyTensorFrontendScope scope(x, nullptr, 0, false);
@@ -1811,33 +1868,91 @@ PyObject* group_norm_inference(PyObject* dict, PyObject* x) {
     return y;
 }
 
+bool lt_linear_layout(Var* a, Var* w, Var* b, NanoString dtype) {
+    if (dtype != ns_float32 && dtype != ns_float16 && dtype != ns_bfloat16) return false;
+    for (Var* operand : {a, w, b})
+        if (!var_on_cuda_or_ambient(operand) || operand->placement != a->placement
+                || operand->device_id != a->device_id || operand->dtype() != dtype
+                || !operand->is_contiguous() || operand->storage_offset_bytes)
+            return false;
+    int rank = a->shape.size();
+    if (w->shape.size() != 2 || b->shape.size() != 1 || rank < 2) return false;
+    int64 cin = w->shape[1], cout = w->shape[0];
+    return a->shape[rank - 1] == cin && b->shape[0] == cout
+        && a->num > 0 && cin > 0 && cout > 0;
+}
+
 // `nn.Linear` with a bias on an inference call, as `lt_linear_cuda` builds it:
 // one cuBLASLt GEMM with the bias in its epilogue, from `_source`. Taken only
 // where that function would take it with no cast to make -- under `no_grad`,
 // outside autocast, all three operands one dtype it serves, dense, and a
 // product large enough for it -- so the operator is the one the Python path
 // builds. 8.6 us of host time to build in Python, 74 times a BERT-base forward.
-PyObject* build_lt_linear_inference(PyObject* x, PyObject* weight, PyObject* bias,
+PyObject* build_lt_linear_inference(PyObject* module, PyObject* x, PyObject* weight, PyObject* bias,
                                     int64 rows, int64 cin, int64 cout,
                                     NanoString dtype, bool capture, const string& act) {
-    if (!lt_linear_source_fn || lt_linear_header_text.empty()) return nullptr;
-    Var* a = GET_RAW_PTR(VarHolder, x)->var;
-    Var* w = GET_RAW_PTR(VarHolder, weight)->var;
-    Var* b = GET_RAW_PTR(VarHolder, bias)->var;
-    int rank = a->shape.size();
+    if (!lt_linear_source_fn || !lt_linear_header || lt_linear_header_text.empty()) return nullptr;
+    // A warm source only describes the kernel, never the current operands.
+    if (linear_dispatch_active(x, weight, bias)) {
+        if (!module) Py_RETURN_NONE;
+        return nullptr;
+    }
+    auto* xh = GET_RAW_PTR(VarHolder, x);
+    auto* wh = GET_RAW_PTR(VarHolder, weight);
+    auto* bh = GET_RAW_PTR(VarHolder, bias);
+    Var* a = xh->var;
+    Var* w = wh->var;
+    Var* b = bh->var;
     auto key = std::make_tuple(rows, cin, cout, dtype.data, capture, act);
     auto found = lt_linear_sources.find(key);
     if (found == lt_linear_sources.end()) {
-        PyObjHolder src(PyObject_CallFunction(lt_linear_source_fn, "LLLsOs",
-            (long long)rows, (long long)cin, (long long)cout, dtype.to_cstring(),
-            capture ? Py_True : Py_False, act.c_str()));
-        if (!src.obj) return nullptr;
-        Py_ssize_t size;
-        const char* text = PyUnicode_AsUTF8AndSize(src.obj, &size);
-        if (!text) return nullptr;
-        const auto& source = code_source_token(lt_linear_header_text, string(text, size));
+        // Python owns the holders, but _source can swap out their Vars.
+        // Pin the exact nodes so even address reuse cannot hide a swap.
+        VarPtr input_pin(a), weight_pin(w), bias_pin(b);
+        const auto input_shape = a->shape;
+        const auto placement = a->placement;
+        const auto device = a->device_id;
+        const auto epoch = kernel_registry_epoch();
+        const int saved_keep_graph = keep_graph;
+        const bool capturing_graph = graph_capture_active();
+        const bool capturing_state = state_capture_active();
+        Py_INCREF(lt_linear_source_fn);
+        PyObjHolder generator(lt_linear_source_fn);
+        Py_INCREF(lt_linear_header);
+        PyObjHolder header(lt_linear_header);
+        string source_text;
+        {
+            PyObjHolder src(PyObject_CallFunction(generator.obj, "LLLsOs",
+                (long long)rows, (long long)cin, (long long)cout, dtype.to_cstring(),
+                capture ? Py_True : Py_False, act.c_str()));
+            if (!src.obj) return nullptr;
+            Py_ssize_t size;
+            const char* text = PyUnicode_AsUTF8AndSize(src.obj, &size);
+            if (!text) return nullptr;
+            source_text.assign(text, size);
+        }
+        a = xh->var;
+        w = wh->var;
+        b = bh->var;
+        if (linear_dispatch_active(x, weight, bias) || epoch != kernel_registry_epoch()
+                || a != input_pin.ptr || w != weight_pin.ptr || b != bias_pin.ptr
+                || !linear_operands_current(module, weight, bias)
+                || lt_linear_source_fn != generator.obj || lt_linear_header != header.obj
+                || !runtime_flag_no_grad() || amp_reg
+                || !runtime_flag_use_cuda() || backend_deterministic_algorithms_enabled()
+                || keep_graph != saved_keep_graph || graph_capture_active() != capturing_graph
+                || state_capture_active() != capturing_state
+                || !lt_linear_layout(a, w, b, dtype) || a->shape != input_shape
+                || a->placement != placement || a->device_id != device
+                || w->shape[1] != cin || w->shape[0] != cout || a->num / cin != rows) {
+            // The functional caller must also abandon its saved matmul operands.
+            if (!module) Py_RETURN_NONE;
+            return nullptr;
+        }
+        const auto& source = code_source_token(lt_linear_header_text, source_text);
         found = lt_linear_sources.emplace(key, &source).first;
     }
+    int rank = a->shape.size();
     NanoVector shape;
     for (int i = 0; i < rank - 1; i++) shape.push_back(a->shape[i]);
     shape.push_back(cout);
@@ -1880,45 +1995,46 @@ PyObject* build_lt_linear_inference(PyObject* x, PyObject* weight, PyObject* bia
 }
 
 PyObject* biased_linear_inference(PyObject* module, PyObject* x, PyObject* weight, PyObject* bias) {
-    Var* a = GET_RAW_PTR(VarHolder, x)->var;
-    Var* w = GET_RAW_PTR(VarHolder, weight)->var;
-    Var* b = GET_RAW_PTR(VarHolder, bias)->var;
-    const NanoString dtype = a->dtype();
-    if (dtype != ns_float32 && dtype != ns_float16 && dtype != ns_bfloat16) return nullptr;
-    for (Var* operand : {a, w, b})
-        if (!var_on_cuda_or_ambient(operand) || operand->placement != a->placement
-                || operand->device_id != a->device_id || operand->dtype() != dtype
-                || !operand->is_contiguous() || operand->storage_offset_bytes)
-            return nullptr;
-    int rank = a->shape.size();
-    if (w->shape.size() != 2 || b->shape.size() != 1 || rank < 2) return nullptr;
-    int64 cin = w->shape[1], cout = w->shape[0];
-    if (a->shape[rank - 1] != cin || b->shape[0] != cout || a->num <= 0 || cin <= 0 || cout <= 0)
-        return nullptr;
-    int64 rows = a->num / cin;
-    const bool large_enough = double(a->num) * cout >= (1 << 18);
-    if (backend_deterministic_algorithms_enabled()) return nullptr;
-    if (dtype == ns_bfloat16) {
+    if (GET_RAW_PTR(VarHolder, x)->var->dtype() == ns_bfloat16) {
         // Capture must go through Python's _remember_pure_code. Only FP16
         // enables capture tuning. Check live owners before even the ready GEMV.
-        if (keep_graph || graph_capture_active() || !large_enough
+        if (keep_graph || graph_capture_active()
                 || !standard_linear_bindings(module, x, weight, bias)
-                || !PyFunction_Check(lt_linear_source_fn))
+                || !lt_linear_source_fn || !PyFunction_Check(lt_linear_source_fn))
             return nullptr;
-        PyObject* globals = PyFunction_GetGlobals(lt_linear_source_fn);
+        Py_INCREF(lt_linear_source_fn);
+        PyObjHolder source(lt_linear_source_fn);
+        PyObject* globals = PyFunction_GetGlobals(source.obj);
         if (PyDict_GetItemString(globals, "_source") != lt_linear_source_fn
                 || PyDict_GetItemString(globals, "_HEADER") != lt_linear_header)
             return nullptr;
     }
+    if (!linear_operands_current(module, weight, bias) || !runtime_flag_no_grad()
+            || amp_reg || torch_dispatch_mode_active || !runtime_flag_use_cuda()) return nullptr;
+    Var* a = GET_RAW_PTR(VarHolder, x)->var;
+    Var* w = GET_RAW_PTR(VarHolder, weight)->var;
+    Var* b = GET_RAW_PTR(VarHolder, bias)->var;
+    const NanoString dtype = a->dtype();
+    if (!lt_linear_layout(a, w, b, dtype)) return nullptr;
+    int64 cin = w->shape[1], cout = w->shape[0];
+    int64 rows = a->num / cin;
+    const bool large_enough = double(a->num) * cout >= (1 << 18);
+    if (backend_deterministic_algorithms_enabled()) return nullptr;
+    if (dtype == ns_bfloat16 && (keep_graph || graph_capture_active() || !large_enough))
+        return nullptr;
     if (dtype == ns_float16 || dtype == ns_bfloat16) {
         PyTensorFrontendScope scope(x, nullptr, 0, false);
+        if (linear_dispatch_active(x, weight, bias)) {
+            if (!module) Py_RETURN_NONE;
+            return nullptr;
+        }
         if (auto output = cuda_inference_row_linear_bias(a, w, b))
             return to_py_object<VarHolder*>(new VarHolder(move(output)));
     }
     if (!large_enough) return nullptr;
     bool half = dtype == ns_float16;
     bool capture = half && keep_graph == 2;
-    PyObject* y = build_lt_linear_inference(x, weight, bias, rows, cin, cout, dtype, capture, "");
+    PyObject* y = build_lt_linear_inference(module, x, weight, bias, rows, cin, cout, dtype, capture, "");
     // Planning-time FusionRole::kEpilogueFusible handles both F.linear and
     // nn.Linear with zero Python functools.partial / __dict__ allocation and
     // without retaining a strong Python reference to x. Retain _fuse_activation
@@ -1953,15 +2069,29 @@ PyObject* biased_linear_inference(PyObject* module, PyObject* x, PyObject* weigh
     return y;
 }
 
-PyObject* linear_with_bias_inference(PyObject* module, PyObject* dict, PyObject* x) {
-    if (!lt_linear_source_fn || lt_linear_header_text.empty() || !runtime_flag_no_grad() || amp_reg
-            || accelerator_backend_id() != BackendId::Cuda || !runtime_flag_use_cuda()
-            || !dict || !is_var(x))
+PyObject* linear_module_product(PyObject* module, PyObject* x) {
+    PyObject** slot = _PyObject_GetDictPtr(module);
+    if (!slot || !*slot || !is_var(x)) return nullptr;
+    // Pin each borrowed reference before the next lookup. Python equality
+    // and hashing can replace either parameter or the entire dictionary.
+    Py_INCREF(x);
+    PyObjHolder input(x);
+    Py_INCREF(*slot);
+    PyObjHolder dict(*slot);
+    PyObject* w = PyDict_GetItemWithError(dict.obj, name_weight());
+    if (!w || !is_var(w)) return nullptr;
+    Py_INCREF(w);
+    PyObjHolder weight(w);
+    PyObject* b = PyDict_GetItemWithError(dict.obj, name_bias());
+    if (!b || (b != Py_None && !is_var(b))) return nullptr;
+    Py_INCREF(b);
+    PyObjHolder bias(b);
+    if (b == Py_None) return linear_without_bias(module, w, x);
+    if (!runtime_flag_no_grad()) return linear_with_bias_training(module, x, w, b);
+    if (!lt_linear_source_fn || lt_linear_header_text.empty() || amp_reg
+            || accelerator_backend_id() != BackendId::Cuda || !runtime_flag_use_cuda())
         return nullptr;
-    PyObject* weight = PyDict_GetItem(dict, name_weight());
-    PyObject* bias = PyDict_GetItem(dict, name_bias());
-    if (!weight || !is_var(weight) || !bias || !is_var(bias)) return nullptr;
-    return biased_linear_inference(module, x, weight, bias);
+    return biased_linear_inference(module, x, w, b);
 }
 
 // The Python owners remain authoritative. A registry override is handled by
@@ -3534,6 +3664,8 @@ PyObject* dispatch_native(PyObject* module, TypeInfo& info, PyObject* args, PyOb
         PyObject* fast = nullptr;
         switch (info.fast_execute) {
             case FastExecuteKind::Linear:
+                if (torch_dispatch_mode_active)
+                    return call_with(dispatch_module_call, module, args, kwargs);
                 if (is_var(x)) {
                     maybe_fuse_post_norm_residual(x);
                     if (PyErr_Occurred()) return nullptr;
@@ -3543,11 +3675,9 @@ PyObject* dispatch_native(PyObject* module, TypeInfo& info, PyObject* args, PyOb
                     if (fast || PyErr_Occurred()) return fast;
                     fast = rocm_linear_module_inference(module, dict, x);
                     if (fast || PyErr_Occurred()) return fast;
-                    fast = linear_without_bias(module, dict, x);
-                    if (fast || PyErr_Occurred()) return fast;
-                    fast = linear_with_bias_inference(module, dict, x);
-                    if (fast || PyErr_Occurred()) return fast;
-                    fast = linear_with_bias_training(module, dict, x);
+                    fast = linear_module_product(module, x);
+                    if (!fast && !PyErr_Occurred() && torch_dispatch_mode_active)
+                        return call_with(dispatch_module_call, module, args, kwargs);
                 }
                 break;
             case FastExecuteKind::Conv:
@@ -3583,6 +3713,7 @@ PyObject* dispatch_native(PyObject* module, TypeInfo& info, PyObject* args, PyOb
                 if (fast || PyErr_Occurred()) return fast;
                 fast = group_norm_inference(dict, x);
                 break;
+            case FastExecuteKind::ConvTranspose2d:  // Already tried before forward dispatch.
             case FastExecuteKind::None:
                 break;
         }
@@ -3636,10 +3767,12 @@ PyObject* build_lt_linear_inference_shared(PyObject* x, PyObject* weight, PyObje
     return biased_linear_inference(nullptr, x, weight, bias);
 }
 
+#if defined(IS_CUDA) && !defined(IS_COREX)
 static bool gelu_cuda_epilogue_override_ok() {
     refresh_gelu_override_cache();
     return gelu_epilogue_override_ok;
 }
+#endif
 
 PyObject* try_build_lt_linear_epilogue_consumer(PyObject* x, const char* act,
                                                 int unary_op_id, PyObject* frontend_type) {
@@ -3906,7 +4039,6 @@ void module_call_bind(PyObject* module_cls_, PyObject* dispatch_call_,
     if (!rms_inference_name) rms_inference_name = PyUnicode_InternFromString("nn.rms_norm.inference");
     rms_sources.clear();
     if (!empty_kwargs) empty_kwargs = PyDict_New();
-    if (!matmul_name) matmul_name = PyUnicode_InternFromString("matmul");
     if (!ordered_dict_type) {
         PyObjHolder coll(PyImport_ImportModule("collections"));
         if (coll.obj) {
@@ -3975,7 +4107,7 @@ PyObject* lt_linear_act_build(PyObject* x, PyObject* weight, PyObject* bias,
         return Py_None;
     }
     const NanoString dtype = GET_RAW_PTR(VarHolder, x)->var->dtype();
-    return build_lt_linear_inference(x, weight, bias, rows, cin, cout, dtype, capture, act);
+    return build_lt_linear_inference(nullptr, x, weight, bias, rows, cin, cout, dtype, capture, act);
 }
 
 PyObject* try_cuda_linear_epilogue_consumer_py(PyObject* x, const string& act) {
@@ -4273,6 +4405,8 @@ PyObject* dispatch_native_vec(PyObject* module, TypeInfo& info,
         PyObject* fast = nullptr;
         switch (info.fast_execute) {
             case FastExecuteKind::Linear:
+                if (torch_dispatch_mode_active)
+                    return call_with_vec(dispatch_module_call, module, args, n);
                 if (is_var(x)) {
                     maybe_fuse_post_norm_residual(x);
                     if (PyErr_Occurred()) return nullptr;
@@ -4282,11 +4416,9 @@ PyObject* dispatch_native_vec(PyObject* module, TypeInfo& info,
                     if (fast || PyErr_Occurred()) return fast;
                     fast = rocm_linear_module_inference(module, dict, x);
                     if (fast || PyErr_Occurred()) return fast;
-                    fast = linear_without_bias(module, dict, x);
-                    if (fast || PyErr_Occurred()) return fast;
-                    fast = linear_with_bias_inference(module, dict, x);
-                    if (fast || PyErr_Occurred()) return fast;
-                    fast = linear_with_bias_training(module, dict, x);
+                    fast = linear_module_product(module, x);
+                    if (!fast && !PyErr_Occurred() && torch_dispatch_mode_active)
+                        return call_with_vec(dispatch_module_call, module, args, n);
                 }
                 break;
             case FastExecuteKind::Conv:
@@ -4322,6 +4454,7 @@ PyObject* dispatch_native_vec(PyObject* module, TypeInfo& info,
                 if (fast || PyErr_Occurred()) return fast;
                 fast = group_norm_inference(dict, x);
                 break;
+            case FastExecuteKind::ConvTranspose2d:  // Already tried before forward dispatch.
             case FastExecuteKind::None:
                 break;
         }

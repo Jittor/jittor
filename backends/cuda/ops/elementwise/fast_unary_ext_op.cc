@@ -145,6 +145,14 @@ VarPtr FastUnaryExtOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     const auto op = static_cast<FastUnaryOp>(op_code);
     const auto dep = fast_uext_grad_dep(op, flags_arg);
 
+    // Keep the fused rounding points for the first-order CUDA VJP. A
+    // differentiable backward still needs the primitive graph below.
+    if (op == FastUnaryOp::GeluTanh && !current_grad_create_graph()
+            && x->dtype() == dout->dtype() && x->shape == dout->shape) {
+        static auto make_bext = op_constructor<VarPtr, Var*, Var*, int>("fast_binary_ext");
+        return make_bext(x, dout, static_cast<int>(FastBinaryOp::GeluTanhBackward));
+    }
+
     VarPtr srcf_hold, df_hold;
     Var* df = dout;
     if (widen) {

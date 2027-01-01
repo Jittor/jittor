@@ -84,3 +84,23 @@ def test_rms_norm_strided_inputs_use_live_weights_and_epsilon(device):
         np.testing.assert_allclose(saved, expected_first, rtol=2e-5, atol=2e-6)
         np.testing.assert_allclose(second.cpu().numpy(), expected_second, rtol=2e-5, atol=2e-6)
         np.testing.assert_array_equal(first.cpu().numpy(), saved)
+
+
+@pytest.mark.parametrize("device", os.environ.get("JITTOR_TEST_DEVICES", "cpu").split(","))
+def test_training_rms_norm_and_mean_use_each_calls_scalars(device):
+    # Keep multiple reductions pending. The kernel can be shared, but epsilon,
+    # the mean divisor and saved backward inputs belong to each invocation.
+    pending = []
+    width = 256
+    for rows, eps, value in ((128, 0.125, 0.25), (96, 0.5, -0.5), (128, 0.25, 1.0)):
+        x = torch.full((rows, width), value, device=device, requires_grad=True)
+        weight = torch.ones(width, device=device, requires_grad=True)
+        y = torch.nn.functional.rms_norm(x, (width,), weight, eps=eps)
+        pending.append((y.mean(), x, weight, eps, value))
+    for loss, x, weight, eps, value in reversed(pending):
+        loss.backward()
+        inv = 1 / np.sqrt(value * value + eps)
+        assert loss.device.type == x.grad.device.type == weight.grad.device.type == device
+        np.testing.assert_allclose(loss.item(), value * inv, rtol=2e-5)
+        np.testing.assert_allclose(x.grad.cpu().numpy(), eps * inv**3 / x.numel(), rtol=3e-5)
+        np.testing.assert_allclose(weight.grad.cpu().numpy(), value * inv / width, rtol=2e-5)

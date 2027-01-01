@@ -1063,7 +1063,7 @@ def _block_kernels(hidden, threads, backward, single_round=False):
 @lru_cache(maxsize=256)
 def _warp_fwd_src(hidden_size, wpb, single_round):
     return _warp_kernels(hidden_size, False, wpb, single_round=single_round) + f"""
-                    float eps = static_cast<float>(data["eps"]);
+                    float eps = static_cast<float>(epsilon);
                     long long rows = in0->num / {hidden_size};
                     rms_norm_forward_warp<<<(unsigned)((rows + {wpb - 1}) / {wpb}), {wpb * 32}>>>(
                         in0_p, in1_p, out0_p, out1_p, rows, eps);
@@ -1074,7 +1074,7 @@ def _warp_fwd_src(hidden_size, wpb, single_round):
 @lru_cache(maxsize=256)
 def _block_fwd_src(hidden_size, threads, single_round):
     return _block_kernels(hidden_size, threads, False, single_round=single_round) + f"""
-                float eps = static_cast<float>(data["eps"]);
+                float eps = static_cast<float>(epsilon);
                 long long rows = in0->num / {hidden_size};
                 rms_norm_forward_block<<<(unsigned)rows, {threads}>>>(
                     in0_p, in1_p, out0_p, out1_p, rows, eps);
@@ -1211,6 +1211,11 @@ def _wide_bwd_src(hidden_size, threads, rows, segments, per_segment):
 
 
 @lru_cache(maxsize=256)
+def _training_kernel(source, scalar_names=()):
+    return jt.compile_code(cuda_src=source, scalar_names=scalar_names)
+
+
+@lru_cache(maxsize=256)
 def _rms_norm_training_cuda_cls(hidden_size, single_round=False, need_gamma_grad=True):
     threads = 32
     max_threads = 512 if hidden_size > 2048 else 256
@@ -1234,9 +1239,8 @@ def _rms_norm_training_cuda_cls(hidden_size, single_round=False, need_gamma_grad
                 src = _warp_fwd_src(hidden_size, wpb, single_round)
             else:
                 src = block_fwd_src
-            y, rstd = jt.code(
-                [x.shape, (rows,)], [x.dtype, "float32"], [x, gamma],
-                cuda_src=src, data={"eps": eps},
+            y, rstd = _training_kernel(src, ("epsilon",))(
+                [x.shape, (rows,)], [x.dtype, "float32"], [x, gamma], scalars=(eps,),
             )
             self.saved = x, rstd, gamma
             return y
@@ -1253,10 +1257,8 @@ def _rms_norm_training_cuda_cls(hidden_size, single_round=False, need_gamma_grad
             if self.warp:
                 wpb = _warp_warps_per_block(rows, hidden_size, need_gamma_grad)
                 if not need_gamma_grad:
-                    grad_x = jt.code(
-                        x.shape, dtype, inputs,
-                        cuda_src=_warp_bwd_xonly_src(hidden_size, wpb),
-                    )
+                    kernel = _training_kernel(_warp_bwd_xonly_src(hidden_size, wpb))
+                    grad_x = kernel(x.shape, dtype, inputs)
                     return grad_x, None, None
                 max_blocks = 128 if (hidden_size >= 512 and rows >= wpb * 4) else _FUSED_BLOCKS
                 blocks = min(max_blocks, -(-rows // wpb))
@@ -1268,9 +1270,9 @@ def _rms_norm_training_cuda_cls(hidden_size, single_round=False, need_gamma_grad
                 blocks = _gamma_segments(hidden_size, rows)
                 per_segment = -(-rows // blocks)
                 src = _wide_bwd_src(hidden_size, threads, rows, blocks, per_segment)
-            grad_x, grad_gamma, _ = jt.code(
+            grad_x, grad_gamma, _ = _training_kernel(src)(
                 [x.shape, gamma.shape, (blocks * hidden_size,)],
-                [dtype, gamma.dtype, "float32"], inputs, cuda_src=src,
+                [dtype, gamma.dtype, "float32"], inputs,
             )
             return grad_x, grad_gamma, None
 

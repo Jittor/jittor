@@ -13,6 +13,7 @@ import copy as _copy2
 import types as _types_nn_private
 import warnings
 from ...context import get_install_context
+from ..._dispatch_mode import _active_threads, any_torch_dispatch_mode_on_stack
 from ...types import (
     _device_type_name,
     _dtype_to_str,
@@ -2038,7 +2039,8 @@ def _linear(input, weight, bias=None):
     target = _context.target_namespace
     tensor_type = _context.state["Var"]
     param_type = _context.state.get("Parameter")
-    if (type(weight) not in (jt.Var, tensor_type, param_type)
+    if ((_active_threads and any_torch_dispatch_mode_on_stack())
+            or type(weight) not in (jt.Var, tensor_type, param_type)
             or type(input) not in (jt.Var, tensor_type, param_type)
             or (bias is not None and type(bias) not in (jt.Var, tensor_type, param_type))):
         from ...wrapper_subclass import dispatch_subclass_op

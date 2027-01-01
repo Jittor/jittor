@@ -359,7 +359,11 @@ can also be None)::
             if key in skip or value is None:
                 continue
             kind = type(value)
-            if kind is _Var:
+            if kind in _scalars:
+                continue
+            # Torch Tensor and Parameter are Var subclasses. Rebind a
+            # directly saved tensor here, leaving the worklist for containers.
+            if kind is _Var or isinstance(value, _Var):
                 old = value.id
                 if n_taped == 1:
                     if old != id0:
@@ -385,8 +389,6 @@ can also be None)::
                 if rebinds is None:
                     rebinds = {}
                 rebinds[old] = value.id
-            elif kind in _scalars:
-                continue
             elif kind is tuple or kind is list:
                 for item in value:
                     item_kind = type(item)
@@ -421,7 +423,7 @@ can also be None)::
                             pending = [item]
                         else:
                             pending.append(item)
-            elif kind is dict or isinstance(value, _Var):
+            elif kind is dict:
                 if pending is None:
                     pending = [value]
                 else:
@@ -504,19 +506,9 @@ can also be None)::
     def dfs(self, parents, k, callback, callback_leave=None, recurse=True):
         pass
 
-    def __setattr__(self, key, value):
-        """Plain attribute assignment; a Function holds no parameters.
-
-        ``Module.__setattr__`` classifies every non-underscore Var attribute
-        into ``_parameter_names``/``_non_parameter_names`` so that
-        ``parameters()`` and ``state_dict()`` can find it. Nothing ever reads
-        that here: ``dfs`` above is a no-op, which is what every one of those
-        views walks. Meanwhile ``self.saved = x, mean, rstd`` -- how a fused
-        layer_norm, softmax or attention keeps its backward inputs -- ran the
-        classification on every call, three dict lookups, two ``setdefault``s,
-        a generator and two set mutations deep.
-        """
-        object.__setattr__(self, key, value)
+    # A one-call context stores saved values, not Module parameters. Use
+    # the native slot directly for each assignment made by execute().
+    __setattr__ = object.__setattr__
 
     @classmethod
     def apply(cls, *args, **kw):

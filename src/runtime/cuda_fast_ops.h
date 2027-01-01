@@ -166,6 +166,7 @@ enum class FastBinaryOp : int {
     FloorDiv = 10,
     Fmod = 11,
     Remainder = 12,
+    GeluTanhBackward = 13,
 };
 
 enum class FastInplaceOp : int {

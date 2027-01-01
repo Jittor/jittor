@@ -1,4 +1,5 @@
 from ...fidelity import register_api_bindings
+from ..._dispatch_mode import _active_threads, any_torch_dispatch_mode_on_stack
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.module import _WALK_CHILDREN, _walk, _walk_modules
 from jittor._core.state_dict_hooks import apply_load_post, apply_load_pre, has_load_post_hooks
@@ -401,6 +402,17 @@ def _dispatch_module_call(self, *args, **kwargs):
     inst_fwd = self.__dict__.get("forward", None)
     if inst_fwd is not None and callable(inst_fwd):
         return inst_fwd(*args, **kwargs)
+    if _active_threads and any_torch_dispatch_mode_on_stack() and len(args) == 1 and not kwargs:
+        from jittor.nn.modules.linear import _NATIVE_LINEAR_EXECUTE
+        if (type(self).execute is _NATIVE_LINEAR_EXECUTE and "execute" not in self.__dict__
+                and not _prefer_forward(type(self))):
+            from ...wrapper_subclass import dispatch_torch_dispatch
+            torch = get_install_context(jt).target_namespace
+            weight, bias = self.weight, self.bias
+            operands = (args[0], weight) if bias is None else (args[0], weight, bias)
+            handled, result = dispatch_torch_dispatch(torch.ops.aten.linear.default, operands)
+            if handled:
+                return result
     rms_norm = _standard_rms_norm(self, args, kwargs)
     if rms_norm is not None:
         return rms_norm
