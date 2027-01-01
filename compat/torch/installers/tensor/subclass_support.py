@@ -200,7 +200,10 @@ def _make_unbound_method_wrapper(tensor_cls, public_name, raw_fn):
         return raw_fn(*args, **kwargs)
 
     _unbound_tensor_method.__name__ = public_name
-    _unbound_tensor_method.__qualname__ = getattr(raw_fn, "__qualname__", public_name)
+    qualname = getattr(raw_fn, "__qualname__", public_name)
+    if qualname.startswith("_VariableFunctionsClass."):
+        qualname = "TensorBase." + public_name
+    _unbound_tensor_method.__qualname__ = qualname
     _unbound_tensor_method.__module__ = getattr(raw_fn, "__module__", "torch")
     _unbound_tensor_method.__doc__ = getattr(raw_fn, "__doc__", None)
     _unbound_tensor_method.__wrapped__ = raw_fn

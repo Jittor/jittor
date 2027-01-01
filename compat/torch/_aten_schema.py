@@ -7,6 +7,7 @@ import jittor as jt
 
 from ._aten_signatures import SIGNATURES
 from .types import device, dtype
+from .tensor_layout import memory_format
 
 
 @lru_cache(None)
@@ -59,9 +60,9 @@ def _matches(kind, value):
     if kind == "Layout":
         return type(value).__name__ == "layout"
     if kind == "MemoryFormat":
-        return isinstance(value, str) and value in (
+        return isinstance(value, memory_format) or (isinstance(value, str) and value in (
             "preserve_format", "contiguous_format", "channels_last", "channels_last_3d",
-        )
+        ))
     return kind != "t" and type(value).__name__ == kind
 
 
@@ -71,12 +72,12 @@ _ARITHMETIC = frozenset(("add", "sub", "mul", "div", "add_", "sub_", "mul_", "di
 def _mismatch(name, signature, args, kwargs, *, packet):
     params = _parameters(signature)
     if len(args) > len(params) and not signature.endswith("..."):
-        return "received too many positional arguments"
+        return "received too many positional arguments."
     remaining = len(kwargs)
     for i, (key, kind, kw_only, optional) in enumerate(params):
         if i < len(args):
             if kw_only:
-                return f"argument '{key}' is keyword-only"
+                return f"argument '{key}' is keyword-only."
             value = args[i]
         elif key in kwargs:
             value = kwargs[key]
@@ -84,7 +85,7 @@ def _mismatch(name, signature, args, kwargs, *, packet):
         elif optional:
             continue
         else:
-            return f"is missing value for argument '{key}'"
+            return f"is missing value for argument '{key}'."
         # Public arithmetic redispatches wrapped scalars via the Tensor overload.
         # A packet must still prefer its real Scalar overload.
         if kind == "Tensor" and isinstance(value, Number):
@@ -97,9 +98,10 @@ def _mismatch(name, signature, args, kwargs, *, packet):
         if not _matches(kind, value):
             expected = {"Scalar": "number", "int[]": "List[int]"}.get(kind, kind)
             actual = "Tensor" if isinstance(value, jt.Var) else type(value).__name__
-            return f"Expected a value of type '{expected}' for argument '{key}' but instead found type '{actual}'"
+            return (f"Expected a value of type '{expected}' for argument '{key}' "
+                    f"but instead found type '{actual}'.\nPosition: {i}")
     if remaining:
-        return "received duplicate or unexpected keyword arguments"
+        return "received duplicate or unexpected keyword arguments."
     return None
 
 
@@ -128,7 +130,7 @@ def bind_eager(name, overload, args, kwargs):
     signature = SIGNATURES[name][overload]
     error = _mismatch(name, signature, args, kwargs, packet=False)
     if error:
-        raise RuntimeError(f"aten::{name}() {error}.")
+        raise RuntimeError(f"aten::{name}() {error}")
     # Frontend functions often use 'input' for 'self' or a different
     # spelling for the second argument. Pass the contiguous prefix by position.
     params = _parameters(signature)

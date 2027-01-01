@@ -9,6 +9,7 @@ from jittor._core.var import device_scope_like
 import jittor as jt
 
 from ..context import registry_for
+from .._dispatch_mode import _active_threads, any_torch_dispatch_mode_on_stack
 from ..fidelity import Fidelity, register_api_bindings
 from ...diagnostics import EXPECTED, swallowed
 
@@ -97,8 +98,20 @@ def _normal_values(tensor, mean=0.0, std=1.0, generator=None):
     return value
 
 
+def _dispatch_random_init(name, tensor, first, second, generator):
+    # Both schemas have trailing defaults (0., 1.) and a keyword-only generator.
+    args = (tensor, float(first), float(second))
+    count = 3 if args[2] != 1.0 else 2 if args[1] != 0.0 else 1
+    kwargs = {} if generator is None else {"generator": generator}
+    op = getattr(get_install_context(jt).target_namespace.ops.aten, name)
+    with jt.no_grad():
+        return op.default(*args[:count], **kwargs)
+
+
 def normal_(tensor, mean=0.0, std=1.0, generator=None):
     if _not_var(tensor): return tensor
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        return _dispatch_random_init("normal_", tensor, mean, std, generator)
     return _assign(tensor, _normal_values(tensor, mean, std, generator))
 
 
@@ -162,12 +175,18 @@ def uniform_(tensor, a=0.0, b=1.0, generator=None, *, low=None, high=None):
             raise TypeError("uniform_ received conflicting values for b and high")
         b = high
     if _not_var(tensor): return tensor
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        return _dispatch_random_init("uniform_", tensor, a, b, generator)
     return _assign(tensor, _uniform_values(tensor, a, b, generator))
 
 
-def _fill(tensor, value):
+def _fill(tensor, value, *, zero=False):
     if _not_var(tensor):
         return tensor
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        aten = get_install_context(jt).target_namespace.ops.aten
+        with jt.no_grad():
+            return aten.zero_.default(tensor) if zero else aten.fill_.Scalar(tensor, value)
     # A constant needs only one write per storage location on expanded views.
     with jt.no_grad(), device_scope_like(tensor):
         axes = _expanded_axes(tensor)
@@ -180,7 +199,7 @@ def _fill(tensor, value):
 
 
 def zeros_(tensor):
-    return _fill(tensor, 0)
+    return _fill(tensor, 0, zero=True)
 
 
 def kaiming_uniform_(tensor, a=0, mode='fan_in',
@@ -194,7 +213,7 @@ def kaiming_uniform_(tensor, a=0, mode='fan_in',
 
 
 def ones_(tensor):
-    return _fill(tensor, 1)
+    return _fill(tensor, 1.0)
 
 
 def constant_(tensor, val=0.0, *, value=None):

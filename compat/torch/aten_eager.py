@@ -665,7 +665,7 @@ def _aten_result(torch_mod, name, function, args, kwargs, overload):
     if kwargs and "self" in kwargs:
         args = (kwargs["self"],) + tuple(args)
         kwargs = {k: v for k, v in kwargs.items() if k != "self"}
-    if kwargs and name in ("sort", "topk", "max", "min"):
+    if kwargs and name in ("sort", "topk", "median", "nanmedian", "max", "min"):
         pair_keys = (
             ("max", "max_values") if name == "max"
             else ("min", "min_indices") if name == "min"

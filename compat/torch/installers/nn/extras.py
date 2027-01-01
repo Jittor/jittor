@@ -797,6 +797,8 @@ def _install_nn_extras(nn, registry=None):
             if not hasattr(_c, "output_padding"):
                 _c.output_padding = (0, 0)
             _c.reset_parameters = _conv_reset_parameters
+            if _cn == "Conv2d":
+                _c._init_conv2d_parameters = _extra_api._init_conv2d_parameters
     for _cn in (
         "ConvTranspose", "ConvTranspose1d", "ConvTranspose2d", "ConvTranspose3d"
     ):
@@ -880,7 +882,7 @@ def _install_nn_extras(nn, registry=None):
     if (embedding_cls is not None and
             not getattr(embedding_cls, "_torch_dtype_patched", False)):
         native_embedding_init = embedding_cls.__init__
-
+        embedding_cls._plain_tensor_types = (jt.Var, _torch_target.Tensor, nn.Parameter)
 
         embedding_cls.__init__ = embedding_init
         embedding_cls.execute = _extra_api.embedding_execute

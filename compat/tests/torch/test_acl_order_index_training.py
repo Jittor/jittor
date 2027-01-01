@@ -409,7 +409,7 @@ def test_embedding_public_mode_and_redispatch(device, trainable):
         assert F.embedding(ids, module.weight) is replacement
         assert F.embedding(ids, module.weight, 3, None, 2., True, True) is replacement
         assert module(ids) is replacement
-    assert events == [(-1, False, False), (3, True, True), (2, False, False)]
+    assert events == [(), (3, True, True), (2,)]
     with Mode(True):
         actual = module(ids)
     assert len(events) == 4
@@ -527,7 +527,7 @@ def test_to_positional_mode_and_redispatch(device):
         assert x.to("cpu", torch.float32, True, True) is replacement
         assert x.to(torch.float32, True) is x
     assert options == [
-        {"device": torch.device(1)},
+        {"dtype": x.dtype, "layout": torch.strided, "device": torch.device(1)},
         {"device": torch.device(1), "dtype": torch.float16},
         {"dtype": torch.float16, "non_blocking": True},
         {"dtype": torch.float32},
