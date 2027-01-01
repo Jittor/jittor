@@ -1259,7 +1259,7 @@ def _rocm_eager_functionals(tensor_type, parameter_type, dtypes, gelu, layer_nor
         return layer_norm(input, normalized_shape, weight, bias, eps, elementwise_affine)
 
     @wraps(softmax)
-    def direct_softmax(input, dim=-1, _stacklevel=3, dtype=None):
+    def direct_softmax(input, dim=None, _stacklevel=3, dtype=None):
         if (dtype is None and type(input) is tensor_type and type(dim) is int
                 and -(1 << 63) <= dim < (1 << 63) and input.placement_backend == 3
                 and input.is_finished and sm_admitted()
@@ -1331,9 +1331,21 @@ def _ensure_fast_sm_dtypes():
         _FAST_SM_FP32_DTYPES = frozenset(_t_fp32 + (jt.float32,))
 
 
-def _softmax(input, dim=-1, _stacklevel=3, dtype=None):
+def _implicit_softmax_dim(input, name, stacklevel):
+    ndim = int(input.ndim)
+    dim = 0 if ndim in (0, 1, 3) else 1
+    warnings.warn(
+        "Implicit dimension choice for %s has been deprecated. "
+        "Change the call to include dim=%d as an argument." % (name, dim),
+        UserWarning, stacklevel=max(1, int(stacklevel) - 1))
+    return dim
+
+
+def _softmax(input, dim=None, _stacklevel=3, dtype=None):
     if dtype is not None:
         input = input.cast(_dtype_to_str(dtype))
+    if dim is None:
+        dim = _implicit_softmax_dim(input, "softmax", _stacklevel)
     if (type(dim) is int and isinstance(input, jt.Var)
             and input.placement_backend == 1 and not _JT_FLAGS.amp_reg):
         if _FAST_SM_DTYPES_OBJ is None:
@@ -1381,6 +1393,8 @@ def _log_softmax(input, dim=None, _stacklevel=3, dtype=None):
     # logits). The native function takes no dtype, as with softmax above.
     if dtype is not None:
         input = input.cast(_dtype_to_str(dtype))
+    if dim is None:
+        dim = _implicit_softmax_dim(input, "log_softmax", _stacklevel)
     if (type(dim) is int and isinstance(input, jt.Var)
             and input.placement_backend == 1 and not _JT_FLAGS.amp_reg):
         if _FAST_SM_DTYPES_OBJ is None:
@@ -2515,6 +2529,10 @@ def _install_functional(ctx):
     if getattr(jt.compiler, "has_rocm", False):
         from .pooling import install as install_pooling
         install_pooling(nn, F)
+    # Re-publish the compatibility implementations after backend installers so
+    # CUDA/ROCm eager wrappers cannot restore the native last-dimension default.
+    F.softmax = _softmax
+    F.log_softmax = _log_softmax
     nn.functional = F
     g.nn.functional = nn.functional
     _top_functional = ctx.registry.get("torch.functional")

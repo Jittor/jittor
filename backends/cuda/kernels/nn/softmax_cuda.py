@@ -8,6 +8,7 @@ from functools import lru_cache, wraps
 from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._runtime.backend_libraries import library_resource
 from jittor._runtime.dispatch import backend_op, optional_kernel, select_kernel
+from .higher_order import requested_by_torch_autograd
 
 _BACKEND_SOFTMAX = backend_op("softmax")
 
@@ -948,6 +949,10 @@ if (total > 0) {{
                 cuda_header='#include <type/fp16_compute.h>\n',
                 cuda_src=execute_source)
 
+        def _run_call(self, *inputs):
+            self._saved_input = jt.ops.reshape(inputs[0], inputs[0].shape)
+            return super()._run_call(*inputs)
+
         def execute(self, x, norm_dim):
             self._dim = int(norm_dim)
             self.save_vars = jt.code(
@@ -958,7 +963,17 @@ if (total > 0) {{
             return self.save_vars
 
         def grad(self, grad_x):
-            return _softmax_strided_grad(self.save_vars, grad_x, self._dim, bool(log))
+            if not requested_by_torch_autograd():
+                return _softmax_strided_grad(self.save_vars, grad_x, self._dim, bool(log))
+            x = self._saved_input
+            shifted = x - jt.max(x, self._dim, keepdims=True)
+            if log:
+                y = shifted - jt.log(jt.exp(shifted).sum(self._dim, keepdims=True))
+                return grad_x - jt.exp(y) * grad_x.sum(self._dim, keepdims=True)
+            y = jt.exp(shifted)
+            y = y / y.sum(self._dim, keepdims=True)
+            dot = (y * grad_x).sum(self._dim, keepdims=True)
+            return y * (grad_x - dot)
 
     return CodeSoftmaxStrided
 

@@ -12,6 +12,18 @@
 
 namespace jittor {
 
+bool current_grad_create_graph();
+static inline bool grad_seed_requires_grad(Var* v) {
+    if (!v || v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled)) return false;
+    if (!v->input() && !v->flag(VarFlags::_explicit_requires_grad)) return false;
+    if (v->autograd_alias && v->autograd_alias->requires_grad()) return true;
+    if (!v->input()) return false;
+    for (auto& edge : v->input()->_inputs) {
+        if (edge.reverse().index >= 0 && grad_seed_requires_grad(edge.node->var())) return true;
+    }
+    return false;
+}
+
 static inline int fast_ap_dtype_id(NanoString dt) {
     if (dt == ns_float32) return 0;
     if (dt == ns_float16) return 1;
@@ -140,6 +152,8 @@ VarPtr FastAvgPoolOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     (void)v_index;
     static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
     static auto make_bwd = op_constructor<VarPtr, Var*, NanoVector, NanoVector, NanoVector, NanoVector, bool, int>("fast_avg_pool_bwd");
+    static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
+    static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
     VarPtr df_h;
     Var* df = dout;
     if (dout->dtype() != x->dtype()) {
@@ -153,11 +167,29 @@ VarPtr FastAvgPoolOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
         in_spatial.push_back(x->shape[1]);
         in_spatial.push_back(x->shape[2]);
         VarPtr dx_nchw = make_bwd(df_nchw.ptr, kernel, stride, padding, in_spatial, count_include_pad, 2);
-        return make_transpose(dx_nchw.ptr, NanoVector(0, 2, 3, 1));
+        VarPtr result = make_transpose(dx_nchw.ptr, NanoVector(0, 2, 3, 1));
+        if (current_grad_create_graph()) {
+            auto never = make_binary(x, x, ns_less);
+            result = make_ternary(never, x, result);
+            if (mode == 2 && in_spatial.size() == 2
+                    && out_spatial[0] == 1 && out_spatial[1] == 1
+                    && !grad_seed_requires_grad(dout))
+                result->set_stop_grad();
+        }
+        return result;
     }
     NanoVector in_spatial;
     for (int i = 2; i < (int)x->shape.size(); ++i) in_spatial.push_back(x->shape[i]);
-    return make_bwd(df, kernel, stride, padding, in_spatial, count_include_pad, mode);
+    VarPtr result = make_bwd(df, kernel, stride, padding, in_spatial, count_include_pad, mode);
+    if (current_grad_create_graph()) {
+        auto never = make_binary(x, x, ns_less);
+        result = make_ternary(never, x, result);
+        if (mode == 2 && in_spatial.size() == 2
+                && out_spatial[0] == 1 && out_spatial[1] == 1
+                && !grad_seed_requires_grad(dout))
+            result->set_stop_grad();
+    }
+    return result;
 }
 
 } // namespace jittor

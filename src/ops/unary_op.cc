@@ -1154,7 +1154,12 @@ VarPtr UnaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         auto below = make_binary(x, zeros, ns_less);
         auto above = make_binary(x, zeros, ns_greater);
         auto negative_side = make_ternary(below, neg, no_grad);
-        return make_ternary(above, dout, negative_side);
+        auto result = make_ternary(above, dout, negative_side);
+        if (autograd_policy.preserve_requires_grad_on_assignment && current_grad_create_graph()) {
+            auto never = make_binary(x, x, ns_less);
+            result = make_ternary(never, x, result);
+        }
+        return result;
     }
     if (ns == ns_log)
         return make_binary(dout, x, ns_divide);

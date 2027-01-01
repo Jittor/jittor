@@ -109,14 +109,8 @@ inline bool is_backward_leaf(Var* v) {
 bool current_grad_retain_graph();
 // Torch builds derivatives with grad enabled even on first-order backward.
 // Only the matching preparation may opt out of constructing higher VJPs.
-struct GradPreparationScope {
-    VarHolder* previous;
-    explicit GradPreparationScope(VarHolder* loss, bool create_graph);
-    GradPreparationScope(const GradPreparationScope&) = delete;
-    GradPreparationScope& operator=(const GradPreparationScope&) = delete;
-    ~GradPreparationScope();
-};
 EXTERN_LIB bool current_grad_create_graph();
+EXTERN_LIB void set_grad_create_graph(bool enabled);
 // Whether the current reverse traversal reaches this input (including
 // intermediate nodes between the loss and a requested leaf).
 EXTERN_LIB bool grad_input_reachable(Var* input);

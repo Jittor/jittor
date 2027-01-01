@@ -1247,20 +1247,14 @@ struct GradScratchLease {
 } // namespace
 
 static thread_local bool g_current_grad_retain_graph = true;
-static thread_local bool g_current_grad_create_graph = true;
-static thread_local VarHolder* first_order_loss = nullptr;
-
-GradPreparationScope::GradPreparationScope(VarHolder* loss, bool create_graph)
-    : previous(first_order_loss) {
-    first_order_loss = create_graph ? nullptr : loss;
-}
-
-GradPreparationScope::~GradPreparationScope() {
-    first_order_loss = previous;
-}
+static thread_local bool g_current_grad_create_graph = false;
 
 bool current_grad_create_graph() {
     return g_current_grad_create_graph;
+}
+
+void set_grad_create_graph(bool enabled) {
+    g_current_grad_create_graph = enabled;
 }
 
 bool current_grad_retain_graph() {
@@ -1483,10 +1477,8 @@ struct GradGraphScope {
     GradGraphScope(bool retain, Var* loss)
         : prev_retain(g_current_grad_retain_graph), prev_create(g_current_grad_create_graph) {
         g_current_grad_retain_graph = retain;
-        // Consume the opt-in once. A nested native grad() in a hook must
-        // keep its normal differentiable behavior, even on the same loss.
-        g_current_grad_create_graph = !first_order_loss || first_order_loss->var != loss;
-        if (!g_current_grad_create_graph) first_order_loss = nullptr;
+        // create_graph is controlled only by the explicit Python/native scope.
+        // Ordinary jt.grad inherits the default false state.
     }
     ~GradGraphScope() {
         g_current_grad_retain_graph = prev_retain;

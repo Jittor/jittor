@@ -10,6 +10,7 @@ from jittor._runtime.dispatch import native_rule, optional_kernel
 
 from .layer_norm_training_cuda import _warp_warps_per_block
 from .rms_norm_cuda import _autocast_enabled
+from .higher_order import requested_by_torch_autograd
 
 
 def _gamma_segments(hidden_size, rows):
@@ -1243,11 +1244,27 @@ def _rms_norm_training_cuda_cls(hidden_size, single_round=False, need_gamma_grad
                 [x.shape, (rows,)], [x.dtype, "float32"], [x, gamma], scalars=(eps,),
             )
             self.saved = x, rstd, gamma
+            self._eps = float(eps)
             return y
 
         def grad(self, grad_y):
             x, rstd, gamma = self.saved
             dtype = x.dtype
+            if requested_by_torch_autograd():
+                # Keep the fused CUDA forward and first-order backward.  A
+                # retained graph needs the RMS statistics expressed as Jittor
+                # ops so the next backward can see their dependence on x.
+                if grad_y.dtype != dtype:
+                    grad_y = grad_y.cast(dtype)
+                hidden = int(x.shape[-1])
+                rstd_graph = jt.rsqrt(
+                    jt.mean(x * x, dim=-1, keepdims=True) + self._eps)
+                xhat = x * rstd_graph
+                weighted = grad_y * gamma
+                mean_gx = jt.mean(weighted * xhat, dim=-1, keepdims=True)
+                grad_x = rstd_graph * (weighted - xhat * mean_gx)
+                grad_gamma = (grad_y * xhat).reshape((-1, hidden)).sum(0)
+                return grad_x, grad_gamma, None
             if grad_y.dtype != dtype:
                 grad_y = grad_y.cast(dtype)
             if not grad_y._storage_is_contiguous():
@@ -2731,6 +2748,8 @@ def _supports_add_rms_norm_training(x, residual, gamma, epsilon=1e-6):
                  dtypes=("float32", "float16", "bfloat16"),
                  supports=_supports_add_rms_norm_training)
 def _add_rms_norm_training_cuda(x, residual, gamma, epsilon=1e-6):
+    if requested_by_torch_autograd():
+        return None
     cls = _add_rms_norm_training_cuda_cls(
         x.shape[-1], float(epsilon), _jittor_dtype_name(x.dtype)
     )

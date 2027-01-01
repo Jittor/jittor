@@ -622,6 +622,8 @@ PyObject* make_fast_is_tensor(PyObject* owner);
 PyObject* make_fast_grad_mode(PyObject* decorate, int mode);
 // @pyjt(_torch_grad_enabled)
 bool torch_grad_enabled();
+// @pyjt(_set_current_grad_create_graph)
+bool set_current_grad_create_graph(bool enabled);
 // @pyjt(_set_inference_grad_enabled)
 void set_inference_grad_enabled(bool enabled);
 // @pyjt(_is_inference_mode_enabled)

@@ -29,6 +29,24 @@
 
 namespace jittor {
 
+bool current_grad_create_graph();
+Op* backward_grad_fn(Var*);
+static inline bool direct_backward_leaf(Var* v) {
+    return !backward_grad_fn(v)
+        && !(v->flag(VarFlags::_had_backward_producer) && !v->is_stop_grad()
+             && !v->flag(VarFlags::_requires_grad_disabled));
+}
+static inline bool grad_seed_requires_grad(Var* v) {
+    if (!v || v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled)) return false;
+    if (v->autograd_alias && v->autograd_alias->requires_grad()) return true;
+    if (!v->input() && !v->flag(VarFlags::_explicit_requires_grad)) return false;
+    if (!v->input()) return false;
+    for (auto& edge : v->input()->_inputs) {
+        if (edge.reverse().index >= 0 && grad_seed_requires_grad(edge.node->var())) return true;
+    }
+    return false;
+}
+
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 // Kernel template: binary_op.jit.cc
@@ -1108,10 +1126,12 @@ VarPtr BinaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     if (ns == ns_maximum || ns == ns_minimum) {
         auto zeros = make_number(0, dout);
         auto cond = make_binary(y, z, ns_equal);
-        if (v_index==1)
-            return make_ternary(cond, dout, zeros);
-        else
-            return make_ternary(cond, zeros, dout);
+        VarPtr result = v_index==1
+            ? make_ternary(cond, dout, zeros)
+            : make_ternary(cond, zeros, dout);
+        if (current_grad_create_graph() && !grad_seed_requires_grad(dout))
+            result->set_stop_grad();
+        return result;
     }
     if (ns == ns_pow && z->dtype().is_complex()) {
         // z = x^y is holomorphic in both (principal branch), so each gradient

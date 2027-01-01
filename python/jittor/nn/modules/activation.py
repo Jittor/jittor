@@ -1,6 +1,7 @@
 """Stateful activation modules exposed through :mod:`jittor.nn`."""
 
 import jittor as jt
+import warnings
 
 
 class RReLU(jt.Module):
@@ -108,6 +109,13 @@ class _FunctionModule(jt.Module):
         self.kw = kw
 
     def execute(self, *args):
+        if (self._function_name in ("softmax", "log_softmax")
+                and self.kw.get("dim", object()) is None):
+            dim = 0 if args[0].ndim in (0, 1, 3) else 1
+            warnings.warn(
+                "Implicit dimension choice for %s has been deprecated. "
+                "Change the call to include dim=%d as an argument." % (self._function_name, dim),
+                UserWarning, stacklevel=3)
         function = getattr(jt.nn, self._function_name)
         return function(*args, *self.args, **self.kw)
 

@@ -5,6 +5,7 @@ from functools import lru_cache, wraps
 
 import jittor as jt
 from jittor._runtime.core_api import _output_requires_grad
+from jittor._core.hooks import _backward_grad_mode
 
 from ... import _arg_policy
 from ._layout import channels_last_source
@@ -55,6 +56,16 @@ def _bn_function_cls(dims, eps):
     # all-reduced, the chain runs back through mpi_all_reduce, which is what
     # makes the cross-rank gradient right.
     class _BN(jt.Function):
+        def _run_call(self, *inputs):
+            # Keep replayable inputs for a differentiable second backward. The
+            # saved forward statistics are intentionally detached by the CUDA
+            # provider, so reconstructing from the input is required for the
+            # Hessian path.
+            self.saved = tuple(jt.ops.reshape(value, value.shape)
+                               if isinstance(value, jt.Var) else value
+                               for value in inputs)
+            return super()._run_call(*inputs)
+
         def execute(self, x, mean, var):
             rstd = jt.rsqrt(var + eps).broadcast(x, dims)
             xhat = (x - mean.broadcast(x, dims)) * rstd
@@ -63,7 +74,12 @@ def _bn_function_cls(dims, eps):
             return xhat
 
         def grad(self, g):
-            xhat, rstd = self.xhat, self.rstd
+            if not _backward_grad_mode.get():
+                xhat, rstd = self.xhat, self.rstd
+            else:
+                x, mean, var = self.saved
+                rstd = jt.rsqrt(var + eps).broadcast(x, dims)
+                xhat = (x - mean.broadcast(x, dims)) * rstd
             return (
                 g * rstd,                                   # d/dx
                 -(g * rstd).sum(dims),                      # d/dmean

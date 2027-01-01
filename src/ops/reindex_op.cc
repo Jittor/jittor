@@ -15,9 +15,13 @@
 
 namespace jittor {
 
+bool current_grad_create_graph();
+
 #ifndef JIT
 static auto make_reindex_reduce = op_constructor<VarPtr, Var*, NanoString, NanoVector, vector<string>&&, vector<string>&&, vector<Var*>&&>("reindex_reduce");
 static auto make_reindex = op_constructor<VarPtr, Var*, NanoVector, vector<string>&&, float64, vector<string>&&, vector<Var*>&&>("reindex");
+static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
+static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
     
 ReindexOp::ReindexOp(Var* x, NanoVector shape, vector<string>&& indexes, float64 overflow_value, vector<string>&& overflow_conditions, vector<Var*>&& extras)
     : x(x), 
@@ -82,6 +86,10 @@ VarPtr ReindexOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     if (v_index) return nullptr;
     VarPtr g = make_reindex_reduce(dout, ns_add, x->shape, clone(indexes), clone(overflow_conditions), move(extras));
     auto* rrop = static_cast<ReindexReduceOp*>(g->input());
+    if (current_grad_create_graph()) {
+        auto never = make_binary(x, x, ns_less);
+        g = make_ternary(never, x, g);
+    }
     if (wrap_neg) rrop->wrap_neg = true;
     if (check_bounds) rrop->check_bounds = true;
     return g;

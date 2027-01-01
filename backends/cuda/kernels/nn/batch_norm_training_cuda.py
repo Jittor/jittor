@@ -23,6 +23,7 @@ from jittor._runtime.backend_libraries import library_resource
 from jittor._runtime.dispatch import optional_kernel
 from jittor.nn.functional.activation import offer_activation
 from jittor.nn.functional._layout import channels_last_source, channels_last_view, take_channels_last
+from .higher_order import requested_by_torch_autograd
 
 #: Blocks a reduction aims for: a few per SM on current parts. More segments
 #: add partial results to combine; fewer leave SMs idle on narrow layers.
@@ -713,6 +714,7 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
             self.output = y if residual else None
             self.stats_given = len(stats)
             self.saved = x, mean, rstd, weight, coef
+            self._eps = float(eps)
             # The statistics the step computed anyway, for the running
             # buffers; outside the tape, like the buffers themselves.
             if not stats:
@@ -725,6 +727,28 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
             if residual:
                 # relu's gradient, from the output; the residual's is the same.
                 grad_y = grad_y * (self.output > 0.0).cast(grad_y.dtype)
+            if requested_by_torch_autograd():
+                # The fused first-order kernel remains below. Recompute the
+                # training statistics with differentiable reductions only when
+                # a retained graph is requested for a Hessian/HVP.
+                dims = (0,) + tuple(range(2, x.ndim))
+                mean_graph = jt.mean(x, dims=dims, keepdims=True)
+                deviation = x - mean_graph
+                var_graph = jt.mean(deviation * deviation, dims=dims, keepdims=True)
+                rstd_graph = jt.rsqrt(var_graph + self._eps)
+                xhat = deviation * rstd_graph
+                if isinstance(weight, jt.Var):
+                    w_view = weight.reshape((1, int(weight.shape[0])) + (1,) * (x.ndim - 2))
+                else:
+                    w_view = weight
+                weighted = grad_y * w_view
+                mean_g = jt.mean(weighted, dims=dims, keepdims=True)
+                mean_gx = jt.mean(weighted * xhat, dims=dims, keepdims=True)
+                grad_x = rstd_graph * (weighted - mean_g - xhat * mean_gx)
+                grad_weight = (grad_y * xhat).sum(dims).reshape(weight.shape) if isinstance(weight, jt.Var) else None
+                grad_bias = grad_y.sum(dims).reshape(weight.shape) if isinstance(weight, jt.Var) else None
+                grad_residual = (grad_y,) if residual else ()
+                return (grad_x, grad_weight, grad_bias) + grad_residual + (None,) * self.stats_given
             w_shape, w_dtype = weight.shape, weight.dtype
             shapes = (grad_y.shape, w_shape, w_shape)
             dtypes = (grad_y.dtype, w_dtype, w_dtype)
@@ -1117,7 +1141,7 @@ def _supports_batch_norm_training(x, weight, bias, eps):
                  supports=_supports_batch_norm_training)
 def _batch_norm_cuda_statistics(x, weight, bias, eps):
     """``(y, mean, var)``: the output and the biased batch statistics it used."""
-    if not _output_requires_grad(weight, bias):
+    if not requested_by_torch_autograd() and not _output_requires_grad(weight, bias):
         from .batch_norm_frozen_cuda import _frozen_batch_norm_statistics
         frozen = _frozen_batch_norm_statistics(x, weight, bias, eps)
         if frozen is not None:
@@ -1132,7 +1156,7 @@ def _batch_norm_cuda_statistics(x, weight, bias, eps):
             offered = take_channels_last(x)
             if offered is not None:
                 source = _nhwc_source(offered)
-        if source is not None:
+        if source is not None and not requested_by_torch_autograd():
             return _batch_norm_nhwc_statistics(source, shape, weight, bias, eps)
     spatial = h * w
     key = (n, c, spatial, float(eps), _vector(dtype, spatial))

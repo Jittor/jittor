@@ -253,6 +253,19 @@ def _adaptive_avg_pool3d_general(x, output_size):
     return y.squeeze(0) if unbatched else y
 
 
+from .higher_order import seed_requires_grad
+
+
+class _AdaptiveMean1x1(jt.Function):
+    def execute(self, x):
+        self._shape = tuple(x.shape)
+        return jt.mean(x, [2, 3], keepdims=True)
+    def grad(self, g):
+        result = g.broadcast(self._shape)
+        if not seed_requires_grad(g): return result.detach().stop_grad()
+        return result
+
+
 def _legacy_adaptive_avg_pool2d(x, *, output_size):
     if isinstance(output_size, int):
         oh = output_size
@@ -264,7 +277,7 @@ def _legacy_adaptive_avg_pool2d(x, *, output_size):
     else:
         raise TypeError(f"AdaptiveAvgPool2d only support int, tuple or list input. Not support {type(output_size)} yet.")
     if oh == 1 and ow == 1:
-        return x.reduce("mean", [2,3], keepdims=True)
+        return _AdaptiveMean1x1.apply(x)
     expect_rank(x, 4, "adaptive_avg_pool2d")
     N,C,H,W = x.shape
     sh = math.floor(H / oh)
