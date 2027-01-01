@@ -405,27 +405,41 @@ def _norm_reduce_kw(a, k):
     if d is None and len(a) >= 1:
         if isinstance(a[0], (tuple, list)):
             d = a[0]
-            a = a[1:]  # consume positional tuple-of-dims
-        elif isinstance(a[0], (int, np.integer)) and not isinstance(a[0], bool):
+            a = a[1:]
+        elif type(a[0]) is int:
             d = a[0]
-            a = a[1:]  # consume positional scalar dim
-    # torch spells it keepdim; jittor's tuple overload spells it keepdims.
+            a = a[1:]
+        elif isinstance(a[0], str):
+            raise RuntimeError("Invalid name: %r" % a[0])
+        elif isinstance(a[0], (bool, float, np.generic)):
+            raise TypeError("reduction dim must be an integer or tuple of integers")
     keep = k.pop("keepdim", k.pop("keepdims", None))
-    if keep is None and d is not None and len(a) >= 1 and isinstance(a[0], bool):
+    if keep is not None and type(keep) is not bool:
+        raise TypeError("keepdim must be a bool")
+    if keep is None and d is not None and len(a) >= 1 and type(a[0]) is bool:
         keep = a[0]
-        a = a[1:]  # consume positional keepdim
+        a = a[1:]
+    if d is None and keep is not None:
+        raise TypeError("reduction received keepdim without dim")
     if d is not None:
-        # jittor's scalar `dim` overload rejects keepdims, while its tuple
-        # `dims` overload supports it -> always route through `dims` when a
-        # keepdim was requested (wrap a scalar dim into a 1-tuple).
         if isinstance(d, (tuple, list)):
-            k["dims"] = tuple(int(x) for x in d)
+            for value in d:
+                if type(value) is str:
+                    raise RuntimeError("Invalid name: %r" % value)
+                if type(value) is not int:
+                    raise TypeError("reduction dim must be an integer")
+            dims = tuple(d)
+            k["dims"] = dims
+        elif type(d) is str:
+            raise RuntimeError("Invalid name: %r" % d)
+        elif type(d) is not int:
+            raise TypeError("reduction dim must be an integer")
         elif keep is not None:
-            k["dims"] = (int(d),)
+            k["dims"] = (d,)
         else:
-            k["dim"] = int(d)
+            k["dim"] = d
     if keep is not None:
-        k["keepdims"] = bool(keep)
+        k["keepdims"] = keep
     return a, k
 
 
@@ -573,6 +587,8 @@ def _torch_mean(input, *a, **k):
 
 
 def _index_add_inplace(self, dim, index, source, *, alpha=1):
+    from ..op_contracts import _validate_index_add_contract
+    _validate_index_add_contract((self, dim, index, source), {})
     if jt.flags.no_grad and not jt.flags.amp_reg and self.placement_backend == 1:
         fast = _try_index_add_inplace_cuda(self, dim, index, source, alpha=alpha)
         if fast is not None:
@@ -698,6 +714,33 @@ def _anyall_reduce(name, self, dim=None, keepdim=False, *, axis=None,
 
 def _axis_reduce(name, self, *a, **k):
     orig = get_install_context(jt).state["tensor_shape_api"]["reductions"][name]
+    if name in ("amax", "amin"):
+        if "dtype" in k:
+            raise TypeError("%s() got an unexpected keyword argument 'dtype'" % name)
+        out = k.pop("out", None)
+        k_copy = dict(k)
+        raw_dim = k_copy.get("dim", k_copy.get("axis", k_copy.get("dims", a[0] if a else None)))
+        if raw_dim is not None:
+            if isinstance(raw_dim, (tuple, list)):
+                for item in raw_dim:
+                    if isinstance(item, bool) or type(item) is not int:
+                        raise TypeError(
+                            "%s(): argument 'dim' must be tuple of ints, not %s"
+                            % (name, type(item).__name__)
+                        )
+            elif isinstance(raw_dim, bool) or type(raw_dim) is not int:
+                raise TypeError(
+                    "%s(): argument 'dim' must be tuple of ints, not %s"
+                    % (name, type(raw_dim).__name__)
+                )
+        a, k = _norm_reduce_kw(a, k_copy)
+        result = orig(self, *a, **k)
+        if out is not None:
+            if tuple(out.shape) != tuple(result.shape):
+                out.assign(result.cast(out.dtype))
+                return out
+            return out.copy_(result)
+        return result
     if "axis" in k:
         k["dim"] = k.pop("axis")
     return orig(self, *a, **k)

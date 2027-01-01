@@ -170,6 +170,8 @@ def index_fill_(x,dim,indexs,val):
         val – the value to fill with
     '''
     import jittor as jt
+    if isinstance(indexs, Var) and _jittor_dtype_name(indexs.dtype) != "int64":
+        raise IndexError("index_fill_(): Expected dtype int64 for index.")
     # NOTE: the old impl (`overflow_conditions=[f'i{dim}=={i}' for i in indexs]`) was
     # broken three ways: f'i{dim}' crashed JIT compile for negative dim (emits 'i-1'),
     # it iterated the index TENSOR into an f-string (only worked for a python int list),
@@ -184,6 +186,8 @@ def index_fill(x, dim, index, val):
     positions with scalar `val`. '''
     import jittor as jt
     from .._core.var import device_scope_like
+    if isinstance(index, Var) and _jittor_dtype_name(index.dtype) != "int64":
+        raise IndexError("index_fill_(): Expected dtype int64 for index.")
     d = _indexing_dim("index_fill", x, dim)
     size = int(x.shape[d])
     with device_scope_like(x):
@@ -207,7 +211,10 @@ def index_fill(x, dim, index, val):
         # Supply dtype at construction: full_like's scalar fast path can
         # first narrow a Python int to int32 before casting it to int64.
         fill = jt.array(val, dtype=x.dtype).broadcast(x.shape)
-        return jt.ternary(mask, fill, x)
+        result = jt.ternary(mask, fill, x)
+        if not getattr(x, "requires_grad", False) and not getattr(val, "requires_grad", False):
+            result = result.stop_grad()
+        return result
 
 
 def _indexing_dim(op, x, dim):
@@ -219,10 +226,12 @@ def _indexing_dim(op, x, dim):
     no bound.
     """
     ndim = x.ndim
-    if not isinstance(dim, _numbers.Integral):
+    if isinstance(dim, bool) or not isinstance(dim, _numbers.Integral):
         raise TypeError("%s: dim must be an integer, got %s"
                         % (op, type(dim).__name__))
     dim = int(dim)
+    if ndim == 0 and dim == 0:
+        return 0
     if not -ndim <= dim < ndim:
         raise IndexError(
             "%s: dim %d is out of range for a %d-D input of shape %s "
@@ -251,9 +260,10 @@ def _indexing_index(op, x, dim, index, bounded):
     # process modes reject floating/complex indices without a shape-dependent
     # ``bool object is not callable`` failure.
     index_dtype = _jittor_dtype_name(index.dtype)
-    if index_dtype.startswith(("float", "bfloat", "complex")):
-        raise TypeError("%s: index must have an integer dtype, got %s"
-                        % (op, index.dtype))
+    if index_dtype not in ("int32", "int64"):
+        if op == "scatter":
+            raise RuntimeError("scatter(): Expected dtype int32/int64 for index")
+        raise RuntimeError("%s(): Expected dtype int32/int64 for index" % op)
     if index.ndim != x.ndim:
         raise RuntimeError(
             "%s: index must have the same number of dims as the input, but "
@@ -643,6 +653,9 @@ Example::
     if not isinstance(index, Var):
         raise TypeError("gather: index must be a jt.Var, got %s"
                         % type(index).__name__)
+    if x.ndim == 0 and index.ndim == 0:
+        _indexing_index("gather", x, dim, index, bounded=True)
+        return x.clone()
     if index.numel() == 0:
         return x.reshape((-1,))[:0].reshape(index.shape)
     _indexing_index("gather", x, dim, index, bounded=True)

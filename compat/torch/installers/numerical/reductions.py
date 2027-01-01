@@ -47,6 +47,32 @@ def _reduce_alias(native, input, dim=None, keepdim=False, *, axis=None,
             fast = eager_fn(input, _is_all)
             if fast is not None:
                 return fast
+    if d is not None and type(d) is not int:
+        op_name = "all" if _is_all else "any"
+        if isinstance(d, str):
+            raise RuntimeError(
+                "Invalid name: a valid identifier contains only digits, "
+                "alphabetical characters, and/or underscore and starts with "
+                "a non-digit. got: %r." % (d,)
+            )
+        if isinstance(d, (tuple, list)):
+            for item in d:
+                if isinstance(item, str):
+                    raise RuntimeError(
+                        "Invalid name: a valid identifier contains only digits, "
+                        "alphabetical characters, and/or underscore and starts with "
+                        "a non-digit. got: %r." % (item,)
+                    )
+                if isinstance(item, bool) or type(item) is not int:
+                    raise TypeError(
+                        "%s() received an invalid combination of arguments - "
+                        "got (Tensor, dim=%s)" % (op_name, type(d).__name__)
+                    )
+        else:
+            raise TypeError(
+                "%s() received an invalid combination of arguments - "
+                "got (Tensor, dim=%s)" % (op_name, type(d).__name__)
+            )
     if type(d) is int and input.ndim > 0:
         rank = input.ndim
         if not -rank <= d < rank:

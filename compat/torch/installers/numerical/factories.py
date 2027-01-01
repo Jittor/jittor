@@ -30,6 +30,30 @@ def randint_like(input, low=None, high=None, dtype=None, device=None,
         low = 0
     elif high is None:
         low, high = 0, low
+    if type(low) is not int or type(high) is not int:
+        raise TypeError("randint_like(): low and high must be int")
+    if low >= high:
+        raise RuntimeError(
+            "random_ expects 'from' to be less than 'to', but got from=%d >= to=%d"
+            % (low, high))
+    target_dtype = dtype if dtype is not None else input.dtype
+    if isinstance(target_dtype, str):
+        raise TypeError("randint_like(): dtype must be torch.dtype")
+    target_name = _dtype_to_str(target_dtype, require_compute=False)
+    bounds = {
+        "int8": (-128, 127), "uint8": (0, 255), "int16": (-32768, 32767),
+        "uint16": (0, 65535), "int32": (-(1 << 31), (1 << 31) - 1),
+        "uint32": (0, (1 << 32) - 1), "int64": (-(1 << 63), (1 << 63) - 1),
+        "uint64": (0, (1 << 64) - 1), "bool": (0, 1),
+    }
+    if target_name == "bool":
+        raise RuntimeError("to - 1 is out of bounds for bool")
+    if target_name in bounds:
+        lo, hi = bounds[target_name]
+        if low < lo:
+            raise RuntimeError("from is out of bounds for %s" % target_name)
+        if high - 1 > hi:
+            raise RuntimeError("to - 1 is out of bounds for %s" % target_name)
     context = get_install_context(jt)
     owner = context.target_namespace
     dev_type = (
@@ -79,7 +103,7 @@ def randint_like(input, low=None, high=None, dtype=None, device=None,
                          like=None if device is not None else input):
         # jt.randint_like takes the reference's device and dtype; the
         # frontend scope above applies an explicit `device=` over the top.
-        result = jt.randint_like(input, int(low), int(high))
+        result = jt.randint_like(input, low, high)
     if dtype is not None:
         result = result.cast(_dtype_to_str(dtype))
     if requires_grad:

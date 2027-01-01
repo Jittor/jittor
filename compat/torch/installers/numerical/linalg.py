@@ -35,6 +35,18 @@ def eye(n, m=None, dtype=None, device=None, requires_grad=False, out=None, **kwa
     from . import (
         _dtype_to_str,
     )
+    if kwargs:
+        raise TypeError("eye() got unexpected keyword argument '%s'" % next(iter(kwargs)))
+    if type(n) is not int:
+        raise TypeError("eye(): argument 'n' (position 1) must be int, not %s" % type(n).__name__)
+    if m is not None and type(m) is not int:
+        raise TypeError("eye(): argument 'm' (position 2) must be int, not %s" % type(m).__name__)
+    if n < 0:
+        raise RuntimeError("n must be greater or equal to 0, got %d" % n)
+    if m is not None and m < 0:
+        raise RuntimeError("m must be greater or equal to 0, got %d" % m)
+    if isinstance(dtype, str):
+        raise TypeError("eye(): dtype must be torch.dtype")
     if _active_threads and out is None:
         from ...wrapper_subclass import dispatch_torch_dispatch
         args = (n,) if m is None else (n, m)

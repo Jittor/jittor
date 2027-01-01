@@ -301,10 +301,98 @@ def _dispatch_factory(namespace, name, args, kwargs):
     return handled, result
 
 
+
+def _validate_public_dtype(name, dtype, owner):
+    if name == "arange" and isinstance(dtype, str):
+        return
+    if dtype is not None and not isinstance(dtype, getattr(owner, "dtype")):
+        raise TypeError("%s() received an invalid dtype argument" % name)
+
+
+def _validate_factory_contract(name, args, kwargs, owner):
+    """Validate cheap public metadata before entering a native factory."""
+    dtype = kwargs.get("dtype")
+    _validate_public_dtype(name, dtype, owner)
+    if name == "arange":
+        if any(isinstance(value, float) and not math.isfinite(value)
+               for value in args[:3]):
+            start = args[0] if len(args) > 1 else 0
+            end = args[1] if len(args) > 1 else (args[0] if args else kwargs.get("end"))
+            raise RuntimeError("unsupported range: %s -> %s" % (start, end))
+        _meta_parse_arange(args, kwargs, owner)
+        return
+    if name in ("linspace", "logspace"):
+        _meta_parse_linspace(name, args, kwargs, owner)
+        if dtype is not None and _dtype_to_str(dtype, require_compute=False) == "bool":
+            raise NotImplementedError('"%s_cpu" not implemented for \'Bool\'' % name)
+        return
+    if name in _SIZE_FACTORIES:
+        raw = kwargs.get("size") if not args else (args[0] if len(args) == 1 else args)
+        if name == "full" and not isinstance(raw, (tuple, list, jt.NanoVector)):
+            raise TypeError("full(): argument 'size' (position 1) must be tuple of ints, not %s" % type(raw).__name__)
+        dims = raw if isinstance(raw, (tuple, list, jt.NanoVector)) else (raw,)
+        for dim in dims:
+            if type(dim) is not int:
+                raise TypeError("%s(): argument 'size' (position 1) must be tuple of ints, not %s" % (name, type(dim).__name__))
+            if dim < 0:
+                raise RuntimeError("Trying to create tensor with negative dimension %d" % dim)
+        return
+    if name == "randint":
+        values = list(args)
+        if "high" in kwargs:
+            high = kwargs["high"]
+            low = kwargs.get("low", 0)
+            size = kwargs.get("size")
+        else:
+            if len(values) == 1:
+                low, high, size = 0, values[0], kwargs.get("size")
+            elif len(values) == 2 and "size" in kwargs:
+                low, high, size = values[0], values[1], kwargs["size"]
+            elif len(values) == 2:
+                low, high, size = 0, values[0], values[1]
+            elif len(values) == 3:
+                low, high, size = values[0], values[1], values[2]
+            else:
+                raise TypeError("randint() missing required argument 'high'")
+        if type(low) is not int or type(high) is not int:
+            size_type = type(size).__name__
+            raise TypeError("randint() received an invalid combination of arguments - got (%s, %s, %s)" % (type(low).__name__, type(high).__name__, size_type))
+        if low < -(1 << 63) or high > (1 << 63) - 1:
+            raise ValueError("Overflow when unpacking long long")
+        if low >= high:
+            raise RuntimeError("random_ expects 'from' to be less than 'to', but got from=%d >= to=%d" % (low, high))
+        if not isinstance(size, (tuple, list, jt.NanoVector)):
+            raise TypeError("randint() received an invalid combination of arguments")
+        for dim in size:
+            if isinstance(dim, jt.Var):
+                if dim.ndim != 0:
+                    raise TypeError("randint(): size dimensions must be integers")
+                dim = int(dim.item())
+            elif type(dim) is not int:
+                raise TypeError("randint(): size dimensions must be integers")
+            if dim < 0:
+                raise RuntimeError("Trying to create tensor with negative dimension %d" % dim)
+        ds = _dtype_to_str(dtype, require_compute=False) if dtype is not None else "int64"
+        if ds == "bool":
+            raise RuntimeError("to - 1 is out of bounds for bool")
+        bounds = {
+            "int8": (-128, 127), "uint8": (0, 255), "int16": (-32768, 32767),
+            "uint16": (0, 65535), "int32": (-(1 << 31), (1 << 31) - 1),
+            "uint32": (0, (1 << 32) - 1), "int64": (-(1 << 63), (1 << 63) - 1),
+            "uint64": (0, (1 << 64) - 1),
+        }
+        if ds in bounds:
+            lo, hi = bounds[ds]
+            if low < lo:
+                raise RuntimeError("from is out of bounds for %s" % ds)
+            if high - 1 > hi:
+                raise RuntimeError("to - 1 is out of bounds for %s" % ds)
+
 def _invoke_factory(name, args, kwargs, *, context=None, full_dtype=None):
     global _TENSOR_FRONTEND
     if context is None:
         context = get_install_context(jt)
+    _validate_factory_contract(name, args, kwargs, context.target_namespace)
     implementation = context.state.get("factory_implementations", {}).get(name)
     if implementation is None:
         raise RuntimeError("torch.%s is not installed" % name)
@@ -511,7 +599,8 @@ def _meta_parse_arange(args, kwargs, owner):
         dt = owner.get_default_dtype() if any(_is_floating_bound(v) for v in raw_bounds) else owner.int64
     ds = _dtype_to_str(dt)
     if ds == "bool" or ds.startswith("complex"):
-        raise NotImplementedError(f"arange is not implemented for {ds}")
+        label = "Bool" if ds == "bool" else {"complex64": "ComplexFloat", "complex128": "ComplexDouble"}.get(ds, ds)
+        raise NotImplementedError("\"arange_cpu\" not implemented for '%s'" % label)
     if ds == "int64" and any(isinstance(x, float) for x in (start_v, end_v, step_v)):
         start_v, end_v, step_v = int(start_v), int(end_v), int(step_v)
         if step_v == 0:
@@ -979,6 +1068,10 @@ def _range_out(name, args, *, out, dtype=None, device=None, layout=None,
 
 
 def arange(*args, **kwargs):
+    if "dtype" in kwargs and kwargs["dtype"] is not None:
+        owner = get_install_context(jt).target_namespace
+        if not isinstance(kwargs["dtype"], getattr(owner, "dtype")):
+            raise TypeError("arange() received an invalid dtype argument")
     if _active_threads:
         return _invoke_factory("arange", args, kwargs)
     if kwargs.get("out") is not None:
@@ -2640,6 +2733,10 @@ def _randint_adapter(original, *args, generator=None, **kwargs):
     torchmetrics' classification fixtures and transformers' DETR determinism
     test use exactly that keyword form.
     """
+    out = kwargs.pop("out", None)
+    if out is not None:
+        namespace = get_install_context(jt).target_namespace
+        _validate_factory_out(namespace, "randint", out, kwargs.get("dtype"), kwargs.get("device"))
     size = kwargs.pop("size", None)
     low = kwargs.pop("low", None)
     high = kwargs.pop("high", None)
@@ -2672,8 +2769,11 @@ def _randint_adapter(original, *args, generator=None, **kwargs):
     shape = (tuple(_scalar(dim) for dim in size)
              if isinstance(size, (jt.NanoVector, tuple, list))
              else (_scalar(size),))
-    return _random_adapter(original, _scalar(low), _scalar(high), shape,
-                           generator=generator, _name="randint", **kwargs)
+    result = _random_adapter(original, _scalar(low), _scalar(high), shape,
+                             generator=generator, _name="randint", **kwargs)
+    if out is not None:
+        return _write_factory_out("randint", out, result, kwargs.get("requires_grad", False))
+    return result
 
 
 def _random_adapter(original, *args, generator=None, _name=None, **kwargs):

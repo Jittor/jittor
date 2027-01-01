@@ -20,6 +20,10 @@ _GATHER_PLACEMENT = _frontend._placement_request
 _GATHER_DEFAULT_DEVICE = _frontend.default_device
 _GATHER_DEVICE_CONTEXT = None
 
+from .installers.op_contracts import (
+    _validate_native_contract, _cast_bmm_integer_result,
+    _normalize_sigmoid_kwargs,
+)
 
 def _ordinary_gather_context():
     """The no-explicit-device context for a native, operand-placed gather."""
@@ -66,7 +70,6 @@ _EAGER_BINARY_OP_IDS = {
     "logaddexp": 9, "floor_divide": 10, "fmod": 11,
 }
 
-
 _NATIVE_NAMES = (
     "acos", "acosh", "arccos", "arccosh", "arcsin", "arcsinh", "arctan",
     "arctan2", "arctanh", "asin", "asinh", "atan", "atan2", "atanh",
@@ -96,18 +99,15 @@ _NATIVE_MODULE_NAMES = {
                "cond", "det", "slogdet", "cholesky", "solve", "qr", "matrix_exp", "eigvals"),
 }
 
-
 _LINALG_OUT = frozenset({
     "linalg.inv", "linalg.eigvals", "linalg.matrix_power", "linalg.matrix_rank",
     "linalg.cond", "linalg.norm", "linalg.vector_norm", "linalg.matrix_norm",
     "linalg.svd", "linalg.svdvals",
 })
 
-
 _PLAIN_SCALAR_TYPES = frozenset((int, float, bool, str, type(None)))
 def _is_plain_arg(value):
     return type(value) in (tuple, list) and len(value) <= 8 and all(type(e) in _PLAIN_SCALAR_TYPES for e in value)
-
 
 def _first_tensor(values, var_type):
     for value in values:
@@ -118,7 +118,6 @@ def _first_tensor(values, var_type):
             if found is not None:
                 return found
     return None
-
 
 class NativeOperation:
     """An installation-independent identity for one native mathematical API."""
@@ -169,12 +168,17 @@ class NativeOperation:
             if handled:
                 return res
         out_target = None
+        _early_result = _validate_native_contract(self._operation_key, args, kwargs)
+        if _early_result is not None:
+            return _early_result
         if self._operation_key in ("linalg.svd", "linalg.svdvals"):
             if self._operation_key == "linalg.svd" and "compute_uv" in kwargs:
                 raise TypeError("linalg_svd() got an unexpected keyword argument 'compute_uv'")
             source = args[0] if args else kwargs.get("input")
             if kwargs.get("driver") is not None and source is not None and getattr(getattr(source, "device", None), "type", "cpu") != "cuda":
                 raise RuntimeError("torch.linalg.svd: keyword argument `driver=` is only supported on CUDA inputs with cuSOLVER backend.")
+        if self._operation_key == "sigmoid" and kwargs:
+            out_target, kwargs = _normalize_sigmoid_kwargs(kwargs)
         if self._is_atan2_hypot and kwargs:
             kwargs = dict(kwargs)
             out_target = kwargs.pop("out", None)
@@ -428,6 +432,8 @@ class NativeOperation:
                     result = (result[0],) + tuple(value.int64() for value in result[1:])
                 return result
             result = implementation(*args, **kwargs)
+            if self._operation_key == "bmm":
+                result = _cast_bmm_integer_result(result, args)
             if self._operation_key == "histc" and isinstance(like, context.state["Var"]):
                 # Torch histc uses the input dtype, unlike native jt.histc's
                 # float count result. Preserve the old native contract.
@@ -469,7 +475,6 @@ class NativeOperation:
 def tensor_rsqrt(input):
     return operation("rsqrt")(input)
 
-
 def tensor_unique(input, sorted=True, return_inverse=False, return_counts=False, dim=None):
     return operation("unique")(
         input,
@@ -479,16 +484,13 @@ def tensor_unique(input, sorted=True, return_inverse=False, return_counts=False,
         dim=dim,
     )
 
-
 _OPERATIONS = {name: NativeOperation(name) for name in _NATIVE_NAMES}
 _OPERATIONS.update((module + "." + name, NativeOperation(module + "." + name))
                    for module, names in _NATIVE_MODULE_NAMES.items() for name in names)
 globals().update((value.__name__, value) for value in _OPERATIONS.values())
 
-
 def operation(name):
     return _OPERATIONS[name]
-
 
 def install(context):
     """Fill declared native-backed APIs, then close the bootstrap-only fallback."""
@@ -548,7 +550,6 @@ def install(context):
     target.__version__ = _TorchVersion(reported_version)
     target.__all__ = tuple(sorted(name for name in vars(target) if not name.startswith("_")))
     target._seal()
-
 
 def _install_cpp_fast_dispatch(context, target):
     """Install C++ METH_FASTCALL dispatchers for hot Torch compat paths."""
@@ -795,6 +796,5 @@ def _install_cpp_fast_dispatch(context, target):
                         setattr(F, fname, wrapped_f)
     from .installers.tensor.subclass_support import enable_unbound_tensor_tf
     enable_unbound_tensor_tf(tensor_type)
-
 
 __all__ = [*_NATIVE_NAMES, "NativeOperation", "operation", "install"]
