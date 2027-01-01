@@ -11,6 +11,10 @@ struct Var;
 EXTERN_LIB int acl_runtime_current_device();
 EXTERN_LIB aclrtStream acl_current_stream();
 EXTERN_LIB bool acl_backend_is_alive() noexcept;
+// Once an auxiliary or user ACL stream has been created, a host transfer must
+// drain the whole device. The default compute stream is ordered by
+// backend_copy itself, so the common path can avoid a duplicate device wait.
+EXTERN_LIB bool acl_has_external_streams(int device) noexcept;
 EXTERN_LIB void shutdown_acl_backend() noexcept;
 EXTERN_LIB void acl_async_transfer_shutdown(bool drain_and_release = true) noexcept;
 EXTERN_LIB bool acl_op_may_fallback(Op* op);

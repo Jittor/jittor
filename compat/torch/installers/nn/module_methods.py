@@ -1955,16 +1955,49 @@ def _zero_grad(self, set_to_none=True):
 
     params = None
     if stock and set_to_none is True:
-        from ...optimizer_adam import _clear_module_grad_slots, _grad_slot_protocol_intact
+        from weakref import getweakrefcount
+        from ...optimizer_adam import (
+            _TENSOR_OBJECT_STATE,
+            _clear_module_grad_slots,
+            _grad_slot_protocol_intact,
+        )
         from ...context import get_install_context
+        from ...tensor_state import get_tensor_state
         frontend = get_install_context(jt).target_namespace
         if _grad_slot_protocol_intact(frontend, check_grad_setter=True):
             # The native collector avoids constructing a Python ParameterList
             # and its materialization wrapper on every training step.
             params = _zero_grad_fast_params(self)
             canonical = (frontend.Tensor, frontend.nn.Parameter)
-            if params is not None and _clear_module_grad_slots(params, canonical):
-                return None
+            if params is not None:
+                if not get_tensor_state(jt).active_optimizers:
+                    to_clear = []
+                    for p in params:
+                        if type(p) not in canonical:
+                            to_clear = None
+                            break
+                        attrs = p.__dict__
+                        if "_jittor_fsdp2_entry" in attrs:
+                            to_clear = None
+                            break
+                        state = attrs.get("_torch_object_state")
+                        if state is None and "_torch_grad" not in attrs:
+                            continue
+                        if type(state) is not _TENSOR_OBJECT_STATE:
+                            to_clear = None
+                            break
+                        grad = state.grad
+                        if grad is not None:
+                            if type(grad) not in canonical or getweakrefcount(grad):
+                                to_clear = None
+                                break
+                            to_clear.append(state)
+                    if to_clear is not None:
+                        for state in to_clear:
+                            state.grad = None
+                        return None
+                elif _clear_module_grad_slots(params, canonical):
+                    return None
         # A setter or gradient finalizer may change the remaining tree.
         params = None
 

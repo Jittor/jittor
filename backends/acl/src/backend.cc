@@ -105,6 +105,7 @@ std::atomic<bool> backend_ready{false};
 std::atomic<int> ready_device_count{0};
 std::atomic<void*> fast_compute_stream[kFastDeviceSlots];
 std::atomic<uint64_t> touched_device_mask{0};
+std::atomic<bool> external_stream_used[kFastDeviceSlots];
 
 // With exactly one visible ACL device the current device cannot move.
 // aclrtSetDevice rejects any index at or above the visible count, so every
@@ -327,10 +328,14 @@ void validate_stream(BackendStream stream) {
     if (unsigned(dev) < unsigned(kFastDeviceSlots)
             && fast_compute_stream[dev].load(std::memory_order_acquire) == stream.handle)
         return;
-    std::lock_guard<std::recursive_mutex> guard(state().mutex);
-    auto found = state().streams.find(static_cast<aclrtStream>(stream.handle));
-    USER_CHECK(found != state().streams.end() && found->second.device == stream.device.index)
-        << "Unknown ACL stream or wrong owning device";
+    {
+        std::lock_guard<std::recursive_mutex> guard(state().mutex);
+        auto found = state().streams.find(static_cast<aclrtStream>(stream.handle));
+        USER_CHECK(found != state().streams.end() && found->second.device == stream.device.index)
+            << "Unknown ACL stream or wrong owning device";
+    }
+    if (unsigned(dev) < kFastDeviceSlots)
+        external_stream_used[dev].store(true, std::memory_order_release);
 }
 
 void validate_event(BackendEvent event) {
@@ -343,7 +348,7 @@ void validate_event(BackendEvent event) {
         << "Unknown ACL event or wrong owning device";
 }
 
-void* create_stream(int device, bool) {
+void* create_stream(int device, bool external) {
     aclrtStream stream = nullptr;
     on_device(device, [&] {
         check_acl(aclrtCreateStream(&stream), "aclrtCreateStream");
@@ -351,6 +356,8 @@ void* create_stream(int device, bool) {
             std::lock_guard<std::recursive_mutex> guard(state().mutex);
             state().streams.emplace(stream, StreamRecord{device, false});
         } catch (...) { report_acl(aclrtDestroyStream(stream), "discard ACL stream"); throw; }
+        if (external && unsigned(device) < kFastDeviceSlots)
+            external_stream_used[device].store(true, std::memory_order_release);
     });
     return stream;
 }
@@ -905,6 +912,7 @@ void copy(void* destination, Device destination_device, const void* source,
     const int device = destination_device.backend == BackendId::Acl
         ? destination_device.index : source_device.index;
     BackendStream stream{{BackendId::Acl, device}, compute_stream(device)};
+    const auto kind = copy_kind(destination_device, source_device);
     const bool capturing_h2d = ordered
         && source_device.backend == BackendId::Cpu
         && destination_device.backend == BackendId::Acl
@@ -928,6 +936,20 @@ void copy(void* destination, Device destination_device, const void* source,
             g_capturing_host_staging[device].push_back(std::move(entry));
         }
         copy_async(destination, destination_device, staged_ptr, source_device, size, stream);
+        return;
+    }
+    // A non-ordered D2H is the blocking host-read boundary used by the
+    // finished-tensor fast path.  aclrtMemcpy already waits for the device
+    // producer and completes the host write, while the async-plus-stream
+    // synchronize sequence adds a second host/runtime round trip for every
+    // transfer size.  Keep ordered copies on the stream path because they
+    // establish an explicit dependency for a later device consumer.
+    if (!ordered && destination_device.backend == BackendId::Cpu
+            && source_device.backend == BackendId::Acl) {
+        on_device(device, [&] {
+            check_acl(aclrtMemcpy(destination, size, source, size, kind),
+                      "aclrtMemcpy");
+        });
         return;
     }
     copy_async(destination, destination_device, source, source_device, size, stream);
@@ -1302,6 +1324,11 @@ int acl_runtime_current_device() {
 
 aclrtStream acl_current_stream() {
     return static_cast<aclrtStream>(compute_stream(acl_runtime_current_device()));
+}
+
+bool acl_has_external_streams(int device) noexcept {
+    return device >= 0 && device < kFastDeviceSlots
+        && external_stream_used[device].load(std::memory_order_acquire);
 }
 
 bool acl_backend_is_alive() noexcept {
