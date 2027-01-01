@@ -60,7 +60,7 @@ def test_dtype_only_noop_keeps_autograd_and_checks_other_arguments(device):
         source.grad.sync()
         assert source.grad.location() == ("cpu" if device == "cpu" else "device")
         np.testing.assert_array_equal(source.grad.numpy(), [2., 4., 6.])
-        with pytest.raises(TypeError, match="unexpected keyword"):
+        with pytest.raises(TypeError, match=r"invalid combination.*torch.dtype, unknown=bool"):
             source.to(torch.float32, unknown=True)
         with pytest.raises(NotImplementedError, match="contiguous_format"):
             source.to(torch.float32, memory_format="channels_last")
@@ -101,7 +101,7 @@ def test_tensor_target_conversion_preserves_gradient_and_argument_checks(device,
     assert converted.device.type == device
     converted.square().sum().backward()
     np.testing.assert_array_equal(source.grad.numpy(), [2., 4., 6.])
-    with pytest.raises(TypeError, match="unexpected keyword"):
+    with pytest.raises(TypeError, match=r"invalid combination.*Tensor, unknown=bool"):
         source.to(target, unknown=True)
     with pytest.raises(NotImplementedError, match="contiguous_format"):
         source.to(target, memory_format="channels_last")

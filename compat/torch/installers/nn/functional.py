@@ -1,8 +1,11 @@
+from functools import wraps
+from numbers import Integral
 import math
 import operator
 import warnings
 
 from ..._dispatch_mode import _active_threads, any_torch_dispatch_mode_on_stack
+from ...context import get_install_context
 
 from jittor.nn.functional.interpolation import _interpolate_antialiased
 from jittor.nn.functional.loss import (
@@ -83,15 +86,60 @@ def _rms_norm_inference_overridden(has_weight):
     return res_w if has_weight else res_no_w
 
 def _normalize_padding_idx(padding_idx, rows):
-    index = int(padding_idx)
-    if not -rows <= index < rows:
-        raise AssertionError("Padding_idx must be within num_embeddings")
-    return index + rows if index < 0 else index
+    # F.embedding performs comparisons before the integer binding check.
+    if padding_idx > 0:
+        if padding_idx >= rows:
+            raise AssertionError("Padding_idx must be within num_embeddings")
+    elif padding_idx < 0:
+        if padding_idx < -rows:
+            raise AssertionError("Padding_idx must be within num_embeddings")
+        return rows + padding_idx
+    return padding_idx
+
+
+def _embedding_index(value):
+    if type(value) is int:
+        return value
+    if isinstance(value, Integral) and not isinstance(value, bool):
+        return int(value)
+    if isinstance(value, jt.Var) and value.ndim == 0 and _jittor_dtype_name(value.dtype) in (
+            "uint8", "int8", "int16", "int32", "int64"):
+        return int(value)
+    raise TypeError("embedding(): argument 'padding_idx' (position 3) must be int, "
+                    f"not {type(value).__name__}")
+
+
+def _embedding_args(weight, indices, padding_idx, scale_grad_by_freq, sparse):
+    args = (weight, indices, padding_idx, scale_grad_by_freq, sparse)
+    return args[:5 if sparse else 4 if scale_grad_by_freq else 3 if padding_idx != -1 else 2]
+
+
+def _public_embedding_op(fn):
+    """The two top-level builtins expose the user's call before ATen binding."""
+    @wraps(fn)
+    def public(*args, **kwargs):
+        from ...wrapper_subclass import dispatch_torch_function
+        handled, result = dispatch_torch_function(public, args, kwargs)
+        return result if handled else fn(*args, **kwargs)
+    return public
+
+
+@_public_embedding_op
+def embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=False):
+    target = get_install_context(jt).target_namespace
+    args = _embedding_args(weight, indices, _embedding_index(padding_idx),
+                           scale_grad_by_freq, sparse)
+    return target.ops.aten.embedding.default(*args)
+
+
+@_public_embedding_op
+def embedding_renorm_(input, indices, max_norm, norm_type):
+    target = get_install_context(jt).target_namespace
+    return target.ops.aten.embedding_renorm_.default(input, indices, max_norm, norm_type)
 
 
 def _embedding_compat(input, weight, padding_idx=None, max_norm=None,
                       norm_type=2.0, scale_grad_by_freq=False, sparse=False):
-    from ...context import get_install_context
     ctx = get_install_context(jt)
     target = ctx.target_namespace
     tensor_type = ctx.state["Var"]
@@ -101,24 +149,16 @@ def _embedding_compat(input, weight, padding_idx=None, max_norm=None,
                 or type(input) not in (jt.Var, tensor_type, param_type))
     if dispatch:
         from ...wrapper_subclass import dispatch_torch_function, dispatch_torch_dispatch
-        kw = {}
-        if padding_idx is not None:
-            kw["padding_idx"] = padding_idx
-        if max_norm is not None:
-            kw["max_norm"] = max_norm
-        if norm_type != 2.0:
-            kw["norm_type"] = norm_type
-        if scale_grad_by_freq:
-            kw["scale_grad_by_freq"] = scale_grad_by_freq
-        if sparse:
-            kw["sparse"] = sparse
+        kw = dict(padding_idx=padding_idx, max_norm=max_norm, norm_type=norm_type,
+                  scale_grad_by_freq=scale_grad_by_freq, sparse=sparse)
         handled, res = dispatch_torch_function(
-            target.nn.functional.embedding, (input, weight), kw
+            target.nn.functional.embedding, (input, weight), kw,
+            relevant_objects=(input, weight), include_tensor=True,
         )
         if handled:
             return res
     if padding_idx is not None:
-        padding_idx = _normalize_padding_idx(padding_idx, int(weight.shape[0]))
+        padding_idx = _embedding_index(_normalize_padding_idx(padding_idx, int(weight.shape[0])))
     if dispatch:
         if max_norm is not None:
             # ATen embedding itself has no norm arguments. Renormalize the
@@ -132,7 +172,7 @@ def _embedding_compat(input, weight, padding_idx=None, max_norm=None,
         aten_pad = -1 if padding_idx is None else padding_idx
         handled, res = dispatch_torch_dispatch(
             target.ops.aten.embedding.default,
-            (weight, input, aten_pad, bool(scale_grad_by_freq), bool(sparse)),
+            _embedding_args(weight, input, aten_pad, bool(scale_grad_by_freq), bool(sparse)),
             {},
         )
         if handled:
@@ -1021,7 +1061,6 @@ def _poisson_nll(input, target, log_input=True, full=False, size_average=None,
         loss = loss + jt.ternary(target > 1, stir, jt.zeros_like(target))
     return _reduce(loss, reduction)
 
-from ...context import get_install_context
 from types import MappingProxyType
 from .loss_modules import BCEWithLogitsLoss, CTCLoss, CrossEntropyLoss, LOSS_CLASSES, PixelShuffle, PixelUnshuffle
 from .extra_api import _adapt_extra, _rms_norm_portable_fp32, _try_acl_rms_norm, _try_single_round_rms_norm
@@ -1037,7 +1076,6 @@ def _rocm_eager_functionals(tensor_type, parameter_type, dtypes, gelu, layer_nor
     and execution admission. Cache only the registry decision, not eligibility
     of a tensor. The softmax log provider is disjoint from ordinary softmax.
     """
-    from functools import wraps
     from jittor._runtime import dispatch, step_capture
     from jittor.backends.rocm.kernels import gelu as gelu_provider
     from jittor.backends.rocm.kernels import normalization, fused_softmax_rocm, loss_rows
@@ -2387,7 +2425,10 @@ def _install_functional(ctx):
             def _torch_layer_norm(input, normalized_shape, weight=1, bias=0, eps=1e-5, elementwise_affine=True):
                 return _orig_ln(input, normalized_shape, weight, bias, eps, elementwise_affine)
             F.layer_norm = _torch_layer_norm
-    if hasattr(nn, "embedding"): F.embedding = _embedding_compat
+    if hasattr(nn, "embedding"):
+        F.embedding = _embedding_compat
+        g.embedding = embedding
+        g.embedding_renorm_ = embedding_renorm_
     if hasattr(nn, "embedding_bag"): F.embedding_bag = _embedding_bag_compat
     if getattr(jt.compiler, "has_rocm", False):
         from .pooling import install as install_pooling

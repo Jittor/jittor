@@ -3070,51 +3070,72 @@ _FAST_REAL_DTYPES = frozenset((
 ))
 
 
+def _invalid_tensor_to(args, kwargs):
+    def typename(value):
+        if isinstance(value, (_owner.dtype, _owner.device, _owner.memory_format)):
+            return "torch." + type(value).__name__
+        return type(value).__name__
+
+    parts = [typename(arg) for arg in args]
+    parts.extend(f"{key}={typename(kwargs[key])}" for key in reversed(kwargs))
+    got = ", ".join(parts) + (", " if not args else "")
+    tail = ("bool non_blocking = False, bool copy = False, *, "
+            "torch.memory_format memory_format = None)\n")
+    return TypeError(
+        f"to() received an invalid combination of arguments - got ({got}), but expected one of:\n"
+        f" * (torch.device device = None, torch.dtype dtype = None, {tail}"
+        f" * (torch.dtype dtype, {tail}"
+        f" * (Tensor tensor, {tail}"
+    )
+
+
 def _parse_tensor_to(args, kwargs):
     """Bind Tensor.to's other, dtype and device/dtype overloads before dispatch."""
+    if "other" in kwargs:
+        raise _invalid_tensor_to(args, kwargs)
     options = dict(kwargs)
     if args:
         first = args[0]
         if isinstance(first, _NativeVar):
-            fields = ("other", "non_blocking", "copy")
+            fields = ("tensor", "non_blocking", "copy")
         elif (isinstance(first, _owner.dtype)
               or (type(first) is type and first in _PYTHON_SCALAR_DTYPES)
               or (isinstance(first, str) and first.replace("torch.", "") in _owner.dtype._registry)):
             fields = ("dtype", "non_blocking", "copy")
         else:
             fields = ("device", "dtype", "non_blocking", "copy")
-        if len(args) > len(fields):
-            raise TypeError("to() received too many positional arguments")
+        if len(args) > len(fields) or (fields[0] == "dtype" and "device" in kwargs):
+            raise _invalid_tensor_to(args, kwargs)
         for name, value in zip(fields, args):
             if name in options:
-                raise TypeError(f"to() got multiple values for argument '{name}'")
+                raise _invalid_tensor_to(args, kwargs)
             options[name] = value
 
-    other = options.pop("other", None)
-    if other is not None:
+    if "tensor" in options:
+        other = options.pop("tensor")
         if not isinstance(other, _NativeVar) or "device" in options or "dtype" in options:
-            raise TypeError("to(other) requires a tensor and no device or dtype")
+            raise _invalid_tensor_to(args, kwargs)
         dev, dt = other.device, other.dtype
     else:
         dev, dt = options.pop("device", None), options.pop("dtype", None)
     non_blocking = options.pop("non_blocking", False)
     copy = options.pop("copy", False)
     fmt = options.pop("memory_format", None)
-    if options:
-        raise TypeError("to() got an unexpected keyword argument %r" % sorted(options)[0])
-    if not isinstance(non_blocking, bool) or not isinstance(copy, bool):
-        raise TypeError("to() requires boolean non_blocking and copy arguments")
+    if options or not isinstance(non_blocking, bool) or not isinstance(copy, bool):
+        raise _invalid_tensor_to(args, kwargs)
     if dt is not None and not isinstance(dt, _owner.dtype):
         if type(dt) is type and dt in _PYTHON_SCALAR_DTYPES:
             dt = _PYTHON_SCALAR_DTYPES[dt]
         if isinstance(dt, str):
             dt = _owner.dtype._registry.get(dt.replace("torch.", ""))
         if not isinstance(dt, _owner.dtype):
-            raise TypeError("to() expected dtype to be a torch.dtype")
+            raise _invalid_tensor_to(args, kwargs)
     if dev is not None:
         if _owner._is_index(dev):
             dev = _owner.device(dev)
         else:
+            if not isinstance(dev, (str, _owner.device)) and not isinstance(getattr(dev, "type", None), str):
+                raise _invalid_tensor_to(args, kwargs)
             dev = _normalize_device_arg(dev, "torch.Tensor.to")
             if not isinstance(dev, _owner.device):
                 dev = (_owner.device(dev) if isinstance(dev, str)
@@ -3134,15 +3155,18 @@ def _dispatch_to_copy(self, parsed):
                 or (fmt in ("channels_last", CHANNELS_LAST_3D)
                     and suggests_channels_last(self, fmt))):
             return False, None
-    options = {}
-    if dev is not None:
-        options["device"] = dev
-    if dt is not None:
-        options["dtype"] = dt
+    # Without a dtype, to() forwards the complete source TensorOptions.
+    if dt is None:
+        options = {"dtype": self.dtype, "layout": self.layout,
+                   "device": self.device if dev is None else dev}
+    else:
+        options = {"dtype": dt}
+        if dev is not None:
+            options["device"] = dev
     if non_blocking:
         options["non_blocking"] = True
     if fmt is not None:
-        options["memory_format"] = fmt
+        options["memory_format"] = _owner.memory_format(fmt)
     return dispatch_public_op("_to_copy", (self,), options)
 
 

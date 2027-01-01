@@ -1,6 +1,29 @@
 """Storage order for Torch memory formats."""
 
+from enum import Enum
+
 import jittor as jt
+
+
+class memory_format(Enum):
+    """Canonical public formats, also understood by legacy string-based kernels."""
+    contiguous_format = "contiguous_format"
+    preserve_format = "preserve_format"
+    channels_last = "channels_last"
+    channels_last_3d = "channels_last_3d"
+
+    def __repr__(self):
+        return "torch." + self.value
+
+    __str__ = __repr__
+
+    def __eq__(self, other):
+        if isinstance(other, str):
+            return self.value == other
+        return self is other
+
+    def __hash__(self):
+        return hash(self.value)
 
 
 CHANNELS_LAST_3D = "channels_last_3d"

@@ -141,15 +141,17 @@ class Conv(jt.Module):
         # jt.nn.conv2d, not decided here: deciding it in __init__ meant a layer
         # built before `jt.flags.use_cuda = 1` never took the fast path.
         self.is_depthwise_conv = self.groups == self.out_channels and self.groups == self.in_channels
-        Kh, Kw = self.kernel_size
+        self._init_conv2d_parameters(bias, device, dtype)
 
-        self.weight = jt.nn.init.invariant_uniform([out_channels, in_channels//groups, Kh, Kw], dtype="float")
+    def _init_conv2d_parameters(self, bias, device, dtype):
+        shape = [self.out_channels, self.in_channels // self.groups, *self.kernel_size]
+        self.weight = jt.nn.init.invariant_uniform(shape, dtype="float")
         if bias:
             fan=1
             for i in self.weight.shape[1:]:
                 fan *= i
             bound = 1 / math.sqrt(fan)
-            self.bias = jt.nn.init.uniform([out_channels], dtype="float", low=-bound, high=bound)
+            self.bias = jt.nn.init.uniform([self.out_channels], dtype="float", low=-bound, high=bound)
         else:
             self.bias = None
 

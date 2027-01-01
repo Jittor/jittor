@@ -129,8 +129,55 @@ def _order_types_by_mro(types_list):
 _TF_CHECKED_FN = threading.local()
 
 
+def make_native_fallback(tensor_type, param_type):
+    """Wrap a C++ fast path's Python fallback with public dispatch."""
+    import functools
+    from ._dispatch_mode import _active_threads
+
+    _plain_types = {tensor_type, jt.Var, int, float, bool, str, type(None)}
+    if param_type is not None:
+        _plain_types.add(param_type)
+
+    def _has_non_plain(args, kwargs, _plain=_plain_types):
+        for a in args:
+            t = type(a)
+            if t not in _plain:
+                if t is tuple or t is list:
+                    for e in a:
+                        if type(e) not in _plain:
+                            return True
+                else:
+                    return True
+        if kwargs:
+            for v in kwargs.values():
+                t = type(v)
+                if t not in _plain:
+                    if t is tuple or t is list:
+                        for e in v:
+                            if type(e) not in _plain:
+                                return True
+                    else:
+                        return True
+        return False
+
+    def _wrap_fallback(pub_ref, orig_fn, name=None):
+        @functools.wraps(orig_fn)
+        def _tf_fallback(*args, **kwargs):
+            if _active_threads or _has_non_plain(args, kwargs):
+                if name is None:
+                    handled, res = dispatch_torch_function(pub_ref[0], args, kwargs)
+                else:
+                    handled, res = dispatch_public_op(name, args, kwargs, pub_ref[0])
+                if handled:
+                    return res
+            return orig_fn(*args, **kwargs)
+        return _tf_fallback
+
+    return _wrap_fallback
+
+
 def dispatch_torch_function(torch_fn, args, kwargs=None, *,
-                            relevant_objects=None, _prechecked=None):
+                            relevant_objects=None, _prechecked=None, include_tensor=False):
     """Run Layer-1 ``__torch_function__`` dispatch if any arg overrides it."""
     from .installers.cuda.api import _torch_function_override
 
@@ -155,9 +202,15 @@ def dispatch_torch_function(torch_fn, args, kwargs=None, *,
             handlers[tp] = override
     if not handlers:
         return False, _NOT_DISPATCHED
-    # Match PyTorch 2.11: `types` contains only participating override types.
-    ordered_types = _order_types_by_mro(handlers.keys())
-    for tp in ordered_types:
+    # Python handle_torch_function includes ordinary Tensor participants in
+    # types, even though only overrides need to be invoked here.
+    ordered_types = _order_types_by_mro(handlers)
+    callbacks = ordered_types
+    if include_tensor:
+        base = compatibility_owner(jt).Tensor
+        if base in checked and base not in handlers:
+            ordered_types = _order_types_by_mro((*ordered_types, base))
+    for tp in callbacks:
         override = handlers[tp]
         res = override(torch_fn, ordered_types, args, kwargs)
         if res is not NotImplemented:
@@ -236,7 +289,7 @@ def _dispatch_result(aten_op, result):
     if result is None or isinstance(result, jt.Var):
         return True, result
     if name.split(".")[0] in ("split", "split_with_sizes", "unbind", "chunk",
-                              "sort", "topk", "max", "min", "var_mean", "std_mean"):
+                              "sort", "topk", "median", "nanmedian", "max", "min", "var_mean", "std_mean"):
         if isinstance(result, (list, tuple)) and all(isinstance(x, jt.Var) for x in result):
             return True, result
     raise RuntimeError(f"Unable to cast {result} to Tensor")
@@ -267,6 +320,9 @@ def dispatch_torch_dispatch(aten_op, args, kwargs=None, *, allow_not_implemented
         return False, _NOT_DISPATCHED
     if isinstance(aten_op, str):
         aten_op, args, kwargs = _resolve_aten_call(aten_op, args, kwargs)
+    elif isinstance(kwargs.get("memory_format"), str) and aten_op.__name__ == "_to_copy.default":
+        from .tensor_layout import memory_format
+        kwargs = dict(kwargs, memory_format=memory_format(kwargs["memory_format"]))
     ordered_types = _order_types_by_mro(handlers)
     if mode is not None:
         with _pop_mode_temporarily():

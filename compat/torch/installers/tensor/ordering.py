@@ -1,8 +1,12 @@
 """Torch tensor ordering ownership."""
+from functools import wraps
+from importlib import import_module
+
 from jittor._runtime import dispatch as _dispatch
 from jittor._runtime.dispatch import backend_op
 from ..._dispatch_mode import _active_threads
 
+_owner = import_module(__package__)
 _ORIG_SELECT_KERNEL = _dispatch.select_kernel
 _ORIG_DISPATCH_CONTEXT = _dispatch.dispatch_context
 _ORIG_BACKEND_OF = _dispatch.dispatch_context._backend_of
@@ -55,35 +59,70 @@ def _write_ordering_out(out, vals, idxs, wrapper_cls, op_name):
     return wrapper_cls(out_v, out_i)
 
 
-def _dispatch_order(name, args, options, public_fn, result_type):
-    from ...wrapper_subclass import dispatch_torch_function, dispatch_torch_dispatch
+def _sort_call(input, dim=-1, descending=False, *, out=None, **kwargs):
+    args, options = (input,), {}
+    if "stable" in kwargs:
+        options["stable"] = kwargs["stable"]
+        if dim != -1:
+            options["dim"] = dim
+        if descending:
+            options["descending"] = descending
+    elif descending:
+        args += (dim, descending)
+    elif dim != -1:
+        args += (dim,)
+    return args, options, out
 
-    handled, result = dispatch_torch_function(public_fn, args, options)
-    if handled:
-        return True, result
-    handled, result = dispatch_torch_dispatch(name, args, options)
-    if handled and isinstance(result, (tuple, list)) and len(result) == 2:
-        result = result_type(*result)
-    return handled, result
+
+def _topk_call(input, k, dim=-1, largest=True, sorted=True, *, out=None):
+    args = (input, k, dim, largest, sorted)
+    count = 5 if not sorted else 4 if not largest else 3 if dim != -1 else 2
+    return args[:count], {}, out
 
 
+def _median_call(input, dim=None, keepdim=False, *, keepdims=None, out=None):
+    if dim is None:
+        return (input,), {} if out is None else {"out": out}, None
+    if keepdims is not None:
+        keepdim = keepdims
+    return (input, dim, True) if keepdim else (input, dim), {}, out
+
+
+def _ordering_op(lower, result_type):
+    """Preserve the Python call for overrides. Only ATen gets schema defaults trimmed."""
+    def decorate(implementation):
+        name = implementation.__name__
+
+        @wraps(implementation)
+        def public(*args, **kwargs):
+            x = args[0] if args else kwargs.get("input")
+            if _active_threads or type(x) is not _owner._DENSE_TYPE or kwargs.get("out") is not None:
+                from ...wrapper_subclass import dispatch_torch_function, dispatch_torch_dispatch
+                handled, result = dispatch_torch_function(public, args, kwargs)
+                if handled:
+                    return result
+                operands, options, out = lower(*args, **kwargs)
+                if out is not None:
+                    options["values"], options["indices"] = out
+                op = "sort" if name == "argsort" else name
+                handled, result = dispatch_torch_dispatch(op, operands, options)
+                if handled:
+                    if name == "argsort":
+                        return result[1]
+                    if isinstance(result, (tuple, list)):
+                        return result_type(*result)
+                    return result
+            return implementation(*args, **kwargs)
+
+        public.__qualname__ = "_VariableFunctionsClass." + name
+        return public
+    return decorate
+
+
+@_ordering_op(_sort_call, _owner._Sort)
 def sort(input, dim=-1, descending=False, **kwargs):
     """Return Torch's ``(values, indices)`` pair for a sort along ``dim``."""
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
     out = kwargs.get("out")
-    if (_active_threads or type(input) is not _owner._DENSE_TYPE or out is not None):
-        options = {}
-        if out is not None:
-            options["values"], options["indices"] = out
-        if "stable" in kwargs:
-            args = (input,)
-            options.update(stable=kwargs["stable"], dim=dim, descending=descending)
-        else:
-            args = (input, dim, descending)
-        handled, result = _dispatch_order("sort", args, options, sort, _owner._Sort)
-        if handled:
-            return result
     if isinstance(input, _owner.jt.Var) and input.ndim == 0:
         if int(dim) not in (0, -1):
             raise IndexError(
@@ -149,10 +188,9 @@ def sort(input, dim=-1, descending=False, **kwargs):
     return _owner._Sort(vals, idxs) if changed else res
 
 
+@_ordering_op(_sort_call, _owner._Sort)
 def argsort(input, dim=-1, descending=False, **kwargs):
     """Return only the sorting indices, as Torch's ``argsort`` does."""
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
     if isinstance(input, _owner.jt.Var) and input.ndim == 0:
         if int(dim) not in (0, -1):
             raise IndexError(
@@ -189,23 +227,14 @@ def argsort(input, dim=-1, descending=False, **kwargs):
 
 
 
+@_ordering_op(_topk_call, _owner._TopK)
 def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
     """Return the ``k`` largest (or smallest) values and their indices.
 
     Backend selection is shared with native topk. The portable fallback keeps
     the existing argsort/gather path because native ACL slicing is restricted.
     """
-    from importlib import import_module as _import_module
     from jittor.ops.sorting import _select_topk_kernel, _validate_int_arg
-    _owner = _import_module(__package__)
-    if (_active_threads or type(input) is not _owner._DENSE_TYPE or out is not None):
-        options = {}
-        if out is not None:
-            options["values"], options["indices"] = out
-        handled, result = _dispatch_order(
-            "topk", (input, k, dim, largest, sorted), options, topk, _owner._TopK)
-        if handled:
-            return result
     k = _validate_int_arg(k, "k")
     dim = _validate_int_arg(dim, "dim")
     rank = input.ndim
@@ -290,10 +319,9 @@ def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
     return _owner._TopK(vals, idxs)
 
 
+@_ordering_op(_median_call, _owner._Median)
 def median(input, dim=None, keepdim=False, *, keepdims=None, out=None):
     """Return Torch's lower median, with indices when ``dim`` is given."""
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
     if keepdims is not None:
         keepdim = bool(keepdims)
     if dim is None:
@@ -374,14 +402,13 @@ def median(input, dim=None, keepdim=False, *, keepdims=None, out=None):
 _KEEPDIM_UNSET = object()
 
 
+@_ordering_op(_median_call, _owner._NanMedian)
 def nanmedian(input, dim=None, keepdim=_KEEPDIM_UNSET, *, keepdims=None, out=None):
     """Return Torch's lower median ignoring NaN values."""
-    from importlib import import_module as _import_module
     from jittor._core.dtypes import dtype_name
     from jittor._core.var import device_scope_like
     from ...frontend import tensor_frontend
     from ...tensor_state import compatibility_owner
-    _owner = _import_module(__package__)
     if dim is None:
         if keepdim is not _KEEPDIM_UNSET or keepdims is not None:
             raise TypeError(

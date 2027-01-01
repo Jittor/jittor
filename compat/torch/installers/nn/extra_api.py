@@ -1082,7 +1082,20 @@ def _embedding_reset_parameters(self):
             after = weight._saved_storage_version() if hasattr(weight, "_saved_storage_version") else None
             if before is None or after != before:
                 was_trainable = bool(weight.requires_grad)
-                weight[self.padding_idx] = 0
+                index = self.padding_idx
+                if isinstance(index, float):
+                    raise IndexError("only integers, slices (`:`), ellipsis (`...`), None and "
+                                     "long or byte Variables are valid indices (got float)")
+                if isinstance(index, jt.Var):
+                    if index.dtype.is_float():
+                        raise IndexError("tensors used as indices must be long, int, byte or bool tensors")
+                    index = int(index)
+                if not isinstance(index, bool):
+                    if _active_threads and any_torch_dispatch_mode_on_stack():
+                        aten = get_install_context(jt).target_namespace.ops.aten
+                        aten.fill_.Scalar(aten.select.int(weight, 0, index), 0)
+                    else:
+                        weight[index] = 0
                 if was_trainable:
                     weight.start_grad()
                 else:
@@ -2032,21 +2045,33 @@ def _upsample(input, size=None, scale_factor=None, mode="nearest",
                          mode=mode, align_corners=align_corners)
 
 
+def _init_conv2d_parameters(self, bias, device, dtype):
+    if not (_active_threads and any_torch_dispatch_mode_on_stack()):
+        return jt.nn.Conv2d._init_conv2d_parameters(self, bias, device, dtype)
+    from ...frontend import tensor_frontend
+    target = get_install_context(jt).target_namespace
+    shape = (self.out_channels, self.in_channels // self.groups, *self.kernel_size)
+    with tensor_frontend(target.Tensor, device=device):
+        self.weight = target.nn.Parameter(target.empty(shape, device=device, dtype=dtype))
+        self.bias = (target.nn.Parameter(target.empty(
+            (self.out_channels,), device=device, dtype=dtype)) if bias else None)
+        self.reset_parameters()
+
+
 def linear_init(self, in_features, out_features, bias=True,
                 device=None, dtype=None):
     from ...frontend import tensor_frontend
     target = get_install_context(jt).target_namespace
     target.nn.Module.__init__(self)
-    target_dtype = dtype if dtype is not None else target.get_default_dtype()
     # Allocate first, then run the public reset hook, matching Torch so
     # meta contexts and deferred-initialization subclasses work directly.
     with tensor_frontend(target.Tensor, device=device):
         self.in_features = in_features
         self.out_features = out_features
         self.weight = target.nn.Parameter(target.empty(
-            (out_features, in_features), device=device, dtype=target_dtype))
+            (out_features, in_features), device=device, dtype=dtype))
         self.bias = (target.nn.Parameter(target.empty(
-            (out_features,), device=device, dtype=target_dtype)) if bias else None)
+            (out_features,), device=device, dtype=dtype)) if bias else None)
         self.reset_parameters()
 
 
@@ -2057,14 +2082,18 @@ def embedding_execute(self, x):
             "embedding", self.weight, x, self.padding_idx, self.max_norm,
             self.norm_type, self.scale_grad_by_freq, self.sparse,
         )
-    if (_active_threads and any_torch_dispatch_mode_on_stack()) or getattr(self, "sparse", False):
+    plain = self._plain_tensor_types
+    pad = self.padding_idx
+    if ((_active_threads and any_torch_dispatch_mode_on_stack()) or self.sparse
+            or type(x) not in plain or type(self.weight) not in plain
+            or (pad is not None and (type(pad) is not int or not 0 <= pad < self.num_embeddings))):
         target = get_install_context(jt).target_namespace
         return target.nn.functional.embedding(
-            x, self.weight, self.padding_idx, self.max_norm,
+            x, self.weight, pad, self.max_norm,
             self.norm_type, self.scale_grad_by_freq, self.sparse,
         )
     return jt.nn.embedding(
-        x, self.weight, self.padding_idx, self.max_norm,
+        x, self.weight, pad, self.max_norm,
         self.norm_type, self.scale_grad_by_freq, self.sparse,
     )
 
@@ -2104,17 +2133,20 @@ def embedding_init(self, num_embeddings, embedding_dim, padding_idx=None,
         # The Torch constructor dispatches initialization through the module
         # hook once the weight exists. A subclass can defer the initialization.
         _weight = _torch_target.empty(
-            (num_embeddings, embedding_dim), dtype=target_dtype,
+            (num_embeddings, embedding_dim), dtype=dtype,
             device=device, requires_grad=not _freeze,
         )
     from ...frontend import tensor_frontend
     with tensor_frontend(_torch_target.Tensor, device=device):
         _weight = _torch_target.nn.Parameter(_weight, requires_grad=not _freeze)
+        # A tensor padding index is configuration, not a native parameter.
+        # Assign it after the native constructor's parameter adoption step.
         native_embedding_init(
-            self, num_embeddings, embedding_dim, padding_idx,
+            self, num_embeddings, embedding_dim, None,
             _dtype_to_str(target_dtype), max_norm, norm_type,
             scale_grad_by_freq, sparse, _weight, _freeze, device,
         )
+    self.padding_idx = padding_idx
     if device is not None or dtype is not None or needs_initialization:
         self.to(device=device, dtype=target_dtype)
     if not needs_initialization:

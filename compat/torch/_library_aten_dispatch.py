@@ -79,12 +79,30 @@ def _embedding_renorm_(weight, indices, max_norm, norm_type):
     from jittor._runtime.dispatch import select_kernel
     from jittor.nn.functional.embedding import _renorm_rows
 
+    from jittor._core.dtypes import dtype_name
+
+    if weight.ndim != 2:
+        raise RuntimeError(f"Expected 2-dimensional tensor, but got {weight.ndim}-dimensional "
+                           "tensor for argument #1 'self' (while checking arguments for embedding_renorm_)")
+    if dtype_name(indices.dtype) not in ("int32", "int64"):
+        raise RuntimeError("Expected tensor for argument #2 'indices' to have one of the following "
+                           f"scalar types: Long, Int; but got {indices.type()} instead "
+                           "(while checking arguments for embedding_renorm_)")
     if not indices.numel() or not weight.shape[1]:
         weight._bump_inplace_version()
         return weight
     with jt.no_grad():
         rows = select_kernel("nn.embedding_renorm_indices", indices)(indices)
-        _renorm_rows(weight, rows, max_norm, norm_type)
+        try:
+            _renorm_rows(weight, rows, max_norm, norm_type)
+        except jt.JittorIndexError as error:
+            # Avoid synchronizing device indices on the successful path.
+            size = int(weight.shape[0])
+            for index in rows.tolist():
+                if not -size <= index < size:
+                    raise IndexError(f"select(): index {index} out of range for tensor of size "
+                                     f"{list(weight.shape)} at dimension 0") from error
+            raise
     return weight
 
 

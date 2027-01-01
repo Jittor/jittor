@@ -278,6 +278,8 @@ def _dispatch_factory(namespace, name, args, kwargs):
 
     # The dispatcher sees one IntList for sizes and no autograd-only flag.
     options = {k: v for k, v in kwargs.items() if v is not None}
+    if name in ("empty", "rand", "randn") and isinstance(options.get("dtype"), str):
+        raise TypeError(f"{name}() received an invalid combination of arguments - dtype must be torch.dtype")
     requires_grad = options.pop("requires_grad", False)
     sized = name in _SIZE_FACTORIES or name in ("rand", "randn")
     if sized:
