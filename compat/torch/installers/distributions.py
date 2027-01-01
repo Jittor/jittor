@@ -2,8 +2,8 @@
 import types as _types_dist
 from ..distribution_api import (
     CONSTRAINTS, _Constraint, _InverseTransform, AffineTransform, Binomial,
-    ComposeTransform, Gumbel, NegativeBinomial, RelaxedBernoulli,
-    RelaxedOneHotCategorical, StudentT, Transform, TransformedDistribution,
+    ComposeTransform, Gumbel, NegativeBinomial, StudentT, Transform, TransformedDistribution,
+    constraints, _constant_like, _scope_like, _tensor_type,
 )
 from ..distribution_extra import EXTRA_DISTRIBUTIONS, LKJCholesky
 from ..distribution_extra_mv import EXTRA_DISTRIBUTIONS_MV
@@ -132,7 +132,7 @@ def tril_matrix_to_vec(mat, diag=0):
 class TanhTransform(Transform):
     """Transform via the mapping ``y = tanh(x)``."""
     domain = CONSTRAINTS["real"]
-    codomain = CONSTRAINTS["interval"] if "interval" in CONSTRAINTS else CONSTRAINTS["real"]
+    codomain = constraints.interval(-1.0, 1.0)
     bijective = True
     sign = +1
 
@@ -142,12 +142,7 @@ class TanhTransform(Transform):
 
     def _inverse(self, y):
         import jittor as jt
-        import numpy as np
-        from jittor._core.dtypes import dtype_name
-        dt = dtype_name(y.dtype)
-        eps = float(np.finfo(np.float64 if dt == "float64" else np.float32).eps)
-        y_c = jt.clamp(y, min_v=-1.0 + eps, max_v=1.0 - eps)
-        return 0.5 * (jt.log1p(y_c) - jt.log1p(-y_c))
+        return 0.5 * (jt.log1p(y) - jt.log1p(-y))
 
     def log_abs_det_jacobian(self, x, y):
         import math
@@ -176,13 +171,19 @@ def _register_kl(type_p, type_q):
     return _decorator
 
 
+def _clip_unit_interval(x):
+    import jittor as jt
+    # Form the upper bound in the input dtype, including for double precision.
+    info = jt.finfo(x.dtype)
+    lo = _constant_like(x, float(info.tiny))
+    hi = _constant_like(x, 1.0 - float(info.eps))
+    return jt.minimum(jt.maximum(x, lo), hi)
+
+
 def _clipped_sigmoid(x):
     import jittor as jt
-    import numpy as np
-    from jittor._core.dtypes import dtype_name
-    dt = dtype_name(x.dtype)
-    eps = float(np.finfo(np.float64 if dt == "float64" else np.float32).eps)
-    return jt.clamp(jt.sigmoid(x), min_v=eps, max_v=1.0 - eps)
+    with _scope_like(_tensor_type(), x):
+        return _clip_unit_interval(jt.sigmoid(x))
 
 
 class ExpTransform(Transform):
@@ -218,7 +219,7 @@ class PowerTransform(Transform):
     def sign(self):
         import jittor as jt
         if isinstance(self.exponent, jt.Var):
-            return jt.sign(self.exponent)
+            return self.exponent.sign()
         return 1 if self.exponent >= 0 else -1
 
     def _call(self, x):
@@ -244,35 +245,163 @@ class SigmoidTransform(Transform):
 
     def _inverse(self, y):
         import jittor as jt
-        import numpy as np
-        from jittor._core.dtypes import dtype_name
-        dt = dtype_name(y.dtype)
-        eps = float(np.finfo(np.float64 if dt == "float64" else np.float32).eps)
-        y_c = jt.clamp(y, min_v=eps, max_v=1.0 - eps)
-        return jt.log(y_c) - jt.log1p(-y_c)
+        with _scope_like(_tensor_type(), y):
+            p = _clip_unit_interval(y)
+            return jt.log(p) - jt.log1p(-p)
 
     def log_abs_det_jacobian(self, x, y):
         import jittor as jt
         return -jt.nn.softplus(-x) - jt.nn.softplus(x)
 
 
-class _IdentityTransform(Transform):
-    """Identity bijection ``y = x``."""
-    bijective = True
-    sign = +1
+identity_transform = ComposeTransform([])
+
+
+class IndependentTransform(Transform):
+    def __init__(self, base_transform, reinterpreted_batch_ndims, cache_size=0):
+        super().__init__(cache_size)
+        self.base_transform = base_transform
+        self.reinterpreted_batch_ndims = reinterpreted_batch_ndims
+        self.domain = constraints.independent(base_transform.domain, reinterpreted_batch_ndims)
+        self.codomain = constraints.independent(base_transform.codomain, reinterpreted_batch_ndims)
+        self.bijective = base_transform.bijective
+
+    @property
+    def sign(self):
+        return self.base_transform.sign
 
     def _call(self, x):
-        return x
+        if x.ndim < self.domain.event_dim:
+            raise ValueError("Insufficient dimensions for IndependentTransform")
+        return self.base_transform(x)
 
     def _inverse(self, y):
-        return y
+        if y.ndim < self.codomain.event_dim:
+            raise ValueError("Insufficient dimensions for IndependentTransform")
+        return self.base_transform.inv(y)
+
+    def forward_shape(self, shape):
+        return self.base_transform.forward_shape(shape)
+
+    def inverse_shape(self, shape):
+        return self.base_transform.inverse_shape(shape)
+
+    def log_abs_det_jacobian(self, x, y):
+        return _sum_rightmost(self.base_transform.log_abs_det_jacobian(x, y),
+                              self.reinterpreted_batch_ndims)
+
+
+class _SequenceTransform(Transform):
+    def __init__(self, tseq, dim, cache_size):
+        super().__init__(cache_size)
+        self.transforms = list(tseq)
+        if not all(isinstance(t, Transform) for t in self.transforms):
+            raise AssertionError("Expected a sequence of transforms")
+        self.dim = dim
+        self.bijective = all(t.bijective for t in self.transforms)
+
+    def _call(self, x):
+        parts = self.domain._split(x)
+        return self.codomain._join([t(v) for t, v in zip(self.transforms, parts)])
+
+    def _inverse(self, y):
+        parts = self.codomain._split(y)
+        return self.domain._join([t.inv(v) for t, v in zip(self.transforms, parts)])
+
+    def _jacobians(self, x, y):
+        for t, a, b in zip(self.transforms, self.domain._split(x), self.codomain._split(y)):
+            yield t, t.log_abs_det_jacobian(a, b)
+
+
+class CatTransform(_SequenceTransform):
+    def __init__(self, tseq, dim=0, lengths=None, cache_size=0):
+        super().__init__(tseq, dim, cache_size)
+        self.domain = constraints.cat([t.domain for t in self.transforms], dim, lengths)
+        self.lengths = self.domain.lengths
+        self.length = sum(self.lengths)
+        self.codomain = constraints.cat([t.codomain for t in self.transforms], dim, self.lengths)
 
     def log_abs_det_jacobian(self, x, y):
         import jittor as jt
-        return jt.zeros_like(x)
+        terms = [_sum_rightmost(term, self.event_dim - t.event_dim)
+                 for t, term in self._jacobians(x, y)]
+        # An axis inside the event has already been reduced.
+        axis = self.dim % x.ndim
+        if axis >= x.ndim - self.event_dim:
+            return sum(terms)
+        with _scope_like(_tensor_type(), x):
+            return jt.concat(terms, dim=axis)
 
 
-identity_transform = _IdentityTransform()
+class StackTransform(_SequenceTransform):
+    def __init__(self, tseq, dim=0, cache_size=0):
+        super().__init__(tseq, dim, cache_size)
+        self.domain = constraints.stack([t.domain for t in self.transforms], dim)
+        self.codomain = constraints.stack([t.codomain for t in self.transforms], dim)
+
+    def log_abs_det_jacobian(self, x, y):
+        with _scope_like(_tensor_type(), x):
+            return self.domain._join([term for _, term in self._jacobians(x, y)])
+
+
+class SoftmaxTransform(Transform):
+    domain = constraints.real_vector
+    codomain = constraints.simplex
+
+    def _call(self, x):
+        import jittor as jt
+        return jt.nn.softmax(x, dim=-1)
+
+    def _inverse(self, y):
+        return y.log()
+
+    def forward_shape(self, shape):
+        if not shape:
+            raise ValueError("SoftmaxTransform requires a vector")
+        return tuple(shape)
+
+    inverse_shape = forward_shape
+
+
+class StickBreakingTransform(Transform):
+    """Allocate successive fractions of the remaining probability mass."""
+    domain = constraints.real_vector
+    codomain = constraints.simplex
+    bijective = True
+
+    @staticmethod
+    def _offset(x):
+        import jittor as jt
+        return jt.arange(x.shape[-1], 0, -1, dtype=x.dtype).stop_grad().log()
+
+    def _call(self, x):
+        import jittor as jt
+        z = _clipped_sigmoid(x - self._offset(x))
+        remaining = (1 - z).cumprod(dim=-1)
+        one = jt.ones(tuple(x.shape[:-1]) + (1,), dtype=x.dtype).stop_grad()
+        return jt.concat([z, one], dim=-1) * jt.concat([one, remaining], dim=-1)
+
+    def _inverse(self, y):
+        import jittor as jt
+        parts = y[..., :-1]
+        remaining = jt.maximum(1 - parts.cumsum(dim=-1), _constant_like(y, float(jt.finfo(y.dtype).tiny)))
+        return parts.log() - remaining.log() + self._offset(parts)
+
+    def log_abs_det_jacobian(self, x, y):
+        import jittor as jt
+        with _scope_like(_tensor_type(), x):
+            shifted = x - self._offset(x)
+            return (y[..., :-1].log() - jt.nn.softplus(shifted)).sum(-1)
+
+    def forward_shape(self, shape):
+        if not shape:
+            raise ValueError("StickBreakingTransform requires a vector")
+        return tuple(shape[:-1]) + (shape[-1] + 1,)
+
+    def inverse_shape(self, shape):
+        if not shape:
+            raise ValueError("StickBreakingTransform requires a vector")
+        return tuple(shape[:-1]) + (shape[-1] - 1,)
 
 
 class AbsTransform(Transform):
@@ -291,18 +420,15 @@ class AbsTransform(Transform):
 
 class LowerCholeskyTransform(Transform):
     """Transform unconstrained square matrices to lower-triangular with positive diagonal."""
-    domain = CONSTRAINTS["square"]
-    codomain = CONSTRAINTS["lower_cholesky"]
-    bijective = True
-    _in_event_dim = 2
-    _out_event_dim = 2
+    domain = constraints.independent(constraints.real, 2)
+    codomain = constraints.lower_cholesky
 
     def _call(self, x):
         import jittor as jt
         n = int(x.shape[-1])
         lower = jt.tril(x, diagonal=-1)
         diag = jt.exp(jt.diagonal(x, dim1=-2, dim2=-1))
-        eye = jt.init.eye(n, dtype=x.dtype)
+        eye = jt.init.eye(n, dtype=x.dtype).stop_grad()
         if x.ndim > 2:
             eye = eye.reshape((1,) * (x.ndim - 2) + (n, n))
         return lower + diag.unsqueeze(-1) * eye
@@ -312,14 +438,23 @@ class LowerCholeskyTransform(Transform):
         n = int(y.shape[-1])
         lower = jt.tril(y, diagonal=-1)
         diag = jt.log(jt.diagonal(y, dim1=-2, dim2=-1))
-        eye = jt.init.eye(n, dtype=y.dtype)
+        eye = jt.init.eye(n, dtype=y.dtype).stop_grad()
         if y.ndim > 2:
             eye = eye.reshape((1,) * (y.ndim - 2) + (n, n))
         return lower + diag.unsqueeze(-1) * eye
 
-    def log_abs_det_jacobian(self, x, y):
+
+class PositiveDefiniteTransform(Transform):
+    domain = constraints.independent(constraints.real, 2)
+    codomain = constraints.positive_definite
+
+    def _call(self, x):
+        lower = LowerCholeskyTransform()(x)
+        return lower @ lower.transpose(-2, -1)
+
+    def _inverse(self, y):
         import jittor as jt
-        return jt.diagonal(x, dim1=-2, dim2=-1).sum(-1)
+        return LowerCholeskyTransform().inv(jt.linalg.cholesky(y))
 
 
 class CorrCholeskyTransform(Transform):
@@ -327,8 +462,6 @@ class CorrCholeskyTransform(Transform):
     domain = CONSTRAINTS["real_vector"]
     codomain = CONSTRAINTS["corr_cholesky"]
     bijective = True
-    _in_event_dim = 1
-    _out_event_dim = 2
 
     def forward_shape(self, shape):
         import math
@@ -359,8 +492,8 @@ class CorrCholeskyTransform(Transform):
         with device_scope_like(x):
             rows = []
             offset = 0
-            one = jt.ones(batch + (1,), dtype=x.dtype)
-            zero = jt.zeros(batch + (1,), dtype=x.dtype)
+            one = jt.ones(batch + (1,), dtype=x.dtype).stop_grad()
+            zero = jt.zeros(batch + (1,), dtype=x.dtype).stop_grad()
             for i in range(n):
                 if i == 0:
                     cols = [one] + [zero] * (n - 1)
@@ -391,7 +524,7 @@ class CorrCholeskyTransform(Transform):
         with device_scope_like(y):
             parts = []
             for i in range(1, n):
-                rem_sq = jt.ones(batch + (1,), dtype=y.dtype)
+                rem_sq = jt.ones(batch + (1,), dtype=y.dtype).stop_grad()
                 for j in range(i):
                     yij = y[..., i, j:j + 1]
                     rem = jt.sqrt(jt.clamp(rem_sq, min_v=1e-12))
@@ -413,7 +546,7 @@ class CorrCholeskyTransform(Transform):
             for k in range(i):
                 weights.append(0.5 * float(i - k + 1))
         with device_scope_like(x):
-            w = jt.array(weights, dtype=x.dtype)
+            w = _constant_like(x, weights)
             log_sech2 = 2.0 * (math.log(2.0) - x - jt.nn.softplus(-2.0 * x))
             return (log_sech2 * w).sum(-1)
 
@@ -426,20 +559,16 @@ class ConstraintRegistry:
 
     def register(self, constraint, factory=None):
         if factory is None:
-            def _decorator(fn):
-                self._registry[constraint] = fn
-                return fn
-            return _decorator
+            return lambda fn: self.register(constraint, fn)
+        if isinstance(constraint, _Constraint):
+            constraint = type(constraint)
+        if not isinstance(constraint, type) or not issubclass(constraint, _Constraint):
+            raise TypeError("Expected a constraint instance or class")
         self._registry[constraint] = factory
         return factory
 
     def __call__(self, constraint):
-        factory = self._registry.get(constraint)
-        if factory is None:
-            for cls in type(constraint).__mro__:
-                factory = self._registry.get(cls)
-                if factory is not None:
-                    break
+        factory = self._registry.get(type(constraint))
         if factory is None:
             raise NotImplementedError(f"Cannot transform {constraint!r} constraints")
         return factory(constraint)
@@ -451,8 +580,6 @@ def _transform_real(constraint):
 
 def _transform_greater_than(constraint):
     lb = getattr(constraint, "lower_bound", 0)
-    if lb == 0:
-        return ExpTransform()
     return ComposeTransform([ExpTransform(), AffineTransform(lb, 1.0)])
 
 
@@ -464,48 +591,36 @@ def _transform_less_than(constraint):
 def _transform_interval(constraint):
     lb = getattr(constraint, "lower_bound", 0)
     ub = getattr(constraint, "upper_bound", 1)
-    if lb == 0 and ub == 1:
+    if isinstance(lb, (int, float)) and isinstance(ub, (int, float)) and lb == 0 and ub == 1:
         return SigmoidTransform()
     return ComposeTransform([SigmoidTransform(), AffineTransform(lb, ub - lb)])
 
 
-def _transform_lower_cholesky(constraint):
-    return LowerCholeskyTransform()
-
-
-def _transform_corr_cholesky(constraint):
-    return CorrCholeskyTransform()
-
-
-def _build_default_constraint_registry():
-    from jittor.distributions._constraints import (
-        _Real, _GreaterThan, _GreaterThanEq, _LessThan, _LessThanEq,
-        _Interval, _LowerCholesky, _CorrCholesky, _LowerTriangular, _RealVector,
-    )
+def _build_default_constraint_registry(*, bijective):
     reg = ConstraintRegistry()
-    reg.register(_Real, _transform_real)
-    reg.register(_RealVector, _transform_real)
-    reg.register(_LowerTriangular, _transform_real)
-    reg.register(_GreaterThan, _transform_greater_than)
-    reg.register(_GreaterThanEq, _transform_greater_than)
-    reg.register(_LessThan, _transform_less_than)
-    reg.register(_LessThanEq, _transform_less_than)
-    reg.register(_Interval, _transform_interval)
-    reg.register(_LowerCholesky, _transform_lower_cholesky)
-    reg.register(_CorrCholesky, _transform_corr_cholesky)
-    reg.register(CONSTRAINTS["real"], _transform_real)
-    reg.register(CONSTRAINTS["real_vector"], _transform_real)
-    reg.register(CONSTRAINTS["lower_triangular"], _transform_real)
-    reg.register(CONSTRAINTS["positive"], lambda _c: ExpTransform())
-    reg.register(CONSTRAINTS["nonnegative"], lambda _c: ExpTransform())
-    reg.register(CONSTRAINTS["unit_interval"], lambda _c: SigmoidTransform())
-    reg.register(CONSTRAINTS["lower_cholesky"], _transform_lower_cholesky)
-    reg.register(CONSTRAINTS["corr_cholesky"], _transform_corr_cholesky)
+    reg.register(constraints.real, _transform_real)
+    reg.register(constraints.independent, lambda c: IndependentTransform(
+        reg(c.base_constraint), c.reinterpreted_batch_ndims))
+    reg.register(constraints.greater_than, _transform_greater_than)
+    reg.register(constraints.greater_than_eq, _transform_greater_than)
+    reg.register(constraints.less_than, _transform_less_than)
+    reg.register(constraints.interval, _transform_interval)
+    reg.register(constraints.half_open_interval, _transform_interval)
+    reg.register(constraints.cat, lambda c: CatTransform([reg(part) for part in c.cseq], c.dim, c.lengths))
+    reg.register(constraints.stack, lambda c: StackTransform([reg(part) for part in c.cseq], c.dim))
+    reg.register(constraints.corr_cholesky, lambda c: CorrCholeskyTransform())
+    if bijective:
+        reg.register(constraints.simplex, lambda c: StickBreakingTransform())
+    else:
+        reg.register(constraints.simplex, lambda c: SoftmaxTransform())
+        reg.register(constraints.lower_cholesky, lambda c: LowerCholeskyTransform())
+        reg.register(constraints.positive_definite, lambda c: PositiveDefiniteTransform())
+        reg.register(constraints.positive_semidefinite, lambda c: PositiveDefiniteTransform())
     return reg
 
 
-biject_to = _build_default_constraint_registry()
-transform_to = _build_default_constraint_registry()
+biject_to = _build_default_constraint_registry(bijective=True)
+transform_to = _build_default_constraint_registry(bijective=False)
 
 
 def install(ctx):
@@ -593,6 +708,7 @@ def _install_distribution_surface(ctx):
         _dist.relaxed_bernoulli = _relaxed_bernoulli
     if hasattr(_dist, "RelaxedOneHotCategorical"):
         _relaxed_categorical = _types_dist.ModuleType("torch.distributions.relaxed_categorical")
+        _relaxed_categorical.ExpRelaxedCategorical = _dist.ExpRelaxedCategorical
         _relaxed_categorical.RelaxedOneHotCategorical = _dist.RelaxedOneHotCategorical
         _modules["torch.distributions.relaxed_categorical"] = _relaxed_categorical
         _dist.relaxed_categorical = _relaxed_categorical
@@ -612,8 +728,6 @@ def _install_distribution_surface(ctx):
     _adapter_state = getattr(_dist, "_distribution_adapter_state", None)
     for _cls_name, _cls in (
         ("Gumbel", Gumbel),
-        ("RelaxedBernoulli", RelaxedBernoulli),
-        ("RelaxedOneHotCategorical", RelaxedOneHotCategorical),
         ("StudentT", StudentT),
         ("NegativeBinomial", NegativeBinomial),
         ("Binomial", Binomial),
@@ -674,6 +788,10 @@ def _install_distribution_surface(ctx):
     _transforms.AbsTransform = _dist.AbsTransform
     _transforms.LowerCholeskyTransform = _dist.LowerCholeskyTransform
     _transforms.CorrCholeskyTransform = _dist.CorrCholeskyTransform
+    for transform in (IndependentTransform, CatTransform, StackTransform, SoftmaxTransform,
+                      StickBreakingTransform, PositiveDefiniteTransform):
+        setattr(_dist, transform.__name__, transform)
+        setattr(_transforms, transform.__name__, transform)
     _transforms.identity_transform = _dist.identity_transform
     _transforms._clipped_sigmoid = _clipped_sigmoid
     _transforms.__all__ = sorted(
@@ -709,13 +827,15 @@ def _install_distribution_surface(ctx):
     register_api_bindings(_dist.transforms, "torch.distributions.transforms",
         ("Transform", "AffineTransform", "ComposeTransform", "ExpTransform", "PowerTransform",
          "SigmoidTransform", "TanhTransform", "AbsTransform", "LowerCholeskyTransform",
-         "CorrCholeskyTransform", "identity_transform"),
+         "CorrCholeskyTransform", "IndependentTransform", "SoftmaxTransform",
+         "StickBreakingTransform", "PositiveDefiniteTransform", "CatTransform", "StackTransform",
+         "identity_transform"),
         Fidelity.APPROXIMATE, "Bijective transform surface over native tensor arithmetic")
     register_api_bindings(_dist.transformed_distribution, "torch.distributions.transformed_distribution",
         ("TransformedDistribution",),
         Fidelity.APPROXIMATE, "Transformed distribution surface over native tensor arithmetic")
     register_api_bindings(_dist.constraints, "torch.distributions.constraints", ("Constraint",),
-        Fidelity.APPROXIMATE, "Legacy permissive constraint objects do not validate mathematical support")
+        Fidelity.APPROXIMATE, "Constraint checks use native tensor operations")
     for class_name in (
         "Distribution", "Normal", "Uniform", "Bernoulli", "Beta", "Binomial", "Categorical",
         "Dirichlet", "Exponential", "Gamma", "Geometric", "Independent", "LKJCholesky",

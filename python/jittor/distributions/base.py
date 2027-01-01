@@ -9,6 +9,7 @@
 # ***************************************************************
 
 
+from ._constraints import constraints
 from ._utils import _full_shape
 
 
@@ -69,7 +70,39 @@ class Distribution:
         return _full_shape(sample_shape, self.batch_shape, self.event_shape)
 
     def _validate_sample(self, value):
-        return None
+        import jittor as jt
+        if not isinstance(value, jt.Var):
+            raise ValueError("The value argument to log_prob must be a Tensor")
+        shape = tuple(value.shape)
+        if self.event_shape and shape[-len(self.event_shape):] != self.event_shape:
+            raise ValueError(f"The right-most size of value must match event_shape: {shape} vs {self.event_shape}")
+        expected = self.batch_shape + self.event_shape
+        if any(i != j and i != 1 and j != 1 for i, j in zip(reversed(shape), reversed(expected))):
+            raise ValueError(f"Value is not broadcastable with batch_shape+event_shape: {shape} vs {expected}")
+        support = self.support
+        if not support.check(value).all().item():
+            raise ValueError(f"Expected value argument (Tensor of shape {shape}) to be within the support "
+                             f"({support}) of the distribution {type(self).__name__}")
+
+    def _get_checked_instance(self, cls, _instance=None):
+        # A frontend adapter subclasses the implementation. Keep its public type.
+        if _instance is not None:
+            if not isinstance(_instance, cls):
+                raise TypeError(f"Expected an instance of {cls.__name__}")
+            return _instance
+        return type(self).__new__(type(self))
+
+    def cdf(self, value):
+        raise NotImplementedError
+
+    def icdf(self, value):
+        raise NotImplementedError
+
+    def enumerate_support(self, expand=True):
+        raise NotImplementedError
+
+    def expand(self, batch_shape, _instance=None):
+        raise NotImplementedError
 
     def _sample_impl(self, sample_shape=None):
         ''' Draw a sample. Subclasses override this, never :meth:`sample`. '''
@@ -144,11 +177,31 @@ class Independent(Distribution):
     def expand(self, batch_shape, _instance=None):
         batch_shape = tuple(batch_shape)
         base_batch_shape = batch_shape + self.event_shape[:self.reinterpreted_batch_ndims]
-        if hasattr(self.base_dist, "expand"):
-            new_base = self.base_dist.expand(base_batch_shape)
-        else:
-            new_base = self.base_dist
-        return type(self)(new_base, self.reinterpreted_batch_ndims, validate_args=False)
+        new = self._get_checked_instance(Independent, _instance)
+        new.base_dist = self.base_dist.expand(base_batch_shape)
+        new.reinterpreted_batch_ndims = self.reinterpreted_batch_ndims
+        Distribution.__init__(new, batch_shape, self.event_shape, self._validate_args)
+        return new
+
+    @property
+    def has_rsample(self):
+        return self.base_dist.has_rsample
+
+    @property
+    def has_enumerate_support(self):
+        return self.reinterpreted_batch_ndims == 0 and self.base_dist.has_enumerate_support
+
+    def enumerate_support(self, expand=True):
+        if self.reinterpreted_batch_ndims:
+            raise NotImplementedError("Enumeration over cartesian product is not implemented")
+        return self.base_dist.enumerate_support(expand=expand)
+
+    @property
+    def support(self):
+        support = self.base_dist.support
+        if self.reinterpreted_batch_ndims:
+            return constraints.independent(support, self.reinterpreted_batch_ndims)
+        return support
 
     @property
     def mean(self):

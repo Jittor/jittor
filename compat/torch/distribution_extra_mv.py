@@ -4,6 +4,7 @@ import math
 import jittor as jt
 import numpy as np
 
+from jittor.distributions._utils import _logsumexp_last
 from .distribution_api import CONSTRAINTS, _scope_like, _tensor_type
 from .distribution_extra import (
     _EULER_GAMMA,
@@ -196,13 +197,28 @@ class MixtureSameFamily(jt.distributions.Distribution):
         self._component_distribution = component_distribution
         if not isinstance(mixture_distribution, jt.distributions.Categorical):
             raise ValueError("The Mixture distribution needs to be an instance of Categorical")
+        if not isinstance(component_distribution, jt.distributions.Distribution):
+            raise ValueError("The component distribution needs to be an instance of Distribution")
         comp_batch = tuple(component_distribution.batch_shape)
         if len(comp_batch) < 1:
             raise ValueError("Component distribution must have at least one batch dimension")
         batch_shape = comp_batch[:-1]
+        mix_batch = tuple(mixture_distribution.batch_shape)
+        for a, b in zip(reversed(mix_batch), reversed(batch_shape)):
+            if a != b and a != 1 and b != 1:
+                raise ValueError(f"Mixture batch shape {mix_batch} is not compatible with {batch_shape}")
+        self._num_component = comp_batch[-1]
+        k = mixture_distribution.logits.shape[-1]
+        if k != self._num_component:
+            raise ValueError(f"`mixture_distribution component` ({k}) does not equal "
+                             f"`component_distribution.batch_shape[-1]` ({self._num_component})")
         event_shape = tuple(component_distribution.event_shape)
         self._event_ndims = len(event_shape)
         super().__init__(batch_shape=batch_shape, event_shape=event_shape, validate_args=validate_args)
+
+    @property
+    def support(self):
+        return jt.distributions.constraints.MixtureSameFamilyConstraint(self.component_distribution.support)
 
     @property
     def mixture_distribution(self):
@@ -215,11 +231,11 @@ class MixtureSameFamily(jt.distributions.Distribution):
     def expand(self, batch_shape, _instance=None):
         new = self._get_checked_instance(MixtureSameFamily, _instance)
         batch_shape = tuple(batch_shape)
-        mix_k = self._component_distribution.batch_shape[-1]
+        new._num_component = self._num_component
         new._mixture_distribution = self._mixture_distribution.expand(batch_shape)
-        new._component_distribution = self._component_distribution.expand(batch_shape + (mix_k,))
+        new._component_distribution = self._component_distribution.expand(batch_shape + (self._num_component,))
         new._event_ndims = self._event_ndims
-        super(MixtureSameFamily, new).__init__(batch_shape, self.event_shape, validate_args=False)
+        super(MixtureSameFamily, new).__init__(batch_shape, self.event_shape, validate_args=self._validate_args)
         return new
 
     def _pad_mixture_dimensions(self, x):
@@ -246,8 +262,8 @@ class MixtureSameFamily(jt.distributions.Distribution):
         x_pad = x.unsqueeze(-1 - self._event_ndims)
         log_prob_x = self._component_distribution.log_prob(x_pad)
         logits = self._mixture_distribution.logits
-        log_mix = logits - jt.logsumexp(logits, dim=-1, keepdims=True)
-        return jt.logsumexp(log_prob_x + log_mix, dim=-1)
+        terms = log_prob_x + jt.nn.log_softmax(logits, dim=-1)
+        return _logsumexp_last(terms)
 
     def cdf(self, x):
         x_pad = x.unsqueeze(-1 - self._event_ndims)

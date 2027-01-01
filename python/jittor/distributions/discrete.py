@@ -11,6 +11,7 @@
 
 import numpy as np
 from .base import Distribution
+from ._constraints import constraints
 from ._utils import (_norm_sample_shape, simple_presum, _bshape, _full_shape,
                      _logsigmoid, _as_var, _lgamma, _clamp_probs)
 
@@ -118,6 +119,16 @@ class Categorical(Distribution):
     def logits(self):
         return self._logits
 
+    @property
+    def support(self):
+        return constraints.integer_interval(0, self.probs.shape[-1] - 1)
+
+    def enumerate_support(self, expand=True):
+        import jittor as jt
+        count = self.probs.shape[-1]
+        values = jt.arange(count, dtype="int64").reshape((count,) + (1,) * len(self.batch_shape))
+        return values.expand((count,) + self.batch_shape) if expand else values
+
     def _sample_impl(self, sample_shape=()):
         # torch parity: returns sample_shape + batch_shape, batch_shape = probs.shape[:-1].
         import jittor as jt
@@ -160,6 +171,16 @@ class Categorical(Distribution):
         return type(self)(probs=self._probs.expand(shape))
 
 class Geometric(Distribution):
+    support = constraints.nonnegative_integer
+
+    def expand(self, batch_shape, _instance=None):
+        new = self._get_checked_instance(Geometric, _instance)
+        new._from_logits = self._from_logits
+        new.prob = new.probs = _as_var(self.probs).expand(tuple(batch_shape))
+        new.logits = self.logits.expand(tuple(batch_shape))
+        Distribution.__init__(new, batch_shape, (), self._validate_args)
+        return new
+
     def __init__(self, probs=None, logits=None, p=None):
         import jittor as jt
         if probs is None and p is not None:
@@ -221,6 +242,13 @@ class Bernoulli(Distribution):
     ''' torch.distributions.Bernoulli. NB: for Bernoulli the logits->probs map IS
     sigmoid (unlike Categorical, where it is softmax -- see the Categorical fix). '''
     has_enumerate_support = True
+
+    support = constraints.boolean
+
+    def enumerate_support(self, expand=True):
+        import jittor as jt
+        values = jt.arange(2, dtype=self.probs.dtype).reshape((2,) + (1,) * len(self.batch_shape))
+        return values.expand((2,) + self.batch_shape) if expand else values
 
     def __init__(self, probs=None, logits=None):
         import jittor as jt
