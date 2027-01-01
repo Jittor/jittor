@@ -191,6 +191,45 @@ def test_custom_op_full_contract_validation_schema_aliasing_autograd_and_registe
     assert c_rk(torch.tensor([1.0], device=device)).tolist() == expected_rk
 
 
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("create_graph", [False, True])
+def test_registered_backward_uses_requested_grad_mode(device, create_graph):
+    name = f"{_ns()}::gram"
+    modes = []
+
+    @torch.library.custom_op(name, mutates_args=())
+    def gram(x: torch.Tensor) -> torch.Tensor:
+        return torch.mm(x, x.t())
+
+    def setup_context(ctx, inputs, output):
+        ctx.save_for_backward(inputs[0])
+
+    def backward(ctx, grad):
+        modes.append(torch.is_grad_enabled())
+        (x,) = ctx.saved_tensors
+        scale = grad + grad.t()
+        if create_graph:
+            return torch.mm(scale, x)
+        # First-order formulas may reuse a destination with a saved input.
+        return torch.mm(scale, x, out=torch.empty_like(x))
+
+    torch.library.register_autograd(name, backward, setup_context=setup_context)
+    x = torch.tensor([[1., 2.], [3., 4.]], device=device, requires_grad=True)
+    loss = gram(x).sum()
+    if create_graph:
+        with torch.no_grad():
+            (dx,) = torch.autograd.grad(loss, x, create_graph=True)
+            assert not torch.is_grad_enabled()
+        (ddx,) = torch.autograd.grad(dx.sum(), x)
+        assert ddx.tolist() == [[4., 4.], [4., 4.]]
+    else:
+        loss.backward()
+        dx = x.grad
+    assert modes == [create_graph]
+    assert torch.is_grad_enabled()
+    assert dx.tolist() == [[8., 12.], [8., 12.]]
+
+
 def test_library_registration_validation_and_deferred_impl_without_ghost_ops():
     # 1. Library kind and raw dispatch_key validation
     for bad_kind in ("BOGUS", "PLAIN"):

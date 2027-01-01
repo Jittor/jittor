@@ -409,7 +409,10 @@ class _LibraryAutograd(jt.Function):
         return output
 
     def grad(self, *grads):
-        produced = self._backward(self._ctx, *grads)
+        from .autograd import _backward_callback_scope
+
+        with _backward_callback_scope():
+            produced = self._backward(self._ctx, *grads)
         if not isinstance(produced, (tuple, list)):
             produced = (produced,)
         if not self.kw_slots:
