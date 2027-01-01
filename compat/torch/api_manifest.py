@@ -40,7 +40,7 @@ API_PATHS = {
         "MaxPool3d", "MaxUnpool2d", "MaxUnpool3d", "Mish", "Module", "ModuleList",
         "MultiheadAttention", "PReLU", "ParameterDict", "RNN", "RNNBase", "RNNCell",
         "RReLU", "ReLU", "ReLU6", "ReflectionPad1d", "ReflectionPad2d", "ReplicationPad2d", "Sequential",
-        "SiLU", "Sigmoid", "Softmax", "Tanh", "Unfold", "Upsample",
+        "SiLU", "Sigmoid", "Softmax", "Tanh", "Threshold", "Unfold", "Upsample",
         "UpsamplingBilinear2d", "UpsamplingNearest2d", "ZeroPad2d",
     ),
     "torch.nn.functional": (

@@ -1,6 +1,7 @@
 """Stateful loss modules exposed through :mod:`jittor.nn`."""
 
 import jittor as jt
+from ..functional.loss import _legacy_reduction
 
 
 class CrossEntropyLoss(jt.Module):
@@ -29,18 +30,16 @@ class MSELoss(jt.Module):
 
 class BCELoss(jt.Module):
     def __init__(self, weight=None, size_average=None, reduce=None, reduction="mean"):
-        self.weight = weight
+        self.register_buffer("weight", weight)
         self.size_average = size_average
         self.reduce = reduce
-        self.reduction = reduction
+        self.reduction = _legacy_reduction(reduction, size_average, reduce)
 
     def execute(self, output, target):
         return jt.nn.binary_cross_entropy(
             output,
             target,
             weight=self.weight,
-            size_average=self.size_average,
-            reduce=self.reduce,
             reduction=self.reduction,
         )
 
@@ -67,13 +66,15 @@ class BCEWithLogitsLoss(jt.Module):
         self,
         weight=None,
         pos_weight=None,
-        size_average=True,
-        reduction=None,
+        size_average=None,
+        reduction="mean",
+        *,
+        reduce=None,
     ):
-        self.pos_weight = pos_weight
-        self.weight = weight
+        self.register_buffer("weight", weight)
+        self.register_buffer("pos_weight", pos_weight)
         self.size_average = size_average
-        self.reduction = reduction
+        self.reduction = _legacy_reduction(reduction, size_average, reduce)
 
     def execute(self, output, target):
         return jt.nn.binary_cross_entropy_with_logits(

@@ -251,7 +251,6 @@ def _install_nn_extras(nn, registry=None):
     active_registry = registry_for(jt, registry)
     _modules = active_registry.module_map
     _torch_target = active_registry.target_namespace
-    _dropout_initializers = {}
     import jittor as _jt
     _install_init_aliases(registry)
     import types as _types_nn_private
@@ -349,6 +348,11 @@ def _install_nn_extras(nn, registry=None):
             setattr(nn, _mod_name, _adapt_extra(getattr(_extra_api, _mod_name), active_registry))
     _mk_nn_submod(_modules, modules_pkg, "channelshuffle",
                   ChannelShuffle=getattr(nn, "ChannelShuffle", None))
+    from .activation import ACTIVATION_CLASSES
+    for template in ACTIVATION_CLASSES:
+        activation = _adapt_extra(template, active_registry)
+        setattr(nn, template.__name__, activation)
+        setattr(modules_pkg, template.__name__, activation)
     _mk_nn_submod(_modules, modules_pkg, "activation",
                   Softmin=getattr(nn, "Softmin", None),
                   Softmax2d=getattr(nn, "Softmax2d", None))
@@ -687,9 +691,6 @@ def _install_nn_extras(nn, registry=None):
         _modules["torch.nn.utils._per_sample_grad"] = _psg
     _u._per_sample_grad = _modules["torch.nn.utils._per_sample_grad"]
 
-    if not hasattr(nn, "Hardswish"):
-        Hardswish = _adapt_extra(_extra_api.Hardswish, active_registry)
-        nn.Hardswish = Hardswish
     if not hasattr(nn, "CELU"):           # timm uses nn.CELU
         CELU = _adapt_extra(_extra_api.CELU, active_registry)
         nn.CELU = CELU
@@ -714,9 +715,6 @@ def _install_nn_extras(nn, registry=None):
     if not hasattr(nn, "Softshrink"):
         Softshrink = _adapt_extra(_extra_api.Softshrink, active_registry)
         nn.Softshrink = Softshrink
-    if not hasattr(nn, "Hardsigmoid"):
-        Hardsigmoid = _adapt_extra(_extra_api.Hardsigmoid, active_registry)
-        nn.Hardsigmoid = Hardsigmoid
     if not hasattr(nn, "Hardtanh"):
         nn.Hardtanh = _adapt_extra(_extra_api.Hardtanh, active_registry)
     if not hasattr(nn, "Identity"):
@@ -820,7 +818,6 @@ def _install_nn_extras(nn, registry=None):
     for _dn in ("Dropout", "Dropout2d", "Dropout3d"):
         _dc = getattr(nn, _dn, None)
         if _dc is not None and not getattr(_dc, "_torch_inplace_patched", False):
-            _dropout_initializers[_dc] = _dc.__init__
             _dc.__init__ = _extra_api._dropout_init
             _dc.execute = _extra_api._dropout_execute
             _dc._torch_inplace_patched = True
@@ -916,7 +913,6 @@ def _install_nn_extras(nn, registry=None):
                 swallowed("torch/installers/nn/extras.py sync nn.modules", exc)
 
     get_install_context(_torch_target).state["nn_extra_native"] = MappingProxyType({
-        "dropout_initializers": MappingProxyType(_dropout_initializers),
         "_jt_linear": locals().get("_jt_linear"),
         "native_linear_init": locals().get("native_linear_init"),
         "native_embedding_init": locals().get("native_embedding_init"),

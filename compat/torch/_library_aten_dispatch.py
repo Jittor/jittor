@@ -38,7 +38,7 @@ def _resolve_aten_function(name):
 _ATEN_FUNCTIONAL_OPS = frozenset((
     "linear", "conv1d", "conv2d", "conv3d",
     "conv_transpose1d", "conv_transpose2d", "conv_transpose3d",
-    "embedding", "embedding_bag", "gelu", "silu", "layer_norm", "batch_norm",
+    "embedding", "embedding_bag", "gelu", "silu", "silu_", "layer_norm", "batch_norm",
     "group_norm", "rms_norm", "dropout", "dropout_",
     "native_batch_norm", "native_layer_norm", "native_dropout",
 ))

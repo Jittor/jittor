@@ -2321,37 +2321,32 @@ def _rng_device_index(device):
     native restore as `device >= 0` failing. `jt.current_device()` is the one
     the cuRAND wrapper itself indexes by.
     """
-    if device is None:
-        index = -1
-    elif isinstance(device, bool):
+    if isinstance(device, bool):
         raise TypeError("device index must not be a bool")
-    elif isinstance(device, int):
-        index = int(device)
+    if isinstance(device, int):
+        index = device
     elif isinstance(device, str):
-        # Before the `.index` probe below, because `str` *has* an `.index`
-        # method: `getattr("cuda:0", "index", None)` hands back a bound method,
-        # which is not None, and `int()` on it raised "int() argument must be
-        # ... not 'builtin_function_or_method'". torch accepts this spelling.
-        index = int(device.split(":")[1]) if ":" in device else -1
+        index = int(device.split(":", 1)[1]) if ":" in device else None
     else:
-        attr = getattr(device, "index", None)
-        # An int, not merely present: the same trap one line up, for any object
-        # that happens to carry a callable `.index`.
-        index = int(attr) if isinstance(attr, int) else -1
+        index = getattr(device, "index", None)
+    if index is None:
+        index = max(int(jt.current_device()), 0)
     if index < 0:
-        index = int(jt.current_device())
-    return max(index, 0)
+        raise RuntimeError("Device index must not be negative")
+    if index >= device_count():
+        raise IndexError("tuple index out of range")
+    return index
 
 
 def _api_cuda_get_rng_state(device=None, *a, **k):
     # Everything queued has to have happened, or the offset describes a
     # position the device has not reached: the saved state would then be ahead
     # of the data the checkpoint was taken with.
+    index = _rng_device_index(device)
     if _uses_acl_rng():
-        return _acl_rng_state_pack(jt.core.rng_state("acl", _rng_device_index(device)))
+        return _acl_rng_state_pack(jt.core.rng_state("acl", index))
     jt.sync_all(True)
     backend = _curand()
-    index = _rng_device_index(device)
     return _rng_state_pack(backend.curand_generator_seed(index),
                            backend.curand_generator_offset(index))
 
@@ -2369,14 +2364,15 @@ def _api_cuda_get_rng_state_all(*a, **k):
 
 
 def _api_cuda_set_rng_state(state, device=None, *a, **k):
+    index = _rng_device_index(device)
     if _uses_acl_rng():
-        jt.core.set_rng_state("acl", _acl_rng_state_unpack(state), _rng_device_index(device))
+        jt.core.set_rng_state("acl", _acl_rng_state_unpack(state), index)
         return
     seed, offset = _rng_state_unpack(state)
     # Parsed before anything is touched, so a malformed state leaves the
     # generator where it was rather than half-restored.
     jt.sync_all(True)
-    _curand().curand_restore_state(_rng_device_index(device), seed, offset)
+    _curand().curand_restore_state(index, seed, offset)
 
 
 def _api_cuda_set_rng_state_all(states, *a, **k):

@@ -532,7 +532,7 @@ def _aten_result(torch_mod, name, function, args, kwargs, overload):
             return x.clone(), torch_mod.ones_like(x, dtype=torch_mod.bool)
         mask = torch_mod.rand_like(x) >= p
         return x * mask * (0 if p == 1 else 1 / (1 - p)), mask
-    if name == "dropout_":
+    if name in ("dropout_", "silu_"):
         return function(*args, inplace=True)
     if name in ("add", "sub", "add_", "sub_") and len(args) == 3:
         kwargs = dict(kwargs, alpha=args[2])

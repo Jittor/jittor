@@ -1637,12 +1637,16 @@ def _ip(self, value, preserve_storage=False, *, fresh_result=False,
                 and not self._is_view()
                 and not _owner.jt.flags.no_grad and isinstance(value, _NativeVar)
                 and (self.requires_grad or value.requires_grad)
-                and self._mem_ptr_now
+                and (self._mem_ptr_now or self._shares_autograd_version())
                 and tuple(self.shape) == tuple(value.shape)
                 and _jittor_dtype_name(self.dtype) == _jittor_dtype_name(value.dtype)
                 and not (_owner.jt.core._state_capture_active()
                          or _owner.jt.core.graph_capture_active()
                          or bool(getattr(_owner.jt.flags, "keep_graph", 0)))):
+            # Rebinding an unmaterialized holder strands pending detach()
+            # aliases on the old graph. Establish their shared storage first.
+            if not self._mem_ptr_now:
+                self.sync(False, False)
             src = value.clone() if (value is self or (value._mem_ptr_now and value._mem_ptr_now == self._mem_ptr_now)) else value
             self._validate_copy_from(src)
             result = _DataAliasCopy()(self, src)
@@ -6822,7 +6826,9 @@ def _random_integer_values(tensor, low=None, high=None, generator=None):
     """Draw Torch random_ integers on the destination tensor's device."""
     dtype = _jittor_dtype_name(tensor.dtype)
     from jittor._core.var import device_scope_like
+    from ..factories import _native_generator
     with device_scope_like(tensor), _owner.jt.no_grad():
+        generator = _native_generator(generator)
         if high is not None:
             return _owner.jt.randint(
                 low, high, tensor.shape, "int64", generator=generator

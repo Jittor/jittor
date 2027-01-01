@@ -1209,9 +1209,9 @@ jittor.nn.functional.cosine_embedding_loss torch.nn.functional.cosine_embedding_
 jittor.nn.functional.cosine_embedding_loss torch.nn.functional.cosine_embedding_loss	margin	负样本对的余弦相似度阈值，超过该值才产生损失。	Cosine similarity threshold above which dissimilar pairs incur a loss.
 jittor.nn.functional.cosine_embedding_loss torch.nn.functional.cosine_embedding_loss	target	每对向量的标签，1 表示相似，−1 表示不相似。批量时形状为 (N,)。	Label for each pair, 1 for similar and −1 for dissimilar. Batched labels have shape (N,).
 jittor.nn.functional.dropout2d torch.nn.functional.dropout1d torch.nn.functional.dropout2d torch.nn.functional.dropout3d	@return	输出与输入同形。训练时每个样本的各通道独立决定是否整通道置零，保留的通道乘以 1/(1 − p)。p 为 1 时全部置零。	Returns a tensor of the same shape. During training each channel in each sample is independently zeroed or scaled by 1/(1 − p). At p equal to 1 all channels are dropped.
-jittor.nn.functional.dropout2d jittor.nn.functional.droppath torch.nn.functional.dropout2d torch.nn.functional.droppath	is_train	是否启用随机丢弃。关闭时直接返回输入。	Whether to apply random dropout. When disabled, returns the input unchanged.
+jittor.nn.functional.dropout2d jittor.nn.functional.droppath torch.nn.functional.droppath	is_train	是否启用随机丢弃。关闭时直接返回输入。	Whether to apply random dropout. When disabled, returns the input unchanged.
 jittor.nn.functional.dropout2d torch.nn.functional.dropout1d torch.nn.functional.dropout2d torch.nn.functional.dropout3d	p	整通道丢弃概率，范围为 [0, 1]。	Probability of dropping an entire channel, in [0, 1].
-jittor.nn.functional.dropout2d torch.nn.functional.dropout2d	x	形状为 (N, C, H, W) 或 (C, H, W) 的浮点特征。	Floating-point features of shape (N, C, H, W) or (C, H, W).
+jittor.nn.functional.dropout2d	x	形状为 (N, C, H, W) 或 (C, H, W) 的浮点特征。	Floating-point features of shape (N, C, H, W) or (C, H, W).
 jittor.nn.functional.droppath torch.nn.functional.droppath	@return	训练时每个样本的所有特征共用一个随机掩码值，整个样本被置零或乘以 1/(1 − p)，输出形状不变。	During training each sample shares one mask value across all its features. The entire sample is zeroed or scaled by 1/(1 − p), preserving shape.
 jittor.nn.functional.droppath torch.nn.functional.droppath	p	每个样本丢弃该分支的概率，训练时应满足 p ∈ [0, 1)。	Probability of dropping this branch per sample. Use p ∈ [0, 1) during training.
 jittor.nn.functional.droppath torch.nn.functional.droppath	x	首维为批次的浮点张量。	Floating-point tensor with batch as the leading axis.
@@ -2407,10 +2407,10 @@ torch.nn.functional.adaptive_avg_pool3d	output_size	目标空间尺寸，取正�
 torch.nn.functional.adaptive_max_pool1d torch.nn.functional.adaptive_max_pool2d	@return	返回空间尺寸为 output_size 的逐通道最大值。开启索引时返回 (最大值, 索引)，两者形状相同，索引按每个输入通道的空间维展平计算。	Returns per-channel maxima at the requested spatial size. With indices enabled, returns (values, indices) of matching shape, with indices into each input channel flattened over its spatial axes.
 torch.nn.functional.adaptive_max_pool1d torch.nn.functional.adaptive_max_pool2d	return_indices	是否同时返回最大值在输入中的位置。	Whether to also return the input position of each maximum.
 torch.nn.functional.alpha_dropout	@return	输出形状不变。训练时用 SELU 的负饱和值随机替换元素，再做仿射变换以维持零均值和单位方差。p 为 1 时输出全零。	Preserves shape. During training, randomly replaces elements with the negative saturation value of SELU and rescales and shifts to preserve zero mean and unit variance. At p equal to 1 the result is all zeros.
-torch.nn.functional.alpha_dropout torch.nn.functional.dropout1d torch.nn.functional.dropout3d	inplace	是否将结果写回输入张量。	Whether to write the result back into the input tensor.
+torch.nn.functional.alpha_dropout torch.nn.functional.dropout1d torch.nn.functional.dropout2d torch.nn.functional.dropout3d	inplace	是否将结果写回输入张量。	Whether to write the result back into the input tensor.
 torch.nn.functional.alpha_dropout	input	任意形状的浮点激活张量。	Floating-point activations of any shape.
 torch.nn.functional.alpha_dropout	p	各元素独立被替换的概率，范围为 [0, 1]。	Independent replacement probability per element in [0, 1].
-torch.nn.functional.alpha_dropout torch.nn.functional.dropout1d torch.nn.functional.dropout3d	training	是否启用随机丢弃。关闭时直接返回输入。	Whether to apply random dropout. When disabled, returns the input unchanged.
+torch.nn.functional.alpha_dropout torch.nn.functional.dropout1d torch.nn.functional.dropout2d torch.nn.functional.dropout3d	training	是否启用随机丢弃。关闭时直接返回输入。	Whether to apply random dropout. When disabled, returns the input unchanged.
 torch.nn.functional.avg_pool1d	kernel_size	窗口长度，取正整数或仅含该整数的序列。	Window length as a positive integer or a single-element sequence.
 torch.nn.functional.bmm	@return	返回形状为 (B, M, N) 的矩阵乘积，每个批次独立计算。	Returns a (B, M, N) matrix product computed independently for each batch entry.
 torch.nn.functional.bmm	b	右侧矩阵批次，形状为 (B, K, N)。	Right matrix batch of shape (B, K, N).
@@ -2444,6 +2444,7 @@ torch.nn.functional.cumulative_sequence_lengths	device	传给自定义构造函�
 torch.nn.functional.cumulative_sequence_lengths	lengths	各序列长度组成的可迭代对象，各项须为非负整数。	Iterable of nonnegative integer sequence lengths.
 torch.nn.functional.cumulative_sequence_lengths	tensor_factory	可选张量构造函数，接收前缀和列表以及 dtype 和 device 关键字参数。	Optional tensor constructor taking the prefix sums as a list plus dtype and device keywords.
 torch.nn.functional.dropout1d	input	形状为 (N, C, L) 或 (C, L) 的浮点特征。	Floating-point features of shape (N, C, L) or (C, L).
+torch.nn.functional.dropout2d	input	形状为 (N, C, H, W) 的浮点特征。三维输入按 (N, C, L) 处理并发出警告。	Floating-point features of shape (N, C, H, W). Three-dimensional inputs are interpreted as (N, C, L) with a warning.
 torch.nn.functional.dropout3d	input	形状为 (N, C, D, H, W) 或 (C, D, H, W) 的浮点特征。	Floating-point features of shape (N, C, D, H, W) or (C, D, H, W).
 torch.nn.functional.elu_	@return	原地更新并返回输入张量。正值保持不变，非正值 x 替换为 alpha × (exp(x) − 1)。	Updates and returns the input tensor in place. Positive values stay unchanged and nonpositive x becomes alpha × (exp(x) − 1).
 torch.nn.functional.elu_	alpha	负半轴的缩放系数。原地反向传播应使用非负值。	Scale for the negative branch. Use a nonnegative value for in-place backpropagation.
@@ -2545,14 +2546,14 @@ torch.nn.init.gauss_ torch.nn.init.normal torch.nn.init.normal_ torch.nn.init.tr
 torch.nn.init.invariant_uniform_ torch.nn.init.relu_invariant_gauss_	@note	可传入位置参数或关键字 mode，默认 fan_in 按输入连接数缩放，fan_out 按输出连接数缩放。	Pass mode positionally or by keyword. The default fan_in scales by the input connection count and fan_out by the output count.
 torch.nn.init.invariant_uniform_	@return	各元素在 −1/√fan 与 1/√fan 之间均匀采样。原地填充后返回输入张量。	Fills the tensor in place with uniform samples between −1/√fan and 1/√fan and returns it.
 torch.nn.init.invariant_uniform_ torch.nn.init.kaiming_normal torch.nn.init.kaiming_normal_ torch.nn.init.kaiming_uniform torch.nn.init.kaiming_uniform_ torch.nn.init.relu_invariant_gauss_ torch.nn.init.xavier_gauss_ torch.nn.init.xavier_normal torch.nn.init.xavier_normal_ torch.nn.init.xavier_uniform_	tensor	至少二维的浮点权重张量，前两维依次为输出和输入通道数，后续维为卷积核尺寸。	Floating-point weights of rank at least two, with output and input channels first, followed by any kernel dimensions.
-torch.nn.init.kaiming_normal torch.nn.init.kaiming_normal_	@note	依次接受负半轴斜率 a、连接数模式 mode 和激活名称 nonlinearity，也可按关键字传入。默认值为 0、fan_in 和 leaky_relu。传入非空 generator 默认抛出 NotImplementedError。	Pass the negative slope a, the choice of fan (mode) and the activation name (nonlinearity) in order or by keyword. Defaults are 0, fan_in and leaky_relu. A generator other than None raises NotImplementedError by default.
+torch.nn.init.kaiming_normal torch.nn.init.kaiming_normal_	@note	依次接受负半轴斜率 a、连接数模式 mode 和激活名称 nonlinearity，也可按关键字传入。默认值为 0、fan_in 和 leaky_relu。	Pass the negative slope a, the choice of fan (mode) and the activation name (nonlinearity) in order or by keyword. Defaults are 0, fan_in and leaky_relu.
 torch.nn.init.orthogonal_	@return	按首维为行数展平后，用 QR 分解生成正交列或正交行，乘以 gain 后恢复形状并返回原张量。	Flattens using the first dimension as rows, constructs orthogonal columns or rows by QR decomposition, scales by gain and returns the input tensor in its original shape.
-torch.nn.init.orthogonal_	t	待初始化的浮点权重张量，空张量保持不变。	Floating-point weight tensor. Empty tensors are left unchanged.
+torch.nn.init.orthogonal_	tensor	待初始化的浮点权重张量，空张量保持不变。	Floating-point weight tensor. Empty tensors are left unchanged.
 torch.nn.init.sparse_	@return	返回原矩阵。先填入零均值正态样本，再逐列随机置零。每列置零数为 sparsity 与行数之积向上取整。	Returns the input matrix after filling it with zero-mean normal samples and setting ceil(sparsity × rows) randomly chosen entries per column to zero.
-torch.nn.init.sparse_	generator	兼容参数，当前实现使用新建的 NumPy 随机数生成器，忽略此值。	Compatibility argument ignored by this implementation, which creates a new NumPy generator.
+torch.nn.init.sparse_	generator	控制正态样本的可选生成器。置零的行索引使用全局 CPU 随机流。	Optional generator for normal samples. Row indices use the global CPU random stream.
 torch.nn.init.sparse_	sparsity	每列要置零的比例，取 0 到 1 之间的数。	Fraction of each column to zero, from 0 to 1.
 torch.nn.init.sparse_	tensor	待填充的二维浮点矩阵。	Two-dimensional floating-point matrix to fill.
-torch.nn.init.trunc_normal_	generator	可选生成器。实现使用 NumPy 在主机采样，可从生成器的初始种子构建随机序列。	Optional generator. Sampling runs on the host via NumPy and may use the initial seed to construct a random sequence.
+torch.nn.init.orthogonal_ torch.nn.init.trunc_normal_	generator	可选生成器，设备须与张量匹配。省略时使用该设备的全局随机流。	Optional generator on the tensor’s device. Defaults to that device’s global random stream.
 torch.nn.init.uniform_	@note	上下界须有序，且两个端点和区间宽度均须在张量类型的取值范围内。	The bounds must be ordered. Both endpoints and the interval width must fit the tensor dtype.
 torch.nn.init.uniform_	a	均匀分布的数值下界。	Numeric lower bound of the uniform distribution.
 torch.nn.init.uniform_	b	均匀分布的数值上界。	Numeric upper bound of the uniform distribution.

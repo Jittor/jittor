@@ -564,6 +564,12 @@ struct VarHolder {
         return var->autograd_alias ? *var->autograd_alias->version : 0;
     }
 
+    // Detached aliases share a version even before either holder has storage.
+    // @pyjt(_shares_autograd_version)
+    inline bool shares_autograd_version() {
+        return var->autograd_alias && var->autograd_alias->version.use_count() > 1;
+    }
+
     // @pyjt(__get__var_ptr)
     inline int64 var_ptr() {
         return (int64)var;
@@ -758,6 +764,8 @@ struct VarHolder {
     void mark_custom_backward_view(VarHolder* base);
     // @pyjt(_mark_multi_output_view)
     void mark_multi_output_view();
+    // A dispatch override may complete a write without using a native store.
+    // @pyjt(_record_inplace_write)
     void record_inplace_write();
     // Capture a supported indexed store as a mutation of its root storage.
     // False asks the frontend to use its ordinary indexed assignment.

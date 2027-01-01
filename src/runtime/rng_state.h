@@ -2,8 +2,20 @@
 #include "core/common.h"
 #include <map>
 #include <random>
+#include <type_traits>
 
 namespace jittor {
+
+// Both minstd engines map zero to one. Redirect zero to max() so common
+// seeds 0 and 1 differ, at the cost of a collision with max(). This only
+// changes fresh draws, not the public seed or restored engine snapshots.
+inline uint64 cpu_engine_seed(uint64 seed) {
+    using Engine = std::default_random_engine;
+    if (seed == 0 && (std::is_same<Engine, std::minstd_rand0>::value ||
+                      std::is_same<Engine, std::minstd_rand>::value))
+        return Engine::max();
+    return seed;
+}
 
 struct AclRngStream {
     uint64 seed = 0;

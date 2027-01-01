@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import jittor as jt
 from jittor._runtime.core_api import _output_requires_grad
 from jittor._runtime.dispatch import registered_kernel, try_dispatch
-from jittor.nn.functional.activation import silu
+from .activation import silu
 from ...context import get_install_context
 from ...native_api import operation
 

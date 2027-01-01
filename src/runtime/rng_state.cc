@@ -184,7 +184,7 @@ void seed_stream(const string& backend, int device, uint64 seed) {
     auto& owner = runtime_rng_state();
     if (backend == "cpu") {
         owner.host_seed = seed;
-        owner.host_engine.seed(seed);
+        owner.host_engine.seed(cpu_engine_seed(seed));
         owner.host_torch_normal.reset();
     } else {
         auto& stream = acl_stream(device);

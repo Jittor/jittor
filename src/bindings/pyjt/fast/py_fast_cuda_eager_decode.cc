@@ -7492,10 +7492,12 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                     Py_INCREF(args[0]);
                     return args[0];
                 }
-            } else if (Kind == FOP_RELU) {
+            } else if (Kind == FOP_RELU && !torch_dispatch_mode_active) {
                 bool inplace = false;
                 bool has_inplace = (n >= 2);
-                bool ok = (n <= 2);
+                // Leave unsupported dtypes to the functional error contract.
+                const auto dtype = GET_RAW_PTR(VarHolder, args[0])->var->dtype();
+                bool ok = n <= 2 && dtype != ns_bool && !dtype.is_complex();
                 if (ok && has_inplace) {
                     if (!PyBool_Check(args[1])) ok = false;
                     else inplace = (args[1] == Py_True);
@@ -7552,7 +7554,7 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                         return to_py_object<VarHolder*>(new VarHolder(make_relu_u(xh->grad_input(), ns_relu)));
                     }
                 }
-            } else if (Kind == FOP_SILU) {
+            } else if (Kind == FOP_SILU && !torch_dispatch_mode_active) {
                 bool inplace = false;
                 bool has_inplace = (n >= 2);
                 bool ok = (n <= 2);

@@ -105,15 +105,12 @@ class TestModelLayersFactoriesArchiveRegressions(unittest.TestCase):
     def test_leaky_relu_positional_inplace_preserves_slope(self):
         for dev in _devices():
             with jt.flag_scope(use_cuda=int(dev == "cuda")):
-                x = torch.tensor([-2.0, 3.0], dtype=torch.float32, device=dev)
-                out_mod = nn.LeakyReLU(0.2, True)(x)
-                np.testing.assert_allclose(out_mod.cpu().numpy(), [-0.4, 3.0], atol=1e-6)
-
-                out_fn = F.leaky_relu(x, 0.2, True)
-                np.testing.assert_allclose(out_fn.cpu().numpy(), [-0.4, 3.0], atol=1e-6)
-
-                out_kw = nn.LeakyReLU(negative_slope=0.2, inplace=True)(x)
-                np.testing.assert_allclose(out_kw.cpu().numpy(), [-0.4, 3.0], atol=1e-6)
+                for apply in (nn.LeakyReLU(0.2, True),
+                              lambda x: F.leaky_relu(x, 0.2, True),
+                              nn.LeakyReLU(negative_slope=0.2, inplace=True)):
+                    x = torch.tensor([-2.0, 3.0], dtype=torch.float32, device=dev)
+                    self.assertIs(apply(x), x)
+                    np.testing.assert_allclose(x.cpu().numpy(), [-0.4, 3.0], atol=1e-6)
 
     def test_conv3d_accepts_device_and_dtype_kwargs(self):
         conv_cpu = nn.Conv3d(3, 8, (1, 2, 2), device="cpu", dtype=torch.bfloat16)

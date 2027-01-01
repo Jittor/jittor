@@ -18,12 +18,12 @@ static const char* const kAclStateTag = "JITTOR_ACL_RNG_1";
 static const char* const kAclAlgorithm = "philox4x32-10-raw32-v1";
 
 RandomGeneratorState::RandomGeneratorState(int64 seed, int device_id, BackendId backend)
-    : seed_(seed), device_id(device_id), backend(backend), cpu_engine(seed) {}
+    : seed_(seed), device_id(device_id), backend(backend), cpu_engine(cpu_engine_seed(seed)) {}
 
 void RandomGeneratorState::set_seed(int64 seed) {
     std::lock_guard<std::mutex> lock(mutex);
     seed_ = seed;
-    cpu_engine.seed((uint64)seed);
+    cpu_engine.seed(cpu_engine_seed(seed));
     cpu_torch_normal.reset();
     cuda_offset = 0;
     acl_offset = 0;

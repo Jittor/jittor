@@ -119,6 +119,10 @@ static auto make_backwardx_without_cx = op_constructor<vector<VarPtr>, Var*, Var
 static auto make_number = op_constructor<VarPtr, float, Var*>("number");
 
 void CudnnRnnOp::grads(Var** dout, VarPtr* dins) {
+    // The backward constructor registers every input as a graph node. An
+    // inference forward has no reserve, so reject it before building the op.
+    USER_CHECK(is_train && reservation)
+        << "cudnn RNN backward can only be called in training mode";
     VarPtr dy = dout[0];
     VarPtr dhy = dout[1];
     VarPtr dcy = cx ? dout[2] : nullptr;
@@ -177,10 +181,8 @@ void CudnnRnnOp::jit_run() {
     rnn_desc.temp_space_sizes(fwd_mode, xDesc, &work_space_size, &reserve_space_size);
     CudnnWorkspace work_space(work_space_size);
 
-    // Inference asks for no reserve at all, and cuDNN wants the pair to agree:
-    // a size of zero must come with a null pointer. `reservation` is still
-    // allocated (shape inference sizes it for training either way), it just is
-    // not handed over.
+    // Inference has no reserve output. cuDNN requires both a null pointer
+    // and a zero size in that case.
     void *reserve = is_train ? (void *)reservation->ptr<Tx>() : nullptr;
     size_t reserve_size = is_train ? reservation->size : 0;
 
