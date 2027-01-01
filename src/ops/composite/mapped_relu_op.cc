@@ -24,13 +24,13 @@ MappedReluOp::MappedReluOp(Var* x) : x(x) {
     set_flag(OpFlags::_cuda, 1);
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);
-    if (!runtime_flag_no_grad() && !x->is_stop_grad())
-        x->set_flag(VarFlags::_needed_by_backward);
     y = create_output(nullptr, x->dtype());
+    if (!runtime_flag_no_grad() && !x->is_stop_grad())
+        y->set_flag(VarFlags::_needed_by_backward);
 }
 
 VarPtr MappedReluOp::grad(Var* out, Var* dout, Var* v, int v_index) {
-    return make_mapped_relu_bwd(dout, x);
+    return make_mapped_relu_bwd(dout, out);
 }
 
 void MappedReluOp::infer_shape() {

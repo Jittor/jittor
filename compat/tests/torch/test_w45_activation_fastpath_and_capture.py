@@ -229,3 +229,102 @@ def test_w45_functional_relu_saved_reader_and_non_relu_clone_unaffected():
     th = torch.tanh(u.detach())
     expected = sig * (1.0 - sig) + (1.0 - th * th)
     assert torch.allclose(g, expected, atol=1e-6)
+
+
+@pytest.mark.parametrize("via_module", [False, True])
+def test_w45c_registered_nn_relu_kernel_inplace_and_grad(device, via_module):
+    import jittor as jt
+    from jittor._runtime.dispatch import dispatch_context, override_kernel
+
+    backend = dispatch_context(torch.ones(1, device=device)).backend
+    calls = []
+
+    def custom_relu(x, inplace=False):
+        calls.append(inplace)
+        return jt.maximum(x, 0)
+
+    module = nn.Sequential(nn.ReLU(inplace=True))
+    with torch.no_grad():
+        module(torch.ones(2, device=device))
+
+    with override_kernel("nn.relu", backend, custom_relu):
+        with torch.no_grad():
+            z = torch.tensor([-2.0, 0.5, 3.0], device=device) + 0.0
+            y = module(z) if via_module else F.relu(z, inplace=True)
+            assert y is z
+            assert calls == [False]
+            assert y.cpu().tolist() == [0.0, 0.5, 3.0]
+
+        x = torch.tensor([-2.0, 0.5, 3.0], device=device, requires_grad=True)
+        z = x * 1.0
+        y = module(z) if via_module else F.relu(z, inplace=True)
+        assert y is z
+        assert len(calls) == 2
+        g, = torch.autograd.grad(y.sum(), x)
+        assert g.cpu().tolist() == [0.0, 1.0, 1.0]
+
+        # Saved-output version guard remains enforced for custom fused/registered producers.
+        x2 = torch.tensor([1.0, 2.0], device=device, requires_grad=True)
+        z2 = x2 * 1.0
+        y2 = module(z2) if via_module else F.relu(z2, inplace=True)
+        assert y2 is z2
+        y2.detach().add_(1.0)
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            y2.sum().backward()
+
+
+def test_w45c_monkeypatched_jt_nn_relu_graceful_fallback(device, monkeypatch):
+    import jittor as jt
+
+    orig_relu = jt.nn.relu
+    calls = []
+
+    def patched_relu(x, inplace=False):
+        calls.append(inplace)
+        return orig_relu(x, inplace=inplace)
+
+    module = nn.Sequential(nn.ReLU(inplace=True))
+    with torch.no_grad():
+        module(torch.ones(2, device=device))
+
+    monkeypatch.setattr(jt.nn, "relu", patched_relu)
+    with torch.no_grad():
+        z1 = torch.tensor([-1.0, 2.0], device=device) + 0.0
+        y1 = F.relu(z1, inplace=True)
+        assert y1 is z1 and y1.cpu().tolist() == [0.0, 2.0]
+
+        z2 = torch.tensor([-3.0, 4.0], device=device) + 0.0
+        y2 = module(z2)
+        assert y2 is z2 and y2.cpu().tolist() == [0.0, 4.0]
+    assert len(calls) >= 2
+
+
+def test_w45c_registered_nn_relu_exception_propagates(device):
+    import jittor as jt
+    from jittor._runtime.dispatch import dispatch_context, override_kernel
+
+    backend = dispatch_context(torch.ones(1, device=device)).backend
+
+    def failing_relu(x, inplace=False):
+        raise ValueError("sentinel nn.relu failure")
+
+    with override_kernel("nn.relu", backend, failing_relu):
+        with torch.no_grad():
+            z = torch.tensor([-1.0, 2.0], device=device) + 0.0
+            with pytest.raises(ValueError, match="sentinel nn.relu failure"):
+                F.relu(z, inplace=True)
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+def test_w45c_relu_double_backward_zero_grad(device, inplace):
+    module = nn.Sequential(nn.ReLU(inplace=inplace))
+    module(torch.ones(2, device=device))
+    x = torch.tensor([-2.0, 0.5, 3.0], device=device, requires_grad=True)
+    z = x * 1.0
+    y = module(z)
+    assert (y is z) == inplace
+    g1, = torch.autograd.grad(y.sum(), x, create_graph=True)
+    assert g1.requires_grad
+    assert g1.detach().cpu().tolist() == [0.0, 1.0, 1.0]
+    g2, = torch.autograd.grad(g1.sum(), x)
+    assert g2.cpu().tolist() == [0.0, 0.0, 0.0]

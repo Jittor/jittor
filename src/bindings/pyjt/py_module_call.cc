@@ -1770,7 +1770,8 @@ PyObject* build_activation(FastActKind kind, PyObject* name, PyObject* dict, PyO
         }
     }
     if (relu) {
-        if (kernel_op_registered("nn.relu")) return nullptr;
+        if (kernel_op_registered("nn.relu"))
+            return dict ? nullptr : PyObject_CallOneArg(function, x);
         if (!inplace_on && runtime_flag_no_grad() && !amp_reg && !keep_graph && !v->is_finished()) {
             PyObject* epilogue = compat_fast_detail::try_build_lt_linear_epilogue_consumer(
                 x, "relu", static_cast<int>(FastUnaryOp::Relu), nullptr);
@@ -1898,14 +1899,16 @@ PyObject* torch_activation_result(FastActKind kind, PyObject* name, PyObject* x,
         original.obj = wrap_like_input(x, move(alias));
         if (!original.obj) return nullptr;
     }
-    PyObjHolder out(build_activation(kind, name, nullptr, original.obj ? original.obj : x));
+    PyObjHolder out;
+    out.obj = build_activation(kind, name, nullptr, original.obj ? original.obj : x);
     if (!out.obj || !is_var(out.obj)) return nullptr;
     auto* result = GET_RAW_PTR(VarHolder, out.obj);
     if (result->var == v || target->var != v || result->var->dtype() != dtype
             || result->var->shape != v->shape) return nullptr;
     PyObjHolder guarded;
     if (relu && !runtime_flag_no_grad() && target->get_requires_grad()
-            && result->var->input() && !result->var->input()->is_op(op_ids::unary())) {
+            && result->var->input() && !result->var->input()->is_op(op_ids::unary())
+            && strcmp(result->var->input()->name(), "mapped_relu") != 0) {
         // A fused producer can recompute the mask and never read its output.
         // Its public ReLU result still has Torch's saved-output contract.
         auto alias = make_clone(result->var);
