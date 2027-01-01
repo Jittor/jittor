@@ -155,14 +155,12 @@ class NativeOperation:
         self.__name__ = self.__qualname__ = name.replace(".", "_")
         self.__module__ = __name__
         self.__doc__ = "Native %s under the active Torch frontend policy." % name
-
     #: Where torch's default differs from the native one. ``linalg.svd``
     #: returns the full decomposition unless asked otherwise; jittor's returns
     #: the thin one. Forwarding without this, ``torch.linalg.svd(B)`` on a
     #: 5x3 input answered with a (5,3) ``U`` where torch and numpy both give
     #: (5,5) -- a quietly different answer, not an error.
     _TORCH_DEFAULTS = {"linalg.svd": {"full_matrices": True}}
-
     def __call__(self, *args, **kwargs):
         global _JITTOR_MOD, _CUDA_EAGER_UNARY, _CUDA_EAGER_BINARY, _BACKEND_UNARY_EXT_OP, _BACKEND_BINARY_EXT_OP, _CUDA_EAGER_PROBED
         if _active_threads and "." not in self._operation_key:
@@ -171,6 +169,12 @@ class NativeOperation:
             if handled:
                 return res
         out_target = None
+        if self._operation_key in ("linalg.svd", "linalg.svdvals"):
+            if self._operation_key == "linalg.svd" and "compute_uv" in kwargs:
+                raise TypeError("linalg_svd() got an unexpected keyword argument 'compute_uv'")
+            source = args[0] if args else kwargs.get("input")
+            if kwargs.get("driver") is not None and source is not None and getattr(getattr(source, "device", None), "type", "cpu") != "cuda":
+                raise RuntimeError("torch.linalg.svd: keyword argument `driver=` is only supported on CUDA inputs with cuSOLVER backend.")
         if self._is_atan2_hypot and kwargs:
             kwargs = dict(kwargs)
             out_target = kwargs.pop("out", None)
@@ -460,11 +464,8 @@ class NativeOperation:
                     out_target.copy_(result)
                 return out_target
             return result
-
     def __reduce__(self):
         return operation, (self._operation_key,)
-
-
 def tensor_rsqrt(input):
     return operation("rsqrt")(input)
 

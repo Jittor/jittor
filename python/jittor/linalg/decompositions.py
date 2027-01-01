@@ -26,6 +26,16 @@ _CUSOLVER_DISPATCH_COUNTS = {"cholesky_ex": 0, "svd": 0}
 _CUSOLVER_DTYPES = ("float32", "float64", "complex64", "complex128")
 
 
+def _validate_svd_driver(x, driver):
+    if driver is None:
+        return
+    device_type = getattr(getattr(x, "device", None), "type", "cpu")
+    if device_type != "cuda":
+        raise RuntimeError("torch.linalg.svd: keyword argument `driver=` is only supported on CUDA inputs with cuSOLVER backend.")
+    if driver not in ("gesvd", "gesvdj", "gesvda"):
+        raise RuntimeError(f"torch.linalg.svd: unknown svd driver {driver} in svd_cusolver computation. Check doc at https://pytorch.org/docs/stable/generated/torch.linalg.svd.html")
+
+
 def _is_cuda_var(jt, xt):
     dev = getattr(xt, "device", None)
     if dev is not None and getattr(dev, "type", None) is not None:
@@ -155,9 +165,15 @@ class _SVD(Function):
 
     def execute(self, xt):
         import jittor as jt
+        # Singular values are real for both real and complex inputs.  Keeping
+        # them in a complex dtype makes reduction/comparison operators fail.
+        input_name = _jittor_dtype_name(xt.dtype)
+        s_dtype = "float64" if input_name in ("float64", "complex128") else "float32"
         eager = _try_cuda_eager_f32(jt, "_cuda_eager_svd_f32", xt, materialize=True)
         if eager is not None:
             self.u, self.s, self.v = eager
+            if _jittor_dtype_name(self.s.dtype).startswith("complex"):
+                self.s = self.s.real
             return self.u, self.s, self.v
         m, n = xt.shape[-2:]
         k = min(m, n)
@@ -166,6 +182,8 @@ class _SVD(Function):
         result = kernel(xt) if kernel is not None else None
         if result is not None:
             self.u, self.s, self.v = result
+            if _jittor_dtype_name(self.s.dtype).startswith("complex"):
+                self.s = self.s.real
             return self.u, self.s, self.v
         on_cuda = _is_cuda_var(jt, xt)
         if on_cuda:
@@ -174,6 +192,8 @@ class _SVD(Function):
             if svd_op is not None and _jittor_dtype_name(xt.dtype) in _CUSOLVER_DTYPES:
                 self.u, self.s, self.v = svd_op(_dense(xt), False)
                 _CUSOLVER_DISPATCH_COUNTS["svd"] += 1
+                if _jittor_dtype_name(self.s.dtype).startswith("complex"):
+                    self.s = self.s.real
                 return self.u, self.s, self.v
             if not _cholesky_ex_cupy_available():
                 target_dev = xt.device
@@ -181,7 +201,7 @@ class _SVD(Function):
                     xt_cpu = xt.cpu()
                     u_cpu, s_cpu, v_cpu = jt.numpy_code(
                         [batch + [m, k], batch + [k], batch + [k, n]],
-                        [xt_cpu.dtype, xt_cpu.dtype, xt_cpu.dtype],
+                        [xt_cpu.dtype, s_dtype, xt_cpu.dtype],
                         [xt_cpu],
                         _svd_reduced_forward,
                     )
@@ -191,7 +211,7 @@ class _SVD(Function):
                 return self.u, self.s, self.v
         self.u, self.s, self.v = jt.numpy_code(
             [batch + [m, k], batch + [k], batch + [k, n]],
-            [xt.dtype, xt.dtype, xt.dtype], [xt], _svd_reduced_forward)
+            [xt.dtype, s_dtype, xt.dtype], [xt], _svd_reduced_forward)
         return self.u, self.s, self.v
 
     def grad(self, gu, gs, gvh):
@@ -268,9 +288,13 @@ class _SVDFull(Function):
 
     def execute(self, xt):
         import jittor as jt
+        input_name = _jittor_dtype_name(xt.dtype)
+        s_dtype = "float64" if input_name in ("float64", "complex128") else "float32"
         kernel = select_kernel("linalg.svd_full", xt)
         if kernel is not None:
             self.u, self.s, self.v = kernel(xt)
+            if _jittor_dtype_name(self.s.dtype).startswith("complex"):
+                self.s = self.s.real
             return self.u, self.s, self.v
         on_cuda = _is_cuda_var(jt, xt)
         if on_cuda:
@@ -279,6 +303,8 @@ class _SVDFull(Function):
             if svd_op is not None and _jittor_dtype_name(xt.dtype) in _CUSOLVER_DTYPES:
                 self.u, self.s, self.v = svd_op(_dense(xt), True)
                 _CUSOLVER_DISPATCH_COUNTS["svd"] += 1
+                if _jittor_dtype_name(self.s.dtype).startswith("complex"):
+                    self.s = self.s.real
                 return self.u, self.s, self.v
 
         @_host_lapack
@@ -297,7 +323,7 @@ class _SVDFull(Function):
         ss = list(xt.shape[:-2]) + [k]
         self.u, self.s, self.v = jt.numpy_code(
             [su, ss, sv],
-            [xt.dtype, xt.dtype, xt.dtype],
+            [xt.dtype, s_dtype, xt.dtype],
             [xt],
             forward_code,
         )
@@ -367,6 +393,13 @@ def svd(x, full_matrices=False, *, compute_uv=True, driver=None):
     from .. import _arg_policy
     from ..nn import ComplexNumber
     from .complex import complex_svd
+    if x.ndim < 2:
+        raise RuntimeError("linalg.svd: The input tensor A must have at least 2 dimensions.")
+    if _jittor_dtype_name(x.dtype) in ("bool", "int8", "uint8", "int16", "int32", "int64"):
+        raise RuntimeError("linalg.svd: Expected a floating point or complex tensor as input")
+    if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
+        raise NotImplementedError("linalg.svd: low precision dtype is not implemented")
+    _validate_svd_driver(x, driver)
     if not compute_uv:
         import jittor as jt
         kernel = select_kernel("linalg.svd_values", x)
@@ -383,10 +416,6 @@ def svd(x, full_matrices=False, *, compute_uv=True, driver=None):
             "U and Vh are computed and returned anyway, so none of the work the "
             "flag asks to skip is skipped (S is correct either way; use "
             "jt.linalg.svdvals to actually skip it)")
-    if driver is not None:
-        _arg_policy.ignored(
-            "jittor.linalg.svd", "driver", driver,
-            "the decomposition always goes through numpy/cupy's default driver")
     if _is_native_complex(x):
         m, n = x.shape[-2:]
         if (not full_matrices) or m == n:
@@ -421,10 +450,13 @@ def svdvals(x, *, driver=None):
     from .. import _arg_policy
     from ..nn import ComplexNumber
     from .complex import complex_svd
-    if driver is not None:
-        _arg_policy.ignored(
-            "jittor.linalg.svdvals", "driver", driver,
-            "the decomposition always goes through numpy/cupy's default driver")
+    if x.ndim < 2:
+        raise RuntimeError("linalg.svd: The input tensor A must have at least 2 dimensions.")
+    if _jittor_dtype_name(x.dtype) in ("bool", "int8", "uint8", "int16", "int32", "int64"):
+        raise RuntimeError("linalg.svd: Expected a floating point or complex tensor as input")
+    if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
+        raise NotImplementedError("linalg.svd: low precision dtype is not implemented")
+    _validate_svd_driver(x, driver)
     if _is_native_complex(x):
         return _svd_reduced(x)[1]
     if isinstance(x, ComplexNumber):
@@ -557,6 +589,12 @@ def eigh(x):
         gradient holds the eigenspace basis fixed, as :func:`svd` does: exact
         for a loss that depends only on the eigenspace, finite otherwise.
     """
+    if x.ndim < 2:
+        raise RuntimeError("linalg.eigh: The input tensor A must have at least 2 dimensions.")
+    if _jittor_dtype_name(x.dtype) in ("bool", "int8", "uint8", "int16", "int32", "int64"):
+        raise NotImplementedError("linalg_eigh_cpu not implemented for integer dtype")
+    if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
+        raise NotImplementedError("linalg_eigh_cpu not implemented for low precision dtype")
     from ..nn import ComplexNumber
     from .complex import complex_eigh
     if isinstance(x, ComplexNumber):
@@ -912,6 +950,12 @@ def qr(x, mode="reduced"):
     # execute(); convert back to a tuple to preserve qr()'s established
     # (q, r) return contract (e.g. `isinstance(..., tuple)` checks and
     # code doing `q, r = qr(x)` both keep working identically).
+    if x.ndim < 2:
+        raise RuntimeError("linalg.qr: The input tensor A must have at least 2 dimensions.")
+    if _jittor_dtype_name(x.dtype) in ("bool", "int8", "uint8", "int16", "int32", "int64"):
+        raise RuntimeError("linalg.qr: Expected a floating point or complex tensor as input")
+    if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
+        raise NotImplementedError("geqrf_cpu not implemented for low precision dtype")
     import jittor as jt
     mid = 0 if mode == "reduced" else (1 if mode == "complete" else 2)
     eager = _try_cuda_eager_f32(jt, "_cuda_eager_qr_f32", x, mid)

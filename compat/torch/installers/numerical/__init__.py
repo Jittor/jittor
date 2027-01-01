@@ -436,7 +436,20 @@ _NATIVE_OWNER_FIDELITY_DETAIL = (
     "keyword semantics are not implemented, and out is not accepted"
 )
 
-outer = jt.outer
+def outer(input, vec2, *, out=None):
+    """Torch outer product with eager rank and dtype validation."""
+    if input.ndim != 1:
+        raise RuntimeError(f"outer: Expected 1-D argument self, but got {input.ndim}-D")
+    if vec2.ndim != 1:
+        raise RuntimeError(f"outer: Expected 1-D argument vec2, but got {vec2.ndim}-D")
+    if input.dtype != vec2.dtype:
+        raise RuntimeError("outer: expected both vectors to have the same dtype")
+    result = jt.outer(input, vec2)
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            raise RuntimeError("outer: out tensor has incompatible shape")
+        return out.copy_(result)
+    return result
 
 register_fidelity(
     "torch.outer",

@@ -10,6 +10,16 @@ _QRFactors = namedtuple("linalg_qr", ("Q", "R"))
 _SlogdetResult = namedtuple("linalg_slogdet", ("sign", "logabsdet"))
 _LstsqResult = namedtuple("linalg_lstsq", ("solution", "residuals", "rank", "singular_values"))
 
+
+def _require_linalg_dtype(value, op_name):
+    from jittor._core.dtypes import dtype_name
+    name = dtype_name(value.dtype)
+    if name in ("bool", "int8", "uint8", "int16", "int32", "int64", "uint16", "uint32", "uint64"):
+        raise RuntimeError(
+            f"linalg.{op_name}: Expected a floating point or complex tensor as input. Got {name}"
+        )
+    return name
+
 def eye(n, m=None, dtype=None, device=None, requires_grad=False, out=None, **kwargs):
     """Create a square or rectangular identity matrix, on ``device``.
 
@@ -149,6 +159,9 @@ def pca_lowrank(A, q=6, center=True, niter=2):
 def qr(input, mode="reduced", *, out=None):
     """Return the QR factors with the torch.linalg.qr mode and named outputs."""
     import jittor.linalg as native_linalg
+    if input.ndim < 2:
+        raise RuntimeError("linalg.qr: The input tensor A must have at least 2 dimensions.")
+    _require_linalg_dtype(input, "qr")
 
     return _linalg_out("qr", out, _QRFactors(*native_linalg.qr(input, mode=mode)), input)
 
@@ -349,6 +362,8 @@ def dot(input, tensor, *, out=None):
                 f"dot(): argument 'out' must be Tensor, not {type(out).__name__}"
             )
         _check_out_autograd("dot", out, input, tensor)
+    if input.dtype != tensor.dtype:
+        raise RuntimeError("dot : expected both vectors to have same dtype")
     if input.ndim != 1 or tensor.ndim != 1:
         raise RuntimeError(
             "1D tensors expected, but got %dD and %dD tensors"
@@ -1278,14 +1293,20 @@ def cholesky_solve(B, L, upper=False, *, out=None):
     from ...tensor_state import compatibility_owner
 
     target = compatibility_owner(jt)
+    if dtype_name(B.dtype) != dtype_name(L.dtype):
+        raise RuntimeError(
+            "Expected b and A to have the same dtype, but found b of type "
+            f"{dtype_name(B.dtype).title()} and A of type {dtype_name(L.dtype).title()} instead."
+        )
     with tensor_frontend(target.Var, like=B):
         l_t = L.conj().transpose(-2, -1) if dtype_name(L.dtype).startswith("complex") else L.transpose(-2, -1)
+        triangular = dict(left=True, _mask_grad=False)
         if upper:
-            y = solve_triangular(l_t, B, upper=False, left=True)
-            result = solve_triangular(L, y, upper=True, left=True)
+            y = _run_in_frontend(jt.linalg.solve_triangular, l_t, B, upper=False, **triangular)
+            result = _run_in_frontend(jt.linalg.solve_triangular, L, y, upper=True, **triangular)
         else:
-            y = solve_triangular(L, B, upper=False, left=True)
-            result = solve_triangular(l_t, y, upper=True, left=True)
+            y = _run_in_frontend(jt.linalg.solve_triangular, L, B, upper=False, **triangular)
+            result = _run_in_frontend(jt.linalg.solve_triangular, l_t, y, upper=True, **triangular)
     if out is not None:
         if tuple(out.shape) != tuple(result.shape):
             out.resize_(result.shape)
@@ -1477,8 +1498,20 @@ def lstsq(A, B, rcond=None, *, driver=None, out=None):
     if B.device != A.device or work_b.ndim < 2 or work_b.shape[-2] != m:
         raise RuntimeError("linalg.lstsq: incompatible right hand side")
 
+    real_dtype = "float64" if dt_name in ("float64", "complex128") else "float32"
+    if m == 0 or n == 0:
+        from jittor._core.var import device_scope_like
+        batch = tuple(int(v) for v in A.shape[:-2])
+        rhs = 1 if b_is_1d else int(B.shape[-1])
+        sol_shape = batch + (n,) if b_is_1d else batch + (n, rhs)
+        with device_scope_like(A, prefer_reference=True):
+            sol = jt.zeros(sol_shape, dtype=A.dtype)
+            res = jt.empty(batch + (0,), dtype=real_dtype)
+            rank = jt.zeros(batch, dtype="int64")
+            singular = jt.empty(batch + (0,), dtype=real_dtype)
+        return _linalg_out("lstsq", out, _LstsqResult(sol, res, rank, singular), A, B)
+
     with tensor_frontend(target.Var, like=A):
-        real_dtype = "float64" if dt_name in ("float64", "complex128") else "float32"
         if driver == "gels":
             # GELS assumes full rank. QR (or QR of A^H for the minimum-norm
             # wide system) does not discard small singular values via rcond.
@@ -1553,6 +1586,10 @@ def _trace_impl(input):
     from . import (
         jt,
     )
+    if input.ndim != 2:
+        raise RuntimeError(f"trace: expected a matrix, but got tensor with dim {input.ndim}")
+    if _canonical_dtype_name(input.dtype) == "bool":
+        raise NotImplementedError('trace not implemented for Bool')
     size = min(int(input.shape[0]), int(input.shape[1]))
     if size == 0:
         return input.reshape((-1,))[:0].sum()
@@ -1656,6 +1693,8 @@ def _mv_impl(input, vec, out=None):
                 f"mv(): argument 'out' must be Tensor, not {type(out).__name__}"
             )
         _check_out_autograd("mv", out, input, vec)
+    if input.dtype != vec.dtype:
+        raise RuntimeError(f"expected scalar type {input.dtype} but found {vec.dtype}")
     if input.ndim != 2 or vec.ndim != 1:
         raise RuntimeError(
             "mv: expected a 2-D matrix and a 1-D vector, got "
@@ -1691,76 +1730,107 @@ def mv(input, vec, out=None):
     return _mv_impl(input, vec, out=out)
 
 
-def _addmm_impl(input, mat1, mat2, *, beta=1, alpha=1):
-    from . import (
-        jt,
-    )
+def _addmm_impl(input, mat1, mat2, *, beta=1, alpha=1, out=None):
+    from . import jt
     from ..tensor.method_api import _prepare_matmul_operands
+    if input.ndim > 2:
+        raise RuntimeError(f"self must be a matrix, got {input.ndim}-D tensor")
+    if mat1.ndim != 2:
+        raise RuntimeError(f"mat1 must be a matrix, got {mat1.ndim}-D tensor")
+    if mat2.ndim != 2:
+        raise RuntimeError(f"mat2 must be a matrix, got {mat2.ndim}-D tensor")
+    if int(mat1.shape[1]) != int(mat2.shape[0]):
+        raise RuntimeError("mat1 and mat2 shapes cannot be multiplied")
+    result_shape = (int(mat1.shape[0]), int(mat2.shape[1]))
+    input_shape = tuple(int(v) for v in input.shape)
+    padded = (1,) * (2 - len(input_shape)) + input_shape
+    if any(dim not in (1, target) for dim, target in zip(padded, result_shape)):
+        raise RuntimeError("The expanded size of the tensor must match the existing size")
     input, mat1, mat2 = _prepare_matmul_operands(input, mat1, mat2)
-    if (type(alpha) in (int, float) and type(beta) in (int, float)
-            and alpha == beta == 1):
+    if getattr(getattr(input, "device", None), "type", "cpu") == "cuda" and _canonical_dtype_name(input.dtype) in ("int8", "uint8", "int16", "int32", "int64", "bool"):
+        raise NotImplementedError("addmm_cuda not implemented for integer dtype")
+    if _canonical_dtype_name(input.dtype) == "bool":
+        raise NotImplementedError('addmm_impl_cpu_ not implemented for Bool')
+    def _attach_zero_grad(out_val, dep):
+        if out is not None or jt.flags.no_grad or not isinstance(dep, jt.Var) or dep.is_stop_grad():
+            return out_val
+        class _ZeroGradEdge(jt.Function):
+            def execute(self, val, src):
+                self.src_shape = tuple(int(s) for s in src.shape)
+                self.src_dtype = src.dtype
+                copied = val.clone()
+                copied.start_grad()
+                return copied
+
+            def grad(self, dout):
+                return dout, dout.new_zeros(self.src_shape, dtype=self.src_dtype)
+
+        return _ZeroGradEdge.apply(out_val, dep)
+
+    if beta == 0:
+        if alpha == 0:
+            result = input.new_zeros(result_shape)
+            result = _attach_zero_grad(result, mat1)
+            result = _attach_zero_grad(result, mat2)
+        else:
+            result = jt.matmul(mat1, mat2)
+            if alpha != 1:
+                result = result * alpha
+        result = _attach_zero_grad(result, input)
+        if out is not None:
+            return _finish_linalg_out("addmm", out, result, (input, mat1, mat2), exact_dtype=True)
+        return result
+    if alpha == 0:
+        result = input if beta == 1 else input * beta
+        if tuple(input.shape) != result_shape:
+            result = result.broadcast(result_shape)
+        result = _attach_zero_grad(result, mat1)
+        result = _attach_zero_grad(result, mat2)
+        if out is not None:
+            return _finish_linalg_out("addmm", out, result, (input, mat1, mat2), exact_dtype=True)
+        return result
+    if out is None and type(alpha) in (int, float) and type(beta) in (int, float) and alpha == beta == 1:
         from jittor._runtime.dispatch import select_kernel
         kernel = select_kernel("addmm_training", mat1, mat2, input)
-        if kernel is not None:
+        if kernel is not None and input.ndim == 2:
             return kernel(mat1, mat2, input)
         kernel = select_kernel("nn.addmm", mat1, mat2, input)
-        if kernel is not None:
+        if kernel is not None and input.ndim == 2:
             return kernel(mat1, mat2, input)
     result = jt.matmul(mat1, mat2)
     if alpha != 1:
         result = result * alpha
-    if beta == 0:
-        if isinstance(input, jt.Var):
-            if input.device != result.device:
-                raise RuntimeError(
-                    f"Expected all tensors to be on the same device, but found {input.device} and {result.device}"
-                )
-            if str(input.dtype) != str(result.dtype):
-                raise RuntimeError(
-                    f"expected scalar type {input.dtype} but found {result.dtype}"
-                )
-            in_shape = tuple(int(s) for s in input.shape)
-            res_shape = tuple(int(s) for s in result.shape)
-            if len(in_shape) > len(res_shape) or any(
-                a != 1 and a != b
-                for a, b in zip(reversed(in_shape), reversed(res_shape))
-            ):
-                raise RuntimeError(
-                    f"The expanded size of the tensor ({res_shape}) must match the existing size ({in_shape})"
-                )
-        if not jt.flags.no_grad and isinstance(input, jt.Var) and not input.is_stop_grad():
-            class _ZeroGradEdge(jt.Function):
-                def execute(self, out_val, dep):
-                    self.dep_shape = tuple(int(s) for s in dep.shape)
-                    self.dep_dtype = dep.dtype
-                    out = jt.Var.copy(out_val)
-                    out.start_grad()
-                    return out
-                def grad(self, dout):
-                    from jittor._core.var import device_scope_like
-                    with device_scope_like(dout, prefer_reference=True):
-                        return dout, jt.zeros(self.dep_shape, dtype=self.dep_dtype)
-            return _ZeroGradEdge.apply(result, input)
-        return result
-    if beta == 1:
-        return input + result
-    return beta * input + result
+    result = (input + result) if beta == 1 else (beta * input + result)
+    if _canonical_dtype_name(result.dtype) != _canonical_dtype_name(input.dtype):
+        result = result.cast(input.dtype)
+    if out is not None:
+        return _finish_linalg_out("addmm", out, result, (input, mat1, mat2), exact_dtype=True)
+    return result
 
 
-def addmm(input, mat1, mat2, *, beta=1, alpha=1):
+def addmm(input, mat1, mat2, *, beta=1, alpha=1, out=None):
     """Compute ``beta * input + alpha * (mat1 @ mat2)``."""
     from . import (
         _addmm_impl,
     )
-    return _addmm_impl(input, mat1, mat2, beta=beta, alpha=alpha)
+    return _addmm_impl(input, mat1, mat2, beta=beta, alpha=alpha, out=out)
 
 
 def _mm_impl(input, mat2, out=None):
     from . import jt
     from ..tensor.method_api import _prepare_matmul_operands
+    if input.ndim != 2 or mat2.ndim != 2:
+        raise RuntimeError("self must be a matrix")
+    if getattr(getattr(input, "device", None), "type", "cpu") == "cuda" and _canonical_dtype_name(input.dtype) in ("int8", "uint8", "int16", "int32", "int64", "bool"):
+        raise NotImplementedError("mm_cuda not implemented for integer dtype")
+    if int(input.shape[1]) != int(mat2.shape[0]):
+        raise RuntimeError("mat1 and mat2 shapes cannot be multiplied")
     if out is None:
         input, mat2 = _prepare_matmul_operands(input, mat2)
-        return jt.matmul(input, mat2)
+        result = jt.matmul(input, mat2)
+        if _canonical_dtype_name(result.dtype) != _canonical_dtype_name(input.dtype):
+            result = result.cast(input.dtype)
+        return result
     from ...types import _dtype_to_str
     if not isinstance(out, jt.Var):
         raise TypeError("mm: out must be a tensor")
@@ -1915,7 +1985,10 @@ def vander(x, N=None, increasing=False):
         columns.append(columns[-1] * x)
     if not increasing:
         columns.reverse()
-    return jt.stack(columns, dim=1)
+    result = jt.stack(columns, dim=1)
+    if _canonical_dtype_name(x.dtype) in ("int8", "uint8", "int16", "int32", "bool"):
+        result = result.cast("int64")
+    return result
 
 
 def _check_square_matrices(input, op_name):
@@ -1937,6 +2010,8 @@ def eig(input, *, out=None):
     import jittor.linalg as native_linalg
     _check_square_matrices(input, "linalg.eig")
     name = jt.core._checked_dtype_name(input.dtype)
+    if name in ("int8", "uint8", "int16", "int32", "int64", "bool"):
+        raise RuntimeError("Unknown Complex ScalarType for Int")
     if not name.startswith("complex"):
         input = input.cast("complex128" if name == "float64" else "complex64")
     return _linalg_out("eig", out, native_linalg.eig(input), input)
@@ -1982,6 +2057,9 @@ def eigvalsh(input, UPLO="L", *, out=None):
     if uplo not in ("L", "U"):
         raise ValueError(f"torch.linalg.eigvalsh: expected UPLO to be 'L' or 'U', got {UPLO!r}")
     _check_square_matrices(input, "linalg.eigvalsh")
+    if _canonical_dtype_name(input.dtype) in ("bool", "int8", "uint8", "int16", "int32", "int64"):
+        raise NotImplementedError("linalg_eigh_cpu not implemented for integer dtype")
+    _require_linalg_dtype(input, "eigvalsh")
     mat = _prepare_torch_eigh_input(input, uplo)
     w, _ = native_linalg.eigh(mat)
     return _linalg_out("eigvalsh", out, _real_spectrum(w), input)
@@ -1994,6 +2072,9 @@ def eigh(input, UPLO="L", *, out=None):
     if uplo not in ("L", "U"):
         raise ValueError(f"torch.linalg.eigh: expected UPLO to be 'L' or 'U', got {UPLO!r}")
     _check_square_matrices(input, "linalg.eigh")
+    if _canonical_dtype_name(input.dtype) in ("bool", "int8", "uint8", "int16", "int32", "int64"):
+        raise NotImplementedError("linalg_eigh_cpu not implemented for integer dtype")
+    _require_linalg_dtype(input, "eigh")
     mat = _prepare_torch_eigh_input(input, uplo)
     w, v = native_linalg.eigh(mat)
     w = _real_spectrum(w)
@@ -2029,6 +2110,10 @@ def cholesky(input, *, upper=False, out=None):
     from ...tensor_state import compatibility_owner
     import jittor.linalg as native_linalg
     from jittor._core.dtypes import dtype_name
+    if _canonical_dtype_name(input.dtype) in ("bool", "int8", "uint8", "int16", "int32", "int64"):
+        raise RuntimeError(f"linalg.cholesky: Expected a floating point or complex tensor as input. Got {_canonical_dtype_name(input.dtype)}")
+    if _canonical_dtype_name(input.dtype) in ("float16", "bfloat16"):
+        raise NotImplementedError("cholesky_cpu not implemented for low precision dtype")
 
     if out is not None:
         if not isinstance(out, jt.Var):
@@ -2079,7 +2164,7 @@ def cholesky_inverse(input, upper=False, *, out=None):
     n = int(input.shape[-1])
     batch_shape = tuple(input.shape[:-2])
     with device_scope_like(input):
-        eye = jt.init.eye(n, dtype=input.dtype)
+        eye = jt.init.eye(n, dtype=input.dtype).stop_grad()
         if batch_shape:
             eye = eye.reshape((1,) * len(batch_shape) + (n, n)).broadcast(batch_shape + (n, n))
     res = cholesky_solve(eye, input, upper=upper)
@@ -2096,6 +2181,11 @@ def pinv(input, rcond=None, hermitian=False, *, atol=None, rtol=None, out=None):
     import numpy as np
     from jittor._core.dtypes import dtype_name
     from jittor._core.var import device_scope_like
+    if input.ndim < 2:
+        raise RuntimeError("linalg.pinv: expected a tensor with 2 or more dimensions of float, double, cfloat or cdouble types")
+    _require_linalg_dtype(input, "pinv")
+    if _canonical_dtype_name(input.dtype) in ("float16", "bfloat16"):
+        raise RuntimeError("linalg.pinv: low precision dtypes are not supported")
     if rcond is not None and (atol is not None or rtol is not None):
         raise TypeError("torch.linalg.pinv: rcond cannot be combined with atol or rtol")
     dt = dtype_name(input.dtype)
