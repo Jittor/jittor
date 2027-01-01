@@ -1,5 +1,10 @@
 """Torch numerical shape operations."""
 
+import jittor as jt
+
+from .reductions import _reduction_dims
+
+
 def _vstack_impl(tensors):
     from . import (
         jt,
@@ -292,15 +297,45 @@ def _triangular_indices(row, col, offset, dtype, device, layout, upper):
     return g.nonzero(mask, as_tuple=False).transpose(0, 1).to(dtype=dtype)
 
 
-def flip(input, dims):
-    from . import jt
-    from .reductions import _reduction_dims
+_MISSING_DIMS = object()
 
+
+def flip(input, *args, dims=_MISSING_DIMS):
+    if len(args) > 1:
+        raise TypeError(f"flip() takes 2 positional arguments but {len(args) + 1} were given")
+    return _flip(input, args, dims, method=False)
+
+
+def tensor_flip(self, *args, dims=_MISSING_DIMS):
+    return _flip(self, args, dims, method=True)
+
+
+def _flip(input, args, dims, *, method):
+    if args:
+        if dims is not _MISSING_DIMS:
+            raise TypeError("flip() got multiple values for argument 'dims'")
+        first = args[0]
+        # Only the method accepts a positional sequence of integer arguments.
+        if method and type(first) is not bool and hasattr(type(first), "__index__"):
+            dims = args
+        elif len(args) == 1:
+            dims = first
+        else:
+            raise TypeError(f"flip() takes 1 positional argument but {len(args)} were given")
+    elif dims is _MISSING_DIMS:
+        raise TypeError('flip() missing 1 required positional arguments: "dims"')
     if not isinstance(dims, (tuple, list)):
+        position = f" (position {1 if method else 2})" if args else ""
         raise TypeError(
-            f"flip(): argument 'dims' (position 2) must be tuple of ints, not {type(dims).__name__}"
+            f"flip(): argument 'dims'{position} must be tuple of ints, not {type(dims).__name__}"
         )
-    axes = _reduction_dims(input.ndim, dims)
+    # The argument parser rejects a leading bool but converts subsequent
+    # integer-like arguments via __index__, including Python bool.
+    if dims and isinstance(dims[0], bool):
+        position = f" (position {1 if method else 2})" if args else ""
+        raise TypeError(f"flip(): argument 'dims'{position} must be tuple of ints, "
+                        "but found element of type bool at pos 0")
+    axes = _reduction_dims(input.ndim, dims, allow_trailing_bool=True)
     if input.ndim == 0 or not axes:
         return input.clone()
     return jt.flip(input, axes)

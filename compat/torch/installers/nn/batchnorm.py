@@ -35,7 +35,8 @@ def _make_lazy_batch_norm(torch, eager):
             # num_features at zero in Torch, with no tensors left to infer.
             if not self.has_uninitialized_params():
                 return
-            self.num_features = input.shape[1]
+            # Preserve Torch's IndexError if there is no channel to infer.
+            self.num_features = tuple(input.shape)[1]
             with torch.no_grad():
                 for name, value in (("weight", 1), ("bias", 0), ("running_mean", 0), ("running_var", 1)):
                     holder = getattr(self, name)
@@ -64,6 +65,7 @@ def _make_sync_batch_norm(nn):
     class SyncBatchNorm(nn.BatchNorm):
         __slots__ = ()
         _sync = True
+        _torch_batch_norm = True
 
         def __init__(self, num_features, eps=1e-5, momentum=0.1, affine=True,
                      track_running_stats=True, process_group=None, device=None, dtype=None):
@@ -101,12 +103,13 @@ def install_batch_norm(torch, namespace):
     namespace._NormBase = namespace._BatchNorm = namespace.BatchNorm = nn.BatchNorm
     # Native BatchNorm{1,2,3}d are aliases. Keep one adapted initializer and
     # distinct frontend types, with SyncBatchNorm as a sibling.
-    for name in ("BatchNorm1d", "BatchNorm2d", "BatchNorm3d"):
+    for name, ranks in (("BatchNorm1d", (2, 3)), ("BatchNorm2d", (4,)), ("BatchNorm3d", (5,))):
         eager = getattr(nn, name)
         if eager is nn.BatchNorm:
             eager = type(name, (nn.BatchNorm,), {
                 "__module__": namespace.__name__, "__slots__": (),
                 "__init__": vars(nn.BatchNorm)["__init__"],
+                "_torch_batch_norm": True, "_expected_input_ranks": ranks,
             })
         lazy = getattr(nn, "Lazy" + name, None)
         if lazy is None:

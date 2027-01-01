@@ -73,6 +73,11 @@ def cosine_similarity(x1, x2, dim=1, eps=1e-8):
     from . import (
         nn,
     )
+    if x1.dtype.is_complex() or x2.dtype.is_complex():
+        from ...dtype_metadata import _torch_scalar_type_name
+        from ..core import _result_type_many
+        label = _torch_scalar_type_name(_result_type_many(x1, x2))
+        raise RuntimeError(f"expected common dtype to be floating point, yet common dtype is {label}")
     return nn.cosine_similarity(x1, x2, dim=dim, eps=eps)
 
 

@@ -141,9 +141,10 @@ def test_cosine_overflow_strided_axis(device):
     check(db, np.zeros((2, 2)), device)
 
 
-def test_cosine_complex_unit_vector(device):
+def test_cosine_rejects_complex_unit_vector(device):
     x = torch.tensor([[1.+2.j, 3.-4.j]], device=device, dtype=torch.complex64)
-    check(F.cosine_similarity(x, x), [1.], device)
+    with pytest.raises(RuntimeError, match="common dtype is ComplexFloat"):
+        F.cosine_similarity(x, x)
 
 
 _NORMAL = [[3., 4.], [0., 0.], [1., -2.]]

@@ -6,6 +6,7 @@ import warnings
 
 from ..._dispatch_mode import _active_threads, any_torch_dispatch_mode_on_stack
 from ...context import get_install_context
+from ...dtype_metadata import _torch_cpp_type_name
 
 from jittor.nn.functional.interpolation import _interpolate_antialiased
 from jittor.nn.functional.loss import (
@@ -338,7 +339,29 @@ def _gumbel_softmax(logits, tau=1.0, hard=False, eps=1e-10, dim=-1):
     return y
 
 
-def _bilinear(input1, input2, weight, bias=None):
+_MISSING_BIAS = object()
+
+
+def _bilinear(input1, input2, weight, *args, bias=_MISSING_BIAS):
+    if args:
+        if len(args) > 1:
+            raise TypeError(f"bilinear() takes 4 positional arguments but {3 + len(args)} were given")
+        if bias is not _MISSING_BIAS:
+            raise TypeError("bilinear() got multiple values for argument 'bias'")
+        bias = args[0]
+    elif bias is _MISSING_BIAS:
+        bias = None
+    if bias is not None and not isinstance(bias, jt.Var):
+        position = " (position 4)" if args else ""
+        raise TypeError(f"bilinear(): argument 'bias'{position} must be Tensor, not {type(bias).__name__}")
+    if not (input1.dtype == input2.dtype == weight.dtype and (bias is None or bias.dtype == weight.dtype)):
+        tensors = (("input1", input1), ("input2", input2), ("weight", weight), ("bias", bias))
+        types = []
+        for name, tensor in tensors:
+            if tensor is not None:
+                dtype = _dtype_to_str(tensor.dtype)
+                types.append(f"{name}: {_torch_cpp_type_name(dtype)}")
+        raise RuntimeError("All tensors must have the same dtype, got " + ", ".join(types))
     if bias is not None:
         if bias.ndim == 0:
             raise IndexError("Dimension specified as 0 but tensor has no dimensions")
@@ -357,14 +380,11 @@ def _normalize(input, p=2.0, dim=1, eps=1e-12, out=None):
     if out is None:
         return result
 
-    from ..core import _check_elementwise_overlap, _write_tensor_out
+    from ..core import _write_tensor_out
     old_shape = None
-    if isinstance(out, jt.Var):
-        if tuple(out.shape) == tuple(result.shape):
-            _check_elementwise_overlap(out, input, "div")
-        elif out.numel():
-            old_shape = tuple(out.shape)
-    buffer = _write_tensor_out(out, result, "div", inputs=(input,))
+    if isinstance(out, jt.Var) and tuple(out.shape) != tuple(result.shape) and out.numel():
+        old_shape = tuple(out.shape)
+    buffer = _write_tensor_out(out, result, "div", inputs=(input,), check_dense_overlap=True)
     if old_shape is not None:
         warnings.warn(
             f"An output with one or more elements was resized since it had shape {old_shape}, "
@@ -2438,8 +2458,8 @@ def _install_functional(ctx):
     _top_functional = ctx.registry.get("torch.functional")
     if _top_functional is not None:
         _top_functional.F = nn.functional
-    if not hasattr(nn.functional, "cosine_similarity") and hasattr(nn, "cosine_similarity"):
-        nn.functional.cosine_similarity = nn.cosine_similarity
+    from ..numerical.linalg import cosine_similarity
+    F.cosine_similarity = cosine_similarity
     if not hasattr(nn.functional, "pairwise_distance") and hasattr(nn, "pairwise_distance"):
         nn.functional.pairwise_distance = nn.pairwise_distance
 

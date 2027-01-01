@@ -942,17 +942,7 @@ _MASKED_FILL_FIDELITY_DETAIL = (
     "dtype match, device and layout semantics are omitted"
 )
 
-#: Torch publishes ``masked_fill`` as a top-level function as well as a Tensor
-#: method, and Jittor's function is already the same selection, so this installer
-#: only *publishes* the name -- the way ``autocast = _autocast`` above does.
-#:
-#: It cannot go through ``_bind_missing``: that helper skips any name the module
-#: already has, and ``jt.masked_fill`` exists, so the name was skipped and never
-#: reached the sealed ``torch`` facade -- ``jt.masked_fill(x, m, v)`` worked while
-#: ``torch.masked_fill(x, m, v)`` raised ``AttributeError``. Longformer's
-#: sliding-window attention calls the functional spelling with a
-#: ``[batch, 1, 1, 1]`` mask against ``[batch, heads, seq, seq]`` scores.
-masked_fill = jt.masked_fill
+from .indexing import masked_fill
 
 register_fidelity(
     "torch.masked_fill",
@@ -1615,8 +1605,8 @@ def install(ctx):
     _bind_missing(g, "hstack", hstack)
     _bind_missing(g, "dstack", dstack)
     _bind_missing(g, "column_stack", column_stack)
-    from .shape import broadcast_tensors, flip, fliplr, flipud, roll, rot90
-    Var.flip = flip
+    from .shape import broadcast_tensors, fliplr, flipud, roll, rot90, tensor_flip
+    Var.flip = tensor_flip
     Var.roll = roll
     _bind_missing(g, "broadcast_tensors", broadcast_tensors)
     _bind_missing(g, "flipud", flipud)
@@ -1660,7 +1650,7 @@ def install(ctx):
     # Force-override, not `_bind_missing`: `jt.masked_fill` already exists, so the
     # helper skips the name and it never reaches the sealed facade -- which is
     # how `torch.masked_fill` raised AttributeError while `jt.masked_fill` worked.
-    g.masked_fill = masked_fill
+    g.masked_fill = Var.masked_fill = masked_fill
     _bind_missing(g, "split_with_sizes", split_with_sizes)
     _bind_missing(Var, "split_with_sizes", split_with_sizes)
     _bind_missing(g, "_shape_as_tensor", _shape_as_tensor)

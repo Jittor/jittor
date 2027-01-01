@@ -26,6 +26,17 @@ _TORCH_SCALAR_TYPE_NAMES = {
 }
 
 
+_TORCH_CPP_TYPES = {
+    "float16": "c10::Half", "bfloat16": "c10::BFloat16", "float32": "float", "float64": "double",
+    "int8": "signed char", "uint8": "unsigned char", "int16": "short int", "int32": "int",
+    "int64": "long int", "complex64": "c10::complex<float>", "complex128": "c10::complex<double>",
+}
+
+
+def _torch_cpp_type_name(dtype):
+    return _TORCH_CPP_TYPES.get(dtype, dtype)
+
+
 def _torch_scalar_type_name(dt):
     return _TORCH_SCALAR_TYPE_NAMES.get(dt, dt)
 
