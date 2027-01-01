@@ -159,7 +159,7 @@ class _PortableUnpickler(_pickle.Unpickler):
         return _resolve_global(module, name, self.weights_only)
 
 
-def _portable_pickle_load(fh, weights_only):
-    up = _PortableUnpickler(fh)
+def _portable_pickle_load(fh, weights_only, **pickle_load_args):
+    up = _PortableUnpickler(fh, **pickle_load_args)
     up.weights_only = bool(weights_only)
     return up.load()

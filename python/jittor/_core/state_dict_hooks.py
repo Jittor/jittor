@@ -89,12 +89,14 @@ def prepare_load(root, state, strict):
     from .module import _walk
 
     copied = OrderedDict(state)
-    if hasattr(state, "_metadata"):
-        copied._metadata = state._metadata
+    metadata = getattr(state, "_metadata", None)
+    if metadata is not None:
+        copied._metadata = metadata
     missing, unexpected, errors = [], [], []
     for name, module in _walk(root):
         prefix = name + "." if name else ""
-        apply_load_pre(module, copied, prefix, _metadata(copied, prefix, module),
+        local_metadata = {} if metadata is None else metadata.get(name, {})
+        apply_load_pre(module, copied, prefix, local_metadata,
                        strict, missing, unexpected, errors)
     return copied, missing, unexpected, errors
 

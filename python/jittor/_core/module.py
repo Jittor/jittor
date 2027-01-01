@@ -795,8 +795,14 @@ class Module:
         # Subclasses can replace local entries or add auxiliary state such as
         # quantization scales. Traversal stays here, even without a super call.
         ps = destination if destination is not None and to is None else _OrderedDict()
+        if destination is None:
+            metadata = ps._metadata = _OrderedDict()
+        else:
+            metadata = getattr(destination, "_metadata", None)
         for name, module in _walk(self, recurse):
             local_prefix = prefix + name + "." if name else prefix
+            if metadata is not None:
+                metadata[local_prefix[:-1]] = {"version": getattr(module, "_version", 1)}
             module._save_to_state_dict(ps, local_prefix, keep_vars)
         if to == "numpy":
             for k,v in ps.items():
@@ -819,14 +825,6 @@ class Module:
         if destination is not None and ps is not destination:
             destination.update(ps)
             ps = destination
-        if isinstance(ps, _OrderedDict):
-            meta = getattr(ps, "_metadata", None)
-            if not isinstance(meta, _OrderedDict):
-                meta = _OrderedDict()
-                ps._metadata = meta
-            for mod_name, mod in _walk(self, recurse):
-                meta_key = (prefix + mod_name) if mod_name else prefix[:-1]
-                meta[meta_key] = {"version": getattr(mod, "_version", 1)}
         from .state_dict_hooks import apply_post
         return apply_post(self, ps, prefix, recurse)
 

@@ -108,8 +108,9 @@ def _load_parameter(data, requires_grad):
 
 class _ArchiveUnpickler(_pickle.Unpickler):
     def __init__(self, stream, archive, data_dir, weights_only, source_devices,
-                 map_location=None, view_specs=None, byteorder="<", restore_location=None):
-        super().__init__(stream)
+                 map_location=None, view_specs=None, byteorder="<", restore_location=None,
+                 pickle_load_args=None):
+        super().__init__(stream, **(pickle_load_args or {}))
         self.archive = archive
         self.data_dir = data_dir
         self.byteorder = byteorder
@@ -129,9 +130,8 @@ class _ArchiveUnpickler(_pickle.Unpickler):
             target = self.map_location
             if isinstance(target, dict):
                 target = target.get(source, source)
-            name = getattr(target, "type", None) or str(target).split(":", 1)[0]
             entry = self.data_dir + key
-            if name == "meta":
+            if str(target) == "meta":
                 self.archive.getinfo(entry)
                 raw = None
             else:
@@ -219,7 +219,8 @@ class _ArchiveUnpickler(_pickle.Unpickler):
 
 
 def _load_torch_pt(path_or_file, weights_only=True, source_devices=None,
-                   map_location=None, view_specs=None, restore_location=None):
+                   map_location=None, view_specs=None, restore_location=None,
+                   pickle_load_args=None):
     with _zipfile.ZipFile(path_or_file, "r") as archive:
         pkl_name = next(name for name in archive.namelist() if name.endswith("data.pkl"))
         prefix = pkl_name[:-len("data.pkl")]
@@ -231,5 +232,5 @@ def _load_torch_pt(path_or_file, weights_only=True, source_devices=None,
         stream = _io.BytesIO(archive.read(pkl_name))
         return _ArchiveUnpickler(stream, archive, prefix + "data/", weights_only,
                                  source_devices, map_location, view_specs=view_specs,
-                                 restore_location=restore_location,
+                                 restore_location=restore_location, pickle_load_args=pickle_load_args,
                                  byteorder="<" if mark == b"little" else ">").load()

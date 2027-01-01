@@ -526,6 +526,19 @@ def _preserve_parameter(obj, moved, g):
     return moved
 
 
+def _map_storage(callback, tensor, source, g):
+    moved = callback(tensor.untyped_storage(), source)
+    if moved is None:
+        return None
+    if not isinstance(moved, g.UntypedStorage):
+        raise TypeError(
+            "TypedStorage.__init__ received an invalid combination of arguments. "
+            "map_location must return an UntypedStorage or None, "
+            f"got {type(moved).__name__}"
+        )
+    return _as_typed_storage_flat(moved._var, tensor.dtype, g)
+
+
 def _apply_map_location(obj, map_location, _depth=0, source_devices=None,
                         _view_specs=None, _moved_storages=None, _object_memo=None):
     """Move every loaded Var to the requested device.
@@ -634,8 +647,7 @@ def _apply_map_location(obj, map_location, _depth=0, source_devices=None,
         if isinstance(target, dict):
             target = target.get(source, source)
         if not (callable(target) and not isinstance(target, (str, dict))):
-            tname = str(getattr(target, "type", None) or target).split(":")[0]
-            if tname == "meta":
+            if str(target) == "meta":
                 moved = _meta_tensor(shape, obj.dtype, stride, offset, req_grad)
                 rebuilt = _load_parameter(moved, req_grad) if is_param else moved
                 _object_memo[id(obj)] = rebuilt
@@ -644,13 +656,8 @@ def _apply_map_location(obj, map_location, _depth=0, source_devices=None,
         moved_base = _moved_storages.get(cache_key)
         if moved_base is None:
             if callable(target) and not isinstance(target, (str, dict)):
-                storage = base.untyped_storage()
-                moved = target(storage, source)
-                if hasattr(moved, "_var") and isinstance(moved._var, jt.Var):
-                    moved_base = _as_typed_storage_flat(moved._var, base.dtype, g)
-                elif isinstance(moved, jt.Var):
-                    moved_base = _as_typed_storage_flat(moved, base.dtype, g)
-                else:
+                moved_base = _map_storage(target, base, source, g)
+                if moved_base is None:
                     moved_base = _apply_map_location(
                         base, source, _depth + 1, source_devices, None, _moved_storages, _object_memo)
             else:
@@ -672,12 +679,7 @@ def _apply_map_location(obj, map_location, _depth=0, source_devices=None,
         cache_key = ("standalone", sid, id(target))
         moved_base = _moved_storages.get(cache_key)
         if moved_base is None:
-            storage = obj.untyped_storage()
-            moved = target(storage, source)
-            if hasattr(moved, "_var") and isinstance(moved._var, jt.Var):
-                moved_base = _as_typed_storage_flat(moved._var, obj.dtype, g)
-            elif isinstance(moved, jt.Var):
-                moved_base = _as_typed_storage_flat(moved, obj.dtype, g)
+            moved_base = _map_storage(target, obj, source, g)
             if moved_base is not None:
                 _moved_storages[cache_key] = moved_base
         if moved_base is not None:
@@ -698,14 +700,14 @@ def _apply_map_location(obj, map_location, _depth=0, source_devices=None,
         target = target.get(source, source)
     name = getattr(target, "type", None) or str(target)
     name = str(name).split(":")[0]
-    if name == "cpu":
+    if str(target) == "cpu":
         from ..frontend import tensor_frontend
         with tensor_frontend(g.Var):
             res = _preserve_parameter(obj, _make_cpu_resident(
                 obj, inplace=isinstance(obj, g.nn.Parameter)), g)
         _object_memo[id(obj)] = res
         return res
-    if name == "meta":
+    if str(target) == "meta":
         moved = _meta_tensor(tuple(obj.shape), obj.dtype, obj.stride(),
                              obj.storage_offset(), obj.requires_grad)
         res = _load_parameter(moved, obj.requires_grad) if isinstance(obj, g.nn.Parameter) else moved
@@ -751,13 +753,10 @@ def _apply_map_location(obj, map_location, _depth=0, source_devices=None,
             res = _preserve_parameter(obj, moved, g)
         _object_memo[id(obj)] = res
         return res
-    from ...stub_policy import unimplemented
-    return unimplemented(
-        "torch.load(map_location=%r)" % (name,),
-        "leave the tensors on whichever device happens to be current "
-        "instead of the requested one",
-        "Supported map_location targets include 'cpu', 'cuda' and 'meta'.",
-        stub_result=obj)
+    raise RuntimeError(
+        "don't know how to restore data location of torch.storage.UntypedStorage "
+        f"(tagged with {target})"
+    )
 
 
 def _is_zip(f):
@@ -785,13 +784,20 @@ def _is_legacy_torch_pickle(path):
 
 
 def load(f, map_location=None, pickle_module=None, *, weights_only=None,
-         mmap=None, **k):
-    # torch >= 2.6 (this shim reports 2.11) defaults weights_only=True.
-    # Both this and map_location used to be accepted and ignored.
+         mmap=None, **pickle_load_args):
+    # The restricted unpickler accepts only encoding. Validate before choosing
+    # a reader so legacy and native fallbacks cannot swallow misspelled options.
     g = get_install_context(jt).target_namespace
     if weights_only is None:
         weights_only = True
     weights_only = bool(weights_only)
+    for key in pickle_load_args:
+        if key == "encoding":
+            continue
+        if weights_only:
+            raise TypeError(f"Unpickler.__init__() got an unexpected keyword argument {key!r}")
+        if key not in ("errors", "fix_imports", "buffers"):
+            raise TypeError(f"{key!r} is an invalid keyword argument for Unpickler()")
     path = None
     if not hasattr(f, "read"):
         path = _os_pickle.fspath(f)
@@ -819,7 +825,7 @@ def load(f, map_location=None, pickle_module=None, *, weights_only=None,
                           _moved_storages={})
         loaded = _load_torch_pt(f, weights_only=weights_only, source_devices=source_devices,
                                 map_location=map_location, view_specs=view_specs,
-                                restore_location=restore)
+                                restore_location=restore, pickle_load_args=pickle_load_args)
         return restore(loaded)
     if path is not None and path.lower().endswith((".pth", ".pt", ".bin")) and _is_legacy_torch_pickle(path):
         if weights_only:
@@ -831,10 +837,10 @@ def load(f, map_location=None, pickle_module=None, *, weights_only=None,
         return _apply_map_location(_load_pytorch(path), map_location)
     try:
         if hasattr(f, "read"):
-            obj = _portable_pickle_load(f, weights_only)
+            obj = _portable_pickle_load(f, weights_only, **pickle_load_args)
         else:
             with open(f, "rb") as fh:
-                obj = _portable_pickle_load(fh, weights_only)
+                obj = _portable_pickle_load(fh, weights_only, **pickle_load_args)
     except _pickle.UnpicklingError:
         raise
     except EXPECTED as exc:

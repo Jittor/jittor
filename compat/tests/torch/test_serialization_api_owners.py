@@ -155,7 +155,10 @@ def test_portable_roundtrip_dtype_parameter_view_and_map_location(tmp_path, dest
     assert restored["parameter"].requires_grad
     for name in ("view", "parameter", "wide", "bf16"):
         assert restored[name].dtype is values[name].dtype
-        np.testing.assert_array_equal(restored[name].numpy(), values[name].numpy())
+        actual, expected = restored[name].detach().cpu(), values[name].detach().cpu()
+        if actual.dtype == torch.bfloat16:
+            actual, expected = actual.float(), expected.float()
+        np.testing.assert_array_equal(actual.numpy(), expected.numpy())
     assert tuple(restored["bf16"].shape) == ()
     # map_location is called once per storage. A Parameter made from a
     # view shares its backing memory before and after the round trip.

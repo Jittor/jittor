@@ -33,7 +33,7 @@ def _assert_shared(loaded):
     pointer = loaded["base"].untyped_storage().data_ptr()
     assert pointer != 0
     assert all(value.untyped_storage().data_ptr() == pointer for value in loaded.values())
-    np.testing.assert_array_equal(loaded["base"].numpy(), np.arange(12, dtype=np.float32))
+    np.testing.assert_array_equal(loaded["base"].detach().numpy(), np.arange(12, dtype=np.float32))
 
 
 def test_bare_var_checkpoint_shared_offset_views():
@@ -49,7 +49,7 @@ def test_bare_var_checkpoint_shared_offset_views():
         value = loaded[name]
         assert tuple(value.stride()) == stride
         assert value.storage_offset() == offset
-        np.testing.assert_array_equal(value.numpy(), expected)
+        np.testing.assert_array_equal(value.detach().numpy(), expected)
     with torch.no_grad():
         loaded["left"][0] = 77.0
     assert loaded["base"][1].item() == 77.0
@@ -71,7 +71,7 @@ def test_bare_var_checkpoint_noncontiguous_and_zero_stride():
         assert tuple(value.stride()) == strides
         assert value.storage_offset() == 1
         assert not value.is_contiguous()
-        np.testing.assert_array_equal(value.numpy(), values)
+        np.testing.assert_array_equal(value.detach().numpy(), values)
     with torch.no_grad():
         loaded["noncontiguous"][0, 0] = 91.0
     assert loaded["base"][1].item() == 91.0
