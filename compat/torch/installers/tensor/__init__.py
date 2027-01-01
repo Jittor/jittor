@@ -33,7 +33,7 @@ from ..factories import _install_random_and_linspace, _is_meta_device_request, _
 
 from ..numerical import log_softmax as _numerical_log_softmax, masked_select as _numerical_masked_select, softmax as _numerical_softmax
 
-from ...types import _device_is_cpu, _device_is_cuda, _dtype_to_str, _make_cpu_resident, _make_cuda_resident, _mark_cpu_like, _var_has_cpu_residency_hint, _var_is_cpu_resident, current_accelerator_index, device, dtype, in_meta_device_context, _cuda_index_of, _is_index, _move_to_cuda_index
+from ...types import _argument_type_name, _device_is_cpu, _device_is_cuda, _dtype_to_str, _make_cpu_resident, _make_cuda_resident, _mark_cpu_like, _var_has_cpu_residency_hint, _var_is_cpu_resident, current_accelerator_index, device, dtype, in_meta_device_context, _cuda_index_of, _is_index, _move_to_cuda_index
 
 from ...fidelity import Fidelity, register_fidelity
 
@@ -1260,7 +1260,7 @@ _NUMPY_TO_JT_DTYPE = {
 def _validate_numpy_array_for_torch(arr, *, caller="from_numpy"):
     del caller
     if not isinstance(arr, _numpy.ndarray):
-        raise TypeError(f"expected np.ndarray (got {type(arr).__name__})")
+        raise TypeError(f"expected np.ndarray (got {_argument_type_name(arr)})")
     if arr.dtype.itemsize > 1 and not arr.dtype.isnative:
         raise ValueError(
             "given numpy array has byte order different from the native byte order. "
@@ -1268,8 +1268,8 @@ def _validate_numpy_array_for_torch(arr, *, caller="from_numpy"):
         )
     if arr.dtype not in _NUMPY_TO_JT_DTYPE:
         raise TypeError(
-            f"can't convert np.ndarray of type {arr.dtype}. The only supported types are: "
-            "float64, float32, float16, complex64, complex128, int64, int32, int16, int8, uint8, and bool."
+            f"can't convert np.ndarray of type numpy.{arr.dtype.type.__name__}. The only supported types are: "
+            "float64, float32, float16, complex64, complex128, int64, int32, int16, int8, uint64, uint32, uint16, uint8, and bool."
         )
     if any(s < 0 for s in arr.strides):
         raise ValueError(
