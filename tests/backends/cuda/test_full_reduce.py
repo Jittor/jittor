@@ -166,6 +166,45 @@ class TestFullReduce(unittest.TestCase):
             np.testing.assert_allclose(jt.grad((x * x).sum(), x).numpy(),
                                        2 * reference, atol=1e-4)
 
+    def test_small_row_partials_use_native_sum_and_original_mean_divisor(self):
+        from unittest.mock import patch
+        from jittor.backends.cuda.kernels.nn import full_reduce_cuda
+
+        cases = (
+            # Input shape, decline native provider, expected dispatches.
+            ((5, 53, 127), False, True),
+            ((128, 128, 7), False, True),  # 16384 row partials
+            ((16385, 7), False, False),
+            ((128, 128, 7), True, True),
+        )
+        for shape, decline, eligible in cases:
+            with self.subTest(shape=shape, decline=decline), jt.flag_scope(
+                    use_cuda=1, para_opt_level=3, backend_fallback="error"):
+                data = self.rng.normal(size=shape).astype("float32")
+                x = jt.array(data)
+                with patch.object(full_reduce_cuda, "_REDUCE_EXT",
+                                  wraps=full_reduce_cuda._REDUCE_EXT) as native, \
+                     patch.object(full_reduce_cuda, "_full_sum_cuda_cls",
+                                  wraps=_full_sum_cuda_cls) as taped:
+                    if decline:
+                        native.return_value = None
+                    loss = (x * x).mean()
+                if eligible:
+                    native.assert_called_once()
+                    partial, kind, param, keepdims = native.call_args[0]
+                    self.assertEqual(tuple(partial.shape), (data.size // shape[-1],))
+                    self.assertEqual((kind, param, keepdims), (6, 0.0, False))
+                else:
+                    native.assert_not_called()
+                if eligible and not decline:
+                    taped.assert_not_called()
+                else:
+                    taped.assert_called_once_with("float32", True)
+                grad = jt.grad(loss, x)
+                self.assertEqual(tuple(loss.shape), ())
+                np.testing.assert_allclose(loss.numpy(), (data.astype("float64")**2).mean(), rtol=1e-6)
+                np.testing.assert_allclose(grad.numpy(), 2 * data / data.size, rtol=1e-6)
+
     def test_pending_broadcast_producer_does_not_materialize(self):
         # Every spelling the fast path redirects must stay under the same
         # budget: a materialized 4096x4096 float32 producer is 64 MiB, four

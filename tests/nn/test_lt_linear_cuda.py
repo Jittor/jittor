@@ -84,6 +84,17 @@ class TestLtLinearCuda(unittest.TestCase):
         b = (self.rs.randn(cout) * 0.1).astype("float32")
         return x, w, b
 
+    def test_narrow_bf16_capture_keeps_standard_training_admission(self):
+        # The product meets the ordinary training floor, but K < 8
+        # excludes it from the additional low-rank capture route.
+        rows, cin, cout = 8192, 4, 8192
+        x = jt.ones((rows, cin), dtype="bfloat16")
+        weight = jt.ones((cout, cin), dtype="bfloat16")
+        with patch.object(_lt, "_capture_active", return_value=False):
+            self.assertFalse(_lt._supports_training(x, weight, None))
+        with patch.object(_lt, "_capture_active", return_value=True):
+            self.assertTrue(_lt._supports_training(x, weight, None))
+
     def test_it_matches_the_portable_path_at_every_rank(self):
         for shape, cin, cout in (((2048, 512), 512, 1536),
                                  ((1, 1, 512), 512, 1536),
@@ -439,7 +450,8 @@ class TestLtLinearTraining(unittest.TestCase):
         self.addCleanup(setattr, ops, "cublas_matmul", original_cublas)
         # Small problems keep the float64 CPU reference cheap; the size floor
         # the route applies is its own case below.
-        for name, value in (("_MIN_ROWS", 1), ("_MIN_PRODUCT", 1), ("_MIN_PRODUCT_FP32", 1)):
+        for name, value in (("_MIN_ROWS", 1), ("_MIN_PRODUCT", 1), ("_MIN_PRODUCT_FP32", 1),
+                            ("_MIN_PRODUCT_BF16_NO_BIAS", 1)):
             self.addCleanup(setattr, _lt, name, getattr(_lt, name))
             setattr(_lt, name, value)
         original = _lt._LtLinearProduct.grad
@@ -521,6 +533,22 @@ class TestLtLinearTraining(unittest.TestCase):
             grad = jt.grad((out * out).sum(), [model.weight])[0]
             grad.sync()
         self.assertEqual(self.calls, [1])
+
+    def test_eager_bias_free_bf16_product_uses_native_gradients(self):
+        from unittest.mock import patch
+        _lt._MIN_PRODUCT_BF16_NO_BIAS = 1 << 33
+        with jt.flag_scope(use_cuda=1, backend_fallback="error"):
+            x = jt.ones((3, 512, 512), dtype="bfloat16")
+            w = jt.full((768, 512), 1. / 512, dtype="bfloat16")
+            self.assertFalse(_lt._supports_training(x, w, None))
+            with patch.object(_lt, "_capture_active", return_value=True):
+                self.assertTrue(_lt._supports_training(x, w, None))
+            out = nn.linear(x, w)
+            dx, dw = jt.grad(out.float32().sum(), [x, w])
+            np.testing.assert_array_equal(out.float32().numpy(), 1.)
+            np.testing.assert_array_equal(dx.float32().numpy(), 1.5)
+            np.testing.assert_array_equal(dw.float32().numpy(), 1536.)
+        self.assertEqual(self.calls, [])
 
     def test_moderate_fp32_product_keeps_native_gradients(self):
         _lt._MIN_ROWS, _lt._MIN_PRODUCT, _lt._MIN_PRODUCT_FP32 = 1024, 1 << 28, 1 << 30
@@ -769,9 +797,9 @@ x_ref = x_pool[-1].clone().requires_grad_(True)
 loss_e, dx_e, da_e, db_e = step_fn(x_ref)
 jt.sync_all(True)
 assert lt_calls == 0, f"expected 0 frozen-weight LT calls in eager, got {lt_calls}"
-ref_dx = dx_e.float().numpy().copy()
-ref_da = da_e.float().numpy().copy()
-ref_db = db_e.float().numpy().copy()
+ref_dx = dx_e.float().cpu().numpy().copy()
+ref_da = da_e.float().cpu().numpy().copy()
+ref_db = db_e.float().cpu().numpy().copy()
 
 # Captured check across distinct inputs, asserting actual CUDA graph replay.
 cap = capture_step(step_fn, record_delay=0)
@@ -783,9 +811,9 @@ assert lt_calls == 0, f"expected 0 frozen-weight LT calls in capture, got {lt_ca
 assert cap.refused is None, cap.refused
 assert cap.stats["replayed"] > 0, cap.stats
 assert cap.stats["graph"] > 0, cap.graph_refused
-np.testing.assert_allclose(dx_c.float().numpy(), ref_dx, rtol=3e-2, atol=3e-2)
-np.testing.assert_allclose(da_c.float().numpy(), ref_da, rtol=3e-2, atol=3e-2)
-np.testing.assert_allclose(db_c.float().numpy(), ref_db, rtol=3e-2, atol=3e-2)
+np.testing.assert_allclose(dx_c.float().cpu().numpy(), ref_dx, rtol=3e-2, atol=3e-2)
+np.testing.assert_allclose(da_c.float().cpu().numpy(), ref_da, rtol=3e-2, atol=3e-2)
+np.testing.assert_allclose(db_c.float().cpu().numpy(), ref_db, rtol=3e-2, atol=3e-2)
 """
         result = run_child_script(
             script, env={"JITTOR_TORCH_SHIM": "1", "REAL_TORCH_SITE": ""},

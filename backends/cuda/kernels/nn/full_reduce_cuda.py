@@ -16,7 +16,9 @@ small spatial averages reproducible across the method and root spellings.
 
 For multidimensional CUDA inputs, a generated last-axis block fold first fuses
 the pending producer into row partials, avoiding a full-sized temporary at the
-opaque CUB boundary. The fast path is installed over ``Var.sum`` and
+final reduction. Small real partials use a single native block with a native
+broadcast gradient instead of a second reduction stage and a Function tape.
+The fast path is installed over ``Var.sum`` and
 ``Var.mean`` and declines when its assumptions do not hold.
 """
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
@@ -35,6 +37,7 @@ from jittor._runtime.dispatch import dispatch_context, optional_kernel, try_disp
 # trivial.
 _BLOCKS = 1024
 _THREADS = 256
+_REDUCE_EXT = _dispatch.backend_op("reduce_ext")
 
 
 # A complex64 sum folds its two float parts the same way, one after the other
@@ -200,6 +203,13 @@ def _full_reduce_cuda(x, divisor=None):
             options.update(partial.compile_options or {})
             options["use_shared_reduce"] = 2
             partial.compile_options = options
+            # A single row of FP32 partials fits the native last-axis
+            # reduction. Keep the row fold separate for producer fusion,
+            # and normalize once by the original element count.
+            if not jt.flags.amp_reg and 0 < partial.numel() <= 1 << 14:
+                total = _REDUCE_EXT(partial.reshape((-1,)), 6, 0.0, False)
+                if total is not None:
+                    return jt.ops.divide(total, float(divisor)) if is_mean else total
         return _full_sum_cuda_cls(_jittor_dtype_name(x.dtype), is_mean).apply(partial, divisor=divisor)
     return _full_sum_cuda_cls(_jittor_dtype_name(x.dtype), is_mean).apply(x, divisor=divisor)
 

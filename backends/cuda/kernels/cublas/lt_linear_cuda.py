@@ -2384,6 +2384,12 @@ def _supports_training(x, weight, bias, *, transposed_weight=False):
     # at an unchanged device time.
     minimum_product = max(_MIN_PRODUCT, _MIN_PRODUCT_FP32) if dtype == "float32" else _MIN_PRODUCT
     if rows >= _MIN_ROWS and product >= minimum_product:
+        # Eager bias-free BF16 products have no fused bias to offset
+        # tape construction. Capture amortizes that cost and keeps the
+        # ordinary floor even when K is too small for the adapter route.
+        if (dtype == "bfloat16" and bias is None and not transposed_weight
+                and product < _MIN_PRODUCT_BF16_NO_BIAS and not _capture_active()):
+            return False
         return True
     if dtype == "float32" and rows >= 64 and product >= (1 << 26):
         return _capture_active()
@@ -2404,6 +2410,7 @@ _MIN_PRODUCT = 1 << 28
 # and backward. Keep the dedicated route for larger products; the low-precision
 # and whole-step capture policies are independent.
 _MIN_PRODUCT_FP32 = 1 << 32
+_MIN_PRODUCT_BF16_NO_BIAS = 1 << 33
 
 
 
