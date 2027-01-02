@@ -22,6 +22,12 @@ const RocmFastHooks& rocm_fast_hooks() {
     return g_rocm_fast_hooks;
 }
 
+std::atomic<RocmDevicePropertiesFn> g_rocm_device_properties_hook{nullptr};
+
+void register_rocm_device_properties_hook(RocmDevicePropertiesFn fn) {
+    g_rocm_device_properties_hook.store(fn, std::memory_order_release);
+}
+
 PyObject* rocm_eager_factory(PyObject* reference_or_shape, PyObject* tensor_type,
                              const char* dtype_name, int device, int fill) {
     if (g_rocm_fast_hooks.eager_factory)

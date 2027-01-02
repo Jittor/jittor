@@ -19,6 +19,7 @@ struct CudaOpsDispatchAnchor {
         cuda_dispatch::register_optim_ops();
         cuda_dispatch::register_optim_eager_adamw();
         cuda_dispatch::register_optim_eager_clip();
+        cuda_dispatch::register_gather_bridge();
         cuda_dispatch::register_reduce_scan_ops();
         cuda_dispatch::register_sorting_ops();
         cuda_dispatch::register_indexing_ops();

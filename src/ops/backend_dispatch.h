@@ -159,6 +159,7 @@ struct AclEagerMatmulHooks {
 struct AclEagerOptimHooks {
     bool (*try_fused_adamw)(PyObject*, double, double, double, double, double) = nullptr;
     PyObject* (*try_clip_grad_norm)(PyObject*, double, double, PyObject*) = nullptr;
+    bool (*is_pure_forward_op)(const char* op_name) = nullptr;
 };
 EXTERN_LIB void register_acl_eager_matmul_hooks(const AclEagerMatmulHooks* hooks);
 EXTERN_LIB const AclEagerMatmulHooks* lookup_acl_eager_matmul_hooks();

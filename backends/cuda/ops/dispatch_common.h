@@ -113,6 +113,7 @@ void register_nn_ops();
 void register_optim_ops();
 void register_optim_eager_adamw();
 void register_optim_eager_clip();
+void register_gather_bridge();
 void register_reduce_scan_ops();
 void register_sorting_ops();
 void register_indexing_ops();

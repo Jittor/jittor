@@ -6,6 +6,7 @@
 #pragma once
 
 #include "bindings/pyjt/fast/py_fast_internal.h"
+#include "bindings/pyjt/py_cuda_gather_hooks.h"
 
 namespace jittor {
 namespace compat_fast_detail {
@@ -17,6 +18,7 @@ inline bool is_plain_compat_var(PyObject* obj, PyObject* ttype, PyObject* ptype)
 }
 
 inline PyObject* resolve_gather_canon_type(PyObject* self, PyObject* index) {
+#if PY_VERSION_HEX >= 0x03090000
     if (Py_TYPE(self) == Py_TYPE(index)
             && (!eager_param_type || Py_TYPE(self) != reinterpret_cast<PyTypeObject*>(eager_param_type)))
         return reinterpret_cast<PyObject*>(Py_TYPE(self));
@@ -24,6 +26,11 @@ inline PyObject* resolve_gather_canon_type(PyObject* self, PyObject* index) {
             && is_plain_compat_var(self, eager_tensor_type, eager_param_type)
             && is_plain_compat_var(index, eager_tensor_type, eager_param_type))
         return eager_tensor_type;
+#else
+    if (Py_TYPE(self) == Py_TYPE(index)
+            && (!eager_param_type || Py_TYPE(self) != reinterpret_cast<PyTypeObject*>(eager_param_type)))
+        return reinterpret_cast<PyObject*>(Py_TYPE(self));
+#endif
     return nullptr;
 }
 
@@ -59,16 +66,6 @@ inline bool native_op_delegate_matches(PyObject* native_ops_state,
     }
     return false;
 }
-
-bool cuda_gather_fast_env_ready(bool check_compat_context,
-                                PyObject* native_ops_state,
-                                PyObject* gather_bindings,
-                                bool& did_ensure);
-
-PyObject* try_jt_gather_cuda(PyObject* self, PyObject* dim, PyObject* index,
-                             PyObject* frontend, PyObject* canon_type,
-                             PyObject* native_type, PyObject* gather_bindings,
-                             int ndim, int64 axis);
 
 } // namespace compat_fast_detail
 } // namespace jittor
