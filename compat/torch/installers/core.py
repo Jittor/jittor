@@ -56,6 +56,7 @@ _UNARY_MATH_FIDELITY_DETAIL = (
 
 
 from jittor._runtime.dispatch import backend_op
+from .._tf_fast import maybe_dispatch_unary_tf
 
 _BACKEND_UNARY_EXT = backend_op("unary_ext")
 
@@ -69,6 +70,9 @@ def sign(input):
     every input, so the module-level function and ``Tensor.sign`` -- which came
     from a second copy in installers/tensor.py -- disagreed on integer tensors.
     """
+    handled, res = maybe_dispatch_unary_tf(sign, input, op_name="sign")
+    if handled:
+        return res
     res = _BACKEND_UNARY_EXT(input, 22, 0.0, 0.0, 0)
     if res is not None:
         return res
@@ -81,6 +85,9 @@ def sign(input):
 
 def trunc(input):
     """Round toward zero elementwise."""
+    handled, res = maybe_dispatch_unary_tf(trunc, input, op_name="trunc")
+    if handled:
+        return res
     res = _BACKEND_UNARY_EXT(input, 21, 0.0, 0.0, 0)
     if res is not None:
         return res
@@ -96,6 +103,9 @@ from .compat_final_batch45 import frac_api as frac, frac_inplace, gradient
 
 def exp2(input):
     """Return ``2 ** input`` elementwise."""
+    handled, res = maybe_dispatch_unary_tf(exp2, input, op_name="exp2")
+    if handled:
+        return res
     res = _BACKEND_UNARY_EXT(input, 4, 0.0, 0.0, 0)
     if res is not None:
         return res
@@ -104,6 +114,9 @@ def exp2(input):
 
 def log10(input):
     """Return the base-10 logarithm elementwise."""
+    handled, res = maybe_dispatch_unary_tf(log10, input, op_name="log10")
+    if handled:
+        return res
     return jt.log(input) * _INV_LN10
 
 

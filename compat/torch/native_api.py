@@ -5,6 +5,7 @@ autograd policy. Native-only utilities are not exposed through missing reads.
 """
 from typing import Any
 from ._dispatch_mode import _active_threads
+from . import _tf_fast
 from .api_delegates import bind_delegates
 from .context import get_install_context
 from .frontend import tensor_frontend, check_meta_binary_devices
@@ -160,11 +161,19 @@ class NativeOperation:
     _TORCH_DEFAULTS = {"linalg.svd": {"full_matrices": True}}
     def __call__(self, *args, **kwargs):
         global _JITTOR_MOD, _CUDA_EAGER_UNARY, _CUDA_EAGER_BINARY, _BACKEND_UNARY_EXT_OP, _BACKEND_BINARY_EXT_OP, _CUDA_EAGER_PROBED
-        if _active_threads and "." not in self._operation_key:
-            from .wrapper_subclass import dispatch_public_op
-            handled, res = dispatch_public_op(self._operation_key, args, kwargs, self)
+        plain_types = _tf_fast._PLAIN_ARG_TYPES
+        if plain_types is None:
+            plain_types = _tf_fast.get_plain_arg_types()
+        if (_tf_fast.has_non_plain_args(args, kwargs, plain_types)
+                or (_active_threads and "." not in self._operation_key)):
+            from .wrapper_subclass import dispatch_torch_function, dispatch_public_op
+            handled, res = dispatch_torch_function(self, args, kwargs)
             if handled:
                 return res
+            if "." not in self._operation_key:
+                handled, res = dispatch_public_op(self._operation_key, args, kwargs)
+                if handled:
+                    return res
         out_target = None
         _early_result = _validate_native_contract(self._operation_key, args, kwargs)
         if _early_result is not None:
@@ -247,22 +256,7 @@ class NativeOperation:
         context = get_install_context(jittor_mod)
         state = context.state
         tensor_type = state["Var"]
-        plain_types = state.get("_plain_arg_types")
-        if plain_types is None:
-            plain_types = frozenset((tensor_type, state.get("Parameter"), jittor_mod.Var, int, float, bool, str, type(None)))
-            state["_plain_arg_types"] = plain_types
         n_args = len(args)
-        if ((type(args[0]) not in plain_types and not _is_plain_arg(args[0])) if (not kwargs and n_args == 1) else
-                ((type(args[0]) not in plain_types and not _is_plain_arg(args[0])) or (type(args[1]) not in plain_types and not _is_plain_arg(args[1]))) if (not kwargs and n_args == 2) else
-                (any(type(a) not in plain_types and not _is_plain_arg(a) for a in args) or (bool(kwargs) and any(type(v) not in plain_types and not _is_plain_arg(v) for v in kwargs.values())))):
-            from .wrapper_subclass import dispatch_torch_function, dispatch_public_op
-            handled, res = dispatch_torch_function(self, args, kwargs)
-            if handled:
-                return res
-            if "." not in self._operation_key:
-                handled, res = dispatch_public_op(self._operation_key, args, kwargs)
-                if handled:
-                    return res
         implementation = state["native_torch_operations"][self._operation_key]
         if self._operation_key == "chunk":
             result = implementation(*args, **kwargs) if kwargs else implementation(*args)
@@ -537,6 +531,8 @@ def install(context):
     from .installers.numerical.shape import flip, meshgrid, roll
     delegates.update(flip=flip, meshgrid=meshgrid, roll=roll)
     bind_delegates(context, "native_torch_operations", delegates)
+    if "Var" in context.state:
+        _tf_fast.reset_plain_arg_types(context.state["Var"], context.state.get("Parameter"))
     # Rebinding delegates on an already published namespace must not wrap
     # its C++ descriptors again. A view would call itself as its fallback.
     if not target._sealed:

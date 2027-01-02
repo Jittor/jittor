@@ -1,5 +1,6 @@
 """Torch numerical complex operations."""
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from ..._tf_fast import maybe_dispatch_unary_tf
 
 def complex(real, imag, **kwargs):
     """Construct a native complex tensor from real and imaginary parts."""
@@ -185,6 +186,9 @@ def angle(input):
 
 
 def abs(input):
+    handled, res = maybe_dispatch_unary_tf(abs, input, op_name="abs")
+    if handled:
+        return res
     from . import (
         _native_abs,
         jt,

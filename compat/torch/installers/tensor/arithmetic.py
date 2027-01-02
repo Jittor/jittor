@@ -9,6 +9,7 @@ from jittor._core.dtypes import var_dtype_name
 from jittor._runtime.dispatch import backend_op
 
 from ..._dispatch_mode import _active_threads
+from ..._tf_fast import maybe_dispatch_unary_tf
 from ...context import get_install_context
 
 _BACKEND_BINARY_EXT = backend_op("binary_ext")
@@ -88,6 +89,18 @@ def foreach_zero_(tensors):
 
 def nan_to_num(input, nan=0.0, posinf=None, neginf=None):
     """Replace NaN, +inf, and -inf without altering finite values."""
+    extra_kw = {}
+    if nan != 0.0:
+        extra_kw["nan"] = nan
+    if posinf is not None:
+        extra_kw["posinf"] = posinf
+    if neginf is not None:
+        extra_kw["neginf"] = neginf
+    handled, res = maybe_dispatch_unary_tf(
+        nan_to_num, input, extra_kwargs=extra_kw or None, op_name="nan_to_num"
+    )
+    if handled:
+        return res
     from importlib import import_module as _import_module
     _owner = _import_module(__package__)
     jt = _owner.jt

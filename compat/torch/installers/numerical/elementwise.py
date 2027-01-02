@@ -3,6 +3,7 @@
 import jittor as jt
 from jittor._core.dtypes import var_dtype_name
 from ..._dispatch_mode import _active_threads
+from ..._tf_fast import maybe_dispatch_unary_tf
 from ...amp import _autocast_fp32_call, _autocast_state
 
 from jittor._runtime.dispatch import backend_op
@@ -24,11 +25,9 @@ def exp(input):
                 if name in ("float16", "bfloat16"):
                     result = result.cast(name)
             return result
-    elif _active_threads or (_EXP_PLAIN_TYPES and type(input) not in _EXP_PLAIN_TYPES):
-        from ...wrapper_subclass import dispatch_public_op
-        handled, res = dispatch_public_op("exp", (input,), {}, exp)
-        if handled:
-            return res
+    handled, res = maybe_dispatch_unary_tf(exp, input, op_name="exp")
+    if handled:
+        return res
     from jittor._core.dtypes import dtype_name
     from ...amp import autocast_dtype
     from ...context import get_install_context
@@ -82,6 +81,9 @@ def tensor_sqrt(self):
 
 def sqrt(input, *, out=None):
     """Elementwise square root with Torch integer promotion and ``out=`` support."""
+    handled, res = maybe_dispatch_unary_tf(sqrt, input, out=out, op_name="sqrt")
+    if handled:
+        return res
     x = input
     name = var_dtype_name(x)
     if name == "bool" or name.startswith(("int", "uint")):
@@ -122,6 +124,9 @@ _I0_ASYMP_COEFFS = _i0_asymp_coeffs(15)
 
 def i0(input, *, out=None):
     """Modified Bessel function of the first kind of order 0, ``I_0(x)``."""
+    handled, res = maybe_dispatch_unary_tf(i0, input, out=out, op_name="i0")
+    if handled:
+        return res
     import math
     from . import jt
     from jittor._core.dtypes import dtype_name
@@ -165,6 +170,9 @@ def i0(input, *, out=None):
 
 def log1p(x):
     """Compute ``log(1 + x)`` elementwise."""
+    handled, res = maybe_dispatch_unary_tf(log1p, x, op_name="log1p")
+    if handled:
+        return res
     from . import (
         jt,
     )
@@ -180,6 +188,13 @@ def log1p(x):
 
 def logit(input, eps=None, *, out=None):
     """Log odds with Torch's optional clipping and boundary gradients."""
+    handled, res = maybe_dispatch_unary_tf(
+        logit, input, out=out,
+        extra_kwargs={"eps": eps} if eps is not None else None,
+        op_name="logit",
+    )
+    if handled:
+        return res
     from . import jt
     from jittor._core.dtypes import dtype_name
     from ...context import get_install_context
@@ -229,6 +244,9 @@ def logit(input, eps=None, *, out=None):
 
 def reciprocal(input, *, out=None):
     """Compute the elementwise multiplicative reciprocal."""
+    handled, res = maybe_dispatch_unary_tf(reciprocal, input, out=out, op_name="reciprocal")
+    if handled:
+        return res
     from . import jt
     from jittor._core.dtypes import dtype_name
     from jittor._runtime.dispatch import try_dispatch
@@ -318,11 +336,11 @@ def log_softmax(input, dim=_MISSING_DIM, dtype=None, **kwargs):
 
 def relu(input, **kwargs):
     """Compute elementwise rectified linear activation."""
-    if _active_threads:
-        from ...wrapper_subclass import dispatch_public_op
-        handled, result = dispatch_public_op("relu", (input,), kwargs, relu)
-        if handled:
-            return result
+    handled, result = maybe_dispatch_unary_tf(
+        relu, input, extra_kwargs=kwargs or None, op_name="relu"
+    )
+    if handled:
+        return result
     from ..nn.functional import _api_F_relu
     return _api_F_relu(input, inplace=False)
 
@@ -617,6 +635,9 @@ def _signbit_impl(input):
 
 def signbit(input):
     """Return a boolean tensor identifying negative values."""
+    handled, res = maybe_dispatch_unary_tf(signbit, input, op_name="signbit")
+    if handled:
+        return res
     from . import (
         _signbit_impl,
     )
@@ -758,6 +779,9 @@ def square(input=_SQUARE_UNSET, *, out=None, **kwargs):
         raise TypeError(f"square() got an unexpected keyword argument {unexpected!r}")
     if input is _SQUARE_UNSET:
         raise TypeError("square() missing 1 required positional argument: 'input'")
+    handled, res = maybe_dispatch_unary_tf(square, input, out=out, op_name="square")
+    if handled:
+        return res
     if not isinstance(input, jt.Var):
         raise TypeError(f"square(): argument 'input' must be Tensor, not {type(input).__name__}")
     if out is not None:
@@ -975,6 +999,9 @@ def erfcx(input, *, out=None):
 
 def erfc(input, *, out=None):
     """Complementary error function ``1 - erf(x)`` without tail cancellation."""
+    handled, res = maybe_dispatch_unary_tf(erfc, input, out=out, op_name="erfc")
+    if handled:
+        return res
     from . import jt
 
     x, out_dtype, compute = _promote_special_real(input, "erfc")
@@ -988,6 +1015,9 @@ def erfc(input, *, out=None):
 
 def log_ndtr(input, *, out=None):
     """Log of the standard normal CDF ``log(Phi(x))``, accurate on all reals."""
+    handled, res = maybe_dispatch_unary_tf(log_ndtr, input, out=out, op_name=None)
+    if handled:
+        return res
     import math
     from . import jt
 
@@ -1028,6 +1058,13 @@ def _tensor_div(self, other, *, rounding_mode=None):
 
 def round(input, *, decimals=0, out=None):
     """``torch.round`` supporting ``decimals`` and ``out=`` on CPU and CUDA."""
+    handled, res = maybe_dispatch_unary_tf(
+        round, input, out=out,
+        extra_kwargs={"decimals": decimals} if decimals != 0 else None,
+        op_name="round",
+    )
+    if handled:
+        return res
     from . import jt
     from jittor._core.dtypes import dtype_name
 
@@ -1060,6 +1097,9 @@ def _tensor_round(self, *, decimals=0):
 
 def isreal(input):
     """``torch.isreal`` / ``Tensor.isreal``: elementwise bool indicating real values."""
+    handled, res = maybe_dispatch_unary_tf(isreal, input, op_name="isreal")
+    if handled:
+        return res
     from . import jt
     from jittor._core.dtypes import dtype_name
     from ...frontend import tensor_frontend
@@ -1074,6 +1114,9 @@ def isreal(input):
 
 def conj_physical(input, *, out=None):
     """``torch.conj_physical``: physical elementwise complex conjugate (copy for real)."""
+    handled, res = maybe_dispatch_unary_tf(conj_physical, input, out=out, op_name="conj_physical")
+    if handled:
+        return res
     from . import jt
     from jittor._core.dtypes import dtype_name
     from ...frontend import tensor_frontend

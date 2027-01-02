@@ -5,9 +5,11 @@ import operator
 import warnings
 
 from ..._dispatch_mode import _active_threads, any_torch_dispatch_mode_on_stack
+from ... import _tf_fast
 from ...context import get_install_context
 from ...dtype_metadata import _torch_cpp_type_name
 
+from jittor.nn.functional.activation import sigmoid as _native_f_sigmoid
 from jittor.nn.functional.interpolation import _interpolate_antialiased
 from jittor.nn.functional.loss import (
     _ce_cast_candidate, _ce_cast_input, _checked_class_target, _check_reduction,
@@ -2439,21 +2441,57 @@ _api_F_relu.__name__ = "relu"
 
 
 def _api_F_tanh(input):
-    if _active_threads and any_torch_dispatch_mode_on_stack():
-        from ..._aten_nn_kernels import dispatch_nn_aten
-        handled, result = dispatch_nn_aten("tanh", (input,))
-        if handled:
-            return result
+    """Applies the Hyperbolic Tangent (Tanh) function element-wise."""
+    plain = _tf_fast._PLAIN_ARG_TYPES or _tf_fast.get_plain_arg_types()
+    if type(input) in plain:
+        if _active_threads and any_torch_dispatch_mode_on_stack():
+            from ..._aten_nn_kernels import dispatch_nn_aten
+            handled, result = dispatch_nn_aten("tanh", (input,))
+            if handled:
+                return result
+        return input.tanh()
+    from ...tensor_state import compatibility_owner
+    from ...wrapper_subclass import dispatch_torch_dispatch, dispatch_torch_function
+    tensor_meth = getattr(compatibility_owner(jt).Tensor, "tanh")
+    handled, res = dispatch_torch_function(tensor_meth, (input,), {})
+    if handled:
+        return res
+    handled, res = dispatch_torch_dispatch("tanh", (input,), {})
+    if handled:
+        return res
     return input.tanh()
 
 
+_api_F_tanh.__name__ = "tanh"
+_api_F_tanh.__qualname__ = "tanh"
+_api_F_tanh.__module__ = "torch.nn.functional"
+
+
 def _api_F_sigmoid(input):
-    if _active_threads and any_torch_dispatch_mode_on_stack():
-        from ..._aten_nn_kernels import dispatch_nn_aten
-        handled, result = dispatch_nn_aten("sigmoid", (input,))
-        if handled:
-            return result
+    """Applies the element-wise function Sigmoid(x) = 1 / (1 + exp(-x))."""
+    plain = _tf_fast._PLAIN_ARG_TYPES or _tf_fast.get_plain_arg_types()
+    if type(input) in plain:
+        if _active_threads and any_torch_dispatch_mode_on_stack():
+            from ..._aten_nn_kernels import dispatch_nn_aten
+            handled, result = dispatch_nn_aten("sigmoid", (input,))
+            if handled:
+                return result
+        return _native_f_sigmoid(input)
+    from ...tensor_state import compatibility_owner
+    from ...wrapper_subclass import dispatch_torch_dispatch, dispatch_torch_function
+    tensor_meth = getattr(compatibility_owner(jt).Tensor, "sigmoid")
+    handled, res = dispatch_torch_function(tensor_meth, (input,), {})
+    if handled:
+        return res
+    handled, res = dispatch_torch_dispatch("sigmoid", (input,), {})
+    if handled:
+        return res
     return input.sigmoid()
+
+
+_api_F_sigmoid.__name__ = "sigmoid"
+_api_F_sigmoid.__qualname__ = "sigmoid"
+_api_F_sigmoid.__module__ = "torch.nn.functional"
 
 
 def _api_F_logsigmoid(input):
