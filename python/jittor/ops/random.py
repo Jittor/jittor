@@ -1,5 +1,6 @@
 """Random tensor operations."""
 
+import math
 import numpy as np
 import time
 from jittor_core import Var
@@ -349,9 +350,13 @@ def multinomial(weights: Var, num_samples: int, replacement: bool=False, generat
 
 _CUDA_EAGER_HISTC = None
 _HISTC_BOUND = False
+_HISTC_FLOAT_MAX = {
+    "float32": 3.4028234663852886e+38,
+    "float64": 1.7976931348623157e+308,
+}
 
 
-def histc(input, bins, min=0., max=0.):
+def histc(input, bins=100, min=0., max=0.):
     ''' Return the histogram of the input N-d array.
 
     :param input: the input array.
@@ -373,17 +378,37 @@ def histc(input, bins, min=0., max=0.):
         _CUDA_EAGER_HISTC = getattr(_JT_MOD.core, "_cuda_eager_histc", None)
         _HISTC_BOUND = True
     jt = _JT_MOD
+    if not isinstance(input, jt.Var):
+        raise TypeError(f"histc(): argument 'input' (position 1) must be Tensor, not {type(input).__name__}")
+    if isinstance(bins, bool) or not isinstance(bins, int):
+        raise TypeError(f"histc(): argument 'bins' (position 2) must be int, not {type(bins).__name__}")
     if bins <= 0:
         raise RuntimeError(f"bins must be > 0, but got {bins}")
     min_f = float(min)
     max_f = float(max)
+    dt_name = _dtype_name(input.dtype)
     if min_f == max_f:
         if input.numel() > 0:
-            min_f = float(input.min().item())
-            max_f = float(input.max().item())
-        if min_f == max_f:
+            if dt_name in ("float16", "bfloat16", "float32", "float64") and bool(jt.isnan(input).any().item()):
+                min_f = float("nan")
+                max_f = float("nan")
+            else:
+                min_f = float(input.min().item())
+                max_f = float(input.max().item())
+            if min_f == max_f:
+                if math.isfinite(min_f):
+                    min_f = min_f - 1.0
+                    max_f = max_f + 1.0
+                elif math.isinf(min_f) and dt_name in _HISTC_FLOAT_MAX:
+                    if min_f > 0:
+                        min_f = _HISTC_FLOAT_MAX[dt_name]
+                    else:
+                        max_f = -_HISTC_FLOAT_MAX[dt_name]
+        elif math.isfinite(min_f):
             min_f = min_f - 1.0
             max_f = max_f + 1.0
+    if not (math.isfinite(min_f) and math.isfinite(max_f)):
+        raise RuntimeError(f"torch.histc: range of [{min_f:g}, {max_f:g}] is not finite")
     if min_f >= max_f:
         raise ValueError("histc: min must be less than max")
     if _CUDA_EAGER_HISTC is not None:
@@ -395,10 +420,23 @@ def histc(input, bins, min=0., max=0.):
     if fast_histc is not None:
         return fast_histc
     from .._core.var import device_scope_like
-    with device_scope_like(input):
+    with device_scope_like(input), jt.no_grad():
+        flat = (
+            input
+            if input.ndim == 1 and input._storage_is_contiguous()
+            else jt.contiguous(input).reshape(-1)
+        )
+        if flat.numel() == 0:
+            return jt.zeros([bins], dtype=input.dtype)
+        calc_dt = "float64" if dt_name in ("float64", "int64") else "float32"
+        flat_c = flat if dt_name == calc_dt else flat.cast(calc_dt)
         bin_length = (max_f - min_f) / bins
-        histc = jt.floor((input[jt.logical_and(input >= min_f, input < max_f)] - min_f) / bin_length).int().reshape(-1)
-        ones = histc.cast(input.dtype) * 0.0 + 1.0
-        hist = ones.reindex_reduce("add", [bins,], ["@e0(i0)"], extras=[histc])
-        hist[-1] += input[input == max_f].shape[0]
-        return hist
+        in_range = jt.logical_and(flat >= min_f, flat < max_f)
+        eq_max = flat == max_f
+        valid = jt.logical_or(in_range, eq_max)
+        safe_val = jt.ternary(in_range, flat_c, min_f)
+        raw_idx = jt.floor((safe_val - min_f) / bin_length).int()
+        clamped = jt.minimum(jt.maximum(raw_idx, 0), bins - 1)
+        idx = jt.ternary(eq_max, bins - 1, clamped).stop_fuse()
+        weights = valid.cast(input.dtype)
+        return weights.reindex_reduce("add", [bins], ["@e0(i0)"], extras=[idx])

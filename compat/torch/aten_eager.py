@@ -443,6 +443,9 @@ def _aten_to(torch, name, function, x, kwargs):
 
 def aten_eager_call(torch_mod, name, function, args, kwargs, overload="default"):
     """Execute an eager ATen overload, writing to its caller-owned destinations."""
+    if name == "histc":
+        from .installers.op_contracts import _histc_impl
+        return _histc_impl(args, kwargs, from_aten=True)
     if overload == "out" and name in _NATIVE_OUTPUTS:
         from .installers.core import _write_tensor_out
         inner_kw = dict(kwargs)
