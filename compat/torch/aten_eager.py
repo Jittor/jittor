@@ -511,6 +511,26 @@ def _aten_result(torch_mod, name, function, args, kwargs, overload):
         if overload == "str":
             return args[0].split(*args[1:], **kwargs)
         return list(function(*args, **kwargs))
+    if name == "unbind":
+        if overload == "Dimname":
+            dim_name = args[1] if len(args) > 1 else kwargs.get("dim")
+            if not isinstance(dim_name, str):
+                raise RuntimeError(
+                    "aten::unbind() Expected a value of type 'str' for argument 'dim' "
+                    "but instead found type %r." % (type(dim_name).__name__,)
+                )
+            names = getattr(args[0], "names", None)
+            if names is not None and dim_name in names:
+                if names.count(dim_name) > 1:
+                    raise RuntimeError(
+                        "Name %r is ambiguous in Tensor%s." % (dim_name, list(names))
+                    )
+                return list(function(args[0], names.index(dim_name)))
+            actual_names = list(names) if names is not None else [None] * args[0].ndim
+            raise RuntimeError(
+                "Name %r not found in Tensor%s." % (dim_name, actual_names)
+            )
+        return list(function(*args, **kwargs))
     if name == "zero":
         return torch_mod.zeros_like(args[0])
     if name == "embedding_bag":

@@ -867,10 +867,46 @@ def _validate_torch_backend(backend, check_availability=True):
     return name if ":" not in raw else raw.lower()
 
 
+def _validate_active_backend(world_group, backend_name):
+    """Verify an explicit backend matches the active native communicator."""
+    active_backend = world_group._get_backend_name()
+    if backend_name is not None and not _backend_matches_active(
+        backend_name, active_backend
+    ):
+        raise RuntimeError(
+            "requested torch.distributed backend {} does not match "
+            "active Jittor backend {}".format(
+                backend_name, active_backend))
+    return active_backend
+
+
+def _resolve_env_init_method(init_method, rank_arg, world_arg):
+    """Resolve an ``env://`` init_method for an active/owned native runtime without opening a store."""
+    from urllib.parse import parse_qs, urlparse
+    parsed = urlparse(str(init_method))
+    if parsed.scheme != "env":
+        return None
+    query = parse_qs(parsed.query)
+    if rank_arg is not None and int(rank_arg) != -1:
+        resolved_rank = int(rank_arg)
+    else:
+        resolved_rank = _extract_rdv_int(None, query.get("rank"), "RANK")
+        if resolved_rank is None:
+            resolved_rank = _distributed_rank()
+    if world_arg is not None and int(world_arg) != -1:
+        resolved_world = int(world_arg)
+    else:
+        resolved_world = _extract_rdv_int(None, query.get("world_size"), "WORLD_SIZE")
+        if resolved_world is None:
+            resolved_world = _distributed_world_size()
+    return resolved_rank, resolved_world, bool(query.get("rank"))
+
+
 def _register_world(context, store, backend_name=None):
     state = context["state"]
     world = context["world_group"]
     state["initialized"] = True
+    state["explicit_init"] = True
     state["store"] = store
     world._compat_destroyed = False
     world._compat_destroyed_backend = None
@@ -895,15 +931,15 @@ def _register_world(context, store, backend_name=None):
 def _init_process_group(*args, **kwargs):
     _context = get_install_context(jt).state["distributed_api"]
     state = _context['state']
-    if state["initialized"]:
+    if state.get("explicit_init", state["initialized"]):
         raise ValueError("trying to initialize the default process group twice!")
     world_group = _context['world_group']
-    rank_arg = kwargs.get("rank", -1)
-    world_arg = kwargs.get("world_size", -1)
+    rank_arg = kwargs.get("rank", args[4] if len(args) > 4 else -1)
+    world_arg = kwargs.get("world_size", args[3] if len(args) > 3 else -1)
     init_method = kwargs.get(
         "init_method", args[1] if len(args) > 1 else None
     )
-    store = kwargs.get("store")
+    store = kwargs.get("store", args[5] if len(args) > 5 else None)
     if store is not None and init_method is not None:
         raise ValueError("init_process_group accepts store or init_method, not both")
     backend = kwargs.get("backend", args[0] if args else None)
@@ -911,14 +947,37 @@ def _init_process_group(*args, **kwargs):
     backend_name = str(backend).lower() if backend is not None else None
     gloo_requested = _process_group._is_gloo_request(backend_name)
     owned_backend = getattr(world_group, "_compat_destroyed_backend", None)
-    if init_method is not None:
+    native_active = _native_distributed_active()
+    if (owned_backend is not None and backend_name is not None
+            and not _backend_matches_active(backend_name, owned_backend)):
+        raise RuntimeError(
+            "cannot switch distributed backend from {} to {} while the "
+            "launcher communicator remains process-owned".format(
+                owned_backend, backend_name))
+    if native_active:
+        _validate_active_backend(world_group, backend_name)
+    created_store = False
+    has_explicit_rank = rank_arg is not None and int(rank_arg) != -1
+    has_explicit_world = world_arg is not None and int(world_arg) != -1
+    explicit_rank = has_explicit_rank
+    env_adopted = (
+        _resolve_env_init_method(init_method, rank_arg, world_arg)
+        if (init_method is not None and (native_active or owned_backend is not None))
+        else None
+    )
+    if env_adopted is not None:
+        requested_rank, requested_world_size, query_has_rank = env_adopted
+        explicit_rank = explicit_rank or query_has_rank
+    elif init_method is not None:
         store, requested_rank, requested_world_size = next(
             _rendezvous(
                 init_method, rank=rank_arg, world_size=world_arg,
                 timeout=kwargs.get("timeout"),
             )
         )
-    elif (store is None and not _native_distributed_active()
+        created_store = store is not None
+        explicit_rank = True
+    elif (store is None and not native_active
           and owned_backend is None and gloo_requested):
         store, requested_rank, requested_world_size = next(
             _rendezvous(
@@ -926,92 +985,105 @@ def _init_process_group(*args, **kwargs):
                 timeout=kwargs.get("timeout"),
             )
         )
+        created_store = store is not None
     else:
-        requested_world_size = int(
-            os.environ.get("WORLD_SIZE", 1)
-            if int(world_arg) < 0 else world_arg
-        )
-        requested_rank = int(
-            os.environ.get("RANK", 0) if int(rank_arg) < 0 else rank_arg
-        )
-    if owned_backend is not None:
-        if (backend_name is not None
-                and not _backend_matches_active(backend_name, owned_backend)):
+        if has_explicit_world:
+            requested_world_size = int(world_arg)
+        elif "WORLD_SIZE" in os.environ:
+            requested_world_size = int(os.environ["WORLD_SIZE"])
+        elif native_active or owned_backend is not None:
+            requested_world_size = _distributed_world_size()
+        else:
+            requested_world_size = 1
+        if has_explicit_rank:
+            requested_rank = int(rank_arg)
+        elif "RANK" in os.environ:
+            requested_rank = int(os.environ["RANK"])
+        elif native_active or owned_backend is not None:
+            requested_rank = _distributed_rank()
+        else:
+            requested_rank = 0
+    registered = False
+    try:
+        if owned_backend is not None:
+            _process_group.init_process_group(
+                backend=owned_backend, store=store, init_method=None,
+                rank=requested_rank, world_size=requested_world_size,
+                timeout=kwargs.get("timeout"),
+            )
+            validated_backend = owned_backend
+        if gloo_requested and not _native_distributed_active():
+            _process_group.init_process_group(
+                backend="gloo",
+                store=store,
+                init_method=None,
+                rank=requested_rank,
+                world_size=requested_world_size,
+                timeout=kwargs.get("timeout"),
+            )
+            _register_world(_context, _process_group.get_default_store(), "gloo")
+            registered = True
+            return None
+        timeout = kwargs.get("timeout", args[2] if len(args) > 2 else None)
+        device_id = kwargs.get("device_id", args[8] if len(args) > 8 else None)
+        explicit_device_index = None
+        if device_id is not None:
+            target_ns = get_install_context(jt).target_namespace
+            dev_obj = target_ns.device(device_id)
+            if dev_obj.type == "cuda" and dev_obj.index is not None:
+                target_ns.cuda.set_device(dev_obj)
+                explicit_device_index = int(dev_obj.index)
+        bootstrapped = False
+        if requested_world_size > 1 and not _native_distributed_active():
+            bootstrapped = _bootstrap_native_distributed(
+                requested_rank, requested_world_size, backend=backend,
+                store=store, explicit_device_index=explicit_device_index,
+            )
+        if requested_world_size > 1 and not _native_distributed_active():
             raise RuntimeError(
-                "cannot switch distributed backend from {} to {} while the "
-                "launcher communicator remains process-owned".format(
-                    owned_backend, backend_name))
-        _process_group.init_process_group(
-            backend=owned_backend, store=store, init_method=None,
-            rank=requested_rank, world_size=requested_world_size,
-            timeout=kwargs.get("timeout"),
-        )
-        validated_backend = owned_backend
-    if gloo_requested and not _native_distributed_active():
-        _process_group.init_process_group(
-            backend="gloo",
-            store=store,
-            init_method=None,
-            rank=requested_rank,
-            world_size=requested_world_size,
-            timeout=kwargs.get("timeout"),
-        )
-        _register_world(_context, _process_group.get_default_store(), "gloo")
+                "multi-rank torch.distributed requires launching Jittor with "
+                "jittor.distributed.launch or explicit dynamic bootstrap"
+            )
+        final_backend = validated_backend
+        if _native_distributed_active():
+            active_backend = _validate_active_backend(world_group, backend_name)
+            if requested_world_size not in (1, _distributed_world_size()):
+                raise RuntimeError("torch/Jittor distributed world-size mismatch")
+            if explicit_rank and requested_rank != _distributed_rank():
+                raise RuntimeError("torch/Jittor distributed rank mismatch")
+            if active_backend and active_backend != "undefined":
+                final_backend = active_backend
+        else:
+            _process_group._STATE.update({
+                "initialized": True,
+                "destroyed": False,
+                "backend": final_backend,
+                "rank": requested_rank,
+                "world_size": requested_world_size,
+                "store": store,
+            })
+        _register_world(_context, store, final_backend)
+        registered = True
+        state.pop("nccl_barrier", None)
+        state.pop("nccl_barrier_sequence", None)
+        if bootstrapped and store is not None and _api_dist_get_backend() == "nccl":
+            uid = store.get(jt.compile_extern.NCCL_WORLD_UNIQUE_ID_KEY)
+            barrier_store = PrefixStore("jittor/torch/nccl/barrier/" + bytes(uid).hex(), store)
+            state["nccl_barrier"] = (barrier_store, timeout)
+            state["nccl_barrier_sequence"] = 0
         return None
-    timeout = kwargs.get("timeout", args[2] if len(args) > 2 else None)
-    device_id = kwargs.get("device_id", args[8] if len(args) > 8 else None)
-    explicit_device_index = None
-    if device_id is not None:
-        target_ns = get_install_context(jt).target_namespace
-        dev_obj = target_ns.device(device_id)
-        if dev_obj.type == "cuda" and dev_obj.index is not None:
-            target_ns.cuda.set_device(dev_obj)
-            explicit_device_index = int(dev_obj.index)
-    bootstrapped = False
-    if requested_world_size > 1 and not _native_distributed_active():
-        bootstrapped = _bootstrap_native_distributed(
-            requested_rank, requested_world_size, backend=backend,
-            store=store, explicit_device_index=explicit_device_index,
-        )
-    if requested_world_size > 1 and not _native_distributed_active():
-        raise RuntimeError(
-            "multi-rank torch.distributed requires launching Jittor with "
-            "jittor.distributed.launch or explicit dynamic bootstrap"
-        )
-    final_backend = validated_backend
-    if _native_distributed_active():
-        active_backend = world_group._get_backend_name()
-        if backend_name is not None and not _backend_matches_active(
-            backend_name, active_backend
-        ):
-            raise RuntimeError(
-                "requested torch.distributed backend {} does not match "
-                "active Jittor backend {}".format(
-                    backend_name, active_backend))
-        if requested_world_size not in (1, _distributed_world_size()):
-            raise RuntimeError("torch/Jittor distributed world-size mismatch")
-        if "rank" in kwargs and requested_rank != _distributed_rank():
-            raise RuntimeError("torch/Jittor distributed rank mismatch")
-        if active_backend and active_backend != "undefined":
-            final_backend = active_backend
-    else:
-        _process_group._STATE.update({
-            "initialized": True,
-            "destroyed": False,
-            "backend": final_backend,
-            "rank": requested_rank,
-            "world_size": requested_world_size,
-            "store": store,
-        })
-    _register_world(_context, store, final_backend)
-    state.pop("nccl_barrier", None)
-    state.pop("nccl_barrier_sequence", None)
-    if bootstrapped and store is not None and _api_dist_get_backend() == "nccl":
-        uid = store.get(jt.compile_extern.NCCL_WORLD_UNIQUE_ID_KEY)
-        barrier_store = PrefixStore("jittor/torch/nccl/barrier/" + bytes(uid).hex(), store)
-        state["nccl_barrier"] = (barrier_store, timeout)
-        state["nccl_barrier_sequence"] = 0
-    return None
+    finally:
+        if created_store and not registered and store is not None:
+            close = getattr(store, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except (OSError, RuntimeError) as close_exc:
+                    swallowed(
+                        "torch/installers/distributed.py _init_process_group: "
+                        "close rendezvous store after failure",
+                        close_exc,
+                    )
 
 
 def _destroy_process_group(group=None):
@@ -1053,6 +1125,7 @@ def _destroy_process_group(group=None):
             close()
     state["store"] = None
     state["initialized"] = False
+    state["explicit_init"] = False
     world_group._compat_destroyed = False
     world_group._compat_destroyed_backend = (
         active_backend if active_backend in ("hccl", "nccl", "mpi") else None)
@@ -2413,7 +2486,10 @@ def _install_distributed(g, registry=None):
     # a synthetic module in the registry alone cannot provide that entry point.
     dist.__path__ = [os.path.join(os.path.dirname(__file__), "..", "distributed_cli")]
     init_active = _native_distributed_active()
-    state = {"initialized": init_active, "store": None}
+    # Keep state["initialized"] aligned with launcher-owned runtime activation
+    # while tracking explicit init_process_group() calls separately so user code
+    # under jtrun/MPI/HCCL can adopt WORLD once and a second call raises ValueError.
+    state = {"initialized": init_active, "explicit_init": False, "store": None}
     world_group = _process_group.get_default_group()
     pg_map = {world_group: (world_group._get_backend_name(),)} if init_active else {}
     get_install_context(g).state["distributed_api"] = MappingProxyType({

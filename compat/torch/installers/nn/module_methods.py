@@ -21,6 +21,7 @@ from jittor.backends.cuda.kernels.nn.rms_norm_cuda import (
     _rms_norm_weightless_cuda,
 )
 from ...context import get_install_context, registry_for
+from ...nn_adoption import is_parameter_slot
 from ...fidelity import Fidelity, register_fidelity
 from ...parameter_containers import ParameterDictAdapter, ParameterListAdapter
 from ...nested import _torch_register_leaf
@@ -860,9 +861,13 @@ def _apply_loaded_parameters(self, state_dict, assign, recurse=True, *, _synced=
                 if owner is not None and leaf is not None:
                     assigned = value
                     if (param_cls is not None
-                            and isinstance(target, param_cls)
+                            and is_parameter_slot(owner.__dict__, leaf, target, param_cls)
                             and isinstance(value, jt.Var)):
-                        target_requires_grad = bool(target.requires_grad)
+                        target_requires_grad = (
+                            bool(target.requires_grad)
+                            if hasattr(target, "requires_grad")
+                            else bool(value.requires_grad)
+                        )
                         if not isinstance(value, param_cls):
                             assigned = param_cls(value, requires_grad=target_requires_grad)
                         else:
