@@ -77,8 +77,10 @@ def _fused_activation(x, act, *, inplace=False):
     """``act(x)`` from the pass that makes ``x``, if that pass offered it."""
     entry = getattr(x, "__dict__", {}).get("_fuse_activation")
     if entry is not None and entry[0] == x.id and not x.is_finished:
-        _RESIDUAL_OFFERS.pop(entry[0], None)
-        return entry[1](act)
+        fused = entry[1](act)
+        if fused is not None:
+            _RESIDUAL_OFFERS.pop(entry[0], None)
+            return fused
     # ROCm's native Linear shortcut returns an ordinary lazy tensor without
     # Python attributes. Its provider defers the single-consumer check until
     # execution planning, when subsequent residual uses are visible.
@@ -120,9 +122,9 @@ def _fused_activation(x, act, *, inplace=False):
         offer = _RESIDUAL_OFFERS.get(y.id)
         if offer is None or offer[1] != storage:
             continue
-        del _RESIDUAL_OFFERS[y.id]
         fused = offer[0](act, r, True) if storage else offer[0](act, r)
         if fused is not None:
+            _RESIDUAL_OFFERS.pop(y.id, None)
             return fused
     return None
 
@@ -700,6 +702,9 @@ def hardswish(x):
         x \\cdot (x + 3) / 6, & \\text{otherwise}
         \\end{cases}
     '''
+    fused = _fused_activation(x, "hardswish")
+    if fused is not None:
+        return fused
     res = _BACKEND_UNARY_EXT(x, 28, 0.0, 0.0, 0)
     if res is not None:
         return res

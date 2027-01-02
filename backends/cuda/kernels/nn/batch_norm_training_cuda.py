@@ -162,6 +162,10 @@ def _per_channel(channels):
 _ACTIVATIONS = {
     "": ("return z;", "return gs;"),
     "relu": ("return z > 0.0f ? z : 0.0f;", "return z > 0.0f ? gs : 0.0f;"),
+    "hardswish": (
+        "if (::isnan(z)) return z; if (z <= -3.0f) return 0.0f; if (z >= 3.0f) return z; return z * (z + 3.0f) * (1.0f / 6.0f);",
+        "if (z <= -3.0f) return 0.0f; if (z >= 3.0f) return gs; return gs * ((2.0f * z + 3.0f) * (1.0f / 6.0f));",
+    ),
 }
 
 
@@ -833,7 +837,7 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
             y = apply(x, coef, r)
             self.output = y if residual else None
             self.stats_given = len(stats)
-            self.saved = x, mean, rstd, weight, coef
+            self.saved = (x, mean, rstd, weight, coef, bias) if (act and not residual) else (x, mean, rstd, weight, coef)
             self._eps = float(eps)
             # The statistics the step computed anyway, for the running
             # buffers; outside the tape, like the buffers themselves.
@@ -843,7 +847,11 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
             return y
 
         def grad(self, grad_y):
-            x, mean, rstd, weight, fcoef = self.saved
+            if act and not residual:
+                x, mean, rstd, weight, fcoef, bias = self.saved
+            else:
+                x, mean, rstd, weight, fcoef = self.saved
+                bias = None
             if residual:
                 # relu's gradient, from the output; the residual's is the same.
                 grad_y = grad_y * (self.output > 0.0).cast(grad_y.dtype)
@@ -861,6 +869,19 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
                     w_view = weight.reshape((1, int(weight.shape[0])) + (1,) * (x.ndim - 2))
                 else:
                     w_view = weight
+                if act and not residual:
+                    b_view = (
+                        bias.reshape((1, int(bias.shape[0])) + (1,) * (x.ndim - 2))
+                        if isinstance(bias, jt.Var) else bias
+                    )
+                    z_graph = xhat * w_view + b_view
+                    if act == "relu":
+                        grad_y = grad_y * (z_graph > 0.0).cast(grad_y.dtype)
+                    elif act == "hardswish":
+                        mid = grad_y * ((2.0 * z_graph + 3.0) * (1.0 / 6.0))
+                        grad_y = jt.ternary(
+                            z_graph <= -3.0, 0.0, jt.ternary(z_graph >= 3.0, grad_y, mid)
+                        )
                 weighted = grad_y * w_view
                 mean_g = jt.mean(weighted, dims=dims, keepdims=True)
                 mean_gx = jt.mean(weighted * xhat, dims=dims, keepdims=True)
