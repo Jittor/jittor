@@ -150,3 +150,52 @@ def test_grad_enabled_mutating_non_grad_buffer_after_trainable_read_raises(devic
         buf.add_(1.0)
         with pytest.raises(RuntimeError, match="modified by an inplace operation"):
             y2.sum().backward()
+
+
+def test_grad_enabled_lazy_new_empty_bernoulli_div_defers_without_sync(device, monkeypatch):
+    """When new_empty takes the lazy EmptyOp fallback (e.g. while async CUDA work
+    is in flight), it must construct EmptyOp under no_grad without a detach clone
+    so bernoulli_() and div_() both stay deferred with zero Var.sync() calls."""
+    import jittor.compat.torch.installers.tensor.method_api as ma
+
+    orig_defer = jt.core._try_defer_unaliased_inplace
+    defer_hits = []
+
+    def observe_defer(target, source, fresh_result=False, fresh_basic_result=False):
+        res = orig_defer(target, source, fresh_result, fresh_basic_result)
+        defer_hits.append(bool(res))
+        return res
+
+    with torch.enable_grad():
+        x = torch.randn((8, 4, 4, 6), device=device, requires_grad=True)
+        # Force the lazy EmptyOp path (simulating async_exec_inflight != 0).
+        monkeypatch.setattr(ma, "_CUDA_FAST_EMPTY", None)
+        monkeypatch.setattr(jt.core, "_try_defer_unaliased_inplace", observe_defer)
+        calls = _count_global_sync(monkeypatch)
+
+        raw = x.new_empty((8, 1, 1, 1))
+        assert raw._producer_name() == "empty"
+        assert not raw.requires_grad
+
+        mask = raw.bernoulli_(0.75)
+        if device == "cuda":
+            assert defer_hits == [True]
+            assert not mask._mem_ptr_now
+
+        mask.div_(0.75)
+        if device == "cuda":
+            assert defer_hits == [True, True]
+            assert not mask._mem_ptr_now
+
+        out = x * mask
+        out.sum().backward()
+        assert not calls
+
+        mask_np = mask.detach().cpu().numpy()
+        assert np.all(np.isclose(mask_np, 0.0) | np.isclose(mask_np, 1.0 / 0.75))
+        np.testing.assert_allclose(
+            x.grad.detach().cpu().numpy(),
+            np.broadcast_to(mask_np, x.shape),
+            atol=1e-6,
+            rtol=1e-6,
+        )

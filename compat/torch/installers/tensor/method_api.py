@@ -6,6 +6,7 @@ import contextlib
 import operator
 from jittor.ops.tensor_protocol import __contains__ as _native_contains
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.var import device_scope_like as _device_scope_like
 from ...frontend import check_meta_binary_devices as _check_meta_binary_devices
 from ..._dispatch_mode import _active_threads, any_torch_dispatch_mode_on_stack
 from ...context import get_install_context
@@ -2109,7 +2110,7 @@ def _resolve_size(size, kw):
     return size
 
 
-def _new_finish(v, device=None, requires_grad=False):
+def _new_finish(v, device=None, requires_grad=False, *, fresh_leaf=False):
     if _owner._device_is_cpu(device):
         v = _owner._make_cpu_resident(v)
     elif _owner._device_is_cuda(device):
@@ -2119,10 +2120,17 @@ def _new_finish(v, device=None, requires_grad=False):
     # new_* factories create detached leaves independently of the source's
     # gradient policy. Native empty() is a trainable leaf by default, unlike
     # Torch's new_empty(); leaving it so rejects DropPath's bernoulli_().
-    v = v.detach()
+    # Fresh inputless creation ops (empty/zeros/ones/full) can stop_grad()
+    # directly instead of wrapping in a clone op via detach(), preserving
+    # EmptyOp identity for deferred in-place writes (e.g. DropPath).
     if requires_grad:
+        v = v.detach()
         v.requires_grad_(True)
         _owner._torch_register_leaf(v)
+    elif fresh_leaf:
+        v.stop_grad()
+    else:
+        v = v.detach()
     return v
 
 
@@ -2146,13 +2154,20 @@ def _new(self, *args, device=None):
 
 def _new_ones(self, *size, dtype=None, device=None, requires_grad=False, **kw):
     dt = _dtype_arg(dtype, "new_ones") if dtype is not None else _jittor_dtype_name(self.dtype)
+    shp = _norm_size(_resolve_size(size, kw))
     with _new_scope(self, device):
-        return _new_finish(_owner.jt.ones(_norm_size(_resolve_size(size, kw)), dt), device, requires_grad)
+        if requires_grad:
+            out = _owner.jt.ones(shp, dt)
+        else:
+            with _owner.jt.no_grad():
+                out = _owner.jt.ones(shp, dt)
+        return _new_finish(out, device, requires_grad, fresh_leaf=True)
 
 
 def _resolve_new_cuda_dev_id(self, device):
     if device is None:
-        if self.placement_backend == 1 and self.location() != "cpu":
+        pb = self.placement_backend
+        if (pb == 1 or (pb < 0 and _owner.jt.flags.use_cuda)) and self.location() != "cpu":
             dev_id = int(self.device_id)
             return -1 if dev_id < 0 else dev_id
         return None
@@ -2188,8 +2203,14 @@ def _new_zeros(self, *size, dtype=None, device=None, requires_grad=False, **kw):
                 )
                 if out is not None:
                     return out
+    shp = _norm_size(_resolve_size(size, kw))
     with _new_scope(self, device):
-        return _new_finish(_owner.jt.zeros(_norm_size(_resolve_size(size, kw)), dt), device, requires_grad)
+        if requires_grad:
+            out = _owner.jt.zeros(shp, dt)
+        else:
+            with _owner.jt.no_grad():
+                out = _owner.jt.zeros(shp, dt)
+        return _new_finish(out, device, requires_grad, fresh_leaf=True)
 
 
 def _new_full(self, size, fill_value, dtype=None, device=None, requires_grad=False, **kw):
@@ -2198,7 +2219,12 @@ def _new_full(self, size, fill_value, dtype=None, device=None, requires_grad=Fal
     # x.new_full(x.shape, v)); both are iterable with __len__.
     shp = tuple(int(s) for s in size) if hasattr(size, "__len__") else (int(size),)
     with _new_scope(self, device):
-        return _new_finish(_owner.jt.full(shp, fill_value, dt), device, requires_grad)
+        if requires_grad:
+            out = _owner.jt.full(shp, fill_value, dt)
+        else:
+            with _owner.jt.no_grad():
+                out = _owner.jt.full(shp, fill_value, dt)
+        return _new_finish(out, device, requires_grad, fresh_leaf=True)
 
 
 def _new_empty(self, *size, dtype=None, device=None, requires_grad=False, **kw):
@@ -2219,8 +2245,14 @@ def _new_empty(self, *size, dtype=None, device=None, requires_grad=False, **kw):
                 )
                 if out is not None:
                     return out
+    shp = _norm_size(_resolve_size(size, kw))
     with _new_scope(self, device):
-        return _new_finish(_owner.jt.empty(_norm_size(_resolve_size(size, kw)), dt), device, requires_grad)
+        if requires_grad:
+            out = _owner.jt.empty(shp, dt)
+        else:
+            with _owner.jt.no_grad():
+                out = _owner.jt.empty(shp, dt)
+        return _new_finish(out, device, requires_grad, fresh_leaf=True)
 
 
 def _coerce_new_tensor_data(v):
@@ -6836,9 +6868,12 @@ def _api_normal(self, mean=0.0, std=1.0, generator=None):
     return _random_inplace(self, _normal_values, mean, std, generator=generator)
 
 
-def _bernoulli_values(tensor, p=0.5, generator=None):
+_VMAP_RANDOMNESS = None
+
+
+def _bernoulli_values(tensor, p=0.5, generator=None, *, _raw_ok=False):
     """Adapt Bernoulli probabilities to the existing device RNG and writer."""
-    from jittor._core.var import device_scope_like
+    global _VMAP_RANDOMNESS
     dtype = _jittor_dtype_name(tensor.dtype)
     floating = ("float16", "bfloat16", "float32", "float64")
     if dtype.startswith("complex"):
@@ -6858,8 +6893,25 @@ def _bernoulli_values(tensor, p=0.5, generator=None):
         if not 0.0 <= p <= 1.0:
             raise RuntimeError("bernoulli_ expects p to be in [0, 1], but got p=%s" % p)
         compute_dtype = "float64" if dtype == "float64" else "float32"
+    if (_raw_ok and generator is None and not probability_tensor
+            and not getattr(tensor, "_is_meta", False)
+            and not any_torch_dispatch_mode_on_stack()):
+        if _VMAP_RANDOMNESS is None:
+            from ..numerical.batching import current_vmap_randomness as _VMAP_RANDOMNESS
+        if _VMAP_RANDOMNESS() == "error":
+            raise RuntimeError(
+                "vmap: called random operation while in randomness error mode. "
+                "Please use the 'randomness' argument to vmap to specify a randomness "
+                "mode ('same' or 'different')."
+            )
+        with _device_scope_like(tensor), _owner.jt.no_grad():
+            uniform = _owner.jt.random(tuple(tensor.shape), compute_dtype, "uniform")
+            value = (uniform <= 1 if p == 1.0 else uniform < p)
+            if dtype != "bool":
+                value = value.cast(dtype)
+        return value
     target = get_install_context(_owner.jt).target_namespace
-    with device_scope_like(tensor), _owner.jt.no_grad():
+    with _device_scope_like(tensor), _owner.jt.no_grad():
         if generator is not None:
             from ..factories import _native_generator
             native = _native_generator(generator)
@@ -6871,15 +6923,18 @@ def _bernoulli_values(tensor, p=0.5, generator=None):
         uniform = target.rand(tuple(tensor.shape), dtype=getattr(target, compute_dtype), device=tensor.device, generator=generator)
         value = (((uniform < probabilities) | (probabilities == 1)) if probability_tensor else (uniform <= 1 if p == 1 else uniform < p)).cast(dtype)
     if probability_tensor and dtype in floating and p.requires_grad and not _owner.jt.flags.no_grad:
-        with device_scope_like(tensor), _owner.jt.no_grad():
+        with _device_scope_like(tensor), _owner.jt.no_grad():
             mask = _owner.jt.zeros(tensor.shape, "bool")
         value = _owner.jt.ternary(mask, p.broadcast(tensor.shape), value).cast(dtype)
     return value
 
 _BERNOULLI_UNSET = object()
 
+def _bernoulli_values_raw(tensor, p=0.5, generator=None):
+    return _bernoulli_values(tensor, p, generator=generator, _raw_ok=True)
+
 def _api_bernoulli(self, p=0.5, *, generator=None):
-    return _random_inplace(self, _bernoulli_values, p, generator=generator)
+    return _random_inplace(self, _bernoulli_values_raw, p, generator=generator)
 
 def _api_bernoulli_out(self, p=_BERNOULLI_UNSET, *, generator=None):
     if p is _BERNOULLI_UNSET:
