@@ -43,6 +43,39 @@ class AudioSamples:
         return float(self.data.shape[-1]) / float(self.sample_rate)
 
 
+def _read_file_like_bytes(source):
+    """Read bytes from a file-like object, restoring cursor only when seekable."""
+    can_seek = True
+    if hasattr(source, "seekable"):
+        try:
+            can_seek = bool(source.seekable())
+        except (OSError, io.UnsupportedOperation):
+            can_seek = False
+    pos = None
+    if can_seek and hasattr(source, "tell"):
+        try:
+            pos = source.tell()
+        except (OSError, io.UnsupportedOperation):
+            pos = None
+    raw = source.read()
+    if pos is not None and hasattr(source, "seek"):
+        try:
+            source.seek(pos)
+        except (OSError, io.UnsupportedOperation):
+            return raw
+    return raw
+
+
+def _tensor_to_numpy(obj, *, dtype=None) -> np.ndarray:
+    """Convert a tensor/array-like object safely via detach().cpu().numpy()."""
+    if hasattr(obj, "detach"):
+        obj = obj.detach()
+    if hasattr(obj, "cpu"):
+        obj = obj.cpu()
+    arr = obj.numpy() if hasattr(obj, "numpy") else obj
+    return np.asarray(arr, dtype=dtype) if dtype is not None else np.asarray(arr)
+
+
 def _load_raw_bytes(source) -> tuple:
     """Return ``(raw_bytes, path_str_or_none)`` from any torchcodec source."""
     if isinstance(source, (str, os.PathLike)):
@@ -52,15 +85,12 @@ def _load_raw_bytes(source) -> tuple:
     if isinstance(source, (bytes, bytearray, memoryview)):
         return bytes(source), None
     if hasattr(source, "read"):
-        pos = source.tell() if hasattr(source, "tell") else None
-        raw = source.read()
-        if pos is not None and hasattr(source, "seek"):
-            source.seek(pos)
+        raw = _read_file_like_bytes(source)
         if isinstance(raw, (bytes, bytearray, memoryview)):
             return bytes(raw), getattr(source, "name", None)
         raise TypeError("file-like audio source must yield bytes")
     if hasattr(source, "numpy"):
-        arr = np.asarray(source.numpy(), dtype=np.uint8)
+        arr = _tensor_to_numpy(source, dtype=np.uint8)
         return arr.tobytes(), None
     if isinstance(source, np.ndarray):
         return np.asarray(source, dtype=np.uint8).tobytes(), None
@@ -154,7 +184,7 @@ def _resample_audio(arr: np.ndarray, src_sr: int, dst_sr: Optional[int]) -> tupl
 def _to_torch_tensor(arr: np.ndarray):
     import torch
 
-    return torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32))
+    return torch.from_numpy(np.array(arr, dtype=np.float32, copy=True, order="C"))
 
 
 class AudioDecoder:
@@ -204,10 +234,16 @@ class AudioDecoder:
         stop_seconds: Optional[float] = None,
     ) -> AudioSamples:
         start = float(start_seconds)
-        if stop_seconds is not None and float(stop_seconds) < start:
-            raise ValueError(
-                f"stop_seconds ({stop_seconds}) must be >= start_seconds ({start_seconds})"
-            )
+        if not math.isfinite(start):
+            raise ValueError(f"start_seconds must be finite, got {start_seconds!r}")
+        if stop_seconds is not None:
+            stop = float(stop_seconds)
+            if not math.isfinite(stop):
+                raise ValueError(f"stop_seconds must be finite, got {stop_seconds!r}")
+            if stop < start:
+                raise ValueError(
+                    f"stop_seconds ({stop_seconds}) must be >= start_seconds ({start_seconds})"
+                )
         total = self._data.shape[-1]
         start_idx = max(0, min(total, int(round(start * self._sample_rate))))
         if stop_seconds is None:
@@ -299,10 +335,7 @@ def _prepare_video_source(source) -> tuple:
             raise ValueError("video source buffer must not be empty")
         return None, raw
     if hasattr(source, "read"):
-        pos = source.tell() if hasattr(source, "tell") else None
-        raw = source.read()
-        if pos is not None and hasattr(source, "seek"):
-            source.seek(pos)
+        raw = _read_file_like_bytes(source)
         if not isinstance(raw, (bytes, bytearray, memoryview)):
             raise TypeError("file-like video source must yield bytes")
         raw_bytes = bytes(raw)
@@ -310,7 +343,7 @@ def _prepare_video_source(source) -> tuple:
             raise ValueError("video source buffer must not be empty")
         return getattr(source, "name", None), raw_bytes
     if hasattr(source, "numpy"):
-        raw = np.asarray(source.numpy(), dtype=np.uint8).tobytes()
+        raw = _tensor_to_numpy(source, dtype=np.uint8).tobytes()
         if not raw:
             raise ValueError("video source tensor must not be empty")
         return None, raw
@@ -325,7 +358,7 @@ def _prepare_video_source(source) -> tuple:
 def _to_cpu_tensor(arr: np.ndarray):
     import torch
 
-    tensor = torch.from_numpy(np.ascontiguousarray(arr))
+    tensor = torch.from_numpy(np.array(arr, copy=True, order="C"))
     if getattr(getattr(tensor, "device", None), "type", "cpu") != "cpu":
         tensor = tensor.cpu()
     return tensor
@@ -361,14 +394,13 @@ class VideoDecoder:
         _validate_video_device(device)
 
         try:
-            import av
+            import av  # noqa: F401
         except ImportError as exc:
             raise ImportError(
                 "VideoDecoder requires the optional 'av' package for PyAV decoding"
             ) from exc
 
         path, raw_bytes = _prepare_video_source(source)
-        self._av = av
         self._path = path
         self._raw_bytes = raw_bytes
         self._dimension_order = dimension_order
@@ -433,8 +465,10 @@ class VideoDecoder:
             container.close()
 
     def _open_container(self):
+        import av
+
         target = io.BytesIO(self._raw_bytes) if self._raw_bytes is not None else self._path
-        return self._av.open(target)
+        return av.open(target)
 
     @staticmethod
     def _select_video_stream(container, stream_index: Optional[int]):
@@ -545,7 +579,7 @@ class VideoDecoder:
         self._ensure_decoded()
         n = len(self._frames)
         if hasattr(indices, "numpy"):
-            idx = np.asarray(indices.numpy(), dtype=np.int64).reshape(-1)
+            idx = _tensor_to_numpy(indices, dtype=np.int64).reshape(-1)
         else:
             idx = np.asarray(list(indices), dtype=np.int64).reshape(-1)
         if idx.size == 0:
@@ -609,6 +643,8 @@ class VideoDecoder:
     def _index_for_timestamp(self, seconds: float) -> int:
         self._ensure_decoded()
         sec = float(seconds)
+        if not math.isfinite(sec):
+            raise ValueError(f"timestamp must be finite, got {seconds!r}")
         begin = float(self._pts[0])
         end = float(self._pts[-1] + self._durations[-1])
         if sec < begin or (end > begin and sec >= end) or (end == begin and sec > end):
@@ -623,7 +659,7 @@ class VideoDecoder:
 
     def get_frames_played_at(self, seconds) -> FrameBatch:
         if hasattr(seconds, "numpy"):
-            secs = np.asarray(seconds.numpy(), dtype=np.float64).reshape(-1)
+            secs = _tensor_to_numpy(seconds, dtype=np.float64).reshape(-1)
         else:
             secs = np.asarray(list(seconds), dtype=np.float64).reshape(-1)
         indices = [self._index_for_timestamp(float(s)) for s in secs]
@@ -635,6 +671,10 @@ class VideoDecoder:
         self._ensure_decoded()
         start_s = float(start_seconds)
         stop_s = float(stop_seconds)
+        if not (math.isfinite(start_s) and math.isfinite(stop_s)):
+            raise ValueError(
+                f"start_seconds and stop_seconds must be finite, got ({start_seconds!r}, {stop_seconds!r})"
+            )
         if stop_s < start_s:
             raise ValueError(
                 f"stop_seconds ({stop_seconds}) must be >= start_seconds ({start_seconds})"
