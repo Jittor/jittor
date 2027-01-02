@@ -10,14 +10,18 @@ from ..functional.convolution_transpose import _compute_output_padding
 class ConvTranspose(jt.Module):
     def __init__(self, in_channels, out_channels, kernel_size, stride=1, \
                  padding=0, output_padding=0, groups=1, bias=True, dilation=1, \
-                 device=None, dtype=None):
+                 padding_mode="zeros", device=None, dtype=None):
+        if padding_mode != "zeros":
+            raise ValueError(
+                f'Only "zeros" padding mode is supported for {type(self).__name__}'
+            )
         self.in_channels = in_channels
         self.out_channels = out_channels
 
         # added
         self.dilation = dilation
         self.groups = groups
-        self.padding_mode = "zeros"
+        self.padding_mode = padding_mode
 
         self.kernel_size = kernel_size if isinstance(kernel_size, tuple) else (kernel_size, kernel_size)
         self.stride = stride if isinstance(stride, tuple) else (stride, stride)
@@ -64,14 +68,18 @@ class ConvTranspose(jt.Module):
 class ConvTranspose3d(jt.Module):
     def __init__(self, in_channels, out_channels, kernel_size, stride=1, \
                  padding=0, output_padding=0, groups=1, bias=True, dilation=1, \
-                 device=None, dtype=None):
+                 padding_mode="zeros", device=None, dtype=None):
+        if padding_mode != "zeros":
+            raise ValueError(
+                f'Only "zeros" padding mode is supported for {type(self).__name__}'
+            )
         self.in_channels = in_channels
         self.out_channels = out_channels
 
         # added
         self.dilation = dilation
         self.groups = groups
-        self.padding_mode = "zeros"
+        self.padding_mode = padding_mode
         self.group = groups
 
         self.kernel_size = kernel_size if isinstance(kernel_size, tuple) else (kernel_size, kernel_size, kernel_size)

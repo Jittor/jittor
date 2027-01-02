@@ -1122,8 +1122,12 @@ class ConvTranspose1d(nn.Module):
     # rides the cuDNN memory-efficient path.
     def __init__(self, in_channels, out_channels, kernel_size, stride=1,
                  padding=0, output_padding=0, groups=1, bias=True,
-                 dilation=1, device=None, dtype=None):
+                 dilation=1, padding_mode="zeros", device=None, dtype=None):
         super().__init__()
+        if padding_mode != "zeros":
+            raise ValueError(
+                f'Only "zeros" padding mode is supported for {type(self).__name__}'
+            )
         import math as _math
         import jittor as _jt2
         def single(value):
@@ -1135,7 +1139,7 @@ class ConvTranspose1d(nn.Module):
         self.kernel_size = tuple(int(v) for v in single(kernel_size))
         self.stride = tuple(int(v) for v in single(stride))
         self.padding = tuple(int(v) for v in single(padding))
-        self.padding_mode = "zeros"
+        self.padding_mode = padding_mode
         self.output_padding = tuple(int(v) for v in single(output_padding))
         self.dilation = tuple(int(v) for v in single(dilation))
         self.groups = groups
