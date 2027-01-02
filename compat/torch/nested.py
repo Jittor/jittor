@@ -57,6 +57,11 @@ def _next_ragged_symint():
     return _RaggedSymInt(_NEXT_RAGGED_ID)
 
 
+_tuple_new, _tuple_getitem, _tuple_add, _tuple_mul = (
+    tuple.__new__, tuple.__getitem__, tuple.__add__, tuple.__mul__
+)
+
+
 class Size(tuple):
     """torch.Size tuple subclass with .numel(); module-level so it pickles cleanly."""
     __slots__ = ()
@@ -64,10 +69,16 @@ class Size(tuple):
     def __new__(cls, sizes=()):
         # torch.Size stores plain ints read through __index__, while allowing
         # symbolic ragged markers from jagged NestedTensor.shape.
-        return super().__new__(
-            cls,
-            (d if isinstance(d, _RaggedSymInt) else index(d) for d in sizes),
-        )
+        st = type(sizes)
+        if st is _TorchSize and cls is _TorchSize:
+            return sizes
+        if st is tuple or st is list:
+            for d in sizes:
+                if type(d) is not int:
+                    break
+            else:
+                return _tuple_new(cls, sizes)
+        return _tuple_new(cls, (d if isinstance(d, _RaggedSymInt) else index(d) for d in sizes))
 
     def __repr__(self):
         return f"torch.Size({list(self)!r})"
@@ -75,30 +86,27 @@ class Size(tuple):
     def numel(self):
         n = 1
         for d in self:
-            n *= index(d)
+            n *= d if type(d) is int else index(d)
         return n
 
     def __getitem__(self, key):
-        res = super().__getitem__(key)
-        return _TorchSize(res) if isinstance(key, slice) else res
+        return _tuple_new(_TorchSize, _tuple_getitem(self, key)) if type(key) is slice else _tuple_getitem(self, key)
 
     def __add__(self, other):
-        if isinstance(other, tuple):
-            return _TorchSize(super().__add__(other))
-        return NotImplemented
+        if type(other) is _TorchSize:
+            return _tuple_new(_TorchSize, _tuple_add(self, other))
+        return _TorchSize(_tuple_add(self, other)) if isinstance(other, tuple) else NotImplemented
 
     def __radd__(self, other):
-        if isinstance(other, tuple):
-            return _TorchSize(other + tuple(self))
-        return NotImplemented
+        return _TorchSize(other + tuple(self)) if isinstance(other, tuple) else NotImplemented
 
     def __mul__(self, count):
-        res = super().__mul__(count)
-        return _TorchSize(res) if res is not NotImplemented else NotImplemented
+        res = _tuple_mul(self, count)
+        return _tuple_new(_TorchSize, res) if res is not NotImplemented else NotImplemented
 
     def __rmul__(self, count):
-        res = super().__rmul__(count)
-        return _TorchSize(res) if res is not NotImplemented else NotImplemented
+        res = _tuple_mul(self, count)
+        return _tuple_new(_TorchSize, res) if res is not NotImplemented else NotImplemented
 
 
 _TorchSize = Size

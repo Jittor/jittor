@@ -2,6 +2,7 @@
 from collections.abc import Sequence
 from jittor_core import Var, tape_together
 from .flags import flags
+from .hooks import _legacy_bwd_hook_active
 from .module import Module
 
 
@@ -283,7 +284,6 @@ can also be None)::
             tape_together(taped_inputs, taped_outputs, self._grad)
             if taped_inputs:
                 self._rebind_saved_inputs(taped_inputs, input_sources)
-            from .hooks import _legacy_bwd_hook_active
             if _legacy_bwd_hook_active.get():
                 for _out_var in taped_outputs:
                     _out_var._legacy_op_inputs = args
@@ -332,7 +332,7 @@ can also be None)::
         if n_taped == 1:
             id0 = taped_inputs[0].id
             src0 = input_sources[0] if input_sources is not None else None
-            id1 = src1 = sources = None
+            id1 = id2 = src1 = src2 = sources = None
         elif n_taped == 2:
             id0 = taped_inputs[0].id
             id1 = taped_inputs[1].id
@@ -340,9 +340,18 @@ can also be None)::
                 src0, src1 = input_sources[0], input_sources[1]
             else:
                 src0 = src1 = None
+            id2 = src2 = sources = None
+        elif n_taped == 3:
+            id0 = taped_inputs[0].id
+            id1 = taped_inputs[1].id
+            id2 = taped_inputs[2].id
+            if input_sources is not None:
+                src0, src1, src2 = input_sources[0], input_sources[1], input_sources[2]
+            else:
+                src0 = src1 = src2 = None
             sources = None
         else:
-            id0 = id1 = src0 = src1 = None
+            id0 = id1 = id2 = src0 = src1 = src2 = None
             if input_sources is None:
                 sources = {t.id: None for t in taped_inputs}
             else:
@@ -376,6 +385,15 @@ can also be None)::
                         source = src1
                     else:
                         continue
+                elif n_taped == 3:
+                    if old == id0:
+                        source = src0
+                    elif old == id1:
+                        source = src1
+                    elif old == id2:
+                        source = src2
+                    else:
+                        continue
                 else:
                     if old not in sources:
                         continue
@@ -403,6 +421,15 @@ can also be None)::
                                 source = src0
                             elif old == id1:
                                 source = src1
+                            else:
+                                continue
+                        elif n_taped == 3:
+                            if old == id0:
+                                source = src0
+                            elif old == id1:
+                                source = src1
+                            elif old == id2:
+                                source = src2
                             else:
                                 continue
                         else:
@@ -449,6 +476,15 @@ can also be None)::
                             source = src0
                         elif old == id1:
                             source = src1
+                        else:
+                            continue
+                    elif n_taped == 3:
+                        if old == id0:
+                            source = src0
+                        elif old == id1:
+                            source = src1
+                        elif old == id2:
+                            source = src2
                         else:
                             continue
                     else:

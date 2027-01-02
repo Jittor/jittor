@@ -43,3 +43,35 @@ def test_custom_tuple_iterator_keeps_fallback_contract():
     shape = Shape((2, 3))
     assert jt.core._fast_view(source, (shape,)) is None
     assert tuple(source.view(shape).shape) == (3, 2)
+
+
+def test_size_fastpath_indexing_slicing_arithmetic_and_validation():
+    s = torch.Size((2, 3, 4, 5))
+    assert torch.Size(s) is s
+    assert s[0] == 2 and type(s[0]) is int
+    assert s[-1] == 5 and type(s[-1]) is int
+    sliced = s[1:3]
+    assert type(sliced) is torch.Size and sliced == (3, 4)
+    assert s.numel() == 120
+
+    # bool and numpy integer elements must still normalize to plain int.
+    from_bool = torch.Size((True, False, np.int64(7)))
+    assert from_bool == (1, 0, 7)
+    assert all(type(d) is int for d in from_bool)
+
+    # Size + Size, Size + tuple, tuple + Size, and multiplication.
+    added_same = s[:2] + s[2:]
+    assert type(added_same) is torch.Size and added_same == s
+    added_tuple = torch.Size((2,)) + (np.int64(3),)
+    assert type(added_tuple) is torch.Size and added_tuple == (2, 3)
+    assert all(type(d) is int for d in added_tuple)
+    radded = (1,) + torch.Size((4,))
+    assert type(radded) is torch.Size and radded == (1, 4)
+    mul = torch.Size((2, 3)) * 2
+    assert type(mul) is torch.Size and mul == (2, 3, 2, 3)
+    rmul = 2 * torch.Size((2, 3))
+    assert type(rmul) is torch.Size and rmul == (2, 3, 2, 3)
+
+    # Invalid element in tuple addition must still raise TypeError.
+    with pytest.raises(TypeError):
+        _ = torch.Size((2,)) + ("bad",)
