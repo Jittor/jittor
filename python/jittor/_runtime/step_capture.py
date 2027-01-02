@@ -368,7 +368,7 @@ def _scalar_guards_unchanged(cap):
         if snapshot is None:
             if source._step_guarded_storage_version() != version:
                 return False
-        elif source._saved_storage_version() != version or source.numpy().tobytes() != snapshot:
+        elif source._saved_storage_version() != version or source.fetch_sync().tobytes() != snapshot:
             return False
     return True
 
