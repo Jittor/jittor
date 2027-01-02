@@ -354,6 +354,14 @@ include backends/cuda/libraries/cusparse/src/cusparse_wrapper.cc
 include backends/cuda/libraries/cusparse/src/helper_cusparse.cc
 include backends/cuda/libraries/cutt/include/cutt_wrapper.h
 include backends/cuda/libraries/cutt/src/cutt_wrapper.cc
+include backends/cuda/ops/cuda_copy_elide.cc
+include backends/cuda/ops/cuda_copy_setitem.cc
+include backends/cuda/ops/cuda_copy_setitem_scalar.cc
+include backends/cuda/ops/cuda_decode_common.h
+include backends/cuda/ops/cuda_decode_eager_ops.cc
+include backends/cuda/ops/cuda_decode_scalar_dag.cc
+include backends/cuda/ops/cuda_decode_sdpa_scatter.cc
+include backends/cuda/ops/cuda_inplace_ops.cc
 include backends/cuda/ops/cuda_ops_dispatch.cc
 include backends/cuda/ops/dispatch_common.h
 include backends/cuda/ops/elementwise/elementwise_dispatch.cc
@@ -1606,6 +1614,7 @@ include src/bindings/pybind/py_var_tracer_interface.h
 include src/bindings/pyjt/dlpack.cc
 include src/bindings/pyjt/dlpack.h
 include src/bindings/pyjt/dlpack_api.h
+include src/bindings/pyjt/fast/py_cuda_decode_decl.h
 include src/bindings/pyjt/fast/py_fast_accessors_optim.cc
 include src/bindings/pyjt/fast/py_fast_arithmetic_views.cc
 include src/bindings/pyjt/fast/py_fast_cuda_bridge.cc
