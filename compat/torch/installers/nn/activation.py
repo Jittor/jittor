@@ -96,6 +96,10 @@ def hardswish(input, inplace=False):
         )
         if handled:
             return result
+    if inplace:
+        fast = jt.core._try_inplace_hard_activation(input, True)
+        if fast is not None:
+            return fast
     return _unary(input, inplace, jt.nn.hardswish)
 
 
@@ -108,6 +112,10 @@ def hardsigmoid(input, inplace=False):
         )
         if handled:
             return result
+    if inplace:
+        fast = jt.core._try_inplace_hard_activation(input, False)
+        if fast is not None:
+            return fast
     return _unary(input, inplace, jt.nn.hardsigmoid)
 
 

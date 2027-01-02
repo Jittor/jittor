@@ -33,6 +33,10 @@ PyObject* gelu_function_cached = nullptr;
 
 uint64_t silu_empty_epoch = 0;
 bool silu_fast_cuda_ok = false;
+uint64_t hardswish_empty_epoch = 0;
+bool hardswish_fast_cuda_ok = false;
+uint64_t hardsigmoid_empty_epoch = 0;
+bool hardsigmoid_fast_cuda_ok = false;
 uint64_t gelu_check_epoch = 0;
 bool gelu_inf_fast_ok = false;
 bool gelu_epilogue_override_ok = false;
@@ -44,6 +48,8 @@ PyObject* gated_mlp_record_fn = nullptr;
 bool gated_mlp_lookup_tried = false;
 
 auto make_fast_silu = op_constructor<VarPtr, Var*>("fast_silu");
+auto make_fast_unary_ext =
+    op_constructor<VarPtr, Var*, int, float64, float64, int>("fast_unary_ext");
 
 bool has_gelu_input_boundary(Var* v) {
     static const int reshape_id = get_op_id("reshape");
@@ -167,6 +173,8 @@ void bind_mlp_act_dispatch(PyObject* dispatch_parts) {
     gated_mlp_record_fn = nullptr;
     gated_mlp_lookup_tried = false;
     silu_empty_epoch = 0;
+    hardswish_empty_epoch = 0;
+    hardsigmoid_empty_epoch = 0;
     gelu_check_epoch = 0;
     Py_XDECREF(gelu_function_cached);
     gelu_function_cached = nullptr;
@@ -275,6 +283,37 @@ PyObject* try_fast_silu(PyObject* x) {
                     && v->num > 0 && v->is_contiguous()
                     && !can_fuse_lazy_unary_input(v, silu_decomposed_ops(v->dtype()))) {
                 return wrap_like_input(x, make_fast_silu(v));
+            }
+        }
+    }
+    return nullptr;
+}
+
+PyObject* try_fast_hard_act(PyObject* x, bool swish) {
+    auto* xh = GET_RAW_PTR(VarHolder, x);
+    Var* v = xh->var;
+    if (accelerator_backend_id() == BackendId::Cuda
+            && !amp_reg && !state_capture_active()
+            && var_on_cuda_or_ambient(v) && is_fast_norm_dtype(v->dtype())
+            && !v->has_dynamic_shape() && has_op("fast_unary_ext")) {
+        uint64_t cur = kernel_registry_epoch();
+        uint64_t& cached_epoch = swish ? hardswish_empty_epoch : hardsigmoid_empty_epoch;
+        bool& cached_ok = swish ? hardswish_fast_cuda_ok : hardsigmoid_fast_cuda_ok;
+        if (cached_epoch != cur) {
+            cached_epoch = cur;
+            cached_ok = kernel_cuda_has_no_candidates(
+                swish ? "nn.hardswish" : "nn.hardsigmoid");
+        }
+        if (cached_ok) {
+            GraphEntryScope graph_entry{true};
+            const int op_code = static_cast<int>(
+                swish ? FastUnaryOp::Hardswish : FastUnaryOp::Hardsigmoid);
+            if (v->num > 0 && v->is_contiguous()) {
+                const int budget = nvrtc_fusible_unary_ext_budget(op_code, v->dtype(), 0);
+                if (budget <= 0 || !can_fuse_lazy_unary_input(v, budget)) {
+                    return wrap_like_input(
+                        x, make_fast_unary_ext(xh->grad_input(), op_code, 0.0, 0.0, 0));
+                }
             }
         }
     }

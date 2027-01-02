@@ -70,6 +70,9 @@ void set_module_call_bypass(bool bypass);
 // @pyjt(_try_inplace_activation)
 PyObject* try_inplace_activation(PyObject* x, bool relu);
 
+// @pyjt(_try_inplace_hard_activation)
+PyObject* try_inplace_hard_activation(PyObject* x, bool swish);
+
 // Shared internal helpers for fast functional linear dispatch.
 bool is_parallel_linear_scope_active();
 

@@ -343,6 +343,7 @@ struct CudaModuleCallHooksRegistrar {
         hooks.group_norm_nhwc_build = group_norm_nhwc_build;
         hooks.build_gelu_activation = build_gelu_activation;
         hooks.try_fast_silu = try_fast_silu;
+        hooks.try_fast_hard_act = try_fast_hard_act;
         hooks.fused_gelu_module_inference = fused_gelu_module_inference;
         hooks.grn_module_inference = grn_module_inference;
         hooks.gated_mlp_inference = gated_mlp_inference;

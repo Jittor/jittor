@@ -2761,6 +2761,8 @@ def _install_module_methods(nn, registry=None):
         "nn_namespace": jt.nn,
         "relu_function": _activation.relu,
         "silu_function": _activation.silu,
+        "hardswish_function": _activation.hardswish,
+        "hardsigmoid_function": _activation.hardsigmoid,
         "group_norm_execute": _NativeGroupNorm.execute,
         "group_norm_function": _normalization.group_norm,
         "group_norm_kernel": getattr(_group_norm_cuda._group_norm_cuda, "__wrapped__", None),
