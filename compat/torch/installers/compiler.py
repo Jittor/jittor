@@ -22,7 +22,6 @@ from ..library import infer_schema as _api_library_infer_schema
 from ..library import install_torch_library
 from ..quantization_fusion import bind_activation_fusion
 from ..quantization_decomposed import install_quantized_decomposed
-from ..vision import install_dispatcher as install_vision_dispatcher
 from ..quantization import (
     MinMaxObserver,
     PerChannelMinMaxObserver,
@@ -2091,6 +2090,8 @@ def install(ctx):
     _modules["torch._functorch.vmap"] = _functorch_vmap
     setattr(g, "_functorch", _functorch_pkg)
     install_torch_library(g, _modules)
+    from ..vision import install_dispatcher as install_vision_dispatcher
+
     install_vision_dispatcher(g.ops)
     install_quantized_decomposed(g, _modules.get("torch.ao.quantization.fx._decomposed"))
 

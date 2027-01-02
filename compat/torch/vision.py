@@ -1,6 +1,7 @@
 """Tensor operations shared with the TorchVision compatibility facade."""
 
 from operator import index
+import sys
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name
@@ -292,20 +293,173 @@ def _unsupported_qnms(*args, **kwargs):
     raise NotImplementedError("torch.ops.torchvision.qnms is not supported by jittor-compat")
 
 
+def _unsupported_qroi_align(*args, **kwargs):
+    raise NotImplementedError("torch.ops.torchvision.qroi_align is not supported by jittor-compat")
+
+
+def _op_roi_align(input, rois, spatial_scale, pooled_height, pooled_width,
+                  sampling_ratio, aligned):
+    return roi_align(
+        input,
+        rois,
+        (pooled_height, pooled_width),
+        spatial_scale=spatial_scale,
+        sampling_ratio=sampling_ratio,
+        aligned=aligned,
+    )
+
+
+def _op_deform_conv2d(input, weight, offset, mask, bias, stride_h, stride_w,
+                      pad_h, pad_w, dil_h, dil_w, n_weight_grps,
+                      n_offset_grps, use_mask):
+    kh, kw = weight.shape[-2:]
+    expected_w_grps = input.shape[1] // weight.shape[1]
+    expected_o_grps = offset.shape[1] // (2 * kh * kw)
+    if index(n_weight_grps) != expected_w_grps:
+        raise ValueError("incompatible deform_conv2d weight groups")
+    if index(n_offset_grps) != expected_o_grps:
+        raise ValueError("incompatible deform_conv2d offset groups")
+    return deform_conv2d(
+        input,
+        offset,
+        weight,
+        bias=bias,
+        stride=(stride_h, stride_w),
+        padding=(pad_h, pad_w),
+        dilation=(dil_h, dil_w),
+        mask=mask if use_mask else None,
+    )
+
+
+def _needs_torchvision_op_patch():
+    ext = sys.modules.get("torchvision.extension")
+    has_ops = getattr(ext, "_has_ops", None)
+    return bool(callable(has_ops) and not has_ops())
+
+
+def _tv_nms(boxes, scores, iou_threshold):
+    torch = compatibility_owner(jt)
+    if getattr(boxes, "is_quantized", False):
+        return torch.ops.torchvision.qnms(boxes.int_repr(), scores.int_repr(), iou_threshold)
+    return torch.ops.torchvision.nms(boxes, scores, iou_threshold)
+
+
+def _tv_batched_nms(boxes, scores, idxs, iou_threshold):
+    torch = compatibility_owner(jt)
+    if boxes.numel() == 0:
+        return boxes.new_empty((0,), dtype=torch.int64)
+    if getattr(boxes, "is_quantized", False):
+        return torch.ops.torchvision.qnms(boxes.int_repr(), scores.int_repr(), iou_threshold)
+    if dtype_name(idxs.dtype) in ("bool", "int8", "uint8", "int16", "uint16"):
+        idxs = idxs.cast("int64")
+    return batched_nms(boxes, scores, idxs, iou_threshold)
+
+
+def _tv_roi_align(input, boxes, output_size, spatial_scale=1.0, sampling_ratio=-1, aligned=False):
+    torch = compatibility_owner(jt)
+    if getattr(input, "is_quantized", False):
+        return torch.ops.torchvision.qroi_align(
+            input.int_repr(),
+            boxes.int_repr() if hasattr(boxes, "int_repr") else boxes,
+            spatial_scale,
+            *_pair(output_size),
+            sampling_ratio,
+            aligned,
+        )
+    return roi_align(
+        input,
+        boxes,
+        output_size,
+        spatial_scale=spatial_scale,
+        sampling_ratio=sampling_ratio,
+        aligned=aligned,
+    )
+
+
+def _tv_deform_conv2d(input, offset, weight, bias=None, stride=(1, 1),
+                      padding=(0, 0), dilation=(1, 1), mask=None):
+    return deform_conv2d(
+        input,
+        offset,
+        weight,
+        bias=bias,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        mask=mask,
+    )
+
+
+def _patch_torchvision_boxes(module):
+    if not _needs_torchvision_op_patch():
+        return False
+    from ..module_patcher import patch_method
+
+    patch_method(module, "nms", _tv_nms)
+    patch_method(module, "batched_nms", _tv_batched_nms)
+    return True
+
+
+def _patch_torchvision_roi_align(module):
+    if not _needs_torchvision_op_patch():
+        return False
+    from ..module_patcher import patch_method
+
+    patch_method(module, "roi_align", _tv_roi_align)
+    return True
+
+
+def _patch_torchvision_deform_conv(module):
+    if not _needs_torchvision_op_patch():
+        return False
+    from ..module_patcher import patch_method
+
+    patch_method(module, "deform_conv2d", _tv_deform_conv2d)
+    return True
+
+
+def _patch_torchvision_ops_package(module):
+    if not _needs_torchvision_op_patch():
+        return False
+    from ..module_patcher import patch_method
+
+    for name, impl in (
+        ("nms", _tv_nms),
+        ("batched_nms", _tv_batched_nms),
+        ("roi_align", _tv_roi_align),
+        ("deform_conv2d", _tv_deform_conv2d),
+    ):
+        if hasattr(module, name):
+            patch_method(module, name, impl)
+    return True
+
+
 def install_dispatcher(dispatcher):
     """Publish Jittor-backed torchvision ops on the torch.ops dispatcher.
 
     Upstream torchvision registers fake kernels for ``torchvision::nms`` and
     ``torchvision::qnms`` unconditionally at import time even when its compiled
-    C++ extension is absent. Publishing these operators keeps real torchvision
-    importable under strict ``torch.library.register_fake`` validation while
-    routing ``torch.ops.torchvision.nms`` to Jittor's native implementation and
-    refusing quantized ``qnms`` explicitly.
+    C++ extension is absent, and calls ``_assert_has_ops()`` inside pure-Python
+    ``torchvision.ops`` entry points when ``_C_stable`` is unavailable.
+    Publishing Jittor's native CPU/CUDA vision implementations on
+    ``torch.ops.torchvision`` and registering import-time module patches for
+    the implemented ``torchvision.ops`` modules keeps real upstream torchvision
+    models (e.g. Faster/Mask R-CNN, DeformConv2d) runnable without falsely
+    marking unimplemented C++ ops as available.
     """
     for name, implementation in (
         ("nms", nms),
         ("qnms", _unsupported_qnms),
+        ("roi_align", _op_roi_align),
+        ("qroi_align", _unsupported_qroi_align),
+        ("deform_conv2d", _op_deform_conv2d),
     ):
         dispatcher.get_or_create("torchvision", name).register_impl(
             "CompositeExplicitAutograd", implementation, allow_override=True
         )
+    from ..module_patcher import register_module_patch
+
+    register_module_patch("torchvision.ops.boxes", _patch_torchvision_boxes)
+    register_module_patch("torchvision.ops.roi_align", _patch_torchvision_roi_align)
+    register_module_patch("torchvision.ops.deform_conv", _patch_torchvision_deform_conv)
+    register_module_patch("torchvision.ops", _patch_torchvision_ops_package)
