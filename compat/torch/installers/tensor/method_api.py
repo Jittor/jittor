@@ -1942,6 +1942,11 @@ def _copy_(self, other, non_blocking=False):
     if getattr(self, "_torch_wrapper_meta", None) is not None:
         from ...wrapper_subclass import _w_copy_
         return _w_copy_(self, other, non_blocking=non_blocking)
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        args = (self, other, True) if non_blocking else (self, other)
+        handled, result = _dispatch_inplace("copy_", "default", args)
+        if handled:
+            return result
     if (_CUDA_FAST_COPY is not None and isinstance(other, _NativeVar)):
         in_replay = bool(getattr(_GRAPH_REPLAY_STATE, "stack", ()))
         if not in_replay:
@@ -6370,7 +6375,19 @@ def _is_positive_zero_scalar(val):
     return False
 
 
+def _dispatch_inplace(op_name, overload, args, kwargs=None):
+    from ...wrapper_subclass import dispatch_torch_dispatch
+    aten = get_install_context(_owner.jt).target_namespace.ops.aten
+    op = getattr(getattr(aten, op_name), overload)
+    return dispatch_torch_dispatch(op, args, kwargs or {})
+
+
 def _api_fill(self, val):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        ov = "Tensor" if isinstance(val, _NativeVar) else "Scalar"
+        handled, result = _dispatch_inplace("fill_", ov, (self, val))
+        if handled:
+            return result
     if _fill_captured_state(self, val):
         return self
     jt = _owner.jt
@@ -6430,6 +6447,10 @@ def _api_fill_diagonal(self, fill_value, wrap=False):
 
 
 def _api_zero(self):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        handled, result = _dispatch_inplace("zero_", "default", (self,))
+        if handled:
+            return result
     if _fill_captured_state(self, 0):
         return self
     if _maybe_overlapping_view(self):
@@ -6542,10 +6563,20 @@ def _inplace_add_sub(self, other, alpha, subtract=False):
 
 
 def _api_add(self, o, alpha=1):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        kw = {"alpha": alpha} if alpha != 1 else {}
+        handled, result = _dispatch_inplace("add_", "Tensor", (self, o), kw)
+        if handled:
+            return result
     return _inplace_add_sub(self, o, alpha)
 
 
 def _api_sub(self, o, alpha=1):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        kw = {"alpha": alpha} if alpha != 1 else {}
+        handled, result = _dispatch_inplace("sub_", "Tensor", (self, o), kw)
+        if handled:
+            return result
     if _maybe_overlapping_view(self):
         return _ordered_view_update(self, _api_sub, o, alpha)
     return _inplace_add_sub(self, o, alpha, subtract=True)
@@ -6563,6 +6594,10 @@ def _inplace_saved_input(self, other):
 
 
 def _api_mul(self, o):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        handled, result = _dispatch_inplace("mul_", "Tensor", (self, o))
+        if handled:
+            return result
     if (_CUDA_FAST_INPLACE_MUL_SCALAR is not None
             and not isinstance(o, bool)
             and (isinstance(o, (int, float))
@@ -6577,6 +6612,10 @@ def _api_mul(self, o):
 
 
 def _api_div(self, o):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        handled, result = _dispatch_inplace("div_", "Tensor", (self, o))
+        if handled:
+            return result
     if (_CUDA_FAST_INPLACE_DIV_SCALAR is not None
             and isinstance(o, (int, float)) and not isinstance(o, bool)
             and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
@@ -6610,6 +6649,11 @@ def _api_lerp(self, end, weight):
 
 
 def _api_lerp_(self, end, weight):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        ov = "Tensor" if isinstance(weight, _NativeVar) else "Scalar"
+        handled, result = _dispatch_inplace("lerp_", ov, (self, end, weight))
+        if handled:
+            return result
     if _maybe_overlapping_view(self):
         return _ordered_view_update(self, _lerp_ordered, end, weight)
     from ..numerical.elementwise import lerp
@@ -6643,6 +6687,11 @@ def _unpack_addc_args(op_name, args, value, kwargs):
 
 def _api_addcmul_(self, *args, value=1, **kwargs):
     tensor1, tensor2, value = _unpack_addc_args("addcmul_", args, value, kwargs)
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        kw = {"value": value} if value != 1 else {}
+        handled, result = _dispatch_inplace("addcmul_", "default", (self, tensor1, tensor2), kw)
+        if handled:
+            return result
     if _maybe_overlapping_view(self):
         return _ordered_view_update(self, _addcmul_ordered, tensor1, tensor2, value)
     return _ip(
@@ -6652,6 +6701,11 @@ def _api_addcmul_(self, *args, value=1, **kwargs):
 
 def _api_addcdiv_(self, *args, value=1, **kwargs):
     tensor1, tensor2, value = _unpack_addc_args("addcdiv_", args, value, kwargs)
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        kw = {"value": value} if value != 1 else {}
+        handled, result = _dispatch_inplace("addcdiv_", "default", (self, tensor1, tensor2), kw)
+        if handled:
+            return result
     if _maybe_overlapping_view(self):
         return _ordered_view_update(self, _addcdiv_ordered, tensor1, tensor2, value)
     return _ip(

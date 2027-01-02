@@ -2,6 +2,11 @@
 from importlib import import_module
 from weakref import ReferenceType as _WEAKREF_TYPE
 from ...context import get_install_context
+from ..._dispatch_mode import (
+    _active_threads,
+    _disable_current_modes,
+    any_torch_dispatch_mode_on_stack,
+)
 from ...tensor_object_state import (
     _GRAD_PUBLICATION_PROTOCOL,
     TensorObjectState as _TensorObjectState,
@@ -377,6 +382,43 @@ _accumulate_replayed_leaves._jittor_hook_only = True
 
 
 def _backward(self, gradient=None, retain_graph=None, create_graph=False, inputs=None):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        if not self.requires_grad or not self._has_gradient_edge():
+            raise RuntimeError("element 0 of tensors does not require grad and does not have a grad_fn")
+        self_complex = _DTYPE_NAME(self.dtype).startswith("complex")
+        if gradient is None:
+            if self.numel() != 1:
+                raise RuntimeError("grad can be implicitly created only for scalar outputs")
+            if self_complex:
+                raise RuntimeError("grad can be implicitly created only for real scalar outputs")
+        else:
+            if not isinstance(gradient, _NativeVar):
+                raise TypeError(
+                    "gradients can be either Tensors or None, but got %s"
+                    % type(gradient).__name__)
+            grad_complex = _DTYPE_NAME(gradient.dtype).startswith("complex")
+            if self_complex and not grad_complex:
+                raise RuntimeError(
+                    "Expected complex gradient for complex output, got %s" % gradient.dtype)
+            if not self_complex and grad_complex:
+                raise RuntimeError(
+                    "Expected real gradient for real output, got %s" % gradient.dtype)
+            if tuple(gradient.shape) != tuple(self.shape):
+                raise RuntimeError(
+                    "Mismatch in shape: grad_output[0] has a shape of %s and "
+                    "output[0] has a shape of %s." % (tuple(gradient.shape), tuple(self.shape)))
+        target_var_ids = None
+        if inputs is not None:
+            from ..._autograd_validation import validate_backward_inputs
+            req_inputs = validate_backward_inputs(inputs)
+            target_var_ids = {int(t.id) for t in req_inputs}
+        from ..._dispatch_backward import emit_backward_dispatch_events, graph_is_released
+        graph_info = _owner.jt.core._grad_fn_info(self)
+        if not graph_is_released(graph_info):
+            emit_backward_dispatch_events(self, gradient, graph_info, target_var_ids=target_var_ids)
+        with _disable_current_modes():
+            return _backward(self, gradient=gradient, retain_graph=retain_graph,
+                             create_graph=create_graph, inputs=inputs)
     accumulator = _accumulate_replayed_leaves if inputs is None and not create_graph else None
     token = _REPLAY_ACCUMULATOR.set(accumulator)
     try:

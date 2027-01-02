@@ -358,6 +358,7 @@ _DEFERRED_OUT_GRAD = frozenset((
 ))
 _NATIVE_OUTPUTS = {
     "native_layer_norm": ("out0", "out1", "out2"),
+    "native_layer_norm_backward": ("out0", "out1", "out2"),
     "native_batch_norm": ("out", "save_mean", "save_invstd"),
     "native_dropout": ("out0", "out1"),
 }
@@ -513,6 +514,9 @@ def _aten_result(torch_mod, name, function, args, kwargs, overload):
     if name in ("layer_norm", "group_norm"):
         options = {k: v for k, v in kwargs.items() if k not in ("cudnn_enable", "cudnn_enabled")}
         return function(*args[:5], **options)
+    if name == "native_layer_norm_backward":
+        from ._dispatch_backward import native_layer_norm_backward_eager
+        return native_layer_norm_backward_eager(torch_mod, *args)
     if name == "native_layer_norm":
         x, shape, weight, bias, eps = args
         result = function(x, shape, weight, bias, eps)

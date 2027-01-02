@@ -540,6 +540,10 @@ _ops("lerp", "Scalar Tensor Scalar_out Tensor_out",
      Scalar_out='Tensor self, Tensor end, Scalar weight, *, Tensor out',
      Tensor_out='Tensor self, Tensor end, Tensor weight, *, Tensor out',
 )
+_ops("lerp_", "Scalar Tensor",
+     Scalar='Tensor self, Tensor end, Scalar weight',
+     Tensor='Tensor self, Tensor end, Tensor weight',
+)
 _ops("linear", "",
      default='Tensor input, Tensor weight, Tensor? bias=None',
      out='Tensor input, Tensor weight, Tensor? bias=None, *, Tensor out',
@@ -761,4 +765,8 @@ _ops("prod", "default dim_int int_out",
 )
 _ops("promote_types", "", default='ScalarType type1, ScalarType type2')
 
+_ops("native_layer_norm_backward", "default",
+     default='Tensor grad_out, Tensor input, SymInt[] normalized_shape, Tensor mean, Tensor rstd, Tensor? weight, Tensor? bias, bool[3] output_mask',
+     out='Tensor grad_out, Tensor input, SymInt[] normalized_shape, Tensor mean, Tensor rstd, Tensor? weight, Tensor? bias, bool[3] output_mask, *, Tensor out0, Tensor out1, Tensor out2',
+)
 _register_rz(_ops)

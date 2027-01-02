@@ -5,6 +5,7 @@ import weakref as _weakref
 import jittor as jt
 import numpy as np
 from .context import get_install_context
+from ._dispatch_mode import _active_threads, any_torch_dispatch_mode_on_stack
 from .optimizer_adam import (
     _AdamStep, _AdamSteps, _adam_state_shape_changes,
     _can_fast_clear_grads, _fast_clear_param_grads,
@@ -13,6 +14,9 @@ from ..diagnostics import EXPECTED, swallowed
 from typing import Any, Dict, List
 from .. import fsdp_hooks as _fsdp_hooks
 from .optimizer_state import (
+    DeviceDict, _get_value, _stack_if_compiling, _disable_dynamo_if_unsupported,
+    _default_to_fused_or_foreach, _view_as_real, _get_capturable_supported_devices,
+    reconcile_optimizer_state,
     _adam_state_realigned, _write_adamw_variance,
     _OptState, _ParamState, _TORCH_TO_NATIVE_STATE,
     _adagrad_step_tensor, _torch_optimizer_kind, _load_custom_parameter_state,
@@ -25,45 +29,6 @@ from jittor.optim.algorithms.sgd import (
 )
 from .tensor_state import get_tensor_state
 from .installers.tensor.autograd_api import _optimizer_maybe_has_fsdp_params
-
-DeviceDict = dict
-
-
-def _get_value(value):
-    """Return an eager optimizer scalar without compiler-only graph handling."""
-    return value.item() if isinstance(value, jt.Var) else value
-
-
-def _stack_if_compiling(values):
-    """Mirror Torch eager behavior; the compatibility frontend is not Dynamo."""
-    return values
-
-
-def _disable_dynamo_if_unsupported(single_tensor_fn=None):
-    """Keep optimizer callables unchanged when Dynamo is unavailable."""
-    def decorate(function):
-        return function
-    return decorate
-
-
-def _default_to_fused_or_foreach(params, differentiable, use_fused=False):
-    """Select the single-tensor optimizer path implemented by this frontend."""
-    return False, False
-
-
-def _view_as_real(params, *state_and_grads):
-    """Convert complex optimizer tensors to their real views in place."""
-    for index, parameter in enumerate(params):
-        if _jittor_dtype_name(parameter.dtype).startswith("complex"):
-            params[index] = jt.nn.view_as_real(parameter)
-            for values in state_and_grads:
-                values[index] = jt.nn.view_as_real(values[index])
-
-
-def _get_capturable_supported_devices(supports_xla=True):
-    """Return accelerator kinds supported by Jittor's capturable path."""
-    return ["cuda"]
-
 
 def _init(self, *a, **k):
     self._init_optimizer_hooks()
@@ -452,8 +417,11 @@ def _zero_grad_compat(self, set_to_none=True):
                 _published = getattr(_p, "_torch_grad", None) if isinstance(_p, jt.Var) else None
                 if isinstance(_p, jt.Var) and (isinstance(_old, jt.Var) or isinstance(_published, jt.Var)):
                     _existing = _old if isinstance(_old, jt.Var) else _published
-                    _existing.update(jt.zeros_like(_existing))
-                    _existing.stop_grad().stop_fuse()
+                    if _active_threads and any_torch_dispatch_mode_on_stack():
+                        _existing.zero_()
+                    else:
+                        _existing.update(jt.zeros_like(_existing))
+                        _existing.stop_grad().stop_fuse()
                     _new_grads.append(_existing)
                 else:
                     _new_grads.append(None)
@@ -709,10 +677,22 @@ def _update_in_target_dtype(target, value, count_decay=False):
 
 
 def adam_step(self, loss=None, retain_graph=False, closure=None, **kwargs):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        if closure is None and callable(loss):
+            closure, loss = loss, None
+        if loss is None:
+            from ._dispatch_optim import dispatch_adam_step
+            return dispatch_adam_step(self, closure=closure, decoupled_weight_decay=False)
     return _adam_step(self, loss, retain_graph, closure, kwargs, False)
 
 
 def adamw_step(self, loss=None, retain_graph=False, closure=None, **kwargs):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        if closure is None and callable(loss):
+            closure, loss = loss, None
+        if loss is None:
+            from ._dispatch_optim import dispatch_adam_step
+            return dispatch_adam_step(self, closure=closure, decoupled_weight_decay=True)
     return _adam_step(self, loss, retain_graph, closure, kwargs, True)
 
 
@@ -721,6 +701,12 @@ def _initialize_default(self, params, lr, args, kwargs, name):
     return initializer(self, params, lr, *args, **kwargs)
 
 def sgd_step(self, loss=None, retain_graph=False, closure=None, **kwargs):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        if closure is None and callable(loss):
+            closure, loss = loss, None
+        if loss is None:
+            from ._dispatch_optim import dispatch_sgd_step
+            return dispatch_sgd_step(self, closure=closure)
     return _step_with_closure(self, loss, retain_graph, closure, kwargs, 'sgd')
 
 
@@ -798,29 +784,3 @@ _INITIALIZER_APIS = {
     'RMSprop': rmsprop_init,
     'Adan': adan_init,
 }
-
-
-def reconcile_optimizer_state(optimizer):
-    """Validate the public optimizer state view after external device movement.
-
-    This build keeps the public state view and the execution buffers in one
-    place: moment tensors live in ``param_groups`` and every public ``state``
-    write is applied through that same view. An optimizer helper that moves
-    tensors through the public dictionaries has therefore already rebound the
-    storage that ``step()`` reads, so there is no second copy to migrate.
-
-    The bridge only checks that the public layout is intact and returns
-    ``None``. It never replaces tensors, dictionaries, gradients, or scalar
-    steps, and it must be called outside optimizer execution.
-    """
-    groups = getattr(optimizer, "param_groups", None)
-    state = getattr(optimizer, "state", None)
-    if type(groups) is not list or not callable(getattr(state, "items", None)):
-        raise TypeError("reconciliation requires a public optimizer state view")
-    for group in groups:
-        if type(group) is not dict:
-            raise TypeError("optimizer parameter groups must remain real dicts")
-        params = group.get("params")
-        if type(params) not in (list, tuple):
-            raise ValueError("optimizer parameter topology changed before reconciliation")
-    return None

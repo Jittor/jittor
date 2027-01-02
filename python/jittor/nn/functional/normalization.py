@@ -517,6 +517,9 @@ def _ln_statistics(x, dims, eps):
     return mean, rstd, deviation * rstd
 
 
+_LN_NODE_META = {}
+
+
 @lru_cache(maxsize=128)
 def _ln_function_cls(dims, eps, cpu_bf16_affine=False):
     # Normalize x -> (x-mean)/sqrt(var+eps) over `dims` with a numerically-STABLE
@@ -534,7 +537,14 @@ def _ln_function_cls(dims, eps, cpu_bf16_affine=False):
             self.saved = tuple(jt.ops.reshape(value, value.shape)
                                if isinstance(value, jt.Var) else value
                                for value in inputs)
-            return super()._run_call(*inputs)
+            out = super()._run_call(*inputs)
+            if isinstance(out, jt.Var) and not jt.flags.no_grad:
+                nid = int(out.grad_fn_node_id)
+                if nid >= 0:
+                    if len(_LN_NODE_META) >= 256:
+                        _LN_NODE_META.pop(next(iter(_LN_NODE_META)))
+                    _LN_NODE_META[nid] = (dims, float(eps))
+            return out
 
         def execute(self, x, weight=1.0, bias=0.0):
             # float16/bfloat16 are computed in float32 and handed back in
