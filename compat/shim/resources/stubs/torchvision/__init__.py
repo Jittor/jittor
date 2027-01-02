@@ -24,8 +24,44 @@ class ImageReadMode(metaclass=_IRMMeta):
 # Real tensor transforms (mmrotate h2rbox_v2 self-supervised branch uses
 # transforms.functional.vflip). Implemented on jittor Vars.
 import jittor as _jt
-def _vflip(img): return _jt.flip(img, -2)            # flip height
-def _hflip(img): return _jt.flip(img, -1)            # flip width
+def _vflip(img):
+    from PIL import Image as _Im
+    if isinstance(img, _Im.Image):
+        return img.transpose(_Im.Transpose.FLIP_TOP_BOTTOM)
+    return _frontend_tensor(_jt.flip(img, -2))
+
+def _hflip(img):
+    from PIL import Image as _Im
+    if isinstance(img, _Im.Image):
+        return img.transpose(_Im.Transpose.FLIP_LEFT_RIGHT)
+    return _frontend_tensor(_jt.flip(img, -1))
+
+def _get_image_num_channels(img):
+    from PIL import Image as _Im
+    if isinstance(img, _Im.Image):
+        return len(img.getbands())
+    if img.ndim == 2:
+        return 1
+    if img.ndim >= 3:
+        return int(img.shape[-3])
+    raise TypeError(f"Input ndim should be 2 or more. Got {img.ndim}")
+
+def _get_image_size(img):
+    from PIL import Image as _Im
+    if isinstance(img, _Im.Image):
+        return [int(img.width), int(img.height)]
+    if img.ndim < 2:
+        raise TypeError(f"Input ndim should be 2 or more. Got {img.ndim}")
+    return [int(img.shape[-1]), int(img.shape[-2])]
+
+def _get_dimensions(img):
+    from PIL import Image as _Im
+    if isinstance(img, _Im.Image):
+        return [len(img.getbands()), int(img.height), int(img.width)]
+    if img.ndim < 2:
+        raise TypeError(f"Input ndim should be 2 or more. Got {img.ndim}")
+    c = 1 if img.ndim == 2 else int(img.shape[-3])
+    return [c, int(img.shape[-2]), int(img.shape[-1])]
 def _rot90(img, k=1, dims=(-2, -1)):
     out = img
     for _ in range(k % 4):
@@ -340,16 +376,49 @@ def _normalize(img, mean, std, inplace=False, **k):
     return _frontend_tensor(out)
 
 def _pad(img, padding, fill=0, padding_mode="constant", **k):
+    from PIL import Image as _Im, ImageOps as _ImageOps
+    if isinstance(img, _Im.Image):
+        if isinstance(padding, int):
+            l = t = r = b = int(padding)
+        elif len(padding) == 2:
+            l = r = int(padding[0])
+            t = b = int(padding[1])
+        elif len(padding) == 4:
+            l, t, r, b = (int(v) for v in padding)
+        else:
+            raise ValueError(f"Padding must be an int or a 2/4-element sequence, got {padding!r}")
+        if padding_mode == "constant":
+            if isinstance(fill, (list, tuple)):
+                fill_val = tuple(int(v) for v in fill)
+            else:
+                bands = len(img.getbands())
+                fill_val = (int(fill),) * bands if bands > 1 else int(fill)
+            return _ImageOps.expand(img, border=(l, t, r, b), fill=fill_val)
+        import numpy as _np
+        arr = _np.asarray(img)
+        pad_width = ((t, b), (l, r)) if arr.ndim == 2 else ((t, b), (l, r), (0, 0))
+        np_mode = {"edge": "edge", "reflect": "reflect", "symmetric": "symmetric"}.get(padding_mode)
+        if np_mode is None:
+            raise ValueError(f"Unsupported PIL padding_mode: {padding_mode!r}")
+        return _Im.fromarray(_np.pad(arr, pad_width, mode=np_mode), mode=img.mode)
     # padding: int or [l,t,r,b] (torchvision) ; jittor F.pad wants (l,r,t,b)
+    pad_mode = "replicate" if padding_mode == "edge" else padding_mode
     if isinstance(padding, int):
         l = r = t = b = padding
+        pads = [l, r, t, b]
     elif len(padding) == 2:
         l = r = padding[0]; t = b = padding[1]
+        pads = [l, r, t, b]
     elif len(padding) == 4:
         l, t, r, b = padding
+        pads = [l, r, t, b]
     else:
-        return _nn.pad(img, list(padding), mode="constant", value=fill)
-    return _nn.pad(img, [l, r, t, b], mode="constant", value=fill)
+        pads = list(padding)
+    if pad_mode == "constant":
+        out = _nn.pad(img, pads, mode="constant", value=fill)
+    else:
+        out = _nn.pad(img, pads, mode=pad_mode)
+    return out if type(img) is _jt.Var else _frontend_tensor(out)
 
 def _crop(img, top, left, height, width, **k):
     if not isinstance(img, _jt.Var):
@@ -358,9 +427,26 @@ def _crop(img, top, left, height, width, **k):
             return img.crop((left, top, left + width, top + height))
     return img[..., top:top + height, left:left + width]
 
+def _resized_crop(img, top, left, height, width, size,
+                  interpolation=InterpolationMode.BILINEAR, antialias=None):
+    img = _crop(img, top, left, height, width)
+    return _resize(img, size, interpolation=interpolation, antialias=antialias)
+
 def _center_crop(img, output_size, **k):
-    th, tw = (output_size, output_size) if isinstance(output_size, int) else output_size
-    h, w = img.shape[-2:]
+    if isinstance(output_size, int):
+        th = tw = int(output_size)
+    elif len(output_size) == 1:
+        th = tw = int(output_size[0])
+    else:
+        th, tw = int(output_size[0]), int(output_size[1])
+    w, h = _get_image_size(img)
+    if th > h or tw > w:
+        pad_l = (tw - w) // 2 if tw > w else 0
+        pad_r = (tw - w + 1) // 2 if tw > w else 0
+        pad_t = (th - h) // 2 if th > h else 0
+        pad_b = (th - h + 1) // 2 if th > h else 0
+        img = _pad(img, [pad_l, pad_t, pad_r, pad_b], fill=0)
+        w, h = _get_image_size(img)
     return _crop(img, int(round((h - th) / 2.0)), int(round((w - tw) / 2.0)), th, tw)
 
 def _rgb_to_grayscale(img, num_output_channels=1):
@@ -368,7 +454,8 @@ def _rgb_to_grayscale(img, num_output_channels=1):
     if num_output_channels not in (1, 3):
         raise ValueError("num_output_channels must be 1 or 3")
     if isinstance(img, _Im.Image):
-        return img.convert("L" if num_output_channels == 1 else "RGB")
+        gray_pil = img.convert("L")
+        return gray_pil if num_output_channels == 1 else gray_pil.convert("RGB")
     if img.ndim < 3:
         raise TypeError("image tensor must have at least 3 dimensions")
     channels = img.shape[-3]
@@ -578,6 +665,67 @@ class RandomHorizontalFlip(_nn.Module):
 
     def __repr__(self):
         return f"RandomHorizontalFlip(p={self.p})"
+
+
+class RandomVerticalFlip(_nn.Module):
+    """torchvision.transforms.RandomVerticalFlip for PIL images and tensors."""
+
+    def __init__(self, p=0.5):
+        super().__init__()
+        self.p = float(p)
+
+    def execute(self, img):
+        import random
+        if random.random() >= self.p:
+            return img
+        return _vflip(img)
+
+    forward = execute
+
+    def __repr__(self):
+        return f"RandomVerticalFlip(p={self.p})"
+
+
+class RandomApply(_nn.Module):
+    """torchvision.transforms.RandomApply applying a list of transforms with probability p."""
+
+    def __init__(self, transforms, p=0.5):
+        super().__init__()
+        self.transforms = list(transforms)
+        self.p = float(p)
+
+    def execute(self, img):
+        import random
+        if random.random() >= self.p:
+            return img
+        for t in self.transforms:
+            img = t(img)
+        return img
+
+    forward = execute
+
+    def __repr__(self):
+        return f"RandomApply(p={self.p}, transforms={self.transforms})"
+
+
+class RandomGrayscale(_nn.Module):
+    """torchvision.transforms.RandomGrayscale for PIL images and tensors."""
+
+    def __init__(self, p=0.1):
+        super().__init__()
+        self.p = float(p)
+
+    def execute(self, img):
+        import random
+        if random.random() >= self.p:
+            return img
+        channels = _get_image_num_channels(img)
+        return _rgb_to_grayscale(img, num_output_channels=3 if channels >= 3 else 1)
+
+    forward = execute
+
+    def __repr__(self):
+        return f"RandomGrayscale(p={self.p})"
 
 
 class ToTensor:
@@ -1046,8 +1194,11 @@ _CONCRETE = {"InterpolationMode": InterpolationMode, "ImageReadMode": ImageReadM
              "decode_image": _decode_image, "read_image": _read_image,
              "encode_jpeg": (lambda *a, **k: None), "decode_jpeg": _decode_image,
              "vflip": _vflip, "hflip": _hflip, "rot90": _rot90, "rotate": _rotate,
+             "get_image_size": _get_image_size, "get_dimensions": _get_dimensions,
+             "get_image_num_channels": _get_image_num_channels,
              "pil_to_tensor": _pil_to_tensor, "to_tensor": _to_tensor,
              "resize": _resize, "normalize": _normalize, "pad": _pad, "crop": _crop,
+             "resized_crop": _resized_crop,
              "center_crop": _center_crop, "rgb_to_grayscale": _rgb_to_grayscale,
              "grayscale_to_rgb": _grayscale_to_rgb,
              "make_grid": _make_grid, "save_image": _save_image,
@@ -1058,7 +1209,10 @@ _CONCRETE = {"InterpolationMode": InterpolationMode, "ImageReadMode": ImageReadM
              "CenterCrop": CenterCrop, "RandomCrop": RandomCrop, "ColorJitter": ColorJitter,
              "RandomResizedCrop": RandomResizedCrop,
              "ConvertImageDtype": ConvertImageDtype,
-             "RandomHorizontalFlip": RandomHorizontalFlip}
+             "RandomHorizontalFlip": RandomHorizontalFlip,
+             "RandomVerticalFlip": RandomVerticalFlip,
+             "RandomApply": RandomApply,
+             "RandomGrayscale": RandomGrayscale}
 
 
 class _AnyModule(types.ModuleType):

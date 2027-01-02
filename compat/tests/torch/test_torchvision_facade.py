@@ -248,6 +248,102 @@ class TestTorchvisionFacade(unittest.TestCase):
         g = x.grad.numpy()
         self.assertTrue(np.isfinite(g).all() and np.any(g > 0))
 
+    def test_functional_image_geometry_and_resized_crop_pil_and_tensor(self):
+        from PIL import Image
+        import torchvision.transforms.functional as tvF
+
+        pil_rgb = Image.frombytes("RGB", (6, 4), bytes(range(72)))
+        pil_l = Image.frombytes("L", (6, 4), bytes(range(24)))
+        self.assertEqual(tvF.get_image_size(pil_rgb), [6, 4])
+        self.assertEqual(tvF.get_dimensions(pil_rgb), [3, 4, 6])
+        self.assertEqual(tvF.get_image_num_channels(pil_rgb), 3)
+        self.assertEqual(tvF.get_image_size(pil_l), [6, 4])
+        self.assertEqual(tvF.get_dimensions(pil_l), [1, 4, 6])
+        self.assertEqual(tvF.get_image_num_channels(pil_l), 1)
+
+        rc_pil = tvF.resized_crop(pil_rgb, 1, 1, 2, 4, (6, 8), tvF.InterpolationMode.BICUBIC)
+        expected_pil = pil_rgb.crop((1, 1, 5, 3)).resize((8, 6), Image.Resampling.BICUBIC)
+        self.assertEqual(rc_pil.size, (8, 6))
+        self.assertEqual(rc_pil.tobytes(), expected_pil.tobytes())
+
+        for name, use_cuda in _DEVICES:
+            with self.subTest(device=name), jt.flag_scope(use_cuda=use_cuda):
+                t3 = torch.arange(3 * 4 * 6, dtype=torch.float32, device=name).reshape(3, 4, 6)
+                t2 = torch.arange(4 * 6, dtype=torch.float32, device=name).reshape(4, 6)
+                self.assertEqual(tvF.get_image_size(t3), [6, 4])
+                self.assertEqual(tvF.get_dimensions(t3), [3, 4, 6])
+                self.assertEqual(tvF.get_image_num_channels(t3), 3)
+                self.assertEqual(tvF.get_image_size(t2), [6, 4])
+                self.assertEqual(tvF.get_dimensions(t2), [1, 4, 6])
+                self.assertEqual(tvF.get_image_num_channels(t2), 1)
+                rc_t = tvF.resized_crop(t3, 1, 1, 2, 4, (6, 8), tvF.InterpolationMode.BILINEAR)
+                self.assertEqual(tuple(rc_t.shape), (3, 6, 8))
+                if name == "cuda":
+                    jt.sync([rc_t])
+                    self.assertEqual(rc_t.location(), "device")
+
+    def test_functional_pil_flip_pad_and_center_crop(self):
+        from PIL import Image
+        import torchvision.transforms.functional as tvF
+
+        pil_rgb = Image.frombytes("RGB", (6, 4), bytes(range(72)))
+        self.assertEqual(
+            tvF.hflip(pil_rgb).tobytes(),
+            pil_rgb.transpose(Image.Transpose.FLIP_LEFT_RIGHT).tobytes(),
+        )
+        self.assertEqual(
+            tvF.vflip(pil_rgb).tobytes(),
+            pil_rgb.transpose(Image.Transpose.FLIP_TOP_BOTTOM).tobytes(),
+        )
+
+        padded_const = tvF.pad(pil_rgb, [1, 2, 3, 4], fill=(10, 20, 30))
+        self.assertEqual(padded_const.size, (10, 10))
+        self.assertEqual(padded_const.getpixel((0, 0)), (10, 20, 30))
+        self.assertEqual(padded_const.getpixel((1, 2)), pil_rgb.getpixel((0, 0)))
+
+        padded_edge = tvF.pad(pil_rgb, [1, 1, 1, 1], padding_mode="edge")
+        self.assertEqual(padded_edge.size, (8, 6))
+        self.assertEqual(padded_edge.getpixel((0, 0)), pil_rgb.getpixel((0, 0)))
+
+        cc_small = tvF.center_crop(pil_rgb, (2, 4))
+        self.assertEqual(cc_small.size, (4, 2))
+        self.assertEqual(cc_small.tobytes(), pil_rgb.crop((1, 1, 5, 3)).tobytes())
+
+        cc_large = tvF.center_crop(pil_rgb, (8, 8))
+        self.assertEqual(cc_large.size, (8, 8))
+        self.assertEqual(cc_large.getpixel((0, 0)), (0, 0, 0))
+        self.assertEqual(cc_large.getpixel((1, 2)), pil_rgb.getpixel((0, 0)))
+
+        t3 = torch.ones((3, 4, 6), dtype=torch.float32, device="cpu")
+        cc_t_large = tvF.center_crop(t3, (8, 8))
+        self.assertEqual(tuple(cc_t_large.shape), (3, 8, 8))
+        self.assertEqual(float(cc_t_large[:, 0, 0].sum().item()), 0.0)
+        self.assertEqual(float(cc_t_large[:, 2:6, 1:7].sum().item()), float(t3.sum().item()))
+
+    def test_random_vertical_flip_apply_and_grayscale(self):
+        from PIL import Image
+        import torchvision.transforms as tvT
+
+        pil_rgb = Image.frombytes("RGB", (4, 3), bytes(range(36)))
+        flipped = tvT.RandomVerticalFlip(p=1.0)(pil_rgb)
+        self.assertEqual(flipped.tobytes(), pil_rgb.transpose(Image.Transpose.FLIP_TOP_BOTTOM).tobytes())
+        self.assertIs(tvT.RandomVerticalFlip(p=0.0)(pil_rgb), pil_rgb)
+
+        applied = tvT.RandomApply([tvT.RandomVerticalFlip(p=1.0)], p=1.0)(pil_rgb)
+        self.assertEqual(applied.tobytes(), flipped.tobytes())
+        self.assertIs(tvT.RandomApply([tvT.RandomVerticalFlip(p=1.0)], p=0.0)(pil_rgb), pil_rgb)
+
+        gray_pil = tvT.RandomGrayscale(p=1.0)(pil_rgb)
+        self.assertEqual(gray_pil.mode, "RGB")
+        r, g, b = gray_pil.getpixel((1, 1))
+        self.assertEqual((r, g), (g, b))
+
+        t3 = torch.arange(3 * 3 * 4, dtype=torch.float32, device="cpu").reshape(3, 3, 4)
+        gray_t = tvT.RandomGrayscale(p=1.0)(t3)
+        self.assertEqual(tuple(gray_t.shape), (3, 3, 4))
+        np.testing.assert_allclose(gray_t[0].numpy(), gray_t[1].numpy(), rtol=1e-6)
+        np.testing.assert_allclose(gray_t[1].numpy(), gray_t[2].numpy(), rtol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()
