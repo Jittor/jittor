@@ -171,6 +171,7 @@ _acl_fused_adamw_updates.accepts_live_step = True
 _acl_fused_adamw_updates.accepts_live_hyperparameters = True
 _acl_fused_adamw_updates.live_hyperparameter_dtype = "float32"
 _acl_fused_adamw_updates._is_builtin_acl_fused_adamw = True
+_acl_fused_adamw_updates._builtin_acl_fused_adamw_identity = _acl_fused_adamw_updates
 register_kernel(
     "optim.adamw_fused",
     "acl",
@@ -750,20 +751,17 @@ class AdamW(Optimizer):
                         fused = candidate
             if fused is not None:
                 step_capture = _get_step_capture()
-                if (not step_capture.active() and not step_capture.tracing()
-                        and not isinstance(lr, jt.Var)
-                        and getattr(fused, "_builtin_cuda_fused_adamw_identity", None) is fused
-                        and _native_adamw_writers_intact(active)):
-                    eager_adamw = getattr(jt.core, "_try_cuda_eager_fused_adamw", None)
-                    if eager_adamw is not None:
-                        with jt.no_grad():
-                            if eager_adamw(active, float(lr), float(b0), float(b1),
-                                           float(weight_decay), float(eps)):
-                                for i in active_indices:
-                                    param_steps[i] += 1
-                                continue
-                updates = fused(
-                    active, lr, b0, b1, weight_decay, eps)
+                eager_adamw = getattr(jt.core, "_try_eager_fused_adamw", None)
+                if (eager_adamw is not None and not step_capture.active()
+                        and not step_capture.tracing() and not isinstance(lr, jt.Var)
+                        and _native_adamw_writers_intact(active)
+                        and eager_adamw(active, float(lr), float(b0), float(b1),
+                                        float(weight_decay), float(eps), False, False, fused)):
+                    for i in active_indices:
+                        param_steps[i] += 1
+                    continue
+                with jt.no_grad():
+                    updates = fused(active, lr, b0, b1, weight_decay, eps)
                 copied = False
                 # Providers may return single-pass iterators/generators; only
                 # attempt speculative batch writeback on concrete sequences

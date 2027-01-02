@@ -195,7 +195,7 @@ def _real_singular_values(x):
 _JT_MOD = None
 _NATIVE_VAR_CLS = None
 _MT_L2_NORM = None
-_EAGER_CUDA_NORM = None
+_EAGER_NORM = None
 _MT_NORM_DTYPES = frozenset(("float32", "float16", "bfloat16", "float64"))
 _MT_WIDEN_SRC_DTYPES = frozenset(("float32", "float16", "bfloat16"))
 
@@ -311,11 +311,11 @@ def _try_cuda_full_vector_norm(x, ord, keepdim=False, out_shape=None):
     else:
         target_shape = tuple(out_shape)
 
-    global _EAGER_CUDA_NORM
-    eager = _EAGER_CUDA_NORM
+    global _EAGER_NORM
+    eager = _EAGER_NORM
     if eager is None:
-        eager = getattr(jt.core, "_try_cuda_eager_clip_grad_norm", False)
-        _EAGER_CUDA_NORM = eager
+        eager = getattr(jt.core, "_try_eager_clip_grad_norm", False)
+        _EAGER_NORM = eager
     if eager:
         res_pair = eager([src], 0.0, -2.0 if out_is_f64 else -1.0, type(x), float(ord))
         if res_pair is not None:

@@ -865,7 +865,7 @@ def test_foreach_norm_precision_upcast_cuda_and_rocm_guard(monkeypatch):
         return tensors[0].float().pow(2).sum().sqrt()
 
     monkeypatch.setattr(jt.compiler, "has_rocm", True)
-    monkeypatch.setattr(foreach_mod, "_EAGER_CUDA_NORM", False)
+    monkeypatch.setattr(foreach_mod, "_EAGER_NORM", False)
     monkeypatch.setattr(foreach_mod, "_MT_NORM_OP", fake_mt)
     rocm_out = torch._foreach_norm([x16, xbf], ord=2, dtype=torch.float32)
     assert seen_dtypes == [torch.float32, torch.float32], seen_dtypes

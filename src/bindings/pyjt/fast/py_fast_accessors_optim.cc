@@ -3,6 +3,7 @@
 #include <frameobject.h>
 #endif
 #include "mem/allocator/sfrl_allocator.h"
+#include "ops/composite/fused_adamw_op.h"
 #include "ops/composite/tape_op.h"
 #include "runtime/traversal_epoch.h"
 #include <algorithm>
@@ -3413,6 +3414,125 @@ PyObject* make_fast_grad_mode(PyObject* decorate, int mode) {
     PyType_Modified(type);
     Py_INCREF(type);
     return reinterpret_cast<PyObject*>(type);
+}
+
+static inline bool provider_has_true_flag(PyObject* provider, PyObject* interned_key) {
+    if (!provider || provider == Py_None) return true;
+    if (PyFunction_Check(provider)) {
+        PyObject** dict_ptr = _PyObject_GetDictPtr(provider);
+        PyObject* dict = dict_ptr ? *dict_ptr : nullptr;
+        if (!dict || !PyDict_CheckExact(dict)) return false;
+        PyObject* val = PyDict_GetItem(dict, interned_key);
+        if (!val) return false;
+        if (val == Py_True) return true;
+        if (val == Py_False) return false;
+        Py_INCREF(val);
+        PyObjHolder hold(val);
+        int truth = PyObject_IsTrue(val);
+        if (truth < 0) {
+            PyErr_Clear();
+            return false;
+        }
+        return truth == 1;
+    }
+    PyObject* attr = PyObject_GetAttr(provider, interned_key);
+    if (!attr) {
+        PyErr_Clear();
+        return false;
+    }
+    PyObjHolder holder(attr);
+    int truth = PyObject_IsTrue(attr);
+    if (truth < 0) {
+        PyErr_Clear();
+        return false;
+    }
+    return truth == 1;
+}
+
+static inline bool provider_is_builtin_adamw(PyObject* provider, BackendId backend) {
+    if (!provider || provider == Py_None) return true;
+    PyObject* k_id = nullptr;
+    PyObject* k_flag = nullptr;
+    if (backend == BackendId::Cuda) {
+        static PyObject* s_cuda_id = PyUnicode_InternFromString("_builtin_cuda_fused_adamw_identity");
+        static PyObject* s_cuda_flag = PyUnicode_InternFromString("_is_builtin_cuda_fused_adamw");
+        k_id = s_cuda_id;
+        k_flag = s_cuda_flag;
+    } else if (backend == BackendId::Acl) {
+        static PyObject* s_acl_id = PyUnicode_InternFromString("_builtin_acl_fused_adamw_identity");
+        static PyObject* s_acl_flag = PyUnicode_InternFromString("_is_builtin_acl_fused_adamw");
+        k_id = s_acl_id;
+        k_flag = s_acl_flag;
+    } else {
+        return false;
+    }
+    static PyObject* k_wrapped = PyUnicode_InternFromString("__wrapped__");
+    if (PyFunction_Check(provider)) {
+        PyObject** dict_ptr = _PyObject_GetDictPtr(provider);
+        PyObject* dict = dict_ptr ? *dict_ptr : nullptr;
+        if (dict && PyDict_CheckExact(dict)) {
+            if (PyDict_GetItem(dict, k_wrapped) != nullptr) return false;
+            PyObject* id_val = PyDict_GetItem(dict, k_id);
+            if (id_val != nullptr) return id_val == provider;
+        }
+        return provider_has_true_flag(provider, k_flag);
+    }
+    PyObject* wrapped_attr = PyObject_GetAttr(provider, k_wrapped);
+    if (wrapped_attr) {
+        Py_DECREF(wrapped_attr);
+        return false;
+    }
+    PyErr_Clear();
+    PyObject* id_attr = PyObject_GetAttr(provider, k_id);
+    if (id_attr) {
+        const bool same = (id_attr == provider);
+        Py_DECREF(id_attr);
+        return same;
+    }
+    PyErr_Clear();
+    return provider_has_true_flag(provider, k_flag);
+}
+
+bool try_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
+                           double beta2, double weight_decay, double eps,
+                           bool torch_foreach, bool scalar_recip, PyObject* provider) {
+    if (torch_dispatch_mode_active || keep_graph || save_mem || profiler_enable
+            || step_trace_active() || graph_capture_active() || state_capture_active())
+        return false;
+    const BackendId backend = accelerator_backend_id();
+    if ((backend != BackendId::Cuda && backend != BackendId::Acl)
+            || !provider_is_builtin_adamw(provider, backend))
+        return false;
+    struct ScopedNoGrad {
+        bool& flag;
+        bool prev;
+        bool changed;
+        ScopedNoGrad() : flag(runtime_flag_no_grad()), prev(flag), changed(!prev) {
+            if (changed) set_runtime_no_grad_with_probe(flag, true);
+        }
+        ~ScopedNoGrad() {
+            if (changed) set_runtime_no_grad_with_probe(flag, prev);
+        }
+    } no_grad_scope;
+    if (backend == BackendId::Cuda) {
+        return try_cuda_eager_fused_adamw(
+            active_entries, lr, beta1, beta2, weight_decay, eps, torch_foreach, scalar_recip);
+    }
+    return try_acl_eager_fused_adamw(
+        active_entries, lr, beta1, beta2, weight_decay, eps);
+}
+
+PyObject* try_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
+                                   double eps, PyObject* result_type, double order) {
+    if (torch_dispatch_mode_active) Py_RETURN_NONE;
+    const BackendId backend = accelerator_backend_id();
+    if (backend == BackendId::Cuda) {
+        return try_cuda_eager_clip_grad_norm(grads_obj, max_norm, eps, result_type, order);
+    }
+    if (backend == BackendId::Acl && eps >= 0.0 && order == 2.0) {
+        return try_acl_eager_clip_grad_norm(grads_obj, max_norm, eps, result_type);
+    }
+    Py_RETURN_NONE;
 }
 
 } // namespace jittor

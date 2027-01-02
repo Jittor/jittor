@@ -33,6 +33,7 @@ FusedAdamwOp::FusedAdamwOp(
     }
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_manual_set_vnbb);
+    set_stop_grad();
     const auto param_dtype = parameters[0]->dtype();
     USER_CHECK(param_dtype == ns_float32 || param_dtype == ns_float16
                || param_dtype == ns_bfloat16 || param_dtype == ns_float64)
@@ -47,12 +48,10 @@ FusedAdamwOp::FusedAdamwOp(
         USER_CHECK(parameters[i]->dtype() == variances[i]->dtype()) << "fused_adamw parameters and variances must have matching dtype" << "at index" << i;
         USER_CHECK(parameters[i]->dtype() == gradients[i]->dtype()) << "fused_adamw parameters and gradients must have matching dtype" << "at index" << i;
     }
-    for (auto value : parameters)
-        new_parameters.push_back(create_output(nullptr, value->dtype()));
-    for (auto value : moments)
-        new_moments.push_back(create_output(nullptr, value->dtype()));
-    for (auto value : variances)
-        new_variances.push_back(create_output(nullptr, value->dtype()));
+    auto make_stopped_out = [&](Var* v) { Var* o = create_output(nullptr, v->dtype()); o->set_stop_grad(); return o; };
+    for (auto value : parameters) new_parameters.push_back(make_stopped_out(value));
+    for (auto value : moments) new_moments.push_back(make_stopped_out(value));
+    for (auto value : variances) new_variances.push_back(make_stopped_out(value));
 }
 
 VarPtr FusedAdamwOp::grad(Var* out, Var* dout, Var* v, int v_index) {

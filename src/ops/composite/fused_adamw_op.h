@@ -1,6 +1,10 @@
 #pragma once
 
 #include "core/op.h"
+#ifndef JIT
+struct _object;
+using PyObject = _object;
+#endif
 
 namespace jittor {
 
@@ -23,5 +27,18 @@ struct FusedAdamwOp : Op {
     void infer_shape() override;
     DECLARE_jit_run;
 };
+
+#ifndef JIT
+// Unified backend-agnostic eager multi-tensor in-place AdamW step (CUDA / ACL).
+// @pyjt(_try_eager_fused_adamw)
+bool try_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
+    double beta2, double weight_decay, double eps,
+    bool torch_foreach=false, bool scalar_recip=false, PyObject* provider=nullptr);
+
+// Unified backend-agnostic eager multi-tensor clip_grad_norm / full-vector norm (CUDA / ACL).
+// @pyjt(_try_eager_clip_grad_norm)
+PyObject* try_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
+    double eps, PyObject* result_type, double order=2.0);
+#endif
 
 } // jittor

@@ -449,9 +449,8 @@ def _clip_grad_norm_device(grads, max_norm, norm_type=2.0,
     order = float(norm_type) if grads else None
     if (not shard_reduce and not error_if_nonfinite
             and order in (1.0, 2.0, float("inf"))):
-        acl_clip = getattr(jt.core, "_try_acl_eager_clip_grad_norm", None)
-        cuda_clip = getattr(jt.core, "_try_cuda_eager_clip_grad_norm", None)
-        if acl_clip is not None or cuda_clip is not None:
+        eager_clip = getattr(jt.core, "_try_eager_clip_grad_norm", None)
+        if eager_clip is not None:
             sc = _CLIP_STEP_CAPTURE
             if sc is None:
                 from jittor._runtime import step_capture as sc
@@ -461,12 +460,7 @@ def _clip_grad_norm_device(grads, max_norm, norm_type=2.0,
                 if get_ctx is None:
                     from .context import get_install_context as get_ctx
                     _CLIP_CTX_FN = get_ctx
-                target_var = get_ctx(jt).target_namespace.Var
-                res = None
-                if acl_clip is not None and order == 2.0:
-                    res = acl_clip(grads, float(max_norm), 1e-6, target_var)
-                if res is None and cuda_clip is not None:
-                    res = cuda_clip(grads, float(max_norm), 1e-6, target_var, order)
+                res = eager_clip(grads, float(max_norm), 1e-6, get_ctx(jt).target_namespace.Var, order)
                 if res is not None:
                     total, out_kind = res
                     if out_kind == 1:

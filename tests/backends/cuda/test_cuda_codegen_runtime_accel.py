@@ -778,7 +778,7 @@ def test_g4_native_adamw_eager_and_graph_200_params_parity(dtype, monkeypatch):
     init_p = [rng.randn(*s).astype(np.float32) for s in shapes]
     init_g = [rng.randn(*s).astype(np.float32) * 0.1 for s in shapes]
 
-    orig_eager = jt.core._try_cuda_eager_fused_adamw
+    orig_eager = jt.core._try_eager_fused_adamw
     orig_fused_op = jt.fused_adamw
 
     def run_native(fused_flag, eager_ready, allow_eager=True):
@@ -798,7 +798,7 @@ def test_g4_native_adamw_eager_and_graph_200_params_parity(dtype, monkeypatch):
             return orig_fused_op(*args, **kwargs)
 
         with monkeypatch.context() as mp:
-            mp.setattr(jt.core, "_try_cuda_eager_fused_adamw", spy_eager)
+            mp.setattr(jt.core, "_try_eager_fused_adamw", spy_eager)
             mp.setattr(jt, "fused_adamw", spy_fused_op)
             with jt.flag_scope(use_cuda=1):
                 params = [jt.array(a).cast(dtype) for a in init_p]
