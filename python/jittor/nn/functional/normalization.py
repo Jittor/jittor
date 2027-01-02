@@ -493,7 +493,7 @@ def batch_norm(x, running_mean, running_var, weight=1, bias=0, training=False,
 
 
 def _instance_norm_can_use_group_norm(x, weight, bias, eps):
-    if not isinstance(x, jt.Var) or x.ndim < 3:
+    if not isinstance(x, jt.Var) or getattr(x, "_is_meta", False) or x.ndim < 3:
         return False
     if any(int(d) <= 0 for d in x.shape):
         return False
@@ -509,6 +509,8 @@ def _instance_norm_can_use_group_norm(x, weight, bias, eps):
     channels = int(x.shape[1])
     for param in (weight, bias):
         if isinstance(param, jt.Var):
+            if getattr(param, "_is_meta", False):
+                return False
             if param.ndim != 1 or int(param.shape[0]) != channels:
                 return False
             if _jittor_dtype_name(param.dtype) != xdt:
@@ -553,9 +555,13 @@ def instance_norm(x,
     if _instance_norm_can_use_group_norm(x, weight, bias, eps):
         return group_norm(x, int(x.shape[1]), weight, bias, eps)
     dims = list(range(2,x.ndim))
-    xhat = _ln_normalize(x, dims, eps)   # stable custom backward, see _ln_normalize
     weight = 1.0 if weight is None else weight
     bias = 0.0 if bias is None else bias
+    if getattr(x, "_is_meta", False):
+        with jt.flag_scope(use_cuda=0):
+            xhat = _ln_normalize(x, dims, eps)
+            return _restore_half_dtype(_affine(xhat, weight, bias, x.shape[1], x.ndim), x)
+    xhat = _ln_normalize(x, dims, eps)   # stable custom backward, see _ln_normalize
     return _restore_half_dtype(_affine(xhat, weight, bias, x.shape[1], x.ndim), x)
 
 

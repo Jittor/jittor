@@ -273,3 +273,33 @@ def test_instance_norm_edge_cases_and_higher_order_grad(device):
         with torch.autocast("cuda", dtype=torch.float16):
             y_amp = nn.InstanceNorm2d(4, affine=True).cuda()(x.detach())
             assert np.isfinite(y_amp.detach().float().cpu().numpy()).all()
+
+
+def test_instance_norm_meta_device_tensors():
+    import jittor as jt
+
+    for use_cuda in ([0, 1] if torch.cuda.is_available() else [0]):
+        with jt.flag_scope(use_cuda=use_cuda):
+            x = torch.empty(2, 4, 6, 8, device="meta", dtype=torch.float32)
+            w = torch.empty(4, device="meta", dtype=torch.float32)
+            b = torch.empty(4, device="meta", dtype=torch.float32)
+
+            y = F.instance_norm(x)
+            assert y.is_meta and tuple(y.shape) == (2, 4, 6, 8) and y.dtype == torch.float32
+
+            y_wb = F.instance_norm(x, weight=w, bias=b)
+            assert y_wb.is_meta and tuple(y_wb.shape) == (2, 4, 6, 8) and y_wb.dtype == torch.float32
+
+            x_nc = torch.empty(2, 4, 8, 6, device="meta", dtype=torch.float32).transpose(2, 3)
+            assert x_nc.is_meta and not x_nc.is_contiguous()
+            y_nc = F.instance_norm(x_nc, weight=w, bias=b)
+            assert y_nc.is_meta and tuple(y_nc.shape) == (2, 4, 6, 8) and y_nc.dtype == torch.float32
+
+            mod = nn.InstanceNorm2d(4, affine=True, device="meta")
+            y_mod = mod(x)
+            assert y_mod.is_meta and tuple(y_mod.shape) == (2, 4, 6, 8)
+
+            if use_cuda == 1:
+                with torch.autocast("cuda", dtype=torch.float16):
+                    y_amp = F.instance_norm(x, weight=w, bias=b)
+                    assert y_amp.is_meta and tuple(y_amp.shape) == (2, 4, 6, 8)
