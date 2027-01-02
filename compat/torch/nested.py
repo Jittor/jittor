@@ -297,10 +297,7 @@ class _StridedNestedTensor(_NestedTensorBase):
         raise TypeError(f"strided nested tensor does not support indexing with {type(item)}")
 
     def __reduce__(self):
-        return (
-            _rebuild_strided_nested_tensor,
-            ([(t._jt_host_numpy(), _jittor_dtype_name(t.dtype)) for t in self._tensors],),
-        )
+        return (_rebuild_strided_nested_tensor, (_encode_nested_reduce(self._tensors),))
 
     def __repr__(self):
         body = ",\n  ".join(repr(t) for t in self._tensors)
@@ -310,9 +307,22 @@ class _StridedNestedTensor(_NestedTensorBase):
 _StridedNestedTensor.__name__ = "Tensor"
 
 
+def _encode_nested_reduce(tensors):
+    return [
+        (t._jt_host_numpy(), _jittor_dtype_name(t.dtype)) if isinstance(t, jt.Var) else t
+        for t in tensors
+    ]
+
+
+def _decode_nested_reduce(encoded_tensors):
+    return [
+        item if isinstance(item, jt.Var) else _rebuild_var_from_numpy(*item)
+        for item in encoded_tensors
+    ]
+
+
 def _rebuild_strided_nested_tensor(encoded_tensors):
-    tensors = [_rebuild_var_from_numpy(arr, dtype_str) for arr, dtype_str in encoded_tensors]
-    return _StridedNestedTensor.from_tensors(tensors)
+    return _StridedNestedTensor.from_tensors(_decode_nested_reduce(encoded_tensors))
 
 
 class NestedTensor(_NestedTensorBase):
@@ -648,7 +658,7 @@ class NestedTensor(_NestedTensorBase):
         return out
 
     def __reduce__(self):
-        return (_rebuild_nested_tensor, ([(t._jt_host_numpy(), _jittor_dtype_name(t.dtype)) for t in self._tensors], self._ragged_idx))
+        return (_rebuild_nested_tensor, (_encode_nested_reduce(self._tensors), self._ragged_idx))
 
     def __repr__(self):
         return f"NestedTensor(values={self._values}, offsets={self._offsets})"
@@ -658,8 +668,7 @@ _NestedTensor = NestedTensor
 
 
 def _rebuild_nested_tensor(encoded_tensors, ragged_idx):
-    tensors = [_rebuild_var_from_numpy(arr, dtype_str) for arr, dtype_str in encoded_tensors]
-    return NestedTensor.from_tensors(tensors, ragged_idx=ragged_idx)
+    return NestedTensor.from_tensors(_decode_nested_reduce(encoded_tensors), ragged_idx=ragged_idx)
 
 
 _TensorMetaBase = jt.core._tensor_meta_base() if hasattr(jt.core, "_tensor_meta_base") else type
@@ -718,7 +727,8 @@ def _rebuild_var_from_numpy(np_arr, dtype_str=None):
     from .tensor_state import compatibility_owner
     target = compatibility_owner(jt)
     if target is not jt:
-        return target.tensor(np_arr, dtype=dtype_str)
+        dtype = None if dtype_str is None else getattr(target, _jittor_dtype_name(dtype_str))
+        return target.tensor(np_arr, dtype=dtype)
     v = jt.array(np_arr)
     if dtype_str is not None and _jittor_dtype_name(v.dtype) != dtype_str:
         # numpy can't represent bfloat16 (.numpy() upcasts to float32); restore
