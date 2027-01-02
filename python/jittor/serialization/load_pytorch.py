@@ -387,7 +387,7 @@ def load_pytorch(fn_name, weights_only=False):
        #import pdb; pdb.set_trace();
        #print(data_file)
         if _jittor_dtype_name(data_file.dtype) == "uint8":
-            data_file = data_file.numpy().tobytes()
+            data_file = data_file.fetch_sync().tobytes()
         else:
             data_file = data_file.data.tobytes()
         data_file = io.BytesIO(data_file)

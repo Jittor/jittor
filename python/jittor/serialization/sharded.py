@@ -112,9 +112,9 @@ def write_rank_state(state, directory, rank, world_size, global_rank):
                     # including signed zero and NaN payloads, with no cast.
                     dense = tensor.contiguous()
                     raw = jt.reinterpret_view(dense, dense.shape, "uint16")
-                    array = np.array(raw.numpy(), copy=True)
+                    array = np.array(raw.fetch_sync(), copy=True)
                 else:
-                    array = np.array(tensor.numpy(), copy=True)
+                    array = np.array(tensor.fetch_sync(), copy=True)
             else:
                 backend, device = "numpy", None
                 array = np.array(tensor, copy=True)

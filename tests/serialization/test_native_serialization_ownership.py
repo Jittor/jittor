@@ -112,3 +112,50 @@ def test_historical_rebuild_pickle_roundtrip():
     canonical = importlib.import_module("jittor.serialization.load_pytorch")
     assert legacy.jittor_rebuild is canonical.jittor_rebuild
     assert pickle.loads(pickle.dumps(legacy.jittor_rebuild)) is canonical.jittor_rebuild
+
+
+@pytest.mark.cuda
+def test_native_load_parameters_preserves_device_and_trainability_across_devices():
+    from _helpers.capability import require_accelerator
+    from jittor._core.var import _logical_device_spelling
+
+    require_accelerator("cuda")
+    # Explicit CPU Var -> CUDA native module: stays on CUDA, trainable weight stays trainable, frozen bias stays stopped.
+    with jt.flag_scope(use_cuda=1):
+        dst_cuda = jt.nn.Linear(4, 3)
+        dst_cuda.weight.sync()
+        dst_cuda.bias.stop_grad()
+        src_cpu_w = jt.ones((3, 4), dtype="float32")._copy_to_cpu()
+        src_cpu_b = jt.zeros((3,), dtype="float32")._copy_to_cpu()
+        src_cpu_w.sync()
+        src_cpu_b.sync()
+        assert _logical_device_spelling(src_cpu_w) == "cpu"
+        dst_cuda.load_parameters({"weight": src_cpu_w, "bias": src_cpu_b})
+        assert _logical_device_spelling(dst_cuda.weight).startswith("cuda:")
+        assert not dst_cuda.weight.is_stop_grad()
+        assert dst_cuda.bias.is_stop_grad()
+        x_cuda = jt.ones((2, 4), dtype="float32")
+        gw_cuda = jt.grad(dst_cuda(x_cuda).sum(), dst_cuda.weight)
+        assert float(np.abs(gw_cuda.fetch_sync()).max()) > 0.0
+
+    # Explicit CUDA Var -> explicit CPU native module: stays on CPU, trainable weight stays trainable, frozen bias stays stopped.
+    with jt.flag_scope(use_cuda=1):
+        src_cuda_w = jt.ones((3, 4), dtype="float32").to_device(0)
+        src_cuda_b = jt.zeros((3,), dtype="float32").to_device(0)
+        src_cuda_w.sync()
+        src_cuda_b.sync()
+        assert _logical_device_spelling(src_cuda_w).startswith("cuda:")
+    with jt.flag_scope(use_cuda=0):
+        dst_cpu = jt.nn.Linear(4, 3)
+        dst_cpu.weight = dst_cpu.weight._copy_to_cpu()
+        dst_cpu.bias = dst_cpu.bias._copy_to_cpu()
+        dst_cpu.weight.sync()
+        dst_cpu.bias.stop_grad()
+        assert _logical_device_spelling(dst_cpu.weight) == "cpu"
+        dst_cpu.load_parameters({"weight": src_cuda_w, "bias": src_cuda_b})
+        assert _logical_device_spelling(dst_cpu.weight) == "cpu"
+        assert not dst_cpu.weight.is_stop_grad()
+        assert dst_cpu.bias.is_stop_grad()
+        x_cpu = jt.ones((2, 4), dtype="float32")
+        gw_cpu = jt.grad(dst_cpu(x_cpu).sum(), dst_cpu.weight)
+        assert float(np.abs(gw_cpu.fetch_sync()).max()) > 0.0
