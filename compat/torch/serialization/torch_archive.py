@@ -94,7 +94,8 @@ def _rebuild_meta_tensor_no_storage(dtype, size, stride, requires_grad=False):
 
 def _meta_tensor(size, dtype, stride, offset, requires_grad):
     g = get_install_context(jt).target_namespace
-    value = g.empty(size, dtype=dtype, device="meta", requires_grad=requires_grad)
+    dtype_obj = _dtype(dtype) if isinstance(dtype, str) else dtype
+    value = g.empty(size, dtype=dtype_obj, device="meta", requires_grad=requires_grad)
     value._jittor_torch_meta_layout = (tuple(stride), int(offset))
     return value
 
@@ -173,7 +174,7 @@ class _ArchiveUnpickler(_pickle.Unpickler):
                 raise _pickle.UnpicklingError(f"inconsistent checkpoint dtype for storage {key}")
             if base is None:
                 arr = _np_from_storage(raw, dtype_str, numel, self.byteorder)
-                base = g.tensor(arr, dtype=dtype_str, device="cpu", requires_grad=False).reshape((-1,))
+                base = g.tensor(arr, dtype=_dtype(dtype_str), device="cpu", requires_grad=False).reshape((-1,))
                 self.base_tensors[key] = base
                 if self.source_devices is not None:
                     self.source_devices[id(base)] = source_device
