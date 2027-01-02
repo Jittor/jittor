@@ -55,14 +55,12 @@ def randint_like(input, low=None, high=None, dtype=None, device=None,
     }
     if target_name.startswith("complex"):
         raise RuntimeError("check_random_bounds handles only integral, floating-point and boolean types")
-    if target_name in bounds and target_name != "bool":
+    if target_name in bounds:
         lo, hi = bounds[target_name]
         if low < lo:
             raise RuntimeError("from is out of bounds for %s" % target_name)
         if high - 1 > hi:
             raise RuntimeError("to - 1 is out of bounds for %s" % target_name)
-    if target_name == "bool" and (low < 0 or high > 2):
-        raise RuntimeError("to - 1 is out of bounds for bool")
     dev_type = (
         getattr(device, "type", str(device).split(":", 1)[0])
         if device is not None else None
@@ -108,11 +106,9 @@ def randint_like(input, low=None, high=None, dtype=None, device=None,
         return result
     with tensor_frontend(owner.Var, device=device,
                          like=None if device is not None else input):
-        # jt.randint_like takes the reference's device and dtype; the
-        # frontend scope above applies an explicit `device=` over the top.
-        result = jt.randint_like(input, low, high)
-    if dtype is not None:
-        result = result.cast(_dtype_to_str(dtype))
+        result = jt.randint(low, high, input.shape, target_name)
+    if not requires_grad:
+        result = result.detach()
     if requires_grad:
         result.requires_grad_(True)
         _torch_register_leaf(result)
