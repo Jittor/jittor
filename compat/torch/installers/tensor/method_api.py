@@ -5246,8 +5246,9 @@ def _logical_not_ordered(current):
 
 
 def _lerp_ordered(current, end, weight):
-    from ..numerical.elementwise import lerp
-    return lerp(current, end, weight)
+    from ..numerical.elementwise import _compute_lerp_validated, _validate_lerp_args
+    info = _validate_lerp_args(current, end, weight, inplace=True)
+    return _compute_lerp_validated(current, end, weight, info, inplace=True)
 
 
 def _addcmul_ordered(current, tensor1, tensor2, value):
@@ -6687,23 +6688,66 @@ def _api_pow_(self, exponent):
     return _write_inplace_arithmetic_result(self, value, fresh_result=True)
 
 
+def _lerp_inplace_eager(self, end, weight):
+    """Non-dispatching eager implementation for aten.lerp_.* kernels."""
+    from ..numerical.elementwise import _compute_lerp_validated, _validate_lerp_args
+    info = _validate_lerp_args(self, end, weight, inplace=True)
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _lerp_ordered, end, weight)
+    from ..core import _check_elementwise_overlap
+    _check_elementwise_overlap(self, end, None, dense_only=True)
+    if isinstance(weight, _NativeVar):
+        _check_elementwise_overlap(self, weight, None, dense_only=True)
+    source = _inplace_view_input(self)
+    if (not _owner.jt.flags.no_grad
+            and (self.requires_grad
+                 or end.requires_grad
+                 or (isinstance(weight, _NativeVar) and weight.requires_grad))):
+        source = source.clone()
+    res = _compute_lerp_validated(source, end, weight, info, inplace=True)
+    return _ip(self, res)
+
+
 def _api_lerp(self, end, weight):
-    from ..numerical.elementwise import lerp
-    return lerp(self, end, weight)
+    from ..._tf_fast import _PLAIN_ARG_TYPES, get_plain_arg_types
+    plain = _PLAIN_ARG_TYPES or get_plain_arg_types()
+    need_tf = type(self) not in plain or type(end) not in plain or type(weight) not in plain
+    if need_tf:
+        from ...wrapper_subclass import dispatch_torch_function
+        handled, res = dispatch_torch_function(
+            _owner.compatibility_owner(_owner.jt).Tensor.lerp, (self, end, weight), {}
+        )
+        if handled:
+            return res
+    from ..numerical.elementwise import _check_lerp_arg_types, _lerp_eager
+    _check_lerp_arg_types(self, end, weight, out=None, inplace=False)
+    if _active_threads or need_tf:
+        from ...wrapper_subclass import dispatch_torch_dispatch
+        handled, res = dispatch_torch_dispatch("lerp", (self, end, weight), {})
+        if handled:
+            return res
+    return _lerp_eager(self, end, weight, out=None)
 
 
 def _api_lerp_(self, end, weight):
-    if _active_threads and any_torch_dispatch_mode_on_stack():
+    from ..._tf_fast import _PLAIN_ARG_TYPES, get_plain_arg_types
+    plain = _PLAIN_ARG_TYPES or get_plain_arg_types()
+    need_tf = type(self) not in plain or type(end) not in plain or type(weight) not in plain
+    if need_tf:
+        from ...wrapper_subclass import dispatch_torch_function
+        handled, res = dispatch_torch_function(
+            _owner.compatibility_owner(_owner.jt).Tensor.lerp_, (self, end, weight), {}
+        )
+        if handled:
+            return res
+    from ..numerical.elementwise import _check_lerp_arg_types
+    _check_lerp_arg_types(self, end, weight, out=None, inplace=True)
+    if _active_threads or need_tf:
         ov = "Tensor" if isinstance(weight, _NativeVar) else "Scalar"
         handled, result = _dispatch_inplace("lerp_", ov, (self, end, weight))
         if handled:
             return result
-    if _maybe_overlapping_view(self):
-        return _ordered_view_update(self, _lerp_ordered, end, weight)
-    from ..numerical.elementwise import lerp
-    source = _inplace_saved_input(self, end)
-    res = lerp(source, end, weight)
-    return _ip(self, res, preserve_storage=True)
+    return _lerp_inplace_eager(self, end, weight)
 
 
 def _unpack_addc_args(op_name, args, value, kwargs):

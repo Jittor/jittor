@@ -1,6 +1,7 @@
 """Torch numerical elementwise operations."""
 
 import math
+import numpy as np
 
 import jittor as jt
 from jittor._core.dtypes import var_dtype_name
@@ -410,18 +411,377 @@ def remainder(input, other):
     return input % other
 
 
-def lerp(input, end, weight):
-    """Linearly interpolate between ``input`` and ``end``."""
-    from . import jt
-    if isinstance(weight, jt.Var):
-        return jt.where(
-            jt.abs(weight) < 0.5,
-            input + weight * (end - input),
-            end - (end - input) * (1.0 - weight),
+_LERP_ALLOWED_DTYPES = frozenset((
+    "float16", "bfloat16", "float32", "float64", "complex64", "complex128",
+))
+_LERP_COMPLEX_DTYPES = frozenset(("complex64", "complex128"))
+_LERP_FLOAT_DTYPES = frozenset(("float16", "bfloat16", "float32", "float64"))
+_LERP_SCALAR_TYPES = (bool, int, float, complex, np.bool_, np.number)
+
+
+def _lerp_arg_type_error(op_name, args, out=None, *, allow_out=True):
+    names = [
+        "Tensor" if isinstance(a, jt.Var) else type(a).__name__
+        for a in args
+    ]
+    if out is not None:
+        out_name = "Tensor" if isinstance(out, jt.Var) else type(out).__name__
+        names.append(f"out={out_name}")
+    sig = (
+        " * (Tensor input, Tensor end, Tensor weight, *, Tensor out = None)"
+        " * (Tensor input, Tensor end, Number weight, *, Tensor out = None)"
+        if allow_out else
+        " * (Tensor end, Tensor weight) * (Tensor end, Number weight)"
+    )
+    raise TypeError(
+        f"{op_name}() received an invalid combination of arguments - "
+        f"got ({', '.join(names)}), but expected one of:{sig}"
+    )
+
+
+def _broadcast_two_shapes(sa, sb):
+    ra, rb = len(sa), len(sb)
+    rank = ra if ra >= rb else rb
+    out = [0] * rank
+    for i in range(1, rank + 1):
+        da = sa[ra - i] if i <= ra else 1
+        db = sb[rb - i] if i <= rb else 1
+        if da == db:
+            out[rank - i] = da
+        elif da == 1:
+            out[rank - i] = db
+        elif db == 1:
+            out[rank - i] = da
+        else:
+            raise RuntimeError(
+                f"The size of tensor a ({da}) must match the size of tensor b ({db}) "
+                f"at non-singleton dimension {rank - i}"
+            )
+    return tuple(out)
+
+
+def _lerp_scalar_type_label(dt):
+    if dt == "complex32":
+        return "ComplexHalf"
+    from ...dtype_metadata import _torch_scalar_type_name
+    return _torch_scalar_type_name(dt)
+
+
+def _cast_lerp_tensor(x, target_dt):
+    cur = var_dtype_name(x)
+    if cur == target_dt:
+        return x
+    keep_grad = bool(getattr(x, "requires_grad", False)) and not jt.flags.no_grad
+    if target_dt in _LERP_COMPLEX_DTYPES and cur not in _LERP_COMPLEX_DTYPES:
+        base_float = "float64" if target_dt == "complex128" else "float32"
+        if cur != base_float:
+            x = x.cast(base_float)
+        res = x.cast(target_dt)
+    else:
+        res = x.cast(target_dt)
+    if not keep_grad and bool(getattr(res, "requires_grad", False)):
+        res = res.stop_grad()
+    return res
+
+
+def _check_lerp_arg_types(input, end, weight, *, out=None, inplace=False):
+    w_is_tensor = isinstance(weight, jt.Var)
+    if (not isinstance(input, jt.Var)
+            or not isinstance(end, jt.Var)
+            or not (w_is_tensor or isinstance(weight, _LERP_SCALAR_TYPES))
+            or (out is not None and not isinstance(out, jt.Var))):
+        if inplace:
+            _lerp_arg_type_error("lerp_", (end, weight), allow_out=False)
+        _lerp_arg_type_error("lerp", (input, end, weight), out, allow_out=True)
+    return w_is_tensor
+
+
+def _validate_lerp_args(input, end, weight, *, out=None, inplace=False):
+    """Validate lerp/lerp_ operands in PyTorch's exact error order."""
+    w_is_tensor = _check_lerp_arg_types(input, end, weight, out=out, inplace=inplace)
+
+    # 1. Autograd rejection precedes dtype and shape validation.
+    if out is not None:
+        from ..core import _check_out_autograd
+        _check_out_autograd("lerp", out, inputs=(input, end, weight))
+        check_inplace = getattr(out, "_check_inplace_autograd", None)
+        if callable(check_inplace):
+            check_inplace()
+    elif inplace:
+        input._check_inplace_autograd()
+        if not jt.flags.no_grad and input.requires_grad:
+            if input.is_leaf:
+                raise RuntimeError(
+                    "a leaf Variable that requires grad is being used in an in-place operation."
+                )
+            if input._view_base_is_trainable_leaf():
+                raise RuntimeError(
+                    "a view of a leaf Variable that requires grad is being used in an in-place operation."
+                )
+
+    from ...dtype_metadata import _torch_cpp_type_name
+
+    in_dt = var_dtype_name(input)
+    end_dt = var_dtype_name(end)
+    w_is_non0d = w_is_tensor and int(weight.ndim) > 0
+    w_dt = var_dtype_name(weight) if w_is_tensor else None
+    in_meta = bool(getattr(input, "_is_meta", False))
+
+    # 2. Exact dtype match for end and non-0D tensor weight.
+    if end_dt != in_dt:
+        if in_meta and bool(getattr(end, "_is_meta", False)):
+            raise RuntimeError(
+                f"expected dtype torch.{in_dt} for `end`, but got dtype torch.{end_dt}"
+            )
+        raise RuntimeError(
+            f"expected dtype {_torch_cpp_type_name(in_dt)} for `end` "
+            f"but got dtype {_torch_cpp_type_name(end_dt)}"
         )
-    if abs(weight) < 0.5:
-        return input + weight * (end - input)
-    return end - (end - input) * (1.0 - weight)
+    if w_is_non0d and w_dt != in_dt:
+        if in_meta and bool(getattr(weight, "_is_meta", False)):
+            raise RuntimeError(
+                f"expected dtype torch.{in_dt} for `weight`, but got dtype torch.{w_dt}"
+            )
+        raise RuntimeError(
+            f"expected dtype {_torch_cpp_type_name(in_dt)} for `weight` "
+            f"but got dtype {_torch_cpp_type_name(w_dt)}"
+        )
+
+    # 3. Device consistency (CPU 0-D scalar weight is allowed with non-CPU inputs).
+    in_dev = input.device
+    for other in (end, weight if w_is_non0d else None, out):
+        if other is not None and other.device != in_dev:
+            raise RuntimeError(
+                f"Expected all tensors to be on the same device, "
+                f"but found at least two devices, {in_dev} and {other.device}!"
+            )
+    if w_is_tensor and not w_is_non0d and weight.device != in_dev:
+        if weight.device.type != "cpu":
+            raise RuntimeError(
+                f"Expected all tensors to be on the same device, "
+                f"but found at least two devices, {weight.device} and {in_dev}!"
+            )
+
+    # 4. Scalar / 0-D tensor weight promotion and complex scalar validation.
+    scalar_w = None
+    if not w_is_tensor:
+        scalar_w = weight.item() if isinstance(weight, (np.bool_, np.number)) else weight
+        if isinstance(scalar_w, complex) and in_dt not in _LERP_COMPLEX_DTYPES:
+            if scalar_w.imag != 0:
+                raise RuntimeError(
+                    f"value cannot be converted to type {_torch_cpp_type_name(in_dt)} without overflow"
+                )
+            scalar_w = float(scalar_w.real)
+        common_dtype = in_dt
+    elif w_is_non0d:
+        common_dtype = in_dt
+    else:
+        if int(input.ndim) == 0 and int(end.ndim) == 0:
+            from ..core import _result_type_many
+            common_dtype = _result_type_many(input, end, weight)
+        elif w_dt in _LERP_COMPLEX_DTYPES:
+            if in_dt in _LERP_COMPLEX_DTYPES:
+                common_dtype = in_dt
+            elif in_dt == "float64":
+                common_dtype = "complex128"
+            elif in_dt in ("float32", "bfloat16"):
+                common_dtype = "complex64"
+            elif in_dt == "float16":
+                common_dtype = "complex32"
+            else:
+                common_dtype = w_dt
+        elif w_dt in _LERP_FLOAT_DTYPES:
+            common_dtype = in_dt if in_dt in _LERP_ALLOWED_DTYPES else w_dt
+        else:
+            common_dtype = in_dt
+
+    # 5. Broadcast shape check (precedes NotImplementedError and output cast check).
+    in_shape = tuple(int(d) for d in input.shape)
+    bcast_shape = _broadcast_two_shapes(in_shape, tuple(int(d) for d in end.shape))
+    if w_is_non0d:
+        bcast_shape = _broadcast_two_shapes(bcast_shape, tuple(int(d) for d in weight.shape))
+    if inplace and bcast_shape != in_shape:
+        raise RuntimeError(
+            f"output with shape {list(in_shape)} doesn't match the broadcast shape {list(bcast_shape)}"
+        )
+
+    # 6. Kernel dtype support (skipped on meta except unsupported ComplexHalf).
+    if common_dtype not in _LERP_ALLOWED_DTYPES and (not in_meta or common_dtype == "complex32"):
+        scalar_name = _lerp_scalar_type_label(common_dtype)
+        if in_dev.type == "cuda":
+            raise NotImplementedError(f'"lerp_cuda" not implemented for \'{scalar_name}\'')
+        kname = "lerp_kernel_tensor" if w_is_tensor else "lerp_kernel_scalar"
+        raise NotImplementedError(f'"{kname}" not implemented for \'{scalar_name}\'')
+
+    # 7. Destination dtype & overlap checks before computing or mutating.
+    out_dt = None
+    if inplace:
+        from ..core import _can_cast_names
+        if common_dtype != in_dt and not _can_cast_names(common_dtype, in_dt):
+            raise RuntimeError(
+                f"result type {_lerp_scalar_type_label(common_dtype)} can't be cast "
+                f"to the desired output type {_lerp_scalar_type_label(in_dt)}"
+            )
+    elif out is not None:
+        out_dt = var_dtype_name(out)
+        if w_is_non0d:
+            if out_dt != common_dtype:
+                raise RuntimeError(
+                    f"Found dtype {_lerp_scalar_type_label(out_dt)} "
+                    f"but expected {_lerp_scalar_type_label(common_dtype)}"
+                )
+        else:
+            from ..core import _can_cast_names
+            if not _can_cast_names(common_dtype, out_dt):
+                raise RuntimeError(
+                    f"result type {_lerp_scalar_type_label(common_dtype)} can't be cast "
+                    f"to the desired output type {_lerp_scalar_type_label(out_dt)}"
+                )
+        out_shape = tuple(int(d) for d in out.shape)
+        if not in_meta and out_shape == bcast_shape:
+            from ..core import _check_elementwise_overlap
+            srcs = (input, end, weight) if w_is_tensor else (input, end)
+            for src in srcs:
+                _check_elementwise_overlap(out, src, None, dense_only=True)
+
+    return (
+        in_dt, end_dt, w_dt, w_is_tensor, scalar_w,
+        common_dtype, bcast_shape, in_meta, in_dev, out_dt,
+    )
+
+
+def _compute_lerp_validated(input, end, weight, info, *, out=None, inplace=False):
+    (
+        in_dt, end_dt, w_dt, w_is_tensor, scalar_w,
+        common_dtype, bcast_shape, in_meta, in_dev, out_dt,
+    ) = info
+
+    if in_meta:
+        needs_grad = (
+            not jt.flags.no_grad
+            and common_dtype in _LERP_ALLOWED_DTYPES
+            and (
+                bool(getattr(input, "requires_grad", False))
+                or bool(getattr(end, "requires_grad", False))
+                or (w_is_tensor and bool(getattr(weight, "requires_grad", False)))
+            )
+        )
+        if needs_grad:
+            a_m = _cast_lerp_tensor(input, common_dtype)
+            b_m = _cast_lerp_tensor(end, common_dtype)
+            if w_is_tensor:
+                w_m = weight if bool(getattr(weight, "_is_meta", False)) else weight.to("meta")
+                w_m = _cast_lerp_tensor(w_m, common_dtype)
+                res = a_m + w_m * (b_m - a_m)
+            else:
+                sw = float(scalar_w) if isinstance(scalar_w, bool) else scalar_w
+                res = a_m + sw * (b_m - a_m)
+            res = _cast_lerp_tensor(res, common_dtype)
+        else:
+            from ...context import get_install_context
+            torch_mod = get_install_context(jt).target_namespace
+            res = torch_mod.empty(
+                bcast_shape, dtype=getattr(torch_mod, common_dtype), device="meta"
+            )
+        if inplace:
+            return _cast_lerp_tensor(res, in_dt)
+        if out is not None:
+            out_shape = tuple(int(d) for d in out.shape)
+            if out_shape != bcast_shape and out.numel() > 0:
+                import warnings
+                warnings.warn(
+                    f"An output with one or more elements was resized since it had shape "
+                    f"{list(out_shape)}, which does not match the required output shape "
+                    f"{list(bcast_shape)}. This behavior is deprecated, and in a future "
+                    f"PyTorch release outputs will not be resized unless they have zero elements.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+            out.assign(_cast_lerp_tensor(res, out_dt))
+            return out
+        return res
+
+    any_grad = (
+        not jt.flags.no_grad
+        and (
+            bool(getattr(input, "requires_grad", False))
+            or bool(getattr(end, "requires_grad", False))
+            or (w_is_tensor and bool(getattr(weight, "requires_grad", False)))
+        )
+    )
+    a = _cast_lerp_tensor(input, common_dtype)
+    b = _cast_lerp_tensor(end, common_dtype)
+    if w_is_tensor:
+        w_dev = weight.to(in_dev) if weight.device != in_dev else weight
+        w_use = _cast_lerp_tensor(w_dev, common_dtype)
+        diff = b - a
+        res = jt.where(
+            jt.abs(w_use) < 0.5,
+            a + w_use * diff,
+            b - diff * (1.0 - w_use),
+        )
+    else:
+        sw = float(scalar_w) if isinstance(scalar_w, bool) else scalar_w
+        diff = b - a
+        if abs(sw) < 0.5:
+            res = a + sw * diff
+        else:
+            res = b - diff * (1.0 - sw)
+    res = _cast_lerp_tensor(res, in_dt if inplace else common_dtype)
+    if not any_grad and bool(getattr(res, "requires_grad", False)):
+        res = res.stop_grad()
+
+    if out is not None:
+        out_shape = tuple(int(d) for d in out.shape)
+        if out_shape != bcast_shape:
+            if out.numel() > 0:
+                import warnings
+                warnings.warn(
+                    f"An output with one or more elements was resized since it had shape "
+                    f"{list(out_shape)}, which does not match the required output shape "
+                    f"{list(bcast_shape)}. This behavior is deprecated, and in a future "
+                    f"PyTorch release outputs will not be resized unless they have zero elements.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+            out.resize_(bcast_shape)
+        out.copy_(_cast_lerp_tensor(res, out_dt))
+        return out
+    return res
+
+
+def _lerp_eager(input, end, weight, *, out=None):
+    """Non-dispatching eager implementation for aten.lerp.* kernels."""
+    info = _validate_lerp_args(input, end, weight, out=out, inplace=False)
+    return _compute_lerp_validated(input, end, weight, info, out=out)
+
+
+def lerp(input, end, weight, *, out=None):
+    """Linearly interpolate between ``input`` and ``end``."""
+    from ..._tf_fast import _PLAIN_ARG_TYPES, get_plain_arg_types
+    plain = _PLAIN_ARG_TYPES or get_plain_arg_types()
+    need_tf = (
+        type(input) not in plain
+        or type(end) not in plain
+        or type(weight) not in plain
+        or (out is not None and type(out) not in plain)
+    )
+    if need_tf:
+        from ...context import get_install_context
+        from ...wrapper_subclass import dispatch_torch_function
+        kw = {} if out is None else {"out": out}
+        pub_fn = getattr(get_install_context(jt).target_namespace, "lerp", lerp)
+        handled, res = dispatch_torch_function(pub_fn, (input, end, weight), kw)
+        if handled:
+            return res
+    _check_lerp_arg_types(input, end, weight, out=out, inplace=False)
+    if _active_threads or need_tf:
+        from ...wrapper_subclass import dispatch_torch_dispatch
+        kw = {} if out is None else {"out": out}
+        handled, res = dispatch_torch_dispatch("lerp", (input, end, weight), kw)
+        if handled:
+            return res
+    return _lerp_eager(input, end, weight, out=out)
 
 
 _MISSING_DIM = object()
