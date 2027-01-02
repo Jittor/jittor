@@ -12,12 +12,14 @@ struct ScanOp : Op {
     static constexpr uint32 backend_mask = OpBackendCpu;
 #endif
     enum Kind { Add, Mul, Max, Min, Affine };
-    Var *x, *b, *y;
+    Var *x, *b, *init_state, *reset_mask, *y;
     int dim, kind;
     bool reverse, exclusive;
 
     ScanOp(Var* x, int dim, int kind, bool reverse=false, bool exclusive=false);
     ScanOp(Var* a, Var* b, int dim, bool reverse=false);
+    ScanOp(vector<Var*>&& tensors, int dim, int kind, bool reverse=false,
+           bool exclusive=false, bool has_init=false, bool has_reset=false);
 
     const char* name() const override { return "scan"; }
     void infer_shape() override;

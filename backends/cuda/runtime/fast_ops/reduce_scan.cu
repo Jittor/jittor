@@ -4402,15 +4402,18 @@ void cuda_fast_fused_adamw(
 }
 
 
-// Structural scans. A transition (a,v) maps h to a*h+v. Composition is
+// Structural scans. A transition (a,v,f) maps h to v when f!=0 (segment reset)
+// and otherwise to a*h+v (or combine(h,v) for unary scans). Composition is
 // ordered: the right operand is encountered later, even on reverse scans.
 namespace structural_scan {
 
-template<class T> struct State { T a, v; };
+template<class T> struct State { T a, v; int f; };
 template<class T> struct Tile {
     State<T> aggregate, prefix;
     unsigned status;
 };
+static_assert(sizeof(Tile<int32_t>) == sizeof(Tile<float>), "32-bit scan tile size mismatch");
+static_assert(sizeof(Tile<int64_t>) == sizeof(Tile<double>), "64-bit scan tile size mismatch");
 enum { Invalid, Aggregate, Prefix };
 
 template<class T, bool Affine>
@@ -4427,29 +4430,38 @@ struct Monoid {
             if (kind == 2) v = -CUDART_INF;
             if (kind == 3) v = CUDART_INF;
         }
-        return {1, v};
+        return {1, v, 0};
     }
 
     __device__ __forceinline__ S join(S l, S r) const {
-        if constexpr (Affine) return {r.a * l.a, r.a * l.v + r.v};
+        if (r.f) return r;
+        if constexpr (Affine) {
+            if (l.f) return {T(0), r.a * l.v + r.v, 1};
+            return {r.a * l.a, r.a * l.v + r.v, 0};
+        }
         if constexpr (std::is_integral<T>::value) {
             using U = typename std::make_unsigned<T>::type;
-            if (kind == 0) return {1, T(U(l.v) + U(r.v))};
-            if (kind == 1) return {1, T(U(l.v) * U(r.v))};
+            if (kind == 0) return {1, T(U(l.v) + U(r.v)), l.f};
+            if (kind == 1) return {1, T(U(l.v) * U(r.v)), l.f};
         } else {
-            if (kind == 0) return {1, l.v + r.v};
-            if (kind == 1) return {1, l.v * r.v};
-            if (isnan(r.v)) return r;
+            if (kind == 0) return {1, l.v + r.v, l.f};
+            if (kind == 1) return {1, l.v * r.v, l.f};
+            if (isnan(r.v)) return {1, r.v, l.f};
         }
-        return (kind == 2 ? r.v >= l.v : r.v <= l.v) ? r : l;
+        T mv = (kind == 2 ? r.v >= l.v : r.v <= l.v) ? r.v : l.v;
+        return {1, mv, l.f};
     }
 
     __device__ __forceinline__ bool step_unsafe(S l, S r, S out) const {
         if constexpr (!std::is_floating_point<T>::value) return false;
+        if (r.f) return false;
         constexpr T min_normal = sizeof(T) == 8 ? T(2.2250738585072014e-308) : T(1.17549435e-38f);
         if constexpr (Affine) {
-            if (!isfinite(out.a) || !isfinite(out.v)) return true;
-            if (l.a != T(0) && r.a != T(0) && fabs(out.a) < min_normal) return true;
+            if (!isfinite(out.v)) return true;
+            if (!l.f) {
+                if (!isfinite(out.a)) return true;
+                if (l.a != T(0) && r.a != T(0) && fabs(out.a) < min_normal) return true;
+            }
             if (r.a != T(0) && l.v != T(0) && fabs(r.a * l.v) < min_normal) return true;
             return false;
         } else {
@@ -4472,7 +4484,9 @@ struct Monoid {
         bool unsafe = false;
         #pragma unroll
         for (int delta = 1; delta < 32; delta *= 2) {
-            S left = {__shfl_up_sync(~0u, s.a, delta), __shfl_up_sync(~0u, s.v, delta)};
+            S left = {__shfl_up_sync(~0u, s.a, delta),
+                      __shfl_up_sync(~0u, s.v, delta),
+                      __shfl_up_sync(~0u, s.f, delta)};
             if (lane >= delta) s = join_checked(left, s, unsafe);
         }
         if (unsafe_out && unsafe) *unsafe_out = true;
@@ -4526,57 +4540,95 @@ struct Codec {
 
 template<class V, class T, bool Affine>
 __device__ __forceinline__ void scan_row_sequential(
-    const V* x, const V* b, V* y, int64_t row, int64_t n, int64_t inner, int64_t col,
+    const V* x, const V* b, const V* init_state, const uint8_t* reset_mask,
+    V* y, int64_t row, int64_t n, int64_t inner, int64_t col,
     Codec<V,T> cv, bool rev, bool excl
 ) {
-    T acc = Affine ? T(0) : T(1);
+    const T id_v = Affine ? T(0) : T(1);
+    const bool has_init = (init_state != nullptr);
+    T acc = has_init ? cv.read(init_state[row * inner + col]) : id_v;
     for (int64_t k = 0; k < n; ++k) {
         int64_t t = rev ? (n - 1 - k) : k;
         int64_t pos = (row * n + t) * inner + col;
+        const bool rst = reset_mask ? (reset_mask[pos] != 0) : false;
+        if (rst) acc = id_v;
         T before = acc;
         if constexpr (Affine) {
             T bv = cv.read(b[pos]);
-            if (k == 0) {
+            if (rst || (k == 0 && !has_init)) {
                 acc = bv;
+            } else if (k == 0 && rev) {
+                acc = acc + bv;
             } else {
                 T a = rev ? cv.read(x[pos + inner]) : cv.read(x[pos]);
                 acc = a * acc + bv;
             }
         } else {
             T xv = cv.read(x[pos]);
-            acc = (!excl && k == 0) ? xv : (acc * xv);
+            if (rst || (k == 0 && !has_init)) {
+                acc = xv;
+            } else {
+                acc = acc * xv;
+            }
         }
         y[pos] = cv.write(excl ? before : acc);
     }
 }
 
 template<class V, class T, bool Affine>
-__global__ void scan_warp(const V* x, const V* b, V* y, int64_t rows, int n,
+__global__ void scan_warp(const V* x, const V* b, const V* init_state,
+                          const uint8_t* reset_mask, V* y, int64_t rows, int n,
                           Monoid<T, Affine> op, Codec<V,T> cv, bool rev, bool excl) {
     int lane = threadIdx.x & 31;
     int64_t row = int64_t(blockIdx.x) * 8 + (threadIdx.x >> 5);
     if (row >= rows) return;
     int64_t i = row * n + (rev ? n - 1 - lane : lane);
+    const bool has_init = (init_state != nullptr);
+    bool rst = false;
     State<T> s = op.identity();
     bool unsafe = false;
     if (lane < n) {
-        if constexpr (Affine)
-            s = {rev && !lane ? T(0) : cv.read(x[i + int(rev)]), cv.read(b[i])};
-        else s.v = cv.read(x[i]);
+        rst = reset_mask ? (reset_mask[i] != 0) : false;
+        const int f_flag = (rst || (lane == 0 && !has_init)) ? 1 : 0;
+        if constexpr (Affine) {
+            T a_val;
+            if (f_flag) a_val = T(0);
+            else if (rev && lane == 0) a_val = T(1);
+            else a_val = cv.read(x[i + int(rev)]);
+            s = {a_val, cv.read(b[i]), f_flag};
+        } else {
+            s = {T(1), cv.read(x[i]), f_flag};
+        }
         if constexpr (std::is_floating_point<T>::value) {
             if ((Affine || op.kind == 1) && (!isfinite(s.a) || !isfinite(s.v)))
                 unsafe = true;
         }
     }
-    s = op.warp(s, lane, &unsafe);
+    State<T> s_incl = op.warp(s, lane, &unsafe);
+    State<T> s_excl = {__shfl_up_sync(~0u, s_incl.a, 1),
+                       __shfl_up_sync(~0u, s_incl.v, 1),
+                       __shfl_up_sync(~0u, s_incl.f, 1)};
+    if (!lane) s_excl = op.identity();
+    if (has_init) {
+        T h0 = cv.read(init_state[row]);
+        if constexpr (std::is_floating_point<T>::value) {
+            if ((Affine || op.kind == 1) && !isfinite(h0)) unsafe = true;
+        }
+        State<T> p_init = {Affine ? T(0) : T(1), h0, 1};
+        s_incl = op.join_checked(p_init, s_incl, unsafe);
+        s_excl = lane ? op.join_checked(p_init, s_excl, unsafe) : p_init;
+    }
     if constexpr (std::is_floating_point<T>::value) {
         if ((Affine || op.kind == 1) && __any_sync(~0u, lane < n && unsafe)) {
-            if (lane == 0) scan_row_sequential<V,T,Affine>(x, b, y, row, n, 1, 0, cv, rev, excl);
+            if (lane == 0) scan_row_sequential<V,T,Affine>(
+                x, b, init_state, reset_mask, y, row, n, 1, 0, cv, rev, excl);
             return;
         }
     }
-    T prev = __shfl_up_sync(~0u, s.v, 1);
-    if (lane < n) y[i] = cv.write(excl ? (lane ? prev : op.identity().v) : s.v);
+    if (lane < n) {
+        T out_val = excl ? (rst ? op.identity().v : s_excl.v) : s_incl.v;
+        y[i] = cv.write(out_val);
+    }
 }
 
 // Cooperative 128-bit I/O across D for aligned [B,L,D] tiles, or across
@@ -4604,13 +4656,15 @@ __device__ __forceinline__ void transfer(V* global, V* local, int64_t stride,
 }
 
 template<class V, class T, bool Affine, bool Strided>
-__global__ void scan_tile(V* x, V* b, V* y, unsigned* counter, int64_t rows,
+__global__ void scan_tile(V* x, V* b, const V* init_state, uint8_t* reset_mask,
+                          V* y, unsigned* counter, int64_t rows,
                           int64_t n, int64_t inner, Monoid<T, Affine> op,
                           Codec<V,T> cv, bool rev, bool excl) {
     constexpr int width = Strided ? 32 : 2048;
     constexpr int steps = Strided ? 64 : 2048;
     using S = State<T>;
     __shared__ __align__(16) V input[2048], bias[Affine ? 2048 : 1];
+    __shared__ __align__(16) uint8_t rmask[2048];
     __shared__ S sums[Strided ? 256 : 8], carry[Strided ? 32 : 1];
     __shared__ unsigned task, tile_unsafe;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -4634,29 +4688,42 @@ __global__ void scan_tile(V* x, V* b, V* y, unsigned* counter, int64_t rows,
     int a_valid = valid - (Affine && rev && !tile ? (Strided ? 32 : 1) : 0);
     transfer<false, width>(x + base + (Affine && rev ? inner : 0), input, inner, a_valid, cols);
     if constexpr (Affine) transfer<false, width>(b + base, bias, inner, valid, cols);
+    if (reset_mask) transfer<false, width>(reset_mask + base, rmask, inner, valid, cols);
     __syncthreads();
 
     S values[8], total = op.identity();
+    bool resets[8];
     bool unsafe = false;
+    const bool has_init = (init_state != nullptr);
     const int first = (Strided ? warp : tid) * 8;
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         int t = first + j;
         int k = rev ? count - 1 - t : t;
         if constexpr (Strided) k = k * 32 + lane;
+        bool rst = false;
         S v = op.identity();
         if (t < count && lane < cols) {
-            if constexpr (Affine)
-                v = {k < a_valid ? cv.read(input[k]) : T(0), cv.read(bias[k])};
-            else v.v = cv.read(input[k]);
+            rst = reset_mask ? (rmask[k] != 0) : false;
+            const bool is_global_first = (tile == 0 && t == 0);
+            const int f_flag = (rst || (is_global_first && !has_init)) ? 1 : 0;
+            if constexpr (Affine) {
+                T a_val;
+                if (f_flag) a_val = T(0);
+                else if (rev && is_global_first) a_val = T(1);
+                else a_val = (k < a_valid) ? cv.read(input[k]) : T(0);
+                v = {a_val, cv.read(bias[k]), f_flag};
+            } else {
+                v = {T(1), cv.read(input[k]), f_flag};
+            }
             if constexpr (std::is_floating_point<T>::value) {
                 if ((Affine || op.kind == 1) && (!isfinite(v.a) || !isfinite(v.v)))
                     unsafe = true;
             }
         }
+        resets[j] = rst;
         values[j] = total;
-        total = (!Affine && !excl && j == 0 && t < count && lane < cols)
-                    ? v : op.join_checked(total, v, unsafe);
+        total = (j == 0) ? v : op.join_checked(total, v, unsafe);
         if (!excl) values[j] = total;
     }
 
@@ -4677,7 +4744,9 @@ __global__ void scan_tile(V* x, V* b, V* y, unsigned* counter, int64_t rows,
     } else {
         S w = op.warp(total, lane, &unsafe);
         if (lane == 31) sums[warp] = w;
-        before = {__shfl_up_sync(~0u, w.a, 1), __shfl_up_sync(~0u, w.v, 1)};
+        before = {__shfl_up_sync(~0u, w.a, 1),
+                  __shfl_up_sync(~0u, w.v, 1),
+                  __shfl_up_sync(~0u, w.f, 1)};
         if (!lane) before = op.identity();
         __syncthreads();
         if (!warp) {
@@ -4688,28 +4757,60 @@ __global__ void scan_tile(V* x, V* b, V* y, unsigned* counter, int64_t rows,
         if (warp) before = lane ? op.join_checked(sums[warp - 1], before, unsafe) : sums[warp - 1];
     }
     const bool has_local_before = Strided ? (warp > 0) : (tid > 0);
+    S p_init = op.identity();
+    if (tile == 0 && has_init) {
+        if constexpr (Strided) {
+            if (lane < cols) {
+                T h0 = cv.read(init_state[batch * inner + d + lane]);
+                if constexpr (std::is_floating_point<T>::value) {
+                    if ((Affine || op.kind == 1) && !isfinite(h0)) unsafe = true;
+                }
+                p_init = {Affine ? T(0) : T(1), h0, 1};
+            }
+        } else {
+            T h0 = cv.read(init_state[batch]);
+            if constexpr (std::is_floating_point<T>::value) {
+                if ((Affine || op.kind == 1) && !isfinite(h0)) unsafe = true;
+            }
+            p_init = {Affine ? T(0) : T(1), h0, 1};
+        }
+    }
     if (counter) {
         if (!warp && lane < (Strided ? cols : 1)) {
             auto* desc = reinterpret_cast<Tile<T>*>(counter + 4);
             int64_t row = batch * inner + d + lane;
+            S tile_total = sums[Strided ? 224 + lane : 7];
+            if (tile == 0 && has_init) {
+                tile_total = op.join_checked(p_init, tile_total, unsafe);
+            }
             carry[lane] = op.lookback(desc + tile * rows + row, tile, rows,
-                                      sums[Strided ? 224 + lane : 7], &unsafe);
+                                      tile_total, &unsafe);
         }
         __syncthreads();
         if (tile) {
             S c = carry[Strided && lane < cols ? lane : 0];
             before = has_local_before ? op.join_checked(c, before, unsafe) : c;
+        } else if (has_init) {
+            before = has_local_before ? op.join_checked(p_init, before, unsafe) : p_init;
         }
+    } else if (has_init) {
+        before = has_local_before ? op.join_checked(p_init, before, unsafe) : p_init;
     }
-    const bool has_before = has_local_before || (counter && tile);
+    const bool has_before = has_local_before || (counter && tile) || (tile == 0 && has_init);
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         int t = first + j;
         int k = rev ? count - 1 - t : t;
         if constexpr (Strided) k = k * 32 + lane;
         if (t < count && lane < cols) {
-            S out_v = (!Affine && !excl && !has_before)
-                          ? values[j] : op.join_checked(before, values[j], unsafe);
+            S out_v;
+            if (excl) {
+                if (resets[j]) out_v = op.identity();
+                else if (j == 0) out_v = has_before ? before : op.identity();
+                else out_v = has_before ? op.join_checked(before, values[j], unsafe) : values[j];
+            } else {
+                out_v = has_before ? op.join_checked(before, values[j], unsafe) : values[j];
+            }
             input[k] = cv.write(out_v.v);
         }
     }
@@ -4722,12 +4823,13 @@ __global__ void scan_tile(V* x, V* b, V* y, unsigned* counter, int64_t rows,
                     if constexpr (Strided) {
                         if (warp == 0 && lane < cols) {
                             scan_row_sequential<V,T,Affine>(
-                                x, b, y, batch, n, inner, d + lane, cv, rev, excl);
+                                x, b, init_state, reset_mask, y, batch, n, inner, d + lane,
+                                cv, rev, excl);
                         }
                     } else {
                         if (tid == 0) {
                             scan_row_sequential<V,T,Affine>(
-                                x, b, y, batch, n, 1, 0, cv, rev, excl);
+                                x, b, init_state, reset_mask, y, batch, n, 1, 0, cv, rev, excl);
                         }
                     }
                     return;
@@ -4742,7 +4844,8 @@ __global__ void scan_tile(V* x, V* b, V* y, unsigned* counter, int64_t rows,
 
 template<class V, class T, bool Affine>
 __global__ void scan_sequential_if_flagged(
-    const V* x, const V* b, V* y, const unsigned* flag,
+    const V* x, const V* b, const V* init_state, const uint8_t* reset_mask,
+    V* y, const unsigned* flag,
     int64_t outer, int64_t n, int64_t inner, Codec<V,T> cv, bool rev, bool excl
 ) {
     if (!*flag) return;
@@ -4752,12 +4855,14 @@ __global__ void scan_sequential_if_flagged(
          idx += int64_t(gridDim.x) * blockDim.x) {
         int64_t row = idx / inner;
         int64_t col = idx - row * inner;
-        scan_row_sequential<V,T,Affine>(x, b, y, row, n, inner, col, cv, rev, excl);
+        scan_row_sequential<V,T,Affine>(
+            x, b, init_state, reset_mask, y, row, n, inner, col, cv, rev, excl);
     }
 }
 
 template<class V, class T, bool Affine>
-void launch(V* x, V* b, V* y, void* scratch, int64_t outer, int64_t n,
+void launch(V* x, V* b, const V* init_state, uint8_t* reset_mask, V* y,
+            void* scratch, int64_t outer, int64_t n,
             int64_t inner, int dtype, int kind, bool rev, bool excl) {
     Monoid<T, Affine> op{kind};
     Codec<V,T> cv{dtype == 2};
@@ -4765,31 +4870,32 @@ void launch(V* x, V* b, V* y, void* scratch, int64_t outer, int64_t n,
     auto* ticket = static_cast<unsigned*>(scratch);
     int64_t rows = outer * inner;
     if (inner == 1 && n <= 32) {
-        scan_warp<<<(rows + 7)/8, 256, 0, stream>>>(x, b, y, rows, int(n), op, cv, rev, excl);
+        scan_warp<<<(rows + 7)/8, 256, 0, stream>>>(
+            x, b, init_state, reset_mask, y, rows, int(n), op, cv, rev, excl);
     } else if (inner == 1) {
         int64_t blocks = rows * ((n + 2047) / 2048);
         scan_tile<V,T,Affine,false><<<blocks, 256, 0, stream>>>(
-            x, b, y, ticket, rows, n, inner, op, cv, rev, excl);
+            x, b, init_state, reset_mask, y, ticket, rows, n, inner, op, cv, rev, excl);
         if constexpr (std::is_floating_point<T>::value) {
             if (ticket && (Affine || kind == 1)) {
                 int64_t fb_blocks = (rows + 255) / 256;
                 if (fb_blocks > 65535) fb_blocks = 65535;
                 if (fb_blocks < 1) fb_blocks = 1;
                 scan_sequential_if_flagged<V,T,Affine><<<fb_blocks, 256, 0, stream>>>(
-                    x, b, y, ticket + 1, outer, n, inner, cv, rev, excl);
+                    x, b, init_state, reset_mask, y, ticket + 1, outer, n, inner, cv, rev, excl);
             }
         }
     } else {
         int64_t blocks = outer * ((inner + 31)/32) * ((n + 63)/64);
         scan_tile<V,T,Affine,true><<<blocks, 256, 0, stream>>>(
-            x, b, y, ticket, rows, n, inner, op, cv, rev, excl);
+            x, b, init_state, reset_mask, y, ticket, rows, n, inner, op, cv, rev, excl);
         if constexpr (std::is_floating_point<T>::value) {
             if (ticket && (Affine || kind == 1)) {
                 int64_t fb_blocks = (rows + 255) / 256;
                 if (fb_blocks > 65535) fb_blocks = 65535;
                 if (fb_blocks < 1) fb_blocks = 1;
                 scan_sequential_if_flagged<V,T,Affine><<<fb_blocks, 256, 0, stream>>>(
-                    x, b, y, ticket + 1, outer, n, inner, cv, rev, excl);
+                    x, b, init_state, reset_mask, y, ticket + 1, outer, n, inner, cv, rev, excl);
             }
         }
     }
@@ -4806,7 +4912,9 @@ size_t cuda_scan_workspace(int64_t outer, int64_t n, int64_t inner, int dtype, i
     return 16 + bytes * outer * inner * tiles;
 }
 
-void cuda_associative_scan(const void* x, const void* b, void* y, void* scratch,
+void cuda_associative_scan(const void* x, const void* b,
+                           const void* init_state, const void* reset_mask,
+                           void* y, void* scratch,
                            int64_t outer, int64_t n, int64_t inner,
                            int dtype, int kind, bool rev, bool excl) {
     size_t bytes = cuda_scan_workspace(outer, n, inner, dtype, kind);
@@ -4816,13 +4924,15 @@ void cuda_associative_scan(const void* x, const void* b, void* y, void* scratch,
         using T = decltype(acc);
         auto* in = static_cast<V*>(const_cast<void*>(x));
         auto* bias = static_cast<V*>(const_cast<void*>(b));
+        const auto* h0 = static_cast<const V*>(init_state);
+        auto* rst = static_cast<uint8_t*>(const_cast<void*>(reset_mask));
         auto* out = static_cast<V*>(y);
         if constexpr (std::is_floating_point<T>::value) {
             if (b) return structural_scan::launch<V,T,true>(
-                in, bias, out, scratch, outer, n, inner, dtype, kind, rev, excl);
+                in, bias, h0, rst, out, scratch, outer, n, inner, dtype, kind, rev, excl);
         }
         structural_scan::launch<V,T,false>(
-            in, bias, out, scratch, outer, n, inner, dtype, kind, rev, excl);
+            in, bias, h0, rst, out, scratch, outer, n, inner, dtype, kind, rev, excl);
     };
     switch (dtype) {
         case 0: dispatch(0.f, 0.f); break;

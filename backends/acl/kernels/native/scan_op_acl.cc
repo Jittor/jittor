@@ -1925,6 +1925,8 @@ void exec_affine_scan_acl(ScanOp *op) {
 std::string acl_scan_unsupported_reason(Op *base) {
     auto *op = static_cast<ScanOp *>(base);
     if (!op || !op->x || !op->y) return "null scan operand";
+    if (op->init_state || op->reset_mask)
+        return "ACL scan does not yet support init_state or reset_mask";
     if (op->x->shape.size() == 0 || op->x->shape.size() > 8)
         return "scan rank out of [1, 8] for ACL";
     const NanoString dt = op->x->dtype();

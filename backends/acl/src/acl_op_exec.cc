@@ -840,6 +840,7 @@ namespace jittor
     static unordered_map<string, std::function<void(Op *)>> acl_ops = {
         {"getitem", exec_native_acl_getitem},
         {"tile_contraction", exec_acl_tile_contraction},
+        {"tile_contraction_act_bwd", exec_acl_tile_contraction_act_bwd},
         {"reindex", exec_acl_reindex},
         {"reindex_reduce", exec_acl_reindex_reduce},
         {"scan", exec_acl_scan},

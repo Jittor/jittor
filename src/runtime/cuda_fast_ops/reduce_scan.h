@@ -12,7 +12,9 @@
 // reduction convention (float, half, bfloat), then int32, int64, double.
 EXTERN_LIB size_t cuda_scan_workspace(int64_t outer, int64_t length, int64_t inner,
                            int dtype, int kind);
-EXTERN_LIB void cuda_associative_scan(const void* x, const void* b, void* y, void* scratch,
+EXTERN_LIB void cuda_associative_scan(const void* x, const void* b,
+                           const void* init_state, const void* reset_mask,
+                           void* y, void* scratch,
                            int64_t outer, int64_t length, int64_t inner,
                            int dtype, int kind, bool reverse, bool exclusive);
 
