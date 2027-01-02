@@ -9,6 +9,7 @@ import jittor as jt
 from builtins import any as _py_any
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from ...context import get_install_context, getitem_transform_active
+from ..autograd_func_batch44 import flatten_vmap_args, slice_vmap_args, vmap_batch_size
 
 _vmap_rng_state = _threading.local()
 
@@ -234,11 +235,8 @@ def vmap(func, in_dims=0, out_dims=0, randomness="error", *, chunk_size=None):
             vectorized = _vectorized_getitem_vmap(base_func, specs, args, plan)
             if vectorized is not None:
                 return vectorized
-        ids = (in_dims,) * len(args) if (isinstance(in_dims, int) or in_dims is None) else tuple(in_dims)
-        size = None
-        for a, d in zip(args, ids):
-            if d is not None:
-                size = int(a.shape[d]); break
+        flat_args, ids, arg_specs = flatten_vmap_args(args, in_dims)
+        size = vmap_batch_size(flat_args, ids)
         if size is None:
             with _vmap_randomness_scope(randomness):
                 return func(*args)
@@ -251,18 +249,7 @@ def vmap(func, in_dims=0, out_dims=0, randomness="error", *, chunk_size=None):
             for i in range(size):
                 if rng_snap is not None and i > 0:
                     _rng_restore(rng_snap)
-                sub = []
-                for a, d in zip(args, ids):
-                    if d is None:
-                        if (not isinstance(a, jt.Var)
-                                and hasattr(type(a), "__torch_function__")
-                                and hasattr(a, "copy")):
-                            sub.append(a.copy())
-                        else:
-                            sub.append(a)
-                    else:
-                        idx = [slice(None)] * a.ndim; idx[d] = i
-                        sub.append(a[tuple(idx)])
+                sub = slice_vmap_args(flat_args, ids, arg_specs, i)
                 outs.append(func(*sub))
         if not outs:
             od = out_dims if isinstance(out_dims, int) else (out_dims[0] if out_dims else 0)

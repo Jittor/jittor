@@ -515,6 +515,12 @@ def _jacobian_layout(parts, out, inp, *, forward=False):
     return jt.stack(parts, dim=-1 if forward else 0).reshape(shape)
 
 
+def _unit_tangent(other, index):
+    tangent = jt.zeros_like(other).reshape(-1)
+    tangent[index] = 1
+    return tangent.reshape(other.shape)
+
+
 def _jacfwd(func, inputs, strict, vectorize):
     # Forward mode as one jvp per input element. torch batches these with vmap
     # when ``vectorize=True``; the columns, and therefore the result, are the same.
@@ -527,7 +533,7 @@ def _jacfwd(func, inputs, strict, vectorize):
     for j, inp in enumerate(inputs):
         for k in range(inp.numel()):
             tangent = tuple(
-                jt.zeros_like(other).reshape(-1).scatter(0, jt.array([k]), jt.ones(1, dtype=other.dtype)).reshape(other.shape)
+                _unit_tangent(other, k)
                 if index == j else jt.zeros_like(other)
                 for index, other in enumerate(inputs))
             _, jvp_out = jvp(func, inputs, tangent, create_graph=False, strict=strict)

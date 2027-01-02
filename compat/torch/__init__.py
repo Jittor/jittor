@@ -422,6 +422,9 @@ def install(torch, strict=True, parent_transaction=None):
         transaction.commit()
     finally:
         _abandon(transaction, context)
+    _hops_child = context.registry.get("torch._higher_order_ops.associative_scan")
+    if _hops_child is not None:
+        torch._higher_order_ops.associative_scan = _hops_child.associative_scan
     # A module tree can now contain torch-authored classes, which register
     # parameters by nn.Parameter rather than by assignment. Nothing has to be
     # switched on for that: the marker that tells the two apart is attached by

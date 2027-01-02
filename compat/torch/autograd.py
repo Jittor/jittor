@@ -75,6 +75,12 @@ def snapshot_saved_storage_version(tensor):
 
 def save_for_backward(self, *tensors):
     _Var = jt.Var
+    for index, tensor in enumerate(tensors):
+        if not isinstance(tensor, _Var):
+            raise TypeError(
+                "save_for_backward can only save variables, but argument "
+                f"{index} is of type {type(tensor).__name__}"
+            )
     saved = _rebind_save_for_backward_tensors(self, tensors, _Var)
     recording = self.__dict__.get("_torch_autograd_recording", False)
     vers = []
@@ -107,7 +113,21 @@ def mark_non_differentiable(self, *args):
     self._non_differentiable = existing + tuple(args)
 
 
+def mark_dirty(self, *args):
+    """Record inputs modified in-place by a custom Function."""
+    for value in args:
+        if not isinstance(value, jt.Var):
+            raise TypeError("mark_dirty arguments must be tensors")
+        callers = self.__dict__.get("_dirty_caller_map", {})
+        caller = callers.get(id(value), value)
+        if bool(getattr(caller, "is_leaf", False)) and bool(caller.requires_grad):
+            raise RuntimeError("a leaf Variable that requires grad has been used in an in-place operation.")
+    self._dirty_inputs = tuple(args)
+
+
 def _saved_tensors(self):
+    if self.__dict__.get("_torch_in_forward", False):
+        return ()
     packed = self.__dict__.get("_packed_saved_tensors")
     is_packed = packed is not None
     saved = unpack_custom_saved(packed) if is_packed else getattr(self, "_saved_tensors", ())
@@ -311,12 +331,9 @@ def function_grad(self, *grad_outputs):
                 f"(expected {len(shapes)}, got {len(grads)})")
         del grads[len(shapes):]
     elif len(grads) < len(shapes):
-        if any(s is not None for s in shapes[len(grads):]) or any(
-            g is not None and not isinstance(g, jt.Var) for g in grads
-        ):
-            raise RuntimeError(
-                f"function {bw_label} returned an incorrect number of gradients "
-                f"(expected {len(shapes)}, got {len(grads)})")
+        raise RuntimeError(
+            f"function {bw_label} returned an incorrect number of gradients "
+            f"(expected {len(shapes)}, got {len(grads)})")
     needs = getattr(self, "needs_input_grad", None)
     in_complex = getattr(self, "_fwd_input_complex", None)
     tensor_index = 0
@@ -582,6 +599,8 @@ class Function(jt.Function):
         cls, d, _Var = type(self), self.__dict__, jt.Var
         callers, input_ids = d.pop("_torch_caller_inputs", ()), None
         if callers:
+            d["_dirty_caller_map"] = {id(arg): caller for arg, caller in zip(args, callers)}
+        if callers:
             d["_torch_autograd_recording"] = True
             uses_triton = getattr(cls, "_jt_uses_triton", False)
             if (uses_triton and not jt.flags.keep_graph
@@ -609,6 +628,7 @@ class Function(jt.Function):
                     self._torch_saved_input_origins = {id(t): c for t, c in pairs}
                     self._torch_saved_input_vids = {t.id: c for t, c in pairs}
         try:
+            d["_torch_in_forward"] = True
             with jt.no_grad():
                 if _has_custom_setup_context(cls):
                     result = cls.forward(*args, **kwargs)
@@ -616,10 +636,20 @@ class Function(jt.Function):
                 else:
                     result = cls.forward(self, *args, **kwargs)
         finally:
+            d.pop("_torch_in_forward", None)
             d.pop("_torch_autograd_recording", None)
             d.pop("_torch_saved_input_origins", None)
             d.pop("_torch_saved_input_vids", None)
+            d.pop("_dirty_caller_map", None)
             non_diff = d.pop("_non_differentiable", ())
+            dirty = d.pop("_dirty_inputs", ())
+        if dirty:
+            outputs = result if isinstance(result, (tuple, list)) else (result,)
+            if any(not any(output is value for output in outputs) for value in dirty):
+                raise RuntimeError(
+                    "Some elements marked as dirty during the forward method were not returned as output. "
+                    "The inputs that are modified inplace must all be outputs of the Function."
+                )
         detach_ids = input_ids
         if non_diff:
             nd_ids = {id(v) for v in non_diff if isinstance(v, _Var)}
@@ -672,6 +702,7 @@ class Function(jt.Function):
     __call__ = _call_record_inputs
     save_for_backward = save_for_backward
     save_for_forward = save_for_forward
+    mark_dirty = mark_dirty
     mark_non_differentiable = mark_non_differentiable
     saved_tensors = property(_saved_tensors)
     set_materialize_grads = set_materialize_grads
@@ -681,6 +712,7 @@ class Function(jt.Function):
 class FunctionCtx:
     save_for_backward = save_for_backward
     save_for_forward = save_for_forward
+    mark_dirty = mark_dirty
     mark_non_differentiable = mark_non_differentiable
     saved_tensors = property(_saved_tensors)
     set_materialize_grads = set_materialize_grads
