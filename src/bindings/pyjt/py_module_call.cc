@@ -60,6 +60,8 @@ PyObject* expected_input_ranks_key = nullptr;
 PyObject* nn_namespace = nullptr;
 PyObject* relu_function = nullptr;
 PyObject* silu_function = nullptr;
+PyObject* hardswish_function = nullptr;
+PyObject* hardsigmoid_function = nullptr;
 PyObject* residual_offers = nullptr;
 PyObject* arg_policy_warned = nullptr;
 PyObject* function_name_key = nullptr;
@@ -107,7 +109,7 @@ enum class FastExecuteKind : uint8_t {
     BatchNorm, LayerNorm, Dropout, FunctionModule, GroupNorm,
 };
 
-enum class FastActKind : uint8_t { None = 0, ReLU, SiLU, GELU };
+enum class FastActKind : uint8_t { None = 0, ReLU, SiLU, GELU, Hardswish, Hardsigmoid };
 
 struct TypeInfo {
     PyObject* tensor_type = nullptr;
@@ -215,6 +217,8 @@ void refresh_frontend_dispatch(PyTypeObject* type, TypeInfo& info) {
                 if (PyUnicode_CompareWithASCIIString(aname, "relu") == 0) info.fast_act = FastActKind::ReLU;
                 else if (PyUnicode_CompareWithASCIIString(aname, "silu") == 0) info.fast_act = FastActKind::SiLU;
                 else if (PyUnicode_CompareWithASCIIString(aname, "gelu") == 0) info.fast_act = FastActKind::GELU;
+                else if (PyUnicode_CompareWithASCIIString(aname, "hardswish") == 0) info.fast_act = FastActKind::Hardswish;
+                else if (PyUnicode_CompareWithASCIIString(aname, "hardsigmoid") == 0) info.fast_act = FastActKind::Hardsigmoid;
             } else {
                 PyErr_Clear();
             }
@@ -534,7 +538,14 @@ PyObject* build_activation(FastActKind kind, PyObject* name, PyObject* dict, PyO
         const auto& hooks = cuda_module_call_hooks();
         return hooks.build_gelu_activation ? hooks.build_gelu_activation(name, kw, x) : nullptr;
     }
-    PyObject* function = relu ? relu_function : silu_function;
+    PyObject* function = nullptr;
+    switch (kind) {
+        case FastActKind::ReLU: function = relu_function; break;
+        case FastActKind::SiLU: function = silu_function; break;
+        case FastActKind::Hardswish: function = hardswish_function; break;
+        case FastActKind::Hardsigmoid: function = hardsigmoid_function; break;
+        default: break;
+    }
     if (!function) return nullptr;
     PyObject* inplace = kw ? PyDict_GetItem(kw, interned(inplace_key, "inplace")) : nullptr;
     if (kw && PyDict_GET_SIZE(kw) != (inplace ? 1 : 0)) return nullptr;
@@ -546,7 +557,17 @@ PyObject* build_activation(FastActKind kind, PyObject* name, PyObject* dict, PyO
         if (on) {
             static PyObject* relu_key = Py_BuildValue("(ss)", "jittor.nn.relu", "inplace");
             static PyObject* silu_key = Py_BuildValue("(ss)", "jittor.nn.silu", "inplace");
-            if (PySet_Contains(arg_policy_warned, relu ? relu_key : silu_key) != 1) {
+            static PyObject* hardswish_key = Py_BuildValue("(ss)", "jittor.nn.hardswish", "inplace");
+            static PyObject* hardsigmoid_key = Py_BuildValue("(ss)", "jittor.nn.hardsigmoid", "inplace");
+            PyObject* warn_key = nullptr;
+            switch (kind) {
+                case FastActKind::ReLU: warn_key = relu_key; break;
+                case FastActKind::SiLU: warn_key = silu_key; break;
+                case FastActKind::Hardswish: warn_key = hardswish_key; break;
+                case FastActKind::Hardsigmoid: warn_key = hardsigmoid_key; break;
+                default: break;
+            }
+            if (!warn_key || PySet_Contains(arg_policy_warned, warn_key) != 1) {
                 PyErr_Clear();
                 return nullptr;
             }
@@ -587,6 +608,13 @@ PyObject* build_activation(FastActKind kind, PyObject* name, PyObject* dict, PyO
         return wrap_like_input(x, make_unary_mc(v, ns_relu));
     }
     const auto& hooks = cuda_module_call_hooks();
+    if (kind == FastActKind::Hardswish || kind == FastActKind::Hardsigmoid) {
+        if (hooks.try_fast_hard_act) {
+            PyObject* fast = hooks.try_fast_hard_act(x, kind == FastActKind::Hardswish);
+            if (fast || PyErr_Occurred()) return fast;
+        }
+        return dict ? nullptr : PyObject_CallOneArg(function, x);
+    }
     if (hooks.try_fast_silu) {
         PyObject* fast = hooks.try_fast_silu(x);
         if (fast || PyErr_Occurred()) return fast;
@@ -634,7 +662,7 @@ bool private_activation_input(VarHolder* target) {
                     if (prev_tok) {
                         if (prev_tok->externally_visible.load(std::memory_order_relaxed))
                             return false;
-                        long tok_owners = 1;
+                        uint32_t tok_owners = 1;
                         for (const auto& saved : cur_op->saved_storage_versions)
                             if (saved.token == prev_tok) ++tok_owners;
                         for (Var* p = in; p; p = p->share_src) {
@@ -695,7 +723,8 @@ PyObject* torch_activation_result(FastActKind kind, PyObject* name, PyObject* x,
             || compat_fast_detail::has_blocking_torch_wrapper_state(x)
             || saved_tensors_hooks_active_count.load(std::memory_order_relaxed)) return nullptr;
     const bool relu = kind == FastActKind::ReLU;
-    if (!relu && kind != FastActKind::SiLU) return nullptr;
+    const bool hard_act = kind == FastActKind::Hardswish || kind == FastActKind::Hardsigmoid;
+    if (!relu && kind != FastActKind::SiLU && !hard_act) return nullptr;
     PyTensorFrontendScope frontend(x, nullptr, 0, false);
     GraphEntryScope entry{true};
     auto* target = GET_RAW_PTR(VarHolder, x);
@@ -703,6 +732,9 @@ PyObject* torch_activation_result(FastActKind kind, PyObject* name, PyObject* x,
     auto dtype = v->dtype();
     if (v->is_meta || target->has_conj_in_view() || dtype.is_bool()
             || !(dtype.is_float() || (relu && dtype.is_int()))) return nullptr;
+    if (inplace && kind == FastActKind::Hardsigmoid
+            && !runtime_flag_no_grad() && target->get_requires_grad())
+        return nullptr;
     if (inplace) {
         PyObject** attrs = _PyObject_GetDictPtr(x);
         if (attrs && *attrs && (PyDict_GetItemString(*attrs, "_torch_unsafe_view_owner")
@@ -1289,6 +1321,17 @@ PyObject* try_inplace_activation(PyObject* x, bool relu) {
     Py_RETURN_NONE;
 }
 
+PyObject* try_inplace_hard_activation(PyObject* x, bool swish) {
+    static PyObject* hardswish_name = nullptr;
+    static PyObject* hardsigmoid_name = nullptr;
+    PyObject* result = torch_activation_result(
+        swish ? FastActKind::Hardswish : FastActKind::Hardsigmoid,
+        swish ? interned(hardswish_name, "hardswish") : interned(hardsigmoid_name, "hardsigmoid"),
+        x, true);
+    if (result || PyErr_Occurred()) return result;
+    Py_RETURN_NONE;
+}
+
 void module_call_bind(PyObject* module_cls_, PyObject* dispatch_call_,
                       PyObject* dispatch_module_call_, PyObject* published_,
                       PyObject* pipeline_, PyObject* device_context_, PyObject* slow_,
@@ -1331,6 +1374,8 @@ void module_call_bind(PyObject* module_cls_, PyObject* dispatch_call_,
     part(nn_namespace, "nn_namespace");
     part(relu_function, "relu_function");
     part(silu_function, "silu_function");
+    part(hardswish_function, "hardswish_function");
+    part(hardsigmoid_function, "hardsigmoid_function");
     part(residual_offers, "residual_offers");
     part(arg_policy_warned, "arg_policy_warned");
     part(bn_coefficients_key, "bn_coefficients_key");

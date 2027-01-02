@@ -51,6 +51,7 @@ struct CudaModuleCallHooks {
     // Activation / GatedMLP / Fused GELU / GRN dispatch.
     PyObject* (*build_gelu_activation)(PyObject* name, PyObject* kw, PyObject* x);
     PyObject* (*try_fast_silu)(PyObject* x);
+    PyObject* (*try_fast_hard_act)(PyObject* x, bool swish);
     PyObject* (*fused_gelu_module_inference)(PyObject* module, PyObject* dict, PyObject* x,
                                              uint8_t* kind_cache);
     PyObject* (*grn_module_inference)(PyObject* module, PyObject* dict, PyObject* x,
