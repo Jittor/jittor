@@ -599,7 +599,13 @@ PyObject* fast_linear_call(PyObject* self_obj, PyObject* const* args,
                             return to_py_object<VarHolder*>(new VarHolder(move(out)));
                     }
                     // Large training products defer to lt_linear_train_cuda tuning
-                    if (ng || rows < 1024 || double(rows) * cout * cin < double(int64(1) << 28)) {
+                    // (matching _MIN_PRODUCT_FP32 / _MIN_PRODUCT_BF16_NO_BIAS / _MIN_PRODUCT).
+                    const double no_bias_lt_floor = (dt == ns_float32)
+                        ? double(int64(1) << 32)
+                        : (dt == ns_bfloat16
+                            ? double(int64(1) << 33)
+                            : double(int64(1) << 28));
+                    if (ng || rows < 1024 || double(rows) * cout * cin < no_bias_lt_floor) {
                         PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(ttype));
                         TensorPlacementScope place(xv->placement);
                         MatmulPrecisionScope precision(dt == ns_float16 || dt == ns_bfloat16);
@@ -625,7 +631,10 @@ PyObject* fast_linear_call(PyObject* self_obj, PyObject* const* args,
                             return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
                     }
                     // General bias linear (fp32/fp16/bf16, both no_grad & grad, preserving 1-rounding bf16 accumulator!)
-                    if ((ng || rows < 1024 || double(rows) * cout * cin < double(int64(1) << 28))
+                    const double bias_lt_floor = (dt == ns_float32)
+                        ? double(int64(1) << 32)
+                        : double(int64(1) << 28);
+                    if ((ng || rows < 1024 || double(rows) * cout * cin < bias_lt_floor)
                             && xv->is_contiguous() && wv->is_contiguous() && bv->is_contiguous()) {
                         PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(ttype));
                         TensorPlacementScope place(xv->placement);
