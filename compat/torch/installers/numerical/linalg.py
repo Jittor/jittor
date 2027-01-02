@@ -220,10 +220,14 @@ def logdet(input):
     from jittor._core.dtypes import dtype_name
     sign, logabsdet = slogdet(input)
     if dtype_name(input.dtype).startswith("complex"):
-        return jt.log(sign) + logabsdet
-    neg_inf = jt.full_like(logabsdet, float("-inf"))
-    nan_val = jt.full_like(logabsdet, float("nan"))
-    return jt.where(sign > 0, logabsdet, jt.where(sign == 0, neg_inf, nan_val))
+        res = jt.log(sign) + logabsdet
+    else:
+        neg_inf = jt.full_like(logabsdet, float("-inf")).stop_grad()
+        nan_val = jt.full_like(logabsdet, float("nan")).stop_grad()
+        res = jt.where(sign > 0, logabsdet, jt.where(sign == 0, neg_inf, nan_val))
+    if not input.requires_grad and res.requires_grad:
+        res = res.detach()
+    return res
 
 
 def _get_cholesky_ex_result():
