@@ -143,6 +143,9 @@ _INTERNAL_FN_NAME_MAP = {
     "_Sign": "SignBackward0",
     "_Trunc": "TruncBackward0",
     "_RoundDecimals": "RoundBackward1",
+    "_I0Fn": "I0Backward0",
+    "_ErfcFn": "ErfcBackward0",
+    "Logit": "LogitBackward0",
 }
 
 

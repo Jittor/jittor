@@ -1147,23 +1147,61 @@ def erfcx(input, *, out=None):
     return _finalize_special(result, out_dtype, compute, out, "special_erfcx", (input,))
 
 
+_NEG_TWO_OVER_SQRT_PI = -2.0 / math.sqrt(math.pi)
+
+
+def _erfc_eval(x):
+    is_le = x <= 0.5
+    x_le = jt.where(is_le, x, 0.5)
+    r_le = 1.0 - jt.erf(x_le)
+    x_gt = jt.where(is_le, 0.5, x)
+    r_gt = jt.exp(-(x_gt * x_gt)) * _erfcx_nonneg(x_gt)
+    return jt.where(is_le, r_le, r_gt)
+
+
+class _ErfcFn(jt.Function):
+    """Differentiable complementary error function preserving ``ErfcBackward0``."""
+
+    def execute(self, x):
+        from jittor._core.var import device_scope_like
+
+        self.x = x
+        with device_scope_like(x, prefer_reference=True):
+            return _erfc_eval(x)
+
+    def grad(self, dout):
+        from jittor._core.var import device_scope_like
+
+        x = self.x
+        with device_scope_like(x, prefer_reference=True):
+            return dout * (_NEG_TWO_OVER_SQRT_PI * jt.exp(-(x * x)))
+
+
 def erfc(input, *, out=None):
     """Complementary error function ``1 - erf(x)`` without tail cancellation."""
     handled, res = maybe_dispatch_unary_tf(erfc, input, out=out, op_name="erfc")
     if handled:
         return res
     from . import jt
+    from jittor._core.var import device_scope_like
     if out is not None:
         from ..core import _check_out_autograd
         _check_out_autograd("erfc", out, inputs=(input,))
 
-    x, out_dtype, compute = _promote_special_real(input, "erfc")
-    is_le = x <= 0.5
-    x_le = jt.where(is_le, x, 0.5)
-    r_le = 1.0 - jt.erf(x_le)
-    x_gt = jt.where(is_le, 0.5, x)
-    r_gt = jt.exp(-(x_gt * x_gt)) * _erfcx_nonneg(x_gt)
-    result = jt.where(is_le, r_le, r_gt)
+    if getattr(input, "_is_meta", False):
+        x, out_dtype, compute = _promote_special_real(input, "erfc")
+        result = jt.abs(x)
+        if not input.requires_grad and result.requires_grad:
+            result = result.detach()
+        return _finalize_special(result, out_dtype, compute, out, "erfc", (input,))
+
+    with device_scope_like(input, prefer_reference=True):
+        x, out_dtype, compute = _promote_special_real(input, "erfc")
+        if x.requires_grad and not jt.flags.no_grad:
+            result = _ErfcFn.apply(x)
+        else:
+            with jt.no_grad():
+                result = _erfc_eval(x)
     return _finalize_special(result, out_dtype, compute, out, "erfc", (input,))
 
 

@@ -45,22 +45,24 @@ _ops("_grouped_mm", "",
 )
 _ops("_has_compatible_shallow_copy_type", "", default='Tensor self, Tensor from')
 _ops("_int_mm", "default", default='Tensor self, Tensor mat2')
-_ops("_local_scalar_dense acosh angle asinh atanh bitwise_not_ ceil_ digamma erf_ erfinv exp_ "
-     "floor_ frac frac_ hardsigmoid_ hardswish_ i0 isneginf isposinf lgamma log1p_ log2_ log_ "
-     "neg_ reciprocal_ relu_ round_ rsqrt_ set_ sigmoid_ sign_ signbit silu_ sinc sqrt_ tanh_ "
-     "trace trunc_ view_as_complex view_as_real zero_", "default",
+_ops("_local_scalar_dense acos_ acosh acosh_ angle asin_ asinh asinh_ atan_ atanh atanh_ bitwise_not_ "
+     "ceil_ conj_physical_ cos_ cosh_ digamma erf_ erfc_ erfinv exp2_ exp_ expm1_ floor_ frac frac_ "
+     "hardsigmoid_ hardswish_ i0 i0_ isneginf isposinf lgamma log10_ log1p_ log2_ log_ neg_ "
+     "reciprocal_ relu_ round_ rsqrt_ set_ sigmoid_ sign_ signbit silu_ sin_ sinc sinc_ sinh_ "
+     "sqrt_ tan_ tanh_ trace trunc_ view_as_complex view_as_real zero_", "default",
      default='Tensor self',
 )
 _ops("_pin_memory", "",
      default='Tensor self, Device? device=None',
      out='Tensor self, Device? device=None, *, Tensor out',
 )
-_ops("_shape_as_tensor abs_ absolute absolute_ alias arccos arccosh arcsin arcsinh arctan "
-     "arctanh argwhere atleast_1d atleast_2d atleast_3d conj conj_physical corrcoef cpu cuda "
-     "deg2rad det detach detach_ element_size fliplr flipud get_device imag inverse is_complex "
-     "is_conj is_contiguous is_floating_point is_inference is_neg isreal item lift_fresh logdet "
-     "logical_not_ matrix_exp negative numel qscheme rad2deg ravel real resolve_conj resolve_neg "
-     "retain_grad selu selu_ size square_ squeeze_ storage_offset stride t t_", "",
+_ops("_shape_as_tensor abs_ absolute absolute_ alias arccos arccos_ arccosh arccosh_ arcsin arcsin_ "
+     "arcsinh arcsinh_ arctan arctan_ arctanh arctanh_ argwhere atleast_1d atleast_2d atleast_3d "
+     "conj conj_physical corrcoef cpu cuda deg2rad deg2rad_ det detach detach_ element_size fix fix_ "
+     "fliplr flipud get_device imag inverse is_complex is_conj is_contiguous is_floating_point "
+     "is_inference is_neg isreal item lift_fresh logdet logical_not_ matrix_exp negative negative_ "
+     "numel qscheme rad2deg rad2deg_ ravel real resolve_conj resolve_neg retain_grad selu selu_ "
+     "size square_ squeeze_ storage_offset stride t t_", "",
      default='Tensor self',
 )
 _ops("_standard_gamma", "default", default='Tensor self, Generator? generator=None')
