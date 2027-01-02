@@ -6,6 +6,7 @@
 // ***************************************************************
 #include <cstddef>
 #include <type_traits>
+#include "bindings/pyjt/gil.h"
 #include "bindings/pyjt/py_ring_buffer.h"
 #include "bindings/pyjt/py_obj_holder.h"
 #include "bindings/pyjt/py_converter.h"
@@ -294,13 +295,14 @@ PyObject* PyMultiprocessRingBuffer::pop() {
 PyObject* PyMultiprocessRingBuffer::pop_for(uint64 timeout_ms) {
     auto offset = rb->l.load(std::memory_order_relaxed);
     std::exception_ptr wait_exception;
-    Py_BEGIN_ALLOW_THREADS
-    try {
-        rb->wait_pop_for(offset + 1, timeout_ms);
-    } catch (...) {
-        wait_exception = std::current_exception();
+    {
+        GILReleaseScope gil_release;
+        try {
+            rb->wait_pop_for(offset + 1, timeout_ms);
+        } catch (...) {
+            wait_exception = std::current_exception();
+        }
     }
-    Py_END_ALLOW_THREADS
     if (wait_exception)
         std::rethrow_exception(wait_exception);
     auto obj = pop_py_object(rb, offset, _keep_numpy_array);

@@ -5,6 +5,7 @@
 // ***************************************************************
 #pragma once
 #include <Python.h>
+#include "runtime/async_exec.h"
 
 namespace jittor {
 
@@ -36,9 +37,14 @@ namespace jittor {
 //                       worker), so the check has to be here rather than at
 //                       each call site.
 struct GILReleaseScope {
+    // Suspend `graph_mutation_mutex()` before releasing the GIL and resume it
+    // only after `PyEval_RestoreThread()`, preserving the global
+    // GIL -> GraphMutationMutex lock order.
+    GraphLockSuspend graph_suspend;
     PyThreadState* save = nullptr;
-    inline GILReleaseScope() {
-        if (Py_IsInitialized() && PyGILState_Check())
+    inline GILReleaseScope()
+        : graph_suspend(Py_IsInitialized() && PyGILState_Check()) {
+        if (graph_suspend.active)
             save = PyEval_SaveThread();
     }
     inline ~GILReleaseScope() {

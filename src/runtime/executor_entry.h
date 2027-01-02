@@ -96,6 +96,8 @@ struct TryExecutorEntryScope {
 struct DeviceWaitScope {
     // PyThreadState*, kept opaque so core headers stay free of Python.h.
     void* saved;
+    int graph_depth;
+    void* graph_boundary;
     DeviceWaitScope();
     ~DeviceWaitScope();
     DeviceWaitScope(const DeviceWaitScope&) = delete;

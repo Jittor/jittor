@@ -85,15 +85,24 @@ ExecutorEntryScope::~ExecutorEntryScope() {
     if (owns) entry_mutex.unlock();
 }
 
-DeviceWaitScope::DeviceWaitScope() : saved(nullptr) {
+DeviceWaitScope::DeviceWaitScope()
+    : saved(nullptr), graph_depth(0), graph_boundary(nullptr) {
     step_trace_wait_begin();
     if (!inside_executor()) return;
-    if (Py_IsInitialized() && PyGILState_Check())
+    if (Py_IsInitialized() && PyGILState_Check()) {
+        // Suspend `graph_mutation_mutex()` before dropping the GIL so another
+        // Python thread taking the GIL cannot spin on `graph_mutation_mutex()`
+        // while this thread blocks in `PyEval_RestoreThread()`.
+        async_exec_suspend_graph(graph_depth, graph_boundary);
         saved = (void*)PyEval_SaveThread();
+    }
 }
 
 DeviceWaitScope::~DeviceWaitScope() {
-    if (saved) PyEval_RestoreThread((PyThreadState*)saved);
+    if (saved) {
+        PyEval_RestoreThread((PyThreadState*)saved);
+        async_exec_resume_graph(graph_depth, graph_boundary);
+    }
     step_trace_wait_end();
 }
 

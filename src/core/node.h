@@ -717,6 +717,26 @@ public:
         depth_ = 1;
         return true;
     }
+    // Wait until no other thread owns the mutex, without acquiring it.
+    // Used when a Python thread dropped the GIL before waiting and must
+    // reacquire the GIL before taking `graph_mutation_mutex()`, preserving
+    // the global GIL -> GraphMutationMutex lock order.
+    void wait_until_free() const {
+        const void* self = thread_token();
+        for (int spins = 0; ; ) {
+            const void* cur = owner_.load(std::memory_order_acquire);
+            if (cur == nullptr || cur == self) return;
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            asm volatile("yield" ::: "memory");
+#endif
+            if (++spins > 64) {
+                std::this_thread::yield();
+                spins = 0;
+            }
+        }
+    }
     // Let go of it entirely, however deep this thread holds it, and say how
     // deep that was; 0 when this thread does not hold it. For a wait on
     // another thread that needs it (see runtime/async_exec.h).
