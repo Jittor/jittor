@@ -9,10 +9,67 @@ _original_override = _cuda_api._torch_function_override
 _tensor_type = _parameter_type = None
 
 
+_AUTOCAST_ELIGIBLE_CONV_DTYPES = ("float32", "float16", "bfloat16")
+_AUTOCAST_CANONICAL_DTYPES = {
+    "float32": "float32",
+    "float": "float32",
+    "float16": "float16",
+    "half": "float16",
+    "bfloat16": "bfloat16",
+}
+
+
+def _conv_operand_device_type(var):
+    if getattr(var, "_is_meta", False):
+        return "meta"
+    backend = int(getattr(var, "placement_backend", -1))
+    if backend == 0:
+        return "cpu"
+    if backend > 0:
+        return "npu" if getattr(jt.compiler, "has_acl", 0) else "cuda"
+    dev = getattr(var, "device", None)
+    if dev is not None:
+        return getattr(dev, "type", None) or str(dev).split(":")[0]
+    return ("npu" if getattr(jt.compiler, "has_acl", 0) else "cuda") if jt.flags.use_cuda else "cpu"
+
+
+def _autocast_conv_operands(input, weight, bias):
+    from jittor._core.dtypes import dtype_name as _dtype_name
+    from ...amp import autocast_dtype
+    dev = _conv_operand_device_type(input)
+    ac_dtype = autocast_dtype(None if dev == "meta" else dev)
+    ac_dtype = _AUTOCAST_CANONICAL_DTYPES.get(ac_dtype)
+    if ac_dtype is None:
+        return None
+    if _conv_operand_device_type(weight) != dev:
+        return None
+    if bias is not None and _conv_operand_device_type(bias) != dev:
+        return None
+    in_dt = _dtype_name(input.dtype)
+    w_dt = _dtype_name(weight.dtype)
+    b_dt = _dtype_name(bias.dtype) if bias is not None else None
+    if in_dt not in _AUTOCAST_ELIGIBLE_CONV_DTYPES or w_dt not in _AUTOCAST_ELIGIBLE_CONV_DTYPES:
+        return None
+    if b_dt is not None and b_dt not in _AUTOCAST_ELIGIBLE_CONV_DTYPES:
+        return None
+    if in_dt != ac_dtype:
+        input = input.cast(ac_dtype)
+    if w_dt != ac_dtype:
+        weight = weight.cast(ac_dtype)
+    if bias is not None and b_dt != ac_dtype:
+        bias = bias.cast(ac_dtype)
+    return input, weight, bias
+
+
 def _validate_conv(input, weight, bias, dilation=1, output_padding=0, transposed=False, padding=0, groups=1):
     dt = input.dtype
     if dt != weight.dtype or (bias is not None and bias.dtype != dt):
-        raise RuntimeError("expected scalar type %s but found %s" % (str(dt).replace("torch.", "").title(), str(weight.dtype).replace("torch.", "").title()))
+        aligned = _autocast_conv_operands(input, weight, bias)
+        if aligned is not None:
+            input, weight, bias = aligned
+        else:
+            bad = weight.dtype if dt != weight.dtype else bias.dtype
+            raise RuntimeError("expected scalar type %s but found %s" % (str(dt).replace("torch.", "").title(), str(bad).replace("torch.", "").title()))
     if bias is not None:
         expected = int(weight.shape[0] if not transposed else weight.shape[1] * groups)
         bsh = bias.shape
@@ -32,7 +89,7 @@ def _validate_conv(input, weight, bias, dilation=1, output_padding=0, transposed
             ish = input.shape
             if len(ish) >= 3 and (ish[-2] == 0 or ish[-1] == 0):
                 raise RuntimeError(f"Only zero batch or zero channel inputs are supported, but got input shape: {list(ish)}")
-        return
+        return input, weight, bias
     ds = dilation if isinstance(dilation, (tuple, list)) else (dilation,)
     if any(int(v) <= 0 for v in ds):
         raise RuntimeError("dilation should be greater than zero")
@@ -50,6 +107,7 @@ def _validate_conv(input, weight, bias, dilation=1, output_padding=0, transposed
         raise RuntimeError("negative padding is not supported")
     if not isinstance(padding, str) and input.ndim >= 3 and any(int(v) == 0 for v in input.shape[-len(ps):]) and any(int(v) > 0 for v in ps):
         raise RuntimeError(f"Only zero batch or zero channel inputs are supported, but got input shape: {list(input.shape)}")
+    return input, weight, bias
 
 def _empty_batch_output(input, weight, bias, stride, padding, output_padding, dilation, transposed, ndim, groups=1):
     if input.shape[0] != 0 or not getattr(input, "is_cuda", False):
@@ -66,7 +124,7 @@ def _empty_batch_output(input, weight, bias, stride, padding, output_padding, di
     else:
         out_spatial = tuple((n + 2*p - d*(k-1) - 1) // s + 1 for n,s,p,d,k in zip(spatial,st,pd,dl,kernel))
         channels = int(weight.shape[0])
-    zero = input.reshape((-1,))[:0].sum()
+    zero = input.reshape((-1,))[:0].sum().cast(input.dtype)
     return zero.broadcast((0, channels) + out_spatial)
 
 def _with_batch(function, ndim, input, *args):
@@ -149,7 +207,7 @@ def _public(fn):
 
 @_public
 def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
-    _validate_conv(input, weight, bias, dilation=dilation, padding=padding, groups=groups)
+    input, weight, bias = _validate_conv(input, weight, bias, dilation=dilation, padding=padding, groups=groups)
     empty = _empty_batch_output(input, weight, bias, stride, padding, 0, dilation, False, 1, groups)
     if empty is not None: return empty
     if _with_batch is _original_with_batch and input.ndim == 3:
@@ -159,7 +217,7 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
 
 @_public
 def conv2d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
-    _validate_conv(input, weight, bias, dilation=dilation, padding=padding, groups=groups)
+    input, weight, bias = _validate_conv(input, weight, bias, dilation=dilation, padding=padding, groups=groups)
     empty = _empty_batch_output(input, weight, bias, stride, padding, 0, dilation, False, 2, groups)
     if empty is not None: return empty
     if _with_batch is _original_with_batch and input.ndim == 4:
@@ -169,7 +227,7 @@ def conv2d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
 
 @_public
 def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
-    _validate_conv(input, weight, bias, dilation=dilation, padding=padding, groups=groups)
+    input, weight, bias = _validate_conv(input, weight, bias, dilation=dilation, padding=padding, groups=groups)
     empty = _empty_batch_output(input, weight, bias, stride, padding, 0, dilation, False, 3, groups)
     if empty is not None: return empty
     if _with_batch is _original_with_batch and input.ndim == 5:
@@ -179,7 +237,7 @@ def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
 
 @_public
 def conv_transpose1d(input, weight, bias=None, stride=1, padding=0, output_padding=0, groups=1, dilation=1):
-    _validate_conv(input, weight, bias, dilation=dilation, output_padding=output_padding, transposed=True, padding=padding, groups=groups)
+    input, weight, bias = _validate_conv(input, weight, bias, dilation=dilation, output_padding=output_padding, transposed=True, padding=padding, groups=groups)
     empty = _empty_batch_output(input, weight, bias, stride, padding, output_padding, dilation, True, 1, groups)
     if empty is not None: return empty
     if _with_batch is _original_with_batch and input.ndim == 3:
@@ -189,7 +247,7 @@ def conv_transpose1d(input, weight, bias=None, stride=1, padding=0, output_paddi
 
 @_public
 def conv_transpose2d(input, weight, bias=None, stride=1, padding=0, output_padding=0, groups=1, dilation=1):
-    _validate_conv(input, weight, bias, dilation=dilation, output_padding=output_padding, transposed=True, padding=padding, groups=groups)
+    input, weight, bias = _validate_conv(input, weight, bias, dilation=dilation, output_padding=output_padding, transposed=True, padding=padding, groups=groups)
     empty = _empty_batch_output(input, weight, bias, stride, padding, output_padding, dilation, True, 2, groups)
     if empty is not None: return empty
     if _with_batch is _original_with_batch and input.ndim == 4:
@@ -199,7 +257,7 @@ def conv_transpose2d(input, weight, bias=None, stride=1, padding=0, output_paddi
 
 @_public
 def conv_transpose3d(input, weight, bias=None, stride=1, padding=0, output_padding=0, groups=1, dilation=1):
-    _validate_conv(input, weight, bias, dilation=dilation, output_padding=output_padding, transposed=True, padding=padding, groups=groups)
+    input, weight, bias = _validate_conv(input, weight, bias, dilation=dilation, output_padding=output_padding, transposed=True, padding=padding, groups=groups)
     empty = _empty_batch_output(input, weight, bias, stride, padding, output_padding, dilation, True, 3, groups)
     if empty is not None: return empty
     if _with_batch is _original_with_batch and input.ndim == 5:
