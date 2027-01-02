@@ -338,6 +338,14 @@ void ensure_cuda_driver_api_loaded() noexcept {
     (void)FastOpsCudaDriverApi::instance();
 }
 
+int cuda_ctx_get_current(void** out_ctx) noexcept {
+    if (!out_ctx) return -1;
+    *out_ctx = nullptr;
+    const auto& api = FastOpsCudaDriverApi::instance();
+    if (!api.ctx_get_current) return -1;
+    return api.ctx_get_current(out_ctx);
+}
+
 CallerDeviceQuery query_bound_cuda_device_no_bind(int& out_dev) noexcept {
     out_dev = -1;
     const auto& api = FastOpsCudaDriverApi::instance();

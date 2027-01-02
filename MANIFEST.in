@@ -479,6 +479,7 @@ include backends/cuda/runtime/driver.cc
 include backends/cuda/runtime/fast_ops/amp_unscale.cu
 include backends/cuda/runtime/fast_ops/cat_norm_indexing.cu
 include backends/cuda/runtime/fast_ops/common.cuh
+include backends/cuda/runtime/fast_ops/eager_misc_f32.cu
 include backends/cuda/runtime/fast_ops/elementwise_16f.cu
 include backends/cuda/runtime/fast_ops/elementwise_f32.cu
 include backends/cuda/runtime/fast_ops/elementwise_math.cuh
@@ -1607,6 +1608,7 @@ include src/bindings/pyjt/dlpack.h
 include src/bindings/pyjt/dlpack_api.h
 include src/bindings/pyjt/fast/py_fast_accessors_optim.cc
 include src/bindings/pyjt/fast/py_fast_arithmetic_views.cc
+include src/bindings/pyjt/fast/py_fast_cuda_bridge.cc
 include src/bindings/pyjt/fast/py_fast_cuda_eager_decode.cc
 include src/bindings/pyjt/fast/py_fast_data_alias.cc
 include src/bindings/pyjt/fast/py_fast_gather_dispatch.cc
@@ -1614,7 +1616,6 @@ include src/bindings/pyjt/fast/py_fast_gather_dispatch.h
 include src/bindings/pyjt/fast/py_fast_grad_mode.cc
 include src/bindings/pyjt/fast/py_fast_indexing_rope.cc
 include src/bindings/pyjt/fast/py_fast_internal.h
-include src/bindings/pyjt/fast/py_fast_nvrtc_cublas.cc
 include src/bindings/pyjt/fast/py_fast_registry.cc
 include src/bindings/pyjt/gil.h
 include src/bindings/pyjt/kernel_func.cc

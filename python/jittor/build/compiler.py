@@ -169,7 +169,7 @@ def compile_backend_sources(config, common_flags, cuda_archs=None):
             # Precompiled Tier-0 and eager fast CUDA kernels keep strict IEEE
             # div/sqrt accuracy without --use_fast_math.
             flags = remove_flags(flags, ["--use_fast_math", "-Ofast"]) + " --prec-div=true --prec-sqrt=true "
-            if "tier0_cuda" in path:
+            if "tier0_cuda" in path or "eager_misc_f32" in path:
                 flags += " --fmad=false "
         prefix = ""
         if source.language not in ("cuda", "hip"):
@@ -1394,32 +1394,14 @@ build_config = BuildConfig(
                     language="cuda", flags=cuda_sdk_flags),
         BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/tier0_cuda.cu"),
                     language="cuda", flags=cuda_sdk_flags),
-        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/runtime_state.cu"),
-                    language="cuda", flags=cuda_sdk_flags),
-        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/elementwise_f32.cu"),
-                    language="cuda", flags=cuda_sdk_flags),
-        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/elementwise_16f.cu"),
-                    language="cuda", flags=cuda_sdk_flags),
-        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/reduce_scan.cu"),
-                    language="cuda", flags=cuda_sdk_flags),
-        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/segmented_ops.cu"),
-                    language="cuda", flags=cuda_sdk_flags),
-        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/nn_loss_softmax.cu"),
-                    language="cuda", flags=cuda_sdk_flags),
-        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/sorting_cub.cu"),
-                    language="cuda", flags=cuda_sdk_flags),
-        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/indexing_shape.cu"),
-                    language="cuda", flags=cuda_sdk_flags),
-        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/vision_pool.cu"),
-                    language="cuda", flags=cuda_sdk_flags),
-        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/gemm_sdpa.cu"),
-                    language="cuda", flags=cuda_sdk_flags),
-        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/cat_norm_indexing.cu"),
-                    language="cuda", flags=cuda_sdk_flags),
-        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/strided_to_dense.cu"),
-                    language="cuda", flags=cuda_sdk_flags),
-        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/linalg.cu"),
-                    language="cuda", flags=cuda_sdk_flags),
+        *(BuildSource(os.path.join(backend_root(jittor_path, "cuda"), f"runtime/fast_ops/{name}.cu"),
+                      language="cuda", flags=cuda_sdk_flags)
+          for name in (
+              "runtime_state", "elementwise_f32", "elementwise_16f", "reduce_scan",
+              "segmented_ops", "nn_loss_softmax", "sorting_cub", "indexing_shape",
+              "vision_pool", "gemm_sdpa", "cat_norm_indexing", "strided_to_dense",
+              "linalg", "eager_misc_f32",
+          )),
     ) if has_cuda else (),
     backend_link_flags=cuda_link_flags,
     extension_compile_flags=cuda_sdk_flags,
