@@ -1327,6 +1327,8 @@ def _module_for_name(name):
         return _models
     if name == "torchvision.utils":
         return _utils
+    if name == "torchvision.ops":
+        return _ops
     module = _AnyModule(name)
     if name == "torchvision.transforms._transforms_video":
         module.NormalizeVideo = NormalizeVideo
@@ -1334,6 +1336,8 @@ def _module_for_name(name):
     elif name == "torchvision.transforms._functional_video":
         module.normalize = _normalize_video
         module.center_crop = _center_crop_video
+    elif name == "torchvision.ops.misc":
+        module.FrozenBatchNorm2d = FrozenBatchNorm2d
     return module
 
 
@@ -1352,10 +1356,11 @@ _models = _ModelsModule("torchvision.models")
 _utils = _UtilsModule("torchvision.utils")
 _ops = _OpsModule("torchvision.ops")
 # Pre-register the child so importlib cannot replace the callable on its parent.
-from jittor.compat.torch.vision import deform_conv2d, DeformConv2d
+from jittor.compat.torch.vision import deform_conv2d, DeformConv2d, FrozenBatchNorm2d
 _deform = types.ModuleType("torchvision.ops.deform_conv2d")
 _ops.deform_conv2d = _deform.deform_conv2d = deform_conv2d
 _ops.DeformConv2d = _deform.DeformConv2d = DeformConv2d
+_ops.FrozenBatchNorm2d = FrozenBatchNorm2d
 sys.modules.setdefault("torchvision.ops.deform_conv2d", _deform)
 models = _models
 utils = _utils
