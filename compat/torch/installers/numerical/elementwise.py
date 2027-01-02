@@ -1092,11 +1092,13 @@ def _erfcx_nonneg(a):
     from . import jt
 
     # Region 1: 0 <= a <= 0.46875
-    a_lo = jt.minimum(a, 0.46875)
+    is_lo = a <= 0.46875
+    a_lo = jt.where(is_lo, a, 0.46875)
     r_lo = jt.exp(a_lo * a_lo) * (1.0 - jt.erf(a_lo))
 
     # Region 2: 0.46875 < a <= 4.0
-    a_mid = jt.clamp(a, min_v=0.46875, max_v=4.0)
+    is_le4 = a <= 4.0
+    a_mid = jt.where((~is_lo) & is_le4, a, 1.0)
     xnum = _ERFCX_C[8] * a_mid
     xden = a_mid
     for i in range(7):
@@ -1104,8 +1106,8 @@ def _erfcx_nonneg(a):
         xden = (xden + _ERFCX_D[i]) * a_mid
     r_mid = (xnum + _ERFCX_C[7]) / (xden + _ERFCX_D[7])
 
-    # Region 3: a > 4.0
-    a_hi = jt.maximum(a, 4.0)
+    # Region 3: a > 4.0 (also carries NaN so both value and gradient stay NaN)
+    a_hi = jt.where(is_le4, 4.0, a)
     y = 1.0 / (a_hi * a_hi)
     pnum = _ERFCX_P[5] * y
     pden = y
@@ -1114,7 +1116,7 @@ def _erfcx_nonneg(a):
         pden = (pden + _ERFCX_Q[i]) * y
     r_hi = (1.0 / math.sqrt(math.pi) - y * (pnum + _ERFCX_P[4]) / (pden + _ERFCX_Q[4])) / a_hi
 
-    return jt.where(a <= 0.46875, r_lo, jt.where(a <= 4.0, r_mid, r_hi))
+    return jt.where(is_lo, r_lo, jt.where(is_le4, r_mid, r_hi))
 
 
 def _finalize_special(result, out_dtype, compute_dtype, out, op_name=None, inputs=()):
@@ -1138,10 +1140,12 @@ def erfcx(input, *, out=None):
         _check_out_autograd("special_erfcx", out, inputs=(input,))
 
     x, out_dtype, compute = _promote_special_real(input, "erfcx")
-    pos = _erfcx_nonneg(jt.abs(x))
-    x_neg = jt.minimum(x, 0.0)
+    is_nonneg = x >= 0.0
+    a = jt.where(is_nonneg, x, -x)
+    pos = _erfcx_nonneg(a)
+    x_neg = jt.where(is_nonneg, 0.0, x)
     neg_val = 2.0 * jt.exp(x_neg * x_neg) - pos
-    result = jt.where(x >= 0.0, pos, neg_val)
+    result = jt.where(is_nonneg, pos, neg_val)
     return _finalize_special(result, out_dtype, compute, out, "special_erfcx", (input,))
 
 
@@ -1156,11 +1160,12 @@ def erfc(input, *, out=None):
         _check_out_autograd("erfc", out, inputs=(input,))
 
     x, out_dtype, compute = _promote_special_real(input, "erfc")
-    x_le = jt.minimum(x, 0.5)
+    is_le = x <= 0.5
+    x_le = jt.where(is_le, x, 0.5)
     r_le = 1.0 - jt.erf(x_le)
-    x_gt = jt.maximum(x, 0.5)
+    x_gt = jt.where(is_le, 0.5, x)
     r_gt = jt.exp(-(x_gt * x_gt)) * _erfcx_nonneg(x_gt)
-    result = jt.where(x <= 0.5, r_le, r_gt)
+    result = jt.where(is_le, r_le, r_gt)
     return _finalize_special(result, out_dtype, compute, out, "erfc", (input,))
 
 
@@ -1177,23 +1182,27 @@ def log_ndtr(input, *, out=None):
 
     x, out_dtype, compute = _promote_special_real(input, "log_ndtr")
     inv_sqrt2 = 1.0 / math.sqrt(2.0)
+    is_nonneg = x >= 0.0
 
     # x >= 0: log1p(-0.5 * erfc(x / sqrt(2))) avoids catastrophic cancellation near 1
-    x_pos = jt.maximum(x, 0.0)
+    x_pos = jt.where(is_nonneg, x, 0.0)
     t_pos = x_pos * inv_sqrt2
+    t_le = t_pos <= 0.5
+    t_pos_le = jt.where(t_le, t_pos, 0.5)
+    t_pos_gt = jt.where(t_le, 0.5, t_pos)
     erfc_pos = jt.where(
-        t_pos <= 0.5,
-        1.0 - jt.erf(jt.minimum(t_pos, 0.5)),
-        jt.exp(-(jt.maximum(t_pos, 0.5) * jt.maximum(t_pos, 0.5)))
-        * _erfcx_nonneg(jt.maximum(t_pos, 0.5)),
+        t_le,
+        1.0 - jt.erf(t_pos_le),
+        jt.exp(-(t_pos_gt * t_pos_gt)) * _erfcx_nonneg(t_pos_gt),
     )
     r_pos = jt.ops.log1p(-0.5 * erfc_pos)
 
-    # x < 0: -(t^2) + log(0.5 * erfcx(t)) with t = -x / sqrt(2) > 0, never underflows
-    t_neg = -jt.minimum(x, 0.0) * inv_sqrt2
+    # x < 0 (and NaN): -(t^2) + log(0.5 * erfcx(t)) with t = -x / sqrt(2) > 0, never underflows
+    x_neg = jt.where(is_nonneg, 0.0, x)
+    t_neg = -x_neg * inv_sqrt2
     r_neg = -(t_neg * t_neg) + jt.log(0.5 * _erfcx_nonneg(t_neg))
 
-    result = jt.where(x >= 0.0, r_pos, r_neg)
+    result = jt.where(is_nonneg, r_pos, r_neg)
     return _finalize_special(result, out_dtype, compute, out, "special_log_ndtr", (input,))
 
 

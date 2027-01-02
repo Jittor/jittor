@@ -969,7 +969,11 @@ class Softshrink(nn.Module):
     def __init__(self, lambd=0.5): super().__init__(); self.lambd=lambd
     def execute(self, x):
         lambd = self.lambd
-        return _jt.maximum(x - lambd, 0.0) - _jt.maximum(-x - lambd, 0.0)
+        return _jt.ternary(
+            x > lambd,
+            x - lambd,
+            _jt.ternary(x < -lambd, x + lambd, _jt.ternary(x != x, x, 0.0)),
+        )
 
 
 class Hardtanh(nn.Module):

@@ -232,7 +232,7 @@ def relu6(x):
     res = _BACKEND_UNARY_EXT(x, 30, 0.0, 6.0, 0)
     if res is not None:
         return res
-    return jt.minimum(jt.maximum(x, 0.0), 6.0)
+    return jt.ternary(x <= 0.0, 0.0, jt.ternary(x >= 6.0, 6.0, x))
 
 
 def elu(x: jt.Var, alpha: float = 1.0) -> jt.Var:
