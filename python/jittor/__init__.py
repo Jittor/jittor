@@ -150,7 +150,13 @@ with _lock.lock_scope():
 from ._core import api as _core_api
 from ._core.flags import _core_flags
 _publish(globals(), _core_api, _core_api.__all__)
-from ._core.code_compile import CompiledCudaKernel, compile_code, compile_cuda_kernel
+from ._core.code_compile import (
+    CompiledCudaKernel,
+    compile_code,
+    compile_cuda_kernel,
+    dump_code_source,
+    inspect_code,
+)
 import jittor.ops as ops
 from .ops.scan_ops import affine_scan, associative_scan, selective_scan_affine
 from .ops.segmented_ops import (
@@ -416,6 +422,7 @@ _ROOT_EXPORTS = (
     "grouped_gemm", "tiled_matmul",
     "LOG", "__version__", "attention", "autograd", "baddbmm", "bmm",
     "bmm_transpose", "cat", "compile_code", "compile_cuda_kernel",
+    "dump_code_source", "inspect_code",
     "compile_custom_op", "compile_custom_ops",
     "compile_extern", "compiler", "concat", "contrib", "core", "cublas",
     "cudnn", "cufft", "curand", "cusparse", "dataset", "distributions",

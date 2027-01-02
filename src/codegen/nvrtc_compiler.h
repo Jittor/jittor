@@ -16,6 +16,7 @@ namespace jittor {
 struct Op;
 struct FusedOp;
 struct FusedOpContext;
+struct VarHolder;
 
 DECLARE_FLAG(int, use_nvrtc);
 
@@ -168,6 +169,27 @@ bool nvrtc_choices_allowed(const string& choices);
 // [code_compile_count, code_disk_hit_count, code_launch_count, code_fallback_count]
 // @pyjt(_nvrtc_code_stats)
 vector<int64> nvrtc_code_stats();
+
+// Most recent CodeOp auto-NVRTC fallback reason (empty if none recorded yet).
+// @pyjt(_nvrtc_code_last_fallback)
+string nvrtc_code_last_fallback();
+
+// Dry-run explanation of whether an unexecuted jt.code output Var would run on
+// cpu, nvrtc, or nvcc without compiling or executing it. Returns [backend, reason].
+// @pyjt(_nvrtc_code_explain_var)
+vector<string> py_nvrtc_code_explain_var(VarHolder* vh);
+
+// Pure source-level dry-run explanation of CodeOp auto-NVRTC eligibility
+// (works in both CPU-only and CUDA builds without a GPU).
+// Returns ["nvrtc", ""] if eligible, else ["nvcc", reason].
+// @pyjt(_nvrtc_code_explain_source)
+vector<string> py_nvrtc_code_explain_source(
+    const string& cuda_header,
+    const string& cuda_src,
+    const vector<int>& in_dims,
+    const vector<string>& in_dtypes,
+    const vector<int>& out_dims,
+    const vector<string>& out_dtypes);
 
 // Compile raw CUDA source in-process via NVRTC and return [handle_id, sm_arch, is_cubin].
 // @pyjt(_nvrtc_compile_raw_kernel)

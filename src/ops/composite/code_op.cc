@@ -835,30 +835,12 @@ static string code_op_build_tail(const string& header, const string& src) {
     tail += "#line 1 \"jt.code header\"\n";
     tail += header;
     tail += "\nnamespace jittor {\n#line 1 \"jt.code source\"\n";
-    size_t i = 0;
-    // move cuda kernel function into header
-    for (; i<src.size(); i++) {
-        if (src[i] == ' ' || src[i] == '\t' || src[i] == '\n') {
-            tail += src[i];
-        } else
-        if (src[i] == '_') {
-            int presum = 0;
-            while (i < src.size()) {
-                tail += src[i];
-                if (src[i] == '{') presum ++;
-                else if (src[i] == '}') {
-                    presum--;
-                    if (presum==0)
-                        break;
-                }
-                i++;
-            }
-        } else break;
-    }
-    size_t code_line = 1 + std::count(src.begin(), src.begin() + i, '\n');
+    size_t split = find_code_host_body_offset(src);
+    tail.append(src, 0, split);
+    size_t code_line = 1 + std::count(src.begin(), src.begin() + split, '\n');
     tail += "\n}\n#line 1 \"jt.code generated wrapper\"\n";
     tail += "«CODE:#line " + S(code_line) + " \"jt.code source\"\n";
-    for (; i<src.size(); i++) tail += src[i];
+    tail.append(src, split, string::npos);
     return tail;
 }
 
@@ -1250,10 +1232,10 @@ void CodeOp::jit_prepare(JK& jk) {
 #pragma GCC diagnostic ignored "-Wunused-variable"
 
 @for(i, 0, IN_SIZE,
-    @define(in@i@@_stride@{in@i@@_dim-1},1)
+    @if(in@i@@_dim>0,@define(in@i@@_stride@{in@i@@_dim-1},1))
 )
 @for(i, 0, OUT_SIZE,
-    @define(out@i@@_stride@{out@i@@_dim-1},1)
+    @if(out@i@@_dim>0,@define(out@i@@_stride@{out@i@@_dim-1},1))
 )
 
 // One line each: they expand inside the user's source, and a newline in an
@@ -1296,6 +1278,17 @@ void CodeOp::jit_run() {
     )
 
     @PRECALC
+#ifdef JIT_cuda
+#if defined(IS_ROCM)
+    hipStream_t jt_stream = reinterpret_cast<hipStream_t>(
+        backend_stream({BackendId::Rocm, current_device()}, BackendStreamKind::Compute).handle);
+    (void)jt_stream;
+#elif defined(IS_CUDA)
+    cudaStream_t jt_stream = reinterpret_cast<cudaStream_t>(
+        backend_stream({accelerator_backend_id(), current_device()}, BackendStreamKind::Compute).handle);
+    (void)jt_stream;
+#endif
+#endif
 
     {
         @CODE
