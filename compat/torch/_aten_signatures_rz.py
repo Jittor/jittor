@@ -172,7 +172,10 @@ def register(_ops):
     _ops("swapaxes", "", default='Tensor self, int axis0, int axis1')
     _ops("swapdims transpose_", "", default='Tensor self, int dim0, int dim1')
     _ops("take", "default", default='Tensor self, Tensor index')
-    _ops("take_along_dim", "", default='Tensor self, Tensor indices, int? dim=None')
+    _ops("take_along_dim", "",
+         default='Tensor self, Tensor indices, int? dim=None',
+         out='Tensor self, Tensor indices, int? dim=None, *, Tensor out',
+    )
     _ops("tensor", "",
          bool='bool t, *, ScalarType? dtype=None, Device? device=None, bool requires_grad=False',
          float='float t, *, ScalarType? dtype=None, Device? device=None, bool requires_grad=False',
