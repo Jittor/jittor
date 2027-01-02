@@ -151,8 +151,12 @@ PyObject* linear_without_bias(PyObject* module, PyObject* weight, PyObject* x) {
         int64 cin = w->shape[1], cout = w->shape[0];
         int64 rows = cin ? a->num / cin : 0;
         if (!runtime_flag_no_grad() && !w->is_stop_grad()) {
-            int64 min_product = int64(1) << (a->dtype() == ns_float32 ? 30 : 28);
-            if (rows >= 1024 && rows * cout * cin >= min_product) {
+            const double min_product = (a->dtype() == ns_float32)
+                ? double(int64(1) << 32)
+                : (a->dtype() == ns_bfloat16
+                    ? double(int64(1) << 33)
+                    : double(int64(1) << 28));
+            if (rows >= 1024 && double(rows) * cout * cin >= min_product) {
                 if (wh->get_requires_grad() || keep_graph || graph_capture_active()
                         || state_capture_active() || wh->view || xh->view)
                     return nullptr;
@@ -238,8 +242,11 @@ PyObject* linear_with_bias_training(PyObject* module, PyObject* x, PyObject* wei
                 || !wh->get_requires_grad())
             return false;
         int64 rows = a->num / w->shape[1];
+        const double min_product = (dt == ns_float32)
+            ? double(int64(1) << 32)
+            : double(int64(1) << 28);
         return rows < 1024
-            || double(rows) * w->shape[0] * w->shape[1] < double(int64(1) << 28);
+            || double(rows) * w->shape[0] * w->shape[1] < min_product;
     };
     if (!eligible()) return nullptr;
     for (auto* holder : {xh, wh, bh}) holder->observe_alias_history();

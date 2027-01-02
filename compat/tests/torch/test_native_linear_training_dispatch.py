@@ -377,11 +377,12 @@ def test_linear_owner_stored_keys_keep_python_comparisons_on_every_call(device):
 def test_large_frozen_linear_rechecks_weights_and_dispatch(device):
     if device != "cuda":
         pytest.skip("CUDA training policy")
-    layer = torch.nn.Linear(512, 512, bias=False, device=device, dtype=torch.bfloat16)
+    # FP16 bias-free uses the 2^28 cuBLASLt floor (BF16 bias-free uses 2^33).
+    layer = torch.nn.Linear(512, 512, bias=False, device=device, dtype=torch.float16)
     with torch.no_grad():
         layer.weight.fill_(1 / 512)
     layer.weight.requires_grad_(False)
-    x = torch.ones((1024, 512), dtype=torch.bfloat16, device=device, requires_grad=True)
+    x = torch.ones((1024, 512), dtype=torch.float16, device=device, requires_grad=True)
     layer(x).sum().item()
     hook = x.register_hook(lambda grad: grad * 2)
     try:
