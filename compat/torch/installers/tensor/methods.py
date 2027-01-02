@@ -33,6 +33,7 @@ from .method_api import (
     _api_clamp_max_,
     _api_clamp,
     _api_clamp_alias,
+    _api_torch_clamp_,
     _api_tril_,
     _api_triu_,
     _torch_eq,
@@ -703,7 +704,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     Var.clamp = _api_clamp
     Var.clip = Var.clamp
     Var.clamp_ = _api_clamp_alias
-    g.clamp_ = _api_clamp_alias
+    g.clamp_ = _api_torch_clamp_
     Var.clip_ = Var.clamp_
     Var.clamp_min_ = _api_clamp_min_
     Var.clamp_max_ = _api_clamp_max_

@@ -1302,12 +1302,14 @@ def _shape_square_(self):
     return _ip(self, src * src, preserve_storage=True)
 
 
-def _shape_clamp_min(self, v):
-    return jt.maximum(self, v)
+def _shape_clamp_min(self, min):
+    from .clamp_api import clamp_min_method
+    return clamp_min_method(self, min)
 
 
-def _shape_clamp_max(self, v):
-    return jt.minimum(self, v)
+def _shape_clamp_max(self, max):
+    from .clamp_api import clamp_max_method
+    return clamp_max_method(self, max)
 
 
 def _shape_bmm(self, other):

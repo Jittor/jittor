@@ -349,7 +349,7 @@ def _invoke_captured_method(first, meth_name, captured, *call_args, **call_kwarg
 _EXACT_OUT_DTYPE = frozenset((
     "relu", "gelu", "silu", "softmax", "log_softmax", "norm", "where",
     "amax", "amin", "argmax", "argmin", "index_select", "gather", "fill",
-    "masked_fill", "clamp", "scatter", "addmm", "lerp",
+    "masked_fill", "clamp", "clamp_min", "clamp_max", "scatter", "addmm", "lerp",
 ))
 # These generated out kernels use ATen's autograd fallback. A trainable
 # destination is invalid, but a trainable input fails only on backward.

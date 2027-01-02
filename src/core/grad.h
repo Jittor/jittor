@@ -136,6 +136,9 @@ void set_autograd_node_hook_callbacks(PyObject* prehook_runner, PyObject* postho
 void set_autograd_node_hooks_active(int delta);
 // @pyjt(_grad_fn_info)
 PyObject* grad_fn_info(VarHolder* vh);
+EXTERN_LIB bool grad_seed_requires_grad(Var* v);
+// @pyjt(_grad_seed_requires_grad)
+bool grad_seed_requires_grad_vh(VarHolder* vh);
 
 EXTERN_LIB void erase_released_var_targets(int64 var_id);
 
