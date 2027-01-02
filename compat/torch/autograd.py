@@ -95,7 +95,7 @@ def snapshot_saved_storage_version(tensor):
 def save_for_backward(self, *tensors):
     _Var = jt.Var
     for index, tensor in enumerate(tensors):
-        if not isinstance(tensor, _Var):
+        if tensor is not None and not isinstance(tensor, _Var):
             raise TypeError(
                 "save_for_backward can only save variables, but argument "
                 f"{index} is of type {type(tensor).__name__}"
