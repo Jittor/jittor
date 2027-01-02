@@ -37,10 +37,14 @@ def _depthwise_weight_khwc(weight):
         moved = state.get(_DW_KHWC)
         if moved is not None:
             if moved[0] == "copy":
-                ver = weight._host_cache_version()
-                if ver and moved[1] == ver:
-                    return moved[2], True
-                state.pop(_DW_KHWC, None)
+                from jittor._runtime import step_capture
+                if (not step_capture.tracing()
+                        and jt.flags.keep_graph != 1
+                        and not jt.core.graph_capture_active()):
+                    ver = weight._host_cache_version()
+                    if ver and moved[1] == ver:
+                        return moved[2], True
+                    state.pop(_DW_KHWC, None)
             elif moved[0] == weight.var_ptr:
                 return moved[1], True
     if _is_khwc_storage(weight):
@@ -55,7 +59,8 @@ def _depthwise_weight_khwc(weight):
             return jt.contiguous(weight._storage_permute((2, 3, 0, 1))), True
         return weight.contiguous(), False
     if (state is None or not weight.is_finished
-            or step_capture.tracing() or jt.flags.keep_graph or _rematerializing.get()):
+            or step_capture.tracing() or jt.flags.keep_graph
+            or jt.core.graph_capture_active() or _rematerializing.get()):
         return weight.contiguous(), False
     dense = jt.contiguous(weight.transpose(2, 3, 0, 1)).stop_grad()
     if ver is None:
