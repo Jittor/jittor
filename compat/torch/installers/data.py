@@ -545,51 +545,83 @@ class _IterableBatchSampler(_Sampler):
         return n // self.batch_size if self.drop_last else (n + self.batch_size - 1) // self.batch_size
 
 
-class _DistributedSampler(_Sampler):
+class DistributedSampler(_Sampler):
     def __init__(self, dataset, num_replicas=None, rank=None, shuffle=True,
                  seed=0, drop_last=False):
         import math as _math
         from jittor import distributed as _dist
-        self.dataset = dataset
+        _torch = _torch_ns()
+        _tdist = getattr(_torch, "distributed", None)
         if num_replicas is None:
-            num_replicas = _dist.get_world_size() if _dist.is_initialized() else 1
+            if _tdist is not None and _tdist.is_initialized():
+                num_replicas = _tdist.get_world_size()
+            elif _dist.is_initialized():
+                num_replicas = _dist.get_world_size()
+            elif _tdist is not None:
+                num_replicas = _tdist.get_world_size()
+            else:
+                raise RuntimeError("Requires distributed package to be available")
         if rank is None:
-            rank = _dist.get_rank() if _dist.is_initialized() else 0
-        self.num_replicas = int(num_replicas)
-        self.rank = int(rank)
-        if self.num_replicas <= 0:
-            raise ValueError(f"Invalid num_replicas {self.num_replicas}")
-        if self.rank < 0 or self.rank >= self.num_replicas:
+            if _tdist is not None and _tdist.is_initialized():
+                rank = _tdist.get_rank()
+            elif _dist.is_initialized():
+                rank = _dist.get_rank()
+            elif _tdist is not None:
+                rank = _tdist.get_rank()
+            else:
+                raise RuntimeError("Requires distributed package to be available")
+        if rank >= num_replicas or rank < 0:
             raise ValueError(
-                f"Invalid rank {self.rank}, rank should be in the interval "
-                f"[0, {self.num_replicas - 1}]"
+                f"Invalid rank {rank}, rank should be in the interval "
+                f"[0, {num_replicas - 1}]"
             )
-        self.shuffle = bool(shuffle)
-        self.seed = int(seed)
-        self.drop_last = bool(drop_last)
+        self.dataset = dataset
+        self.num_replicas = num_replicas
+        self.rank = rank
         self.epoch = 0
+        self.drop_last = drop_last
         if self.drop_last and len(self.dataset) % self.num_replicas != 0:
-            self.num_samples = _math.ceil((len(self.dataset) - self.num_replicas) / self.num_replicas)
+            self.num_samples = _math.ceil(
+                (len(self.dataset) - self.num_replicas) / self.num_replicas
+            )
         else:
             self.num_samples = _math.ceil(len(self.dataset) / self.num_replicas)
         self.total_size = self.num_samples * self.num_replicas
+        self.shuffle = shuffle
+        self.seed = seed
+
     def __iter__(self):
-        import random as _random
-        indices = list(range(len(self.dataset)))
+        import math as _math
         if self.shuffle:
-            rng = _random.Random(self.seed + self.epoch)
-            rng.shuffle(indices)
+            _torch = _torch_ns()
+            g = _torch.Generator()
+            g.manual_seed(self.seed + self.epoch)
+            indices = _torch.randperm(len(self.dataset), generator=g).tolist()
+        else:
+            indices = list(range(len(self.dataset)))
+
         if not self.drop_last:
-            padding = self.total_size - len(indices)
-            if padding > 0:
-                indices += (indices * ((padding + len(indices) - 1) // len(indices)))[:padding]
+            padding_size = self.total_size - len(indices)
+            if padding_size <= len(indices):
+                indices += indices[:padding_size]
+            else:
+                indices += (indices * _math.ceil(padding_size / len(indices)))[:padding_size]
         else:
             indices = indices[:self.total_size]
-        return iter(indices[self.rank:self.total_size:self.num_replicas])
+        assert len(indices) == self.total_size
+
+        indices = indices[self.rank:self.total_size:self.num_replicas]
+        assert len(indices) == self.num_samples
+        return iter(indices)
+
     def __len__(self):
         return self.num_samples
+
     def set_epoch(self, epoch):
-        self.epoch = int(epoch)
+        self.epoch = epoch
+
+
+DistributedSampler.__module__ = "torch.utils.data.distributed"
 
 
 _COLLATE_DTYPES = frozenset({
@@ -2088,7 +2120,7 @@ _DATA_APIS = {
     "SequentialSampler": _SequentialSampler, "RandomSampler": _RandomSampler,
     "SubsetRandomSampler": _SubsetRandomSampler, "WeightedRandomSampler": _WeightedRandomSampler,
     "BatchSampler": _BatchSampler,
-    "DistributedSampler": _DistributedSampler, "DataLoader": _DataLoader,
+    "DistributedSampler": DistributedSampler, "DataLoader": _DataLoader,
     "default_collate": _default_collate, "default_convert": _default_convert,
     "get_worker_info": _get_worker_info,
 }
@@ -2172,7 +2204,7 @@ def install(ctx):
         _modules["torch.utils.data._utils.signal_handling"] = _du_sig
         _data._utils = _du
         _dist_data = _types2.ModuleType("torch.utils.data.distributed")
-        _dist_data.DistributedSampler = _DistributedSampler
+        _dist_data.DistributedSampler = DistributedSampler
         _modules["torch.utils.data.distributed"] = _dist_data
         _data.distributed = _dist_data
         _dataset_mod = _types2.ModuleType("torch.utils.data.dataset")
