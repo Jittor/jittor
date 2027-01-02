@@ -84,6 +84,9 @@ def sqrt(input, *, out=None):
     handled, res = maybe_dispatch_unary_tf(sqrt, input, out=out, op_name="sqrt")
     if handled:
         return res
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("sqrt", out, inputs=(input,))
     x = input
     name = var_dtype_name(x)
     if name == "bool" or name.startswith(("int", "uint")):
@@ -93,9 +96,7 @@ def sqrt(input, *, out=None):
         x = x.cast(_dtype_to_str(default))
     result = _autocast_fp32_call(jt.ops.sqrt, x, eligible=False)
     if out is not None:
-        if out.shape != result.shape:
-            out.resize_(result.shape)
-        return out.copy_(result)
+        return _write_tensor_out(out, result, "sqrt", inputs=(input,))
     return result
 
 
@@ -127,6 +128,9 @@ def i0(input, *, out=None):
     handled, res = maybe_dispatch_unary_tf(i0, input, out=out, op_name="i0")
     if handled:
         return res
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("i0", out, inputs=(input,))
     import math
     from . import jt
     from jittor._core.dtypes import dtype_name
@@ -162,9 +166,7 @@ def i0(input, *, out=None):
     if compute != name:
         result = result.cast(name)
     if out is not None:
-        if out.shape != result.shape:
-            out.resize_(result.shape)
-        return out.copy_(result)
+        return _write_tensor_out(out, result, "i0", inputs=(input,))
     return result
 
 
@@ -195,6 +197,9 @@ def logit(input, eps=None, *, out=None):
     )
     if handled:
         return res
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("logit", out, inputs=(input,))
     from . import jt
     from jittor._core.dtypes import dtype_name
     from ...context import get_install_context
@@ -216,9 +221,6 @@ def logit(input, eps=None, *, out=None):
         return jt.log(value) - jt.ops.log1p(-value)
 
     if value.requires_grad and not jt.flags.no_grad:
-        if out is not None:
-            raise RuntimeError("logit with out= does not support automatic differentiation")
-
         class Logit(jt.Function):
             def execute(self, value):
                 self.value = value
@@ -236,9 +238,7 @@ def logit(input, eps=None, *, out=None):
         result = forward(value)
     result = result.cast(name)
     if out is not None:
-        if out.shape != result.shape:
-            out.resize_(result.shape)
-        return out.copy_(result)
+        return _write_tensor_out(out, result, "logit", inputs=(input,))
     return result
 
 
@@ -247,6 +247,9 @@ def reciprocal(input, *, out=None):
     handled, res = maybe_dispatch_unary_tf(reciprocal, input, out=out, op_name="reciprocal")
     if handled:
         return res
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("reciprocal", out, inputs=(input,))
     from . import jt
     from jittor._core.dtypes import dtype_name
     from jittor._runtime.dispatch import try_dispatch
@@ -262,10 +265,7 @@ def reciprocal(input, *, out=None):
     if res is None:
         res = 1.0 / val
     if out is not None:
-        if tuple(out.shape) != tuple(res.shape):
-            out.assign(res.cast(out.dtype))
-            return out
-        return out.copy_(res)
+        return _write_tensor_out(out, res, "reciprocal", inputs=(input,))
     return res
 
 
@@ -296,7 +296,7 @@ def lerp(input, end, weight):
 
 
 _MISSING_DIM = object()
-def softmax(input, dim=_MISSING_DIM, dtype=None, **kwargs):
+def softmax(input, dim=_MISSING_DIM, dtype=None, *, out=None):
     """Compute softmax values through Jittor's native nn owner.
 
     ``dtype=`` casts the input before the op, as Torch's does. It used to be
@@ -308,15 +308,21 @@ def softmax(input, dim=_MISSING_DIM, dtype=None, **kwargs):
         raise TypeError("softmax() received an invalid combination of arguments - dim is required")
     if dim is None:
         raise RuntimeError("Please look up dimensions by name, got: name = None.")
-    from .batch43 import cast_softmax_input; input = cast_softmax_input(input, dtype, "softmax")
-    from . import (
-        _dtype_to_str,
-        jt,
-    )
+    from .batch43 import cast_softmax_input
+    from . import jt
+    if out is not None:
+        from ..core import _write_deferred_grad_out
+        return _write_deferred_grad_out(
+            "softmax",
+            out,
+            lambda: jt.nn.softmax(cast_softmax_input(input, dtype, "softmax"), dim=dim),
+            inputs=(input,),
+        )
+    input = cast_softmax_input(input, dtype, "softmax")
     return jt.nn.softmax(input, dim=dim)
 
 
-def log_softmax(input, dim=_MISSING_DIM, dtype=None, **kwargs):
+def log_softmax(input, dim=_MISSING_DIM, dtype=None, *, out=None):
     """Compute log-softmax values through Jittor's native nn owner.
 
     ``dtype=`` casts the input before the op; see ``softmax`` for why the
@@ -326,18 +332,24 @@ def log_softmax(input, dim=_MISSING_DIM, dtype=None, **kwargs):
         raise TypeError("log_softmax() received an invalid combination of arguments - dim is required")
     if dim is None:
         raise RuntimeError("Please look up dimensions by name, got: name = None.")
-    from .batch43 import cast_softmax_input; input = cast_softmax_input(input, dtype, "log_softmax")
-    from . import (
-        _dtype_to_str,
-        jt,
-    )
+    from .batch43 import cast_softmax_input
+    from . import jt
+    if out is not None:
+        from ..core import _write_deferred_grad_out
+        return _write_deferred_grad_out(
+            "log_softmax",
+            out,
+            lambda: jt.nn.log_softmax(cast_softmax_input(input, dtype, "log_softmax"), dim=dim),
+            inputs=(input,),
+        )
+    input = cast_softmax_input(input, dtype, "log_softmax")
     return jt.nn.log_softmax(input, dim=dim)
 
 
-def relu(input, **kwargs):
+def relu(input):
     """Compute elementwise rectified linear activation."""
     handled, result = maybe_dispatch_unary_tf(
-        relu, input, extra_kwargs=kwargs or None, op_name="relu"
+        relu, input, op_name="relu"
     )
     if handled:
         return result
@@ -785,9 +797,10 @@ def square(input=_SQUARE_UNSET, *, out=None, **kwargs):
     if not isinstance(input, jt.Var):
         raise TypeError(f"square(): argument 'input' must be Tensor, not {type(input).__name__}")
     if out is not None:
-        from ..core import _check_elementwise_overlap
+        from ..core import _check_elementwise_overlap, _check_out_autograd
         if not isinstance(out, jt.Var):
             raise TypeError(f"square(): argument 'out' must be Tensor, not {type(out).__name__}")
+        _check_out_autograd("pow", out, inputs=(input,))
         _check_elementwise_overlap(out, input, "square")
     res = None
     if var_dtype_name(input) == "bool":
@@ -800,7 +813,7 @@ def square(input=_SQUARE_UNSET, *, out=None, **kwargs):
             res = input * input
     if out is not None:
         from ..core import _write_tensor_out
-        return _write_tensor_out(out, res, "square", inputs=(input,))
+        return _write_tensor_out(out, res, "pow", inputs=(input,))
     return res
 
 
@@ -975,10 +988,13 @@ def _erfcx_nonneg(a):
     return jt.where(a <= 0.46875, r_lo, jt.where(a <= 4.0, r_mid, r_hi))
 
 
-def _finalize_special(result, out_dtype, compute_dtype, out):
+def _finalize_special(result, out_dtype, compute_dtype, out, op_name=None, inputs=()):
     if compute_dtype != out_dtype:
         result = result.cast(out_dtype)
     if out is not None:
+        if op_name is not None:
+            from ..core import _write_tensor_out
+            return _write_tensor_out(out, result, op_name, inputs=inputs)
         if tuple(out.shape) != tuple(result.shape):
             out.resize_(result.shape)
         return out.copy_(result)
@@ -988,13 +1004,16 @@ def _finalize_special(result, out_dtype, compute_dtype, out):
 def erfcx(input, *, out=None):
     """Scaled complementary error function ``exp(x^2) * erfc(x)``."""
     from . import jt
+    if out is not None:
+        from ..core import _check_out_autograd
+        _check_out_autograd("special_erfcx", out, inputs=(input,))
 
     x, out_dtype, compute = _promote_special_real(input, "erfcx")
     pos = _erfcx_nonneg(jt.abs(x))
     x_neg = jt.minimum(x, 0.0)
     neg_val = 2.0 * jt.exp(x_neg * x_neg) - pos
     result = jt.where(x >= 0.0, pos, neg_val)
-    return _finalize_special(result, out_dtype, compute, out)
+    return _finalize_special(result, out_dtype, compute, out, "special_erfcx", (input,))
 
 
 def erfc(input, *, out=None):
@@ -1003,6 +1022,9 @@ def erfc(input, *, out=None):
     if handled:
         return res
     from . import jt
+    if out is not None:
+        from ..core import _check_out_autograd
+        _check_out_autograd("erfc", out, inputs=(input,))
 
     x, out_dtype, compute = _promote_special_real(input, "erfc")
     x_le = jt.minimum(x, 0.5)
@@ -1010,7 +1032,7 @@ def erfc(input, *, out=None):
     x_gt = jt.maximum(x, 0.5)
     r_gt = jt.exp(-(x_gt * x_gt)) * _erfcx_nonneg(x_gt)
     result = jt.where(x <= 0.5, r_le, r_gt)
-    return _finalize_special(result, out_dtype, compute, out)
+    return _finalize_special(result, out_dtype, compute, out, "erfc", (input,))
 
 
 def log_ndtr(input, *, out=None):
@@ -1020,6 +1042,9 @@ def log_ndtr(input, *, out=None):
         return res
     import math
     from . import jt
+    if out is not None:
+        from ..core import _check_out_autograd
+        _check_out_autograd("special_log_ndtr", out, inputs=(input,))
 
     x, out_dtype, compute = _promote_special_real(input, "log_ndtr")
     inv_sqrt2 = 1.0 / math.sqrt(2.0)
@@ -1040,7 +1065,7 @@ def log_ndtr(input, *, out=None):
     r_neg = -(t_neg * t_neg) + jt.log(0.5 * _erfcx_nonneg(t_neg))
 
     result = jt.where(x >= 0.0, r_pos, r_neg)
-    return _finalize_special(result, out_dtype, compute, out)
+    return _finalize_special(result, out_dtype, compute, out, "special_log_ndtr", (input,))
 
 
 def _tensor_div(self, other, *, rounding_mode=None):
@@ -1065,6 +1090,9 @@ def round(input, *, decimals=0, out=None):
     )
     if handled:
         return res
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("round", out, inputs=(input,))
     from . import jt
     from jittor._core.dtypes import dtype_name
 
@@ -1085,9 +1113,7 @@ def round(input, *, decimals=0, out=None):
         else:
             result = jt.ops.round(input / scale) * scale
     if out is not None:
-        if tuple(out.shape) != tuple(result.shape):
-            out.resize_(result.shape)
-        return out.copy_(result)
+        return _write_tensor_out(out, result, "round", inputs=(input,))
     return result
 
 
@@ -1123,19 +1149,26 @@ def conj_physical(input, *, out=None):
     from ...tensor_state import compatibility_owner
 
     target = compatibility_owner(jt)
-    with tensor_frontend(target.Var, like=input):
-        if dtype_name(input.dtype).startswith("complex"):
-            result = input.conj().clone()
-        else:
-            result = input.clone()
+
+    def _compute():
+        with tensor_frontend(target.Var, like=input):
+            if dtype_name(input.dtype).startswith("complex"):
+                return input.conj().clone()
+            return input.clone()
+
     if out is not None:
-        if tuple(out.shape) != tuple(result.shape):
-            out.resize_(result.shape)
-        return out.copy_(result)
-    return result
+        from ..core import _write_deferred_grad_out
+        return _write_deferred_grad_out(
+            "conj_physical", out, _compute, inputs=(input,), exact_dtype=False
+        )
+    return _compute()
 
 
 def _fminmax_impl(input, other, is_max, *, out=None):
+    op_name = "fmax" if is_max else "fmin"
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd(op_name, out, inputs=(input, other))
     from . import jt, _dtype_to_str
     from jittor._core.dtypes import dtype_name
     from ...frontend import tensor_frontend
@@ -1192,10 +1225,7 @@ def _fminmax_impl(input, other, is_max, *, out=None):
         if is_scalar and result.ndim != 0:
             result = result.reshape(())
     if out is not None:
-        if tuple(out.shape) != tuple(result.shape):
-            out.assign(result.cast(out.dtype))
-            return out
-        return out.copy_(result)
+        return _write_tensor_out(out, result, op_name, inputs=(input, other))
     return result
 
 

@@ -178,10 +178,9 @@ def frac(*args, **kwargs):
         raise TypeError(
             f"frac(): argument 'input'{pos} must be Tensor, not {type(input).__name__}"
         )
-    if out is not None and not isinstance(out, jt.Var):
-        raise TypeError(
-            f"frac(): argument 'out' must be Tensor, not {type(out).__name__}"
-        )
+    if out is not None:
+        from .core import _check_out_autograd
+        _check_out_autograd("frac", out, inputs=(input,))
     dt = _check_frac_dtype(input)
     if jt.flags.no_grad or not input.requires_grad:
         result = _frac_raw(input)

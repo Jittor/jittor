@@ -11,8 +11,11 @@ _BACKEND_SCAN = _backend_op("scan")
 _MISSING_DIM = object()
 
 
-def _assign_out(out, value):
+def _assign_out(out, value, op_name=None, inputs=()):
     """Assign through the native view owner, including retained output views."""
+    if op_name is not None:
+        from ..core import _write_tensor_out
+        return _write_tensor_out(out, value, op_name, inputs=inputs)
     out.assign(value)
     return out
 
@@ -47,15 +50,18 @@ def _scan_dtype(name, input, dtype, out):
     return target
 
 
-def _cumulative(native, input, dim, dtype, out):
+def _cumulative(native, input, dim, dtype, out, name="cumsum"):
     _owner = _get_owner()
+    if out is not None:
+        from ..core import _check_out_autograd
+        _check_out_autograd(name, out, inputs=(input,))
     if isinstance(input, _owner.jt.Var):
-        target = _scan_dtype("cumsum", input, dtype, out)
+        target = _scan_dtype(name, input, dtype, out)
         if target is not None:
             input = input.cast(target)
     result = native(input, dim)
     if out is not None:
-        return _owner._assign_out(out, result)
+        return _owner._assign_out(out, result, name, (input,))
     return _ensure_contiguous(result)
 
 
@@ -98,6 +104,9 @@ def cumprod(input, dim=_MISSING_DIM, dtype=None, out=None, axis=None, **kwargs):
                             _record_unified_cumprod(res, input, actual_dim)
                         return res
     owner = _get_owner()
+    if out is not None:
+        from ..core import _check_out_autograd
+        _check_out_autograd("cumprod", out, inputs=(input,))
     if not -max(input.ndim, 1) <= dim < max(input.ndim, 1):
         raise IndexError("cumprod dimension out of range")
     target_name = _scan_dtype("cumprod", input, dtype, out)
@@ -116,4 +125,4 @@ def cumprod(input, dim=_MISSING_DIM, dtype=None, out=None, axis=None, **kwargs):
             result = result.clone()
         else:
             result = owner._NATIVE_CUMPROD(result, dim)
-    return owner._assign_out(out, result) if out is not None else _ensure_contiguous(result)
+    return owner._assign_out(out, result, "cumprod", (input,)) if out is not None else _ensure_contiguous(result)

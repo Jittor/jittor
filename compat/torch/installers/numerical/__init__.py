@@ -436,6 +436,9 @@ _NATIVE_OWNER_FIDELITY_DETAIL = (
 
 def outer(input, vec2, *, out=None):
     """Torch outer product with eager rank and dtype validation."""
+    if out is not None:
+        from ..core import _check_out_autograd
+        _check_out_autograd("mul", out, inputs=(input, vec2))
     if input.ndim != 1:
         raise RuntimeError(f"outer: Expected 1-D argument self, but got {input.ndim}-D")
     if vec2.ndim != 1:
@@ -1942,6 +1945,15 @@ def install_parity(ctx):
     g.functional = functional_mod
 
 
+_SPECIAL_OUT_OP_NAMES = {
+    "entr": "special_entr",
+    "ndtri": "special_ndtri",
+    "log_ndtr": "special_log_ndtr",
+    "erfcx": "special_erfcx",
+    "expit": "sigmoid",
+}
+
+
 def _special_result(name, input, result, out):
     from ..core import _write_tensor_out
 
@@ -1950,8 +1962,9 @@ def _special_result(name, input, result, out):
         result = result.detach()
     if out is None:
         return result
+    op_name = _SPECIAL_OUT_OP_NAMES.get(name, name)
     old = tuple(out.shape) if isinstance(out, jt.Var) and out.numel() else None
-    _write_tensor_out(out, result, "special_" + name, inputs=(input,))
+    _write_tensor_out(out, result, op_name, inputs=(input,))
     if old is not None and old != tuple(result.shape):
         import warnings
         warnings.warn(
@@ -1965,7 +1978,8 @@ def _special_unary(name, operation):
     """Apply torch.special's contracts without changing the top-level alias."""
     from jittor._core.dtypes import dtype_name
     from ...dtype_metadata import _torch_scalar_type_name
-    from ..core import get_default_dtype
+    from ..core import _check_out_autograd, get_default_dtype
+    op_name = _SPECIAL_OUT_OP_NAMES.get(name, name)
 
     def apply(input, out, *args):
         if not isinstance(input, jt.Var):
@@ -1973,6 +1987,8 @@ def _special_unary(name, operation):
                 f"special_{name}(): argument 'input' (position 1) must be Tensor, "
                 f"not {type(input).__name__}"
             )
+        if out is not None:
+            _check_out_autograd(op_name, out, inputs=(input,))
         dtype = dtype_name(input.dtype)
         if dtype.startswith(("int", "uint")) or dtype == "bool":
             dtype = dtype_name(get_default_dtype())
@@ -2022,6 +2038,9 @@ def _special_entr(x):
 def _special_logsumexp(input, dim, keepdim=False, *, out=None):
     """torch.special.logsumexp: delegates to torch.logsumexp with optional out=."""
     import jittor as jt
+    if out is not None:
+        from ..core import _check_out_autograd
+        _check_out_autograd("logsumexp", out, inputs=(input,))
     from ...context import get_install_context
     target = get_install_context(jt).target_namespace
     result = target.logsumexp(input, dim=dim, keepdim=keepdim)

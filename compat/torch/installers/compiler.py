@@ -679,20 +679,22 @@ class _BroadcastingList:
 
 
 def _api_rsqrt(input, *, out=None):
+    if out is not None:
+        from .core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("rsqrt", out, inputs=(input,))
     res = 1.0 / jt.sqrt(input)
     if out is not None:
-        if tuple(out.shape) != tuple(res.shape):
-            out.resize_(res.shape)
-        return out.copy_(res)
+        return _write_tensor_out(out, res, "rsqrt", inputs=(input,))
     return res
 
 
 def _api_mul(input, other, *, out=None):
+    if out is not None:
+        from .core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("mul", out, inputs=(input, other))
     res = input * other
     if out is not None:
-        if tuple(out.shape) != tuple(res.shape):
-            out.resize_(res.shape)
-        return out.copy_(res)
+        return _write_tensor_out(out, res, "mul", inputs=(input, other))
     return res
 
 

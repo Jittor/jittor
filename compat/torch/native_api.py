@@ -102,6 +102,7 @@ _LINALG_OUT = frozenset({
     "linalg.cond", "linalg.norm", "linalg.vector_norm", "linalg.matrix_norm",
     "linalg.svd", "linalg.svdvals", "linalg.inv_ex",
 })
+_OUT_OP_ALIASES = {"multiply": "mul", "subtract": "sub", "negative": "neg", "arctan2": "atan2"}
 
 _PLAIN_SCALAR_TYPES = frozenset((int, float, bool, str, type(None)))
 def _is_plain_arg(value):
@@ -296,6 +297,9 @@ class NativeOperation:
                     if len(args) == position:
                         args += (kwargs.pop(name),)
             if len(args) == 2 and not kwargs:
+                if out_target is not None:
+                    from .installers.core import _check_out_autograd, _write_tensor_out
+                    _check_out_autograd("mul", out_target, inputs=args)
                 from .installers.tensor.method_api import _tensor_mul
                 left, right = args
                 res = None
@@ -305,11 +309,7 @@ class NativeOperation:
                     res = _tensor_mul(right, left)
                 if res is not None:
                     if out_target is not None:
-                        if tuple(out_target.shape) != tuple(res.shape):
-                            out_target.assign(res.cast(out_target.dtype))
-                        else:
-                            out_target.copy_(res)
-                        return out_target
+                        return _write_tensor_out(out_target, res, "mul", inputs=args)
                     return res
         if "input" in kwargs and not args:
             # torch names the first operand ``input`` and accepts it by keyword
@@ -381,6 +381,10 @@ class NativeOperation:
         frequency_factory = self._operation_key in ("fft.fftfreq", "fft.rfftfreq")
         if frequency_factory:
             device = kwargs.pop("device", None)
+        out_op_name = _OUT_OP_ALIASES.get(self._operation_key, self._operation_key)
+        if out_target is not None and self._operation_key not in _LINALG_OUT and self._operation_key not in ("kthvalue", "cummax", "cummin"):
+            from .installers.core import _check_out_autograd
+            _check_out_autograd(out_op_name, out_target, inputs=args)
         if self._operation_key in ("sub", "subtract", "mul", "multiply") and len(args) >= 2:
             check_meta_binary_devices(args[0], args[1])
         unique_operation = self._operation_key in ("unique", "unique_consecutive")
@@ -399,11 +403,8 @@ class NativeOperation:
                 with jittor_mod.flag_scope(amp_reg=jittor_mod.amp_flags.disabled):
                     result = implementation(*args, **kwargs)
                 if out_target is not None:
-                    if tuple(out_target.shape) != tuple(result.shape):
-                        out_target.assign(result.cast(out_target.dtype))
-                    else:
-                        out_target.copy_(result)
-                    return out_target
+                    from .installers.core import _write_tensor_out
+                    return _write_tensor_out(out_target, result, out_op_name, inputs=args)
                 return result
             if unique_operation:
                 if self._operation_key == "unique_consecutive" and args:
@@ -451,14 +452,8 @@ class NativeOperation:
                 from .installers.numerical.linalg import _linalg_out
                 return _linalg_out(self._operation_key.split(".")[1], out_target, result, like)
             if out_target is not None:
-                if self._operation_key in ("atan2", "arctan2", "hypot"):
-                    from .installers.core import _write_tensor_out
-                    return _write_tensor_out(out_target, result, self._operation_key, inputs=args)
-                if tuple(out_target.shape) != tuple(result.shape):
-                    out_target.assign(result.cast(out_target.dtype))
-                else:
-                    out_target.copy_(result)
-                return out_target
+                from .installers.core import _write_tensor_out
+                return _write_tensor_out(out_target, result, out_op_name, inputs=args)
             return result
     def __reduce__(self):
         return operation, (self._operation_key,)

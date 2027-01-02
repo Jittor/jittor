@@ -2672,19 +2672,145 @@ def _check_elementwise_overlap(dst, src, op_name, *, dense_only=False):
             )
 
 
-def _write_tensor_out(out, result, op_name, inputs=(), *, exact_dtype=False, check_dense_overlap=False):
-    """Validate and write a tensor result into an ``out=`` buffer with Torch rules."""
+def _check_out_autograd(op_name, out, inputs=(), result=None):
+    """Validate ``out`` type and enforce PyTorch's ``out=`` autograd rejection."""
     ctx = _misc_context()
     jt = ctx.native_backend
     if not isinstance(out, jt.Var):
         raise TypeError(f"{op_name}(): argument 'out' must be Tensor, not {type(out).__name__}")
     if not jt.flags.no_grad and any(
-        bool(getattr(t, "requires_grad", False)) for t in (out, result, *inputs)
+        bool(getattr(t, "requires_grad", False))
+        for t in (out, result, *inputs)
+        if t is not None
     ):
         raise RuntimeError(
             f"{op_name}(): functions with out=... arguments don't support "
             "automatic differentiation, but one of the arguments requires grad."
         )
+
+
+def _is_trainable_leaf_or_leaf_view(tensor):
+    """Return True when ``tensor`` is a trainable leaf or a view of one."""
+    if not bool(getattr(tensor, "requires_grad", False)):
+        return False
+    if bool(getattr(tensor, "is_leaf", True)):
+        return True
+    view_leaf_fn = getattr(tensor, "_view_base_is_trainable_leaf", None)
+    return bool(callable(view_leaf_fn) and view_leaf_fn())
+
+
+def _check_out_tuple_autograd(op_name, outs, inputs=(), results=(), *, expected_len=None):
+    """Validate tuple ``out`` container/elements and enforce autograd rejection."""
+    ctx = _misc_context()
+    jt = ctx.native_backend
+    if not isinstance(outs, (tuple, list)):
+        raise TypeError(
+            f"{op_name}(): argument 'out' must be tuple of Tensors, not {type(outs).__name__}"
+        )
+    if expected_len is not None and len(outs) != expected_len:
+        raise TypeError(
+            f"{op_name}(): expected tuple of {expected_len} elements but got {len(outs)}"
+        )
+    for idx, item in enumerate(outs):
+        if not isinstance(item, jt.Var):
+            raise TypeError(
+                f"{op_name}(): expected Tensor as element {idx} in argument 'out', "
+                f"but got {type(item).__name__}"
+            )
+    if not jt.flags.no_grad and any(
+        bool(getattr(t, "requires_grad", False))
+        for t in (*outs, *results, *inputs)
+        if t is not None
+    ):
+        raise RuntimeError(
+            f"{op_name}(): functions with out=... arguments don't support "
+            "automatic differentiation, but one of the arguments requires grad."
+        )
+
+
+def _out_without_derivative(torch_mod, name, result, inputs):
+    class UnsupportedDerivative(torch_mod.autograd.Function):
+        @staticmethod
+        def forward(ctx, value, *sources):
+            return value
+
+        @staticmethod
+        def backward(ctx, grad):
+            raise RuntimeError(f"derivative for aten::{name} is not implemented")
+
+    return UnsupportedDerivative.apply(result, *inputs)
+
+
+def _write_deferred_grad_out(
+    name, out, compute_fn, inputs=(), *, exact_dtype=True, warn_resize=True
+):
+    """Write ``out=`` for ATen fallback ops (softmax, log_softmax, conj_physical)."""
+    ctx = _misc_context()
+    jt = ctx.native_backend
+    torch_mod = ctx.target_namespace
+    if not isinstance(out, jt.Var):
+        raise TypeError(
+            f"{name}(): argument 'out' must be Tensor, not {type(out).__name__}"
+        )
+    grad_enabled = not jt.flags.no_grad
+    if grad_enabled and _is_trainable_leaf_or_leaf_view(out):
+        raise RuntimeError(
+            f"aten::{name}(): functions with out=... arguments don't support "
+            "automatic differentiation, but one of the arguments requires grad."
+        )
+    with jt.no_grad():
+        result = compute_fn()
+    res_dev = getattr(result, "device", None)
+    out_dev = getattr(out, "device", None)
+    if res_dev is not None and out_dev is not None and out_dev != res_dev:
+        raise RuntimeError(
+            f"Expected all tensors to be on the same device, but got {res_dev} and {out_dev}"
+        )
+    if exact_dtype and _jittor_dtype_name(result.dtype) != _jittor_dtype_name(out.dtype):
+        raise RuntimeError(
+            f"Expected out tensor to have dtype {result.dtype}, but got {out.dtype} instead"
+        )
+    if not can_cast(result.dtype, out.dtype):
+        raise RuntimeError(
+            f"result type {result.dtype} can't be cast to the desired output type {out.dtype}"
+        )
+    wrapped = None
+    if grad_enabled:
+        sources = [
+            t for t in inputs
+            if isinstance(t, jt.Var) and bool(getattr(t, "requires_grad", False))
+        ]
+        if bool(getattr(out, "requires_grad", False)) and not any(t is out for t in sources):
+            sources.append(out)
+        if sources:
+            wrapped = _out_without_derivative(torch_mod, name, result, sources)
+    old_shape = tuple(int(d) for d in out.shape)
+    req_shape = tuple(int(d) for d in result.shape)
+    is_meta = bool(getattr(out, "_is_meta", False))
+    if old_shape != req_shape:
+        if warn_resize and out.numel() > 0:
+            import warnings
+            warnings.warn(
+                f"An output with one or more elements was resized since it had shape "
+                f"{list(old_shape)}, which does not match the required output shape "
+                f"{list(req_shape)}. This behavior is deprecated, and in a future "
+                f"PyTorch release outputs will not be resized unless they have zero elements.",
+                UserWarning,
+                stacklevel=3,
+            )
+        if is_meta:
+            out.assign(result.cast(out.dtype) if result.dtype != out.dtype else result)
+            if wrapped is not None:
+                out.copy_(wrapped)
+            return out
+        out.resize_(req_shape)
+    out.copy_(wrapped if wrapped is not None else result)
+    return out
+
+
+def _write_tensor_out(out, result, op_name, inputs=(), *, exact_dtype=False, check_dense_overlap=False):
+    """Validate and write a tensor result into an ``out=`` buffer with Torch rules."""
+    _check_out_autograd(op_name, out, inputs=inputs, result=result)
     if check_dense_overlap:
         for src in inputs:
             _check_elementwise_overlap(out, src, None, dense_only=True)
@@ -2704,6 +2830,9 @@ def _write_tensor_out(out, result, op_name, inputs=(), *, exact_dtype=False, che
             f"result type {result.dtype} can't be cast to the desired output type {out.dtype}"
         )
     if tuple(out.shape) != tuple(result.shape):
+        if getattr(out, "_is_meta", False):
+            out.assign(result.cast(out.dtype) if result.dtype != out.dtype else result)
+            return out
         out.resize_(result.shape)
     out.copy_(result)
     return out

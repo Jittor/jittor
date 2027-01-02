@@ -1211,12 +1211,14 @@ def neg(input, *, out=None):
     handled, res = maybe_dispatch_unary_tf(neg, input, out=out, op_name="neg")
     if handled:
         return res
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("neg", out, inputs=(input,))
     from .batch43 import validate_bool_operation; validate_bool_operation("neg", (input,))
     from . import jt
     result = _run_in_frontend(jt.negative, input)
     if out is not None:
-        out.copy_(result)
-        return out
+        return _write_tensor_out(out, result, "neg", inputs=(input,))
     return result
 
 
@@ -1250,6 +1252,9 @@ def inverse(input, *, out=None):
 
 def vecdot(x, y, *, dim=-1, out=None):
     """``torch.linalg.vecdot``: vector dot product ``sum(conj(x) * y, dim=dim)``."""
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("sum", out, inputs=(x, y))
     from . import jt
     from jittor._core.dtypes import dtype_name
     from ...frontend import tensor_frontend
@@ -1274,14 +1279,15 @@ def vecdot(x, y, *, dim=-1, out=None):
         if prod.ndim == 1:
             result = result.reshape(())
     if out is not None:
-        if tuple(out.shape) != tuple(result.shape):
-            out.resize_(result.shape)
-        return out.copy_(result)
+        return _write_tensor_out(out, result, "sum", inputs=(x, y))
     return result
 
 
 def cholesky_solve(B, L, upper=False, *, out=None):
     """``torch.cholesky_solve``: solve ``A @ X = B`` given Cholesky factor ``L``."""
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("cholesky_solve", out, inputs=(B, L))
     from . import jt
     from jittor._core.dtypes import dtype_name
     from ...frontend import tensor_frontend
@@ -1303,9 +1309,7 @@ def cholesky_solve(B, L, upper=False, *, out=None):
             y = _run_in_frontend(jt.linalg.solve_triangular, L, B, upper=False, **triangular)
             result = _run_in_frontend(jt.linalg.solve_triangular, l_t, y, upper=True, **triangular)
     if out is not None:
-        if tuple(out.shape) != tuple(result.shape):
-            out.resize_(result.shape)
-        return out.copy_(result)
+        return _write_tensor_out(out, result, "cholesky_solve", inputs=(B, L))
     return result
 
 
@@ -1406,6 +1410,9 @@ def cov(input, *, correction=1, fweights=None, aweights=None):
 
 def spmm(input, mat2, *, out=None):
     """``torch.spmm``: matrix multiplication supporting sparse COO or dense 2-D inputs."""
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("mm", out, inputs=(input, mat2))
     from . import jt, sparse_mm
     from jittor._core.dtypes import dtype_name
     from ...frontend import tensor_frontend
@@ -1427,9 +1434,7 @@ def spmm(input, mat2, *, out=None):
             else:
                 result = jt.matmul(input, mat2)
     if out is not None:
-        if tuple(out.shape) != tuple(result.shape):
-            out.resize_(result.shape)
-        return out.copy_(result)
+        return _write_tensor_out(out, result, "mm", inputs=(input, mat2))
     return result
 
 
@@ -1552,6 +1557,9 @@ def solve(A, B, *, left=True, out=None):
     ``X @ A = B`` is ``A^T @ X^T = B^T``, so the right-hand form reuses the
     native left solve on transposed operands.
     """
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("_linalg_solve_ex", out, inputs=(A, B))
     from . import (
         jt,
     )
@@ -1561,21 +1569,22 @@ def solve(A, B, *, left=True, out=None):
         result = jt.linalg.solve(
             A.transpose(-2, -1), B.transpose(-2, -1)).transpose(-2, -1)
     if out is not None:
-        out.assign(result)
-        return out
+        return _write_tensor_out(out, result, "_linalg_solve_ex", inputs=(A, B))
     return result
 
 
 def solve_triangular(A, B, *, upper, left=True, unitriangular=False, out=None):
     """Solve a triangular linear system ``A @ X = B`` or ``X @ A = B``."""
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("linalg_solve_triangular", out, inputs=(A, B))
     from . import jt
     result = _run_in_frontend(
         jt.linalg.solve_triangular,
         A, B, upper=upper, left=left, unitriangular=unitriangular,
     )
     if out is not None:
-        out.assign(result)
-        return out
+        return _write_tensor_out(out, result, "linalg_solve_triangular", inputs=(A, B))
     return result
 
 
@@ -1829,8 +1838,10 @@ def _mm_impl(input, mat2, out=None):
             result = result.cast(input.dtype)
         return result
     from ...types import _dtype_to_str
+    from ..core import _check_out_autograd
     if not isinstance(out, jt.Var):
         raise TypeError("mm: out must be a tensor")
+    _check_out_autograd("mm", out, inputs=(input, mat2))
     if input.ndim != 2 or mat2.ndim != 2 or input.shape[1] != mat2.shape[0]:
         raise RuntimeError("mm: inputs must be compatible matrices")
     if input.device != mat2.device or out.device != input.device:
@@ -1839,8 +1850,6 @@ def _mm_impl(input, mat2, out=None):
         raise RuntimeError("mm: input dtypes must be the same")
     if _dtype_to_str(out.dtype) != _dtype_to_str(input.dtype):
         raise RuntimeError("mm: out dtype must match the inputs")
-    if not jt.flags.no_grad and any(v.requires_grad for v in (input, mat2, out)):
-        raise RuntimeError("mm(): functions with out=... arguments don't support automatic differentiation")
     target_shape = (int(input.shape[0]), int(mat2.shape[1]))
     if tuple(int(s) for s in out.shape) != target_shape:
         base_fn = getattr(out, "_storage_view_base_object", None)
@@ -2115,7 +2124,7 @@ def cholesky(input, *, upper=False, out=None):
     if out is not None:
         if not isinstance(out, jt.Var):
             raise TypeError("cholesky(): argument 'out' must be Tensor")
-        _check_out_autograd("linalg.cholesky", out, input)
+        _check_out_autograd("linalg_cholesky_ex", out, input)
         check_inplace = getattr(out, "_check_inplace_autograd", None)
         if callable(check_inplace):
             check_inplace()
@@ -2156,6 +2165,9 @@ def cholesky(input, *, upper=False, out=None):
 
 def cholesky_inverse(input, upper=False, *, out=None):
     """``torch.cholesky_inverse(input, upper=False, *, out=None)``."""
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("cholesky_inverse", out, inputs=(input,))
     import jittor as jt
     from jittor._core.var import device_scope_like
     n = int(input.shape[-1])
@@ -2166,14 +2178,15 @@ def cholesky_inverse(input, upper=False, *, out=None):
             eye = eye.reshape((1,) * len(batch_shape) + (n, n)).broadcast(batch_shape + (n, n))
     res = cholesky_solve(eye, input, upper=upper)
     if out is not None:
-        if tuple(out.shape) != tuple(res.shape):
-            out.resize_(res.shape)
-        return out.copy_(res)
+        return _write_tensor_out(out, res, "cholesky_inverse", inputs=(input,))
     return res
 
 
 def pinv(input, rcond=None, hermitian=False, *, atol=None, rtol=None, out=None):
     """``torch.linalg.pinv`` with ``atol``, ``rtol``/``rcond``, ``hermitian``, and ``out``."""
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("linalg_pinv", out, inputs=(input,))
     import jittor as jt
     import numpy as np
     from jittor._core.dtypes import dtype_name
@@ -2231,9 +2244,7 @@ def pinv(input, rcond=None, hermitian=False, *, atol=None, rtol=None, out=None):
                 s_inv = s_inv.cast(dt)
             res = jt.matmul(v * s_inv.unsqueeze(-2), uh)
     if out is not None:
-        if tuple(out.shape) != tuple(res.shape):
-            out.resize_(res.shape)
-        return out.copy_(res)
+        return _write_tensor_out(out, res, "linalg_pinv", inputs=(input,))
     return res
 
 
@@ -2371,6 +2382,9 @@ def _swap_lu_rows(matrix, row, pivots):
 
 def lu_factor_ex(A, *, pivot=True, check_errors=False, out=None):
     """Batched Gaussian elimination with one-based LAPACK pivots."""
+    if out is not None:
+        from ..core import _check_out_tuple_autograd
+        _check_out_tuple_autograd("linalg_lu_factor_ex", out, inputs=(A,), expected_len=3)
     from math import prod
     from . import jt
     from jittor._core.var import device_scope_like
@@ -2437,6 +2451,9 @@ def lu_factor_ex(A, *, pivot=True, check_errors=False, out=None):
 
 def lu_factor(A, *, pivot=True, out=None):
     """Batched partial-pivoting LU factorization matching ``torch.linalg.lu_factor``."""
+    if out is not None:
+        from ..core import _check_out_tuple_autograd
+        _check_out_tuple_autograd("linalg_lu_factor_ex", out, inputs=(A,), expected_len=2)
     _Result, _ = _get_lu_factor_types()
     lu_var, piv_var, _ = lu_factor_ex(A, pivot=pivot, check_errors=True)
     if out is not None:
@@ -2452,6 +2469,9 @@ def lu_factor(A, *, pivot=True, out=None):
 
 def lu_solve(LU, pivots, B, *, left=True, adjoint=False, out=None):
     """Solve using the packed triangular factors and their row permutation."""
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("linalg_lu_solve", out, inputs=(LU, pivots, B))
     import math
     import numpy as np
     from . import jt
@@ -2489,6 +2509,5 @@ def lu_solve(LU, pivots, B, *, left=True, adjoint=False, out=None):
         if not left:
             result = result.transpose(-1, -2).conj()
     if out is not None:
-        out.assign(result)
-        return out
+        return _write_tensor_out(out, result, "linalg_lu_solve", inputs=(LU, pivots, B))
     return result

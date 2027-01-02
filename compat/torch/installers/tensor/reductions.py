@@ -97,6 +97,9 @@ def _value_reduce(input, dim, keepdim, keepdims, axis, out, name):
             normalized = tuple(value % input.ndim for value in values)
             if len(set(normalized)) != len(normalized):
                 raise RuntimeError("dim appears multiple times in the list of dims")
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd(name, out, inputs=(input,))
     _owner = _get_owner()
     fn = _owner._NATIVE_AMAX if name == "amax" else _owner._NATIVE_AMIN
     input_name = _owner._jittor_dtype_name(input.dtype)
@@ -108,10 +111,7 @@ def _value_reduce(input, dim, keepdim, keepdims, axis, out, name):
     if input_name == "bool" and _owner._jittor_dtype_name(result.dtype) != "bool":
         result = result.cast("bool")
     if out is not None:
-        if tuple(out.shape) != tuple(result.shape):
-            out.assign(result.cast(out.dtype))
-            return out
-        return out.copy_(result)
+        return _write_tensor_out(out, result, name, inputs=(input,))
     return result
 
 
@@ -468,20 +468,25 @@ def _maxmin(which, x, *args, **kwargs):
     if dim is None:
         # native scalar reduction via the captured METHOD (0-dim scalar);
         # NOT x.max(), which now routes back into this wrapper (recursion).
+        out = kwargs.get("out")
+        if out is not None:
+            from ..core import _check_out_autograd, _write_tensor_out
+            _check_out_autograd(which, out, inputs=(x,))
         result = (_owner._NATIVE_MAX_METHOD(x) if which == "max"
                   else _owner._NATIVE_MIN_METHOD(x))
         result = result.cast("bool") if input_name == "bool" else result
-        out = kwargs.get("out")
         if out is not None:
             out_name = _owner._jittor_dtype_name(out.dtype)
             if (input_name.startswith("float") and not out_name.startswith("float")) or (out_name == "bool" and input_name != "bool"):
                 raise RuntimeError("Expected canCast input dtype to out dtype to be true")
-            out.copy_(result.cast(out.dtype))
-            return out
+            return _write_tensor_out(out, result, which, inputs=(x,))
         return result
     rt_cls = _owner._MaxReturn if which == "max" else _owner._MinReturn
     out_rt_cls = _owner._MaxOutReturn if which == "max" else _owner._MinOutReturn
     out = kwargs.get("out")
+    if out is not None:
+        from ..core import _check_out_tuple_autograd
+        _check_out_tuple_autograd(which, out, inputs=(x,), expected_len=2)
     if x.ndim == 0:
         if int(dim) not in (0, -1):
             raise IndexError(f"Dimension out of range (expected [-1, 0], got {dim})")
@@ -516,7 +521,7 @@ def _maxmin(which, x, *args, **kwargs):
                     val = _owner._NATIVE_GATHER(x, dim, idx.unsqueeze(dim)).squeeze(dim)
     if out is not None:
         from .ordering import _write_ordering_out
-        return _write_ordering_out(out, val, idx, out_rt_cls, which)
+        return _write_ordering_out(out, val, idx, out_rt_cls, which, inputs=(x,))
     return rt_cls((val, idx))
 
 

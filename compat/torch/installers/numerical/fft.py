@@ -9,7 +9,12 @@ from jittor._core.dtypes import dtype_name
 
 from ...dtype_metadata import _torch_scalar_type_name
 from ...types import _dtype_arg
-from ..core import _write_tensor_out, get_default_dtype
+from ..core import (
+    _check_out_autograd,
+    _write_deferred_grad_out,
+    _write_tensor_out,
+    get_default_dtype,
+)
 
 
 def _index(value):
@@ -37,9 +42,22 @@ def _integers(name, arg, value, *, sequence=False):
         ) from None
 
 
-def _write_out(name, out, result, *inputs):
+def _fft_out_op_name(name, input=None):
+    if name in ("fftfreq", "rfftfreq"):
+        return f"aten::fft_{name}"
+    family = name.rstrip("2n")
+    if family in ("irfft", "hfft"):
+        return "_fft_c2r"
+    if family == "rfft":
+        return "_fft_r2c"
+    if name == "fft" and input is not None and not dtype_name(input.dtype).startswith("complex"):
+        return "_fft_r2c"
+    return "_fft_c2c"
+
+
+def _write_out(op_name, out, result, *inputs):
     old = tuple(out.shape) if out.numel() else None
-    _write_tensor_out(out, result, "fft_" + name, inputs=inputs)
+    _write_tensor_out(out, result, op_name, inputs=inputs)
     if old is not None and old != tuple(result.shape):
         warnings.warn(
             f"An output with one or more elements was resized since it had shape {list(old)}, "
@@ -63,6 +81,7 @@ def _frequency(name, n, d=1.0, *, out=None, dtype=None, requires_grad=False):
     dt = _dtype_arg(dtype, "fft_" + name) if dtype is not None else None
     if out is not None:
         _check_out(name, out)
+        _check_out_autograd(_fft_out_op_name(name), out)
         if dt is not None and dt != dtype_name(out.dtype):
             raise RuntimeError("dtype does not match dtype of out parameter")
         dt = dtype_name(out.dtype)
@@ -85,7 +104,7 @@ def _frequency(name, n, d=1.0, *, out=None, dtype=None, requires_grad=False):
     scale = 1.0 / denominator if denominator else math.copysign(math.inf, denominator)
     result = (bins.cast(dt) * jt.array(scale, dtype=dt)).stop_grad()
     if out is not None:
-        result = _write_out(name, out, result)
+        result = _write_out(_fft_out_op_name(name), out, result)
     if requires_grad:
         result.requires_grad_(True)
     return result
@@ -112,8 +131,15 @@ def _transform(name, native):
     def apply(input, size, dim, norm, out):
         if norm not in (None, "backward", "forward", "ortho"):
             raise RuntimeError(f'Invalid normalization mode: "{norm}"')
+        deferred_conj = (
+            name in ("ifft", "ihfft")
+            and not dtype_name(input.dtype).startswith("complex")
+        )
+        op_name = _fft_out_op_name(name, input)
         if out is not None:
             _check_out(name, out)
+            if not deferred_conj:
+                _check_out_autograd(op_name, out, inputs=(input,))
             dt = dtype_name(out.dtype)
             if not dt.startswith(("float", "bfloat") if real_output else "complex"):
                 label = "floating point" if real_output else "complex"
@@ -125,17 +151,25 @@ def _transform(name, native):
                 )
         if family in ("hfft", "ihfft"):
             norm = {None: "forward", "backward": "forward", "forward": "backward", "ortho": "ortho"}[norm]
-        value = input.conj().resolve_conj() if family == "hfft" else input
-        result = kernel(value, size, dim, norm)
-        # Native zero padding can introduce a grad-tracked temporary. Only the
-        # signal can require gradients in Torch, including when out= is given.
-        if size is not None and not input.requires_grad and result.requires_grad:
-            result = result.detach()
-        if family == "ihfft":
-            result = result.conj().resolve_conj()
+
+        def _compute():
+            value = input.conj().resolve_conj() if family == "hfft" else input
+            res = kernel(value, size, dim, norm)
+            # Native zero padding can introduce a grad-tracked temporary. Only the
+            # signal can require gradients in Torch, including when out= is given.
+            if size is not None and not input.requires_grad and res.requires_grad:
+                res = res.detach()
+            if family == "ihfft":
+                res = res.conj().resolve_conj()
+            return res
+
         if out is None:
-            return result
-        return _write_out(name, out, result, input)
+            return _compute()
+        if deferred_conj:
+            return _write_deferred_grad_out(
+                "conj_physical", out, _compute, inputs=(input,), exact_dtype=False
+            )
+        return _write_out(op_name, out, _compute(), input)
 
     if name == family:
         def transform(input, n=None, dim=-1, norm=None, *, out=None):

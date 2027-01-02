@@ -545,6 +545,9 @@ def _grad_compat(loss, targets, *a, **k):
 
 
 def _index_select(input, dim, index, *, out=None):
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("index_select", out, inputs=(input, index))
     src = input
     d = int(dim)
     scalar_input = src.ndim == 0
@@ -564,11 +567,7 @@ def _index_select(input, dim, index, *, out=None):
     if scalar_input and int(result.numel()) == 1:
         result = result.reshape(())
     if out is not None:
-        if tuple(out.shape) != tuple(result.shape):
-            out.assign(result.cast(out.dtype))
-        else:
-            out[...] = result
-        return out
+        return _write_tensor_out(out, result, "index_select", inputs=(input, index))
     return result
 
 
@@ -2084,6 +2083,9 @@ def stack(tensors, dim=0, *, axis=None, out=None):
                 raise TypeError(
                     f"expected Tensor as element {idx} in argument 0, but got {type(_t).__name__}"
                 )
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("stack", out, inputs=values)
     if (not is_meta_stack and n >= 4 and type(dim) is int and jt.flags.use_cuda and jt.flags.no_grad
             and not jt.flags.amp_reg and isinstance(values[-1], jt.Var)
             and not values[-1].is_finished and values[-1].ndim == 2):
@@ -2091,8 +2093,7 @@ def stack(tensors, dim=0, *, axis=None, out=None):
         fused_scan = try_linear_scan_stack(values, dim)
         if fused_scan is not None:
             if out is not None:
-                out.assign(fused_scan)
-                return out
+                return _write_tensor_out(out, fused_scan, "stack", inputs=values)
             return tag_stack(values, dim, fused_scan)
     if not is_meta_stack and n >= 2:
         first = values[0]
@@ -2118,8 +2119,7 @@ def stack(tensors, dim=0, *, axis=None, out=None):
                 if res is not None:
                     res = _cat_grad_result(res, values)
                     if out is not None:
-                        out.assign(res)
-                        return out
+                        return _write_tensor_out(out, res, "stack", inputs=values)
                     return tag_stack(values, dim, res)
     if 2 <= n <= 64 and type(dim) is int:
         first = values[0]
@@ -2138,13 +2138,11 @@ def stack(tensors, dim=0, *, axis=None, out=None):
                             for t in values)):
                 res = _cat_grad_result(_jt_concat([t.unsqueeze(d) for t in values], d), values)
                 if out is not None:
-                    out.assign(res)
-                    return out
+                    return _write_tensor_out(out, res, "stack", inputs=values)
                 return tag_stack(values, dim, res)
     res = _jt_stack(values, dim)
     if out is not None:
-        out.assign(res)
-        return out
+        return _write_tensor_out(out, res, "stack", inputs=values)
     return tag_stack(values, dim, res)
 
 

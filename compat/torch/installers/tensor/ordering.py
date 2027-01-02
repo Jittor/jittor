@@ -29,8 +29,10 @@ def _scalar_zero_index(jt, x):
     return _zeros_with_frontend(x, (), "int64")
 
 
-def _write_ordering_out(out, vals, idxs, wrapper_cls, op_name):
+def _write_ordering_out(out, vals, idxs, wrapper_cls, op_name, inputs=()):
     from jittor._core.dtypes import dtype_name as _dtype_name
+    from ..core import _check_out_tuple_autograd
+    _check_out_tuple_autograd(op_name, out, inputs=inputs, results=(vals, idxs), expected_len=2)
     out_v, out_i = out
     if _dtype_name(out_v.dtype) != _dtype_name(vals.dtype):
         raise RuntimeError(
@@ -103,6 +105,9 @@ def _ordering_op(lower, result_type, out_type=None):
                     return result
                 operands, options, out = lower(*args, **kwargs)
                 if out is not None:
+                    if not isinstance(out, (tuple, list)) or len(out) != 2:
+                        from ..core import _check_out_tuple_autograd
+                        _check_out_tuple_autograd(name, out, expected_len=2)
                     options["values"], options["indices"] = out
                 op = "sort" if name == "argsort" else name
                 handled, result = dispatch_torch_dispatch(op, operands, options)
@@ -124,6 +129,9 @@ def _ordering_op(lower, result_type, out_type=None):
 def sort(input, dim=-1, descending=False, **kwargs):
     """Return Torch's ``(values, indices)`` pair for a sort along ``dim``."""
     out = kwargs.get("out")
+    if out is not None:
+        from ..core import _check_out_tuple_autograd
+        _check_out_tuple_autograd("sort", out, inputs=(input,), expected_len=2)
     if isinstance(input, _owner.jt.Var) and input.ndim == 0:
         if int(dim) not in (0, -1):
             raise IndexError(
@@ -177,7 +185,7 @@ def sort(input, dim=-1, descending=False, **kwargs):
                 )
                 res = _owner._Sort((values, indices.int64()))
     if out is not None:
-        return _write_ordering_out(out, res.values, res.indices, _owner._SortOut, "sort")
+        return _write_ordering_out(out, res.values, res.indices, _owner._SortOut, "sort", inputs=(input,))
     vals, idxs = res.values, res.indices
     changed = False
     if isinstance(vals, _owner.jt.Var) and not vals._storage_is_contiguous():
@@ -236,6 +244,9 @@ def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
     the existing argsort/gather path because native ACL slicing is restricted.
     """
     from jittor.ops.sorting import _select_topk_kernel, _validate_int_arg
+    if out is not None:
+        from ..core import _check_out_tuple_autograd
+        _check_out_tuple_autograd("topk", out, inputs=(input,), expected_len=2)
     k = _validate_int_arg(k, "k")
     dim = _validate_int_arg(dim, "dim")
     rank = input.ndim
@@ -316,7 +327,7 @@ def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
     if isinstance(idxs, _owner.jt.Var) and not idxs._storage_is_contiguous():
         idxs = idxs.contiguous()
     if out is not None:
-        return _write_ordering_out(out, vals, idxs, _owner._TopKOut, "topk")
+        return _write_ordering_out(out, vals, idxs, _owner._TopKOut, "topk", inputs=(input,))
     return _owner._TopK((vals, idxs))
 
 
@@ -333,6 +344,9 @@ def median(input, dim=None, keepdim=False, *, keepdims=None, out=None):
     if keepdims is not None:
         keepdim = bool(keepdims)
     if dim is None:
+        if out is not None:
+            from ..core import _check_out_autograd
+            _check_out_autograd("median", out, inputs=(input,))
         res = _owner._NATIVE_MEDIAN(input, keepdim=keepdim)
         if out is not None:
             from jittor._core.dtypes import dtype_name as _dtype_name
@@ -347,6 +361,9 @@ def median(input, dim=None, keepdim=False, *, keepdims=None, out=None):
                 out.resize_(res.shape)
             return out.copy_(res)
         return res
+    if out is not None:
+        from ..core import _check_out_tuple_autograd
+        _check_out_tuple_autograd("median", out, inputs=(input,), expected_len=2)
     if isinstance(input, _owner.jt.Var) and input.ndim == 0:
         if int(dim) not in (0, -1):
             raise IndexError(
@@ -403,7 +420,7 @@ def median(input, dim=None, keepdim=False, *, keepdims=None, out=None):
     if isinstance(idx, _owner.jt.Var) and not idx._storage_is_contiguous():
         idx = idx.contiguous()
     if out is not None:
-        return _write_ordering_out(out, v, idx, _owner._MedianOut, "median")
+        return _write_ordering_out(out, v, idx, _owner._MedianOut, "median", inputs=(input,))
     return _owner._Median((v, idx))
 
 
@@ -467,6 +484,9 @@ def nanmedian(input, dim=None, keepdim=_KEEPDIM_UNSET, *, keepdims=None, out=Non
             return res
 
     rank = input.ndim
+    if out is not None:
+        from ..core import _check_out_tuple_autograd
+        _check_out_tuple_autograd("nanmedian", out, inputs=(input,), expected_len=2)
     if rank == 0:
         if int(dim) not in (0, -1):
             raise IndexError(
@@ -522,5 +542,5 @@ def nanmedian(input, dim=None, keepdim=_KEEPDIM_UNSET, *, keepdims=None, out=Non
     if isinstance(idx, _owner.jt.Var) and not idx._storage_is_contiguous():
         idx = idx.contiguous()
     if out is not None:
-        return _write_ordering_out(out, v, idx, _owner._NanMedianOut, "nanmedian")
+        return _write_ordering_out(out, v, idx, _owner._NanMedianOut, "nanmedian", inputs=(input,))
     return _owner._NanMedian((v, idx))
