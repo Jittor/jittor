@@ -56,8 +56,15 @@ EXTERN_LIB std::atomic<int64> g_unresolved_layout_ops;
 // Active `HostExecutionScope` nesting count across threads. While zero,
 // `Op::execution_backend_for()` skips thread-local lookup completely.
 EXTERN_LIB std::atomic<int32> g_host_execution_scope_depth;
+// Live count of unfinished, initialized Ops whose `is_collective() == true`.
+// While zero, single-rank and non-collective graphs skip collective-hazard
+// checks in implicit flushes and weak-sync widening in O(1).
+EXTERN_LIB std::atomic<int64> g_pending_collective_ops;
 inline bool has_active_unresolved_storage_layouts() noexcept {
     return g_unresolved_layout_ops.load(std::memory_order_acquire) != 0;
+}
+inline bool has_pending_collective_ops() noexcept {
+    return g_pending_collective_ops.load(std::memory_order_acquire) != 0;
 }
 struct Op : Node {
     Float32PrecisionPolicy float32_precision;
@@ -84,12 +91,21 @@ struct Op : Node {
     //   bit 1: the inline disabled-gradient edge below is an unrecorded view
     //   bit 2: an opaque op explicitly accepts a fused epilogue
     //   bit 3: a saved-tensor hook packed state for this op
+    //   bit 4: this op incremented `g_pending_collective_ops` in Op::init()
+    //          and has not yet finished or been destroyed
+    static constexpr uint8_t kTrackedPendingCollective = 1u << 4;
     static constexpr uint8_t kTrackedPackedSaved = 1u << 3;
     static constexpr uint8_t kEpilogueFusible = 1u << 2;
     static constexpr uint8_t kTrackedUnresolvedLayout = 1u << 0;
     static constexpr uint8_t kInlineDisabledUnrecorded = 1u << 1;
     uint8_t init_tracking_flags = 0;
     bool has_packed_saved_tensors() const { return init_tracking_flags & kTrackedPackedSaved; }
+    inline void release_pending_collective_tracking() noexcept {
+        if (PREDICT_BRANCH_NOT_TAKEN(init_tracking_flags & kTrackedPendingCollective)) {
+            init_tracking_flags &= ~kTrackedPendingCollective;
+            g_pending_collective_ops.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
     // Functional construction provenance; temporary fused wrappers never
     // replace the ownership of their original member producers.
     uint64 rematerialization_owner = 0;
@@ -99,6 +115,11 @@ struct Op : Node {
     static constexpr bool mutates_storage_inputs = false;
     static constexpr bool accepts_cpu_scalar_operands = false;
     virtual bool is_storage_view() const { return false; }
+    // True when executing this op synchronizes across ranks (NCCL/HCCL/MPI
+    // collectives and point-to-point comm). Rank-local implicit flushes and
+    // weak-sync widening must not speculatively submit unfinished collective
+    // graphs, and the async worker must not execute collectives off-thread.
+    virtual bool is_collective() const { return false; }
     // Positive opt-in for eager storage-view materialization at the tail of
     // Op::init(). Must only return true when the op performs no kernel or copy,
     // has already established view->share_with(source, offset) in infer_shape(),

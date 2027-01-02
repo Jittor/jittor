@@ -15,6 +15,7 @@ struct NcclWaitManyOp : Op {
     NcclWaitManyOp(vector<Var*>&& inputs, bool first_only);
     void infer_shape() override;
     const char* name() const override { return "nccl_wait_many"; }
+    bool is_collective() const override { return true; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     DECLARE_jit_run;
 };

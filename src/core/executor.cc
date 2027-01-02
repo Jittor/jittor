@@ -76,6 +76,110 @@ struct PendingSubmissionScope {
     ~PendingSubmissionScope() { pipeline.flush_active = false; }
 };
 
+// Memoized DAG query over unfinished ancestors (plus pending FetchOp bridges)
+// to detect whether executing `root` would pull in an unfinished collective op
+// (NCCL/HCCL/MPI).
+// Caller must hold `graph_mutation_mutex()` while calling `depends_on_collective`.
+class CollectiveDependencyCache {
+public:
+    bool depends_on_collective(Node* root) {
+        if (!root || root->is_finished()) return false;
+        auto it = state_.find(root);
+        if (it != state_.end()) return it->second == kHasCollective;
+
+        SmallVector<Frame, 32> stack;
+        state_[root] = kVisiting;
+        stack.push_back({root, 0, 0, false});
+
+        while (!stack.empty()) {
+            Frame& top = stack.back();
+            Node* cur = top.node;
+            if (!cur->is_var()) {
+                Op* op = cur->op();
+                if (op->is_collective()) {
+                    state_[cur] = kHasCollective;
+                    stack.pop_back();
+                    if (!stack.empty())
+                        propagate_found(stack);
+                    return true;
+                }
+                if (op->flag(OpFlags::_no_input_storage)) {
+                    top.next_input = cur->_inputs.size();
+                }
+            }
+            if (top.next_input < cur->_inputs.size()) {
+                Node* src = cur->_inputs[top.next_input++].node;
+                if (!src || src->is_finished()) continue;
+                auto sit = state_.find(src);
+                if (sit != state_.end()) {
+                    if (sit->second == kHasCollective) {
+                        propagate_found(stack);
+                        return true;
+                    }
+                    if (sit->second == kVisiting)
+                        top.saw_visiting = true;
+                    continue;
+                }
+                state_[src] = kVisiting;
+                stack.push_back({src, 0, 0, false});
+                continue;
+            }
+            // Mirror `build_exec_plan`: a Var with a queued FetchOp pulls that
+            // FetchOp (and all of the FetchOp's other inputs, which may include
+            // a pending collective) into any batch that collects this Var.
+            if (PREDICT_BRANCH_NOT_TAKEN(cur->flags.get(NodeFlags::_fetch))
+                    && top.next_fetch_output < cur->_outputs.size()) {
+                Node* dst = cur->_outputs[top.next_fetch_output++].node;
+                if (!dst || dst->is_finished()
+                        || !dst->flags.get(NodeFlags::_fetch)
+                        || !dst->liveness.pending.active())
+                    continue;
+                auto sit = state_.find(dst);
+                if (sit != state_.end()) {
+                    if (sit->second == kHasCollective) {
+                        propagate_found(stack);
+                        return true;
+                    }
+                    if (sit->second == kVisiting)
+                        top.saw_visiting = true;
+                    continue;
+                }
+                state_[dst] = kVisiting;
+                stack.push_back({dst, 0, 0, false});
+                continue;
+            }
+            const bool saw_visiting = top.saw_visiting;
+            stack.pop_back();
+            if (saw_visiting) {
+                state_.erase(cur);
+                if (!stack.empty())
+                    stack.back().saw_visiting = true;
+            } else {
+                state_[cur] = kClean;
+            }
+        }
+        return false;
+    }
+
+private:
+    struct Frame {
+        Node* node;
+        size_t next_input;
+        size_t next_fetch_output;
+        bool saw_visiting;
+    };
+    static constexpr uint8_t kVisiting = 1;
+    static constexpr uint8_t kClean = 2;
+    static constexpr uint8_t kHasCollective = 3;
+
+    void propagate_found(const SmallVector<Frame, 32>& stack) {
+        for (const auto& f : stack)
+            state_[f.node] = kHasCollective;
+    }
+
+    unordered_map<Node*, uint8_t> state_;
+};
+
 // Whether an auto-flush may hand its batch to the worker thread
 // (runtime/async_exec.h): then it costs this thread only the planning, and is
 // taken without the size gate below and, at module boundaries, sooner.
@@ -171,46 +275,57 @@ void Executor::auto_flush() {
     vector<Var*> vars;
     int64 pending_bytes = 0;
     auto& holder_state = runtime_holder_state();
-    holder_state.for_each_pending([&](VarHolder* holder) -> bool {
-        auto var = holder->var;
-        if (var->is_meta || var->is_finished()) return false;
-        if (var->_outputs.size()) return true;
-        // Recovery work must not implicitly retry a failed, unrelated graph.
-        // Explicit roots and their data dependencies still run normally.
-        if (var->flag(VarFlags::_execution_failed)) return true;
-        // The third place a kept graph must not be picked up as a
-        // bystander (see `top_weak_sync` and `sync_all`), and the easiest
-        // to miss: this fires in the middle of the NEXT call's
-        // construction, so the kept graph is re-executed while the caller
-        // is still building the work that was going to replace it.
-        if (var->flag(VarFlags::_kept)) return true;
-        if (!global_cuda
-                && !(var->placement.explicit_backend
-                     && var->placement.device.backend != BackendId::Cpu))
+    {
+        const bool check_collectives = PREDICT_BRANCH_NOT_TAKEN(has_pending_collective_ops());
+        CollectiveDependencyCache collective_deps;
+        std::unique_lock<GraphMutationMutex> graph_guard(graph_mutation_mutex(), std::defer_lock);
+        if (check_collectives) graph_guard.lock();
+        holder_state.for_each_pending([&](VarHolder* holder) -> bool {
+            auto var = holder->var;
+            if (var->is_meta || var->is_finished()) return false;
+            if (var->_outputs.size()) return true;
+            // Recovery work must not implicitly retry a failed, unrelated graph.
+            // Explicit roots and their data dependencies still run normally.
+            if (var->flag(VarFlags::_execution_failed)) return true;
+            // The third place a kept graph must not be picked up as a
+            // bystander (see `top_weak_sync` and `sync_all`), and the easiest
+            // to miss: this fires in the middle of the NEXT call's
+            // construction, so the kept graph is re-executed while the caller
+            // is still building the work that was going to replace it.
+            if (var->flag(VarFlags::_kept)) return true;
+            if (!global_cuda
+                    && !(var->placement.explicit_backend
+                         && var->placement.device.backend != BackendId::Cpu))
+                return true;
+            auto op = var->input();
+            if (op && op->flag(OpFlags::_must_stay_pending)) return true;
+            // Nor a var an elementwise op is still to compute. Launched now it
+            // is written out, and a training forward keeps it for the backward,
+            // where it would otherwise have fused into its readers and never
+            // existed: where the cut fell decided how many of them a ViT-B/16
+            // step kept, and its peak moved by 0.33 GB between
+            // `auto_flush_ops` 120 and 136. What such a var reads is launched
+            // when something that must be written out -- a matmul, a
+            // convolution, a reduction -- needs it.
+            // In inference a storage view can be consumed as a slice of a
+            // pending expression. Submitting the view early writes the entire
+            // expression even when all of its consumers read individual slices.
+            if (runtime_flag_no_grad()) {
+                while (op && op->is_storage_view() && op->inputs().size() == 1)
+                    op = op->inputs().front()->input();
+            }
+            if (op && (op->type() == OpType::element || op->type() == OpType::broadcast))
+                return true;
+            // Rank-local op-count/byte thresholds can diverge across ranks under
+            // dynamic padding or data-dependent control flow. Never launch an
+            // unfinished collective subgraph speculatively from auto_flush.
+            if (check_collectives && collective_deps.depends_on_collective(var))
+                return true;
+            vars.push_back(var);
+            pending_bytes += var->size;
             return true;
-        auto op = var->input();
-        if (op && op->flag(OpFlags::_must_stay_pending)) return true;
-        // Nor a var an elementwise op is still to compute. Launched now it
-        // is written out, and a training forward keeps it for the backward,
-        // where it would otherwise have fused into its readers and never
-        // existed: where the cut fell decided how many of them a ViT-B/16
-        // step kept, and its peak moved by 0.33 GB between
-        // `auto_flush_ops` 120 and 136. What such a var reads is launched
-        // when something that must be written out -- a matmul, a
-        // convolution, a reduction -- needs it.
-        // In inference a storage view can be consumed as a slice of a
-        // pending expression. Submitting the view early writes the entire
-        // expression even when all of its consumers read individual slices.
-        if (runtime_flag_no_grad()) {
-            while (op && op->is_storage_view() && op->inputs().size() == 1)
-                op = op->inputs().front()->input();
-        }
-        if (op && (op->type() == OpType::element || op->type() == OpType::broadcast))
-            return true;
-        vars.push_back(var);
-        pending_bytes += var->size;
-        return true;
-    });
+        });
+    }
     // Enough operators, but is there enough work? Cutting the graph costs
     // a fusion boundary and a second planning pass; that only pays for
     // itself when the device has something substantial to chew on
@@ -248,7 +363,8 @@ void Executor::flush_at_module_boundary() {
         // matmul or conv can hand it off. Per-op auto_flush still re-arms
         // empty scans; module boundaries must not pretend such a scan ran.
         const BackendId accel = accelerator_backend_id();
-        if (exec_called == calls && (accel == BackendId::Cuda || accel == BackendId::Acl || accel == BackendId::Rocm))
+        if (exec_called == calls && !has_pending_collective_ops()
+                && (accel == BackendId::Cuda || accel == BackendId::Acl || accel == BackendId::Rocm))
             pipeline.last_run_ops = previous;
     }
 }
@@ -320,6 +436,12 @@ void Executor::flush_before_grad(Var* loss) {
         return;
     if (has_dynamic_inputs({loss}))
         return;
+    if (PREDICT_BRANCH_NOT_TAKEN(has_pending_collective_ops())) {
+        std::lock_guard<GraphMutationMutex> graph_guard(graph_mutation_mutex());
+        CollectiveDependencyCache collective_deps;
+        if (collective_deps.depends_on_collective(loss))
+            return;
+    }
     PendingSubmissionScope scope(runtime_submission_pipeline());
     run_sync({loss}, false, false, /*may_defer=*/true, /*defer_only=*/true);
 #else
@@ -358,6 +480,14 @@ void Executor::flush_after_step(vector<Var*> params) {
     }
     if (pending.empty() || has_dynamic_inputs(pending))
         return;
+    if (PREDICT_BRANCH_NOT_TAKEN(has_pending_collective_ops())) {
+        std::lock_guard<GraphMutationMutex> graph_guard(graph_mutation_mutex());
+        CollectiveDependencyCache collective_deps;
+        for (Var* v : pending) {
+            if (collective_deps.depends_on_collective(v))
+                return;
+        }
+    }
     PendingSubmissionScope scope(runtime_submission_pipeline());
     run_sync(move(pending), /*device_sync=*/false, /*weak_sync=*/false,
              /*may_defer=*/true, /*defer_only=*/true);
@@ -377,27 +507,35 @@ void Executor::flush_pending_non_kept() {
         return;
     vector<Var*> vars;
     auto& holder_state = runtime_holder_state();
-    holder_state.for_each_pending([&](VarHolder* holder) -> bool {
-        auto var = holder->var;
-        if (var->is_meta || var->is_finished()) return false;
-        if (var->_outputs.size()) return true;
-        if (var->flag(VarFlags::_execution_failed)) return true;
-        if (var->flag(VarFlags::_kept)) return true;
-        if (!global_cuda
-                && !(var->placement.explicit_backend
-                     && var->placement.device.backend != BackendId::Cpu))
+    {
+        const bool check_collectives = PREDICT_BRANCH_NOT_TAKEN(has_pending_collective_ops());
+        CollectiveDependencyCache collective_deps;
+        std::unique_lock<GraphMutationMutex> graph_guard(graph_mutation_mutex(), std::defer_lock);
+        if (check_collectives) graph_guard.lock();
+        holder_state.for_each_pending([&](VarHolder* holder) -> bool {
+            auto var = holder->var;
+            if (var->is_meta || var->is_finished()) return false;
+            if (var->_outputs.size()) return true;
+            if (var->flag(VarFlags::_execution_failed)) return true;
+            if (var->flag(VarFlags::_kept)) return true;
+            if (!global_cuda
+                    && !(var->placement.explicit_backend
+                         && var->placement.device.backend != BackendId::Cpu))
+                return true;
+            auto op = var->input();
+            if (op && op->flag(OpFlags::_must_stay_pending)) return true;
+            if (runtime_flag_no_grad()) {
+                while (op && op->is_storage_view() && op->inputs().size() == 1)
+                    op = op->inputs().front()->input();
+            }
+            if (op && (op->type() == OpType::element || op->type() == OpType::broadcast))
+                return true;
+            if (check_collectives && collective_deps.depends_on_collective(var))
+                return true;
+            vars.push_back(var);
             return true;
-        auto op = var->input();
-        if (op && op->flag(OpFlags::_must_stay_pending)) return true;
-        if (runtime_flag_no_grad()) {
-            while (op && op->is_storage_view() && op->inputs().size() == 1)
-                op = op->inputs().front()->input();
-        }
-        if (op && (op->type() == OpType::element || op->type() == OpType::broadcast))
-            return true;
-        vars.push_back(var);
-        return true;
-    });
+        });
+    }
     if (!vars.empty()) {
         PendingSubmissionScope scope(pipeline);
         run_sync(vars, false, false, false);
@@ -444,6 +582,12 @@ void Executor::submit_pending(Var* target, bool force) {
     // holder creation would re-execute the growing kept graph O(N^2) times.
     if (target->is_finished()
             || (lazy_execution && (keep_graph || Op::number_of_lived_ops < 100000))) return;
+    if (lazy_execution && PREDICT_BRANCH_NOT_TAKEN(has_pending_collective_ops())) {
+        std::lock_guard<GraphMutationMutex> graph_guard(graph_mutation_mutex());
+        CollectiveDependencyCache collective_deps;
+        if (collective_deps.depends_on_collective(target))
+            return;
+    }
     auto eager_target = target;
     for (int i=0; i<5; i++) {
         auto op = eager_target->input();
@@ -511,6 +655,10 @@ static void top_weak_sync(vector<Var*>& vars) {
         max_id = std::max(v->id, max_id);
         epoch.mark(v);
     }
+    const bool check_collectives = PREDICT_BRANCH_NOT_TAKEN(has_pending_collective_ops());
+    CollectiveDependencyCache collective_deps;
+    std::unique_lock<GraphMutationMutex> graph_guard(graph_mutation_mutex(), std::defer_lock);
+    if (check_collectives) graph_guard.lock();
     while (true) {
         auto& roots = runtime_holder_state();
         auto holder = roots.peek_pending();
@@ -545,6 +693,11 @@ static void top_weak_sync(vector<Var*>& vars) {
         // forward data request. Explicit roots and real input edges still run.
         Op* producer = v->input();
         if (producer && producer->flag(OpFlags::_must_stay_pending)) continue;
+        // Never widen a rank-local weak sync (e.g., `bool(mask.all())` ->
+        // `.item()`) with a bystander root that depends on an unfinished
+        // collective op; otherwise ranks can launch collectives out of order
+        // or on mismatched shapes and deadlock/corrupt NCCL/HCCL/MPI state.
+        if (check_collectives && collective_deps.depends_on_collective(v)) continue;
         vars.push_back(v);
     }
 }
@@ -979,7 +1132,7 @@ static bool may_run_async(const ExecPlan& plan) {
     const auto op_may_fallback = backend_ops(accelerator_backend_id()).op_may_fallback;
     for (Op* op : plan.ops) {
         if (!op->executes_on_accelerator() || op->is_op(numpy_code) || op->is_op(fetch)
-                || op->is_op(external_kernel))
+                || op->is_op(external_kernel) || op->is_collective())
             return false;
         if (op_may_fallback && op_may_fallback(op))
             return false;

@@ -21,6 +21,7 @@ struct NcclAllReduceManyOp : Op {
     NcclAllReduceManyOp(vector<Var*>&& inputs, int group_id, bool mean, bool defer_join, bool inplace);
     void infer_shape() override;
     const char* name() const override { return "nccl_all_reduce_many"; }
+    bool is_collective() const override { return true; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     DECLARE_jit_run;
 };

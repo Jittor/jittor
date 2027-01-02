@@ -33,6 +33,7 @@ struct NcclRecvOp : Op {
     void infer_shape() override;
 
     const char* name() const override { return "nccl_recv"; }
+    bool is_collective() const override { return true; }
     DECLARE_jit_run;
 };
 
