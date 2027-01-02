@@ -109,6 +109,61 @@ class TestCudnnFlags(unittest.TestCase):
                 self.assertIs(self.cudnn.benchmark, False)
             self.assertIs(self.cudnn.benchmark, True)
 
+    def test_decorator_usage_reentrancy_and_exception_restore(self):
+        import contextlib
+
+        cm = self.cudnn.flags(allow_tf32=False, benchmark=True)
+        self.assertIsInstance(cm, contextlib.ContextDecorator)
+        self.assertTrue(callable(cm))
+
+        orig_tf32 = self.cudnn.allow_tf32
+        self.addCleanup(setattr, self.cudnn, "allow_tf32", orig_tf32)
+        self.cudnn.allow_tf32 = True
+
+        seen = []
+
+        @self.cudnn.flags(allow_tf32=False, deterministic=True)
+        def decorated(depth=0):
+            seen.append((depth, self.cudnn.allow_tf32, self.cudnn.deterministic))
+            if depth == 0:
+                self.cudnn.allow_tf32 = True
+                decorated(1)
+                self.assertTrue(self.cudnn.allow_tf32)
+            return depth
+
+        # Repeated and recursive calls each apply and restore cleanly.
+        self.assertEqual(decorated(), 0)
+        self.assertTrue(self.cudnn.allow_tf32)
+        self.assertEqual(self.cudnn.deterministic, self.before[2])
+        self.assertEqual(seen, [(0, False, True), (1, False, True)])
+
+        @self.cudnn.flags(allow_tf32=False, enabled=False)
+        def failing():
+            self.assertFalse(self.cudnn.allow_tf32)
+            self.assertFalse(self.cudnn.enabled)
+            raise RuntimeError("boom")
+
+        with self.assertRaises(RuntimeError):
+            failing()
+        self.assertTrue(self.cudnn.allow_tf32)
+        self.assertEqual(self.cudnn.enabled, self.before[0])
+
+        # Direct nested re-entry on the same instance unwinds in LIFO order.
+        shared = self.cudnn.flags(allow_tf32=False)
+        with shared:
+            self.assertFalse(self.cudnn.allow_tf32)
+            self.cudnn.allow_tf32 = True
+            with shared:
+                self.assertFalse(self.cudnn.allow_tf32)
+            self.assertTrue(self.cudnn.allow_tf32)
+        self.assertTrue(self.cudnn.allow_tf32)
+
+        # Sibling backend context managers remain callable ContextDecorators.
+        self.assertIsInstance(
+            torch.nn.attention.sdpa_kernel([torch.nn.attention.SDPBackend.MATH]),
+            contextlib.ContextDecorator,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
