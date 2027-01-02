@@ -111,6 +111,7 @@ class DeviceMesh:
         self._root_axes = tuple(range(self.ndim))
         self._group_cache = {}
         self._flatten_meshes = {}
+        self._flatten_axes = {}
         self._init_backend = bool(_init_backend)
         for axis in range(self.ndim):
             self._axis_groups((axis,))
@@ -152,31 +153,67 @@ class DeviceMesh:
         return "DeviceMesh(device_type=%r, mesh=%r, mesh_dim_names=%r)" % (
             self.device_type, self.mesh.tolist(), self.mesh_dim_names)
 
+    @staticmethod
+    def _expand_axes(axes):
+        expanded = []
+        for axis in axes:
+            if isinstance(axis, (tuple, list)):
+                expanded.extend(int(a) for a in axis)
+            else:
+                expanded.append(int(axis))
+        return tuple(expanded)
+
+    def _flattened_lookup(self, name):
+        root = self._root
+        flattened = getattr(root, "_flatten_meshes", {}).get(name)
+        if flattened is None:
+            return None, None
+        flat_axes = getattr(root, "_flatten_axes", {}).get(name)
+        if flat_axes is not None and not set(flat_axes).issubset(
+                self._expand_axes(self._root_axes)):
+            return None, None
+        return flattened, flat_axes
+
     def __getitem__(self, key):
-        if isinstance(key, str):
-            flattened = getattr(self._root, "_flatten_meshes", {}).get(key)
+        keys = key if isinstance(key, (tuple, list)) else (key,)
+        if len(keys) == 1 and isinstance(keys[0], str):
+            flattened, _ = self._flattened_lookup(keys[0])
             if flattened is not None:
                 return flattened
-        keys = key if isinstance(key, (tuple, list)) else (key,)
-        dims = tuple(self._dim(k) for k in keys)
-        if not dims or len(set(dims)) != len(dims):
+        axis_specs = []
+        shape = []
+        names = []
+        for k in keys:
+            if isinstance(k, str) and (
+                    self.mesh_dim_names is None or k not in self.mesh_dim_names):
+                flattened, flat_axes = self._flattened_lookup(k)
+                if flattened is not None and flat_axes is not None:
+                    axis_specs.append(flat_axes)
+                    shape.append(common._prod(self._root.shape[a] for a in flat_axes))
+                    names.append(k)
+                    continue
+            d = self._dim(k)
+            axis_specs.append(self._root_axes[d])
+            shape.append(self.shape[d])
+            names.append(self.mesh_dim_names[d] if self.mesh_dim_names is not None else None)
+        expanded_axes = self._expand_axes(axis_specs)
+        if not axis_specs or len(set(expanded_axes)) != len(expanded_axes):
             raise ValueError("mesh selection needs distinct dimensions")
-        axes = tuple(self._root_axes[d] for d in dims)
-        groups = self._axis_groups(axes)
+        groups = self._axis_groups(expanded_axes)
         rank = common._rank()
         selected = next((ranks for ranks, _ in groups if rank in ranks), None)
         if selected is None:
             raise RuntimeError("current rank is not a member of this mesh")
         result = object.__new__(DeviceMesh)
         result.device_type = self.device_type
-        result.shape = tuple(self.shape[d] for d in dims)
-        result.ndim = len(dims)
+        result.shape = tuple(shape)
+        result.ndim = len(shape)
         result.mesh = np.asarray(selected, dtype=np.int64).reshape(result.shape)
         result.mesh.setflags(write=False)
-        result.mesh_dim_names = (tuple(self.mesh_dim_names[d] for d in dims)
-                                if self.mesh_dim_names is not None else None)
+        result.mesh_dim_names = (
+            tuple(names) if all(name is not None for name in names) else None)
         result._root = self._root
-        result._root_axes = axes
+        result._root_axes = tuple(axis_specs)
         return result
 
     def size(self, dim=None, *, mesh_dim=None):
@@ -200,8 +237,14 @@ class DeviceMesh:
             if self.ndim != 1:
                 raise RuntimeError("mesh_dim is required for a multidimensional mesh")
             mesh_dim = 0
+        if isinstance(mesh_dim, str) and (
+                self.mesh_dim_names is None or mesh_dim not in self.mesh_dim_names):
+            flattened, _ = self._flattened_lookup(mesh_dim)
+            if flattened is not None:
+                return flattened.get_group()
         axis = self._root_axes[self._dim(mesh_dim)]
-        for ranks, group in self._axis_groups((axis,)):
+        axes = tuple(axis) if isinstance(axis, (tuple, list)) else (axis,)
+        for ranks, group in self._axis_groups(axes):
             if common._rank() in ranks:
                 return group
         raise RuntimeError("current rank is not a member of this mesh")
@@ -214,7 +257,8 @@ class DeviceMesh:
         return coordinates[0].tolist() if len(coordinates) else None
 
     def _flatten(self, mesh_dim_name=None):
-        groups = self._axis_groups(self._root_axes)
+        flat_axes = self._expand_axes(self._root_axes)
+        groups = self._axis_groups(flat_axes)
         rank = common._rank()
         selected = next((ranks for ranks, _ in groups if rank in ranks), None)
         if selected is None:
@@ -229,6 +273,10 @@ class DeviceMesh:
             if flattened is None:
                 flattened = root._flatten_meshes = {}
             flattened[mesh_dim_name] = result
+            flattened_axes = getattr(root, "_flatten_axes", None)
+            if flattened_axes is None:
+                flattened_axes = root._flatten_axes = {}
+            flattened_axes[mesh_dim_name] = flat_axes
         return result
 
     @classmethod
