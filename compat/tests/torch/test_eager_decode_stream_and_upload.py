@@ -11,32 +11,42 @@ import torch
 import torch.nn.functional as F
 
 _HAS_CUDA = torch.cuda.is_available() and bool(getattr(jt.compiler, "is_cuda", False))
-_DECODE_SRC = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "bindings"
-    / "pyjt"
-    / "fast"
-    / "py_fast_cuda_eager_decode.cc"
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_PYJT_ROOT = _REPO_ROOT / "src" / "bindings" / "pyjt"
+_DECODE_SRCS = (
+    _PYJT_ROOT / "fast" / "py_fast_cuda_eager_decode.cc",
+    _PYJT_ROOT / "py_fast_factories.cc",
+    _PYJT_ROOT / "py_fast_copy_spans.cc",
+    _PYJT_ROOT / "py_fast_copy_host.cc",
+    _PYJT_ROOT / "py_fast_acl_eager.cc",
+    _PYJT_ROOT / "py_fast_native_ops.cc",
+    _PYJT_ROOT / "py_fast_functional.cc",
+    _PYJT_ROOT / "py_fast_functional_nn.cc",
+    _REPO_ROOT / "backends" / "cuda" / "ops" / "cuda_decode_elem_ops.cc",
 )
+_FUNCTIONAL_SRC = _PYJT_ROOT / "py_fast_functional.cc"
+_COPY_SPANS_SRC = _PYJT_ROOT / "py_fast_copy_spans.cc"
 
 
 class TestEagerDecodeStreamAndUpload(unittest.TestCase):
     def test_source_contracts_for_acl_softmax_raii_streams_and_pin_backend(self):
-        source = _DECODE_SRC.read_text(encoding="utf-8")
         # 1. No raw non-RAII backend_compute_stream_acquire/release pairs remain.
-        self.assertNotIn("backend_compute_stream_acquire()", source)
-        self.assertNotIn("backend_compute_stream_release(", source)
+        for src_path in _DECODE_SRCS:
+            source = src_path.read_text(encoding="utf-8")
+            self.assertNotIn("backend_compute_stream_acquire()", source, str(src_path))
+            self.assertNotIn("backend_compute_stream_release(", source, str(src_path))
         # 2. ACL eager softmax block must guard on dt_ok && dim_ok && target_dt == dt.
-        acl_pos = source.index("acl_eager_softmax(")
-        acl_start = source.rindex("#ifdef IS_ACL", 0, acl_pos)
-        acl_block = source[acl_start:acl_pos]
+        func_source = _FUNCTIONAL_SRC.read_text(encoding="utf-8")
+        acl_pos = func_source.index("acl_eager_softmax(")
+        acl_start = func_source.rindex("#ifdef IS_ACL", 0, acl_pos)
+        acl_block = func_source[acl_start:acl_pos]
         self.assertIn("dt_ok && dim_ok && target_dt == dt", acl_block)
         # 3. pin_host_tensor must derive accelerator backend from allocation_device,
         # not hardcode BackendId::Cuda.
-        pin_start = source.index("PyObject* pin_host_tensor(")
-        pin_end = source.index("bool is_pinned_host_var(", pin_start)
-        pin_body = source[pin_start:pin_end]
+        spans_source = _COPY_SPANS_SRC.read_text(encoding="utf-8")
+        pin_start = spans_source.index("PyObject* pin_host_tensor(")
+        pin_end = spans_source.index("bool is_pinned_host_var(", pin_start)
+        pin_body = spans_source[pin_start:pin_end]
         self.assertNotIn("Device dev{BackendId::Cuda", pin_body)
         self.assertIn("allocation_device(sv->allocator)", pin_body)
 

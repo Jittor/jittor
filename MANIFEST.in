@@ -362,6 +362,7 @@ include backends/cuda/ops/cuda_copy_setitem.cc
 include backends/cuda/ops/cuda_copy_setitem_scalar.cc
 include backends/cuda/ops/cuda_decode_common.h
 include backends/cuda/ops/cuda_decode_eager_ops.cc
+include backends/cuda/ops/cuda_decode_elem_ops.cc
 include backends/cuda/ops/cuda_decode_scalar_dag.cc
 include backends/cuda/ops/cuda_decode_sdpa_scatter.cc
 include backends/cuda/ops/cuda_gather_bridge_dispatch.cc
@@ -1639,6 +1640,7 @@ include src/bindings/pyjt/fast/py_fast_accessors_optim.cc
 include src/bindings/pyjt/fast/py_fast_arithmetic_views.cc
 include src/bindings/pyjt/fast/py_fast_cuda_eager_decode.cc
 include src/bindings/pyjt/fast/py_fast_data_alias.cc
+include src/bindings/pyjt/fast/py_fast_decode_internal.h
 include src/bindings/pyjt/fast/py_fast_gather_dispatch.h
 include src/bindings/pyjt/fast/py_fast_grad_mode.cc
 include src/bindings/pyjt/fast/py_fast_indexing_rope.cc
@@ -1664,7 +1666,14 @@ include src/bindings/pyjt/py_cuda_linalg.h
 include src/bindings/pyjt/py_dispatch_context.h
 include src/bindings/pyjt/py_dtype.cc
 include src/bindings/pyjt/py_dtype.h
+include src/bindings/pyjt/py_fast_acl_eager.cc
+include src/bindings/pyjt/py_fast_copy_host.cc
+include src/bindings/pyjt/py_fast_copy_spans.cc
+include src/bindings/pyjt/py_fast_factories.cc
+include src/bindings/pyjt/py_fast_functional.cc
+include src/bindings/pyjt/py_fast_functional_nn.cc
 include src/bindings/pyjt/py_fast_graph_replay.cc
+include src/bindings/pyjt/py_fast_native_ops.cc
 include src/bindings/pyjt/py_grad_prepare.cc
 include src/bindings/pyjt/py_indexing_rope_hooks.cc
 include src/bindings/pyjt/py_indexing_rope_hooks.h
