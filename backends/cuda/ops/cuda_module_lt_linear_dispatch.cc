@@ -10,6 +10,7 @@
 #include "ops/cuda_module_dispatch_common.h"
 #include "bindings/pyjt/fast/py_fast_internal.h"
 #include "bindings/pyjt/py_compat_fast.h"
+#include "ops/composite/code_linear_epilogue.h"
 #include "ops/composite/code_op.h"
 #include "ops/composite/code_source.h"
 #include "runtime/cuda_fast_ops.h"
@@ -132,7 +133,7 @@ PyObject* build_lt_linear_inference(PyObject* module, PyObject* x, PyObject* wei
                 && out_vp && !out_vp->is_finished()) {
             if (auto* cop = dynamic_cast<CodeOp*>(out_vp->input())) {
                 cop->enable_fused_epilogue();
-                auto& offer = cop->linear_epilogue_offer;
+                auto& offer = ensure_code_linear_epilogue(cop).offer;
                 offer.rows = rows;
                 offer.cin = cin;
                 offer.cout = cout;
@@ -221,7 +222,7 @@ PyObject* biased_linear_inference(PyObject* module, PyObject* x, PyObject* weigh
         Var* yv = GET_RAW_PTR(VarHolder, y)->var;
         auto* ycop = yv && !yv->is_finished() ? dynamic_cast<CodeOp*>(yv->input()) : nullptr;
         if (ycop && ycop->fusion_role() == FusionRole::kEpilogueFusible
-                && ycop->linear_epilogue_offer.active) {
+                && peek_code_linear_epilogue_offer(ycop) != nullptr) {
             return y;
         }
     }
@@ -319,17 +320,17 @@ PyObject* try_build_lt_linear_epilogue_consumer(PyObject* x, const char* act,
                 || xv->has_dynamic_shape() || xv->has_unresolved_storage_layout())
             return nullptr;
         auto* prod = dynamic_cast<CodeOp*>(xv->input());
-        if (!prod || prod->fusion_role() != FusionRole::kEpilogueFusible
-                || !prod->linear_epilogue_offer.active)
+        const auto* offer = (prod && prod->fusion_role() == FusionRole::kEpilogueFusible)
+            ? peek_code_linear_epilogue_offer(prod) : nullptr;
+        if (!offer)
             return nullptr;
-        const auto& offer = prod->linear_epilogue_offer;
-        if (offer.capture || offer.rows < 16 || offer.dtype != xv->dtype())
+        if (offer->capture || offer->rows < 16 || offer->dtype != xv->dtype())
             return nullptr;
-        offer_rows = offer.rows;
-        offer_cin = offer.cin;
-        offer_cout = offer.cout;
-        offer_dtype = offer.dtype;
-        offer_capture = offer.capture;
+        offer_rows = offer->rows;
+        offer_cin = offer->cin;
+        offer_cout = offer->cout;
+        offer_dtype = offer->dtype;
+        offer_capture = offer->capture;
         x_shape = xv->shape;
     }
 
@@ -365,13 +366,14 @@ PyObject* try_build_lt_linear_epilogue_consumer(PyObject* x, const char* act,
             || xv->has_dynamic_shape() || xv->has_unresolved_storage_layout())
         return nullptr;
     auto* prod = dynamic_cast<CodeOp*>(xv->input());
-    if (!prod || prod->fusion_role() != FusionRole::kEpilogueFusible
-            || !prod->linear_epilogue_offer.active
-            || prod->linear_epilogue_offer.rows != offer_rows
-            || prod->linear_epilogue_offer.cin != offer_cin
-            || prod->linear_epilogue_offer.cout != offer_cout
-            || prod->linear_epilogue_offer.dtype != offer_dtype
-            || prod->linear_epilogue_offer.capture != offer_capture)
+    const auto* offer = (prod && prod->fusion_role() == FusionRole::kEpilogueFusible)
+        ? peek_code_linear_epilogue_offer(prod) : nullptr;
+    if (!offer
+            || offer->rows != offer_rows
+            || offer->cin != offer_cin
+            || offer->cout != offer_cout
+            || offer->dtype != offer_dtype
+            || offer->capture != offer_capture)
         return nullptr;
 
     static auto make_native_code = op_constructor<
@@ -382,7 +384,7 @@ PyObject* try_build_lt_linear_epilogue_consumer(PyObject* x, const char* act,
         VarPtr out_vp = make_native_code(xv->shape, xv->dtype(), vector<Var*>{xv}, fallback_kernel);
         out_vp->set_stop_grad();
         if (auto* cop = dynamic_cast<CodeOp*>(out_vp->input())) {
-            auto& cons = cop->linear_epilogue_consumer;
+            auto& cons = ensure_code_linear_epilogue(cop).consumer;
             cons.fused_cuda_source = fused_src;
             cons.rows = offer_rows;
             cons.cin = offer_cin;

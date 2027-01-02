@@ -36,7 +36,7 @@ print(loss.item(), dx.tolist())
 - 在哪里计算 · [张量与设备](device-placement.md) · [查看运行状态](runtime/runtime-introspection.md)
 - 何时发生计算 · [延迟执行与同步](runtime/pipelined-execution.md) · [CUDA 缓存](runtime/cuda-library-plan-caches.md)
 - 如何比较数值 · [FP32](numerics/float32-precision-policy.md) · [浮点误差](numerics/numerics-contract.md) · [复数](numerics/complex-dtype.md)
-- 如何扩展计算 · [Triton / TileLang](runtime/external-kernels.md) · [注意力](runtime/efficient-attention.md) · [源码架构图](../development/architecture-overview.md)
+- 如何扩展计算 · [自定义算子](runtime/custom-operators.md) · [Triton / TileLang](runtime/external-kernels.md) · [注意力](runtime/efficient-attention.md) · [源码架构图](../development/architecture-overview.md)
 
 <!-- sphinx-only
 ```{toctree}
@@ -51,6 +51,7 @@ numerics/numerics-contract
 numerics/complex-dtype
 runtime/cuda-library-plan-caches
 runtime/efficient-attention
+runtime/custom-operators
 runtime/external-kernels
 ```
 -->

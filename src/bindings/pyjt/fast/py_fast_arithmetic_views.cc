@@ -15,7 +15,7 @@
 #include "ops/broadcast_to_op.h"
 #include "ops/composite/array_op.h"
 #include "ops/composite/code_op.h"
-#include "ops/composite/code_source.h"
+#include "ops/composite/rope_code_token.h"
 #include "bindings/pyjt/py_rope_provenance.h"
 #include "ops/inplace_writeback.h"
 #include "ops/rope_provenance.h"

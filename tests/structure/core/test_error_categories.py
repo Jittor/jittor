@@ -53,7 +53,8 @@ MIGRATED_DIMENSION_BOUNDARIES = {
 #   * and added two validations of the caller's `data` map, for
 #     `multi_grad_output` and `multi_grad_input_count`.
 MIGRATED_SHAPE_CARDINALITY_BOUNDARIES = {
-    "src/ops/composite/code_op.cc": 14,
+    "src/ops/composite/code_op.cc": 8,
+    "src/ops/composite/code_grad_spec.cc": 6,
     # 2026-09-11: 4 -> 17. `0f5eab25e` reclassified thirteen sites here, all
     # on `jt.numpy_code(shapes, dtypes, inputs, forward, backward)`
     # arguments: five `CHECKop(_inputs.size(),<=,10)` and two
@@ -527,12 +528,13 @@ def test_public_shape_cardinality_migration_is_explicit_and_bounded():
             "src/ops/composite/code_op.cc": (
                 "USER_CHECK(backend.empty()", "USER_CHECK(execution_backend() == expected)",
                 "USER_CHECK(!data.count(code_backward_key))",
+                "USER_CHECK(input_count >= 2",
+                "USER_CHECK(!has_aux)"),
+            "src/ops/composite/code_grad_spec.cc": (
                 "USER_CHECK(std::isfinite(it_in->second)",
                 "USER_CHECK(std::isfinite(it_out->second)",
                 "USER_CHECK(std::isfinite(it_aux->second)",
-                "USER_CHECK(std::isfinite(it_pt->second)",
-                "USER_CHECK(input_count >= 2",
-                "USER_CHECK(!has_aux)"),
+                "USER_CHECK(std::isfinite(it_pt->second)"),
             "src/ops/composite/numpy_code_op.cc": (
                 "USER_CHECK(!_results.ints.count(dout_input_index_key))",),
         }

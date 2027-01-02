@@ -6,6 +6,7 @@
 #include "bindings/pyjt/py_rope_provenance.h"
 #include "ops/backend_dispatch.h"
 #include "ops/binary_op.h"
+#include "ops/composite/rope_code_token.h"
 
 namespace jittor {
 using namespace compat_fast_detail;
