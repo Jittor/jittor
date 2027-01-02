@@ -10,6 +10,85 @@ def bernoulli(input, generator=None):
     return (input > jt.random(input.shape, input.dtype, generator=generator)).cast(input.dtype)
 
 
+def _philox_shape(shape):
+    if isinstance(shape, int):
+        return (int(shape),)
+    return tuple(int(s) for s in shape)
+
+
+def _philox_u64(value):
+    return int(value) & 0xFFFFFFFFFFFFFFFF
+
+
+def philox_rand(shape, seed=0, offset=0, dtype="float32"):
+    """Stateless Philox4x32-10 uniform random tensor in [0, 1).
+
+    ``seed`` and ``offset`` are runtime arguments omitted from the JIT key so
+    varying them never triggers recompilation.
+    """
+    import jittor as jt
+    return jt.ops.philox(
+        _philox_shape(shape),
+        _philox_u64(seed),
+        _philox_u64(offset),
+        0,
+        _dtype_name(dtype),
+        0.5,
+    )
+
+
+def philox_randn(shape, seed=0, offset=0, dtype="float32"):
+    """Stateless Philox4x32-10 standard normal N(0, 1) tensor via Box-Muller."""
+    import jittor as jt
+    return jt.ops.philox(
+        _philox_shape(shape),
+        _philox_u64(seed),
+        _philox_u64(offset),
+        1,
+        _dtype_name(dtype),
+        0.5,
+    )
+
+
+def philox_bernoulli(shape, p=0.5, seed=0, offset=0, dtype="float32"):
+    """Stateless Philox4x32-10 Bernoulli(p) tensor (1 with probability ``p``)."""
+    import jittor as jt
+    return jt.ops.philox(
+        _philox_shape(shape),
+        _philox_u64(seed),
+        _philox_u64(offset),
+        2,
+        _dtype_name(dtype),
+        float(p),
+    )
+
+
+def philox_dropout(x, p=0.5, seed=0, offset=0, training=True):
+    """Fused stateless dropout backed by Philox4x32-10.
+
+    Drops elements with probability ``p`` and scales surviving elements by
+    ``1 / (1 - p)`` in a single fusible elementwise graph with zero global-memory
+    RNG roundtrip and full differentiability w.r.t. ``x``.
+    """
+    p_val = float(p)
+    if p_val < 0.0 or p_val > 1.0:
+        raise ValueError(f"dropout probability has to be between 0 and 1, but got {p_val}")
+    if not training or p_val == 0.0:
+        return x
+    import jittor as jt
+    from .._core.var import device_scope_like
+    dtype = _dtype_name(x.dtype)
+    with device_scope_like(x):
+        if p_val == 1.0:
+            zero = jt.array(0.0, dtype=dtype).stop_grad()
+            return x * zero
+        keep_p = 1.0 - p_val
+        mask = philox_bernoulli(x.shape, p=keep_p, seed=seed, offset=offset, dtype="bool")
+        scale = jt.array(1.0 / keep_p, dtype=dtype).stop_grad()
+        zero = jt.array(0.0, dtype=dtype).stop_grad()
+        return jt.ternary(mask, x * scale, zero)
+
+
 _JT_MOD = None
 
 

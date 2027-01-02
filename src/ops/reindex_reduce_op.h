@@ -19,6 +19,7 @@ struct ReindexReduceOp : Op {
     vector<Var*> extras;
     bool wrap_neg = false;
     bool check_bounds = false;
+    vector<int64> params;
     /**
     Reindex Reduce Operator is a many-to-one map operator.
     It performs equivalent Python-pseudo implementation below::
@@ -87,6 +88,10 @@ struct ReindexReduceOp : Op {
             ])
      */
     ReindexReduceOp(Var* y, NanoString op, NanoVector shape, vector<string>&& indexes, vector<string>&& overflow_conditions={}, vector<Var*>&& extras={});
+    ReindexReduceOp(Var* y, NanoString op, NanoVector shape, vector<string>&& indexes, vector<string>&& overflow_conditions, vector<Var*>&& extras, vector<int64>&& params);
+    ReindexReduceOp(Var* y, NanoString op, NanoVector shape, vector<string>&& indexes, vector<int64>&& params, vector<string>&& overflow_conditions={}, vector<Var*>&& extras={});
+
+    static int64 get_param(Op* op, int i);
     
     const char* name() const override { return "reindex_reduce"; }
     bool needs_concrete_shapes_for_grad() const override { return pending_dynamic_inputs; }

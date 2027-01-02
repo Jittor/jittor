@@ -18,7 +18,9 @@ namespace jittor {
 
 #ifndef JIT
 static auto make_reindex = op_constructor<VarPtr, Var*, NanoVector, vector<string>&&, float64, vector<string>&&, vector<Var*>&&>("reindex");
+static auto make_reindex_params = op_constructor<VarPtr, Var*, NanoVector, vector<string>&&, float64, vector<string>&&, vector<Var*>&&, vector<int64>&&>("reindex");
 static auto make_reindex_reduce = op_constructor<VarPtr, Var*, NanoString, NanoVector, vector<string>&&, vector<string>&&, vector<Var*>&&>("reindex_reduce");
+static auto make_reindex_reduce_params = op_constructor<VarPtr, Var*, NanoString, NanoVector, vector<string>&&, vector<string>&&, vector<Var*>&&, vector<int64>&&>("reindex_reduce");
 static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
 static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
 static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
@@ -26,7 +28,13 @@ static auto make_number = op_constructor<VarPtr, float, Var*>("number");
 
 
 ReindexReduceOp::ReindexReduceOp(Var* y, NanoString op, NanoVector shape, vector<string>&& indexes, vector<string>&& overflow_conditions, vector<Var*>&& extras)
-    : y(y), shape(shape), indexes(move(indexes)), overflow_conditions(move(overflow_conditions)), extras(extras) {
+    : ReindexReduceOp(y, op, shape, move(indexes), move(overflow_conditions), move(extras), {}) {}
+
+ReindexReduceOp::ReindexReduceOp(Var* y, NanoString op, NanoVector shape, vector<string>&& indexes, vector<int64>&& params, vector<string>&& overflow_conditions, vector<Var*>&& extras)
+    : ReindexReduceOp(y, op, shape, move(indexes), move(overflow_conditions), move(extras), move(params)) {}
+
+ReindexReduceOp::ReindexReduceOp(Var* y, NanoString op, NanoVector shape, vector<string>&& indexes, vector<string>&& overflow_conditions, vector<Var*>&& extras, vector<int64>&& params)
+    : y(y), shape(shape), indexes(move(indexes)), overflow_conditions(move(overflow_conditions)), extras(extras), params(move(params)) {
     set_flag(OpFlags::_cpu);
     set_flag(OpFlags::_cuda);
     set_type(OpType::reduce);
@@ -45,18 +53,28 @@ ReindexReduceOp::ReindexReduceOp(Var* y, NanoString op, NanoVector shape, vector
     }
 }
 
+int64 ReindexReduceOp::get_param(Op* op, int i) {
+    auto* self = static_cast<ReindexReduceOp*>(op);
+    ASSERT(i >= 0 && (size_t)i < self->params.size())
+        << "ReindexReduceOp param index out of range:" << i << "vs" << self->params.size();
+    return self->params[i];
+}
 VarPtr ReindexReduceOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     // Do not have grad to extras input
     if (v_index) return nullptr;
     auto mk_reindex = [&](Var* src) {
-        VarPtr r = make_reindex(src, v->shape, clone(indexes), 0, clone(overflow_conditions), clone(extras));
+        VarPtr r = params.empty()
+            ? make_reindex(src, v->shape, clone(indexes), 0, clone(overflow_conditions), clone(extras))
+            : make_reindex_params(src, v->shape, clone(indexes), 0, clone(overflow_conditions), clone(extras), clone(params));
         auto* rop = static_cast<ReindexOp*>(r->input());
         if (wrap_neg) rop->wrap_neg = true;
         if (check_bounds) rop->check_bounds = true;
         return r;
     };
     auto mk_rr = [&](Var* src, NanoString rr_op) {
-        VarPtr r = make_reindex_reduce(src, rr_op, shape, clone(indexes), clone(overflow_conditions), clone(extras));
+        VarPtr r = params.empty()
+            ? make_reindex_reduce(src, rr_op, shape, clone(indexes), clone(overflow_conditions), clone(extras))
+            : make_reindex_reduce_params(src, rr_op, shape, clone(indexes), clone(overflow_conditions), clone(extras), clone(params));
         auto* rop = static_cast<ReindexReduceOp*>(r->input());
         if (wrap_neg) rop->wrap_neg = true;
         if (check_bounds) rop->check_bounds = true;
@@ -143,6 +161,11 @@ void ReindexReduceOp::jit_prepare(JK& jk) {
         jk << "«Te" << JK::dec(i) << ':' << extras[i]->dtype();
     }
     if (wrap_neg) jk << "«WRAP_NEG=1";
+    if (!params.empty()) {
+        jk << "«PSIZE=" << JK::hex(params.size());
+        for (uint i=0; i<params.size(); i++)
+            jk << "«p" << JK::dec(i) << ":rp" << JK::dec(i) << "_value";
+    }
     if (check_bounds) jk << "«CHECK_BOUNDS=1";
 }
 
@@ -155,6 +178,9 @@ void ReindexReduceOp::jit_run() {
         auto* __restrict__ extras@i@@p = extras[@i]->ptr<Te@i>();
         @for(j, 0, EDIM@i, index_t extras@i@@shape@j = extras[@i]->shape[@j];)
         @for(j, 0, EDIM@i, index_t extras@i@@stride@j = extras[@i]->storage_stride(@j);)
+    )
+    @if(@is_def(PSIZE),
+        @for(i, 0, PSIZE, int64 rp@i@@_value = jittor::ReindexReduceOp::get_param(x->input(), @i);)
     )
     auto* __restrict__ xp = x->ptr<Tx>();
     // define x shape

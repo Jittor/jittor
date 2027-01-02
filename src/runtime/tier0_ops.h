@@ -146,6 +146,41 @@ struct T0ReduceMeta {
     int32_t red_xstride[8] = {};
 };
 
+struct T0PhiloxMeta {
+    uint64_t seed = 0;
+    uint64_t offset = 0;
+    double param = 0.5;
+    int32_t num = 0;
+    int32_t dist = 0; // 0=Uniform, 1=Normal, 2=Bernoulli
+};
+
+// Structured affine ReindexOp metadata for zero-compilation Tier-0 execution:
+//   ix[s] = idx_const[s] + sum_{d=0}^{y_rank-1} idx_coeff[s][d] * coord[d]
+// Optional overflow conditions (OR-combined):
+//   val = cond_const[c] + sum_{d=0}^{y_rank-1} cond_coeff[c][d] * coord[d]
+//   cond_op[c]: 0:<0, 1:<=0, 2:>0, 3:>=0, 4:==0, 5:!=0
+struct T0ReindexMeta {
+    static constexpr int kMaxRank = 8;
+    static constexpr int kMaxConds = 8;
+    int32_t x_rank = 0;
+    int32_t y_rank = 0;
+    int32_t y_num = 0;
+    int32_t num_conds = 0;
+    uint8_t wrap_neg = 0;
+    int32_t x_shape[kMaxRank] = {};
+    int32_t x_stride[kMaxRank] = {};
+    int32_t y_shape[kMaxRank] = {};
+    int32_t y_above[kMaxRank] = {};
+    uint32_t y_shape_recip[kMaxRank] = {};
+    uint32_t y_above_recip[kMaxRank] = {};
+    int64_t idx_const[kMaxRank] = {};
+    int64_t idx_coeff[kMaxRank][kMaxRank] = {};
+    int64_t cond_const[kMaxConds] = {};
+    int64_t cond_coeff[kMaxConds][kMaxRank] = {};
+    uint8_t cond_op[kMaxConds] = {};
+    double overflow_value = 0.0;
+};
+
 #if defined(IS_CUDA) && !defined(IS_COREX)
 void cuda_tier0_fill_scalar(void* dst, int dsize, uint64_t raw_bytes, int32_t count);
 void cuda_tier0_unary(T0UnaryOp op, T0DType tx, T0DType ty,
@@ -158,6 +193,9 @@ void cuda_tier0_ternary(T0DType tc, T0DType tx, T0DType ty, T0DType tz,
 void cuda_tier0_broadcast(T0DType tx, const void* x, void* z, const T0ShapeMeta& meta);
 void cuda_tier0_reduce(T0ReduceOp op, T0DType tx, T0DType ty,
                        const void* x, void* y, const T0ReduceMeta& meta);
+void cuda_tier0_philox(T0DType ty, void* y, const T0PhiloxMeta& meta);
+void cuda_tier0_reindex_affine(T0DType tx, const void* x, void* y,
+                               const T0ReindexMeta& meta);
 #endif
 
 // Eligibility check for Tier-0 execution (single Op or FusedOp).

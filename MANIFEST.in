@@ -1995,6 +1995,9 @@ include src/ops/layout_propagation.h
 include src/ops/op_register.cc
 include src/ops/op_register.h
 include src/ops/op_utils.cc
+include src/ops/philox_op.cc
+include src/ops/philox_op.h
+include src/ops/philox_op.jit.cc
 include src/ops/reduce_op.cc
 include src/ops/reduce_op.h
 include src/ops/reduce_op.jit.cc
@@ -2162,6 +2165,7 @@ include src/type/minmax_compute.h
 include src/type/nano_string.cc
 include src/type/nano_string.h
 include src/type/nano_vector.h
+include src/type/philox_compute.h
 include src/type/pow_compute.h
 include src/type/rocm_bfloat16.h
 include src/type/stream_load.h
