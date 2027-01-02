@@ -340,3 +340,118 @@ def test_checkpoint_accumulation_restores_only_reduced_device_gradients(monkeypa
     assert model.weight.grad is None
     assert state.true_fsdp_last_grads == [None]
     assert getattr(state, "true_fsdp_last_flat_grad", None) is None
+
+
+@two_ranks
+@pytest.mark.parametrize("flat", ["0", "1"])
+def test_meta_fully_shard_assign_load_and_step_matches_eager(monkeypatch, flat):
+    from torch.distributed.tensor import Shard, distribute_tensor
+
+    monkeypatch.setenv("JITTOR_FSDP2_FLAT", flat)
+
+    class MetaModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = torch.nn.Embedding(6, 4)
+            self.block = torch.nn.Linear(4, 4, bias=True)
+            self.odd = torch.nn.Linear(4, 3, bias=False)
+            self.head = torch.nn.Linear(4, 6, bias=False)
+            self.head.weight = self.embed.weight
+            self.register_buffer("scale", torch.full((4,), 1.5))
+
+        def forward(self, idx):
+            h = self.block(self.embed(idx) * self.scale)
+            return self.head(h).sum() + self.odd(h).sum()
+
+    torch.manual_seed(17)
+    eager = MetaModel()
+    full_sd = {k: v.detach().clone() for k, v in eager.state_dict().items()}
+
+    meta_model = MetaModel().to(torch.device("meta"))
+    meta_model.head.weight = meta_model.embed.weight
+
+    fully_shard(eager.block)
+    fully_shard(eager)
+    fully_shard(meta_model.block)
+    fully_shard(meta_model)
+
+    assert meta_model.embed.weight is meta_model.head.weight
+    assert meta_model.scale._is_meta
+    meta_sd = meta_model.state_dict()
+    assert meta_sd["embed.weight"] is meta_sd["head.weight"]
+    sharded_sd = {}
+    for key, target in meta_sd.items():
+        assert target._is_meta
+        if key == "scale":
+            sharded_sd[key] = full_sd[key].cuda()
+            continue
+        assert target.device_mesh is not None
+        assert tuple(target.placements) == (Shard(0),)
+        sharded_sd[key] = distribute_tensor(
+            full_sd[key].cuda(), target.device_mesh, target.placements
+        )
+    meta_model.load_state_dict(sharded_sd, assign=True)
+
+    assert meta_model.embed.weight is meta_model.head.weight
+    assert not meta_model.scale._is_meta
+    assert meta_model.scale.device.type == "cuda"
+    for param in meta_model.parameters():
+        assert not param.is_meta
+        assert not param._is_meta
+        assert param.device.type == "cuda"
+        assert param.requires_grad
+
+    opt_eager = torch.optim.AdamW(eager.parameters(), lr=0.05, weight_decay=0.0)
+    opt_meta = torch.optim.AdamW(meta_model.parameters(), lr=0.05, weight_decay=0.0)
+    for step in range(2):
+        idx = torch.tensor(
+            [[(jt.rank + step) % 6, (jt.rank + step + 2) % 6]],
+            dtype=torch.long,
+            device="cuda",
+        )
+        opt_eager.zero_grad()
+        opt_meta.zero_grad()
+        loss_eager = eager(idx)
+        loss_meta = meta_model(idx)
+        np.testing.assert_allclose(
+            loss_meta.detach().cpu().numpy(),
+            loss_eager.detach().cpu().numpy(),
+            atol=1e-6,
+            rtol=1e-5,
+        )
+        loss_eager.backward()
+        loss_meta.backward()
+        opt_eager.step()
+        opt_meta.step()
+
+    for (name_e, p_e), (name_m, p_m) in zip(
+        eager.named_parameters(), meta_model.named_parameters()
+    ):
+        assert name_e == name_m
+        np.testing.assert_allclose(
+            p_m.full_tensor().detach().cpu().numpy(),
+            p_e.full_tensor().detach().cpu().numpy(),
+            atol=1e-6,
+            rtol=1e-5,
+        )
+
+
+@two_ranks
+def test_meta_fully_shard_with_cpu_offload_loads_to_cpu():
+    from torch.distributed.tensor import Shard, distribute_tensor
+
+    model = torch.nn.Linear(4, 4, bias=False)
+    full_w = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    model = model.to(torch.device("meta"))
+    fully_shard(model, offload_policy=CPUOffloadPolicy())
+    assert model.weight._is_meta
+    sharded_w = distribute_tensor(
+        full_w.cuda(), model.weight.device_mesh, (Shard(0),)
+    )
+    model.load_state_dict({"weight": sharded_w}, assign=True)
+    assert not model.weight._is_meta
+    assert model.weight.device.type == "cpu"
+    assert model.weight.requires_grad
+    full = model.weight.full_tensor()
+    assert full.device.type == "cpu"
+    np.testing.assert_array_equal(full.detach().numpy(), full_w.numpy())
