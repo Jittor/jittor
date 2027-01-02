@@ -1786,15 +1786,18 @@ def _checkpoint(function, *args, use_reentrant=None, preserve_rng_state=True,
     else:
         forward, recompute = _checkpoint_contexts(context_fn, determinism_check, debug)
 
-    from ..amp import autocast, autocast_is_enabled, autocast_configured_dtype, autocast_cache_enabled
+    from contextlib import ExitStack
+    from ..amp import autocast
     device = "npu" if jt.flags.use_cuda and jt.compiler.has_acl else "cuda" if jt.flags.use_cuda else "cpu"
-    enabled = autocast_is_enabled(device)
-    dtype = autocast_configured_dtype(device)
-    cache_enabled = autocast_cache_enabled()
+    gpu_autocast_kwargs, cpu_autocast_kwargs = _get_autocast_kwargs(device)
 
     @contextmanager
     def replay_context():
-        with autocast(device_type=device, enabled=enabled, dtype=dtype, cache_enabled=cache_enabled), recompute:
+        with ExitStack() as stack:
+            if device != "cpu" and gpu_autocast_kwargs is not None:
+                stack.enter_context(autocast(device_type=device, **gpu_autocast_kwargs))
+            stack.enter_context(autocast(device_type="cpu", **cpu_autocast_kwargs))
+            stack.enter_context(recompute)
             yield
 
     with forward:
