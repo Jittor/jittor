@@ -32,10 +32,17 @@ def _depthwise_weight_khwc(weight):
     if g1 != 1 or kh * kw <= 1:
         return weight.contiguous(), False
     state = getattr(weight, "__dict__", None)
+    ver = None
     if state is not None:
         moved = state.get(_DW_KHWC)
-        if moved is not None and moved[0] == weight.var_ptr:
-            return moved[1], True
+        if moved is not None:
+            if moved[0] == "copy":
+                ver = weight._host_cache_version()
+                if ver and moved[1] == ver:
+                    return moved[2], True
+                state.pop(_DW_KHWC, None)
+            elif moved[0] == weight.var_ptr:
+                return moved[1], True
     if _is_khwc_storage(weight):
         return weight._storage_permute((2, 3, 0, 1)), True
     from jittor.autograd.checkpoint import _rematerializing
@@ -50,13 +57,25 @@ def _depthwise_weight_khwc(weight):
     if (state is None or not weight.is_finished
             or step_capture.tracing() or jt.flags.keep_graph or _rematerializing.get()):
         return weight.contiguous(), False
-    dense = jt.contiguous(weight.transpose(2, 3, 0, 1))
+    dense = jt.contiguous(weight.transpose(2, 3, 0, 1)).stop_grad()
+    if ver is None:
+        ver = weight._host_cache_version()
+    # Keep trainable parameters (and externally observed buffers) in their
+    # original contiguous storage so post-eval training optimizers such as
+    # fused_adamw remain eligible instead of falling back per-parameter.
+    # Depthwise weights [C, 1, KH, KW] are tiny (tens of KB per layer), so a
+    # version-guarded KHWC copy avoids both storage mutation and re-transposes.
+    if not weight.is_stop_grad() or not ver:
+        if ver:
+            dense.sync(False, False)
+            state[_DW_KHWC] = ("copy", ver, dense)
+        return dense, True
     with jt.flag_scope(transpose_storage_view=1):
         view = dense.transpose(2, 3, 0, 1)
-    view = view.stop_grad() if weight.is_stop_grad() else view.start_grad()
+    view = view.stop_grad()
     jt.sync([view, dense], False, False)
     weight.update(view)
-    state[_DW_KHWC] = (weight.var_ptr, dense.stop_grad())
+    state[_DW_KHWC] = (weight.var_ptr, dense)
     return dense, True
 
 

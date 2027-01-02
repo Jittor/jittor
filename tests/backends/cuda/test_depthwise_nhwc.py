@@ -170,3 +170,65 @@ def test_stencil_handles_an_unaligned_device_pointer():
     expected = reference(x, weight, None, (1, 1), (1, 1)).transpose(0, 2, 3, 1)
     np.testing.assert_allclose(actual.numpy(), expected, rtol=2e-5, atol=3e-6)
     assert actual.location() == 'device'
+
+
+@jt.flag_scope(backend_fallback='error', amp_reg=0,
+               float32_cudnn_precision='highest', cuda_allow_cudnn_tf32=0)
+def test_eval_preserves_trainable_weight_contiguity_and_refreshes_after_update():
+    """Eval-mode channels-last depthwise conv must not mutate trainable weights
+    to non-contiguous KHWC storage (which breaks fused_adamw on resumed training),
+    and must refresh its cached KHWC copy after in-place weight updates."""
+    rng = np.random.default_rng(211)
+    x = rng.normal(size=(2, 64, 16, 16)).astype('float32')
+    w0 = rng.normal(0, .2, size=(64, 1, 7, 7)).astype('float32')
+    w1 = rng.normal(0, .2, size=(64, 1, 7, 7)).astype('float32')
+    _, values = channels_last(x)
+    filt = jt.array(w0).start_grad()
+    filt.sync()
+    assert filt._storage_is_contiguous()
+    ptr_before = int(filt._mem_ptr_now)
+
+    with jt.no_grad():
+        y0 = jt.nn.conv2d(values, filt, None, (1, 1), (3, 3), groups=64)
+        np.testing.assert_allclose(y0.numpy(), reference(x, w0, None, (1, 1), (3, 3)),
+                                   rtol=2e-5, atol=3e-6)
+        # Repeat call hits the version-guarded KHWC copy cache without mutating filt.
+        y0b = jt.nn.conv2d(values, filt, None, (1, 1), (3, 3), groups=64)
+        np.testing.assert_allclose(y0b.numpy(), reference(x, w0, None, (1, 1), (3, 3)),
+                                   rtol=2e-5, atol=3e-6)
+
+    assert filt._storage_is_contiguous(), "eval depthwise conv mutated trainable weight to non-contiguous!"
+    assert int(filt._mem_ptr_now) == ptr_before
+
+    # Simulate an in-place optimizer weight update and confirm next eval sees updated weights.
+    with jt.no_grad():
+        filt._copy_into(jt.array(w1).stop_grad().sync(), False)
+        y1 = jt.nn.conv2d(values, filt, None, (1, 1), (3, 3), groups=64)
+        np.testing.assert_allclose(y1.numpy(), reference(x, w1, None, (1, 1), (3, 3)),
+                                   rtol=2e-5, atol=3e-6)
+    assert filt._storage_is_contiguous()
+
+
+@jt.flag_scope(backend_fallback='error', amp_reg=0,
+               float32_cudnn_precision='highest', cuda_allow_cudnn_tf32=0)
+def test_eval_preserves_externally_observed_frozen_weight():
+    """Frozen depthwise weights whose device pointer was observed (e.g. via
+    data_ptr()) must also keep their contiguous storage instead of being
+    relocated in place to KHWC."""
+    rng = np.random.default_rng(212)
+    x = rng.normal(size=(2, 64, 16, 16)).astype('float32')
+    w0 = rng.normal(0, .2, size=(64, 1, 7, 7)).astype('float32')
+    _, values = channels_last(x)
+    filt = jt.array(w0).stop_grad()
+    filt.sync()
+    ptr_before = int(filt._storage_address)
+    assert not filt._host_cache_version()
+
+    with jt.no_grad():
+        y0 = jt.nn.conv2d(values, filt, None, (1, 1), (3, 3), groups=64)
+        np.testing.assert_allclose(y0.numpy(), reference(x, w0, None, (1, 1), (3, 3)),
+                                   rtol=2e-5, atol=3e-6)
+
+    assert filt._storage_is_contiguous()
+    assert int(filt._storage_address) == ptr_before
+    assert "_jt_dw_khwc" not in filt.__dict__
