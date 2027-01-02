@@ -362,6 +362,10 @@ def _resolve_aten_call(name, args, kwargs):
             "true_divide": "div"}.get(name, name)
     if not args and "input" in kwargs:
         args = (kwargs.pop("input"),)
+    if "keepdims" in kwargs:
+        keepdims_val = kwargs.pop("keepdims")
+        if "keepdim" not in kwargs and keepdims_val is not None:
+            kwargs["keepdim"] = bool(keepdims_val)
     if name in ("add", "sub", "mul", "div", "matmul"):
         if len(args) == 1 and "other" in kwargs:
             args += (kwargs.pop("other"),)
@@ -372,9 +376,12 @@ def _resolve_aten_call(name, args, kwargs):
         elif name in ("add", "mul") and len(args) == 2 and not isinstance(args[0], jt.Var):
             args = args[::-1]
     elif name in ("sum", "mean"):
+        for alias in ("dims", "axis"):
+            if alias in kwargs and "dim" not in kwargs:
+                kwargs["dim"] = kwargs.pop(alias)
         if len(args) > 1 or "dim" in kwargs or "keepdim" in kwargs:
             dim = args[1] if len(args) > 1 else kwargs.pop("dim", None)
-            keep = args[2] if len(args) > 2 else kwargs.pop("keepdim", False)
+            keep = bool(args[2] if len(args) > 2 else kwargs.pop("keepdim", False))
             if isinstance(dim, int):
                 dim = [dim]
             elif isinstance(dim, tuple):
