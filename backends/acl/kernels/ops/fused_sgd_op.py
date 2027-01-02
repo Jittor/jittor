@@ -3,6 +3,7 @@
 import jittor as jt
 
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from .._soc import acl_enabled
 
 
 def _with_storage(tensor):
@@ -23,9 +24,10 @@ _ORIG_FUSED_SGD_OP = getattr(jt, "fused_sgd", None)
 
 def fused_sgd_acl(parameters, velocities, gradients, lr, momentum,
                   weight_decay, dampening, nesterov, step=1):
+    enabled = acl_enabled(jt)
     if (
         _OPTIM_FUSED_SGD_ACL_FAST is not None
-        and jt.flags.use_acl
+        and enabled
         and getattr(jt, "fused_sgd", None) is _ORIG_FUSED_SGD_OP
         and type(lr) in (float, int)
         and type(momentum) in (float, int)
@@ -61,7 +63,7 @@ def fused_sgd_acl(parameters, velocities, gradients, lr, momentum,
                 raise TypeError("fused SGD tensors must have identical dtypes")
         if p_dtype != f32 and _jittor_dtype_name(p_dtype) != "float32":
             raise TypeError("fused SGD on ACL requires float32 tensors")
-    if not jt.flags.use_acl:
+    if not enabled:
         raise RuntimeError("fused SGD ACL op requires the ACL backend")
     result = jt.fused_sgd(
         [_with_storage(value) for value in parameters],

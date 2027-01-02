@@ -299,6 +299,8 @@ class DomainRouting(unittest.TestCase):
                 self.assertIs(provider.call_args.args[0], x)
 
     def test_builtin_adapters_keep_overloads_and_native_misses(self):
+        import jittor as jt
+
         calls, native = [], []
         result = object()
 
@@ -311,7 +313,7 @@ class DomainRouting(unittest.TestCase):
             return "native"
 
         names = {"index", "arg_reduce", "where", "floor_int", "sigmoid"}
-        owner = definitions("_core/var.py", names, _try_dispatch=dispatch,
+        owner = definitions("_core/var.py", names, Var=jt.Var, _try_dispatch=dispatch,
                             NanoString=type("NanoString", (), {}), np=np,
                             **{"_native_" + name: fallback for name in names})
         self.assertIs(owner.index(shape=[2, 2], dtype="int64"), result)

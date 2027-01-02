@@ -41,6 +41,11 @@ _KERNEL_GAPS = {
 }
 
 
+def acl_enabled(jt):
+    """An ACL build can still execute in CPU mode."""
+    return bool(jt.flags.use_cuda and jt.compiler.has_acl)
+
+
 def soc_name():
     """CANN SoC name (e.g. ``"Ascend310P3"``), or "" when ACL is not active."""
     global _soc_name_cache

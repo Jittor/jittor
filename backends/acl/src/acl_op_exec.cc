@@ -548,8 +548,11 @@ namespace jittor
                 std::strcmp(cname, "Add") == 0 || std::strcmp(cname, "Sub") == 0
                 ? AclOpFunctions::QueryKind::Add : AclOpFunctions::QueryKind::Binary))
                 << "Wrong registered binary launcher signature:" << cname;
+        const bool double_eq = op->ns == ns_equal && op->is_op(op_ids::binary())
+            && acl_dense_double_equal(op->input(0), op->input(1), op->output(0));
         for (auto *input : op->inputs())
-            if (!acl_has_dtype(input->dtype()))
+            if (!acl_has_dtype(input->dtype())
+                && !(double_eq && (input == op->input(0) || input == op->input(1))))
                 return string(cname) + " does not support input dtype " + string(input->dtype().to_cstring());
         for (auto *output : op->outputs())
             if (!acl_has_dtype(output->dtype()))
@@ -811,8 +814,21 @@ namespace jittor
         });
     }
 
+    static bool acl_uses_uniform64(Op *op)
+    {
+        if (!matches_optional_op(op, op_id_random())) return false;
+        const auto *random = static_cast<RandomOp *>(op);
+        return random->type == ns_uniform && random->output->dtype() == ns_float64
+            && !random->gen;
+    }
+
     static void exec_acl_random(Op *op)
     {
+        if (acl_uses_uniform64(op))
+        {
+            exec_acl_uniform64(op->output(0));
+            return;
+        }
         auto _op = (RandomOp *)op;
         auto out = op->output(0);
         if (_op->gen) {
@@ -839,6 +855,7 @@ namespace jittor
 
     static unordered_map<string, std::function<void(Op *)>> acl_ops = {
         {"getitem", exec_native_acl_getitem},
+        {"where", [](Op* op) { NonzeroOpRunner().coordinates(op); }},
         {"tile_contraction", exec_acl_tile_contraction},
         {"reindex", exec_acl_reindex},
         {"reindex_reduce", exec_acl_reindex_reduce},
@@ -1491,6 +1508,9 @@ namespace jittor
         }
         else if (matches_optional_op(op, op_id_random()) || matches_optional_op(op, op_id_curand_random()))
         {
+            // This kernel writes binary64 bits directly, without a CANN
+            // floating-point descriptor. Other operations keep their checks.
+            if (acl_uses_uniform64(op)) return {};
             auto *random = static_cast<RandomOp *>(op);
             if (throw_invalid_variant)
                 USER_CHECK(random->type == ns_uniform || random->type == ns_normal)

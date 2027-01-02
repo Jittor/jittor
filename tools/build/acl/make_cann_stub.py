@@ -32,6 +32,7 @@ ACL_H = """#pragma once
 typedef int aclError;
 typedef int aclnnStatus;
 typedef void *aclrtStream;
+typedef enum aclrtLastErrLevel { ACL_RT_THREAD_LEVEL = 0 } aclrtLastErrLevel;
 typedef void *aclrtEvent;
 typedef void *aclrtContext;
 typedef void *aclmdlRI;
@@ -102,6 +103,7 @@ aclError aclrtMemcpy(void *dst, size_t destMax, const void *src, size_t count, a
 aclError aclrtMemcpyAsync(void *dst, size_t destMax, const void *src, size_t count,
                           aclrtMemcpyKind kind, aclrtStream stream);
 aclError aclrtMemsetAsync(void *devPtr, size_t maxCount, int32_t value, size_t count, aclrtStream stream);
+aclError aclrtPeekAtLastError(aclrtLastErrLevel level);
 aclError aclrtSynchronizeStream(aclrtStream stream);
 aclError aclrtCreateStream(aclrtStream *stream);
 aclError aclrtDestroyStream(aclrtStream stream);
