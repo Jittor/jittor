@@ -84,6 +84,7 @@ static constexpr const char* kSlotNames[kBackendOpSlotCount] = {
     "diag",
     "group_norm",
     "cross",
+    "linalg",
 };
 
 const std::unordered_map<string, BackendOpSlot>& slot_name_map() {
@@ -136,7 +137,7 @@ inline PyObject* dispatch_slot_fast(BackendOpSlot slot, PyObject* const* args, P
         if (PyErr_Occurred()) return nullptr;
         Py_RETURN_NONE;
     } catch (const std::exception& e) {
-        PyErr_SetString(PyExc_RuntimeError, e.what());
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(e), e.what());
         return nullptr;
     }
 }

@@ -109,7 +109,7 @@ static bool op_name_is_stream_aware_cuda(const char* n) {
         "fast_avg_pool", "fast_avg_pool_bwd", "fast_max_pool", "fast_max_pool_bwd",
         "fast_resize", "fast_resize_bwd", "fast_grid_sample", "fast_grid_sample_bwd",
         "fast_affine_grid", "fast_pad4d", "fast_pad4d_bwd",
-        "fast_dot", "fast_linalg_pair",
+        "fast_dot", "fast_linalg_pair", "fast_linalg",
     };
     for (const char* name : kAllowlist)
         if (std::strcmp(name, n) == 0) return true;

@@ -258,17 +258,17 @@ inline bool py_var_holder_precheck(PyObject* obj, VarHolder*& out_vh) {
 
 inline bool validate_cuda_vh_callback_free(
     VarHolder* vh, Var*& out_var, int& out_dev, bool& out_explicit_placement,
-    const DirectExecOptions& opts
+    const DirectExecOptions& opts, bool allow_pending = false
 ) {
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
     if (PREDICT_BRANCH_NOT_TAKEN(!vh || !vh->var)) return false;
     Var* v = vh->var;
     if (PREDICT_BRANCH_NOT_TAKEN(!var_targets_cuda_direct(v))) return false;
-    if (PREDICT_BRANCH_NOT_TAKEN(v->is_meta || v->borrowed_storage)) return false;
-    if (PREDICT_BRANCH_NOT_TAKEN(
-            !v->is_finished() || v->input() != nullptr || v->is_sharing())) {
+    if (PREDICT_BRANCH_NOT_TAKEN(v->is_meta || v->borrowed_storage || v->is_sharing()))
         return false;
-    }
+    const bool finished = v->is_finished();
+    if (PREDICT_BRANCH_NOT_TAKEN((!allow_pending && !finished) || (finished && v->input() != nullptr)))
+        return false;
     if (PREDICT_BRANCH_NOT_TAKEN(
             v->flag(VarFlags::_execution_failed)
             || v->flag(VarFlags::_is_swapped)
@@ -292,25 +292,22 @@ inline bool validate_cuda_vh_callback_free(
     if (PREDICT_BRANCH_NOT_TAKEN((v->size == 0) != (v->num == 0))) {
         return false;
     }
-    const int dev = v->device_id;
-    if (PREDICT_BRANCH_NOT_TAKEN(dev < 0 || dev >= 64 || dev >= get_device_count())) {
+    const int dev = finished ? v->device_id
+        : (v->placement.explicit_backend ? v->placement.device.index
+            : (v->device_id >= 0 ? v->device_id : current_device()));
+    if (PREDICT_BRANCH_NOT_TAKEN(dev < 0 || dev >= 64 || dev >= get_device_count()))
         return false;
-    }
     if (PREDICT_BRANCH_NOT_TAKEN(
-            v->placement.explicit_backend && v->placement.device.index != dev)) {
+            v->placement.explicit_backend
+            && (v->placement.device.index != dev
+                || (v->device_id >= 0 && v->device_id != dev))))
         return false;
-    }
-    if (v->size > 0) {
-        if (PREDICT_BRANCH_NOT_TAKEN(
-                !v->mem_ptr || !v->allocator || !v->allocator->is_cuda()
-                || v->allocator->device() != dev)) {
-            return false;
-        }
-    } else if (v->allocator) {
-        if (PREDICT_BRANCH_NOT_TAKEN(
-                !v->allocator->is_cuda() || v->allocator->device() != dev)) {
-            return false;
-        }
+    if (finished && PREDICT_BRANCH_NOT_TAKEN(
+            v->size > 0
+                ? (!v->mem_ptr || !v->allocator || !v->allocator->is_cuda()
+                    || v->allocator->device() != dev)
+                : (v->allocator && (!v->allocator->is_cuda() || v->allocator->device() != dev)))) {
+        return false;
     }
     if (opts.require_contiguous && PREDICT_BRANCH_NOT_TAKEN(!v->is_contiguous())) {
         return false;
@@ -351,11 +348,8 @@ inline bool validate_cuda_vh_callback_free(
     out_explicit_placement = v->placement.explicit_backend;
     return true;
 #else
-    (void)vh;
-    (void)out_var;
-    (void)out_dev;
-    (void)out_explicit_placement;
-    (void)opts;
+    (void)vh; (void)out_var; (void)out_dev; (void)out_explicit_placement;
+    (void)opts; (void)allow_pending;
     return false;
 #endif
 }

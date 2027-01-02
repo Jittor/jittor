@@ -352,5 +352,56 @@ class TestFastOpsSdpaScratchAndLinalg(unittest.TestCase):
                 jt.core._cuda_user_stream_destroy(dev, s_handle)
 
 
+    def test_native_reversible_freeze_linalg_preserves_grad(self):
+        """P0-1b: Under native autograd policy, reversible requires_grad=False must neither
+        pre-sync unfinished producers nor drop backward gradients or mark outputs stop_grad."""
+        eye2 = np.eye(3, dtype=np.float32) * 2.0
+        eye_inv = np.eye(3, dtype=np.float32) * 0.25
+        with jt.flag_scope(use_cuda=1):
+            # Case 1: freeze w after a = w * 2, invoke linalg.inv(a), then unfreeze w -> exact grad.
+            w1 = jt.array(eye2)
+            w1.sync()
+            a1 = w1 * 2.0
+            w1.requires_grad = False
+            y1 = jt.linalg.inv(a1)
+            self.assertFalse(y1.is_stop_grad())
+            w1.requires_grad = True
+            g1 = jt.grad(y1.sum(), w1)
+            np.testing.assert_allclose(
+                np.diag(g1.numpy()),
+                np.array([-0.125, -0.125, -0.125], dtype=np.float32),
+                rtol=1e-4,
+                atol=1e-4,
+            )
+            np.testing.assert_allclose(y1.numpy(), eye_inv, rtol=1e-4, atol=1e-4)
+
+            # Case 2: freeze intermediate a before linalg.inv(a) -> a stays unfinished and
+            # upstream producer w -> a remains differentiable after unfreezing a.
+            w2 = jt.array(eye2)
+            w2.sync()
+            a2 = w2 * 2.0
+            a2.requires_grad = False
+            self.assertFalse(a2.is_finished)
+            y2 = jt.linalg.inv(a2)
+            self.assertFalse(a2.is_finished)
+            self.assertFalse(y2.is_stop_grad())
+            a2.requires_grad = True
+            g2 = jt.grad((a2 + 1.0).sum(), w2)
+            np.testing.assert_allclose(
+                g2.numpy(), np.full((3, 3), 2.0, dtype=np.float32), rtol=1e-5, atol=1e-5
+            )
+            np.testing.assert_allclose(y2.numpy(), eye_inv, rtol=1e-4, atol=1e-4)
+
+            # Case 3: freeze w before a = w * 2 -> linalg.inv(a) must not pre-sync a or stop-grad y.
+            w3 = jt.array(eye2)
+            w3.sync()
+            w3.requires_grad = False
+            a3 = w3 * 2.0
+            self.assertFalse(a3.is_finished)
+            y3 = jt.linalg.inv(a3)
+            self.assertFalse(a3.is_finished)
+            self.assertFalse(y3.is_stop_grad())
+            np.testing.assert_allclose(y3.numpy(), eye_inv, rtol=1e-4, atol=1e-4)
+
 if __name__ == "__main__":
     unittest.main()

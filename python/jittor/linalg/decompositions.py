@@ -20,7 +20,7 @@ from ._helpers import (
 )
 from .results import SVD
 from jittor._runtime.dispatch import select_kernel
-from .solving import _solve_triangular, _try_cuda_eager_f32
+from .solving import _call_linalg_fn, _dispatch_linalg_backend, _solve_triangular
 
 _CUSOLVER_DISPATCH_COUNTS = {"cholesky_ex": 0, "svd": 0}
 _CUSOLVER_DTYPES = ("float32", "float64", "complex64", "complex128")
@@ -169,11 +169,9 @@ class _SVD(Function):
         # them in a complex dtype makes reduction/comparison operators fail.
         input_name = _jittor_dtype_name(xt.dtype)
         s_dtype = "float64" if input_name in ("float64", "complex128") else "float32"
-        eager = _try_cuda_eager_f32(jt, "_cuda_eager_svd_f32", xt, materialize=True)
-        if eager is not None:
-            self.u, self.s, self.v = eager
-            if _jittor_dtype_name(self.s.dtype).startswith("complex"):
-                self.s = self.s.real
+        res = _dispatch_linalg_backend(xt, None, 6)
+        if res is not None:
+            self.u, self.s, self.v = res
             return self.u, self.s, self.v
         m, n = xt.shape[-2:]
         k = min(m, n)
@@ -228,11 +226,7 @@ def _svd_reduced(x):
     live recursive call (see `inv`/`_Inv` in solving.py). Returns the raw
     ``(u, s, v)`` tuple.
     '''
-    import jittor as jt
-    eager = _try_cuda_eager_f32(jt, "_cuda_eager_svd_f32", x)
-    if eager is not None:
-        return eager
-    u, s, v = _SVD(x)(x)
+    u, s, v = _call_linalg_fn(_SVD(x), x)
     return u, s, v
 
 
@@ -879,11 +873,7 @@ def cholesky(x):
     :param x (...,M,M):
     :return: L (...,M,M).
     """
-    import jittor as jt
-    eager = _try_cuda_eager_f32(jt, "_cuda_eager_cholesky_f32", x)
-    if eager is not None:
-        return eager
-    return _Cholesky(x)(x)
+    return _call_linalg_fn(_Cholesky(x), x)
 
 
 @_host_lapack
@@ -908,9 +898,9 @@ class _Cholesky(Function):
 
     def execute(self, xt):
         import jittor as jt
-        eager = _try_cuda_eager_f32(jt, "_cuda_eager_cholesky_f32", xt, materialize=True)
-        if eager is not None:
-            self.L = eager
+        res = _dispatch_linalg_backend(xt, None, 4)
+        if res is not None:
+            self.L = res
             return self.L
         self.L = jt.numpy_code([xt.shape], [xt.dtype], [xt], _cholesky_forward)[0]
         return self.L
@@ -956,15 +946,7 @@ def qr(x, mode="reduced"):
         raise RuntimeError("linalg.qr: Expected a floating point or complex tensor as input")
     if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
         raise NotImplementedError("geqrf_cpu not implemented for low precision dtype")
-    import jittor as jt
-    mid = 0 if mode == "reduced" else (1 if mode == "complete" else 2)
-    eager = _try_cuda_eager_f32(jt, "_cuda_eager_qr_f32", x, mid)
-    if eager is not None:
-        q, r = eager
-        if q is None:
-            q = r.reshape((-1,))[:0]
-        return q, r
-    q, r = _QR(x, mode)(x)
+    q, r = _call_linalg_fn(_QR(x, mode), x)
     return q, r
 
 
@@ -1047,11 +1029,13 @@ class _QR(Function):
     def execute(self, xt):
         import jittor as jt
         mid = 0 if self.mode == "reduced" else (1 if self.mode == "complete" else 2)
-        eager = _try_cuda_eager_f32(jt, "_cuda_eager_qr_f32", xt, mid, materialize=True)
-        if eager is not None:
-            q, r = eager
-            self.r = r
-            self.q = r.reshape((-1,))[:0] if q is None else q
+        res = _dispatch_linalg_backend(xt, None, 5, mid)
+        if res is not None:
+            if mid == 2:
+                self.r = res
+                self.q = res.reshape((-1,))[:0]
+            else:
+                self.q, self.r = res
             return self.q, self.r
         m, n = xt.shape[-2:]
         batch = list(xt.shape[:-2])

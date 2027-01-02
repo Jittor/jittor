@@ -5,36 +5,12 @@
 // ***************************************************************
 #pragma once
 #include "core/common.h"
-#include "bindings/pyjt/py_converter.h"
 
 namespace jittor {
 
+// Register optional wheel-shipped CUDA library path for lazy dlopen
+// (kind: 0=cublas, 1=cudnn, 2=cusolver).
 // @pyjt(_cuda_eager_set_lib_path)
 void cuda_eager_set_lib_path(int kind, const string& path);
-
-// Native CUDA batched FP32 linalg entrypoints (shared-memory fast path +
-// lazy dlopen cuSOLVER fallback, zero CuPy dependency). Used by both
-// inference fast paths and autograd Function.execute() forward passes.
-
-// @pyjt(_cuda_eager_solve_f32)
-PyObject* cuda_eager_solve_f32(PyObject* A, PyObject* B, bool enable_grad_out = false);
-
-// @pyjt(_cuda_eager_inv_f32)
-PyObject* cuda_eager_inv_f32(PyObject* A, bool enable_grad_out = false);
-
-// @pyjt(_cuda_eager_det_f32)
-PyObject* cuda_eager_det_f32(PyObject* A, bool keep_2d_unit = true, bool enable_grad_out = false);
-
-// @pyjt(_cuda_eager_slogdet_f32)
-PyObject* cuda_eager_slogdet_f32(PyObject* A, bool keep_2d_unit = true, bool enable_grad_out = false);
-
-// @pyjt(_cuda_eager_cholesky_f32)
-PyObject* cuda_eager_cholesky_f32(PyObject* A, bool enable_grad_out = false);
-
-// @pyjt(_cuda_eager_qr_f32)
-PyObject* cuda_eager_qr_f32(PyObject* A, int mode_id = 0, bool enable_grad_out = false);
-
-// @pyjt(_cuda_eager_svd_f32)
-PyObject* cuda_eager_svd_f32(PyObject* A, bool enable_grad_out = false);
 
 } // namespace jittor
