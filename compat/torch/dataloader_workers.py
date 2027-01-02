@@ -1,4 +1,5 @@
 """CPU process prefetch for batches that contain frontend tensors."""
+import atexit
 import importlib
 import os
 import queue
@@ -13,6 +14,103 @@ import numpy as np
 
 from ._dataloader_ipc import decode_batch, receive_frame, send_frame
 from ..diagnostics import swallowed
+
+
+_FORKSERVER_ENV_KEYS = (
+    'JITTOR_HOME',
+    'JITTOR_SOURCE_ROOT',
+    'JITTOR_TORCH_CACHE_ROOT',
+    'JT_CUDA_KERNEL_MATH',
+    'JT_BACKEND',
+    'JT_BUILD_NVCC_PATH',
+    'nvcc_path',
+    'JT_USE_CUDA',
+    'use_cuda',
+    'CUDA_VISIBLE_DEVICES',
+    'JITTOR_TORCH_SHIM',
+    'LD_LIBRARY_PATH',
+    'HOME',
+    'TMPDIR',
+)
+_FORKSERVER_LOCK = threading.Lock()
+_FORKSERVER = None
+_FORKSERVER_KEY = None
+_FORKSERVER_PID = None
+_FORKSERVER_UNAVAILABLE_KEY = None
+_FORKSERVER_ATEXIT_REGISTERED = False
+
+
+def _forkserver_key(environment):
+    return (
+        os.getpid(),
+        sys.executable,
+        tuple((key, environment.get(key)) for key in _FORKSERVER_ENV_KEYS),
+    )
+
+
+def _shutdown_forkserver():
+    global _FORKSERVER, _FORKSERVER_KEY, _FORKSERVER_PID
+    with _FORKSERVER_LOCK:
+        server = _FORKSERVER
+        pid = _FORKSERVER_PID
+        _FORKSERVER = None
+        _FORKSERVER_KEY = None
+        _FORKSERVER_PID = None
+    if server is not None:
+        if pid == os.getpid():
+            server.close()
+        else:
+            server.detach_after_fork()
+
+
+def _forkserver_process(child_fd, environment):
+    """Spawn one fresh worker via a single-threaded CPU-only forkserver."""
+    global _FORKSERVER, _FORKSERVER_KEY, _FORKSERVER_PID
+    global _FORKSERVER_UNAVAILABLE_KEY, _FORKSERVER_ATEXIT_REGISTERED
+    server_environment = dict(environment)
+    server_environment['DISABLE_MULTIPROCESSING'] = '1'
+    server_environment['JT_USE_PARALLEL_OP_COMPILER'] = '0'
+    key = _forkserver_key(server_environment)
+    cwd = os.getcwd()
+    sys_path = list(sys.path)
+    with _FORKSERVER_LOCK:
+        if _FORKSERVER is not None and _FORKSERVER_PID != os.getpid():
+            _FORKSERVER.detach_after_fork()
+            _FORKSERVER = None
+            _FORKSERVER_KEY = None
+            _FORKSERVER_PID = None
+        if _FORKSERVER_UNAVAILABLE_KEY == key:
+            return None
+        from ._dataloader_forkserver import start_server
+        for attempt in range(2):
+            if _FORKSERVER is None or _FORKSERVER_KEY != key or not _FORKSERVER.is_alive():
+                if _FORKSERVER is not None:
+                    _FORKSERVER.close()
+                    _FORKSERVER = None
+                    _FORKSERVER_KEY = None
+                    _FORKSERVER_PID = None
+                server = start_server(server_environment)
+                if server is None:
+                    _FORKSERVER_UNAVAILABLE_KEY = key
+                    return None
+                _FORKSERVER = server
+                _FORKSERVER_KEY = key
+                _FORKSERVER_PID = os.getpid()
+                if not _FORKSERVER_ATEXIT_REGISTERED:
+                    atexit.register(_shutdown_forkserver)
+                    _FORKSERVER_ATEXIT_REGISTERED = True
+            try:
+                return _FORKSERVER.spawn(child_fd, cwd, sys_path, server_environment)
+            except (EOFError, OSError, RuntimeError) as error:
+                swallowed('DataLoader forkserver spawn', error,
+                          'restarting forkserver after channel failure')
+                _FORKSERVER.close()
+                _FORKSERVER = None
+                _FORKSERVER_KEY = None
+                _FORKSERVER_PID = None
+                if attempt == 1:
+                    raise
+    return None
 
 
 def supports_process_batch(value):
@@ -78,13 +176,22 @@ class ProcessPrefetch:
         self._worker_of_req = {}
         self._rr = 0
         environment = _worker_environment()
+        context = loader.multiprocessing_context
+        method = context.get_start_method() if hasattr(context, 'get_start_method') else context
+        use_forkserver = method is None and hasattr(os, 'fork')
         try:
             for worker_id in range(self._num_workers):
                 parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
                 try:
-                    process = subprocess.Popen(
-                        [sys.executable, '-m', 'jittor.compat.torch._dataloader_worker', str(child.fileno())],
-                        env=environment, pass_fds=[child.fileno()])
+                    process = None
+                    if use_forkserver:
+                        process = _forkserver_process(child.fileno(), environment)
+                        if process is None:
+                            use_forkserver = False
+                    if process is None:
+                        process = subprocess.Popen(
+                            [sys.executable, '-m', 'jittor.compat.torch._dataloader_worker', str(child.fileno())],
+                            env=environment, pass_fds=[child.fileno()])
                 except BaseException:
                     parent.close()
                     raise

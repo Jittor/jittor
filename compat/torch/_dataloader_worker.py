@@ -13,14 +13,16 @@ from ._dataloader_ipc import encode_batch, receive_frame, send_frame
 from ._dataloader_shared_memory import SharedMemoryPool
 
 
-def main():
+def main(channel_fd=None):
     import jittor as jt
     from .context import get_install_context
     from .installers import data as loader_api
     from .dataloader_workers import supports_process_batch
     torch = get_install_context(jt).target_namespace
     signal.signal(signal.SIGINT, signal.SIG_IGN)
-    channel = socket.socket(fileno=int(sys.argv[1]))
+    if channel_fd is None:
+        channel_fd = int(sys.argv[1])
+    channel = socket.socket(fileno=int(channel_fd))
     channel.set_inheritable(False)
     send_frame(channel, 'booted', None, os.getpid())
     worker_id = -1

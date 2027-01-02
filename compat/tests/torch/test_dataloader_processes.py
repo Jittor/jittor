@@ -1,12 +1,17 @@
 """CPU Tensor prefetch preserves order, lifetimes, errors and worker cleanup."""
-import os
-import time
 import gc
+import importlib
+import os
+import signal
 import socket
+import sys
+import time
 
 import numpy as np
 import pytest
 import torch
+from _helpers.child_process import run_python_child
+from jittor.compat.torch import dataloader_workers
 
 pytestmark = pytest.mark.skipif(
     not hasattr(os, 'memfd_create') or not hasattr(socket, 'SOCK_SEQPACKET'),
@@ -288,3 +293,103 @@ def test_persistent_workers_retire_an_abandoned_pass_before_restart():
         assert [batch['value'].numpy()[0, 0] for batch in later] == [6, 2, 4]
     finally:
         loader._iterator._shutdown()
+
+
+def test_nonpersistent_workers_restart_via_single_threaded_forkserver():
+    loader = torch.utils.data.DataLoader(ProcessSamples(), batch_size=3, num_workers=2)
+    first_iterator = iter(loader)
+    first = [next(first_iterator)]
+    first_processes = [process for _, process in first_iterator._process_pool.actors]
+    first_pids = {process.pid for process in first_processes}
+    first.extend(first_iterator)
+    assert all(process.poll() is not None for process in first_processes)
+
+    server = dataloader_workers._FORKSERVER
+    assert server is not None and server.is_alive()
+    status_path = f'/proc/{server.process.pid}/status'
+    if os.path.exists(status_path):
+        with open(status_path, 'r', encoding='utf-8') as handle:
+            threads = next(int(line.split()[1]) for line in handle if line.startswith('Threads:'))
+        assert threads == 1
+
+    second_iterator = iter(loader)
+    second = [next(second_iterator)]
+    second_processes = [process for _, process in second_iterator._process_pool.actors]
+    second_pids = {process.pid for process in second_processes}
+    second.extend(second_iterator)
+    assert all(process.poll() is not None for process in second_processes)
+    assert first_pids.isdisjoint(second_pids)
+    np.testing.assert_array_equal(first[0]['value'].numpy(), second[0]['value'].numpy())
+
+
+def test_forkserver_propagates_late_sys_path_and_cwd_updates(tmp_path, monkeypatch):
+    # Ensure a warm forkserver already exists before mutating sys.path and cwd.
+    list(torch.utils.data.DataLoader(ProcessSamples(), batch_size=3, num_workers=2))
+    assert dataloader_workers._FORKSERVER is not None
+
+    marker = tmp_path / 'cwd_marker.txt'
+    marker.write_text('late-cwd-ok', encoding='utf-8')
+    module_name = f'_late_forkserver_ds_{os.getpid()}'
+    (tmp_path / f'{module_name}.py').write_text(
+        'from pathlib import Path\n'
+        'import torch\n'
+        'class LateDataset(torch.utils.data.Dataset):\n'
+        '    def __len__(self): return 4\n'
+        '    def __getitem__(self, i):\n'
+        '        text = Path("cwd_marker.txt").read_text(encoding="utf-8")\n'
+        '        return {"idx": torch.tensor(i, dtype=torch.int64), "marker": text}\n',
+        encoding='utf-8',
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    try:
+        mod = importlib.import_module(module_name)
+        batches = list(torch.utils.data.DataLoader(mod.LateDataset(), batch_size=2, num_workers=2))
+        assert [batch['idx'].tolist() for batch in batches] == [[0, 1], [2, 3]]
+        assert all(batch['marker'] == ['late-cwd-ok', 'late-cwd-ok'] for batch in batches)
+    finally:
+        sys.modules.pop(module_name, None)
+
+
+def test_explicit_spawn_context_bypasses_forkserver():
+    dataloader_workers._shutdown_forkserver()
+    assert dataloader_workers._FORKSERVER is None
+    loader = torch.utils.data.DataLoader(
+        ProcessSamples(), batch_size=3, num_workers=2, multiprocessing_context='spawn'
+    )
+    batches = list(loader)
+    assert dataloader_workers._FORKSERVER is None
+    assert len(batches) == 3
+    np.testing.assert_array_equal(batches[0]['value'].numpy(), [[0, 1], [1, 2], [2, 3]])
+
+
+def test_forkserver_recovers_after_unexpected_server_exit():
+    list(torch.utils.data.DataLoader(ProcessSamples(), batch_size=3, num_workers=2))
+    server = dataloader_workers._FORKSERVER
+    assert server is not None
+    old_pid = server.process.pid
+    os.kill(old_pid, signal.SIGKILL)
+    server.process.wait(timeout=3.0)
+
+    batches = list(torch.utils.data.DataLoader(ProcessSamples(), batch_size=3, num_workers=2))
+    assert dataloader_workers._FORKSERVER is not None
+    assert dataloader_workers._FORKSERVER.process.pid != old_pid
+    np.testing.assert_array_equal(batches[0]['value'].numpy(), [[0, 1], [1, 2], [2, 3]])
+
+
+def test_cpu_only_import_stays_single_threaded():
+    if not os.path.exists('/proc/self/status'):
+        pytest.skip('Linux /proc/self/status required')
+    env = dataloader_workers._worker_environment()
+    env['DISABLE_MULTIPROCESSING'] = '1'
+    env['JT_USE_PARALLEL_OP_COMPILER'] = '0'
+    code = (
+        'import jittor as jt, torch\n'
+        'assert not torch.cuda.is_available()\n'
+        'assert int(jt.flags.use_cuda) == 0\n'
+        'with open("/proc/self/status", encoding="utf-8") as fh:\n'
+        '    threads = next(int(line.split()[1]) for line in fh if line.startswith("Threads:"))\n'
+        'assert threads == 1, f"expected 1 thread, got {threads}"\n'
+    )
+    result = run_python_child(['-c', code], env=env, inherit=False, merge_stderr=True)
+    assert result.returncode == 0, result.stdout

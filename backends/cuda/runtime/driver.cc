@@ -11,6 +11,7 @@
 #include "mem/mem_info.h"
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <exception>
@@ -29,7 +30,14 @@ bool cuda_indexed_storage_write(void*, const void*, size_t, const IndexedStorage
 namespace {
 int accelerator_count() {
     auto& count = runtime_device_state().device_count;
-    if (count == -1 && cudaGetDeviceCount(&count) != cudaSuccess) count = 0;
+    if (count == -1) {
+        const char* visible = std::getenv("CUDA_VISIBLE_DEVICES");
+        if (visible && visible[0] == '\0') {
+            count = 0;
+        } else if (cudaGetDeviceCount(&count) != cudaSuccess) {
+            count = 0;
+        }
+    }
     return count;
 }
 

@@ -77,11 +77,13 @@ void EventQueue::Worker::stop() {
 
 EXTERN_LIB void register_cleanup_callback(void (*cb)());
 
-EventQueue::Worker::Worker() : thread(&EventQueue::Worker::loop, this) {
+EventQueue::Worker::Worker() {
     // Registered through the locked accessor: this runs during static
     // initialisation, where a namespace-scope callback vector may not be
     // constructed yet. Only the process-global worker registers process exit
     // cleanup; local test instances shut down in their own destructor.
+    // The worker thread itself starts lazily on the first non-null run() so
+    // CPU-only processes on accelerator builds remain single-threaded.
     if (this == &event_queue.worker)
         register_cleanup_callback(&EventQueue::Worker::stop);
 }
