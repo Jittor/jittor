@@ -510,6 +510,37 @@ def setitem(x, slices, value):
     return x.assign(result)
 
 
+def reindex_affine(
+    x,
+    shape,
+    exprs,
+    params=(),
+    overflow_value=0.0,
+    overflow_conditions=(),
+):
+    """Parameterized affine reindex with runtime integer parameters ``@p0..@pK``."""
+    shape_list = [int(s) for s in shape]
+    expr_list = list(exprs)
+    cond_list = list(overflow_conditions)
+    param_list = [int(p) for p in params]
+    if param_list:
+        return x.reindex(
+            shape_list,
+            expr_list,
+            float(overflow_value),
+            cond_list,
+            [],
+            param_list,
+        )
+    return x.reindex(
+        shape_list,
+        expr_list,
+        float(overflow_value),
+        cond_list,
+        [],
+    )
+
+
 def install_var_indexing():
     """Install the native indexing layer before backend and Torch wrappers."""
     jt = _jt if _jt is not None else _jittor()
@@ -521,4 +552,11 @@ def install_var_indexing():
     jt.Var.__setitem__ = setitem
 
 
-__all__ = ["getitem", "install_var_indexing", "setitem", "var_getitem", "var_setitem"]
+__all__ = [
+    "getitem",
+    "install_var_indexing",
+    "reindex_affine",
+    "setitem",
+    "var_getitem",
+    "var_setitem",
+]

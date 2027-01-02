@@ -17,6 +17,7 @@
 #include "runtime/device.h"
 #include "runtime/tier0_ops.h"
 #include "stream_compat.h"
+#include "type/philox_compute.h"
 
 namespace jittor {
 namespace {
@@ -1578,6 +1579,102 @@ static inline bool try_launch_tier0_broadcast_vec(const void* x, void* z, const 
     return true;
 }
 
+static_assert(sizeof(T0ReindexMeta) <= 2048, "T0ReindexMeta must fit safely in CUDA kernel params");
+
+__global__ void k_philox(T0DType ty, void* y, T0PhiloxMeta meta) {
+    int32_t stride = gridDim.x * blockDim.x;
+    for (int32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < meta.num; i += stride) {
+        uint64_t idx = static_cast<uint64_t>(i);
+        if (meta.dist == 0) {
+            if (ty == T0DType::F64) {
+                static_cast<double*>(y)[i] = philox_uniform_f64(meta.seed, meta.offset, idx);
+            } else if (ty == T0DType::F16) {
+                static_cast<__half*>(y)[i] = __float2half_rn(philox_uniform_f16_f32(meta.seed, meta.offset, idx));
+            } else if (ty == T0DType::BF16) {
+                static_cast<__nv_bfloat16*>(y)[i] = __float2bfloat16_rn(philox_uniform_bf16_f32(meta.seed, meta.offset, idx));
+            } else {
+                t0_store_f32(y, i, ty, philox_uniform_f32(meta.seed, meta.offset, idx));
+            }
+        } else if (meta.dist == 1) {
+            if (ty == T0DType::F64) {
+                static_cast<double*>(y)[i] = philox_normal_f64(meta.seed, meta.offset, idx);
+            } else {
+                t0_store_f32(y, i, ty, philox_normal_f32(meta.seed, meta.offset, idx));
+            }
+        } else {
+            int v = philox_bernoulli_i32(meta.seed, meta.offset, idx, meta.param);
+            t0_store_i64(y, i, ty, static_cast<int64_t>(v));
+        }
+    }
+}
+
+__global__ void k_reindex_affine(T0DType tx, const void* x, void* y, T0ReindexMeta meta) {
+    int32_t stride = gridDim.x * blockDim.x;
+    for (int32_t yid = blockIdx.x * blockDim.x + threadIdx.x; yid < meta.y_num; yid += stride) {
+        int32_t coord[T0ReindexMeta::kMaxRank];
+        const uint32_t uidx = static_cast<uint32_t>(yid);
+        for (int32_t d = 0; d < meta.y_rank; ++d) {
+            uint32_t c;
+            if (meta.y_rank == 1) c = uidx;
+            else if (d == 0) c = t0_udiv(uidx, static_cast<uint32_t>(meta.y_above[0]), meta.y_above_recip[0]);
+            else if (d == meta.y_rank - 1) c = t0_umod(uidx, static_cast<uint32_t>(meta.y_shape[d]), meta.y_shape_recip[d]);
+            else {
+                uint32_t q = t0_udiv(uidx, static_cast<uint32_t>(meta.y_above[d]), meta.y_above_recip[d]);
+                c = t0_umod(q, static_cast<uint32_t>(meta.y_shape[d]), meta.y_shape_recip[d]);
+            }
+            coord[d] = static_cast<int32_t>(c);
+        }
+        bool overflow = false;
+        int64_t xid = 0;
+        for (int32_t s = 0; s < meta.x_rank; ++s) {
+            int64_t ix = meta.idx_const[s];
+            for (int32_t d = 0; d < meta.y_rank; ++d)
+                ix += meta.idx_coeff[s][d] * static_cast<int64_t>(coord[d]);
+            if (meta.wrap_neg && ix < 0) ix += static_cast<int64_t>(meta.x_shape[s]);
+            if (ix < 0 || ix >= static_cast<int64_t>(meta.x_shape[s])) {
+                overflow = true;
+                break;
+            }
+            xid += ix * static_cast<int64_t>(meta.x_stride[s]);
+        }
+        for (int32_t c = 0; !overflow && c < meta.num_conds; ++c) {
+            int64_t val = meta.cond_const[c];
+            for (int32_t d = 0; d < meta.y_rank; ++d)
+                val += meta.cond_coeff[c][d] * static_cast<int64_t>(coord[d]);
+            switch (meta.cond_op[c]) {
+                case 0: overflow = (val < 0); break;
+                case 1: overflow = (val <= 0); break;
+                case 2: overflow = (val > 0); break;
+                case 3: overflow = (val >= 0); break;
+                case 4: overflow = (val == 0); break;
+                case 5: overflow = (val != 0); break;
+                default: break;
+            }
+        }
+        if (overflow) {
+            t0_store_f64(y, yid, tx, meta.overflow_value);
+        } else {
+            int32_t xi = static_cast<int32_t>(xid);
+            switch (tx) {
+                case T0DType::BOOL:
+                case T0DType::I8:
+                case T0DType::U8:
+                    static_cast<uint8_t*>(y)[yid] = static_cast<const uint8_t*>(x)[xi]; break;
+                case T0DType::F16:
+                case T0DType::BF16:
+                    static_cast<uint16_t*>(y)[yid] = static_cast<const uint16_t*>(x)[xi]; break;
+                case T0DType::F32:
+                case T0DType::I32:
+                    static_cast<uint32_t*>(y)[yid] = static_cast<const uint32_t*>(x)[xi]; break;
+                case T0DType::F64:
+                case T0DType::I64:
+                    static_cast<uint64_t*>(y)[yid] = static_cast<const uint64_t*>(x)[xi]; break;
+                default: break;
+            }
+        }
+    }
+}
+
 } // namespace
 
 void cuda_tier0_fill_scalar(void* dst, int dsize, uint64_t raw_bytes, int32_t count) {
@@ -1753,6 +1850,19 @@ void cuda_tier0_reduce(T0ReduceOp op, T0DType tx, T0DType ty,
             k_reduce_thread<<<choose_blocks(meta.out_num), 256, 0, stream>>>(op, tx, ty, x, y, meta);
         }
     }
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_tier0_philox(T0DType ty, void* y, const T0PhiloxMeta& meta) {
+    if (meta.num <= 0) return;
+    k_philox<<<choose_blocks(meta.num), 256, 0, tier0_stream()>>>(ty, y, meta);
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_tier0_reindex_affine(T0DType tx, const void* x, void* y,
+                               const T0ReindexMeta& meta) {
+    if (meta.y_num <= 0) return;
+    k_reindex_affine<<<choose_blocks(meta.y_num), 256, 0, tier0_stream()>>>(tx, x, y, meta);
     checkCudaErrors(cudaGetLastError());
 }
 

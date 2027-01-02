@@ -20,6 +20,7 @@ struct ReindexOp : Op {
     vector<Var*> extras;
     bool wrap_neg = false;
     bool check_bounds = false;
+    vector<int64> params;
     /** 
     Reindex Operator is a one-to-many map operator.
     It performs equivalent Python-pseudo implementation below::
@@ -92,11 +93,15 @@ struct ReindexOp : Op {
             return y, yy
      */
     ReindexOp(Var* x, NanoVector shape, vector<string>&& indexes, float64 overflow_value=0, vector<string>&& overflow_conditions={}, vector<Var*>&& extras={});
+    ReindexOp(Var* x, NanoVector shape, vector<string>&& indexes, float64 overflow_value, vector<string>&& overflow_conditions, vector<Var*>&& extras, vector<int64>&& params);
+    ReindexOp(Var* x, NanoVector shape, vector<string>&& indexes, vector<int64>&& params, float64 overflow_value=0, vector<string>&& overflow_conditions={}, vector<Var*>&& extras={});
     /** Alias x.reindex([i,j,k]) -> 
         x.reindex(i.shape, ['@e0(...)','@e1(...)','@e2(...)',], extras=[i,j,k])
      */
     // @pybind(reindex,reindex_var)
     ReindexOp(Var* x, vector<Var*>&& indexes, float64 overflow_value=0, vector<string>&& overflow_conditions={});
+
+    static int64 get_param(Op* op, int i);
 
     
     const char* name() const override { return "reindex"; }

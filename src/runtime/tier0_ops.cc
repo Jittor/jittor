@@ -39,7 +39,9 @@
 #include "ops/composite/array_op.h"
 #include "ops/composite/op_dispatch.h"
 #include "ops/op_register.h"
+#include "ops/philox_op.h"
 #include "ops/reduce_op.h"
+#include "ops/reindex_op.h"
 #include "ops/ternary_op.h"
 #include "ops/unary_op.h"
 #include "runtime/backend.h"
@@ -52,6 +54,7 @@
 #include "type/cpu_math.h"
 #include "type/floor_divide_compute.h"
 #include "type/minmax_compute.h"
+#include "type/philox_compute.h"
 #include "utils/flags.h"
 #include "utils/str_utils.h"
 
@@ -211,6 +214,341 @@ static bool var_bounds_ok(Var* v) {
     return true;
 }
 
+static inline uint32_t t0_recip_early(int32_t v) {
+    return v > 0 ? (0xffffffffu / static_cast<uint32_t>(v)) : 0u;
+}
+
+namespace {
+
+struct T0AffineForm {
+    int64_t constant = 0;
+    int64_t coeff[T0ReindexMeta::kMaxRank] = {};
+
+    bool is_const(int y_rank) const {
+        for (int d = 0; d < y_rank; ++d)
+            if (coeff[d] != 0) return false;
+        return true;
+    }
+};
+
+static inline bool t0_i64_add(__int128 a, __int128 b, int64_t& out) {
+    __int128 s = a + b;
+    if (s < std::numeric_limits<int64_t>::min() || s > std::numeric_limits<int64_t>::max())
+        return false;
+    out = static_cast<int64_t>(s);
+    return true;
+}
+
+static inline bool t0_i64_mul(__int128 a, __int128 b, int64_t& out) {
+    __int128 p = a * b;
+    if (p < std::numeric_limits<int64_t>::min() || p > std::numeric_limits<int64_t>::max())
+        return false;
+    out = static_cast<int64_t>(p);
+    return true;
+}
+
+class T0AffineExprParser {
+    const std::string& text;
+    const ReindexOp* rop;
+    int y_rank;
+    int x_rank;
+    size_t pos = 0;
+
+    void skip_ws() {
+        while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos]))) ++pos;
+    }
+
+    bool parse_uint_token(int& out) {
+        size_t start = pos;
+        int64_t val = 0;
+        while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+            val = val * 10 + (text[pos++] - '0');
+            if (val > 1000000) return false;
+        }
+        if (pos == start) return false;
+        if (pos - start > 1 && text[start] == '0') return false;
+        if (pos < text.size() && (std::isalnum(static_cast<unsigned char>(text[pos])) || text[pos] == '_'))
+            return false;
+        out = static_cast<int>(val);
+        return true;
+    }
+
+    bool parse_atom(T0AffineForm& out, int depth) {
+        if (depth > 32) return false;
+        skip_ws();
+        if (pos >= text.size()) return false;
+        char c = text[pos];
+        if (c == '(') {
+            ++pos;
+            if (!parse_add(out, depth + 1)) return false;
+            skip_ws();
+            if (pos >= text.size() || text[pos] != ')') return false;
+            ++pos;
+            return true;
+        }
+        if (c == '+' || c == '-') {
+            ++pos;
+            if (!parse_atom(out, depth + 1)) return false;
+            if (c == '-') {
+                if (!t0_i64_mul(-1, out.constant, out.constant)) return false;
+                for (int d = 0; d < y_rank; ++d)
+                    if (!t0_i64_mul(-1, out.coeff[d], out.coeff[d])) return false;
+            }
+            return true;
+        }
+        if (c == '@') {
+            ++pos;
+            if (pos >= text.size() || text[pos] != 'p') return false;
+            ++pos;
+            int pidx = -1;
+            if (!parse_uint_token(pidx)) return false;
+            if (pidx < 0 || static_cast<size_t>(pidx) >= rop->params.size()) return false;
+            out = T0AffineForm{};
+            out.constant = rop->params[pidx];
+            return true;
+        }
+        if (c == 'i') {
+            ++pos;
+            int dim = -1;
+            if (!parse_uint_token(dim)) return false;
+            if (dim < 0 || dim >= y_rank) return false;
+            out = T0AffineForm{};
+            out.coeff[dim] = 1;
+            return true;
+        }
+        if (text.compare(pos, 6, "xshape") == 0) {
+            pos += 6;
+            int dim = -1;
+            if (!parse_uint_token(dim)) return false;
+            if (dim < 0 || dim >= x_rank) return false;
+            out = T0AffineForm{};
+            out.constant = rop->x->shape[dim];
+            return true;
+        }
+        if (text.compare(pos, 6, "yshape") == 0) {
+            pos += 6;
+            int dim = -1;
+            if (!parse_uint_token(dim)) return false;
+            if (dim < 0 || dim >= y_rank) return false;
+            out = T0AffineForm{};
+            out.constant = rop->y->shape[dim];
+            return true;
+        }
+        if (c >= '0' && c <= '9') {
+            size_t start = pos;
+            __int128 val = 0;
+            while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+                val = val * 10 + (text[pos++] - '0');
+                if (val > std::numeric_limits<int64_t>::max()) return false;
+            }
+            if (pos - start > 1 && text[start] == '0') return false;
+            if (pos < text.size() && (std::isalnum(static_cast<unsigned char>(text[pos])) || text[pos] == '_'))
+                return false;
+            out = T0AffineForm{};
+            out.constant = static_cast<int64_t>(val);
+            return true;
+        }
+        return false;
+    }
+
+    bool parse_mul(T0AffineForm& lhs, int depth) {
+        if (!parse_atom(lhs, depth + 1)) return false;
+        while (true) {
+            skip_ws();
+            if (pos >= text.size() || text[pos] != '*') return true;
+            ++pos;
+            T0AffineForm rhs;
+            if (!parse_atom(rhs, depth + 1)) return false;
+            bool lc = lhs.is_const(y_rank);
+            bool rc = rhs.is_const(y_rank);
+            if (!lc && !rc) return false;
+            if (lc) {
+                int64_t k = lhs.constant;
+                if (!t0_i64_mul(k, rhs.constant, rhs.constant)) return false;
+                for (int d = 0; d < y_rank; ++d)
+                    if (!t0_i64_mul(k, rhs.coeff[d], rhs.coeff[d])) return false;
+                lhs = rhs;
+            } else {
+                int64_t k = rhs.constant;
+                if (!t0_i64_mul(k, lhs.constant, lhs.constant)) return false;
+                for (int d = 0; d < y_rank; ++d)
+                    if (!t0_i64_mul(k, lhs.coeff[d], lhs.coeff[d])) return false;
+            }
+        }
+    }
+
+    bool parse_add(T0AffineForm& lhs, int depth) {
+        if (!parse_mul(lhs, depth + 1)) return false;
+        while (true) {
+            skip_ws();
+            if (pos >= text.size() || (text[pos] != '+' && text[pos] != '-')) return true;
+            char op = text[pos++];
+            T0AffineForm rhs;
+            if (!parse_mul(rhs, depth + 1)) return false;
+            int64_t sign = (op == '+') ? 1 : -1;
+            int64_t rconst = 0;
+            if (!t0_i64_mul(sign, rhs.constant, rconst)) return false;
+            if (!t0_i64_add(lhs.constant, rconst, lhs.constant)) return false;
+            for (int d = 0; d < y_rank; ++d) {
+                int64_t rc = 0;
+                if (!t0_i64_mul(sign, rhs.coeff[d], rc)) return false;
+                if (!t0_i64_add(lhs.coeff[d], rc, lhs.coeff[d])) return false;
+            }
+        }
+    }
+
+public:
+    T0AffineExprParser(const std::string& t, const ReindexOp* r)
+        : text(t), rop(r), y_rank((int)r->y->shape.size()), x_rank((int)r->x->shape.size()) {}
+
+    bool parse_full(T0AffineForm& out) {
+        if (text.size() > 512) return false;
+        if (!parse_add(out, 0)) return false;
+        skip_ws();
+        return pos == text.size();
+    }
+};
+
+static std::string t0_strip_outer_parens(std::string s) {
+    auto trim = [](const std::string& x) -> std::string {
+        size_t a = 0, b = x.size();
+        while (a < b && std::isspace(static_cast<unsigned char>(x[a]))) ++a;
+        while (b > a && std::isspace(static_cast<unsigned char>(x[b - 1]))) --b;
+        return x.substr(a, b - a);
+    };
+    s = trim(s);
+    while (s.size() >= 2 && s.front() == '(' && s.back() == ')') {
+        int depth = 0;
+        bool wraps = true;
+        for (size_t i = 0; i + 1 < s.size(); ++i) {
+            if (s[i] == '(') ++depth;
+            else if (s[i] == ')') --depth;
+            if (depth == 0) { wraps = false; break; }
+        }
+        if (!wraps) break;
+        s = trim(s.substr(1, s.size() - 2));
+    }
+    return s;
+}
+
+static bool parse_tier0_affine_cond(const std::string& expr, const ReindexOp* rop, T0ReindexMeta& meta) {
+    std::string s = t0_strip_outer_parens(expr);
+    if (s.empty() || s.size() > 512) return false;
+    // Split on top-level `||` (reject `&&` and `!`)
+    int depth = 0;
+    size_t start = 0;
+    std::vector<std::string> clauses;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '(') ++depth;
+        else if (s[i] == ')') { --depth; if (depth < 0) return false; }
+        else if (depth == 0 && i + 1 < s.size() && s[i] == '|' && s[i + 1] == '|') {
+            clauses.push_back(s.substr(start, i - start));
+            i += 1;
+            start = i + 1;
+        }
+    }
+    if (depth != 0) return false;
+    clauses.push_back(s.substr(start));
+
+    for (auto& raw_clause : clauses) {
+        if (meta.num_conds >= T0ReindexMeta::kMaxConds) return false;
+        std::string c = t0_strip_outer_parens(raw_clause);
+        if (c.empty()) return false;
+        int d2 = 0;
+        int op_kind = -1;
+        size_t op_pos = std::string::npos;
+        size_t op_len = 0;
+        for (size_t i = 0; i < c.size(); ++i) {
+            if (c[i] == '(') ++d2;
+            else if (c[i] == ')') { --d2; if (d2 < 0) return false; }
+            else if (d2 == 0) {
+                if (i + 1 < c.size() && c[i] == '&' && c[i + 1] == '&') return false;
+                int k = -1;
+                size_t len = 0;
+                if (i + 1 < c.size()) {
+                    if (c[i] == '<' && c[i + 1] == '=') { k = 1; len = 2; }
+                    else if (c[i] == '>' && c[i + 1] == '=') { k = 3; len = 2; }
+                    else if (c[i] == '=' && c[i + 1] == '=') { k = 4; len = 2; }
+                    else if (c[i] == '!' && c[i + 1] == '=') { k = 5; len = 2; }
+                }
+                if (k < 0) {
+                    if (c[i] == '<') { k = 0; len = 1; }
+                    else if (c[i] == '>') { k = 2; len = 1; }
+                    else if (c[i] == '!') return false;
+                }
+                if (k >= 0) {
+                    if (op_kind >= 0) return false; // chained comparison
+                    op_kind = k;
+                    op_pos = i;
+                    op_len = len;
+                    i += len - 1;
+                }
+            }
+        }
+        if (op_kind < 0) return false;
+        std::string lhs_s = c.substr(0, op_pos);
+        std::string rhs_s = c.substr(op_pos + op_len);
+        T0AffineForm lhs, rhs;
+        if (!T0AffineExprParser(lhs_s, rop).parse_full(lhs)) return false;
+        if (!T0AffineExprParser(rhs_s, rop).parse_full(rhs)) return false;
+        int idx = meta.num_conds++;
+        int64_t neg_rc = 0;
+        if (!t0_i64_mul(-1, rhs.constant, neg_rc)) return false;
+        if (!t0_i64_add(lhs.constant, neg_rc, meta.cond_const[idx])) return false;
+        for (int d = 0; d < meta.y_rank; ++d) {
+            int64_t neg_r = 0;
+            if (!t0_i64_mul(-1, rhs.coeff[d], neg_r)) return false;
+            if (!t0_i64_add(lhs.coeff[d], neg_r, meta.cond_coeff[idx][d])) return false;
+        }
+        meta.cond_op[idx] = static_cast<uint8_t>(op_kind);
+    }
+    return true;
+}
+
+static bool parse_tier0_affine_reindex(ReindexOp* rop, T0ReindexMeta& meta) {
+    if (!rop || !rop->extras.empty() || rop->check_bounds) return false;
+    if (!var_bounds_ok(rop->x) || !var_bounds_ok(rop->y) || !rop->y->is_contiguous()) return false;
+    const int x_rank = (int)rop->x->shape.size();
+    const int y_rank = (int)rop->y->shape.size();
+    if (x_rank <= 0 || x_rank > T0ReindexMeta::kMaxRank || y_rank <= 0 || y_rank > T0ReindexMeta::kMaxRank)
+        return false;
+    if ((int)rop->indexes.size() != x_rank) return false;
+    if (rop->overflow_conditions.size() > T0ReindexMeta::kMaxConds) return false;
+
+    meta = T0ReindexMeta{};
+    meta.x_rank = x_rank;
+    meta.y_rank = y_rank;
+    meta.y_num = (int32_t)rop->y->num;
+    meta.wrap_neg = rop->wrap_neg ? 1 : 0;
+    meta.overflow_value = rop->overflow_value;
+    for (int s = 0; s < x_rank; ++s) {
+        meta.x_shape[s] = (int32_t)rop->x->shape[s];
+        meta.x_stride[s] = (int32_t)rop->x->storage_stride((uint)s);
+    }
+    for (int d = 0; d < y_rank; ++d) {
+        meta.y_shape[d] = (int32_t)rop->y->shape[d];
+        meta.y_shape_recip[d] = t0_recip_early(meta.y_shape[d]);
+    }
+    int32_t acc = 1;
+    for (int d = y_rank - 1; d >= 0; --d) {
+        meta.y_above[d] = acc;
+        meta.y_above_recip[d] = t0_recip_early(acc);
+        acc *= meta.y_shape[d];
+    }
+    for (int s = 0; s < x_rank; ++s) {
+        T0AffineForm f;
+        if (!T0AffineExprParser(rop->indexes[s], rop).parse_full(f)) return false;
+        meta.idx_const[s] = f.constant;
+        for (int d = 0; d < y_rank; ++d) meta.idx_coeff[s][d] = f.coeff[d];
+    }
+    for (const auto& cond_s : rop->overflow_conditions) {
+        if (!parse_tier0_affine_cond(cond_s, rop, meta)) return false;
+    }
+    return true;
+}
+
+} // namespace
+
 static bool subop_supported(Op* op, BackendId backend) {
     if (!op) return false;
     if (!op->codegen().extra_flags.empty()) return false;
@@ -220,8 +558,18 @@ static bool subop_supported(Op* op, BackendId backend) {
     static const OpId id_ternary = get_op_id("ternary");
     static const OpId id_broadcast = get_op_id("broadcast_to");
     static const OpId id_reduce = get_op_id("reduce");
+    static const OpId id_philox = get_op_id("philox");
+    static const OpId id_reindex = op_ids::reindex();
 
     OpId oid = op->type_id();
+    if (oid == id_philox) {
+        auto* pop = static_cast<PhiloxOp*>(op);
+        return var_bounds_ok(pop->y) && pop->y->is_contiguous();
+    }
+    if (oid == id_reindex) {
+        T0ReindexMeta dummy;
+        return parse_tier0_affine_reindex(static_cast<ReindexOp*>(op), dummy);
+    }
     if (oid == id_array) {
         auto* aop = static_cast<ArrayOp*>(op);
         return aop->output->num == 1 && aop->host_value_known() && var_bounds_ok(aop->output);
@@ -1144,6 +1492,95 @@ static void cpu_tier0_reduce(T0ReduceOp op, T0DType tx, T0DType ty,
     }
 }
 
+static void cpu_tier0_philox(T0DType ty, void* y, const T0PhiloxMeta& m) {
+    if (m.num <= 0) return;
+    for (int32_t i = 0; i < m.num; ++i) {
+        uint64_t idx = static_cast<uint64_t>(i);
+        if (m.dist == 0) {
+            if (ty == T0DType::F64) {
+                static_cast<double*>(y)[i] = philox_uniform_f64(m.seed, m.offset, idx);
+            } else if (ty == T0DType::F16) {
+                static_cast<uint16_t*>(y)[i] = cpu_f32_to_f16(philox_uniform_f16_f32(m.seed, m.offset, idx));
+            } else if (ty == T0DType::BF16) {
+                static_cast<uint16_t*>(y)[i] = cpu_f32_to_bf16(philox_uniform_bf16_f32(m.seed, m.offset, idx));
+            } else {
+                cpu_store_f32(y, i, ty, philox_uniform_f32(m.seed, m.offset, idx));
+            }
+        } else if (m.dist == 1) {
+            if (ty == T0DType::F64) {
+                static_cast<double*>(y)[i] = philox_normal_f64(m.seed, m.offset, idx);
+            } else {
+                cpu_store_f32(y, i, ty, philox_normal_f32(m.seed, m.offset, idx));
+            }
+        } else {
+            int v = philox_bernoulli_i32(m.seed, m.offset, idx, m.param);
+            cpu_store_i64(y, i, ty, static_cast<int64_t>(v));
+        }
+    }
+}
+
+static void cpu_tier0_reindex_affine(T0DType tx, const void* x, void* y,
+                                     const T0ReindexMeta& m) {
+    if (m.y_num <= 0) return;
+    for (int32_t yid = 0; yid < m.y_num; ++yid) {
+        int32_t coord[T0ReindexMeta::kMaxRank];
+        for (int32_t d = 0; d < m.y_rank; ++d) {
+            if (m.y_rank == 1) coord[d] = yid;
+            else if (d == 0) coord[d] = yid / m.y_above[0];
+            else if (d == m.y_rank - 1) coord[d] = yid % m.y_shape[d];
+            else coord[d] = (yid / m.y_above[d]) % m.y_shape[d];
+        }
+        bool overflow = false;
+        int64_t xid = 0;
+        for (int32_t s = 0; s < m.x_rank; ++s) {
+            int64_t ix = m.idx_const[s];
+            for (int32_t d = 0; d < m.y_rank; ++d)
+                ix += m.idx_coeff[s][d] * static_cast<int64_t>(coord[d]);
+            if (m.wrap_neg && ix < 0) ix += static_cast<int64_t>(m.x_shape[s]);
+            if (ix < 0 || ix >= static_cast<int64_t>(m.x_shape[s])) {
+                overflow = true;
+                break;
+            }
+            xid += ix * static_cast<int64_t>(m.x_stride[s]);
+        }
+        for (int32_t c = 0; !overflow && c < m.num_conds; ++c) {
+            int64_t val = m.cond_const[c];
+            for (int32_t d = 0; d < m.y_rank; ++d)
+                val += m.cond_coeff[c][d] * static_cast<int64_t>(coord[d]);
+            switch (m.cond_op[c]) {
+                case 0: overflow = (val < 0); break;
+                case 1: overflow = (val <= 0); break;
+                case 2: overflow = (val > 0); break;
+                case 3: overflow = (val >= 0); break;
+                case 4: overflow = (val == 0); break;
+                case 5: overflow = (val != 0); break;
+                default: break;
+            }
+        }
+        if (overflow) {
+            cpu_store_f64(y, yid, tx, m.overflow_value);
+        } else {
+            int32_t xi = static_cast<int32_t>(xid);
+            switch (tx) {
+                case T0DType::BOOL:
+                case T0DType::I8:
+                case T0DType::U8:
+                    static_cast<uint8_t*>(y)[yid] = static_cast<const uint8_t*>(x)[xi]; break;
+                case T0DType::F16:
+                case T0DType::BF16:
+                    static_cast<uint16_t*>(y)[yid] = static_cast<const uint16_t*>(x)[xi]; break;
+                case T0DType::F32:
+                case T0DType::I32:
+                    static_cast<uint32_t*>(y)[yid] = static_cast<const uint32_t*>(x)[xi]; break;
+                case T0DType::F64:
+                case T0DType::I64:
+                    static_cast<uint64_t*>(y)[yid] = static_cast<const uint64_t*>(x)[xi]; break;
+                default: break;
+            }
+        }
+    }
+}
+
 // =========================================================================
 // Unified Single Sub-Op Tier-0 Dispatch (CPU or CUDA)
 // =========================================================================
@@ -1262,9 +1699,44 @@ static void execute_tier0_subop(
     static const OpId id_ternary = get_op_id("ternary");
     static const OpId id_broadcast = get_op_id("broadcast_to");
     static const OpId id_reduce = get_op_id("reduce");
+    static const OpId id_philox = get_op_id("philox");
+    static const OpId id_reindex = op_ids::reindex();
 
     const bool is_cuda = (backend == BackendId::Cuda);
     OpId oid = op->type_id();
+
+    if (oid == id_philox) {
+        auto* pop = static_cast<PhiloxOp*>(op);
+        if (pop->y->num <= 0) return;
+        T0PhiloxMeta meta{};
+        meta.seed = pop->seed;
+        meta.offset = pop->offset;
+        meta.param = pop->param;
+        meta.num = (int32_t)pop->y->num;
+        meta.dist = pop->dist;
+        T0DType ty = to_t0_dtype(pop->y->dtype());
+        void* yp = pop->y->mem_ptr;
+        if (!is_cuda) cpu_tier0_philox(ty, yp, meta);
+#if defined(IS_CUDA) && !defined(IS_COREX)
+        else cuda_tier0_philox(ty, yp, meta);
+#endif
+        return;
+    }
+
+    if (oid == id_reindex) {
+        auto* rop = static_cast<ReindexOp*>(op);
+        T0ReindexMeta meta{};
+        CHECK(parse_tier0_affine_reindex(rop, meta));
+        if (meta.y_num <= 0) return;
+        T0DType tx = to_t0_dtype(rop->x->dtype());
+        const void* xp = rop->x->ptr<void>();
+        void* yp = rop->y->mem_ptr;
+        if (!is_cuda) cpu_tier0_reindex_affine(tx, xp, yp, meta);
+#if defined(IS_CUDA) && !defined(IS_COREX)
+        else cuda_tier0_reindex_affine(tx, xp, yp, meta);
+#endif
+        return;
+    }
 
     if (oid == id_array) {
         auto* aop = static_cast<ArrayOp*>(op);
@@ -2121,9 +2593,11 @@ bool tier0_try_execute_fused(FusedOp* fop, JK& jk) {
     // Collect external input addresses and allocation identities to guard against
     // reuse_dying_inputs aliasing (including strided/view overlap and reductions).
     static const OpId id_reduce = get_op_id("reduce");
+    static const OpId id_reindex = op_ids::reindex();
     bool check_alias = fop->ops.size() > 1;
     if (!check_alias) {
-        if (fop->ops[0]->type_id() == id_reduce) check_alias = true;
+        if (fop->ops[0]->type_id() == id_reduce || fop->ops[0]->type_id() == id_reindex)
+            check_alias = true;
         else {
             for (const auto& vi : fop->vars) {
                 if (vi.type == 0 && !vi.var->is_contiguous()) { check_alias = true; break; }

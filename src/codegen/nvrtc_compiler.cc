@@ -48,6 +48,7 @@
 #include "ops/composite/fuse_transpose_op.h"
 #include "ops/composite/index_op.h"
 #include "ops/op_register.h"
+#include "ops/philox_op.h"
 #include "ops/reduce_op.h"
 #include "ops/reindex_op.h"
 #include "ops/ternary_op.h"
@@ -1395,6 +1396,75 @@ __device__ __forceinline__ long long _jt_fmod_i64(long long x, long long y) {
 }
 )CUDA";
 
+static const char* kNvrtcPhiloxPrelude = R"CUDA(
+__device__ __forceinline__ void _jt_philox4x32_10(
+    unsigned long long seed, unsigned long long offset, unsigned long long idx,
+    unsigned int& r0, unsigned int& r1, unsigned int& r2, unsigned int& r3) {
+    unsigned int c0 = (unsigned int)idx;
+    unsigned int c1 = (unsigned int)(idx >> 32);
+    unsigned int c2 = (unsigned int)offset;
+    unsigned int c3 = (unsigned int)(offset >> 32);
+    unsigned int k0 = (unsigned int)seed;
+    unsigned int k1 = (unsigned int)(seed >> 32);
+    #pragma unroll
+    for (int round = 0; round < 10; ++round) {
+        unsigned long long p0 = 0xD2511F53ull * (unsigned long long)c0;
+        unsigned long long p1 = 0xCD9E8D57ull * (unsigned long long)c2;
+        unsigned int hi0 = (unsigned int)(p0 >> 32);
+        unsigned int lo0 = (unsigned int)p0;
+        unsigned int hi1 = (unsigned int)(p1 >> 32);
+        unsigned int lo1 = (unsigned int)p1;
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    r0 = c0; r1 = c1; r2 = c2; r3 = c3;
+}
+__device__ __forceinline__ float _jt_philox_u_f32(unsigned long long s, unsigned long long o, unsigned long long i) {
+    unsigned int r0, r1, r2, r3;
+    _jt_philox4x32_10(s, o, i, r0, r1, r2, r3);
+    return (float)(r0 >> 8) * (1.0f / 16777216.0f);
+}
+__device__ __forceinline__ float _jt_philox_u_f16(unsigned long long s, unsigned long long o, unsigned long long i) {
+    float u = _jt_philox_u_f32(s, o, i);
+    return u >= 0.99951171875f ? 0.99951171875f : u;
+}
+__device__ __forceinline__ float _jt_philox_u_bf16(unsigned long long s, unsigned long long o, unsigned long long i) {
+    float u = _jt_philox_u_f32(s, o, i);
+    return u >= 0.99609375f ? 0.99609375f : u;
+}
+__device__ __forceinline__ double _jt_philox_u_f64(unsigned long long s, unsigned long long o, unsigned long long i) {
+    unsigned int r0, r1, r2, r3;
+    _jt_philox4x32_10(s, o, i, r0, r1, r2, r3);
+    unsigned long long bits53 = ((((unsigned long long)r0) << 32) | (unsigned long long)r1) >> 11;
+    return (double)bits53 * (1.0 / 9007199254740992.0);
+}
+__device__ __forceinline__ float _jt_philox_n_f32(unsigned long long s, unsigned long long o, unsigned long long i) {
+    unsigned int r0, r1, r2, r3;
+    _jt_philox4x32_10(s, o, i, r0, r1, r2, r3);
+    float u1 = ((float)(r0 >> 8) + 1.0f) * (1.0f / 16777216.0f);
+    float u2 = (float)(r1 >> 8) * (1.0f / 16777216.0f);
+    return sqrtf(-2.0f * logf(u1)) * cosf(6.283185307179586476925286766559f * u2);
+}
+__device__ __forceinline__ double _jt_philox_n_f64(unsigned long long s, unsigned long long o, unsigned long long i) {
+    unsigned int r0, r1, r2, r3;
+    _jt_philox4x32_10(s, o, i, r0, r1, r2, r3);
+    unsigned long long b1 = ((((unsigned long long)r0) << 32) | (unsigned long long)r1) >> 11;
+    unsigned long long b2 = ((((unsigned long long)r2) << 32) | (unsigned long long)r3) >> 11;
+    double u1 = ((double)b1 + 1.0) * (1.0 / 9007199254740992.0);
+    double u2 = (double)b2 * (1.0 / 9007199254740992.0);
+    return sqrt(-2.0 * log(u1)) * cos(6.283185307179586476925286766559 * u2);
+}
+__device__ __forceinline__ int _jt_philox_bern(unsigned long long s, unsigned long long o, unsigned long long i, double p) {
+    if (p <= 0.0) return 0;
+    if (p >= 1.0) return 1;
+    return _jt_philox_u_f64(s, o, i) < p ? 1 : 0;
+}
+)CUDA";
+
 // At most 24 input slots. The high bits describe pack-wide indexing.
 constexpr uint32_t kGatherInputs = (1u << 24) - 1;
 constexpr uint32_t kTransposeTile = 1u << 30;
@@ -1409,10 +1479,12 @@ class AffineParser {
         string code;
         int64 bound = 0;
         bool variable = false;
+        bool has_param = false;
         bool predicate = false;
     };
     const string& text;
     int rank;
+    int param_count;
     size_t pos = 0;
 
     void spaces() {
@@ -1436,6 +1508,20 @@ class AffineParser {
             if (!parse(lhs, 8, depth+1) || (c != '!' && lhs.predicate)) return false;
             lhs.code = "(" + string(1, c) + lhs.code + ")";
             lhs.predicate = c == '!';
+        } else if (take('@')) {
+            if (pos >= text.size() || text[pos] != 'p') return false;
+            ++pos;
+            size_t start = pos;
+            int idx = 0;
+            while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+                idx = idx * 10 + (text[pos++] - '0');
+                if (idx >= param_count) return false;
+            }
+            if (pos == start || (pos - start > 1 && text[start] == '0')) return false;
+            if (idx < 0 || idx >= param_count) return false;
+            lhs.code = "rp" + std::to_string(idx);
+            lhs.has_param = true;
+            lhs.bound = 1;
         } else if (take('i')) {
             if (pos == text.size() || text[pos] < '0' || text[pos] >= '0'+rank) return false;
             lhs.code = "((long long)c" + std::to_string(text[pos++]-'0') + ")";
@@ -1474,22 +1560,29 @@ class AffineParser {
             if (!parse(rhs, p+1, depth+1)) return false;
             if (p > 2 && (lhs.predicate || rhs.predicate)) return false;
             const int64 limit = std::numeric_limits<int64>::max();
+            const bool any_param = lhs.has_param || rhs.has_param;
             if (p == 6) {
-                if ((lhs.variable && rhs.variable) ||
-                    (rhs.bound && lhs.bound > limit / rhs.bound)) return false;
-                lhs.bound *= rhs.bound;
+                if (lhs.variable && rhs.variable) return false;
+                if (!any_param) {
+                    if (rhs.bound && lhs.bound > limit / rhs.bound) return false;
+                    lhs.bound *= rhs.bound;
+                }
             } else if (p == 5) {
-                if (lhs.bound > limit-rhs.bound) return false;
-                lhs.bound += rhs.bound;
+                if (!any_param) {
+                    if (lhs.bound > limit-rhs.bound) return false;
+                    lhs.bound += rhs.bound;
+                }
             } else {
                 lhs.predicate = true;
             }
             lhs.variable |= rhs.variable;
+            lhs.has_param |= rhs.has_param;
             lhs.code = "(" + lhs.code + op + rhs.code + ")";
         }
     }
 public:
-    AffineParser(const string& text, int rank) : text(text), rank(rank) {}
+    AffineParser(const string& text, int rank, int param_count = 0)
+        : text(text), rank(rank), param_count(param_count) {}
     bool read(string& code, bool condition) {
         Expr result;
         if (text.size() > 512 || text.find("++") != string::npos ||
@@ -1507,7 +1600,8 @@ static void emit_transform(std::ostringstream& ss, const NvrtcKernelPlan& plan,
                            Var* source, Var* result, int x, int y, Op* op,
                            FusedOp* fop, const std::vector<ReduceOp*>& reductions,
                            const std::vector<string>& indexes,
-                           const std::vector<string>& conditions, const string& pairs, EmitStage emit_stage) {
+                           const std::vector<string>& conditions, const string& pairs,
+                           int philox_count, EmitStage emit_stage) {
     const auto tx = to_nvrtc_dtype(source->dtype());
     const auto ty = to_nvrtc_dtype(result->dtype());
     const int rank = source->shape.size(), width = plan.vec_width;
@@ -1543,7 +1637,12 @@ struct Strides { int s[8]; };
 extern "C" __global__ __launch_bounds__(256) void jittor_nvrtc_kernel(
     unsigned num, Domain src, Domain dst)CUDA";
     if (plan.reduction) ss << ", unsigned inner, int packed, int small";
-    else ss << ", double fill";
+    else {
+        ss << ", double fill";
+        const auto* r = static_cast<ReindexOp*>(op);
+        for (size_t pk = 0; pk < r->params.size(); ++pk)
+            ss << ", long long rp" << pk;
+    }
     for (size_t k = 0; k < plan.inputs.size(); ++k) {
         const auto& ib = plan.inputs[k];
         ss << ", const " << storage_ctype(ib.dtype) << "* in" << k;
@@ -1553,6 +1652,8 @@ extern "C" __global__ __launch_bounds__(256) void jittor_nvrtc_kernel(
         ss << ", " << storage_ctype(plan.outputs[k].dtype) << "* out" << k;
     for (size_t k = 0; k < plan.scalar_arrays.size(); ++k)
         ss << ", " << storage_ctype(plan.scalar_arrays[k].dtype) << " sc" << k;
+    for (int pm = 0; pm < philox_count; ++pm)
+        ss << ", unsigned long long ph_s" << pm << ", unsigned long long ph_o" << pm << ", double ph_p" << pm;
     ss << ") {\n";
     for (size_t k = 0; k < plan.inputs.size(); ++k) {
         const auto& ib = plan.inputs[k];
@@ -1594,6 +1695,7 @@ extern "C" __global__ __launch_bounds__(256) void jittor_nvrtc_kernel(
     auto store = [&]() {
         coords(false);
         loads(false, 1);
+        if (philox_count > 0) ss << "unsigned long long elem_idx = (unsigned long long)row;\n";
         emit_stage(2);
         for (size_t k = 0; k < plan.outputs.size(); ++k)
             ss << "out" << k << "[row] = v" << plan.outputs[k].fop_var_idx << ";\n";
@@ -1675,6 +1777,7 @@ extern "C" __global__ __launch_bounds__(256) void jittor_nvrtc_kernel(
                           "auto v" << y << " = srcpack.v[j*2];\n";
                     coords(false);
                     loads(false, 1);
+                    if (philox_count > 0) ss << "unsigned long long elem_idx = (unsigned long long)row;\n";
                     emit_stage(2);
                     ss << "pack.v[j] = v" << ob.fop_var_idx << ";\n}\n"
                           "((" << raw << "*)out0)[t] = pack.raw;\n}\nreturn;\n}\n";
@@ -1689,6 +1792,7 @@ extern "C" __global__ __launch_bounds__(256) void jittor_nvrtc_kernel(
             gather();
             coords(false);
             loads(false, 1);
+            if (philox_count > 0) ss << "unsigned long long elem_idx = (unsigned long long)row;\n";
             emit_stage(2);
             ss << "pack.v[j] = v" << ob.fop_var_idx << ";\n}\n"
                << "((" << raw << "*)out0)[t] = pack.raw;\n}\nreturn;\n}\n"
@@ -1729,6 +1833,7 @@ extern "C" __global__ __launch_bounds__(256) void jittor_nvrtc_kernel(
 )CUDA";
         coords(true);
         loads(true, 1);
+        if (philox_count > 0) ss << "unsigned long long elem_idx = (unsigned long long)i;\n";
         emit_stage(4);
         ss << "out1[i] = v" << x << ";\nsum += v" << x << ";\n";
         ss << R"CUDA(
@@ -1828,6 +1933,7 @@ extern "C" __global__ __launch_bounds__(256) void jittor_nvrtc_kernel(
                 if (plan.inputs[k].before_transform)
                     ss << "auto v" << plan.inputs[k].fop_var_idx << " = p" << k << ".v[l];\n";
             ss << "const int coord" << rank-1 << " = src.coord(" << rank-1 << ", i) + l;\n";
+            if (philox_count > 0) ss << "unsigned long long elem_idx = (unsigned long long)(i + l);\n";
             emit_stage(4);
             aggregate("Acc value = ", value);
             ss << ";\n"
@@ -1839,6 +1945,7 @@ extern "C" __global__ __launch_bounds__(256) void jittor_nvrtc_kernel(
     ss << "for (unsigned j = tail+tid; j < inner; j += step) {\nunsigned i = base+j;\n";
     coords(true);
     loads(true, 1);
+    if (philox_count > 0) ss << "unsigned long long elem_idx = (unsigned long long)i;\n";
     emit_stage(4);
     aggregate("a = combine(a, ", value);
     ss << ");\n}\n";
@@ -1996,6 +2103,7 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     static const OpId id_broadcast = get_op_id("broadcast_to");
     static const OpId id_contiguous = op_ids::contiguous();
     static const OpId id_index = get_op_id("index");
+    static const OpId id_philox = get_op_id("philox");
     // Sibling reductions cross one domain boundary. Keep runtime extents
     // out of the generated source so a cached kernel can serve new shapes.
     int transform = -1;
@@ -2044,14 +2152,16 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
         } else {
             auto* r = static_cast<ReindexOp*>(op);
             if (!r->extras.empty() || r->check_bounds || r->wrap_neg ||
-                !rank || (int)r->indexes.size() != rank || r->overflow_conditions.size() > 32)
+                !rank || (int)r->indexes.size() != rank || r->overflow_conditions.size() > 32 ||
+                r->params.size() > 16)
                 return false;
             indexes.resize(rank);
             conditions.resize(r->overflow_conditions.size());
+            const int nparams = (int)r->params.size();
             for (int d = 0; d < rank; ++d)
-                if (!AffineParser(r->indexes[d], main_rank).read(indexes[d], false)) return false;
+                if (!AffineParser(r->indexes[d], main_rank, nparams).read(indexes[d], false)) return false;
             for (size_t j = 0; j < conditions.size(); ++j)
-                if (!AffineParser(r->overflow_conditions[j], main_rank).read(conditions[j], true)) return false;
+                if (!AffineParser(r->overflow_conditions[j], main_rank, nparams).read(conditions[j], true)) return false;
         }
     }
 #endif
@@ -2148,6 +2258,12 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
                     is_half_dtype(to_nvrtc_dtype(idx->x[k]->dtype()))) return false;
                 index_axes |= 1u << (all_axes ? k : (int)idx->dim);
             }
+        } else if (oid == id_philox) {
+            auto* pop = static_cast<PhiloxOp*>(op);
+            int yvi = fop->var_index.get(pop->y);
+            if (yvi < 0 || (var_role[yvi] != 2 && var_role[yvi] != 4)) return false;
+            if (transform >= 0 && !reduction && var_role[yvi] == 4) return false;
+            if (to_nvrtc_dtype(pop->y->dtype()) == NvrtcDType::INVALID) return false;
 #ifndef IS_ROCM
         } else if (oid == id_fuse_transpose) {
             // BC=1 FuseTransposeOp is a pure strided gather over output coordinates:
@@ -2244,7 +2360,7 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
 
     // Validate every member op in topological order and collect descriptors
     struct OpDesc {
-        int kind = 0; // 1=array, 2=unary, 3=binary, 4=ternary, 5=copy or broadcast, 6=index
+        int kind = 0; // 1=array, 2=unary, 3=binary, 4=ternary, 5=copy or broadcast, 6=index, 7=philox
         NanoString op_ns = ns_void;
         int in_vi[3] = {-1, -1, -1};
         int out_vi = -1;
@@ -2252,9 +2368,12 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
         NvrtcDType out_dt = NvrtcDType::INVALID;
         int scalar_slot = -1;
         int index_axis = -1;
+        int philox_slot = -1;
+        int philox_dist = 0;
     };
     std::vector<OpDesc> descs;
     if (out) descs.reserve(nops);
+    int philox_count = 0;
 
     for (int oi = 0; oi < nops; ++oi) {
         Op* op = fop->ops[oi];
@@ -2367,6 +2486,19 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
                     descs.push_back(d);
                 }
             }
+        } else if (oid == id_philox) {
+            auto* pop = static_cast<PhiloxOp*>(op);
+            int pslot = philox_count++;
+            if (philox_count > 16) return false;
+            if (out) {
+                OpDesc d;
+                d.kind = 7;
+                d.out_vi = fop->var_index.get(pop->y);
+                d.out_dt = to_nvrtc_dtype(pop->y->dtype());
+                d.philox_slot = pslot;
+                d.philox_dist = pop->dist;
+                descs.push_back(d);
+            }
         } else {
             return false;
         }
@@ -2430,6 +2562,7 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     // Generate pure CUDA C kernel source (ZERO #includes!)
     std::ostringstream ss;
     ss << kRtcConversions << kNvrtcPrelude << "\n";
+    if (philox_count > 0) ss << kNvrtcPhiloxPrelude << "\n";
     if (needs_coordinates || transform >= 0) {
         ss << R"CUDA(
 struct JtIndexDivisor {
@@ -2475,6 +2608,20 @@ struct JtIndexDivisor {
             ss << emit_cast("v" + std::to_string(d.in_vi[0]), d.in_dt[0], d.out_dt);
         } else if (d.kind == 6) {
             ss << emit_cast("coord" + std::to_string(d.index_axis), NvrtcDType::I32, d.out_dt);
+        } else if (d.kind == 7) {
+            std::string args = "ph_s" + std::to_string(d.philox_slot) + ", ph_o" + std::to_string(d.philox_slot) + ", elem_idx";
+            if (d.philox_dist == 0) {
+                if (d.out_dt == NvrtcDType::F64) ss << "_jt_philox_u_f64(" << args << ")";
+                else if (d.out_dt == NvrtcDType::F16) ss << "_jt_f32_to_f16(_jt_philox_u_f16(" << args << "))";
+                else if (d.out_dt == NvrtcDType::BF16) ss << "_jt_f32_to_bf16(_jt_philox_u_bf16(" << args << "))";
+                else ss << emit_from_float("_jt_philox_u_f32(" + args + ")", d.out_dt);
+            } else if (d.philox_dist == 1) {
+                if (d.out_dt == NvrtcDType::F64) ss << "_jt_philox_n_f64(" << args << ")";
+                else ss << emit_from_float("_jt_philox_n_f32(" + args + ")", d.out_dt);
+            } else {
+                ss << emit_cast("_jt_philox_bern(" + args + ", ph_p" + std::to_string(d.philox_slot) + ")",
+                                NvrtcDType::I32, d.out_dt);
+            }
         }
         ss << ";\n";
     };
@@ -2530,7 +2677,7 @@ struct JtIndexDivisor {
         };
         emit_transform(ss, plan, source, result, fop->var_index.get(source),
                        fop->var_index.get(result), fop->ops[transform], fop, reductions, indexes,
-                       conditions, packed_bf16(), emit_stage);
+                       conditions, packed_bf16(), philox_count, emit_stage);
         out->jit_key = *jit_key;
         out->cuda_source = ss.str();
         out->math_policy = extract_math_policy(*jit_key);
@@ -2549,6 +2696,18 @@ struct JtIndexDivisor {
         if (index_axes & (1u << d)) {
             sep();
             ss << "    int coord" << d;
+        }
+    }
+    if (philox_count > 0) {
+        sep();
+        ss << "    unsigned long long elem_idx";
+        for (int pm = 0; pm < philox_count; ++pm) {
+            sep();
+            ss << "    unsigned long long ph_s" << pm;
+            sep();
+            ss << "    unsigned long long ph_o" << pm;
+            sep();
+            ss << "    double ph_p" << pm;
         }
     }
     for (size_t k = 0; k < plan.inputs.size(); ++k) {
@@ -2615,6 +2774,11 @@ struct JtIndexDivisor {
             }
         }
     }
+    for (int pm = 0; pm < philox_count; ++pm) {
+        ss << ",\n    unsigned long long ph_s" << pm
+           << ",\n    unsigned long long ph_o" << pm
+           << ",\n    double ph_p" << pm;
+    }
     ss << "\n) {\n";
     // `num` is guaranteed < INT32_MAX and grid*block <= 65535*256 < 1.7e7,
     // so unsigned 32-bit induction variables cannot overflow and avoid 64-bit
@@ -2680,6 +2844,16 @@ struct JtIndexDivisor {
             ss << "c" << d;
             if (d == plan.rank - 1 && lane > 0) ss << " + " << lane;
         }
+        if (philox_count > 0) {
+            sep();
+            if (lane > 0) ss << "(unsigned long long)(unsigned int)(i + " << lane << ")";
+            else ss << "(unsigned long long)(unsigned int)i";
+            for (int pm = 0; pm < philox_count; ++pm) {
+                sep(); ss << "ph_s" << pm;
+                sep(); ss << "ph_o" << pm;
+                sep(); ss << "ph_p" << pm;
+            }
+        }
         for (size_t k = 0; k < plan.inputs.size(); ++k) {
             sep();
             ss << "iv" << k;
@@ -2711,7 +2885,7 @@ struct JtIndexDivisor {
         // Load every input before storing outputs so a dying input buffer
         // can also serve as an output.
         ss << "    for (unsigned int vi = tid; vi < (unsigned int)" << count_expr << "; vi += gstride) {\n";
-        const bool need_elem_i = plan.any_strided || index_axes != 0 || !fast_no_gather;
+        const bool need_elem_i = plan.any_strided || index_axes != 0 || philox_count > 0 || !fast_no_gather;
         if (need_elem_i) {
             ss << "        int i = (int)(vi * " << w << "u);\n";
         }
@@ -3634,6 +3808,23 @@ void nvrtc_fused_entry(Op* op) {
         }
     }
 
+    // Collect PhiloxOp runtime parameters in topological op order
+    static const OpId id_philox = get_op_id("philox");
+    uint64_t philox_seeds[16];
+    uint64_t philox_offsets[16];
+    double philox_params[16];
+    int philox_count = 0;
+    for (Op* member : fop->ops) {
+        if (member->type_id() == id_philox) {
+            auto* pop = static_cast<PhiloxOp*>(member);
+            ASSERT(philox_count < 16);
+            philox_seeds[philox_count] = pop->seed;
+            philox_offsets[philox_count] = pop->offset;
+            philox_params[philox_count] = pop->param;
+            ++philox_count;
+        }
+    }
+
 #ifdef IS_ROCM
     // Match the emitted AMDGPU kernarg ABI: natural alignment for primitive
     // arguments, and four-byte alignment for the two-uint IndexDivisor.
@@ -3664,6 +3855,11 @@ void nvrtc_fused_entry(Op* op) {
     }
     for (int si = 0; si < stride_val_count; ++si)
         append(&stride_vals[si], sizeof(int), alignof(int));
+    for (int pm = 0; pm < philox_count; ++pm) {
+        append(&philox_seeds[pm], sizeof(uint64_t), alignof(uint64_t));
+        append(&philox_offsets[pm], sizeof(uint64_t), alignof(uint64_t));
+        append(&philox_params[pm], sizeof(double), alignof(double));
+    }
     ASSERT(arg_size <= sizeof(arg_buffer));
     void* extra[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, arg_buffer,
                      HIP_LAUNCH_PARAM_BUFFER_SIZE, &arg_size, HIP_LAUNCH_PARAM_END};
@@ -3705,7 +3901,10 @@ void nvrtc_fused_entry(Op* op) {
             small = inner <= 512 || (inner <= 4096 && num >= 1024 && width == 8);
             params[pi++] = &small;
         } else {
-            params[pi++] = &static_cast<ReindexOp*>(transform)->overflow_value;
+            auto* r = static_cast<ReindexOp*>(transform);
+            params[pi++] = &r->overflow_value;
+            for (size_t pk = 0; pk < r->params.size(); ++pk)
+                params[pi++] = &r->params[pk];
         }
         for (size_t k = 0; k < plan.inputs.size(); ++k) {
             const auto& ib = plan.inputs[k];
@@ -3731,6 +3930,11 @@ void nvrtc_fused_entry(Op* op) {
         }
         for (size_t k = 0; k < plan.outputs.size(); ++k) params[pi++] = &out_ptrs[k];
         for (size_t k = 0; k < plan.scalar_arrays.size(); ++k) params[pi++] = scalar_buf[k];
+        for (int pm = 0; pm < philox_count; ++pm) {
+            params[pi++] = &philox_seeds[pm];
+            params[pi++] = &philox_offsets[pm];
+            params[pi++] = &philox_params[pm];
+        }
     } else {
         if (plan.vec_width > 1) {
             params[pi++] = &vec_num;
@@ -3747,6 +3951,11 @@ void nvrtc_fused_entry(Op* op) {
             }
         }
         for (int si = 0; si < stride_val_count; ++si) params[pi++] = &stride_vals[si];
+        for (int pm = 0; pm < philox_count; ++pm) {
+            params[pi++] = &philox_seeds[pm];
+            params[pi++] = &philox_offsets[pm];
+            params[pi++] = &philox_params[pm];
+        }
     }
     ASSERT(pi <= 256);
 

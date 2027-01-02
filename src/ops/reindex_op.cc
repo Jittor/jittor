@@ -19,7 +19,9 @@ bool current_grad_create_graph();
 
 #ifndef JIT
 static auto make_reindex_reduce = op_constructor<VarPtr, Var*, NanoString, NanoVector, vector<string>&&, vector<string>&&, vector<Var*>&&>("reindex_reduce");
+static auto make_reindex_reduce_params = op_constructor<VarPtr, Var*, NanoString, NanoVector, vector<string>&&, vector<string>&&, vector<Var*>&&, vector<int64>&&>("reindex_reduce");
 static auto make_reindex = op_constructor<VarPtr, Var*, NanoVector, vector<string>&&, float64, vector<string>&&, vector<Var*>&&>("reindex");
+static auto make_reindex_params = op_constructor<VarPtr, Var*, NanoVector, vector<string>&&, float64, vector<string>&&, vector<Var*>&&, vector<int64>&&>("reindex");
 static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
 static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
     
@@ -36,6 +38,32 @@ ReindexOp::ReindexOp(Var* x, NanoVector shape, vector<string>&& indexes, float64
     set_flag(OpFlags::_manual_set_vnbb);
     for (auto& v : extras) v->set_flag(VarFlags::_needed_by_backward);
     y = create_output(nullptr, x->dtype());
+}
+
+ReindexOp::ReindexOp(Var* x, NanoVector shape, vector<string>&& indexes, float64 overflow_value, vector<string>&& overflow_conditions, vector<Var*>&& extras, vector<int64>&& params)
+    : x(x),
+      shape(shape),
+      indexes(move(indexes)),
+      overflow_conditions(move(overflow_conditions)),
+      overflow_value(overflow_value),
+      extras(extras),
+      params(move(params)) {
+    set_flag(OpFlags::_cpu);
+    set_flag(OpFlags::_cuda);
+    set_type(OpType::broadcast);
+    set_flag(OpFlags::_manual_set_vnbb);
+    for (auto& v : this->extras) v->set_flag(VarFlags::_needed_by_backward);
+    y = create_output(nullptr, x->dtype());
+}
+
+ReindexOp::ReindexOp(Var* x, NanoVector shape, vector<string>&& indexes, vector<int64>&& params, float64 overflow_value, vector<string>&& overflow_conditions, vector<Var*>&& extras)
+    : ReindexOp(x, shape, move(indexes), overflow_value, move(overflow_conditions), move(extras), move(params)) {}
+
+int64 ReindexOp::get_param(Op* op, int i) {
+    auto* self = static_cast<ReindexOp*>(op);
+    ASSERT(i >= 0 && (size_t)i < self->params.size())
+        << "ReindexOp param index out of range:" << i << "vs" << self->params.size();
+    return self->params[i];
 }
 
 ReindexOp::ReindexOp(Var* x, vector<Var*>&& indexes, float64 overflow_value, vector<string>&& overflow_conditions) 
@@ -74,7 +102,9 @@ ReindexOp::ReindexOp(Var* x, vector<Var*>&& indexes, float64 overflow_value, vec
 }
 
 VarPtr ReindexOp::duplicate() {
-    VarPtr out = make_reindex(x, shape, clone(indexes), overflow_value, clone(overflow_conditions), clone(extras));
+    VarPtr out = params.empty()
+        ? make_reindex(x, shape, clone(indexes), overflow_value, clone(overflow_conditions), clone(extras))
+        : make_reindex_params(x, shape, clone(indexes), overflow_value, clone(overflow_conditions), clone(extras), clone(params));
     auto* rop = static_cast<ReindexOp*>(out->input());
     if (wrap_neg) rop->wrap_neg = true;
     if (check_bounds) rop->check_bounds = true;
@@ -84,7 +114,9 @@ VarPtr ReindexOp::duplicate() {
 VarPtr ReindexOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     // Do not have grad to extras input
     if (v_index) return nullptr;
-    VarPtr g = make_reindex_reduce(dout, ns_add, x->shape, clone(indexes), clone(overflow_conditions), move(extras));
+    VarPtr g = params.empty()
+        ? make_reindex_reduce(dout, ns_add, x->shape, clone(indexes), clone(overflow_conditions), move(extras))
+        : make_reindex_reduce_params(dout, ns_add, x->shape, clone(indexes), clone(overflow_conditions), move(extras), clone(params));
     auto* rrop = static_cast<ReindexReduceOp*>(g->input());
     if (current_grad_create_graph()) {
         auto never = make_binary(x, x, ns_less);
@@ -122,6 +154,11 @@ void ReindexOp::jit_prepare(JK& jk) {
         jk << "«Te" << JK::dec(i) << ':' << extras[i]->dtype();
     }
     if (wrap_neg) jk << "«WRAP_NEG=1";
+    if (!params.empty()) {
+        jk << "«PSIZE=" << JK::hex(params.size());
+        for (uint i=0; i<params.size(); i++)
+            jk << "«p" << JK::dec(i) << ":rp" << JK::dec(i) << "_value";
+    }
     if (check_bounds) {
         uint64_t in_bounds = 0;
         if (execution_backend() == BackendId::Rocm) {
@@ -151,6 +188,9 @@ void ReindexOp::jit_run() {
         auto* __restrict__ extras@i@@p = extras[@i]->ptr<Te@i>();
         @for(j, 0, EDIM@i, index_t extras@i@@shape@j = extras[@i]->shape[@j];)
         @for(j, 0, EDIM@i, index_t extras@i@@stride@j = extras[@i]->storage_stride(@j);)
+    )
+    @if(@is_def(PSIZE),
+        @for(i, 0, PSIZE, int64 rp@i@@_value = jittor::ReindexOp::get_param(y->input(), @i);)
     )
     auto* __restrict__ yp = y->ptr<Tx>();
     // define y shape
