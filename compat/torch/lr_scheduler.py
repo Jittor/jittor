@@ -4,69 +4,20 @@ import jittor as jt
 
 from .context import get_install_context, registry_for
 from .fidelity import Fidelity, register_api_bindings
-from ..diagnostics import swallowed
+from ._lr_scheduler_helpers import (
+    _averaged_model_update_parameters, _base_lrs, _check_optimizer,
+    _enable_get_lr_call, _lambda_state_dict, _list_for_groups,
+    _load_lambda_state_dict, _lr_lambdas, _onecycle_get_lr, _onecycle_init,
+    _onecycle_phases, _onecycle_prepare_state_dict, _plateau_load_state_dict,
+    _plateau_step, _set_lrs, _track_optimizer_step, _update_bn_impl,
+    _warn_get_lr_called_within_step,
+)
 
 import math as _math
 import warnings
-import weakref
-from functools import wraps
 from bisect import bisect_right
 from collections import Counter
 from typing import Any, cast
-
-def _base_lrs(opt):
-    out = []
-    for pg in getattr(opt, "param_groups", []) or []:
-        out.append(pg.get("lr", getattr(opt, "lr", 0.0)))
-    return out or [getattr(opt, "lr", 0.0)]
-
-def _set_lrs(opt, lrs):
-    for pg, lr in zip(getattr(opt, "param_groups", []) or [], lrs):
-        pg["lr"] = lr
-    try: opt.lr = lrs[0]
-    except (AttributeError, TypeError) as exc: swallowed("torch/lr_scheduler.py _set_lrs: opt.lr = lrs[0]", exc)
-
-class _enable_get_lr_call:
-    """Context manager matching ``torch.optim.lr_scheduler._enable_get_lr_call``."""
-
-    def __init__(self, o):
-        self.o = o
-
-    def __enter__(self):
-        self.o._get_lr_called_within_step = True
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        self.o._get_lr_called_within_step = False
-        return False
-
-def _track_optimizer_step(optimizer):
-    if getattr(optimizer.step, "_wrapped_by_lr_sched", False):
-        return
-    # Keep a weak reference so attaching the wrapper does not keep the
-    # optimizer (and all of its parameters) alive.
-    owner = weakref.ref(optimizer)
-    step = optimizer.step.__func__
-
-    @wraps(step)
-    def tracked_step(*args, **kwargs):
-        opt = owner()
-        opt._opt_called = True
-        return step(opt, *args, **kwargs)
-
-    tracked_step._wrapped_by_lr_sched = True
-    optimizer.step = tracked_step
-
-
-def _warn_get_lr_called_within_step(scheduler):
-    if not scheduler._get_lr_called_within_step:
-        warnings.warn("To get the last learning rate computed by the scheduler, "
-                      "please use `get_last_lr()`.", UserWarning, stacklevel=3)
-
-
-def _check_optimizer(optimizer):
-    if not isinstance(optimizer, registry_for(jt).target_namespace.optim.Optimizer):
-        raise TypeError(f"{type(optimizer).__name__} is not an Optimizer")
 
 
 class LRScheduler:
@@ -143,36 +94,6 @@ class LRScheduler:
                 lrs = closed() if closed is not None else self.get_lr()
         _set_lrs(self.optimizer, lrs)
         self._last_lr = _base_lrs(self.optimizer)
-
-def _lambda_state_dict(scheduler):
-    from types import FunctionType
-    state = {k: v for k, v in scheduler.__dict__.items()
-             if k not in ("optimizer", "lr_lambdas", "_is_initial")}
-    state["lr_lambdas"] = [
-        None if isinstance(fn, FunctionType) else fn.__dict__.copy()
-        for fn in scheduler.lr_lambdas
-    ]
-    return state
-
-def _load_lambda_state_dict(scheduler, state):
-    # Keep the receiving callables and the caller's checkpoint dictionary intact.
-    lambda_states = state["lr_lambdas"]
-    scheduler.__dict__.update(
-        {k: v for k, v in state.items() if k not in ("optimizer", "lr_lambdas")}
-    )
-    for index, attrs in enumerate(lambda_states):
-        if attrs is not None:
-            scheduler.lr_lambdas[index].__dict__.update(attrs)
-    if "_last_lr" not in state or getattr(scheduler, "_last_lr", None) is None:
-        scheduler._last_lr = _base_lrs(scheduler.optimizer)
-
-def _lr_lambdas(optimizer, lr_lambda):
-    n = len(optimizer.param_groups)
-    if isinstance(lr_lambda, (list, tuple)):
-        if len(lr_lambda) != n:
-            raise ValueError(f"Expected {n} lr_lambdas, but got {len(lr_lambda)}")
-        return list(lr_lambda)
-    return [lr_lambda] * n
 
 class LambdaLR(LRScheduler):
     def __init__(self, optimizer, lr_lambda, last_epoch=-1, verbose=False):
@@ -366,66 +287,21 @@ class PolynomialLR(LRScheduler):
         f = (1 - t / self.total_iters) ** self.power if self.total_iters else 1.0
         return [b * f for b in self.base_lrs]
 
-def _list_for_groups(value, n, name):
-    if isinstance(value, (list, tuple)):
-        if len(value) != n:
-            raise ValueError(f"{name} length {len(value)} does not match optimizer param groups {n}")
-        return [float(v) for v in value]
-    return [float(value)] * n
-
 class OneCycleLR(LRScheduler):
     def __init__(self, optimizer, max_lr, total_steps=None, epochs=None, steps_per_epoch=None,
                  pct_start=0.3, anneal_strategy="cos", cycle_momentum=True,
                  base_momentum=0.85, max_momentum=0.95, div_factor=25.0,
                  final_div_factor=1e4, three_phase=False, last_epoch=-1, verbose=False):
-        _check_optimizer(optimizer)
-        if total_steps is None:
-            if epochs is None or steps_per_epoch is None:
-                raise ValueError("OneCycleLR requires total_steps or both epochs and steps_per_epoch")
-            total_steps = int(epochs) * int(steps_per_epoch)
-        self.total_steps = int(total_steps)
-        if self.total_steps <= 0:
-            raise ValueError("OneCycleLR total_steps must be positive")
-        if anneal_strategy not in ("cos", "linear"):
-            raise ValueError("OneCycleLR anneal_strategy must be 'cos' or 'linear'")
-        self._schedule_phases = self._phases(self.total_steps, pct_start, three_phase)
-        self._anneal_func_type = anneal_strategy
-        self.cycle_momentum = cycle_momentum
-        groups = optimizer.param_groups
-        n = len(groups)
-        if cycle_momentum:
-            self.use_beta1 = "betas" in optimizer.defaults
-            if not self.use_beta1 and "momentum" not in optimizer.defaults:
-                raise ValueError("optimizer must support momentum or beta1 with "
-                                 "`cycle_momentum` option enabled")
-        if last_epoch == -1:
-            maxima = _list_for_groups(max_lr, n, "max_lr")
-            if cycle_momentum:
-                bases = _list_for_groups(base_momentum, n, "base_momentum")
-                peaks = _list_for_groups(max_momentum, n, "max_momentum")
-            for i, group in enumerate(groups):
-                group["max_lr"] = maxima[i]
-                group["initial_lr"] = maxima[i] / div_factor
-                group["min_lr"] = group["initial_lr"] / final_div_factor
-                if cycle_momentum:
-                    group["base_momentum"] = bases[i]
-                    group["max_momentum"] = peaks[i]
+        _onecycle_init(
+            self, optimizer, max_lr, total_steps, epochs, steps_per_epoch,
+            pct_start, anneal_strategy, cycle_momentum, base_momentum, max_momentum,
+            div_factor, final_div_factor, three_phase, last_epoch,
+        )
         super().__init__(optimizer, last_epoch, verbose)
 
     @staticmethod
     def _phases(total_steps, pct_start, three_phase):
-        # Phase endpoints name optimizer fields so checkpointed group values
-        # remain authoritative even when the constructor arguments change.
-        first_end = pct_start * total_steps - 1
-        phases = [dict(end_step=first_end, start_lr="initial_lr", end_lr="max_lr",
-                       start_momentum="max_momentum", end_momentum="base_momentum")]
-        if three_phase:
-            phases.append(dict(end_step=2 * first_end, start_lr="max_lr", end_lr="initial_lr",
-                               start_momentum="base_momentum", end_momentum="max_momentum"))
-        phases.append(dict(end_step=total_steps - 1, start_lr=phases[-1]["end_lr"],
-                           end_lr="min_lr", start_momentum=phases[-1]["end_momentum"],
-                           end_momentum="max_momentum"))
-        return phases
+        return _onecycle_phases(total_steps, pct_start, three_phase)
 
     def state_dict(self):
         state = super().state_dict()
@@ -434,20 +310,7 @@ class OneCycleLR(LRScheduler):
         return state
 
     def load_state_dict(self, sd):
-        state = dict(sd)
-        if "_schedule_phases" not in state and "pct_start" in state:
-            # Earlier Jittor checkpoints stored constructor options and
-            # parallel arrays instead of phases and optimizer group fields.
-            state["_schedule_phases"] = self._phases(
-                state["total_steps"], state.pop("pct_start"), state.pop("three_phase"))
-            state["_anneal_func_type"] = state.pop("anneal_strategy")
-            for key in ("max_lr", "min_lr", "base_momentum", "max_momentum"):
-                values = state.pop(key + "s")
-                if state["cycle_momentum"] or key.endswith("_lr"):
-                    for group, value in zip(self.optimizer.param_groups, values):
-                        group[key] = value
-            state.pop("div_factor", None)
-            state.pop("final_div_factor", None)
+        state = _onecycle_prepare_state_dict(self, sd)
         super().load_state_dict(state)
         if not self.cycle_momentum:
             self.__dict__.pop("use_beta1", None)
@@ -460,30 +323,7 @@ class OneCycleLR(LRScheduler):
         return end + (start - end) / 2.0 * (1.0 + _math.cos(_math.pi * pct))
 
     def get_lr(self):
-        _warn_get_lr_called_within_step(self)
-        step = self.last_epoch
-        if step > self.total_steps:
-            raise ValueError(
-                f"Tried to step {step} times. The specified number of total steps is {self.total_steps}"
-            )
-        start = 0.0
-        for index, phase in enumerate(self._schedule_phases):
-            # Torch permits a call at total_steps, extrapolating the last phase.
-            if step <= phase["end_step"] or index == len(self._schedule_phases) - 1:
-                break
-            start = phase["end_step"]
-        pct = (step - start) / (phase["end_step"] - start)
-        lrs = []
-        for group in self.optimizer.param_groups:
-            lrs.append(self._anneal(group[phase["start_lr"]], group[phase["end_lr"]], pct))
-            if self.cycle_momentum:
-                momentum = self._anneal(group[phase["start_momentum"]],
-                                        group[phase["end_momentum"]], pct)
-                if self.use_beta1:
-                    group["betas"] = (momentum, group["betas"][1])
-                else:
-                    group["momentum"] = momentum
-        return lrs
+        return _onecycle_get_lr(self)
 
 
 class _CompositeScheduler(LRScheduler):
@@ -615,56 +455,13 @@ class ReduceLROnPlateau:
         return current > best + self.threshold
 
     def step(self, metric=None, epoch=None):
-        if metric is None: return
-        m = float(metric)
-        if epoch is None:
-            self.last_epoch = self.last_epoch + 1
-        else:
-            import warnings as _warnings
-            _warnings.warn("The epoch parameter in `scheduler.step()` is deprecated.", UserWarning)
-            self.last_epoch = epoch
-        better = False if _math.isnan(m) else (self.best is None or self._is_better(m, self.best))
-        if better:
-            self.best = m; self.num_bad_epochs = 0
-        else:
-            self.num_bad_epochs += 1
-        if self.cooldown_counter > 0:
-            self.cooldown_counter -= 1; self.num_bad_epochs = 0
-        if self.num_bad_epochs > self.patience:
-            cur_lrs = self._current_lrs()
-            if len(self.min_lrs) != len(cur_lrs):
-                if self.default_min_lr is None:
-                    raise RuntimeError(f"Expected {len(self.min_lrs)} param groups for explicit min_lr, got {len(cur_lrs)}")
-                self.min_lrs = [self.default_min_lr] * len(cur_lrs)
-            new_lrs = [
-                max(fl, lr * self.factor) if (lr - max(fl, lr * self.factor)) > self.eps else lr
-                for lr, fl in zip(cur_lrs, self.min_lrs)
-            ]
-            _set_lrs(self.optimizer, new_lrs)
-            self._last_lr = list(new_lrs); self.cooldown_counter = self.cooldown; self.num_bad_epochs = 0
-            return
-        self._last_lr = self._current_lrs()
+        _plateau_step(self, metric, epoch)
 
     def get_last_lr(self): return list(self._last_lr)
     def state_dict(self):
         return {k: (list(v) if isinstance(v, list) else v) for k, v in self.__dict__.items() if k != "optimizer"}
     def load_state_dict(self, sd):
-        state = {k: (list(v) if isinstance(v, list) else v) for k, v in sd.items()}
-        if "num_bad_epochs" not in state and "num_bad" in state:
-            state["num_bad_epochs"] = state.pop("num_bad")
-        else:
-            state.pop("num_bad", None)
-        if "default_min_lr" not in state and "min_lr" in state:
-            old_min = state.pop("min_lr")
-            state["default_min_lr"] = None if isinstance(old_min, (list, tuple)) else float(old_min)
-        else:
-            state.pop("min_lr", None)
-        mode = state.get("mode", self.mode)
-        state.setdefault("mode_worse", float("inf") if mode == "min" else float("-inf"))
-        if state.get("best") is None:
-            state["best"] = state["mode_worse"]
-        state.setdefault("last_epoch", 0)
-        self.__dict__.update(state)
+        _plateau_load_state_dict(self, sd)
 
 class SWALR(LRScheduler):
     def __init__(self, optimizer, swa_lr, anneal_epochs=10, anneal_strategy="cos",
@@ -772,57 +569,12 @@ class AveragedModel(jt.nn.Module):
         return self.module(*args, **kwargs)
 
     def update_parameters(self, model):
-        with jt.no_grad():
-            pairs = list(zip(self.module.parameters(), model.parameters()))
-            buffers = zip(self.module.buffers(), model.buffers())
-            if self.use_buffers:
-                pairs.extend(buffers)
-            average = self.avg_fn if self.avg_fn is not None else _swa_average
-            first = self.n_averaged.item() == 0
-            groups = {}
-            for dest, src in pairs:
-                current = src.detach().to(dest.device)
-                if first:
-                    dest.copy_(current)
-                elif self.multi_avg_fn is not None:
-                    averaged, sources = groups.setdefault((dest.device, dest.dtype), ([], []))
-                    averaged.append(dest.detach())
-                    sources.append(current)
-                else:
-                    dest.copy_(average(dest.detach(), current, self.n_averaged.to(dest.device)))
-            for (device, _), (averaged, sources) in groups.items():
-                self.multi_avg_fn(averaged, sources, self.n_averaged.to(device))
-            if not self.use_buffers:
-                for dest, src in buffers:
-                    dest.copy_(src)
-            self.n_averaged.add_(1)
+        _averaged_model_update_parameters(self, model, _swa_average)
 
 
 def _update_bn(loader, model, device=None):
     """Recompute cumulative BatchNorm statistics while preserving training mode."""
-    batch_norm = get_install_context(jt).target_namespace.nn.modules.batchnorm._BatchNorm
-    momenta = {bn: bn.momentum for bn in model.modules() if isinstance(bn, batch_norm)}
-    if not momenta:
-        return
-    was_training = model.training
-    with jt.no_grad():
-        try:
-            model.train()
-            for bn in momenta:
-                if bn.track_running_stats:
-                    bn.running_mean.zero_()
-                    bn.running_var.fill_(1)
-                    bn.num_batches_tracked.zero_()
-                bn.momentum = None
-            for batch in loader:
-                inputs = batch[0] if isinstance(batch, (list, tuple)) else batch
-                if device is not None:
-                    inputs = inputs.to(device)
-                model(inputs)
-        finally:
-            for bn, momentum in momenta.items():
-                bn.momentum = momentum
-            model.train(was_training)
+    _update_bn_impl(loader, model, device=device)
 
 
 def _install_lr_scheduler(g, registry=None):
@@ -872,7 +624,9 @@ def _install_lr_scheduler(g, registry=None):
     swa_utils = _types.ModuleType("torch.optim.swa_utils")
     setattr(swa_utils, "SWALR", SWALR)
     adapt = get_install_context(g).state["nn_class_adapter"]
-    setattr(swa_utils, "AveragedModel", adapt(AveragedModel))
+    averaged_model = adapt(AveragedModel)
+    averaged_model.__module__ = AveragedModel.__module__
+    setattr(swa_utils, "AveragedModel", averaged_model)
     setattr(swa_utils, "get_swa_avg_fn", get_swa_avg_fn)
     setattr(swa_utils, "get_ema_avg_fn", get_ema_avg_fn)
     setattr(swa_utils, "update_bn", _update_bn)

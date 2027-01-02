@@ -42,6 +42,7 @@ def test_averaged_model_snapshot_buffers_and_resume(use_buffers):
     model = torch.nn.Linear(2, 2, bias=False)
     model.register_buffer("buf", torch.zeros(2))
     avg = swa.AveragedModel(model, device="cpu", use_buffers=use_buffers)
+    assert swa.AveragedModel.__module__ == "jittor.compat.torch.lr_scheduler"
     assert isinstance(avg, torch.nn.Module)
     assert dict(avg.named_buffers())["n_averaged"] is avg.n_averaged
     for count in (avg.n_averaged, avg.state_dict()["n_averaged"]):
