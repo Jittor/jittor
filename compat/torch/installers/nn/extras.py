@@ -782,6 +782,9 @@ def _install_nn_extras(nn, registry=None):
         F.upsample_bilinear = _upsample_bilinear
     F.upsample = _upsample
 
+    from .repr_and_ctor import ensure_conv_aliases, install_repr_and_ctor_contracts
+    ensure_conv_aliases(nn, active_registry)
+
     # torch's nn.Conv2d exposes .transposed / .output_padding (torchvision &
     # mmcv's ConvModule read them to introspect the layer); jittor's Conv lacks
     # them. Add torch-compatible class attributes.
@@ -909,6 +912,8 @@ def _install_nn_extras(nn, registry=None):
                 setattr(modules_pkg, _cls_name, getattr(nn, _cls_name))
             except (AttributeError, TypeError) as exc:
                 swallowed("torch/installers/nn/extras.py sync nn.modules", exc)
+
+    install_repr_and_ctor_contracts(nn, active_registry)
 
     get_install_context(_torch_target).state["nn_extra_native"] = MappingProxyType({
         "_jt_linear": locals().get("_jt_linear"),

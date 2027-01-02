@@ -945,6 +945,9 @@ class Softsign(nn.Module):
 
 
 class Tanhshrink(nn.Module):
+    def __init__(self):
+        super().__init__()
+
     def execute(self, x): return x - _jt.tanh(x)
 
 
@@ -1311,9 +1314,6 @@ class PairwiseDistance(nn.Module):
         F = get_install_context(jt).target_namespace.nn.functional
         return F.pairwise_distance(x1, x2, self.norm, self.eps, self.keepdim)
 
-    def extra_repr(self):
-        return f"p={self.norm}, eps={self.eps}, keepdim={self.keepdim}"
-
 
 _ALPHA_DROPOUT_ALPHA = -1.7580993408473766
 
@@ -1460,6 +1460,9 @@ class Dropout1d(nn.Dropout):
 
 class LogSigmoid(nn.Module):
     """Applies elementwise ``log(sigmoid(x))`` (``torch.nn.LogSigmoid``)."""
+
+    def __init__(self):
+        super().__init__()
 
     def execute(self, input):
         from .functional import _api_F_logsigmoid
@@ -2094,6 +2097,9 @@ def linear_init(self, in_features, out_features, bias=True,
         self.reset_parameters()
 
 
+linear_init.__qualname__ = "Linear.__init__"
+
+
 def embedding_execute(self, x):
     dispatch = getattr(self.weight, "_jt_op_dispatch", None) or getattr(x, "_jt_op_dispatch", None)
     if dispatch is not None:
@@ -2174,6 +2180,9 @@ def embedding_init(self, num_embeddings, embedding_dim, padding_idx=None,
         with device_scope_like(self.weight), tensor_frontend(
                 _torch_target.Tensor, like=self.weight, default_placement=False):
             self.reset_parameters()
+
+
+embedding_init.__qualname__ = "Embedding.__init__"
 
 
 class CosineSimilarity(nn.Module):
@@ -3138,7 +3147,10 @@ class Upsample(nn.Module):
                  align_corners=None, recompute_scale_factor=None):
         super().__init__()
         self.size = size
-        self.scale_factor = scale_factor
+        if isinstance(scale_factor, (tuple, list)):
+            self.scale_factor = tuple(float(factor) for factor in scale_factor)
+        else:
+            self.scale_factor = float(scale_factor) if scale_factor is not None else None
         self.mode = mode
         self.align_corners = align_corners
         self.recompute_scale_factor = recompute_scale_factor

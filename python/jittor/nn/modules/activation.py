@@ -120,7 +120,7 @@ class _FunctionModule(jt.Module):
         return function(*args, *self.args, **self.kw)
 
     def __str__(self):
-        return "{}({})".format(self._function_name, self.extra_repr())
+        return "{}({})".format(self._get_name(), self.extra_repr())
 
     def extra_repr(self):
         return ",".join(map(str, self.args))
