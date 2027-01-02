@@ -241,6 +241,10 @@ class Conv1d(jt.Module):
                                  dtype=dtype)]
         self.weight = self._conv[0].weight.squeeze(-1)
         self.bias = self._conv[0].bias
+        # Detach the internal Conv2d helper's bias alias so frontend parameter
+        # adoption does not treat Conv1d.bias as a shared child tensor; execute()
+        # re-binds conv.bias = self.bias on every fallback call.
+        self._conv[0].bias = None
 
     def execute(self, x):
         unbatched = (x.dim() == 2)
