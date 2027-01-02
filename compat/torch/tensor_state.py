@@ -6,9 +6,10 @@ private registries can be adopted once, but are never published as aliases.
 
 from __future__ import annotations
 
+from functools import wraps
+import sys as _sys
 from types import ModuleType
 from weakref import WeakKeyDictionary, ref
-from functools import wraps
 from typing import Any, List
 
 from ..transaction import InstallTransaction, TransactionConflict, _MISSING
@@ -45,18 +46,22 @@ _STATE_CACHE: WeakKeyDictionary[Any, Any] = WeakKeyDictionary()
 _EXTRA_CACHE_CLEARERS = []
 
 
+def loaded_module(name):
+    """Return an already-imported module without triggering an import."""
+    return _sys.modules.get(name)
+
+
 def _clear_resolution_caches():
     """Drop every memoized binding resolution. Called on rebind only."""
     _OWNER_CACHE.clear()
     _CONTEXT_CACHE.clear()
     _STATE_CACHE.clear()
-    import sys as _sys
     for mod_name, fn_name in (
         ("jittor.compat.torch.installers.cuda.api", "_clear_cuda_runtime_cache"),
         ("jittor.compat.torch.installers.distributed", "_clear_dist_state_cache"),
         ("jittor.compat.torch.installers.tensor.method_api", "_clear_device_singletons"),
     ):
-        mod = _sys.modules.get(mod_name)
+        mod = loaded_module(mod_name)
         if mod is not None:
             clearer = getattr(mod, fn_name, None)
             if clearer is not None:

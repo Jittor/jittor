@@ -26,7 +26,7 @@ from ...grad import enable_grad, inference_mode, no_grad
 
 from ...nested import _NestedTensor, _NestedTensorBase, _StridedNestedTensor, _bind_nested_layouts, _rebuild_var_from_numpy, _TorchSize, _torch_prune_leaf_registry, _torch_register_leaf
 
-from ...tensor_state import get_tensor_state
+from ...tensor_state import get_tensor_state, loaded_module as _loaded_module
 from ...tensor_layout import (
     CHANNELS_LAST,
     CHANNELS_LAST_3D,
@@ -1957,7 +1957,6 @@ def _cat_grad_result(value, tensors):
 
 
 def _canonical_concat_unoverridden(tensors):
-    import sys as _sys
     from jittor._runtime import dispatch as _d
     if (_d.dispatch_context is not _d._NATIVE_DISPATCH_CONTEXT
             or _d.select_kernel is not _d._NATIVE_SELECT_OWNER
@@ -1982,7 +1981,7 @@ def _canonical_concat_unoverridden(tensors):
             return False
         sc = scands[0]
         sfn = sc.implementation
-        smod = _sys.modules.get("jittor.backends.cuda.kernels.misc.concat_cuda")
+        smod = _loaded_module("jittor.backends.cuda.kernels.misc.concat_cuda")
         orig_strided = getattr(smod, "concat_strided_inference", None) if smod is not None else None
         orig_strided_impl = getattr(orig_strided, "__wrapped__", orig_strided)
         return (
@@ -1995,7 +1994,7 @@ def _canonical_concat_unoverridden(tensors):
             return False
         c = cands[0]
         fn = c.implementation
-        acl_mod = _sys.modules.get("jittor.backends.acl.kernels.tensor")
+        acl_mod = _loaded_module("jittor.backends.acl.kernels.tensor")
         orig_concat = getattr(acl_mod, "_ORIG_CONCAT", None) if acl_mod is not None else None
         return (
             orig_concat is not None
@@ -2012,7 +2011,7 @@ def _canonical_concat_unoverridden(tensors):
             return False
         c = cands[0]
         fn = c.implementation
-        rocm_mod = _sys.modules.get("jittor.backends.rocm.kernels")
+        rocm_mod = _loaded_module("jittor.backends.rocm.kernels")
         orig_rocm = getattr(rocm_mod, "_concat", None) if rocm_mod is not None else None
         return (
             orig_rocm is not None

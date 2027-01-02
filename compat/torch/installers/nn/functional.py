@@ -2888,33 +2888,33 @@ def _install_functional(ctx):
         from .pooling import install as install_pooling
         install_pooling(nn, F)
     if hasattr(nn, "MaxPool2d") and not getattr(nn.MaxPool2d.execute, "_torch_dispatch_wrapped", False):
-        _orig_mp2d_exec = nn.MaxPool2d.execute
+        _orig_mp2d_execute = nn.MaxPool2d.execute
         def _mp2d_exec_dispatch(self, x):
             if _active_threads and any_torch_dispatch_mode_on_stack():
                 return F.max_pool2d(
                     x, self.kernel_size, self.stride, self.padding,
                     self.dilation, self.ceil_mode, self.return_indices,
                 )
-            return _orig_mp2d_exec(self, x)
+            return _orig_mp2d_execute(self, x)
         _mp2d_exec_dispatch._torch_dispatch_wrapped = True
         nn.MaxPool2d.execute = _mp2d_exec_dispatch
     if hasattr(nn, "AvgPool2d") and not getattr(nn.AvgPool2d.execute, "_torch_dispatch_wrapped", False):
-        _orig_ap2d_exec = nn.AvgPool2d.execute
+        _orig_ap2d_execute = nn.AvgPool2d.execute
         def _ap2d_exec_dispatch(self, x):
             if _active_threads and any_torch_dispatch_mode_on_stack():
                 return F.avg_pool2d(
                     x, self.kernel_size, self.stride, self.padding,
                     self.ceil_mode, self.count_include_pad, self.divisor_override,
                 )
-            return _orig_ap2d_exec(self, x)
+            return _orig_ap2d_execute(self, x)
         _ap2d_exec_dispatch._torch_dispatch_wrapped = True
         nn.AvgPool2d.execute = _ap2d_exec_dispatch
     if hasattr(nn, "AdaptiveAvgPool2d") and not getattr(nn.AdaptiveAvgPool2d.execute, "_torch_dispatch_wrapped", False):
-        _orig_aap2d_exec = nn.AdaptiveAvgPool2d.execute
+        _orig_aap2d_execute = nn.AdaptiveAvgPool2d.execute
         def _aap2d_exec_dispatch(self, x):
             if _active_threads and any_torch_dispatch_mode_on_stack():
                 return F.adaptive_avg_pool2d(x, self.output_size)
-            return _orig_aap2d_exec(self, x)
+            return _orig_aap2d_execute(self, x)
         _aap2d_exec_dispatch._torch_dispatch_wrapped = True
         nn.AdaptiveAvgPool2d.execute = _aap2d_exec_dispatch
     # Re-publish the compatibility implementations after backend installers so
