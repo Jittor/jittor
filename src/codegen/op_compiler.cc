@@ -781,7 +781,7 @@ string precompile(unordered_map<string,string> defs, string src, unordered_map<s
                     USER_CHECK(defs.count(value + "_dim"))
                         << "JIT variable " << value << " is not defined";
                     int dim = std::stoi(defs.at(value+"_dim"));
-                    vector<string> keys = {"", "p", "dim", "type"};
+                    vector<string> keys = {"", "p", "dim", "type", "view"};
                     for (int i=0; i<dim; i++) {
                         keys.push_back("stride"+S(i));
                         keys.push_back("shape"+S(i));
@@ -841,10 +841,17 @@ string precompile(unordered_map<string,string> defs, string src, unordered_map<s
                         << expr << " dimension does not match its argument count";
                     std::stringstream ss;
                     ss << prefix << "p[";
+                    const bool debug_bounds = defs.count("__JT_CODE_DEBUG")
+                        && defs.at("__JT_CODE_DEBUG") != "0";
                     for (uint ii=0; ii<args.size(); ii++) {
                         string arg = precompile(defs, args[ii], macros);
                         if (ii) ss << "+";
-                        ss << '(' << arg << ")*" << prefix << "stride" << ii;
+                        if (debug_bounds) {
+                            ss << "jittor::jt_code_checked_axis(" << ii << ",(" << arg << "),"
+                               << prefix << "shape" << ii << ")*" << prefix << "stride" << ii;
+                        } else {
+                            ss << '(' << arg << ")*" << prefix << "stride" << ii;
+                        }
                     }
                     ss << ']';
                     new_src += ss.str();
@@ -920,7 +927,9 @@ string OpCompiler::get_jit_src(Op* op, bool fused_member) {
     for (auto &t : jit_define) {
         // don't add CODE in define
         // this allowed comment exsit in CODE
-        if (t.first == "CODE" || t.first == "HEADER" || t.first == "__JT_CODE_FLAGS_HASH")
+        if (t.first == "CODE" || t.first == "HEADER"
+                || t.first == "__JT_CODE_FLAGS_HASH"
+                || t.first == "__JT_CODE_DEBUG")
             continue;
         string src = "#define " + t.first + " ";
         for (char c : t.second) {
