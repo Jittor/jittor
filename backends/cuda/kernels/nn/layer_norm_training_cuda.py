@@ -2310,7 +2310,14 @@ def _add_layer_norm_amp_cuda(x, normalized_shape, weight, bias, eps):
     return _try_fused_add_layer_norm_cuda(x, weight, bias, eps, out_dtype="float32")
 
 
+_LN_SKIP_REBIND_KEYS = jt.Function._SKIP_REBIND_KEYS | frozenset((
+    "_shape", "_rows", "_hidden", "_header", "_forward", "_backward", "_eps",
+))
+
+
 class LayerNormTrainingCUDA(jt.Function):
+    _SKIP_REBIND_KEYS = _LN_SKIP_REBIND_KEYS
+
     def __init__(self, shape, rows, hidden, header, forward, backward, eps):
         self._shape = shape
         self._rows = rows
@@ -2320,27 +2327,20 @@ class LayerNormTrainingCUDA(jt.Function):
         self._backward = backward
         self._eps = eps
 
-    def _run_call(self, *inputs):
-        self._saved_inputs = tuple(
-            jt.ops.reshape(value, value.shape) if isinstance(value, jt.Var) else value
-            for value in inputs
-        )
-        return super()._run_call(*inputs)
-
-    def execute(self, x_in, weight_in, bias_in, eps_in):
+    def execute(self, x_in, weight_in, bias_in):
         y, mean, rstd = jt.code(
             [self._shape, (self._rows,), (self._rows,)],
             [x_in.dtype, "float32", "float32"],
             [x_in, weight_in, bias_in],
             cuda_header=self._header,
             cuda_src=self._forward,
-            data={"eps": float(eps_in)},
+            data={"eps": self._eps},
         )
-        self.saved = (*self._saved_inputs, mean, rstd)
+        self.saved = (x_in, weight_in, bias_in, mean, rstd)
         return y
 
     def grad(self, grad_y):
-        x_in, weight_in, bias_in, _eps_in, mean, rstd = self.saved
+        x_in, weight_in, bias_in, mean, rstd = self.saved
         if requested_by_torch_autograd():
             # Recompute row statistics through differentiable primitives for
             # the retained graph. The ordinary path below still launches the
@@ -2358,7 +2358,7 @@ class LayerNormTrainingCUDA(jt.Function):
             dx = (row_rstd * (weighted - mean_g - xhat * mean_gx)).reshape(self._shape)
             dw = (gr * xhat).sum(0).reshape(weight_in.shape)
             db = gr.sum(0).reshape(bias_in.shape)
-            return dx, dw, db, None
+            return dx, dw, db
         if grad_y.dtype != x_in.dtype:
             grad_y = grad_y.cast(x_in.dtype)
         if not grad_y._storage_is_contiguous():
@@ -2370,7 +2370,7 @@ class LayerNormTrainingCUDA(jt.Function):
             cuda_header=self._header,
             cuda_src=self._backward,
         )
-        return outputs[0], outputs[1], outputs[2], None
+        return outputs[0], outputs[1], outputs[2]
 
 
 @optional_kernel("nn.layer_norm.training", ("cuda", "rocm_legacy", "corex_legacy"),
@@ -2392,4 +2392,4 @@ def _layer_norm_cuda(x, normalized_shape, weight, bias, eps):
     eps_f = float(eps)
     return LayerNormTrainingCUDA(
         shape, rows, hidden, header, forward, backward, eps_f
-    )._run_call(x, weight, bias, eps_f)
+    )._run_call(x, weight, bias)

@@ -87,3 +87,54 @@ def test_the_callers_var_is_untouched(device):
     jt.grad(first.sum(), x).sync()
     assert x.id == before
     np.testing.assert_allclose(x.numpy(), [2.0, -1.5])
+
+
+@pytest.mark.parametrize("saved_kind", ["direct", "tuple", "nested"])
+@pytest.mark.parametrize("sync", ["none", "input", "output"])
+def test_three_taped_inputs_second_derivative_and_skip_rebind_keys(device, saved_kind, sync):
+    class TriLinear(jt.Function):
+        _SKIP_REBIND_KEYS = jt.Function._SKIP_REBIND_KEYS | frozenset(("_meta_tag", "_ignored_var"))
+
+        def execute(self, a, b, c):
+            self._meta_tag = "tri"
+            self._ignored_var = (a + b).stop_grad()
+            if saved_kind == "direct":
+                self.a = a
+                self.b = b
+                self.c = c
+            elif saved_kind == "tuple":
+                self.saved = (a, b, c)
+            else:
+                self.saved = {"ab": [a, (b,)], "c": c}
+            out = a * a * b + b * c * c
+            if sync == "input":
+                jt.sync([a, b, c], device_sync=True)
+            elif sync == "output":
+                jt.sync([out], device_sync=True)
+            return out
+
+        def grad(self, g):
+            if saved_kind == "direct":
+                a, b, c = self.a, self.b, self.c
+            elif saved_kind == "tuple":
+                a, b, c = self.saved
+            else:
+                a, b, c = self.saved["ab"][0], self.saved["ab"][1][0], self.saved["c"]
+            return g * (2 * a * b), g * (a * a + c * c), g * (2 * b * c)
+
+    a_np = np.array([1.5, -2.0], dtype=np.float32)
+    b_np = np.array([0.75, 1.25], dtype=np.float32)
+    c_np = np.array([-0.5, 2.5], dtype=np.float32)
+    a, b, c = jt.array(a_np), jt.array(b_np), jt.array(c_np)
+    with jt.flag_scope(missing_grad_error=1):
+        y = TriLinear.apply(a, b, c)
+        ga, gb, gc = jt.grad(y.sum(), [a, b, c])
+        d2a, d2b, d2c = jt.grad((ga + gb + gc).sum(), [a, b, c])
+    np.testing.assert_allclose(y.numpy(), a_np * a_np * b_np + b_np * c_np * c_np, rtol=2e-6, atol=2e-6)
+    np.testing.assert_allclose(ga.numpy(), 2 * a_np * b_np, rtol=2e-6, atol=2e-6)
+    np.testing.assert_allclose(gb.numpy(), a_np * a_np + c_np * c_np, rtol=2e-6, atol=2e-6)
+    np.testing.assert_allclose(gc.numpy(), 2 * b_np * c_np, rtol=2e-6, atol=2e-6)
+    # d/da(2ab + a^2 + c^2 + 2bc) = 2b + 2a; d/db = 2a + 2c; d/dc = 2c + 2b
+    np.testing.assert_allclose(d2a.numpy(), 2 * b_np + 2 * a_np, rtol=2e-6, atol=2e-6)
+    np.testing.assert_allclose(d2b.numpy(), 2 * a_np + 2 * c_np, rtol=2e-6, atol=2e-6)
+    np.testing.assert_allclose(d2c.numpy(), 2 * c_np + 2 * b_np, rtol=2e-6, atol=2e-6)
