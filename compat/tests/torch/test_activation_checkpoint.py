@@ -447,3 +447,43 @@ def test_checkpoint_preserves_pending_random_draws(native_device):
     expected = run(False)
     for actual, reference in zip(run(True), expected):
         np.testing.assert_array_equal(actual, reference)
+
+
+@pytest.mark.parametrize("use_reentrant", [True, False])
+@pytest.mark.parametrize("use_autocast", [False, True])
+def test_checkpoint_restores_autocast_torch_dtype_on_replay(native_device, use_reentrant, use_autocast):
+    # Regression for autocast_configured_dtype() string leaking into autocast(dtype=...).
+    ac_dtype = torch.float16 if native_device == "cuda" else torch.bfloat16
+    w = torch.tensor([[0.5, -0.25], [0.75, 0.25]], device=native_device, dtype=torch.float32, requires_grad=True)
+    x_ref = torch.tensor([[1.0, -0.5], [0.25, 0.75]], device=native_device, dtype=torch.float32, requires_grad=True)
+    w_ref = w.detach().clone().requires_grad_(True)
+    x_chk = x_ref.detach().clone().requires_grad_(True)
+
+    seen_autocast = []
+
+    def fn(inp, weight):
+        seen_autocast.append((
+            torch.is_autocast_enabled() if native_device == "cuda" else torch.is_autocast_cpu_enabled(),
+            torch.get_autocast_dtype(native_device),
+        ))
+        return (inp @ weight).relu()
+
+    with torch.autocast(device_type=native_device, dtype=ac_dtype, enabled=use_autocast):
+        y_ref = fn(x_ref, w_ref)
+    y_ref.sum().backward()
+
+    seen_autocast.clear()
+    with torch.autocast(device_type=native_device, dtype=ac_dtype, enabled=use_autocast):
+        y_chk = torch.utils.checkpoint.checkpoint(fn, x_chk, w, use_reentrant=use_reentrant)
+    # Run backward outside the autocast block to verify replay restores the forward autocast state.
+    y_chk.sum().backward()
+
+    assert len(seen_autocast) == 2
+    assert seen_autocast[0] == seen_autocast[1]
+    assert seen_autocast[0][0] is use_autocast
+    if use_autocast:
+        assert seen_autocast[0][1] == ac_dtype
+    atol = 1e-2 if use_autocast else 1e-5
+    np.testing.assert_allclose(snapshot(y_chk.float()), snapshot(y_ref.float()), rtol=atol, atol=atol)
+    np.testing.assert_allclose(snapshot(x_chk.grad.float()), snapshot(x_ref.grad.float()), rtol=atol, atol=atol)
+    np.testing.assert_allclose(snapshot(w.grad.float()), snapshot(w_ref.grad.float()), rtol=atol, atol=atol)
