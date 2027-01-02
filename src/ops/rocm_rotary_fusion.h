@@ -3,7 +3,7 @@
 #include "core/var.h"
 #include "ops/op_register.h"
 #include "ops/composite/code_op.h"
-#include "ops/composite/code_source.h"
+#include "ops/composite/rope_code_token.h"
 #include "ops/composite/getitem_op.h"
 #include "ops/composite/setitem_op.h"
 #include "runtime/device.h"

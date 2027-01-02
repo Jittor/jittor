@@ -25,6 +25,7 @@
 #include "runtime/launch_diagnostics.h"
 #include "ops/op_register.h"
 #include "ops/composite/array_op.h"
+#include "ops/composite/code_linear_epilogue.h"
 #include "ops/composite/code_op.h"
 #include "ops/composite/contiguous_op.h"
 #include "codegen/nvrtc_compiler.h"
@@ -3496,10 +3497,10 @@ bool try_run_single_cuda_op_fast(
             && op->flag(OpFlags::_has_gopt) && vars.size() == 1
             && op->is_op(op_ids::code())) {
         auto* cop = static_cast<CodeOp*>(op);
-        if (cop->linear_epilogue_consumer.active) {
+        if (code_has_active_linear_epilogue_consumer(cop)) {
             std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
             SetupFreeBuffer defer_rewrites;
-            if (cop->try_fuse_linear_epilogue(/*planning_held=*/false)) {
+            if (code_try_fuse_linear_epilogue(cop, /*planning_held=*/false)) {
                 cop->set_flag(OpFlags::_has_gopt, 0);
             }
         }
