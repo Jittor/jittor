@@ -302,6 +302,65 @@ __device__ __forceinline__ bool t0_is_float(T0DType dt) {
     return dt == T0DType::F32 || dt == T0DType::F64 || dt == T0DType::F16 || dt == T0DType::BF16;
 }
 
+__device__ __forceinline__ float t0_sign_f32(float x) {
+    if ((__float_as_uint(x) & 0x7fffffffu) > 0x7f800000u) return x;
+    return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f);
+}
+__device__ __forceinline__ double t0_sign_f64(double x) {
+    if ((static_cast<uint64_t>(__double_as_longlong(x)) & 0x7fffffffffffffffull) > 0x7ff0000000000000ull) return x;
+    return (x > 0.0) ? 1.0 : ((x < 0.0) ? -1.0 : 0.0);
+}
+__device__ __forceinline__ float t0_hypot_f32(float a, float b) {
+    if (((__float_as_uint(a) & 0x7fffffffu) == 0x7f800000u) ||
+        ((__float_as_uint(b) & 0x7fffffffu) == 0x7f800000u)) {
+        return CUDART_INF_F;
+    }
+    return ::hypotf(a, b);
+}
+__device__ __forceinline__ double t0_hypot_f64(double a, double b) {
+    if (((static_cast<uint64_t>(__double_as_longlong(a)) & 0x7fffffffffffffffull) == 0x7ff0000000000000ull) ||
+        ((static_cast<uint64_t>(__double_as_longlong(b)) & 0x7fffffffffffffffull) == 0x7ff0000000000000ull)) {
+        return CUDART_INF;
+    }
+    return ::hypot(a, b);
+}
+__device__ __forceinline__ float t0_logaddexp_f32(float a, float b) {
+    if (((__float_as_uint(a) & 0x7fffffffu) > 0x7f800000u) ||
+        ((__float_as_uint(b) & 0x7fffffffu) > 0x7f800000u)) {
+        return a + b;
+    }
+    if (a == b) {
+        if ((__float_as_uint(a) & 0x7fffffffu) == 0x7f800000u) return a;
+        return a + 0.6931471805599453094172f;
+    }
+    float m = (a > b) ? a : b;
+    float d = (a > b) ? (b - a) : (a - b);
+    return m + ::log1pf(::expf(d));
+}
+__device__ __forceinline__ double t0_logaddexp_f64(double a, double b) {
+    if (((static_cast<uint64_t>(__double_as_longlong(a)) & 0x7fffffffffffffffull) > 0x7ff0000000000000ull) ||
+        ((static_cast<uint64_t>(__double_as_longlong(b)) & 0x7fffffffffffffffull) > 0x7ff0000000000000ull)) {
+        return a + b;
+    }
+    if (a == b) {
+        if ((static_cast<uint64_t>(__double_as_longlong(a)) & 0x7fffffffffffffffull) == 0x7ff0000000000000ull) return a;
+        return a + 0.693147180559945309417232121458176568;
+    }
+    double m = (a > b) ? a : b;
+    double d = (a > b) ? (b - a) : (a - b);
+    return m + ::log1p(::exp(d));
+}
+__device__ __forceinline__ float t0_xlogy_f32(float x, float y) {
+    if ((__float_as_uint(y) & 0x7fffffffu) > 0x7f800000u) return y;
+    if (x == 0.0f) return 0.0f;
+    return x * ::logf(y);
+}
+__device__ __forceinline__ double t0_xlogy_f64(double x, double y) {
+    if ((static_cast<uint64_t>(__double_as_longlong(y)) & 0x7fffffffffffffffull) > 0x7ff0000000000000ull) return y;
+    if (x == 0.0) return 0.0;
+    return x * ::log(y);
+}
+
 __device__ __forceinline__ float t0_apply_unary_f32(T0UnaryOp op, float x, T0DType ty) {
     switch (op) {
         case T0UnaryOp::Cast:
@@ -310,12 +369,18 @@ __device__ __forceinline__ float t0_apply_unary_f32(T0UnaryOp op, float x, T0DTy
         case T0UnaryOp::Negative: return -x;
         case T0UnaryOp::Relu:     return x < 0.0f ? 0.0f : x;
         case T0UnaryOp::Exp:      return ::expf(x);
+        case T0UnaryOp::Expm1:    return ::expm1f(x);
+        case T0UnaryOp::Exp2:     return ::exp2f(x);
         case T0UnaryOp::Log:      return ::logf(x);
         case T0UnaryOp::Log1p:    return ::log1pf(x);
+        case T0UnaryOp::Log2:     return ::log2f(x);
         case T0UnaryOp::Sqrt:     return ::sqrtf(x);
+        case T0UnaryOp::Rsqrt:    return ::rsqrtf(x);
         case T0UnaryOp::Round:    return ::rintf(x);
         case T0UnaryOp::Floor:    return ::floorf(x);
         case T0UnaryOp::Ceil:     return ::ceilf(x);
+        case T0UnaryOp::Trunc:    return ::truncf(x);
+        case T0UnaryOp::Sign:     return t0_sign_f32(x);
         case T0UnaryOp::RoundInt: return ::roundf(x);
         case T0UnaryOp::FloorInt: return ::floorf(x);
         case T0UnaryOp::CeilInt:  return ::ceilf(x);
@@ -348,12 +413,18 @@ __device__ __forceinline__ double t0_apply_unary_f64(T0UnaryOp op, double x) {
         case T0UnaryOp::Negative: return -x;
         case T0UnaryOp::Relu:     return x < 0.0 ? 0.0 : x;
         case T0UnaryOp::Exp:      return ::exp(x);
+        case T0UnaryOp::Expm1:    return ::expm1(x);
+        case T0UnaryOp::Exp2:     return ::exp2(x);
         case T0UnaryOp::Log:      return ::log(x);
         case T0UnaryOp::Log1p:    return ::log1p(x);
+        case T0UnaryOp::Log2:     return ::log2(x);
         case T0UnaryOp::Sqrt:     return ::sqrt(x);
+        case T0UnaryOp::Rsqrt:    return ::rsqrt(x);
         case T0UnaryOp::Round:    return ::rint(x);
         case T0UnaryOp::Floor:    return ::floor(x);
         case T0UnaryOp::Ceil:     return ::ceil(x);
+        case T0UnaryOp::Trunc:    return ::trunc(x);
+        case T0UnaryOp::Sign:     return t0_sign_f64(x);
         case T0UnaryOp::RoundInt: return ::round(x);
         case T0UnaryOp::FloorInt: return ::floor(x);
         case T0UnaryOp::CeilInt:  return ::ceil(x);
@@ -423,6 +494,7 @@ __global__ void k_unary_generic(T0UnaryOp op, T0DType tx, T0DType ty,
             if (op == T0UnaryOp::Abs) v = (v < 0) ? (int64_t)(0ULL - (uint64_t)v) : v;
             else if (op == T0UnaryOp::Negative) v = (int64_t)(0ULL - (uint64_t)v);
             else if (op == T0UnaryOp::Relu) v = (v > 0) ? v : 0;
+            else if (op == T0UnaryOp::Sign) v = (v > 0) ? 1 : ((v < 0) ? -1 : 0);
             t0_store_i64(y, i, ty, v);
         }
     }
@@ -444,6 +516,11 @@ __global__ void k_binary_f32_contig(T0BinaryOp op, const float* x, const float* 
             case T0BinaryOp::Pow:         r = t0_signed_pow_f32(a, b); break;
             case T0BinaryOp::Maximum:     r = t0_max_f32(a, b); break;
             case T0BinaryOp::Minimum:     r = t0_min_f32(a, b); break;
+            case T0BinaryOp::Atan2:       r = ::atan2f(a, b); break;
+            case T0BinaryOp::Hypot:       r = t0_hypot_f32(a, b); break;
+            case T0BinaryOp::Copysign:    r = ::copysignf(a, b); break;
+            case T0BinaryOp::LogAddExp:   r = t0_logaddexp_f32(a, b); break;
+            case T0BinaryOp::Xlogy:       r = t0_xlogy_f32(a, b); break;
             default: break;
         }
         z[i] = r;
@@ -522,6 +599,11 @@ __global__ void k_binary_generic(T0BinaryOp op, T0DType tx, T0DType ty, T0DType 
                 case T0BinaryOp::Pow:         r = t0_is_float(ty) ? t0_signed_pow_f64(a, b) : t0_signed_pow_f64_i64(a, t0_load_i64(y, yi, ty)); break;
                 case T0BinaryOp::Maximum:     r = t0_max_f64(a, b); break;
                 case T0BinaryOp::Minimum:     r = t0_min_f64(a, b); break;
+                case T0BinaryOp::Atan2:       r = ::atan2(a, b); break;
+                case T0BinaryOp::Hypot:       r = t0_hypot_f64(a, b); break;
+                case T0BinaryOp::Copysign:    r = ::copysign(a, b); break;
+                case T0BinaryOp::LogAddExp:   r = t0_logaddexp_f64(a, b); break;
+                case T0BinaryOp::Xlogy:       r = t0_xlogy_f64(a, b); break;
                 default: break;
             }
             static_cast<double*>(z)[i] = r;
@@ -538,6 +620,11 @@ __global__ void k_binary_generic(T0BinaryOp op, T0DType tx, T0DType ty, T0DType 
                 case T0BinaryOp::Pow:         r = t0_is_float(ty) ? t0_signed_pow_f32(a, b) : t0_signed_pow_f32_i64(a, t0_load_i64(y, yi, ty)); break;
                 case T0BinaryOp::Maximum:     r = t0_max_f32(a, b); break;
                 case T0BinaryOp::Minimum:     r = t0_min_f32(a, b); break;
+                case T0BinaryOp::Atan2:       r = ::atan2f(a, b); break;
+                case T0BinaryOp::Hypot:       r = t0_hypot_f32(a, b); break;
+                case T0BinaryOp::Copysign:    r = ::copysignf(a, b); break;
+                case T0BinaryOp::LogAddExp:   r = t0_logaddexp_f32(a, b); break;
+                case T0BinaryOp::Xlogy:       r = t0_xlogy_f32(a, b); break;
                 default: break;
             }
             t0_store_f32(z, i, tz, r);
@@ -997,6 +1084,11 @@ __device__ __forceinline__ float t0_apply_binary_f32(T0BinaryOp op, float a, flo
         case T0BinaryOp::Pow:         return t0_signed_pow_f32(a, b);
         case T0BinaryOp::Maximum:     return t0_max_f32(a, b);
         case T0BinaryOp::Minimum:     return t0_min_f32(a, b);
+        case T0BinaryOp::Atan2:       return ::atan2f(a, b);
+        case T0BinaryOp::Hypot:       return t0_hypot_f32(a, b);
+        case T0BinaryOp::Copysign:    return ::copysignf(a, b);
+        case T0BinaryOp::LogAddExp:   return t0_logaddexp_f32(a, b);
+        case T0BinaryOp::Xlogy:       return t0_xlogy_f32(a, b);
         default:                      return 0.0f;
     }
 }
@@ -1638,7 +1730,7 @@ void cuda_tier0_unary(T0UnaryOp op, T0DType tx, T0DType ty,
 void cuda_tier0_binary(T0BinaryOp op, T0DType tx, T0DType ty, T0DType tz,
                        const void* x, const void* y, void* z, const T0ShapeMeta& meta) {
     if (meta.num <= 0) return;
-    if (tx == ty && ty == tz && op >= T0BinaryOp::Add && op <= T0BinaryOp::Minimum) {
+    if (tx == ty && ty == tz && op >= T0BinaryOp::Add && op <= T0BinaryOp::Xlogy) {
         if (tz == T0DType::F32) {
             launch_tier0_binary_vec_typed<T0DType::F32>(op, x, y, z, meta);
             checkCudaErrors(cudaGetLastError());

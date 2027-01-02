@@ -29,8 +29,12 @@ unordered_map<string,string> common_op_type_cuda_map = {
     {"conj", "($2)"},   // conj(real) is identity (torch parity)
     {"log", "@if(@strcmp($1,float32)==0,::logf(($1)($2)),::log(($1)($2)))"},
     {"log1p", "@if(@strcmp($1,float32)==0,(($1)::log1pf(($1)($2))),(($1)::log1p(($1)($2))))"},
+    {"log2", "@if(@strcmp($1,float32)==0,(($1)::log2f(($1)($2))),(($1)::log2(($1)($2))))"},
     {"exp", "@if(@strcmp($1,float32)==0,::expf(($1)($2)),::exp(($1)($2)))"},
+    {"expm1", "@if(@strcmp($1,float32)==0,(($1)::expm1f(($1)($2))),(($1)::expm1(($1)($2))))"},
+    {"exp2", "@if(@strcmp($1,float32)==0,(($1)::exp2f(($1)($2))),(($1)::exp2(($1)($2))))"},
     {"sqrt", "@if(@strcmp($1,float32)==0,::sqrtf(($1)($2)),::sqrt(($1)($2)))"},
+    {"rsqrt", "@if(@strcmp($1,float32)==0,(($1)::rsqrtf(($1)($2))),(($1)::rsqrt(($1)($2))))"},
     // numpy and torch round halves to even (round(0.5)==0, round(2.5)==2);
     // ::roundf rounds halves away from zero. ::rint follows the current
     // rounding mode, which is to-nearest-even and is never changed here.
@@ -43,6 +47,8 @@ unordered_map<string,string> common_op_type_cuda_map = {
     {"round", "@if(@strcmp($1,float32)==0,(($1) ::rintf(($1)($2))),@if(@strcmp($1,float64)==0,(($1) ::rint((double)($2))),($1)($2)))"},
     {"floor", "@if(@strcmp($1,float32)==0,(($1) ::floorf(($2))),@if(@strcmp($1,float64)==0,(($1) ::floor((double)($2))),($1)($2)))"},
     {"ceil", "@if(@strcmp($1,float32)==0,(($1) ::ceilf(($2))),@if(@strcmp($1,float64)==0,(($1) ::ceil((double)($2))),($1)($2)))"},
+    {"trunc", "@if(@strcmp($1,float32)==0,(($1) ::truncf(($2))),@if(@strcmp($1,float64)==0,(($1) ::trunc((double)($2))),($1)($2)))"},
+    {"sign", "jittor::_sign(($1)($2))"},
     {"round_int", "(($1) ::roundf(($2)))"},
     {"floor_int", "(($1) ::floorf(($2)))"},
     {"ceil_int", "(($1) ::ceilf(($2)))"},
@@ -76,6 +82,11 @@ unordered_map<string,string> common_op_type_cuda_map = {
     {"mod", "@if(@strcmp($1,float32)==0,jittor::_floor_mod_float($1($2), $1($4)),@if(@strcmp($1,float64)==0,jittor::_floor_mod_float($1($2), $1($4)),jittor::_floor_mod($1($2), $1($4))))"},
     {"fmod", "@if(@strcmp($1,float32)==0,jittor::_fmod_ieee($1($2), $1($4)),@if(@strcmp($1,float64)==0,jittor::_fmod_ieee($1($2), $1($4)),jittor::_fmod_int($1($2), $1($4))))"},
     {"floor_divide", "@if(@strcmp($1,float32)==0,jittor::_floor_divide_float($1($2), $1($4)),@if(@strcmp($1,float64)==0,jittor::_floor_divide_float($1($2), $1($4)),jittor::_floor_divide($1($2), $1($4))))"},
+    {"atan2", "@if(@strcmp($1,float32)==0,(($1)::atan2f(($1)($2),($1)($4))),(($1)::atan2(($1)($2),($1)($4))))"},
+    {"hypot", "jittor::_hypot(($1)($2),($1)($4))"},
+    {"copysign", "@if(@strcmp($1,float32)==0,(($1)::copysignf(($1)($2),($1)($4))),(($1)::copysign(($1)($2),($1)($4))))"},
+    {"logaddexp", "jittor::_logaddexp(($1)($2),($1)($4))"},
+    {"xlogy", "jittor::_xlogy(($1)($2),($1)($4))"},
     {"init_maximum", "::numeric_min<$1>()"},
     {"init_minimum", "::numeric_max<$1>()"},
 };
@@ -116,13 +127,19 @@ struct CommonOpType : OpByType {
             {"conj", "($2)"},   // conj(real) is identity (torch parity)
             {"log", "std::log(($1)($2))"},
             {"log1p", "(($1)std::log1p(($1)($2)))"},
+            {"log2", "(($1)std::log2(($1)($2)))"},
             {"exp", "std::exp(($1)($2))"},
+            {"expm1", "(($1)std::expm1(($1)($2)))"},
+            {"exp2", "(($1)std::exp2(($1)($2)))"},
             {"sqrt", "std::sqrt(($1)($2))"},
+            {"rsqrt", "(($1)(($1)(1)/std::sqrt(($1)($2))))"},
             // half-to-even for floats; identity for integers so int64/uint64
             // values above 2^53 never round through double.
             {"round", "@if(@strcmp($1,float32)==0,(($1)std::nearbyint((float)($2))),@if(@strcmp($1,float64)==0,(($1)std::nearbyint((double)($2))),($1)($2)))"},
             {"floor", "@if(@strcmp($1,float32)==0,(($1)std::floor((float)($2))),@if(@strcmp($1,float64)==0,(($1)std::floor((double)($2))),($1)($2)))"},
             {"ceil", "@if(@strcmp($1,float32)==0,(($1)std::ceil((float)($2))),@if(@strcmp($1,float64)==0,(($1)std::ceil((double)($2))),($1)($2)))"},
+            {"trunc", "@if(@strcmp($1,float32)==0,(($1)std::trunc((float)($2))),@if(@strcmp($1,float64)==0,(($1)std::trunc((double)($2))),($1)($2)))"},
+            {"sign", "jittor::_sign(($1)($2))"},
             {"round_int", "(($1)std::round(($2)))"},
             {"floor_int", "(($1)std::floor(($2)))"},
             {"ceil_int", "(($1)std::ceil(($2)))"},
@@ -154,6 +171,11 @@ struct CommonOpType : OpByType {
             {"mod", "@if(@strcmp($1,float32)==0,jittor::_floor_mod_float($1($2), $1($4)),@if(@strcmp($1,float64)==0,jittor::_floor_mod_float($1($2), $1($4)),jittor::_floor_mod($1($2), $1($4))))"},
             {"fmod", "@if(@strcmp($1,float32)==0,jittor::_fmod_ieee($1($2), $1($4)),@if(@strcmp($1,float64)==0,jittor::_fmod_ieee($1($2), $1($4)),jittor::_fmod_int($1($2), $1($4))))"},
             {"floor_divide", "@if(@strcmp($1,float32)==0,jittor::_floor_divide_float($1($2), $1($4)),@if(@strcmp($1,float64)==0,jittor::_floor_divide_float($1($2), $1($4)),jittor::_floor_divide($1($2), $1($4))))"},
+            {"atan2", "(($1)std::atan2(($1)($2),($1)($4)))"},
+            {"hypot", "jittor::_hypot(($1)($2),($1)($4))"},
+            {"copysign", "(($1)std::copysign(($1)($2),($1)($4)))"},
+            {"logaddexp", "jittor::_logaddexp(($1)($2),($1)($4))"},
+            {"xlogy", "jittor::_xlogy(($1)($2),($1)($4))"},
             // The identity a float reduction folds *from* has to be
             // an infinity, not the lowest finite value. `max(lowest(), -inf)`
             // keeps `lowest()`, so a float32 tensor whose maximum really is
@@ -255,6 +277,12 @@ struct CommonOpType : OpByType {
         if (src.find("jittor::_fp_is") != string::npos &&
             src.find("type/fp_class_compute.h") == string::npos)
             includes += "#include \"type/fp_class_compute.h\"\n";
+        if ((src.find("jittor::_sign(") != string::npos ||
+             src.find("jittor::_hypot(") != string::npos ||
+             src.find("jittor::_logaddexp(") != string::npos ||
+             src.find("jittor::_xlogy(") != string::npos) &&
+            src.find("type/elem_math_compute.h") == string::npos)
+            includes += "#include \"type/elem_math_compute.h\"\n";
         if (src.find("jittor::_fast_erff") != string::npos &&
             src.find("type/cpu_math.h") == string::npos)
             includes += "#include \"type/cpu_math.h\"\n";

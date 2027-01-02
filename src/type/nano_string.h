@@ -64,6 +64,11 @@ constexpr int ns_max_len = 16;
     m(bitwise_or) \
     m(bitwise_xor) \
     m(mean) \
+    m(atan2) \
+    m(hypot) \
+    m(copysign) \
+    m(logaddexp) \
+    m(xlogy) \
 \
     m(abs) \
     m(negative) \
@@ -72,11 +77,17 @@ constexpr int ns_max_len = 16;
     m(bitwise_not) \
     m(log) \
     m(log1p) \
+    m(log2) \
     m(exp) \
+    m(expm1) \
+    m(exp2) \
     m(sqrt) \
+    m(rsqrt) \
     m(round) \
     m(floor) \
     m(ceil) \
+    m(trunc) \
+    m(sign) \
     m(round_int) \
     m(floor_int) \
     m(ceil_int) \

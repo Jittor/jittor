@@ -50,6 +50,7 @@
 #include "runtime/profiler/profiler.h"
 #include "runtime/profiler/step_trace.h"
 #include "type/cpu_math.h"
+#include "type/elem_math_compute.h"
 #include "type/floor_divide_compute.h"
 #include "type/minmax_compute.h"
 #include "utils/flags.h"
@@ -127,12 +128,18 @@ static inline T0UnaryOp to_t0_unary(NanoString ns) {
     if (ns == ns_conj) return T0UnaryOp::Conj;
     if (ns == ns_relu) return T0UnaryOp::Relu;
     if (ns == ns_exp) return T0UnaryOp::Exp;
+    if (ns == ns_expm1) return T0UnaryOp::Expm1;
+    if (ns == ns_exp2) return T0UnaryOp::Exp2;
     if (ns == ns_log) return T0UnaryOp::Log;
     if (ns == ns_log1p) return T0UnaryOp::Log1p;
+    if (ns == ns_log2) return T0UnaryOp::Log2;
     if (ns == ns_sqrt) return T0UnaryOp::Sqrt;
+    if (ns == ns_rsqrt) return T0UnaryOp::Rsqrt;
     if (ns == ns_round) return T0UnaryOp::Round;
     if (ns == ns_floor) return T0UnaryOp::Floor;
     if (ns == ns_ceil) return T0UnaryOp::Ceil;
+    if (ns == ns_trunc) return T0UnaryOp::Trunc;
+    if (ns == ns_sign) return T0UnaryOp::Sign;
     if (ns == ns_round_int) return T0UnaryOp::RoundInt;
     if (ns == ns_floor_int) return T0UnaryOp::FloorInt;
     if (ns == ns_ceil_int) return T0UnaryOp::CeilInt;
@@ -165,6 +172,11 @@ static inline T0BinaryOp to_t0_binary(NanoString ns) {
     if (ns == ns_pow) return T0BinaryOp::Pow;
     if (ns == ns_maximum) return T0BinaryOp::Maximum;
     if (ns == ns_minimum) return T0BinaryOp::Minimum;
+    if (ns == ns_atan2) return T0BinaryOp::Atan2;
+    if (ns == ns_hypot) return T0BinaryOp::Hypot;
+    if (ns == ns_copysign) return T0BinaryOp::Copysign;
+    if (ns == ns_logaddexp) return T0BinaryOp::LogAddExp;
+    if (ns == ns_xlogy) return T0BinaryOp::Xlogy;
     if (ns == ns_less) return T0BinaryOp::Less;
     if (ns == ns_less_equal) return T0BinaryOp::LessEqual;
     if (ns == ns_greater) return T0BinaryOp::Greater;
@@ -237,7 +249,8 @@ static bool subop_supported(Op* op, BackendId backend) {
         if (uo == T0UnaryOp::Negative && (tx == T0DType::BOOL || ty == T0DType::BOOL)) return false;
         if (uo == T0UnaryOp::BitwiseNot && (t0_is_float(tx) || t0_is_float(ty))) return false;
         if (uo >= T0UnaryOp::Exp && !t0_is_float(ty) &&
-            uo != T0UnaryOp::RoundInt && uo != T0UnaryOp::FloorInt && uo != T0UnaryOp::CeilInt)
+            uo != T0UnaryOp::RoundInt && uo != T0UnaryOp::FloorInt && uo != T0UnaryOp::CeilInt &&
+            uo != T0UnaryOp::Trunc && uo != T0UnaryOp::Sign)
             return false;
         return true;
     }
@@ -251,7 +264,9 @@ static bool subop_supported(Op* op, BackendId backend) {
         T0DType tx = to_t0_dtype(bop->x->dtype());
         T0DType ty = to_t0_dtype(bop->y->dtype());
         T0DType tz = to_t0_dtype(bop->z->dtype());
-        if (bo == T0BinaryOp::Divide && !t0_is_float(tz)) return false;
+        if ((bo == T0BinaryOp::Divide ||
+             (bo >= T0BinaryOp::Atan2 && bo <= T0BinaryOp::Xlogy)) && !t0_is_float(tz))
+            return false;
         if (tz == T0DType::BOOL) {
             bool ok = (bo == T0BinaryOp::Add || bo == T0BinaryOp::Subtract || bo == T0BinaryOp::Multiply ||
                        bo == T0BinaryOp::Maximum || bo == T0BinaryOp::Minimum ||
@@ -672,12 +687,18 @@ static inline float cpu_apply_unary_f32(T0UnaryOp op, float x, T0DType ty) {
         case T0UnaryOp::Negative: return -x;
         case T0UnaryOp::Relu:     return x < 0.0f ? 0.0f : x;
         case T0UnaryOp::Exp:      return std::exp(x);
+        case T0UnaryOp::Expm1:    return std::expm1(x);
+        case T0UnaryOp::Exp2:     return std::exp2(x);
         case T0UnaryOp::Log:      return std::log(x);
         case T0UnaryOp::Log1p:    return std::log1p(x);
+        case T0UnaryOp::Log2:     return std::log2(x);
         case T0UnaryOp::Sqrt:     return std::sqrt(x);
+        case T0UnaryOp::Rsqrt:    return 1.0f / std::sqrt(x);
         case T0UnaryOp::Round:    return std::nearbyint(x);
         case T0UnaryOp::Floor:    return std::floor(x);
         case T0UnaryOp::Ceil:     return std::ceil(x);
+        case T0UnaryOp::Trunc:    return std::trunc(x);
+        case T0UnaryOp::Sign:     return _sign(x);
         case T0UnaryOp::RoundInt: return std::round(x);
         case T0UnaryOp::FloorInt: return std::floor(x);
         case T0UnaryOp::CeilInt:  return std::ceil(x);
@@ -710,12 +731,18 @@ static inline double cpu_apply_unary_f64(T0UnaryOp op, double x) {
         case T0UnaryOp::Negative: return -x;
         case T0UnaryOp::Relu:     return x < 0.0 ? 0.0 : x;
         case T0UnaryOp::Exp:      return std::exp(x);
+        case T0UnaryOp::Expm1:    return std::expm1(x);
+        case T0UnaryOp::Exp2:     return std::exp2(x);
         case T0UnaryOp::Log:      return std::log(x);
         case T0UnaryOp::Log1p:    return std::log1p(x);
+        case T0UnaryOp::Log2:     return std::log2(x);
         case T0UnaryOp::Sqrt:     return std::sqrt(x);
+        case T0UnaryOp::Rsqrt:    return 1.0 / std::sqrt(x);
         case T0UnaryOp::Round:    return std::nearbyint(x);
         case T0UnaryOp::Floor:    return std::floor(x);
         case T0UnaryOp::Ceil:     return std::ceil(x);
+        case T0UnaryOp::Trunc:    return std::trunc(x);
+        case T0UnaryOp::Sign:     return _sign(x);
         case T0UnaryOp::RoundInt: return std::round(x);
         case T0UnaryOp::FloorInt: return std::floor(x);
         case T0UnaryOp::CeilInt:  return std::ceil(x);
@@ -772,6 +799,7 @@ static void cpu_tier0_unary(T0UnaryOp op, T0DType tx, T0DType ty,
             if (op == T0UnaryOp::Abs) v = (v < 0) ? (int64_t)(0ULL - (uint64_t)v) : v;
             else if (op == T0UnaryOp::Negative) v = (int64_t)(0ULL - (uint64_t)v);
             else if (op == T0UnaryOp::Relu) v = (v > 0) ? v : 0;
+            else if (op == T0UnaryOp::Sign) v = (v > 0) ? 1 : ((v < 0) ? -1 : 0);
             cpu_store_i64(y, i, ty, v);
         }
     }
@@ -861,6 +889,11 @@ static void cpu_tier0_binary(T0BinaryOp op, T0DType tx, T0DType ty, T0DType tz,
                 case T0BinaryOp::Pow:         r = t0_is_float(ty) ? std::pow(a, b) : cpu_signed_pow_f64_i64(a, cpu_load_i64(y, yi, ty)); break;
                 case T0BinaryOp::Maximum:     r = _max(a, b); break;
                 case T0BinaryOp::Minimum:     r = _min(a, b); break;
+                case T0BinaryOp::Atan2:       r = std::atan2(a, b); break;
+                case T0BinaryOp::Hypot:       r = _hypot(a, b); break;
+                case T0BinaryOp::Copysign:    r = std::copysign(a, b); break;
+                case T0BinaryOp::LogAddExp:   r = _logaddexp(a, b); break;
+                case T0BinaryOp::Xlogy:       r = _xlogy(a, b); break;
                 default: break;
             }
             static_cast<double*>(z)[i] = r;
@@ -877,6 +910,11 @@ static void cpu_tier0_binary(T0BinaryOp op, T0DType tx, T0DType ty, T0DType tz,
                 case T0BinaryOp::Pow:         r = t0_is_float(ty) ? std::pow(a, b) : cpu_signed_pow_f32_i64(a, cpu_load_i64(y, yi, ty)); break;
                 case T0BinaryOp::Maximum:     r = _max(a, b); break;
                 case T0BinaryOp::Minimum:     r = _min(a, b); break;
+                case T0BinaryOp::Atan2:       r = std::atan2(a, b); break;
+                case T0BinaryOp::Hypot:       r = _hypot(a, b); break;
+                case T0BinaryOp::Copysign:    r = std::copysign(a, b); break;
+                case T0BinaryOp::LogAddExp:   r = _logaddexp(a, b); break;
+                case T0BinaryOp::Xlogy:       r = _xlogy(a, b); break;
                 default: break;
             }
             cpu_store_f32(z, i, tz, r);

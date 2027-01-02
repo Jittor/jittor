@@ -50,14 +50,20 @@ struct FP16OpType : OpByType {
             {"conj", "($2)"},   // conj(real) is identity (torch parity)
             {"log", "::hlog(($1)($2))"},
             {"log1p", "(($1)::log1pf(float32($2)))"},
+            {"log2", "(($1)::log2f(float32($2)))"},
             {"exp", "::hexp(($1)($2))"},
+            {"expm1", "(($1)::expm1f(float32($2)))"},
+            {"exp2", "(($1)::exp2f(float32($2)))"},
             {"sqrt", "::hsqrt(($1)($2))"},
+            {"rsqrt", "(($1)::rsqrtf(float32($2)))"},
             // half-to-even, matching numpy/torch and the float32/float64
             // tables. float16 and bfloat16 both widen losslessly to float,
             // so the float spelling is the right one here.
             {"round", "(($1) ::rintf(($2)))"},
             {"floor", "(($1) ::floorf(($2)))"},
             {"ceil", "(($1) ::ceilf(($2)))"},
+            {"trunc", "(($1) ::truncf(float32($2)))"},
+            {"sign", "(($1) jittor::_sign(float32($2)))"},
             {"round_int", "(($1) ::roundf(($2)))"},
             {"floor_int", "(($1) ::floorf(($2)))"},
             {"ceil_int", "(($1) ::ceilf(($2)))"},
@@ -88,6 +94,11 @@ struct FP16OpType : OpByType {
             {"mod", "$1(jittor::_floor_mod_float((float)($2), (float)($4)))"},
             {"fmod", "$1(jittor::_fmod_ieee((float)($2), (float)($4)))"},
             {"floor_divide", "$1(jittor::_floor_divide_float((float)($2), (float)($4)))"},
+            {"atan2", "(($1)::atan2f(float32($2),float32($4)))"},
+            {"hypot", "(($1)jittor::_hypot(float32($2),float32($4)))"},
+            {"copysign", "(($1)::copysignf(float32($2),float32($4)))"},
+            {"logaddexp", "(($1)jittor::_logaddexp(float32($2),float32($4)))"},
+            {"xlogy", "(($1)jittor::_xlogy(float32($2),float32($4)))"},
             {"init_maximum", "::numeric_min<float>()"},
             {"init_minimum", "::numeric_max<float>()"},
             {"equal", "(($2)==($4))"},
@@ -101,11 +112,17 @@ struct FP16OpType : OpByType {
             {"conj", "($2)"},   // conj(real) is identity (torch parity)
             {"log", "std::log(($1)($2))"},
             {"log1p", "(($1)std::log1p(float32($2)))"},
+            {"log2", "(($1)std::log2(float32($2)))"},
             {"exp", "std::exp(($1)($2))"},
+            {"expm1", "(($1)std::expm1(float32($2)))"},
+            {"exp2", "(($1)std::exp2(float32($2)))"},
             {"sqrt", "std::sqrt(($1)($2))"},
+            {"rsqrt", "(($1)(1.0f/std::sqrt(float32($2))))"},
             {"round", "(($1)std::nearbyint(($2)))"},
             {"floor", "(($1)std::floor(($2)))"},
             {"ceil", "(($1)std::ceil(($2)))"},
+            {"trunc", "(($1)std::trunc(float32($2)))"},
+            {"sign", "(($1)jittor::_sign(float32($2)))"},
             {"round_int", "(($1)std::round(($2)))"},
             {"floor_int", "(($1)std::floor(($2)))"},
             {"ceil_int", "(($1)std::ceil(($2)))"},
@@ -141,6 +158,11 @@ struct FP16OpType : OpByType {
             {"mod", "$1(jittor::_floor_mod_float((float)($2), (float)($4)))"},
             {"fmod", "$1(jittor::_fmod_ieee((float)($2), (float)($4)))"},
             {"floor_divide", "$1(jittor::_floor_divide_float((float)($2), (float)($4)))"},
+            {"atan2", "@if(@strcmp($1,float64)==0,std::atan2((double)($2),(double)($4)),(($1)std::atan2(float32($2),float32($4))))"},
+            {"hypot", "@if(@strcmp($1,float64)==0,jittor::_hypot((double)($2),(double)($4)),(($1)jittor::_hypot(float32($2),float32($4))))"},
+            {"copysign", "@if(@strcmp($1,float64)==0,std::copysign((double)($2),(double)($4)),(($1)std::copysign(float32($2),float32($4))))"},
+            {"logaddexp", "@if(@strcmp($1,float64)==0,jittor::_logaddexp((double)($2),(double)($4)),(($1)jittor::_logaddexp(float32($2),float32($4))))"},
+            {"xlogy", "@if(@strcmp($1,float64)==0,jittor::_xlogy((double)($2),(double)($4)),(($1)jittor::_xlogy(float32($2),float32($4))))"},
             // An infinity, not a finite literal. `-32768.0f` is
             // *above* float16's lowest finite value (-65504), so `max` of a
             // tensor that is entirely -65504 -- an ordinary number, the edge of
@@ -212,8 +234,10 @@ struct FP16OpType : OpByType {
         else
             ret = lookup(cpu_map, args.at(0));
         if (is_cuda) {
-            if ((args[1] == "float32"
-                    || (args[0] == "pow" && args[1] == "float64"))
+            const bool f64_math_binary = (args[1] == "float64") && (
+                args[0] == "pow" || args[0] == "atan2" || args[0] == "hypot" ||
+                args[0] == "copysign" || args[0] == "logaddexp" || args[0] == "xlogy");
+            if ((args[1] == "float32" || f64_math_binary)
                     && !both_map.count(args.at(0))) {
                 ret = lookup(common_op_type_cuda_map, args.at(0));
             }
@@ -231,6 +255,8 @@ struct FP16OpType : OpByType {
                 // A cross-half cast must explicitly pass through float32.
                 if (rocm_bf16 && ((target == "float16" && args[i] == "bfloat16")
                         || (target == "bfloat16" && args[i] == "float16")))
+                    return target+"(float32("+arg+"))";
+                if (target == "float64" && (args[i] == "float16" || args[i] == "bfloat16"))
                     return target+"(float32("+arg+"))";
                 return target+"("+arg+")";
             };
@@ -259,7 +285,7 @@ struct FP16OpType : OpByType {
                 if (args[1] == "float16" ||
                     args[1] == "bfloat16" ||
                     args[1] == "float32" ||
-                    (args[0] == "pow" && args[1] == "float64"))
+                    f64_math_binary)
                 {
                     for (int i=3; i<args.size(); i+=2) {
                         if (pow_preserve_int_exp && i == 5) continue;
@@ -309,8 +335,14 @@ struct FP16OpType : OpByType {
         // type/floor_divide_compute.h (see this table's entries).
         string divmod = src.find("jittor::_f") != string::npos
             ? "#include \"type/floor_divide_compute.h\"\n" : "";
+        string elem_math = ((src.find("jittor::_sign(") != string::npos ||
+                             src.find("jittor::_hypot(") != string::npos ||
+                             src.find("jittor::_logaddexp(") != string::npos ||
+                             src.find("jittor::_xlogy(") != string::npos) &&
+                            src.find("type/elem_math_compute.h") == string::npos)
+            ? "#include \"type/elem_math_compute.h\"\n" : "";
         src = src.substr(0, i) + "#include \"type/fp16_compute.h\"\n"
-            "#include \"type/minmax_compute.h\"\n" + divmod +
+            "#include \"type/minmax_compute.h\"\n" + divmod + elem_math +
             src.substr(i);
         return;
     }

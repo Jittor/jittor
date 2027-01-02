@@ -560,9 +560,13 @@ static bool unary_op_supported(NanoString op, NvrtcDType tx, NvrtcDType ty) {
     if (op == ns_abs) return tx == ty || (is_float_dtype(tx) && is_float_dtype(ty));
     if (op == ns_negative) return tx != NvrtcDType::BOOL && ty != NvrtcDType::BOOL;
     if (op == ns_relu) return true;
+    if (op == ns_sign) return true;
+    if (op == ns_trunc) return is_float_dtype(ty) || (!is_float_dtype(tx) && !is_float_dtype(ty));
     if (op == ns_round_int || op == ns_floor_int || op == ns_ceil_int)
         return is_float_dtype(tx) && (ty == NvrtcDType::I32 || ty == NvrtcDType::I64);
-    if (op == ns_exp || op == ns_log || op == ns_log1p || op == ns_sqrt ||
+    if (op == ns_exp || op == ns_expm1 || op == ns_exp2 ||
+        op == ns_log || op == ns_log1p || op == ns_log2 ||
+        op == ns_sqrt || op == ns_rsqrt ||
         op == ns_round || op == ns_floor || op == ns_ceil ||
         op == ns_sin || op == ns_asin || op == ns_sinh || op == ns_asinh ||
         op == ns_cos || op == ns_acos || op == ns_cosh || op == ns_acosh ||
@@ -619,6 +623,10 @@ static bool binary_op_supported(NanoString op, NvrtcDType tx, NvrtcDType ty, Nvr
         op == ns_equal || op == ns_not_equal ||
         op == ns_logical_and || op == ns_logical_or || op == ns_logical_xor)
         return true;
+    if (op == ns_atan2 || op == ns_hypot || op == ns_copysign ||
+        op == ns_logaddexp || op == ns_xlogy) {
+        return is_float_dtype(tz);
+    }
     if (op == ns_bitwise_and || op == ns_bitwise_or || op == ns_bitwise_xor ||
         op == ns_left_shift || op == ns_right_shift) {
         return !is_float_dtype(tx) && !is_float_dtype(ty) && !is_float_dtype(tz);
@@ -648,6 +656,7 @@ static bool hiprtc_unary_supported(NanoString op, NvrtcDType tx, NvrtcDType ty) 
     if (hiprtc_narrow_int(ty) && (op == ns_abs || op == ns_negative || op == ns_bitwise_not))
         return false;
     if (tx == ty && (op == ns_abs || op == ns_relu || op == ns_conj ||
+                     op == ns_trunc || op == ns_sign ||
                      (op == ns_negative && tx != NvrtcDType::BOOL) ||
                      (op == ns_bitwise_not && !is_float_dtype(tx)))) return true;
     if (tx != NvrtcDType::F32 && !is_half_dtype(tx)) return false;
@@ -686,6 +695,8 @@ static bool hiprtc_binary_supported(NanoString op, NvrtcDType tx, NvrtcDType ty,
         return tz == NvrtcDType::F32 || (!is_float_dtype(tx) && !is_float_dtype(ty));
     }
     if (op == ns_divide) return tz == NvrtcDType::F32;
+    if (op == ns_atan2 || op == ns_hypot || op == ns_copysign ||
+        op == ns_logaddexp || op == ns_xlogy) return tz == NvrtcDType::F32;
     if (op == ns_pow) return tx == NvrtcDType::F32 && ty == tx && tz == tx;
     if (op == ns_maximum || op == ns_minimum)
         return !is_half_dtype(tz) || (tx == tz && ty == tz);
@@ -819,6 +830,16 @@ static std::string emit_unary_expr(NanoString op, const std::string& x, NvrtcDTy
         }
         return "((" + vx + ") > 0 ? (" + vx + ") : (" + std::string(storage_ctype(ty)) + ")0)";
     }
+    if (op == ns_sign) {
+        if (ty == NvrtcDType::F64) return "_jt_sign_f64(" + emit_as_double(x, tx) + ")";
+        if (is_float_dtype(ty)) return emit_from_float("_jt_sign_f32(" + emit_as_float(x, tx) + ")", ty);
+        if (ty == NvrtcDType::BOOL) return "(unsigned char)(" + emit_as_bool(x, tx) + ")";
+        std::string vx = emit_cast(x, tx, ty);
+        if (is_signed_int_dtype(ty)) {
+            return "((" + std::string(storage_ctype(ty)) + ")(((" + vx + ") > 0) - ((" + vx + ") < 0)))";
+        }
+        return "((" + std::string(storage_ctype(ty)) + ")((" + vx + ") != 0 ? 1 : 0))";
+    }
     if (op == ns_round_int) return "((" + std::string(storage_ctype(ty)) + ")roundf(" + emit_as_float(x, tx) + "))";
     if (op == ns_floor_int) return "((" + std::string(storage_ctype(ty)) + ")floorf(" + emit_as_float(x, tx) + "))";
     if (op == ns_ceil_int) return "((" + std::string(storage_ctype(ty)) + ")ceilf(" + emit_as_float(x, tx) + "))";
@@ -853,12 +874,17 @@ static std::string emit_unary_expr(NanoString op, const std::string& x, NvrtcDTy
     }
 #endif
     if (op == ns_exp) return math_fn("expf", "exp");
+    if (op == ns_expm1) return math_fn("expm1f", "expm1");
+    if (op == ns_exp2) return math_fn("exp2f", "exp2");
     if (op == ns_log) return math_fn("logf", "log");
     if (op == ns_log1p) return math_fn("log1pf", "log1p");
+    if (op == ns_log2) return math_fn("log2f", "log2");
     if (op == ns_sqrt) return math_fn("sqrtf", "sqrt");
+    if (op == ns_rsqrt) return math_fn("rsqrtf", "rsqrt");
     if (op == ns_round) return math_fn("rintf", "rint");
     if (op == ns_floor) return math_fn("floorf", "floor");
     if (op == ns_ceil) return math_fn("ceilf", "ceil");
+    if (op == ns_trunc) return is_float_dtype(ty) ? math_fn("truncf", "trunc") : emit_cast(x, tx, ty);
     if (op == ns_sin) return math_fn("sinf", "sin");
     if (op == ns_asin) return math_fn("asinf", "asin");
     if (op == ns_sinh) return math_fn("sinhf", "sinh");
@@ -1067,6 +1093,25 @@ static std::string emit_binary_expr(
         if (tz == NvrtcDType::I8) return "(signed char)_jt_fmod_i32((int)(" + a + "), (int)(" + b + "))";
         if (tz == NvrtcDType::I16) return "(short)_jt_fmod_i32((int)(" + a + "), (int)(" + b + "))";
         return "((" + b + ") == 0 ? (" + std::string(storage_ctype(tz)) + ")0 : (" + std::string(storage_ctype(tz)) + ")((" + a + ") % (" + b + ")))";
+    }
+
+    if (op == ns_atan2 || op == ns_hypot || op == ns_copysign ||
+        op == ns_logaddexp || op == ns_xlogy) {
+        const char* f32_fn =
+            (op == ns_atan2) ? "atan2f" :
+            (op == ns_hypot) ? "_jt_hypot_f32" :
+            (op == ns_copysign) ? "copysignf" :
+            (op == ns_logaddexp) ? "_jt_logaddexp_f32" : "_jt_xlogy_f32";
+        const char* f64_fn =
+            (op == ns_atan2) ? "atan2" :
+            (op == ns_hypot) ? "_jt_hypot_f64" :
+            (op == ns_copysign) ? "copysign" :
+            (op == ns_logaddexp) ? "_jt_logaddexp_f64" : "_jt_xlogy_f64";
+        if (tz == NvrtcDType::F64) {
+            return std::string(f64_fn) + "(" + emit_as_double(x, tx) + ", " + emit_as_double(y, ty) + ")";
+        }
+        return emit_from_float(
+            std::string(f32_fn) + "(" + emit_as_float(x, tx) + ", " + emit_as_float(y, ty) + ")", tz);
     }
 
     // Bitwise & shift
@@ -1392,6 +1437,64 @@ __device__ __forceinline__ int _jt_fmod_i32(int x, int y) {
 __device__ __forceinline__ long long _jt_fmod_i64(long long x, long long y) {
     if (y == 0 || y == -1) return 0;
     return x % y;
+}
+__device__ __forceinline__ float _jt_sign_f32(float x) {
+    if ((__float_as_uint(x) & 0x7fffffffu) > 0x7f800000u) return x;
+    return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f);
+}
+__device__ __forceinline__ double _jt_sign_f64(double x) {
+    if ((((unsigned long long)__double_as_longlong(x)) & 0x7fffffffffffffffull) > 0x7ff0000000000000ull) return x;
+    return (x > 0.0) ? 1.0 : ((x < 0.0) ? -1.0 : 0.0);
+}
+__device__ __forceinline__ float _jt_hypot_f32(float a, float b) {
+    if (((__float_as_uint(a) & 0x7fffffffu) == 0x7f800000u) ||
+        ((__float_as_uint(b) & 0x7fffffffu) == 0x7f800000u)) {
+        return __int_as_float(0x7f800000);
+    }
+    return hypotf(a, b);
+}
+__device__ __forceinline__ double _jt_hypot_f64(double a, double b) {
+    if (((((unsigned long long)__double_as_longlong(a)) & 0x7fffffffffffffffull) == 0x7ff0000000000000ull) ||
+        ((((unsigned long long)__double_as_longlong(b)) & 0x7fffffffffffffffull) == 0x7ff0000000000000ull)) {
+        return (double)__int_as_float(0x7f800000);
+    }
+    return hypot(a, b);
+}
+__device__ __forceinline__ float _jt_logaddexp_f32(float a, float b) {
+    if (((__float_as_uint(a) & 0x7fffffffu) > 0x7f800000u) ||
+        ((__float_as_uint(b) & 0x7fffffffu) > 0x7f800000u)) {
+        return a + b;
+    }
+    if (a == b) {
+        if ((__float_as_uint(a) & 0x7fffffffu) == 0x7f800000u) return a;
+        return a + 0.6931471805599453094172f;
+    }
+    float m = (a > b) ? a : b;
+    float d = (a > b) ? (b - a) : (a - b);
+    return m + log1pf(expf(d));
+}
+__device__ __forceinline__ double _jt_logaddexp_f64(double a, double b) {
+    if (((((unsigned long long)__double_as_longlong(a)) & 0x7fffffffffffffffull) > 0x7ff0000000000000ull) ||
+        ((((unsigned long long)__double_as_longlong(b)) & 0x7fffffffffffffffull) > 0x7ff0000000000000ull)) {
+        return a + b;
+    }
+    if (a == b) {
+        if ((((unsigned long long)__double_as_longlong(a)) & 0x7fffffffffffffffull) == 0x7ff0000000000000ull) return a;
+        return a + 0.693147180559945309417232121458176568;
+    }
+    double m = (a > b) ? a : b;
+    double d = (a > b) ? (b - a) : (a - b);
+    return m + log1p(exp(d));
+}
+__device__ __forceinline__ float _jt_xlogy_f32(float x, float y) {
+    if ((__float_as_uint(y) & 0x7fffffffu) > 0x7f800000u) return y;
+    if (x == 0.0f) return 0.0f;
+    return x * logf(y);
+}
+__device__ __forceinline__ double _jt_xlogy_f64(double x, double y) {
+    if ((((unsigned long long)__double_as_longlong(y)) & 0x7fffffffffffffffull) > 0x7ff0000000000000ull) return y;
+    if (x == 0.0) return 0.0;
+    return x * log(y);
 }
 )CUDA";
 
