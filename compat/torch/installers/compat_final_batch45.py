@@ -490,6 +490,21 @@ def _check_param_device(param, old_param_device):
     return old_param_device
 
 
+def _view_or_raise_compat(tensor, shape):
+    try:
+        return tensor.view(shape)
+    except jt.JittorShapeError as exc:
+        if "call contiguous() first" in str(exc):
+            raise RuntimeError(
+                "view size is not compatible with input tensor's size and stride "
+                "(at least one dimension spans across two contiguous subspaces). "
+                "Use .reshape(...) instead."
+            ) from None
+        raise RuntimeError(
+            f"shape '{list(shape)}' is invalid for input of size {int(tensor.numel())}"
+        ) from None
+
+
 def parameters_to_vector(parameters):
     """Flatten an iterable of parameters into a single 1-D Tensor."""
     torch_mod = compatibility_owner(jt)
@@ -497,7 +512,7 @@ def parameters_to_vector(parameters):
     vec = []
     for param in parameters:
         param_device = _check_param_device(param, param_device)
-        vec.append(param.view(-1))
+        vec.append(_view_or_raise_compat(param, (-1,)))
     return torch_mod.cat(vec)
 
 
@@ -505,13 +520,22 @@ def vector_to_parameters(vec, parameters):
     """Copy slices of a 1-D vector Tensor back into an iterable of parameters."""
     torch_mod = compatibility_owner(jt)
     if not isinstance(vec, torch_mod.Tensor):
-        raise TypeError(f"expected torch.Tensor, but got: {type(vec).__name__}")
+        typename = getattr(torch_mod, "typename", None)
+        got = typename(vec) if callable(typename) else type(vec).__name__
+        raise TypeError(f"expected torch.Tensor, but got: {got}")
     param_device = None
     pointer = 0
     for param in parameters:
         param_device = _check_param_device(param, param_device)
         num_param = int(param.numel())
-        param.data = vec[pointer:pointer + num_param].view_as(param).data
+        if vec.ndim == 0:
+            raise IndexError("slice() cannot be applied to a 0-dim tensor.")
+        chunk = vec[pointer:pointer + num_param]
+        if int(chunk.numel()) != num_param:
+            raise RuntimeError(
+                f"shape '{list(param.shape)}' is invalid for input of size {int(chunk.numel())}"
+            )
+        param.data = _view_or_raise_compat(chunk, param.shape).data
         pointer += num_param
 
 

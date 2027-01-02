@@ -3115,9 +3115,18 @@ def _data_delete(self):
     raise RuntimeError("Deleting tensor data is not allowed. Delete tensor instead!")
 
 
+_DATA_REQUIRES_GRAD_DTYPES = frozenset((
+    "float16", "bfloat16", "float32", "float64", "complex64", "complex128",
+))
+
+
 def _data_set(self, value):
     if not isinstance(value, _NativeVar):
         raise TypeError(f"Variable data has to be a tensor, but got {_argument_type_name(value)}")
+    if _jittor_dtype_name(value.dtype) not in _DATA_REQUIRES_GRAD_DTYPES and bool(self.requires_grad):
+        raise RuntimeError(
+            "data set to a tensor that requires gradients must be floating point or complex dtype"
+        )
     # A storage swap inside a module call is a Python side effect: replaying
     # the captured device graph would skip the swap on later calls.
     _owner.jt.graph_replay_barrier("Tensor.data replaces storage during a module call")
