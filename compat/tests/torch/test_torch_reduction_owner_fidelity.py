@@ -252,7 +252,9 @@ class TestReductionOwner(cu.JittorTestCase):
                 ("min", np.min(MATRIX, axis=0), np.argmin(MATRIX, axis=0))):
             with self.subTest(name=name):
                 result = getattr(torch, name)(tensor, axis=0)
-                self.assertEqual(result._fields, ("values", "indices"))
+                self.assertIs(type(result), getattr(torch.return_types, name))
+                self.assertEqual(result.__match_args__, ("values", "indices"))
+                self.assertFalse(hasattr(result, "_fields"))
                 np.testing.assert_array_equal(result.values.numpy(), values)
                 np.testing.assert_array_equal(result.indices.numpy(), indices)
                 self.assertEqual(str(result.indices.dtype), "torch.int64")

@@ -449,39 +449,45 @@ def _maxmin(which, x, *args, **kwargs):
             out.copy_(result.cast(out.dtype))
             return out
         return result
+    rt_cls = _owner._MaxReturn if which == "max" else _owner._MinReturn
+    out_rt_cls = _owner._MaxOutReturn if which == "max" else _owner._MinOutReturn
+    out = kwargs.get("out")
     if x.ndim == 0:
         if int(dim) not in (0, -1):
             raise IndexError(f"Dimension out of range (expected [-1, 0], got {dim})")
         from jittor._core.var import device_scope_like
         with device_scope_like(x):
             idx = _owner.jt.zeros((), dtype="int64")
-        return _owner._MinMax(x.clone(), idx)
-    if getattr(_owner.jt.compiler, "has_acl", 0):
+        val = x.clone()
+    elif getattr(_owner.jt.compiler, "has_acl", 0):
         index_of = _owner.argmax if which == "max" else _owner.argmin
-        idx = index_of(x, dim=dim, keepdim=keepdim)
+        idx = index_of(x, dim=dim, keepdim=keepdim).int64()
         native = _owner._NATIVE_MAX if which == "max" else _owner._NATIVE_MIN
         val = native(x, dim, keepdims=keepdim)
-        return _owner._MinMax(val, idx.int64())
-    if isinstance(dim, int):
-        fast = _try_fast_arg_reduce(_owner.jt, x, dim, keepdim, which == "min")
-        if fast is not None:
-            return _owner._MinMax(fast[0], fast[1])
-    native_arg = _owner._NATIVE_ARGMAX if which == "max" else _owner._NATIVE_ARGMIN
-    try:
-        res = native_arg(x, dim, keepdims=keepdim)
-    except TypeError:
-        res = native_arg(x, dim, keepdim=keepdim)
-    if isinstance(res, (tuple, list)) and len(res) == 2:
-        idx, val = res
-        return _owner._MinMax(val, idx.int64())
-    idx = _owner._reduce_index(res)
-    if keepdim:
-        val = _owner._NATIVE_GATHER(x, dim, idx)
-    elif x.ndim == 1:
-        val = x[idx]
     else:
-        val = _owner._NATIVE_GATHER(x, dim, idx.unsqueeze(dim)).squeeze(dim)
-    return _owner._MinMax(val, idx)
+        fast = _try_fast_arg_reduce(_owner.jt, x, dim, keepdim, which == "min") if isinstance(dim, int) else None
+        if fast is not None:
+            val, idx = fast[0], fast[1]
+        else:
+            native_arg = _owner._NATIVE_ARGMAX if which == "max" else _owner._NATIVE_ARGMIN
+            try:
+                res = native_arg(x, dim, keepdims=keepdim)
+            except TypeError:
+                res = native_arg(x, dim, keepdim=keepdim)
+            if isinstance(res, (tuple, list)) and len(res) == 2:
+                idx, val = res[0].int64(), res[1]
+            else:
+                idx = _owner._reduce_index(res)
+                if keepdim:
+                    val = _owner._NATIVE_GATHER(x, dim, idx)
+                elif x.ndim == 1:
+                    val = x[idx]
+                else:
+                    val = _owner._NATIVE_GATHER(x, dim, idx.unsqueeze(dim)).squeeze(dim)
+    if out is not None:
+        from .ordering import _write_ordering_out
+        return _write_ordering_out(out, val, idx, out_rt_cls, which)
+    return rt_cls((val, idx))
 
 
 def max(input, *args, **kwargs):

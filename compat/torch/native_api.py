@@ -99,7 +99,7 @@ _NATIVE_MODULE_NAMES = {
 _LINALG_OUT = frozenset({
     "linalg.inv", "linalg.eigvals", "linalg.matrix_power", "linalg.matrix_rank",
     "linalg.cond", "linalg.norm", "linalg.vector_norm", "linalg.matrix_norm",
-    "linalg.svd", "linalg.svdvals",
+    "linalg.svd", "linalg.svdvals", "linalg.inv_ex",
 })
 
 _PLAIN_SCALAR_TYPES = frozenset((int, float, bool, str, type(None)))
@@ -122,7 +122,8 @@ class NativeOperation:
     _SPECIAL_OPS = frozenset((
         "pow", "prod", "rsqrt", "sqrt", "mul", "multiply", "sub", "subtract",
         "matmul", "bmm", "baddbmm", "squeeze", "maximum", "minimum", "lgamma", "index_select",
-        "linalg.svd", "linalg.svdvals", "fft.fftfreq", "fft.rfftfreq", "unique", "unique_consecutive", "histc",
+        "linalg.svd", "linalg.svdvals", "linalg.inv_ex", "kthvalue", "cummax", "cummin",
+        "fft.fftfreq", "fft.rfftfreq", "unique", "unique_consecutive", "histc",
     ))
 
     _FAST_OP_KINDS = {
@@ -326,7 +327,8 @@ class NativeOperation:
             from .installers.tensor.shape_api import _torch_prod
             with tensor_frontend(context.state["Var"], like=args[0], default_placement=False):
                 return _torch_prod(args[0], *args[1:], **kwargs)
-        if self._operation_key == "kthvalue" and "out" in kwargs:
+        if self._operation_key in ("kthvalue", "cummax", "cummin") and "out" in kwargs:
+            kwargs = dict(kwargs)
             out_target = kwargs.pop("out")
         elif self._operation_key == "gather" and kwargs:
             kwargs = dict(kwargs)
@@ -439,11 +441,15 @@ class NativeOperation:
                 # Torch histc uses the input dtype, unlike native jt.histc's
                 # float count result. Preserve the old native contract.
                 result = result.cast(like.dtype)
-            if (self._operation_key == "linalg.svd" and isinstance(result, tuple)
-                    and len(result) == 3 and hasattr(result[1], "dtype")):
-                from jittor._core.dtypes import dtype_name as _dt_name
-                if _dt_name(result[1].dtype).startswith("complex"):
-                    result = type(result)(result[0], result[1].real, result[2])
+            if self._operation_key in ("linalg.svd", "linalg.inv_ex", "kthvalue", "cummax", "cummin"):
+                from .return_types import wrap_native_return
+                if out_target is not None and self._operation_key in _LINALG_OUT:
+                    from .installers.numerical.linalg import _linalg_out
+                    return _linalg_out(
+                        self._operation_key.split(".")[1], out_target,
+                        wrap_native_return(self._operation_key, result, None, args, jittor_mod), like,
+                    )
+                return wrap_native_return(self._operation_key, result, out_target, args, jittor_mod)
             if self._operation_key == "linalg.svdvals":
                 from .installers.numerical.linalg import _real_spectrum
                 result = _real_spectrum(result)
@@ -451,17 +457,6 @@ class NativeOperation:
                 from .installers.numerical.linalg import _linalg_out
                 return _linalg_out(self._operation_key.split(".")[1], out_target, result, like)
             if out_target is not None:
-                if self._operation_key == "kthvalue":
-                    from .installers.tensor.ordering import _write_ordering_out
-                    if (not isinstance(out_target, (tuple, list)) or len(out_target) != 2
-                            or not all(isinstance(t, jittor_mod.Var) for t in out_target)):
-                        raise TypeError("kthvalue(): out must be a pair of tensors")
-                    if not jittor_mod.flags.no_grad and any(t.requires_grad for t in (args[0], *out_target)):
-                        raise RuntimeError("kthvalue(): out= does not support automatic differentiation")
-                    return _write_ordering_out(
-                        out_target, result.values, result.indices,
-                        context.target_namespace.return_types.kthvalue_out, "kthvalue",
-                    )
                 if self._operation_key in ("atan2", "arctan2", "hypot"):
                     from .installers.core import _write_tensor_out
                     return _write_tensor_out(out_target, result, self._operation_key, inputs=args)
