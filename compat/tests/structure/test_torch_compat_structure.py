@@ -573,6 +573,8 @@ class TestTorchCompatStructure(unittest.TestCase):
             "nn_init.py", "cuda", "multiprocessing.py", "npu.py", "distributed.py", "data.py",
             "distributions.py", "numerical", "compiler.py", "package.py",
             "export.py", "pipelining.py", "utilities.py",
+            "autograd_func_batch44.py", "compat_final_batch45.py",
+            "op_contracts.py", "optim_batch42.py",
         }
         self.assertEqual(
             {path.name for path in installers.iterdir()
