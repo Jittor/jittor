@@ -40,6 +40,7 @@
 #include "core/fused_op.h"
 #include "core/op.h"
 #include "core/var.h"
+#include "core/var_holder.h"
 #include "ops/binary_op.h"
 #include "ops/broadcast_to_op.h"
 #include "ops/composite/array_op.h"
@@ -88,6 +89,8 @@ std::atomic<int64> g_nvrtc_code_compile_count{0};
 std::atomic<int64> g_nvrtc_code_disk_hit_count{0};
 std::atomic<int64> g_nvrtc_code_launch_count{0};
 std::atomic<int64> g_nvrtc_code_fallback_count{0};
+std::mutex g_nvrtc_code_last_fallback_mu;
+std::string g_nvrtc_code_last_fallback;
 
 constexpr uint32_t kNvrtcCacheMagic = 0x4A544E56u;  // "JTNV"
 constexpr uint32_t kNvrtcCacheVersion = 1u;
@@ -4184,6 +4187,35 @@ static CUcontext get_or_retain_primary_ctx(int device_id) {
     return slot;
 }
 
+static std::string trim_nvrtc_log(const std::string& raw) {
+    std::string s;
+    s.reserve(raw.size());
+    for (char c : raw) {
+        if (c != '\0') s += c;
+    }
+    size_t start = 0;
+    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) ++start;
+    size_t end = s.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
+    s = s.substr(start, end - start);
+    constexpr size_t kMaxLog = 512;
+    if (s.size() > kMaxLog) {
+        s.resize(kMaxLog);
+        s += "...";
+    }
+    return s.empty() ? "unknown error" : s;
+}
+
+static void record_nvrtc_code_fallback(const std::string& reason) {
+    {
+        std::lock_guard<std::mutex> lock(g_nvrtc_code_last_fallback_mu);
+        g_nvrtc_code_last_fallback = reason;
+    }
+    LOGv << "CodeOp auto-NVRTC skipped (" << reason << "), falling back to nvcc";
+}
+
+#endif // IS_CUDA && !IS_COREX && !_WIN32
+
 // Safe arithmetic expression AST for CodeOp launch grid/block/shared_mem config.
 struct LaunchExpr {
     enum Kind {
@@ -4604,6 +4636,24 @@ struct LaunchExprParser {
     }
 };
 
+struct NvrtcCodePlan {
+    LaunchExprPool pool;
+    LaunchDim3Plan grid_plan;
+    LaunchDim3Plan block_plan;
+    int smem_expr = -1;
+    int n_in = 0;
+    int n_out = 0;
+    bool flat = false;
+    static constexpr size_t max_float_args = 16;
+    std::vector<std::string> float_keys;
+    std::vector<int> in_dims;
+    std::vector<int> out_dims;
+    std::string final_src;
+    std::string kernel_name;
+};
+
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+
 struct NvrtcCodeKernel {
     std::shared_ptr<NvrtcRawKernel> raw;
     std::string final_src;
@@ -4622,7 +4672,7 @@ struct NvrtcCodeKernel {
     int n_in = 0;
     int n_out = 0;
     bool use_int64 = false;
-    static constexpr size_t max_float_args = 16;
+    static constexpr size_t max_float_args = NvrtcCodePlan::max_float_args;
     std::vector<std::string> float_keys;
     std::vector<int> in_dims;
     std::vector<int> out_dims;
@@ -4630,27 +4680,330 @@ struct NvrtcCodeKernel {
 
 jit_cache_map<const NvrtcCodeKernel*> g_nvrtc_code_kernels;
 
+#endif // IS_CUDA && !IS_COREX && !_WIN32
+
+static inline bool is_ident_start(char c) {
+    unsigned char uc = static_cast<unsigned char>(c);
+    return std::isalpha(uc) || c == '_';
+}
+
+static inline bool is_ident_char(char c) {
+    unsigned char uc = static_cast<unsigned char>(c);
+    return std::isalnum(uc) || c == '_';
+}
+
+static bool try_skip_raw_string(const std::string& s, size_t& i) {
+    if (i > 0 && is_ident_char(s[i - 1])) return false;
+    size_t q = std::string::npos;
+    if (i + 1 < s.size() && s[i] == 'R' && s[i + 1] == '"') {
+        q = i + 1;
+    } else if (i + 2 < s.size() && (s[i] == 'L' || s[i] == 'u' || s[i] == 'U')
+               && s[i + 1] == 'R' && s[i + 2] == '"') {
+        q = i + 2;
+    } else if (i + 3 < s.size() && s[i] == 'u' && s[i + 1] == '8'
+               && s[i + 2] == 'R' && s[i + 3] == '"') {
+        q = i + 3;
+    } else {
+        return false;
+    }
+    size_t d_start = q + 1;
+    size_t p = d_start;
+    while (p < s.size() && p - d_start <= 16 && s[p] != '(') {
+        char c = s[p];
+        if (c == ')' || c == '\\' || c == '"' || std::isspace(static_cast<unsigned char>(c)))
+            return false;
+        ++p;
+    }
+    if (p >= s.size() || s[p] != '(') return false;
+    std::string close_seq = ")";
+    close_seq.append(s, d_start, p - d_start);
+    close_seq += '"';
+    size_t close_pos = s.find(close_seq, p + 1);
+    i = (close_pos == std::string::npos) ? s.size() : (close_pos + close_seq.size());
+    return true;
+}
+
+static bool skip_string_char_or_number(const std::string& s, size_t& i) {
+    if (i >= s.size()) return false;
+    if (try_skip_raw_string(s, i)) return true;
+    char c = s[i];
+    if (c == '"' || c == '\'') {
+        ++i;
+        while (i < s.size()) {
+            if (s[i] == '\\') {
+                i += (i + 1 < s.size() ? 2 : 1);
+            } else if (s[i] == c) {
+                ++i;
+                break;
+            } else {
+                ++i;
+            }
+        }
+        return true;
+    }
+    // Consume numeric literals (including C++14 digit separators like 1'000'000)
+    // so digit separators are never mistaken for character literals.
+    if (std::isdigit(static_cast<unsigned char>(c)) && (i == 0 || !is_ident_char(s[i - 1]))) {
+        ++i;
+        while (i < s.size()) {
+            unsigned char uc = static_cast<unsigned char>(s[i]);
+            if (std::isalnum(uc) || s[i] == '_' || s[i] == '\'' || s[i] == '.') {
+                if ((s[i] == 'e' || s[i] == 'E' || s[i] == 'p' || s[i] == 'P')
+                        && i + 1 < s.size() && (s[i + 1] == '+' || s[i + 1] == '-')) {
+                    i += 2;
+                    continue;
+                }
+                ++i;
+            } else {
+                break;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+static void skip_ws_and_comments(const std::string& s, size_t& i) {
+    while (i < s.size()) {
+        if (std::isspace(static_cast<unsigned char>(s[i]))) {
+            ++i;
+            continue;
+        }
+        if (i + 1 < s.size() && s[i] == '/' && s[i + 1] == '/') {
+            i += 2;
+            while (i < s.size()) {
+                if (s[i] == '\\' && i + 1 < s.size()) {
+                    if (s[i + 1] == '\n') { i += 2; continue; }
+                    if (s[i + 1] == '\r' && i + 2 < s.size() && s[i + 2] == '\n') { i += 3; continue; }
+                }
+                if (s[i] == '\n') { ++i; break; }
+                ++i;
+            }
+            continue;
+        }
+        if (i + 1 < s.size() && s[i] == '/' && s[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < s.size() && !(s[i] == '*' && s[i + 1] == '/')) ++i;
+            i = (i + 1 < s.size()) ? (i + 2) : s.size();
+            continue;
+        }
+        break;
+    }
+}
+
+static bool skip_comment_or_literal(const std::string& s, size_t& i) {
+    if (i >= s.size()) return false;
+    if (i + 1 < s.size() && s[i] == '/' && (s[i + 1] == '/' || s[i + 1] == '*')) {
+        skip_ws_and_comments(s, i);
+        return true;
+    }
+    return skip_string_char_or_number(s, i);
+}
+
+static bool read_ident(const std::string& s, size_t& i, std::string& out) {
+    if (i >= s.size() || !is_ident_start(s[i])) return false;
+    size_t start = i;
+    ++i;
+    while (i < s.size() && is_ident_char(s[i])) ++i;
+    out.assign(s, start, i - start);
+    return true;
+}
+
+// Split a jt.code CUDA source into lifted device/kernel definitions [0, offset)
+// and host launch body [offset, end). Properly handles leading // and /* */
+// comments, CRLF, string/char/raw-string literals and digit separators inside
+// function bodies, and CUDA qualifiers with leading static/inline/extern "C"/template.
+// NOTE: Coordinator will deduplicate this helper into code_source_split.h at integration.
+static size_t nvrtc_find_host_body_offset(const std::string& src) {
+    size_t split = 0;
+    size_t p = 0;
+    while (p < src.size()) {
+        skip_ws_and_comments(src, p);
+        if (p >= src.size()) break;
+
+        size_t scan = p;
+        bool has_cuda_qual = false;
+
+        // Optional `template < ... >`
+        {
+            size_t save = scan;
+            std::string tok;
+            if (read_ident(src, scan, tok) && tok == "template") {
+                skip_ws_and_comments(src, scan);
+                if (scan < src.size() && src[scan] == '<') {
+                    int angle = 1;
+                    ++scan;
+                    while (scan < src.size() && angle > 0) {
+                        if (skip_comment_or_literal(src, scan)) continue;
+                        if (src[scan] == '<') ++angle;
+                        else if (src[scan] == '>') --angle;
+                        ++scan;
+                    }
+                    skip_ws_and_comments(src, scan);
+                } else {
+                    scan = save;
+                }
+            } else {
+                scan = save;
+            }
+        }
+
+        // Optional `extern "C"` / `extern "C++"`
+        {
+            size_t save = scan;
+            std::string tok;
+            if (read_ident(src, scan, tok) && tok == "extern") {
+                skip_ws_and_comments(src, scan);
+                if (scan < src.size() && src[scan] == '"') {
+                    size_t str_start = scan;
+                    skip_string_char_or_number(src, scan);
+                    std::string linkage = src.substr(str_start, scan - str_start);
+                    if (linkage == "\"C\"" || linkage == "\"C++\"") {
+                        skip_ws_and_comments(src, scan);
+                    } else {
+                        scan = save;
+                    }
+                } else {
+                    scan = save;
+                }
+            } else {
+                scan = save;
+            }
+        }
+
+        // Leading specifiers in any order; must contain at least one CUDA qualifier
+        // so host statements like `static int n = ...;` or `const int64_t n = ...;`
+        // are never mistakenly lifted.
+        while (scan < src.size()) {
+            size_t tok_start = scan;
+            std::string tok;
+            if (!read_ident(src, scan, tok)) {
+                if (scan + 1 < src.size() && src[scan] == '[' && src[scan + 1] == '[') {
+                    scan += 2;
+                    int depth = 2;
+                    while (scan < src.size() && depth > 0) {
+                        if (skip_comment_or_literal(src, scan)) continue;
+                        if (src[scan] == '[') ++depth;
+                        else if (src[scan] == ']') --depth;
+                        ++scan;
+                    }
+                    skip_ws_and_comments(src, scan);
+                    continue;
+                }
+                break;
+            }
+            if (tok == "__global__" || tok == "__device__" || tok == "__host__"
+                    || tok == "__forceinline__" || tok == "__noinline__"
+                    || tok == "__constant__") {
+                has_cuda_qual = true;
+                skip_ws_and_comments(src, scan);
+                continue;
+            }
+            if (tok == "__launch_bounds__" || tok == "__attribute__") {
+                if (tok == "__launch_bounds__") has_cuda_qual = true;
+                skip_ws_and_comments(src, scan);
+                if (scan < src.size() && src[scan] == '(') {
+                    int pd = 1;
+                    ++scan;
+                    while (scan < src.size() && pd > 0) {
+                        if (skip_comment_or_literal(src, scan)) continue;
+                        if (src[scan] == '(') ++pd;
+                        else if (src[scan] == ')') --pd;
+                        ++scan;
+                    }
+                }
+                skip_ws_and_comments(src, scan);
+                continue;
+            }
+            if (tok == "static" || tok == "inline" || tok == "constexpr"
+                    || tok == "const" || tok == "__inline__" || tok == "__inline") {
+                skip_ws_and_comments(src, scan);
+                continue;
+            }
+            scan = tok_start;
+            break;
+        }
+
+        if (!has_cuda_qual) break;
+
+        // Advance through the declaration signature until either a top-level `{ ... }`
+        // body or a `;` (forward declaration or `__constant__` variable).
+        int paren_depth = 0;
+        bool found_end = false;
+        while (scan < src.size()) {
+            if (skip_comment_or_literal(src, scan)) continue;
+            char c = src[scan];
+            if (c == '(') {
+                ++paren_depth;
+                ++scan;
+            } else if (c == ')') {
+                if (paren_depth > 0) --paren_depth;
+                ++scan;
+            } else if (c == ';' && paren_depth == 0) {
+                ++scan;
+                found_end = true;
+                break;
+            } else if (c == '{' && paren_depth == 0) {
+                int brace_depth = 1;
+                ++scan;
+                while (scan < src.size() && brace_depth > 0) {
+                    if (skip_comment_or_literal(src, scan)) continue;
+                    if (src[scan] == '{') ++brace_depth;
+                    else if (src[scan] == '}') --brace_depth;
+                    ++scan;
+                }
+                // Consume an optional trailing `;` immediately following `}` (e.g. `};`).
+                size_t after_brace = scan;
+                skip_ws_and_comments(src, after_brace);
+                if (after_brace < src.size() && src[after_brace] == ';') {
+                    scan = after_brace + 1;
+                }
+                found_end = true;
+                break;
+            } else {
+                ++scan;
+            }
+        }
+        if (!found_end) break;
+        p = scan;
+        split = p;
+    }
+    return split;
+}
+
 static std::string strip_cpp_comments(const std::string& text) {
     std::string out;
     out.reserve(text.size());
     for (size_t i = 0; i < text.size(); ) {
         if (i + 1 < text.size() && text[i] == '/' && text[i + 1] == '/') {
             i += 2;
-            while (i < text.size() && text[i] != '\n') ++i;
+            while (i < text.size()) {
+                if (text[i] == '\\' && i + 1 < text.size()) {
+                    if (text[i + 1] == '\n') { i += 2; continue; }
+                    if (text[i + 1] == '\r' && i + 2 < text.size() && text[i + 2] == '\n') { i += 3; continue; }
+                }
+                if (text[i] == '\n') break;
+                ++i;
+            }
             continue;
         }
         if (i + 1 < text.size() && text[i] == '/' && text[i + 1] == '*') {
             i += 2;
             while (i + 1 < text.size() && !(text[i] == '*' && text[i + 1] == '/')) ++i;
-            if (i + 1 < text.size()) i += 2;
+            i = (i + 1 < text.size()) ? (i + 2) : text.size();
+            out += ' ';
             continue;
         }
-        if (text[i] == '#') {
-            // Strip #line directives injected by code_op
-            if (text.compare(i, 5, "#line") == 0) {
-                while (i < text.size() && text[i] != '\n') ++i;
-                continue;
-            }
+        if (text[i] == '#' && text.compare(i, 5, "#line") == 0
+                && (i + 5 == text.size() || std::isspace(static_cast<unsigned char>(text[i + 5])))) {
+            while (i < text.size() && text[i] != '\n') ++i;
+            continue;
+        }
+        size_t lit_end = i;
+        if (skip_string_char_or_number(text, lit_end)) {
+            out.append(text, i, lit_end - i);
+            i = lit_end;
+            continue;
         }
         out += text[i++];
     }
@@ -4666,18 +5019,18 @@ static std::string normalize_ws(const std::string& text) {
     return out;
 }
 
-static const char* nvrtc_code_dtype_name(NanoString ns) {
-    if (ns == ns_float32) return "float32";
-    if (ns == ns_float64) return "float64";
-    if (ns == ns_float16) return "float16";
-    if (ns == ns_bfloat16) return "bfloat16";
-    if (ns == ns_int32) return "int32";
-    if (ns == ns_int64) return "int64";
-    if (ns == ns_int16) return "int16";
-    if (ns == ns_uint16) return "uint16";
-    if (ns == ns_int8) return "int8";
-    if (ns == ns_uint8) return "uint8";
-    if (ns == ns_bool) return "bool_";
+static const char* nvrtc_code_dtype_name_from_str(const std::string& dt) {
+    if (dt == "float32") return "float32";
+    if (dt == "float64") return "float64";
+    if (dt == "float16") return "float16";
+    if (dt == "bfloat16") return "bfloat16";
+    if (dt == "int32") return "int32";
+    if (dt == "int64") return "int64";
+    if (dt == "int16") return "int16";
+    if (dt == "uint16") return "uint16";
+    if (dt == "int8") return "int8";
+    if (dt == "uint8") return "uint8";
+    if (dt == "bool" || dt == "bool_") return "bool_";
     return nullptr;
 }
 
@@ -4708,13 +5061,14 @@ static bool split_top_level_commas(const std::string& s, std::vector<std::string
 // lockstep: the driver API does not perform C++ argument conversions.
 static bool parse_flat_args(const std::string& device, const std::string& args,
                             const std::string& kernel, const std::string& count,
-                            NvrtcCodeKernel& ck) {
-    LaunchExprParser def{device, 0, ck.pool, 0, 0, {}, {}};
-    LaunchExprParser call{args, 0, ck.pool, 0, 0, {}, {}};
+                            NvrtcCodePlan& plan) {
+    std::string clean_device = strip_cpp_comments(device);
+    LaunchExprParser def{clean_device, 0, plan.pool, 0, 0, {}, {}};
+    LaunchExprParser call{args, 0, plan.pool, 0, 0, {}, {}};
     std::string name;
     if (!def.consume("__global__") || !def.consume("static") || !def.consume("void")
             || !def.peek_ident(name) || name != kernel || !def.consume("(")) return false;
-    for (int i = 0; i < ck.n_in; ++i) {
+    for (int i = 0; i < plan.n_in; ++i) {
         if (!def.consume("const") || !def.consume("float") || !def.consume("*")
                 || !def.peek_ident(name) || !def.consume(",")
                 || !call.consume(("in" + std::to_string(i) + "_p").c_str())
@@ -4726,21 +5080,21 @@ static bool parse_flat_args(const std::string& device, const std::string& args,
             || !call.consume(",") || !call.consume(count.c_str()))
         return false;
     while (call.consume(",")) {
-        if (ck.float_keys.size() == NvrtcCodeKernel::max_float_args
+        if (plan.float_keys.size() == NvrtcCodePlan::max_float_args
                 || !def.consume(",") || !def.peek_ident(name) || name != "float"
                 || !def.peek_ident(name) || !call.consume("data[\"")) return false;
         size_t start = call.pos;
         if (!call.peek_ident(name) || name.size() != call.pos - start
                 || args.compare(call.pos, 2, "\"]") != 0) return false;
         call.pos += 2;
-        ck.float_keys.push_back(name);
+        plan.float_keys.push_back(name);
     }
     call.skip_ws();
-    return !ck.float_keys.empty() && call.pos == args.size()
+    return !plan.float_keys.empty() && call.pos == args.size()
         && def.consume(")") && def.consume("{");
 }
 
-static bool has_disallowed_code_op_construct(const std::string& text) {
+static const char* find_disallowed_code_op_construct(const std::string& text) {
     static const char* kForbidden[] = {
         "#include", "cub::", "cublas", "cudnn", "curand", "cusparse",
         "cudaMemcpy", "cudaMemset", "cudaMalloc", "cudaFree", "cudaStream",
@@ -4749,12 +5103,133 @@ static bool has_disallowed_code_op_construct(const std::string& text) {
         "__trap(", "template", "alloc_temp",
     };
     for (const char* pat : kForbidden) {
-        if (text.find(pat) != std::string::npos) return true;
+        if (text.find(pat) != std::string::npos) return pat;
+    }
+    return nullptr;
+}
+
+static bool has_standalone_token(const std::string& text, const char* tok) {
+    const size_t tlen = std::strlen(tok);
+    size_t pos = text.find(tok);
+    while (pos != std::string::npos) {
+        size_t end = pos + tlen;
+        bool boundary_left = (pos == 0 || text[pos - 1] != '@');
+        bool boundary_right = (end == text.size() || !is_ident_char(text[end]));
+        if (boundary_left && boundary_right) return true;
+        pos = text.find(tok, pos + 1);
     }
     return false;
 }
 
-#endif // IS_CUDA && !IS_COREX && !_WIN32
+// Rewrite `[static] [__launch_bounds__(...)] __global__ [static] [__launch_bounds__(...)] void <kname>(`
+// into `extern "C" __global__ [__launch_bounds__(...)] void jittor_code_nvrtc_k(`.
+// Comment- and string-aware so mentions of `__global__` in comments/strings are ignored.
+static bool rewrite_global_kernel_name(std::string& exp_device, const std::string& kname) {
+    size_t i = 0;
+    bool have_prefix = false;
+    size_t prefix_start = 0;
+    std::string prefix_launch_bounds;
+    while (i < exp_device.size()) {
+        skip_ws_and_comments(exp_device, i);
+        if (i >= exp_device.size()) break;
+        if (skip_string_char_or_number(exp_device, i)) {
+            have_prefix = false;
+            prefix_launch_bounds.clear();
+            continue;
+        }
+        size_t tok_start = i;
+        std::string tok;
+        if (!read_ident(exp_device, i, tok)) {
+            ++i;
+            have_prefix = false;
+            prefix_launch_bounds.clear();
+            continue;
+        }
+        if (tok == "static") {
+            if (!have_prefix) {
+                have_prefix = true;
+                prefix_start = tok_start;
+            }
+            continue;
+        }
+        if (tok == "__launch_bounds__") {
+            if (!have_prefix) {
+                have_prefix = true;
+                prefix_start = tok_start;
+            }
+            skip_ws_and_comments(exp_device, i);
+            if (i < exp_device.size() && exp_device[i] == '(') {
+                int d = 1;
+                ++i;
+                while (i < exp_device.size() && d > 0) {
+                    if (skip_comment_or_literal(exp_device, i)) continue;
+                    if (exp_device[i] == '(') ++d;
+                    else if (exp_device[i] == ')') --d;
+                    ++i;
+                }
+            }
+            prefix_launch_bounds += " " + exp_device.substr(tok_start, i - tok_start);
+            continue;
+        }
+        if (tok == "__global__") {
+            size_t repl_start = have_prefix ? prefix_start : tok_start;
+            std::string middle_keep = prefix_launch_bounds;
+            have_prefix = false;
+            prefix_launch_bounds.clear();
+
+            size_t scan = i;
+            bool saw_void = false;
+            size_t name_start = std::string::npos, name_end = std::string::npos;
+            while (scan < exp_device.size()) {
+                skip_ws_and_comments(exp_device, scan);
+                if (scan >= exp_device.size()) break;
+                size_t st = scan;
+                std::string t;
+                if (!read_ident(exp_device, scan, t)) break;
+                if (!saw_void && t == "static") continue;
+                if (!saw_void && t == "__launch_bounds__") {
+                    skip_ws_and_comments(exp_device, scan);
+                    if (scan < exp_device.size() && exp_device[scan] == '(') {
+                        int d = 1;
+                        ++scan;
+                        while (scan < exp_device.size() && d > 0) {
+                            if (skip_comment_or_literal(exp_device, scan)) continue;
+                            if (exp_device[scan] == '(') ++d;
+                            else if (exp_device[scan] == ')') --d;
+                            ++scan;
+                        }
+                    }
+                    middle_keep += " " + exp_device.substr(st, scan - st);
+                    continue;
+                }
+                if (!saw_void && t == "void") {
+                    saw_void = true;
+                    continue;
+                }
+                if (saw_void) {
+                    name_start = st;
+                    name_end = scan;
+                    break;
+                }
+                break;
+            }
+            if (saw_void && name_start != std::string::npos
+                    && exp_device.compare(name_start, name_end - name_start, kname) == 0) {
+                size_t after_name = name_end;
+                skip_ws_and_comments(exp_device, after_name);
+                if (after_name < exp_device.size() && exp_device[after_name] == '(') {
+                    std::string replacement = "extern \"C\" __global__" + middle_keep + " void jittor_code_nvrtc_k";
+                    exp_device.replace(repl_start, name_end - repl_start, replacement);
+                    return true;
+                }
+            }
+            continue;
+        }
+        have_prefix = false;
+        prefix_launch_bounds.clear();
+    }
+    return false;
+}
 
 } // namespace
 
@@ -5148,8 +5623,7 @@ void nvrtc_code_op_entry(Op* op) {
                     ck->cache_key_hint, true, &err_log, cur_sm);
                 if (!cached_sm) {
                     g_nvrtc_code_fallback_count.fetch_add(1, std::memory_order_relaxed);
-                    LOGv << "CodeOp NVRTC compile failed for sm_" << cur_sm
-                         << ", falling back to nvcc. Log:\n" << err_log;
+                    record_nvrtc_code_fallback("NVRTC compile failed: " + trim_nvrtc_log(err_log));
                     {
                         std::lock_guard<std::mutex> lock(ck->arch_mu);
                         nvcc_entry = ck->nvcc_fallback;
@@ -5264,103 +5738,142 @@ JIT_TEST(nvrtc_flat_math_flags) {
     }
 }
 
-jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
-    if (g_nvrtc_skip_code_compile || !use_nvrtc || !nvrtc_is_available() || profiler_enable || jit_search_kernel || graph_capture_recording)
-        return nullptr;
-    if (!op || !op->is_op(op_ids::code()) || op->execution_backend() != BackendId::Cuda)
-        return nullptr;
-    auto* cop = static_cast<CodeOp*>(op);
-    if (cop->native_cuda_code.launch) return nullptr;
+JIT_TEST(nvrtc_find_host_body_offset) {
+    // Leading comments + CRLF + braces inside strings/chars/raw-strings/comments
+    const std::string s1 =
+        "// leading comment\r\n"
+        "/* block { comment } */\r\n"
+        "static __device__ float sq(float x) {\r\n"
+        "    const char* a = \"}}}\"; char b = '}'; int n = 1'000;\r\n"
+        "    const char* r = R\"tag( } { )tag\";\r\n"
+        "    /* } */ // {\r\n"
+        "    return x * x;\r\n"
+        "}\r\n"
+        "inline __device__ float add1(float x) { return x + 1.0f; }\r\n"
+        "extern \"C\" __global__ void k(float* y) { y[0] = sq(add1(1.0f)); }\r\n"
+        "k<<<1, 1>>>(out0_p);\r\n";
+    size_t off1 = nvrtc_find_host_body_offset(s1);
+    ASSERT(s1.substr(off1).find("k<<<1, 1>>>(out0_p);") != std::string::npos);
+    ASSERT(s1.substr(0, off1).find("extern \"C\" __global__") != std::string::npos);
+    ASSERT(s1.substr(0, off1).find("k<<<") == std::string::npos);
 
-    // Respect explicit custom FLAGS:/compile_options via nvcc.
-    for (Var* out : cop->_outputs) {
-        if (out->loop_options) {
-            for (const auto& kv : out->loop_options.data()) {
-                if (kv.second && kv.first.compare(0, 6, "FLAGS:") == 0) return nullptr;
-            }
-        }
+    // Host static variable must NOT be lifted
+    const std::string s2 = "static int n = in0_shape0;\nk<<<1, 1>>>(@ARGS);";
+    ASSERT(nvrtc_find_host_body_offset(s2) == 0);
+}
+
+static bool nvrtc_analyze_code_source(
+    const std::string& cuda_header,
+    const std::string& cuda_src,
+    const std::vector<int>& in_dims,
+    const std::vector<std::string>& in_dtypes,
+    const std::vector<int>& out_dims,
+    const std::vector<std::string>& out_dtypes,
+    NvrtcCodePlan& plan,
+    std::string& reason,
+    bool check_math_policy,
+    const std::string& math_policy,
+    const std::string& nvcc_flags_str
+) {
+    if (in_dims.size() != in_dtypes.size() || out_dims.size() != out_dtypes.size()) {
+        reason = "mismatched dims and dtypes counts";
+        return false;
     }
-    if (cop->_inputs.size() > 24 || cop->_outputs.size() > 16 || cop->_outputs.empty())
-        return nullptr;
+    if (in_dims.size() > 24 || out_dims.size() > 16 || out_dims.empty()) {
+        reason = "input/output count exceeds auto-NVRTC limits";
+        return false;
+    }
 
-    std::vector<int> in_dims, out_dims;
     std::vector<const char*> in_types, out_types;
+    in_types.reserve(in_dims.size());
+    out_types.reserve(out_dims.size());
     int total_dims = 0;
-    for (Var* v : cop->_inputs) {
-        if (v->num < 0 || v->shape.size() > 8) return nullptr;
-        const char* dt = nvrtc_code_dtype_name(v->dtype());
-        if (!dt) return nullptr;
-        in_dims.push_back(static_cast<int>(v->shape.size()));
+    for (size_t i = 0; i < in_dims.size(); ++i) {
+        if (in_dims[i] < 0 || in_dims[i] > 8) {
+            reason = "dynamic shape or unsupported rank (>8)";
+            return false;
+        }
+        const char* dt = nvrtc_code_dtype_name_from_str(in_dtypes[i]);
+        if (!dt) {
+            reason = "unsupported input/output dtype '" + in_dtypes[i] + "'";
+            return false;
+        }
         in_types.push_back(dt);
-        total_dims += static_cast<int>(v->shape.size());
+        total_dims += in_dims[i];
     }
-    for (Var* v : cop->_outputs) {
-        if (v->num < 0 || v->shape.size() > 8) return nullptr;
-        const char* dt = nvrtc_code_dtype_name(v->dtype());
-        if (!dt) return nullptr;
-        out_dims.push_back(static_cast<int>(v->shape.size()));
+    for (size_t i = 0; i < out_dims.size(); ++i) {
+        if (out_dims[i] < 0 || out_dims[i] > 8) {
+            reason = "dynamic shape or unsupported rank (>8)";
+            return false;
+        }
+        const char* dt = nvrtc_code_dtype_name_from_str(out_dtypes[i]);
+        if (!dt) {
+            reason = "unsupported input/output dtype '" + out_dtypes[i] + "'";
+            return false;
+        }
         out_types.push_back(dt);
-        total_dims += static_cast<int>(v->shape.size());
+        total_dims += out_dims[i];
     }
-    if (total_dims > 120) return nullptr;
+    if (total_dims > 120) {
+        reason = "input/output count exceeds auto-NVRTC limits";
+        return false;
+    }
+    if (cuda_src.empty()) {
+        reason = "CUDA source is empty";
+        return false;
+    }
 
-    // Retrieve raw header & src
-    const std::string* hdr_ptr = &cop->cuda_header;
-    const std::string* src_ptr = &cop->cuda_src;
-    if (cop->prepared_cuda_source) {
-        if (!code_source_raw(*cop->prepared_cuda_source, hdr_ptr, src_ptr))
-            return nullptr;
+    const std::string hdr_nocomment = strip_cpp_comments(cuda_header);
+    const std::string src_nocomment = strip_cpp_comments(cuda_src);
+    if (const char* pat = find_disallowed_code_op_construct(hdr_nocomment)) {
+        reason = std::string("source contains disallowed construct '") + pat + "'";
+        return false;
     }
-    if (!src_ptr || src_ptr->empty()) return nullptr;
-    if (has_disallowed_code_op_construct(*hdr_ptr) || has_disallowed_code_op_construct(*src_ptr))
-        return nullptr;
-    const bool flat = src_ptr->find("@ARGS_DEF") == std::string::npos &&
-                      hdr_ptr->find("@ARGS_DEF") == std::string::npos;
+    if (const char* pat = find_disallowed_code_op_construct(src_nocomment)) {
+        reason = std::string("source contains disallowed construct '") + pat + "'";
+        return false;
+    }
+
+    const bool flat = src_nocomment.find("@ARGS_DEF") == std::string::npos &&
+                      hdr_nocomment.find("@ARGS_DEF") == std::string::npos;
     if (flat) {
-        if (!hdr_ptr->empty() || out_types.size() != 1 || cop->_outputs[0]->dtype() != ns_float32
-                || src_ptr->find("out0->num") == std::string::npos
-                || src_ptr->find("data[\"") == std::string::npos
-                || src_ptr->find_first_of("#@") != std::string::npos) return nullptr;
-        for (Var* v : cop->_inputs)
-            if (v->dtype() != ns_float32) return nullptr;
-    } else if (src_ptr->find("@ARGS") == std::string::npos) {
-        return nullptr;
+        bool flat_ok = cuda_header.empty()
+            && out_types.size() == 1
+            && std::strcmp(out_types[0], "float32") == 0
+            && src_nocomment.find("out0->num") != std::string::npos
+            && src_nocomment.find("data[\"") != std::string::npos
+            && cuda_src.find_first_of("#@") == std::string::npos;
+        if (flat_ok) {
+            for (const char* dt : in_types) {
+                if (std::strcmp(dt, "float32") != 0) {
+                    flat_ok = false;
+                    break;
+                }
+            }
+        }
+        if (!flat_ok) {
+            reason = "flat path requires empty header, single float32 output, float32 inputs, out0->num, and data[...]";
+            return false;
+        }
+    } else if (!has_standalone_token(src_nocomment, "@ARGS")) {
+        reason = "cuda_src defines @ARGS_DEF but does not pass @ARGS";
+        return false;
     }
 
-    // Split src into lifted device definitions and host launch snippet (matching code_op_build_tail).
-    const std::string& src = *src_ptr;
-    size_t split = 0;
-    for (; split < src.size(); ++split) {
-        if (src[split] == ' ' || src[split] == '\t' || src[split] == '\n' || src[split] == '\r') {
-            continue;
-        }
-        if (src[split] == '_') {
-            int presum = 0;
-            while (split < src.size()) {
-                if (src[split] == '{') ++presum;
-                else if (src[split] == '}') {
-                    --presum;
-                    if (presum == 0) break;
-                }
-                ++split;
-            }
-        } else {
-            break;
-        }
-    }
-    std::string lifted_device = *hdr_ptr + "\n" + src.substr(0, split);
-    std::string launch_raw = src.substr(split);
+    // Split src into lifted device definitions and host launch snippet.
+    const size_t split = nvrtc_find_host_body_offset(cuda_src);
+    std::string lifted_device = cuda_header + "\n" + cuda_src.substr(0, split);
+    std::string launch_raw = cuda_src.substr(split);
 
     // Build macro defs matching code_op.cc and run Jittor's own OpCompiler::precompile.
     unordered_map<string, string> defs;
-    defs["IN_SIZE"] = S(cop->_inputs.size());
-    defs["OUT_SIZE"] = S(cop->_outputs.size());
-    for (size_t i = 0; i < cop->_inputs.size(); ++i) {
+    defs["IN_SIZE"] = S(in_dims.size());
+    defs["OUT_SIZE"] = S(out_dims.size());
+    for (size_t i = 0; i < in_dims.size(); ++i) {
         defs["in" + S(i) + "_dim"] = S(in_dims[i]);
         defs["in" + S(i) + "_type"] = in_types[i];
     }
-    for (size_t i = 0; i < cop->_outputs.size(); ++i) {
+    for (size_t i = 0; i < out_dims.size(); ++i) {
         defs["out" + S(i) + "_dim"] = S(out_dims[i]);
         defs["out" + S(i) + "_type"] = out_types[i];
     }
@@ -5386,38 +5899,48 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
     std::string expanded;
     try {
         expanded = OpCompiler::precompile(defs, macro_tpl);
+    } catch (const std::exception& e) {
+        reason = std::string("macro precompilation failed: ") + e.what();
+        return false;
     } catch (...) {
-        return nullptr;
+        reason = "macro precompilation failed";
+        return false;
     }
     size_t p_split = expanded.find(kSplitMark);
     size_t p_args = expanded.find(kArgsMark);
     size_t p_args_def = expanded.find(kArgsDefMark);
-    if (p_split == std::string::npos || p_args == std::string::npos || p_args_def == std::string::npos)
-        return nullptr;
+    if (p_split == std::string::npos || p_args == std::string::npos || p_args_def == std::string::npos) {
+        reason = "macro precompilation failed";
+        return false;
+    }
 
     std::string exp_device = expanded.substr(0, p_split);
-    // Keep string literals intact when reading the flat launch's data keys.
+    // strip_cpp_comments preserves string literals (e.g. flat launch data["..."]).
     size_t launch_start = p_split + std::strlen(kSplitMark);
-    std::string exp_launch = flat ? launch_raw :
-        strip_cpp_comments(expanded.substr(launch_start, p_args - launch_start));
+    std::string exp_launch = strip_cpp_comments(
+        flat ? launch_raw : expanded.substr(launch_start, p_args - launch_start));
     std::string exp_args_norm = normalize_ws(expanded.substr(p_args + std::strlen(kArgsMark),
                                                              p_args_def - (p_args + std::strlen(kArgsMark))));
 
-    auto ck = std::make_unique<NvrtcCodeKernel>();
-    ck->n_in = static_cast<int>(cop->_inputs.size());
-    ck->n_out = static_cast<int>(cop->_outputs.size());
-    ck->in_dims = in_dims;
-    ck->out_dims = out_dims;
+    plan = NvrtcCodePlan{};
+    plan.n_in = static_cast<int>(in_dims.size());
+    plan.n_out = static_cast<int>(out_dims.size());
+    plan.flat = flat;
+    plan.in_dims = in_dims;
+    plan.out_dims = out_dims;
 
     // Parse single launch statement: <kname><<<grid, block[, smem]>>>(<args>);
     size_t l_pos = 0;
     std::string count;
     if (flat) {
-        LaunchExprParser host{exp_launch, 0, ck->pool, 0, 0, {}, {}};
+        LaunchExprParser host{exp_launch, 0, plan.pool, 0, 0, {}, {}};
         if (!host.consume("const") || !host.consume("int64_t") || !host.peek_ident(count)
                 || !host.consume("=") || !host.consume("out0->num") || !host.consume(";")
                 || !host.consume("if") || !host.consume("(") || !host.consume(count.c_str())
-                || !host.consume(")")) return nullptr;
+                || !host.consume(")")) {
+            reason = "host launch snippet is not a single <<<grid, block[, smem]>>> launch statement";
+            return false;
+        }
         l_pos = host.pos;
     }
     auto skip_launch_ws = [&]() {
@@ -5429,32 +5952,60 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
     while (l_pos < exp_launch.size() && (std::isalnum(static_cast<unsigned char>(exp_launch[l_pos])) || exp_launch[l_pos] == '_'))
         ++l_pos;
     std::string kname = exp_launch.substr(k_start, l_pos - k_start);
-    if (kname.empty()) return nullptr;
+    if (kname.empty()) {
+        reason = "host launch snippet is not a single <<<grid, block[, smem]>>> launch statement";
+        return false;
+    }
     skip_launch_ws();
-    if (exp_launch.compare(l_pos, 3, "<<<") != 0) return nullptr;
+    if (exp_launch.compare(l_pos, 3, "<<<") != 0) {
+        reason = "host launch snippet is not a single <<<grid, block[, smem]>>> launch statement";
+        return false;
+    }
     l_pos += 3;
     size_t cfg_end = exp_launch.find(">>>", l_pos);
-    if (cfg_end == std::string::npos) return nullptr;
+    if (cfg_end == std::string::npos) {
+        reason = "host launch snippet is not a single <<<grid, block[, smem]>>> launch statement";
+        return false;
+    }
     std::string cfg_str = exp_launch.substr(l_pos, cfg_end - l_pos);
     l_pos = cfg_end + 3;
     skip_launch_ws();
-    if (l_pos >= exp_launch.size() || exp_launch[l_pos] != '(') return nullptr;
+    if (l_pos >= exp_launch.size() || exp_launch[l_pos] != '(') {
+        reason = "host launch snippet is not a single <<<grid, block[, smem]>>> launch statement";
+        return false;
+    }
     ++l_pos;
     int depth = 1;
     size_t a_start = l_pos;
     while (l_pos < exp_launch.size() && depth > 0) {
+        if (exp_launch[l_pos] == '"' || exp_launch[l_pos] == '\'') {
+            size_t next = l_pos;
+            if (skip_string_char_or_number(exp_launch, next)) {
+                l_pos = next;
+                continue;
+            }
+        }
         if (exp_launch[l_pos] == '(') ++depth;
         else if (exp_launch[l_pos] == ')') --depth;
         if (depth > 0) ++l_pos;
     }
-    if (depth != 0) return nullptr;
+    if (depth != 0) {
+        reason = "host launch snippet is not a single <<<grid, block[, smem]>>> launch statement";
+        return false;
+    }
     auto args = exp_launch.substr(a_start, l_pos - a_start);
     ++l_pos; // skip ')'
     if (flat) {
-        if (!parse_flat_args(lifted_device, args, kname, count, *ck)) return nullptr;
-        ck->in_dims.assign(ck->n_in, 0);
-        ck->out_dims.assign(ck->n_out, 0);
-    } else if (normalize_ws(args) != exp_args_norm) return nullptr;
+        if (!parse_flat_args(lifted_device, args, kname, count, plan)) {
+            reason = "launch arguments do not match @ARGS (or supported flat float signature)";
+            return false;
+        }
+        plan.in_dims.assign(plan.n_in, 0);
+        plan.out_dims.assign(plan.n_out, 0);
+    } else if (normalize_ws(args) != exp_args_norm) {
+        reason = "launch arguments do not match @ARGS (or supported flat float signature)";
+        return false;
+    }
 
     // Trailing text after launch may only contain ';', whitespace, and optional CHECK(0 == cudaGetLastError());
     std::string tail_norm = normalize_ws(exp_launch.substr(l_pos));
@@ -5469,104 +6020,75 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
         strip_tail_stmt("CHECK(cudaGetLastError()==0);");
         strip_tail_stmt("CHECK(cudaGetLastError()==cudaSuccess);");
         strip_tail_stmt("cudaGetLastError();");
-        if (tail_norm.size() == before) return nullptr;
+        if (tail_norm.size() == before) {
+            reason = "unsupported trailing statements after kernel launch";
+            return false;
+        }
     }
 
     // Parse <<<grid, block[, smem]>>>
     std::vector<std::string> cfg_parts;
-    if (!split_top_level_commas(cfg_str, cfg_parts) || cfg_parts.size() < 2 || cfg_parts.size() > 3)
-        return nullptr;
+    if (!split_top_level_commas(cfg_str, cfg_parts) || cfg_parts.size() < 2 || cfg_parts.size() > 3) {
+        reason = "could not parse grid/block/smem launch dimensions";
+        return false;
+    }
 
     if (flat) {
         // A 1D ceil-div grid preserves the host guard for empty tensors.
-        if (cfg_parts.size() != 2) return nullptr;
+        if (cfg_parts.size() != 2) {
+            reason = "could not parse grid/block/smem launch dimensions";
+            return false;
+        }
         auto block = normalize_ws(cfg_parts[1]);
         if (block.empty() || block.size() > 4 || block[0] == '0'
-                || block.find_first_not_of("0123456789") != std::string::npos) return nullptr;
+                || block.find_first_not_of("0123456789") != std::string::npos) {
+            reason = "could not parse grid/block/smem launch dimensions";
+            return false;
+        }
         auto suffix = "+" + std::to_string(std::stoi(block) - 1) + ")/" + block;
-        if (normalize_ws(cfg_parts[0]) != "(" + count + suffix) return nullptr;
+        if (normalize_ws(cfg_parts[0]) != "(" + count + suffix) {
+            reason = "could not parse grid/block/smem launch dimensions";
+            return false;
+        }
         cfg_parts[0] = "(out0->num" + suffix;
     }
 
     {
-        LaunchExprParser gp{cfg_parts[0], 0, ck->pool, ck->n_in, ck->n_out, in_dims, out_dims};
-        if (!gp.parse_dim3(ck->grid_plan)) return nullptr;
+        LaunchExprParser gp{cfg_parts[0], 0, plan.pool, plan.n_in, plan.n_out, in_dims, out_dims};
+        if (!gp.parse_dim3(plan.grid_plan)) {
+            reason = "could not parse grid/block/smem launch dimensions";
+            return false;
+        }
     }
     {
-        LaunchExprParser bp{cfg_parts[1], 0, ck->pool, ck->n_in, ck->n_out, in_dims, out_dims};
-        if (!bp.parse_dim3(ck->block_plan)) return nullptr;
+        LaunchExprParser bp{cfg_parts[1], 0, plan.pool, plan.n_in, plan.n_out, in_dims, out_dims};
+        if (!bp.parse_dim3(plan.block_plan)) {
+            reason = "could not parse grid/block/smem launch dimensions";
+            return false;
+        }
     }
     if (cfg_parts.size() == 3) {
-        LaunchExprParser sp{cfg_parts[2], 0, ck->pool, ck->n_in, ck->n_out, in_dims, out_dims};
-        ck->smem_expr = sp.parse_expr();
+        LaunchExprParser sp{cfg_parts[2], 0, plan.pool, plan.n_in, plan.n_out, in_dims, out_dims};
+        plan.smem_expr = sp.parse_expr();
         sp.skip_ws();
-        if (ck->smem_expr < 0 || sp.pos != cfg_parts[2].size()) return nullptr;
+        if (plan.smem_expr < 0 || sp.pos != cfg_parts[2].size()) {
+            reason = "could not parse grid/block/smem launch dimensions";
+            return false;
+        }
     }
 
     trim_code_defines(exp_device);
 
-    // Rewrite `__global__ [static] void <kname>(` -> `extern "C" __global__ void jittor_code_nvrtc_k(`
-    size_t g_pos = exp_device.find("__global__");
-    bool rewritten = false;
-    while (g_pos != std::string::npos) {
-        // Check if preceded by `static`
-        size_t prefix_start = g_pos;
-        size_t back = g_pos;
-        while (back > 0 && std::isspace(static_cast<unsigned char>(exp_device[back - 1]))) --back;
-        if (back >= 6 && exp_device.compare(back - 6, 6, "static") == 0
-                && (back == 6 || !(std::isalnum(static_cast<unsigned char>(exp_device[back - 7])) || exp_device[back - 7] == '_'))) {
-            prefix_start = back - 6;
-        }
-        size_t scan = g_pos + 10;
-        std::string middle_keep;
-        bool saw_void = false;
-        size_t name_start = std::string::npos, name_end = std::string::npos;
-        while (scan < exp_device.size()) {
-            while (scan < exp_device.size() && std::isspace(static_cast<unsigned char>(exp_device[scan]))) ++scan;
-            if (exp_device.compare(scan, 6, "static") == 0
-                    && (scan + 6 >= exp_device.size()
-                        || !(std::isalnum(static_cast<unsigned char>(exp_device[scan + 6])) || exp_device[scan + 6] == '_'))) {
-                scan += 6;
-                continue;
-            }
-            if (exp_device.compare(scan, 17, "__launch_bounds__") == 0) {
-                size_t lb_start = scan;
-                scan += 17;
-                while (scan < exp_device.size() && exp_device[scan] != '(') ++scan;
-                int d = 0;
-                while (scan < exp_device.size()) {
-                    if (exp_device[scan] == '(') ++d;
-                    else if (exp_device[scan] == ')') { if (--d == 0) { ++scan; break; } }
-                    ++scan;
-                }
-                middle_keep += " " + exp_device.substr(lb_start, scan - lb_start);
-                continue;
-            }
-            if (!saw_void && exp_device.compare(scan, 4, "void") == 0
-                    && (scan + 4 >= exp_device.size()
-                        || !(std::isalnum(static_cast<unsigned char>(exp_device[scan + 4])) || exp_device[scan + 4] == '_'))) {
-                saw_void = true;
-                scan += 4;
-                continue;
-            }
-            if (saw_void) {
-                name_start = scan;
-                while (scan < exp_device.size() && (std::isalnum(static_cast<unsigned char>(exp_device[scan])) || exp_device[scan] == '_'))
-                    ++scan;
-                name_end = scan;
-                break;
-            }
-            break;
-        }
-        if (saw_void && name_start != std::string::npos && exp_device.substr(name_start, name_end - name_start) == kname) {
-            std::string replacement = "extern \"C\" __global__" + middle_keep + " void jittor_code_nvrtc_k";
-            exp_device.replace(prefix_start, name_end - prefix_start, replacement);
-            rewritten = true;
-            break;
-        }
-        g_pos = exp_device.find("__global__", g_pos + 10);
+    if (!rewrite_global_kernel_name(exp_device, kname)) {
+        reason = "could not locate matching __global__ kernel definition '" + kname + "'";
+        return false;
     }
-    if (!rewritten) return nullptr;
+
+    if (check_math_policy && flat && (!flat_code_math_supported(math_policy, nvcc_flags_str)
+            || std::getenv("NVCC_PREPEND_FLAGS") || std::getenv("NVCC_APPEND_FLAGS"))) {
+        reason = "math policy or NVCC flags incompatible with flat NVRTC path";
+        return false;
+    }
 
     // Assemble final NVRTC device source with input/output type typedefs.
     std::stringstream final_src;
@@ -5575,6 +6097,124 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
     for (size_t i = 0; i < out_types.size(); ++i)
         final_src << "typedef " << out_types[i] << " out" << i << "_type;\n";
     final_src << exp_device << "\n";
+    plan.final_src = final_src.str();
+    plan.kernel_name = std::move(kname);
+    reason.clear();
+    return true;
+}
+
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+static bool nvrtc_analyze_code_op(
+    Op* op,
+    const std::string* jit_key,
+    NvrtcCodePlan& plan,
+    std::string& reason
+) {
+    if (!op || !op->is_op(op_ids::code())) {
+        reason = "op is not a CUDA CodeOp";
+        return false;
+    }
+    const BackendId exec_backend = op->execution_backend();
+    if (exec_backend == BackendId::Cpu) {
+        reason = "op executes on CPU";
+        return false;
+    }
+    if (exec_backend != BackendId::Cuda) {
+        reason = "op is not a CUDA CodeOp";
+        return false;
+    }
+    if (!use_nvrtc) {
+        reason = "use_nvrtc flag is disabled";
+        return false;
+    }
+    if (!nvrtc_is_available()) {
+        reason = "NVRTC is not available on this device/build";
+        return false;
+    }
+    if (profiler_enable || jit_search_kernel || graph_capture_recording) {
+        reason = "profiler, kernel search, or CUDA Graph capture is active";
+        return false;
+    }
+
+    auto* cop = static_cast<CodeOp*>(op);
+    if (cop->native_cuda_code.launch) {
+        reason = "op uses precompiled native CUDA code";
+        return false;
+    }
+
+    // Respect explicit custom FLAGS:/compile_options via nvcc.
+    for (Var* out : cop->_outputs) {
+        if (out->loop_options) {
+            for (const auto& kv : out->loop_options.data()) {
+                if (kv.second && kv.first.compare(0, 6, "FLAGS:") == 0) {
+                    reason = "custom compile_options FLAGS specified";
+                    return false;
+                }
+            }
+        }
+    }
+    if (cop->_inputs.size() > 24 || cop->_outputs.size() > 16 || cop->_outputs.empty()) {
+        reason = "input/output count exceeds auto-NVRTC limits";
+        return false;
+    }
+
+    std::vector<int> in_dims, out_dims;
+    std::vector<std::string> in_dtypes, out_dtypes;
+    in_dims.reserve(cop->_inputs.size());
+    in_dtypes.reserve(cop->_inputs.size());
+    out_dims.reserve(cop->_outputs.size());
+    out_dtypes.reserve(cop->_outputs.size());
+    for (Var* v : cop->_inputs) {
+        if (v->has_dynamic_shape() || v->shape.size() > 8) {
+            reason = "dynamic shape or unsupported rank (>8)";
+            return false;
+        }
+        in_dims.push_back(static_cast<int>(v->shape.size()));
+        in_dtypes.emplace_back(v->dtype().to_cstring());
+    }
+    for (Var* v : cop->_outputs) {
+        if (v->has_dynamic_shape() || v->shape.size() > 8) {
+            reason = "dynamic shape or unsupported rank (>8)";
+            return false;
+        }
+        out_dims.push_back(static_cast<int>(v->shape.size()));
+        out_dtypes.emplace_back(v->dtype().to_cstring());
+    }
+
+    const std::string* hdr_ptr = &cop->cuda_header;
+    const std::string* src_ptr = &cop->cuda_src;
+    if (cop->prepared_cuda_source) {
+        if (!code_source_raw(*cop->prepared_cuda_source, hdr_ptr, src_ptr)) {
+            reason = "prepared CUDA source is not registered in source table";
+            return false;
+        }
+    }
+    if (!src_ptr || src_ptr->empty()) {
+        reason = "CUDA source is empty";
+        return false;
+    }
+
+    const std::string math_policy = jit_key
+        ? extract_math_policy(*jit_key)
+        : runtime_flag_cuda_kernel_math();
+    return nvrtc_analyze_code_source(
+        *hdr_ptr, *src_ptr, in_dims, in_dtypes, out_dims, out_dtypes,
+        plan, reason, /*check_math_policy=*/true, math_policy, nvcc_flags);
+}
+#endif // IS_CUDA && !IS_COREX && !_WIN32
+
+jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    if (g_nvrtc_skip_code_compile)
+        return nullptr;
+
+    NvrtcCodePlan plan;
+    std::string reason;
+    if (!nvrtc_analyze_code_op(op, &jit_key, plan, reason)) {
+        record_nvrtc_code_fallback(reason);
+        return nullptr;
+    }
+    auto* cop = static_cast<CodeOp*>(op);
 
     bool use_int64 = false;
     for (const auto& kv : parse_jit_keys(jit_key)) {
@@ -5583,16 +6223,12 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
             break;
         }
     }
-    ck->use_int64 = use_int64;
 
     std::vector<std::string> opts;
     if (!use_int64) {
         opts.push_back("-DJT_NVRTC_INDEX_I32");
     }
     std::string math_policy = extract_math_policy(jit_key);
-    if (flat && (!flat_code_math_supported(math_policy, nvcc_flags)
-                 || std::getenv("NVCC_PREPEND_FLAGS") || std::getenv("NVCC_APPEND_FLAGS")))
-        return nullptr;
     if (math_policy == "strict") {
         opts.push_back("--fmad=false");
         opts.push_back("--prec-div=true");
@@ -5601,18 +6237,28 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
         opts.push_back("--use_fast_math");
     }
 
-    std::string final_src_str = final_src.str();
     std::string cache_hint = "code_" + jit_key;
     std::string err_log;
     auto raw = nvrtc_compile_raw_kernel(
-        final_src_str, "jittor_code_nvrtc_k", opts, cache_hint, true, &err_log);
+        plan.final_src, "jittor_code_nvrtc_k", opts, cache_hint, true, &err_log);
     if (!raw) {
         g_nvrtc_code_fallback_count.fetch_add(1, std::memory_order_relaxed);
-        LOGv << "CodeOp NVRTC compile failed, falling back to nvcc. Log:\n" << err_log;
+        record_nvrtc_code_fallback("NVRTC compile failed: " + trim_nvrtc_log(err_log));
         return nullptr;
     }
     raw->preload_if_context_active();
-    ck->final_src = std::move(final_src_str);
+    auto ck = std::make_unique<NvrtcCodeKernel>();
+    ck->pool = std::move(plan.pool);
+    ck->grid_plan = plan.grid_plan;
+    ck->block_plan = plan.block_plan;
+    ck->smem_expr = plan.smem_expr;
+    ck->n_in = plan.n_in;
+    ck->n_out = plan.n_out;
+    ck->use_int64 = use_int64;
+    ck->float_keys = std::move(plan.float_keys);
+    ck->in_dims = std::move(plan.in_dims);
+    ck->out_dims = std::move(plan.out_dims);
+    ck->final_src = std::move(plan.final_src);
     ck->compile_opts = std::move(opts);
     ck->cache_key_hint = std::move(cache_hint);
     ck->raw = std::move(raw);
@@ -5625,6 +6271,68 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
     (void)op; (void)jit_key;
     return nullptr;
 #endif
+}
+
+string nvrtc_code_last_fallback() {
+    std::lock_guard<std::mutex> lock(g_nvrtc_code_last_fallback_mu);
+    return g_nvrtc_code_last_fallback;
+}
+
+vector<string> py_nvrtc_code_explain_var(VarHolder* vh) {
+    if (!vh || !vh->var || vh->var->is_finished() || !vh->var->input()
+            || !vh->var->input()->is_op(op_ids::code())) {
+        USER_ERROR << "_nvrtc_code_explain_var requires an unexecuted jt.code output Var";
+    }
+    Op* op = vh->var->input();
+    auto* cop = static_cast<CodeOp*>(op);
+    const BackendId exec_backend = op->execution_backend();
+    const bool has_cpu_src = !cop->cpu_src.empty() || cop->prepared_cpu_source != nullptr;
+    if (!op->flag(OpFlags::_cuda) || (exec_backend == BackendId::Cpu && has_cpu_src)) {
+        return {"cpu", "CodeOp executes on CPU"};
+    }
+    if (exec_backend == BackendId::Cpu) {
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+        return {"cpu", "CodeOp executes on CPU"};
+#else
+        return {"nvcc", "NVRTC is only available in Linux CUDA builds"};
+#endif
+    }
+    if (exec_backend != BackendId::Cuda) {
+        return {backend_ops(exec_backend).name, "op is not a CUDA CodeOp"};
+    }
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    NvrtcCodePlan plan;
+    std::string reason;
+    if (nvrtc_analyze_code_op(op, nullptr, plan, reason)) {
+        return {"nvrtc", ""};
+    }
+    return {"nvcc", reason};
+#else
+    return {"nvcc", "NVRTC is only available in Linux CUDA builds"};
+#endif
+}
+
+vector<string> py_nvrtc_code_explain_source(
+    const string& cuda_header,
+    const string& cuda_src,
+    const vector<int>& in_dims,
+    const vector<string>& in_dtypes,
+    const vector<int>& out_dims,
+    const vector<string>& out_dtypes
+) {
+    USER_CHECK(in_dims.size() == in_dtypes.size())
+        << "_nvrtc_code_explain_source: in_dims and in_dtypes must have matching lengths";
+    USER_CHECK(out_dims.size() == out_dtypes.size())
+        << "_nvrtc_code_explain_source: out_dims and out_dtypes must have matching lengths";
+    NvrtcCodePlan plan;
+    std::string reason;
+    if (nvrtc_analyze_code_source(
+            cuda_header, cuda_src, in_dims, in_dtypes, out_dims, out_dtypes,
+            plan, reason, /*check_math_policy=*/true,
+            runtime_flag_cuda_kernel_math(), nvcc_flags)) {
+        return {"nvrtc", ""};
+    }
+    return {"nvcc", reason};
 }
 
 } // namespace jittor
