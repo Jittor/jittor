@@ -5,6 +5,7 @@
 // ***************************************************************
 #include "ops/composite/compiled_code.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cstring>
@@ -14,6 +15,7 @@
 
 #include "bindings/pyjt/py_converter.h"
 #include "bindings/pyjt/py_tensor_frontend.h"
+#include "codegen/op_compiler.h"
 #include "core/var.h"
 #include "core/var_holder.h"
 #include "ops/composite/code_op.h"
@@ -27,6 +29,7 @@
 namespace jittor {
 
 DECLARE_FLAG(int, try_use_32bit_index);
+DECLARE_FLAG(fast_shared_ptr<loop_options_t>, compile_options);
 
 namespace {
 
@@ -71,22 +74,126 @@ static auto make_code_prepared_multi = op_constructor<
 std::atomic<int64> g_py_src_cache_hits{0};
 std::atomic<int64> g_py_src_cache_misses{0};
 
+static void attach_compile_flags(Var* var, const string& compile_flags) {
+    if (!var || compile_flags.empty()) return;
+    if (var->loop_options) {
+        auto it = var->loop_options.data().find(compile_flags);
+        if (it != var->loop_options.data().end() && it->second == 1) return;
+    }
+    loop_options_t opts = var->loop_options ? var->loop_options.data() : loop_options_t{};
+    opts[compile_flags] = 1;
+    var->loop_options = move(opts);
+}
+
+struct ScopedCompileFlags {
+    fast_shared_ptr<loop_options_t> prev;
+    bool active = false;
+    explicit ScopedCompileFlags(const string& flags) {
+        if (!flags.empty()) {
+            prev = compile_options;
+            loop_options_t merged = prev ? prev.data() : loop_options_t{};
+            merged[flags] = 1;
+            compile_options = move(merged);
+            active = true;
+        }
+    }
+    ~ScopedCompileFlags() {
+        if (active) {
+            compile_options = move(prev);
+        }
+    }
+    ScopedCompileFlags(const ScopedCompileFlags&) = delete;
+    ScopedCompileFlags& operator=(const ScopedCompileFlags&) = delete;
+};
+
+static size_t skip_cpp_comment(const string& src, size_t i) {
+    const size_t n = src.size();
+    if (i + 1 >= n || src[i] != '/') return i;
+    if (src[i + 1] == '/') {
+        i += 2;
+        while (i < n && src[i] != '\n') ++i;
+        if (i < n) ++i;
+        return i;
+    }
+    if (src[i + 1] == '*') {
+        i += 2;
+        while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) ++i;
+        return (i + 1 < n) ? (i + 2) : n;
+    }
+    return i;
+}
+
+static size_t skip_cpp_string_or_char(const string& src, size_t i) {
+    const size_t n = src.size();
+    if (i >= n) return n;
+    if (src[i] == 'R' && i + 1 < n && src[i + 1] == '"') {
+        size_t j = i + 2;
+        while (j < n && src[j] != '(' && src[j] != ')' && src[j] != '\\'
+               && src[j] != ' ' && src[j] != '\t' && src[j] != '\n' && src[j] != '\r'
+               && (j - (i + 2)) <= 16) {
+            ++j;
+        }
+        if (j < n && src[j] == '(') {
+            string closing = ")" + src.substr(i + 2, j - (i + 2)) + "\"";
+            size_t end = src.find(closing, j + 1);
+            return (end == string::npos) ? n : (end + closing.size());
+        }
+    }
+    char q = src[i];
+    if (q != '"' && q != '\'') return i;
+    ++i;
+    while (i < n) {
+        if (src[i] == '\\') {
+            i = (i + 2 <= n) ? (i + 2) : n;
+        } else if (src[i] == q) {
+            return i + 1;
+        } else {
+            ++i;
+        }
+    }
+    return n;
+}
+
 // Split a jt.code source into lifted device definitions and host wrapper body
-// using the same brace-matching rule as code_op_build_tail.
+// while skipping C/C++ comments and string/character literals safely.
 static size_t find_host_body_offset(const string& src) {
+    const size_t n = src.size();
     size_t i = 0;
-    for (; i < src.size(); ++i) {
-        if (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r')
+    while (i < n) {
+        if (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
+            ++i;
             continue;
+        }
+        size_t after_comment = skip_cpp_comment(src, i);
+        if (after_comment != i) {
+            i = after_comment;
+            continue;
+        }
         if (src[i] == '_') {
             int presum = 0;
-            while (i < src.size()) {
-                if (src[i] == '{') ++presum;
-                else if (src[i] == '}') {
-                    --presum;
-                    if (presum == 0) break;
+            while (i < n) {
+                size_t next = skip_cpp_comment(src, i);
+                if (next != i) {
+                    i = next;
+                    continue;
                 }
-                ++i;
+                next = skip_cpp_string_or_char(src, i);
+                if (next != i) {
+                    i = next;
+                    continue;
+                }
+                if (src[i] == '{') {
+                    ++presum;
+                    ++i;
+                } else if (src[i] == '}') {
+                    ++i;
+                    if (presum > 0 && --presum == 0) break;
+                } else if (src[i] == ';' && presum == 0) {
+                    ++i;
+                    break;
+                } else {
+                    ++i;
+                }
             }
         } else {
             break;
@@ -108,11 +215,13 @@ static bool is_valid_c_ident(const string& name) {
 static string inject_scalar_bindings(const string& src, const vector<string>& scalar_names) {
     if (src.empty() || scalar_names.empty()) return src;
     size_t split = find_host_body_offset(src);
+    size_t orig_line = 1 + static_cast<size_t>(std::count(src.begin(), src.begin() + split, '\n'));
     string decls;
-    decls.reserve(scalar_names.size() * 40);
+    decls.reserve(scalar_names.size() * 44 + 40);
     for (size_t i = 0; i < scalar_names.size(); ++i) {
         decls += "const double " + scalar_names[i] + " = scalar_args[" + std::to_string(i) + "];\n";
     }
+    decls += "#line " + std::to_string(orig_line) + " \"jt.code source\"\n";
     string out;
     out.reserve(src.size() + decls.size() + 2);
     out.append(src, 0, split);
@@ -351,6 +460,7 @@ struct CompiledCodeImpl {
     const string* cuda_token = nullptr;
     vector<string> scalar_names;
     string backend;
+    string compile_flags;
     bool multi_grad = false;
     bool default_has_order_writes = false;
     std::shared_ptr<const DataMap> default_data_ptr;
@@ -492,6 +602,9 @@ static PyObject* compiled_code_call_impl(
         // each CodeOp its own mutable DataMap copy rather than aliasing shared_data.
         data = *impl->default_data_ptr;
     }
+    if (!impl->compile_flags.empty()) {
+        can_use_slot = false;
+    }
 
     try {
         PyTensorFrontendScope frontend_scope(
@@ -518,6 +631,9 @@ static PyObject* compiled_code_call_impl(
                 impl->cpu_token, impl->cuda_token,
                 move(scalars), move(data), string(impl->backend),
                 move(slot), {}, "", {}, "", impl->grad_cache, move(shared_data));
+            if (!impl->compile_flags.empty()) {
+                attach_compile_flags(out.ptr, impl->compile_flags);
+            }
             return to_py_object<VarHolder*>(new VarHolder(move(out)));
         }
 
@@ -539,6 +655,11 @@ static PyObject* compiled_code_call_impl(
             impl->cpu_token, impl->cuda_token,
             move(scalars), move(data), string(impl->backend),
             move(slot), {}, "", {}, "", impl->grad_cache, move(shared_data));
+        if (!impl->compile_flags.empty()) {
+            for (auto& o : outs) {
+                attach_compile_flags(o.ptr, impl->compile_flags);
+            }
+        }
         return to_py_object<vector_to_tuple<VarHolder*>>(make_vh_vector(move(outs)));
     } catch (const std::exception& e) {
         if (!PyErr_Occurred()) PyErr_SetString(python_error_class(e), e.what());
@@ -711,6 +832,138 @@ static bool is_empty_seq_or_none(PyObject* obj) {
 }
 
 #if PY_VERSION_HEX >= 0x03090000
+static bool format_compile_flags_from_py(
+    PyObject* flags_obj, PyObject* include_dirs_obj, PyObject* defines_obj,
+    string& out_flags
+) {
+    static PyObject* fn = nullptr;
+    if (!fn) {
+        PyObject* mod = PyImport_ImportModule("jittor._core.code_compile");
+        if (!mod) return false;
+        fn = PyObject_GetAttrString(mod, "_format_compile_flags");
+        Py_DECREF(mod);
+        if (!fn) return false;
+    }
+    PyObject* call_args[3] = {
+        flags_obj ? flags_obj : Py_None,
+        include_dirs_obj ? include_dirs_obj : Py_None,
+        defines_obj ? defines_obj : Py_None,
+    };
+    PyRefGuard res;
+    res.reset(PyObject_Vectorcall(fn, call_args, 3, nullptr));
+    if (!res.obj) return false;
+    Py_ssize_t len = 0;
+    const char* p = PyUnicode_AsUTF8AndSize(res.obj, &len);
+    if (!p) return false;
+    out_flags.assign(p, static_cast<size_t>(len));
+    return true;
+}
+
+static void attach_compile_flags_to_py_result(PyObject* result, const string& compile_flags) {
+    if (!result || compile_flags.empty()) return;
+    if (PyObject_TypeCheck(result, &PyjtVarHolder.ht_type)) {
+        auto* vh = GET_RAW_PTR(VarHolder, result);
+        if (vh && vh->var) attach_compile_flags(vh->var, compile_flags);
+        return;
+    }
+    if (PyTuple_Check(result)) {
+        Py_ssize_t n = PyTuple_GET_SIZE(result);
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            PyObject* item = PyTuple_GET_ITEM(result, i);
+            if (PyObject_TypeCheck(item, &PyjtVarHolder.ht_type)) {
+                auto* vh = GET_RAW_PTR(VarHolder, item);
+                if (vh && vh->var) attach_compile_flags(vh->var, compile_flags);
+            }
+        }
+        return;
+    }
+    if (PyList_Check(result)) {
+        Py_ssize_t n = PyList_GET_SIZE(result);
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            PyObject* item = PyList_GET_ITEM(result, i);
+            if (PyObject_TypeCheck(item, &PyjtVarHolder.ht_type)) {
+                auto* vh = GET_RAW_PTR(VarHolder, item);
+                if (vh && vh->var) attach_compile_flags(vh->var, compile_flags);
+            }
+        }
+    }
+}
+
+static PyObject* fallback_orig_code(
+    PyObject* orig_code, PyObject* const* args, size_t nargsf, PyObject* kwnames
+) {
+    if (kwnames) {
+        Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
+        Py_ssize_t nargs_pos = PyVectorcall_NARGS(nargsf);
+        PyObject* flags_obj = nullptr;
+        PyObject* include_dirs_obj = nullptr;
+        PyObject* defines_obj = nullptr;
+        Py_ssize_t stripped = 0;
+        for (Py_ssize_t i = 0; i < nkw; ++i) {
+            PyObject* kw = PyTuple_GET_ITEM(kwnames, i);
+            const char* name = PyUnicode_AsUTF8(kw);
+            if (!name) return nullptr;
+            if (std::strcmp(name, "flags") == 0) {
+                flags_obj = args[nargs_pos + i];
+                ++stripped;
+            } else if (std::strcmp(name, "include_dirs") == 0) {
+                include_dirs_obj = args[nargs_pos + i];
+                ++stripped;
+            } else if (std::strcmp(name, "defines") == 0) {
+                defines_obj = args[nargs_pos + i];
+                ++stripped;
+            }
+        }
+        if (stripped > 0) {
+            string compile_flags;
+            if (!format_compile_flags_from_py(
+                    flags_obj, include_dirs_obj, defines_obj, compile_flags)) {
+                return nullptr;
+            }
+            Py_ssize_t kept_kw = nkw - stripped;
+            SmallVector<PyObject*, 16> new_args;
+            new_args.reserve(static_cast<size_t>(nargs_pos + kept_kw));
+            for (Py_ssize_t i = 0; i < nargs_pos; ++i) {
+                new_args.push_back(args[i]);
+            }
+            PyRefGuard new_kwnames;
+            if (kept_kw > 0) {
+                PyObject* tup = PyTuple_New(kept_kw);
+                if (!tup) return nullptr;
+                new_kwnames.reset(tup);
+                Py_ssize_t dst = 0;
+                for (Py_ssize_t i = 0; i < nkw; ++i) {
+                    PyObject* kw = PyTuple_GET_ITEM(kwnames, i);
+                    const char* name = PyUnicode_AsUTF8(kw);
+                    if (!name) return nullptr;
+                    if (std::strcmp(name, "flags") == 0
+                            || std::strcmp(name, "include_dirs") == 0
+                            || std::strcmp(name, "defines") == 0) {
+                        continue;
+                    }
+                    Py_INCREF(kw);
+                    PyTuple_SET_ITEM(tup, dst++, kw);
+                    new_args.push_back(args[nargs_pos + i]);
+                }
+            }
+            PyObject* ret = nullptr;
+            {
+                ScopedCompileFlags flags_scope(compile_flags);
+                ret = PyObject_Vectorcall(
+                    orig_code,
+                    new_args.empty() ? nullptr : &new_args[0],
+                    static_cast<size_t>(nargs_pos),
+                    new_kwnames.obj);
+            }
+            if (ret && !compile_flags.empty()) {
+                attach_compile_flags_to_py_result(ret, compile_flags);
+            }
+            return ret;
+        }
+    }
+    return PyObject_Vectorcall(orig_code, args, nargsf, kwnames);
+}
+
 static PyObject* fast_code_vectorcall(
     PyObject* self_obj, PyObject* const* args, size_t nargsf, PyObject* kwnames
 ) {
@@ -718,10 +971,11 @@ static PyObject* fast_code_vectorcall(
     Py_ssize_t nargs_pos = PyVectorcall_NARGS(nargsf);
 
     // Fast path handles (shape(s), dtype(s), [inputs], ...) with CUDA-only source
-    // and no grad_src. All other overloads (explicit outputs, CPU, grad_src, errors)
-    // delegate verbatim to orig_code so behavior and error text stay 100% identical.
+    // and no grad_src. All other overloads (explicit outputs, CPU, grad_src, errors,
+    // or compile option kwargs) delegate through fallback_orig_code with zero extra
+    // cost on the hot CUDA path.
     auto fallback = [&]() -> PyObject* {
-        return PyObject_Vectorcall(self->orig_code, args, nargsf, kwnames);
+        return fallback_orig_code(self->orig_code, args, nargsf, kwnames);
     };
 
     if (nargs_pos < 2 || nargs_pos > 3) return fallback();
@@ -889,13 +1143,21 @@ PyObject* make_compiled_code(
     vector<string>&& scalar_names,
     const string& backend,
     bool multi_grad,
-    PyObject* default_data
+    PyObject* default_data,
+    const string& compile_flags
 ) {
     USER_CHECK(!cpu_src.empty() || !cuda_src.empty())
         << "compile_code requires at least one of cpu_src or cuda_src";
     USER_CHECK(backend.empty() || backend == "cuda" || backend == "acl"
                || backend == "rocm" || backend == "corex")
         << "compile_code backend must be empty, cuda, acl, rocm, or corex";
+    if (!compile_flags.empty()) {
+        USER_CHECK(compile_flags.find('\n') == string::npos
+                   && compile_flags.find('\r') == string::npos)
+            << "compile_code compile_flags must not contain newlines";
+        USER_CHECK(compile_flags.compare(0, 6, "FLAGS:") == 0)
+            << "compile_code compile_flags must start with 'FLAGS:'";
+    }
     for (const auto& sname : scalar_names) {
         USER_CHECK(is_valid_c_ident(sname))
             << "compile_code invalid scalar_name: '" << sname << "'";
@@ -905,6 +1167,7 @@ PyObject* make_compiled_code(
     auto impl = std::make_unique<CompiledCodeImpl>();
     impl->scalar_names = scalar_names;
     impl->backend = backend;
+    impl->compile_flags = compile_flags;
     impl->multi_grad = multi_grad;
     DataMap parsed_default;
     if (default_data && default_data != Py_None) {
@@ -999,6 +1262,37 @@ vector<int64> code_source_cache_stats() {
         g_py_src_cache_hits.load(std::memory_order_relaxed),
         g_py_src_cache_misses.load(std::memory_order_relaxed),
     };
+}
+
+string dump_code_source(VarHolder* vh) {
+    USER_CHECK(vh && vh->var) << "dump_code_source requires a valid jittor.Var";
+    Var* var = vh->var;
+    if (var->is_finished()) {
+        USER_CHECK(false)
+            << "dump_code_source requires an unexecuted jt.code output Var "
+               "(run under lazy_execution=1 or inspect before sync())";
+    }
+    Op* op = var->input();
+    USER_CHECK(op && op->is_op(op_ids::code()))
+        << "dump_code_source requires an unexecuted jt.code output Var"
+        << (op ? string(", got producer op '") + op->name() + "'" : string(""));
+    auto* code_op = static_cast<CodeOp*>(op);
+    USER_CHECK(!code_op->native_cuda_code.launch)
+        << "dump_code_source is not supported for native precompiled CUDA CodeOps";
+    BackendId target = op->requested_backend();
+    if (target == BackendId::Cpu && !op->flag(OpFlags::_cpu) && op->flag(OpFlags::_cuda)) {
+        if (code_op->backend == "rocm") target = BackendId::Rocm;
+        else if (code_op->backend == "acl") target = BackendId::Acl;
+        else if (code_op->backend == "corex") target = BackendId::Corex;
+        else target = accelerator_backend_id();
+    }
+    ExecutionBackendScope backend_scope(target);
+    USER_CHECK(op->execution_backend() != BackendId::Cpu || op->flag(OpFlags::_cpu))
+        << "dump_code_source: CodeOp has no CPU source for CPU-placed output";
+    OpCompiler oc(op);
+    for (auto op_type : get_op_types())
+        op_type->post_pass(&oc);
+    return oc.src;
 }
 
 } // namespace jittor

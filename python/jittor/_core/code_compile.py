@@ -1,5 +1,8 @@
 """Public zero-copy ``jt.code`` handle and in-process NVRTC CUDA kernel APIs."""
 
+from collections.abc import Mapping
+import os
+import re
 import struct
 
 _JT = None
@@ -19,6 +22,134 @@ _PARAM_INPUT = 0     # CudaLaunchOp::kInputPtr
 _PARAM_OUTPUT = 1    # CudaLaunchOp::kOutputPtr
 _PARAM_NULL = 4      # CudaLaunchOp::kNullPtr
 
+_C_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
+_SAFE_INCLUDE_PATH_RE = re.compile(r"^[A-Za-z0-9_./:@%+=,-]+\Z")
+_SAFE_DEFINE_VAL_RE = re.compile(r"^[A-Za-z0-9_./+-]+\Z")
+
+
+def _reject_newlines(value, field_name):
+    if "\n" in value or "\r" in value or "\x00" in value:
+        raise ValueError(
+            f"{field_name} must not contain newlines or NUL bytes: {value!r}"
+        )
+
+
+def _quote_flag_value(value, field_name, *, allow_unspaced_double_quotes=False):
+    _reject_newlines(value, field_name)
+    # Jittor's C++ shsplit() counts both ' and " together for quote parity
+    # without escape tracking, so embedded quotes inside space-containing tokens
+    # or odd quote counts can corrupt subsequent compiler flags.
+    if "'" in value:
+        raise ValueError(
+            f"{field_name} must not contain single-quote characters: {value!r}"
+        )
+    if '"' in value:
+        if (
+            allow_unspaced_double_quotes
+            and os.name != "nt"
+            and " " not in value
+            and "\t" not in value
+            and value.count('"') % 2 == 0
+        ):
+            return "'" + value + "'"
+        raise ValueError(
+            f"{field_name} must not contain double-quote characters: {value!r}"
+        )
+    if os.name == "nt":
+        return '"' + value + '"'
+    return "'" + value + "'"
+
+
+def _format_compile_flags(flags="", include_dirs=(), defines=None):
+    """Format ``flags``, ``include_dirs``, and ``defines`` into Jittor's
+    ``FLAGS: ... `` compile_options key, or ``""`` when empty.
+    """
+    parts = []
+
+    if include_dirs is not None:
+        if isinstance(include_dirs, (str, bytes, bytearray, os.PathLike)):
+            raise TypeError(
+                "include_dirs must be a sequence of path strings or PathLike objects, "
+                "not a single path"
+            )
+        for item in include_dirs:
+            path = os.fspath(item)
+            if not isinstance(path, str):
+                raise TypeError(
+                    f"include_dirs entries must be str or PathLike[str], "
+                    f"got {type(item).__name__}"
+                )
+            _reject_newlines(path, "include_dirs entry")
+            if not path:
+                raise ValueError("include_dirs entries must be non-empty")
+            if _SAFE_INCLUDE_PATH_RE.fullmatch(path):
+                parts.append(f"-I{path}")
+            else:
+                parts.append("-I" + _quote_flag_value(path, "include_dirs entry"))
+
+    if defines is not None:
+        if isinstance(defines, (str, bytes, bytearray)):
+            raise TypeError(
+                "defines must be a mapping or sequence of macro names, not a string"
+            )
+        if isinstance(defines, Mapping):
+            items = defines.items()
+        else:
+            items = ((name, None) for name in defines)
+        for name, val in items:
+            if not isinstance(name, str):
+                raise TypeError(
+                    f"defines macro name must be str, got {type(name).__name__}"
+                )
+            _reject_newlines(name, "defines macro name")
+            if not _C_IDENT_RE.fullmatch(name):
+                raise ValueError(
+                    f"Invalid C preprocessor identifier in defines: {name!r}"
+                )
+            if val is None:
+                parts.append(f"-D{name}")
+            elif isinstance(val, bool):
+                parts.append(f"-D{name}={1 if val else 0}")
+            else:
+                val_str = str(val)
+                _reject_newlines(val_str, f"defines value for {name}")
+                if not val_str:
+                    parts.append(f"-D{name}=")
+                elif _SAFE_DEFINE_VAL_RE.fullmatch(val_str):
+                    parts.append(f"-D{name}={val_str}")
+                else:
+                    parts.append(
+                        f"-D{name}="
+                        + _quote_flag_value(
+                            val_str,
+                            f"defines value for {name}",
+                            allow_unspaced_double_quotes=True,
+                        )
+                    )
+
+    if flags is not None:
+        if isinstance(flags, (bytes, bytearray)):
+            raise TypeError("flags must be str or a sequence of str, not bytes")
+        if isinstance(flags, str):
+            _reject_newlines(flags, "flags")
+            stripped = flags.strip()
+            if stripped:
+                parts.append(stripped)
+        else:
+            for item in flags:
+                if not isinstance(item, str):
+                    raise TypeError(
+                        f"flags entries must be str, got {type(item).__name__}"
+                    )
+                _reject_newlines(item, "flags entry")
+                stripped = item.strip()
+                if stripped:
+                    parts.append(stripped)
+
+    if not parts:
+        return ""
+    return "FLAGS: " + " ".join(parts) + " "
+
 
 def compile_code(
     cpu_src="",
@@ -30,6 +161,11 @@ def compile_code(
     scalar_names=(),
     backend="",
     multi_grad=False,
+    *,
+    default_data=None,
+    flags="",
+    include_dirs=(),
+    defines=None,
 ):
     """Pre-intern and compile a reusable zero-copy ``jt.code`` handle.
 
@@ -37,6 +173,11 @@ def compile_code(
     ``DataMap`` dictionary allocation (when ``scalars`` / ``scalar_names`` are
     used), and repeated JIT key lookup on hot launches.
     """
+    compile_flags = _format_compile_flags(
+        flags=flags,
+        include_dirs=include_dirs,
+        defines=defines,
+    )
     return _jt().core._make_compiled_code(
         cpu_src or "",
         cpu_header or "",
@@ -47,7 +188,38 @@ def compile_code(
         list(scalar_names) if scalar_names else [],
         backend or "",
         bool(multi_grad),
+        default_data,
+        compile_flags,
     )
+
+
+def dump_code_source(var):
+    """Return the expanded C++/CUDA JIT source for an unexecuted ``jt.code`` Var."""
+    return _jt().core._dump_code_source(var)
+
+
+def inspect_code(var):
+    """Inspect the expanded JIT source and compile backend of an unexecuted ``jt.code`` Var.
+
+    Returns a dict with keys ``"source"``, ``"compile_backend"`` (``"cpu"``,
+    ``"nvrtc"``, or ``"nvcc"``), ``"nvrtc_eligible"``, and ``"nvrtc_reason"``.
+    """
+    source = dump_code_source(var)
+    explain_fn = getattr(_jt().core, "_nvrtc_code_explain_var", None)
+    if explain_fn is not None:
+        backend, reason = explain_fn(var)
+        backend = str(backend)
+        reason = str(reason)
+    elif "#define JIT_cuda 1" in source:
+        backend, reason = "nvcc", ""
+    else:
+        backend, reason = "cpu", ""
+    return {
+        "source": source,
+        "compile_backend": backend,
+        "nvrtc_eligible": backend == "nvrtc",
+        "nvrtc_reason": reason,
+    }
 
 
 def _normalize_dim3(spec, name):
@@ -264,4 +436,10 @@ def compile_cuda_kernel(
     )
 
 
-__all__ = ("CompiledCudaKernel", "compile_code", "compile_cuda_kernel")
+__all__ = (
+    "CompiledCudaKernel",
+    "compile_code",
+    "compile_cuda_kernel",
+    "dump_code_source",
+    "inspect_code",
+)
