@@ -33,7 +33,7 @@ def test_public_objects_identity_fidelity_and_pickle():
             assert fidelity_of(prefix + "." + name).implementation is obj
     assert torch.Function is autograd.Function
     assert torch.autograd.function.Function is autograd.Function
-    assert fidelity_of("torch.autograd.detect_anomaly").level.value == "unimplemented"
+    assert fidelity_of("torch.autograd.detect_anomaly").level.value == "approximate"
 
 
 def test_native_graph_gradient_and_reused_function_contexts():
