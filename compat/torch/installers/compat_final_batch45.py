@@ -1,5 +1,7 @@
 """Compatibility helpers for Batch 45 public API, sampler, init, and vjp contracts."""
 
+import numbers
+import operator
 import types
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _dtype_name
@@ -11,6 +13,18 @@ from .autograd_func_batch44 import _tree_flatten, _tree_unflatten
 
 _FLOATING_NAMES = frozenset(("float16", "bfloat16", "float32", "float64"))
 _COMPLEX_NAMES = frozenset(("complex64", "complex128"))
+_SIGNED_INT_NAMES = frozenset(("int8", "int16", "int32", "int64"))
+_WIDE_UNSIGNED_NAMES = frozenset(("uint16", "uint32", "uint64"))
+_UNSET = object()
+_GRADIENT_OVERLOADS = (
+    " * (Tensor input, *, tuple of ints dim, int edge_order = 1)\n"
+    " * (Tensor input, *, Number spacing, tuple of ints dim, int edge_order = 1)\n"
+    " * (Tensor input, *, Number spacing = None, int dim = None, int edge_order = 1)\n"
+    " * (Tensor input, *, tuple of Scalars spacing, int dim = None, int edge_order = 1)\n"
+    " * (Tensor input, *, tuple of Scalars spacing, tuple of ints dim, int edge_order = 1)\n"
+    " * (Tensor input, *, tuple of Tensors spacing, int dim = None, int edge_order = 1)\n"
+    " * (Tensor input, *, tuple of Tensors spacing, tuple of ints dim, int edge_order = 1)\n"
+)
 _DTYPE_LABELS = {
     "float16": "Half",
     "bfloat16": "BFloat16",
@@ -18,6 +32,9 @@ _DTYPE_LABELS = {
     "float64": "Double",
     "int8": "Char",
     "uint8": "Byte",
+    "uint16": "UInt16",
+    "uint32": "UInt32",
+    "uint64": "UInt64",
     "int16": "Short",
     "int32": "Int",
     "int64": "Long",
@@ -85,7 +102,24 @@ def _slice_axis(tensor, axis, slc):
 def _gradient_along_dim(work, axis, sp, edge_order, torch_mod):
     n = int(work.shape[axis])
     if not isinstance(sp, jt.Var):
-        h = float(sp)
+        is_complex_sp = (
+            isinstance(sp, numbers.Complex)
+            and not isinstance(sp, (bool, numbers.Real))
+            and not (type(sp).__module__ == "numpy" and type(sp).__name__ == "bool_")
+        )
+        if is_complex_sp:
+            w_dt = _dtype_name(work.dtype)
+            if w_dt == "float16":
+                raise NotImplementedError('"div_cpu" not implemented for \'ComplexHalf\'')
+            cplx_dt = (
+                torch_mod.complex128
+                if w_dt in ("float64", "complex128")
+                else torch_mod.complex64
+            )
+            work = work.to(dtype=cplx_dt)
+            h = torch_mod.tensor(complex(sp), dtype=cplx_dt, device=work.device)
+        else:
+            h = float(sp)
         if edge_order == 1:
             left = (_slice_axis(work, axis, slice(1, 2)) - _slice_axis(work, axis, slice(0, 1))) / h
             right = (_slice_axis(work, axis, slice(n - 1, n)) - _slice_axis(work, axis, slice(n - 2, n - 1))) / h
@@ -147,35 +181,112 @@ def _gradient_along_dim(work, axis, sp, edge_order, torch_mod):
     return torch_mod.cat([left, right], dim=axis)
 
 
-def gradient(input, *, spacing=1, dim=None, edge_order=1):
+def _gradient_arg_type(value):
+    if isinstance(value, jt.Var):
+        return "Tensor"
+    t = type(value)
+    if t.__module__ in ("builtins", None):
+        return t.__name__
+    return f"{t.__module__}.{t.__name__}"
+
+
+def _gradient_invalid_args(input_val, spacing, dim, edge_order):
+    parts = [_gradient_arg_type(input_val)]
+    for name, val in (("spacing", spacing), ("dim", dim), ("edge_order", edge_order)):
+        if val is not _UNSET:
+            parts.append(f"{name}={_gradient_arg_type(val)}")
+    got = ", ".join(parts)
+    raise TypeError(
+        f"gradient() received an invalid combination of arguments - got ({got}), "
+        f"but expected one of:\n{_GRADIENT_OVERLOADS}"
+    )
+
+
+def _as_gradient_int(value):
+    if isinstance(value, (bool, jt.Var)) or (
+        type(value).__module__ == "numpy" and type(value).__name__ == "bool_"
+    ):
+        return None
+    try:
+        return int(operator.index(value))
+    except TypeError:
+        return None
+
+
+def _is_gradient_scalar(value):
+    if isinstance(value, jt.Var):
+        return False
+    if isinstance(value, (bool, numbers.Number)):
+        return True
+    return type(value).__module__ == "numpy" and type(value).__name__ == "bool_"
+
+
+def gradient(input, *, spacing=_UNSET, dim=_UNSET, edge_order=_UNSET):
     """Finite-difference gradient matching ``torch.gradient``."""
     if not isinstance(input, jt.Var):
         raise TypeError(
             f"gradient(): argument 'input' (position 1) must be Tensor, not {type(input).__name__}"
         )
-    if not isinstance(edge_order, int) or isinstance(edge_order, bool):
-        raise TypeError("gradient(): argument 'edge_order' must be int")
-    if edge_order not in (1, 2):
+
+    if edge_order is _UNSET:
+        edge_order_val = 1
+    else:
+        edge_order_val = _as_gradient_int(edge_order)
+        if edge_order_val is None:
+            _gradient_invalid_args(input, spacing, dim, edge_order)
+
+    if dim is _UNSET or dim is None:
+        raw_dims = None
+    elif isinstance(dim, (tuple, list)):
+        parsed_dims = []
+        for raw_d in dim:
+            d_val = _as_gradient_int(raw_d)
+            if d_val is None:
+                _gradient_invalid_args(input, spacing, dim, edge_order)
+            parsed_dims.append(d_val)
+        raw_dims = tuple(parsed_dims)
+    else:
+        d_val = _as_gradient_int(dim)
+        if d_val is None:
+            _gradient_invalid_args(input, spacing, dim, edge_order)
+        raw_dims = (d_val,)
+
+    if spacing is _UNSET or spacing is None:
+        spacing_kind = "scalar"
+        spacing_val = 1
+    elif _is_gradient_scalar(spacing):
+        spacing_kind = "scalar"
+        spacing_val = spacing
+    elif isinstance(spacing, (tuple, list)):
+        if all(_is_gradient_scalar(item) for item in spacing):
+            spacing_kind = "scalars"
+            spacing_val = tuple(spacing)
+        else:
+            for idx, item in enumerate(spacing):
+                if not isinstance(item, jt.Var):
+                    raise TypeError(
+                        f"expected Tensor as element {idx} in argument 1, "
+                        f"but got {_gradient_arg_type(item)}"
+                    )
+            spacing_kind = "tensors"
+            spacing_val = tuple(spacing)
+    else:
+        _gradient_invalid_args(input, spacing, dim, edge_order)
+
+    dt = _dtype_name(input.dtype)
+    if dt == "uint8":
+        raise RuntimeError("torch.gradient does not support uint8 input.")
+
+    if edge_order_val not in (1, 2):
         raise RuntimeError("torch.gradient only supports edge_order=1 and edge_order=2.")
 
     ndim = input.ndim
-    if dim is None:
+    if raw_dims is None:
         dims = tuple(range(ndim))
-    elif isinstance(dim, int) and not isinstance(dim, bool):
-        if ndim == 0:
-            raise IndexError(f"Dimension specified as {dim} but tensor has no dimensions")
-        d = dim + ndim if dim < 0 else dim
-        if d < 0 or d >= ndim:
-            raise IndexError(
-                f"Dimension out of range (expected to be in range of [{-ndim}, {ndim - 1}], but got {dim})"
-            )
-        dims = (d,)
-    elif isinstance(dim, (tuple, list)):
+    else:
         resolved = []
         seen = set()
-        for raw_d in dim:
-            if not isinstance(raw_d, int) or isinstance(raw_d, bool):
-                raise TypeError("gradient(): dim elements must be ints")
+        for raw_d in raw_dims:
             if ndim == 0:
                 raise IndexError(f"Dimension specified as {raw_d} but tensor has no dimensions")
             d = raw_d + ndim if raw_d < 0 else raw_d
@@ -188,37 +299,37 @@ def gradient(input, *, spacing=1, dim=None, edge_order=1):
             seen.add(d)
             resolved.append(d)
         dims = tuple(resolved)
-    else:
-        raise TypeError("gradient() received an invalid 'dim' argument")
 
-    if spacing is None:
-        spacings = (1.0,) * len(dims)
-    elif isinstance(spacing, (int, float)) and not isinstance(spacing, bool):
-        spacings = (spacing,) * len(dims)
-    elif isinstance(spacing, (tuple, list)):
-        if len(spacing) != len(dims):
+    if spacing_kind == "scalar":
+        spacings = (spacing_val,) * len(dims)
+    else:
+        if len(spacing_val) != len(dims):
+            if raw_dims is None:
+                raise RuntimeError(
+                    "torch.gradient expected spacing to be unspecified, a scalar, "
+                    f"or a list of length equal to 'self.dim() = {ndim}', "
+                    f"since dim argument was not given, but got a list of length {len(spacing_val)}"
+                )
             raise RuntimeError(
-                f"torch.gradient expected spacing to be unspecified, a scalar or a list of length {len(dims)}, "
-                f"but got a list of length {len(spacing)}"
+                "torch.gradient expected spacing to be unspecified, a scalar or it's "
+                f"spacing and dim arguments to have the same length, but got a spacing "
+                f"argument of length {len(spacing_val)} and a dim argument of length {len(dims)}."
             )
-        for item in spacing:
-            if isinstance(item, jt.Var):
+        if spacing_kind == "tensors":
+            for item in spacing_val:
                 if item.ndim != 1:
                     raise RuntimeError(
-                        f"torch.gradient expected each tensor in spacing to be 1D, but got {item.ndim}D"
+                        "torch.gradient expected each element of spacing to have one dimension, "
+                        f"but got an element with {item.ndim} dimensions!"
                     )
-            elif not (isinstance(item, (int, float)) and not isinstance(item, bool)):
-                raise TypeError("gradient() received an invalid spacing element")
-        spacings = tuple(spacing)
-    else:
-        raise TypeError("gradient() received an invalid combination of arguments")
+        spacings = spacing_val
 
-    if ndim == 0 and not dims:
+    if not dims:
         return ()
 
     for idx, (d, sp) in enumerate(zip(dims, spacings)):
         size_d = int(input.shape[d])
-        if size_d < edge_order + 1:
+        if size_d < edge_order_val + 1:
             raise RuntimeError("torch.gradient expected each dimension size to be at least edge_order+1")
         if isinstance(sp, jt.Var) and int(sp.shape[0]) != size_d:
             raise RuntimeError(
@@ -226,13 +337,25 @@ def gradient(input, *, spacing=1, dim=None, edge_order=1):
                 f"but got {int(sp.shape[0])}"
             )
 
+    if dt == "bool":
+        raise RuntimeError(
+            "Subtraction, the `-` operator, with two bool tensors is not supported. "
+            "Use the `^` or `logical_xor()` operator instead."
+        )
+    if dt in _WIDE_UNSIGNED_NAMES:
+        label = _DTYPE_LABELS[dt]
+        op_name = "ufunc_add_CUDA" if getattr(input, "is_cuda", False) else "add_stub"
+        raise NotImplementedError(f'"{op_name}" not implemented for {label!r}')
+
     torch_mod = compatibility_owner(jt)
-    dt = _dtype_name(input.dtype)
-    if dt not in _FLOATING_NAMES and dt not in _COMPLEX_NAMES:
+    if dt in _SIGNED_INT_NAMES:
         work = input.to(dtype=torch_mod.get_default_dtype())
     else:
         work = input
-    return tuple(_gradient_along_dim(work, d, sp, edge_order, torch_mod) for d, sp in zip(dims, spacings))
+    return tuple(
+        _gradient_along_dim(work, d, sp, edge_order_val, torch_mod)
+        for d, sp in zip(dims, spacings)
+    )
 
 
 def multilabel_margin_loss(input, target, size_average=None, reduce=None, reduction="mean"):
