@@ -4,6 +4,14 @@ import jittor as jt
 from ..functional.loss import _legacy_reduction
 
 
+def _validate_buffer_tensor(name, value):
+    if value is not None and not isinstance(value, jt.Var):
+        raise TypeError(
+            f"cannot assign '{type(value).__name__}' object to buffer '{name}' "
+            "(torch Tensor or None required)"
+        )
+
+
 class CrossEntropyLoss(jt.Module):
     def __init__(self, weight=None, ignore_index=-100, reduction="mean"):
         self.weight = weight
@@ -21,8 +29,10 @@ class CrossEntropyLoss(jt.Module):
 
 
 class MSELoss(jt.Module):
-    def __init__(self, reduction="mean"):
-        self.reduction = reduction
+    def __init__(self, size_average=None, reduce=None, reduction="mean"):
+        self.size_average = size_average
+        self.reduce = reduce
+        self.reduction = _legacy_reduction(reduction, size_average, reduce)
 
     def execute(self, output, target):
         return jt.nn.mse_loss(output, target, self.reduction)
@@ -30,6 +40,7 @@ class MSELoss(jt.Module):
 
 class BCELoss(jt.Module):
     def __init__(self, weight=None, size_average=None, reduce=None, reduction="mean"):
+        _validate_buffer_tensor("weight", weight)
         self.register_buffer("weight", weight)
         self.size_average = size_average
         self.reduce = reduce
@@ -46,16 +57,9 @@ class BCELoss(jt.Module):
 
 class L1Loss(jt.Module):
     def __init__(self, size_average=None, reduce=None, reduction="mean"):
-        if size_average is not None or reduce is not None:
-            if reduce is False:
-                reduction = "none"
-            elif size_average is False:
-                reduction = "sum"
-            else:
-                reduction = "mean"
         self.size_average = size_average
         self.reduce = reduce
-        self.reduction = reduction
+        self.reduction = _legacy_reduction(reduction, size_average, reduce)
 
     def execute(self, output, target):
         return jt.nn.l1_loss(output, target, reduction=self.reduction)
@@ -71,6 +75,8 @@ class BCEWithLogitsLoss(jt.Module):
         *,
         reduce=None,
     ):
+        _validate_buffer_tensor("weight", weight)
+        _validate_buffer_tensor("pos_weight", pos_weight)
         self.register_buffer("weight", weight)
         self.register_buffer("pos_weight", pos_weight)
         self.size_average = size_average
@@ -88,8 +94,16 @@ class BCEWithLogitsLoss(jt.Module):
 
 
 class KLDivLoss(jt.Module):
-    def __init__(self, reduction: str = "mean", log_target: bool = False):
-        self.reduction = reduction
+    def __init__(
+        self,
+        size_average=None,
+        reduce=None,
+        reduction: str = "mean",
+        log_target: bool = False,
+    ):
+        self.size_average = size_average
+        self.reduce = reduce
+        self.reduction = _legacy_reduction(reduction, size_average, reduce)
         self.log_target = log_target
 
     def execute(self, input: jt.Var, target: jt.Var) -> jt.Var:

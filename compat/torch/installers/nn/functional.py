@@ -1130,7 +1130,23 @@ def _poisson_nll(input, target, log_input=True, full=False, size_average=None,
 
 from types import MappingProxyType
 from ..compat_final_batch45 import multilabel_margin_loss as _multilabel_margin_loss
-from .loss_modules import (BCEWithLogitsLoss, CTCLoss, CrossEntropyLoss, LOSS_CLASSES, PixelShuffle, PixelUnshuffle, UpsamplingNearest2d, UpsamplingBilinear2d)
+from .loss_modules import (
+    _Loss,
+    _WeightedLoss,
+    BCELoss,
+    BCEWithLogitsLoss,
+    CTCLoss,
+    CrossEntropyLoss,
+    KLDivLoss,
+    L1Loss,
+    LOSS_CLASSES,
+    MSELoss,
+    NLLLoss,
+    PixelShuffle,
+    PixelUnshuffle,
+    UpsamplingBilinear2d,
+    UpsamplingNearest2d,
+)
 from .extra_api import _adapt_extra, _rms_norm_portable_fp32, _try_acl_rms_norm, _try_single_round_rms_norm
 
 _JT_SOFTMAX = None
@@ -1788,6 +1804,14 @@ def _cross_entropy(input, target, weight=None, size_average=None,
     nn = _context.target_namespace.nn
     _jt_ce = _context.state["nn_functional_native"]['_jt_ce']
     reduction = _legacy_reduction(reduction, size_average, reduce)
+    _check_reduction(reduction)
+    if weight is not None:
+        num_classes = int(input.shape[1]) if input.ndim >= 2 else int(input.shape[-1])
+        if weight.ndim != 1 or int(weight.shape[0]) != num_classes:
+            raise RuntimeError(
+                f"weight tensor should be defined either for all {num_classes} classes or no classes "
+                f"but got weight tensor of shape: {list(weight.shape)}"
+            )
     if (isinstance(target, jt.Var) and target.ndim == input.ndim
             and "int" not in _jittor_dtype_name(target.dtype)):
         if tuple(int(s) for s in target.shape) != tuple(int(s) for s in input.shape):
@@ -2389,20 +2413,30 @@ def _install_functional(ctx):
     if not hasattr(F, "poisson_nll_loss"):
         F.poisson_nll_loss = _poisson_nll
     # Override native modules whose Torch semantics require the functional adapters.
-    nn.BCEWithLogitsLoss = _adapt_extra(BCEWithLogitsLoss, ctx.registry)
-    nn.modules.loss.BCEWithLogitsLoss = nn.BCEWithLogitsLoss
-    nn.modules.BCEWithLogitsLoss = nn.BCEWithLogitsLoss
-    nn.CTCLoss = _adapt_extra(CTCLoss, ctx.registry)
-    nn.modules.loss.CTCLoss = nn.CTCLoss
-    nn.CrossEntropyLoss = _adapt_extra(CrossEntropyLoss, ctx.registry)
-    nn.modules.loss.CrossEntropyLoss = nn.CrossEntropyLoss
+    for _loss_template, _loss_init in (
+        (MSELoss, _Loss.__init__),
+        (L1Loss, _Loss.__init__),
+        (KLDivLoss, KLDivLoss.__init__),
+        (BCELoss, _WeightedLoss.__init__),
+        (BCEWithLogitsLoss, BCEWithLogitsLoss.__init__),
+        (CrossEntropyLoss, CrossEntropyLoss.__init__),
+        (CTCLoss, CTCLoss.__init__),
+    ):
+        _adapted_loss = _adapt_extra(_loss_template, ctx.registry)
+        _adapted_loss.__init__ = _loss_init
+        setattr(nn, _loss_template.__name__, _adapted_loss)
+        setattr(nn.modules.loss, _loss_template.__name__, _adapted_loss)
+        setattr(nn.modules, _loss_template.__name__, _adapted_loss)
     ctx.registry.module_map["torch.nn.modules.loss"] = nn.modules.loss
     F.multilabel_margin_loss = _multilabel_margin_loss
     _loss_functions = {}
     for template in LOSS_CLASSES:
         _loss_functions[template.functional_name] = getattr(F, template.functional_name)
         if not hasattr(nn, template.__name__):
-            setattr(nn, template.__name__, _adapt_extra(template, ctx.registry))
+            _adapted_tpl = _adapt_extra(template, ctx.registry)
+            if template is NLLLoss:
+                _adapted_tpl.__init__ = NLLLoss.__init__
+            setattr(nn, template.__name__, _adapted_tpl)
         if not hasattr(nn.modules.loss, template.__name__):
             setattr(nn.modules.loss, template.__name__, getattr(nn, template.__name__))
     # pixel_shuffle / pixel_unshuffle (super-resolution, some VAE decoders): jittor's

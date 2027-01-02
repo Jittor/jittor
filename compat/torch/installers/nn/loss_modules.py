@@ -5,6 +5,27 @@ from jittor.nn.functional.loss import _legacy_reduction
 from ...context import get_install_context
 
 
+def _validate_loss_buffer(name, value):
+    if value is not None and not isinstance(value, jt.Var):
+        raise TypeError(
+            f"cannot assign '{type(value).__name__}' object to buffer '{name}' "
+            "(torch Tensor or None required)"
+        )
+
+
+class _Loss(Module):
+    def __init__(self, size_average=None, reduce=None, reduction="mean"):
+        Module.__init__(self)
+        self.reduction = _legacy_reduction(reduction, size_average, reduce)
+
+
+class _WeightedLoss(_Loss):
+    def __init__(self, weight=None, size_average=None, reduce=None, reduction="mean"):
+        _Loss.__init__(self, size_average, reduce, reduction)
+        _validate_loss_buffer("weight", weight)
+        self.register_buffer("weight", weight)
+
+
 class _FunctionalLoss(Module):
     def __init__(self, *, reduction="mean", size_average=None, reduce=None, **options):
         super().__init__()
@@ -19,24 +40,61 @@ class _FunctionalLoss(Module):
         return functions[self.functional_name](*inputs, reduction=self.reduction, **options)
 
 
-class BCEWithLogitsLoss(jt.nn.BCEWithLogitsLoss):
+class MSELoss(_Loss):
+    def execute(self, input, target):
+        functional = get_install_context(jt).target_namespace.nn.functional
+        return functional.mse_loss(input, target, reduction=self.reduction)
+
+
+class L1Loss(_Loss):
+    def execute(self, input, target):
+        functional = get_install_context(jt).target_namespace.nn.functional
+        return functional.l1_loss(input, target, reduction=self.reduction)
+
+
+class KLDivLoss(_Loss):
+    def __init__(self, size_average=None, reduce=None, reduction="mean", log_target=False):
+        _Loss.__init__(self, size_average, reduce, reduction)
+        self.log_target = log_target
+
+    def execute(self, input, target):
+        functional = get_install_context(jt).target_namespace.nn.functional
+        return functional.kl_div(
+            input, target, reduction=self.reduction, log_target=self.log_target
+        )
+
+
+class BCELoss(_WeightedLoss):
+    def execute(self, input, target):
+        functional = get_install_context(jt).target_namespace.nn.functional
+        return functional.binary_cross_entropy(
+            input, target, weight=self.weight, reduction=self.reduction
+        )
+
+
+class BCEWithLogitsLoss(_WeightedLoss):
     def __init__(self, weight=None, size_average=None, reduce=None,
                  reduction="mean", pos_weight=None):
-        super().__init__(weight=weight, pos_weight=pos_weight, size_average=size_average,
-                         reduce=reduce, reduction=reduction)
+        _Loss.__init__(self, size_average, reduce, reduction)
+        _validate_loss_buffer("weight", weight)
+        _validate_loss_buffer("pos_weight", pos_weight)
+        self.register_buffer("weight", weight)
+        self.register_buffer("pos_weight", pos_weight)
+
+    def execute(self, input, target):
+        functional = get_install_context(jt).target_namespace.nn.functional
+        return functional.binary_cross_entropy_with_logits(
+            input, target, weight=self.weight, pos_weight=self.pos_weight,
+            reduction=self.reduction,
+        )
 
 
-class CrossEntropyLoss(Module):
+class CrossEntropyLoss(_WeightedLoss):
     def __init__(self, weight=None, size_average=None, ignore_index=-100,
                  reduce=None, reduction="mean", label_smoothing=0.0):
-        super().__init__()
-        self.register_buffer("weight", weight)
+        _WeightedLoss.__init__(self, weight, size_average, reduce, reduction)
         self.ignore_index = ignore_index
         self.label_smoothing = label_smoothing
-        if size_average is not None or reduce is not None:
-            from .extra_api import _Reduction
-            reduction = _Reduction.legacy_get_string(size_average, reduce)
-        self.reduction = reduction
 
     def execute(self, input, target):
         functional = get_install_context(jt).target_namespace.nn.functional
@@ -93,14 +151,12 @@ class GaussianNLLLoss(_FunctionalLoss):
         super().__init__(full=full, eps=eps, reduction=reduction)
 
 
-class NLLLoss(Module):
+class NLLLoss(_WeightedLoss):
     functional_name = "nll_loss"
 
     def __init__(self, weight=None, size_average=None, ignore_index=-100, reduce=None, reduction="mean"):
-        super().__init__()
-        self.register_buffer("weight", weight)
+        _WeightedLoss.__init__(self, weight, size_average, reduce, reduction)
         self.ignore_index = ignore_index
-        self.reduction = _legacy_reduction(reduction, size_average, reduce)
 
     def execute(self, input, target):
         functional = get_install_context(jt).target_namespace.nn.functional

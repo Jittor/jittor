@@ -46,9 +46,7 @@ def _check_reduction(reduction, allowed=_REDUCTIONS):
     jittor's internal "no such reduce". Two of the three returned a number.
     """
     if reduction not in allowed:
-        raise ValueError(
-            "reduction must be one of %s, got %r"
-            % (list(allowed), reduction))
+        raise ValueError(f"{reduction} is not a valid value for reduction")
 
 
 def _reduce(loss, reduction, allowed=_REDUCTIONS):
@@ -625,6 +623,8 @@ def cosine_embedding_loss(input1, input2, target, margin=0.0,
 
 
 def gaussian_nll_loss(input, target, var, full=False, eps=1e-6, reduction="mean"):
+    if reduction not in _REDUCTIONS:
+        raise ValueError(f"{reduction} is not valid")
     # PyTorch 2.11 raises ValueError synchronously for negative variance on CPU and CUDA.
     if isinstance(var, jt.Var) and bool((var < 0).any()):
         raise ValueError("var has negative entry/entries")
