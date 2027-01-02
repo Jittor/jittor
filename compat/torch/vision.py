@@ -11,6 +11,41 @@ from .frontend import tensor_frontend
 from .tensor_state import compatibility_owner
 
 
+_VISION_FLOAT_DTYPES = ("float16", "bfloat16", "float32", "float64")
+_VISION_AUTOCAST_DTYPES = ("float16", "bfloat16", "float32")
+
+
+def _vision_device_type(var):
+    if getattr(var, "_is_meta", False):
+        return "meta"
+    backend = int(getattr(var, "placement_backend", -1))
+    if backend == 0:
+        return "cpu"
+    if backend > 0:
+        return "npu" if getattr(jt.compiler, "has_acl", 0) else "cuda"
+    dev = getattr(var, "device", None)
+    if dev is not None:
+        return getattr(dev, "type", None) or str(dev).split(":")[0]
+    return ("npu" if getattr(jt.compiler, "has_acl", 0) else "cuda") if jt.flags.use_cuda else "cpu"
+
+
+def _autocast_allows_vision_mixed_floats(primary, *others):
+    from .amp import autocast_dtype
+    dev = _vision_device_type(primary)
+    if autocast_dtype(None if dev == "meta" else dev) is None:
+        return False
+    if dtype_name(primary.dtype) not in _VISION_AUTOCAST_DTYPES:
+        return False
+    for tensor in others:
+        if tensor is None:
+            continue
+        if _vision_device_type(tensor) != dev:
+            return False
+        if dtype_name(tensor.dtype) not in _VISION_AUTOCAST_DTYPES:
+            return False
+    return True
+
+
 def _pair(value):
     if isinstance(value, (list, tuple)):
         h, w = value
@@ -46,11 +81,13 @@ def deform_conv2d(input, offset, weight, bias=None, stride=(1, 1), padding=(0, 0
     if bias is not None and tuple(bias.shape) != (out_channels,):
         raise ValueError("bias must have one entry per output channel")
     dtype = dtype_name(input.dtype)
-    if dtype not in ("float16", "bfloat16", "float32", "float64") or any(
-            v is not None and dtype_name(v.dtype) != dtype for v in (weight, offset, mask, bias)):
+    if dtype not in _VISION_FLOAT_DTYPES:
         raise TypeError("deform_conv2d expects a common floating-point dtype")
+    if any(v is not None and dtype_name(v.dtype) != dtype for v in (weight, offset, mask, bias)):
+        if not _autocast_allows_vision_mixed_floats(input, weight, offset, mask, bias):
+            raise TypeError("deform_conv2d expects a common floating-point dtype")
     acc = "float64" if dtype == "float64" else "float32"
-    with tensor_frontend(type(input), like=input):
+    with tensor_frontend(type(input), like=input), jt.flag_scope(amp_reg=jt.amp_flags.disabled):
         # Coordinates are shared within offset groups. Gather the four neighbours
         # with zero extension, leaving interpolation and modulation on the AD graph.
         coords = offset.cast(acc).reshape((n, og, k, 2, oh, ow))
@@ -193,19 +230,26 @@ def roi_align(input, boxes, output_size, spatial_scale=1.0, sampling_ratio=-1, a
     with tensor_frontend(type(input), like=input):
         # TorchVision differentiates with respect to the input feature map.
         rois = _pack_rois(input, boxes)
-        if dtype_name(input.dtype) != dtype_name(rois.dtype):
-            raise TypeError("roi_align input and boxes must have the same dtype")
+        orig_dtype = dtype_name(input.dtype)
+        cast_back = False
+        if orig_dtype != dtype_name(rois.dtype):
+            if not _autocast_allows_vision_mixed_floats(input, rois):
+                raise TypeError("roi_align input and boxes must have the same dtype")
+            input = input.cast("float32")
+            rois = rois.cast("float32")
+            cast_back = True
         rois = rois.detach()
         shape = (rois.shape[0], input.shape[1], pooled_h, pooled_w)
         if not all(shape) or not all(input.shape):
-            return (input.sum() * 0).broadcast(shape)
+            return (input.sum() * 0).broadcast(shape).cast(orig_dtype)
         from jittor.backends.cuda.kernels.nn import roi_align_cuda  # noqa: F401
 
         args = ((pooled_h, pooled_w), float(spatial_scale), index(sampling_ratio), bool(aligned))
-        result = try_dispatch("vision.roi_align", input, rois, *args)
-        if result is not None:
-            return result
-        return _roi_align_composite(input, rois, *args)
+        with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+            result = try_dispatch("vision.roi_align", input, rois, *args)
+            if result is None:
+                result = _roi_align_composite(input, rois, *args)
+        return result.cast(orig_dtype) if cast_back else result
 
 
 def nms(boxes, scores, iou_threshold):
@@ -217,14 +261,20 @@ def batched_nms(boxes, scores, idxs, iou_threshold):
     """Apply greedy NMS independently to each category."""
     if boxes.ndim != 2 or boxes.shape[1] != 4 or tuple(scores.shape) != (boxes.shape[0],):
         raise ValueError("NMS expects boxes with shape [N, 4] and scores with shape [N]")
-    if dtype_name(boxes.dtype) != dtype_name(scores.dtype):
-        raise TypeError("NMS boxes and scores must have the same dtype")
+    box_dt = dtype_name(boxes.dtype)
+    score_dt = dtype_name(scores.dtype)
+    if box_dt not in _VISION_FLOAT_DTYPES or score_dt not in _VISION_FLOAT_DTYPES:
+        raise TypeError("NMS boxes and scores must be floating-point tensors")
     if idxs is not None and (tuple(idxs.shape) != tuple(scores.shape)
                              or dtype_name(idxs.dtype) not in ("int32", "int64")):
         raise ValueError("batched_nms expects integer categories with shape [N]")
-    with tensor_frontend(type(boxes), like=boxes), jt.no_grad():
+    with tensor_frontend(type(boxes), like=boxes), jt.no_grad(), jt.flag_scope(amp_reg=jt.amp_flags.disabled):
         if not boxes.shape[0]:
             return boxes.new_empty((0,), dtype=compatibility_owner(jt).int64)
+        if box_dt == "bfloat16":
+            boxes = boxes.cast("float32")
+        if score_dt == "bfloat16":
+            scores = scores.cast("float32")
         if idxs is None:
             idxs = jt.zeros_like(scores, dtype="int32")
         threshold = float(iou_threshold)
@@ -233,6 +283,8 @@ def batched_nms(boxes, scores, idxs, iou_threshold):
         result = try_dispatch("vision.batched_nms", boxes, scores, idxs, threshold)
         if result is not None:
             return result
+        if dtype_name(boxes.dtype) == "float16":
+            boxes = boxes.cast("float32")
         order, _ = jt.argsort(scores, descending=True, stable=True)
         # Use a separate integer group key so large category IDs stay exact.
         sorted_classes = idxs[order]
