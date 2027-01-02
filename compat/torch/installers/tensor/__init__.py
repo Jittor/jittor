@@ -27,7 +27,7 @@ from ...grad import enable_grad, inference_mode, no_grad
 from ...nested import _NestedTensor, _NestedTensorBase, _StridedNestedTensor, _bind_nested_layouts, _rebuild_var_from_numpy, _TorchSize, _torch_prune_leaf_registry, _torch_register_leaf
 
 from ...tensor_state import get_tensor_state
-from ...tensor_layout import memory_format
+from ...tensor_layout import PRESERVE_FORMAT, memory_format
 
 from ..factories import _install_random_and_linspace, _is_meta_device_request, _set_use_cuda, _wrap_constructors
 
@@ -1089,7 +1089,7 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
                 shape, inferred_ds, src_strides = spec
                 target_ds = ds or inferred_ds
                 strides = resolve_meta_strides(
-                    shape, src_strides, memory_format="preserve_format",
+                    shape, src_strides, memory_format=PRESERVE_FORMAT,
                 )
                 v = make_meta_tensor(shape, target_ds, strides=strides,
                                      requires_grad=bool(requires_grad))
@@ -2334,7 +2334,7 @@ def install(ctx):
     g.sparse_bsr = _SPARSE_BSR_LAYOUT
     g.sparse_bsc = _SPARSE_BSC_LAYOUT
     g.jagged = _JAGGED_LAYOUT
-    g.contiguous_format = memory_format.contiguous_format
+    g.contiguous_format = g.legacy_contiguous_format = memory_format.contiguous_format
     g.preserve_format = memory_format.preserve_format
     g.channels_last = memory_format.channels_last
     g.channels_last_3d = memory_format.channels_last_3d
@@ -2398,7 +2398,7 @@ def install(ctx):
     _install_reductions(g)
 
     register_api_bindings(g, 'torch',
-        ('Generator', 'Size', 'Tensor', 'as_tensor', 'broadcast_shapes', 'cat', 'channels_last', 'channels_last_3d', 'concat', 'concatenate', 'contiguous_format', 'corrcoef', 'e', 'enable_grad', 'from_numpy', 'frombuffer', 'grad', 'index_select', 'inf', 'inference_mode', 'jagged', 'layout', 'memory_format', 'nan', 'nested', 'no_grad', 'pi', 'preserve_format', 'select', 'sparse_bsc', 'sparse_bsr', 'sparse_coo', 'sparse_csc', 'sparse_csr', 'stack', 'strided', 'tensor') + tuple(_TYPED_TENSOR_CLASSES.keys()),
+        ('Generator', 'Size', 'Tensor', 'as_tensor', 'broadcast_shapes', 'cat', 'channels_last', 'channels_last_3d', 'concat', 'concatenate', 'contiguous_format', 'corrcoef', 'e', 'enable_grad', 'from_numpy', 'frombuffer', 'grad', 'index_select', 'inf', 'inference_mode', 'jagged', 'layout', 'legacy_contiguous_format', 'memory_format', 'nan', 'nested', 'no_grad', 'pi', 'preserve_format', 'select', 'sparse_bsc', 'sparse_bsr', 'sparse_coo', 'sparse_csc', 'sparse_csr', 'stack', 'strided', 'tensor') + tuple(_TYPED_TENSOR_CLASSES.keys()),
         Fidelity.APPROXIMATE, 'Native tensor allocation and conversion with Torch dtype, device, and frontend policies; supported argument and backend subsets apply')
 
 from .shape_api import (

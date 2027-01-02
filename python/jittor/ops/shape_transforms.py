@@ -67,10 +67,10 @@ def repeat(x, *shape):
         res = _BACKEND_REPEAT(x_in, reps)
         if res is not None:
             return res
-    x_shape = x.shape
+    x_shape = list(x.shape)
     rep_shape = shape
     if len_x_shape < len_shape:
-        x_shape = (len_shape - len_x_shape) * [1] + x.shape
+        x_shape = (len_shape - len_x_shape) * [1] + x_shape
         x = x.broadcast(x_shape)
     elif len_x_shape > len_shape:
         rep_shape = (len_x_shape - len_shape) * [1] + list(shape)

@@ -57,10 +57,10 @@ def _next_ragged_symint():
     return _RaggedSymInt(_NEXT_RAGGED_ID)
 
 
-class _TorchSize(tuple):
-    """torch.Size stand-in (a tuple with .numel()). MODULE-LEVEL so it pickles by
-    qualified name -- a local class breaks plain pickle of any TensorDict whose
-    batch_size is a torch.Size (e.g. verl's DataProto over the Ray boundary)."""
+class Size(tuple):
+    """torch.Size tuple subclass with .numel(); module-level so it pickles cleanly."""
+    __slots__ = ()
+
     def __new__(cls, sizes=()):
         # torch.Size stores plain ints read through __index__, while allowing
         # symbolic ragged markers from jagged NestedTensor.shape.
@@ -99,6 +99,9 @@ class _TorchSize(tuple):
     def __rmul__(self, count):
         res = super().__rmul__(count)
         return _TorchSize(res) if res is not NotImplemented else NotImplemented
+
+
+_TorchSize = Size
 
 
 def _coerce_nested_rows(tensors, *, dtype=None, device=None):

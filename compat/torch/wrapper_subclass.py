@@ -321,8 +321,8 @@ def dispatch_torch_dispatch(aten_op, args, kwargs=None, *, allow_not_implemented
     if isinstance(aten_op, str):
         aten_op, args, kwargs = _resolve_aten_call(aten_op, args, kwargs)
     elif isinstance(kwargs.get("memory_format"), str) and aten_op.__name__ == "_to_copy.default":
-        from .tensor_layout import memory_format
-        kwargs = dict(kwargs, memory_format=memory_format(kwargs["memory_format"]))
+        from .tensor_layout import coerce_memory_format
+        kwargs = dict(kwargs, memory_format=coerce_memory_format(kwargs["memory_format"]))
     ordered_types = _order_types_by_mro(handlers)
     if mode is not None:
         with _pop_mode_temporarily():

@@ -13,6 +13,7 @@ from jittor.nn.modules.container import _is_data_descriptor
 from .nn_adoption import (
     _init_group_norm, _init_instance_norm, _instance_norm_execute,
     _reset_multihead_parameters, _recurrent_all_weights,
+    remove_sequential_child_slot,
     sequential_module_setattr_step,
     validate_module_setattr_overwrite,
     sync_sequential_modules_attr,
@@ -47,6 +48,36 @@ def module_setattr(module, name, value):
     if attributes.get("_native_parameter_construction", False):
         return owner.native_module.__setattr__(module, name, value)
     tv = type(value)
+    param_type = owner.Parameter
+    is_param = tv is param_type or (
+        tv not in (int, float, bool, str, bytes, type(None), owner.tensor_type)
+        and isinstance(value, param_type)
+    )
+    if is_param:
+        remove_sequential_child_slot(module, owner, name)
+        parameters = attributes.setdefault("_parameter_names", set())
+        if name not in attributes and name not in parameters and (
+            _is_data_descriptor(type(module), name) or hasattr(module, name)
+        ):
+            raise KeyError(f"attribute '{name}' already exists")
+        parameters.add(name)
+        attributes.setdefault("_non_parameter_names", set()).discard(name)
+        attributes.setdefault("_buffer_names", set()).discard(name)
+        attributes.setdefault("_non_persistent_buffer_names", set()).discard(name)
+        attributes.get("_module_none_names", set()).discard(name)
+        if name in attributes and not isinstance(attributes[name], owner.module_or_var):
+            del attributes[name]
+        object.__setattr__(module, name, value)
+        return
+    existing = attributes.get(name)
+    if name in attributes.get("_parameter_names", ()) or isinstance(existing, param_type):
+        if value is not None:
+            raise TypeError(
+                f"cannot assign '{tv.__name__}' as parameter '{name}' "
+                "(torch.nn.Parameter or None expected)"
+            )
+        object.__setattr__(module, name, None)
+        return
     sync_sequential_modules = False
     if isinstance(module, owner.sequential_type) and isinstance(name, str):
         handled, sync_sequential_modules = sequential_module_setattr_step(module, owner, attributes, name, value, tv)
@@ -54,60 +85,39 @@ def module_setattr(module, name, value):
             return
     if value is None:
         return owner.native_module.__setattr__(module, name, value)
-    param_type = owner.Parameter
-    is_param = tv is param_type or (
-        tv not in (int, float, bool, str, bytes, owner.tensor_type)
-        and isinstance(value, param_type)
-    )
     is_buffer_wrapper = getattr(tv, "_torch_is_buffer", False)
     is_mod = isinstance(value, owner.native_module)
-    is_var = is_param or tv is owner.tensor_type or isinstance(value, owner.var_type)
+    is_var = tv is owner.tensor_type or isinstance(value, owner.var_type)
     if (
-        not is_param
-        and not is_mod
+        not is_mod
         and not is_buffer_wrapper
         and name not in attributes
+        and name not in attributes.get("_buffer_names", ())
+        and name not in attributes.get("_module_none_names", ())
         and _is_data_descriptor(type(module), name)
     ):
         object.__setattr__(module, name, value)
         return
-    validate_module_setattr_overwrite(owner, attributes, name, tv, is_param, is_var, is_mod, is_buffer_wrapper)
+    validate_module_setattr_overwrite(owner, attributes, name, tv, False, is_var, is_mod, is_buffer_wrapper)
     if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
         object.__setattr__(module, name, value)
         return
-    if is_buffer_wrapper and not name.startswith("_"):
+    if is_buffer_wrapper:
         attributes.setdefault("_parameter_names", set()).discard(name)
         attributes.setdefault("_non_parameter_names", set()).discard(name)
-        if name in attributes and isinstance(attributes[name], owner.native_module):
-            del attributes[name]
         module.register_buffer(name, value, persistent=getattr(value, "persistent", True))
         return
     if is_var:
-        if not name.startswith("_"):
-            parameters = attributes.setdefault("_parameter_names", set())
-            non_parameters = attributes.setdefault("_non_parameter_names", set())
-            if is_param:
-                parameters.add(name)
-                non_parameters.discard(name)
-                attributes.setdefault("_buffer_names", set()).discard(name)
-                attributes.setdefault("_non_persistent_buffer_names", set()).discard(name)
-            elif name not in attributes.get("_buffer_names", ()):
-                if name not in parameters:
-                    non_parameters.add(name)
-        if is_param and name in attributes and not isinstance(attributes[name], owner.module_or_var):
-            del attributes[name]
+        if not name.startswith("_") and name not in attributes.get("_buffer_names", ()):
+            if name not in attributes.get("_parameter_names", ()):
+                attributes.setdefault("_non_parameter_names", set()).add(name)
         object.__setattr__(module, name, value)
         return
-    # torch registers a submodule or parameter when one is first assigned. A
-    # name that held something else until then -- diffusers writes
-    # `self.mid_block = None` and builds the block later -- is registered at
-    # that point, after everything registered in between. Attributes keep the
-    # position of their first assignment, so move the name to the end: without
-    # it `named_parameters()` listed an SD UNet's mid block before its up
-    # blocks, where torch lists it after, and anything pairing parameters by
-    # position paired the wrong ones.
-    if isinstance(value, owner.native_module):
-        if name in attributes and not isinstance(attributes[name], owner.module_or_var) and name not in attributes.get("_module_none_names", ()):
+    if is_mod:
+        attributes.get("_buffer_names", set()).discard(name)
+        attributes.get("_non_persistent_buffer_names", set()).discard(name)
+        attributes.get("_non_parameter_names", set()).discard(name)
+        if name in attributes and not isinstance(attributes[name], owner.native_module) and name not in attributes.get("_module_none_names", ()):
             del attributes[name]
         return owner.native_module.__setattr__(module, name, value)
     object.__setattr__(module, name, value)

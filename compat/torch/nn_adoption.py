@@ -274,7 +274,12 @@ def sequential_module_setattr_step(module, owner, attributes, name, value, tv):
         else:
             layers = _sequential_layers_map(module)
         if layers is not None and name in layers:
-            raise TypeError(f"cannot assign '{tv.__name__}' as child module '{name}'")
+            raise TypeError(
+                f"cannot assign '{tv.__name__}' as child module '{name}' "
+                "(torch.nn.Module or None expected)"
+            )
+        if name in attributes.get("_buffer_names", ()):
+            return False, False
         object.__setattr__(module, name, value)
         return True, False
     is_child_value = value is None or isinstance(value, owner.native_module)
@@ -294,7 +299,10 @@ def sequential_module_setattr_step(module, owner, attributes, name, value, tv):
         return False, True
     if name in layers:
         if not is_child_value:
-            raise TypeError(f"cannot assign '{tv.__name__}' as child module '{name}'")
+            raise TypeError(
+                f"cannot assign '{tv.__name__}' as child module '{name}' "
+                "(torch.nn.Module or None expected)"
+            )
         # Sequential's registry, traversal and forward all read this mapping.
         layers[name] = value
         _clear_shadowed_attr(module, name, layers)
@@ -331,10 +339,17 @@ def _recurrent_all_weights(module):
     ]
 
 
+def remove_sequential_child_slot(module, owner, name):
+    if isinstance(module, owner.sequential_type) and isinstance(name, str):
+        layers = _sequential_layers_map(module)
+        if layers is not None and name in layers:
+            del layers[name]
+
+
 def validate_module_setattr_overwrite(
     owner, attributes, name, tv, is_param, is_var, is_mod, is_buffer_wrapper
 ):
-    if name.startswith("_") or is_param:
+    if is_param:
         return
     existing = attributes.get(name)
     if name in attributes.get("_parameter_names", ()) or isinstance(existing, owner.Parameter):
@@ -354,7 +369,7 @@ def validate_module_setattr_overwrite(
             and name in attributes.get("_buffer_names", ())):
         raise TypeError(
             f"cannot assign '{tv.__name__}' as buffer '{name}' "
-            "(torch.Tensor or None expected)"
+            "(torch.nn.Buffer, torch.Tensor or None expected)"
         )
 
 

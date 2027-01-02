@@ -128,7 +128,7 @@ def _adam_native_metadata_types():
     frontend = get_install_context(jt).target_namespace
     return tuple(
         cls for cls in (jt.core.Var, frontend.Tensor, frontend.nn.Parameter)
-        if _class_descriptor(cls, "shape") is _NATIVE_SHAPE
+        if type(_class_descriptor(cls, "shape")) is GetSetDescriptorType
         and _class_descriptor(cls, "__getattribute__") is _NATIVE_GETATTRIBUTE
     )
 def _adam_state_shape_changes(params, moments, variances):

@@ -249,6 +249,8 @@ class Sequential(jt.Module):
 
     def __setitem__(self, idx, module):
         key = self._resolve_key(idx)
+        if getattr(type(self), "_nn_frontend_owner", None) is not None:
+            return setattr(self, key, module)
         self.add_module(key, module)
 
     def __delitem__(self, idx):
@@ -377,6 +379,13 @@ class Sequential(jt.Module):
         self.layers = value
         synced = _sequential_layers_map(self)
         self.__dict__["_modules"] = value if synced is None else synced
+
+    def __delattr__(self, key) -> None:
+        layers = self.__dict__.get("layers")
+        if isinstance(layers, (collections.OrderedDict, dict)) and key in layers:
+            del layers[key]
+            return
+        super().__delattr__(key)
 
     def __setattr__(self, key, value) -> None:
         if getattr(type(self), "_nn_frontend_owner", None) is not None:

@@ -1852,11 +1852,10 @@ Returns a handle that removes both halves.
 
     def __delattr__(self, key):
         object.__delattr__(self, key)
-        # Deletion ends the buffer registration, even for a None placeholder.
         attributes = self.__dict__
-        attributes.get("_buffer_names", set()).discard(key)
-        attributes.get("_non_persistent_buffer_names", set()).discard(key)
-        attributes.get("_module_none_names", set()).discard(key)
+        for reg in ("_buffer_names", "_non_persistent_buffer_names",
+                    "_module_none_names", "_parameter_names", "_non_parameter_names"):
+            attributes.get(reg, set()).discard(key)
 
     def __getattr__(self, key):
         return object.__getattribute__(self, key)

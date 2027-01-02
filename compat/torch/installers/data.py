@@ -385,65 +385,18 @@ class _InfiniteConstantSampler(_Sampler):
 
 class _RandomSampler(_Sampler):
     def __init__(self, data_source, replacement=False, num_samples=None, generator=None):
+        from .compat_final_batch45 import validate_random_sampler
         self.data_source = data_source
         self.replacement = replacement
         self._num_samples = num_samples
         self.generator = generator
+        validate_random_sampler(self)
     @property
     def num_samples(self):
         return len(self.data_source) if self._num_samples is None else self._num_samples
     def __iter__(self):
-        """Every index comes from `self.generator` when one was given.
-
-        A sampler handed a generator promises three things: the indices came
-        from that generator, it advanced by exactly those draws, and restoring
-        its state replays them. Drawing from python's global `random` instead
-        -- which is what this did, while storing `self.generator` and never
-        reading it -- keeps none of them, and says nothing on the first run: the
-        order only comes out different after a resume, which is the run nobody
-        is watching.
-
-        `torch.randint` / `torch.randperm` already draw from a generator's own
-        stream, so this routes through them rather than growing a second
-        sampling owner with its own state rules.
-        """
-        import random as _random
-        n = len(self.data_source)
-        if n == 0:
-            return
-        if self.generator is None:
-            if self.replacement:
-                for _ in range(self.num_samples):
-                    yield _random.randrange(n)
-                return
-            for _ in range(self.num_samples // n):
-                indices = list(range(n))
-                _random.shuffle(indices)
-                yield from indices
-            rem = self.num_samples % n
-            if rem:
-                indices = list(range(n))
-                _random.shuffle(indices)
-                yield from indices[:rem]
-            return
-        ns = _torch_ns()
-        if self.replacement:
-            for _ in range(self.num_samples // 32):
-                yield from (
-                    int(i)
-                    for i in ns.randint(0, n, (32,), dtype=ns.int64, generator=self.generator).tolist()
-                )
-            rem = self.num_samples % 32
-            if rem:
-                yield from (
-                    int(i)
-                    for i in ns.randint(0, n, (rem,), dtype=ns.int64, generator=self.generator).tolist()
-                )
-            return
-        for _ in range(self.num_samples // n):
-            yield from (int(i) for i in ns.randperm(n, generator=self.generator).tolist())
-        rem = self.num_samples % n
-        yield from (int(i) for i in ns.randperm(n, generator=self.generator).tolist()[:rem])
+        from .compat_final_batch45 import iter_random_sampler
+        return iter_random_sampler(self, _torch_ns())
     def __len__(self):
         return self.num_samples
 
@@ -467,15 +420,8 @@ class _SubsetRandomSampler(_Sampler):
         self.indices = list(indices)
         self.generator = generator
     def __iter__(self):
-        # Same contract as RandomSampler: a generator that was handed in is the
-        # one the permutation comes from.
-        import random as _random
-        indices = list(self.indices)
-        if self.generator is None:
-            _random.shuffle(indices)
-            return iter(indices)
-        order = _torch_ns().randperm(len(indices), generator=self.generator).tolist()
-        return iter(indices[int(i)] for i in order)
+        from .compat_final_batch45 import iter_subset_random_sampler
+        return iter_subset_random_sampler(self, _torch_ns())
     def __len__(self):
         return len(self.indices)
 

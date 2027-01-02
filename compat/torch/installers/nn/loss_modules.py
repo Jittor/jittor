@@ -162,5 +162,12 @@ class UpsamplingBilinear2d(Module):
                                       mode="bilinear", align_corners=True)
 
 
+class MultiLabelMarginLoss(_FunctionalLoss):
+    functional_name = "multilabel_margin_loss"
+
+    def __init__(self, size_average=None, reduce=None, reduction="mean"):
+        super().__init__(size_average=size_average, reduce=reduce, reduction=reduction)
+
+
 LOSS_CLASSES = (HuberLoss, SmoothL1Loss, MarginRankingLoss, CosineEmbeddingLoss,
-                GaussianNLLLoss, NLLLoss, PoissonNLLLoss)
+                GaussianNLLLoss, NLLLoss, PoissonNLLLoss, MultiLabelMarginLoss)
