@@ -304,6 +304,10 @@ def multinomial(weights: Var, num_samples: int, replacement: bool=False, generat
     import jittor as jt
     from .._core.var import device_scope_like
     with device_scope_like(weights):
+        if weights.ndim not in (1, 2):
+            raise ValueError("multinomial: weights must be 1-D or 2-D")
+        if num_samples <= 0:
+            raise ValueError("multinomial: num_samples must be greater than 0")
         if replacement:
             cum_probs = jt.cumsum(weights)[..., None, :]
             cum_probs_l = cum_probs[..., :-1]
