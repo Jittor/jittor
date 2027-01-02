@@ -2379,7 +2379,7 @@ def _nonzero(self, as_tuple=False, **kw):
         mask = guarded_array(self)
         if mask is not None:
             idx = _context.target_namespace.tensor(
-                _owner.np.argwhere(mask), dtype="int64", device=self.device)
+                _owner.np.argwhere(mask), dtype=_context.target_namespace.int64, device=self.device)
     if (idx is None and not as_tuple and _owner.jt.flags.no_grad
             and self.ndim == 1 and self.placement_backend in (1, 2)):
         # The tiny-mask cache reads an internal snapshot and constructs a new
