@@ -381,3 +381,40 @@ def test_native_codeop_add_ln_edge_cases():
     g0_m2 = jt.grad(y_m2.sum(), x0)
     np.testing.assert_allclose(g0_m1.numpy(), np.full((32,), 5.0, dtype="float32"), atol=1e-5)
     np.testing.assert_allclose(g0_m2.numpy(), np.full((32,), 5.0, dtype="float32"), atol=1e-5)
+
+
+def test_layer_norm_training_reuses_hoisted_function_class_without_build_class():
+    """Repeated standalone LayerNorm training calls must not dynamically build a
+    new jt.Function subclass per call, and must preserve isolated per-call state."""
+    import builtins
+
+    x1, _, w1, b1 = inputs(rows=32)
+    x2, _, w2, b2 = inputs(rows=48)
+    real_build_class = builtins.__build_class__
+    build_calls = []
+
+    def counting_build_class(*args, **kwargs):
+        build_calls.append(args[1] if len(args) > 1 else None)
+        return real_build_class(*args, **kwargs)
+
+    with patch.object(builtins, "__build_class__", side_effect=counting_build_class):
+        y1 = ln._layer_norm_cuda(x1, (H,), w1, b1, EPS)
+        y2 = ln._layer_norm_cuda(x2, (H,), w2, b2, EPS)
+    assert build_calls == [], f"Unexpected dynamic class creations: {build_calls}"
+
+    # Verify concurrent forward/backward isolation across distinct shapes.
+    dy1 = inputs(rows=32)[0]
+    dy2 = inputs(rows=48)[0]
+    g1 = jt.grad((y1 * dy1).sum(), [x1, w1, b1])
+    g2 = jt.grad((y2 * dy2).sum(), [x2, w2, b2])
+    for name, x_in, w_in, b_in, dy_in, y_out, grads in (
+        ("r32", x1, w1, b1, dy1, y1, g1),
+        ("r48", x2, w2, b2, dy2, y2, g2),
+    ):
+        mean = jt.mean(x_in, dims=[-1], keepdims=True)
+        var = jt.mean((x_in - mean) * (x_in - mean), dims=[-1], keepdims=True)
+        ref_y = (x_in - mean) * jt.rsqrt(var + EPS) * w_in + b_in
+        ref_g = jt.grad((ref_y * dy_in).sum(), [x_in, w_in, b_in])
+        np.testing.assert_allclose(y_out.numpy(), ref_y.numpy(), rtol=1e-5, atol=1e-5, err_msg=name)
+        for got, ref in zip(grads, ref_g):
+            np.testing.assert_allclose(got.numpy(), ref.numpy(), rtol=1e-4, atol=1e-4, err_msg=name)
