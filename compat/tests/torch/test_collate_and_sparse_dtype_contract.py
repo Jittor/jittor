@@ -128,6 +128,22 @@ def test_sparse_coo_and_csr_explicit_and_empty_constructors():
     assert csr_f32.shape == torch.Size((2, 2))
     assert csr_f32.dtype == torch.float32
 
+    legacy_f32 = torch.sparse.FloatTensor(
+        torch.tensor([[0, 1], [1, 0]], dtype=torch.int64),
+        torch.tensor([1.0, 2.0], dtype=torch.float32),
+        (2, 2),
+    )
+    assert legacy_f32.shape == torch.Size((2, 2))
+    assert legacy_f32.dtype == torch.float32
+
+    legacy_f16 = torch.sparse.HalfTensor(2, 3)
+    assert legacy_f16.shape == torch.Size((2, 3))
+    assert legacy_f16.dtype == torch.float16
+
+    legacy_f64 = torch.sparse.DoubleTensor(2, 3)
+    assert legacy_f64.shape == torch.Size((2, 3))
+    assert legacy_f64.dtype == torch.float64
+
 
 def test_public_factories_and_sparse_still_reject_string_dtype():
     with pytest.raises(TypeError):

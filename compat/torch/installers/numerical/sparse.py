@@ -1794,7 +1794,9 @@ class SparseFloatTensor:
 
     def __new__(cls, *args, **kwargs):
         from . import jt
-        dtype = kwargs.pop("dtype", "float32")
+        from ...tensor_state import compatibility_owner
+        owner = compatibility_owner(jt)
+        dtype = kwargs.pop("dtype", owner.float32)
         device = kwargs.pop("device", None)
         if len(args) == 0:
             return sparse_coo_tensor(jt.empty((1, 0), dtype="int64"), jt.empty((0,), dtype="float32"), size=(0,), dtype=dtype, device=device)
@@ -1858,7 +1860,7 @@ class _SparseFactory(metaclass=_SparseFactoryMeta):
             shape = _legacy_shape(args[0])
         else:
             shape = _legacy_shape(args or (0,))
-        return sparse_coo_tensor(size=shape, dtype=cls._value_type, device=device)
+        return sparse_coo_tensor(size=shape, dtype=getattr(owner, cls._value_type), device=device)
 
 
 class SparseHalfTensor(_SparseFactory):
