@@ -6,6 +6,7 @@ from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._core.var import device_scope_like
 from jittor.nn.functional.loss import _legacy_reduction
 from ..tensor_state import compatibility_owner
+from .._tf_fast import maybe_dispatch_unary_tf
 from .autograd_func_batch44 import _tree_flatten, _tree_unflatten
 
 _FLOATING_NAMES = frozenset(("float16", "bfloat16", "float32", "float64"))
@@ -28,6 +29,9 @@ _DTYPE_LABELS = {
 
 def frac_api(input, *, out=None):
     """Module-level and method ``torch.frac`` with floating-dtype guard and ``out=``."""
+    handled, res = maybe_dispatch_unary_tf(frac_api, input, out=out, op_name="frac")
+    if handled:
+        return res
     if not isinstance(input, jt.Var):
         raise TypeError(
             f"frac(): argument 'input' (position 1) must be Tensor, not {type(input).__name__}"

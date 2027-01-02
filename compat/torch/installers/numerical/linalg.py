@@ -3,6 +3,7 @@
 from math import prod as _prod
 
 from ..._dispatch_mode import _active_threads
+from ..._tf_fast import maybe_dispatch_unary_tf
 from ...return_types import (
     linalg_cholesky_ex as _CholeskyExResult,
     linalg_cholesky_ex_out as _CholeskyExOutResult,
@@ -1207,6 +1208,9 @@ def cross(input, other, *, dim=-1, out=None):
 
 def neg(input, *, out=None):
     """torch.neg: alias for torch.negative with optional ``out=``."""
+    handled, res = maybe_dispatch_unary_tf(neg, input, out=out, op_name="neg")
+    if handled:
+        return res
     from .batch43 import validate_bool_operation; validate_bool_operation("neg", (input,))
     from . import jt
     result = _run_in_frontend(jt.negative, input)
