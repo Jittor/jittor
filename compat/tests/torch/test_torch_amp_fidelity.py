@@ -371,6 +371,64 @@ class TestTorchAutocastState(_AutocastStateCase):
         with self.assertRaises(TypeError):
             torch.autocast()
 
+    def test_autocast_decorator_fresh_preserves_state_and_rejects_string_dtype(self):
+        import warnings
+
+        with warnings.catch_warnings(record=True) as init_warnings:
+            warnings.simplefilter("always")
+            ctx = torch.cuda.amp.autocast(enabled=True, dtype=torch.float16)
+        self.assertTrue(any(issubclass(w.category, FutureWarning) for w in init_warnings))
+
+        fresh = ctx._fresh()
+        self.assertIsInstance(fresh, torch.cuda.amp.autocast)
+        self.assertIsNot(fresh, ctx)
+        self.assertEqual(fresh.device, ctx.device)
+        self.assertEqual(fresh.fast_dtype, ctx.fast_dtype)
+        self.assertEqual(fresh._enabled, ctx._enabled)
+        self.assertEqual(fresh._cache_enabled, ctx._cache_enabled)
+        self.assertIsNot(fresh._saved, ctx._saved)
+
+        @ctx
+        def probe_cuda():
+            return (
+                torch.is_autocast_enabled("cuda"),
+                str(torch.get_autocast_dtype("cuda")),
+            )
+
+        with warnings.catch_warnings(record=True) as call_warnings:
+            warnings.simplefilter("always")
+            enabled, dtype_str = probe_cuda()
+            enabled2, dtype_str2 = probe_cuda()
+        self.assertEqual(call_warnings, [])
+        self.assertEqual(enabled, torch.cuda.is_available())
+        self.assertEqual(enabled2, torch.cuda.is_available())
+        self.assertEqual(dtype_str, "torch.float16")
+        self.assertEqual(dtype_str2, "torch.float16")
+        self.assertFalse(torch.is_autocast_enabled("cuda"))
+
+        @torch.cpu.amp.autocast(dtype=torch.bfloat16)
+        def probe_cpu():
+            return (
+                torch.is_autocast_enabled("cpu"),
+                str(torch.get_autocast_dtype("cpu")),
+            )
+
+        self.assertEqual(probe_cpu(), (True, "torch.bfloat16"))
+        self.assertFalse(torch.is_autocast_enabled("cpu"))
+
+        bad = torch.amp.autocast("cpu", dtype="bfloat16")
+
+        @bad
+        def probe_bad():
+            return True
+
+        with self.assertRaisesRegex(TypeError, "must be torch.dtype, not str"):
+            probe_bad()
+        with self.assertRaisesRegex(TypeError, "must be torch.dtype, not str"):
+            with bad:
+                pass
+        self.assertEqual(bad._saved, [])
+
 
 class TestTorchAmpCustomFunction(_AutocastStateCase):
     """custom_fwd/custom_bwd, which used to be ``lambda f: f``."""
@@ -653,6 +711,26 @@ class TestTorchAutocastNumerics(cu.JittorTestCase):
         before = int(jt.flags.amp_reg)
         with torch.autocast(region_device(device), dtype=torch.float16):
             self.assertNotEqual(int(jt.flags.amp_reg), before)
+        self.assertEqual(int(jt.flags.amp_reg), before)
+
+    def test_autocast_decorator_runs_in_region_dtype_and_restores_state(self, device):
+        region = region_device(device)
+        target = torch.bfloat16 if device == "cpu" else torch.float16
+        expected = "bfloat16" if device == "cpu" else "float16"
+        before = int(jt.flags.amp_reg)
+
+        @torch.amp.autocast(region, dtype=target)
+        def mul(x, y):
+            self.assertTrue(torch.is_autocast_enabled(region))
+            return x * y
+
+        a = jt.random((8, 8), dtype="float32")
+        b = jt.random((8, 8), dtype="float32")
+        out1 = mul(a, b)
+        out2 = mul(a, b)
+        self.assertEqual(dtype_name(out1), expected)
+        self.assertEqual(dtype_name(out2), expected)
+        self.assertFalse(torch.is_autocast_enabled(region))
         self.assertEqual(int(jt.flags.amp_reg), before)
 
     def test_set_autocast_enabled_is_not_a_no_op_on_this_device(self, device):
