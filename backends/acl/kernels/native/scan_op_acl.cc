@@ -30,6 +30,7 @@
 #include "aclops/utils.h"
 #include "aclops/scan_op_acl.h"
 #include "ops/backend_dispatch.h"
+#include "bindings/pyjt/py_kernel_select.h"
 #include "bindings/pyjt/fast/py_fast_internal.h"
 
 namespace jittor {
@@ -2086,12 +2087,8 @@ namespace {
 inline bool parse_py_int_arg(PyObject *obj, int &out) {
     if (!obj || obj == Py_None) return false;
     long long v = PyLong_AsLongLong(obj);
-    if (v == -1 && PyErr_Occurred()) {
-        PyErr_Clear();
-        return false;
-    }
-    if (v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max())
-        return false;
+    if (v == -1 && PyErr_Occurred()) { PyErr_Clear(); return false; }
+    if (v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) return false;
     out = static_cast<int>(v);
     return true;
 }
@@ -2099,10 +2096,7 @@ inline bool parse_py_int_arg(PyObject *obj, int &out) {
 inline bool parse_py_bool_arg(PyObject *obj, bool &out) {
     if (!obj) return false;
     int t = PyObject_IsTrue(obj);
-    if (t < 0) {
-        PyErr_Clear();
-        return false;
-    }
+    if (t < 0) { PyErr_Clear(); return false; }
     out = (t != 0);
     return true;
 }
@@ -2154,6 +2148,20 @@ PyObject *acl_dispatch_scan(PyObject *const *args, Py_ssize_t nargs) {
     if (nargs >= 3 && !parse_py_bool_arg(args[2], is_prod)) return nullptr;
     if (dim < 0) dim += rank;
     if (dim < 0 || dim >= rank) return nullptr;
+
+    static uint64_t ep_cache[2] = {0, 0};
+    static bool sole_cache[2] = {false, false};
+    const int idx = is_prod ? 1 : 0;
+    const uint64_t cur_ep = kernel_registry_epoch();
+    if (ep_cache[idx] != cur_ep) {
+        const char *op_key = is_prod ? "tensor.cumprod" : "tensor.cumsum";
+        const char *fn_key = is_prod ? "cumprod_acl" : "cumsum_acl";
+        sole_cache[idx] = kernel_backend_has_no_candidates(op_key, "acl")
+            || kernel_backend_sole_unconditional_named_candidate(
+                op_key, "acl", "jittor.backends.acl.kernels.tensor", fn_key);
+        ep_cache[idx] = cur_ep;
+    }
+    if (!sole_cache[idx]) return nullptr;
 
     const int kind = is_prod ? ScanOp::Mul : ScanOp::Add;
 
@@ -2215,21 +2223,13 @@ PyObject *acl_dispatch_cumminmax(PyObject *const *args, Py_ssize_t nargs) {
             ok = acl_ascendc_cumminmax_run(xv, dim, is_min, vals.ptr, idxs.ptr);
         }
         if (ok) {
-            PyObject *v_obj = wrap_like(args[0], new VarHolder(std::move(vals)));
-            if (!v_obj) return nullptr;
-            PyObject *i_obj = wrap_like(args[0], new VarHolder(std::move(idxs)));
-            if (!i_obj) {
-                Py_DECREF(v_obj);
-                return nullptr;
-            }
+            PyObjHolder v_obj(wrap_like(args[0], new VarHolder(std::move(vals))));
+            PyObjHolder i_obj(v_obj.obj ? wrap_like(args[0], new VarHolder(std::move(idxs))) : nullptr);
+            if (!v_obj.obj || !i_obj.obj) return nullptr;
             PyObject *tup = PyTuple_New(2);
-            if (!tup) {
-                Py_DECREF(v_obj);
-                Py_DECREF(i_obj);
-                return nullptr;
-            }
-            PyTuple_SET_ITEM(tup, 0, v_obj);
-            PyTuple_SET_ITEM(tup, 1, i_obj);
+            if (!tup) return nullptr;
+            PyTuple_SET_ITEM(tup, 0, v_obj.release());
+            PyTuple_SET_ITEM(tup, 1, i_obj.release());
             return tup;
         }
     }

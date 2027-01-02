@@ -113,6 +113,9 @@ PyObject* group_norm_rocm_build(PyObject* source, PyObject* weight, PyObject* bi
 // @pyjt(_acl_fast_linear)
 PyObject* acl_fast_linear(PyObject* x, PyObject* weight, PyObject* bias);
 
+// @pyjt(_acl_eager_linear)
+PyObject* acl_eager_linear_py(PyObject* x, PyObject* weight, PyObject* bias, bool allow_hf32);
+
 // @pyjt(_acl_fast_conv2d)
 PyObject* acl_fast_conv2d(PyObject* x, PyObject* weight, PyObject* bias,
                           PyObject* stride, PyObject* padding,
@@ -128,10 +131,15 @@ PyObject* acl_copy_h2d_async_py(PyObject* dst, PyObject* src, int64 dst_byte_off
 // @pyjt(_acl_copy_d2h_async)
 PyObject* acl_copy_d2h_async_py(PyObject* src);
 
-// Internal hooks invoked by py_module_call.cc on ACL backend.
+// Internal hooks invoked by py_module_call.cc and functional C++ dispatchers on ACL backend.
 PyObject* acl_linear_module_fast(PyObject* dict, PyObject* x);
 PyObject* acl_conv2d_module_fast(PyObject* dict, PyObject* x);
 PyObject* acl_layer_norm_module_fast(PyObject* dict, PyObject* x);
+PyObject* acl_functional_conv2d_fast(PyObject* x, PyObject* weight, PyObject* bias,
+                                     PyObject* stride, PyObject* padding,
+                                     PyObject* dilation, int64 groups);
+PyObject* acl_functional_layer_norm_fast(PyObject* x, int64 hidden,
+                                         PyObject* weight, PyObject* bias, double eps);
 bool module_call_in_parallel_linear_scope();
 
 // Configures built-in Conv1d/Conv2d C++ dispatch metadata from compat install.

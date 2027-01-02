@@ -102,6 +102,12 @@ class MatmulACL:
         return self.execute(x1, x2)
 
     def execute(self, x1, x2):
+        if not self.trans_x1 and self.trans_x2 and x2.ndim == 2:
+            eager_lin = getattr(jt.core, "_acl_eager_linear", None)
+            if eager_lin is not None:
+                eager_out = eager_lin(x1, x2, None, bool(_allow_reduced_precision()))
+                if eager_out is not None:
+                    return eager_out
         if not self.trans_x1 and x1.ndim > 2 and x2.ndim == 2:
             # A stack of matrices times one matrix is a single 2-D product
             # over the flattened stack: one GEMM rather than a batch of them,
@@ -117,6 +123,11 @@ class LinearBiasACL:
     """Fused Linear + 1-D bias via MappedMatmulOp (aclnnAddmm)."""
 
     def __call__(self, x, weight, bias):
+        eager_lin = getattr(jt.core, "_acl_eager_linear", None)
+        if eager_lin is not None:
+            eager_out = eager_lin(x, weight, bias, bool(_allow_reduced_precision()))
+            if eager_out is not None:
+                return eager_out
         ndim = x.ndim
         if ndim == 2:
             return mapped_matmul(x, weight, False, True, bias)

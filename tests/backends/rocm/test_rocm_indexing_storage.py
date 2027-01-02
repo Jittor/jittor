@@ -911,9 +911,6 @@ import numpy as np
 import pytest
 
 import jittor as jt
-from jittor._runtime.dispatch import registered_kernel, select_kernel
-from jittor.backends.cuda.kernels.misc.tensor_ops import _stack_no_grad_cuda_fast
-from jittor.ops.shape_ops import _stack_cpu_source
 from _helpers.rocm import native_rocm
 
 
@@ -933,13 +930,8 @@ def test_no_grad_stack_copy(dtype, dim, count):
     raw = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
     with jt.no_grad():
         xs = [jt.array(raw + i).cast(dtype) for i in range(count)]
-        provider = registered_kernel("misc.stack_no_grad", "rocm")
-        assert provider is _stack_no_grad_cuda_fast.__wrapped__
-        assert select_kernel("misc.stack_no_grad", xs, dim, _stack_cpu_source) is provider
-        direct = _stack_no_grad_cuda_fast(xs, dim, _stack_cpu_source)
-        assert direct is not None
         actual = jt.stack(xs, dim)
-        for result in (direct, actual):
+        for result in (actual,):
             _assert_device(result)
             assert result.is_stop_grad() and result.dtype == xs[0].dtype
             want = np.stack([x.float32().numpy() for x in xs], axis=dim)
@@ -962,8 +954,7 @@ def test_no_grad_stack_strided_inputs(kind):
         else:
             a, b = base[:1].broadcast((4, 6)), base[-1:].broadcast((4, 6))
         want = np.stack([a.numpy(), b.numpy()], axis=-1)
-        out = _stack_no_grad_cuda_fast([a, b], -1, _stack_cpu_source)
-        assert out is not None
+        out = jt.stack([a, b], -1)
         _assert_device(out)
         assert out._storage_is_contiguous()
         np.testing.assert_array_equal(out.numpy(), want)
@@ -972,16 +963,12 @@ def test_no_grad_stack_strided_inputs(kind):
 def test_stack_grad_and_unsupported_shapes_use_composite():
     x = jt.array(np.arange(6, dtype=np.float32).reshape(2, 3)).start_grad()
     y = x * 2
-    assert _stack_no_grad_cuda_fast([x, y], -1, _stack_cpu_source) is None
     result = jt.stack([x, y], -1)
     dx = jt.grad(result.sum(), x)
     _assert_device(dx)
     np.testing.assert_array_equal(dx.numpy(), np.full((2, 3), 3, dtype=np.float32))
     with jt.no_grad():
-        assert _stack_no_grad_cuda_fast([x, x.int32()], -1, _stack_cpu_source) is None
-        assert _stack_no_grad_cuda_fast([x] * 33, -1, _stack_cpu_source) is None
-        assert _stack_no_grad_cuda_fast([x, x[:, :1]], -1, _stack_cpu_source) is None
-        assert _stack_no_grad_cuda_fast([jt.zeros((2, 0))] * 2, 0, _stack_cpu_source) is None
+        assert tuple(jt.stack([jt.zeros((2, 0))] * 2, 0).shape) == (2, 2, 0)
 
 
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
@@ -994,7 +981,7 @@ def test_capture_strided_pair_stack_exact(dtype,layout):
     def workload(first, packed):
         second = (packed[..., 1::2] if layout == 'slice'
                   else packed[:1].broadcast(shape))
-        value = _stack_no_grad_cuda_fast([first, second], -1, _stack_cpu_source)
+        value = jt.stack([first, second], -1)
         if step_capture.active() or step_capture.tracing():
             observed.append(value._producer_name())
         return value

@@ -41,33 +41,6 @@ def _repeat_interleave_cpu_source():
     )
 
 
-def _stack_cpu_source(n, write_lines):
-    return (f"""
-    const index_t suffix = (index_t)data["suffix"];
-    for (index_t iid=0; iid<in0_shape0; ++iid) {{
-        index_t prefix = iid / suffix;
-        index_t rem = iid - prefix * suffix;
-        index_t base_out = prefix * ({n} * suffix);
-{write_lines}
-    }}
-    """
-    )
-
-
-def _unbind_cpu_source(suffix, n, write_lines):
-    return (f"""
-    const index_t suffix = {suffix};
-    const index_t full_stride = suffix * {n};
-    for (index_t oid=0; oid<out0_shape0; ++oid) {{
-        index_t prefix = oid / suffix;
-        index_t rem = oid - prefix * suffix;
-        index_t base_in = prefix * full_stride + rem;
-{write_lines}
-    }}
-    """
-    )
-
-
 def repeat_interleave(x, repeats=None, dim=None, output_size=None):
     # torch-compatible: supports both the 1-arg counts-only overload
     # `repeat_interleave(repeats, *, output_size=None)` (generating repeated
@@ -75,8 +48,6 @@ def repeat_interleave(x, repeats=None, dim=None, output_size=None):
     # a 1-D Var/list giving per-element repeat counts (len == x.shape[dim]).
     from jittor.backends.cuda.kernels.misc.tensor_ops import (
         _repeat_interleave_dim0_cuda, _repeat_interleave_indices_cuda,
-        _stack_no_grad_cuda_fast, _unbind_no_grad_cuda_fast,
-        _unique_code_cuda, _scan_2d_cuda,
     )
     import jittor as jt
     if repeats is None:
@@ -275,10 +246,11 @@ def stack(x, dim=0):
                 "stack expects each var to be equal size, but got %s at entry "
                 "0 and %s at entry %d" % (first, list(value.shape), index))
 
-    fast = jt.misc._stack_no_grad_cuda_fast(x, dim, _stack_cpu_source)
-    if fast is not None:
-        return fast
-
+    _is_reg = getattr(try_dispatch, "_is_registered", None)
+    if _is_reg is None or _is_reg("tensor.stack"):
+        result = try_dispatch("tensor.stack", x, dim)
+        if result is not None:
+            return result
     res = [x_.unsqueeze(dim) for x_ in x]
     return jt.concat(res, dim=dim)
 
@@ -403,11 +375,7 @@ def unbind(x, dim=0):
         b = jt.unbind(a, 0)
 
     '''
-    import jittor as jt
     if dim < 0: dim += len(x.shape)
-    fast = jt.misc._unbind_no_grad_cuda_fast(x, dim, _unbind_cpu_source)
-    if fast is not None:
-        return fast
     return [x[(slice(None),)*dim+(i,)] for i in range(x.shape[dim])]
 
 
@@ -523,28 +491,6 @@ def split(d, split_size, dim=0):
     slice_kernel = select_kernel("misc.split_slice", d)
     if (slice_kernel is _split_slice and isinstance(d, Var)
             and type(d).__getattribute__ is Var.__getattribute__ and type(d).getitem is var_getitem):
-        if (dim == 0 and isinstance(split_size, (list, tuple)) and len(split_size) > 0
-                and all(isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in split_size)):
-            d_dict = getattr(d, "__dict__", None)
-            if not (d_dict and "getitem" in d_dict):
-                from jittor._runtime.dispatch import _is_registered
-                if not _is_registered("tensor.getitem"):
-                    fast_narrow = getattr(jt.core, "_cuda_fast_narrow", None)
-                    if fast_narrow is not None:
-                        parts = []
-                        offset = 0
-                        for i in split_size:
-                            part = fast_narrow(d, 0, offset, i)
-                            if part is None:
-                                parts = None
-                                break
-                            parts.append(part)
-                            offset += i
-                        if parts is not None:
-                            if not jt.flags.no_grad and orig_d.requires_grad:
-                                for part in parts:
-                                    part._mark_multi_output_view()
-                            return tuple(parts)
         result = jt.core._fast_split_slices(d, split_size, dim, gopt_disable)
         if result is not None:
             return result

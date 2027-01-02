@@ -1,10 +1,15 @@
 """Scan tensor operations."""
 
-import numpy as np
 import collections as _collections
 from functools import wraps as _wraps
+import weakref as _weakref
+import numpy as np
+from jittor_core import Var as _JT_VAR
+from .._core.dtypes import dtype_name as _dtype_name
 from .._core.function import Function
+from .._core.var import device_scope_like
 from .._runtime import dispatch as _dispatch_mod
+from .._runtime.core_api import _output_requires_grad
 from .._runtime.dispatch import backend_op, registered_kernel, select_kernel, try_dispatch
 
 def _prod(x,dim=0):
@@ -170,57 +175,56 @@ _JT_SCAN = None
 _BACKEND_SCAN = None
 _BACKEND_CUMMINMAX = None
 _SCAN_BOUND = False
-_SCAN_STOCK_FNS = {}
-_SCAN_CUDA_CACHE = {}
 _ORIG_SCAN_SELECT_KERNEL = select_kernel
+_UNIFIED_CUMPROD_META = _collections.OrderedDict()
 
 
-def _is_stock_cuda_scan_fn(fn, stock_fn_name):
-    if fn is None:
-        return True
-    if (getattr(fn, "__name__", None) == stock_fn_name
-            and getattr(fn, "__module__", "") == "jittor.backends.cuda.kernels.misc.tensor_ops"):
-        stock_fn = _SCAN_STOCK_FNS.get(stock_fn_name)
-        if stock_fn is None:
-            from importlib import import_module as _imp_mod
-            mod = _imp_mod("jittor.backends.cuda.kernels.misc.tensor_ops")
-            stock_fn = getattr(mod, stock_fn_name, None)
-            if stock_fn is not None:
-                _SCAN_STOCK_FNS[stock_fn_name] = stock_fn
-        return stock_fn is not None and fn is stock_fn
-    return False
-
-
-def _scan_cuda_uses_unified(op_name, stock_fn_name, x, dim):
+def _no_custom_cuda_scan(op_name, x, dim):
+    backend = _dispatch_mod.dispatch_context(x).backend
+    if backend == "acl":
+        return _dispatch_mod.select_kernel is _ORIG_SCAN_SELECT_KERNEL
+    if backend != "cuda":
+        return False
     if _dispatch_mod.select_kernel is _ORIG_SCAN_SELECT_KERNEL:
-        gen = _dispatch_mod.generation
-        cached = _SCAN_CUDA_CACHE.get(op_name)
-        if cached is not None and cached[0] == gen:
-            if cached[1]:
-                return True
-        else:
-            entries = _dispatch_mod._candidates(op_name, "cuda")
-            stock_only = (
-                len(entries) == 0
-                or (len(entries) == 1
-                    and entries[0].supports is None
-                    and entries[0].dtypes is None
-                    and entries[0].runtime_modes is None
-                    and _is_stock_cuda_scan_fn(entries[0].implementation, stock_fn_name))
-            )
-            _SCAN_CUDA_CACHE[op_name] = (gen, stock_only)
-            if stock_only:
-                return True
-    kernel = _dispatch_mod.select_kernel(op_name, x, dim)
-    return _is_stock_cuda_scan_fn(kernel, stock_fn_name)
+        return not _dispatch_mod._candidates(op_name, "cuda")
+    return _dispatch_mod.select_kernel(op_name, x, dim) is None
+
+
+def _record_unified_cumprod(y, x, dim):
+    if not isinstance(y, _JT_VAR) or y.is_finished:
+        return
+    if _dispatch_mod.dispatch_context(x).backend != "cuda":
+        return
+    L = int(x.shape[dim])
+    if L < 2 or L > 4096:
+        return
+    dname = _dtype_name(x.dtype)
+    if dname not in ("float32", "float64", "float16", "bfloat16", "int32", "int64"):
+        return
+    cp_needs_grad = _output_requires_grad(x)
+    cp_in_ver = None
+    if not cp_needs_grad:
+        cp_ins = y._inputs()
+        if len(cp_ins) == 1:
+            cp_in_ver = tuple(cp_ins[0]._saved_storage_version())
+    yid = y.id
+    _UNIFIED_CUMPROD_META[yid] = (
+        _weakref.ref(x),
+        tuple(x._saved_storage_version()),
+        cp_in_ver,
+        int(dim),
+        dname,
+        cp_needs_grad,
+    )
+    _weakref.finalize(y, _UNIFIED_CUMPROD_META.pop, yid, None)
+    while len(_UNIFIED_CUMPROD_META) > 256:
+        _UNIFIED_CUMPROD_META.popitem(last=False)
 
 
 def _ensure_scan_bindings():
     global _JT_SCAN, _BACKEND_SCAN, _BACKEND_CUMMINMAX, _SCAN_BOUND
     if not _SCAN_BOUND:
         import jittor as jt
-        from .._core.dtypes import dtype_name
-        from .._runtime.dispatch import dispatch_context
         _JT_SCAN = jt
         backend_scan = backend_op("scan")
         cub_loaded = False
@@ -231,10 +235,10 @@ def _ensure_scan_bindings():
             # looks it up. Keep the shape guard in sync with fast_scan_op.cc.
             if (not cub_loaded and not is_prod and not jt.flags.no_grad
                     and x.requires_grad and dim == x.ndim - 1
-                    and dtype_name(x.dtype) == "float32"):
+                    and _dtype_name(x.dtype) == "float32"):
                 width = x.shape[-1]
                 if (0 < width <= 128 and 8 <= x.numel() // width <= 2**31 - 8
-                        and dispatch_context(x).backend == "cuda"):
+                        and _dispatch_mod.dispatch_context(x).backend == "cuda"):
                     from .._runtime.backend_libraries import get_library_ops
                     get_library_ops("cub", load=True)
                     cub_loaded = True
@@ -279,7 +283,7 @@ def cumsum(x, dim=None):
     jt = _JT_SCAN
     dim = _cumsum_dim(dim, x.ndim)
     if isinstance(x, jt.Var) and x.ndim > 0 and x.numel() > 0:
-        if _scan_cuda_uses_unified("tensor.cumsum", "_cumsum_cuda_fast", x, int(dim)):
+        if _no_custom_cuda_scan("tensor.cumsum", x, int(dim)):
             res = _BACKEND_SCAN(x, int(dim), False)
             if res is not None:
                 return res
@@ -321,42 +325,29 @@ def cumprod(x, dim=None):
     dim = _cumsum_dim(dim, x.ndim)
     if x.ndim == 0 or x.numel() == 0:
         return x.clone()
-    can_scan = isinstance(x, jt.Var) and x.ndim > 0 and x.numel() > 0
-    if can_scan:
-        dname_fast = str(x.dtype)
-        is_fp_scan = dname_fast in (
-            "float32", "torch.float32", "float16", "torch.float16", "bfloat16", "torch.bfloat16"
-        )
-        if is_fp_scan and _scan_cuda_uses_unified("tensor.cumprod", "_cumprod_cuda_fast", x, int(dim)):
-            is_f32 = dname_fast in ("float32", "torch.float32")
-            needs_legacy_fusion = False
-            if is_f32 and not (x.is_finished and (jt.flags.no_grad or x.is_stop_grad())):
-                dim_size = int(x.shape[dim])
-                if dim_size <= 4096:
-                    if dim_size > 256:
-                        needs_legacy_fusion = True
-                    elif dim != x.ndim - 1:
-                        inner = 1
-                        for _s in x.shape[dim + 1:]:
-                            inner *= int(_s)
-                        needs_legacy_fusion = inner > 1
-            if not needs_legacy_fusion:
-                res = _BACKEND_SCAN(x, int(dim), True)
-                if res is not None:
-                    return res
-    result = try_dispatch("tensor.cumprod", x, dim)
-    if result is not None:
-        return result
-    if can_scan:
-        res = _BACKEND_SCAN(x, int(dim), True)
-        if res is not None:
+    if isinstance(x, jt.Var):
+        if _no_custom_cuda_scan("tensor.cumprod", x, int(dim)):
+            res = _BACKEND_SCAN(x, int(dim), True)
+            if res is not None:
+                if not res.is_finished:
+                    _record_unified_cumprod(res, x, int(dim))
+                return res
+        result = try_dispatch("tensor.cumprod", x, dim)
+        if result is not None:
+            return result
+        backend = _dispatch_mod.dispatch_context(x).backend
+        if (_dtype_name(x.dtype) in ("float32", "float16", "bfloat16", "float64", "int32", "int64")
+                and (backend == "cpu"
+                     or (backend == "cuda" and not getattr(jt.compiler, "has_corex", False)))):
+            with device_scope_like(x, prefer_reference=True):
+                res = jt.core.ops.scan(x, int(dim), 1, False, False)
+            if not res.is_finished:
+                _record_unified_cumprod(res, x, int(dim))
             return res
     # Exact O(log L) Hillis-Steele parallel prefix product: preserves exact
     # forward values and arbitrary-order derivatives at zeros, negatives,
     # integers, and complex inputs without log/exp rounding or zero-masking
     # gradient loss.
-    from jittor._core.dtypes import dtype_name as _dtype_name
-    from jittor._core.var import device_scope_like
     L = int(x.shape[dim])
     if L <= 1:
         return x.clone()
@@ -397,6 +388,8 @@ def _cummax_min(x, dim, is_max):
     O(L) kernels when available, then O(L) associative_scan + gather on CPU/
     CUDA/ACL fallback dtypes, with a generic latest-winner fallback for other
     backends/dtypes.'''
+    if not _SCAN_BOUND:
+        _ensure_scan_bindings()
     jt = _JT_SCAN
     ndim = x.ndim
     eff_ndim = max(ndim, 1)

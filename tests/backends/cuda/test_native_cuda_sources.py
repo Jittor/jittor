@@ -98,13 +98,11 @@ class NativeCudaSources(unittest.TestCase):
             return Var(shape, dtype)
 
         kernels = load_definitions(
-            KERNELS / "misc" / "tensor_ops.py", jt=SimpleNamespace(Var=Var, code=code),
-            _output_requires_grad=lambda value: False, _stop_grad_outputs=lambda value: value)
-        kernels._stack_no_grad_cuda_fast(
-            [Var((8, 2)), Var((8, 2))], 0,
-            cpu_source=lambda suffix, n, writes: "caller_owned_cpu_source")
-        self.assertEqual(calls[0]["cpu_src"], "caller_owned_cpu_source")
-        self.assertIn("stack_kernel<<<grid, block>>>", calls[0]["cuda_src"])
+            KERNELS / "misc" / "tensor_ops.py", {"_stack_sources"})
+        cuda_src, cpu_src = kernels._stack_sources(
+            2, cpu_source=lambda n, writes: "caller_owned_cpu_source")
+        self.assertEqual(cpu_src, "caller_owned_cpu_source")
+        self.assertIn("stack_kernel<<<grid, block>>>", cuda_src)
 
     def test_polygamma_injects_shared_math_only_once(self):
         kernels = load_definitions(KERNELS / "math" / "gamma.py", {"polygamma_cuda_header"})

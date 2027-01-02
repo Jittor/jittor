@@ -1980,9 +1980,6 @@ def _cat_result(value, out):
 _CUDA_EAGER_STACK = getattr(jt.core, "_cuda_eager_stack", None)
 
 
-_ACL_STACK_FAST = None
-
-
 def stack(tensors, dim=0, *, axis=None, out=None):
     if axis is not None: dim = axis
     from .interleaved_rope import tag_stack
@@ -2068,25 +2065,7 @@ def stack(tensors, dim=0, *, axis=None, out=None):
                             and t.placement_backend == pb
                             and t.device_id == dev_id
                             for t in values)):
-                _acl_stack_ok = False
-                _is_acl = pb == 2 or (pb < 0 and jt.flags.use_cuda and getattr(jt.compiler, "has_acl", False))
-                if (not is_meta_stack and _is_acl and nd + 1 <= 8 and first.numel() > 0
-                        and (jt.flags.no_grad or all(t.is_stop_grad() for t in values))
-                        and all(t._storage_is_contiguous() for t in values)):
-                    _dt_name = _jittor_dtype_name(dt)
-                    if _dt_name in ("float16", "float32", "int32", "int64", "int16", "int8", "uint8", "bool"):
-                        _acl_stack_ok = True
-                    elif _dt_name == "bfloat16":
-                        from jittor.backends.acl.kernels._soc import supports_bfloat16 as _acl_bf16_ok
-                        _acl_stack_ok = bool(_acl_bf16_ok())
-                if _acl_stack_ok:
-                    global _ACL_STACK_FAST
-                    if _ACL_STACK_FAST is None:
-                        from jittor.backends.acl.kernels.ops.stack_op import stack_acl_fast as _ACL_STACK_FAST
-                    res = _ACL_STACK_FAST(list(values), d)
-                else:
-                    res = _jt_concat([t.unsqueeze(d) for t in values], d)
-                res = _cat_grad_result(res, values)
+                res = _cat_grad_result(_jt_concat([t.unsqueeze(d) for t in values], d), values)
                 if out is not None:
                     out.assign(res)
                     return out

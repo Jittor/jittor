@@ -3,7 +3,7 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
-#include "bindings/pyjt/fast/py_fast_internal.h"
+#include "bindings/pyjt/fast/py_fast_gather_dispatch.h"
 #include "bindings/pyjt/py_serving_ops.h"
 #include "ops/composite/setitem_op.h"
 #include <climits>
@@ -724,32 +724,30 @@ void gather_fast_bind(PyObject* bindings, PyObject* getitem_owner) {
 }
 
 PyObject* jt_gather(PyObject* self, PyObject* dim, PyObject* index, PyObject* frontend) {
-    if (!PyLong_CheckExact(dim) || !PyObject_TypeCheck(self, &PyjtVarHolder.ht_type)
-            || Py_TYPE(self) != Py_TYPE(index)
+    if (!PyLong_CheckExact(dim) || PyBool_Check(dim)
+            || !PyObject_TypeCheck(self, &PyjtVarHolder.ht_type)
+            || !PyObject_TypeCheck(index, &PyjtVarHolder.ht_type)
             || !GET_INITED_FLAG(VarHolder, 1, self) || !GET_INITED_FLAG(VarHolder, 1, index))
         return not_implemented();
-    PyObject* actual_type = reinterpret_cast<PyObject*>(Py_TYPE(self));
     PyObject* native_type = reinterpret_cast<PyObject*>(&PyjtVarHolder.ht_type);
-    PyObjHolder active_type;
-    active_type.obj = current_tensor_frontend_type();
-    if (frontend == Py_None) {
-        if (actual_type != native_type && actual_type != active_type.obj) return not_implemented();
-    } else if (!PyType_Check(frontend) || actual_type != frontend
-            || (active_type.obj != native_type && active_type.obj != frontend)) {
+    PyObject* canon_type = resolve_gather_canon_type(self, index);
+    if (!canon_type) return not_implemented();
+    PyObjHolder active_type(current_tensor_frontend_type());
+    if (frontend == Py_None ? (canon_type != native_type && canon_type != active_type.obj)
+            : (!PyType_Check(frontend) || canon_type != frontend
+                || (active_type.obj != native_type && active_type.obj != frontend)))
         return not_implemented();
-    }
     auto* data_holder = GET_RAW_PTR(VarHolder, self);
     auto* index_holder = GET_RAW_PTR(VarHolder, index);
     Var* x = data_holder->var;
     Var* ids = index_holder->var;
-    int ndim = x->shape.size();
-    int overflow = 0;
+    int ndim = x->shape.size(), overflow = 0;
     int64 axis = PyLong_AsLongLongAndOverflow(dim, &overflow);
     if (PyErr_Occurred()) return nullptr;
     if (overflow || ndim == 0 || axis < -ndim || axis >= ndim
             || x->num < 0 || ids->num < 0 || (int)ids->shape.size() != ndim
             || (ids->dtype() != ns_int32 && ids->dtype() != ns_int64)) return not_implemented();
-    if (actual_type != native_type && ndim == 1) {
+    if (canon_type != native_type && ndim == 1) {
         int a = gather_logical_scalar(self), b = gather_logical_scalar(index);
         if (a < 0 || b < 0) return nullptr;
         if (a || b) return not_implemented();
@@ -763,10 +761,11 @@ PyObject* jt_gather(PyObject* self, PyObject* dim, PyObject* index, PyObject* fr
     if (xp.explicit_backend && (xp.device.backend != ip.device.backend || xp.device.index != ip.device.index))
         return not_implemented();
     if (frontend != Py_None && !xp.explicit_backend) return not_implemented();
-    // CUDA registers its gather kernels lazily. Let the public dispatcher
-    // initialize them before considering the generic GetitemOp.
     const auto backend = construction_target_backend(x);
-    if (backend == BackendId::Cuda || !gather_bindings_match(backend_name(backend)))
+    if (backend == BackendId::Cuda)
+        return try_jt_gather_cuda(self, dim, index, frontend, canon_type, native_type, gather_bindings, ndim, axis);
+    if ((canon_type != native_type && xp.explicit_backend && xp.device.backend == BackendId::Cuda)
+            || !gather_bindings_match(backend_name(backend)))
         return not_implemented();
     PyObjHolder method;
     method.obj = PyObject_GetAttrString(self, "getitem");

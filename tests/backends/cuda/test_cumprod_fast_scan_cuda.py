@@ -21,18 +21,12 @@ class TestCumprodFastScanCuda(unittest.TestCase):
         jt.flags.use_cuda = self._prev_use_cuda
 
     def _call_tensor_cumprod(self, x, dim):
-        from jittor._runtime.dispatch import select_kernel
-        k = select_kernel("tensor.cumprod", x, dim)
-        self.assertIsNotNone(k)
-        out = k(x, dim)
+        out = jt.cumprod(x, dim)
         self.assertIsNotNone(out)
         return out
 
     def _call_tensor_cumsum(self, x, dim):
-        from jittor._runtime.dispatch import select_kernel
-        k = select_kernel("tensor.cumsum", x, dim)
-        self.assertIsNotNone(k)
-        out = k(x, dim)
+        out = jt.cumsum(x, dim)
         self.assertIsNotNone(out)
         return out
 

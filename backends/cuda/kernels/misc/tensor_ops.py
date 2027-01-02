@@ -336,88 +336,6 @@ def _repeat_interleave_indices_cuda(x, repeats, dim, output_size):
         )
 
 
-# This copy kernel uses only portable CodeOp indexing and a HIP-compatible
-# launch. Register it for native ROCm independently of the other CUDA kernels.
-@optional_kernel("misc.stack_no_grad", (*_CUDA_CODE_BACKENDS, "rocm"))
-def _stack_no_grad_cuda_fast(xs, dim, cpu_source=None):
-    if _output_requires_grad(xs):
-        return None
-    n = len(xs)
-    if (4 <= n <= 32 and getattr(getattr(jt, 'compiler', None), 'has_rocm', False)
-            and all(isinstance(x, jt.Var) for x in xs)
-            and jt.core.dispatch_context(xs)[0] == 'rocm'):
-        from jittor.backends.rocm.kernels.concatenation import stack
-        result = stack(xs, dim)
-        if result is not None:
-            return result
-    if n >= 4 and jt.flags.no_grad and not jt.flags.amp_reg:
-        last = xs[-1]
-        if isinstance(last, jt.Var) and not last.is_finished and last.ndim == 2:
-            from jittor.backends.cuda.kernels.nn.ssm_scan_cuda import try_linear_scan_stack
-            fused_scan = try_linear_scan_stack(xs, dim)
-            if fused_scan is not None:
-                return fused_scan
-    if not 2 <= n <= 4:
-        return None
-    for x in xs:
-        if not isinstance(x, jt.Var) or getattr(x, "_jittor_torch_force_cpu", False):
-            return None
-    base_shape = list(xs[0].shape)
-    base_dtype = xs[0].dtype
-    for x in xs[1:]:
-        if list(x.shape) != base_shape or x.dtype != base_dtype:
-            return None
-    if dim < 0:
-        dim += len(base_shape) + 1
-    if dim < 0 or dim > len(base_shape):
-        return None
-
-    out_shape = base_shape[:dim] + [n] + base_shape[dim:]
-    suffix = 1
-    for size in base_shape[dim:]:
-        suffix *= int(size)
-    input_total = 1
-    for size in base_shape:
-        input_total *= int(size)
-    if input_total == 0 or suffix == 0 or any(size < 0 for size in base_shape):
-        return None
-    # On ROCm, preserve the lazy graph for a pair interleaved on the last
-    # axis when a narrow strided input would otherwise need a separate copy.
-    if (n == 2 and dim == len(base_shape) and jt.compiler.has_rocm
-            and (step_capture.tracing() or step_capture.active())
-            and jt.flags.use_cuda and not jt.flags.amp_reg
-            and any(not x._storage_is_contiguous() for x in xs)):
-        from jittor._core.dtypes import dtype_name
-        backend, device = jt.core.dispatch_context(xs)
-        ambient = jt.core._current_tensor_placement()
-        placement = int(xs[0].placement_backend)
-        if (backend == 'rocm' and device == jt.current_device()
-                and (ambient is None or ambient == (placement, device))
-                and dtype_name(base_dtype) in ('float16', 'bfloat16', 'float32')):
-            indices = [f'i{axis}' for axis in range(len(base_shape))]
-            first, second = [x.reindex(out_shape, indices) for x in xs]
-            return _stop_grad_outputs(jt.ternary(jt.index(out_shape, dim) == 0, first, second))
-    dense = [x if x._storage_is_contiguous() else x.contiguous() for x in xs]
-    flat_inputs = dense if len(base_shape) == 1 else [x.reshape([-1]) for x in dense]
-    key = (n, cpu_source)
-    sources = _STACK_SOURCES.get(key)
-    if sources is None:
-        if len(_STACK_SOURCES) >= 256:
-            _STACK_SOURCES.clear()
-        sources = _STACK_SOURCES[key] = _stack_sources(n, cpu_source)
-    cuda_src, cpu_src = sources
-    return _stop_grad_outputs(jt.code(
-        [input_total * n], base_dtype, flat_inputs,
-        cuda_src=cuda_src, cpu_src=cpu_src,
-        data={"suffix": int(suffix)}).reshape(out_shape))
-
-
-# (n, cpu_source) -> (cuda_src, cpu_src) of the stack kernel. `suffix` is
-# passed at runtime via CodeOp `data["suffix"]` so varying sequence lengths do
-# not recompile a new kernel per shape.
-_STACK_SOURCES = {}
-
-
 def _stack_sources(n, cpu_source):
     write_lines = "\n".join(
         f"            @out(base_out + {i} * suffix + rem) = @in{i}(iid);"
@@ -443,115 +361,6 @@ def _stack_sources(n, cpu_source):
     """
     cpu_src = cpu_source(n, write_lines) if cpu_source is not None else ""
     return cuda_src, cpu_src
-
-
-def _unbind_cuda_source(n, suffix, write_lines):
-    output = f"out{n - 1}_p"
-    for i in range(n - 2, -1, -1):
-        output = f"part == {i} ? out{i}_p : {output}"
-    output_ptrs = " | ".join(f"(size_t)out{i}_p" for i in range(n))
-    header = f"""
-    namespace jittor {{
-    template<typename Pack>
-    __global__ static void unbind_packed_kernel(@ARGS_DEF) {{
-        constexpr index_t width = sizeof(Pack) / sizeof(in0_type);
-        constexpr index_t chunk = {suffix} / (width ? width : 1);
-        if constexpr (width > 1 && chunk > 0) {{
-            const index_t tile = blockIdx.x / {n};
-            const index_t part = blockIdx.x - tile * {n};
-            const Pack* packed = reinterpret_cast<const Pack*>(in0_p) + part * chunk;
-            Pack* out = reinterpret_cast<Pack*>({output});
-            const index_t total = out0_shape0 / width;
-            const index_t step = blockDim.x * (gridDim.x / {n});
-            for (index_t oid = tile * blockDim.x + threadIdx.x;
-                 oid < total; oid += step) {{
-                const index_t prefix = oid / chunk;
-                const index_t base_in = oid + prefix * (({n} - 1) * chunk);
-                out[oid] = packed[base_in];
-            }}
-        }}
-    }}
-    __global__ static void unbind_kernel(@ARGS_DEF) {{
-        @PRECALC
-        const index_t step = blockDim.x * gridDim.x;
-        constexpr index_t suffix = {suffix};
-        for (index_t oid = (index_t)blockIdx.x * blockDim.x + threadIdx.x;
-             oid < out0_shape0; oid += step) {{
-            const index_t prefix = oid / suffix;
-            const index_t base_in = oid + prefix * (({n} - 1) * suffix);
-{write_lines}
-        }}
-    }}
-    }} // namespace jittor
-    """
-    source = f"""
-    constexpr int block = 256;
-    constexpr int width16 = 16 / sizeof(in0_type);
-    constexpr int width8 = 8 / sizeof(in0_type);
-    const size_t alignment = (size_t)in0_p | {output_ptrs};
-    if (width16 > 1 && {suffix} % width16 == 0 && (alignment & 15) == 0) {{
-        const int grid = std::min<index_t>((out0_shape0 / width16 - 1) / block + 1, 65535);
-        unbind_packed_kernel<uint4><<<grid * {n}, block>>>(@ARGS);
-    }} else if (width8 > 1 && {suffix} % (width8 ? width8 : 1) == 0 && (alignment & 7) == 0) {{
-        const int grid = std::min<index_t>((out0_shape0 / (width8 ? width8 : 1) - 1) / block + 1, 65535);
-        unbind_packed_kernel<uint2><<<grid * {n}, block>>>(@ARGS);
-    }} else {{
-        const int grid = std::min<index_t>((out0_shape0 - 1) / block + 1, 65535);
-        unbind_kernel<<<grid, block>>>(@ARGS);
-    }}
-    """
-    return header, source
-
-
-@optional_kernel("misc.unbind_no_grad", _CUDA_CODE_BACKENDS)
-def _unbind_no_grad_cuda_fast(x, dim, cpu_source=None):
-    if _output_requires_grad(x):
-        return None
-    if not isinstance(x, jt.Var) or getattr(x, "_jittor_torch_force_cpu", False):
-        return None
-    # Flattening a strided source materializes it before the copy kernel
-    # below copies it again. Native indexing can retain each slice's storage
-    # strides directly, including a permuted packed Q/K/V tensor.
-    if not x._storage_is_contiguous():
-        return None
-    shape = list(x.shape)
-    if not shape:
-        return None
-    if dim < 0:
-        dim += len(shape)
-    if dim < 0 or dim >= len(shape):
-        return None
-    n = int(shape[dim])
-    if n not in (2, 3):
-        return None
-    out_shape = shape[:dim] + shape[dim + 1:]
-    suffix = 1
-    for size in shape[dim + 1:]:
-        suffix *= int(size)
-    out_total = 1
-    for size in out_shape:
-        out_total *= int(size)
-    if out_total < 4096 or suffix == 0:
-        return None
-    if n == 2 and out_total < 1024 * 1024:
-        return None
-
-    flat = x.reshape([-1])
-    write_lines = "\n".join(
-        f"            @out{i}(oid) = @in0(base_in + {i} * suffix);"
-        for i in range(n)
-    )
-    cuda_header, cuda_src = _unbind_cuda_source(n, suffix, write_lines)
-    cpu_src = cpu_source(suffix, n, write_lines) if cpu_source is not None else ""
-    outs = jt.code(
-        [[out_total] for _ in range(n)],
-        [x.dtype for _ in range(n)],
-        [flat],
-        cuda_header=cuda_header,
-        cuda_src=cuda_src,
-        cpu_src=cpu_src,
-    )
-    return _stop_grad_outputs([out.reshape(out_shape) for out in outs])
 
 
 def _unique_code_cuda(*args, **kwargs):
@@ -1774,7 +1583,8 @@ def _is_const_ones_var(v):
 
 def _cat_exclusive_cumprod_cuda(a, b, dim):
     """Fuse ``torch.cat((ones, torch.cumprod(x, dim)[:, :-1, ...]), dim)`` into one exclusive cumprod."""
-    if not _CUMPROD_PENDING:
+    from jittor.ops.scan import _UNIFIED_CUMPROD_META
+    if not _CUMPROD_PENDING and not _UNIFIED_CUMPROD_META:
         return None
     if not (isinstance(a, jt.Var) and isinstance(b, jt.Var)):
         return None
@@ -1799,8 +1609,23 @@ def _cat_exclusive_cumprod_cuda(a, b, dim):
     cp = ins[0]
     entry = _CUMPROD_PENDING.get(cp.id)
     if entry is None:
-        return None
-    x_ref, x_ver, cp_in_ver, cp_dim, outer, dim_size, inner, dname, cp_needs_grad = entry
+        u_entry = _UNIFIED_CUMPROD_META.get(cp.id)
+        if u_entry is None:
+            return None
+        x_ref, x_ver, cp_in_ver, cp_dim, dname, cp_needs_grad = u_entry
+        if cp_dim < 0 or cp_dim >= cp.ndim:
+            return None
+        outer = 1
+        for s in cp.shape[:cp_dim]:
+            outer *= int(s)
+        dim_size = int(cp.shape[cp_dim])
+        inner = 1
+        for s in cp.shape[cp_dim + 1:]:
+            inner *= int(s)
+        if dim_size > 4096:
+            return None
+    else:
+        x_ref, x_ver, cp_in_ver, cp_dim, outer, dim_size, inner, dname, cp_needs_grad = entry
     if cp_dim != d or int(b.shape[d]) != dim_size - 1:
         return None
     x_live = x_ref()
@@ -1811,7 +1636,7 @@ def _cat_exclusive_cumprod_cuda(a, b, dim):
             return None
     if not cp_needs_grad:
         x = None
-        if cp_in_ver is not None and cp._producer_op() == "code":
+        if cp_in_ver is not None and cp._producer_op() in ("code", "fast_scan", "scan"):
             cp_ins = cp._inputs()
             if len(cp_ins) == 1 and tuple(cp_ins[0]._saved_storage_version()) == cp_in_ver:
                 x = cp_ins[0]
@@ -1854,7 +1679,5 @@ def _cat_exclusive_cumprod_cuda(a, b, dim):
 for _backend in _CUDA_CODE_BACKENDS:
     register_kernel("misc.unique_code", _backend, _unique_code_cuda)
     register_kernel("misc.scan_2d", _backend, _scan_2d_cuda)
-    register_kernel("tensor.cumsum", _backend, _cumsum_cuda_fast)
-    register_kernel("tensor.cumprod", _backend, _cumprod_cuda_fast)
     register_kernel("tensor.cat_exclusive_cumprod", _backend, _cat_exclusive_cumprod_cuda)
 del _backend
