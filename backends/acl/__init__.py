@@ -27,6 +27,7 @@ CORE_SOURCES = (
     "src/acl_op_exec.cc",
     "src/acl_sequence_planner.cc",
     "src/acl_fused_ascendc.cc",
+    "kernels/native/acl_eager_arith_dispatch.cc",
     "kernels/native/acl_eager_matmul_dispatch.cc",
     "kernels/native/acl_eager_ops.cc",
     "kernels/native/acl_eager_optim_dispatch.cc",
