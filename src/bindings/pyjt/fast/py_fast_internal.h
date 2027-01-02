@@ -37,7 +37,6 @@
 #include "runtime/tensor_placement.h"
 #include "runtime/cuda_fast_ops.h"
 #include "runtime/tier0_ops.h"
-#include "codegen/nvrtc_compiler.h"
 #include "mem/swap.h"
 #include "ops/composite/index_bounds.h"
 #include <algorithm>
@@ -53,9 +52,6 @@ DECLARE_FLAG(int, auto_flush_ops);
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 DECLARE_FLAG(int, amp_reg);
 DECLARE_FLAG(int, keep_graph);
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
-DECLARE_FLAG(string, nvcc_path);
-#endif
 
 namespace compat_fast_detail {
 

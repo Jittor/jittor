@@ -41,3 +41,10 @@ void cuda_tile_contraction_act_bwd(
 // (mode: 0=solve, 1=inv, 2=det, 3=slogdet, 4=cholesky, 5=qr, 6=svd).
 EXTERN_LIB bool cuda_fast_linalg_supported(
     int dev_id, int mode, int64_t batch, int64_t M, int64_t N, int64_t K, int arg);
+
+EXTERN_LIB bool cuda_fast_cublas_eager_available();
+EXTERN_LIB bool cuda_fast_cublas_eager_can_launch(int dev_id);
+EXTERN_LIB bool cuda_fast_cublas_eager_sgemm_nt(
+    const float* x, const float* w, float* y, int M, int N, int K, int dev_id);
+EXTERN_LIB uint64_t cuda_fast_cublas_eager_cached_handle_count();
+EXTERN_LIB void cuda_fast_cublas_eager_set_wheel_dirs(const char* dirs);

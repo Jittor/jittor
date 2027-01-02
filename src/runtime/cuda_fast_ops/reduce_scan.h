@@ -15,3 +15,9 @@ EXTERN_LIB size_t cuda_scan_workspace(int64_t outer, int64_t length, int64_t inn
 EXTERN_LIB void cuda_associative_scan(const void* x, const void* b, void* y, void* scratch,
                            int64_t outer, int64_t length, int64_t inner,
                            int dtype, int kind, bool reverse, bool exclusive);
+
+EXTERN_LIB bool cuda_fast_eager_mean_f32(
+    const float* x, float* out_mean, int64_t n, int dev_id);
+EXTERN_LIB bool cuda_fast_eager_affine_mean_f32(
+    const float* src, float* dst, float* out_mean,
+    int64_t n, float a, float b, int mode, int dev_id);

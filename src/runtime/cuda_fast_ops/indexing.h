@@ -55,3 +55,17 @@ EXTERN_LIB void cuda_fast_flatten_fancy2d_idx(
     int64_t dim0, int64_t dim1, int64_t n_idx,
     int idx0_is_i64, int idx1_is_i64, IndexFault* fault
 );
+
+EXTERN_LIB bool cuda_fast_eager_memset_zero_async(void* ptr, size_t nbytes, int dev_id);
+EXTERN_LIB bool cuda_fast_eager_memcpy_htod_async(
+    void* dst, const void* src, size_t nbytes, int dev_id);
+EXTERN_LIB bool cuda_fast_eager_gather_rows_2d_f32(
+    const float* x, const void* idx, float* out,
+    int64_t N, int64_t E, int64_t C, int idx_i32, int dev_id);
+EXTERN_LIB bool cuda_fast_eager_gather_pairs_2d_f32(
+    const float* x, const void* idx0, const void* idx1, float* out,
+    int64_t N, int64_t K, int64_t E, int idx0_i32, int idx1_i32, int dev_id);
+EXTERN_LIB bool cuda_fast_eager_index_add_dim0_f32(
+    float* out, const void* idx, const float* val, const float* scale,
+    int64_t E, int64_t N, int64_t C, float alpha,
+    int has_scale, int has_alpha, int idx_i32, int dev_id);

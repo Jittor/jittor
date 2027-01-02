@@ -322,6 +322,7 @@ struct FastOpsScratch {
 
 enum class CallerDeviceQuery { Bound, Unbound, Unknown };
 void ensure_cuda_driver_api_loaded() noexcept;
+int cuda_ctx_get_current(void** out_ctx) noexcept;
 CallerDeviceQuery query_bound_cuda_device_no_bind(int& out_dev) noexcept;
 bool is_primary_ctx_confirmed_inactive_or_terminal(int dev) noexcept;
 
