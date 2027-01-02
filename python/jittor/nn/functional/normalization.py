@@ -2,6 +2,7 @@
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 from functools import lru_cache, wraps
+import math
 
 import jittor as jt
 from jittor._runtime.core_api import _output_requires_grad
@@ -491,6 +492,30 @@ def batch_norm(x, running_mean, running_var, weight=1, bias=0, training=False,
     return _batch_norm_eval(x, dims, running_mean, running_var, weight, bias, eps)
 
 
+def _instance_norm_can_use_group_norm(x, weight, bias, eps):
+    if not isinstance(x, jt.Var) or x.ndim < 3:
+        return False
+    if any(int(d) <= 0 for d in x.shape):
+        return False
+    xdt = _jittor_dtype_name(x.dtype)
+    if xdt not in ("float32", "float16", "bfloat16"):
+        return False
+    try:
+        eps_f = float(eps)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(eps_f) or eps_f < 0.0:
+        return False
+    channels = int(x.shape[1])
+    for param in (weight, bias):
+        if isinstance(param, jt.Var):
+            if param.ndim != 1 or int(param.shape[0]) != channels:
+                return False
+            if _jittor_dtype_name(param.dtype) != xdt:
+                return False
+    return True
+
+
 def instance_norm(x,
     running_mean = None,
     running_var = None,
@@ -525,6 +550,8 @@ def instance_norm(x,
             "uses per-sample statistics instead of the tracked ones")
     if x.ndim < 3:
         raise ValueError(f"Expected more than 1 spatial element when training, got input size {tuple(x.shape)}")
+    if _instance_norm_can_use_group_norm(x, weight, bias, eps):
+        return group_norm(x, int(x.shape[1]), weight, bias, eps)
     dims = list(range(2,x.ndim))
     xhat = _ln_normalize(x, dims, eps)   # stable custom backward, see _ln_normalize
     weight = 1.0 if weight is None else weight

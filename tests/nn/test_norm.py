@@ -694,6 +694,25 @@ class TestInstanceNorm(_NormBase):
                                       jt.array(b.astype(str(v.dtype))), 0.1, 1e-5),
             x, "InstanceNorm grad @ var~1e-6")
 
+    @unittest.skipUnless(_test_capability.check_accelerator('cuda', backend=jt).enabled, "CUDA InstanceNorm fast path needs CUDA")
+    def test_cuda_uses_fused_group_norm_backend(self):
+        from unittest import mock
+        from jittor.nn.functional import normalization as norm_mod
+
+        rng = np.random.RandomState(11)
+        x_np = rng.randn(2, 16, 24, 32).astype("float32")
+        with jt.flag_scope(use_cuda=1):
+            x = jt.array(x_np)
+            with mock.patch.object(norm_mod, "group_norm", wraps=norm_mod.group_norm) as spy:
+                y = F.instance_norm(x)
+                y.sync()
+            self.assertEqual(spy.call_count, 1)
+            self.assertEqual(spy.call_args.args[1], 16)
+            mean = x_np.mean(axis=(2, 3), keepdims=True)
+            var = x_np.var(axis=(2, 3), keepdims=True)
+            ref = (x_np - mean) / np.sqrt(var + 1e-5)
+            np.testing.assert_allclose(y.numpy(), ref, atol=1e-5, rtol=1e-5)
+
 
 class TestBatchNorm(_NormBase):
     @unittest.skipUnless(_test_capability.check_accelerator('cuda', backend=jt).enabled, "CUDA BatchNorm fast path needs CUDA")

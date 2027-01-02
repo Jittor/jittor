@@ -615,6 +615,8 @@ def instance_norm(
     b = 0.0 if bias is None else bias
     with device_scope_like(input):
         if use_input_stats:
+            if running_mean is None and running_var is None:
+                return nn.instance_norm(input, weight=weight, bias=bias, eps=eps)
             xhat = _ln_normalize(input, list(spatial_dims), eps)
             if running_mean is not None and running_var is not None:
                 with jt.no_grad():
