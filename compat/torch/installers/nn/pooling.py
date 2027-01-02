@@ -9,6 +9,7 @@ from jittor.nn.functional.pooling.entrypoints import (
     max_pool2d as _native_max_pool2d,
 )
 from .functional import _norm_pool_tuple
+from ..._dispatch_mode import _active_threads, any_torch_dispatch_mode_on_stack
 
 _BACKEND_MAX_POOL = backend_op("max_pool")
 
@@ -48,6 +49,14 @@ def max_pool2d(input=None, kernel_size=None, stride=None, padding=0, dilation=1,
                ceil_mode=False, return_indices=False, *, x=None):
     if input is None:
         input = x
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        from ..._aten_nn_kernels import build_max_pool2d_args, dispatch_nn_aten
+        args = build_max_pool2d_args(input, kernel_size, stride, padding, dilation, ceil_mode)
+        handled, result = dispatch_nn_aten("max_pool2d_with_indices", args)
+        if handled:
+            if return_indices:
+                return result
+            return result[0] if isinstance(result, (tuple, list)) else result
     ks = _fast_pair(kernel_size, "kernel_size")
     st = _fast_pair(stride, "stride") if stride is not None else None
     pd = _fast_pair(padding, "padding")

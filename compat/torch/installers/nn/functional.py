@@ -603,6 +603,16 @@ def _inplace_view_src(tensor, inplace):
 
 
 def _selu(input, inplace=False):
+    inplace = bool(inplace)
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        from ..._aten_nn_kernels import _SELU_ALPHA, _SELU_SCALE, dispatch_nn_aten
+        handled, result = dispatch_nn_aten(
+            "elu_" if inplace else "elu",
+            (input, _SELU_ALPHA, _SELU_SCALE),
+            inplace_target=input if inplace else None,
+        )
+        if handled:
+            return result
     _check_activation_input(input, "selu")
     trainable_ip = inplace and not jt.flags.no_grad and input.requires_grad
     if trainable_ip:
@@ -626,6 +636,16 @@ def _selu(input, inplace=False):
 
 
 def _hardtanh(input, min_val=-1.0, max_val=1.0, inplace=False):
+    inplace = bool(inplace)
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        from ..._aten_nn_kernels import dispatch_nn_aten
+        handled, result = dispatch_nn_aten(
+            "hardtanh_" if inplace else "hardtanh",
+            (input, min_val, max_val),
+            inplace_target=input if inplace else None,
+        )
+        if handled:
+            return result
     _check_activation_input(input, "hardtanh")
     if min_val > max_val:
         raise ValueError("min_val cannot be greater than max_val")
@@ -809,6 +829,14 @@ def _norm_pool_tuple(value, ndim, name):
 
 def _max_pool2d(input, kernel_size, stride=None, padding=0, dilation=1,
                 ceil_mode=False, return_indices=False):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        from ..._aten_nn_kernels import build_max_pool2d_args, dispatch_nn_aten
+        args = build_max_pool2d_args(input, kernel_size, stride, padding, dilation, ceil_mode)
+        handled, result = dispatch_nn_aten("max_pool2d_with_indices", args)
+        if handled:
+            if return_indices:
+                return result
+            return result[0] if isinstance(result, (tuple, list)) else result
     from jittor._core.var import device_scope_like
     from jittor.nn.functional.pooling.entrypoints import max_pool2d as _native_max_pool2d
     unbatched = (input.ndim == 3)
@@ -983,6 +1011,12 @@ def _celu_(input, alpha=1.0):
 
 
 def _leaky_relu_(input, negative_slope=0.01):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        from ..._aten_nn_kernels import dispatch_nn_aten
+        args = (input,) if negative_slope == 0.01 else (input, negative_slope)
+        handled, result = dispatch_nn_aten("leaky_relu_", args, inplace_target=input)
+        if handled:
+            return result
     _check_activation_input(input, "leaky_relu_")
     trainable_ip = not jt.flags.no_grad and input.requires_grad
     if trainable_ip:
@@ -1006,6 +1040,11 @@ def _leaky_relu_(input, negative_slope=0.01):
 
 
 def _elu_(input, alpha=1.0):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        from ..._aten_nn_kernels import dispatch_nn_aten
+        handled, result = dispatch_nn_aten("elu_", (input, alpha), inplace_target=input)
+        if handled:
+            return result
     _check_activation_input(input, "elu_")
     trainable_ip = not jt.flags.no_grad and input.requires_grad
     if trainable_ip:
@@ -1680,6 +1719,49 @@ def _interpolate(input=None, size=None, scale_factor=None,
             f"Non-empty {input.ndim}D data tensor expected but got a tensor with sizes {list(input.shape)}"
         )
     ac = False if align_corners is None else align_corners
+    if (_active_threads and any_torch_dispatch_mode_on_stack()
+            and not antialias and input.ndim == 4 and mode in ("nearest", "bilinear")):
+        from ..._aten_nn_kernels import dispatch_nn_aten
+        in_h, in_w = int(input.shape[2]), int(input.shape[3])
+        aten_args = None
+        if size is not None:
+            if isinstance(size, (tuple, list)):
+                if len(size) != 2:
+                    raise ValueError(
+                        f"Input and output must have the same number of spatial dimensions, "
+                        f"but got input with spatial dimensions of {[in_h, in_w]} "
+                        f"and output size of {list(size)}."
+                    )
+                out_size = [operator.index(size[0]), operator.index(size[1])]
+            else:
+                s = operator.index(size)
+                out_size = [s, s]
+            aten_args = (input, out_size) if mode == "nearest" else (input, out_size, bool(ac))
+        elif scale_factor is not None:
+            if isinstance(scale_factor, (tuple, list)):
+                if len(scale_factor) != 2:
+                    raise ValueError(f"{mode} scale_factor must have two spatial factors")
+                sh, sw = float(scale_factor[0]), float(scale_factor[1])
+            else:
+                sh = sw = float(scale_factor)
+            if not (math.isfinite(sh) and math.isfinite(sw)) or sh <= 0 or sw <= 0:
+                raise ValueError("scale_factor must be finite and positive")
+            out_h, out_w = int(math.floor(in_h * sh)), int(math.floor(in_w * sw))
+            if out_h <= 0 or out_w <= 0:
+                raise RuntimeError(f"Output size ({out_h}, {out_w}) must be positive")
+            out_size = [out_h, out_w]
+            if recompute_scale_factor:
+                aten_args = (input, out_size) if mode == "nearest" else (input, out_size, bool(ac))
+            else:
+                aten_args = (
+                    (input, out_size, sh, sw) if mode == "nearest"
+                    else (input, out_size, bool(ac), sh, sw)
+                )
+        if aten_args is not None:
+            op_name = "upsample_nearest2d" if mode == "nearest" else "upsample_bilinear2d"
+            handled, result = dispatch_nn_aten(op_name, aten_args)
+            if handled:
+                return result
     if antialias:
         return _interpolate_antialiased(input, size, scale_factor, mode, ac, recompute_scale_factor)
     _context = get_install_context(jt)
@@ -2197,10 +2279,20 @@ _api_F_relu.__name__ = "relu"
 
 
 def _api_F_tanh(input):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        from ..._aten_nn_kernels import dispatch_nn_aten
+        handled, result = dispatch_nn_aten("tanh", (input,))
+        if handled:
+            return result
     return input.tanh()
 
 
 def _api_F_sigmoid(input):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        from ..._aten_nn_kernels import dispatch_nn_aten
+        handled, result = dispatch_nn_aten("sigmoid", (input,))
+        if handled:
+            return result
     return input.sigmoid()
 
 
@@ -2241,6 +2333,15 @@ def _api_F_tanhshrink(input):
 
 
 def _api_F_celu(input, alpha=1.0, inplace=False):
+    inplace = bool(inplace)
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        from ..._aten_nn_kernels import dispatch_nn_aten
+        args = (input,) if alpha == 1.0 else (input, alpha)
+        handled, result = dispatch_nn_aten(
+            "celu_" if inplace else "celu", args, inplace_target=input if inplace else None,
+        )
+        if handled:
+            return result
     _check_activation_input(input, "celu")
     if alpha == 0:
         raise RuntimeError("ZeroDivisionError: alpha cannot be 0 for CELU")
@@ -2411,10 +2512,8 @@ def _install_functional(ctx):
     for template in (PixelShuffle, PixelUnshuffle, UpsamplingNearest2d, UpsamplingBilinear2d):
         setattr(nn, template.__name__, _adapt_extra(template, ctx.registry))
     # F.logsigmoid (DPO/preference losses), F.gumbel_softmax (discrete/MoE sampling).
-    if not hasattr(F, "tanh"):
-        F.tanh = _api_F_tanh
-    if not hasattr(F, "sigmoid"):
-        F.sigmoid = _api_F_sigmoid
+    F.tanh = _api_F_tanh
+    F.sigmoid = _api_F_sigmoid
     if not hasattr(F, "logsigmoid"):
         # stable: log(sigmoid(x)) = min(x,0) - log(1+exp(-|x|))
         F.logsigmoid = _api_F_logsigmoid
@@ -2462,6 +2561,65 @@ def _install_functional(ctx):
         F.max_pool1d = _max_pool1d
     F.max_pool2d = _max_pool2d
     F.max_pool3d = _max_pool3d
+    if hasattr(F, "avg_pool2d") and not getattr(F.avg_pool2d, "_torch_dispatch_wrapped", False):
+        _orig_avg_pool2d = F.avg_pool2d
+        def _torch_avg_pool2d(input, kernel_size, stride=None, padding=0, ceil_mode=False,
+                              count_include_pad=True, divisor_override=None):
+            if _active_threads and any_torch_dispatch_mode_on_stack():
+                from ..._aten_nn_kernels import build_avg_pool2d_args, dispatch_nn_aten
+                args = build_avg_pool2d_args(
+                    input, kernel_size, stride, padding, ceil_mode,
+                    count_include_pad, divisor_override,
+                )
+                handled, result = dispatch_nn_aten("avg_pool2d", args)
+                if handled:
+                    return result
+            return _orig_avg_pool2d(
+                input, kernel_size, stride, padding, ceil_mode,
+                count_include_pad, divisor_override=divisor_override,
+            )
+        _torch_avg_pool2d._torch_dispatch_wrapped = True
+        F.avg_pool2d = _torch_avg_pool2d
+    if hasattr(F, "adaptive_avg_pool2d") and not getattr(F.adaptive_avg_pool2d, "_torch_dispatch_wrapped", False):
+        _orig_adaptive_avg_pool2d = F.adaptive_avg_pool2d
+        def _torch_adaptive_avg_pool2d(input, output_size):
+            if _active_threads and any_torch_dispatch_mode_on_stack():
+                if isinstance(output_size, int):
+                    oh = ow = int(output_size)
+                else:
+                    oh = int(input.shape[-2]) if output_size[0] is None else int(output_size[0])
+                    ow = int(input.shape[-1]) if output_size[1] is None else int(output_size[1])
+                if oh == 1 and ow == 1 and input.ndim >= 3:
+                    return input.mean((-1, -2), keepdim=True)
+                from ..._aten_nn_kernels import dispatch_nn_aten
+                handled, result = dispatch_nn_aten("_adaptive_avg_pool2d", (input, [oh, ow]))
+                if handled:
+                    return result
+            return _orig_adaptive_avg_pool2d(input, output_size)
+        _torch_adaptive_avg_pool2d._torch_dispatch_wrapped = True
+        F.adaptive_avg_pool2d = _torch_adaptive_avg_pool2d
+    if hasattr(F, "pad") and not getattr(F.pad, "_torch_dispatch_wrapped", False):
+        _orig_pad = F.pad
+        def _torch_pad(input, pad, mode="constant", value=None):
+            if _active_threads and any_torch_dispatch_mode_on_stack():
+                from ..._aten_nn_kernels import dispatch_nn_aten
+                pad_list = [int(p) for p in pad]
+                if mode == "constant":
+                    val = 0.0 if value is None else value
+                    handled, result = dispatch_nn_aten("constant_pad_nd", (input, pad_list, val))
+                    if handled:
+                        return result
+                elif mode == "reflect" and len(pad_list) == 4:
+                    handled, result = dispatch_nn_aten("reflection_pad2d", (input, pad_list))
+                    if handled:
+                        return result
+                elif mode == "replicate" and len(pad_list) == 4:
+                    handled, result = dispatch_nn_aten("replication_pad2d", (input, pad_list))
+                    if handled:
+                        return result
+            return _orig_pad(input, pad, mode=mode, value=value)
+        _torch_pad._torch_dispatch_wrapped = True
+        F.pad = _torch_pad
     if not hasattr(F, "max_unpool2d"):
         F.max_unpool2d = _max_unpool2d
     if not hasattr(F, "max_unpool3d"):
@@ -2506,16 +2664,23 @@ def _install_functional(ctx):
         F.gelu, F.layer_norm, F.softmax = _rocm_eager_functionals(
             Var, ctx.state["Parameter"], _DTYPE_OBJS, F.gelu, F.layer_norm, F.softmax)
     else:
-        if hasattr(F, "gelu"):
-            _orig_gelu = F.gelu
-            def _torch_gelu(input, approximate="none"):
-                return _orig_gelu(input, approximate=approximate)
-            F.gelu = _torch_gelu
         if hasattr(F, "layer_norm"):
             _orig_ln = F.layer_norm
             def _torch_layer_norm(input, normalized_shape, weight=1, bias=0, eps=1e-5, elementwise_affine=True):
                 return _orig_ln(input, normalized_shape, weight, bias, eps, elementwise_affine)
             F.layer_norm = _torch_layer_norm
+    if hasattr(F, "gelu") and not getattr(F.gelu, "_torch_dispatch_wrapped", False):
+        _orig_gelu = F.gelu
+        def _torch_gelu(input, approximate="none"):
+            if _active_threads and any_torch_dispatch_mode_on_stack():
+                from ..._aten_nn_kernels import dispatch_nn_aten
+                kw = {"approximate": approximate} if approximate != "none" else {}
+                handled, result = dispatch_nn_aten("gelu", (input,), kw)
+                if handled:
+                    return result
+            return _orig_gelu(input, approximate=approximate)
+        _torch_gelu._torch_dispatch_wrapped = True
+        F.gelu = _torch_gelu
     if hasattr(nn, "embedding"):
         F.embedding = _embedding_compat
         g.embedding = embedding
@@ -2524,6 +2689,36 @@ def _install_functional(ctx):
     if getattr(jt.compiler, "has_rocm", False):
         from .pooling import install as install_pooling
         install_pooling(nn, F)
+    if hasattr(nn, "MaxPool2d") and not getattr(nn.MaxPool2d.execute, "_torch_dispatch_wrapped", False):
+        _orig_mp2d_exec = nn.MaxPool2d.execute
+        def _mp2d_exec_dispatch(self, x):
+            if _active_threads and any_torch_dispatch_mode_on_stack():
+                return F.max_pool2d(
+                    x, self.kernel_size, self.stride, self.padding,
+                    self.dilation, self.ceil_mode, self.return_indices,
+                )
+            return _orig_mp2d_exec(self, x)
+        _mp2d_exec_dispatch._torch_dispatch_wrapped = True
+        nn.MaxPool2d.execute = _mp2d_exec_dispatch
+    if hasattr(nn, "AvgPool2d") and not getattr(nn.AvgPool2d.execute, "_torch_dispatch_wrapped", False):
+        _orig_ap2d_exec = nn.AvgPool2d.execute
+        def _ap2d_exec_dispatch(self, x):
+            if _active_threads and any_torch_dispatch_mode_on_stack():
+                return F.avg_pool2d(
+                    x, self.kernel_size, self.stride, self.padding,
+                    self.ceil_mode, self.count_include_pad, self.divisor_override,
+                )
+            return _orig_ap2d_exec(self, x)
+        _ap2d_exec_dispatch._torch_dispatch_wrapped = True
+        nn.AvgPool2d.execute = _ap2d_exec_dispatch
+    if hasattr(nn, "AdaptiveAvgPool2d") and not getattr(nn.AdaptiveAvgPool2d.execute, "_torch_dispatch_wrapped", False):
+        _orig_aap2d_exec = nn.AdaptiveAvgPool2d.execute
+        def _aap2d_exec_dispatch(self, x):
+            if _active_threads and any_torch_dispatch_mode_on_stack():
+                return F.adaptive_avg_pool2d(x, self.output_size)
+            return _orig_aap2d_exec(self, x)
+        _aap2d_exec_dispatch._torch_dispatch_wrapped = True
+        nn.AdaptiveAvgPool2d.execute = _aap2d_exec_dispatch
     # Re-publish the compatibility implementations after backend installers so
     # CUDA/ROCm eager wrappers cannot restore the native last-dimension default.
     F.softmax = _softmax
