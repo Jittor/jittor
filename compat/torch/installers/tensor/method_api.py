@@ -6780,34 +6780,30 @@ def _bernoulli_values(tensor, p=0.5, generator=None):
             if native is not None and str(native.device).split(":", 1)[0] == "acl":
                 raise NotImplementedError("ACL private Generator supports float32 uniform draws only")
         probabilities = p.broadcast(tensor.shape) if probability_tensor else p
-        if probability_tensor and bool(((probabilities < 0) | (probabilities > 1)
-                                       | _owner.jt.isnan(probabilities)).any().item()):
+        if probability_tensor and bool(((probabilities < 0) | (probabilities > 1) | _owner.jt.isnan(probabilities)).any().item()):
             raise RuntimeError("bernoulli_ expects p to be in [0, 1]")
-        uniform = target.rand(tuple(tensor.shape), dtype=compute_dtype,
-                              device=tensor.device, generator=generator)
-        # CPU uniform draws can include 0, cuRAND draws can include 1. Both
-        # probability endpoints are exact while still consuming the RNG draw.
-        if probability_tensor:
-            value = (uniform < probabilities) | (probabilities == 1)
-        else:
-            value = uniform <= 1 if p == 1 else uniform < p
-        value = value.cast(dtype)
-    if (probability_tensor and dtype in floating and p.requires_grad
-            and not _owner.jt.flags.no_grad):
+        uniform = target.rand(tuple(tensor.shape), dtype=getattr(target, compute_dtype), device=tensor.device, generator=generator)
+        value = (((uniform < probabilities) | (probabilities == 1)) if probability_tensor else (uniform <= 1 if p == 1 else uniform < p)).cast(dtype)
+    if probability_tensor and dtype in floating and p.requires_grad and not _owner.jt.flags.no_grad:
         with device_scope_like(tensor), _owner.jt.no_grad():
             mask = _owner.jt.zeros(tensor.shape, "bool")
-        # Sampling has a zero derivative, including through broadcast p.
         value = _owner.jt.ternary(mask, p.broadcast(tensor.shape), value).cast(dtype)
     return value
 
+_BERNOULLI_UNSET = object()
 
 def _api_bernoulli(self, p=0.5, *, generator=None):
     return _random_inplace(self, _bernoulli_values, p, generator=generator)
 
-
-def _api_bernoulli_out(self, p=None, *, generator=None):
-    prob = self if p is None else p
-    return _bernoulli_values(self, prob, generator=generator)
+def _api_bernoulli_out(self, p=_BERNOULLI_UNSET, *, generator=None):
+    if p is _BERNOULLI_UNSET:
+        return _bernoulli_values(self, self, generator=generator)
+    if isinstance(p, _NativeVar):
+        if p.ndim != 0 or p.requires_grad: raise TypeError("bernoulli() expects a scalar probability")
+        p = p.item()
+    elif not isinstance(p, _owner.numbers.Real):
+        raise TypeError("bernoulli() expects a scalar probability")
+    return _bernoulli_values(self, p, generator=generator)
 
 
 def _api_to_dense(self, dtype=None, *, masked_grad=None):
