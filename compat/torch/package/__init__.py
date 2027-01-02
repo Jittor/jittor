@@ -576,19 +576,21 @@ class PackageImporter(Importer):
         """Return the raw bytes stored under ``package.resource``."""
         _validate_package(package)
         _validate_resource(resource)
+        path = package.replace(".", "/") + "/" + resource
         entry = self._entries.get((package, resource))
         if entry is not None:
             try:
                 return self._zip.read(entry["path"])
             except KeyError:
                 # The manifest can outlive a missing zip record.
-                pass
-        elif not any(pkg == package or pkg.startswith(package + ".")
-                     for pkg, _ in self._entries):
+                raise RuntimeError(
+                    f"PytorchStreamReader failed locating file {path}: file not found."
+                ) from None
+        if not any(pkg == package or pkg.startswith(package + ".")
+                   for pkg, _ in self._entries):
             raise ModuleNotFoundError(
                 f'No module named "{package}" in self-contained archive "{self.filename}" '
                 'and the module is also not in the list of allowed external modules')
-        path = package.replace(".", "/") + "/" + resource
         raise RuntimeError(f"PytorchStreamReader failed locating file {path}: file not found.")
 
     def load_text(self, package, resource, encoding="utf-8", errors="strict"):

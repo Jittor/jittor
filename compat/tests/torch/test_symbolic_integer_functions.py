@@ -71,3 +71,41 @@ def test_mod_and_floordiv_torch_symbolic_contracts():
         FloorDiv(pos, sympy.Float(0))
     with pytest.raises(ZeroDivisionError):
         Mod(pos, sympy.Float(0))
+
+
+def test_polynomial_error_during_gcd_simplification_is_recorded(monkeypatch):
+    import types
+    from jittor.compat import diagnostics
+    from jittor.compat.torch import _sympy_functions
+
+    class _FakePolynomialError(Exception):
+        pass
+
+    class _FakeInteger:
+        pass
+
+    class _FakeAdd:
+        pass
+
+    class _FakeExpr:
+        is_Integer = False
+        is_integer = True
+        is_zero = False
+
+    def _raise_poly_error(*_args, **_kwargs):
+        raise _FakePolynomialError("non-polynomial operand")
+
+    fake_sympy = types.SimpleNamespace(
+        PolynomialError=_FakePolynomialError,
+        Integer=_FakeInteger,
+        Add=_FakeAdd,
+        gcd=_raise_poly_error,
+    )
+    monkeypatch.setattr(_sympy_functions, "sympy", fake_sympy)
+    diagnostics.clear()
+    base, divisor, modulus = _FakeExpr(), _FakeExpr(), _FakeExpr()
+    assert _sympy_functions.FloorDiv.eval(base, divisor) is None
+    assert _sympy_functions.ModularIndexing.eval(base, divisor, modulus) is None
+    labels = [record.what for record in diagnostics.records("sympy.gcd")]
+    assert "simplify FloorDiv via sympy.gcd" in labels
+    assert "simplify ModularIndexing via sympy.gcd" in labels

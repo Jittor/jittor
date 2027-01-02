@@ -5,7 +5,7 @@ from numbers import Real
 
 import jittor as jt
 
-from ..optimizer_api import _update_preserve_dtype
+from ..optimizer_api import _torch_post_step, _update_preserve_dtype
 from ..context import get_install_context
 
 
@@ -121,7 +121,7 @@ def _make_class(name, base, updater, state_init, defaults_builder):
                     state = self._batch42_state[id(param)]
                     step = self._batch42_steps[id(param)] + 1; self._batch42_steps[id(param)] = step
                     updater(param, grad, state, group, step)
-            jt.flags.node_order = 0
+            _torch_post_step()
             return loss
 
     Algorithm.__name__ = name
@@ -566,7 +566,7 @@ def _amsgrad_step(self, old_step, decoupled, closure=None):
                 variance = v
             denom = jt.sqrt(variance) / math.sqrt(1 - b2 ** step) + group.get("eps", self.eps)
             _update_preserve_dtype(p, p - group["lr"] * m / (1 - b1 ** step) / denom)
-    jt.flags.node_order = 0
+    _torch_post_step()
     return loss
 
 

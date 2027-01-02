@@ -2,6 +2,8 @@
 
 import math
 
+from ..diagnostics import swallowed
+
 try:
     import sympy
 except ModuleNotFoundError as error:
@@ -92,8 +94,8 @@ class FloorDiv(_IntegerFunction):
             gcd = sympy.gcd(base, divisor)
             if gcd != 1 and getattr(gcd, "is_positive", False):
                 return FloorDiv(sympy.simplify(base / gcd), sympy.simplify(divisor / gcd))
-        except sympy.PolynomialError:
-            pass
+        except sympy.PolynomialError as exc:
+            swallowed("simplify FloorDiv via sympy.gcd", exc)
         return None
 
     def _eval_is_nonnegative(self):
@@ -184,8 +186,8 @@ class ModularIndexing(_IntegerFunction):
                         sympy.simplify(divisor / gcd),
                         modulus,
                     )
-        except sympy.PolynomialError:
-            pass
+        except sympy.PolynomialError as exc:
+            swallowed("simplify ModularIndexing via sympy.gcd", exc)
         if isinstance(base, sympy.Add):
             new_terms = []
             all_positive = True
