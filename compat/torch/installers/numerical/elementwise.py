@@ -1,5 +1,7 @@
 """Torch numerical elementwise operations."""
 
+import math
+
 import jittor as jt
 from jittor._core.dtypes import var_dtype_name
 from ..._dispatch_mode import _active_threads
@@ -119,8 +121,139 @@ def _i0_asymp_coeffs(n_terms):
     return tuple(coeffs)
 
 
-_I0_MACLAURIN_COEFFS = _i0_series_coeffs(33)
-_I0_ASYMP_COEFFS = _i0_asymp_coeffs(15)
+def _i1_series_coeffs(n_terms):
+    coeffs = []
+    denom = 1.0
+    for k in range(n_terms):
+        if k > 0:
+            denom *= float(k * (k + 1))
+        coeffs.append(1.0 / denom)
+    return tuple(coeffs)
+
+
+def _i1_asymp_coeffs(n_terms):
+    coeffs = [1.0]
+    acc = 1.0
+    for k in range(1, n_terms):
+        acc *= ((2 * k - 1) ** 2 - 4.0) / (8.0 * k)
+        coeffs.append(acc)
+    return tuple(coeffs)
+
+
+_INV_SQRT_2PI = 1.0 / math.sqrt(2.0 * math.pi)
+_I0_SPLIT_F32 = 10.0
+_I0_MACLAURIN_F32 = _i0_series_coeffs(20)
+_I0_ASYMP_F32 = _i0_asymp_coeffs(10)
+_I1_MACLAURIN_F32 = _i1_series_coeffs(20)
+_I1_ASYMP_F32 = _i1_asymp_coeffs(10)
+
+_I0_SPLIT_F64 = 22.0
+_I0_MACLAURIN_F64 = _i0_series_coeffs(38)
+_I0_ASYMP_F64 = _i0_asymp_coeffs(19)
+_I1_MACLAURIN_F64 = _i1_series_coeffs(38)
+_I1_ASYMP_F64 = _i1_asymp_coeffs(19)
+
+_I0_MACLAURIN_COEFFS = _I0_MACLAURIN_F64
+_I0_ASYMP_COEFFS = _I0_ASYMP_F64
+
+
+def _eval_horner(u, coeffs):
+    val = jt.full_like(u, coeffs[-1])
+    for c in reversed(coeffs[:-1]):
+        val = val * u + c
+    return val
+
+
+def _i0_eval(x):
+    is_f64 = var_dtype_name(x) == "float64"
+    split = _I0_SPLIT_F64 if is_f64 else _I0_SPLIT_F32
+    mac_coeffs = _I0_MACLAURIN_F64 if is_f64 else _I0_MACLAURIN_F32
+    asym_coeffs = _I0_ASYMP_F64 if is_f64 else _I0_ASYMP_F32
+
+    ax = jt.abs(x)
+    is_small = ax <= split
+    is_large = ax > split
+    zero = jt.zeros_like(x)
+    split_v = jt.full_like(x, split)
+
+    ax_lo = jt.where(is_small, ax, zero)
+    half_lo = ax_lo * 0.5
+    u = half_lo * half_lo
+    mac = _eval_horner(u, mac_coeffs)
+
+    ax_hi = jt.where(is_large, ax, split_v)
+    inv_ax = 1.0 / ax_hi
+    asym = _eval_horner(inv_ax, asym_coeffs)
+    asym_val = jt.exp(ax_hi) * (_INV_SQRT_2PI / jt.ops.sqrt(ax_hi)) * asym
+
+    return jt.where(is_small, mac, jt.where(is_large, asym_val, x))
+
+
+def _i1_eval(x):
+    is_f64 = var_dtype_name(x) == "float64"
+    split = _I0_SPLIT_F64 if is_f64 else _I0_SPLIT_F32
+    mac_coeffs = _I1_MACLAURIN_F64 if is_f64 else _I1_MACLAURIN_F32
+    asym_coeffs = _I1_ASYMP_F64 if is_f64 else _I1_ASYMP_F32
+
+    ax = jt.abs(x)
+    is_small = ax <= split
+    is_large = ax > split
+    zero = jt.zeros_like(x)
+    split_v = jt.full_like(x, split)
+
+    x_lo = jt.where(is_small, x, zero)
+    half_lo = x_lo * 0.5
+    u = half_lo * half_lo
+    mac = half_lo * _eval_horner(u, mac_coeffs)
+
+    ax_hi = jt.where(is_large, ax, split_v)
+    inv_ax = 1.0 / ax_hi
+    asym = _eval_horner(inv_ax, asym_coeffs)
+    asym_mag = jt.exp(ax_hi) * (_INV_SQRT_2PI / jt.ops.sqrt(ax_hi)) * asym
+    asym_val = jt.where(x < 0.0, -asym_mag, asym_mag)
+
+    return jt.where(is_small, mac, jt.where(is_large, asym_val, x))
+
+
+class _I0Fn(jt.Function):
+    """Differentiable modified Bessel I_0 with analytical I_1 backward."""
+
+    def execute(self, x):
+        from jittor._core.var import device_scope_like
+
+        self.x = x
+        with device_scope_like(x, prefer_reference=True):
+            return _i0_eval(x)
+
+    def grad(self, dout):
+        from jittor._core.var import device_scope_like
+
+        with device_scope_like(self.x, prefer_reference=True):
+            return dout * _I1Fn.apply(self.x)
+
+
+class _I1Fn(jt.Function):
+    """Differentiable modified Bessel I_1 supporting higher-order I_0 gradients."""
+
+    def execute(self, x):
+        from jittor._core.var import device_scope_like
+
+        self.x = x
+        with device_scope_like(x, prefer_reference=True):
+            return _i1_eval(x)
+
+    def grad(self, dout):
+        from jittor._core.var import device_scope_like
+
+        x = self.x
+        with device_scope_like(x, prefer_reference=True):
+            i0_x = _I0Fn.apply(x)
+            i1_x = _I1Fn.apply(x)
+            is_zero = x == 0.0
+            safe_x = jt.where(is_zero, jt.ones_like(x), x)
+            half = jt.full_like(x, 0.5)
+            deriv = jt.where(is_zero, half, i0_x - i1_x / safe_x)
+            return dout * deriv
 
 
 def i0(input, *, out=None):
@@ -131,9 +264,9 @@ def i0(input, *, out=None):
     if out is not None:
         from ..core import _check_out_autograd, _write_tensor_out
         _check_out_autograd("i0", out, inputs=(input,))
-    import math
     from . import jt
     from jittor._core.dtypes import dtype_name
+    from jittor._core.var import device_scope_like
     from ...context import get_install_context
     from ...types import _dtype_to_str
 
@@ -143,28 +276,24 @@ def i0(input, *, out=None):
     if name == "bool" or name.startswith(("int", "uint")):
         default = get_install_context(jt).target_namespace.get_default_dtype()
         name = _dtype_to_str(default)
+    if getattr(input, "_is_meta", False):
+        x = input if dtype_name(input.dtype) == name else input.cast(name)
+        result = jt.abs(x)
+        if not input.requires_grad and result.requires_grad:
+            result = result.detach()
+        if out is not None:
+            return _write_tensor_out(out, result, "i0", inputs=(input,))
+        return result
     compute = "float64" if name == "float64" else "float32"
-    ax = jt.abs(input.cast(compute))
-
-    # Maclaurin series for |x| <= 18: sum_{k=0}^{32} ((x/2)^2)^k / (k!)^2
-    ax_lo = jt.minimum(ax, 18.0)
-    u = (ax_lo * 0.5) * (ax_lo * 0.5)
-    mac = jt.full_like(u, _I0_MACLAURIN_COEFFS[-1])
-    for c in reversed(_I0_MACLAURIN_COEFFS[:-1]):
-        mac = mac * u + c
-
-    # Asymptotic expansion for |x| > 18: exp(|x|) / sqrt(2*pi*|x|) * P(1/|x|)
-    ax_hi = jt.maximum(ax, 18.0)
-    inv_ax = 1.0 / ax_hi
-    asym = jt.full_like(inv_ax, _I0_ASYMP_COEFFS[-1])
-    for c in reversed(_I0_ASYMP_COEFFS[:-1]):
-        asym = asym * inv_ax + c
-    inv_sqrt_2pi = 1.0 / math.sqrt(2.0 * math.pi)
-    asym_val = jt.exp(ax_hi) * (inv_sqrt_2pi / jt.ops.sqrt(ax_hi)) * asym
-
-    result = jt.where(ax <= 18.0, mac, asym_val)
-    if compute != name:
-        result = result.cast(name)
+    with device_scope_like(input, prefer_reference=True):
+        x = input if dtype_name(input.dtype) == compute else input.cast(compute)
+        if x.requires_grad and not jt.flags.no_grad:
+            result = _I0Fn.apply(x)
+        else:
+            with jt.no_grad():
+                result = _i0_eval(x)
+        if compute != name:
+            result = result.cast(name)
     if out is not None:
         return _write_tensor_out(out, result, "i0", inputs=(input,))
     return result
