@@ -44,7 +44,6 @@ from .factories import _install_empty_like
 from .autograd_func_batch44 import (
     functional_call_swap, functional_call_restore, func_grad_core, jacrev as _batch44_jacrev,
 )
-from .compat_final_batch45 import func_vjp_polished as func_vjp
 
 
 _COMPILE_DEFAULT_BACKENDS = (None, "", "inductor", "eager", "aot_eager")
@@ -2097,18 +2096,32 @@ def install(ctx):
 
     # torch.func (functorch): functional transforms used by LoRA / meta-learning /
     # model ensembling (functorch). Jittor's autograd is graph-based, so these are
-    # thin wrappers over jt.grad + temporary parameter rebinding.
+    # thin wrappers over autograd + temporary parameter rebinding.
+    from .. import _func_transforms as _tf
+    from .numerical.batching import vmap as _canonical_vmap
     _func_ns = _types2.ModuleType("torch.func")
     _func_ns.functional_call = _functional_call
-    _func_ns.grad = _func_grad
-    _func_ns.grad_and_value = _func_grad_and_value
-    _func_ns.vmap = _api_func_ns_vmap   # _vmap is defined later in this fn
-    _func_ns.jacrev = _jacrev
-    _func_ns.vjp = lambda f, *primals, has_aux=False: func_vjp(f, primals, has_aux, jt)
-    _func_ns.jacfwd = _jacrev          # same numerics; forward-mode falls back to reverse
+    _func_ns.grad = _tf.grad
+    _func_ns.grad_and_value = _tf.grad_and_value
+    _func_ns.vmap = _canonical_vmap
+    _func_ns.jacrev = _tf.jacrev
+    _func_ns.vjp = _tf.vjp
+    _func_ns.jacfwd = _tf.jacfwd
     _func_ns.jvp = _func_jvp
-    _func_ns.stack_module_state = _stack_module_state
-    _func_ns.functionalize = _api_func_ns_functionalize
+    _func_ns.stack_module_state = _tf.stack_module_state
+    _func_ns.functionalize = _tf.functionalize
+    _func_ns.__all__ = [
+        "grad",
+        "grad_and_value",
+        "vmap",
+        "functionalize",
+        "jacfwd",
+        "jacrev",
+        "jvp",
+        "vjp",
+        "functional_call",
+        "stack_module_state",
+    ]
     _modules["torch.func"] = _func_ns
     g.func = _func_ns
     # torch.nn.utils also exposes stateless.functional_call (older API path).
