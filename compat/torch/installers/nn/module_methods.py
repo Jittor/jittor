@@ -2033,51 +2033,55 @@ def _buffers(self, recurse=True):
 
 
 def _get_submodule(self, target):
-    """Torch's ``get_submodule``, resolving a dotted path."""
+    """Torch's ``get_submodule``, resolving a dotted path to an ``nn.Module``."""
+    if target == "":
+        return self
     mod = self
-    for part in target.split("."):
-        if part:
-            mod = getattr(mod, part)
+    for item in target.split("."):
+        if not hasattr(mod, item):
+            raise AttributeError(
+                mod._get_name() + " has no attribute `" + item + "`"
+            )
+        mod = getattr(mod, item)
+        if not isinstance(mod, jt.Module):
+            raise AttributeError("`" + item + "` is not an nn.Module")
     return mod
 
 
 def _set_submodule(self, target, module, strict=False):
     """Replace or add a child module at a dotted path."""
-    if not target:
-        raise ValueError("Cannot set a submodule without a target name")
+    if target == "":
+        raise ValueError("Cannot set the submodule without a target name!")
     if not isinstance(module, jt.Module):
-        raise ValueError("module must be an instance of torch.nn.Module")
-    parts = target.split(".")
-    parent = self
-    for name in parts[:-1]:
-        parent = getattr(parent, name)
-        if not isinstance(parent, jt.Module):
-            raise AttributeError(f"{name!r} is not an nn.Module")
-    name = parts[-1]
-    if not name:
-        raise AttributeError("The submodule name is empty")
-    try:
-        previous = getattr(parent, name)
-    except AttributeError:
-        if strict:
-            raise
+        raise ValueError(
+            "`module` is not an nn.Module, found %s" % (type(module),)
+        )
+    atoms = target.split(".")
+    if len(atoms) == 1:
+        parent = self
     else:
+        parent = self.get_submodule(".".join(atoms[:-1]))
+    leaf = atoms[-1]
+    if strict and not hasattr(parent, leaf):
+        raise AttributeError(
+            parent._get_name() + " has no attribute `" + leaf + "`"
+        )
+    if hasattr(parent, leaf):
+        previous = getattr(parent, leaf)
         if not isinstance(previous, jt.Module):
-            raise AttributeError(f"{name!r} is not an nn.Module")
-    setattr(parent, name, module)
+            raise AttributeError("`" + leaf + "` is not an nn.Module")
+    setattr(parent, leaf, module)
 
 
 def _get_parameter(self, target):
     """Torch's ``get_parameter``: a parameter, never a buffer."""
-    mod = self
-    parts = target.split(".")
-    for part in parts[:-1]:
-        if part:
-            mod = getattr(mod, part)
-    leaf = parts[-1]
-    if not hasattr(mod, leaf):
-        raise AttributeError(f"`{target}` is not a parameter")
-    v = getattr(mod, leaf)
+    module_path, _, param_name = target.rpartition(".")
+    mod = self.get_submodule(module_path)
+    if not hasattr(mod, param_name):
+        raise AttributeError(
+            mod._get_name() + " has no attribute `" + param_name + "`"
+        )
+    v = getattr(mod, param_name)
     # `requires_grad` cannot classify it -- a buffer registered from a torch
     # factory is not stop_grad either, so asking that question returned
     # buffers from `get_parameter`, which torch answers with AttributeError.
@@ -2085,28 +2089,25 @@ def _get_parameter(self, target):
     # named_parameters() lookup deduplicates tied weights, so a valid alias
     # such as lm_head.weight disappears behind embed_tokens.weight.
     parameters = getattr(mod, "_parameters", {})
-    if (isinstance(v, jt.Var) and leaf in parameters
-            and parameters[leaf] is v):
+    if (isinstance(v, jt.Var) and param_name in parameters
+            and parameters[param_name] is v):
         return v
-    raise AttributeError(f"`{target}` is not a parameter")
+    raise AttributeError("`" + param_name + "` is not an nn.Parameter")
 
 
 def _get_buffer(self, target):
-    """Torch's ``get_buffer``: a buffer, never a parameter."""
-    mod = self
-    parts = target.split(".")
-    for part in parts[:-1]:
-        if part:
-            mod = getattr(mod, part)
-    leaf = parts[-1]
-    if not hasattr(mod, leaf):
-        raise AttributeError(f"`{target}` is not a buffer")
-    v = getattr(mod, leaf)
+    """Torch's ``get_buffer``: a registered buffer (including ``None``), never a parameter."""
+    module_path, _, buffer_name = target.rpartition(".")
+    mod = self.get_submodule(module_path)
+    if not hasattr(mod, buffer_name):
+        raise AttributeError(
+            mod._get_name() + " has no attribute `" + buffer_name + "`"
+        )
+    v = getattr(mod, buffer_name)
     buffers = getattr(mod, "_buffers", {})
-    if (isinstance(v, jt.Var) and leaf in buffers
-            and buffers[leaf] is v):
+    if buffer_name in buffers and buffers[buffer_name] is v:
         return v
-    raise AttributeError(f"`{target}` is not a buffer")
+    raise AttributeError("`" + buffer_name + "` is not a buffer")
 
 
 def _register_parameter(self, name, param):
@@ -2182,6 +2183,20 @@ def _add_module(self, name, module):
         if name == "":
             raise KeyError('module name can\'t be empty string ""')
     return _ORIG_MODULE_ADD_MODULE(self, name, module)
+
+
+def _share_memory_tensor(value):
+    """Move a single parameter or buffer tensor into shared memory."""
+    return value.share_memory_()
+
+
+def _module_share_memory(self):
+    """Torch's ``Module.share_memory``: move parameters and buffers to shared memory."""
+    return self._apply(_share_memory_tensor)
+
+
+_module_share_memory.__name__ = "share_memory"
+_module_share_memory.__qualname__ = "Module.share_memory"
 
 
 def _module_type(self, dst_type=None):
@@ -2702,11 +2717,13 @@ def _install_module_methods(nn, registry=None):
     M.add_module = _add_module
     if not hasattr(M, "type"):
         M.type = _module_type
+    if not hasattr(M, "share_memory"):
+        M.share_memory = _module_share_memory
     if not isinstance(M.__dict__.get("_non_persistent_buffers_set"), property):
         M._non_persistent_buffers_set = property(_nonpersist_set)
 
     register_api_bindings(M, 'torch.nn.Module',
-        ('__setattr__', 'add_module', 'buffers', 'children', 'cpu', 'cuda', 'double', 'eval', 'execute', 'float', 'forward', 'get_buffer', 'get_execution_pipelining', 'get_parameter', 'get_submodule', 'half', 'load_state_dict', 'modules', 'named_buffers', 'named_modules', 'named_parameters', 'npu', 'parameters', 'register_buffer', 'register_parameter', 'set_execution_pipelining', 'set_submodule', 'to', 'to_empty', 'train', 'type', 'zero_grad') + tuple(()),
+        ('__setattr__', 'add_module', 'buffers', 'children', 'cpu', 'cuda', 'double', 'eval', 'execute', 'float', 'forward', 'get_buffer', 'get_execution_pipelining', 'get_parameter', 'get_submodule', 'half', 'load_state_dict', 'modules', 'named_buffers', 'named_modules', 'named_parameters', 'npu', 'parameters', 'register_buffer', 'register_parameter', 'set_execution_pipelining', 'set_submodule', 'share_memory', 'to', 'to_empty', 'train', 'type', 'zero_grad') + tuple(()),
         Fidelity.APPROXIMATE, 'Module state and parameter management over native holders; Torch lazy iterator, meta, and layout semantics are approximate')
     register_api_bindings(M, 'torch.nn.Module', ('extra_repr',),
         Fidelity.EXACT, 'Torch Module default extra_repr is empty; explicit subclass overrides retain normal MRO precedence')
