@@ -13,7 +13,8 @@ from ...tensor_object_state import TensorObjectState as _TensorObjectState
 from ...tensor_layout import (
     CHANNELS_LAST, CHANNELS_LAST_3D, CONTIGUOUS_FORMAT, PRESERVE_FORMAT,
     coerce_memory_format, copy_channels_last, copy_channels_last_3d,
-    is_channels_last, is_channels_last_3d, suggests_channels_last,
+    is_channels_last, is_channels_last_3d, memory_format as _MemoryFormat,
+    suggests_channels_last,
 )
 from ...amp import _autocast_state, _preserve_autocast_arithmetic, _cuda_autocast_fp32_input
 from ...types import _argument_type_name, _dtype_arg
@@ -7057,14 +7058,21 @@ def _api_contiguous(self, memory_format=CONTIGUOUS_FORMAT):
     Channels-last 3D uses NDHWC storage behind the same NCDHW logical axes.
     Both copy paths use the tensor's own placement.
     """
-    if memory_format is CHANNELS_LAST:
+    if memory_format is CONTIGUOUS_FORMAT:
+        if self._storage_is_contiguous():
+            return self
+    elif memory_format is PRESERVE_FORMAT:
+        if self._storage_is_contiguous():
+            return self
+        raise RuntimeError("preserve memory format is unsupported by the contiguous operator")
+    elif memory_format is CHANNELS_LAST:
         return self if is_channels_last(self) else _to_channels_last(None, self, True, CHANNELS_LAST)
-    if memory_format is CHANNELS_LAST_3D:
+    elif memory_format is CHANNELS_LAST_3D:
         return self if is_channels_last_3d(self) else _to_channels_last(None, self, True, CHANNELS_LAST_3D)
-    if memory_format not in (None, CONTIGUOUS_FORMAT):
-        raise NotImplementedError("contiguous supports contiguous_format, channels_last and channels_last_3d")
-    if self._storage_is_contiguous():
-        return self
+    else:
+        raise TypeError(
+            f"contiguous(): argument 'memory_format' must be torch.memory_format, not {type(memory_format).__name__}"
+        )
     if hasattr(self, "_has_conj_in_view") and self._has_conj_in_view():
         return self.clone(memory_format=CONTIGUOUS_FORMAT)
     fast = _FAST_CONTIGUOUS
@@ -7171,6 +7179,17 @@ def _api_resize_as_(self, the_template, memory_format=None):
         raise TypeError(
             f"resize_as_(): argument 'the_template' (position 1) must be Tensor, not {type(the_template).__name__}"
         )
+    if memory_format is not None and type(memory_format) is not _MemoryFormat:
+        raise TypeError(
+            f"resize_as_(): argument 'memory_format' must be torch.memory_format, not {type(memory_format).__name__}"
+        )
+    if memory_format is PRESERVE_FORMAT:
+        if is_channels_last(the_template) and suggests_channels_last(the_template, CHANNELS_LAST):
+            memory_format = CHANNELS_LAST
+        elif is_channels_last_3d(the_template) and suggests_channels_last(the_template, CHANNELS_LAST_3D):
+            memory_format = CHANNELS_LAST_3D
+        else:
+            memory_format = CONTIGUOUS_FORMAT
     return self.resize_(tuple(int(d) for d in the_template.shape), memory_format=memory_format)
 
 
@@ -7195,24 +7214,26 @@ def _api_is_shared(self):
 
 
 def _api_is_contiguous(self, memory_format=CONTIGUOUS_FORMAT):
+    if memory_format is CONTIGUOUS_FORMAT or memory_format is PRESERVE_FORMAT:
+        layout = getattr(self, "_jittor_torch_meta_layout", None)
+        if layout is not None:
+            expected = 1
+            shape = tuple(self.shape)
+            if 0 in shape:
+                return True
+            for size, stride in reversed(tuple(zip(shape, layout[0]))):
+                if size > 1 and stride != expected:
+                    return False
+                expected *= size
+            return True
+        return self._storage_is_contiguous()
     if memory_format is CHANNELS_LAST:
         return is_channels_last(self)
     if memory_format is CHANNELS_LAST_3D:
         return is_channels_last_3d(self)
-    if memory_format not in (None, CONTIGUOUS_FORMAT, PRESERVE_FORMAT):
-        raise TypeError(f"is_contiguous(): argument 'memory_format' must be torch.memory_format, not {type(memory_format).__name__}")
-    layout = getattr(self, "_jittor_torch_meta_layout", None)
-    if layout is not None:
-        expected = 1
-        shape = tuple(self.shape)
-        if 0 in shape:
-            return True
-        for size, stride in reversed(tuple(zip(shape, layout[0]))):
-            if size > 1 and stride != expected:
-                return False
-            expected *= size
-        return True
-    return self._storage_is_contiguous()
+    raise TypeError(
+        f"is_contiguous(): argument 'memory_format' must be torch.memory_format, not {type(memory_format).__name__}"
+    )
 
 
 def _api_version(self):

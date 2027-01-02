@@ -577,15 +577,94 @@ def func_vjp_polished(f, primals, has_aux, jt_module):
     return (public_out, pullback, aux) if has_aux else (public_out, pullback)
 
 
-def resolve_empty_memory_format(orig, accepts_dtype, mf_req, cl4, cl5, contig, preserve, fn_cl4, fn_cl5):
+_EMPTY_OVERLOADS = (
+    " * (tuple of ints size, *, tuple of names names, torch.memory_format memory_format = None, "
+    "torch.dtype dtype = None, torch.layout layout = None, torch.device device = None, "
+    "bool pin_memory = False, bool requires_grad = False)\n"
+    " * (tuple of ints size, *, torch.memory_format memory_format = None, Tensor out = None, "
+    "torch.dtype dtype = None, torch.layout layout = None, torch.device device = None, "
+    "bool pin_memory = False, bool requires_grad = False)\n"
+)
+_RAND_LIKE_OVERLOADS = (
+    " * (Tensor input, *, torch.Generator generator, torch.memory_format memory_format = None, "
+    "torch.dtype dtype = None, torch.layout layout = None, torch.device device = None, "
+    "bool pin_memory = False, bool requires_grad = False)\n"
+    " * (Tensor input, *, torch.memory_format memory_format = None, "
+    "torch.dtype dtype = None, torch.layout layout = None, torch.device device = None, "
+    "bool pin_memory = False, bool requires_grad = False)\n"
+)
+_RANDINT_LIKE_OVERLOADS = (
+    " * (Tensor input, int low, int high, *, torch.Generator generator, torch.memory_format memory_format = None, "
+    "torch.dtype dtype = None, torch.layout layout = None, torch.device device = None, "
+    "bool pin_memory = False, bool requires_grad = False)\n"
+    " * (Tensor input, int low, int high, *, torch.memory_format memory_format = None, "
+    "torch.dtype dtype = None, torch.layout layout = None, torch.device device = None, "
+    "bool pin_memory = False, bool requires_grad = False)\n"
+    " * (Tensor input, Tensor high, *, torch.Generator generator, torch.memory_format memory_format = None, "
+    "torch.dtype dtype = None, torch.layout layout = None, torch.device device = None, "
+    "bool pin_memory = False, bool requires_grad = False)\n"
+    " * (Tensor input, Tensor high, *, torch.memory_format memory_format = None, "
+    "torch.dtype dtype = None, torch.layout layout = None, torch.device device = None, "
+    "bool pin_memory = False, bool requires_grad = False)\n"
+    " * (Tensor input, int high, *, torch.Generator generator, torch.memory_format memory_format = None, "
+    "torch.dtype dtype = None, torch.layout layout = None, torch.device device = None, "
+    "bool pin_memory = False, bool requires_grad = False)\n"
+    " * (Tensor input, int high, *, torch.memory_format memory_format = None, "
+    "torch.dtype dtype = None, torch.layout layout = None, torch.device device = None, "
+    "bool pin_memory = False, bool requires_grad = False)\n"
+)
+_SCHEMA_MF_OVERLOADS = {
+    "empty": _EMPTY_OVERLOADS,
+    "rand_like": _RAND_LIKE_OVERLOADS,
+    "randn_like": _RAND_LIKE_OVERLOADS,
+    "randint_like": _RANDINT_LIKE_OVERLOADS,
+}
+
+
+def _mf_arg_type(value):
+    if isinstance(value, jt.Var):
+        return "Tensor"
+    t = type(value)
+    if t.__module__ in ("builtins", None):
+        return t.__name__
+    return f"{t.__module__}.{t.__name__}"
+
+
+def validate_factory_memory_format(name, mf_req, args=(), kwargs=None):
+    """Validate public ``memory_format`` for factory functions matching PyTorch schemas."""
+    from ..tensor_layout import memory_format as _MemoryFormat
+
+    if mf_req is None or type(mf_req) is _MemoryFormat:
+        return
+    overloads = _SCHEMA_MF_OVERLOADS.get(name)
+    if overloads is not None:
+        parts = [_mf_arg_type(v) for v in args]
+        kw_map = kwargs if kwargs is not None else {"memory_format": mf_req}
+        for k, v in kw_map.items():
+            parts.append(f"{k}={_mf_arg_type(v)}")
+        got = ", ".join(parts)
+        raise TypeError(
+            f"{name}() received an invalid combination of arguments - got ({got}), "
+            f"but expected one of:\n{overloads}"
+        )
+    raise TypeError(
+        f"{name}(): argument 'memory_format' must be torch.memory_format, "
+        f"not {type(mf_req).__name__}"
+    )
+
+
+def resolve_empty_memory_format(
+    orig, accepts_dtype, mf_req, cl4, cl5, contig, preserve, fn_cl4, fn_cl5,
+    args=(), kwargs=None,
+):
     """Resolve ``torch.empty(..., memory_format=...)`` target and validate format."""
     if mf_req in (cl4, cl5):
         return (fn_cl4 if mf_req is cl4 else fn_cl5), True
     if mf_req is contig:
         return orig, accepts_dtype
     if mf_req is preserve:
-        raise RuntimeError("preserve memory format is unsupported by the contiguous operator")
-    raise TypeError(f"empty(): argument 'memory_format' must be torch.memory_format, not {type(mf_req).__name__}")
+        raise RuntimeError("unsupported memory format Preserve")
+    validate_factory_memory_format("empty", mf_req, args=args, kwargs=kwargs)
 
 
 def remove_spectral_norm(module, name="weight"):

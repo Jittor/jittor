@@ -345,12 +345,12 @@ def test_contiguous_restores_context_and_respects_native_override(device, monkey
         assert packed.device.type == device
         assert packed.location() == ("cpu" if device == "cpu" else "device")
         packed.fill_(9)
-        np.testing.assert_array_equal(source.numpy(), [[1., 2.], [3., 4.]])
+        np.testing.assert_array_equal(source.cpu().numpy(), [[1., 2.], [3., 4.]])
         sentinel = object()
         monkeypatch.setattr(jt, "contiguous", lambda tensor: sentinel)
         assert source.contiguous() is source
         assert view.contiguous() is sentinel
-        with pytest.raises(NotImplementedError, match="contiguous_format"):
+        with pytest.raises(TypeError, match=r"must be torch\.memory_format, not str"):
             view.contiguous(memory_format="channels_last")
 
 
