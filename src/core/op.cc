@@ -74,6 +74,7 @@ void publish_jit_key_mapping(const string& prev_key, const string& new_key) {
 std::atomic<int64> Op::number_of_lived_ops{0};
 std::atomic<int64> Op::number_of_created_ops{0};
 std::atomic<int64> g_unresolved_layout_ops{0};
+std::atomic<int64> g_pending_collective_ops{0};
 std::atomic<int32> g_host_execution_scope_depth{0};
 
 std::atomic<int32> backward_storage_read_active_count{0};
@@ -317,6 +318,7 @@ Op::~Op() {
         requires_grad_disabled_edges().erase(id);
     if (PREDICT_BRANCH_NOT_TAKEN(init_tracking_flags & kTrackedUnresolvedLayout))
         g_unresolved_layout_ops.fetch_sub(1, std::memory_order_acq_rel);
+    release_pending_collective_tracking();
     if (PREDICT_BRANCH_NOT_TAKEN(has_packed_saved_tensors()))
         cleanup_op_autograd_hooks(id);
     number_of_lived_ops.fetch_sub(1, std::memory_order_relaxed);
@@ -1085,6 +1087,11 @@ void Op::init() {
     if (first_init && type() == OpType::other && !is_storage_view()
             && !_inputs.empty() && !_outputs.empty()) {
         try_eager_dispatch_cuda_other_op(this);
+    }
+    if (PREDICT_BRANCH_NOT_TAKEN(!metadata_only && !is_finished() && is_collective())
+            && !(init_tracking_flags & kTrackedPendingCollective)) {
+        init_tracking_flags |= kTrackedPendingCollective;
+        g_pending_collective_ops.fetch_add(1, std::memory_order_acq_rel);
     }
 }
 

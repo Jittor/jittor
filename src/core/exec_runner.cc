@@ -4139,6 +4139,7 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
             || op->flag(OpFlags::_must_stay_pending)
             || op->flag(OpFlags::_no_input_storage)
             || op->flag(OpFlags::_manual_device)
+            || op->is_collective()
             || op->is_op(op_ids::code()))
         return false;
 

@@ -692,6 +692,7 @@ void Node::finish_pending_liveness() {
     std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
     SetupFreeBuffer setup_free_buffer;
     flags.set(NodeFlags::_finished);
+    if (!is_var()) op()->release_pending_collective_tracking();
     // p1 no longer holds once we are finished
     if (liveness.pending.active() && propagates_pending_to_inputs(this))
         for (auto* in : inputs()) {
@@ -755,6 +756,7 @@ bool finish_eager_storage_view_fast(Op* op, Var* source, Var* view) {
     //    finished, so no further propagation; b3 is retained because op is
     //    forward-active and view is not stop_grad).
     op->flags.set(NodeFlags::_finished);
+    op->release_pending_collective_tracking();
     source->liveness.pending.release();
     view->flags.set(NodeFlags::_finished);
     op->liveness.pending.release();
@@ -802,6 +804,7 @@ bool finish_single_op_fast(Op* op) {
         }
         if (all_inputs_safe) {
             op->flags.set(NodeFlags::_finished);
+            op->release_pending_collective_tracking();
             for (auto& edge : op->_inputs)
                 edge.node->liveness.pending.release();
             out->flags.set(NodeFlags::_finished);
@@ -817,6 +820,7 @@ bool finish_single_op_fast(Op* op) {
         out->flags.set(NodeFlags::_finished);
     if (!op->is_finished()) {
         op->flags.set(NodeFlags::_finished);
+        op->release_pending_collective_tracking();
         if (op->liveness.pending.active() && propagates_pending_to_inputs(op)) {
             for (auto* in : op->inputs())
                 enqueue_liveness(in, LivenessStep::release_pending);

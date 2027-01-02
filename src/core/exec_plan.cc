@@ -1891,7 +1891,7 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
                     }
                 }
             }
-            if (weak_sync || node->flags.get(NodeFlags::_fetch)) {
+            if ((weak_sync && !has_pending_collective_ops()) || node->flags.get(NodeFlags::_fetch)) {
                 for (auto& n : node->_outputs) {
                     Node* dst = n.node;
                     if (dst->is_var() ? dst->var()->is_meta : dst->op()->is_meta()) continue;

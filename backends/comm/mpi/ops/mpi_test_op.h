@@ -17,6 +17,7 @@ struct MpiTestOp : Op {
     MpiTestOp(string cmd);
     
     const char* name() const override { return "mpi_test"; }
+    bool is_collective() const override { return true; }
     DECLARE_jit_run;
 };
 

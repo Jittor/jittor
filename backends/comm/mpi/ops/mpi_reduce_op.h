@@ -40,6 +40,7 @@ struct MpiReduceOp : Op {
     void infer_shape() override;
     
     const char* name() const override { return "mpi_reduce"; }
+    bool is_collective() const override { return true; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     DECLARE_jit_run;
 };

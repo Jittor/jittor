@@ -19,6 +19,7 @@ struct NcclTestOp : Op {
     NcclTestOp(string cmd);
     
     const char* name() const override { return "nccl_test"; }
+    bool is_collective() const override { return true; }
     DECLARE_jit_run;
 };
 
