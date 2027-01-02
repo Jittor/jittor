@@ -463,3 +463,7 @@ def install_dispatcher(dispatcher):
     register_module_patch("torchvision.ops.roi_align", _patch_torchvision_roi_align)
     register_module_patch("torchvision.ops.deform_conv", _patch_torchvision_deform_conv)
     register_module_patch("torchvision.ops", _patch_torchvision_ops_package)
+
+    from .vision_image import install_image_dispatcher
+
+    install_image_dispatcher(dispatcher)
