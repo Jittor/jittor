@@ -912,7 +912,6 @@ void copy(void* destination, Device destination_device, const void* source,
     const int device = destination_device.backend == BackendId::Acl
         ? destination_device.index : source_device.index;
     BackendStream stream{{BackendId::Acl, device}, compute_stream(device)};
-    const auto kind = copy_kind(destination_device, source_device);
     const bool capturing_h2d = ordered
         && source_device.backend == BackendId::Cpu
         && destination_device.backend == BackendId::Acl
@@ -938,23 +937,19 @@ void copy(void* destination, Device destination_device, const void* source,
         copy_async(destination, destination_device, staged_ptr, source_device, size, stream);
         return;
     }
-    // A non-ordered D2H is the blocking host-read boundary used by the
-    // finished-tensor fast path.  aclrtMemcpy already waits for the device
-    // producer and completes the host write, while the async-plus-stream
-    // synchronize sequence adds a second host/runtime round trip for every
-    // transfer size.  Keep ordered copies on the stream path because they
-    // establish an explicit dependency for a later device consumer.
-    if (!ordered && destination_device.backend == BackendId::Cpu
-            && source_device.backend == BackendId::Acl) {
-        on_device(device, [&] {
-            check_acl(aclrtMemcpy(destination, size, source, size, kind),
-                      "aclrtMemcpy");
-        });
-        return;
-    }
+    // Unlike cudaMemcpy, synchronous aclrtMemcpy does not implicitly order
+    // against non-default ACL streams such as compute_stream(device). Drain
+    // the device first if any auxiliary/user ACL stream has existed, then
+    // enqueue D2H on compute_stream(device) and synchronize that stream so
+    // host reads observe every prior kernel and aclmdlRI graph replay on it.
+    if (destination_device.backend == BackendId::Cpu
+            && source_device.backend == BackendId::Acl
+            && acl_has_external_streams(device))
+        synchronize(1ull << device);
     copy_async(destination, destination_device, source, source_device, size, stream);
     if (!ordered || destination_device.backend == BackendId::Cpu
-                 || source_device.backend == BackendId::Cpu)
+                 || source_device.backend == BackendId::Cpu
+                 || destination_device.index != source_device.index)
         synchronize_stream(stream);
 }
 
