@@ -482,9 +482,14 @@ def _batch_norm_eval_coefficients(running_mean, running_var, weight, bias, eps):
         w = weight._host_cache_version() if w_var else _eval_scalar_token(weight)
         b = bias._host_cache_version() if b_var else _eval_scalar_token(bias)
         eps_f = float(eps)
-        ctx = _dispatch.dispatch_context()
-        backend = ctx.backend
-        device_id = ctx.device_id
+        if _dispatch.dispatch_context is _ORIG_DISPATCH_CONTEXT:
+            backend, device_id = jt.core.dispatch_context(())
+            if backend == "acl_legacy":
+                backend = "acl"
+        else:
+            ctx = _dispatch.dispatch_context()
+            backend = ctx.backend
+            device_id = ctx.device_id
         amp_reg = flags.amp_reg
         if m and v and w and b:
             cached = attrs.get(_EVAL_COEFFICIENTS) if attrs is not None else None
@@ -551,18 +556,24 @@ def batch_norm(x, running_mean, running_var, weight=1, bias=0, training=False,
     b_var = isinstance(bias, _Var)
     rm_var = isinstance(running_mean, _Var)
     rv_var = isinstance(running_var, _Var)
-    if w_var and weight.ndim == 1 and int(weight.shape[0]) != channels:
-        raise RuntimeError(f"weight should contain {channels} elements not {int(weight.shape[0])}")
-    if b_var and bias.ndim == 1 and int(bias.shape[0]) != channels:
-        raise RuntimeError(f"bias should contain {channels} elements not {int(bias.shape[0])}")
-    if rm_var and running_mean.ndim == 1 and int(running_mean.shape[0]) != channels:
-        raise RuntimeError(f"running_mean should contain {channels} elements not {int(running_mean.shape[0])}")
-    if rv_var and running_var.ndim == 1 and int(running_var.shape[0]) != channels:
-        raise RuntimeError(f"running_var should contain {channels} elements not {int(running_var.shape[0])}")
-    if rm_var and running_mean.ndim != 1 and int(running_mean.shape[0]) != channels:
-        _check_batch_norm_input(x, int(running_mean.shape[0]), "batch_norm")
-    elif not rm_var and w_var and weight.ndim != 1 and int(weight.shape[0]) != channels:
-        _check_batch_norm_input(x, int(weight.shape[0]), "batch_norm")
+    w_shape = weight.shape if w_var else None
+    if w_shape is not None and len(w_shape) == 1 and w_shape[0] != channels:
+        raise RuntimeError(f"weight should contain {channels} elements not {w_shape[0]}")
+    if b_var:
+        b_shape = bias.shape
+        if len(b_shape) == 1 and b_shape[0] != channels:
+            raise RuntimeError(f"bias should contain {channels} elements not {b_shape[0]}")
+    rm_shape = running_mean.shape if rm_var else None
+    if rm_shape is not None and len(rm_shape) == 1 and rm_shape[0] != channels:
+        raise RuntimeError(f"running_mean should contain {channels} elements not {rm_shape[0]}")
+    if rv_var:
+        rv_shape = running_var.shape
+        if len(rv_shape) == 1 and rv_shape[0] != channels:
+            raise RuntimeError(f"running_var should contain {channels} elements not {rv_shape[0]}")
+    if rm_shape is not None and len(rm_shape) != 1 and rm_shape[0] != channels:
+        _check_batch_norm_input(x, rm_shape[0], "batch_norm")
+    elif rm_shape is None and w_shape is not None and len(w_shape) != 1 and w_shape[0] != channels:
+        _check_batch_norm_input(x, w_shape[0], "batch_norm")
     dims = _BATCH_NORM_DIMS[ndim] if ndim < len(_BATCH_NORM_DIMS) else (0, *range(2, ndim))
     if training:
         tracking = rm_var and rv_var

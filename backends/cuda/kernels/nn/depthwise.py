@@ -241,30 +241,7 @@ def _signal_geometry(x, kernel, stride, padding, dilation):
     return None
 
 
-def depthwise_forward(x, weight, output_shape, stride, padding, dilation, bias=None):
-    if _supports_depthwise_rows(x, weight, output_shape, stride, dilation):
-        return _depthwise_forward_rows(x, weight, output_shape, padding, bias)
-    Kh, Kw = weight.shape[-2:]
-    signal = None if bias is not None else _signal_geometry(x, (Kh, Kw), stride, padding, dilation)
-    if signal is not None:
-        k, pad = signal
-        return jt.code(output_shape, x.dtype, [x, weight], cuda_header=_SIGNAL_HEADER,
-                       cuda_src=f"""
-            const int length = out0_shape2 * out0_shape3;
-            if (out0->num > 0)
-                depthwise_signal<in0_type, {k}, false>
-                    <<<dim3((int64_t(length) + 127) / 128, in0_shape1, in0_shape0), 128>>>(
-                        in0_p, in1_p, out0_p, in0_shape2 * in0_shape3, length, {pad});
-        """)
-    # CUDA depthwise BF16 starts the FP32 dot product at the bias and
-    # rounds once on store. Other dtypes keep their original accumulator.
-    accumulator = "float" if dtype_name(x.dtype) == "bfloat16" else "input_type"
-    inputs = [x, weight] if bias is None else [x, weight, bias]
-    return jt.code(
-            output_shape,
-            x.dtype,
-            inputs,
-            cuda_header=_ACCUMULATE_HEADER + """
+_KERNEL_DEPTHWISE_HEADER = _ACCUMULATE_HEADER + """
         template <typename T, typename Acc, bool BIAS,
             int filter_height,
             int filter_width,
@@ -322,7 +299,33 @@ def depthwise_forward(x, weight, output_shape, stride, padding, dilation, bias=N
                 * output_width + w_out;
             output_data[index] = static_cast<T>(value);
         }
-        """,
+        """
+
+
+def depthwise_forward(x, weight, output_shape, stride, padding, dilation, bias=None):
+    if _supports_depthwise_rows(x, weight, output_shape, stride, dilation):
+        return _depthwise_forward_rows(x, weight, output_shape, padding, bias)
+    Kh, Kw = weight.shape[-2:]
+    signal = None if bias is not None else _signal_geometry(x, (Kh, Kw), stride, padding, dilation)
+    if signal is not None:
+        k, pad = signal
+        return jt.code(output_shape, x.dtype, [x, weight], cuda_header=_SIGNAL_HEADER,
+                       cuda_src=f"""
+            const int length = out0_shape2 * out0_shape3;
+            if (out0->num > 0)
+                depthwise_signal<in0_type, {k}, false>
+                    <<<dim3((int64_t(length) + 127) / 128, in0_shape1, in0_shape0), 128>>>(
+                        in0_p, in1_p, out0_p, in0_shape2 * in0_shape3, length, {pad});
+        """)
+    # CUDA depthwise BF16 starts the FP32 dot product at the bias and
+    # rounds once on store. Other dtypes keep their original accumulator.
+    accumulator = "float" if dtype_name(x.dtype) == "bfloat16" else "input_type"
+    inputs = [x, weight] if bias is None else [x, weight, bias]
+    return jt.code(
+            output_shape,
+            x.dtype,
+            inputs,
+            cuda_header=_KERNEL_DEPTHWISE_HEADER,
         cuda_src=f"""
             @alias(input, in0)
             @alias(filter, in1)
@@ -365,95 +368,7 @@ def depthwise_forward(x, weight, output_shape, stride, padding, dilation, bias=N
         )
 
 
-def depthwise_backward(x, weight, grad, kernel_size, stride, padding, dilation,
-                       *, need_dx=True, need_dw=True):
-    Kh, Kw = kernel_size
-    if not need_dx and not need_dw:
-        return [None, None]
-    out_shapes = []
-    out_dtypes = []
-    if need_dx:
-        out_shapes.append(x.shape)
-        out_dtypes.append(x.dtype)
-    if need_dw:
-        out_shapes.append(weight.shape)
-        out_dtypes.append(weight.dtype)
-    dx_alias = "@alias(input_grad, out0)" if need_dx else ""
-    dw_alias = "@alias(filter_grad, out1)" if (need_dx and need_dw) else ("@alias(filter_grad, out0)" if need_dw else "")
-    use_dx_rows = (
-        need_dx and stride == dilation == (1, 1)
-        and 9 <= Kh * Kw and max(Kh, Kw) <= 9
-        and dtype_name(x.dtype) == dtype_name(weight.dtype) == dtype_name(grad.dtype)
-            in ("float32", "float16", "bfloat16")
-        and x._storage_is_contiguous() and weight._storage_is_contiguous()
-        and grad._storage_is_contiguous()
-        and x.shape[0] <= 65535 and x.shape[1] <= 65535
-        and 4 <= x.shape[2] and x.shape[2] * x.shape[3] < (1 << 30)
-        and grad.shape[2] * grad.shape[3] < (1 << 30)
-        and x.numel() >= 4096
-    )
-    signal = _signal_geometry(x, kernel_size, stride, padding, dilation)
-    if need_dx and signal is not None:
-        k, pad = signal
-        dx_launch = f"""
-        const int length = input_height * input_width;
-        if (input_grad->num > 0)
-            depthwise_signal<input_type, {k}, true>
-                <<<dim3((int64_t(length) + 127) / 128, input_channels, batch_size), 128>>>(
-                    output_grad_p, filter_p, input_grad_p,
-                    output_height * output_width, length, {k - 1 - pad});
-        """
-    elif use_dx_rows:
-        dx_rows = 4 if x.shape[2] >= 8 else 2
-        dx_launch = f"""
-        if (input_grad->num > 0) {{
-            const int dx_items = ((input_height + {dx_rows} - 1) / {dx_rows}) * ((input_width + 1) / 2);
-            const int dx_threads = dx_items <= 64 ? 32 : 128;
-            const int dx_blocks = (dx_items + dx_threads - 1) / dx_threads;
-            depthwise_input_grad_reuse_rows<input_type, ksize_height, ksize_width, {dx_rows}>
-                <<<dim3(dx_blocks, input_channels, batch_size), dx_threads>>>(
-                    output_grad_p, filter_p, input_grad_p,
-                    input_channels, output_height, output_width,
-                    input_height, input_width,
-                    ksize_height - 1 - padding_height, ksize_width - 1 - padding_width);
-        }}
-        """
-    elif need_dx:
-        dx_launch = """
-        if (input_grad->num > 0) {
-            const int tx = std::min(32, input_width);
-            const int ty = std::min(std::max(256 / tx, 1), input_height);
-            const int tiles_w = (input_width + tx - 1) / tx;
-            const int tiles_h = (input_height + ty - 1) / ty;
-            dim3 threads(tx, ty, 1);
-            dim3 grid(tiles_w * tiles_h, input_channels, batch_size);
-            KernelDepthwiseConvInputGradCFilter<
-                input_type, ksize_height, ksize_width,
-                stride_height, stride_width>
-                <<<grid, threads, 0>>>(
-                input_p, output_grad_p, filter_p, batch_size,
-                output_channels, output_height, output_width, input_channels,
-                input_height, input_width, padding_height,
-                padding_width, dilate_height, dilate_width, tiles_w, input_grad_p);
-        }
-        """
-    else:
-        dx_launch = ""
-    dw_launch = """
-        if (filter_grad->num > 0) {
-            const int64_t total_pixels = (int64_t)batch_size * output_height * output_width;
-            const int fthreads = total_pixels < 64 ? 32 : (total_pixels < 128 ? 64 : 256);
-            dim3 fgrid(ksize_width, ksize_height, output_channels);
-            KernelDepthwiseConvFilterGrad<input_type><<<fgrid, fthreads, 0>>>(
-                output_grad_p, input_p, batch_size, output_channels,
-                output_height, output_width, input_channels, input_height,
-                input_width, ksize_height, ksize_width,
-                stride_height, stride_width, padding_height, padding_width,
-                dilate_height, dilate_width, filter_grad_p);
-        }
-    """ if need_dw else ""
-    res = jt.code(out_shapes, out_dtypes, [x, weight, grad],
-        cuda_header=(_SIGNAL_HEADER if signal is not None else "") + """
+_DEPTHWISE_BACKWARD_HEADER = """
     #include <type_traits>
 
     template <typename T, int KH, int KW, int ROWS>
@@ -633,7 +548,99 @@ def depthwise_backward(x, weight, grad, kernel_size, stride, padding, dilation,
             if (lane == 0) filter_grad_data[gbid] = static_cast<T>(total);
         }
     }
-        """,
+        """
+_DEPTHWISE_BACKWARD_SIGNAL_HEADER = _SIGNAL_HEADER + _DEPTHWISE_BACKWARD_HEADER
+
+
+def depthwise_backward(x, weight, grad, kernel_size, stride, padding, dilation,
+                       *, need_dx=True, need_dw=True):
+    Kh, Kw = kernel_size
+    if not need_dx and not need_dw:
+        return [None, None]
+    out_shapes = []
+    out_dtypes = []
+    if need_dx:
+        out_shapes.append(x.shape)
+        out_dtypes.append(x.dtype)
+    if need_dw:
+        out_shapes.append(weight.shape)
+        out_dtypes.append(weight.dtype)
+    dx_alias = "@alias(input_grad, out0)" if need_dx else ""
+    dw_alias = "@alias(filter_grad, out1)" if (need_dx and need_dw) else ("@alias(filter_grad, out0)" if need_dw else "")
+    use_dx_rows = (
+        need_dx and stride == dilation == (1, 1)
+        and 9 <= Kh * Kw and max(Kh, Kw) <= 9
+        and dtype_name(x.dtype) == dtype_name(weight.dtype) == dtype_name(grad.dtype)
+            in ("float32", "float16", "bfloat16")
+        and x._storage_is_contiguous() and weight._storage_is_contiguous()
+        and grad._storage_is_contiguous()
+        and x.shape[0] <= 65535 and x.shape[1] <= 65535
+        and 4 <= x.shape[2] and x.shape[2] * x.shape[3] < (1 << 30)
+        and grad.shape[2] * grad.shape[3] < (1 << 30)
+        and x.numel() >= 4096
+    )
+    signal = _signal_geometry(x, kernel_size, stride, padding, dilation)
+    if need_dx and signal is not None:
+        k, pad = signal
+        dx_launch = f"""
+        const int length = input_height * input_width;
+        if (input_grad->num > 0)
+            depthwise_signal<input_type, {k}, true>
+                <<<dim3((int64_t(length) + 127) / 128, input_channels, batch_size), 128>>>(
+                    output_grad_p, filter_p, input_grad_p,
+                    output_height * output_width, length, {k - 1 - pad});
+        """
+    elif use_dx_rows:
+        dx_rows = 4 if x.shape[2] >= 8 else 2
+        dx_launch = f"""
+        if (input_grad->num > 0) {{
+            const int dx_items = ((input_height + {dx_rows} - 1) / {dx_rows}) * ((input_width + 1) / 2);
+            const int dx_threads = dx_items <= 64 ? 32 : 128;
+            const int dx_blocks = (dx_items + dx_threads - 1) / dx_threads;
+            depthwise_input_grad_reuse_rows<input_type, ksize_height, ksize_width, {dx_rows}>
+                <<<dim3(dx_blocks, input_channels, batch_size), dx_threads>>>(
+                    output_grad_p, filter_p, input_grad_p,
+                    input_channels, output_height, output_width,
+                    input_height, input_width,
+                    ksize_height - 1 - padding_height, ksize_width - 1 - padding_width);
+        }}
+        """
+    elif need_dx:
+        dx_launch = """
+        if (input_grad->num > 0) {
+            const int tx = std::min(32, input_width);
+            const int ty = std::min(std::max(256 / tx, 1), input_height);
+            const int tiles_w = (input_width + tx - 1) / tx;
+            const int tiles_h = (input_height + ty - 1) / ty;
+            dim3 threads(tx, ty, 1);
+            dim3 grid(tiles_w * tiles_h, input_channels, batch_size);
+            KernelDepthwiseConvInputGradCFilter<
+                input_type, ksize_height, ksize_width,
+                stride_height, stride_width>
+                <<<grid, threads, 0>>>(
+                input_p, output_grad_p, filter_p, batch_size,
+                output_channels, output_height, output_width, input_channels,
+                input_height, input_width, padding_height,
+                padding_width, dilate_height, dilate_width, tiles_w, input_grad_p);
+        }
+        """
+    else:
+        dx_launch = ""
+    dw_launch = """
+        if (filter_grad->num > 0) {
+            const int64_t total_pixels = (int64_t)batch_size * output_height * output_width;
+            const int fthreads = total_pixels < 64 ? 32 : (total_pixels < 128 ? 64 : 256);
+            dim3 fgrid(ksize_width, ksize_height, output_channels);
+            KernelDepthwiseConvFilterGrad<input_type><<<fgrid, fthreads, 0>>>(
+                output_grad_p, input_p, batch_size, output_channels,
+                output_height, output_width, input_channels, input_height,
+                input_width, ksize_height, ksize_width,
+                stride_height, stride_width, padding_height, padding_width,
+                dilate_height, dilate_width, filter_grad_p);
+        }
+    """ if need_dw else ""
+    res = jt.code(out_shapes, out_dtypes, [x, weight, grad],
+        cuda_header=(_DEPTHWISE_BACKWARD_SIGNAL_HEADER if signal is not None else _DEPTHWISE_BACKWARD_HEADER),
     cuda_src=f"""
         @alias(input, in0)
         @alias(filter, in1)

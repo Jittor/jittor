@@ -10,11 +10,29 @@ _tensor_type = _parameter_type = None
 
 
 def _validate_conv(input, weight, bias, dilation=1, output_padding=0, transposed=False, padding=0, groups=1):
-    if input.dtype != weight.dtype or (bias is not None and bias.dtype != input.dtype):
-        raise RuntimeError("expected scalar type %s but found %s" % (str(input.dtype).replace("torch.", "").title(), str(weight.dtype).replace("torch.", "").title()))
-    expected = int(weight.shape[0] if not transposed else weight.shape[1] * groups)
-    if bias is not None and (bias.ndim != 1 or int(bias.shape[0]) != expected):
-        raise RuntimeError(f"Given weight of size {list(weight.shape)}, expected bias to be 1-dimensional with {expected} elements, but got bias of size {list(bias.shape)} instead")
+    dt = input.dtype
+    if dt != weight.dtype or (bias is not None and bias.dtype != dt):
+        raise RuntimeError("expected scalar type %s but found %s" % (str(dt).replace("torch.", "").title(), str(weight.dtype).replace("torch.", "").title()))
+    if bias is not None:
+        expected = int(weight.shape[0] if not transposed else weight.shape[1] * groups)
+        bsh = bias.shape
+        if len(bsh) != 1 or bsh[0] != expected:
+            raise RuntimeError(f"Given weight of size {list(weight.shape)}, expected bias to be 1-dimensional with {expected} elements, but got bias of size {list(bsh)} instead")
+    if (not transposed
+            and type(dilation) is tuple and len(dilation) == 2
+            and type(dilation[0]) is int and type(dilation[1]) is int
+            and type(padding) is tuple and len(padding) == 2
+            and type(padding[0]) is int and type(padding[1]) is int):
+        if dilation[0] <= 0 or dilation[1] <= 0:
+            raise RuntimeError("dilation should be greater than zero")
+        p0, p1 = padding
+        if p0 < 0 or p1 < 0:
+            raise RuntimeError("negative padding is not supported")
+        if p0 > 0 or p1 > 0:
+            ish = input.shape
+            if len(ish) >= 3 and (ish[-2] == 0 or ish[-1] == 0):
+                raise RuntimeError(f"Only zero batch or zero channel inputs are supported, but got input shape: {list(ish)}")
+        return
     ds = dilation if isinstance(dilation, (tuple, list)) else (dilation,)
     if any(int(v) <= 0 for v in ds):
         raise RuntimeError("dilation should be greater than zero")
@@ -34,7 +52,7 @@ def _validate_conv(input, weight, bias, dilation=1, output_padding=0, transposed
         raise RuntimeError(f"Only zero batch or zero channel inputs are supported, but got input shape: {list(input.shape)}")
 
 def _empty_batch_output(input, weight, bias, stride, padding, output_padding, dilation, transposed, ndim, groups=1):
-    if int(input.shape[0]) != 0 or not getattr(input, "is_cuda", False):
+    if input.shape[0] != 0 or not getattr(input, "is_cuda", False):
         return None
     st = stride if isinstance(stride, (tuple, list)) else (stride,) * ndim
     pd = padding if isinstance(padding, (tuple, list)) else (padding,) * ndim

@@ -2290,10 +2290,36 @@ def _assert_async(t, *args, **kwargs):
     return _check(_check_to_pybool(t), "torch._assert_async failed")
 
 
+_ASSERT_FAST = None
+
+
+def _init_assert_fast(overrides):
+    global _ASSERT_FAST
+    from ..cuda import api as _cuda_api
+    if overrides.has_torch_function is _cuda_api._has_torch_function:
+        _ASSERT_FAST = (
+            overrides,
+            _cuda_api._has_torch_function,
+            _cuda_api,
+            _cuda_api._torch_function_override,
+        )
+
+
 def _assert(condition, message):
+    if condition is True or condition is False:
+        fast = _ASSERT_FAST
+        if (fast is not None
+                and fast[0].has_torch_function is fast[1]
+                and fast[2]._torch_function_override is fast[3]):
+            if not condition:
+                raise AssertionError(message)
+            return
     target = get_install_context(jt).target_namespace
-    if type(condition) is not target.Tensor and target.overrides.has_torch_function((condition,)):
-        return target.overrides.handle_torch_function(_assert, (condition,), condition, message)
+    overrides = target.overrides
+    if _ASSERT_FAST is None:
+        _init_assert_fast(overrides)
+    if type(condition) is not target.Tensor and overrides.has_torch_function((condition,)):
+        return overrides.handle_torch_function(_assert, (condition,), condition, message)
     if not condition:
         raise AssertionError(message)
 
@@ -2419,6 +2445,8 @@ def install(ctx):
     g._check_tensor_all = _check_tensor_all
     g._check_with = _check_with
     g._check_tensor_all_with = _check_tensor_all_with
+    global _ASSERT_FAST
+    _ASSERT_FAST = None
     g._assert = _assert
     from ...fx.node import _side_effectful_functions
     _side_effectful_functions.update((_assert, _assert_async))
