@@ -48,6 +48,14 @@ from ._autograd_validation import (
     validate_grad_inputs,
     validate_outputs,
 )
+from . import _anomaly_mode
+from ._anomaly_mode import (
+    detect_anomaly,
+    is_anomaly_check_nan_enabled,
+    is_anomaly_enabled,
+    set_anomaly_enabled,
+    set_detect_anomaly,
+)
 from ._placeholder_context import _PlaceholderContext
 from . import profiler as _profiler
 from ..diagnostics import EXPECTED, swallowed
@@ -334,6 +342,8 @@ def function_grad(self, *grad_outputs):
         for g in grads:
             if g is not None and not isinstance(g, jt.Var):
                 raise RuntimeError(f"expected Variable or None (got {type(g).__name__})")
+        if _anomaly_mode._ACTIVE_CHECK_THREADS and _anomaly_mode.is_anomaly_check_active():
+            _anomaly_mode.check_function_backward_grads(bw_label, grads)
         return tuple(grads) if is_tuple else grads[0]
     if len(grads) > len(shapes):
         if any(g is not None for g in grads[len(shapes):]):
@@ -361,6 +371,8 @@ def function_grad(self, *grad_outputs):
             g, shapes[i], requires_grad=requires_grad,
             fn_name=fn_cls_name, input_index=tensor_index)
         tensor_index += 1
+    if _anomaly_mode._ACTIVE_CHECK_THREADS and _anomaly_mode.is_anomaly_check_active():
+        _anomaly_mode.check_function_backward_grads(bw_label, grads)
     return tuple(grads) if is_tuple else grads[0]
 
 
@@ -447,8 +459,19 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
         loss = _build_vjp_loss(outs, gos, create_graph=bool(create_graph),
                                allow_non_scalar_none=False)
         hook_results = _GradHookResults(ins, create_graph)
-        with _create_graph_scope(create_graph, hook_results):
-            with _backward_callbacks():
+        if _anomaly_mode._ACTIVE_CHECK_THREADS and _anomaly_mode.is_anomaly_check_active():
+            with _anomaly_mode.anomaly_backward_scope(outs) as detected_anomalies:
+                with _create_graph_scope(create_graph, hook_results), _backward_callbacks():
+                    if create_graph or _step_capture.active() or _step_capture.tracing():
+                        gs = list(jt.core.grad_optional(loss, ins, rg, True))
+                        prepared = False
+                    else:
+                        gs, prepared = jt.core._grad_optional_prepare(
+                            loss, ins, rg, False, hook_results)
+            if detected_anomalies:
+                _anomaly_mode.raise_if_anomaly_detected(detected_anomalies)
+        else:
+            with _create_graph_scope(create_graph, hook_results), _backward_callbacks():
                 if create_graph or _step_capture.active() or _step_capture.tracing():
                     gs = list(jt.core.grad_optional(loss, ins, rg, True))
                     prepared = False
@@ -716,8 +739,6 @@ class FunctionCtx:
 
 
 def once_differentiable(function): return function
-def set_detect_anomaly(*args, **kwargs): return contextlib.nullcontext()
-def detect_anomaly(*args, **kwargs): return contextlib.nullcontext()
 
 class record_function(_profiler.record_function):
     """``torch.autograd.profiler.record_function``: a named range in the trace."""

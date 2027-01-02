@@ -21,6 +21,8 @@ def _install_autograd(g, registry=None):
     for name in ("grad", "backward", "gradcheck", "gradgradcheck", "GradcheckError",
                  "set_detect_anomaly", "detect_anomaly"):
         setattr(autograd, name, getattr(api, name))
+    for name in ("is_anomaly_enabled", "is_anomaly_check_nan_enabled", "set_anomaly_enabled"):
+        setattr(g, name, getattr(api, name))
     g.autograd = autograd
     autograd.__path__ = getattr(autograd, "__path__", [])
     from .core import set_grad_enabled
@@ -54,7 +56,13 @@ def _install_autograd(g, registry=None):
                           "checks; GradcheckError mismatches. Forward-mode AD and batched gradients "
                           "raise NotImplementedError.")
     register_api_bindings(autograd, "torch.autograd", ("set_detect_anomaly", "detect_anomaly"),
-                          Fidelity.UNIMPLEMENTED, "Annotation-only scope; no anomaly detection.")
+                          Fidelity.APPROXIMATE,
+                          "Context manager and toggle tracking anomaly detection state and "
+                          "raising RuntimeError when backward nodes or custom Functions produce NaN.")
+    register_api_bindings(g, "torch",
+                          ("is_anomaly_enabled", "is_anomaly_check_nan_enabled", "set_anomaly_enabled"),
+                          Fidelity.APPROXIMATE,
+                          "Query and update autograd anomaly detection enabled and check_nan state.")
     register_api_bindings(profiler, "torch.autograd.profiler",
                           ("EventList", "profile", "record_function",
                            "kineto_available", "_is_profiler_enabled"),
