@@ -643,3 +643,64 @@ def test_f_relu_deleted_output_holder_still_detects_alias_mutation(device):
     alias.add_(1.0)
     with pytest.raises(RuntimeError, match="modified by an inplace operation"):
         torch.autograd.grad(loss, x)
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_f_relu_inplace_after_residual_add_takes_fastpath_and_preserves_alias_guards(device):
+    """Residual `x = bn(conv(inp)); x += shortcut; F.relu(x, inplace=True)` takes the C++ fast path
+    when private, matches non-inplace gradients, and still rejects when aliases exist."""
+    from jittor.compat.torch.installers.nn import functional as compat_F
+
+    rng = np.random.default_rng(77)
+    x_np = rng.standard_normal((4, 8, 8, 8)).astype(np.float32)
+    s_np = rng.standard_normal((4, 8, 8, 8)).astype(np.float32)
+
+    bn_ref = torch.nn.BatchNorm2d(8).to(device).train()
+    bn_fast = torch.nn.BatchNorm2d(8).to(device).train()
+    bn_fast.load_state_dict(bn_ref.state_dict())
+
+    # Reference non-inplace path
+    x_ref = torch.tensor(x_np, device=device, requires_grad=True)
+    s_ref = torch.tensor(s_np, device=device, requires_grad=True)
+    y_ref = F.relu(bn_ref(x_ref) + s_ref, inplace=False)
+    (y_ref * y_ref).sum().backward()
+
+    # In-place residual add + in-place ReLU must avoid _inplace_relu fallback
+    fallbacks = []
+    orig_ip = compat_F._inplace_relu
+    def _spy(inp, src, dispatched_value=None):
+        fallbacks.append(1)
+        return orig_ip(inp, src, dispatched_value)
+
+    compat_F._inplace_relu = _spy
+    try:
+        x_fast = torch.tensor(x_np, device=device, requires_grad=True)
+        s_fast = torch.tensor(s_np, device=device, requires_grad=True)
+        h = bn_fast(x_fast)
+        h += s_fast
+        y_fast = F.relu(h, inplace=True)
+        assert y_fast is h
+        (y_fast * y_fast).sum().backward()
+    finally:
+        compat_F._inplace_relu = orig_ip
+
+    assert fallbacks == [], "private residual `h += s; F.relu(h, inplace=True)` should stay on C++ fast path"
+    np.testing.assert_allclose(y_fast.detach().cpu().numpy(), y_ref.detach().cpu().numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(x_fast.grad.cpu().numpy(), x_ref.grad.cpu().numpy(), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(s_fast.grad.cpu().numpy(), s_ref.grad.cpu().numpy(), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(bn_fast.weight.grad.cpu().numpy(), bn_ref.weight.grad.cpu().numpy(), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(bn_fast.bias.grad.cpu().numpy(), bn_ref.bias.grad.cpu().numpy(), rtol=1e-4, atol=1e-4)
+
+    # Alias created before `+=` or after `+=` must preserve Torch alias & version-guard semantics
+    x_al = torch.tensor(x_np, device=device, requires_grad=True)
+    s_al = torch.tensor(s_np, device=device, requires_grad=True)
+    h_al = x_al * 2.0
+    h_al += s_al
+    det = h_al.detach()
+    y_al = F.relu(h_al, inplace=True)
+    np.testing.assert_allclose(det.cpu().numpy(), y_al.detach().cpu().numpy(), rtol=1e-6, atol=1e-6)
+    loss_al = y_al.sum()
+    det.add_(1.0)
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        loss_al.backward()
+

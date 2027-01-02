@@ -1828,9 +1828,53 @@ bool private_activation_input(VarHolder* target) {
             || !v->_outputs.empty() || v->grad_hook || graph_capture_active()
             || state_capture_active() || (runtime_flag_no_grad() && target->get_requires_grad()))
         return false;
-    if (v->autograd_alias && (v->autograd_alias.use_count() != 1
-            || v->autograd_alias->version.use_count() != 1 || v->autograd_alias->source))
-        return false;
+    if (v->autograd_alias) {
+        if (v->autograd_alias->version.use_count() != 1 || v->autograd_alias->source)
+            return false;
+        long alias_owners = 1;
+        // Prior in-place ops on this same private holder (e.g. `x += shortcut;
+        // x = relu_(x)`) transfer `autograd_alias` from an unheld, single-
+        // consumer input Var to the replacement Var. Count those private chain
+        // predecessors so residual `+=` + `relu_` stays on the fast path and
+        // preserves producer fusion offers (such as BN + Add + ReLU).
+        for (Var* cur = v; cur && alias_owners < v->autograd_alias.use_count(); ) {
+            Op* cur_op = cur->input();
+            if (!cur_op || !(cur_op->is_op(op_ids::binary()) || cur_op->is_op(op_ids::unary())))
+                break;
+            Var* prev = nullptr;
+            for (Var* in : cur_op->inputs()) {
+                if (in && in->autograd_alias == v->autograd_alias) {
+                    if (prev || in->holder || in->mem_ptr || in->is_finished()
+                            || in->grad_hook || in->_outputs.size() != 1
+                            || in->outputs().front() != cur_op)
+                        return false;
+                    auto prev_tok = in->peek_storage_version();
+                    if (prev_tok) {
+                        if (prev_tok->externally_visible.load(std::memory_order_relaxed))
+                            return false;
+                        long tok_owners = 1;
+                        for (const auto& saved : cur_op->saved_storage_versions)
+                            if (saved.token == prev_tok) ++tok_owners;
+                        for (Var* p = in; p; p = p->share_src) {
+                            if (p->peek_storage_version() == prev_tok) ++tok_owners;
+                            if (Op* p_op = p->input()) {
+                                for (const auto& saved : p_op->saved_storage_versions)
+                                    if (saved.token == prev_tok) ++tok_owners;
+                            }
+                        }
+                        if (prev_tok.use_count() != tok_owners)
+                            return false;
+                    }
+                    prev = in;
+                }
+            }
+            if (!prev) break;
+            ++alias_owners;
+            cur = prev;
+        }
+        if (v->autograd_alias.use_count() != alias_owners)
+            return false;
+    }
     if (!v->input() || v->liveness.forward.count() !=
             1 + (!v->input()->is_stop_grad() && v->input()->liveness.forward.active()))
         return false;
