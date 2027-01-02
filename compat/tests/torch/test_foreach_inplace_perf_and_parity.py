@@ -27,7 +27,7 @@ class TestForeachInplace:
         for name, args, kwargs in (
             ("add", ([y],), {"alpha": .375}), ("sub", ([y],), {"alpha": .123}),
             ("mul", ([y],), {}), ("div", ([y],), {}), ("div", (1.25,), {}),
-            ("addcmul", ([y], [z]), {"value": [.375]}),
+            ("addcmul", ([y], [z]), {"scalars": [.375]}),
             ("addcdiv", ([y], [z]), {"value": -.75}),
             ("lerp", ([y], .25), {}), ("lerp", ([y], [z]), {}),
             ("pow", ([y],), {}), ("pow", (1.005,), {}),
@@ -370,15 +370,25 @@ class TestForeachInplace:
         for name in ("addcmul", "addcdiv"):
             out_fn = getattr(torch, "_foreach_" + name)
             inp_fn = getattr(torch, "_foreach_" + name + "_")
+            s1d = torch.tensor([0.5, 0.25], device=device)
             expected = [_array(t) for t in out_fn(xs, t1, t2, [0.5, 0.25])]
             got_list = [_array(t) for t in out_fn(xs, t1, t2, scalars=[0.5, 0.25])]
-            got_tensor = [_array(t) for t in out_fn(xs, t1, t2, scalars=torch.tensor([0.5, 0.25], device=device))]
+            got_tensor = [_array(t) for t in out_fn(xs, t1, t2, scalars=s1d)]
+            got_pos_tensor = [_array(t) for t in out_fn(xs, t1, t2, s1d)]
             clones = [_ready(t.clone()) for t in xs]
-            assert inp_fn(clones, t1, t2, scalars=torch.tensor([0.5, 0.25], device=device)) is None
-            for e, gl, gt, c in zip(expected, got_list, got_tensor, clones):
+            assert inp_fn(clones, t1, t2, scalars=s1d) is None
+            clones_pos = [_ready(t.clone()) for t in xs]
+            assert inp_fn(clones_pos, t1, t2, s1d) is None
+            for e, gl, gt, gp, c, cp in zip(expected, got_list, got_tensor, got_pos_tensor, clones, clones_pos):
                 np.testing.assert_allclose(gl, e, rtol=1e-6, atol=1e-6)
                 np.testing.assert_allclose(gt, e, rtol=1e-6, atol=1e-6)
+                np.testing.assert_allclose(gp, e, rtol=1e-6, atol=1e-6)
                 np.testing.assert_allclose(_array(c), e, rtol=1e-6, atol=1e-6)
+                np.testing.assert_allclose(_array(cp), e, rtol=1e-6, atol=1e-6)
+            got_v0d = [_array(t) for t in out_fn(xs, t1, t2, value=torch.tensor(0.5, device=device))]
+            exp_v0d = [_array(t) for t in out_fn(xs, t1, t2, value=0.5)]
+            for e, gv in zip(exp_v0d, got_v0d):
+                np.testing.assert_allclose(gv, e, rtol=1e-6, atol=1e-6)
 
         ws = [_ready(torch.tensor([0.25, 0.5], device=device)), _ready(torch.tensor([0.5, 0.75], device=device))]
         lerp_exp = [_array(torch.lerp(a, b, w)) for a, b, w in zip(xs, t1, ws)]
@@ -406,6 +416,8 @@ class TestForeachInplace:
         with pytest.raises(TypeError):
             torch._foreach_mul_(xs, scalar=torch.ones(2, device=device))
         with pytest.raises(TypeError):
+            torch._foreach_mul(xs, scalar=torch.tensor(2.0, device=device, requires_grad=True))
+        with pytest.raises(TypeError):
             torch._foreach_mul_(xs, scalars=1.0)
         with pytest.raises(TypeError):
             torch._foreach_mul_(xs, scalars=[torch.tensor(1.0, device=device), torch.tensor(2.0, device=device)])
@@ -416,9 +428,21 @@ class TestForeachInplace:
         with pytest.raises(TypeError):
             torch._foreach_addcmul(xs, t1, t2, value=0.5, scalars=[0.5, 0.25])
         with pytest.raises(TypeError):
-            torch._foreach_addcmul(xs, t1, t2, scalars=0.5)
+            torch._foreach_addcmul(xs, t1, t2, [0.5, 0.25], value=0.5)
         with pytest.raises(TypeError):
+            torch._foreach_addcmul(xs, t1, t2, value=[0.5, 0.25])
+        with pytest.raises(TypeError):
+            torch._foreach_addcmul(xs, t1, t2, value=torch.tensor([0.5, 0.25], device=device))
+        with pytest.raises(TypeError):
+            torch._foreach_addcmul(xs, t1, t2, value=torch.tensor(0.5, device=device, requires_grad=True))
+        with pytest.raises(TypeError):
+            torch._foreach_addcmul(xs, t1, t2, scalars=0.5)
+        with pytest.raises(RuntimeError, match="dimension 1"):
             torch._foreach_addcmul(xs, t1, t2, scalars=torch.ones((2, 1), device=device))
+        with pytest.raises(RuntimeError, match="dimension 1"):
+            torch._foreach_addcmul(xs, t1, t2, scalars=torch.tensor(0.5, device=device))
+        with pytest.raises(RuntimeError, match="dimension 1"):
+            torch._foreach_addcmul(xs, t1, t2, torch.tensor(0.5, device=device))
         with pytest.raises(RuntimeError):
             torch._foreach_addcmul(xs, t1, t2, scalars=torch.ones(3, device=device))
         with pytest.raises(TypeError):
