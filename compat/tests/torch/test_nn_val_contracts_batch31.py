@@ -434,7 +434,8 @@ def test_standard_batchnorm_instance_sync_uses_global_population(monkeypatch):
     monkeypatch.setattr(jt.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(jt.distributed, "get_world_size", lambda group: 2)
     monkeypatch.setattr(jt.distributed, "all_reduce", lambda value, op, group: value * 2)
-    layer = nn.BatchNorm2d(3, sync=True)
+    layer = nn.BatchNorm2d(3)
+    layer.sync = True
     for shape in ((2, 3, 2, 2), (1, 3, 1, 1)):
         output = layer(torch.ones(shape))
         assert tuple(output.shape) == shape

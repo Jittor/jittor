@@ -14,6 +14,7 @@ from jittor._core.module import _WALK_CHILDREN
 def _is_stock_sequential_init(init):
     return (
         init is Sequential.__init__
+        or bool(getattr(init, "_is_stock_sequential_init", False))
         or (
             getattr(init, "__wrapped__", None) is Sequential.__init__
             and getattr(init, "native", None) in (Sequential, ModuleList)

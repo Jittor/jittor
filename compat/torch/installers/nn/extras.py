@@ -208,12 +208,117 @@ def _conv_transpose2d_execute(self, x, output_size=None):
     return type(self)._orig_ct2d_fn(self, x, output_size=output_size)
 
 
-def _layer_norm_init(self, *args, **kwargs):
-    type(self)._orig_ln_init(self, *args, **kwargs)
+def _layer_norm_init(
+    self,
+    normalized_shape,
+    eps=1e-5,
+    elementwise_affine=True,
+    bias=True,
+    device=None,
+    dtype=None,
+):
+    type(self)._orig_ln_init(
+        self,
+        normalized_shape,
+        eps=eps,
+        elementwise_affine=elementwise_affine,
+        bias=bias,
+        device=device,
+        dtype=dtype,
+    )
     if not self.elementwise_affine and self.weight is None and self.bias is None:
         from jittor._runtime.graph_replay import release_auto_replay
         self.execute = self._plain_layer_norm_execute
         release_auto_replay(self)
+
+
+_layer_norm_init.__qualname__ = "LayerNorm.__init__"
+
+
+def _instance_norm_torch_init(
+    self,
+    num_features,
+    eps=1e-5,
+    momentum=0.1,
+    affine=False,
+    track_running_stats=False,
+    device=None,
+    dtype=None,
+):
+    type(self)._orig_in_init(
+        self,
+        num_features,
+        eps,
+        momentum,
+        affine,
+        track_running_stats,
+        device,
+        dtype,
+    )
+
+
+_instance_norm_torch_init.__qualname__ = "_InstanceNorm.__init__"
+
+
+def _group_norm_torch_init(
+    self,
+    num_groups,
+    num_channels,
+    eps=1e-5,
+    affine=True,
+    device=None,
+    dtype=None,
+):
+    type(self)._orig_gn_init(
+        self, num_groups, num_channels, eps, affine, device, dtype
+    )
+
+
+_group_norm_torch_init.__qualname__ = "GroupNorm.__init__"
+
+
+def _multihead_attention_torch_init(
+    self,
+    embed_dim,
+    num_heads,
+    dropout=0.0,
+    bias=True,
+    add_bias_kv=False,
+    add_zero_attn=False,
+    kdim=None,
+    vdim=None,
+    batch_first=False,
+    device=None,
+    dtype=None,
+):
+    type(self)._orig_mha_init(
+        self,
+        embed_dim,
+        num_heads,
+        dropout=dropout,
+        bias=bias,
+        add_bias_kv=add_bias_kv,
+        add_zero_attn=add_zero_attn,
+        kdim=kdim,
+        vdim=vdim,
+        batch_first=batch_first,
+        device=device,
+        dtype=dtype,
+    )
+
+
+_multihead_attention_torch_init.__qualname__ = "MultiheadAttention.__init__"
+
+
+def _module_list_torch_init(self, modules=None):
+    if modules is None:
+        type(self)._orig_modulelist_init(self)
+    else:
+        type(self)._orig_modulelist_init(self, modules)
+
+
+_module_list_torch_init.__qualname__ = "ModuleList.__init__"
+_module_list_torch_init._is_stock_sequential_init = True
 
 
 def _consume_prefix_in_state_dict_if_present(state_dict, prefix):
@@ -858,6 +963,27 @@ def _install_nn_extras(nn, registry=None):
         ln_cls.__init__ = _layer_norm_init
         ln_cls.reset_parameters = _layer_norm_reset_parameters
         ln_cls._torch_plain_ln_patched = True
+
+    for _in_name in ("InstanceNorm", "InstanceNorm1d", "InstanceNorm2d", "InstanceNorm3d"):
+        _in_cls = getattr(nn, _in_name, None)
+        if _in_cls is not None and not hasattr(_in_cls, "_orig_in_init"):
+            _in_cls._orig_in_init = vars(_in_cls)["__init__"]
+            _in_cls.__init__ = _instance_norm_torch_init
+
+    gn_cls = getattr(nn, "GroupNorm", None)
+    if gn_cls is not None and not hasattr(gn_cls, "_orig_gn_init"):
+        gn_cls._orig_gn_init = vars(gn_cls)["__init__"]
+        gn_cls.__init__ = _group_norm_torch_init
+
+    mha_cls = getattr(nn, "MultiheadAttention", None)
+    if mha_cls is not None and not hasattr(mha_cls, "_orig_mha_init"):
+        mha_cls._orig_mha_init = vars(mha_cls)["__init__"]
+        mha_cls.__init__ = _multihead_attention_torch_init
+
+    ml_cls = getattr(nn, "ModuleList", None)
+    if ml_cls is not None and not hasattr(ml_cls, "_orig_modulelist_init"):
+        ml_cls._orig_modulelist_init = vars(ml_cls)["__init__"]
+        ml_cls.__init__ = _module_list_torch_init
 
     embedding_cls = getattr(nn, "Embedding", None)
     if (embedding_cls is not None and

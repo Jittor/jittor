@@ -47,13 +47,16 @@ def test_layer_initializer_fast_bind_parity_and_errors():
     emb_train = nn.Embedding(10, 4)
     assert emb_train.weight.requires_grad
 
-    # BatchNorm sync default vs explicit sync=True
+    # BatchNorm Torch-order positional contract and sync kwarg rejection
     bn_default = nn.BatchNorm2d(4)
     assert not hasattr(bn_default, "sync") and not bn_default._sync
     assert bn_default.num_batches_tracked is not None
     assert bn_default.num_batches_tracked.dtype == torch.int64
-    bn_sync = nn.BatchNorm2d(4, sync=True)
-    assert bn_sync.sync is True
+    with pytest.raises(TypeError, match="sync"):
+        nn.BatchNorm2d(4, sync=True)
+    bn_no_track = nn.BatchNorm2d(4, 1e-5, 0.1, True, False)
+    assert bn_no_track.training is True and bn_no_track.track_running_stats is False
+    assert bn_no_track.running_mean is None and bn_no_track.running_var is None
 
     # ConvTranspose padding_mode torch-only kwarg
     ct_ok = nn.ConvTranspose2d(4, 4, 3, padding_mode="zeros")
@@ -183,8 +186,9 @@ def test_layer_initializer_extract_init_options_direct_on_groupnorm_and_batchnor
     """P2-2: Directly exercise LayerInitializer._extract_init_options on GroupNorm & BatchNorm."""
     from jittor.compat.torch.nn_frontend import LayerInitializer
 
-    assert isinstance(vars(nn.GroupNorm)["__init__"], LayerInitializer)
-    assert isinstance(vars(nn.BatchNorm2d)["__init__"], LayerInitializer)
+    assert isinstance(nn.GroupNorm._orig_gn_init, LayerInitializer)
+    assert isinstance(nn.BatchNorm2d._orig_bn_init, LayerInitializer)
+    assert isinstance(vars(nn.Conv2d)["__init__"], LayerInitializer)
 
     # Positional dtype & device on GroupNorm(num_groups, num_channels, eps, affine, device, dtype)
     gn_pos = nn.GroupNorm(2, 4, 1e-5, True, "cpu", torch.float16)
@@ -199,10 +203,12 @@ def test_layer_initializer_extract_init_options_direct_on_groupnorm_and_batchnor
     with pytest.raises(TypeError):
         nn.GroupNorm(2, 4, 1e-5, True, "cpu", torch.float32, 999)
 
-    # BatchNorm2d positional sync=True vs default sync=False
-    bn_pos_sync = nn.BatchNorm2d(4, 1e-5, 0.1, True, True, True)
-    assert bn_pos_sync.sync is True
-    bn_kw_sync = nn.BatchNorm2d(4, sync=True)
-    assert bn_kw_sync.sync is True
+    # BatchNorm2d Torch positional device & dtype, plus unexpected sync/is_train rejection
+    bn_pos_dt = nn.BatchNorm2d(4, 1e-5, 0.1, True, True, "cpu", torch.float16)
+    assert bn_pos_dt.weight.dtype == torch.float16
+    assert bn_pos_dt.running_mean.dtype == torch.float16
+    assert not hasattr(bn_pos_dt, "sync")
+    with pytest.raises(TypeError):
+        nn.BatchNorm2d(4, sync=True)
     with pytest.raises(TypeError):
         nn.BatchNorm2d(4, 1e-5, eps=1e-4)
