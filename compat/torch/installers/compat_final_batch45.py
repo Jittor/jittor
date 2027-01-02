@@ -8,7 +8,7 @@ from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._core.var import device_scope_like
 from jittor.nn.functional.loss import _legacy_reduction
 from ..tensor_state import compatibility_owner
-from .._tf_fast import maybe_dispatch_unary_tf
+from .._tf_fast import maybe_dispatch_unary_method, maybe_dispatch_unary_tf
 from .autograd_func_batch44 import _tree_flatten, _tree_unflatten
 
 _FLOATING_NAMES = frozenset(("float16", "bfloat16", "float32", "float64"))
@@ -46,26 +46,149 @@ _DTYPE_LABELS = {
 }
 
 
-def frac_api(input, *, out=None):
-    """Module-level and method ``torch.frac`` with floating-dtype guard and ``out=``."""
-    handled, res = maybe_dispatch_unary_tf(frac_api, input, out=out, op_name="frac")
-    if handled:
-        return res
-    if not isinstance(input, jt.Var):
-        raise TypeError(
-            f"frac(): argument 'input' (position 1) must be Tensor, not {type(input).__name__}"
-        )
+def _frac_raw(input):
+    trunc_val = jt.ternary(input >= 0, jt.floor(input), jt.ceil(input))
+    return input - trunc_val
+
+
+class _Frac(jt.Function):
+    """Differentiable fractional part preserving ``FracBackward0``."""
+
+    def execute(self, x):
+        with jt.no_grad():
+            res = _frac_raw(x)
+        out = res.detach()
+        out.start_grad()
+        return out
+
+    def grad(self, grad_out):
+        return grad_out
+
+
+class _FracInplace(jt.Function):
+    """In-place fractional part preserving shared storage and ``FracBackward0``."""
+
+    def execute(self, destination):
+        output = destination._storage_data_alias()
+        with jt.no_grad():
+            res = _frac_raw(destination)
+            if not output._copy_view_into(res):
+                output._copy_into(res)
+        output.start_grad()
+        return output
+
+    def grad(self, grad_out):
+        return grad_out
+
+
+def _check_frac_dtype(input):
     dt = _dtype_name(input.dtype)
     if dt not in _FLOATING_NAMES:
         label = _DTYPE_LABELS.get(dt, dt)
-        raise NotImplementedError(f'"frac_cpu" not implemented for {label!r}')
-    trunc_val = jt.ternary(input >= 0, jt.floor(input), jt.ceil(input))
-    result = input - trunc_val
+        dev_type = getattr(getattr(input, "device", None), "type", "cpu") or "cpu"
+        raise NotImplementedError(f'"frac_{dev_type}" not implemented for {label!r}')
+    return dt
+
+
+def _frac_eval(input):
+    _check_frac_dtype(input)
+    if jt.flags.no_grad or not input.requires_grad:
+        return _frac_raw(input)
+    out = _Frac()(input)
+    out.__dict__["_torch_released_grad_fn_name"] = (int(out.id), "fn:_Frac")
+    return out
+
+
+def _frac_inplace_eval(self):
+    _check_frac_dtype(self)
+    try:
+        self._check_inplace_autograd()
+    except jt.JittorError as exc:
+        from .._autograd_graph import strip_jittor_fileline
+        raise RuntimeError(strip_jittor_fileline(str(exc))) from None
+    from .tensor.method_api import _ip
+    if jt.flags.no_grad or not self.requires_grad:
+        return _ip(self, _frac_raw(self), preserve_storage=True)
+    prev_id = int(self.id)
+    prev_ver = int(self._version)
+    is_view = self._is_view()
+    base_id = None
+    if is_view:
+        base = getattr(self, "_base", None)
+        if isinstance(base, jt.Var):
+            base_id = int(base.id)
+    if (
+        not is_view
+        and not getattr(self, "_is_meta", False)
+        and getattr(self, "_torch_data_owner", None) is None
+        and getattr(self, "_torch_unsafe_view_owner", None) is None
+        and (self._mem_ptr_now or self._shares_autograd_version())
+        and not (
+            jt.core._state_capture_active()
+            or jt.core.graph_capture_active()
+            or bool(getattr(jt.flags, "keep_graph", 0))
+        )
+    ):
+        if not self._mem_ptr_now:
+            self.sync(False, False)
+        result = _FracInplace()(self)
+        self._update_copy_result(result)
+        out = self
+    else:
+        recv = self._inplace_view_receiver() if is_view else None
+        src = self if recv is None else recv
+        out = _ip(self, _Frac()(src), preserve_storage=True)
+    out.__dict__["_torch_released_grad_fn_name"] = (int(out.id), "fn:_Frac")
+    from .._autograd_graph import record_inplace_mutation
+    record_inplace_mutation(prev_id, out, prev_ver, "FracBackward0")
+    if base_id is not None:
+        record_inplace_mutation(base_id, out, prev_ver, "FracBackward0")
+    return out
+
+
+def frac(*args, **kwargs):
+    """Module-level ``torch.frac(input, *, out=None)``."""
+    n = len(args)
+    if n == 1 and not kwargs:
+        input = args[0]
+        input_pos = True
+        out = None
+    else:
+        if n > 1:
+            raise TypeError(f"frac() takes 1 positional argument but {n} were given")
+        if n == 1:
+            if "input" in kwargs:
+                raise TypeError("frac() got multiple values for argument 'input'")
+            input = args[0]
+            input_pos = True
+        else:
+            if "input" not in kwargs:
+                raise TypeError('frac() missing 1 required positional arguments: "input"')
+            input = kwargs["input"]
+            input_pos = False
+        for k in kwargs:
+            if k != "input" and k != "out":
+                raise TypeError(f"frac() got an unexpected keyword argument {k!r}")
+        out = kwargs.get("out", None)
+    handled, res = maybe_dispatch_unary_tf(frac, input, out=out, op_name="frac")
+    if handled:
+        return res
+    if not isinstance(input, jt.Var):
+        pos = " (position 1)" if input_pos else ""
+        raise TypeError(
+            f"frac(): argument 'input'{pos} must be Tensor, not {type(input).__name__}"
+        )
+    if out is not None and not isinstance(out, jt.Var):
+        raise TypeError(
+            f"frac(): argument 'out' must be Tensor, not {type(out).__name__}"
+        )
+    dt = _check_frac_dtype(input)
+    if jt.flags.no_grad or not input.requires_grad:
+        result = _frac_raw(input)
+    else:
+        result = _Frac()(input)
+        result.__dict__["_torch_released_grad_fn_name"] = (int(result.id), "fn:_Frac")
     if out is not None:
-        if not isinstance(out, jt.Var):
-            raise TypeError(
-                f"frac(): argument 'out' must be Tensor, not {type(out).__name__}"
-            )
         out_dt = _dtype_name(out.dtype)
         if out_dt != dt:
             out_label = _DTYPE_LABELS.get(out_dt, out_dt)
@@ -90,9 +213,93 @@ def frac_api(input, *, out=None):
     return result
 
 
-def frac_inplace(self):
-    """In-place ``Tensor.frac_()``."""
-    return self.copy_(frac_api(self))
+def frac_(*args, **kwargs):
+    """Module-level in-place ``torch.frac_(input)``."""
+    n = len(args)
+    if n == 1 and not kwargs:
+        input = args[0]
+        input_pos = True
+    else:
+        if n > 1:
+            raise TypeError(f"frac_() takes 1 positional argument but {n} were given")
+        if n == 1:
+            if "input" in kwargs:
+                raise TypeError("frac_() got multiple values for argument 'input'")
+            input = args[0]
+            input_pos = True
+        else:
+            if "input" not in kwargs:
+                raise TypeError('frac_() missing 1 required positional arguments: "input"')
+            input = kwargs["input"]
+            input_pos = False
+        for k in kwargs:
+            if k != "input":
+                raise TypeError(f"frac_() got an unexpected keyword argument {k!r}")
+    handled, res = maybe_dispatch_unary_tf(frac_, input, op_name="frac_")
+    if handled:
+        return res
+    if not isinstance(input, jt.Var):
+        pos = " (position 1)" if input_pos else ""
+        raise TypeError(
+            f"frac_(): argument 'input'{pos} must be Tensor, not {type(input).__name__}"
+        )
+    return _frac_inplace_eval(input)
+
+
+def tensor_frac(*args, **kwargs):
+    """Method ``Tensor.frac()`` taking no arguments."""
+    if len(args) == 1 and not kwargs:
+        self = args[0]
+        if not isinstance(self, jt.Var):
+            raise TypeError(
+                f"descriptor 'frac' for 'torch._C.TensorBase' objects doesn't apply to a '{type(self).__name__}' object"
+            )
+        handled, res = maybe_dispatch_unary_method("frac", self)
+        if handled:
+            return res
+        return _frac_eval(self)
+    if not args:
+        raise TypeError("unbound method TensorBase.frac() needs an argument")
+    self = args[0]
+    if not isinstance(self, jt.Var):
+        raise TypeError(
+            f"descriptor 'frac' for 'torch._C.TensorBase' objects doesn't apply to a '{type(self).__name__}' object"
+        )
+    if kwargs:
+        raise TypeError("TensorBase.frac() takes no keyword arguments")
+    raise TypeError(f"TensorBase.frac() takes no arguments ({len(args) - 1} given)")
+
+
+tensor_frac.__name__ = "frac"
+
+
+def tensor_frac_(*args, **kwargs):
+    """In-place method ``Tensor.frac_()`` taking no arguments."""
+    if len(args) == 1 and not kwargs:
+        self = args[0]
+        if not isinstance(self, jt.Var):
+            raise TypeError(
+                f"descriptor 'frac_' for 'torch._C.TensorBase' objects doesn't apply to a '{type(self).__name__}' object"
+            )
+        handled, res = maybe_dispatch_unary_method("frac_", self)
+        if handled:
+            return res
+        return _frac_inplace_eval(self)
+    if not args:
+        raise TypeError("unbound method TensorBase.frac_() needs an argument")
+    self = args[0]
+    if not isinstance(self, jt.Var):
+        raise TypeError(
+            f"descriptor 'frac_' for 'torch._C.TensorBase' objects doesn't apply to a '{type(self).__name__}' object"
+        )
+    if kwargs:
+        raise TypeError("TensorBase.frac_() takes no keyword arguments")
+    raise TypeError(f"TensorBase.frac_() takes no arguments ({len(args) - 1} given)")
+
+
+tensor_frac_.__name__ = "frac_"
+frac_api = frac
+frac_inplace = tensor_frac_
 
 
 def _slice_axis(tensor, axis, slc):

@@ -623,8 +623,19 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
     def _run_backward_body():
         # Nested backward must not inherit an outer autograd.grad hook registry.
         _anom = _ag_mod._anomaly_mode
-        if _anom._ACTIVE_CHECK_THREADS and _anom.is_anomaly_check_active():
-            with _anom.anomaly_backward_scope((orig_self,)) as detected_anomalies:
+        try:
+            if _anom._ACTIVE_CHECK_THREADS and _anom.is_anomaly_check_active():
+                with _anom.anomaly_backward_scope((orig_self,)) as detected_anomalies:
+                    with _owner.jt.enable_grad(), _ag_mod._create_graph_scope(_cg, unrestricted=inputs is None):
+                        if _capturing_step:
+                            grads = _owner.jt.core.grad_optional(self, leaves, retain_graph)
+                            prepared = False
+                        else:
+                            grads, prepared = _owner.jt.core._grad_optional_prepare(
+                                self, leaves, retain_graph, create_graph)
+                if detected_anomalies:
+                    _anom.raise_if_anomaly_detected(detected_anomalies)
+            else:
                 with _owner.jt.enable_grad(), _ag_mod._create_graph_scope(_cg, unrestricted=inputs is None):
                     if _capturing_step:
                         grads = _owner.jt.core.grad_optional(self, leaves, retain_graph)
@@ -632,16 +643,12 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
                     else:
                         grads, prepared = _owner.jt.core._grad_optional_prepare(
                             self, leaves, retain_graph, create_graph)
-            if detected_anomalies:
-                _anom.raise_if_anomaly_detected(detected_anomalies)
-        else:
-            with _owner.jt.enable_grad(), _ag_mod._create_graph_scope(_cg, unrestricted=inputs is None):
-                if _capturing_step:
-                    grads = _owner.jt.core.grad_optional(self, leaves, retain_graph)
-                    prepared = False
-                else:
-                    grads, prepared = _owner.jt.core._grad_optional_prepare(
-                        self, leaves, retain_graph, create_graph)
+        except _owner.jt.JittorError as exc:
+            msg = str(exc)
+            if "modified by an inplace operation" in msg:
+                from ..._autograd_graph import format_inplace_version_error
+                raise RuntimeError(format_inplace_version_error(msg)) from None
+            raise
         # Flush all newly computed CUDA leaf gradients in one fused async batch
         # before per-parameter accumulation or post-accumulate hooks consume
         # them one by one (which would otherwise split backward into N tiny batches).

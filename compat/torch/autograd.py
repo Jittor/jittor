@@ -459,8 +459,19 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
         loss = _build_vjp_loss(outs, gos, create_graph=bool(create_graph),
                                allow_non_scalar_none=False)
         hook_results = _GradHookResults(ins, create_graph)
-        if _anomaly_mode._ACTIVE_CHECK_THREADS and _anomaly_mode.is_anomaly_check_active():
-            with _anomaly_mode.anomaly_backward_scope(outs) as detected_anomalies:
+        try:
+            if _anomaly_mode._ACTIVE_CHECK_THREADS and _anomaly_mode.is_anomaly_check_active():
+                with _anomaly_mode.anomaly_backward_scope(outs) as detected_anomalies:
+                    with _create_graph_scope(create_graph, hook_results), _backward_callbacks():
+                        if create_graph or _step_capture.active() or _step_capture.tracing():
+                            gs = list(jt.core.grad_optional(loss, ins, rg, True))
+                            prepared = False
+                        else:
+                            gs, prepared = jt.core._grad_optional_prepare(
+                                loss, ins, rg, False, hook_results)
+                if detected_anomalies:
+                    _anomaly_mode.raise_if_anomaly_detected(detected_anomalies)
+            else:
                 with _create_graph_scope(create_graph, hook_results), _backward_callbacks():
                     if create_graph or _step_capture.active() or _step_capture.tracing():
                         gs = list(jt.core.grad_optional(loss, ins, rg, True))
@@ -468,16 +479,12 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
                     else:
                         gs, prepared = jt.core._grad_optional_prepare(
                             loss, ins, rg, False, hook_results)
-            if detected_anomalies:
-                _anomaly_mode.raise_if_anomaly_detected(detected_anomalies)
-        else:
-            with _create_graph_scope(create_graph, hook_results), _backward_callbacks():
-                if create_graph or _step_capture.active() or _step_capture.tracing():
-                    gs = list(jt.core.grad_optional(loss, ins, rg, True))
-                    prepared = False
-                else:
-                    gs, prepared = jt.core._grad_optional_prepare(
-                        loss, ins, rg, False, hook_results)
+        except jt.JittorError as exc:
+            msg = str(exc)
+            if "modified by an inplace operation" in msg:
+                from ._autograd_graph import format_inplace_version_error
+                raise RuntimeError(format_inplace_version_error(msg)) from None
+            raise
     missing = [i for i, value in enumerate(gs) if value is None]
     if missing and materialize_grads:
         for i in missing:
@@ -586,9 +593,6 @@ class profile(_profiler.profile):
 
     def table(self, sort_by=None, row_limit=100, **kwargs):
         return self.key_averages().table(sort_by=sort_by, row_limit=row_limit, **kwargs)
-
-
-
 
 
 class Function(jt.Function):
@@ -733,9 +737,6 @@ class FunctionCtx:
     mark_non_differentiable = mark_non_differentiable
     saved_tensors = property(_saved_tensors)
     set_materialize_grads = set_materialize_grads
-
-
-
 
 
 def once_differentiable(function): return function

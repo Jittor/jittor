@@ -4,6 +4,7 @@ import abc
 from collections import OrderedDict
 from contextvars import ContextVar
 import itertools
+import re
 import threading
 import weakref
 
@@ -132,6 +133,8 @@ _INTERNAL_FN_NAME_MAP = {
     "_TorchReLU": "ReluBackward0",
     "Relu": "ReluBackward0",
     "_ScalarCube": "PowBackward0",
+    "_Frac": "FracBackward0",
+    "_FracInplace": "FracBackward0",
 }
 
 
@@ -444,6 +447,10 @@ def get_tensor_grad_fn(tensor):
     info = jt.core._grad_fn_info(tensor)
     if info is None:
         return None
+    if info[1] == "ReleasedBackward0" and state is not None:
+        hint = state.get("_torch_released_grad_fn_name")
+        if hint is not None and int(info[0]) == -2 - hint[0]:
+            info = (info[0], hint[1], info[2])
     node = _materialize_node_from_info(info)
     if state is not None:
         state["_torch_cached_grad_fn"] = node
@@ -659,6 +666,93 @@ class save_on_cpu(saved_tensors_hooks):
             return data.to(orig_dev, non_blocking=pin_memory) if pin_memory else data.to(orig_dev)
 
         super().__init__(_pack, _unpack)
+
+
+_JITTOR_FILELINE_RE = re.compile(r"\s+\([^()\s]+:\d+\)\s*$")
+_SAVED_VAR_ERR_RE = re.compile(r";\s*saved Var\s+(\d+)\s+read by\s+.*$")
+_INPLACE_MUTATION_RECORDS = OrderedDict()
+_INPLACE_MUTATION_LIMIT = 256
+_INPLACE_HINT = (
+    "Hint: enable anomaly detection to find the operation that failed to compute "
+    "its gradient, with torch.autograd.set_detect_anomaly(True, check_nan=False)."
+)
+_TORCH_TENSOR_TYPE_NAMES = {
+    "float32": "FloatTensor",
+    "float64": "DoubleTensor",
+    "float16": "HalfTensor",
+    "int64": "LongTensor",
+    "int32": "IntTensor",
+    "int16": "ShortTensor",
+    "int8": "CharTensor",
+    "uint8": "ByteTensor",
+    "bool": "BoolTensor",
+    "complex64": "ComplexFloatTensor",
+    "complex128": "ComplexDoubleTensor",
+}
+
+
+def strip_jittor_fileline(message):
+    """Strip trailing ``(file.cc:line)`` diagnostics emitted by Jittor C++ checks."""
+    return _JITTOR_FILELINE_RE.sub("", str(message)).strip()
+
+
+def _torch_tensor_type_tag(dtype_name, device_type):
+    if dtype_name == "bfloat16":
+        return "CUDABFloat16Type" if device_type == "cuda" else "CPUBFloat16Type"
+    suffix = _TORCH_TENSOR_TYPE_NAMES.get(dtype_name, "Tensor")
+    prefix = "torch.cuda." if device_type == "cuda" else "torch."
+    return f"{prefix}{suffix}"
+
+
+def record_inplace_mutation(prev_var_id, tensor, expected_ver, grad_fn_name=None):
+    """Record weak metadata for an in-place autograd write to format version errors."""
+    from jittor._core.dtypes import dtype_name as _dtype_name
+    dt = _dtype_name(tensor.dtype)
+    dev = getattr(getattr(tensor, "device", None), "type", "cpu")
+    type_tag = _torch_tensor_type_tag(dt, dev)
+    shape = [int(d) for d in tensor.shape]
+    gfn = getattr(tensor, "grad_fn", None)
+    fn_name = gfn.name() if gfn is not None else (grad_fn_name or "Backward0")
+    key = int(prev_var_id)
+    _INPLACE_MUTATION_RECORDS[key] = (
+        weakref.ref(tensor),
+        int(expected_ver),
+        type_tag,
+        shape,
+        fn_name,
+    )
+    _INPLACE_MUTATION_RECORDS.move_to_end(key)
+    while len(_INPLACE_MUTATION_RECORDS) > _INPLACE_MUTATION_LIMIT:
+        _INPLACE_MUTATION_RECORDS.popitem(last=False)
+
+
+def format_inplace_version_error(exc_msg):
+    """Normalize Jittor C++ saved-Var version mismatch errors to PyTorch phrasing."""
+    clean = strip_jittor_fileline(exc_msg)
+    match = _SAVED_VAR_ERR_RE.search(clean)
+    if match is not None:
+        rec = _INPLACE_MUTATION_RECORDS.get(int(match.group(1)))
+        if rec is not None:
+            ref, expected_ver, type_tag, shape, fn_name = rec
+            target = ref()
+            if target is not None:
+                cur_ver = int(target._version)
+                gfn = getattr(target, "grad_fn", None)
+                if gfn is not None:
+                    fn_name = gfn.name()
+                shape = [int(d) for d in target.shape]
+            else:
+                cur_ver = expected_ver + 1
+            return (
+                "one of the variables needed for gradient computation has been "
+                f"modified by an inplace operation: [{type_tag} {shape}], "
+                f"which is output 0 of {fn_name}, is at version {cur_ver}; "
+                f"expected version {expected_ver} instead. {_INPLACE_HINT}"
+            )
+        clean = _SAVED_VAR_ERR_RE.sub("", clean).strip()
+    if clean.endswith("."):
+        return f"{clean} {_INPLACE_HINT}"
+    return f"{clean}. {_INPLACE_HINT}"
 
 
 for _public_obj in (Node, saved_tensors_hooks, save_on_cpu, disable_saved_tensors_hooks):

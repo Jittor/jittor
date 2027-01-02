@@ -46,7 +46,7 @@ _ops("_grouped_mm", "",
 _ops("_has_compatible_shallow_copy_type", "", default='Tensor self, Tensor from')
 _ops("_int_mm", "default", default='Tensor self, Tensor mat2')
 _ops("_local_scalar_dense acosh angle asinh atanh bitwise_not_ ceil_ digamma erf_ erfinv exp_ "
-     "floor_ frac hardsigmoid_ hardswish_ i0 isneginf isposinf lgamma log1p_ log2_ log_ "
+     "floor_ frac frac_ hardsigmoid_ hardswish_ i0 isneginf isposinf lgamma log1p_ log2_ log_ "
      "neg_ reciprocal_ relu_ round_ rsqrt_ set_ sigmoid_ signbit silu_ sinc sqrt_ tanh_ "
      "trace view_as_complex view_as_real zero_", "default",
      default='Tensor self',
