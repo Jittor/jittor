@@ -227,8 +227,42 @@ def addcdiv(input, tensor1, tensor2, *, value=1, out=None):
     return res
 
 
-def broadcast_to(input, shape):
-    """Expand ``input`` to ``shape`` without copying, as Torch does."""
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
-    return input.expand(shape)
+_MISSING_SIZE = object()
+
+
+def broadcast_to(input, size=_MISSING_SIZE, **kwargs):
+    """Expand ``input`` to ``size`` without copying, as Torch does."""
+    if size is _MISSING_SIZE:
+        raise TypeError('broadcast_to() missing 1 required positional arguments: "size"')
+    if kwargs:
+        bad = next(iter(kwargs))
+        raise TypeError(f"broadcast_to() got an unexpected keyword argument {bad!r}")
+    if not isinstance(size, (tuple, list)):
+        raise TypeError(
+            f"broadcast_to(): argument 'size' (position 2) must be tuple of ints, not {type(size).__name__}"
+        )
+    return input.expand(size)
+
+
+def tensor_broadcast_to(self, *size, **kwargs):
+    """Expand ``self`` to ``size`` without copying, matching ``Tensor.broadcast_to``."""
+    if not size:
+        if "size" not in kwargs:
+            raise TypeError('broadcast_to() missing 1 required positional arguments: "size"')
+        target = kwargs.pop("size")
+        if kwargs:
+            bad = next(iter(kwargs))
+            raise TypeError(f"broadcast_to() got an unexpected keyword argument {bad!r}")
+        if not isinstance(target, (tuple, list)):
+            raise TypeError(
+                f"broadcast_to(): argument 'size' must be tuple of ints, not {type(target).__name__}"
+            )
+        return self.expand(target)
+    if "size" in kwargs:
+        raise TypeError("broadcast_to() got multiple values for argument 'size'")
+    if kwargs:
+        bad = next(iter(kwargs))
+        raise TypeError(f"broadcast_to() got an unexpected keyword argument {bad!r}")
+    if len(size) == 1 and isinstance(size[0], (tuple, list)):
+        return self.expand(size[0])
+    return self.expand(size)

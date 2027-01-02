@@ -43,12 +43,42 @@ def corrcoef(x, *args, **kwargs):
 def broadcast_shapes(*shapes):
     """Return Torch-compatible broadcasted shape metadata."""
     _owner = _get_owner()
-    norm = [
-        (int(shape),) if isinstance(shape, (int, _owner.np.integer))
-        else tuple(int(dim) for dim in shape)
-        for shape in shapes
-    ]
-    return _owner._TorchSize(_owner.np.broadcast_shapes(*norm)) if norm else _owner._TorchSize(())
+    norm = []
+    for shape in shapes:
+        if isinstance(shape, (int, _owner.np.integer)) and not isinstance(shape, bool):
+            s = (int(shape),)
+        elif isinstance(shape, (tuple, list, _owner.jt.NanoVector)):
+            s = tuple(shape)
+        else:
+            try:
+                s = tuple(shape)
+            except TypeError:
+                raise RuntimeError(
+                    f"Input shapes should be of type ints, a tuple of ints, or a list of ints, got {shape}"
+                )
+        for dim in s:
+            if isinstance(dim, (int, _owner.np.integer)) and not isinstance(dim, bool) and int(dim) < 0:
+                raise ValueError("Attempting to broadcast a dimension with negative length!")
+        norm.append(s)
+    if not norm:
+        return _owner._TorchSize(())
+    import builtins as _builtins
+    max_len = _builtins.max(len(s) for s in norm)
+    result = [1] * max_len
+    for arg_idx, s in enumerate(norm):
+        offset = max_len - len(s)
+        for i, dim in enumerate(s):
+            pos = offset + i
+            if result[pos] == 1:
+                result[pos] = dim
+            elif dim != 1 and dim != result[pos]:
+                neg_dim = pos - max_len
+                raise RuntimeError(
+                    f"Attempting to broadcast a dimension of length {dim} at {neg_dim}! "
+                    f"Mismatching argument at index {arg_idx} had {s}; "
+                    f"but expected shape should be broadcastable to {result}"
+                )
+    return _owner._TorchSize(tuple(int(d) for d in result))
 
 
 def _value_reduce(input, dim, keepdim, keepdims, axis, out, name):
