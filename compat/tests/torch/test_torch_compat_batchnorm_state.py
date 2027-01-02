@@ -135,3 +135,86 @@ class BatchNormState(unittest.TestCase):
         self.assertEqual(str(native.num_batches_tracked.dtype), "int32")
         self.assertIn("num_batches_tracked", frontend.state_dict())
         self.assertIsNot(type(native), type(frontend))
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("momentum", [0.1, None, 0.0, 1.0])
+@pytest.mark.parametrize("shape", [(4, 64, 16, 16), (4, 8, 64, 64), (4, 16, 12), (2, 8, 4, 4, 4)])
+@jt.flag_scope(backend_fallback="error")
+def test_cuda_fused_running_stats_matches_fp64_reference(momentum, shape):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    cls = {3: torch.nn.BatchNorm1d, 4: torch.nn.BatchNorm2d, 5: torch.nn.BatchNorm3d}[len(shape)]
+    c = shape[1]
+    layer = cls(c, momentum=momentum).cuda()
+    rng = np.random.default_rng(101 + len(shape) * 17 + (0 if momentum is None else int(momentum * 100)))
+    weight = rng.uniform(0.5, 1.5, c).astype("float32")
+    bias = rng.uniform(-0.3, 0.3, c).astype("float32")
+    with torch.no_grad():
+        layer.weight.copy_(torch.tensor(weight, device="cuda"))
+        layer.bias.copy_(torch.tensor(bias, device="cuda"))
+    ref_rm = np.zeros(c, dtype="float64")
+    ref_rv = np.ones(c, dtype="float64")
+    axes = (0,) + tuple(range(2, len(shape)))
+    count = int(np.prod([shape[a] for a in axes]))
+    for step in range(1, 5):
+        data = (rng.standard_normal(shape) + 0.25 * step).astype("float32")
+        x = torch.tensor(data, device="cuda", requires_grad=True)
+        out = layer(x)
+        out.sum().backward()
+        ref_x = data.astype("float64")
+        mean = ref_x.mean(axis=axes)
+        var = ref_x.var(axis=axes)
+        uvar = var * (count / (count - 1))
+        factor = 1.0 / step if momentum is None else float(momentum)
+        ref_rm = ref_rm + (mean - ref_rm) * factor
+        ref_rv = ref_rv + (uvar - ref_rv) * factor
+        assert layer.num_batches_tracked.item() == step
+        assert tuple(layer.num_batches_tracked.shape) == ()
+        assert layer.num_batches_tracked.dtype == torch.int64
+        np.testing.assert_allclose(layer.running_mean.cpu().numpy(), ref_rm, rtol=1e-5, atol=2e-6)
+        np.testing.assert_allclose(layer.running_var.cpu().numpy(), ref_rv, rtol=1e-5, atol=2e-6)
+
+
+@pytest.mark.cuda
+@jt.flag_scope(backend_fallback="error")
+def test_cuda_fused_running_stats_nhwc_functional_and_error_counter():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    rng = np.random.default_rng(2027)
+    # 1. Channels-last NHWC storage + fused running stats + ReLU fusion
+    layer = torch.nn.BatchNorm2d(16, momentum=0.2).cuda()
+    nhwc = rng.standard_normal((4, 8, 8, 16)).astype("float32")
+    x = torch.tensor(nhwc, device="cuda").permute(0, 3, 1, 2)
+    assert x.stride() == (8 * 8 * 16, 1, 8 * 16, 16)
+    y = torch.nn.functional.relu(layer(x))
+    y.sum().backward()
+    nchw = nhwc.transpose(0, 3, 1, 2).astype("float64")
+    mean = nchw.mean(axis=(0, 2, 3))
+    uvar = nchw.var(axis=(0, 2, 3)) * (256 / 255)
+    assert layer.num_batches_tracked.item() == 1
+    np.testing.assert_allclose(layer.running_mean.cpu().numpy(), 0.2 * mean, rtol=1e-5, atol=2e-6)
+    np.testing.assert_allclose(layer.running_var.cpu().numpy(), 0.8 + 0.2 * uvar, rtol=1e-5, atol=2e-6)
+
+    # 2. Functional batch_norm(training=True) with no num_batches_tracked
+    rm = torch.zeros(16, device="cuda")
+    rv = torch.ones(16, device="cuda")
+    w = torch.ones(16, device="cuda", requires_grad=True)
+    b = torch.zeros(16, device="cuda", requires_grad=True)
+    out_f = torch.nn.functional.batch_norm(
+        torch.tensor(nchw.astype("float32"), device="cuda"),
+        rm, rv, w, b, training=True, momentum=0.2,
+    )
+    out_f.sum().backward()
+    np.testing.assert_allclose(rm.cpu().numpy(), 0.2 * mean, rtol=1e-5, atol=2e-6)
+    np.testing.assert_allclose(rv.cpu().numpy(), 0.8 + 0.2 * uvar, rtol=1e-5, atol=2e-6)
+
+    # 3. Torch error contract: validation failure still increments num_batches_tracked
+    bad = torch.nn.BatchNorm2d(16).cuda()
+    with pytest.raises(ValueError, match="Expected more than 1 value per channel"):
+        bad(torch.ones((1, 16, 1, 1), device="cuda"))
+    assert bad.num_batches_tracked.item() == 1
+    with pytest.raises(RuntimeError, match="should contain"):
+        bad(torch.ones((2, 8, 4, 4), device="cuda"))
+    assert bad.num_batches_tracked.item() == 2
+
