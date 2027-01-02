@@ -350,6 +350,7 @@ _EXACT_OUT_DTYPE = frozenset((
     "relu", "gelu", "silu", "softmax", "log_softmax", "norm", "where",
     "amax", "amin", "argmax", "argmin", "index_select", "gather", "fill",
     "masked_fill", "clamp", "clamp_min", "clamp_max", "scatter", "addmm", "lerp",
+    "take_along_dim",
 ))
 # These generated out kernels use ATen's autograd fallback. A trainable
 # destination is invalid, but a trainable input fails only on backward.
@@ -450,6 +451,8 @@ def aten_eager_call(torch_mod, name, function, args, kwargs, overload="default")
         return tuple(_write_tensor_out(dest, value, name, inputs=args, exact_dtype=True)
                      for dest, value in zip(buffers, results))
     if kwargs.get("out") is not None:
+        if name == "take_along_dim":
+            return function(*args, **kwargs)
         from .installers.core import _out_without_derivative, _write_tensor_out
         inner_kw = dict(kwargs)
         out = inner_kw.pop("out")

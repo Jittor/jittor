@@ -6,7 +6,7 @@ from operator import index as _index_dim
 import numpy as np
 import jittor as jt
 from jittor._core.dtypes import dtype_name, var_dtype_name
-from ...dtype_metadata import _torch_cpp_type_name
+from ...dtype_metadata import _torch_cpp_type_name, _torch_scalar_type_name
 from ..factories import (_FLOAT_FILL_MAX, _SINT_FILL_BOUNDS, _UINT_FILL_BITS,
                          _check_scalar_int64_or_uint64_range)
 
@@ -18,22 +18,125 @@ _native_cuda = (jt.has_cuda and not getattr(jt.compiler, "has_rocm", False)
                 and not getattr(jt.compiler, "has_acl", False))
 
 
-def take_along_dim(input, indices, dim=None):
+def _arg_type_label(obj):
+    if isinstance(obj, np.ndarray):
+        return "numpy.ndarray"
+    return type(obj).__name__
+
+
+def _device_label(tensor):
+    if getattr(tensor, "_is_meta", False):
+        return "meta"
+    kind, idx = _device_key(tensor)
+    return f"cuda:{idx}" if kind == "cuda" else kind
+
+
+def take_along_dim(input, indices, dim=None, *, out=None):
     """Gather values after broadcasting input and indices outside ``dim``."""
-    from . import (
-        jt,
-    )
+    from . import jt
+    from jittor._core.var import device_scope_like
+    from ..cuda.api import _handle_torch_function, _has_torch_function_variadic
+
+    rel = (input, indices) if out is None else (input, indices, out)
+    if _has_torch_function_variadic(*rel):
+        if out is None:
+            return _handle_torch_function(take_along_dim, rel, input, indices, dim)
+        return _handle_torch_function(take_along_dim, rel, input, indices, dim, out=out)
+
+    if not isinstance(input, jt.Var):
+        raise TypeError(
+            "take_along_dim(): argument 'input' (position 1) must be Tensor, "
+            f"not {_arg_type_label(input)}"
+        )
+    if not isinstance(indices, jt.Var):
+        raise TypeError(
+            "take_along_dim(): argument 'indices' (position 2) must be Tensor, "
+            f"not {_arg_type_label(indices)}"
+        )
+    if out is not None and not isinstance(out, jt.Var):
+        raise TypeError(
+            f"take_along_dim(): argument 'out' must be Tensor, not {_arg_type_label(out)}"
+        )
+
+    if _device_key(input) != _device_key(indices):
+        raise RuntimeError(
+            f"Expected tensor to have {_device_label(input)} Device, "
+            f"but got tensor with {_device_label(indices)} Device "
+            "(while checking arguments for torch.take_along_dim():)"
+        )
+    if out is not None and _device_key(out) != _device_key(input):
+        raise RuntimeError(
+            f"Expected tensor to have {_device_label(input)} Device, "
+            f"but got tensor with {_device_label(out)} Device "
+            "(while checking arguments for torch.take_along_dim():)"
+        )
+
+    def _validate_out():
+        from ..core import _check_out_autograd
+        _check_out_autograd("gather", out, inputs=(input, indices))
+        in_dn = var_dtype_name(input)
+        out_dn = var_dtype_name(out)
+        if out_dn != in_dn:
+            raise RuntimeError(
+                f"Expected out tensor to have dtype {_torch_cpp_type_name(in_dn)}, "
+                f"but got {_torch_cpp_type_name(out_dn)} instead"
+            )
+
+    def _finish_out(res, orig_inputs):
+        from ..core import _write_tensor_out
+        return _write_tensor_out(
+            out, res, "gather", inputs=orig_inputs, exact_dtype=True
+        )
+
     if dim is None:
-        return jt.gather(input.reshape(-1), 0, indices.reshape(-1))
-    d = dim % input.ndim
-    if indices.ndim != input.ndim:
+        if var_dtype_name(indices) not in ("int32", "int64"):
+            raise RuntimeError("gather(): Expected dtype int32/int64 for index")
+        if out is not None:
+            _validate_out()
+        result = jt.gather(input.reshape(-1), 0, indices.reshape(-1))
+        if out is not None:
+            return _finish_out(result, (input, indices))
+        return result
+
+    if isinstance(dim, bool):
+        raise TypeError("take_along_dim(): argument 'dim' must be int, not bool")
+    if not isinstance(dim, int):
+        try:
+            dim = _index_dim(dim)
+        except TypeError:
+            raise TypeError(
+                f"take_along_dim(): argument 'dim' must be int, not {type(dim).__name__}"
+            ) from None
+
+    rank = input.ndim
+    if rank == 0:
+        if dim in (0, -1):
+            raise IndexError("Dimension specified as 0 but tensor has no dimensions")
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [-1, 0], but got {dim})"
+        )
+    if dim < -rank or dim >= rank:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-rank}, {rank - 1}], but got {dim})"
+        )
+    d = dim + rank if dim < 0 else dim
+
+    idx_dn = var_dtype_name(indices)
+    if idx_dn != "int64":
+        raise RuntimeError(
+            "torch.take_along_dim(): dtype of indices should be Long "
+            f"but got {_torch_scalar_type_name(idx_dn)}"
+        )
+
+    if indices.ndim != rank:
         raise RuntimeError(
             f"take_along_dim expects input and indices to have the same number of dimensions, "
-            f"got {input.ndim} and {indices.ndim}"
+            f"got {rank} and {indices.ndim}"
         )
+
     in_target = list(input.shape)
     idx_target = list(indices.shape)
-    for axis in range(input.ndim):
+    for axis in range(rank):
         if axis == d:
             continue
         a_sz, b_sz = int(input.shape[axis]), int(indices.shape[axis])
@@ -49,11 +152,25 @@ def take_along_dim(input, indices, dim=None):
             )
         in_target[axis] = out_sz
         idx_target[axis] = out_sz
+
+    if out is not None:
+        _validate_out()
+
+    orig_input, orig_indices = input, indices
+    axis_len = int(input.shape[d])
+    if axis_len > 0 and int(indices.numel()) > 0 and not getattr(indices, "_is_meta", False):
+        with device_scope_like(input, prefer_reference=True):
+            indices = jt.where(indices < 0, indices + axis_len, indices)
+
     if list(input.shape) != in_target:
         input = jt.broadcast(input, in_target)
     if list(indices.shape) != idx_target:
         indices = jt.broadcast(indices, idx_target)
-    return jt.gather(input, d, indices)
+
+    result = jt.gather(input, d, indices)
+    if out is not None:
+        return _finish_out(result, (orig_input, orig_indices))
+    return result
 
 
 def _device_key(tensor):
@@ -402,13 +519,40 @@ def index_copy(input, dim, index, source):
     from . import (
         jt,
     )
+    if isinstance(dim, bool):
+        raise TypeError(
+            "index_copy() received an invalid combination of arguments - "
+            "dim must be int, not bool"
+        )
+    if not isinstance(dim, int):
+        try:
+            dim = _index_dim(dim)
+        except TypeError:
+            raise TypeError(
+                "index_copy() received an invalid combination of arguments - "
+                f"dim must be int, not {type(dim).__name__}"
+            ) from None
     result = input.clone()
-    d = dim % result.ndim
+    rank = result.ndim
+    if rank == 0:
+        if dim not in (0, -1):
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [-1, 0], but got {dim})"
+            )
+        idx = index if isinstance(index, jt.Var) else jt.array(index)
+        if int(idx.numel()) > 0:
+            return source.reshape(()).cast(result.dtype).clone()
+        return result
+    if dim < -rank or dim >= rank:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-rank}, {rank - 1}], but got {dim})"
+        )
+    d = dim + rank if dim < 0 else dim
     idx = index if isinstance(index, jt.Var) else jt.array(index)
     if d == 0:
         result[idx] = source
     else:
-        slices = [slice(None)] * result.ndim
+        slices = [slice(None)] * rank
         slices[d] = idx
         result[tuple(slices)] = source
     return result
