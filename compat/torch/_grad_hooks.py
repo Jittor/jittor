@@ -215,9 +215,7 @@ def _vjp_term(out, weight, *, create_graph, allow_non_scalar_none=False):
     if weight is None:
         if not allow_non_scalar_none and isinstance(out, jt.Var) and out.numel() != 1:
             raise RuntimeError(
-                "grad can be implicitly created only for scalar outputs "
-                "(got output shape(s) %s); pass grad_outputs="
-                % str(tuple(out.shape)))
+                "grad can be implicitly created only for scalar outputs")
         if out_complex:
             raise RuntimeError(
                 "grad can be implicitly created only for real scalar outputs, "
@@ -227,7 +225,7 @@ def _vjp_term(out, weight, *, create_graph, allow_non_scalar_none=False):
         return out if out.ndim == 0 else out.sum()
     if not isinstance(weight, jt.Var):
         raise TypeError(
-            "grad_outputs must contain Tensors or None, got %s"
+            "gradients can be either Tensors or None, but got %s"
             % type(weight).__name__)
     w_complex = _is_complex_var(weight)
     if out_complex and not w_complex:
@@ -279,9 +277,9 @@ def _build_vjp_loss(outs, gos, *, create_graph, allow_non_scalar_none=False):
             for o in outs
         ]
     else:
-        if len(gos) != len(outs):
+        if len(gos) < len(outs):
             raise RuntimeError(
-                "got %d grad_outputs for %d outputs" % (len(gos), len(outs)))
+                "got %d tensors and %d gradients" % (len(outs), len(gos)))
         terms = [
             _vjp_term(o, w, create_graph=create_graph,
                       allow_non_scalar_none=allow_non_scalar_none)

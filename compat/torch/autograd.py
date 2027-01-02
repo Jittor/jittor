@@ -7,6 +7,7 @@ import contextlib
 import inspect
 from typing import Callable, Deque
 import threading
+import warnings
 from collections import deque
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
@@ -36,6 +37,16 @@ from ._grad_hooks import (
     _rebind_save_for_backward_tensors,
     _sum_grad_to,
     _vjp_term,
+)
+from ._autograd_validation import (
+    UNUSED_TENSOR_ERR,
+    as_tensor_list as _as_list,
+    check_output_grad_edges,
+    pair_grad_outputs,
+    validate_backward_inputs,
+    validate_batched_grad_outputs,
+    validate_grad_inputs,
+    validate_outputs,
 )
 from ._placeholder_context import _PlaceholderContext
 from . import profiler as _profiler
@@ -353,14 +364,6 @@ def function_grad(self, *grad_outputs):
     return tuple(grads) if is_tuple else grads[0]
 
 
-def _as_list(x):
-    if isinstance(x, jt.Var):
-        return [x]
-    return list(x)
-
-
-
-
 def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
          create_graph=False, only_inputs=True, allow_unused=None,
          is_grads_batched=False, materialize_grads=False):
@@ -368,60 +371,40 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
     # input. jittor's jt.grad takes a single scalar loss; when several
     # outputs (or grad_outputs weights) are given, reduce them to one scalar
     # via sum(grad_outputs * output), matching torch's vector-Jacobian product.
-    outs = _as_list(outputs)
-    ins = _as_list(inputs)
-    if any(not o._has_gradient_edge() for o in outs):
-        raise RuntimeError("element 0 of tensors does not require grad and does not have a grad_fn")
-    for inp in ins:
-        if not isinstance(inp, jt.Var) or not getattr(inp, "requires_grad", False):
-            raise RuntimeError("One of the differentiated Tensors does not require grad")
-    # torch keeps these two separate: retain_graph decides whether the graph
-    # survives the call, create_graph decides whether the RETURNED grads are
-    # themselves differentiable. Folding create_graph into retain_graph made
-    # create_graph=False still hand back differentiable tensors.
-    rg = bool(create_graph) if retain_graph is None else bool(retain_graph)
+    if not only_inputs:
+        warnings.warn(
+            "only_inputs argument is deprecated and is ignored now (defaults to True). "
+            "To accumulate gradient for other parts of the graph, please use "
+            "torch.autograd.backward.",
+            FutureWarning,
+            stacklevel=2,
+        )
     if materialize_grads and allow_unused is False:
         raise ValueError(
             "Expected allow_unused to be True or not passed when "
             "materialize_grads=True, but got: allow_unused=False.")
     allow_unused = bool(materialize_grads) if allow_unused is None \
         else bool(allow_unused)
+    outs = _as_list(outputs)
+    validate_outputs(outs)
+    ins = _as_list(inputs)
+    validate_grad_inputs(ins)
+    check_output_grad_edges(outs)
+    # torch keeps these two separate: retain_graph decides whether the graph
+    # survives the call, create_graph decides whether the RETURNED grads are
+    # themselves differentiable. Folding create_graph into retain_graph made
+    # create_graph=False still hand back differentiable tensors.
+    rg = bool(create_graph) if retain_graph is None else bool(retain_graph)
     if is_grads_batched:
-        if grad_outputs is None:
-            raise RuntimeError(
-                "grad_outputs must be provided when is_grads_batched=True")
-        batched_gos = _as_list(grad_outputs)
-        if len(batched_gos) != len(outs):
-            raise RuntimeError(
-                "got %d grad_outputs for %d outputs" % (len(batched_gos), len(outs)))
-        batch_size = None
-        norm_gos = []
-        for o, w in zip(outs, batched_gos):
-            if w is None:
-                raise RuntimeError(
-                    "grad_outputs cannot contain None when is_grads_batched=True")
-            if not isinstance(w, jt.Var):
-                raise TypeError(
-                    "grad_outputs must contain Tensors when is_grads_batched=True, got %s"
-                    % type(w).__name__)
-            w_var = w
-            if w_var.ndim < 1 or tuple(w_var.shape[1:]) != tuple(o.shape):
-                raise RuntimeError(
-                    "Mismatch in batched grad_output shape %s for output shape %s"
-                    % (tuple(w_var.shape), tuple(o.shape)))
-            if batch_size is None:
-                batch_size = int(w_var.shape[0])
-            elif int(w_var.shape[0]) != batch_size:
-                raise RuntimeError(
-                    "All batched grad_outputs must share the same batch size")
-            norm_gos.append(w_var)
+        batch_size, norm_gos = validate_batched_grad_outputs(
+            outs, grad_outputs, _is_complex_var)
         per_batch = []
         for idx in range(batch_size):
             slice_gos = [w[idx] for w in norm_gos]
             per_batch.append(grad(
                 outs, ins, grad_outputs=slice_gos,
                 retain_graph=(True if idx + 1 < batch_size else rg),
-                create_graph=create_graph, only_inputs=only_inputs,
+                create_graph=create_graph, only_inputs=True,
                 allow_unused=True, is_grads_batched=False,
                 materialize_grads=False))
         torch_ns = get_install_context(jt).target_namespace
@@ -439,9 +422,7 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
                 if materialize_grads:
                     stacked.append(_materialized_zero_like(inp, create_graph))
                 elif not allow_unused:
-                    raise RuntimeError(
-                        "One of the differentiated Tensors appears to not have been "
-                        "used in the graph. Set allow_unused=True if this is desired.")
+                    raise RuntimeError(UNUSED_TENSOR_ERR)
                 else:
                     stacked.append(None)
             else:
@@ -455,7 +436,13 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
                     s.stop_grad()
                 stacked.append(s)
         return tuple(stacked)
-    gos = None if grad_outputs is None else _as_list(grad_outputs)
+    gos = pair_grad_outputs(outs, grad_outputs)
+    if not outs:
+        if materialize_grads:
+            return tuple(_materialized_zero_like(inp, create_graph) for inp in ins)
+        if allow_unused:
+            return tuple(None for _ in ins)
+        raise RuntimeError(UNUSED_TENSOR_ERR)
     with jt.enable_grad():
         loss = _build_vjp_loss(outs, gos, create_graph=bool(create_graph),
                                allow_non_scalar_none=False)
@@ -473,9 +460,7 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
         for i in missing:
             gs[i] = _materialized_zero_like(ins[i], create_graph)
     elif missing and not allow_unused:
-        raise RuntimeError(
-            "One of the differentiated Tensors appears to not have been "
-            "used in the graph. Set allow_unused=True if this is desired.")
+        raise RuntimeError(UNUSED_TENSOR_ERR)
     # Native preparation already stopped the results (detaching aliases)
     # when all dtypes matched. Materialized zeros are stopped above too.
     if prepared:
@@ -513,30 +498,39 @@ from .grad import (  # noqa: E402, F401
 
 
 def backward(tensors, grad_tensors=None, retain_graph=None,
-             create_graph=False, inputs=None):
+             create_graph=False, grad_variables=None, inputs=None):
     # torch.autograd.backward(tensors, ...) accumulates grads into leaf
     # .grad in a single backward traversal so hooks fire once and
     # retain_graph=False can differentiate multiple roots together.
+    if grad_variables is not None:
+        warnings.warn(
+            "`grad_variables` is deprecated. Use `grad_tensors` instead.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        if grad_tensors is not None:
+            raise RuntimeError(
+                "`grad_tensors` and `grad_variables` (deprecated) arguments both "
+                "passed to `backward()`. Please only use `grad_tensors`."
+            )
+        grad_tensors = grad_variables
+    req_inputs = validate_backward_inputs(inputs)
     ts = _as_list(tensors)
+    validate_outputs(ts)
     if not ts:
         return None
-    gts = None if grad_tensors is None else _as_list(grad_tensors)
-    if gts is not None and len(gts) != len(ts):
-        raise RuntimeError(
-            "got %d grad_tensors for %d tensors" % (len(gts), len(ts)))
+    gts = pair_grad_outputs(ts, grad_tensors)
     if len(ts) == 1:
         gt = None if gts is None else gts[0]
         ts[0].backward(gradient=gt, retain_graph=retain_graph,
-                       create_graph=create_graph, inputs=inputs)
+                       create_graph=create_graph, inputs=req_inputs)
         return None
-    if any(not t.requires_grad or not t._has_gradient_edge() for t in ts):
-        raise RuntimeError(
-            "element 0 of tensors does not require grad and does not have a grad_fn")
+    check_output_grad_edges(ts, require_requires_grad=True)
     with jt.enable_grad():
         loss = _build_vjp_loss(ts, gts, create_graph=bool(create_graph),
                                allow_non_scalar_none=False)
     get_install_context(jt).target_namespace.Tensor.backward(
-        loss, retain_graph=retain_graph, create_graph=create_graph, inputs=inputs)
+        loss, retain_graph=retain_graph, create_graph=create_graph, inputs=req_inputs)
     return None
 
 

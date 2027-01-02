@@ -401,7 +401,7 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
     else:
         if not isinstance(gradient, _NativeVar):
             raise TypeError(
-                "Tensor.backward() expected Tensor or None for gradient, got %s"
+                "gradients can be either Tensors or None, but got %s"
                 % type(gradient).__name__)
         grad_complex = _dtype_name(gradient.dtype).startswith("complex")
         if self_complex and not grad_complex:
@@ -545,16 +545,10 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
         else:
             _owner._torch_prune_leaf_registry()
     if inputs is not None:
-        req_inputs = [inputs] if isinstance(inputs, _NativeVar) else list(inputs)
-        if not req_inputs:
-            raise RuntimeError("grad inputs cannot be empty")
+        from ..._autograd_validation import validate_backward_inputs
+        req_inputs = validate_backward_inputs(inputs)
         leaf_map = {}
         for target in req_inputs:
-            if not isinstance(target, _NativeVar):
-                raise TypeError("backward inputs must be Tensors")
-            if not target.requires_grad:
-                raise RuntimeError(
-                    "One of the differentiated Tensors does not require grad")
             leaf_map.setdefault(id(target), target)
         opt_ids &= set(leaf_map)
         retained_ids &= set(leaf_map)
