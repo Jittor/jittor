@@ -159,6 +159,27 @@ def test_missing_resource_raises_reader_error():
             importer.load_text("pkg", "absent")
 
 
+def test_missing_zip_record_for_manifest_entry_raises_reader_error():
+    from jittor.compat import diagnostics
+
+    manifest = {
+        "format": "jittor-torch-package-1",
+        "entries": [
+            {"package": "pkg", "resource": "ghost", "kind": "binary",
+             "path": "data/pkg/ghost"},
+        ],
+    }
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("version", "jittor-torch-package-1")
+        archive.writestr("manifest.json", json.dumps(manifest))
+    diagnostics.clear()
+    with _roundtrip(buffer) as importer:
+        with pytest.raises(RuntimeError, match="failed locating file pkg/ghost"):
+            importer.load_binary("pkg", "ghost")
+    assert diagnostics.records() == []
+
+
 def test_code_packaging_raises_a_named_not_implemented_error():
     buffer = io.BytesIO()
     with package.PackageExporter(buffer) as exporter:
