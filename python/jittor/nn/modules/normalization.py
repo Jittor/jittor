@@ -123,8 +123,12 @@ class BatchNorm(Module):
                 sync = dist.is_initialized() and dist.get_world_size(
                     getattr(self, "process_group", None)) > 1
             # Torch counts the batch before functional validation, even on error.
-            if self.is_train and self.track_running_stats and self.num_batches_tracked is not None:
-                self.num_batches_tracked.update(self.num_batches_tracked + 1)
+            # Defer the counter bump across the valid training path so the fused
+            # CUDA statistics kernel can update it together with running_mean/var.
+            count_batch = (
+                self.is_train and self.track_running_stats
+                and self.num_batches_tracked is not None
+            )
             batch_stats = self.is_train or (self.running_mean is None and self.running_var is None)
             if not batch_stats:
                 if self.running_mean is None:
@@ -134,11 +138,15 @@ class BatchNorm(Module):
             # Synchronized statistics cover all ranks, so a local singleton is valid.
             shape = x.shape
             if batch_stats and not sync and shape[0] == 1 and all(size == 1 for size in shape[2:]):
+                if count_batch:
+                    self.num_batches_tracked.update(self.num_batches_tracked + 1)
                 raise ValueError(
                     "Expected more than 1 value per channel when training, "
                     f"got input size torch.Size({list(shape)})"
                 )
             if x.numel() == 0:
+                if count_batch:
+                    self.num_batches_tracked.update(self.num_batches_tracked + 1)
                 empty = None
                 for parameter in (self.weight, self.bias):
                     if parameter is not None:
@@ -146,10 +154,13 @@ class BatchNorm(Module):
                         empty = term if empty is None else empty + term
                 return x.clone() if empty is None else x + empty.cast(x.dtype)
             if channels is not None and shape[1] != channels:
+                if count_batch:
+                    self.num_batches_tracked.update(self.num_batches_tracked + 1)
                 for name in ("running_mean", "running_var", "weight", "bias"):
                     if getattr(self, name) is not None:
                         raise RuntimeError(f"{name} should contain {shape[1]} elements not {channels}")
         else:
+            count_batch = False
             _check_batch_norm_input(x, channels, type(self).__name__)
             batch_stats = (self.is_train or not self.track_running_stats
                            or self.running_mean is None or self.running_var is None)
@@ -164,6 +175,7 @@ class BatchNorm(Module):
         weight = self.weight if self.weight is not None else 1.0
         bias = self.bias if self.bias is not None else 0.0
         total_count = None
+        stats_updated = False
         if sync:
             from ..functional.normalization import (
                 _affine,
@@ -177,11 +189,17 @@ class BatchNorm(Module):
             xhat = _bn_normalize(x_stats, xmean, xvar, dims, self.eps)
             norm_x = _cast_half_output(_affine(xhat, weight, bias, x.shape[1], x.ndim), x)
         else:
-            norm_x, xmean, xvar = _batch_norm_train(
-                x, dims, weight, bias, self.eps, sync=False
+            running_stats = (
+                (self.running_mean, self.running_var, self.momentum, self.num_batches_tracked)
+                if (self.is_train and self.track_running_stats) else None
             )
-        if self.is_train and self.track_running_stats:
-            if not torch_bn and self.num_batches_tracked is not None:
+            norm_x, xmean, xvar, stats_updated = _batch_norm_train(
+                x, dims, weight, bias, self.eps, sync=False,
+                running_stats=running_stats,
+                return_updated=True,
+            )
+        if self.is_train and self.track_running_stats and not stats_updated:
+            if self.num_batches_tracked is not None:
                 self.num_batches_tracked.update(self.num_batches_tracked + 1)
             if self.momentum is None:
                 exp_avg_factor = (

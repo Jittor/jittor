@@ -192,8 +192,10 @@ def _update_running_stat(buf, target, momentum):
     buf.update(updated)
 
 
-def _batch_norm_train(x, dims, weight, bias, eps, sync=False, process_group=None):
-    """Training-mode batch norm. Returns ``(y, mean, var)``.
+def _batch_norm_train(x, dims, weight, bias, eps, sync=False, process_group=None,
+                      running_stats=None, return_updated=False):
+    """Training-mode batch norm. Returns ``(y, mean, var)`` (or
+    ``(y, mean, var, stats_updated)`` when ``return_updated=True``).
 
     The single body behind ``nn.BatchNorm.execute`` and
     ``nn.functional.batch_norm(training=True)``; the caller decides what to do
@@ -205,15 +207,19 @@ def _batch_norm_train(x, dims, weight, bias, eps, sync=False, process_group=None
         if statistics_provider is not None:
             fast = statistics_provider(x, weight, bias, eps)
             if fast is not None:
-                return fast
+                return (*fast, False) if return_updated else fast
     input_dtype = _jittor_dtype_name(x.dtype)
     if (_amp_prefers_half() and torch_autocast_active_for(x)
             and input_dtype in ("float32", "float16", "bfloat16")):
         # BatchNorm's statistics and affine use FP32 opmath. Torch preserves
         # the activation dtype at the output, even inside autocast.
         with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
-            wide, mean, var = _batch_norm_train(x.float32(), dims, weight, bias, eps, sync)
-            return (wide if input_dtype == "float32" else wide.cast(input_dtype)), mean, var
+            wide, mean, var, updated = _batch_norm_train(
+                x.float32(), dims, weight, bias, eps, sync,
+                running_stats=running_stats, return_updated=True,
+            )
+            out = wide if input_dtype == "float32" else wide.cast(input_dtype)
+            return (out, mean, var, updated) if return_updated else (out, mean, var)
     if not sync:
         # Fused CUDA kernel for the local case. It computes its own statistics,
         # so it cannot serve the all-reduced ones; it is a backend accelerator
@@ -230,7 +236,17 @@ def _batch_norm_train(x, dims, weight, bias, eps, sync=False, process_group=None
         if _backend_hooks.batch_norm_cuda is not None:
             selected = _select_kernel("nn.batch_norm.training", x, weight, bias, eps)
         if selected is _batch_norm_cuda.__wrapped__:
-            fast = _batch_norm_cuda_statistics(x, weight, bias, eps)
+            stats_selected = _select_kernel("nn.batch_norm.training_statistics", x, weight, bias, eps)
+            if stats_selected is _batch_norm_cuda_statistics.__wrapped__:
+                fast = stats_selected(
+                    x, weight, bias, eps,
+                    running_stats=running_stats,
+                    return_updated=return_updated,
+                )
+            else:
+                fast = _batch_norm_cuda_statistics(x, weight, bias, eps)
+                if fast is not None and return_updated:
+                    fast = (*fast, False)
             if fast is not None:
                 return fast
         elif selected is not None:
@@ -238,15 +254,17 @@ def _batch_norm_train(x, dims, weight, bias, eps, sync=False, process_group=None
             if stats_fn is not None:
                 fast = stats_fn(x, weight, bias, eps)
                 if fast is not None:
-                    return fast
+                    return (*fast, False) if return_updated else fast
             else:
                 y = selected(x, weight, bias, eps)
                 if y is not None:
-                    return (y,) + _batch_statistics(x, dims, sync)
+                    res = (y,) + _batch_statistics(x, dims, sync)
+                    return (*res, False) if return_updated else res
     x_stats = x.float32() if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16") else x
     xmean, xvar = _batch_statistics(x_stats, dims, sync, process_group=process_group)
     xhat = _bn_normalize(x_stats, xmean, xvar, dims, eps)
-    return _cast_half_output(_affine(xhat, weight, bias, x.shape[1], x.ndim), x), xmean, xvar
+    res = (_cast_half_output(_affine(xhat, weight, bias, x.shape[1], x.ndim), x), xmean, xvar)
+    return (*res, False) if return_updated else res
 
 
 @lru_cache(maxsize=1)
@@ -460,8 +478,13 @@ def batch_norm(x, running_mean, running_var, weight=1, bias=0, training=False,
     dims = _BATCH_NORM_DIMS[ndim] if ndim < len(_BATCH_NORM_DIMS) else (0, *range(2, ndim))
     if training:
         tracking = isinstance(running_mean, jt.Var) and isinstance(running_var, jt.Var)
-        norm_x, xmean, xvar = _batch_norm_train(x, dims, weight, bias, eps)
-        if tracking:
+        running_stats = (running_mean, running_var, momentum, None) if tracking else None
+        norm_x, xmean, xvar, stats_updated = _batch_norm_train(
+            x, dims, weight, bias, eps,
+            running_stats=running_stats,
+            return_updated=True,
+        )
+        if tracking and not stats_updated:
             _update_running_stat(running_mean, xmean, momentum)
             _update_running_stat(running_var, _unbiased(xvar, x, dims), momentum)
         return norm_x
