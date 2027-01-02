@@ -1761,7 +1761,14 @@ class _DisableAutocast:
         return False
 
 
-_SUBCLASS_SUPPORT_MOD_NAME = "jittor.compat.torch.installers.tensor.subclass_support"
+_SUBCLASS_SUPPORT_MOD = None
+
+
+def _load_subclass_support_mod():
+    global _SUBCLASS_SUPPORT_MOD
+    from ..tensor import subclass_support as sub_mod
+    _SUBCLASS_SUPPORT_MOD = sub_mod
+    return sub_mod
 
 
 def _torch_function_override(tp):
@@ -1783,9 +1790,9 @@ def _torch_function_override(tp):
     if override is None or override is _api_c_mod__disabled_torch_function_impl:
         return None
     if tp_dict.get("_frontend_backend") is not None:
-        sub_mod = sys.modules.get(_SUBCLASS_SUPPORT_MOD_NAME)
+        sub_mod = _SUBCLASS_SUPPORT_MOD
         if sub_mod is None:
-            from ..tensor import subclass_support as sub_mod
+            sub_mod = _load_subclass_support_mod()
         base_tf = getattr(sub_mod, "_tensor_torch_function", None)
         if base_tf is not None and getattr(override, "__func__", override) is base_tf:
             return None

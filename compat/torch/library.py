@@ -6,31 +6,26 @@ bridge. Mutable dispatch state belongs to the active installation context.
 
 from __future__ import absolute_import
 
-import re
 from typing import Any, cast
-import jittor as jt
-from ..diagnostics import EXPECTED, swallowed
 from ..transaction import (
     InstallTransaction, TransactionConflict, _call_locked,
     current_transaction, _MISSING,
 )
-from ._aten_signatures import SIGNATURES
 from ._library_aten_dispatch import _AtenOpOverloadProxy, _AtenOpProxy
 from ._library_dispatch import (
-    _AutogradContext, _FAKE_ONLY_KEYS,
-    _LibraryAutograd, _argument_residency, _call_custom_op,
+    _FAKE_ONLY_KEYS, _argument_residency, _call_custom_op,
     _call_with_registered_autograd, _device_type_to_dispatch_key,
     _format_recorded_schema, _integration_custom_op_overrides, _library_state,
-    _normalize_and_validate_tags, _operator_name, _try_base_getattr,
-    _select_impl_from_map, _validate_library_init, _validate_public_dispatch_key,
+    _normalize_and_validate_tags, _operator_name, _select_impl_from_map,
+    _validate_library_init, _validate_public_dispatch_key,
     _validate_raw_dispatch_key, _validate_schema_body,
 )
+from ._library_ops import _OpNamespace, _OpsDispatcher
 from .library_metadata import (
     Tag, _OpOverloadPacketProxy, _RESERVED_NAMESPACES, _RESERVED_OPS,
     _RESERVED_OVERLOADS, _infer_schema, _install_dispatch_key_surface,
-    _record_impl, _record_namespace, _record_op_schema, _record_op_slot,
-    _retain_op_schema, _set_op_autograd, _set_op_fake_impl,
-    _validate_fragment_entries, _validate_library_ident,
+    _record_impl, _record_op_schema, _retain_op_schema, _set_op_autograd,
+    _set_op_fake_impl, _validate_fragment_entries, _validate_library_ident,
 )
 
 
@@ -188,134 +183,6 @@ class _RegisteredOp:
 
     def __repr__(self):
         return "%s.%s" % (self.namespace, self.name)
-
-
-class _OpNamespace:
-    def __init__(self, namespace, namespaces_dict=None):
-        object.__setattr__(self, "_namespace", namespace)
-        object.__setattr__(self, "_namespaces_dict", namespaces_dict)
-        object.__setattr__(self, "_ops", {})
-        object.__setattr__(self, "_aten_proxies", {})
-        object.__setattr__(self, "_packets", {})
-        object.__setattr__(self, "_tx_created", False)
-
-    def _get_or_create_locked(self, name):
-        ops = object.__getattribute__(self, "_ops")
-        if name not in ops:
-            _record_op_slot(ops, name, _RegisteredOp(
-                object.__getattribute__(self, "_namespace"), name, self))
-        return ops[name]
-
-    def get_or_create(self, name):
-        return _call_locked(InstallTransaction._lock, self._get_or_create_locked, name)
-
-    def _get_aten_proxy_locked(self, name):
-        proxies = object.__getattribute__(self, "_aten_proxies")
-        proxy = proxies.get(name)
-        if proxy is None:
-            proxy = _AtenOpProxy(name, None, self, InstallTransaction._lock)
-            proxies[name] = proxy
-        return proxy
-
-    def _get_packet_locked(self, name):
-        packets = object.__getattribute__(self, "_packets")
-        packet = packets.get(name)
-        if packet is None:
-            packet = _OpOverloadPacketProxy(
-                object.__getattribute__(self, "_namespace"), name, self,
-                InstallTransaction._lock,
-            )
-            packets[name] = packet
-        return packet
-
-    def __dir__(self):
-        names = set(super().__dir__())
-        if self._namespace == "aten":
-            def collect():
-                names.update(SIGNATURES.keys() & self._aten_proxies.keys())
-                names.update(key.partition(".")[0] for key in self._ops)
-            _call_locked(InstallTransaction._lock, collect)
-        return sorted(names)
-
-    def _getattr_locked(self, name):
-        ops = object.__getattribute__(self, "_ops")
-        if object.__getattribute__(self, "_namespace") == "aten":
-            # Retain lazy empty packets for unknown probes, but a Python
-            # frontend helper is never an ATen operator by virtue of its name.
-            if (name not in SIGNATURES and name in vars(_library_state()["torch_module"])
-                    and name not in ops and not any(k.startswith(name + ".") for k in ops)):
-                return _MISSING
-            return self._get_aten_proxy_locked(name)
-        if name in ops:
-            return ops[name]
-        prefix = name + "."
-        if any(key.startswith(prefix) for key in ops):
-            return self._get_packet_locked(name)
-        return _MISSING
-
-    def __getattr__(self, name):
-        found = _call_locked(InstallTransaction._lock, self._getattr_locked, name)
-        if found is not _MISSING:
-            return found
-        raise AttributeError(
-            "'_OpNamespace' '%s' object has no attribute '%s'"
-            % (object.__getattribute__(self, "_namespace"), name)
-        )
-
-
-class _OpsDispatcher:
-    def __init__(self, base):
-        object.__setattr__(self, "_base", base)
-        object.__setattr__(self, "_namespaces", {})
-        object.__setattr__(self, "_pending_ops", {})
-
-    def _get_or_create_pending_locked(self, namespace, name):
-        pending = object.__getattribute__(self, "_pending_ops")
-        slot = (namespace, name)
-        op = pending.get(slot)
-        if op is None:
-            op = _RegisteredOp(namespace, name, None)
-            tx = current_transaction()
-            if tx is not None:
-                tx.record(pending, slot, _MISSING, op,
-                          undo=lambda: pending.pop(slot, None) if not op._implementations else None)
-            pending[slot] = op
-        return op
-
-    def _get_or_create_locked(self, namespace, name):
-        namespaces = object.__getattribute__(self, "_namespaces")
-        if namespace not in namespaces:
-            _record_namespace(namespaces, namespace, _OpNamespace(namespace, namespaces))
-        return namespaces[namespace]._get_or_create_locked(name)
-
-    def get_or_create(self, namespace, name):
-        return _call_locked(InstallTransaction._lock, self._get_or_create_locked, namespace, name)
-
-    def load_library(self, path, *args, **kwargs):
-        """Report a missing compiled extension the way torch does: ImportError."""
-        base = object.__getattribute__(self, "_base")
-        if base is not None:
-            loader = getattr(base, "load_library", None)
-            if loader is not None:
-                return loader(path, *args, **kwargs)
-        raise ImportError("torch.ops.load_library(%r): jittor-compat has no libtorch C++ extension ABI, "
-                          "so a compiled PyTorch extension cannot be loaded." % (path,))
-
-    def _getattr_locked(self, name):
-        namespaces = object.__getattribute__(self, "_namespaces")
-        if name in namespaces:
-            return namespaces[name]
-        base = object.__getattribute__(self, "_base")
-        if base is not None:
-            found, value = _try_base_getattr(base, name)
-            if found:
-                return value
-        if name not in namespaces:
-            _record_namespace(namespaces, name, _OpNamespace(name, namespaces))
-        return namespaces[name]
-
-    def __getattr__(self, name):
-        return _call_locked(InstallTransaction._lock, self._getattr_locked, name)
 
 
 class Library:
@@ -744,7 +611,7 @@ def install_torch_library(torch_module, modules):
     if state is None:
         dispatcher = getattr(torch_module, "ops", None)
         if not isinstance(dispatcher, _OpsDispatcher):
-            dispatcher = _OpsDispatcher(dispatcher)
+            dispatcher = _OpsDispatcher(dispatcher, op_cls=_RegisteredOp)
         state = {"dispatcher": dispatcher, "torch_module": torch_module}
         ctx.state["library_api"] = state
     library_module = ctx.registry.ensure("torch.library")
