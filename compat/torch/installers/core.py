@@ -61,6 +61,92 @@ from .._tf_fast import maybe_dispatch_unary_tf
 _BACKEND_UNARY_EXT = backend_op("unary_ext")
 
 
+def _sign_raw(input):
+    from jittor._runtime.dispatch import try_dispatch
+    fast = try_dispatch("math.sign", input)
+    if fast is not None:
+        return fast
+    return (input > 0).cast(input.dtype) - (input < 0).cast(input.dtype)
+
+
+def _trunc_raw(input):
+    from jittor._runtime.dispatch import try_dispatch
+    fast = try_dispatch("math.trunc", input)
+    if fast is not None:
+        return fast
+    return jt.ternary(input >= 0, jt.floor(input), jt.ceil(input))
+
+
+def _zero_grad_like(grad_out):
+    from jittor._core.var import device_scope_like
+    with device_scope_like(grad_out, prefer_reference=True):
+        out = jt.zeros(tuple(grad_out.shape), dtype=grad_out.dtype)
+    out.stop_grad()
+    if getattr(grad_out, "_is_meta", False):
+        out._is_meta = True
+    return out
+
+
+class _Sign(jt.Function):
+    """Differentiable sign preserving ``SignBackward0`` with zero gradient."""
+
+    def execute(self, x):
+        with jt.no_grad():
+            res = _sign_raw(x)
+        out = res.detach()
+        out.start_grad()
+        return out
+
+    def grad(self, grad_out):
+        return _zero_grad_like(grad_out)
+
+
+class _Trunc(jt.Function):
+    """Differentiable trunc preserving ``TruncBackward0`` with zero gradient."""
+
+    def execute(self, x):
+        with jt.no_grad():
+            res = _trunc_raw(x)
+        out = res.detach()
+        out.start_grad()
+        return out
+
+    def grad(self, grad_out):
+        return _zero_grad_like(grad_out)
+
+
+def _sign_impl(input):
+    res = _BACKEND_UNARY_EXT(input, 22, 0.0, 0.0, 0)
+    if res is not None:
+        if not jt.flags.no_grad and isinstance(res, jt.Var) and res.requires_grad:
+            res.__dict__["_torch_released_grad_fn_name"] = (int(res.id), "unary.sign")
+        return res
+    if not jt.flags.no_grad and isinstance(input, jt.Var) and input.requires_grad:
+        from ..frontend import tensor_frontend
+        from ..tensor_state import compatibility_owner
+        with tensor_frontend(compatibility_owner(jt).Var, like=input, default_placement=False):
+            out = _Sign()(input)
+        out.__dict__["_torch_released_grad_fn_name"] = (int(out.id), "fn:_Sign")
+        return out
+    return _sign_raw(input)
+
+
+def _trunc_impl(input):
+    res = _BACKEND_UNARY_EXT(input, 21, 0.0, 0.0, 0)
+    if res is not None:
+        if not jt.flags.no_grad and isinstance(res, jt.Var) and res.requires_grad:
+            res.__dict__["_torch_released_grad_fn_name"] = (int(res.id), "unary.trunc")
+        return res
+    if not jt.flags.no_grad and isinstance(input, jt.Var) and input.requires_grad:
+        from ..frontend import tensor_frontend
+        from ..tensor_state import compatibility_owner
+        with tensor_frontend(compatibility_owner(jt).Var, like=input, default_placement=False):
+            out = _Trunc()(input)
+        out.__dict__["_torch_released_grad_fn_name"] = (int(out.id), "fn:_Trunc")
+        return out
+    return _trunc_raw(input)
+
+
 def sign(input):
     """Return -1/0/+1 elementwise, in the input's own dtype.
 
@@ -73,14 +159,7 @@ def sign(input):
     handled, res = maybe_dispatch_unary_tf(sign, input, op_name="sign")
     if handled:
         return res
-    res = _BACKEND_UNARY_EXT(input, 22, 0.0, 0.0, 0)
-    if res is not None:
-        return res
-    from jittor._runtime.dispatch import try_dispatch
-    fast = try_dispatch("math.sign", input)
-    if fast is not None:
-        return fast
-    return (input > 0).cast(input.dtype) - (input < 0).cast(input.dtype)
+    return _sign_impl(input)
 
 
 def trunc(input):
@@ -88,14 +167,7 @@ def trunc(input):
     handled, res = maybe_dispatch_unary_tf(trunc, input, op_name="trunc")
     if handled:
         return res
-    res = _BACKEND_UNARY_EXT(input, 21, 0.0, 0.0, 0)
-    if res is not None:
-        return res
-    from jittor._runtime.dispatch import try_dispatch
-    fast = try_dispatch("math.trunc", input)
-    if fast is not None:
-        return fast
-    return jt.ternary(input >= 0, jt.floor(input), jt.ceil(input))
+    return _trunc_impl(input)
 
 
 from .compat_final_batch45 import frac, frac_, frac_inplace, gradient, tensor_frac, tensor_frac_

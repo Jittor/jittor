@@ -300,6 +300,7 @@ struct Op : Node {
     virtual void jit_prepare(JK& jk);
     virtual void do_jit_prepare(JK& jk);
     virtual const char* name() const = 0;
+    virtual string grad_fn_name() const { return ""; }
     virtual bool is_plain_batched_matmul() const { return false; }
     virtual void statistics(uint64_t& in, uint64_t& out, uint64_t& compute);
     virtual void do_prepare(JK& jk);

@@ -1318,6 +1318,16 @@ VarPtr UnaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         r = make_binary(r, sqrt_pi_div_two, ns_multiply);
         return make_binary(dout, r, ns_multiply);
     }
+    // floor / ceil / round are piecewise constant (a.e. zero derivative).
+    // Preserve the autograd graph edge with a zero gradient tensor matching
+    // PyTorch's FloorBackward0 / CeilBackward0 / RoundBackward0 contract.
+    // Integer-valued variants (floor_int / ceil_int / round_int) output ints
+    // and intentionally keep nullptr.
+    if (ns == ns_floor || ns == ns_ceil || ns == ns_round) {
+        auto z = make_number(0, dout);
+        z->set_stop_grad();
+        return z;
+    }
     return nullptr;
 }
 

@@ -1210,6 +1210,38 @@ def _tensor_div(self, other, *, rounding_mode=None):
     return div(self, other, rounding_mode=rounding_mode)
 
 
+def _round_decimals_raw(input, dec, name):
+    from . import jt
+    if dec > 0:
+        scale = float(10 ** dec)
+        if name.startswith(("int", "uint", "bool")):
+            return input.clone()
+        return jt.ops.round(input * scale) / scale
+    scale = float(10 ** (-dec))
+    if name.startswith(("int", "uint")):
+        return (jt.ops.round(input.cast("float64") / scale) * scale).cast(name)
+    return jt.ops.round(input / scale) * scale
+
+
+class _RoundDecimals(jt.Function):
+    """Differentiable ``torch.round(..., decimals!=0)`` preserving ``RoundBackward1``."""
+
+    def __init__(self, dec, dtype_name_str):
+        self._dec = dec
+        self._dtype_name = dtype_name_str
+
+    def execute(self, x):
+        with jt.no_grad():
+            res = _round_decimals_raw(x, self._dec, self._dtype_name)
+        out = res.detach()
+        out.start_grad()
+        return out
+
+    def grad(self, grad_out):
+        from ..core import _zero_grad_like
+        return _zero_grad_like(grad_out)
+
+
 def round(input, *, decimals=0, out=None):
     """``torch.round`` supporting ``decimals`` and ``out=`` on CPU and CUDA."""
     handled, res = maybe_dispatch_unary_tf(
@@ -1229,18 +1261,14 @@ def round(input, *, decimals=0, out=None):
     name = dtype_name(input.dtype)
     if dec == 0:
         result = jt.ops.round(input)
-    elif dec > 0:
-        scale = float(10 ** dec)
-        if name.startswith(("int", "uint", "bool")):
-            result = input.clone()
-        else:
-            result = jt.ops.round(input * scale) / scale
+    elif not jt.flags.no_grad and isinstance(input, jt.Var) and input.requires_grad:
+        from ...frontend import tensor_frontend
+        from ...tensor_state import compatibility_owner
+        with tensor_frontend(compatibility_owner(jt).Var, like=input, default_placement=False):
+            result = _RoundDecimals(dec, name)(input)
+        result.__dict__["_torch_released_grad_fn_name"] = (int(result.id), "fn:_RoundDecimals")
     else:
-        scale = float(10 ** (-dec))
-        if name.startswith(("int", "uint")):
-            result = (jt.ops.round(input.cast("float64") / scale) * scale).cast(name)
-        else:
-            result = jt.ops.round(input / scale) * scale
+        result = _round_decimals_raw(input, dec, name)
     if out is not None:
         return _write_tensor_out(out, result, "round", inputs=(input,))
     return result

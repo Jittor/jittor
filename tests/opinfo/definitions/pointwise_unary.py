@@ -18,8 +18,11 @@ Resolution notes (verified against jittor source, not guessed):
   * ``reciprocal, exp2, square, trunc, log1p, sign`` are only patched in lazily by
     ``jittor.compat.torch`` (and only as ``F.*`` / ``Var.*``), so they are NOT reliably
     importable here -- we build them from guaranteed primitives instead.
-  * floor/ceil/round/trunc/sign have NO backward (unary_op.cc returns nullptr),
-    so they are ``supports_autograd=False``.
+  * floor/ceil/round/trunc are piecewise constant with a zero first derivative
+    (unary_op.cc returns a zero tensor matching PyTorch's autograd contract;
+    second-order ``gradgradcheck`` is skipped via ``supports_gradgrad=False``).
+    Native ``nn.sign`` still keeps ``supports_autograd=False`` because its CPU
+    fallback passes ``x == 0`` through ``jt.ternary``.
   * jittor's ``round`` uses C ``roundf`` (half-away-from-zero), NOT numpy's
     round-half-to-even; the ref matches the C semantics.
 """
@@ -218,11 +221,11 @@ op_db = [
     UnaryUfuncInfo("acosh", ref=np.arccosh, domain=(1.1, 4.0), op=jt.acosh),
     UnaryUfuncInfo("atanh", ref=np.arctanh, domain=(-0.9, 0.9), op=jt.atanh),
 
-    # ---- non-differentiable rounding / sign (unary_op.cc backward == nullptr) ----
-    UnaryUfuncInfo("floor", ref=np.floor, op=jt.floor, supports_autograd=False),
-    UnaryUfuncInfo("ceil", ref=np.ceil, op=jt.ceil, supports_autograd=False),
-    UnaryUfuncInfo("round", ref=round_ref, op=jt.round, supports_autograd=False),
-    UnaryUfuncInfo("trunc", ref=np.trunc, op=_trunc, supports_autograd=False),
+    # ---- piecewise-constant rounding (zero 1st derivative) / native nn.sign ----
+    UnaryUfuncInfo("floor", ref=np.floor, op=jt.floor, supports_gradgrad=False),
+    UnaryUfuncInfo("ceil", ref=np.ceil, op=jt.ceil, supports_gradgrad=False),
+    UnaryUfuncInfo("round", ref=round_ref, op=jt.round, supports_gradgrad=False),
+    UnaryUfuncInfo("trunc", ref=np.trunc, op=_trunc, supports_gradgrad=False),
     UnaryUfuncInfo("sign", ref=np.sign, op=nn.sign, supports_autograd=False),
 
     # ---- activations (no extra param: plain UnaryUfuncInfo) ----
