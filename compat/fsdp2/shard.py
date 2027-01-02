@@ -76,7 +76,9 @@ def _public_shard(state, entry):
         if common._prod(entry.local_shape) != entry.shard_numel:
             local = local[:common._prod(entry.local_shape)]
         local = local.reshape(entry.local_shape)
-        if public is None:
+        if (public is None
+                or bool(getattr(public, "_is_meta", False))
+                != bool(getattr(local, "_is_meta", False))):
             public = dtensor.DTensor(local, state.mesh, (dtensor.Shard(0),), shape=entry.shape)
             entry.public_param = public
             object.__setattr__(public, "is_leaf", entry.shard.is_backward_leaf)
@@ -367,11 +369,13 @@ def _apply_fsdp_attr(module, name, value, recurse=True):
 
 
 def _init_true_fsdp_state(module, state):
-    tensor_types = {
-        getattr(type(param), "_frontend_result_type", type(param))
-        for param in module.parameters()
-        if getattr(type(param), "_frontend_backend", None) is not None
-    }
+    tensor_types = set()
+    for param in module.parameters():
+        if is_fsdp_managed_param(param):
+            continue
+        raw = param._local_tensor if getattr(type(param), "_is_dtensor_class", False) else param
+        if getattr(type(raw), "_frontend_backend", None) is not None:
+            tensor_types.add(getattr(type(raw), "_frontend_result_type", type(raw)))
     if len(tensor_types) > 1:
         raise TypeError("FSDP parameters must use one tensor frontend")
     state.frontend_type = next(iter(tensor_types), None)

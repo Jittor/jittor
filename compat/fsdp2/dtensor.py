@@ -395,7 +395,13 @@ def _all_gather_shard_to_full(local, mesh, placement, global_shape, shape_inferr
     group = mesh.get_group()
     local_shape = tuple(int(d) for d in local.shape)
     expected_ndim = len(global_shape)
-    with jt.no_grad(), device_scope_like(local, prefer_reference=True):
+    comm_local = local
+    if (getattr(comm_local, "placement_backend", None) == 0
+            and world_size > 1
+            and group._get_backend_name() in ("nccl", "hccl")):
+        with jt.no_grad():
+            comm_local = comm_local.detach().cuda(jt.current_device())
+    with jt.no_grad(), device_scope_like(comm_local, prefer_reference=True):
         local_ndim_var = jt.array([len(local_shape)], dtype="int64").stop_grad()
         gathered_ndims = _dist.all_gather(local_ndim_var, group=group)
     actual_ndims = [int(v) for v in gathered_ndims.detach().numpy().reshape(-1)]
@@ -403,7 +409,7 @@ def _all_gather_shard_to_full(local, mesh, placement, global_shape, shape_inferr
         raise ValueError(
             f"DTensor local ranks {actual_ndims} do not match global shape {global_shape}"
         )
-    with jt.no_grad(), device_scope_like(local, prefer_reference=True):
+    with jt.no_grad(), device_scope_like(comm_local, prefer_reference=True):
         local_shape_var = jt.array(list(local_shape), dtype="int64").unsqueeze(0).stop_grad()
         gathered_shapes = _dist.all_gather(local_shape_var, group=group)
     all_shapes = [
@@ -430,7 +436,7 @@ def _all_gather_shard_to_full(local, mesh, placement, global_shape, shape_inferr
             f"expected lengths {rank_lengths} for global shape {global_shape}"
         )
     orig_rg = bool(getattr(local, "requires_grad", False))
-    local_det = local.detach() if hasattr(local, "detach") else local
+    local_det = comm_local.detach() if hasattr(comm_local, "detach") else comm_local
     max_len = max(rank_lengths) if rank_lengths else 0
     with jt.no_grad():
         if cur_len < max_len:
@@ -463,6 +469,8 @@ def _all_gather_shard_to_full(local, mesh, placement, global_shape, shape_inferr
         res = jt.Var.copy(local_det[tuple(sl)])
     else:
         res = jt.concat(ordered, dim=dim) if len(ordered) > 1 else jt.Var.copy(ordered[0])
+    if comm_local is not local:
+        res = res.cpu()
     return _wrap_distributed_local(res, _torch_owner() is not None and isinstance(local, _torch_owner().Tensor), orig_rg, ref_var=local)
 
 

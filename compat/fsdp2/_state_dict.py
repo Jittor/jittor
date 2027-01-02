@@ -38,17 +38,86 @@ def _optimizer_checkpoint_parameter_names(module):
     return names
 
 
-def _checkpoint_tensor(value, reference, *, preserve_dtype=False):
+def _target_device_for_state(state):
+    if getattr(state, "offload_params", False):
+        return "cpu"
+    device_type = getattr(getattr(state, "mesh", None), "device_type", None)
+    if not device_type:
+        device_type = "cuda" if getattr(jt, "has_cuda", 0) else "cpu"
+    if device_type in ("cuda", "rocm"):
+        return "cuda:{}".format(int(jt.current_device()))
+    if device_type == "acl":
+        return "npu:{}".format(int(jt.current_device()))
+    return str(device_type)
+
+
+def _materialize_meta_storage(shape, dtype, device):
     from ..torch.context import get_install_context
 
     g = get_install_context(jt).target_namespace
-    backend, device = jt.core.dispatch_context([reference])
-    if backend in ("cuda", "rocm"):
-        target = "cuda:{}".format(device)
-    elif backend == "acl":
-        target = "npu:{}".format(device)
+    out = g.zeros(tuple(int(d) for d in shape), dtype=dtype, device=device).detach()
+    out.sync()
+    return out
+
+
+def _materialize_meta_flat_shard(state):
+    device = _target_device_for_state(state)
+    dtype = state.true_fsdp_flat_shard.dtype
+    with common._frontend_scope(state), jt.no_grad():
+        flat_shard = _materialize_meta_storage(
+            (state.true_fsdp_flat_shard_numel,), dtype, device)
+    with common._frontend_scope(state):
+        state.true_fsdp_flat_shard = shard._mark_fsdp_param_var(
+            flat_shard, state, None, "flat_shard")
+        if any(entry.requires_grad for entry in state.true_fsdp_params):
+            flat_shard.start_grad()
+        else:
+            flat_shard.stop_grad()
+        shard._refresh_flat_entry_shards(state)
+
+
+def _materialize_meta_entry_shard(state, entry):
+    device = _target_device_for_state(state)
+    with common._frontend_scope(state), jt.no_grad():
+        real_shard = _materialize_meta_storage(
+            (entry.shard_numel,), entry.dtype, device)
+    with common._frontend_scope(state):
+        entry.shard = shard._mark_fsdp_param_var(
+            real_shard, state, entry, "shard")
+        if entry.requires_grad:
+            real_shard.start_grad()
+        else:
+            real_shard.stop_grad()
+
+
+def _replace_meta_buffer(module, key, value):
+    if "." in key:
+        parent_name, attr = key.rsplit(".", 1)
+        owner = module.get_submodule(parent_name)
     else:
-        target = backend
+        owner = module
+        attr = key
+    if hasattr(owner, "register_buffer"):
+        non_persistent = getattr(owner, "_non_persistent_buffers_set", ())
+        owner.register_buffer(attr, value, persistent=attr not in non_persistent)
+    else:
+        object.__setattr__(owner, attr, value)
+
+
+def _checkpoint_tensor(value, reference, *, preserve_dtype=False, device=None):
+    from ..torch.context import get_install_context
+
+    g = get_install_context(jt).target_namespace
+    if device is not None:
+        target = device
+    else:
+        backend, dev_index = jt.core.dispatch_context([reference])
+        if backend in ("cuda", "rocm"):
+            target = "cuda:{}".format(dev_index)
+        elif backend == "acl":
+            target = "npu:{}".format(dev_index)
+        else:
+            target = backend
     return g.tensor(value, dtype=value.dtype if preserve_dtype else reference.dtype, device=target).detach()
 
 
@@ -152,14 +221,14 @@ def _shard_optimizer_state_dict(module, state_dict):
     return {"state": result, "param_groups": state_dict["param_groups"]}
 
 
-def _checkpoint_value(value, reference):
+def _checkpoint_value(value, reference, *, device=None):
     shape = getattr(value, "_dtensor_global_shape", None)
     if shape is None:
-        return _checkpoint_tensor(value, reference)
+        return _checkpoint_tensor(value, reference, device=device)
     local = value.to_local()
     mesh = value._dtensor_device_mesh
     if shape and shape[0] % mesh.size():
-        return _checkpoint_tensor(value.full_tensor().detach(), reference)
+        return _checkpoint_tensor(value.full_tensor().detach(), reference, device=device)
     if mesh.size() > 1 and tuple(local.shape) != tuple(shape):
         from jittor.distributed import all_gather
         local = all_gather(local.detach(), group=mesh.get_group())
@@ -170,7 +239,7 @@ def _checkpoint_value(value, reference):
         # Evict the consumed input while preserving its logical device.
         if value.placement_backend > 0:
             value.migrate_to_cpu()
-    return _checkpoint_tensor(local.reshape(shape), reference)
+    return _checkpoint_tensor(local.reshape(shape), reference, device=device)
 
 
 def _write_local_parameter(state, entry, full, *, from_host=False):
@@ -203,10 +272,21 @@ def _load_full_state_dict(module, state_dict, strict=True, *, already_replicated
     if strict and (missing or unexpected):
         raise RuntimeError("FSDP state dict keys mismatch: missing={} unexpected={}".format(sorted(missing), sorted(unexpected)))
     consumed = set()
+    default_buffer_device = None
     for fsdp_module in shard._iter_fsdp_modules(module, recurse=True):
         state = getattr(fsdp_module, "_fsdp_state", None)
         if state is None or not getattr(state, "true_fsdp_initialized", False):
             continue
+        if default_buffer_device is None:
+            default_buffer_device = _target_device_for_state(state)
+        if (getattr(state, "true_fsdp_flat", False)
+                and getattr(getattr(state, "true_fsdp_flat_shard", None), "_is_meta", False)
+                and any(
+                    next((name for owner, name in exported_keys.get(id(entry), ())
+                          if owner is state), None) in state_dict
+                    for entry in state.true_fsdp_params
+                )):
+            _materialize_meta_flat_shard(state)
         for entry in state.true_fsdp_params:
             # State-dict hooks define the portable namespace. Resolve the key
             # through the exported mapping and the managed parameter identity;
@@ -219,6 +299,8 @@ def _load_full_state_dict(module, state_dict, strict=True, *, already_replicated
                     "missing exported FSDP parameter for state-dict entry: {}".format(entry.name))
             if key not in state_dict:
                 continue
+            if not getattr(state, "true_fsdp_flat", False) and getattr(entry.shard, "_is_meta", False):
+                _materialize_meta_entry_shard(state, entry)
             value = state_dict[key]
             source_state, source_entry = shard._fsdp_param_entry(value)
             if (already_replicated and source_entry is not None
@@ -264,8 +346,19 @@ def _load_full_state_dict(module, state_dict, strict=True, *, already_replicated
         if state is not None and entry is not None:
             # Aliases of an owned parameter have already been loaded above.
             continue
-        value = _checkpoint_value(state_dict[key], current[key])
-        if tuple(value.shape) != tuple(current[key].shape):
-            raise RuntimeError("FSDP checkpoint buffer shape mismatch: {}".format(key))
-        current[key].assign(value)
+        target = current[key]
+        if getattr(target, "_is_meta", False):
+            buf_device = default_buffer_device
+            if buf_device is None:
+                src_dev = getattr(state_dict[key], "device", None)
+                buf_device = "cpu" if src_dev is None or str(src_dev) == "meta" else str(src_dev)
+            value = _checkpoint_value(state_dict[key], target, device=buf_device)
+            if tuple(value.shape) != tuple(target.shape):
+                raise RuntimeError("FSDP checkpoint buffer shape mismatch: {}".format(key))
+            _replace_meta_buffer(module, key, value)
+        else:
+            value = _checkpoint_value(state_dict[key], target)
+            if tuple(value.shape) != tuple(target.shape):
+                raise RuntimeError("FSDP checkpoint buffer shape mismatch: {}".format(key))
+            target.assign(value)
     return consumed

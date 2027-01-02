@@ -264,6 +264,8 @@ def fully_shard(module, *, mesh=None, reshard_after_forward=True,
         pending = [module]
 
         def move_managed(var):
+            if getattr(var, "_is_meta", False):
+                return
             if str(var.device) == target_device:
                 return
             if target_type == "cuda":
@@ -288,7 +290,7 @@ def fully_shard(module, *, mesh=None, reshard_after_forward=True,
                     continue
                 visited_vars.add(identity)
                 if st.offload_params:
-                    if param.device.type != "cpu":
+                    if not getattr(param, "_is_meta", False) and param.device.type != "cpu":
                         optimizer._assign_preserve_trainability(param, param.cpu())
                 else:
                     move_managed(param)
