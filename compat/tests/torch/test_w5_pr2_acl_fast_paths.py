@@ -95,6 +95,48 @@ def test_acl_transfer_default_stream_round_trip():
     assert torch.equal(back, host)
 
 
+def test_acl_d2h_orders_after_queued_compute_without_explicit_sync():
+    _require_npu()
+    # Exact power-of-two scale (4096 * 2^-12 == 1.0) keeps y identically 1.0 at
+    # every matmul depth without overflow or `* 0` masking.
+    a = torch.ones((4096, 4096), device="npu", dtype=torch.bfloat16)
+    b = torch.full((4096, 4096), 1.0 / 4096.0, device="npu", dtype=torch.bfloat16)
+    torch.npu.synchronize()
+
+    # Exercise .item(), contiguous .cpu(), and strided view .cpu() on separate
+    # unsynchronized queued-matmul iterations so an earlier readback cannot
+    # drain compute_stream before the next D2H entrypoint runs.
+    for step in range(1, 4):
+        poison = torch.full((1,), 0x12345678, dtype=torch.int64, device="npu")
+        assert poison.item() == 0x12345678
+        del poison
+        y = a @ b
+        for _ in range(12):
+            y = y @ b
+        res = (y[0, 0].to(torch.int64) + (step - 1)).reshape(1)
+        assert res.item() == step
+
+    for step in range(1, 4):
+        poison = torch.full((4,), 0x12345678, dtype=torch.int64, device="npu")
+        assert poison.cpu().tolist() == [0x12345678] * 4
+        del poison
+        y = a @ b
+        for _ in range(12):
+            y = y @ b
+        res = y[0, :4].to(torch.int64) + (step - 1)
+        assert res.cpu().tolist() == [step] * 4
+
+    for step in range(1, 4):
+        poison = torch.full((8,), 0x12345678, dtype=torch.int64, device="npu")
+        assert poison.cpu().tolist() == [0x12345678] * 8
+        del poison
+        y = a @ b
+        for _ in range(12):
+            y = y @ b
+        res = (y[0, :8].to(torch.int64) + (step - 1))[::2]
+        assert res.cpu().tolist() == [step] * 4
+
+
 def test_acl_transfer_explicit_stream_round_trip():
     _require_npu()
     stream_type = getattr(torch.npu, "Stream", None)
