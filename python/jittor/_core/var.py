@@ -1334,6 +1334,17 @@ Var.transpose = Var.permute = permute = transpose
 
 def _flatten_cpu(input, start_dim=0, end_dim=-1):
     '''flatten dimentions by reshape'''
+    import builtins as _builtins
+    import operator
+    if (isinstance(start_dim, _builtins.bool) or not hasattr(type(start_dim), "__index__")
+            or isinstance(end_dim, _builtins.bool) or not hasattr(type(end_dim), "__index__")):
+        raise TypeError(
+            f"flatten() received an invalid combination of arguments - got "
+            f"(Tensor, {type(start_dim).__name__}, {type(end_dim).__name__}), "
+            f"but expected one of:\n * (Tensor input, int start_dim = 0, int end_dim = -1)"
+        )
+    start_dim = operator.index(start_dim)
+    end_dim = operator.index(end_dim)
     in_shape = input.shape
     ndim = len(in_shape)
     if ndim == 0:
@@ -1357,7 +1368,7 @@ def _flatten_cpu(input, start_dim=0, end_dim=-1):
     if end_dim < 0 or end_dim >= ndim:
         raise IndexError(f"Dimension out of range (expected to be in range of [{-ndim}, {ndim - 1}], but got {orig_end})")
     if end_dim < start_dim:
-        raise ValueError("flatten: end_dim must be greater than or equal to start_dim")
+        raise RuntimeError("flatten() has invalid args: start_dim cannot come after end_dim")
     if start_dim == end_dim:
         return input
     dims = 1

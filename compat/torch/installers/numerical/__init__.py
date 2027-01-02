@@ -1620,9 +1620,15 @@ def install(ctx):
     _bind_missing(g, "hstack", hstack)
     _bind_missing(g, "dstack", dstack)
     _bind_missing(g, "column_stack", column_stack)
-    from .shape import broadcast_tensors, fliplr, flipud, roll, rot90, tensor_flip
+    from .shape import (
+        atleast_1d, atleast_2d, atleast_3d,
+        broadcast_tensors, fliplr, flipud, roll, rot90, tensor_flip,
+    )
     Var.flip = tensor_flip
     Var.roll = roll
+    g.atleast_1d = atleast_1d
+    g.atleast_2d = atleast_2d
+    g.atleast_3d = atleast_3d
     _bind_missing(g, "broadcast_tensors", broadcast_tensors)
     _bind_missing(g, "flipud", flipud)
     _bind_missing(g, "rot90", rot90)
@@ -1630,7 +1636,7 @@ def install(ctx):
     _bind_missing(Var, "flipud", flipud)
     _bind_missing(Var, "rot90", rot90)
     register_api_bindings(
-        g, "torch", ("broadcast_tensors", "flipud", "rot90"),
+        g, "torch", ("atleast_1d", "atleast_2d", "atleast_3d", "broadcast_tensors", "flipud", "rot90"),
         Fidelity.APPROXIMATE,
         "Native tensor view/flip/transpose shape operations on CPU and CUDA.",
     )
