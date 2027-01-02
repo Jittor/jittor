@@ -547,16 +547,16 @@ def _delegate_custom_named_modules(mod, seen, prefix, remove_duplicate):
         supports_torch_kwargs = False
     if supports_torch_kwargs:
         yield from mod.named_modules(
-            memo=seen if remove_duplicate else None,
+            memo=seen,
             prefix=prefix,
             remove_duplicate=remove_duplicate,
         )
         return
     for item in mod.named_modules():
         name, child = item if isinstance(item, tuple) and len(item) == 2 else ("", item)
+        if child in seen:
+            continue
         if remove_duplicate:
-            if child in seen:
-                continue
             seen.add(child)
         sub_prefix = prefix + ("." if prefix and name else "") + name
         yield (sub_prefix, child)
@@ -573,6 +573,8 @@ def _named_modules(self, memo=None, prefix="", remove_duplicate=True):
                 name, mod = item
             else:
                 name, mod = "", item
+            if not remove_duplicate and mod in seen:
+                continue
             yield (prefix + ("." if prefix and name else "") + name, mod)
         return
     todo = [(prefix, self, True)]
@@ -593,18 +595,19 @@ def _named_modules(self, memo=None, prefix="", remove_duplicate=True):
                 current, seen, cur_prefix, remove_duplicate
             )
             continue
+        if current in seen:
+            continue
         if remove_duplicate:
-            if current in seen:
-                continue
             seen.add(current)
         children_fn = walk_children.get(type(current).dfs)
         if children_fn is None:
             for item in current._iter_named_modules(memo=None):
                 name, mod = item if isinstance(item, tuple) and len(item) == 2 else ("", item)
-                if remove_duplicate and mod is not current:
+                if mod is not current:
                     if mod in seen:
                         continue
-                    seen.add(mod)
+                    if remove_duplicate:
+                        seen.add(mod)
                 sub_prefix = cur_prefix + ("." if cur_prefix and name else "") + name
                 yield (sub_prefix, mod)
             continue
@@ -1056,160 +1059,6 @@ def _load_from_state_dict(self, state, prefix="", local_metadata=None, strict=Tr
     )
 
 
-# torch's Module.parameters() returns an *iterator*; peft does
-# `next(model.parameters())`. jittor returns a list (needed for len()/
-# indexing by optimizers). Return an object that is both.
-class _ParamList:
-    """``parameters()``: produced as it is iterated, indexable once asked to be.
-
-    Transformers reads ``model.dtype`` as the first floating parameter of
-    ``parameters()`` -- once per generated token -- and ``model.device`` as
-    ``next(model.parameters())``. Built as a list, every read walked all of
-    Qwen3-0.6B's 427 modules first: 5.3 ms against torch's 3 us. Iteration now
-    walks only as far as it is taken; ``len``, indexing and the rest walk the
-    remainder once and keep it. A parameter is published as a backward leaf
-    when it is produced, which for a full enumeration is all of them, as
-    before.
-    """
-
-    __slots__ = ("_source", "_owner", "_recurse", "_items", "_cursor", "_leaf_reg")
-
-    def __init__(self, source, owner=None, recurse=True):
-        self._source = source
-        self._owner = owner
-        self._recurse = recurse
-        self._items = []
-        self._cursor = 0
-        self._leaf_reg = get_tensor_state(jt).leaf_params
-
-    def _ensure_source(self):
-        if self._source is None and self._owner is not None:
-            self._source = self._owner._iter_param_vars(self._recurse)
-            self._owner = None
-
-    def _try_fast_materialize(self):
-        owner = self._owner
-        if owner is None or self._source is not None or self._items:
-            return False
-        fast = owner._collect_param_vars_fast(
-            self._recurse, self._leaf_reg, ParameterDictAdapter._var_attrs)
-        if fast is None:
-            return False
-        if type(fast) is list:
-            self._items = fast
-        else:
-            items, missing = fast
-            if missing:
-                _register_leaf_params(missing)
-            self._items = items
-        self._owner = None
-        return True
-
-    def _produce(self):
-        """The next parameter from the walk, or raise StopIteration."""
-        self._ensure_source()
-        if self._source is None:
-            raise StopIteration
-        try:
-            value = next(self._source)
-        except StopIteration:
-            self._source = None
-            raise
-        reg = self._leaf_reg
-        vid = id(value)
-        if vid not in reg:
-            try:
-                if isinstance(value, jt.Var) and value.requires_grad:
-                    reg[vid] = value
-            except EXPECTED as exc:
-                swallowed("torch/installers/nn.py _register_leaf_params: register autograd leaves", exc,
-                          "these parameters will not receive .grad from a "
-                          "loss.backward() that runs without an optimizer")
-        self._items.append(value)
-        return value
-
-    def _all(self):
-        if self._owner is not None:
-            self._try_fast_materialize()
-        if self._owner is not None:
-            self._ensure_source()
-        while self._source is not None:
-            try:
-                self._produce()
-            except StopIteration:
-                break  # the walk is done; `_produce` has dropped the source
-        return self._items
-
-    def __iter__(self):
-        if self._cursor > 0:
-            return self._iter_from_cursor()
-        if self._owner is not None and self._try_fast_materialize():
-            return iter(self._items)
-        if self._source is None and self._owner is None:
-            return iter(self._items)
-        return self._iter_lazy()
-
-    def _iter_from_cursor(self):
-        while True:
-            try:
-                yield next(self)
-            except StopIteration:
-                return
-
-    def _iter_lazy(self):
-        index = 0
-        items = self._items
-        while True:
-            if index < len(items):
-                yield items[index]
-            elif self._source is None and self._owner is None:
-                return
-            else:
-                try:
-                    yield self._produce()
-                except StopIteration:
-                    return
-            index += 1
-
-    def __next__(self):
-        if self._cursor >= len(self._items):
-            self._ensure_source()
-            if self._source is None:
-                raise StopIteration
-            self._produce()
-        value = self._items[self._cursor]
-        self._cursor += 1
-        return value
-
-    def __len__(self):
-        return len(self._all())
-
-    def __getitem__(self, index):
-        return self._all()[index]
-
-    def __contains__(self, value):
-        return any(value is item for item in self)
-
-    def __add__(self, other):
-        return self._all() + list(other)
-
-    def __radd__(self, other):
-        return list(other) + self._all()
-
-    def __eq__(self, other):
-        if isinstance(other, _ParamList):
-            other = other._all()
-        return self._all() == other
-
-    __hash__ = None
-
-    def __reduce__(self):
-        return list, (list(self._all()),)
-
-    def __repr__(self):
-        return repr(self._all())
-
-
 # Register every trainable parameter as an autograd "leaf" the first time a
 # module's params are enumerated. torch code reads param.grad only after
 # enumerating params (optimizer construction, gradient clipping, gradcheck,
@@ -1248,9 +1097,83 @@ def _parameter_map_set(self, value):
     object.__setattr__(self, "_torch_parameter_mapping_override", value)
     vars(self)["_parameters"] = value
 
+
 def _parameters(self, recurse=True):
-    """Torch's ``parameters()``: iterable *and* indexable. See `_ParamList`."""
-    return _ParamList(None, self, recurse)
+    """Torch's ``parameters()``: lazy generator over deduplicated module parameters."""
+    if ("named_parameters" in vars(self)
+            or type(self).named_parameters is not _named_parameters):
+        for _, param in self.named_parameters(recurse=recurse):
+            yield param
+        return
+    reg = get_tensor_state(jt).leaf_params
+    it = self._iter_param_vars(recurse)
+    try:
+        first = next(it)
+    except StopIteration:
+        return
+    vid = id(first)
+    if vid not in reg:
+        try:
+            if isinstance(first, jt.Var) and first.requires_grad:
+                reg[vid] = first
+        except EXPECTED as exc:
+            swallowed("torch/installers/nn.py _register_leaf_params: register autograd leaves", exc,
+                      "these parameters will not receive .grad from a "
+                      "loss.backward() that runs without an optimizer")
+    yield first
+    # Resumed past the first parameter: switch to the C++ fast collector so
+    # full materializations (`list(model.parameters())`, optimizers, etc.)
+    # avoid walking large module trees in Python while keeping `next()` lazy.
+    fast = self._collect_param_vars_fast(
+        recurse, reg, ParameterDictAdapter._var_attrs)
+    if fast is not None:
+        if type(fast) is list:
+            items = fast
+        else:
+            items, missing = fast
+            if missing:
+                _register_leaf_params(missing)
+        if items and items[0] is first:
+            yield from items[1:]
+            return
+    for value in it:
+        vid = id(value)
+        if vid not in reg:
+            try:
+                if isinstance(value, jt.Var) and value.requires_grad:
+                    reg[vid] = value
+            except EXPECTED as exc:
+                swallowed("torch/installers/nn.py _register_leaf_params: register autograd leaves", exc,
+                          "these parameters will not receive .grad from a "
+                          "loss.backward() that runs without an optimizer")
+        yield value
+
+
+def _materialize_parameters_fast(parameters):
+    """Materialize an unstarted ``Module.parameters()`` generator via C++ fast path."""
+    if (type(parameters) is _types.GeneratorType
+            and parameters.gi_code is _parameters.__code__
+            and parameters.gi_frame is not None
+            and parameters.gi_frame.f_lasti <= 0
+            and not getattr(parameters, "gi_suspended", False)):
+        locs = parameters.gi_frame.f_locals
+        owner = locs.get("self")
+        recurse = locs.get("recurse", True)
+        if (owner is not None
+                and "named_parameters" not in vars(owner)
+                and type(owner).named_parameters is _named_parameters):
+            reg = get_tensor_state(jt).leaf_params
+            fast = owner._collect_param_vars_fast(
+                recurse, reg, ParameterDictAdapter._var_attrs)
+            if fast is not None:
+                parameters.close()
+                if type(fast) is list:
+                    return fast
+                items, missing = fast
+                if missing:
+                    _register_leaf_params(missing)
+                return items
+    return list(parameters)
 
 
 # Callable metadata only: the internal zeroing loop still walks live parameters.
@@ -1283,15 +1206,36 @@ def _set_is_train(self, mode):
             swallowed("torch/installers/nn.py _set_is_train: m.is_train = mode", exc)
 
 
+def _named_children(self):
+    """Torch's ``named_children()``: generator over deduplicated direct children."""
+    memo = set()
+    for name, module in self._modules.items():
+        if module is not None and id(module) not in memo:
+            memo.add(id(module))
+            yield name, module
+
+
 def _children(self):
     """Expose direct children as a fresh iterator without changing native traversal."""
     yield from jt.Module.children(self)
 
 
-def _modules(self):
+def _modules(self, remove_duplicate=True):
     """Expose this module and all submodules as a fresh iterator matching PyTorch."""
-    for _, module in self.named_modules():
+    for _, module in self.named_modules(remove_duplicate=remove_duplicate):
         yield module
+
+
+def _module_apply_fn(self, fn):
+    """Torch's ``Module.apply``: recursively apply ``fn`` to direct children then ``self``."""
+    for module in self.children():
+        module.apply(fn)
+    fn(self)
+    return self
+
+
+_module_apply_fn.__name__ = "apply"
+_module_apply_fn.__qualname__ = "Module.apply"
 
 
 def _train(self, mode=True):
@@ -2179,8 +2123,9 @@ def _zero_grad(self, set_to_none=True):
 
 
 def _buffers(self, recurse=True):
-    """Torch's ``buffers()``, derived from ``named_buffers``."""
-    return [v for _, v in self.named_buffers()]
+    """Torch's ``buffers()``: generator over module buffers, honoring ``recurse``."""
+    for _, buf in self.named_buffers(recurse=recurse):
+        yield buf
 
 
 def _get_submodule(self, target):
@@ -2458,10 +2403,9 @@ register_fidelity(
     "copies into the existing Var so parameter identity survives.")
 register_fidelity(
     "torch.nn.Module.parameters", _parameters, Fidelity.APPROXIMATE,
-    "Returns a list-like that also registers its members as autograd leaves, so "
-    "an optimizer built from it can see gradients. torch returns a lazy "
-    "generator; this is materialized, so mutating the module while iterating "
-    "does not raise as it would in torch.")
+    "Returns a lazy generator over module parameters that also registers "
+    "trainable parameters as autograd leaves as they are yielded, matching "
+    "PyTorch's single-pass iterator semantics.")
 register_fidelity(
     "torch.nn.Module.train", _train, Fidelity.APPROXIMATE,
     "Sets is_train recursively and returns self. Does not distinguish torch's "
@@ -2882,8 +2826,14 @@ def _install_module_methods(nn, registry=None):
     M._load_from_state_dict = _load_from_state_dict
     M._parameters = property(_parameter_map_get, _parameter_map_set)
     M.parameters = _parameters
+    M.named_children = _named_children
+    for _container_name in ("Sequential", "ModuleList"):
+        _container_cls = _nn_dict.get(_container_name)
+        if isinstance(_container_cls, type) and issubclass(_container_cls, M):
+            _container_cls.named_children = _named_children
     M.children = _children
     M.modules = _modules
+    M.apply = _module_apply_fn
     M.train = _train
     M.eval = _eval
     M._apply = _module_apply
@@ -2920,7 +2870,7 @@ def _install_module_methods(nn, registry=None):
         M._non_persistent_buffers_set = property(_nonpersist_set)
 
     register_api_bindings(M, 'torch.nn.Module',
-        ('__setattr__', 'add_module', 'bfloat16', 'buffers', 'children', 'cpu', 'cuda', 'double', 'eval', 'execute', 'float', 'forward', 'get_buffer', 'get_execution_pipelining', 'get_parameter', 'get_submodule', 'half', 'load_state_dict', 'modules', 'named_buffers', 'named_modules', 'named_parameters', 'npu', 'parameters', 'register_buffer', 'register_parameter', 'set_execution_pipelining', 'set_submodule', 'share_memory', 'to', 'to_empty', 'train', 'type', 'zero_grad') + tuple(()),
+        ('__setattr__', 'add_module', 'apply', 'bfloat16', 'buffers', 'children', 'cpu', 'cuda', 'double', 'eval', 'execute', 'float', 'forward', 'get_buffer', 'get_execution_pipelining', 'get_parameter', 'get_submodule', 'half', 'load_state_dict', 'modules', 'named_buffers', 'named_children', 'named_modules', 'named_parameters', 'npu', 'parameters', 'register_buffer', 'register_parameter', 'set_execution_pipelining', 'set_submodule', 'share_memory', 'to', 'to_empty', 'train', 'type', 'zero_grad') + tuple(()),
         Fidelity.APPROXIMATE, 'Module state and parameter management over native holders; Torch lazy iterator, meta, and layout semantics are approximate')
     register_api_bindings(M, 'torch.nn.Module', ('extra_repr',),
         Fidelity.EXACT, 'Torch Module default extra_repr is empty; explicit subclass overrides retain normal MRO precedence')

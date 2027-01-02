@@ -234,10 +234,11 @@ def test_param_list_iterator_cursor_and_module_parameters_mapping_override():
     assert first is not rest[0]
     assert list(it) == []
 
-    # Sequence reuse without next() still iterates all parameters repeatedly.
+    # Single-pass generator semantics: exhausting parameters() leaves it empty.
     params = m.parameters()
     assert len(list(params)) == 2
-    assert len(list(params)) == 2
+    assert len(list(params)) == 0
+    assert len(list(m.parameters())) == 2
 
     # Module._parameters mapping override must govern parameters() and named_parameters().
     p_custom = torch.nn.Parameter(torch.ones((2, 2), dtype=torch.float32))

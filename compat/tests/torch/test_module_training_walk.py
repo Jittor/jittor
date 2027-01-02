@@ -156,6 +156,6 @@ def test_empty_parameter_dict_instance_override(method):
     entry = ("p", p) if method == "_var_attrs" else ("p", p, "parameter")
     setattr(module, method, lambda: [entry])
     p.grad = torch.ones_like(p)
-    assert len(module.parameters()) == 1
+    assert len(list(module.parameters())) == 1
     module.zero_grad()
     assert p.grad is None
