@@ -106,7 +106,7 @@ def _get_or_snap_base_np(base):
         snap = _HOST_SNAP_NP.get(cur_ptr)
         if snap is not None and snap[0] == cur_ver:
             return cur_ptr, cur_ver, snap[1]
-    flat_np = np.ascontiguousarray(base.numpy()).ravel()
+    flat_np = np.ascontiguousarray(base.fetch_sync()).ravel()
     cur_ptr = base.var_ptr
     cur_ver = base._host_cache_version()
     if cur_ver:
@@ -328,7 +328,7 @@ def _get_parent_snap_list(parent, allow_sync):
         return snap[2]
     if not allow_sync or not parent._storage_is_contiguous():
         return None
-    arr = parent.numpy().reshape(-1).tolist()
+    arr = parent.fetch_sync().reshape(-1).tolist()
     ver = parent._host_cache_version()
     if ver:
         parent._jt_host_snap_list = (parent.var_ptr, ver, arr)
@@ -791,7 +791,7 @@ def try_host_nonzero_1d_bool(t):
     _refuse_active_capture()
     arr = _try_eval_greater_sum_3d_on_host(t)
     if arr is None:
-        arr = t.numpy()
+        arr = t.fetch_sync()
     nz = np.flatnonzero(arr).astype(np.int64).reshape(-1, 1)
     dev = t.device_id
     if dev < 0:

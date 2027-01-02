@@ -318,6 +318,52 @@ class TestHostCacheVramAndSemantics(unittest.TestCase):
             self.assertIsNone(getattr(oh2, "_jt_host_where_3d", None))
             del _cap2
 
+    @unittest.skipUnless(_HAS_CUDA, "CUDA required")
+    def test_host_cache_and_step_capture_use_raw_fetch_sync_under_torch_shim(self):
+        from jittor._runtime import step_capture
+
+        with torch.no_grad():
+            # 1. Indexing CPU & CUDA tensors with unprimed CUDA iteration scalars
+            # (e.g. diffusers schedulers doing `self.alphas_cumprod[t]` for `t in timesteps`).
+            alphas_cpu = torch.linspace(0.1, 0.9, 100, device="cpu")
+            alphas_cuda = alphas_cpu.cuda()
+            timesteps = torch.tensor([10, 25, 99], device="cuda", dtype=torch.int64)
+            got_cpu = [float(alphas_cpu[t].item()) for t in timesteps]
+            got_cuda = [float(alphas_cuda[t].item()) for t in timesteps]
+            expected = [float(alphas_cpu[i].item()) for i in (10, 25, 99)]
+            np.testing.assert_allclose(got_cpu, expected, rtol=1e-6, atol=1e-6)
+            np.testing.assert_allclose(got_cuda, expected, rtol=1e-6, atol=1e-6)
+
+            # 2. Slicing with unprimed CUDA iteration scalars.
+            arr = torch.arange(20, device="cuda", dtype=torch.int64)
+            bounds = torch.tensor([3, 11], device="cuda", dtype=torch.int64)
+            s_idx, e_idx = list(bounds)
+            np.testing.assert_array_equal(arr[s_idx:e_idx].cpu().numpy(), np.arange(3, 11))
+
+            # 3. Direct host_cache helpers outside _internal_numpy_export_scope().
+            sel = torch.tensor([[0, 1], [1, 2]], device="cuda", dtype=torch.int64)
+            oh = F.one_hot(sel, num_classes=3)
+            w0, w1 = host_cache.try_host_where(oh.permute(2, 1, 0)[0])
+            np.testing.assert_array_equal(w0.cpu().numpy(), np.array([0], dtype=np.int64))
+            np.testing.assert_array_equal(w1.cpu().numpy(), np.array([0], dtype=np.int64))
+
+            b = torch.tensor([True, False, True], device="cuda", dtype=torch.bool)
+            nz = host_cache.try_host_nonzero_1d_bool(b)
+            np.testing.assert_array_equal(nz.cpu().numpy(), np.array([[0], [2]], dtype=np.int64))
+
+            # 4. step_capture._scalar_guards_unchanged on a CUDA tensor.
+            src = torch.tensor([42], device="cuda", dtype=torch.int64)
+            src.sync()
+            cap = type("_Cap", (), {
+                "scalar_guards": {
+                    id(src): (src, src._saved_storage_version(), src.fetch_sync().tobytes()),
+                }
+            })()
+            self.assertTrue(step_capture._scalar_guards_unchanged(cap))
+            src.fill_(99)
+            src.sync()
+            self.assertFalse(step_capture._scalar_guards_unchanged(cap))
+
 
 if __name__ == "__main__":
     unittest.main()
