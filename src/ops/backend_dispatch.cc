@@ -478,6 +478,10 @@ namespace {
 std::atomic<CudaPackedBmmLaunchFn> g_cuda_packed_bmm_launcher{nullptr};
 std::atomic<CudaBmmDirectDispatchFn> g_cuda_bmm_direct_dispatch{nullptr};
 std::atomic<FastCat2NegADimQueryFn> g_fast_cat2_neg_a_dim_query{nullptr};
+std::atomic<const AclEagerMatmulHooks*> g_acl_eager_matmul_hooks{nullptr};
+std::atomic<const AclEagerOptimHooks*> g_acl_eager_optim_hooks{nullptr};
+std::atomic<const CudaEagerAdamwHooks*> g_cuda_eager_adamw_hooks{nullptr};
+std::atomic<CudaEagerClipGradNormFn> g_cuda_eager_clip_grad_norm{nullptr};
 } // namespace
 
 void register_cuda_packed_bmm_launcher(CudaPackedBmmLaunchFn fn) {
@@ -491,6 +495,31 @@ void register_cuda_bmm_direct_dispatch(CudaBmmDirectDispatchFn fn) {
 }
 CudaBmmDirectDispatchFn lookup_cuda_bmm_direct_dispatch() {
     return g_cuda_bmm_direct_dispatch.load(std::memory_order_acquire);
+}
+
+void register_acl_eager_matmul_hooks(const AclEagerMatmulHooks* hooks) {
+    g_acl_eager_matmul_hooks.store(hooks, std::memory_order_release);
+}
+const AclEagerMatmulHooks* lookup_acl_eager_matmul_hooks() {
+    return g_acl_eager_matmul_hooks.load(std::memory_order_acquire);
+}
+void register_acl_eager_optim_hooks(const AclEagerOptimHooks* hooks) {
+    g_acl_eager_optim_hooks.store(hooks, std::memory_order_release);
+}
+const AclEagerOptimHooks* lookup_acl_eager_optim_hooks() {
+    return g_acl_eager_optim_hooks.load(std::memory_order_acquire);
+}
+void register_cuda_eager_adamw_hooks(const CudaEagerAdamwHooks* hooks) {
+    g_cuda_eager_adamw_hooks.store(hooks, std::memory_order_release);
+}
+const CudaEagerAdamwHooks* lookup_cuda_eager_adamw_hooks() {
+    return g_cuda_eager_adamw_hooks.load(std::memory_order_acquire);
+}
+void register_cuda_eager_clip_grad_norm(CudaEagerClipGradNormFn fn) {
+    g_cuda_eager_clip_grad_norm.store(fn, std::memory_order_release);
+}
+CudaEagerClipGradNormFn lookup_cuda_eager_clip_grad_norm() {
+    return g_cuda_eager_clip_grad_norm.load(std::memory_order_acquire);
 }
 
 void register_fast_cat2_neg_a_dim_query(FastCat2NegADimQueryFn fn) {
