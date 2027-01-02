@@ -51,6 +51,7 @@ from .module_methods import (
     _module_float,
     _module_double,
     _module_half,
+    _module_bfloat16,
     _zero_grad,
     _buffers,
     _get_submodule,
