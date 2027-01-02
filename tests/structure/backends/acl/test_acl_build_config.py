@@ -256,3 +256,56 @@ def test_provider_source_inventory_is_explicit_and_complete(acl):
     assert actual == set(sources) | {"src/backend.cc", "src/foreach_coefficients.cc",
                                      "src/workspace.cc"}
     assert "glob" not in vars(acl)
+
+
+def test_configure_discovers_cann91_devkit_lib64_without_top_level_lib64(
+    acl, setup, monkeypatch, tmp_path
+):
+    toolkit = tmp_path / "cann-9.1.1"
+    arch_lib = toolkit / "aarch64-linux" / "lib64"
+    arch_lib.mkdir(parents=True)
+    monkeypatch.setenv("ASCEND_TOOLKIT_HOME", str(toolkit))
+    config = acl.configure(setup.context)
+    flags = config.cc_flags.split()
+    assert f"-L{arch_lib}/" in flags
+    assert f"-L{toolkit / 'lib64'}/" not in flags
+
+    runtime_lib = toolkit / "runtime" / "lib64"
+    runtime_lib.mkdir(parents=True)
+    config_with_runtime = acl.configure(setup.context)
+    flags_with_runtime = config_with_runtime.cc_flags.split()
+    assert f"-L{arch_lib}/" in flags_with_runtime
+    assert f"-L{runtime_lib}/" in flags_with_runtime
+    assert flags_with_runtime.index(f"-L{arch_lib}/") < flags_with_runtime.index(f"-L{runtime_lib}/")
+
+
+def test_configure_preserves_traditional_lib64_and_deduplicates_symlinks(
+    acl, setup, monkeypatch, tmp_path
+):
+    # Empty toolkit falls back to traditional <home>/lib64.
+    empty_toolkit = tmp_path / "empty-cann"
+    empty_toolkit.mkdir()
+    monkeypatch.setenv("ASCEND_TOOLKIT_HOME", str(empty_toolkit))
+    assert f"-L{empty_toolkit / 'lib64'}/" in acl.configure(setup.context).cc_flags.split()
+
+    # Traditional <home>/lib64 symlinked to <home>/aarch64-linux/lib64 deduplicates.
+    symlink_toolkit = tmp_path / "cann-8.x-symlink"
+    arch_lib = symlink_toolkit / "aarch64-linux" / "lib64"
+    arch_lib.mkdir(parents=True)
+    top_lib = symlink_toolkit / "lib64"
+    top_lib.symlink_to(arch_lib)
+    monkeypatch.setenv("ASCEND_TOOLKIT_HOME", str(symlink_toolkit))
+    symlink_flags = [f for f in acl.configure(setup.context).cc_flags.split() if f.startswith("-L")]
+    assert symlink_flags == [f"-L{top_lib}/"]
+
+    # Distinct <home>/lib64, <home>/x86_64-linux/lib64, and <home>/runtime/lib64 are all emitted.
+    multi_toolkit = tmp_path / "cann-multi"
+    for rel in ("lib64", "x86_64-linux/lib64", "runtime/lib64"):
+        (multi_toolkit / rel).mkdir(parents=True)
+    monkeypatch.setenv("ASCEND_TOOLKIT_HOME", str(multi_toolkit))
+    multi_flags = [f for f in acl.configure(setup.context).cc_flags.split() if f.startswith("-L")]
+    assert multi_flags == [
+        f"-L{multi_toolkit / 'lib64'}/",
+        f"-L{multi_toolkit / 'x86_64-linux/lib64'}/",
+        f"-L{multi_toolkit / 'runtime/lib64'}/",
+    ]

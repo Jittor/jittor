@@ -261,12 +261,12 @@ def concat(x, dim=0):
 _ORIG_CONCAT = concat
 
 
-def constant_pad_acl(x, amounts, value):
+def constant_pad_acl(x, amounts, value=0.0):
     if not all((isinstance(width, (int, np.integer)) for width in amounts)) or any(
         (int(width) < 0 for width in amounts)
     ):
         return None
-    fill_value = float(value)
+    fill_value = 0.0 if value is None else float(value)
     dtype_name = _jittor_dtype_name(x.dtype)
     if (
         len(amounts) > 0

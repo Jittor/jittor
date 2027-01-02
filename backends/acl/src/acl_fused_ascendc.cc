@@ -2059,6 +2059,19 @@ namespace jittor
             return string();
         }
 
+        string acl_link_flags(const string &home, const string &devkit)
+        {
+            string flags;
+            auto add_lib_dir = [&](const string &dir) {
+                if (dir_exists(dir)) flags += " -L\"" + dir + "\"";
+            };
+            if (!devkit.empty()) add_lib_dir(devkit + "/lib64");
+            if (devkit != home) add_lib_dir(home + "/lib64");
+            add_lib_dir(home + "/runtime/lib64");
+            if (flags.empty()) flags = " -L\"" + home + "/lib64\"";
+            return flags + " -lascendcl -lruntime";
+        }
+
         int vector_cores()
         {
             static const int cached = []() -> int {
@@ -2139,7 +2152,7 @@ namespace jittor
                     + " --cce-aicore-arch=" + arch
                     + " --cce-auto-sync --cce-mask-opt -w -DTILING_KEY_VAR=0 -fPIC -shared"
                     + cxx + inc;
-                out.link = " -L\"" + home + "/lib64\" -lascendcl -lruntime";
+                out.link = acl_link_flags(home, devkit);
                 out.ready = true;
                 LOGv << "AscendC fusion toolchain:" << ccec << "arch" << arch;
                 return out;
@@ -2182,7 +2195,7 @@ namespace jittor
                 out.ccec = bisheng;
                 out.flags = " -xcce -O2 -std=c++17 --cce-aicore-arch=" + arch
                     + " -fPIC -shared -w" + cxx + inc;
-                out.link = " -L\"" + home + "/lib64\" -lascendcl -lruntime";
+                out.link = acl_link_flags(home, devkit);
                 out.ready = true;
                 LOGv << "AscendC MIX toolchain:" << bisheng << "arch" << arch;
                 return out;
