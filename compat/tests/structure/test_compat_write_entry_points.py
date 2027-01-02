@@ -308,6 +308,10 @@ CLASSIFIED = {
     # A collective asking for NCCL on a job the preflight did not see; setdefault,
     # so it never overwrites a decision someone else made.
     (C + "collectives.py", "_nccl_ops", "env"): "runtime",
+    # Forked DataLoader worker children synchronize parent env/sys.path before
+    # executing _dataloader_worker.main() and exit via os._exit(0).
+    (C + "torch/_dataloader_forkserver.py", "main", "env"): "runtime",
+    (C + "torch/_dataloader_forkserver.py", "main", "sys.path"): "runtime",
 
     # ---- before any transaction exists -------------------------------------
     # The preflight runs before `import jittor` loads the core, which is the only
