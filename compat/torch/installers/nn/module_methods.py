@@ -2191,6 +2191,35 @@ def _module_type(self, dst_type=None):
     return self._apply(lambda t: t.type(dst_type))
 
 
+def _replicate_for_data_parallel(self):
+    """Torch's ``Module._replicate_for_data_parallel`` shallow replica helper."""
+    replica = self.__new__(type(self))
+    replica.__dict__ = self.__dict__.copy()
+    for view_key in ("_parameters", "_buffers", "_modules", "_torch_parameter_mapping_override"):
+        replica.__dict__.pop(view_key, None)
+    for set_key in (
+        "_parameter_names",
+        "_non_parameter_names",
+        "_buffer_names",
+        "_non_persistent_buffer_names",
+        "_module_none_names",
+    ):
+        names = replica.__dict__.get(set_key)
+        if isinstance(names, set):
+            replica.__dict__[set_key] = names.copy()
+    if isinstance(self, jt.nn.Sequential) and isinstance(replica.__dict__.get("layers"), dict):
+        copied_layers = replica.__dict__["layers"].copy()
+        replica.__dict__["layers"] = copied_layers
+        replica.__dict__["_modules"] = copied_layers
+    for param_name in tuple(self._parameters):
+        replica.__dict__.pop(param_name, None)
+    if "_parameter_names" in replica.__dict__:
+        replica.__dict__["_parameter_names"] = set()
+    replica._parameters = {}
+    replica._is_replica = True
+    return replica
+
+
 # torch's nn.Module keeps `_non_persistent_buffers_set`, a set of the
 # *immediate* (non-recursive) buffer attribute names that were registered
 # with persistent=False. transformers' from_pretrained reads it via
@@ -2672,6 +2701,7 @@ def _install_module_methods(nn, registry=None):
     M.train = _train
     M.eval = _eval
     M._apply = _module_apply
+    M._replicate_for_data_parallel = _replicate_for_data_parallel
     M.to = _module_to
     M.to_empty = _module_to_empty
     M.cuda = _module_cuda

@@ -119,5 +119,64 @@ class TestCustomModuleState:
         assert value.grad is None
         np.testing.assert_array_equal(leaf.grad.cpu().numpy(), 1.0)
 
+    def test_replicate_for_data_parallel_shallow_clones_module_state(self, device):
+        root = _Stateful().to(device)
+        root.register_buffer("temp", torch.tensor([7.0], device=device), persistent=False)
+        root.child = torch.nn.Linear(2, 2).to(device)
+        root.cache = {"shared": True}
+
+        replica = root._replicate_for_data_parallel()
+        assert type(replica) is type(root)
+        assert replica is not root
+        assert getattr(replica, "_is_replica", False) is True
+        assert getattr(root, "_is_replica", False) is False
+        assert replica.cache is root.cache
+        assert dict(replica._parameters) == {}
+        assert list(replica.named_parameters(recurse=False)) == []
+        assert [name for name, _ in replica.named_parameters(recurse=True)] == [
+            "child.weight", "child.bias",
+        ]
+        assert not hasattr(replica, "weight")
+        assert list(root._parameters.keys()) == ["weight"]
+        assert "count" in replica._buffers and "temp" in replica._buffers
+        assert "temp" in replica._non_persistent_buffers_set
+        assert replica._buffers is not root._buffers
+        assert replica._modules is not root._modules
+
+        replica._buffers["count"] = torch.tensor([99], dtype=torch.int64, device=device)
+        np.testing.assert_array_equal(root.count.cpu().numpy(), [3])
+        np.testing.assert_array_equal(replica.count.cpu().numpy(), [99])
+
+        replica._modules["child"] = torch.nn.Identity()
+        assert isinstance(root.child, torch.nn.Linear)
+        assert isinstance(replica.child, torch.nn.Identity)
+
+    def test_replicate_for_data_parallel_containers(self, device):
+        seq = torch.nn.Sequential(torch.nn.Linear(2, 2).to(device))
+        seq_rep = seq._replicate_for_data_parallel()
+        assert seq_rep._is_replica is True
+        assert seq_rep._modules is not seq._modules
+        seq_rep._modules["0"] = torch.nn.Identity()
+        assert isinstance(seq[0], torch.nn.Linear)
+        assert isinstance(seq_rep[0], torch.nn.Identity)
+
+        mlist = torch.nn.ModuleList([torch.nn.Linear(2, 2).to(device)])
+        mlist_rep = mlist._replicate_for_data_parallel()
+        mlist_rep._modules["0"] = torch.nn.Identity()
+        assert isinstance(mlist[0], torch.nn.Linear)
+        assert isinstance(mlist_rep[0], torch.nn.Identity)
+
+        mdict = torch.nn.ModuleDict({"a": torch.nn.Linear(2, 2).to(device)})
+        mdict_rep = mdict._replicate_for_data_parallel()
+        mdict_rep._modules["a"] = torch.nn.Identity()
+        assert isinstance(mdict["a"], torch.nn.Linear)
+        assert isinstance(mdict_rep["a"], torch.nn.Identity)
+
+        plist = torch.nn.ParameterList([torch.nn.Parameter(torch.ones(2, device=device))])
+        plist_rep = plist._replicate_for_data_parallel()
+        assert len(plist_rep) == 1
+        assert list(plist_rep.named_parameters()) == []
+        assert len(list(plist.named_parameters())) == 1
+
 
 instantiate_device_type_tests(TestCustomModuleState, globals(), only_for=("cpu", "cuda"))
