@@ -24,8 +24,20 @@ from ...context import get_install_context, registry_for
 from ...fidelity import Fidelity, register_fidelity
 from ...parameter_containers import ParameterDictAdapter, ParameterListAdapter
 from ...nested import _torch_register_leaf
+from ...tensor_layout import (
+    CHANNELS_LAST,
+    CHANNELS_LAST_3D,
+    CONTIGUOUS_FORMAT,
+    PRESERVE_FORMAT,
+    copy_channels_last,
+    copy_channels_last_3d,
+    is_channels_last,
+    is_channels_last_3d,
+    memory_format,
+    resolve_meta_strides,
+)
 from ...tensor_state import get_tensor_state, compatibility_owner
-from ...types import _device_is_cpu, _device_is_cuda, _device_type_name, _is_index, _make_cpu_resident, _make_cuda_resident, _normalize_device_arg, current_accelerator_index, device, dtype, _cuda_index_of
+from ...types import _PYTHON_SCALAR_DTYPES, _device_is_cpu, _device_is_cuda, _device_type_name, _is_index, _make_cpu_resident, _make_cuda_resident, _normalize_device_arg, current_accelerator_index, device, dtype, _cuda_index_of
 from ....diagnostics import EXPECTED, swallowed
 from ....stub_policy import unimplemented as _unimplemented
 from .... import fsdp_hooks as _fsdp_hooks
@@ -1378,17 +1390,21 @@ def _module_meta_placeholder(v, ds=None, copy=False):
         requires_grad=bool(getattr(v, "requires_grad", not v.is_stop_grad())))
 
 
+def _module_float_only_conversion(ds, v):
+    """Convert only floating-point tensors to ``ds``, preserving complex/int/bool."""
+    if hasattr(v, "is_floating_point"):
+        is_float = bool(v.is_floating_point())
+    else:
+        is_float = _jittor_dtype_name(v.dtype) in _MODULE_FLOAT_DTYPES
+    if not is_float:
+        return v
+    return _module_to_conversion(ds, None, False, v)
+
+
 def _module_cast_float_dtype(self, ds):
-    """Cast every floating parameter of this module in place."""
-    if getattr(type(self), "_frontend_tensor_type", None) is not None:
-        return self._apply(
-            _functools.partial(_module_to_conversion, ds, None, False))
+    """Cast every floating-point parameter, buffer, and gradient of this module in place."""
     if ds is not None and ds in _MODULE_FLOAT_DTYPES:
-        for p in self.parameters():
-            if p.dtype.is_float() if hasattr(p.dtype, "is_float") else ("float" in _jittor_dtype_name(p.dtype)):
-                new_p = _module_cast_var_if_needed(p, ds)
-                if new_p is not p:
-                    p._rebind_detached(new_p)
+        return self._apply(_functools.partial(_module_float_only_conversion, ds))
     return self
 
 
@@ -1457,9 +1473,13 @@ def _module_replace_vars(self, convert, recurse=True):
         for module in modules:
             # The role accessor also covers ParameterList/ParameterDict, whose
             # values do not live as ordinary public instance attributes.
-            for name, value, role in tuple(module._var_roles()):
-                if role not in ("parameter", "buffer", "non_persistent_buffer"):
-                    continue
+            # Process parameters before buffers to match PyTorch's Module._apply.
+            roles = tuple(module._var_roles())
+            ordered_roles = (
+                [entry for entry in roles if entry[2] == "parameter"]
+                + [entry for entry in roles if entry[2] in ("buffer", "non_persistent_buffer")]
+            )
+            for name, value, role in ordered_roles:
                 identity = id(value)
                 if (role == "parameter" and identity in converted
                         and bool(value._is_meta) != bool(converted[identity]._is_meta)):
@@ -1468,7 +1488,18 @@ def _module_replace_vars(self, convert, recurse=True):
                     identity = (identity, id(module), str(name))
                 if identity not in converted:
                     replacement = convert(value)
+                    if not isinstance(replacement, jt.Var):
+                        raise TypeError(
+                            "expected Tensor from Module._apply conversion, got %s"
+                            % (type(replacement).__name__,)
+                        )
                     if role == "parameter":
+                        if (bool(value.requires_grad)
+                                and _jittor_dtype_name(replacement.dtype) not in _MODULE_CONVERTIBLE_DTYPES):
+                            raise RuntimeError(
+                                "data set to a tensor that requires gradients must be "
+                                "floating point or complex dtype"
+                            )
                         parameter = value
                         if replacement is not value:
                             is_wrapper = (
@@ -1575,12 +1606,120 @@ def _module_replace_vars(self, convert, recurse=True):
                     container[name] = new_value
     return self
 
-def _module_to_conversion(ds, dev, copy, v):
-    """Convert one Var for ``_module_to``: dtype cast, then residency.
+def _invalid_module_to(args, kwargs):
+    """Build PyTorch's ``to()`` overload mismatch ``TypeError``."""
+    def typename(value):
+        if isinstance(value, (dtype, device, memory_format)):
+            return "torch." + type(value).__name__
+        return type(value).__name__
+
+    parts = [typename(arg) for arg in args]
+    parts.extend(f"{key}={typename(kwargs[key])}" for key in reversed(kwargs))
+    got = ", ".join(parts) + (", " if not args else "")
+    tail = ("bool non_blocking = False, bool copy = False, *, "
+            "torch.memory_format memory_format = None)\n")
+    return TypeError(
+        f"to() received an invalid combination of arguments - got ({got}), but expected one of:\n"
+        f" * (torch.device device = None, torch.dtype dtype = None, {tail}"
+        f" * (torch.dtype dtype, {tail}"
+        f" * (Tensor tensor, {tail}"
+    )
+
+
+def _parse_module_to(args, kwargs):
+    """Bind ``nn.Module.to`` overloads matching ``torch._C._nn._parse_to``."""
+    options = dict(kwargs)
+    has_copy = "copy" in options
+    positional_bool_tensor = False
+    if args:
+        first = args[0]
+        if isinstance(first, jt.Var) or isinstance(first, bool):
+            fields = ("tensor", "non_blocking", "copy")
+            positional_bool_tensor = isinstance(first, bool)
+        elif (isinstance(first, dtype)
+              or (type(first) is type and first in _PYTHON_SCALAR_DTYPES)):
+            fields = ("dtype", "non_blocking", "copy")
+        else:
+            fields = ("device", "dtype", "non_blocking", "copy")
+        if len(args) > len(fields):
+            raise _invalid_module_to(args, kwargs)
+        if fields[0] == "dtype" and ("device" in options or "tensor" in options):
+            raise _invalid_module_to(args, kwargs)
+        if fields[0] == "tensor" and ("device" in options or "dtype" in options):
+            raise _invalid_module_to(args, kwargs)
+        for name, value in zip(fields, args):
+            if name in options:
+                raise _invalid_module_to(args, kwargs)
+            if name == "copy":
+                has_copy = True
+            options[name] = value
+
+    if "tensor" in options:
+        other = options.pop("tensor")
+        if "device" in options or "dtype" in options:
+            raise _invalid_module_to(args, kwargs)
+        if isinstance(other, jt.Var):
+            dev = other.device
+            dt = dtype._registry[_jittor_dtype_name(other.dtype)]
+        elif positional_bool_tensor and isinstance(other, bool):
+            dev = device("cpu")
+            dt = dtype._registry["bool"]
+        else:
+            raise _invalid_module_to(args, kwargs)
+    else:
+        dev = options.pop("device", None)
+        dt = options.pop("dtype", None)
+
+    non_blocking = options.pop("non_blocking", False)
+    copy = options.pop("copy", False)
+    fmt = options.pop("memory_format", None)
+
+    if options or not isinstance(non_blocking, bool) or not isinstance(copy, bool):
+        raise _invalid_module_to(args, kwargs)
+    if fmt is not None and type(fmt) is not memory_format:
+        raise _invalid_module_to(args, kwargs)
+    if dt is not None:
+        if type(dt) is type and dt in _PYTHON_SCALAR_DTYPES:
+            dt = _PYTHON_SCALAR_DTYPES[dt]
+        if not isinstance(dt, dtype):
+            raise _invalid_module_to(args, kwargs)
+    if dev is not None:
+        if isinstance(dev, bool):
+            raise _invalid_module_to(args, kwargs)
+        if _is_index(dev):
+            dev = _normalize_device_arg(dev, "torch.nn.Module.to")
+        elif isinstance(dev, str):
+            raw_dev = dev
+            try:
+                dev = _normalize_device_arg(raw_dev, "torch.nn.Module.to")
+            except RuntimeError as exc:
+                if "device type at start of device string" in str(exc):
+                    raise RuntimeError("Invalid device string: %r" % (raw_dev,)) from None
+                raise
+        elif isinstance(dev, device) or isinstance(getattr(dev, "type", None), str):
+            dev = _normalize_device_arg(dev, "torch.nn.Module.to")
+        else:
+            raise _invalid_module_to(args, kwargs)
+    if has_copy:
+        raise RuntimeError(".to() does not accept copy argument")
+    return dev, dt, non_blocking, fmt
+
+
+def _module_to_conversion(ds, dev, copy, v, memory_format_opt=None):
+    """Convert one Var for ``_module_to``: dtype cast, residency, and memory format.
 
     Split out of ``_module_to`` so this file holds no closures; ``_module_to``
-    hands the decoded (dtype, device, copy) triple over with a partial.
+    hands the decoded conversion options over with a partial.
     """
+    effective_fmt = (
+        memory_format_opt
+        if (memory_format_opt is not None and v.ndim in (4, 5))
+        else None
+    )
+    if effective_fmt is CHANNELS_LAST and v.ndim != 4:
+        raise RuntimeError("required rank 4 tensor to use channels_last format")
+    if effective_fmt is CHANNELS_LAST_3D and v.ndim != 5:
+        raise RuntimeError("required rank 5 tensor to use channels_last_3d format")
     frontend_base = next(
         (base for base in reversed(type(v).__mro__)
          if "_frontend_backend" in vars(base)), jt.Var)
@@ -1595,9 +1734,12 @@ def _module_to_conversion(ds, dev, copy, v):
             requested["dtype"] = dtype._registry[ds]
         if copy:
             requested["copy"] = True
+        if effective_fmt is not None:
+            requested["memory_format"] = effective_fmt
         return v.to(**requested)
+    is_meta = getattr(v, "_is_meta", False)
     target_meta = _device_type_name(dev) == "meta"
-    if getattr(v, "_is_meta", False) and dev is not None and not target_meta:
+    if is_meta and dev is not None and not target_meta:
         raise NotImplementedError("Cannot copy out of meta tensor; no data!")
     out = v
     target_ds = None
@@ -1608,15 +1750,28 @@ def _module_to_conversion(ds, dev, copy, v):
             is_convertible = _jittor_dtype_name(v.dtype) in _MODULE_CONVERTIBLE_DTYPES
         if is_convertible:
             target_ds = ds
-    if target_meta:
+    if target_meta or (is_meta and dev is None and (target_ds is not None or effective_fmt is not None)):
         if frontend_base is jt.Var:
             # A native child has no Torch Tensor.to method.
-            return _module_meta_placeholder(v, ds=target_ds, copy=copy)
-        requested = {"device": dev}
+            out = _module_meta_placeholder(v, ds=target_ds, copy=copy)
+            if effective_fmt is not None:
+                shape = tuple(int(d) for d in out.shape)
+                src_strides = tuple(int(s) for s in out._storage_strides())
+                target_strides = resolve_meta_strides(
+                    shape, src_strides=src_strides, memory_format=effective_fmt,
+                )
+                if target_strides != src_strides:
+                    out = jt.core.meta_to(out, _jittor_dtype_name(out.dtype), list(target_strides))
+            return out
+        requested = {}
+        if target_meta:
+            requested["device"] = dev
         if target_ds is not None:
             requested["dtype"] = dtype._registry[target_ds]
         if copy:
             requested["copy"] = True
+        if effective_fmt is not None:
+            requested["memory_format"] = effective_fmt
         with jt.no_grad():
             return v.to(**requested)
     if target_ds is not None:
@@ -1637,62 +1792,38 @@ def _module_to_conversion(ds, dev, copy, v):
         target_dev = device(kind, int(idx))
         inplace = out is v and getattr(v, "_base", None) is None
         out = _make_cuda_resident(out, force=True, inplace=inplace, device=target_dev)
+    if effective_fmt is CONTIGUOUS_FORMAT:
+        if not out._storage_is_contiguous():
+            from jittor._core.var import device_scope_like
+            with device_scope_like(out, prefer_reference=True), jt.no_grad():
+                out = out.contiguous()
+    elif effective_fmt is CHANNELS_LAST:
+        if not is_channels_last(out):
+            from jittor._core.var import device_scope_like
+            with device_scope_like(out, prefer_reference=True), jt.no_grad():
+                out = copy_channels_last(out)
+    elif effective_fmt is CHANNELS_LAST_3D:
+        if not is_channels_last_3d(out):
+            from jittor._core.var import device_scope_like
+            with device_scope_like(out, prefer_reference=True), jt.no_grad():
+                out = copy_channels_last_3d(out)
     return out
 
 
 def _module_to(self, *args, **kwargs):
-    """Torch's ``Module.to``: cast floating/complex tensors, migrate residency."""
-    # torch Module.to(device/dtype/...) casts floating/complex tensors and
-    # migrates tensor residency when an explicit cpu/cuda/npu device is given.
-    _KNOWN_MODULE_TO_KEYWORDS = ("device", "dtype", "non_blocking", "copy", "memory_format")
-    unknown = [name for name in kwargs if name not in _KNOWN_MODULE_TO_KEYWORDS]
-    if unknown:
-        raise TypeError(
-            "Module.to() got an unexpected keyword argument %r"
-            % (sorted(unknown)[0],))
-    ds = None
-    dev = None
-    if "device" in kwargs and kwargs["device"] is not None:
-        dev = _normalize_device_arg(kwargs["device"], "torch.nn.Module.to")
-    if "dtype" in kwargs and kwargs["dtype"] is not None:
-        raw_dt = kwargs["dtype"]
-        if isinstance(raw_dt, dtype):
-            ds = raw_dt.name
-        elif isinstance(raw_dt, str) and raw_dt.replace("torch.", "") in dtype._registry:
-            ds = raw_dt.replace("torch.", "")
-        else:
-            raise TypeError(
-                "nn.Module.to() expected dtype to be a torch.dtype, got %r"
-                % (raw_dt,))
-    copy = bool(kwargs.get("copy", False))
-    for a in args:
-        if isinstance(a, dtype):
-            ds = a.name
-        elif isinstance(a, device):
-            dev = _normalize_device_arg(a, "torch.nn.Module.to")
-        elif isinstance(a, jt.Var):
-            ds = _jittor_dtype_name(a.dtype)
-            dev = a.device
-        elif isinstance(a, bool):
-            # torch's Module.to(non_blocking) flag; not a device.
-            continue
-        elif _is_index(a):
-            dev = _normalize_device_arg(a, "torch.nn.Module.to")
-        elif isinstance(a, str):
-            bare = a.replace("torch.", "")
-            if bare in dtype._registry:
-                ds = bare
-            else:
-                dev = _normalize_device_arg(a, "torch.nn.Module.to")
+    """Torch's ``Module.to``: cast floating/complex tensors, migrate residency, convert layout."""
+    dev, dt, _non_blocking, convert_to_format = _parse_module_to(args, kwargs)
+    ds = dt.name if dt is not None else None
     if ds is not None and ds not in _MODULE_CONVERTIBLE_DTYPES:
         raise TypeError(
             "nn.Module.to only accepts floating point or complex dtypes, "
-            "but got desired dtype=%s" % (ds,))
+            "but got desired dtype=%s" % (dt,)
+        )
     dev_kind = _device_type_name(dev)
     if dev_kind in ("cuda", "npu"):
         from ...frontend import _placement_request
         _placement_request(jt, dev)
-    if dev is not None or ds is not None:
+    if dev is not None or ds is not None or convert_to_format is not None:
         # `_apply` rebinds every parameter and buffer with ``.data = ...``;
         # outside a write scope each of those resolves its destination's
         # readers with a process-wide sync.  On the H3 video VAE (561
@@ -1702,7 +1833,10 @@ def _module_to(self, *args, **kwargs):
             _optimizer_write_scope)
         with _optimizer_write_scope():
             return self._apply(
-                _functools.partial(_module_to_conversion, ds, dev, copy))
+                _functools.partial(
+                    _module_to_conversion, ds, dev, False,
+                    memory_format_opt=convert_to_format,
+                ))
     return self
 
 
@@ -1790,6 +1924,11 @@ def _module_double(self):
 def _module_half(self):
     """Torch's ``Module.half``."""
     return _module_cast_float_dtype(self, "float16")
+
+
+def _module_bfloat16(self):
+    """Torch's ``Module.bfloat16``."""
+    return _module_cast_float_dtype(self, "bfloat16")
 
 
 # torch's zero_grad() clears each param's .grad so the next backward starts
@@ -2211,11 +2350,18 @@ _module_share_memory.__name__ = "share_memory"
 _module_share_memory.__qualname__ = "Module.share_memory"
 
 
-def _module_type(self, dst_type=None):
+def _module_type_conversion(dst_type, value):
+    """Convert one parameter or buffer via ``Tensor.type(dst_type)``."""
+    return value.type(dst_type)
+
+
+def _module_type(self, dst_type):
     """Torch's ``Module.type``: cast parameters and buffers to ``dst_type``."""
-    if dst_type is None:
-        return self
-    return self._apply(lambda t: t.type(dst_type))
+    return self._apply(_functools.partial(_module_type_conversion, dst_type))
+
+
+_module_type.__name__ = "type"
+_module_type.__qualname__ = "Module.type"
 
 
 def _replicate_for_data_parallel(self):
@@ -2331,11 +2477,12 @@ register_fidelity(
     "identity. Does not implement Torch future swap/set-data policies.")
 register_fidelity(
     "torch.nn.Module.to", _module_to, Fidelity.APPROXIMATE,
-    "In place like torch: casts only floating-point Vars (integer buffers "
-    "survive to(float64)) and migrates residency for cpu/cuda/npu, keeping "
-    "parameter object identity so a live optimizer or state_dict stays valid. "
-    "memory_format= and non_blocking= are accepted and ignored; supports cpu/cuda/npu "
-    "and metadata-only meta tensors.")
+    "In place like torch: casts floating/complex Vars (integer buffers "
+    "survive to(float64)), migrates residency for cpu/cuda/npu, converts "
+    "4D/5D memory_format layouts, and validates overloads, keeping parameter "
+    "object identity so a live optimizer or state_dict stays valid. "
+    "non_blocking= is accepted and ignored; supports cpu/cuda/npu and "
+    "metadata-only meta tensors.")
 register_fidelity(
     "torch.nn.Module.to_empty", _module_to_empty, Fidelity.APPROXIMATE,
     "Reallocates parameters and buffers without copying values. device=None "
@@ -2747,14 +2894,10 @@ def _install_module_methods(nn, registry=None):
     M.npu = _module_npu
     M.cpu = _module_cpu
     M.zero_grad = _zero_grad
-    # Guarded: jittor owns `half` natively and its version wins, exactly as
-    # before this promotion.
-    if not hasattr(M, "float"):
-        M.float = _module_float
-    if not hasattr(M, "double"):
-        M.double = _module_double
-    if not hasattr(M, "half"):
-        M.half = _module_half
+    M.float = _module_float
+    M.double = _module_double
+    M.half = _module_half
+    M.bfloat16 = _module_bfloat16
     if not hasattr(M, "buffers"):
         M.buffers = _buffers
     if not hasattr(M, "get_submodule"):
@@ -2777,7 +2920,7 @@ def _install_module_methods(nn, registry=None):
         M._non_persistent_buffers_set = property(_nonpersist_set)
 
     register_api_bindings(M, 'torch.nn.Module',
-        ('__setattr__', 'add_module', 'buffers', 'children', 'cpu', 'cuda', 'double', 'eval', 'execute', 'float', 'forward', 'get_buffer', 'get_execution_pipelining', 'get_parameter', 'get_submodule', 'half', 'load_state_dict', 'modules', 'named_buffers', 'named_modules', 'named_parameters', 'npu', 'parameters', 'register_buffer', 'register_parameter', 'set_execution_pipelining', 'set_submodule', 'share_memory', 'to', 'to_empty', 'train', 'type', 'zero_grad') + tuple(()),
+        ('__setattr__', 'add_module', 'bfloat16', 'buffers', 'children', 'cpu', 'cuda', 'double', 'eval', 'execute', 'float', 'forward', 'get_buffer', 'get_execution_pipelining', 'get_parameter', 'get_submodule', 'half', 'load_state_dict', 'modules', 'named_buffers', 'named_modules', 'named_parameters', 'npu', 'parameters', 'register_buffer', 'register_parameter', 'set_execution_pipelining', 'set_submodule', 'share_memory', 'to', 'to_empty', 'train', 'type', 'zero_grad') + tuple(()),
         Fidelity.APPROXIMATE, 'Module state and parameter management over native holders; Torch lazy iterator, meta, and layout semantics are approximate')
     register_api_bindings(M, 'torch.nn.Module', ('extra_repr',),
         Fidelity.EXACT, 'Torch Module default extra_repr is empty; explicit subclass overrides retain normal MRO precedence')
