@@ -637,7 +637,7 @@ def _collate_cpu_tensors(batch, g):
     # device copies still benefit from its pinned host memory policy.
     out = None
     if large:
-        out = view(g.empty((len(batch), *shape), device="cpu", dtype=name))
+        out = view(g.empty((len(batch), *shape), device="cpu", dtype=getattr(g, name)))
     values = np.stack([view(value) for value in batch], out=out)
     if name == "bool":
         # Own the completed rows before their NumPy backing arrays can be
@@ -780,7 +780,8 @@ def _default_collate(batch):
                         else isinstance(v, _np.generic) for v in batch)):
             # Only transfer the fresh stack allocation, never a sample's storage.
             return g.Tensor(jt.from_dlpack(values, copy=False).stop_grad())
-        return g.as_tensor(values, dtype=_jittor_dtype_name(values.dtype)).requires_grad_(False)
+        public_dtype = getattr(g, _jittor_dtype_name(values.dtype), None)
+        return g.as_tensor(values, dtype=public_dtype).requires_grad_(False)
     if isinstance(elem, int):
         return g.as_tensor(batch).requires_grad_(False)
     if isinstance(elem, float):
