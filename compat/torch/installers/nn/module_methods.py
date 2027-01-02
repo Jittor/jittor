@@ -859,12 +859,21 @@ def _apply_loaded_parameters(self, state_dict, assign, recurse=True, *, _synced=
                 owner, leaf = _find_state_owner(self, key)
                 if owner is not None and leaf is not None:
                     assigned = value
-                    if (param_cls is not None
-                            and isinstance(target, param_cls)
-                            and isinstance(value, jt.Var)):
+                    owner_frontend = getattr(type(owner), "_nn_frontend_owner", None)
+                    owner_param_cls = (
+                        owner_frontend.Parameter if owner_frontend is not None else param_cls
+                    )
+                    is_param_slot = (
+                        owner_param_cls is not None
+                        and (
+                            isinstance(target, owner_param_cls)
+                            or leaf in vars(owner).get("_parameter_names", ())
+                        )
+                    )
+                    if is_param_slot and isinstance(value, jt.Var):
                         target_requires_grad = bool(target.requires_grad)
-                        if not isinstance(value, param_cls):
-                            assigned = param_cls(value, requires_grad=target_requires_grad)
+                        if not isinstance(value, owner_param_cls):
+                            assigned = owner_param_cls(value, requires_grad=target_requires_grad)
                         else:
                             assigned.requires_grad_(target_requires_grad)
                     setattr(owner, leaf, assigned)

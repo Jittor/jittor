@@ -283,6 +283,7 @@ class LayerInitializer:
         )
         self._group_norm = native is getattr(nn_mod, "GroupNorm", None)
         self._conv1d = native is getattr(nn_mod, "Conv1d", None)
+        self._is_multihead = native is getattr(nn_mod, "MultiheadAttention", None)
         self._is_embedding = native.__name__ == "Embedding"
         bn_base = getattr(nn_mod, "BatchNorm", ())
         self._is_batch_norm = isinstance(bn_base, type) and issubclass(native, bn_base)
@@ -463,6 +464,23 @@ class LayerInitializer:
                     # torch layers expose what they were built with.
                     object.__setattr__(module, "padding_mode", padding_mode)
                 adopt_owned_children(owner, module, external, frozen)
+                if self._is_multihead:
+                    # Native MultiheadAttention constructs its own internal
+                    # out_proj = jt.nn.Linear(...) child; adopt its parameters
+                    # so out_proj.weight/bias become nn.Parameter instances.
+                    out_proj = getattr(module, "out_proj", None)
+                    if isinstance(out_proj, owner.Module) and id(out_proj) not in external:
+                        prev_out = vars(out_proj).get("_native_parameter_construction")
+                        object.__setattr__(out_proj, "_native_parameter_construction", True)
+                        try:
+                            adopt_owned_children(owner, out_proj, external, frozen)
+                            for _view_attr in ("_modules", "_parameters", "_buffers"):
+                                getattr(out_proj, _view_attr, None)
+                        finally:
+                            if prev_out is None:
+                                vars(out_proj).pop("_native_parameter_construction", None)
+                            else:
+                                object.__setattr__(out_proj, "_native_parameter_construction", prev_out)
                 for _view_attr in ("_modules", "_parameters", "_buffers"):
                     getattr(module, _view_attr, None)
                 if self._is_batch_norm:
