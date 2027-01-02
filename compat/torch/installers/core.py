@@ -98,7 +98,7 @@ def trunc(input):
     return jt.ternary(input >= 0, jt.floor(input), jt.ceil(input))
 
 
-from .compat_final_batch45 import frac_api as frac, frac_inplace, gradient
+from .compat_final_batch45 import frac, frac_, frac_inplace, gradient, tensor_frac, tensor_frac_
 
 
 def exp2(input):
@@ -122,7 +122,8 @@ def log10(input):
 
 for _unary_api, _unary_impl in (
     ("torch.sign", sign), ("torch.trunc", trunc),
-    ("torch.frac", frac), ("torch.Tensor.frac", frac),
+    ("torch.frac", frac), ("torch.frac_", frac_),
+    ("torch.Tensor.frac", tensor_frac), ("torch.Tensor.frac_", tensor_frac_),
     ("torch.gradient", gradient),
     ("torch.exp2", exp2), ("torch.log10", log10),
 ):
@@ -3492,8 +3493,10 @@ def install_misc(ctx):
     ):
         setattr(owner, name, implementation)
         setattr(var_type, name, implementation)
-    owner.frac = var_type.frac = frac
-    var_type.frac_ = frac_inplace
+    owner.frac = frac
+    owner.frac_ = frac_
+    var_type.frac = tensor_frac
+    var_type.frac_ = tensor_frac_
     owner.gradient = gradient
     tensor_str = modules.get("torch._tensor_str")
     if tensor_str is None:

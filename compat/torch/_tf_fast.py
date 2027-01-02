@@ -86,3 +86,14 @@ def maybe_dispatch_unary_tf(public_fn, input, out=None, extra_kwargs=None, op_na
         ):
             return dispatch_public_op(op_name, (input,), kw, None)
     return False, _NOT_DISPATCHED
+
+
+def maybe_dispatch_unary_method(op_name, self):
+    """Run Layer-2 ``__torch_dispatch__`` for unary Tensor methods (after Layer-1 TF)."""
+    plain = _PLAIN_ARG_TYPES
+    if plain is None:
+        plain = get_plain_arg_types()
+    if not _active_threads and type(self) in plain:
+        return False, _NOT_DISPATCHED
+    from .wrapper_subclass import dispatch_torch_dispatch
+    return dispatch_torch_dispatch(op_name, (self,), {})
