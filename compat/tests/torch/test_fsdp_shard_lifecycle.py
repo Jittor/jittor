@@ -440,18 +440,92 @@ def test_meta_fully_shard_assign_load_and_step_matches_eager(monkeypatch, flat):
 def test_meta_fully_shard_with_cpu_offload_loads_to_cpu():
     from torch.distributed.tensor import Shard, distribute_tensor
 
-    model = torch.nn.Linear(4, 4, bias=False)
+    class OffloadMetaModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(4, 4, bias=False)
+            self.ignored = torch.nn.Parameter(torch.ones((4,), dtype=torch.float32))
+            self.register_buffer("scale", torch.full((4,), 2.0))
+
+        def forward(self, x):
+            return self.linear(x * self.scale) + self.ignored
+
+    model = OffloadMetaModel()
     full_w = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    full_ignored = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
+    full_scale = torch.full((4,), 2.0, dtype=torch.float32)
     model = model.to(torch.device("meta"))
-    fully_shard(model, offload_policy=CPUOffloadPolicy())
-    assert model.weight._is_meta
-    sharded_w = distribute_tensor(
-        full_w.cuda(), model.weight.device_mesh, (Shard(0),)
+    fully_shard(
+        model,
+        offload_policy=CPUOffloadPolicy(),
+        ignored_params={model.ignored},
     )
-    model.load_state_dict({"weight": sharded_w}, assign=True)
-    assert not model.weight._is_meta
-    assert model.weight.device.type == "cpu"
-    assert model.weight.requires_grad
-    full = model.weight.full_tensor()
+    assert model.linear.weight._is_meta
+    assert model.ignored._is_meta
+    assert model.scale._is_meta
+    # CPU-backed DTensor with divisible dim-0 (4 % 2 == 0) must still stage for NCCL gather.
+    cpu_local_w = full_w[jt.rank * 2 : (jt.rank + 1) * 2].cpu()
+    sharded_w = dtensor.DTensor.from_local(
+        cpu_local_w,
+        model.linear.weight.device_mesh,
+        (Shard(0),),
+        shape=(4, 4),
+    )
+    model.load_state_dict(
+        {
+            "linear.weight": sharded_w,
+            "ignored": full_ignored.cpu(),
+            "scale": full_scale.cpu(),
+        },
+        assign=True,
+    )
+    assert not model.linear.weight._is_meta
+    assert model.linear.weight.device.type == "cpu"
+    assert model.linear.weight.requires_grad
+    assert isinstance(model.ignored, torch.nn.Parameter)
+    assert not model.ignored._is_meta
+    assert model.ignored.device.type == "cuda"
+    assert model.ignored.requires_grad
+    assert not model.scale._is_meta
+    assert model.scale.device.type == "cuda"
+    full = model.linear.weight.full_tensor()
     assert full.device.type == "cpu"
     np.testing.assert_array_equal(full.detach().numpy(), full_w.numpy())
+    x = torch.ones((1, 4), device="cuda")
+    out = model(x)
+    expected = (torch.ones((1, 4)) * 2.0) @ full_w.T + full_ignored
+    np.testing.assert_allclose(out.detach().cpu().numpy(), expected.numpy(), atol=1e-5)
+
+
+@two_ranks
+def test_meta_fully_shard_broadcast_distribute_loop_no_collective_reorder():
+    import torch.distributed as dist
+    from torch.distributed.tensor import Shard, distribute_tensor
+
+    model = torch.nn.Sequential(*[torch.nn.Linear(8, 8, bias=True) for _ in range(8)])
+    full_sd = {k: v.detach().clone().cpu() for k, v in model.state_dict().items()}
+    model = model.to(torch.device("meta"))
+    for layer in model:
+        fully_shard(layer)
+    fully_shard(model)
+
+    meta_sd = model.state_dict()
+    sharded_sd = {}
+    if jt.rank == 0:
+        for (name, full_param), target in zip(full_sd.items(), meta_sd.values()):
+            mesh = target.device_mesh
+            buf = full_param.detach().to(mesh.device_type)
+            dist.broadcast(buf, src=0, group=mesh.get_group())
+            sharded_sd[name] = distribute_tensor(buf, mesh, target.placements)
+    else:
+        for name, target in meta_sd.items():
+            mesh = target.device_mesh
+            buf = torch.empty(target.size(), device=mesh.device_type, dtype=target.dtype)
+            dist.broadcast(buf, src=0, group=mesh.get_group())
+            sharded_sd[name] = distribute_tensor(buf, mesh, target.placements)
+
+    model.load_state_dict(sharded_sd, assign=True)
+    for name, param in model.named_parameters():
+        np.testing.assert_allclose(
+            param.full_tensor().detach().cpu().numpy(), full_sd[name].numpy(), atol=1e-6
+        )
