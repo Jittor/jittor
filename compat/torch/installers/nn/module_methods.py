@@ -1290,7 +1290,8 @@ def _train(self, mode=True):
     # filter; a flat is_train sweep silently bypasses it, leaving stale or
     # empty filters and zero output). For ordinary modules this is
     # behaviourally identical to the old flat sweep.
-    mode = bool(mode)
+    if not isinstance(mode, bool):
+        raise ValueError("training mode is expected to be boolean")
     if self.__dict__.get("is_train") is mode and _training_matches(self, mode):
         return self
     was_training = self.__dict__.get("is_train", True)
@@ -1342,7 +1343,7 @@ def _training_matches(module, mode):
 
 def _eval(self):
     """Torch's ``eval()``: ``train(False)``, with no gradient side effects."""
-    return _train(self, False)
+    return self.train(False)
 
 
 _MODULE_FLOAT_DTYPES = ("float16", "bfloat16", "float32", "float64")
@@ -1938,6 +1939,15 @@ def _zero_grad_fast_params(root):
     return items
 
 
+def _sanitize_grad_for_zero(grad):
+    """Clear autograd tracking before zeroing a retained gradient tensor."""
+    if grad.requires_grad:
+        if grad.grad_fn is not None:
+            grad.detach_()
+        else:
+            grad.requires_grad_(False)
+
+
 def _zero_grad(self, set_to_none=True):
     """Torch's ``zero_grad``: a real reset, honoring ``set_to_none``.
 
@@ -2013,6 +2023,7 @@ def _zero_grad(self, set_to_none=True):
             continue
         if set_to_none is False:
             # Keep tensor identity and resolve pending readers in one batch.
+            _sanitize_grad_for_zero(grad)
             pending.append(grad)
         elif set_to_none:
             # Let the setter release this gradient before advancing the walk.
@@ -2020,6 +2031,7 @@ def _zero_grad(self, set_to_none=True):
             p.grad = None
         else:
             # A custom truth test can inspect the preceding parameter.
+            _sanitize_grad_for_zero(grad)
             grad.zero_()
     if pending:
         from ..tensor.method_api import _api_zero_batch
