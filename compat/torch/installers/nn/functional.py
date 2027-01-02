@@ -539,6 +539,110 @@ def _rms_norm(input, normalized_shape, weight=None, eps=None):
         return nn.rms_norm(input, weight, eps)
     return _rms_norm_portable_fp32(input, normalized, weight, eps)
 
+
+def instance_norm(
+    input,
+    running_mean=None,
+    running_var=None,
+    weight=None,
+    bias=None,
+    use_input_stats=True,
+    momentum=0.1,
+    eps=1e-5,
+):
+    from ..cuda.api import _has_torch_function_variadic, _handle_torch_function
+    if _has_torch_function_variadic(input, running_mean, running_var, weight, bias):
+        return _handle_torch_function(
+            instance_norm,
+            (input, running_mean, running_var, weight, bias),
+            input,
+            running_mean=running_mean,
+            running_var=running_var,
+            weight=weight,
+            bias=bias,
+            use_input_stats=use_input_stats,
+            momentum=momentum,
+            eps=eps,
+        )
+    from jittor._core.var import device_scope_like
+    from jittor.nn.functional.normalization import (
+        _affine,
+        _ln_normalize,
+        _restore_half_dtype,
+    )
+    if use_input_stats:
+        if input.ndim < 3:
+            raise ValueError(
+                f"Expected more than 1 spatial element when training, got input size torch.Size({list(input.shape)})"
+            )
+        spatial_numel = 1
+        for dim_size in input.shape[2:]:
+            spatial_numel *= int(dim_size)
+        if spatial_numel <= 1:
+            raise ValueError(
+                f"Expected more than 1 spatial element when training, got input size torch.Size({list(input.shape)})"
+            )
+    if (running_mean is None) != (running_var is None):
+        if use_input_stats:
+            raise ValueError(
+                "running_mean and running_var must either both be None or neither be None"
+            )
+        raise RuntimeError(
+            "Expected running_mean and running_var to be defined when use_input_stats is false"
+        )
+    if not use_input_stats and (running_mean is None or running_var is None):
+        raise RuntimeError(
+            "Expected running_mean and running_var to be defined when use_input_stats is false"
+        )
+    if input.ndim < 2:
+        raise ValueError(f"Expected at least 2D input (got {input.ndim}D input)")
+    c = int(input.shape[1])
+    for stat_name, stat in (
+        ("running_mean", running_mean),
+        ("running_var", running_var),
+        ("weight", weight),
+        ("bias", bias),
+    ):
+        if stat is not None and (stat.ndim != 1 or int(stat.shape[0]) != c):
+            raise RuntimeError(
+                f"{stat_name} should contain {c} elements not {stat.numel()}"
+            )
+    spatial_dims = tuple(range(2, input.ndim))
+    bcast_shape = (1, c) + (1,) * len(spatial_dims)
+    w = 1.0 if weight is None else weight
+    b = 0.0 if bias is None else bias
+    with device_scope_like(input):
+        if use_input_stats:
+            xhat = _ln_normalize(input, list(spatial_dims), eps)
+            if running_mean is not None and running_var is not None:
+                with jt.no_grad():
+                    x_stat = (
+                        input.float32()
+                        if _jittor_dtype_name(input.dtype) in ("float16", "bfloat16")
+                        else input
+                    )
+                    mean = x_stat.mean(dims=spatial_dims, keepdims=True)
+                    diff = x_stat - mean
+                    var = (diff * diff).mean(dims=spatial_dims, keepdims=True)
+                    var_unbiased = var * (float(spatial_numel) / float(spatial_numel - 1))
+                    stat_mean = mean.mean(dims=(0,)).reshape((c,))
+                    stat_var = var_unbiased.mean(dims=(0,)).reshape((c,))
+                    factor = 0.0 if momentum is None else float(momentum)
+                    rm_new = (1.0 - factor) * running_mean + factor * stat_mean.cast(running_mean.dtype)
+                    rv_new = (1.0 - factor) * running_var + factor * stat_var.cast(running_var.dtype)
+                    running_mean.assign(rm_new)
+                    running_var.assign(rv_new)
+            return _restore_half_dtype(_affine(xhat, w, b, c, input.ndim), input)
+        x_in = (
+            input.float32()
+            if _jittor_dtype_name(input.dtype) in ("float16", "bfloat16")
+            else input
+        )
+        r_mean = running_mean.reshape(bcast_shape).cast(x_in.dtype)
+        r_var = running_var.reshape(bcast_shape).cast(x_in.dtype)
+        out = (x_in - r_mean) * jt.rsqrt(r_var + eps)
+        return _restore_half_dtype(_affine(out, w, b, c, input.ndim), input)
+
 # Bit 2 of FastUnaryExtOp flags_arg (matches kFastUnaryUseOutputGrad in
 # backends/cuda/ops/elementwise/fast_unary_ext_op.cc). Passed ONLY for
 # trainable in-place LeakyRelu / Elu / Celu / Selu so out-of-place calls stay
@@ -2480,6 +2584,7 @@ def _install_functional(ctx):
         # F.rms_norm (torch 2.4+): x / sqrt(mean(x^2, over last len(normalized_shape)
         # dims) + eps) * weight. The norm modern LLMs (Llama/Qwen/Gemma) use.
         F.rms_norm = _rms_norm
+    F.instance_norm = instance_norm
     # Activations / losses jittor's functional lacked (verified vs real torch 2.12).
     if not hasattr(F, "softmin"):
         F.softmin = _api_F_softmin
@@ -2603,7 +2708,7 @@ def _install_functional(ctx):
     })
 
     register_api_bindings(F, 'torch.nn.functional',
-        ('adaptive_avg_pool1d', 'adaptive_avg_pool3d', 'adaptive_max_pool3d', 'avg_pool1d', 'celu', 'celu_', 'cross_entropy', 'ctc_loss', 'dropout1d', 'elu_', 'embedding', 'embedding_bag', 'gelu', 'gumbel_softmax', 'hardtanh', 'hardtanh_', 'interpolate', 'layer_norm', 'leaky_relu_', 'linear', 'log_softmax', 'logsigmoid', 'max_pool1d', 'max_pool2d', 'max_pool3d', 'max_unpool2d', 'max_unpool3d', 'pixel_shuffle', 'pixel_unshuffle', 'poisson_nll_loss', 'relu', 'rms_norm', 'rrelu_', 'selu', 'selu_', 'softmax', 'softmin', 'tanhshrink', 'threshold', 'triplet_margin_loss') + tuple(()),
+        ('adaptive_avg_pool1d', 'adaptive_avg_pool3d', 'adaptive_max_pool3d', 'avg_pool1d', 'celu', 'celu_', 'cross_entropy', 'ctc_loss', 'dropout1d', 'elu_', 'embedding', 'embedding_bag', 'gelu', 'gumbel_softmax', 'hardtanh', 'hardtanh_', 'instance_norm', 'interpolate', 'layer_norm', 'leaky_relu_', 'linear', 'log_softmax', 'logsigmoid', 'max_pool1d', 'max_pool2d', 'max_pool3d', 'max_unpool2d', 'max_unpool3d', 'pixel_shuffle', 'pixel_unshuffle', 'poisson_nll_loss', 'relu', 'rms_norm', 'rrelu_', 'selu', 'selu_', 'softmax', 'softmin', 'tanhshrink', 'threshold', 'triplet_margin_loss') + tuple(()),
         Fidelity.APPROXIMATE, 'Native neural-network mathematics with Torch argument adaptation; dtype, backend, and optional parameter restrictions apply')
     register_api_bindings(F, "torch.nn.functional",
         ("binary_cross_entropy", "binary_cross_entropy_with_logits", "nll_loss", "mse_loss",
