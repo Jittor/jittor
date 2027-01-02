@@ -173,3 +173,29 @@ def test_medium_bf16_nobias_product_hits_native_cpp_training_fastpath(mode):
         gx, gw = torch.autograd.grad(output.float().sum(), [x, w_ref])
         jt.sync([output, gx, gw], True)
         assert output.dtype == torch.bfloat16 and gx.dtype == torch.bfloat16 and gw.dtype == torch.bfloat16
+
+
+def test_patching_lt_linear_product_thresholds_invalidates_cpp_shortcut(monkeypatch):
+    """Patching _MIN_PRODUCT_FP32 or _MIN_PRODUCT_BF16_NO_BIAS at runtime must
+    invalidate standard_linear_bindings so the C++ shortcut falls back to Python."""
+    if not torch.cuda.is_available() or not getattr(jt.compiler, "is_cuda", False):
+        pytest.skip("CUDA build and allocated CUDA device required")
+    lt = importlib.import_module("jittor.backends.cuda.kernels.cublas.lt_linear_cuda")
+    with jt.flag_scope(auto_graph_replay=0, backend_fallback="error",
+                       float32_matmul_precision="highest"):
+        for dtype, bias, attr in (
+            (torch.float32, True, "_MIN_PRODUCT_FP32"),
+            (torch.bfloat16, False, "_MIN_PRODUCT_BF16_NO_BIAS"),
+        ):
+            layer = torch.nn.Linear(768, 3072, bias=bias).to(device="cuda", dtype=dtype)
+            outer = torch.nn.Sequential(layer)
+            x = torch.ones((1024, 768), device="cuda", dtype=dtype, requires_grad=True)
+            outer(x).float().sum().item()
+            _, frames_fast = _count_native_linear_frames(lambda: outer(x))
+            assert frames_fast == 0
+            with monkeypatch.context() as m:
+                m.setattr(lt, attr, 1 << 28)
+                _, frames_patched = _count_native_linear_frames(lambda: outer(x))
+                assert frames_patched == 1, f"Patching {attr} failed to invalidate C++ shortcut"
+            _, frames_restored = _count_native_linear_frames(lambda: outer(x))
+            assert frames_restored == 0

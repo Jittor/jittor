@@ -156,7 +156,8 @@ _NATIVE_LINEAR_BINDINGS = tuple(
         (_lt_linear_cuda.__globals__,
          ("_supports", "_supports_training", "_output_requires_grad",
           "_on_the_device", "compute_dtype_name", "_jittor_dtype_name",
-          "_MIN_ROWS", "_MIN_PRODUCT", "_CUDA_BUILD")),
+          "_MIN_ROWS", "_MIN_PRODUCT", "_MIN_PRODUCT_FP32",
+          "_MIN_PRODUCT_BF16_NO_BIAS", "_CUDA_BUILD")),
         (select_kernel.__globals__, ("select_kernel", "dispatch_context",
                                     "_NATIVE_DISPATCH_CONTEXT")),
     )
