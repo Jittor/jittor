@@ -827,7 +827,7 @@ class Module:
         if to == "numpy":
             for k,v in ps.items():
                 if isinstance(v, Var):
-                    ps[k] = v.numpy()
+                    ps[k] = v.fetch_sync()
         elif to == "torch":
             import torch
             for k,v in ps.items():
@@ -839,9 +839,9 @@ class Module:
                     # quantisation zero-points -- and load_state_dict on the
                     # torch side then either rejects them or silently keeps the
                     # float copy. from_numpy preserves the dtype, and the array
-                    # v.numpy() returns is already a fresh copy, so sharing its
+                    # v.fetch_sync() returns is already a fresh copy, so sharing its
                     # storage costs nothing.
-                    ps[k] = torch.from_numpy(v.numpy())
+                    ps[k] = torch.from_numpy(v.fetch_sync())
         if destination is not None and ps is not destination:
             destination.update(ps)
             ps = destination
@@ -1620,7 +1620,7 @@ Returns a handle that removes both halves.
         '''
         import jittor as jt
         from jittor.compiler import LOG
-        from .var import array
+        from .var import array, device_scope_like, _logical_device_spelling
         n_failed = 0
         mismatched = []
         for key in params.keys():
@@ -1669,12 +1669,33 @@ Returns a handle that removes both halves.
                 assert isinstance(v, Var), \
                     f"expect a jittor Var, but got <{v.__class__.__name__}>, key: {key}"
                 if isinstance(params[key], np.ndarray) or isinstance(params[key], list):
-                    param = array(params[key])
+                    if not getattr(v, "_is_meta", False):
+                        with device_scope_like(v, prefer_reference=True):
+                            param = array(params[key])
+                    else:
+                        param = array(params[key])
                 elif isinstance(params[key], Var):
                     param = params[key]
+                    if not getattr(v, "_is_meta", False) and not getattr(param, "_is_meta", False):
+                        target_dev = _logical_device_spelling(v)
+                        if _logical_device_spelling(param) != target_dev:
+                            with device_scope_like(v, prefer_reference=True), jt.no_grad():
+                                if target_dev == "cpu":
+                                    param = param._copy_to_cpu()
+                                else:
+                                    dev_idx = int(target_dev.split(":", 1)[1]) if ":" in target_dev else 0
+                                    param = param.to_device(dev_idx)
+                            if (not v.is_stop_grad() and param.is_stop_grad()
+                                    and (param.is_floating_point() or param.is_complex())):
+                                param.start_grad()
                 else:
                     # assume is pytorch tensor
-                    param = array(params[key].cpu().detach().numpy())
+                    src_np = params[key].cpu().detach().numpy()
+                    if not getattr(v, "_is_meta", False):
+                        with device_scope_like(v, prefer_reference=True):
+                            param = array(src_np)
+                    else:
+                        param = array(src_np)
                 if (key.endswith("num_batches_tracked") and param.ndim == 0
                         and tuple(v.shape) == (1,)):
                     # Native BatchNorm keeps its non-persistent legacy counter
@@ -1716,9 +1737,10 @@ Returns a handle that removes both halves.
         params = self.state_dict()
         # Convert Vars to numpy before pickling. Pickling jittor Vars directly recurses
         # under the torch-compat layer (the Parameter/.grad bridge creates a reference
-        # cycle), so model.save() RecursionError'd on torch-as-jittor. numpy values are
-        # portable and load_state_dict/load() restore them; a fresh dict, model untouched.
-        params = {k: (v.numpy() if isinstance(v, Var) else v) for k, v in params.items()}
+        # cycle), so model.save() RecursionError'd on torch-as-jittor. Use fetch_sync()
+        # instead of numpy() so CUDA and requires_grad=True torch-compat tensors export
+        # cleanly without triggering PyTorch's user-facing Tensor.numpy() guards.
+        params = {k: (v.fetch_sync() if isinstance(v, Var) else v) for k, v in params.items()}
         safepickle(params, path)
 
     def load(self, path: str):

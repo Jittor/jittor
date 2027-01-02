@@ -237,7 +237,7 @@ def _restore_rng(state):
     random.setstate(state["python"])
     numpy_state = state["numpy"]
     if isinstance(numpy_state[1], jt.Var):
-        numpy_state = (numpy_state[0], numpy_state[1].numpy()) + tuple(numpy_state[2:])
+        numpy_state = (numpy_state[0], numpy_state[1].fetch_sync()) + tuple(numpy_state[2:])
     np.random.set_state(numpy_state)
 
 

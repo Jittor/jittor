@@ -14,7 +14,7 @@ def dfs_to_numpy(x):
         for k in x:
             x[k] = dfs_to_numpy(x[k])
     elif isinstance(x, Var):
-        return x.numpy()
+        return x.fetch_sync()
     return x
 
 def safepickle(obj, path):
