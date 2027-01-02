@@ -286,3 +286,26 @@ def resize_regions(input, regions, output_size):
         grid = jt.stack((x_grid.broadcast(grid_shape), y_grid.broadcast(grid_shape)), dim=-1)
         output = jt.nn.grid_sample(input.cast(dtype), grid, padding_mode="border", align_corners=False)
         return jt.ternary((x_valid & y_valid).unsqueeze(1), output, 0).cast(input.dtype)
+
+
+def _unsupported_qnms(*args, **kwargs):
+    raise NotImplementedError("torch.ops.torchvision.qnms is not supported by jittor-compat")
+
+
+def install_dispatcher(dispatcher):
+    """Publish Jittor-backed torchvision ops on the torch.ops dispatcher.
+
+    Upstream torchvision registers fake kernels for ``torchvision::nms`` and
+    ``torchvision::qnms`` unconditionally at import time even when its compiled
+    C++ extension is absent. Publishing these operators keeps real torchvision
+    importable under strict ``torch.library.register_fake`` validation while
+    routing ``torch.ops.torchvision.nms`` to Jittor's native implementation and
+    refusing quantized ``qnms`` explicitly.
+    """
+    for name, implementation in (
+        ("nms", nms),
+        ("qnms", _unsupported_qnms),
+    ):
+        dispatcher.get_or_create("torchvision", name).register_impl(
+            "CompositeExplicitAutograd", implementation, allow_override=True
+        )
