@@ -1,14 +1,23 @@
 """Torch numerical linalg operations."""
 
-from collections import namedtuple
 from math import prod as _prod
 
 from ..._dispatch_mode import _active_threads
-
-
-_QRFactors = namedtuple("linalg_qr", ("Q", "R"))
-_SlogdetResult = namedtuple("linalg_slogdet", ("sign", "logabsdet"))
-_LstsqResult = namedtuple("linalg_lstsq", ("solution", "residuals", "rank", "singular_values"))
+from ...return_types import (
+    linalg_cholesky_ex as _CholeskyExResult,
+    linalg_cholesky_ex_out as _CholeskyExOutResult,
+    linalg_eig as _EigResult,
+    linalg_eigh as _EighResult,
+    linalg_eigh_out as _EighOutResult,
+    linalg_lstsq as _LstsqResult,
+    linalg_lu_factor as _LUFactorResult,
+    linalg_lu_factor_ex as _LUFactorExResult,
+    linalg_lu_factor_ex_out as _LUFactorExOutResult,
+    linalg_lu_factor_out as _LUFactorOutResult,
+    linalg_qr as _QRFactors,
+    linalg_slogdet as _SlogdetResult,
+    svd as _SvdResult,
+)
 
 
 def _require_linalg_dtype(value, op_name):
@@ -136,13 +145,13 @@ def svd(x, some=True, compute_uv=True, **kwargs):
                     else:
                         pairs = jt.zeros(shape, dtype="float32")
                     return jt.nn.view_as_complex(pairs)
-            return zero_basis(m), s, zero_basis(n)
-        return x.new_zeros(batch + (m, m)), s, x.new_zeros(batch + (n, n))
+            return _SvdResult((zero_basis(m), s, zero_basis(n)))
+        return _SvdResult((x.new_zeros(batch + (m, m)), s, x.new_zeros(batch + (n, n))))
     u, s, vh = jt.linalg.svd(x, full_matrices=not bool(some))
     if _is_native_complex(x):
         s = s.real
     v = _conj_T(vh)
-    return u, s, v
+    return _SvdResult((u, s, v))
 
 
 def svd_lowrank(A, q=6, niter=2, M=None):
@@ -182,7 +191,7 @@ def qr(input, mode="reduced", *, out=None):
         raise RuntimeError("linalg.qr: The input tensor A must have at least 2 dimensions.")
     _require_linalg_dtype(input, "qr")
 
-    return _linalg_out("qr", out, _QRFactors(*native_linalg.qr(input, mode=mode)), input)
+    return _linalg_out("qr", out, _QRFactors(native_linalg.qr(input, mode=mode)), input)
 
 
 def det(input, *, out=None):
@@ -202,7 +211,7 @@ def slogdet(input, *, out=None):
     import jittor.linalg as native_linalg
     sign, logabsdet = native_linalg.slogdet(input)
     shape = tuple(input.shape[:-2])
-    return _linalg_out("slogdet", out, _SlogdetResult(sign.reshape(shape), logabsdet.reshape(shape)), input)
+    return _linalg_out("slogdet", out, _SlogdetResult((sign.reshape(shape), logabsdet.reshape(shape))), input)
 
 
 def logdet(input):
@@ -217,14 +226,7 @@ def logdet(input):
     return jt.where(sign > 0, logabsdet, jt.where(sign == 0, neg_inf, nan_val))
 
 
-_CholeskyExResult = None
-
-
 def _get_cholesky_ex_result():
-    global _CholeskyExResult
-    if _CholeskyExResult is None:
-        from collections import namedtuple
-        _CholeskyExResult = namedtuple("linalg_cholesky_ex", ["L", "info"])
     return _CholeskyExResult
 
 
@@ -254,8 +256,8 @@ def cholesky_ex(input, *, upper=False, check_errors=False, out=None):
         if out_info.shape != info.shape:
             out_info.resize_(info.shape)
         out_info.copy_(info)
-        return _CholeskyEx(out_l, out_info)
-    return _CholeskyEx(factor, info)
+        return _CholeskyExOutResult((out_l, out_info))
+    return _CholeskyEx((factor, info))
 
 
 def _run_in_frontend(fn, *args, **kwargs):
@@ -350,7 +352,7 @@ def _linalg_out(name, out, result, *inputs):
         buf.copy_(value)
     if multi:
         result_type = getattr(compatibility_owner(jt).return_types, f"linalg_{name}_out")
-        return result_type(*buffers)
+        return result_type(buffers)
     return out
 
 
@@ -1528,9 +1530,11 @@ def lstsq(A, B, rcond=None, *, driver=None, out=None):
             res = jt.empty(batch + (0,), dtype=real_dtype)
             rank = jt.zeros(batch, dtype="int64")
             singular = jt.empty(batch + (0,), dtype=real_dtype)
-        return _linalg_out("lstsq", out, _LstsqResult(sol, res, rank, singular), A, B)
+        return _linalg_out("lstsq", out, _LstsqResult((sol, res, rank, singular)), A, B)
 
-    with tensor_frontend(target.Var, like=A):
+    from contextlib import nullcontext
+    grad_ctx = nullcontext() if (A.requires_grad or B.requires_grad) else jt.no_grad()
+    with grad_ctx, tensor_frontend(target.Var, like=A):
         if driver == "gels":
             # GELS assumes full rank. QR (or QR of A^H for the minimum-norm
             # wide system) does not discard small singular values via rcond.
@@ -1565,7 +1569,7 @@ def lstsq(A, B, rcond=None, *, driver=None, out=None):
             res = jt.empty((0,), dtype=real_dtype)
         if b_is_1d:
             sol = sol.squeeze(-1)
-        return _linalg_out("lstsq", out, _LstsqResult(sol, res, rank, singular), A, B)
+        return _linalg_out("lstsq", out, _LstsqResult((sol, res, rank, singular)), A, B)
 
 
 def solve(A, B, *, left=True, out=None):
@@ -2033,7 +2037,7 @@ def eig(input, *, out=None):
         raise RuntimeError("Unknown Complex ScalarType for Int")
     if not name.startswith("complex"):
         input = input.cast("complex128" if name == "float64" else "complex64")
-    return _linalg_out("eig", out, native_linalg.eig(input), input)
+    return _linalg_out("eig", out, _EigResult(native_linalg.eig(input)), input)
 
 
 def _real_spectrum(w):
@@ -2105,8 +2109,8 @@ def eigh(input, UPLO="L", *, out=None):
             out_v.resize_(v.shape)
         out_w.copy_(w)
         out_v.copy_(v)
-        return out_w, out_v
-    return w, v
+        return _EighOutResult((out_w, out_v))
+    return _EighResult((w, v))
 
 
 def _is_cholesky_linalg_error(exc):
@@ -2379,16 +2383,7 @@ def _weight_int8pack_mm(A, B, scales):
         return res
 
 
-_LUFactorResult = None
-_LUFactorExResult = None
-
-
 def _get_lu_factor_types():
-    global _LUFactorResult, _LUFactorExResult
-    if _LUFactorResult is None:
-        from collections import namedtuple
-        _LUFactorResult = namedtuple("lu_factor", ["LU", "pivots"])
-        _LUFactorExResult = namedtuple("lu_factor_ex", ["LU", "pivots", "info"])
     return _LUFactorResult, _LUFactorExResult
 
 
@@ -2418,7 +2413,9 @@ def lu_factor_ex(A, *, pivot=True, check_errors=False, out=None):
     m, n = A.shape[-2:]
     count, steps = prod(batch), min(m, n)
     torch = compatibility_owner(jt)
-    with device_scope_like(A):
+    from contextlib import nullcontext
+    grad_ctx = nullcontext() if A.requires_grad else jt.no_grad()
+    with grad_ctx, device_scope_like(A):
         mat = A.reshape((count, m, n))
         info = jt.zeros((count,), dtype="int32")
         pivots = []
@@ -2460,8 +2457,8 @@ def lu_factor_ex(A, *, pivot=True, check_errors=False, out=None):
                 dst.assign(src.cast(dst.dtype))
             else:
                 dst.copy_(src)
-        return _ExResult(out_lu, out_piv, out_info)
-    return _ExResult(lu_var, piv_var, info_var)
+        return _LUFactorExOutResult((out_lu, out_piv, out_info))
+    return _ExResult((lu_var, piv_var, info_var))
 
 
 def lu_factor(A, *, pivot=True, out=None):
@@ -2475,8 +2472,8 @@ def lu_factor(A, *, pivot=True, out=None):
                 dst.assign(src.cast(dst.dtype))
             else:
                 dst.copy_(src)
-        return _Result(out_lu, out_piv)
-    return _Result(lu_var, piv_var)
+        return _LUFactorOutResult((out_lu, out_piv))
+    return _Result((lu_var, piv_var))
 
 
 def lu_solve(LU, pivots, B, *, left=True, adjoint=False, out=None):

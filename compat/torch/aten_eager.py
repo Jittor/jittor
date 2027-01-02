@@ -698,7 +698,7 @@ def _aten_result(torch_mod, name, function, args, kwargs, overload):
                 if callable(check_inplace):
                     check_inplace()
             from .installers.tensor.ordering import _write_ordering_out
-            return _write_ordering_out((v_dest, i_dest), vals, idxs, lambda v, i: (v, i), name)
+            return _write_ordering_out((v_dest, i_dest), vals, idxs, tuple, name)
     if isinstance(function, tuple) and len(function) == 3:
         tensor_cls, meth_cap, var_meth_cap = function
         if not args:

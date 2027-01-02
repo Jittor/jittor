@@ -362,7 +362,7 @@ def _aminmax_impl(input, dim=None, keepdim=False):
         if keepdim and input.ndim > 0:
             sh = (1,) * input.ndim
             lo, hi = lo.reshape(sh), hi.reshape(sh)
-        return _AminMax(lo, hi)
+        return _AminMax((lo, hi))
     if input.ndim == 0:
         if isinstance(dim, (tuple, list)):
             raise TypeError("aminmax(): argument 'dim' must be int or None")
@@ -370,12 +370,12 @@ def _aminmax_impl(input, dim=None, keepdim=False):
             raise IndexError(
                 f"Dimension out of range (expected to be in range of [-1, 0], but got {dim})"
             )
-        return _AminMax(input.clone(), input.clone())
+        return _AminMax((input.clone(), input.clone()))
     lo = input.min(dim, keepdims=keepdim)
     hi = input.max(dim, keepdims=keepdim)
     if input_name == "bool":
         lo, hi = lo.cast("bool"), hi.cast("bool")
-    return _AminMax(lo, hi)
+    return _AminMax((lo, hi))
 
 
 def aminmax(input, dim=None, keepdim=False, *, out=None):
@@ -402,9 +402,10 @@ def aminmax(input, dim=None, keepdim=False, *, out=None):
             out_min.resize_(tuple(res.min.shape))
         if tuple(out_max.shape) != tuple(res.max.shape):
             out_max.resize_(tuple(res.max.shape))
+        from ...return_types import aminmax_out
         out_min.copy_(res.min)
         out_max.copy_(res.max)
-        return type(res)(out_min, out_max)
+        return aminmax_out((out_min, out_max))
     return res
 
 

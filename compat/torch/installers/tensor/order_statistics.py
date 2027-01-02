@@ -1,14 +1,11 @@
 """Order-statistic reductions through backend sorting and indexing."""
 
-from collections import namedtuple
 from operator import index
 
 import jittor as jt
 
 from ...context import get_install_context
-
-
-_Mode = namedtuple("mode", ("values", "indices"))
+from ...return_types import mode as _Mode, mode_out as _ModeOut
 
 
 def mode(input, dim=-1, keepdim=False, *, out=None):
@@ -30,7 +27,7 @@ def mode(input, dim=-1, keepdim=False, *, out=None):
     dim %= rank
 
     if input.ndim == 0:
-        result = _Mode(input.clone(), torch.zeros((), dtype=torch.int64, device=input.device))
+        result = _Mode((input.clone(), torch.zeros((), dtype=torch.int64, device=input.device)))
     else:
         size = input.shape[dim]
         if size == 0:
@@ -41,8 +38,8 @@ def mode(input, dim=-1, keepdim=False, *, out=None):
                 shape[dim] = 1
             else:
                 del shape[dim]
-            result = _Mode(input.reshape(shape),
-                           torch.empty(shape, dtype=torch.int64, device=input.device))
+            result = _Mode((input.reshape(shape),
+                            torch.empty(shape, dtype=torch.int64, device=input.device)))
         else:
             result = _reduce_mode(torch, input, dim, keepdim, size)
     mv, mi = result
@@ -50,7 +47,7 @@ def mode(input, dim=-1, keepdim=False, *, out=None):
         mv = mv.contiguous()
     if isinstance(mi, jt.Var) and not mi._storage_is_contiguous():
         mi = mi.contiguous()
-    result = _Mode(mv, mi)
+    result = _Mode((mv, mi))
     if out is None:
         return result
     for target, value in zip((values, indices), result):
@@ -60,7 +57,7 @@ def mode(input, dim=-1, keepdim=False, *, out=None):
             target.data = value
         else:
             target.copy_(value)
-    return _Mode(values, indices)
+    return _ModeOut((values, indices))
 
 
 def _reduce_mode(torch, input, dim, keepdim, size):
@@ -90,5 +87,5 @@ def _reduce_mode(torch, input, dim, keepdim, size):
     # gradient. Sorting and counting operate on detached values.
     values = rows.gather(-1, indices)
     if keepdim:
-        return _Mode(torch.movedim(values, -1, dim), torch.movedim(indices, -1, dim))
-    return _Mode(values.squeeze(-1), indices.squeeze(-1))
+        return _Mode((torch.movedim(values, -1, dim), torch.movedim(indices, -1, dim)))
+    return _Mode((values.squeeze(-1), indices.squeeze(-1)))

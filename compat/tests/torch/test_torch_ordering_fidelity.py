@@ -69,7 +69,9 @@ class TestTorchOrderingFidelityMetadata(unittest.TestCase):
 class TestTorchOrdering(cu.JittorTestCase):
     def test_sort_returns_values_then_indices(self, device):
         result = torch.sort(torch.tensor(DISTINCT), dim=1)
-        self.assertEqual(result._fields, ("values", "indices"))
+        self.assertIs(type(result), torch.return_types.sort)
+        self.assertEqual(result.__match_args__, ("values", "indices"))
+        self.assertFalse(hasattr(result, "_fields"))
         np.testing.assert_array_equal(
             result.values.numpy(), np.sort(DISTINCT, axis=1))
         np.testing.assert_array_equal(

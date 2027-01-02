@@ -56,7 +56,7 @@ def _write_ordering_out(out, vals, idxs, wrapper_cls, op_name):
         out_i.resize_(idxs.shape)
     out_v.copy_(vals)
     out_i.copy_(idxs)
-    return wrapper_cls(out_v, out_i)
+    return wrapper_cls((out_v, out_i))
 
 
 def _sort_call(input, dim=-1, descending=False, *, out=None, **kwargs):
@@ -88,7 +88,7 @@ def _median_call(input, dim=None, keepdim=False, *, keepdims=None, out=None):
     return (input, dim, True) if keepdim else (input, dim), {}, out
 
 
-def _ordering_op(lower, result_type):
+def _ordering_op(lower, result_type, out_type=None):
     """Preserve the Python call for overrides. Only ATen gets schema defaults trimmed."""
     def decorate(implementation):
         name = implementation.__name__
@@ -110,7 +110,8 @@ def _ordering_op(lower, result_type):
                     if name == "argsort":
                         return result[1]
                     if isinstance(result, (tuple, list)):
-                        return result_type(*result)
+                        target_cls = out_type if (out is not None and out_type is not None) else result_type
+                        return result if type(result) is target_cls else target_cls(result)
                     return result
             return implementation(*args, **kwargs)
 
@@ -119,7 +120,7 @@ def _ordering_op(lower, result_type):
     return decorate
 
 
-@_ordering_op(_sort_call, _owner._Sort)
+@_ordering_op(_sort_call, _owner._Sort, _owner._SortOut)
 def sort(input, dim=-1, descending=False, **kwargs):
     """Return Torch's ``(values, indices)`` pair for a sort along ``dim``."""
     out = kwargs.get("out")
@@ -129,7 +130,7 @@ def sort(input, dim=-1, descending=False, **kwargs):
                 f"Dimension out of range (expected to be in range of "
                 f"[-1, 0], but got {dim})"
             )
-        res = _owner._Sort(input.clone(), _scalar_zero_index(_owner.jt, input))
+        res = _owner._Sort((input.clone(), _scalar_zero_index(_owner.jt, input)))
     else:
         axis = int(dim) if int(dim) >= 0 else int(dim) + input.ndim
         if axis < 0 or axis >= input.ndim:
@@ -143,7 +144,7 @@ def sort(input, dim=-1, descending=False, **kwargs):
             target = compatibility_owner(_owner.jt)
             with tensor_frontend(target.Var, like=input):
                 idx = _owner.jt.empty(tuple(input.shape), dtype="int64")
-            res = _owner._Sort(input.clone(), idx)
+            res = _owner._Sort((input.clone(), idx))
         else:
             stable = bool(kwargs.get("stable", False))
             acl_sort = getattr(_owner.jt.core, "_acl_eager_sort", None)
@@ -159,24 +160,24 @@ def sort(input, dim=-1, descending=False, **kwargs):
             if acl_res is not None:
                 # The eager launcher allocates both outputs contiguously.
                 if out is None:
-                    return _owner._Sort(*acl_res)
-                res = _owner._Sort(acl_res[0], acl_res[1])
+                    return _owner._Sort(acl_res)
+                res = _owner._Sort((acl_res[0], acl_res[1]))
             elif not stable:
                 fast = _try_backend_order(_owner.jt, input, axis, 0, descending, 3, False)
                 if fast is not None:
-                    res = _owner._Sort(fast[0], fast[1])
+                    res = _owner._Sort((fast[0], fast[1]))
                 else:
                     indices, values = _owner._NATIVE_ARGSORT(
                         input, dim=axis, descending=descending, dtype="int64"
                     )
-                    res = _owner._Sort(values, indices)
+                    res = _owner._Sort((values, indices))
             else:
                 indices, values = _owner._NATIVE_ARGSORT(
                     input, dim=axis, descending=descending, stable=True
                 )
-                res = _owner._Sort(values, indices.int64())
+                res = _owner._Sort((values, indices.int64()))
     if out is not None:
-        return _write_ordering_out(out, res.values, res.indices, _owner._Sort, "sort")
+        return _write_ordering_out(out, res.values, res.indices, _owner._SortOut, "sort")
     vals, idxs = res.values, res.indices
     changed = False
     if isinstance(vals, _owner.jt.Var) and not vals._storage_is_contiguous():
@@ -185,7 +186,7 @@ def sort(input, dim=-1, descending=False, **kwargs):
     if isinstance(idxs, _owner.jt.Var) and not idxs._storage_is_contiguous():
         idxs = idxs.contiguous()
         changed = True
-    return _owner._Sort(vals, idxs) if changed else res
+    return _owner._Sort((vals, idxs)) if changed else res
 
 
 @_ordering_op(_sort_call, _owner._Sort)
@@ -227,7 +228,7 @@ def argsort(input, dim=-1, descending=False, **kwargs):
 
 
 
-@_ordering_op(_topk_call, _owner._TopK)
+@_ordering_op(_topk_call, _owner._TopK, _owner._TopKOut)
 def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
     """Return the ``k`` largest (or smallest) values and their indices.
 
@@ -246,7 +247,7 @@ def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
             )
         if k < 0 or k > 1:
             raise RuntimeError(f"selected index k out of range (k={k} for scalar input)")
-        res = _owner._TopK(input.clone(), _scalar_zero_index(_owner.jt, input))
+        res = _owner._TopK((input.clone(), _scalar_zero_index(_owner.jt, input)))
     else:
         axis = dim if dim >= 0 else dim + rank
         if axis < 0 or axis >= rank:
@@ -267,7 +268,7 @@ def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
             from jittor._core.var import device_scope_like
             with device_scope_like(input, prefer_reference=True):
                 idxs = _owner.jt.empty(tuple(out_shape), dtype="int64")
-            res = _owner._TopK(vals, idxs)
+            res = _owner._TopK((vals, idxs))
         elif k > 0 and isinstance(input, _owner.jt.Var) and k <= int(input.shape[axis]):
             acl_topk = getattr(_owner.jt.core, "_acl_eager_topk", None)
             fast = (
@@ -284,42 +285,42 @@ def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
                 else None
             )
             if fast is not None and out is None:
-                return _owner._TopK(*fast)
+                return _owner._TopK(fast)
             if fast is None:
                 fast = _try_backend_order(_owner.jt, input, axis, k, largest, 0, False)
             if fast is not None:
-                res = _owner._TopK(fast[0], fast[1])
+                res = _owner._TopK((fast[0], fast[1]))
             else:
                 kernel = _select_topk_kernel(input, k, dim, largest, sorted)
                 if kernel is not None:
-                    res = _owner._TopK(*kernel(input, k, dim, largest, sorted))
+                    res = _owner._TopK(kernel(input, k, dim, largest, sorted))
                 else:
                     indices, _ = _owner._NATIVE_ARGSORT(input, dim=axis, descending=largest)
                     window = [slice(None)] * rank
                     window[axis] = slice(0, k)
                     indices = indices[tuple(window)]
-                    res = _owner._TopK(_owner._NATIVE_GATHER(input, axis, indices), indices.int64())
+                    res = _owner._TopK((_owner._NATIVE_GATHER(input, axis, indices), indices.int64()))
         else:
             kernel = _select_topk_kernel(input, k, dim, largest, sorted)
             if kernel is not None:
-                res = _owner._TopK(*kernel(input, k, dim, largest, sorted))
+                res = _owner._TopK(kernel(input, k, dim, largest, sorted))
             else:
                 indices, _ = _owner._NATIVE_ARGSORT(input, dim=axis, descending=largest)
                 window = [slice(None)] * rank
                 window[axis] = slice(0, k)
                 indices = indices[tuple(window)]
-                res = _owner._TopK(_owner._NATIVE_GATHER(input, axis, indices), indices.int64())
+                res = _owner._TopK((_owner._NATIVE_GATHER(input, axis, indices), indices.int64()))
     vals, idxs = res.values, res.indices
     if isinstance(vals, _owner.jt.Var) and not vals._storage_is_contiguous():
         vals = vals.contiguous()
     if isinstance(idxs, _owner.jt.Var) and not idxs._storage_is_contiguous():
         idxs = idxs.contiguous()
     if out is not None:
-        return _write_ordering_out(out, vals, idxs, _owner._TopK, "topk")
-    return _owner._TopK(vals, idxs)
+        return _write_ordering_out(out, vals, idxs, _owner._TopKOut, "topk")
+    return _owner._TopK((vals, idxs))
 
 
-@_ordering_op(_median_call, _owner._Median)
+@_ordering_op(_median_call, _owner._Median, _owner._MedianOut)
 def median(input, dim=None, keepdim=False, *, keepdims=None, out=None):
     """Return Torch's lower median, with indices when ``dim`` is given."""
     input_name = _owner._jittor_dtype_name(input.dtype)
@@ -402,14 +403,14 @@ def median(input, dim=None, keepdim=False, *, keepdims=None, out=None):
     if isinstance(idx, _owner.jt.Var) and not idx._storage_is_contiguous():
         idx = idx.contiguous()
     if out is not None:
-        return _write_ordering_out(out, v, idx, _owner._Median, "median")
-    return _owner._Median(v, idx)
+        return _write_ordering_out(out, v, idx, _owner._MedianOut, "median")
+    return _owner._Median((v, idx))
 
 
 _KEEPDIM_UNSET = object()
 
 
-@_ordering_op(_median_call, _owner._NanMedian)
+@_ordering_op(_median_call, _owner._NanMedian, _owner._NanMedianOut)
 def nanmedian(input, dim=None, keepdim=_KEEPDIM_UNSET, *, keepdims=None, out=None):
     """Return Torch's lower median ignoring NaN values."""
     from jittor._core.dtypes import dtype_name
@@ -521,5 +522,5 @@ def nanmedian(input, dim=None, keepdim=_KEEPDIM_UNSET, *, keepdims=None, out=Non
     if isinstance(idx, _owner.jt.Var) and not idx._storage_is_contiguous():
         idx = idx.contiguous()
     if out is not None:
-        return _write_ordering_out(out, v, idx, _owner._NanMedian, "nanmedian")
-    return _owner._NanMedian(v, idx)
+        return _write_ordering_out(out, v, idx, _owner._NanMedianOut, "nanmedian")
+    return _owner._NanMedian((v, idx))

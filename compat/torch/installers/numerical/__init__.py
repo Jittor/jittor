@@ -797,7 +797,7 @@ for _std_mean_name in ("std_mean", "var_mean"):
 
 del _std_mean_name
 
-_AminMax = _namedtuple("aminmax", ["min", "max"])
+from ...return_types import aminmax as _AminMax
 
 _AMINMAX_FIDELITY_DETAIL = (
     "matches Torch min/max values for supported real tensor inputs but omits "
@@ -1916,46 +1916,9 @@ def install_parity(ctx):
     quasirandom_mod.__all__ = ("SobolEngine",)
     g.quasirandom = quasirandom_mod
 
-    # torch.return_types: expose named-tuple return types matching PyTorch
-    from collections import namedtuple as _namedtuple
-    from ..tensor import _TopK, _Sort, _Median
-    from .linalg import _QRFactors, _SlogdetResult, _LstsqResult, _get_cholesky_ex_result
-    return_types_mod = registry.ensure("torch.return_types")
-    for _rt_name, _rt_cls in (
-        ("max", _namedtuple("max", ["values", "indices"])),
-        ("min", _namedtuple("min", ["values", "indices"])),
-        ("topk", _TopK),
-        ("sort", _Sort),
-        ("median", _Median),
-        ("mode", _namedtuple("mode", ["values", "indices"])),
-        ("kthvalue", _namedtuple("kthvalue", ["values", "indices"])),
-        ("kthvalue_out", _namedtuple("kthvalue_out", ["values", "indices"])),
-        ("cummax", _namedtuple("cummax", ["values", "indices"])),
-        ("cummin", _namedtuple("cummin", ["values", "indices"])),
-        ("aminmax", _namedtuple("aminmax", ["min", "max"])),
-        ("slogdet", _SlogdetResult),
-        ("linalg_slogdet", _SlogdetResult),
-        ("qr", _QRFactors),
-        ("linalg_qr", _QRFactors),
-        ("linalg_lstsq", _LstsqResult),
-        ("linalg_cholesky_ex", _get_cholesky_ex_result()),
-        ("svd", _namedtuple("svd", ["U", "S", "V"])),
-        ("linalg_svd", _namedtuple("linalg_svd", ["U", "S", "Vh"])),
-        ("eigh", _namedtuple("eigh", ["eigenvalues", "eigenvectors"])),
-        ("linalg_eigh", _namedtuple("linalg_eigh", ["eigenvalues", "eigenvectors"])),
-        ("frexp", _namedtuple("frexp", ["mantissa", "exponent"])),
-    ):
-        setattr(return_types_mod, _rt_name, _rt_cls)
-    for name, fields in (
-        ("slogdet", _SlogdetResult._fields),
-        ("qr", _QRFactors._fields),
-        ("lstsq", _LstsqResult._fields),
-        ("svd", ("U", "S", "Vh")),
-        ("eig", ("eigenvalues", "eigenvectors")),
-    ):
-        typename = f"linalg_{name}_out"
-        setattr(return_types_mod, typename, _namedtuple(typename, fields, module="torch.return_types"))
-    g.return_types = return_types_mod
+    # torch.return_types: expose PyStructSequence-compatible return types matching PyTorch.
+    from ...return_types import install_return_types
+    install_return_types(g, registry)
 
     # torch.functional: re-export standard functional tensor ops from torch.
     functional_mod = registry.ensure("torch.functional")

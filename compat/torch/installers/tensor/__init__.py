@@ -205,13 +205,20 @@ _NATIVE_GATHER = jt.gather
 
 _NATIVE_MEDIAN = jt.median
 
-_TopK = _collections.namedtuple("topk", ["values", "indices"])
-
-_Sort = _collections.namedtuple("sort", ["values", "indices"])
-
-_Median = _collections.namedtuple("median", ["values", "indices"])
-
-_NanMedian = _collections.namedtuple("nanmedian", ["values", "indices"])
+from ...return_types import (
+    max as _MaxReturn,
+    max_out as _MaxOutReturn,
+    median as _Median,
+    median_out as _MedianOut,
+    min as _MinReturn,
+    min_out as _MinOutReturn,
+    nanmedian as _NanMedian,
+    nanmedian_out as _NanMedianOut,
+    sort as _Sort,
+    sort_out as _SortOut,
+    topk as _TopK,
+    topk_out as _TopKOut,
+)
 
 _ORDERING_FIDELITY_DETAIL = (
     "matches Torch sorted values, the lower-median position, and the int64 "
@@ -275,7 +282,7 @@ del _cumulative_name
 
 from .distributed import _ddp_all_reduce_grads
 
-_MinMax = _collections.namedtuple("torch_return_types", ["values", "indices"])
+_MinMax = _MaxReturn
 
 _NATIVE_ARGMAX = jt.argmax
 
@@ -457,7 +464,11 @@ def _install_reductions(g):
     g.softmax = Var.softmax = _numerical_softmax
     g.log_softmax = Var.log_softmax = _numerical_log_softmax
     from ...native_api import tensor_rsqrt
+    from ...return_types import tensor_cummax, tensor_cummin, tensor_kthvalue
     Var.rsqrt = tensor_rsqrt
+    Var.kthvalue = tensor_kthvalue
+    Var.cummax = tensor_cummax
+    Var.cummin = tensor_cummin
 
     # Methods with no module-level torch spelling to widen.
     g.masked_scatter = Var.masked_scatter = masked_scatter
