@@ -700,7 +700,8 @@ def _unpack_flat_state(state):
     state.true_fsdp_flat_shard = None
     state.true_fsdp_last_flat_grad = None
     state.true_fsdp_flat_full_param = None
-    _bind_parameter_aliases(state, "shard")
+    if not getattr(state, "true_fsdp_unsharded", False):
+        _bind_parameter_aliases(state, "shard")
 
 
 def _apply_fsdp_state(state, fn, *, target_entries=None):

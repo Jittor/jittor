@@ -965,26 +965,33 @@ class DTensor(jt.Var, metaclass=_DTensorMeta):
             if not isinstance(sliced, jt.Var):
                 return sliced
             gshape = tuple(int(d) for d in sliced.shape)
-            return _build_dtensor(sliced, self.device_mesh, self.placements, global_shape=gshape)
+            new_placements = tuple(
+                Replicate()
+                if isinstance(p, Shard)
+                and (len(gshape) == 0 or p.dim >= len(gshape) or p.dim < -len(gshape))
+                else p
+                for p in self.placements
+            )
+            return _build_dtensor(sliced, self.device_mesh, new_placements, global_shape=gshape)
 
-        # 1D scalar-element query (e.g. `tensor.view(-1)[-1]` used by safetensors
-        # to compute the end storage address `data_ptr() + element_size()`).
+        # 1D end-element query (`tensor.view(-1)[-1]`) used by safetensors to
+        # compute the local storage end address `data_ptr() + element_size()`.
         scalar_key = key[0] if isinstance(key, tuple) and len(key) == 1 else key
         if self.ndim == 1 and isinstance(scalar_key, (int, np.integer)) and not isinstance(scalar_key, bool):
             idx = int(scalar_key)
             gsize = int(self._dtensor_global_shape[0])
             if gsize == 0 or idx < -gsize or idx >= gsize:
                 raise IndexError(f"index {idx} is out of bounds for dimension 0 with size {gsize}")
-            lsize = int(local.numel())
-            if lsize == 0:
-                return _build_dtensor(
-                    local,
-                    self.device_mesh,
-                    tuple(Replicate() for _ in self.placements),
-                    global_shape=(),
-                )
-            if -lsize <= idx < lsize:
-                elem = local[idx]
+            if idx == -1:
+                lsize = int(local.numel())
+                if lsize == 0:
+                    return _build_dtensor(
+                        local,
+                        self.device_mesh,
+                        tuple(Replicate() for _ in self.placements),
+                        global_shape=(),
+                    )
+                elem = local[-1]
                 return _build_dtensor(
                     elem,
                     self.device_mesh,

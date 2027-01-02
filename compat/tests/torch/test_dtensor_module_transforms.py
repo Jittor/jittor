@@ -152,7 +152,9 @@ def test_dtensor_storage_ptr_view_and_cast_delegate_to_local(device_type):
     assert dt_a.data_ptr() == dt_a.to_local().data_ptr()
     assert dt_a.untyped_storage().data_ptr() == dt_b.untyped_storage().data_ptr()
 
-    end_a = dt_a.view(-1)[-1].data_ptr() + dt_a.element_size()
+    last_a = dt_a.view(-1)[-1]
+    assert last_a.placements == (Replicate(),)
+    end_a = last_a.data_ptr() + dt_a.element_size()
     end_b = dt_b.view(-1)[-1].data_ptr() + dt_b.element_size()
     assert dt_a.data_ptr() < end_a <= dt_b.data_ptr() < end_b
     assert dt_alias.data_ptr() == dt_a.data_ptr()
@@ -275,6 +277,8 @@ def test_dtensor_sharded_view_and_getitem_contracts():
     assert flat.placements == (Shard(0),)
     end_ptr = flat[-1].data_ptr() + flat.element_size()
     assert end_ptr == dt_s0.data_ptr() + local_s0.numel() * local_s0.element_size()
+    with pytest.raises(NotImplementedError):
+        _ = flat[0]
 
     sliced_col = dt_s0[:, 1:3]
     assert tuple(sliced_col.shape) == (4, 2)
@@ -382,11 +386,35 @@ def test_fsdp2_post_backward_to_dtype_syncs_grad_and_unsharded_caches(monkeypatc
     conv_full_grad = model[0].weight.grad.full_tensor().detach().cpu().numpy()
     np.testing.assert_allclose(conv_full_grad, ref_full_grad, atol=1e-3, rtol=1e-3)
 
-    # Also verify unsharded conversion clears `true_fsdp_flat_full_param`.
+    # Also verify unsharded conversion clears `true_fsdp_flat_full_param`,
+    # and partial submodule conversion while unsharded does not rebind sharded DTensors.
     model.unshard()
     assert state.true_fsdp_unsharded is True
     with torch.no_grad():
         model.to(torch.float32)
     assert getattr(state, "true_fsdp_flat_full_param", None) is None
+    assert model[0].weight is state.true_fsdp_params[0].full_param
+    assert not getattr(type(model[0].weight), "_is_dtensor_class", False)
     assert model[0].weight.dtype == torch.float32
+
+    with torch.no_grad():
+        model[0].half()
+    assert state.true_fsdp_unsharded is True
+    assert getattr(state, "true_fsdp_flat_full_param", None) is None
+    assert model[0].weight is state.true_fsdp_params[0].full_param
+    assert not getattr(type(model[0].weight), "_is_dtensor_class", False)
+    assert model[0].weight.dtype == torch.float16
+    assert model[1].weight is state.true_fsdp_params[2].full_param
+    assert not getattr(type(model[1].weight), "_is_dtensor_class", False)
+    assert model[1].weight.dtype == torch.float32
+
     model.reshard()
+    assert state.true_fsdp_unsharded is False
+    assert model[0].weight is state.true_fsdp_params[0].public_param
+    assert getattr(type(model[0].weight), "_is_dtensor_class", False)
+    assert model[0].weight.dtype == torch.float16
+    assert tuple(model[0].weight.to_local().shape) == (4, 8)
+    assert model[1].weight is state.true_fsdp_params[2].public_param
+    assert getattr(type(model[1].weight), "_is_dtensor_class", False)
+    assert model[1].weight.dtype == torch.float32
+    assert tuple(model[1].weight.to_local().shape) == (2, 8)
