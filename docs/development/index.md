@@ -27,6 +27,8 @@ testing/test-system
 
 ## 实现算子和设备后端
 
+如果不需要修改框架源码，只是编写用户侧自定义算子，先看[自定义算子开发指南](../notes/runtime/custom-operators.md)。
+
 - [构建和运行时变量参考](runtime/environment-reference.md)
 - [原生运行时、状态与提交](runtime/native-runtime.md)
 - [原生存储布局契约](runtime/storage-layout.md)

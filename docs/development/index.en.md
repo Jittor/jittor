@@ -27,6 +27,8 @@ testing/test-system.en
 
 ## Operators and device backends
 
+To write user-facing custom operators without modifying the framework core, start with the [Custom operator developer guide](../notes/runtime/custom-operators.en.md).
+
 - [Build and runtime variables](runtime/environment-reference.en.md)
 - [Native runtime, state and submission](runtime/native-runtime.en.md)
 - [Native storage layout contract](runtime/storage-layout.en.md)

@@ -36,7 +36,7 @@ Backward starts at the loss with gradient one. Adding a constant leaves it uncha
 - Where work runs · [Tensor placement](device-placement.en.md) · [Inspect the runtime](runtime/runtime-introspection.en.md)
 - When work runs · [Lazy execution and synchronization](runtime/pipelined-execution.en.md) · [CUDA caches](runtime/cuda-library-plan-caches.en.md)
 - Comparing results · [FP32](numerics/float32-precision-policy.en.md) · [Floating-point differences](numerics/numerics-contract.en.md) · [Complex numbers](numerics/complex-dtype.en.md)
-- Extending execution · [Triton / TileLang](runtime/external-kernels.en.md) · [Attention](runtime/efficient-attention.en.md) · [Source architecture](../development/architecture-overview.en.md)
+- Extending execution · [Custom operators](runtime/custom-operators.en.md) · [Triton / TileLang](runtime/external-kernels.en.md) · [Attention](runtime/efficient-attention.en.md) · [Source architecture](../development/architecture-overview.en.md)
 
 <!-- sphinx-only
 ```{toctree}
@@ -51,6 +51,7 @@ numerics/numerics-contract.en
 numerics/complex-dtype.en
 runtime/cuda-library-plan-caches.en
 runtime/efficient-attention.en
+runtime/custom-operators.en
 runtime/external-kernels.en
 ```
 -->
