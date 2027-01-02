@@ -820,48 +820,264 @@ class DTensor(jt.Var, metaclass=_DTensorMeta):
     def view(self, *shape):
         if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
             shape = tuple(shape[0])
-        if len(shape) == 1 and not isinstance(shape[0], int):
+        if len(shape) == 1 and not isinstance(shape[0], (int, np.integer)):
+            old_esize = self.element_size()
             viewed = self._local_tensor.view(shape[0])
-            return _build_dtensor(viewed, self.device_mesh, self.placements)
-        if len(shape) == 1 and shape[0] == -1:
-            return _build_dtensor(
-                self._local_tensor.view(-1),
-                self.device_mesh,
-                self.placements,
-                global_shape=(self.numel(),),
-            )
+            new_esize = int(viewed.element_size())
+            old_gshape = tuple(int(d) for d in self._dtensor_global_shape)
+            if len(old_gshape) == 0:
+                if new_esize != old_esize:
+                    raise RuntimeError("self.size(-1) must be divisible by new element size")
+                new_gshape = ()
+            else:
+                last_bytes = old_gshape[-1] * old_esize
+                if last_bytes % new_esize != 0:
+                    raise RuntimeError("self.size(-1) must be divisible by new element size")
+                new_gshape = old_gshape[:-1] + (last_bytes // new_esize,)
+            return _build_dtensor(viewed, self.device_mesh, self.placements, global_shape=new_gshape)
+
         target = tuple(int(d) for d in shape)
         neg = [i for i, d in enumerate(target) if d == -1]
         if len(neg) > 1:
             raise RuntimeError("only one dimension can be inferred")
+        total_numel = self.numel()
         if len(neg) == 1:
             known = common._prod([d for d in target if d != -1])
-            if known <= 0 or self.numel() % known != 0:
-                raise RuntimeError(f"shape '{list(target)}' is invalid for input of size {self.numel()}")
+            if known <= 0 or total_numel % known != 0:
+                raise RuntimeError(f"shape '{list(target)}' is invalid for input of size {total_numel}")
             idx = neg[0]
-            target = target[:idx] + (self.numel() // known,) + target[idx + 1:]
+            target = target[:idx] + (total_numel // known,) + target[idx + 1:]
+        if common._prod(target) != total_numel:
+            raise RuntimeError(f"shape '{list(target)}' is invalid for input of size {total_numel}")
+
+        old_gshape = tuple(int(d) for d in self._dtensor_global_shape)
+        old_lshape = tuple(int(d) for d in self._local_tensor.shape)
+        mesh_arr = np.asarray(self.device_mesh.mesh)
+
+        def _remap_shard(p, new_dim):
+            if isinstance(p, _StridedShard):
+                return _StridedShard(new_dim, split_factor=p.split_factor)
+            return Shard(new_dim)
+
+        active_shards = []
+        for mesh_dim, p in enumerate(self.placements):
+            if isinstance(p, Shard) and mesh_dim < mesh_arr.ndim and int(mesh_arr.shape[mesh_dim]) > 1:
+                active_shards.append((mesh_dim, _normalize_dim(p.dim, len(old_gshape)), p))
+
+        if not active_shards:
+            new_placements = []
+            for p in self.placements:
+                if isinstance(p, Shard):
+                    if len(target) == 0:
+                        new_placements.append(Replicate())
+                    else:
+                        d = _normalize_dim(p.dim, len(old_gshape)) if old_gshape else 0
+                        new_placements.append(_remap_shard(p, d if d < len(target) else 0))
+                else:
+                    new_placements.append(p)
+            viewed = self._local_tensor.view(*target)
+            return _build_dtensor(viewed, self.device_mesh, tuple(new_placements), global_shape=target)
+
+        if len(target) == 1:
+            unique_axes = {axis for _, axis, _ in active_shards}
+            if len(unique_axes) == 1:
+                sharded_axis = next(iter(unique_axes))
+                if common._prod(old_gshape[:sharded_axis]) == 1:
+                    new_placements = tuple(
+                        _remap_shard(p, 0) if isinstance(p, Shard) else p
+                        for p in self.placements
+                    )
+                    viewed = self._local_tensor.view(-1)
+                    return _build_dtensor(
+                        viewed, self.device_mesh, new_placements, global_shape=target
+                    )
+            raise NotImplementedError(
+                "flattening a multi-rank DTensor sharded on a non-outermost or multiple dimensions is not supported"
+            )
+
+        # General multi-rank sharded reshape: every actively sharded axis must
+        # map unambiguously to a target axis with the exact same global extent
+        # and prefix product so sharded dimensions are neither split nor merged.
+        old_prefixes = []
+        acc = 1
+        for d in old_gshape:
+            old_prefixes.append(acc)
+            acc *= d
+        target_prefixes = []
+        acc = 1
+        for d in target:
+            target_prefixes.append(acc)
+            acc *= d
+
+        axis_map = {}
+        used_targets = set()
+        for _, axis, _ in active_shards:
+            if axis in axis_map:
+                continue
+            candidates = [
+                ti for ti, tdim in enumerate(target)
+                if ti not in used_targets
+                and tdim == old_gshape[axis]
+                and target_prefixes[ti] == old_prefixes[axis]
+            ]
+            if not candidates:
+                raise NotImplementedError(
+                    f"DTensor.view cannot reshape {old_gshape} to {target} across sharded dim {axis}"
+                )
+            chosen = candidates[0]
+            axis_map[axis] = chosen
+            used_targets.add(chosen)
+
         local_shape = list(target)
-        for p in self.placements:
-            if isinstance(p, Shard) and p.dim < len(local_shape):
-                local_shape[p.dim] = -1
+        for old_axis, new_axis in axis_map.items():
+            local_shape[new_axis] = old_lshape[old_axis]
+        if common._prod(local_shape) != int(self._local_tensor.numel()):
+            raise NotImplementedError(
+                f"DTensor.view cannot map local shape {old_lshape} to {tuple(local_shape)}"
+            )
+        new_placements = []
+        for mesh_dim, p in enumerate(self.placements):
+            if isinstance(p, Shard):
+                old_axis = _normalize_dim(p.dim, len(old_gshape)) if old_gshape else 0
+                if old_axis in axis_map:
+                    new_placements.append(_remap_shard(p, axis_map[old_axis]))
+                else:
+                    new_placements.append(
+                        _remap_shard(p, old_axis if old_axis < len(target) else 0)
+                        if len(target) > 0 else Replicate()
+                    )
+            else:
+                new_placements.append(p)
         viewed = self._local_tensor.view(*local_shape)
-        return _build_dtensor(viewed, self.device_mesh, self.placements, global_shape=target)
+        return _build_dtensor(viewed, self.device_mesh, tuple(new_placements), global_shape=target)
 
     def __getitem__(self, key):
         local = self._local_tensor
-        if int(local.numel()) == 0:
-            return _build_dtensor(local, self.device_mesh, self.placements, global_shape=())
+        mesh_arr = np.asarray(self.device_mesh.mesh)
+        active_sharded_dims = {
+            _normalize_dim(p.dim, self.ndim)
+            for mesh_dim, p in enumerate(self.placements)
+            if isinstance(p, Shard) and mesh_dim < mesh_arr.ndim and int(mesh_arr.shape[mesh_dim]) > 1
+        }
+
+        if not active_sharded_dims:
+            sliced = local[key]
+            if not isinstance(sliced, jt.Var):
+                return sliced
+            gshape = tuple(int(d) for d in sliced.shape)
+            return _build_dtensor(sliced, self.device_mesh, self.placements, global_shape=gshape)
+
+        # 1D scalar-element query (e.g. `tensor.view(-1)[-1]` used by safetensors
+        # to compute the end storage address `data_ptr() + element_size()`).
+        scalar_key = key[0] if isinstance(key, tuple) and len(key) == 1 else key
+        if self.ndim == 1 and isinstance(scalar_key, (int, np.integer)) and not isinstance(scalar_key, bool):
+            idx = int(scalar_key)
+            gsize = int(self._dtensor_global_shape[0])
+            if gsize == 0 or idx < -gsize or idx >= gsize:
+                raise IndexError(f"index {idx} is out of bounds for dimension 0 with size {gsize}")
+            lsize = int(local.numel())
+            if lsize == 0:
+                return _build_dtensor(
+                    local,
+                    self.device_mesh,
+                    tuple(Replicate() for _ in self.placements),
+                    global_shape=(),
+                )
+            if -lsize <= idx < lsize:
+                elem = local[idx]
+                return _build_dtensor(
+                    elem,
+                    self.device_mesh,
+                    tuple(Replicate() for _ in self.placements),
+                    global_shape=(),
+                )
+            raise NotImplementedError("indexing along a sharded DTensor dimension is not supported")
+
+        items = key if isinstance(key, tuple) else (key,)
+        ellipsis_positions = [i for i, item in enumerate(items) if item is Ellipsis]
+        if len(ellipsis_positions) > 1:
+            raise IndexError("an index can only have a single ellipsis ('...')")
+        if ellipsis_positions:
+            epos = ellipsis_positions[0]
+            non_none = sum(1 for item in items if item is not None and item is not Ellipsis)
+            if non_none > self.ndim:
+                raise IndexError(f"too many indices for tensor of dimension {self.ndim}")
+            fill = (slice(None),) * (self.ndim - non_none)
+            items = items[:epos] + fill + items[epos + 1:]
+
+        consumed_dims = sum(1 for item in items if item is not None)
+        if consumed_dims > self.ndim:
+            raise IndexError(f"too many indices for tensor of dimension {self.ndim}")
+        if consumed_dims < self.ndim:
+            items = items + (slice(None),) * (self.ndim - consumed_dims)
+
+        old_gshape = tuple(int(d) for d in self._dtensor_global_shape)
+        axis_map = {}
+        new_gshape = []
+        old_dim = 0
+        new_dim = 0
+        for item in items:
+            if item is None:
+                new_gshape.append(1)
+                new_dim += 1
+                continue
+            if old_dim in active_sharded_dims:
+                is_full_slice = (
+                    isinstance(item, slice)
+                    and item.start is None
+                    and item.stop is None
+                    and (item.step is None or item.step == 1)
+                )
+                if not is_full_slice:
+                    raise NotImplementedError(
+                        f"indexing along sharded DTensor dimension {old_dim} is not supported"
+                    )
+                axis_map[old_dim] = new_dim
+                new_gshape.append(old_gshape[old_dim])
+                old_dim += 1
+                new_dim += 1
+                continue
+            if isinstance(item, (int, np.integer)) and not isinstance(item, bool):
+                idx = int(item)
+                dim_size = old_gshape[old_dim]
+                if idx < -dim_size or idx >= dim_size:
+                    raise IndexError(
+                        f"index {idx} is out of bounds for dimension {old_dim} with size {dim_size}"
+                    )
+                axis_map[old_dim] = None
+                old_dim += 1
+                continue
+            if isinstance(item, slice):
+                axis_map[old_dim] = new_dim
+                new_gshape.append(len(range(*item.indices(old_gshape[old_dim]))))
+                old_dim += 1
+                new_dim += 1
+                continue
+            raise NotImplementedError("unsupported index type for sharded DTensor")
+
+        def _remap_shard(p, dim):
+            if isinstance(p, _StridedShard):
+                return _StridedShard(dim, split_factor=p.split_factor)
+            return Shard(dim)
+
+        new_placements = []
+        for mesh_dim, p in enumerate(self.placements):
+            if isinstance(p, Shard):
+                d = _normalize_dim(p.dim, self.ndim)
+                mapped = axis_map.get(d)
+                if mapped is None:
+                    new_placements.append(Replicate())
+                else:
+                    new_placements.append(_remap_shard(p, mapped))
+            else:
+                new_placements.append(p)
+
         sliced = local[key]
         if not isinstance(sliced, jt.Var):
             return sliced
-        if sliced.ndim == 0:
-            return _build_dtensor(
-                sliced,
-                self.device_mesh,
-                tuple(Replicate() for _ in self.placements),
-                global_shape=(),
-            )
-        return _build_dtensor(sliced, self.device_mesh, self.placements)
+        return _build_dtensor(
+            sliced, self.device_mesh, tuple(new_placements), global_shape=tuple(new_gshape)
+        )
 
     @property
     def dtype(self):

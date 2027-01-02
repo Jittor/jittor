@@ -663,6 +663,21 @@ def _convert_entry_grad_var(state, entry, raw_grad, fn):
     return new_grad.detach() if isinstance(new_grad, jt.Var) else None
 
 
+def _set_entry_grad_caches(state, entry, index, new_grad):
+    object.__setattr__(entry.shard, "_torch_grad", new_grad)
+    entry.last_grad = new_grad
+    public = getattr(entry, "public_param", None)
+    if public is not None and public is not entry.shard:
+        object.__setattr__(public, "_torch_grad", new_grad)
+    cached_grads = getattr(state, "true_fsdp_last_grads", None)
+    if cached_grads is not None:
+        if isinstance(cached_grads, tuple):
+            cached_grads = list(cached_grads)
+            state.true_fsdp_last_grads = cached_grads
+        if isinstance(cached_grads, list) and 0 <= index < len(cached_grads):
+            cached_grads[index] = new_grad
+
+
 def _unpack_flat_state(state):
     if not getattr(state, "true_fsdp_flat", False):
         return
@@ -683,6 +698,8 @@ def _unpack_flat_state(state):
             entry.public_storage = None
     state.true_fsdp_flat = False
     state.true_fsdp_flat_shard = None
+    state.true_fsdp_last_flat_grad = None
+    state.true_fsdp_flat_full_param = None
     _bind_parameter_aliases(state, "shard")
 
 
@@ -717,18 +734,45 @@ def _apply_fsdp_state(state, fn, *, target_entries=None):
         results[id(entry)] = (current, replacement, rep_local)
 
     if not any_changed:
+        entry_indices = {id(e): idx for idx, e in enumerate(state.true_fsdp_params)}
+        cached_grads = getattr(state, "true_fsdp_last_grads", None)
+        grad_changed = False
         for entry in entries:
+            idx = entry_indices.get(id(entry), -1)
             old_grad = getattr(entry.shard, "_torch_grad", None)
+            if not isinstance(old_grad, jt.Var) and cached_grads is not None and 0 <= idx < len(cached_grads):
+                old_grad = cached_grads[idx]
             if isinstance(old_grad, jt.Var):
                 new_grad = _convert_entry_grad_var(state, entry, old_grad, fn)
                 if new_grad is not None and new_grad is not old_grad:
-                    object.__setattr__(entry.shard, "_torch_grad", new_grad)
+                    _set_entry_grad_caches(state, entry, idx, new_grad)
+                    grad_changed = True
+            if unsharded and getattr(entry, "full_param", None) is not None:
+                old_fg = getattr(entry.full_param, "_torch_grad", None)
+                if isinstance(old_fg, jt.Var):
+                    new_fg = fn(old_fg)
+                    if isinstance(new_fg, jt.Var) and new_fg is not old_fg:
+                        new_fg = new_fg.detach()
+                        object.__setattr__(entry.full_param, "_torch_grad", new_fg)
+                        entry.full_public_grad = new_fg
+                        grad_changed = True
+        if grad_changed:
+            state.true_fsdp_last_flat_grad = None
         return [
             entry.full_param if unsharded else getattr(entry, "public_param", entry.shard)
             for entry in entries
         ]
 
-    old_grads = {id(entry): getattr(entry.shard, "_torch_grad", None) for entry in state.true_fsdp_params}
+    cached_grads = getattr(state, "true_fsdp_last_grads", None)
+    old_grads = {}
+    old_full_grads = {}
+    for idx, entry in enumerate(state.true_fsdp_params):
+        og = getattr(entry.shard, "_torch_grad", None)
+        if not isinstance(og, jt.Var) and cached_grads is not None and idx < len(cached_grads):
+            og = cached_grads[idx]
+        old_grads[id(entry)] = og
+        if unsharded and getattr(entry, "full_param", None) is not None:
+            old_full_grads[id(entry)] = getattr(entry.full_param, "_torch_grad", None)
     rebuilt_public = False
 
     def _shard_from_entry_result(entry):
@@ -746,9 +790,11 @@ def _apply_fsdp_state(state, fn, *, target_entries=None):
         return _pad_shard_local(rep_local, entry.shard_numel)
 
     if unsharded:
+        state.true_fsdp_flat_full_param = None
         for entry in entries:
             current, replacement, _ = results[id(entry)]
             if replacement is not current:
+                entry.full_public_grad = None
                 if getattr(replacement, "_is_meta", False) != getattr(current, "_is_meta", False):
                     entry.full_param = _mark_fsdp_param_var(replacement, state, entry, "full")
                     if entry.requires_grad:
@@ -828,16 +874,25 @@ def _apply_fsdp_state(state, fn, *, target_entries=None):
                 if getattr(entry, "public_param", None) is not prev_public:
                     rebuilt_public = True
 
-    for entry in state.true_fsdp_params:
+    state.true_fsdp_last_flat_grad = None
+    if not unsharded:
+        state.true_fsdp_flat_full_param = None
+    for idx, entry in enumerate(state.true_fsdp_params):
         old_grad = old_grads.get(id(entry))
-        if not isinstance(old_grad, jt.Var):
-            continue
-        if id(entry) in results:
-            new_grad = _convert_entry_grad_var(state, entry, old_grad, fn)
-        else:
-            new_grad = old_grad
-        if isinstance(new_grad, jt.Var):
-            object.__setattr__(entry.shard, "_torch_grad", new_grad)
+        if isinstance(old_grad, jt.Var):
+            if id(entry) in results:
+                new_grad = _convert_entry_grad_var(state, entry, old_grad, fn)
+            else:
+                new_grad = old_grad
+            if isinstance(new_grad, jt.Var):
+                _set_entry_grad_caches(state, entry, idx, new_grad)
+        if unsharded and getattr(entry, "full_param", None) is not None:
+            old_fg = old_full_grads.get(id(entry))
+            if isinstance(old_fg, jt.Var):
+                new_fg = fn(old_fg).detach() if id(entry) in results else old_fg
+                if isinstance(new_fg, jt.Var):
+                    object.__setattr__(entry.full_param, "_torch_grad", new_fg)
+                    entry.full_public_grad = new_fg
 
     if rebuilt_public:
         from . import optimizer as _fsdp_optimizer

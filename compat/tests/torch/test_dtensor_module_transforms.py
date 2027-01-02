@@ -7,7 +7,7 @@ import pytest
 import torch
 import torch.nn as nn
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
-from torch.distributed.tensor import DTensor, Replicate, Shard, init_device_mesh
+from torch.distributed.tensor import DTensor, DeviceMesh, Replicate, Shard, init_device_mesh
 
 
 two_ranks = pytest.mark.skipif(
@@ -259,3 +259,134 @@ def test_fsdp2_meta_to_empty_and_custom_apply(monkeypatch, flat):
         model._apply(lambda t: torch.full_like(t, 2.0))
         model._apply(lambda t: t * 3.0)
     np.testing.assert_allclose(model[0].weight.full_tensor().detach().cpu().numpy(), 6.0)
+
+
+@two_ranks
+def test_dtensor_sharded_view_and_getitem_contracts():
+    import jittor as jt
+
+    mesh = init_device_mesh("cuda", (2,))
+    # 1) 2-rank Shard(0) (4, 4): view(-1)[-1].data_ptr() works for safetensors,
+    #    slicing unsharded axis works, indexing sharded axis raises NotImplementedError.
+    local_s0 = torch.arange(8, dtype=torch.float32, device=f"cuda:{jt.rank}").reshape(2, 4)
+    dt_s0 = DTensor.from_local(local_s0, mesh, (Shard(0),), shape=(4, 4))
+    flat = dt_s0.view(-1)
+    assert tuple(flat.shape) == (16,)
+    assert flat.placements == (Shard(0),)
+    end_ptr = flat[-1].data_ptr() + flat.element_size()
+    assert end_ptr == dt_s0.data_ptr() + local_s0.numel() * local_s0.element_size()
+
+    sliced_col = dt_s0[:, 1:3]
+    assert tuple(sliced_col.shape) == (4, 2)
+    assert sliced_col.placements == (Shard(0),)
+    assert tuple(sliced_col.full_tensor().shape) == (4, 2)
+
+    with pytest.raises(NotImplementedError):
+        _ = dt_s0[0]
+    with pytest.raises(NotImplementedError):
+        _ = dt_s0.view(2, 8)
+
+    # 2) Uneven Shard(0) (3, 4) dtype reinterpret view preserves exact global shape.
+    uneven_local = torch.ones((2 if jt.rank == 0 else 1, 4), dtype=torch.float32, device=f"cuda:{jt.rank}")
+    dt_uneven = DTensor.from_local(uneven_local, mesh, (Shard(0),), shape=(3, 4))
+    dt_u8 = dt_uneven.view(torch.uint8)
+    assert tuple(dt_u8.shape) == (3, 16)
+    assert tuple(dt_u8.to_local().shape) == (2 if jt.rank == 0 else 1, 16)
+
+    # 3) 2-rank Shard(1) (4, 4): view(-1) and dt[:, 0] raise NotImplementedError,
+    #    while indexing unsharded axis 0 remaps Shard(1) -> Shard(0) cleanly.
+    local_s1 = torch.arange(8, dtype=torch.float32, device=f"cuda:{jt.rank}").reshape(4, 2)
+    dt_s1 = DTensor.from_local(local_s1, mesh, (Shard(1),), shape=(4, 4))
+    with pytest.raises(NotImplementedError):
+        _ = dt_s1.view(-1)
+    with pytest.raises(NotImplementedError):
+        _ = dt_s1[:, 0]
+    row0 = dt_s1[0, :]
+    assert tuple(row0.shape) == (4,)
+    assert row0.placements == (Shard(0),)
+    assert tuple(row0.full_tensor().shape) == (4,)
+
+    # 4) Multi-axis sharding (Shard(0), Shard(1)) reshaping unsharded trailing dim.
+    mesh_2d = DeviceMesh("cuda", np.array([[0, 1]]))
+    # Simulate 2-axis sharding with mesh shape (2, 1) / (1, 2) and multi-rank 2x2 check via pure shape logic:
+    dt_2d = DTensor.from_local(
+        torch.ones((4, 4, 6), dtype=torch.float32, device=f"cuda:{jt.rank}"),
+        mesh_2d,
+        (Shard(0), Shard(1)),
+        shape=(4, 8, 6),
+    )
+    dt_2d_v = dt_2d.view(4, 8, 2, 3)
+    assert tuple(dt_2d_v.shape) == (4, 8, 2, 3)
+    assert tuple(dt_2d_v.to_local().shape) == (4, 4, 2, 3)
+
+    # 5) 0-element uneven local shard handles view(-1)[-1] safely without crashing.
+    empty_local = torch.empty((0, 4), dtype=torch.float32, device=f"cuda:{jt.rank}") if jt.rank == 1 else torch.ones((1, 4), dtype=torch.float32, device=f"cuda:{jt.rank}")
+    dt_empty_shard = DTensor.from_local(empty_local, mesh, (Shard(0),), shape=(1, 4))
+    last_elem = dt_empty_shard.view(-1)[-1]
+    assert tuple(last_elem.shape) == ()
+    assert isinstance(last_elem.data_ptr(), int)
+
+
+def test_dtensor_multi_axis_2x2_view_without_double_neg1(monkeypatch):
+    from jittor.compat.fsdp2 import common as fsdp_common
+
+    monkeypatch.setattr(fsdp_common, "_world_size", lambda: 4)
+    mesh_2x2 = DeviceMesh("cpu", np.array([[0, 1], [2, 3]]), _init_backend=False)
+    local = torch.ones((2, 4, 6), dtype=torch.float32)
+    dt = DTensor.from_local(local, mesh_2x2, (Shard(0), Shard(1)), shape=(4, 8, 6))
+    viewed = dt.view(4, 8, 2, 3)
+    assert tuple(viewed.shape) == (4, 8, 2, 3)
+    assert tuple(viewed.to_local().shape) == (2, 4, 2, 3)
+    assert viewed.placements == (Shard(0), Shard(1))
+    with pytest.raises(NotImplementedError):
+        _ = dt.view(-1)
+
+
+@two_ranks
+@pytest.mark.parametrize("flat", ["0", "1"])
+def test_fsdp2_post_backward_to_dtype_syncs_grad_and_unsharded_caches(monkeypatch, flat):
+    import jittor as jt
+
+    monkeypatch.setenv("JITTOR_FSDP2_FLAT", flat)
+    mesh = init_device_mesh("cuda", (2,))
+
+    torch.manual_seed(7)
+    model = nn.Sequential(nn.Linear(8, 8, bias=True), nn.Linear(8, 4, bias=False)).to(
+        device=f"cuda:{jt.rank}", dtype=torch.float32
+    )
+    fully_shard(model, mesh=mesh)
+    state = model._fsdp_state
+
+    x = torch.full((2, 8), float(jt.rank + 1), device=f"cuda:{jt.rank}", dtype=torch.float32)
+    y = model(x)
+    y.sum().backward()
+
+    ref_full_grad = model[0].weight.grad.full_tensor().detach().to(torch.float16).cpu().numpy()
+
+    with torch.no_grad():
+        model.to(torch.float16)
+
+    assert state.true_fsdp_last_flat_grad is None
+    assert model[0].weight.dtype == torch.float16
+    assert model[0].weight.grad is not None
+    assert model[0].weight.grad.dtype == torch.float16
+    assert model[0].weight.grad.to_local().dtype == torch.float16
+    cached_grads = getattr(state, "true_fsdp_last_grads", None)
+    if cached_grads is not None:
+        assert all(g is None or g.dtype == torch.float16 for g in cached_grads)
+    for entry in state.true_fsdp_params:
+        if entry.last_grad is not None:
+            assert entry.last_grad.dtype == torch.float16
+        if getattr(entry.public_param, "_torch_grad", None) is not None:
+            assert entry.public_param._torch_grad.dtype == torch.float16
+    conv_full_grad = model[0].weight.grad.full_tensor().detach().cpu().numpy()
+    np.testing.assert_allclose(conv_full_grad, ref_full_grad, atol=1e-3, rtol=1e-3)
+
+    # Also verify unsharded conversion clears `true_fsdp_flat_full_param`.
+    model.unshard()
+    assert state.true_fsdp_unsharded is True
+    with torch.no_grad():
+        model.to(torch.float32)
+    assert getattr(state, "true_fsdp_flat_full_param", None) is None
+    assert model[0].weight.dtype == torch.float32
+    model.reshard()
