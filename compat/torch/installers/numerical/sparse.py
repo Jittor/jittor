@@ -617,6 +617,98 @@ class _SparseCOO:
     def dim(self):
         return len(self.shape)
 
+    def resize_as_sparse_(self, the_template):
+        if isinstance(the_template, _SparseCSR):
+            raise RuntimeError(
+                "resize_as_sparse_compressed_: self expected sparse compressed tensor layout but got Sparse"
+            )
+        if not isinstance(the_template, _SparseCOO):
+            raise RuntimeError("resize_as_sparse_ expects a sparse template tensor")
+        cur_shape = tuple(int(s) for s in self.shape)
+        target_shape = tuple(int(s) for s in the_template.shape)
+        cur_sdim = self.sparse_dim()
+        tgt_sdim = the_template.sparse_dim()
+        cur_ddim = self.dense_dim()
+        tgt_ddim = the_template.dense_dim()
+        nnz = self._nnz()
+        if nnz > 0:
+            if cur_sdim != tgt_sdim:
+                raise RuntimeError(
+                    f"changing the number of sparse dimensions (from {cur_sdim} to {tgt_sdim}) "
+                    "on a non-empty sparse tensor is not supported."
+                )
+            if cur_ddim != tgt_ddim:
+                raise RuntimeError(
+                    f"changing the number of dense dimensions (from {cur_ddim} to {tgt_ddim}) "
+                    "on a non-empty sparse tensor is not supported."
+                )
+            if any(target_shape[i] < cur_shape[i] for i in range(cur_sdim)):
+                raise RuntimeError(
+                    f"shrinking the size of sparse dimensions (from {list(cur_shape[:cur_sdim])} "
+                    f"to {list(target_shape[:tgt_sdim])}) on a non-empty sparse tensor is not supported."
+                )
+            if any(target_shape[cur_sdim + i] < cur_shape[cur_sdim + i] for i in range(cur_ddim)):
+                raise RuntimeError(
+                    f"shrinking the size of dense dimensions (from {list(cur_shape[cur_sdim:])} "
+                    f"to {list(target_shape[tgt_sdim:])}) on a non-empty sparse tensor is not supported."
+                )
+        from . import jt
+        from jittor._core.var import device_scope_like
+        from jittor.sparse import sparse_array
+        from ...frontend import tensor_frontend
+        from ...tensor_state import compatibility_owner
+
+        vals_ref = self._values_var()
+        owner = compatibility_owner(jt)
+        dev = vals_ref.device
+        if nnz == 0:
+            with device_scope_like(vals_ref, prefer_reference=True), tensor_frontend(owner.Var, device=dev), jt.no_grad():
+                empty_idx = jt.empty((tgt_sdim, 0), dtype="int64")
+                empty_vals = jt.empty((0,) + target_shape[tgt_sdim:], dtype=vals_ref.dtype)
+            if tgt_sdim == 2 and tgt_ddim == 0 and self._coo is not None:
+                with device_scope_like(vals_ref, prefer_reference=True):
+                    self._coo = sparse_array(empty_idx, empty_vals, jt.NanoVector(target_shape))
+            else:
+                self._coo = None
+                self._raw_indices = empty_idx
+                self._raw_values = empty_vals
+                self._raw_size = target_shape
+                if self._coalesced:
+                    self._indices = empty_idx
+                    self._values = empty_vals
+            if self._dense is not None:
+                self._dense = self._dense.new_zeros(target_shape)
+        else:
+            if cur_ddim > 0 and target_shape[cur_sdim:] != cur_shape[cur_sdim:]:
+                def _grow_dense_tail(v):
+                    with device_scope_like(v, prefer_reference=True), tensor_frontend(owner.Var, device=v.device), jt.no_grad():
+                        out = jt.zeros((nnz,) + target_shape[tgt_sdim:], dtype=v.dtype)
+                        if v.numel() > 0:
+                            slices = (slice(0, nnz),) + tuple(
+                                slice(0, s) for s in cur_shape[cur_sdim:]
+                            )
+                            out[slices] = v
+                        return out
+
+                if self._raw_values is not None:
+                    self._raw_values = _grow_dense_tail(self._raw_values)
+                if self._values is not None:
+                    self._values = _grow_dense_tail(self._values)
+            if self._coo is not None:
+                with device_scope_like(self._coo.values, prefer_reference=True):
+                    self._coo = sparse_array(
+                        self._coo.indices, self._coo.values, jt.NanoVector(target_shape)
+                    )
+            if self._raw_size is not None:
+                self._raw_size = target_shape
+            if self._dense is not None:
+                new_dense = self._dense.new_zeros(target_shape)
+                if self._dense.numel() > 0:
+                    new_dense[tuple(slice(0, s) for s in cur_shape)] = self._dense
+                self._dense = new_dense
+        self._validated_ver = None
+        return self
+
     def size(self, dim=None):
         return self.shape if dim is None else self.shape[dim]
 
@@ -1195,6 +1287,62 @@ class _SparseCSR:
 
     def size(self, dim=None):
         return self._size if dim is None else self._size[dim]
+
+    def resize_as_sparse_(self, the_template):
+        if isinstance(the_template, _SparseCOO):
+            raise RuntimeError(
+                "resize_as_sparse_compressed_: src expected sparse compressed tensor layout but got Sparse"
+            )
+        if not isinstance(the_template, _SparseCSR):
+            raise RuntimeError("resize_as_sparse_ expects a sparse template tensor")
+        d1, d2 = self.device, the_template.device
+        k1 = (getattr(d1, "type", str(d1)), getattr(d1, "index", None))
+        k2 = (getattr(d2, "type", str(d2)), getattr(d2, "index", None))
+        if k1 != k2:
+            raise RuntimeError(
+                f"Expected all tensors to be on the same device, but found {d1} and {d2}"
+            )
+        from . import jt
+        from jittor._core.var import device_scope_like
+        from ...frontend import tensor_frontend
+        from ...tensor_state import compatibility_owner
+
+        owner = compatibility_owner(jt)
+        target_shape = tuple(int(s) for s in the_template.shape)
+        old_vals = self._values
+        target_val_shape = tuple(int(s) for s in the_template._values.shape)
+        crow_dt = self._crow_indices.dtype
+        col_dt = self._col_indices.dtype
+        with (
+            device_scope_like(old_vals, prefer_reference=True),
+            tensor_frontend(owner.Var, device=d1),
+            jt.no_grad(),
+        ):
+            new_crow = the_template._crow_indices.detach().clone()
+            if new_crow.dtype != crow_dt:
+                new_crow = new_crow.cast(crow_dt)
+            new_col = the_template._col_indices.detach().clone()
+            if new_col.dtype != col_dt:
+                new_col = new_col.cast(col_dt)
+            new_vals = jt.zeros(target_val_shape, dtype=old_vals.dtype)
+            if old_vals.numel() > 0 and new_vals.numel() > 0:
+                if old_vals.ndim == new_vals.ndim:
+                    slices = tuple(
+                        slice(0, min(int(a), int(b)))
+                        for a, b in zip(old_vals.shape, target_val_shape)
+                    )
+                    new_vals[slices] = old_vals[slices]
+                else:
+                    n_copy = min(int(old_vals.numel()), int(new_vals.numel()))
+                    flat_new = jt.zeros((int(new_vals.numel()),), dtype=old_vals.dtype)
+                    flat_new[:n_copy] = old_vals.reshape(-1)[:n_copy]
+                    new_vals = flat_new.reshape(target_val_shape)
+        self._crow_indices = new_crow
+        self._col_indices = new_col
+        self._values = new_vals
+        self._size = target_shape
+        self._validated_ver = None
+        return self
 
     @property
     def dtype(self):

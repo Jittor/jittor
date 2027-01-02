@@ -1944,6 +1944,9 @@ def install_parity(ctx):
         functional_mod.F = g.nn.functional
     g.functional = functional_mod
 
+    from ..tensor.inplace_api import install_inplace_surface
+    install_inplace_surface(ctx)
+
 
 _SPECIAL_OUT_OP_NAMES = {
     "entr": "special_entr",
