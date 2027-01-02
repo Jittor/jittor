@@ -2092,10 +2092,7 @@ def _init_conv2d_parameters(self, bias, device, dtype):
             prev = vars(self).pop("_native_parameter_construction", None)
             try:
                 self.weight = weight
-                if bias:
-                    self.bias = bias_param
-                else:
-                    self.register_parameter("bias", None)
+                self.bias = bias_param
                 vars(self)["_torch_custom_params_registered"] = True
                 self.reset_parameters()
             finally:

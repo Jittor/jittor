@@ -182,6 +182,81 @@ class TestModuleRegisterParameterHook(unittest.TestCase):
             for pname, param in mod.named_parameters():
                 self.assertEqual(param.device.type, "cuda", pname)
 
+    def test_setattr_parameter_over_existing_attr_or_buffer_with_custom_hook(self):
+        class OverwriteModule(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = None
+                self.weight = nn.Parameter(torch.empty((4, 4)))
+                self.register_buffer("buf", torch.ones(4))
+                self.buf = nn.Parameter(torch.zeros(4))
+                self.plain = torch.ones(4)
+                self.plain = nn.Parameter(torch.zeros(4))
+
+        with _init_on_device_patch(torch.device("meta")):
+            mod = OverwriteModule()
+            for pname in ("weight", "buf", "plain"):
+                self.assertIn(pname, mod._parameters)
+                self.assertNotIn(pname, mod._buffers)
+                self.assertEqual(mod._parameters[pname].device.type, "meta")
+            # Class-level attribute/method collision must still raise KeyError.
+            with self.assertRaises(KeyError):
+                mod.forward = nn.Parameter(torch.zeros(2))
+
+        class FailingRegisterModule(nn.Module):
+            def register_parameter(self, name, param):
+                raise RuntimeError("boom")
+
+        fm = FailingRegisterModule()
+        orig_buf = torch.ones(3)
+        fm.register_buffer("b", orig_buf)
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            fm.b = nn.Parameter(torch.zeros(3))
+        # Failed registration must restore prior buffer slot atomically.
+        self.assertIn("b", fm._buffers)
+        self.assertIs(fm.b, orig_buf)
+
+    def test_register_buffer_called_once_on_batchnorm_instancenorm_and_loss(self):
+        from collections import Counter
+
+        buf_counts = Counter()
+        param_counts = Counter()
+        old_reg_buf = nn.Module.register_buffer
+        old_reg_param = nn.Module.register_parameter
+
+        def counting_reg_buf(module, name, tensor, persistent=True):
+            buf_counts[(type(module).__name__, name)] += 1
+            return old_reg_buf(module, name, tensor, persistent=persistent)
+
+        def counting_reg_param(module, name, param):
+            param_counts[(type(module).__name__, name)] += 1
+            return old_reg_param(module, name, param)
+
+        nn.Module.register_buffer = counting_reg_buf
+        nn.Module.register_parameter = counting_reg_param
+        try:
+            nn.BatchNorm2d(4)
+            nn.InstanceNorm2d(4, track_running_stats=True)
+            nn.CrossEntropyLoss(weight=torch.ones(4))
+            nn.BCEWithLogitsLoss(weight=torch.ones(4), pos_weight=torch.ones(4))
+            nn.Conv2d(4, 8, 3, bias=False)
+        finally:
+            nn.Module.register_buffer = old_reg_buf
+            nn.Module.register_parameter = old_reg_param
+
+        self.assertEqual(buf_counts[("BatchNorm2d", "running_mean")], 1)
+        self.assertEqual(buf_counts[("BatchNorm2d", "running_var")], 1)
+        self.assertEqual(param_counts[("BatchNorm2d", "weight")], 1)
+        self.assertEqual(param_counts[("BatchNorm2d", "bias")], 1)
+        self.assertEqual(buf_counts[("InstanceNorm2d", "running_mean")], 1)
+        self.assertEqual(buf_counts[("InstanceNorm2d", "running_var")], 1)
+        self.assertEqual(buf_counts[("InstanceNorm2d", "num_batches_tracked")], 1)
+        self.assertEqual(buf_counts[("CrossEntropyLoss", "weight")], 1)
+        self.assertEqual(buf_counts[("BCEWithLogitsLoss", "weight")], 1)
+        self.assertEqual(buf_counts[("BCEWithLogitsLoss", "pos_weight")], 1)
+        self.assertEqual(param_counts[("Conv2d", "weight")], 1)
+        self.assertEqual(param_counts[("Conv2d", "bias")], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

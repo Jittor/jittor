@@ -19,7 +19,8 @@ from .nn_adoption import (
     sync_sequential_modules_attr,
     _EMPTY_EXTERNAL, _can_skip_sequential_external_scan, _constructor_external_objects,
     _is_adopted_sequential_container, _is_primitive, adopt_owned_children,
-    has_custom_register_parameter, notify_custom_registrations,
+    call_custom_register_parameter, has_custom_register_parameter,
+    notify_custom_registrations,
 )
 
 _FLOATING_DTYPES = frozenset(
@@ -57,7 +58,7 @@ def module_setattr(module, name, value):
     if is_param:
         remove_sequential_child_slot(module, owner, name)
         if has_custom_register_parameter(module):
-            module.register_parameter(name, value)
+            call_custom_register_parameter(module, attributes, name, value)
             return
         parameters = attributes.setdefault("_parameter_names", set())
         if name not in attributes and name not in parameters and (
@@ -81,7 +82,7 @@ def module_setattr(module, name, value):
                 "(torch.nn.Parameter or None expected)"
             )
         if has_custom_register_parameter(module):
-            module.register_parameter(name, None)
+            call_custom_register_parameter(module, attributes, name, None)
             return
         object.__setattr__(module, name, None)
         return
@@ -525,10 +526,9 @@ class LayerInitializer:
                 else:
                     object.__setattr__(module, "_native_parameter_construction", previous)
         if succeeded:
-            skip_bufs = ("num_batches_tracked",) if self._is_batch_norm else ()
-            notify_custom_registrations(module, external, skip_buffers=skip_bufs)
+            notify_custom_registrations(module, external, notify_buffers=False)
             if adopted_out_proj is not None:
-                notify_custom_registrations(adopted_out_proj, external)
+                notify_custom_registrations(adopted_out_proj, external, notify_buffers=True)
 
     def _take_torch_only_kwargs(self, kwargs):
         """Remove torch-only keyword arguments the native ``__init__`` lacks.

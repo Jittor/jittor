@@ -518,7 +518,43 @@ def has_custom_register_buffer(module):
     )
 
 
-def notify_custom_registrations(module, external, *, skip_buffers=()):
+def call_custom_register_parameter(module, attributes, name, value):
+    param_names = attributes.get("_parameter_names", ())
+    cleared = False
+    had_attr = False
+    prev_val = None
+    saved_sets = ()
+    if name not in param_names:
+        had_attr = name in attributes
+        tracked = []
+        for set_name in (
+            "_non_parameter_names",
+            "_buffer_names",
+            "_non_persistent_buffer_names",
+            "_module_none_names",
+        ):
+            slot_set = attributes.get(set_name)
+            if slot_set is not None and name in slot_set:
+                tracked.append(slot_set)
+        if had_attr or tracked:
+            cleared = True
+            if had_attr:
+                prev_val = attributes.pop(name)
+            for slot_set in tracked:
+                slot_set.discard(name)
+            saved_sets = tuple(tracked)
+    try:
+        module.register_parameter(name, value)
+    except BaseException:
+        if cleared:
+            if had_attr:
+                attributes[name] = prev_val
+            for slot_set in saved_sets:
+                slot_set.add(name)
+        raise
+
+
+def notify_custom_registrations(module, external, *, notify_buffers=True):
     attrs = vars(module)
     if attrs.pop("_torch_custom_params_registered", False):
         notify_params = False
@@ -532,11 +568,9 @@ def notify_custom_registrations(module, external, *, skip_buffers=()):
             if pval is not None and id(pval) in external:
                 continue
             module.register_parameter(pname, pval)
-    if has_custom_register_buffer(module):
+    if notify_buffers and has_custom_register_buffer(module):
         non_persistent = attrs.get("_non_persistent_buffer_names", ())
         for bname in tuple(attrs.get("_buffer_names", ())):
-            if bname in skip_buffers:
-                continue
             bval = attrs.get(bname, _MISSING_ATTR)
             if bval is _MISSING_ATTR:
                 continue
