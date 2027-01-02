@@ -977,6 +977,40 @@ PyObject* grad_fn_info(VarHolder* vh) {
     return build_grad_op_info(op, memo);
 }
 
+static bool grad_seed_requires_grad_var(Var* v, std::unordered_map<Var*, bool>& seen) {
+    if (!v || v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled)) return false;
+    auto it = seen.find(v);
+    if (it != seen.end()) return it->second;
+    seen[v] = false;
+    if (v->autograd_alias && v->autograd_alias->requires_grad()) {
+        seen[v] = true;
+        return true;
+    }
+    if (!v->input()) {
+        bool res = v->flag(VarFlags::_explicit_requires_grad);
+        seen[v] = res;
+        return res;
+    }
+    for (auto& edge : v->input()->_inputs) {
+        if (edge.reverse().index >= 0 && grad_seed_requires_grad_var(edge.node->var(), seen)) {
+            seen[v] = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool grad_seed_requires_grad(Var* v) {
+    if (!v) return false;
+    std::unordered_map<Var*, bool> seen;
+    return grad_seed_requires_grad_var(v, seen);
+}
+
+bool grad_seed_requires_grad_vh(VarHolder* vh) {
+    if (!vh || !vh->var) return false;
+    return grad_seed_requires_grad(vh->var);
+}
+
 inline static void assign_attrs(Var* a, Var* b) {
     if (b->flag(VarFlags::_stop_fuse))
         a->set_flag(VarFlags::_stop_fuse);

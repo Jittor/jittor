@@ -266,8 +266,26 @@ _ops("clamp_", "default Tensor",
      default='Tensor self, Scalar? min=None, Scalar? max=None',
      Tensor='Tensor self, Tensor? min=None, Tensor? max=None',
 )
-_ops("clamp_max clamp_max_", "default", default='Tensor self, Scalar max')
-_ops("clamp_min clamp_min_", "default", default='Tensor self, Scalar min')
+_ops("clamp_max", "default Tensor out Tensor_out",
+     default='Tensor self, Scalar max',
+     Tensor='Tensor self, Tensor max',
+     out='Tensor self, Scalar max, *, Tensor out',
+     Tensor_out='Tensor self, Tensor max, *, Tensor out',
+)
+_ops("clamp_max_", "default Tensor",
+     default='Tensor self, Scalar max',
+     Tensor='Tensor self, Tensor max',
+)
+_ops("clamp_min", "default Tensor out Tensor_out",
+     default='Tensor self, Scalar min',
+     Tensor='Tensor self, Tensor min',
+     out='Tensor self, Scalar min, *, Tensor out',
+     Tensor_out='Tensor self, Tensor min, *, Tensor out',
+)
+_ops("clamp_min_", "default Tensor",
+     default='Tensor self, Scalar min',
+     Tensor='Tensor self, Tensor min',
+)
 _ops("clip clip_", "", default='Tensor self, Scalar? min=None, Scalar? max=None')
 _ops("clone", "",
      default='Tensor self, *, MemoryFormat? memory_format=None',

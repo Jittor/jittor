@@ -111,6 +111,9 @@ _RAW_OP_NAME_MAP = {
     "unary.round": "RoundBackward0",
     "unary.sign": "SignBackward0",
     "unary.trunc": "TruncBackward0",
+    "clamp_scalar": "ClampBackward1",
+    "clamp_min_scalar": "ClampMinBackward0",
+    "clamp_max_scalar": "ClampMaxBackward0",
     "reduce.add": "SumBackward0",
     "reduce.mean": "MeanBackward0",
     "reduce.multiply": "ProdBackward0",
@@ -146,6 +149,12 @@ _INTERNAL_FN_NAME_MAP = {
     "_I0Fn": "I0Backward0",
     "_ErfcFn": "ErfcBackward0",
     "Logit": "LogitBackward0",
+    "_ClampScalar": "ClampBackward1", "_ClampScalarInplace": "ClampBackward1",
+    "_ClampMinScalar": "ClampMinBackward0", "_ClampMinScalarInplace": "ClampMinBackward0",
+    "_ClampMaxScalar": "ClampMaxBackward0", "_ClampMaxScalarInplace": "ClampMaxBackward0",
+    "_ClampTensor": "ClampBackward0", "_ClampTensorInplace": "ClampBackward0",
+    "_ClampMinTensor": "ClampMinBackward1", "_ClampMinTensorInplace": "ClampMinBackward1",
+    "_ClampMaxTensor": "ClampMaxBackward1", "_ClampMaxTensorInplace": "ClampMaxBackward1",
 }
 
 

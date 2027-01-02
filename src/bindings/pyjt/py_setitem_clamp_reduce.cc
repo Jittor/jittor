@@ -234,6 +234,9 @@ PyObject* fast_clamp(PyObject* self, PyObject* min_v, PyObject* max_v) {
     Var* x = GET_RAW_PTR(VarHolder, self)->grad_input();
     if (x->num <= 0) return not_implemented();
     NanoString dtype = x->dtype();
+    // Preserve full IEEE-754 float64 precision for scalar bounds in Python
+    // (`jit_op_maker::array__(PyFloat)` narrows Python floats to float32).
+    if (dtype == ns_float64) return not_implemented();
     bool is_float = clamp_float_dtype(dtype);
     if (!is_float && !clamp_int_dtype(dtype)) return not_implemented();
 #ifdef IS_ACL

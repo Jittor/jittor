@@ -1472,6 +1472,13 @@ def _zeros_with_frontend(ref, shape, dtype):
 
 def _clamp_cpu(x, min_v=None, max_v=None):
     import jittor as jt
+    if _jittor_dtype_name(x.dtype) in ("complex64", "complex128"):
+        raise NotImplementedError("clamp is not supported for complex types")
+    for bound in (min_v, max_v):
+        if isinstance(bound, jt.Var) and _jittor_dtype_name(bound.dtype) in ("complex64", "complex128"):
+            raise NotImplementedError("clamp is not supported for complex types")
+        if isinstance(bound, (complex, np.complexfloating)):
+            raise RuntimeError("value cannot be converted to type float without overflow")
     any_empty = (
         x.numel() == 0
         or (isinstance(min_v, jt.Var) and min_v.numel() == 0)
@@ -1512,7 +1519,9 @@ def _clamp_cpu(x, min_v=None, max_v=None):
             if (out_shape_t == tuple(ori_int(s) for s in x.shape)
                     and _jittor_dtype_name(out_dtype) == _jittor_dtype_name(x.dtype)):
                 return x
-            return _zeros_with_frontend(x, out_shape_t, out_dtype)
+            out = _zeros_with_frontend(x, out_shape_t, out_dtype)
+            out.stop_grad()
+            return out
 
         class _EmptyClamp(jt.Function):
             def execute(self, *args):
@@ -1563,7 +1572,12 @@ def _clamp_cpu(x, min_v=None, max_v=None):
                 and not isinstance(bound, numbers.Integral)):
             value = value.cast("float32")
         with device_scope_like(value, prefer_reference=True):
-            bound = jt.unary(bound, value.dtype).stop_grad()
+            if (_jittor_dtype_name(value.dtype) == "float64"
+                    and isinstance(bound, (ori_float, ori_int))
+                    and not isinstance(bound, ori_bool)):
+                bound = jt.array(np.asarray(bound, dtype=np.float64), dtype="float64").stop_grad()
+            else:
+                bound = jt.unary(bound, value.dtype).stop_grad()
         return value, bound
 
     scalar_bounds = (

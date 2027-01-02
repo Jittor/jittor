@@ -480,7 +480,7 @@ PyObject* make_fast_add(PyObject* fallback, PyObject* tensor_type,
 PyObject* make_fast_clamp(PyObject* fallback, PyObject* tensor_type,
                           PyObject* param_type, PyObject* autocast_order) {
     static PyMethodDef def = {"clamp", as_pycfunc(fast_clamp_call), METH_FASTCALL | METH_KEYWORDS,
-        "clamp($self, /, input, min=None, max=None, min_v=None, max_v=None)\n--\n\nClamp elements into [min, max]."};
+        "clamp($self, /, input, min=None, max=None, min_v=None, max_v=None, *, out=None)\n--\n\nClamp elements into [min, max]."};
     return make_op_cfunc(&def, fallback, tensor_type, param_type, autocast_order);
 }
 

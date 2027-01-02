@@ -18,16 +18,6 @@ JT_DEFINE_NODE_POOL(FastUnaryExtOp)
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 bool current_grad_create_graph();
-static inline bool grad_seed_requires_grad(Var* v) {
-    if (!v || v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled)) return false;
-    if (!v->input() && !v->flag(VarFlags::_explicit_requires_grad)) return false;
-    if (v->autograd_alias && v->autograd_alias->requires_grad()) return true;
-    if (!v->input()) return false;
-    for (auto& edge : v->input()->_inputs) {
-        if (edge.reverse().index >= 0 && grad_seed_requires_grad(edge.node->var())) return true;
-    }
-    return false;
-}
 
 // Bit 2 of flags_arg (bits 0..1 are Clamp has_min/has_max) opts into
 // PyTorch's in-place output-based backward (`is_result=true`) for
@@ -36,6 +26,8 @@ static inline bool grad_seed_requires_grad(Var* v) {
 // in-place mutation of the output tensor.
 static constexpr int kFastUnaryKernelFlagsMask = 0x3;
 static constexpr int kFastUnaryUseOutputGrad = 1 << 2;
+static constexpr int kFastUnaryClampMinName = 1 << 3;
+static constexpr int kFastUnaryClampMaxName = 1 << 4;
 
 static inline int fast_uext_dtype_id(NanoString dt) {
     if (dt == ns_float32) return 0;
@@ -125,6 +117,10 @@ string FastUnaryExtOp::grad_fn_name() const {
             return "unary.sign";
         case FastUnaryOp::Trunc:
             return "unary.trunc";
+        case FastUnaryOp::Clamp:
+            if (flags_arg & kFastUnaryClampMinName) return "clamp_min_scalar";
+            if (flags_arg & kFastUnaryClampMaxName) return "clamp_max_scalar";
+            return "clamp_scalar";
         default:
             return "";
     }

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include "core/var.h"
+#include "core/grad.h"
 #include "ops/binary_op.h"
 #include "ops/layout_propagation.h"
 #include "ops/broadcast_to_op.h"
@@ -35,16 +36,6 @@ static inline bool direct_backward_leaf(Var* v) {
     return !backward_grad_fn(v)
         && !(v->flag(VarFlags::_had_backward_producer) && !v->is_stop_grad()
              && !v->flag(VarFlags::_requires_grad_disabled));
-}
-static inline bool grad_seed_requires_grad(Var* v) {
-    if (!v || v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled)) return false;
-    if (v->autograd_alias && v->autograd_alias->requires_grad()) return true;
-    if (!v->input() && !v->flag(VarFlags::_explicit_requires_grad)) return false;
-    if (!v->input()) return false;
-    for (auto& edge : v->input()->_inputs) {
-        if (edge.reverse().index >= 0 && grad_seed_requires_grad(edge.node->var())) return true;
-    }
-    return false;
 }
 
 DECLARE_RUNTIME_FLAG(bool, no_grad);

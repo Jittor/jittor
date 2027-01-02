@@ -2288,40 +2288,9 @@ def _new_tensor(self, data, dtype=None, device=None, requires_grad=False, **kw):
         return _new_finish(_owner.jt.array(data).cast(dt), device, requires_grad)
 
 
-def _clamp(input, min=None, max=None, min_v=None, max_v=None):
-    # accept BOTH torch (min/max) and jittor-native (min_v/max_v) kwarg names:
-    # this override REPLACES jt.clamp, and jittor's own ops (e.g. nn.hardswish ->
-    # jt.clamp(x+3, min_v=0, max_v=6)) call it with min_v/max_v.
-    lo = min if min is not None else min_v
-    hi = max if max is not None else max_v
-    from jittor._core.hooks import _backward_grad_mode
-    if (_backward_grad_mode.get() and isinstance(input, _NativeVar)
-            and (lo is not None or hi is not None)):
-        result = input
-        if lo is not None:
-            result = _owner.jt.maximum(result, lo)
-        if hi is not None:
-            result = _owner.jt.minimum(result, hi)
-        return result
-    _context = get_install_context(_owner.jt)
-    _native = _context.state["tensor_native_api"]
-    _native_clamp = _native['_native_clamp']
-    if isinstance(input, _NativeVar) and (lo is not None or hi is not None):
-        from ..core import _result_type_many
-        ops = [input]
-        if lo is not None:
-            ops.append(lo)
-        if hi is not None:
-            ops.append(hi)
-        target_dn = _result_type_many(*ops)
-        if _jittor_dtype_name(input.dtype) != target_dn:
-            input = input.cast(target_dn)
-        if isinstance(lo, _NativeVar) and _jittor_dtype_name(lo.dtype) != target_dn:
-            lo = lo.cast(target_dn)
-        if isinstance(hi, _NativeVar) and _jittor_dtype_name(hi.dtype) != target_dn:
-            hi = hi.cast(target_dn)
-    result = _native_clamp(input, lo, hi)
-    return result
+def _clamp(input, min=None, max=None, min_v=None, max_v=None, *, out=None):
+    from .clamp_api import clamp_functional
+    return clamp_functional(input, min=min, max=max, min_v=min_v, max_v=max_v, out=out)
 
 
 def _comparison_operand(other):
@@ -6793,48 +6762,55 @@ def _api_cumsum_(self, dim, *, dtype=None):
     return _ip(self, res, preserve_storage=True)
 
 
-def _api_clamp_min(input, v):
-    return _clamp(input, min=v)
+def _api_clamp_min(input, min, *, out=None):
+    from .clamp_api import clamp_min_functional
+    return clamp_min_functional(input, min, out=out, public_fn=_api_clamp_min)
 
 
-def _api_clamp_max(input, v):
-    return _clamp(input, max=v)
+_api_clamp_min.__name__ = "clamp_min"
 
 
-def _inplace_saved_cuda_self(self):
-    src = _inplace_view_input(self) if isinstance(self, _NativeVar) else self
-    if (not _owner.jt.flags.no_grad and isinstance(self, _NativeVar)
-            and self.requires_grad and self.device.type == "cuda"):
-        self._check_inplace_autograd()
-        if self._view_base_is_trainable_leaf():
-            raise RuntimeError(
-                "a view of a leaf Variable that requires grad is being used in an in-place operation."
-            )
-        return src.clone()
-    return src
+def _api_clamp_max(input, max, *, out=None):
+    from .clamp_api import clamp_max_functional
+    return clamp_max_functional(input, max, out=out, public_fn=_api_clamp_max)
+
+
+_api_clamp_max.__name__ = "clamp_max"
 
 
 def _api_clamp_min_(self, min):
-    if _maybe_overlapping_view(self):
-        return _ordered_view_update(self, _api_clamp_min_, min)
-    return _ip(self, _clamp(_inplace_saved_cuda_self(self), min=min), preserve_storage=True)
+    from .clamp_api import clamp_min_inplace_method
+    return clamp_min_inplace_method(self, min)
 
 
 def _api_clamp_max_(self, max):
-    if _maybe_overlapping_view(self):
-        return _ordered_view_update(self, _api_clamp_max_, max)
-    return _ip(self, _clamp(_inplace_saved_cuda_self(self), max=max), preserve_storage=True)
+    from .clamp_api import clamp_max_inplace_method
+    return clamp_max_inplace_method(self, max)
 
 
 def _api_clamp(self, min=None, max=None, min_v=None, max_v=None):
-    return _clamp(self, min, max, min_v, max_v)
+    from .clamp_api import clamp_method
+    return clamp_method(self, min=min, max=max, min_v=min_v, max_v=max_v)
 
 
 def _api_clamp_alias(self, min=None, max=None, min_v=None, max_v=None):
-    if _maybe_overlapping_view(self):
-        return _ordered_view_update(self, _api_clamp_alias, min, max, min_v, max_v)
-    return _ip(self, _clamp(_inplace_saved_cuda_self(self), min, max, min_v, max_v),
-               preserve_storage=True)
+    from .clamp_api import clamp_inplace_method
+    return clamp_inplace_method(self, min=min, max=max, min_v=min_v, max_v=max_v)
+
+
+def _api_torch_clamp_(input, min=None, max=None, min_v=None, max_v=None):
+    from .clamp_api import _has_non_plain_clamp, clamp_inplace_method
+    lo = min if min is not None else min_v
+    hi = max if max is not None else max_v
+    if _has_non_plain_clamp(input, lo, hi):
+        from ...wrapper_subclass import dispatch_torch_function
+        handled, res = dispatch_torch_function(_api_torch_clamp_, (input, lo, hi), {})
+        if handled:
+            return res
+    return clamp_inplace_method(input, min=min, max=max, min_v=min_v, max_v=max_v)
+
+
+_api_torch_clamp_.__name__ = "clamp_"
 
 
 def _api_ne(self, other):
