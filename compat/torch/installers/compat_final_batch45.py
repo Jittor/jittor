@@ -9,6 +9,8 @@ from ..tensor_state import compatibility_owner
 from .autograd_func_batch44 import _tree_flatten, _tree_unflatten
 
 _FLOATING_NAMES = frozenset(("float16", "bfloat16", "float32", "float64"))
+_MML_CPU_DTYPES = frozenset(("float32", "float64"))
+_MML_REDUCTIONS = frozenset(("none", "mean", "sum"))
 _COMPLEX_NAMES = frozenset(("complex64", "complex128"))
 _DTYPE_LABELS = {
     "float16": "Half",
@@ -233,35 +235,61 @@ def gradient(input, *, spacing=1, dim=None, edge_order=1):
 
 def multilabel_margin_loss(input, target, size_average=None, reduce=None, reduction="mean"):
     """Multi-label one-versus-all hinge loss matching ``F.multilabel_margin_loss``."""
-    if not isinstance(input, jt.Var) or not isinstance(target, jt.Var):
-        raise TypeError("multilabel_margin_loss expects Tensor input and target")
     reduction = _legacy_reduction(reduction, size_average, reduce)
-    in_dt = _dtype_name(input.dtype)
-    if in_dt not in _FLOATING_NAMES:
-        label = _DTYPE_LABELS.get(in_dt, in_dt)
-        raise RuntimeError(f'"multilabel_margin_loss_cpu" not implemented for {label!r}')
-    tgt_dt = _dtype_name(target.dtype)
-    if tgt_dt != "int64":
-        label = _DTYPE_LABELS.get(tgt_dt, tgt_dt)
-        raise RuntimeError(f"expected scalar type Long but found {label}")
+    if reduction not in _MML_REDUCTIONS:
+        raise ValueError(f"{reduction} is not a valid value for reduction")
+    if not isinstance(input, jt.Var):
+        raise TypeError(
+            f"multilabel_margin_loss(): argument 'input' (position 1) must be Tensor, not {type(input).__name__}"
+        )
+    if not isinstance(target, jt.Var):
+        raise TypeError(
+            f"multilabel_margin_loss(): argument 'target' (position 2) must be Tensor, not {type(target).__name__}"
+        )
+
+    in_dev = getattr(input, "device", None)
+    tgt_dev = getattr(target, "device", None)
+    if in_dev is not None and tgt_dev is not None and in_dev != tgt_dev:
+        raise RuntimeError(
+            f"Expected all tensors to be on the same device, but got target is on {tgt_dev}, "
+            f"different from other tensors on {in_dev}"
+        )
 
     in_shape = tuple(int(d) for d in input.shape)
     tgt_shape = tuple(int(d) for d in target.shape)
-    if len(in_shape) not in (1, 2) or (len(in_shape) == 1 and in_shape[0] == 0) or (
+    if len(in_shape) not in (0, 1, 2) or (len(in_shape) == 1 and in_shape[0] == 0) or (
         len(in_shape) == 2 and in_shape[1] == 0
     ):
         raise RuntimeError(
             f"Expected non-empty vector or matrix with optional 0-dim batch size, but got: {list(in_shape)}"
         )
-    if in_shape != tgt_shape:
+    if in_shape != tgt_shape and not (
+        (in_shape == () and tgt_shape == (1,)) or (in_shape == (1,) and tgt_shape == ())
+    ):
         raise RuntimeError(
             f"inconsistent target size: {list(tgt_shape)} for input of size: {list(in_shape)}"
         )
 
+    in_dt = _dtype_name(input.dtype)
+    in_dev_type = getattr(in_dev, "type", "cpu" if in_dev is None else str(in_dev).split(":", 1)[0])
+    if in_dev_type == "cuda":
+        allowed_in_dtypes = _FLOATING_NAMES
+        kernel_name = "multilabel_margin_loss_forward_kernel"
+    else:
+        allowed_in_dtypes = _MML_CPU_DTYPES
+        kernel_name = "multilabel_margin_loss_forward_out_frame"
+    if in_dt not in allowed_in_dtypes:
+        label = _DTYPE_LABELS.get(in_dt, in_dt)
+        raise NotImplementedError(f'"{kernel_name}" not implemented for {label!r}')
+    tgt_dt = _dtype_name(target.dtype)
+    if tgt_dt != "int64":
+        label = _DTYPE_LABELS.get(tgt_dt, tgt_dt)
+        raise RuntimeError(f"expected scalar type Long but found {label}")
+
     torch_mod = compatibility_owner(jt)
-    unbatched = len(in_shape) == 1
-    x = input.unsqueeze(0) if unbatched else input
-    t = target.unsqueeze(0) if unbatched else target
+    unbatched = len(in_shape) <= 1
+    x = input.reshape(1, 1) if len(in_shape) == 0 else (input.unsqueeze(0) if unbatched else input)
+    t = target.reshape(1, 1) if len(tgt_shape) == 0 else (target.unsqueeze(0) if unbatched else target)
     batch, num_classes = int(x.shape[0]), int(x.shape[1])
     if batch == 0:
         empty_out = x.sum(dim=1) * 0.0
@@ -315,9 +343,7 @@ def multilabel_margin_loss(input, target, size_average=None, reduce=None, reduct
         return per_sample
     if reduction == "sum":
         return per_sample.sum()
-    if reduction == "mean":
-        return per_sample.mean()
-    raise ValueError(f"{reduction} is not a valid value for reduction")
+    return per_sample.mean()
 
 
 def _check_param_device(param, old_param_device):
