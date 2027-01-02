@@ -4,6 +4,7 @@ import torch
 from torchvision.ops import batched_nms, nms
 
 import jittor as jt
+from jittor.compat.transaction import runtime_hook
 from _helpers.capability import require_accelerator
 
 
@@ -57,14 +58,32 @@ def test_torchvision_ops_dispatcher_nms_and_register_fake(device):
         np.testing.assert_array_equal(keep.cpu().numpy(), [1, 2])
     with pytest.raises(NotImplementedError, match="qnms"):
         torch.ops.torchvision.qnms(boxes, scores, 0.3)
-    # Match upstream torchvision/_meta_registrations.py unconditional register_fake calls.
-    torch.library.register_fake(
-        "torchvision::nms",
-        lambda dets, s, iou: dets.new_empty((0,), dtype=torch.int64),
-        allow_override=True,
-    )
-    torch.library.register_fake(
-        "torchvision::qnms",
-        lambda dets, s, iou: dets.new_empty((0,), dtype=torch.int64),
-        allow_override=True,
-    )
+    # Match upstream torchvision/_meta_registrations.py unconditional register_fake calls
+    # inside a rolled-back transaction so process-global _fake_impl state stays clean.
+    nms_op = torch.ops.torchvision.nms
+    qnms_op = torch.ops.torchvision.qnms
+    orig_nms_fake = nms_op._fake_impl
+    orig_qnms_fake = qnms_op._fake_impl
+    with pytest.raises(RuntimeError, match="rollback torchvision register_fake"):
+        with runtime_hook("torchvision-ops-register-fake"):
+            for op_name, op, orig_fake in (
+                ("torchvision::nms", nms_op, orig_nms_fake),
+                ("torchvision::qnms", qnms_op, orig_qnms_fake),
+            ):
+                fake_first = lambda dets, s, iou: dets.new_empty((0,), dtype=torch.int64)
+                fake_override = lambda dets, s, iou: dets.new_empty((1,), dtype=torch.int64)
+                if orig_fake is None:
+                    torch.library.register_fake(op_name, fake_first)
+                    assert op._fake_impl is fake_first
+                    with pytest.raises(RuntimeError, match="already has a fake implementation"):
+                        torch.library.register_fake(op_name, fake_override)
+                    torch.library.register_fake(op_name, fake_override, allow_override=True)
+                    assert op._fake_impl is fake_override
+                else:
+                    with pytest.raises(RuntimeError, match="already has a fake implementation"):
+                        torch.library.register_fake(op_name, fake_first)
+                    torch.library.register_fake(op_name, fake_override, allow_override=True)
+                    assert op._fake_impl is fake_override
+            raise RuntimeError("rollback torchvision register_fake")
+    assert nms_op._fake_impl is orig_nms_fake
+    assert qnms_op._fake_impl is orig_qnms_fake
