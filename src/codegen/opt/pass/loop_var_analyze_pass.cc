@@ -91,6 +91,150 @@ void LoopVarAnalyzePass::run() {
     // (caused by force fused array op)
     int max_elm_dim = 0;
     int64 max_elm_size = 0;
+    // Detect fused ReduceOp -> Elementwise epilogue within this FusedOp so
+    // loop ranges still come from the reduction input even when the reduced
+    // intermediate is fused away, and epilogue shapes map to the unreduced axes.
+    has_reduce_epilogue = false;
+    reduce_epilogue_mask = 0;
+    reduce_epilogue_op_ids.clear();
+    reduce_epilogue_post_ops.clear();
+    const uint nops = this->op->ops.size();
+    vector<char> epilogue_domain(nops, 0);
+    vector<string> epilogue_axis_target;
+    bool has_keepdims_epilogue = false;
+    ReduceOp* epilogue_reduce0 = nullptr;
+    {
+        vector<vector<uint>> fwd(nops), bwd(nops);
+        vector<char> has_in_kernel_consumer(nops, 0);
+        for (auto& t : this->op->edges) {
+            uint ei, ej, ek, el;
+            std::tie(ei, ej, ek, el) = t;
+            if (ei >= nops || ek >= nops) continue;
+            if (!pm->oc->op_exist(this->op->ops[ei]) || !pm->oc->op_exist(this->op->ops[ek]))
+                continue;
+            fwd[ei].push_back(ek);
+            bwd[ek].push_back(ei);
+            has_in_kernel_consumer[ei] = 1;
+        }
+        bool any_reduce_consumed = false;
+        bool reduce_consistent = true;
+        vector<int> all_reduce_ids;
+        for (uint i = 0; i < nops; ++i) {
+            Op* o = this->op->ops[i];
+            if (!pm->oc->op_exist(o) || o->type() != OpType::reduce) continue;
+            if (!o->is_op(op_ids::reduce())) {
+                reduce_consistent = false;
+                continue;
+            }
+            auto* r = static_cast<ReduceOp*>(o);
+            if (!epilogue_reduce0) {
+                epilogue_reduce0 = r;
+            } else if (r->reduce_mask != epilogue_reduce0->reduce_mask
+                    || (r->keepdims_mask & r->reduce_mask)
+                        != (epilogue_reduce0->keepdims_mask & epilogue_reduce0->reduce_mask)
+                    || r->x->shape != epilogue_reduce0->x->shape
+                    || r->y->shape != epilogue_reduce0->y->shape) {
+                reduce_consistent = false;
+            }
+            all_reduce_ids.push_back((int)i);
+            if (has_in_kernel_consumer[i]) {
+                any_reduce_consumed = true;
+            }
+        }
+        if (any_reduce_consumed && reduce_consistent && epilogue_reduce0) {
+            // Forward BFS from all ReduceOps to find all post-reduce epilogue ops.
+            vector<uint> q;
+            vector<char> is_post(nops, 0);
+            for (int rid : all_reduce_ids) {
+                for (uint nxt : fwd[rid]) {
+                    if (!is_post[nxt]) {
+                        is_post[nxt] = 1;
+                        q.push_back(nxt);
+                    }
+                }
+            }
+            for (uint qi = 0; qi < q.size(); ++qi) {
+                for (uint nxt : fwd[q[qi]]) {
+                    if (!is_post[nxt]) {
+                        is_post[nxt] = 1;
+                        q.push_back(nxt);
+                    }
+                }
+            }
+            // No ReduceOp may depend on another ReduceOp inside a fused
+            // reduce-epilogue kernel.
+            for (int rid : all_reduce_ids) {
+                if (is_post[rid]) {
+                    reduce_consistent = false;
+                    break;
+                }
+            }
+            if (reduce_consistent) {
+                // Backward BFS from all ReduceOps to mark the pre-reduce cone.
+                vector<char> reaches_reduce(nops, 0);
+                q.clear();
+                for (int rid : all_reduce_ids) {
+                    reaches_reduce[rid] = 1;
+                    q.push_back(rid);
+                }
+                for (uint qi = 0; qi < q.size(); ++qi) {
+                    for (uint prv : bwd[q[qi]]) {
+                        if (!reaches_reduce[prv]) {
+                            reaches_reduce[prv] = 1;
+                            q.push_back(prv);
+                        }
+                    }
+                }
+
+                has_reduce_epilogue = true;
+                reduce_epilogue_mask = epilogue_reduce0->reduce_mask;
+                reduce_epilogue_op_ids = all_reduce_ids;
+                reduce_epilogue_post_ops = is_post;
+
+                // Mark epilogue domain: all post-reduce ops, their non-pre-reduce
+                // side operands, and any sibling reduced-shape ops in the absorbed
+                // epilogue group.
+                q.clear();
+                for (uint i = 0; i < nops; ++i) {
+                    if (is_post[i]) {
+                        epilogue_domain[i] = 1;
+                        q.push_back(i);
+                    }
+                }
+                for (uint qi = 0; qi < q.size(); ++qi) {
+                    for (uint prv : bwd[q[qi]]) {
+                        if (reaches_reduce[prv] || epilogue_domain[prv]) continue;
+                        epilogue_domain[prv] = 1;
+                        q.push_back(prv);
+                    }
+                }
+                if (epilogue_reduce0->y->shape != epilogue_reduce0->x->shape) {
+                    for (uint i = 0; i < nops; ++i) {
+                        if (epilogue_domain[i] || reaches_reduce[i]) continue;
+                        Op* o = this->op->ops[i];
+                        if (!pm->oc->op_exist(o) || o->is_op(op_ids::array())
+                                || o->outputs().size() == 0)
+                            continue;
+                        if (o->outputs().front()->shape == epilogue_reduce0->y->shape)
+                            epilogue_domain[i] = 1;
+                    }
+                }
+                const size_t xrank = epilogue_reduce0->x->shape.size();
+                for (size_t d = 0; d < xrank; ++d) {
+                    if (!((epilogue_reduce0->reduce_mask >> d) & 1u)) {
+                        epilogue_axis_target.push_back("range" + S(d));
+                    } else if ((epilogue_reduce0->keepdims_mask >> d) & 1u) {
+                        epilogue_axis_target.push_back("1");
+                        has_keepdims_epilogue = true;
+                    }
+                }
+            }
+        }
+    }
+    if (has_reduce_epilogue) {
+        has_op = true;
+        has_reduce = true;
+    }
     for (uint i=0; i<vars.size(); i++) {
         // output
         if (vars[i].type == 2) {
@@ -142,6 +286,17 @@ void LoopVarAnalyzePass::run() {
                     loop_vars.emplace_back(vname+"->shape["+S(j)+"]");
             break;
         }
+    }
+    if (loop_vars.empty() && has_reduce_epilogue && epilogue_reduce0) {
+        Var* loop_var = epilogue_reduce0->inputs().front();
+        loop_vars.reserve(loop_var->shape.size());
+        string vname = pm->oc->get_name_by_op_var(epilogue_reduce0, loop_var);
+        ASSERT(vname != "__fill__");
+        if (!loop_var->shape.size())
+            loop_vars.emplace_back(vname + "->num");
+        else
+            for (uint j = 0; j < loop_var->shape.size(); j++)
+                loop_vars.emplace_back(vname + "->shape[" + S(j) + "]");
     }
     ASSERT(!has_op || loop_vars.size()) << "Loop var not found." << op->ops;
     // if (loop_vars.size()==0) {
@@ -195,20 +350,32 @@ void LoopVarAnalyzePass::run() {
         if (!ndim && loop_var_names.size())
             for (auto& vname : vnames)
                 replace_vars.emplace_back(vname+"shape0", loop_var_names[0]);
-        for (uint j=0; j<ndim; j++)
-            if (!(mask>>j&1) && j<loop_var_names.size()) {
+        if (has_reduce_epilogue && epilogue_domain[i]) {
+            for (uint j = 0; j < ndim && j < epilogue_axis_target.size(); j++) {
                 for (auto& vname : vnames) {
-                    // cannot replace extras shape
-                    // TODO: optimize it
                     if (vname.find("extras") != string::npos)
                         continue;
-                    // replace op{i}_{vname}shape{j} -> {loop_var_names[j]}
                     std::stringstream name1;
-                    name1 << vname<<"shape"<<j;
-                    auto& name2 = loop_var_names[j];
-                    replace_vars.emplace_back(name1.str(), name2);
+                    name1 << vname << "shape" << j;
+                    replace_vars.emplace_back(name1.str(), epilogue_axis_target[j]);
                 }
             }
+        } else {
+            for (uint j=0; j<ndim; j++)
+                if (!(mask>>j&1) && j<loop_var_names.size()) {
+                    for (auto& vname : vnames) {
+                        // cannot replace extras shape
+                        // TODO: optimize it
+                        if (vname.find("extras") != string::npos)
+                            continue;
+                        // replace op{i}_{vname}shape{j} -> {loop_var_names[j]}
+                        std::stringstream name1;
+                        name1 << vname<<"shape"<<j;
+                        auto& name2 = loop_var_names[j];
+                        replace_vars.emplace_back(name1.str(), name2);
+                    }
+                }
+        }
     }
 
     if (para_opt_level) {
@@ -276,6 +443,55 @@ void LoopVarAnalyzePass::run() {
     
     LOGvvv << "replace_vars" << replace_vars;
     ir->replace(replace_vars);
+
+    // Unwrap trivial size-1 keepdims loops (`for (T i = 0; i < 1; i++)`) inside
+    // fused reduce-epilogue nests so their remaining loops match the reduction's
+    // outer unreduced loop nest one-for-one.
+    if (has_reduce_epilogue && has_keepdims_epilogue) {
+        auto has_range_neighbor = [](KernelIR* loop) -> bool {
+            for (KernelIR* p = loop->father; p && p->type == KernelIRType::loop; p = p->father) {
+                if (startswith(p->get_attr(kir::rvalue), "range")) return true;
+            }
+            bool found = false;
+            loop->dfs([&](unique_ptr<KernelIR>& c) {
+                if (c.get() != loop && c->type == KernelIRType::loop
+                        && startswith(c->get_attr(kir::rvalue), "range"))
+                    found = true;
+            });
+            return found;
+        };
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            KernelIR* target = nullptr;
+            ir->dfs([&](unique_ptr<KernelIR>& c) {
+                if (target) return;
+                if (c->type != KernelIRType::loop || !c->father || c->flist != &c->father->children)
+                    return;
+                if (!c->check_attr(kir::rvalue, "1")) return;
+                if (c->inner.size() != 3 || !c->has_attr(kir::lvalue)) return;
+                if (!c->before.empty() || !c->after.empty()) return;
+                if (c->inner[0]->get_attr(kir::rvalue) != "0") return;
+                const string& lv = c->attrs[kir::lvalue];
+                if (c->inner[2]->get_attr(kir::code) != lv + "++;") return;
+                if (!has_range_neighbor(c.get())) return;
+                target = c.get();
+            });
+            if (!target) break;
+            const string lv = target->attrs[kir::lvalue];
+            for (auto& ch : target->children)
+                ch->replace({{lv, "0"}}, true, false);
+            KernelIR* parent = target->father;
+            uint pos = 0;
+            while (pos < parent->children.size() && parent->children[pos].get() != target)
+                pos++;
+            ASSERT(pos < parent->children.size());
+            auto body = target->move_out_children();
+            parent->insert(pos + 1, body);
+            target->erase();
+            changed = true;
+        }
+    }
 
     for (int i=0; i<this->op->ops.size(); i++) {
         auto op = this->op->ops[i];

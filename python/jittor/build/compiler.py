@@ -1398,7 +1398,7 @@ build_config = BuildConfig(
                       language="cuda", flags=cuda_sdk_flags)
           for name in (
               "runtime_state", "elementwise_f32", "elementwise_16f", "reduce_scan",
-              "segmented_ops", "nn_loss_softmax", "sorting_cub", "indexing_shape",
+              "segmented_ops", "tuple_reduce", "nn_loss_softmax", "sorting_cub", "indexing_shape",
               "vision_pool", "gemm_sdpa", "cat_norm_indexing", "strided_to_dense",
               "linalg", "eager_misc_f32",
           )),

@@ -11,7 +11,7 @@ namespace jittor {
 
 struct MergeLoopPass : Pass {
     MergeLoopPass() : Pass("merge_loop") {
-        reads = {kir::loop_id, kir::raw};
+        reads = {kir::loop_id, kir::raw, kir::code};
         writes = {};
     };
     void run() override;

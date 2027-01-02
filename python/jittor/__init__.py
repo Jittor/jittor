@@ -156,6 +156,9 @@ from .ops.scan_ops import affine_scan, associative_scan, selective_scan_affine
 from .ops.segmented_ops import (
     segmented_sum, segmented_mean, segmented_max, segmented_min, segmented_softmax,
 )
+from .ops.tuple_reduce_ops import (
+    tuple_welford, tuple_logsumexp, tuple_argmax, tuple_argmin,
+)
 from .ops.tile_contraction_ops import grouped_gemm, tiled_matmul
 from .backends.cuda.kernels.misc import tensor_ops as _cuda_tensor_kernels
 from .tools.benchmarking import BenchmarkResult, benchmark

@@ -16,6 +16,7 @@
 #include "core/fused_op.h"
 #include "runtime/graph_capture.h"
 #include "ops/reduce_op.h"
+#include "ops/unary_op.h"
 #include "ops/op_register.h"
 #include <unordered_map>
 #include <algorithm>
@@ -90,6 +91,68 @@ DEFINE_FLAG(int, fuse_into_reduce, 1,
     "Let a reduction take in the elementwise group producing its input even "
     "when that input is also read by an op that cannot fuse; the group then "
     "writes the input and reduces it in one pass. 0 disables it.");
+
+DEFINE_FLAG(int, fuse_reduce_epilogue, 1,
+    "Fuse eligible elementwise epilogue chains into single-pass reductions "
+    "without materializing the reduced intermediate (CPU register loop / "
+    "CUDA single-thread, warp, or block-per-row reduction with zero cross-block "
+    "atomics). 0 disables it.");
+
+bool reduce_epilogue_eligible(Op* op, BackendId backend) noexcept {
+    if (!op || op->type() != OpType::reduce || !op->is_op(op_ids::reduce()))
+        return false;
+    if (backend != BackendId::Cpu && backend != BackendId::Cuda)
+        return false;
+    auto* r = static_cast<ReduceOp*>(op);
+    if (!r->x || !r->y) return false;
+    if (r->x->num <= 0 || r->y->num <= 1) return false;
+    const size_t xrank = r->x->shape.size();
+    const size_t yrank = r->y->shape.size();
+    if (xrank == 0 || xrank > 8 || yrank == 0 || r->reduce_mask == 0)
+        return false;
+    for (size_t d = 0; d < xrank; ++d)
+        if (r->x->shape[d] <= 0) return false;
+    for (size_t d = 0; d < yrank; ++d)
+        if (r->y->shape[d] <= 0) return false;
+    // Require uniform keepdims across reduced axes (all kept or all squeezed),
+    // matching standard keepdims=True/False semantics so output rank uniquely
+    // identifies the axis mapping.
+    const uint32 km = r->keepdims_mask & r->reduce_mask;
+    if (km != 0 && km != r->reduce_mask) return false;
+    if (backend == BackendId::Cuda) {
+        // Native CUDA `ns_mean` ReduceOps are only emitted when
+        // `can_use_cuda_fast_mean` selected the precompiled overflow-safe
+        // `ReduceLastdim` / `ReduceStrided` kernel; keep them intact.
+        // Non-standalone means (e.g. `(x*x).mean(-1)`) already lower to
+        // `ns_add + divide` and still fuse cleanly.
+        if (r->ns == ns_mean) return false;
+        const int64 inner = r->x->num / r->y->num;
+        // Refuse near-scalar giant reductions that need cross-block reduction
+        // on GPU (matches NVRTC's single-block-per-row guard).
+        if (r->y->num < 16 && inner > 65536) return false;
+        const uint32 full_mask = (1u << xrank) - 1u;
+        const uint32 prefix = full_mask ^ r->reduce_mask;
+        const bool is_suffix = prefix != 0 && !(prefix & (prefix + 1u));
+        // Non-suffix CUDA reductions run 1-thread-per-output on the generated
+        // path; avoid serializing huge inner loops onto very few threads.
+        if (!is_suffix && r->y->num < 64 && inner > 4096) return false;
+    }
+    return true;
+}
+
+bool reduce_epilogue_consumer_allowed(Op* op) noexcept {
+    if (!op || op->outputs().size() != 1) return false;
+    if (op->type() == OpType::element) {
+        if (op->is_op(op_ids::reindex()) || op->is_op(op_ids::reindex_reduce()))
+            return false;
+        return true;
+    }
+    if (op->type() == OpType::broadcast && op->is_op(op_ids::broadcast_to())) {
+        if (op->inputs().size() == 1 && op->inputs().front()->num == 1)
+            return true;
+    }
+    return false;
+}
 // count_fuse decides, for one execution batch, which ops end up inside the
 // same fused op and which intermediate vars survive as real memory.
 //
@@ -1066,6 +1129,250 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
         }
     }
 
+    // Stage 3e: fuse eligible elementwise epilogue groups into reduction groups
+    // so patterns like `x.sum(-1) * scale + bias`, `(x*x).mean(-1).sqrt()`, and
+    // `reduce -> cast -> elem` execute in a single kernel without materializing
+    // the reduced intermediate.
+    //
+    // Soundness invariant: nonlinear/non-distributive epilogues must never run
+    // on partial cross-block sums. Every absorbed reduction executes either on
+    // CPU (per-output register loop) or on CUDA with zero cross-block atomics
+    // (one thread, one warp, or one block per output element, running the
+    // epilogue only after the full reduction finishes for that output).
+    // Acyclicity is enforced by checking no path through a third group connects
+    // the reduction group and the absorbed epilogue group.
+    if (fuse_reduce_epilogue && reduction_count > 0) {
+        bool epilogue_candidate = false;
+        for (uint i = 0; i < ops.size() && !epilogue_candidate; ++i) {
+            Op* o = ops[i];
+            if (o->type() != OpType::reduce) continue;
+            BackendId b = uniform_backend ? execution_target_backend() : op_backend[i];
+            if (!reduce_epilogue_eligible(o, b)) continue;
+            Var* y = o->output(0);
+            if (!y || y->tflag != tt || y->flag(VarFlags::_stop_fuse)) continue;
+            int gr = find_father(i);
+            for (auto oe : y->_outputs) {
+                if (oe.index < 0) continue;
+                Op* cons = oe.node->op();
+                if (!cons || cons->tflag != tt) continue;
+                if (find_father(cons->batch_index_at(tt)) != gr) {
+                    epilogue_candidate = true;
+                    break;
+                }
+            }
+        }
+        if (epilogue_candidate) {
+            vector<int>& gm_head = work.gm_head;
+            vector<int>& gm_tail = work.gm_tail;
+            vector<int>& gm_next = work.gm_next;
+            gm_head.assign(ops.size(), -1);
+            gm_tail.assign(ops.size(), -1);
+            gm_next.assign(ops.size(), -1);
+            for (uint i = 0; i < ops.size(); ++i) {
+                int r = find_father(i);
+                if (gm_tail[r] >= 0) gm_next[gm_tail[r]] = (int)i;
+                else gm_head[r] = (int)i;
+                gm_tail[r] = (int)i;
+            }
+            auto consumers_of = [&](int op_index, auto&& func) {
+                for (auto e : ops[op_index]->_outputs) {
+                    auto var = e.node->var();
+                    if (!var || var->tflag != tt) continue;
+                    for (auto o : var->_outputs) {
+                        Op* other = o.node->op();
+                        if (other && other->tflag == tt) func(other->batch_index_at(tt));
+                    }
+                }
+            };
+            vector<int>& seen = work.fuser_seen;
+            seen.assign(ops.size(), 0);
+            int stamp = 0;
+            vector<int>& stack = work.fuser_stack;
+            stack.clear();
+            auto reaches_via_third = [&](int src, int dst) -> bool {
+                stamp++;
+                stack.clear();
+                auto visit = [&](int y) {
+                    int r = find_father(y);
+                    if (r == src || r == dst || seen[r] == stamp) return;
+                    seen[r] = stamp;
+                    stack.push_back(r);
+                };
+                for (int m = gm_head[src]; m >= 0; m = gm_next[m]) consumers_of(m, visit);
+                while (stack.size()) {
+                    int g = stack.back();
+                    stack.pop_back();
+                    bool found = false;
+                    for (int m = gm_head[g]; m >= 0; m = gm_next[m]) consumers_of(m, [&](int y) {
+                        if (find_father(y) == dst) found = true;
+                        else visit(y);
+                    });
+                    if (found) return true;
+                }
+                return false;
+            };
+
+            auto inspect_reduce_group = [&](int gr, const ReduceOp*& first_out) -> bool {
+                first_out = nullptr;
+                for (int m = gm_head[gr]; m >= 0; m = gm_next[m]) {
+                    Op* o = ops[m];
+                    if (o->type() == OpType::other) return false;
+                    if (o->is_op(op_ids::reindex()) || o->is_op(op_ids::reindex_reduce()))
+                        return false;
+                    if (o->type() == OpType::reduce) {
+                        BackendId b = uniform_backend ? execution_target_backend() : op_backend[m];
+                        if (!reduce_epilogue_eligible(o, b)) return false;
+                        const auto* r = static_cast<const ReduceOp*>(o);
+                        if (!first_out) {
+                            first_out = r;
+                        } else {
+                            if (r->reduce_mask != first_out->reduce_mask
+                                    || (r->keepdims_mask & r->reduce_mask)
+                                        != (first_out->keepdims_mask & first_out->reduce_mask)
+                                    || r->x->shape != first_out->x->shape
+                                    || r->y->shape != first_out->y->shape
+                                    || r->float32_precision != first_out->float32_precision)
+                                return false;
+                            if (!uniform_backend
+                                    && op_backend[m] != op_backend[first_out->batch_index_at(tt)])
+                                return false;
+                        }
+                    }
+                }
+                return first_out != nullptr;
+            };
+
+            for (uint i = 0; i < ops.size(); ++i) {
+                Op* rop = ops[i];
+                if (rop->type() != OpType::reduce) continue;
+                int gr = find_father(i);
+                const ReduceOp* r0 = nullptr;
+                if (!inspect_reduce_group(gr, r0)) continue;
+                Var* y = rop->output(0);
+                if (!y || y->tflag != tt || y->flag(VarFlags::_stop_fuse)) continue;
+                BackendId gr_backend = uniform_backend ? execution_target_backend() : op_backend[i];
+                bool bf16_add_fast_cuda = false;
+                if (gr_backend == BackendId::Cuda && r0->ns == ns_add) {
+                    if (r0->x->dtype() == ns_bfloat16) {
+                        bf16_add_fast_cuda = true;
+                    } else if (r0->x->dtype() == ns_float32) {
+                        Op* prod = r0->x->input();
+                        if (prod && prod->is_op(op_ids::unary())) {
+                            auto* uop = static_cast<UnaryOp*>(prod);
+                            if (uop->ns == ns_cast && uop->x
+                                    && uop->x->dtype() == ns_bfloat16) {
+                                bf16_add_fast_cuda = true;
+                            }
+                        }
+                    }
+                }
+                for (auto oe : y->_outputs) {
+                    if (oe.index < 0) continue;
+                    Op* cons = oe.node->op();
+                    if (!cons || cons->tflag != tt) continue;
+                    gr = find_father(i);
+                    int ge = find_father(cons->batch_index_at(tt));
+                    if (ge == gr) continue;
+
+                    // Verify every member of `ge` is a valid epilogue op over
+                    // `r0->y->shape` (or a scalar constant ArrayOp), with no
+                    // reductions, no control edges to/from `gr`, and matching
+                    // precision/backend.
+                    bool valid_epilogue = true;
+                    bool ge_all_cast = true;
+                    bool ge_has_half = is_half(y) || (half_union[gr] & 1) || (half_union[ge] & 1);
+                    for (int m = gm_head[ge]; m >= 0 && valid_epilogue; m = gm_next[m]) {
+                        Op* o = ops[m];
+                        if (!reduce_epilogue_consumer_allowed(o)) {
+                            valid_epilogue = false;
+                            break;
+                        }
+                        if (!(o->is_op(op_ids::unary())
+                                && static_cast<UnaryOp*>(o)->ns == ns_cast)) {
+                            ge_all_cast = false;
+                        }
+                        if (o->float32_precision != r0->float32_precision) {
+                            valid_epilogue = false;
+                            break;
+                        }
+                        if (!uniform_backend && op_backend[m] != gr_backend) {
+                            valid_epilogue = false;
+                            break;
+                        }
+                        Var* out = o->outputs().front();
+                        if (is_half(out)) ge_has_half = true;
+                        const bool is_scalar_array = (out->num == 1 && o->is_op(op_ids::array()));
+                        if (!is_scalar_array && out->shape != r0->y->shape) {
+                            valid_epilogue = false;
+                            break;
+                        }
+                        for (auto ie : o->_inputs) {
+                            Var* iv = ie.node->var();
+                            if (!iv) continue;
+                            if (ie.reverse().index < 0) {
+                                Op* prod = iv->input();
+                                if (prod && prod->tflag == tt
+                                        && find_father(prod->batch_index_at(tt)) == gr) {
+                                    valid_epilogue = false;
+                                    break;
+                                }
+                                continue;
+                            }
+                            if (iv->tflag == tt && iv->flag(VarFlags::_stop_fuse)) {
+                                Op* prod = iv->input();
+                                if (prod && prod->tflag == tt
+                                        && find_father(prod->batch_index_at(tt)) == gr) {
+                                    valid_epilogue = false;
+                                    break;
+                                }
+                            }
+                        }
+                        for (auto ooe : out->_outputs) {
+                            if (ooe.node->op()->tflag == tt
+                                    && find_father(ooe.node->op()->batch_index_at(tt)) == gr) {
+                                valid_epilogue = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (bf16_add_fast_cuda && ge_all_cast) valid_epilogue = false;
+                    if (!valid_epilogue) continue;
+                    // Also check no control edge from any op in `gr` to `ge`.
+                    for (int m = gm_head[gr]; m >= 0 && valid_epilogue; m = gm_next[m]) {
+                        for (auto ooe : ops[m]->_outputs) {
+                            Var* v = ooe.node->var();
+                            if (!v || v->tflag != tt) continue;
+                            for (auto co : v->_outputs) {
+                                if (co.index < 0 && co.node->op()->tflag == tt
+                                        && find_father(co.node->op()->batch_index_at(tt)) == ge) {
+                                    valid_epilogue = false;
+                                    break;
+                                }
+                            }
+                            if (!valid_epilogue) break;
+                        }
+                    }
+                    if (!valid_epilogue) continue;
+
+                    const int merged_size = group_size[gr] + group_size[ge];
+                    if (fuse_op_hard_limit > 0 && merged_size > fuse_op_hard_limit) continue;
+                    if (ge_has_half && fuse_op_limit > 0 && merged_size > fuse_op_limit) continue;
+                    if (reaches_via_third(gr, ge) || reaches_via_third(ge, gr)) continue;
+
+                    father[ge] = gr;
+                    group_size[gr] = merged_size;
+                    half_union[gr] |= half_union[ge] | (ge_has_half ? 1 : 0) | 4;
+                    if (gm_head[ge] >= 0) {
+                        if (gm_tail[gr] >= 0) gm_next[gm_tail[gr]] = gm_head[ge];
+                        else gm_head[gr] = gm_head[ge];
+                        gm_tail[gr] = gm_tail[ge];
+                        gm_head[ge] = gm_tail[ge] = -1;
+                    }
+                }
+            }
+        }
+    }
+
     if (V_ON(1000)) {
         for (uint i = 0; i < ops.size(); i++)
             LOGvvvv << ops[i] << fuse_level[i] << unvisited_consumers[i]
@@ -1141,14 +1448,36 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
         // the whole group runs before the waiting op) and nothing outside the
         // batch will read it: recomputed inside a later group or read later,
         // it would read inputs the waiting in-place op may have overwritten.
-        if (all_consumers_fusable == 0 || var->flag(VarFlags::_out_hint)
+        const bool needed_by_bwd = var->flag(VarFlags::_needed_by_backward)
+            && var->liveness.backward.active();
+        const bool fused_reduce_epilogue_var = fuse_reduce_epilogue
+            && producer->type() == OpType::reduce
+            && producer->is_op(op_ids::reduce())
+            && read_here && var_fused[i] == 0
+            && !var->flag(VarFlags::_stop_fuse)
+            && !var->flag(VarFlags::_out_hint)
+            && !needed_by_bwd
+            && !ordered_before;
+        if (fused_reduce_epilogue_var) {
+            // Every in-batch consumer of this reduction output landed in the
+            // same fused reduce+epilogue kernel, and backward does not save it:
+            // keep var_fused[i] == 0 so it stays in a register with zero
+            // intermediate allocation.
+        } else if (all_consumers_fusable == 0 || var->flag(VarFlags::_out_hint)
                 || (ordered_before && (var_fused[i] || !read_here || read_later))) {
             var_fused[i] = 1;
         } else if (var_fused[i]) {
             // The var crosses a kernel boundary but every individual edge is
             // fusable, so the producer may instead be recomputed inside each
             // consumer kernel ("sharing"). Decide how cheap that recompute is.
-            if (producer->type() == OpType::broadcast || all_consumers_reduce ||
+            // Never mark a non-constant output leaving a fused reduce+epilogue
+            // group (half_union bit 2) as shared: build_exec_plan's sharegraph
+            // walks backward through var_fused == 0 edges and would pull the
+            // ReduceOp + epilogue into a downstream kernel (e.g. a second
+            // reduction).
+            if ((half_union[root] & 4) && !producer->_inputs.empty())
+                var_fused[i] = 1;
+            else if (producer->type() == OpType::broadcast || all_consumers_reduce ||
                 var->flag(VarFlags::_force_fuse))
                 var_fused[i] = 3;
             else {
