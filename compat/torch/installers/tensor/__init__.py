@@ -381,7 +381,7 @@ from .indexing import addcmul
 
 from .indexing import addcdiv
 
-from .indexing import broadcast_to
+from .indexing import broadcast_to, tensor_broadcast_to
 
 from .indexing import diagonal
 
@@ -410,6 +410,7 @@ for _reduction_impl, _reduction_api, _reduction_detail in (
         (addcmul, "torch.addcmul", _ADDC_FIDELITY_DETAIL),
         (addcdiv, "torch.addcdiv", _ADDC_FIDELITY_DETAIL),
         (broadcast_to, "torch.broadcast_to", _BROADCAST_TO_FIDELITY_DETAIL),
+        (tensor_broadcast_to, "torch.Tensor.broadcast_to", _BROADCAST_TO_FIDELITY_DETAIL),
         (diagonal, "torch.diagonal", _DIAGONAL_FIDELITY_DETAIL),
         (diagonal, "torch.Tensor.diagonal", _DIAGONAL_FIDELITY_DETAIL)):
     register_fidelity(
@@ -477,7 +478,8 @@ def _install_reductions(g):
     # Functional callers use the same arithmetic owner as Tensor methods.
     g.addcmul = Var.addcmul = addcmul
     g.addcdiv = Var.addcdiv = addcdiv
-    g.broadcast_to = Var.broadcast_to = broadcast_to
+    g.broadcast_to = broadcast_to
+    Var.broadcast_to = tensor_broadcast_to
 
     # --- elementwise / reduction ops missing as torch methods (all additive) ---
     # sign/trunc/frac used to be installed here too, guarded by hasattr, while
@@ -2040,7 +2042,18 @@ def stack(tensors, dim=0, *, axis=None, out=None):
     if axis is not None: dim = axis
     from .interleaved_rope import tag_stack
 
+    if not isinstance(tensors, (list, tuple)):
+        raise TypeError(
+            f"stack(): argument 'tensors' (position 1) must be tuple of Tensors, "
+            f"not {type(tensors).__name__}"
+        )
+    if isinstance(dim, bool) or not hasattr(type(dim), "__index__"):
+        raise TypeError(f"stack(): argument 'dim' must be int, not {type(dim).__name__}")
+    import operator as _operator
+    dim = _operator.index(dim)
     values = list(tensors)
+    if not values:
+        raise RuntimeError("stack expects a non-empty TensorList")
     _check_cat_meta_placement(values if out is None else [*values, out])
     is_meta_stack = bool(values) and isinstance(values[0], jt.Var) and getattr(values[0], "_is_meta", False)
     n = len(values)
@@ -2061,6 +2074,11 @@ def stack(tensors, dim=0, *, axis=None, out=None):
                     _kw["out"] = out
                 _types = tuple(dict.fromkeys(type(_x) for _x in values))
                 return _tf(g.stack, _types, (values,), _kw)
+        for idx, _t in enumerate(values):
+            if not isinstance(_t, jt.Var):
+                raise TypeError(
+                    f"expected Tensor as element {idx} in argument 0, but got {type(_t).__name__}"
+                )
     if (not is_meta_stack and n >= 4 and type(dim) is int and jt.flags.use_cuda and jt.flags.no_grad
             and not jt.flags.amp_reg and isinstance(values[-1], jt.Var)
             and not values[-1].is_finished and values[-1].ndim == 2):

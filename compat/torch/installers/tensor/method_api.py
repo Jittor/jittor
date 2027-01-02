@@ -4365,10 +4365,76 @@ def _torch_where(self, *args):
     return _jt_var_where(self, *args)
 
 
-def _tile(self, *dims):
-    if len(dims) == 1 and isinstance(dims[0], (tuple, list)):
-        dims = tuple(dims[0])
-    return self.repeat(*dims)
+def _is_repeat_int(value):
+    return (
+        (not isinstance(value, bool) and hasattr(type(value), "__index__"))
+        or (
+            isinstance(value, _owner.jt.Var)
+            and value.ndim == 0
+            and value.dtype.is_int()
+            and not value.dtype.is_bool()
+        )
+    )
+
+
+def _parse_repeat_dims(fn_name, arg_name, args, kwargs):
+    if not args:
+        if arg_name not in kwargs:
+            raise TypeError(f'{fn_name}() missing 1 required positional arguments: "{arg_name}"')
+        target = kwargs.pop(arg_name)
+        if kwargs:
+            bad = next(iter(kwargs))
+            raise TypeError(f"{fn_name}() got an unexpected keyword argument {bad!r}")
+        if not isinstance(target, (tuple, list)):
+            raise TypeError(
+                f"{fn_name}(): argument '{arg_name}' must be tuple of ints, not {type(target).__name__}"
+            )
+        items = target
+        pos_str = ""
+    else:
+        if arg_name in kwargs:
+            raise TypeError(f"{fn_name}() got multiple values for argument '{arg_name}'")
+        if kwargs:
+            bad = next(iter(kwargs))
+            raise TypeError(f"{fn_name}() got an unexpected keyword argument {bad!r}")
+        pos_str = " (position 1)"
+        if len(args) == 1 and isinstance(args[0], (tuple, list)):
+            items = args[0]
+        elif len(args) == 1 and not _is_repeat_int(args[0]):
+            raise TypeError(
+                f"{fn_name}(): argument '{arg_name}'{pos_str} must be tuple of ints, not {type(args[0]).__name__}"
+            )
+        else:
+            items = args
+    parsed = []
+    for idx, item in enumerate(items):
+        if not _is_repeat_int(item):
+            raise TypeError(
+                f"{fn_name}(): argument '{arg_name}'{pos_str} must be tuple of ints, "
+                f"but found element of type {type(item).__name__} at pos {idx}"
+            )
+        parsed.append(item)
+    return tuple(parsed)
+
+
+def _tile(self, *dims, **kwargs):
+    parsed = _parse_repeat_dims("tile", "dims", dims, kwargs)
+    if not parsed:
+        return self.clone()
+    from jittor.ops.shape_transforms import repeat as _native_repeat
+    return _native_repeat(self, parsed)
+
+
+def _repeat(self, *repeats, **kwargs):
+    parsed = _parse_repeat_dims("repeat", "repeats", repeats, kwargs)
+    if len(parsed) < self.ndim:
+        raise RuntimeError(
+            "Number of dimensions of repeat dims can not be smaller than number of dimensions of tensor"
+        )
+    if not parsed:
+        return self.clone()
+    from jittor.ops.shape_transforms import repeat as _native_repeat
+    return _native_repeat(self, parsed)
 
 
 def _normalize_native_op_kwargs(op_key, args, kwargs, out_target=None):

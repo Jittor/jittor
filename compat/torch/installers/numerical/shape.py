@@ -5,11 +5,28 @@ import jittor as jt
 from .reductions import _reduction_dims
 
 
-def _vstack_impl(tensors):
+def _validate_tensor_sequence(tensors, name):
+    if not isinstance(tensors, (list, tuple)):
+        raise TypeError(
+            f"{name}(): argument 'tensors' (position 1) must be tuple of Tensors, "
+            f"not {type(tensors).__name__}"
+        )
+    values = list(tensors)
+    if not values:
+        raise RuntimeError(f"{name} expects a non-empty TensorList")
+    for idx, t in enumerate(values):
+        if not isinstance(t, jt.Var):
+            raise TypeError(
+                f"expected Tensor as element {idx} in argument 0, but got {type(t).__name__}"
+            )
+    return values
+
+
+def _vstack_impl(tensors, name="vstack"):
     from . import (
         jt,
     )
-    tensors = list(tensors)
+    tensors = _validate_tensor_sequence(tensors, name)
     return jt.concat(
         [t if t.ndim >= 2 else t.reshape((1, -1)) for t in tensors], dim=0)
 
@@ -19,7 +36,7 @@ def vstack(tensors):
     from . import (
         _vstack_impl,
     )
-    return _vstack_impl(tensors)
+    return _vstack_impl(tensors, "vstack")
 
 
 def row_stack(tensors):
@@ -27,7 +44,7 @@ def row_stack(tensors):
     from . import (
         _vstack_impl,
     )
-    return _vstack_impl(tensors)
+    return _vstack_impl(tensors, "row_stack")
 
 
 def hstack(tensors):
@@ -36,9 +53,7 @@ def hstack(tensors):
         jt,
     )
     from ..core import _result_type_many
-    tensors = list(tensors)
-    if not tensors:
-        raise RuntimeError("hstack expects a non-empty TensorList")
+    tensors = _validate_tensor_sequence(tensors, "hstack")
     # Torch applies atleast_1d first: 0-dim scalars join as one-element rows.
     tensors = [t.reshape((1,)) if t.ndim == 0 else t for t in tensors]
     ref_dev = getattr(tensors[0], "device", None)
@@ -94,7 +109,7 @@ def dstack(tensors):
         jt,
     )
     out = []
-    for t in list(tensors):
+    for t in _validate_tensor_sequence(tensors, "dstack"):
         # atleast_3d: () -> (1, 1, 1), (n,) -> (1, n, 1), (m, n) -> (m, n, 1).
         out.append(t.reshape((1, -1, 1)) if t.ndim <= 1
                    else (t.unsqueeze(-1) if t.ndim == 2 else t))
@@ -106,7 +121,7 @@ def column_stack(tensors):
     from . import (
         jt,
     )
-    tensors = list(tensors)
+    tensors = _validate_tensor_sequence(tensors, "column_stack")
     return jt.concat(
         [t.reshape((-1, 1)) if t.ndim <= 1 else t for t in tensors], dim=1)
 
@@ -256,16 +271,28 @@ def narrow(input, dim, start, length):
     return _narrow_impl(input, dim, start, length)
 
 
-def _tile_impl(input, *dims):
-    return input.tile(*dims)
+_MISSING_TILE_DIMS = object()
 
 
-def tile(input, *dims):
+def _tile_impl(input, dims=_MISSING_TILE_DIMS, **kwargs):
+    if dims is _MISSING_TILE_DIMS:
+        raise TypeError('tile() missing 1 required positional arguments: "dims"')
+    if kwargs:
+        bad = next(iter(kwargs))
+        raise TypeError(f"tile() got an unexpected keyword argument {bad!r}")
+    if not isinstance(dims, (tuple, list)):
+        raise TypeError(
+            f"tile(): argument 'dims' (position 2) must be tuple of ints, not {type(dims).__name__}"
+        )
+    return input.tile(dims)
+
+
+def tile(input, dims=_MISSING_TILE_DIMS, **kwargs):
     """Repeat tensor dimensions using Torch-compatible tile semantics."""
     from . import (
         _tile_impl,
     )
-    return _tile_impl(input, *dims)
+    return _tile_impl(input, dims, **kwargs)
 
 
 def triu_indices(row, col, offset=0, *, dtype=None, device=None, layout=None):
@@ -442,10 +469,13 @@ def broadcast_tensors(*tensors):
     """Broadcast tensors to a common shape, matching ``torch.broadcast_tensors``."""
     from . import jt
     from ...context import get_install_context
-    if len(tensors) == 1 and isinstance(tensors[0], (list, tuple)):
-        tensors = tuple(tensors[0])
     if not tensors:
-        raise RuntimeError("broadcast_tensors requires at least one tensor")
+        return ()
+    for idx, t in enumerate(tensors):
+        if not isinstance(t, jt.Var):
+            raise TypeError(
+                f"expected Tensor as element {idx} in argument 0, but got {type(t).__name__}"
+            )
     g = get_install_context(jt).target_namespace
     shape = tuple(g.broadcast_shapes(*(t.shape for t in tensors)))
-    return [t if tuple(t.shape) == shape else t.expand(shape) for t in tensors]
+    return tuple(t if tuple(t.shape) == shape else t.expand(shape) for t in tensors)
