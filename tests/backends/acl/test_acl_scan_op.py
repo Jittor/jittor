@@ -219,6 +219,207 @@ def test_acl_scan_noncontiguous_and_nan():
         np.testing.assert_array_equal(_read_npu(ya), data.T.cumsum(0))
 
 
+@pytest.mark.parametrize("width", [1, 64, 2560])
+@pytest.mark.parametrize("length", [4, 8192])
+@pytest.mark.parametrize("rev,excl", list(itertools.product((False, True), repeat=2)))
+def test_acl_cumsum_compensated_cancellation(width, length, rev, excl):
+    _require_acl()
+    seq = np.tile(np.array([2**24, 1, -(2**24), 1], np.float32), length // 4)
+    values = np.repeat(seq[:, None], width, axis=1)
+
+    def check(var, reverse):
+        ref = _reference_unary(seq.astype(np.float64), 0, "add", reverse, excl)
+        assert str(var.dtype) == "float32"
+        np.testing.assert_array_equal(_read_npu(var), np.broadcast_to(ref.astype(np.float32)[:, None], values.shape))
+
+    with jt.flag_scope(use_cuda=1, amp_reg=0), forbid_backend_fallbacks():
+        if not rev and not excl:
+            check(jt.cumsum(jt.array(values).stop_grad().sync(), dim=0), False)
+        x = jt.array(values)
+        y = jt.associative_scan(x, 0, "add", rev, excl)
+        dx = jt.grad((y * jt.array(values)).sum(), x)
+        check(y, rev)
+        check(dx, not rev)
+        jt.sync_all(True)
+
+
+@pytest.mark.parametrize("width", [1, 64, 2560])
+@pytest.mark.parametrize("length", [4, 8192])
+def test_acl_cumsum_compensated_complex64(width, length):
+    _require_acl()
+    h = 2**24
+    seq = np.tile(np.array([complex(h, h), 1-1j, complex(-h, -h), 1+2j], np.complex64), length // 4)
+    data = np.repeat(seq[:, None], width, axis=1)
+    ref = np.cumsum(seq, dtype=np.complex128).astype(np.complex64)
+
+    def check(v, expected):
+        assert str(v.dtype) == "complex64"
+        np.testing.assert_array_equal(_read_npu(v), np.broadcast_to(expected[:, None], data.shape))
+
+    with jt.flag_scope(use_cuda=1, amp_reg=0), forbid_backend_fallbacks():
+        with jt.no_grad():
+            check(jt.cumsum(jt.array(data).stop_grad().sync(), 0), ref)
+        with jt.enable_grad():
+            x = jt.array(data).start_grad()
+            y = jt.cumsum(x, -2)
+            check(y, ref)
+            # Reverse the seed so the VJP encounters the same cancellation.
+            weights = jt.array(data[::-1].copy().view(np.float32).reshape(length, width, 2))
+            loss = (jt.reinterpret_view(y, [length, width, 2], "float32") * weights).sum()
+            check(jt.grad(loss, x), ref[::-1])
+        jt.sync_all(True)
+
+
+@pytest.mark.parametrize("layout", ["transpose", "broadcast"])
+def test_acl_cumsum_compensated_complex_views(layout):
+    _require_acl()
+    h = 2**24
+    seq = np.array([complex(h, h), 1-1j, complex(-h, -h), 1+2j], np.complex64)
+    data = np.broadcast_to(seq[None, :, None], (2, 4, 3)).copy()
+    with jt.flag_scope(use_cuda=1, amp_reg=0, transpose_storage_view=1), forbid_backend_fallbacks():
+        x = jt.array(data).start_grad().transpose((0, 2, 1))
+        assert not x._storage_is_contiguous()
+        y = jt.cumsum(x, -1)
+        viewed = y.transpose((0, 2, 1)) if layout == "transpose" else y.sum(1)
+        pattern = seq[::-1, None] if layout == "transpose" else seq[::-1]
+        w = np.broadcast_to(pattern, tuple(viewed.shape)).copy()
+        seed = w.transpose(0, 2, 1) if layout == "transpose" else np.broadcast_to(w[:, None, :], x.shape)
+        lanes = jt.reinterpret_view(viewed, list(viewed.shape) + [2], "float32")
+        loss = (lanes * jt.array(w.view(np.float32).reshape(tuple(lanes.shape)))).sum()
+        # jt.grad can return an independent dense copy of a zero-stride
+        # target. Check the actual cotangent passed into cumsum's VJP.
+        seen = []
+        def check_layout(dout):
+            if layout == "broadcast":
+                # sum(1) gives identical rows. Explicitly expand one row
+                # so this test also covers runtimes with a dense sum VJP.
+                # Slice float lanes to keep this test independent of complex indexing.
+                pairs = jt.reinterpret_view(dout.contiguous(), [2, 3, 4, 2], "float32")
+                row = jt.reinterpret_view(pairs[:, 0].contiguous(), [2, 4], "complex64").sync()
+                dout = row.broadcast(y.shape, dims=[1])
+            assert not dout._storage_is_contiguous()
+            seen.append(dout)
+            return dout
+
+        handle = y.register_hook(check_layout)
+        try:
+            dy, dx = jt.grad(loss, [y, x])
+        finally:
+            handle.remove()
+        assert len(seen) == 1
+        np.testing.assert_array_equal(_read_npu(seen[0]), seed)
+        np.testing.assert_array_equal(_read_npu(y), data.transpose(0, 2, 1).cumsum(-1, dtype=np.complex128).astype(np.complex64))
+        np.testing.assert_array_equal(_read_npu(dy), seed)
+        np.testing.assert_array_equal(_read_npu(dx), seed[..., ::-1].cumsum(-1, dtype=np.complex128).astype(np.complex64)[..., ::-1])
+        jt.sync_all(True)
+
+
+def test_acl_cumsum_compensated_complex_rank8():
+    _require_acl()
+    data = np.arange(48, dtype=np.float32).reshape(2, 1, 2, 3, 1, 2, 1, 2) + 1j
+    with jt.flag_scope(use_cuda=1, amp_reg=0), forbid_backend_fallbacks():
+        x = jt.array(data).start_grad()
+        y = jt.cumsum(x, 3)
+        np.testing.assert_array_equal(_read_npu(y), data.cumsum(3))
+        loss = jt.reinterpret_view(y.reshape(-1), [data.size, 2], "float32").sum()
+        dx = jt.grad(loss, x)
+        np.testing.assert_array_equal(_read_npu(dx), np.full_like(data, 1+1j).cumsum(3)[:, :, :, ::-1])
+        jt.sync_all(True)
+
+
+def test_acl_cumsum_compensated_complex_declines_cumprod():
+    from jittor._runtime.dispatch import backend_op
+    from jittor.backends.acl.kernels import tensor
+
+    _require_acl()
+    data = np.array([1+2j, 3-1j, 2j], np.complex64)
+    with jt.flag_scope(use_cuda=1, amp_reg=0), forbid_backend_fallbacks():
+        x = jt.array(data).stop_grad().sync()
+        assert backend_op("scan")(x, 0, True) is None
+        assert tensor.cumprod_acl(x, 0) is None
+        with pytest.raises(NotImplementedError, match="Bool"):
+            tensor.cumsum_acl(jt.array([True, False]), 0)
+
+
+@pytest.mark.parametrize("width", [1, 7, 8, 35, 64, 512, 513, 2049, 2560])
+def test_acl_cumsum_compensated_special_values(width):
+    _require_acl()
+    # Interleave finite and exceptional lanes, including across tile boundaries.
+    lanes = np.array([
+        [np.inf, 1, -np.inf, 2], [-np.inf, 1, 2, 3], [1, np.nan, 2, 3],
+        [-0., -0., 0., -0.], [np.inf, 1, 2, 3], [1, 2, 3, 4],
+    ], np.float32)
+    with jt.flag_scope(use_cuda=1, amp_reg=0), forbid_backend_fallbacks(), np.errstate(invalid="ignore"):
+        for length in (0, 1, 4):
+            data = lanes[(np.arange(len(lanes))[:, None] + np.arange(width)) % len(lanes)]
+            data = data.transpose(0, 2, 1)[:, :length, :].copy()
+            x = jt.array(data)
+            for rev, excl in itertools.product((False, True), repeat=2):
+                got = _read_npu(jt.associative_scan(x, 1, "add", rev, excl))
+                ref = _reference_unary(data, 1, "add", rev, excl)
+                np.testing.assert_array_equal(got, ref)
+                zeros = ref == 0
+                np.testing.assert_array_equal(np.signbit(got[zeros]), np.signbit(ref[zeros]))
+        jt.sync_all(True)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "complex64"])
+@pytest.mark.parametrize("adapter", [False, True])
+def test_acl_cumsum_double_backward(dtype, adapter):
+    from jittor.backends.acl.kernels import tensor
+
+    _require_acl()
+    data = np.arange(1, 13, dtype=np.float32).reshape(4, 3)
+    if dtype == "complex64":
+        data = data + 1j * data[::-1]
+    lanes = data.view(np.float32).reshape(4, -1)
+    weights = np.arange(1, lanes.size + 1, dtype=np.float32).reshape(lanes.shape)
+    direction = weights[::-1].copy()
+
+    def as_real(v):
+        if dtype == "float32":
+            return v
+        return jt.reinterpret_view(v, [4, 3, 2], "float32").reshape(4, 6)
+
+    def adjoint(value):
+        scaled = 2 * weights * value.cumsum(0)
+        return scaled[::-1].cumsum(0)[::-1]
+
+    with jt.flag_scope(use_cuda=1, amp_reg=0), jt.enable_grad(), forbid_backend_fallbacks():
+        x = jt.array(data).start_grad()
+        y = as_real((tensor.cumsum_acl if adapter else jt.cumsum)(x, 0))
+        g = jt.grad((y * y * jt.array(weights).stop_grad()).sum(), x, retain_graph=True)
+        h = jt.grad((as_real(g) * jt.array(direction).stop_grad()).sum(), x)
+        np.testing.assert_array_equal(_read_npu(as_real(g)), adjoint(lanes))
+        np.testing.assert_array_equal(_read_npu(as_real(h)), adjoint(direction))
+
+
+def test_acl_cumsum_complex_slices_and_expansion():
+    from jittor.backends.acl.kernels import tensor
+
+    _require_acl()
+    data = np.arange(48, dtype=np.float32).reshape(6, 8)
+    data = data + 1j * data[::-1]
+    with jt.flag_scope(use_cuda=1, amp_reg=0), jt.no_grad(), forbid_backend_fallbacks():
+        x = jt.array(data).sync()
+        for v, ref in ((x[1:], data[1:]), (x[1:, 1::2], data[1:, 1::2]),
+                       (x.broadcast([3, 6, 8], dims=[0]), np.broadcast_to(data, (3, 6, 8)))):
+            v.sync()
+            for fn in (jt.cumsum, tensor.cumsum_acl):
+                np.testing.assert_array_equal(_read_npu(fn(v, -2)), ref.cumsum(-2))
+
+
+def test_acl_cumsum_complex_nonfinite_lanes():
+    _require_acl()
+    parts = np.array([[-0., -0.], [-0., np.inf], [1., 2.], [np.nan, -np.inf]], np.float32)
+    data = parts.view(np.complex64).reshape(4)
+    with jt.flag_scope(use_cuda=1, amp_reg=0), forbid_backend_fallbacks(), np.errstate(invalid="ignore"):
+        actual = _read_npu(jt.cumsum(jt.array(data), 0)).view(np.float32).reshape(4, 2)
+        ref = parts.cumsum(0)
+        np.testing.assert_array_equal(actual, ref)
+        np.testing.assert_array_equal(np.signbit(actual[ref == 0]), np.signbit(ref[ref == 0]))
+
+
 def _ref_cumminmax(arr, dim, is_min):
     m = np.ascontiguousarray(np.moveaxis(arr.astype(np.float32), dim, -1))
     L = m.shape[-1]

@@ -1,5 +1,5 @@
 import jittor as jt
-from ._code import acl_code, acl_emit, acl_program
+from ._code import apply_adjoint, acl_code, acl_emit, acl_program
 
 
 _INDEX_COPY_PROGRAMS = {}
@@ -84,11 +84,15 @@ class GatherACL(jt.Function):
         )[0]
 
     def grad(self, grad_output):
-        tmp = jt.zeros(self.input_shape, dtype=grad_output.dtype)
-        return acl_code(
-            "Scatter", [tmp, self.index, grad_output], output_dtypes=[grad_output.dtype],
-            output_shapes=[tmp.shape], attributes={"axis": self.dim, "reduction": 1},
-        )[0]
+        if grad_output is None:
+            return None
+        if hasattr(grad_output, "new_zeros"):
+            base = grad_output.new_zeros(self.input_shape).stop_grad()
+        else:
+            base = jt.zeros(self.input_shape, dtype=grad_output.dtype)
+        if str(grad_output.dtype) == "complex64" and not self.index.numel():
+            return base
+        return apply_adjoint(ScatterACL(), base, self.dim, self.index, grad_output, "add")
 
 
 class ScatterACL(jt.Function):
@@ -96,6 +100,22 @@ class ScatterACL(jt.Function):
     def _fast_infer(input, dim, index, src, reduce="void"):
         dim = int(dim)
         red = 1 if reduce == "add" else 2 if reduce == "mul" else 0
+        if red == 1 and str(input.dtype) == "complex64" and input.ndim == 8:
+            # Free one axis for the component pair. A shorter leading extent
+            # is fine when the inner extent matches the base's row length.
+            for k in range(7):
+                if dim in (k, k + 1) or input.shape[k + 1] != index.shape[k + 1]:
+                    continue
+
+                def collapse(t):
+                    shape = list(t.shape)
+                    shape[k:k + 2] = [shape[k] * shape[k + 1]]
+                    return t.reshape(shape)
+
+                result = ScatterACL._fast_infer(
+                    collapse(input), dim - int(dim > k), collapse(index), collapse(src), reduce)
+                return result.reshape(input.shape)
+            raise NotImplementedError("complex scatter-add needs a coalescible rank-8 axis pair")
         key = (dim, red)
         program = _SCATTER_INFER_PROGRAMS.get(key)
         if program is None:
@@ -109,18 +129,54 @@ class ScatterACL(jt.Function):
         self.dim = dim
         self.index = index
         self.reduce = reduce
-        return acl_code(
-            "Scatter", [input, index, src], output_dtypes=[input.dtype],
-            output_shapes=[input.shape],
-            attributes={"axis": dim, "reduction": 1 if reduce == "add" else 2 if reduce == "mul" else 0},
-        )[0]
+        self.base_grad = getattr(input, "requires_grad", True)
+        self.src_grad = getattr(src, "requires_grad", True)
+        if reduce != "void" or jt.flags.no_grad or not (self.base_grad or self.src_grad):
+            return self._fast_infer(input, dim, index, src, reduce)
+
+        # Stable grouping identifies the final writer in each bucket. Give
+        # earlier updates a disposable destination so backward uses exactly
+        # the same winner even when the device schedules writes out of order.
+        from jittor._core.var import device_scope_like
+        from .sort_op import sort_acl_call
+
+        with device_scope_like(input, prefer_reference=True):
+            width = int(input.shape[dim])
+            n = int(index.shape[dim])
+            if n > 1:
+                keys, order = sort_acl_call(index, dim, stable=True)
+                tail = list(index.shape)
+                tail[dim] = 1
+                last = jt.concat([
+                    _slice_along_dim(keys, dim, 0, n - 1) != _slice_along_dim(keys, dim, 1, n),
+                    jt.ones(tail, "bool"),
+                ], dim=dim)
+                self.winners = self._fast_infer(jt.zeros(index.shape, "bool"), dim, order, last)
+                index = jt.ternary(self.winners, index, jt.full(index.shape, width, index.dtype))
+                pad = list(input.shape)
+                pad[dim] = 1
+                input = jt.concat([input, jt.zeros(pad, input.dtype)], dim=dim)
+            if self.base_grad:
+                hit = self._fast_infer(jt.zeros(input.shape, "bool"), dim, index,
+                                       jt.ones(index.shape, "bool"))
+                self.hit = _slice_along_dim(hit, dim, 0, width) if n > 1 else hit
+            result = self._fast_infer(input, dim, index, src)
+            return _slice_along_dim(result, dim, 0, width) if n > 1 else result
 
     def grad(self, grad_output):
-        grad_input = acl_code(
-            "Gather", [grad_output, self.index], output_dtypes=[grad_output.dtype],
-            output_shapes=[self.index.shape], attributes={"dim": self.dim},
-        )[0]
-        return grad_output, None, None, grad_input
+        if grad_output is None:
+            return None, None, None, None
+        from .where_op import where_acl_select
+
+        base = grad_output if self.base_grad else None
+        if self.base_grad and self.reduce == "void":
+            base = where_acl_select(self.hit, 0, grad_output)
+        source = None
+        if self.src_grad:
+            source = apply_adjoint(GatherACL(), grad_output, self.dim, self.index)
+            if hasattr(self, "winners"):
+                source = where_acl_select(self.winners, source, 0)
+        return base, None, None, source
 
 
 _INDEX_ADD_PROGRAMS = {}
@@ -148,7 +204,16 @@ class IndexAddACL(jt.Function):
     def grad(self, grad_output):
         # d(self) = grad_output, d(dim)=None, d(index)=None, d(source) = index_select(grad_output, dim, index)
         grad_c = grad_output if grad_output._storage_is_contiguous() else grad_output.contiguous()
-        grad_source = IndexSelectACL()(grad_c, self.dim, self.index, need_grad=False)
+        if str(grad_c.dtype) == "complex64":
+            # Keep the transpose of index_add on the tape for double backward.
+            shape = [1] * grad_c.ndim
+            shape[self.dim] = self.index.numel()
+            target = list(grad_c.shape)
+            target[self.dim] = self.index.numel()
+            index = self.index.reshape(shape).broadcast(target)
+            grad_source = apply_adjoint(GatherACL(), grad_c, self.dim, index)
+        else:
+            grad_source = IndexSelectACL()(grad_c, self.dim, self.index, need_grad=False)
         return grad_output, None, None, grad_source
 
 

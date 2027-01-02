@@ -36,6 +36,7 @@
 #include <cstdio>
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -43,7 +44,12 @@
 #include "acl_op_registry.h"
 #include "acl_runtime.h"
 #include "aclops/base_op.h"
+#include "aclops/gather_scatter_op_acl.h"
+#include "aclops/binary_op_acl.h"
+#include "aclops/reduce_op_acl.h"
 #include "aclops/utils.h"
+#include "aclops/scan_op_acl.h"
+#include "ops/scan_op.h"
 #include "aclnn/aclnn.h"
 #include "core/var.h"
 #include "runtime/cuda_fast_ops.h"
@@ -70,6 +76,18 @@ inline bool is_acl_eager_float(NanoString dt) {
     if (dt == ns_float32 || dt == ns_float16) return true;
     if (dt == ns_bfloat16) return acl_soc_supports_bfloat16();
     return false;
+}
+
+// mem_ptr already includes the view offset. Compare ranges by subtraction
+// so even an externally supplied pointer near UINTPTR_MAX cannot wrap.
+inline bool disjoint_payload(const Var* dst, const Var* src) {
+    const int64_t dst_span = dst->storage_span_bytes();
+    const int64_t src_span = src->storage_span_bytes();
+    if (dst_span <= 0 || src_span <= 0) return false;
+    const auto d = reinterpret_cast<uintptr_t>(dst->mem_ptr);
+    const auto s = reinterpret_cast<uintptr_t>(src->mem_ptr);
+    return d < s ? s - d >= static_cast<uintptr_t>(dst_span)
+                 : d - s >= static_cast<uintptr_t>(src_span);
 }
 
 inline aclScalar* make_float_scalar(double val, NanoString dt) {
@@ -196,6 +214,9 @@ inline bool launch_acl_checked(
         LOGf << "ACL eager op launch failed, return code " << launch_ret
              << " " << acl_error_to_string(launch_ret);
     }
+    if (runtime_device_state().sync_run) {
+        CHECK(aclrtSynchronizeStream(aclstream) == ACL_SUCCESS) << "ACL eager sync failed";
+    }
     return true;
 }
 
@@ -206,9 +227,9 @@ bool acl_eager_unary(Var* x, int op_id, double p0, double p1, int flags, Var* ou
     if (x->num <= 0 || out->num != x->num) return false;
     if (!x->is_contiguous() || !out->is_contiguous()) return false;
     const NanoString dt = x->dtype();
-    if (dt != out->dtype() || !is_acl_eager_float(dt)) return false;
-
     const auto op = static_cast<FastUnaryOp>(op_id);
+    const bool paired = dt == ns_complex64 && op == FastUnaryOp::Neg;
+    if (dt != out->dtype() || (!paired && !is_acl_eager_float(dt))) return false;
     const AclOpFunctions* grouped = cached_unary_entry(op_id);
     const bool is_direct =
         (op == FastUnaryOp::Log1p || op == FastUnaryOp::Exp2
@@ -219,14 +240,16 @@ bool acl_eager_unary(Var* x, int op_id, double p0, double p1, int flags, Var* ou
     AclScratchGuard guard{acl_scratch_acquire()};
     auto& pool = guard.s->descriptors;
     const std::vector<int64_t> sh{x->num};
-    const aclDataType acl_dt = get_dtype(dt);
-
     ScopedRecycledTensor x_t{&pool, nullptr};
     ScopedRecycledTensor out_t{&pool, nullptr};
-    if (AcquireAclTensor(pool, sh, x->mem_ptr, x->size, acl_dt, &x_t.tensor, false, nullptr) != ACL_SUCCESS)
-        return false;
-    if (AcquireAclTensor(pool, sh, out->mem_ptr, out->size, acl_dt, &out_t.tensor, false, nullptr) != ACL_SUCCESS)
-        return false;
+    if (paired) {
+        if (!acquire_complex_unary(pool, x, out, &x_t.tensor, &out_t.tensor)) return false;
+    } else {
+        const aclDataType acl_dt = get_dtype(dt);
+        if (AcquireAclTensor(pool, sh, x->mem_ptr, x->size, acl_dt, &x_t.tensor) != ACL_SUCCESS
+            || AcquireAclTensor(pool, sh, out->mem_ptr, out->size, acl_dt, &out_t.tensor) != ACL_SUCCESS)
+            return false;
+    }
 
     uint64_t ws_size = 0;
     aclOpExecutor* executor = nullptr;
@@ -274,14 +297,25 @@ bool acl_eager_unary(Var* x, int op_id, double p0, double p1, int flags, Var* ou
     return false;
 }
 
+bool acl_eager_complex_binary(NanoString a, NanoString b, int op_id) {
+    const auto op = static_cast<FastBinaryOp>(op_id);
+    if (a == ns_complex64 && b == ns_complex64)
+        return op == FastBinaryOp::Add || op == FastBinaryOp::Sub;
+    if (a == ns_complex64 && b == ns_float32)
+        return op == FastBinaryOp::Mul || op == FastBinaryOp::Div;
+    return a == ns_float32 && b == ns_complex64 && op == FastBinaryOp::Mul;
+}
+
 bool acl_eager_binary(Var* a, Var* b, int op_id, Var* out) {
     if (!a || !b || !out || !a->mem_ptr || !b->mem_ptr || !out->mem_ptr) return false;
     if (a->num <= 0 || b->num <= 0 || out->num <= 0) return false;
     if (!a->is_contiguous() || !b->is_contiguous() || !out->is_contiguous()) return false;
     const NanoString dt = a->dtype();
-    if (b->dtype() != dt || out->dtype() != dt || !is_acl_eager_float(dt)) return false;
-
     const auto op = static_cast<FastBinaryOp>(op_id);
+    const bool paired = acl_eager_complex_binary(dt, b->dtype(), op_id);
+    if (paired ? out->dtype() != ns_complex64
+               : (b->dtype() != dt || out->dtype() != dt || !is_acl_eager_float(dt)))
+        return false;
     const AclOpFunctions* grouped = cached_binary_entry(op_id);
     const bool is_add_sub = (op == FastBinaryOp::Add || op == FastBinaryOp::Sub);
     if (!grouped && !is_add_sub) return false;
@@ -300,20 +334,24 @@ bool acl_eager_binary(Var* a, Var* b, int op_id, Var* out) {
 
     AclScratchGuard guard{acl_scratch_acquire()};
     auto& pool = guard.s->descriptors;
-    const auto a_sh = make_shape(a);
-    const auto b_sh = make_shape(b);
-    const auto out_sh = make_shape(out);
-    const aclDataType acl_dt = get_dtype(dt);
-
     ScopedRecycledTensor a_t{&pool, nullptr};
     ScopedRecycledTensor b_t{&pool, nullptr};
     ScopedRecycledTensor out_t{&pool, nullptr};
-    if (AcquireAclTensor(pool, a_sh, a->mem_ptr, a->size, acl_dt, &a_t.tensor, false, nullptr) != ACL_SUCCESS)
-        return false;
-    if (AcquireAclTensor(pool, b_sh, b->mem_ptr, b->size, acl_dt, &b_t.tensor, false, nullptr) != ACL_SUCCESS)
-        return false;
-    if (AcquireAclTensor(pool, out_sh, out->mem_ptr, out->size, acl_dt, &out_t.tensor, false, nullptr) != ACL_SUCCESS)
-        return false;
+    if (paired) {
+        if (!acquire_complex_binary(pool, a, b, out, &a_t.tensor, &b_t.tensor, &out_t.tensor))
+            return false;
+    } else {
+        const auto a_sh = make_shape(a);
+        const auto b_sh = make_shape(b);
+        const auto out_sh = make_shape(out);
+        const aclDataType acl_dt = get_dtype(dt);
+        if (AcquireAclTensor(pool, a_sh, a->mem_ptr, a->size, acl_dt, &a_t.tensor, false, nullptr) != ACL_SUCCESS)
+            return false;
+        if (AcquireAclTensor(pool, b_sh, b->mem_ptr, b->size, acl_dt, &b_t.tensor, false, nullptr) != ACL_SUCCESS)
+            return false;
+        if (AcquireAclTensor(pool, out_sh, out->mem_ptr, out->size, acl_dt, &out_t.tensor, false, nullptr) != ACL_SUCCESS)
+            return false;
+    }
 
     uint64_t ws_size = 0;
     aclOpExecutor* executor = nullptr;
@@ -327,16 +365,15 @@ bool acl_eager_binary(Var* a, Var* b, int op_id, Var* out) {
         return launch_acl_checked(ws_ret, ws_size, executor, grouped->launcher());
     }
 
-    float one = 1.0f;
-    AclScopedScalar alpha(aclCreateScalar(&one, aclDataType::ACL_FLOAT));
-    if (!alpha.ptr) return false;
+    aclScalar* alpha = acl_float_unit();
+    if (!alpha) return false;
     if (op == FastBinaryOp::Add) {
         aclnnStatus ws_ret = aclnnAddGetWorkspaceSize(
-            a_t.tensor, b_t.tensor, alpha.ptr, out_t.tensor, &ws_size, &executor);
+            a_t.tensor, b_t.tensor, alpha, out_t.tensor, &ws_size, &executor);
         return launch_acl_checked(ws_ret, ws_size, executor, aclnnAdd);
     }
     aclnnStatus ws_ret = aclnnSubGetWorkspaceSize(
-        a_t.tensor, b_t.tensor, alpha.ptr, out_t.tensor, &ws_size, &executor);
+        a_t.tensor, b_t.tensor, alpha, out_t.tensor, &ws_size, &executor);
     return launch_acl_checked(ws_ret, ws_size, executor, aclnnSub);
 }
 
@@ -386,14 +423,18 @@ bool acl_eager_where(Var* cond, Var* a, Var* b, Var* out) {
     const NanoString dt = a->dtype();
     if (b->dtype() != dt || out->dtype() != dt) return false;
     if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16
-            && dt != ns_int32 && dt != ns_int64 && dt != ns_bool)
+            && dt != ns_int32 && dt != ns_int64 && dt != ns_bool && dt != ns_complex64)
+        return false;
+    if (dt == ns_complex64 && (!acl_complex_layout(a) || !acl_complex_layout(b)
+            || !acl_complex_layout(out, true) || !disjoint_payload(out, a)
+            || !disjoint_payload(out, b) || !disjoint_payload(out, cond)))
         return false;
     if (dt == ns_bfloat16 && !acl_soc_supports_bfloat16()) return false;
 
     AclScratchGuard guard{acl_scratch_acquire()};
     auto& pool = guard.s->descriptors;
     const std::vector<int64_t> sh{a->num};
-    const aclDataType acl_dt = get_dtype(dt);
+    const aclDataType acl_dt = acl_payload_dtype(a);
 
     ScopedRecycledTensor c_t{&pool, nullptr};
     ScopedRecycledTensor a_t{&pool, nullptr};
@@ -419,7 +460,8 @@ namespace {
 
 inline bool is_acl_cat_stack_dtype(NanoString dt) {
     if (dt == ns_float32 || dt == ns_float16 || dt == ns_int32 || dt == ns_int64
-            || dt == ns_int16 || dt == ns_int8 || dt == ns_uint8 || dt == ns_bool)
+            || dt == ns_int16 || dt == ns_int8 || dt == ns_uint8 || dt == ns_bool
+            || dt == ns_complex64)
         return true;
     if (dt == ns_bfloat16) return acl_soc_supports_bfloat16();
     return false;
@@ -430,38 +472,40 @@ bool acl_eager_cat_or_stack(const std::vector<Var*>& inputs, int dim, Var* out, 
         return false;
     const NanoString dt = out->dtype();
     if (!is_acl_cat_stack_dtype(dt)) return false;
+    if (dt == ns_complex64 && !acl_complex_layout(out, true)) return false;
     const size_t out_nd = out->shape.size();
     if (out_nd == 0 || out_nd > 8 || dim < 0 || dim >= static_cast<int>(out_nd)) return false;
     for (Var* v : inputs) {
         if (!v || !v->mem_ptr || v->num <= 0 || !v->is_contiguous() || v->dtype() != dt)
             return false;
         if (v->shape.size() > 8) return false;
+        if (dt == ns_complex64 && (!acl_complex_layout(v) || !disjoint_payload(out, v)))
+            return false;
     }
 
-    const aclDataType acl_dt = get_dtype(dt);
+    const aclDataType acl_dt = acl_payload_dtype(out);
     // aclDestroyTensorList destroys every aclTensor* inside it, so build fresh
     // descriptors with CreateAclTensor (NOT AcquireAclTensor from the pool).
-    std::vector<aclTensor*> raw_list;
-    raw_list.reserve(inputs.size());
+    struct PendingList {
+        std::vector<aclTensor*> tensors;
+        ~PendingList() {
+            for (auto* t : tensors) aclDestroyTensor(t);
+        }
+    } pending;
+    pending.tensors.reserve(inputs.size());
     for (Var* v : inputs) {
         std::vector<int64_t> sh(v->shape.size());
         for (size_t i = 0; i < v->shape.size(); ++i) sh[i] = v->shape[i];
         if (sh.empty()) sh.push_back(1);
         aclTensor* t = nullptr;
-        if (CreateAclTensor(sh, v->mem_ptr, v->size, acl_dt, &t, false, nullptr) != ACL_SUCCESS || !t) {
-            for (aclTensor* prev : raw_list) aclDestroyTensor(prev);
+        if (CreateAclTensor(sh, v->mem_ptr, v->size, acl_dt, &t, false, nullptr) != ACL_SUCCESS || !t)
             return false;
-        }
-        raw_list.push_back(t);
+        pending.tensors.push_back(t);
     }
-    struct ListGuard {
-        aclTensorList* list = nullptr;
-        ~ListGuard() { if (list) aclDestroyTensorList(list); }
-    } list_guard{aclCreateTensorList(raw_list.data(), raw_list.size())};
-    if (!list_guard.list) {
-        for (aclTensor* t : raw_list) aclDestroyTensor(t);
-        return false;
-    }
+    std::unique_ptr<aclTensorList, decltype(&aclDestroyTensorList)> list(
+        aclCreateTensorList(pending.tensors.data(), pending.tensors.size()), aclDestroyTensorList);
+    if (!list) return false;
+    pending.tensors.clear();  // The list now owns every descriptor.
 
     AclScratchGuard guard{acl_scratch_acquire()};
     auto& pool = guard.s->descriptors;
@@ -475,11 +519,11 @@ bool acl_eager_cat_or_stack(const std::vector<Var*>& inputs, int dim, Var* out, 
     aclOpExecutor* executor = nullptr;
     if (is_stack) {
         aclnnStatus ws_ret = aclnnStackGetWorkspaceSize(
-            list_guard.list, static_cast<int64_t>(dim), out_t.tensor, &ws_size, &executor);
+            list.get(), static_cast<int64_t>(dim), out_t.tensor, &ws_size, &executor);
         return launch_acl_checked(ws_ret, ws_size, executor, aclnnStack);
     }
     aclnnStatus ws_ret = aclnnCatGetWorkspaceSize(
-        list_guard.list, static_cast<int64_t>(dim), out_t.tensor, &ws_size, &executor);
+        list.get(), static_cast<int64_t>(dim), out_t.tensor, &ws_size, &executor);
     return launch_acl_checked(ws_ret, ws_size, executor, aclnnCat);
 }
 
@@ -636,6 +680,8 @@ bool acl_eager_cumsum(Var* x, int dim, Var* out) {
     const size_t nd = x->shape.size();
     if (nd < 1 || nd > 8 || dim < 0 || dim >= static_cast<int>(nd)) return false;
     const NanoString dt = x->dtype();
+    if (dt == ns_float32 || dt == ns_complex64)
+        return acl_ascendc_unary_scan_run(x, dim, ScanOp::Add, false, false, out);
     if (out->dtype() != dt || !is_acl_eager_float(dt)) return false;
 
     std::vector<int64_t> sh(nd);
@@ -938,7 +984,14 @@ bool acl_eager_scatter_inplace(
             return false;
     }
     const NanoString dt = dst->dtype();
-    if (src->dtype() != dt || !is_acl_scatter_dtype(dt)) return false;
+    if (src->dtype() != dt) return false;
+    if (dt == ns_complex64) {
+        if (!acl_complex_layout(dst, true) || !acl_complex_layout(src)
+                || !disjoint_payload(dst, src) || !disjoint_payload(dst, idx))
+            return false;
+    } else if (!is_acl_scatter_dtype(dt)) {
+        return false;
+    }
     const NanoString idt = idx->dtype();
     if (idt != ns_int64 && idt != ns_int32) return false;
 
@@ -950,18 +1003,24 @@ bool acl_eager_scatter_inplace(
 
     AclScratchGuard guard{acl_scratch_acquire()};
     auto& pool = guard.s->descriptors;
-    const aclDataType acl_dt = get_dtype(dt);
+    const aclDataType acl_dt = acl_payload_dtype(dst);
     const aclDataType idx_dt = get_dtype(idt);
 
     ScopedRecycledTensor dst_t{&pool, nullptr};
     ScopedRecycledTensor idx_t{&pool, nullptr};
     ScopedRecycledTensor src_t{&pool, nullptr};
-    if (AcquireAclTensor(pool, dst_sh, dst->mem_ptr, dst->size, acl_dt, &dst_t.tensor, false, nullptr) != ACL_SUCCESS)
-        return false;
-    if (AcquireAclTensor(pool, idx_sh, idx->mem_ptr, idx->size, idx_dt, &idx_t.tensor, false, nullptr) != ACL_SUCCESS)
-        return false;
-    if (AcquireAclTensor(pool, idx_sh, src->mem_ptr, src->size, acl_dt, &src_t.tensor, false, nullptr) != ACL_SUCCESS)
-        return false;
+    if (dt == ns_complex64 && is_add) {
+        if (!acquire_index_lanes(pool, dst, &dst_t.tensor, true)
+                || !acquire_index_lanes(pool, idx, &idx_t.tensor)
+                || !acquire_index_lanes(pool, src, &src_t.tensor)) return false;
+    } else {
+        if (AcquireAclTensor(pool, dst_sh, dst->mem_ptr, dst->size, acl_dt, &dst_t.tensor, false, nullptr) != ACL_SUCCESS)
+            return false;
+        if (AcquireAclTensor(pool, idx_sh, idx->mem_ptr, idx->size, idx_dt, &idx_t.tensor, false, nullptr) != ACL_SUCCESS)
+            return false;
+        if (AcquireAclTensor(pool, idx_sh, src->mem_ptr, src->size, acl_dt, &src_t.tensor, false, nullptr) != ACL_SUCCESS)
+            return false;
+    }
 
 #if defined(JT_ACL_HAS_SCATTER_ADD)
     // Keep sparse updates on InplaceScatter. The extra destination buffer
@@ -1139,7 +1198,8 @@ bool acl_eager_reduce(
     const size_t nd = x->shape.size();
     if (nd < 1 || nd > 8 || dims.empty()) return false;
     const NanoString dt = x->dtype();
-    if (out->dtype() != dt || !is_acl_eager_float(dt)) return false;
+    const bool paired = !is_mean && dt == ns_complex64;
+    if (out->dtype() != dt || (!paired && !is_acl_eager_float(dt))) return false;
     const bool x_contig = x->is_contiguous();
     if (!x_contig) {
         if (x->storage_span_bytes() <= 0) return false;
@@ -1171,21 +1231,23 @@ bool acl_eager_reduce(
 
     AclScratchGuard guard{acl_scratch_acquire()};
     auto& pool = guard.s->descriptors;
-    const aclDataType acl_dt = get_dtype(dt);
-
+    const aclDataType acl_dt = paired ? ACL_FLOAT : get_dtype(dt);
     ScopedRecycledTensor x_t{&pool, nullptr};
     ScopedRecycledTensor out_t{&pool, nullptr};
-    if (AcquireAclTensor(pool, x_sh, x->mem_ptr, x->size, acl_dt, &x_t.tensor,
-                         false, x_contig ? nullptr : x) != ACL_SUCCESS)
+    std::vector<int64_t> axes;
+    if (paired) {
+        if (!acquire_complex_sum(pool, x, out, dims, keepdim, axes, &x_t.tensor, &out_t.tensor))
+            return false;
+    } else if (AcquireAclTensor(pool, x_sh, x->mem_ptr, x->size, acl_dt, &x_t.tensor,
+                                false, x_contig ? nullptr : x) != ACL_SUCCESS
+            || AcquireAclTensor(pool, out_sh, out->mem_ptr, out->size, acl_dt, &out_t.tensor) != ACL_SUCCESS)
         return false;
-    if (AcquireAclTensor(pool, out_sh, out->mem_ptr, out->size, acl_dt, &out_t.tensor,
-                         false, nullptr) != ACL_SUCCESS)
-        return false;
+    const auto& selected = paired ? axes : dims;
 
     struct IntArrayGuard {
         aclIntArray* p = nullptr;
         ~IntArrayGuard() { if (p) aclDestroyIntArray(p); }
-    } dim_guard{aclCreateIntArray(dims.data(), dims.size())};
+    } dim_guard{aclCreateIntArray(selected.data(), selected.size())};
     if (!dim_guard.p) return false;
 
     uint64_t ws_size = 0;
@@ -1462,7 +1524,9 @@ bool acl_eager_contiguous(Var* src, Var* out) {
     const bool dt_ok = (dt == ns_float32 || dt == ns_float16
         || (dt == ns_bfloat16 && acl_soc_supports_bfloat16())
         || dt == ns_int64 || dt == ns_int32 || dt == ns_int8
-        || dt == ns_uint8 || dt == ns_bool);
+        || dt == ns_uint8 || dt == ns_bool || dt == ns_complex64);
+    if (dt == ns_complex64 && (!acl_complex_layout(src) || !acl_complex_layout(out, true)
+            || !disjoint_payload(out, src))) return false;
     if (!dt_ok) return false;
 
     // Detect pure dense permutation of a contiguous base tensor (zero offset,
@@ -1519,7 +1583,7 @@ bool acl_eager_contiguous(Var* src, Var* out) {
 
     AclScratchGuard guard{acl_scratch_acquire()};
     auto& pool = guard.s->descriptors;
-    const aclDataType acl_dt = get_dtype(dt);
+    const aclDataType acl_dt = acl_payload_dtype(src);
 
     std::vector<int64_t> out_sh(nd);
     for (int i = 0; i < nd; ++i) out_sh[i] = out->shape[i];

@@ -1,4 +1,5 @@
 #include <acl/acl.h>
+#include "aclops/binary_op_acl.h"
 #include <acl/acl_op_compiler.h>
 #include <Python.h>
 #include <pystate.h>
@@ -45,18 +46,35 @@ namespace jittor
 
     void UnaryOpRunner::setupInputDesc()
     {
+        if (name == "Neg" && in_[0]->dtype() == ns_complex64) {
+            inputTensors.resize(1, nullptr);
+            outputTensors.resize(1, nullptr);
+            if (!in_[0]->num && !out_[0]->num) return;
+            USER_CHECK(acquire_complex_unary(scratch->descriptors, in_[0], out_[0],
+                                             &inputTensors[0], &outputTensors[0]))
+                << "Invalid ACL complex64 Neg layout";
+            return;
+        }
+        payload_copy = name == "Cast" && in_[0]->dtype() == ns_complex64
+            && out_[0]->dtype() == ns_complex64;
+        if (payload_copy && stridedHighRankCast()) {
+            USER_CHECK(acl_complex_layout(in_[0]) && acl_complex_layout(out_[0], true))
+                << "Invalid ACL contiguous layout";
+        }
         if (!stridedHighRankCast()) { BaseOpRunner::setupInputDesc(); return; }
         inputTensors.resize(1, nullptr);
     }
 
     void UnaryOpRunner::setupOutputDesc()
     {
+        if (name == "Neg" && in_[0]->dtype() == ns_complex64) return;
         if (!stridedHighRankCast()) { BaseOpRunner::setupOutputDesc(); return; }
         outputTensors.resize(1, nullptr);
     }
 
     void UnaryOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        if (name == "Neg" && in_[0]->dtype() == ns_complex64 && !in_[0]->num) return;
         // On-device complex64 -> float32 extraction (.real via Cast, .imag via
         // Imag): interleaved (re, im) float32 pairs are copied via a stride-2
         // ACL_FLOAT view with offset 0 (real) or 1 (imag) at full HBM bandwidth,
@@ -128,6 +146,13 @@ namespace jittor
             return;
         }
         auto execute = [&] {
+            if (payload_copy) {
+                if (!out_[0]->num) return;
+                ret = aclnnInplaceCopyGetWorkspaceSize(outputTensors[0], inputTensors[0],
+                                                       &workspaceSize, &executor);
+                launch(ret, aclnnInplaceCopy, false);
+                return;
+            }
             AclWorkspaceArguments args;
             args.x = inputTensors[0];
             args.output = outputTensors[0];
@@ -164,10 +189,10 @@ namespace jittor
             }
             int64_t input_span = input->storage_span_bytes() / input->dsize() - input_offset;
             int64_t output_span = output->storage_span_bytes() / output->dsize() - output_offset;
-            inputTensors[0] = aclCreateTensor(shape.data(), 8, get_dtype(input->dtype()),
+            inputTensors[0] = aclCreateTensor(shape.data(), 8, payload_copy ? ACL_INT64 : get_dtype(input->dtype()),
                 input_strides.data(), 0, aclFormat::ACL_FORMAT_ND, &input_span, 1,
                 static_cast<char*>(input->mem_ptr) + input_offset * input->dsize());
-            outputTensors[0] = aclCreateTensor(shape.data(), 8, get_dtype(output->dtype()),
+            outputTensors[0] = aclCreateTensor(shape.data(), 8, payload_copy ? ACL_INT64 : get_dtype(output->dtype()),
                 output_strides.data(), 0, aclFormat::ACL_FORMAT_ND, &output_span, 1,
                 static_cast<char*>(output->mem_ptr) + output_offset * output->dsize());
             USER_CHECK(inputTensors[0] && outputTensors[0])

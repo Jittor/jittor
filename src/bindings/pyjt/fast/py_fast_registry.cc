@@ -45,7 +45,7 @@ bool ordinary_acl_gather(PyObject* x) {
             || Py_TYPE(x)->tp_getattro != PyObject_GenericGetAttr) return false;
     if (!bindings_match(gather_owners)) return false;
     acl_registry.refresh();
-    return acl_registry.gather;
+    return acl_registry.gather && acl_dispatch_owners_unchanged();
 }
 } // namespace
 
@@ -55,7 +55,8 @@ bool ordinary_rocm_scatter(PyObject* x) {
             || !bindings_match(scatter_owners)) return false;
     acl_registry.refresh();
     static auto* scatter_key = PyUnicode_InternFromString("scatter");
-    return acl_registry.scatter && method_matches(x, scatter_key, scatter_method_owner);
+    return acl_registry.scatter && acl_dispatch_owners_unchanged()
+        && method_matches(x, scatter_key, scatter_method_owner);
 }
 #endif
 

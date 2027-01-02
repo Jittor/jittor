@@ -38,10 +38,13 @@ namespace jittor
 {
     TransposeOpRunner::TransposeOpRunner() : BaseOpRunner("Transpose")
     {
+        payload_copy = true;
     }
 
     void TransposeOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        checkPayloadTypes();
+        if (!out_[0]->num) return;
         auto attr = dynamic_cast<ReduceAttr *>(op_attr.get());
         CHECK(attr);
 

@@ -30,7 +30,8 @@ PyObject* cuda_eager_unary(PyObject* x, int op_id, double p0, double p1, int fla
     if (!can_eager_cuda_var(x, xv, dev_id)) return none();
     if (!acl_eager_var_placement_ok(xv)) return none();
     const NanoString dt = xv->dtype();
-    if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16) return none();
+    if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16
+            && !(dt == ns_complex64 && op_id == static_cast<int>(FastUnaryOp::Neg))) return none();
     if (dt == ns_bfloat16 && !acl_soc_supports_bfloat16()) return none();
     const bool keep_implicit = !xv->placement.explicit_backend;
     VarPtr out;
@@ -61,8 +62,12 @@ PyObject* cuda_eager_binary(PyObject* x, PyObject* y, int op_id) {
     int dev_x = -1, dev_y = -1;
     if (!can_eager_cuda_var(x, xv, dev_x) || !can_eager_cuda_var(y, yv, dev_y)) return none();
     if (dev_x != dev_y) return none();
-    const NanoString dt = xv->dtype();
-    if (yv->dtype() != dt || (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16))
+    const bool paired = acl_eager_complex_binary(xv->dtype(), yv->dtype(), op_id);
+    if (paired && (!acl_eager_var_placement_ok(xv) || !acl_eager_var_placement_ok(yv)
+            || allocation_device(xv->allocator).index != dev_x
+            || allocation_device(yv->allocator).index != dev_y)) return none();
+    const NanoString dt = paired ? ns_complex64 : xv->dtype();
+    if (!paired && (yv->dtype() != dt || (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16)))
         return none();
     if (dt == ns_bfloat16 && !acl_soc_supports_bfloat16()) return none();
     if ((xv->placement.explicit_backend && xv->placement.device.backend != BackendId::Acl)
@@ -87,7 +92,10 @@ PyObject* cuda_eager_binary(PyObject* x, PyObject* y, int op_id) {
     VarPtr out;
     {
         FastEagerCudaScope scope(dev_x, true);
+        if (!scope.try_entry.owns) return none();
         out = alloc_cuda_var(out_shape, dt, dev_x, out_shape.size() == 0);
+        if (!xv->placement.explicit_backend && !yv->placement.explicit_backend)
+            out->placement = TensorPlacement{};
         if (!acl_eager_binary(xv, yv, op_id, out.ptr))
             return none();
     }
@@ -322,13 +330,18 @@ PyObject* cuda_eager_where(PyObject* cond, PyObject* a, PyObject* b) {
     if (dev_c != dev_a || dev_a != dev_b) return none();
     if (cv->dtype() != ns_bool || av->dtype() != bv->dtype()) return none();
     if (cv->shape != av->shape || av->shape != bv->shape) return none();
-    if ((cv->placement.explicit_backend && cv->placement.device.backend != BackendId::Acl)
-            || (av->placement.explicit_backend && av->placement.device.backend != BackendId::Acl)
-            || (bv->placement.explicit_backend && bv->placement.device.backend != BackendId::Acl))
+    if (!acl_eager_var_placement_ok(cv) || !acl_eager_var_placement_ok(av)
+            || !acl_eager_var_placement_ok(bv))
+        return none();
+    if (av->dtype().is_complex() && (av->dtype() != ns_complex64
+            || !acl_dispatch_owners_unchanged()
+            || !kernel_backend_sole_unconditional_named_candidate(
+                "tensor.where", "acl", "jittor.backends.acl.kernels.tensor", "where_acl")))
         return none();
     VarPtr out;
     {
         FastEagerCudaScope scope(dev_a, true);
+        if (!scope.try_entry.owns) return none();
         out = alloc_cuda_var(av->shape, av->dtype(), dev_a, av->shape.size() == 0);
         if (!acl_eager_where(cv, av, bv, out.ptr))
             return none();
@@ -355,7 +368,10 @@ PyObject* cuda_eager_stack(PyObject* tensors, int dim) {
     Var* first = nullptr;
     int dev_id = -1;
     if (!can_eager_cuda_var(items[0], first, dev_id)) return none();
-    if (first->placement.explicit_backend && first->placement.device.backend != BackendId::Acl)
+    if (!acl_eager_var_placement_ok(first) || first->size > INT64_MAX / n)
+        return none();
+    if (first->dtype().is_complex() && (first->dtype() != ns_complex64
+            || !acl_dispatch_owners_unchanged()))
         return none();
     int nd = static_cast<int>(first->shape.size());
     if (nd == 0 || nd + 1 > 8) return none();
@@ -369,7 +385,7 @@ PyObject* cuda_eager_stack(PyObject* tensors, int dim) {
         int dev_i = -1;
         if (!can_eager_cuda_var(items[i], vi, dev_i) || dev_i != dev_id
                 || vi->dtype() != first->dtype() || vi->shape != first->shape
-                || (vi->placement.explicit_backend && vi->placement.device.backend != BackendId::Acl))
+                || !acl_eager_var_placement_ok(vi))
             return none();
         vars.push_back(vi);
     }
@@ -380,6 +396,7 @@ PyObject* cuda_eager_stack(PyObject* tensors, int dim) {
     VarPtr out;
     {
         FastEagerCudaScope scope(dev_id, true);
+        if (!scope.try_entry.owns) return none();
         out = alloc_cuda_var(out_shape, first->dtype(), dev_id, false);
         if (!acl_eager_stack(vars, d, out.ptr)) return none();
     }
@@ -612,7 +629,13 @@ PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj
     else if (dt == ns_int32) dtype_id = 3;
     else if (dt == ns_int64) dtype_id = 4;
     else if (dt == ns_bool) dtype_id = 5;
-    if (dtype_id < 0 || (is_add && dtype_id > 3)) Py_RETURN_NONE;
+#ifdef IS_ACL
+    // ACL transports overwrite as one word and accumulates two float lanes.
+    const bool complex_scatter = accel_backend == BackendId::Acl && dt == ns_complex64;
+#else
+    constexpr bool complex_scatter = false;
+#endif
+    if (!complex_scatter && (dtype_id < 0 || (is_add && dtype_id > 3))) Py_RETURN_NONE;
 
     const NanoString idt = idx->dtype();
     if (idt != ns_int32 && idt != ns_int64) Py_RETURN_NONE;
@@ -651,8 +674,15 @@ PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj
             Py_RETURN_NONE;
     } else {
         if (x->device_id >= 0 && x->device_id != src_dev) Py_RETURN_NONE;
-        float cval = 1.0f;
-        if (!extract_pending_host_f32(x, cval) || cval != 0.0f) Py_RETURN_NONE;
+#ifdef IS_ACL
+        if (dt == ns_complex64) {
+            if (!acl_pending_complex_zero(x)) Py_RETURN_NONE;
+        } else
+#endif
+        {
+            float cval = 1.0f;
+            if (!extract_pending_host_f32(x, cval) || cval != 0.0f) Py_RETURN_NONE;
+        }
         x_pending_zero = true;
     }
 

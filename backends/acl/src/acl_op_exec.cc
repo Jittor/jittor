@@ -29,6 +29,7 @@
 #include "ops/broadcast_to_op.h"
 #include "ops/composite/transpose_op.h"
 #include "ops/composite/array_op.h"
+#include "ops/composite/stack_scalars_op.h"
 #include "ops/composite/code_op.h"
 #include "ops/composite/fused_adamw_op.h"
 #include "ops/composite/fused_sgd_op.h"
@@ -554,11 +555,20 @@ namespace jittor
         for (auto *output : op->outputs())
             if (!acl_has_dtype(output->dtype()))
                 return string(cname) + " does not support output dtype " + string(output->dtype().to_cstring());
-        if ((std::strcmp(cname, "Add") == 0 || std::strcmp(cname, "Sub") == 0)
+        if (op->is_op(op_ids::binary())
+            && (op->ns == ns_add || op->ns == ns_subtract
+                || ((op->ns == ns_multiply || op->ns == ns_divide)
+                    && op->input(0)->dtype() != op->input(1)->dtype()))
             && (op->input(0)->dtype() == ns_complex64
                 || op->input(1)->dtype() == ns_complex64
                 || op->output(0)->dtype() == ns_complex64))
-            return string(cname) + " has no complex alpha-scalar implementation";
+        {
+            if (auto reason = acl_complex_binary_error(op->ns, op->input(0), op->input(1), op->output(0)))
+                return reason;
+        }
+        if (op->is_op(op_ids::reduce()) && op->input(0)->dtype() == ns_complex64
+            && (op->ns != ns_add || op->output(0)->dtype() != ns_complex64))
+            return "ACL complex64 reduction requires Sum";
         if (out_entry) *out_entry = found;
         if (out_name) *out_name = cname;
         return {};
@@ -755,6 +765,16 @@ namespace jittor
                 runner.setInputShapeOverride(xshape, bop->bcast_mask, bop->keepdims_mask);
                 runner.add(bop->x, true);
                 runner.add(bop->z, false);
+                if (!bop->z->num) return;
+                if (bop->x->dtype() == ns_complex64 && bop->x->num == 1
+                    && bop->z->is_contiguous() && !bop->x->is_finished()) {
+                    auto *producer = bop->x->input();
+                    if (producer && producer->is_op(op_ids::array())) {
+                        auto *literal = static_cast<ArrayOp *>(producer);
+                        if (literal->host_value_known())
+                            runner.setHostPayload(literal->ptr<void>());
+                    }
+                }
                 runner.run_entry(entry);
             }
             else if (matches_optional_op(op, op_id_ternary()))
@@ -837,7 +857,41 @@ namespace jittor
         runner.run();
     }
 
+    static void exec_acl_stack_scalars(Op *op)
+    {
+        auto *stack = static_cast<StackScalarsOp *>(op);
+        auto *y = stack->y;
+        const size_t bytes = y->dsize();
+        USER_CHECK(bytes && y->num > 0 && size_t(y->num) == stack->xs.size()
+                   && stack->xs.size() <= size_t(INT64_MAX) / bytes
+                   && y->size == int64_t(stack->xs.size() * bytes)
+                   && y->mem_ptr && y->is_contiguous()
+                   && y->storage_capacity_bytes >= y->size
+                   && y->storage_offset_bytes <= size_t(y->storage_capacity_bytes - y->size))
+            << "Invalid ACL stack_scalars destination";
+        for (auto *x : stack->xs) {
+            USER_CHECK(x && x->mem_ptr && x->num == 1 && x->dtype() == y->dtype()
+                       && x->size == int64_t(bytes) && x->storage_span_bytes() == x->size
+                       && (!x->allocator || !x->allocator->is_cuda() || x->device_id == y->device_id))
+                << "Invalid ACL stack_scalars input";
+        }
+        char *dst = static_cast<char *>(y->mem_ptr);
+        for (auto *x : stack->xs) {
+            const bool device = x->allocator && x->allocator->is_cuda();
+            const void *src = device ? x->mem_ptr : persistent_acl_scalar_data(x->mem_ptr, bytes);
+            auto status = aclrtMemcpyAsync(dst, bytes, src, bytes,
+                device ? ACL_MEMCPY_DEVICE_TO_DEVICE : ACL_MEMCPY_HOST_TO_DEVICE, aclstream);
+            USER_CHECK(status == ACL_SUCCESS) << "ACL stack_scalars copy failed" << acl_error_to_string(status);
+            dst += bytes;
+        }
+        if (runtime_device_state().sync_run) {
+            auto status = aclrtSynchronizeStream(aclstream);
+            USER_CHECK(status == ACL_SUCCESS) << "ACL stack_scalars sync failed" << acl_error_to_string(status);
+        }
+    }
+
     static unordered_map<string, std::function<void(Op *)>> acl_ops = {
+        {"stack_scalars", exec_acl_stack_scalars},
         {"getitem", exec_native_acl_getitem},
         {"tile_contraction", exec_acl_tile_contraction},
         {"reindex", exec_acl_reindex},

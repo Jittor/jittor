@@ -27,11 +27,13 @@
 #include "utils/str_utils.h"
 #include "aclnn/aclnn.h"
 #include "setitem_op_acl.h"
+#include "getitem_op_acl.h"
 
 namespace jittor
 {
     InplaceMaskedScatterOpRunner::InplaceMaskedScatterOpRunner() : BaseOpRunner("InplaceMaskedScatter")
     {
+        payload_copy = true;
     }
 
     void InplaceMaskedScatterOpRunner::executeOp(AclOpRegistry::const_iterator &it)
@@ -42,9 +44,16 @@ namespace jittor
         // Previously the base (x.clone()) was a write-only output whose copy was
         // an untracked dependency -> non-masked elements could read a stale
         // buffer (wrong, run-order-dependent results).
-        aclrtMemcpyAsync(out_[0]->mem_ptr, out_[0]->size,
-                         in_[0]->mem_ptr, in_[0]->size,
-                         ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
+        USER_CHECK(in_[0]->dtype() == out_[0]->dtype() && in_[2]->dtype() == out_[0]->dtype()
+                   && in_[1]->dtype() == ns_bool && in_[0]->shape == out_[0]->shape
+                   && in_[0]->is_contiguous() && out_[0]->is_contiguous())
+            << "Invalid ACL masked scatter input";
+        if (!out_[0]->num) return;
+        if (out_[0]->mem_ptr != in_[0]->mem_ptr) {
+            auto copied = aclrtMemcpyAsync(out_[0]->mem_ptr, out_[0]->size,
+                in_[0]->mem_ptr, in_[0]->size, ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
+            CHECK(copied == ACL_SUCCESS) << "Masked scatter base copy failed: " << copied;
+        }
         ret = aclnnInplaceMaskedScatterGetWorkspaceSize(outputTensors[0], inputTensors[1], inputTensors[2], &workspaceSize, &executor);
 
         launch(ret, aclnnInplaceMaskedScatter, true);
@@ -53,6 +62,7 @@ namespace jittor
 
     IndexPutImplOpRunner::IndexPutImplOpRunner() : BaseOpRunner("IndexPutImpl")
     {
+        payload_copy = true;
     }
 
     void IndexPutImplOpRunner::executeOp(AclOpRegistry::const_iterator &it)
@@ -65,20 +75,23 @@ namespace jittor
         // buffer out of order; on view write-through (`x[:] = result`) the
         // native setitem planner then correctly rejects the self-overlapping
         // copy.
-        CHECK(in_.size() >= 2);
-        CHECK(in_[0]->is_contiguous());
-        CHECK(in_[0]->size == out_[0]->size);
-        if (out_[0]->mem_ptr != in_[0]->mem_ptr)
-        {
-            const auto copied = aclrtMemcpyAsync(out_[0]->mem_ptr, out_[0]->size,
-                in_[0]->mem_ptr, in_[0]->size, ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
-            CHECK(copied == ACL_SUCCESS) << "IndexPutImpl base copy failed: " << copied;
+        USER_CHECK(in_.size() >= 3 && in_[0]->dtype() == out_[0]->dtype()
+                   && in_[1]->dtype() == out_[0]->dtype() && in_[0]->shape == out_[0]->shape
+                   && in_[0]->is_contiguous() && out_[0]->is_contiguous())
+            << "Invalid ACL IndexPut input";
+        if (!out_[0]->num) return;
+        for (size_t i = 2; i < in_.size(); ++i) {
+            const auto dt = in_[i]->dtype();
+            USER_CHECK(dt == ns_int32 || dt == ns_int64 || dt == ns_bool) << "Invalid ACL IndexPut dtype";
         }
-        USER_CHECK(inputTensors.size() > 2) << "ACL IndexPut requires at least one index";
-        auto indexTensorListInput = take_tensor_list(
-            aclCreateTensorList(inputTensors.data() + 2, inputTensors.size() - 2), inputTensors, 2);
+        auto indexTensorListInput = take_index_list(inputTensors, 2);
+        if (out_[0]->mem_ptr != in_[0]->mem_ptr) {
+            auto copied = aclrtMemcpyAsync(out_[0]->mem_ptr, out_[0]->size,
+                in_[0]->mem_ptr, in_[0]->size, ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
+            CHECK(copied == ACL_SUCCESS) << "IndexPut base copy failed: " << copied;
+        }
         ret = aclnnIndexPutImplGetWorkspaceSize(outputTensors[0], indexTensorListInput.get(),
-                                                inputTensors[1], false, true, &workspaceSize, &executor);
+            inputTensors[1], false, /*unsafe=*/false, &workspaceSize, &executor);
 
         launch(ret, aclnnIndexPutImpl, true);
         return;

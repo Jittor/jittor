@@ -44,13 +44,79 @@
 
 namespace jittor
 {
+    namespace
+    {
+        void check_index_payload(Var* x, Var* index, Var* out, int64_t axis, Var* src = nullptr)
+        {
+            USER_CHECK(index->dtype() == ns_int32 || index->dtype() == ns_int64)
+                << "ACL indexing requires int32 or int64 indices";
+            USER_CHECK(x->dtype() == out->dtype() && (!src || src->dtype() == x->dtype()))
+                << "ACL indexing payload dtype mismatch";
+            const int rank = x->shape.size();
+            USER_CHECK(axis >= -rank && axis < rank && rank <= 8) << "Invalid ACL indexing axis";
+            if (axis < 0) axis += rank;
+            USER_CHECK(!index->num || x->shape[axis] > 0) << "Cannot index an empty axis";
+        }
+    }
+
+    bool acquire_index_lanes(std::vector<aclTensor*>& pool, Var* v, aclTensor** tensor, bool write)
+    {
+        const bool pair = v->dtype() == ns_complex64;
+        const int rank = v->shape.size();
+        if (rank > 7 || !v->mem_ptr || v->num <= 0) return false;
+        if (pair) {
+            if (!acl_complex_layout(v, write)) return false;
+        } else {
+            if (write || (v->dtype() != ns_int32 && v->dtype() != ns_int64)) return false;
+            const int bytes = v->dtype() == ns_int32 ? 4 : 8;
+            if (v->dsize() != bytes || v->num > INT64_MAX / bytes || v->size != v->num * bytes
+                || v->storage_offset_bytes % bytes || reinterpret_cast<uintptr_t>(v->mem_ptr) % bytes
+                || (v->storage_strides.size() && v->storage_strides.size() != rank)) return false;
+            int64_t count = 1;
+            for (int i = 0; i < rank; ++i) {
+                if (v->shape[i] <= 0 || count > v->num / v->shape[i]) return false;
+                count *= v->shape[i];
+            }
+            if (count != v->num) return false;
+        }
+
+        const int64_t span = v->storage_span_bytes();
+        if (span <= 0 || span % v->dsize() || span > v->storage_capacity_bytes
+            || v->storage_offset_bytes > static_cast<size_t>(v->storage_capacity_bytes - span)
+            || reinterpret_cast<uintptr_t>(v->mem_ptr) > UINTPTR_MAX - (span - 1)) return false;
+        const int64_t storage = span / (pair ? 4 : v->dsize());
+        int64_t shape[8], strides[8];
+        for (int i = 0; i < rank; ++i) {
+            const int64_t stride = v->storage_stride(i);
+            if (stride < 0 || (pair && stride > INT64_MAX / 2)) return false;
+            shape[i] = v->shape[i];
+            strides[i] = pair ? 2 * stride : stride;
+        }
+        shape[rank] = 2;
+        strides[rank] = pair ? 1 : 0;
+        return AcquireAclTensorLayout(pool, shape, rank + 1, pair ? ACL_FLOAT : get_dtype(v->dtype()),
+                                      strides, ACL_FORMAT_ND, &storage, 1, v->mem_ptr, tensor)
+            == ACL_SUCCESS && *tensor;
+    }
+
     GatherOpRunner::GatherOpRunner() : BaseOpRunner("Gather")
     {
+        payload_copy = true;
     }
 
     void GatherOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto attr = dynamic_cast<GatherAttr *>(op_attr.get());
+        check_index_payload(in_[0], in_[1], out_[0], attr->dim);
+        USER_CHECK(in_[1]->shape == out_[0]->shape && in_[0]->shape.size() == in_[1]->shape.size())
+            << "Invalid ACL gather shape";
+        const int rank = in_[0]->shape.size();
+        const int axis = attr->dim < 0 ? attr->dim + rank : attr->dim;
+        for (int i = 0; i < rank; ++i) {
+            USER_CHECK(i == axis || in_[1]->shape[i] <= in_[0]->shape[i])
+                << "ACL gather index exceeds non-axis dimension";
+        }
+        if (!out_[0]->num) return;
         ret = aclnnGatherGetWorkspaceSize(inputTensors[0], attr->dim, inputTensors[1], outputTensors[0], &workspaceSize, &executor);
 
         launch(ret, aclnnGather, true);
@@ -59,11 +125,15 @@ namespace jittor
 
     IndexCopyOpRunner::IndexCopyOpRunner() : BaseOpRunner("IndexCopy")
     {
+        payload_copy = true;
     }
 
     void IndexCopyOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto attr = dynamic_cast<GatherAttr *>(op_attr.get());
+        check_index_payload(in_[0], in_[1], out_[0], attr->dim, in_[2]);
+        USER_CHECK(out_[0]->is_contiguous() && out_[0]->shape == in_[0]->shape)
+            << "ACL IndexCopy requires matching dense base storage";
         // Some CANN IndexCopy paths also update selfRef (observed for dim=0
         // on 310P). Own the copy explicitly when out != in; skip self-copy
         // for explicit in-place outputs.
@@ -82,6 +152,7 @@ namespace jittor
 
     ScatterOpRunner::ScatterOpRunner() : BaseOpRunner("Scatter")
     {
+        payload_copy = true;
     }
 
     namespace
@@ -129,6 +200,33 @@ namespace jittor
     void ScatterOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto attr = dynamic_cast<ScatterAttr *>(op_attr.get());
+        check_index_payload(in_[0], in_[1], out_[0], attr->axis, in_[2]);
+        USER_CHECK(in_[0]->shape == out_[0]->shape) << "ACL scatter base shape mismatch";
+        if (in_[0]->dtype() == ns_complex64 && attr->reduction != 0) {
+            const int rank = in_[0]->shape.size();
+            const int axis = attr->axis < 0 ? attr->axis + rank : attr->axis;
+            USER_CHECK(attr->reduction == 1 && in_[1]->shape.size() == rank
+                       && in_[1]->shape == in_[2]->shape) << "Invalid complex scatter-add";
+            for (int i = 0; i < rank; ++i) {
+                USER_CHECK(i == axis || in_[1]->shape[i] <= in_[0]->shape[i])
+                    << "Complex scatter index exceeds non-axis dimension";
+            }
+            if (!out_[0]->num) return;
+            auto& pool = scratch->descriptors;
+            ScopedRecycledTensor base{&pool}, index{&pool}, source{&pool}, out{&pool};
+            USER_CHECK(!out_[0]->shares_allocation_with(in_[0])
+                       && !out_[0]->shares_allocation_with(in_[1])
+                       && !out_[0]->shares_allocation_with(in_[2])
+                       && acquire_index_lanes(pool, in_[0], &base.tensor)
+                       && acquire_index_lanes(pool, in_[1], &index.tensor)
+                       && acquire_index_lanes(pool, in_[2], &source.tensor)
+                       && acquire_index_lanes(pool, out_[0], &out.tensor, true))
+                << "Invalid complex scatter-add storage";
+            ret = aclnnScatterGetWorkspaceSize(base.tensor, axis, index.tensor, source.tensor,
+                                               1, out.tensor, &workspaceSize, &executor);
+            launch(ret, aclnnScatter, true);
+            return;
+        }
         // Plain copy-scatter (reduction == 0) on 1-byte bool tensors is ~4.2x
         // faster in CANN when reinterpreted as 1-byte uint8 (zero casts/copies).
         if (attr->reduction == 0
@@ -200,11 +298,14 @@ namespace jittor
 
     IndexSelectOpRunner::IndexSelectOpRunner() : BaseOpRunner("IndexSelect")
     {
+        payload_copy = true;
     }
 
     void IndexSelectOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto attr = dynamic_cast<GatherAttr *>(op_attr.get());
+        check_index_payload(in_[0], in_[1], out_[0], attr->dim);
+        if (!out_[0]->num) return;
         ret = aclnnIndexSelectGetWorkspaceSize(
             inputTensors[0], attr->dim, inputTensors[1], outputTensors[0],
             &workspaceSize, &executor);
@@ -215,12 +316,42 @@ namespace jittor
     IndexSelectBackwardOpRunner::IndexSelectBackwardOpRunner()
         : BaseOpRunner("IndexSelectBackward")
     {
+        payload_copy = true;
     }
 
     void IndexSelectBackwardOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto attr = dynamic_cast<GatherAttr *>(op_attr.get());
-        aclScalar *alpha = index_add_unit_scalar(get_dtype(out_[0]->dtype()));
+        auto* source = in_.size() == 3 ? in_[2] : in_[0];
+        auto* dst = out_[0];
+        const bool pair = dst->dtype() == ns_complex64;
+        check_index_payload(dst, in_[1], dst, attr->dim, source);
+        const int rank = dst->shape.size();
+        const int axis = attr->dim < 0 ? attr->dim + rank : attr->dim;
+        auto& pool = scratch->descriptors;
+        ScopedRecycledTensor src_pair{&pool}, dst_pair{&pool};
+        if (pair) {
+            USER_CHECK(in_[1]->shape.size() == 1 && source->shape.size() == rank
+                       && dst->is_contiguous() && !dst->shares_allocation_with(source)
+                       && !dst->shares_allocation_with(in_[1]))
+                << "Invalid complex index-add layout";
+            for (int i = 0; i < rank; ++i) {
+                USER_CHECK(source->shape[i] == (i == axis ? in_[1]->num : dst->shape[i]))
+                    << "Complex index-add shape mismatch";
+            }
+            if (in_.size() == 3) {
+                USER_CHECK(in_[0]->dtype() == ns_complex64 && in_[0]->shape == dst->shape
+                           && (in_[0]->mem_ptr == dst->mem_ptr || !dst->shares_allocation_with(in_[0])))
+                    << "Invalid complex index-add base";
+            }
+            if (!dst->num) return;
+            USER_CHECK(acquire_index_lanes(pool, source, &src_pair.tensor)
+                       && acquire_index_lanes(pool, dst, &dst_pair.tensor, true))
+                << "Invalid complex index-add storage";
+        }
+        aclScalar *alpha = index_add_unit_scalar(pair ? ACL_FLOAT : get_dtype(dst->dtype()));
+        aclTensor* out = pair ? dst_pair.tensor : outputTensors[0];
+        aclTensor* src = pair ? src_pair.tensor : inputTensors[in_.size() == 3 ? 2 : 0];
         if (in_.size() == 3)
         {
             // Direct index_add: inputs: self(0), index(1), source(2); output: out(0).
@@ -235,17 +366,12 @@ namespace jittor
                     in_[0]->mem_ptr, in_[0]->size, ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
                 CHECK(copied == ACL_SUCCESS) << "IndexAdd base copy failed: " << copied;
             }
-            ret = aclnnIndexAddGetWorkspaceSize(
-                outputTensors[0], attr->dim, inputTensors[1], inputTensors[2],
-                alpha, outputTensors[0], &workspaceSize, &executor);
-            launch(ret, aclnnIndexAdd, true);
-            return;
+        } else {
+            // IndexSelect backward: inputs: dout(0), index(1); output: dx(0)
+            zeroOutput(0);
         }
-        // IndexSelect backward: inputs: dout(0), index(1); output: dx(0)
-        zeroOutput(0);
         ret = aclnnIndexAddGetWorkspaceSize(
-            outputTensors[0], attr->dim, inputTensors[1], inputTensors[0],
-            alpha, outputTensors[0], &workspaceSize, &executor);
+            out, axis, inputTensors[1], src, alpha, out, &workspaceSize, &executor);
         launch(ret, aclnnIndexAdd, true);
         return;
     }
@@ -345,9 +471,12 @@ namespace jittor
             return false;
         if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16
             && dt != ns_int32 && dt != ns_int64 && dt != ns_int16
-            && dt != ns_int8 && dt != ns_uint8 && dt != ns_bool)
+            && dt != ns_int8 && dt != ns_uint8 && dt != ns_bool && dt != ns_complex64)
             return false;
         if (dt == ns_bfloat16 && !acl_soc_supports_bfloat16())
+            return false;
+        if (dt == ns_complex64 && (!acl_complex_layout(x) || !acl_complex_layout(out, true)
+                || x->shares_allocation_with(out) || idx->shares_allocation_with(out)))
             return false;
         const NanoString idt = idx->dtype();
         if (idt != ns_int32 && idt != ns_int64)
@@ -366,9 +495,9 @@ namespace jittor
         const auto x_sh = make_shape(x);
         const auto idx_sh = make_shape(idx);
         const auto out_sh = make_shape(out);
-        const aclDataType x_acl_dt = get_dtype(x->dtype());
+        const aclDataType x_acl_dt = acl_payload_dtype(x);
         const aclDataType idx_acl_dt = get_dtype(idx->dtype());
-        const aclDataType out_acl_dt = get_dtype(out->dtype());
+        const aclDataType out_acl_dt = acl_payload_dtype(out);
 
         ScopedRecycledTensor x_t{&pool, nullptr};
         ScopedRecycledTensor idx_t{&pool, nullptr};

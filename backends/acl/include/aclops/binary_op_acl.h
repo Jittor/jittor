@@ -4,9 +4,21 @@
 
 namespace jittor
 {
+    const char *acl_complex_binary_error(NanoString op, const Var *a, const Var *b, const Var *out);
+    bool acquire_complex_binary(std::vector<aclTensor *> &pool, Var *a, Var *b, Var *out,
+                                aclTensor **x, aclTensor **y, aclTensor **z);
+    bool acquire_complex_unary(std::vector<aclTensor *> &pool, Var *a, Var *out,
+                               aclTensor **x, aclTensor **z);
+    aclScalar *acl_float_unit();
+
     struct BinaryOpRunner : public BaseOpRunner
     {
         BinaryOpRunner();
+        void setupInputDesc() override;
+        void setupOutputDesc() override;
+
+    private:
+        bool paired = false;
 
     protected:
         bool allowsFlattenedElementwise() const override { return true; }
@@ -28,6 +40,8 @@ namespace jittor
         alignas(8) char scalar_bytes[8] = {};
 
         BinaryScalarOpRunner();
+        void setupInputDesc() override;
+        void setupOutputDesc() override;
 
     protected:
         bool allowsFlattenedElementwise() const override { return true; }

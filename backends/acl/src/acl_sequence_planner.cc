@@ -893,13 +893,17 @@ namespace jittor
             {
                 Var *sv = sp == 1 ? bop->y : bop->x;
                 Var *tv = sp == 1 ? bop->x : bop->y;
+                const bool scale = tv->dtype() == ns_complex64 && sv->dtype() == ns_float32
+                    && bop->z->dtype() == ns_complex64
+                    && (bop->ns == ns_multiply || (sp == 1 && bop->ns == ns_divide));
                 const bool allow_mixed_pow_scalar = (bop->ns == ns_pow && sp == 1);
                 if (tv == sv || tv->shape != bop->z->shape
-                    || (!allow_mixed_pow_scalar && tv->dtype() != sv->dtype()))
+                    || (!scale && !allow_mixed_pow_scalar && tv->dtype() != sv->dtype()))
                     continue;
-                NanoString eff = ns_add;
+                NanoString eff = bop->ns;
+                const auto scalar_dtype = scale ? sv->dtype() : tv->dtype();
                 bool rev_scalar = false;
-                if (!scalar_binary_eff_ns(bop->ns, sp, tv->dtype(), bop->z->dtype(), eff, rev_scalar))
+                if (!scale && !scalar_binary_eff_ns(bop->ns, sp, tv->dtype(), bop->z->dtype(), eff, rev_scalar))
                     continue;
                 PropScalarConst svc = resolve_var_const(sv);
                 if (!svc.valid) continue;
@@ -913,24 +917,27 @@ namespace jittor
                 else
                 {
                     converted = convert_host_scalar_ptr(
-                        svc.bytes, svc.dtype, svc.dsize, tv->dtype(), fold.scalar_bytes);
+                        svc.bytes, svc.dtype, svc.dsize, scalar_dtype, fold.scalar_bytes);
                 }
                 if (converted)
                 {
                     if (eff == ns_pow)
                         fold.is_square = true;
                     else
-                        fold.is_identity = is_identity_scalar(eff, rev_scalar, tv->dtype(), fold.scalar_bytes);
+                        fold.is_identity = is_identity_scalar(eff, rev_scalar, scalar_dtype, fold.scalar_bytes);
                     fold.active = true;
                     fold.reverse_scalar = rev_scalar;
                     fold.tensor_port = 1 - sp;
                     fold.eff_ns = eff;
-                    fold.scalar_dtype = tv->dtype();
+                    fold.scalar_dtype = scalar_dtype;
                     scalar_folds[u] = fold;
                     break;
                 }
             }
             if (scalar_folds[u].active) continue;
+            // Keep both complex inputs intact. Only a real host scalar
+            // eligible for Muls/Divs above may bypass its tensor producer.
+            if (bop->z->dtype() == ns_complex64) continue;
             // Fold 2: internal 1-element BroadcastToOp -> BinaryOp
             for (int fp = 1; fp >= 0; --fp)
             {
