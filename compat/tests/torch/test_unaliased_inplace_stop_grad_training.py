@@ -128,3 +128,25 @@ def test_grad_enabled_requires_grad_alias_and_exported_ptr_decline_fastpath(devi
         exported.bernoulli_(1.0)
         assert exported.data_ptr() == ptr
         np.testing.assert_array_equal(exported.cpu().numpy(), np.ones((4, 4), dtype=np.float32))
+
+
+def test_grad_enabled_mutating_non_grad_buffer_after_trainable_read_raises(device):
+    """Mutating a non-grad tensor (lazy or materialized) after a trainable op
+    saves it for backward must still trigger PyTorch's inplace version error."""
+    with torch.enable_grad():
+        # 1. Lazy non-grad mask mutated via div_ after trainable multiply.
+        x1 = torch.randn((4, 4), device=device, requires_grad=True)
+        mask = x1.new_empty((4, 4)).bernoulli_(0.5)
+        y1 = x1 * mask
+        mask.div_(0.5)
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            y1.sum().backward()
+
+        # 2. Materialized non-grad buffer mutated via add_ after trainable multiply.
+        x2 = torch.randn((4, 4), device=device, requires_grad=True)
+        buf = torch.ones((4, 4), device=device)
+        buf.sync()
+        y2 = x2 * buf
+        buf.add_(1.0)
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            y2.sum().backward()

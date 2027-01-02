@@ -180,6 +180,7 @@ bool try_defer_unaliased_var_inplace(VarHolder* target, VarHolder* replacement,
     int update_readers = 0;
     for (auto* consumer : a->outputs()) {
         if (consumer == update) { ++update_readers; continue; }
+        if (!consumer->saved_storage_versions.empty()) return false;
         if (!indexed && fresh_result && (consumer->is_op(op_ids::reduce())
                 || consumer->is_op(op_ids::unary()) || consumer->is_op(op_ids::binary())))
             continue;
