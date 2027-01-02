@@ -96,11 +96,23 @@ class NamedOutputs(tuple):
                 base.append(name)
         return base
 
+    @property
+    def names(self):
+        return self._names
+
     def keys(self):
         return self._names
 
+    def values(self):
+        return tuple(self)
+
     def items(self):
         return tuple(zip(self._names, self))
+
+    def __contains__(self, item):
+        if isinstance(item, str) and item in self._index:
+            return True
+        return tuple.__contains__(self, item)
 
     def as_dict(self):
         return dict(zip(self._names, self))
@@ -504,6 +516,18 @@ def _resolve_index_mask(items, count, name_to_idx, field_name):
     return mask
 
 
+_CUDA_VEC_FIELD_NAMES = frozenset(("x", "y", "z", "w"))
+
+
+def _append_alias(lines, name, target, undef_cuda_vec_fields):
+    lines.append("@alias({}, {})".format(name, target))
+    # Avoid macro-clobbering CUDA uint3/dim3/vector members (.x/.y/.z/.w) such
+    # as threadIdx.x or blockIdx.y; @name(...), name_p, name_shape0, name_view,
+    # name_type, and name_dim remain fully defined.
+    if undef_cuda_vec_fields and name in _CUDA_VEC_FIELD_NAMES:
+        lines.append("#undef {}".format(name))
+
+
 def _build_alias_header(
     input_names,
     user_output_names,
@@ -513,16 +537,19 @@ def _build_alias_header(
     has_grad_src,
     effective_multi_grad,
     in_mask_val,
+    undef_cuda_vec_fields=False,
 ):
     fwd_lines = []
     if input_names:
         for i, name in enumerate(input_names):
-            fwd_lines.append("@alias({}, in{})".format(name, i))
+            _append_alias(fwd_lines, name, "in{}".format(i), undef_cuda_vec_fields)
     if user_output_names:
         for i, name in enumerate(user_output_names):
-            fwd_lines.append("@alias({}, out{})".format(name, i))
+            _append_alias(fwd_lines, name, "out{}".format(i), undef_cuda_vec_fields)
     for j, name in enumerate(scratch_names):
-        fwd_lines.append("@alias({}, out{})".format(name, n_user_outputs + j))
+        _append_alias(
+            fwd_lines, name, "out{}".format(n_user_outputs + j), undef_cuda_vec_fields
+        )
 
     if not fwd_lines:
         return ""
@@ -546,9 +573,13 @@ def _build_alias_header(
         for i, name in enumerate(input_names):
             if use_pin:
                 if (in_mask_val >> i) & 1:
-                    bwd_lines.append("@alias({}, pin{})".format(name, i))
+                    _append_alias(
+                        bwd_lines, name, "pin{}".format(i), undef_cuda_vec_fields
+                    )
             else:
-                bwd_lines.append("@alias({}, in{})".format(name, i))
+                _append_alias(
+                    bwd_lines, name, "in{}".format(i), undef_cuda_vec_fields
+                )
 
     bwd_body = "\n".join(bwd_lines) if bwd_lines else " "
     fwd_body = "\n".join(fwd_lines)
@@ -1237,7 +1268,7 @@ def _enhanced_code_call(orig_code, *args, **kwargs):
             return _wrap_return(user_outs, return_kind, user_output_names)
     else:
         # Inject @alias directives and debug header into cpu_header / cuda_header.
-        alias_header = _build_alias_header(
+        cpu_alias_header = _build_alias_header(
             input_names=input_names,
             user_output_names=user_output_names,
             scratch_names=scratch_names,
@@ -1246,21 +1277,32 @@ def _enhanced_code_call(orig_code, *args, **kwargs):
             has_grad_src=has_grad_src,
             effective_multi_grad=effective_multi_grad,
             in_mask_val=in_mask_val,
+            undef_cuda_vec_fields=False,
+        )
+        cuda_alias_header = _build_alias_header(
+            input_names=input_names,
+            user_output_names=user_output_names,
+            scratch_names=scratch_names,
+            n_in=len(in_vars),
+            n_user_outputs=n_user_outputs,
+            has_grad_src=has_grad_src,
+            effective_multi_grad=effective_multi_grad,
+            in_mask_val=in_mask_val,
+            undef_cuda_vec_fields=True,
         )
         debug_prefix = (
             "#ifndef JT_CODE_DEBUG\n#define JT_CODE_DEBUG 1\n#endif\n"
             if debug_kw
             else ""
         )
-        combined_prefix = debug_prefix + alias_header
 
         eff_cpu_header = (
-            _prepend_header_prefix(combined_prefix, cpu_header_str)
+            _prepend_header_prefix(debug_prefix + cpu_alias_header, cpu_header_str)
             if (cpu_src_str or cpu_grad_list)
             else cpu_header_str
         )
         eff_cuda_header = (
-            _prepend_header_prefix(combined_prefix, cuda_header_str)
+            _prepend_header_prefix(debug_prefix + cuda_alias_header, cuda_header_str)
             if (cuda_src_str or cuda_grad_list)
             else cuda_header_str
         )

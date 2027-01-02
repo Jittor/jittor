@@ -6852,10 +6852,24 @@ static bool nvrtc_analyze_code_source(
                 reason = "flat path requires empty header, single float32 output, float32 inputs, out0->num, and data[...]";
                 return false;
             }
-        } else if (src_nocomment.find('@') != std::string::npos
-                || hdr_nocomment.find('@') != std::string::npos) {
-            reason = "flat kernel cannot use @ macros without @ARGS_DEF";
-            return false;
+        } else {
+            // Flat kernels cannot use @ macros in cuda_src, nor non-@alias macros in cuda_header.
+            // Allow @alias(...) in cuda_header so CodeOp::grad() auto-injected @alias(dout, ...)
+            // headers qualify seamlessly for Auto-NVRTC.
+            bool has_disallowed_at = (src_nocomment.find('@') != std::string::npos);
+            if (!has_disallowed_at) {
+                for (size_t pos = hdr_nocomment.find('@'); pos != std::string::npos;
+                        pos = hdr_nocomment.find('@', pos + 1)) {
+                    if (hdr_nocomment.compare(pos, 7, "@alias(") != 0) {
+                        has_disallowed_at = true;
+                        break;
+                    }
+                }
+            }
+            if (has_disallowed_at) {
+                reason = "flat kernel cannot use @ macros without @ARGS_DEF";
+                return false;
+            }
         }
     } else if (!has_standalone_token(src_nocomment, "@ARGS")) {
         reason = "cuda_src defines @ARGS_DEF but does not pass @ARGS";
@@ -6885,10 +6899,10 @@ static bool nvrtc_analyze_code_source(
     static const char* kArgsDefMark = "\n__JT_NVRTC_ARGS_DEF_9F2A__\n";
     std::string macro_tpl = R"JTMACRO(
 @for(i, 0, IN_SIZE,
-    @define(in@i@@_stride@{in@i@@_dim-1},1)
+    @if(in@i@@_dim>0,@define(in@i@@_stride@{in@i@@_dim-1},1))
 )
 @for(i, 0, OUT_SIZE,
-    @define(out@i@@_stride@{out@i@@_dim-1},1)
+    @if(out@i@@_dim>0,@define(out@i@@_stride@{out@i@@_dim-1},1))
 )
 @define(ARGS_DEF, @for(i, 0, IN_SIZE, @( in@i@@_type* __restrict__ in@i@@_p, @for(j, 0, in@i@@_dim, @(index_t in@i@@_shape@j,)))) @for(i, 0, OUT_SIZE, @( out@i@@_type* __restrict__ out@i@@_p, @for(j, 0, out@i@@_dim, @(index_t out@i@@_shape@j,)))) int __tmp)
 @define(ARGS, @for(i, 0, IN_SIZE, @( in@i@@_p, @for(j, 0, in@i@@_dim, @(in@i@@_shape@j,)))) @for(i, 0, OUT_SIZE, @( out@i@@_p, @for(j, 0, out@i@@_dim, @(out@i@@_shape@j,)))) 0)

@@ -1944,6 +1944,7 @@ include src/ops/composite/strided_view_op.cc
 include src/ops/composite/strided_view_op.h
 include src/ops/composite/tape_op.cc
 include src/ops/composite/tape_op.h
+include src/ops/composite/tensor_view.h
 include src/ops/composite/transpose_op.cc
 include src/ops/composite/transpose_op.h
 include src/ops/composite/tvm_ffi_launch_op.cc

@@ -178,7 +178,7 @@ def test_detect_and_prepare_nvrtc_kernel_source():
 
 def test_cuda_kernel_dsl_helpers():
     # NamedOutputs behavior
-    nout = NamedOutputs([10, 20], ["y", "z"])
+    nout = NamedOutputs(["y", "z"], [10, 20])
     assert isinstance(nout, tuple)
     a, b = nout
     assert (a, b) == (10, 20)
@@ -782,13 +782,13 @@ def test_cuda_nvrtc_prelude_fp16_bf16_ops_and_tensor_view():
             params=[a_np.size],
         )
         # Expected:
-        # i=0: -2 < 1 -> -1
+        # i=0: -2 < 1 -> -1.0 -> (<= 100.0) /= 2.0 -> -0.5
         # i=1: 0.5 < 2.5 -> 3.0 -> *2/2 = 3.0
         # i=2: 3 > 1 -> 2.0 -> *2/2 = 2.0
         # i=3: 4 == 4 -> 4.0 -> *2/2 = 4.0
         # i=4: -1.5 > -3 -> 1.5 -> *2/2 = 1.5
         # i=5: 2 == 2 -> 2.0 -> *2/2 = 2.0
-        exp_fp16 = np.array([-1.0, 3.0, 2.0, 4.0, 1.5, 2.0], dtype=np.float32)
+        exp_fp16 = np.array([-0.5, 3.0, 2.0, 4.0, 1.5, 2.0], dtype=np.float32)
         np.testing.assert_allclose(y_fp16.float32().numpy(), exp_fp16, rtol=1e-2, atol=1e-2)
 
         # 2. bfloat16 comparison (<, >) and compound (+=, *=)

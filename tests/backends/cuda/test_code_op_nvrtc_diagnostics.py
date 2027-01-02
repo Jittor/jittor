@@ -161,8 +161,8 @@ def test_explain_source_disallowed_constructs(construct, snippet):
 
 
 def test_explain_source_host_launch_and_args_failures():
-    # 1. Multi-statement host launch (leading local variable)
-    multi_stmt = """
+    # 1a. Simple host local integer variable is now eligible for Auto-NVRTC
+    simple_local = """
     __global__ static void multi_k(@ARGS_DEF) {
         @PRECALC
         int i = threadIdx.x + blockIdx.x * blockDim.x;
@@ -170,6 +170,21 @@ def test_explain_source_host_launch_and_args_failures():
     }
     int n = in0_shape0;
     multi_k<<<(n + 255) / 256, 256>>>(@ARGS);
+    """
+    backend, reason = _explain_source(simple_local)
+    assert backend == "nvrtc"
+    assert reason == ""
+
+    # 1b. Unsupported host mutation statement before launch falls back to nvcc
+    multi_stmt = """
+    __global__ static void multi_mut_k(@ARGS_DEF) {
+        @PRECALC
+        int i = threadIdx.x + blockIdx.x * blockDim.x;
+        if (i < in0_shape0) @out0(i) = @in0(i);
+    }
+    int n = in0_shape0;
+    n += 1;
+    multi_mut_k<<<(n + 255) / 256, 256>>>(@ARGS);
     """
     backend, reason = _explain_source(multi_stmt)
     assert backend == "nvcc"

@@ -53,60 +53,7 @@ def _jt():
     return _JT
 
 
-class NamedOutputs(tuple):
-    """Tuple of output Vars with attribute (``out.y``) and key (``out["y"]``) access."""
-
-    def __new__(cls, values, names):
-        vals = tuple(values)
-        names_t = tuple(names)
-        if len(vals) != len(names_t):
-            raise ValueError(
-                f"NamedOutputs values/names length mismatch ({len(vals)} vs {len(names_t)})"
-            )
-        obj = super(NamedOutputs, cls).__new__(cls, vals)
-        obj._names = names_t
-        obj._index = {name: idx for idx, name in enumerate(names_t)}
-        return obj
-
-    @property
-    def names(self):
-        return self._names
-
-    def keys(self):
-        return self._names
-
-    def values(self):
-        return tuple(self)
-
-    def items(self):
-        return tuple(zip(self._names, self))
-
-    def as_dict(self):
-        return dict(zip(self._names, self))
-
-    def __getitem__(self, key):
-        if isinstance(key, str):
-            if key not in self._index:
-                raise KeyError(key)
-            return tuple.__getitem__(self, self._index[key])
-        return tuple.__getitem__(self, key)
-
-    def __contains__(self, item):
-        if isinstance(item, str) and item in self._index:
-            return True
-        return tuple.__contains__(self, item)
-
-    def __getattr__(self, name):
-        index = object.__getattribute__(self, "_index")
-        if name in index:
-            return tuple.__getitem__(self, index[name])
-        raise AttributeError(
-            f"{type(self).__name__!r} object has no output named {name!r}"
-        )
-
-    def __repr__(self):
-        fields = ", ".join(f"{k}={v!r}" for k, v in zip(self._names, self))
-        return f"NamedOutputs({fields})"
+from .code_user_api import NamedOutputs
 
 
 # ---------------------------------------------------------------------------
@@ -952,7 +899,7 @@ def _make_cuda_kernel_dsl_function():
                 self._saved_outputs = user_outs[0]
                 return user_outs[0]
             if self._output_names is not None:
-                self._saved_outputs = NamedOutputs(user_outs, self._output_names)
+                self._saved_outputs = NamedOutputs(self._output_names, user_outs)
             else:
                 self._saved_outputs = tuple(user_outs)
             return tuple(user_outs)
@@ -1129,7 +1076,7 @@ def run_cuda_kernel_code(
     if output_mode == "single":
         return raw_outs[0]
     if output_mode == "named":
-        return NamedOutputs(raw_outs, output_names)
+        return NamedOutputs(output_names, raw_outs)
     return tuple(raw_outs)
 
 

@@ -248,11 +248,15 @@ jittor.code jittor.compile_code jittor.ops.code	cuda_grad_src	按输入顺序排
 jittor.code jittor.compile_code jittor.ops.code	cuda_header	设备端编译所需的头文件引用和辅助声明。	Includes and helper declarations for device compilation.
 jittor.code jittor.compile_code jittor.ops.code	cuda_src	设备端前向计算及其启动逻辑的源码字符串。	Source string for the device forward computation and its launch logic.
 jittor.code jittor.ops.code	data	以字符串为键、数值为值的运行时参数字典。	Dictionary of numeric runtime parameters keyed by strings.
+jittor.code jittor.compile_code jittor.ops.code	debug	启用逐轴越界检查与调试诊断模式。	Enable per-axis bounds checking and debug diagnostics.
 jittor.code jittor.compile_code jittor.ops.code	defines	以映射或名称序列传入的预处理器宏定义，转换为 -D 编译选项。	Preprocessor macro definitions as a mapping or name sequence, formatted into -D compiler flags.
 jittor.code jittor.ops.code	dtype	输出元素类型名，须与源码写入的值匹配。	Output dtype name matching the values written by the code.
 jittor.code jittor.compile_code jittor.ops.code	flags	附加到该算子编译命令的编译器选项字符串或字符串序列。	Additional compiler flag string or sequence of flag strings applied to this operator.
+jittor.code jittor.compile_code jittor.ops.code	grad_fn	可选的 Python 反向回调函数，支持混合普通算子与高阶微分。	Optional Python backward callback supporting differentiable ops and higher-order derivatives.
 jittor.code jittor.compile_code jittor.ops.code	include_dirs	附加的头文件搜索路径序列，转换为 -I 编译选项。	Additional header search directories formatted into -I compiler flags.
-jittor.code jittor.ops.code	inputs	输入 Var 列表，其顺序决定源码中 in0、in1 等编号。	List of input Vars whose order determines the in0, in1 and subsequent indices in the code.
+jittor.code jittor.ops.code	inputs	输入 Var 列表或具名输入字典，具名时自动生成对应的 @alias 与视图。	List of input Vars or a name-to-Var dict that automatically defines matching @alias and TensorView bindings.
+jittor.code jittor.ops.code	params	按 Python 类型自动注入的类型化运行时标量参数字典（支持无损 64 位整数），不触发重编译。	Dictionary of typed runtime scalar parameters (including bit-exact 64-bit integers) injected without recompilation.
+jittor.code jittor.ops.code	scratch	临时工作区张量规格字典或序列，执行期自动分配且不返回给调用方。	Temporary scratch buffer specs allocated for op execution and stripped from returned outputs.
 jittor.code jittor.ops.code	shape	单个输出的各轴长度组成的元组。	Tuple of dimension sizes for a single output.
 jittor.compile_code	@note	cpu_src 和 cuda_src 至少提供一项。每次调用传入的标量数量应覆盖所有已声明的名称。	Supply at least one of cpu_src and cuda_src. Each call must supply enough scalars for all declared names.
 jittor.compile_code	@return	返回可重复调用的 CompiledCodeHandle。调用时提供输出形状、类型、输入序列和可选的 scalars、data，得到单个或多个 Var。	Returns a reusable CompiledCodeHandle. Call it with output shapes, dtypes, inputs and optional scalars and data to produce one or more Vars.

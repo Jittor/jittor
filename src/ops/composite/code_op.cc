@@ -1247,7 +1247,9 @@ void CodeOp::jit_prepare(JK& jk) {
 #else // JIT
 
 @if(@is_def(__JT_CODE_DEBUG),
+#ifndef JT_CODE_DEBUG
 #define JT_CODE_DEBUG 1
+#endif
 )
 #include "ops/composite/tensor_view.h"
 

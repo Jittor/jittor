@@ -228,6 +228,7 @@ MultiplicativeLR	每步用函数返回的倍数调整当前学习率。	Multiply
 MultivariateNormal	用均值向量和协方差结构描述相关的连续变量。	Model correlated values with a mean vector and covariance structure.
 NAdam	将 Nesterov 动量引入 Adam。	Combine Nesterov momentum with Adam.
 NLLLoss nll_loss	按目标类别选取负对数概率。	Select negative log probabilities for target classes.
+NamedOutputs	具名 jt.code 输出元组，支持解包、属性与键名访问。	Named tuple of jt.code output Vars supporting unpacking, attribute, and key access.
 NanoString	核心用于表示类型和操作名的紧凑字符串。	Compact internal string for types and operations.
 NanoVector	核心存储形状和维度的小型向量。	Compact internal vector of dimensions or shapes.
 NegativeBinomial	用负二项分布描述离散计数。	Model discrete counts with a negative binomial law.

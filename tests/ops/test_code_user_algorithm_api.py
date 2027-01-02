@@ -1038,6 +1038,104 @@ class TestCodeUserAlgorithmAPI:
             assert idx_kernel < idx_param_decl < idx_line10 < idx_launch
             del out
 
+    def test_cross_module_named_tensor_view_and_debug_oob(self):
+        with jt.flag_scope(use_cuda=0):
+            x_np = np.arange(12, dtype=np.float32).reshape(3, 4)
+            x = jt.array(x_np)
+            # Named inputs/outputs expose x_view and y_view via @alias + TensorView
+            res = jt.code(
+                outputs={"y": (x.shape, x.dtype)},
+                inputs={"x": x},
+                cpu_src="""
+                    for (int i = 0; i < x_view.size(0); ++i)
+                        for (int j = 0; j < x_view.size(1); ++j)
+                            y_view(i, j) = x_view(i, j) * 2.0f + 1.0f;
+                """,
+            )
+            assert isinstance(res, jt.NamedOutputs)
+            np.testing.assert_allclose(res.y.numpy(), x_np * 2.0 + 1.0)
+
+            # debug=True catches out-of-bounds @x(...) and x_view(...) on CPU
+            with pytest.raises(Exception, match="out of bounds"):
+                jt.code(
+                    outputs={"y": (x.shape, x.dtype)},
+                    inputs={"x": x},
+                    debug=True,
+                    cpu_src="""
+                        for (int i = 0; i <= x_shape0; ++i)
+                            @y(i, 0) = @x(i, 0);
+                    """,
+                ).y.sync()
+
+            with pytest.raises(Exception, match="out of bounds"):
+                jt.code(
+                    like=x,
+                    inputs={"x": x},
+                    debug=True,
+                    cpu_src="""
+                        out0_view(0, 0) = x_view(0, x_view.size(1));
+                    """,
+                ).sync()
+
+    def test_cross_module_jt_code_cuda_kernel_with_scratch_params_and_grad_fn(self):
+        from _helpers import capability as _test_capability
+        if not _test_capability.check_accelerator("cuda", backend=jt).enabled:
+            pytest.skip("requires CUDA")
+        if not jt.core._nvrtc_stats()[0]:
+            pytest.skip("requires NVRTC")
+
+        kernel_src = r"""
+        __global__ void scaled_cube_with_scratch(
+            const float* __restrict__ x,
+            float* __restrict__ y,
+            float* __restrict__ tmp,
+            float scale,
+            int64_t n
+        ) {
+            int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+            if (i < n) {
+                float v = x[i];
+                tmp[i] = v * v;
+                y[i] = scale * tmp[i] * v;
+            }
+        }
+        """
+
+        def bwd(saved_inputs, saved_outputs, dy):
+            (x_in,) = saved_inputs
+            return 3.0 * 2.5 * x_in * x_in * dy
+
+        with jt.flag_scope(use_cuda=1):
+            x_np = np.linspace(-2.0, 2.0, 129, dtype=np.float32)
+            x = jt.array(x_np)
+            y = jt.code(
+                like=x,
+                inputs={"x": x},
+                scratch={"tmp": (x.shape, x.dtype)},
+                params={"scale": ("f32", 2.5), "n": ("i64", x_np.size)},
+                cuda_kernel=kernel_src,
+                launch="1d",
+                grad_fn=bwd,
+            )
+            np.testing.assert_allclose(y.numpy(), 2.5 * (x_np ** 3), rtol=1e-5, atol=1e-5)
+            g1 = jt.grad(y.sum(), x)
+            np.testing.assert_allclose(g1.numpy(), 7.5 * (x_np ** 2), rtol=1e-5, atol=1e-5)
+            g2 = jt.grad(g1.sum(), x)
+            np.testing.assert_allclose(g2.numpy(), 15.0 * x_np, rtol=1e-5, atol=1e-5)
+
+            # Named outputs through jt.code(..., cuda_kernel=...) returns jt.NamedOutputs
+            named = jt.code(
+                outputs={"y": (x.shape, x.dtype)},
+                inputs={"x": x},
+                scratch={"tmp": (x.shape, x.dtype)},
+                params={"scale": ("f32", 2.0), "n": ("i64", x_np.size)},
+                cuda_kernel=kernel_src,
+                launch="1d",
+            )
+            assert isinstance(named, jt.NamedOutputs)
+            assert named.keys() == ("y",)
+            np.testing.assert_allclose(named.y.numpy(), 2.0 * (x_np ** 3), rtol=1e-5, atol=1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()
