@@ -299,6 +299,14 @@ def _execute_with_true_fsdp(module, orig_execute, *args, api, **kwargs):
         setattr(state, "true_fsdp_execute_depth", depth)
 
 
+def _meta_shard_var(numel, dtype):
+    """Construct a storage-free meta leaf for deferred FSDP2 materialization."""
+    factory = getattr(jt.core, "meta_empty", None)
+    if factory is None:
+        raise RuntimeError("genuine meta tensors require a matching Jittor Core with meta_empty")
+    return factory([int(numel)], _jittor_dtype_name(dtype)).stop_grad()
+
+
 def _init_true_fsdp_state_impl(module, state, params, *, world_size, rank, flat, api, shard_dim0=False):
     common = api.common
     if getattr(state, "true_fsdp_initialized", False):
@@ -306,11 +314,18 @@ def _init_true_fsdp_state_impl(module, state, params, *, world_size, rank, flat,
     state.true_fsdp_module = module
     ws = world_size
     entries = []
-    flat = bool(flat and params and len({
-        _jittor_dtype_name(param.dtype) for _, _, _, param in params}) == 1)
+    meta_flags = [bool(getattr(param, "_is_meta", False)) for _, _, _, param in params]
+    any_meta = any(meta_flags)
+    all_meta = bool(params) and all(meta_flags)
+    flat = bool(
+        flat
+        and params
+        and (not any_meta or all_meta)
+        and len({_jittor_dtype_name(param.dtype) for _, _, _, param in params}) == 1
+    )
     local_parts = []
     offset = 0
-    for name, owner, attr, param in params:
+    for (name, owner, attr, param), is_meta in zip(params, meta_flags):
         shape = tuple(int(x) for x in param.shape)
         numel = common._param_numel(param)
         if (shard_dim0 or flat) and shape and shape[0]:
@@ -320,8 +335,6 @@ def _init_true_fsdp_state_impl(module, state, params, *, world_size, rank, flat,
         else:
             shard_numel = common._ceil_div(numel, ws)
         padded_numel = shard_numel * ws
-        padded = common._pad_flat(common._flatten_var(param), padded_numel)
-        local = common._slice_flat(padded, rank * shard_numel, shard_numel)
         entry = common.StateRecord(
             name=name, owner=owner, attr=attr, shape=shape, dtype=param.dtype,
             numel=numel, padded_numel=padded_numel, shard_numel=shard_numel,
@@ -331,9 +344,17 @@ def _init_true_fsdp_state_impl(module, state, params, *, world_size, rank, flat,
         if flat:
             entry.flat_offset = offset
             offset += shard_numel
-            local_parts.append(local)
+            if not is_meta:
+                padded = common._pad_flat(common._flatten_var(param), padded_numel)
+                local_parts.append(common._slice_flat(padded, rank * shard_numel, shard_numel))
         else:
-            local = _materialize_initial_shard(local)
+            if is_meta:
+                local = _meta_shard_var(shard_numel, param.dtype)
+            else:
+                padded = common._pad_flat(common._flatten_var(param), padded_numel)
+                local = _materialize_initial_shard(
+                    common._slice_flat(padded, rank * shard_numel, shard_numel)
+                )
             entry.shard = api._mark_fsdp_param_var(local, state, entry, "shard")
             if entry.requires_grad:
                 local.start_grad()
@@ -345,7 +366,11 @@ def _init_true_fsdp_state_impl(module, state, params, *, world_size, rank, flat,
     state.true_fsdp_unsharded = False
     state.true_fsdp_flat = flat
     if flat:
-        flat_shard = _materialize_initial_shard(jt.concat(local_parts, dim=0))
+        flat_shard = (
+            _meta_shard_var(offset, params[0][3].dtype)
+            if all_meta
+            else _materialize_initial_shard(jt.concat(local_parts, dim=0))
+        )
         state.true_fsdp_flat_total_numel = sum(e.numel for e in entries)
         state.true_fsdp_flat_padded_numel = offset * ws
         state.true_fsdp_flat_shard_numel = offset
