@@ -810,6 +810,7 @@ static bool is_pure_reduce_init_kernel(KernelIR* init_func,
 void AtomicTunerPass::run() {
     auto parallel = op->get_loop_option("parallel");
     bool is_cuda = op->executes_on_accelerator();
+    bool is_strict_cuda = op->execution_backend() == BackendId::Cuda;
     if (is_cuda) parallel = 1;
     if (!parallel) return;
     vector<vector<int>> loop_orders;
@@ -902,6 +903,25 @@ void AtomicTunerPass::run() {
                             target_pos = j;
                         }
                     apply_tune = target_pos > 0 && loop_orders[fi][target_pos - 1] < target_tn;
+                }
+                // Fused kernels can decline the ordinary atomic tuner because
+                // their elementwise nest is larger than the reduction heuristic.
+                // Still schedule a pure outer-axis column reduction through the
+                // same capped thread budget.
+                if (!apply_tune && is_strict_cuda && loop_orders[fi].size() >= 2) {
+                    bool outer_axis_reduce = false;
+                    bool mixed_axis = false;
+                    for (auto fused_op : op->ops) {
+                        auto* fused_reduce = dynamic_cast<ReduceOp*>(fused_op);
+                        if (!fused_reduce) continue;
+                        outer_axis_reduce = true;
+                        if (fused_reduce->reduce_mask != 1) mixed_axis = true;
+                    }
+                    if (outer_axis_reduce && !mixed_axis) {
+                        target_pos = (int)loop_orders[fi].size() - 1;
+                        target_tn = loop_orders[fi][target_pos];
+                        apply_tune = true;
+                    }
                 }
                 if (apply_tune) {
                     vector<string> prev_tns;
@@ -1182,8 +1202,27 @@ void AtomicTunerPass::run() {
                             int n_reduce = 0;
                             for (auto o : op->ops)
                                 if (o->type() == OpType::reduce) n_reduce++;
-                            if ((int)op->ops.size() <= n_reduce * 3)
+                            // Long CUDA column reductions need the cap even when
+                            // fused elementwise work makes the kernel larger than
+                            // the reduction-dominated heuristic below.  In particular,
+                            // SIREN's eight-op cos/mul/reduce kernel otherwise keeps
+                            // 2,048 reduction writers per column.
+                            bool column_reduce = is_strict_cuda && !range_product.empty() && !inner_range.empty();
+                            bool saw_reduce = false;
+                            for (auto fused_op : op->ops) {
+                                auto* fused_reduce = dynamic_cast<ReduceOp*>(fused_op);
+                                if (!fused_reduce) continue;
+                                saw_reduce = true;
+                                if (fused_reduce->reduce_mask != 1)
+                                    column_reduce = false;
+                            }
+                            column_reduce = column_reduce && saw_reduce;
+                            if (column_reduce) {
+                                rvalue = "((" + range_product + ")<=256 && (" + inner_range +
+                                    ")>=8192)?std::min(" + rvalue + ",65536):" + rvalue;
+                            } else if ((int)op->ops.size() <= n_reduce * 3) {
                                 rvalue = "((" + range_product + ")<=256)?std::max(" + rvalue + "/2,65536):" + rvalue;
+                            }
                         }
                     }
                 }

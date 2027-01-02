@@ -148,6 +148,7 @@ using CUfunction = void*;
 using CUstream = void*;
 using CUcontext = void*;
 using CUdevice = int;
+using CUdeviceptr = unsigned long long;
 constexpr CUresult CUDA_SUCCESS = 0;
 constexpr int CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75;
 constexpr int CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76;
@@ -180,6 +181,7 @@ struct NvrtcApi {
                                unsigned int, unsigned int, unsigned int,
                                unsigned int, unsigned int, unsigned int,
                                unsigned int, CUstream, void**, void**) = nullptr;
+    CUresult (*cuMemsetD32Async)(CUdeviceptr, unsigned int, size_t, CUstream) = nullptr;
     CUresult (*cuCtxGetCurrent)(CUcontext*) = nullptr;
     CUresult (*cuCtxPushCurrent)(CUcontext) = nullptr;
     CUresult (*cuCtxPopCurrent)(CUcontext*) = nullptr;
@@ -218,6 +220,7 @@ static NvrtcApi& nvrtc_api() {
             return;
         }
         load_cu(api->cuModuleUnload, "cuModuleUnload");
+        load_cu(api->cuMemsetD32Async, "cuMemsetD32Async");
         if (!load_cu(api->cuCtxPushCurrent, "cuCtxPushCurrent_v2"))
             load_cu(api->cuCtxPushCurrent, "cuCtxPushCurrent");
         if (!load_cu(api->cuCtxPopCurrent, "cuCtxPopCurrent_v2"))
@@ -1710,7 +1713,8 @@ extern "C" __global__ __launch_bounds__(256) void jittor_nvrtc_kernel(
     if (plan.column_write_through) {
         // Lanes cover consecutive columns. A warp owns every eighth row
         // and writes the full-resolution value directly from the register
-        // used for the partial sum. No initialization pass or atomics.
+        // used for the partial sum. Uses direct write when gridDim.y==1,
+        // or stream-ordered zeroing + bounded atomicAdd for 2D split-K.
         ss << R"CUDA(
     __shared__ float partial[8][32];
     unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -1718,7 +1722,9 @@ extern "C" __global__ __launch_bounds__(256) void jittor_nvrtc_kernel(
         unsigned row = col + lane;
         float sum = 0.f;
         if (row < num) {
-            for (unsigned j = warp; j < inner; j += 8) {
+            unsigned j_start = blockIdx.y * 8 + warp;
+            unsigned j_step = gridDim.y * 8;
+            for (unsigned j = j_start; j < inner; j += j_step) {
                 unsigned i = j*num + row;
 )CUDA";
         coords(true);
@@ -1733,7 +1739,8 @@ extern "C" __global__ __launch_bounds__(256) void jittor_nvrtc_kernel(
         if (!warp && row < num) {
             #pragma unroll
             for (int w = 1; w < 8; ++w) sum += partial[w][lane];
-            out0[row] = sum;
+            if (gridDim.y == 1) out0[row] = sum;
+            else atomicAdd(&out0[row], sum);
         }
         __syncthreads();
     }
@@ -3783,6 +3790,43 @@ void nvrtc_fused_entry(Op* op) {
 #else
     auto& api = nvrtc_api();
     unsigned gy = 1;
+    if (plan.column_write_through && grid < 128 && inner >= 1024 &&
+        plan.outputs[0].dtype == NvrtcDType::F32 && api.cuMemsetD32Async && num > 0) {
+        const size_t out0_bytes = static_cast<size_t>(num) * sizeof(float);
+        const Var* out0_var = fop->vars[plan.outputs[0].fop_var_idx].var;
+        const int64 out0_span = out0_var ? out0_var->storage_span_bytes() : -1;
+        const uintptr_t out0_begin = reinterpret_cast<uintptr_t>(out_ptrs[0]);
+        const uintptr_t out0_end = out0_begin > UINTPTR_MAX - out0_bytes
+            ? UINTPTR_MAX : out0_begin + out0_bytes;
+        auto overlaps_out0 = [&](const Var* v, void* ptr) {
+            if (!v) return true;
+            if (!out0_bytes || v->num == 0) return false;
+            const int64 span = v->storage_span_bytes();
+            if (span < 0) return true;
+            const size_t bytes = static_cast<size_t>(span);
+            if (!bytes) return false;
+            const uintptr_t begin = reinterpret_cast<uintptr_t>(ptr);
+            const uintptr_t end = begin > UINTPTR_MAX - bytes ? UINTPTR_MAX : begin + bytes;
+            return out0_begin < end && begin < out0_end;
+        };
+        bool aliases = !out0_var || !out0_var->is_contiguous() ||
+            out0_span < 0 || static_cast<size_t>(out0_span) != out0_bytes;
+        for (size_t k = 0; k < plan.inputs.size() && !aliases; ++k)
+            aliases |= overlaps_out0(fop->vars[plan.inputs[k].fop_var_idx].var, in_ptrs[k]);
+        for (size_t k = 1; k < plan.outputs.size() && !aliases; ++k)
+            aliases |= overlaps_out0(fop->vars[plan.outputs[k].fop_var_idx].var, out_ptrs[k]);
+        if (!aliases) {
+            gy = std::min(64u, std::max(1u,
+                std::min(static_cast<unsigned>(inner / 128),
+                         (256u + grid - 1u) / grid)));
+            if (gy > 1) {
+                CUresult zrc = api.cuMemsetD32Async(
+                    reinterpret_cast<CUdeviceptr>(out_ptrs[0]), 0,
+                    static_cast<size_t>(num), stream);
+                if (zrc != CUDA_SUCCESS) gy = 1;
+            }
+        }
+    }
     if (plan.tiled_reindex) {
         grid = (dst.shape[1].value+31)/32;
         gy = std::min(65535u, (dst.shape[0].value+31)/32);

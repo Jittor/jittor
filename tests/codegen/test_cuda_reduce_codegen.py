@@ -26,6 +26,52 @@ def _generated_sources(rep):
 class TestCudaReduceCodegen(unittest.TestCase):
     @unittest.skipIf(not _has_cuda(), "Cuda not found")
     @jt.flag_scope(use_cuda=1)
+    def test_long_column_reduce_caps_reduction_grid(self):
+        rng = np.random.default_rng(20270102)
+        value = rng.standard_normal((8192, 256)).astype(np.float32)
+        x = jt.array(value)
+        x.sync()
+        with jt.profile_scope(compile_options={"test_long_column_cap": 1}) as rep:
+            y = jt.reduce(x, "add", (0,))
+            y.sync()
+        source = _generated_sources(rep)
+        self.assertRegex(source, r"std::min\(std::max\(\(\d+\)/[24], 32\),65536\)")
+        self.assertIn("( range0)>=8192", source)
+        np.testing.assert_allclose(y.numpy(), value.sum(axis=0), rtol=3e-3, atol=5e-4)
+
+        fused = jt.cos(x) * x
+        fused = fused * 2.0 + x
+        with jt.profile_scope(compile_options={"test_long_fused_column_cap": 1}) as fused_rep:
+            fused_y = jt.reduce(fused, "add", (0,))
+            fused_y.sync()
+        fused_source = _generated_sources(fused_rep)
+        self.assertIn("65536", fused_source)
+        self.assertIn("( range0)>=8192", fused_source)
+        fused_ref = (np.cos(value) * value * 2.0 + value).sum(axis=0)
+        np.testing.assert_allclose(fused_y.numpy(), fused_ref, rtol=3e-3, atol=5e-4)
+
+    @unittest.skipIf(not _has_cuda(), "Cuda not found")
+    @jt.flag_scope(use_cuda=1, use_nvrtc=1, profiler_enable=0, jit_tier="1", cuda_kernel_math="strict")
+    def test_nvrtc_column_write_through_split_k(self):
+        for shape in ((65536, 64), (81920, 256), (1025, 33), (2049, 7),
+                      (64, 33), (1025, 4096)):
+            value = np.random.default_rng(sum(shape)).standard_normal(shape).astype(np.float32)
+            x = jt.array(value)
+            x.sync()
+            before = jt.core._nvrtc_stats()[3]
+            z = jt.cos(x) * x
+            y = jt.reduce(z, "add", (0,))
+            jt.sync([z, y])
+            self.assertGreater(
+                jt.core._nvrtc_stats()[3], before,
+                f"expected NVRTC column_write_through launch for shape {shape}",
+            )
+            z_ref = np.cos(value) * value
+            np.testing.assert_allclose(z.numpy(), z_ref, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(y.numpy(), z_ref.sum(axis=0), rtol=5e-4, atol=1e-3)
+
+    @unittest.skipIf(not _has_cuda(), "Cuda not found")
+    @jt.flag_scope(use_cuda=1)
     def test_warp_reduce_generalized_ops_and_warp_direct(self):
         rng = np.random.default_rng(2026)
 
