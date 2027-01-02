@@ -7135,15 +7135,17 @@ inline bool parse_int_single(PyObject* obj, int& a) {
 }
 
 template <int Kind>
-PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
-                               Py_ssize_t n, PyObject* kwnames) {
+PyObject* fast_functional_call(PyObject* self_obj, PyObject* const* args,
+                               size_t nargsf, PyObject* kwnames) {
     try {
-    PyObject* fallback = PyTuple_GET_ITEM(state, 0);
-    PyObject* ttype = PyTuple_GET_ITEM(state, 1);
-    PyObject* ptype = PyTuple_GET_ITEM(state, 2);
-    PyObject* ac = PyTuple_GET_ITEM(state, 3);
-    uint64 tid = PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(state, 4));
-    PyObject* extra = PyTuple_GET_ITEM(state, 5);
+    auto* fn = reinterpret_cast<compat_fast_detail::PyjtFastFuncObject*>(self_obj);
+    Py_ssize_t n = PyVectorcall_NARGS(nargsf);
+    PyObject* fallback = fn->fallback;
+    PyObject* ttype = fn->tensor_type;
+    PyObject* ptype = fn->param_type;
+    PyObject* ac = fn->autocast_order;
+    uint64 tid = fn->tid;
+    PyObject* extra = fn->extra;
 
     if (n >= 1 && is_plain_compat_var(args[0], ttype, ptype)
             && !has_blocking_torch_wrapper_state(args[0])) {
@@ -8150,6 +8152,287 @@ void install_fast_native_ops(PyObject* native_op_cls, PyObject* tensor_type,
 #endif
 }
 
+static int fast_func_traverse(PyObject* self_obj, visitproc visit, void* arg) {
+    auto* fn = reinterpret_cast<compat_fast_detail::PyjtFastFuncObject*>(self_obj);
+    Py_VISIT(fn->fallback);
+    Py_VISIT(fn->tensor_type);
+    Py_VISIT(fn->param_type);
+    Py_VISIT(fn->autocast_order);
+    Py_VISIT(fn->extra);
+    Py_VISIT(fn->extra2);
+    Py_VISIT(fn->extra3);
+    Py_VISIT(fn->name);
+    Py_VISIT(fn->qualname);
+    Py_VISIT(fn->module_name);
+    Py_VISIT(fn->doc);
+    Py_VISIT(fn->text_signature);
+    Py_VISIT(fn->self_obj);
+    Py_VISIT(fn->cached_signature);
+    return 0;
+}
+
+static int fast_func_clear(PyObject* self_obj) {
+    auto* fn = reinterpret_cast<compat_fast_detail::PyjtFastFuncObject*>(self_obj);
+    Py_CLEAR(fn->fallback);
+    Py_CLEAR(fn->tensor_type);
+    Py_CLEAR(fn->param_type);
+    Py_CLEAR(fn->autocast_order);
+    Py_CLEAR(fn->extra);
+    Py_CLEAR(fn->extra2);
+    Py_CLEAR(fn->extra3);
+    Py_CLEAR(fn->name);
+    Py_CLEAR(fn->qualname);
+    Py_CLEAR(fn->module_name);
+    Py_CLEAR(fn->doc);
+    Py_CLEAR(fn->text_signature);
+    Py_CLEAR(fn->self_obj);
+    Py_CLEAR(fn->cached_signature);
+    return 0;
+}
+
+static void fast_func_dealloc(PyObject* self_obj) {
+    auto* fn = reinterpret_cast<compat_fast_detail::PyjtFastFuncObject*>(self_obj);
+    PyObject_GC_UnTrack(self_obj);
+    if (fn->weakreflist) PyObject_ClearWeakRefs(self_obj);
+    fast_func_clear(self_obj);
+    PyObject_GC_Del(self_obj);
+}
+
+static PyObject* fast_func_repr(PyObject* self_obj) {
+    auto* fn = reinterpret_cast<compat_fast_detail::PyjtFastFuncObject*>(self_obj);
+    if (!fn->name) {
+        return PyUnicode_FromString("<cleared function>");
+    }
+    if (fn->repr_kind == 1) {
+        return PyUnicode_FromFormat("<built-in function %U>", fn->name);
+    }
+    if (fn->repr_kind == 2) {
+        return PyUnicode_FromFormat("<built-in method %U of type object at %p>",
+            fn->name, static_cast<void*>(fn));
+    }
+    return PyUnicode_FromFormat("<function %U at %p>", fn->name, static_cast<void*>(fn));
+}
+
+static PyObject* fast_func_get_name(PyObject* self_obj, void*) {
+    auto* fn = reinterpret_cast<compat_fast_detail::PyjtFastFuncObject*>(self_obj);
+    PyObject* v = fn->name ? fn->name : Py_None;
+    Py_INCREF(v);
+    return v;
+}
+
+static PyObject* fast_func_get_qualname(PyObject* self_obj, void*) {
+    auto* fn = reinterpret_cast<compat_fast_detail::PyjtFastFuncObject*>(self_obj);
+    PyObject* v = fn->qualname ? fn->qualname : Py_None;
+    Py_INCREF(v);
+    return v;
+}
+
+static PyObject* fast_func_get_module(PyObject* self_obj, void*) {
+    auto* fn = reinterpret_cast<compat_fast_detail::PyjtFastFuncObject*>(self_obj);
+    PyObject* v = fn->module_name ? fn->module_name : Py_None;
+    Py_INCREF(v);
+    return v;
+}
+
+static PyObject* fast_func_get_doc(PyObject* self_obj, void*) {
+    auto* fn = reinterpret_cast<compat_fast_detail::PyjtFastFuncObject*>(self_obj);
+    PyObject* v = fn->doc ? fn->doc : Py_None;
+    Py_INCREF(v);
+    return v;
+}
+
+static PyObject* fast_func_get_text_sig(PyObject* self_obj, void*) {
+    auto* fn = reinterpret_cast<compat_fast_detail::PyjtFastFuncObject*>(self_obj);
+    PyObject* v = fn->text_signature ? fn->text_signature : Py_None;
+    Py_INCREF(v);
+    return v;
+}
+
+static PyObject* fast_func_get_signature(PyObject* self_obj, void*) {
+    auto* fn = reinterpret_cast<compat_fast_detail::PyjtFastFuncObject*>(self_obj);
+    if (fn->cached_signature) {
+        Py_INCREF(fn->cached_signature);
+        return fn->cached_signature;
+    }
+    PyObject* inspect_mod = PyImport_ImportModule("inspect");
+    if (!inspect_mod) return nullptr;
+    PyObject* sig = nullptr;
+    if (fn->text_signature) {
+        PyObject* sig_cls = PyObject_GetAttrString(inspect_mod, "Signature");
+        PyObject* fromstr = PyObject_GetAttrString(inspect_mod, "_signature_fromstr");
+        if (sig_cls && fromstr) {
+            sig = PyObject_CallFunctionObjArgs(fromstr, sig_cls, self_obj, fn->text_signature, nullptr);
+            if (!sig) PyErr_Clear();
+        } else {
+            PyErr_Clear();
+        }
+        Py_XDECREF(fromstr);
+        Py_XDECREF(sig_cls);
+    }
+    if (!sig && fn->fallback) {
+        PyObject* sig_fn = PyObject_GetAttrString(inspect_mod, "signature");
+        if (sig_fn) {
+            sig = PyObject_CallFunctionObjArgs(sig_fn, fn->fallback, nullptr);
+            if (!sig) PyErr_Clear();
+            Py_DECREF(sig_fn);
+        } else {
+            PyErr_Clear();
+        }
+    }
+    Py_DECREF(inspect_mod);
+    if (!sig) {
+        PyErr_SetString(PyExc_AttributeError, "object has no attribute '__signature__'");
+        return nullptr;
+    }
+    fn->cached_signature = sig;
+    Py_INCREF(sig);
+    return sig;
+}
+
+static PyObject* fast_func_get_self(PyObject* self_obj, void*) {
+    auto* fn = reinterpret_cast<compat_fast_detail::PyjtFastFuncObject*>(self_obj);
+    if (fn->self_obj) {
+        Py_INCREF(fn->self_obj);
+        return fn->self_obj;
+    }
+    PyErr_SetString(PyExc_AttributeError, "'function' object has no attribute '__self__'");
+    return nullptr;
+}
+
+static PyGetSetDef fast_func_getset[] = {
+    {"__name__", fast_func_get_name, nullptr, nullptr, nullptr},
+    {"__qualname__", fast_func_get_qualname, nullptr, nullptr, nullptr},
+    {"__module__", fast_func_get_module, nullptr, nullptr, nullptr},
+    {"__doc__", fast_func_get_doc, nullptr, nullptr, nullptr},
+    {"__text_signature__", fast_func_get_text_sig, nullptr, nullptr, nullptr},
+    {"__signature__", fast_func_get_signature, nullptr, nullptr, nullptr},
+    {"__self__", fast_func_get_self, nullptr, nullptr, nullptr},
+    {nullptr, nullptr, nullptr, nullptr, nullptr},
+};
+
+static PyTypeObject fast_func_types[2] = {
+    {PyVarObject_HEAD_INIT(nullptr, 0)},
+    {PyVarObject_HEAD_INIT(nullptr, 0)},
+};
+static bool fast_func_types_ready = false;
+
+static bool ensure_fast_func_types() {
+    if (fast_func_types_ready) return true;
+    const char* names[2] = {"function", "builtin_function_or_method"};
+    for (int i = 0; i < 2; ++i) {
+        auto& t = fast_func_types[i];
+        t.tp_name = names[i];
+        t.tp_basicsize = sizeof(compat_fast_detail::PyjtFastFuncObject);
+        t.tp_itemsize = 0;
+        t.tp_dealloc = fast_func_dealloc;
+        t.tp_vectorcall_offset = offsetof(compat_fast_detail::PyjtFastFuncObject, vectorcall);
+        t.tp_repr = fast_func_repr;
+        t.tp_call = PyVectorcall_Call;
+        t.tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_VECTORCALL | Py_TPFLAGS_HAVE_GC;
+        t.tp_traverse = fast_func_traverse;
+        t.tp_clear = fast_func_clear;
+        t.tp_weaklistoffset = offsetof(compat_fast_detail::PyjtFastFuncObject, weakreflist);
+        t.tp_getset = fast_func_getset;
+        if (PyType_Ready(&t) < 0) return false;
+    }
+    fast_func_types_ready = true;
+    return true;
+}
+
+namespace compat_fast_detail {
+
+PyObject* lookup_torch_c_nn_module() {
+    PyObject* mods = PyImport_GetModuleDict();
+    if (!mods) return nullptr;
+    PyObject* mod = PyDict_GetItemString(mods, "torch._C._nn");
+    if (mod && PyModule_Check(mod)) {
+        Py_INCREF(mod);
+        return mod;
+    }
+    PyObject* torch_mod = PyDict_GetItemString(mods, "torch");
+    if (!torch_mod) return nullptr;
+    PyObject* c_mod = PyObject_GetAttrString(torch_mod, "_C");
+    if (!c_mod) {
+        PyErr_Clear();
+        return nullptr;
+    }
+    PyObject* nn_mod = PyObject_GetAttrString(c_mod, "_nn");
+    Py_DECREF(c_mod);
+    if (!nn_mod) {
+        PyErr_Clear();
+        return nullptr;
+    }
+    if (!PyModule_Check(nn_mod)) {
+        Py_DECREF(nn_mod);
+        return nullptr;
+    }
+    return nn_mod;
+}
+
+PyObject* make_fast_func_object(
+    vectorcallfunc vectorcall,
+    PyObject* fallback,
+    PyObject* tensor_type,
+    PyObject* param_type,
+    PyObject* autocast_order,
+    uint64 tid,
+    PyObject* extra,
+    PyObject* extra2,
+    PyObject* extra3,
+    const char* name,
+    const char* qualname,
+    const char* module_name,
+    const char* doc,
+    const char* text_signature,
+    PyObject* self_obj,
+    int repr_kind) {
+    if (!ensure_fast_func_types()) return nullptr;
+    PyTypeObject* tp = &fast_func_types[repr_kind == 0 ? 0 : 1];
+    auto* obj = PyObject_GC_New(PyjtFastFuncObject, tp);
+    if (!obj) return nullptr;
+    obj->vectorcall = vectorcall;
+    obj->fallback = nullptr;
+    obj->tensor_type = nullptr;
+    obj->param_type = nullptr;
+    obj->autocast_order = nullptr;
+    obj->extra = nullptr;
+    obj->extra2 = nullptr;
+    obj->extra3 = nullptr;
+    obj->name = nullptr;
+    obj->qualname = nullptr;
+    obj->module_name = nullptr;
+    obj->doc = nullptr;
+    obj->text_signature = nullptr;
+    obj->self_obj = nullptr;
+    obj->cached_signature = nullptr;
+    obj->weakreflist = nullptr;
+    obj->tid = tid;
+    obj->repr_kind = repr_kind;
+    PyObject_GC_Track(obj);
+
+    obj->fallback = fallback; Py_XINCREF(fallback);
+    obj->tensor_type = tensor_type; Py_XINCREF(tensor_type);
+    obj->param_type = param_type; Py_XINCREF(param_type);
+    obj->autocast_order = autocast_order; Py_XINCREF(autocast_order);
+    obj->extra = extra; Py_XINCREF(extra);
+    obj->extra2 = extra2; Py_XINCREF(extra2);
+    obj->extra3 = extra3; Py_XINCREF(extra3);
+    obj->self_obj = self_obj; Py_XINCREF(self_obj);
+    obj->name = PyUnicode_FromString(name);
+    obj->qualname = PyUnicode_FromString(qualname);
+    obj->module_name = PyUnicode_FromString(module_name);
+    obj->doc = doc ? PyUnicode_FromString(doc) : nullptr;
+    obj->text_signature = text_signature ? PyUnicode_FromString(text_signature) : nullptr;
+    if (!obj->name || !obj->qualname || !obj->module_name
+            || (doc && !obj->doc) || (text_signature && !obj->text_signature)) {
+        Py_DECREF(reinterpret_cast<PyObject*>(obj));
+        return nullptr;
+    }
+    return reinterpret_cast<PyObject*>(obj);
+}
+
+} // namespace compat_fast_detail
+
 PyObject* make_fast_functional_dispatch(PyObject* name_obj, PyObject* fallback,
                                         PyObject* tensor_type, PyObject* param_type,
                                         PyObject* autocast_order, PyObject* extra) {
@@ -8160,29 +8443,61 @@ PyObject* make_fast_functional_dispatch(PyObject* name_obj, PyObject* fallback,
     const char* name = PyUnicode_AsUTF8(name_obj);
     if (!name) return nullptr;
 
-    static PyMethodDef defs[11] = {
-        {"dropout",     reinterpret_cast<PyCFunction>(fast_functional_call<FOP_DROPOUT>),     METH_FASTCALL | METH_KEYWORDS,
-         "dropout($self, /, input, p=0.5, training=True, inplace=False)\n--\n\nRandomly zeroes some elements of the input tensor during training."},
-        {"relu",        reinterpret_cast<PyCFunction>(fast_functional_call<FOP_RELU>),        METH_FASTCALL | METH_KEYWORDS,
-         "relu($self, /, input, inplace=False)\n--\n\nApplies the rectified linear unit function element-wise."},
-        {"silu",        reinterpret_cast<PyCFunction>(fast_functional_call<FOP_SILU>),        METH_FASTCALL | METH_KEYWORDS,
-         "silu($self, /, x, inplace=False)\n--\n\nApplies the Sigmoid Linear Unit (SiLU) function element-wise."},
-        {"gelu",        reinterpret_cast<PyCFunction>(fast_functional_call<FOP_GELU>),        METH_FASTCALL | METH_KEYWORDS,
-         "gelu($self, /, x, approximate='none')\n--\n\nApplies the Gaussian Error Linear Units function."},
-        {"softmax",     reinterpret_cast<PyCFunction>(fast_functional_call<FOP_SOFTMAX>),     METH_FASTCALL | METH_KEYWORDS,
-         "softmax($self, /, input, dim=-1, _stacklevel=3, dtype=None)\n--\n\nApplies a softmax function."},
-        {"log_softmax", reinterpret_cast<PyCFunction>(fast_functional_call<FOP_LOG_SOFTMAX>), METH_FASTCALL | METH_KEYWORDS,
-         "log_softmax($self, /, input, dim=None, _stacklevel=3, dtype=None)\n--\n\nApplies a softmax followed by a logarithm."},
-        {"rms_norm",    reinterpret_cast<PyCFunction>(fast_functional_call<FOP_RMS_NORM>),    METH_FASTCALL | METH_KEYWORDS,
-         "rms_norm($self, /, input, normalized_shape, weight=None, eps=None)\n--\n\nApplies Root Mean Square Layer Normalization."},
-        {"layer_norm",  reinterpret_cast<PyCFunction>(fast_functional_call<FOP_LAYER_NORM>),  METH_FASTCALL | METH_KEYWORDS,
-         "layer_norm($self, /, x, normalized_shape, weight=1, bias=0, eps=1e-05, elementwise_affine=True)\n--\n\nApplies Layer Normalization."},
-        {"conv2d",      reinterpret_cast<PyCFunction>(fast_functional_call<FOP_CONV2D>),      METH_FASTCALL | METH_KEYWORDS,
-         "conv2d($self, /, input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1)\n--\n\nApplies a 2D convolution."},
-        {"conv1d",      reinterpret_cast<PyCFunction>(fast_functional_call<FOP_CONV1D>),      METH_FASTCALL | METH_KEYWORDS,
-         "conv1d($self, /, input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1)\n--\n\nApplies a 1D convolution."},
-        {"embedding",   reinterpret_cast<PyCFunction>(fast_functional_call<FOP_EMBEDDING>),   METH_FASTCALL | METH_KEYWORDS,
-         "embedding($self, /, input, weight, padding_idx=None, max_norm=None, norm_type=2.0, scale_grad_by_freq=False, sparse=False)\n--\n\nA simple lookup table that looks up embeddings in a fixed dictionary and size."},
+    struct FastFopMeta {
+        const char* name;
+        const char* qualname;
+        const char* module_name;
+        const char* doc;
+        const char* text_sig;
+        vectorcallfunc fn;
+        int repr_kind;
+        bool bind_c_nn;
+    };
+    static const FastFopMeta metas[11] = {
+        {"dropout", "dropout", "torch.nn.functional",
+         "Randomly zeroes some elements of the input tensor during training.",
+         "(input, p=0.5, training=True, inplace=False)",
+         fast_functional_call<FOP_DROPOUT>, 0, false},
+        {"relu", "relu", "torch.nn.functional",
+         "Applies the rectified linear unit function element-wise.",
+         "(input, inplace=False)",
+         fast_functional_call<FOP_RELU>, 0, false},
+        {"silu", "silu", "torch.nn.functional",
+         "Applies the Sigmoid Linear Unit (SiLU) function element-wise.",
+         "(input, inplace=False)",
+         fast_functional_call<FOP_SILU>, 0, false},
+        {"gelu", "gelu", "torch._C._nn",
+         "Applies the Gaussian Error Linear Units function.",
+         "(input, approximate='none')",
+         fast_functional_call<FOP_GELU>, 1, true},
+        {"softmax", "softmax", "torch.nn.functional",
+         "Applies a softmax function.",
+         "(input, dim=None, _stacklevel=3, dtype=None)",
+         fast_functional_call<FOP_SOFTMAX>, 0, false},
+        {"log_softmax", "log_softmax", "torch.nn.functional",
+         "Applies a softmax followed by a logarithm.",
+         "(input, dim=None, _stacklevel=3, dtype=None)",
+         fast_functional_call<FOP_LOG_SOFTMAX>, 0, false},
+        {"rms_norm", "rms_norm", "torch.nn.functional",
+         "Applies Root Mean Square Layer Normalization.",
+         "(input, normalized_shape, weight=None, eps=None)",
+         fast_functional_call<FOP_RMS_NORM>, 0, false},
+        {"layer_norm", "layer_norm", "torch.nn.functional",
+         "Applies Layer Normalization.",
+         "(input, normalized_shape, weight=None, bias=None, eps=1e-05)",
+         fast_functional_call<FOP_LAYER_NORM>, 0, false},
+        {"conv2d", "_VariableFunctionsClass.conv2d", "torch",
+         "Applies a 2D convolution over an input image composed of several input planes.",
+         "(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1)",
+         fast_functional_call<FOP_CONV2D>, 2, false},
+        {"conv1d", "_VariableFunctionsClass.conv1d", "torch",
+         "Applies a 1D convolution over an input signal composed of several input planes.",
+         "(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1)",
+         fast_functional_call<FOP_CONV1D>, 2, false},
+        {"embedding", "embedding", "torch.nn.functional",
+         "A simple lookup table that looks up embeddings in a fixed dictionary and size.",
+         "(input, weight, padding_idx=None, max_norm=None, norm_type=2.0, scale_grad_by_freq=False, sparse=False)",
+         fast_functional_call<FOP_EMBEDDING>, 0, false},
     };
     int idx = -1;
     if (strcmp(name, "dropout") == 0) idx = FOP_DROPOUT;
@@ -8202,15 +8517,27 @@ PyObject* make_fast_functional_dispatch(PyObject* name_obj, PyObject* fallback,
     }
 
     uint64 tid = PyThreadState_GetID(PyThreadState_Get());
-    PyObjHolder tid_obj(PyLong_FromUnsignedLongLong(tid));
-    PyObjHolder state(PyTuple_Pack(6, fallback, tensor_type,
-        param_type ? param_type : Py_None, autocast_order, tid_obj.obj,
-        extra ? extra : Py_None));
-    if (!state.obj) return nullptr;
-    PyObject* owner = PyObject_GetAttrString(fallback, "__module__");
-    if (!owner) { PyErr_Clear(); owner = Py_None; Py_INCREF(owner); }
-    PyObjHolder owner_hold(owner);
-    return PyCFunction_NewEx(&defs[idx], state.obj, owner_hold.obj);
+    const auto& m = metas[idx];
+    PyObject* c_nn_mod = m.bind_c_nn ? compat_fast_detail::lookup_torch_c_nn_module() : nullptr;
+    PyObject* out = compat_fast_detail::make_fast_func_object(
+        m.fn,
+        fallback,
+        tensor_type,
+        param_type ? param_type : Py_None,
+        autocast_order,
+        tid,
+        extra ? extra : Py_None,
+        nullptr,
+        nullptr,
+        m.name,
+        m.qualname,
+        m.module_name,
+        m.doc,
+        m.text_sig,
+        c_nn_mod,
+        m.repr_kind);
+    Py_XDECREF(c_nn_mod);
+    return out;
 }
 
 namespace compat_fast_detail {

@@ -216,9 +216,12 @@ def dispatch_torch_function(torch_fn, args, kwargs=None, *,
         res = override(torch_fn, ordered_types, args, kwargs)
         if res is not NotImplemented:
             return True, res
+    mod_name = getattr(torch_fn, "__module__", None)
+    fn_name = getattr(torch_fn, "__name__", None)
+    func_label = "%s.%s" % (mod_name, fn_name) if (mod_name and fn_name) else (fn_name or repr(torch_fn))
     raise TypeError(
         "no implementation found for '{}' on types that implement __torch_function__: {}".format(
-            torch_fn, list(ordered_types)
+            func_label, list(ordered_types)
         )
     )
 

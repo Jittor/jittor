@@ -466,5 +466,47 @@ bool fast_mean_nvrtc_launch_index_add_dim0_f32(float* out, const void* idx, cons
 #endif
 #endif
 
+struct PyjtFastFuncObject {
+    PyObject_HEAD
+    vectorcallfunc vectorcall;
+    PyObject* fallback;
+    PyObject* tensor_type;
+    PyObject* param_type;
+    PyObject* autocast_order;
+    PyObject* extra;
+    PyObject* extra2;
+    PyObject* extra3;
+    PyObject* name;
+    PyObject* qualname;
+    PyObject* module_name;
+    PyObject* doc;
+    PyObject* text_signature;
+    PyObject* self_obj;
+    PyObject* cached_signature;
+    PyObject* weakreflist;
+    uint64 tid;
+    int repr_kind;
+};
+
+PyObject* make_fast_func_object(
+    vectorcallfunc vectorcall,
+    PyObject* fallback,
+    PyObject* tensor_type,
+    PyObject* param_type,
+    PyObject* autocast_order,
+    uint64 tid,
+    PyObject* extra,
+    PyObject* extra2,
+    PyObject* extra3,
+    const char* name,
+    const char* qualname,
+    const char* module_name,
+    const char* doc,
+    const char* text_signature,
+    PyObject* self_obj,
+    int repr_kind);
+
+PyObject* lookup_torch_c_nn_module();
+
 } // namespace compat_fast_detail
 } // namespace jittor

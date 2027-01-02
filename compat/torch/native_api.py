@@ -776,20 +776,10 @@ def _install_cpp_fast_dispatch(context, target):
                 "rms_norm": rms_sr_extra, "layer_norm": ln_inf_impl,
                 "conv2d": conv_extra, "conv1d": conv_extra, "embedding": None,
             }
-            for fname, extra in extras.items():
-                orig_f = getattr(F, fname, None)
-                if callable(orig_f):
-                    f_ref = [orig_f]
-                    # F.embedding owns both its bound Python callback and ATen lowering.
-                    f_fb = orig_f if fname == "embedding" else _wrap_fallback(f_ref, orig_f)
-                    wrapped_f = make_fn(fname, f_fb, tensor_type, param_type,
-                                        autocast_order, extra)
-                    f_ref[0] = wrapped_f
-                    if fname in ("conv1d", "conv2d"):
-                        from .installers.nn import convolution
-                        convolution._publish(target, fname, wrapped_f, replacing=orig_f)
-                    else:
-                        setattr(F, fname, wrapped_f)
+            from .installers.nn.tf_dispatch import install_functional_fast_and_tf
+            install_functional_fast_and_tf(
+                target, F, make_fn, extras, tensor_type, param_type, autocast_order
+            )
     from .installers.tensor.subclass_support import enable_unbound_tensor_tf
     enable_unbound_tensor_tf(tensor_type)
 __all__ = [*_NATIVE_NAMES, "NativeOperation", "operation", "install"]
