@@ -21,10 +21,9 @@ gradient was wrong, and only on inputs where two elements are exactly equal --
 which real data reaches constantly through relu outputs, padding and quantised
 values.
 
-Two neighbours are asserted as *correct* here rather than assumed: the binary
-``maximum(a, b)`` already splits properly when its arguments are equal, and
-``max_pool2d`` already routes to a single element. A fix aimed at the reduction
-must not disturb either.
+Two neighbours are asserted alongside reductions here: binary ``maximum(a, b)``
+and ``minimum(a, b)`` split ties 0.5/0.5 across their two operands (matching
+PyTorch), and ``max_pool2d`` routes to a single element.
 """
 
 from _helpers import capability as _test_capability
@@ -86,14 +85,20 @@ class _TieContract:
             np.testing.assert_allclose(g.sum(1), [1.0, 1.0], atol=1e-6)
 
     def test_the_binary_maximum_is_unaffected(self):
-        # Already correct before the reduction was fixed; asserted so the fix
-        # cannot regress it.
         with jt.flag_scope(use_cuda=self.device_flag):
             a = jt.array(np.array([2.0, 2.0], dtype="float32"))
             b = jt.array(np.array([2.0, 1.0], dtype="float32"))
             ga = jt.grad(jt.maximum(a, b).sum(), a).numpy()
             gb = jt.grad(jt.maximum(a, b).sum(), b).numpy()
+            np.testing.assert_allclose(ga, [0.5, 1.0], atol=1e-6)
+            np.testing.assert_allclose(gb, [0.5, 0.0], atol=1e-6)
             np.testing.assert_allclose(ga + gb, [1.0, 1.0], atol=1e-6)
+
+            ga_min = jt.grad(jt.minimum(a, b).sum(), a).numpy()
+            gb_min = jt.grad(jt.minimum(a, b).sum(), b).numpy()
+            np.testing.assert_allclose(ga_min, [0.5, 0.0], atol=1e-6)
+            np.testing.assert_allclose(gb_min, [0.5, 1.0], atol=1e-6)
+            np.testing.assert_allclose(ga_min + gb_min, [1.0, 1.0], atol=1e-6)
 
     def test_max_pool_is_unaffected(self):
         with jt.flag_scope(use_cuda=self.device_flag):

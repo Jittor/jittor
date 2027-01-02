@@ -1125,10 +1125,14 @@ VarPtr BinaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     }
     if (ns == ns_maximum || ns == ns_minimum) {
         auto zeros = make_number(0, dout);
-        auto cond = make_binary(y, z, ns_equal);
-        VarPtr result = v_index==1
-            ? make_ternary(cond, dout, zeros)
-            : make_ternary(cond, zeros, dout);
+        auto half_dout = make_binary(dout, make_number(0.5f, dout), ns_multiply);
+        auto is_tie = make_binary(x, y, ns_equal);
+        // An input receives 0 only when strictly beaten by the other operand;
+        // ties split 0.5/0.5 and NaN comparisons are false so both receive dout.
+        NanoString lost_op = ((ns == ns_maximum) == (v_index == 0)) ? ns_less : ns_greater;
+        auto lost = make_binary(x, y, lost_op);
+        VarPtr non_tie = make_ternary(lost, zeros, dout);
+        VarPtr result = make_ternary(is_tie, half_dout, non_tie);
         if (current_grad_create_graph() && !grad_seed_requires_grad(dout))
             result->set_stop_grad();
         return result;
