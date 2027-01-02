@@ -29,5 +29,6 @@ def multinomial_acl(weights, num_samples=1, replacement=False):
                 "num_samples": 1, "replacement": False,
             }),
         ),
+        data={"uses_rng": 1},
     )[0]
 

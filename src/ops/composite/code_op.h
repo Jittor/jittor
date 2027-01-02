@@ -10,6 +10,7 @@
 #include <mutex>
 #include "core/node_pool.h"
 #include "core/op.h"
+#include "ops/composite/code_grad_spec.h"
 
 namespace jittor {
 
@@ -133,6 +134,8 @@ struct CodeOp : Op {
     string backend;
     bool order_bound_outputs = false;
     bool is_code_backward = false;
+    bool uses_rng = false;
+    CodeGradSpec grad_spec{};
     const string* prepared_cpu_source = nullptr;
     const string* prepared_cuda_source = nullptr;
     jit_op_entry_t cached_jit_entry = nullptr;

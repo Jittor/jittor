@@ -268,38 +268,6 @@ void CodeOp::infer_shape() {
     order_after_readers(this, written);
 }
 
-static inline uint64 full_mask_for_count(size_t count) {
-    return count >= 64 ? ~uint64(0) : ((uint64(1) << count) - 1);
-}
-
-static bool parse_multi_grad_masks(
-    const DataMap& d, size_t n_in, size_t n_out,
-    uint64& in_mask, uint64& out_mask
-) {
-    const uint64 all_in = full_mask_for_count(n_in);
-    const uint64 all_out = full_mask_for_count(n_out);
-    in_mask = all_in;
-    out_mask = all_out;
-    bool has_custom = false;
-    auto it_in = d.find("multi_grad_read_inputs_mask");
-    if (it_in != d.end()) {
-        USER_CHECK(std::isfinite(it_in->second) && std::floor(it_in->second) == it_in->second
-                   && it_in->second >= 0.0 && n_in <= 53)
-            << "multi_grad_read_inputs_mask must be a non-negative integer bitmask";
-        in_mask = static_cast<uint64>(it_in->second) & all_in;
-        has_custom = true;
-    }
-    auto it_out = d.find("multi_grad_read_outputs_mask");
-    if (it_out != d.end()) {
-        USER_CHECK(std::isfinite(it_out->second) && std::floor(it_out->second) == it_out->second
-                   && it_out->second >= 0.0 && n_out <= 53)
-            << "multi_grad_read_outputs_mask must be a non-negative integer bitmask";
-        out_mask = static_cast<uint64>(it_out->second) & all_out;
-        has_custom = true;
-    }
-    return has_custom;
-}
-
 void CodeOp::configure_grad() {
     USER_CHECK(backend.empty() || backend == "cuda" || backend == "acl"
                || backend == "rocm" || backend == "corex")
@@ -309,35 +277,32 @@ void CodeOp::configure_grad() {
     if (!has_grad)
         set_flag(OpFlags::_manual_set_vnbb);
     const DataMap& d = effective_data();
-    if (d.count("uses_rng")
-            || (!cuda_src.empty()
-                && (cuda_src.find("DropoutOpRunner") != string::npos
-                    || cuda_src.find("MultinomialOpRunner") != string::npos
-                    || cuda_src.find("reserve_acl_random") != string::npos
-                    || cuda_src.find("curand") != string::npos))
-            || (!cpu_src.empty()
-                && cpu_src.find("host_engine") != string::npos)) {
-        note_rng_op_enqueued();
-    }
-    auto iter = d.find("multi_grad");
-    if (iter != d.end() && iter->second != 0) {
-        USER_CHECK(has_grad)
-            << "multi-output code gradient requires a gradient source";
-        set_flag(OpFlags::_grads);
-        uint64 in_mask = 0, out_mask = 0;
-        if (parse_multi_grad_masks(d, _inputs.size(), _outputs.size(), in_mask, out_mask)) {
-            set_flag(OpFlags::_manual_set_vnbb);
-            bool any_grad_input = false;
-            for (Var* v : _inputs) {
-                if (!v->is_stop_grad()) { any_grad_input = true; break; }
-            }
-            if (!runtime_flag_no_grad() && any_grad_input) {
-                for (size_t i = 0; i < _inputs.size(); ++i)
-                    if ((in_mask >> i) & 1ull)
-                        _inputs[i]->set_flag(VarFlags::_needed_by_backward);
-                for (size_t i = 0; i < _outputs.size(); ++i)
-                    if ((out_mask >> i) & 1ull)
-                        _outputs[i]->set_flag(VarFlags::_needed_by_backward);
+    if (!d.empty()) {
+        auto it_rng = d.find("uses_rng");
+        if (it_rng != d.end() && it_rng->second != 0.0) {
+            uses_rng = true;
+            note_rng_op_enqueued();
+        }
+        auto it_mg = d.find("multi_grad");
+        if (it_mg != d.end() && it_mg->second != 0.0) {
+            USER_CHECK(has_grad)
+                << "multi-output code gradient requires a gradient source";
+            grad_spec = parse_code_grad_spec(d, _inputs.size(), _outputs.size());
+            set_flag(OpFlags::_grads);
+            if (grad_spec.has_custom_masks) {
+                set_flag(OpFlags::_manual_set_vnbb);
+                bool any_grad_input = false;
+                for (Var* v : _inputs) {
+                    if (!v->is_stop_grad()) { any_grad_input = true; break; }
+                }
+                if (!runtime_flag_no_grad() && any_grad_input) {
+                    for (size_t i = 0; i < _inputs.size(); ++i)
+                        if ((grad_spec.read_inputs_mask >> i) & 1ull)
+                            _inputs[i]->set_flag(VarFlags::_needed_by_backward);
+                    for (size_t i = 0; i < _outputs.size(); ++i)
+                        if ((grad_spec.read_outputs_mask >> i) & 1ull)
+                            _outputs[i]->set_flag(VarFlags::_needed_by_backward);
+                }
             }
         }
     }
@@ -400,7 +365,7 @@ static string build_grad_alias_block(
     int n_in, int n_out, int out_index, uint64 in_mask, uint64 out_mask,
     int aux_out_index = -1
 ) {
-    const uint64 all_in = full_mask_for_count(n_in);
+    const uint64 all_in = code_grad_full_mask(n_in);
     std::stringstream new_alias;
     int kept_in = 0;
     for (int i = 0; i < n_in; ++i) {
@@ -432,8 +397,8 @@ static bool lookup_or_build_grad_tokens(
     uint64 in_mask = ~uint64(0), uint64 out_mask = ~uint64(0),
     int aux_out_index = -1
 ) {
-    in_mask &= full_mask_for_count(n_in);
-    out_mask &= full_mask_for_count(n_out);
+    in_mask &= code_grad_full_mask(n_in);
+    out_mask &= code_grad_full_mask(n_out);
     {
         std::lock_guard<std::mutex> lock(cache.mu);
         for (const auto& e : cache.token_entries) {
@@ -549,8 +514,8 @@ VarPtr CodeOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         const NanoString odtype = _inputs[v_index]->dtype();
         uint64 key = compute_grad_slot_key(
             false, v_index, out_index, btag, mtag, i64tag, inputs, &oshape, &odtype, 1,
-            -1, cpu_tok, cuda_tok, full_mask_for_count(_inputs.size()),
-            full_mask_for_count(_outputs.size()), _inputs.size(), _outputs.size());
+            -1, cpu_tok, cuda_tok, code_grad_full_mask(_inputs.size()),
+            code_grad_full_mask(_outputs.size()), _inputs.size(), _outputs.size());
         slot = grad_cache->get_or_create_slot(key);
     }
     VarPtr res = make_code_prepared(
@@ -581,49 +546,17 @@ void CodeOp::grads(Var** douts, VarPtr* dins) {
             return;
     }
 
-    int output_index = 0;
-    auto iter = d.find("multi_grad_output");
-    if (iter != d.end()) {
-        USER_CHECK(std::isfinite(iter->second) && std::floor(iter->second) == iter->second
-                   && iter->second >= 0 && iter->second < _outputs.size())
-            << "multi_grad_output must be a valid integer output index";
-        output_index = int(iter->second);
-    }
-    USER_CHECKop(output_index,>=,0);
-    USER_CHECKop(output_index,<,_outputs.size());
-
-    int aux_out_index = -1;
-    auto it_aux = d.find("multi_grad_aux_output");
-    if (it_aux != d.end()) {
-        USER_CHECK(std::isfinite(it_aux->second) && std::floor(it_aux->second) == it_aux->second
-                   && it_aux->second >= 0 && it_aux->second < _outputs.size()
-                   && int(it_aux->second) != output_index)
-            << "multi_grad_aux_output must be a valid distinct integer output index";
-        aux_out_index = int(it_aux->second);
-    }
-
-    int input_count = _inputs.size();
-    iter = d.find("multi_grad_input_count");
-    if (iter != d.end()) {
-        USER_CHECK(std::isfinite(iter->second) && std::floor(iter->second) == iter->second
-                   && iter->second > 0 && iter->second <= _inputs.size())
-            << "multi_grad_input_count must be an integer within the input list";
-        input_count = int(iter->second);
-    }
-    USER_CHECKop(input_count,>,0);
-    USER_CHECKop(input_count,<=,_inputs.size());
+    CHECK(grad_spec.enabled);
+    const CodeGradSpec& spec = grad_spec;
+    const int output_index = spec.output_index;
+    const int aux_out_index = spec.aux_output_index;
+    const int input_count = spec.input_count;
 
     Var* dy = douts[output_index];
     Var* ds = (aux_out_index >= 0) ? douts[aux_out_index] : nullptr;
     if (dy == nullptr) {
-        if (ds == nullptr) return;
-        auto it_pt = d.find("multi_grad_aux_only_passthrough_mask");
-        if (it_pt == d.end()) return;
-        USER_CHECK(std::isfinite(it_pt->second) && std::floor(it_pt->second) == it_pt->second
-                   && it_pt->second >= 0.0 && it_pt->second <= static_cast<double>(uint64(1) << 53)
-                   && input_count <= 53)
-            << "multi_grad_aux_only_passthrough_mask must be a non-negative integer bitmask";
-        const uint64 pt_mask = static_cast<uint64>(it_pt->second);
+        if (ds == nullptr || !spec.has_aux_passthrough_mask) return;
+        const uint64 pt_mask = spec.aux_only_passthrough_mask;
         VarPtr shared_same_dtype;
         NanoString shared_dtype;
         for (int i = 0; i < input_count; ++i) {
@@ -649,23 +582,16 @@ void CodeOp::grads(Var** douts, VarPtr* dins) {
     const int gsrc_index = has_aux ? 1 : 0;
     const int active_aux = has_aux ? aux_out_index : -1;
 
-    bool share_out0_to_in1 = false;
-    auto it_share = d.find("multi_grad_share_out0_to_in1");
-    if (it_share != d.end() && it_share->second != 0) {
+    const bool share_out0_to_in1 = spec.share_out0_to_in1;
+    if (share_out0_to_in1) {
         USER_CHECK(input_count >= 2
                    && _inputs[0]->shape == _inputs[1]->shape
                    && _inputs[0]->dtype() == _inputs[1]->dtype())
             << "multi_grad_share_out0_to_in1 requires matching inputs[0] and inputs[1]";
-        share_out0_to_in1 = true;
     }
-    bool normalize_douts = false;
-    auto it_norm = d.find("multi_grad_normalize_douts");
-    if (it_norm != d.end() && it_norm->second != 0) {
-        normalize_douts = true;
-    }
-
-    uint64 in_mask = 0, out_mask = 0;
-    parse_multi_grad_masks(d, _inputs.size(), _outputs.size(), in_mask, out_mask);
+    const bool normalize_douts = spec.normalize_douts;
+    const uint64 in_mask = spec.read_inputs_mask;
+    const uint64 out_mask = spec.read_outputs_mask;
 
     const string* cpu_tok = nullptr;
     const string* cuda_tok = nullptr;
@@ -693,10 +619,9 @@ void CodeOp::grads(Var** douts, VarPtr* dins) {
     }
 
     Var* inplace_pout0 = nullptr;
-    auto it_inplace = d.find("multi_grad_inplace_out0_from_pout");
-    if (it_inplace != d.end() && input_count >= 1) {
-        int p_idx = static_cast<int>(it_inplace->second);
-        if (p_idx >= 0 && p_idx < static_cast<int>(_outputs.size())
+    if (spec.inplace_out0_from_pout >= 0 && input_count >= 1) {
+        int p_idx = spec.inplace_out0_from_pout;
+        if (p_idx < static_cast<int>(_outputs.size())
                 && p_idx != active_aux
                 && ((out_mask >> p_idx) & 1ull)) {
             Var* p = _outputs[p_idx];
@@ -762,16 +687,7 @@ void CodeOp::grads(Var** douts, VarPtr* dins) {
         grad_shared_data = grad_cache->multi_grad_data;
     } else {
         gradient_data = d;
-        gradient_data.erase("multi_grad");
-        gradient_data.erase("multi_grad_output");
-        gradient_data.erase("multi_grad_aux_output");
-        gradient_data.erase("multi_grad_aux_only_passthrough_mask");
-        gradient_data.erase("multi_grad_share_out0_to_in1");
-        gradient_data.erase("multi_grad_normalize_douts");
-        gradient_data.erase("multi_grad_input_count");
-        gradient_data.erase("multi_grad_read_inputs_mask");
-        gradient_data.erase("multi_grad_read_outputs_mask");
-        gradient_data.erase("multi_grad_inplace_out0_from_pout");
+        strip_code_grad_control_keys(gradient_data);
         gradient_data[code_backward_key] = 1;
     }
     CodeScalars grad_scalars = scalar_args;

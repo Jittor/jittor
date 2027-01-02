@@ -16,6 +16,7 @@
 #include "bindings/pyjt/py_tensor_frontend.h"
 #include "core/var.h"
 #include "core/var_holder.h"
+#include "ops/composite/code_grad_spec.h"
 #include "ops/composite/code_op.h"
 #include "ops/composite/code_source.h"
 #include "ops/op_register.h"
@@ -948,16 +949,7 @@ PyObject* make_compiled_code(
             gcache->single_grad_data = move(sg);
 
             auto mg = std::make_shared<DataMap>(*impl->default_data_ptr);
-            mg->erase("multi_grad");
-            mg->erase("multi_grad_output");
-            mg->erase("multi_grad_input_count");
-            mg->erase("multi_grad_read_inputs_mask");
-            mg->erase("multi_grad_read_outputs_mask");
-            mg->erase("multi_grad_inplace_out0_from_pout");
-            mg->erase("multi_grad_aux_output");
-            mg->erase("multi_grad_aux_only_passthrough_mask");
-            mg->erase("multi_grad_share_out0_to_in1");
-            mg->erase("multi_grad_normalize_douts");
+            strip_code_grad_control_keys(*mg);
             (*mg)["code_backward"] = 1;
             gcache->multi_grad_data = move(mg);
         } else {
