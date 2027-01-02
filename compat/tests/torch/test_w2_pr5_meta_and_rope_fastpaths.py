@@ -91,13 +91,15 @@ class TestW2PR5MetaAndRoPEFastpaths(unittest.TestCase):
 
             torch.Tensor.w2_pr5_pub_op = f1
             w1 = torch.Tensor.w2_pr5_pub_op
-            self.assertIs(getattr(w1, "__wrapped__", None), f1)
+            self.assertFalse(hasattr(w1, "__wrapped__"))
+            self.assertEqual(w1(torch.tensor(1.0)).item(), 2.0)
             self.assertIs(torch.Tensor.w2_pr5_pub_op, w1)
 
             torch.Tensor.w2_pr5_pub_op = f2
             w2 = torch.Tensor.w2_pr5_pub_op
             self.assertIsNot(w1, w2)
-            self.assertIs(getattr(w2, "__wrapped__", None), f2)
+            self.assertFalse(hasattr(w2, "__wrapped__"))
+            self.assertEqual(w2(torch.tensor(1.0)).item(), 3.0)
         finally:
             if hasattr(torch.Tensor, "w2_pr5_pub_op"):
                 delattr(torch.Tensor, "w2_pr5_pub_op")

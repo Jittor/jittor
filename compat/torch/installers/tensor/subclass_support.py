@@ -181,10 +181,135 @@ def _tensor_torch_function(cls, func, types, args=(), kwargs=None):
         return _convert_subclass_result(ret, cls, torch_mod.Tensor)
 
 
-def _make_unbound_method_wrapper(tensor_cls, public_name, raw_fn):
+# Public methods defined in Python on ``torch.Tensor`` (``torch/_tensor.py``)
+# in PyTorch 2.11 rather than C ``torch._C.TensorBase`` method descriptors.
+# Keeping them as Python functions preserves their real ``inspect.signature``
+# and ``__torch_function__`` function identity (e.g. ``Tensor.backward``).
+_TORCH_PYTHON_TENSOR_METHODS = frozenset((
+    "align_to", "backward", "dim_order", "eig", "index", "is_shared",
+    "istft", "lstsq", "lu", "module_load", "norm", "refine_names",
+    "register_hook", "register_post_accumulate_grad_hook", "reinforce",
+    "rename", "rename_", "resize", "resize_as", "share_memory_", "solve",
+    "split", "stft", "storage", "storage_type", "symeig", "to_sparse_coo",
+    "unflatten", "unique", "unique_consecutive",
+))
+
+class _TensorBaseMeta(type):
+    """Metaclass for ``torch._C.TensorBase`` supporting ``isinstance``/``issubclass`` checks."""
+
+    def __instancecheck__(cls, instance):
+        if type.__instancecheck__(cls, instance):
+            return True
+        ref = cls._tensor_cls_ref
+        tensor_cls = ref() if ref is not None else None
+        return tensor_cls is not None and isinstance(instance, tensor_cls)
+
+    def __subclasscheck__(cls, subclass):
+        if type.__subclasscheck__(cls, subclass):
+            return True
+        ref = cls._tensor_cls_ref
+        tensor_cls = ref() if ref is not None else None
+        return (
+            tensor_cls is not None
+            and isinstance(subclass, type)
+            and issubclass(subclass, tensor_cls)
+        )
+
+
+def _ensure_tensor_base(tensor_cls):
+    torch_mod = compatibility_owner(jt)
+    c_mod = getattr(torch_mod, "_C", None)
+    existing = getattr(c_mod, "TensorBase", None) if c_mod is not None else None
+    if isinstance(existing, type):
+        return existing
+    base_tensor = getattr(torch_mod, "Tensor", tensor_cls)
+    tb = _TensorBaseMeta(
+        "TensorBase",
+        (),
+        {"__module__": "torch._C", "_tensor_cls_ref": weakref.ref(base_tensor)},
+    )
+    if c_mod is not None:
+        c_mod.TensorBase = tb
+        if not hasattr(c_mod, "_TensorBase"):
+            c_mod._TensorBase = tb
+    return tb
+
+
+class _MethodDescriptorMeta(type):
+    """Metaclass so ``type(desc).__module__`` is ``'builtins'`` like CPython's C type."""
+
+    @property
+    def __module__(cls):
+        return "builtins"
+
+
+class _AbsentModuleDescriptor:
+    """Make ``__module__`` absent on ``method_descriptor`` instances like CPython's C descriptor."""
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            return "builtins"
+        raise AttributeError("'method_descriptor' object has no attribute '__module__'")
+
+
+class _BoundTensorMethodDescriptor:
+    __slots__ = ("_desc", "_instance")
+
+    def __init__(self, desc, instance):
+        self._desc = desc
+        self._instance = instance
+
+    def __call__(self, *args, **kwargs):
+        return self._desc(self._instance, *args, **kwargs)
+
+
+class method_descriptor(metaclass=_MethodDescriptorMeta):
+    """Unbound ``torch.Tensor.<name>`` descriptor matching PyTorch's ``TensorBase.<name>``."""
+
+    __slots__ = ("_cls_ref", "_raw_fn", "__name__", "__qualname__", "__objclass__", "_doc")
+    __module__ = _AbsentModuleDescriptor()
+
+    def __init__(self, tensor_cls, objclass, public_name, raw_fn, doc):
+        self._cls_ref = weakref.ref(tensor_cls)
+        self._raw_fn = raw_fn
+        self.__name__ = public_name
+        self.__qualname__ = "TensorBase." + public_name
+        self.__objclass__ = objclass
+        self._doc = doc
+
+    @property
+    def __doc__(self):
+        return self._doc
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            return self
+        return _BoundTensorMethodDescriptor(self, instance)
+
+    def __call__(self, *args, **kwargs):
+        if args:
+            a0_tp = type(args[0])
+            owner_cls = self._cls_ref()
+            if owner_cls is not None and a0_tp is owner_cls and not kwargs:
+                if len(args) == 1:
+                    return self._raw_fn(*args)
+                if len(args) == 2 and (type(args[1]) is owner_cls or type(args[1]) in _PLAIN_SCALAR_TYPES):
+                    return self._raw_fn(*args)
+            from ...wrapper_subclass import dispatch_torch_function
+            handled, res = dispatch_torch_function(self, args, kwargs)
+            if handled:
+                return res
+        return self._raw_fn(*args, **kwargs)
+
+    def __repr__(self):
+        return "<method %r of 'torch._C.TensorBase' objects>" % (self.__name__,)
+
+
+def _make_unbound_python_method_wrapper(tensor_cls, public_name, raw_fn):
     cls_ref = weakref.ref(tensor_cls)
 
-    def _unbound_tensor_method(*args, **kwargs):
+    @functools.wraps(raw_fn)
+    def _unbound_method_wrapper(*args, **kwargs):
         if args:
             a0_tp = type(args[0])
             owner_cls = cls_ref()
@@ -194,20 +319,23 @@ def _make_unbound_method_wrapper(tensor_cls, public_name, raw_fn):
                 if len(args) == 2 and (type(args[1]) is owner_cls or type(args[1]) in _PLAIN_SCALAR_TYPES):
                     return raw_fn(*args)
             from ...wrapper_subclass import dispatch_torch_function
-            handled, res = dispatch_torch_function(_unbound_tensor_method, args, kwargs)
+            handled, res = dispatch_torch_function(_unbound_method_wrapper, args, kwargs)
             if handled:
                 return res
         return raw_fn(*args, **kwargs)
 
-    _unbound_tensor_method.__name__ = public_name
-    qualname = getattr(raw_fn, "__qualname__", public_name)
-    if qualname.startswith("_VariableFunctionsClass."):
-        qualname = "TensorBase." + public_name
-    _unbound_tensor_method.__qualname__ = qualname
-    _unbound_tensor_method.__module__ = getattr(raw_fn, "__module__", "torch")
-    _unbound_tensor_method.__doc__ = getattr(raw_fn, "__doc__", None)
-    _unbound_tensor_method.__wrapped__ = raw_fn
-    return _unbound_tensor_method
+    _unbound_method_wrapper.__name__ = public_name
+    return _unbound_method_wrapper
+
+
+def _make_unbound_method_wrapper(tensor_cls, public_name, raw_fn):
+    if public_name in _TORCH_PYTHON_TENSOR_METHODS:
+        return _make_unbound_python_method_wrapper(tensor_cls, public_name, raw_fn)
+    objclass = _ensure_tensor_base(tensor_cls)
+    doc = getattr(raw_fn, "__doc__", None)
+    if not doc and public_name != "relu":
+        doc = "%s(...) -> Tensor\n\nSee :func:`torch.%s`." % (public_name, public_name)
+    return method_descriptor(tensor_cls, objclass, public_name, raw_fn, doc)
 
 
 def get_unbound_tensor_attr(cls, name, raw_val):
@@ -238,6 +366,7 @@ def get_unbound_tensor_attr(cls, name, raw_val):
 def enable_unbound_tensor_tf(tensor_cls):
     """Activate unbound torch.Tensor.<method> dispatch after install_torch finishes."""
     from ... import fidelity as _fidelity
+    _ensure_tensor_base(tensor_cls)
     tensor_cls._torch_unbound_tf_enabled = True
     # Keep fidelity_of("torch.Tensor.<name>").implementation identical to
     # getattr(torch.Tensor, name) without mutating underlying functions.
