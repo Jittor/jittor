@@ -349,7 +349,7 @@ def _invoke_captured_method(first, meth_name, captured, *call_args, **call_kwarg
 _EXACT_OUT_DTYPE = frozenset((
     "relu", "gelu", "silu", "softmax", "log_softmax", "norm", "where",
     "amax", "amin", "argmax", "argmin", "index_select", "gather", "fill",
-    "masked_fill", "clamp", "clamp_min", "clamp_max", "scatter", "addmm", "lerp",
+    "masked_fill", "clamp", "clamp_min", "clamp_max", "scatter", "addmm",
     "take_along_dim",
 ))
 # These generated out kernels use ATen's autograd fallback. A trainable
@@ -450,6 +450,12 @@ def aten_eager_call(torch_mod, name, function, args, kwargs, overload="default")
         results = _aten_result(torch_mod, name, function, args, inner_kw, overload)
         return tuple(_write_tensor_out(dest, value, name, inputs=args, exact_dtype=True)
                      for dest, value in zip(buffers, results))
+    if name == "lerp":
+        from .installers.numerical.elementwise import _lerp_eager
+        return _lerp_eager(*args, **kwargs)
+    if name == "lerp_":
+        from .installers.tensor.method_api import _lerp_inplace_eager
+        return _lerp_inplace_eager(*args, **kwargs)
     if kwargs.get("out") is not None:
         if name == "take_along_dim":
             return function(*args, **kwargs)
