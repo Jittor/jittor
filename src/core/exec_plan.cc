@@ -16,6 +16,7 @@
 #include "utils/jit_cache_map.h"
 #include "core/fuser.h"
 #include "ops/reduce_op.h"
+#include "ops/op_register.h"
 #include "runtime/graph_capture.h"
 #include "runtime/submission_pipeline.h"
 #include "runtime/profiler/step_trace.h"
@@ -39,6 +40,7 @@ DECLARE_FLAG(int, fuse_scalar_chains);
 DECLARE_FLAG(int, fuse_tiny_op_limit);
 DECLARE_FLAG(int, fuse_op_hard_limit);
 DECLARE_FLAG(int, fuse_into_reduce);
+DECLARE_FLAG(int, fuse_reduce_epilogue);
 
 std::atomic<int> exec_plan_cache_enable{1};
 std::atomic<int> exec_plan_cache_size{512};
@@ -333,6 +335,7 @@ struct ExecPlanCache {
                         && ph.fuse_tiny_op_limit == hdr_prefix.fuse_tiny_op_limit
                         && ph.fuse_op_hard_limit == hdr_prefix.fuse_op_hard_limit
                         && ph.fuse_into_reduce == hdr_prefix.fuse_into_reduce
+                        && ph.fuse_reduce_epilogue == hdr_prefix.fuse_reduce_epilogue
                         && ph.backend == hdr_prefix.backend
                         && ph.uniform_backend == hdr_prefix.uniform_backend) {
                     out[found++] = p;
@@ -519,7 +522,8 @@ static inline uint64_t compute_quick_plan_hash(const ExecPlan& plan, int64 tt) n
     mix(((uint64_t)(uint32_t)fuse_op_limit << 32) | (uint32_t)fuse_op_hard_limit);
     mix(((uint64_t)(uint32_t)fuse_scalar_chains << 40)
         | ((uint64_t)(uint32_t)fuse_tiny_op_limit << 8)
-        | (uint64_t)(fuse_into_reduce & 0xff));
+        | (uint64_t)(fuse_into_reduce & 0xff)
+        | ((uint64_t)(fuse_reduce_epilogue & 0xff) << 48));
     uint64_t acc = 0;
     for (int i = 0; i < op_num; ++i) {
         Op* o = ops[i];
@@ -775,7 +779,17 @@ static inline bool describe_plan_op(
             if (plan.op_outputs[k]->num != 1) { scalar = 0; break; }
     }
     desc.op_scalar_rank = scalar_rank;
-    desc.pad0 = 0;
+    uint8_t ep_flags = 0;
+    if (fuse_reduce_epilogue) {
+        const BackendId ob = uniform_backend ? plan.backend : o->requested_backend();
+        if (otype == OpType::reduce && reduce_epilogue_eligible(o, ob))
+            ep_flags |= 1u << 0;
+        if (reduce_epilogue_consumer_allowed(o))
+            ep_flags |= 1u << 1;
+        if (o->is_op(op_ids::array()))
+            ep_flags |= 1u << 2;
+    }
+    desc.pad0 = ep_flags;
 
     uint8_t oflags = 0;
     if (o->flags.get(NodeFlags::_node_order_low)) oflags |= 1u << 0;
@@ -1158,6 +1172,50 @@ static bool extract_exec_plan_key(
     }
     shape_classes.clear();
 
+    // Localized shape_class in `flags2 >> 1` for Stage 3e (`fuse_reduce_epilogue`):
+    // tracks exact shape equality among eligible ReduceOp inputs/outputs and
+    // allowed epilogue consumer outputs whenever an eligible reduction exists.
+    if (fuse_reduce_epilogue) {
+        bool has_ep_reduce = false;
+        for (int i = 0; i < op_num; ++i) {
+            if (key.ops[i].pad0 & 1u) { has_ep_reduce = true; break; }
+        }
+        if (has_ep_reduce) {
+            for (int i = 0; i < op_num; ++i) {
+                const uint8_t ep = key.ops[i].pad0;
+                if (ep & 1u) {
+                    for (int k = in_begin[i]; k < in_begin[i + 1]; ++k) {
+                        if (plan.op_inputs[k].second < 0) continue;
+                        int vi = in_var[k];
+                        if (vi >= 0 && !(key.vars[vi].flags2 >> 1)) {
+                            uint16_t sc = 0;
+                            if (!get_shape_class(all_vars[vi]->shape, sc)) return false;
+                            key.vars[vi].flags2 = (uint16_t)((key.vars[vi].flags2 & 1u) | ((sc + 1u) << 1));
+                        }
+                    }
+                    for (int k = out_begin[i]; k < out_begin[i + 1]; ++k) {
+                        int ovi = out_var[k];
+                        if (ovi >= 0 && !(key.vars[ovi].flags2 >> 1)) {
+                            uint16_t sc = 0;
+                            if (!get_shape_class(all_vars[ovi]->shape, sc)) return false;
+                            key.vars[ovi].flags2 = (uint16_t)((key.vars[ovi].flags2 & 1u) | ((sc + 1u) << 1));
+                        }
+                    }
+                } else if ((ep & 2u) && !(ep & 4u)) {
+                    if (out_begin[i + 1] - out_begin[i] == 1) {
+                        int ovi = out_var[out_begin[i]];
+                        if (ovi >= 0 && all_vars[ovi]->num > 1 && !(key.vars[ovi].flags2 >> 1)) {
+                            uint16_t sc = 0;
+                            if (!get_shape_class(all_vars[ovi]->shape, sc)) return false;
+                            key.vars[ovi].flags2 = (uint16_t)((key.vars[ovi].flags2 & 1u) | ((sc + 1u) << 1));
+                        }
+                    }
+                }
+            }
+            shape_classes.clear();
+        }
+    }
+
     PlanHeader hdr;
     hdr.op_num = (uint32_t)op_num;
     hdr.var_num = (uint32_t)var_num;
@@ -1171,6 +1229,7 @@ static bool extract_exec_plan_key(
     hdr.fuse_tiny_op_limit = fuse_tiny_op_limit;
     hdr.fuse_op_hard_limit = fuse_op_hard_limit;
     hdr.fuse_into_reduce = fuse_into_reduce;
+    hdr.fuse_reduce_epilogue = fuse_reduce_epilogue;
     hdr.backend = (uint8_t)plan.backend;
     hdr.uniform_backend = uniform_backend ? 1 : 0;
     key.hdr = hdr;
@@ -1279,6 +1338,7 @@ static bool verify_cached_plan_direct(
     const size_t cons_total = ckey.consumers_edges.size();
     bool any_force_fuse = false;
     bool any_shape_class = false;
+    bool any_epilogue_shape_class = false;
     for (int i = 0; i < var_num; ++i) {
         if (i + 8 < var_num) __builtin_prefetch(all_vars[i + 8]);
         Var* v = all_vars[i];
@@ -1330,6 +1390,8 @@ static bool verify_cached_plan_direct(
             any_force_fuse = true;
         if (cv.shape_class != 0)
             any_shape_class = true;
+        if ((cv.flags2 >> 1) != 0)
+            any_epilogue_shape_class = true;
     }
     if (cons_cur != cons_total) return false;
 
@@ -1475,6 +1537,67 @@ static bool verify_cached_plan_direct(
                     return false;
             }
         }
+    }
+
+    // Pass 5b: Localized shape_class in `flags2 >> 1` for Stage 3e (`fuse_reduce_epilogue`).
+    if (PREDICT_BRANCH_NOT_TAKEN(any_epilogue_shape_class)) {
+        auto& shape_classes = scratch.shape_classes;
+        shape_classes.clear();
+        auto get_shape_class = [&](const NanoVector& s, uint16_t& out) -> bool {
+            const size_t n = shape_classes.size();
+            if (n && shape_classes[n - 1] == s) {
+                out = (uint16_t)(n - 1);
+                return true;
+            }
+            for (size_t idx = 0; idx < n; ++idx) {
+                if (shape_classes[idx] == s) {
+                    out = (uint16_t)idx;
+                    return true;
+                }
+            }
+            if (n >= kMaxPlanCacheShapeClasses) return false;
+            out = (uint16_t)n;
+            shape_classes.push_back(s);
+            return true;
+        };
+        vector<uint8_t>& seen_ep = scratch.pre_force_fuse;
+        seen_ep.assign(var_num, 0);
+        for (int i = 0; i < op_num; ++i) {
+            const uint8_t ep = ckey.ops[i].pad0;
+            if (ep & 1u) {
+                for (int k = in_begin[i]; k < in_begin[i + 1]; ++k) {
+                    const int32_t enc = ckey.op_in_edges[k];
+                    if (enc < 0 || (enc & 1)) continue;
+                    const int vi = enc >> 1;
+                    if (!seen_ep[vi]) {
+                        seen_ep[vi] = 1;
+                        uint16_t sc = 0;
+                        if (!get_shape_class(all_vars[vi]->shape, sc)) return false;
+                        if ((ckey.vars[vi].flags2 >> 1) != (uint16_t)(sc + 1u)) return false;
+                    }
+                }
+                for (int k = out_begin[i]; k < out_begin[i + 1]; ++k) {
+                    const int ovi = ckey.op_out_edges[k];
+                    if (ovi >= 0 && !seen_ep[ovi]) {
+                        seen_ep[ovi] = 1;
+                        uint16_t sc = 0;
+                        if (!get_shape_class(all_vars[ovi]->shape, sc)) return false;
+                        if ((ckey.vars[ovi].flags2 >> 1) != (uint16_t)(sc + 1u)) return false;
+                    }
+                }
+            } else if ((ep & 2u) && !(ep & 4u)) {
+                if (out_begin[i + 1] - out_begin[i] == 1) {
+                    const int ovi = ckey.op_out_edges[out_begin[i]];
+                    if (ovi >= 0 && all_vars[ovi]->num > 1 && !seen_ep[ovi]) {
+                        seen_ep[ovi] = 1;
+                        uint16_t sc = 0;
+                        if (!get_shape_class(all_vars[ovi]->shape, sc)) return false;
+                        if ((ckey.vars[ovi].flags2 >> 1) != (uint16_t)(sc + 1u)) return false;
+                    }
+                }
+            }
+        }
+        shape_classes.clear();
     }
     return true;
 }
@@ -2010,6 +2133,7 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
         hdr_prefix.fuse_tiny_op_limit = fuse_tiny_op_limit;
         hdr_prefix.fuse_op_hard_limit = fuse_op_hard_limit;
         hdr_prefix.fuse_into_reduce = fuse_into_reduce;
+        hdr_prefix.fuse_reduce_epilogue = fuse_reduce_epilogue;
         hdr_prefix.backend = (uint8_t)plan.backend;
         hdr_prefix.uniform_backend = uniform_backend ? 1 : 0;
         MicroGraphCache* slot = nullptr;

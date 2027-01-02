@@ -18,10 +18,14 @@ void SplitLoopPass::run() {
     if (op->execution_backend() == BackendId::Cpu)
         ir->push_back("using namespace std;", &ir->before);
     number_of_ranges_after_split = lva_pass->number_of_ranges;
+    split_origin.resize(number_of_ranges_after_split);
+    for (int i = 0; i < number_of_ranges_after_split; ++i)
+        split_origin[i] = i;
     for (int i=0; i<number_of_ranges_after_split; i++) {
         auto choice = op->get_loop_option("split"+S(i));
         if (choice > 1) {
             int j = number_of_ranges_after_split++;
+            split_origin.push_back(split_origin[i]);
             int split_size = std::max(1, choice);
             auto loops = ir->find_loops(S(i));
             ASSERT(loops.size());

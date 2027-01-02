@@ -518,6 +518,7 @@ include backends/cuda/runtime/fast_ops/segmented_ops.cu
 include backends/cuda/runtime/fast_ops/sorting_cub.cu
 include backends/cuda/runtime/fast_ops/strided_copy.cuh
 include backends/cuda/runtime/fast_ops/strided_to_dense.cu
+include backends/cuda/runtime/fast_ops/tuple_reduce.cu
 include backends/cuda/runtime/fast_ops/vision_pool.cu
 include backends/cuda/runtime/nan_checker.cc
 include backends/cuda/runtime/strided_copy.cu
@@ -2016,6 +2017,8 @@ include src/ops/tile_contraction_act_bwd_op.cc
 include src/ops/tile_contraction_act_bwd_op.h
 include src/ops/tile_contraction_op.cc
 include src/ops/tile_contraction_op.h
+include src/ops/tuple_reduce_op.cc
+include src/ops/tuple_reduce_op.h
 include src/ops/unary_op.cc
 include src/ops/unary_op.h
 include src/ops/unary_op.jit.cc
@@ -2047,6 +2050,7 @@ include src/runtime/cuda_fast_ops/optim.h
 include src/runtime/cuda_fast_ops/reduce_scan.h
 include src/runtime/cuda_fast_ops/segmented.h
 include src/runtime/cuda_fast_ops/sorting.h
+include src/runtime/cuda_fast_ops/tuple_reduce.h
 include src/runtime/cuda_fast_ops/vision.h
 include src/runtime/cuda_streams.h
 include src/runtime/device.cc

@@ -9,10 +9,16 @@
 // ***************************************************************
 #pragma once
 #include "core/common.h"
+#include "runtime/backend.h"
 
 namespace jittor {
 
 struct PlanScratch;
+
+// Predicates shared by Stage 3e (`fuse_reduce_epilogue`) in `count_fuse` and
+// the execution-plan cache in `exec_plan.cc`.
+bool reduce_epilogue_eligible(Op* op, BackendId backend) noexcept;
+bool reduce_epilogue_consumer_allowed(Op* op) noexcept;
 
 // `scratch`, when given, holds the working vectors between batches (see
 // `PlanScratch`); without it they are allocated for this call.

@@ -72,10 +72,7 @@ static Op* owner_of(FusedOp* fused, const string& pointer) {
 // sum reaches 25 GB/s. `multiply` would reassociate a product's rounding,
 // `and`/`or`/`xor` would each need their own identity, and an integer sum is
 // exact whatever the order, so none of those is offered a combiner.
-static string block_combiner(FusedOp* fused, const string& target) {
-    auto open = target.find('[');
-    if (open == string::npos) return "";
-    Op* owner = owner_of(fused, target.substr(0, open));
+static string block_combiner_for_owner(Op* owner) {
     if (!owner || !owner->is_op(op_ids::reduce())) return "";
     auto* reduce = dynamic_cast<ReduceOp*>(owner);
     if (!reduce) return "";
@@ -87,6 +84,12 @@ static string block_combiner(FusedOp* fused, const string& target) {
     if (reduce->ns == ns_maximum) return "max";
     if (reduce->ns == ns_minimum) return "min";
     return "";
+}
+
+static string block_combiner(FusedOp* fused, const string& target) {
+    auto open = target.find('[');
+    if (open == string::npos) return "";
+    return block_combiner_for_owner(owner_of(fused, target.substr(0, open)));
 }
 
 // Split "yp[yid] = rest" into its target and the rest, or return false.
@@ -132,9 +135,13 @@ void ReduceAccumulatorPass::run() {
 
         // Collect the accumulating statements. There can be several -- a
         // GroupNorm's mean and mean-of-squares are two reductions fused into
-        // one loop -- and each gets its own accumulator.
+        // one loop -- and each gets its own accumulator. Also detect scalar
+        // local accumulators promoted from a fused reduce+epilogue (`opN_yd`)
+        // so BlockedReductionPass still applies pairwise summation on CPU.
         vector<KernelIR*> stores;
         vector<string> targets, rests;
+        vector<KernelIR*> scalar_stores;
+        vector<string> scalar_targets, scalar_rests;
         bool usable = true;
         for (auto& c : node->children) {
             if (c->type == KernelIRType::define) continue;
@@ -146,11 +153,48 @@ void ReduceAccumulatorPass::run() {
                 if (c->type != KernelIRType::none) { usable = false; break; }
                 continue;
             }
-            if (t.find('[') == string::npos) continue;
+            if (t.find('[') == string::npos) {
+                if (endswith(t, "_yd") && mentions(r, t)
+                        && owner_of(op, t) && owner_of(op, t)->is_op(op_ids::reduce())) {
+                    scalar_stores.push_back(c.get());
+                    scalar_targets.push_back(t);
+                    scalar_rests.push_back(r);
+                }
+                continue;
+            }
             if (!mentions(r, t.substr(0, t.find('[')))) continue;
             stores.push_back(c.get()); targets.push_back(t); rests.push_back(r);
         }
-        if (!usable || stores.size() == 0) continue;
+        if (!usable) continue;
+        if (stores.empty()) {
+            if (scalar_stores.empty()) continue;
+            bool sok = true;
+            for (uint s = 0; s < scalar_stores.size() && sok; s++) {
+                const string& target = scalar_targets[s];
+                auto* def = node->find_define(target);
+                if (!def || def->father == node) { sok = false; break; }
+                for (auto& c : node->children) {
+                    if (c.get() == scalar_stores[s]) continue;
+                    const string& code = c->type == KernelIRType::define
+                        ? c->get_attr(kir::rvalue) : c->get_attr(kir::code);
+                    if (mentions(code, target)) { sok = false; break; }
+                }
+                for (uint o = 0; o < s; o++)
+                    if (scalar_targets[o] == target) sok = false;
+            }
+            if (!sok) continue;
+            node->attrs[kir::loop_carried_acc] = "1";
+            string entries;
+            for (uint s = 0; s < scalar_targets.size(); s++) {
+                string combiner = block_combiner_for_owner(owner_of(op, scalar_targets[s]));
+                if (combiner.empty()) { entries.clear(); break; }
+                if (s) entries += ",";
+                entries += scalar_targets[s] + ":" + combiner;
+            }
+            if (entries.size())
+                node->attrs[kir::reduce_acc] = entries;
+            continue;
+        }
 
         bool ok = true;
         for (uint s=0; s<stores.size() && ok; s++) {

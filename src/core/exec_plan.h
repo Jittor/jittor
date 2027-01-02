@@ -39,6 +39,7 @@ struct PlanHeader {
     int32_t fuse_tiny_op_limit = 0;
     int32_t fuse_op_hard_limit = 0;
     int32_t fuse_into_reduce = 0;
+    int32_t fuse_reduce_epilogue = 0;
     uint8_t backend = 0;
     uint8_t uniform_backend = 1;
     uint16_t pad = 0;

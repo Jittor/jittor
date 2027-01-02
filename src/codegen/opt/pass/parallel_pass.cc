@@ -19,6 +19,7 @@
 #include "ops/op_register.h"
 #include "ops/reindex_op.h"
 #include "codegen/opt/pass/loop_var_analyze_pass.h"
+#include "codegen/opt/pass/split_loop_pass.h"
 
 namespace jittor {
 
@@ -1978,12 +1979,25 @@ void ParallelPass::run() {
 #endif
         // Walk down the loop nest, collecting the ranges and strides of the
         // outermost `max_parallel_depth` loops. Stop at the first loop whose
-        // header we do not recognise.
+        // header we do not recognise (or any reduced axis of a fused
+        // reduce-epilogue kernel, which must execute serially per output).
+        auto* lva_ep = pm->get_pass<LoopVarAnalyzePass>();
+        auto* sl_ep = pm->get_pass<SplitLoopPass>();
         vector<KernelIR*> loops;
         vector<string> ranges, strides;
         for (int d = 0; d < max_parallel_depth; d++) {
             if (!loop->has_attr(kir::rvalue)) break;
             if (!loop->has_attr(kir::lvalue)) break;
+            if (lva_ep && lva_ep->has_reduce_epilogue && loop->has_attr(kir::loop_id)) {
+                const string& lid_s = loop->attrs[kir::loop_id];
+                if (!lid_s.empty() && lid_s[0] >= '0' && lid_s[0] <= '9') {
+                    int lid = std::stoi(lid_s);
+                    int orig = (sl_ep && lid >= 0 && lid < (int)sl_ep->split_origin.size())
+                        ? sl_ep->split_origin[lid] : lid;
+                    if (orig >= 0 && orig < 32 && ((lva_ep->reduce_epilogue_mask >> orig) & 1u))
+                        break;
+                }
+            }
             auto& lvalue = loop->attrs[kir::lvalue];
             auto& step_code = loop->inner[2]->attrs[kir::code];
             string range = loop->attrs[kir::rvalue];

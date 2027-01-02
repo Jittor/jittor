@@ -30,6 +30,28 @@ vector<int> ReorderLoopPass::search_parse_loop_order() {
 
 void ReorderLoopPass::run() {
     vector<int> order = search_parse_loop_order();
+    auto* lva = pm->get_pass<LoopVarAnalyzePass>();
+    auto* sl_pass = pm->get_pass<SplitLoopPass>();
+    if (lva && lva->has_reduce_epilogue && sl_pass
+            && (int)order.size() == sl_pass->number_of_ranges_after_split
+            && (int)sl_pass->split_origin.size() == sl_pass->number_of_ranges_after_split) {
+        // Soundness invariant: all unreduced axes (including any split tiles
+        // derived from unreduced axes) must surround all reduced axes so every
+        // reduction finishes in a per-output register before the epilogue runs.
+        vector<int> partitioned;
+        partitioned.reserve(order.size());
+        for (int d : order) {
+            int orig = sl_pass->split_origin[d];
+            if (!((lva->reduce_epilogue_mask >> orig) & 1u))
+                partitioned.push_back(d);
+        }
+        for (int d : order) {
+            int orig = sl_pass->split_origin[d];
+            if ((lva->reduce_epilogue_mask >> orig) & 1u)
+                partitioned.push_back(d);
+        }
+        order = std::move(partitioned);
+    }
     vector<KernelIR*> loops;
     for (uint i=0; i<ir->children.size(); i++) {
         KernelIR* loop = ir->children[i].get();

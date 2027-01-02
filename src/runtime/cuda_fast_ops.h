@@ -9,6 +9,7 @@
 #include <cstdint>
 #include "core/common.h"
 #include "runtime/cuda_fast_ops/segmented.h"
+#include "runtime/cuda_fast_ops/tuple_reduce.h"
 
 namespace jittor {
 

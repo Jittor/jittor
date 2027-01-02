@@ -11,6 +11,8 @@ namespace jittor {
 
 struct SplitLoopPass : Pass {
     int number_of_ranges_after_split;
+    // Original range axis [0..number_of_ranges-1] each post-split loop came from.
+    vector<int> split_origin;
 
     SplitLoopPass() : Pass("split_loop"), number_of_ranges_after_split(0)  {
         reads = {kir::dtype, kir::lvalue, kir::rvalue, kir::loop_id};
