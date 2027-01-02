@@ -156,6 +156,8 @@ struct CodeOp : Op {
     string backend;
     bool order_bound_outputs = false;
     bool is_code_backward = false;
+    bool debug_mode = false;
+    inline bool is_debug_code() const { return debug_mode; }
     const string* prepared_cpu_source = nullptr;
     const string* prepared_cuda_source = nullptr;
     jit_op_entry_t cached_jit_entry = nullptr;

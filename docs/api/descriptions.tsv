@@ -228,6 +228,7 @@ MultiplicativeLR	每步用函数返回的倍数调整当前学习率。	Multiply
 MultivariateNormal	用均值向量和协方差结构描述相关的连续变量。	Model correlated values with a mean vector and covariance structure.
 NAdam	将 Nesterov 动量引入 Adam。	Combine Nesterov momentum with Adam.
 NLLLoss nll_loss	按目标类别选取负对数概率。	Select negative log probabilities for target classes.
+NamedOutputs	具名 jt.code 输出元组，支持解包、属性与键名访问。	Named tuple of jt.code output Vars supporting unpacking, attribute, and key access.
 NanoString	核心用于表示类型和操作名的紧凑字符串。	Compact internal string for types and operations.
 NanoVector	核心存储形状和维度的小型向量。	Compact internal vector of dimensions or shapes.
 NegativeBinomial	用负二项分布描述离散计数。	Model discrete counts with a negative binomial law.
@@ -597,6 +598,7 @@ dot	计算两个一维向量的点积。	Compute the dot product of two vectors.
 dstack	沿深度方向堆叠。	Stack inputs depth-wise.
 dtype	表示张量元素的数值类型。	Represent the numeric type of tensor elements.
 dual_rms_norm	分别对两路输入进行均方根归一化。	RMS-normalize two inputs.
+dump_code_source	导出未执行 jt.code 变量的展开后 C++/CUDA 源码。	Return the expanded C++/CUDA JIT source for an unexecuted jt.code Var.
 dump_memory_snapshot	把分配快照写到文件。	Write an allocation snapshot to a file.
 dump_trace_data	导出执行跟踪数据。	Export collected execution traces.
 earth_mover_distance EarthMoverDistance	用点集之间的搬运代价度量点云差异。	Measure transport cost between point clouds.
@@ -785,6 +787,7 @@ inference_mode	在推理作用域内禁用梯度记录。	Disable gradient recor
 init_process_group	按通信后端和进程信息初始化默认通信组，在集体操作之前调用。	Initialize the default communication group with a backend and rank information before collectives.
 initial_seed get_seed	读取随机数生成器的种子。	Read the generator seed.
 inner	沿最后一维求内积。	Take inner products along the final axis.
+inspect_code	查看未执行 jt.code 变量的展开源码与 NVRTC/NVCC 编译诊断信息。	Inspect the expanded JIT source and NVRTC/NVCC compile diagnostics of an unexecuted jt.code Var.
 int16 short	指定或转换为 int16 类型。	Specify or cast to int16.
 int32 int	指定或转换为 int32 类型。	Specify or cast to int32.
 jittor.Var.long	原生接口将元素转换为 int32。需要 64 位整数时使用 int64()。	The native method casts to int32. Use int64() for 64-bit integers.

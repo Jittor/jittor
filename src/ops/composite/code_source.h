@@ -5,6 +5,7 @@
 // ***************************************************************
 #pragma once
 #include "core/common.h"
+#include "ops/composite/code_source_split.h"
 
 namespace jittor {
 

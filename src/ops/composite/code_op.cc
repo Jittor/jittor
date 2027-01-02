@@ -55,6 +55,7 @@ bool CodeOp::has_custom_loop_options() const {
 }
 
 bool CodeOp::cached_entry_matches(BackendId actual_backend) {
+    if (debug_mode) return false;
     if (!cached_jit_entry) return false;
     if (cached_entry_backend != static_cast<int>(actual_backend)) return false;
     if (cached_entry_use_int64 != (uses_int64_index() ? 1 : 0)) return false;
@@ -311,6 +312,17 @@ void CodeOp::configure_grad() {
     if (!has_grad)
         set_flag(OpFlags::_manual_set_vnbb);
     const DataMap& d = effective_data();
+    auto it_dbg = d.find("_jt_code_debug");
+    debug_mode = (it_dbg != d.end() && it_dbg->second != 0.0);
+    if (debug_mode) {
+        // Never reuse or publish into a shared non-debug CodeEntrySlot.
+        entry_cache_slot.reset();
+        cached_jit_entry = nullptr;
+        nvrtc_code_kernel = nullptr;
+        cached_entry_backend = -1;
+        cached_entry_use_int64 = -1;
+        cached_entry_math_tag = -1;
+    }
     if (d.count("uses_rng")
             || (!cuda_src.empty()
                 && (cuda_src.find("DropoutOpRunner") != string::npos
@@ -529,7 +541,7 @@ VarPtr CodeOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 
     DataMap gradient_data;
     std::shared_ptr<const DataMap> grad_shared_data;
-    if (backend == "acl" && grad_cache && data.empty()
+    if (!debug_mode && backend == "acl" && grad_cache && data.empty()
             && shared_data == grad_cache->forward_default_data
             && grad_cache->single_grad_data) {
         grad_shared_data = grad_cache->single_grad_data;
@@ -540,7 +552,7 @@ VarPtr CodeOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     }
     CodeScalars grad_scalars = scalar_args;
     std::shared_ptr<CodeEntrySlot> slot;
-    if (grad_cache) {
+    if (grad_cache && !debug_mode) {
         const BackendId target_backend = execution_target_backend();
         const int btag = (target_backend != BackendId::Cpu && cuda_tok)
             ? static_cast<int>(target_backend) : static_cast<int>(BackendId::Cpu);
@@ -758,7 +770,7 @@ void CodeOp::grads(Var** douts, VarPtr* dins) {
     }
     DataMap gradient_data;
     std::shared_ptr<const DataMap> grad_shared_data;
-    if (backend == "acl" && grad_cache && data.empty()
+    if (!debug_mode && backend == "acl" && grad_cache && data.empty()
             && shared_data == grad_cache->forward_default_data
             && grad_cache->multi_grad_data) {
         grad_shared_data = grad_cache->multi_grad_data;
@@ -778,7 +790,7 @@ void CodeOp::grads(Var** douts, VarPtr* dins) {
     }
     CodeScalars grad_scalars = scalar_args;
     std::shared_ptr<CodeEntrySlot> slot;
-    if (grad_cache) {
+    if (grad_cache && !debug_mode) {
         const BackendId target_backend = execution_target_backend();
         const int btag = (target_backend != BackendId::Cpu && cuda_tok)
             ? static_cast<int>(target_backend) : static_cast<int>(BackendId::Cpu);
@@ -835,30 +847,12 @@ static string code_op_build_tail(const string& header, const string& src) {
     tail += "#line 1 \"jt.code header\"\n";
     tail += header;
     tail += "\nnamespace jittor {\n#line 1 \"jt.code source\"\n";
-    size_t i = 0;
-    // move cuda kernel function into header
-    for (; i<src.size(); i++) {
-        if (src[i] == ' ' || src[i] == '\t' || src[i] == '\n') {
-            tail += src[i];
-        } else
-        if (src[i] == '_') {
-            int presum = 0;
-            while (i < src.size()) {
-                tail += src[i];
-                if (src[i] == '{') presum ++;
-                else if (src[i] == '}') {
-                    presum--;
-                    if (presum==0)
-                        break;
-                }
-                i++;
-            }
-        } else break;
-    }
-    size_t code_line = 1 + std::count(src.begin(), src.begin() + i, '\n');
+    size_t split = find_code_host_body_offset(src);
+    tail.append(src, 0, split);
+    size_t code_line = 1 + std::count(src.begin(), src.begin() + split, '\n');
     tail += "\n}\n#line 1 \"jt.code generated wrapper\"\n";
     tail += "«CODE:#line " + S(code_line) + " \"jt.code source\"\n";
-    for (; i<src.size(); i++) tail += src[i];
+    tail.append(src, split, string::npos);
     return tail;
 }
 
@@ -1016,7 +1010,7 @@ CodeOp::CodeOp(NanoVector shape, NanoString dtype, vector<Var*>&& inputs, Native
 }
 
 bool CodeOp::try_fuse_linear_epilogue(bool planning_held) {
-    if (!linear_epilogue_consumer.active) return false;
+    if (debug_mode || !linear_epilogue_consumer.active) return false;
     const auto cons = linear_epilogue_consumer;
     if (!cons.fused_cuda_source || cons.capture || cons.rows < 16) return false;
     if (!runtime_flag_no_grad() || amp_reg || keep_graph != 0
@@ -1231,6 +1225,11 @@ void CodeOp::jit_prepare(JK& jk) {
         buf[16] = '\0';
         jk << "«__JT_CODE_FLAGS_HASH:" << buf;
     }
+    const DataMap& d = effective_data();
+    auto it_dbg = d.find("_jt_code_debug");
+    if (debug_mode || (it_dbg != d.end() && it_dbg->second != 0.0)) {
+        jk << "«__JT_CODE_DEBUG:1";
+    }
     const bool accel = executes_on_accelerator();
     const string* prepared = accel ? prepared_cuda_source : prepared_cpu_source;
     if (prepared) {
@@ -1247,13 +1246,20 @@ void CodeOp::jit_prepare(JK& jk) {
 
 #else // JIT
 
+@if(@is_def(__JT_CODE_DEBUG),
+#ifndef JT_CODE_DEBUG
+#define JT_CODE_DEBUG 1
+#endif
+)
+#include "ops/composite/tensor_view.h"
+
 #pragma GCC diagnostic ignored "-Wunused-variable"
 
 @for(i, 0, IN_SIZE,
-    @define(in@i@@_stride@{in@i@@_dim-1},1)
+    @if(in@i@@_dim>0,@define(in@i@@_stride@{in@i@@_dim-1},1))
 )
 @for(i, 0, OUT_SIZE,
-    @define(out@i@@_stride@{out@i@@_dim-1},1)
+    @if(out@i@@_dim>0,@define(out@i@@_stride@{out@i@@_dim-1},1))
 )
 
 // One line each: they expand inside the user's source, and a newline in an
@@ -1261,6 +1267,10 @@ void CodeOp::jit_prepare(JK& jk) {
 @define(ARGS_DEF, @for(i, 0, IN_SIZE, @( in@i@@_type* __restrict__ in@i@@_p, @for(j, 0, in@i@@_dim, @(index_t in@i@@_shape@j,)))) @for(i, 0, OUT_SIZE, @( out@i@@_type* __restrict__ out@i@@_p, @for(j, 0, out@i@@_dim, @(index_t out@i@@_shape@j,)))) int __tmp)
 
 @define(ARGS, @for(i, 0, IN_SIZE, @( in@i@@_p, @for(j, 0, in@i@@_dim, @(in@i@@_shape@j,)))) @for(i, 0, OUT_SIZE, @( out@i@@_p, @for(j, 0, out@i@@_dim, @(out@i@@_shape@j,)))) 0)
+
+@define(VIEWS_DEF, @for(i, 0, IN_SIZE, @( jittor::TensorView<const in@i@@_type, in@i@@_dim> in@i@@_view,)) @for(i, 0, OUT_SIZE, @( jittor::TensorView<out@i@@_type, out@i@@_dim> out@i@@_view,)) int __tmp_v)
+
+@define(VIEWS, @for(i, 0, IN_SIZE, @( in@i@@_view,)) @for(i, 0, OUT_SIZE, @( out@i@@_view,)) 0)
 
 @define(PRECALC, @for(i, 0, IN_SIZE, @for(j, in@i@@_dim-2, -1, -1, auto in@i@@_stride@j = in@i@@_stride@{j+1} * in@i@@_shape@{j+1};)) @for(i, 0, OUT_SIZE, @for(j, out@i@@_dim-2, -1, -1, auto out@i@@_stride@j = out@i@@_stride@{j+1} * out@i@@_shape@{j+1};)))
 
@@ -1296,10 +1306,76 @@ void CodeOp::jit_run() {
     )
 
     @PRECALC
+    // define tensor views
+    @for(i, 0, IN_SIZE,
+        @if(in@i@@_dim==0,
+            @(jittor::TensorView<const in@i@@_type, 0> in@i@@_view{in@i@@_p};),
+            @(jittor::TensorView<const in@i@@_type, in@i@@_dim> in@i@@_view;
+              in@i@@_view.ptr = in@i@@_p;
+              if (in@i->storage_strides.size()) {
+                  @for(j, 0, in@i@@_dim,
+                      in@i@@_view.shape[@j] = in@i@@_shape@j;
+                      in@i@@_view.stride[@j] = in@i->storage_stride(@j);
+                  )
+              } else {
+                  @for(j, 0, in@i@@_dim,
+                      in@i@@_view.shape[@j] = in@i@@_shape@j;
+                      in@i@@_view.stride[@j] = in@i@@_stride@j;
+                  )
+              })
+        )
+        (void)in@i@@_view;
+    )
+    @for(i, 0, OUT_SIZE,
+        @if(out@i@@_dim==0,
+            @(jittor::TensorView<out@i@@_type, 0> out@i@@_view{out@i@@_p};),
+            @(jittor::TensorView<out@i@@_type, out@i@@_dim> out@i@@_view;
+              out@i@@_view.ptr = out@i@@_p;
+              @for(j, 0, out@i@@_dim,
+                  out@i@@_view.shape[@j] = @if(@j==0, out@i@@_shape0 < 0 ? -out@i@@_shape0 : out@i@@_shape0, out@i@@_shape@j);
+                  out@i@@_view.stride[@j] = out@i@@_stride@j;
+              ))
+        )
+        (void)out@i@@_view;
+    )
+#ifdef JIT_cuda
+#if defined(IS_ROCM)
+    hipStream_t jt_stream = reinterpret_cast<hipStream_t>(
+        backend_stream({BackendId::Rocm, current_device()}, BackendStreamKind::Compute).handle);
+    (void)jt_stream;
+#elif defined(IS_CUDA)
+    cudaStream_t jt_stream = reinterpret_cast<cudaStream_t>(
+        backend_stream({accelerator_backend_id(), current_device()}, BackendStreamKind::Compute).handle);
+    (void)jt_stream;
+#endif
+#endif
 
     {
         @CODE
     }
+#ifdef JIT_cuda
+#ifdef JT_CODE_DEBUG
+#if defined(IS_ROCM)
+    {
+        hipError_t __jt_dbg_err = hipGetLastError();
+        CHECK(__jt_dbg_err == hipSuccess)
+            << "[jt.code debug] HIP launch error: " << hipGetErrorString(__jt_dbg_err);
+        __jt_dbg_err = hipDeviceSynchronize();
+        CHECK(__jt_dbg_err == hipSuccess)
+            << "[jt.code debug] HIP device error: " << hipGetErrorString(__jt_dbg_err);
+    }
+#elif defined(IS_CUDA)
+    {
+        cudaError_t __jt_dbg_err = cudaGetLastError();
+        CHECK(__jt_dbg_err == cudaSuccess)
+            << "[jt.code debug] CUDA launch error: " << cudaGetErrorString(__jt_dbg_err);
+        __jt_dbg_err = cudaDeviceSynchronize();
+        CHECK(__jt_dbg_err == cudaSuccess)
+            << "[jt.code debug] CUDA device error: " << cudaGetErrorString(__jt_dbg_err);
+    }
+#endif
+#endif
+#endif
 }
 
 } // jittor

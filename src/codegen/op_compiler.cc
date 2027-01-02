@@ -85,16 +85,28 @@ static string annotate_jit_run_lines(const string& src, const string& path) {
 // is the right one anyway.
 static string line_directive_at(const string& src, size_t pos) {
     if (!pos) return "";
-    size_t marker = src.rfind("#line ", pos-1);
-    if (marker == string::npos) return "";
-    size_t directive_end = src.find('\n', marker);
-    if (directive_end == string::npos || directive_end >= pos) return "";
-    std::istringstream directive(src.substr(marker + 6, directive_end - marker - 6));
-    size_t line = 0;
-    string path;
-    if (!(directive >> line) || !(directive >> std::quoted(path))) return "";
-    line += std::count(src.begin() + directive_end + 1, src.begin() + pos, '\n');
-    return "#line " + S(line) + " \"" + line_directive_path(path) + "\"\n";
+    size_t search = pos - 1;
+    while (true) {
+        size_t marker = src.rfind("#line ", search);
+        if (marker == string::npos) return "";
+        size_t line_start = marker;
+        while (line_start > 0 && (src[line_start - 1] == ' ' || src[line_start - 1] == '\t'))
+            --line_start;
+        if (line_start == 0 || src[line_start - 1] == '\n') {
+            size_t directive_end = src.find('\n', marker);
+            if (directive_end != string::npos && directive_end < pos) {
+                std::istringstream directive(src.substr(marker + 6, directive_end - marker - 6));
+                size_t line = 0;
+                string path;
+                if ((directive >> line) && (directive >> std::quoted(path))) {
+                    line += std::count(src.begin() + directive_end + 1, src.begin() + pos, '\n');
+                    return "#line " + S(line) + " \"" + line_directive_path(path) + "\"\n";
+                }
+            }
+        }
+        if (marker == 0) return "";
+        search = marker - 1;
+    }
 }
 
 DECLARE_FLAG(string, jittor_path);
@@ -769,7 +781,7 @@ string precompile(unordered_map<string,string> defs, string src, unordered_map<s
                     USER_CHECK(defs.count(value + "_dim"))
                         << "JIT variable " << value << " is not defined";
                     int dim = std::stoi(defs.at(value+"_dim"));
-                    vector<string> keys = {"", "p", "dim", "type"};
+                    vector<string> keys = {"", "p", "dim", "type", "view"};
                     for (int i=0; i<dim; i++) {
                         keys.push_back("stride"+S(i));
                         keys.push_back("shape"+S(i));
@@ -790,11 +802,13 @@ string precompile(unordered_map<string,string> defs, string src, unordered_map<s
                         macros[to] = from;
                         new_src += "#define "+to+" "+from+"\n";
                     }
+                    new_src += line_directive_at(src, l);
                     i = l-1;
                     continue;
                 } else
                 if (args.size()) {
                     // syntax: @e0(i0,i1,...,in) -> e0_p[i0*e0_stride0+i1*e0_stride1+...]
+                    // and for 0-D tensors: @e0() -> e0_p[0]
                     USER_CHECK(expr.size()) << "@ call has an empty expression before '('";
 
                     int nid=(int)expr.size();
@@ -816,14 +830,28 @@ string precompile(unordered_map<string,string> defs, string src, unordered_map<s
                     }
                     USER_CHECK(macros.count(dim))
                         << expr << " is not a JIT variable or macro";
-                    USER_CHECKop(macros.at(dim), ==, S(args.size()))
+                    const bool empty_call = (args.size() == 1 && strip(args[0]).empty());
+                    if (empty_call && macros.at(dim) == "0") {
+                        new_src += prefix + "p[0]";
+                        i = l-1;
+                        continue;
+                    }
+                    const size_t nargs = empty_call ? 0 : args.size();
+                    USER_CHECKop(macros.at(dim), ==, S(nargs))
                         << expr << " dimension does not match its argument count";
                     std::stringstream ss;
                     ss << prefix << "p[";
+                    const bool debug_bounds = defs.count("__JT_CODE_DEBUG")
+                        && defs.at("__JT_CODE_DEBUG") != "0";
                     for (uint ii=0; ii<args.size(); ii++) {
                         string arg = precompile(defs, args[ii], macros);
                         if (ii) ss << "+";
-                        ss << '(' << arg << ")*" << prefix << "stride" << ii;
+                        if (debug_bounds) {
+                            ss << "jittor::jt_code_checked_axis(" << ii << ",(" << arg << "),"
+                               << prefix << "shape" << ii << ")*" << prefix << "stride" << ii;
+                        } else {
+                            ss << '(' << arg << ")*" << prefix << "stride" << ii;
+                        }
                     }
                     ss << ']';
                     new_src += ss.str();
@@ -899,7 +927,9 @@ string OpCompiler::get_jit_src(Op* op, bool fused_member) {
     for (auto &t : jit_define) {
         // don't add CODE in define
         // this allowed comment exsit in CODE
-        if (t.first == "CODE" || t.first == "HEADER" || t.first == "__JT_CODE_FLAGS_HASH")
+        if (t.first == "CODE" || t.first == "HEADER"
+                || t.first == "__JT_CODE_FLAGS_HASH"
+                || t.first == "__JT_CODE_DEBUG")
             continue;
         string src = "#define " + t.first + " ";
         for (char c : t.second) {
