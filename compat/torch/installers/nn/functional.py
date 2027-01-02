@@ -1072,6 +1072,11 @@ def _binary_cross_entropy_with_logits(input, target, weight=None, size_average=N
 def _nll_loss(input, target, weight=None, size_average=None, ignore_index=-100,
               reduce=None, reduction="mean"):
     reduction = _legacy_reduction(reduction, size_average, reduce)
+    _check_reduction(reduction)
+    if weight is not None and input.ndim >= 1:
+        c = int(input.shape[1]) if input.ndim >= 2 else int(input.shape[0])
+        if weight.ndim != 1 or int(weight.shape[0]) != c:
+            raise RuntimeError(f"weight tensor should be defined either for all {c} classes or no classes but got weight tensor of shape: {list(weight.shape)}")
     return _native_nll(input, target, weight=weight, ignore_index=ignore_index, reduction=reduction)
 
 
@@ -1130,7 +1135,7 @@ def _poisson_nll(input, target, log_input=True, full=False, size_average=None,
 
 from types import MappingProxyType
 from ..compat_final_batch45 import multilabel_margin_loss as _multilabel_margin_loss
-from .loss_modules import (BCEWithLogitsLoss, CTCLoss, CrossEntropyLoss, LOSS_CLASSES, PixelShuffle, PixelUnshuffle, UpsamplingNearest2d, UpsamplingBilinear2d)
+from .loss_modules import (LOSS_CLASSES, OVERRIDE_LOSS_CLASSES, PixelShuffle, PixelUnshuffle, UpsamplingNearest2d, UpsamplingBilinear2d)
 from .extra_api import _adapt_extra, _rms_norm_portable_fp32, _try_acl_rms_norm, _try_single_round_rms_norm
 
 _JT_SOFTMAX = None
@@ -1788,6 +1793,11 @@ def _cross_entropy(input, target, weight=None, size_average=None,
     nn = _context.target_namespace.nn
     _jt_ce = _context.state["nn_functional_native"]['_jt_ce']
     reduction = _legacy_reduction(reduction, size_average, reduce)
+    _check_reduction(reduction)
+    if weight is not None and input.ndim >= 1:
+        c_chk = int(input.shape[1]) if input.ndim >= 2 else int(input.shape[-1])
+        if weight.ndim != 1 or int(weight.shape[0]) != c_chk:
+            raise RuntimeError(f"weight tensor should be defined either for all {c_chk} classes or no classes but got weight tensor of shape: {list(weight.shape)}")
     if (isinstance(target, jt.Var) and target.ndim == input.ndim
             and "int" not in _jittor_dtype_name(target.dtype)):
         if tuple(int(s) for s in target.shape) != tuple(int(s) for s in input.shape):
@@ -2343,22 +2353,11 @@ def _install_functional(ctx):
         F.log_softmax = _log_softmax
     if hasattr(nn, "linear"): F.linear = nn.linear
     if hasattr(nn, "interpolate"):
-        # torch.nn.functional.interpolate defaults to mode='nearest', but
-        # jittor.nn.interpolate defaults to 'bilinear'. Code that omits the
-        # mode (e.g. YOLOV3Neck: F.interpolate(x, scale_factor=2)) silently
-        # gets the wrong upsampling. Wrap so the torch-shim functional matches
-        # torch's default and accepts torch's arg name / extra kwargs. Only
-        # this shim copy is affected, not jittor's native nn.interpolate.
+        # Shim F.interpolate uses torch's mode='nearest' default without mutating native jittor.nn.interpolate.
         _jt_interpolate = nn.interpolate
         F.interpolate = _interpolate
     if hasattr(nn, "cross_entropy_loss"):
         _jt_ce = nn.cross_entropy_loss
-        # torch.nn.functional.cross_entropy(..., label_smoothing=): jittor's
-        # cross_entropy_loss has no label_smoothing (used by many training recipes:
-        # ImageNet, translation, some SFT). Delegate to jittor for ls=0 (verified
-        # correct incl. weight/ignore_index); implement smoothing to match torch:
-        #   loss_i = (1-ls)*nll_i + (ls/C)*smooth_i,  nll_i = -w[t]*logp[i,t],
-        #   smooth_i = -sum_c(w_c*logp[i,c]);  mean divides by sum(w[t]) (or count).
         F.cross_entropy = _cross_entropy
     # These losses are native functional implementations.  Torch mode only
     # publishes the canonical objects; keeping a second fallback body here
@@ -2388,14 +2387,11 @@ def _install_functional(ctx):
     F.ctc_loss = _ctc_loss
     if not hasattr(F, "poisson_nll_loss"):
         F.poisson_nll_loss = _poisson_nll
-    # Override native modules whose Torch semantics require the functional adapters.
-    nn.BCEWithLogitsLoss = _adapt_extra(BCEWithLogitsLoss, ctx.registry)
-    nn.modules.loss.BCEWithLogitsLoss = nn.BCEWithLogitsLoss
-    nn.modules.BCEWithLogitsLoss = nn.BCEWithLogitsLoss
-    nn.CTCLoss = _adapt_extra(CTCLoss, ctx.registry)
-    nn.modules.loss.CTCLoss = nn.CTCLoss
-    nn.CrossEntropyLoss = _adapt_extra(CrossEntropyLoss, ctx.registry)
-    nn.modules.loss.CrossEntropyLoss = nn.CrossEntropyLoss
+    for template in OVERRIDE_LOSS_CLASSES:
+        adapted_loss = _adapt_extra(template, ctx.registry)
+        setattr(nn, template.__name__, adapted_loss)
+        setattr(nn.modules, template.__name__, adapted_loss)
+        setattr(nn.modules.loss, template.__name__, adapted_loss)
     ctx.registry.module_map["torch.nn.modules.loss"] = nn.modules.loss
     F.multilabel_margin_loss = _multilabel_margin_loss
     _loss_functions = {}
@@ -2403,8 +2399,7 @@ def _install_functional(ctx):
         _loss_functions[template.functional_name] = getattr(F, template.functional_name)
         if not hasattr(nn, template.__name__):
             setattr(nn, template.__name__, _adapt_extra(template, ctx.registry))
-        if not hasattr(nn.modules.loss, template.__name__):
-            setattr(nn.modules.loss, template.__name__, getattr(nn, template.__name__))
+        setattr(nn.modules.loss, template.__name__, getattr(nn, template.__name__))
     # pixel_shuffle / pixel_unshuffle (super-resolution, some VAE decoders): jittor's
     # functional lacks them. (N, C*r^2, H, W) <-> (N, C, H*r, W*r). Verified vs torch.
     if not hasattr(F, "pixel_shuffle"):

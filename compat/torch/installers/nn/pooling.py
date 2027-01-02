@@ -133,9 +133,9 @@ def _max_pool2d_execute(self, x):
     else:
         dl = _fast_pair(self.dilation, "dilation")
         no_dil = _no_dilation(dl)
-    if not no_dil:
+    layer = self.__dict__.get("_layer")
+    if not no_dil or layer is None:
         return max_pool2d(x, ks, st, pd, dl, self.ceil_mode, self.return_indices)
-    layer = self._layer
     layer.kernel_size = ks
     layer.stride = st
     layer.padding = pd

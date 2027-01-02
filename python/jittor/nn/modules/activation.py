@@ -85,7 +85,7 @@ class Sigmoid(jt.Module):
 
 
 class Softplus(jt.Module):
-    def __init__(self, beta=1, threshold=20):
+    def __init__(self, beta=1.0, threshold=20.0):
         self.beta = beta
         self.threshold = threshold
 
@@ -178,6 +178,9 @@ class Softmax(_SoftmaxBase):
 
 class LogSoftmax(_SoftmaxBase):
     _function_name = "log_softmax"
+
+    def __init__(self, dim=None):
+        super().__init__(dim)
 
 
 class GELU(_FunctionModule):

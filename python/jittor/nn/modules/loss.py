@@ -21,8 +21,8 @@ class CrossEntropyLoss(jt.Module):
 
 
 class MSELoss(jt.Module):
-    def __init__(self, reduction="mean"):
-        self.reduction = reduction
+    def __init__(self, size_average=None, reduce=None, reduction="mean"):
+        self.reduction = _legacy_reduction(reduction, size_average, reduce)
 
     def execute(self, output, target):
         return jt.nn.mse_loss(output, target, self.reduction)
@@ -46,16 +46,9 @@ class BCELoss(jt.Module):
 
 class L1Loss(jt.Module):
     def __init__(self, size_average=None, reduce=None, reduction="mean"):
-        if size_average is not None or reduce is not None:
-            if reduce is False:
-                reduction = "none"
-            elif size_average is False:
-                reduction = "sum"
-            else:
-                reduction = "mean"
         self.size_average = size_average
         self.reduce = reduce
-        self.reduction = reduction
+        self.reduction = _legacy_reduction(reduction, size_average, reduce)
 
     def execute(self, output, target):
         return jt.nn.l1_loss(output, target, reduction=self.reduction)
@@ -88,8 +81,8 @@ class BCEWithLogitsLoss(jt.Module):
 
 
 class KLDivLoss(jt.Module):
-    def __init__(self, reduction: str = "mean", log_target: bool = False):
-        self.reduction = reduction
+    def __init__(self, size_average=None, reduce=None, reduction: str = "mean", log_target: bool = False):
+        self.reduction = _legacy_reduction(reduction, size_average, reduce)
         self.log_target = log_target
 
     def execute(self, input: jt.Var, target: jt.Var) -> jt.Var:

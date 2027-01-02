@@ -2257,11 +2257,11 @@ def _register_buffer(self, name, tensor=None, persistent=True, **kwargs):
                 and name not in self.__dict__.get("_buffer_names", ())
                 and name not in self._buffers):
             raise KeyError(f"attribute '{name}' already exists")
-        if tensor is not None and not isinstance(tensor, jt.Var):
-            raise TypeError(
-                f"cannot assign '{type(tensor).__name__}' object to buffer "
-                f"'{name}' (torch Tensor or None required)"
-            )
+    if tensor is not None and not isinstance(tensor, jt.Var):
+        raise TypeError(
+            f"cannot assign '{type(tensor).__name__}' object to buffer "
+            f"'{name}' (torch Tensor or None required)"
+        )
     return _ORIG_MODULE_REGISTER_BUFFER(self, name, tensor, persistent=persistent)
 
 
@@ -2647,15 +2647,7 @@ def _bind_rocm_silu_provider(nn):
 
 
 def _install_module_methods(nn, registry=None):
-    """Bind the torch-compatible ``nn.Module`` methods; all are module level.
-
-    Every object bound here is defined at module scope above, so a single Module
-    method is a single importable function that can be unit-tested on its own.
-    The ``_ORIG_MODULE_*`` handles the wrappers delegate to are captured at
-    import time for the same reason ``installers/tensor.py`` captures its
-    natives: install replaces the attributes they read, so a late lookup would
-    recurse.
-    """
+    """Bind the torch-compatible ``nn.Module`` methods; all are module level."""
     registry = registry_for(jt, registry)
     _nn_dict = vars(nn)
     M = _nn_dict.get("Module")
@@ -2704,8 +2696,12 @@ def _install_module_methods(nn, registry=None):
     _pipeline_state["threshold"] = _pipelining_from_environment()
     _pipeline_state["mark"] = 0
 
+    from .repr_contracts import _module_get_name, _module_repr
     M.execute = _execute
     M.extra_repr = _module_extra_repr
+    M.__repr__ = _module_repr
+    M.__str__ = _module_repr
+    M._get_name = _module_get_name
     if not hasattr(M, "forward"):
         M.forward = _forward_alias
     M._dispatch_call = _call

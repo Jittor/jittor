@@ -339,17 +339,12 @@ def install_parity(ctx):
     modules.instancenorm = instancenorm
 
     loss_mod = registry.ensure("torch.nn.modules.loss")
+    from jittor.nn.functional.loss import _legacy_reduction
     if not hasattr(loss_mod, "_Loss"):
-        class _Loss(nn.Module):
+        class _Loss(nn.Module, metaclass=abc.ABCMeta):
             def __init__(self, size_average=None, reduce=None, reduction="mean"):
                 super().__init__()
-                if size_average is not None or reduce is not None:
-                    if size_average is False or reduce is False:
-                        self.reduction = "sum" if size_average is False else "none"
-                    else:
-                        self.reduction = "mean"
-                else:
-                    self.reduction = reduction
+                self.reduction = _legacy_reduction(reduction, size_average, reduce)
         loss_mod._Loss = _Loss
     if not hasattr(loss_mod, "_WeightedLoss"):
         class _WeightedLoss(loss_mod._Loss):
@@ -357,6 +352,22 @@ def install_parity(ctx):
                 super().__init__(size_average, reduce, reduction)
                 self.register_buffer("weight", weight)
         loss_mod._WeightedLoss = _WeightedLoss
+    for _lname in (
+        "L1Loss", "MSELoss", "KLDivLoss", "CTCLoss", "HuberLoss", "SmoothL1Loss",
+        "MarginRankingLoss", "CosineEmbeddingLoss", "GaussianNLLLoss",
+        "PoissonNLLLoss", "MultiLabelMarginLoss", "BCEWithLogitsLoss",
+    ):
+        _lcls = getattr(nn, _lname, None)
+        if isinstance(_lcls, type):
+            setattr(loss_mod, _lname, _lcls)
+            if isinstance(loss_mod._Loss, abc.ABCMeta):
+                loss_mod._Loss.register(_lcls)
+    for _wlname in ("BCELoss", "CrossEntropyLoss", "NLLLoss"):
+        _wlcls = getattr(nn, _wlname, None)
+        if isinstance(_wlcls, type):
+            setattr(loss_mod, _wlname, _wlcls)
+            if isinstance(loss_mod._WeightedLoss, abc.ABCMeta):
+                loss_mod._WeightedLoss.register(_wlcls)
     modules.loss = loss_mod
 
     stateless = registry.ensure("torch.nn.utils.stateless")

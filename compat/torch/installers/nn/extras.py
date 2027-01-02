@@ -820,22 +820,7 @@ def _install_nn_extras(nn, registry=None):
             _dc.execute = _extra_api._dropout_execute
             _dc._torch_inplace_patched = True
 
-    # jittor names several activation/layer classes lowercase or snake_case
-    # (nn.ReLU.__name__ == 'relu'); torch code and mmcv's registry key layers by
-    # type(layer).__name__, so normalize them to the torch class names.
-    _TORCH_CLASS_NAMES = [
-        "ReLU", "ReLU6", "LeakyReLU", "PReLU", "RReLU", "ELU", "CELU", "SELU",
-        "GELU", "SiLU", "Mish", "Sigmoid", "Tanh", "Softmax", "Softplus",
-        "Hardswish", "Hardsigmoid", "Hardtanh", "GLU", "Identity",
-    ]
-    for _nm in _TORCH_CLASS_NAMES:
-        _cls = getattr(nn, _nm, None)
-        if isinstance(_cls, type) and getattr(_cls, "__name__", None) != _nm:
-            try:
-                _cls.__name__ = _nm
-                _cls.__qualname__ = _nm
-            except (AttributeError, TypeError) as exc:
-                swallowed("torch/installers/nn.py _install_nn_extras: _cls.__name__ = _nm", exc)
+    from .repr_contracts import install_repr_and_identities
 
     _install_module_methods(nn, registry)
 
@@ -887,6 +872,7 @@ def _install_nn_extras(nn, registry=None):
         embedding_cls._torch_dtype_patched = True
 
     nn.Upsample = _adapt_extra(_extra_api.Upsample, active_registry)
+    install_repr_and_identities(nn, modules_pkg, active_registry)
 
     # Populate torch.nn.modules.activation with all activation classes and __all__
     _act_names = (

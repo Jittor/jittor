@@ -416,7 +416,10 @@ class LayerInitializer:
                             or (self._sync_kw and "sync" in kwargs)
                         )
                     return requested_dtype, requested_device, frozen, sync_supplied
-        arguments = self.signature.bind_partial(module, *args, **kwargs).arguments
+        try:
+            arguments = self.signature.bind_partial(module, *args, **kwargs).arguments
+        except TypeError:
+            return None, None, False, False
         requested_dtype = arguments.get("dtype")
         requested_device = arguments.get("device")
         frozen = bool(arguments.get("_freeze", False)) if self._is_embedding else False
