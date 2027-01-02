@@ -39,6 +39,14 @@ static VarPtr special_gradient_coefficient(double value, Var* like) {
     return result;
 }
 
+struct ScopedUnaryDisableAmp {
+    int prev;
+    explicit ScopedUnaryDisableAmp(bool active) : prev(amp_reg) {
+        if (active) amp_reg = 0;
+    }
+    ~ScopedUnaryDisableAmp() { amp_reg = prev; }
+};
+
 static unordered_set<string> unary_ops = {
     /**
     Returns a copy of the input var, casted to boolean.
@@ -408,6 +416,9 @@ static unordered_set<string> unary_ops = {
     /** Computes log(1+x) with native log1p accuracy for real inputs. */
     "log1p",
 
+    /** Computes base-2 logarithm log2(x) elementwise. */
+    "log2",
+
     /**
      Returns the exponential of the input ``x``. 
 
@@ -428,6 +439,12 @@ static unordered_set<string> unary_ops = {
      */
     "exp",
 
+    /** Computes exp(x) - 1 with native expm1 accuracy near zero. */
+    "expm1",
+
+    /** Computes base-2 exponential 2^x elementwise. */
+    "exp2",
+
     /**
     Returns the square root of the input ``x``. 
 
@@ -447,6 +464,9 @@ static unordered_set<string> unary_ops = {
         jt.Var([0.90530264 0.7489734  0.27268907 1.3255895 ], dtype=float32)
      */
     "sqrt",
+
+    /** Computes reciprocal square root 1 / sqrt(x) elementwise. */
+    "rsqrt",
 
     /**
     Returns the closest integer of the input ``x``. 
@@ -506,6 +526,12 @@ static unordered_set<string> unary_ops = {
         jt.Var([-1.0  0.0  0.0  0.0], dtype=float32)
      */
     "ceil",
+
+    /** Truncates each element toward zero (identity for integers). */
+    "trunc",
+
+    /** Returns elementwise sign (-1/0/+1, NaN-propagating for floats). */
+    "sign",
 
     /**
     Returns the closest integer of the input ``x``. 
@@ -1168,12 +1194,46 @@ VarPtr UnaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         auto denominator = make_binary(x, one, ns_add);
         return make_binary(dout, denominator, ns_divide);
     }
+    if (ns == ns_log2) {
+        auto ln2 = special_gradient_coefficient(0.693147180559945309417232121458176568, x);
+        auto r = make_binary(dout, make_binary(x, ln2, ns_multiply), ns_divide);
+        return (r->dtype() != x->dtype()) ? make_unary(r, x->dtype()) : r;
+    }
     if (ns == ns_exp)
         return make_binary(dout, y, ns_multiply);
+    if (ns == ns_expm1) {
+        // `exp` is in white_ops and widens float16/bfloat16 to float32 unless
+        // amp_keep_white is set; cast the gradient back to x->dtype().
+        auto r = make_binary(dout, make_unary(x, ns_exp), ns_multiply);
+        return (r->dtype() != x->dtype()) ? make_unary(r, x->dtype()) : r;
+    }
+    if (ns == ns_exp2) {
+        auto ln2 = special_gradient_coefficient(0.693147180559945309417232121458176568, x);
+        auto r = make_binary(make_binary(dout, y, ns_multiply), ln2, ns_multiply);
+        return (r->dtype() != x->dtype()) ? make_unary(r, x->dtype()) : r;
+    }
     if (ns == ns_sqrt){
         auto two = make_number(2, x);
         auto twoy = make_binary(two, y, ns_multiply);
         return make_binary(dout, twoy, ns_divide);
+    }
+    if (ns == ns_rsqrt) {
+        // d/dx rsqrt(x) = -0.5 * out^3. Compute half-precision backward in
+        // float32 so small inputs (e.g. fp16 x=1e-6 -> out=1000) do not
+        // overflow out^3 before scaling by dout.
+        bool low_precision = x->dtype() == ns_float16 || x->dtype() == ns_bfloat16;
+        VarPtr r;
+        {
+            ScopedUnaryDisableAmp amp_guard(low_precision);
+            VarPtr val = low_precision ? make_unary(y, ns_float32) : VarPtr(y);
+            VarPtr inc = low_precision ? make_unary(dout, ns_float32) : VarPtr(dout);
+            auto neg_half = make_number(-0.5, val);
+            r = make_binary(neg_half, inc, ns_multiply);
+            r = make_binary(r, val, ns_multiply);
+            r = make_binary(r, val, ns_multiply);
+            r = make_binary(r, val, ns_multiply);
+        }
+        return low_precision ? make_unary(r, x->dtype()) : r;
     }
     // dsin(x) = cos(x)
     if (ns == ns_sin)

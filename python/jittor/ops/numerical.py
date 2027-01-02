@@ -184,106 +184,40 @@ def _reduce_broadcast_num(grad, target_shape):
     return grad
 
 
-_BINARY_IEEE_SOURCES = {}
+def _try_acl_dispatch(op_name, *args):
+    if registered_kernel(op_name, "acl") is not None:
+        from .._runtime.dispatch import dispatch_context
+        if dispatch_context(*args).backend in ("acl", "acl_legacy"):
+            return try_dispatch(op_name, *args)
+    return None
 
 
-def _binary_ieee_for(a, b, func):
+def _prepare_float_binary_operands(a, b):
     import jittor as jt
-    src = _BINARY_IEEE_SOURCES.get(func)
-    if src is None:
-        if len(_BINARY_IEEE_SOURCES) >= 64:
-            _BINARY_IEEE_SOURCES.clear()
-        src = _BINARY_IEEE_SOURCES[func] = f'''
-        __inline_static__
-        @python.jittor.auto_parallel(1)
-        void kernel(int n0, int i0, in0_type* _a, in1_type* _b, out0_type* y) {{
-            using namespace std;
-            auto a = _a[i0];
-            auto b = _b[i0];
-            y[i0] = {func};
-        }}
-        kernel(in0->num, 0, in0_p, in1_p, out0_p);
-        '''
-    flags = jt.flags
-    previous = flags.compile_options
-    options = dict(previous)
-    options["FLAGS: -O2 "] = 1
-    flags.compile_options = options
-    try:
-        return jt.code(a.shape, a.dtype, [a, b], cpu_src=src, cuda_src=src)
-    finally:
-        flags.compile_options = previous
+    from jittor._core.var import device_scope_like
+    if not isinstance(a, Var) and not isinstance(b, Var):
+        a = jt.array(a)
+        b = jt.array(b)
+    elif not isinstance(a, Var):
+        with device_scope_like(b, prefer_reference=True):
+            a = jt.array(a)
+    elif not isinstance(b, Var):
+        with device_scope_like(a, prefer_reference=True):
+            b = jt.array(b)
+    if not a.dtype.is_float() and not b.dtype.is_float():
+        a = a.cast("float32")
+        b = b.cast("float32")
+    return a, b
 
 
 def _xlogy_safe(x, y):
-    import jittor as jt
-    from jittor._core.var import device_scope_like
-    if not isinstance(x, Var) and not isinstance(y, Var):
-        x = jt.array(x)
-        y = jt.array(y)
-    elif not isinstance(x, Var):
-        with device_scope_like(y, prefer_reference=True):
-            x = jt.array(x)
-    elif not isinstance(y, Var):
-        with device_scope_like(x, prefer_reference=True):
-            y = jt.array(y)
-    common = jt.binary_dtype_infer("add", x.dtype, y.dtype)
-    common_dn = str(common).replace("torch.", "")
-    if common_dn not in ("float16", "bfloat16", "float32", "float64"):
-        common_dn = "float32"
-    if str(x.dtype).replace("torch.", "") != common_dn:
-        x = x.cast(common_dn)
-    if str(y.dtype).replace("torch.", "") != common_dn:
-        y = y.cast(common_dn)
-
-    class _XLogY(jt.Function):
-        def execute(self, a, b):
-            self.a = a
-            self.b = b
-            with device_scope_like(a, prefer_reference=True):
-                prod = a * jt.log(b)
-                zero_cond = (a == 0) & jt.logical_not(jt.isnan(b))
-                out = jt.ternary(zero_cond, jt.zeros_like(prod).stop_grad(), prod)
-            if not a.is_stop_grad() or not b.is_stop_grad():
-                out.start_grad()
-            return out
-
-        def grad(self, grad_output):
-            a, b = self.a, self.b
-            with device_scope_like(a, prefer_reference=True):
-                log_b = jt.log(b)
-                dx_factor = jt.ternary((a == 0) & (b == 0), jt.zeros_like(log_b), log_b)
-                da = grad_output * dx_factor
-                db = grad_output * (a / b)
-            return _reduce_broadcast_num(da, a.shape), _reduce_broadcast_num(db, b.shape)
-
-    return _XLogY.apply(x, y)
+    x, y = _prepare_float_binary_operands(x, y)
+    return _native_ops.xlogy(x, y)
 
 
-def hypot(a,b):
-    import jittor as jt
-    from jittor._core.var import device_scope_like
-    res = _BACKEND_BINARY_EXT(a, b, 8)
-    if res is not None:
-        return res
-    with device_scope_like(a, prefer_reference=True):
-        aa = jt.abs(a)
-        bb = jt.abs(b)
-        any_inf = jt.isinf(a) | jt.isinf(b)
-        safe_aa = jt.ternary(any_inf, jt.ones_like(aa).stop_grad(), aa)
-        safe_bb = jt.ternary(any_inf, jt.ones_like(bb).stop_grad(), bb)
-        # Use a single complementary mask so ties (|a| == |b|) route one
-        # operand to mx and the other to mn instead of sending both gradients
-        # to the second operand via BinaryOp::grad(maximum/minimum).
-        swap = safe_aa >= safe_bb
-        mx = jt.ternary(swap, safe_aa, safe_bb)
-        mn = jt.ternary(swap, safe_bb, safe_aa)
-        is_zero = (mx == 0)
-        safe_mx = jt.ternary(is_zero, jt.ones_like(mx).stop_grad(), mx)
-        r = mn / safe_mx
-        finite_h = jt.ternary(is_zero, mx, mx * jt.sqrt(1.0 + r * r))
-        inf_val = jt.full_like(finite_h, float("inf")).stop_grad()
-        return jt.ternary(any_inf, inf_val, finite_h)
+def hypot(a, b):
+    a, b = _prepare_float_binary_operands(a, b)
+    return _native_ops.hypot(a, b)
 
 
 _DEGREES_PER_RADIAN = 180.0 / np.pi
@@ -304,71 +238,26 @@ def deg2rad(x):
     return x * _RADIANS_PER_DEGREE
 
 
-def arctan2(y,x):
-    res = _BACKEND_BINARY_EXT(y, x, 1)
-    if res is not None:
-        return res
-    from jittor._runtime.dispatch import try_dispatch
-    from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
-    fast = try_dispatch("math.atan2", y, x)
+def arctan2(y, x):
+    fast = _try_acl_dispatch("math.atan2", y, x)
     if fast is not None:
         return fast
-    import jittor as jt
-    from jittor._core.var import device_scope_like
-    if not isinstance(y, Var):
-        with device_scope_like(x, prefer_reference=True):
-            y = jt.array(y)
-    if not isinstance(x, Var):
-        with device_scope_like(y, prefer_reference=True):
-            x = jt.array(x)
-    common = jt.binary_dtype_infer("add", y.dtype, x.dtype)
-    out_dn = str(common).replace("torch.", "")
-    if out_dn not in ("float16", "bfloat16", "float32", "float64"):
-        out_dn = "float32"
-    if str(y.dtype).replace("torch.", "") != out_dn:
-        y = y.cast(out_dn)
-    if str(x.dtype).replace("torch.", "") != out_dn:
-        x = x.cast(out_dn)
-    out_shape = _broadcast_shapes_num(y.shape, x.shape)
-
-    class _Atan2(jt.Function):
-        def execute(self, y_in, x_in):
-            self.y = y_in
-            self.x = x_in
-            yb = jt.broadcast(y_in, out_shape) if tuple(int(s) for s in y_in.shape) != out_shape else y_in
-            xb = jt.broadcast(x_in, out_shape) if tuple(int(s) for s in x_in.shape) != out_shape else x_in
-            if yb.numel() == 0:
-                return yb + xb
-            if out_dn in ("float16", "bfloat16"):
-                out = _binary_ieee_for(yb.cast("float32"), xb.cast("float32"), "atan2(a, b)").cast(out_dn)
-            else:
-                out = _binary_ieee_for(yb, xb, "atan2(a, b)")
-            if not y_in.is_stop_grad() or not x_in.is_stop_grad():
-                out.start_grad()
-            return out
-
-        def grad(self, grad_output):
-            y_in, x_in = self.y, self.x
-            denom = x_in * x_in + y_in * y_in
-            dy = grad_output * (x_in / denom)
-            dx = -grad_output * (y_in / denom)
-            return _reduce_broadcast_num(dy, y_in.shape), _reduce_broadcast_num(dx, x_in.shape)
-
-    return _Atan2.apply(y, x)
+    y, x = _prepare_float_binary_operands(y, x)
+    return _native_ops.atan2(y, x)
 
 
 atan2 = arctan2
 
 def log2(x):
     import jittor as jt
-    res = _BACKEND_UNARY_EXT(x, 3, 0.0, 0.0, 0)
-    if res is not None:
-        return res
-    from jittor._runtime.dispatch import try_dispatch
-    fast = try_dispatch("math.log2", x)
+    fast = _try_acl_dispatch("math.log2", x)
     if fast is not None:
         return fast
-    return jt.log(x)/math.log(2.0)
+    if not isinstance(x, Var):
+        x = jt.array(x)
+    if x.dtype.is_complex():
+        return jt.log(x) / math.log(2.0)
+    return _native_ops.log2(x)
 
 
 def safe_log(x):
@@ -577,15 +466,14 @@ def isposinf(x):
 
 def rsqrt(x):
     import jittor as jt
-    res = _BACKEND_UNARY_EXT(x, 7, 0.0, 0.0, 0)
-    if res is not None:
-        return res
-    from jittor._runtime.dispatch import try_dispatch
-    from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
-    fast = try_dispatch("math.rsqrt", x)
+    fast = _try_acl_dispatch("math.rsqrt", x)
     if fast is not None:
         return fast
-    return 1/jt.sqrt(x)
+    if not isinstance(x, Var):
+        x = jt.array(x)
+    if x.dtype.is_complex():
+        return 1 / jt.sqrt(x)
+    return _native_ops.rsqrt(x)
 
 
 def sinc(x):
@@ -657,20 +545,11 @@ def iinfo(dtype):
 
 def expm1(x):
     import jittor as jt
-    res = _BACKEND_UNARY_EXT(x, 5, 0.0, 0.0, 0)
-    if res is not None:
-        return res
-    from jittor._runtime.dispatch import try_dispatch
-    from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
-    fast = try_dispatch("math.expm1", x)
+    fast = _try_acl_dispatch("math.expm1", x)
     if fast is not None:
         return fast
-    # exp(x) rounds to 1 near zero. The factored identity below keeps
-    # sinh(x) unhalved for subnormals and preserves negative zero (adding
-    # the even part of exp(x) to sinh(-0) would yield positive zero).
-    # Bound the arguments of both branches so inactive gradients stay finite.
-    near = jt.abs(x) < 1.0
-    small = jt.ternary(near, x, 0.0)
-    local = jt.sinh(small) * (1.0 + jt.tanh(small * 0.5))
-    tail = jt.exp(jt.ternary(near, 0.0, x)) - 1.0
-    return jt.ternary(near, local, tail)
+    if not isinstance(x, Var):
+        x = jt.array(x)
+    if x.dtype.is_complex():
+        return jt.exp(x) - 1
+    return _native_ops.expm1(x)

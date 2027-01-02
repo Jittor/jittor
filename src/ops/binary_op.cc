@@ -473,6 +473,21 @@ unordered_set<string> binary_ops = {
      */
     // @pybind(bitwise_xor, __xor__)
     "bitwise_xor",
+
+    /** Computes elementwise two-argument arctangent atan2(x, y). */
+    "atan2",
+
+    /** Computes elementwise Euclidean hypotenuse sqrt(x^2 + y^2) without overflow. */
+    "hypot",
+
+    /** Copies the sign of y onto the magnitude of x elementwise. */
+    "copysign",
+
+    /** Computes log(exp(x) + exp(y)) stably elementwise. */
+    "logaddexp",
+
+    /** Computes x * log(y) with 0 when x == 0 and y is not NaN. */
+    "xlogy",
 };
 
 // Only the side that is actually short of the result shape gets a
@@ -1005,6 +1020,13 @@ BinaryOp::BinaryOp(Var* x, Var* y, NanoString op) : x(x), y(y) {
             if (!y->is_stop_grad())
                 z->set_flag(VarFlags::_needed_by_backward);
         }
+    } else if (op == ns_copysign) {
+        set_flag(OpFlags::_manual_set_vnbb);
+        if (need_bwd && !x->is_stop_grad()) {
+            // dx = where(x == 0, 0, dout * z / x); dy = 0.
+            x->set_flag(VarFlags::_needed_by_backward);
+            z->set_flag(VarFlags::_needed_by_backward);
+        }
     } else if (bin || bout) {
         set_flag(OpFlags::_manual_set_vnbb);
         if (need_bwd) {
@@ -1053,10 +1075,25 @@ bool BinaryOp::saves_input_for_backward(int input_idx) const {
         return input_idx == 0 ? y_rg : (x_rg || y_rg);
     if (ns == ns_mod || ns == ns_fmod)
         return y_rg;
-    if (ns == ns_pow || ns == ns_maximum || ns == ns_minimum)
+    if (ns == ns_pow || ns == ns_maximum || ns == ns_minimum
+            || ns == ns_atan2 || ns == ns_logaddexp || ns == ns_xlogy)
         return true;
+    if (ns == ns_hypot)
+        return input_idx == 0 ? x_rg : y_rg;
+    if (ns == ns_copysign)
+        return input_idx == 0 ? x_rg : false;
     return false;
 }
+
+namespace {
+struct ScopedBinaryDisableAmp {
+    int prev;
+    explicit ScopedBinaryDisableAmp(bool active) : prev(amp_reg) {
+        if (active) amp_reg = 0;
+    }
+    ~ScopedBinaryDisableAmp() { amp_reg = prev; }
+};
+} // namespace
 
 VarPtr BinaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     if (layout_value && v_index >= 2) return nullptr;
@@ -1362,6 +1399,106 @@ VarPtr BinaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
             auto x_y_log_x = make_binary(z, log_x, ns_multiply);
             return make_ternary(zero_case, zeros, make_binary(dout, x_y_log_x, ns_multiply));
         }
+    }
+    if (ns == ns_atan2) {
+        if (!v->is_float()) return nullptr;
+        bool low_precision = z->dtype() == ns_float16 || z->dtype() == ns_bfloat16;
+        NanoString work_dt = low_precision ? ns_float32 : z->dtype();
+        VarPtr res;
+        {
+            ScopedBinaryDisableAmp amp_guard(low_precision);
+            VarPtr xf = (x->dtype() != work_dt) ? make_unary(x, work_dt) : VarPtr(x);
+            VarPtr yf = (y->dtype() != work_dt) ? make_unary(y, work_dt) : VarPtr(y);
+            VarPtr df = (dout->dtype() != work_dt) ? make_unary(dout, work_dt) : VarPtr(dout);
+            auto x2 = make_binary(xf, xf, ns_multiply);
+            auto y2 = make_binary(yf, yf, ns_multiply);
+            auto denom = make_binary(x2, y2, ns_add);
+            auto zero = make_number(0, denom);
+            auto denom_zero = make_binary(denom, zero, ns_equal);
+            auto safe_denom = make_ternary(denom_zero, make_number(1, denom), denom);
+            VarPtr num = (v_index == 0)
+                ? make_binary(df, yf, ns_multiply)
+                : make_binary(make_unary(df, ns_negative), xf, ns_multiply);
+            res = make_ternary(denom_zero, zero, make_binary(num, safe_denom, ns_divide));
+        }
+        return (res->dtype() != v->dtype()) ? make_unary(res, v->dtype()) : res;
+    }
+    if (ns == ns_hypot) {
+        if (!v->is_float()) return nullptr;
+        bool low_precision = z->dtype() == ns_float16 || z->dtype() == ns_bfloat16;
+        NanoString work_dt = low_precision ? ns_float32 : z->dtype();
+        VarPtr res;
+        {
+            ScopedBinaryDisableAmp amp_guard(low_precision);
+            VarPtr self_in = (v->dtype() != work_dt) ? make_unary(v, work_dt) : VarPtr(v);
+            VarPtr out_f = (out->dtype() != work_dt) ? make_unary(out, work_dt) : VarPtr(out);
+            VarPtr df = (dout->dtype() != work_dt) ? make_unary(dout, work_dt) : VarPtr(dout);
+            auto zero = make_number(0, out_f);
+            auto is_zero = make_binary(out_f, zero, ns_equal);
+            auto safe_out = make_ternary(is_zero, make_number(1, out_f), out_f);
+            auto ratio = make_binary(self_in, safe_out, ns_divide);
+            res = make_ternary(is_zero, zero, make_binary(df, ratio, ns_multiply));
+        }
+        return (res->dtype() != v->dtype()) ? make_unary(res, v->dtype()) : res;
+    }
+    if (ns == ns_copysign) {
+        if (v_index != 0 || !v->is_float()) return nullptr;
+        bool low_precision = z->dtype() == ns_float16 || z->dtype() == ns_bfloat16;
+        NanoString work_dt = low_precision ? ns_float32 : z->dtype();
+        VarPtr res;
+        {
+            ScopedBinaryDisableAmp amp_guard(low_precision);
+            VarPtr xf = (x->dtype() != work_dt) ? make_unary(x, work_dt) : VarPtr(x);
+            VarPtr out_f = (out->dtype() != work_dt) ? make_unary(out, work_dt) : VarPtr(out);
+            VarPtr df = (dout->dtype() != work_dt) ? make_unary(dout, work_dt) : VarPtr(dout);
+            auto zero = make_number(0, xf);
+            auto x_is_zero = make_binary(xf, zero, ns_equal);
+            auto safe_x = make_ternary(x_is_zero, make_number(1, xf), xf);
+            auto ratio = make_binary(out_f, safe_x, ns_divide);
+            res = make_ternary(x_is_zero, zero, make_binary(df, ratio, ns_multiply));
+        }
+        return (res->dtype() != v->dtype()) ? make_unary(res, v->dtype()) : res;
+    }
+    if (ns == ns_logaddexp) {
+        if (!v->is_float()) return nullptr;
+        bool low_precision = z->dtype() == ns_float16 || z->dtype() == ns_bfloat16;
+        NanoString work_dt = low_precision ? ns_float32 : z->dtype();
+        VarPtr res;
+        {
+            ScopedBinaryDisableAmp amp_guard(low_precision);
+            VarPtr xf = (x->dtype() != work_dt) ? make_unary(x, work_dt) : VarPtr(x);
+            VarPtr yf = (y->dtype() != work_dt) ? make_unary(y, work_dt) : VarPtr(y);
+            VarPtr df = (dout->dtype() != work_dt) ? make_unary(dout, work_dt) : VarPtr(dout);
+            auto diff = (v_index == 0)
+                ? make_binary(xf, yf, ns_subtract)
+                : make_binary(yf, xf, ns_subtract);
+            auto sig = make_unary(diff, ns_sigmoid);
+            res = make_binary(df, sig, ns_multiply);
+        }
+        return (res->dtype() != v->dtype()) ? make_unary(res, v->dtype()) : res;
+    }
+    if (ns == ns_xlogy) {
+        if (!v->is_float()) return nullptr;
+        bool low_precision = z->dtype() == ns_float16 || z->dtype() == ns_bfloat16;
+        NanoString work_dt = low_precision ? ns_float32 : z->dtype();
+        VarPtr res;
+        {
+            ScopedBinaryDisableAmp amp_guard(low_precision);
+            VarPtr xf = (x->dtype() != work_dt) ? make_unary(x, work_dt) : VarPtr(x);
+            VarPtr yf = (y->dtype() != work_dt) ? make_unary(y, work_dt) : VarPtr(y);
+            VarPtr df = (dout->dtype() != work_dt) ? make_unary(dout, work_dt) : VarPtr(dout);
+            if (v_index == 0) {
+                auto zero = make_number(0, xf);
+                auto x_zero = make_binary(xf, zero, ns_equal);
+                auto y_le_zero = make_binary(yf, zero, ns_less_equal);
+                auto zero_case = make_binary(x_zero, y_le_zero, ns_logical_and);
+                auto safe_y = make_ternary(zero_case, make_number(1, yf), yf);
+                res = make_ternary(zero_case, zero, make_binary(df, safe_y, ns_xlogy));
+            } else {
+                res = make_binary(df, make_binary(xf, yf, ns_divide), ns_multiply);
+            }
+        }
+        return (res->dtype() != v->dtype()) ? make_unary(res, v->dtype()) : res;
     }
     return nullptr;
 }

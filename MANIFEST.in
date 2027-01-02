@@ -2153,6 +2153,7 @@ include src/type/cpu_math.cc
 include src/type/cpu_math.h
 include src/type/cuda_atomic.h
 include src/type/cuda_limits.h
+include src/type/elem_math_compute.h
 include src/type/floor_divide_compute.h
 include src/type/fp16_compute.h
 include src/type/fp16_op_type.cc
