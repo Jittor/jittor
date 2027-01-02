@@ -44,6 +44,8 @@ struct EventQueue {
                 if (func == nullptr) {
                     stop_requested = true;
                 } else if (!stop_requested) {
+                    if (!thread.joinable())
+                        thread = std::thread(&EventQueue::Worker::loop, this);
                     todos.push_back(func);
                 }
             }
