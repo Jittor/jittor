@@ -1331,11 +1331,9 @@ def sparse_csr_tensor(crow_indices, col_indices, values, size=None, *, dtype=Non
                       check_invariants=None):
     """Construct a CSR sparse tensor matching ``torch.sparse_csr_tensor``."""
     from . import jt
-    from ...types import _dtype_to_str
     from ...tensor_state import compatibility_owner
     owner = compatibility_owner(jt)
-    val_dt = _dtype_to_str(dtype)
-    val_t = owner.as_tensor(values, dtype=val_dt, device=device)
+    val_t = owner.as_tensor(values, dtype=dtype, device=device)
     dev = device if device is not None else val_t.device
     should_check = (
         check_sparse_tensor_invariants.is_enabled()
@@ -1393,8 +1391,6 @@ def sparse_coo_tensor(indices=None, values=None, size=None, dtype=None, device=N
         jt,
         np,
     )
-    from ...types import _dtype_to_str
-    selected = _dtype_to_str(dtype)
     # Support PyTorch's empty-constructor forms:
     #   torch.sparse_coo_tensor(size=(2, 3), ...)
     #   torch.sparse_coo_tensor((2, 3), ...)
@@ -1406,9 +1402,9 @@ def sparse_coo_tensor(indices=None, values=None, size=None, dtype=None, device=N
             size = tuple(int(s) for s in size) if size is not None else (0,)
             from ...tensor_state import compatibility_owner
             owner = compatibility_owner(jt)
-            val_dt = selected or _jittor_dtype_name(owner.get_default_dtype())
+            val_dtype = owner.get_default_dtype() if dtype is None else dtype
             indices = owner.empty((len(size), 0), dtype=owner.int64, device=device)
-            values = owner.empty((0,), dtype=val_dt, device=device)
+            values = owner.empty((0,), dtype=val_dtype, device=device)
         else:
             raise TypeError("sparse_coo_tensor() missing required argument 'values'")
     from jittor._core.var import device_scope_like
@@ -1423,7 +1419,7 @@ def sparse_coo_tensor(indices=None, values=None, size=None, dtype=None, device=N
         val_device = indices.device
     else:
         val_device = "cpu"
-    values = owner.as_tensor(values, dtype=selected, device=val_device)
+    values = owner.as_tensor(values, dtype=dtype, device=val_device)
     idx_device = (
         values.device
         if (device is not None or not isinstance(indices, owner.Var) or indices.device != values.device)
@@ -1798,7 +1794,9 @@ class SparseFloatTensor:
 
     def __new__(cls, *args, **kwargs):
         from . import jt
-        dtype = kwargs.pop("dtype", "float32")
+        from ...tensor_state import compatibility_owner
+        owner = compatibility_owner(jt)
+        dtype = kwargs.pop("dtype", owner.float32)
         device = kwargs.pop("device", None)
         if len(args) == 0:
             return sparse_coo_tensor(jt.empty((1, 0), dtype="int64"), jt.empty((0,), dtype="float32"), size=(0,), dtype=dtype, device=device)
@@ -1862,7 +1860,7 @@ class _SparseFactory(metaclass=_SparseFactoryMeta):
             shape = _legacy_shape(args[0])
         else:
             shape = _legacy_shape(args or (0,))
-        return sparse_coo_tensor(size=shape, dtype=cls._value_type, device=device)
+        return sparse_coo_tensor(size=shape, dtype=getattr(owner, cls._value_type), device=device)
 
 
 class SparseHalfTensor(_SparseFactory):
