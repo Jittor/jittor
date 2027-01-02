@@ -1201,29 +1201,9 @@ def cross(input, other, *, dim=-1, out=None):
     return result
 
 
-_CE_UNARY_LINALG = None
-_CE_BITWISE_LINALG = None
-_CE_LINALG_PROBED = False
-
-
-def _probe_linalg_eager():
-    global _CE_UNARY_LINALG, _CE_BITWISE_LINALG, _CE_LINALG_PROBED
-    if not _CE_LINALG_PROBED:
-        from . import jt
-        _CE_UNARY_LINALG = getattr(jt.core, "_cuda_eager_unary", None)
-        _CE_BITWISE_LINALG = getattr(jt.core, "_cuda_eager_bitwise", None)
-        _CE_LINALG_PROBED = True
-
 def neg(input, *, out=None):
     """torch.neg: alias for torch.negative with optional ``out=``."""
     from .batch43 import validate_bool_operation; validate_bool_operation("neg", (input,))
-    if out is None:
-        if not _CE_LINALG_PROBED:
-            _probe_linalg_eager()
-        if _CE_UNARY_LINALG is not None:
-            res = _CE_UNARY_LINALG(input, 10)
-            if res is not None:
-                return res
     from . import jt
     result = _run_in_frontend(jt.negative, input)
     if out is not None:
@@ -1234,13 +1214,6 @@ def neg(input, *, out=None):
 
 def bitwise_left_shift(input, other, *, out=None):
     """torch.bitwise_left_shift backed by native ``jt.left_shift``."""
-    if out is None:
-        if not _CE_LINALG_PROBED:
-            _probe_linalg_eager()
-        if _CE_BITWISE_LINALG is not None:
-            res = _CE_BITWISE_LINALG(input, other, 3)
-            if res is not None:
-                return res
     from . import jt
     result = _run_in_frontend(jt.left_shift, input, other)
     if out is not None:
@@ -1251,13 +1224,6 @@ def bitwise_left_shift(input, other, *, out=None):
 
 def bitwise_right_shift(input, other, *, out=None):
     """torch.bitwise_right_shift backed by native ``jt.right_shift``."""
-    if out is None:
-        if not _CE_LINALG_PROBED:
-            _probe_linalg_eager()
-        if _CE_BITWISE_LINALG is not None:
-            res = _CE_BITWISE_LINALG(input, other, 4)
-            if res is not None:
-                return res
     from . import jt
     result = _run_in_frontend(jt.right_shift, input, other)
     if out is not None:

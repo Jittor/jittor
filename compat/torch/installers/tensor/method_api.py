@@ -57,7 +57,6 @@ _IS_PINNED_HOST_VAR = getattr(_owner.jt.core, "_is_pinned_host_var", None)
 _CUDA_FAST_INPLACE_ADD = getattr(_owner.jt.core, "_cuda_fast_inplace_add", None)
 _CUDA_FAST_INPLACE_MUL_SCALAR = getattr(_owner.jt.core, "_cuda_fast_inplace_mul_scalar", None)
 _CUDA_FAST_INPLACE_DIV_SCALAR = getattr(_owner.jt.core, "_cuda_fast_inplace_div_scalar", None)
-_CUDA_FAST_NARROW = getattr(_owner.jt.core, "_cuda_fast_narrow", None)
 _CUDA_COMPUTE_WAIT_USER_STREAM = getattr(
     _owner.jt.core, "_cuda_compute_stream_wait_user_stream", None)
 _CUDA_RECORD_VAR_STREAM = getattr(
@@ -2240,15 +2239,10 @@ def _new_tensor(self, data, dtype=None, device=None, requires_grad=False, **kw):
         return _new_finish(_owner.jt.array(data).cast(dt), device, requires_grad)
 
 
-_CE_UNARY_METHOD = None
-_CE_UNARY_METHOD_PROBED = False
-
-
 def _clamp(input, min=None, max=None, min_v=None, max_v=None):
     # accept BOTH torch (min/max) and jittor-native (min_v/max_v) kwarg names:
     # this override REPLACES jt.clamp, and jittor's own ops (e.g. nn.hardswish ->
     # jt.clamp(x+3, min_v=0, max_v=6)) call it with min_v/max_v.
-    global _CE_UNARY_METHOD, _CE_UNARY_METHOD_PROBED
     lo = min if min is not None else min_v
     hi = max if max is not None else max_v
     from jittor._core.hooks import _backward_grad_mode
@@ -2260,21 +2254,6 @@ def _clamp(input, min=None, max=None, min_v=None, max_v=None):
         if hi is not None:
             result = _owner.jt.minimum(result, hi)
         return result
-    if (isinstance(input, _NativeVar)
-            and (lo is not None or hi is not None)
-            and (lo is None or type(lo) in (int, float))
-            and (hi is None or type(hi) in (int, float))):
-        if not _CE_UNARY_METHOD_PROBED:
-            _CE_UNARY_METHOD = getattr(_owner.jt.core, "_cuda_eager_unary", None)
-            _CE_UNARY_METHOD_PROBED = True
-        if _CE_UNARY_METHOD is not None:
-            lo_f = float(lo) if lo is not None else 0.0
-            hi_f = float(hi) if hi is not None else 0.0
-            if (lo_f == lo_f) and (hi_f == hi_f) and (lo is None or hi is None or lo_f <= hi_f):
-                flags = (1 if lo is not None else 0) | (2 if hi is not None else 0)
-                res = _CE_UNARY_METHOD(input, 27, lo_f, hi_f, flags)
-                if res is not None:
-                    return res
     _context = get_install_context(_owner.jt)
     _native = _context.state["tensor_native_api"]
     _native_clamp = _native['_native_clamp']
@@ -2301,25 +2280,7 @@ def _comparison_operand(other):
                               _owner.np.number, _owner.np.bool_))
 
 
-_CE_COMPARE = None
-_CE_COMPARE_PROBED = False
-
-
-def _probe_ce_compare():
-    global _CE_COMPARE, _CE_COMPARE_PROBED
-    if not _CE_COMPARE_PROBED:
-        _CE_COMPARE = getattr(_owner.jt.core, "_cuda_eager_compare", None)
-        _CE_COMPARE_PROBED = True
-
-
 def _torch_eq(input, other, *, out=None):
-    if out is None:
-        if not _CE_COMPARE_PROBED:
-            _probe_ce_compare()
-        if _CE_COMPARE is not None:
-            res = _CE_COMPARE(input, other, 0)
-            if res is not None:
-                return res
     if not _comparison_operand(other):
         raise TypeError("eq(): other must be a Tensor or Number, not " + type(other).__name__)
     res = _binary_native('__eq__', input, other)
@@ -2330,13 +2291,6 @@ def _torch_eq(input, other, *, out=None):
 
 
 def _torch_ne(input, other, *, out=None):
-    if out is None and input is not other:
-        if not _CE_COMPARE_PROBED:
-            _probe_ce_compare()
-        if _CE_COMPARE is not None:
-            res = _CE_COMPARE(input, other, 1)
-            if res is not None:
-                return res
     if not _comparison_operand(other):
         raise TypeError("ne(): other must be a Tensor or Number, not " + type(other).__name__)
     if (input is other and isinstance(input, _NativeVar)
@@ -3988,10 +3942,6 @@ def _narrow(self, dim, start, length):
         raise RuntimeError(
             f"start ({start_i}) + length ({length_i}) exceeds dimension size ({dim_size})."
         )
-    if _CUDA_FAST_NARROW is not None:
-        out = _CUDA_FAST_NARROW(self, d, start_i, length_i)
-        if out is not None:
-            return out
     if nd == 1 and d == 0:
         return self[slice(start_i, start_i + length_i)]
     sl = [slice(None)] * nd

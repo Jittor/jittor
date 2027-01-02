@@ -6,7 +6,13 @@ import jittor as jt
 import numpy as np
 
 from jittor._core.dtypes import var_dtype_name
+from jittor._runtime.dispatch import backend_op
+
+from ..._dispatch_mode import _active_threads
 from ...context import get_install_context
+
+_BACKEND_BINARY_EXT = backend_op("binary_ext")
+_ARITH_PLAIN_TYPES = ()
 from ...types import _device_type_name, _dtype_to_str
 
 
@@ -218,26 +224,21 @@ if (n > 0) {
     return out
 
 
-_CE_BINARY_LOGADDEXP = None
-_CE_BINARY_LOGADDEXP_PROBED = False
-
-
 def logaddexp(input, other):
     """Return ``log(exp(input) + exp(other))`` without overflowing exp()."""
-    global _CE_BINARY_LOGADDEXP, _CE_BINARY_LOGADDEXP_PROBED
-    if not _CE_BINARY_LOGADDEXP_PROBED:
-        import jittor as _jt_ce
-        _CE_BINARY_LOGADDEXP = getattr(_jt_ce.core, "_cuda_eager_binary", None)
-        _CE_BINARY_LOGADDEXP_PROBED = True
-    if _CE_BINARY_LOGADDEXP is not None:
-        out = _CE_BINARY_LOGADDEXP(input, other, 9)
-        if out is not None:
-            return out
-    from importlib import import_module as _import_module
-    from jittor._runtime.dispatch import backend_op
+    if not _active_threads and type(input) in _ARITH_PLAIN_TYPES and type(other) in _ARITH_PLAIN_TYPES:
+        if input.dtype == other.dtype and not input._is_meta and not other._is_meta:
+            res = _BACKEND_BINARY_EXT(input, other, 9)
+            if res is not None:
+                return res
+    elif _active_threads or (_ARITH_PLAIN_TYPES and (
+            (type(input) not in _ARITH_PLAIN_TYPES and not isinstance(input, (int, float, bool)))
+            or (type(other) not in _ARITH_PLAIN_TYPES and not isinstance(other, (int, float, bool))))):
+        from ...wrapper_subclass import dispatch_public_op
+        handled, res = dispatch_public_op("logaddexp", (input, other), {}, logaddexp)
+        if handled:
+            return res
     from ..core import _promote_to_float_dtype
-    _owner = _import_module(__package__)
-    jt = _owner.jt
     common_name = _promote_to_float_dtype(input, other)
     if not isinstance(input, jt.Var):
         input = jt.array(input, dtype=common_name)
@@ -245,13 +246,14 @@ def logaddexp(input, other):
         from jittor._core.var import device_scope_like
         with device_scope_like(input, prefer_reference=True):
             other = jt.array(other, dtype=common_name)
-    if str(input.dtype).replace("torch.", "") != common_name:
+    if var_dtype_name(input) != common_name:
         input = input.cast(common_name)
-    if str(other.dtype).replace("torch.", "") != common_name:
+    if var_dtype_name(other) != common_name:
         other = other.cast(common_name)
-    res = backend_op("binary_ext")(input, other, 9)
-    if res is not None:
-        return res
+    if not getattr(input, "_is_meta", False) and not getattr(other, "_is_meta", False):
+        res = _BACKEND_BINARY_EXT(input, other, 9)
+        if res is not None:
+            return res
     from jittor._runtime.dispatch import try_dispatch
     fast = try_dispatch("math.logaddexp", input, other)
     if fast is not None:
