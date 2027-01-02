@@ -337,6 +337,95 @@ class TestForeachInplace:
             assert torch.cuda.max_memory_allocated() <= before
         assert xs[-1][0].item() == 3.
 
+    def test_scalar_scalars_and_weights_kwargs(self, device):
+        binary_ops = ("add", "sub", "mul", "div", "maximum", "minimum", "clamp_min", "clamp_max")
+        for name in binary_ops:
+            out_fn = getattr(torch, "_foreach_" + name)
+            inp_fn = getattr(torch, "_foreach_" + name + "_")
+
+            xs = [_ready(torch.tensor([2., 4.], device=device)), _ready(torch.tensor([6., 8.], device=device))]
+            expected_s = [_array(t) for t in out_fn(xs, 2.0)]
+            got_s = [_array(t) for t in out_fn(xs, scalar=2.0)]
+            got_s0d = [_array(t) for t in out_fn(xs, scalar=torch.tensor(2.0, device=device))]
+            for e, g, g0 in zip(expected_s, got_s, got_s0d):
+                np.testing.assert_allclose(g, e, rtol=1e-6, atol=1e-6)
+                np.testing.assert_allclose(g0, e, rtol=1e-6, atol=1e-6)
+
+            clones = [_ready(t.clone()) for t in xs]
+            assert inp_fn(clones, scalar=2.0) is None
+            for e, c in zip(expected_s, clones):
+                np.testing.assert_allclose(_array(c), e, rtol=1e-6, atol=1e-6)
+
+            expected_l = [_array(t) for t in out_fn(xs, [2.0, 4.0])]
+            got_l = [_array(t) for t in out_fn(xs, scalars=[2.0, 4.0])]
+            clones_l = [_ready(t.clone()) for t in xs]
+            assert inp_fn(clones_l, scalars=(2.0, 4.0)) is None
+            for e, g, c in zip(expected_l, got_l, clones_l):
+                np.testing.assert_allclose(g, e, rtol=1e-6, atol=1e-6)
+                np.testing.assert_allclose(_array(c), e, rtol=1e-6, atol=1e-6)
+
+        xs = [_ready(torch.tensor([1., 2.], device=device)), _ready(torch.tensor([3., 4.], device=device))]
+        t1 = [_ready(torch.tensor([2., 2.], device=device)), _ready(torch.tensor([4., 4.], device=device))]
+        t2 = [_ready(torch.tensor([2., 4.], device=device)), _ready(torch.tensor([2., 2.], device=device))]
+        for name in ("addcmul", "addcdiv"):
+            out_fn = getattr(torch, "_foreach_" + name)
+            inp_fn = getattr(torch, "_foreach_" + name + "_")
+            expected = [_array(t) for t in out_fn(xs, t1, t2, [0.5, 0.25])]
+            got_list = [_array(t) for t in out_fn(xs, t1, t2, scalars=[0.5, 0.25])]
+            got_tensor = [_array(t) for t in out_fn(xs, t1, t2, scalars=torch.tensor([0.5, 0.25], device=device))]
+            clones = [_ready(t.clone()) for t in xs]
+            assert inp_fn(clones, t1, t2, scalars=torch.tensor([0.5, 0.25], device=device)) is None
+            for e, gl, gt, c in zip(expected, got_list, got_tensor, clones):
+                np.testing.assert_allclose(gl, e, rtol=1e-6, atol=1e-6)
+                np.testing.assert_allclose(gt, e, rtol=1e-6, atol=1e-6)
+                np.testing.assert_allclose(_array(c), e, rtol=1e-6, atol=1e-6)
+
+        ws = [_ready(torch.tensor([0.25, 0.5], device=device)), _ready(torch.tensor([0.5, 0.75], device=device))]
+        lerp_exp = [_array(torch.lerp(a, b, w)) for a, b, w in zip(xs, t1, ws)]
+        lerp_got = [_array(t) for t in torch._foreach_lerp(xs, t1, weights=ws)]
+        lerp_clones = [_ready(t.clone()) for t in xs]
+        assert torch._foreach_lerp_(lerp_clones, t1, weights=ws) is None
+        for e, g, c in zip(lerp_exp, lerp_got, lerp_clones):
+            np.testing.assert_allclose(g, e, rtol=1e-6, atol=1e-6)
+            np.testing.assert_allclose(_array(c), e, rtol=1e-6, atol=1e-6)
+
+        ema = [_ready(torch.tensor([1., 2.], device=device)), _ready(torch.tensor([3., 4.], device=device))]
+        src = [_ready(torch.tensor([5., 6.], device=device)), _ready(torch.tensor([7., 8.], device=device))]
+        with torch.no_grad():
+            torch._foreach_mul_(ema, scalar=0.9)
+            torch._foreach_add_(ema, src, alpha=0.1)
+        np.testing.assert_allclose(_array(ema[0]), [1.4, 2.4], rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(_array(ema[1]), [3.4, 4.4], rtol=1e-6, atol=1e-6)
+
+        with pytest.raises(TypeError):
+            torch._foreach_add(xs, scalar=1.0, alpha=1)
+        with pytest.raises(TypeError):
+            torch._foreach_sub_(xs, scalars=[1.0, 2.0], alpha=1)
+        with pytest.raises(TypeError):
+            torch._foreach_mul_(xs, scalar=[1.0, 2.0])
+        with pytest.raises(TypeError):
+            torch._foreach_mul_(xs, scalar=torch.ones(2, device=device))
+        with pytest.raises(TypeError):
+            torch._foreach_mul_(xs, scalars=1.0)
+        with pytest.raises(TypeError):
+            torch._foreach_mul_(xs, scalars=[torch.tensor(1.0, device=device), torch.tensor(2.0, device=device)])
+        with pytest.raises(TypeError):
+            torch._foreach_mul(xs, t1, scalar=2.0)
+        with pytest.raises(TypeError):
+            torch._foreach_mul(xs)
+        with pytest.raises(TypeError):
+            torch._foreach_addcmul(xs, t1, t2, value=0.5, scalars=[0.5, 0.25])
+        with pytest.raises(TypeError):
+            torch._foreach_addcmul(xs, t1, t2, scalars=0.5)
+        with pytest.raises(TypeError):
+            torch._foreach_addcmul(xs, t1, t2, scalars=torch.ones((2, 1), device=device))
+        with pytest.raises(RuntimeError):
+            torch._foreach_addcmul(xs, t1, t2, scalars=torch.ones(3, device=device))
+        with pytest.raises(TypeError):
+            torch._foreach_lerp(xs, t1, weights=[0.5, 0.25])
+        with pytest.raises(TypeError):
+            torch._foreach_lerp(xs, t1, weight=0.5, weights=ws)
+
 
 instantiate_device_type_tests(TestForeachInplace, globals())
 
@@ -419,5 +508,6 @@ def test_foreach_torch_function_dispatch():
             assert args[0] is items and args[1] is other and kwargs == {"alpha": .5}
     assert torch._foreach_neg_([b]) == "handled"
     assert torch._foreach_mul([torch.ones(2)], other=[b]) == "handled"
+    assert torch._foreach_mul_([b], scalar=0.5) == "handled"
     with pytest.raises(TypeError, match="no implementation found"):
         torch._foreach_abs_(items)
