@@ -84,9 +84,38 @@ class TestDeviceMeshGroups(unittest.TestCase):
             "cuda", [[0, 1], [2, 3]], mesh_dim_names=("dp", "cp"))
         flat = mesh["dp", "cp"]._flatten(mesh_dim_name="dp_cp")
         self.assertIs(mesh["dp_cp"], flat)
+        self.assertIs(mesh[("dp_cp",)], flat)
         self.assertEqual(flat.mesh_dim_names, ("dp_cp",))
         self.assertEqual(flat.size(), 4)
         self.assertEqual(flat.get_group().size(), 4)
+
+    def test_flattened_mesh_name_in_multidim_tuple_slice(self):
+        self.runtime.rank, self.runtime.world_size = 5, 8
+        mesh = self.api.init_device_mesh(
+            "cuda", (2, 2, 2), mesh_dim_names=("dp_replicate", "dp_shard", "cp"))
+        flat = mesh[("dp_shard", "cp")]._flatten(mesh_dim_name="dp_shard_cp")
+        self.assertIs(mesh[("dp_shard_cp",)], flat)
+        self.assertEqual(flat.mesh.tolist(), [4, 5, 6, 7])
+        hsdp = mesh[("dp_replicate", "dp_shard_cp")]
+        self.assertEqual(hsdp.shape, (2, 4))
+        self.assertEqual(hsdp.mesh_dim_names, ("dp_replicate", "dp_shard_cp"))
+        self.assertEqual(hsdp.mesh.tolist(), [[0, 1, 2, 3], [4, 5, 6, 7]])
+        self.assertEqual(hsdp.get_group("dp_replicate").ranks, (1, 5))
+        self.assertEqual(hsdp.get_group("dp_shard_cp").ranks, (4, 5, 6, 7))
+        self.assertEqual(hsdp["dp_replicate"].mesh.tolist(), [1, 5])
+        self.assertIs(hsdp["dp_shard_cp"], flat)
+        self.assertIs(mesh.get_group("dp_shard_cp"), flat.get_group())
+        reversed_hsdp = mesh[("dp_shard_cp", "dp_replicate")]
+        self.assertEqual(reversed_hsdp.shape, (4, 2))
+        self.assertEqual(reversed_hsdp.mesh_dim_names, ("dp_shard_cp", "dp_replicate"))
+        self.assertEqual(reversed_hsdp.mesh.tolist(), [[0, 4], [1, 5], [2, 6], [3, 7]])
+        self.assertEqual(reversed_hsdp.get_group("dp_shard_cp").ranks, (4, 5, 6, 7))
+        self.assertEqual(reversed_hsdp.get_group("dp_replicate").ranks, (1, 5))
+        self.assertEqual(hsdp._flatten().mesh.tolist(), [0, 1, 2, 3, 4, 5, 6, 7])
+        with self.assertRaises(KeyError):
+            _ = mesh["dp_replicate"]["dp_shard_cp"]
+        with self.assertRaises(ValueError):
+            _ = mesh[("dp_shard", "dp_shard_cp")]
 
     def test_invalid_ranks_names_and_nonmember_fail(self):
         for ranks in ([0, 0], [4], [-1], []):
