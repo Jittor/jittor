@@ -1,0 +1,130 @@
+"""Stop-grad unaliased in-place writes stay lazy and ordered during training."""
+import numpy as np
+import pytest
+import jittor as jt
+import torch
+
+from _helpers.common import device_flags_for, get_all_device_types
+
+
+@pytest.fixture(params=get_all_device_types())
+def device(request):
+    with jt.flag_scope(**device_flags_for(request.param), auto_flush_ops=0):
+        yield request.param
+
+
+def _count_global_sync(monkeypatch):
+    original = jt.sync_all
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(jt, "sync_all", counted)
+    return calls
+
+
+def test_grad_enabled_new_empty_bernoulli_div_chain_stays_lazy_without_sync(device, monkeypatch):
+    orig_ordered = jt.core._try_ordered_unaliased_inplace
+    orig_defer = jt.core._try_defer_unaliased_inplace
+    ordered_hits = []
+    defer_hits = []
+
+    def observe_ordered(target, source):
+        res = orig_ordered(target, source)
+        ordered_hits.append(bool(res))
+        return res
+
+    def observe_defer(target, source, fresh_result=False, fresh_basic_result=False):
+        res = orig_defer(target, source, fresh_result, fresh_basic_result)
+        defer_hits.append(bool(res))
+        return res
+
+    with torch.enable_grad():
+        x = torch.randn((8, 4, 4, 6), device=device, requires_grad=True)
+        monkeypatch.setattr(jt.core, "_try_ordered_unaliased_inplace", observe_ordered)
+        monkeypatch.setattr(jt.core, "_try_defer_unaliased_inplace", observe_defer)
+        calls = _count_global_sync(monkeypatch)
+
+        mask = x.new_empty((8, 1, 1, 1)).bernoulli_(0.75)
+        if device == "cuda":
+            assert ordered_hits == [True]
+            assert not mask._mem_ptr_now
+
+        mask.div_(0.75)
+        if device == "cuda":
+            assert defer_hits == [True]
+            assert not mask._mem_ptr_now
+
+        out = x * mask
+        out.sum().backward()
+        assert not calls
+
+        mask_np = mask.detach().cpu().numpy()
+        assert np.all(np.isclose(mask_np, 0.0) | np.isclose(mask_np, 1.0 / 0.75))
+        np.testing.assert_allclose(
+            x.grad.detach().cpu().numpy(),
+            np.broadcast_to(mask_np, x.shape),
+            atol=1e-6,
+            rtol=1e-6,
+        )
+
+
+@pytest.mark.parametrize("storage_dtype", [torch.float32, torch.int32, torch.int64])
+def test_grad_enabled_stop_grad_buffer_update_preserves_readers_and_ptr(device, storage_dtype, monkeypatch):
+    orig_ordered = jt.core._try_ordered_unaliased_inplace
+    outcomes = []
+
+    def observe(target, source):
+        res = orig_ordered(target, source)
+        outcomes.append(bool(res))
+        return res
+
+    host_dtype = {torch.int32: np.int32, torch.int64: np.int64}.get(storage_dtype, np.float32)
+    expected = np.arange(12, dtype=host_dtype).reshape(3, 4)
+    with torch.enable_grad():
+        value = torch.tensor(expected, device=device, dtype=storage_dtype)
+        value.sync()
+        pointer = int(value._mem_ptr_now)
+        token, version = value._saved_storage_version()[1:]
+        prior_reader = value * 2
+        increment = 1 if storage_dtype in (torch.int32, torch.int64) else 0.5
+        rhs = value + increment
+
+        monkeypatch.setattr(jt.core, "_try_ordered_unaliased_inplace", observe)
+        calls = _count_global_sync(monkeypatch)
+        assert value.copy_(rhs) is value
+        assert not calls
+        if device == "cuda":
+            assert outcomes == [True]
+        assert value._saved_storage_version()[1:] == [token, version + 1]
+        np.testing.assert_array_equal(value.cpu().numpy(), expected + increment)
+        np.testing.assert_array_equal(prior_reader.cpu().numpy(), expected * 2)
+        assert value.data_ptr() == pointer
+
+
+def test_grad_enabled_requires_grad_alias_and_exported_ptr_decline_fastpath(device):
+    with torch.enable_grad():
+        base = torch.ones((4, 4), device=device, requires_grad=True)
+        non_leaf = base * 2
+        assert not jt.core._try_ordered_unaliased_inplace(non_leaf, torch.zeros_like(non_leaf))
+        assert not jt.core._try_defer_unaliased_inplace(non_leaf, torch.zeros_like(non_leaf), True)
+
+        dst = torch.empty((4, 4), device=device)
+        src_grad = base * 3
+        assert not jt.core._try_ordered_unaliased_inplace(dst, src_grad)
+
+        aliased = torch.empty((4, 4), device=device)
+        view = aliased.view(-1)
+        assert view.numel() == aliased.numel()
+        with torch.no_grad():
+            lazy_rhs = torch.rand((4, 4), device=device)
+        assert not jt.core._try_ordered_unaliased_inplace(aliased, lazy_rhs)
+
+        # Exporting data_ptr() must preserve physical storage address on bernoulli_.
+        exported = torch.empty((4, 4), device=device)
+        ptr = exported.data_ptr()
+        exported.bernoulli_(1.0)
+        assert exported.data_ptr() == ptr
+        np.testing.assert_array_equal(exported.cpu().numpy(), np.ones((4, 4), dtype=np.float32))

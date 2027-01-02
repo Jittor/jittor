@@ -18,6 +18,9 @@ namespace jittor {
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 bool try_ordered_unaliased_var_writeback(VarHolder* target, VarHolder* val_holder, BackendId accel) {
+    if (!runtime_flag_no_grad()
+            && (target->get_requires_grad() || val_holder->get_requires_grad()))
+        return false;
     if (PREDICT_BRANCH_NOT_TAKEN(target->has_conj_in_view() || val_holder->has_conj_in_view()))
         return false;
     Var *a = target->var, *b = val_holder->var;
@@ -31,6 +34,7 @@ bool try_ordered_unaliased_var_writeback(VarHolder* target, VarHolder* val_holde
             || a->capture_owners || a->flag(VarFlags::_kept) || b->flag(VarFlags::_kept)
             || a->flag(VarFlags::_execution_failed) || b->flag(VarFlags::_execution_failed)
             || !a->is_stop_grad() || !b->is_stop_grad()
+            || a->grad_hook || b->grad_hook
             || !a->is_contiguous() || !b->is_contiguous()
             || a->shape != b->shape || a->dtype() != b->dtype()
             || a->placement != b->placement || a->device_id != b->device_id)
@@ -41,13 +45,23 @@ bool try_ordered_unaliased_var_writeback(VarHolder* target, VarHolder* val_holde
         return false;
     Op* update = b->input();
     if (!update || !update->saved_storage_versions.empty()) return false;
-    bool ok_update = update->is_op(op_ids::binary())
-        || (update->is_op(op_ids::setitem()) && !update->_inputs.empty() && update->inputs().front() == a);
-    if (!ok_update) return false;
-    bool consumes_target = false;
-    for (Var* input : update->inputs())
-        consumes_target = consumes_target || input == a;
-    if (!consumes_target || (a->input() && !a->input()->saved_storage_versions.empty()))
+    // Either `b` directly consumes `a` (in-place arithmetic / setitem update,
+    // ordered after earlier readers of `a`), or `a` has no pending readers at
+    // all and `b` is a lazy unmaterialized graph result (e.g. fresh
+    // `new_empty().bernoulli_(p)` / `fill_()` / `copy_(lazy_rhs)`).
+    const bool fresh_unread_fill = a->_outputs.empty() && a->liveness.backward.count() == 1
+        && !b->is_finished() && !b->mem_ptr;
+    if (!fresh_unread_fill) {
+        bool ok_update = update->is_op(op_ids::binary())
+            || (update->is_op(op_ids::setitem())
+                && !update->_inputs.empty() && update->inputs().front() == a);
+        if (!ok_update) return false;
+        bool consumes_target = false;
+        for (Var* input : update->inputs())
+            consumes_target = consumes_target || input == a;
+        if (!consumes_target) return false;
+    }
+    if (a->input() && !a->input()->saved_storage_versions.empty())
         return false;
     for (Op* reader : a->outputs()) {
         if (!reader->saved_storage_versions.empty()) return false;
@@ -65,8 +79,22 @@ bool try_ordered_unaliased_var_writeback(VarHolder* target, VarHolder* val_holde
         std::lock_guard<std::mutex> guard(share_ring_mutex());
         if (a->share_next) return false;
     }
+    if (fresh_unread_fill && !version && !a->autograd_alias) {
+        // Neither `data_ptr()` nor any alias or pending reader has ever
+        // observed `a`'s storage. Replacing `target` with a lazy `copy(b)`
+        // avoids materializing `b` or creating a `share_src` ring so chained
+        // in-place ops (e.g. `new_empty().bernoulli_(p).div_(p)`) stay lazy.
+        static auto make_copy = op_constructor<VarPtr, Var*>("copy");
+        VarPtr keep_a(a);
+        VarHolder copied(make_copy(b));
+        copied.var->set_stop_grad();
+        target->assign(&copied);
+        target->own_holder();
+        return true;
+    }
     static auto make_write_back = op_constructor<vector<VarPtr>, vector<Var*>&&, vector<Var*>&&>("write_back");
     auto written = make_write_back(vector<Var*>{a}, vector<Var*>{b});
+    written[0]->set_stop_grad();
     VarHolder result(move(written[0]));
     target->assign(&result);
     return true;
@@ -74,6 +102,9 @@ bool try_ordered_unaliased_var_writeback(VarHolder* target, VarHolder* val_holde
 
 bool try_defer_unaliased_var_inplace(VarHolder* target, VarHolder* replacement,
                                      BackendId accel, bool fresh_result) {
+    if (!runtime_flag_no_grad()
+            && (target->get_requires_grad() || replacement->get_requires_grad()))
+        return false;
     if (PREDICT_BRANCH_NOT_TAKEN(target->has_conj_in_view() || replacement->has_conj_in_view()))
         return false;
     Var *a = target->var, *b = replacement->var;
@@ -81,7 +112,9 @@ bool try_defer_unaliased_var_inplace(VarHolder* target, VarHolder* replacement,
     if (dtype != ns_float32 && dtype != ns_float16 && dtype != ns_bfloat16) return false;
     if (a == b || a->mem_ptr || a->is_finished() || target->view || target->views
             || a->share_src || a->share_next
-            || !a->is_stop_grad() || !a->is_contiguous()
+            || !a->is_stop_grad() || !b->is_stop_grad()
+            || a->grad_hook || b->grad_hook
+            || !a->is_contiguous()
             || a->shape != b->shape || a->dtype() != b->dtype()
             || a->placement != b->placement || a->device_id != b->device_id)
         return false;
@@ -167,6 +200,7 @@ bool try_defer_unaliased_var_inplace(VarHolder* target, VarHolder* replacement,
         {
             static auto make_copy = op_constructor<VarPtr, Var*>("copy");
             VarHolder copied(make_copy(b));
+            copied.var->set_stop_grad();
             target->assign(&copied);
         }
         target->own_holder();
