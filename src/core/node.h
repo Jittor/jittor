@@ -736,6 +736,10 @@ EXTERN_LIB GraphMutationMutex& graph_mutation_mutex();
 // single-output differentiable storage view whose producer stays alive for
 // autograd. Returns false when the caller must fall back to finish_unfused().
 bool finish_eager_storage_view_fast(Op* op, Var* source, Var* view);
+// Fast single-lock liveness finish for a single-output Op (generalizing
+// finish_eager_storage_view_fast to 0..3 inputs and stop_grad/no_grad ops).
+// Returns false if the caller should fall back to finish_unfused().
+bool finish_single_op_fast(Op* op);
 
 struct SetupFreeBuffer {
 

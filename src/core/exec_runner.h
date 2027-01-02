@@ -180,4 +180,32 @@ int64 eager_other_dispatch_count();
 bool try_eager_materialize_storage_view(Op* op);
 int64 eager_storage_view_count();
 
+// Unified Precompiled Single-Op Fast-Track (shared by parallel_compiler,
+// run_exec_plan, try_run_single_cuda_op_fast, tier0_ops, and front-door
+// bindings so guard validation, stream handoff, and kernel launch live ONCE
+// in core).
+bool can_precompiled_direct_dispatch_in_plan(Op* op, BackendId exec_backend);
+bool can_precompiled_cast_reduce_in_plan(Op* op0, Op* op1, BackendId exec_backend);
+bool try_launch_precompiled_single_cuda_op(Op* op);
+int64 precompiled_in_plan_dispatch_count();
+int64 precompiled_direct_dispatch_count();
+
+// Shared core direct-dispatch guard & precompiled CUDA launchers.
+// Validates runtime flags, capture, rematerialization, tracing, profiling,
+// async inflight, autograd/stop_grad, contiguity, placement, device, and
+// storage offset ONCE in core rather than duplicating across py_fast_*.cc.
+bool can_direct_dispatch_cuda_env(bool require_no_grad = true);
+bool can_direct_dispatch_cuda_var(Var* v, int& dev_id,
+                                  bool check_stop_grad = true,
+                                  bool require_zero_offset = true);
+VarPtr try_direct_dispatch_cuda_unary(Var* x, int op_id, float p0, float p1,
+                                      int flags, bool allow_large = false,
+                                      bool non_blocking_entry = false);
+VarPtr try_direct_dispatch_cuda_binary(Var* x, Var* y, int op_id);
+VarPtr try_direct_dispatch_cuda_bitwise(Var* x, Var* y, int op_id);
+VarPtr try_direct_dispatch_cuda_predicate(Var* x, int op_id);
+VarPtr try_direct_dispatch_cuda_compare(Var* x, Var* y, int op_id);
+VarPtr try_direct_dispatch_cuda_where(Var* cond, Var* a, Var* b);
+VarPtr try_direct_dispatch_cuda_clone(Var* x);
+
 } // jittor

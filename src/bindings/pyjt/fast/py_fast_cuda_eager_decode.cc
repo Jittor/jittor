@@ -150,57 +150,13 @@ PyObject* cuda_eager_unary(PyObject* x, int op_id, double p0, double p1, int fla
         if (!allow_large_gelu && xv->num > kMaxEagerElementwiseNumel) return none();
     }
     const NanoString dt = xv->dtype();
-    if (dt == ns_float32) {
-        EagerCudaLaunchScope launch(dev_id);
-        VarPtr out = alloc_cuda_var(xv->shape, ns_float32, dev_id, xv->shape.size() == 0);
-        cuda_fast_unary_f32(
-            effective_op,
-            static_cast<const float*>(xv->mem_ptr),
-            static_cast<float*>(out->mem_ptr),
-            xv->num, static_cast<float>(p0), static_cast<float>(p1), flags);
+    if (dt != ns_float32 && !((dt == ns_float16 || dt == ns_bfloat16) && eager_16f_autocast_clear()))
+        return none();
+    const bool non_blocking = allow_large_gelu && xv->num >= (int64(1) << 20);
+    if (VarPtr out = try_direct_dispatch_cuda_unary(
+            xv, op_id, static_cast<float>(p0), static_cast<float>(p1), flags,
+            allow_large_gelu, non_blocking))
         return wrap_like(x, new VarHolder(std::move(out)));
-    }
-    if ((dt == ns_float16 || dt == ns_bfloat16)
-            && eager_16f_autocast_clear()) {
-        if (allow_large_gelu && xv->num >= (int64(1) << 20)) {
-            // Non-blocking executor acquisition (matching py_fast_nvrtc_cublas.cc):
-            // never releases the GIL on cross-thread contention, declining cleanly
-            // to standard fallback if another thread holds executor entry.
-            PrimaryCtxVerifiedScope primary_ctx_scope(dev_id);
-            TryExecutorEntryScope try_entry;
-            std::unique_ptr<ExecutorEntryScope> slow_entry;
-            ScopedDeviceSwitchGuard device_guard;
-            DirectLaunchScope launch_guard;
-            LaunchErrorScope error_scope({BackendId::Cuda, dev_id});
-            if (try_entry.owns && dev_id == current_device()
-                    && backend_compute_stream_owned_here()) {
-                launch_guard.begin_compute({BackendId::Cuda, dev_id}, false);
-            } else {
-                if (!try_entry.owns) {
-                    slow_entry.reset(new ExecutorEntryScope(ExecutorEntryScope::NonBlocking{}));
-                    if (!slow_entry->entered) return none();
-                }
-                device_guard.switch_to(dev_id, current_device());
-                launch_guard.begin_compute({BackendId::Cuda, dev_id}, true);
-            }
-            VarPtr out = alloc_cuda_var(xv->shape, dt, dev_id, xv->shape.size() == 0);
-            cuda_fast_unary_16f(
-                effective_op,
-                xv->mem_ptr, out->mem_ptr,
-                xv->num, static_cast<float>(p0), static_cast<float>(p1), flags,
-                dt == ns_bfloat16 ? 1 : 0);
-            launch_guard.complete();
-            return wrap_like(x, new VarHolder(std::move(out)));
-        }
-        EagerCudaLaunchScope launch(dev_id);
-        VarPtr out = alloc_cuda_var(xv->shape, dt, dev_id, xv->shape.size() == 0);
-        cuda_fast_unary_16f(
-            effective_op,
-            xv->mem_ptr, out->mem_ptr,
-            xv->num, static_cast<float>(p0), static_cast<float>(p1), flags,
-            dt == ns_bfloat16 ? 1 : 0);
-        return wrap_like(x, new VarHolder(std::move(out)));
-    }
     return none();
 #elif defined(IS_ACL)
     if (!runtime_flag_no_grad() || !eager_16f_autocast_clear()
@@ -235,34 +191,15 @@ PyObject* cuda_eager_unary(PyObject* x, int op_id, double p0, double p1, int fla
 
 PyObject* cuda_eager_binary(PyObject* x, PyObject* y, int op_id) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (op_id < 0 || op_id > static_cast<int>(FastBinaryOp::Remainder)) return none();
     Var* xv = nullptr;
     Var* yv = nullptr;
     int dev_x = -1, dev_y = -1;
     if (!can_eager_cuda_var(x, xv, dev_x) || !can_eager_cuda_var(y, yv, dev_y)) return none();
-    if (xv->num > kMaxEagerElementwiseNumel) return none();
     const NanoString dt = xv->dtype();
-    if (dev_x != dev_y || yv->dtype() != dt || xv->shape != yv->shape) return none();
-    if (dt == ns_float32) {
-        EagerCudaLaunchScope launch(dev_x);
-        VarPtr out = alloc_cuda_var(xv->shape, ns_float32, dev_x, xv->shape.size() == 0);
-        cuda_fast_binary_f32(
-            static_cast<FastBinaryOp>(op_id),
-            static_cast<const float*>(xv->mem_ptr),
-            static_cast<const float*>(yv->mem_ptr),
-            static_cast<float*>(out->mem_ptr),
-            xv->num);
+    if (dt != ns_float32 && !((dt == ns_float16 || dt == ns_bfloat16) && eager_16f_autocast_clear()))
+        return none();
+    if (VarPtr out = try_direct_dispatch_cuda_binary(xv, yv, op_id))
         return wrap_like(x, new VarHolder(std::move(out)));
-    }
-    if ((dt == ns_float16 || dt == ns_bfloat16) && eager_16f_autocast_clear()) {
-        EagerCudaLaunchScope launch(dev_x);
-        VarPtr out = alloc_cuda_var(xv->shape, dt, dev_x, xv->shape.size() == 0);
-        cuda_fast_binary_16f(
-            static_cast<FastBinaryOp>(op_id),
-            xv->mem_ptr, yv->mem_ptr, out->mem_ptr,
-            xv->num, dt == ns_bfloat16 ? 1 : 0);
-        return wrap_like(x, new VarHolder(std::move(out)));
-    }
     return none();
 #elif defined(IS_ACL)
     if (amp_reg || save_mem || profiler_enable || step_trace_active()
@@ -312,36 +249,17 @@ PyObject* cuda_eager_binary(PyObject* x, PyObject* y, int op_id) {
 
 PyObject* cuda_eager_bitwise(PyObject* x, PyObject* y, int op_id) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (op_id < 0 || op_id > 9) return none();
     Var* xv = nullptr;
     int dev_x = -1;
     if (!can_eager_cuda_var(x, xv, dev_x)) return none();
-    if (xv->num > kMaxEagerElementwiseNumel) return none();
-    const NanoString dt = xv->dtype();
-    const int dt_id = eager_common_dtype_id(dt);
-    if (dt_id < 0) return none();
-    const bool is_unary = (op_id == 5 || op_id == 9);
-    if (is_unary) {
-        if (y && y != Py_None) return none();
-        if (op_id == 5 && dt_id < 3) return none();
-        const NanoString out_dt = (op_id == 9) ? ns_bool : dt;
-        EagerCudaLaunchScope launch(dev_x);
-        VarPtr out = alloc_cuda_var(xv->shape, out_dt, dev_x, xv->shape.size() == 0);
-        cuda_fast_bitwise(xv->mem_ptr, nullptr, out->mem_ptr, xv->num, op_id, dt_id);
-        return wrap_like(x, new VarHolder(std::move(out)));
-    }
-    if (!y || y == Py_None) return none();
     Var* yv = nullptr;
-    int dev_y = -1;
-    if (!can_eager_cuda_var(y, yv, dev_y)) return none();
-    if (dev_x != dev_y || yv->dtype() != dt || xv->shape != yv->shape) return none();
-    if (op_id <= 2 && dt_id < 3) return none();
-    if ((op_id == 3 || op_id == 4) && dt_id != 3 && dt_id != 4) return none();
-    const NanoString out_dt = (op_id >= 6) ? ns_bool : dt;
-    EagerCudaLaunchScope launch(dev_x);
-    VarPtr out = alloc_cuda_var(xv->shape, out_dt, dev_x, xv->shape.size() == 0);
-    cuda_fast_bitwise(xv->mem_ptr, yv->mem_ptr, out->mem_ptr, xv->num, op_id, dt_id);
-    return wrap_like(x, new VarHolder(std::move(out)));
+    if (y && y != Py_None) {
+        int dev_y = -1;
+        if (!can_eager_cuda_var(y, yv, dev_y)) return none();
+    }
+    if (VarPtr out = try_direct_dispatch_cuda_bitwise(xv, yv, op_id))
+        return wrap_like(x, new VarHolder(std::move(out)));
+    return none();
 #else
     (void)x; (void)y; (void)op_id;
     return none();
@@ -350,23 +268,15 @@ PyObject* cuda_eager_bitwise(PyObject* x, PyObject* y, int op_id) {
 
 PyObject* cuda_eager_predicate(PyObject* x, int op_id) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (op_id < 0 || op_id > 2) return none();
     Var* xv = nullptr;
     int dev_x = -1;
     if (!can_eager_cuda_var(x, xv, dev_x)) return none();
-    if (xv->num > kMaxEagerElementwiseNumel) return none();
     bool queried = false;
     if (!classify_cuda_override_clear(queried)) return none();
-    if (queried) {
-        if (!can_eager_cuda_var(x, xv, dev_x)) return none();
-        if (xv->num > kMaxEagerElementwiseNumel) return none();
-    }
-    const int dt_id = eager_common_dtype_id(xv->dtype());
-    if (dt_id < 0 || dt_id > 2) return none();
-    EagerCudaLaunchScope launch(dev_x);
-    VarPtr out = alloc_cuda_var(xv->shape, ns_bool, dev_x, xv->shape.size() == 0);
-    cuda_fast_predicate(xv->mem_ptr, static_cast<uint8_t*>(out->mem_ptr), xv->num, op_id, dt_id);
-    return wrap_like(x, new VarHolder(std::move(out)));
+    if (queried && !can_eager_cuda_var(x, xv, dev_x)) return none();
+    if (VarPtr out = try_direct_dispatch_cuda_predicate(xv, op_id))
+        return wrap_like(x, new VarHolder(std::move(out)));
+    return none();
 #else
     (void)x; (void)op_id;
     return none();
@@ -512,19 +422,13 @@ PyObject* cuda_eager_bool_reduce(PyObject* x, bool is_all) {
 
 PyObject* cuda_eager_compare(PyObject* x, PyObject* y, int op_id) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (op_id < 0 || op_id > 5) return none();
     Var* xv = nullptr;
     Var* yv = nullptr;
     int dev_x = -1, dev_y = -1;
     if (!can_eager_cuda_var(x, xv, dev_x) || !can_eager_cuda_var(y, yv, dev_y)) return none();
-    if (xv->num > kMaxEagerElementwiseNumel) return none();
-    const NanoString dt = xv->dtype();
-    const int dt_id = eager_common_dtype_id(dt);
-    if (dt_id < 0 || dev_x != dev_y || yv->dtype() != dt || xv->shape != yv->shape) return none();
-    EagerCudaLaunchScope launch(dev_x);
-    VarPtr out = alloc_cuda_var(xv->shape, ns_bool, dev_x, xv->shape.size() == 0);
-    cuda_fast_compare(xv->mem_ptr, yv->mem_ptr, static_cast<uint8_t*>(out->mem_ptr), xv->num, op_id, dt_id);
-    return wrap_like(x, new VarHolder(std::move(out)));
+    if (VarPtr out = try_direct_dispatch_cuda_compare(xv, yv, op_id))
+        return wrap_like(x, new VarHolder(std::move(out)));
+    return none();
 #else
     (void)x; (void)y; (void)op_id;
     return none();
@@ -789,18 +693,9 @@ PyObject* cuda_eager_where(PyObject* cond, PyObject* a, PyObject* b) {
             || !can_eager_cuda_var(a, av, dev_a)
             || !can_eager_cuda_var(b, bv, dev_b))
         return none();
-    if (dev_c != dev_a || dev_a != dev_b) return none();
-    if (cv->dtype() != ns_bool && cv->dtype() != ns_uint8) return none();
-    if (av->dtype() != bv->dtype()) return none();
-    int eb = (int)av->dsize();
-    if (eb != 1 && eb != 2 && eb != 4 && eb != 8) return none();
-    if (cv->shape != av->shape || av->shape != bv->shape) return none();
-    EagerCudaStreamScope stream_scope(dev_a);
-    VarPtr out = alloc_cuda_var(av->shape, av->dtype(), dev_a, av->shape.size() == 0);
-    cuda_fast_where(
-        static_cast<const uint8_t*>(cv->mem_ptr),
-        av->mem_ptr, bv->mem_ptr, out->mem_ptr, av->num, eb);
-    return wrap_like(a, new VarHolder(std::move(out)));
+    if (VarPtr out = try_direct_dispatch_cuda_where(cv, av, bv))
+        return wrap_like(a, new VarHolder(std::move(out)));
+    return none();
 #elif defined(IS_ACL)
     if (amp_reg || save_mem || profiler_enable || step_trace_active()
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Acl)
@@ -6606,6 +6501,13 @@ PyObject* cuda_eager_clone(PyObject* x_obj, PyObject* result_type) {
         Py_RETURN_NONE;
     if (xv->placement.explicit_backend && xv->placement.device.backend != accel_backend)
         Py_RETURN_NONE;
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (accel_backend == BackendId::Cuda) {
+        VarPtr out = try_direct_dispatch_cuda_clone(xv);
+        if (!out) Py_RETURN_NONE;
+        return make_py_var_typed(reinterpret_cast<PyTypeObject*>(result_type), move(out), false);
+    }
+#endif
     VarPtr out;
     {
         Device dev{accel_backend, dev_id};

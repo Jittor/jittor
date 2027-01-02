@@ -1458,6 +1458,20 @@ bool backend_compute_stream_owned_here() {
     return true;
 }
 
+bool backend_compute_stream_fast_owned_here(int device) {
+    if (device < 0 || device >= 64) return false;
+    if (!backend_ops(accelerator_backend_id()).execution.per_thread_compute_stream)
+        return true;
+    if (PREDICT_BRANCH_NOT_TAKEN(handoff_multi_thread || handoff_recovery_devices != 0
+            || !handoff_owner_known))
+        return false;
+    if (handoff_owner_ptds != current_thread_ptds_tag()) return false;
+    const uint64 bit = 1ull << device;
+    if ((handoff_devices & bit) == 0 || (handoff_owner_pure_ptds_mask & bit) == 0)
+        return false;
+    return cuda_user_stream_get_current(device) == 0;
+}
+
 bool backend_compute_stream_needs_recovery() {
     return handoff_recovery_devices != 0;
 }
@@ -1483,8 +1497,15 @@ void backend_compute_stream_release(uint64 devices) {
     handoff_owner_ptds = cur_ptds;
     handoff_owner_known = true;
     if (!handoff_multi_thread) {
-        for (int device = 0; device < 64; ++device) {
-            if (!(devices & (1ull << device))) continue;
+        uint64 mask = devices;
+        while (mask) {
+#if defined(__GNUC__) || defined(__clang__)
+            const int device = __builtin_ctzll(mask);
+#else
+            int device = 0;
+            while (((mask >> device) & 1ull) == 0) ++device;
+#endif
+            mask &= (mask - 1);
             if (cuda_user_stream_get_current(device) == 0)
                 handoff_owner_pure_ptds_mask |= (1ull << device);
             else
