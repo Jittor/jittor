@@ -16,6 +16,10 @@ namespace jittor
     struct Var;
     aclDataType get_dtype(NanoString s);
 
+    // Only for value transport. Arithmetic must retain its numeric dtype.
+    bool acl_complex_layout(const Var* v, bool write = false);
+    aclDataType acl_payload_dtype(const Var* v);
+
     // CANN SoC identity, queried once per process. The inference series
     // (Ascend310*) has a smaller op package: no DT_BFLOAT16 kernels, and a
     // cube unit that cannot run FP32 with KEEP_DTYPE.

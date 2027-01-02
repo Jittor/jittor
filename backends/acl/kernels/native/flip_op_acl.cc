@@ -33,12 +33,16 @@ namespace jittor
 {
     FlipOpRunner::FlipOpRunner() : BaseOpRunner("Flip")
     {
+        payload_copy = true;
     }
 
     void FlipOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        checkPayloadTypes();
+        if (!out_[0]->num) return;
         auto attr = dynamic_cast<ReduceAttr *>(op_attr.get());
         auto dim = aclCreateIntArray(attr->axes.data(), attr->axes.size());
+        ScopedIntArrayGuard guard{dim};
         ret = aclnnFlipGetWorkspaceSize(inputTensors[0], dim, outputTensors[0], &workspaceSize, &executor);
 
         launch(ret, aclnnFlip, true);

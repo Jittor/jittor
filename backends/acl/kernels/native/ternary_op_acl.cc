@@ -32,11 +32,15 @@ namespace jittor
 {
     TernaryOpRunner::TernaryOpRunner() : BaseOpRunner("ternary")
     {
+        payload_copy = true;
         use_nchw = false;
     }
 
     void TernaryOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        USER_CHECK(in_[0]->dtype() == ns_bool) << "ACL Where requires a bool condition";
+        checkPayloadTypes(1);
+        if (!out_[0]->num) return;
         ret = aclnnSWhereGetWorkspaceSize(inputTensors[0], inputTensors[1], inputTensors[2], outputTensors[0], &workspaceSize, &executor);
 
         // Preserve the historical asynchronous ternary path.

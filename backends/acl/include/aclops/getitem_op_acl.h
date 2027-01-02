@@ -4,6 +4,14 @@
 
 namespace jittor
 {
+    // Ownership of each descriptor passes to the list only on success.
+    inline AclTensorListPtr take_index_list(std::vector<aclTensor*>& tensors, size_t first)
+    {
+        USER_CHECK(first < tensors.size()) << "ACL indexing requires at least one index";
+        return take_tensor_list(
+            aclCreateTensorList(tensors.data() + first, tensors.size() - first), tensors, first);
+    }
+
     class MaskedSelectOpRunner : public BaseOpRunner
     {
 

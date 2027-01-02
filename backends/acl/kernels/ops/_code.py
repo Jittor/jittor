@@ -482,3 +482,10 @@ def cached_program(cache, key, builder, limit=256):
         prog = builder()
         cache[key] = prog
     return prog
+
+
+def apply_adjoint(function, *args):
+    """Only tape a backward primitive when its inputs can carry another VJP."""
+    if any(getattr(arg, "requires_grad", False) for arg in args):
+        return function(*args)
+    return function.execute(*args)

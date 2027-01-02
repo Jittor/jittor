@@ -525,7 +525,8 @@ PyObject* try_eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n,
     Var* v0 = nullptr;
     int dev_id = -1;
     if (can_eager_cuda_var(items[0], v0, dev_id)
-            && (!v0->placement.explicit_backend || v0->placement.device.backend == BackendId::Acl)) {
+            && acl_eager_var_placement_ok(v0)
+            && (!v0->dtype().is_complex() || (v0->dtype() == ns_complex64 && acl_eager_concat_sole_ok()))) {
         int nd = static_cast<int>(v0->shape.size());
         int64 d = axis < 0 ? axis + nd : axis;
         if (nd >= 1 && nd <= 8 && d >= 0 && d < nd) {
@@ -533,6 +534,7 @@ PyObject* try_eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n,
             vars.reserve(static_cast<size_t>(count));
             vars.push_back(v0);
             int64 cat_dim_sum = v0->shape[d];
+            int64 total_bytes = v0->size;
             bool all_ok = true;
             for (Py_ssize_t i = 1; i < count && all_ok; ++i) {
                 Var* vi = nullptr;
@@ -540,13 +542,18 @@ PyObject* try_eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n,
                 if (!can_eager_cuda_var(items[i], vi, dev_i) || dev_i != dev_id
                         || vi->dtype() != v0->dtype()
                         || static_cast<int>(vi->shape.size()) != nd
-                        || (vi->placement.explicit_backend && vi->placement.device.backend != BackendId::Acl)) {
+                        || !acl_eager_var_placement_ok(vi)
+                        || vi->size > INT64_MAX - total_bytes) {
                     all_ok = false;
                     break;
                 }
                 for (int k = 0; k < nd; ++k)
                     if (k != d && vi->shape[k] != v0->shape[k]) { all_ok = false; break; }
-                if (all_ok) { cat_dim_sum += vi->shape[d]; vars.push_back(vi); }
+                if (all_ok) {
+                    cat_dim_sum += vi->shape[d];
+                    total_bytes += vi->size;
+                    vars.push_back(vi);
+                }
             }
             if (all_ok) {
                 NanoVector out_shape;
@@ -556,8 +563,10 @@ PyObject* try_eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n,
                 bool launched = false;
                 {
                     FastEagerCudaScope scope(dev_id, true);
-                    out = alloc_cuda_var(out_shape, v0->dtype(), dev_id, false);
-                    launched = acl_eager_cat(vars, static_cast<int>(d), out.ptr);
+                    if (scope.try_entry.owns) {
+                        out = alloc_cuda_var(out_shape, v0->dtype(), dev_id, false);
+                        launched = acl_eager_cat(vars, static_cast<int>(d), out.ptr);
+                    }
                 }
                 if (launched) return wrap_like(items[0], new VarHolder(std::move(out)));
             }
@@ -634,6 +643,8 @@ PyObject* try_fast_contiguous(PyObject* self, Var* v, PyObject* tensor_type) {
             || has_blocking_torch_wrapper_state(self)
             || !v->is_finished() || v->is_meta || !v->mem_ptr || !v->allocator || !v->allocator->is_cuda()
             || v->num <= 0 || v->flag(VarFlags::_kept) || v->flag(VarFlags::_execution_failed)
+            || (v->dtype().is_complex() && (v->dtype() != ns_complex64
+                || v->shape.size() > 8 || v->has_unresolved_storage_layout()))
             || !acl_eager_var_placement_ok(v))
         return nullptr;
     const int dev_id = allocation_device(v->allocator).index;

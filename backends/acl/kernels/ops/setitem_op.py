@@ -22,7 +22,7 @@ def caculate_shape(tensors):
     if isinstance(tensors, jt.Var):
         # tensors = tensors[0]
         return tensors.shape
-    elif isinstance(tensors, (int, float)):
+    elif isinstance(tensors, (int, float, complex, np.number)):
         return []
     elif isinstance(tensors, (list, tuple)):
         # return [caculate_shape(tensor) for tensor in tensors]
@@ -156,7 +156,7 @@ def _positive_slice_index_copy(x, slices, value):
         soc_name().startswith("Ascend310P")
         and getattr(jt.flags, "no_grad", 0)
         and isinstance(value, jt.Var)
-        and _jittor_dtype_name(x.dtype) in ("float16", "float32")
+        and _jittor_dtype_name(x.dtype) in ("float16", "float32", "complex64")
         and _jittor_dtype_name(value.dtype) == _jittor_dtype_name(x.dtype)
         and len(slices) == x.ndim
         and all(size > 0 for size in x.shape)
@@ -226,10 +226,10 @@ class SetItemACL(jt.Function):
                         outputs=[jt.empty(x.shape, x.dtype)],
                         attr_code='op.jt_name = "indexputimpl";',
                     )[0]
-                scalar_value = isinstance(value, (int, float)) or (
+                scalar_value = isinstance(value, (int, float, complex, np.number)) or (
                     isinstance(value, jt.Var) and value.ndim == 0)
                 self.mask_scalar = scalar_value
-                if isinstance(value, int) or isinstance(value, float):
+                if isinstance(value, (int, float, complex, np.number)):
                     # ACL masked-scatter consumes only as many source elements
                     # as the mask selects. Avoid reducing the bool mask here:
                     # bool reductions are not reliable on ACL, and a wrong zero
@@ -440,7 +440,7 @@ class SetItemACL(jt.Function):
                     idx = idx.contiguous()
                 axis_indices.append(idx)
 
-            if isinstance(value, (int, float, bool)):
+            if isinstance(value, (int, float, complex, np.number)):
                 value = jt.full(put_value_shape, value, dtype=x.dtype)
                 self.value_shape = tuple(logical_shape)
                 self._reduced_value_shape = tuple(logical_shape)
@@ -511,7 +511,7 @@ class SetItemACL(jt.Function):
             value_shape += x.shape[slices_len:]
             if value_shape == []:
                 value_shape = [1]
-            if isinstance(value, int) or isinstance(value, float):
+            if isinstance(value, (int, float, complex, np.number)):
                 value = jt.full(value_shape, value)
                 self.value_shape = value_shape
             else:
@@ -667,7 +667,7 @@ class SetItemACL(jt.Function):
             shape[dim] = arr.size
             indices.append(jt.array(arr.reshape(shape)))
         value_shape = lattice + list(x.shape[last + 1:])
-        if isinstance(value, (int, float)):
+        if isinstance(value, (int, float, complex, np.number)):
             value = jt.full(value_shape, value, dtype=x.dtype)
             self.value_shape = tuple(value_shape)
         else:

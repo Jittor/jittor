@@ -32,10 +32,13 @@ namespace jittor
 {
     ConcatOpRunner::ConcatOpRunner() : BaseOpRunner("Concat")
     {
+        payload_copy = true;
     }
 
     void ConcatOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        checkPayloadTypes();
+        if (!out_[0]->num) return;
         auto input_num = in_.size();
         USER_CHECK(input_num > 0) << "ACL Concat requires at least one input tensor";
         auto tensors = take_tensor_list(
@@ -50,10 +53,13 @@ namespace jittor
 
     SplitWithSizeOpRunner::SplitWithSizeOpRunner() : BaseOpRunner("SplitWithSize")
     {
+        payload_copy = true;
     }
 
     void SplitWithSizeOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        checkPayloadTypes();
+        if (!in_[0]->num) return;
         auto output_num = out_.size();
         auto attr = dynamic_cast<SplitWithSizeAttr *>(op_attr.get());
         USER_CHECK(attr && output_num && attr->splitSize.size() == output_num)

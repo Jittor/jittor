@@ -147,6 +147,17 @@ namespace jittor
         return true;
     }
 
+    void BaseOpRunner::checkPayloadTypes(size_t first) const
+    {
+        const bool complex = out_.at(0)->dtype() == ns_complex64;
+        for (size_t i = first; i < in_.size(); ++i)
+            USER_CHECK((in_[i]->dtype() == ns_complex64) == complex)
+                << name << "requires matching complex64 inputs";
+        for (auto* output : out_)
+            USER_CHECK((output->dtype() == ns_complex64) == complex)
+                << name << "requires matching complex64 outputs";
+    }
+
     void BaseOpRunner::setupInputDesc()
     {
         auto input_num = in_.size();
@@ -202,7 +213,10 @@ namespace jittor
             // tensor, so it must not carry the expanded/rank-0 var as its
             // storage -- apply_storage_strides expects matching logical rank.
             const bool collapsed = collapse && is_scalar_expansion(in_[idx]);
-            auto ret = AcquireAclTensor(scratch->descriptors, inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, (collapsed || flattened) ? nullptr : in_[idx]);
+            if (payload_copy && in_[idx]->dtype() == ns_complex64) {
+                USER_CHECK(inputShapes[idx].size() <= 8) << name << "requires input rank <= 8";
+            }
+            auto ret = AcquireAclTensor(scratch->descriptors, inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, payload_copy ? acl_payload_dtype(in_[idx]) : get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, (collapsed || flattened) ? nullptr : in_[idx]);
             if (ret != ACL_SUCCESS) LOGf << name << ": input tensor creation failed. ERROR:" << ret;
         }
     }
@@ -251,7 +265,12 @@ namespace jittor
         for (size_t idx = 0; idx < output_num; idx++)
         {
             outputTensors[idx] = nullptr;
-            auto ret = AcquireAclTensor(scratch->descriptors, outputShapes[idx], out_[idx]->mem_ptr, out_[idx]->size, get_dtype(out_[idx]->dtype()), &outputTensors[idx], use_nchw, flattened ? nullptr : out_[idx]);
+            if (payload_copy && out_[idx]->dtype() == ns_complex64) {
+                USER_CHECK(outputShapes[idx].size() <= 8) << name << "requires output rank <= 8";
+                USER_CHECK(acl_complex_layout(out_[idx], true))
+                    << name << "requires a disjoint complex64 destination";
+            }
+            auto ret = AcquireAclTensor(scratch->descriptors, outputShapes[idx], out_[idx]->mem_ptr, out_[idx]->size, payload_copy ? acl_payload_dtype(out_[idx]) : get_dtype(out_[idx]->dtype()), &outputTensors[idx], use_nchw, flattened ? nullptr : out_[idx]);
             if (ret != ACL_SUCCESS) LOGf << name << ": output tensor creation failed. ERROR:" << ret;
         }
     }

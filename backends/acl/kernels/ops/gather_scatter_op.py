@@ -1,5 +1,5 @@
 import jittor as jt
-from ._code import acl_code, acl_emit, acl_program
+from ._code import apply_adjoint, acl_code, acl_emit, acl_program
 
 
 _INDEX_COPY_PROGRAMS = {}
@@ -84,11 +84,13 @@ class GatherACL(jt.Function):
         )[0]
 
     def grad(self, grad_output):
-        tmp = jt.zeros(self.input_shape, dtype=grad_output.dtype)
-        return acl_code(
-            "Scatter", [tmp, self.index, grad_output], output_dtypes=[grad_output.dtype],
-            output_shapes=[tmp.shape], attributes={"axis": self.dim, "reduction": 1},
-        )[0]
+        if grad_output is None:
+            return None
+        if hasattr(grad_output, "new_zeros"):
+            base = grad_output.new_zeros(self.input_shape).stop_grad()
+        else:
+            base = jt.zeros(self.input_shape, dtype=grad_output.dtype)
+        return apply_adjoint(ScatterACL(), base, self.dim, self.index, grad_output, "add")
 
 
 class ScatterACL(jt.Function):
@@ -109,18 +111,54 @@ class ScatterACL(jt.Function):
         self.dim = dim
         self.index = index
         self.reduce = reduce
-        return acl_code(
-            "Scatter", [input, index, src], output_dtypes=[input.dtype],
-            output_shapes=[input.shape],
-            attributes={"axis": dim, "reduction": 1 if reduce == "add" else 2 if reduce == "mul" else 0},
-        )[0]
+        self.base_grad = getattr(input, "requires_grad", True)
+        self.src_grad = getattr(src, "requires_grad", True)
+        if reduce != "void" or jt.flags.no_grad or not (self.base_grad or self.src_grad):
+            return self._fast_infer(input, dim, index, src, reduce)
+
+        # Stable grouping identifies the final writer in each bucket. Give
+        # earlier updates a disposable destination so backward uses exactly
+        # the same winner even when the device schedules writes out of order.
+        from jittor._core.var import device_scope_like
+        from .sort_op import sort_acl_call
+
+        with device_scope_like(input, prefer_reference=True):
+            width = int(input.shape[dim])
+            n = int(index.shape[dim])
+            if n > 1:
+                keys, order = sort_acl_call(index, dim, stable=True)
+                tail = list(index.shape)
+                tail[dim] = 1
+                last = jt.concat([
+                    _slice_along_dim(keys, dim, 0, n - 1) != _slice_along_dim(keys, dim, 1, n),
+                    jt.ones(tail, "bool"),
+                ], dim=dim)
+                self.winners = self._fast_infer(jt.zeros(index.shape, "bool"), dim, order, last)
+                index = jt.ternary(self.winners, index, jt.full(index.shape, width, index.dtype))
+                pad = list(input.shape)
+                pad[dim] = 1
+                input = jt.concat([input, jt.zeros(pad, input.dtype)], dim=dim)
+            if self.base_grad:
+                hit = self._fast_infer(jt.zeros(input.shape, "bool"), dim, index,
+                                       jt.ones(index.shape, "bool"))
+                self.hit = _slice_along_dim(hit, dim, 0, width) if n > 1 else hit
+            result = self._fast_infer(input, dim, index, src)
+            return _slice_along_dim(result, dim, 0, width) if n > 1 else result
 
     def grad(self, grad_output):
-        grad_input = acl_code(
-            "Gather", [grad_output, self.index], output_dtypes=[grad_output.dtype],
-            output_shapes=[self.index.shape], attributes={"dim": self.dim},
-        )[0]
-        return grad_output, None, None, grad_input
+        if grad_output is None:
+            return None, None, None, None
+        from .where_op import where_acl_select
+
+        base = grad_output if self.base_grad else None
+        if self.base_grad and self.reduce == "void":
+            base = where_acl_select(self.hit, 0, grad_output)
+        source = None
+        if self.src_grad:
+            source = apply_adjoint(GatherACL(), grad_output, self.dim, self.index)
+            if hasattr(self, "winners"):
+                source = where_acl_select(self.winners, source, 0)
+        return base, None, None, source
 
 
 _INDEX_ADD_PROGRAMS = {}

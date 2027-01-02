@@ -27,11 +27,13 @@
 #include "utils/str_utils.h"
 #include "aclnn/aclnn.h"
 #include "expand_op_acl.h"
+#include <aclnnop/aclnn_fill_scalar.h>
 
 namespace jittor
 {
     ExpandOpRunner::ExpandOpRunner() : BaseOpRunner("ternary")
     {
+        payload_copy = true;
         use_nchw = false;
     }
 
@@ -60,9 +62,20 @@ namespace jittor
         {
             shape.assign(1, v->num);
             auto status = AcquireAclTensor(scratch->descriptors, shape, v->mem_ptr, v->size,
-                                           get_dtype(v->dtype()), &inputTensors[0], use_nchw, nullptr);
+                                           acl_payload_dtype(v), &inputTensors[0], use_nchw, nullptr);
             if (status != ACL_SUCCESS) LOGf << name << ": input tensor creation failed. ERROR:" << status;
             return;
+        }
+        if (v->dtype() == ns_complex64) {
+            USER_CHECK(input_shape_override.size() <= 8) << "ACL Expand requires rank <= 8";
+            int64_t elements = 1;
+            for (int i = 0; i < input_shape_override.size(); ++i) {
+                const int64_t extent = input_shape_override[i];
+                USER_CHECK(extent > 0 && elements <= INT64_MAX / extent)
+                    << "Invalid ACL Expand shape";
+                elements *= extent;
+            }
+            USER_CHECK(elements == v->num) << "ACL Expand input size mismatch";
         }
         shape.resize(input_shape_override.size());
         for (int j = 0; j < input_shape_override.size(); ++j)
@@ -70,7 +83,7 @@ namespace jittor
         if (v->is_contiguous())
         {
             auto status = AcquireAclTensor(scratch->descriptors, shape, v->mem_ptr, v->size,
-                                           get_dtype(v->dtype()), &inputTensors[0], use_nchw, nullptr);
+                                           acl_payload_dtype(v), &inputTensors[0], use_nchw, nullptr);
             if (status != ACL_SUCCESS) LOGf << name << ": input tensor creation failed. ERROR:" << status;
             return;
         }
@@ -105,20 +118,34 @@ namespace jittor
         aclFormat format = use_nchw
             ? (rank == 5 ? aclFormat::ACL_FORMAT_NCDHW : aclFormat::ACL_FORMAT_NCHW)
             : aclFormat::ACL_FORMAT_ND;
-        inputTensors[0] = aclCreateTensor(shape.data(), rank, get_dtype(v->dtype()), strides, 0,
+        inputTensors[0] = aclCreateTensor(shape.data(), rank, acl_payload_dtype(v), strides, 0,
                                           format, &packed_storage, 1, v->mem_ptr);
         if (!inputTensors[0]) LOGf << name << ": input tensor creation failed.";
     }
 
     void ExpandOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
-        aclIntArray *size = nullptr;
-        size = aclCreateIntArray(&outputShapes[0][0], outputShapes[0].size());
+        const bool fill = has_host_payload;
+        has_host_payload = false;
+        checkPayloadTypes();
+        if (!out_[0]->num) return;
+        if (fill) {
+            USER_CHECK(out_[0]->dtype() == ns_complex64 && out_[0]->is_contiguous())
+                << "ACL complex64 fill requires dense complex64 output";
+            std::unique_ptr<aclScalar, decltype(&aclDestroyScalar)> value(
+                aclCreateScalar(&host_payload, ACL_INT64), aclDestroyScalar);
+            USER_CHECK(value) << "ACL complex64 fill scalar creation failed";
+            ret = aclnnInplaceFillScalarGetWorkspaceSize(outputTensors[0], value.get(),
+                                                         &workspaceSize, &executor);
+            launch(ret, aclnnInplaceFillScalar, true);
+            return;
+        }
+        auto *size = aclCreateIntArray(outputShapes[0].data(), outputShapes[0].size());
+        ScopedIntArrayGuard guard{size};
+        USER_CHECK(size) << "ACL Expand shape creation failed";
         ret = aclnnExpandGetWorkspaceSize(inputTensors[0], size, outputTensors[0], &workspaceSize, &executor);
 
         launch(ret, aclnnExpand, false);
-
-        aclDestroyIntArray(size);
 
         return;
     }

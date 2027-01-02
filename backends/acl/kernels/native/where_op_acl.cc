@@ -33,10 +33,14 @@ namespace jittor
 {
     WhereOpRunner::WhereOpRunner() : BaseOpRunner("Where")
     {
+        payload_copy = true;
     }
 
     void WhereOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        USER_CHECK(in_[0]->dtype() == ns_bool) << "ACL Where requires a bool condition";
+        checkPayloadTypes(1);
+        if (!out_[0]->num) return;
         ret = aclnnSWhereGetWorkspaceSize(inputTensors[0], inputTensors[1], inputTensors[2], outputTensors[0], &workspaceSize, &executor);
 
         launch(ret, aclnnSWhere, true);

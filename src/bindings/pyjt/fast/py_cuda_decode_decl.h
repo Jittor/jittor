@@ -208,6 +208,7 @@ PyObject* cuda_eager_embedding_launch(PyObject* idx_obj, PyObject* weight_obj,
 #endif // defined(IS_CUDA) && !defined(IS_COREX)
 
 #ifdef IS_ACL
+bool acl_pending_complex_zero(Var* x);
 EXTERN_LIB bool acl_eager_memset_zero(void* ptr, size_t size, int dev_id);
 EXTERN_LIB bool acl_eager_unary(
     Var* x, int op_id, double p0, double p1, int flags, Var* out);

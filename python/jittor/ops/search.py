@@ -7,16 +7,29 @@ from .._runtime.dispatch import backend_op, optional_kernel
 
 _BACKEND_SEARCHSORTED = backend_op("searchsorted")
 
+_ACL_SEARCHSORTED_LOOP_DTYPES = frozenset((
+    "float16", "bfloat16", "float32",
+    "int8", "int16", "int32", "int64",
+    "uint8", "bool",
+))
+
+
 @optional_kernel("misc.searchsorted", "acl")
 def _searchsorted_acl(sorted, values, right, out_dtype, out):
     import jittor as jt
     from .._runtime.dispatch import try_dispatch
+    if not (isinstance(sorted, Var) and isinstance(values, Var)):
+        return None
     fast = try_dispatch("tensor.searchsorted", sorted, values, bool(right), out_dtype == "int32")
     if fast is not None:
         if out is not None:
             out.assign(fast)
             return out
         return fast
+    if (_jittor_dtype_name(sorted.dtype) not in _ACL_SEARCHSORTED_LOOP_DTYPES
+            or _jittor_dtype_name(values.dtype) not in _ACL_SEARCHSORTED_LOOP_DTYPES
+            or not 1 <= sorted.ndim <= 8 or values.ndim > 8):
+        return None
     from jittor._core.var import _zeros_with_frontend
     if sorted.ndim == 1:
         s_len = int(sorted.shape[0])

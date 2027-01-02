@@ -36,6 +36,7 @@
 #include <cstdio>
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -70,6 +71,18 @@ inline bool is_acl_eager_float(NanoString dt) {
     if (dt == ns_float32 || dt == ns_float16) return true;
     if (dt == ns_bfloat16) return acl_soc_supports_bfloat16();
     return false;
+}
+
+// mem_ptr already includes the view offset. Compare ranges by subtraction
+// so even an externally supplied pointer near UINTPTR_MAX cannot wrap.
+inline bool disjoint_payload(const Var* dst, const Var* src) {
+    const int64_t dst_span = dst->storage_span_bytes();
+    const int64_t src_span = src->storage_span_bytes();
+    if (dst_span <= 0 || src_span <= 0) return false;
+    const auto d = reinterpret_cast<uintptr_t>(dst->mem_ptr);
+    const auto s = reinterpret_cast<uintptr_t>(src->mem_ptr);
+    return d < s ? s - d >= static_cast<uintptr_t>(dst_span)
+                 : d - s >= static_cast<uintptr_t>(src_span);
 }
 
 inline aclScalar* make_float_scalar(double val, NanoString dt) {
@@ -386,14 +399,18 @@ bool acl_eager_where(Var* cond, Var* a, Var* b, Var* out) {
     const NanoString dt = a->dtype();
     if (b->dtype() != dt || out->dtype() != dt) return false;
     if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16
-            && dt != ns_int32 && dt != ns_int64 && dt != ns_bool)
+            && dt != ns_int32 && dt != ns_int64 && dt != ns_bool && dt != ns_complex64)
+        return false;
+    if (dt == ns_complex64 && (!acl_complex_layout(a) || !acl_complex_layout(b)
+            || !acl_complex_layout(out, true) || !disjoint_payload(out, a)
+            || !disjoint_payload(out, b) || !disjoint_payload(out, cond)))
         return false;
     if (dt == ns_bfloat16 && !acl_soc_supports_bfloat16()) return false;
 
     AclScratchGuard guard{acl_scratch_acquire()};
     auto& pool = guard.s->descriptors;
     const std::vector<int64_t> sh{a->num};
-    const aclDataType acl_dt = get_dtype(dt);
+    const aclDataType acl_dt = acl_payload_dtype(a);
 
     ScopedRecycledTensor c_t{&pool, nullptr};
     ScopedRecycledTensor a_t{&pool, nullptr};
@@ -419,7 +436,8 @@ namespace {
 
 inline bool is_acl_cat_stack_dtype(NanoString dt) {
     if (dt == ns_float32 || dt == ns_float16 || dt == ns_int32 || dt == ns_int64
-            || dt == ns_int16 || dt == ns_int8 || dt == ns_uint8 || dt == ns_bool)
+            || dt == ns_int16 || dt == ns_int8 || dt == ns_uint8 || dt == ns_bool
+            || dt == ns_complex64)
         return true;
     if (dt == ns_bfloat16) return acl_soc_supports_bfloat16();
     return false;
@@ -430,38 +448,40 @@ bool acl_eager_cat_or_stack(const std::vector<Var*>& inputs, int dim, Var* out, 
         return false;
     const NanoString dt = out->dtype();
     if (!is_acl_cat_stack_dtype(dt)) return false;
+    if (dt == ns_complex64 && !acl_complex_layout(out, true)) return false;
     const size_t out_nd = out->shape.size();
     if (out_nd == 0 || out_nd > 8 || dim < 0 || dim >= static_cast<int>(out_nd)) return false;
     for (Var* v : inputs) {
         if (!v || !v->mem_ptr || v->num <= 0 || !v->is_contiguous() || v->dtype() != dt)
             return false;
         if (v->shape.size() > 8) return false;
+        if (dt == ns_complex64 && (!acl_complex_layout(v) || !disjoint_payload(out, v)))
+            return false;
     }
 
-    const aclDataType acl_dt = get_dtype(dt);
+    const aclDataType acl_dt = acl_payload_dtype(out);
     // aclDestroyTensorList destroys every aclTensor* inside it, so build fresh
     // descriptors with CreateAclTensor (NOT AcquireAclTensor from the pool).
-    std::vector<aclTensor*> raw_list;
-    raw_list.reserve(inputs.size());
+    struct PendingList {
+        std::vector<aclTensor*> tensors;
+        ~PendingList() {
+            for (auto* t : tensors) aclDestroyTensor(t);
+        }
+    } pending;
+    pending.tensors.reserve(inputs.size());
     for (Var* v : inputs) {
         std::vector<int64_t> sh(v->shape.size());
         for (size_t i = 0; i < v->shape.size(); ++i) sh[i] = v->shape[i];
         if (sh.empty()) sh.push_back(1);
         aclTensor* t = nullptr;
-        if (CreateAclTensor(sh, v->mem_ptr, v->size, acl_dt, &t, false, nullptr) != ACL_SUCCESS || !t) {
-            for (aclTensor* prev : raw_list) aclDestroyTensor(prev);
+        if (CreateAclTensor(sh, v->mem_ptr, v->size, acl_dt, &t, false, nullptr) != ACL_SUCCESS || !t)
             return false;
-        }
-        raw_list.push_back(t);
+        pending.tensors.push_back(t);
     }
-    struct ListGuard {
-        aclTensorList* list = nullptr;
-        ~ListGuard() { if (list) aclDestroyTensorList(list); }
-    } list_guard{aclCreateTensorList(raw_list.data(), raw_list.size())};
-    if (!list_guard.list) {
-        for (aclTensor* t : raw_list) aclDestroyTensor(t);
-        return false;
-    }
+    std::unique_ptr<aclTensorList, decltype(&aclDestroyTensorList)> list(
+        aclCreateTensorList(pending.tensors.data(), pending.tensors.size()), aclDestroyTensorList);
+    if (!list) return false;
+    pending.tensors.clear();  // The list now owns every descriptor.
 
     AclScratchGuard guard{acl_scratch_acquire()};
     auto& pool = guard.s->descriptors;
@@ -475,11 +495,11 @@ bool acl_eager_cat_or_stack(const std::vector<Var*>& inputs, int dim, Var* out, 
     aclOpExecutor* executor = nullptr;
     if (is_stack) {
         aclnnStatus ws_ret = aclnnStackGetWorkspaceSize(
-            list_guard.list, static_cast<int64_t>(dim), out_t.tensor, &ws_size, &executor);
+            list.get(), static_cast<int64_t>(dim), out_t.tensor, &ws_size, &executor);
         return launch_acl_checked(ws_ret, ws_size, executor, aclnnStack);
     }
     aclnnStatus ws_ret = aclnnCatGetWorkspaceSize(
-        list_guard.list, static_cast<int64_t>(dim), out_t.tensor, &ws_size, &executor);
+        list.get(), static_cast<int64_t>(dim), out_t.tensor, &ws_size, &executor);
     return launch_acl_checked(ws_ret, ws_size, executor, aclnnCat);
 }
 
@@ -938,7 +958,14 @@ bool acl_eager_scatter_inplace(
             return false;
     }
     const NanoString dt = dst->dtype();
-    if (src->dtype() != dt || !is_acl_scatter_dtype(dt)) return false;
+    if (src->dtype() != dt) return false;
+    if (dt == ns_complex64) {
+        if (is_add || !acl_complex_layout(dst, true) || !acl_complex_layout(src)
+                || !disjoint_payload(dst, src) || !disjoint_payload(dst, idx))
+            return false;
+    } else if (!is_acl_scatter_dtype(dt)) {
+        return false;
+    }
     const NanoString idt = idx->dtype();
     if (idt != ns_int64 && idt != ns_int32) return false;
 
@@ -950,7 +977,7 @@ bool acl_eager_scatter_inplace(
 
     AclScratchGuard guard{acl_scratch_acquire()};
     auto& pool = guard.s->descriptors;
-    const aclDataType acl_dt = get_dtype(dt);
+    const aclDataType acl_dt = acl_payload_dtype(dst);
     const aclDataType idx_dt = get_dtype(idt);
 
     ScopedRecycledTensor dst_t{&pool, nullptr};
@@ -1462,7 +1489,9 @@ bool acl_eager_contiguous(Var* src, Var* out) {
     const bool dt_ok = (dt == ns_float32 || dt == ns_float16
         || (dt == ns_bfloat16 && acl_soc_supports_bfloat16())
         || dt == ns_int64 || dt == ns_int32 || dt == ns_int8
-        || dt == ns_uint8 || dt == ns_bool);
+        || dt == ns_uint8 || dt == ns_bool || dt == ns_complex64);
+    if (dt == ns_complex64 && (!acl_complex_layout(src) || !acl_complex_layout(out, true)
+            || !disjoint_payload(out, src))) return false;
     if (!dt_ok) return false;
 
     // Detect pure dense permutation of a contiguous base tensor (zero offset,
@@ -1519,7 +1548,7 @@ bool acl_eager_contiguous(Var* src, Var* out) {
 
     AclScratchGuard guard{acl_scratch_acquire()};
     auto& pool = guard.s->descriptors;
-    const aclDataType acl_dt = get_dtype(dt);
+    const aclDataType acl_dt = acl_payload_dtype(src);
 
     std::vector<int64_t> out_sh(nd);
     for (int i = 0; i < nd; ++i) out_sh[i] = out->shape[i];
