@@ -248,6 +248,164 @@ class TestTorchvisionFacade(unittest.TestCase):
         g = x.grad.numpy()
         self.assertTrue(np.isfinite(g).all() and np.any(g > 0))
 
+    def test_functional_image_geometry_and_resized_crop_pil_and_tensor(self):
+        from PIL import Image
+        import torchvision.transforms.functional as tvF
+
+        pil_rgb = Image.frombytes("RGB", (6, 4), bytes(range(72)))
+        pil_l = Image.frombytes("L", (6, 4), bytes(range(24)))
+        self.assertEqual(tvF.get_image_size(pil_rgb), [6, 4])
+        self.assertEqual(tvF.get_dimensions(pil_rgb), [3, 4, 6])
+        self.assertEqual(tvF.get_image_num_channels(pil_rgb), 3)
+        self.assertEqual(tvF.get_image_size(pil_l), [6, 4])
+        self.assertEqual(tvF.get_dimensions(pil_l), [1, 4, 6])
+        self.assertEqual(tvF.get_image_num_channels(pil_l), 1)
+
+        rc_pil = tvF.resized_crop(pil_rgb, 1, 1, 2, 4, (6, 8), tvF.InterpolationMode.BICUBIC)
+        expected_pil = pil_rgb.crop((1, 1, 5, 3)).resize((8, 6), Image.Resampling.BICUBIC)
+        self.assertEqual(rc_pil.size, (8, 6))
+        self.assertEqual(rc_pil.tobytes(), expected_pil.tobytes())
+
+        for name, use_cuda in _DEVICES:
+            with self.subTest(device=name), jt.flag_scope(use_cuda=use_cuda):
+                t3 = torch.arange(3 * 4 * 6, dtype=torch.float32, device=name).reshape(3, 4, 6)
+                t2 = torch.arange(4 * 6, dtype=torch.float32, device=name).reshape(4, 6)
+                self.assertEqual(tvF.get_image_size(t3), [6, 4])
+                self.assertEqual(tvF.get_dimensions(t3), [3, 4, 6])
+                self.assertEqual(tvF.get_image_num_channels(t3), 3)
+                self.assertEqual(tvF.get_image_size(t2), [6, 4])
+                self.assertEqual(tvF.get_dimensions(t2), [1, 4, 6])
+                self.assertEqual(tvF.get_image_num_channels(t2), 1)
+                rc_t = tvF.resized_crop(t3, 1, 1, 2, 4, (6, 8), tvF.InterpolationMode.BILINEAR)
+                self.assertEqual(tuple(rc_t.shape), (3, 6, 8))
+                if name == "cuda":
+                    jt.sync([rc_t])
+                    self.assertEqual(rc_t.location(), "device")
+
+    def test_functional_pil_flip_pad_and_center_crop(self):
+        from PIL import Image
+        import torchvision.transforms.functional as tvF
+
+        pil_rgb = Image.frombytes("RGB", (6, 4), bytes(range(72)))
+        self.assertEqual(
+            tvF.hflip(pil_rgb).tobytes(),
+            pil_rgb.transpose(Image.Transpose.FLIP_LEFT_RIGHT).tobytes(),
+        )
+        self.assertEqual(
+            tvF.vflip(pil_rgb).tobytes(),
+            pil_rgb.transpose(Image.Transpose.FLIP_TOP_BOTTOM).tobytes(),
+        )
+
+        padded_const = tvF.pad(pil_rgb, [1, 2, 3, 4], fill=(10, 20, 30))
+        self.assertEqual(padded_const.size, (10, 10))
+        self.assertEqual(padded_const.getpixel((0, 0)), (10, 20, 30))
+        self.assertEqual(padded_const.getpixel((1, 2)), pil_rgb.getpixel((0, 0)))
+
+        padded_edge = tvF.pad(pil_rgb, [1, 1, 1, 1], padding_mode="edge")
+        self.assertEqual(padded_edge.size, (8, 6))
+        self.assertEqual(padded_edge.getpixel((0, 0)), pil_rgb.getpixel((0, 0)))
+
+        cc_small = tvF.center_crop(pil_rgb, (2, 4))
+        self.assertEqual(cc_small.size, (4, 2))
+        self.assertEqual(cc_small.tobytes(), pil_rgb.crop((1, 1, 5, 3)).tobytes())
+
+        cc_large = tvF.center_crop(pil_rgb, (8, 8))
+        self.assertEqual(cc_large.size, (8, 8))
+        self.assertEqual(cc_large.getpixel((0, 0)), (0, 0, 0))
+        self.assertEqual(cc_large.getpixel((1, 2)), pil_rgb.getpixel((0, 0)))
+
+        t3 = torch.ones((3, 4, 6), dtype=torch.float32, device="cpu")
+        cc_t_large = tvF.center_crop(t3, (8, 8))
+        self.assertEqual(tuple(cc_t_large.shape), (3, 8, 8))
+        self.assertEqual(float(cc_t_large[:, 0, 0].sum().item()), 0.0)
+        self.assertEqual(float(cc_t_large[:, 2:6, 1:7].sum().item()), float(t3.sum().item()))
+
+    def test_random_vertical_flip_apply_and_grayscale(self):
+        from PIL import Image
+        import torchvision.transforms as tvT
+
+        pil_rgb = Image.frombytes("RGB", (4, 3), bytes(range(36)))
+        flipped = tvT.RandomVerticalFlip(p=1.0)(pil_rgb)
+        self.assertEqual(flipped.tobytes(), pil_rgb.transpose(Image.Transpose.FLIP_TOP_BOTTOM).tobytes())
+        self.assertIs(tvT.RandomVerticalFlip(p=0.0)(pil_rgb), pil_rgb)
+
+        applied = tvT.RandomApply([tvT.RandomVerticalFlip(p=1.0)], p=1.0)(pil_rgb)
+        self.assertEqual(applied.tobytes(), flipped.tobytes())
+        self.assertIs(tvT.RandomApply([tvT.RandomVerticalFlip(p=1.0)], p=0.0)(pil_rgb), pil_rgb)
+
+        gray_pil = tvT.RandomGrayscale(p=1.0)(pil_rgb)
+        self.assertEqual(gray_pil.mode, "RGB")
+        r, g, b = gray_pil.getpixel((1, 1))
+        self.assertEqual((r, g), (g, b))
+
+        t3 = torch.arange(3 * 3 * 4, dtype=torch.float32, device="cpu").reshape(3, 3, 4)
+        gray_t = tvT.RandomGrayscale(p=1.0)(t3)
+        self.assertIs(type(gray_t), torch.Tensor)
+        self.assertEqual(tuple(gray_t.shape), (3, 3, 4))
+        np.testing.assert_allclose(gray_t[0].numpy(), gray_t[1].numpy(), rtol=1e-6)
+        np.testing.assert_allclose(gray_t[1].numpy(), gray_t[2].numpy(), rtol=1e-6)
+
+        import torchvision.transforms.functional as tvF
+        gray_1 = tvF.rgb_to_grayscale(t3, num_output_channels=1)
+        gray_3 = tvF.rgb_to_grayscale(t3, num_output_channels=3)
+        self.assertIs(type(gray_1), torch.Tensor)
+        self.assertIs(type(gray_3), torch.Tensor)
+        self.assertEqual(tuple(gray_1.shape), (1, 3, 4))
+        self.assertEqual(tuple(gray_3.shape), (3, 3, 4))
+        rgb_from_gray = tvF.grayscale_to_rgb(gray_1)
+        self.assertIs(type(rgb_from_gray), torch.Tensor)
+        self.assertEqual(tuple(rgb_from_gray.shape), (3, 3, 4))
+
+        raw_var = jt.array(np.arange(3 * 3 * 4, dtype=np.float32).reshape(3, 3, 4))
+        self.assertIs(type(tvF.rgb_to_grayscale(raw_var, num_output_channels=1)), jt.Var)
+
+    def test_functional_pad_tensor_modes_2d_and_3d(self):
+        import torchvision.transforms.functional as tvF
+
+        # padding=[l, t, r, b] -> np.pad width on last two dims: ((t, b), (l, r))
+        padding = [1, 2, 2, 1]
+        l, t, r, b = padding
+        for name, use_cuda in _DEVICES:
+            with self.subTest(device=name), jt.flag_scope(use_cuda=use_cuda):
+                arr2 = np.arange(4 * 5, dtype=np.float32).reshape(4, 5)
+                arr3 = np.arange(3 * 4 * 5, dtype=np.float32).reshape(3, 4, 5)
+                t2 = torch.tensor(arr2.copy(), device=name)
+                t3 = torch.tensor(arr3.copy(), device=name)
+                for mode in ("constant", "edge", "reflect", "symmetric"):
+                    kwargs = {"fill": 7} if mode == "constant" else {}
+                    np_kwargs = {"constant_values": 7} if mode == "constant" else {}
+
+                    out2 = tvF.pad(t2, padding, padding_mode=mode, **kwargs)
+                    out3 = tvF.pad(t3, padding, padding_mode=mode, **kwargs)
+                    self.assertIsInstance(out2, torch.Tensor)
+                    self.assertIsInstance(out3, torch.Tensor)
+                    if name == "cuda":
+                        jt.sync([out2, out3])
+                        self.assertEqual(out2.location(), "device")
+                        self.assertEqual(out3.location(), "device")
+
+                    exp2 = np.pad(arr2, ((t, b), (l, r)), mode=mode, **np_kwargs)
+                    exp3 = np.pad(arr3, ((0, 0), (t, b), (l, r)), mode=mode, **np_kwargs)
+                    np.testing.assert_array_equal(out2.cpu().numpy(), exp2)
+                    np.testing.assert_array_equal(out3.cpu().numpy(), exp3)
+
+                # Symmetric padding larger than spatial dim (both symmetric and asymmetric)
+                for asym_pad in ([6, 0, 6, 0], [2, 0, 8, 0], [8, 0, 2, 0], [2, 7, 8, 3]):
+                    pl, pt, pr, pb = asym_pad
+                    wide_sym = tvF.pad(t3, asym_pad, padding_mode="symmetric")
+                    self.assertIsInstance(wide_sym, torch.Tensor)
+                    exp_wide = np.pad(arr3, ((0, 0), (pt, pb), (pl, pr)), mode="symmetric")
+                    np.testing.assert_array_equal(wide_sym.cpu().numpy(), exp_wide)
+
+                # Over-cropped negative+positive symmetric padding must raise cleanly, never hang
+                for bad_pad in ([-5, 0, 2, 0], [2, 0, -5, 0], [0, -4, 0, 2]):
+                    with self.assertRaises((ValueError, RuntimeError)):
+                        tvF.pad(t3, bad_pad, padding_mode="symmetric")
+
+                zero_sym = tvF.pad(t3, 0, padding_mode="symmetric")
+                self.assertIsNot(zero_sym, t3)
+                np.testing.assert_array_equal(zero_sym.cpu().numpy(), arr3)
+
 
 if __name__ == "__main__":
     unittest.main()
