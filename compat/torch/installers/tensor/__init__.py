@@ -883,6 +883,8 @@ def _infer_meta_data_spec(data, np_mod, default_float_ds, need_dtype=True):
 def _validate_tensor_constructor(data, dtype, Var):
     if data is None:
         raise RuntimeError("Could not infer dtype of NoneType")
+    if isinstance(data, jt.Var):
+        return
     dtype_name = _jittor_dtype_name(dtype) if dtype is not None else None
     if dtype_name and dtype_name.startswith(("int", "uint")):
         if isinstance(data, float) and (not _numpy.isfinite(data) or data > 2**63 - 1 or data < -(2**63)):
