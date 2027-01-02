@@ -736,6 +736,8 @@ inline VarPtr try_eager_cuda_compare(Var* x, Var* y, NanoString op) {
     bool s_is_int = false;
     if (extract_host_array_scalar(y, sval, s_is_int)) {
         if (dt_id >= 3 && !s_is_int) return VarPtr();
+        check_backward_storage_read(x);
+        check_backward_storage_read(y);
         ExecutorEntryScope entry;
         if (dev_id != current_device()) set_current_device(dev_id);
         backend_compute_stream_acquire();
@@ -751,6 +753,8 @@ inline VarPtr try_eager_cuda_compare(Var* x, Var* y, NanoString op) {
             && y->is_contiguous() && !y->flag(VarFlags::_kept)
             && y->storage_offset_bytes == 0 && y->device_id == dev_id
             && y->dtype() == x->dtype() && y->shape == x->shape) {
+        check_backward_storage_read(x);
+        check_backward_storage_read(y);
         ExecutorEntryScope entry;
         if (dev_id != current_device()) set_current_device(dev_id);
         backend_compute_stream_acquire();
@@ -1004,6 +1008,13 @@ BinaryOp::BinaryOp(Var* x, Var* y, NanoString op) : x(x), y(y) {
             y->set_flag(VarFlags::_needed_by_backward);
             if (!y->is_stop_grad())
                 z->set_flag(VarFlags::_needed_by_backward);
+        }
+    } else if (op == ns_maximum || op == ns_minimum) {
+        set_flag(OpFlags::_manual_set_vnbb);
+        if (need_bwd) {
+            // Tie-splitting backward compares inputs x and y directly; output z is not read.
+            x->set_flag(VarFlags::_needed_by_backward);
+            y->set_flag(VarFlags::_needed_by_backward);
         }
     } else if (bin || bout) {
         set_flag(OpFlags::_manual_set_vnbb);
