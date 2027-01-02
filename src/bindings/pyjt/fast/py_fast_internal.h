@@ -1,5 +1,6 @@
 #pragma once
 #include "bindings/pyjt/py_compat_fast.h"
+#include "bindings/pyjt/py_rocm_fast_hooks.h"
 #include "bindings/pyjt/py_converter.h"
 #include "core/exec_runner.h"
 #include "core/var_holder.h"
@@ -56,10 +57,6 @@ DECLARE_FLAG(int, keep_graph);
 DECLARE_FLAG(string, nvcc_path);
 #endif
 
-// @pyjt(_bind_rocm_silu_provider)
-PyObject* bind_rocm_silu_provider(PyObject* fallback, PyObject* checks, PyObject* types,
-                                  PyObject* tracing, PyObject* header, PyObject* source);
-
 namespace compat_fast_detail {
 
 // Shared state bound by compat_fast_bind / compat_eager_arithmetic
@@ -111,11 +108,6 @@ bool concat_selector_unchanged();
 bool getitem_selector_unchanged();
 bool cached_retain_owner(PyTypeObject* type);
 PyObject* make_py_var_typed(PyTypeObject* vh_type, VarPtr&& vp, bool schedule_pending);
-PyObject* try_rocm_join(PyObject** items, Py_ssize_t count, vector<Var*>& vars,
-                        int64 dim, NanoString dtype, bool& direct);
-int rocm_clamp_tensor_admitted(PyObject* self, Var* x);
-PyObject* try_rocm_fast_gelu(PyObject* x, Var* var, NanoString own, bool low);
-bool try_defer_rocm_basic_setitem(PyObject* self, PyObject* value);
 
 inline bool is_var(PyObject* value) {
     return PyObject_TypeCheck(value, &PyjtVarHolder.ht_type);
