@@ -22,7 +22,7 @@ from jittor.backends.cuda.kernels.nn.rms_norm_cuda import (
 )
 from ...context import get_install_context, registry_for
 from ...fidelity import Fidelity, register_fidelity
-from ...parameter_containers import ParameterDictAdapter
+from ...parameter_containers import ParameterDictAdapter, ParameterListAdapter
 from ...nested import _torch_register_leaf
 from ...tensor_state import get_tensor_state, compatibility_owner
 from ...types import _device_is_cpu, _device_is_cuda, _device_type_name, _is_index, _make_cpu_resident, _make_cuda_resident, _normalize_device_arg, current_accelerator_index, device, dtype, _cuda_index_of
@@ -2218,6 +2218,47 @@ def _module_type(self, dst_type=None):
     return self._apply(lambda t: t.type(dst_type))
 
 
+def _replicate_for_data_parallel(self):
+    """Torch's ``Module._replicate_for_data_parallel`` shallow replica helper."""
+    replica = self.__new__(type(self))
+    replica.__dict__ = self.__dict__.copy()
+    for view_key in ("_parameters", "_buffers", "_modules", "_torch_parameter_mapping_override"):
+        replica.__dict__.pop(view_key, None)
+    for set_key in (
+        "_parameter_names",
+        "_non_parameter_names",
+        "_buffer_names",
+        "_non_persistent_buffer_names",
+        "_module_none_names",
+    ):
+        names = replica.__dict__.get(set_key)
+        if isinstance(names, set):
+            replica.__dict__[set_key] = names.copy()
+    if isinstance(self, jt.nn.Sequential) and isinstance(replica.__dict__.get("layers"), dict):
+        copied_layers = replica.__dict__["layers"].copy()
+        replica.__dict__["layers"] = copied_layers
+        replica.__dict__["_modules"] = copied_layers
+    if isinstance(self, (ParameterListAdapter, ParameterDictAdapter)):
+        values = replica.__dict__.get("_values")
+        if isinstance(values, list):
+            replica.__dict__["_values"] = list(values)
+            replica.__dict__.setdefault("_non_parameter_names", set()).update(
+                str(index) for index in range(len(values))
+            )
+        elif isinstance(values, dict):
+            replica.__dict__["_values"] = values.copy()
+            replica.__dict__.setdefault("_non_parameter_names", set()).update(values.keys())
+    for param_name in tuple(self._parameters):
+        replica.__dict__.pop(param_name, None)
+    if "_parameter_names" in replica.__dict__:
+        replica.__dict__["_parameter_names"] = set()
+    replica._is_replica = True
+    _ = replica._parameters
+    _ = replica._buffers
+    _ = replica._modules
+    return replica
+
+
 # torch's nn.Module keeps `_non_persistent_buffers_set`, a set of the
 # *immediate* (non-recursive) buffer attribute names that were registered
 # with persistent=False. transformers' from_pretrained reads it via
@@ -2699,6 +2740,7 @@ def _install_module_methods(nn, registry=None):
     M.train = _train
     M.eval = _eval
     M._apply = _module_apply
+    M._replicate_for_data_parallel = _replicate_for_data_parallel
     M.to = _module_to
     M.to_empty = _module_to_empty
     M.cuda = _module_cuda
