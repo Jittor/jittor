@@ -255,3 +255,45 @@ def test_log_ndtr_boundary_and_interior_gradients(device, dtype):
     yn.sum().backward()
     assert math.isnan(float(yn.item()))
     assert math.isnan(float(xn.grad.item()))
+
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+def test_relu6_and_softshrink_boundary_gradients(device, dtype):
+    # ReLU6 saturates with zero gradient at both endpoints (0 and 6) and keeps NaN grad = 1
+    x = torch.tensor(
+        [-1.0, 0.0, 3.0, 6.0, 7.0, float("nan")],
+        dtype=dtype,
+        device=device,
+        requires_grad=True,
+    )
+    y = torch.nn.functional.relu6(x)
+    y.sum().backward()
+    assert y.dtype == dtype
+    assert x.grad.dtype == dtype
+    yv = y.detach().float().cpu().tolist()
+    assert yv[:5] == [0.0, 0.0, 3.0, 6.0, 6.0]
+    assert math.isnan(yv[5])
+    assert x.grad.detach().float().cpu().tolist() == [0.0, 0.0, 1.0, 0.0, 0.0, 1.0]
+
+    # Softshrink has zero gradient at x == +/-lambd (and at 0 when lambd == 0) and keeps NaN grad = 1
+    for lambd, exp_y, exp_g in (
+        (0.5, [-0.5, 0.0, 0.0, 0.0, 0.5], [1.0, 0.0, 0.0, 0.0, 1.0, 1.0]),
+        (0.0, [-1.0, -0.5, 0.0, 0.5, 1.0], [1.0, 1.0, 0.0, 1.0, 1.0, 1.0]),
+    ):
+        xs = torch.tensor(
+            [-1.0, -0.5, 0.0, 0.5, 1.0, float("nan")],
+            dtype=dtype,
+            device=device,
+            requires_grad=True,
+        )
+        ys = torch.nn.Softshrink(lambd=lambd)(xs)
+        ys.sum().backward()
+        assert ys.dtype == dtype
+        assert xs.grad.dtype == dtype
+        ysv = ys.detach().float().cpu().tolist()
+        assert ysv[:5] == exp_y
+        assert math.isnan(ysv[5])
+        assert xs.grad.detach().float().cpu().tolist() == exp_g

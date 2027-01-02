@@ -100,6 +100,19 @@ class _TieContract:
             np.testing.assert_allclose(gb_min, [0.5, 1.0], atol=1e-6)
             np.testing.assert_allclose(ga_min + gb_min, [1.0, 1.0], atol=1e-6)
 
+    def test_relu6_boundary_and_nan_gradients(self):
+        with jt.flag_scope(use_cuda=self.device_flag):
+            for dtype in ("float32", "float64"):
+                x = jt.array(
+                    np.array([-1.0, 0.0, 3.0, 6.0, 7.0, np.nan], dtype=dtype)
+                )
+                y = jt.nn.relu6(x)
+                g = jt.grad(y.sum(), x).numpy()
+                yv = y.numpy()
+                np.testing.assert_allclose(yv[:5], [0.0, 0.0, 3.0, 6.0, 6.0], atol=1e-6)
+                self.assertTrue(np.isnan(yv[5]))
+                np.testing.assert_allclose(g, [0.0, 0.0, 1.0, 0.0, 0.0, 1.0], atol=1e-6)
+
     def test_max_pool_is_unaffected(self):
         with jt.flag_scope(use_cuda=self.device_flag):
             x = jt.array(np.zeros((1, 1, 2, 2), dtype="float32"))
