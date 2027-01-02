@@ -2073,16 +2073,35 @@ def _upsample(input, size=None, scale_factor=None, mode="nearest",
 
 
 def _init_conv2d_parameters(self, bias, device, dtype):
-    if not (_active_threads and any_torch_dispatch_mode_on_stack()):
+    owner = getattr(type(self), "_nn_frontend_owner", None)
+    default_reg = getattr(owner, "default_register_parameter", None)
+    custom_reg = default_reg is not None and (
+        "register_parameter" in vars(self)
+        or getattr(type(self), "register_parameter", None) is not default_reg
+    )
+    if not ((_active_threads and any_torch_dispatch_mode_on_stack()) or custom_reg):
         return jt.nn.Conv2d._init_conv2d_parameters(self, bias, device, dtype)
     from ...frontend import tensor_frontend
     target = get_install_context(jt).target_namespace
     shape = (self.out_channels, self.in_channels // self.groups, *self.kernel_size)
     with tensor_frontend(target.Tensor, device=device):
-        self.weight = target.nn.Parameter(target.empty(shape, device=device, dtype=dtype))
-        self.bias = (target.nn.Parameter(target.empty(
+        weight = target.nn.Parameter(target.empty(shape, device=device, dtype=dtype))
+        bias_param = (target.nn.Parameter(target.empty(
             (self.out_channels,), device=device, dtype=dtype)) if bias else None)
-        self.reset_parameters()
+        if custom_reg:
+            prev = vars(self).pop("_native_parameter_construction", None)
+            try:
+                self.weight = weight
+                self.bias = bias_param
+                vars(self)["_torch_custom_params_registered"] = True
+                self.reset_parameters()
+            finally:
+                if prev is not None:
+                    object.__setattr__(self, "_native_parameter_construction", prev)
+        else:
+            self.weight = weight
+            self.bias = bias_param
+            self.reset_parameters()
 
 
 def linear_init(self, in_features, out_features, bias=True,
@@ -2199,6 +2218,13 @@ def embedding_init(self, num_embeddings, embedding_dim, padding_idx=None,
     if not needs_initialization:
         self.weight = _torch_target.nn.Parameter(self.weight, requires_grad=not _freeze)
     if needs_initialization:
+        owner = getattr(type(self), "_nn_frontend_owner", None)
+        default_reg = getattr(owner, "default_register_parameter", None)
+        if default_reg is not None and (
+            "register_parameter" in vars(self)
+            or getattr(type(self), "register_parameter", None) is not default_reg
+        ):
+            self.register_parameter("weight", self.weight)
         with device_scope_like(self.weight), tensor_frontend(
                 _torch_target.Tensor, like=self.weight, default_placement=False):
             self.reset_parameters()

@@ -491,3 +491,89 @@ def _reset_multihead_parameters(module, dtype_name=None):
         init.xavier_normal_(module.bias_k)
     if module.bias_v is not None:
         init.xavier_normal_(module.bias_v)
+
+
+_MISSING_ATTR = object()
+
+
+def has_custom_register_parameter(module):
+    owner = getattr(type(module), "_nn_frontend_owner", None)
+    default = getattr(owner, "default_register_parameter", None)
+    if default is None:
+        return False
+    return (
+        "register_parameter" in vars(module)
+        or getattr(type(module), "register_parameter", None) is not default
+    )
+
+
+def has_custom_register_buffer(module):
+    owner = getattr(type(module), "_nn_frontend_owner", None)
+    default = getattr(owner, "default_register_buffer", None)
+    if default is None:
+        return False
+    return (
+        "register_buffer" in vars(module)
+        or getattr(type(module), "register_buffer", None) is not default
+    )
+
+
+def call_custom_register_parameter(module, attributes, name, value):
+    param_names = attributes.get("_parameter_names", ())
+    cleared = False
+    had_attr = False
+    prev_val = None
+    saved_sets = ()
+    if name not in param_names:
+        had_attr = name in attributes
+        tracked = []
+        for set_name in (
+            "_non_parameter_names",
+            "_buffer_names",
+            "_non_persistent_buffer_names",
+            "_module_none_names",
+        ):
+            slot_set = attributes.get(set_name)
+            if slot_set is not None and name in slot_set:
+                tracked.append(slot_set)
+        if had_attr or tracked:
+            cleared = True
+            if had_attr:
+                prev_val = attributes.pop(name)
+            for slot_set in tracked:
+                slot_set.discard(name)
+            saved_sets = tuple(tracked)
+    try:
+        module.register_parameter(name, value)
+    except BaseException:
+        if cleared:
+            if had_attr:
+                attributes[name] = prev_val
+            for slot_set in saved_sets:
+                slot_set.add(name)
+        raise
+
+
+def notify_custom_registrations(module, external, *, notify_buffers=True):
+    attrs = vars(module)
+    if attrs.pop("_torch_custom_params_registered", False):
+        notify_params = False
+    else:
+        notify_params = has_custom_register_parameter(module)
+    if notify_params:
+        for pname in tuple(attrs.get("_parameter_names", ())):
+            pval = attrs.get(pname, _MISSING_ATTR)
+            if pval is _MISSING_ATTR:
+                continue
+            if pval is not None and id(pval) in external:
+                continue
+            module.register_parameter(pname, pval)
+    if notify_buffers and has_custom_register_buffer(module):
+        non_persistent = attrs.get("_non_persistent_buffer_names", ())
+        for bname in tuple(attrs.get("_buffer_names", ())):
+            bval = attrs.get(bname, _MISSING_ATTR)
+            if bval is _MISSING_ATTR:
+                continue
+            if bval is not None and id(bval) in external:
+                continue
+            module.register_buffer(bname, bval, persistent=bname not in non_persistent)

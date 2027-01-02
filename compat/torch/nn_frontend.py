@@ -19,6 +19,8 @@ from .nn_adoption import (
     sync_sequential_modules_attr,
     _EMPTY_EXTERNAL, _can_skip_sequential_external_scan, _constructor_external_objects,
     _is_adopted_sequential_container, _is_primitive, adopt_owned_children,
+    call_custom_register_parameter, has_custom_register_parameter,
+    notify_custom_registrations,
 )
 
 _FLOATING_DTYPES = frozenset(
@@ -55,6 +57,9 @@ def module_setattr(module, name, value):
     )
     if is_param:
         remove_sequential_child_slot(module, owner, name)
+        if has_custom_register_parameter(module):
+            call_custom_register_parameter(module, attributes, name, value)
+            return
         parameters = attributes.setdefault("_parameter_names", set())
         if name not in attributes and name not in parameters and (
             _is_data_descriptor(type(module), name) or hasattr(module, name)
@@ -76,6 +81,9 @@ def module_setattr(module, name, value):
                 f"cannot assign '{tv.__name__}' as parameter '{name}' "
                 "(torch.nn.Parameter or None expected)"
             )
+        if has_custom_register_parameter(module):
+            call_custom_register_parameter(module, attributes, name, None)
+            return
         object.__setattr__(module, name, None)
         return
     sync_sequential_modules = False
@@ -441,6 +449,8 @@ class LayerInitializer:
             module, args, kwargs
         )
         external = None if skip_external else _constructor_external_objects(owner, args, kwargs)
+        succeeded = False
+        adopted_out_proj = None
         with tensor_frontend(owner.tensor_type, device=requested_device):
             previous = vars(module).get("_native_parameter_construction")
             object.__setattr__(module, "_native_parameter_construction", True)
@@ -470,6 +480,7 @@ class LayerInitializer:
                     # so out_proj.weight/bias become nn.Parameter instances.
                     out_proj = getattr(module, "out_proj", None)
                     if isinstance(out_proj, owner.Module) and id(out_proj) not in external:
+                        adopted_out_proj = out_proj
                         prev_out = vars(out_proj).get("_native_parameter_construction")
                         object.__setattr__(out_proj, "_native_parameter_construction", True)
                         try:
@@ -508,11 +519,16 @@ class LayerInitializer:
                     target_dtype = (_default_tensor_dtype(owner.backend)
                                     if requested_dtype is None else dtype_name(requested_dtype))
                     _cast_owned_constructor_tensors(owner, module, external, target_dtype)
+                succeeded = True
             finally:
                 if previous is None:
                     vars(module).pop("_native_parameter_construction", None)
                 else:
                     object.__setattr__(module, "_native_parameter_construction", previous)
+        if succeeded:
+            notify_custom_registrations(module, external, notify_buffers=False)
+            if adopted_out_proj is not None:
+                notify_custom_registrations(adopted_out_proj, external, notify_buffers=True)
 
     def _take_torch_only_kwargs(self, kwargs):
         """Remove torch-only keyword arguments the native ``__init__`` lacks.
