@@ -1780,9 +1780,9 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
     # TensorDicts field-by-field. Without this, jittor's concat treats each
     # TensorDict as a Var (dtype None) and aborts. Delegate to the first arg
     # whose type overrides __torch_function__ (Vars are handled normally below).
-    try:
+    if isinstance(tensors, (list, tuple)):
         _seq = list(tensors)
-    except TypeError:
+    else:
         _seq = None
     if _seq is not None:
         if any(isinstance(_t, _NestedTensorBase) for _t in _seq):
@@ -1838,12 +1838,74 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
             handled, result = dispatch_public_op("cat", (_seq, dim), kw)
             if handled:
                 return result
-    tensors = [t for t in tensors if t is not None]
-    if not fast_inputs and (tensors or out is not None):
+    else:
+        raise TypeError(
+            f"cat() received an invalid combination of arguments - got "
+            f"({type(tensors).__name__}, {type(dim).__name__}), but expected one of:\n"
+            f" * (tuple of Tensors tensors, int dim = 0, *, Tensor out = None)"
+        )
+    if dim is None:
+        raise RuntimeError("Please look up dimensions by name, got: name = None.")
+    if isinstance(dim, str):
+        raise RuntimeError(
+            "Invalid name: a valid identifier contains only digits, alphabetical "
+            f"characters, and/or underscore and starts with a non-digit. got: {dim!r}."
+        )
+    if isinstance(dim, bool) or not hasattr(type(dim), "__index__"):
+        raise TypeError(
+            f"cat() received an invalid combination of arguments - got "
+            f"({type(tensors).__name__}, {type(dim).__name__}), but expected one of:\n"
+            f" * (tuple of Tensors tensors, int dim = 0, *, Tensor out = None)"
+        )
+    import operator as _operator
+    dim = _operator.index(dim)
+    tensors = _seq
+    if not tensors:
+        raise ValueError("torch.cat(): expected a non-empty list of Tensors")
+    for idx, t in enumerate(tensors):
+        if not isinstance(t, jt.Var):
+            raise TypeError(
+                f"expected Tensor as element {idx} in argument 0, but got {type(t).__name__}"
+            )
+    if out is not None and not isinstance(out, jt.Var):
+        raise TypeError(
+            f"cat(): argument 'out' must be Tensor, not {type(out).__name__}"
+        )
+    if not fast_inputs:
         # Even skipped empty inputs and a write-through out= must agree.
         check_tensors = tensors if out is None else [*tensors, out]
         _check_cat_meta_placement(check_tensors)
         jt.core.dispatch_context(check_tensors)
+    for idx, t in enumerate(tensors):
+        if t.ndim == 0:
+            raise RuntimeError(
+                f"zero-dimensional tensor (at position {idx}) cannot be concatenated"
+            )
+    active = [t for t in tensors if not (t.ndim == 1 and int(t.shape[0]) == 0)]
+    norm_dim = dim
+    if active:
+        ref = active[0]
+        ref_ndim = ref.ndim
+        norm_dim = dim + ref_ndim if dim < 0 else dim
+        if norm_dim < 0 or norm_dim >= ref_ndim:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [{-ref_ndim}, {ref_ndim - 1}], but got {dim})"
+            )
+        ref_shape = tuple(int(s) for s in ref.shape)
+        for idx, t in enumerate(tensors):
+            if t.ndim == 1 and int(t.shape[0]) == 0:
+                continue
+            if t.ndim != ref_ndim:
+                raise RuntimeError(
+                    f"Tensors must have same number of dimensions: got {ref_ndim} and {t.ndim}"
+                )
+            for ax in range(ref_ndim):
+                if ax != norm_dim and int(t.shape[ax]) != ref_shape[ax]:
+                    raise RuntimeError(
+                        f"Sizes of tensors must match except in dimension {norm_dim}. "
+                        f"Expected size {ref_shape[ax]} but got size {int(t.shape[ax])} "
+                        f"for tensor number {idx} in the list."
+                    )
     nonempty = [t for t in tensors if t.numel() > 0]
     out_dtype = tensors[0].dtype
     for t in tensors[1:]:
@@ -1851,49 +1913,30 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
             out_dtype = g.promote_types(out_dtype, t.dtype)
     target_dtype_name = _dtype_to_str(out_dtype)
     if len(nonempty) == 0:
-        ref = next((t for t in tensors if tuple(t.shape) != (0,)), tensors[0])
-        ndim = ref.ndim
-        axis = int(dim)
-        if axis < 0:
-            axis += ndim
-        if ndim > 0 and (axis < 0 or axis >= ndim):
-            raise IndexError(
-                f"Dimension out of range (expected to be in range of [{-ndim}, {ndim - 1}], but got {dim})"
-            )
+        ref = active[0] if active else tensors[0]
         out_shape = list(ref.shape)
-        if ndim > 0:
-            out_shape[axis] = _builtins.sum(
-                int(t.shape[axis]) for t in tensors
-                if ndim == 1 or tuple(t.shape) != (0,)
-            )
+        if active:
+            out_shape[norm_dim] = _builtins.sum(int(t.shape[norm_dim]) for t in active)
+        else:
+            out_shape = [0]
         with tensor_frontend(g.Var, like=ref):
             res = g.empty(tuple(out_shape), dtype=out_dtype, device=ref.device)
-        return _cat_result(_cat_grad_result(res, tensors), out)
+        return _cat_result(_cat_grad_result(res, tensors), out, tensors)
     if len(nonempty) == 1:
         single = nonempty[0]
         if _jittor_dtype_name(single.dtype) != target_dtype_name:
-            single = single.cast(target_dtype_name)
-        return _cat_result(_cat_grad_result(single, tensors), out)
-    # torch requires all tensors to share ndim. jittor has no 0-d scalars, so
-    # a torch-scalar `s` (0-d) becomes a [1] Var and `s.unsqueeze(0)` yields
-    # [1,1] instead of torch's [1] -- mixing 2-D and 1-D entries that torch
-    # would see as uniformly 1-D (e.g. SOLO's per-image dice losses). Strip
-    # the spurious LEADING size-1 dims off any over-ranked entry so the ndims
-    # line up the way torch sees them. Only size-1 leading dims are removed;
-    # a genuine ndim/shape mismatch is left for jittor's concat to reject.
-    # ``min`` is this module's torch reduction, so reach for the builtin.
-    min_nd = _builtins.min(t.ndim for t in nonempty)
-    fixed = []
-    for t in nonempty:
-        while t.ndim > min_nd and t.shape[0] == 1:
-            t = t.squeeze(0)
-        if _jittor_dtype_name(t.dtype) != target_dtype_name:
-            t = t.cast(target_dtype_name)
-        fixed.append(t)
-    out_var = _jt_concat(fixed, dim)
+            res = single.cast(target_dtype_name)
+        else:
+            res = single.clone()
+        return _cat_result(_cat_grad_result(res, tensors), out, tensors)
+    fixed = [
+        t.cast(target_dtype_name) if _jittor_dtype_name(t.dtype) != target_dtype_name else t
+        for t in nonempty
+    ]
+    out_var = _jt_concat(fixed, norm_dim)
     if _jittor_dtype_name(out_var.dtype) != target_dtype_name:
         out_var = out_var.cast(target_dtype_name)
-    return _cat_result(_cat_grad_result(out_var, tensors), out)
+    return _cat_result(_cat_grad_result(out_var, tensors), out, tensors)
 
 
 def _cat_grad_result(value, tensors):
@@ -1982,12 +2025,15 @@ def _maybe_tag_rotate_half(result, tensors, dim):
     return result
 
 
-def _cat_result(value, out):
-    # ``out=`` may be a view (``flat.narrow(...)``): write through it.
+def _cat_result(value, out, tensors=()):
+    # ``out=`` may be a view (``flat.narrow(...)``) or require resizing.
     if out is None:
         return value
-    out.copy_(value)
-    return out
+    if getattr(out, "_is_meta", False) and tuple(out.shape) != tuple(value.shape):
+        out.assign(value.cast(out.dtype) if value.dtype != out.dtype else value)
+        return out
+    from ..core import _write_tensor_out
+    return _write_tensor_out(out, value, "cat", inputs=tensors)
 
 
 def stack(tensors, dim=0, *, axis=None, out=None):
