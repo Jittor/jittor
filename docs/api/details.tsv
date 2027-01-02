@@ -248,11 +248,15 @@ jittor.code jittor.compile_code jittor.ops.code	cuda_grad_src	按输入顺序排
 jittor.code jittor.compile_code jittor.ops.code	cuda_header	设备端编译所需的头文件引用和辅助声明。	Includes and helper declarations for device compilation.
 jittor.code jittor.compile_code jittor.ops.code	cuda_src	设备端前向计算及其启动逻辑的源码字符串。	Source string for the device forward computation and its launch logic.
 jittor.code jittor.ops.code	data	以字符串为键、数值为值的运行时参数字典。	Dictionary of numeric runtime parameters keyed by strings.
+jittor.code jittor.compile_code jittor.ops.code	defines	以映射或名称序列传入的预处理器宏定义，转换为 -D 编译选项。	Preprocessor macro definitions as a mapping or name sequence, formatted into -D compiler flags.
 jittor.code jittor.ops.code	dtype	输出元素类型名，须与源码写入的值匹配。	Output dtype name matching the values written by the code.
+jittor.code jittor.compile_code jittor.ops.code	flags	附加到该算子编译命令的编译器选项字符串或字符串序列。	Additional compiler flag string or sequence of flag strings applied to this operator.
+jittor.code jittor.compile_code jittor.ops.code	include_dirs	附加的头文件搜索路径序列，转换为 -I 编译选项。	Additional header search directories formatted into -I compiler flags.
 jittor.code jittor.ops.code	inputs	输入 Var 列表，其顺序决定源码中 in0、in1 等编号。	List of input Vars whose order determines the in0, in1 and subsequent indices in the code.
 jittor.code jittor.ops.code	shape	单个输出的各轴长度组成的元组。	Tuple of dimension sizes for a single output.
 jittor.compile_code	@note	cpu_src 和 cuda_src 至少提供一项。每次调用传入的标量数量应覆盖所有已声明的名称。	Supply at least one of cpu_src and cuda_src. Each call must supply enough scalars for all declared names.
 jittor.compile_code	@return	返回可重复调用的 CompiledCodeHandle。调用时提供输出形状、类型、输入序列和可选的 scalars、data，得到单个或多个 Var。	Returns a reusable CompiledCodeHandle. Call it with output shapes, dtypes, inputs and optional scalars and data to produce one or more Vars.
+jittor.compile_code	default_data	绑定到句柄上的默认运行时数值参数字典，调用时可按需覆盖。	Default runtime numeric parameter dictionary bound to the handle and overridable per call.
 jittor.compile_code	multi_grad	是否启用多输出梯度计算，启用时需提供梯度源码。	Enables multi-output differentiation, which requires gradient source code.
 jittor.compile_code	scalar_names	按调用时标量顺序排列的名称，须为合法的 C 标识符。	Valid C identifiers ordered to match the scalar arguments at each call.
 jittor.compile_cuda_kernel	@return	返回由 NVRTC 在进程内编译的 CompiledCudaKernel，可反复使用不同的网格和线程块配置启动。	Returns a CompiledCudaKernel compiled in process by NVRTC, reusable with different grid and thread block configurations.
@@ -580,6 +584,8 @@ jittor.distributions.simple_presum torch.distributions.simple_presum	x	形状为
 jittor.double	@return	传入一个张量，返回形状不变、元素转换为双精度浮点数的 float64 张量。	Pass one tensor to obtain a tensor of the same shape with elements converted to double precision (float64).
 jittor.dtype	@return	传入已注册的类型名称字符串，如 float32，返回 NanoString 类型描述符。可通过 dsize() 查询单个元素的字节数。	Pass a registered dtype name such as float32 to get a NanoString descriptor. Its dsize() method gives the number of bytes per element.
 jittor.dump_all_graphs	@return	无需参数。返回 DumpGraphs 快照，包含从当前持有的变量双向遍历得到的节点及其连接关系，节点按 ID 排序。	Takes no arguments. Returns a DumpGraphs snapshot of nodes reachable in either direction from currently held variables, sorted by node ID, with their connections.
+jittor.dump_code_source	@return	返回未执行 jt.code 或 compile_code 输出 Var 对应的展开后完整 C++/CUDA JIT 源码字符串，不触发编译或执行。	Returns the expanded C++/CUDA JIT source string for an unexecuted jt.code or compile_code output Var without compiling or executing it.
+jittor.dump_code_source jittor.inspect_code	var	由 jt.code 或 compile_code 构造且尚未执行的输出 Var。	An unexecuted output Var produced by jt.code or compile_code.
 jittor.dump_trace_data	@return	无需参数。返回跟踪字典。node_data 包含已记录节点的连接、调用栈和属性，execute_op_info 包含融合算子、JIT 键和文件路径。	Takes no arguments. Returns a trace dictionary. The node_data field contains recorded node connections, stacks and attributes. The execute_op_info field includes fused operators, JIT keys and file paths.
 jittor.empty	@note	尺寸可逐个传入，也可合成一个元组或列表。	Pass dimensions separately or as a single tuple or list.
 jittor.empty jittor.ops.empty torch.empty	@return	返回指定形状和类型的未初始化张量，读取元素前应先写入数据。	Returns an uninitialized tensor of the requested shape and dtype. Write its elements before reading them.
@@ -3273,6 +3279,7 @@ jittor.int32	@note	jittor.int 是此函数的别名。	jittor.int is an alias fo
 jittor.int64	@return	返回形状与 x 相同的 int64 Var 副本，不修改 x。	Returns an int64 Var copy with the same shape as x without modifying x.
 jittor.int64	@note	需要 64 位整数时，请使用 int64。此处的 Var.long 转换为 int32。	Use int64 when you need 64-bit integers. Var.long casts to int32 in the supplied implementation.
 jittor.int8	@return	返回形状与 x 相同的有符号 int8 Var 副本，不修改 x。	Returns a signed int8 Var copy with the same shape as x without modifying x.
+jittor.inspect_code	@return	返回包含 source、compile_backend（cpu、nvrtc 或 nvcc）、nvrtc_eligible 和 nvrtc_reason 的诊断字典，不触发编译或执行。	Returns a diagnostic dictionary containing source, compile_backend (cpu, nvrtc, or nvcc), nvrtc_eligible, and nvrtc_reason without compiling or executing the operator.
 jittor.is_var	v	要检查的任意 Python 对象，无形状要求。	Any Python object to check, with no shape requirements.
 jittor.is_var	@return	返回 Python 布尔值。v 是 Var 或其子类的实例时返回 True，否则返回 False。	Returns a Python bool. It is True if v is an instance of Var or a subclass, and False otherwise.
 jittor.is_var	@note	只检查实例类型，不尝试将对象转换为 Var。	Checks the instance type without attempting to convert the object to a Var.

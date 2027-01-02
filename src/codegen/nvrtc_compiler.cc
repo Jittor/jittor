@@ -4810,165 +4810,10 @@ static bool read_ident(const std::string& s, size_t& i, std::string& out) {
 }
 
 // Split a jt.code CUDA source into lifted device/kernel definitions [0, offset)
-// and host launch body [offset, end). Properly handles leading // and /* */
-// comments, CRLF, string/char/raw-string literals and digit separators inside
-// function bodies, and CUDA qualifiers with leading static/inline/extern "C"/template.
-// NOTE: Coordinator will deduplicate this helper into code_source_split.h at integration.
+// and host launch body [offset, end) using the shared lexical splitter in
+// ops/composite/code_source_split.h (included via code_source.h).
 static size_t nvrtc_find_host_body_offset(const std::string& src) {
-    size_t split = 0;
-    size_t p = 0;
-    while (p < src.size()) {
-        skip_ws_and_comments(src, p);
-        if (p >= src.size()) break;
-
-        size_t scan = p;
-        bool has_cuda_qual = false;
-
-        // Optional `template < ... >`
-        {
-            size_t save = scan;
-            std::string tok;
-            if (read_ident(src, scan, tok) && tok == "template") {
-                skip_ws_and_comments(src, scan);
-                if (scan < src.size() && src[scan] == '<') {
-                    int angle = 1;
-                    ++scan;
-                    while (scan < src.size() && angle > 0) {
-                        if (skip_comment_or_literal(src, scan)) continue;
-                        if (src[scan] == '<') ++angle;
-                        else if (src[scan] == '>') --angle;
-                        ++scan;
-                    }
-                    skip_ws_and_comments(src, scan);
-                } else {
-                    scan = save;
-                }
-            } else {
-                scan = save;
-            }
-        }
-
-        // Optional `extern "C"` / `extern "C++"`
-        {
-            size_t save = scan;
-            std::string tok;
-            if (read_ident(src, scan, tok) && tok == "extern") {
-                skip_ws_and_comments(src, scan);
-                if (scan < src.size() && src[scan] == '"') {
-                    size_t str_start = scan;
-                    skip_string_char_or_number(src, scan);
-                    std::string linkage = src.substr(str_start, scan - str_start);
-                    if (linkage == "\"C\"" || linkage == "\"C++\"") {
-                        skip_ws_and_comments(src, scan);
-                    } else {
-                        scan = save;
-                    }
-                } else {
-                    scan = save;
-                }
-            } else {
-                scan = save;
-            }
-        }
-
-        // Leading specifiers in any order; must contain at least one CUDA qualifier
-        // so host statements like `static int n = ...;` or `const int64_t n = ...;`
-        // are never mistakenly lifted.
-        while (scan < src.size()) {
-            size_t tok_start = scan;
-            std::string tok;
-            if (!read_ident(src, scan, tok)) {
-                if (scan + 1 < src.size() && src[scan] == '[' && src[scan + 1] == '[') {
-                    scan += 2;
-                    int depth = 2;
-                    while (scan < src.size() && depth > 0) {
-                        if (skip_comment_or_literal(src, scan)) continue;
-                        if (src[scan] == '[') ++depth;
-                        else if (src[scan] == ']') --depth;
-                        ++scan;
-                    }
-                    skip_ws_and_comments(src, scan);
-                    continue;
-                }
-                break;
-            }
-            if (tok == "__global__" || tok == "__device__" || tok == "__host__"
-                    || tok == "__forceinline__" || tok == "__noinline__"
-                    || tok == "__constant__") {
-                has_cuda_qual = true;
-                skip_ws_and_comments(src, scan);
-                continue;
-            }
-            if (tok == "__launch_bounds__" || tok == "__attribute__") {
-                if (tok == "__launch_bounds__") has_cuda_qual = true;
-                skip_ws_and_comments(src, scan);
-                if (scan < src.size() && src[scan] == '(') {
-                    int pd = 1;
-                    ++scan;
-                    while (scan < src.size() && pd > 0) {
-                        if (skip_comment_or_literal(src, scan)) continue;
-                        if (src[scan] == '(') ++pd;
-                        else if (src[scan] == ')') --pd;
-                        ++scan;
-                    }
-                }
-                skip_ws_and_comments(src, scan);
-                continue;
-            }
-            if (tok == "static" || tok == "inline" || tok == "constexpr"
-                    || tok == "const" || tok == "__inline__" || tok == "__inline") {
-                skip_ws_and_comments(src, scan);
-                continue;
-            }
-            scan = tok_start;
-            break;
-        }
-
-        if (!has_cuda_qual) break;
-
-        // Advance through the declaration signature until either a top-level `{ ... }`
-        // body or a `;` (forward declaration or `__constant__` variable).
-        int paren_depth = 0;
-        bool found_end = false;
-        while (scan < src.size()) {
-            if (skip_comment_or_literal(src, scan)) continue;
-            char c = src[scan];
-            if (c == '(') {
-                ++paren_depth;
-                ++scan;
-            } else if (c == ')') {
-                if (paren_depth > 0) --paren_depth;
-                ++scan;
-            } else if (c == ';' && paren_depth == 0) {
-                ++scan;
-                found_end = true;
-                break;
-            } else if (c == '{' && paren_depth == 0) {
-                int brace_depth = 1;
-                ++scan;
-                while (scan < src.size() && brace_depth > 0) {
-                    if (skip_comment_or_literal(src, scan)) continue;
-                    if (src[scan] == '{') ++brace_depth;
-                    else if (src[scan] == '}') --brace_depth;
-                    ++scan;
-                }
-                // Consume an optional trailing `;` immediately following `}` (e.g. `};`).
-                size_t after_brace = scan;
-                skip_ws_and_comments(src, after_brace);
-                if (after_brace < src.size() && src[after_brace] == ';') {
-                    scan = after_brace + 1;
-                }
-                found_end = true;
-                break;
-            } else {
-                ++scan;
-            }
-        }
-        if (!found_end) break;
-        p = scan;
-        split = p;
-    }
-    return split;
+    return find_code_host_body_offset(src);
 }
 
 static std::string strip_cpp_comments(const std::string& text) {
@@ -6285,22 +6130,21 @@ vector<string> py_nvrtc_code_explain_var(VarHolder* vh) {
     }
     Op* op = vh->var->input();
     auto* cop = static_cast<CodeOp*>(op);
-    const BackendId exec_backend = op->execution_backend();
-    const bool has_cpu_src = !cop->cpu_src.empty() || cop->prepared_cpu_source != nullptr;
-    if (!op->flag(OpFlags::_cuda) || (exec_backend == BackendId::Cpu && has_cpu_src)) {
+    BackendId target = op->requested_backend();
+    if (target == BackendId::Cpu && !op->flag(OpFlags::_cpu) && op->flag(OpFlags::_cuda)) {
+        if (cop->backend == "rocm") target = BackendId::Rocm;
+        else if (cop->backend == "acl") target = BackendId::Acl;
+        else if (cop->backend == "corex") target = BackendId::Corex;
+        else target = accelerator_backend_id();
+    }
+    if (target == BackendId::Cpu || !op->flag(OpFlags::_cuda)) {
         return {"cpu", "CodeOp executes on CPU"};
     }
-    if (exec_backend == BackendId::Cpu) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
-        return {"cpu", "CodeOp executes on CPU"};
-#else
-        return {"nvcc", "NVRTC is only available in Linux CUDA builds"};
-#endif
-    }
-    if (exec_backend != BackendId::Cuda) {
-        return {backend_ops(exec_backend).name, "op is not a CUDA CodeOp"};
+    if (target != BackendId::Cuda) {
+        return {backend_ops(target).name, "op is not a CUDA CodeOp"};
     }
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    ExecutionBackendScope backend_scope(target);
     NvrtcCodePlan plan;
     std::string reason;
     if (nvrtc_analyze_code_op(op, nullptr, plan, reason)) {

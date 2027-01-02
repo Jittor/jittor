@@ -460,6 +460,9 @@ class TestCodeCompileOptionsAndInspect:
             idx_line9 = ch_src.index('#line 9 "jt.code source"')
             idx_launch = ch_src.index("my_scalar_k<<<1, 32>>>")
             assert idx_body_end < idx_bindings < idx_line9 < idx_launch
+            # Release CUDA-only lazy Vars created purely for inspection under
+            # use_cuda=0 so exiting flag_scope does not flush them on CPU.
+            del cuda_var, ch_var
 
     def test_compile_code_scalar_bindings_preserve_line_numbers(self):
         # Line 1: empty (after opening triple quote)
@@ -500,6 +503,65 @@ class TestCodeCompileOptionsAndInspect:
             msg1 = str(exc1.value)
             assert re.search(r'jt\.code source"?[: ]+1\b', msg1), (
                 f"Expected compile error to report jt.code source line 1, got:\n{msg1}"
+            )
+
+    def test_inspect_code_integrates_live_nvrtc_diagnostics(self):
+        with jt.flag_scope(use_cuda=0, lazy_execution=1):
+            x = jt.array(np.arange(4, dtype=np.float32))
+            cpu_var = jt.code(
+                x.shape, x.dtype, [x],
+                cpu_src="for (int i = 0; i < in0_shape0; ++i) @out(i) = @in0(i);",
+            )
+            info = jt.inspect_code(cpu_var)
+            assert info["compile_backend"] == "cpu"
+            assert info["nvrtc_eligible"] is False
+            assert "CPU" in info["nvrtc_reason"] or info["nvrtc_reason"] == ""
+            assert "void CodeOp::jit_run()" in info["source"]
+
+        from _helpers import capability as _test_capability
+        if not _test_capability.check_accelerator("cuda", backend=jt).enabled:
+            return
+        if not jt.core._nvrtc_stats()[0]:
+            return
+
+        with jt.flag_scope(use_cuda=1, use_nvrtc=1, lazy_execution=1):
+            x = jt.array(np.arange(16, dtype=np.float32))
+            good_var = jt.code(
+                x.shape, x.dtype, [x],
+                cuda_src=(
+                    "// leading comment before kernel\n"
+                    "__global__ static void inspect_ok_k(@ARGS_DEF) {\n"
+                    "    @PRECALC\n"
+                    "    int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+                    "    if (i < in0_shape0) @out0(i) = @in0(i) + (in0_type)1.0f;\n"
+                    "}\n"
+                    "inspect_ok_k<<<1, 32>>>(@ARGS);\n"
+                ),
+            )
+            good_info = jt.inspect_code(good_var)
+            assert good_info["compile_backend"] == "nvrtc"
+            assert good_info["nvrtc_eligible"] is True
+            assert good_info["nvrtc_reason"] == ""
+            assert "inspect_ok_k" in good_info["source"]
+
+            flagged_var = jt.code(
+                x.shape, x.dtype, [x],
+                cuda_src=(
+                    "__global__ static void inspect_flag_k(@ARGS_DEF) {\n"
+                    "    @PRECALC\n"
+                    "    int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+                    "    if (i < in0_shape0) @out0(i) = @in0(i) * (in0_type)MY_K;\n"
+                    "}\n"
+                    "inspect_flag_k<<<1, 32>>>(@ARGS);\n"
+                ),
+                defines={"MY_K": 3},
+            )
+            flagged_info = jt.inspect_code(flagged_var)
+            assert flagged_info["compile_backend"] == "nvcc"
+            assert flagged_info["nvrtc_eligible"] is False
+            assert "FLAGS" in flagged_info["nvrtc_reason"]
+            np.testing.assert_allclose(
+                flagged_var.numpy(), np.arange(16, dtype=np.float32) * 3.0
             )
 
 

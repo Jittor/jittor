@@ -106,100 +106,10 @@ struct ScopedCompileFlags {
     ScopedCompileFlags& operator=(const ScopedCompileFlags&) = delete;
 };
 
-static size_t skip_cpp_comment(const string& src, size_t i) {
-    const size_t n = src.size();
-    if (i + 1 >= n || src[i] != '/') return i;
-    if (src[i + 1] == '/') {
-        i += 2;
-        while (i < n && src[i] != '\n') ++i;
-        if (i < n) ++i;
-        return i;
-    }
-    if (src[i + 1] == '*') {
-        i += 2;
-        while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) ++i;
-        return (i + 1 < n) ? (i + 2) : n;
-    }
-    return i;
-}
-
-static size_t skip_cpp_string_or_char(const string& src, size_t i) {
-    const size_t n = src.size();
-    if (i >= n) return n;
-    if (src[i] == 'R' && i + 1 < n && src[i + 1] == '"') {
-        size_t j = i + 2;
-        while (j < n && src[j] != '(' && src[j] != ')' && src[j] != '\\'
-               && src[j] != ' ' && src[j] != '\t' && src[j] != '\n' && src[j] != '\r'
-               && (j - (i + 2)) <= 16) {
-            ++j;
-        }
-        if (j < n && src[j] == '(') {
-            string closing = ")" + src.substr(i + 2, j - (i + 2)) + "\"";
-            size_t end = src.find(closing, j + 1);
-            return (end == string::npos) ? n : (end + closing.size());
-        }
-    }
-    char q = src[i];
-    if (q != '"' && q != '\'') return i;
-    ++i;
-    while (i < n) {
-        if (src[i] == '\\') {
-            i = (i + 2 <= n) ? (i + 2) : n;
-        } else if (src[i] == q) {
-            return i + 1;
-        } else {
-            ++i;
-        }
-    }
-    return n;
-}
-
 // Split a jt.code source into lifted device definitions and host wrapper body
-// while skipping C/C++ comments and string/character literals safely.
+// using the shared lexical splitter in code_source_split.h.
 static size_t find_host_body_offset(const string& src) {
-    const size_t n = src.size();
-    size_t i = 0;
-    while (i < n) {
-        if (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
-            ++i;
-            continue;
-        }
-        size_t after_comment = skip_cpp_comment(src, i);
-        if (after_comment != i) {
-            i = after_comment;
-            continue;
-        }
-        if (src[i] == '_') {
-            int presum = 0;
-            while (i < n) {
-                size_t next = skip_cpp_comment(src, i);
-                if (next != i) {
-                    i = next;
-                    continue;
-                }
-                next = skip_cpp_string_or_char(src, i);
-                if (next != i) {
-                    i = next;
-                    continue;
-                }
-                if (src[i] == '{') {
-                    ++presum;
-                    ++i;
-                } else if (src[i] == '}') {
-                    ++i;
-                    if (presum > 0 && --presum == 0) break;
-                } else if (src[i] == ';' && presum == 0) {
-                    ++i;
-                    break;
-                } else {
-                    ++i;
-                }
-            }
-        } else {
-            break;
-        }
-    }
-    return i;
+    return find_code_host_body_offset(src);
 }
 
 static bool is_valid_c_ident(const string& name) {
