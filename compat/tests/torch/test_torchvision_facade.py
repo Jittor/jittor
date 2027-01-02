@@ -389,11 +389,18 @@ class TestTorchvisionFacade(unittest.TestCase):
                     np.testing.assert_array_equal(out2.cpu().numpy(), exp2)
                     np.testing.assert_array_equal(out3.cpu().numpy(), exp3)
 
-                # Symmetric padding larger than spatial dim and zero-pad non-aliasing
-                wide_sym = tvF.pad(t3, [6, 0, 6, 0], padding_mode="symmetric")
-                self.assertIsInstance(wide_sym, torch.Tensor)
-                exp_wide = np.pad(arr3, ((0, 0), (0, 0), (6, 6)), mode="symmetric")
-                np.testing.assert_array_equal(wide_sym.cpu().numpy(), exp_wide)
+                # Symmetric padding larger than spatial dim (both symmetric and asymmetric)
+                for asym_pad in ([6, 0, 6, 0], [2, 0, 8, 0], [8, 0, 2, 0], [2, 7, 8, 3]):
+                    pl, pt, pr, pb = asym_pad
+                    wide_sym = tvF.pad(t3, asym_pad, padding_mode="symmetric")
+                    self.assertIsInstance(wide_sym, torch.Tensor)
+                    exp_wide = np.pad(arr3, ((0, 0), (pt, pb), (pl, pr)), mode="symmetric")
+                    np.testing.assert_array_equal(wide_sym.cpu().numpy(), exp_wide)
+
+                # Over-cropped negative+positive symmetric padding must raise cleanly, never hang
+                for bad_pad in ([-5, 0, 2, 0], [2, 0, -5, 0], [0, -4, 0, 2]):
+                    with self.assertRaises((ValueError, RuntimeError)):
+                        tvF.pad(t3, bad_pad, padding_mode="symmetric")
 
                 zero_sym = tvF.pad(t3, 0, padding_mode="symmetric")
                 self.assertIsNot(zero_sym, t3)
