@@ -11,6 +11,7 @@ import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from ..context import get_install_context, registry_for
 from ..fidelity import Fidelity, register_api_bindings
+from ..types import dtype as _dtype
 from ...diagnostics import EXPECTED, swallowed
 from ...transaction import runtime_hook, set_attr, _MISSING
 
@@ -63,7 +64,7 @@ def _to_tensor(array, st_dtype, device):
     array = np.asarray(array)
     if not array.flags.c_contiguous or not array.flags.writeable:
         array = np.array(array, copy=True, order="C")
-    dtype = "bfloat16" if _jittor_dtype_name(st_dtype) == "BF16" else array.dtype.name
+    dtype = _dtype("bfloat16" if _jittor_dtype_name(st_dtype) == "BF16" else array.dtype.name)
     with _TENSOR_CREATE_LOCK:
         tensor = g.tensor(array, dtype=dtype, device="cpu", requires_grad=False)
     target_device = "cpu" if device is None else device
@@ -135,7 +136,7 @@ def _raw_to_tensor(raw, st_dtype, shape, device):
     if not array.flags.writeable:
         array = array.copy()
     with _TENSOR_CREATE_LOCK:
-        tensor = g.tensor(array, dtype="uint16", device="cpu", requires_grad=False)
+        tensor = g.tensor(array, dtype=_dtype("uint16"), device="cpu", requires_grad=False)
         tensor = tensor.reinterpret_view(tuple(shape), "bfloat16")
     target_device = "cpu" if device is None else device
     if isinstance(target_device, (int, np.integer)) and not isinstance(target_device, bool):

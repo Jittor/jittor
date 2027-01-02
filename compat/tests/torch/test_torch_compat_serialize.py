@@ -544,5 +544,105 @@ class TestStateDictTorchKeywords(unittest.TestCase):
         self.assertIs(module.state_dict()["weight"], module.weight)
 
 
+class TestTorchDtypeCheckpointLoad(Base):
+    """Archive, legacy portable, meta, and safetensors loads pass torch.dtype."""
+
+    def test_zip_archive_load_and_meta_map_location(self):
+        def body(dev):
+            path = self.path(f"zip_{dev}.pt")
+            payload = {
+                "f32": torch.tensor([1.5, -2.5], dtype=torch.float32, device=dev),
+                "bf16": torch.tensor([1.0, 2.0], dtype=torch.bfloat16, device=dev),
+                "i64": torch.tensor([3, 7], dtype=torch.int64, device=dev),
+                "flag": torch.tensor([True, False], dtype=torch.bool, device=dev),
+            }
+            torch.save(payload, path)
+            loaded = torch.load(path, map_location=dev, weights_only=True)
+            self.assertEqual(loaded["f32"].dtype, torch.float32)
+            self.assertEqual(loaded["bf16"].dtype, torch.bfloat16)
+            self.assertEqual(loaded["i64"].dtype, torch.int64)
+            self.assertEqual(loaded["flag"].dtype, torch.bool)
+            self.ac(loaded["f32"].cpu().numpy(), [1.5, -2.5], msg=f"zip f32 {dev}")
+            self.ac(loaded["bf16"].float().cpu().numpy(), [1.0, 2.0], atol=1e-2, rtol=1e-2, msg=f"zip bf16 {dev}")
+            self.ae(loaded["i64"].cpu().numpy(), [3, 7], msg=f"zip i64 {dev}")
+            self.ae(loaded["flag"].cpu().numpy(), [True, False], msg=f"zip bool {dev}")
+
+            meta_loaded = torch.load(path, map_location="meta", weights_only=True)
+            self.assertTrue(meta_loaded["f32"].is_meta)
+            self.assertEqual(meta_loaded["f32"].dtype, torch.float32)
+            self.assertEqual(tuple(meta_loaded["f32"].shape), (2,))
+        both_devices(body)
+
+    def test_legacy_portable_checkpoint_load(self):
+        import pickle
+        from jittor.compat.torch.serialization.portable_impl import _VAR_TAG
+
+        def body(dev):
+            path = self.path(f"portable_{dev}.pt")
+            storage = {
+                "data": np.arange(6, dtype=np.float32),
+                "dtype": "float32",
+                "device": "cpu",
+            }
+            payload = {
+                "base": {
+                    _VAR_TAG: True,
+                    "storage": storage,
+                    "shape": [6],
+                    "stride": [1],
+                    "storage_offset": 0,
+                    "dtype": "float32",
+                    "device": "cpu",
+                },
+                "view": {
+                    _VAR_TAG: True,
+                    "storage": storage,
+                    "shape": [4],
+                    "stride": [1],
+                    "storage_offset": 1,
+                    "dtype": "float32",
+                    "device": "cpu",
+                },
+                "direct": {
+                    _VAR_TAG: True,
+                    "data": np.array([1.5, -2.5], dtype=np.float32),
+                    "dtype": "float32",
+                    "device": "cpu",
+                },
+            }
+            with open(path, "wb") as fh:
+                pickle.dump(payload, fh)
+            loaded = torch.load(path, map_location=dev, weights_only=False)
+            self.assertEqual(loaded["base"].dtype, torch.float32)
+            self.assertEqual(loaded["direct"].dtype, torch.float32)
+            self.ae(loaded["base"].cpu().numpy(), np.arange(6, dtype=np.float32), msg=f"portable base {dev}")
+            self.ae(loaded["view"].cpu().numpy(), np.arange(1, 5, dtype=np.float32), msg=f"portable view {dev}")
+            self.ac(loaded["direct"].cpu().numpy(), [1.5, -2.5], msg=f"portable direct {dev}")
+        both_devices(body)
+
+    def test_safetensors_round_trip_including_bfloat16(self):
+        try:
+            import safetensors.torch as st
+        except ImportError:
+            self.skipTest("safetensors is not installed")
+
+        def body(dev):
+            path = self.path(f"st_{dev}.safetensors")
+            tensors = {
+                "w": torch.tensor([[1.25, -0.5]], dtype=torch.float32, device=dev),
+                "bf": torch.tensor([1.0, -3.5], dtype=torch.bfloat16, device=dev),
+                "idx": torch.tensor([2, 9], dtype=torch.int64, device=dev),
+            }
+            st.save_file(tensors, path)
+            loaded = st.load_file(path, device=dev)
+            self.assertEqual(loaded["w"].dtype, torch.float32)
+            self.assertEqual(loaded["bf"].dtype, torch.bfloat16)
+            self.assertEqual(loaded["idx"].dtype, torch.int64)
+            self.ac(loaded["w"].cpu().numpy(), [[1.25, -0.5]], msg=f"st f32 {dev}")
+            self.ac(loaded["bf"].float().cpu().numpy(), [1.0, -3.5], atol=1e-2, rtol=1e-2, msg=f"st bf16 {dev}")
+            self.ae(loaded["idx"].cpu().numpy(), [2, 9], msg=f"st i64 {dev}")
+        both_devices(body)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

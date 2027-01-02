@@ -12,7 +12,7 @@ import numpy as np
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from ..context import get_install_context
-from ..types import _make_cpu_resident, _make_cuda_resident, _move_to_cuda_index
+from ..types import _make_cpu_resident, _make_cuda_resident, _move_to_cuda_index, dtype as _dtype
 from ...diagnostics import EXPECTED, swallowed
 from .security import _portable_pickle_load
 from .torch_archive import _load_parameter, _load_torch_pt, _meta_tensor
@@ -385,7 +385,10 @@ def _from_portable(obj, source_devices, _storage_memo=None, _view_specs=None, _o
                 sid = id(st)
                 base = _storage_memo.get(sid)
                 if base is None:
-                    base = g.tensor(st["data"], dtype=st.get("dtype"),
+                    st_dtype = st.get("dtype")
+                    if isinstance(st_dtype, str):
+                        st_dtype = _dtype(st_dtype)
+                    base = g.tensor(st["data"], dtype=st_dtype,
                                     device="cpu", requires_grad=False).reshape((-1,))
                     _storage_memo[sid] = base
                     source_devices[id(base)] = st.get("device", "cpu")
@@ -403,7 +406,10 @@ def _from_portable(obj, source_devices, _storage_memo=None, _view_specs=None, _o
                 return value
             # from_numpy preserves wide dtypes (float64/int64); jt.array narrows
             # them to float32/int32 -> torch.save/load silently downcast checkpoints.
-            value = g.tensor(obj["data"], dtype=obj.get("dtype"),
+            obj_dtype = obj.get("dtype")
+            if isinstance(obj_dtype, str):
+                obj_dtype = _dtype(obj_dtype)
+            value = g.tensor(obj["data"], dtype=obj_dtype,
                              device="cpu",
                              requires_grad=bool(obj.get("requires_grad", False)))
             if obj.get("parameter", False):
