@@ -36,3 +36,8 @@ void cuda_tile_contraction(TileContractionArgs args);
 void cuda_tile_contraction_act_bwd(
     const void* upstream, const void* saved, void* dpre,
     int64_t num, int dtype, int act);
+
+// Query whether the native CUDA batched FP32 linalg backend can execute
+// (mode: 0=solve, 1=inv, 2=det, 3=slogdet, 4=cholesky, 5=qr, 6=svd).
+EXTERN_LIB bool cuda_fast_linalg_supported(
+    int dev_id, int mode, int64_t batch, int64_t M, int64_t N, int64_t K, int arg);

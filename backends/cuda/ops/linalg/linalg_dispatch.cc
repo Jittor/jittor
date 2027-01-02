@@ -6,6 +6,9 @@
 // CUDA BackendOpSlot dispatcher registrations for the linalg domain.
 
 #include "ops/dispatch_common.h"
+#include "core/executor.h"
+#include "core/graph.h"
+#include "ops/linalg/fast_linalg_op.h"
 #include <climits>
 #include <cmath>
 #include <vector>
@@ -416,11 +419,232 @@ struct RegisterCudaBmmDirectDispatch {
 static RegisterCudaBmmDirectDispatch g_reg_cuda_bmm_direct_dispatch;
 #endif
 
+PyObject* cuda_dispatch_linalg(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 4) return nullptr;
+    int mode = -1;
+    int arg = 0;
+    if (!parse_int(args[2], mode) || !parse_int(args[3], arg)) return nullptr;
+    if (mode < kFastLinalgSolve || mode > kFastLinalgSvd) return nullptr;
+    const bool is_binary = (mode == kFastLinalgSolve);
+    if (is_binary) {
+        if (!args[1] || args[1] == Py_None) return nullptr;
+    } else {
+        if (args[1] && args[1] != Py_None) return nullptr;
+    }
+    // Native batched CUDA linalg synchronizes for singularity/convergence status
+    // checks, which is forbidden during CUDA Graph capture or meta construction.
+    if (meta_construction || graph_capture_active() || state_capture_active()) return nullptr;
+
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    {
+        auto validate_pending = [](PyObject* obj, VarHolder*& out_vh, Var*& out_var,
+                                   int& out_dev, bool& out_explicit,
+                                   const DirectExecOptions& o) -> bool {
+            return cuda_direct_detail::py_var_holder_precheck(obj, out_vh)
+                && cuda_direct_detail::validate_cuda_vh_callback_free(
+                    out_vh, out_var, out_dev, out_explicit, o, /*allow_pending=*/true);
+        };
+        DirectExecOptions pre_opts{};
+        pre_opts.require_contiguous = true;
+        pre_opts.require_zero_offset = false;
+        pre_opts.allow_empty = false;
+        pre_opts.check_autograd = true;
+        if (prepare_direct_exec_cuda()) {
+            VarHolder* ah_pre = nullptr;
+            VarHolder* bh_pre = nullptr;
+            Var* va_pre = nullptr;
+            Var* vb_pre = nullptr;
+            int dev_a = -1, dev_b = -1;
+            bool exp_a = false, exp_b = false;
+            DirectExecTarget pre_target;
+            const bool pre_ok = validate_pending(args[0], ah_pre, va_pre, dev_a, exp_a, pre_opts)
+                && (!is_binary
+                    || (validate_pending(args[1], bh_pre, vb_pre, dev_b, exp_b, pre_opts)
+                        && dev_a == dev_b))
+                && cuda_direct_detail::finalize_direct_target(dev_a, exp_a || exp_b, pre_target);
+            if (pre_ok) {
+                const bool need_sync_a = !va_pre->is_finished();
+                const bool need_sync_b = vb_pre && !vb_pre->is_finished();
+                FastLinalgShapeSpec pre_spec;
+                if ((need_sync_a || need_sync_b)
+                        && fast_linalg_validate_shapes(va_pre, vb_pre, mode, arg, pre_spec)
+                        && cuda_fast_linalg_supported(
+                            dev_a, mode, pre_spec.batch, pre_spec.M, pre_spec.N, pre_spec.K, arg)) {
+                    vector<VarHolder*> to_sync;
+                    if (need_sync_a) to_sync.push_back(ah_pre);
+                    if (need_sync_b) to_sync.push_back(bh_pre);
+                    sync(to_sync, /*device_sync=*/false, /*weak_sync=*/false);
+                }
+            }
+        }
+    }
+    {
+        DirectExecOptions opts{};
+        opts.require_contiguous = true;
+        opts.require_zero_offset = false;
+        opts.allow_empty = false;
+        opts.check_autograd = true;
+        DirectExecTarget target;
+        Var* da = nullptr;
+        Var* db = nullptr;
+        const bool direct_ok = is_binary
+            ? can_direct_exec_cuda(args[0], args[1], da, db, target, opts)
+            : can_direct_exec_cuda(args[0], da, target, opts);
+        if (direct_ok) {
+            FastLinalgShapeSpec spec;
+            if (fast_linalg_validate_shapes(da, db, mode, arg, spec)) {
+                bool unsupported = false;
+                PyObject* direct = nullptr;
+                const float* a_ptr = static_cast<const float*>(da->mem_ptr);
+                if (spec.n_outputs == 1) {
+                    direct = run_direct_cuda_single(
+                        target, spec.out_shapes[0], ns_float32,
+                        [&](Var* out, DirectExecCudaScope& sc) -> bool {
+                            sc.arm_launch();
+                            const int dev_id = sc.device_id();
+                            int rc = 0;
+                            if (mode == kFastLinalgSolve) {
+                                rc = cuda_fast_solve_batched_f32(
+                                    dev_id, a_ptr, static_cast<const float*>(db->mem_ptr),
+                                    static_cast<float*>(out->mem_ptr),
+                                    spec.batch, spec.N, spec.K);
+                                if (rc < 0) throw_fast_linalg_error("Singular matrix", rc, spec.batch);
+                            } else if (mode == kFastLinalgInv) {
+                                rc = cuda_fast_inv_batched_f32(
+                                    dev_id, a_ptr, static_cast<float*>(out->mem_ptr),
+                                    spec.batch, spec.N);
+                                if (rc < 0) throw_fast_linalg_error("Singular matrix", rc, spec.batch);
+                            } else if (mode == kFastLinalgDet) {
+                                rc = cuda_fast_det_slogdet_batched_f32(
+                                    dev_id, a_ptr, static_cast<float*>(out->mem_ptr),
+                                    nullptr, nullptr, spec.batch, spec.N);
+                            } else if (mode == kFastLinalgQr) {
+                                rc = cuda_fast_qr_batched_f32(
+                                    dev_id, a_ptr, nullptr,
+                                    static_cast<float*>(out->mem_ptr),
+                                    spec.batch, spec.M, spec.N, 2);
+                            } else {
+                                rc = cuda_fast_cholesky_batched_f32(
+                                    dev_id, a_ptr, static_cast<float*>(out->mem_ptr),
+                                    spec.batch, spec.N);
+                                if (rc < 0) throw_fast_linalg_error("Matrix is not positive definite", rc, spec.batch);
+                            }
+                            if (rc == 0) {
+                                unsupported = true;
+                                return false;
+                            }
+                            return true;
+                        },
+                        spec.out_is_scalar[0]);
+                } else {
+                    const NanoString dtypes[3] = {ns_float32, ns_float32, ns_float32};
+                    direct = run_direct_cuda_multi(
+                        target, static_cast<size_t>(spec.n_outputs),
+                        spec.out_shapes, dtypes,
+                        [&](vector<VarPtr>& outs, DirectExecCudaScope& sc) -> bool {
+                            sc.arm_launch();
+                            const int dev_id = sc.device_id();
+                            int rc = 0;
+                            if (mode == kFastLinalgSlogdet) {
+                                rc = cuda_fast_det_slogdet_batched_f32(
+                                    dev_id, a_ptr, nullptr,
+                                    static_cast<float*>(outs[0]->mem_ptr),
+                                    static_cast<float*>(outs[1]->mem_ptr),
+                                    spec.batch, spec.N);
+                            } else if (mode == kFastLinalgQr) {
+                                rc = cuda_fast_qr_batched_f32(
+                                    dev_id, a_ptr,
+                                    static_cast<float*>(outs[0]->mem_ptr),
+                                    static_cast<float*>(outs[1]->mem_ptr),
+                                    spec.batch, spec.M, spec.N, arg);
+                            } else {
+                                rc = cuda_fast_svd_batched_f32(
+                                    dev_id, a_ptr,
+                                    static_cast<float*>(outs[0]->mem_ptr),
+                                    static_cast<float*>(outs[1]->mem_ptr),
+                                    static_cast<float*>(outs[2]->mem_ptr),
+                                    spec.batch, spec.M, spec.N);
+                                if (rc < 0) {
+                                    throw_fast_linalg_error(
+                                        "svd failed to converge or input contains non-finite values",
+                                        rc, spec.batch);
+                                }
+                            }
+                            if (rc == 0) {
+                                unsupported = true;
+                                return false;
+                            }
+                            return true;
+                        },
+                        spec.out_is_scalar);
+                }
+                if (direct || PyErr_Occurred()) return direct;
+                if (unsupported) return nullptr;
+            }
+        }
+    }
+
+    VarHolder* ah = check_cuda_vh(args[0], kDtypeFloat32);
+    if (!ah || ah->var->is_meta) return nullptr;
+    VarHolder* bh = nullptr;
+    if (is_binary) {
+        bh = check_cuda_vh(args[1], kDtypeFloat32);
+        if (!bh || bh->var->is_meta || !same_cuda_device(ah->var, bh->var)) return nullptr;
+    }
+    FastLinalgShapeSpec spec;
+    if (!fast_linalg_validate_shapes(ah->var, bh ? bh->var : nullptr, mode, arg, spec))
+        return nullptr;
+    const int dev_id = var_cuda_device_index(ah->var);
+    if (!cuda_fast_linalg_supported(dev_id, mode, spec.batch, spec.M, spec.N, spec.K, arg))
+        return nullptr;
+    vector<VarPtr> res;
+    if (is_binary) {
+        static auto ctor2 = op_constructor<vector<VarPtr>, Var*, Var*, int, int>("fast_linalg");
+        res = ctor2(ah->grad_input(), bh->grad_input(), mode, arg);
+    } else {
+        static auto ctor1 = op_constructor<vector<VarPtr>, Var*, int, int>("fast_linalg");
+        res = ctor1(ah->grad_input(), mode, arg);
+    }
+    // For status-checking ops (solve/inv/cholesky/svd), execute eagerly outside
+    // keep_graph / capture / native reversible-freeze so singular or non-SPD
+    // inputs raise UserLinAlgError at the call site without poisoning pending
+    // graph state for subsequent unrelated operations.
+    const bool status_checked_mode =
+        (mode == kFastLinalgSolve || mode == kFastLinalgInv
+         || mode == kFastLinalgCholesky || mode == kFastLinalgSvd);
+    const bool native_reversible_freeze =
+        ((get_autograd_policy() & 1) == 0)
+        && (ah->var->flag(VarFlags::_requires_grad_disabled)
+            || (bh && bh->var->flag(VarFlags::_requires_grad_disabled)));
+    if (status_checked_mode
+            && !native_reversible_freeze
+            && !keep_graph
+            && !meta_construction
+            && !graph_capture_active()
+            && !state_capture_active()
+            && !on_async_worker()
+            && !inside_executor()) {
+        vector<Var*> sync_vars;
+        sync_vars.reserve(res.size());
+        for (auto& vp : res) sync_vars.push_back(vp.ptr);
+        async_exec_wait();
+        graph_check();
+        runtime_executor().run_sync(sync_vars, /*device_sync=*/false, /*weak_sync=*/false);
+        graph_check();
+    }
+    if (spec.n_outputs == 1) return wrap_one(move(res[0]));
+    return wrap_many(move(res));
+#else
+    return nullptr;
+#endif
+}
+
 // ---------------- Static Registration Table ----------------
 
 RegisterBackendOp reg_cuda_dot          (BackendId::Cuda, BackendOpSlot::Dot,          cuda_dispatch_dot,           "fast_dot",           kDtypeFloat3);
 RegisterBackendOp reg_cuda_linalg_pair  (BackendId::Cuda, BackendOpSlot::LinalgPair,   cuda_dispatch_linalg_pair,   "fast_linalg_pair",   kDtypeFloat3);
 RegisterBackendOp reg_cuda_sdpa         (BackendId::Cuda, BackendOpSlot::Sdpa,         cuda_dispatch_sdpa,          "fast_sdpa",          kDtypeFloat3);
+RegisterBackendOp reg_cuda_linalg       (BackendId::Cuda, BackendOpSlot::Linalg,       cuda_dispatch_linalg,        "fast_linalg",        kDtypeFloat32);
 } // namespace
 
 namespace cuda_dispatch {

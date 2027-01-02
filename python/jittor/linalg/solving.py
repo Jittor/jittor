@@ -25,6 +25,7 @@ from .results import INVEX
 from jittor._runtime.dispatch import dispatch_context, select_kernel
 
 _CUSOLVER_PATH_REGISTERED = False
+_BACKEND_LINALG = None
 
 
 def _validate_linalg_input(x, op_name, *, low_precision="not_implemented"):
@@ -58,70 +59,35 @@ def _ensure_cusolver_path(jt):
                         return
 
 
-def _materialize_cuda_f32(jt, xt):
-    pb = int(getattr(xt, "placement_backend", -1))
-    if _jittor_dtype_name(xt.dtype) != "float32" or not (pb == 1 or (pb == -1 and jt.flags.use_cuda)):
-        return None
-    src = xt.detach().stop_grad()
-    if not src.is_finished:
-        src.sync()
-    if src.location() != "device" or int(getattr(src, "device_id", -1)) < 0:
-        if pb == -1 and jt.flags.use_cuda:
-            dev = int(getattr(src, "device_id", -1))
-            src = src.to_device(dev if dev >= 0 else 0).stop_grad()
-            if not src.is_finished:
-                src.sync()
-        if src.location() != "device" or int(getattr(src, "device_id", -1)) < 0:
-            return None
-    if hasattr(src, "_storage_is_contiguous") and not src._storage_is_contiguous():
-        src = src.contiguous().stop_grad()
-        if not src.is_finished:
-            src.sync()
-    return src
-
-
-def _try_cuda_eager_f32(jt, fn_name, xt, *extra, materialize=False):
-    fn = getattr(jt.core, fn_name, None)
+def _dispatch_linalg_backend(a, b, mode, arg=0):
+    global _BACKEND_LINALG
+    fn = _BACKEND_LINALG
     if fn is None:
-        return None
-    if not _CUSOLVER_PATH_REGISTERED:
-        _ensure_cusolver_path(jt)
-    if materialize:
-        need_grad = (not jt.flags.no_grad) and bool(xt.requires_grad)
-        with jt.no_grad():
-            src = _materialize_cuda_f32(jt, xt)
-            if src is None:
-                return None
-            res = fn(src, *extra, need_grad)
-            if res is None:
-                src = src.clone().stop_grad()
-                src.sync()
-                res = fn(src, *extra, need_grad)
-            return res
-    return fn(xt, *extra)
+        import jittor as jt
+        if not _CUSOLVER_PATH_REGISTERED:
+            _ensure_cusolver_path(jt)
+        from jittor._runtime.dispatch import backend_op
+        fn = backend_op("linalg")
+        _BACKEND_LINALG = fn
+    return fn(a, b, mode, arg)
 
 
-def _try_cuda_eager_solve_f32(jt, at, bt, materialize=False):
-    fn = getattr(jt.core, "_cuda_eager_solve_f32", None)
-    if fn is None:
-        return None
-    if not _CUSOLVER_PATH_REGISTERED:
-        _ensure_cusolver_path(jt)
-    if materialize:
-        need_grad = (not jt.flags.no_grad) and (bool(at.requires_grad) or bool(bt.requires_grad))
-        with jt.no_grad():
-            sa = _materialize_cuda_f32(jt, at)
-            sb = _materialize_cuda_f32(jt, bt)
-            if sa is None or sb is None:
-                return None
-            res = fn(sa, sb, need_grad)
-            if res is None:
-                sa = sa.clone().stop_grad()
-                sb = sb.clone().stop_grad()
-                jt.sync([sa, sb])
-                res = fn(sa, sb, need_grad)
-            return res
-    return fn(at, bt)
+def _is_permanently_grad_free(*tensors):
+    import jittor as jt
+    if jt.flags.no_grad:
+        return True
+    for t in tensors:
+        if not isinstance(t, jt.Var):
+            return False
+        if not t.is_stop_grad() or t.requires_grad:
+            return False
+    return True
+
+
+def _call_linalg_fn(fn, *args):
+    if _is_permanently_grad_free(*args):
+        return fn.execute(*args)
+    return fn(*args)
 
 
 @_batching_aware("single")
@@ -135,16 +101,12 @@ def inv(x):
     from .complex import complex_inv
     if isinstance(x, ComplexNumber):
         return complex_inv(x)
-    import jittor as jt
     if x.ndim < 2:
         raise RuntimeError("linalg.inv: The input tensor A must have at least 2 dimensions.")
     if x.shape[-1] != x.shape[-2]:
         raise RuntimeError("linalg.inv: A must be batches of square matrices")
     _validate_linalg_input(x, "inv", low_precision="runtime")
-    eager = _try_cuda_eager_f32(jt, "_cuda_eager_inv_f32", x)
-    if eager is not None:
-        return eager
-    return _Inv(x)(x)
+    return _call_linalg_fn(_Inv(x), x)
 
 
 @_host_lapack
@@ -188,9 +150,9 @@ class _Inv(Function):
 
     def execute(self, xt):
         import jittor as jt
-        eager = _try_cuda_eager_f32(jt, "_cuda_eager_inv_f32", xt, materialize=True)
-        if eager is not None:
-            self.mx = eager
+        res = _dispatch_linalg_backend(xt, None, 1)
+        if res is not None:
+            self.mx = res
             return self.mx
         kernel = select_kernel("linalg_inv", xt)
         self.mx = kernel(xt) if kernel is not None else None
@@ -415,16 +377,12 @@ def det(x):
     :param x (...,M,M):
     :return:|x| (...,1)
     """
-    import jittor as jt
     if x.ndim < 2:
         raise RuntimeError("linalg.det: The input tensor A must have at least 2 dimensions.")
     if x.shape[-2] != x.shape[-1]:
         raise RuntimeError("linalg.det: A must be batches of square matrices")
     _validate_linalg_input(x, "det", low_precision="not_implemented")
-    eager = _try_cuda_eager_f32(jt, "_cuda_eager_det_f32", x, True)
-    if eager is not None:
-        return eager
-    return _Det(x)(x)
+    return _call_linalg_fn(_Det(x), x)
 
 
 @_host_lapack
@@ -453,9 +411,9 @@ class _Det(Function):
 
     def execute(self, xt):
         import jittor as jt
-        eager = _try_cuda_eager_f32(jt, "_cuda_eager_det_f32", xt, True, materialize=True)
-        if eager is not None:
-            self.d = eager
+        res = _dispatch_linalg_backend(xt, None, 2, 1)
+        if res is not None:
+            self.d = res
             return self.d
         x_s = xt.shape[:-2]
         if len(xt.shape) == 2:
@@ -471,7 +429,7 @@ class _Det(Function):
             return jt.zeros_like(x)
         if n == 1:
             return dout.reshape(x.shape)
-        d_arr = self.d.numpy()
+        d_arr = self.d.fetch_sync()
         if np.any(d_arr == 0) or not np.all(np.isfinite(d_arr)):
             # At an exactly singular point torch returns the zero subgradient.
             if np.any(d_arr == 0):
@@ -522,11 +480,7 @@ def slogdet(x):
     if x.shape[-2] != x.shape[-1]:
         raise RuntimeError("linalg.slogdet: A must be batches of square matrices")
     _validate_linalg_input(x, "slogdet", low_precision="runtime")
-    import jittor as jt
-    eager = _try_cuda_eager_f32(jt, "_cuda_eager_slogdet_f32", x, True)
-    if eager is not None:
-        return eager
-    sign, mx = _Slogdet(x)(x)
+    sign, mx = _call_linalg_fn(_Slogdet(x), x)
     return sign, mx
 
 
@@ -557,9 +511,9 @@ class _Slogdet(Function):
 
     def execute(self, xt):
         import jittor as jt
-        eager = _try_cuda_eager_f32(jt, "_cuda_eager_slogdet_f32", xt, True, materialize=True)
-        if eager is not None:
-            self.sign, self.logabs = eager
+        res = _dispatch_linalg_backend(xt, None, 3, 1)
+        if res is not None:
+            self.sign, self.logabs = res
             return self.sign, self.logabs
         det_s = xt.shape[:-2]
         if len(det_s) == 0:
@@ -655,7 +609,7 @@ def _solve_matrix(a, b, known=None):
     if (a.dtype != b.dtype and _jittor_dtype_name(a.dtype) == "float32"
             and _jittor_dtype_name(b.dtype) == "float64"):
         a = a.cast(b.dtype)
-    return _Solve(a, b, known)(a, b)
+    return _call_linalg_fn(_Solve(a, b, known), a, b)
 
 
 def _is_full_rank_mod_p(a, p):
@@ -810,9 +764,9 @@ class _Solve(Function):
             elif not self.x.is_stop_grad():
                 self.x.stop_grad()
             return self.x
-        eager = _try_cuda_eager_solve_f32(jt, at, bt, materialize=True)
-        if eager is not None:
-            self.x = eager
+        res = _dispatch_linalg_backend(at, bt, 0)
+        if res is not None:
+            self.x = res
             return self.x
         kernel = select_kernel("linalg_solve", at, bt)
         self.x = kernel(at, bt) if kernel is not None else None

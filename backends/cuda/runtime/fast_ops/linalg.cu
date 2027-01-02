@@ -1040,38 +1040,9 @@ __global__ __launch_bounds__(256) void k_sanitize_lu_if_failed_f32(
     }
 }
 
-static inline bool checked_mul_size(size_t a, size_t b, size_t& out) {
-    if (a != 0 && b > (SIZE_MAX / a)) return false;
-    out = a * b;
-    return true;
-}
-
-static inline bool checked_align256_size(size_t n, size_t& out) {
-    if (n > SIZE_MAX - 255u) return false;
-    out = (n + 255u) & ~size_t(255u);
-    return true;
-}
-
-static inline bool checked_add_size(size_t a, size_t b, size_t& out) {
-    if (a > SIZE_MAX - b) return false;
-    out = a + b;
-    return true;
-}
-
-static inline bool checked_buf_bytes(size_t elems, size_t elem_size, size_t& out) {
-    size_t raw = 0;
-    return checked_mul_size(elems, elem_size, raw) && checked_align256_size(raw, out);
-}
-
-static inline bool checked_sum_sizes(std::initializer_list<size_t> parts, size_t& total) {
-    total = 0;
-    for (size_t s : parts) {
-        if (!checked_add_size(total, s, total)) return false;
-    }
-    return true;
-}
-
 } // anonymous namespace
+
+#include "linalg_support.cuh"
 
 int cuda_fast_solve_batched_f32(
     int dev_id, const float* A, const float* B, float* X,

@@ -388,6 +388,8 @@ include backends/cuda/ops/indexing/fast_strided_layout.h
 include backends/cuda/ops/indexing/indexing_dispatch.cc
 include backends/cuda/ops/linalg/fast_dot_op.cc
 include backends/cuda/ops/linalg/fast_dot_op.h
+include backends/cuda/ops/linalg/fast_linalg_op.cc
+include backends/cuda/ops/linalg/fast_linalg_op.h
 include backends/cuda/ops/linalg/fast_linalg_pair_op.cc
 include backends/cuda/ops/linalg/fast_linalg_pair_op.h
 include backends/cuda/ops/linalg/fast_sdpa_op.cc
@@ -478,6 +480,7 @@ include backends/cuda/runtime/fast_ops/elementwise_math.cuh
 include backends/cuda/runtime/fast_ops/gemm_sdpa.cu
 include backends/cuda/runtime/fast_ops/indexing_shape.cu
 include backends/cuda/runtime/fast_ops/linalg.cu
+include backends/cuda/runtime/fast_ops/linalg_support.cuh
 include backends/cuda/runtime/fast_ops/nn_loss_softmax.cu
 include backends/cuda/runtime/fast_ops/reduce_scan.cu
 include backends/cuda/runtime/fast_ops/runtime_state.cu

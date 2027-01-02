@@ -63,6 +63,7 @@ enum class BackendOpSlot : uint16_t {
     Diag,
     GroupNorm,
     Cross,
+    Linalg,
     kCount
 };
 
