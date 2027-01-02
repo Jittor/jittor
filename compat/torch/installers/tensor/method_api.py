@@ -498,10 +498,8 @@ def _api_masked_fill(self, mask, value):
     from ..numerical.indexing import _masked_fill_value
     value = _masked_fill_value(self, mask, value)
     if not _maybe_overlapping_view(self):
-        if isinstance(value, _NativeVar) and value.requires_grad and not _owner.jt.flags.no_grad:
-            result = _owner.jt.masked_fill(_inplace_view_input(self), mask, value)
-            return _ip(self, result, preserve_storage=True)
-        return _NativeVar.masked_fill_(self, mask, value)
+        result = _owner.jt.masked_fill(_inplace_view_input(self), mask, value)
+        return _ip(self, result)
     return _write_overlapping_view(self, value, mask=mask, fill=True)
 
 
@@ -1697,7 +1695,17 @@ def _ip(self, value, preserve_storage=False, *, fresh_result=False,
             data_owner.sync(False, False)
             _owner.jt.core._preserve_step_readers([data_owner])
         return _copy_(self, value)
-    if preserve_storage or data_owner is not None or unsafe_owner is not None:
+    has_live_alias = self._shares_autograd_version()
+    needs_storage = (
+        preserve_storage
+        or data_owner is not None
+        or unsafe_owner is not None
+        or has_live_alias
+        or self._is_view()
+        or bool(self._mem_ptr_now)
+        or (_owner.jt.flags.no_grad and self.requires_grad and not self.is_leaf)
+    )
+    if needs_storage:
         if self.requires_grad and not _owner.jt.flags.no_grad:
             if self.is_leaf:
                 raise RuntimeError("a leaf Variable that requires grad is being used in an in-place operation.")
@@ -1706,11 +1714,11 @@ def _ip(self, value, preserve_storage=False, *, fresh_result=False,
         if _copy_detached_storage(self, value, fresh_result=fresh_result,
                                   fresh_basic_result=fresh_basic_result):
             return self
-        if (preserve_storage and not getattr(self, "_is_meta", False)
+        if ((has_live_alias or (preserve_storage and self._mem_ptr_now))
+                and not getattr(self, "_is_meta", False)
                 and not self._is_view()
                 and not _owner.jt.flags.no_grad and isinstance(value, _NativeVar)
                 and (self.requires_grad or value.requires_grad)
-                and (self._mem_ptr_now or self._shares_autograd_version())
                 and tuple(self.shape) == tuple(value.shape)
                 and _jittor_dtype_name(self.dtype) == _jittor_dtype_name(value.dtype)
                 and not (_owner.jt.core._state_capture_active()
@@ -1724,6 +1732,7 @@ def _ip(self, value, preserve_storage=False, *, fresh_result=False,
             self._validate_copy_from(src)
             result = _DataAliasCopy()(self, src)
             self._update_copy_result(result)
+            self.__dict__["_torch_unwrap_alias_copy_id"] = int(self.id)
             return self
     # Keep the RHS graph through an in-place operation. start_grad() on an
     # already connected result would replace its graph with a fresh leaf.
@@ -5320,7 +5329,7 @@ def _api_true_divide_(self, other):
         raise RuntimeError(
             f"result type Float can't be cast to the desired output type {self.dtype}"
         )
-    res = _inplace_view_input(self) / other
+    res = _inplace_saved_input(self, other) / other
     res_dt = _jittor_dtype_name(res.dtype)
     if res_dt.startswith("complex") and not self_dt.startswith("complex"):
         raise RuntimeError(
@@ -7715,6 +7724,58 @@ def _api_erf_(self):
         return _ordered_view_update(self, _api_erf_)
     return _ip(self, _owner.jt.erf(_inplace_saved_input(self, self)))
 
+def _api_erfinv_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_erfinv_)
+    return _ip(self, _owner.jt.erfinv(_inplace_view_input(self)))
+
+def _api_deg2rad_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_deg2rad_)
+    return _ip(self, _owner.jt.deg2rad(_inplace_view_input(self)))
+
+def _api_rad2deg_(self):
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_rad2deg_)
+    return _ip(self, _owner.jt.rad2deg(_inplace_view_input(self)))
+
+
+def _triangular_inplace(self, diagonal, upper):
+    if self.ndim >= 2 and _maybe_overlapping_view(self):
+        self._check_inplace_autograd()
+        if not _owner.jt.flags.no_grad and self.requires_grad:
+            if self._view_base_is_trainable_leaf():
+                raise RuntimeError(
+                    "a view of a leaf Variable that requires grad is being used in an in-place operation."
+                )
+            _expanded_write_error()
+        rows, cols = int(self.shape[-2]), int(self.shape[-1])
+        if rows == 0 or cols == 0:
+            self._bump_inplace_version()
+            return self
+        from jittor._core.var import device_scope_like
+        with device_scope_like(self, prefer_reference=True), _owner.jt.no_grad():
+            r = _owner.jt.arange(rows).reshape((rows, 1))
+            c = _owner.jt.arange(cols).reshape((1, cols))
+            zero_mask = (c < r + diagonal) if upper else (c > r + diagonal)
+            if self.ndim > 2:
+                zero_mask = zero_mask.reshape((1,) * (self.ndim - 2) + (rows, cols))
+            if not bool(zero_mask.any().item()):
+                self._bump_inplace_version()
+                return self
+        return _write_overlapping_view(self, 0, mask=zero_mask, fill=True)
+    recv = _inplace_view_input(self)
+    return _ip(self, recv.triu(diagonal) if upper else recv.tril(diagonal))
+
+
+def _api_tril_(self, diagonal=0):
+    return _triangular_inplace(self, diagonal, upper=False)
+
+
+def _api_triu_(self, diagonal=0):
+    return _triangular_inplace(self, diagonal, upper=True)
+
+
 def _api_abs_(self):
     if _maybe_overlapping_view(self):
         return _ordered_view_update(self, _api_abs_)
@@ -7803,6 +7864,9 @@ _UNARY_INPLACE_APIS.update({
     'sqrt_': _api_sqrt_,
     'abs_': _api_abs_,
     'erf_': _api_erf_,
+    'erfinv_': _api_erfinv_,
+    'deg2rad_': _api_deg2rad_,
+    'rad2deg_': _api_rad2deg_,
     'sigmoid_': _api_sigmoid_,
     'tanh_': _api_tanh_,
     'round_': _api_round_,

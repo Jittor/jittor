@@ -687,5 +687,6 @@ def index_put_(input, indices, values, accumulate=False):
     if needs_grad:
         input.copy_(updated)
     else:
-        input.assign(updated)
+        from ..tensor.method_api import _ip
+        _ip(input, updated)
     return input
