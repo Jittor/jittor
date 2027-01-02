@@ -37,3 +37,34 @@ def test_grouped_nms_handles_large_classes_with_bounded_scratch():
         result.sync()
         assert result.location() == "device"
         np.testing.assert_array_equal(result.cpu().numpy(), [size - 1, 1])
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])
+def test_torchvision_ops_dispatcher_nms_and_register_fake(device):
+    if device == "cuda":
+        require_accelerator("cuda")
+    assert torch.library.has_registered_op("torchvision::nms")
+    assert torch.library.has_registered_op("torchvision::qnms")
+    with jt.flag_scope(backend_fallback="error"):
+        boxes = torch.tensor(
+            [[0.0, 0.0, 3.0, 3.0], [0.0, 0.0, 3.0, 3.0], [9.0, 9.0, 11.0, 11.0]],
+            device=device,
+        )
+        scores = torch.tensor([0.8, 0.9, 0.75], device=device)
+        keep = torch.ops.torchvision.nms(boxes, scores, 0.3)
+        assert keep.device.type == device
+        assert keep.dtype == torch.int64
+        np.testing.assert_array_equal(keep.cpu().numpy(), [1, 2])
+    with pytest.raises(NotImplementedError, match="qnms"):
+        torch.ops.torchvision.qnms(boxes, scores, 0.3)
+    # Match upstream torchvision/_meta_registrations.py unconditional register_fake calls.
+    torch.library.register_fake(
+        "torchvision::nms",
+        lambda dets, s, iou: dets.new_empty((0,), dtype=torch.int64),
+        allow_override=True,
+    )
+    torch.library.register_fake(
+        "torchvision::qnms",
+        lambda dets, s, iou: dets.new_empty((0,), dtype=torch.int64),
+        allow_override=True,
+    )
