@@ -46,9 +46,7 @@ def _check_reduction(reduction, allowed=_REDUCTIONS):
     jittor's internal "no such reduce". Two of the three returned a number.
     """
     if reduction not in allowed:
-        raise ValueError(
-            "reduction must be one of %s, got %r"
-            % (list(allowed), reduction))
+        raise ValueError(f"{reduction} is not a valid value for reduction")
 
 
 def _reduce(loss, reduction, allowed=_REDUCTIONS):

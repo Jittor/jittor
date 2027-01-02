@@ -89,25 +89,55 @@ class _Activation(jt.Module):
 class ReLU(_Activation):
     _function_name = "relu"
 
+    def __init__(self, inplace=False):
+        super().__init__(inplace)
+
+    def extra_repr(self):
+        return "inplace=True" if self.inplace else ""
+
 
 class ReLU6(_Activation):
     _function_name = "relu6"
+
+    def __init__(self, inplace=False):
+        super().__init__(inplace)
+
+    def extra_repr(self):
+        return "inplace=True" if self.inplace else ""
 
 
 class SiLU(_Activation):
     _function_name = "silu"
 
+    def __init__(self, inplace=False):
+        super().__init__(inplace)
+
+    def extra_repr(self):
+        return "inplace=True" if self.inplace else ""
+
 
 class Mish(_Activation):
     _function_name = "mish"
+
+    def __init__(self, inplace=False):
+        super().__init__(inplace)
+
+    def extra_repr(self):
+        return "inplace=True" if self.inplace else ""
 
 
 class Hardswish(_Activation):
     _function_name = "hardswish"
 
+    def __init__(self, inplace=False):
+        super().__init__(inplace)
+
 
 class Hardsigmoid(_Activation):
     _function_name = "hardsigmoid"
+
+    def __init__(self, inplace=False):
+        super().__init__(inplace)
 
 
 class LeakyReLU(_Activation):
@@ -118,6 +148,10 @@ class LeakyReLU(_Activation):
     def execute(self, input):
         return leaky_relu(input, self.negative_slope, self.inplace)
 
+    def extra_repr(self):
+        inplace_str = ", inplace=True" if self.inplace else ""
+        return f"negative_slope={self.negative_slope}{inplace_str}"
+
 
 class ELU(_Activation):
     def __init__(self, alpha=1.0, inplace=False):
@@ -126,6 +160,10 @@ class ELU(_Activation):
 
     def execute(self, input):
         return elu(input, self.alpha, self.inplace)
+
+    def extra_repr(self):
+        inplace_str = ", inplace=True" if self.inplace else ""
+        return f"alpha={self.alpha}{inplace_str}"
 
 
 class RReLU(_Activation):
@@ -138,6 +176,10 @@ class RReLU(_Activation):
         from .functional import _rrelu
         return _rrelu(input, self.lower, self.upper, self.is_training(), self.inplace)
 
+    def extra_repr(self):
+        inplace_str = ", inplace=True" if self.inplace else ""
+        return f"lower={self.lower}, upper={self.upper}{inplace_str}"
+
 
 class Threshold(_Activation):
     def __init__(self, threshold, value, inplace=False):
@@ -148,6 +190,10 @@ class Threshold(_Activation):
     def execute(self, input):
         from .functional import _threshold
         return _threshold(input, self.threshold, self.value, self.inplace)
+
+    def extra_repr(self):
+        inplace_str = ", inplace=True" if self.inplace else ""
+        return f"threshold={self.threshold}, value={self.value}{inplace_str}"
 
 
 ACTIVATION_CLASSES = (ReLU, ReLU6, SiLU, Mish, Hardswish, Hardsigmoid,

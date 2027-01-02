@@ -944,15 +944,17 @@ class SELU(nn.Module):
 
 
 class Softsign(nn.Module):
+    def __init__(self): super().__init__()
     def execute(self, x): return x / (1 + _jt.abs(x))
 
 
 class Tanhshrink(nn.Module):
+    def __init__(self): super().__init__()
     def execute(self, x): return x - _jt.tanh(x)
 
 
 class Softplus(nn.Module):
-    def __init__(self, beta=1, threshold=20): super().__init__(); self.beta=beta; self.threshold=threshold
+    def __init__(self, beta=1.0, threshold=20.0): super().__init__(); self.beta=beta; self.threshold=threshold
     def execute(self, x):
         bx = self.beta * x
         return _jt.ternary(bx > self.threshold, x, _jt.log1p(_jt.exp(bx)) / self.beta)
@@ -1314,9 +1316,6 @@ class PairwiseDistance(nn.Module):
         F = get_install_context(jt).target_namespace.nn.functional
         return F.pairwise_distance(x1, x2, self.norm, self.eps, self.keepdim)
 
-    def extra_repr(self):
-        return f"p={self.norm}, eps={self.eps}, keepdim={self.keepdim}"
-
 
 _ALPHA_DROPOUT_ALPHA = -1.7580993408473766
 
@@ -1330,11 +1329,11 @@ def _dropout_probability(p, *, initializing=False):
     return float(p)
 
 
-def _dropout_init(self, p=0.5, inplace=False, *, is_train=True):
+def _dropout_init(self, p=0.5, inplace=False):
     nn.Module.__init__(self)
-    self.p = _dropout_probability(p, initializing=True)
-    self.inplace = bool(inplace)
-    self.is_train = is_train
+    _dropout_probability(p, initializing=True)
+    self.p, self.inplace = p, inplace
+_dropout_init.__name__, _dropout_init.__qualname__ = "__init__", "_DropoutNd.__init__"
 
 
 def _check_dropout_input(input, p, training, inplace):
@@ -1351,9 +1350,8 @@ def _check_dropout_input(input, p, training, inplace):
 
 
 def _alpha_dropout_fn(input, p=0.5, training=False, inplace=False):
-    """Self-normalizing alpha dropout (Klambauer et al. 2017) on CPU & CUDA."""
     from jittor._core.var import device_scope_like
-    p = _dropout_probability(p)
+    p, inplace = _dropout_probability(p), bool(inplace)
     if not _check_dropout_input(input, p, training, inplace):
         return input
     target = get_install_context(jt).target_namespace
@@ -1403,7 +1401,7 @@ def _channel_dropout(input, p, training, inplace, dims):
     from jittor._core.var import device_scope_like
     from .functional import _activation_result, _inplace_view_src
 
-    p = _dropout_probability(p)
+    p, inplace = _dropout_probability(p), bool(inplace)
     rank = input.ndim
     if dims == 1 and rank not in (2, 3):
         raise RuntimeError(f"dropout1d: Expected 2D or 3D input, but received a {rank}D input")
@@ -1462,8 +1460,7 @@ class Dropout1d(nn.Dropout):
 
 
 class LogSigmoid(nn.Module):
-    """Applies elementwise ``log(sigmoid(x))`` (``torch.nn.LogSigmoid``)."""
-
+    def __init__(self): super().__init__()
     def execute(self, input):
         from .functional import _api_F_logsigmoid
         return _api_F_logsigmoid(input)
@@ -3135,16 +3132,13 @@ def _api_parametrizations_spectral_norm(module, name="weight", n_power_iteration
 
 
 class Upsample(nn.Module):
-    """Upsample module matching ``torch.nn.Upsample``."""
-
     def __init__(self, size=None, scale_factor=None, mode="nearest",
                  align_corners=None, recompute_scale_factor=None):
         super().__init__()
         self.size = size
-        self.scale_factor = scale_factor
-        self.mode = mode
-        self.align_corners = align_corners
-        self.recompute_scale_factor = recompute_scale_factor
+        self.scale_factor = (tuple(float(f) for f in scale_factor) if isinstance(scale_factor, tuple)
+                             else (float(scale_factor) if scale_factor else None))
+        self.mode, self.align_corners, self.recompute_scale_factor = mode, align_corners, recompute_scale_factor
 
     def execute(self, input):
         F = get_install_context(jt).target_namespace.nn.functional
