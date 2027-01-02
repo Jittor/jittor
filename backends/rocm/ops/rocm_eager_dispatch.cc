@@ -1,7 +1,13 @@
-#include "bindings/pyjt/fast/py_fast_internal.h"
+// ***************************************************************
+// Copyright (c) 2026 Jittor. All Rights Reserved.
+// This file is subject to the terms and conditions defined in
+// file 'LICENSE.txt', which is part of this source code package.
+// ***************************************************************
+#ifdef IS_ROCM
+#include "rocm_fast_common.h"
 
-#if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
-#include "../../../../backends/rocm/runtime/fast_ops/eager.h"
+#if !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+#include "../runtime/fast_ops/eager.h"
 #include "core/graph.h"
 #include "core/memory_profiler.h"
 #include "runtime/rematerialization_scope.h"
@@ -12,12 +18,15 @@
 #endif
 
 namespace jittor {
-#if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+#if !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
 DECLARE_FLAG(int, trace_py_var);
 DECLARE_FLAG(int, use_threading);
 DECLARE_FLAG(bool, no_fuse);
 DECLARE_FLAG(fast_shared_ptr<loop_options_t>, compile_options);
-bool ordinary_rocm_scatter(PyObject* x);
+#endif
+
+namespace rocm_fast_ops {
+#if !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
 namespace {
 using namespace compat_fast_detail;
 using namespace rocm_eager;
@@ -57,28 +66,9 @@ VarHolder* plain(PyObject* value) {
             if (attr && attr != Py_None && attr != Py_False) return nullptr;
         }
         if (auto* raw_state = PyDict_GetItem(*dict, state_key); raw_state && raw_state != Py_None) {
-            if (!is_canonical_object_state_type(raw_state)) return nullptr;
-            Py_INCREF(value);
-            PyObjHolder value_ref(value);
-            Py_INCREF(raw_state);
-            PyObjHolder state(raw_state);
-            for (const char* field : {"scalar_marker", "data_owner", "force_cpu"}) {
-                PyObjHolder attr;
-                attr.obj = PyObject_GetAttrString(state.obj, field);
-                if (!attr.obj) {
-                    if (PyErr_ExceptionMatches(PyExc_AttributeError)) PyErr_Clear();
-                    return nullptr;
-                }
-                if (attr.obj != Py_None && attr.obj != Py_False) return nullptr;
-            }
-            if (!GET_INITED_FLAG(VarHolder, 1, value)) return nullptr;
-            dict = _PyObject_GetDictPtr(value);
-            if (dict && *dict) {
-                for (auto* marker : {wrapper, jtd_key, tf_key, td_key, scalar, data_owner, cpu}) {
-                    auto* attr = PyDict_GetItem(*dict, marker);
-                    if (attr && attr != Py_None && attr != Py_False) return nullptr;
-                }
-            }
+            int st = check_inactive_object_state(value, raw_state,
+                {wrapper, jtd_key, tf_key, td_key, scalar, data_owner, cpu});
+            if (st <= 0) return nullptr;
         }
     }
     auto* holder = GET_RAW_PTR(VarHolder, value);
@@ -282,15 +272,8 @@ PyObject* run_index(PyObject* x_obj, int64 dim, PyObject* idx_obj, PyObject* src
         if (!ready(x, scope.device, scope.alloc)) Py_RETURN_NONE;
         out = scope.output(ids->shape, x->dtype(), x->placement);
     } else {
-        // Match the operand's dispatch placement even for an implicitly
-        // placed destination inside a construction scope.
         const auto placement = x->placement.explicit_backend ? x->placement : current_tensor_placement();
         if (placement.explicit_backend && placement != TensorPlacement(scope.device)) Py_RETURN_NONE;
-        // An in-place launch may not overtake a lazy reader, destroy data saved
-        // for backward, or bypass the normal view/alias write protocol.
-        // saved_storage_readers only traverses share_src, the share ring,
-        // and downstream edges. With all three absent there is nothing to
-        // scan, so do not allocate its traversal containers on this path.
         if (xh->views || x->share_src || x->share_next || !x->_outputs.empty()
                 || (x->autograd_alias && x->autograd_alias->version.use_count() != 1)) Py_RETURN_NONE;
         auto version = x->peek_storage_version();
@@ -300,8 +283,6 @@ PyObject* run_index(PyObject* x_obj, int64 dim, PyObject* idx_obj, PyObject* src
                     || x->shares_allocation_with(src) || x->shares_allocation_with(ids)) Py_RETURN_NONE;
         } else {
             if (x->flag(VarFlags::_host_resident)) Py_RETURN_NONE;
-            // Recognize a pending broadcast of a host-known +0, as made by
-            // zeros_like. Unlike arbitrary pending inputs it needs no flush.
             PyObjHolder literal;
             literal.obj = pending_host_scalar(xh);
             if (!literal.obj) {
@@ -321,8 +302,6 @@ PyObject* run_index(PyObject* x_obj, int64 dim, PyObject* idx_obj, PyObject* src
     if (src) check_backward_storage_read(src);
     auto* fault = device_index_fault();
     void* dst = out ? out->mem_ptr : x->mem_ptr;
-    // A fresh zero destination has no old data to load. A last-axis FP32
-    // row that fits in LDS can be accumulated and initialized in one launch.
     const auto width = x->shape[dim];
     const auto index_width = ids->shape[dim];
     const bool zero_row = zero && op == IndexOp::Add && dtype == Dtype::Float
@@ -350,16 +329,16 @@ PyObject* run_index(PyObject* x_obj, int64 dim, PyObject* idx_obj, PyObject* src
 } // namespace
 #endif
 
-PyObject* rocm_eager_factory(PyObject* reference_or_shape, PyObject* tensor_type,
+PyObject* eager_factory_impl(PyObject* reference_or_shape, PyObject* tensor_type,
                              const char* dtype_name, int device, int fill) {
-#if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+#if !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
     if (!active() || !PyType_Check(tensor_type) || fill < -1 || fill > 1) Py_RETURN_NONE;
     auto* type = reinterpret_cast<PyTypeObject*>(tensor_type);
     if (!PyType_IsSubtype(type, &PyjtVarHolder.ht_type)
             || type->tp_getattro != PyObject_GenericGetAttr
             || type->tp_setattro != PyObject_GenericSetAttr) Py_RETURN_NONE;
     NanoVector shape;
-    NanoString dtype;
+    NanoString ref_dtype;
     if (Py_TYPE(reference_or_shape) == type) {
         auto* h = plain(reference_or_shape);
         if (!h || !active() || !h->var->placement.explicit_backend
@@ -368,7 +347,7 @@ PyObject* rocm_eager_factory(PyObject* reference_or_shape, PyObject* tensor_type
             Py_RETURN_NONE;
         }
         shape = h->var->shape;
-        dtype = h->var->dtype();
+        ref_dtype.data = h->var->dtype().data;
         if (device == -2) device = h->var->placement.device.index;
     } else {
         if (device < -1) Py_RETURN_NONE;
@@ -380,7 +359,7 @@ PyObject* rocm_eager_factory(PyObject* reference_or_shape, PyObject* tensor_type
         int64 total = 1;
         for (Py_ssize_t i = 0; i < rank; ++i) {
             int64 dim;
-            if (!exact_int(dims[i], dim) || dim <= 0
+            if (!compat_fast_detail::exact_int(dims[i], dim) || dim <= 0
                     || total > INT_MAX / dim) {
                 PyErr_Clear();
                 Py_RETURN_NONE;
@@ -389,19 +368,21 @@ PyObject* rocm_eager_factory(PyObject* reference_or_shape, PyObject* tensor_type
             shape.push_back(dim);
         }
     }
-    if (*dtype_name) {
-        if (!strcmp(dtype_name, "float32")) dtype = ns_float32;
-        else if (!strcmp(dtype_name, "float16")) dtype = ns_float16;
-        else if (!strcmp(dtype_name, "bfloat16")) dtype = ns_bfloat16;
-        else if (!strcmp(dtype_name, "float64")) dtype = ns_float64;
-        else if (!strcmp(dtype_name, "int64")) dtype = ns_int64;
-        else if (!strcmp(dtype_name, "int32")) dtype = ns_int32;
-        else if (!strcmp(dtype_name, "int16")) dtype = ns_int16;
-        else if (!strcmp(dtype_name, "int8")) dtype = ns_int8;
-        else if (!strcmp(dtype_name, "uint8")) dtype = ns_uint8;
-        else if (!strcmp(dtype_name, "bool")) dtype = ns_bool;
-        else Py_RETURN_NONE;
-    }
+    const NanoString dtype = [&]() -> NanoString {
+        if (!*dtype_name) return ref_dtype;
+        if (!strcmp(dtype_name, "float32")) return ns_float32;
+        if (!strcmp(dtype_name, "float16")) return ns_float16;
+        if (!strcmp(dtype_name, "bfloat16")) return ns_bfloat16;
+        if (!strcmp(dtype_name, "float64")) return ns_float64;
+        if (!strcmp(dtype_name, "int64")) return ns_int64;
+        if (!strcmp(dtype_name, "int32")) return ns_int32;
+        if (!strcmp(dtype_name, "int16")) return ns_int16;
+        if (!strcmp(dtype_name, "int8")) return ns_int8;
+        if (!strcmp(dtype_name, "uint8")) return ns_uint8;
+        if (!strcmp(dtype_name, "bool")) return ns_bool;
+        return NanoString();
+    }();
+    if (*dtype_name && dtype == NanoString()) Py_RETURN_NONE;
     if (dtype != ns_float32 && dtype != ns_float16 && dtype != ns_bfloat16
             && dtype != ns_float64 && dtype != ns_int64 && dtype != ns_int32
             && dtype != ns_int16 && dtype != ns_int8 && dtype != ns_uint8 && dtype != ns_bool)
@@ -410,11 +391,6 @@ PyObject* rocm_eager_factory(PyObject* reference_or_shape, PyObject* tensor_type
     if (device < 0) device = current;
     if (device < 0 || device != current) Py_RETURN_NONE;
     const TensorPlacement placement(Device{BackendId::Rocm, device});
-    // With gradients globally disabled these inputless scalar/empty
-    // constructors need only construction placement. The result is wrapped
-    // explicitly in `type`; neither constructor uses frontend precision.
-    // In grad mode retain the full frontend policy (including the scalar
-    // broadcast's autograd initialization).
     std::optional<PyTensorFrontendScope> frontend;
     if (!runtime_flag_no_grad()) frontend.emplace(type);
     TensorPlacementScope placement_scope(placement);
@@ -424,12 +400,9 @@ PyObject* rocm_eager_factory(PyObject* reference_or_shape, PyObject* tensor_type
         result = empty(shape, dtype);
         if (!result->is_stop_grad()) result->set_flag(VarFlags::_requires_grad_disabled);
     } else {
-        // Keep a pending broadcast of a literal, rather than launching a fill.
-        // run_index can consume this directly without reading old storage.
         static auto array = op_constructor<VarPtr, const void*, NanoVector, NanoString>("array");
         static auto broadcast = op_constructor<VarPtr, Var*, NanoVector, NanoVector>("broadcast_to");
         uint64_t bits = fill;
-        // All supported scalar representations fit in the inline ArrayOp.
         if (fill) {
             if (dtype == ns_float32) bits = 0x3f800000;
             else if (dtype == ns_float64) bits = 0x3ff0000000000000ULL;
@@ -443,7 +416,7 @@ PyObject* rocm_eager_factory(PyObject* reference_or_shape, PyObject* tensor_type
         result->set_stop_grad();
     }
     PyObjHolder obj;
-    obj.obj = make_py_var_typed(type, std::move(result), true);
+    obj.obj = compat_fast_detail::make_py_var_typed(type, std::move(result), true);
     if (!obj.obj) return nullptr;
     static auto* mutable_key = PyUnicode_InternFromString("_jittor_torch_ext_mutable");
     if (PyObject_SetAttr(obj.obj, mutable_key, Py_True) < 0) return nullptr;
@@ -454,8 +427,8 @@ PyObject* rocm_eager_factory(PyObject* reference_or_shape, PyObject* tensor_type
 #endif
 }
 
-void bind_rocm_eager_launchers(PyObject* capsule) {
-#if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+void bind_eager_launchers_impl(PyObject* capsule) {
+#if !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
     const auto* table = static_cast<const rocm_eager::Launchers*>(
         PyCapsule_GetPointer(capsule, rocm_eager::capsule_name));
     if (!table) {
@@ -468,8 +441,8 @@ void bind_rocm_eager_launchers(PyObject* capsule) {
 #endif
 }
 
-PyObject* rocm_eager_gelu(PyObject* input, bool tanh) {
-#if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+PyObject* eager_gelu_impl(PyObject* input, bool tanh) {
+#if !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
     if (!can_launch({input})) {
         if (PyErr_Occurred()) return nullptr;
         Py_RETURN_NONE;
@@ -494,8 +467,8 @@ PyObject* rocm_eager_gelu(PyObject* input, bool tanh) {
 #endif
 }
 
-PyObject* rocm_eager_softmax(PyObject* input, int64 dim, bool zero_neg_inf) {
-#if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+PyObject* eager_softmax_impl(PyObject* input, int64 dim, bool zero_neg_inf) {
+#if !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
     if (!can_launch({input})) {
         if (PyErr_Occurred()) return nullptr;
         Py_RETURN_NONE;
@@ -525,9 +498,9 @@ PyObject* rocm_eager_softmax(PyObject* input, int64 dim, bool zero_neg_inf) {
 #endif
 }
 
-PyObject* rocm_eager_layer_norm(PyObject* input, NanoVector normalized, PyObject* weight,
-                                 PyObject* bias, double eps) {
-#if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+PyObject* eager_layer_norm_impl(PyObject* input, NanoVector normalized, PyObject* weight,
+                                PyObject* bias, double eps) {
+#if !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
     if (!std::isfinite(float(eps)) || float(eps) <= 0) Py_RETURN_NONE;
     if (!can_launch({input})) {
         if (PyErr_Occurred()) return nullptr;
@@ -586,8 +559,8 @@ PyObject* rocm_eager_layer_norm(PyObject* input, NanoVector normalized, PyObject
 #endif
 }
 
-PyObject* rocm_eager_gather(PyObject* x, int64 dim, PyObject* index) {
-#if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+PyObject* eager_gather_impl(PyObject* x, int64 dim, PyObject* index) {
+#if !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
     return run_index(x, dim, index, nullptr, rocm_eager::IndexOp::Gather);
 #else
     (void)x; (void)dim; (void)index;
@@ -595,9 +568,10 @@ PyObject* rocm_eager_gather(PyObject* x, int64 dim, PyObject* index) {
 #endif
 }
 
-PyObject* rocm_eager_scatter_inplace(PyObject* x, int64 dim, PyObject* index, PyObject* src, bool add) {
-#if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
-    if (!ordinary_rocm_scatter(x)) {
+PyObject* eager_scatter_inplace_impl(PyObject* x, int64 dim, PyObject* index,
+                                     PyObject* src, bool add) {
+#if !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+    if (!ordinary_scatter(x)) {
         if (PyErr_Occurred()) return nullptr;
         Py_RETURN_NONE;
     }
@@ -607,4 +581,7 @@ PyObject* rocm_eager_scatter_inplace(PyObject* x, int64 dim, PyObject* index, Py
     Py_RETURN_NONE;
 #endif
 }
+
+} // namespace rocm_fast_ops
 } // namespace jittor
+#endif

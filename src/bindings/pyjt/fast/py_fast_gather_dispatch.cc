@@ -258,4 +258,122 @@ PyObject* try_jt_gather_cuda(PyObject* self, PyObject* dim, PyObject* index,
 }
 
 } // namespace compat_fast_detail
+
+namespace {
+
+PyObject* gather_bindings = nullptr;
+PyObject* gather_getitem_owner = nullptr;
+auto make_gather_getitem = op_constructor<VarPtr, Var*, VarSlices&&>("getitem");
+
+int gather_logical_scalar(PyObject* obj) {
+    PyObjHolder marker;
+    marker.obj = PyObject_GetAttrString(obj, "_torch_0d");
+    if (!marker.obj) {
+        if (!PyErr_ExceptionMatches(PyExc_AttributeError)) return -1;
+        PyErr_Clear();
+        return 0;
+    }
+    return PyObject_IsTrue(marker.obj);
+}
+
+bool gather_bindings_match(const char* backend) {
+    if (!gather_bindings || !gather_getitem_owner) return false;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(gather_bindings); ++i) {
+        PyObject* item = PyTuple_GET_ITEM(gather_bindings, i);
+        if (PyDict_GetItem(PyTuple_GET_ITEM(item, 0), PyTuple_GET_ITEM(item, 1))
+                != PyTuple_GET_ITEM(item, 2)) return false;
+    }
+    return kernel_backend_has_no_candidates("tensor.gather", backend)
+        && kernel_backend_has_no_candidates("tensor.getitem", backend);
+}
+
+} // namespace
+
+void gather_fast_bind(PyObject* bindings, PyObject* getitem_owner) {
+    if (!PyTuple_CheckExact(bindings) || !PyCallable_Check(getitem_owner))
+        throw std::invalid_argument("invalid gather dispatcher bindings");
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(bindings); ++i) {
+        PyObject* item = PyTuple_GET_ITEM(bindings, i);
+        if (!PyTuple_CheckExact(item) || PyTuple_GET_SIZE(item) != 3
+                || !PyDict_CheckExact(PyTuple_GET_ITEM(item, 0))
+                || !PyUnicode_CheckExact(PyTuple_GET_ITEM(item, 1)))
+            throw std::invalid_argument("invalid gather dispatcher binding");
+    }
+    Py_INCREF(bindings);
+    Py_INCREF(getitem_owner);
+    Py_XDECREF(gather_bindings);
+    Py_XDECREF(gather_getitem_owner);
+    gather_bindings = bindings;
+    gather_getitem_owner = getitem_owner;
+}
+
+PyObject* jt_gather(PyObject* self, PyObject* dim, PyObject* index, PyObject* frontend) {
+    using namespace compat_fast_detail;
+    if (!PyLong_CheckExact(dim) || PyBool_Check(dim)
+            || !PyObject_TypeCheck(self, &PyjtVarHolder.ht_type)
+            || !PyObject_TypeCheck(index, &PyjtVarHolder.ht_type)
+            || !GET_INITED_FLAG(VarHolder, 1, self) || !GET_INITED_FLAG(VarHolder, 1, index))
+        return not_implemented();
+    PyObject* native_type = reinterpret_cast<PyObject*>(&PyjtVarHolder.ht_type);
+    PyObject* canon_type = resolve_gather_canon_type(self, index);
+    if (!canon_type) return not_implemented();
+    PyObjHolder active_type(current_tensor_frontend_type());
+    if (frontend == Py_None ? (canon_type != native_type && canon_type != active_type.obj)
+            : (!PyType_Check(frontend) || canon_type != frontend
+                || (active_type.obj != native_type && active_type.obj != frontend)))
+        return not_implemented();
+    auto* data_holder = GET_RAW_PTR(VarHolder, self);
+    auto* index_holder = GET_RAW_PTR(VarHolder, index);
+    Var* x = data_holder->var;
+    Var* ids = index_holder->var;
+    int ndim = x->shape.size(), overflow = 0;
+    int64 axis = PyLong_AsLongLongAndOverflow(dim, &overflow);
+    if (PyErr_Occurred()) return nullptr;
+    if (overflow || ndim == 0 || axis < -ndim || axis >= ndim
+            || x->num < 0 || ids->num < 0 || (int)ids->shape.size() != ndim
+            || (ids->dtype() != ns_int32 && ids->dtype() != ns_int64)) return not_implemented();
+    if (canon_type != native_type && ndim == 1) {
+        int a = gather_logical_scalar(self), b = gather_logical_scalar(index);
+        if (a < 0 || b < 0) return nullptr;
+        if (a || b) return not_implemented();
+    }
+    if (axis < 0) axis += ndim;
+    for (int d = 0; d < ndim; ++d)
+        if (d != axis && ids->shape[d] > x->shape[d]) return not_implemented();
+    const auto& xp = x->placement;
+    const auto& ip = ids->placement;
+    if (xp.explicit_backend != ip.explicit_backend) return not_implemented();
+    if (xp.explicit_backend && (xp.device.backend != ip.device.backend || xp.device.index != ip.device.index))
+        return not_implemented();
+    if (frontend != Py_None && !xp.explicit_backend) return not_implemented();
+    const auto backend = construction_target_backend(x);
+    if (backend == BackendId::Cuda)
+        return try_jt_gather_cuda(self, dim, index, frontend, canon_type, native_type, gather_bindings, ndim, axis);
+    if ((canon_type != native_type && xp.explicit_backend && xp.device.backend == BackendId::Cuda)
+            || !gather_bindings_match(backend_name(backend)))
+        return not_implemented();
+    PyObjHolder method;
+    method.obj = PyObject_GetAttrString(self, "getitem");
+    if (!method.obj) {
+        if (!PyErr_ExceptionMatches(PyExc_AttributeError)) return nullptr;
+        PyErr_Clear();
+        return not_implemented();
+    }
+    if (!PyMethod_Check(method.obj) || PyMethod_GET_FUNCTION(method.obj) != gather_getitem_owner
+            || PyMethod_GET_SELF(method.obj) != self) return not_implemented();
+
+    std::unique_ptr<PyTensorFrontendScope> outer;
+    if (frontend != Py_None)
+        outer.reset(new PyTensorFrontendScope(reinterpret_cast<PyTypeObject*>(frontend)));
+    PyTensorFrontendScope scope(self, nullptr, 0, false);
+    x = data_holder->grad_input();
+    ids = index_holder->grad_input();
+    VarSlices slices(ndim);
+    for (int d = 0; d < ndim; ++d) {
+        if (d == axis) slices.slices[d].set_var(ids);
+        else slices.slices[d].set_str("i" + S(d));
+    }
+    return to_py_object<VarHolder*>(new VarHolder(make_gather_getitem(x, move(slices))));
+}
+
 } // namespace jittor
