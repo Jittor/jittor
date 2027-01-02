@@ -1,5 +1,6 @@
 #pragma once
 #include "bindings/pyjt/py_compat_fast.h"
+#include "bindings/pyjt/py_cuda_gather_hooks.h"
 #include "bindings/pyjt/py_rocm_fast_hooks.h"
 #include "bindings/pyjt/py_converter.h"
 #include "core/exec_runner.h"
@@ -296,6 +297,7 @@ inline bool is_fast_eager_accel_backend(BackendId b) {
 #ifdef IS_ACL
     if (b == BackendId::Acl) return true;
 #endif
+    (void)b;
     return false;
 }
 
@@ -433,38 +435,6 @@ struct EagerCudaStreamScope {
 };
 #endif
 
-#if defined(IS_CUDA) && !defined(IS_COREX)
-
-VarPtr try_eager_cuda_code(const NanoVector& shape, NanoString dtype, Var* const* inputs,
-                           size_t count, NativeCudaCode kernel, const char* name);
-void run_cat_pair(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
-void run_eager_binary(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
-void run_eager_silu_mul(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
-void run_eager_gelu(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
-void run_eager_layer_norm(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
-void run_eager_row_product(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
-void run_eager_gemv_16f(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
-void run_eager_gemv_16f_bias(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
-
-#if !defined(_WIN32)
-Var* unwrap_ready_cuda_view(Var* v);
-void run_eager_sgemm_nt(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
-void run_eager_gather_rows_2d_f32(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
-void run_eager_gather_pairs_2d_f32(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
-bool fast_mean_nvrtc_available();
-bool fast_cublas_eager_available();
-bool fast_cublas_eager_can_launch(int dev_id);
-bool fast_mean_nvrtc_launch_mean(const float* x, float* out_mean, int64_t n, int dev_id);
-bool fast_mean_nvrtc_launch_affine_mean(const float* src, float* dst, float* out_mean,
-                                        int64_t n, float a, float b, int mode, int dev_id);
-bool fast_mean_nvrtc_memset_zero_async(void* ptr, size_t nbytes, int dev_id);
-bool fast_mean_nvrtc_memcpy_htod_async(void* dst, const void* src, size_t nbytes, int dev_id);
-bool fast_mean_nvrtc_launch_index_add_dim0_f32(float* out, const void* idx, const float* val,
-                                               const float* scale, int64_t E, int64_t N, int64_t C,
-                                               float alpha, int has_scale, int has_alpha,
-                                               int idx_i32, int dev_id);
-#endif
-#endif
 
 struct PyjtFastFuncObject {
     PyObject_HEAD

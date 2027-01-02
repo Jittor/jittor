@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <unordered_set>
@@ -571,9 +572,29 @@ PyObject* try_acl_eager_clip_grad_norm_impl(PyObject* grads_obj, double max_norm
     return PyTuple_Pack(2, norm_py.obj, kind_py.obj);
 }
 
+bool acl_is_pure_forward_op_impl(const char* name) {
+    if (!name) return false;
+    static constexpr const char* kAclPureNames[] = {
+        "embedding", "linear", "softmax", "layer_norm", "rms_norm",
+        "mapped_relu", "mapped_relu_bwd", "mapped_softmax",
+        "mapped_softmax_bwd", "mapped_layer_norm", "mapped_layer_norm_bwd",
+        "mapped_rms_norm", "mapped_matmul", "mapped_packed_matmul",
+        "mapped_gelu", "mapped_gelu_bwd", "mapped_concat", "mapped_conv2d",
+        "mapped_conv2d_bwd", "mapped_max_pool2d", "mapped_max_pool2d_bwd",
+        "acl_embedding", "acl_linear", "acl_softmax",
+        "acl_layer_norm", "acl_rms_norm", "acl_matmul", "acl_bmm",
+        "acl_convolution", "acl_conv2d", "acl_gather", "acl_reduce",
+    };
+    for (const char* allowed : kAclPureNames) {
+        if (std::strcmp(name, allowed) == 0) return true;
+    }
+    return false;
+}
+
 static const AclEagerOptimHooks kAclEagerOptimHooks = {
     try_acl_eager_fused_adamw_impl,
     try_acl_eager_clip_grad_norm_impl,
+    acl_is_pure_forward_op_impl,
 };
 
 struct AclEagerOptimHooksRegistrar {

@@ -364,6 +364,7 @@ include backends/cuda/ops/cuda_decode_common.h
 include backends/cuda/ops/cuda_decode_eager_ops.cc
 include backends/cuda/ops/cuda_decode_scalar_dag.cc
 include backends/cuda/ops/cuda_decode_sdpa_scatter.cc
+include backends/cuda/ops/cuda_gather_bridge_dispatch.cc
 include backends/cuda/ops/cuda_idx_attn_infer_dispatch.cc
 include backends/cuda/ops/cuda_idx_cat_dispatch.cc
 include backends/cuda/ops/cuda_idx_rope_dispatch.cc
@@ -602,6 +603,7 @@ include backends/rocm/libraries/rocsolver/rocsolver_utils.h
 include backends/rocm/ops/multi_tensor_clip.cu
 include backends/rocm/ops/multi_tensor_clip.h
 include backends/rocm/ops/rocm_clip_ops.cc
+include backends/rocm/ops/rocm_device_props.cc
 include backends/rocm/ops/rocm_eager_dispatch.cc
 include backends/rocm/ops/rocm_fast_common.h
 include backends/rocm/ops/rocm_indexing_dispatch.cc
@@ -1635,10 +1637,8 @@ include src/bindings/pyjt/fast/py_cuda_arith_decl.h
 include src/bindings/pyjt/fast/py_cuda_decode_decl.h
 include src/bindings/pyjt/fast/py_fast_accessors_optim.cc
 include src/bindings/pyjt/fast/py_fast_arithmetic_views.cc
-include src/bindings/pyjt/fast/py_fast_cuda_bridge.cc
 include src/bindings/pyjt/fast/py_fast_cuda_eager_decode.cc
 include src/bindings/pyjt/fast/py_fast_data_alias.cc
-include src/bindings/pyjt/fast/py_fast_gather_dispatch.cc
 include src/bindings/pyjt/fast/py_fast_gather_dispatch.h
 include src/bindings/pyjt/fast/py_fast_grad_mode.cc
 include src/bindings/pyjt/fast/py_fast_indexing_rope.cc
@@ -1657,12 +1657,15 @@ include src/bindings/pyjt/py_caller.cc
 include src/bindings/pyjt/py_caller.h
 include src/bindings/pyjt/py_compat_fast.h
 include src/bindings/pyjt/py_converter.h
+include src/bindings/pyjt/py_cuda_gather_hooks.cc
+include src/bindings/pyjt/py_cuda_gather_hooks.h
 include src/bindings/pyjt/py_cuda_linalg.cc
 include src/bindings/pyjt/py_cuda_linalg.h
 include src/bindings/pyjt/py_dispatch_context.h
 include src/bindings/pyjt/py_dtype.cc
 include src/bindings/pyjt/py_dtype.h
 include src/bindings/pyjt/py_fast_graph_replay.cc
+include src/bindings/pyjt/py_grad_prepare.cc
 include src/bindings/pyjt/py_indexing_rope_hooks.cc
 include src/bindings/pyjt/py_indexing_rope_hooks.h
 include src/bindings/pyjt/py_kernel_select.cc
@@ -1675,8 +1678,10 @@ include src/bindings/pyjt/py_module_call_hooks.cc
 include src/bindings/pyjt/py_module_call_hooks.h
 include src/bindings/pyjt/py_module_call_rocm.cc
 include src/bindings/pyjt/py_module_call_rocm.h
+include src/bindings/pyjt/py_module_region_state.cc
 include src/bindings/pyjt/py_neox_rope_graph.cc
 include src/bindings/pyjt/py_obj_holder.h
+include src/bindings/pyjt/py_optimizer_protocol.cc
 include src/bindings/pyjt/py_replay_common.h
 include src/bindings/pyjt/py_ring_buffer.cc
 include src/bindings/pyjt/py_ring_buffer.h

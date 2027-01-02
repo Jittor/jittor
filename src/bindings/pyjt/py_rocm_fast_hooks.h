@@ -6,6 +6,7 @@
 #pragma once
 
 #include <Python.h>
+#include <atomic>
 #include "core/common.h"
 #include "core/var_holder.h"
 
@@ -42,6 +43,13 @@ struct RocmFastHooks {
 
 EXTERN_LIB void register_rocm_fast_hooks(const RocmFastHooks& hooks);
 EXTERN_LIB const RocmFastHooks& rocm_fast_hooks();
+
+using RocmDevicePropertiesFn = PyObject* (*)(int device);
+EXTERN_LIB std::atomic<RocmDevicePropertiesFn> g_rocm_device_properties_hook;
+EXTERN_LIB void register_rocm_device_properties_hook(RocmDevicePropertiesFn fn);
+inline RocmDevicePropertiesFn lookup_rocm_device_properties_hook() noexcept {
+    return g_rocm_device_properties_hook.load(std::memory_order_acquire);
+}
 
 void backend_eager_gather_bind(PyObject* bindings, PyObject* owner);
 PyObject* try_backend_eager_gather(PyObject* self, PyObject* dim,
