@@ -24,6 +24,56 @@ using namespace compat_fast_detail;
 namespace {
 
 #ifdef IS_ACL
+
+static inline bool acl_holder_views_are_physical(VarHolder* h) noexcept {
+    if (!h || (!h->view && !h->views)) return true;
+    if (h->view && !h->storage_view_is_physical()) return false;
+    VarHolder* base = (h->view && h->view->base) ? h->view->base : h;
+    for (auto* record = base->views; record; record = record->next)
+        if (!record->owner->storage_view_is_physical()) return false;
+    return true;
+}
+
+static inline bool acl_is_pure_view_op(Op* op) {
+    if (!op) return false;
+    static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
+    static OpId clone_id = has_op("clone") ? get_op_id("clone") : OpId{};
+    return op->is_op(op_ids::getitem())
+        || (has_op("reshape") && op->is_op(reshape_id))
+        || (has_op("clone") && op->is_op(clone_id));
+}
+
+static inline bool acl_finished_view_op_blocks_inplace_write(Op* op, int depth = 0) {
+    if (depth > 8 || !op || !op->is_finished() || !acl_is_pure_view_op(op)) return true;
+    for (Var* ov : op->outputs()) {
+        if (!ov) continue;
+        if (!ov->is_finished() || ov->capture_owners || ov->flag(VarFlags::_kept)) return true;
+        if (!ov->mem_ptr && (ov->holder || ov->flag(VarFlags::_needed_by_backward))) return true;
+        for (Op* next_op : ov->_outputs)
+            if (acl_finished_view_op_blocks_inplace_write(next_op, depth + 1)) return true;
+    }
+    return false;
+}
+
+static inline bool acl_var_outputs_block_inplace_write(Var* v) {
+    for (Op* out_op : v->_outputs)
+        if (acl_finished_view_op_blocks_inplace_write(out_op)) return true;
+    return false;
+}
+
+static inline bool acl_var_input_blocks_inplace_write(Var* v) {
+    if (!v->input() || v->input()->saved_storage_versions.empty()) return false;
+    return !(v->is_finished() && v->mem_ptr && v->input()->is_finished()
+             && acl_is_pure_view_op(v->input()));
+}
+
+static inline bool acl_check_var_self_writable_fast(Var* v) {
+    if (v->capture_owners) return false;
+    if (!v->_outputs.empty() && acl_var_outputs_block_inplace_write(v)) return false;
+    if (v->input() && acl_var_input_blocks_inplace_write(v)) return false;
+    return true;
+}
+
 static bool acl_eager_matmul_sole_ok(bool is_bmm) {
     if (!acl_dispatch_owners_unchanged()) return false;
     const uint64_t cur_epoch = kernel_registry_epoch();
@@ -351,6 +401,9 @@ bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1
         int64_t numel;
         int64_t step;
         int dtype_id;
+        VarHolder* ch;
+        void* c_ptr;
+        bool c_is_f64;
     };
 
     PyObjHolder entries_tuple(PyList_AsTuple(active_entries));
@@ -384,9 +437,13 @@ bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1
     vector<Entry> parsed;
     parsed.reserve(static_cast<size_t>(n));
     vector<Var*> written_vars;
-    written_vars.reserve(static_cast<size_t>(n) * 3);
+    written_vars.reserve(static_cast<size_t>(n) * 4);
     std::unordered_set<const void*> written_ptrs;
+    std::unordered_set<const void*> counter_ptrs;
     written_ptrs.reserve(static_cast<size_t>(n) * 4);
+    vector<StorageVersionPtr> peer_versions;
+    struct ByteSpan { uintptr_t lo, hi; };
+    vector<ByteSpan> writable_spans, grad_spans;
     int dev_id = -1;
 
     for (Py_ssize_t i = 0; i < n; ++i) {
@@ -396,12 +453,36 @@ bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1
         PyObject* v_obj = PyTuple_GET_ITEM(item, 2);
         PyObject* g_obj = PyTuple_GET_ITEM(item, 3);
         PyObject* s_obj = PyTuple_GET_ITEM(item, 4);
+        PyObject* c_obj = nullptr;
+        if (PyTuple_CheckExact(s_obj) && PyTuple_GET_SIZE(s_obj) == 2) {
+            c_obj = PyTuple_GET_ITEM(s_obj, 1);
+            s_obj = PyTuple_GET_ITEM(s_obj, 0);
+        }
         if (!PyLong_Check(s_obj) || PyBool_Check(s_obj)) return false;
         int overflow = 0;
         long long step_val = PyLong_AsLongLongAndOverflow(s_obj, &overflow);
-        if (overflow || (step_val == -1 && PyErr_Occurred()) || step_val < 0) {
+        if (overflow || (step_val == -1 && PyErr_Occurred()) || step_val < 0
+                || step_val == std::numeric_limits<int64_t>::max()) {
             PyErr_Clear();
             return false;
+        }
+        VarHolder* ch = nullptr;
+        void* c_ptr = nullptr;
+        bool c_is_f64 = false;
+        if (c_obj) {
+            if (!is_plain_frontend_var(c_obj) || has_blocking_torch_wrapper_state(c_obj)) return false;
+            ch = GET_RAW_PTR(VarHolder, c_obj);
+            Var* cv = ch->var;
+            if (!cv || ch->get_requires_grad() || !acl_holder_views_are_physical(ch)
+                    || !cv->is_finished() || cv->flag(VarFlags::_kept)
+                    || cv->flag(VarFlags::_execution_failed) || cv->is_meta
+                    || cv->num != 1 || !cv->is_contiguous() || !cv->mem_ptr
+                    || !cv->allocator || cv->allocator->is_cuda()
+                    || !acl_check_var_self_writable_fast(cv)) return false;
+            if (cv->dtype() == ns_float32) c_is_f64 = false;
+            else if (cv->dtype() == ns_float64) c_is_f64 = true;
+            else return false;
+            c_ptr = cv->mem_ptr;
         }
         auto* ph = GET_RAW_PTR(VarHolder, p_obj);
         auto* mh = GET_RAW_PTR(VarHolder, m_obj);
@@ -412,7 +493,8 @@ bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1
         Var* vv = vh->var;
         Var* gv = gh->var;
         if (!pv || !mv || !vv || !gv) return false;
-        if (ph->view || mh->view || vh->view || ph->views || mh->views || vh->views)
+        if (!acl_holder_views_are_physical(ph) || !acl_holder_views_are_physical(mh)
+                || !acl_holder_views_are_physical(vh))
             return false;
         if (has_blocking_torch_wrapper_state(p_obj)
                 || has_blocking_torch_wrapper_state(m_obj)
@@ -429,13 +511,19 @@ bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1
             return false;
 
         auto check_ready_writable = [&](Var* v) -> bool {
-            if (!v->is_finished() || v->flag(VarFlags::_kept)
+            if (v->is_meta || !v->is_finished() || v->flag(VarFlags::_kept)
                     || v->flag(VarFlags::_execution_failed)
                     || !v->is_contiguous() || v->storage_offset_bytes != 0
-                    || v->share_next || v->capture_owners || !v->_outputs.empty())
+                    || (v->placement.explicit_backend
+                        && v->placement.device.backend != BackendId::Acl)
+                    || !acl_check_var_self_writable_fast(v))
                 return false;
-            if (v->num == 0) return true;
-            if (!v->mem_ptr || !v->allocator || !v->allocator->is_cuda()) return false;
+            if (v->num == 0) {
+                if (!v->allocator) return true;
+                if (!v->allocator->is_cuda()) return false;
+            }
+            if (!v->mem_ptr || !v->allocator || !v->allocator->is_cuda())
+                return v->num == 0;
             const int d = v->device_id < 0 ? allocation_device(v->allocator).index : v->device_id;
             if (d < 0 || d >= 64) return false;
             if (dev_id < 0) dev_id = d;
@@ -444,13 +532,18 @@ bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1
         };
         if (!check_ready_writable(pv) || !check_ready_writable(mv) || !check_ready_writable(vv))
             return false;
-        if (!gv->is_finished() || gv->flag(VarFlags::_kept)
-                || gv->flag(VarFlags::_execution_failed) || !gv->is_contiguous())
+        if (gv->is_meta || !gv->is_finished() || gv->flag(VarFlags::_kept)
+                || gv->flag(VarFlags::_execution_failed) || !gv->is_contiguous()
+                || gv->storage_offset_bytes != 0
+                || (gv->placement.explicit_backend
+                    && gv->placement.device.backend != BackendId::Acl))
             return false;
-        if (gv->num > 0) {
+        if (gv->num == 0) {
+            if (gv->allocator && !gv->allocator->is_cuda()) return false;
+        } else {
             if (!gv->mem_ptr || !gv->allocator || !gv->allocator->is_cuda()) return false;
-            const int gd = gv->device_id < 0
-                ? allocation_device(gv->allocator).index : gv->device_id;
+            const int gd = gv->device_id < 0 ? allocation_device(gv->allocator).index
+                                             : gv->device_id;
             if (gd < 0 || gd >= 64) return false;
             if (dev_id < 0) dev_id = gd;
             else if (dev_id != gd) return false;
@@ -464,21 +557,81 @@ bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1
             written_vars.push_back(mv);
             written_vars.push_back(vv);
         }
+        if (c_ptr) {
+            if (!counter_ptrs.insert(c_ptr).second) return false;
+            written_vars.push_back(ch->var);
+        }
         parsed.push_back(Entry{
             ph, mh, vh, pv->mem_ptr, mv->mem_ptr, vv->mem_ptr, gv->mem_ptr,
-            pv->num, static_cast<int64_t>(step_val), dtype_id
+            pv->num, static_cast<int64_t>(step_val), dtype_id,
+            ch, c_ptr, c_is_f64
         });
+        if (pv->num > 0) {
+            const uintptr_t p_lo = reinterpret_cast<uintptr_t>(pv->mem_ptr);
+            const uintptr_t m_lo = reinterpret_cast<uintptr_t>(mv->mem_ptr);
+            const uintptr_t v_lo = reinterpret_cast<uintptr_t>(vv->mem_ptr);
+            const uintptr_t g_lo = reinterpret_cast<uintptr_t>(gv->mem_ptr);
+            const uintptr_t end_add = static_cast<size_t>(pv->size);
+            writable_spans.push_back({p_lo, p_lo + end_add});
+            writable_spans.push_back({m_lo, m_lo + end_add});
+            writable_spans.push_back({v_lo, v_lo + end_add});
+            grad_spans.push_back({g_lo, g_lo + end_add});
+        }
+        if (c_ptr) {
+            const uintptr_t c_lo = reinterpret_cast<uintptr_t>(c_ptr);
+            const size_t c_bytes = c_is_f64 ? sizeof(double) : sizeof(float);
+            writable_spans.push_back({c_lo, c_lo + c_bytes});
+        }
     }
 
+    // A physical share ring can contain retained aliases whose storage
+    // versions must be invalidated with the optimizer write. Traverse each
+    // ring once and include its overlapping peers in the saved-reader walk.
+    {
+        std::lock_guard<std::mutex> ring_guard(share_ring_mutex());
+        const vector<Var*> ring_starts = written_vars;
+        for (Var* start : ring_starts) {
+            if (!start->share_next) continue;
+            for (Var* peer = start->share_next; peer != start; peer = peer->share_next) {
+                if (!peer->mem_ptr || peer->allocator != start->allocator
+                        || peer->allocation != start->allocation)
+                    continue;
+                if (!acl_check_var_self_writable_fast(peer)) return false;
+                if (std::find(written_vars.begin(), written_vars.end(), peer) == written_vars.end())
+                    written_vars.push_back(peer);
+                auto version = peer->peek_storage_version();
+                if (version) peer_versions.push_back(std::move(version));
+            }
+        }
+    }
+    std::sort(writable_spans.begin(), writable_spans.end(),
+              [](const ByteSpan& a, const ByteSpan& b) { return a.lo < b.lo; });
+    for (size_t i = 1; i < writable_spans.size(); ++i)
+        if (writable_spans[i - 1].hi > writable_spans[i].lo) return false;
+    for (const auto& g : grad_spans) {
+        auto it = std::lower_bound(writable_spans.begin(), writable_spans.end(), g.lo,
+            [](const ByteSpan& span, uintptr_t value) { return span.hi <= value; });
+        if (it != writable_spans.end() && it->lo < g.hi) return false;
+    }
     for (const auto& e : parsed) {
         if (e.numel > 0 && written_ptrs.count(e.g)) return false;
     }
     if (dev_id < 0) {
+        if (!written_vars.empty() && !saved_storage_readers(written_vars).empty())
+            return false;
         for (const auto& e : parsed) {
             e.ph->record_inplace_write();
             e.mh->record_inplace_write();
             e.vh->record_inplace_write();
+            if (e.ch && e.c_ptr) {
+                const double next = static_cast<double>(e.step + 1);
+                if (e.c_is_f64) *static_cast<double*>(e.c_ptr) = next;
+                else *static_cast<float*>(e.c_ptr) = static_cast<float>(next);
+                e.ch->record_inplace_write();
+            }
         }
+        for (const auto& version : peer_versions)
+            if (version) version->externally_visible.store(true, std::memory_order_relaxed);
         return true;
     }
 
@@ -488,9 +641,11 @@ bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1
         vector<void*> p, m, v;
         vector<const void*> g;
         vector<int64_t> numels;
+        vector<size_t> entries;
     };
     vector<Bucket> buckets;
-    for (const auto& e : parsed) {
+    for (size_t ei = 0; ei < parsed.size(); ++ei) {
+        const auto& e = parsed[ei];
         if (e.numel <= 0) continue;
         Bucket* target = nullptr;
         for (auto& b : buckets) {
@@ -500,7 +655,7 @@ bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1
             }
         }
         if (!target) {
-            buckets.push_back(Bucket{e.step, e.dtype_id, {}, {}, {}, {}, {}});
+            buckets.push_back(Bucket{e.step, e.dtype_id, {}, {}, {}, {}, {}, {}});
             target = &buckets.back();
         }
         target->p.push_back(e.p);
@@ -508,6 +663,7 @@ bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1
         target->v.push_back(e.v);
         target->g.push_back(e.g);
         target->numels.push_back(e.numel);
+        target->entries.push_back(ei);
     }
 
     {
@@ -522,27 +678,57 @@ bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1
         if (!written_vars.empty() && !saved_storage_readers(written_vars).empty())
             return false;
         bool any_mutated = false;
+        vector<size_t> mutated_entries;
+        auto commit_mutated_metadata = [&]() {
+            for (size_t ei : mutated_entries) {
+                auto& e = parsed[ei];
+                e.ph->record_inplace_write();
+                e.mh->record_inplace_write();
+                e.vh->record_inplace_write();
+                if (e.ch && e.c_ptr) {
+                    const double next = static_cast<double>(e.step + 1);
+                    if (e.c_is_f64) *static_cast<double*>(e.c_ptr) = next;
+                    else *static_cast<float*>(e.c_ptr) = static_cast<float>(next);
+                    e.ch->record_inplace_write();
+                }
+            }
+        };
+        auto invalidate_peer_versions = [&]() {
+            for (const auto& version : peer_versions)
+                if (version) version->externally_visible.store(true, std::memory_order_relaxed);
+        };
         for (const auto& b : buckets) {
-            // CANN aclnnApplyAdamWV2 treats step as 0-based (increments step -> step + 1 internally).
+            // CANN aclnnApplyAdamWV2 treats step as 0-based (increments step -> 1 internally).
             if (!acl_fast_fused_adamw(
                     b.p.data(), b.m.data(), b.v.data(), b.g.data(),
                     b.numels.data(), static_cast<int>(b.p.size()),
                     b.dtype_id, static_cast<float>(b.step),
                     lr, beta1, beta2, weight_decay, eps)) {
                 if (any_mutated) {
+                    commit_mutated_metadata();
+                    invalidate_peer_versions();
                     throw std::runtime_error(
                         "acl_fast_fused_adamw failed after mutating earlier parameter buckets");
                 }
                 return false;
             }
             any_mutated = true;
+            mutated_entries.insert(mutated_entries.end(), b.entries.begin(), b.entries.end());
         }
     }
     for (const auto& e : parsed) {
         e.ph->record_inplace_write();
         e.mh->record_inplace_write();
         e.vh->record_inplace_write();
+        if (e.ch && e.c_ptr) {
+            const double next = static_cast<double>(e.step + 1);
+            if (e.c_is_f64) *static_cast<double*>(e.c_ptr) = next;
+            else *static_cast<float*>(e.c_ptr) = static_cast<float>(next);
+            e.ch->record_inplace_write();
+        }
     }
+    for (const auto& version : peer_versions)
+        if (version) version->externally_visible.store(true, std::memory_order_relaxed);
     return true;
 #else
     (void)active_entries; (void)lr; (void)beta1; (void)beta2; (void)weight_decay; (void)eps;

@@ -22,31 +22,15 @@ def _validate_stack_inputs(input_tensors):
 
 
 def stack_acl_fast(input_tensors, dim):
-    """Zero-JIT ACL stack via mapped_concat under no_grad, with cached aclnnStack fallback."""
+    """Zero-JIT ACL stack through the native mapped concat operator."""
     if not input_tensors:
         raise ValueError("stack expects a non-empty list of tensors")
-    n = len(input_tensors)
-    in_shape = list(input_tensors[0].shape)
-    nd = len(in_shape)
     dim = int(dim)
-    if dim < 0:
-        dim += nd + 1
-    if dim < 0 or dim > nd:
-        raise IndexError(f"Dimension out of range (got {dim} for rank {nd})")
-    if jt.flags.no_grad:
-        # Route through native MappedConcatOp (AclExecutionRunner<ConcatOpRunner>)
-        # so arbitrary arity/axis runs with zero per-(n, dim) C++ JIT compilations.
-        _validate_stack_inputs(input_tensors)
+    try:
         return jt.core.ops.mapped_concat([t.unsqueeze(dim) for t in input_tensors], dim)
-    key = (n, dim)
-    program = _STACK_PROGRAMS.get(key)
-    if program is None:
-        if len(_STACK_PROGRAMS) >= _STACK_PROGRAM_LIMIT:
-            _STACK_PROGRAMS.clear()
-        program = acl_program("Stack", n, 1, attributes={"tensorNum": n, "dim": dim})
-        _STACK_PROGRAMS[key] = program
-    out_shape = in_shape[:dim] + [n] + in_shape[dim:]
-    return acl_emit(program, input_tensors, [input_tensors[0].dtype], [out_shape])[0]
+    except RuntimeError:
+        _validate_stack_inputs(input_tensors)
+        raise
 
 
 class StackACL(jt.Function):
@@ -58,25 +42,13 @@ class StackACL(jt.Function):
             input_tensors = list(input_tensors)
         if not isinstance(input_tensors, list):
             raise TypeError("Stack expects a list or tuple of tensors")
-        if not (-len(input_tensors) - 1 <= dim <= len(input_tensors)):
-            raise ValueError("Stack dimension is out of range")
-        for i in range(len(input_tensors)):
-            if input_tensors[i].dtype != input_tensors[0].dtype:
-                raise ValueError("All input tensors must have the same dtype")
-            if input_tensors[i].shape != input_tensors[0].shape:
-                raise ValueError("All input tensors must have the same shape")
         self.input = input_tensors
         self.dim = dim
-        input_shape = list(input_tensors[0].shape)
-        output_shape = input_shape[:dim] + [len(input_tensors)] + input_shape[dim:]
-        result = stack_cmd(
-            "Stack",
-            input_tensors,
-            output_dtypes=[input_tensors[0].dtype],
-            output_shapes=[output_shape],
-            attributes={"tensorNum": len(input_tensors), "dim": dim},
-        )[0]
-        return result
+        try:
+            return jt.core.ops.mapped_concat([t.unsqueeze(dim) for t in input_tensors], dim)
+        except RuntimeError:
+            _validate_stack_inputs(input_tensors)
+            raise
 
     def grad(self, grad_output):
         grad_inputs = self.split_grad(grad_output, self.input, self.dim)

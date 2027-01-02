@@ -738,6 +738,17 @@ namespace jittor
             const int nn = (int)nodes.size();
             const int n_in = (int)period.size();
             const int n_out = (int)odtype.size();
+            int n_streamed_in = 0;
+            for (int i = 0; i < n_in; ++i) {
+                int mode = i < (int)plan.input_mode.size() ? plan.input_mode[i]
+                    : (period[i] == 0 ? kInDense : (period[i] == 1 ? kInScalar : kInTrailingBcast));
+                if (mode == kInDense || mode == kInLargeTrailingBcast) ++n_streamed_in;
+            }
+            // dav-c220 exposes only eight VECIN/VECOUT event IDs. Three or
+            // more streamed operands/outputs therefore share one VECCALC
+            // buffer and one event pair instead of allocating 2 queues each.
+            const bool shared_streamed_in = n_streamed_in >= 3;
+            const bool shared_streamed_out = n_out >= 3;
 
             auto imode = [&](int i) -> int {
                 if (i < (int)plan.input_mode.size()) return plan.input_mode[i];
@@ -922,7 +933,7 @@ namespace jittor
                 int d = dtype_size(idtype[i]);
                 if (is_streamed(i))
                 {
-                    bytes += 2 * d;
+                    bytes += (shared_streamed_in ? 1 : 2) * d;
                     if (idtype[i] == ns_bool)
                         bytes += 2 + 4 + 1;   // half cast + float cast + uint8 bitmask (upper bound 1B/elem)
                     else if (widen && d < 4)
@@ -946,7 +957,7 @@ namespace jittor
                     continue;
                 }
                 int d = dtype_size(odtype[i]);
-                bytes += 2 * d + ((d < 4) ? 4 : 0);
+                bytes += (shared_streamed_out ? 1 : 2) * d + ((d < 4) ? 4 : 0);
             }
             bytes += (int64)n_temp * 4;
             if (n_mask > 0) bytes += (int64)n_mask * 1;  // exact is 1/8 B/elem; conservative 1B/elem
@@ -1143,9 +1154,18 @@ namespace jittor
             {
                 s << "    TPipe pipe;\n";
                 for (int i = 0; i < n_in; i++)
-                    if (is_streamed(i)) s << "    TQue<QuePosition::VECIN, 2> qi" << i << ";\n";
-                for (int i = 0; i < n_out; i++)
-                    s << "    TQue<QuePosition::VECOUT, 2> qo" << i << ";\n";
+                    if (is_streamed(i)) {
+                        if (shared_streamed_in)
+                            s << "    TBuf<QuePosition::VECCALC> bqi" << i << ";\n";
+                        else
+                            s << "    TQue<QuePosition::VECIN, 2> qi" << i << ";\n";
+                    }
+                for (int i = 0; i < n_out; i++) {
+                    if (shared_streamed_out)
+                        s << "    TBuf<QuePosition::VECCALC> bqo" << i << ";\n";
+                    else
+                        s << "    TQue<QuePosition::VECOUT, 2> qo" << i << ";\n";
+                }
                 for (int i = 0; i < n_in; i++)
                     if (!is_streamed(i)) s << "    TBuf<QuePosition::VECCALC> bp" << i << ";\n";
                 for (int i = 0; i < n_in; i++)
@@ -1189,14 +1209,24 @@ namespace jittor
 
                 // InitBuffer calls (kept in explicit integer/JT_TILE product form).
                 for (int i = 0; i < n_in; i++)
-                    if (is_streamed(i))
-                        s << "    pipe.InitBuffer(qi" << i << ", 2, JT_TILE * " << dtype_size(idtype[i]) << ");\n";
+                    if (is_streamed(i)) {
+                        if (shared_streamed_in)
+                            s << "    pipe.InitBuffer(bqi" << i << ", JT_TILE * " << dtype_size(idtype[i]) << ");\n";
+                        else
+                            s << "    pipe.InitBuffer(qi" << i << ", 2, JT_TILE * " << dtype_size(idtype[i]) << ");\n";
+                    }
                 for (int i = 0; i < n_out; i++)
                 {
-                    if (red_mode && is_red_out(i))
-                        s << "    pipe.InitBuffer(qo" << i << ", 2, " << kReduceOutChunk << " * " << dtype_size(odtype[i]) << ");\n";
-                    else
+                    if (red_mode && is_red_out(i)) {
+                        if (shared_streamed_out)
+                            s << "    pipe.InitBuffer(bqo" << i << ", " << kReduceOutChunk << " * " << dtype_size(odtype[i]) << ");\n";
+                        else
+                            s << "    pipe.InitBuffer(qo" << i << ", 2, " << kReduceOutChunk << " * " << dtype_size(odtype[i]) << ");\n";
+                    } else if (shared_streamed_out) {
+                        s << "    pipe.InitBuffer(bqo" << i << ", JT_TILE * " << dtype_size(odtype[i]) << ");\n";
+                    } else {
                         s << "    pipe.InitBuffer(qo" << i << ", 2, JT_TILE * " << dtype_size(odtype[i]) << ");\n";
+                    }
                 }
                 for (int i = 0; i < n_in; i++)
                     if (!is_streamed(i))
@@ -1318,15 +1348,34 @@ namespace jittor
                 if (need_one)
                     s << "    LocalTensor<float> one_v = bone.Get<float>();\n"
                       << "    Duplicate(one_v, 1.0f, JT_TILE);\n";
+                if (shared_streamed_in)
+                    s << "    TEventID ev_mte2_v_id = GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>();\n"
+                      << "    TEventID ev_v_mte2_id = GetTPipePtr()->AllocEventID<HardEvent::V_MTE2>();\n"
+                      << "    event_t ev_mte2_v = static_cast<event_t>(ev_mte2_v_id);\n"
+                      << "    event_t ev_v_mte2 = static_cast<event_t>(ev_v_mte2_id);\n"
+                      << "    bool v_mte2_pending = false;\n";
+                if (shared_streamed_out)
+                    s << "    TEventID ev_mte3_v_id = GetTPipePtr()->AllocEventID<HardEvent::MTE3_V>();\n"
+                      << "    TEventID ev_v_mte3_id = GetTPipePtr()->AllocEventID<HardEvent::V_MTE3>();\n"
+                      << "    event_t ev_mte3_v = static_cast<event_t>(ev_mte3_v_id);\n"
+                      << "    event_t ev_v_mte3 = static_cast<event_t>(ev_v_mte3_id);\n"
+                      << "    bool mte3_v_pending = false;\n";
                 s << "\n    for (uint32_t off = 0; off < len; off += JT_TILE) {\n"
                   << "        uint32_t cur = (len - off) < (uint32_t)JT_TILE ? (len - off) : (uint32_t)JT_TILE;\n";
+                if (shared_streamed_in)
+                    s << "        if (v_mte2_pending) WaitFlag<HardEvent::V_MTE2>(ev_v_mte2);\n";
+                if (shared_streamed_out)
+                    s << "        if (mte3_v_pending) WaitFlag<HardEvent::MTE3_V>(ev_mte3_v);\n";
                 for (int i = 0; i < n_in; i++)
                 {
                     if (!is_streamed(i)) continue;
                     const char *CT = ctype_of(idtype[i]);
                     int d = dtype_size(idtype[i]);
                     int lane = vec_lane(idtype[i]);
-                    s << "        LocalTensor<" << CT << "> xr" << i << " = qi" << i << ".AllocTensor<" << CT << ">();\n";
+                    if (shared_streamed_in)
+                        s << "        LocalTensor<" << CT << "> xr" << i << " = bqi" << i << ".Get<" << CT << ">();\n";
+                    else
+                        s << "        LocalTensor<" << CT << "> xr" << i << " = qi" << i << ".AllocTensor<" << CT << ">();\n";
                     if (imode(i) == kInDense)
                     {
                         s << "        if (cur % " << lane << " == 0) DataCopy(xr" << i << ", mi" << i << "[off], cur);\n"
@@ -1357,10 +1406,15 @@ namespace jittor
                           << "            }\n"
                           << "        }\n";
                     }
-                    s << "        qi" << i << ".EnQue(xr" << i << ");\n";
+                    if (!shared_streamed_in)
+                        s << "        qi" << i << ".EnQue(xr" << i << ");\n";
                 }
+                if (shared_streamed_in)
+                    s << "        SetFlag<HardEvent::MTE2_V>(ev_mte2_v);\n"
+                      << "        WaitFlag<HardEvent::MTE2_V>(ev_mte2_v);\n";
                 for (int i = 0; i < n_in; i++)
-                    if (is_streamed(i)) s << "        xr" << i << " = qi" << i << ".DeQue<" << ctype_of(idtype[i]) << ">();\n";
+                    if (is_streamed(i) && !shared_streamed_in)
+                        s << "        xr" << i << " = qi" << i << ".DeQue<" << ctype_of(idtype[i]) << ">();\n";
                 for (int i = 0; i < n_in; i++)
                 {
                     if (!is_streamed(i)) continue;
@@ -1375,7 +1429,10 @@ namespace jittor
                 for (int i = 0; i < n_out; i++)
                 {
                     const char *CT = ctype_of(odtype[i]);
-                    s << "        LocalTensor<" << CT << "> yr" << i << " = qo" << i << ".AllocTensor<" << CT << ">();\n";
+                    if (shared_streamed_out)
+                        s << "        LocalTensor<" << CT << "> yr" << i << " = bqo" << i << ".Get<" << CT << ">();\n";
+                    else
+                        s << "        LocalTensor<" << CT << "> yr" << i << " = qo" << i << ".AllocTensor<" << CT << ">();\n";
                     if (dtype_size(odtype[i]) < 4)
                         s << "        LocalTensor<float> y" << i << " = by" << i << ".Get<float>();\n";
                     else
@@ -1390,8 +1447,15 @@ namespace jittor
 
                 emit_node_body("        ");
 
-                for (int i = 0; i < n_in; i++)
-                    if (is_streamed(i)) s << "        qi" << i << ".FreeTensor(xr" << i << ");\n";
+                if (shared_streamed_out)
+                    s << "        SetFlag<HardEvent::V_MTE3>(ev_v_mte3);\n"
+                      << "        WaitFlag<HardEvent::V_MTE3>(ev_v_mte3);\n";
+                if (shared_streamed_in)
+                    s << "        SetFlag<HardEvent::V_MTE2>(ev_v_mte2);\n"
+                      << "        v_mte2_pending = true;\n";
+                else
+                    for (int i = 0; i < n_in; i++)
+                        if (is_streamed(i)) s << "        qi" << i << ".FreeTensor(xr" << i << ");\n";
                 for (int i = 0; i < n_out; i++)
                 {
                     const char *CT = ctype_of(odtype[i]);
@@ -1399,16 +1463,29 @@ namespace jittor
                     int d = dtype_size(odtype[i]);
                     if (d < 4)
                         s << "        Cast(yr" << i << ", y" << i << ", RoundMode::CAST_RINT, cur);\n";
-                    s << "        qo" << i << ".EnQue(yr" << i << ");\n"
-                      << "        yr" << i << " = qo" << i << ".DeQue<" << CT << ">();\n"
-                      << "        if (cur % " << lane << " == 0) DataCopy(mo" << i << "[off], yr" << i << ", cur);\n"
+                    if (!shared_streamed_out)
+                        s << "        qo" << i << ".EnQue(yr" << i << ");\n"
+                          << "        yr" << i << " = qo" << i << ".DeQue<" << CT << ">();\n";
+                    s << "        if (cur % " << lane << " == 0) DataCopy(mo" << i << "[off], yr" << i << ", cur);\n"
                       << "        else {\n"
                       << "            DataCopyExtParams ep{1, cur * " << d << ", 0, 0, 0};\n"
                       << "            DataCopyPad(mo" << i << "[off], yr" << i << ", ep);\n"
                       << "        }\n"
-                      << "        qo" << i << ".FreeTensor(yr" << i << ");\n";
+                      << (shared_streamed_out ? "" : "        qo" + S(i) + ".FreeTensor(yr" + S(i) + ");\n");
                 }
-                s << "    }\n}\n\n";
+                if (shared_streamed_out)
+                    s << "        SetFlag<HardEvent::MTE3_V>(ev_mte3_v);\n"
+                      << "        mte3_v_pending = true;\n";
+                s << "    }\n";
+                if (shared_streamed_in)
+                    s << "    if (v_mte2_pending) WaitFlag<HardEvent::V_MTE2>(ev_v_mte2);\n"
+                      << "    GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(ev_mte2_v_id);\n"
+                      << "    GetTPipePtr()->ReleaseEventID<HardEvent::V_MTE2>(ev_v_mte2_id);\n";
+                if (shared_streamed_out)
+                    s << "    if (mte3_v_pending) WaitFlag<HardEvent::MTE3_V>(ev_mte3_v);\n"
+                      << "    GetTPipePtr()->ReleaseEventID<HardEvent::MTE3_V>(ev_mte3_v_id);\n"
+                      << "    GetTPipePtr()->ReleaseEventID<HardEvent::V_MTE3>(ev_v_mte3_id);\n";
+                s << "}\n\n";
 
                 s << "extern \"C\" void jt_asc_launch(void** p, uint32_t n, uint32_t bd, void* stream)\n{\n"
                   << "    jt_asc_kernel<<<bd, nullptr, (aclrtStream)stream>>>(\n        ";
@@ -1542,6 +1619,18 @@ namespace jittor
                     s << "    LocalTensor<float> pf" << i << " = p" << i << ";\n";
             }
 
+            if (shared_streamed_in)
+                s << "    TEventID ev_mte2_v_id = GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>();\n"
+                  << "    TEventID ev_v_mte2_id = GetTPipePtr()->AllocEventID<HardEvent::V_MTE2>();\n"
+                  << "    event_t ev_mte2_v = static_cast<event_t>(ev_mte2_v_id);\n"
+                  << "    event_t ev_v_mte2 = static_cast<event_t>(ev_v_mte2_id);\n"
+                  << "    bool v_mte2_pending = false;\n";
+            if (shared_streamed_out)
+                s << "    TEventID ev_mte3_v_id = GetTPipePtr()->AllocEventID<HardEvent::MTE3_V>();\n"
+                  << "    TEventID ev_v_mte3_id = GetTPipePtr()->AllocEventID<HardEvent::V_MTE3>();\n"
+                  << "    event_t ev_mte3_v = static_cast<event_t>(ev_mte3_v_id);\n"
+                  << "    event_t ev_v_mte3 = static_cast<event_t>(ev_v_mte3_id);\n"
+                  << "    bool mte3_v_pending = false;\n";
             s << "\n    for (uint32_t rb = r_start; rb < r_end; rb += " << kReduceOutChunk << ") {\n"
               << "        uint32_t bcnt = (r_end - rb) < (uint32_t)" << kReduceOutChunk
               << " ? (r_end - rb) : (uint32_t)" << kReduceOutChunk << ";\n"
@@ -1578,6 +1667,10 @@ namespace jittor
                   << "            float tail_val" << ri << " = 0.0f;\n";
             s << "            for (uint32_t off = 0; off < width; off += JT_TILE) {\n"
               << "                uint32_t cur = (width - off) < (uint32_t)JT_TILE ? (width - off) : (uint32_t)JT_TILE;\n";
+            if (shared_streamed_in)
+                s << "                if (v_mte2_pending) WaitFlag<HardEvent::V_MTE2>(ev_v_mte2);\n";
+            if (shared_streamed_out)
+                s << "                if (mte3_v_pending) WaitFlag<HardEvent::MTE3_V>(ev_mte3_v);\n";
 
             for (int i = 0; i < n_in; i++)
             {
@@ -1585,7 +1678,10 @@ namespace jittor
                 const char *CT = ctype_of(idtype[i]);
                 int d = dtype_size(idtype[i]);
                 int lane = vec_lane(idtype[i]);
-                s << "                LocalTensor<" << CT << "> xr" << i << " = qi" << i << ".AllocTensor<" << CT << ">();\n";
+                if (shared_streamed_in)
+                    s << "                LocalTensor<" << CT << "> xr" << i << " = bqi" << i << ".Get<" << CT << ">();\n";
+                else
+                    s << "                LocalTensor<" << CT << "> xr" << i << " = qi" << i << ".AllocTensor<" << CT << ">();\n";
                 if (imode(i) == kInDense)
                 {
                     s << "                if ((row_base + off) % " << lane << " == 0 && cur % " << lane << " == 0)\n"
@@ -1617,10 +1713,14 @@ namespace jittor
                       << "                    }\n"
                       << "                }\n";
                 }
-                s << "                qi" << i << ".EnQue(xr" << i << ");\n";
+                if (!shared_streamed_in)
+                    s << "                qi" << i << ".EnQue(xr" << i << ");\n";
             }
+            if (shared_streamed_in)
+                s << "                SetFlag<HardEvent::MTE2_V>(ev_mte2_v);\n"
+                  << "                WaitFlag<HardEvent::MTE2_V>(ev_mte2_v);\n";
             for (int i = 0; i < n_in; i++)
-                if (is_streamed(i))
+                if (is_streamed(i) && !shared_streamed_in)
                     s << "                xr" << i << " = qi" << i << ".DeQue<" << ctype_of(idtype[i]) << ">();\n";
             for (int i = 0; i < n_in; i++)
             {
@@ -1637,7 +1737,10 @@ namespace jittor
             {
                 if (is_red_out(i)) continue;
                 const char *CT = ctype_of(odtype[i]);
-                s << "                LocalTensor<" << CT << "> yr" << i << " = qo" << i << ".AllocTensor<" << CT << ">();\n";
+                if (shared_streamed_out)
+                    s << "                LocalTensor<" << CT << "> yr" << i << " = bqo" << i << ".Get<" << CT << ">();\n";
+                else
+                    s << "                LocalTensor<" << CT << "> yr" << i << " = qo" << i << ".AllocTensor<" << CT << ">();\n";
                 if (dtype_size(odtype[i]) < 4)
                     s << "                LocalTensor<float> y" << i << " = by" << i << ".Get<float>();\n";
                 else
@@ -1645,6 +1748,10 @@ namespace jittor
             }
 
             emit_node_body("                ");
+
+            if (shared_streamed_out)
+                s << "                SetFlag<HardEvent::V_MTE3>(ev_v_mte3);\n"
+                  << "                WaitFlag<HardEvent::V_MTE3>(ev_v_mte3);\n";
 
             // Deduplicate identical-source ReduceSum/ReduceMax/ReduceMin reductions
             // (e.g. sibling sum(x) and mean(x) share one ReduceSum pass).
@@ -1705,8 +1812,12 @@ namespace jittor
             }
             s << "                }\n";
 
-            for (int i = 0; i < n_in; i++)
-                if (is_streamed(i)) s << "                qi" << i << ".FreeTensor(xr" << i << ");\n";
+            if (shared_streamed_in)
+                s << "                SetFlag<HardEvent::V_MTE2>(ev_v_mte2);\n"
+                  << "                v_mte2_pending = true;\n";
+            else
+                for (int i = 0; i < n_in; i++)
+                    if (is_streamed(i)) s << "                qi" << i << ".FreeTensor(xr" << i << ");\n";
             for (int i = 0; i < n_out; i++)
             {
                 if (is_red_out(i)) continue;
@@ -1715,16 +1826,21 @@ namespace jittor
                 int d = dtype_size(odtype[i]);
                 if (d < 4)
                     s << "                Cast(yr" << i << ", y" << i << ", RoundMode::CAST_RINT, cur);\n";
-                s << "                qo" << i << ".EnQue(yr" << i << ");\n"
-                  << "                yr" << i << " = qo" << i << ".DeQue<" << CT << ">();\n"
-                  << "                if ((row_base + off) % " << lane << " == 0 && cur % " << lane << " == 0)\n"
+                if (!shared_streamed_out)
+                    s << "                qo" << i << ".EnQue(yr" << i << ");\n"
+                      << "                yr" << i << " = qo" << i << ".DeQue<" << CT << ">();\n";
+                s << "                if ((row_base + off) % " << lane << " == 0 && cur % " << lane << " == 0)\n"
                   << "                    DataCopy(mo" << i << "[row_base + off], yr" << i << ", cur);\n"
                   << "                else {\n"
                   << "                    DataCopyExtParams ep{1, cur * " << d << ", 0, 0, 0};\n"
                   << "                    DataCopyPad(mo" << i << "[row_base + off], yr" << i << ", ep);\n"
                   << "                }\n"
-                  << "                qo" << i << ".FreeTensor(yr" << i << ");\n";
+                  << (shared_streamed_out ? "" : "                qo" + S(i) + ".FreeTensor(yr" + S(i) + ");\n");
             }
+
+            if (shared_streamed_out)
+                s << "                SetFlag<HardEvent::MTE3_V>(ev_mte3_v);\n"
+                  << "                mte3_v_pending = true;\n";
 
             s << "            }\n";
             // Finalize full-tile accumulators with ONE batched V_S/S_V sync.
@@ -1770,28 +1886,45 @@ namespace jittor
               << "        event_t evout = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));\n"
               << "        SetFlag<HardEvent::S_V>(evout);\n"
               << "        WaitFlag<HardEvent::S_V>(evout);\n";
+            if (shared_streamed_out)
+                s << "        WaitFlag<HardEvent::MTE3_V>(ev_mte3_v);\n";
             for (int ri = 0; ri < n_red; ri++)
             {
                 const int ro = red_outs[ri];
                 const char *red_out_ct = ctype_of(odtype[ro]);
                 const int red_out_d = dtype_size(odtype[ro]);
-                s << "        {\n"
-                  << "            LocalTensor<" << red_out_ct << "> yr" << ro << " = qo" << ro << ".AllocTensor<" << red_out_ct << ">();\n";
+                s << "        {\n";
+                if (shared_streamed_out)
+                    s << "            LocalTensor<" << red_out_ct << "> yr" << ro << " = bqo" << ro << ".Get<" << red_out_ct << ">();\n";
+                else
+                    s << "            LocalTensor<" << red_out_ct << "> yr" << ro << " = qo" << ro << ".AllocTensor<" << red_out_ct << ">();\n";
                 if (red_out_d < 4)
                     s << "            Cast(yr" << ro << ", out_f" << ri << ", RoundMode::CAST_RINT, " << kReduceOutChunk << ");\n";
                 else
                     s << "            Muls(yr" << ro << ", out_f" << ri << ", 1.0f, " << kReduceOutChunk << ");\n";
-                s << "            qo" << ro << ".EnQue(yr" << ro << ");\n"
-                  << "            yr" << ro << " = qo" << ro << ".DeQue<" << red_out_ct << ">();\n"
-                  << "            DataCopyExtParams ep{1, bcnt * " << red_out_d << ", 0, 0, 0};\n"
+                if (!shared_streamed_out)
+                    s << "            qo" << ro << ".EnQue(yr" << ro << ");\n"
+                      << "            yr" << ro << " = qo" << ro << ".DeQue<" << red_out_ct << ">();\n";
+                s << "            DataCopyExtParams ep{1, bcnt * " << red_out_d << ", 0, 0, 0};\n"
                   << "            DataCopyPad(mo" << ro << "[rb], yr" << ro << ", ep);\n"
-                  << "            qo" << ro << ".FreeTensor(yr" << ro << ");\n"
+                  << (shared_streamed_out ? "" : "            qo" + S(ro) + ".FreeTensor(yr" + S(ro) + ");\n")
                   << "        }\n";
             }
+            if (shared_streamed_out)
+                s << "        SetFlag<HardEvent::MTE3_V>(ev_mte3_v);\n";
             s << "        event_t evvs = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));\n"
               << "        SetFlag<HardEvent::V_S>(evvs);\n"
               << "        WaitFlag<HardEvent::V_S>(evvs);\n"
-              << "    }\n}\n\n";
+              << "    }\n";
+            if (shared_streamed_in)
+                s << "    if (v_mte2_pending) WaitFlag<HardEvent::V_MTE2>(ev_v_mte2);\n"
+                  << "    GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(ev_mte2_v_id);\n"
+                  << "    GetTPipePtr()->ReleaseEventID<HardEvent::V_MTE2>(ev_v_mte2_id);\n";
+            if (shared_streamed_out)
+                s << "    if (mte3_v_pending) WaitFlag<HardEvent::MTE3_V>(ev_mte3_v);\n"
+                  << "    GetTPipePtr()->ReleaseEventID<HardEvent::MTE3_V>(ev_mte3_v_id);\n"
+                  << "    GetTPipePtr()->ReleaseEventID<HardEvent::V_MTE3>(ev_v_mte3_id);\n";
+            s << "}\n\n";
 
             s << "extern \"C\" void jt_asc_launch_red(void** p, uint32_t rows, uint32_t width, uint32_t bd, void* stream)\n{\n"
               << "    jt_asc_red_kernel<<<bd, nullptr, (aclrtStream)stream>>>(\n        ";

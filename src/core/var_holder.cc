@@ -1463,11 +1463,25 @@ bool commit_shared_updates(const vector<VarHolder*>& targets,
                            const vector<VarHolder*>& sources) {
     USER_CHECK(targets.size() == sources.size())
         << "shared updates need equal target and source counts";
-    // Check the whole batch before committing any mutation. A mixed batch
-    // can then fall back without writing an earlier pair twice.
-    for (size_t i=0; i<targets.size(); ++i) {
-        Var* target = targets[i]->var;
-        Var* source = sources[i]->var;
+    if (targets.empty()) return true;
+
+    // Keep the transaction atomic. The old implementation called copy_into for
+    // every pair, which repeated the saved-reader walk over the whole fused
+    // optimizer graph. Validate and synchronize every destination first, then
+    // perform one reader walk and one metadata pass for the complete batch.
+    ExecutorEntryScope entry;
+    vector<Var*> written;
+    vector<VarPtr> held_targets, held_sources;
+    written.reserve(targets.size());
+    held_targets.reserve(targets.size());
+    held_sources.reserve(sources.size());
+    for (size_t i = 0; i < targets.size(); ++i) {
+        if (!targets[i] || !sources[i] || !targets[i]->var || !sources[i]->var)
+            return false;
+        VarHolder* target_holder = targets[i];
+        VarHolder* source_holder = sources[i];
+        Var* target = target_holder->var;
+        Var* source = source_holder->var;
         if (!target->mem_ptr || target->mem_ptr != source->mem_ptr
                 || target->allocator != source->allocator
                 || target->allocation != source->allocation
@@ -1475,9 +1489,48 @@ bool commit_shared_updates(const vector<VarHolder*>& targets,
                 || target->dtype() != source->dtype()
                 || !target->is_contiguous() || !source->is_contiguous())
             return false;
+        target->require_storage("physical storage copy");
+        source->require_storage("physical storage copy");
+        target_holder->check_inplace_autograd();
+        held_targets.emplace_back(target);
+        held_sources.emplace_back(source);
+        written.push_back(target);
     }
-    for (size_t i=0; i<targets.size(); ++i)
-        targets[i]->copy_into(sources[i], false);
+
+    for (size_t i = 0; i < targets.size(); ++i) {
+        // Validate logical aliasing before the batched reader preservation.
+        validate_logical_copy_alias(targets[i], sources[i]);
+    }
+
+    // Preserve forward values before any destination sync or conjugate-view
+    // refresh. This is one batched reader walk for the whole transaction.
+    if (any_may_have_saved_storage_readers(written)) {
+        auto readers = saved_storage_readers(written);
+        if (!readers.empty()) materialize_step_values(readers, false);
+    }
+
+    for (size_t i = 0; i < targets.size(); ++i) {
+        if (targets[i]->has_conj_in_view()) targets[i]->refresh_conj_if_stale();
+        if (sources[i]->has_conj_in_view()) sources[i]->refresh_conj_if_stale();
+        if (!targets[i]->var->is_finished()) targets[i]->sync(false, false);
+        // Conjugate refresh may replace storage. Revalidate the identity before
+        // publishing any mutation so the caller can take the ordinary fallback.
+        Var* target = targets[i]->var;
+        Var* source = sources[i]->var;
+        validate_logical_copy_alias(targets[i], sources[i]);
+        if (!target->mem_ptr || target->mem_ptr != source->mem_ptr
+                || target->allocator != source->allocator
+                || target->allocation != source->allocation
+                || target->shape != source->shape
+                || target->dtype() != source->dtype()
+                || !target->is_contiguous() || !source->is_contiguous())
+            return false;
+        if (validate_storage_copy(target, source) != StorageCopy::NoOp)
+            return false;
+    }
+
+    for (VarHolder* holder : targets)
+        holder->record_inplace_write();
     return true;
 }
 

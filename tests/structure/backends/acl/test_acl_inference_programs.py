@@ -150,21 +150,17 @@ def test_concat_inference_passes_current_inputs_and_axis_to_native_once(inferenc
     assert not hasattr(concat, "input")
 
 
-def test_concat_training_still_encodes_current_split_sizes(inference_pipeline, monkeypatch):
+def test_concat_training_routes_through_mapped_concat_without_jit(inference_pipeline, monkeypatch):
     p = inference_pipeline
     concat = p.load("concat_op").ConcatACL()
-    concat([p.Tensor((2, 3)), p.Tensor((2, 5))], 1)
     monkeypatch.setattr(p.jt.flags, "no_grad", 0)
     for left, right in ((3, 5), (7, 8)):
-        concat([p.Tensor((2, left)), p.Tensor((2, right))], 1)
-        call = p.calls[-1]
-        assert call["data"]["multi_grad"] == 1
-        assert "SplitWithSizeOpRunner" in call["cuda_grad_src"][0]
-        expected = p.load("_attributes").attribute_program(
-            "SplitWithSize", {"splitSize": [left, right], "dim": 1}, variable="op",
-        ).data
-        assert all(call["data"].get(key) == value for key, value in expected.items())
-        assert call["result_shapes"] == [(2, left + right)]
+        inputs = [p.Tensor((2, left)), p.Tensor((2, right))]
+        result = concat(inputs, 1)
+        assert p.mapped_calls[-1][0] is inputs
+        assert p.mapped_calls[-1][1] == 1
+        assert result is p.mapped_calls[-1][2]
+    assert p.calls == []
 
 
 def test_concat_inference_does_not_read_python_tensor_metadata(inference_pipeline):

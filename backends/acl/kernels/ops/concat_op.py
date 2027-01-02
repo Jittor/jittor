@@ -98,26 +98,14 @@ class ConcatACL:
         return self.execute(input_tensors, dim)
 
     def execute(self, input_tensors, dim=0):
-        if jt.flags.no_grad:
-            try:
-                return jt.core.ops.mapped_concat(input_tensors, dim)
-            except RuntimeError:
-                # Native construction checks metadata once. Revisit Python
-                # validation only to retain ValueError for malformed requests;
-                # a backend/runtime error remains the original RuntimeError.
-                _validate_concat_inputs(input_tensors, dim)
-                raise
-        dim = _validate_concat_inputs(input_tensors, dim)
-        while len(input_tensors) > _CONCAT_TRAINING_FAN_IN:
-            next_level = []
-            for start in range(0, len(input_tensors), _CONCAT_TRAINING_FAN_IN):
-                chunk = input_tensors[start:start + _CONCAT_TRAINING_FAN_IN]
-                if len(chunk) == 1:
-                    next_level.append(chunk[0])
-                else:
-                    next_level.append(self._training_concat(chunk, dim))
-            input_tensors = next_level
-        return self._training_concat(input_tensors, dim)
+        # MappedConcatOp is backed by aclnnCat and retains a native gradient.
+        # Let native construction be the hot path. Validation is only revisited
+        # after a native construction failure to preserve public ValueErrors.
+        try:
+            return jt.core.ops.mapped_concat(input_tensors, dim)
+        except RuntimeError:
+            _validate_concat_inputs(input_tensors, dim)
+            raise
 
     def _training_concat(self, input_tensors, dim):
         self.input = input_tensors

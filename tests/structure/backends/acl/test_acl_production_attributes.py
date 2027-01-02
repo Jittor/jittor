@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -182,13 +183,27 @@ def test_index_copy_emits_independent_output_and_typed_dimension(pipeline):
     assert all("attr->dim" not in call["cuda_src"] for call in calls)
 
 
-def test_concat_forward_uses_typed_data_channel(pipeline):
+def test_concat_forward_uses_zero_jit_mapped_concat(pipeline, monkeypatch):
+    load, Tensor, calls = pipeline
+    jt = sys.modules["jittor"]
+    mapped = []
+    monkeypatch.setattr(jt, "core", SimpleNamespace(
+        ops=SimpleNamespace(mapped_concat=lambda inputs, dim: mapped.append((inputs, dim)) or object())),
+        raising=False)
+    inputs = [Tensor((2, 3)), Tensor((2, 5))]
+    result = load("concat_op").ConcatACL().execute(inputs, 1)
+    assert mapped == [(inputs, 1)]
+    assert calls == []
+    assert result is not None
+
+
+def test_split_with_size_keeps_typed_data_channel(pipeline):
     load, Tensor, calls = pipeline
     data = load("_attributes").attribute_data
-    load("concat_op").ConcatACL().execute([Tensor((2, 3)), Tensor((2, 5))], 1)
-    expected = data("Concat", {"tensorNum": 2, "dim": 1})
+    x = Tensor((2, 8))
+    load("concat_op").SplitWithSizeACL().execute(x, (3, 5), 1)
+    expected = data("SplitWithSize", {"splitSize": [3, 5], "dim": 1})
     assert all(calls[-1]["data"].get(key) == value for key, value in expected.items())
-    assert "op.jt_name = \"concat\"" not in calls[-1]["cuda_src"]
 
 
 def test_grouped_add_rms_norm_uses_named_attribute_set(pipeline):
