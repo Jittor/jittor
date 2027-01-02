@@ -72,6 +72,13 @@ void maybe_install_eager_mean();
 // Shared helpers across fast modules
 extern PyObject* eager_param_type;
 bool extract_pending_host_f32(Var* v, float& out_f32);
+inline void set_runtime_no_grad_with_probe(bool& flag, bool enabled) {
+    flag = enabled;
+    if (PREDICT_BRANCH_NOT_TAKEN(
+            step_backward_probe_active_count.load(std::memory_order_relaxed) != 0)) {
+        note_step_backward_probe_no_grad_changed(enabled);
+    }
+}
 PyObject* fast_chunk_impl(PyObject* self, int64 chunks, int64 dim,
                           PyObject* tensor_type, PyObject* param_type);
 PyObject* fast_split_impl(PyObject* self, PyObject* split_size_or_sections, int64 dim,

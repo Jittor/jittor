@@ -142,6 +142,42 @@ EXTERN_LIB void register_cuda_packed_bmm_launcher(CudaPackedBmmLaunchFn fn);
 EXTERN_LIB CudaPackedBmmLaunchFn lookup_cuda_packed_bmm_launcher();
 EXTERN_LIB void register_cuda_bmm_direct_dispatch(CudaBmmDirectDispatchFn fn);
 EXTERN_LIB CudaBmmDirectDispatchFn lookup_cuda_bmm_direct_dispatch();
+
+// Direct-exec hooks for ACL eager matmul/linear/telemetry & optim dispatch.
+// Registered by backends/acl/kernels/native/acl_eager_*_dispatch.cc on ACL builds
+// so src/bindings/pyjt/ carries zero ACL kernel implementation or CANN headers.
+struct AclEagerMatmulHooks {
+    PyObject* (*matmul_py)(PyObject*, PyObject*, bool, bool, bool) = nullptr;
+    PyObject* (*matmul_fast)(PyObject*, PyObject*, bool, PyObject*) = nullptr;
+    PyObject* (*linear_dispatch)(PyObject*, PyObject*, PyObject*, bool) = nullptr;
+    int64 (*adamw_graph_desc_count)() = nullptr;
+    vector<int64> (*conv_bn_launch_counts)() = nullptr;
+    vector<int64> (*training_resize_launch_counts)() = nullptr;
+    vector<int64> (*workspace_stats)() = nullptr;
+    PyObject* (*extract_linear_ce_inputs)(PyObject*) = nullptr;
+};
+struct AclEagerOptimHooks {
+    bool (*try_fused_adamw)(PyObject*, double, double, double, double, double) = nullptr;
+    PyObject* (*try_clip_grad_norm)(PyObject*, double, double, PyObject*) = nullptr;
+};
+EXTERN_LIB void register_acl_eager_matmul_hooks(const AclEagerMatmulHooks* hooks);
+EXTERN_LIB const AclEagerMatmulHooks* lookup_acl_eager_matmul_hooks();
+EXTERN_LIB void register_acl_eager_optim_hooks(const AclEagerOptimHooks* hooks);
+EXTERN_LIB const AclEagerOptimHooks* lookup_acl_eager_optim_hooks();
+
+// Direct-exec hooks for CUDA eager AdamW, clip_grad_norm, and fast-ops counters.
+// Registered by backends/cuda/ops/optim_eager_{adamw,clip}.cc on CUDA builds.
+struct CudaEagerAdamwHooks {
+    bool (*try_fused_adamw)(PyObject*, double, double, double, double, double, bool, bool) = nullptr;
+    uint64 (*slice_write_vec16_count)() = nullptr;
+    int (*scratch_wait_event_count)() = nullptr;
+};
+using CudaEagerClipGradNormFn = PyObject* (*)(
+    PyObject*, double, double, PyObject*, double);
+EXTERN_LIB void register_cuda_eager_adamw_hooks(const CudaEagerAdamwHooks* hooks);
+EXTERN_LIB const CudaEagerAdamwHooks* lookup_cuda_eager_adamw_hooks();
+EXTERN_LIB void register_cuda_eager_clip_grad_norm(CudaEagerClipGradNormFn fn);
+EXTERN_LIB CudaEagerClipGradNormFn lookup_cuda_eager_clip_grad_norm();
 EXTERN_LIB vector<string> backend_dtype_mask_names(uint32_t dtype_mask);
 
 class RegisterBackendOp {

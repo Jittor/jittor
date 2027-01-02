@@ -111,6 +111,8 @@ inline bool dsize_1_2_4_8(const Var* v) {
 void register_elementwise_ops();
 void register_nn_ops();
 void register_optim_ops();
+void register_optim_eager_adamw();
+void register_optim_eager_clip();
 void register_reduce_scan_ops();
 void register_sorting_ops();
 void register_indexing_ops();

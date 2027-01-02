@@ -76,7 +76,9 @@ include backends/acl/kernels/ascendc/gdn_decode.cpp
 include backends/acl/kernels/ascendc/gdn_prefill_v2.cpp
 include backends/acl/kernels/ascendc/moe_gated_shared.cpp
 include backends/acl/kernels/ascendc/vit_rope_pad.cpp
+include backends/acl/kernels/native/acl_eager_matmul_dispatch.cc
 include backends/acl/kernels/native/acl_eager_ops.cc
+include backends/acl/kernels/native/acl_eager_optim_dispatch.cc
 include backends/acl/kernels/native/adamw_op_acl.cc
 include backends/acl/kernels/native/arg_reduce_op_acl.cc
 include backends/acl/kernels/native/base_op_acl.cc
@@ -423,6 +425,9 @@ include backends/cuda/ops/optim/fast_multi_tensor_clip_scale_op.h
 include backends/cuda/ops/optim/fast_multi_tensor_l2_norm_op.cc
 include backends/cuda/ops/optim/fast_multi_tensor_l2_norm_op.h
 include backends/cuda/ops/optim/optim_dispatch.cc
+include backends/cuda/ops/optim_eager_adamw.cc
+include backends/cuda/ops/optim_eager_clip.cc
+include backends/cuda/ops/optim_eager_common.h
 include backends/cuda/ops/reduce_scan/fast_arg_reduce_op.cc
 include backends/cuda/ops/reduce_scan/fast_arg_reduce_op.h
 include backends/cuda/ops/reduce_scan/fast_count_nonzero_op.cc
@@ -1601,12 +1606,12 @@ include src/bindings/pyjt/dlpack.cc
 include src/bindings/pyjt/dlpack.h
 include src/bindings/pyjt/dlpack_api.h
 include src/bindings/pyjt/fast/py_fast_accessors_optim.cc
-include src/bindings/pyjt/fast/py_fast_acl_eager.cc
 include src/bindings/pyjt/fast/py_fast_arithmetic_views.cc
 include src/bindings/pyjt/fast/py_fast_cuda_eager_decode.cc
 include src/bindings/pyjt/fast/py_fast_data_alias.cc
 include src/bindings/pyjt/fast/py_fast_gather_dispatch.cc
 include src/bindings/pyjt/fast/py_fast_gather_dispatch.h
+include src/bindings/pyjt/fast/py_fast_grad_mode.cc
 include src/bindings/pyjt/fast/py_fast_indexing_rope.cc
 include src/bindings/pyjt/fast/py_fast_internal.h
 include src/bindings/pyjt/fast/py_fast_nvrtc_cublas.cc
