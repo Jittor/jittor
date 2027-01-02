@@ -652,21 +652,16 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
             builtin_cuda = getattr(fused_impl, "_builtin_cuda_fused_adamw_identity", None) is fused_impl
             torch_foreach = builtin_cuda and fused is not True
             lr_arg = lr
-            if (not coupled and not step_capture.active() and not step_capture.tracing()
-                    and not isinstance(lr_arg, jt.Var) and _eager_cuda_adamw_writers_intact(active)):
-                with jt.no_grad():
-                    if builtin_cuda or getattr(fused_impl, "_is_builtin_cuda_fused_adamw", False):
-                        eager = jt.core._try_cuda_eager_fused_adamw(
-                            active, float(lr), float(b0), float(b1), float(weight_decay), float(eps), torch_foreach)
-                    else:
-                        acl = getattr(jt.core, "_try_acl_eager_fused_adamw", None)
-                        eager = (acl and getattr(fused_impl, "_is_builtin_acl_fused_adamw", False)
-                                 and acl(active, float(lr), float(b0), float(b1), float(weight_decay), float(eps)))
-                    if eager:
-                        if count_decay:
-                            for p, _, _, _, _ in active:
-                                p._bump_inplace_version()
-                        continue
+            eager_adamw = getattr(jt.core, "_try_eager_fused_adamw", None)
+            if (eager_adamw is not None and not coupled
+                    and not step_capture.active() and not step_capture.tracing()
+                    and not isinstance(lr_arg, jt.Var) and _eager_cuda_adamw_writers_intact(active)
+                    and eager_adamw(active, float(lr), float(b0), float(b1),
+                                    float(weight_decay), float(eps), torch_foreach, False, fused_impl)):
+                if count_decay:
+                    for p, _, _, _, _ in active:
+                        p._bump_inplace_version()
+                continue
             if step_capture.active():   # a replay advances these without step()
                 if coupled:
                     step_capture.guard(lambda g=pg: bool(g.get("maximize")))

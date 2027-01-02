@@ -2584,7 +2584,7 @@ _DEVICE_INDEXED = {}
 def _clear_device_singletons():
     global _DEVICE_SINGLETON_CLS, _DEVICE_CPU, _DEVICE_META
     global _PREFLIGHT_ACTIVE_CACHE, _FAST_DATA_VIEW_CLS, _FAST_DATA_OWNER_PROP, _FAST_DATA_0D_PROP
-    global _DETACH_CACHE_JT, _DETACH_CACHE_NATIVE, _DETACH_CACHE_STOP_ALWAYS, _EAGER_CUDA_NORM_FN
+    global _DETACH_CACHE_JT, _DETACH_CACHE_NATIVE, _DETACH_CACHE_STOP_ALWAYS, _EAGER_NORM_FN
     _DEVICE_SINGLETON_CLS = None
     _DEVICE_CPU = None
     _DEVICE_META = None
@@ -2596,7 +2596,7 @@ def _clear_device_singletons():
     _DETACH_CACHE_JT = None
     _DETACH_CACHE_NATIVE = None
     _DETACH_CACHE_STOP_ALWAYS = False
-    _EAGER_CUDA_NORM_FN = None
+    _EAGER_NORM_FN = None
     from .autograd_api import _clear_autograd_state_cache
     _clear_autograd_state_cache()
 
@@ -5266,7 +5266,7 @@ def _api_log1p_(self):
                preserve_storage=True)
 
 
-_EAGER_CUDA_NORM_FN = None
+_EAGER_NORM_FN = None
 
 
 def _var_norm(self, p="fro", dim=None, keepdims=None, *rest,
@@ -5282,11 +5282,11 @@ def _var_norm(self, p="fro", dim=None, keepdims=None, *rest,
             and self.numel() > 0 and self._storage_is_contiguous()):
         dt_name = _jittor_dtype_name(self.dtype)
         if dt_name == "float32" or dt_name == "float64":
-            global _EAGER_CUDA_NORM_FN
-            eager = _EAGER_CUDA_NORM_FN
+            global _EAGER_NORM_FN
+            eager = _EAGER_NORM_FN
             if eager is None:
-                eager = getattr(_owner.jt.core, "_try_cuda_eager_clip_grad_norm", False)
-                _EAGER_CUDA_NORM_FN = eager
+                eager = getattr(_owner.jt.core, "_try_eager_clip_grad_norm", False)
+                _EAGER_NORM_FN = eager
             if eager:
                 src = self
                 if dt_name == "float64":

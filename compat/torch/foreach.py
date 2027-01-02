@@ -601,7 +601,7 @@ def _foreach_addcdiv_(self, tensor1, tensor2, value=1):
 
 
 _MT_NORM_OP = None
-_EAGER_CUDA_NORM = None
+_EAGER_NORM = None
 _MT_NORM_DTYPES = frozenset(("float32", "float16", "bfloat16", "float64"))
 
 _FOREACH_NORM_SAFE_CONVERT = {
@@ -648,11 +648,11 @@ def _foreach_norm(self, ord=2, dtype=None):
             and (jt.flags.no_grad or all(not t.requires_grad for t in items))):
         if req_dt is None or req_dt in _MT_NORM_DTYPES:
             from jittor.linalg.norms import resolve_widen_f64_source
-            global _MT_NORM_OP, _EAGER_CUDA_NORM
-            eager = _EAGER_CUDA_NORM
+            global _MT_NORM_OP, _EAGER_NORM
+            eager = _EAGER_NORM
             if eager is None:
-                eager = getattr(jt.core, "_try_cuda_eager_clip_grad_norm", False)
-                _EAGER_CUDA_NORM = eager
+                eager = getattr(jt.core, "_try_eager_clip_grad_norm", False)
+                _EAGER_NORM = eager
             mt = _MT_NORM_OP
             if mt is None:
                 from jittor._runtime.dispatch import backend_op

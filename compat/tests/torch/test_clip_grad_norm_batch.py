@@ -172,3 +172,73 @@ def test_clip_overlapping_dlpack_gradients(order, expected, strict):
         for i in (0, 4):
             reference[i:i + 2048] *= limit / (expected + 1e-6)
         np.testing.assert_allclose(owner.cpu().numpy(), reference, rtol=1e-6)
+
+
+def test_unified_eager_adamw_and_clip_reject_proxy_and_dispatch_mode(device):
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from jittor._runtime.dispatch import override_kernel
+    from jittor.backends.cuda.kernels.optim import fused_adamw_cuda
+    from jittor.optim.algorithms import adam as native_adam
+
+    class _ProxyProvider:
+        def __init__(self, target):
+            self._target = target
+            self.calls = 0
+
+        def __getattr__(self, name):
+            return getattr(self._target, name)
+
+        def __call__(self, *args, **kwargs):
+            self.calls += 1
+            return self._target(*args, **kwargs)
+
+    class _NoopDispatchMode(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            return func(*args, **(kwargs or {}))
+
+    p = torch.nn.Parameter(torch.tensor([3.0, 4.0], dtype=torch.float32, device=device))
+    g = torch.tensor([0.6, 0.8], dtype=torch.float32, device=device)
+    opt = torch.optim.AdamW([p], lr=1e-2, weight_decay=0.01)
+    p.grad = g
+    opt.step()
+    jt.sync_all(True)
+    state = opt.state[p]
+    entries = [(p, state["exp_avg"], state["exp_avg_sq"], g, 1)]
+
+    is_acl = (jt.core.dispatch_context([p])[0] == "acl")
+    builtin = (
+        native_adam._acl_fused_adamw_updates
+        if is_acl
+        else fused_adamw_cuda._cuda_fused_adamw_updates
+    )
+    assert (
+        native_adam._acl_fused_adamw_updates._builtin_acl_fused_adamw_identity
+        is native_adam._acl_fused_adamw_updates
+    )
+    proxy = _ProxyProvider(builtin)
+
+    with torch.no_grad():
+        if device != "cpu" and not jt.compiler.has_rocm:
+            assert jt.core._try_eager_fused_adamw(
+                entries, 1e-2, 0.9, 0.999, 0.01, 1e-8, False, False, builtin)
+            assert jt.core._try_eager_clip_grad_norm(
+                [g], 2.5, 1e-6, type(g), 2.0) is not None
+
+        assert not jt.core._try_eager_fused_adamw(
+            entries, 1e-2, 0.9, 0.999, 0.01, 1e-8, False, False, proxy)
+
+        with _NoopDispatchMode():
+            assert not jt.core._try_eager_fused_adamw(
+                entries, 1e-2, 0.9, 0.999, 0.01, 1e-8, False, False, builtin)
+            assert jt.core._try_eager_clip_grad_norm(
+                [g], 2.5, 1e-6, type(g), 2.0) is None
+
+    if device != "cpu" and not jt.compiler.has_rocm:
+        backend_name = "acl" if is_acl else "cuda"
+        supports_fn = native_adam._supports_acl_fused_adamw if is_acl else fused_adamw_cuda._supports
+        with override_kernel("optim.adamw_fused", backend_name, proxy, supports=supports_fn):
+            p.grad = torch.tensor([0.6, 0.8], dtype=torch.float32, device=device)
+            jt.sync_all(True)
+            opt.step()
+            jt.sync_all(True)
+        assert proxy.calls == 1
