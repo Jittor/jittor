@@ -335,7 +335,27 @@ class _ModuleVars(MutableMapping):
         return owner
 
     def _entries(self):
-        return self._module()._named_vars(self._kind, recurse=False, remove_duplicate=False)
+        owner = self._module()
+        entries = owner._named_vars(self._kind, recurse=False, remove_duplicate=False)
+        if self._kind == "buffers":
+            attrs = vars(owner)
+            buffer_names = attrs.get("_buffer_names")
+            if buffer_names and any(name in attrs and attrs[name] is None for name in buffer_names):
+                entry_map = dict(entries)
+                ordered = []
+                seen = set()
+                for name in attrs:
+                    if name in entry_map:
+                        ordered.append((name, entry_map[name]))
+                        seen.add(name)
+                    elif name in buffer_names and attrs[name] is None:
+                        ordered.append((name, None))
+                        seen.add(name)
+                for name, value in entries:
+                    if name not in seen:
+                        ordered.append((name, value))
+                return ordered
+        return entries
 
     def __iter__(self):
         return iter(tuple(name for name, _ in self._entries()))
