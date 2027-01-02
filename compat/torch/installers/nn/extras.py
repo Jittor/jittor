@@ -818,7 +818,13 @@ def _install_nn_extras(nn, registry=None):
         if _dc is not None and not getattr(_dc, "_torch_inplace_patched", False):
             _dc.__init__ = _extra_api._dropout_init
             _dc.execute = _extra_api._dropout_execute
+            _dc.extra_repr = _extra_api._dropout_extra_repr
             _dc._torch_inplace_patched = True
+    for _dn in ("Dropout1d", "Dropout3d", "AlphaDropout"):
+        _dc = getattr(nn, _dn, None)
+        if _dc is not None:
+            _dc.__init__ = _extra_api._dropout_init
+            _dc.extra_repr = _extra_api._dropout_extra_repr
 
     # jittor names several activation/layer classes lowercase or snake_case
     # (nn.ReLU.__name__ == 'relu'); torch code and mmcv's registry key layers by

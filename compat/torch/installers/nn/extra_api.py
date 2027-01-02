@@ -1327,11 +1327,19 @@ def _dropout_probability(p, *, initializing=False):
     return float(p)
 
 
-def _dropout_init(self, p=0.5, inplace=False, *, is_train=True):
+def _dropout_init(self, p=0.5, inplace=False):
     nn.Module.__init__(self)
-    self.p = _dropout_probability(p, initializing=True)
-    self.inplace = bool(inplace)
-    self.is_train = is_train
+    _dropout_probability(p, initializing=True)
+    self.p = p
+    self.inplace = inplace
+    self.is_train = True
+
+
+_dropout_init.__qualname__ = "_DropoutNd.__init__"
+
+
+def _dropout_extra_repr(self):
+    return f"p={self.p}, inplace={self.inplace}"
 
 
 def _check_dropout_input(input, p, training, inplace):

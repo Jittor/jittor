@@ -12,6 +12,9 @@ class Dropout(jt.Module):
         self.is_train = is_train
         self.inplace = bool(inplace)
 
+    def extra_repr(self):
+        return f"p={self.p}, inplace={self.inplace}"
+
     def execute(self, input):
         if not self.is_train or self.p == 0:
             return input
@@ -28,6 +31,9 @@ class Dropout2d(jt.Module):
         self.p = p
         self.is_train = is_train
         self.inplace = bool(inplace)
+
+    def extra_repr(self):
+        return f"p={self.p}, inplace={self.inplace}"
 
     def execute(self, input):
         out = jt.nn.dropout2d(input, self.p, self.is_train)
