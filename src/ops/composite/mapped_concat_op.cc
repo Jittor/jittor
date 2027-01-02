@@ -7,18 +7,20 @@
 #include "core/var.h"
 #include "runtime/dispatch_context.h"
 #include "runtime/device.h"
+#include "core/var_slices.h"
+#include "ops/op_register.h"
 #include <limits>
 
 namespace jittor {
 
 #ifndef JIT
 
-DECLARE_RUNTIME_FLAG(bool, no_grad);
+static auto make_getitem = op_constructor<VarPtr, Var*, VarSlices&&>("getitem");
+static auto make_empty = op_constructor<VarPtr, NanoVector, NanoString>("empty");
 
 MappedConcatOp::MappedConcatOp(vector<Var*>&& tensors, int dim)
     : tensors(tensors), dim(dim) {
     // The generated constructor still reads its argument to add graph edges.
-    USER_CHECK(runtime_flag_no_grad()) << "mapped_concat requires no_grad; training is unsupported";
     USER_CHECK(!this->tensors.empty()) << "mapped_concat requires at least one input";
     auto dtype = this->tensors[0]->dtype();
     for (auto* value : this->tensors)
@@ -35,8 +37,23 @@ MappedConcatOp::MappedConcatOp(vector<Var*>&& tensors, int dim)
 }
 
 VarPtr MappedConcatOp::grad(Var* out, Var* dout, Var* v, int v_index) {
-    USER_ERROR << "mapped_concat is inference-only and has no backward";
-    return nullptr;
+    if (v->is_stop_grad()) return nullptr;
+    USER_CHECK(v_index >= 0 && v_index < (int)tensors.size())
+        << "mapped_concat gradient input index out of range";
+    const int rank = tensors[0]->shape.size();
+    int axis = dim < 0 ? dim + rank : dim;
+    USER_CHECK(axis >= 0 && axis < rank) << "mapped_concat dim out of range";
+    int64 offset = 0;
+    for (int i = 0; i < v_index; ++i)
+        offset += tensors[i]->shape[axis];
+    VarSlices slices(rank);
+    for (int d = 0; d < rank; ++d)
+        slices.slices[d].slice = Slice{0, 0, 1, 1 | 2 | 4};
+    const int64 extent = v->shape[axis];
+    if (extent == 0)
+        return make_empty(v->shape, dout->dtype());
+    slices.slices[axis].slice = Slice{offset, offset + extent, 1, 0};
+    return make_getitem(dout, move(slices));
 }
 
 void MappedConcatOp::infer_shape() {

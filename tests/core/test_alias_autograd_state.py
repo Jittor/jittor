@@ -391,3 +391,31 @@ def test_step_reader_preservation_crosses_large_alias_sets(alias_count):
         assert_device(gradient)
         np.testing.assert_allclose(gradient.numpy(), np.exp([1.1, 1.2]),
                                    rtol=2e-6, atol=2e-7)
+
+
+def test_shared_update_batch_scales_linearly_at_1350_targets():
+    import statistics
+    import time
+
+    with policy_scope(EXPLICIT_REQUIRES_GRAD):
+        source = jt.array(np.array([1.0], dtype="float32"))
+        source.requires_grad = True
+        source.sync()
+        with jt.no_grad():
+            jt.core._commit_shared_updates([source], [source])
+
+            def measure(count):
+                targets = [source] * count
+                sources = [source] * count
+                samples = []
+                for _ in range(5):
+                    started = time.perf_counter()
+                    assert jt.core._commit_shared_updates(targets, sources)
+                    samples.append(time.perf_counter() - started)
+                return statistics.median(samples)
+
+            before = source._autograd_version()
+            small = measure(150)
+            large = measure(1350)
+        assert large / max(small, 1e-9) < 20.0
+        assert source._autograd_version() == before + 5 * (150 + 1350)
