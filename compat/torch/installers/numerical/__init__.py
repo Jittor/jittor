@@ -1112,7 +1112,7 @@ register_fidelity(
     "CPU tensors; device, layout, dtype, and out semantics are not implemented",
 )
 
-from .linalg import kron
+from .linalg import _kron_method, kron
 
 register_fidelity(
     "torch.kron",
@@ -1603,7 +1603,8 @@ def install(ctx):
     _bind_missing(g, "trace", trace); Var.trace = _trace_impl
     _bind_missing(g, "diag_embed", diag_embed); Var.diag_embed = _diag_embed_impl
     _bind_missing(g, "diagflat", diagflat)
-    g.kron = kron; Var.kron = kron
+    g.kron = kron
+    Var.kron = _kron_method
     _bind_missing(g, "vander", vander)
     _bind_missing(g, "logcumsumexp", logcumsumexp); Var.logcumsumexp = _logcumsumexp_impl
     g.tensordot = tensordot
