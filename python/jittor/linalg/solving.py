@@ -415,7 +415,7 @@ class _Det(Function):
         if res is not None:
             self.d = res
             return self.d
-        x_s = xt.shape[:-2]
+        x_s = list(xt.shape[:-2])
         if len(xt.shape) == 2:
             x_s.append(1)
         self.d = jt.numpy_code([x_s], [xt.dtype], [xt], _det_forward)[0]
@@ -515,7 +515,7 @@ class _Slogdet(Function):
         if res is not None:
             self.sign, self.logabs = res
             return self.sign, self.logabs
-        det_s = xt.shape[:-2]
+        det_s = list(xt.shape[:-2])
         if len(det_s) == 0:
             det_s.append(1)
         from jittor._core.dtypes import dtype_name as _dtype_name
