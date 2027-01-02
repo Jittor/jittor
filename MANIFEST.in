@@ -362,6 +362,14 @@ include backends/cuda/ops/cuda_decode_eager_ops.cc
 include backends/cuda/ops/cuda_decode_scalar_dag.cc
 include backends/cuda/ops/cuda_decode_sdpa_scatter.cc
 include backends/cuda/ops/cuda_inplace_ops.cc
+include backends/cuda/ops/cuda_module_conv_dispatch.cc
+include backends/cuda/ops/cuda_module_conv_transpose_dispatch.cc
+include backends/cuda/ops/cuda_module_dispatch_common.h
+include backends/cuda/ops/cuda_module_linear_dispatch.cc
+include backends/cuda/ops/cuda_module_lt_linear_dispatch.cc
+include backends/cuda/ops/cuda_module_mlp_act_dispatch.cc
+include backends/cuda/ops/cuda_module_norm_dispatch.cc
+include backends/cuda/ops/cuda_module_rms_norm_dispatch.cc
 include backends/cuda/ops/cuda_ops_dispatch.cc
 include backends/cuda/ops/dispatch_common.h
 include backends/cuda/ops/elementwise/elementwise_dispatch.cc
@@ -1651,6 +1659,8 @@ include src/bindings/pyjt/py_matmul.cc
 include src/bindings/pyjt/py_matmul.h
 include src/bindings/pyjt/py_module_call.cc
 include src/bindings/pyjt/py_module_call.h
+include src/bindings/pyjt/py_module_call_hooks.cc
+include src/bindings/pyjt/py_module_call_hooks.h
 include src/bindings/pyjt/py_module_call_rocm.cc
 include src/bindings/pyjt/py_module_call_rocm.h
 include src/bindings/pyjt/py_obj_holder.h
