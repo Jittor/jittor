@@ -394,20 +394,14 @@ def _make_unary_foreach_inplace(name):
 
 def _apply_binary_op(torch_mod, name, left, right, alpha=None):
     if name == "add":
-        if alpha is not None and alpha != 1:
-            return left + right * alpha
-        return left + right
+        return left + right * alpha if (alpha is not None and alpha != 1) else left + right
     if name == "sub":
-        if alpha is not None and alpha != 1:
-            return left - right * alpha
-        return left - right
+        return left - right * alpha if (alpha is not None and alpha != 1) else left - right
     if name == "mul":
         return left * right
     if name == "div":
         return left / right
     if name == "pow":
-        if isinstance(left, jt.Var):
-            return torch_mod.pow(left, right)
         return torch_mod.pow(left, right)
     if name == "maximum":
         return torch_mod.maximum(left, right)
@@ -420,16 +414,73 @@ def _apply_binary_op(torch_mod, name, left, right, alpha=None):
     raise NotImplementedError("_foreach_%s is not supported" % name)
 
 
-def _foreach_add(self, other, *, alpha=1):
+_UNSET = object()
+
+def _is_scalar_arg(v):
+    return isinstance(v, _numbers.Number) or (isinstance(v, jt.Var) and v.ndim == 0 and not v.requires_grad)
+
+def _unpack_scalar_tensor(op_name, items, t):
+    if t.ndim != 1:
+        raise RuntimeError("Expected packed scalar Tensor to be of dimension 1. Got %d instead." % t.ndim)
+    if t.shape[0] != len(items):
+        raise RuntimeError("%s: length mismatch (%d vs %d)" % (op_name, len(items), t.shape[0]))
+    return [t[i] for i in range(len(items))]
+
+def _resolve_binary_operand(op_name, other, scalar, scalars, alpha=_UNSET, allow_alpha=False):
+    if (other is not _UNSET) + (scalar is not _UNSET) + (scalars is not _UNSET) != 1:
+        raise TypeError("%s() requires exactly one of other, scalar, or scalars" % op_name)
+    if scalar is not _UNSET:
+        if allow_alpha and alpha is not _UNSET:
+            raise TypeError("%s() does not accept 'alpha' with 'scalar'" % op_name)
+        if not _is_scalar_arg(scalar):
+            raise TypeError("%s(): 'scalar' must be a number or detached 0-D Tensor" % op_name)
+        return scalar, 1
+    if scalars is not _UNSET:
+        if allow_alpha and alpha is not _UNSET:
+            raise TypeError("%s() does not accept 'alpha' with 'scalars'" % op_name)
+        if not isinstance(scalars, (list, tuple)) or not all(isinstance(v, _numbers.Number) for v in scalars):
+            raise TypeError("%s(): 'scalars' must be a list or tuple of numbers" % op_name)
+        return scalars, 1
+    return other, (1 if alpha is _UNSET else alpha)
+
+def _resolve_ternary_scale(op_name, items, args, value, scalars):
+    if len(args) > 1 or bool(args) + (value is not _UNSET) + (scalars is not _UNSET) > 1:
+        raise TypeError("%s() received invalid scale arguments" % op_name)
+    if args:
+        return _unpack_scalar_tensor(op_name, items, args[0]) if isinstance(args[0], jt.Var) else _broadcast_other(items, args[0], op_name)
+    if scalars is not _UNSET:
+        if isinstance(scalars, jt.Var):
+            return _unpack_scalar_tensor(op_name, items, scalars)
+        if not isinstance(scalars, (list, tuple)) or not all(isinstance(v, _numbers.Number) for v in scalars):
+            raise TypeError("%s(): 'scalars' must be numbers or a 1-D Tensor" % op_name)
+        return _broadcast_other(items, scalars, op_name)
+    if value is _UNSET:
+        return [1] * len(items)
+    if not _is_scalar_arg(value):
+        raise TypeError("%s(): 'value' must be a number or detached 0-D Tensor" % op_name)
+    return [value] * len(items)
+
+def _resolve_lerp_weight(op_name, items, weight, weights):
+    if (weight is not _UNSET) == (weights is not _UNSET):
+        raise TypeError("%s() requires exactly one of 'weight' or 'weights'" % op_name)
+    if weights is not _UNSET:
+        if not isinstance(weights, (list, tuple)) or not all(isinstance(v, jt.Var) for v in weights):
+            raise TypeError("%s(): 'weights' must be a list or tuple of Tensors" % op_name)
+        return _broadcast_other(items, weights, op_name)
+    return _broadcast_other(items, weight, op_name)
+
+
+def _foreach_add(self, other=_UNSET, *, alpha=_UNSET, scalar=_UNSET, scalars=_UNSET):
     items = _validate_tensor_list(self, "_foreach_add")
+    other, alpha = _resolve_binary_operand("_foreach_add", other, scalar, scalars, alpha, True)
     others = _broadcast_other(items, other, "_foreach_add")
     torch_mod = compatibility_owner(jt)
-    return tuple(_apply_binary_op(torch_mod, "add", a, b, alpha=alpha)
-                 for a, b in zip(items, others))
+    return tuple(_apply_binary_op(torch_mod, "add", a, b, alpha=alpha) for a, b in zip(items, others))
 
 
-def _foreach_add_(self, other, *, alpha=1):
+def _foreach_add_(self, other=_UNSET, *, alpha=_UNSET, scalar=_UNSET, scalars=_UNSET):
     items = _validate_tensor_list(self, "_foreach_add_")
+    other, alpha = _resolve_binary_operand("_foreach_add_", other, scalar, scalars, alpha, allow_alpha=True)
     others = _broadcast_other(items, other, "_foreach_add_")
     # Reciprocal updates must stage both reads. For a pair of plain CUDA
     # FP32 tensors the two sums are identical, so both copies can consume
@@ -456,16 +507,17 @@ def _foreach_add_(self, other, *, alpha=1):
     return _foreach_inplace("add", items, others, alpha=alpha)
 
 
-def _foreach_sub(self, other, *, alpha=1):
+def _foreach_sub(self, other=_UNSET, *, alpha=_UNSET, scalar=_UNSET, scalars=_UNSET):
     items = _validate_tensor_list(self, "_foreach_sub")
+    other, alpha = _resolve_binary_operand("_foreach_sub", other, scalar, scalars, alpha, True)
     others = _broadcast_other(items, other, "_foreach_sub")
     torch_mod = compatibility_owner(jt)
-    return tuple(_apply_binary_op(torch_mod, "sub", a, b, alpha=alpha)
-                 for a, b in zip(items, others))
+    return tuple(_apply_binary_op(torch_mod, "sub", a, b, alpha=alpha) for a, b in zip(items, others))
 
 
-def _foreach_sub_(self, other, *, alpha=1):
+def _foreach_sub_(self, other=_UNSET, *, alpha=_UNSET, scalar=_UNSET, scalars=_UNSET):
     items = _validate_tensor_list(self, "_foreach_sub_")
+    other, alpha = _resolve_binary_operand("_foreach_sub_", other, scalar, scalars, alpha, allow_alpha=True)
     others = _broadcast_other(items, other, "_foreach_sub_")
     return _foreach_inplace("sub", items, others, alpha=alpha)
 
@@ -490,12 +542,12 @@ def _foreach_pow_(self, exponent):
 def _make_binary_foreach(name):
     op_name = "_foreach_" + name
 
-    def _foreach_bin(self, other):
+    def _foreach_bin(self, other=_UNSET, *, scalar=_UNSET, scalars=_UNSET):
         items = _validate_tensor_list(self, op_name)
+        other, _ = _resolve_binary_operand(op_name, other, scalar, scalars)
         others = _broadcast_other(items, other, op_name)
         torch_mod = compatibility_owner(jt)
-        return tuple(_apply_binary_op(torch_mod, name, a, b)
-                     for a, b in zip(items, others))
+        return tuple(_apply_binary_op(torch_mod, name, a, b) for a, b in zip(items, others))
 
     _foreach_bin.__name__ = op_name
     _foreach_bin.__qualname__ = op_name
@@ -505,8 +557,9 @@ def _make_binary_foreach(name):
 def _make_binary_foreach_inplace(name):
     op_name = "_foreach_" + name + "_"
 
-    def _foreach_bin_(self, other):
+    def _foreach_bin_(self, other=_UNSET, *, scalar=_UNSET, scalars=_UNSET):
         items = _validate_tensor_list(self, op_name)
+        other, _ = _resolve_binary_operand(op_name, other, scalar, scalars)
         others = _broadcast_other(items, other, op_name)
         return _foreach_inplace(name, items, others)
 
@@ -515,50 +568,47 @@ def _make_binary_foreach_inplace(name):
     return _foreach_bin_
 
 
-def _foreach_lerp(self, tensors1, weight):
+def _foreach_lerp(self, tensors1, weight=_UNSET, *, weights=_UNSET):
     items = _validate_tensor_list(self, "_foreach_lerp")
     t1 = _broadcast_other(items, tensors1, "_foreach_lerp")
-    w = _broadcast_other(items, weight, "_foreach_lerp")
+    w = _resolve_lerp_weight("_foreach_lerp", items, weight, weights)
     torch_mod = compatibility_owner(jt)
     return tuple(torch_mod.lerp(a, b, c) for a, b, c in zip(items, t1, w))
 
 
-def _foreach_lerp_(self, tensors1, weight):
+def _foreach_lerp_(self, tensors1, weight=_UNSET, *, weights=_UNSET):
     items = _validate_tensor_list(self, "_foreach_lerp_")
     t1 = _broadcast_other(items, tensors1, "_foreach_lerp_")
-    w = _broadcast_other(items, weight, "_foreach_lerp_")
+    w = _resolve_lerp_weight("_foreach_lerp_", items, weight, weights)
     return _foreach_inplace("lerp", items, t1, w)
 
 
-def _foreach_addcmul(self, tensor1, tensor2, value=1):
+def _foreach_addcmul(self, tensor1, tensor2, *args, value=_UNSET, scalars=_UNSET):
     items = _validate_tensor_list(self, "_foreach_addcmul")
     t1 = _broadcast_other(items, tensor1, "_foreach_addcmul")
     t2 = _broadcast_other(items, tensor2, "_foreach_addcmul")
-    vals = _broadcast_other(items, value, "_foreach_addcmul")
+    vals = _resolve_ternary_scale("_foreach_addcmul", items, args, value, scalars)
     return tuple(a + v * (b * c) for a, b, c, v in zip(items, t1, t2, vals))
 
-
-def _foreach_addcmul_(self, tensor1, tensor2, value=1):
+def _foreach_addcmul_(self, tensor1, tensor2, *args, value=_UNSET, scalars=_UNSET):
     items = _validate_tensor_list(self, "_foreach_addcmul_")
     t1 = _broadcast_other(items, tensor1, "_foreach_addcmul_")
     t2 = _broadcast_other(items, tensor2, "_foreach_addcmul_")
-    vals = _broadcast_other(items, value, "_foreach_addcmul_")
+    vals = _resolve_ternary_scale("_foreach_addcmul_", items, args, value, scalars)
     return _foreach_inplace("addcmul", items, t1, t2, vals)
 
-
-def _foreach_addcdiv(self, tensor1, tensor2, value=1):
+def _foreach_addcdiv(self, tensor1, tensor2, *args, value=_UNSET, scalars=_UNSET):
     items = _validate_tensor_list(self, "_foreach_addcdiv")
     t1 = _broadcast_other(items, tensor1, "_foreach_addcdiv")
     t2 = _broadcast_other(items, tensor2, "_foreach_addcdiv")
-    vals = _broadcast_other(items, value, "_foreach_addcdiv")
+    vals = _resolve_ternary_scale("_foreach_addcdiv", items, args, value, scalars)
     return tuple(a + v * (b / c) for a, b, c, v in zip(items, t1, t2, vals))
 
-
-def _foreach_addcdiv_(self, tensor1, tensor2, value=1):
+def _foreach_addcdiv_(self, tensor1, tensor2, *args, value=_UNSET, scalars=_UNSET):
     items = _validate_tensor_list(self, "_foreach_addcdiv_")
     t1 = _broadcast_other(items, tensor1, "_foreach_addcdiv_")
     t2 = _broadcast_other(items, tensor2, "_foreach_addcdiv_")
-    vals = _broadcast_other(items, value, "_foreach_addcdiv_")
+    vals = _resolve_ternary_scale("_foreach_addcdiv_", items, args, value, scalars)
     return _foreach_inplace("addcdiv", items, t1, t2, vals)
 
 
