@@ -14,6 +14,7 @@ from .nn_adoption import (
     _init_group_norm, _init_instance_norm, _instance_norm_execute,
     _reset_multihead_parameters, _recurrent_all_weights,
     remove_sequential_child_slot,
+    is_parameter_slot,
     sequential_module_setattr_step,
     validate_module_setattr_overwrite,
     sync_sequential_modules_attr,
@@ -70,7 +71,7 @@ def module_setattr(module, name, value):
         object.__setattr__(module, name, value)
         return
     existing = attributes.get(name)
-    if name in attributes.get("_parameter_names", ()) or isinstance(existing, param_type):
+    if is_parameter_slot(attributes, name, existing, param_type):
         if value is not None:
             raise TypeError(
                 f"cannot assign '{tv.__name__}' as parameter '{name}' "

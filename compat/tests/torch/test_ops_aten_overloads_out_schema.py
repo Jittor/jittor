@@ -271,3 +271,82 @@ def test_generated_out_autograd_error_is_deferred(name, overload, extra):
         dest.sum().backward()
     with pytest.raises(RuntimeError):
         op(x.detach(), *extra, out=torch.empty(2, requires_grad=True))
+
+
+
+def test_aten_unbind_overloads_semantics_and_autograd():
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    assert hasattr(aten, "unbind")
+    assert aten.unbind.overloads() == ["int", "Dimname"]
+    assert aten.unbind.int.has_kernel_for_dispatch_key("CPU") is False
+    assert aten.unbind.int.has_kernel_for_dispatch_key("CompositeExplicitAutograd") is True
+    assert aten.unbind.Dimname.has_kernel_for_dispatch_key("CPU") is False
+    assert aten.unbind.Dimname.has_kernel_for_dispatch_key("CompositeImplicitAutograd") is True
+
+    x = torch.arange(6., dtype=torch.float32).reshape(2, 3)
+    # torch.unbind returns tuple whereas aten.unbind returns list (Tensor(a)[]).
+    assert isinstance(torch.unbind(x), tuple)
+    u0 = aten.unbind(x)
+    assert isinstance(u0, list) and len(u0) == 2
+    check(u0[0], [0., 1., 2.])
+    check(u0[1], [3., 4., 5.])
+
+    u1 = aten.unbind.int(x, 1)
+    assert isinstance(u1, list) and len(u1) == 3
+    assert [t.tolist() for t in u1] == [[0., 3.], [1., 4.], [2., 5.]]
+
+    u_neg = aten.unbind(x, -1)
+    assert isinstance(u_neg, list) and [t.tolist() for t in u_neg] == [[0., 3.], [1., 4.], [2., 5.]]
+
+    u_kw = aten.unbind(x, dim=1)
+    assert isinstance(u_kw, list) and [t.tolist() for t in u_kw] == [[0., 3.], [1., 4.], [2., 5.]]
+
+    u_self_kw = aten.unbind.int(self=x, dim=-1)
+    assert isinstance(u_self_kw, list) and [t.tolist() for t in u_self_kw] == [[0., 3.], [1., 4.], [2., 5.]]
+
+    empty = torch.empty((0, 3), dtype=torch.float32)
+    u_empty = aten.unbind(empty, 0)
+    assert isinstance(u_empty, list) and u_empty == []
+
+    for bad_idx in (
+        lambda: aten.unbind(torch.tensor(1.0), 0),
+        lambda: aten.unbind(x, 5),
+        lambda: aten.unbind(x, -3),
+    ):
+        with pytest.raises(IndexError):
+            bad_idx()
+
+    for bad_rt in (
+        lambda: aten.unbind.int(x, 1.5),
+        lambda: aten.unbind.int(x, "N"),
+        lambda: aten.unbind(x, out=[]),
+        lambda: aten.unbind.int(x, out=[]),
+    ):
+        with pytest.raises(RuntimeError):
+            bad_rt()
+
+    with pytest.raises(RuntimeError, match="Name 'N' not found"):
+        aten.unbind.Dimname(x, "N")
+    with pytest.raises(RuntimeError, match="Name 'N' not found"):
+        aten.unbind(x, "N")
+
+    # Autograd through aten.unbind / aten.unbind.int
+    leaf = torch.arange(6., dtype=torch.float32).reshape(2, 3).detach().requires_grad_(True)
+    parts = aten.unbind(leaf, 0)
+    loss = (parts[0] * 2.0 + parts[1] * 3.0).sum()
+    loss.backward()
+    check(leaf.grad, [[2., 2., 2.], [3., 3., 3.]])
+
+    # TorchDispatchMode intercepts packet calls once under aten.unbind.int
+    seen = []
+
+    class Record(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            seen.append(func)
+            return func(*args, **(kwargs or {}))
+
+    with Record():
+        out = aten.unbind(x, 1)
+    assert seen == [aten.unbind.int]
+    assert isinstance(out, list) and len(out) == 3

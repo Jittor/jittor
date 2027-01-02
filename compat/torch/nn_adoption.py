@@ -346,13 +346,20 @@ def remove_sequential_child_slot(module, owner, name):
             del layers[name]
 
 
+def is_parameter_slot(attributes, name, existing, param_type):
+    """Return whether ``name`` on a module owns a parameter slot."""
+    if param_type is not None and isinstance(existing, param_type):
+        return True
+    return name in attributes.get("_parameter_names", ())
+
+
 def validate_module_setattr_overwrite(
     owner, attributes, name, tv, is_param, is_var, is_mod, is_buffer_wrapper
 ):
     if is_param:
         return
     existing = attributes.get(name)
-    if name in attributes.get("_parameter_names", ()) or isinstance(existing, owner.Parameter):
+    if is_parameter_slot(attributes, name, existing, owner.Parameter):
         raise TypeError(
             f"cannot assign '{tv.__name__}' as parameter '{name}' "
             "(torch.nn.Parameter or None expected)"

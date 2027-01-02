@@ -213,6 +213,10 @@ def register(_ops):
          Scalar='Tensor self, Scalar other',
          out='Tensor self, Tensor other, *, Tensor out',
     )
+    _ops("unbind", "",
+         int='Tensor self, int dim=0',
+         Dimname='Tensor self, str dim',
+    )
     _ops("unfold", "default", default='Tensor self, int dimension, int size, int step')
     _ops("uniform_", "default", default='Tensor self, float from=0., float to=1., *, Generator? generator=None')
     _ops("unique_consecutive", "default",
