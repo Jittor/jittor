@@ -78,8 +78,12 @@ _COMPILE_MODES = ("default", "lite", "reduce-overhead", "max-autotune-no-cudagra
 # The shim has no Inductor config registry. Accept the switches for the
 # supported presets and the tuning options exposed by its config facade.
 _COMPILE_OPTIONS = {
-    "triton.cudagraphs": bool, "max_autotune": bool, "coordinate_descent_tuning": bool,
-    "max_autotune_gemm_search_space": str, "shape_padding": bool, "epilogue_fusion": bool,
+    "triton.cudagraphs": bool, "triton.cudagraph_trees": bool,
+    "max_autotune": bool, "max_autotune_gemm": bool, "max_autotune_pointwise": bool,
+    "coordinate_descent_tuning": bool, "max_autotune_gemm_search_space": str,
+    "shape_padding": bool, "epilogue_fusion": bool, "graph_partition": bool,
+    "fallback_random": bool, "freezing": bool, "combo_kernels": bool,
+    "cpp_wrapper": bool, "force_disable_caches": bool,
     "trace.enabled": bool, "trace.graph_diagram": bool,
 }
 

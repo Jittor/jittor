@@ -45,6 +45,7 @@ class _Counted(_Scale):
     ((_Scale(),), {"mode": "bogus"}, RuntimeError, "Unrecognized mode=bogus"),
     ((_add_one,), {"options": {"bogus_option": 1}}, RuntimeError, "Unexpected optimization option"),
     ((_add_one,), {"options": {"triton.cudagraphs": "yes"}}, RuntimeError, "Unexpected type"),
+    ((_add_one,), {"options": {"graph_partition": "no"}}, RuntimeError, "Unexpected type"),
     ((_add_one,), {"dynamic": "bogus"}, AssertionError, ""),
     ((_add_one,), {"dynamic": 1}, AssertionError, ""),
     ((_add_one,), {"options": {}, "mode": "default"}, RuntimeError, "Either mode or options"),
@@ -62,6 +63,8 @@ def test_compile_keyword_only_and_decorator():
     assert torch.compile(mode="max-autotune-no-cudagraphs")(_add_one) is _add_one
     assert torch.compile(options={"triton.cudagraphs": True})(_add_one) is not _add_one
     assert torch.compile(options={"triton.cudagraphs": False})(_add_one) is _add_one
+    assert torch.compile(dynamic=True, options={"graph_partition": False})(_add_one) is _add_one
+    assert torch.compile(options={"graph-partition": True, "fallback_random": False})(_add_one) is _add_one
     with pytest.raises(AssertionError):
         torch._dynamo.nonstrict_trace(123)
 
