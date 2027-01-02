@@ -440,19 +440,21 @@ PyObject* fast_tensor_matmul_method(PyObject* self, PyObject* const* args,
     }
 }
 
-PyObject* fast_linear_call(PyObject* state, PyObject* const* args,
-                           Py_ssize_t n, PyObject* kwnames) {
+PyObject* fast_linear_call(PyObject* self_obj, PyObject* const* args,
+                           size_t nargsf, PyObject* kwnames) {
     try {
-    PyObject* fallback = PyTuple_GET_ITEM(state, 0);
+    auto* fn = reinterpret_cast<compat_fast_detail::PyjtFastFuncObject*>(self_obj);
+    Py_ssize_t n = PyVectorcall_NARGS(nargsf);
+    PyObject* fallback = fn->fallback;
     if (PREDICT_BRANCH_NOT_TAKEN(torch_dispatch_mode_active))
         return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
-    PyObject* ttype = PyTuple_GET_ITEM(state, 1);
-    PyObject* ptype = PyTuple_GET_ITEM(state, 2);
-    PyObject* ac = PyTuple_GET_ITEM(state, 3);
-    uint64 tid = PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(state, 4));
-    PyObject* mm_prov = PyTuple_GET_ITEM(state, 5);
-    PyObject* lt_header = PyTuple_GET_ITEM(state, 6);
-    PyObject* lt_source = PyTuple_GET_ITEM(state, 7);
+    PyObject* ttype = fn->tensor_type;
+    PyObject* ptype = fn->param_type;
+    PyObject* ac = fn->autocast_order;
+    uint64 tid = fn->tid;
+    PyObject* mm_prov = fn->extra;
+    PyObject* lt_header = fn->extra2;
+    PyObject* lt_source = fn->extra3;
 
     PyObject* x_obj = nullptr;
     PyObject* w_obj = nullptr;
@@ -473,11 +475,7 @@ PyObject* fast_linear_call(PyObject* state, PyObject* const* args,
         ? reinterpret_cast<PyTypeObject*>(ptype) : nullptr;
 
     auto get_self_fn = [&]() -> PyObject* {
-        PyObject* weak_slot = PyTuple_GET_SIZE(state) > 8 ? PyTuple_GET_ITEM(state, 8) : Py_None;
-        PyObject* weak_self = (PyList_CheckExact(weak_slot) && PyList_GET_SIZE(weak_slot) == 1)
-            ? PyList_GET_ITEM(weak_slot, 0) : Py_None;
-        return (weak_self != Py_None && PyWeakref_CheckRef(weak_self))
-            ? PyWeakref_GetObject(weak_self) : Py_None;
+        return self_obj;
     };
 
     // Path 1: Fast C++ single-handler __torch_function__ trampoline for static
@@ -537,8 +535,7 @@ PyObject* fast_linear_call(PyObject* state, PyObject* const* args,
                     if (types_list.obj) {
                         PyErr_Format(
                             PyExc_TypeError,
-                            "no implementation found for '%S' on types that implement __torch_function__: %R",
-                            self_hold.obj,
+                            "no implementation found for 'torch._C._nn.linear' on types that implement __torch_function__: %R",
                             types_list.obj);
                     }
                     return nullptr;
@@ -759,36 +756,26 @@ PyObject* make_fast_linear(PyObject* fallback, PyObject* tensor_type,
                            PyObject* cublas_matmul_provider,
                            PyObject* lt_linear_header,
                            PyObject* lt_linear_source) {
-    static PyMethodDef def = {"linear", reinterpret_cast<PyCFunction>(fast_linear_call),
-        METH_FASTCALL | METH_KEYWORDS,
-        "linear($self, /, input, weight, bias=None)\n--\n\nApplies a linear transformation."};
     uint64 tid = PyThreadState_GetID(PyThreadState_Get());
-    PyObjHolder tid_obj(PyLong_FromUnsignedLongLong(tid));
-    PyObjHolder weak_slot(PyList_New(1));
-    if (!tid_obj.obj || !weak_slot.obj) return nullptr;
-    Py_INCREF(Py_None);
-    PyList_SET_ITEM(weak_slot.obj, 0, Py_None);
-    PyObjHolder state(PyTuple_Pack(9, fallback, tensor_type,
-        param_type ? param_type : Py_None, autocast_order, tid_obj.obj,
+    PyObject* c_nn_mod = compat_fast_detail::lookup_torch_c_nn_module();
+    PyObject* fn = compat_fast_detail::make_fast_func_object(
+        fast_linear_call,
+        fallback,
+        tensor_type,
+        param_type ? param_type : Py_None,
+        autocast_order,
+        tid,
         cublas_matmul_provider ? cublas_matmul_provider : Py_None,
         lt_linear_header ? lt_linear_header : Py_None,
         lt_linear_source ? lt_linear_source : Py_None,
-        weak_slot.obj));
-    if (!state.obj) return nullptr;
-    PyObject* owner = PyObject_GetAttrString(fallback, "__module__");
-    if (!owner) { PyErr_Clear(); owner = Py_None; Py_INCREF(owner); }
-    PyObjHolder owner_hold(owner);
-    PyObject* fn = PyCFunction_NewEx(&def, state.obj, owner_hold.obj);
-    if (!fn) return nullptr;
-    // Store a weak reference to the CFunction itself inside the 1-item list
-    // slot (zero ref-cycle and no post-publish PyTuple mutation) so the fast
-    // __torch_function__ trampoline passes the exact public F.linear.
-    PyObject* weak = PyWeakref_NewRef(fn, nullptr);
-    if (weak) {
-        PyList_SetItem(weak_slot.obj, 0, weak);
-    } else {
-        PyErr_Clear();
-    }
+        "linear",
+        "linear",
+        "torch._C._nn",
+        "Applies a linear transformation to the incoming data.",
+        "(input, weight, bias=None)",
+        c_nn_mod,
+        1);
+    Py_XDECREF(c_nn_mod);
     return fn;
 }
 

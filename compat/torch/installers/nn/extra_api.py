@@ -3088,6 +3088,7 @@ def _api_prune_is_pruned(module):
 
 
 def _api_F_relu_(input):
+    """Applies the rectified linear unit function element-wise in-place."""
     from .functional import _api_F_relu
     return _api_F_relu(input, inplace=True)
 
