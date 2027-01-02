@@ -321,3 +321,239 @@ def test_single_op_fast_path_bf16_fp32_views_and_zero_vram_delta():
     finally:
         jt.core._exec_plan_cache_set_config(1, 512, 2048)
         jt.core._exec_plan_cache_clear()
+
+
+def test_precompiled_dispatch_respects_cuda_kernel_math_policy():
+    """Verify cuda_kernel_math='fast' bypasses all precompiled CUDA fast paths
+    (direct eager, single-op in-plan, and cast+reduce in-plan) so subnormal
+    flushing reaches math functions just like generated kernels."""
+    import jittor as jt
+
+    if not jt.has_cuda or getattr(jt.compiler, "has_acl", False) or getattr(jt.compiler, "has_rocm", False):
+        pytest.skip("NVIDIA CUDA unavailable")
+
+    subnormal = np.array([1.4e-45], dtype=np.float32)
+    with jt.flag_scope(use_cuda=1, lazy_execution=1, cuda_kernel_math="fast"):
+        x = jt.array(subnormal).sync()
+
+        # 1. Direct eager dispatch under no_grad must decline under fast math
+        d0 = jt.core._precompiled_direct_dispatch_count()
+        with jt.no_grad():
+            y_direct = jt.log(x)
+            val_direct = float(y_direct.numpy()[0])
+        assert jt.core._precompiled_direct_dispatch_count() == d0
+        assert val_direct == float("-inf"), f"expected -inf under fast math, got {val_direct}"
+
+        # 2. Single-op deferred graph execution must also decline precompiled
+        p0 = jt.core._precompiled_in_plan_dispatch_count()
+        y_plan = jt.log(x)
+        jt.sync([y_plan])
+        val_plan = float(y_plan.numpy()[0])
+        assert jt.core._precompiled_in_plan_dispatch_count() == p0
+        assert val_plan == float("-inf"), f"expected -inf under fast math, got {val_plan}"
+
+        # 3. Cast+reduce in-plan must also decline under fast math
+        a = jt.array(np.ones((4, 16), dtype=np.float16)).sync()
+        p1 = jt.core._precompiled_in_plan_dispatch_count()
+        s = a.float32().sum()
+        jt.sync([s])
+        assert jt.core._precompiled_in_plan_dispatch_count() == p1
+        np.testing.assert_allclose(s.numpy(), np.array([64.0], dtype=np.float32))
+
+
+def test_finish_single_op_fast_duplicate_inputs_liveness_and_vram():
+    """Verify finish_single_op_fast handles duplicate input edges (add(x, x),
+    where(c, x, x), where(b, b, b)) without corrupting pending liveness,
+    leaking temporary VRAM, or breaking autograd."""
+    import jittor as jt
+
+    if not jt.has_cuda:
+        pytest.skip("CUDA unavailable")
+
+    jt.sync_all(True)
+    gc.collect()
+    jt.gc()
+
+    with jt.flag_scope(use_cuda=1, lazy_execution=1):
+        # Warm up once to settle static allocator state
+        _w = jt.ones((64, 64), dtype="float32").sync()
+        _w2 = (_w + _w).sync()
+        del _w, _w2
+    jt.sync_all(True)
+    gc.collect()
+    jt.gc()
+
+    base_vars = jt.number_of_lived_vars()
+    base_ops = jt.number_of_lived_ops()
+    base_mem = jt.core.device_memory_used(0)
+
+    with jt.flag_scope(use_cuda=1, lazy_execution=1):
+        # 1. Held inputs with autograd (exercises O(1) finish_single_op_fast)
+        x = jt.array(np.linspace(-2.0, 2.0, 256, dtype=np.float32).reshape(16, 16)).sync()
+        c = jt.array((np.arange(256).reshape(16, 16) % 2 == 0)).sync()
+        y_add = x + x
+        jt.sync([y_add])
+        np.testing.assert_allclose(y_add.numpy(), x.numpy() * 2.0)
+        gx_add = jt.grad(y_add.sum(), x)
+        np.testing.assert_allclose(gx_add.numpy(), np.full((16, 16), 2.0, dtype=np.float32))
+
+        y_wh = jt.where(c, x, x)
+        jt.sync([y_wh])
+        np.testing.assert_allclose(y_wh.numpy(), x.numpy())
+        gx_wh = jt.grad(y_wh.sum(), x)
+        np.testing.assert_allclose(gx_wh.numpy(), np.ones((16, 16), dtype=np.float32))
+
+        # 2. Unheld/deleted temporary inputs with duplicate edges (must free VRAM!)
+        for _ in range(8):
+            a = jt.ones((256, 256), dtype="float32").sync()
+            tmp = (a + 1.0)
+            jt.sync([tmp])
+            del a
+            z = tmp + tmp
+            del tmp
+            jt.sync([z])
+            np.testing.assert_allclose(float(z.sum().item()), 4.0 * 256 * 256)
+            del z
+
+            b0 = jt.ones((256, 256), dtype="bool").sync()
+            tmp_b = jt.logical_and(b0, b0)
+            jt.sync([tmp_b])
+            del b0
+            wb = jt.where(tmp_b, tmp_b, tmp_b)
+            del tmp_b
+            jt.sync([wb])
+            assert int(wb.int32().sum().item()) == 256 * 256
+            del wb
+
+        del x, c, y_add, gx_add, y_wh, gx_wh
+
+    jt.sync_all(True)
+    gc.collect()
+    jt.gc()
+    assert jt.number_of_lived_vars() == base_vars
+    assert jt.number_of_lived_ops() == base_ops
+    assert jt.core.device_memory_used(0) == base_mem
+
+
+def test_direct_dispatch_respects_use_cuda_zero_and_compile_options():
+    """Verify FollowRuntime CUDA tensors respect use_cuda=0 (must run on CPU
+    and decline direct CUDA dispatch), and custom compile_options also decline
+    direct CUDA dispatch."""
+    import jittor as jt
+
+    if not jt.has_cuda:
+        pytest.skip("CUDA unavailable")
+
+    arr = np.array([-2.0, -0.5, 0.0, 1.5, 3.0], dtype=np.float32)
+    with jt.flag_scope(use_cuda=1):
+        x = jt.array(arr).sync()
+
+    with jt.flag_scope(use_cuda=0), jt.no_grad():
+        d0 = jt.core._precompiled_direct_dispatch_count()
+        y_relu = jt.nn.relu(x)
+        y_add = x + x
+        y_clone = x.clone()
+        jt.sync([y_relu, y_add, y_clone])
+        assert jt.core._precompiled_direct_dispatch_count() == d0
+        assert y_relu.location() == "cpu"
+        assert y_add.location() == "cpu"
+        assert y_clone.location() == "cpu"
+        np.testing.assert_allclose(y_relu.numpy(), np.maximum(arr, 0.0))
+        np.testing.assert_allclose(y_add.numpy(), arr * 2.0)
+        np.testing.assert_allclose(y_clone.numpy(), arr)
+
+    with jt.flag_scope(use_cuda=1, compile_options={"max_parallel_depth": 2}), jt.no_grad():
+        d1 = jt.core._precompiled_direct_dispatch_count()
+        y_opt = jt.nn.relu(x)
+        jt.sync([y_opt])
+        assert jt.core._precompiled_direct_dispatch_count() == d1
+        np.testing.assert_allclose(y_opt.numpy(), np.maximum(arr, 0.0))
+
+
+def test_precompiled_in_plan_preserves_reuse_dying_inputs_vram():
+    """Verify large 1-op elementwise segments (e.g. exp(matmul)) still take the
+    FusedOp reuse_dying_inputs path instead of allocating a fresh output buffer."""
+    import jittor as jt
+
+    if not jt.has_cuda or getattr(jt.compiler, "has_acl", False) or getattr(jt.compiler, "has_rocm", False):
+        pytest.skip("NVIDIA CUDA unavailable")
+
+    n = 1024
+    expected_bytes = n * n * 4  # 4 MiB
+
+    def measure_peak(reuse_flag):
+        jt.sync_all(True)
+        gc.collect()
+        jt.gc()
+        with jt.flag_scope(use_cuda=1, lazy_execution=1, reuse_dying_inputs=reuse_flag):
+            a = jt.ones((n, n), dtype="float32") * 0.001
+            b = jt.ones((n, n), dtype="float32") * 0.001
+            jt.sync([a, b])
+            # Warm up once so cuBLAS workspace / JIT kernels are settled
+            w = jt.exp(jt.matmul(a, b))
+            jt.sync([w])
+            del w
+            jt.sync_all(True)
+            gc.collect()
+            jt.gc()
+            jt.core.reset_device_memory_peak(0)
+            y = jt.exp(jt.matmul(a, b))
+            jt.sync([y])
+            peak = jt.core.device_memory_peak(0)
+            val = float(y[0, 0].numpy().item())
+            del y, a, b
+        jt.sync_all(True)
+        gc.collect()
+        jt.gc()
+        return peak, val
+
+    peak_off, val_off = measure_peak(0)
+    peak_on, val_on = measure_peak(1)
+    np.testing.assert_allclose(val_on, val_off, rtol=1e-5, atol=1e-5)
+    assert peak_off - peak_on >= expected_bytes, (
+        f"expected >= {expected_bytes} B saved by reuse_dying_inputs=1 on 1-op exp(matmul), "
+        f"got peak_off={peak_off}, peak_on={peak_on}, saved={peak_off - peak_on}"
+    )
+
+    # reuse_dying_inputs=2 must also run cleanly and verify dying reuse
+    peak_v2, val_v2 = measure_peak(2)
+    np.testing.assert_allclose(val_v2, val_off, rtol=1e-5, atol=1e-5)
+    assert peak_off - peak_v2 >= expected_bytes
+
+
+def test_precompiled_in_plan_fallbacks_noncontiguous_arrayop_and_profiler():
+    """Verify non-contiguous outputs, unmigrated ArrayOp inputs, and
+    profiler_enable cleanly fall back without corrupting execution."""
+    import jittor as jt
+
+    if not jt.has_cuda:
+        pytest.skip("CUDA unavailable")
+
+    probe = _probe(jt)
+    arr = np.linspace(-1.0, 1.5, 64, dtype=np.float32).reshape(8, 8)
+    expected = np.exp(arr)
+
+    with jt.flag_scope(use_cuda=1, lazy_execution=1):
+        # 1. Unsynced ArrayOp feeding 1-op elementwise op
+        y_arr = jt.exp(jt.array(arr))
+        jt.sync([y_arr])
+        np.testing.assert_allclose(y_arr.numpy(), expected, rtol=1e-5, atol=1e-5)
+
+        # 2. profiler_enable=1 must decline precompiled dispatch and match values
+        x = jt.array(arr).sync()
+        with jt.flag_scope(profiler_enable=1):
+            p0 = jt.core._precompiled_in_plan_dispatch_count()
+            y_prof = jt.exp(x)
+            jt.sync([y_prof])
+            assert jt.core._precompiled_in_plan_dispatch_count() == p0
+            np.testing.assert_allclose(y_prof.numpy(), expected, rtol=1e-5, atol=1e-5)
+
+        # 3. Non-contiguous output on 1-op elementwise op must decline precompiled
+        y_nc = jt.exp(x)
+        assert probe.mark_output_non_contiguous(y_nc)
+        p1 = jt.core._precompiled_in_plan_dispatch_count()
+        jt.sync([y_nc])
+        assert jt.core._precompiled_in_plan_dispatch_count() == p1
+        # mark_output_non_contiguous injects a synthetic non-contiguous stride
+        # (row 0 stays contiguous and matches expected[0]).
+        np.testing.assert_allclose(y_nc.numpy()[0], expected[0], rtol=1e-5, atol=1e-5)

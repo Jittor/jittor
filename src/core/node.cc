@@ -761,6 +761,100 @@ bool finish_eager_storage_view_fast(Op* op, Var* source, Var* view) {
     return true;
 }
 
+bool finish_single_op_fast(Op* op) {
+    CHECK_NODE_EXIST(op);
+    std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
+    if (op->_outputs.size() != 1) return false;
+    Var* out = op->_outputs[0].node->var();
+    CHECK_NODE_EXIST(out);
+    if (out->flag(VarFlags::_kept)) return true;
+    // O(1) zero-queue fast path for differentiable 1..3 input single-output ops
+    // whose finished inputs stay pending-active (accounting for duplicate
+    // input edges like add(x, x) or where(b, b, b)) and whose op stays
+    // forward-alive.
+    if (liveness_queue.empty() && free_buffer_empty()
+            && !op->is_finished() && !out->is_finished()
+            && !op->flags.get(NodeFlags::_queued_for_free)
+            && !out->flags.get(NodeFlags::_queued_for_free)
+            && !op->is_stop_grad() && !out->is_stop_grad()
+            && !op->flag(OpFlags::_no_input_storage)
+            && op->liveness.forward.active()
+            && op->liveness.pending.count() == 1
+            && out->liveness.pending.active()
+            && out->_inputs.size() == 1 && out->_inputs[0].node == op
+            && out->liveness.backward.active()
+            && op->_inputs.size() >= 1 && op->_inputs.size() <= 3) {
+        bool all_inputs_safe = true;
+        for (auto& edge : op->_inputs) {
+            if (edge.is_control() || !edge.node->is_finished()) {
+                all_inputs_safe = false;
+                break;
+            }
+            int mult = 0;
+            for (auto& other : op->_inputs) {
+                if (!other.is_control() && other.node == edge.node)
+                    ++mult;
+            }
+            if (edge.node->liveness.pending.count() <= mult) {
+                all_inputs_safe = false;
+                break;
+            }
+        }
+        if (all_inputs_safe) {
+            op->flags.set(NodeFlags::_finished);
+            for (auto& edge : op->_inputs)
+                edge.node->liveness.pending.release();
+            out->flags.set(NodeFlags::_finished);
+            op->liveness.pending.release();
+            return true;
+        }
+    }
+    // Single-lock general path: identical state transitions to finish_unfused,
+    // sharing one GraphMutationMutex acquisition and one SetupFreeBuffer.
+    SetupFreeBuffer setup_free_buffer;
+    const bool out_need_free = out->need_free();
+    if (out_need_free)
+        out->flags.set(NodeFlags::_finished);
+    if (!op->is_finished()) {
+        op->flags.set(NodeFlags::_finished);
+        if (op->liveness.pending.active() && propagates_pending_to_inputs(op)) {
+            for (auto* in : op->inputs())
+                enqueue_liveness(in, LivenessStep::release_pending);
+        }
+        if (op->is_stop_grad() && op->liveness.backward.active()) {
+            int n = op->inputs().size(), i = 0;
+            STACK_ALLOC(Node*, is, n);
+            for (auto* in : op->inputs()) is[i++] = in;
+            for (int j = 0; j < n; ++j) {
+                auto* in = is[j];
+                if (!in->liveness.forward.active() || op->is_stop_grad())
+                    enqueue_liveness(in, LivenessStep::release_backward);
+            }
+        }
+        run_liveness_queue_locked("finish_single_op_fast:op");
+    }
+    if (!out_need_free && !out->is_finished()
+            && !out->flags.get(NodeFlags::_queued_for_free)) {
+        out->flags.set(NodeFlags::_finished);
+        if (out->liveness.pending.active() && propagates_pending_to_inputs(out)) {
+            for (auto* in : out->inputs())
+                enqueue_liveness(in, LivenessStep::release_pending);
+        }
+        if (out->liveness.backward.active()) {
+            int n = out->inputs().size(), i = 0;
+            STACK_ALLOC(Node*, is, n);
+            for (auto* in : out->inputs()) is[i++] = in;
+            for (int j = 0; j < n; ++j) {
+                auto* in = is[j];
+                if (!in->liveness.forward.active() || out->is_stop_grad())
+                    enqueue_liveness(in, LivenessStep::release_backward);
+            }
+        }
+        run_liveness_queue_locked("finish_single_op_fast:out");
+    }
+    return true;
+}
+
 void Node::release_inputs() {
     CHECK_EXIST;
     if (!_inputs.size()) return;

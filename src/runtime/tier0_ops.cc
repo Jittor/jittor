@@ -27,6 +27,7 @@
 #include "codegen/nvrtc_compiler.h"
 #include "codegen/op_compiler.h"
 #include "codegen/opt/tuner_manager.h"
+#include "core/exec_runner.h"
 #include "core/executor.h"
 #include "core/fused_op.h"
 #include "core/op.h"
@@ -2097,7 +2098,9 @@ bool tier0_try_execute_op(Op* op, JK& jk) {
     std::string jit_key;
     if (mode == 2) jit_key = jk.to_string();
 
-    execute_tier0_subop(op, op->execution_backend());
+    const BackendId backend = op->execution_backend();
+    if (backend != BackendId::Cuda || !try_launch_precompiled_single_cuda_op(op))
+        execute_tier0_subop(op, backend);
     g_tier0_op_execs.fetch_add(1, std::memory_order_relaxed);
 
     if (mode == 2) maybe_schedule_tier1_promotion(op, false, jit_key);

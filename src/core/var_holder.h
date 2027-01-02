@@ -1506,6 +1506,10 @@ void note_shape_readback();
 int64 eager_other_dispatch_count();
 // @pyjt(_eager_storage_view_count)
 int64 eager_storage_view_count();
+// @pyjt(_precompiled_in_plan_dispatch_count)
+int64 precompiled_in_plan_dispatch_count();
+// @pyjt(_precompiled_direct_dispatch_count)
+int64 precompiled_direct_dispatch_count();
 
 // Enroll CPython weakrefs on live Python holders of a differentiable
 // storage-view input so later root discovery can verify wrapper liveness.

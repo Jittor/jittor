@@ -27,6 +27,7 @@
 #include "bindings/pyjt/gil.h"
 #include "codegen/op_compiler.h"
 #include "codegen/nvrtc_compiler.h"
+#include "core/exec_runner.h"
 #include "core/executor.h"
 #include "ops/op_register.h"
 #include "runtime/lock.h"
@@ -209,6 +210,22 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
         if (op->type() != OpType::other) {
             int ll = (rid<queue.size()-1)?range[queue.size()-rid-2]:0, rr = range[queue.size()-rid-1];
             root = fuse_ops[rr-1];
+            if (!force_compile && rr - ll == 1) {
+                Op* sop = ops[fuse_ops[ll]];
+                const auto spl = sop->graph_placement();
+                const auto sreq = spl.explicit_backend ? spl.device.backend : execution_target_backend();
+                const auto sexec = sop->execution_backend_for(sreq);
+                if (sreq == sexec && can_precompiled_direct_dispatch_in_plan(sop, sexec))
+                    continue;
+            } else if (!force_compile && rr - ll == 2) {
+                Op* sop0 = ops[fuse_ops[ll]];
+                Op* sop1 = ops[fuse_ops[ll + 1]];
+                const auto spl = sop1->graph_placement();
+                const auto sreq = spl.explicit_backend ? spl.device.backend : execution_target_backend();
+                const auto sexec = sop1->execution_backend_for(sreq);
+                if (sreq == sexec && can_precompiled_cast_reduce_in_plan(sop0, sop1, sexec))
+                    continue;
+            }
             bool use_wire = false;
             if (cached_plan && rid < cached_plan->seg_wires.size()) {
                 const auto& cand_wire = cached_plan->seg_wires[rid];
