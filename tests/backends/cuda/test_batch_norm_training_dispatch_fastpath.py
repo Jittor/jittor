@@ -191,3 +191,81 @@ def test_nd_batch_norm_training_and_eval_parity(shape, mode):
         gxr, gwr, gbr = jt.grad((yr * jt.array(dy_np)).sum(), [xr, wr, br])
         for got, exp in zip((ye, gxe, gwe, gbe), (yr, gxr, gwr, gbr)):
             np.testing.assert_allclose(got.numpy(), exp.numpy(), atol=2e-5, rtol=2e-5)
+
+
+def test_training_fastpath_honors_kernel_overrides_and_selectors(monkeypatch):
+    from types import SimpleNamespace
+    from jittor._runtime.dispatch import override_kernel, register_kernel, unregister_kernel
+    from jittor.nn.functional import normalization as norm
+
+    x = jt.randn((2, 8, 4, 4)).contiguous().sync()
+    w = jt.ones(8).start_grad()
+    b = jt.zeros(8).start_grad()
+    rm = jt.zeros(8).stop_grad()
+    rv = jt.ones(8).stop_grad()
+    sentinel = x + 7.0
+
+    # 1. Registry overrides on training, training_statistics, and training.statistics
+    for backend in ("cuda", "*"):
+        seen = []
+
+        def custom_stats(inp, weight, bias, eps, **_kw):
+            seen.append(("stats", backend))
+            return sentinel, jt.zeros(8).stop_grad(), jt.ones(8).stop_grad()
+
+        register_kernel("nn.batch_norm.training.statistics", backend, custom_stats, priority=100)
+        try:
+            out = norm.batch_norm(x, rm, rv, w, b, training=True, eps=1e-5)
+            assert out is sentinel and seen == [("stats", backend)]
+        finally:
+            unregister_kernel("nn.batch_norm.training.statistics", backend, custom_stats)
+
+        seen.clear()
+        with override_kernel("nn.batch_norm.training", backend, lambda *a: (seen.append(("train", backend)) or sentinel), priority=100):
+            out = norm.batch_norm(x, rm, rv, w, b, training=True, eps=1e-5)
+            assert out is sentinel and seen == [("train", backend)]
+
+        seen.clear()
+        with override_kernel("nn.batch_norm.training_statistics", backend, lambda *a, **kw: (seen.append(("tstats", backend)) or (sentinel, jt.zeros(8).stop_grad(), jt.ones(8).stop_grad())), priority=100):
+            out = norm.batch_norm(x, rm, rv, w, b, training=True, eps=1e-5)
+            assert out is sentinel and seen == [("tstats", backend)]
+
+    # 2. Disabling batch_norm_cuda via _backend_hooks replacement falls back cleanly
+    seen = []
+    monkeypatch.setattr(norm, "_backend_hooks", SimpleNamespace(batch_norm_cuda=None))
+    orig_bn_stats = norm._batch_statistics
+
+    def spy_stats(*args, **kwargs):
+        seen.append("generic")
+        return orig_bn_stats(*args, **kwargs)
+
+    monkeypatch.setattr(norm, "_batch_statistics", spy_stats)
+    out = norm.batch_norm(x, rm, rv, w, b, training=True, eps=1e-5)
+    out.sync()
+    assert seen == ["generic"]
+    monkeypatch.undo()
+
+    # 3. Patched _dispatch.select_kernel & _dispatch.dispatch_context are respected
+    seen.clear()
+    orig_select = norm._dispatch.select_kernel
+
+    def spy_select(op, *args, **kwargs):
+        seen.append(op)
+        return orig_select(op, *args, **kwargs)
+
+    monkeypatch.setattr(norm._dispatch, "select_kernel", spy_select)
+    monkeypatch.setattr(norm, "_select_kernel", spy_select)
+    norm.batch_norm(x, rm, rv, w, b, training=True, eps=1e-5).sync()
+    assert "nn.batch_norm.training" in seen
+    monkeypatch.undo()
+
+    # 4. Explicit CPU tensors under use_cuda=1 stay on CPU and never hit CUDA BN
+    with jt.flag_scope(use_cuda=0):
+        x_cpu = jt.randn((2, 8, 4, 4)).cpu().sync()
+        w_cpu = jt.ones(8).cpu().start_grad()
+        b_cpu = jt.zeros(8).cpu().start_grad()
+        rm_cpu = jt.zeros(8).cpu().stop_grad()
+        rv_cpu = jt.ones(8).cpu().stop_grad()
+    out_cpu = norm.batch_norm(x_cpu, rm_cpu, rv_cpu, w_cpu, b_cpu, training=True, eps=1e-5)
+    out_cpu.sync()
+    assert out_cpu.location() == "cpu"

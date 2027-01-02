@@ -208,7 +208,12 @@ def _running_stats_code(count, stats_mode, mean_expr, out_base):
     return params, call_args, body
 
 
-def _running_stats_mode(x, c, count, running_stats):
+_BN_SKIP_REBIND_KEYS = jt.Function._SKIP_REBIND_KEYS | frozenset((
+    "_running_inputs", "updated_running", "all_statistics", "output", "stats_given", "_eps",
+))
+
+
+def _running_stats_mode(x, c, count, running_stats, *, x_is_fp32=False):
     """Return ``(stats_mode, running_inputs)`` when running buffers can be
     updated directly inside the statistics finish kernel, else ``(None, ())``."""
     if running_stats is None or count <= 1:
@@ -217,10 +222,11 @@ def _running_stats_mode(x, c, count, running_stats):
     if (not isinstance(running_mean, jt.Var) or not isinstance(running_var, jt.Var)
             or running_mean is running_var):
         return None, ()
+    xdt = x.dtype if x_is_fp32 else None
     if (running_mean.ndim != 1 or running_var.ndim != 1
             or running_mean.numel() != c or running_var.numel() != c
-            or _dtype_name(running_mean.dtype) != "float32"
-            or _dtype_name(running_var.dtype) != "float32"
+            or (running_mean.dtype is not xdt and _dtype_name(running_mean.dtype) != "float32")
+            or (running_var.dtype is not xdt and _dtype_name(running_var.dtype) != "float32")
             or not running_mean._storage_is_contiguous()
             or not running_var._storage_is_contiguous()
             or running_mean._storage_offset() or running_var._storage_offset()
@@ -811,6 +817,7 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
         return jt.code(x.shape, x.dtype, inputs, cuda_header=header, cuda_src=apply_src)
 
     class BatchNormCUDA(jt.Function):
+        _SKIP_REBIND_KEYS = _BN_SKIP_REBIND_KEYS
         # The statistics and the output are separate operators so that an
         # activation taken into the pass (`_batch_norm_cuda_statistics`) can
         # reuse a call's statistics -- which the running buffers read -- and
@@ -1207,6 +1214,7 @@ for (int k = 0; k < 4; k++) b[k] = shared[4 + k][ty + span][tx];""",
         return jt.code(x.shape, x.dtype, inputs, cuda_header=header, cuda_src=apply_src)
 
     class BatchNormNHWC(jt.Function):
+        _SKIP_REBIND_KEYS = _BN_SKIP_REBIND_KEYS
         # As `_batch_norm_cuda_cls`'s class, over [N, H, W, C] storage.
         def execute(self, x, weight, bias, *rest):
             r, stats = (rest[0], rest[1:]) if residual else (None, rest)
@@ -1256,12 +1264,20 @@ def _spatial_size(shape):
 
 
 def _supports_batch_norm_training(x, weight, bias, eps):
-    if not isinstance(weight, jt.Var) or not isinstance(bias, jt.Var) or x.ndim < 3:
+    if not isinstance(weight, jt.Var) or not isinstance(bias, jt.Var):
         return False
-    if x.ndim != 4 and (not x._storage_is_contiguous() or x._storage_offset()):
+    shape = x.shape
+    ndim = len(shape)
+    if ndim < 3:
         return False
-    n, c = x.shape[0], x.shape[1]
-    spatial = _spatial_size(x.shape)
+    if ndim == 4:
+        n, c = shape[0], shape[1]
+        spatial = shape[2] * shape[3]
+    else:
+        if not x._storage_is_contiguous() or x._storage_offset():
+            return False
+        n, c = shape[0], shape[1]
+        spatial = _spatial_size(shape)
     if (n <= 0 or c <= 0 or spatial <= 0
             or weight.numel() != c or bias.numel() != c):
         return False
@@ -1290,15 +1306,19 @@ def _batch_norm_cuda_statistics(x, weight, bias, eps, running_stats=None,
     is provided and eligible, the running buffer updates are folded into the
     statistics finish kernel with zero extra kernel launches.
     """
-    if x.ndim == 4 and not requested_by_torch_autograd() and not _output_requires_grad(weight, bias):
+    shape = x.shape
+    ndim = len(shape)
+    if (ndim == 4
+            and (jt.flags.no_grad or (not weight.requires_grad and not bias.requires_grad))
+            and not requested_by_torch_autograd()):
         from .batch_norm_frozen_cuda import _frozen_batch_norm_statistics
         frozen = _frozen_batch_norm_statistics(x, weight, bias, eps)
         if frozen is not None:
             return (*frozen, False) if return_updated else frozen
-    shape = tuple(x.shape)
-    n, c = shape[0], shape[1]
+    n = int(shape[0])
+    c = int(shape[1])
     dtype = _dtype_name(x.dtype)
-    if x.ndim == 4 and c % 4 == 0 and dtype == "float32":
+    if ndim == 4 and c % 4 == 0 and dtype == "float32":
         source = channels_last_source(x)
         if source is None:
             # Accept a convolution's offered layout only if its view is usable.
@@ -1307,14 +1327,16 @@ def _batch_norm_cuda_statistics(x, weight, bias, eps, running_stats=None,
                 source = _nhwc_source(offered)
         if source is not None and not requested_by_torch_autograd():
             res = _batch_norm_nhwc_statistics(
-                source, shape, weight, bias, eps, running_stats=running_stats
+                source, tuple(shape), weight, bias, eps, running_stats=running_stats
             )
             return res if return_updated else res[:3]
-    spatial = _spatial_size(shape)
-    stats_mode, running_inputs = _running_stats_mode(x, c, n * spatial, running_stats)
+    spatial = int(shape[2]) * int(shape[3]) if ndim == 4 else _spatial_size(shape)
+    stats_mode, running_inputs = _running_stats_mode(
+        x, c, n * spatial, running_stats, x_is_fp32=(dtype == "float32")
+    )
     key = (n, c, spatial, float(eps), _vector(dtype, spatial))
     # As in Function.apply, a fresh instance already is a one-shot context.
-    call = _batch_norm_cuda_cls(*key, stats_mode=stats_mode)()
+    call = object.__new__(_batch_norm_cuda_cls(*key, stats_mode=stats_mode))
     if running_inputs:
         call._running_inputs = running_inputs
     y = call._run_call(x, weight, bias)
@@ -1330,16 +1352,16 @@ def _batch_norm_cuda_statistics(x, weight, bias, eps, running_stats=None,
         # nobody runs unless something else reads it.
         if act not in _ACTIVATIONS:
             return None
-        fused = _batch_norm_cuda_cls(*key, act)()
+        fused = object.__new__(_batch_norm_cuda_cls(*key, act))
         return fused._run_call(x, weight, bias, *stats)
 
     def fuse_residual(act, r):
         # `relu(y + r)`, a bottleneck's output: the add in the same pass too.
         # A ResNet-50 training step spent 5.0 ms on the add and relu alone.
-        if (act != "relu" or tuple(r.shape) != shape
+        if (act != "relu" or tuple(r.shape) != tuple(shape)
                 or _dtype_name(r.dtype) != dtype):
             return None
-        fused = _batch_norm_cuda_cls(*key, act, True)()
+        fused = object.__new__(_batch_norm_cuda_cls(*key, act, True))
         return fused._run_call(x, weight, bias, r, *stats)
     offer_activation(y, fuse_activation, residual=fuse_residual)
     return (y, mean, var, updated_flag) if return_updated else (y, mean, var)
@@ -1350,9 +1372,11 @@ def _batch_norm_nhwc_statistics(source, shape, weight, bias, eps, running_stats=
     kernels read the storage as it lies, and the output goes out the same
     way, so a channels-last convolution chain stays channels-last."""
     count = shape[0] * shape[2] * shape[3]
-    stats_mode, running_inputs = _running_stats_mode(source, shape[1], count, running_stats)
+    stats_mode, running_inputs = _running_stats_mode(
+        source, shape[1], count, running_stats, x_is_fp32=True
+    )
     key = (count, shape[1], float(eps))
-    call = _batch_norm_nhwc_cls(*key, stats_mode=stats_mode)()
+    call = object.__new__(_batch_norm_nhwc_cls(*key, stats_mode=stats_mode))
     if running_inputs:
         call._running_inputs = running_inputs
     out = call._run_call(source, weight, bias)
@@ -1365,7 +1389,7 @@ def _batch_norm_nhwc_statistics(source, shape, weight, bias, eps, running_stats=
     def fuse_activation(act):
         if act not in _ACTIVATIONS:
             return None
-        fused = _batch_norm_nhwc_cls(*key, act)()
+        fused = object.__new__(_batch_norm_nhwc_cls(*key, act))
         return channels_last_view(fused._run_call(source, weight, bias, *stats))
 
     def fuse_residual(act, r, storage=False):
@@ -1381,7 +1405,7 @@ def _batch_norm_nhwc_statistics(source, shape, weight, bias, eps, running_stats=
             residual = channels_last_source(r) if tuple(r.shape) == shape else None
         if residual is None:
             return None
-        fused = _batch_norm_nhwc_cls(*key, act, True)()
+        fused = object.__new__(_batch_norm_nhwc_cls(*key, act, True))
         return channels_last_view(
             fused._run_call(source, weight, bias, residual, *stats))
     offer_activation(y, fuse_activation, residual=fuse_residual, storage=out)
