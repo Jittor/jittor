@@ -76,6 +76,7 @@ include backends/acl/kernels/ascendc/gdn_decode.cpp
 include backends/acl/kernels/ascendc/gdn_prefill_v2.cpp
 include backends/acl/kernels/ascendc/moe_gated_shared.cpp
 include backends/acl/kernels/ascendc/vit_rope_pad.cpp
+include backends/acl/kernels/native/acl_eager_arith_dispatch.cc
 include backends/acl/kernels/native/acl_eager_matmul_dispatch.cc
 include backends/acl/kernels/native/acl_eager_ops.cc
 include backends/acl/kernels/native/acl_eager_optim_dispatch.cc
@@ -354,6 +355,8 @@ include backends/cuda/libraries/cusparse/src/cusparse_wrapper.cc
 include backends/cuda/libraries/cusparse/src/helper_cusparse.cc
 include backends/cuda/libraries/cutt/include/cutt_wrapper.h
 include backends/cuda/libraries/cutt/src/cutt_wrapper.cc
+include backends/cuda/ops/cuda_arith_dispatch.cc
+include backends/cuda/ops/cuda_arith_reduce.cc
 include backends/cuda/ops/cuda_copy_elide.cc
 include backends/cuda/ops/cuda_copy_setitem.cc
 include backends/cuda/ops/cuda_copy_setitem_scalar.cc
@@ -371,6 +374,8 @@ include backends/cuda/ops/cuda_module_mlp_act_dispatch.cc
 include backends/cuda/ops/cuda_module_norm_dispatch.cc
 include backends/cuda/ops/cuda_module_rms_norm_dispatch.cc
 include backends/cuda/ops/cuda_ops_dispatch.cc
+include backends/cuda/ops/cuda_rope_dispatch.cc
+include backends/cuda/ops/cuda_views_dispatch.cc
 include backends/cuda/ops/dispatch_common.h
 include backends/cuda/ops/elementwise/elementwise_dispatch.cc
 include backends/cuda/ops/elementwise/fast_binary_ext_op.cc
@@ -1622,6 +1627,8 @@ include src/bindings/pybind/py_var_tracer_interface.h
 include src/bindings/pyjt/dlpack.cc
 include src/bindings/pyjt/dlpack.h
 include src/bindings/pyjt/dlpack_api.h
+include src/bindings/pyjt/fast/py_acl_arith_decl.h
+include src/bindings/pyjt/fast/py_cuda_arith_decl.h
 include src/bindings/pyjt/fast/py_cuda_decode_decl.h
 include src/bindings/pyjt/fast/py_fast_accessors_optim.cc
 include src/bindings/pyjt/fast/py_fast_arithmetic_views.cc
@@ -1669,6 +1676,8 @@ include src/bindings/pyjt/py_ring_buffer.cc
 include src/bindings/pyjt/py_ring_buffer.h
 include src/bindings/pyjt/py_rocm_fast_hooks.cc
 include src/bindings/pyjt/py_rocm_fast_hooks.h
+include src/bindings/pyjt/py_rope_provenance.cc
+include src/bindings/pyjt/py_rope_provenance.h
 include src/bindings/pyjt/py_serving_ops.cc
 include src/bindings/pyjt/py_serving_ops.h
 include src/bindings/pyjt/py_tensor_frontend.cc
@@ -1971,6 +1980,8 @@ include src/ops/composite/where_op.h
 include src/ops/composite/write_back_op.cc
 include src/ops/composite/write_back_op.h
 include src/ops/conv2d_layout.h
+include src/ops/inplace_writeback.cc
+include src/ops/inplace_writeback.h
 include src/ops/layout_propagation.cc
 include src/ops/layout_propagation.h
 include src/ops/op_register.cc
@@ -1984,6 +1995,8 @@ include src/ops/reindex_op.h
 include src/ops/reindex_reduce_op.cc
 include src/ops/reindex_reduce_op.h
 include src/ops/rocm_rotary_fusion.h
+include src/ops/rope_provenance.cc
+include src/ops/rope_provenance.h
 include src/ops/scan_op.cc
 include src/ops/scan_op.h
 include src/ops/segmented_op.cc
