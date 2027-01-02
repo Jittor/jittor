@@ -2999,6 +2999,10 @@ def _install_module_methods(nn, registry=None):
     if not hasattr(M, "register_parameter"):
         M.register_parameter = _register_parameter
     M.register_buffer = _register_buffer
+    nn_owner = getattr(nn.Module, "_nn_frontend_owner", None)
+    if nn_owner is not None:
+        nn_owner.default_register_parameter = M.register_parameter
+        nn_owner.default_register_buffer = M.register_buffer
     M.add_module = _add_module
     if not hasattr(M, "type"):
         M.type = _module_type
