@@ -215,6 +215,59 @@ class TestLoadHonoursSavedStrides(unittest.TestCase):
         with self.assertRaises(pickle.UnpicklingError):
             self._load(5, (3,), (-1,))
 
+    def test_legacy_non_zip_pickle_returns_torch_tensor_with_layout(self):
+        """Legacy PyTorch 1.x non-zip pickles must yield torch.Tensor, not raw Var."""
+        arr = np.arange(6, dtype=np.float32).reshape(2, 3)
+
+        class _LegacyPickler(_Pickler):
+            def persistent_id(self, obj):
+                if isinstance(obj, _StorageRef):
+                    return ("storage", _Global("torch", obj.storage_type), obj.key, obj.location, int(obj.array.size), None)
+                return None
+
+        buf = io.BytesIO()
+        pickle.dump(0x1950a86a20f9469cfc6c, buf, protocol=2)
+        pickle.dump(1001, buf, protocol=2)
+        pickle.dump({"protocol_version": 1001, "little_endian": True, "type_sizes": {"short": 2, "int": 4, "long": 8}}, buf, protocol=2)
+        ref = _StorageRef("0", arr.reshape(-1), "FloatStorage")
+        payload = {
+            "contiguous": _Rebuild(ref, 0, (2, 3), (3, 1)),
+            "transposed": _Rebuild(ref, 0, (3, 2), (1, 3)),
+        }
+        _LegacyPickler(buf, protocol=2).dump(payload)
+        pickle.dump(["0"], buf, protocol=2)
+        buf.write(np.int64(arr.size).tobytes())
+        buf.write(arr.tobytes())
+        raw = buf.getvalue()
+
+        path = os.path.join(self.tmp, "legacy_expect.pkl")
+        with open(path, "wb") as fh:
+            fh.write(raw)
+
+        for source in (path, io.BytesIO(raw)):
+            got = torch.load(source, weights_only=True)
+            self.assertIsInstance(got["contiguous"], torch.Tensor)
+            self.assertIsInstance(got["transposed"], torch.Tensor)
+            self.assertEqual(got["contiguous"].layout, torch.strided)
+            self.assertEqual(got["transposed"].layout, torch.strided)
+            self.assertEqual(got["contiguous"].device.type, "cpu")
+            torch.testing.assert_close(got["contiguous"], torch.tensor(arr))
+            torch.testing.assert_close(got["transposed"], torch.tensor(arr.T))
+
+        # Ambient device context must not override deserialization into meta/cuda.
+        with torch.device("meta"):
+            got_under_meta = torch.load(path, weights_only=True)
+        self.assertIsInstance(got_under_meta["contiguous"], torch.Tensor)
+        self.assertEqual(got_under_meta["contiguous"].device.type, "cpu")
+        torch.testing.assert_close(got_under_meta["contiguous"], torch.tensor(arr))
+
+        if torch.cuda.is_available():
+            got_cuda = torch.load(path, map_location="cuda", weights_only=True)
+            self.assertIsInstance(got_cuda["contiguous"], torch.Tensor)
+            self.assertEqual(got_cuda["contiguous"].device.type, "cuda")
+            self.assertEqual(got_cuda["contiguous"].layout, torch.strided)
+            torch.testing.assert_close(got_cuda["contiguous"].cpu(), torch.tensor(arr))
+
 
 if __name__ == "__main__":
     unittest.main()
