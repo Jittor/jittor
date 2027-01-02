@@ -195,13 +195,10 @@ def wrap_native_return(op_key, result, out_target, args, jittor_mod):
         return result
     rt_name, out_name = pair
     if out_target is not None:
+        from .installers.core import _check_out_tuple_autograd
         from .installers.tensor.ordering import _write_ordering_out
-        if (not isinstance(out_target, (tuple, list)) or len(out_target) != 2
-                or not all(isinstance(t, jittor_mod.Var) for t in out_target)):
-            raise TypeError(f"{op_key}(): out must be a pair of tensors")
-        if not jittor_mod.flags.no_grad and any(t.requires_grad for t in (args[0], *out_target)):
-            raise RuntimeError(f"{op_key}(): out= does not support automatic differentiation")
-        return _write_ordering_out(out_target, result[0], result[1], RETURN_TYPES[out_name], op_key)
+        _check_out_tuple_autograd(op_key, out_target, inputs=(args[0],), expected_len=2)
+        return _write_ordering_out(out_target, result[0], result[1], RETURN_TYPES[out_name], op_key, inputs=(args[0],))
     if isinstance(result, tuple):
         return RETURN_TYPES[rt_name](result)
     return result

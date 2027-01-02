@@ -440,19 +440,6 @@ def _aten_to(torch, name, function, x, kwargs):
     return _invoke_captured_method(x, "to", function, *args, **options)
 
 
-def _out_without_derivative(torch_mod, name, result, inputs):
-    class UnsupportedDerivative(torch_mod.autograd.Function):
-        @staticmethod
-        def forward(ctx, value, *sources):
-            return value
-
-        @staticmethod
-        def backward(ctx, grad):
-            raise RuntimeError(f"derivative for aten::{name} is not implemented")
-
-    return UnsupportedDerivative.apply(result, *inputs)
-
-
 def aten_eager_call(torch_mod, name, function, args, kwargs, overload="default"):
     """Execute an eager ATen overload, writing to its caller-owned destinations."""
     if overload == "out" and name in _NATIVE_OUTPUTS:
@@ -463,7 +450,7 @@ def aten_eager_call(torch_mod, name, function, args, kwargs, overload="default")
         return tuple(_write_tensor_out(dest, value, name, inputs=args, exact_dtype=True)
                      for dest, value in zip(buffers, results))
     if kwargs.get("out") is not None:
-        from .installers.core import _write_tensor_out
+        from .installers.core import _out_without_derivative, _write_tensor_out
         inner_kw = dict(kwargs)
         out = inner_kw.pop("out")
         if name in ("ones", "zeros", "full", "empty", "arange",

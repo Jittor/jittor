@@ -2493,6 +2493,9 @@ def _add(input, other, *, alpha=1, out=None):
         handled, result = _dispatch_scaled_binary("add", _add, input, other, alpha, out)
         if handled:
             return result
+    if out is not None:
+        from ..core import _check_out_autograd
+        _check_out_autograd("add", out, inputs=(input, other))
     input = _dense_arithmetic_operand(input)
     other = _dense_arithmetic_operand(other)
     _check_meta_binary_devices(input, other)
@@ -2503,7 +2506,7 @@ def _add(input, other, *, alpha=1, out=None):
         input, other = _scaled_add_operands(input, other, alpha)
     result = input + other if _has_wide_unsigned_operand(input, other) else _native_add(input, other)
     if out is not None:
-        return _owner._assign_out(out, result)
+        return _owner._assign_out(out, result, "add", (input, other))
     return result
 
 
@@ -2513,6 +2516,9 @@ def _sub(input, other, *, alpha=1, out=None):
         handled, result = _dispatch_scaled_binary("sub", _sub, input, other, alpha, out)
         if handled:
             return result
+    if out is not None:
+        from ..core import _check_out_autograd
+        _check_out_autograd("sub", out, inputs=(input, other))
     input = _dense_arithmetic_operand(input)
     other = _dense_arithmetic_operand(other)
     if _preserve_autocast_arithmetic():
@@ -2525,7 +2531,7 @@ def _sub(input, other, *, alpha=1, out=None):
             input, other = _scaled_add_operands(input, other, alpha)
         result = input - other
     if out is not None:
-        return _owner._assign_out(out, result)
+        return _owner._assign_out(out, result, "sub", (input, other))
     return result
 
 
@@ -4578,20 +4584,20 @@ def _prepare_matmul_native_args(op_key, args, kwargs, out_target, implementation
                 if len(args) == pos:
                     args += (kwargs.pop(name),)
     n_ops = 3 if op_key == "baddbmm" else 2
+    if out_target is not None:
+        from ..core import _check_out_autograd
+        _check_out_autograd(op_key, out_target, inputs=args[:n_ops])
     if args:
         head = _prepare_matmul_operands(*args[:n_ops], out=out_target)
         args = tuple(head) + args[n_ops:]
     fast_val = None
     if out_target is not None:
+        from ..core import _write_tensor_out
         from ...frontend import tensor_frontend
         like = next((a for a in args if isinstance(a, _NativeVar)), None)
         with tensor_frontend(tensor_type, like=like, default_placement=False),                 _owner.jt.flag_scope(amp_reg=_owner.jt.amp_flags.disabled):
             res = implementation(*args, **kwargs)
-            if tuple(out_target.shape) != tuple(res.shape):
-                out_target.assign(res.cast(out_target.dtype))
-            else:
-                out_target.copy_(res)
-            fast_val = out_target
+            fast_val = _write_tensor_out(out_target, res, op_key, inputs=args[:n_ops])
     elif op_key == "matmul" and not kwargs and len(args) == 2:
         direct = getattr(implementation, "_frontend_batched_matmul", None)
         if direct is not None:

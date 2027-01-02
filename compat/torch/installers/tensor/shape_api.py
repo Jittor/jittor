@@ -565,6 +565,9 @@ def _torch_var_sum(self, *a, **k):
 
 
 def _sum_impl(self, a, k, dt, out):
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("sum", out, inputs=(self,))
     if dt is not None:
         self = self.cast(dt)
     ndim = self.ndim
@@ -576,10 +579,7 @@ def _sum_impl(self, a, k, dt, out):
         _validate_scalar_reduce_dims(requested)
         result = self.clone()
         if out is not None:
-            if tuple(out.shape) != tuple(result.shape):
-                out.assign(result.cast(out.dtype))
-                return out
-            return out.copy_(result)
+            return _write_tensor_out(out, result, "sum", inputs=(self,))
         return result
     if out is None and dt is None and ndim == 4 and jt.flags.no_grad:
         if (a == (-1,) and not k) or (not a and k == {"dim": -1}):
@@ -592,8 +592,7 @@ def _sum_impl(self, a, k, dt, out):
     if dt is not None and _jittor_dtype_name(result.dtype) != dt:
         result = result.cast(dt)
     if out is not None:
-        out.assign(result)
-        return out
+        return _write_tensor_out(out, result, "sum", inputs=(self,))
     return result
 
 
@@ -602,6 +601,9 @@ def _torch_sum(input, *a, **k):
         if not a and "dim" not in k and "axis" not in k:
             _invalid_reduction_out("sum", (input,), k, module=True)
         out = k.pop("out")
+        if out is not None:
+            from ..core import _check_out_autograd
+            _check_out_autograd("sum", out, inputs=(input,))
         dt = k.pop("dtype", None)
         a, k = _norm_reduce_kw(a, k)
         return _sum_impl(input, a, k, _reduction_target("sum", input, a, dt, out), out)
@@ -780,13 +782,13 @@ def _axis_reduce(name, self, *a, **k):
                     "%s(): argument 'dim' must be tuple of ints, not %s"
                     % (name, type(raw_dim).__name__)
                 )
+        if out is not None:
+            from ..core import _check_out_autograd, _write_tensor_out
+            _check_out_autograd(name, out, inputs=(self,))
         a, k = _norm_reduce_kw(a, k_copy)
         result = orig(self, *a, **k)
         if out is not None:
-            if tuple(out.shape) != tuple(result.shape):
-                out.assign(result.cast(out.dtype))
-                return out
-            return out.copy_(result)
+            return _write_tensor_out(out, result, name, inputs=(self,))
         return result
     if "axis" in k:
         k["dim"] = k.pop("axis")
@@ -841,6 +843,9 @@ def _method_mean(self, *a, **k):
 
 
 def _mean_impl(self, a, k, out):
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("mean", out, inputs=(self,))
     # torch casts the input before reducing when dtype is supplied. The native
     # reduction has no dtype keyword, and passing it through raises TypeError.
     target = _reduction_target("mean", self, a, k.pop("dtype", None), out)
@@ -853,10 +858,7 @@ def _mean_impl(self, a, k, out):
             _validate_scalar_reduce_dims(requested)
         result = self.clone()
         if out is not None:
-            if tuple(out.shape) != tuple(result.shape):
-                out.assign(result.cast(out.dtype))
-                return out
-            return out.copy_(result)
+            return _write_tensor_out(out, result, "mean", inputs=(self,))
         return result
     if (out is None and self.ndim == 4 and jt.flags.use_cuda and jt.flags.no_grad
             and not jt.flags.amp_reg and not self._storage_is_contiguous()):
@@ -871,10 +873,7 @@ def _mean_impl(self, a, k, out):
                 return fast
     result = _plain_reduce('mean', self, *a, **k)
     if out is not None:
-        if tuple(out.shape) != tuple(result.shape):
-            out.assign(result.cast(out.dtype))
-            return out
-        return out.copy_(result)
+        return _write_tensor_out(out, result, "mean", inputs=(self,))
     return result
 
 
@@ -892,6 +891,9 @@ def _torch_prod(input, *a, **k):
 
 
 def _prod_impl(self, a, k, out):
+    if out is not None:
+        from ..core import _check_out_autograd, _write_tensor_out
+        _check_out_autograd("prod", out, inputs=(self,))
     reduce_dtype = _reduction_target("prod", self, a, k.pop("dtype", None), out)
     if reduce_dtype is not None:
         self = self.cast(reduce_dtype)
@@ -904,10 +906,7 @@ def _prod_impl(self, a, k, out):
             _validate_scalar_reduce_dims(requested)
         result = self.clone()
         if out is not None:
-            if tuple(out.shape) != tuple(result.shape):
-                out.assign(result.cast(out.dtype))
-                return out
-            return out.copy_(result)
+            return _write_tensor_out(out, result, "prod", inputs=(self,))
         return result
     # Fast warp-per-row CUDA path for single last-dim prod reductions
     dim = a[0] if len(a) >= 1 else k.get('dim', k.get('axis', None))
@@ -933,10 +932,7 @@ def _prod_impl(self, a, k, out):
     if reduce_dtype is not None and _jittor_dtype_name(result.dtype) != reduce_dtype:
         result = result.cast(reduce_dtype)
     if out is not None:
-        if tuple(out.shape) != tuple(result.shape):
-            out.assign(result.cast(out.dtype))
-            return out
-        return out.copy_(result)
+        return _write_tensor_out(out, result, "prod", inputs=(self,))
     return result
 
 

@@ -382,31 +382,84 @@ def aminmax(input, dim=None, keepdim=False, *, out=None):
     """Return named minimum and maximum reductions."""
     from . import (
         _aminmax_impl,
+        jt,
     )
-    res = _aminmax_impl(input, dim=dim, keepdim=keepdim)
-    if out is not None:
-        out_min, out_max = out
-        res_dt = str(res.min.dtype).replace("torch.", "")
-        in_dev = getattr(input, "device", None)
-        for target_buf, label in ((out_min, "min"), (out_max, "max")):
-            buf_dt = str(target_buf.dtype).replace("torch.", "")
-            if buf_dt != res_dt:
-                raise RuntimeError(
-                    f"aminmax(): expected out.{label} dtype {res_dt}, got {buf_dt}"
-                )
-            if getattr(target_buf, "device", None) != in_dev:
-                raise RuntimeError(
-                    f"aminmax(): expected out.{label} on device {in_dev}, got {getattr(target_buf, 'device', None)}"
-                )
-        if tuple(out_min.shape) != tuple(res.min.shape):
-            out_min.resize_(tuple(res.min.shape))
-        if tuple(out_max.shape) != tuple(res.max.shape):
-            out_max.resize_(tuple(res.max.shape))
-        from ...return_types import aminmax_out
-        out_min.copy_(res.min)
-        out_max.copy_(res.max)
-        return aminmax_out((out_min, out_max))
-    return res
+    if out is None:
+        return _aminmax_impl(input, dim=dim, keepdim=keepdim)
+    from ..core import _is_trainable_leaf_or_leaf_view, _out_without_derivative
+    from ...context import get_install_context
+    if not isinstance(out, (tuple, list)):
+        raise TypeError(
+            f"aminmax(): argument 'out' must be tuple of Tensors, not {type(out).__name__}"
+        )
+    if len(out) != 2:
+        raise TypeError(f"aminmax(): expected tuple of 2 elements but got {len(out)}")
+    for idx, item in enumerate(out):
+        if not isinstance(item, jt.Var):
+            raise TypeError(
+                f"aminmax(): expected Tensor as element {idx} in argument 'out', "
+                f"but got {type(item).__name__}"
+            )
+    out_min, out_max = out
+    grad_enabled = not jt.flags.no_grad
+    if grad_enabled and (
+        _is_trainable_leaf_or_leaf_view(out_min)
+        or _is_trainable_leaf_or_leaf_view(out_max)
+    ):
+        raise RuntimeError(
+            "aten::aminmax(): functions with out=... arguments don't support "
+            "automatic differentiation, but one of the arguments requires grad."
+        )
+    with jt.no_grad():
+        res = _aminmax_impl(input, dim=dim, keepdim=keepdim)
+    res_dt = str(res.min.dtype).replace("torch.", "")
+    in_dev = getattr(input, "device", None)
+    for target_buf, label in ((out_min, "min"), (out_max, "max")):
+        buf_dt = str(target_buf.dtype).replace("torch.", "")
+        if buf_dt != res_dt:
+            raise RuntimeError(
+                f"aminmax(): expected out.{label} dtype {res_dt}, got {buf_dt}"
+            )
+        if getattr(target_buf, "device", None) != in_dev:
+            raise RuntimeError(
+                f"aminmax(): expected out.{label} on device {in_dev}, got {getattr(target_buf, 'device', None)}"
+            )
+    wrapped_min = None
+    wrapped_max = None
+    if grad_enabled:
+        sources = []
+        for candidate in (input, out_min, out_max):
+            if (
+                isinstance(candidate, jt.Var)
+                and bool(getattr(candidate, "requires_grad", False))
+                and not _any_is(sources, candidate)
+            ):
+                sources.append(candidate)
+        if sources:
+            torch_mod = get_install_context(jt).target_namespace
+            wrapped_min = _out_without_derivative(torch_mod, "aminmax", res.min, sources)
+            wrapped_max = _out_without_derivative(torch_mod, "aminmax", res.max, sources)
+    for target_buf, value, wrapped in (
+        (out_min, res.min, wrapped_min),
+        (out_max, res.max, wrapped_max),
+    ):
+        if tuple(target_buf.shape) != tuple(value.shape):
+            if getattr(target_buf, "_is_meta", False):
+                target_buf.assign(value)
+                if wrapped is not None:
+                    target_buf.copy_(wrapped)
+                continue
+            target_buf.resize_(tuple(value.shape))
+        target_buf.copy_(wrapped if wrapped is not None else value)
+    from ...return_types import aminmax_out
+    return aminmax_out((out_min, out_max))
+
+
+def _any_is(items, target):
+    for item in items:
+        if item is target:
+            return True
+    return False
 
 
 def _logcumsumexp_impl(input, dim):

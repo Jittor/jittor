@@ -13,9 +13,9 @@ def mode(input, dim=-1, keepdim=False, *, out=None):
     if input.is_complex():
         raise RuntimeError("mode does not support complex tensors")
     if out is not None:
+        from ..core import _check_out_tuple_autograd
+        _check_out_tuple_autograd("mode", out, inputs=(input,), expected_len=2)
         values, indices = out
-        if torch.is_grad_enabled() and any(value.requires_grad for value in (input, values, indices)):
-            raise RuntimeError("mode with an out argument does not support automatic differentiation")
         if values.dtype != input.dtype or indices.dtype != torch.int64:
             raise RuntimeError("mode out tensors must use the input dtype and int64 indices")
         if values.device != input.device or indices.device != input.device:
