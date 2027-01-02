@@ -340,9 +340,64 @@ class TestTorchvisionFacade(unittest.TestCase):
 
         t3 = torch.arange(3 * 3 * 4, dtype=torch.float32, device="cpu").reshape(3, 3, 4)
         gray_t = tvT.RandomGrayscale(p=1.0)(t3)
+        self.assertIs(type(gray_t), torch.Tensor)
         self.assertEqual(tuple(gray_t.shape), (3, 3, 4))
         np.testing.assert_allclose(gray_t[0].numpy(), gray_t[1].numpy(), rtol=1e-6)
         np.testing.assert_allclose(gray_t[1].numpy(), gray_t[2].numpy(), rtol=1e-6)
+
+        import torchvision.transforms.functional as tvF
+        gray_1 = tvF.rgb_to_grayscale(t3, num_output_channels=1)
+        gray_3 = tvF.rgb_to_grayscale(t3, num_output_channels=3)
+        self.assertIs(type(gray_1), torch.Tensor)
+        self.assertIs(type(gray_3), torch.Tensor)
+        self.assertEqual(tuple(gray_1.shape), (1, 3, 4))
+        self.assertEqual(tuple(gray_3.shape), (3, 3, 4))
+        rgb_from_gray = tvF.grayscale_to_rgb(gray_1)
+        self.assertIs(type(rgb_from_gray), torch.Tensor)
+        self.assertEqual(tuple(rgb_from_gray.shape), (3, 3, 4))
+
+        raw_var = jt.array(np.arange(3 * 3 * 4, dtype=np.float32).reshape(3, 3, 4))
+        self.assertIs(type(tvF.rgb_to_grayscale(raw_var, num_output_channels=1)), jt.Var)
+
+    def test_functional_pad_tensor_modes_2d_and_3d(self):
+        import torchvision.transforms.functional as tvF
+
+        # padding=[l, t, r, b] -> np.pad width on last two dims: ((t, b), (l, r))
+        padding = [1, 2, 2, 1]
+        l, t, r, b = padding
+        for name, use_cuda in _DEVICES:
+            with self.subTest(device=name), jt.flag_scope(use_cuda=use_cuda):
+                arr2 = np.arange(4 * 5, dtype=np.float32).reshape(4, 5)
+                arr3 = np.arange(3 * 4 * 5, dtype=np.float32).reshape(3, 4, 5)
+                t2 = torch.tensor(arr2.copy(), device=name)
+                t3 = torch.tensor(arr3.copy(), device=name)
+                for mode in ("constant", "edge", "reflect", "symmetric"):
+                    kwargs = {"fill": 7} if mode == "constant" else {}
+                    np_kwargs = {"constant_values": 7} if mode == "constant" else {}
+
+                    out2 = tvF.pad(t2, padding, padding_mode=mode, **kwargs)
+                    out3 = tvF.pad(t3, padding, padding_mode=mode, **kwargs)
+                    self.assertIsInstance(out2, torch.Tensor)
+                    self.assertIsInstance(out3, torch.Tensor)
+                    if name == "cuda":
+                        jt.sync([out2, out3])
+                        self.assertEqual(out2.location(), "device")
+                        self.assertEqual(out3.location(), "device")
+
+                    exp2 = np.pad(arr2, ((t, b), (l, r)), mode=mode, **np_kwargs)
+                    exp3 = np.pad(arr3, ((0, 0), (t, b), (l, r)), mode=mode, **np_kwargs)
+                    np.testing.assert_array_equal(out2.cpu().numpy(), exp2)
+                    np.testing.assert_array_equal(out3.cpu().numpy(), exp3)
+
+                # Symmetric padding larger than spatial dim and zero-pad non-aliasing
+                wide_sym = tvF.pad(t3, [6, 0, 6, 0], padding_mode="symmetric")
+                self.assertIsInstance(wide_sym, torch.Tensor)
+                exp_wide = np.pad(arr3, ((0, 0), (0, 0), (6, 6)), mode="symmetric")
+                np.testing.assert_array_equal(wide_sym.cpu().numpy(), exp_wide)
+
+                zero_sym = tvF.pad(t3, 0, padding_mode="symmetric")
+                self.assertIsNot(zero_sym, t3)
+                np.testing.assert_array_equal(zero_sym.cpu().numpy(), arr3)
 
 
 if __name__ == "__main__":

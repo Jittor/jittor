@@ -375,6 +375,52 @@ def _normalize(img, mean, std, inplace=False, **k):
         out = (tf - m) / s
     return _frontend_tensor(out)
 
+def _pad_symmetric_1d(x, pad_before, pad_after, dim):
+    size = int(x.shape[dim])
+    if size <= 0:
+        raise RuntimeError(
+            f"Expected non-empty spatial dimensions for symmetric padding, got {list(x.shape)}"
+        )
+    if pad_before < 0 or pad_after < 0:
+        start = -pad_before if pad_before < 0 else 0
+        stop = size + pad_after if pad_after < 0 else size
+        idx = [slice(None)] * x.ndim
+        idx[dim] = slice(start, stop)
+        x = x[tuple(idx)]
+        pad_before = max(0, pad_before)
+        pad_after = max(0, pad_after)
+    if pad_before == 0 and pad_after == 0:
+        return x
+    cur = x
+    if (
+        pad_before > 0
+        and pad_after > 0
+        and pad_before <= int(cur.shape[dim])
+        and pad_after <= int(cur.shape[dim])
+    ):
+        l_idx = [slice(None)] * cur.ndim
+        l_idx[dim] = slice(0, pad_before)
+        r_idx = [slice(None)] * cur.ndim
+        r_idx[dim] = slice(int(cur.shape[dim]) - pad_after, int(cur.shape[dim]))
+        return _jt.concat(
+            [_jt.flip(cur[tuple(l_idx)], dim), cur, _jt.flip(cur[tuple(r_idx)], dim)],
+            dim=dim,
+        )
+    while pad_before > 0:
+        step = min(pad_before, int(cur.shape[dim]))
+        l_idx = [slice(None)] * cur.ndim
+        l_idx[dim] = slice(0, step)
+        cur = _jt.concat([_jt.flip(cur[tuple(l_idx)], dim), cur], dim=dim)
+        pad_before -= step
+    while pad_after > 0:
+        step = min(pad_after, int(cur.shape[dim]))
+        r_idx = [slice(None)] * cur.ndim
+        r_idx[dim] = slice(int(cur.shape[dim]) - step, int(cur.shape[dim]))
+        cur = _jt.concat([cur, _jt.flip(cur[tuple(r_idx)], dim)], dim=dim)
+        pad_after -= step
+    return cur
+
+
 def _pad(img, padding, fill=0, padding_mode="constant", **k):
     from PIL import Image as _Im, ImageOps as _ImageOps
     if isinstance(img, _Im.Image):
@@ -404,20 +450,45 @@ def _pad(img, padding, fill=0, padding_mode="constant", **k):
     # padding: int or [l,t,r,b] (torchvision) ; jittor F.pad wants (l,r,t,b)
     pad_mode = "replicate" if padding_mode == "edge" else padding_mode
     if isinstance(padding, int):
-        l = r = t = b = padding
+        l = r = t = b = int(padding)
         pads = [l, r, t, b]
     elif len(padding) == 2:
-        l = r = padding[0]; t = b = padding[1]
+        l = r = int(padding[0]); t = b = int(padding[1])
         pads = [l, r, t, b]
     elif len(padding) == 4:
-        l, t, r, b = padding
+        l, t, r, b = (int(v) for v in padding)
         pads = [l, r, t, b]
     else:
         pads = list(padding)
     if pad_mode == "constant":
         out = _nn.pad(img, pads, mode="constant", value=fill)
+    elif pad_mode == "symmetric":
+        if len(pads) != 4 or img.ndim < 2:
+            raise ValueError(
+                f"symmetric padding requires a 2D+ tensor and 1/2/4 padding elements, got ndim={img.ndim}, padding={padding!r}"
+            )
+        l, r, t, b = pads
+        out = _pad_symmetric_1d(img, l, r, -1)
+        out = _pad_symmetric_1d(out, t, b, -2)
+        if out is img:
+            out = img.clone()
     else:
-        out = _nn.pad(img, pads, mode=pad_mode)
+        if len(pads) == 4 and img.ndim in (2, 3):
+            added = 4 - img.ndim
+            work = img
+            for _ in range(added):
+                work = work.unsqueeze(0)
+            out = _nn.pad(work, pads, mode=pad_mode)
+            for _ in range(added):
+                out = out.squeeze(0)
+        elif len(pads) == 4 and img.ndim > 4:
+            lead = tuple(int(s) for s in img.shape[:-2])
+            h, w = int(img.shape[-2]), int(img.shape[-1])
+            work = img.reshape(-1, 1, h, w)
+            out = _nn.pad(work, pads, mode=pad_mode)
+            out = out.reshape(*lead, int(out.shape[-2]), int(out.shape[-1]))
+        else:
+            out = _nn.pad(img, pads, mode=pad_mode)
     return out if type(img) is _jt.Var else _frontend_tensor(out)
 
 def _crop(img, top, left, height, width, **k):
@@ -467,7 +538,8 @@ def _rgb_to_grayscale(img, num_output_channels=1):
                 + img[..., 2:3, :, :].float32() * 0.114).cast(img.dtype)
     else:
         raise ValueError("image tensor must have 1, 3, or 4 channels")
-    return _jt.concat([gray, gray, gray], dim=-3) if num_output_channels == 3 else gray
+    out = _jt.concat([gray, gray, gray], dim=-3) if num_output_channels == 3 else gray
+    return out if type(img) is _jt.Var else _frontend_tensor(out)
 
 def _grayscale_to_rgb(img):
     from PIL import Image as _Im
