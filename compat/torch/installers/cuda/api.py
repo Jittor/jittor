@@ -2732,12 +2732,16 @@ def _api_g__C__autograd__pop_saved_tensors_default_hooks(*a, **k):
     return None
 
 
-class _CudnnFlags:
+class _CudnnFlags(contextlib.ContextDecorator):
     """`torch.backends.cudnn.flags(...)`: set the switches, then put them back.
 
-    A context manager, which is how callers use it::
+    Works both as a context manager and as a function decorator::
 
         with torch.backends.cudnn.flags(enabled=False, benchmark=True):
+            ...
+
+        @torch.backends.cudnn.flags(allow_tf32=False)
+        def fn():
             ...
 
     **It restores the attributes; it does not change which kernels run.** The
@@ -2757,17 +2761,23 @@ class _CudnnFlags:
     def __init__(self, module, values):
         self._module = module
         self._values = values
-        self._saved = {}
+        self._saved_stack = []
+
+    def _recreate_cm(self):
+        return _CudnnFlags(self._module, self._values)
 
     def __enter__(self):
+        saved = {}
         for name in self._NAMES:
             if name in self._values:
-                self._saved[name] = getattr(self._module, name, None)
+                saved[name] = getattr(self._module, name, None)
                 setattr(self._module, name, self._values[name])
+        self._saved_stack.append(saved)
         return None
 
     def __exit__(self, exc_type, exc, traceback):
-        for name, previous in self._saved.items():
+        saved = self._saved_stack.pop()
+        for name, previous in saved.items():
             setattr(self._module, name, previous)
         return False
 
