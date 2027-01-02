@@ -38,15 +38,15 @@ def _optimizer_checkpoint_parameter_names(module):
     return names
 
 
-def _target_device_for_state(state):
-    if getattr(state, "offload_params", False):
+def _target_device_for_state(state, *, offload=True):
+    if offload and getattr(state, "offload_params", False):
         return "cpu"
     device_type = getattr(getattr(state, "mesh", None), "device_type", None)
     if not device_type:
         device_type = "cuda" if getattr(jt, "has_cuda", 0) else "cpu"
     if device_type in ("cuda", "rocm"):
         return "cuda:{}".format(int(jt.current_device()))
-    if device_type == "acl":
+    if device_type in ("acl", "npu"):
         return "npu:{}".format(int(jt.current_device()))
     return str(device_type)
 
@@ -90,13 +90,30 @@ def _materialize_meta_entry_shard(state, entry):
             real_shard.stop_grad()
 
 
-def _replace_meta_buffer(module, key, value):
+def _replace_meta_state_entry(module, key, target, value):
+    from ..torch.context import get_install_context
+
+    g = get_install_context(jt).target_namespace
     if "." in key:
         parent_name, attr = key.rsplit(".", 1)
         owner = module.get_submodule(parent_name)
     else:
         owner = module
         attr = key
+    params = getattr(owner, "_parameters", None)
+    is_param = (
+        (isinstance(params, dict) and attr in params)
+        or isinstance(target, g.nn.Parameter)
+    )
+    if is_param:
+        param = g.nn.Parameter(
+            value, requires_grad=bool(getattr(target, "requires_grad", True))
+        )
+        if hasattr(owner, "register_parameter"):
+            owner.register_parameter(attr, param)
+        else:
+            object.__setattr__(owner, attr, param)
+        return
     if hasattr(owner, "register_buffer"):
         non_persistent = getattr(owner, "_non_persistent_buffers_set", ())
         owner.register_buffer(attr, value, persistent=attr not in non_persistent)
@@ -231,7 +248,13 @@ def _checkpoint_value(value, reference, *, device=None):
         return _checkpoint_tensor(value.full_tensor().detach(), reference, device=device)
     if mesh.size() > 1 and tuple(local.shape) != tuple(shape):
         from jittor.distributed import all_gather
-        local = all_gather(local.detach(), group=mesh.get_group())
+        group = mesh.get_group()
+        gather_in = local.detach()
+        if (getattr(gather_in, "placement_backend", None) == 0
+                and group._get_backend_name() in ("nccl", "hccl")):
+            with jt.no_grad():
+                gather_in = gather_in.cuda(jt.current_device())
+        local = all_gather(gather_in, group=group)
         # Every rank must finish the gather, including ranks with no local
         # overlap in a flat group. Otherwise lazy execution reorders NCCL.
         local.sync()
@@ -278,7 +301,7 @@ def _load_full_state_dict(module, state_dict, strict=True, *, already_replicated
         if state is None or not getattr(state, "true_fsdp_initialized", False):
             continue
         if default_buffer_device is None:
-            default_buffer_device = _target_device_for_state(state)
+            default_buffer_device = _target_device_for_state(state, offload=False)
         if (getattr(state, "true_fsdp_flat", False)
                 and getattr(getattr(state, "true_fsdp_flat_shard", None), "_is_meta", False)
                 and any(
@@ -355,7 +378,7 @@ def _load_full_state_dict(module, state_dict, strict=True, *, already_replicated
             value = _checkpoint_value(state_dict[key], target, device=buf_device)
             if tuple(value.shape) != tuple(target.shape):
                 raise RuntimeError("FSDP checkpoint buffer shape mismatch: {}".format(key))
-            _replace_meta_buffer(module, key, value)
+            _replace_meta_state_entry(module, key, target, value)
         else:
             value = _checkpoint_value(state_dict[key], target)
             if tuple(value.shape) != tuple(target.shape):

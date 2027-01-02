@@ -1291,6 +1291,9 @@ def distribute_tensor(tensor, device_mesh=None, placements=None, src_data_rank=0
                 from jittor.distributed import broadcast
                 with jt.no_grad():
                     bcast = broadcast(clean_src, src=int(mesh_ranks[src_idx]), group=mesh.get_group())
+                    # Execute the collective in program order so lazy evaluation
+                    # cannot reorder it against surrounding direct NCCL calls.
+                    bcast.sync()
                 local_tensor = _copy_preserving_device(bcast)
             else:
                 local_tensor = clean_src
@@ -1322,6 +1325,9 @@ def distribute_tensor(tensor, device_mesh=None, placements=None, src_data_rank=0
             if world_size > 1:
                 from jittor.distributed import broadcast
                 clean_src = broadcast(clean_src, src=int(mesh_ranks[src_idx]), group=mesh.get_group())
+                # Execute the collective in program order so lazy evaluation
+                # cannot reorder it against surrounding direct NCCL calls.
+                clean_src.sync()
         dim_size = global_shape[dim]
         split_factor = int(getattr(shard_placements[0], "split_factor", 1))
         if split_factor > 1:
