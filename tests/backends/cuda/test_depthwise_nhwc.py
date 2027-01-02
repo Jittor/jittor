@@ -241,7 +241,7 @@ def test_capture_and_keep_graph_bypass_trainable_weight_copy_cache():
     keep_graph=1, StepCapture, or CUDA graph capture, so subsequent in-place
     updates to trainable weights remain visible."""
     from unittest import mock
-    from backends.cuda.kernels.nn.depthwise_nhwc_cuda import _depthwise_weight_khwc
+    from jittor.backends.cuda.kernels.nn.depthwise_nhwc_cuda import _depthwise_weight_khwc
     from jittor._runtime.step_capture import StepCapture
 
     rng = np.random.default_rng(213)
