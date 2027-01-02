@@ -1707,7 +1707,7 @@ PyObject* fast_view(PyObject* self, PyObject* shape) {
 
 bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value) {
     const BackendId accel = accelerator_backend_id();
-    if (!runtime_flag_no_grad() || graph_capture_active()
+    if (graph_capture_active()
             || (accel != BackendId::Cuda && accel != BackendId::Acl)
             || !is_var(self) || !is_var(value)
             || has_blocking_torch_wrapper_state(self)
@@ -1723,9 +1723,11 @@ bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_res
     const BackendId accel = accelerator_backend_id();
     if (accel == BackendId::Rocm)
         return fresh_basic_result && try_defer_rocm_basic_setitem(self, value);
-    if (!runtime_flag_no_grad() || graph_capture_active()
+    if (graph_capture_active()
             || (accel != BackendId::Cuda && accel != BackendId::Acl)
-            || !is_var(self) || !is_var(value))
+            || !is_var(self) || !is_var(value)
+            || has_blocking_torch_wrapper_state(self)
+            || has_blocking_torch_wrapper_state(value))
         return false;
     PyTensorFrontendScope frontend(self, nullptr, 0, false);
     return try_defer_unaliased_var_inplace(

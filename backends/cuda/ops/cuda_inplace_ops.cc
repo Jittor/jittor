@@ -286,6 +286,25 @@ bool cuda_fast_inplace_div_scalar(PyObject* dst_obj, PyObject* divisor_obj) {
     if (!compat_fast_detail::f64_fits_f32(divisor)) return false;
     if (is_plain_frontend_var(dst_obj) && !has_blocking_torch_wrapper_state(dst_obj, true)) {
         auto* dh = GET_RAW_PTR(VarHolder, dst_obj);
+        if (dh && dh->var && !dh->var->is_finished() && !dh->var->mem_ptr
+                && !dh->view && !dh->views && !dh->var->share_src && !dh->var->share_next
+                && dh->var->holder == dh && dh->var->_outputs.empty()
+                && dh->var->is_contiguous() && dh->var->is_stop_grad()
+                && !dh->get_requires_grad()) {
+            auto ver = dh->var->peek_storage_version();
+            const bool unaliased_ver = !ver
+                || (ver.use_count() == 2
+                    && !ver->externally_visible.load(std::memory_order_relaxed));
+            const bool unaliased_aa = !dh->var->autograd_alias
+                || (dh->var->autograd_alias.use_count() == 1
+                    && dh->var->autograd_alias->version.use_count() == 1);
+            if (unaliased_ver && unaliased_aa) {
+                // Defer fresh unaliased lazy intermediates (such as
+                // `x.new_empty(shape).bernoulli_(p).div_(p)`) to the lazy graph
+                // path instead of flushing the GPU pipeline mid-forward.
+                return false;
+            }
+        }
         if (dh && dh->var && !dh->var->is_finished() && !dh->var->share_src
                 && dh->var->_outputs.empty() && dh->var->num > 0
                 && !dh->var->flag(VarFlags::_kept) && !dh->var->flag(VarFlags::_execution_failed)
