@@ -1369,6 +1369,17 @@ def _apply_native_module(module, convert):
         if id(value) in seen_vars:
             continue
         seen_vars.add(id(value))
+        if getattr(type(value), "_is_dtensor_class", False):
+            moved = convert(value)
+            if moved is not value:
+                if (getattr(type(moved), "_is_dtensor_class", False)
+                        and bool(getattr(value, "is_meta", False)) == bool(getattr(moved, "is_meta", False))):
+                    _rebind_dtensor_inplace(value, moved, convert)
+                else:
+                    for attr, cur in list(vars(module).items()):
+                        if cur is value:
+                            object.__setattr__(module, attr, moved)
+            continue
         moved = convert(value)
         if moved is not value:
             value._rebind_detached(moved)
@@ -1382,6 +1393,45 @@ def _apply_native_module(module, convert):
                 gradient._jittor_torch_meta = bool(
                     getattr(new_gradient, "_is_meta", False))
     return module
+
+
+def _rebind_dtensor_inplace(target, replacement, convert):
+    """Update a standalone DTensor Parameter in place while preserving object identity."""
+    orig_rg = bool(getattr(target, "requires_grad", False))
+    old_local = target._local_tensor
+    new_local = replacement._local_tensor.detach()
+    if hasattr(new_local, "_set_requires_grad_mirrored"):
+        new_local._set_requires_grad_mirrored(orig_rg)
+    elif orig_rg and new_local.is_stop_grad():
+        new_local.start_grad()
+    elif not orig_rg and not new_local.is_stop_grad():
+        new_local.stop_grad()
+    object.__setattr__(target, "_local_tensor", new_local)
+    for attr in (
+        "device_mesh", "placements", "_dtensor_device_mesh",
+        "_dtensor_placements", "_dtensor_global_shape",
+        "_dtensor_global_stride", "_dtensor_shape_inferred", "_spec",
+    ):
+        object.__setattr__(target, attr, getattr(replacement, attr))
+    if orig_rg:
+        jt.Var.start_grad(target)
+    else:
+        jt.Var.stop_grad(target)
+    old_grad = getattr(old_local, "_torch_grad", None)
+    if isinstance(old_grad, jt.Var):
+        grad_dt = type(target)(
+            old_grad, target.device_mesh, target.placements,
+            _global_shape=None if target._dtensor_shape_inferred else target._dtensor_global_shape,
+            _global_stride=target._dtensor_global_stride,
+        )
+        new_grad = convert(grad_dt)
+        new_grad_local = (
+            new_grad._local_tensor
+            if getattr(type(new_grad), "_is_dtensor_class", False)
+            else new_grad
+        )
+        if isinstance(new_grad_local, jt.Var):
+            object.__setattr__(new_local, "_torch_grad", new_grad_local.detach())
 
 
 def _module_apply(self, convert, recurse=True):
@@ -1424,7 +1474,13 @@ def _module_replace_vars(self, convert, recurse=True):
                 + [entry for entry in roles if entry[2] in ("buffer", "non_persistent_buffer")]
             )
             for name, value, role in ordered_roles:
+                if "_jittor_fsdp2_entry" in vars(value):
+                    _fsdp = _fsdp_hooks.provider()
+                    if _fsdp is not None and _fsdp._apply_fsdp_param_var(
+                            value, convert, role == "parameter"):
+                        continue
                 identity = id(value)
+                is_dtensor = getattr(type(value), "_is_dtensor_class", False)
                 if (role == "parameter" and identity in converted
                         and bool(value._is_meta) != bool(converted[identity]._is_meta)):
                     # Native _apply replaces each registered Parameter slot
@@ -1445,34 +1501,71 @@ def _module_replace_vars(self, convert, recurse=True):
                                 "floating point or complex dtype"
                             )
                         parameter = value
-                        if replacement is not value:
-                            is_wrapper = (
-                                getattr(value, "_torch_wrapper_meta", None) is not None
-                                or getattr(replacement, "_torch_wrapper_meta", None) is not None
-                            )
-                            crosses_meta = bool(value._is_meta) != bool(replacement._is_meta)
-                            if is_wrapper or crosses_meta:
-                                param_cls = type(module)._nn_frontend_owner.Parameter
-                                replacement = param_cls(
-                                    replacement, requires_grad=bool(value.requires_grad)
+                        if is_dtensor:
+                            if replacement is not value:
+                                crosses_meta = (
+                                    bool(getattr(value, "is_meta", False) or value._is_meta)
+                                    != bool(getattr(replacement, "is_meta", False) or replacement._is_meta)
                                 )
+                                if getattr(type(replacement), "_is_dtensor_class", False) and not crosses_meta:
+                                    _rebind_dtensor_inplace(value, replacement, convert)
+                                    replacement = value
+                                else:
+                                    param_cls = type(module)._nn_frontend_owner.Parameter
+                                    replacement = param_cls(
+                                        replacement, requires_grad=bool(value.requires_grad)
+                                    )
                             else:
-                                # Retain detached leaf rebinding for real storage.
-                                on_cpu = replacement.location() == "cpu"
-                                value._rebind_detached(replacement.detach())
-                                if on_cpu:
-                                    _make_cpu_resident(value, inplace=True)
-                                replacement = value
-                        parameter = replacement
-                        gradient = getattr(value, "_torch_grad", None)
-                        if isinstance(gradient, jt.Var):
-                            new_gradient = convert(gradient)
-                            if bool(gradient._is_meta) != bool(new_gradient._is_meta):
-                                parameter._torch_grad = new_gradient
-                            elif new_gradient is not gradient:
-                                # Rebind the gradient without writing through a view
-                                # that still points at the old storage.
-                                gradient._rebind_detached(new_gradient.detach())
+                                old_grad = getattr(value._local_tensor, "_torch_grad", None)
+                                if isinstance(old_grad, jt.Var):
+                                    grad_dt = type(value)(
+                                        old_grad, value.device_mesh, value.placements,
+                                        _global_shape=(
+                                            None if value._dtensor_shape_inferred
+                                            else value._dtensor_global_shape
+                                        ),
+                                        _global_stride=value._dtensor_global_stride,
+                                    )
+                                    new_grad = convert(grad_dt)
+                                    new_grad_local = (
+                                        new_grad._local_tensor
+                                        if getattr(type(new_grad), "_is_dtensor_class", False)
+                                        else new_grad
+                                    )
+                                    if isinstance(new_grad_local, jt.Var) and new_grad_local is not old_grad:
+                                        object.__setattr__(
+                                            value._local_tensor, "_torch_grad", new_grad_local.detach()
+                                        )
+                            parameter = replacement
+                        else:
+                            if replacement is not value:
+                                is_wrapper = (
+                                    getattr(value, "_torch_wrapper_meta", None) is not None
+                                    or getattr(replacement, "_torch_wrapper_meta", None) is not None
+                                )
+                                crosses_meta = bool(value._is_meta) != bool(replacement._is_meta)
+                                if is_wrapper or crosses_meta:
+                                    param_cls = type(module)._nn_frontend_owner.Parameter
+                                    replacement = param_cls(
+                                        replacement, requires_grad=bool(value.requires_grad)
+                                    )
+                                else:
+                                    # Retain detached leaf rebinding for real storage.
+                                    on_cpu = replacement.location() == "cpu"
+                                    value._rebind_detached(replacement.detach())
+                                    if on_cpu:
+                                        _make_cpu_resident(value, inplace=True)
+                                    replacement = value
+                            parameter = replacement
+                            gradient = getattr(value, "_torch_grad", None)
+                            if isinstance(gradient, jt.Var):
+                                new_gradient = convert(gradient)
+                                if bool(gradient._is_meta) != bool(new_gradient._is_meta):
+                                    parameter._torch_grad = new_gradient
+                                elif new_gradient is not gradient:
+                                    # Rebind the gradient without writing through a view
+                                    # that still points at the old storage.
+                                    gradient._rebind_detached(new_gradient.detach())
                     elif replacement is not value:
                         for attribute in ("is_buffer", "persistent"):
                             if hasattr(value, attribute):
@@ -1664,6 +1757,32 @@ def _module_to_conversion(ds, dev, copy, v, memory_format_opt=None):
         raise RuntimeError("required rank 4 tensor to use channels_last format")
     if effective_fmt is CHANNELS_LAST_3D and v.ndim != 5:
         raise RuntimeError("required rank 5 tensor to use channels_last_3d format")
+    if getattr(type(v), "_is_dtensor_class", False):
+        is_meta = bool(getattr(v, "is_meta", False) or getattr(v, "_is_meta", False))
+        target_meta = _device_type_name(dev) == "meta"
+        if is_meta and dev is not None and not target_meta:
+            raise NotImplementedError("Cannot copy out of meta tensor; no data!")
+        target_ds = None
+        if ds is not None and ds in _MODULE_CONVERTIBLE_DTYPES:
+            if hasattr(v, "is_floating_point") and hasattr(v, "is_complex"):
+                is_convertible = v.is_floating_point() or v.is_complex()
+            else:
+                is_convertible = _jittor_dtype_name(v.dtype) in _MODULE_CONVERTIBLE_DTYPES
+            if is_convertible:
+                target_ds = ds
+        requested = {}
+        if dev is not None:
+            requested["device"] = dev
+        if target_ds is not None:
+            requested["dtype"] = dtype._registry[target_ds]
+        if copy:
+            requested["copy"] = True
+        if effective_fmt is not None:
+            requested["memory_format"] = effective_fmt
+        if not requested:
+            return v
+        with jt.no_grad():
+            return v.to(**requested)
     frontend_base = next(
         (base for base in reversed(type(v).__mro__)
          if "_frontend_backend" in vars(base)), jt.Var)
@@ -1786,6 +1905,14 @@ def _module_to(self, *args, **kwargs):
 
 def _module_empty_conversion(dev, value):
     owner = compatibility_owner(jt)
+    if getattr(type(value), "_is_dtensor_class", False):
+        local = value._local_tensor
+        new_local = owner.empty_like(
+            local, device=dev, requires_grad=bool(getattr(value, "requires_grad", False))
+        )
+        if not new_local._is_meta and not local._is_meta and local._mem_ptr_now:
+            new_local.sync()
+        return value._wrap_local_like(new_local)
     out = owner.empty_like(value, device=dev, requires_grad=not value.is_stop_grad())
     # EmptyOp is lazy. Allocate before _apply releases the old storage so
     # the allocator cannot hand its address straight back to this parameter.

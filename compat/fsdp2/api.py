@@ -26,6 +26,11 @@ class FSDPModule(metaclass=_FSDPModuleMeta):
     def __deepcopy__(self, memo):
         raise AssertionError("FSDP does not support deepcopy. Please use state dict for serialization.")
 
+    def _apply(self, fn, recurse=True):
+        return shard._apply_fsdp_module(
+            self, fn, recurse=recurse, super_apply=super()._apply
+        )
+
     def unshard(self, async_op=False):
         shard._unshard_module_params(self)
         return config.UnshardHandle(self) if async_op else None

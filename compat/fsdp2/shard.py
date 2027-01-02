@@ -1,10 +1,12 @@
 """FSDP2 parameter metadata, sharding, and forward lifecycle."""
 
-import types
 import sys
-
-from jittor.distributed.fsdp import storage as _storage
+import threading
+import types
 import weakref
+
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor.distributed.fsdp import storage as _storage
 
 import jittor as jt
 from jittor import nn
@@ -76,6 +78,13 @@ def _public_shard(state, entry):
         if common._prod(entry.local_shape) != entry.shard_numel:
             local = local[:common._prod(entry.local_shape)]
         local = local.reshape(entry.local_shape)
+        want_rg = bool(getattr(entry, "requires_grad", False))
+        if hasattr(local, "_set_requires_grad_mirrored"):
+            local._set_requires_grad_mirrored(want_rg)
+        elif want_rg and local.is_stop_grad():
+            local.start_grad()
+        elif not want_rg and not local.is_stop_grad():
+            local.stop_grad()
         if (public is None
                 or bool(getattr(public, "_is_meta", False))
                 != bool(getattr(local, "_is_meta", False))):
@@ -87,6 +96,10 @@ def _public_shard(state, entry):
             object.__setattr__(public, "_jittor_fsdp2_role", "shard")
         else:
             object.__setattr__(public, "_local_tensor", local)
+            if want_rg:
+                jt.Var.start_grad(public)
+            else:
+                jt.Var.stop_grad(public)
         entry.public_storage = entry.shard
     return public
 
@@ -602,3 +615,268 @@ def _evict_replay_gradient(gradient, state=None):
     if _acl_stage_on_device(state):
         return
     gradient.migrate_to_cpu()
+
+
+_FSDP_CONVERTIBLE_DTYPES = (
+    "float16", "bfloat16", "float32", "float64", "complex64", "complex128",
+)
+_APPLIED_FSDP_PARAM_IDS = threading.local()
+
+
+def _applied_id_set():
+    seen = getattr(_APPLIED_FSDP_PARAM_IDS, "ids", None)
+    if seen is None:
+        seen = set()
+        _APPLIED_FSDP_PARAM_IDS.ids = seen
+    return seen
+
+
+def _is_fsdp_param_already_applied(value):
+    seen = getattr(_APPLIED_FSDP_PARAM_IDS, "ids", None)
+    return bool(seen and id(value) in seen)
+
+
+def _pad_shard_local(local, shard_numel):
+    if getattr(local, "_is_meta", False):
+        return _storage._meta_shard_var(shard_numel, local.dtype)
+    flat = common._flatten_var(local.detach())
+    n = int(flat.numel()) if callable(getattr(flat, "numel", None)) else common._param_numel(flat)
+    if n == int(shard_numel):
+        return flat
+    if n == 0:
+        return common._zeros_like_shape(flat, (int(shard_numel),))
+    return common._pad_flat(flat, shard_numel)
+
+
+def _convert_entry_grad_var(state, entry, raw_grad, fn):
+    if not isinstance(raw_grad, jt.Var):
+        return None
+    public = getattr(entry, "public_param", None)
+    if getattr(type(public), "_is_dtensor_class", False) and hasattr(entry, "local_shape"):
+        local_g = raw_grad[:common._prod(entry.local_shape)].reshape(entry.local_shape)
+        grad_dt = dtensor.DTensor(local_g, public.device_mesh, public.placements, shape=entry.shape)
+        new_grad = fn(grad_dt)
+        new_local = new_grad._local_tensor if getattr(type(new_grad), "_is_dtensor_class", False) else new_grad
+        with common._frontend_scope(state), jt.no_grad():
+            return _pad_shard_local(new_local, entry.shard_numel)
+    new_grad = fn(raw_grad)
+    return new_grad.detach() if isinstance(new_grad, jt.Var) else None
+
+
+def _unpack_flat_state(state):
+    if not getattr(state, "true_fsdp_flat", False):
+        return
+    with common._frontend_scope(state), jt.no_grad():
+        for entry in state.true_fsdp_params:
+            old_grad = getattr(entry.shard, "_torch_grad", None)
+            if getattr(entry.shard, "_is_meta", False):
+                local = _storage._meta_shard_var(entry.shard_numel, entry.shard.dtype)
+            else:
+                local = _storage._materialize_initial_shard(entry.shard)
+            entry.shard = _mark_fsdp_param_var(local, state, entry, "shard")
+            if entry.requires_grad:
+                entry.shard.start_grad()
+            else:
+                entry.shard.stop_grad()
+            if isinstance(old_grad, jt.Var):
+                object.__setattr__(entry.shard, "_torch_grad", old_grad)
+            entry.public_storage = None
+    state.true_fsdp_flat = False
+    state.true_fsdp_flat_shard = None
+    _bind_parameter_aliases(state, "shard")
+
+
+def _apply_fsdp_state(state, fn, *, target_entries=None):
+    """Apply ``nn.Module._apply`` conversion to FSDP2 shards and public DTensors."""
+    entries = list(state.true_fsdp_params if target_entries is None else target_entries)
+    if not entries:
+        return []
+    unsharded = bool(getattr(state, "true_fsdp_unsharded", False))
+    results = {}
+    any_changed = False
+    for entry in entries:
+        current = entry.full_param if unsharded else getattr(entry, "public_param", entry.shard)
+        replacement = fn(current)
+        if not isinstance(replacement, jt.Var):
+            raise TypeError(
+                "expected Tensor from Module._apply conversion, got %s"
+                % (type(replacement).__name__,)
+            )
+        rep_local = (
+            replacement._local_tensor
+            if getattr(type(replacement), "_is_dtensor_class", False)
+            else replacement
+        )
+        if entry.requires_grad and _jittor_dtype_name(rep_local.dtype) not in _FSDP_CONVERTIBLE_DTYPES:
+            raise RuntimeError(
+                "data set to a tensor that requires gradients must be "
+                "floating point or complex dtype"
+            )
+        if replacement is not current:
+            any_changed = True
+        results[id(entry)] = (current, replacement, rep_local)
+
+    if not any_changed:
+        for entry in entries:
+            old_grad = getattr(entry.shard, "_torch_grad", None)
+            if isinstance(old_grad, jt.Var):
+                new_grad = _convert_entry_grad_var(state, entry, old_grad, fn)
+                if new_grad is not None and new_grad is not old_grad:
+                    object.__setattr__(entry.shard, "_torch_grad", new_grad)
+        return [
+            entry.full_param if unsharded else getattr(entry, "public_param", entry.shard)
+            for entry in entries
+        ]
+
+    old_grads = {id(entry): getattr(entry.shard, "_torch_grad", None) for entry in state.true_fsdp_params}
+    rebuilt_public = False
+
+    def _shard_from_entry_result(entry):
+        if id(entry) not in results:
+            return entry.shard
+        _cur, _rep, rep_local = results[id(entry)]
+        if unsharded:
+            if getattr(rep_local, "_is_meta", False):
+                return _storage._meta_shard_var(entry.shard_numel, rep_local.dtype)
+            flat = common._flatten_var(rep_local.detach())
+            padded = common._pad_flat(flat, entry.padded_numel)
+            return common._slice_flat(
+                padded, int(state.true_fsdp_rank) * int(entry.shard_numel), int(entry.shard_numel)
+            )
+        return _pad_shard_local(rep_local, entry.shard_numel)
+
+    if unsharded:
+        for entry in entries:
+            current, replacement, _ = results[id(entry)]
+            if replacement is not current:
+                if getattr(replacement, "_is_meta", False) != getattr(current, "_is_meta", False):
+                    entry.full_param = _mark_fsdp_param_var(replacement, state, entry, "full")
+                    if entry.requires_grad:
+                        entry.full_param.start_grad()
+                    else:
+                        entry.full_param.stop_grad()
+                    _bind_entry_aliases(entry, entry.full_param)
+                else:
+                    on_cpu = replacement.location() == "cpu"
+                    current._rebind_detached(replacement.detach())
+                    if on_cpu and current.location() != "cpu":
+                        current._rebind_detached(replacement.detach().cpu())
+
+    if getattr(state, "true_fsdp_flat", False):
+        with common._frontend_scope(state), jt.no_grad():
+            padded = [_shard_from_entry_result(entry) for entry in state.true_fsdp_params]
+        keys = {
+            (
+                _jittor_dtype_name(p.dtype),
+                str(getattr(p, "device", p.location())),
+                bool(getattr(p, "_is_meta", False)),
+            )
+            for p in padded
+        }
+        if len(keys) == 1:
+            all_meta = bool(getattr(padded[0], "_is_meta", False))
+            with common._frontend_scope(state), jt.no_grad():
+                if all_meta:
+                    new_flat = _storage._meta_shard_var(
+                        state.true_fsdp_flat_shard_numel, padded[0].dtype
+                    )
+                else:
+                    joined = padded[0] if len(padded) == 1 else jt.concat(padded, dim=0)
+                    new_flat = _storage._materialize_initial_shard(joined)
+            with common._frontend_scope(state):
+                prev_public = {id(e): getattr(e, "public_param", None) for e in state.true_fsdp_params}
+                state.true_fsdp_flat_shard = _mark_fsdp_param_var(new_flat, state, None, "flat_shard")
+                if any(e.requires_grad for e in state.true_fsdp_params):
+                    new_flat.start_grad()
+                else:
+                    new_flat.stop_grad()
+                for e in state.true_fsdp_params:
+                    e.dtype = new_flat.dtype
+                    if not unsharded:
+                        e.full_param = None
+                        e.full_public_grad = None
+                        e.pending_full_params = []
+                _storage._refresh_flat_entry_shards(state, api=sys.modules[__name__])
+                if not unsharded:
+                    _bind_parameter_aliases(state, "shard")
+                for e in state.true_fsdp_params:
+                    if getattr(e, "public_param", None) is not prev_public[id(e)]:
+                        rebuilt_public = True
+        else:
+            _unpack_flat_state(state)
+
+    if not getattr(state, "true_fsdp_flat", False):
+        for entry in entries:
+            prev_public = getattr(entry, "public_param", None)
+            with common._frontend_scope(state), jt.no_grad():
+                new_shard = _shard_from_entry_result(entry)
+                if not getattr(new_shard, "_is_meta", False):
+                    new_shard = _storage._materialize_initial_shard(new_shard)
+            with common._frontend_scope(state):
+                entry.shard = _mark_fsdp_param_var(new_shard, state, entry, "shard")
+                if entry.requires_grad:
+                    entry.shard.start_grad()
+                else:
+                    entry.shard.stop_grad()
+                entry.dtype = entry.shard.dtype
+                entry.public_storage = None
+                if not unsharded:
+                    entry.full_param = None
+                    entry.full_public_grad = None
+                    entry.pending_full_params = []
+                    _bind_entry_aliases(entry, _public_shard(state, entry))
+                if getattr(entry, "public_param", None) is not prev_public:
+                    rebuilt_public = True
+
+    for entry in state.true_fsdp_params:
+        old_grad = old_grads.get(id(entry))
+        if not isinstance(old_grad, jt.Var):
+            continue
+        if id(entry) in results:
+            new_grad = _convert_entry_grad_var(state, entry, old_grad, fn)
+        else:
+            new_grad = old_grad
+        if isinstance(new_grad, jt.Var):
+            object.__setattr__(entry.shard, "_torch_grad", new_grad)
+
+    if rebuilt_public:
+        from . import optimizer as _fsdp_optimizer
+        _fsdp_optimizer._refresh_all_optimizer_fsdp_params((state,))
+
+    return [
+        entry.full_param if unsharded else getattr(entry, "public_param", entry.shard)
+        for entry in entries
+    ]
+
+
+def _apply_fsdp_param_var(value, fn, is_parameter=True):
+    """Handle one FSDP-managed parameter inside ``Module._apply``."""
+    if _is_fsdp_param_already_applied(value):
+        return True
+    if not is_parameter:
+        return False
+    state, entry = _fsdp_param_entry(value)
+    if state is None or entry is None:
+        return False
+    _apply_fsdp_state(state, fn, target_entries=(entry,))
+    return True
+
+
+def _apply_fsdp_module(module, fn, *, recurse=True, super_apply):
+    state = getattr(module, "_fsdp_state", None)
+    if state is None or not getattr(state, "true_fsdp_initialized", False):
+        return super_apply(fn, recurse=recurse)
+    entries = (
+        list(state.true_fsdp_params)
+        if recurse
+        else [e for e in state.true_fsdp_params if e.owner is module]
+    )
+    applied_values = _apply_fsdp_state(state, fn, target_entries=entries) if entries else []
+    seen = _applied_id_set()
+    added = [id(v) for v in applied_values if id(v) not in seen]
+    seen.update(added)
+    try:
+        return super_apply(fn, recurse=recurse)
+    finally:
+        for vid in added:
+            seen.discard(vid)

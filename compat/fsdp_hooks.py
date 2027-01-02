@@ -59,9 +59,10 @@ REQUIRED = (
     "optimizer_step",
     "clear_fsdp_optimizer_grads",
     "refresh_visible_full_grads",
-    # installers/nn.py, from Module.__call__: run one forward with this
-    # module's parameters unsharded.
+    # installers/nn.py, from Module.__call__ and Module._apply: run one forward
+    # with this module's parameters unsharded, and convert FSDP-managed shards.
     "_execute_with_true_fsdp",
+    "_apply_fsdp_param_var",
     # installers/distributed.py, from the distributed-checkpoint state dict.
     "_load_full_state_dict",
     "_get_full_state_dict",

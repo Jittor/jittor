@@ -682,8 +682,11 @@ class DTensor(jt.Var, metaclass=_DTensorMeta):
         token = jt.core._set_tensor_frontend_type(cls)
         try:
             if isinstance(ref, jt.Var):
-                with device_scope_like(ref, prefer_reference=True):
-                    obj = jt.empty((0,), dtype="float32")
+                if bool(getattr(ref, "_is_meta", False)):
+                    obj = jt.core.meta_empty([0], "float32")
+                else:
+                    with device_scope_like(ref, prefer_reference=True):
+                        obj = jt.empty((0,), dtype="float32")
             else:
                 obj = jt.empty((0,), dtype="float32")
         finally:
@@ -792,6 +795,74 @@ class DTensor(jt.Var, metaclass=_DTensorMeta):
     def numel(self):
         return int(common._prod(self._dtensor_global_shape))
 
+    def nelement(self):
+        return self.numel()
+
+    def element_size(self):
+        return int(self._local_tensor.element_size())
+
+    @property
+    def nbytes(self):
+        return self.numel() * self.element_size()
+
+    def data_ptr(self):
+        return int(self._local_tensor.data_ptr())
+
+    def storage_offset(self):
+        return int(self._local_tensor.storage_offset())
+
+    def untyped_storage(self):
+        return self._local_tensor.untyped_storage()
+
+    def storage(self):
+        return self._local_tensor.storage()
+
+    def view(self, *shape):
+        if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+            shape = tuple(shape[0])
+        if len(shape) == 1 and not isinstance(shape[0], int):
+            viewed = self._local_tensor.view(shape[0])
+            return _build_dtensor(viewed, self.device_mesh, self.placements)
+        if len(shape) == 1 and shape[0] == -1:
+            return _build_dtensor(
+                self._local_tensor.view(-1),
+                self.device_mesh,
+                self.placements,
+                global_shape=(self.numel(),),
+            )
+        target = tuple(int(d) for d in shape)
+        neg = [i for i, d in enumerate(target) if d == -1]
+        if len(neg) > 1:
+            raise RuntimeError("only one dimension can be inferred")
+        if len(neg) == 1:
+            known = common._prod([d for d in target if d != -1])
+            if known <= 0 or self.numel() % known != 0:
+                raise RuntimeError(f"shape '{list(target)}' is invalid for input of size {self.numel()}")
+            idx = neg[0]
+            target = target[:idx] + (self.numel() // known,) + target[idx + 1:]
+        local_shape = list(target)
+        for p in self.placements:
+            if isinstance(p, Shard) and p.dim < len(local_shape):
+                local_shape[p.dim] = -1
+        viewed = self._local_tensor.view(*local_shape)
+        return _build_dtensor(viewed, self.device_mesh, self.placements, global_shape=target)
+
+    def __getitem__(self, key):
+        local = self._local_tensor
+        if int(local.numel()) == 0:
+            return _build_dtensor(local, self.device_mesh, self.placements, global_shape=())
+        sliced = local[key]
+        if not isinstance(sliced, jt.Var):
+            return sliced
+        if sliced.ndim == 0:
+            return _build_dtensor(
+                sliced,
+                self.device_mesh,
+                tuple(Replicate() for _ in self.placements),
+                global_shape=(),
+            )
+        return _build_dtensor(sliced, self.device_mesh, self.placements)
+
     @property
     def dtype(self):
         return self._local_tensor.dtype
@@ -872,11 +943,29 @@ class DTensor(jt.Var, metaclass=_DTensorMeta):
             global_shape=None if self._dtensor_shape_inferred else self._dtensor_global_shape,
         )
 
-    def to(self, *args, **kwargs):
-        moved = self._local_tensor.to(*args, **kwargs)
+    def _wrap_local_like(self, local):
+        if local is self._local_tensor:
+            return self
         return _build_dtensor(
-            moved, self.device_mesh, self.placements,
+            local, self.device_mesh, self.placements,
             global_shape=None if self._dtensor_shape_inferred else self._dtensor_global_shape,
+            global_stride=self._dtensor_global_stride,
+        )
+
+    def location(self):
+        return self._local_tensor.location()
+
+    def to(self, *args, **kwargs):
+        return self._wrap_local_like(self._local_tensor.to(*args, **kwargs))
+
+    def cast(self, dtype):
+        return self._wrap_local_like(self._local_tensor.cast(dtype))
+
+    def type(self, dtype=None, non_blocking=False, **kwargs):
+        if dtype is None:
+            return self._local_tensor.type()
+        return self._wrap_local_like(
+            self._local_tensor.type(dtype, non_blocking=non_blocking, **kwargs)
         )
 
     def cpu(self):
@@ -887,20 +976,16 @@ class DTensor(jt.Var, metaclass=_DTensorMeta):
         return self.to(target)
 
     def float(self):
-        return _build_dtensor(self._local_tensor.float(), self.device_mesh, self.placements,
-                              global_shape=self._dtensor_global_shape)
+        return self._wrap_local_like(self._local_tensor.float())
 
     def double(self):
-        return _build_dtensor(self._local_tensor.double(), self.device_mesh, self.placements,
-                              global_shape=self._dtensor_global_shape)
+        return self._wrap_local_like(self._local_tensor.double())
 
     def half(self):
-        return _build_dtensor(self._local_tensor.half(), self.device_mesh, self.placements,
-                              global_shape=self._dtensor_global_shape)
+        return self._wrap_local_like(self._local_tensor.half())
 
     def bfloat16(self):
-        return _build_dtensor(self._local_tensor.bfloat16(), self.device_mesh, self.placements,
-                              global_shape=self._dtensor_global_shape)
+        return self._wrap_local_like(self._local_tensor.bfloat16())
 
     def permute(self, *dims):
         if len(dims) == 1 and isinstance(dims[0], (tuple, list)):
@@ -1110,7 +1195,15 @@ class DTensor(jt.Var, metaclass=_DTensorMeta):
             raw_kwargs = {k: (v._local_tensor if isinstance(v, DTensor) else v) for k, v in kwargs.items()}
             res = func(*raw_args, **raw_kwargs)
             if isinstance(res, jt.Var):
-                return _build_dtensor(res, dt0.device_mesh, dt0.placements)
+                same_shape = tuple(res.shape) == tuple(dt0._local_tensor.shape)
+                return _build_dtensor(
+                    res, dt0.device_mesh, dt0.placements,
+                    global_shape=(
+                        None if (dt0._dtensor_shape_inferred or not same_shape)
+                        else dt0._dtensor_global_shape
+                    ),
+                    global_stride=dt0._dtensor_global_stride if same_shape else None,
+                )
             return res
         raise NotImplementedError(f"DTensor operator {fname!r} is not implemented for placements")
 
