@@ -6,10 +6,11 @@ from jittor import Module, init
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 from ..functional.normalization import (
-    _check_batch_norm_input,
+    _BATCH_NORM_DIMS,
     _batch_norm_eval,
     _batch_norm_train,
     _cast_half_output,
+    _check_batch_norm_input,
     _unbiased,
     _update_running_stat,
 )
@@ -164,7 +165,8 @@ class BatchNorm(Module):
             _check_batch_norm_input(x, channels, type(self).__name__)
             batch_stats = (self.is_train or not self.track_running_stats
                            or self.running_mean is None or self.running_var is None)
-        dims = [0] + list(range(2, x.ndim))
+        ndim = x.ndim
+        dims = _BATCH_NORM_DIMS[ndim] if ndim < len(_BATCH_NORM_DIMS) else (0, *range(2, ndim))
         if not batch_stats:
             return _batch_norm_eval(
                 x, dims, self.running_mean, self.running_var, self.weight, self.bias, self.eps

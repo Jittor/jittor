@@ -21,6 +21,7 @@ from jittor.backends.cuda.kernels.nn.batch_norm_training_cuda import (
     _batch_norm_cuda_statistics,
     _batch_norm_eval_cuda,
     _supports_batch_norm_eval,
+    _supports_batch_norm_training,
 )
 from jittor.backends.cuda.kernels.nn.group_norm_cuda import _group_norm_cuda, _offer_group_norm_silu
 from jittor.backends.cuda.kernels.nn.layer_norm_cuda import _layer_norm_no_grad_cuda
@@ -31,13 +32,21 @@ _ORIG_LN_NO_GRAD_CUDA_WRAPPER = _layer_norm_no_grad_cuda
 _ORIG_LN_NO_GRAD_CUDA = getattr(_layer_norm_no_grad_cuda, "__wrapped__", _layer_norm_no_grad_cuda)
 _ORIG_GN_CUDA_WRAPPER = _group_norm_cuda
 _ORIG_GN_CUDA = getattr(_group_norm_cuda, "__wrapped__", _group_norm_cuda)
+_ORIG_BN_CUDA_WRAPPER = _batch_norm_cuda
+_ORIG_BN_CUDA = getattr(_batch_norm_cuda, "__wrapped__", _batch_norm_cuda)
+_ORIG_BN_CUDA_STATS_WRAPPER = _batch_norm_cuda_statistics
+_ORIG_BN_CUDA_STATS = getattr(
+    _batch_norm_cuda_statistics, "__wrapped__", _batch_norm_cuda_statistics
+)
 _ORIG_BN_EVAL_CUDA = _batch_norm_eval_cuda
 _ORIG_JT_CODE = jt.code
+_BN_FLOAT32_DTYPES = frozenset(("float32",))
 from jittor._runtime.dispatch import backend_op as _backend_op, registered_kernel as _registered_kernel
 _BACKEND_GROUP_NORM = _backend_op("group_norm")
 _BACKEND_LAYER_NORM = _backend_op("layer_norm")
 _ORIG_BACKEND_HOOKS = _backend_hooks
 _ORIG_DISPATCH_CONTEXT = dispatch_context
+_ORIG_SELECT_KERNEL = _select_kernel
 
 
 @lru_cache(maxsize=128)
@@ -193,6 +202,33 @@ def _update_running_stat(buf, target, momentum):
     buf.update(updated)
 
 
+@lru_cache(maxsize=1)
+def _bn_train_cuda_default_fastpath(generation):
+    # True iff the CUDA training BN dispatch table has only the stock built-in
+    # kernels and no wildcard or statistics override that could intercept.
+    with _dispatch._lock:
+        if (_dispatch._kernels.get(("nn.batch_norm.training.statistics", "cuda"))
+                or _dispatch._kernels.get(("nn.batch_norm.training.statistics", "*"))):
+            return False
+        if (_dispatch._kernels.get(("nn.batch_norm.training", "*"))
+                or _dispatch._kernels.get(("nn.batch_norm.training_statistics", "*"))):
+            return False
+        train_entries = _dispatch._kernels.get(("nn.batch_norm.training", "cuda"), ())
+        stats_entries = _dispatch._kernels.get(("nn.batch_norm.training_statistics", "cuda"), ())
+        return (
+            len(train_entries) == 1
+            and train_entries[0].implementation is _ORIG_BN_CUDA
+            and train_entries[0].supports is _supports_batch_norm_training
+            and train_entries[0].dtypes == _BN_FLOAT32_DTYPES
+            and train_entries[0].runtime_modes is None
+            and len(stats_entries) == 1
+            and stats_entries[0].implementation is _ORIG_BN_CUDA_STATS
+            and stats_entries[0].supports is _supports_batch_norm_training
+            and stats_entries[0].dtypes == _BN_FLOAT32_DTYPES
+            and stats_entries[0].runtime_modes is None
+        )
+
+
 def _batch_norm_train(x, dims, weight, bias, eps, sync=False, process_group=None,
                       running_stats=None, return_updated=False):
     """Training-mode batch norm. Returns ``(y, mean, var)`` (or
@@ -203,24 +239,61 @@ def _batch_norm_train(x, dims, weight, bias, eps, sync=False, process_group=None
     with the statistics (the module updates its running buffers, the functional
     updates the buffers it was handed).
     """
+    amp_reg = jt.flags.amp_reg
+    if (not sync
+            and not amp_reg
+            and _backend_hooks is _ORIG_BACKEND_HOOKS
+            and "batch_norm_cuda" not in _backend_hooks.__dict__
+            and _batch_norm_cuda is _ORIG_BN_CUDA_WRAPPER
+            and _batch_norm_cuda_statistics is _ORIG_BN_CUDA_STATS_WRAPPER
+            and _dispatch.select_kernel is _ORIG_SELECT_KERNEL
+            and _select_kernel is _ORIG_SELECT_KERNEL
+            and _dispatch.dispatch_context is _ORIG_DISPATCH_CONTEXT
+            and isinstance(x, jt.Var)
+            and isinstance(weight, jt.Var)
+            and isinstance(bias, jt.Var)
+            and _bn_train_cuda_default_fastpath(_dispatch.generation)):
+        xb = x.placement_backend
+        if (xb == 1 and weight.placement_backend == 1 and bias.placement_backend == 1
+                and x.device_id == weight.device_id == bias.device_id
+                and not x._is_meta and not weight._is_meta and not bias._is_meta):
+            is_cuda = True
+        elif (xb < 0 and weight.placement_backend < 0 and bias.placement_backend < 0
+                and not x._is_meta and not weight._is_meta and not bias._is_meta):
+            is_cuda = jt.core.dispatch_context((x, weight, bias))[0] == "cuda"
+        else:
+            is_cuda = False
+        if is_cuda:
+            xdt = x.dtype
+            if (_jittor_dtype_name(xdt) == "float32"
+                    and (weight.dtype is xdt or _jittor_dtype_name(weight.dtype) == "float32")
+                    and (bias.dtype is xdt or _jittor_dtype_name(bias.dtype) == "float32")
+                    and _supports_batch_norm_training(x, weight, bias, eps)):
+                fast = _ORIG_BN_CUDA_STATS(
+                    x, weight, bias, eps,
+                    running_stats=running_stats,
+                    return_updated=return_updated,
+                )
+                if fast is not None:
+                    return fast
     if not sync:
         statistics_provider = _select_kernel("nn.batch_norm.training.statistics", x, weight, bias, eps)
         if statistics_provider is not None:
             fast = statistics_provider(x, weight, bias, eps)
             if fast is not None:
                 return (*fast, False) if return_updated else fast
-    input_dtype = _jittor_dtype_name(x.dtype)
-    if (_amp_prefers_half() and torch_autocast_active_for(x)
-            and input_dtype in ("float32", "float16", "bfloat16")):
-        # BatchNorm's statistics and affine use FP32 opmath. Torch preserves
-        # the activation dtype at the output, even inside autocast.
-        with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
-            wide, mean, var, updated = _batch_norm_train(
-                x.float32(), dims, weight, bias, eps, sync,
-                running_stats=running_stats, return_updated=True,
-            )
-            out = wide if input_dtype == "float32" else wide.cast(input_dtype)
-            return (out, mean, var, updated) if return_updated else (out, mean, var)
+    if amp_reg and _amp_prefers_half() and torch_autocast_active_for(x):
+        input_dtype = _jittor_dtype_name(x.dtype)
+        if input_dtype in ("float32", "float16", "bfloat16"):
+            # BatchNorm's statistics and affine use FP32 opmath. Torch preserves
+            # the activation dtype at the output, even inside autocast.
+            with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+                wide, mean, var, updated = _batch_norm_train(
+                    x.float32(), dims, weight, bias, eps, sync,
+                    running_stats=running_stats, return_updated=True,
+                )
+                out = wide if input_dtype == "float32" else wide.cast(input_dtype)
+                return (out, mean, var, updated) if return_updated else (out, mean, var)
     if not sync:
         # Fused CUDA kernel for the local case. It computes its own statistics,
         # so it cannot serve the all-reduced ones; it is a backend accelerator
@@ -462,23 +535,37 @@ def batch_norm(x, running_mean, running_var, weight=1, bias=0, training=False,
     were separate transcriptions and this one never reached the fused CUDA
     kernel in training mode.
     """
-    if training and x.ndim >= 2 and int(x.numel() // x.shape[1]) <= 1:
-        raise ValueError(f"Expected more than 1 value per channel when training, got input size {tuple(x.shape)}")
+    shape = x.shape
+    ndim = len(shape)
+    if ndim < 2:
+        raise jt.JittorShapeError(
+            "batch_norm expected an input of at least 2 dims (N, C, ...), but got a "
+            "%d-D input of shape %s." % (ndim, list(shape)))
+    channels = int(shape[1])
+    if training and int(x.numel() // channels) <= 1:
+        raise ValueError(f"Expected more than 1 value per channel when training, got input size {tuple(shape)}")
     weight = 1.0 if weight is None else weight
     bias = 0.0 if bias is None else bias
-    channels = int(x.shape[1]) if x.ndim >= 2 else None
-    for name, value in (("weight", weight), ("bias", bias), ("running_mean", running_mean), ("running_var", running_var)):
-        if isinstance(value, jt.Var) and channels is not None and value.ndim == 1 and int(value.shape[0]) != channels:
-            raise RuntimeError(f"{name} should contain {channels} elements not {int(value.shape[0])}")
-    if isinstance(running_mean, jt.Var):
-        num_features = int(running_mean.shape[0])
-    else:
-        num_features = int(weight.shape[0]) if isinstance(weight, jt.Var) else None
-    _check_batch_norm_input(x, num_features, "batch_norm")
-    ndim = x.ndim
+    _Var = jt.Var
+    w_var = isinstance(weight, _Var)
+    b_var = isinstance(bias, _Var)
+    rm_var = isinstance(running_mean, _Var)
+    rv_var = isinstance(running_var, _Var)
+    if w_var and weight.ndim == 1 and int(weight.shape[0]) != channels:
+        raise RuntimeError(f"weight should contain {channels} elements not {int(weight.shape[0])}")
+    if b_var and bias.ndim == 1 and int(bias.shape[0]) != channels:
+        raise RuntimeError(f"bias should contain {channels} elements not {int(bias.shape[0])}")
+    if rm_var and running_mean.ndim == 1 and int(running_mean.shape[0]) != channels:
+        raise RuntimeError(f"running_mean should contain {channels} elements not {int(running_mean.shape[0])}")
+    if rv_var and running_var.ndim == 1 and int(running_var.shape[0]) != channels:
+        raise RuntimeError(f"running_var should contain {channels} elements not {int(running_var.shape[0])}")
+    if rm_var and running_mean.ndim != 1 and int(running_mean.shape[0]) != channels:
+        _check_batch_norm_input(x, int(running_mean.shape[0]), "batch_norm")
+    elif not rm_var and w_var and weight.ndim != 1 and int(weight.shape[0]) != channels:
+        _check_batch_norm_input(x, int(weight.shape[0]), "batch_norm")
     dims = _BATCH_NORM_DIMS[ndim] if ndim < len(_BATCH_NORM_DIMS) else (0, *range(2, ndim))
     if training:
-        tracking = isinstance(running_mean, jt.Var) and isinstance(running_var, jt.Var)
+        tracking = rm_var and rv_var
         running_stats = (running_mean, running_var, momentum, None) if tracking else None
         norm_x, xmean, xvar, stats_updated = _batch_norm_train(
             x, dims, weight, bias, eps,
