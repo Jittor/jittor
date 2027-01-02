@@ -152,6 +152,7 @@ from ._core.flags import _core_flags
 _publish(globals(), _core_api, _core_api.__all__)
 from ._core.code_compile import (
     CompiledCudaKernel,
+    NamedOutputs,
     compile_code,
     compile_cuda_kernel,
     dump_code_source,
@@ -422,7 +423,7 @@ _ROOT_EXPORTS = (
     "grouped_gemm", "tiled_matmul",
     "LOG", "__version__", "attention", "autograd", "baddbmm", "bmm",
     "bmm_transpose", "cat", "compile_code", "compile_cuda_kernel",
-    "dump_code_source", "inspect_code",
+    "dump_code_source", "inspect_code", "NamedOutputs",
     "compile_custom_op", "compile_custom_ops",
     "compile_extern", "compiler", "concat", "contrib", "core", "cublas",
     "cudnn", "cufft", "curand", "cusparse", "dataset", "distributions",

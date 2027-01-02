@@ -799,12 +799,73 @@ static void attach_compile_flags_to_py_result(PyObject* result, const string& co
     }
 }
 
+static bool is_enhanced_code_kwarg(const char* name) {
+    switch (name[0]) {
+        case 'b': return std::strcmp(name, "block") == 0;
+        case 'c': return std::strcmp(name, "cuda_kernel") == 0;
+        case 'd': return std::strcmp(name, "debug") == 0;
+        case 'e': return std::strcmp(name, "eager_compile") == 0;
+        case 'g':
+            return std::strcmp(name, "grad_fn") == 0
+                || std::strcmp(name, "grad_output") == 0
+                || std::strcmp(name, "grad_input_count") == 0
+                || std::strcmp(name, "grid") == 0;
+        case 'i': return std::strcmp(name, "input_names") == 0;
+        case 'k': return std::strcmp(name, "kernel_name") == 0;
+        case 'l':
+            return std::strcmp(name, "like") == 0
+                || std::strcmp(name, "launch") == 0;
+        case 'm': return std::strcmp(name, "multi_grad") == 0;
+        case 'o': return std::strcmp(name, "output_names") == 0;
+        case 'p':
+            return std::strcmp(name, "params") == 0
+                || std::strcmp(name, "pure") == 0;
+        case 's':
+            return std::strcmp(name, "scratch") == 0
+                || std::strcmp(name, "save_inputs") == 0
+                || std::strcmp(name, "save_outputs") == 0
+                || std::strcmp(name, "shared_mem") == 0;
+        case 'u': return std::strcmp(name, "uses_rng") == 0;
+        default: return false;
+    }
+}
+
+static PyObject* call_enhanced_code_from_py(
+    PyObject* orig_code, PyObject* const* args, Py_ssize_t nargs_pos, PyObject* kwnames
+) {
+    static PyObject* fn = nullptr;
+    if (!fn) {
+        PyObject* mod = PyImport_ImportModule("jittor._core.code_user_api");
+        if (!mod) return nullptr;
+        fn = PyObject_GetAttrString(mod, "_enhanced_code_call");
+        Py_DECREF(mod);
+        if (!fn) return nullptr;
+    }
+    Py_ssize_t nkw = kwnames ? PyTuple_GET_SIZE(kwnames) : 0;
+    SmallVector<PyObject*, 24> call_args;
+    call_args.reserve(static_cast<size_t>(1 + nargs_pos + nkw));
+    call_args.push_back(orig_code);
+    for (Py_ssize_t i = 0; i < nargs_pos + nkw; ++i) {
+        call_args.push_back(args[i]);
+    }
+    return PyObject_Vectorcall(
+        fn,
+        &call_args[0],
+        static_cast<size_t>(1 + nargs_pos),
+        kwnames);
+}
+
 static PyObject* fallback_orig_code(
     PyObject* orig_code, PyObject* const* args, size_t nargsf, PyObject* kwnames
 ) {
+    Py_ssize_t nargs_pos = PyVectorcall_NARGS(nargsf);
+    if ((nargs_pos >= 1 && PyDict_Check(args[0]))
+            || (nargs_pos >= 2 && PyDict_Check(args[1]))
+            || (nargs_pos >= 3 && PyDict_Check(args[2]))) {
+        return call_enhanced_code_from_py(orig_code, args, nargs_pos, kwnames);
+    }
     if (kwnames) {
         Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
-        Py_ssize_t nargs_pos = PyVectorcall_NARGS(nargsf);
         PyObject* flags_obj = nullptr;
         PyObject* include_dirs_obj = nullptr;
         PyObject* defines_obj = nullptr;
@@ -813,14 +874,20 @@ static PyObject* fallback_orig_code(
             PyObject* kw = PyTuple_GET_ITEM(kwnames, i);
             const char* name = PyUnicode_AsUTF8(kw);
             if (!name) return nullptr;
+            PyObject* val = args[nargs_pos + i];
+            if (is_enhanced_code_kwarg(name)
+                    || (std::strcmp(name, "inputs") == 0 && PyDict_Check(val))
+                    || (std::strcmp(name, "outputs") == 0 && PyDict_Check(val))) {
+                return call_enhanced_code_from_py(orig_code, args, nargs_pos, kwnames);
+            }
             if (std::strcmp(name, "flags") == 0) {
-                flags_obj = args[nargs_pos + i];
+                flags_obj = val;
                 ++stripped;
             } else if (std::strcmp(name, "include_dirs") == 0) {
-                include_dirs_obj = args[nargs_pos + i];
+                include_dirs_obj = val;
                 ++stripped;
             } else if (std::strcmp(name, "defines") == 0) {
-                defines_obj = args[nargs_pos + i];
+                defines_obj = val;
                 ++stripped;
             }
         }
@@ -1172,6 +1239,17 @@ vector<int64> code_source_cache_stats() {
         g_py_src_cache_hits.load(std::memory_order_relaxed),
         g_py_src_cache_misses.load(std::memory_order_relaxed),
     };
+}
+
+int64 code_host_body_offset(const string& src) {
+    size_t byte_off = find_code_host_body_offset(src);
+    size_t char_off = 0;
+    for (size_t i = 0; i < byte_off && i < src.size(); ++i) {
+        if ((static_cast<unsigned char>(src[i]) & 0xC0u) != 0x80u) {
+            ++char_off;
+        }
+    }
+    return static_cast<int64>(char_off);
 }
 
 string dump_code_source(VarHolder* vh) {

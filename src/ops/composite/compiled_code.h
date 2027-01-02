@@ -43,4 +43,9 @@ PyObject* wrap_fast_code(PyObject* orig_code);
 // @pyjt(_code_source_cache_stats)
 vector<int64> code_source_cache_stats();
 
+// Return the Python character offset separating lifted device/helper
+// definitions from the host wrapper body in a jt.code source string.
+// @pyjt(_code_host_body_offset)
+int64 code_host_body_offset(const string& src);
+
 } // namespace jittor

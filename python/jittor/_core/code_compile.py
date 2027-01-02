@@ -5,6 +5,13 @@ import os
 import re
 import struct
 
+from .code_user_api import (
+    NamedOutputs,
+    _make_code_grad_fn,
+    _merge_debug_define,
+    _prepend_debug_header,
+)
+
 _JT = None
 
 
@@ -151,6 +158,85 @@ def _format_compile_flags(flags="", include_dirs=(), defines=None):
     return "FLAGS: " + " ".join(parts) + " "
 
 
+class _CompiledCodeWithGrad:
+    """Thin autograd wrapper around a ``CompiledCodeHandle`` for ``grad_fn=``."""
+
+    def __init__(self, handle, grad_fn):
+        self.handle = handle
+        self._grad_fn = grad_fn
+
+    def __repr__(self):
+        return "<jittor._CompiledCodeWithGrad handle={!r}>".format(self.handle)
+
+    def __call__(self, *args, **kwargs):
+        jt = _jt()
+        if jt.flags.no_grad:
+            return self.handle(*args, **kwargs)
+
+        shape_obj = None
+        dtype_obj = None
+        inputs_obj = None
+        scalars_obj = None
+        data_obj = None
+
+        nargs = len(args)
+        if nargs >= 1:
+            shape_obj = args[0]
+        if nargs >= 2:
+            dtype_obj = args[1]
+        if nargs >= 3:
+            inputs_obj = args[2]
+        if nargs >= 4:
+            scalars_obj = args[3]
+        if nargs >= 5:
+            data_obj = args[4]
+        if nargs > 5:
+            raise TypeError(
+                "CompiledCodeHandle takes at most 5 positional arguments"
+            )
+
+        for k, v in kwargs.items():
+            if k in ("shape", "shapes"):
+                shape_obj = v
+            elif k in ("dtype", "dtypes"):
+                dtype_obj = v
+            elif k == "inputs":
+                inputs_obj = v
+            elif k == "scalars":
+                scalars_obj = v
+            elif k == "data":
+                data_obj = v
+            else:
+                raise TypeError(
+                    "CompiledCodeHandle got unexpected keyword argument {!r}".format(k)
+                )
+
+        if shape_obj is None or dtype_obj is None or inputs_obj is None:
+            return self.handle(*args, **kwargs)
+        inputs_list = list(inputs_obj)
+        from jittor._core.flags import _output_requires_grad
+        if not inputs_list or not _output_requires_grad(*inputs_list):
+            return self.handle(
+                shape_obj, dtype_obj, inputs_list, scalars_obj, data_obj
+            )
+
+        is_single = [False]
+
+        def _runner(exec_inputs):
+            res = self.handle(
+                shape_obj, dtype_obj, list(exec_inputs), scalars_obj, data_obj
+            )
+            is_single[0] = isinstance(res, jt.Var)
+            return res
+
+        fn_cls = _make_code_grad_fn()
+        fn = fn_cls(_runner, self._grad_fn)
+        taped = fn(*inputs_list)
+        if is_single[0]:
+            return taped
+        return tuple(taped)
+
+
 def compile_code(
     cpu_src="",
     cpu_header="",
@@ -166,6 +252,8 @@ def compile_code(
     flags="",
     include_dirs=(),
     defines=None,
+    debug=False,
+    grad_fn=None,
 ):
     """Pre-intern and compile a reusable zero-copy ``jt.code`` handle.
 
@@ -173,24 +261,53 @@ def compile_code(
     ``DataMap`` dictionary allocation (when ``scalars`` / ``scalar_names`` are
     used), and repeated JIT key lookup on hot launches.
     """
+    if grad_fn is not None:
+        if not callable(grad_fn):
+            raise TypeError(
+                "grad_fn must be callable, got {}".format(type(grad_fn).__name__)
+            )
+        if cpu_grad_src or cuda_grad_src:
+            raise ValueError(
+                "grad_fn= cannot be combined with cpu_grad_src or cuda_grad_src"
+            )
+        if multi_grad:
+            raise ValueError("grad_fn= cannot be combined with multi_grad=True")
+
+    eff_defines = _merge_debug_define(defines, debug)
     compile_flags = _format_compile_flags(
         flags=flags,
         include_dirs=include_dirs,
-        defines=defines,
+        defines=eff_defines,
     )
-    return _jt().core._make_compiled_code(
+    eff_default_data = default_data
+    if debug:
+        if default_data is None:
+            eff_default_data = {"_jt_code_debug": 1.0}
+        elif isinstance(default_data, Mapping):
+            eff_default_data = dict(default_data)
+            eff_default_data["_jt_code_debug"] = 1.0
+        else:
+            raise TypeError("compile_code default_data must be a dict[str, float]")
+
+    eff_cpu_header = _prepend_debug_header(cpu_header, debug) if (cpu_src or cpu_grad_src) else (cpu_header or "")
+    eff_cuda_header = _prepend_debug_header(cuda_header, debug) if (cuda_src or cuda_grad_src) else (cuda_header or "")
+
+    handle = _jt().core._make_compiled_code(
         cpu_src or "",
-        cpu_header or "",
+        eff_cpu_header,
         list(cpu_grad_src) if cpu_grad_src else [],
         cuda_src or "",
-        cuda_header or "",
+        eff_cuda_header,
         list(cuda_grad_src) if cuda_grad_src else [],
         list(scalar_names) if scalar_names else [],
         backend or "",
         bool(multi_grad),
-        default_data,
+        eff_default_data,
         compile_flags,
     )
+    if grad_fn is not None:
+        return _CompiledCodeWithGrad(handle, grad_fn)
+    return handle
 
 
 def dump_code_source(var):
@@ -438,6 +555,7 @@ def compile_cuda_kernel(
 
 __all__ = (
     "CompiledCudaKernel",
+    "NamedOutputs",
     "compile_code",
     "compile_cuda_kernel",
     "dump_code_source",
