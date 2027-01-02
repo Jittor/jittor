@@ -111,28 +111,80 @@ def column_stack(tensors):
         [t.reshape((-1, 1)) if t.ndim <= 1 else t for t in tensors], dim=1)
 
 
+def _strict_int(value, fn_name, arg_name, position=None):
+    import operator
+    if isinstance(value, bool) or not hasattr(type(value), "__index__"):
+        pos = f" (position {position})" if position is not None else ""
+        raise TypeError(
+            f"{fn_name}(): argument '{arg_name}'{pos} must be int, not {type(value).__name__}"
+        )
+    return operator.index(value)
+
+
+def _is_strict_int(value):
+    return not isinstance(value, bool) and hasattr(type(value), "__index__")
+
+
 def _movedim_impl(x, source, destination):
+    import operator
+    src_is_seq = isinstance(source, (list, tuple))
+    dst_is_seq = isinstance(destination, (list, tuple))
+    if src_is_seq and dst_is_seq:
+        if not all(_is_strict_int(s) for s in source) or not all(_is_strict_int(d) for d in destination):
+            raise TypeError(
+                f"movedim() received an invalid combination of arguments - got "
+                f"(Tensor, {type(source).__name__}, {type(destination).__name__}), but expected one of:\n"
+                f" * (Tensor input, tuple of ints source, tuple of ints destination)\n"
+                f" * (Tensor input, int source, int destination)"
+            )
+        src_in = [operator.index(s) for s in source]
+        dst_in = [operator.index(d) for d in destination]
+    elif _is_strict_int(source) and _is_strict_int(destination):
+        src_in = [operator.index(source)]
+        dst_in = [operator.index(destination)]
+    else:
+        raise TypeError(
+            f"movedim() received an invalid combination of arguments - got "
+            f"(Tensor, {type(source).__name__}, {type(destination).__name__}), but expected one of:\n"
+            f" * (Tensor input, tuple of ints source, tuple of ints destination)\n"
+            f" * (Tensor input, int source, int destination)"
+        )
+    if len(src_in) != len(dst_in):
+        raise RuntimeError(
+            f"movedim: Invalid source or destination dims: source ({src_in} dims) "
+            f"should contain the same number of dims as destination ({dst_in} dims)"
+        )
+    if not src_in:
+        return x
     nd = x.ndim
-    src_in = source if isinstance(source, (list, tuple)) else [source]
-    dst_in = destination if isinstance(destination, (list, tuple)) else [destination]
     if nd == 0:
-        if len(src_in) != len(dst_in):
-            raise RuntimeError("movedim: source and destination must have the same length")
-        for s in src_in:
-            if int(s) not in (0, -1):
-                raise IndexError(f"Dimension out of range for 0-D tensor: {s}")
-        for d in dst_in:
-            if int(d) not in (0, -1):
-                raise IndexError(f"Dimension out of range for 0-D tensor: {d}")
+        for value in (*src_in, *dst_in):
+            if value not in (0, -1):
+                raise IndexError(
+                    f"Dimension out of range (expected to be in range of [-1, 0], but got {value})"
+                )
+        if len(src_in) > 1:
+            raise RuntimeError(f"movedim: repeated dim in `source` ({src_in})")
         return x
     for value in (*src_in, *dst_in):
-        if int(value) < -nd or int(value) >= nd:
-            raise IndexError(f"Dimension out of range (expected to be in range of [{-nd}, {nd - 1}], but got {value})")
-    src = [s % nd for s in src_in]
-    dst = [d % nd for d in dst_in]
-    order = [d for d in range(nd) if d not in src]
-    for d, s in sorted(zip(dst, src)):
-        order.insert(d, s)
+        if value < -nd or value >= nd:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [{-nd}, {nd - 1}], but got {value})"
+            )
+    src = [s + nd if s < 0 else s for s in src_in]
+    dst = [d + nd if d < 0 else d for d in dst_in]
+    if len(set(src)) != len(src):
+        raise RuntimeError(f"movedim: repeated dim in `source` ({src_in})")
+    if len(set(dst)) != len(dst):
+        raise RuntimeError(f"movedim: repeated dim in `destination` ({dst_in})")
+    src_set = set(src)
+    order = [None] * nd
+    for s, d in zip(src, dst):
+        order[d] = s
+    remaining = iter(i for i in range(nd) if i not in src_set)
+    for i in range(nd):
+        if order[i] is None:
+            order[i] = next(remaining)
     return x.permute(order)
 
 
@@ -153,18 +205,31 @@ def moveaxis(x, source, destination):
 
 
 def _unflatten_impl(input, dim, sizes):
+    import operator
+    d = _strict_int(dim, "unflatten", "dim", position=2)
+    if not isinstance(sizes, (tuple, list)):
+        raise TypeError(
+            f"unflatten(): argument 'sizes' (position 3) must be tuple of ints, not {type(sizes).__name__}"
+        )
+    resolved = []
+    for pos, s in enumerate(sizes):
+        if not _is_strict_int(s):
+            raise TypeError(
+                f"unflatten(): argument 'sizes' (position 3) must be tuple of ints, "
+                f"but found element of type {type(s).__name__} at pos {pos}"
+            )
+        resolved.append(operator.index(s))
     nd = input.ndim
     if nd == 0:
-        raise IndexError(f"Dimension out of range (expected to be in range of [-1, 0], but got {dim})")
-    d = int(dim)
+        raise IndexError(f"Dimension out of range (expected to be in range of [-1, 0], but got {d})")
+    orig_d = d
     if d < 0:
         d += nd
     if d < 0 or d >= nd:
         raise IndexError(
-            f"Dimension out of range (expected to be in range of [{-nd}, {nd - 1}], but got {dim})"
+            f"Dimension out of range (expected to be in range of [{-nd}, {nd - 1}], but got {orig_d})"
         )
     target_dim_size = int(input.shape[d])
-    resolved = [int(s) for s in sizes]
     if not resolved:
         raise RuntimeError("unflatten: sizes must be non-empty")
     neg_idx = [i for i, s in enumerate(resolved) if s == -1]
@@ -205,13 +270,26 @@ def unflatten(input, dim, sizes):
 
 
 def _swapaxes_impl(input, axis0, axis1):
+    a0 = _strict_int(axis0, "swapaxes", "axis0", position=2)
+    a1 = _strict_int(axis1, "swapaxes", "axis1", position=3)
     nd = input.ndim
     if nd == 0:
-        if int(axis0) not in (0, -1) or int(axis1) not in (0, -1):
-            raise IndexError(f"Dimension out of range for 0-D tensor: ({axis0}, {axis1})")
+        if a0 not in (0, -1):
+            raise IndexError(f"Dimension out of range (expected to be in range of [-1, 0], but got {a0})")
+        if a1 not in (0, -1):
+            raise IndexError(f"Dimension out of range (expected to be in range of [-1, 0], but got {a1})")
         return input
+    if a0 < -nd or a0 >= nd:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-nd}, {nd - 1}], but got {a0})"
+        )
+    if a1 < -nd or a1 >= nd:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-nd}, {nd - 1}], but got {a1})"
+        )
+    a = a0 + nd if a0 < 0 else a0
+    b = a1 + nd if a1 < 0 else a1
     perm = list(range(nd))
-    a, b = axis0 % nd, axis1 % nd
     perm[a], perm[b] = perm[b], perm[a]
     return input.permute(perm)
 
@@ -436,6 +514,67 @@ def rot90(input, k=1, dims=(0, 1)):
     if k == 2:
         return jt.flip(input, (d0, d1))
     return jt.flip(input, d0).transpose(d0, d1)
+
+
+def _atleast_nd_one(t, min_ndim):
+    if t.ndim >= min_ndim:
+        return t
+    if min_ndim == 1:
+        return t.reshape((1,))
+    if min_ndim == 2:
+        if t.ndim == 0:
+            return t.reshape((1, 1))
+        return t.reshape((1, int(t.shape[0])))
+    if t.ndim == 0:
+        return t.reshape((1, 1, 1))
+    if t.ndim == 1:
+        return t.reshape((1, int(t.shape[0]), 1))
+    return t.reshape((int(t.shape[0]), int(t.shape[1]), 1))
+
+
+def _atleast_nd(tensors, min_ndim, name):
+    if len(tensors) == 0:
+        return ()
+    if len(tensors) == 1:
+        first = tensors[0]
+        if isinstance(first, jt.Var):
+            return _atleast_nd_one(first, min_ndim)
+        if isinstance(first, (list, tuple)):
+            out = []
+            for idx, item in enumerate(first):
+                if not isinstance(item, jt.Var):
+                    raise TypeError(
+                        f"expected Tensor as element {idx} in argument 0, but got {type(item).__name__}"
+                    )
+                out.append(_atleast_nd_one(item, min_ndim))
+            return tuple(out)
+        raise TypeError(
+            f"{name}() received an invalid combination of arguments - got ({type(first).__name__}), "
+            f"but expected one of:\n * (Tensor self)\n * (tuple of Tensors tensors)"
+        )
+    out = []
+    for idx, item in enumerate(tensors):
+        if not isinstance(item, jt.Var):
+            raise TypeError(
+                f"expected Tensor as element {idx} in argument 0, but got {type(item).__name__}"
+            )
+        out.append(_atleast_nd_one(item, min_ndim))
+    return tuple(out)
+
+
+def atleast_1d(*tensors):
+    """Return views with at least 1 dimension, rejecting non-Tensor inputs."""
+    return _atleast_nd(tensors, 1, "atleast_1d")
+
+
+def atleast_2d(*tensors):
+    """Return views with at least 2 dimensions, rejecting non-Tensor inputs."""
+    return _atleast_nd(tensors, 2, "atleast_2d")
+
+
+def atleast_3d(*tensors):
+    """Return views with at least 3 dimensions, rejecting non-Tensor inputs."""
+    return _atleast_nd(tensors, 3, "atleast_3d")
 
 
 def broadcast_tensors(*tensors):

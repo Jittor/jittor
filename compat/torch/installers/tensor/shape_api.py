@@ -248,9 +248,36 @@ _FAST_STORAGE_TRANSPOSE = None
 _FAST_STORAGE_PERMUTE = None
 
 
+_MISSING_SHAPE = object()
+
+
+def reshape(input, shape=_MISSING_SHAPE, **kwargs):
+    """Top-level ``torch.reshape(input, shape)`` with strict keyword validation."""
+    if shape is _MISSING_SHAPE:
+        raise TypeError('reshape() missing 1 required positional arguments: "shape"')
+    if kwargs:
+        bad = next(iter(kwargs))
+        raise TypeError(f"reshape() got an unexpected keyword argument {bad!r}")
+    if type(input) not in (_TENSOR_TYPE, jt.Var):
+        from ...wrapper_subclass import dispatch_torch_function, dispatch_public_op
+        from ...tensor_state import compatibility_owner
+        g = compatibility_owner(jt)
+        handled, res = dispatch_torch_function(g.reshape, (input, shape), {})
+        if handled:
+            return res
+        handled, res = dispatch_public_op("reshape", (input, shape), {})
+        if handled:
+            return res
+    if not isinstance(shape, (tuple, list, jt.NanoVector)):
+        raise TypeError(
+            f"reshape(): argument 'shape' (position 2) must be tuple of ints, not {type(shape).__name__}"
+        )
+    return input.reshape(shape)
+
+
 def _torch_reshape(self, *shape, **_kw):
     flat_shape = shape[0] if len(shape) == 1 and isinstance(shape[0], (tuple, list)) else shape
-    if -1 in flat_shape and self.numel() == 0:
+    if not _kw and flat_shape and -1 in flat_shape and self.numel() == 0:
         raise RuntimeError(f"cannot reshape tensor of 0 elements into shape {list(flat_shape)} because the unspecified dimension size -1 can be any value and is ambiguous")
     if not _kw:
         d = getattr(self, "__dict__", None)
@@ -336,8 +363,21 @@ def _resolve_reshape_target(self, shape):
     return tuple(out)
 
 
+def _view_invalid_combo(shape, _kw):
+    parts = [type(a).__name__ for a in shape]
+    for k, v in _kw.items():
+        v_name = "torch.dtype" if isinstance(v, dtype) else type(v).__name__
+        parts.append(f"{k}={v_name}")
+    got = ", ".join(parts) + (", " if not shape and _kw else "")
+    return TypeError(
+        f"view() received an invalid combination of arguments - got ({got}), but expected one of:\n"
+        f" * (torch.dtype dtype)\n"
+        f" * (tuple of ints size)"
+    )
+
+
 def _reshape_or_view(self, shape, _kw, *, allow_copy):
-    if not _kw and _FAST_VIEW is not None:
+    if not _kw and shape and _FAST_VIEW is not None:
         out = _FAST_VIEW(self, shape)
         if out is not None:
             return out
@@ -349,20 +389,54 @@ def _reshape_or_view(self, shape, _kw, *, allow_copy):
     _context = get_install_context(jt)
     _native = _context.state["tensor_shape_api"]
     _orig_reshape = _native['_orig_reshape']
-    _dt = _kw.get("dtype", None)
-    if _dt is not None:
-        return _bitcast(self, _dt)
-    if not shape:
-        # torch spells the target shape as a keyword too: `reshape(shape=...)`
-        # (diffusers' DiT unpatchify) and `view(size=...)`. Dropping it left
-        # an empty positional tuple and a "shape can't be empty" core error.
-        _named = _kw.get("shape", _kw.get("size", None))
-        if _named is not None:
-            shape = (_named if isinstance(_named, (jt.NanoVector, tuple, list))
-                     else (_named,))
-            shape = (tuple(int(s.item()) if isinstance(s, jt.Var) else int(s) for s in shape),)
-    if len(shape) == 1 and isinstance(shape[0], dtype):
-        return _bitcast(self, shape[0])
+    if allow_copy:
+        if not shape:
+            if "shape" not in _kw:
+                raise TypeError('reshape() missing 1 required positional arguments: "shape"')
+            kw = dict(_kw)
+            _named = kw.pop("shape")
+            if kw:
+                bad = next(iter(kw))
+                raise TypeError(f"reshape() got an unexpected keyword argument {bad!r}")
+            if not isinstance(_named, (jt.NanoVector, tuple, list)):
+                raise TypeError(
+                    f"reshape(): argument 'shape' must be tuple of ints, not {type(_named).__name__}"
+                )
+            shape = (tuple(int(s.item()) if isinstance(s, jt.Var) else int(s) for s in _named),)
+        else:
+            if "shape" in _kw:
+                raise TypeError("reshape() got multiple values for argument 'shape'")
+            if _kw:
+                bad = next(iter(_kw))
+                raise TypeError(f"reshape() got an unexpected keyword argument {bad!r}")
+            if len(shape) == 1 and isinstance(shape[0], dtype):
+                raise TypeError(
+                    "reshape(): argument 'shape' (position 1) must be tuple of ints, not torch.dtype"
+                )
+        flat_shape = shape[0] if len(shape) == 1 and isinstance(shape[0], (tuple, list)) else shape
+        if -1 in flat_shape and self.numel() == 0:
+            raise RuntimeError(
+                f"cannot reshape tensor of 0 elements into shape {list(flat_shape)} "
+                "because the unspecified dimension size -1 can be any value and is ambiguous"
+            )
+    else:
+        if _kw:
+            if not shape and len(_kw) == 1 and "dtype" in _kw:
+                _dt = _kw["dtype"]
+                if not isinstance(_dt, dtype):
+                    raise _view_invalid_combo(shape, _kw)
+                return _bitcast(self, _dt)
+            if not shape and len(_kw) == 1 and "size" in _kw:
+                _named = _kw["size"]
+                if not isinstance(_named, (jt.NanoVector, tuple, list)):
+                    raise _view_invalid_combo(shape, _kw)
+                shape = (tuple(int(s.item()) if isinstance(s, jt.Var) else int(s) for s in _named),)
+            else:
+                raise _view_invalid_combo(shape, _kw)
+        elif not shape:
+            raise _view_invalid_combo(shape, _kw)
+        elif len(shape) == 1 and isinstance(shape[0], dtype):
+            return _bitcast(self, shape[0])
     if len(shape) == 1 and isinstance(shape[0], tuple) and type(shape[0]) is not tuple:
         shape = (tuple(int(s) for s in shape[0]),)
     if shape and not self._storage_is_contiguous():

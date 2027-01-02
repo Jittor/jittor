@@ -2420,6 +2420,7 @@ from .shape_api import (
     _scatter_inplace,
     _scatter_add_inplace,
     _norm_reduce_kw,
+    reshape as _torch_func_reshape,
     _torch_reshape,
     _torch_permute,
     _torch_transpose,
@@ -2484,8 +2485,13 @@ def install_methods(ctx):
     # keep the (very hot) reshape path otherwise untouched.
     _orig_reshape = Var.reshape
     _np_view_of = None
+    g.reshape = _torch_func_reshape
     Var.reshape = _torch_reshape
     Var.view = _torch_view
+    register_api_bindings(
+        g, "torch", ("reshape",), Fidelity.APPROXIMATE,
+        "Reshape tensor with Torch keyword validation and view-or-copy semantics.",
+    )
     # The native view builds what jittor's own reshape does, so only while
     # that is what `_torch_reshape` would delegate to.
     from . import shape_api as _shape_api
