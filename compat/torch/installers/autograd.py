@@ -32,10 +32,12 @@ def _install_autograd(g, registry=None):
         setattr(grad_mode, cls.__name__, cls)
         setattr(autograd, cls.__name__, cls)
     autograd.grad_mode = grad_mode
-    from jittor.autograd import functional as native_functional
+    from .. import _autograd_functional as torch_functional
     functional = registry.ensure("torch.autograd.functional")
-    functional.__dict__.update({name: value for name, value in vars(native_functional).items()
-                                if not name.startswith("__")})
+    functional.__all__ = list(torch_functional.__all__)
+    for name in torch_functional.__all__:
+        setattr(functional, name, getattr(torch_functional, name))
+    functional.torch = g
     registry.module_map["torch.autograd.functional"] = functional
     autograd.functional = functional
     profiler = registry.ensure("torch.autograd.profiler")
