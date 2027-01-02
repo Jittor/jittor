@@ -13,8 +13,9 @@ streaming 800 K elements through 1024 threads; the two kernels were 27 ms of a
 96 ms training step on a 4090, against PyTorch's 74 ms for the whole step.
 """
 
-from functools import lru_cache
+from functools import lru_cache, reduce
 import math
+import operator
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _dtype_name
@@ -1125,11 +1126,18 @@ def _nhwc_source(x):
     return channels_last_source(x)
 
 
+def _spatial_size(shape):
+    return reduce(operator.mul, shape[2:], 1)
+
+
 def _supports_batch_norm_training(x, weight, bias, eps):
-    if not isinstance(weight, jt.Var) or not isinstance(bias, jt.Var) or x.ndim != 4:
+    if not isinstance(weight, jt.Var) or not isinstance(bias, jt.Var) or x.ndim < 3:
         return False
-    n, c, h, w = x.shape
-    if (n <= 0 or c <= 0 or h <= 0 or w <= 0
+    if x.ndim != 4 and (not x._storage_is_contiguous() or x._storage_offset()):
+        return False
+    n, c = x.shape[0], x.shape[1]
+    spatial = _spatial_size(x.shape)
+    if (n <= 0 or c <= 0 or spatial <= 0
             or weight.numel() != c or bias.numel() != c):
         return False
     eps = float(eps)
@@ -1141,15 +1149,15 @@ def _supports_batch_norm_training(x, weight, bias, eps):
                  supports=_supports_batch_norm_training)
 def _batch_norm_cuda_statistics(x, weight, bias, eps):
     """``(y, mean, var)``: the output and the biased batch statistics it used."""
-    if not requested_by_torch_autograd() and not _output_requires_grad(weight, bias):
+    if x.ndim == 4 and not requested_by_torch_autograd() and not _output_requires_grad(weight, bias):
         from .batch_norm_frozen_cuda import _frozen_batch_norm_statistics
         frozen = _frozen_batch_norm_statistics(x, weight, bias, eps)
         if frozen is not None:
             return frozen
     shape = tuple(x.shape)
-    n, c, h, w = shape
+    n, c = shape[0], shape[1]
     dtype = _dtype_name(x.dtype)
-    if c % 4 == 0 and dtype == "float32":
+    if x.ndim == 4 and c % 4 == 0 and dtype == "float32":
         source = channels_last_source(x)
         if source is None:
             # Accept a convolution's offered layout only if its view is usable.
@@ -1158,7 +1166,7 @@ def _batch_norm_cuda_statistics(x, weight, bias, eps):
                 source = _nhwc_source(offered)
         if source is not None and not requested_by_torch_autograd():
             return _batch_norm_nhwc_statistics(source, shape, weight, bias, eps)
-    spatial = h * w
+    spatial = _spatial_size(shape)
     key = (n, c, spatial, float(eps), _vector(dtype, spatial))
     # As in Function.apply, a fresh instance already is a one-shot context.
     call = _batch_norm_cuda_cls(*key)()
@@ -1379,10 +1387,10 @@ def _batch_norm_eval_cuda(x, weight, bias, running_mean, running_var, eps):
     # The kernel indexes channels as NCHW. A channels-last view is left to the
     # elementwise form, which keeps its layout; copying it dense here would
     # undo it for the next convolution too.
-    if not x._storage_is_contiguous():
+    if not x._storage_is_contiguous() or x._storage_offset():
         return None
-    n, c, h, w = x.shape
-    spatial = h * w
+    n, c = x.shape[0], x.shape[1]
+    spatial = _spatial_size(x.shape)
     cls = _batch_norm_eval_cuda_cls(n, c, spatial, float(eps),
                                     _vector(_dtype_name(x.dtype), spatial))
     return cls.apply(x, weight, bias, running_mean, running_var)

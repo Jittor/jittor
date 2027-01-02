@@ -119,12 +119,75 @@ def test_frozen_and_unsupported_inputs():
         assert not bn._supports_batch_norm_eval(x, w, b, b, w, eps)
     for a, weight, bias in (
             (x, None, b), (x, w, 0), (x, jt.ones(7), b), (x, w, jt.zeros(9)),
-            (jt.ones((2, 8, 4)), w, b), (jt.zeros((0, 8, 4, 4)), w, b)):
+            (jt.ones((2, 8)), w, b), (jt.zeros((0, 8, 4, 4)), w, b),
+            (jt.zeros((2, 8, 0, 4, 4)), w, b)):
         assert not bn._supports_batch_norm_training(a, weight, bias, 1e-5)
         assert not bn._supports_batch_norm_eval(a, weight, bias, b, w, 1e-5)
+    assert bn._supports_batch_norm_training(jt.ones((2, 8, 4)), w, b, 1e-5)
+    assert bn._supports_batch_norm_training(jt.ones((2, 8, 3, 4, 4)), w, b, 1e-5)
+    assert not bn._supports_batch_norm_training(jt.ones((2, 8, 3, 4, 4)).transpose(0, 2, 1, 3, 4), w, b, 1e-5)
     assert not bn._supports_batch_norm_eval(x, w, b, b, jt.ones(7), 1e-5)
     assert not bn._supports_batch_norm_eval(x, w, b, None, w, 1e-5)
     assert bn._nhwc_source(channels_last_view(jt.ones((2, 4, 4, 7)))) is None
     view = channels_last_view(jt.ones((2, 4, 4, 8)))
     assert bn._nhwc_source(view.float16()) is None
     assert bn._batch_norm_eval_cuda(view, w, b, b, w, 1e-5) is None
+
+
+@pytest.mark.parametrize("shape", [(2, 8, 16), (2, 8, 4, 6, 6)])
+@pytest.mark.parametrize("mode", ["plain", "relu", "residual"])
+def test_nd_batch_norm_training_and_eval_parity(shape, mode):
+    rng = np.random.default_rng(17)
+    x_np = rng.standard_normal(shape).astype(np.float32)
+    r_np = rng.standard_normal(shape).astype(np.float32)
+    w_np = rng.uniform(0.5, 1.5, size=(shape[1],)).astype(np.float32)
+    b_np = rng.standard_normal(shape[1]).astype(np.float32)
+    dy_np = rng.standard_normal(shape).astype(np.float32)
+
+    def run(use_fast):
+        x = jt.array(x_np)
+        r = jt.array(r_np)
+        w = jt.array(w_np)
+        b = jt.array(b_np)
+        dy = jt.array(dy_np)
+        if use_fast:
+            y, mean, var = bn._batch_norm_cuda_statistics(x, w, b, 1e-5)
+        else:
+            dims = (0,) + tuple(range(2, len(shape)))
+            mean = x.mean(dims, keepdims=True)
+            var = ((x - mean) * (x - mean)).mean(dims, keepdims=True)
+            view_shape = (1, shape[1]) + (1,) * (len(shape) - 2)
+            y = (x - mean) * jt.rsqrt(var + 1e-5) * w.reshape(view_shape) + b.reshape(view_shape)
+            mean, var = mean.reshape((-1,)), var.reshape((-1,))
+        if mode == "relu":
+            out = jt.nn.relu(y)
+        elif mode == "residual":
+            out = jt.nn.relu(y + r)
+        else:
+            out = y
+        inputs = [x, w, b] + ([r] if mode == "residual" else [])
+        grads = jt.grad((out * dy).sum(), inputs)
+        return [t.numpy() for t in (out, mean, var, *grads)]
+
+    with jt.flag_scope(backend_fallback="error"):
+        fast_out = run(True)
+        ref_out = run(False)
+    for got, exp in zip(fast_out, ref_out):
+        np.testing.assert_allclose(got, exp, atol=2e-5, rtol=2e-5)
+
+    # Eval mode with gradient enabled
+    rm_np = rng.standard_normal(shape[1]).astype(np.float32)
+    rv_np = rng.uniform(0.5, 2.0, size=(shape[1],)).astype(np.float32)
+    with jt.flag_scope(backend_fallback="error"):
+        xe, we, be = jt.array(x_np), jt.array(w_np), jt.array(b_np)
+        rme, rve = jt.array(rm_np), jt.array(rv_np)
+        ye = bn._batch_norm_eval_cuda(xe, we, be, rme, rve, 1e-5)
+        gxe, gwe, gbe = jt.grad((ye * jt.array(dy_np)).sum(), [xe, we, be])
+        view_shape = (1, shape[1]) + (1,) * (len(shape) - 2)
+        xr, wr, br = jt.array(x_np), jt.array(w_np), jt.array(b_np)
+        yr = (xr - jt.array(rm_np).reshape(view_shape)) * jt.rsqrt(
+            jt.array(rv_np).reshape(view_shape) + 1e-5
+        ) * wr.reshape(view_shape) + br.reshape(view_shape)
+        gxr, gwr, gbr = jt.grad((yr * jt.array(dy_np)).sum(), [xr, wr, br])
+        for got, exp in zip((ye, gxe, gwe, gbe), (yr, gxr, gwr, gbr)):
+            np.testing.assert_allclose(got.numpy(), exp.numpy(), atol=2e-5, rtol=2e-5)
