@@ -175,8 +175,80 @@ class TestCustomModuleState:
         plist = torch.nn.ParameterList([torch.nn.Parameter(torch.ones(2, device=device))])
         plist_rep = plist._replicate_for_data_parallel()
         assert len(plist_rep) == 1
+        assert dict(plist_rep._parameters) == {}
         assert list(plist_rep.named_parameters()) == []
         assert len(list(plist.named_parameters())) == 1
+        plist_rep[0] = torch.full((2,), 9.0, device=device)
+        np.testing.assert_array_equal(plist[0].detach().cpu().numpy(), [1.0, 1.0])
+        np.testing.assert_array_equal(plist_rep[0].detach().cpu().numpy(), [9.0, 9.0])
+        plist_t = torch.full((2,), 11.0, device=device)
+        plist_rep._parameters["0"] = plist_t
+        assert plist_rep[0] is plist_t
+        assert plist_rep._parameters["0"] is plist_t
+        np.testing.assert_array_equal(plist[0].detach().cpu().numpy(), [1.0, 1.0])
+
+        pdict = torch.nn.ParameterDict({"k": torch.nn.Parameter(torch.ones(2, device=device))})
+        pdict_rep = pdict._replicate_for_data_parallel()
+        assert len(pdict_rep) == 1
+        assert dict(pdict_rep._parameters) == {}
+        assert list(pdict_rep.named_parameters()) == []
+        assert len(list(pdict.named_parameters())) == 1
+        pdict_rep["k"] = torch.full((2,), 7.0, device=device)
+        np.testing.assert_array_equal(pdict["k"].detach().cpu().numpy(), [1.0, 1.0])
+        np.testing.assert_array_equal(pdict_rep["k"].detach().cpu().numpy(), [7.0, 7.0])
+        pdict_t = torch.full((2,), 13.0, device=device)
+        pdict_rep._parameters["k"] = pdict_t
+        assert pdict_rep["k"] is pdict_t
+        assert pdict_rep._parameters["k"] is pdict_t
+        np.testing.assert_array_equal(pdict["k"].detach().cpu().numpy(), [1.0, 1.0])
+
+    def test_replicate_for_data_parallel_parameter_write_paths_and_dict_views(self, device):
+        for factory in (
+            lambda: _Stateful().to(device),
+            lambda: torch.nn.Linear(2, 2).to(device),
+        ):
+            root = factory()
+            orig_weight = root.weight
+            orig_vals = orig_weight.detach().cpu().numpy().copy()
+
+            # Direct __dict__ view entries must exist without override dict
+            rep_map = root._replicate_for_data_parallel()
+            assert "_parameters" in rep_map.__dict__
+            assert "_buffers" in rep_map.__dict__
+            assert "_modules" in rep_map.__dict__
+            assert "_torch_parameter_mapping_override" not in rep_map.__dict__
+            assert rep_map.__dict__["_parameters"] is rep_map._parameters
+            assert rep_map.__dict__["_buffers"] is rep_map._buffers
+            assert rep_map.__dict__["_modules"] is rep_map._modules
+
+            # Write path 1: replica._parameters["weight"] = tensor
+            new_t = torch.full_like(orig_weight.detach(), 5.0)
+            rep_map._parameters["weight"] = new_t
+            assert rep_map.weight is new_t
+            assert rep_map._parameters["weight"] is new_t
+            assert dict(rep_map.named_parameters(recurse=False))["weight"] is new_t
+            assert root.weight is orig_weight
+            np.testing.assert_array_equal(root.weight.detach().cpu().numpy(), orig_vals)
+
+            # Write path 2: replica.register_parameter("weight", param)
+            rep_reg = root._replicate_for_data_parallel()
+            new_p = torch.nn.Parameter(torch.full_like(orig_weight.detach(), 6.0))
+            rep_reg.register_parameter("weight", new_p)
+            assert rep_reg.weight is new_p
+            assert rep_reg._parameters["weight"] is new_p
+            assert dict(rep_reg.named_parameters(recurse=False))["weight"] is new_p
+            assert root.weight is orig_weight
+            np.testing.assert_array_equal(root.weight.detach().cpu().numpy(), orig_vals)
+
+            # Write path 3: setattr(replica, "weight", plain_tensor) (DataParallel broadcast)
+            rep_attr = root._replicate_for_data_parallel()
+            plain_t = torch.full_like(orig_weight.detach(), 8.0)
+            setattr(rep_attr, "weight", plain_t)
+            assert rep_attr.weight is plain_t
+            assert dict(rep_attr._parameters) == {}
+            assert list(rep_attr.named_parameters(recurse=False)) == []
+            assert root.weight is orig_weight
+            np.testing.assert_array_equal(root.weight.detach().cpu().numpy(), orig_vals)
 
 
 instantiate_device_type_tests(TestCustomModuleState, globals(), only_for=("cpu", "cuda"))
