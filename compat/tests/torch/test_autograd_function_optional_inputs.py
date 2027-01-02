@@ -52,3 +52,32 @@ class TestOptionalFunctionInputs(unittest.TestCase):
         x = torch.tensor([1.], requires_grad=True)
         with self.assertRaisesRegex(RuntimeError, "incorrect number of gradients"):
             Invalid.apply(x).sum().backward()
+
+    def test_save_for_backward_preserves_none_slots(self):
+        class Square(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.save_for_backward(None, x, None)
+                return x * x
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                left, x, right = ctx.saved_tensors
+                self.assertIsNone(left)
+                self.assertIsNone(right)
+                return grad_output * 2 * x
+
+        x = torch.tensor([3.], requires_grad=True)
+        Square.apply(x).sum().backward()
+        np.testing.assert_array_equal(x.grad.numpy(), [6.])
+
+    def test_save_for_backward_rejects_non_tensor_after_none(self):
+        class Invalid(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.save_for_backward(None, x, 1)
+                return x * x
+
+        x = torch.tensor([3.], requires_grad=True)
+        with self.assertRaisesRegex(TypeError, "argument 2 is of type int"):
+            Invalid.apply(x)
