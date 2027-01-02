@@ -30,8 +30,10 @@ def test_scan_registered_module_and_callable():
     assert importlib.util.find_spec(name) is not None
     module = importlib.import_module(name)
     assert module.associative_scan is associative_scan
-    assert torch._higher_order_ops.associative_scan is module
-    assert hasattr(torch._higher_order_ops.out_dtype, 'out_dtype')
+    assert torch._higher_order_ops.associative_scan is associative_scan
+    out_dtype_module = importlib.import_module('torch._higher_order_ops.out_dtype')
+    assert callable(torch._higher_order_ops.out_dtype)
+    assert out_dtype_module.out_dtype is torch._higher_order_ops.out_dtype
     assert associative_scan.__torch_fidelity__ == 'approximate'
 
 

@@ -40,6 +40,10 @@ from ..fx import (
     map_arg, set_public_graph_module_class, symbolic_trace, wrap,
 )
 from .factories import _install_empty_like
+from .autograd_func_batch44 import (
+    functional_call_swap, functional_call_restore, func_grad_core,
+    jacrev as _batch44_jacrev, func_vjp,
+)
 
 
 _COMPILE_DEFAULT_BACKENDS = (None, "", "inductor", "eager", "aot_eager")
@@ -630,12 +634,11 @@ def _functional_call(module, parameters_and_buffers, args=None, kwargs=None,
     saved = []
     try:
         for owner, attr, orig, val in resolved_targets:
-            saved.append((owner, attr, orig))
-            setattr(owner, attr, val)
+            saved.append(functional_call_swap(owner, attr, val))
         return module(*args, **kwargs)
     finally:
-        for owner, attr, orig in reversed(saved):
-            setattr(owner, attr, orig)
+        for token in reversed(saved):
+            functional_call_restore(token)
 
 
 def _prepare_diff_input(value):
@@ -647,28 +650,7 @@ def _prepare_diff_input(value):
 
 
 def _func_grad_core(f, argnums, has_aux, want_value):
-    def wrapped(*args, **kwargs):
-        single = isinstance(argnums, int)
-        nums = (argnums,) if single else tuple(argnums)
-        call_args = list(args)
-        with jt.enable_grad():
-            inputs = []
-            for idx in nums:
-                diff_arg = _prepare_diff_input(call_args[idx])
-                call_args[idx] = diff_arg
-                inputs.append(diff_arg)
-            out = f(*call_args, **kwargs)
-            aux = None
-            if has_aux:
-                out, aux = out
-            grads = jt.grad(out, inputs)            # list, aligned with inputs
-        g0 = grads[0] if single else tuple(grads)
-        if want_value:
-            val = (out, aux) if has_aux else out
-            return (g0, val)
-        return (g0, aux) if has_aux else g0
-    return wrapped
-
+    return func_grad_core(f, argnums, has_aux, want_value, jt)
 
 def _func_grad(f, argnums=0, has_aux=False):
     return _func_grad_core(f, argnums, has_aux, want_value=False)
@@ -678,20 +660,8 @@ def _func_grad_and_value(f, argnums=0, has_aux=False):
     return _func_grad_core(f, argnums, has_aux, want_value=True)
 
 
-def _jacrev(f, argnums=0):
-    # reverse-mode Jacobian: one backward pass per scalar output component.
-    def wrapped(*args, **kwargs):
-        call_args = list(args)
-        with jt.enable_grad():
-            x = _prepare_diff_input(call_args[argnums])
-            call_args[argnums] = x
-            out = f(*call_args, **kwargs)
-            flat = out.reshape(-1)
-            rows = [jt.grad(flat[i], [x])[0].reshape(-1) for i in range(int(flat.shape[0]))]
-            J = jt.stack(rows, dim=0)
-            return J.reshape(list(out.shape) + list(x.shape))
-    return wrapped
-
+def _jacrev(f, argnums=0, has_aux=False, chunk_size=None):
+    return _batch44_jacrev(f, argnums, has_aux, chunk_size, jt)
 
 def _stack_module_state(models):
     from collections import OrderedDict
@@ -2134,6 +2104,7 @@ def install(ctx):
     _func_ns.grad_and_value = _func_grad_and_value
     _func_ns.vmap = _api_func_ns_vmap   # _vmap is defined later in this fn
     _func_ns.jacrev = _jacrev
+    _func_ns.vjp = lambda f, *primals, has_aux=False: func_vjp(f, primals, has_aux, jt)
     _func_ns.jacfwd = _jacrev          # same numerics; forward-mode falls back to reverse
     _func_ns.jvp = _func_jvp
     _func_ns.stack_module_state = _stack_module_state

@@ -1,12 +1,9 @@
 """Family-owned Torch compatibility installer.
-
 This module contains source moved from the former monolithic installer without
 changing the compatibility semantics.
 """
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
-
 import jittor as jt
-
 from jittor import nn
 
 import numpy as np
@@ -30,6 +27,7 @@ from ....diagnostics import EXPECTED, swallowed
 
 from .batching import vmap
 from .associative_scan import associative_scan
+from ..autograd_func_batch44 import higher_order_scan
 
 register_fidelity(
     "torch.vmap", vmap, Fidelity.APPROXIMATE,
@@ -1702,12 +1700,14 @@ def install(ctx):
     # submodule; the function lives inside it, as it does upstream.
     _out_dtype_module = ctx.registry.ensure("torch._higher_order_ops.out_dtype")
     _out_dtype_module.out_dtype = _out_dtype
-    _hops.out_dtype = _out_dtype_module
+    _hops.out_dtype = _out_dtype
 
     from .scan_batching import bind_tensor_arithmetic
     bind_tensor_arithmetic(ctx)
     _scan_module = ctx.registry.ensure("torch._higher_order_ops.associative_scan")
     _scan_module.associative_scan = associative_scan
+    _hops.associative_scan = associative_scan
+    _hops.scan = higher_order_scan
 
     import jittor.sparse as _jt_sparse
     from ...namespace import native_module_facade

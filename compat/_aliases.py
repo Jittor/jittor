@@ -131,6 +131,12 @@ def torch_namespace_owned(root_module):
             continue
         parent_name, attr = name.rsplit(".", 1)
         parent = owned.get(parent_name)
+        if name.startswith("torch._higher_order_ops.") and attr in ("associative_scan", "out_dtype"):
+            parent_value = getattr(parent, attr, None) if parent is not None else None
+            module_value = getattr(module, attr, None)
+            if parent is None or (parent_value is not module and parent_value is not module_value):
+                return False
+            continue
         if name == "torch.multiprocessing.spawn":
             # The parent intentionally exports the child module's function.
             # Check both against its owner so replacing both cannot pass.

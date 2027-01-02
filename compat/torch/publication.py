@@ -77,16 +77,22 @@ def bind_published_namespace(namespace, published, transaction=None):
             parents[name] = modules[name]
             continue
         if isinstance(parent, TorchNamespace):
+            value = modules[name]
+            if parent_name == "torch._higher_order_ops" and attr in ("associative_scan", "out_dtype"):
+                value = getattr(value, attr, value)
             if transaction is not None:
-                transaction.mutate_attr(parent, attr, modules[name])
+                transaction.mutate_attr(parent, attr, value)
             else:
-                setattr(parent, attr, modules[name])
+                setattr(parent, attr, value)
             parents[name] = modules[name]
             continue
+        value = modules[name]
+        if parent_name == "torch._higher_order_ops" and attr in ("associative_scan", "out_dtype"):
+            value = getattr(value, attr, value)
         had_attr = attr in vars(parent)
         old = vars(parent).get(attr, _MISSING)
         if transaction is not None:
-            def undo(parent=parent, attr=attr, had_attr=had_attr, old=old, expected=modules[name]):
+            def undo(parent=parent, attr=attr, had_attr=had_attr, old=old, expected=value):
                 current = vars(parent).get(attr, _MISSING)
                 if current is _MISSING and not had_attr:
                     return  # This owned insertion has already been removed.
@@ -97,7 +103,7 @@ def bind_published_namespace(namespace, published, transaction=None):
                 else:
                     object.__delattr__(parent, attr)
             transaction.record_undo(undo)
-        object.__setattr__(parent, attr, modules[name])
+        object.__setattr__(parent, attr, value)
         parents[name] = modules[name]
     return namespace
 

@@ -7,6 +7,7 @@ from ...tensor_object_state import (
     TensorObjectState as _TensorObjectState,
 )
 from .distributed import _HCCL_OVERLAP_BUCKETS, _ddp_backward_bucket_scope
+from ..autograd_func_batch44 import validate_grad_assignment
 from jittor._runtime import step_capture as _step_capture
 from jittor._runtime.graph_replay import _capture_state as _GRAPH_REPLAY_STATE
 _owner = import_module(__package__)
@@ -831,9 +832,8 @@ def _cached_tensor_state():
         ts = _owner.get_tensor_state(_owner.jt)
         _TENSOR_STATE_CACHE = ts
     return ts
-
-
 def _grad_set(self, value):
+    validate_grad_assignment(self, value, _NativeVar)
     global _TRACKED_PARAM_LIST_CLS
     global _STOCK_GRAD_PROP, _STOCK_GRAD_TENSOR_CLS, _STOCK_GRAD_PARAM_CLS
     sd = self.__dict__
