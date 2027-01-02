@@ -522,6 +522,43 @@ PyObject* dropout_passthrough(PyObject* dict, PyObject* x) {
     return x;
 }
 
+// Try a direct `_fuse_activation` offer on `x`.
+// Returns:
+//   - new reference to the fused result when the offer accepted `name`,
+//   - borrowed-style new ref to `Py_None` when no offer exists or it declined,
+//   - `nullptr` on a Python exception or malformed offer entry (bail to Python).
+PyObject* try_direct_fuse_activation(PyObject* x, Var* v, PyObject* name, PyObject* function) {
+    if (!nn_namespace || !function) return nullptr;
+    PyObject* current = PyObject_GetAttr(nn_namespace, name);
+    Py_XDECREF(current);
+    if (current != function) { PyErr_Clear(); return nullptr; }
+    if (!fuse_activation_key) fuse_activation_key = PyUnicode_InternFromString("_fuse_activation");
+    PyObject** xdict = _PyObject_GetDictPtr(x);
+    PyObject* entry = xdict && *xdict ? PyDict_GetItem(*xdict, fuse_activation_key) : nullptr;
+    if (!entry) {
+        Py_RETURN_NONE;
+    }
+    if (!PyTuple_Check(entry) || PyTuple_GET_SIZE(entry) != 2
+            || !PyLong_Check(PyTuple_GET_ITEM(entry, 0)))
+        return nullptr;
+    PyObjHolder id_hold(PyTuple_GET_ITEM(entry, 0));
+    Py_INCREF(id_hold.obj);
+    long long id = PyLong_AsLongLong(id_hold.obj);
+    if (PyErr_Occurred()) { PyErr_Clear(); return nullptr; }
+    if (id != (long long)v->id || v->is_finished()) {
+        Py_RETURN_NONE;
+    }
+    PyObjHolder build(PyTuple_GET_ITEM(entry, 1));
+    Py_INCREF(build.obj);
+    PyObject* fused = PyObject_CallOneArg(build.obj, name);
+    if (!fused) return nullptr;
+    if (fused != Py_None && residual_offers) {
+        if (PyDict_DelItem(residual_offers, id_hold.obj) < 0)
+            PyErr_Clear();
+    }
+    return fused;
+}
+
 PyObject* build_activation(FastActKind kind, PyObject* name, PyObject* dict, PyObject* x) {
     if (!nn_namespace || !residual_offers || !arg_policy_warned || !is_var(x)
             || kind == FastActKind::None || !name) return nullptr;
@@ -573,29 +610,12 @@ PyObject* build_activation(FastActKind kind, PyObject* name, PyObject* dict, PyO
             }
         }
     }
-    PyObject* current = PyObject_GetAttr(nn_namespace, name);
-    Py_XDECREF(current);
-    if (current != function) { PyErr_Clear(); return nullptr; }
+    Var* v = GET_RAW_PTR(VarHolder, x)->var;
+    PyObject* direct = try_direct_fuse_activation(x, v, name, function);
+    if (!direct || direct != Py_None) return direct;
+    Py_DECREF(direct);
     if (PyDict_GET_SIZE(residual_offers))
         return dict ? nullptr : PyObject_CallOneArg(function, x);
-    Var* v = GET_RAW_PTR(VarHolder, x)->var;
-    if (!fuse_activation_key) fuse_activation_key = PyUnicode_InternFromString("_fuse_activation");
-    PyObject** xdict = _PyObject_GetDictPtr(x);
-    PyObject* entry = xdict && *xdict ? PyDict_GetItem(*xdict, fuse_activation_key) : nullptr;
-    if (entry) {
-        if (!PyTuple_Check(entry) || PyTuple_GET_SIZE(entry) != 2
-                || !PyLong_Check(PyTuple_GET_ITEM(entry, 0)))
-            return nullptr;
-        long long id = PyLong_AsLongLong(PyTuple_GET_ITEM(entry, 0));
-        if (PyErr_Occurred()) { PyErr_Clear(); return nullptr; }
-        if (id == (long long)v->id && !v->is_finished()) {
-            PyObjHolder build(PyTuple_GET_ITEM(entry, 1));
-            Py_INCREF(build.obj);
-            PyObject* fused = PyObject_CallOneArg(build.obj, name);
-            if (!fused || fused != Py_None) return fused;
-            Py_DECREF(fused);
-        }
-    }
     if (relu) {
         if (kernel_op_registered("nn.relu"))
             return dict ? nullptr : PyObject_CallOneArg(function, x);
@@ -743,18 +763,34 @@ PyObject* torch_activation_result(FastActKind kind, PyObject* name, PyObject* x,
         target->check_inplace_autograd();
     }
     static auto make_clone = op_constructor<VarPtr, Var*>("clone");
-    PyObjHolder original;
-    if (inplace && !relu && target->get_requires_grad()) {
-        auto alias = make_clone(v);
-        auto* clone = dynamic_cast<CloneOp*>(alias->input());
-        if (!clone) return nullptr;
-        clone->preserve_storage_version = true;
-        alias->set_storage_version(StorageVersionPtr::make(alias->id));
-        original.obj = wrap_like_input(x, move(alias));
-        if (!original.obj) return nullptr;
-    }
     PyObjHolder out;
-    out.obj = build_activation(kind, name, nullptr, original.obj ? original.obj : x);
+    if (inplace && kind == FastActKind::Hardswish && target->get_requires_grad()) {
+        // A producer (such as training BatchNormCUDA) may advertise a fused
+        // activation offer on `x`. Try it before cloning `x` for the unfused
+        // inplace backward path; the fused op recomputes from the producer's
+        // inputs rather than saving `v`, matching PyTorch's hardswish_ version
+        // contract where mutating the output afterward is allowed.
+        PyObject* direct = try_direct_fuse_activation(x, v, name, hardswish_function);
+        if (!direct) return nullptr;
+        if (direct != Py_None) {
+            out.obj = direct;
+        } else {
+            Py_DECREF(direct);
+        }
+    }
+    PyObjHolder original;
+    if (!out.obj) {
+        if (inplace && !relu && target->get_requires_grad()) {
+            auto alias = make_clone(v);
+            auto* clone = dynamic_cast<CloneOp*>(alias->input());
+            if (!clone) return nullptr;
+            clone->preserve_storage_version = true;
+            alias->set_storage_version(StorageVersionPtr::make(alias->id));
+            original.obj = wrap_like_input(x, move(alias));
+            if (!original.obj) return nullptr;
+        }
+        out.obj = build_activation(kind, name, nullptr, original.obj ? original.obj : x);
+    }
     if (!out.obj || !is_var(out.obj)) return nullptr;
     auto* result = GET_RAW_PTR(VarHolder, out.obj);
     if (result->var == v || target->var != v || result->var->dtype() != dtype
