@@ -3,12 +3,10 @@ from ..._dispatch_mode import _active_threads
 from ...context import get_install_context
 from . import jt, np, dtype, _jittor_dtype_name, _dtype_to_str, _diff, _trapz, nn
 from .method_api import _ip, _tensor_pow
-from ...amp import _autocast_fp32_call, _autocast_state
+from ...amp import _autocast_fp32_call
 
 _TENSOR_TYPE = None
 _NATIVE_SUM = None
-_CUDA_EAGER_SUM_LASTDIM = None
-_CUDA_EAGER_SUM_PROBED = False
 from jittor.backends.cuda.kernels.indexing.index_add_cuda import (
     try_index_add_inplace_cuda as _try_index_add_inplace_cuda,
 )
@@ -478,33 +476,6 @@ def _torch_var_sum(self, *a, **k):
         handled, result = dispatch_public_op("sum", (self,) + a, k, get_install_context(jt).target_namespace.sum)
         if handled:
             return result
-    global _CUDA_EAGER_SUM_LASTDIM, _CUDA_EAGER_SUM_PROBED
-    if not _CUDA_EAGER_SUM_PROBED:
-        _CUDA_EAGER_SUM_LASTDIM = getattr(jt.core, '_cuda_eager_sum_lastdim', None)
-        _CUDA_EAGER_SUM_PROBED = True
-    if (_CUDA_EAGER_SUM_LASTDIM is not None
-            and not jt.flags.amp_reg and not _autocast_state.order):
-        _dim = None
-        _keep = False
-        _ok = False
-        if not k and len(a) == 1 and type(a[0]) is int:
-            _dim = a[0]
-            _ok = True
-        elif not a and len(k) == 1 and 'dim' in k and type(k['dim']) is int:
-            _dim = k['dim']
-            _ok = True
-        elif not a and len(k) == 2 and 'dim' in k and 'keepdim' in k and type(k['dim']) is int and type(k['keepdim']) is bool:
-            _dim = k['dim']
-            _keep = k['keepdim']
-            _ok = True
-        elif len(a) == 2 and not k and type(a[0]) is int and type(a[1]) is bool:
-            _dim = a[0]
-            _keep = a[1]
-            _ok = True
-        if _ok:
-            _fast = _CUDA_EAGER_SUM_LASTDIM(self, _dim, _keep)
-            if _fast is not None:
-                return _fast
     if not a and not k:
         # Preserve the no-argument fast path, including integer accumulation.
         if _jittor_dtype_name(self.dtype) not in _PROMOTE_TO_INT64:

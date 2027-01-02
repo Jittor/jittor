@@ -405,31 +405,19 @@ def _get_clone_deps():
         from . import tensor_layout as tl
         from .tensor_state import compatibility_owner
         from .types import _var_is_cpu_resident
-        _CLONE_DEPS = (backend, tl, compatibility_owner, _var_is_cpu_resident,
-                       getattr(backend.core, "_cuda_eager_clone", None))
+        _CLONE_DEPS = (backend, tl, compatibility_owner, _var_is_cpu_resident)
     return _CLONE_DEPS
 
 
 def clone(input, *, memory_format=None):
     """Copy Tensor storage through the native copy op, preserving gradients."""
-    backend, tl, compatibility_owner, _var_is_cpu_resident, eager_clone = _get_clone_deps()
+    backend, tl, compatibility_owner, _var_is_cpu_resident = _get_clone_deps()
     if _active_threads:
         from .wrapper_subclass import dispatch_public_op
         kw = {} if memory_format is None else {"memory_format": memory_format}
         handled, result = dispatch_public_op("clone", (input,), kw, clone)
         if handled:
             return result
-    if (eager_clone is not None
-            and memory_format in (None, tl.PRESERVE_FORMAT, tl.CONTIGUOUS_FORMAT)):
-        target = compatibility_owner(backend)
-        in_type = type(input)
-        if in_type is target.Var or in_type is target.nn.Parameter:
-            in_dict = input.__dict__
-            if (not in_dict
-                    or (len(in_dict) == 1 and "_jittor_torch_ext_mutable" in in_dict)):
-                fast = eager_clone(input, target.Var)
-                if fast is not None:
-                    return fast
     if getattr(input, "_torch_wrapper_meta", None) is not None:
         from .wrapper_subclass import _w_clone
         return _w_clone(input, memory_format=memory_format)

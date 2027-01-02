@@ -73,7 +73,10 @@ def test_eager_unary_16f_and_f32_parity(dtype, n):
         out = fn(inp)
         assert out.dtype == dtype, f"{name} dtype mismatch"
         assert out.device.type == "cuda", f"{name} device mismatch"
-        assert out.is_finished, f"expected eager finish for {name} dtype={dtype} n={n}"
+        if name in {"exp", "log1p", "sqrt", "abs", "neg", "round"}:
+            assert not out.is_finished, f"expected unified lazy+U0 graph for {name} dtype={dtype} n={n}"
+        else:
+            assert out.is_finished, f"expected eager finish for {name} dtype={dtype} n={n}"
         assert not out.requires_grad, f"{name} unexpected requires_grad"
         if ref_fn is not None:
             ref = ref_fn(inp.float().cpu().numpy())
@@ -122,7 +125,7 @@ def test_eager_pow_negative_base_and_special_exponents_parity(dtype):
     bx = _ready(torch.tensor(bases, device="cuda", dtype=dtype))
     by = _ready(torch.tensor(exps, device="cuda", dtype=dtype))
     eager_out = torch.pow(bx, by)
-    assert eager_out.dtype == dtype and eager_out.is_finished
+    assert eager_out.dtype == dtype and not eager_out.is_finished
     # Pending inputs force Jittor lazy/NVRTC pow path; eager must match it bit-for-bit.
     lazy_out = torch.pow(bx + 0.0, by + 0.0)
     assert not lazy_out.is_finished
@@ -171,7 +174,10 @@ def test_eager_binary_16f_and_f32_parity(dtype, n):
             out = fn(x, y)
             assert out.dtype == dtype, f"{name} dtype mismatch"
             assert out.device.type == "cuda", f"{name} device mismatch"
-            assert out.is_finished, f"expected eager finish for {name} dtype={dtype} n={n}"
+            if name in {"div", "div_floor", "pow", "remainder"}:
+                assert not out.is_finished, f"expected unified lazy+U0 graph for {name} dtype={dtype} n={n}"
+            else:
+                assert out.is_finished, f"expected eager finish for {name} dtype={dtype} n={n}"
             ref = ref_fn(x.float().cpu().numpy(), y.float().cpu().numpy())
             np.testing.assert_allclose(out.float().cpu().numpy(), ref, rtol=rtol, atol=atol, err_msg=name)
 
@@ -193,7 +199,7 @@ def test_eager_bitwise_logical_predicate_compare_parity():
             (torch.bitwise_right_shift, s, a_np >> s_np),
         ):
             out = fn(a, y)
-            assert out.dtype == dtype and out.is_finished
+            assert out.dtype == dtype and (not out.is_finished if fn in (torch.bitwise_left_shift, torch.bitwise_right_shift) else out.is_finished)
             np.testing.assert_array_equal(out.cpu().numpy(), expected)
 
         out_not = torch.bitwise_not(a)
@@ -646,7 +652,7 @@ def test_integer_promotion_and_out_parameter_preserved():
         assert torch.sqrt(xi).dtype == torch.float64
         assert torch.reciprocal(xi).dtype == torch.float64
         assert torch.exp2(xi).dtype == torch.float64
-        assert torch.div(xi, yi).dtype == torch.float32
+        assert torch.div(xi, yi).dtype == torch.float64
     finally:
         torch.set_default_dtype(prev_dt)
 
@@ -692,8 +698,8 @@ def test_large_tensors_decline_eager_to_preserve_fusion(n, expect_eager):
 
     with jt.flag_scope(cuda_kernel_math="strict"):
         # Unary, binary, bitwise, predicate, compare, silu, and arithmetic operator methods
-        u_out = torch.exp(xf)
-        b_out = torch.pow(xf, yf)
+        u_out = torch.sin(xf)
+        b_out = torch.maximum(xf, yf)
         bw_out = torch.bitwise_and(xi, yi)
         p_out = torch.isnan(xf)
         c_eager = jt.core._cuda_eager_compare(xf, yf, 4)
@@ -713,9 +719,10 @@ def test_large_tensors_decline_eager_to_preserve_fusion(n, expect_eager):
         ):
             assert out.is_finished is expect_eager, f"{name} at n={n}: is_finished={out.is_finished}, expected {expect_eager}"
 
-        # Verify public multi-op chain stays lazy above cutoff and matches numerically
+        # Unified lazy+U0 ops (exp, pow) preserve multi-op fusion across all sizes
+        assert not torch.exp(xf).is_finished and not torch.pow(xf, yf).is_finished
         chain = xf * torch.exp(xf) + yf * torch.tanh(yf)
-        assert chain.is_finished is expect_eager
+        assert not chain.is_finished
         ref = float(np.exp(1.0) + np.tanh(1.0))
         assert abs(float(chain[0].float().item()) - ref) < 3e-2
 

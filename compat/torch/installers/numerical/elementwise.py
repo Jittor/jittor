@@ -5,40 +5,40 @@ from jittor._core.dtypes import var_dtype_name
 from ..._dispatch_mode import _active_threads
 from ...amp import _autocast_fp32_call, _autocast_state
 
-_CE_UNARY = None
-_CE_BINARY = None
-_CE_PROBED = False
+from jittor._runtime.dispatch import backend_op
 
-
-def _probe_cuda_eager():
-    global _CE_UNARY, _CE_BINARY, _CE_PROBED
-    if not _CE_PROBED:
-        import jittor as jt
-        _CE_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
-        _CE_BINARY = getattr(jt.core, "_cuda_eager_binary", None)
-        _CE_PROBED = True
+_BACKEND_UNARY_EXT = backend_op("unary_ext")
+_HAS_ACL = bool(getattr(jt.compiler, "has_acl", False))
+_NATIVE_EXP = jt.ops.exp
+_EXP_PLAIN_TYPES = ()
 
 
 def exp(input):
     """Preserve Torch's floating output dtype outside explicit autocast."""
-    if not _CE_PROBED:
-        _probe_cuda_eager()
-    if _CE_UNARY is not None:
-        out = _CE_UNARY(input, 0)
-        if out is not None:
-            return out
-    import jittor as jt
+    if not _active_threads and type(input) in _EXP_PLAIN_TYPES:
+        if not _HAS_ACL and not _autocast_state.order and not input._is_meta:
+            in_dt = input.dtype
+            result = _NATIVE_EXP(input)
+            if result.dtype != in_dt:
+                name = var_dtype_name(input)
+                if name in ("float16", "bfloat16"):
+                    result = result.cast(name)
+            return result
+    elif _active_threads or (_EXP_PLAIN_TYPES and type(input) not in _EXP_PLAIN_TYPES):
+        from ...wrapper_subclass import dispatch_public_op
+        handled, res = dispatch_public_op("exp", (input,), {}, exp)
+        if handled:
+            return res
     from jittor._core.dtypes import dtype_name
     from ...amp import autocast_dtype
     from ...context import get_install_context
     from ...frontend import tensor_frontend
     context = get_install_context(jt)
     name = dtype_name(input.dtype)
-    if (name in ('float16', 'bfloat16') and autocast_dtype() is None
+    if (_HAS_ACL and name in ('float16', 'bfloat16') and autocast_dtype() is None
             and isinstance(input, jt.Var) and not getattr(input, '_is_meta', False)
             and (jt.flags.no_grad or input.is_stop_grad())
-            and (input.placement_backend == 2
-                 or (input.placement_backend < 0 and jt.flags.use_cuda and getattr(jt.compiler, 'has_acl', False)))):
+            and (input.placement_backend == 2 or (input.placement_backend < 0 and jt.flags.use_cuda))):
         from jittor.backends.acl.kernels.ops.pointwise_op import _unary_emit
         with tensor_frontend(context.state['Var'], like=input, default_placement=False):
             return _unary_emit('Exp', input)
@@ -52,13 +52,6 @@ def exp(input):
 def pow(input, exponent, *, out=None):
     """Use the Tensor power's weak-scalar and result-type semantics."""
     from .batch43 import validate_pow_bool_operands; validate_pow_bool_operands(input, exponent)
-    if out is None:
-        if not _CE_PROBED:
-            _probe_cuda_eager()
-        if _CE_BINARY is not None:
-            res = _CE_BINARY(input, exponent, 0)
-            if res is not None:
-                return res
     import jittor as jt
     from ...context import get_install_context
     from ...frontend import tensor_frontend
@@ -89,13 +82,6 @@ def tensor_sqrt(self):
 
 def sqrt(input, *, out=None):
     """Elementwise square root with Torch integer promotion and ``out=`` support."""
-    if out is None:
-        if not _CE_PROBED:
-            _probe_cuda_eager()
-        if _CE_UNARY is not None:
-            res = _CE_UNARY(input, 6)
-            if res is not None:
-                return res
     x = input
     name = var_dtype_name(x)
     if name == "bool" or name.startswith(("int", "uint")):
@@ -179,12 +165,6 @@ def i0(input, *, out=None):
 
 def log1p(x):
     """Compute ``log(1 + x)`` elementwise."""
-    if not _CE_PROBED:
-        _probe_cuda_eager()
-    if _CE_UNARY is not None:
-        out = _CE_UNARY(x, 2)
-        if out is not None:
-            return out
     from . import (
         jt,
     )
@@ -249,22 +229,15 @@ def logit(input, eps=None, *, out=None):
 
 def reciprocal(input, *, out=None):
     """Compute the elementwise multiplicative reciprocal."""
-    if out is None:
-        if not _CE_PROBED:
-            _probe_cuda_eager()
-        if _CE_UNARY is not None:
-            res = _CE_UNARY(input, 8)
-            if res is not None:
-                return res
     from . import jt
     from jittor._core.dtypes import dtype_name
-    from jittor._runtime.dispatch import backend_op, try_dispatch
+    from jittor._runtime.dispatch import try_dispatch
     val = input
     if isinstance(val, jt.Var) and not dtype_name(val.dtype).startswith(("float", "bfloat", "complex")):
         from ...tensor_state import compatibility_owner
         default_dt = dtype_name(compatibility_owner(jt).get_default_dtype())
         val = val.cast(default_dt)
-    res = backend_op("unary_ext")(val, 8, 0.0, 0.0, 0)
+    res = None if getattr(val, "_is_meta", False) else _BACKEND_UNARY_EXT(val, 8, 0.0, 0.0, 0)
     if res is None:
         from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
         res = try_dispatch("math.reciprocal", val)
@@ -287,12 +260,6 @@ def remainder(input, other):
     calls it while building its prompt mask.
     """
     from .batch43 import validate_bool_operation; validate_bool_operation("remainder", (input, other))
-    if not _CE_PROBED:
-        _probe_cuda_eager()
-    if _CE_BINARY is not None:
-        res = _CE_BINARY(input, other, 12)
-        if res is not None:
-            return res
     return input % other
 
 
@@ -356,14 +323,6 @@ def relu(input, **kwargs):
         handled, result = dispatch_public_op("relu", (input,), kwargs, relu)
         if handled:
             return result
-    from . import jt
-    if not kwargs and (jt.flags.no_grad or not getattr(input, "requires_grad", False)):
-        if not _CE_PROBED:
-            _probe_cuda_eager()
-        if _CE_UNARY is not None:
-            res = _CE_UNARY(input, 16)
-            if res is not None:
-                return res
     from ..nn.functional import _api_F_relu
     return _api_F_relu(input, inplace=False)
 
@@ -811,13 +770,8 @@ def square(input=_SQUARE_UNSET, *, out=None, **kwargs):
         x = input.cast("int64")
         res = x * x
     else:
-        if not _CE_PROBED:
-            _probe_cuda_eager()
-        if _CE_UNARY is not None:
-            res = _CE_UNARY(input, 51)
-        if res is None:
-            from jittor._runtime.dispatch import backend_op
-            res = backend_op("unary_ext")(input, 51, 0.0, 0.0, 0)
+        if not getattr(input, "_is_meta", False):
+            res = _BACKEND_UNARY_EXT(input, 51, 0.0, 0.0, 0)
         if res is None:
             res = input * input
     if out is not None:
@@ -859,13 +813,6 @@ def div(input, other, *, rounding_mode=None, out=None):
 
     An optional ``out`` receives the result after rounding and is returned.
     """
-    if out is None and (rounding_mode is None or rounding_mode == "floor"):
-        if not _CE_PROBED:
-            _probe_cuda_eager()
-        if _CE_BINARY is not None:
-            res = _CE_BINARY(input, other, 5 if rounding_mode is None else 10)
-            if res is not None:
-                return res
     result = _div_result(input, other, rounding_mode)
     if out is not None:
         from ..core import _write_tensor_out
@@ -1081,13 +1028,6 @@ def _tensor_div(self, other, *, rounding_mode=None):
 
 def round(input, *, decimals=0, out=None):
     """``torch.round`` supporting ``decimals`` and ``out=`` on CPU and CUDA."""
-    if out is None and decimals == 0:
-        if not _CE_PROBED:
-            _probe_cuda_eager()
-        if _CE_UNARY is not None:
-            res = _CE_UNARY(input, 20)
-            if res is not None:
-                return res
     from . import jt
     from jittor._core.dtypes import dtype_name
 

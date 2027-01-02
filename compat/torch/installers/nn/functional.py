@@ -28,7 +28,6 @@ from ...types import _dtype_to_str
 from jittor._runtime import dispatch as _JT_DISPATCH
 from jittor._runtime.dispatch import backend_op, try_dispatch
 
-_CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
 _BACKEND_RMS_NORM = backend_op("rms_norm")
 _BACKEND_UNARY_EXT = backend_op("unary_ext")
 _BACKEND_SOFTMAX = backend_op("softmax")
@@ -2498,8 +2497,7 @@ def _install_functional(ctx):
             setattr(F, _conv_name, _wrap_conv_input_kw(_native_conv))
     if hasattr(nn, "grad") and not hasattr(F, "grad"):
         F.grad = nn.grad
-    if not hasattr(F, "triplet_margin_loss"):
-        F.triplet_margin_loss = _triplet
+    if not hasattr(F, "triplet_margin_loss"): F.triplet_margin_loss = _triplet
     if hasattr(nn, "layer_norm"): F.layer_norm = nn.layer_norm
     if (getattr(jt.compiler, "has_rocm", False)
             and hasattr(jt.core, "_rocm_eager_gelu")):
@@ -2531,8 +2529,9 @@ def _install_functional(ctx):
     nn.functional = F
     g.nn.functional = nn.functional
     _top_functional = ctx.registry.get("torch.functional")
-    if _top_functional is not None:
-        _top_functional.F = nn.functional
+    if _top_functional is not None: _top_functional.F = nn.functional
+    from ..numerical import elementwise as _num_ew; from ..tensor import arithmetic as _ten_arith
+    _num_ew._EXP_PLAIN_TYPES = _ten_arith._ARITH_PLAIN_TYPES = (Var, ctx.state["Parameter"])
     from ..numerical.linalg import cosine_similarity
     F.cosine_similarity = cosine_similarity
     if not hasattr(nn.functional, "pairwise_distance") and hasattr(nn, "pairwise_distance"):

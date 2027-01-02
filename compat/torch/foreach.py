@@ -7,7 +7,6 @@ variants.
 """
 import numbers as _numbers
 from functools import wraps as _wraps
-from itertools import repeat as _repeat
 
 import jittor as jt
 from .tensor_state import compatibility_owner
@@ -124,40 +123,6 @@ def _staged_results(torch_mod, name, items, columns, alpha):
             for a, b in zip(items, columns[0])]
 
 
-def _try_staged_extrema(torch_mod, name, items, others):
-    """Stage already-validated CUDA results without checking shapes twice."""
-    from .amp import _autocast_state
-    from .native_api import _EAGER_BINARY_OP_IDS
-
-    tensor = torch_mod.Tensor
-    if (not jt.compiler.has_cuda or jt.flags.amp_reg or _autocast_state.order
-            or tensor.__torch_function__ is not torch_mod._C._disabled_torch_function_impl):
-        return False
-
-    # The CUDA delegates admit only ready contiguous FP32 inputs. Binary
-    # inputs must have equal shapes and devices. All reads complete before
-    # the first write, including those through independent foreign imports.
-    if set(map(type, items)) != {tensor} or any(map(tensor._is_view, items)):
-        return False
-    if name in ("clamp_min", "clamp_max"):
-        if not all(_plain_scalar(v) and v == v for v in others):
-            return False
-        # Unary clamp opcode (27): flag 1 selects the lower bound and 2 the upper bound.
-        flag = 1 if name == "clamp_min" else 2
-        results = list(map(jt.core._cuda_eager_unary, items, _repeat(27),
-                           others, others, _repeat(flag)))
-    else:
-        if set(map(type, others)) != {tensor}:
-            return False
-        op = _EAGER_BINARY_OP_IDS[name]
-        results = list(map(jt.core._cuda_eager_binary, items, others, _repeat(op)))
-    if any(result is None for result in results):
-        return False
-    for dst, result in zip(items, results):
-        dst.copy_(result)
-    return True
-
-
 def _backward_inputs(name, items, columns):
     """Save only values a derivative can read after the writes."""
     if name in ("add", "sub", "neg", "floor", "ceil", "round", "trunc", "frac", "sign"):
@@ -239,9 +204,6 @@ def _staged_inplace(torch_mod, name, items, columns, alpha):
             if isinstance(dst, jt.Var):
                 dst._check_inplace_autograd()
         sources, columns = _backward_inputs(name, items, columns)
-    elif (name in ("maximum", "minimum", "clamp_min", "clamp_max")
-          and _try_staged_extrema(torch_mod, name, items, columns[0])):
-        return
 
     results = _staged_results(torch_mod, name, sources, columns, alpha)
     # Validate all writes before the first copy. A completed result already

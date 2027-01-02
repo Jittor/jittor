@@ -1990,9 +1990,6 @@ def _cat_result(value, out):
     return out
 
 
-_CUDA_EAGER_STACK = getattr(jt.core, "_cuda_eager_stack", None)
-
-
 def stack(tensors, dim=0, *, axis=None, out=None):
     if axis is not None: dim = axis
     from .interleaved_rope import tag_stack
@@ -2028,14 +2025,6 @@ def stack(tensors, dim=0, *, axis=None, out=None):
                 out.assign(fused_scan)
                 return out
             return tag_stack(values, dim, fused_scan)
-    if (not is_meta_stack and _CUDA_EAGER_STACK is not None and type(dim) is int
-            and (2 <= n <= 8 or (2 <= n <= 64 and getattr(jt.compiler, "has_acl", False)))):
-        eager = _CUDA_EAGER_STACK(values, dim)
-        if eager is not None:
-            if out is not None:
-                out.assign(eager)
-                return out
-            return tag_stack(values, dim, eager)
     if not is_meta_stack and n >= 2:
         first = values[0]
         if isinstance(first, jt.Var) and (

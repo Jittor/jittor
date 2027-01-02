@@ -1168,30 +1168,6 @@ def empty(*args, **kwargs):
         result = _fast_rocm_size("empty", args, kwargs)
         if result is not None:
             return result
-    if (_CUDA_FAST_EMPTY is not None and _fresh_cuda_empty is _ORIG_FRESH_CUDA_EMPTY
-            and args and kwargs):
-        dev = kwargs.get("device")
-        if dev is not None and (len(kwargs) == 1
-                or (len(kwargs) == 2 and "dtype" in kwargs)
-                or (kwargs.keys() <= _EMPTY_FAST_KWARGS and kwargs.get("requires_grad", False) is False)):
-            dev_id = -1 if (type(dev) is str and dev == "cuda") else _parse_cuda_device_id(dev)
-            if dev_id >= -1:
-                target = _EMPTY_FAST_TARGET
-                if target is not None:
-                    impl, tensor_type, namespace, state = target
-                    if (state.get("factory_implementations", {}).get("empty") is impl
-                            and _is_stock_constructor_partial("empty", impl)):
-                        req_dtype = _validate_public_dtype("empty", kwargs.get("dtype"), namespace)
-                        if req_dtype is None:
-                            req_dtype = namespace.get_default_dtype()
-                        dt_name = _EMPTY_DTYPE_CACHE.get(req_dtype)
-                        if dt_name is None:
-                            dt_name = _dtype_to_str(req_dtype)
-                            _EMPTY_DTYPE_CACHE[req_dtype] = dt_name
-                        res = _CUDA_FAST_EMPTY(
-                            args[0] if len(args) == 1 else args, dt_name, tensor_type, dev_id)
-                        if res is not None:
-                            return res
     return _invoke_factory("empty", args, kwargs)
 
 

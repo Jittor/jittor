@@ -99,9 +99,6 @@ def _torch_norm_impl(input, p="fro", dim=None, keepdim=False, dtype=None):
     return (input.abs() ** pv).sum(dim=dim, keepdims=keepdim) ** (1.0 / pv)
 
 
-_CUDA_EAGER_WHERE = getattr(jt.core, "_cuda_eager_where", None)
-
-
 def _torch_where_select(condition, input, other):
     if isinstance(condition, jt.Var):
         cond_dtype = _jittor_dtype_name(condition.dtype)
@@ -123,13 +120,6 @@ def _torch_where_select(condition, input, other):
                 raise RuntimeError(
                     f"Tensor on device {x.device} is not on the expected device meta!"
                 )
-    if (not any_meta and _CUDA_EAGER_WHERE is not None
-            and isinstance(condition, jt.Var) and condition.ndim > 0
-            and isinstance(input, jt.Var) and input.ndim > 0
-            and isinstance(other, jt.Var) and other.ndim > 0):
-        eager = _CUDA_EAGER_WHERE(condition, input, other)
-        if eager is not None:
-            return eager
     from jittor._core.var import device_scope_like
     ref_dev = (input if isinstance(input, jt.Var) else
                (other if isinstance(other, jt.Var) else
