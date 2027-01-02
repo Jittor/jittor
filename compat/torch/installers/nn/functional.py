@@ -146,12 +146,6 @@ def embedding_renorm_(input, indices, max_norm, norm_type):
 
 def _embedding_compat(input, weight, padding_idx=None, max_norm=None,
                       norm_type=2.0, scale_grad_by_freq=False, sparse=False):
-    if weight.ndim != 2:
-        raise RuntimeError("'weight' must be 2-D")
-    if _jittor_dtype_name(input.dtype) not in ("int32", "int64"):
-        raise RuntimeError("Expected tensor for argument #1 'indices' to have one of the following scalar types: Long, Int")
-    if padding_idx is not None:
-        _normalize_padding_idx(_embedding_index(padding_idx), int(weight.shape[0]))
     ctx = get_install_context(jt)
     target = ctx.target_namespace
     tensor_type = ctx.state["Var"]
@@ -169,6 +163,10 @@ def _embedding_compat(input, weight, padding_idx=None, max_norm=None,
         )
         if handled:
             return res
+    if weight.ndim != 2:
+        raise RuntimeError("'weight' must be 2-D")
+    if _jittor_dtype_name(input.dtype) not in ("int32", "int64"):
+        raise RuntimeError("Expected tensor for argument #1 'indices' to have one of the following scalar types: Long, Int")
     if padding_idx is not None:
         padding_idx = _embedding_index(_normalize_padding_idx(padding_idx, int(weight.shape[0])))
     if dispatch:
@@ -266,10 +264,62 @@ def _run_sparse_grad_embedding(weight, input, padding_idx, forward_fn, *, max_no
 
 
 def _embedding_bag_compat(
-    input, weight, offsets=None, max_norm=None, norm_type=2.0,
+    input, weight, offsets=None, max_norm=None, norm_type=2,
     scale_grad_by_freq=False, mode="mean", sparse=False,
     per_sample_weights=None, include_last_offset=False, padding_idx=None,
 ):
+    ctx = get_install_context(jt)
+    target = ctx.target_namespace
+    tensor_type = ctx.state["Var"]
+    param_type = ctx.state.get("Parameter")
+    plain = (jt.Var, tensor_type, param_type, type(None))
+    if ((_active_threads and any_torch_dispatch_mode_on_stack())
+            or type(input) not in plain
+            or type(weight) not in plain
+            or type(offsets) not in plain
+            or type(per_sample_weights) not in plain):
+        from ...wrapper_subclass import dispatch_torch_function
+        kw = dict(
+            offsets=offsets,
+            max_norm=max_norm,
+            norm_type=norm_type,
+            scale_grad_by_freq=scale_grad_by_freq,
+            mode=mode,
+            sparse=sparse,
+            per_sample_weights=per_sample_weights,
+            include_last_offset=include_last_offset,
+            padding_idx=padding_idx,
+        )
+        rel = [input, weight]
+        if offsets is not None:
+            rel.append(offsets)
+        if per_sample_weights is not None:
+            rel.append(per_sample_weights)
+        handled, res = dispatch_torch_function(
+            target.nn.functional.embedding_bag,
+            (input, weight),
+            kw,
+            relevant_objects=tuple(rel),
+            include_tensor=True,
+        )
+        if handled:
+            return res
+    if input.ndim == 2:
+        if offsets is not None:
+            raise ValueError(
+                "if input is 2D, then offsets has to be None, as input is treated is a "
+                "mini-batch of fixed length sequences. However, found offsets of type %s"
+                % (type(offsets),)
+            )
+    elif input.ndim == 1:
+        if offsets is None:
+            raise ValueError("offsets has to be a 1D Tensor but got None")
+        if not isinstance(offsets, jt.Var) or offsets.ndim != 1:
+            raise ValueError("offsets has to be a 1D Tensor")
+    else:
+        raise ValueError(
+            "input has to be 1D or 2D Tensor, but got Tensor of dimension %d" % input.ndim
+        )
     if weight.ndim != 2 or _jittor_dtype_name(input.dtype) not in ("int32", "int64"):
         raise RuntimeError("embedding_bag expects a 2-D weight and integer indices")
     if offsets is not None:
@@ -280,26 +330,33 @@ def _embedding_bag_compat(
             raise RuntimeError(f"offsets[-1] can not be greater than input's length {limit} but got offsets[-1] of {int(offsets[-1].item())}")
     if (sparse and mode != "max" and not jt.flags.no_grad
             and isinstance(weight, jt.Var) and weight.requires_grad and weight.ndim == 2):
-        return _run_sparse_grad_embedding(
-            weight, input, padding_idx,
-            lambda w_proxy: nn.embedding_bag(
-                input, w_proxy, offsets=offsets, mode=mode,
-                per_sample_weights=per_sample_weights,
-                include_last_offset=include_last_offset,
-                padding_idx=padding_idx, max_norm=None,
-                norm_type=norm_type, scale_grad_by_freq=scale_grad_by_freq,
-                sparse=True,
-            ),
-            max_norm=max_norm, norm_type=norm_type,
+        with tensor_frontend(tensor_type, like=weight, default_placement=False):
+            return _run_sparse_grad_embedding(
+                weight, input, padding_idx,
+                lambda w_proxy: nn.embedding_bag(
+                    input, w_proxy, offsets=offsets, mode=mode,
+                    per_sample_weights=per_sample_weights,
+                    include_last_offset=include_last_offset,
+                    padding_idx=padding_idx, max_norm=None,
+                    norm_type=norm_type, scale_grad_by_freq=scale_grad_by_freq,
+                    sparse=True,
+                ),
+                max_norm=max_norm, norm_type=norm_type,
+            )
+    with tensor_frontend(tensor_type, like=weight, default_placement=False):
+        return nn.embedding_bag(
+            input, weight, offsets=offsets, mode=mode,
+            per_sample_weights=per_sample_weights,
+            include_last_offset=include_last_offset,
+            padding_idx=padding_idx, max_norm=max_norm,
+            norm_type=norm_type, scale_grad_by_freq=scale_grad_by_freq,
+            sparse=sparse,
         )
-    return nn.embedding_bag(
-        input, weight, offsets=offsets, mode=mode,
-        per_sample_weights=per_sample_weights,
-        include_last_offset=include_last_offset,
-        padding_idx=padding_idx, max_norm=max_norm,
-        norm_type=norm_type, scale_grad_by_freq=scale_grad_by_freq,
-        sparse=sparse,
-    )
+
+
+_embedding_bag_compat.__name__ = "embedding_bag"
+_embedding_bag_compat.__qualname__ = "embedding_bag"
+_embedding_bag_compat.__module__ = "torch.nn.functional"
 
 
 def _pixel_shuffle(input, upscale_factor):

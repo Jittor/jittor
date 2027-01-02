@@ -886,6 +886,13 @@ def _install_nn_extras(nn, registry=None):
         embedding_cls.reset_parameters = _embedding_reset_parameters
         embedding_cls._torch_dtype_patched = True
 
+    embedding_bag_cls = getattr(nn, "EmbeddingBag", None)
+    if (embedding_bag_cls is not None and
+            not getattr(embedding_bag_cls, "_torch_tf_patched", False)):
+        embedding_bag_cls._plain_tensor_types = (jt.Var, _torch_target.Tensor, nn.Parameter, type(None))
+        embedding_bag_cls.execute = _extra_api.embedding_bag_execute
+        embedding_bag_cls._torch_tf_patched = True
+
     nn.Upsample = _adapt_extra(_extra_api.Upsample, active_registry)
 
     # Populate torch.nn.modules.activation with all activation classes and __all__

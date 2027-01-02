@@ -2117,6 +2117,26 @@ def embedding_execute(self, x):
     )
 
 
+def embedding_bag_execute(self, input, offsets=None, per_sample_weights=None):
+    plain = self._plain_tensor_types
+    if ((_active_threads and any_torch_dispatch_mode_on_stack()) or self.sparse
+            or type(input) not in plain or type(self.weight) not in plain
+            or type(offsets) not in plain or type(per_sample_weights) not in plain):
+        target = get_install_context(jt).target_namespace
+        return target.nn.functional.embedding_bag(
+            input, self.weight, offsets, self.max_norm, self.norm_type,
+            self.scale_grad_by_freq, self.mode, self.sparse,
+            per_sample_weights, self.include_last_offset, self.padding_idx,
+        )
+    return jt.nn.embedding_bag(
+        input, self.weight, offsets, self.mode, per_sample_weights,
+        include_last_offset=self.include_last_offset,
+        padding_idx=self.padding_idx, max_norm=self.max_norm,
+        norm_type=self.norm_type, scale_grad_by_freq=self.scale_grad_by_freq,
+        sparse=self.sparse,
+    )
+
+
 def embedding_from_pretrained(cls, embeddings, freeze=True, padding_idx=None,
                              max_norm=None, norm_type=2.0,
                              scale_grad_by_freq=False, sparse=False):
