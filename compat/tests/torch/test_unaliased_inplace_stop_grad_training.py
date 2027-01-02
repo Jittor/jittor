@@ -199,3 +199,82 @@ def test_grad_enabled_lazy_new_empty_bernoulli_div_defers_without_sync(device, m
             atol=1e-6,
             rtol=1e-6,
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_bernoulli_inplace_cross_device_inside_module_preserves_target_device():
+    """bernoulli_() on a tensor whose device differs from the enclosing
+    nn.Module's active placement scope must stay on the tensor's own device."""
+    with jt.flag_scope(use_cuda=1):
+        class _CpuModule(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.ones(2, device="cpu"))
+
+            def forward(self, t):
+                return t.bernoulli_(0.5)
+
+        class _CudaModule(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.ones(2, device="cuda"))
+
+            def forward(self, t):
+                return t.bernoulli_(0.5)
+
+        cpu_mod = _CpuModule()
+        cuda_mod = _CudaModule()
+
+        # 1. CUDA tensor inside a CPU module must remain on CUDA and use CUDA RNG.
+        torch.cuda.manual_seed(12345)
+        ref_cuda = torch.empty((16, 16), device="cuda").bernoulli_(0.5)
+        ref_cuda.sync()
+
+        torch.cuda.manual_seed(12345)
+        t_cuda = torch.empty((16, 16), device="cuda")
+        out_cuda = cpu_mod(t_cuda)
+        out_cuda.sync()
+        assert out_cuda.device.type == "cuda"
+        assert out_cuda.location() == "device"
+        np.testing.assert_array_equal(out_cuda.cpu().numpy(), ref_cuda.cpu().numpy())
+
+        # 2. CPU tensor inside a CUDA module must remain on CPU and use CPU RNG.
+        torch.manual_seed(54321)
+        ref_cpu = torch.empty((16, 16), device="cpu").bernoulli_(0.5)
+        ref_cpu.sync()
+
+        torch.manual_seed(54321)
+        t_cpu = torch.empty((16, 16), device="cpu")
+        out_cpu = cuda_mod(t_cpu)
+        out_cpu.sync()
+        assert out_cpu.device.type == "cpu"
+        assert out_cpu.location() == "cpu"
+        np.testing.assert_array_equal(out_cpu.numpy(), ref_cpu.numpy())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_new_empty_and_new_zeros_honor_force_cpu_on_unmaterialized_ambient_tensor():
+    """An unmaterialized ambient (placement_backend < 0) tensor tagged
+    _jittor_torch_force_cpu=True must not allocate new_empty/new_zeros on CUDA
+    when jt.flags.use_cuda == 1, and _bernoulli_values must sample on CPU."""
+    import jittor.compat.torch.installers.tensor.method_api as ma
+
+    with jt.flag_scope(use_cuda=1):
+        ambient_lazy = (jt.zeros((4,), "float32") + 1.0).stop_grad()
+        ambient_lazy.__class__ = torch.Tensor
+        ambient_lazy._jittor_torch_force_cpu = True
+        assert ambient_lazy.placement_backend < 0
+        assert ambient_lazy.location() == "none"
+        assert ma._resolve_new_cuda_dev_id(ambient_lazy, None) is None
+
+        e = ambient_lazy.new_empty((4,))
+        z = ambient_lazy.new_zeros((4,))
+        e.sync()
+        z.sync()
+        assert e.device.type == "cpu" and e.location() == "cpu"
+        assert z.device.type == "cpu" and z.location() == "cpu"
+        np.testing.assert_array_equal(z.numpy(), np.zeros(4, dtype=np.float32))
+
+        sampled = ma._bernoulli_values(ambient_lazy, 0.5, _raw_ok=True)
+        sampled.sync()
+        assert sampled.device.type == "cpu" and sampled.location() == "cpu"

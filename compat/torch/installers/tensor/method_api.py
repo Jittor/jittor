@@ -2167,7 +2167,9 @@ def _new_ones(self, *size, dtype=None, device=None, requires_grad=False, **kw):
 def _resolve_new_cuda_dev_id(self, device):
     if device is None:
         pb = self.placement_backend
-        if (pb == 1 or (pb < 0 and _owner.jt.flags.use_cuda)) and self.location() != "cpu":
+        if (pb == 1 and self.location() != "cpu") or (
+            pb < 0 and _owner.jt.flags.use_cuda and not _owner._var_is_cpu_resident(self)
+        ):
             dev_id = int(self.device_id)
             return -1 if dev_id < 0 else dev_id
         return None
@@ -6895,7 +6897,10 @@ def _bernoulli_values(tensor, p=0.5, generator=None, *, _raw_ok=False):
         compute_dtype = "float64" if dtype == "float64" else "float32"
     if (_raw_ok and generator is None and not probability_tensor
             and not getattr(tensor, "_is_meta", False)
-            and not any_torch_dispatch_mode_on_stack()):
+            and not any_torch_dispatch_mode_on_stack()
+            and (tensor.placement_backend >= 0
+                 or (not _owner._var_is_cpu_resident(tensor)
+                     and _owner.jt.core._current_tensor_placement() is None))):
         if _VMAP_RANDOMNESS is None:
             from ..numerical.batching import current_vmap_randomness as _VMAP_RANDOMNESS
         if _VMAP_RANDOMNESS() == "error":
@@ -6904,14 +6909,14 @@ def _bernoulli_values(tensor, p=0.5, generator=None, *, _raw_ok=False):
                 "Please use the 'randomness' argument to vmap to specify a randomness "
                 "mode ('same' or 'different')."
             )
-        with _device_scope_like(tensor), _owner.jt.no_grad():
+        with _device_scope_like(tensor, prefer_reference=True), _owner.jt.no_grad():
             uniform = _owner.jt.random(tuple(tensor.shape), compute_dtype, "uniform")
             value = (uniform <= 1 if p == 1.0 else uniform < p)
             if dtype != "bool":
                 value = value.cast(dtype)
         return value
     target = get_install_context(_owner.jt).target_namespace
-    with _device_scope_like(tensor), _owner.jt.no_grad():
+    with _device_scope_like(tensor, prefer_reference=True), _owner.jt.no_grad():
         if generator is not None:
             from ..factories import _native_generator
             native = _native_generator(generator)
@@ -6923,7 +6928,7 @@ def _bernoulli_values(tensor, p=0.5, generator=None, *, _raw_ok=False):
         uniform = target.rand(tuple(tensor.shape), dtype=getattr(target, compute_dtype), device=tensor.device, generator=generator)
         value = (((uniform < probabilities) | (probabilities == 1)) if probability_tensor else (uniform <= 1 if p == 1 else uniform < p)).cast(dtype)
     if probability_tensor and dtype in floating and p.requires_grad and not _owner.jt.flags.no_grad:
-        with _device_scope_like(tensor), _owner.jt.no_grad():
+        with _device_scope_like(tensor, prefer_reference=True), _owner.jt.no_grad():
             mask = _owner.jt.zeros(tensor.shape, "bool")
         value = _owner.jt.ternary(mask, p.broadcast(tensor.shape), value).cast(dtype)
     return value
