@@ -1,7 +1,9 @@
 """SafeTensor codecs, readers and transactional optional frontend bindings."""
+import errno
 import json
 import os
 import struct
+import sys
 import threading
 from types import MappingProxyType
 import mmap as _mmap
@@ -75,14 +77,116 @@ def _to_tensor(array, st_dtype, device):
     return tensor.to(device=target_device)
 
 
-def _read_range(filename, offset, length):
-    with open(filename, "rb") as fh:
-        fh.seek(offset)
-        raw = fh.read(length)
-    if len(raw) != length:
+def _read_fd_into(fh, fh_lock, absolute, dest_view):
+    length = len(dest_view)
+    if length == 0:
+        return 0
+    if hasattr(os, "preadv"):
+        fd = fh.fileno()
+        got = 0
+        while got < length:
+            n = os.preadv(fd, [dest_view[got:]], absolute + got)
+            if not n:
+                break
+            got += n
+        return got
+    if hasattr(os, "pread"):
+        fd = fh.fileno()
+        got = 0
+        while got < length:
+            chunk = os.pread(fd, length - got, absolute + got)
+            if not chunk:
+                break
+            dest_view[got:got + len(chunk)] = chunk
+            got += len(chunk)
+        return got
+    lock = fh_lock if fh_lock is not None else _TENSOR_CREATE_LOCK
+    with lock:
+        fh.seek(absolute)
+        got = 0
+        while got < length:
+            n = fh.readinto(dest_view[got:])
+            if not n:
+                break
+            got += n
+    return got
+
+
+def _read_into_view(owner, filename, absolute, length, dest_view, key=None):
+    if length == 0:
+        return
+    fh = None if owner is None else owner._owned_fh
+    got = None
+    if fh is not None:
+        try:
+            got = _read_fd_into(fh, owner._fh_lock, absolute, dest_view)
+        except ValueError:
+            got = None
+        except OSError as exc:
+            if exc.errno == errno.EBADF:
+                got = None
+            else:
+                raise
+    if got is None:
+        with open(filename, "rb", buffering=0) as local_fh:
+            got = _read_fd_into(local_fh, None, absolute, dest_view)
+    if got != length:
+        if key is not None:
+            raise EOFError("short safetensors payload for %r: expected %d bytes, got %d"
+                           % (key, length, got))
         raise EOFError("short safetensors payload: expected %d bytes, got %d"
-                       % (length, len(raw)))
-    return raw
+                       % (length, got))
+
+
+def _alloc_owned_array(st_dtype, shape):
+    if st_dtype.startswith("F8_"):
+        raise NotImplementedError(
+            "safetensors dtype %s has no supported Jittor decoder" % _jittor_dtype_name(st_dtype))
+    shape = tuple(shape)
+    if _jittor_dtype_name(st_dtype) == "BF16":
+        return np.empty(shape, dtype=np.uint16)
+    npd = np.dtype(_ST[st_dtype][0]).newbyteorder("=")
+    return np.empty(shape, dtype=npd)
+
+
+def _owned_np_to_tensor(array, st_dtype, device):
+    """Wrap an exclusively-owned C-contiguous ndarray into a Tensor with zero host copy."""
+    if sys.byteorder != "little" and array.dtype.itemsize > 1:
+        array.byteswap(inplace=True)
+    is_bf16 = _jittor_dtype_name(st_dtype) == "BF16"
+    g = get_install_context(jt).target_namespace
+    if array.size == 0 or array.ndim == 0:
+        if is_bf16:
+            with _TENSOR_CREATE_LOCK:
+                tensor = g.tensor(array, dtype=_dtype("uint16"), device="cpu", requires_grad=False)
+                tensor = tensor.reinterpret_view(tuple(array.shape), "bfloat16")
+        else:
+            return _to_tensor(array, st_dtype, device)
+    else:
+        with _TENSOR_CREATE_LOCK:
+            tensor = g.from_numpy(array)
+            if is_bf16:
+                tensor = tensor.reinterpret_view(tuple(array.shape), "bfloat16")
+                tensor.__dict__["_numpy_base_ref"] = array
+    target_device = "cpu" if device is None else device
+    if isinstance(target_device, (int, np.integer)) and not isinstance(target_device, bool):
+        target_device = "cuda:%d" % int(target_device)
+    if _is_cpu_target(target_device):
+        return tensor
+    return tensor.to(device=target_device)
+
+
+def _read_range(filename, offset, length):
+    buf = bytearray(length)
+    with open(filename, "rb", buffering=0) as fh:
+        got = _read_fd_into(fh, None, offset, memoryview(buf))
+    if got != length:
+        raise EOFError("short safetensors payload: expected %d bytes, got %d"
+                       % (length, got))
+    return buf
+
+
+_DEFAULT_READ_RANGE = _read_range
 
 
 def _contiguous_span(shape, idx):
@@ -147,7 +251,7 @@ def _raw_to_tensor(raw, st_dtype, shape, device):
 
 
 class _PySafeSlice:
-    def __init__(self, raw, st_dtype, shape, device="cpu", source=None):
+    def __init__(self, raw, st_dtype, shape, device="cpu", source=None, owner=None):
         self._raw = raw
         self._dtype = st_dtype
         self._shape = shape
@@ -155,6 +259,7 @@ class _PySafeSlice:
         # ``source`` is (filename, byte offset, byte length). Bytes stay on
         # disk until a selection needs them, matching the native reader.
         self._source = source
+        self._owner = owner
 
     def get_shape(self):
         return list(self._shape)
@@ -165,7 +270,12 @@ class _PySafeSlice:
     def _read_all(self):
         if self._raw is None:
             filename, offset, length = self._source
-            self._raw = _read_range(filename, offset, length)
+            if _read_range is _DEFAULT_READ_RANGE:
+                buf = bytearray(length)
+                _read_into_view(self._owner, filename, offset, length, memoryview(buf))
+                self._raw = buf
+            else:
+                self._raw = _read_range(filename, offset, length)
         return self._raw
 
     def __getitem__(self, idx):
@@ -174,7 +284,17 @@ class _PySafeSlice:
             start, count, out_shape = span
             itemsize = _ST[self._dtype][1]
             filename, offset, _length = self._source
-            raw = _read_range(filename, offset + start * itemsize, count * itemsize)
+            byte_offset = offset + start * itemsize
+            byte_length = count * itemsize
+            if _read_range is _DEFAULT_READ_RANGE and not self._dtype.startswith("F8_"):
+                arr = _alloc_owned_array(self._dtype, out_shape)
+                if byte_length > 0:
+                    _read_into_view(
+                        self._owner, filename, byte_offset, byte_length,
+                        memoryview(arr.reshape(-1)).cast("B"),
+                    )
+                return _owned_np_to_tensor(arr, self._dtype, self._device)
+            raw = _read_range(filename, byte_offset, byte_length)
             return _raw_to_tensor(raw, self._dtype, out_shape, self._device)
         raw = self._read_all()
         if idx is Ellipsis:
@@ -285,36 +405,7 @@ class _PySafeOpen:
         if length == 0:
             return bytearray()
         buf = bytearray(length)
-        if hasattr(os, "preadv"):
-            fd = fh.fileno()
-            with memoryview(buf) as view:
-                got = 0
-                while got < length:
-                    n = os.preadv(fd, [view[got:]], absolute + got)
-                    if not n:
-                        break
-                    got += n
-            return buf if got == length else buf[:got]
-        if hasattr(os, "pread"):
-            fd = fh.fileno()
-            with memoryview(buf) as view:
-                got = 0
-                while got < length:
-                    chunk = os.pread(fd, length - got, absolute + got)
-                    if not chunk:
-                        break
-                    view[got:got + len(chunk)] = chunk
-                    got += len(chunk)
-            return buf if got == length else buf[:got]
-        with self._fh_lock:
-            fh.seek(absolute)
-            with memoryview(buf) as view:
-                got = 0
-                while got < length:
-                    n = fh.readinto(view[got:])
-                    if not n:
-                        break
-                    got += n
+        got = _read_fd_into(fh, self._fh_lock, absolute, memoryview(buf))
         return buf if got == length else buf[:got]
 
     def _entry(self, key):
@@ -339,9 +430,23 @@ class _PySafeOpen:
         entry = self._header[key]
         start, end = entry["data_offsets"]
         return _PySafeSlice(None, entry["dtype"], entry["shape"], self._device,
-                            source=(self._filename, self._data_offset + start, end - start))
+                            source=(self._filename, self._data_offset + start, end - start),
+                            owner=self)
 
     def get_tensor(self, key):
+        if self._mmap is None:
+            entry = self._header[key]
+            st_dtype = entry["dtype"]
+            if not st_dtype.startswith("F8_"):
+                shape = entry["shape"]
+                start, end = entry["data_offsets"]
+                arr = _alloc_owned_array(st_dtype, shape)
+                if end > start:
+                    _read_into_view(
+                        self, self._filename, self._data_offset + start,
+                        end - start, memoryview(arr.reshape(-1)).cast("B"), key=key,
+                    )
+                return _owned_np_to_tensor(arr, st_dtype, self._device)
         st_dtype, shape, raw = self._entry(key)
         return _raw_to_tensor(raw, st_dtype, shape, self._device)
 
