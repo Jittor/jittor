@@ -476,6 +476,10 @@ string effective_grad_op_raw_name(Op* op) {
             return string("binary.pow_tensor");
         }
     }
+    string custom_name = op->grad_fn_name();
+    if (!custom_name.empty()) {
+        return custom_name;
+    }
     return op->name_ex();
 }
 

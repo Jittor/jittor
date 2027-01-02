@@ -7661,21 +7661,70 @@ def _api_abs_(self):
     return _ip(self, _owner.jt.abs(_inplace_saved_input(self, self)))
 
 def _api_round_(self):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        handled, result = _dispatch_inplace("round_", "default", (self,))
+        if handled:
+            return result
     if _maybe_overlapping_view(self):
         return _ordered_view_update(self, _api_round_)
-    return _ip(self, _owner.jt.round(_inplace_view_input(self)))
+    out = _ip(self, _owner.jt.round(_inplace_view_input(self)))
+    if not _owner.jt.flags.no_grad and out.requires_grad:
+        out.__dict__["_torch_released_grad_fn_name"] = (int(out.id), "unary.round")
+    return out
 
 
 def _api_floor_(self):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        handled, result = _dispatch_inplace("floor_", "default", (self,))
+        if handled:
+            return result
     if _maybe_overlapping_view(self):
         return _ordered_view_update(self, _api_floor_)
-    return _ip(self, _owner.jt.floor(_inplace_view_input(self)))
+    out = _ip(self, _owner.jt.floor(_inplace_view_input(self)))
+    if not _owner.jt.flags.no_grad and out.requires_grad:
+        out.__dict__["_torch_released_grad_fn_name"] = (int(out.id), "unary.floor")
+    return out
 
 
 def _api_ceil_(self):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        handled, result = _dispatch_inplace("ceil_", "default", (self,))
+        if handled:
+            return result
     if _maybe_overlapping_view(self):
         return _ordered_view_update(self, _api_ceil_)
-    return _ip(self, _owner.jt.ceil(_inplace_view_input(self)))
+    out = _ip(self, _owner.jt.ceil(_inplace_view_input(self)))
+    if not _owner.jt.flags.no_grad and out.requires_grad:
+        out.__dict__["_torch_released_grad_fn_name"] = (int(out.id), "unary.ceil")
+    return out
+
+
+def _api_trunc_(self):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        handled, result = _dispatch_inplace("trunc_", "default", (self,))
+        if handled:
+            return result
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_trunc_)
+    from ..core import _trunc_impl
+    out = _ip(self, _trunc_impl(_inplace_view_input(self)))
+    if not _owner.jt.flags.no_grad and out.requires_grad:
+        out.__dict__["_torch_released_grad_fn_name"] = (int(out.id), "fn:_Trunc")
+    return out
+
+
+def _api_sign_(self):
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        handled, result = _dispatch_inplace("sign_", "default", (self,))
+        if handled:
+            return result
+    if _maybe_overlapping_view(self):
+        return _ordered_view_update(self, _api_sign_)
+    from ..core import _sign_impl
+    out = _ip(self, _sign_impl(_inplace_view_input(self)))
+    if not _owner.jt.flags.no_grad and out.requires_grad:
+        out.__dict__["_torch_released_grad_fn_name"] = (int(out.id), "fn:_Sign")
+    return out
 
 
 def _api_sigmoid_(self):
@@ -7699,4 +7748,6 @@ _UNARY_INPLACE_APIS.update({
     'round_': _api_round_,
     'floor_': _api_floor_,
     'ceil_': _api_ceil_,
+    'trunc_': _api_trunc_,
+    'sign_': _api_sign_,
 })

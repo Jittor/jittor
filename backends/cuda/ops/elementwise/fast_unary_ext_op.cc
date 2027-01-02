@@ -119,6 +119,17 @@ void FastUnaryExtOp::infer_shape() {
     out->set_shape(x->shape);
 }
 
+string FastUnaryExtOp::grad_fn_name() const {
+    switch (static_cast<FastUnaryOp>(op_code)) {
+        case FastUnaryOp::Sign:
+            return "unary.sign";
+        case FastUnaryOp::Trunc:
+            return "unary.trunc";
+        default:
+            return "";
+    }
+}
+
 void FastUnaryExtOp::run() {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     if (!out->num) return;
@@ -237,8 +248,11 @@ VarPtr FastUnaryExtOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
             return finish(make_binary(neg_df.ptr, y2.ptr, ns_multiply));
         }
         case FastUnaryOp::Trunc:
-        case FastUnaryOp::Sign:
-            return finish(num(0.0f));
+        case FastUnaryOp::Sign: {
+            auto z = finish(num(0.0f));
+            z->set_stop_grad();
+            return z;
+        }
         case FastUnaryOp::Deg2Rad:
             return finish(make_binary(df, num(0.017453292519943295f).ptr, ns_multiply));
         case FastUnaryOp::Rad2Deg:

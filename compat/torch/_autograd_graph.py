@@ -106,6 +106,11 @@ _RAW_OP_NAME_MAP = {
     "unary.imag": "SelectBackward0",
     "unary.cast": "ToCopyBackward0",
     "unary.erf": "ErfBackward0",
+    "unary.floor": "FloorBackward0",
+    "unary.ceil": "CeilBackward0",
+    "unary.round": "RoundBackward0",
+    "unary.sign": "SignBackward0",
+    "unary.trunc": "TruncBackward0",
     "reduce.add": "SumBackward0",
     "reduce.mean": "MeanBackward0",
     "reduce.multiply": "ProdBackward0",
@@ -135,6 +140,9 @@ _INTERNAL_FN_NAME_MAP = {
     "_ScalarCube": "PowBackward0",
     "_Frac": "FracBackward0",
     "_FracInplace": "FracBackward0",
+    "_Sign": "SignBackward0",
+    "_Trunc": "TruncBackward0",
+    "_RoundDecimals": "RoundBackward1",
 }
 
 

@@ -6,9 +6,9 @@
 """``grad.cc`` must not dereference a null gradient.
 
 ``Op::grad`` returning ``nullptr`` is an ordinary, documented path: it is what
-floor/round/ceil, mod, floor_divide and the bitwise ops all return, and what the
-base ``Op::grad`` returns for any op without a backward.  Two places in
-``grad.cc`` decided on one object and then dereferenced another:
+floor_divide and the bitwise ops return, and what the base ``Op::grad`` returns
+for any op without a backward.  Two places in ``grad.cc`` decided on one object
+and then dereferenced another:
 
   * ``make_grad`` tested ``x->loop_options`` (the *input*) and then wrote
     ``dx->loop_options`` (the *result*), so any var carrying ``compile_options``
@@ -35,14 +35,14 @@ from _helpers.child_process import run_python_child
 #: points at -- the child must be pinned to the tree this test is running from.
 PYTHON_DIR = os.path.dirname(os.path.dirname(os.path.abspath(jt.__file__)))
 
-# floor has no gradient, so make_grad returns nullptr for its input.
+# floor_divide has no gradient, so make_grad returns nullptr for its input.
 PROGRAM = """
 import numpy as np
 import jittor as jt
 {setup}
 x = jt.array(np.array([1.5, 2.5], dtype="float32"), dtype="float32")
 {tweak}
-loss = jt.floor(x).sum()
+loss = jt.floor_divide(x, 2.0).sum()
 g = jt.grad(loss, x)
 print("GRAD", g.numpy().tolist())
 """

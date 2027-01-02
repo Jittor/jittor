@@ -24,6 +24,7 @@ struct FastUnaryExtOp : Op {
     FastUnaryExtOp(Var* x, int op_code, float64 p0=0.0, float64 p1=0.0, int flags_arg=0);
 
     const char* name() const override { return "fast_unary_ext"; }
+    string grad_fn_name() const override;
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     void infer_shape() override;
     void run() override;
