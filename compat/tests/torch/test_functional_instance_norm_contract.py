@@ -168,3 +168,138 @@ def test_instance_norm_torch_function_dispatch():
     x = torch.arange(8, dtype=torch.float32).reshape(1, 2, 2, 2).as_subclass(TrackedTensor)
     assert F.instance_norm(x) == "intercepted"
     assert called == [F.instance_norm]
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu"] + (["cuda"] if torch.cuda.is_available() else []),
+)
+@pytest.mark.parametrize(
+    "dtype,atol",
+    [
+        (torch.float32, 1e-5),
+        (torch.float16, 5e-3),
+        (torch.bfloat16, 2e-2),
+        (torch.float64, 1e-10),
+    ],
+)
+@pytest.mark.parametrize("shape", [(2, 4, 8), (2, 4, 6, 7), (2, 4, 3, 4, 5)])
+def test_instance_norm_fused_dtypes_ranks_and_autograd(device, dtype, atol, shape):
+    rng = np.random.RandomState(42 + len(shape))
+    x_np = rng.randn(*shape).astype(np.float64)
+    w_np = (rng.randn(shape[1]) + 1.0).astype(np.float64)
+    b_np = rng.randn(shape[1]).astype(np.float64)
+    g_np = rng.randn(*shape).astype(np.float64)
+
+    x = torch.tensor(x_np, dtype=dtype, device=device, requires_grad=True)
+    w = torch.tensor(w_np, dtype=dtype, device=device, requires_grad=True)
+    b = torch.tensor(b_np, dtype=dtype, device=device, requires_grad=True)
+    g = torch.tensor(g_np, dtype=dtype, device=device)
+
+    y = F.instance_norm(x, weight=w, bias=b, eps=1e-5)
+    assert y.dtype == dtype
+    assert y.device.type == device
+    gx, gw, gb = torch.autograd.grad((y * g).sum(), (x, w, b))
+    assert gx.dtype == dtype and gw.dtype == dtype and gb.dtype == dtype
+
+    axes = tuple(range(2, len(shape)))
+    bcast = (1, shape[1]) + (1,) * (len(shape) - 2)
+    n_sp = float(np.prod(shape[2:]))
+    mean = x_np.mean(axis=axes, keepdims=True)
+    var = x_np.var(axis=axes, keepdims=True)
+    rstd = 1.0 / np.sqrt(var + 1e-5)
+    xhat = (x_np - mean) * rstd
+    y_ref = xhat * w_np.reshape(bcast) + b_np.reshape(bcast)
+    gw_ref = (g_np * xhat).sum(axis=(0,) + axes)
+    gb_ref = g_np.sum(axis=(0,) + axes)
+    dg = g_np * w_np.reshape(bcast)
+    gx_ref = rstd * (
+        dg - dg.sum(axis=axes, keepdims=True) / n_sp
+        - xhat * (dg * xhat).sum(axis=axes, keepdims=True) / n_sp
+    )
+
+    np.testing.assert_allclose(y.detach().double().cpu().numpy(), y_ref, atol=atol, rtol=atol)
+    np.testing.assert_allclose(gx.detach().double().cpu().numpy(), gx_ref, atol=atol * 5, rtol=atol * 5)
+    np.testing.assert_allclose(gw.detach().double().cpu().numpy(), gw_ref, atol=atol * 5, rtol=atol * 5)
+    np.testing.assert_allclose(gb.detach().double().cpu().numpy(), gb_ref, atol=atol * 5, rtol=atol * 5)
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu"] + (["cuda"] if torch.cuda.is_available() else []),
+)
+def test_instance_norm_edge_cases_and_higher_order_grad(device):
+    # Higher-order gradient (create_graph=True)
+    rng = np.random.RandomState(19)
+    x = torch.tensor(rng.randn(2, 4, 6, 6), dtype=torch.float32, device=device, requires_grad=True)
+    w = torch.tensor(rng.randn(4) + 1.0, dtype=torch.float32, device=device, requires_grad=True)
+    b = torch.tensor(rng.randn(4), dtype=torch.float32, device=device, requires_grad=True)
+    y = F.instance_norm(x, weight=w, bias=b)
+    gx, gw, gb = torch.autograd.grad((y * y).sum(), (x, w, b), create_graph=True)
+    ggx, ggw = torch.autograd.grad(gx.sum() + gw.sum() + gb.sum(), (x, w))
+    assert np.isfinite(ggx.detach().cpu().numpy()).all()
+    assert np.isfinite(ggw.detach().cpu().numpy()).all()
+
+    # Non-contiguous input, eps=0.0, empty batch N=0, affine=False module
+    x_nc = torch.tensor(rng.randn(2, 6, 8, 5), dtype=torch.float32, device=device).transpose(2, 3)
+    assert not x_nc.is_contiguous()
+    y_nc = F.instance_norm(x_nc)
+    y_c = F.instance_norm(x_nc.contiguous())
+    np.testing.assert_allclose(y_nc.detach().cpu().numpy(), y_c.detach().cpu().numpy(), atol=1e-5)
+
+    y_eps0 = F.instance_norm(x.detach(), eps=0.0)
+    assert np.isfinite(y_eps0.detach().cpu().numpy()).all()
+
+    y_empty = F.instance_norm(torch.empty(0, 4, 6, 6, dtype=torch.float32, device=device))
+    assert tuple(y_empty.shape) == (0, 4, 6, 6)
+
+    mod = nn.InstanceNorm2d(4, affine=False).to(device)
+    y_mod = mod(x.detach())
+    np.testing.assert_allclose(
+        y_mod.detach().cpu().numpy(),
+        F.instance_norm(x.detach()).detach().cpu().numpy(),
+        atol=1e-6,
+    )
+
+    if device == "cuda":
+        # Mixed dtype: fp16 input with fp32 affine parameters safely falls back without compile error
+        x16 = torch.randn(2, 4, 6, 6, dtype=torch.float16, device="cuda", requires_grad=True)
+        w32 = torch.ones(4, dtype=torch.float32, device="cuda", requires_grad=True)
+        b32 = torch.zeros(4, dtype=torch.float32, device="cuda", requires_grad=True)
+        ym = F.instance_norm(x16, weight=w32, bias=b32)
+        ym.sum().backward()
+        assert x16.grad is not None and w32.grad is not None and b32.grad is not None
+
+        with torch.autocast("cuda", dtype=torch.float16):
+            y_amp = nn.InstanceNorm2d(4, affine=True).cuda()(x.detach())
+            assert np.isfinite(y_amp.detach().float().cpu().numpy()).all()
+
+
+def test_instance_norm_meta_device_tensors():
+    import jittor as jt
+
+    for use_cuda in ([0, 1] if torch.cuda.is_available() else [0]):
+        with jt.flag_scope(use_cuda=use_cuda):
+            x = torch.empty(2, 4, 6, 8, device="meta", dtype=torch.float32)
+            w = torch.empty(4, device="meta", dtype=torch.float32)
+            b = torch.empty(4, device="meta", dtype=torch.float32)
+
+            y = F.instance_norm(x)
+            assert y.is_meta and tuple(y.shape) == (2, 4, 6, 8) and y.dtype == torch.float32
+
+            y_wb = F.instance_norm(x, weight=w, bias=b)
+            assert y_wb.is_meta and tuple(y_wb.shape) == (2, 4, 6, 8) and y_wb.dtype == torch.float32
+
+            x_nc = torch.empty(2, 4, 8, 6, device="meta", dtype=torch.float32).transpose(2, 3)
+            assert x_nc.is_meta and not x_nc.is_contiguous()
+            y_nc = F.instance_norm(x_nc, weight=w, bias=b)
+            assert y_nc.is_meta and tuple(y_nc.shape) == (2, 4, 6, 8) and y_nc.dtype == torch.float32
+
+            mod = nn.InstanceNorm2d(4, affine=True, device="meta")
+            y_mod = mod(x)
+            assert y_mod.is_meta and tuple(y_mod.shape) == (2, 4, 6, 8)
+
+            if use_cuda == 1:
+                with torch.autocast("cuda", dtype=torch.float16):
+                    y_amp = F.instance_norm(x, weight=w, bias=b)
+                    assert y_amp.is_meta and tuple(y_amp.shape) == (2, 4, 6, 8)

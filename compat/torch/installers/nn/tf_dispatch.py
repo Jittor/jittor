@@ -281,10 +281,7 @@ def _forward_native_args(fname, args, kwargs):
     if not kwargs:
         return args, kwargs
     kw = None
-    if fname == "instance_norm" and "use_input_stats" in kwargs:
-        kw = dict(kwargs)
-        kw.pop("use_input_stats", None)
-    elif fname in ("grid_sample", "affine_grid") and kwargs.get("align_corners", False) is None:
+    if fname in ("grid_sample", "affine_grid") and kwargs.get("align_corners", False) is None:
         kw = dict(kwargs)
         kw["align_corners"] = False
     elif fname == "pad":
