@@ -53,7 +53,8 @@ def _concat_pad(x, left, right, mode, value):
             if mode == "constant":
                 shape = list(result.shape)
                 shape[axis] = width
-                pieces.append(("fill", jt.full(shape, float(value), dtype=result.dtype)))
+                fill = 0.0 if value is None else float(value)
+                pieces.append(("fill", jt.full(shape, fill, dtype=result.dtype)))
             else:
                 index = [slice(None)] * result.ndim
                 index[axis] = slice(0, 1) if edge == 0 else slice(size - 1, size)

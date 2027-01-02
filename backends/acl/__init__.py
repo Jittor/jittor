@@ -5,6 +5,7 @@
 # file 'LICENSE.txt', which is part of this source code package.
 # ***************************************************************
 import os
+import platform
 import shutil
 from jittor_utils.env_config import build_env
 from jittor_utils.build_config import BuildConfig, BuildContext, BuildSource
@@ -89,6 +90,30 @@ CORE_SOURCES = (
 )
 
 
+def _toolkit_lib_dirs(ascend_toolkit_home: str) -> tuple[str, ...]:
+    """Return existing CANN library directories, falling back to traditional lib64."""
+    machine = platform.machine().lower()
+    arch_subdirs = (
+        ("aarch64-linux/lib64", "x86_64-linux/lib64")
+        if machine in ("aarch64", "arm64")
+        else ("x86_64-linux/lib64", "aarch64-linux/lib64")
+    )
+    dirs = []
+    seen_real = set()
+    for rel in ("lib64", *arch_subdirs, "runtime/lib64"):
+        cand = os.path.join(ascend_toolkit_home, rel)
+        if not os.path.isdir(cand):
+            continue
+        real = os.path.realpath(cand)
+        if real in seen_real:
+            continue
+        seen_real.add(real)
+        dirs.append(cand)
+    if not dirs:
+        dirs.append(os.path.join(ascend_toolkit_home, "lib64"))
+    return tuple(dirs)
+
+
 def configure(context: BuildContext) -> BuildConfig:
     """Return ACL build inputs without mutating the compiler or environment."""
     config = context.config
@@ -110,6 +135,7 @@ def configure(context: BuildContext) -> BuildConfig:
     extra_core_files = list(config.extra_core_files) + [
         os.path.join(acl_compiler_home, name) for name in REGISTRATION_SOURCES + CORE_SOURCES
     ]
+    lib_flags = " ".join(f"-L{path}/" for path in _toolkit_lib_dirs(ascend_toolkit_home))
     cc_flags = f" -MD -DHAS_ACCELERATOR -DHAS_CUDA -DIS_ACL  \
     -I{ascend_toolkit_home}/include/ \
     -I{ascend_toolkit_home}/include/acl/ \
@@ -118,7 +144,7 @@ def configure(context: BuildContext) -> BuildConfig:
     -I{acl_compiler_home}/include -lascendcl -lacl_op_compiler \
     -I{acl_compiler_home}/include/aclnn \
     -I{acl_compiler_home}/include/aclops \
-    -L{ascend_toolkit_home}/lib64/"
+    {lib_flags}"
 
     cc_flags += " -llibascendcl "
     cc_flags += " -llibnnopbase "
