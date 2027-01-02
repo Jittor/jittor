@@ -102,6 +102,7 @@ from jittor.compat import fsdp_hooks as _fsdp_hooks
 from ._state_dict import (_get_full_state_dict, _load_full_state_dict,
                          _gather_optimizer_state_dict, _shard_optimizer_state_dict,
                          _optimizer_checkpoint_parameter_names)
+from .shard import _apply_fsdp_param_var
 
 _fsdp_hooks.register(sys.modules[__name__])
 
