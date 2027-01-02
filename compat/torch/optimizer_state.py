@@ -738,3 +738,62 @@ def _clear_other_optimizers_grads(opt, param_ids):
                     object.__setattr__(other, "_torch_backward_advanced_n_step", False)
             except (AttributeError, TypeError) as exc:
                 swallowed("torch/optimizer_state.py _clear_other_optimizers_grads", exc)
+
+
+DeviceDict = dict
+
+
+def _get_value(value):
+    """Return an eager optimizer scalar without compiler-only graph handling."""
+    return value.item() if isinstance(value, jt.Var) else value
+
+
+def _stack_if_compiling(values):
+    """Mirror Torch eager behavior; the compatibility frontend is not Dynamo."""
+    return values
+
+
+def _disable_dynamo_if_unsupported(single_tensor_fn=None):
+    """Keep optimizer callables unchanged when Dynamo is unavailable."""
+    def decorate(function):
+        return function
+    return decorate
+
+
+def _default_to_fused_or_foreach(params, differentiable, use_fused=False):
+    """Select the single-tensor optimizer path implemented by this frontend."""
+    return False, False
+
+
+def _view_as_real(params, *state_and_grads):
+    """Convert complex optimizer tensors to their real views in place."""
+    for index, parameter in enumerate(params):
+        if _jittor_dtype_name(parameter.dtype).startswith("complex"):
+            params[index] = jt.nn.view_as_real(parameter)
+            for values in state_and_grads:
+                values[index] = jt.nn.view_as_real(values[index])
+
+
+def _get_capturable_supported_devices(supports_xla=True):
+    """Return accelerator kinds supported by Jittor's capturable path."""
+    return ["cuda"]
+
+
+def reconcile_optimizer_state(optimizer):
+    """Validate the public optimizer state view after external device movement.
+
+    Moment tensors live in ``param_groups`` and public ``state`` writes mutate
+    the same storage, so this bridge verifies layout integrity and returns
+    ``None`` without replacing tensors, dicts, gradients, or scalar steps.
+    """
+    groups = getattr(optimizer, "param_groups", None)
+    state = getattr(optimizer, "state", None)
+    if type(groups) is not list or not callable(getattr(state, "items", None)):
+        raise TypeError("reconciliation requires a public optimizer state view")
+    for group in groups:
+        if type(group) is not dict:
+            raise TypeError("optimizer parameter groups must remain real dicts")
+        params = group.get("params")
+        if type(params) not in (list, tuple):
+            raise ValueError("optimizer parameter topology changed before reconciliation")
+    return None

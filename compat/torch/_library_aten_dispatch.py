@@ -112,6 +112,8 @@ def _resolve_aten_eager_locked(torch_module, name):
         return ("func", torch_module, _embedding_renorm_)
     if name == "lift_fresh":
         return ("func", torch_module, _lift_fresh)
+    if name == "native_layer_norm_backward":
+        return ("special", torch_module, None)
     if name not in SIGNATURES:
         return None
     if name in ATEN_NN_KERNEL_NAMES:

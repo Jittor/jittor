@@ -2117,8 +2117,12 @@ def _zero_grad(self, set_to_none=True):
             _sanitize_grad_for_zero(grad)
             grad.zero_()
     if pending:
-        from ..tensor.method_api import _api_zero_batch
-        _api_zero_batch(pending)
+        if _active_threads and any_torch_dispatch_mode_on_stack():
+            for grad in pending:
+                grad.zero_()
+        else:
+            from ..tensor.method_api import _api_zero_batch
+            _api_zero_batch(pending)
     return None
 
 

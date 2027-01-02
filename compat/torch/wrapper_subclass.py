@@ -306,7 +306,12 @@ def _dispatch_result(aten_op, result):
 def dispatch_torch_dispatch(aten_op, args, kwargs=None, *, allow_not_implemented=False):
     """Dispatch to the innermost mode, then participating Tensor subclasses."""
     from .installers.cuda.api import _is_torch_dispatch_disabled
-    from ._dispatch_mode import _get_current_dispatch_mode, _pop_mode_temporarily
+    from ._dispatch_mode import (
+        _get_current_dispatch_mode,
+        _pop_mode_temporarily,
+        _sync_wrapped_raw_targets,
+        _wrap_raw_vars_for_dispatch,
+    )
 
     if _is_torch_dispatch_disabled():
         return False, _NOT_DISPATCHED
@@ -333,8 +338,13 @@ def dispatch_torch_dispatch(aten_op, args, kwargs=None, *, allow_not_implemented
         kwargs = dict(kwargs, memory_format=coerce_memory_format(kwargs["memory_format"]))
     ordered_types = _order_types_by_mro(handlers)
     if mode is not None:
+        args, kwargs, raw_pairs = _wrap_raw_vars_for_dispatch(
+            args, kwargs, compatibility_owner(jt).Tensor
+        )
         with _pop_mode_temporarily():
             res = mode.__torch_dispatch__(aten_op, ordered_types, args, kwargs)
+        if raw_pairs:
+            _sync_wrapped_raw_targets(aten_op, raw_pairs, args, kwargs)
         if res is not NotImplemented:
             return _dispatch_result(aten_op, res)
     for tp in ordered_types:
