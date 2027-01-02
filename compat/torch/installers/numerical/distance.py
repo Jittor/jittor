@@ -68,6 +68,47 @@ def cdist(x1, x2, p=2.0, compute_mode=None, **kwargs):
         x1, x2, p=p, compute_mode=compute_mode, **kwargs)
 
 
+_SEARCHSORTED_EXPECTED = (
+    " * (Tensor sorted_sequence, Tensor input, *, bool out_int32 = False, "
+    "bool right = False, str side = None, Tensor sorter = None, Tensor out = None)\n"
+    " * (Tensor sorted_sequence, Number self, *, bool out_int32 = False, "
+    "bool right = False, str side = None, Tensor sorter = None, Tensor out = None)"
+)
+
+_BUCKETIZE_EXPECTED = (
+    " * (Tensor input, Tensor boundaries, *, bool out_int32 = False, "
+    "bool right = False, Tensor out = None)\n"
+    " * (Number self, Tensor boundaries, *, bool out_int32 = False, "
+    "bool right = False, Tensor out = None)"
+)
+
+
+def _search_arg_type_name(val):
+    import numpy as np
+    from . import jt
+    if isinstance(val, jt.Var):
+        return "Tensor"
+    if isinstance(val, np.ndarray):
+        return "numpy.ndarray"
+    return type(val).__name__
+
+
+def _is_search_number(val):
+    import numpy as np
+    return isinstance(val, (bool, int, float, complex, np.bool_, np.number))
+
+
+def _raise_invalid_search_args(op_name, args, kwargs, expected):
+    parts = [_search_arg_type_name(a) for a in args]
+    for k, v in kwargs.items():
+        parts.append(f"{k}={_search_arg_type_name(v)}")
+    got = ", ".join(parts)
+    raise TypeError(
+        f"{op_name}() received an invalid combination of arguments - "
+        f"got ({got}), but expected one of:\n{expected}"
+    )
+
+
 def _promote_search_operands(sorted_seq, values):
     from . import jt
     from ..core import _result_type_many
@@ -75,6 +116,8 @@ def _promote_search_operands(sorted_seq, values):
     from jittor._core.var import device_scope_like
     if not isinstance(sorted_seq, jt.Var):
         sorted_seq = jt.array(sorted_seq)
+    if getattr(sorted_seq, "_is_meta", False) and not isinstance(values, jt.Var):
+        return sorted_seq, values
     target_dn = _result_type_many(sorted_seq, values)
     if _dtype_name(sorted_seq.dtype) != target_dn:
         sorted_seq = sorted_seq.cast(target_dn)
@@ -96,38 +139,173 @@ def _promote_search_operands(sorted_seq, values):
     return sorted_seq, values
 
 
-def _bucketize_impl(
-        input, boundaries, out_int32=False, right=False, *, out=None, **kwargs):
+def _searchsorted_compat_impl(public_fn, *args, **kwargs):
     from . import jt
-    from jittor._core.var import device_scope_like
+    from jittor.ops.search import (
+        _var_device_key,
+        _var_device_label,
+        searchsorted as _native_searchsorted,
+    )
+    from ..cuda.api import _handle_torch_function, _has_torch_function_variadic
+
+    rel = tuple(a for a in args if a is not None) + tuple(
+        v for v in kwargs.values() if v is not None
+    )
+    if rel and _has_torch_function_variadic(*rel):
+        return _handle_torch_function(public_fn, rel, *args, **kwargs)
+
+    if len(args) > 2:
+        _raise_invalid_search_args("searchsorted", args, kwargs, _SEARCHSORTED_EXPECTED)
+    allowed_kw = {
+        "sorted_sequence", "input", "self", "out_int32", "right", "side", "sorter", "out",
+    }
+    if any(k not in allowed_kw for k in kwargs):
+        _raise_invalid_search_args("searchsorted", args, kwargs, _SEARCHSORTED_EXPECTED)
+
+    if len(args) >= 1:
+        if "sorted_sequence" in kwargs:
+            _raise_invalid_search_args("searchsorted", args, kwargs, _SEARCHSORTED_EXPECTED)
+        sorted_sequence = args[0]
+    else:
+        if "sorted_sequence" not in kwargs:
+            _raise_invalid_search_args("searchsorted", args, kwargs, _SEARCHSORTED_EXPECTED)
+        sorted_sequence = kwargs["sorted_sequence"]
+
+    if not isinstance(sorted_sequence, jt.Var):
+        _raise_invalid_search_args("searchsorted", args, kwargs, _SEARCHSORTED_EXPECTED)
+
+    if "input" in kwargs and "self" in kwargs:
+        _raise_invalid_search_args("searchsorted", args, kwargs, _SEARCHSORTED_EXPECTED)
+
+    if len(args) == 2:
+        if "input" in kwargs or "self" in kwargs:
+            _raise_invalid_search_args("searchsorted", args, kwargs, _SEARCHSORTED_EXPECTED)
+        values = args[1]
+        if not (isinstance(values, jt.Var) or _is_search_number(values)):
+            _raise_invalid_search_args("searchsorted", args, kwargs, _SEARCHSORTED_EXPECTED)
+    elif "input" in kwargs:
+        values = kwargs["input"]
+        if not isinstance(values, jt.Var):
+            _raise_invalid_search_args("searchsorted", args, kwargs, _SEARCHSORTED_EXPECTED)
+    elif "self" in kwargs:
+        values = kwargs["self"]
+        if not _is_search_number(values):
+            _raise_invalid_search_args("searchsorted", args, kwargs, _SEARCHSORTED_EXPECTED)
+    else:
+        _raise_invalid_search_args("searchsorted", args, kwargs, _SEARCHSORTED_EXPECTED)
+
+    out_int32 = kwargs.get("out_int32", False)
+    right = kwargs.get("right", False)
+    side = kwargs.get("side", None)
+    sorter = kwargs.get("sorter", None)
+    out = kwargs.get("out", None)
+
+    if (type(out_int32) is not bool
+            or type(right) is not bool
+            or (side is not None and not isinstance(side, str))
+            or (sorter is not None and not isinstance(sorter, jt.Var))
+            or (out is not None and not isinstance(out, jt.Var))):
+        _raise_invalid_search_args("searchsorted", args, kwargs, _SEARCHSORTED_EXPECTED)
+
+    if isinstance(values, jt.Var) and _var_device_key(sorted_sequence) != _var_device_key(values):
+        raise RuntimeError(
+            "Expected all tensors to be on the same device, but got "
+            f"self is on {_var_device_label(values)}, different from other "
+            f"tensors on {_var_device_label(sorted_sequence)}"
+        )
+
+    sorted_sequence, values = _promote_search_operands(sorted_sequence, values)
+    return _native_searchsorted(
+        sorted_sequence, values, right=right, out_int32=out_int32,
+        side=side, sorter=sorter, out=out,
+    )
+
+
+def _bucketize_impl(*args, **kwargs):
+    from . import jt
+    from jittor.ops.search import _var_device_key, _var_device_label
+
+    if len(args) > 2:
+        _raise_invalid_search_args("bucketize", args, kwargs, _BUCKETIZE_EXPECTED)
+    allowed_kw = {"input", "self", "boundaries", "out_int32", "right", "out"}
+    if any(k not in allowed_kw for k in kwargs):
+        _raise_invalid_search_args("bucketize", args, kwargs, _BUCKETIZE_EXPECTED)
+
+    if "input" in kwargs and "self" in kwargs:
+        _raise_invalid_search_args("bucketize", args, kwargs, _BUCKETIZE_EXPECTED)
+
+    if len(args) >= 1:
+        if "input" in kwargs or "self" in kwargs:
+            _raise_invalid_search_args("bucketize", args, kwargs, _BUCKETIZE_EXPECTED)
+        input_val = args[0]
+        if not (isinstance(input_val, jt.Var) or _is_search_number(input_val)):
+            _raise_invalid_search_args("bucketize", args, kwargs, _BUCKETIZE_EXPECTED)
+    elif "input" in kwargs:
+        input_val = kwargs["input"]
+        if not isinstance(input_val, jt.Var):
+            _raise_invalid_search_args("bucketize", args, kwargs, _BUCKETIZE_EXPECTED)
+    elif "self" in kwargs:
+        input_val = kwargs["self"]
+        if not _is_search_number(input_val):
+            _raise_invalid_search_args("bucketize", args, kwargs, _BUCKETIZE_EXPECTED)
+    else:
+        _raise_invalid_search_args("bucketize", args, kwargs, _BUCKETIZE_EXPECTED)
+
+    if len(args) == 2:
+        if "boundaries" in kwargs:
+            _raise_invalid_search_args("bucketize", args, kwargs, _BUCKETIZE_EXPECTED)
+        boundaries = args[1]
+    elif "boundaries" in kwargs:
+        boundaries = kwargs["boundaries"]
+    else:
+        _raise_invalid_search_args("bucketize", args, kwargs, _BUCKETIZE_EXPECTED)
+
     if not isinstance(boundaries, jt.Var):
-        ref = input if isinstance(input, jt.Var) else None
-        if ref is not None:
-            with device_scope_like(ref, prefer_reference=True):
-                boundaries = jt.array(boundaries)
-        else:
-            boundaries = jt.array(boundaries)
-    if boundaries.ndim != 1:
-        boundaries = boundaries.reshape((-1,))
-    # Torch permits the boundary vector to originate on the default device;
-    # compare on the input placement so CUDA multimodal position grids do not
-    # mix backends during the broadcasted comparison.
-    if isinstance(input, jt.Var) and hasattr(input, "is_cuda") and hasattr(boundaries, "is_cuda"):
-        if bool(input.is_cuda) != bool(boundaries.is_cuda):
-            boundaries = boundaries.to("cuda" if input.is_cuda else "cpu")
-    boundaries, input = _promote_search_operands(boundaries, input)
+        _raise_invalid_search_args("bucketize", args, kwargs, _BUCKETIZE_EXPECTED)
+
+    out_int32 = kwargs.get("out_int32", False)
+    right = kwargs.get("right", False)
+    out = kwargs.get("out", None)
+    if (type(out_int32) is not bool
+            or type(right) is not bool
+            or (out is not None and not isinstance(out, jt.Var))):
+        _raise_invalid_search_args("bucketize", args, kwargs, _BUCKETIZE_EXPECTED)
+
+    if getattr(boundaries, "_is_meta", False):
+        if boundaries.ndim != 1:
+            boundaries = boundaries.reshape((-1,))
+    elif boundaries.ndim != 1:
+        raise RuntimeError(
+            f"boundaries tensor must be 1 dimension, but got dim({boundaries.ndim})"
+        )
+    if isinstance(input_val, jt.Var) and _var_device_key(input_val) != _var_device_key(boundaries):
+        raise RuntimeError(
+            "Expected all tensors to be on the same device, but got "
+            f"boundaries is on {_var_device_label(boundaries)}, different from other "
+            f"tensors on {_var_device_label(input_val)}"
+        )
+    if out is not None and _var_device_key(out) != _var_device_key(boundaries):
+        raise RuntimeError(
+            "Expected all tensors to be on the same device, but got "
+            f"boundaries is on {_var_device_label(boundaries)}, different from other "
+            f"tensors on {_var_device_label(out)}"
+        )
+    boundaries, input_val = _promote_search_operands(boundaries, input_val)
     return jt.searchsorted(
-        boundaries, input, right=right, out_int32=out_int32, out=out
+        boundaries, input_val, right=right, out_int32=out_int32, out=out
     )
 
 
-def bucketize(input, boundaries, out_int32=False, right=False, *, out=None, **kwargs):
+def bucketize(*args, **kwargs):
     """Return insertion indices for values in sorted boundaries."""
-    from . import (
-        _bucketize_impl,
+    from ..cuda.api import _handle_torch_function, _has_torch_function_variadic
+    rel = tuple(a for a in args if a is not None) + tuple(
+        v for v in kwargs.values() if v is not None
     )
-    return _bucketize_impl(
-        input, boundaries, out_int32=out_int32, right=right, out=out, **kwargs)
+    if rel and _has_torch_function_variadic(*rel):
+        return _handle_torch_function(bucketize, rel, *args, **kwargs)
+    from . import _bucketize_impl
+    return _bucketize_impl(*args, **kwargs)
 
 
 def _pdist_impl(input, p=2.0):
