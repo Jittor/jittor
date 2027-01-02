@@ -1177,7 +1177,10 @@ def load(f, map_location=None, pickle_module=None, *, weights_only=None,
                 raise _pickle.UnpicklingError(
                     "weights_only=True cannot use the native URL loader; load a local "
                     "supported checkpoint or explicitly choose weights_only=False for trusted input")
-            return _apply_map_location(native_load(path), map_location)
+            from ..frontend import tensor_frontend
+            with tensor_frontend(g.Var, device="cpu"):
+                loaded_url = native_load(path)
+            return _apply_map_location(loaded_url, map_location)
     _zip = False
     try:
         _zip = _is_zip(f)
@@ -1200,16 +1203,19 @@ def load(f, map_location=None, pickle_module=None, *, weights_only=None,
     legacy_source = f if hasattr(f, "read") else path
     if legacy_source is not None and _is_legacy_torch_pickle(legacy_source):
         from jittor.serialization.load_pytorch import load_pytorch as _load_pytorch
-        if path is not None:
-            return _apply_map_location(_load_pytorch(path, weights_only=weights_only), map_location)
-        import tempfile as _tempfile
-        pos = f.tell()
-        f.seek(0)
-        with _tempfile.NamedTemporaryFile(suffix=".pt") as tmp:
-            tmp.write(f.read())
-            tmp.flush()
-            loaded = _load_pytorch(tmp.name, weights_only=weights_only)
-        f.seek(pos)
+        from ..frontend import tensor_frontend
+        with tensor_frontend(g.Var, device="cpu"):
+            if path is not None:
+                loaded = _load_pytorch(path, weights_only=weights_only)
+            else:
+                import tempfile as _tempfile
+                pos = f.tell()
+                f.seek(0)
+                with _tempfile.NamedTemporaryFile(suffix=".pt") as tmp:
+                    tmp.write(f.read())
+                    tmp.flush()
+                    loaded = _load_pytorch(tmp.name, weights_only=weights_only)
+                f.seek(pos)
         return _apply_map_location(loaded, map_location)
     try:
         if hasattr(f, "read"):
@@ -1224,7 +1230,10 @@ def load(f, map_location=None, pickle_module=None, *, weights_only=None,
         native_load = get_install_context(g).state["core_native_api"]["load"]
         if (not weights_only and native_load is not None and path is not None
                 and path.lower().endswith(".pkl")):
-            return _apply_map_location(native_load(path), map_location)
+            from ..frontend import tensor_frontend
+            with tensor_frontend(g.Var, device="cpu"):
+                loaded_native = native_load(path)
+            return _apply_map_location(loaded_native, map_location)
         raise
     source_devices = {}
     view_specs = {}
