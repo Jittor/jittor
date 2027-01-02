@@ -764,13 +764,16 @@ PyObject* torch_activation_result(FastActKind kind, PyObject* name, PyObject* x,
     }
     static auto make_clone = op_constructor<VarPtr, Var*>("clone");
     PyObjHolder out;
-    if (inplace && kind == FastActKind::Hardswish && target->get_requires_grad()) {
-        // A producer (such as training BatchNormCUDA) may advertise a fused
-        // activation offer on `x`. Try it before cloning `x` for the unfused
-        // inplace backward path; the fused op recomputes from the producer's
-        // inputs rather than saving `v`, matching PyTorch's hardswish_ version
-        // contract where mutating the output afterward is allowed.
-        PyObject* direct = try_direct_fuse_activation(x, v, name, hardswish_function);
+    const bool need_input_clone = inplace && target->get_requires_grad()
+        && (!relu || kernel_op_registered("nn.relu"));
+    if (need_input_clone && (relu || kind == FastActKind::Hardswish)) {
+        // A producer (such as training BatchNormCUDA or an explicit
+        // `offer_activation` hook) may advertise a fused activation offer on
+        // `x`. Try it before cloning `x` for the unfused/custom inplace
+        // backward path; offers key on `v->id` and fused ops recompute from
+        // the producer's inputs rather than saving `v`.
+        PyObject* direct = try_direct_fuse_activation(
+            x, v, name, relu ? relu_function : hardswish_function);
         if (!direct) return nullptr;
         if (direct != Py_None) {
             out.obj = direct;
@@ -780,7 +783,7 @@ PyObject* torch_activation_result(FastActKind kind, PyObject* name, PyObject* x,
     }
     PyObjHolder original;
     if (!out.obj) {
-        if (inplace && !relu && target->get_requires_grad()) {
+        if (need_input_clone) {
             auto alias = make_clone(v);
             auto* clone = dynamic_cast<CloneOp*>(alias->input());
             if (!clone) return nullptr;

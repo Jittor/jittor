@@ -94,6 +94,34 @@ def test_minmax_broadcast_and_second_order_grad(device, op_name):
         assert x.grad.detach().cpu().tolist() == [[0.5, 1.0], [1.0, 0.5]]
         assert y.grad.detach().cpu().tolist() == [0.5, 0.5]
 
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("op_name", ["minimum", "maximum"])
+def test_minmax_saved_version_guards_inputs_not_output(device, op_name):
+    fn = getattr(torch, op_name)
+
+    # Output z is not read in backward; mutating it must not invalidate backward.
+    x = torch.tensor([1.0, 2.0, 3.0], device=device, requires_grad=True)
+    y = torch.tensor([2.0, 2.0, 1.0], device=device, requires_grad=True)
+    z = fn(x, y)
+    z.detach().add_(10.0)
+    z.sum().backward()
+    if op_name == "minimum":
+        assert x.grad.detach().cpu().tolist() == [1.0, 0.5, 0.0]
+        assert y.grad.detach().cpu().tolist() == [0.0, 0.5, 1.0]
+    else:
+        assert x.grad.detach().cpu().tolist() == [0.0, 0.5, 1.0]
+        assert y.grad.detach().cpu().tolist() == [1.0, 0.5, 0.0]
+
+    # Mutating either saved input x or y must invalidate backward.
+    for mutate_first in (True, False):
+        a = torch.tensor([1.0, 2.0], device=device, requires_grad=True)
+        b = torch.tensor([2.0, 1.0], device=device, requires_grad=True)
+        out = fn(a, b)
+        (a if mutate_first else b).detach().add_(1.0)
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            out.sum().backward()
+
     # Higher-order gradient through differentiable grad_outputs
     a = torch.tensor([0.5, 1.0], device=device, requires_grad=True)
     b = torch.tensor([0.5, 2.0], device=device, requires_grad=True)

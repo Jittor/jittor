@@ -273,6 +273,72 @@ def test_w45c_registered_nn_relu_kernel_inplace_and_grad(device, via_module):
             y2.sum().backward()
 
 
+@pytest.mark.parametrize("via_module", [False, True])
+@pytest.mark.parametrize("impl_kind", ["maximum", "mask_mul"])
+def test_registered_nn_relu_inplace_saved_input_and_earlier_reader_guards(device, via_module, impl_kind):
+    import jittor as jt
+    from jittor._runtime.dispatch import dispatch_context, override_kernel
+
+    backend = dispatch_context(torch.ones(1, device=device)).backend
+
+    def custom_relu(x, inplace=False):
+        if impl_kind == "maximum":
+            return jt.maximum(x, 0)
+        return x * (x > 0).cast(x.dtype)
+
+    module = nn.Sequential(nn.ReLU(inplace=True))
+    with torch.no_grad():
+        module(torch.ones(2, device=device))
+
+    with override_kernel("nn.relu", backend, custom_relu):
+        # Input-saving custom nn.relu kernel must not self-invalidate on inplace commit,
+        # and higher-order gradients through the cloned input must stay exact.
+        x = torch.tensor([-2.0, 0.5, 3.0], device=device, requires_grad=True)
+        z = x * 1.0
+        y = module(z) if via_module else F.relu(z, inplace=True)
+        assert y is z
+        g1, = torch.autograd.grad((y * y).sum(), x, create_graph=True)
+        assert g1.detach().cpu().tolist() == [0.0, 1.0, 6.0]
+        g2, = torch.autograd.grad(g1.sum(), x)
+        assert g2.cpu().tolist() == [0.0, 2.0, 2.0]
+
+        # Direct offer_activation on z must still fire before cloning when nn.relu is registered.
+        from jittor.nn.functional.activation import offer_activation
+
+        x_fuse = torch.tensor([1.0, 2.0], device=device, requires_grad=True)
+        z_fuse = x_fuse * 1.0
+        fuse_calls = []
+
+        def build_fused(kind):
+            fuse_calls.append(kind)
+            return x_fuse + 0.0
+
+        offer_activation(z_fuse, build_fused)
+        y_fuse = module(z_fuse) if via_module else F.relu(z_fuse, inplace=True)
+        assert y_fuse is z_fuse and fuse_calls == ["relu"]
+        y_fuse.detach().add_(1.0)
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            y_fuse.sum().backward()
+
+        # Earlier consumers that saved z must still catch the inplace version bump.
+        x_prev = torch.tensor([-1.0, 2.0], device=device, requires_grad=True)
+        z_prev = x_prev * 1.0
+        saved = z_prev * z_prev
+        y_prev = module(z_prev) if via_module else F.relu(z_prev, inplace=True)
+        assert y_prev is z_prev
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            (saved.sum() + y_prev.sum()).backward()
+
+        # Mutating the inplace ReLU output afterwards must still fail backward.
+        x_out = torch.tensor([1.0, 2.0], device=device, requires_grad=True)
+        z_out = x_out * 1.0
+        y_out = module(z_out) if via_module else F.relu(z_out, inplace=True)
+        assert y_out is z_out
+        y_out.detach().add_(1.0)
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            y_out.sum().backward()
+
+
 def test_w45c_monkeypatched_jt_nn_relu_graceful_fallback(device, monkeypatch):
     import jittor as jt
 
