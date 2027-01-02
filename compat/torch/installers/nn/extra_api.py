@@ -29,6 +29,7 @@ from ...fx.proxy import wrap as _fx_wrap
 from ....diagnostics import EXPECTED, swallowed
 from .... import fsdp_hooks as _fsdp_hooks
 from .... import collectives as _collectives
+from .module_methods import _materialize_parameters_fast
 from .rnn import PackedSequence, _rnn_pad_sequence
 from jittor.nn.utils.weight_norm import (
     _ensure_reparam_hook,
@@ -755,7 +756,8 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2.0,
                     error_if_nonfinite=False, **k):
     if isinstance(parameters, _jt.Var):
         parameters = [parameters]
-    parameters = list(parameters)
+    else:
+        parameters = _materialize_parameters_fast(parameters)
     grads = _grads_of(parameters)
     max_norm = float(max_norm)
     norm_type = float(norm_type)
@@ -772,7 +774,8 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2.0,
 def clip_grad_value_(parameters, clip_value, **k):
     if isinstance(parameters, _jt.Var):
         parameters = [parameters]
-    parameters = list(parameters)
+    else:
+        parameters = _materialize_parameters_fast(parameters)
     clip_value = float(clip_value)
     for g in _grads_of(parameters):
         g.update(g.clamp(-clip_value, clip_value))

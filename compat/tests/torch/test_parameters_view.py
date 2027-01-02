@@ -1,13 +1,13 @@
-"""``Module.parameters()`` under the torch frontend: a view produced as walked.
+"""``Module.parameters()`` under the torch frontend: a lazy single-pass generator.
 
 Transformers reads ``model.dtype`` as the first floating parameter of
 ``parameters()`` once per generated token, and ``model.device`` as
 ``next(model.parameters())``. Built as a list, each read walked every module
-of the model first. It is now produced as it is iterated, and still answers
-``len``, indexing and repeated iteration the way the list did.
+of the model first. It is yielded lazily as a Python generator, matching
+PyTorch's single-pass iterator semantics (no ``len`` or indexing).
 """
 
-import pickle
+import types
 import unittest
 
 import torch
@@ -41,24 +41,23 @@ class TestParametersView(unittest.TestCase):
         # the container and its first layer, once per walk
         self.assertLessEqual(len(seen), 4)
 
-    def test_it_answers_like_the_list_it_was(self):
+    def test_it_is_a_single_pass_generator(self):
         model = _deep(depth=2)
         expected = [model[0].weight, model[0].bias, model[2].weight, model[2].bias]
         params = model.parameters()
+        self.assertIsInstance(params, types.GeneratorType)
         self.assertIs(next(params), expected[0])
-        self.assertEqual(len(params), 4)
-        self.assertIs(params[3], expected[3])
         self.assertIs(next(params), expected[1])
-        self.assertEqual([id(p) for p in params], [id(p) for p in expected])
-        self.assertEqual([id(p) for p in params], [id(p) for p in expected])
+        self.assertEqual([id(p) for p in params], [id(p) for p in expected[2:]])
+        self.assertEqual(list(params), [])
         self.assertEqual([id(p) for p in list(model.parameters())],
                          [id(p) for p in expected])
-        self.assertIn(expected[2], model.parameters())
-        self.assertEqual(len(model.parameters() + [expected[0]]), 5)
-        self.assertEqual(len([expected[0]] + model.parameters()), 5)
-        restored = pickle.loads(pickle.dumps(model.parameters()))
-        self.assertEqual(len(restored), 4)
-        self.assertIsInstance(restored, list)
+        self.assertTrue(any(p is expected[2] for p in model.parameters()))
+        self.assertFalse(model.parameters() == list(model.parameters()))
+        with self.assertRaises(TypeError):
+            len(model.parameters())
+        with self.assertRaises(TypeError):
+            _ = model.parameters()[0]
 
     def test_an_optimizer_keeps_a_list(self):
         model = _deep(depth=2)
@@ -72,10 +71,10 @@ class TestParametersView(unittest.TestCase):
         group = opt.param_groups[0]["params"]
         self.assertIsInstance(group, list)
         self.assertEqual(len(group), 4)
-        before = model[0].weight.numpy().copy()
+        before = model[0].weight.detach().numpy().copy()
         (model(torch.ones(2, 3)) ** 2).sum().backward()
         opt.step()
-        self.assertFalse((model[0].weight.numpy() == before).all())
+        self.assertFalse((model[0].weight.detach().numpy() == before).all())
 
 
 if __name__ == "__main__":
