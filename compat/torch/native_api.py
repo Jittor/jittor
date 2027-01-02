@@ -432,10 +432,6 @@ class NativeOperation:
             result = implementation(*args, **kwargs)
             if self._operation_key == "bmm":
                 result = _cast_bmm_integer_result(result, args)
-            if self._operation_key == "histc" and isinstance(like, context.state["Var"]):
-                # Torch histc uses the input dtype, unlike native jt.histc's
-                # float count result. Preserve the old native contract.
-                result = result.cast(like.dtype)
             if self._operation_key in ("linalg.svd", "linalg.inv_ex", "kthvalue", "cummax", "cummin"):
                 from .return_types import wrap_native_return
                 if out_target is not None and self._operation_key in _LINALG_OUT:

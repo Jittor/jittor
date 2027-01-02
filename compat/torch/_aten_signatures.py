@@ -503,7 +503,7 @@ _ops("hann_window kaiser_window", "",
      default='int window_length, *, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None',
 )
 _ops("heaviside", "default", default='Tensor self, Tensor values')
-_ops("histc", "default", default='Tensor self, int bins=100, Scalar min=0, Scalar max=0')
+_ops("histc", "default out", default='Tensor self, int bins=100, Scalar min=0, Scalar max=0', out='Tensor self, int bins=100, Scalar min=0, Scalar max=0, *, Tensor out')
 _ops("index", "Tensor Tensor_out",
      Tensor='Tensor self, Tensor?[] indices',
      Tensor_out='Tensor self, Tensor?[] indices, *, Tensor out',
