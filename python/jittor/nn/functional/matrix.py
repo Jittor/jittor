@@ -1541,7 +1541,7 @@ def _matmul_impl(a, b):
         aa = a.reshape((rows, m))
         cc = jt.nn.matmul(aa, b)
         # print(a.shape, b.shape, cc.shape)
-        return cc.reshape(a.shape[:-1] + [k])
+        return cc.reshape(tuple(a.shape[:-1]) + (k,))
     for i in range(len_c - 2):
         ai = len_a - (len_c - i)
         bi = len_b - (len_c - i)

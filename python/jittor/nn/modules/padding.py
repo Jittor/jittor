@@ -76,14 +76,9 @@ class ConstantPad2d(jt.Module):
         self.value = value
 
     def execute(self, x):
-        shape = x.shape
-        n = len(shape)
+        n = len(x.shape)
         if n < 2:
             raise ValueError(f"ConstantPad2d expects input with at least 2 dimensions, but got {n}D")
-        tar_shape = shape[:-2] + [shape[-2]+self.pt+self.pb, shape[-1]+self.pl+self.pr]
-        tar_dims = [f"i{idx}" for idx in range(n - 2)]
-        tar_dims.append(f"i{n-2}-{self.pt}")
-        tar_dims.append(f"i{n-1}-{self.pl}")
         return pad(x, self.padding, mode="constant", value=self.value)
 
 
@@ -102,11 +97,6 @@ class ConstantPad1d(jt.Module):
 
     def execute(self, x):
         assert len(x.shape) >= 1
-        shape = x.shape
-        n = len(shape)
-        tar_shape = shape[:-1] + [shape[-1] + self.pl + self.pr]
-        tar_dims = [f"i{i}" for i in range(n - 1)]
-        tar_dims.append(f"i{n-1}-{self.pl}")
         return pad(x, self.padding, mode="constant", value=self.value)
 
 
@@ -125,15 +115,6 @@ class ConstantPad3d(jt.Module):
 
     def execute(self, x):
         assert len(x.shape) >= 3
-        shape = x.shape
-        n = len(shape)
-        tar_shape = shape[:-3] + [shape[-3] + self.pf + self.pba,
-                                  shape[-2] + self.pt + self.pb,
-                                  shape[-1] + self.pl + self.pr]
-        tar_dims = [f"i{i}" for i in range(n - 3)]
-        tar_dims.append(f"i{n-3}-{self.pf}")
-        tar_dims.append(f"i{n-2}-{self.pt}")
-        tar_dims.append(f"i{n-1}-{self.pl}")
         return pad(x, self.padding, mode="constant", value=self.value)
 
 

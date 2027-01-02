@@ -212,3 +212,35 @@ def test_torch_zero_copy_graph_dispatch_no_contiguous(device):
         assert expected_3d in ops3, ops3
         assert not (set(ops3) & forbidden), ops3
         y3.sync()
+
+
+def test_torch_higher_rank_noncontiguous_matmul_2d_with_grad(device):
+    """Higher-rank non-contiguous @ 2D matmul must work when Tensor.shape is torch.Size."""
+    rng = np.random.default_rng(2026)
+    a_base = rng.standard_normal((2, 4, 3, 5)).astype(np.float32)
+    b_np = rng.standard_normal((3, 7)).astype(np.float32)
+
+    a = torch.tensor(a_base, device=device, dtype=torch.float32, requires_grad=True)
+    b = torch.tensor(b_np, device=device, dtype=torch.float32, requires_grad=True)
+    a_view = a.transpose(2, 3)  # (2, 4, 5, 3), non-contiguous
+    assert isinstance(a_view.shape, torch.Size)
+    assert not a_view.is_contiguous()
+
+    out = torch.matmul(a_view, b)
+    assert tuple(out.shape) == (2, 4, 5, 7)
+    exp = np.swapaxes(a_base, 2, 3) @ b_np
+    np.testing.assert_allclose(out.detach().cpu().numpy(), exp, rtol=1e-4, atol=1e-4)
+
+    out.sum().backward()
+    exp_da = np.swapaxes(np.ones_like(exp) @ b_np.T, 2, 3)
+    exp_db = np.swapaxes(a_base, 2, 3).reshape(-1, 3).T @ np.ones((2 * 4 * 5, 7), dtype=np.float32)
+    np.testing.assert_allclose(a.grad.cpu().numpy(), exp_da, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(b.grad.cpu().numpy(), exp_db, rtol=1e-4, atol=1e-4)
+
+    # Empty contraction (m == 0) on higher-rank non-contiguous operand
+    empty_a = torch.empty((2, 0, 3), device=device, dtype=torch.float32).transpose(1, 2)
+    empty_b = torch.empty((0, 4), device=device, dtype=torch.float32)
+    empty_out = torch.matmul(empty_a, empty_b)
+    assert tuple(empty_out.shape) == (2, 3, 4)
+    np.testing.assert_array_equal(empty_out.cpu().numpy(), np.zeros((2, 3, 4), dtype=np.float32))
+
