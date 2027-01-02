@@ -175,9 +175,10 @@ _ops("arange", "start_out",
      start_out='Scalar start, Scalar end, Scalar step=1, *, Tensor out',
      out='Scalar end, *, Tensor out',
 )
-_ops("arctan2 expand_as inner kron logical_and_ logical_or_ logical_xor_ type_as", "",
+_ops("arctan2 expand_as inner logical_and_ logical_or_ logical_xor_ type_as", "",
      default='Tensor self, Tensor other',
 )
+_ops("kron", "", default='Tensor self, Tensor other', out='Tensor self, Tensor other, *, Tensor out')
 _ops("argmax argmin", "default out",
      default='Tensor self, int? dim=None, bool keepdim=False',
      out='Tensor self, int? dim=None, bool keepdim=False, *, Tensor out',

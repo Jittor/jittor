@@ -1939,37 +1939,202 @@ def mm(input, mat2, dtype_or_out=None, *, out=None, out_dtype=None):
     return _mm_with_out_dtype(input, mat2, out_dtype, out)
 
 
-def kron(a, b):
-    """Compute the Kronecker product through broadcasted Jittor views."""
+def _kron_type_label(obj):
+    import numpy as np
+    if isinstance(obj, np.ndarray):
+        return "numpy.ndarray"
+    return type(obj).__name__
+
+
+def _kron_device_label(tensor):
+    if getattr(tensor, "_is_meta", False):
+        return "meta"
+    dev = getattr(tensor, "device", None)
+    if dev is None:
+        return None
+    dev_type = getattr(dev, "type", None)
+    if dev_type is not None:
+        if str(dev_type) == "cuda":
+            return f"cuda:{getattr(dev, 'index', None) or 0}"
+        return str(dev_type)
+    return str(dev)
+
+
+def _kron_check_devices(input, other, out=None):
+    if not _same_device(input, other):
+        in_meta = getattr(input, "_is_meta", False)
+        other_meta = getattr(other, "_is_meta", False)
+        if in_meta or other_meta:
+            exp, got = (
+                (_kron_device_label(input), _kron_device_label(other))
+                if in_meta else
+                (_kron_device_label(other), _kron_device_label(input))
+            )
+            raise RuntimeError(
+                f"Tensor on device {got} is not on the expected device {exp}!"
+            )
+        d1, d2 = _kron_device_label(input), _kron_device_label(other)
+        if d2.startswith("cuda") and not d1.startswith("cuda"):
+            d1, d2 = d2, d1
+        raise RuntimeError(
+            f"Expected all tensors to be on the same device, but found at least two devices, {d1} and {d2}!"
+        )
+    if out is not None and not _same_device(input, out):
+        if getattr(input, "_is_meta", False) or getattr(out, "_is_meta", False):
+            raise RuntimeError(
+                f"Attempting to copy from device {_kron_device_label(input)} to device {_kron_device_label(out)}, "
+                "but cross-device copies are not allowed!"
+            )
+        d1, d2 = _kron_device_label(input), _kron_device_label(out)
+        if d2.startswith("cuda") and not d1.startswith("cuda"):
+            d1, d2 = d2, d1
+        raise RuntimeError(
+            f"Expected all tensors to be on the same device, but found at least two devices, {d1} and {d2}!"
+        )
+
+
+def _check_kron_arg_types(input, other, out=None):
+    from . import jt
+    if not isinstance(input, jt.Var):
+        raise TypeError(
+            "kron(): argument 'input' (position 1) must be Tensor, "
+            f"not {_kron_type_label(input)}"
+        )
+    if not isinstance(other, jt.Var):
+        raise TypeError(
+            "kron(): argument 'other' (position 2) must be Tensor, "
+            f"not {_kron_type_label(other)}"
+        )
+    if out is not None and not isinstance(out, jt.Var):
+        raise TypeError(
+            f"kron(): argument 'out' must be Tensor, not {_kron_type_label(out)}"
+        )
+
+
+def _kron_compute_and_write(input, other, out=None):
     from . import jt
     _, VarCls, _ = _linalg_fast_ready()
-    ta, tb = type(a), type(b)
-    if a.ndim == 2 and b.ndim == 2:
+    ta, tb = type(input), type(other)
+    result = None
+    if input.ndim == 2 and other.ndim == 2:
         if ta is VarCls and tb is VarCls:
             lp_op = _BACKEND_LINALG_PAIR if _BACKEND_LINALG_PAIR is not None else _get_backend_linalg_pair()
-            res = lp_op(a, b, 0, 1)
-            if res is not None:
-                return res
+            result = lp_op(input, other, 0, 1)
         elif ta in (VarCls, jt.Var) and tb in (VarCls, jt.Var):
             lp_op = _BACKEND_LINALG_PAIR if _BACKEND_LINALG_PAIR is not None else _get_backend_linalg_pair()
-            res = _run_in_frontend_like(a, lp_op, a, b, 0, 1)
-            if res is not None:
+            result = _run_in_frontend_like(input, lp_op, input, other, 0, 1)
+
+    if result is None:
+        def _kron_view(x, y):
+            nd = max(x.ndim, y.ndim)
+            a2 = x.reshape((1,) * (nd - x.ndim) + tuple(x.shape))
+            b2 = y.reshape((1,) * (nd - y.ndim) + tuple(y.shape))
+            aex, bex, fin = [], [], []
+            for i in range(nd):
+                aex += [int(a2.shape[i]), 1]
+                bex += [1, int(b2.shape[i])]
+                fin.append(int(a2.shape[i]) * int(b2.shape[i]))
+            return (a2.reshape(aex) * b2.reshape(bex)).reshape(fin)
+
+        if ta is jt.Var or tb is jt.Var:
+            result = _run_in_frontend_like(input, _kron_view, input, other)
+        else:
+            result = _kron_view(input, other)
+
+    if out is not None:
+        from jittor._core.dtypes import var_dtype_name
+        from ...dtype_metadata import _torch_scalar_type_name
+        from ..core import _write_tensor_out, can_cast
+        if not can_cast(result.dtype, out.dtype):
+            if getattr(out, "_is_meta", False):
+                raise RuntimeError(
+                    f"Attempting to cast from {result.dtype} to out tensor with dtype {out.dtype}, "
+                    "but this can't be cast because it is not safe!"
+                )
+            raise RuntimeError(
+                f"result type {_torch_scalar_type_name(var_dtype_name(result))} "
+                f"can't be cast to the desired output type {_torch_scalar_type_name(var_dtype_name(out))}"
+            )
+        return _write_tensor_out(
+            out, result, "mul", inputs=(input, other), exact_dtype=False
+        )
+    return result
+
+
+def _kron_eager(input, other, *, out=None, _from_aten=False):
+    """Non-dispatching eager implementation for aten.kron.* kernels."""
+    _check_kron_arg_types(input, other, out=out)
+    _kron_check_devices(input, other, out)
+    if out is not None:
+        from ..core import _check_out_autograd
+        _check_out_autograd("mul", out, inputs=(input, other))
+    if _from_aten:
+        from ..cuda.api import DisableTorchFunctionSubclass
+        with DisableTorchFunctionSubclass():
+            return _kron_compute_and_write(input, other, out=out)
+    return _kron_compute_and_write(input, other, out=out)
+
+
+def kron(input, other, *, out=None):
+    """Compute the Kronecker product through broadcasted Jittor views."""
+    from . import jt
+    from ..._tf_fast import _PLAIN_ARG_TYPES, get_plain_arg_types
+    plain = _PLAIN_ARG_TYPES or get_plain_arg_types()
+    need_tf = (
+        type(input) not in plain
+        or type(other) not in plain
+        or (out is not None and type(out) not in plain)
+    )
+    if need_tf:
+        from ...context import get_install_context
+        from ...wrapper_subclass import dispatch_torch_function
+        kw = {} if out is None else {"out": out}
+        pub_fn = getattr(get_install_context(jt).target_namespace, "kron", kron)
+        handled, res = dispatch_torch_function(pub_fn, (input, other), kw)
+        if handled:
+            return res
+
+    _check_kron_arg_types(input, other, out=out)
+    if _active_threads or need_tf:
+        from ...wrapper_subclass import dispatch_torch_dispatch
+        kw = {} if out is None else {"out": out}
+        handled, res = dispatch_torch_dispatch("kron", (input, other), kw)
+        if handled:
+            return res
+    return _kron_eager(input, other, out=out)
+
+
+def _make_kron_method():
+    def kron(self, other):
+        from . import jt
+        from ..._tf_fast import _PLAIN_ARG_TYPES, get_plain_arg_types
+        plain = _PLAIN_ARG_TYPES or get_plain_arg_types()
+        need_tf = type(self) not in plain or type(other) not in plain
+        if need_tf:
+            from ...tensor_state import compatibility_owner
+            from ...wrapper_subclass import dispatch_torch_function
+            handled, res = dispatch_torch_function(
+                compatibility_owner(jt).Tensor.kron, (self, other), {}
+            )
+            if handled:
                 return res
+        if not isinstance(other, jt.Var):
+            raise TypeError(
+                "kron(): argument 'other' (position 1) must be Tensor, "
+                f"not {_kron_type_label(other)}"
+            )
+        if _active_threads or need_tf:
+            from ...wrapper_subclass import dispatch_torch_dispatch
+            handled, res = dispatch_torch_dispatch("kron", (self, other), {})
+            if handled:
+                return res
+        return _kron_eager(self, other, out=None)
 
-    def _kron_view(x, y):
-        nd = max(x.ndim, y.ndim)
-        a2 = x.reshape((1,) * (nd - x.ndim) + tuple(x.shape))
-        b2 = y.reshape((1,) * (nd - y.ndim) + tuple(y.shape))
-        aex, bex, fin = [], [], []
-        for i in range(nd):
-            aex += [int(a2.shape[i]), 1]
-            bex += [1, int(b2.shape[i])]
-            fin.append(int(a2.shape[i]) * int(b2.shape[i]))
-        return (a2.reshape(aex) * b2.reshape(bex)).reshape(fin)
+    kron.__qualname__ = "kron"
+    return kron
 
-    if ta is jt.Var or tb is jt.Var:
-        return _run_in_frontend_like(a, _kron_view, a, b)
-    return _kron_view(a, b)
+
+_kron_method = _make_kron_method()
 
 
 def vander(x, N=None, increasing=False):

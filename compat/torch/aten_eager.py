@@ -459,6 +459,9 @@ def aten_eager_call(torch_mod, name, function, args, kwargs, overload="default")
     if name == "lerp_":
         from .installers.tensor.method_api import _lerp_inplace_eager
         return _lerp_inplace_eager(*args, **kwargs)
+    if name == "kron":
+        from .installers.numerical.linalg import _kron_eager
+        return _kron_eager(*args, **kwargs, _from_aten=True)
     if kwargs.get("out") is not None:
         if name == "take_along_dim":
             return function(*args, **kwargs)
