@@ -413,6 +413,8 @@ out = jt.code(
 
 This records the op as stochastic with the runtime so graph-capture and replay guards (`jt.graph_replay`, `jt.capture_step`) never replay frozen random outputs. See [Static graph replay and training-step capture](../../development/runtime/static-graph-replay.en.md) for replay guard behavior.
 
+> **Compatibility note**: when `"uses_rng"` is omitted from `data`, `CodeOp` currently retains a deprecated fallback scan for legacy RNG source markers (`curand`, `host_engine`, `DropoutOpRunner`, `MultinomialOpRunner`, `reserve_acl_random`) and emits a one-time warning so existing external callers continue to work safely (scheduled for removal in the next major release). Prefer passing `data={"uses_rng": 1}` explicitly (or `data={"uses_rng": 0}` to opt out if a non-RNG kernel merely mentions those tokens in comments).
+
 ### Explicit-output aliasing and contiguity rules
 
 - Every `CodeOp` output buffer must be contiguous (`output->is_contiguous()`). In the explicit-output form `jt.code(inputs, outputs, ...)`, each output `Var` must own writable contiguous storage matching its shape; broadcast views and strided views backed by smaller storage cannot be written.

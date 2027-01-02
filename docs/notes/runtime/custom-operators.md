@@ -413,6 +413,8 @@ out = jt.code(
 
 该标记会向运行时登记此次随机操作，使静态图捕获与重放护栏（`jt.graph_replay`、`jt.capture_step`）知晓该节点具有随机性，避免静默重放过期的随机数结果。图捕获与重放护栏细节见[静态图回放与训练步捕获](../../development/runtime/static-graph-replay.md)。
 
+> **兼容性说明**：若未在 `data` 中传入 `"uses_rng"`，为兼容既有外部代码，`CodeOp` 目前仍保留对源码历史 RNG 标记（`curand`、`host_engine`、`DropoutOpRunner`、`MultinomialOpRunner`、`reserve_acl_random`）的兼容检测并输出一次弃用警告（计划在下次大版本更新中移除该隐式默认行为）；建议显式传入 `data={"uses_rng": 1}`（若源码注释中仅偶发提及这些关键字且算子本身不使用随机数，可显式传入 `data={"uses_rng": 0}` 关闭检测与警告）。
+
 ### 显式输出别名与连续性规则
 
 - `CodeOp` 要求所有输出缓冲区满足连续存储（`output->is_contiguous()`）。在显式输出形式 `jt.code(inputs, outputs, ...)` 中，每个输出 `Var` 都必须拥有与自身形状匹配的可写连续存储，不能传入广播视图或底层存储小于视图形状的步幅视图。

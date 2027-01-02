@@ -268,6 +268,49 @@ void CodeOp::infer_shape() {
     order_after_readers(this, written);
 }
 
+namespace {
+
+// TODO(next-major): Remove this deprecated implicit source-substring RNG
+// fallback in the next major release so callers must pass explicit
+// data={"uses_rng": 1} (breaking default behavior change).
+struct LegacyRngMarker {
+    const char* token;
+    bool check_cuda;
+    uint32_t bit;
+};
+
+constexpr LegacyRngMarker kLegacyRngMarkers[] = {
+    {"DropoutOpRunner", true, 1u << 0},
+    {"MultinomialOpRunner", true, 1u << 1},
+    {"reserve_acl_random", true, 1u << 2},
+    {"curand", true, 1u << 3},
+    {"host_engine", false, 1u << 4},
+};
+
+const LegacyRngMarker* detect_legacy_rng_marker(
+    const string& cpu_src, const string& cuda_src
+) {
+    for (const auto& m : kLegacyRngMarkers) {
+        const string& src = m.check_cuda ? cuda_src : cpu_src;
+        if (!src.empty() && src.find(m.token) != string::npos)
+            return &m;
+    }
+    return nullptr;
+}
+
+void warn_legacy_rng_marker_once(const LegacyRngMarker& marker) {
+    static std::atomic<uint32_t> warned_mask{0};
+    if ((warned_mask.fetch_or(marker.bit, std::memory_order_relaxed) & marker.bit) == 0) {
+        LOGw << (string("jt.code detected legacy RNG marker '") + marker.token
+                 + "' in kernel source without explicit data={\"uses_rng\": 1}. "
+                   "Implicit source-substring RNG detection is deprecated and will be "
+                   "removed in the next major release; pass data={\"uses_rng\": 1} (or "
+                   "data={\"uses_rng\": 0} if the kernel does not advance RNG state).");
+    }
+}
+
+} // namespace
+
 void CodeOp::configure_grad() {
     USER_CHECK(backend.empty() || backend == "cuda" || backend == "acl"
                || backend == "rocm" || backend == "corex")
@@ -277,12 +320,18 @@ void CodeOp::configure_grad() {
     if (!has_grad)
         set_flag(OpFlags::_manual_set_vnbb);
     const DataMap& d = effective_data();
-    if (!d.empty()) {
-        auto it_rng = d.find("uses_rng");
-        if (it_rng != d.end() && it_rng->second != 0.0) {
+    auto it_rng = d.empty() ? d.end() : d.find("uses_rng");
+    if (it_rng != d.end()) {
+        if (it_rng->second != 0.0) {
             uses_rng = true;
             note_rng_op_enqueued();
         }
+    } else if (const auto* legacy = detect_legacy_rng_marker(cpu_src, cuda_src)) {
+        uses_rng = true;
+        note_rng_op_enqueued();
+        warn_legacy_rng_marker_once(*legacy);
+    }
+    if (!d.empty()) {
         auto it_mg = d.find("multi_grad");
         if (it_mg != d.end() && it_mg->second != 0.0) {
             USER_CHECK(has_grad)

@@ -4,6 +4,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import jittor as jt
+from _helpers.child_process import run_child_script
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -494,43 +495,132 @@ class TestExplicitCodeOpRng:
             jt.core.rng_state("cpu")
             assert y_rng.is_finished
 
-    def test_rng_substrings_in_comments_do_not_trigger_rng_tracking(self):
-        with jt.flag_scope(use_cuda=0, lazy_execution=1):
-            _flush_rng_gen()
-            y = jt.code(
-                (4,),
-                "float32",
-                [],
-                cpu_src="""
-                    // Harmless comment mentioning host_engine, curand,
-                    // DropoutOpRunner, MultinomialOpRunner, reserve_acl_random.
-                    for (int i = 0; i < out_shape0; ++i) @out(i) = float(i + 1);
-                """,
-                cuda_src="""
-                    // Harmless comment mentioning DropoutOpRunner, MultinomialOpRunner,
-                    // reserve_acl_random, curand, host_engine.
-                """,
-            )
-            assert not y.is_finished
-            jt.core.rng_state("cpu")
-            assert not y.is_finished
-            np.testing.assert_array_equal(y.numpy(), [1.0, 2.0, 3.0, 4.0])
+    def test_explicit_uses_rng_zero_overrides_legacy_markers_without_warning(self, tmp_path):
+        script = """
+import numpy as np
+import jittor as jt
+
+with jt.flag_scope(use_cuda=0, lazy_execution=1):
+    jt.core.rng_state("cpu")
+    y = jt.code(
+        (4,),
+        "float32",
+        [],
+        cpu_src='''
+            // Harmless comment mentioning host_engine and curand.
+            for (int i = 0; i < out_shape0; ++i) @out(i) = float(i + 1);
+        ''',
+        cuda_src='''
+            // Harmless comment mentioning DropoutOpRunner, MultinomialOpRunner,
+            // reserve_acl_random, curand.
+        ''',
+        data={"uses_rng": 0},
+    )
+    assert not y.is_finished
+    jt.core.rng_state("cpu")
+    assert not y.is_finished
+    np.testing.assert_array_equal(y.numpy(), [1.0, 2.0, 3.0, 4.0])
+"""
+        res = run_child_script(
+            script,
+            env={"JT_USE_CUDA": "0"},
+            text=True,
+            directory=tmp_path,
+            name="rng_explicit_zero",
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert "legacy RNG marker" not in (res.stdout + res.stderr)
+
+    def test_explicit_uses_rng_one_with_legacy_marker_does_not_warn(self, tmp_path):
+        script = """
+import jittor as jt
+
+with jt.flag_scope(use_cuda=0, lazy_execution=1):
+    jt.core.rng_state("cpu")
+    y = jt.code(
+        (1,),
+        "float32",
+        [],
+        cpu_src='''
+            // Mentions host_engine explicitly opting in via uses_rng=1
+            @out(0) = 1.0f;
+        ''',
+        data={"uses_rng": 1},
+    )
+    assert not y.is_finished
+    jt.core.rng_state("cpu")
+    assert y.is_finished
+"""
+        res = run_child_script(
+            script,
+            env={"JT_USE_CUDA": "0"},
+            text=True,
+            directory=tmp_path,
+            name="rng_explicit_one",
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert "legacy RNG marker" not in (res.stdout + res.stderr)
+
+    def test_legacy_rng_markers_fallback_enqueues_rng_and_warns_once(self, tmp_path):
+        script = """
+import jittor as jt
+
+with jt.flag_scope(use_cuda=0, lazy_execution=1):
+    # 1. CPU legacy marker ('host_engine') without uses_rng still marks RNG
+    # and emits a one-time deprecation warning even when invoked twice.
+    for _ in range(2):
+        jt.core.rng_state("cpu")
+        y_cpu = jt.code(
+            (1,),
+            "float32",
+            [],
+            cpu_src='''
+                // Legacy kernel referencing host_engine without uses_rng
+                @out(0) = 2.0f;
+            ''',
+        )
+        assert not y_cpu.is_finished
+        jt.core.rng_state("cpu")
+        assert y_cpu.is_finished
+
+    # 2. CUDA legacy marker ('curand') without uses_rng also preserves legacy
+    # RNG enqueue behavior and warns once.
+    for _ in range(2):
+        jt.core.rng_state("cpu")
+        y_cuda_marker = jt.code(
+            (1,),
+            "float32",
+            [],
+            cpu_src="@out(0) = 3.0f;",
+            cuda_src="// Legacy kernel referencing curand without uses_rng",
+        )
+        assert not y_cuda_marker.is_finished
+        jt.core.rng_state("cpu")
+        assert y_cuda_marker.is_finished
+"""
+        res = run_child_script(
+            script,
+            env={"JT_USE_CUDA": "0"},
+            text=True,
+            directory=tmp_path,
+            name="rng_legacy_fallback_warn",
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        combined = res.stdout + res.stderr
+        assert combined.count("legacy RNG marker 'host_engine'") == 1, combined
+        assert combined.count("legacy RNG marker 'curand'") == 1, combined
+        assert 'data={"uses_rng": 1}' in combined, combined
 
 
 class TestCodeGradSpecAndRngStructure:
-    def test_code_op_no_longer_sniffs_rng_substrings(self):
+    def test_code_op_uses_code_grad_spec_and_deprecated_rng_fallback(self):
         source = (ROOT / "src/ops/composite/code_op.cc").read_text(encoding="utf-8")
-        for forbidden in (
-            '"DropoutOpRunner"',
-            '"MultinomialOpRunner"',
-            '"reserve_acl_random"',
-            '"curand"',
-            '"host_engine"',
-        ):
-            assert forbidden not in source, f"legacy RNG substring {forbidden} still in code_op.cc"
         assert "parse_code_grad_spec(" in source
         assert "strip_code_grad_control_keys(" in source
         assert 'gradient_data.erase("multi_grad' not in source
+        assert "detect_legacy_rng_marker(" in source
+        assert "warn_legacy_rng_marker_once(" in source
+        assert "TODO(next-major)" in source
 
     def test_compiled_code_uses_shared_control_key_stripper(self):
         source = (ROOT / "src/ops/composite/compiled_code.cc").read_text(encoding="utf-8")
