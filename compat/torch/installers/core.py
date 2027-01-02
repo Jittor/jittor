@@ -100,9 +100,7 @@ def trunc(input):
     return jt.ternary(input >= 0, jt.floor(input), jt.ceil(input))
 
 
-def frac(input):
-    """Return the fractional part, carrying the sign of ``input``."""
-    return input - trunc(input)
+from .compat_final_batch45 import frac_api as frac, frac_inplace, gradient
 
 
 def exp2(input):
@@ -123,11 +121,10 @@ def log10(input):
 
 
 for _unary_api, _unary_impl in (
-    ("torch.sign", sign),
-    ("torch.trunc", trunc),
-    ("torch.Tensor.frac", frac),
-    ("torch.exp2", exp2),
-    ("torch.log10", log10),
+    ("torch.sign", sign), ("torch.trunc", trunc),
+    ("torch.frac", frac), ("torch.Tensor.frac", frac),
+    ("torch.gradient", gradient),
+    ("torch.exp2", exp2), ("torch.log10", log10),
 ):
     register_fidelity(
         _unary_api, _unary_impl, Fidelity.APPROXIMATE,
@@ -3461,7 +3458,6 @@ def _default_tensor_str(tensor, indent=0):
     from .tensor.printing import format_torch_tensor
     return format_torch_tensor(tensor, indent=indent)
 
-
 def install_misc(ctx):
     """Bind stable misc objects and initialize their per-installation state."""
     modules = ctx.registry.module_map
@@ -3496,7 +3492,9 @@ def install_misc(ctx):
     ):
         setattr(owner, name, implementation)
         setattr(var_type, name, implementation)
-    var_type.frac = frac
+    owner.frac = var_type.frac = frac
+    var_type.frac_ = frac_inplace
+    owner.gradient = gradient
     tensor_str = modules.get("torch._tensor_str")
     if tensor_str is None:
         tensor_str = modules["torch._tensor_str"] = _types_misc.ModuleType("torch._tensor_str")

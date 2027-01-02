@@ -453,7 +453,7 @@ class TestMultiDeviceFacade(_Case):
         # is refused rather than silently ignored
         self.assertEqual(
             source.to("cuda:1", memory_format=torch.contiguous_format).device.index, 1)
-        with self.assertRaises(NotImplementedError):
+        with self.assertRaises(RuntimeError):
             source.to("cuda:1", memory_format=torch.channels_last)
         with self.assertRaises(TypeError):
             source.to("cuda:1", not_a_keyword=1)

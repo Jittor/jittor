@@ -370,6 +370,7 @@ class _TensorMeta(_TensorIdentityMeta):
 def make_tensor_type(backend):
     """Create the installation's real type without writing to native Var."""
     from .installers.tensor.subclass_support import _tensor_torch_function
+    from .nested import _TorchSize
     from .tensor_object_state import tensor_object_properties
     from .wrapper_subclass import tensor_make_wrapper_subclass
     tensor_type = _TensorMeta("Tensor", (backend.Var,), {
@@ -386,6 +387,7 @@ def make_tensor_type(backend):
         "clone": clone,
         **tensor_object_properties(),
     })
+    tensor_type.shape = backend.core._make_tensor_shape_descriptor(tensor_type, _TorchSize)
     if backend.compiler.has_rocm:
         native_clone = backend.core._bind_rocm_clone(tensor_type, clone)
         if native_clone is not None:
@@ -400,20 +402,17 @@ def _get_clone_deps():
     global _CLONE_DEPS
     if _CLONE_DEPS is None:
         import jittor as backend
-        from .tensor_layout import CHANNELS_LAST_3D, copy_channels_last_3d
+        from . import tensor_layout as tl
         from .tensor_state import compatibility_owner
         from .types import _var_is_cpu_resident
-        eager = getattr(backend.core, "_cuda_eager_clone", None)
-        _CLONE_DEPS = (
-            backend, CHANNELS_LAST_3D, copy_channels_last_3d,
-            compatibility_owner, _var_is_cpu_resident, eager,
-        )
+        _CLONE_DEPS = (backend, tl, compatibility_owner, _var_is_cpu_resident,
+                       getattr(backend.core, "_cuda_eager_clone", None))
     return _CLONE_DEPS
 
 
 def clone(input, *, memory_format=None):
     """Copy Tensor storage through the native copy op, preserving gradients."""
-    backend, CHANNELS_LAST_3D, copy_channels_last_3d, compatibility_owner, _var_is_cpu_resident, eager_clone = _get_clone_deps()
+    backend, tl, compatibility_owner, _var_is_cpu_resident, eager_clone = _get_clone_deps()
     if _active_threads:
         from .wrapper_subclass import dispatch_public_op
         kw = {} if memory_format is None else {"memory_format": memory_format}
@@ -421,8 +420,7 @@ def clone(input, *, memory_format=None):
         if handled:
             return result
     if (eager_clone is not None
-            and (memory_format is None
-                 or memory_format in ("preserve_format", "contiguous_format"))):
+            and memory_format in (None, tl.PRESERVE_FORMAT, tl.CONTIGUOUS_FORMAT)):
         target = compatibility_owner(backend)
         in_type = type(input)
         if in_type is target.Var or in_type is target.nn.Parameter:
@@ -446,13 +444,15 @@ def clone(input, *, memory_format=None):
             return _copy_placed_tensor(backend, target.Var, input)
     if not isinstance(input, backend.Var):
         raise TypeError("clone expects a tensor")
-    if memory_format not in (None, "preserve_format", "contiguous_format", CHANNELS_LAST_3D):
-        raise NotImplementedError("clone supports preserve_format, contiguous_format and channels_last_3d")
+    if memory_format not in (None, tl.PRESERVE_FORMAT, tl.CONTIGUOUS_FORMAT, tl.CHANNELS_LAST, tl.CHANNELS_LAST_3D):
+        raise TypeError(f"clone(): argument 'memory_format' must be torch.memory_format, not {type(memory_format).__name__}")
 
     def copy_storage():
-        if memory_format == CHANNELS_LAST_3D:
-            return copy_channels_last_3d(input)
-        return backend.Var.copy(input, memory_format != "contiguous_format")
+        if memory_format is tl.CHANNELS_LAST:
+            return tl.copy_channels_last(input)
+        if memory_format is tl.CHANNELS_LAST_3D:
+            return tl.copy_channels_last_3d(input)
+        return backend.Var.copy(input, memory_format is not tl.CONTIGUOUS_FORMAT)
 
     with tensor_frontend(target.Var, like=input):
         if input.placement_backend < 0 and backend.flags.use_cuda and _var_is_cpu_resident(input):

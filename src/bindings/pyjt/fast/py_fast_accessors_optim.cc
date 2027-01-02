@@ -1123,12 +1123,12 @@ bool optimizer_adam_protocol(PyObject* protocol, PyObject* types) {
     for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(types); ++i) {
         auto* type = PyTuple_GET_ITEM(types, i);
         auto* meta = Py_TYPE(type);
-        if (!PyType_Check(type)
-                || !is_standard_meta_getattro(meta)
+        if (!PyType_Check(type) || !is_standard_meta_getattro(meta)
                 || optimizer_type_field(reinterpret_cast<PyObject*>(meta), "shape")
                 || optimizer_type_field(reinterpret_cast<PyObject*>(meta), "requires_grad")
                 || optimizer_type_field(reinterpret_cast<PyObject*>(meta), "_frontend_native_requires_grad")
-                || optimizer_type_field(type, "shape") != PyTuple_GET_ITEM(protocol, 3)
+                || (optimizer_type_field(type, "shape") != PyTuple_GET_ITEM(protocol, 3)
+                    && !is_canonical_tensor_shape_descr(optimizer_type_field(type, "shape")))
                 || optimizer_type_field(type, "__getattribute__") != PyTuple_GET_ITEM(protocol, 5))
             return false;
         auto* descriptor = optimizer_type_field(type, "requires_grad");

@@ -41,9 +41,9 @@ from ..fx import (
 )
 from .factories import _install_empty_like
 from .autograd_func_batch44 import (
-    functional_call_swap, functional_call_restore, func_grad_core,
-    jacrev as _batch44_jacrev, func_vjp,
+    functional_call_swap, functional_call_restore, func_grad_core, jacrev as _batch44_jacrev,
 )
+from .compat_final_batch45 import func_vjp_polished as func_vjp
 
 
 _COMPILE_DEFAULT_BACKENDS = (None, "", "inductor", "eager", "aot_eager")
@@ -2096,8 +2096,6 @@ def install(ctx):
     # torch.func (functorch): functional transforms used by LoRA / meta-learning /
     # model ensembling (functorch). Jittor's autograd is graph-based, so these are
     # thin wrappers over jt.grad + temporary parameter rebinding.
-
-
     _func_ns = _types2.ModuleType("torch.func")
     _func_ns.functional_call = _functional_call
     _func_ns.grad = _func_grad

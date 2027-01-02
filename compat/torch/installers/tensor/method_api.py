@@ -11,7 +11,9 @@ from ..._dispatch_mode import _active_threads, any_torch_dispatch_mode_on_stack
 from ...context import get_install_context
 from ...tensor_object_state import TensorObjectState as _TensorObjectState
 from ...tensor_layout import (
-    CHANNELS_LAST_3D, copy_channels_last_3d, is_channels_last_3d, suggests_channels_last,
+    CHANNELS_LAST, CHANNELS_LAST_3D, CONTIGUOUS_FORMAT, PRESERVE_FORMAT,
+    coerce_memory_format, copy_channels_last, copy_channels_last_3d,
+    is_channels_last, is_channels_last_3d, suggests_channels_last,
 )
 from ...amp import _autocast_state, _preserve_autocast_arithmetic, _cuda_autocast_fp32_input
 from ...types import _argument_type_name, _dtype_arg
@@ -3201,10 +3203,7 @@ def _to_channels_last(source, result, copy, fmt):
     if result is source and not copy and suggests_channels_last(result, fmt):
         return result
     with _new_scope(result, None):
-        if fmt == CHANNELS_LAST_3D:
-            return copy_channels_last_3d(result)
-        physical = result._storage_permute((0, 2, 3, 1))
-        return _NativeVar.copy(physical, False)._storage_permute((0, 3, 1, 2))
+        return copy_channels_last_3d(result) if fmt is CHANNELS_LAST_3D else copy_channels_last(result)
 
 
 _FAST_REAL_DTYPES = frozenset((
@@ -3293,9 +3292,9 @@ def _dispatch_to_copy(self, parsed):
     dev, dt, non_blocking, copy, fmt = parsed
     if (not copy and (dt is None or dt == self.dtype)
             and (dev is None or dev == self.device)):
-        if (fmt in (None, "preserve_format")
-                or (fmt == "contiguous_format" and _api_is_contiguous(self))
-                or (fmt in ("channels_last", CHANNELS_LAST_3D)
+        if (fmt in (None, PRESERVE_FORMAT)
+                or (fmt is CONTIGUOUS_FORMAT and _api_is_contiguous(self))
+                or (fmt in (CHANNELS_LAST, CHANNELS_LAST_3D)
                     and suggests_channels_last(self, fmt))):
             return False, None
     # Without a dtype, to() forwards the complete source TensorOptions.
@@ -3309,7 +3308,7 @@ def _dispatch_to_copy(self, parsed):
     if non_blocking:
         options["non_blocking"] = True
     if fmt is not None:
-        options["memory_format"] = _owner.memory_format(fmt)
+        options["memory_format"] = coerce_memory_format(fmt)
     return dispatch_public_op("_to_copy", (self,), options)
 
 
@@ -3527,16 +3526,10 @@ def _to(self, *args, **kwargs):
         dev = self.device
     is_meta = getattr(self, "_is_meta", False)
     target_meta = getattr(dev, "type", str(dev).split(":", 1)[0]) == "meta"
-    if target_meta:
-        if memory_format not in (None, "preserve_format", "contiguous_format",
-                                 "channels_last", CHANNELS_LAST_3D):
-            raise NotImplementedError(
-                "to supports preserve_format, contiguous_format, channels_last and channels_last_3d"
-            )
-    elif (memory_format not in (None, "preserve_format", "contiguous_format", CHANNELS_LAST_3D)
-          and not (memory_format == "channels_last" and self.ndim == 4)):
-        raise NotImplementedError("to supports preserve_format, contiguous_format, "
-                                  "channels_last (4D) and channels_last_3d")
+    if memory_format not in (None, PRESERVE_FORMAT, CONTIGUOUS_FORMAT, CHANNELS_LAST, CHANNELS_LAST_3D):
+        raise NotImplementedError(
+            "to supports preserve_format, contiguous_format, channels_last and channels_last_3d"
+        )
     if is_meta and not target_meta:
         raise NotImplementedError("Cannot copy out of meta tensor; no data!")
     if target_meta:
@@ -3550,7 +3543,7 @@ def _to(self, *args, **kwargs):
             shape, src_strides=src_strides, memory_format=memory_format,
         )
         same_layout = (
-            memory_format in (None, "preserve_format")
+            memory_format in (None, PRESERVE_FORMAT)
             or target_strides == src_strides
         )
         if is_meta and not copy and target_ds == src_ds and same_layout:
@@ -3561,8 +3554,12 @@ def _to(self, *args, **kwargs):
         if getattr(self, "_torch_0d", False):
             out._torch_0d = True
         return out
-    channels_last = memory_format in ("channels_last", CHANNELS_LAST_3D)
-    contiguous_fmt = memory_format == "contiguous_format"
+    if memory_format is CHANNELS_LAST and self.ndim != 4:
+        raise RuntimeError("required rank 4 tensor to use channels_last format")
+    if memory_format is CHANNELS_LAST_3D and self.ndim != 5:
+        raise RuntimeError("required rank 5 tensor to use channels_last_3d format")
+    channels_last = memory_format in (CHANNELS_LAST, CHANNELS_LAST_3D)
+    contiguous_fmt = memory_format is CONTIGUOUS_FORMAT
     skip_clone = channels_last or (contiguous_fmt and not is_meta and not self.is_contiguous())
     out = self.clone() if copy and not skip_clone else self
     if ds is not None:
@@ -6977,7 +6974,7 @@ _FAST_CONTIGUOUS = None
 _NATIVE_CONTIGUOUS = None
 
 
-def _api_contiguous(self, memory_format="contiguous_format"):
+def _api_contiguous(self, memory_format=CONTIGUOUS_FORMAT):
     if getattr(self, "_torch_wrapper_meta", None) is not None:
         from ...wrapper_subclass import _w_contiguous
         return _w_contiguous(self, memory_format=memory_format)
@@ -6994,17 +6991,16 @@ def _api_contiguous(self, memory_format="contiguous_format"):
     Channels-last 3D uses NDHWC storage behind the same NCDHW logical axes.
     Both copy paths use the tensor's own placement.
     """
-    if memory_format == CHANNELS_LAST_3D:
-        if is_channels_last_3d(self):
-            return self
-        with _new_scope(self, None):
-            return copy_channels_last_3d(self)
-    if memory_format not in (None, "contiguous_format"):
-        raise NotImplementedError("contiguous supports contiguous_format and channels_last_3d")
+    if memory_format is CHANNELS_LAST:
+        return self if is_channels_last(self) else _to_channels_last(None, self, True, CHANNELS_LAST)
+    if memory_format is CHANNELS_LAST_3D:
+        return self if is_channels_last_3d(self) else _to_channels_last(None, self, True, CHANNELS_LAST_3D)
+    if memory_format not in (None, CONTIGUOUS_FORMAT):
+        raise NotImplementedError("contiguous supports contiguous_format, channels_last and channels_last_3d")
     if self._storage_is_contiguous():
         return self
     if hasattr(self, "_has_conj_in_view") and self._has_conj_in_view():
-        return self.clone(memory_format="contiguous_format")
+        return self.clone(memory_format=CONTIGUOUS_FORMAT)
     fast = _FAST_CONTIGUOUS
     if fast is not None and _owner.jt.contiguous is _NATIVE_CONTIGUOUS:
         if self.ndim == 4 and _owner.jt.flags.no_grad and self.placement_backend == 1:
@@ -7132,22 +7128,13 @@ def _api_is_shared(self):
     return bool(self.is_cuda) or shared_memory_owner(self) is not None
 
 
-def _api_is_contiguous(self, *a, **k):
-    fmt = k.get("memory_format")
-    if fmt == "channels_last":
-        shape = tuple(self.shape)
-        if len(shape) != 4:
-            return False
-        strides = self._storage_strides()
-        expected = 1
-        for axis in (1, 3, 2, 0):
-            size = shape[axis]
-            if size != 1 and strides[axis] != expected:
-                return False
-            expected *= size
-        return True
-    if fmt == CHANNELS_LAST_3D:
+def _api_is_contiguous(self, memory_format=CONTIGUOUS_FORMAT):
+    if memory_format is CHANNELS_LAST:
+        return is_channels_last(self)
+    if memory_format is CHANNELS_LAST_3D:
         return is_channels_last_3d(self)
+    if memory_format not in (None, CONTIGUOUS_FORMAT, PRESERVE_FORMAT):
+        raise TypeError(f"is_contiguous(): argument 'memory_format' must be torch.memory_format, not {type(memory_format).__name__}")
     layout = getattr(self, "_jittor_torch_meta_layout", None)
     if layout is not None:
         expected = 1

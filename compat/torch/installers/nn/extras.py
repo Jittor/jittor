@@ -518,8 +518,6 @@ def _install_nn_extras(nn, registry=None):
         _u.weight_norm = weight_norm
         _u.remove_weight_norm = remove_weight_norm
         _u.spectral_norm = spectral_norm
-
-        # --- nn.utils.rnn.pad_sequence ---
         import types as _trnn
         _rnn = _trnn.ModuleType("torch.nn.utils.rnn")
         _rnn.pad_sequence = pad_sequence
@@ -535,6 +533,8 @@ def _install_nn_extras(nn, registry=None):
     _u.__path__ = getattr(_u, "__path__", [])
     _modules.setdefault("torch.nn.utils", _u)
     nn.utils = _u
+    from ..compat_final_batch45 import install_convert_parameters
+    install_convert_parameters(_u, _modules)
     _fusion = _types_nn_utils.ModuleType("torch.nn.utils.fusion")
     _fusion.fuse_conv_bn_weights = _extra_api.fuse_conv_bn_weights
     _fusion.fuse_conv_bn_eval = _extra_api.fuse_conv_bn_eval
@@ -551,7 +551,6 @@ def _install_nn_extras(nn, registry=None):
         Fidelity.APPROXIMATE,
         "Inference-only fusion of convolution/linear and BatchNorm parameters.")
     _clip_grad = _types_nn_utils.ModuleType("torch.nn.utils.clip_grad")
-
     _clip_grad._get_total_norm = _get_total_norm
     _clip_grad.get_total_norm = _get_total_norm
     _clip_grad._clip_grads_with_norm_ = _clip_grads_with_norm_
@@ -618,14 +617,15 @@ def _install_nn_extras(nn, registry=None):
     if not hasattr(_u, "parametrizations"):
         _parametrizations = _types_nn_utils.ModuleType("torch.nn.utils.parametrizations")
         _parametrizations.weight_norm = _api_parametrizations_weight_norm
-        _parametrizations.spectral_norm = getattr(_u, "spectral_norm", _api_parametrizations_spectral_norm)
+        _parametrizations.spectral_norm = _api_parametrizations_spectral_norm
         _parametrizations.orthogonal = _api_parametrizations_orthogonal
         _u.parametrizations = _parametrizations
         _modules["torch.nn.utils.parametrizations"] = _parametrizations
     else:
+        _u.parametrizations.spectral_norm = _api_parametrizations_spectral_norm
         _modules.setdefault("torch.nn.utils.parametrizations", _u.parametrizations)
     register_api_bindings(
-        _u.parametrizations, "torch.nn.utils.parametrizations", ("weight_norm",),
+        _u.parametrizations, "torch.nn.utils.parametrizations", ("weight_norm", "spectral_norm"),
         Fidelity.APPROXIMATE, "Weight normalization with original0/original1 parameter state.")
     register_api_bindings(
         _u.parametrize, "torch.nn.utils.parametrize",

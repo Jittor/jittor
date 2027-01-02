@@ -17,7 +17,10 @@ def test_nanovector_view_reshape_and_view_as(device):
     ref = torch.zeros((2, 3), dtype=torch.float32, device=device)
     x = torch.arange(6, dtype=torch.float32, device=device)
     x.sync()
-    assert type(ref.shape) is jt.NanoVector
+    assert isinstance(ref.shape, torch.Size)
+    nv_shape = jt.Var.shape.__get__(ref)
+    assert type(nv_shape) is jt.NanoVector
+    assert jt.core._fast_view(x, (nv_shape,)) is not None
 
     fast = jt.core._fast_view(x, (ref.shape,))
     assert fast is not None

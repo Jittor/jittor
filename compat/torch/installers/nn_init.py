@@ -392,8 +392,8 @@ def _dirac(tensor, groups=1):
     for g in range(groups):
         for d in range(min_dim):
             arr[(g * out_per_group + d, d) + centre] = 1.0
-    tensor.assign(jt.array(arr).cast(_jittor_dtype_name(tensor.dtype)))
-    return tensor
+    with jt.no_grad(), device_scope_like(tensor):
+        return _assign(tensor, jt.array(arr).cast(_jittor_dtype_name(tensor.dtype)))
 
 
 def _orth(tensor, gain=1.0, generator=None):
@@ -426,7 +426,7 @@ def _sparse(tensor, sparsity, std=0.01, generator=None):
     rows, cols = map(int, tensor.shape)
     num_zeros = math.ceil(float(sparsity) * rows)
     target = get_install_context(jt).target_namespace
-    with jt.no_grad():
+    with jt.no_grad(), device_scope_like(tensor):
         values = _normal_values(tensor, std=std, generator=generator)
         for col in range(cols):
             indices = target.randperm(rows, device="cpu")[:num_zeros]
@@ -547,21 +547,13 @@ def _install_init_aliases(registry=None):
     # tensors, so bind the tensor adapter even though the name already exists.
     _init._calculate_fan_in_and_fan_out = _fan
     _init._calculate_correct_fan = _calculate_correct_fan
-    if not hasattr(_init, "dirac_"):
-        _init.dirac_ = _dirac
-    if not hasattr(_init, "orthogonal_"):
-        _init.orthogonal_ = _orth
-    if not hasattr(_init, "sparse_"):
-        _init.sparse_ = _sparse
-
-    # torch.nn.init also exposes deprecated non-underscore spellings of the
-    # in-place initializers (normal/xavier_normal/kaiming_uniform/kaiming_normal),
-    # which forward to the `_` versions. Some older model code calls them. Add
-    # each alias only when its `_` target exists and the alias is still missing.
-    for tname in ("normal", "xavier_normal", "kaiming_uniform", "kaiming_normal"):
-        target = tname + "_"
-        if not hasattr(_init, tname) and hasattr(_init, target):
-            setattr(_init, tname, getattr(_init, target))
+    from .compat_final_batch45 import init_eye_, install_deprecated_init_aliases
+    _init.eye_ = lambda tensor: init_eye_(tensor, _not_var, _assign)
+    _init.eye_.__name__ = "eye_"
+    _init.dirac_ = _dirac
+    _init.orthogonal_ = _orth
+    _init.sparse_ = _sparse
+    install_deprecated_init_aliases(_init)
 
     # Keep transformers/diffusers no_init_weights() from replacing jittor's
     # construction-time init functions with no-op stubs. torch.nn is jittor.nn

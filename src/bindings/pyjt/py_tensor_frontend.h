@@ -214,6 +214,11 @@ PyObject* py_tensor_type_dispatch_flags(PyObject* cls);
 // `data_owner`, and `force_cpu`.
 EXTERN_LIB bool is_canonical_object_state_type(PyObject* raw_state);
 
+// C getset_descriptor returning torch.Size for Tensor.shape.
+// @pyjt(_make_tensor_shape_descriptor)
+PyObject* make_tensor_shape_descriptor(PyObject* tensor_type, PyObject* size_type);
+EXTERN_LIB bool is_canonical_tensor_shape_descr(PyObject* descr) noexcept;
+
 // Generated binding scopes infer a frontend only when none is already active.
 // A plain native Var never overrides its caller's explicit frontend choice.
 class PyTensorFrontendScope {

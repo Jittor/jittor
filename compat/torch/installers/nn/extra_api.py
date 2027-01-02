@@ -783,8 +783,8 @@ def weight_norm(module, name="weight", dim=0):
 
 
 def remove_weight_norm(module, name="weight"):
-    return _native_remove_weight_norm(module, name)
-
+    from ..compat_final_batch45 import compat_remove_weight_norm
+    return compat_remove_weight_norm(module, name, _native_remove_weight_norm)
 
 def _l2_normalize(x, eps):
     return x / (_jt.sqrt((x * x).sum()) + eps)
@@ -852,10 +852,10 @@ def spectral_norm(module, name="weight", n_power_iterations=1, eps=1e-12, dim=No
         neww = W / sigma                          # sigma is 1-element -> scalar divide
         neww.persistent = False
         setattr(mod, name, neww)
+    _recompute._spectral_norm_name = name
     _ensure_reparam_hook(module).append(_recompute)
     _recompute(module, do_power_iteration=False)
     return module
-
 
 def pad_sequence(sequences, batch_first=False, padding_value=0.0):
     seqs = list(sequences)
@@ -3126,9 +3126,9 @@ def _api_parametrizations_weight_norm(module, name="weight", dim=0):
     )
     return module
 
-
-def _api_parametrizations_spectral_norm(module, *a, **k):
-    return module
+def _api_parametrizations_spectral_norm(module, name="weight", n_power_iterations=1, eps=1e-12, dim=None):
+    from ..compat_final_batch45 import parametrized_spectral_norm
+    return parametrized_spectral_norm(module, name=name, n_power_iterations=n_power_iterations, eps=eps, dim=dim)
 
 
 class Upsample(nn.Module):

@@ -1129,12 +1129,12 @@ def _poisson_nll(input, target, log_input=True, full=False, size_average=None,
     return _reduce(loss, reduction)
 
 from types import MappingProxyType
+from ..compat_final_batch45 import multilabel_margin_loss as _multilabel_margin_loss
 from .loss_modules import (BCEWithLogitsLoss, CTCLoss, CrossEntropyLoss, LOSS_CLASSES, PixelShuffle, PixelUnshuffle, UpsamplingNearest2d, UpsamplingBilinear2d)
 from .extra_api import _adapt_extra, _rms_norm_portable_fp32, _try_acl_rms_norm, _try_single_round_rms_norm
 
 _JT_SOFTMAX = None
 _JT_LOG_SOFTMAX = None
-
 
 def _rocm_eager_functionals(tensor_type, parameter_type, dtypes, gelu, layer_norm, softmax):
     """Bypass Python provider selection for settled ROCm inference operands.
@@ -2397,7 +2397,7 @@ def _install_functional(ctx):
     nn.CrossEntropyLoss = _adapt_extra(CrossEntropyLoss, ctx.registry)
     nn.modules.loss.CrossEntropyLoss = nn.CrossEntropyLoss
     ctx.registry.module_map["torch.nn.modules.loss"] = nn.modules.loss
-    # Publish other functional loss wrappers where the native tree lacks them.
+    F.multilabel_margin_loss = _multilabel_margin_loss
     _loss_functions = {}
     for template in LOSS_CLASSES:
         _loss_functions[template.functional_name] = getattr(F, template.functional_name)
@@ -2557,7 +2557,7 @@ def _install_functional(ctx):
     register_api_bindings(F, "torch.nn.functional",
         ("binary_cross_entropy", "binary_cross_entropy_with_logits", "nll_loss", "mse_loss",
          "l1_loss", "cosine_embedding_loss", "gaussian_nll_loss",
-         "huber_loss", "kl_div", "margin_ranking_loss"), Fidelity.APPROXIMATE,
+         "huber_loss", "kl_div", "margin_ranking_loss", "multilabel_margin_loss"), Fidelity.APPROXIMATE,
         "Reuses the canonical native loss implementation and supported argument subset")
     register_api_bindings(nn, "torch.nn",
         tuple(template.__name__ for template in LOSS_CLASSES) + ("CrossEntropyLoss", "CTCLoss", "PixelShuffle", "PixelUnshuffle"),

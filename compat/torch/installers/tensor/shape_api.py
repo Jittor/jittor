@@ -181,7 +181,6 @@ def _torch_unsqueeze_(self, dim):
 
 _SIZE_CLS = None
 
-
 def _torch_size(self, dim=None):
     if dim is not None:
         nd = len(self.shape)
@@ -994,7 +993,7 @@ def _shape_resize_(self, *size, memory_format=None):
     if cur_shape == target_shape:
         if fmt not in ("channels_last", "channels_last_3d"):
             return self
-        if self.is_contiguous(memory_format=fmt):
+        if self.is_contiguous(memory_format=memory_format):
             return self
     old_n = int(self.numel())
     new_n = 1
@@ -1007,9 +1006,10 @@ def _shape_resize_(self, *size, memory_format=None):
     def _raw_flat_storage(tensor):
         if tensor._storage_is_contiguous():
             return jt.Var.copy(tensor).reshape((-1,))
-        if tensor.ndim == 4 and tensor.is_contiguous(memory_format="channels_last"):
+        from ...tensor_layout import CHANNELS_LAST, CHANNELS_LAST_3D
+        if tensor.ndim == 4 and tensor.is_contiguous(memory_format=CHANNELS_LAST):
             return jt.Var.copy(tensor._storage_permute((0, 2, 3, 1))).reshape((-1,))
-        if tensor.ndim == 5 and tensor.is_contiguous(memory_format="channels_last_3d"):
+        if tensor.ndim == 5 and tensor.is_contiguous(memory_format=CHANNELS_LAST_3D):
             return jt.Var.copy(tensor._storage_permute((0, 2, 3, 4, 1))).reshape((-1,))
         return jt.Var.copy(tensor.contiguous()).reshape((-1,))
 

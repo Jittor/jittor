@@ -32,8 +32,9 @@ from ..types import (
 )
 from ..nested import _TorchSize, _torch_register_leaf
 from ..tensor_layout import (
-    CHANNELS_LAST_3D, _is_contiguous_for_order, channels_last_3d_strides,
-    channels_last_strides, empty_channels_last_3d,
+    CHANNELS_LAST, CHANNELS_LAST_3D, CONTIGUOUS_FORMAT, PRESERVE_FORMAT,
+    _is_contiguous_for_order, channels_last_3d_strides, channels_last_strides,
+    empty_channels_last, empty_channels_last_3d,
 )
 from ..fidelity import Fidelity, register_fidelity
 from ...diagnostics import EXPECTED, swallowed
@@ -221,12 +222,12 @@ def _normalize_empty_out_shape(args, kwargs, is_meta):
 
 
 def _validate_empty_out_memory_format(out, shape, memory_format):
-    if memory_format == "contiguous_format":
+    if memory_format is CONTIGUOUS_FORMAT:
         order = tuple(range(len(shape) - 1, -1, -1))
-    elif memory_format == "channels_last":
+    elif memory_format is CHANNELS_LAST:
         channels_last_strides(shape)
         order = (1, 3, 2, 0)
-    elif memory_format == CHANNELS_LAST_3D:
+    elif memory_format is CHANNELS_LAST_3D:
         channels_last_3d_strides(shape)
         order = (1, 4, 3, 2, 0)
     else:
@@ -1311,11 +1312,11 @@ def _try_cuda_fast_like(name, fast_fn, x, kwargs):
             or kwargs.get("pin_memory", False) is not False):
         return None
     mf = kwargs.get("memory_format")
-    if mf is None or mf == "preserve_format":
+    if mf is None or mf is PRESERVE_FORMAT:
         sh = _canonical_contiguous_shape(x)
         if sh is None:
             return None
-    elif mf == "contiguous_format":
+    elif mf is CONTIGUOUS_FORMAT:
         sh = tuple(x.shape)
     else:
         return None
@@ -1915,14 +1916,13 @@ def _apply_singleton_strides(output, shape, ref_strides):
 def _format_constant_like(output, reference, memory_format):
     """Give a freshly filled tensor the requested dense physical order."""
     strides = None
-    if memory_format in ("channels_last", CHANNELS_LAST_3D):
-        shape = tuple(output.shape)
-        rank = len(shape)
-        required_rank = 4 if memory_format == "channels_last" else 5
-        if rank != required_rank:
-            raise RuntimeError(f"required rank {required_rank} tensor to use {memory_format} format")
+    if memory_format in (CHANNELS_LAST, CHANNELS_LAST_3D):
+        shape, rank = tuple(output.shape), output.ndim
+        req, label = (4, "channels_last") if memory_format is CHANNELS_LAST else (5, "channels_last_3d")
+        if rank != req:
+            raise RuntimeError(f"required rank {req} tensor to use {label} format")
         order = [0, *range(2, rank), 1]
-    elif memory_format in (None, "preserve_format") and not _has_canonical_contiguous_strides(reference):
+    elif memory_format in (None, PRESERVE_FORMAT) and not _has_canonical_contiguous_strides(reference):
         shape = tuple(output.shape)
         rank = len(shape)
         strides = reference._storage_strides()
@@ -1947,9 +1947,13 @@ def _format_constant_like(output, reference, memory_format):
 def _allocate_empty_like(input, dtype=None, memory_format=None):
     shape = tuple(input.shape)
     dtype = input.dtype if dtype is None else dtype
-    if memory_format == CHANNELS_LAST_3D:
+    if memory_format is CHANNELS_LAST:
+        return empty_channels_last(shape, dtype=dtype)
+    if memory_format is CHANNELS_LAST_3D:
         return empty_channels_last_3d(shape, dtype=dtype)
-    if memory_format in (None, "preserve_format") and not _has_canonical_contiguous_strides(input):
+    if memory_format not in (None, PRESERVE_FORMAT, CONTIGUOUS_FORMAT):
+        raise TypeError(f"empty_like(): argument 'memory_format' must be torch.memory_format, not {type(memory_format).__name__}")
+    if memory_format in (None, PRESERVE_FORMAT) and not _has_canonical_contiguous_strides(input):
         strides = input._storage_strides()
         # Torch densifies a strided slice in its physical axis order. The
         # dimension order matters even when the source has gaps between rows.
@@ -2040,12 +2044,10 @@ def _fresh_cuda_empty(namespace, name, implementation, args, kwargs, device, lik
 
 _ORIG_FRESH_CUDA_EMPTY = _fresh_cuda_empty
 
-
 def _empty_like_implementation(input, **kwargs):
-    """Apply the shared factory options to the compiler's empty allocation."""
     factory = _allocate_empty_like
     memory_format = kwargs.get("memory_format")
-    if memory_format not in (None, "preserve_format"):
+    if memory_format not in (None, PRESERVE_FORMAT):
         factory = functools.partial(factory, memory_format=memory_format)
     return _constructor_adapter("empty_like", factory, True, input, **kwargs)
 
@@ -2219,10 +2221,11 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
                 if out is not None:
                     out._jittor_torch_ext_mutable = True
                     return out
-    # _invoke_factory already established native construction placement.
-    if name == "empty" and kwargs.get("memory_format") == CHANNELS_LAST_3D:
-        orig = empty_channels_last_3d
-        _accepts_dtype = True
+    if name == "empty" and kwargs.get("memory_format") is not None:
+        from .compat_final_batch45 import resolve_empty_memory_format
+        orig, _accepts_dtype = resolve_empty_memory_format(
+            orig, _accepts_dtype, kwargs["memory_format"], CHANNELS_LAST, CHANNELS_LAST_3D,
+            CONTIGUOUS_FORMAT, PRESERVE_FORMAT, empty_channels_last, empty_channels_last_3d)
     _requires_grad = bool(kwargs.get("requires_grad", False))
     _pin_memory = bool(kwargs.get("pin_memory", False))
     fresh_like = name in ("empty_like", "zeros_like", "ones_like", "full_like")
@@ -2239,10 +2242,7 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
     # so shape conversion would collapse it into an integer dimension.
     _takes_shape = not (name.endswith("_like") or name in _TENSOR_ARGUMENT)
     if args and name in ("arange", "logspace"):
-        # These take bounds, not dimensions. A 0-D float tensor
-        # step (`1 / count`) must stay fractional, which `_shape_arg` would
-        # truncate to 0. Only numpy scalars need unwrapping; Vars are read by
-        # the native implementation.
+        # Bounds take fractional steps; only unwrap numpy scalars.
         args = tuple(a.item() if isinstance(a, np.generic) else a for a in args)
     elif args and _takes_shape:
         args = tuple(_shape_arg(a) for a in args)
