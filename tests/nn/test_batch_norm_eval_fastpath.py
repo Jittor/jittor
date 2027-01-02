@@ -427,3 +427,4 @@ def test_eval_bypass_honors_hook_objects_selectors_and_dispatch_context(device):
         finally:
             norm._dispatch.dispatch_context = orig_ctx
         assert any(argc >= 6 for argc in seen), f"expected 6-arg eval dispatch call, saw {seen}"
+        assert 0 in seen, f"expected 0-arg eval coefficients dispatch_context call, saw {seen}"
