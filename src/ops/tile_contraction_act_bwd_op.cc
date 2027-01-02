@@ -49,7 +49,7 @@ TileContractionActBwdOp::TileContractionActBwdOp(Var* upstream, Var* saved, int 
     USER_CHECK(saved->dtype() == (act == Tile::Relu ? ns_uint8 : ns_float32))
         << "tile_contraction_act_bwd saved tensor dtype mismatch";
     set_flag(OpFlags::_cpu);
-#if defined(IS_CUDA) && !defined(IS_COREX)
+#if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)
     set_flag(OpFlags::_cuda);
 #endif
     set_flag(OpFlags::_manual_set_vnbb);

@@ -3,10 +3,6 @@
 #include "ops/tile_contraction_op.h"
 #include "ops/op_register.h"
 #include "runtime/cuda_fast_ops.h"
-#if defined(IS_ACL)
-#include "runtime/device.h"
-#include "runtime/dispatch_context.h"
-#endif
 #include "type/fp16_compute.h"
 #include <cmath>
 #include <limits>
@@ -175,14 +171,7 @@ TileContractionOp::TileContractionOp(vector<Var*>&& tensors, int mode, bool ta, 
         || is_effectively_trainable(bias)
         || is_effectively_trainable(residual);
     const bool need_grad = (mode <= Packed) && !backward && !runtime_flag_no_grad() && any_requires_grad;
-    bool is_acl_target = false;
-#if defined(IS_ACL)
-    if (need_grad && act != Identity) {
-        const auto target = query_dispatch_context(tensors);
-        is_acl_target = (target.backend == "acl" || target.backend == "acl_legacy");
-    }
-#endif
-    if (need_grad && act != Identity && !is_acl_target
+    if (need_grad && act != Identity
             && estimate_saved_fits_budget(a, b, offsets, mode, ta, tb, act,
                                           tile_contraction_save_preact_bytes)) {
         saved = create_output(nullptr, act == Relu ? ns_uint8 : ns_float32);

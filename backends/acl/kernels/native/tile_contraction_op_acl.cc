@@ -18,6 +18,7 @@
 #include "core/var.h"
 #include "mem/allocator.h"
 #include "ops/tile_contraction_op.h"
+#include "ops/tile_contraction_act_bwd_op.h"
 #include "acl_jittor.h"
 #include "acl_runtime.h"
 #include "acl_workspace.h"
@@ -521,6 +522,308 @@ bool try_run_ascendc_tile_act(
     return true;
 }
 
+using TileReluSaveLaunchFn = void (*)(
+    void *pre_ptr, void *out_ptr, void *mask_ptr,
+    uint64_t total, uint32_t bd, void *stream);
+
+std::string build_tile_relu_save_src(int pre_dt, int out_dt) {
+    const char *PT = tile_ctype(pre_dt);
+    const char *OT = tile_ctype(out_dt);
+    const int psz = tile_dsize(pre_dt);
+    const int osz = tile_dsize(out_dt);
+    const bool pre_narrow = (pre_dt != 0);
+    const bool out_narrow = (out_dt != 0);
+
+    std::string s;
+    s += "#include \"kernel_operator.h\"\n#include <acl/acl.h>\nusing namespace AscendC;\n\n";
+    s += "constexpr uint32_t CHUNK = 4096;\n\n";
+    s += "extern \"C\" __global__ __aicore__ void jt_tile_relu_save_kernel(\n";
+    s += "    GM_ADDR g_pre, GM_ADDR g_out, GM_ADDR g_mask, uint64_t total)\n{\n";
+    s += "    uint32_t blocks = GetBlockNum();\n";
+    s += "    uint32_t bid = GetBlockIdx();\n";
+    s += "    uint64_t n_chunks = (total + (uint64_t)CHUNK - 1ULL) / (uint64_t)CHUNK;\n";
+    s += "    if ((uint64_t)bid >= n_chunks) return;\n";
+    s += "    TPipe pipe;\n";
+    s += "    TBuf<QuePosition::VECCALC> b_x, b_y, b_t0, b_t1, b_z, b_o, b_m0, b_m1, b_mh, b_mu;\n";
+    s += "    pipe.InitBuffer(b_x, CHUNK * 4u);\n";
+    s += "    pipe.InitBuffer(b_y, CHUNK * 4u);\n";
+    s += "    pipe.InitBuffer(b_t0, CHUNK * 4u);\n";
+    s += "    pipe.InitBuffer(b_t1, CHUNK * 4u);\n";
+    s += "    pipe.InitBuffer(b_z, CHUNK * 4u);\n";
+    s += "    pipe.InitBuffer(b_o, CHUNK * 4u);\n";
+    s += "    pipe.InitBuffer(b_m0, 640u);\n";
+    s += "    pipe.InitBuffer(b_m1, 640u);\n";
+    s += "    pipe.InitBuffer(b_mh, CHUNK * 2u);\n";
+    s += "    pipe.InitBuffer(b_mu, CHUNK * 1u);\n";
+    s += "    LocalTensor<float> x_f = b_x.Get<float>();\n";
+    s += "    LocalTensor<float> y_f = b_y.Get<float>();\n";
+    s += "    LocalTensor<float> t0 = b_t0.Get<float>();\n";
+    s += "    LocalTensor<float> t1 = b_t1.Get<float>();\n";
+    s += "    LocalTensor<float> zero_f = b_z.Get<float>();\n";
+    s += "    LocalTensor<float> one_f = b_o.Get<float>();\n";
+    s += "    LocalTensor<uint8_t> m0 = b_m0.Get<uint8_t>();\n";
+    s += "    LocalTensor<uint8_t> m1 = b_m1.Get<uint8_t>();\n";
+    s += "    LocalTensor<half> mask_h = b_mh.Get<half>();\n";
+    s += "    LocalTensor<uint8_t> mask_u8 = b_mu.Get<uint8_t>();\n";
+    s += "    Duplicate(zero_f, 0.0f, CHUNK);\n";
+    s += "    Duplicate(one_f, 1.0f, CHUNK);\n";
+    if (pre_narrow) {
+        s += "    TBuf<QuePosition::VECCALC> b_pr;\n";
+        s += "    pipe.InitBuffer(b_pr, CHUNK * 2u);\n";
+        s += std::string("    LocalTensor<") + PT + "> pre_raw = b_pr.Get<" + PT + ">();\n";
+    }
+    if (out_narrow) {
+        s += "    TBuf<QuePosition::VECCALC> b_or;\n";
+        s += "    pipe.InitBuffer(b_or, CHUNK * 2u);\n";
+        s += std::string("    LocalTensor<") + OT + "> out_raw = b_or.Get<" + OT + ">();\n";
+    }
+    s += std::string("    GlobalTensor<") + PT + "> gm_pre;\n";
+    s += std::string("    GlobalTensor<") + OT + "> gm_out;\n";
+    s += "    GlobalTensor<uint8_t> gm_mask;\n";
+    s += std::string("    gm_pre.SetGlobalBuffer((__gm__ ") + PT + "*)g_pre);\n";
+    s += std::string("    gm_out.SetGlobalBuffer((__gm__ ") + OT + "*)g_out);\n";
+    s += "    gm_mask.SetGlobalBuffer((__gm__ uint8_t*)g_mask);\n";
+    s += "    PipeBarrier<PIPE_ALL>();\n\n";
+    s += "    for (uint64_t ci = (uint64_t)bid; ci < n_chunks; ci += (uint64_t)blocks) {\n";
+    s += "        uint64_t off = ci * (uint64_t)CHUNK;\n";
+    s += "        uint32_t cnt = (uint32_t)((total - off) < (uint64_t)CHUNK ? (total - off) : (uint64_t)CHUNK);\n";
+    s += "        uint32_t cnt_al = (cnt + 127u) & ~127u;\n";
+    s += "        DataCopyExtParams ep_p{1, cnt * " + std::to_string(psz) + "u, 0, 0, 0};\n";
+    s += "        DataCopyExtParams ep_o{1, cnt * " + std::to_string(osz) + "u, 0, 0, 0};\n";
+    s += "        DataCopyExtParams ep_m{1, cnt, 0, 0, 0};\n";
+    s += std::string("        DataCopyPadExtParams<") + PT + "> pp_p{false, 0, 0, 0};\n";
+    if (pre_narrow) {
+        s += "        DataCopyPad(pre_raw, gm_pre[off], ep_p, pp_p);\n";
+        s += "        PipeBarrier<PIPE_ALL>();\n";
+        s += "        Cast(x_f, pre_raw, RoundMode::CAST_NONE, cnt);\n";
+        s += "        PipeBarrier<PIPE_V>();\n";
+    } else {
+        s += "        DataCopyPad(x_f, gm_pre[off], ep_p, pp_p);\n";
+        s += "        PipeBarrier<PIPE_ALL>();\n";
+    }
+    s += "        Compare(m0, x_f, x_f, CMPMODE::EQ, cnt_al);\n";
+    s += "        Maxs(t0, x_f, 0.0f, cnt);\n";
+    s += "        Compare(m1, x_f, zero_f, CMPMODE::LE, cnt_al);\n";
+    s += "        PipeBarrier<PIPE_V>();\n";
+    s += "        Select(y_f, m0, t0, x_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, cnt_al);\n";
+    s += "        Select(t1, m1, zero_f, one_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, cnt_al);\n";
+    s += "        PipeBarrier<PIPE_V>();\n";
+    s += "        Cast(mask_h, t1, RoundMode::CAST_RINT, cnt_al);\n";
+    s += "        PipeBarrier<PIPE_V>();\n";
+    s += "        Cast(mask_u8, mask_h, RoundMode::CAST_RINT, cnt_al);\n";
+    if (out_narrow) {
+        s += "        Cast(out_raw, y_f, RoundMode::CAST_RINT, cnt);\n";
+        s += "        PipeBarrier<PIPE_ALL>();\n";
+        s += "        DataCopyPad(gm_out[off], out_raw, ep_o);\n";
+    } else {
+        s += "        PipeBarrier<PIPE_ALL>();\n";
+        s += "        DataCopyPad(gm_out[off], y_f, ep_o);\n";
+    }
+    s += "        DataCopyPad(gm_mask[off], mask_u8, ep_m);\n";
+    s += "        PipeBarrier<PIPE_ALL>();\n";
+    s += "    }\n}\n\n";
+    s += "extern \"C\" void jt_tile_relu_save_launch(void* pre, void* out, void* mask, uint64_t total, uint32_t bd, void* stream)\n{\n";
+    s += "    jt_tile_relu_save_kernel<<<bd, nullptr, (aclrtStream)stream>>>((GM_ADDR)pre, (GM_ADDR)out, (GM_ADDR)mask, total);\n}\n";
+    return s;
+}
+
+TileReluSaveLaunchFn get_tile_relu_save_kernel(int pre_dt, int out_dt) {
+    static TileReluSaveLaunchFn cache[9] = {};
+    static bool tried[9] = {};
+    const int key = pre_dt * 3 + out_dt;
+    if (!tried[key]) {
+        tried[key] = true;
+        static const char *dnames[3] = {"f32", "f16", "bf16"};
+        std::string tag = std::string("acl_tile_relu_save_") + dnames[pre_dt] + "_to_" + dnames[out_dt];
+        std::string code = build_tile_relu_save_src(pre_dt, out_dt);
+        cache[key] = reinterpret_cast<TileReluSaveLaunchFn>(
+            acl_compile_ascendc_kernel(tag, code, "jt_tile_relu_save_launch"));
+    }
+    return cache[key];
+}
+
+bool try_run_ascendc_relu_save(
+    void *pre_ptr, void *out_ptr, void *mask_ptr,
+    int64_t total, aclDataType pre_acl_dt, aclDataType out_acl_dt) {
+    if (total <= 0) return true;
+    const int pre_dt = tile_acl_dt_code(pre_acl_dt);
+    const int out_dt = tile_acl_dt_code(out_acl_dt);
+    if (pre_dt < 0 || out_dt < 0) return false;
+    auto launcher = get_tile_relu_save_kernel(pre_dt, out_dt);
+    if (!launcher) return false;
+    const int ncores = std::max(1, acl_ascendc_vector_cores());
+    const uint64_t n_chunks = (static_cast<uint64_t>(total) + 4095ULL) / 4096ULL;
+    const uint32_t bd = static_cast<uint32_t>(
+        std::max<uint64_t>(1, std::min<uint64_t>(static_cast<uint64_t>(ncores), n_chunks)));
+    launcher(pre_ptr, out_ptr, mask_ptr, static_cast<uint64_t>(total), bd, aclstream);
+    acl_ascendc_maybe_sync();
+    return true;
+}
+
+std::string build_tile_relu_mask_bwd_src(int out_dt) {
+    const char *OT = tile_ctype(out_dt);
+    const int osz = tile_dsize(out_dt);
+    const bool out_narrow = (out_dt != 0);
+
+    std::string s;
+    s += "#include \"kernel_operator.h\"\n#include <acl/acl.h>\nusing namespace AscendC;\n\n";
+    s += "constexpr uint32_t CHUNK = 4096;\n\n";
+    s += "extern \"C\" __global__ __aicore__ void jt_tile_relu_mask_bwd_kernel(\n";
+    s += "    GM_ADDR g_mask, GM_ADDR g_up, GM_ADDR g_out, uint64_t total)\n{\n";
+    s += "    uint32_t blocks = GetBlockNum();\n";
+    s += "    uint32_t bid = GetBlockIdx();\n";
+    s += "    uint64_t n_chunks = (total + (uint64_t)CHUNK - 1ULL) / (uint64_t)CHUNK;\n";
+    s += "    if ((uint64_t)bid >= n_chunks) return;\n";
+    s += "    TPipe pipe;\n";
+    s += "    TBuf<QuePosition::VECCALC> b_u, b_y, b_z, b_mr, b_mh, b_mf, b_mb;\n";
+    s += "    pipe.InitBuffer(b_u, CHUNK * 4u);\n";
+    s += "    pipe.InitBuffer(b_y, CHUNK * 4u);\n";
+    s += "    pipe.InitBuffer(b_z, CHUNK * 4u);\n";
+    s += "    pipe.InitBuffer(b_mr, CHUNK * 1u);\n";
+    s += "    pipe.InitBuffer(b_mh, CHUNK * 2u);\n";
+    s += "    pipe.InitBuffer(b_mf, CHUNK * 4u);\n";
+    s += "    pipe.InitBuffer(b_mb, 640u);\n";
+    s += "    LocalTensor<float> u_f = b_u.Get<float>();\n";
+    s += "    LocalTensor<float> y_f = b_y.Get<float>();\n";
+    s += "    LocalTensor<float> zero_f = b_z.Get<float>();\n";
+    s += "    LocalTensor<uint8_t> m_raw = b_mr.Get<uint8_t>();\n";
+    s += "    LocalTensor<half> m_h = b_mh.Get<half>();\n";
+    s += "    LocalTensor<float> m_f = b_mf.Get<float>();\n";
+    s += "    LocalTensor<uint8_t> m_bit = b_mb.Get<uint8_t>();\n";
+    s += "    Duplicate(zero_f, 0.0f, CHUNK);\n";
+    if (out_narrow) {
+        s += "    TBuf<QuePosition::VECCALC> b_ur, b_or;\n";
+        s += "    pipe.InitBuffer(b_ur, CHUNK * 2u);\n";
+        s += "    pipe.InitBuffer(b_or, CHUNK * 2u);\n";
+        s += std::string("    LocalTensor<") + OT + "> up_raw = b_ur.Get<" + OT + ">();\n";
+        s += std::string("    LocalTensor<") + OT + "> out_raw = b_or.Get<" + OT + ">();\n";
+    }
+    s += "    GlobalTensor<uint8_t> gm_mask;\n";
+    s += std::string("    GlobalTensor<") + OT + "> gm_up, gm_out;\n";
+    s += "    gm_mask.SetGlobalBuffer((__gm__ uint8_t*)g_mask);\n";
+    s += std::string("    gm_up.SetGlobalBuffer((__gm__ ") + OT + "*)g_up);\n";
+    s += std::string("    gm_out.SetGlobalBuffer((__gm__ ") + OT + "*)g_out);\n";
+    s += "    PipeBarrier<PIPE_ALL>();\n\n";
+    s += "    for (uint64_t ci = (uint64_t)bid; ci < n_chunks; ci += (uint64_t)blocks) {\n";
+    s += "        uint64_t off = ci * (uint64_t)CHUNK;\n";
+    s += "        uint32_t cnt = (uint32_t)((total - off) < (uint64_t)CHUNK ? (total - off) : (uint64_t)CHUNK);\n";
+    s += "        uint32_t cnt_al = (cnt + 127u) & ~127u;\n";
+    s += "        DataCopyExtParams ep_m{1, cnt, 0, 0, 0};\n";
+    s += "        DataCopyExtParams ep_o{1, cnt * " + std::to_string(osz) + "u, 0, 0, 0};\n";
+    s += "        DataCopyPadExtParams<uint8_t> pp_m{false, 0, 0, 0};\n";
+    s += std::string("        DataCopyPadExtParams<") + OT + "> pp_o{false, 0, 0, 0};\n";
+    s += "        DataCopyPad(m_raw, gm_mask[off], ep_m, pp_m);\n";
+    if (out_narrow) {
+        s += "        DataCopyPad(up_raw, gm_up[off], ep_o, pp_o);\n";
+    } else {
+        s += "        DataCopyPad(u_f, gm_up[off], ep_o, pp_o);\n";
+    }
+    s += "        PipeBarrier<PIPE_ALL>();\n";
+    if (out_narrow) {
+        s += "        Cast(u_f, up_raw, RoundMode::CAST_NONE, cnt);\n";
+    }
+    s += "        Cast(m_h, m_raw, RoundMode::CAST_NONE, cnt_al);\n";
+    s += "        PipeBarrier<PIPE_V>();\n";
+    s += "        Cast(m_f, m_h, RoundMode::CAST_NONE, cnt_al);\n";
+    s += "        PipeBarrier<PIPE_V>();\n";
+    s += "        CompareScalar(m_bit, m_f, 0.0f, CMPMODE::NE, cnt_al);\n";
+    s += "        PipeBarrier<PIPE_V>();\n";
+    s += "        Select(y_f, m_bit, u_f, zero_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, cnt_al);\n";
+    if (out_narrow) {
+        s += "        PipeBarrier<PIPE_V>();\n";
+        s += "        Cast(out_raw, y_f, RoundMode::CAST_RINT, cnt);\n";
+        s += "        PipeBarrier<PIPE_ALL>();\n";
+        s += "        DataCopyPad(gm_out[off], out_raw, ep_o);\n";
+    } else {
+        s += "        PipeBarrier<PIPE_ALL>();\n";
+        s += "        DataCopyPad(gm_out[off], y_f, ep_o);\n";
+    }
+    s += "        PipeBarrier<PIPE_ALL>();\n";
+    s += "    }\n}\n\n";
+    s += "extern \"C\" void jt_tile_relu_mask_bwd_launch(void* mask, void* up, void* out, uint64_t total, uint32_t bd, void* stream)\n{\n";
+    s += "    jt_tile_relu_mask_bwd_kernel<<<bd, nullptr, (aclrtStream)stream>>>((GM_ADDR)mask, (GM_ADDR)up, (GM_ADDR)out, total);\n}\n";
+    return s;
+}
+
+TileActLaunchFn get_tile_relu_mask_bwd_kernel(int out_dt) {
+    static TileActLaunchFn cache[3] = {};
+    static bool tried[3] = {};
+    if (!tried[out_dt]) {
+        tried[out_dt] = true;
+        static const char *dnames[3] = {"f32", "f16", "bf16"};
+        std::string tag = std::string("acl_tile_relu_mask_bwd_") + dnames[out_dt];
+        std::string code = build_tile_relu_mask_bwd_src(out_dt);
+        cache[out_dt] = reinterpret_cast<TileActLaunchFn>(
+            acl_compile_ascendc_kernel(tag, code, "jt_tile_relu_mask_bwd_launch"));
+    }
+    return cache[out_dt];
+}
+
+bool try_run_ascendc_relu_mask_bwd(
+    void *mask_ptr, void *up_ptr, void *out_ptr,
+    int64_t total, aclDataType out_acl_dt) {
+    if (total <= 0) return true;
+    const int out_dt = tile_acl_dt_code(out_acl_dt);
+    if (out_dt < 0) return false;
+    auto launcher = get_tile_relu_mask_bwd_kernel(out_dt);
+    if (!launcher) return false;
+    const int ncores = std::max(1, acl_ascendc_vector_cores());
+    const uint64_t n_chunks = (static_cast<uint64_t>(total) + 4095ULL) / 4096ULL;
+    const uint32_t bd = static_cast<uint32_t>(
+        std::max<uint64_t>(1, std::min<uint64_t>(static_cast<uint64_t>(ncores), n_chunks)));
+    launcher(mask_ptr, up_ptr, out_ptr, static_cast<uint64_t>(total), bd, aclstream);
+    acl_ascendc_maybe_sync();
+    return true;
+}
+
+void save_acl_relu_mask_aclnn(void *pre_ptr, aclDataType pre_dt, void *mask_ptr,
+                              int64_t total, Allocator *alloc) {
+    std::vector<int64_t> shape{total};
+    ScopedDeviceScratch le_sc, not_le_sc;
+    le_sc.init(alloc, static_cast<size_t>(total), "ReluSave.le");
+    not_le_sc.init(alloc, static_cast<size_t>(total), "ReluSave.not_le");
+    TensorGuard pre_t(make_contig_tensor(shape, pre_ptr, pre_dt));
+    TensorGuard le_t(make_contig_tensor(shape, le_sc.ptr, ACL_BOOL));
+    TensorGuard not_le_t(make_contig_tensor(shape, not_le_sc.ptr, ACL_BOOL));
+    TensorGuard mask_t(make_contig_tensor(shape, mask_ptr, ACL_UINT8));
+    float zero_val = 0.0f;
+    ScalarGuard zero_s(aclCreateScalar(&zero_val, ACL_FLOAT));
+    uint64_t ws = 0;
+    aclOpExecutor *exec = nullptr;
+    exec_aclnn(aclnnLeScalarGetWorkspaceSize(pre_t.t, zero_s.s, le_t.t, &ws, &exec),
+               ws, exec, aclnnLeScalar, "ReluMaskLeScalar");
+    ws = 0; exec = nullptr;
+    exec_aclnn(aclnnLogicalNotGetWorkspaceSize(le_t.t, not_le_t.t, &ws, &exec),
+               ws, exec, aclnnLogicalNot, "ReluMaskLogicalNot");
+    ws = 0; exec = nullptr;
+    exec_aclnn(aclnnCastGetWorkspaceSize(not_le_t.t, ACL_UINT8, mask_t.t, &ws, &exec),
+               ws, exec, aclnnCast, "ReluMaskCastU8");
+}
+
+void run_relu_mask_bwd_aclnn(void *mask_ptr, void *up_ptr, void *out_ptr,
+                             int64_t total, aclDataType dt, size_t elem_bytes,
+                             Allocator *alloc) {
+    std::vector<int64_t> shape{total};
+    ScopedDeviceScratch cond_sc, zbuf_sc;
+    cond_sc.init(alloc, static_cast<size_t>(total), "ReluBwd.cond");
+    zbuf_sc.init(alloc, elem_bytes, "ReluBwd.zero");
+    zero_device_buf(zbuf_sc.ptr, elem_bytes, "ReluBwd.zero");
+    TensorGuard mask_t(make_contig_tensor(shape, mask_ptr, ACL_UINT8));
+    TensorGuard cond_t(make_contig_tensor(shape, cond_sc.ptr, ACL_BOOL));
+    TensorGuard up_t(make_contig_tensor(shape, up_ptr, dt));
+    TensorGuard zero_t(make_contig_tensor({1}, zbuf_sc.ptr, dt));
+    TensorGuard out_t(make_contig_tensor(shape, out_ptr, dt));
+    uint8_t zero_u8 = 0;
+    ScalarGuard zero_s(aclCreateScalar(&zero_u8, ACL_UINT8));
+    uint64_t ws = 0;
+    aclOpExecutor *exec = nullptr;
+    exec_aclnn(aclnnNeScalarGetWorkspaceSize(mask_t.t, zero_s.s, cond_t.t, &ws, &exec),
+               ws, exec, aclnnNeScalar, "ReluMaskBwdNeScalar");
+    ws = 0; exec = nullptr;
+    exec_aclnn(aclnnSWhereGetWorkspaceSize(cond_t.t, up_t.t, zero_t.t, out_t.t, &ws, &exec),
+               ws, exec, aclnnSWhere, "ReluMaskBwdSWhere");
+}
+
 int8_t &gmm_packed_cap(int dt_code, bool tb, bool has_bias, int act) {
     static int8_t table[3 * 2 * 2 * 4] = {};
     int idx = (((dt_code * 2 + (tb ? 1 : 0)) * 2 + (has_bias ? 1 : 0)) * 4) + act;
@@ -686,8 +989,6 @@ aclnnStatus try_grouped_matmul(
 
 void exec_acl_tile_contraction(Op *op) {
     auto *p = static_cast<Tile *>(op);
-    USER_CHECK(!p->saved)
-        << "tile_contraction(acl): saved preactivation output is not supported on ACL";
     if (!p->y->num) return;
 
     Allocator *alloc = runtime_executor().allocator;
@@ -698,6 +999,10 @@ void exec_acl_tile_contraction(Op *op) {
     if (!p->y->mem_ptr) {
         INTERNAL_ASSERT(p->y->alloc(alloc))
             << "tile_contraction(acl): output allocation failed";
+    }
+    if (p->saved && !p->saved->mem_ptr && p->saved->num > 0) {
+        INTERNAL_ASSERT(p->saved->alloc(alloc))
+            << "tile_contraction(acl): saved preactivation allocation failed";
     }
 
     const NanoString dt_ns = p->a->dtype();
@@ -849,7 +1154,7 @@ void exec_acl_tile_contraction(Op *op) {
         }
         const bool use_tb_desc = p->tb && !bt_sc.ptr;
 
-        const bool can_try_fused_act = !up_ptr && (p->act == Tile::Identity || dt == ACL_FLOAT);
+        const bool can_try_fused_act = !up_ptr && !p->saved && (p->act == Tile::Identity || dt == ACL_FLOAT);
         if (can_try_fused_act && p->k > 0) {
             const bool allow_probe = (pk_dt_code < 0)
                 || (gmm_packed_cap(pk_dt_code, use_tb_desc, has_bias, p->act) >= 0);
@@ -879,8 +1184,10 @@ void exec_acl_tile_contraction(Op *op) {
 
         const int64_t total = p->m * p->n;
         ScopedDeviceScratch pre_sc;
-        void *pre_ptr = p->y->mem_ptr;
-        if (up_ptr && p->y->mem_ptr == up_ptr) {
+        void *pre_ptr = (p->saved && p->act != Tile::Relu && dt == ACL_FLOAT)
+            ? p->saved->mem_ptr
+            : p->y->mem_ptr;
+        if (up_ptr && pre_ptr == up_ptr) {
             pre_sc.init(alloc, static_cast<size_t>(total) * elem_bytes, "Packed.pre");
             pre_ptr = pre_sc.ptr;
         }
@@ -924,6 +1231,22 @@ void exec_acl_tile_contraction(Op *op) {
             }
             return;
         }
+        if (p->saved && p->act == Tile::Relu) {
+            if (try_run_ascendc_relu_save(pre_ptr, p->y->mem_ptr, p->saved->mem_ptr, total, dt, dt)) {
+                return;
+            }
+            save_acl_relu_mask_aclnn(pre_ptr, dt, p->saved->mem_ptr, total, alloc);
+        } else if (p->saved && p->act != Tile::Relu && dt != ACL_FLOAT) {
+            cast_buffer(pre_ptr, dt, p->saved->mem_ptr, ACL_FLOAT, total);
+            if (try_run_ascendc_tile_act(p->saved->mem_ptr, nullptr, p->y->mem_ptr, total, ACL_FLOAT, dt, p->act)) {
+                return;
+            }
+            ScopedDeviceScratch out32;
+            out32.init(alloc, static_cast<size_t>(total) * sizeof(float), "Packed.out32");
+            run_activation_op(p->saved->mem_ptr, nullptr, out32.ptr, total, ACL_FLOAT, p->act);
+            cast_buffer(out32.ptr, ACL_FLOAT, p->y->mem_ptr, dt, total);
+            return;
+        }
         if (try_run_ascendc_tile_act(pre_ptr, up_ptr, p->y->mem_ptr, total, dt, dt, p->act)) {
             return;
         }
@@ -963,7 +1286,8 @@ void exec_acl_tile_contraction(Op *op) {
 
     const bool has_epilogue = (bias_ptr != nullptr) || (res_ptr != nullptr)
                               || (p->act != Tile::Identity) || (up_ptr != nullptr);
-    void *pre_ptr = p->y->mem_ptr;
+    const bool save_f32_direct = (p->saved != nullptr && p->act != Tile::Relu);
+    void *pre_ptr = (save_f32_direct && dt == ACL_FLOAT) ? p->saved->mem_ptr : p->y->mem_ptr;
     ScopedDeviceScratch pre_sc;
     if (has_epilogue && (pre_ptr == res_ptr || pre_ptr == up_ptr)) {
         pre_sc.init(alloc, static_cast<size_t>(total) * elem_bytes, "Dense.pre");
@@ -971,11 +1295,19 @@ void exec_acl_tile_contraction(Op *op) {
     }
 
     ScopedDeviceScratch pre32;
+    void *pre32_ptr = (save_f32_direct && dt != ACL_FLOAT) ? p->saved->mem_ptr : nullptr;
+    auto ensure_pre32_ptr = [&]() -> void * {
+        if (!pre32_ptr) {
+            pre32.init(alloc, static_cast<size_t>(total) * sizeof(float), "Dense.pre32");
+            pre32_ptr = pre32.ptr;
+        }
+        return pre32_ptr;
+    };
     bool pre32_ready = false;
     if (p->k == 0) {
         if (has_epilogue && dt != ACL_FLOAT) {
-            pre32.init(alloc, static_cast<size_t>(total) * sizeof(float), "Dense.pre32");
-            zero_device_buf(pre32.ptr, static_cast<size_t>(total) * sizeof(float), "Dense.k0.f32");
+            void *p32 = ensure_pre32_ptr();
+            zero_device_buf(p32, static_cast<size_t>(total) * sizeof(float), "Dense.k0.f32");
             pre32_ready = true;
         } else {
             zero_device_buf(pre_ptr, static_cast<size_t>(total) * elem_bytes, "Dense.k0");
@@ -993,8 +1325,8 @@ void exec_acl_tile_contraction(Op *op) {
         // When half/bf16 has a fused epilogue, accumulate directly to FP32 output
         // from Cube L0C FixPipe (no intermediate BF16 rounding before bias/res/ReLU).
         if (has_epilogue && dt != ACL_FLOAT) {
-            pre32.init(alloc, static_cast<size_t>(total) * sizeof(float), "Dense.pre32");
-            TensorGuard o32_t(make_contig_tensor(out_shape, pre32.ptr, ACL_FLOAT));
+            void *p32 = ensure_pre32_ptr();
+            TensorGuard o32_t(make_contig_tensor(out_shape, p32, ACL_FLOAT));
             uint64_t ws = 0;
             aclOpExecutor *exec = nullptr;
             aclnnStatus st = batched
@@ -1024,35 +1356,99 @@ void exec_acl_tile_contraction(Op *op) {
     if (dt == ACL_FLOAT) {
         if (bias_ptr) add_inplace(out_shape, pre_ptr, {p->n}, bias_ptr, ACL_FLOAT);
         if (res_ptr)  add_inplace(out_shape, pre_ptr, out_shape, res_ptr, ACL_FLOAT);
+        if (p->saved && p->act == Tile::Relu) {
+            if (try_run_ascendc_relu_save(pre_ptr, p->y->mem_ptr, p->saved->mem_ptr, total, ACL_FLOAT, ACL_FLOAT)) {
+                return;
+            }
+            save_acl_relu_mask_aclnn(pre_ptr, ACL_FLOAT, p->saved->mem_ptr, total, alloc);
+        }
         run_activation_op(pre_ptr, up_ptr, p->y->mem_ptr, total, ACL_FLOAT, p->act);
     } else {
         ScopedDeviceScratch bias32, res32, up32, out32;
         const size_t f32_bytes = static_cast<size_t>(total) * sizeof(float);
+        void *p32 = ensure_pre32_ptr();
         if (!pre32_ready) {
-            if (!pre32.ptr) pre32.init(alloc, f32_bytes, "Dense.pre32");
-            cast_buffer(pre_ptr, dt, pre32.ptr, ACL_FLOAT, total);
+            cast_buffer(pre_ptr, dt, p32, ACL_FLOAT, total);
         }
         if (bias_ptr) {
             bias32.init(alloc, static_cast<size_t>(p->n) * sizeof(float), "Dense.bias32");
             cast_buffer(bias_ptr, dt, bias32.ptr, ACL_FLOAT, p->n);
-            add_inplace(out_shape, pre32.ptr, {p->n}, bias32.ptr, ACL_FLOAT);
+            add_inplace(out_shape, p32, {p->n}, bias32.ptr, ACL_FLOAT);
         }
         if (res_ptr) {
             res32.init(alloc, f32_bytes, "Dense.res32");
             cast_buffer(res_ptr, dt, res32.ptr, ACL_FLOAT, total);
-            add_inplace(out_shape, pre32.ptr, out_shape, res32.ptr, ACL_FLOAT);
+            add_inplace(out_shape, p32, out_shape, res32.ptr, ACL_FLOAT);
         }
         if (p->act == Tile::Identity && !up_ptr) {
-            cast_buffer(pre32.ptr, ACL_FLOAT, p->y->mem_ptr, dt, total);
-        } else if (!try_run_ascendc_tile_act(pre32.ptr, up_ptr, p->y->mem_ptr, total, ACL_FLOAT, dt, p->act)) {
+            cast_buffer(p32, ACL_FLOAT, p->y->mem_ptr, dt, total);
+        } else if (p->saved && p->act == Tile::Relu) {
+            if (try_run_ascendc_relu_save(p32, p->y->mem_ptr, p->saved->mem_ptr, total, ACL_FLOAT, dt)) {
+                return;
+            }
+            save_acl_relu_mask_aclnn(p32, ACL_FLOAT, p->saved->mem_ptr, total, alloc);
+            if (!try_run_ascendc_tile_act(p32, nullptr, p->y->mem_ptr, total, ACL_FLOAT, dt, p->act)) {
+                out32.init(alloc, f32_bytes, "Dense.out32");
+                run_activation_op(p32, nullptr, out32.ptr, total, ACL_FLOAT, p->act);
+                cast_buffer(out32.ptr, ACL_FLOAT, p->y->mem_ptr, dt, total);
+            }
+        } else if (!try_run_ascendc_tile_act(p32, up_ptr, p->y->mem_ptr, total, ACL_FLOAT, dt, p->act)) {
             out32.init(alloc, f32_bytes, "Dense.out32");
             if (up_ptr) {
                 up32.init(alloc, f32_bytes, "Dense.up32");
                 cast_buffer(up_ptr, dt, up32.ptr, ACL_FLOAT, total);
             }
-            run_activation_op(pre32.ptr, up32.ptr, out32.ptr, total, ACL_FLOAT, p->act);
+            run_activation_op(p32, up32.ptr, out32.ptr, total, ACL_FLOAT, p->act);
             cast_buffer(out32.ptr, ACL_FLOAT, p->y->mem_ptr, dt, total);
         }
+    }
+}
+
+void exec_acl_tile_contraction_act_bwd(Op *op) {
+    auto *p = static_cast<TileContractionActBwdOp *>(op);
+    const int64_t total = p->dpre->num;
+    if (total <= 0) return;
+
+    Allocator *alloc = runtime_executor().allocator;
+    for (auto *in : p->inputs()) {
+        ASSERT(in->mem_ptr || in->num == 0)
+            << "tile_contraction_act_bwd(acl): input not allocated: " << in;
+    }
+    if (!p->dpre->mem_ptr) {
+        INTERNAL_ASSERT(p->dpre->alloc(alloc))
+            << "tile_contraction_act_bwd(acl): output allocation failed";
+    }
+
+    const NanoString dt_ns = p->upstream->dtype();
+    const aclDataType dt = get_dtype(dt_ns);
+    const size_t elem_bytes = dt_ns.dsize();
+
+    ScopedDeviceScratch up_sc, saved_sc;
+    void *up_ptr = ensure_contiguous(p->upstream, up_sc, alloc, "ActBwd.upstream");
+    void *saved_ptr = ensure_contiguous(p->saved, saved_sc, alloc, "ActBwd.saved");
+
+    if (p->act == Tile::Relu) {
+        if (try_run_ascendc_relu_mask_bwd(saved_ptr, up_ptr, p->dpre->mem_ptr, total, dt)) {
+            return;
+        }
+        run_relu_mask_bwd_aclnn(saved_ptr, up_ptr, p->dpre->mem_ptr, total, dt, elem_bytes, alloc);
+        return;
+    }
+
+    // GELU / SiLU: saved is float32 preactivation, upstream/dpre are float32/float16/bfloat16.
+    if (try_run_ascendc_tile_act(saved_ptr, up_ptr, p->dpre->mem_ptr, total, ACL_FLOAT, dt, p->act)) {
+        return;
+    }
+    if (dt == ACL_FLOAT) {
+        run_activation_op(saved_ptr, up_ptr, p->dpre->mem_ptr, total, ACL_FLOAT, p->act);
+    } else {
+        ScopedDeviceScratch up32, out32;
+        const size_t f32_bytes = static_cast<size_t>(total) * sizeof(float);
+        up32.init(alloc, f32_bytes, "ActBwd.up32");
+        out32.init(alloc, f32_bytes, "ActBwd.out32");
+        cast_buffer(up_ptr, dt, up32.ptr, ACL_FLOAT, total);
+        run_activation_op(saved_ptr, up32.ptr, out32.ptr, total, ACL_FLOAT, p->act);
+        cast_buffer(out32.ptr, ACL_FLOAT, p->dpre->mem_ptr, dt, total);
     }
 }
 

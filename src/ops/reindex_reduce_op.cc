@@ -12,17 +12,23 @@
 #include "ops/composite/index_bounds.h"
 #ifndef JIT
 #include "ops/reindex_op.h"
+#include "ops/unary_op.h"
+#include "runtime/backend.h"
 #endif
 
 namespace jittor {
 
 #ifndef JIT
+EXTERN_LIB int amp_reg;
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 static auto make_reindex = op_constructor<VarPtr, Var*, NanoVector, vector<string>&&, float64, vector<string>&&, vector<Var*>&&>("reindex");
 static auto make_reindex_reduce = op_constructor<VarPtr, Var*, NanoString, NanoVector, vector<string>&&, vector<string>&&, vector<Var*>&&>("reindex_reduce");
 static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
 static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
 static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
 static auto make_number = op_constructor<VarPtr, float, Var*>("number");
+static auto make_broadcast_to_var = op_constructor<VarPtr, Var*, Var*, NanoVector>("broadcast_to");
+static auto make_array = op_constructor<VarPtr, const void*, NanoVector, NanoString>("array");
 
 
 ReindexReduceOp::ReindexReduceOp(Var* y, NanoString op, NanoVector shape, vector<string>&& indexes, vector<string>&& overflow_conditions, vector<Var*>&& extras)
@@ -33,16 +39,108 @@ ReindexReduceOp::ReindexReduceOp(Var* y, NanoString op, NanoVector shape, vector
     if (op.get(NanoString::_no_need_back_in))
         set_flag(OpFlags::_manual_set_vnbb);
     ns = op;
-    USER_CHECK((ns.is_binary() && ns!=ns_mean) || ns == ns_void)
-        << "reindex_reduce requires a binary reduction other than mean, got" << ns;
+    USER_CHECK(ns.is_binary() || ns == ns_void)
+        << "reindex_reduce requires a binary reduction or void, got" << ns;
+    const auto& policy = backend_ops(construction_target_backend(y)).execution;
+    const bool widen_f32 = !policy.native_low_precision_reduction && !(amp_reg & 32)
+        && (y->dtype() == ns_float16 || y->dtype() == ns_bfloat16);
+    if (ns == ns_mean) {
+        NanoString out_dt = (y->dtype() == ns_bool)
+            ? ns_float32
+            : reduce_dtype_infer(ns_mean, y->ns, policy.preserve_reduction_dtype);
+        NanoString count_dt = (out_dt == ns_float64 || out_dt == ns_complex128)
+            ? ns_float64
+            : ns_float32;
+        NanoString acc_dt = widen_f32 ? ns_float32 : out_dt;
+        VarPtr y_in = (y->dtype() == acc_dt) ? VarPtr(y) : make_unary(y, acc_dt);
+        VarPtr sum = make_reindex_reduce(
+            y_in, ns_add, this->shape, clone(this->indexes),
+            clone(this->overflow_conditions), clone(this->extras));
+        VarPtr one;
+        if (count_dt == ns_float64) {
+            double one_val = 1.0;
+            one = make_array(&one_val, {}, ns_float64);
+        } else {
+            float one_val = 1.0f;
+            one = make_array(&one_val, {}, ns_float32);
+        }
+        one->device_id = y->device_id;
+        if (y->placement.explicit_backend) one->placement = y->placement;
+        one->set_stop_grad();
+        VarPtr ones = make_broadcast_to_var(one, y, NanoVector());
+        ones->set_stop_grad();
+        VarPtr count = make_reindex_reduce(
+            ones, ns_add, this->shape, clone(this->indexes),
+            clone(this->overflow_conditions), clone(this->extras));
+        count->set_stop_grad();
+        VarPtr one_c = make_number(1.0f, count);
+        one_c->set_stop_grad();
+        VarPtr safe_count = make_binary(count, one_c, ns_maximum);
+        safe_count->set_stop_grad();
+        VarPtr res = make_binary(sum, safe_count, ns_divide);
+        if (res->dtype() != out_dt) res = make_unary(res, out_dt);
+        forward(res);
+        return;
+    }
+    if (ns == ns_add && widen_f32) {
+        widen_add_f32 = true;
+        set_flag(OpFlags::_has_gopt);
+    }
     x = create_output(nullptr, y->dtype());
-    for (auto e : extras) {
+    for (auto e : this->extras) {
         if (e->shape != y->shape) {
             e->set_flag(VarFlags::_stop_fuse);
         }
         if (op.get(NanoString::_no_need_back_in))
             e->set_flag(VarFlags::_needed_by_backward);
     }
+}
+
+void ReindexReduceOp::graph_optimize() {
+    if (!widen_add_f32 || ns != ns_add) return;
+    widen_add_f32 = false;
+    if (!y || !x || x->is_finished()
+            || (y->dtype() != ns_float16 && y->dtype() != ns_bfloat16))
+        return;
+    for (const auto& edge : _inputs)
+        if (edge.is_control()) return;
+    const bool was_stopped = is_stop_grad() || x->is_stop_grad();
+    const auto op_amp = flag(OpFlags::_prefer_32, OpFlags::_amp_nbits);
+    struct ScopedNoGrad {
+        bool& flag;
+        bool prev;
+        ScopedNoGrad(bool target) : flag(runtime_flag_no_grad()), prev(flag) {
+            flag = target;
+        }
+        ~ScopedNoGrad() { flag = prev; }
+    } no_grad_guard(was_stopped);
+
+    VarPtr y_f32 = make_unary(y, ns_float32);
+    auto* cast_in_op = static_cast<UnaryOp*>(y_f32->input());
+    cast_in_op->set_flag(OpFlags::_prefer_32, op_amp, OpFlags::_amp_nbits);
+
+    VarPtr acc = make_reindex_reduce(
+        y_f32, ns, shape, clone(indexes), clone(overflow_conditions), clone(extras));
+    auto* rrop = static_cast<ReindexReduceOp*>(acc->input());
+    rrop->set_flag(OpFlags::_prefer_32, op_amp, OpFlags::_amp_nbits);
+    rrop->wrap_neg = wrap_neg;
+    rrop->check_bounds = check_bounds;
+
+    VarPtr out_cast = make_unary(acc, x->dtype());
+    auto* cast_out_op = static_cast<UnaryOp*>(out_cast->input());
+    cast_out_op->set_flag(OpFlags::_prefer_32, op_amp, OpFlags::_amp_nbits);
+
+    cast_out_op->y = x;
+    x->set_inputs({cast_out_op});
+    out_cast->release_inputs();
+    cast_out_op->_outputs[0].index = 0;
+
+    if (!saved_storage_versions.empty()) {
+        for (const auto& sv : saved_storage_versions)
+            rrop->saved_storage_versions.push_back(sv);
+        saved_storage_versions.clear();
+    }
+    release_inputs();
 }
 
 VarPtr ReindexReduceOp::grad(Var* out, Var* dout, Var* v, int v_index) {

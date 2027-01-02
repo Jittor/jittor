@@ -6,7 +6,7 @@
 namespace jittor {
 
 struct TileContractionActBwdOp : Op {
-#if !defined(IS_CUDA) || defined(IS_COREX)
+#if (!defined(IS_CUDA) || defined(IS_COREX)) && !defined(IS_ACL)
     static constexpr uint32 backend_mask = OpBackendCpu;
 #endif
     Var *upstream, *saved, *dpre;

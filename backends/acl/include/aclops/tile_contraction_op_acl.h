@@ -8,4 +8,5 @@
 namespace jittor {
 struct Op;
 void exec_acl_tile_contraction(Op *op);
+void exec_acl_tile_contraction_act_bwd(Op *op);
 } // namespace jittor

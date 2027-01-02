@@ -19,6 +19,7 @@ struct ReindexReduceOp : Op {
     vector<Var*> extras;
     bool wrap_neg = false;
     bool check_bounds = false;
+    bool widen_add_f32 = false;
     /**
     Reindex Reduce Operator is a many-to-one map operator.
     It performs equivalent Python-pseudo implementation below::
@@ -98,6 +99,7 @@ struct ReindexReduceOp : Op {
     }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     void infer_shape() override;
+    void graph_optimize() override;
     DECLARE_jit_run;
 };
 
