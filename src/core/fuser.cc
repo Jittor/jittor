@@ -1361,7 +1361,7 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
 
                     father[ge] = gr;
                     group_size[gr] = merged_size;
-                    half_union[gr] |= half_union[ge] | (ge_has_half ? 1 : 0);
+                    half_union[gr] |= half_union[ge] | (ge_has_half ? 1 : 0) | 4;
                     if (gm_head[ge] >= 0) {
                         if (gm_tail[gr] >= 0) gm_next[gm_tail[gr]] = gm_head[ge];
                         else gm_head[gr] = gm_head[ge];
@@ -1470,7 +1470,14 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
             // The var crosses a kernel boundary but every individual edge is
             // fusable, so the producer may instead be recomputed inside each
             // consumer kernel ("sharing"). Decide how cheap that recompute is.
-            if (producer->type() == OpType::broadcast || all_consumers_reduce ||
+            // Never mark a non-constant output leaving a fused reduce+epilogue
+            // group (half_union bit 2) as shared: build_exec_plan's sharegraph
+            // walks backward through var_fused == 0 edges and would pull the
+            // ReduceOp + epilogue into a downstream kernel (e.g. a second
+            // reduction).
+            if ((half_union[root] & 4) && !producer->_inputs.empty())
+                var_fused[i] = 1;
+            else if (producer->type() == OpType::broadcast || all_consumers_reduce ||
                 var->flag(VarFlags::_force_fuse))
                 var_fused[i] = 3;
             else {

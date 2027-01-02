@@ -336,3 +336,32 @@ def test_reduce_epilogue_interleaved_sibling_reductions(device, use_nvrtc):
         np.testing.assert_allclose(y_rms.numpy(), ref_rms, rtol=1e-4, atol=1e-4)
         np.testing.assert_allclose(y_max.numpy(), ref_max, rtol=1e-4, atol=1e-4)
         np.testing.assert_allclose(y_sum.numpy(), ref_sum, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("use_nvrtc", (0, 1))
+def test_reduce_epilogue_chained_reduction_with_backward(device, use_nvrtc):
+    """Outputs leaving a fused reduce+epilogue group must not be recomputed
+    into a downstream reduction kernel via sharegraph expansion."""
+    if device == "cpu" and use_nvrtc == 0:
+        pytest.skip("use_nvrtc only applies on CUDA")
+    rng = np.random.default_rng(1337)
+    x_np = rng.normal(size=(64, 128)).astype(np.float32)
+
+    def _run(flag):
+        with _device_ctx(device, use_nvrtc=use_nvrtc):
+            x = jt.array(x_np)
+            with jt.flag_scope(fuse_reduce_epilogue=flag):
+                d = x * 1.25
+                rms = ((d * d).mean(-1) + 1e-5).sqrt()
+                y = (rms * 0.1).exp() - 1.0
+                loss = y.sum() + (rms * 0.5).sum()
+                gx = jt.grad(loss, x)
+                jt.sync([loss, y, gx], True)
+            return float(loss.item()), y.numpy(), gx.numpy()
+
+    loss_on, y_on, gx_on = _run(1)
+    loss_off, y_off, gx_off = _run(0)
+    np.testing.assert_allclose(loss_on, loss_off, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(y_on, y_off, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(gx_on, gx_off, rtol=1e-4, atol=1e-4)
