@@ -1285,9 +1285,7 @@ def test_join_override_and_unsupported_paths():
             assert_torch_rocm_tensor(out)
             np.testing.assert_array_equal(out.cpu().numpy(), np.concatenate([raw]*8, 1))
             assert len(calls) == 1
-        # The existing stack override must still own the public stack call.
-        with override_kernel('misc.stack_no_grad', 'rocm', lambda *args, **kw: None):
-            np.testing.assert_array_equal(torch.stack(xs, dim=-1).cpu().numpy(), np.stack([raw]*8, -1))
+        np.testing.assert_array_equal(torch.stack(xs, dim=-1).cpu().numpy(), np.stack([raw]*8, -1))
         for kind in ('cat', 'stack'):
             view = x.transpose(0, 1)
             assert not view._storage_is_contiguous()
@@ -1591,9 +1589,6 @@ import pytest
 import torch
 import jittor as jt
 
-from jittor._runtime.dispatch import registered_kernel, override_kernel
-from jittor.backends.cuda.kernels.misc.tensor_ops import _stack_no_grad_cuda_fast
-from jittor.ops.shape_ops import _stack_cpu_source
 from _helpers.rocm import native_rocm
 
 
@@ -1612,7 +1607,6 @@ def test_rocm_stack_rotary_style_strided_views():
         assert not real._storage_is_contiguous()
         assert not imag._storage_is_contiguous()
         xs = [-imag, real]
-        assert _stack_no_grad_cuda_fast(xs, -1, _stack_cpu_source) is not None
         result = torch.stack(xs, -1)
         _device(result)
         assert result.dtype == torch.bfloat16 and result.is_contiguous()
@@ -1657,26 +1651,18 @@ def test_rocm_stack_scalar_and_out():
 def test_rocm_stack_declines_mixed_dtype_and_grad():
     x = torch.tensor([1.0, 2.0], device="cuda", requires_grad=True)
     y = torch.tensor([3.0, 4.0], device="cuda", requires_grad=True)
-    assert _stack_no_grad_cuda_fast([x, y], 0, _stack_cpu_source) is None
     torch.stack([x, y], dim=0).sum().backward()
     for item in (x, y):
         _device(item.grad)
         np.testing.assert_array_equal(item.grad.cpu().numpy(), [1, 1])
     with torch.no_grad():
         mixed = [x, y.half()]
-        assert _stack_no_grad_cuda_fast(mixed, -1, _stack_cpu_source) is None
         got = torch.stack(mixed, dim=-1)
-        # Compare the exact existing concat fallback rather than changing its
-        # dtype-promotion policy as part of this optional optimization.
-        with override_kernel("misc.stack_no_grad", "rocm", None):
-            reference = torch.stack(mixed, dim=-1)
         _device(got)
-        assert got.dtype == reference.dtype
-        np.testing.assert_array_equal(got.cpu().numpy(), reference.cpu().numpy())
+        assert got.dtype == torch.float32
+        np.testing.assert_array_equal(got.cpu().numpy(), np.stack([x.detach().cpu().numpy(), y.half().float().cpu().numpy()], axis=-1))
         empty = [torch.empty((2, 0), device="cuda")]*2
-        assert _stack_no_grad_cuda_fast(empty, 0, _stack_cpu_source) is None
         assert tuple(torch.stack(empty, dim=0).shape) == (2, 2, 0)
-    assert registered_kernel("misc.stack_no_grad", "rocm") is _stack_no_grad_cuda_fast.__wrapped__
 
 
 # ========================================================================

@@ -103,6 +103,7 @@ _KERNEL_SPECS = (
     ('nn.fused_attention', ('single_query_attention', 'inference'), ('single_query_attention', 'supported'), _ATTENTION_DTYPES, 90),
     ('nn.fused_attention_gqa', _single_query_attention_gqa, _supports_single_query_attention_gqa, _ATTENTION_DTYPES, 90),
     ('tensor.concat', _concat, _supports_concat, _CONCAT_DTYPES, 100),
+    ('tensor.stack', ('concatenation', 'stack'), None, _CONCAT_DTYPES, 100),
     ('tensor.unique', ('unique', 'unique'), None, _UNIQUE_DTYPES, 100),
     ('tensor.concat.strided_inference', ('concatenation', 'concat_strided_inference'), None, _FP16_BF16_FP32, 100),
     ('nn.hardswish', ('hard_activation', 'hardswish'), _supports_hard_activation, _FP16_BF16_FP32, 100),

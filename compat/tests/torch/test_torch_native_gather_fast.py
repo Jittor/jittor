@@ -87,3 +87,32 @@ def test_torch_public_gather_custom_provider():
         assert jt.core._jt_gather(x, 1, ids, torch.Tensor) is NotImplemented
         assert torch.gather(x, -1, ids) is sentinel
         assert seen == [(True,1,True)]
+
+
+@pytest.mark.parametrize('device', ['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu'])
+def test_parameter_gather_and_dispatch_guards(device, monkeypatch):
+    import jittor._runtime.dispatch as disp_mod
+    param = torch.nn.Parameter(torch.tensor([[10., 20., 30.], [40., 50., 60.]], device=device))
+    ids = torch.tensor([[2, 0], [1, 2]], device=device)
+    param.sync()
+    ids.sync()
+    expected = np.array([[30., 10.], [50., 60.]], dtype=np.float32)
+
+    if not (device == 'cuda' and (jt.compiler.has_rocm or getattr(jt.compiler, 'has_acl', False))):
+        direct = jt.core._jt_gather(param, 1, ids, torch.Tensor)
+        assert direct is not NotImplemented and type(direct) is torch.Tensor
+        assert direct.requires_grad
+        np.testing.assert_array_equal(direct.detach().cpu().numpy(), expected)
+        direct.sum().backward()
+        np.testing.assert_array_equal(param.grad.cpu().numpy(), np.array([[1., 0., 1.], [0., 1., 1.]], dtype=np.float32))
+        param.grad = None
+
+    y = param.gather(1, ids)
+    assert type(y) is torch.Tensor and y.requires_grad
+    np.testing.assert_array_equal(y.detach().cpu().numpy(), expected)
+
+    if device == 'cuda' and not (jt.compiler.has_rocm or getattr(jt.compiler, 'has_acl', False)):
+        orig_cands = disp_mod._candidates
+        monkeypatch.setattr(disp_mod, '_candidates', lambda op, backend: orig_cands(op, backend))
+        assert jt.core._jt_gather(param, 1, ids, torch.Tensor) is NotImplemented
+        np.testing.assert_array_equal(torch.gather(param, 1, ids).detach().cpu().numpy(), expected)

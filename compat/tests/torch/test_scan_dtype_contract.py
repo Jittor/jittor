@@ -112,3 +112,43 @@ def test_npu_scan_boolean_policy_and_std_zero_variance_grad():
         from jittor.backends.acl.kernels.ops.cumsum_op import CumsumACL
         with pytest.raises(NotImplementedError):
             CumsumACL()(b, 0)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"])
+def test_torch_cumprod_cold_scan_bindings(device, monkeypatch):
+    import numpy as np
+    import jittor as jt
+    import jittor.ops.scan as scan_mod
+
+    # Simulate a fresh process where native jittor.ops.scan lazy globals have
+    # not yet been populated by jt.cumsum / jt.cumprod.
+    monkeypatch.setattr(scan_mod, "_JT_SCAN", None)
+    monkeypatch.setattr(scan_mod, "_BACKEND_SCAN", None)
+    monkeypatch.setattr(scan_mod, "_BACKEND_CUMMINMAX", None)
+    monkeypatch.setattr(scan_mod, "_SCAN_BOUND", False)
+
+    base = torch.tensor([[1.0, 2.0, 3.0, 4.0], [0.5, 2.0, -1.0, 3.0]], device=device)
+    # Pending (unfinished) input exercises scans.py -> _record_unified_cumprod(res, ...)
+    pending = base + 1.0
+    out = torch.cumprod(pending, dim=1)
+    expected = np.cumprod(base.cpu().numpy() + 1.0, axis=1)
+    np.testing.assert_allclose(out.cpu().numpy(), expected, rtol=1e-5, atol=1e-5)
+
+    # Also verify exclusive-cumprod cat pattern and direct _cummax_min from cold state.
+    monkeypatch.setattr(scan_mod, "_JT_SCAN", None)
+    monkeypatch.setattr(scan_mod, "_BACKEND_SCAN", None)
+    monkeypatch.setattr(scan_mod, "_BACKEND_CUMMINMAX", None)
+    monkeypatch.setattr(scan_mod, "_SCAN_BOUND", False)
+    excl = torch.cat([torch.ones_like(pending[:, :1]), torch.cumprod(pending, dim=1)[:, :-1]], dim=1)
+    exp_excl = np.concatenate([np.ones((2, 1), dtype=np.float32), expected[:, :-1]], axis=1)
+    np.testing.assert_allclose(excl.cpu().numpy(), exp_excl, rtol=1e-5, atol=1e-5)
+
+    monkeypatch.setattr(scan_mod, "_JT_SCAN", None)
+    monkeypatch.setattr(scan_mod, "_BACKEND_SCAN", None)
+    monkeypatch.setattr(scan_mod, "_BACKEND_CUMMINMAX", None)
+    monkeypatch.setattr(scan_mod, "_SCAN_BOUND", False)
+    vals, idxs = scan_mod._cummax_min(pending, 1, True)
+    np.testing.assert_allclose(vals.cpu().numpy(), np.maximum.accumulate(base.cpu().numpy() + 1.0, axis=1))
+    assert idxs.shape == pending.shape
+    del base, pending, out, excl, vals, idxs
+    jt.gc()

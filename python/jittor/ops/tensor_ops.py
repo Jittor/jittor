@@ -18,7 +18,6 @@ def __getattr__(name):
         from jittor.backends.cuda.kernels.misc import codegen
         return codegen
     if name in ("_cuda_tensor_ops", "_repeat_interleave_dim0_cuda",
-                "_stack_no_grad_cuda_fast", "_unbind_no_grad_cuda_fast",
                 "_unique_code_cuda", "_scan_2d_cuda"):
         from jittor.backends.cuda.kernels.misc import tensor_ops
         return tensor_ops if name == "_cuda_tensor_ops" else getattr(tensor_ops, name)
@@ -26,8 +25,6 @@ def __getattr__(name):
 
 
 from .shape_ops import _repeat_interleave_cpu_source
-from .shape_ops import _stack_cpu_source
-from .shape_ops import _unbind_cpu_source
 from .geometry import knn
 from .advanced_indexing import index_add_
 Var.index_add_ = index_add_

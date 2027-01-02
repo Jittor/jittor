@@ -37,7 +37,6 @@ _BACKEND_GROUP_NORM = _backend_op("group_norm")
 _BACKEND_LAYER_NORM = _backend_op("layer_norm")
 _ORIG_BACKEND_HOOKS = _backend_hooks
 _ORIG_DISPATCH_CONTEXT = dispatch_context
-_ACL_FAST_LAYER_NORM = getattr(jt.core, "_acl_fast_layer_norm", None)
 
 
 @lru_cache(maxsize=128)
@@ -742,19 +741,6 @@ def layer_norm(
         w_arg = None if (type(weight) in (int, float) and weight == 1) else weight
         b_arg = None if (type(bias) in (int, float) and bias == 0) else bias
         return dispatch('layer_norm', x, normalized_shape, w_arg, b_arg, eps)
-    try:
-        if (
-            _ACL_FAST_LAYER_NORM is not None
-            and _layer_norm_cuda is _ORIG_LN_CUDA
-            and _layer_norm_no_grad_cuda is _ORIG_LN_NO_GRAD_CUDA_WRAPPER
-            and elementwise_affine
-            and type(eps) in (float, int)
-        ):
-            fast = _ACL_FAST_LAYER_NORM(x, normalized_shape, weight, bias, float(eps))
-            if fast is not None:
-                return fast
-    except NameError:
-        pass
     normalized_shape = tuple(normalized_shape)
     rank = len(normalized_shape)
     if not rank or rank > x.ndim:

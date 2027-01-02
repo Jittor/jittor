@@ -328,7 +328,7 @@ PyObject* acl_fast_linear_impl(PyObject* x, PyObject* weight, PyObject* bias) {
         op_constructor<VarPtr, Var*, Var*, bool, bool, bool, vector<Var*>&&>("mapped_matmul");
     static auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
 
-    PyTensorFrontendScope frontend(Py_TYPE(x));
+    PyTensorFrontendScope frontend(x, nullptr, 0, false);
     vector<Var*> bias_vec;
     if (bv) bias_vec.push_back(bv);
     VarPtr out;
@@ -356,7 +356,7 @@ PyObject* acl_fast_linear_impl(PyObject* x, PyObject* weight, PyObject* bias) {
 PyObject* acl_fast_conv2d_impl(PyObject* x, PyObject* weight, PyObject* bias,
                                int sh, int sw, int ph, int pw, int dh, int dw, int groups) {
     if (!runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Acl
-            || amp_reg || !x || !weight)
+            || amp_reg || !acl_dispatch_owners_unchanged() || !x || !weight)
         return nullptr;
     if (!PyObject_TypeCheck(x, &PyjtVarHolder.ht_type)
             || !PyObject_TypeCheck(weight, &PyjtVarHolder.ht_type))
@@ -423,7 +423,7 @@ PyObject* acl_fast_conv2d_impl(PyObject* x, PyObject* weight, PyObject* bias,
     static auto make_mapped_conv2d =
         op_constructor<VarPtr, Var*, Var*, vector<Var*>&&, NanoVector, NanoVector,
                        NanoVector, int, bool>("mapped_conv2d");
-    PyTensorFrontendScope frontend(Py_TYPE(x));
+    PyTensorFrontendScope frontend(x, nullptr, 0, false);
     vector<Var*> bias_vec;
     if (bv) bias_vec.push_back(bv);
     auto out = make_mapped_conv2d(
@@ -436,7 +436,8 @@ PyObject* acl_fast_conv2d_impl(PyObject* x, PyObject* weight, PyObject* bias,
 PyObject* acl_fast_layer_norm_impl(PyObject* x, int64 hidden,
                                    PyObject* weight, PyObject* bias, double eps) {
     if (!runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Acl
-            || amp_reg || !x || !weight || !bias || hidden <= 0
+            || amp_reg || !acl_dispatch_owners_unchanged()
+            || !x || !weight || !bias || hidden <= 0
             || !std::isfinite(eps) || eps < 0.0)
         return nullptr;
     if (!PyObject_TypeCheck(x, &PyjtVarHolder.ht_type)
@@ -490,7 +491,7 @@ PyObject* acl_fast_layer_norm_impl(PyObject* x, int64 hidden,
     if (!acl_op_emit_unchanged(k_norms_op, "jittor.backends.acl.kernels.ops.norms_op"))
         return nullptr;
 
-    PyTensorFrontendScope frontend(Py_TYPE(x));
+    PyTensorFrontendScope frontend(x, nullptr, 0, false);
     const NanoVector norm_shape = acl_nv1(hidden);
 
     static auto make_mapped_ln =
@@ -563,9 +564,54 @@ PyObject* acl_layer_norm_module_fast(PyObject* dict, PyObject* x) {
     return acl_fast_layer_norm_impl(x, hidden, weight, bias, epsilon);
 }
 
+PyObject* acl_functional_conv2d_fast(PyObject* x, PyObject* weight, PyObject* bias,
+                                     PyObject* stride, PyObject* padding,
+                                     PyObject* dilation, int64 groups) {
+    if (groups <= 0 || groups > INT_MAX) return nullptr;
+    int sh = 1, sw = 1, ph = 0, pw = 0, dh = 1, dw = 1;
+    if ((stride && !acl_parse_pair_or_int(stride, sh, sw))
+            || (padding && !acl_parse_pair_or_int(padding, ph, pw))
+            || (dilation && !acl_parse_pair_or_int(dilation, dh, dw)))
+        return nullptr;
+    GraphEntryScope entry{true};
+    return acl_fast_conv2d_impl(
+        x, weight, bias, sh, sw, ph, pw, dh, dw, static_cast<int>(groups));
+}
+
+PyObject* acl_functional_layer_norm_fast(PyObject* x, int64 hidden,
+                                         PyObject* weight, PyObject* bias, double eps) {
+    if (!weight || weight == Py_None || !bias || bias == Py_None) return nullptr;
+    GraphEntryScope entry{true};
+    return acl_fast_layer_norm_impl(x, hidden, weight, bias, eps);
+}
 
 PyObject* acl_fast_linear(PyObject* x, PyObject* weight, PyObject* bias) {
     PyObject* out = acl_fast_linear_impl(x, weight, bias);
+    if (out || PyErr_Occurred()) return out;
+    Py_RETURN_NONE;
+}
+
+PyObject* acl_eager_linear_py(PyObject* x, PyObject* weight, PyObject* bias, bool allow_hf32) {
+    if (!x || !weight
+            || !PyObject_TypeCheck(x, &PyjtVarHolder.ht_type)
+            || !PyObject_TypeCheck(weight, &PyjtVarHolder.ht_type)
+            || !GET_INITED_FLAG(VarHolder, 1, x)
+            || !GET_INITED_FLAG(VarHolder, 1, weight))
+        Py_RETURN_NONE;
+    const bool has_bias = (bias != nullptr && bias != Py_None);
+    if (has_bias && (!PyObject_TypeCheck(bias, &PyjtVarHolder.ht_type)
+                     || !GET_INITED_FLAG(VarHolder, 1, bias)))
+        Py_RETURN_NONE;
+    Var* xv = GET_RAW_PTR(VarHolder, x)->var;
+    Var* wv = GET_RAW_PTR(VarHolder, weight)->var;
+    Var* bv = has_bias ? GET_RAW_PTR(VarHolder, bias)->var : nullptr;
+    if (!xv || !wv || (has_bias && !bv))
+        Py_RETURN_NONE;
+    const NanoString dt = xv->dtype();
+    if (wv->dtype() != dt || (bv && bv->dtype() != dt)
+            || !acl_dtype_allowed(dt, /*is_cube=*/true, allow_hf32))
+        Py_RETURN_NONE;
+    PyObject* out = acl_eager_linear_dispatch(x, weight, bias, allow_hf32);
     if (out || PyErr_Occurred()) return out;
     Py_RETURN_NONE;
 }

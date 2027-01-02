@@ -55,8 +55,6 @@ def test_legacy_accelerators_share_misc_raw_kernels_and_fft_mode_guard(monkeypat
     dispatch = importlib.import_module("jittor._runtime.dispatch")
     implementations = {
         "misc.repeat_interleave_dim0": tensor_ops._repeat_interleave_dim0_cuda.__wrapped__,
-        "misc.stack_no_grad": tensor_ops._stack_no_grad_cuda_fast.__wrapped__,
-        "misc.unbind_no_grad": tensor_ops._unbind_no_grad_cuda_fast.__wrapped__,
         "misc.unique_code": tensor_ops._unique_code_cuda,
         "misc.scan_2d": tensor_ops._scan_2d_cuda,
         "nn.legacy_fft2": legacy._fft2_cuda,
@@ -81,7 +79,6 @@ def test_cpu_domain_kernel_choices_and_values():
         assert dispatch_context(x).backend == "cpu"
         assert select_kernel("math.lgamma", x) is gamma._gamma_cpu
         assert select_kernel("misc.scan_2d", x, False) is tensor_ops._scan_2d_cpu
-        assert select_kernel("misc.stack_no_grad", (x, x), 0) is None
         np.testing.assert_allclose(
             gamma.lgamma.apply(x).numpy(), [math.lgamma(v) for v in (0.5, 1.5, 3.0)],
             rtol=1e-6, atol=1e-6)

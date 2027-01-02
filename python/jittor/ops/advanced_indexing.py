@@ -33,7 +33,6 @@ _CANONICAL_GATHER_SUPPORTS = None
 _CANONICAL_INDEX_ADD_CUDA = None
 _CANONICAL_INDEX_ADD_SUPPORTS = None
 _SOLO_PROVIDER_CACHE = {}
-_GATHER_SOLO_STATE = [-1, False]
 
 
 def _only_builtin_cuda_provider(op_name, canonical_impl, canonical_supports):
@@ -61,9 +60,6 @@ def _only_builtin_cuda_provider(op_name, canonical_impl, canonical_supports):
               and c.dtypes is None
               and c.runtime_modes is None)
     _SOLO_PROVIDER_CACHE[op_name] = (gen, canonical_impl, canonical_supports, ok)
-    if op_name == "tensor.gather" and canonical_impl is _CANONICAL_GATHER_CUDA and canonical_supports is _CANONICAL_GATHER_SUPPORTS:
-        _GATHER_SOLO_STATE[0] = gen
-        _GATHER_SOLO_STATE[1] = ok
     return ok
 
 _CUDA_INDEXING_LOADED = False
@@ -85,7 +81,6 @@ def _ensure_cuda_indexing():
         _CANONICAL_GATHER_SUPPORTS = getattr(_gather_cuda_mod, "_supports_gather_cuda", None)
         _CANONICAL_INDEX_ADD_CUDA = getattr(ia_fn, "__wrapped__", ia_fn)
         _CANONICAL_INDEX_ADD_SUPPORTS = getattr(_index_add_cuda_mod, "_supports_index_add_cuda", None)
-        _only_builtin_cuda_provider("tensor.gather", _CANONICAL_GATHER_CUDA, _CANONICAL_GATHER_SUPPORTS)
 
 def index_add_(x, dim, index, tensor):
     """ Take out each index subscript vector of the dim dimension and add the corresponding tensor variable.
@@ -618,34 +613,10 @@ Example::
     '''
     strict = (_STRICT_SCATTER_BOUNDS if isinstance(x, Var) and type(x) is not Var
               and x.placement_backend == 1 else 0)
-    fast = getattr(gather, "_cuda_fast", None)
-    # Pending tensors may match an optional fused gather kernel (e.g. pending
-    # log_softmax -> selective log_softmax gather) before the native gather slot.
-    if isinstance(x, Var) and not x.is_finished:
-        fast = None
-    if fast is not None:
-        if not _CUDA_INDEXING_LOADED:
-            _ensure_cuda_indexing()
-        if (type(dim) is int
-                and fast[0].generation == fast[1][0]
-                and fast[1][1]
-                and try_dispatch is fast[2]
-                and fast[0].try_dispatch is fast[2]
-                and fast[0].select_kernel is fast[3]
-                and fast[0].dispatch_context is fast[4]
-                and fast[0]._candidates is fast[5]
-                and fast[0].dispatch_context._backend_of is fast[6]
-                and _indexing_dim is fast[7]
-                and _indexing_index is fast[8]
-                and _jittor_dtype_name is fast[9]):
-            res = fast[10](x, index, dim, strict, 3)
-            if res is not None:
-                return res
-    # The native builder validates the ordinary integer-index contract and
-    # builds the same GetitemOp. Custom selectors, tensor methods, invalid
-    # arguments and all other index dtypes continue through this Python owner.
+    # The native builder dispatches finished same_non_dim CUDA gathers via
+    # BackendOpSlot::Gather and validates the integer-index contract for GetitemOp.
     native = getattr(try_dispatch, "_native_gather", None)
-    if native is not None and not strict:
+    if native is not None:
         result = native(x, dim, index, None)
         if result is not NotImplemented:
             return result
@@ -664,13 +635,6 @@ Example::
         and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != dim)
     )
     _ensure_cuda_indexing()
-    if (fast is not None
-            and fast[11]("tensor.gather", _CANONICAL_GATHER_CUDA, _CANONICAL_GATHER_SUPPORTS)
-            and same_non_dim
-            and not (x.ndim == 3 and dim == 2 and _jittor_dtype_name(x.dtype) == "float32")):
-        res = fast[10](x, index, dim, strict)
-        if res is not None:
-            return res
     result = try_dispatch("tensor.gather", x, dim, index)
     if result is not None:
         return result
@@ -690,20 +654,6 @@ Example::
 _ORIG_INDEXING_DIM = _indexing_dim
 _ORIG_INDEXING_INDEX = _indexing_index
 _ORIG_DTYPE_NAME = _jittor_dtype_name
-gather._cuda_fast = (
-    _dispatch,
-    _GATHER_SOLO_STATE,
-    _ORIG_TRY_DISPATCH,
-    _ORIG_SELECT_KERNEL,
-    _ORIG_DISPATCH_CONTEXT,
-    _ORIG_CANDIDATES,
-    _ORIG_BACKEND_OF,
-    _ORIG_INDEXING_DIM,
-    _ORIG_INDEXING_INDEX,
-    _ORIG_DTYPE_NAME,
-    _BACKEND_GATHER,
-    _only_builtin_cuda_provider,
-)
 
 
 def isin(elements, test_elements, assume_unique=False, invert=False):

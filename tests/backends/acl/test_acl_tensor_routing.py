@@ -403,7 +403,7 @@ class DomainRouting(unittest.TestCase):
             elif module == "scan":
                 # A declined native scan should still reach the provider.
                 bindings.update(_SCAN_BOUND=True, _JT_SCAN=jt, _BACKEND_SCAN=scan, _wraps=wraps,
-                                _scan_cuda_uses_unified=use_unified_scan)
+                                _no_custom_cuda_scan=use_unified_scan)
             elif module == "advanced_indexing":
                 bindings.update(_CUDA_INDEXING_LOADED=True, _core=SimpleNamespace())
                 names = names | {"_ensure_cuda_indexing"}
@@ -428,7 +428,7 @@ class DomainRouting(unittest.TestCase):
             self.assertIs(getattr(owner, name)(x, -1, keepdim=True), result)
             self.assertEqual(calls[-1], ("tensor." + name, (x, -1, True)))
         self.assertEqual(reduce_ext.call_count, 2)
-        use_unified_scan.assert_called_once_with("tensor.cumsum", "_cumsum_cuda_fast", x, 1)
+        use_unified_scan.assert_called_once_with("tensor.cumsum", x, 1)
         scan.assert_called_once_with(x, 1, False)
         jt.no_grad.assert_not_called()
 
