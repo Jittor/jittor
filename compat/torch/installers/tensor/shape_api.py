@@ -669,7 +669,18 @@ def _index_add_inplace(self, dim, index, source, *, alpha=1):
     # assigns without the requires-grad bookkeeping, so the written sources
     # dropped out of the graph whenever the target did not already require grad.
     from .method_api import _inplace_view_input
-    return _ip(self, _inplace_view_input(self).index_add(dim, index, source, alpha=alpha))
+    return _ip(
+        self,
+        _inplace_view_input(self).index_add(dim, index, source, alpha=alpha),
+    )
+
+
+def _index_fill_inplace(self, dim, index, value):
+    from .method_api import _inplace_view_input
+    return _ip(
+        self,
+        _inplace_view_input(self).index_fill(dim, index, value),
+    )
 
 
 def _scatter_inplace(self, dim, index, src=None, reduce=None, *, value=None):
@@ -692,7 +703,15 @@ def _scatter_inplace(self, dim, index, src=None, reduce=None, *, value=None):
             if res is not None:
                 return res
     from .method_api import _inplace_view_input
-    return _ip(self, _inplace_view_input(self).scatter(dim, index, src, reduce=reduce))
+    recv = _inplace_view_input(self)
+    if (reduce == "multiply" and not jt.flags.no_grad
+            and (self.requires_grad
+                 or (isinstance(src, jt.Var) and src.requires_grad))):
+        recv = recv.clone()
+    return _ip(
+        self,
+        recv.scatter(dim, index, src, reduce=reduce),
+    )
 
 
 def _scatter_add_inplace(self, dim, index, src):
@@ -708,7 +727,24 @@ def _scatter_add_inplace(self, dim, index, src):
             if res is not None:
                 return res
     from .method_api import _inplace_view_input
-    return _ip(self, _inplace_view_input(self).scatter(dim, index, src, reduce="add"))
+    return _ip(
+        self,
+        _inplace_view_input(self).scatter(dim, index, src, reduce="add"),
+    )
+
+
+def _scatter_reduce_inplace(self, dim, index, src, reduce, include_self=True):
+    from .method_api import _inplace_view_input
+    recv = _inplace_view_input(self)
+    if not jt.flags.no_grad and (
+        self.requires_grad
+        or (isinstance(src, jt.Var) and src.requires_grad)
+    ):
+        recv = recv.clone()
+    return _ip(
+        self,
+        recv.scatter_reduce(dim, index, src, reduce, include_self=include_self),
+    )
 
 
 
@@ -1016,8 +1052,8 @@ def _shape_absolute(self):
 
 
 def _shape_absolute_(self):
-    from .method_api import _inplace_view_input
-    return _ip(self, _inplace_view_input(self).abs())
+    from .method_api import _api_abs_
+    return _api_abs_(self)
 
 
 def _shape_resize_(self, *size, memory_format=None):

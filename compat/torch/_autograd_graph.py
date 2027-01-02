@@ -455,6 +455,18 @@ def get_tensor_grad_fn(tensor):
     info = jt.core._grad_fn_info(tensor)
     if info is None:
         return None
+    if (info[1] == "fn:_DataAliasCopy"
+            and state is not None
+            and state.get("_torch_unwrap_alias_copy_id") == int(tensor.id)
+            and len(info[2]) >= 2):
+        src_edge = info[2][1]
+        if src_edge is not None and src_edge[0] == "op":
+            inner = src_edge[1]
+            if inner[1] == "ReleasedBackward0":
+                hint = state.get("_torch_released_grad_fn_name")
+                if hint is not None and int(tensor.id) == hint[0]:
+                    inner = (inner[0], hint[1], inner[2])
+            info = inner
     if info[1] == "ReleasedBackward0" and state is not None:
         hint = state.get("_torch_released_grad_fn_name")
         if hint is not None and int(info[0]) == -2 - hint[0]:

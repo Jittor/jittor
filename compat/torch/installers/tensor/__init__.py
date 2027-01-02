@@ -2486,8 +2486,10 @@ from .shape_api import (
     _bitcast,
     _dtype_itemsize_name,
     _index_add_inplace,
+    _index_fill_inplace,
     _scatter_inplace,
     _scatter_add_inplace,
+    _scatter_reduce_inplace,
     _norm_reduce_kw,
     reshape as _torch_func_reshape,
     _torch_reshape,
@@ -2655,6 +2657,10 @@ def install_methods(ctx):
     if _orig_index_add_inplace is not None and not getattr(_orig_index_add_inplace, "_torch_returns_self", False):
         _index_add_inplace._torch_returns_self = True
         Var.index_add_ = _index_add_inplace
+    _orig_index_fill_inplace = getattr(Var, "index_fill_", None)
+    if _orig_index_fill_inplace is not None and not getattr(_orig_index_fill_inplace, "_torch_returns_self", False):
+        _index_fill_inplace._torch_returns_self = True
+        Var.index_fill_ = _index_fill_inplace
     _orig_scatter_inplace = getattr(Var, "scatter_", None)
     if _orig_scatter_inplace is not None and not getattr(_orig_scatter_inplace, "_torch_returns_self", False):
         _scatter_inplace._torch_returns_self = True
@@ -2663,6 +2669,10 @@ def install_methods(ctx):
     if _orig_scatter_add_inplace is not None and not getattr(_orig_scatter_add_inplace, "_torch_returns_self", False):
         _scatter_add_inplace._torch_returns_self = True
         Var.scatter_add_ = _scatter_add_inplace
+    _orig_scatter_reduce_inplace = getattr(Var, "scatter_reduce_", None)
+    if _orig_scatter_reduce_inplace is not None and not getattr(_orig_scatter_reduce_inplace, "_torch_returns_self", False):
+        _scatter_reduce_inplace._torch_returns_self = True
+        Var.scatter_reduce_ = _scatter_reduce_inplace
     if not hasattr(Var, "bmm"):         Var.bmm = _shape_bmm
     if not hasattr(Var, "mm"):          Var.mm = _shape_mm
     if not hasattr(Var, "mv"):          Var.mv = _shape_mv
@@ -2691,5 +2701,5 @@ def install_methods(ctx):
     })
 
     register_api_bindings(Var, 'torch.Tensor',
-        ('absolute', 'absolute_', 'bmm', 'clamp_max', 'clamp_min', 'diff', 'dim_order', 'eq', 'expm1', 'fliplr', 'flipud', 'fmod', 'ge', 'gt', 'index_add_', 'le', 'log1p', 'lt', 'mm', 'mv', 'ne', 'neg', 'reciprocal', 'relu', 'relu_', 'remainder', 'reshape', 'resize_', 'scatter_', 'scatter_add_', 'size', 'softplus', 'square', 'square_', 'sum', 'trapezoid', 'trapz', 'view') + tuple(_SHAPE_REDUCTION_APIS.keys()),
+        ('absolute', 'absolute_', 'bmm', 'clamp_max', 'clamp_min', 'diff', 'dim_order', 'eq', 'expm1', 'fliplr', 'flipud', 'fmod', 'ge', 'gt', 'index_add_', 'index_fill_', 'le', 'log1p', 'lt', 'mm', 'mv', 'ne', 'neg', 'reciprocal', 'relu', 'relu_', 'remainder', 'reshape', 'resize_', 'scatter_', 'scatter_add_', 'scatter_reduce_', 'size', 'softplus', 'square', 'square_', 'sum', 'trapezoid', 'trapz', 'view') + tuple(_SHAPE_REDUCTION_APIS.keys()),
         Fidelity.APPROXIMATE, 'Tensor operations share the native Var/Op graph and explicit frontend state; unsupported layouts, device capabilities, and retained compatibility approximations remain restricted')

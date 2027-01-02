@@ -655,20 +655,18 @@ def isin(elements, test_elements, assume_unique=False, invert=False, **kwargs):
 
 def nan_to_num_(input, nan=0.0, posinf=None, neginf=None):
     """Replace non-finite values in-place and return the input tensor."""
-    from . import (
-        EXPECTED,
-        swallowed,
+    from ..tensor.method_api import (
+        _inplace_saved_input,
+        _ip,
+        _maybe_overlapping_view,
+        _ordered_view_update,
     )
-    result = input.nan_to_num(nan=nan, posinf=posinf, neginf=neginf)
-    try:
-        input.assign(result)
-        return input
-    except EXPECTED as exc:
-        swallowed(
-            "torch/installers/numerical.py nan_to_num_: input.assign(result); return input",
-            exc,
-        )
-        return result
+    if _maybe_overlapping_view(input):
+        return _ordered_view_update(input, nan_to_num_, nan, posinf, neginf)
+    result = _inplace_saved_input(input, input).nan_to_num(
+        nan=nan, posinf=posinf, neginf=neginf
+    )
+    return _ip(input, result)
 
 
 def _copysign_impl(input, other, *, out=None):
