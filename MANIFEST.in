@@ -603,6 +603,7 @@ include backends/rocm/libraries/rocsolver/rocsolver_svd_op.h
 include backends/rocm/libraries/rocsolver/rocsolver_utils.h
 include backends/rocm/ops/multi_tensor_clip.cu
 include backends/rocm/ops/multi_tensor_clip.h
+include backends/rocm/ops/rocm_arith_dispatch.cc
 include backends/rocm/ops/rocm_clip_ops.cc
 include backends/rocm/ops/rocm_device_props.cc
 include backends/rocm/ops/rocm_eager_dispatch.cc
@@ -1669,11 +1670,16 @@ include src/bindings/pyjt/py_dtype.h
 include src/bindings/pyjt/py_fast_acl_eager.cc
 include src/bindings/pyjt/py_fast_copy_host.cc
 include src/bindings/pyjt/py_fast_copy_spans.cc
+include src/bindings/pyjt/py_fast_eager_inplace_reduce.cc
+include src/bindings/pyjt/py_fast_eager_internal.h
+include src/bindings/pyjt/py_fast_eager_methods.cc
 include src/bindings/pyjt/py_fast_factories.cc
 include src/bindings/pyjt/py_fast_functional.cc
 include src/bindings/pyjt/py_fast_functional_nn.cc
 include src/bindings/pyjt/py_fast_graph_replay.cc
 include src/bindings/pyjt/py_fast_native_ops.cc
+include src/bindings/pyjt/py_fast_shape_views.cc
+include src/bindings/pyjt/py_fast_storage_views.cc
 include src/bindings/pyjt/py_grad_prepare.cc
 include src/bindings/pyjt/py_indexing_rope_hooks.cc
 include src/bindings/pyjt/py_indexing_rope_hooks.h
