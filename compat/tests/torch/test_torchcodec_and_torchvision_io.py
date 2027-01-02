@@ -1,5 +1,6 @@
 """Tests for torchcodec audio codec and torchvision IO/module transforms."""
 
+import importlib.util
 import io
 import math
 from pathlib import Path
@@ -34,8 +35,122 @@ class TestTorchCodecCompat(unittest.TestCase):
 
     def test_video_decoder_exported_and_explicit(self):
         self.assertTrue(isinstance(self.VideoDecoder, type))
-        with self.assertRaises(NotImplementedError):
-            self.VideoDecoder(b"")
+        if importlib.util.find_spec("av") is None:
+            with self.assertRaises(ImportError):
+                self.VideoDecoder(b"")
+        else:
+            with self.assertRaises(ValueError):
+                self.VideoDecoder(b"")
+            with self.assertRaises(ValueError):
+                self.VideoDecoder(b"x", dimension_order="BAD")
+            with self.assertRaises(ValueError):
+                self.VideoDecoder(b"x", seek_mode="bad")
+            with self.assertRaises(ValueError):
+                self.VideoDecoder(b"x", device="cuda")
+
+    @unittest.skipUnless(importlib.util.find_spec("av"), "PyAV is optional")
+    def test_video_decoder_pyav_frames_metadata_and_indexing(self):
+        import av
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Test both MKV (no header frame count) and MP4 (header frame count)
+            mkv_path = Path(tmp) / "clip.mkv"
+            output = av.open(str(mkv_path), mode="w")
+            stream = output.add_stream("ffv1", rate=8)
+            stream.width, stream.height, stream.pix_fmt = 8, 6, "yuv444p"
+            values = (0, 64, 128, 255)
+            for value in values:
+                frame = av.VideoFrame.from_ndarray(
+                    np.full((6, 8, 3), value, dtype=np.uint8), format="rgb24"
+                )
+                for packet in stream.encode(frame):
+                    output.mux(packet)
+            for packet in stream.encode():
+                output.mux(packet)
+            output.close()
+
+            raw_bytes = mkv_path.read_bytes()
+            for src in (
+                mkv_path,
+                str(mkv_path),
+                raw_bytes,
+                io.BytesIO(raw_bytes),
+                torch.from_numpy(np.frombuffer(raw_bytes, dtype=np.uint8).copy()),
+            ):
+                dec = self.VideoDecoder(src, dimension_order="NCHW", device=torch.device("cpu"))
+                self.assertEqual(len(dec), 4)
+                self.assertEqual(dec.metadata.num_frames, 4)
+                self.assertEqual(dec.metadata.average_fps, 8.0)
+                self.assertEqual(dec.metadata.width, 8)
+                self.assertEqual(dec.metadata.height, 6)
+
+                # Indexing and negative indexing
+                self.assertEqual(tuple(dec[0].shape), (3, 6, 8))
+                self.assertEqual(dec[0].dtype, torch.uint8)
+                self.assertEqual(dec[0].device.type, "cpu")
+                np.testing.assert_array_equal(dec[0].numpy(), 0)
+                np.testing.assert_array_equal(dec[-1].numpy(), 255)
+                sliced = dec[1:3]
+                self.assertEqual(tuple(sliced.shape), (2, 3, 6, 8))
+                np.testing.assert_array_equal(sliced[0].numpy(), 64)
+                np.testing.assert_array_equal(sliced[1].numpy(), 128)
+
+                # Frame / FrameBatch methods
+                f0 = dec.get_frame_at(0)
+                self.assertAlmostEqual(f0.pts_seconds, 0.0, places=5)
+                self.assertAlmostEqual(f0.duration_seconds, 0.125, places=5)
+                batch = dec.get_frames_at([0, -1])
+                self.assertEqual(tuple(batch.data.shape), (2, 3, 6, 8))
+                self.assertEqual(batch.pts_seconds.dtype, torch.float64)
+                np.testing.assert_array_equal(batch.data[0].numpy(), 0)
+                np.testing.assert_array_equal(batch.data[1].numpy(), 255)
+
+                rng_batch = dec.get_frames_in_range(1, 4, 2)
+                self.assertEqual(tuple(rng_batch.data.shape), (2, 3, 6, 8))
+                np.testing.assert_array_equal(rng_batch.data[0].numpy(), 64)
+                np.testing.assert_array_equal(rng_batch.data[1].numpy(), 255)
+
+                played = dec.get_frame_played_at(0.25)
+                np.testing.assert_array_equal(played.data.numpy(), 128)
+                played_rng = dec.get_frames_played_in_range(0.125, 0.375)
+                self.assertEqual(tuple(played_rng.data.shape), (2, 3, 6, 8))
+                np.testing.assert_array_equal(played_rng.data[0].numpy(), 64)
+                np.testing.assert_array_equal(played_rng.data[1].numpy(), 128)
+
+                # NHWC order
+                dec_nhwc = self.VideoDecoder(src, dimension_order="NHWC")
+                self.assertEqual(tuple(dec_nhwc.get_all_frames().data.shape), (4, 6, 8, 3))
+
+            # MP4 lazy metadata path (header exposes stream.frames)
+            mp4_path = Path(tmp) / "clip.mp4"
+            out_mp4 = av.open(str(mp4_path), mode="w")
+            st_mp4 = out_mp4.add_stream("mpeg4", rate=15)
+            st_mp4.width, st_mp4.height, st_mp4.pix_fmt = 32, 24, "yuv420p"
+            for i in range(6):
+                frame = av.VideoFrame.from_ndarray(
+                    np.full((24, 32, 3), i * 40, dtype=np.uint8), format="rgb24"
+                )
+                for packet in st_mp4.encode(frame):
+                    out_mp4.mux(packet)
+            for packet in st_mp4.encode():
+                out_mp4.mux(packet)
+            out_mp4.close()
+
+            mp4_dec = self.VideoDecoder(mp4_path, dimension_order="NCHW")
+            self.assertEqual(mp4_dec.metadata.num_frames, 6)
+            self.assertEqual(mp4_dec.metadata.average_fps, 15.0)
+            self.assertIsNone(mp4_dec._frames)
+            mp4_batch = mp4_dec.get_frames_at(indices=[0, 2, 5])
+            self.assertEqual(tuple(mp4_batch.data.shape), (3, 3, 24, 32))
+            self.assertEqual(mp4_batch.data.dtype, torch.uint8)
+            self.assertIsNotNone(mp4_dec._frames)
+
+            with self.assertRaises(IndexError):
+                mp4_dec.get_frame_at(6)
+            with self.assertRaises(IndexError):
+                mp4_dec.get_frames_at([0, -7])
+            with self.assertRaises(RuntimeError):
+                self.VideoDecoder(Path(tmp) / "missing.mp4")
 
     def test_audio_encode_decode_wav_roundtrip_and_range(self):
         sr = 16000
