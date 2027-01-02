@@ -117,15 +117,26 @@ inline const void* binding_thread_token() {
 std::atomic<const void*> binding_thread{nullptr};
 std::atomic<int> active_binding_threads{0};
 
-// Take the graph lock without holding the GIL while waiting for it: whoever
-// holds it may be another Python thread that needs the GIL to finish.
+// Take the graph lock while preserving the global GIL -> GraphMutationMutex
+// lock order. Core graph mutation sites (`Node::own_both_liveness`,
+// `SetupFreeBuffer`, etc.) acquire `graph_mutation_mutex()` directly while
+// holding the GIL, so a thread must never hold `graph_mutation_mutex()` across
+// `PyEval_RestoreThread()`. When contested and allowed to release the GIL,
+// wait without taking ownership until the mutex becomes free, reacquire the
+// GIL, and retry `try_lock()`.
 void lock_graph(int depth=1, bool may_release_gil=true) {
     auto& graph = graph_mutation_mutex();
     if (!graph.try_lock()) {
-        PyThreadState* state = may_release_gil && Py_IsInitialized() && PyGILState_Check()
-            ? PyEval_SaveThread() : nullptr;
-        graph.lock();
-        if (state) PyEval_RestoreThread(state);
+        if (may_release_gil && Py_IsInitialized() && PyGILState_Check()) {
+            for (;;) {
+                PyThreadState* state = PyEval_SaveThread();
+                graph.wait_until_free();
+                PyEval_RestoreThread(state);
+                if (graph.try_lock()) break;
+            }
+        } else {
+            graph.lock();
+        }
     }
     graph.deepen(depth);
 }
@@ -478,19 +489,32 @@ GraphEntryScope::~GraphEntryScope() {
         active_binding_threads.fetch_sub(1, std::memory_order_release);
 }
 
-GraphLockSuspend::GraphLockSuspend()
-    : depth(graph_mutation_mutex().release_all()), boundary(nullptr) {
+void async_exec_suspend_graph(int& depth, void*& boundary) {
+    depth = graph_mutation_mutex().release_all();
     auto& tls = graph_entry_state();
     boundary = tls.suspended_at;
     tls.suspended_at = tls.top_scope;
 }
 
-GraphLockSuspend::~GraphLockSuspend() {
-    graph_entry_state().suspended_at = boundary;
+void async_exec_resume_graph(int depth, void* boundary) {
+    graph_entry_state().suspended_at = static_cast<GraphEntryScope*>(boundary);
     if (depth) lock_graph(depth);
     // A batch handed over while this was suspended: what resumes now runs
     // under the lock as well.
     if (async_exec_inflight.load(std::memory_order_acquire)) lock_resumed_bindings();
+}
+
+GraphLockSuspend::GraphLockSuspend(bool active)
+    : depth(0), boundary(nullptr), active(active) {
+    if (!active) return;
+    void* saved_boundary = nullptr;
+    async_exec_suspend_graph(depth, saved_boundary);
+    boundary = static_cast<GraphEntryScope*>(saved_boundary);
+}
+
+GraphLockSuspend::~GraphLockSuspend() {
+    if (!active) return;
+    async_exec_resume_graph(depth, boundary);
 }
 
 bool on_async_worker() { return graph_entry_state().is_worker; }

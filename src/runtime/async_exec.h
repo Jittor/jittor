@@ -79,9 +79,18 @@ struct GraphEntryScope {
 struct GraphLockSuspend {
     int depth;
     GraphEntryScope* boundary;
-    GraphLockSuspend();
+    bool active;
+    explicit GraphLockSuspend(bool active=true);
     ~GraphLockSuspend();
+    GraphLockSuspend(const GraphLockSuspend&) = delete;
+    GraphLockSuspend& operator=(const GraphLockSuspend&) = delete;
 };
+
+// Low-level suspend/resume used by DeviceWaitScope (whose header avoids
+// pulling in async_exec.h). Must be paired around a GIL release while holding
+// the GIL so `graph_mutation_mutex()` is never held across GIL release/reacquire.
+void async_exec_suspend_graph(int& depth, void*& boundary);
+void async_exec_resume_graph(int depth, void* boundary);
 
 // Whether the calling thread is the worker.
 bool on_async_worker();

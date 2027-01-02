@@ -23,6 +23,7 @@
 #include <pthread.h>
 #endif
 
+#include "bindings/pyjt/gil.h"
 #include "codegen/jit_compiler.h"
 #include "codegen/nvrtc_compiler.h"
 #include "codegen/op_compiler.h"
@@ -1712,16 +1713,9 @@ static void bg_worker_main() {
 
 static void bg_stop_worker() {
     Tier1BgWorker* worker = bg_worker;
-    // Release Python GIL before acquiring `worker->mu` so waiting or joining
-    // can never invert GIL vs `worker->mu` lock order.
-    PyThreadState* py_state = (Py_IsInitialized() && PyGILState_Check())
-        ? PyEval_SaveThread() : nullptr;
-    struct GilRestoreGuard {
-        PyThreadState* state;
-        ~GilRestoreGuard() {
-            if (state) PyEval_RestoreThread(state);
-        }
-    } gil_guard{py_state};
+    // Release graph lock + Python GIL before acquiring `worker->mu` so waiting
+    // or joining can never invert GIL/graph vs `worker->mu` lock order.
+    GILReleaseScope gil_release;
 
     std::thread* t = nullptr;
     bool owns_stop = false;
@@ -2266,16 +2260,12 @@ std::vector<int64> jit_tier_stats() {
 
 void jit_tier_wait_bg() {
     Tier1BgWorker* worker = bg_worker;
-    PyThreadState* py_state = (Py_IsInitialized() && PyGILState_Check())
-        ? PyEval_SaveThread() : nullptr;
-    {
-        std::unique_lock<std::mutex> lock(worker->mu);
-        worker->idle_cv.wait(lock, [worker]() {
-            return (worker->queue.empty() && !worker->active && worker->building_count == 0) ||
-                   worker->stopping.load(std::memory_order_acquire);
-        });
-    }
-    if (py_state) PyEval_RestoreThread(py_state);
+    GILReleaseScope gil_release;
+    std::unique_lock<std::mutex> lock(worker->mu);
+    worker->idle_cv.wait(lock, [worker]() {
+        return (worker->queue.empty() && !worker->active && worker->building_count == 0) ||
+               worker->stopping.load(std::memory_order_acquire);
+    });
 }
 
 } // namespace jittor
